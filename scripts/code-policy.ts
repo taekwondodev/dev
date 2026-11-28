@@ -12,6 +12,15 @@ type Import = NodeOf<'ImportDeclaration'>
 const WAIT_MODULE = 'tests/wait.ts'
 const TIMER_MODULES = new Set(['node:timers/promises', 'timers/promises'])
 const EFFECT_MODULES = new Set(['effect', 'effect/Effect'])
+const FS_MODULES = new Set(['node:fs', 'fs', 'node:fs/promises', 'fs/promises'])
+const FS_READ_FUNCTIONS = new Set(['readFile', 'readFileSync'])
+const FUNCTION_OR_CLASS = new Set([
+  'FunctionDeclaration',
+  'FunctionExpression',
+  'ArrowFunctionExpression',
+  'ClassDeclaration',
+  'ClassExpression',
+])
 const DIRECTIVE = /^\s*(?:oxlint|eslint)-(?:disable|enable)/
 const QUERY_LANGUAGE =
   /^\s*(?:SELECT\b[\s\S]*\bFROM\b|INSERT\s+(?:OR\s+\w+\s+)?INTO\b|UPDATE\s+\w+\s+SET\b|DELETE\s+FROM\b|CREATE\s+(?:TABLE|INDEX|UNIQUE\s+INDEX)\b|PRAGMA\s+\w+|(?:BEGIN(?:\s+(?:EXCLUSIVE|IMMEDIATE))?|COMMIT|ROLLBACK)\s*$|query\()/
@@ -183,6 +192,61 @@ const readFrom = (reference: Node): { readonly read: Node; readonly keys: readon
 const mayRead = (read: readonly Key[], held: readonly Key[]): boolean =>
   read.every((key, depth) => key === undefined || held[depth] === undefined || key === held[depth])
 
+interface AstNode {
+  readonly type: string
+  readonly [key: string]: unknown
+}
+
+const isAstNode = (value: unknown): value is AstNode =>
+  typeof value === 'object' && value !== null && 'type' in value && typeof value.type === 'string'
+
+const walkScope = (root: unknown, visit: (node: AstNode) => 'skip' | void): void => {
+  const step = (value: unknown, isRoot: boolean): void => {
+    if (Array.isArray(value)) {
+      for (const item of value) step(item, false)
+      return
+    }
+    if (!isAstNode(value)) return
+    if (!isRoot && FUNCTION_OR_CLASS.has(value.type)) return
+    if (visit(value) === 'skip') return
+    for (const [key, child] of Object.entries(value)) {
+      if (key === 'parent' || key === 'loc' || key === 'range' || key === 'tokens') continue
+      step(child, false)
+    }
+  }
+  step(root, true)
+}
+
+const astObjectPath = (node: unknown): string[] | undefined => {
+  if (!isAstNode(node)) return undefined
+  if (node.type === 'Identifier' && typeof node.name === 'string') return [node.name]
+  if (
+    node.type === 'MemberExpression' &&
+    node.computed === false &&
+    isAstNode(node.object) &&
+    node.object.type === 'Identifier' &&
+    typeof node.object.name === 'string' &&
+    isAstNode(node.property) &&
+    node.property.type === 'Identifier' &&
+    typeof node.property.name === 'string'
+  )
+    return [node.object.name, node.property.name]
+  return undefined
+}
+
+const astMemberOf = (callee: unknown): { object: string[]; property: string } | undefined => {
+  if (!isAstNode(callee) || callee.type !== 'MemberExpression' || callee.computed !== false)
+    return undefined
+  if (
+    !isAstNode(callee.property) ||
+    callee.property.type !== 'Identifier' ||
+    typeof callee.property.name !== 'string'
+  )
+    return undefined
+  const object = astObjectPath(callee.object)
+  return object && { object, property: callee.property.name }
+}
+
 const plugin = {
   meta: { name: 'dev' },
   rules: {
@@ -330,6 +394,99 @@ const plugin = {
           },
           NewExpression(node) {
             if (resolvesOnTimer(node)) context.report({ node, messageId: 'fixedSleep' })
+          },
+        }
+      },
+    } satisfies Rule,
+    'no-blind-fs-catch': {
+      meta: {
+        type: 'problem',
+        schema: [],
+        messages: {
+          blindFsRethrow:
+            'This catch throws a new error after a filesystem call without inspecting the caught error. Preserve OS failures like EACCES, ENOSPC or EIO instead of mapping every error to one fixed failure. This rule has no allowlist.',
+          blindFsReadBoolean:
+            'This catch returns a boolean after reading a file without inspecting the caught error. Separate ENOENT from read errors like EACCES, ENOTDIR or EIO, or return a three-state result so failures do not fail open. This rule has no allowlist.',
+        },
+      },
+      createOnce(context) {
+        const fsFunctions = new Set<string>()
+        const fsReadFunctions = new Set<string>()
+        const fsNamespaces = new Set<string>()
+        const classifyCall = (
+          callee: unknown
+        ): { readonly fs: boolean; readonly read: boolean } => {
+          if (isAstNode(callee) && callee.type === 'Identifier' && typeof callee.name === 'string')
+            return { fs: fsFunctions.has(callee.name), read: fsReadFunctions.has(callee.name) }
+          const member = astMemberOf(callee)
+          if (member === undefined) return { fs: false, read: false }
+          const [root, nested] = member.object
+          if (root === undefined || !fsNamespaces.has(root)) return { fs: false, read: false }
+          if (nested !== undefined && nested !== 'promises') return { fs: false, read: false }
+          return { fs: true, read: FS_READ_FUNCTIONS.has(member.property) }
+        }
+        return {
+          before() {
+            fsFunctions.clear()
+            fsReadFunctions.clear()
+            fsNamespaces.clear()
+          },
+          ImportDeclaration(node) {
+            if (!FS_MODULES.has(node.source.value)) return
+            for (const specifier of node.specifiers) {
+              const name = importedName(specifier)
+              const local = specifier.local.name
+              if (name === undefined) fsNamespaces.add(local)
+              else {
+                fsFunctions.add(local)
+                if (FS_READ_FUNCTIONS.has(name)) fsReadFunctions.add(local)
+              }
+            }
+          },
+          TryStatement(node) {
+            const { handler } = node
+            if (handler === null) return
+            let hasFsCall = false
+            let hasFsReadCall = false
+            const inspectTryBlock = (block: unknown): void => {
+              walkScope(block, current => {
+                if (current.type === 'TryStatement' && current.handler !== null) {
+                  inspectTryBlock(current.handler)
+                  inspectTryBlock(current.finalizer)
+                  return 'skip'
+                }
+                if (current.type === 'CallExpression') {
+                  const matched = classifyCall(current.callee)
+                  if (matched.fs) hasFsCall = true
+                  if (matched.read) hasFsReadCall = true
+                }
+              })
+            }
+            inspectTryBlock(node.block)
+            if (!hasFsCall && !hasFsReadCall) return
+            const ignoresError =
+              handler.param === null ||
+              (handler.param.type === 'Identifier' &&
+                context.sourceCode
+                  .getDeclaredVariables(handler)
+                  .every(variable => variable.references.length === 0))
+            if (!ignoresError) return
+            let throwsError = false
+            let returnsBoolean = false
+            walkScope(handler.body, current => {
+              if (current.type === 'ThrowStatement') throwsError = true
+              else if (
+                current.type === 'ReturnStatement' &&
+                isAstNode(current.argument) &&
+                current.argument.type === 'Literal' &&
+                typeof current.argument.value === 'boolean'
+              )
+                returnsBoolean = true
+            })
+            if (hasFsCall && throwsError)
+              context.report({ node: handler, messageId: 'blindFsRethrow' })
+            if (hasFsReadCall && returnsBoolean)
+              context.report({ node: handler, messageId: 'blindFsReadBoolean' })
           },
         }
       },

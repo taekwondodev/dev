@@ -268,8 +268,20 @@ const requireOwnedRecord = (
   return record
 }
 
-const isMissingPath = (cause: unknown): boolean =>
-  cause instanceof Error && 'code' in cause && cause.code === 'ENOENT'
+const UNSAFE_PATH_CODES = new Set(['ELOOP', 'ENOTDIR', 'EISDIR'])
+
+const errorCodeOf = (cause: unknown): string | undefined =>
+  cause instanceof Error && 'code' in cause && typeof cause.code === 'string' && cause.code !== ''
+    ? cause.code
+    : undefined
+
+const pathFailureCode = (cause: unknown): string => {
+  const code = errorCodeOf(cause)
+  if (code !== undefined && UNSAFE_PATH_CODES.has(code)) return 'unsafe-path'
+  return code ?? 'persistence-failed'
+}
+
+const isMissingPath = (cause: unknown): boolean => errorCodeOf(cause) === 'ENOENT'
 
 const assertRegularOrMissing = (path: string): boolean => {
   try {
@@ -278,7 +290,7 @@ const assertRegularOrMissing = (path: string): boolean => {
     return true
   } catch (cause) {
     if (isMissingPath(cause)) return false
-    return fail('unsafe-path')
+    return fail(pathFailureCode(cause))
   }
 }
 
@@ -297,7 +309,7 @@ const assertManagedLayout = (root: string, databasePath: string): boolean => {
     }
   } catch (cause) {
     if (cause instanceof StoreFault) throw cause
-    fail('unsafe-path')
+    fail(pathFailureCode(cause))
   }
   const databaseExists = assertRegularOrMissing(databasePath)
   const sidecars = [
@@ -377,14 +389,12 @@ const chmodRegularFile = (path: string): void => {
     descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW)
     fchmodSync(descriptor, 0o600)
   } catch (cause) {
-    if (!hasCode(cause, 'ENOENT')) fail('unsafe-path')
+    if (!hasCode(cause, 'ENOENT')) fail(pathFailureCode(cause))
   } finally {
     if (descriptor !== undefined) {
       try {
         closeSync(descriptor)
-      } catch {
-        fail('unsafe-path')
-      }
+      } catch {}
     }
   }
 }

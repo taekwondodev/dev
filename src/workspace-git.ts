@@ -3,6 +3,7 @@ import { execFile, spawnSync, type SpawnSyncReturns } from 'node:child_process'
 import { basename, delimiter, isAbsolute, join, resolve } from 'node:path'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
+import { errorText } from './error-text.ts'
 import { WorkspaceError, type WorkspaceHead } from './workspace-domain.ts'
 import { FileIdentitySchema, observePhysicalIdentities } from './workspace-identity.ts'
 
@@ -172,8 +173,8 @@ export const canonicalGitWorkspace = (cwd: string): GitWorkspace => {
   let checkout: string
   try {
     checkout = realpathSync(toplevel)
-  } catch {
-    throw gitBlocked(`Cannot resolve Git checkout at ${cwd}`)
+  } catch (cause) {
+    throw gitBlocked(`Cannot resolve Git checkout at ${cwd}: ${errorText(cause)}`)
   }
   const common = realpathSync(commonValue)
   const admin = realpathSync(isAbsolute(adminValue) ? adminValue : resolve(checkout, adminValue))

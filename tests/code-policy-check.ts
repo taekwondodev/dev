@@ -152,6 +152,69 @@ const files: Record<string, string> = {
   'tests/nested/sleeps.ts': [timers, 'export const f = async () => { await sleep(20) }', ''].join(
     '\n'
   ),
+  'src/fs-blind.ts': [
+    "import { mkdirSync, readFileSync, statSync } from 'node:fs'",
+    "import { readdir } from 'node:fs/promises'",
+    "import * as fs from 'node:fs'",
+    'export const blindRethrow = (path: string) => {',
+    '  try {',
+    '    mkdirSync(path)',
+    '  } catch {',
+    "    throw new Error('unsafe-path')",
+    '  }',
+    '}',
+    'export const unusedParamRethrow = async (path: string) => {',
+    '  try {',
+    '    return await readdir(path)',
+    '  } catch (cause) {',
+    "    throw new Error('unsafe-path')",
+    '  }',
+    '}',
+    'export const blindReadBool = (path: string): boolean => {',
+    '  try {',
+    "    return readFileSync(path, 'utf8').trim().length > 0",
+    '  } catch {',
+    '    return false',
+    '  }',
+    '}',
+    'export const namespaceReadBool = (path: string): boolean => {',
+    '  try {',
+    "    return fs.readFileSync(path, 'utf8').length > 0",
+    '  } catch {',
+    '    return true',
+    '  }',
+    '}',
+    'export const inspectedRethrow = (path: string) => {',
+    '  try {',
+    '    mkdirSync(path)',
+    '  } catch (cause) {',
+    '    throw new Error(String(cause))',
+    '  }',
+    '}',
+    'export const inspectedReadBool = (path: string): boolean | undefined => {',
+    '  try {',
+    "    return readFileSync(path, 'utf8').length > 0",
+    '  } catch (cause) {',
+    "    if (cause instanceof Error && 'code' in cause && cause.code === 'ENOENT') return false",
+    '    return undefined',
+    '  }',
+    '}',
+    'export const statProbe = (path: string): boolean => {',
+    '  try {',
+    '    return statSync(path).isFile()',
+    '  } catch {',
+    '    return false',
+    '  }',
+    '}',
+    'export const optionalRead = (path: string): string | undefined => {',
+    '  try {',
+    "    return readFileSync(path, 'utf8')",
+    '  } catch {',
+    '    return undefined',
+    '  }',
+    '}',
+    '',
+  ].join('\n'),
 }
 
 const expected: Record<string, string[]> = {
@@ -160,6 +223,7 @@ const expected: Record<string, string[]> = {
     line => `no-internal-terms:${line}`
   ),
   'src/term-groups.ts': termSamples.map((_, index) => `no-internal-terms:${index + 1}`),
+  'src/fs-blind.ts': [7, 14, 21, 28].map(line => `no-blind-fs-catch:${line}`),
   'tests/disabled-line.ts': ['no-source-comments:1'],
   'tests/disabled-file.ts': ['no-source-comments:1'],
   'tests/disabled-later.ts': ['no-source-comments:1'],
@@ -216,7 +280,7 @@ try {
   for (const lines of Object.values(expected)) lines.sort((a, b) => a.localeCompare(b))
   assert.deepEqual(reported, expected)
   console.log(
-    'code policy: fixed delays in tests, internal terms in src text with their wording, line, file and later disable directives, and nested lint configurations passed'
+    'code policy: fixed delays in tests, blind filesystem catches in src, internal terms in src text with their wording, line, file and later disable directives, and nested lint configurations passed'
   )
 } finally {
   rmSync(fixture, { recursive: true, force: true })
