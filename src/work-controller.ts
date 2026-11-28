@@ -420,6 +420,22 @@ export class WorkOwner extends Context.Service<WorkOwner, WorkOwnerService>()(
     )
 }
 
+class LaunchCancelledError extends Error {
+  readonly reason: string
+
+  constructor(message: string, reason: string) {
+    super(message)
+    this.reason = reason
+  }
+}
+
+const launchCancelledReason = (cause: unknown): string | undefined => {
+  if (cause instanceof LaunchCancelledError) return cause.reason
+  if (cause instanceof WorkError && cause.cause instanceof LaunchCancelledError)
+    return cause.cause.reason
+  return undefined
+}
+
 const TASK_ID_ALREADY_ACTIVE = 'A run with this taskId is already active'
 
 const STOPPED_BY_STARTING_AGENT = 'stopped by the agent that started it'
@@ -444,6 +460,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
     closed: false,
     exhausted: false,
     exhaustions: 0,
+    stopReason: undefined as string | undefined,
   }
   const admissionLock = Semaphore.makeUnsafe(1)
   const ownerSessionId = asSessionId(requiredString(options.sessionId, 'Session identity'))
@@ -660,13 +677,15 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
   const interrupt = Effect.fnUntraced(function* (
     reason?: string
   ): Effect.fn.Return<void, WorkFailure> {
+    const stopReason = reason ?? 'interrupted'
     const previous = yield* admissionLock.withPermit(
       Effect.sync(() => {
         state.generation = asGenerationId(randomUUID())
+        state.stopReason = stopReason
         return [...active.keys()]
       })
     )
-    yield* cancelMany(previous, reason ?? 'interrupted')
+    yield* cancelMany(previous, stopReason)
   }, Effect.mapError(toFailure))
 
   const exhaust: WorkOwnerService['exhaust'] = Effect.fnUntraced(function* (
@@ -702,13 +721,15 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
     )
 
   const close = Effect.fnUntraced(function* (reason?: string): Effect.fn.Return<void, WorkFailure> {
+    const stopReason = reason ?? 'session ended'
     yield* admissionLock.withPermit(
       Effect.sync(() => {
         state.closed = true
         state.generation = asGenerationId(randomUUID())
+        state.stopReason = stopReason
       })
     )
-    yield* cancelMany([...active.keys()], reason ?? 'session ended')
+    yield* cancelMany([...active.keys()], stopReason)
   }, Effect.mapError(toFailure))
 
   const cancelMany = Effect.fnUntraced(function* (
@@ -853,18 +874,27 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
         )
         return viewOf(job.lifecycle.snapshot())
       }).pipe(
-        Effect.tapError(() => {
+        Effect.tapError(error => {
           const selected = grant
           const created = createdRecord
+          const stopReason = launchCancelledReason(error)
           const settleRecord =
             !installed && created !== undefined
               ? Clock.currentTimeMillis.pipe(
                   Effect.flatMap(completedAt =>
                     store.save({
                       ...created,
-                      status: 'failed',
+                      ...(stopReason === undefined
+                        ? {
+                            status: 'failed' as const,
+                            error: 'Permission ended before a process started',
+                          }
+                        : {
+                            status: 'cancelled' as const,
+                            cancelRequestedAt: completedAt,
+                            cancelReason: stopReason,
+                          }),
                       completedAt,
-                      error: 'Permission ended before a process started',
                       revision: created.revision + 1,
                     })
                   ),
@@ -1068,6 +1098,28 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
     )
   })
 
+  const launchStopReasonUnsafe = (
+    generation: GenerationId,
+    task: TaskScope,
+    kind: WorkKind
+  ): string | undefined => {
+    if (state.closed) return state.stopReason ?? 'session ended'
+    if (generation !== state.generation) return state.stopReason ?? 'interrupted'
+    if (kind === 'agent' && state.exhausted) return 'subscription exhausted'
+    if (task.parent !== undefined) {
+      const parent = active.get(task.parent)
+      if (parent === undefined) return 'delegating agent stopped'
+      if (!isCoordinatingUnsafe(parent)) {
+        const parentReason = parent.lifecycle.snapshot().cancelReason
+        if (parentReason !== undefined) return `delegating agent stopped: ${parentReason}`
+        if (parent.lifecycle.hasExited()) return 'delegating agent exited'
+        if (parent.lifecycle.snapshot().error !== undefined) return 'delegating agent failed'
+        return 'delegating agent stopped'
+      }
+    }
+    return undefined
+  }
+
   const assertPreparedUnsafe = (
     sessionId: SessionId,
     generation: GenerationId,
@@ -1081,13 +1133,25 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       state.closed ||
       (kind === 'agent' && state.exhausted)
     ) {
+      const stopReason =
+        sessionId === ownerSessionId ? launchStopReasonUnsafe(generation, task, kind) : undefined
+      if (stopReason !== undefined)
+        throw new LaunchCancelledError('Launch no longer allowed; no work started', stopReason)
       throw new Error('Launch no longer allowed; no work started')
     }
     if (hasActiveTaskUnsafe(task, except)) throw new Error(TASK_ID_ALREADY_ACTIVE)
     if (task.parent !== undefined) {
       const parent = active.get(task.parent)
-      if (parent === undefined) throw new Error('The agent that requested this run has stopped')
-      assertCoordinatingUnsafe(parent)
+      if (parent === undefined)
+        throw new LaunchCancelledError(
+          'The agent that requested this run has stopped',
+          'delegating agent stopped'
+        )
+      if (!isCoordinatingUnsafe(parent))
+        throw new LaunchCancelledError(
+          'This run cannot delegate or is no longer active',
+          launchStopReasonUnsafe(generation, task, kind) ?? 'delegating agent stopped'
+        )
     }
   }
 
@@ -1410,18 +1474,30 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       )
     }
 
-    yield* commitBestEffort(job, () =>
-      job.lifecycle.transition.processError(token, errorText(cause))
-    )
+    const stopReason = launchCancelledReason(cause)
+    if (stopReason === undefined)
+      yield* commitBestEffort(job, () =>
+        job.lifecycle.transition.processError(token, errorText(cause))
+      )
     if (job.lifecycle.isActive()) {
       if (job.child === undefined || job.child.pid === undefined) {
+        if (stopReason !== undefined) {
+          const requestedAt = yield* Clock.currentTimeMillis
+          yield* commitBestEffort(job, () =>
+            job.lifecycle.transition.cancel(token, requestedAt, stopReason)
+          )
+        }
         yield* commitBestEffort(job, () => job.lifecycle.transition.exit(token, null, null))
         yield* finish(job).pipe(Effect.catch(error => failObservation(job, error)))
       } else {
         yield* Effect.scoped(
           Effect.gen(function* () {
-            yield* Effect.forkScoped(waitForOwnedExit(job))
-            yield* cancelJob(job, 'launch failed')
+            const observationScope = yield* Effect.scope
+            yield* cancelJob(
+              job,
+              stopReason ?? 'launch failed',
+              Effect.forkIn(observationScope)(waitForOwnedExit(job)).pipe(Effect.asVoid)
+            )
           })
         ).pipe(Effect.catch(error => failObservation(job, error)))
       }
@@ -1787,14 +1863,25 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
     attempt.owner.generation === state.generation &&
     latest.get(scopeKey(scopeOf(attempt))) === attempt.id
 
-  const cancelJob = (job: Job, reason: string): Effect.Effect<AttemptView, WorkFailure> =>
-    Effect.all([terminate(job, reason), cancelLeaves(job, `delegating agent stopped: ${reason}`)], {
-      concurrency: 'unbounded',
-    }).pipe(Effect.map(([view]) => view))
+  const cancelJob = (
+    job: Job,
+    reason: string,
+    afterCancelRecorded?: Effect.Effect<void>
+  ): Effect.Effect<AttemptView, WorkFailure> =>
+    Effect.all(
+      [
+        terminate(job, reason, afterCancelRecorded),
+        cancelLeaves(job, `delegating agent stopped: ${reason}`),
+      ],
+      {
+        concurrency: 'unbounded',
+      }
+    ).pipe(Effect.map(([view]) => view))
 
   const terminate = Effect.fnUntraced(function* (
     job: Job,
-    reason: string
+    reason: string,
+    afterCancelRecorded?: Effect.Effect<void>
   ): Effect.fn.Return<AttemptView, WorkFailure> {
     const { token } = job.lifecycle
     const requestedAt = yield* Clock.currentTimeMillis
@@ -1802,6 +1889,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       job.lifecycle.transition.cancel(token, requestedAt, reason)
     )
     if (!requested.accepted || !job.lifecycle.isActive()) return yield* Deferred.await(job.settled)
+    if (afterCancelRecorded !== undefined) yield* afterCancelRecorded
     if (job.child === undefined) {
       yield* failObservation(job, new Error('Stop requested during startup; exit unknown'))
       return yield* Deferred.await(job.settled)

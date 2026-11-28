@@ -181,6 +181,7 @@ const chromeEnvironment = (): NodeJS.ProcessEnv => {
   return { ...process.env, DISPLAY: undefined, ...(home === undefined ? {} : { HOME: home }) }
 }
 
+const LAUNCH_TIMEOUT = Duration.seconds(35)
 const EXIT_GRACE = Duration.seconds(5)
 const DESCENDANT_SETTLE = Duration.seconds(10)
 const SETTLE_INTERVAL = Duration.millis(200)
@@ -318,8 +319,14 @@ export const launchChrome = (
         )
         .pipe(Effect.uninterruptible)
       yield* Effect.timeoutOrElse(cdp.send('Browser.getVersion'), {
-        duration: Duration.seconds(20),
-        orElse: () => Effect.fail(fail('launch', 'Chrome did not answer within 20 seconds')),
+        duration: LAUNCH_TIMEOUT,
+        orElse: () =>
+          Effect.fail(
+            fail(
+              'launch',
+              `Chrome did not answer within ${Duration.toSeconds(LAUNCH_TIMEOUT)} seconds`
+            )
+          ),
       }).pipe(
         Effect.andThen(cdp.send('Browser.setDownloadBehavior', { behavior: 'deny' })),
         Effect.tapError(() => close)

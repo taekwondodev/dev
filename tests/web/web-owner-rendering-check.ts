@@ -42,6 +42,7 @@ const {
   chrome,
   source,
   seen,
+  releaseGates,
   origin,
   profileOptions: makeProfileOptions,
   failures,
@@ -140,17 +141,23 @@ try {
         const slowClient = await openRenderer(dataHome, newScope(), failures)
         const peerClient = await openRenderer(dataHome, newScope(), failures)
         const slow = Effect.runFork(slowClient.render(`${origin}/slow.html?m=SLOW`, MAX_HTML))
-        const peer = Effect.runFork(peerClient.render(`${origin}/page.html?m=PEER`, MAX_HTML))
-        await waitFor('both clients to render concurrently in the shared Chrome', async () => {
-          const status = await Effect.runPromise(admin.status)
-          return status.owner.kind === 'live' &&
-            status.owner.activity.rendering >= 2 &&
-            seen.includes('/slow.html?SLOW') &&
-            seen.includes('/page.html?PEER')
-            ? true
-            : undefined
-        })
-        await Effect.runPromise(Fiber.interrupt(slow))
+        const peer = Effect.runFork(
+          peerClient.render(`${origin}/page.html?m=PEER&hold=1`, MAX_HTML)
+        )
+        try {
+          await waitFor('both clients to render concurrently in the shared Chrome', async () => {
+            const status = await Effect.runPromise(admin.status)
+            return status.owner.kind === 'live' &&
+              status.owner.activity.rendering >= 2 &&
+              seen.includes('/slow.html?SLOW') &&
+              seen.includes('/gate.js?PEER')
+              ? true
+              : undefined
+          })
+          await Effect.runPromise(Fiber.interrupt(slow))
+        } finally {
+          releaseGates()
+        }
         const page = await Effect.runPromise(Fiber.join(peer))
         assert.match(text(page.html), /MARKER PEER SIGNED IN/)
         const after = await Effect.runPromise(
