@@ -60,6 +60,12 @@
       }
     },
     {
+      "files": ["src/**"],
+      "rules": {
+        "dev/no-blind-fs-catch": "error"
+      }
+    },
+    {
       "files": ["src/**", "scripts/usage-conversations.ts"],
       "rules": {
         "dev/no-internal-terms": "error"

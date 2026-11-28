@@ -150,13 +150,16 @@ type Worktree = Pick<WorkspaceRecord, 'path' | 'commonPath' | 'repositoryId'> & 
   readonly gitAdminPath: string | undefined
 }
 
-const adminServesAnotherWorktree = (workspace: Worktree): boolean => {
-  if (workspace.gitAdminPath === undefined) return false
+type AdminLink = 'free' | 'other-worktree' | { readonly unreadable: string }
+
+const inspectAdminLink = (workspace: Worktree): AdminLink => {
+  if (workspace.gitAdminPath === undefined) return 'free'
   try {
     const gitdir = readFileSync(join(workspace.gitAdminPath, 'gitdir'), 'utf8').trim()
-    return gitdir.length > 0 && dirname(gitdir) !== workspace.path
-  } catch {
-    return false
+    return gitdir.length > 0 && dirname(gitdir) !== workspace.path ? 'other-worktree' : 'free'
+  } catch (cause) {
+    if (hasErrorCode(cause, 'ENOENT')) return 'free'
+    return { unreadable: errorText(cause) }
   }
 }
 const listed = (workspace: Worktree): boolean | undefined => {
@@ -177,22 +180,23 @@ const observeRemoval = (workspace: Worktree): RemovalObservation => {
     workspace.gitAdminPath === undefined
       ? 'absent'
       : observeAbsence(workspace.gitAdminPath, workspace.commonPath)
+  const adminLink = admin === 'present' ? inspectAdminLink(workspace) : 'free'
   const registered = listed(workspace)
   let registrationText = 'worktree not registered'
   if (registered === undefined) registrationText = 'worktree registration unreadable'
   else if (registered) registrationText = 'worktree still registered'
+  let adminText = 'no admin directory linked'
+  if (workspace.gitAdminPath !== undefined) {
+    adminText = absenceText(`admin directory ${workspace.gitAdminPath}`, admin)
+    if (typeof adminLink === 'object')
+      adminText = `${adminText} (gitdir unreadable: ${adminLink.unreadable})`
+  }
   return {
     complete:
       directory === 'absent' &&
       registered === false &&
-      (admin === 'absent' || adminServesAnotherWorktree(workspace)),
-    text: [
-      absenceText('directory', directory),
-      workspace.gitAdminPath === undefined
-        ? 'no admin directory linked'
-        : absenceText(`admin directory ${workspace.gitAdminPath}`, admin),
-      registrationText,
-    ].join('; '),
+      (admin === 'absent' || adminLink === 'other-worktree'),
+    text: [absenceText('directory', directory), adminText, registrationText].join('; '),
   }
 }
 
@@ -1117,17 +1121,21 @@ const disposeWorktree = (authority: WorkspaceAuthority, workspace: Worktree): st
     if (listed(workspace) !== false) return detail
   }
   try {
-    const servesMoved = adminServesAnotherWorktree(workspace)
+    const adminLink = inspectAdminLink(workspace)
     const unsafe = [
       deleteBelow(resolve(authority.paths.worktrees, workspace.repositoryId), workspace.path),
-      servesMoved || workspace.gitAdminPath === undefined
+      adminLink !== 'free' || workspace.gitAdminPath === undefined
         ? undefined
         : deleteBelow(join(workspace.commonPath, 'worktrees'), workspace.gitAdminPath),
     ].filter(path => path !== undefined)
-    const moved = servesMoved ? `; ${workspace.gitAdminPath} serves a moved worktree and stays` : ''
+    let adminNote = ''
+    if (adminLink === 'other-worktree')
+      adminNote = `; ${workspace.gitAdminPath} serves a moved worktree and stays`
+    else if (adminLink !== 'free')
+      adminNote = `; ${workspace.gitAdminPath} could not be checked (${adminLink.unreadable}) and stays`
     return unsafe.length === 0
-      ? `${detail}; dev deleted what remained of it${moved}`
-      : `${detail}; dev kept ${unsafe.join(' and ')}: outside dev's managed root or the repository's worktrees directory, or reached through a symbolic link${moved}`
+      ? `${detail}; dev deleted what remained of it${adminNote}`
+      : `${detail}; dev kept ${unsafe.join(' and ')}: outside dev's managed root or the repository's worktrees directory, or reached through a symbolic link${adminNote}`
   } catch (cause) {
     return `${detail}; dev could not delete what remained: ${errorText(cause)}`
   }
@@ -1327,8 +1335,9 @@ const linkedAdminPath = (commonPath: string, target: string): string | undefined
   const linksBack = (admin: string): boolean => {
     try {
       return readFileSync(join(admin, 'gitdir'), 'utf8').trim() === join(target, '.git')
-    } catch {
-      return false
+    } catch (cause) {
+      if (hasErrorCode(cause, 'ENOENT')) return false
+      throw cause
     }
   }
   let pointer: string | undefined

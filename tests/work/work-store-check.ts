@@ -1,6 +1,16 @@
 import assert from 'node:assert/strict'
 import * as NodeFileSystem from '@effect/platform-node/NodeFileSystem'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -264,6 +274,40 @@ try {
         assert.deepEqual(readFileSync(databasePath), garbage)
       }).pipe(Effect.scoped, Effect.provide(NodeFileSystem.layer))
     )
+  )
+  await claim(
+    'permission errors on saved runs storage report access failure with their OS code, while symlinked paths still report unsafe-path',
+    () =>
+      Effect.runPromise(
+        Effect.gen(function* () {
+          const deniedHome = join(root, 'denied')
+          const attemptsDir = join(deniedHome, 'work', 'attempts')
+          mkdirSync(attemptsDir, { recursive: true })
+          const { mode } = statSync(attemptsDir)
+          chmodSync(attemptsDir, 0o000)
+          let deniedFailure: WorkPersistenceError
+          try {
+            deniedFailure = yield* Effect.flip(
+              Layer.build(WorkStore.layer(deniedHome, asSessionId('denied-check')))
+            )
+          } finally {
+            chmodSync(attemptsDir, mode)
+          }
+          assert.equal(deniedFailure.code, 'EACCES')
+          assert.equal(deniedFailure.message, 'Could not access saved runs')
+
+          const linkedHome = join(root, 'linked')
+          const targetDir = join(root, 'linked-target')
+          mkdirSync(join(linkedHome, 'work'), { recursive: true })
+          mkdirSync(targetDir, { recursive: true })
+          symlinkSync(targetDir, join(linkedHome, 'work', 'attempts'))
+          const linkedFailure = yield* Effect.flip(
+            Layer.build(WorkStore.layer(linkedHome, asSessionId('linked-check')))
+          )
+          assert.equal(linkedFailure.code, 'unsafe-path')
+          assert.equal(linkedFailure.message, 'Unsafe path for saved runs')
+        }).pipe(Effect.scoped, Effect.provide(NodeFileSystem.layer))
+      )
   )
   console.log(JSON.stringify({ result: 'passed', checks: passed }, null, 2))
 } finally {

@@ -943,6 +943,57 @@ try {
       git(['worktree', 'remove', '--force', moved], repo)
     }
   )
+  await claim(
+    'when a moved worktree admin gitdir cannot be read, release keeps the admin directory and reports failure; once readable, release forgets the old path without touching the moved worktree',
+    async () => {
+      const allocated = await allocateManaged(lifecycle, userCheckout())
+      await lifecycle.recordTarget(allocated.taskId, localMain)
+      const { checkout, workspaceId } = allocated.managed
+      const adminPath = git(['rev-parse', '--path-format=absolute', '--git-dir'], checkout)
+      const head = git(['rev-parse', 'HEAD'], checkout)
+      const moved = join(sandbox, `moved-unreadable-${workspaceId}`)
+      git(['worktree', 'move', checkout, moved], repo)
+      const gitdirFile = join(adminPath, 'gitdir')
+      const { mode } = statSync(gitdirFile)
+      chmodSync(gitdirFile, 0o000)
+      let results: readonly WorkspaceReleaseResult[]
+      try {
+        results = await lifecycle.release(allocated.taskId)
+      } finally {
+        chmodSync(gitdirFile, mode)
+      }
+      const stopped = resultOf(results, workspaceId)
+      assert.equal(stopped.outcome, 'failed', stopped.reason)
+      assert.ok(stopped.reason.includes(adminPath), stopped.reason)
+      assert.ok(existsSync(adminPath), 'the moved worktree admin directory stays when unreadable')
+      assert.equal(
+        verdictName(only(await lifecycle.check(allocated.taskId), workspaceId).completion),
+        'retained:release-review'
+      )
+      const settled = await lifecycle.release(allocated.taskId)
+      assert.equal(resultOf(settled, workspaceId).outcome, 'removed')
+      assert.ok(existsSync(adminPath), 'the moved worktree keeps its admin directory')
+      assert.ok(registered(repo).includes(moved), 'the moved worktree is still registered')
+      assert.equal(git(['rev-parse', 'HEAD'], moved), head, 'the moved worktree is intact')
+      git(['worktree', 'remove', '--force', moved], repo)
+    }
+  )
+  await claim(
+    'when a leftover admin directory has no gitdir file, release still deletes it',
+    async () => {
+      const allocated = await allocateManaged(lifecycle, userCheckout())
+      await lifecycle.recordTarget(allocated.taskId, localMain)
+      const { checkout, workspaceId } = allocated.managed
+      const adminPath = git(['rev-parse', '--path-format=absolute', '--git-dir'], checkout)
+      rmSync(checkout, { recursive: true, force: true })
+      rmSync(join(adminPath, 'gitdir'))
+      assert.ok(!registered(repo).includes(checkout))
+      assert.ok(existsSync(adminPath))
+      const settled = await lifecycle.release(allocated.taskId)
+      assert.equal(resultOf(settled, workspaceId).outcome, 'removed')
+      assert.ok(!existsSync(adminPath), 'the leftover admin directory without gitdir is removed')
+    }
+  )
 
   await claim(
     'release never deletes through a symbolic link: with the managed root of a repository replaced by a link, a worktree Git no longer lists keeps its contents and release fails; restored, the next release removes it',

@@ -140,6 +140,16 @@ const safeRecord = (value: unknown): AttemptRecord => {
   }
 }
 
+const UNSAFE_PATH_CODES = new Set(['ELOOP', 'ENOTDIR', 'EISDIR'])
+
+const pathFailure = (cause: unknown): StorePreparationError => {
+  if (cause instanceof StorePreparationError) return cause
+  const code = codeOf(cause)
+  if (code !== undefined && UNSAFE_PATH_CODES.has(code))
+    return new StorePreparationError({ code: 'unsafe-path' })
+  return new StorePreparationError({ code: code ?? 'persistence-failed' })
+}
+
 const optionalLstat = async (
   path: string
 ): Promise<Awaited<ReturnType<typeof lstat>> | undefined> => {
@@ -147,7 +157,7 @@ const optionalLstat = async (
     return await lstat(path)
   } catch (cause) {
     if (codeOf(cause) === 'ENOENT') return undefined
-    throw new StorePreparationError({ code: 'unsafe-path' })
+    throw pathFailure(cause)
   }
 }
 
@@ -156,8 +166,8 @@ const ensureDirectory = async (path: string): Promise<void> => {
   if (info === undefined) {
     try {
       await mkdir(path, { recursive: true, mode: 0o700 })
-    } catch {
-      throw new StorePreparationError({ code: 'unsafe-path' })
+    } catch (cause) {
+      throw pathFailure(cause)
     }
     info = await optionalLstat(path)
   }
@@ -184,12 +194,10 @@ const openManagedPath = async (
   } catch (cause) {
     try {
       await handle?.close()
-    } catch {
-      throw new StorePreparationError({ code: 'unsafe-path' })
-    }
+    } catch {}
     if (cause instanceof StorePreparationError) throw cause
     if (optional && codeOf(cause) === 'ENOENT') return undefined
-    throw new StorePreparationError({ code: 'unsafe-path' })
+    throw pathFailure(cause)
   }
 }
 
@@ -200,8 +208,8 @@ const inspectLayout = async (root: string, databasePath: string): Promise<void> 
   let entries
   try {
     entries = await readdir(root, { withFileTypes: true })
-  } catch {
-    throw new StorePreparationError({ code: 'unsafe-path' })
+  } catch (cause) {
+    throw pathFailure(cause)
   }
   for (const entry of entries) {
     if (entry.isSymbolicLink()) throw new StorePreparationError({ code: 'unsafe-path' })
@@ -211,8 +219,8 @@ const inspectLayout = async (root: string, databasePath: string): Promise<void> 
     let children
     try {
       children = await readdir(directory, { withFileTypes: true })
-    } catch {
-      throw new StorePreparationError({ code: 'unsafe-path' })
+    } catch (cause) {
+      throw pathFailure(cause)
     }
     for (const child of children) {
       if (child.isSymbolicLink()) throw new StorePreparationError({ code: 'unsafe-path' })
@@ -312,8 +320,8 @@ const makeRecordDirectory = async (root: string, id: AttemptId): Promise<void> =
     } finally {
       await managed.handle.close()
     }
-  } catch {
-    throw new StorePreparationError({ code: 'unsafe-path' })
+  } catch (cause) {
+    throw pathFailure(cause)
   }
 }
 
@@ -325,11 +333,11 @@ const removeDirectory = async (root: string, id: AttemptId): Promise<void> => {
     throw new StorePreparationError({ code: 'unsafe-path' })
   try {
     await rm(path, { recursive: true, force: true })
-  } catch {
-    throw new StorePreparationError({ code: 'unsafe-path' })
+  } catch (cause) {
+    throw pathFailure(cause)
   }
   if ((await optionalLstat(path)) !== undefined)
-    throw new StorePreparationError({ code: 'unsafe-path' })
+    throw new StorePreparationError({ code: 'persistence-failed' })
 }
 
 type WorkerPhase = 'starting' | 'ready' | 'closing' | 'closed' | 'failed'
@@ -580,7 +588,9 @@ export class WorkStore extends Context.Service<
         const removeLog = (path: string): Effect.Effect<void, WorkPersistenceError> =>
           fs.remove(path, { force: true }).pipe(
             Effect.asVoid,
-            Effect.mapError(() => persistenceError(new WorkerRpcError({ code: 'unsafe-path' })))
+            Effect.mapError(() =>
+              persistenceError(new WorkerRpcError({ code: 'persistence-failed' }))
+            )
           )
 
         const create = (
