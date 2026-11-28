@@ -182,17 +182,29 @@ const behavior = () => {
   if (control !== undefined && fs.existsSync(control)) return fs.readFileSync(control, 'utf8')
   return process.env.DEV_IDENTITY_BEHAVIOR ?? ''
 }
-const originalObservation = addon.observeDirectory
-addon.observeDirectory = path => {
-  const observed = originalObservation(path)
-  if (!applies(path)) return observed
-  if (behavior() === 'fail') throw new Error('fixture volume UUID lookup failure')
-  if (behavior() === 'replace') {
-    const base = process.env.DEV_IDENTITY_PATH
-    fs.renameSync(base, base + '.identity-original')
-    fs.cpSync(base + '.identity-original', base, { recursive: true })
+const originalObservations = addon.observeDirectories
+addon.observeDirectories = paths => {
+  const observed = originalObservations(paths)
+  if (!Array.isArray(observed)) return observed
+  const result = []
+  for (let index = 0; index < observed.length; index += 1) {
+    const tuple = observed[index]
+    const path = paths[index]
+    if (!applies(path)) {
+      result.push(tuple)
+      continue
+    }
+    if (behavior() === 'fail') throw new Error('fixture volume UUID lookup failure')
+    if (behavior() === 'replace') {
+      const base = process.env.DEV_IDENTITY_PATH
+      fs.renameSync(base, base + '.identity-original')
+      fs.cpSync(base + '.identity-original', base, { recursive: true })
+      const after = fs.lstatSync(path, { bigint: true })
+      if (String(after.ino) !== tuple[1]) return { kind: 'changed', index }
+    }
+    result.push([process.env.DEV_IDENTITY_DEVICE ?? tuple[0], tuple[1], tuple[2]])
   }
-  return [process.env.DEV_IDENTITY_DEVICE ?? observed[0], observed[1], observed[2]]
+  return result
 }
 syncBuiltinESMExports()
 `
@@ -3334,6 +3346,105 @@ try {
       assert.deepEqual(readFileSync(path), before)
     })
   }
+
+  await claim(
+    'a retained authority detects external catalog, repository cache and shard commits via PRAGMA data_version and revalidates',
+    async () => {
+      for (const target of ['catalog-meta', 'catalog-repo', 'shard-meta'] as const) {
+        const dvRoot = join(sandbox, `dv-${target}-authority`)
+        const dvRepo = join(sandbox, `dv-${target}-repo`)
+        initRepository(dvRepo, 'tracked.txt', `dv ${target} fixture\n`)
+        const live = await openLifecycle({ root: dvRoot })
+        const attachment = await live.attach({
+          conversation: conversation(`dv-${target}`),
+          cwd: dvRepo,
+        })
+        try {
+          const { repositoryId } = ready(await attachment.authorize({ kind: 'read' }))
+          assert.equal((await live.inspect({ cwd: dvRepo })).length, 1)
+          const dbPath =
+            target === 'shard-meta'
+              ? join(dvRoot, 'repos', repositoryId, 'records.sqlite')
+              : join(dvRoot, 'catalog.sqlite')
+          const external = new DatabaseSync(dbPath)
+          if (target === 'catalog-meta')
+            external
+              .prepare('INSERT INTO catalog_meta(key, value) VALUES(?, ?)')
+              .run('external_unknown', '1')
+          else if (target === 'catalog-repo')
+            external
+              .prepare('UPDATE repositories SET common_path = ? WHERE id = ?')
+              .run(join(sandbox, 'moved-externally'), repositoryId)
+          else
+            external
+              .prepare('INSERT INTO shard_meta(key, value) VALUES(?, ?)')
+              .run('external_unknown', '1')
+          external.close()
+          await expectWorkspaceError(
+            target === 'catalog-repo'
+              ? attachment.authorize({ kind: 'read' })
+              : live.inspect({ cwd: dvRepo }),
+            'review-required'
+          )
+        } finally {
+          await attachment.close().catch(() => undefined)
+          await live.close()
+        }
+      }
+    }
+  )
+
+  await claim(
+    'missing or superseded catalog lookup rows recover by scanning shards and backfilling the catalog index',
+    async () => {
+      const lagRoot = join(sandbox, 'catalog-lag-authority')
+      const lagRepo = join(sandbox, 'catalog-lag-repo')
+      initRepository(lagRepo, 'tracked.txt', 'catalog lag fixture\n')
+      const session = conversation('catalog-lag')
+      const initial = await openLifecycle({ root: lagRoot })
+      const attached = await initial.attach({ conversation: session, cwd: lagRepo })
+      const grant = ready(await attached.authorize({ kind: 'write' }))
+      assert.ok(grant.taskId !== undefined)
+      await attached.close()
+      await initial.close()
+
+      const catalog = new DatabaseSync(join(lagRoot, 'catalog.sqlite'))
+      catalog.exec(
+        'DELETE FROM binding_repos; DELETE FROM workspace_repos; DELETE FROM task_repos;'
+      )
+      catalog.close()
+
+      const second = await openLifecycle({ root: lagRoot })
+      const locker = new DatabaseSync(join(lagRoot, 'catalog.sqlite'))
+      try {
+        locker.exec('BEGIN IMMEDIATE')
+        try {
+          const underBusy = await second.attach({ conversation: session, cwd: lagRepo })
+          assert.equal(underBusy.binding.workspaceId, grant.workspaceId)
+          assert.equal(underBusy.binding.taskId, grant.taskId)
+          await underBusy.close()
+        } finally {
+          locker.exec('ROLLBACK')
+          locker.close()
+        }
+
+        const resumed = await second.attach({ conversation: session, cwd: lagRepo })
+        assert.equal(resumed.binding.workspaceId, grant.workspaceId)
+        assert.equal(resumed.binding.taskId, grant.taskId)
+        await resumed.close()
+
+        const views = await second.inspect({ taskId: grant.taskId })
+        assert.equal(views.length, 1)
+        assert.equal(views[0]?.workspaceId, grant.workspaceId)
+
+        const released = await second.release(grant.taskId)
+        assert.equal(released.length, 1)
+        assert.equal(released[0]?.outcome, 'released')
+      } finally {
+        await second.close()
+      }
+    }
+  )
 
   console.log(
     JSON.stringify(

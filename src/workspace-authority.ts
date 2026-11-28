@@ -7,8 +7,8 @@ import {
   requireReview,
   unavailable,
   WorkspaceError,
+  WorkspaceId,
   type WorkspaceGrant,
-  type WorkspaceId,
 } from './workspace-domain.ts'
 import {
   acquireProtocolGate,
@@ -42,8 +42,10 @@ import {
   encode,
   parseRecord,
   assertSqliteSafety,
+  sqliteBusy,
   rows,
   first,
+  statement,
   textField,
   numberField,
   createPublishedDatabase,
@@ -216,13 +218,14 @@ const validateRepositoryRecord = (
   return value
 }
 
-const RETAINED_SHARDS = 8
+const RETAINED_SHARDS = 64
 
 interface ShardConnection extends RecordConnection {
   readonly record: RepositoryCatalogRecord
 }
 interface HeldCatalog extends RecordConnection {
   region: number
+  readonly repositories: Map<WorkspaceId, RepositoryCatalogRecord>
 }
 interface HeldShard extends RecordConnection {
   record: RepositoryCatalogRecord
@@ -428,14 +431,18 @@ export class WorkspaceAuthority {
       known.db.close()
     }
     const opened = this.openCatalogConnection()
-    held.catalog = { ...opened, region: this.region }
+    held.catalog = { ...opened, region: this.region, repositories: new Map() }
     return opened.db
   }
 
   private catalogCurrent(known: HeldCatalog): boolean {
-    if (!recordConnectionCurrent(known, this.paths.catalog)) return false
-    if (catalogNamespace(known.db) !== this.expectedNamespace())
-      requireReview(checkoutRecordsMovedText(this.paths.catalog))
+    const status = recordConnectionCurrent(known, this.paths.catalog)
+    if (!status.current) return false
+    if (status.changed) {
+      if (catalogNamespace(known.db) !== this.expectedNamespace())
+        requireReview(checkoutRecordsMovedText(this.paths.catalog))
+      known.repositories.clear()
+    }
     return true
   }
 
@@ -456,10 +463,12 @@ export class WorkspaceAuthority {
     const record = this.readRepository(repositoryId)
     if (record === undefined) return unavailable(repositoryNotRecordedText(repositoryId))
     if (record.state !== 'ready') return false
-    privateDirectory(dirname(path), false)
-    if (!recordConnectionCurrent(known, path)) return false
-    this.validateShardMeta(known.db, record)
-    known.record = record
+    const status = recordConnectionCurrent(known, path, dirname(path))
+    if (!status.current) return false
+    if (status.changed || known.record !== record) {
+      this.validateShardMeta(known.db, record)
+      known.record = record
+    }
     return true
   }
 
@@ -524,9 +533,19 @@ export class WorkspaceAuthority {
   }
 
   private readRepository(repositoryId: WorkspaceId): RepositoryCatalogRecord | undefined {
-    return this.inCatalog(catalog => {
+    return this.holding(held => {
+      const catalog = this.currentCatalog(held)
+      const cached =
+        !catalog.isTransaction && held.catalog?.db === catalog
+          ? held.catalog.repositories.get(repositoryId)
+          : undefined
+      if (cached !== undefined) return cached
       const row = repositoryRow(catalog, 'id=?', repositoryId)
-      return row === undefined ? undefined : parseRepositoryCatalogRow(row)
+      if (row === undefined) return undefined
+      const record = parseRepositoryCatalogRow(row)
+      if (record.state === 'ready' && !catalog.isTransaction && held.catalog?.db === catalog)
+        held.catalog.repositories.set(repositoryId, record)
+      return record
     })
   }
 
@@ -555,7 +574,7 @@ export class WorkspaceAuthority {
       requireReview(savedRepositoryMismatchText(repositoryId))
     const provision = create && record.state === 'provisioning'
     privateDirectory(dirname(path), provision)
-    const { db, identity } = openRecordConnection(
+    const { db, identity, dataVersion } = openRecordConnection(
       path,
       'shard',
       provision
@@ -579,7 +598,7 @@ export class WorkspaceAuthority {
     try {
       this.validateShardMeta(db, record)
       if (record.state === 'provisioning') this.markRepositoryReady(repositoryId)
-      return { db, identity, record }
+      return { db, identity, dataVersion, record }
     } catch (cause) {
       db.close()
       throw cause
@@ -616,18 +635,16 @@ export class WorkspaceAuthority {
           state: 'ready',
           revision: current.revision + 1,
         }
-        db.prepare(`UPDATE repositories SET state=?, revision=?, payload=?
-          WHERE id=? AND state='provisioning' AND revision=?`).run(
-          ready.state,
-          ready.revision,
-          encode(ready),
-          repositoryId,
-          current.revision
-        )
-        if (numberField(first(db, 'SELECT changes() AS count'), 'count') !== 1)
+        const result = statement(
+          db,
+          `UPDATE repositories SET state=?, revision=?, payload=?
+          WHERE id=? AND state='provisioning' AND revision=?`
+        ).run(ready.state, ready.revision, encode(ready), repositoryId, current.revision)
+        if (Number(result.changes) !== 1)
           requireReview(`Could not save repository database: ${repositoryId}`)
       })
     })
+    this.retained.catalog?.repositories.delete(repositoryId)
   }
 
   registerRepository(repository: GitWorkspace): WorkspaceId {
@@ -653,18 +670,19 @@ export class WorkspaceAuthority {
           revision: 0,
         }
         transaction(catalog, () => {
-          catalog
-            .prepare(`INSERT INTO repositories(id, common_path, volume_uuid, inode, object_format, state, provision_id, revision, payload)
-            VALUES(?,?,?,?,?,'provisioning',?,0,?)`)
-            .run(
-              provisioning.id,
-              provisioning.commonPath,
-              provisioning.volumeUuid,
-              provisioning.inode,
-              provisioning.objectFormat,
-              provisioning.provisionId,
-              encode(provisioning)
-            )
+          statement(
+            catalog,
+            `INSERT INTO repositories(id, common_path, volume_uuid, inode, object_format, state, provision_id, revision, payload)
+            VALUES(?,?,?,?,?,'provisioning',?,0,?)`
+          ).run(
+            provisioning.id,
+            provisioning.commonPath,
+            provisioning.volumeUuid,
+            provisioning.inode,
+            provisioning.objectFormat,
+            provisioning.provisionId,
+            encode(provisioning)
+          )
         })
         registered = provisioning
       } else {
@@ -743,6 +761,117 @@ export class WorkspaceAuthority {
     )
   }
 
+  indexWorkspace(repositoryId: WorkspaceId, workspaceId: WorkspaceId): void {
+    this.inCatalog(db => {
+      statement(
+        db,
+        'INSERT OR REPLACE INTO workspace_repos(workspace_id, repository_id) VALUES(?, ?)'
+      ).run(workspaceId, repositoryId)
+    })
+  }
+
+  ensureWorkspaceIndexed(repositoryId: WorkspaceId, workspaceId: WorkspaceId): void {
+    this.inCatalog(db => {
+      const existing = first(
+        db,
+        'SELECT repository_id FROM workspace_repos WHERE workspace_id=?',
+        workspaceId
+      )
+      if (existing !== undefined && textField(existing, 'repository_id') === repositoryId) return
+      statement(
+        db,
+        'INSERT OR REPLACE INTO workspace_repos(workspace_id, repository_id) VALUES(?, ?)'
+      ).run(workspaceId, repositoryId)
+    })
+  }
+
+  indexBinding(repositoryId: WorkspaceId, conversationKey: string): void {
+    this.inCatalog(db => {
+      statement(
+        db,
+        'INSERT OR REPLACE INTO binding_repos(conversation_key, repository_id) VALUES(?, ?)'
+      ).run(conversationKey, repositoryId)
+    })
+  }
+
+  tryIndexBinding(repositoryId: WorkspaceId, conversationKey: string): void {
+    try {
+      this.indexBinding(repositoryId, conversationKey)
+    } catch (cause) {
+      if (sqliteBusy(cause) || (cause instanceof WorkspaceError && cause.outcome === 'blocked'))
+        return
+      throw cause
+    }
+  }
+
+  tryIndexWorkspace(repositoryId: WorkspaceId, workspaceId: WorkspaceId): void {
+    try {
+      this.indexWorkspace(repositoryId, workspaceId)
+    } catch (cause) {
+      if (sqliteBusy(cause) || (cause instanceof WorkspaceError && cause.outcome === 'blocked'))
+        return
+      throw cause
+    }
+  }
+
+  tryEnsureTaskIndexed(repositoryId: WorkspaceId, taskId: WorkspaceId): void {
+    try {
+      this.ensureTaskIndexed(repositoryId, taskId)
+    } catch (cause) {
+      if (sqliteBusy(cause) || (cause instanceof WorkspaceError && cause.outcome === 'blocked'))
+        return
+      throw cause
+    }
+  }
+
+  ensureTaskIndexed(repositoryId: WorkspaceId, taskId: WorkspaceId): void {
+    this.inCatalog(db => {
+      const existing = first(
+        db,
+        'SELECT 1 AS found FROM task_repos WHERE task_id=? AND repository_id=?',
+        taskId,
+        repositoryId
+      )
+      if (existing !== undefined) return
+      statement(db, 'INSERT OR IGNORE INTO task_repos(task_id, repository_id) VALUES(?, ?)').run(
+        taskId,
+        repositoryId
+      )
+    })
+  }
+
+  repositoryForWorkspace(workspaceId: WorkspaceId): WorkspaceId | undefined {
+    return this.inCatalog(db => {
+      const row = first(
+        db,
+        'SELECT repository_id FROM workspace_repos WHERE workspace_id=?',
+        workspaceId
+      )
+      return row === undefined ? undefined : WorkspaceId.make(textField(row, 'repository_id'))
+    })
+  }
+
+  repositoryForBinding(conversationKey: string): WorkspaceId | undefined {
+    return this.inCatalog(db => {
+      const row = first(
+        db,
+        'SELECT repository_id FROM binding_repos WHERE conversation_key=?',
+        conversationKey
+      )
+      return row === undefined ? undefined : WorkspaceId.make(textField(row, 'repository_id'))
+    })
+  }
+
+  repositoriesForTask(taskId: WorkspaceId): readonly WorkspaceId[] {
+    return this.inCatalog(db =>
+      rows(
+        db,
+        'SELECT repository_id FROM task_repos WHERE task_id=? ORDER BY repository_id',
+        taskId
+      ).map(row => WorkspaceId.make(textField(row, 'repository_id')))
+    )
+  }
+
   close(): void {
     if (this.closed) return
     const releaseProtocol = this.protocolRelease
@@ -798,8 +927,8 @@ export const registerWorkspace = (
   authority: WorkspaceAuthority,
   repo: WorkspaceId,
   git: GitWorkspace
-): WorkspaceRecord =>
-  inDb(
+): WorkspaceRecord => {
+  const { record } = inDb(
     authority,
     repo,
     db =>
@@ -810,15 +939,18 @@ export const registerWorkspace = (
             requireReview(`Checkout path was replaced: ${existing.path}`)
           if (existing.status !== 'ready')
             requireReview(unfinishedWorktreeCreationText(existing.path))
-          return existing
+          return { record: existing }
         }
-        const record = makeWorkspaceRecord(repo, git, 'pre-existing')
-        putWorkspace(db, record)
-        return record
+        const fresh = makeWorkspaceRecord(repo, git, 'pre-existing')
+        putWorkspace(db, fresh)
+        return { record: fresh }
       }),
     true,
     git
   )
+  authority.ensureWorkspaceIndexed(repo, record.id)
+  return record
+}
 export const taskWorkspaces = (
   authority: WorkspaceAuthority,
   taskId: WorkspaceId
@@ -828,22 +960,28 @@ export const taskWorkspaces = (
     reservation: ReservationRecord
     workspace: WorkspaceRecord
   }[] = []
-  for (const repository of authority.listRepositories()) {
-    inDb(authority, repository.id, db => {
+  const indexed = authority.repositoriesForTask(taskId)
+  const candidates =
+    indexed.length > 0 ? indexed : authority.listRepositories().map(repository => repository.id)
+  for (const repo of candidates) {
+    let found = false
+    inDb(authority, repo, db => {
       for (const row of rows(
         db,
         'SELECT id FROM reservations WHERE task_id=? ORDER BY id',
         taskId
       )) {
+        found = true
         const reservation = getReservationById(db, textField(row, 'id'))
         if (reservation === undefined || reservation.taskId !== taskId)
           requireReview(`Saved checkout disagrees with task: ${taskId}`)
         const workspace = getWorkspace(db, reservation.workspaceId)
         if (workspace === undefined)
           requireReview(`Checkout kept for task is missing: ${reservation.workspaceId}`)
-        result.push({ repo: repository.id, reservation, workspace })
+        result.push({ repo, reservation, workspace })
       }
     })
+    if (found && indexed.length === 0) authority.tryEnsureTaskIndexed(repo, taskId)
   }
   return result
 }
@@ -851,17 +989,21 @@ export const findBinding = (
   authority: WorkspaceAuthority,
   key: string
 ): { repo: WorkspaceId; binding: BindingRecord } | undefined => {
+  const indexed = authority.repositoryForBinding(key)
+  if (indexed !== undefined) {
+    const binding = inDb(authority, indexed, db => getBinding(db, key))
+    if (binding !== undefined && binding.superseded !== true) return { repo: indexed, binding }
+  }
   const matches: { repo: WorkspaceId; binding: BindingRecord }[] = []
   for (const repository of authority.listRepositories()) {
-    inDb(authority, repository.id, db => {
-      const binding = getBinding(db, key)
-      if (binding !== undefined && binding.superseded !== true)
-        matches.push({ repo: repository.id, binding })
-    })
+    const binding = inDb(authority, repository.id, db => getBinding(db, key))
+    if (binding !== undefined && binding.superseded !== true)
+      matches.push({ repo: repository.id, binding })
   }
-  if (matches.length > 1)
-    requireReview(`Multiple checkouts claim to be current for this conversation: ${key}`)
-  return matches[0]
+  if (matches.length > 1) requireReview(`Conversation is active in multiple repositories: ${key}`)
+  const [match] = matches
+  if (match !== undefined) authority.tryIndexBinding(match.repo, key)
+  return match
 }
 
 export const validateWorkspace = (

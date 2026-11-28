@@ -215,6 +215,12 @@ const files: Record<string, string> = {
     '}',
     '',
   ].join('\n'),
+  'src/sqlite-changes.ts': [
+    "export const badLiteral = 'SELECT changes() AS count'",
+    'export const badTemplate = `SELECT  changes ()`',
+    "export const okQuery = 'UPDATE items SET value=? WHERE id=?'",
+    '',
+  ].join('\n'),
 }
 
 const expected: Record<string, string[]> = {
@@ -224,6 +230,7 @@ const expected: Record<string, string[]> = {
   ),
   'src/term-groups.ts': termSamples.map((_, index) => `no-internal-terms:${index + 1}`),
   'src/fs-blind.ts': [7, 14, 21, 28].map(line => `no-blind-fs-catch:${line}`),
+  'src/sqlite-changes.ts': ['no-select-changes:1', 'no-select-changes:2'],
   'tests/disabled-line.ts': ['no-source-comments:1'],
   'tests/disabled-file.ts': ['no-source-comments:1'],
   'tests/disabled-later.ts': ['no-source-comments:1'],

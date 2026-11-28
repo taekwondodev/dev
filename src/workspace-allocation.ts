@@ -285,6 +285,7 @@ const allocateWorktree = (
       )
         requireReview('This conversation switched checkouts before worktree creation')
     })
+    authority.ensureTaskIndexed(source.repo, taskId)
     inDb(authority, source.repo, db =>
       transaction(db, () => {
         const task = getTask(db, taskId)
@@ -408,6 +409,7 @@ export const allocateDelegatedWorkspace = (
     )
     const kind: LeaseKind =
       execution === undefined ? { kind: 'ordinary' } : { kind: 'execution', execution }
+    authority.ensureWorkspaceIndexed(source.repo, allocation.workspace.id)
     inDb(authority, source.repo, db =>
       transaction(db, () => {
         putWorkspace(db, allocation.workspace)
@@ -483,6 +485,7 @@ export const isolateContendedWriter = (
         kind: 'ordinary',
         released: false,
       }
+      authority.ensureWorkspaceIndexed(source.repo, allocation.workspace.id)
       inDb(authority, source.repo, db =>
         transaction(db, () => {
           putWorkspace(db, allocation.workspace)

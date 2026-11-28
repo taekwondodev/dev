@@ -498,4 +498,6 @@ const finishConfirmed = (
   state.pending = undefined
   state.parked = false
   state.writeGrant = pending.targetLease.grant
+  if (pending.sourceRepositoryId !== pending.targetRepositoryId)
+    authority.tryIndexBinding(pending.targetRepositoryId, confirmedBinding.key)
 }

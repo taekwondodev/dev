@@ -62,6 +62,7 @@ import {
   RUN_REVISION_LIMIT_REACHED,
 } from './work-lifecycle.ts'
 import { withCompileCache } from './compile-cache.ts'
+import { withNativeAddon } from './native.ts'
 import { quotaExhausted, readDispatch, resolveDispatch } from './work-dispatch.ts'
 import { compactText, isRecordUnavailable, WorkStore } from './work-store.ts'
 import {
@@ -1322,7 +1323,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
               request.kind === 'agent'
                 ? fork(childEntry, [], {
                     ...spawnOptions,
-                    env: withCompileCache(spawnOptions.env),
+                    env: withNativeAddon(withCompileCache(spawnOptions.env)),
                     execArgv: [],
                     stdio: ['ignore', stdout, stderr, 'ipc'],
                   })

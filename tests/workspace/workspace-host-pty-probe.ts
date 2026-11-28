@@ -1599,11 +1599,16 @@ const assertShellFacts = (use: FixtureUse, label: string): void => {
   assert.deepEqual(kinds.slice(0, 3), ['launch-intent', 'spawned', 'started'], label)
   assert.equal(kinds.at(-1), 'quiescent', `${label} ended observed quiescent`)
   assert.ok(
-    kinds.slice(3, -1).length > 0 && kinds.slice(3, -1).every(kind => kind === 'observed'),
+    kinds.slice(3, -1).every(kind => kind === 'observed'),
     `${label} reported only observed process sets between start and quiescence`
   )
+  const finalFact = use.facts.at(-1)
   const lastObserved = use.facts.at(-2)
-  assert.deepEqual(lastObserved, { kind: 'observed', processes: [] }, `${label} observed []`)
+  assert.ok(
+    (finalFact?.kind === 'quiescent' && finalFact.observedEmpty === true) ||
+      (lastObserved?.kind === 'observed' && lastObserved.processes.length === 0),
+    `${label} observed empty process family before quiescence`
+  )
   const [launch] = use.facts
   assert.ok(launch?.kind === 'launch-intent')
   assert.deepEqual(launch.execution, executionOf(use.operation))

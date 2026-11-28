@@ -2,7 +2,7 @@ import { lstatSync, realpathSync, type BigIntStats } from 'node:fs'
 import * as Schema from 'effect/Schema'
 import { unavailable, requireReview, WorkspaceError } from './workspace-domain.ts'
 import { errorText } from './error-text.ts'
-import { native } from './native.ts'
+import { native, type DirectoryObservationsResult } from './native.ts'
 
 export const VolumeUuidSchema = Schema.String.check(Schema.isUUID())
 export const InodeSchema = Schema.String.check(Schema.isPattern(/^(?:0|[1-9][0-9]*)$/))
@@ -43,46 +43,37 @@ const resolvedPath = (path: string): string => {
   }
 }
 
-interface NativeObservation {
-  readonly device: string
-  readonly inode: string
-  readonly volumeUuid: string
-}
-
-const nativeObservation = (path: string): NativeObservation => {
-  try {
-    const [device, inode, volumeUuid] = native().observeDirectory(path)
-    return { device, inode, volumeUuid }
-  } catch (cause) {
-    throw physicalError(path, cause)
-  }
-}
-
 const noncanonicalIdentityPathText = (path: string): string =>
   `Filesystem identity path is no longer canonical: ${path}`
 
 export const observePhysicalIdentities = (
   paths: readonly string[]
-): readonly PhysicalObservation[] =>
-  paths.map(path => {
-    const before = directoryStat(path)
-    if (resolvedPath(path) !== path) requireReview(noncanonicalIdentityPathText(path))
-    const observed = nativeObservation(path)
-    const after = directoryStat(path)
-    if (
-      String(before.dev) !== observed.device ||
-      String(before.ino) !== observed.inode ||
-      String(after.dev) !== observed.device ||
-      String(after.ino) !== observed.inode ||
-      resolvedPath(path) !== path
-    )
-      requireReview(`Filesystem object changed during identity observation: ${path}`)
-    const identity = Schema.decodeSync(FileIdentitySchema)({
-      volumeUuid: observed.volumeUuid,
-      inode: observed.inode,
-    })
-    return { identity, device: observed.device }
-  })
+): readonly PhysicalObservation[] => {
+  if (paths.length === 0) return []
+  let raw: DirectoryObservationsResult
+  try {
+    raw = native().observeDirectories(paths)
+  } catch (cause) {
+    throw physicalError(paths[0] ?? '', cause)
+  }
+  if ('kind' in raw) {
+    const failedPath = paths[raw.index] ?? paths[0] ?? ''
+    switch (raw.kind) {
+      case 'not-directory':
+        return requireReview(`Filesystem identity path is not a real directory: ${failedPath}`)
+      case 'noncanonical':
+        return requireReview(noncanonicalIdentityPathText(failedPath))
+      case 'changed':
+        return requireReview(`Filesystem object changed during identity observation: ${failedPath}`)
+      case 'unavailable':
+        throw physicalError(failedPath, raw.message ?? 'unknown error')
+    }
+  }
+  return raw.map(([device, inode, volumeUuid]) => ({
+    identity: Schema.decodeSync(FileIdentitySchema)({ volumeUuid, inode }),
+    device,
+  }))
+}
 
 export const observeDevice = (path: string): string => {
   const stat = directoryStat(path)

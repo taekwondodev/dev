@@ -213,14 +213,11 @@ export const putTask = (db: DatabaseSync, value: TaskRecord): void => {
   )
 }
 export const saveTask = (db: DatabaseSync, value: TaskRecord): void => {
-  statement(db, 'UPDATE tasks SET revision=?, payload=? WHERE id=? AND revision=?').run(
-    value.revision,
-    encode(value),
-    value.id,
-    value.revision - 1
-  )
-  if (numberField(first(db, 'SELECT changes() AS count'), 'count') !== 1)
-    requireReview(`Task record changed concurrently: ${value.id}`)
+  const result = statement(
+    db,
+    'UPDATE tasks SET revision=?, payload=? WHERE id=? AND revision=?'
+  ).run(value.revision, encode(value), value.id, value.revision - 1)
+  if (Number(result.changes) !== 1) requireReview(`Task record changed concurrently: ${value.id}`)
 }
 export const getWorkspace = (db: DatabaseSync, id: string): WorkspaceRecord | undefined => {
   const row = first(
@@ -303,12 +300,11 @@ export const putReservation = (db: DatabaseSync, value: ReservationRecord): void
 }
 
 export const deleteReservation = (db: DatabaseSync, value: ReservationRecord): void => {
-  statement(db, 'DELETE FROM reservations WHERE id=? AND workspace_id=? AND revision=?').run(
-    value.id,
-    value.workspaceId,
-    value.revision
-  )
-  if (numberField(first(db, 'SELECT changes() AS count'), 'count') !== 1)
+  const result = statement(
+    db,
+    'DELETE FROM reservations WHERE id=? AND workspace_id=? AND revision=?'
+  ).run(value.id, value.workspaceId, value.revision)
+  if (Number(result.changes) !== 1)
     requireReview(`The task changed before dev recorded release: ${value.id}`)
   statement(db, "DELETE FROM uses WHERE workspace_id=? AND stage='quiescent'").run(
     value.workspaceId
@@ -345,7 +341,7 @@ export const deleteUses = (db: DatabaseSync, ids: readonly WorkspaceId[]): void 
   for (const id of ids) statement(db, 'DELETE FROM uses WHERE id=?').run(id)
 }
 export const saveWorkspace = (db: DatabaseSync, value: WorkspaceRecord): void => {
-  statement(
+  const result = statement(
     db,
     'UPDATE workspaces SET path_key=?,path=?,origin=?,status=?,revision=?,payload=? WHERE id=? AND revision=?'
   ).run(
@@ -358,11 +354,11 @@ export const saveWorkspace = (db: DatabaseSync, value: WorkspaceRecord): void =>
     value.id,
     value.revision - 1
   )
-  if (numberField(first(db, 'SELECT changes() AS count'), 'count') !== 1)
+  if (Number(result.changes) !== 1)
     requireReview(`Checkout record changed concurrently: ${value.id}`)
 }
 export const updateReservation = (db: DatabaseSync, value: ReservationRecord): void => {
-  statement(
+  const result = statement(
     db,
     'UPDATE reservations SET task_id=?,acquisition_id=?,revision=?,payload=? WHERE id=? AND workspace_id=? AND revision=?'
   ).run(
@@ -374,7 +370,7 @@ export const updateReservation = (db: DatabaseSync, value: ReservationRecord): v
     value.workspaceId,
     value.revision - 1
   )
-  if (numberField(first(db, 'SELECT changes() AS count'), 'count') !== 1)
+  if (Number(result.changes) !== 1)
     requireReview(`Checkout hold changed concurrently or disappeared: ${value.id}`)
 }
 const BINDING_ROW = 'SELECT conversation_key,workspace_id,task_id,revision,payload FROM bindings'
@@ -458,7 +454,7 @@ export const saveUse = (db: DatabaseSync, value: UseRecord): void => {
       value.id,
       `Cannot record the end of checkout use ${value.id}`
     )
-  statement(
+  const result = statement(
     db,
     'UPDATE uses SET workspace_id=?,task_id=?,reservation_id=?,acquisition_id=?,access=?,stage=?,within_use_id=?,revision=?,payload=? WHERE id=? AND revision=?'
   ).run(
@@ -474,8 +470,7 @@ export const saveUse = (db: DatabaseSync, value: UseRecord): void => {
     value.id,
     value.revision - 1
   )
-  if (numberField(first(db, 'SELECT changes() AS count'), 'count') !== 1)
-    requireReview(`Dev lost track of checkout access: ${value.id}`)
+  if (Number(result.changes) !== 1) requireReview(`Dev lost track of checkout access: ${value.id}`)
 }
 const OPERATION_ROW = 'SELECT id,kind,phase,workspace_id,task_id,revision,payload FROM operations'
 const recordedOperation = (row: SqlRow): OperationRecord => {
@@ -512,7 +507,7 @@ export const putOperation = (db: DatabaseSync, value: OperationRecord): void => 
   )
 }
 export const saveOperation = (db: DatabaseSync, value: OperationRecord): void => {
-  statement(
+  const result = statement(
     db,
     'UPDATE operations SET kind=?,phase=?,workspace_id=?,task_id=?,revision=?,created_at=?,payload=? WHERE id=?'
   ).run(
@@ -525,8 +520,7 @@ export const saveOperation = (db: DatabaseSync, value: OperationRecord): void =>
     encode(value),
     value.id
   )
-  if (numberField(first(db, 'SELECT changes() AS count'), 'count') !== 1)
-    requireReview(`Checkout operation disappeared: ${value.id}`)
+  if (Number(result.changes) !== 1) requireReview(`Checkout operation disappeared: ${value.id}`)
 }
 const operationsWhere = (
   db: DatabaseSync,
@@ -607,6 +601,16 @@ export const getActiveUseRows = (db: DatabaseSync, workspaceIdValue: string): Us
     `${USE_ROW} WHERE workspace_id=? AND stage<>'quiescent' ORDER BY id`,
     workspaceIdValue
   ).map(recordedUse)
+export const hasForeignActiveWriter = (
+  db: DatabaseSync,
+  workspaceIdValue: string,
+  ownLeaseIds: ReadonlyMap<WorkspaceId, unknown>
+): boolean =>
+  rows(
+    db,
+    "SELECT id FROM uses WHERE workspace_id=? AND access='write' AND stage<>'quiescent'",
+    workspaceIdValue
+  ).some(row => !ownLeaseIds.has(WorkspaceId.make(textField(row, 'id'))))
 export const activeDependentUses = (db: DatabaseSync, useIdValue: string): UseRecord[] =>
   rows(db, `${USE_ROW} WHERE within_use_id=? AND stage<>'quiescent' ORDER BY id`, useIdValue).map(
     recordedUse

@@ -258,10 +258,20 @@ export const inspectWorkspaces = (
     repositoryFilter = authority.findRepository(canonicalGitWorkspace(input.cwd))
     if (repositoryFilter === undefined) return []
   }
-  const repositories =
-    repositoryFilter === undefined
-      ? authority.listRepositories()
-      : authority.listRepositories().filter(repository => repository.id === repositoryFilter)
+  let repositories: readonly { readonly id: WorkspaceId; readonly commonPath: string }[]
+  if (repositoryFilter !== undefined) {
+    repositories = authority
+      .listRepositories()
+      .filter(repository => repository.id === repositoryFilter)
+  } else if (input.taskId === undefined) {
+    repositories = authority.listRepositories()
+  } else {
+    const taskRepoIds = new Set(authority.repositoriesForTask(input.taskId))
+    repositories =
+      taskRepoIds.size === 0
+        ? authority.listRepositories()
+        : authority.listRepositories().filter(repository => taskRepoIds.has(repository.id))
+  }
   const views: WorkspaceView[] = []
   const visibleOperationIds = new Set<string>()
   for (const repository of repositories) {

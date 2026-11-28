@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import {
+  chmodSync,
   copyFileSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -10,6 +12,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -119,6 +122,194 @@ try {
         () => native().renameExclusive(candidate, join(directory, 'absent')),
         /ENOENT|No such file/
       )
+    }
+  )
+  await claim(
+    'observeDirectories validates canonical real directories and rejects non-directories, symlinks, noncanonical paths and missing targets',
+    async () => {
+      const { native } = await import('../src/native.ts')
+      const directory = join(root, 'observe')
+      const childDir = join(directory, 'nested')
+      mkdirSync(childDir, { recursive: true, mode: 0o700 })
+      const observed = native().observeDirectories([directory, childDir])
+      if ('kind' in observed) throw new Error(`unexpected error: ${JSON.stringify(observed)}`)
+      assert.equal(observed.length, 2)
+      const checkObserved = (index: number, target: string) => {
+        const stat = lstatSync(target, { bigint: true })
+        const tuple = observed[index]
+        if (tuple === undefined) throw new Error(`missing tuple at ${index}`)
+        assert.equal(tuple[0], String(stat.dev))
+        assert.equal(tuple[1], String(stat.ino))
+        assert.match(tuple[2], /^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$/)
+      }
+      checkObserved(0, directory)
+      checkObserved(1, childDir)
+      const regularFile = join(directory, 'plain.txt')
+      writeFileSync(regularFile, 'plain')
+      assert.deepEqual(native().observeDirectories([directory, regularFile]), {
+        kind: 'not-directory',
+        index: 1,
+      })
+      const dirLink = join(directory, 'dir-link')
+      symlinkSync(childDir, dirLink)
+      assert.deepEqual(native().observeDirectories([dirLink]), {
+        kind: 'not-directory',
+        index: 0,
+      })
+      const nestedViaLink = join(dirLink, 'leaf')
+      mkdirSync(join(childDir, 'leaf'))
+      assert.deepEqual(native().observeDirectories([nestedViaLink]), {
+        kind: 'noncanonical',
+        index: 0,
+      })
+      assert.deepEqual(native().observeDirectories([`${childDir}/`]), {
+        kind: 'noncanonical',
+        index: 0,
+      })
+      const missing = native().observeDirectories([join(directory, 'missing-dir')])
+      assert.ok('kind' in missing && missing.kind === 'unavailable' && missing.index === 0)
+    }
+  )
+
+  await claim(
+    'verifySqliteFiles enforces parent privacy, regular single-link files, private sidecars and exact uid validation',
+    async () => {
+      const { native } = await import('../src/native.ts')
+      const uid = process.getuid?.() ?? 0
+      const base = join(root, 'sqlite-verify')
+      const privateDir = join(base, 'private')
+      mkdirSync(privateDir, { recursive: true, mode: 0o700 })
+      chmodSync(privateDir, 0o700)
+      const dbPath = join(privateDir, 'records.sqlite')
+      writeFileSync(dbPath, 'fixture', { mode: 0o600 })
+      chmodSync(dbPath, 0o600)
+      const stat = lstatSync(dbPath, { bigint: true })
+      assert.deepEqual(native().verifySqliteFiles(dbPath, uid, privateDir), {
+        ok: true,
+        identity: `${stat.dev}:${stat.ino}`,
+      })
+      assert.throws(() => native().verifySqliteFiles(dbPath, Number.NaN, privateDir))
+      assert.throws(() => native().verifySqliteFiles(dbPath, -1, privateDir))
+      assert.deepEqual(native().verifySqliteFiles(dbPath, uid, join(base, 'no-such-dir')), {
+        ok: false,
+        kind: 'dir-missing',
+        target: join(base, 'no-such-dir'),
+      })
+      const parentLink = join(base, 'dir-link')
+      symlinkSync(privateDir, parentLink)
+      assert.deepEqual(native().verifySqliteFiles(dbPath, uid, parentLink), {
+        ok: false,
+        kind: 'dir-unsafe',
+        target: parentLink,
+      })
+      const publicDir = join(base, 'public')
+      mkdirSync(publicDir, { mode: 0o755 })
+      chmodSync(publicDir, 0o755)
+      assert.deepEqual(native().verifySqliteFiles(dbPath, uid, publicDir), {
+        ok: false,
+        kind: 'dir-not-private',
+        target: publicDir,
+      })
+      const missingDb = join(privateDir, 'missing.sqlite')
+      assert.deepEqual(native().verifySqliteFiles(missingDb, uid, privateDir), {
+        ok: false,
+        kind: 'missing',
+        target: missingDb,
+      })
+      const dbLink = join(privateDir, 'link.sqlite')
+      symlinkSync(dbPath, dbLink)
+      assert.deepEqual(native().verifySqliteFiles(dbLink, uid, privateDir), {
+        ok: false,
+        kind: 'file-unsafe',
+        target: dbLink,
+      })
+      const hardlinked = join(privateDir, 'hardlinked.sqlite')
+      writeFileSync(hardlinked, 'fixture', { mode: 0o600 })
+      chmodSync(hardlinked, 0o600)
+      linkSync(hardlinked, join(privateDir, 'hardlinked-alias.sqlite'))
+      assert.deepEqual(native().verifySqliteFiles(hardlinked, uid, privateDir), {
+        ok: false,
+        kind: 'file-unsafe',
+        target: hardlinked,
+      })
+      const publicDb = join(privateDir, 'public.sqlite')
+      writeFileSync(publicDb, 'fixture', { mode: 0o644 })
+      chmodSync(publicDb, 0o644)
+      assert.deepEqual(native().verifySqliteFiles(publicDb, uid, privateDir), {
+        ok: false,
+        kind: 'file-not-private',
+        target: publicDb,
+      })
+      const walPath = `${dbPath}-wal`
+      writeFileSync(walPath, 'wal', { mode: 0o644 })
+      chmodSync(walPath, 0o644)
+      assert.deepEqual(native().verifySqliteFiles(dbPath, uid, privateDir), {
+        ok: false,
+        kind: 'sidecar-unsafe',
+        target: walPath,
+      })
+      rmSync(walPath)
+      const shmPath = `${dbPath}-shm`
+      symlinkSync(dbPath, shmPath)
+      assert.deepEqual(native().verifySqliteFiles(dbPath, uid, privateDir), {
+        ok: false,
+        kind: 'sidecar-unsafe',
+        target: shmPath,
+      })
+    }
+  )
+
+  await claim(
+    'withNativeAddon propagates a validated token on cold boot, clears DEV_NATIVE_ADDON on adoption, and rejects stale or mismatched tokens',
+    () => {
+      const checkout = join(root, 'addon-env')
+      const entry = copySources(checkout)
+      const parentScript = `
+        const { withNativeAddon, ensureNative } = await import(${JSON.stringify(entry)})
+        const env = withNativeAddon({})
+        console.log(JSON.stringify({ token: env.DEV_NATIVE_ADDON, artifact: ensureNative() }))
+      `
+      const parentOut = JSON.parse(
+        execFileSync(process.execPath, ['--input-type=module', '-e', parentScript], {
+          encoding: 'utf8',
+        })
+      ) as { token: string; artifact: string }
+      assert.ok(parentOut.token.length > 0)
+      const parsed = JSON.parse(parentOut.token) as { path: string; node: string; flags: string }
+      assert.equal(parsed.path, parentOut.artifact)
+      const childScript = `
+        const { ensureNative } = await import(${JSON.stringify(entry)})
+        console.log(JSON.stringify({ remaining: process.env.DEV_NATIVE_ADDON ?? null, artifact: ensureNative() }))
+      `
+      const childOut = JSON.parse(
+        execFileSync(process.execPath, ['--input-type=module', '-e', childScript], {
+          env: { ...process.env, DEV_NATIVE_ADDON: parentOut.token },
+          encoding: 'utf8',
+        })
+      ) as { remaining: string | null; artifact: string }
+      assert.equal(childOut.remaining, null)
+      assert.equal(childOut.artifact, parentOut.artifact)
+
+      const staleArtifact = join(checkout, '.dev/native/dev-native-0000000000000000.node')
+      writeFileSync(staleArtifact, 'stale')
+      const staleToken = JSON.stringify({ ...parsed, path: staleArtifact, node: '0.0.0' })
+      const staleOut = JSON.parse(
+        execFileSync(process.execPath, ['--input-type=module', '-e', childScript], {
+          env: { ...process.env, DEV_NATIVE_ADDON: staleToken },
+          encoding: 'utf8',
+        })
+      ) as { remaining: string | null; artifact: string }
+      assert.equal(staleOut.remaining, null)
+      assert.equal(staleOut.artifact, parentOut.artifact)
+
+      const rawPathOut = JSON.parse(
+        execFileSync(process.execPath, ['--input-type=module', '-e', childScript], {
+          env: { ...process.env, DEV_NATIVE_ADDON: staleArtifact },
+          encoding: 'utf8',
+        })
+      ) as { remaining: string | null; artifact: string }
+      assert.equal(rawPathOut.remaining, null)
+      assert.equal(rawPathOut.artifact, parentOut.artifact)
     }
   )
   console.log(JSON.stringify({ result: 'passed', checks: passed }, null, 2))

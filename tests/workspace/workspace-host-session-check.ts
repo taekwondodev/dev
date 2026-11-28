@@ -2377,6 +2377,73 @@ try {
     }
   )
   await claim(
+    'unconsumed pre-admitted bash calls and early-aborted user_bash invocations settle their opaque use without leaking active uses or blocking handoff',
+    async () => {
+      const shellRepo = join(fixture, 'shell-settle')
+      mkdirSync(shellRepo)
+      git(['init', '--quiet', '-b', 'main'], shellRepo)
+      git(['config', 'user.email', 'host-session@example.invalid'], shellRepo)
+      git(['config', 'user.name', 'host session check'], shellRepo)
+      writeFileSync(join(shellRepo, 'AGENTS.md'), 'shell settle fixture\n')
+      git(['add', 'AGENTS.md'], shellRepo)
+      git(['commit', '--quiet', '-m', 'shell settle fixture'], shellRepo)
+      const { offline: shellModel } = await offlineScript('host-session-shell-settle', [])
+      const shellManager = pi.SessionManager.create(shellRepo, sessionDir)
+      const shellAttached = await lifecycle.attach({
+        conversation: conversationAt(shellManager),
+        cwd: shellRepo,
+      })
+      const openedShell = await openLeadHost({
+        attachment: shellAttached.effect,
+        manager: shellManager,
+        offline: shellModel,
+        cwd: shellRepo,
+      })
+      try {
+        const blockedCall = await openedShell.runtime.session.extensionRunner.emitToolCall({
+          type: 'tool_call',
+          toolName: 'bash',
+          toolCallId: 'unconsumed-bash',
+          input: { command: 'true' },
+        })
+        assert.equal(blockedCall?.block, undefined)
+        await openedShell.runtime.session.extensionRunner.emit({
+          type: 'tool_execution_end',
+          toolCallId: 'unconsumed-bash',
+          toolName: 'bash',
+          result: { content: [], details: undefined },
+          isError: true,
+        })
+
+        const userBash = await openedShell.runtime.session.extensionRunner.emitUserBash({
+          type: 'user_bash',
+          command: 'true',
+          excludeFromContext: false,
+          cwd: shellRepo,
+        })
+        assert.ok(userBash?.operations !== undefined)
+        const aborted = new AbortController()
+        aborted.abort()
+        await assert.rejects(
+          userBash.operations.exec('true', shellRepo, {
+            onData: () => undefined,
+            signal: aborted.signal,
+          }),
+          /aborted/
+        )
+
+        const views = await lifecycle.inspect({ cwd: shellRepo })
+        assert.equal(views.length, 1)
+        const activeScoped = (views[0]?.uses ?? []).filter(
+          use => use.effect === 'opaque' && use.stage !== 'quiescent'
+        )
+        assert.deepEqual(activeScoped, [])
+      } finally {
+        await openedShell.close()
+      }
+    }
+  )
+  await claim(
     'the usage profiler, reading the conversations these probes saved, classifies every tool error dev returned in them',
     async () => {
       const saved = await Effect.runPromise(

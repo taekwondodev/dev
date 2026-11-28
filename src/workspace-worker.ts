@@ -17,11 +17,13 @@ import { conversationWorkspaces } from './workspace-conversation.ts'
 import {
   attachmentClosed,
   invalid,
+  sameBinding,
   WorkspaceError,
   type ScopedContinuation,
   type SweepReceipt,
   type SweepRequest,
   type SweepRow,
+  type WorkspaceBinding,
   type WorkspaceId,
   type WriterAdmission,
 } from './workspace-domain.ts'
@@ -54,7 +56,6 @@ import { errorText } from './error-text.ts'
 import { now } from './workspace-platform.ts'
 
 const MAX_ATTACHMENTS = 256
-const MAX_MESSAGE_BYTES = 4 * 1024 * 1024
 const port = parentPort
 
 interface CallbackWaiter {
@@ -66,12 +67,6 @@ const outcomeOf = (cause: unknown): WorkspaceError['outcome'] =>
   cause instanceof WorkspaceError ? cause.outcome : 'unavailable'
 const send = (message: WorkspaceWorkerMessage): void => {
   if (port === null) throw new Error('The dev checkout service thread has no parent port')
-  const encoded = JSON.stringify(message)
-  if (Buffer.byteLength(encoded, 'utf8') > MAX_MESSAGE_BYTES)
-    throw new WorkspaceError({
-      outcome: 'unavailable',
-      message: 'Checkout response exceeded the size limit',
-    })
   port.postMessage(message)
 }
 const failResponse = (id: number, cause: unknown): void => {
@@ -116,11 +111,19 @@ const readersUntil = (deadline: number): EvidenceReaders => ({
 })
 
 const repositoryOf = (authority: WorkspaceAuthority, workspaceId: WorkspaceId): WorkspaceId => {
+  const indexed = authority.repositoryForWorkspace(workspaceId)
+  if (
+    indexed !== undefined &&
+    inDb(authority, indexed, db => getWorkspace(db, workspaceId) !== undefined)
+  )
+    return indexed
   let failure: Error | undefined
   for (const repository of authority.listRepositories()) {
     try {
-      if (inDb(authority, repository.id, db => getWorkspace(db, workspaceId) !== undefined))
+      if (inDb(authority, repository.id, db => getWorkspace(db, workspaceId) !== undefined)) {
+        authority.tryIndexWorkspace(repository.id, workspaceId)
         return repository.id
+      }
     } catch (cause) {
       failure ??= cause instanceof Error ? cause : new Error(errorText(cause))
     }
@@ -205,17 +208,25 @@ if (port !== null && engine !== undefined) {
       }
     })
 
-  let lastBindings = ''
+  const sentBindings = new Map<number, WorkspaceBinding>()
   const refreshBindings = (): void => {
-    const updates = [...attachments].map(([attachmentId, attachment]) => ({
-      attachmentId,
-      binding: attachment.binding,
-    }))
-    const signature = JSON.stringify(updates)
-    if (signature === lastBindings) return
-    lastBindings = signature
-    send({ type: 'bindings', updates })
+    const updates: { readonly attachmentId: number; readonly binding: WorkspaceBinding }[] = []
+    for (const [attachmentId, attachment] of attachments) {
+      const { binding } = attachment
+      const previous = sentBindings.get(attachmentId)
+      if (previous !== undefined && sameBinding(previous, binding)) continue
+      sentBindings.set(attachmentId, binding)
+      updates.push({ attachmentId, binding })
+    }
+    if (updates.length > 0) send({ type: 'bindings', updates })
   }
+
+  const MAY_CHANGE_BINDINGS = new Set<WorkspaceRpcOperation>([
+    'authorize',
+    'authorize-writer',
+    'select',
+    'handoff',
+  ])
 
   const allocationSweep =
     (attachmentId: number, sentAt: number): AllocationSweep =>
@@ -283,7 +294,9 @@ if (port !== null && engine !== undefined) {
         const attachment = await engine.attach(request)
         const attachmentId = ++nextAttachmentId
         attachments.set(attachmentId, attachment)
-        return replyTo('attach', { attachmentId, binding: attachment.binding })
+        const { binding } = attachment
+        sentBindings.set(attachmentId, binding)
+        return replyTo('attach', { attachmentId, binding })
       }
       case 'authorize': {
         const attachment = requireAttachment(request.attachmentId)
@@ -350,6 +363,7 @@ if (port !== null && engine !== undefined) {
         const attachment = attachments.get(request.attachmentId)
         if (attachment === undefined) return replyTo('close-attachment', null)
         attachments.delete(request.attachmentId)
+        sentBindings.delete(request.attachmentId)
         await engine.closeAttachment(attachment)
         return replyTo('close-attachment', null)
       }
@@ -443,7 +457,7 @@ if (port !== null && engine !== undefined) {
       if (request.op === 'close') currentCloseId = id
       const reply = await execute(request, sentAt)
       executionSucceeded = true
-      if (request.op !== 'close') refreshBindings()
+      if (MAY_CHANGE_BINDINGS.has(request.op)) refreshBindings()
       send({ id, ok: true, ...reply })
       if (request.op === 'close') port.close()
     } catch (cause) {

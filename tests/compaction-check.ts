@@ -1221,6 +1221,51 @@ try {
     }
   )
 
+  await claim(
+    'a preparing summary that finishes while an earlier extension awaits a turn_end boundary is fenced, committed and announced',
+    async () => {
+      let blockBoundary = false
+      const entered = deferred<void>()
+      const release = deferred<void>()
+      const rig = await open({
+        before: api => {
+          api.on('turn_end', async () => {
+            if (!blockBoundary) return
+            entered.resolve()
+            await release.promise
+          })
+        },
+      })
+      try {
+        await rig.start()
+        const summary = await rig.summary()
+        rig.hold()
+        const prompt = rig.session.prompt('turn that completes while summary is still preparing')
+        const active = await waitFor('ordinary held turn', () => rig.ordinary[1], {
+          intervalMs: 5,
+        })
+        blockBoundary = true
+        active.finish(81930, 0, 'waiting in earlier turn_end')
+        await entered.promise
+        summary.finish(3, 1, 'READY-DURING-BOUNDARY')
+        await rig.ready()
+        release.resolve()
+        await prompt
+        assert.equal(rig.compactions().length, 1)
+        assert.ok(rig.compactions()[0]?.summary.includes('READY-DURING-BOUNDARY'))
+        assert.equal(rig.announcements.length, 1)
+        const ended = rig.observations().filter(event => event.kind === 'background-ended')
+        assert.equal(ended.length, 1)
+        assert.equal(ended[0]?.outcome.kind, 'applied')
+        if (ended[0]?.outcome.kind === 'applied')
+          assert.equal(ended[0].outcome.placement, 'boundary')
+      } finally {
+        release.resolve()
+        await rig.close()
+      }
+    }
+  )
+
   console.log(JSON.stringify({ checks: passed.length, claims: passed }))
 } finally {
   rmSync(fixture, { recursive: true, force: true })

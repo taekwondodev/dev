@@ -32,6 +32,31 @@ import {
 } from './compaction-observation.ts'
 
 const ADVANCE_TOKENS = 32768
+const NON_PROJECTED_ENTRY_TYPES = new Set([
+  'model_change',
+  'thinking_level_change',
+  'custom',
+  'label',
+  'session_info',
+  'usage',
+])
+const entryDigests = new WeakMap<
+  object,
+  { readonly messages: readonly unknown[]; readonly digest: string }
+>()
+const shallowPreparation = (
+  preparation: Native.CompactionPreparation
+): Native.CompactionPreparation => ({
+  ...preparation,
+  messagesToSummarize: [...preparation.messagesToSummarize],
+  turnPrefixMessages: [...preparation.turnPrefixMessages],
+  fileOps: {
+    read: new Set(preparation.fileOps.read),
+    written: new Set(preparation.fileOps.written),
+    edited: new Set(preparation.fileOps.edited),
+  },
+  settings: { ...preparation.settings },
+})
 const inferenceFailure = (cause: unknown) =>
   new PiError({ message: 'Background compaction inference failed', cause })
 const FileLists = Schema.Struct({
@@ -79,12 +104,21 @@ const fingerprint = (
   const digests: string[] = []
   for (const entry of entries) {
     if (digests.length >= limit) break
-    if (entry.messages.length > 0)
-      digests.push(
-        createHash('sha256')
-          .update(JSON.stringify([entry.sourceEntry.id, entry.messages]))
-          .digest('hex')
-      )
+    if (entry.messages.length === 0) continue
+    const cached = entryDigests.get(entry.sourceEntry)
+    if (
+      cached !== undefined &&
+      cached.messages.length === entry.messages.length &&
+      cached.messages.every((message, index) => message === entry.messages[index])
+    ) {
+      digests.push(cached.digest)
+      continue
+    }
+    const digest = createHash('sha256')
+      .update(JSON.stringify([entry.sourceEntry.id, entry.messages]))
+      .digest('hex')
+    entryDigests.set(entry.sourceEntry, { messages: [...entry.messages], digest })
+    digests.push(digest)
   }
   return digests
 }
@@ -244,12 +278,12 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
 
   const valid = (
     job: Preparation,
-    entries = job.session.sessionManager.buildSessionProjection().entries
+    entries = job.session.sessionManager.buildSessionProjection().entries,
+    branch = job.session.sessionManager.getBranch()
   ): boolean => {
     if (session !== job.session || generation !== job.generation || job.controller.signal.aborted)
       return false
     if (!job.session.autoCompactionEnabled || job.session.isCompacting) return false
-    const branch = job.session.sessionManager.getBranch()
     if (!job.branchIds.every((id, index) => branch[index]?.id === id)) return false
     if (branch.slice(job.branchIds.length).some(entry => entry.type === 'compaction')) return false
     const current = fingerprint(entries, job.projection.length)
@@ -286,14 +320,22 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
     const ready = state
     if (ready.phase !== 'ready' || !ready.job.session.isIdle) return
     const active = ready.job.session
-    if (!valid(ready.job) || !belowNativeThreshold(active)) {
+    const branch = active.sessionManager.getBranch()
+    const projection = active.sessionManager.buildSessionProjection()
+    const { model } = active
+    if (!model || !valid(ready.job, projection.entries, branch)) {
       invalidate('dormant', 'stale-context')
       return
     }
-    const tokensBefore = native.estimateProjectedContextTokens(
-      active.sessionManager.buildSessionProjection(),
-      active.sessionManager.getBranch()
-    ).tokens
+    const settings = active.settingsManager.getCompactionSettings(model)
+    const tokensBefore = native.estimateProjectedContextTokens(projection, branch).tokens
+    const window = virtual.isVirtualModel(model)
+      ? (active.getContextUsage()?.contextWindow ?? model.contextWindow)
+      : model.contextWindow
+    if (!settings.enabled || tokensBefore > window - settings.reserveTokens) {
+      invalidate('dormant', 'stale-context')
+      return
+    }
     state = { phase: 'dormant' }
     const entryId = active.sessionManager.appendCompaction(
       ready.result.summary,
@@ -404,6 +446,31 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
     applyIdle()
   })
 
+  const fastProjectedTokens = (active: AgentSession): number | undefined => {
+    let id = active.sessionManager.getLeafId()
+    let trailingTokens = 0
+    while (id !== null) {
+      const entry = active.sessionManager.getEntry(id)
+      if (entry === undefined) return undefined
+      if (entry.type === 'message') {
+        const { message } = entry
+        if (
+          message.role === 'assistant' &&
+          message.stopReason !== 'aborted' &&
+          message.stopReason !== 'error'
+        ) {
+          const usageTokens = native.calculateContextTokens(message.usage)
+          if (usageTokens > 0) return usageTokens + trailingTokens
+        }
+        trailingTokens += native.estimateTokens(message)
+      } else if (!NON_PROJECTED_ENTRY_TYPES.has(entry.type)) {
+        return undefined
+      }
+      id = entry.parentId
+    }
+    return undefined
+  }
+
   const schedule = () => {
     const active = session
     if (!active || state.phase !== 'dormant' || active.isCompacting) return
@@ -411,10 +478,20 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
     if (!model) return
     const settings = active.settingsManager.getCompactionSettings(model)
     if (!settings.enabled) return
+    const isVirtual = virtual.isVirtualModel(model)
+    if (!isVirtual) {
+      const threshold = model.contextWindow - settings.reserveTokens
+      const quickTokens = fastProjectedTokens(active)
+      if (
+        quickTokens !== undefined &&
+        (quickTokens <= threshold - ADVANCE_TOKENS || quickTokens > threshold)
+      )
+        return
+    }
     const branch = active.sessionManager.getBranch()
     const projection = active.sessionManager.buildSessionProjection()
     const { tokens } = native.estimateProjectedContextTokens(projection, branch)
-    const window = virtual.isVirtualModel(model)
+    const window = isVirtual
       ? (active.getContextUsage()?.contextWindow ?? model.contextWindow)
       : model.contextWindow
     const threshold = window - settings.reserveTokens
@@ -442,10 +519,10 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
       branchIds: branch.map(entry => entry.id),
       projection: projected,
       controller: new AbortController(),
-      preparation: structuredClone(preparation),
-      model: structuredClone(model),
+      preparation: shallowPreparation(preparation),
+      model: { ...model },
       thinkingLevel: active.thinkingLevel,
-      messages: virtual.isVirtualModel(model) ? structuredClone(projection.messages) : [],
+      messages: virtual.isVirtualModel(model) ? [...projection.messages] : [],
       retry: active.settingsManager.getRetrySettings(),
       stream: active.agent.streamFunction,
       providerOptions: {
@@ -510,8 +587,10 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
       return emitEvent(event)
     }
     const emit = runner.emitBoundary.bind(runner)
-    runner.emitBoundary = (event, buildContext) =>
-      Effect.runPromiseWith(services)(
+    runner.emitBoundary = (event, buildContext) => {
+      if (state.phase !== 'ready' && state.phase !== 'preparing' && publication === undefined)
+        return emit(event, buildContext)
+      return Effect.runPromiseWith(services)(
         Effect.gen(function* () {
           takePublication()
           const result = yield* Effect.promise(() => emit(event, buildContext))
@@ -540,6 +619,7 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
           return { ...result, entries, context }
         })
       )
+    }
   }
 
   const factory: ExtensionFactory = pi => {

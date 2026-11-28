@@ -35,10 +35,24 @@ const observationBlock = fixture.processObservationBlock
 if (observationBlock !== undefined) {
   const addon = native()
   const read = addon.processTable
+  const readInfo = addon.processInfo
+  const readFamily = addon.ownedProcessFamily
   Object.defineProperty(addon, 'processTable', {
     value: () => {
       if (existsSync(observationBlock)) throw new Error('fixture process observation failure')
       return read()
+    },
+  })
+  Object.defineProperty(addon, 'processInfo', {
+    value: (pid: number) => {
+      if (existsSync(observationBlock)) throw new Error('fixture process observation failure')
+      return readInfo(pid)
+    },
+  })
+  Object.defineProperty(addon, 'ownedProcessFamily', {
+    value: (pid: number, root: Float64Array | null, rootExited: boolean, known: Float64Array) => {
+      if (existsSync(observationBlock)) throw new Error('fixture process observation failure')
+      return readFamily(pid, root, rootExited, known)
     },
   })
 }
