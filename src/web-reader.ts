@@ -21,9 +21,9 @@ import {
   type WebDocument,
 } from './web-documents.ts'
 import {
+  BLOCKED_STATUSES,
   decodeBody,
-  extractHtml,
-  loadDom,
+  extractHtmlAsync,
   extractMarkdown,
   extractText,
   needsRendering,
@@ -118,6 +118,13 @@ const cancellable = <A, E>(
   signal: AbortSignal | undefined
 ): Effect.Effect<A, E | ReadCancelled> => Effect.raceFirst(effect, untilCancelled(signal))
 
+const isHtmlResponse = (contentType: string | undefined, text: string): boolean => {
+  const type = contentType ?? ''
+  return (
+    type === 'text/html' || type === 'application/xhtml+xml' || /^\s*<(!doctype|html)/i.test(text)
+  )
+}
+
 export const makeWebReader = Effect.fnUntraced(function* (
   options: WebReaderOptions
 ): Effect.fn.Return<WebReader, never, Scope.Scope> {
@@ -136,9 +143,10 @@ export const makeWebReader = Effect.fnUntraced(function* (
     cancellable(options.renderer.render(url, limits.maxBytes), signal)
 
   const staticDocument = Effect.fnUntraced(function* (
-    response: FetchedResponse
+    response: FetchedResponse,
+    decodedText?: string
   ): Effect.fn.Return<{ readonly document: WebDocument; readonly renderable: boolean }> {
-    const text = decodeBody(response.body, response.charset, response.contentType)
+    const text = decodedText ?? decodeBody(response.body, response.charset, response.contentType)
     const limitations: string[] = []
     const status = statusLimitation(response.status)
     if (status !== undefined) limitations.push(status)
@@ -151,13 +159,9 @@ export const makeWebReader = Effect.fnUntraced(function* (
     if (type === 'text/markdown' || type === 'text/x-markdown') {
       method = 'markdown'
       extracted = extractMarkdown(text, base)
-    } else if (
-      type === 'text/html' ||
-      type === 'application/xhtml+xml' ||
-      /^\s*<(!doctype|html)/i.test(text)
-    ) {
+    } else if (isHtmlResponse(response.contentType, text)) {
       method = 'html'
-      extracted = extractHtml(yield* loadDom, text, base)
+      extracted = yield* extractHtmlAsync(text, base)
       renderable = needsRendering(text, extracted.text, response.status)
     } else {
       method = 'text'
@@ -187,7 +191,7 @@ export const makeWebReader = Effect.fnUntraced(function* (
     signal: AbortSignal | undefined
   ): Effect.fn.Return<WebDocument, BrowserFailure | ReadCancelled> {
     const rendered = yield* renderWithBrowser(requestedUrl, signal)
-    const extracted = extractHtml(yield* loadDom, rendered.html, rendered.finalUrl)
+    const extracted = yield* extractHtmlAsync(rendered.html, rendered.finalUrl)
     const limitations = [...priorLimitations]
     if (rendered.blockedRequests > 0)
       limitations.push(`Blocked requests to non-public addresses: ${rendered.blockedRequests}.`)
@@ -227,7 +231,6 @@ export const makeWebReader = Effect.fnUntraced(function* (
     url: string,
     signal: AbortSignal | undefined
   ): Effect.fn.Return<WebDocument, ReadFailure> {
-    yield* Effect.forkChild(loadDom)
     const fetched = yield* fetchStatic(url, signal)
     if (fetched.kind === 'escalate')
       return yield* browserDocument(
@@ -235,15 +238,31 @@ export const makeWebReader = Effect.fnUntraced(function* (
         [`Fetch without Chrome failed: ${fetched.error.message}`],
         signal
       )
-    const { document, renderable } = yield* staticDocument(fetched.response)
+    const { response } = fetched
+    const decodedText = decodeBody(response.body, response.charset, response.contentType)
+    const type = response.contentType ?? ''
+    if (
+      BLOCKED_STATUSES.has(response.status) &&
+      type !== 'text/markdown' &&
+      type !== 'text/x-markdown' &&
+      isHtmlResponse(response.contentType, decodedText)
+    ) {
+      const escalation = `HTTP ${response.status} without Chrome; Chrome loaded the page instead.`
+      return yield* browserDocument(url, [escalation], signal).pipe(
+        Effect.catchTag(['BrowserError', 'BrowserProfileError'], error =>
+          Effect.map(staticDocument(response, decodedText), ({ document }) => ({
+            ...document,
+            limitations: [
+              ...document.limitations,
+              `Text may be incomplete. Chrome unavailable: ${error.message}`,
+            ],
+          }))
+        )
+      )
+    }
+    const { document, renderable } = yield* staticDocument(response, decodedText)
     if (!renderable) return document
-    const escalation =
-      document.status === 401 ||
-      document.status === 403 ||
-      document.status === 429 ||
-      document.status === 503
-        ? `HTTP ${document.status} without Chrome; Chrome loaded the page instead.`
-        : `Too little text without Chrome (HTTP ${document.status}); Chrome loaded the page instead.`
+    const escalation = `Too little text without Chrome (HTTP ${document.status}); Chrome loaded the page instead.`
     return yield* browserDocument(url, [escalation], signal).pipe(
       Effect.catchTag(['BrowserError', 'BrowserProfileError'], error =>
         Effect.succeed({
