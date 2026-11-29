@@ -34,9 +34,9 @@ A continuation reads more of the same saved text without fetching again. If the 
 
 ## Shared browser lifecycle
 
-Dev runs one browser service per data home. Concurrent reads from one or multiple conversations share its render-slot pool with work-conserving fairness: an uncontended client can use all available render slots in parallel while competing clients share capacity fairly. Cancelling a read or closing a conversation leaves other reads alone. If Chrome or the service fails, pending reads can fail without being retried.
+Dev runs one browser service per data home. Reads from one or several conversations can run in parallel up to the shared render limit, and competing conversations share capacity fairly. Cancelling a read or closing a conversation leaves other reads alone. If Chrome or the service fails, pending reads can fail without being retried.
 
-Chrome closes after three idle minutes and reopens on demand. When the last reader disconnects, the service waits through a 120-second grace period so a subsequent session can reuse the warm service and Chrome instance, then closes Chrome and exits. Dev refreshes the copy before each launch. If Chrome locks its cookie database or a refresh fails, dev reports the error rather than opening an incomplete copy.
+Chrome closes after three idle minutes and reopens on demand. When the last reader disconnects, the service waits through a two-minute grace period so a subsequent session can reuse the warm service and Chrome instance, then closes Chrome and exits. Dev refreshes the copy before each launch. If Chrome locks its cookie database or a refresh fails, dev reports the error rather than opening an incomplete copy.
 
 If dev cannot verify that Chrome stopped, it keeps the profile locked and reports why in `dev browser status`. A later Chrome read or revoke retries shutdown. If dev missed the main process's identity at launch, it waits for Chrome's process group to empty without force-stopping its helpers. If the service dies, the OS frees the locks, but Chrome may still be running. The leftover record blocks a restart, refresh or deletion. Follow the recovery steps below.
 

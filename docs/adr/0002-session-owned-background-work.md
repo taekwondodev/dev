@@ -12,7 +12,7 @@ Leaves report to their coordinator. Completion is enforced by the runner/control
 
 Separate processes alone establish neither reasoning quality nor an OS sandbox. Read-only tools and workspace admission constrain cooperating participants; the POSIX process adapter cannot guarantee cleanup of arbitrary daemonized descendants.
 
-After a lead session's first agent delegation, the controller lazily pre-warms at most one idle standby child (`DEV_WORK_STANDBY=1`) in a neutral directory with Pi and child runtime modules preloaded ([#394](https://github.com/taekwondodev/dev/issues/394)). The next delegation claims that standby by sending its `start` request—which changes directory into the attempt's checkout and attaches private `0o600` log streams—discarding it if environment inputs differ and terminating it on session close or provider exhaustion. This removes cold Pi-import latency on sequential delegations without introducing a cross-session daemon or worker fleet.
+After a lead session's first agent delegation, the controller lazily pre-warms at most one idle standby child in a neutral directory with Pi and child runtime modules preloaded ([#394](https://github.com/taekwondodev/dev/issues/394)). The next delegation claims that standby by sending its `start` request, which changes into the attempt's checkout and attaches private log streams. The controller discards the standby if environment inputs differ, and terminates and reaps it on session close or provider exhaustion. This removes cold Pi-import latency on sequential delegations without introducing a cross-session daemon or worker fleet.
 
 ## Conversation-owned delivery
 
