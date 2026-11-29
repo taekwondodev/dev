@@ -125,7 +125,7 @@ interface Verification {
   readonly installScripts: Option.Option<readonly string[]>
 }
 
-export interface Upgrade {
+interface Upgrade {
   readonly branch: { readonly name: string; readonly detached: boolean }
   readonly verified: { readonly commit: string; readonly upgraded: boolean }
   readonly pins: { readonly from: PiVersion; readonly to: PiVersion }
@@ -134,7 +134,7 @@ export interface Upgrade {
   readonly verification: Verification
 }
 
-export interface Detail {
+interface Detail {
   readonly docs: boolean
   readonly tail: number
 }
@@ -657,12 +657,15 @@ const howToFix = (upgrade: Upgrade): string => {
   return `Fix \`${name}\` in any worktree of the dev checkout that ran \`npm run pi:update\`. In a separate worktree, first run \`git fetch origin ${name}\`, \`git switch --detach origin/${name}\`, \`npm ci --ignore-scripts\` and \`${candidatePrefix(upgrade)}npm run types:pi\`; its \`.dev/upgrade/worktree\` is already prepared.${candidatePrefix(upgrade) === '' ? '' : ' Do not run the commands below while `npm run pi:update` runs: it rebuilds the Pi candidate they use.'} Push with \`git push origin HEAD:${name}\`, then run \`npm run pi:update\` again from that dev checkout: it re-verifies this pull request and replaces this report. It refuses while a dev session is open in \`.dev/upgrade/worktree\`; quit that session first.`
 }
 
+const fixSteps = (upgrade: Upgrade): readonly string[] =>
+  isGreen(upgrade) ? [] : [howToFix(upgrade)]
+
 const beforeMerging = (upgrade: Upgrade, tail: number): readonly string[] => {
   const failed = failures(upgrade.verification)
   const scripts = Option.getOrElse(upgrade.verification.installScripts, () => [])
   if (failed.length === 0 && scripts.length === 0) return []
   return [
-    failed.length === 0 ? '### Before merging' : `### Before merging\n\n${howToFix(upgrade)}`,
+    ['### Before merging', ...fixSteps(upgrade)].join('\n\n'),
     ...failed.map(result =>
       [
         `#### \`${result.step}\` failed`,
@@ -771,9 +774,6 @@ export const renderReport = (upgrade: Upgrade, detail: Detail, date: string): st
   ].join('\n\n')}\n`
 }
 
-const overflowNote =
-  'The full report exceeds the pull request body limit. It is saved in `.dev/upgrade/report.md` of the installation that ran `npm run pi:update`.'
-
 const fittedBody = (upgrade: Upgrade, date: string): string => {
   const details: readonly Detail[] = [
     { docs: true, tail: 60 },
@@ -787,9 +787,10 @@ const fittedBody = (upgrade: Upgrade, date: string): string => {
   }
   return `${[
     ...renderSummary(upgrade),
-    failures(upgrade.verification).length === 0
-      ? overflowNote
-      : `${howToFix(upgrade)}\n\n${overflowNote}`,
+    [
+      ...fixSteps(upgrade),
+      'The full report exceeds the pull request body limit. It is saved in `.dev/upgrade/report.md` of the installation that ran `npm run pi:update`.',
+    ].join('\n\n'),
     afterMerging(upgrade),
     verifiedLine(upgrade, date),
   ].join('\n\n')}\n`

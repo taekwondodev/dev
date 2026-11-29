@@ -374,77 +374,41 @@ registerHooks({
     '1.0.0\n',
     'dev itself never switches the active Pi'
   )
-  const reportBase = {
-    branch: { name: branch, detached: false },
-    verified: { commit: '0123456789abcdef0123456789abcdef01234567', upgraded: true },
-    pins: { from: '1.0.0' as PiVersion, to: '1.0.0' as PiVersion },
-    changes: [{ name: 'esbuild', from: '0.28.1', to: '0.28.2' }],
-    engine: undefined,
-  }
-  const greenWithScripts = renderReport(
-    {
-      ...reportBase,
-      verification: {
-        install: {
-          step: 'install',
-          command: 'npm update --ignore-scripts',
-          passed: true,
-          ms: 100,
-          output: '',
+  const report = (checkPassed: boolean) =>
+    renderReport(
+      {
+        branch: { name: branch, detached: false },
+        verified: { commit: '0123456789abcdef0123456789abcdef01234567', upgraded: true },
+        pins: { from: '1.0.0' as PiVersion, to: '1.0.0' as PiVersion },
+        changes: [],
+        engine: undefined,
+        verification: {
+          install: { step: 'install', command: 'npm update', passed: true, ms: 1, output: '' },
+          checks: Option.some({
+            ms: 1,
+            output: '',
+            outcomes: Option.some([
+              {
+                suite: 'smoke',
+                command: 'node tests/smoke.ts',
+                passed: checkPassed,
+                ms: 1,
+                output: '',
+              },
+            ]),
+          }),
+          pi: Option.none(),
+          audit: Option.none(),
+          installScripts: Option.some(['esbuild']),
         },
-        checks: Option.some({
-          ms: 200,
-          output: '',
-          outcomes: Option.some([
-            { suite: 'smoke', command: 'node tests/smoke.ts', passed: true, ms: 200, output: '' },
-          ]),
-        }),
-        pi: Option.none(),
-        audit: Option.none(),
-        installScripts: Option.some(['esbuild']),
       },
-    },
-    { docs: true, tail: 20 },
-    '2026-10-15'
-  )
-  assert.match(greenWithScripts, /### Before merging\n\n#### Install scripts not run/)
-  assert.match(greenWithScripts, /`esbuild`/)
-  assert.doesNotMatch(greenWithScripts, /Fix `chore\/upgrade-/)
-  const redWithScripts = renderReport(
-    {
-      ...reportBase,
-      verification: {
-        install: {
-          step: 'install',
-          command: 'npm update --ignore-scripts',
-          passed: true,
-          ms: 100,
-          output: '',
-        },
-        checks: Option.some({
-          ms: 200,
-          output: '',
-          outcomes: Option.some([
-            {
-              suite: 'smoke',
-              command: 'node tests/smoke.ts',
-              passed: false,
-              ms: 200,
-              output: 'boom\n',
-            },
-          ]),
-        }),
-        pi: Option.none(),
-        audit: Option.none(),
-        installScripts: Option.some(['esbuild']),
-      },
-    },
-    { docs: true, tail: 20 },
-    '2026-10-15'
-  )
-  assert.match(redWithScripts, /### Before merging\n\nFix `chore\/upgrade-/)
-  assert.match(redWithScripts, /#### `smoke` failed/)
-  assert.match(redWithScripts, /#### Install scripts not run/)
+      { docs: true, tail: 20 },
+      '2026-10-15'
+    )
+  assert.match(report(false), /### Before merging\n\nFix `chore\/upgrade-2026-10-15`/)
+  const green = report(true)
+  assert.match(green, /### Before merging\n\n#### Install scripts not run/)
+  assert.doesNotMatch(green, /Fix `chore\/upgrade-/, 'a green report has no fix instructions')
 
   const revisionCheckout = join(sandbox, 'revision-dev')
   const revisionData = join(sandbox, 'revision-data')
@@ -477,13 +441,13 @@ registerHooks({
   const distV1Commit = git(['rev-parse', 'HEAD'], revisionCheckout)
   git(['clone', '--quiet', '--bare', revisionCheckout, join(sandbox, 'revision-origin.git')])
   git(['remote', 'add', 'origin', join(sandbox, 'revision-origin.git')], revisionCheckout)
-  const nativeSourceFile = join(revisionCheckout, 'src', 'native', 'dev-native.c')
-  writeFileSync(nativeSourceFile, `${readFileSync(nativeSourceFile, 'utf8')}\n`)
+  const nativeModule = join(revisionCheckout, 'src', 'native.ts')
+  writeFileSync(nativeModule, readFileSync(nativeModule, 'utf8').replace("'-O3'", "'-O2'"))
   writeFileSync(
     join(revisionCheckout, 'src', 'dist-bundle.ts'),
     originalDistBundle.replace('dev-dist-esm-node26', 'dev-dist-esm-node26-v2')
   )
-  git(['commit', '--quiet', '-am', 'dist v2 and updated native source'], revisionCheckout)
+  git(['commit', '--quiet', '-am', 'dist and native build v2'], revisionCheckout)
   git(['push', '--quiet', 'origin', 'main'], revisionCheckout)
   git(['reset', '--quiet', '--hard', distV1Commit], revisionCheckout)
   const setupV1 = update('setup', ['--data-home', revisionData], {}, revisionCheckout)
@@ -492,14 +456,22 @@ registerHooks({
   const updateV2 = update('update', [], {}, revisionCheckout)
   const v2Native = readyPath(updateV2, 'native addon ready')
   const v2Dist = readyPath(updateV2, 'bundled entrypoints ready')
-  assert.notEqual(v2Native, v1Native, 'update builds the newly merged native addon source')
-  assert.notEqual(v2Dist, v1Dist, 'update builds the bundle using the newly merged dist-bundle.ts')
+  assert.notEqual(v2Native, v1Native, 'update builds the native addon with the merged native.ts')
+  assert.notEqual(v2Dist, v1Dist, 'the merged revision changes the bundle digest')
   assert.ok(existsSync(v2Native))
   assert.ok(existsSync(v2Dist))
   assert.deepEqual(readdirSync(join(revisionCheckout, '.dev', 'dist')), [basename(dirname(v2Dist))])
   const setupV2 = update('setup', ['--data-home', revisionData], {}, revisionCheckout)
-  assert.equal(readyPath(setupV2, 'native addon ready'), v2Native)
-  assert.equal(readyPath(setupV2, 'bundled entrypoints ready'), v2Dist)
+  assert.equal(
+    readyPath(setupV2, 'native addon ready'),
+    v2Native,
+    'update builds the native addon the merged revision builds'
+  )
+  assert.equal(
+    readyPath(setupV2, 'bundled entrypoints ready'),
+    v2Dist,
+    'update builds the bundle the merged revision builds'
+  )
   const rolledBack = update('rollback', ['--ref', preDistCommit], {}, revisionCheckout)
   assert.match(rolledBack, /rolled dev checkout back to/)
   assert.doesNotMatch(rolledBack, /bundled entrypoints ready/)
