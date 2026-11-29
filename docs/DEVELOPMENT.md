@@ -14,7 +14,7 @@ npm start
 
 `npm start` and `npm run dev` work on this checkout; use `--cwd` to work elsewhere. [Linking](launcher.md#maintenance) points the `dev` command at the checkout.
 
-TypeScript sources are strict and erasable, and can run directly through Node type stripping (`DEV_NO_DIST=1`). By default the launcher auto-bundles entrypoints with `esbuild` into content-addressed `.dev/dist/<hash>/` directories and defaults `NODE_COMPILE_CACHE` to `~/Library/Caches/dev/node-compile-cache`; `npm run setup`, `update` and `rollback` prebuild the bundle too. `package.json` owns the Node minimum and the pinned Effect version. Follow the [Effect reading rule](../AGENTS.md#learning-more-about-effect) before writing Effect code.
+TypeScript sources are strict and erasable, and can run directly through Node type stripping (`DEV_NO_DIST=1`). By default the launcher auto-bundles entrypoints with `esbuild` into content-addressed `.dev/dist/<hash>/` directories, which the [maintenance commands](launcher.md#maintenance) prebuild, and uses the [startup cache](launcher.md#startup-cache). `package.json` owns the Node minimum and the pinned Effect version. Follow the [Effect reading rule](../AGENTS.md#learning-more-about-effect) before writing Effect code.
 
 ### Native addon
 
