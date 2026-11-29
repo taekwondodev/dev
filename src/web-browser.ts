@@ -48,7 +48,7 @@ export interface CdpClient {
   readonly closed: Deferred.Deferred<void, BrowserError>
 }
 
-const MAX_CDP_MESSAGE_CHARS = 64 * 1024 * 1024
+const MAX_CDP_MESSAGE_BYTES = 64 * 1024 * 1024
 
 const chromeConnectionFailedText = (cause: unknown): string =>
   `Chrome connection failed: ${errorText(cause)}`
@@ -61,7 +61,8 @@ const makeCdpClient = Effect.fnUntraced(function* (
   const pending = new Map<number, (result: Exit.Exit<unknown, BrowserError>) => void>()
   const listeners = new Set<(event: CdpEvent) => void>()
   let nextId = 0
-  let buffered = ''
+  let pendingChunks: Buffer[] = []
+  let pendingBytes = 0
   const settleAll = (error: BrowserError) => {
     for (const resume of pending.values()) resume(Exit.fail(error))
     pending.clear()
@@ -86,21 +87,44 @@ const makeCdpClient = Effect.fnUntraced(function* (
     }
     for (const listener of listeners) listener(event)
   }
-  input.setEncoding('utf8')
-  input.on('data', (chunk: string) => {
-    buffered += chunk
-    if (buffered.length > MAX_CDP_MESSAGE_CHARS) {
-      settleAll(fail('protocol', 'Chrome connection closed: oversized DevTools message'))
-      input.destroy()
-      return
-    }
-    let separator = buffered.indexOf('\0')
-    while (separator >= 0) {
-      const raw = buffered.slice(0, separator)
-      buffered = buffered.slice(separator + 1)
+  input.on('data', (rawChunk: Buffer | string) => {
+    const chunk = typeof rawChunk === 'string' ? Buffer.from(rawChunk, 'utf8') : rawChunk
+    let offset = 0
+    let separator = chunk.indexOf(0, offset)
+    while (separator !== -1) {
+      const sliceLength = separator - offset
+      if (pendingBytes + sliceLength > MAX_CDP_MESSAGE_BYTES) {
+        pendingChunks = []
+        pendingBytes = 0
+        settleAll(fail('protocol', 'Chrome connection closed: oversized DevTools message'))
+        input.destroy()
+        return
+      }
+      const slice = chunk.subarray(offset, separator)
+      let raw: string
+      if (pendingChunks.length === 0) raw = slice.toString('utf8')
+      else {
+        pendingChunks.push(slice)
+        raw = Buffer.concat(pendingChunks, pendingBytes + sliceLength).toString('utf8')
+        pendingChunks = []
+        pendingBytes = 0
+      }
       const decoded = decodeMessage(raw)
       if (decoded._tag === 'Success') dispatch(decoded.success)
-      separator = buffered.indexOf('\0')
+      offset = separator + 1
+      separator = chunk.indexOf(0, offset)
+    }
+    if (offset < chunk.length) {
+      const tail = chunk.subarray(offset)
+      if (pendingBytes + tail.length > MAX_CDP_MESSAGE_BYTES) {
+        pendingChunks = []
+        pendingBytes = 0
+        settleAll(fail('protocol', 'Chrome connection closed: oversized DevTools message'))
+        input.destroy()
+        return
+      }
+      pendingChunks.push(tail)
+      pendingBytes += tail.length
     }
   })
   input.on('end', () => settleAll(fail('shutdown', 'Chrome closed its DevTools connection')))
@@ -156,6 +180,12 @@ const chromeArguments = (launch: ChromeLaunch): readonly string[] => [
   '--no-service-autorun',
   '--proxy-server=direct://',
   '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+  '--disable-gpu',
+  '--disable-renderer-backgrounding',
+  '--disable-background-timer-throttling',
+  '--disable-backgrounding-occluded-windows',
+  '--disk-cache-size=67108864',
+  '--js-flags=--max-old-space-size=512',
   '--mute-audio',
   '--hide-scrollbars',
   '--window-size=1280,2000',
@@ -367,6 +397,7 @@ const Evaluated = Schema.Struct({
 const PausedRequest = Schema.Struct({
   requestId: Schema.String,
   frameId: Schema.optional(Schema.String),
+  resourceType: Schema.optional(Schema.String),
   request: Schema.Struct({ url: Schema.String }),
 })
 const DetachedEvent = Schema.Struct({ sessionId: Schema.String })
@@ -376,6 +407,7 @@ const AttachedEvent = Schema.Struct({
   targetInfo: Schema.Struct({ targetId: Schema.String, type: Schema.String }),
 })
 const FrameAttachedEvent = Schema.Struct({ frameId: Schema.String })
+const NetworkRequestEvent = Schema.Struct({ requestId: Schema.String })
 const ResponseReceived = Schema.Struct({
   type: Schema.String,
   frameId: Schema.optional(Schema.String),
@@ -398,6 +430,18 @@ const decode = <T>(schema: Schema.Decoder<T>) => {
   }
 }
 
+const decodeAttached = decode(Attached)
+const decodeCreated = decode(Created)
+const decodeEvaluated = decode(Evaluated)
+const decodePausedRequest = decode(PausedRequest)
+const decodeAttachedEvent = decode(AttachedEvent)
+const decodeNavigateResult = decode(NavigateResult)
+const decodePageSnapshot = decode(PageSnapshot)
+const decodeDetachedEvent = Schema.decodeUnknownResult(DetachedEvent)
+const decodeFrameAttachedEvent = Schema.decodeUnknownResult(FrameAttachedEvent)
+const decodeNetworkRequestEvent = Schema.decodeUnknownResult(NetworkRequestEvent)
+const decodeResponseReceived = Schema.decodeUnknownResult(ResponseReceived)
+
 const MAX_TITLE_CHARS = 4096
 const MAX_URL_CHARS = 32 * 1024
 const snapshotScript = (maxHtmlChars: number): string =>
@@ -418,11 +462,12 @@ const DISABLED_PAGE_CHANNELS_SCRIPT = [
 ].join(';')
 const FETCH_PATTERNS = { patterns: [{ urlPattern: '*', requestStage: 'Request' }] }
 const WORKER_TARGETS = new Set(['worker', 'shared_worker', 'service_worker'])
+const SKIPPED_RESOURCE_TYPES = new Set(['Font', 'Media', 'Manifest', 'Ping'])
 
-const SETTLE_AFTER_LOAD = Duration.millis(750)
+const SETTLE_QUIET_MS = 120
+const SETTLE_MAX_MS = 750
 const TEARDOWN_SETTLE = Duration.seconds(2)
 const ATTRIBUTION_BUDGET = Duration.millis(500)
-const ATTRIBUTION_INTERVAL = Duration.millis(25)
 const TOMBSTONE_GRACE = Duration.seconds(2)
 
 type RenderPhase = 'active' | 'closing' | 'closed'
@@ -434,6 +479,8 @@ interface OwnedRender {
   readonly pageSessions: Set<string>
   readonly frames: Set<string>
   readonly outstanding: Map<string, string | undefined>
+  readonly inFlightNetwork: Set<string>
+  readonly activityListeners: Set<() => void>
   readonly loaded: Deferred.Deferred<void>
   readonly detached: Deferred.Deferred<void>
   targetId: string | undefined
@@ -442,6 +489,43 @@ interface OwnedRender {
   status: number | undefined
   phase: RenderPhase
 }
+
+const notifyActivity = (owner: OwnedRender): void => {
+  for (const listener of owner.activityListeners) listener()
+}
+
+const awaitSettled = (owner: OwnedRender): Effect.Effect<void> =>
+  Effect.callback<void>(resume => {
+    let settled = false
+    let quietTimer: ReturnType<typeof setTimeout> | undefined
+    let maxTimer: ReturnType<typeof setTimeout> | undefined
+    const finish = () => {
+      if (settled) return
+      settled = true
+      if (quietTimer !== undefined) clearTimeout(quietTimer)
+      if (maxTimer !== undefined) clearTimeout(maxTimer)
+      owner.activityListeners.delete(reschedule)
+      resume(Effect.void)
+    }
+    const reschedule = () => {
+      if (settled) return
+      if (quietTimer !== undefined) {
+        clearTimeout(quietTimer)
+        quietTimer = undefined
+      }
+      if (owner.outstanding.size === 0 && owner.inFlightNetwork.size === 0)
+        quietTimer = setTimeout(finish, SETTLE_QUIET_MS)
+    }
+    owner.activityListeners.add(reschedule)
+    maxTimer = setTimeout(finish, SETTLE_MAX_MS)
+    reschedule()
+    return Effect.sync(() => {
+      settled = true
+      if (quietTimer !== undefined) clearTimeout(quietTimer)
+      if (maxTimer !== undefined) clearTimeout(maxTimer)
+      owner.activityListeners.delete(reschedule)
+    })
+  })
 
 export const makeRenderHost = Effect.fnUntraced(function* (
   browser: Browser,
@@ -456,8 +540,18 @@ export const makeRenderHost = Effect.fnUntraced(function* (
   const targetOwners = new Map<string, OwnedRender>()
   const sessionOwners = new Map<string, OwnedRender>()
   const frameOwners = new Map<string, OwnedRender>()
+  const frameWaiters = new Map<string, Set<(owner: OwnedRender) => void>>()
   const renders = new Set<OwnedRender>()
   let nextKey = 0
+
+  const registerFrameOwner = (frameId: string, owner: OwnedRender): void => {
+    owner.frames.add(frameId)
+    frameOwners.set(frameId, owner)
+    const waiters = frameWaiters.get(frameId)
+    if (waiters === undefined) return
+    frameWaiters.delete(frameId)
+    for (const wake of waiters) wake(owner)
+  }
 
   const autoAttach = (sessionId: string) =>
     cdp.send(
@@ -488,21 +582,45 @@ export const makeRenderHost = Effect.fnUntraced(function* (
     cdp.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }, sessionId)
 
   const awaitAttribution = (frameId: string): Effect.Effect<OwnedRender | undefined> =>
-    Effect.repeat(
-      Effect.sync(() => frameOwners.get(frameId)),
-      {
-        schedule: Schedule.spaced(ATTRIBUTION_INTERVAL).pipe(
-          Schedule.upTo({ duration: ATTRIBUTION_BUDGET })
-        ),
-        until: owner => owner !== undefined,
+    Effect.callback<OwnedRender | undefined>(resume => {
+      const existing = frameOwners.get(frameId)
+      if (existing !== undefined) {
+        resume(Effect.succeed(existing))
+        return
       }
-    )
+      let settled = false
+      const wake = (owner: OwnedRender) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resume(Effect.succeed(owner))
+      }
+      let waiters = frameWaiters.get(frameId)
+      if (waiters === undefined) {
+        waiters = new Set()
+        frameWaiters.set(frameId, waiters)
+      }
+      waiters.add(wake)
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        waiters.delete(wake)
+        if (waiters.size === 0) frameWaiters.delete(frameId)
+        resume(Effect.succeed(frameOwners.get(frameId)))
+      }, Duration.toMillis(ATTRIBUTION_BUDGET))
+      return Effect.sync(() => {
+        settled = true
+        clearTimeout(timer)
+        waiters.delete(wake)
+        if (waiters.size === 0) frameWaiters.delete(frameId)
+      })
+    })
 
   const handlePaused = Effect.fnUntraced(function* (
     sessionId: string | undefined,
     params: unknown
   ): Effect.fn.Return<void, BrowserError> {
-    const paused = yield* decode(PausedRequest)(params)
+    const paused = yield* decodePausedRequest(params)
     const { frameId } = paused
     let owner = frameId === undefined ? undefined : frameOwners.get(frameId)
     if (owner === undefined && frameId !== undefined) owner = yield* awaitAttribution(frameId)
@@ -511,10 +629,18 @@ export const makeRenderHost = Effect.fnUntraced(function* (
       return
     }
     owner.outstanding.set(paused.requestId, sessionId)
+    notifyActivity(owner)
     const admitted = yield* Effect.exit(policy.admit(paused.request.url))
-    if (owner.outstanding.delete(paused.requestId) && owner.phase === 'active') {
+    const stillOwned = owner.outstanding.delete(paused.requestId)
+    notifyActivity(owner)
+    if (stillOwned && owner.phase === 'active') {
       if (Exit.isFailure(admitted)) {
         if (/^https?:/i.test(paused.request.url)) owner.blocked += 1
+        yield* refuse(paused.requestId, sessionId)
+      } else if (
+        paused.resourceType !== undefined &&
+        SKIPPED_RESOURCE_TYPES.has(paused.resourceType)
+      ) {
         yield* refuse(paused.requestId, sessionId)
       } else yield* cdp.send('Fetch.continueRequest', { requestId: paused.requestId }, sessionId)
     } else yield* refuse(paused.requestId, sessionId)
@@ -524,7 +650,7 @@ export const makeRenderHost = Effect.fnUntraced(function* (
     via: string | undefined,
     params: unknown
   ): Effect.fn.Return<void, BrowserError> {
-    const { sessionId, waitingForDebugger, targetInfo } = yield* decode(AttachedEvent)(params)
+    const { sessionId, waitingForDebugger, targetInfo } = yield* decodeAttachedEvent(params)
     const inherited = targetInfo.type === 'page' ? undefined : sessionOwners.get(via ?? '')
     const owner = via === undefined ? targetOwners.get(targetInfo.targetId) : inherited
     if (owner === undefined || owner.phase !== 'active') {
@@ -539,8 +665,7 @@ export const makeRenderHost = Effect.fnUntraced(function* (
     targetOwners.set(targetInfo.targetId, owner)
     if (WORKER_TARGETS.has(targetInfo.type)) yield* enableWorker(sessionId)
     else {
-      owner.frames.add(targetInfo.targetId)
-      frameOwners.set(targetInfo.targetId, owner)
+      registerFrameOwner(targetInfo.targetId, owner)
       if (via !== undefined) yield* enablePage(owner, sessionId)
     }
     if (waitingForDebugger) yield* cdp.send('Runtime.runIfWaitingForDebugger', {}, sessionId)
@@ -552,7 +677,7 @@ export const makeRenderHost = Effect.fnUntraced(function* (
     else if (event.method === 'Target.attachedToTarget')
       runEvent(handleAttached(event.sessionId, event.params))
     else if (event.method === 'Target.detachedFromTarget') {
-      const decoded = Schema.decodeUnknownResult(DetachedEvent)(event.params)
+      const decoded = decodeDetachedEvent(event.params)
       if (decoded._tag !== 'Success') return
       const owner = sessionOwners.get(decoded.success.sessionId)
       if (owner?.main?.sessionId === decoded.success.sessionId)
@@ -560,17 +685,33 @@ export const makeRenderHost = Effect.fnUntraced(function* (
     } else if (event.sessionId === undefined) return
     else if (event.method === 'Page.frameAttached') {
       const owner = sessionOwners.get(event.sessionId)
-      const decoded = Schema.decodeUnknownResult(FrameAttachedEvent)(event.params)
+      const decoded = decodeFrameAttachedEvent(event.params)
       if (owner === undefined || decoded._tag !== 'Success') return
-      owner.frames.add(decoded.success.frameId)
-      frameOwners.set(decoded.success.frameId, owner)
+      registerFrameOwner(decoded.success.frameId, owner)
     } else if (event.method === 'Page.loadEventFired') {
       const owner = sessionOwners.get(event.sessionId)
       if (owner?.main?.sessionId === event.sessionId) Deferred.doneUnsafe(owner.loaded, Exit.void)
+    } else if (event.method === 'Network.requestWillBeSent') {
+      const owner = sessionOwners.get(event.sessionId)
+      if (owner?.main?.sessionId !== event.sessionId) return
+      const decoded = decodeNetworkRequestEvent(event.params)
+      if (decoded._tag !== 'Success') return
+      owner.inFlightNetwork.add(decoded.success.requestId)
+      notifyActivity(owner)
+    } else if (
+      event.method === 'Network.loadingFinished' ||
+      event.method === 'Network.loadingFailed'
+    ) {
+      const owner = sessionOwners.get(event.sessionId)
+      if (owner?.main?.sessionId !== event.sessionId) return
+      const decoded = decodeNetworkRequestEvent(event.params)
+      if (decoded._tag !== 'Success') return
+      owner.inFlightNetwork.delete(decoded.success.requestId)
+      notifyActivity(owner)
     } else if (event.method === 'Network.responseReceived') {
       const owner = sessionOwners.get(event.sessionId)
       if (owner?.main?.sessionId !== event.sessionId) return
-      const decoded = Schema.decodeUnknownResult(ResponseReceived)(event.params)
+      const decoded = decodeResponseReceived(event.params)
       if (
         decoded._tag === 'Success' &&
         decoded.success.type === 'Document' &&
@@ -643,6 +784,8 @@ export const makeRenderHost = Effect.fnUntraced(function* (
         pageSessions: new Set(),
         frames: new Set(),
         outstanding: new Map(),
+        inFlightNetwork: new Set(),
+        activityListeners: new Set(),
         loaded: yield* Deferred.make<void>(),
         detached: yield* Deferred.make<void>(),
         targetId: undefined,
@@ -655,15 +798,14 @@ export const makeRenderHost = Effect.fnUntraced(function* (
       const work = Effect.gen(function* () {
         const created = yield* cdp
           .send('Target.createTarget', { url: 'about:blank' })
-          .pipe(Effect.flatMap(decode(Created)))
+          .pipe(Effect.flatMap(decodeCreated))
         owner.targetId = created.targetId
         owner.targets.add(created.targetId)
-        owner.frames.add(created.targetId)
         targetOwners.set(created.targetId, owner)
-        frameOwners.set(created.targetId, owner)
+        registerFrameOwner(created.targetId, owner)
         const attached = yield* cdp
           .send('Target.attachToTarget', { targetId: created.targetId, flatten: true })
-          .pipe(Effect.flatMap(decode(Attached)))
+          .pipe(Effect.flatMap(decodeAttached))
         owner.main = { sessionId: attached.sessionId }
         owner.sessions.add(attached.sessionId)
         sessionOwners.set(attached.sessionId, owner)
@@ -671,7 +813,7 @@ export const makeRenderHost = Effect.fnUntraced(function* (
         yield* cdp.send('Network.enable', {}, attached.sessionId)
         const navigated = yield* cdp
           .send('Page.navigate', { url }, attached.sessionId)
-          .pipe(Effect.flatMap(decode(NavigateResult)))
+          .pipe(Effect.flatMap(decodeNavigateResult))
         if (navigated.errorText !== undefined)
           return yield* fail('navigation', `Chrome could not load ${url}: ${navigated.errorText}`)
         yield* Effect.raceFirst(
@@ -680,7 +822,12 @@ export const makeRenderHost = Effect.fnUntraced(function* (
             Effect.andThen(Effect.fail(fail('protocol', 'Chrome closed while loading the page')))
           )
         )
-        yield* Effect.sleep(SETTLE_AFTER_LOAD)
+        yield* Effect.raceFirst(
+          awaitSettled(owner),
+          Deferred.await(cdp.closed).pipe(
+            Effect.andThen(Effect.fail(fail('protocol', 'Chrome closed while loading the page')))
+          )
+        )
         const snapshot = yield* cdp
           .send(
             'Runtime.evaluate',
@@ -688,8 +835,8 @@ export const makeRenderHost = Effect.fnUntraced(function* (
             attached.sessionId
           )
           .pipe(
-            Effect.flatMap(decode(Evaluated)),
-            Effect.flatMap(({ result }) => decode(PageSnapshot)(result.value))
+            Effect.flatMap(decodeEvaluated),
+            Effect.flatMap(({ result }) => decodePageSnapshot(result.value))
           )
         return {
           finalUrl: snapshot.url,

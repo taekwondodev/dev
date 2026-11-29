@@ -320,6 +320,29 @@ const isInsideTryBlock = (node: unknown): boolean => {
   return false
 }
 
+const HEAVY_LAZY_MODULES = new Set(['node:http', 'node:https', 'linkedom', '@mozilla/readability'])
+
+const isInsideEffectSync = (node: unknown): boolean => {
+  let current = isAstNode(node) ? node.parent : undefined
+  while (isAstNode(current)) {
+    if (
+      current.type === 'CallExpression' &&
+      isAstNode(current.callee) &&
+      current.callee.type === 'MemberExpression' &&
+      current.callee.computed === false &&
+      isAstNode(current.callee.object) &&
+      current.callee.object.type === 'Identifier' &&
+      current.callee.object.name === 'Effect' &&
+      isAstNode(current.callee.property) &&
+      current.callee.property.type === 'Identifier' &&
+      current.callee.property.name === 'sync'
+    )
+      return true
+    current = current.parent
+  }
+  return false
+}
+
 const isJsonStringifyCall = (node: unknown): boolean =>
   isAstNode(node) &&
   node.type === 'CallExpression' &&
@@ -708,6 +731,56 @@ const plugin = {
             if (!isRealpath) return
             if (!isProcessArgvOne(node.arguments[0])) return
             if (!isInsideTryBlock(node)) context.report({ node, messageId: 'guardRealpath' })
+          },
+        }
+      },
+    } satisfies Rule,
+    'no-eager-heavy-import': {
+      meta: {
+        type: 'problem',
+        schema: [],
+        messages: {
+          lazyImport:
+            'Load "{{source}}" lazily (via process.getBuiltinModule or dynamic import) or use `import type` so launcher startup does not pay its load cost.',
+        },
+      },
+      createOnce(context) {
+        return {
+          ImportDeclaration(node) {
+            if (node.importKind === 'type') return
+            const source = typeof node.source.value === 'string' ? node.source.value : ''
+            if (HEAVY_LAZY_MODULES.has(source))
+              context.report({ node, messageId: 'lazyImport', data: { source } })
+          },
+        }
+      },
+    } satisfies Rule,
+    'no-void-worker-terminate': {
+      meta: {
+        type: 'problem',
+        schema: [],
+        messages: {
+          awaitTerminate:
+            'Await worker.terminate() with Effect.promise instead of discarding it with void inside Effect.sync cleanup.',
+        },
+      },
+      createOnce(context) {
+        return {
+          UnaryExpression(node) {
+            if (node.operator !== 'void') return
+            const arg = node.argument
+            if (
+              !isAstNode(arg) ||
+              arg.type !== 'CallExpression' ||
+              !isAstNode(arg.callee) ||
+              arg.callee.type !== 'MemberExpression' ||
+              arg.callee.computed !== false ||
+              !isAstNode(arg.callee.property) ||
+              arg.callee.property.type !== 'Identifier' ||
+              arg.callee.property.name !== 'terminate'
+            )
+              return
+            if (isInsideEffectSync(node)) context.report({ node, messageId: 'awaitTerminate' })
           },
         }
       },

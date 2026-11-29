@@ -63,10 +63,12 @@
       "files": ["src/**"],
       "rules": {
         "dev/no-blind-fs-catch": "error",
+        "dev/no-eager-heavy-import": "error",
         "dev/no-enotdir-as-missing": "error",
         "dev/no-json-stringify-equality": "error",
         "dev/no-select-changes": "error",
         "dev/no-unpinned-gh-auth-token": "error",
+        "dev/no-void-worker-terminate": "error",
         "typescript/no-non-null-assertion": "error"
       }
     },

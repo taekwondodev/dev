@@ -1,3 +1,4 @@
+import type * as WorkerThreads from 'node:worker_threads'
 import type * as ReadabilityModule from '@mozilla/readability'
 import * as Effect from 'effect/Effect'
 import type * as Linkedom from 'linkedom'
@@ -464,15 +465,24 @@ export interface Dom {
   readonly isProbablyReaderable: typeof ReadabilityModule.isProbablyReaderable
 }
 
-export const loadDom: Effect.Effect<Dom> = Effect.promise(() =>
-  Promise.all([import('linkedom'), import('@mozilla/readability')])
-).pipe(
-  Effect.map(([{ parseHTML }, { Readability, isProbablyReaderable }]) => ({
-    parseHTML,
-    Readability,
-    isProbablyReaderable,
-  }))
-)
+let cachedDom: Promise<Dom> | undefined
+
+export const loadDom: Effect.Effect<Dom> = Effect.promise(() => {
+  if (cachedDom === undefined) {
+    cachedDom = Promise.all([import('linkedom'), import('@mozilla/readability')]).then(
+      ([{ parseHTML }, { Readability, isProbablyReaderable }]) => ({
+        parseHTML,
+        Readability,
+        isProbablyReaderable,
+      }),
+      (cause: unknown) => {
+        cachedDom = undefined
+        throw cause
+      }
+    )
+  }
+  return cachedDom
+})
 
 export const extractHtml = (dom: Dom, html: string, base: string): Extracted => {
   const { document } = dom.parseHTML(html)
@@ -494,8 +504,10 @@ export const extractHtml = (dom: Dom, html: string, base: string): Extracted => 
       if (text.length >= MIN_SEMANTIC_CHARS) return { title, text, links: collector.shownIn(text) }
     }
   }
+  let readabilityMutated = false
   if (dom.isProbablyReaderable(document, { minContentLength: 60, minScore: 10 })) {
-    const article = new dom.Readability<DomNode>(document.cloneNode(true) as typeof document, {
+    readabilityMutated = true
+    const article = new dom.Readability<DomNode>(document, {
       serializer: asDomNode,
       keepClasses: true,
     }).parse()
@@ -513,15 +525,131 @@ export const extractHtml = (dom: Dom, html: string, base: string): Extracted => 
         }
     }
   }
-  const body = document.body ?? document.documentElement
+  const fallbackDocument = readabilityMutated ? dom.parseHTML(html).document : document
+  const body = fallbackDocument.body ?? fallbackDocument.documentElement
   const text =
     body === null ? '' : new MarkdownWriter(base, collector, DROPPED_TAGS).render(asDomNode(body))
   return { title, text, links: collector.shownIn(text) }
 }
 
+const WORKER_EXTRACT_THRESHOLD = 64 * 1024
+const WORKER_IDLE_MS = 30_000
+
+interface WorkerReply {
+  readonly id: number
+  readonly ok: boolean
+  readonly extracted?: Extracted
+  readonly error?: string
+}
+
+interface PendingExtract {
+  readonly resolve: (value: Extracted) => void
+  readonly reject: (error: Error) => void
+}
+
+interface ExtractWorkerState {
+  readonly worker: WorkerThreads.Worker
+  readonly pending: Map<number, PendingExtract>
+}
+
+let extractWorkerState: ExtractWorkerState | undefined
+let extractWorkerIdle: ReturnType<typeof setTimeout> | undefined
+let nextExtractId = 0
+
+const clearWorkerIdle = (): void => {
+  if (extractWorkerIdle !== undefined) {
+    clearTimeout(extractWorkerIdle)
+    extractWorkerIdle = undefined
+  }
+}
+
+const scheduleWorkerIdle = (state: ExtractWorkerState): void => {
+  if (extractWorkerState !== state) return
+  clearWorkerIdle()
+  if (state.pending.size > 0) return
+  state.worker.unref()
+  extractWorkerIdle = setTimeout(() => {
+    extractWorkerIdle = undefined
+    if (extractWorkerState !== state || state.pending.size > 0) return
+    extractWorkerState = undefined
+    void state.worker.terminate()
+  }, WORKER_IDLE_MS)
+  extractWorkerIdle.unref()
+}
+
+const dropWorker = (state: ExtractWorkerState, error: Error): void => {
+  if (extractWorkerState === state) {
+    extractWorkerState = undefined
+    clearWorkerIdle()
+  }
+  for (const [id, waiter] of state.pending) {
+    state.pending.delete(id)
+    waiter.reject(error)
+  }
+}
+
+const getExtractWorker = (): ExtractWorkerState => {
+  if (extractWorkerState !== undefined) return extractWorkerState
+  const threads: typeof WorkerThreads = process.getBuiltinModule('node:worker_threads')
+  const worker = new threads.Worker(new URL('./web-extract-worker.ts', import.meta.url))
+  const state: ExtractWorkerState = { worker, pending: new Map() }
+  worker.on('message', (reply: WorkerReply) => {
+    const waiter = state.pending.get(reply.id)
+    if (waiter === undefined) return
+    state.pending.delete(reply.id)
+    if (reply.ok && reply.extracted !== undefined) waiter.resolve(reply.extracted)
+    else waiter.reject(new Error(reply.error ?? 'HTML extraction helper failed'))
+    scheduleWorkerIdle(state)
+  })
+  worker.on('error', cause => {
+    dropWorker(state, cause instanceof Error ? cause : new Error(String(cause)))
+  })
+  worker.on('exit', code => {
+    if (state.pending.size > 0)
+      dropWorker(state, new Error(`HTML extraction helper exited (${code})`))
+    else if (extractWorkerState === state) {
+      extractWorkerState = undefined
+      clearWorkerIdle()
+    }
+  })
+  worker.unref()
+  extractWorkerState = state
+  return state
+}
+
+const extractHtmlInWorker = (html: string, base: string): Effect.Effect<Extracted> =>
+  Effect.callback<Extracted>(resume => {
+    let id = 0
+    let state: ExtractWorkerState
+    try {
+      state = getExtractWorker()
+      clearWorkerIdle()
+      state.worker.ref()
+      nextExtractId += 1
+      id = nextExtractId
+      state.pending.set(id, {
+        resolve: extracted => resume(Effect.succeed(extracted)),
+        reject: () => resume(Effect.map(loadDom, dom => extractHtml(dom, html, base))),
+      })
+      state.worker.postMessage({ id, html, base }, [])
+    } catch {
+      resume(Effect.map(loadDom, dom => extractHtml(dom, html, base)))
+      return
+    }
+    return Effect.sync(() => {
+      state.pending.delete(id)
+      scheduleWorkerIdle(state)
+    })
+  })
+
+export const extractHtmlAsync = (html: string, base: string): Effect.Effect<Extracted> =>
+  html.length >= WORKER_EXTRACT_THRESHOLD
+    ? extractHtmlInWorker(html, base)
+    : Effect.map(loadDom, dom => extractHtml(dom, html, base))
+
 const THIN_TEXT_CHARS = 200
 const NOSCRIPT = /<noscript[\s>][\s\S]*?(javascript|enable|browser)[\s\S]*?<\/noscript>/i
-const BLOCKED_STATUSES = new Set([401, 403, 429, 503])
+export const BLOCKED_STATUSES = new Set([401, 403, 429, 503])
 
 export const needsRendering = (html: string, extractedText: string, status: number): boolean => {
   const thin = extractedText.trim().length < THIN_TEXT_CHARS

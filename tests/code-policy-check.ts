@@ -262,6 +262,21 @@ const files: Record<string, string> = {
     '}',
     '',
   ].join('\n'),
+  'src/heavy-imports.ts': [
+    "import { request } from 'node:http'",
+    "import type { IncomingMessage } from 'node:http'",
+    "import { parseHTML } from 'linkedom'",
+    'export const keep = [request, parseHTML]',
+    'export type Ok = IncomingMessage',
+    '',
+  ].join('\n'),
+  'src/void-terminate.ts': [
+    'declare const Effect: { sync: (f: () => void) => void; promise: (f: () => Promise<number>) => void }',
+    'declare const worker: { terminate: () => Promise<number> }',
+    'export const bad = () => Effect.sync(() => { void worker.terminate() })',
+    'export const ok = () => Effect.promise(() => worker.terminate())',
+    '',
+  ].join('\n'),
 }
 
 const expected: Record<string, string[]> = {
@@ -276,6 +291,8 @@ const expected: Record<string, string[]> = {
   'src/gh-token.ts': ['no-unpinned-gh-auth-token:2'],
   'src/json-eq.ts': ['no-json-stringify-equality:1'],
   'scripts/argv-realpath.ts': ['no-unguarded-argv-realpath:2'],
+  'src/heavy-imports.ts': ['no-eager-heavy-import:1', 'no-eager-heavy-import:3'],
+  'src/void-terminate.ts': ['no-void-worker-terminate:3'],
   'tests/disabled-line.ts': ['no-source-comments:1'],
   'tests/disabled-file.ts': ['no-source-comments:1'],
   'tests/disabled-later.ts': ['no-source-comments:1'],

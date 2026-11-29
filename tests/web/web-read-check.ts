@@ -13,6 +13,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { brotliCompressSync, gzipSync } from 'node:zlib'
 import * as Cause from 'effect/Cause'
 import * as Deferred from 'effect/Deferred'
 import * as Duration from 'effect/Duration'
@@ -44,6 +45,7 @@ import {
 import { sliceDocument } from '../../src/web-documents.ts'
 import {
   extractHtml,
+  extractHtmlAsync,
   extractMarkdown,
   extractText,
   loadDom,
@@ -78,7 +80,7 @@ const server = createServer((request, response) => {
   const reply = (
     status: number,
     type: string,
-    body: string,
+    body: string | Uint8Array,
     headers: Record<string, string> = {}
   ) => {
     response.writeHead(status, { 'content-type': type, ...headers })
@@ -146,6 +148,26 @@ const server = createServer((request, response) => {
       return reply(302, 'text/plain', '', { location: '/redirect-loop' })
     case '/big.txt':
       return reply(200, 'text/plain', 'x'.repeat(200_000))
+    case '/compressed.br':
+      return reply(
+        200,
+        'text/markdown; charset=utf-8',
+        brotliCompressSync('# Compressed Guide\n\nDecoded from Brotli.\n'),
+        { 'content-encoding': 'br' }
+      )
+    case '/zipbomb.gz':
+      return reply(200, 'text/plain', gzipSync('z'.repeat(300_000)), { 'content-encoding': 'gzip' })
+    case '/nested-bomb.gz': {
+      const emptyMember = gzipSync(new Uint8Array())
+      const repeated = Buffer.concat(
+        Array.from({ length: Math.ceil((2 * 1024 * 1024) / emptyMember.length) }, () => emptyMember)
+      )
+      return reply(200, 'text/plain', gzipSync(repeated), { 'content-encoding': 'gzip, gzip' })
+    }
+    case '/too-many-encodings':
+      return reply(200, 'text/html', gzipSync('<html><body>hi</body></html>'), {
+        'content-encoding': 'gzip, gzip, gzip, gzip',
+      })
     case '/forbidden.html':
       return reply(403, 'text/html', '<html><body><p>Forbidden</p></body></html>')
     case '/llms.txt':
@@ -870,6 +892,73 @@ try {
       const missing = documentOf(await read(reader, { url: `${origin}/missing` }))
       assert.equal(missing.document.status, 404)
       assert.match(missing.document.limitations.join('\n'), /HTTP 404/)
+    }
+  )
+  await claim(
+    'compressed responses decompress transparently and enforce the byte limit on decompressed bytes',
+    async () => {
+      const brotli = documentOf(await read(reader, { url: `${origin}/compressed.br` }))
+      assert.equal(brotli.document.method, 'markdown')
+      assert.match(brotli.text, /# Compressed Guide\n\nDecoded from Brotli\./)
+      const bomb = documentOf(
+        await read(reader, { url: `${origin}/zipbomb.gz`, maxChars: 120_000 })
+      )
+      assert.equal(bomb.document.bodyTruncated, true)
+      assert.equal(bomb.document.text.length, 96 * 1024)
+      assert.match(bomb.document.limitations.join('\n'), /cut at 98304 bytes/)
+      assert.match(
+        failureOf(await read(reader, { url: `${origin}/nested-bomb.gz` })),
+        /compressed response exceeded safe size limit/
+      )
+      seen.length = 0
+      assert.match(
+        failureOf(await read(reader, { url: `${origin}/too-many-encodings` })),
+        /too many content encodings/
+      )
+      assert.equal(
+        seen.filter(item => item.url === '/too-many-encodings').length,
+        1,
+        'excessive content encodings fail statically without escalating to Chrome'
+      )
+      const largeHtml = `<!doctype html><html><head><title>Large</title></head><body><div class="article"><h1>Large</h1>${'<p>Repeated article paragraph for background HTML extraction.</p>'.repeat(1200)}</div></body></html>`
+      const inline = extractHtml(await Effect.runPromise(loadDom), largeHtml, `${origin}/large`)
+      const offloaded = await Effect.runPromise(extractHtmlAsync(largeHtml, `${origin}/large`))
+      assert.deepEqual(offloaded, inline)
+    }
+  )
+  await claim(
+    'profile refresh overwrites Chrome-mutated copy cookies even when the source cookie database is unchanged',
+    async () => {
+      const copyHome = join(fixture, 'profile-invalidation')
+      mkdirSync(copyHome, { mode: 0o700 })
+      const owner = makeBrowserProfileOwner({
+        dataHome: copyHome,
+        sourceUserData: profileOptions.sourceUserData,
+        chromeExecutables: [chrome ?? process.execPath],
+      })
+      const first = await Effect.runPromise(owner.acquire(Date.now()))
+      first.release()
+      const copiedNetworkCookies = join(
+        first.copy.userDataDir,
+        first.copy.profileDirectory,
+        'Network',
+        'Cookies'
+      )
+      const beforeMutate = sha(copiedNetworkCookies)
+      const mutatedDb = new DatabaseSync(copiedNetworkCookies)
+      try {
+        mutatedDb.exec("UPDATE cookies SET value = 'mutated-by-chrome'")
+      } finally {
+        mutatedDb.close()
+      }
+      assert.notEqual(sha(copiedNetworkCookies), beforeMutate)
+      const second = await Effect.runPromise(owner.acquire(Date.now() + 1))
+      second.release()
+      assert.equal(
+        sha(copiedNetworkCookies),
+        beforeMutate,
+        'next launch overwrote Chrome mutations in the copy from the source'
+      )
     }
   )
 
