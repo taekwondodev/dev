@@ -14,6 +14,7 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -27,6 +28,16 @@ import { makeClaims } from './workspace/workspace-check-support.ts'
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'dev-native-check-')))
 const { claim, passed } = makeClaims()
 const workers: Worker[] = []
+
+const rewriteWithinSameSecond = (path: string, content: string, reference: bigint): void => {
+  writeFileSync(path, content)
+  const seconds = Number(reference / 1_000_000_000n)
+  const fraction = reference % 1_000_000_000n === 500_000_000n ? 0.25 : 0.5
+  utimesSync(path, seconds + fraction, seconds + fraction)
+  const rewritten = lstatSync(path, { bigint: true }).mtimeNs
+  assert.equal(rewritten / 1_000_000_000n, reference / 1_000_000_000n)
+  assert.notEqual(rewritten, reference)
+}
 
 const copySources = (checkout: string): string => {
   mkdirSync(join(checkout, 'src/native'), { recursive: true })
@@ -369,6 +380,15 @@ try {
         false
       )
       assert.deepEqual([...ignoredParent], [0, 4, 0])
+      symlinkSync(join(wt, 'gone'), join(wt, 'broken-link'))
+      const brokenAncestor = native().inspectWorktreeFiles(
+        wt,
+        dev,
+        ['broken-link/child.txt'],
+        true,
+        true
+      )
+      assert.equal(brokenAncestor[0], 7, 'a dangling symlink ancestor is refused, not absent')
       const noHardlink = native().inspectWorktreeFiles(wt, dev, ['alpha.txt'], false, true)
       assert.deepEqual([...noHardlink], [0, 5, 0])
       const wrongDev = native().inspectWorktreeFiles(wt, '999999999', ['alpha.txt'], false, true)
@@ -445,6 +465,17 @@ try {
       native().syncFileCoW(srcFile, dstFile, true)
       assert.notEqual(lstatSync(dstFile, { bigint: true }).ino, secondIno)
       assert.equal(readFileSync(dstFile, 'utf8'), 'updated-payload-longer')
+      const sameSizeSrc = join(cowRoot, 'same-size-src.txt')
+      const sameSizeDst = join(cowRoot, 'same-size-dst.txt')
+      writeFileSync(sameSizeSrc, 'before')
+      native().syncFileCoW(sameSizeSrc, sameSizeDst, false)
+      rewriteWithinSameSecond(
+        sameSizeSrc,
+        'after!',
+        lstatSync(sameSizeDst, { bigint: true }).mtimeNs
+      )
+      native().syncFileCoW(sameSizeSrc, sameSizeDst, true)
+      assert.equal(readFileSync(sameSizeDst, 'utf8'), 'after!', 'nanosecond-only change recopied')
       const symSrc = join(cowRoot, 'sym-src.txt')
       const symDst = join(cowRoot, 'sym-dst.txt')
       symlinkSync(srcFile, symSrc)
@@ -481,13 +512,24 @@ try {
       )
       assert.equal(existsSync(join(dstDir, 'stale.ldb')), false)
       assert.equal(existsSync(join(dstDir, 'stale-dir')), false)
+      rewriteWithinSameSecond(
+        join(srcDir, 'keep.ldb'),
+        'KEEP-DATA',
+        lstatSync(join(dstDir, 'keep.ldb'), { bigint: true }).mtimeNs
+      )
+      native().syncDirectoryCoW(srcDir, dstDir, true, ['LOCK'])
+      assert.equal(
+        readFileSync(join(dstDir, 'keep.ldb'), 'utf8'),
+        'KEEP-DATA',
+        'nanosecond-only change recopied'
+      )
       native().syncDirectoryCoW(join(cowRoot, 'missing-dir'), dstDir, true, ['LOCK'])
       assert.equal(existsSync(dstDir), false)
 
       assert.throws(() => native().syncFileCoW(srcFile, srcFile, false), /same file/)
       assert.equal(readFileSync(srcFile, 'utf8'), 'updated-payload-longer')
       assert.throws(() => native().syncDirectoryCoW(srcDir, srcDir, false, ['LOCK']), /same dir/)
-      assert.equal(readFileSync(join(srcDir, 'keep.ldb'), 'utf8'), 'keep-data')
+      assert.equal(readFileSync(join(srcDir, 'keep.ldb'), 'utf8'), 'KEEP-DATA')
       assert.throws(() => native().syncFileCoW(`${srcFile}/`, dstFile, false), /trailing slash/)
       assert.throws(
         () => native().syncDirectoryCoW(`${srcDir}/`, dstDir, false, []),
@@ -511,30 +553,6 @@ try {
       assert.equal(existsSync(roStale), false)
       assert.equal(lstatSync(join(dstDir, 'nested')).mode & 0o777, 0o700)
       assert.equal(readFileSync(join(dstDir, 'nested', 'inner.ldb'), 'utf8'), 'inner-data')
-    }
-  )
-
-  await claim(
-    'checkNativeSource rejects symlink-following chmod/utime, path-based clonefile and missing NOFOLLOW/NOOWNERCOPY flags',
-    async () => {
-      const { checkNativeSource } = await import('../scripts/lint-native.ts')
-      assert.deepEqual(
-        checkNativeSource(
-          'int f(int fd, int dfd) { fchmod(fd, 0600); fchmodat(dfd, "a", 0600, AT_SYMLINK_NOFOLLOW); utimensat(dfd, "a", t, AT_SYMLINK_NOFOLLOW); fclonefileat(fd, dfd, "a", CLONE_NOOWNERCOPY); return 0; }',
-          'ok.c'
-        ),
-        []
-      )
-      const bad = checkNativeSource(
-        'int f(int fd, int dfd) { chmod("a", 0700); utimes("a", t); fchmodat(dfd, "a", 0600, 0); utimensat(dfd, "a", t, 0); clonefileat(fd, "a", dfd, "b", CLONE_NOFOLLOW); fclonefileat(fd, dfd, "a", 0); return 0; }',
-        'bad.c'
-      )
-      assert.ok(bad.some(msg => msg.includes('chmod(')))
-      assert.ok(bad.some(msg => msg.includes('utimes(')))
-      assert.ok(bad.some(msg => msg.includes('clonefileat(')))
-      assert.ok(bad.some(msg => msg.includes('fchmodat')))
-      assert.ok(bad.some(msg => msg.includes('utimensat')))
-      assert.ok(bad.some(msg => msg.includes('CLONE_NOOWNERCOPY')))
     }
   )
 

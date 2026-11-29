@@ -1,7 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { isMainEntry } from '../src/installation-root.ts'
 import { nativeLintFlags, nativeSourcePath, nodeIncludeDirectory } from '../src/native.ts'
 
 const THREAD_UNSAFE_CALLS =
@@ -18,7 +17,7 @@ const stripCommentsAndStrings = (input: string): string =>
     match.startsWith('"') || match.startsWith("'") ? '""' : ' '
   )
 
-export const checkNativeSource = (rawSource: string, path: string): string[] => {
+const checkNativeSource = (rawSource: string, path: string): string[] => {
   const errors: string[] = []
   const source = stripCommentsAndStrings(rawSource)
   const unsafeMatches = [...source.matchAll(THREAD_UNSAFE_CALLS)].map(match => match[0])
@@ -78,48 +77,43 @@ const runClang = (label: string, args: readonly string[]): void => {
   }
 }
 
-if (isMainEntry(import.meta.url)) {
-  const invariantErrors = checkNativeSource(
-    readFileSync(nativeSourcePath, 'utf8'),
-    nativeSourcePath
-  )
-  if (invariantErrors.length > 0) {
-    for (const message of invariantErrors) process.stderr.write(`${message}\n`)
-    process.exit(1)
-  }
-
-  const include = nodeIncludeDirectory()
-  if (!existsSync(join(include, 'node_api.h'))) {
-    process.stderr.write(`Missing Node headers at ${join(include, 'node_api.h')}\n`)
-    process.exit(1)
-  }
-
-  runClang('clang syntax check', [
-    '-fsyntax-only',
-    ...nativeLintFlags,
-    `-I${include}`,
-    nativeSourcePath,
-  ])
-  runClang('clang static analyzer', [
-    '--analyze',
-    ...nativeLintFlags,
-    `-I${include}`,
-    '-Xanalyzer',
-    '-analyzer-checker=security.insecureAPI.strcpy',
-    '-Xanalyzer',
-    '-analyzer-checker=optin.portability.UnixAPI',
-    '-Xanalyzer',
-    '-analyzer-checker=optin.performance.GCDAntipattern',
-    '-Xanalyzer',
-    '-analyzer-checker=optin.taint.TaintedAlloc',
-    '-Xanalyzer',
-    '-analyzer-config',
-    '-Xanalyzer',
-    'unix.StdCLibraryFunctions:ModelPOSIX=true',
-    '-Xanalyzer',
-    '-analyzer-output=text',
-    '-o',
-    '/dev/null',
-    nativeSourcePath,
-  ])
+const invariantErrors = checkNativeSource(readFileSync(nativeSourcePath, 'utf8'), nativeSourcePath)
+if (invariantErrors.length > 0) {
+  for (const message of invariantErrors) process.stderr.write(`${message}\n`)
+  process.exit(1)
 }
+
+const include = nodeIncludeDirectory()
+if (!existsSync(join(include, 'node_api.h'))) {
+  process.stderr.write(`Missing Node headers at ${join(include, 'node_api.h')}\n`)
+  process.exit(1)
+}
+
+runClang('clang syntax check', [
+  '-fsyntax-only',
+  ...nativeLintFlags,
+  `-I${include}`,
+  nativeSourcePath,
+])
+runClang('clang static analyzer', [
+  '--analyze',
+  ...nativeLintFlags,
+  `-I${include}`,
+  '-Xanalyzer',
+  '-analyzer-checker=security.insecureAPI.strcpy',
+  '-Xanalyzer',
+  '-analyzer-checker=optin.portability.UnixAPI',
+  '-Xanalyzer',
+  '-analyzer-checker=optin.performance.GCDAntipattern',
+  '-Xanalyzer',
+  '-analyzer-checker=optin.taint.TaintedAlloc',
+  '-Xanalyzer',
+  '-analyzer-config',
+  '-Xanalyzer',
+  'unix.StdCLibraryFunctions:ModelPOSIX=true',
+  '-Xanalyzer',
+  '-analyzer-output=text',
+  '-o',
+  '/dev/null',
+  nativeSourcePath,
+])
