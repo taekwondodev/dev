@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { lintJobs } from '../scripts/lint.ts'
 import { TERM_GROUPS } from '../scripts/model-text-terms.ts'
 
 const checkout = fileURLToPath(new URL('..', import.meta.url))
@@ -18,13 +19,25 @@ const config = JSON.parse(readFileSync(join(checkout, '.oxlintrc.json'), 'utf8')
 const absolutePlugins = () =>
   config.jsPlugins.map(({ name, specifier }) => ({ name, specifier: resolve(checkout, specifier) }))
 
-const lintFlags = (script: string): string[] => {
-  const command = /(?:^|&& )oxlint ([^&]*)$/.exec(script)?.[1]
-  assert.ok(command, `npm run lint ends with an oxlint command: ${script}`)
-  return command
-    .trim()
-    .split(/\s+/)
-    .filter(flag => flag !== '.')
+const lintFlags = (script: string): readonly string[] => {
+  assert.equal(
+    script.trim(),
+    'node scripts/lint.ts',
+    `npm run lint invokes scripts/lint.ts: ${script}`
+  )
+  const jobs = lintJobs()
+  const oxlint = jobs.find(job => job.label === 'oxlint')
+  const oxlintTypes = jobs.find(job => job.label === 'oxlint:types')
+  assert.ok(oxlint !== undefined, 'scripts/lint.ts runs oxlint')
+  assert.ok(oxlintTypes !== undefined, 'scripts/lint.ts runs oxlint:types')
+  for (const job of [oxlint, oxlintTypes]) {
+    assert.ok(
+      job.args.includes('--disable-nested-config'),
+      `${job.label} ignores nested lint configurations`
+    )
+    assert.ok(job.args.includes('--max-warnings=0'), `${job.label} rejects warnings`)
+  }
+  return oxlint.args.filter(flag => flag !== '.')
 }
 
 const sampleTerms = [
@@ -237,6 +250,18 @@ const files: Record<string, string> = {
     'export const ok = (a: unknown) => JSON.stringify(a) === "{}"',
     '',
   ].join('\n'),
+  'scripts/argv-realpath.ts': [
+    "import { realpathSync } from 'node:fs'",
+    'export const bad = process.argv[1] !== undefined && realpathSync(process.argv[1]) === "/x"',
+    'export const ok = () => {',
+    '  try {',
+    '    return process.argv[1] !== undefined && realpathSync(process.argv[1]) === "/x"',
+    '  } catch {',
+    '    return false',
+    '  }',
+    '}',
+    '',
+  ].join('\n'),
 }
 
 const expected: Record<string, string[]> = {
@@ -250,6 +275,7 @@ const expected: Record<string, string[]> = {
   'src/enotdir-missing.ts': ['no-enotdir-as-missing:1'],
   'src/gh-token.ts': ['no-unpinned-gh-auth-token:2'],
   'src/json-eq.ts': ['no-json-stringify-equality:1'],
+  'scripts/argv-realpath.ts': ['no-unguarded-argv-realpath:2'],
   'tests/disabled-line.ts': ['no-source-comments:1'],
   'tests/disabled-file.ts': ['no-source-comments:1'],
   'tests/disabled-later.ts': ['no-source-comments:1'],

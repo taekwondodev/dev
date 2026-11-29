@@ -73,7 +73,7 @@ STUB_ACTIONS = (
 TUI_STOPPED = '\x1b[?2004l'
 
 QUIT_ACTIONS = (
-    Action('quit', 'Press ctrl+o to show full startup help', '\x15/quit\r', delay=2.0),
+    Action('quit', 'terminal-module-extension.ts', '\x15/quit\r', delay=0.25),
 )
 
 
@@ -265,10 +265,10 @@ PROBES = {
         actions=(
             Action('filter', 'Resume:', 'main', delay=0.5),
             Action('open', 'filter', '\r', delay=0.5),
-            Action('write', 'Press ctrl+o to show full startup help',
-                   "\x15!printf 'dev-task-%s' written > bound.txt; cat bound.txt\r", delay=2.0),
-            Action('quit', 'dev-task-written', '\x15/quit\r', delay=1.0),
-            Action('decline', '[y = release, Enter = keep]', '\r', delay=0.5),
+            Action('write', 'terminal-module-extension.ts',
+                   "\x15!printf 'dev-task-%s' written > bound.txt; cat bound.txt\r", delay=0.25),
+            Action('quit', 'dev-task-written', '\x15/quit\r', delay=0.25),
+            Action('decline', '[y = release, Enter = keep]', '\r', delay=0.15),
         ),
         expect=('Exit 0: done.',),
         expect_raw_order=('holds paused work. Resume:', 'detached {COMMIT}', 'fixture', 'main',
@@ -282,11 +282,11 @@ PROBES = {
         passed_marker='DEV_PICKER_PROBE_PASSED ',
         inputs_marker='DEV_PICKER_INPUTS ',
         actions=(
-            Action('write', 'Press ctrl+o to show full startup help',
-                   "\x15!printf 'dev-task-%s' written > bound.txt; cat bound.txt\r", delay=2.0),
-            Action('continue', 'Continue that task here', '\r', delay=0.5),
-            Action('quit', 'dev-task-written', '\x15/quit\r', delay=1.0),
-            Action('decline', '[y = release, Enter = keep]', '\r', delay=0.5),
+            Action('write', 'terminal-module-extension.ts',
+                   "\x15!printf 'dev-task-%s' written > bound.txt; cat bound.txt\r", delay=0.25),
+            Action('continue', 'Continue that task here', '\r', delay=0.15),
+            Action('quit', 'dev-task-written', '\x15/quit\r', delay=0.25),
+            Action('decline', '[y = release, Enter = keep]', '\r', delay=0.15),
         ),
         expect=('This checkout holds a paused task on feat/paused', 'Work separately',
                 'Exit 0: done.'),
@@ -300,13 +300,13 @@ PROBES = {
         passed_marker='DEV_PICKER_PROBE_PASSED ',
         inputs_marker='DEV_PICKER_INPUTS ',
         actions=(
-            Action('resume', 'Press ctrl+o to show full startup help', '\x15/workspace resume\r',
-                   delay=2.0),
-            Action('choose', 'Resume paused work in:', '\r', delay=0.5),
+            Action('resume', 'terminal-module-extension.ts', '\x15/workspace resume\r',
+                   delay=0.25),
+            Action('choose', 'Resume paused work in:', '\r', delay=0.15),
             Action('write', 'The user chose /workspace resume.',
-                   "\x15!printf 'dev-task-%s' written > bound.txt; cat bound.txt\r", delay=1.0),
-            Action('quit', 'dev-task-written', '\x15/quit\r', delay=1.0),
-            Action('decline', '[y = release, Enter = keep]', '\r', delay=0.5),
+                   "\x15!printf 'dev-task-%s' written > bound.txt; cat bound.txt\r", delay=0.25),
+            Action('quit', 'dev-task-written', '\x15/quit\r', delay=0.25),
+            Action('decline', '[y = release, Enter = keep]', '\r', delay=0.15),
         ),
         expect=('feat/paused', 'Exit 0: done.'),
         reject_raw_after=('Resume paused work in:', ('Continue that task here',)),

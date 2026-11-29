@@ -71,6 +71,12 @@
       }
     },
     {
+      "files": ["src/**", "scripts/**"],
+      "rules": {
+        "dev/no-unguarded-argv-realpath": "error"
+      }
+    },
+    {
       "files": ["src/**", "scripts/usage-conversations.ts"],
       "rules": {
         "dev/no-internal-terms": "error"
