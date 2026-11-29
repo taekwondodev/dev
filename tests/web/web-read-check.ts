@@ -45,7 +45,6 @@ import {
 import { sliceDocument } from '../../src/web-documents.ts'
 import {
   extractHtml,
-  extractHtmlAsync,
   extractMarkdown,
   extractText,
   loadDom,
@@ -168,6 +167,12 @@ const server = createServer((request, response) => {
       return reply(200, 'text/html', gzipSync('<html><body>hi</body></html>'), {
         'content-encoding': 'gzip, gzip, gzip, gzip',
       })
+    case '/large.html':
+      return reply(
+        200,
+        'text/html; charset=utf-8',
+        `<!doctype html><html><head><title>Large Page</title></head><body><div class="article"><h1>Large Page</h1><p>Lead paragraph with a <a href="/large-target">large target</a>.</p>${'<p>Repeated article paragraph for background HTML extraction.</p>'.repeat(1200)}</div></body></html>`
+      )
     case '/forbidden.html':
       return reply(403, 'text/html', '<html><body><p>Forbidden</p></body></html>')
     case '/llms.txt':
@@ -920,10 +925,26 @@ try {
         1,
         'excessive content encodings fail statically without escalating to Chrome'
       )
-      const largeHtml = `<!doctype html><html><head><title>Large</title></head><body><div class="article"><h1>Large</h1>${'<p>Repeated article paragraph for background HTML extraction.</p>'.repeat(1200)}</div></body></html>`
-      const inline = extractHtml(await Effect.runPromise(loadDom), largeHtml, `${origin}/large`)
-      const offloaded = await Effect.runPromise(extractHtmlAsync(largeHtml, `${origin}/large`))
-      assert.deepEqual(offloaded, inline)
+    }
+  )
+  await claim(
+    'large HTML responses extract cleanly off the main thread with their title, heading, text and absolute links',
+    async () => {
+      const slice = documentOf(
+        await read(reader, { url: `${origin}/large.html`, maxChars: 120_000 })
+      )
+      assert.equal(slice.document.method, 'html')
+      assert.equal(slice.document.title, 'Large Page')
+      assert.equal(slice.document.bodyTruncated, false)
+      assert.match(
+        slice.text,
+        /^# Large Page\n\nLead paragraph with a \[large target\]\(http:\/\/app\.fixture\.invalid:\d+\/large-target\)\./
+      )
+      assert.ok(slice.text.includes('Repeated article paragraph for background HTML extraction.'))
+      assert.deepEqual(
+        slice.document.links.map(link => link.url),
+        [`${origin}/large-target`]
+      )
     }
   )
   await claim(
