@@ -296,6 +296,7 @@ type RuntimeFactoryServices = FileSystem.FileSystem
 export interface LaunchResources {
   readonly cwd: string
   readonly resources: ComposedResources
+  readonly modelRuntime?: ModelRuntime
 }
 
 const createRuntime = Effect.fnUntraced(function* (
@@ -353,16 +354,15 @@ const createRuntime = Effect.fnUntraced(function* (
     runtimeOptions.projectTrustContext?.cwd === cwd
       ? runtimeOptions.projectTrustContext
       : noUiTrustContext(cwd)
-  const { trustResolver, modelRuntime, compaction, codemode, webExtension } = yield* Effect.all(
+  const { modelRuntime, compaction, codemode, webExtension } = yield* Effect.all(
     {
-      trustResolver: fromPromise('Cannot load Pi project-trust resolver', () =>
-        importPiModule<typeof PiProjectTrust>(resolve(packageRoot, 'dist/core/project-trust.js'))
-      ),
       modelRuntime:
         parts.modelRuntime ??
-        fromPromise('Cannot create Pi model runtime', () =>
-          api.ModelRuntime.create({ authPath: globalPiAuthPath() })
-        ),
+        (launched?.modelRuntime === undefined
+          ? fromPromise('Cannot create Pi model runtime', () =>
+              api.ModelRuntime.create({ authPath: globalPiAuthPath() })
+            )
+          : Effect.succeed(launched.modelRuntime)),
       compaction: fromPromise(
         'Cannot load background compaction module',
         () => import('./background-compaction.ts')
@@ -424,14 +424,19 @@ const createRuntime = Effect.fnUntraced(function* (
         extensionFactories: [...(parts.extensions?.(extensions, cwd) ?? extensions)],
       },
       resourceLoaderReloadOptions: {
-        resolveProjectTrust: ({ extensionsResult }) =>
-          trustResolver.resolveProjectTrusted({
+        resolveProjectTrust: async ({ extensionsResult }) => {
+          if (!api.hasTrustRequiringProjectResources(cwd)) return trustStore.get(cwd) ?? true
+          const trustResolver = await importPiModule<typeof PiProjectTrust>(
+            resolve(packageRoot, 'dist/core/project-trust.js')
+          )
+          return trustResolver.resolveProjectTrusted({
             cwd,
             trustStore,
             defaultProjectTrust: settingsManager.getDefaultProjectTrust(),
             extensionsResult,
             projectTrustContext,
-          }),
+          })
+        },
       },
     })
   )
@@ -1178,6 +1183,21 @@ const chooseTask = Effect.fnUntraced(function* (
 
 const CANNOT_LOAD_SELECTED_PROFILE = 'Cannot load selected profile'
 
+const diagnosticNodeLine = (): string => {
+  let executable: string
+  try {
+    executable = realpathSync(process.execPath)
+  } catch {
+    executable = process.execPath
+  }
+  const homebrewWarning =
+    process.platform === 'darwin' &&
+    (executable.startsWith('/opt/homebrew/') || executable.startsWith('/usr/local/Cellar/'))
+      ? ' [Homebrew dynamic build; official nodejs.org binary starts faster]'
+      : ''
+  return `node: ${process.versions.node} (${executable})${homebrewWarning}`
+}
+
 const run = Effect.fnUntraced(function* (
   argv: readonly string[],
   dependencies: LauncherDependencies
@@ -1309,6 +1329,7 @@ const run = Effect.fnUntraced(function* (
     webModules,
   } = yield* Effect.all(
     {
+      lifecycle: options.diagnostics ? Effect.void : Effect.asVoid(prepareLifecycle),
       selection: resolveSelection({
         cwd: launchCwd,
         dataHome,
@@ -1319,7 +1340,6 @@ const run = Effect.fnUntraced(function* (
       sessionsPath: sessionDir(dataHome).pipe(
         Effect.mapError(error => toLauncherError(error, CANNOT_PREPARE_SESSION_DIRECTORY))
       ),
-      lifecycle: options.diagnostics ? Effect.void : Effect.asVoid(prepareLifecycle),
       webModules: options.diagnostics
         ? Effect.undefined
         : Effect.all(
@@ -1406,7 +1426,7 @@ const run = Effect.fnUntraced(function* (
     )
     yield* Effect.sync(() => {
       process.stdout.write(
-        `cwd: ${launchCwd}\npi: ${packageInfo.version} (${packageInfo.root})\ndata home: ${dataHome}\ndispatch: ${dispatch.path}\nselection: ${recorded ?? selection.profile} (${recorded === undefined ? selection.source : 'conversation metadata'})\n`
+        `cwd: ${launchCwd}\n${diagnosticNodeLine()}\npi: ${packageInfo.version} (${packageInfo.root})\ndata home: ${dataHome}\ndispatch: ${dispatch.path}\nselection: ${recorded ?? selection.profile} (${recorded === undefined ? selection.source : 'conversation metadata'})\n`
       )
       process.stdout.write(
         `SOUL.md: ${diagnosticResources.soulPath}\nresource paths:\n${resourceSummary(diagnosticResources)}\n`
@@ -1430,7 +1450,7 @@ const run = Effect.fnUntraced(function* (
   const { makeWebReader } = webModules.reader
   const { fenceRuntimeDisposal } = webModules.compaction
   const canPrefetchLaunchResources = pausedWork === undefined && resumedPath === undefined
-  const { attachment, webReader, prefetchedLaunch } = yield* Effect.all(
+  const { attachment, webReader, prefetchedLaunch, prefetchedModelRuntime } = yield* Effect.all(
     {
       attachment: workspaceLifecycle
         .attach({
@@ -1459,6 +1479,11 @@ const run = Effect.fnUntraced(function* (
             }).ensure,
           }),
           renderer => makeWebReader({ renderer })
+        )
+      ),
+      prefetchedModelRuntime: Effect.exit(
+        fromPromise('Cannot create Pi model runtime', () =>
+          api.ModelRuntime.create({ authPath: globalPiAuthPath() })
         )
       ),
       prefetchedLaunch: canPrefetchLaunchResources
@@ -1559,7 +1584,13 @@ const run = Effect.fnUntraced(function* (
       terminalModule,
       programStatus,
     },
-    { cwd: effectiveCwd, resources }
+    {
+      cwd: effectiveCwd,
+      resources,
+      ...(Exit.isSuccess(prefetchedModelRuntime)
+        ? { modelRuntime: prefetchedModelRuntime.value }
+        : {}),
+    }
   )
   const returnCwd = process.cwd()
   const outerScope = yield* Effect.scope

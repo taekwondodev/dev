@@ -1,20 +1,50 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import {
   mkdtempSync,
   mkdirSync,
   writeFileSync,
   readFileSync,
+  realpathSync,
   existsSync,
   symlinkSync,
   linkSync,
   rmSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import * as NodeFileSystem from '@effect/platform-node/NodeFileSystem'
 import * as Effect from 'effect/Effect'
-import { cleanPreferenceTemporaries, saveSelection } from '../src/preferences.ts'
+import {
+  cleanPreferenceTemporaries,
+  gitRoot,
+  resolveSelection,
+  saveSelection,
+} from '../src/preferences.ts'
 import { acquireExclusiveLock } from '../src/runtime-coordination.ts'
+
+const git = (cwd: string, args: readonly string[]) =>
+  execFileSync('git', [...args], {
+    cwd,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim()
+
+const expectedGitRoot = (cwd: string): string | undefined => {
+  try {
+    return git(cwd, ['rev-parse', '--show-toplevel'])
+  } catch {
+    return undefined
+  }
+}
+
+const expectedIdentity = (cwd: string): string => {
+  try {
+    return resolve(cwd, git(cwd, ['rev-parse', '--git-common-dir']))
+  } catch {
+    return resolve(cwd)
+  }
+}
 
 const root = mkdtempSync(join(tmpdir(), 'dev-preference-cleanup-'))
 const directory = join(root, 'preferences')
@@ -65,8 +95,75 @@ try {
   })
   assert.equal(await run(), 0)
   assert.ok(existsSync(published))
+
+  const gitSandbox = realpathSync(mkdtempSync(join(tmpdir(), 'dev-preference-git-')))
+  try {
+    const assertMatchesGit = async (label: string, cwd: string) => {
+      const actualRoot = await Effect.runPromise(gitRoot(cwd))
+      assert.equal(actualRoot, expectedGitRoot(cwd), `${label}: gitRoot`)
+      const selection = await Effect.runPromise(
+        resolveSelection({ cwd, dataHome: root, defaultProfile: 'base' }).pipe(
+          Effect.provide(NodeFileSystem.layer)
+        )
+      )
+      assert.equal(selection.identity, expectedIdentity(cwd), `${label}: projectIdentity`)
+    }
+
+    const standardRepo = join(gitSandbox, 'standard')
+    mkdirSync(standardRepo)
+    git(standardRepo, ['init', '--quiet', '-b', 'main'])
+    writeFileSync(join(standardRepo, 'file.txt'), 'ok\n')
+    git(standardRepo, ['add', 'file.txt'])
+    git(standardRepo, [
+      '-c',
+      'user.name=Test',
+      '-c',
+      'user.email=test@example.invalid',
+      'commit',
+      '--quiet',
+      '-m',
+      'init',
+    ])
+    const nestedDir = join(standardRepo, 'nested', 'deep')
+    mkdirSync(nestedDir, { recursive: true })
+    const linkedWorktree = join(gitSandbox, 'worktree')
+    git(standardRepo, ['worktree', 'add', '--quiet', '-b', 'wt', linkedWorktree])
+    const bareRepo = join(gitSandbox, 'bare.git')
+    mkdirSync(bareRepo)
+    git(bareRepo, ['init', '--quiet', '--bare'])
+    const nonRepo = join(gitSandbox, 'not-a-repo')
+    mkdirSync(nonRepo)
+    const malformedGitFile = join(gitSandbox, 'malformed-git-file')
+    mkdirSync(malformedGitFile)
+    writeFileSync(join(malformedGitFile, '.git'), `noise\ngitdir: ${join(standardRepo, '.git')}\n`)
+    const symlinkedRepo = join(gitSandbox, 'repo-symlink')
+    symlinkSync(standardRepo, symlinkedRepo)
+
+    for (const [label, cwd] of [
+      ['standard repo', standardRepo],
+      ['nested subdirectory', nestedDir],
+      ['linked worktree', linkedWorktree],
+      ['bare repo', bareRepo],
+      ['non-repo', nonRepo],
+      ['malformed multi-line .git file', malformedGitFile],
+      ['symlinked repo', symlinkedRepo],
+    ] as const)
+      await assertMatchesGit(label, cwd)
+
+    const previousCommon = process.env.GIT_COMMON_DIR
+    process.env.GIT_COMMON_DIR = nonRepo
+    try {
+      await assertMatchesGit('GIT_COMMON_DIR override', standardRepo)
+    } finally {
+      if (previousCommon === undefined) delete process.env.GIT_COMMON_DIR
+      else process.env.GIT_COMMON_DIR = previousCommon
+    }
+  } finally {
+    rmSync(gitSandbox, { recursive: true, force: true })
+  }
+
   console.log(
-    'preference cleanup: real publisher exclusion, abandoned files, links and retry passed'
+    'preference cleanup: real publisher exclusion, abandoned files, links, git discovery and retry passed'
   )
 } finally {
   rmSync(root, { recursive: true, force: true })

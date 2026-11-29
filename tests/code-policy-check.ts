@@ -296,6 +296,21 @@ const files: Record<string, string> = {
     'export const okMask = Effect.acquireUseRelease(Effect.uninterruptibleMask((restore: (x: unknown) => unknown) => restore(wait).pipe(Effect.onInterrupt(() => Effect.void))), () => Effect.void, () => Effect.void)',
     '',
   ].join('\n'),
+  'src/git-env-partial.ts': [
+    "export const badList = ['GIT_DIR', 'GIT_WORK_TREE']",
+    'export const badDirect = process.env.GIT_COMMON_DIR',
+    "export const okChildEnv = { GIT_OPTIONAL_LOCKS: '0' }",
+    '',
+  ].join('\n'),
+  'src/git-env-complete.ts': [
+    "export const complete = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_CEILING_DIRECTORIES', 'GIT_DISCOVERY_ACROSS_FILESYSTEM', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_CONFIG', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT']",
+    '',
+  ].join('\n'),
+  'src/gitdir-multiline.ts': [
+    String.raw`export const bad = /^gitdir:\s*(.+)$/m`,
+    String.raw`export const ok = /^gitdir:\s*([^\r\n]+)(?:\r?\n)?$/`,
+    '',
+  ].join('\n'),
 }
 
 const expected: Record<string, string[]> = {
@@ -317,6 +332,8 @@ const expected: Record<string, string[]> = {
     'no-uninterruptible-acquire-interrupt:3',
     'no-uninterruptible-acquire-interrupt:4',
   ],
+  'src/git-env-partial.ts': ['no-partial-git-env-check:1'],
+  'src/gitdir-multiline.ts': ['no-multiline-gitdir-regex:1'],
   'tests/disabled-line.ts': ['no-source-comments:1'],
   'tests/disabled-file.ts': ['no-source-comments:1'],
   'tests/disabled-later.ts': ['no-source-comments:1'],

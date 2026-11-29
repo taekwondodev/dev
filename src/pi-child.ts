@@ -105,7 +105,9 @@ const sourceRepositoryOf = (checkout: string | undefined): string | undefined =>
   try {
     const dotGit = join(checkout, '.git')
     if (!lstatSync(dotGit).isFile()) return undefined
-    const pointer = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGit, 'utf8'))?.[1]?.trim()
+    const pointer = /^gitdir:\s*([^\r\n]+)(?:\r?\n)?$/
+      .exec(readFileSync(dotGit, 'utf8'))?.[1]
+      ?.trim()
     if (pointer === undefined) return undefined
     const admin = resolvePath(checkout, pointer)
     const commonPointer = readFileSync(join(admin, 'commondir'), 'utf8').trim()

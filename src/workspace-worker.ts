@@ -85,9 +85,9 @@ const startEngine = (): WorkspaceEngine | undefined => {
         message: 'Dev could not start checkout support: invalid settings',
       })
     }
+    resolveIdentityGit()
     const started = new WorkspaceEngine(data.root ?? defaultAuthorityRoot())
     send({ type: 'ready' })
-    resolveIdentityGit()
     return started
   } catch (cause) {
     send({ type: 'startup-failure', outcome: outcomeOf(cause), message: errorText(cause) })

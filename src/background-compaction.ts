@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import * as Effect from 'effect/Effect'
 import * as Fiber from 'effect/Fiber'
@@ -162,37 +163,99 @@ export const fenceRuntimeDisposal = (runtime: AgentSessionRuntime): void => {
   }
 }
 
+interface CompactionInternals {
+  readonly native: typeof Native
+  readonly virtual: typeof VirtualModels
+}
+
+const fastProjectedTokens = (active: AgentSession, native: typeof Native): number | undefined => {
+  let id = active.sessionManager.getLeafId()
+  let trailingTokens = 0
+  while (id !== null) {
+    const entry = active.sessionManager.getEntry(id)
+    if (entry === undefined) return undefined
+    if (entry.type === 'message') {
+      const { message } = entry
+      if (
+        message.role === 'assistant' &&
+        message.stopReason !== 'aborted' &&
+        message.stopReason !== 'error'
+      ) {
+        const usageTokens = native.calculateContextTokens(message.usage)
+        if (usageTokens > 0) return usageTokens + trailingTokens
+      }
+      trailingTokens += native.estimateTokens(message)
+    } else if (!NON_PROJECTED_ENTRY_TYPES.has(entry.type)) {
+      return undefined
+    }
+    id = entry.parentId
+  }
+  return undefined
+}
+
+const cachedInternals = new Map<string, CompactionInternals>()
+const cachedKeys = new Map<string, typeof Keys>()
+
 export const createBackgroundCompaction = Effect.fnUntraced(function* (
   api: PiApi,
   packageRoot: string,
   config?: { readonly interactive?: boolean }
 ) {
   const interactive = config?.interactive ?? true
-  const { native, virtual, keys } = yield* Effect.all(
-    {
-      native: Effect.tryPromise({
-        try: () =>
-          importPiModule<typeof Native>(join(packageRoot, 'dist/core/compaction/compaction.js')),
-        catch: cause => new PiError({ message: 'Cannot load native Pi compaction', cause }),
-      }),
-      virtual: Effect.tryPromise({
-        try: () =>
-          importPiModule<typeof VirtualModels>(join(packageRoot, 'dist/core/virtual-models.js')),
-        catch: cause => new PiError({ message: 'Cannot load native Pi model routing', cause }),
-      }),
-      keys: interactive
-        ? Effect.tryPromise({
-            try: () => importPiModule<typeof Keys>(join(packageRoot, '../pi-tui/dist/keys.js')),
-            catch: cause => new PiError({ message: 'Cannot load Pi terminal key parsing', cause }),
-          })
-        : Effect.undefined,
-    },
-    { concurrency: 'unbounded' }
-  )
+  const nativePath = join(packageRoot, 'dist/core/compaction/compaction.js')
+  const virtualPath = join(packageRoot, 'dist/core/virtual-models.js')
+  const keysPath = join(packageRoot, '../pi-tui/dist/keys.js')
+  if (!existsSync(nativePath))
+    return yield* new PiError({ message: 'Cannot load native Pi compaction' })
+  if (!existsSync(virtualPath))
+    return yield* new PiError({ message: 'Cannot load native Pi model routing' })
+  if (interactive && !existsSync(keysPath))
+    return yield* new PiError({ message: 'Cannot load Pi terminal key parsing' })
   const services = yield* Effect.context<never>()
   const runFork = Effect.runForkWith(services)
   const runSync = Effect.runSyncWith(services)
   const runId = yield* Schema.decodeEffect(CompactionRunId)(randomUUID()).pipe(Effect.orDie)
+  let internals = cachedInternals.get(packageRoot)
+  let internalsLoading = false
+  let pendingSchedule = false
+  let keys = interactive ? cachedKeys.get(packageRoot) : undefined
+  let keysLoading = false
+  const loadInternals = Effect.all(
+    {
+      native: Effect.tryPromise({
+        try: () => importPiModule<typeof Native>(nativePath),
+        catch: cause => new PiError({ message: 'Cannot load native Pi compaction', cause }),
+      }),
+      virtual: Effect.tryPromise({
+        try: () => importPiModule<typeof VirtualModels>(virtualPath),
+        catch: cause => new PiError({ message: 'Cannot load native Pi model routing', cause }),
+      }),
+    },
+    { concurrency: 'unbounded' }
+  )
+  const ensureKeys = () => {
+    if (!interactive || keys !== undefined || keysLoading || state.phase === 'closed') return
+    keysLoading = true
+    runFork(
+      Effect.tryPromise({
+        try: () => importPiModule<typeof Keys>(keysPath),
+        catch: cause => new PiError({ message: 'Cannot load Pi terminal key parsing', cause }),
+      }).pipe(
+        Effect.tap(loaded =>
+          Effect.sync(() => {
+            keys = loaded
+            cachedKeys.set(packageRoot, loaded)
+          })
+        ),
+        Effect.ensuring(
+          Effect.sync(() => {
+            keysLoading = false
+          })
+        ),
+        Effect.ignoreCause
+      )
+    )
+  }
   const observe = (run: () => void) => runSync(Effect.sync(run).pipe(Effect.ignoreCause))
   const record = (active: AgentSession, event: CompactionObservation) =>
     observe(() => {
@@ -260,6 +323,7 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
 
   const invalidate = (phase: 'dormant' | 'suspended' | 'closed', reason: DiscardReason) => {
     if (state.phase === 'closed') return
+    pendingSchedule = false
     generation += 1
     const job =
       state.phase === 'preparing' || state.phase === 'ready'
@@ -295,6 +359,9 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
   }
 
   const belowNativeThreshold = (active: AgentSession, boundary?: BoundaryState): boolean => {
+    const loaded = internals
+    if (loaded === undefined) return false
+    const { native, virtual } = loaded
     const { model } = active
     if (!model) return false
     const settings = active.settingsManager.getCompactionSettings(model)
@@ -321,8 +388,10 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
   }
 
   const applyIdle = () => {
+    const loaded = internals
     const ready = state
-    if (ready.phase !== 'ready' || !ready.job.session.isIdle) return
+    if (loaded === undefined || ready.phase !== 'ready' || !ready.job.session.isIdle) return
+    const { native, virtual } = loaded
     const active = ready.job.session
     const branch = active.sessionManager.getBranch()
     const projection = active.sessionManager.buildSessionProjection()
@@ -354,7 +423,8 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
     if (entry?.type === 'compaction') announce(active, entry)
   }
 
-  const generate = Effect.fnUntraced(function* (job: Preparation) {
+  const generate = Effect.fnUntraced(function* (job: Preparation, loaded: CompactionInternals) {
+    const { native, virtual } = loaded
     const active = job.session
     const { signal } = job.controller
     const route = virtual.isVirtualModel(job.model)
@@ -450,34 +520,41 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
     applyIdle()
   })
 
-  const fastProjectedTokens = (active: AgentSession): number | undefined => {
-    let id = active.sessionManager.getLeafId()
-    let trailingTokens = 0
-    while (id !== null) {
-      const entry = active.sessionManager.getEntry(id)
-      if (entry === undefined) return undefined
-      if (entry.type === 'message') {
-        const { message } = entry
-        if (
-          message.role === 'assistant' &&
-          message.stopReason !== 'aborted' &&
-          message.stopReason !== 'error'
-        ) {
-          const usageTokens = native.calculateContextTokens(message.usage)
-          if (usageTokens > 0) return usageTokens + trailingTokens
-        }
-        trailingTokens += native.estimateTokens(message)
-      } else if (!NON_PROJECTED_ENTRY_TYPES.has(entry.type)) {
-        return undefined
-      }
-      id = entry.parentId
-    }
-    return undefined
+  const ensureInternals = () => {
+    if (internals !== undefined || internalsLoading || state.phase === 'closed') return
+    internalsLoading = true
+    runFork(
+      loadInternals.pipe(
+        Effect.tap(loaded =>
+          Effect.sync(() => {
+            internals = loaded
+            cachedInternals.set(packageRoot, loaded)
+            if (pendingSchedule && state.phase === 'dormant') {
+              pendingSchedule = false
+              observe(schedule)
+            }
+          })
+        ),
+        Effect.ensuring(
+          Effect.sync(() => {
+            internalsLoading = false
+          })
+        ),
+        Effect.ignoreCause
+      )
+    )
   }
 
   const schedule = () => {
     const active = session
     if (!active || state.phase !== 'dormant' || active.isCompacting) return
+    const loaded = internals
+    if (loaded === undefined) {
+      pendingSchedule = true
+      ensureInternals()
+      return
+    }
+    const { native, virtual } = loaded
     const { model } = active
     if (!model) return
     const settings = active.settingsManager.getCompactionSettings(model)
@@ -485,7 +562,7 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
     const isVirtual = virtual.isVirtualModel(model)
     if (!isVirtual) {
       const threshold = model.contextWindow - settings.reserveTokens
-      const quickTokens = fastProjectedTokens(active)
+      const quickTokens = fastProjectedTokens(active, native)
       if (
         quickTokens !== undefined &&
         (quickTokens <= threshold - ADVANCE_TOKENS || quickTokens > threshold)
@@ -539,7 +616,7 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
     state = { phase: 'preparing', job }
     record(active, { runId, kind: 'background-started', id: job.id })
     runFork(
-      generate(job).pipe(
+      generate(job, loaded).pipe(
         Effect.catchCause(() =>
           Effect.sync(() => {
             if (state.phase === 'preparing' && state.job === job) {
@@ -633,9 +710,11 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
     pi.on('session_start', (_event, context) => {
       if (session) fenceBoundary(session)
       removeInput?.()
-      if (keys !== undefined) {
+      if (interactive) {
+        ensureKeys()
         removeInput = context.ui.onTerminalInput(data => {
-          if (keys.matchesKey(data, keys.Key.escape)) invalidate('suspended', 'escape')
+          if (keys !== undefined && keys.matchesKey(data, keys.Key.escape))
+            invalidate('suspended', 'escape')
         })
       }
     })
@@ -724,6 +803,7 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
           }
         }
       } else if (event.type === 'agent_start' || event.type === 'agent_end') {
+        if (event.type === 'agent_start') ensureInternals()
         if (state.phase === 'preparing')
           updateActivity(state.job, event.type === 'agent_start', performance.now())
       } else if (event.type === 'turn_end') {

@@ -284,7 +284,7 @@ try {
   assert.notEqual(missing.result.status, 0)
   assert.match(
     missing.result.output,
-    new RegExp(`Node ${nodeMinimum} or newer is missing.*brew install node`)
+    new RegExp(`Node ${nodeMinimum} or newer is missing.*nodejs\\.org/en/download`)
   )
   assert.match(
     missing.result.output,

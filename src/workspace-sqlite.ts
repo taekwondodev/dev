@@ -31,9 +31,28 @@ const BUSY_TIMEOUT_MS = 5000
 
 export type SqlRow = Record<string, unknown>
 
-const CATALOG_SQL = `
-  CREATE TABLE catalog_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
-  CREATE TABLE repositories(
+interface SchemaObjectSpec {
+  readonly type: 'table' | 'index'
+  readonly name: string
+  readonly table: string
+  readonly sql: string
+  readonly columns?: number
+}
+
+const CATALOG_DDL: readonly SchemaObjectSpec[] = [
+  {
+    type: 'table',
+    name: 'catalog_meta',
+    table: 'catalog_meta',
+    columns: 2,
+    sql: 'CREATE TABLE catalog_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT',
+  },
+  {
+    type: 'table',
+    name: 'repositories',
+    table: 'repositories',
+    columns: 9,
+    sql: `CREATE TABLE repositories(
     id TEXT PRIMARY KEY,
     common_path TEXT NOT NULL UNIQUE,
     volume_uuid TEXT NOT NULL,
@@ -43,26 +62,68 @@ const CATALOG_SQL = `
     provision_id TEXT NOT NULL,
     revision INTEGER NOT NULL,
     payload TEXT NOT NULL
-  ) STRICT;
-  CREATE UNIQUE INDEX repositories_by_physical_identity ON repositories(volume_uuid, inode);
-  CREATE TABLE workspace_repos(
+  ) STRICT`,
+  },
+  {
+    type: 'index',
+    name: 'repositories_by_physical_identity',
+    table: 'repositories',
+    sql: 'CREATE UNIQUE INDEX repositories_by_physical_identity ON repositories(volume_uuid, inode)',
+  },
+  {
+    type: 'table',
+    name: 'workspace_repos',
+    table: 'workspace_repos',
+    columns: 2,
+    sql: `CREATE TABLE workspace_repos(
     workspace_id TEXT PRIMARY KEY,
     repository_id TEXT NOT NULL
-  ) STRICT;
-  CREATE TABLE binding_repos(
+  ) STRICT`,
+  },
+  {
+    type: 'table',
+    name: 'binding_repos',
+    table: 'binding_repos',
+    columns: 2,
+    sql: `CREATE TABLE binding_repos(
     conversation_key TEXT PRIMARY KEY,
     repository_id TEXT NOT NULL
-  ) STRICT;
-  CREATE TABLE task_repos(
+  ) STRICT`,
+  },
+  {
+    type: 'table',
+    name: 'task_repos',
+    table: 'task_repos',
+    columns: 2,
+    sql: `CREATE TABLE task_repos(
     task_id TEXT NOT NULL,
     repository_id TEXT NOT NULL,
     PRIMARY KEY(task_id, repository_id)
-  ) STRICT;
-`
-const SHARD_SQL = `
-  CREATE TABLE shard_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
-  CREATE TABLE tasks(id TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload TEXT NOT NULL) STRICT;
-  CREATE TABLE workspaces(
+  ) STRICT`,
+  },
+]
+
+const SHARD_DDL: readonly SchemaObjectSpec[] = [
+  {
+    type: 'table',
+    name: 'shard_meta',
+    table: 'shard_meta',
+    columns: 2,
+    sql: 'CREATE TABLE shard_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT',
+  },
+  {
+    type: 'table',
+    name: 'tasks',
+    table: 'tasks',
+    columns: 3,
+    sql: 'CREATE TABLE tasks(id TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload TEXT NOT NULL) STRICT',
+  },
+  {
+    type: 'table',
+    name: 'workspaces',
+    table: 'workspaces',
+    columns: 7,
+    sql: `CREATE TABLE workspaces(
     id TEXT PRIMARY KEY,
     path_key TEXT NOT NULL UNIQUE,
     path TEXT NOT NULL,
@@ -70,25 +131,53 @@ const SHARD_SQL = `
     status TEXT NOT NULL CHECK(status IN ('provisioning', 'ready', 'removed')),
     revision INTEGER NOT NULL,
     payload TEXT NOT NULL
-  ) STRICT;
-  CREATE TABLE reservations(
+  ) STRICT`,
+  },
+  {
+    type: 'table',
+    name: 'reservations',
+    table: 'reservations',
+    columns: 6,
+    sql: `CREATE TABLE reservations(
     id TEXT PRIMARY KEY,
     workspace_id TEXT NOT NULL UNIQUE,
     task_id TEXT NOT NULL,
     acquisition_id TEXT,
     revision INTEGER NOT NULL,
     payload TEXT NOT NULL
-  ) STRICT;
-  CREATE INDEX reservations_by_task ON reservations(task_id, id);
-  CREATE TABLE bindings(
+  ) STRICT`,
+  },
+  {
+    type: 'index',
+    name: 'reservations_by_task',
+    table: 'reservations',
+    sql: 'CREATE INDEX reservations_by_task ON reservations(task_id, id)',
+  },
+  {
+    type: 'table',
+    name: 'bindings',
+    table: 'bindings',
+    columns: 5,
+    sql: `CREATE TABLE bindings(
     conversation_key TEXT PRIMARY KEY,
     workspace_id TEXT NOT NULL,
     task_id TEXT,
     revision INTEGER NOT NULL,
     payload TEXT NOT NULL
-  ) STRICT;
-  CREATE INDEX bindings_by_workspace ON bindings(workspace_id, conversation_key);
-  CREATE TABLE uses(
+  ) STRICT`,
+  },
+  {
+    type: 'index',
+    name: 'bindings_by_workspace',
+    table: 'bindings',
+    sql: 'CREATE INDEX bindings_by_workspace ON bindings(workspace_id, conversation_key)',
+  },
+  {
+    type: 'table',
+    name: 'uses',
+    table: 'uses',
+    columns: 10,
+    sql: `CREATE TABLE uses(
     id TEXT PRIMARY KEY,
     workspace_id TEXT NOT NULL,
     task_id TEXT,
@@ -99,11 +188,32 @@ const SHARD_SQL = `
     within_use_id TEXT,
     revision INTEGER NOT NULL,
     payload TEXT NOT NULL
-  ) STRICT;
-  CREATE INDEX uses_by_workspace ON uses(workspace_id, stage, id);
-  CREATE INDEX uses_by_within ON uses(within_use_id, stage);
-  CREATE INDEX uses_by_reservation ON uses(reservation_id, stage);
-  CREATE TABLE operations(
+  ) STRICT`,
+  },
+  {
+    type: 'index',
+    name: 'uses_by_workspace',
+    table: 'uses',
+    sql: 'CREATE INDEX uses_by_workspace ON uses(workspace_id, stage, id)',
+  },
+  {
+    type: 'index',
+    name: 'uses_by_within',
+    table: 'uses',
+    sql: 'CREATE INDEX uses_by_within ON uses(within_use_id, stage)',
+  },
+  {
+    type: 'index',
+    name: 'uses_by_reservation',
+    table: 'uses',
+    sql: 'CREATE INDEX uses_by_reservation ON uses(reservation_id, stage)',
+  },
+  {
+    type: 'table',
+    name: 'operations',
+    table: 'operations',
+    columns: 8,
+    sql: `CREATE TABLE operations(
     id TEXT PRIMARY KEY,
     kind TEXT NOT NULL,
     phase TEXT NOT NULL,
@@ -112,19 +222,44 @@ const SHARD_SQL = `
     revision INTEGER NOT NULL,
     created_at REAL NOT NULL,
     payload TEXT NOT NULL
-  ) STRICT;
-  CREATE INDEX operations_open ON operations(phase, created_at) WHERE phase IN ('intent', 'started', 'unknown', 'review-required');
-  CREATE INDEX operations_by_workspace ON operations(workspace_id, created_at, id);
-  CREATE INDEX operations_by_task ON operations(task_id, kind, phase);
-  CREATE TABLE publications(
+  ) STRICT`,
+  },
+  {
+    type: 'index',
+    name: 'operations_open',
+    table: 'operations',
+    sql: "CREATE INDEX operations_open ON operations(phase, created_at) WHERE phase IN ('intent', 'started', 'unknown', 'review-required')",
+  },
+  {
+    type: 'index',
+    name: 'operations_by_workspace',
+    table: 'operations',
+    sql: 'CREATE INDEX operations_by_workspace ON operations(workspace_id, created_at, id)',
+  },
+  {
+    type: 'index',
+    name: 'operations_by_task',
+    table: 'operations',
+    sql: 'CREATE INDEX operations_by_task ON operations(task_id, kind, phase)',
+  },
+  {
+    type: 'table',
+    name: 'publications',
+    table: 'publications',
+    columns: 5,
+    sql: `CREATE TABLE publications(
     id TEXT PRIMARY KEY,
     task_id TEXT NOT NULL,
     relative_path TEXT NOT NULL,
     sha256 TEXT NOT NULL,
     payload TEXT NOT NULL,
     UNIQUE(task_id, relative_path, sha256)
-  ) STRICT;
-`
+  ) STRICT`,
+  },
+]
+
+const CATALOG_SQL = CATALOG_DDL.map(entry => `${entry.sql};`).join('\n')
+const SHARD_SQL = SHARD_DDL.map(entry => `${entry.sql};`).join('\n')
 
 export const encode = (value: unknown): string => {
   const result = JSON.stringify(value)
@@ -265,7 +400,41 @@ export const schemaCatalog = (db: DatabaseSync): string =>
       }))
       .toSorted((left, right) => String(left.name).localeCompare(String(right.name))),
   })
-const expectedCatalogs = new Map<string, string>()
+const compareCodePoint = (left: string, right: string): number => {
+  if (left < right) return -1
+  return left > right ? 1 : 0
+}
+
+const canonicalCatalog = (entries: readonly SchemaObjectSpec[]): string =>
+  JSON.stringify({
+    objects: entries
+      .map(entry => ({
+        type: entry.type,
+        name: entry.name,
+        table: entry.table,
+        sql: normalizeSql(entry.sql),
+      }))
+      .toSorted(
+        (left, right) =>
+          compareCodePoint(left.type, right.type) || compareCodePoint(left.name, right.name)
+      ),
+    tables: entries
+      .filter(entry => entry.type === 'table')
+      .map(entry => ({
+        schema: 'main',
+        name: entry.name,
+        type: 'table',
+        columns: entry.columns ?? 0,
+        withoutRowid: 0,
+        strict: 1,
+      }))
+      .toSorted((left, right) => left.name.localeCompare(right.name)),
+  })
+
+const expectedCatalogs = new Map<string, string>([
+  [CATALOG_SQL, canonicalCatalog(CATALOG_DDL)],
+  [SHARD_SQL, canonicalCatalog(SHARD_DDL)],
+])
 export const expectedCatalog = (ddl: string): string => {
   const known = expectedCatalogs.get(ddl)
   if (known !== undefined) return known

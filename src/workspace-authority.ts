@@ -400,16 +400,27 @@ export class WorkspaceAuthority {
     this.storageChecked = true
   }
 
-  private joinNamespace(): { readonly id: WorkspaceId; readonly release: GateRelease } {
+  private joinNamespace(retain = false): {
+    readonly id: WorkspaceId
+    readonly release: GateRelease
+  } {
     const id = validateProtocol(this.paths.protocol)
     const release = acquireProtocolGate(this.paths.protocol, this.root, id)
     try {
-      const catalog = this.openCatalog()
-      try {
-        if (catalogNamespace(catalog) !== id)
-          requireReview(`Checkout data does not match dev storage at ${this.root}`)
-      } finally {
-        catalog.close()
+      if (retain) {
+        this.holding(held => {
+          const catalog = this.currentCatalog(held, id)
+          if (catalogNamespace(catalog) !== id)
+            requireReview(`Checkout data does not match dev storage at ${this.root}`)
+        })
+      } else {
+        const catalog = this.openCatalog(id)
+        try {
+          if (catalogNamespace(catalog) !== id)
+            requireReview(`Checkout data does not match dev storage at ${this.root}`)
+        } finally {
+          catalog.close()
+        }
       }
     } catch (cause) {
       release()
@@ -448,7 +459,7 @@ export class WorkspaceAuthority {
     } else if (!protocolExists || !catalogExists) {
       requireReview(`Dev storage ID is incomplete: ${this.root}`)
     }
-    const { id, release } = this.joinNamespace()
+    const { id, release } = this.joinNamespace(true)
     this.protocolIdentity = protocolStamp(this.paths.protocol)
     this.namespaceId = id
     this.protocolRelease = release
@@ -499,7 +510,7 @@ export class WorkspaceAuthority {
     }
     if (protocol === undefined || catalog === undefined)
       requireReview(`Dev storage is incomplete: ${this.root}`)
-    const { id, release } = this.joinNamespace()
+    const { id, release } = this.joinNamespace(false)
     release()
     return id
   }
@@ -578,7 +589,7 @@ export class WorkspaceAuthority {
     }
   }
 
-  private currentCatalog(held: HeldHandles): DatabaseSync {
+  private currentCatalog(held: HeldHandles, expectedId?: WorkspaceId): DatabaseSync {
     const known = held.catalog
     if (known !== undefined) {
       if (known.region === this.region || this.catalogCurrent(known)) {
@@ -592,7 +603,7 @@ export class WorkspaceAuthority {
     const watch = this.watchSqliteTarget(CATALOG_WATCH_KEY, this.paths.catalog, this.root)
     let opened: RecordConnection
     try {
-      opened = this.openCatalogConnection()
+      opened = this.openCatalogConnection(expectedId)
     } catch (cause) {
       if (watch.watched) this.unwatchKey(CATALOG_WATCH_KEY)
       throw cause
@@ -695,14 +706,23 @@ export class WorkspaceAuthority {
           if (watch.watched) this.unwatchKey(watchKey)
           throw cause
         }
-        const watchValid = watch.watched && opened.identity !== undefined
-        if (watchValid) this.watchKeyToRepo.set(watchKey, repositoryId)
+        const watchValid =
+          watch.watched && opened.identity !== undefined && opened.record.state === 'ready'
+        if (!watchValid) {
+          try {
+            return work(opened.db)
+          } finally {
+            opened.db.close()
+            if (watch.watched) this.unwatchKey(watchKey)
+          }
+        }
+        this.watchKeyToRepo.set(watchKey, repositoryId)
         held.shards.set(repositoryId, {
           ...opened,
           region: this.region,
           watchKey,
-          vnodeWatched: watchValid,
-          vnodeClean: watchValid,
+          vnodeWatched: true,
+          vnodeClean: true,
           parentDevIno: watch.parentDevIno,
         })
         return work(opened.db)
@@ -720,8 +740,8 @@ export class WorkspaceAuthority {
     return this.namespaceId ?? validateProtocol(this.paths.protocol)
   }
 
-  private openCatalogConnection(): RecordConnection {
-    const namespaceId = this.expectedNamespace()
+  private openCatalogConnection(expectedId?: WorkspaceId): RecordConnection {
+    const namespaceId = expectedId ?? this.expectedNamespace()
     const connection = openRecordConnection(this.paths.catalog, 'catalog')
     try {
       if (catalogNamespace(connection.db) !== namespaceId)
@@ -733,8 +753,8 @@ export class WorkspaceAuthority {
     }
   }
 
-  private openCatalog(): DatabaseSync {
-    return this.openCatalogConnection().db
+  private openCatalog(expectedId?: WorkspaceId): DatabaseSync {
+    return this.openCatalogConnection(expectedId).db
   }
 
   private readRepository(repositoryId: WorkspaceId): RepositoryCatalogRecord | undefined {
@@ -854,57 +874,55 @@ export class WorkspaceAuthority {
 
   registerRepository(repository: GitWorkspace): WorkspaceId {
     this.initialize()
-    const catalog = this.openCatalog()
     let registered: RepositoryCatalogRecord | undefined
     let registrationConflict = false
-    try {
-      const { byPath, byPhysical } = registrationRows(catalog, repository)
-      if (byPath === undefined && byPhysical !== undefined)
-        requireReview(
-          `Repository common directory has an unrecognized path alias: ${repository.commonPath}`
-        )
-      if (byPath === undefined) {
-        const provisioning: RepositoryCatalogRecord = {
-          id: newId(),
-          commonPath: repository.commonPath,
-          volumeUuid: repository.commonIdentity.volumeUuid,
-          inode: repository.commonIdentity.inode,
-          objectFormat: repository.objectFormat,
-          state: 'provisioning',
-          provisionId: newId(),
-          revision: 0,
-        }
-        transaction(catalog, () => {
-          statement(
-            catalog,
-            `INSERT INTO repositories(id, common_path, volume_uuid, inode, object_format, state, provision_id, revision, payload)
-            VALUES(?,?,?,?,?,'provisioning',?,0,?)`
-          ).run(
-            provisioning.id,
-            provisioning.commonPath,
-            provisioning.volumeUuid,
-            provisioning.inode,
-            provisioning.objectFormat,
-            provisioning.provisionId,
-            encode(provisioning)
-          )
-        })
-        registered = provisioning
-      } else {
-        if (byPhysical === undefined || textField(byPath, 'id') !== textField(byPhysical, 'id'))
-          requireReview(`Repository physical identity changed: ${repository.commonPath}`)
-        registered = validateRepositoryRecord(repository, byPath)
-      }
-    } catch (cause) {
-      if (cause instanceof WorkspaceError) throw cause
-      if (sqliteCode(cause) === 19) registrationConflict = true
-      else unavailable(`Cannot register repository ${repository.commonPath}: ${errorText(cause)}`)
-    } finally {
-      catalog.close()
-    }
-    if (registrationConflict) {
-      const retry = this.openCatalog()
+    this.inCatalog(catalog => {
       try {
+        const { byPath, byPhysical } = registrationRows(catalog, repository)
+        if (byPath === undefined && byPhysical !== undefined)
+          requireReview(
+            `Repository common directory has an unrecognized path alias: ${repository.commonPath}`
+          )
+        if (byPath === undefined) {
+          const provisioning: RepositoryCatalogRecord = {
+            id: newId(),
+            commonPath: repository.commonPath,
+            volumeUuid: repository.commonIdentity.volumeUuid,
+            inode: repository.commonIdentity.inode,
+            objectFormat: repository.objectFormat,
+            state: 'provisioning',
+            provisionId: newId(),
+            revision: 0,
+          }
+          transaction(catalog, () => {
+            statement(
+              catalog,
+              `INSERT INTO repositories(id, common_path, volume_uuid, inode, object_format, state, provision_id, revision, payload)
+              VALUES(?,?,?,?,?,'provisioning',?,0,?)`
+            ).run(
+              provisioning.id,
+              provisioning.commonPath,
+              provisioning.volumeUuid,
+              provisioning.inode,
+              provisioning.objectFormat,
+              provisioning.provisionId,
+              encode(provisioning)
+            )
+          })
+          registered = provisioning
+        } else {
+          if (byPhysical === undefined || textField(byPath, 'id') !== textField(byPhysical, 'id'))
+            requireReview(`Repository physical identity changed: ${repository.commonPath}`)
+          registered = validateRepositoryRecord(repository, byPath)
+        }
+      } catch (cause) {
+        if (cause instanceof WorkspaceError) throw cause
+        if (sqliteCode(cause) === 19) registrationConflict = true
+        else unavailable(`Cannot register repository ${repository.commonPath}: ${errorText(cause)}`)
+      }
+    })
+    if (registrationConflict) {
+      this.inCatalog(retry => {
         const { byPath, byPhysical } = registrationRows(retry, repository)
         if (
           byPath === undefined ||
@@ -915,9 +933,7 @@ export class WorkspaceAuthority {
             `This repository does not match dev's saved record of it: ${repository.commonPath}`
           )
         registered = validateRepositoryRecord(repository, byPath)
-      } finally {
-        retry.close()
-      }
+      })
     }
     if (registered === undefined)
       requireReview(`Dev could not save repository data: ${repository.commonPath}`)
@@ -936,7 +952,7 @@ export class WorkspaceAuthority {
       if (current.state === 'ready') {
         const path = this.shardPath(repositoryId)
         if (lstatIfExists(path) === undefined) requireReview(repositoryDatabaseMissingText(path))
-        this.openShard(repositoryId, false, repository).close()
+        this.inShard(repositoryId, () => undefined, false, repository)
       } else {
         privateDirectory(dirname(this.shardPath(repositoryId)), true)
         this.openShard(repositoryId, true, repository).close()

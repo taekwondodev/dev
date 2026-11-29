@@ -1397,7 +1397,7 @@ const linkedAdminPath = (commonPath: string, target: string): string | undefined
   }
   let pointer: string | undefined
   try {
-    pointer = /^gitdir: (.+)$/m.exec(readFileSync(join(target, '.git'), 'utf8'))?.[1]
+    pointer = /^gitdir: ([^\r\n]+)(?:\r?\n)?$/.exec(readFileSync(join(target, '.git'), 'utf8'))?.[1]
   } catch {}
   if (pointer !== undefined && dirname(pointer) === admins && linksBack(pointer)) return pointer
   const named = join(admins, basename(target))

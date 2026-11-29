@@ -3522,6 +3522,22 @@ try {
         )
         chmodSync(authority.paths.protocol, 0o600)
         assert.equal(authority.existingNamespaceId(), ns)
+        const repoId = authority.registerRepository(canonicalGitWorkspace(repo))
+        authority.inShard(repoId, db => {
+          assert.ok(db.isOpen, 'newly provisioned shard opens cleanly')
+        })
+        const shardPath = authority.shardPath(repoId)
+        chmodSync(shardPath, 0o644)
+        assert.throws(
+          () => authority.inShard(repoId, () => undefined),
+          error =>
+            error instanceof WorkspaceError &&
+            /Dev storage file is not private to this account:/.test(error.message)
+        )
+        chmodSync(shardPath, 0o600)
+        authority.inShard(repoId, db => {
+          assert.ok(db.isOpen, 'repaired shard reopens cleanly')
+        })
         authority.withHandles(() => {
           authority.close()
         })
