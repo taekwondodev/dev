@@ -7,7 +7,11 @@ import {
   validateWorkspaceIdentity,
   type WorkspaceAuthority,
 } from './workspace-authority.ts'
-import { settleDependentsFirst, type ConversationState } from './workspace-conversation.ts'
+import {
+  settleDependentsFirst,
+  type AttachmentHandle,
+  type ConversationState,
+} from './workspace-conversation.ts'
 import {
   blocked,
   invalid,
@@ -154,7 +158,7 @@ export const attachConversation = (
         conversation: normalized.conversation,
         taskId: selected.reservation.taskId,
         workspaceId: selected.workspace.id,
-        cwd: selected.workspace.path,
+        cwd: selectionCwd(selected.workspace.path, input.cwd, input.selection.preserveCwd),
         revision: (previous?.binding.revision ?? -1) + 1,
       }
       if (previous === undefined) {
@@ -290,15 +294,74 @@ const retireUnstartedTransition = (
   return false
 }
 
+const selectionCwd = (
+  workspacePath: string,
+  cwd: string,
+  preserveCwd: boolean | undefined
+): string => {
+  if (preserveCwd !== true) return workspacePath
+  if (lstatIfExists(cwd)?.isDirectory() !== true) return workspacePath
+  const actual = realpathSync(resolve(cwd))
+  return isWithin(workspacePath, actual) ? actual : workspacePath
+}
+
+const isBlockingUse = (use: UseRecord): boolean => use.access === 'write' || use.stage === 'unknown'
+
 const ensureNoUnresolvedUse = (
   authority: WorkspaceAuthority,
   repo: WorkspaceId,
   workspaceIdValue: WorkspaceId
 ): void => {
-  const active = inDb(authority, repo, db => getActiveUseRows(db, workspaceIdValue))
+  const active = inDb(authority, repo, db => getActiveUseRows(db, workspaceIdValue)).filter(
+    isBlockingUse
+  )
   if (active.length > 0)
     blocked(`Dev cannot confirm prior use stopped, so it cannot resume: ${workspaceIdValue}`)
   inDb(authority, repo, db => assertNoUnresolvedRelease(db, workspaceIdValue))
+}
+
+export const assertCanContinue = (
+  authority: WorkspaceAuthority,
+  attachment: AttachmentHandle
+): void => {
+  attachment.assertOpen()
+  const { state } = attachment
+  if (state.review !== undefined) requireReview(state.review)
+  if (state.closing) blocked('This conversation is closing its checkout access')
+  if (state.parked || state.pending !== undefined)
+    blocked('This conversation is switching checkouts')
+  const { taskId, workspaceId } = state.binding
+  if (taskId === undefined) return
+  const selected = resolveSelection(authority, { taskId, workspaceId })
+  validateWorkspaceIdentity(authority, selected.workspace)
+  const blocking = inDb(authority, selected.repo, db => {
+    assertNoUnresolvedRelease(db, selected.workspace.id)
+    return getActiveUseRows(db, selected.workspace.id).filter(
+      use => use.stage === 'unknown' || (use.access === 'write' && !state.leases.has(use.id))
+    )
+  })
+  if (blocking.length > 0)
+    blocked(
+      `Dev cannot confirm prior use stopped, so it cannot continue this task: ${selected.workspace.id}`
+    )
+  const holdsWriterGate =
+    [...state.leases.values()].some(
+      lease =>
+        !lease.released &&
+        lease.repositoryId === selected.repo &&
+        lease.grant.workspaceId === selected.workspace.id &&
+        lease.gates?.writer !== undefined
+    ) ||
+    state.extraGates.some(
+      held =>
+        held.repositoryId === selected.repo &&
+        held.workspaceId === selected.workspace.id &&
+        held.gates.writer !== undefined
+    )
+  if (!holdsWriterGate) {
+    const probe = acquirePathGates(authority.paths, selected.workspace.path, 'writer')
+    releaseGates(probe)
+  }
 }
 
 export const settleClosingState = (

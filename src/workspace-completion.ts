@@ -237,10 +237,7 @@ export const decideCompletion = (facts: CompletionFacts): CompletionVerdict => {
         `The checkout has ${facts.residue.tracked} tracked change(s) and ${facts.residue.untracked} untracked file(s). Dev only frees clean checkouts automatically.`
       )
     if (facts.moment === 'allocation')
-      return retain(
-        'skipped',
-        'Dev frees clean pre-existing checkouts at quit or when changing conversations.'
-      )
+      return retain('skipped', 'Dev frees clean pre-existing checkouts at quit.')
     return finish('clean-checkout', 'Clean checkout; free for other work. Files and commits stay.')
   }
 

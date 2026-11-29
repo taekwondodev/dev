@@ -168,6 +168,7 @@ const attachment: WorkspaceAttachment = {
   },
   reportExecution: () => Effect.succeed({}),
   handoff: () => Effect.void,
+  canContinue: Effect.void,
   sweeps: Stream.fromQueue(receipts),
   close: Effect.void,
 }

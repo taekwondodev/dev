@@ -1369,6 +1369,7 @@ try {
     },
     select: selection => base.select(selection),
     handoff: (transition, replace) => base.handoff(transition, replace),
+    canContinue: base.canContinue,
     sweeps: base.sweeps,
     close: base.close,
     authorizeWriter: (operation, paused) => base.authorizeWriter(operation, paused),

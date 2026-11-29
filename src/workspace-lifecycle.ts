@@ -362,6 +362,7 @@ export const makeWorkspaceLifecycle = Effect.fnUntraced(function* (options?: {
             )
           })
         ).pipe(Effect.asVoid),
+      canContinue: open(request({ op: 'can-continue', attachmentId }).pipe(Effect.asVoid)),
       close: Effect.suspend(() => {
         if (done) return Effect.void
         done = true

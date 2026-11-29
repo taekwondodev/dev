@@ -321,18 +321,6 @@ export const pausedTaskQuestion = (task: PausedTask, now: number): PausedTaskQue
   }
 }
 
-export const joinedTaskNotice = (task: PausedTask): string =>
-  `This conversation now continues task ${task.taskId} in ${displayPath(task.path)}${task.head === undefined ? '' : ` on ${headText(task.head)}`}.`
-
-export const joinedTaskNote = (task: PausedTask): string => {
-  const { changedFiles } = task
-  const remaining =
-    changedFiles === undefined || changedFiles === 0
-      ? ''
-      : `${changedFiles} changed file${changedFiles === 1 ? ' remains' : 's remain'} from earlier work. `
-  return `${joinedTaskNotice(task)} The user chose to continue it here. ${remaining}Earlier messages are not here.`
-}
-
 const sortedAssessments = (assessments: readonly WorkspaceAssessment[]) =>
   assessments.toSorted(
     (left, right) =>
@@ -506,7 +494,6 @@ export const sweepExitCode = (receipt: SweepReceipt): 0 | 1 =>
 
 export const SWEEP_MOMENT_TEXT: Record<SweepMoment, string> = {
   quit: 'at quit',
-  replacement: 'when switching conversations',
   allocation: 'before creating a worktree',
 }
 

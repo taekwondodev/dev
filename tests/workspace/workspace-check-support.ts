@@ -18,7 +18,7 @@ import { fenceRuntimeDisposal } from '../../src/background-compaction.ts'
 import { makeRuntimeFactory, type RuntimeParts } from '../../src/launcher-runtime.ts'
 import { WorkOwner } from '../../src/work-controller.ts'
 import type { WorkFailure, WorkOwnerService } from '../../src/work-domain.ts'
-import { loadPi, loadPiPathResolver, type PiApi } from '../../src/pi-runtime.ts'
+import { loadPi, type PiApi } from '../../src/pi-runtime.ts'
 import { loadCatalog } from '../../src/profiles.ts'
 import { acquireRuntime, type CoordinationOptions } from '../../src/runtime-coordination.ts'
 import { makeLeadProgramStatus } from '../../src/program-status.ts'
@@ -87,9 +87,6 @@ export const loadInstalledPi = async () => {
     import(pathToFileURL(join(packageInfo.root, path)).href)
   return { pi: api, packageInfo, importFromPi }
 }
-
-const loadImportPathResolver = (packageRoot: string): Promise<(input: string) => string> =>
-  Effect.runPromise(loadPiPathResolver(packageRoot))
 
 export const deferred = <A>() => {
   const settle: { resolve?: (value: A) => void } = {}
@@ -270,7 +267,6 @@ export const openHostRuntime = async (input: {
   readonly reopening?: (sessionFile: string) => void
   readonly onParkingChange?: () => void
 }) => {
-  const resolveImportPath = await loadImportPathResolver(input.packageRoot)
   const scope = Scope.makeUnsafe()
   try {
     const host = await Effect.runPromise(
@@ -283,7 +279,6 @@ export const openHostRuntime = async (input: {
             input.reopening?.(file)
             return input.pi.SessionManager.open(file, input.sessionDir, cwd)
           },
-          resolveImportPath,
           ...(input.onParkingChange === undefined
             ? {}
             : { onParkingChange: input.onParkingChange }),

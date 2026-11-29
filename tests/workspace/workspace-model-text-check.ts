@@ -86,7 +86,7 @@ await claim(
   'a sweep that changes something lists only those rows, with a reason only where review is required',
   () => {
     const text = sweepText({
-      moment: 'replacement',
+      moment: 'allocation',
       rows: [
         removed,
         retained,
@@ -106,7 +106,7 @@ await claim(
         { kind: 'sweep-failure', reason: 'Dev storage is unavailable.' },
       ],
     })
-    const prefix = 'Automatic cleanup when switching conversations: '
+    const prefix = 'Automatic cleanup before creating a worktree: '
     assert.ok(text !== undefined && text.startsWith(prefix), String(text))
     assert.deepEqual(parse(text.slice(prefix.length)), [
       { taskId: TASK, workspaceId: WORKSPACE, path: PATH, result: 'removed' },

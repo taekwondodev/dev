@@ -5,7 +5,6 @@ import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
 import * as Fiber from 'effect/Fiber'
 import * as FiberSet from 'effect/FiberSet'
-import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
 import type * as Scope from 'effect/Scope'
 import * as Semaphore from 'effect/Semaphore'
@@ -16,13 +15,11 @@ import {
   lstatSync,
   existsSync,
   openSync,
-  readSync,
   realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs'
-import { StringDecoder } from 'node:string_decoder'
-import { basename, resolve } from 'node:path'
+import { resolve } from 'node:path'
 import type {
   AgentSessionRuntime,
   BashOperations,
@@ -44,8 +41,6 @@ import {
   WorkspaceCommandError,
   formatSweepReceipt,
   isReleaseCommand,
-  joinedTaskNote,
-  joinedTaskNotice,
   notResumableText,
   parseWorkspaceCommand,
   pausedTaskQuestion,
@@ -55,15 +50,12 @@ import {
   runReadOnlyWorkspaceCommand,
   type ResumeCandidate,
   type WorkspaceCommandResult,
-  type WorkspaceReport,
 } from './workspace-command.ts'
 import {
   HANDOFF_MESSAGE,
   blockedAccess,
   blockedByMismatch,
   type BlockedConversation,
-  joinDetails,
-  type JoinDetails,
   notDoneWhileBlocked,
   RECEIPT_ENTRY,
   REFUSAL_ENTRY,
@@ -81,7 +73,6 @@ import {
   scopedGrantOf,
   WorkspaceError,
   type WorkspaceId,
-  type PausedTask,
   type ScopedContinuation,
   type ScopedOutcome,
   type SweepReceipt,
@@ -94,6 +85,7 @@ import {
   type WorkspaceAuthorization,
   type WorkspaceHandoff,
   type WorkspaceLifecycle,
+  type WorkspaceSelection,
   type WriteOperation,
 } from './workspace-domain.ts'
 import { makeWorkspaceTool, type PublicationDestinations } from './workspace-tool.ts'
@@ -119,7 +111,6 @@ export interface WorkspaceHostOptions {
   readonly attachment: WorkspaceAttachment
   readonly dataHome: string
   readonly openSessionManager: (sessionFile: string, cwdOverride?: string) => SessionManager
-  readonly resolveImportPath: (input: string) => string
   readonly onParkingChange?: () => void
 }
 
@@ -132,6 +123,7 @@ export interface RuntimeWorkspace {
 export interface WorkspaceHost {
   readonly extensionFactory: (api: ExtensionAPI) => void
   readonly attachment: WorkspaceAttachment
+  readonly delegatedCwds: readonly string[]
   readonly shellOperations: BashOperations
   readonly writeOperations: WriteOperations
   readonly editOperations: EditOperations
@@ -204,6 +196,10 @@ type Hold = 'mismatch' | 'unresolved'
 interface Replacement {
   blocking: boolean
 }
+
+type ReplacementIntent =
+  | { readonly kind: 'new'; readonly selection?: WorkspaceSelection }
+  | { readonly kind: 'fork'; readonly cwd: string }
 
 type ChangeOutcome = 'confirmed' | 'cancelled' | 'unconfirmed'
 
@@ -280,44 +276,6 @@ interface ConversationIdentity {
 
 const hostFailure = (message: string) => new WorkspaceHostError({ message })
 const WRITE_ADMISSION_CHANGED = 'the checkout changed before the write'
-const decodeSessionLine = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown))
-const decodeSessionHeader = Schema.decodeUnknownOption(
-  Schema.Struct({
-    type: Schema.Literal('session'),
-    id: Schema.String,
-    cwd: Schema.optional(Schema.String),
-  })
-)
-
-const SESSION_HEADER_CHUNK_BYTES = 64 * 1024
-const headerCwd = (line: string): string | undefined => {
-  const entry = decodeSessionLine(line)
-  if (Option.isNone(entry) || !entry.value) return undefined
-  const header = decodeSessionHeader(entry.value)
-  return Option.isSome(header) ? (header.value.cwd ?? process.cwd()) : undefined
-}
-const sessionFileCwd = (file: string): string => {
-  const fd = openSync(file, 'r')
-  try {
-    const chunk = Buffer.allocUnsafe(SESSION_HEADER_CHUNK_BYTES)
-    const decoder = new StringDecoder('utf8')
-    let buffered = ''
-    for (;;) {
-      const count = readSync(fd, chunk, 0, chunk.length, null)
-      const ended = count === 0
-      buffered += ended ? decoder.end() : decoder.write(chunk.subarray(0, count))
-      const lines = buffered.split('\n')
-      buffered = ended ? '' : (lines.pop() ?? '')
-      for (const line of lines) {
-        const cwd = headerCwd(line)
-        if (cwd !== undefined) return cwd
-      }
-      if (ended) return process.cwd()
-    }
-  } finally {
-    closeSync(fd)
-  }
-}
 
 const piCall = <A>(call: () => Promise<A>): Effect.Effect<A> => Effect.promise(call)
 const NO_SESSION_FILE = 'Dev needs a saved Pi session file for this conversation'
@@ -396,20 +354,15 @@ const notify = (
 const display = (
   api: ExtensionAPI,
   context: ExtensionContext,
-  {
-    text,
-    report,
-    join,
-  }: Pick<WorkspaceCommandResult, 'text' | 'report'> & { readonly join?: JoinDetails }
+  { text, report }: Pick<WorkspaceCommandResult, 'text' | 'report'>
 ): void => {
   if (context.hasUI) {
-    const details: WorkspaceReport | JoinDetails | undefined = report ?? join
     api.sendMessage(
       {
         customType: WORKSPACE_MESSAGE,
         content: report === undefined ? text : reportText(report),
         display: true,
-        ...(details === undefined ? {} : { details }),
+        ...(report === undefined ? {} : { details: report }),
       },
       { triggerTurn: false }
     )
@@ -460,10 +413,7 @@ const alreadyWorksFor = (taskId: WorkspaceId, binding: WorkspaceBinding): string
 const handoffTurnEndNotice = (handoff: WorkspaceHandoff): string =>
   `Ending the turn to switch checkouts: ${handoff.reason}.`
 
-export const keptConversationGuidance = (
-  sessionFile: string,
-  scope: 'workspace' | 'import' = 'workspace'
-): string => {
+export const keptConversationGuidance = (sessionFile: string): string => {
   let fileState: string
   try {
     const stat = lstatSync(sessionFile)
@@ -476,11 +426,7 @@ export const keptConversationGuidance = (
       ? `No conversation file currently exists at: ${sessionFile}`
       : `The conversation file state could not be verified; dev did not modify it: ${sessionFile}`
   }
-  const nextAction =
-    scope === 'workspace'
-      ? 'Resolve the reported refusal before retrying this conversation. A new conversation does not bypass repository identity checks.'
-      : 'Resolve the session import refusal before retrying; dev did not modify the source file.'
-  return `${fileState}\n${nextAction}`
+  return `${fileState}\nResolve the reported refusal before retrying this conversation. A new conversation does not bypass repository identity checks.`
 }
 
 type ToolEffect =
@@ -532,11 +478,6 @@ const workspaceConversation = (
     return Effect.succeed({ sessionId: manager.getSessionId(), sessionFile, dataHome })
   })
 
-const replacementSweepFailure = (reason: string): SweepReceipt => ({
-  moment: 'replacement',
-  rows: [{ kind: 'sweep-failure', reason }],
-})
-
 const withdraw = (source: WorkspaceAttachment, handoff: WorkspaceHandoff) =>
   source
     .handoff(handoff, () => Effect.succeed('cancelled' as const))
@@ -546,12 +487,14 @@ type UnwrittenConversation = Pick<SessionManager, 'getHeader' | 'getEntries' | '
 const writeUnwrittenConversation = (
   outgoing: UnwrittenConversation,
   sessionFile: string,
-  reopen: (sessionFile: string) => Pick<SessionManager, 'getSessionId'>
+  reopen: (sessionFile: string) => Pick<SessionManager, 'getSessionId'>,
+  cwdOverride?: string
 ): void => {
   if (existsSync(sessionFile)) return
   const header = outgoing.getHeader()
   if (header === null) throw new Error('Pi holds no session header for the conversation')
-  const lines = [header, ...outgoing.getEntries()].map(entry => `${JSON.stringify(entry)}\n`)
+  const writtenHeader = cwdOverride === undefined ? header : { ...header, cwd: cwdOverride }
+  const lines = [writtenHeader, ...outgoing.getEntries()].map(entry => `${JSON.stringify(entry)}\n`)
   const fd = openSync(sessionFile, 'wx')
   try {
     try {
@@ -581,14 +524,18 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
   let activeManager: SessionManager | undefined
   let runtime: AgentSessionRuntime | undefined
   let currentContext: ExtensionContext | undefined
-  let startedSessionId: string | undefined
   let currentApi: ExtensionAPI | undefined
 
   let closed = false
   let quitting = false
   let pending: PendingTransition | undefined
   let replacement: Replacement | undefined
+  let replacementIntent: ReplacementIntent | undefined
   let hold: Hold | undefined
+  const sessionDelegatedCwds = new Set<string>()
+  const rememberDelegatedCwds = (attachment: WorkspaceAttachment): void => {
+    for (const cwd of attachment.delegatedCwds) sessionDelegatedCwds.add(cwd)
+  }
   const isBlocked = (): boolean =>
     hold !== undefined || pending !== undefined || replacement?.blocking === true
   const updateAccess = (change: () => void): void => {
@@ -757,22 +704,6 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
   const runDeferred = (effect: Effect.Effect<void>) =>
     runInBackground(Effect.yieldNow.pipe(Effect.andThen(effect)))
 
-  const importOutsideCheckout = Effect.fnUntraced(function* (
-    source: string,
-    cwdOverride: string | undefined
-  ): Effect.fn.Return<string | undefined> {
-    const cwd =
-      cwdOverride ??
-      (yield* Effect.try({ try: () => sessionFileCwd(source), catch: () => undefined }).pipe(
-        Effect.orElseSucceed(() => undefined)
-      ))
-    if (cwd === undefined) return undefined
-    const resolved = options.resolveImportPath(cwd)
-    if (!(yield* Effect.sync(() => existsSync(resolved)))) return undefined
-    if ((yield* repositoryRoot.resolve(resolved)) !== undefined) return undefined
-    return `The session was not imported: its working directory is not inside a Git checkout: ${resolved}\n${keptConversationGuidance(source, 'import')}`
-  })
-
   const showSweep = (receipt: SweepReceipt): void => {
     if (currentApi === undefined || !currentContext?.hasUI) {
       process.stderr.write(`${formatSweepReceipt(receipt)}\n`)
@@ -813,16 +744,9 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
   }
   followSweeps(options.attachment)
 
-  let replacementReceipt: SweepReceipt | undefined
-  const showReplacementReceipt = (sessionId: string): void => {
-    const receipt = replacementReceipt
-    if (receipt === undefined || activeConversation.sessionId !== sessionId) return
-    replacementReceipt = undefined
-    if (receipt.rows.length > 0) showSweep(receipt)
-  }
-
   const closeAttachmentOnce = (attachment: WorkspaceAttachment) =>
     Effect.suspend(() => {
+      rememberDelegatedCwds(attachment)
       if (closedAttachments.has(attachment)) return Effect.void
       closedAttachments.add(attachment)
       const withdrawal = withdrawals.get(attachment)
@@ -1127,16 +1051,6 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     endRun(context, 'switching checkouts')
   }
 
-  const showJoin = (context: ExtensionContext, task: PausedTask): void => {
-    const api = currentApi
-    if (api !== undefined)
-      try {
-        display(api, context, { text: joinedTaskNote(task), join: joinDetails(task) })
-        return
-      } catch {}
-    notify(context, joinedTaskNotice(task))
-  }
-
   const endRunForDismissal = (context: ExtensionContext): void => {
     if (!armedDismissalEnd) return
     armedDismissalEnd = false
@@ -1177,8 +1091,6 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
         reservationId: task.reservationId,
         reservationRevision: task.reservationRevision,
       })
-      if (admitted.kind === 'ready' && admitted.grant.taskId === task.taskId)
-        showJoin(context, task)
     }
     return admitted
   })
@@ -1563,10 +1475,17 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
   const attachForManager = Effect.fnUntraced(function* (
     manager: SessionManager,
     cwd: string,
-    existing?: WorkspaceAttachment
+    existing?: WorkspaceAttachment,
+    selection?: WorkspaceSelection
   ) {
     const conversation = yield* workspaceConversation(manager, options.dataHome)
-    const attachment = existing ?? (yield* authority.attach({ conversation, cwd }))
+    const attachment =
+      existing ??
+      (yield* authority.attach({
+        conversation,
+        cwd,
+        ...(selection === undefined ? {} : { selection }),
+      }))
     if (attachment !== activeAttachment) preparedAttachments.add(attachment)
     followSweeps(attachment)
     const effectiveCwd = attachment.binding.cwd
@@ -1574,8 +1493,23 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     if (
       resolve(effectiveCwd) !== resolve(cwd) ||
       resolve(manager.getCwd()) !== resolve(effectiveCwd)
-    )
+    ) {
+      if (!existsSync(conversation.sessionFile))
+        yield* Effect.try({
+          try: () =>
+            writeUnwrittenConversation(
+              manager,
+              conversation.sessionFile,
+              options.openSessionManager,
+              effectiveCwd
+            ),
+          catch: cause =>
+            hostFailure(
+              `This conversation has no message yet, and its file could not be written for the checkout root: ${errorText(cause)}`
+            ),
+        })
       reopened = options.openSessionManager(conversation.sessionFile, effectiveCwd)
+    }
     if (!sameConversation(identityOf(reopened), conversation))
       return yield* hostFailure('Reopened Pi SessionManager changed conversation identity')
     return { attachment, manager: reopened, cwd: effectiveCwd }
@@ -1591,9 +1525,6 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     if (!file) return yield* hostFailure(NO_SESSION_FILE)
     let manager = input.sessionManager
     const key = sessionKey(file, identity.sessionId)
-    const parent = manager.getHeader()?.parentSession
-    const forkOfActive =
-      parent !== undefined && conversationFile(parent) === activeConversation.sessionFile
     const reopenTarget = pendingReopen
     const unwritten =
       reopenTarget !== undefined &&
@@ -1621,12 +1552,16 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     }
     const staged = stagedAttachments.get(key)
     const canReuse = !reopen && !staged && isBoundTo(activeConversation, identity)
-    if (!reopen && !staged && !canReuse && !forkOfActive) yield* sweepLeavingWorkspaces(file)
+    const intent = !reopen && !staged && !canReuse ? replacementIntent : undefined
+    const continuingSelection = intent?.kind === 'new' ? intent.selection : undefined
+    if (continuingSelection !== undefined) yield* closeAttachmentOnce(activeAttachment)
+    const targetCwd = intent?.kind === 'fork' ? intent.cwd : input.cwd
 
     const resolved = yield* attachForManager(
       manager,
-      forkOfActive ? activeAttachment.binding.cwd : input.cwd,
-      staged ?? (canReuse ? activeAttachment : undefined)
+      targetCwd,
+      staged ?? (canReuse ? activeAttachment : undefined),
+      continuingSelection
     )
     if (staged) stagedAttachments.delete(key)
     if (
@@ -1642,34 +1577,6 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     }
   })
 
-  const sweepLeavingWorkspaces = Effect.fnUntraced(function* (arrivingSessionFile: string) {
-    const leaving = activeAttachment
-    const { binding, delegatedCwds } = leaving
-    const closing = yield* Effect.exit(closeAttachmentOnce(leaving))
-    if (Exit.isFailure(closing)) {
-      replacementReceipt = replacementSweepFailure(
-        `Could not close the previous conversation's checkout access. Automatic cleanup did not run: ${errorText(Cause.squash(closing.cause))}`
-      )
-      return
-    }
-    replacementReceipt = yield* authority
-      .sweep({
-        moment: 'replacement',
-        anchorWorkspaceId: binding.workspaceId,
-        delegatedCwds,
-        occupiedPaths: [process.cwd(), binding.conversation.sessionFile, arrivingSessionFile],
-      })
-      .pipe(
-        Effect.catch(error =>
-          Effect.succeed(
-            replacementSweepFailure(
-              `Automatic cleanup failed; nothing was released: ${error.message}`
-            )
-          )
-        )
-      )
-  })
-
   const commitRuntime = Effect.fnUntraced(function* (attachment: WorkspaceAttachment) {
     const previous = activeAttachment
     const nextIdentity = attachment.binding.conversation
@@ -1681,8 +1588,6 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     activeConversation = nextIdentity
     activeManager = runtime?.session.sessionManager
     if (previous !== attachment && !continuing) yield* closeAttachmentOnce(previous)
-    if (startedSessionId === undefined || startedSessionId === nextIdentity.sessionId)
-      showReplacementReceipt(nextIdentity.sessionId)
     const owner = replacement
     if (owner !== undefined && !continuing) {
       const expectedId = nextIdentity.sessionId
@@ -1714,37 +1619,41 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     if (yield* refusedWhileSwitching) return { cancelled: true }
     const owner = beginReplacement()
     return yield* Effect.onExit(replace, exit =>
-      Effect.sync(() =>
+      Effect.sync(() => {
+        if (replacement === owner) replacementIntent = undefined
         settleReplacement(
           owner,
           changeOutcome(Exit.isSuccess(exit) && !exit.value.cancelled, !owner.blocking)
         )
-      )
-    )
-  })
-  const importConversation = Effect.fnUntraced(function* (
-    rawSwitch: AgentSessionRuntime['switchSession'],
-    rawImport: AgentSessionRuntime['importFromJsonl'],
-    inputPath: string,
-    cwdOverride: string | undefined
-  ) {
-    const source = options.resolveImportPath(inputPath)
-    const sessionDir = runtime?.session.sessionManager.getSessionDir()
-
-    const stored =
-      sessionDir !== undefined &&
-      resolve(sessionDir, basename(source)) === source &&
-      (yield* Effect.sync(() => existsSync(source)))
-    if (stored) return yield* switchSession(rawSwitch, source, undefined)
-    return yield* guardedReplacement(
-      Effect.gen(function* () {
-        const refusal = yield* importOutsideCheckout(source, cwdOverride)
-        if (refusal === undefined) return yield* piCall(() => rawImport(inputPath, cwdOverride))
-        notify(currentContext, refusal, 'warning')
-        return { cancelled: true }
       })
     )
   })
+  const startNewSession = (
+    rawNew: AgentSessionRuntime['newSession'],
+    newOptions: Parameters<AgentSessionRuntime['newSession']>[0]
+  ) =>
+    guardedReplacement(
+      Effect.gen(function* () {
+        const leaving = activeAttachment
+        const { taskId, workspaceId } = leaving.binding
+        if (taskId !== undefined) {
+          const ready = yield* Effect.exit(leaving.canContinue)
+          if (Exit.isFailure(ready)) {
+            notify(
+              currentContext,
+              `The session was not replaced: ${errorText(Cause.squash(ready.cause))}`,
+              'warning'
+            )
+            return { cancelled: true }
+          }
+        }
+        replacementIntent =
+          taskId === undefined
+            ? { kind: 'new' }
+            : { kind: 'new', selection: { taskId, workspaceId, preserveCwd: true } }
+        return yield* piCall(() => rawNew(newOptions))
+      })
+    )
 
   const switchSession = Effect.fnUntraced(function* (
     rawSwitch: AgentSessionRuntime['switchSession'],
@@ -2000,6 +1909,9 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     get attachment() {
       return activeAttachment
     },
+    get delegatedCwds() {
+      return [...new Set([...sessionDelegatedCwds, ...activeAttachment.delegatedCwds])]
+    },
     shellOperations: shell.operations,
     writeOperations: nativeWrites.writeOperations,
     editOperations: nativeWrites.editOperations,
@@ -2022,25 +1934,27 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
         return rawDispose()
       }
       const rawNew = nextRuntime.newSession.bind(nextRuntime)
-      nextRuntime.newSession = newOptions =>
-        runPromise(guardedReplacement(piCall(() => rawNew(newOptions))))
+      nextRuntime.newSession = newOptions => runPromise(startNewSession(rawNew, newOptions))
       const rawFork = nextRuntime.fork.bind(nextRuntime)
       nextRuntime.fork = (entryId, forkOptions) =>
-        runPromise(guardedReplacement(piCall(() => rawFork(entryId, forkOptions))))
-      const rawImport = nextRuntime.importFromJsonl.bind(nextRuntime)
-      nextRuntime.importFromJsonl = (inputPath, cwdOverride) =>
-        runPromise(importConversation(rawSwitch, rawImport, inputPath, cwdOverride))
+        runPromise(
+          guardedReplacement(
+            Effect.suspend(() => {
+              replacementIntent = { kind: 'fork', cwd: activeAttachment.binding.cwd }
+              return piCall(() => rawFork(entryId, forkOptions))
+            })
+          )
+        )
     },
     close,
     extensionFactory(api) {
       currentApi = api
       api.on('session_start', (_event, context) => {
         currentContext = context
-        startedSessionId = context.sessionManager.getSessionId()
-        if (activeAttachment.binding.conversation.sessionId === startedSessionId) {
+        if (
+          activeAttachment.binding.conversation.sessionId === context.sessionManager.getSessionId()
+        )
           activeManager = context.sessionManager as SessionManager
-          showReplacementReceipt(startedSessionId)
-        }
       })
 
       api.on('tool_call', (event, context) => runPromise(safeToolCall(api, event, context)))

@@ -10,6 +10,7 @@ import {
   validateDurableGrant,
   type AdmittedOperation,
 } from './workspace-admission.ts'
+import { assertCanContinue } from './workspace-attachment.ts'
 import type { AllocationSweep } from './workspace-allocation.ts'
 import { inDb, type WorkspaceAuthority } from './workspace-authority.ts'
 import { defaultAuthorityRoot } from './workspace-authority-root.ts'
@@ -358,6 +359,11 @@ if (port !== null && engine !== undefined) {
           )
         )
         return replyTo('handoff', null)
+      }
+      case 'can-continue': {
+        const attachment = requireAttachment(request.attachmentId)
+        await engine.run(authority => assertCanContinue(authority, attachment))
+        return replyTo('can-continue', null)
       }
       case 'close-attachment': {
         const attachment = attachments.get(request.attachmentId)

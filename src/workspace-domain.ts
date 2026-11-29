@@ -74,6 +74,7 @@ export type BoundConversation = typeof BoundConversationSchema.Type
 export const WorkspaceSelectionSchema = Schema.Struct({
   taskId: WorkspaceId,
   workspaceId: Schema.optional(WorkspaceId),
+  preserveCwd: Schema.optional(Schema.Boolean),
 })
 export type WorkspaceSelection = typeof WorkspaceSelectionSchema.Type
 
@@ -423,10 +424,8 @@ export type EvidenceVerdict = typeof EvidenceVerdictSchema.Type
 export const AllocationReasonSchema = Schema.Literals(['delegated-writer', 'checkout-contention'])
 export type AllocationReason = typeof AllocationReasonSchema.Type
 
-export const SweepMomentSchema = Schema.Literals(['quit', 'replacement', 'allocation'])
+export const SweepMomentSchema = Schema.Literals(['quit', 'allocation'])
 export type SweepMoment = typeof SweepMomentSchema.Type
-export const ClosingSweepMomentSchema = Schema.Literals(['quit', 'replacement'])
-export type ClosingSweepMoment = typeof ClosingSweepMomentSchema.Type
 
 export const WorkspaceRoleSchema = Schema.Literals(['pre-existing', 'branch', 'agent', 'detached'])
 export type WorkspaceRole = typeof WorkspaceRoleSchema.Type
@@ -488,13 +487,7 @@ export const TargetViewSchema = Schema.Struct({
 })
 export type TargetView = typeof TargetViewSchema.Type
 
-export const ReleaseDeciderSchema = Schema.Literals([
-  'user',
-  'quit',
-  'replacement',
-  'allocation',
-  'admission',
-])
+export const ReleaseDeciderSchema = Schema.Literals(['user', 'quit', 'allocation', 'admission'])
 export type ReleaseDecider = typeof ReleaseDeciderSchema.Type
 
 export const WorkspaceAssessmentSchema = Schema.Struct({
@@ -593,7 +586,7 @@ export type SweepReceipt = typeof SweepReceiptSchema.Type
 export const WORKER_REQUEST_TIMEOUT_MS = 60_000
 
 export const SweepRequestSchema = Schema.Struct({
-  moment: ClosingSweepMomentSchema,
+  moment: Schema.Literal('quit'),
   anchorWorkspaceId: WorkspaceId,
   delegatedCwds: Schema.Array(AbsolutePath),
   occupiedPaths: Schema.Array(AbsolutePath),
@@ -619,6 +612,7 @@ export interface WorkspaceAttachment {
   ): Effect.Effect<WorkspaceExecutionReport, WorkspaceError>
 
   handoff(transition: WorkspaceHandoff, replace: HostReplace): Effect.Effect<void, WorkspaceError>
+  readonly canContinue: Effect.Effect<void, WorkspaceError>
   readonly sweeps: Stream.Stream<SweepReceipt>
   readonly close: Effect.Effect<void, WorkspaceError>
 }
