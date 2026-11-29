@@ -12,13 +12,13 @@ import {
 } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
-import { fileURLToPath } from 'node:url'
 import * as Config from 'effect/Config'
 import * as Context from 'effect/Context'
 import * as Effect from 'effect/Effect'
 import * as FileSystem from 'effect/FileSystem'
 import * as Layer from 'effect/Layer'
 import * as Schema from 'effect/Schema'
+import { INSTALLATION_ROOT } from './installation-root.ts'
 import { errorText } from './error-text.ts'
 import { acquireExclusiveLock } from './runtime-coordination.ts'
 
@@ -59,7 +59,7 @@ export interface SaveSelectionOptions {
   readonly profile: string
 }
 
-const defaultPath = resolve(fileURLToPath(new URL('../.dev/', import.meta.url)))
+const defaultPath = join(INSTALLATION_ROOT, '.dev')
 
 const toPreferencesError = (error: unknown, operation: string): PreferencesError =>
   error instanceof PreferencesError
@@ -162,7 +162,7 @@ const withPreferencePublication = <A, E, R>(
         if (!lstatSync(directory).isDirectory())
           throw new Error(`Preference directory must not be a symlink: ${directory}`)
         return acquireExclusiveLock(
-          join(directory, '.publication.sqlite'),
+          join(directory, '.publication.lock'),
           'Preference publication is in progress',
           2000
         )

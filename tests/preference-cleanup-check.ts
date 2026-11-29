@@ -36,7 +36,7 @@ try {
   symlinkSync(outside, symbolic)
   linkSync(outside, hard)
   writeFileSync(join(directory, 'unknown.tmp'), '{}')
-  const release = acquireExclusiveLock(join(directory, '.publication.sqlite'), 'busy')
+  const release = acquireExclusiveLock(join(directory, '.publication.lock'), 'busy')
   try {
     await assert.rejects(run())
     await assert.rejects(

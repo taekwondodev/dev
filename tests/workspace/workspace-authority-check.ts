@@ -32,6 +32,7 @@ import { canonicalGitWorkspace } from '../../src/workspace-git.ts'
 import { authorityPaths } from '../../src/workspace-authority-root.ts'
 import { conversationRecord } from '../../src/workspace-attachment.ts'
 import { acquireConversationPresence } from '../../src/workspace-gates.ts'
+import { native } from '../../src/native.ts'
 import { deferred, equalWith, makeClaims } from './workspace-check-support.ts'
 import {
   faultInjector,
@@ -2335,12 +2336,14 @@ try {
         cwd: linkedRepo,
       })
       const structureWrite = ready(await structureAttachment.authorize({ kind: 'write' }))
-      const structuralLock = new DatabaseSync(
-        join(structureRoot, 'gates', 'repos', structureWrite.repositoryId, 'structure.sqlite'),
-        { timeout: 0 }
+      const structuralLock = native().flockAcquire(
+        join(structureRoot, 'gates', 'repos', structureWrite.repositoryId, 'structure.lock'),
+        false,
+        0,
+        false
       )
+      assert.equal(structuralLock.ok, true)
       try {
-        structuralLock.exec('BEGIN EXCLUSIVE')
         const structureShellExecution = processExecution('structure-shell')
         const structureShell = ready(
           await structureAttachment.authorize({
@@ -2362,7 +2365,7 @@ try {
           'an allocation refused before any Git effect leaves the conversation admitted'
         )
       } finally {
-        structuralLock.close()
+        native().flockRelease(structuralLock.fd)
       }
       await structureAttachment.close()
       await structureLifecycle.close()
@@ -3488,6 +3491,39 @@ try {
         }
       } finally {
         await second.close()
+      }
+    }
+  )
+
+  await claim(
+    'cached kqueue-watched authority connections detect sidecar chmod, protocol.lock chmod and close during withHandles',
+    async () => {
+      const watchRoot = join(sandbox, 'kqueue-tamper-authority')
+      const authority = new WorkspaceAuthority(watchRoot)
+      try {
+        const ns = authority.initialize()
+        assert.equal(authority.existingNamespaceId(), ns)
+        const walPath = `${authority.paths.catalog}-wal`
+        assert.ok(existsSync(walPath), 'catalog WAL sidecar exists after initialization')
+        chmodSync(walPath, 0o644)
+        assert.throws(
+          () => authority.existingNamespaceId(),
+          error => error instanceof WorkspaceError
+        )
+        if (existsSync(walPath)) chmodSync(walPath, 0o600)
+        assert.equal(authority.existingNamespaceId(), ns)
+        chmodSync(authority.paths.protocol, 0o644)
+        assert.throws(
+          () => authority.existingNamespaceId(),
+          error => error instanceof WorkspaceError
+        )
+        chmodSync(authority.paths.protocol, 0o600)
+        assert.equal(authority.existingNamespaceId(), ns)
+        authority.withHandles(() => {
+          authority.close()
+        })
+      } finally {
+        authority.close()
       }
     }
   )

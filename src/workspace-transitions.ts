@@ -3,7 +3,7 @@ import {
   toGrant,
   inDb,
   taskWorkspaces,
-  validateWorkspace,
+  validateWorkspaceIdentity,
   type WorkspaceAuthority,
 } from './workspace-authority.ts'
 import {
@@ -85,7 +85,7 @@ export const selectWorkspace = (
   if (state.parked || state.pending !== undefined) blocked('A checkout switch is already pending')
   assertNoLiveExecution(authority, state, state.binding, 'switched')
   const target = resolveSelection(authority, selection)
-  validateWorkspace(authority, target.workspace)
+  validateWorkspaceIdentity(authority, target.workspace)
   const source = currentSource(authority, state)
   if (
     source.repo === target.repo &&

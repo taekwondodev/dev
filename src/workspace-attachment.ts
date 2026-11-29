@@ -4,7 +4,7 @@ import {
   inDb,
   findBinding,
   registerWorkspace,
-  validateWorkspace,
+  validateWorkspaceIdentity,
   type WorkspaceAuthority,
 } from './workspace-authority.ts'
 import { settleDependentsFirst, type ConversationState } from './workspace-conversation.ts'
@@ -145,7 +145,7 @@ export const attachConversation = (
     let binding: BindingRecord
     if (input.selection !== undefined) {
       const selected = resolveSelection(authority, input.selection)
-      validateWorkspace(authority, selected.workspace)
+      validateWorkspaceIdentity(authority, selected.workspace)
       ensureNoUnresolvedUse(authority, selected.repo, selected.workspace.id)
       const probe = acquirePathGates(authority.paths, selected.workspace.path, 'writer')
       releaseGates(probe)
@@ -214,7 +214,7 @@ export const attachConversation = (
         requireReview(
           `This conversation's checkout is gone and will not be recreated: ${workspace.path}`
         )
-      validateWorkspace(authority, workspace)
+      validateWorkspaceIdentity(authority, workspace)
       inDb(authority, repoId, db => assertNoUnresolvedRelease(db, workspace.id))
       if (lstatIfExists(binding.cwd)?.isDirectory() !== true)
         requireReview(`The working directory is gone and will not be recreated: ${binding.cwd}`)

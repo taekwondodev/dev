@@ -136,7 +136,7 @@ try {
           /Dev private storage/
         )
         await assert.rejects(
-          validatePath(join(outside, '.dev', 'coordination', 'installation.sqlite')),
+          validatePath(join(outside, '.dev', 'coordination', 'installation.lock')),
           /Dev private storage/
         )
         const foreign = join(root, 'foreign')

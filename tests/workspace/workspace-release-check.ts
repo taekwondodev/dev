@@ -306,7 +306,7 @@ try {
       let identity: number
       try {
         await Effect.runPromise(Scope.provide(scope)(acquireMaintenance(options)))
-        identity = statSync(join(home, '.dev', 'coordination', 'installation.sqlite')).ino
+        identity = statSync(join(home, '.dev', 'coordination', 'installation.lock')).ino
         await assert.rejects(
           Effect.runPromise(Effect.scoped(acquireMaintenance(options))),
           /active/
@@ -315,10 +315,7 @@ try {
         await Effect.runPromise(Scope.close(scope, Exit.void))
       }
       await Effect.runPromise(Effect.scoped(acquireMaintenance(options)))
-      assert.equal(
-        statSync(join(home, '.dev', 'coordination', 'installation.sqlite')).ino,
-        identity
-      )
+      assert.equal(statSync(join(home, '.dev', 'coordination', 'installation.lock')).ino, identity)
     }
   )
   await lifecycle.recordTarget(taskB, localMain)
@@ -1084,7 +1081,7 @@ try {
       const options = { installationPath: source.managed.checkout, namespacePath: root }
       const dataHome = join(sandbox, 'source-session-outside-checkout')
       const scope = Scope.makeUnsafe()
-      const database = join(source.managed.checkout, '.dev', 'coordination', 'installation.sqlite')
+      const database = join(source.managed.checkout, '.dev', 'coordination', 'installation.lock')
       const sourceRow = async () =>
         (await sweepRow(source.managed.workspaceId, source.managed.workspaceId)).row
       try {
@@ -1141,7 +1138,7 @@ try {
       } finally {
         await Effect.runPromise(Scope.close(maintenance, Exit.void))
       }
-      const saved = join(sandbox, 'saved-installation.sqlite')
+      const saved = join(sandbox, 'saved-installation.lock')
       renameSync(database, saved)
       try {
         const blocked = await sourceRow()

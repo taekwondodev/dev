@@ -785,6 +785,104 @@ const plugin = {
         }
       },
     } satisfies Rule,
+    'no-import-meta-file-url': {
+      meta: {
+        type: 'problem',
+        schema: [],
+        messages: {
+          useInstallationRoot:
+            'Use INSTALLATION_ROOT, runtimeEntryUrl, or isMainEntry from ./installation-root.ts instead of fileURLToPath(import.meta.url) so esbuild chunk splitting stays accurate.',
+        },
+      },
+      createOnce(context) {
+        return {
+          CallExpression(node) {
+            const rel = relative(context.cwd, context.filename).replaceAll('\\', '/')
+            if (rel === 'src/installation-root.ts') return
+            const { callee } = node
+            const isFileUrlToPath =
+              isAstNode(callee) &&
+              ((callee.type === 'Identifier' && callee.name === 'fileURLToPath') ||
+                (callee.type === 'MemberExpression' &&
+                  callee.computed === false &&
+                  isAstNode(callee.property) &&
+                  callee.property.type === 'Identifier' &&
+                  callee.property.name === 'fileURLToPath'))
+            if (!isFileUrlToPath) return
+            const [arg] = node.arguments
+            if (
+              !isAstNode(arg) ||
+              arg.type !== 'MemberExpression' ||
+              arg.computed !== false ||
+              !isAstNode(arg.object) ||
+              arg.object.type !== 'MetaProperty' ||
+              !isAstNode(arg.object.meta) ||
+              arg.object.meta.name !== 'import' ||
+              !isAstNode(arg.object.property) ||
+              arg.object.property.name !== 'meta' ||
+              !isAstNode(arg.property) ||
+              arg.property.type !== 'Identifier' ||
+              arg.property.name !== 'url'
+            )
+              return
+            context.report({ node, messageId: 'useInstallationRoot' })
+          },
+        }
+      },
+    } satisfies Rule,
+    'no-uninterruptible-acquire-interrupt': {
+      meta: {
+        type: 'problem',
+        schema: [],
+        messages: {
+          deadOnInterrupt:
+            'Effect.acquireUseRelease and Effect.acquireRelease run acquire uninterruptibly; Effect.onInterrupt here is dead code unless wrapped in Effect.uninterruptibleMask(restore => ...) or Effect.interruptible.',
+        },
+      },
+      createOnce(context) {
+        const findDeadOnInterrupt = (value: unknown): AstNode | undefined => {
+          if (Array.isArray(value)) {
+            for (const item of value) {
+              const hit = findDeadOnInterrupt(item)
+              if (hit !== undefined) return hit
+            }
+            return undefined
+          }
+          if (!isAstNode(value)) return undefined
+          if (value.type === 'CallExpression') {
+            const call = astMemberOf(value.callee)
+            if (call !== undefined && call.object.length === 1 && call.object[0] === 'Effect') {
+              if (call.property === 'interruptible' || call.property === 'uninterruptibleMask')
+                return undefined
+              if (call.property === 'onInterrupt') return value
+            }
+          }
+          for (const [key, child] of Object.entries(value)) {
+            if (key === 'parent' || key === 'loc' || key === 'range' || key === 'tokens') continue
+            const hit = findDeadOnInterrupt(child)
+            if (hit !== undefined) return hit
+          }
+          return undefined
+        }
+        return {
+          CallExpression(node) {
+            const call = astMemberOf(node.callee)
+            if (
+              call === undefined ||
+              call.object.length !== 1 ||
+              call.object[0] !== 'Effect' ||
+              (call.property !== 'acquireUseRelease' && call.property !== 'acquireRelease')
+            )
+              return
+            const [acquire] = node.arguments
+            if (acquire === undefined) return
+            const hit = findDeadOnInterrupt(acquire)
+            if (hit !== undefined)
+              context.report({ node: hit as unknown as Call, messageId: 'deadOnInterrupt' })
+          },
+        }
+      },
+    } satisfies Rule,
   },
 }
 

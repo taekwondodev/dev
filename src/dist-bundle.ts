@@ -1,0 +1,103 @@
+import { createHash, randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs'
+import { join } from 'node:path'
+import { INSTALLATION_ROOT } from './installation-root.ts'
+
+const DIST_ENTRIES = [
+  'launcher-runtime.ts',
+  'pi-child.ts',
+  'workspace-worker.ts',
+  'cleanup-runtime.ts',
+  'web-browser-owner.ts',
+  'web-extract-worker.ts',
+  'web-profile-worker.ts',
+] as const
+
+const BUNDLE_FORMAT_TAG = 'dev-dist-esm-node26'
+const DIST_HASH_NAME = /^[0-9a-f]{16}$/
+const BUILD_STAGING_GRACE_MS = 60_000
+
+const hashFileStamp = (hash: ReturnType<typeof createHash>, label: string, path: string): void => {
+  const info = statSync(path, { bigint: true })
+  hash
+    .update('\0')
+    .update(label)
+    .update('\0')
+    .update(String(info.size))
+    .update(':')
+    .update(String(info.mtimeNs))
+}
+
+export const distSourceDigest = (root: string = INSTALLATION_ROOT): string => {
+  const hash = createHash('sha256')
+  hash
+    .update(BUNDLE_FORMAT_TAG)
+    .update('\0')
+    .update(process.versions.node)
+    .update('\0')
+    .update(process.arch)
+  hashFileStamp(hash, 'package.json', join(root, 'package.json'))
+  const lockPath = join(root, 'package-lock.json')
+  if (existsSync(lockPath)) hashFileStamp(hash, 'package-lock.json', lockPath)
+  const srcDir = join(root, 'src')
+  const files = readdirSync(srcDir)
+    .filter(name => name.endsWith('.ts'))
+    .toSorted()
+  for (const file of files) hashFileStamp(hash, file, join(srcDir, file))
+  return hash.digest('hex').slice(0, 16)
+}
+
+export const ensureDistBundle = async (root: string = INSTALLATION_ROOT): Promise<string> => {
+  const digest = distSourceDigest(root)
+  const distRoot = join(root, '.dev', 'dist')
+  const targetDir = join(distRoot, digest)
+  const launcherEntry = join(targetDir, 'launcher-runtime.mjs')
+  if (existsSync(launcherEntry)) return launcherEntry
+
+  mkdirSync(distRoot, { recursive: true, mode: 0o700 })
+  const staging = join(distRoot, `.build-${randomUUID()}`)
+  try {
+    const esbuild = await import('esbuild')
+    await esbuild.build({
+      entryPoints: DIST_ENTRIES.map(file => join(root, 'src', file)),
+      outdir: staging,
+      bundle: true,
+      splitting: true,
+      format: 'esm',
+      platform: 'node',
+      target: 'node26',
+      outExtension: { '.js': '.mjs' },
+      external: ['esbuild', '@earendil-works/*', 'linkedom', '@mozilla/readability'],
+      logLevel: 'silent',
+    })
+    try {
+      renameSync(staging, targetDir)
+    } catch (cause) {
+      if (!existsSync(launcherEntry)) throw cause
+    }
+  } finally {
+    rmSync(staging, { recursive: true, force: true })
+  }
+  return launcherEntry
+}
+
+export const pruneDistBundles = (keepDigest: string, root: string = INSTALLATION_ROOT): void => {
+  const distRoot = join(root, '.dev', 'dist')
+  if (!existsSync(distRoot)) return
+  const cutoff = Date.now() - BUILD_STAGING_GRACE_MS
+  for (const entry of readdirSync(distRoot)) {
+    if (entry === keepDigest) continue
+    const target = join(distRoot, entry)
+    if (DIST_HASH_NAME.test(entry)) {
+      rmSync(target, { recursive: true, force: true })
+      continue
+    }
+    if (entry.startsWith('.build-')) {
+      try {
+        if (statSync(target).mtimeMs < cutoff) rmSync(target, { recursive: true, force: true })
+      } catch (cause) {
+        if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') throw cause
+      }
+    }
+  }
+}

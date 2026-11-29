@@ -1,12 +1,14 @@
 import { join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { pathToFileURL } from 'node:url'
+import { ensureDistBundle } from './dist-bundle.ts'
+import { INSTALLATION_ROOT } from './installation-root.ts'
 
 export interface PersonalPaths {
   readonly personal: string
   readonly fallback: string
 }
 
-const installationRoot = resolve(fileURLToPath(new URL('..', import.meta.url)))
+const installationRoot = INSTALLATION_ROOT
 
 const PROFILE_GUIDE = join(installationRoot, 'docs', 'launcher-profiles.md')
 const DISPATCH_GUIDE = join(installationRoot, 'config', 'README.md')
@@ -37,6 +39,14 @@ export const runCli = async (argv: readonly string[]): Promise<void> => {
     process.stdout.write(helpText(manifests, dispatch))
     return
   }
-  const { main } = await import('./launcher-runtime.ts')
+  let runtimeUrl = './launcher-runtime.ts'
+  if (process.env.DEV_NO_DIST !== '1') {
+    try {
+      runtimeUrl = pathToFileURL(await ensureDistBundle(installationRoot)).href
+    } catch {
+      runtimeUrl = './launcher-runtime.ts'
+    }
+  }
+  const { main } = (await import(runtimeUrl)) as { readonly main: () => void }
   main()
 }

@@ -633,18 +633,12 @@ await claim('a sweep summary holds its final frame for 250 ms, then fades out', 
   assertHoldsThenLeaves((await sweepOutput(live, graphics, found)).frameTimes)
 })
 
-await claim('a sweep finishing within the indicator delay shows no progress', async () => {
+await claim('a sweep finishing within the indicator delay shows no progress or strip', async () => {
   for (const available of [graphics, undefined]) {
     assert.equal(await runSweep(live, available, empty, 20), '')
     assert.equal(await runSweep(live, available, undefined, 20), '')
+    assert.equal(await runSweep(live, available, found, 20), '')
   }
-  const summary = await runSweep(live, graphics, found, 20)
-  assert.ok(
-    summary.startsWith(`\n\n\x1b[${ROWS}A\x1b[?25l\x1b7`),
-    JSON.stringify(summary.slice(0, 40))
-  )
-  assert.ok(!summary.includes('Cleaning up checkouts'))
-  assertNothingLeft(summary)
 })
 
 await claim('a slow sweep with nothing to show deletes its strip and keeps no rows', async () => {

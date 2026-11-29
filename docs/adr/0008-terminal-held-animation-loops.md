@@ -14,7 +14,7 @@ Ways to show a settled loop, measured in Rex with cells of 18×54 px:
 
 Rex advances a loop it runs itself at about half the frame rate, so the way that sends nothing looks jerky. Naming the frame also keeps dev's clock: the loop continues from the position the streamed frames reached, a loop needs no gap of whole milliseconds, and the label beside the strip stays in step with the image.
 
-A transition stays streamed. Each of its frames is shown once, so storing them in the terminal would save nothing.
+A transition stays streamed. Each of its frames is shown once, so storing them in the terminal would save nothing. Sweeps that finish before the indicator delay (`150 ms`) skip opening, settling, holding and fading the quit strip altogether and print only the receipt ([#394](https://github.com/taekwondodev/dev/issues/394)).
 
 ## Adding or changing an animation
 

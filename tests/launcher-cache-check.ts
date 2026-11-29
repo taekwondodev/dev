@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as Schema from 'effect/Schema'
+import { distSourceDigest, ensureDistBundle } from '../src/dist-bundle.ts'
 
 const decodeInherited = Schema.decodeUnknownSync(
   Schema.fromJsonString(
@@ -59,7 +60,10 @@ try {
             assert.notEqual(specifier, 'effect', 'launcher startup must use specific Effect modules');
             assert.ok(specifier !== 'linkedom' && specifier !== '@mozilla/readability', 'launcher startup must not load the HTML libraries');
             assert.ok(specifier !== 'node:http' && specifier !== 'node:https', 'launcher startup must not load the HTTP client');
-            if (specifier === './launcher-runtime.ts') {
+            if (
+              specifier === './launcher-runtime.ts' ||
+              specifier.endsWith('/launcher-runtime.mjs')
+            ) {
               sawRuntime = true;
               assert.equal(process.env.DEV_CODING_AGENT, 'true', 'launcher sets its identity before loading the runtime');
             }
@@ -82,6 +86,7 @@ try {
           encoding: 'utf8',
           env: {
             ...process.env,
+            HOME: mode === 'unavailable' ? blocked : join(sandbox, mode),
             TMPDIR: mode === 'unavailable' ? blocked : join(sandbox, mode),
             NODE_COMPILE_CACHE: undefined,
             NODE_DISABLE_COMPILE_CACHE: mode === 'disabled' ? '1' : undefined,
@@ -111,8 +116,34 @@ try {
   assert.equal(runtimeEmptyProfiles.status, 0, runtimeEmptyProfiles.stderr)
   assert.equal(fastEmptyProfiles.stdout, runtimeEmptyProfiles.stdout)
   assert.ok(
-    readdirSync(join(sandbox, 'enabled', 'node-compile-cache'), { recursive: true }).length > 1
+    readdirSync(join(sandbox, 'enabled', 'Library', 'Caches', 'dev', 'node-compile-cache'), {
+      recursive: true,
+    }).length > 1
   )
+  const builtDist = await ensureDistBundle()
+  assert.ok(existsSync(builtDist), 'ensureDistBundle built the launcher runtime bundle')
+  assert.equal(
+    await ensureDistBundle(),
+    builtDist,
+    'ensureDistBundle reuses the cached bundle when sources are unchanged'
+  )
+  assert.ok(builtDist.includes(distSourceDigest()))
+  const distDir = join(builtDist, '..')
+  const ownerBoot = spawnSync(process.execPath, [join(distDir, 'web-browser-owner.mjs')], {
+    encoding: 'utf8',
+    timeout: 15_000,
+  })
+  assert.notEqual(ownerBoot.status, 0, 'bundled web-browser-owner.mjs runs its main entrypoint')
+  assert.match(
+    ownerBoot.stderr,
+    /must be forked with an IPC channel/,
+    'bundled web-browser-owner.mjs executes serveBrowserOwner instead of exiting silently'
+  )
+  const cleanupBoot = spawnSync(process.execPath, [join(distDir, 'cleanup-runtime.mjs')], {
+    encoding: 'utf8',
+    timeout: 15_000,
+  })
+  assert.notEqual(cleanupBoot.status, 0, 'bundled cleanup-runtime.mjs runs its main entrypoint')
   const base = { ...process.env, TMPDIR: join(sandbox, 'inherit'), NODE_COMPILE_CACHE: undefined }
   const inherited = inherit(base)
   assert.ok(inherited.parent !== undefined, 'the parent enabled its compile cache')

@@ -15,7 +15,7 @@ export interface AuthorityPaths {
 }
 export const authorityPaths = (root: string): AuthorityPaths => ({
   root,
-  protocol: join(root, 'protocol.sqlite'),
+  protocol: join(root, 'protocol.lock'),
   catalog: join(root, 'catalog.sqlite'),
   repos: join(root, 'repos'),
   gates: join(root, 'gates'),

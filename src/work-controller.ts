@@ -16,7 +16,8 @@ import * as Schema from 'effect/Schema'
 import type * as Scope from 'effect/Scope'
 import { createHash, randomUUID } from 'node:crypto'
 import { fork, spawn, type ChildProcess } from 'node:child_process'
-import { closeSync, openSync } from 'node:fs'
+import { closeSync, createWriteStream, existsSync, openSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import type { Writable } from 'node:stream'
 import {
@@ -62,6 +63,7 @@ import {
   RUN_REVISION_LIMIT_REACHED,
 } from './work-lifecycle.ts'
 import { withCompileCache } from './compile-cache.ts'
+import { runtimeEntryUrl } from './installation-root.ts'
 import { withNativeAddon } from './native.ts'
 import { quotaExhausted, readDispatch, resolveDispatch } from './work-dispatch.ts'
 import { compactText, isRecordUnavailable, WorkStore } from './work-store.ts'
@@ -140,6 +142,7 @@ interface Job {
   live?: ChildLive
   quietSince?: number
   closed?: boolean
+  logsFlushed?: Promise<void>
 }
 
 type CoordinationRequest = Exclude<CoordinationMessage, { readonly type: 'work-outcomes-ack' }>
@@ -172,6 +175,23 @@ const scopeOf = (record: AttemptRecord): TaskScope => ({
   taskId: record.owner.taskId,
 })
 
+const attachChildListeners = (job: Job, spawned: ChildProcess, isAgent: boolean): void => {
+  spawned.once('exit', (code, signal) => {
+    Queue.offerUnsafe(job.events, { type: 'exit', code, signal })
+  })
+  spawned.once('error', cause => {
+    Queue.offerUnsafe(job.events, { type: 'error', message: cause.message })
+  })
+  spawned.once('close', (code, signal) => {
+    Queue.offerUnsafe(job.events, { type: 'close', code, signal })
+  })
+  if (isAgent) {
+    spawned.on('message', raw => {
+      Queue.offerUnsafe(job.events, { type: 'message', raw })
+    })
+  }
+}
+
 interface WorkOwnerOptions {
   readonly dataHome: string
   readonly cwd: string
@@ -193,7 +213,37 @@ interface WorkOwnerOptions {
   readonly browserOwnerEntry?: URL
 }
 
-const PI_CHILD_ENTRY = new URL('./pi-child.ts', import.meta.url)
+const STANDBY_ENV_IGNORED = new Set([
+  'DEV_NATIVE_ADDON',
+  'NODE_COMPILE_CACHE',
+  'DEV_COMPILE_CACHE_INHERITED',
+  'DEV_WORK_STANDBY',
+])
+const MAX_STANDBY_BUFFER = 64 * 1024
+
+const compareStrings = (left: string, right: string): number => {
+  if (left < right) return -1
+  return left > right ? 1 : 0
+}
+
+const envSignature = (env: NodeJS.ProcessEnv): string =>
+  Object.entries(env)
+    .filter(([key, value]) => value !== undefined && !STANDBY_ENV_IGNORED.has(key))
+    .toSorted(([left], [right]) => compareStrings(left, right))
+    .map(([key, value]) => `${key}=${value ?? ''}`)
+    .join('\0')
+
+const waitStreamClosed = (stream: ReturnType<typeof createWriteStream>): Promise<void> =>
+  new Promise(done => {
+    if (stream.closed || stream.destroyed) {
+      done()
+      return
+    }
+    stream.once('close', () => done())
+    stream.once('error', () => done())
+  })
+
+const PI_CHILD_ENTRY = runtimeEntryUrl('pi-child')
 
 const toFailure = (cause: unknown): WorkFailure => {
   if (
@@ -594,6 +644,181 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
     ...(options.browserOwnerEntry === undefined ? {} : { entry: options.browserOwnerEntry }),
   })
 
+  interface StandbyChild {
+    readonly process: ChildProcess
+    readonly envSignature: string
+    readonly stdoutChunks: Buffer[]
+    readonly stderrChunks: Buffer[]
+    stdoutBytes: number
+    stderrBytes: number
+    readonly onExit: () => void
+    readonly onError: () => void
+    readonly onStdout: (chunk: Buffer) => void
+    readonly onStderr: (chunk: Buffer) => void
+  }
+
+  let standby: StandbyChild | undefined
+
+  const buildChildEnv = (): NodeJS.ProcessEnv => ({
+    ...process.env,
+    DEV_DATA_HOME: dataHome,
+    PI_CODING_AGENT_DIR: globalPiAgentDir(),
+    ...(options.piRelease !== undefined &&
+    (process.env.DEV_PI_RELEASE === undefined || process.env.DEV_PI_RELEASE.length === 0)
+      ? { DEV_PI_RELEASE: options.piRelease }
+      : {}),
+  })
+
+  const detachStandbyListeners = (current: StandbyChild): void => {
+    current.process.off('exit', current.onExit)
+    current.process.off('error', current.onError)
+    current.process.stdout?.off('data', current.onStdout)
+    current.process.stderr?.off('data', current.onStderr)
+  }
+
+  const killStandby = (): Promise<void> => {
+    const current = standby
+    if (current === undefined) return Promise.resolve()
+    standby = undefined
+    detachStandbyListeners(current)
+    current.process.on('error', () => {})
+    const exited =
+      current.process.exitCode !== null || current.process.signalCode !== null
+        ? Promise.resolve()
+        : new Promise<void>(finish => {
+            const done = (): void => {
+              clearTimeout(timer)
+              finish()
+            }
+            const timer = setTimeout(done, 1000)
+            timer.unref()
+            current.process.once('exit', done)
+          })
+    try {
+      current.process.stdout?.destroy()
+      current.process.stderr?.destroy()
+    } catch {}
+    try {
+      if (current.process.connected) current.process.disconnect()
+    } catch {}
+    const { pid } = current.process
+    if (pid !== undefined) {
+      try {
+        process.kill(-pid, 'SIGKILL')
+      } catch {
+        try {
+          process.kill(pid, 'SIGKILL')
+        } catch {}
+      }
+    }
+    return exited
+  }
+
+  const spawnStandby = (): void => {
+    if (state.closed || state.exhausted || standby !== undefined) return
+    try {
+      const baseEnv = buildChildEnv()
+      const signature = envSignature(baseEnv)
+      const neutralCwd = existsSync(dataHome) ? dataHome : tmpdir()
+      const proc = fork(childEntry, [], {
+        cwd: neutralCwd,
+        detached: true,
+        env: withNativeAddon(withCompileCache({ ...baseEnv, DEV_WORK_STANDBY: '1' })),
+        execArgv: [],
+        serialization: 'advanced',
+        stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+      })
+      const entry: StandbyChild = {
+        process: proc,
+        envSignature: signature,
+        stdoutChunks: [],
+        stderrChunks: [],
+        stdoutBytes: 0,
+        stderrBytes: 0,
+        onExit: () => {
+          if (standby === entry) standby = undefined
+        },
+        onError: () => {
+          if (standby === entry) standby = undefined
+        },
+        onStdout: chunk => {
+          if (entry.stdoutBytes + chunk.byteLength <= MAX_STANDBY_BUFFER) {
+            entry.stdoutChunks.push(chunk)
+            entry.stdoutBytes += chunk.byteLength
+          }
+        },
+        onStderr: chunk => {
+          if (entry.stderrBytes + chunk.byteLength <= MAX_STANDBY_BUFFER) {
+            entry.stderrChunks.push(chunk)
+            entry.stderrBytes += chunk.byteLength
+          }
+        },
+      }
+      proc.once('exit', entry.onExit)
+      proc.once('error', entry.onError)
+      proc.stdout?.on('error', () => {})
+      proc.stderr?.on('error', () => {})
+      proc.stdout?.on('data', entry.onStdout)
+      proc.stderr?.on('data', entry.onStderr)
+      standby = entry
+    } catch {}
+  }
+
+  const claimStandby = (
+    expectedSignature: string,
+    stdoutPath: string,
+    stderrPath: string
+  ): { readonly child: ChildProcess; readonly logsFlushed: Promise<void> } | undefined => {
+    const current = standby
+    if (current === undefined) return undefined
+    if (
+      current.envSignature !== expectedSignature ||
+      current.process.pid === undefined ||
+      current.process.exitCode !== null ||
+      current.process.signalCode !== null ||
+      !current.process.connected
+    ) {
+      void killStandby()
+      return undefined
+    }
+    standby = undefined
+    detachStandbyListeners(current)
+    let outFd: number | undefined
+    let errFd: number | undefined
+    let outStream: ReturnType<typeof createWriteStream> | undefined
+    let errStream: ReturnType<typeof createWriteStream> | undefined
+    try {
+      outFd = openSync(stdoutPath, 'wx', 0o600)
+      errFd = openSync(stderrPath, 'wx', 0o600)
+      outStream = createWriteStream(stdoutPath, { fd: outFd, autoClose: true })
+      outFd = undefined
+      errStream = createWriteStream(stderrPath, { fd: errFd, autoClose: true })
+      errFd = undefined
+      outStream.on('error', () => {})
+      errStream.on('error', () => {})
+      for (const chunk of current.stdoutChunks) outStream.write(chunk)
+      for (const chunk of current.stderrChunks) errStream.write(chunk)
+      const logsFlushed = Promise.all([
+        waitStreamClosed(outStream),
+        waitStreamClosed(errStream),
+      ]).then(() => undefined)
+      const { stdout, stderr } = current.process
+      if (stdout === null || stdout.readableEnded || stdout.destroyed) outStream.end()
+      else stdout.pipe(outStream)
+      if (stderr === null || stderr.readableEnded || stderr.destroyed) errStream.end()
+      else stderr.pipe(errStream)
+      return { child: current.process, logsFlushed }
+    } catch (cause) {
+      if (outFd !== undefined) closeSync(outFd)
+      if (errFd !== undefined) closeSync(errFd)
+      outStream?.destroy()
+      errStream?.destroy()
+      standby = current
+      void killStandby()
+      throw cause
+    }
+  }
+
   const snapshot: Effect.Effect<WorkSnapshot, WorkFailure> = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis
     let cached =
@@ -846,6 +1071,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
           .map(job => job.lifecycle.token.attemptId)
       })
     )
+    yield* Effect.promise(() => killStandby())
     onExhaust()
     yield* cancelMany(targets, 'subscription exhausted')
   }, Effect.mapError(toFailure))
@@ -869,6 +1095,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
         state.stopReason = stopReason
       })
     )
+    yield* Effect.promise(() => killStandby())
     yield* cancelMany([...active.keys()], stopReason)
   }, Effect.mapError(toFailure))
 
@@ -1452,78 +1679,70 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
           logs: store.logPath(record.id, 'stdout'),
         },
       })
-      const [stdout, stderr] = yield* withPreparedPermit(
-        token.sessionId,
-        generation,
-        scopeOf(record),
-        request.kind,
-        record.id,
-        Effect.all(
-          [
-            openLog(() => store.logPath(record.id, 'stdout')),
-            openLog(() => store.logPath(record.id, 'stderr')),
-          ],
-          { concurrency: 1 }
-        )
-      )
       const child = yield* withPreparedPermit(
         token.sessionId,
         generation,
         scopeOf(record),
         request.kind,
         record.id,
-        Effect.try({
-          try: () => {
-            const spawnOptions = {
-              cwd,
-              detached: true,
-              env: {
-                ...process.env,
-                DEV_DATA_HOME: dataHome,
-                PI_CODING_AGENT_DIR: globalPiAgentDir(),
-                ...(options.piRelease !== undefined &&
-                (process.env.DEV_PI_RELEASE === undefined ||
-                  process.env.DEV_PI_RELEASE.length === 0)
-                  ? { DEV_PI_RELEASE: options.piRelease }
-                  : {}),
-              },
+        Effect.gen(function* () {
+          const baseEnv = buildChildEnv()
+          if (request.kind === 'agent') {
+            const claimed = yield* Effect.try({
+              try: () =>
+                claimStandby(
+                  envSignature(baseEnv),
+                  store.logPath(record.id, 'stdout'),
+                  store.logPath(record.id, 'stderr')
+                ),
+              catch: cause => new WorkError({ message: errorText(cause), cause }),
+            })
+            if (claimed !== undefined) {
+              const { child: spawned, logsFlushed } = claimed
+              job.child = spawned
+              job.logsFlushed = logsFlushed
+              attachChildListeners(job, spawned, true)
+              return spawned
             }
-            const spawned =
-              request.kind === 'agent'
-                ? fork(childEntry, [], {
-                    ...spawnOptions,
-                    env: withNativeAddon(withCompileCache(spawnOptions.env)),
-                    execArgv: [],
-                    serialization: 'advanced',
-                    stdio: ['ignore', stdout, stderr, 'ipc'],
-                  })
-                : spawn(
-                    '/bin/bash',
-                    ['-c', processGateScript, 'dev-work-process', request.command],
-                    {
+          }
+          const [stdout, stderr] = yield* Effect.all(
+            [
+              openLog(() => store.logPath(record.id, 'stdout')),
+              openLog(() => store.logPath(record.id, 'stderr')),
+            ],
+            { concurrency: 1 }
+          )
+          return yield* Effect.try({
+            try: () => {
+              const spawnOptions = {
+                cwd,
+                detached: true,
+                env: baseEnv,
+              }
+              const spawned =
+                request.kind === 'agent'
+                  ? fork(childEntry, [], {
                       ...spawnOptions,
-                      stdio: ['ignore', stdout, stderr, 'pipe'],
-                    }
-                  )
-            job.child = spawned
-            if (request.kind === 'process') job.gate = processGate(spawned)
-            spawned.once('exit', (code, signal) => {
-              Queue.offerUnsafe(job.events, { type: 'exit', code, signal })
-            })
-            spawned.once('error', cause => {
-              Queue.offerUnsafe(job.events, { type: 'error', message: cause.message })
-            })
-            spawned.once('close', (code, signal) => {
-              Queue.offerUnsafe(job.events, { type: 'close', code, signal })
-            })
-            if (request.kind === 'agent') {
-              spawned.on('message', raw => {
-                Queue.offerUnsafe(job.events, { type: 'message', raw })
-              })
-            }
-            return spawned
-          },
-          catch: cause => new WorkError({ message: errorText(cause), cause }),
+                      env: withNativeAddon(withCompileCache(spawnOptions.env)),
+                      execArgv: [],
+                      serialization: 'advanced',
+                      stdio: ['ignore', stdout, stderr, 'ipc'],
+                    })
+                  : spawn(
+                      '/bin/bash',
+                      ['-c', processGateScript, 'dev-work-process', request.command],
+                      {
+                        ...spawnOptions,
+                        stdio: ['ignore', stdout, stderr, 'pipe'],
+                      }
+                    )
+              job.child = spawned
+              if (request.kind === 'process') job.gate = processGate(spawned)
+              attachChildListeners(job, spawned, request.kind === 'agent')
+              return spawned
+            },
+            catch: cause => new WorkError({ message: errorText(cause), cause }),
+          })
         })
       )
       const { pid: childPid } = child
@@ -1623,6 +1842,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
           yield* Effect.forkIn(scope)(waitForOwnedExit(job))
           if (request.kind === 'process') yield* Effect.forkIn(scope)(watchJobQuiet(job))
           if (job.inbox !== undefined) yield* Effect.forkIn(scope)(serveCoordinator(job, job.inbox))
+          if (request.kind === 'agent') spawnStandby()
         })
       )
       onChange()
@@ -1932,6 +2152,10 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
             job.lifecycle.transition.processes(token, known)
           )
           if (known.length === 0) {
+            if (job.logsFlushed !== undefined) {
+              const flushed = job.logsFlushed
+              yield* Effect.promise(() => flushed).pipe(Effect.timeoutOption(Duration.millis(500)))
+            }
             yield* finish(job)
             return
           }
@@ -2087,7 +2311,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       yield* failObservation(job, new Error('Stop requested during startup; exit unknown'))
       return yield* Deferred.await(job.settled)
     }
-    if (job.child.connected) {
+    if (job.executionReleased && job.child.connected) {
       const ipc = yield* Effect.result(sendIpc(job.child, { type: 'cancel' }))
       if (Result.isFailure(ipc))
         yield* commitBestEffort(job, () =>

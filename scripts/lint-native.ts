@@ -4,6 +4,8 @@ import { join } from 'node:path'
 import { nativeSourcePath, nativeWarningFlags, nodeIncludeDirectory } from '../src/native.ts'
 
 const THREAD_UNSAFE_CALLS = /\b(?:strerror|strtok|gmtime|localtime|readdir)\s*\(/g
+const UNBOUNDED_STRING_CALLS = /\b(?:strcpy|strcat|sprintf|vsprintf|gets)\s*\(/g
+const OPEN_CALLS = /\bopen(?:at)?\s*\(([^;{}]+)\)/g
 const source = readFileSync(nativeSourcePath, 'utf8')
 const unsafeMatches = [...source.matchAll(THREAD_UNSAFE_CALLS)].map(match => match[0])
 if (unsafeMatches.length > 0) {
@@ -11,6 +13,28 @@ if (unsafeMatches.length > 0) {
     `Thread-unsafe POSIX calls in ${nativeSourcePath}: ${[...new Set(unsafeMatches)].join(', ')}. Use reentrant _r equivalents.\n`
   )
   process.exit(1)
+}
+const unboundedMatches = [...source.matchAll(UNBOUNDED_STRING_CALLS)].map(match => match[0])
+if (unboundedMatches.length > 0) {
+  process.stderr.write(
+    `Unbounded C string calls in ${nativeSourcePath}: ${[...new Set(unboundedMatches)].join(', ')}. Use bounded memcpy or snprintf.\n`
+  )
+  process.exit(1)
+}
+for (const match of source.matchAll(OPEN_CALLS)) {
+  const args = match[1] ?? ''
+  if (!args.includes('O_CLOEXEC')) {
+    process.stderr.write(
+      `open() call missing O_CLOEXEC in ${nativeSourcePath}: ${match[0].trim()}\n`
+    )
+    process.exit(1)
+  }
+  if (args.includes('O_RDONLY') && !args.includes('O_DIRECTORY') && !args.includes('O_NONBLOCK')) {
+    process.stderr.write(
+      `O_RDONLY open() without O_DIRECTORY must pass O_NONBLOCK in ${nativeSourcePath}: ${match[0].trim()}\n`
+    )
+    process.exit(1)
+  }
 }
 
 const include = nodeIncludeDirectory()

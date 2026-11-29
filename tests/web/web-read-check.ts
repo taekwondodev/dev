@@ -346,6 +346,7 @@ selectOwnerFixture({
   chromeArguments: ['--host-resolver-rules=MAP *.fixture.invalid 127.0.0.1'],
   browserIdleMs: 30_000,
   firstClientGraceMs: 120_000,
+  emptyOwnerGraceMs: 0,
   installationPath: fixture,
   namespacePath: join(fixture, 'authority'),
   allowSuffix: '.fixture.invalid',

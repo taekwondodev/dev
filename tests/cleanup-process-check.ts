@@ -100,7 +100,7 @@ try {
   assert.equal(run().status, 0)
   assert.deepEqual(
     readdirSync(coordinationRoot).toSorted(),
-    ['conversations.kept', 'installation.sqlite'],
+    ['conversations.kept', 'installation.lock'],
     'released conversation locks are purged'
   )
   await Effect.runPromise(Effect.scoped(claim('held')))
@@ -143,11 +143,14 @@ try {
       '-e',
       `
       import childProcess from 'node:child_process';
-      import { writeFileSync } from 'node:fs';
+      import { rmSync, writeFileSync } from 'node:fs';
       import { syncBuiltinESMExports } from 'node:module';
-      import { requestCleanup } from ${JSON.stringify(new URL('../src/cleanup-launch.ts', import.meta.url).href)};
+      import { join } from 'node:path';
+      import { CLEANUP_STAMP_FILE, requestCleanup } from ${JSON.stringify(new URL('../src/cleanup-launch.ts', import.meta.url).href)};
+      let spawns = 0;
       childProcess.spawn = new Proxy(childProcess.spawn, {
         apply(target, receiver, args) {
+          spawns += 1;
           const child = Reflect.apply(target, receiver, args);
           writeFileSync(${JSON.stringify(marker)}, JSON.stringify(child.pid));
           child.kill('SIGSTOP');
@@ -156,6 +159,10 @@ try {
       });
       syncBuiltinESMExports();
       requestCleanup(${JSON.stringify(home)}, 'startup', ${JSON.stringify(coordination)});
+      if (spawns !== 0) throw new Error('expected recent startup cleanup to be debounced');
+      rmSync(join(${JSON.stringify(home)}, CLEANUP_STAMP_FILE), { force: true });
+      requestCleanup(${JSON.stringify(home)}, 'startup', ${JSON.stringify(coordination)});
+      if (spawns !== 1) throw new Error('expected un-stamped startup cleanup to spawn');
     `,
     ],
     { encoding: 'utf8', timeout: 10000 }

@@ -364,6 +364,7 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
             chromeArguments: ['--host-resolver-rules=MAP *.fixture.invalid 127.0.0.1'],
             browserIdleMs: 5000,
             firstClientGraceMs: 60_000,
+            emptyOwnerGraceMs: 0,
             installationPath: fixture.root,
             namespacePath: join(fixture.root, 'authority'),
             allowSuffix: '.fixture.invalid',

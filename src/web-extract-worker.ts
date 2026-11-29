@@ -1,3 +1,4 @@
+import './compile-cache-adoption.ts'
 import { parentPort } from 'node:worker_threads'
 import * as Effect from 'effect/Effect'
 import { extractHtml, loadDom } from './web-extract.ts'

@@ -133,6 +133,7 @@ Promise.all([fetch("/page-fetch?m=${marker}").then(r => r.text()), workerDone]).
     chromeArguments: ['--host-resolver-rules=MAP *.fixture.invalid 127.0.0.1'],
     browserIdleMs: 5000,
     firstClientGraceMs: 30_000,
+    emptyOwnerGraceMs: 0,
     installationPath: fixture,
     namespacePath,
     allowSuffix: '.fixture.invalid',

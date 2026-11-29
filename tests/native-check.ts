@@ -27,7 +27,7 @@ const workers: Worker[] = []
 
 const copySources = (checkout: string): string => {
   mkdirSync(join(checkout, 'src/native'), { recursive: true })
-  for (const file of ['native.ts', 'error-text.ts', 'native/dev-native.c'])
+  for (const file of ['native.ts', 'error-text.ts', 'installation-root.ts', 'native/dev-native.c'])
     copyFileSync(new URL(`../src/${file}`, import.meta.url), join(checkout, 'src', file))
   return pathToFileURL(join(checkout, 'src/native.ts')).href
 }
@@ -375,6 +375,135 @@ try {
       const wtLink = join(root, 'worktree-link')
       symlinkSync(wt, wtLink)
       assert.throws(() => native().inspectWorktreeFiles(wtLink, dev, ['alpha.txt'], true))
+    }
+  )
+
+  await claim(
+    'flockAcquire, flockRelease and flockProbe enforce shared/exclusive locking, symlinks and missing files',
+    async () => {
+      const { native } = await import('../src/native.ts')
+      const lockDir = join(root, 'flock-tests')
+      mkdirSync(lockDir, { recursive: true })
+      const lockPath = join(lockDir, 'sample.lock')
+      assert.equal(native().flockProbe(lockPath, true), 'missing')
+      assert.deepEqual(native().flockAcquire(lockPath, false, 0, false), {
+        ok: false,
+        kind: 'missing',
+      })
+      const exclusive = native().flockAcquire(lockPath, false, 0, true)
+      assert.equal(exclusive.ok, true)
+      assert.equal(native().flockProbe(lockPath, true), 'held')
+      assert.deepEqual(native().flockAcquire(lockPath, true, 0, false), { ok: false, kind: 'busy' })
+      assert.deepEqual(native().flockAcquire(lockPath, false, 5, false), {
+        ok: false,
+        kind: 'busy',
+      })
+      native().flockRelease(exclusive.fd)
+      assert.equal(native().flockProbe(lockPath, true), 'free')
+      const sharedOne = native().flockAcquire(lockPath, true, 0, false)
+      const sharedTwo = native().flockAcquire(lockPath, true, 0, false)
+      assert.equal(sharedOne.ok, true)
+      assert.equal(sharedTwo.ok, true)
+      assert.deepEqual(native().flockAcquire(lockPath, false, 0, false), {
+        ok: false,
+        kind: 'busy',
+      })
+      assert.equal(native().flockProbe(lockPath, false), 'held')
+      assert.equal(native().flockProbe(lockPath, true), 'free')
+      native().flockRelease(sharedOne.fd)
+      native().flockRelease(sharedTwo.fd)
+      const symlinkPath = join(lockDir, 'link.lock')
+      symlinkSync(lockPath, symlinkPath)
+      assert.equal(native().flockProbe(symlinkPath, true), 'unsafe')
+      assert.deepEqual(native().flockAcquire(symlinkPath, false, 0, false), {
+        ok: false,
+        kind: 'unsafe',
+      })
+      const fifoPath = join(lockDir, 'fifo.lock')
+      execFileSync('mkfifo', [fifoPath])
+      assert.equal(native().flockProbe(fifoPath, true), 'unsafe')
+      assert.deepEqual(native().flockAcquire(fifoPath, false, 0, false), {
+        ok: false,
+        kind: 'unsafe',
+      })
+      const held = native().flockAcquire(lockPath, false, 0, false)
+      assert.equal(held.ok, true)
+      chmodSync(lockPath, 0o644)
+      assert.equal(native().flockProbe(lockPath, true), 'unsafe')
+      chmodSync(lockPath, 0o600)
+      const hardlinkPath = join(lockDir, 'hardlink.lock')
+      linkSync(lockPath, hardlinkPath)
+      assert.equal(native().flockProbe(lockPath, true), 'unsafe')
+      rmSync(hardlinkPath)
+      assert.equal(native().flockProbe(lockPath, true), 'held')
+      native().flockRelease(held.fd)
+    }
+  )
+
+  await claim(
+    'vnodeWatcher detects file rename, chmod and directory writes via kqueue EVFILT_VNODE and unwatch stops notifications',
+    async () => {
+      const { native } = await import('../src/native.ts')
+      const dir = join(root, 'vnode-tests')
+      mkdirSync(dir, { recursive: true })
+      const file = join(dir, 'watched.sqlite')
+      writeFileSync(file, 'initial', { mode: 0o600 })
+      const watcher = native().vnodeWatcherCreate()
+      try {
+        assert.equal(native().vnodeWatcherWatch(watcher, 10, dir, true), true)
+        assert.equal(native().vnodeWatcherWatch(watcher, 10, file, false), true)
+        assert.equal(native().vnodeWatcherPoll(watcher), null)
+        chmodSync(file, 0o644)
+        const afterChmod = native().vnodeWatcherPoll(watcher)
+        assert.ok(afterChmod !== null && afterChmod.includes(10))
+        assert.equal(native().vnodeWatcherPoll(watcher), null)
+        writeFileSync(join(dir, 'sidecar.wal'), 'wal')
+        const afterDirWrite = native().vnodeWatcherPoll(watcher)
+        assert.ok(afterDirWrite !== null && afterDirWrite.includes(10))
+        native().vnodeWatcherUnwatch(watcher, 10)
+        chmodSync(file, 0o600)
+        assert.equal(native().vnodeWatcherPoll(watcher), null)
+      } finally {
+        native().vnodeWatcherClose(watcher)
+      }
+    }
+  )
+
+  await claim(
+    'verifyGitWorkspaceLinks observes main and linked worktrees and rejects mismatched links, FIFOs and missing Git structure',
+    async () => {
+      const { native } = await import('../src/native.ts')
+      const repoDir = join(root, 'git-links-repo')
+      mkdirSync(join(repoDir, '.git', 'worktrees', 'wt1'), { recursive: true })
+      mkdirSync(join(repoDir, '.git', 'objects'), { recursive: true })
+      writeFileSync(join(repoDir, '.git', 'HEAD'), 'ref: refs/heads/main\n')
+      writeFileSync(join(repoDir, '.git', 'config'), '[core]\n')
+      const mainLinks = native().verifyGitWorkspaceLinks(
+        repoDir,
+        join(repoDir, '.git'),
+        join(repoDir, '.git')
+      )
+      assert.ok(mainLinks !== null && mainLinks.length > 0)
+      const wtDir = join(root, 'git-links-wt')
+      mkdirSync(wtDir, { recursive: true })
+      const adminDir = join(repoDir, '.git', 'worktrees', 'wt1')
+      writeFileSync(join(wtDir, '.git'), `gitdir: ${adminDir}\n`)
+      writeFileSync(join(adminDir, 'HEAD'), 'ref: refs/heads/wt1\n')
+      writeFileSync(join(adminDir, 'commondir'), '../..\n')
+      writeFileSync(join(adminDir, 'gitdir'), `${join(wtDir, '.git')}\n`)
+      const wtLinks = native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir)
+      assert.equal(wtLinks, mainLinks)
+      writeFileSync(join(adminDir, 'gitdir'), `${join(repoDir, '.git')}\n`)
+      assert.equal(native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir), null)
+      writeFileSync(join(adminDir, 'gitdir'), `${join(wtDir, '.git')}\n`)
+      rmSync(join(adminDir, 'HEAD'))
+      assert.equal(native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir), null)
+      writeFileSync(join(adminDir, 'HEAD'), 'ref: refs/heads/wt1\n')
+      writeFileSync(join(wtDir, '.git'), 'gitdir: /nonexistent/path\n')
+      assert.equal(native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir), null)
+      rmSync(join(wtDir, '.git'))
+      execFileSync('mkfifo', [join(wtDir, '.git')])
+      assert.equal(native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir), null)
     }
   )
   console.log(JSON.stringify({ result: 'passed', checks: passed }, null, 2))

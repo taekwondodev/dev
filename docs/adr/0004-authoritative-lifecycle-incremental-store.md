@@ -12,7 +12,7 @@ Observation must remain able to see exit while cancellation or admission waits. 
 
 ## Transactional ownership
 
-An Effect-scoped worker commits session ownership, payload, revision and retention together. Ownership must remain trustworthy when payload decoding fails. Filter diagnostics by trusted ownership and fail closed on invalid ownership or layout. Saves use monotonic revisions without recreating pruned attempts.
+An Effect-scoped synchronous SQLite store on the lead's thread commits session ownership, payload, revision and retention together ([#394](https://github.com/taekwondodev/dev/issues/394)). Attempt transactions are small single-process WAL writes under `synchronous=NORMAL`, so running `WorkStore` in-process avoids worker-thread startup and serialization while preserving bounded busy backoff and typed failures. Ownership must remain trustworthy when payload decoding fails. Filter diagnostics by trusted ownership and fail closed on invalid ownership or layout. Saves use monotonic revisions without recreating pruned attempts.
 
 A recovery log locator may be recorded before admission creates the transient attempt, but is descriptive evidence, not authority to open another session's log. Current ownership checks still govern access.
 
@@ -26,9 +26,9 @@ Workspace reservations, conversation bindings and self-contained use facts outli
 
 Record databases use `synchronous=NORMAL` to favor macOS command latency over per-commit power-loss durability ([PR #253](https://github.com/taekwondodev/dev/pull/253)). Acknowledged transactions survive dev or worker crashes, but an operating-system crash or power loss can lose recent facts. Records can then lag worktrees and Git state, and the catalog and shards can lag differently. Such divergence is not always detectable. Database creation and namespace publication retain `FULL` with synchronized publication. [Workspace](../workspace-cleanup.md#state) owns recovery precautions.
 
-Retain a bounded set of catalog and shard connections to avoid per-operation open, close and checkpoint overhead. Reuse must revalidate file identity, storage safety and authority membership rather than trust a stale connection. Failed operations and unfinished transactions close connections instead of leaving uncertain state available for reuse.
+Retain a bounded set of catalog and shard connections to avoid per-operation open, close and checkpoint overhead. Reuse tracks open database files and their parent directories with macOS `kqueue` `EVFILT_VNODE` (`O_EVTONLY`) rather than calling `lstat` on every RPC ([#394](https://github.com/taekwondodev/dev/issues/394)): any observed vnode event falls back to full file-identity, storage-safety and authority-membership revalidation. Watch descriptors are opened once per retained connection and closed only after `db.close()` because POSIX `close()` on any descriptor for the same inode drops SQLite's `fcntl` locks. Failed operations and unfinished transactions close connections instead of leaving uncertain state available for reuse.
 
-Checkpoint synchronization keeps `fullfsync=ON`; the [durability acceptance](https://github.com/taekwondodev/dev/issues/31#issuecomment-5810802846) permits SQLite's internal `F_FULLFSYNC` to `fsync` fallback instead of a native macOS adapter. Surfaced sync failures still block grants. A lost acknowledgment is uncertainty, not rollback. Configured PRAGMAs and process-crash tests cannot prove power-loss durability.
+Record, catalog and publication databases use `fullfsync=OFF` ([#394](https://github.com/taekwondodev/dev/issues/394)), using standard `fsync` instead of macOS `F_FULLFSYNC` to avoid APFS physical-barrier latency on commits and checkpoints while keeping `synchronous=FULL` on database creation and publication. Surfaced sync failures still block grants. A lost acknowledgment is uncertainty, not rollback. Configured PRAGMAs and process-crash tests cannot prove power-loss durability.
 
 ## Release records
 
