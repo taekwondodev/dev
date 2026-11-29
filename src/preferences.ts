@@ -12,7 +12,7 @@ import {
   realpathSync,
   unlinkSync,
 } from 'node:fs'
-import { dirname, join, resolve, sep } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import * as Config from 'effect/Config'
 import * as Context from 'effect/Context'
@@ -135,7 +135,6 @@ const inspectGitDirectory = (cwd: string): GitInspection | undefined => {
   if (hasGitEnvOverride()) return undefined
   const resolved = resolve(cwd)
   if (!canonicalMatches(resolved)) return undefined
-  if (resolved.split(sep).includes('.git')) return undefined
   let current = resolved
   for (;;) {
     if (existsSync(join(current, 'HEAD')) && existsSync(join(current, 'objects'))) return undefined
