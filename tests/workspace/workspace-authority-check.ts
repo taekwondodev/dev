@@ -3399,16 +3399,27 @@ try {
     async () => {
       const lagRoot = join(sandbox, 'catalog-lag-authority')
       const lagRepo = join(sandbox, 'catalog-lag-repo')
+      const otherRepo = join(sandbox, 'catalog-lag-other-repo')
       initRepository(lagRepo, 'tracked.txt', 'catalog lag fixture\n')
+      initRepository(otherRepo, 'other.txt', 'catalog lag other fixture\n')
       const session = conversation('catalog-lag')
+      const otherSession = conversation('catalog-lag-other')
       const initial = await openLifecycle({ root: lagRoot })
       const attached = await initial.attach({ conversation: session, cwd: lagRepo })
       const grant = ready(await attached.authorize({ kind: 'write' }))
       assert.ok(grant.taskId !== undefined)
+      const otherAttached = await initial.attach({ conversation: otherSession, cwd: otherRepo })
+      const otherGrant = ready(await otherAttached.authorize({ kind: 'read' }))
+      await otherAttached.close()
       await attached.close()
       await initial.close()
 
       const catalog = new DatabaseSync(join(lagRoot, 'catalog.sqlite'))
+      const initialBindingRow = catalog
+        .prepare('SELECT conversation_key FROM binding_repos WHERE repository_id = ?')
+        .get(grant.repositoryId) as { conversation_key: string } | undefined
+      assert.ok(initialBindingRow !== undefined)
+      const bindingKey = initialBindingRow.conversation_key
       catalog.exec(
         'DELETE FROM binding_repos; DELETE FROM workspace_repos; DELETE FROM task_repos;'
       )
@@ -3437,9 +3448,44 @@ try {
         assert.equal(views.length, 1)
         assert.equal(views[0]?.workspaceId, grant.workspaceId)
 
+        const verify = new DatabaseSync(join(lagRoot, 'catalog.sqlite'))
+        try {
+          const indexedBinding = verify
+            .prepare('SELECT repository_id FROM binding_repos WHERE conversation_key = ?')
+            .get(bindingKey) as { repository_id: string } | undefined
+          assert.equal(indexedBinding?.repository_id, grant.repositoryId)
+
+          verify
+            .prepare(
+              'INSERT OR REPLACE INTO binding_repos(conversation_key, repository_id) VALUES(?, ?)'
+            )
+            .run(bindingKey, otherGrant.repositoryId)
+        } finally {
+          verify.close()
+        }
+
+        const recovered = await second.attach({ conversation: session, cwd: lagRepo })
+        assert.equal(recovered.binding.workspaceId, grant.workspaceId)
+        assert.equal(recovered.binding.taskId, grant.taskId)
+        await recovered.close()
+
         const released = await second.release(grant.taskId)
         assert.equal(released.length, 1)
         assert.equal(released[0]?.outcome, 'released')
+
+        const rechecked = new DatabaseSync(join(lagRoot, 'catalog.sqlite'))
+        try {
+          const updatedBinding = rechecked
+            .prepare('SELECT repository_id FROM binding_repos WHERE conversation_key = ?')
+            .get(bindingKey) as { repository_id: string } | undefined
+          assert.equal(updatedBinding?.repository_id, grant.repositoryId)
+          const indexedTask = rechecked
+            .prepare('SELECT repository_id FROM task_repos WHERE task_id = ?')
+            .get(grant.taskId) as { repository_id: string } | undefined
+          assert.equal(indexedTask?.repository_id, grant.repositoryId)
+        } finally {
+          rechecked.close()
+        }
       } finally {
         await second.close()
       }
