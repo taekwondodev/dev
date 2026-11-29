@@ -82,7 +82,7 @@ check_prerequisites() {
   [ -n "$node_minimum" ] || fail "dev's package.json does not state its Node minimum as \">=VERSION\", so this installer cannot check Node. Nothing was changed."
   if ! command -v node >/dev/null 2>&1; then
     problems="$problems
-  - Node $node_minimum or newer is missing. Install it from https://nodejs.org/en/download or with: brew install node"
+  - Node $node_minimum or newer is missing. Install the official macOS package from https://nodejs.org/en/download (avoids Homebrew's slower dynamically linked Node build)"
   else
     node_version=$(node --version)
     node_version=${node_version#v}
@@ -92,14 +92,14 @@ check_prerequisites() {
     esac
     if [ "$node_supported" = false ]; then
       problems="$problems
-  - Node $node_minimum or newer, as a stable release, is required, found $node_version. Update it from https://nodejs.org/en/download or with: brew upgrade node"
+  - Node $node_minimum or newer, as a stable release, is required, found $node_version. Update it from https://nodejs.org/en/download"
     fi
     if ! npm_prefix=$(npm_config_cache="$work/npm-cache" npm_config_logs_dir="$work/npm-logs" npm prefix -g 2>/dev/null) || [ -z "$npm_prefix" ]; then
       problems="$problems
-  - npm is missing or cannot report its global prefix. npm ships with Node: reinstall Node from https://nodejs.org/en/download or with: brew install node"
+  - npm is missing or cannot report its global prefix. npm ships with Node: reinstall Node from https://nodejs.org/en/download"
     elif ! writable_or_creatable "$npm_prefix/lib/node_modules" || ! writable_or_creatable "$npm_prefix/bin"; then
       problems="$problems
-  - npm cannot link the dev command without sudo, because its global prefix $npm_prefix is not writable. Use Node from Homebrew (brew install node), or give npm a prefix you own: npm config set prefix ~/.local, then add ~/.local/bin to PATH."
+  - npm cannot link the dev command without sudo, because its global prefix $npm_prefix is not writable. Give npm a prefix you own: npm config set prefix ~/.local, then add ~/.local/bin to PATH."
     fi
   fi
 

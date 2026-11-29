@@ -12,7 +12,6 @@ const { scripts } = JSON.parse(readFileSync(join(checkout, 'package.json'), 'utf
   scripts: Record<string, string>
 }
 const config = JSON.parse(readFileSync(join(checkout, '.oxlintrc.json'), 'utf8')) as {
-  extends: string[]
   jsPlugins: { name: string; specifier: string }[]
 }
 
@@ -296,6 +295,18 @@ const files: Record<string, string> = {
     'export const okMask = Effect.acquireUseRelease(Effect.uninterruptibleMask((restore: (x: unknown) => unknown) => restore(wait).pipe(Effect.onInterrupt(() => Effect.void))), () => Effect.void, () => Effect.void)',
     '',
   ].join('\n'),
+  'src/git-env-partial.ts': ["export const badList = ['GIT_DIR', 'GIT_WORK_TREE']", ''].join('\n'),
+  'src/git-env-direct.ts': ['export const badDirect = process.env.GIT_COMMON_DIR', ''].join('\n'),
+  'src/git-env-child.ts': ["export const childEnv = { 'GIT_DIR': '/tmp/repo.git' }", ''].join('\n'),
+  'src/git-env-complete.ts': [
+    "export const complete = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_CEILING_DIRECTORIES', 'GIT_DISCOVERY_ACROSS_FILESYSTEM', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_CONFIG', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT']",
+    '',
+  ].join('\n'),
+  'src/gitdir-multiline.ts': [
+    String.raw`export const bad = /^gitdir:\s*(.+)$/m`,
+    String.raw`export const ok = /^gitdir:\s*([^\r\n]+)(?:\r?\n)?$/`,
+    '',
+  ].join('\n'),
 }
 
 const expected: Record<string, string[]> = {
@@ -317,6 +328,9 @@ const expected: Record<string, string[]> = {
     'no-uninterruptible-acquire-interrupt:3',
     'no-uninterruptible-acquire-interrupt:4',
   ],
+  'src/git-env-partial.ts': ['no-partial-git-env-check:1'],
+  'src/git-env-direct.ts': ['no-partial-git-env-check:1'],
+  'src/gitdir-multiline.ts': ['no-multiline-gitdir-regex:1'],
   'tests/disabled-line.ts': ['no-source-comments:1'],
   'tests/disabled-file.ts': ['no-source-comments:1'],
   'tests/disabled-later.ts': ['no-source-comments:1'],
@@ -336,7 +350,6 @@ try {
     join(fixture, '.oxlintrc.json'),
     JSON.stringify({
       ...config,
-      extends: config.extends.map(path => resolve(checkout, path)),
       jsPlugins: absolutePlugins(),
     })
   )
@@ -373,7 +386,7 @@ try {
   for (const lines of Object.values(expected)) lines.sort((a, b) => a.localeCompare(b))
   assert.deepEqual(reported, expected)
   console.log(
-    'code policy: fixed delays in tests, blind filesystem catches in src, internal terms in src text with their wording, line, file and later disable directives, and nested lint configurations passed'
+    'code policy: fixed delays in tests, blind filesystem catches in src, internal terms in src text with their wording, line, file and later disable directives, partial Git environment checks, multi-line gitdir regexes and nested lint configurations passed'
   )
 } finally {
   rmSync(fixture, { recursive: true, force: true })

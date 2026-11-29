@@ -3,11 +3,13 @@ import { createHash } from 'node:crypto'
 import {
   constants,
   closeSync,
+  existsSync,
   fstatSync,
   openSync,
   lstatSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   unlinkSync,
 } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
@@ -93,8 +95,105 @@ export const globalPiAgentDir = (): string => join(homedir(), '.pi', 'agent')
 
 export const globalPiAuthPath = (): string => join(globalPiAgentDir(), 'auth.json')
 
+type GitInspection =
+  | { readonly kind: 'repo'; readonly root: string; readonly commonDir: string }
+  | { readonly kind: 'none' }
+
+const GIT_DISCOVERY_ENV_VARS = [
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_COMMON_DIR',
+  'GIT_CEILING_DIRECTORIES',
+  'GIT_DISCOVERY_ACROSS_FILESYSTEM',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_CONFIG',
+  'GIT_CONFIG_GLOBAL',
+  'GIT_CONFIG_SYSTEM',
+  'GIT_CONFIG_NOSYSTEM',
+  'GIT_CONFIG_PARAMETERS',
+  'GIT_CONFIG_COUNT',
+] as const
+
+const hasGitEnvOverride = (): boolean =>
+  GIT_DISCOVERY_ENV_VARS.some(name => process.env[name] !== undefined)
+
+const canonicalMatches = (path: string): boolean => {
+  try {
+    return realpathSync(path) === path
+  } catch {
+    return false
+  }
+}
+
+const readErrorCode = (cause: unknown): string | undefined =>
+  typeof cause === 'object' && cause !== null && 'code' in cause && typeof cause.code === 'string'
+    ? cause.code
+    : undefined
+
+const inspectGitDirectory = (cwd: string): GitInspection | undefined => {
+  if (hasGitEnvOverride()) return undefined
+  const resolved = resolve(cwd)
+  if (!canonicalMatches(resolved)) return undefined
+  let current = resolved
+  for (;;) {
+    if (existsSync(join(current, 'HEAD')) && existsSync(join(current, 'objects'))) return undefined
+    const dotGit = join(current, '.git')
+    let info: ReturnType<typeof lstatSync> | undefined
+    try {
+      info = lstatSync(dotGit)
+    } catch (cause) {
+      if (readErrorCode(cause) !== 'ENOENT') return undefined
+    }
+    if (info !== undefined) {
+      if (info.isDirectory()) {
+        if (!existsSync(join(dotGit, 'HEAD')) || !existsSync(join(dotGit, 'objects')))
+          return undefined
+        return { kind: 'repo', root: current, commonDir: dotGit }
+      }
+      if (info.isFile()) {
+        let content: string
+        try {
+          content = readFileSync(dotGit, 'utf8')
+        } catch {
+          return undefined
+        }
+        const match = /^gitdir:\s*([^\r\n]+)(?:\r?\n)?$/.exec(content)
+        const target = match?.[1]?.trim()
+        if (target === undefined || target.length === 0) return undefined
+        const gitDir = resolve(current, target)
+        if (!canonicalMatches(gitDir) || !existsSync(join(gitDir, 'HEAD'))) return undefined
+        const commonFile = join(gitDir, 'commondir')
+        let commonDir = gitDir
+        if (existsSync(commonFile)) {
+          let commonText: string
+          try {
+            commonText = readFileSync(commonFile, 'utf8').trim()
+          } catch {
+            return undefined
+          }
+          if (commonText.length === 0) return undefined
+          commonDir = resolve(gitDir, commonText)
+          if (!canonicalMatches(commonDir)) return undefined
+        }
+        if (!existsSync(join(commonDir, 'objects'))) return undefined
+        return { kind: 'repo', root: current, commonDir }
+      }
+      return undefined
+    }
+    const parent = dirname(current)
+    if (parent === current) return { kind: 'none' }
+    current = parent
+  }
+}
+
 export const gitRoot = (cwd: string): Effect.Effect<string | undefined> =>
-  runGit(cwd, ['rev-parse', '--show-toplevel']).pipe(Effect.orElseSucceed(() => undefined))
+  Effect.suspend(() => {
+    const inspected = inspectGitDirectory(cwd)
+    if (inspected !== undefined)
+      return Effect.succeed(inspected.kind === 'repo' ? inspected.root : undefined)
+    return runGit(cwd, ['rev-parse', '--show-toplevel']).pipe(Effect.orElseSucceed(() => undefined))
+  })
 
 export const initRepository = (cwd: string): Effect.Effect<void, PreferencesError> =>
   runGit(cwd, ['init', '--quiet']).pipe(
@@ -110,10 +209,15 @@ export class RepositoryRoot extends Context.Service<
 }
 
 const projectIdentity = (cwd: string): Effect.Effect<string> =>
-  runGit(cwd, ['rev-parse', '--git-common-dir']).pipe(
-    Effect.map(commonDir => resolve(cwd, commonDir)),
-    Effect.orElseSucceed(() => resolve(cwd))
-  )
+  Effect.suspend(() => {
+    const inspected = inspectGitDirectory(cwd)
+    if (inspected !== undefined)
+      return Effect.succeed(inspected.kind === 'repo' ? inspected.commonDir : resolve(cwd))
+    return runGit(cwd, ['rev-parse', '--git-common-dir']).pipe(
+      Effect.map(commonDir => resolve(cwd, commonDir)),
+      Effect.orElseSucceed(() => resolve(cwd))
+    )
+  })
 
 const preferencePath = (dataHome: string, identity: string): string => {
   const key = createHash('sha256').update(identity).digest('hex').slice(0, 32)

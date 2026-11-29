@@ -109,7 +109,7 @@ const headFileOf = (fs: FileSystem.FileSystem, path: string) => {
       if (info.type === 'Directory') return Effect.succeed(join(dotGit, 'HEAD'))
       return fs.readFileString(dotGit).pipe(
         Effect.map(content => {
-          const pointer = /^gitdir:\s*(.+)$/m.exec(content)?.[1]?.trim()
+          const pointer = /^gitdir:\s*([^\r\n]+)(?:\r?\n)?$/.exec(content)?.[1]?.trim()
           return pointer === undefined ? join(dotGit, 'HEAD') : join(resolve(path, pointer), 'HEAD')
         })
       )

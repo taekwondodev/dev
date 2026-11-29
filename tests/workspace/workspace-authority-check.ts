@@ -3496,7 +3496,7 @@ try {
   )
 
   await claim(
-    'cached kqueue-watched authority connections detect sidecar chmod, protocol.lock chmod and close during withHandles',
+    'cached kqueue-watched authority connections detect sidecar chmod, protocol.lock chmod, shard chmod and close during withHandles',
     async () => {
       const watchRoot = join(sandbox, 'kqueue-tamper-authority')
       const authority = new WorkspaceAuthority(watchRoot)
@@ -3522,6 +3522,18 @@ try {
         )
         chmodSync(authority.paths.protocol, 0o600)
         assert.equal(authority.existingNamespaceId(), ns)
+        const repoId = authority.registerRepository(canonicalGitWorkspace(repo))
+        authority.inShard(repoId, () => undefined)
+        const shardPath = authority.shardPath(repoId)
+        chmodSync(shardPath, 0o644)
+        assert.throws(
+          () => authority.inShard(repoId, () => undefined),
+          error =>
+            error instanceof WorkspaceError &&
+            /Dev storage file is not private to this account:/.test(error.message)
+        )
+        chmodSync(shardPath, 0o600)
+        authority.inShard(repoId, () => undefined)
         authority.withHandles(() => {
           authority.close()
         })

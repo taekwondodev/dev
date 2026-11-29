@@ -29,6 +29,22 @@ const PROSE = /\S\s+\S/
 const MESSAGE_LABEL = /^dev\/[a-z0-9-]+$/
 const WORDS = /[A-Za-z]{2}/
 const CONSTANT_SHAPES = new Set(['ObjectExpression', 'TSAsExpression', 'TSSatisfiesExpression'])
+const GIT_DISCOVERY_ENV_VARS = [
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_COMMON_DIR',
+  'GIT_CEILING_DIRECTORIES',
+  'GIT_DISCOVERY_ACROSS_FILESYSTEM',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_CONFIG',
+  'GIT_CONFIG_GLOBAL',
+  'GIT_CONFIG_SYSTEM',
+  'GIT_CONFIG_NOSYSTEM',
+  'GIT_CONFIG_PARAMETERS',
+  'GIT_CONFIG_COUNT',
+] as const
+const GIT_DISCOVERY_ENV_SET = new Set<string>(GIT_DISCOVERY_ENV_VARS)
 const FILE_START = { start: { line: 1, column: 0 }, end: { line: 1, column: 0 } }
 
 const importedName = (specifier: Import['specifiers'][number]): string | undefined => {
@@ -879,6 +895,79 @@ const plugin = {
             const hit = findDeadOnInterrupt(acquire)
             if (hit !== undefined)
               context.report({ node: hit as unknown as Call, messageId: 'deadOnInterrupt' })
+          },
+        }
+      },
+    } satisfies Rule,
+    'no-partial-git-env-check': {
+      meta: {
+        type: 'problem',
+        schema: [],
+        messages: {
+          partialGitEnv:
+            'Inspect all Git discovery variables (missing: {{missing}}) or check startsWith("GIT_") instead of a partial GIT_* subset.',
+        },
+      },
+      createOnce(context) {
+        const seen = new Map<string, AstNode>()
+        const mark = (name: string, node: AstNode): void => {
+          if (!seen.has(name)) seen.set(name, node)
+        }
+        return {
+          Program() {
+            seen.clear()
+          },
+          Literal(node) {
+            if (typeof node.value !== 'string' || !GIT_DISCOVERY_ENV_SET.has(node.value)) return
+            const parent = node.parent as unknown as AstNode | undefined
+            if (parent?.type === 'Property' && parent.key === (node as unknown)) return
+            mark(node.value, node as unknown as AstNode)
+          },
+          MemberExpression(node) {
+            if (node.computed) return
+            const member = astMemberOf(node)
+            if (
+              member === undefined ||
+              member.object.length !== 2 ||
+              member.object[0] !== 'process' ||
+              member.object[1] !== 'env' ||
+              !GIT_DISCOVERY_ENV_SET.has(member.property)
+            )
+              return
+            mark(member.property, node as unknown as AstNode)
+          },
+          'Program:exit'() {
+            if (seen.size === 0) return
+            const missing = GIT_DISCOVERY_ENV_VARS.filter(name => !seen.has(name))
+            if (missing.length === 0) return
+            const first = seen.values().next().value
+            if (first !== undefined)
+              context.report({
+                node: first as unknown as Call,
+                messageId: 'partialGitEnv',
+                data: { missing: missing.join(', ') },
+              })
+          },
+        }
+      },
+    } satisfies Rule,
+    'no-multiline-gitdir-regex': {
+      meta: {
+        type: 'problem',
+        schema: [],
+        messages: {
+          multilineGitdir:
+            'Do not use the /m flag when matching a .git file gitdir: header; Git accepts gitdir: only on the first line.',
+        },
+      },
+      createOnce(context) {
+        return {
+          Literal(node) {
+            const raw = node as unknown as { regex?: { pattern?: string; flags?: string } }
+            if (raw.regex === undefined) return
+            const { pattern = '', flags = '' } = raw.regex
+            if (flags.includes('m') && /gitdir:/i.test(pattern))
+              context.report({ node, messageId: 'multilineGitdir' })
           },
         }
       },
