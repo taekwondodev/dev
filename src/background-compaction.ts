@@ -164,8 +164,10 @@ export const fenceRuntimeDisposal = (runtime: AgentSessionRuntime): void => {
 
 export const createBackgroundCompaction = Effect.fnUntraced(function* (
   api: PiApi,
-  packageRoot: string
+  packageRoot: string,
+  config?: { readonly interactive?: boolean }
 ) {
+  const interactive = config?.interactive ?? true
   const { native, virtual, keys } = yield* Effect.all(
     {
       native: Effect.tryPromise({
@@ -178,10 +180,12 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
           importPiModule<typeof VirtualModels>(join(packageRoot, 'dist/core/virtual-models.js')),
         catch: cause => new PiError({ message: 'Cannot load native Pi model routing', cause }),
       }),
-      keys: Effect.tryPromise({
-        try: () => importPiModule<typeof Keys>(join(packageRoot, '../pi-tui/dist/keys.js')),
-        catch: cause => new PiError({ message: 'Cannot load Pi terminal key parsing', cause }),
-      }),
+      keys: interactive
+        ? Effect.tryPromise({
+            try: () => importPiModule<typeof Keys>(join(packageRoot, '../pi-tui/dist/keys.js')),
+            catch: cause => new PiError({ message: 'Cannot load Pi terminal key parsing', cause }),
+          })
+        : Effect.undefined,
     },
     { concurrency: 'unbounded' }
   )
@@ -629,9 +633,11 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
     pi.on('session_start', (_event, context) => {
       if (session) fenceBoundary(session)
       removeInput?.()
-      removeInput = context.ui.onTerminalInput(data => {
-        if (keys.matchesKey(data, keys.Key.escape)) invalidate('suspended', 'escape')
-      })
+      if (keys !== undefined) {
+        removeInput = context.ui.onTerminalInput(data => {
+          if (keys.matchesKey(data, keys.Key.escape)) invalidate('suspended', 'escape')
+        })
+      }
     })
     pi.on('session_shutdown', event => {
       invalidate(

@@ -260,6 +260,7 @@ export class WorkspaceAuthority {
   private readonly retained: HeldHandles = { catalog: undefined, shards: new Map() }
   private region = 0
   private namespaceId: WorkspaceId | undefined
+  private protocolIdentity: string | undefined
   private protocolRelease: GateRelease | undefined
   private initialized = false
   private storageChecked = false
@@ -325,10 +326,37 @@ export class WorkspaceAuthority {
       requireReview(`Dev storage ID is incomplete: ${this.root}`)
     }
     const { id, release } = this.joinNamespace()
+    const protocolStat = lstatIfExists(this.paths.protocol)
+    this.protocolIdentity =
+      protocolStat === undefined
+        ? undefined
+        : `${protocolStat.dev}:${protocolStat.ino}:${protocolStat.size}:${protocolStat.mtimeMs}`
     this.namespaceId = id
     this.protocolRelease = release
     this.initialized = true
     return id
+  }
+
+  existingNamespaceId(): WorkspaceId | undefined {
+    if (this.closed) unavailable(CHECKOUT_SERVICE_CLOSED)
+    if (this.initialized && this.namespaceId !== undefined && this.protocolIdentity !== undefined) {
+      const protocolStat = lstatIfExists(this.paths.protocol)
+      const currentProtocolIdentity =
+        protocolStat !== undefined && protocolStat.isFile() && !protocolStat.isSymbolicLink()
+          ? `${protocolStat.dev}:${protocolStat.ino}:${protocolStat.size}:${protocolStat.mtimeMs}`
+          : undefined
+      if (currentProtocolIdentity === this.protocolIdentity) {
+        this.holding(held => {
+          this.currentCatalog(held)
+        })
+        return this.namespaceId
+      }
+    }
+    return this.inspectExisting()
+  }
+
+  hasReadyRepository(repositoryId: WorkspaceId): boolean {
+    return this.readRepository(repositoryId)?.state === 'ready'
   }
 
   inspectExisting(): WorkspaceId | undefined {
@@ -436,7 +464,7 @@ export class WorkspaceAuthority {
   }
 
   private catalogCurrent(known: HeldCatalog): boolean {
-    const status = recordConnectionCurrent(known, this.paths.catalog)
+    const status = recordConnectionCurrent(known, this.paths.catalog, this.root)
     if (!status.current) return false
     if (status.changed) {
       if (catalogNamespace(known.db) !== this.expectedNamespace())

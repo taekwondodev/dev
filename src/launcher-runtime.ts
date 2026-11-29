@@ -278,6 +278,7 @@ const validateDiagnostics = (
 export interface RuntimeParts {
   readonly api: PiApi
   readonly packageRoot: string
+  readonly piRelease?: string
   readonly dataHome: string
   readonly profile: Profile
   readonly guard: SessionGuard
@@ -338,6 +339,7 @@ const createRuntime = Effect.fnUntraced(function* (
     createWorkExtension({
       dataHome,
       profile: profile.name,
+      ...(parts.piRelease === undefined ? {} : { piRelease: parts.piRelease }),
       workspace: { lifecycle, attachment, requestHandoff: workspaceHost.requestHandoff },
       isWorkspaceParked: workspaceHost.isParked,
       workspaceBlockedAccess: workspaceHost.blockedAccess,
@@ -1550,6 +1552,7 @@ const run = Effect.fnUntraced(function* (
     {
       api,
       packageRoot: packageInfo.root,
+      piRelease: packageInfo.release,
       dataHome,
       profile,
       guard,

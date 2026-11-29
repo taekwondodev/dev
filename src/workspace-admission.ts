@@ -1110,11 +1110,10 @@ export const validateDurableGrant = (
   authority: WorkspaceAuthority,
   grant: WorkspaceGrant
 ): void => {
-  const namespace = authority.inspectExisting()
+  const namespace = authority.existingNamespaceId()
   if (namespace === undefined || namespace !== grant.namespaceId)
     requireReview('Permission does not match dev storage')
-  const repositories = authority.listRepositories()
-  if (!repositories.some(repository => repository.id === grant.repositoryId))
+  if (!authority.hasReadyRepository(grant.repositoryId))
     requireReview('Dev has no record of this repository')
   const workspace = inDb(authority, grant.repositoryId, db => {
     const fenced = fencedUse(db, grant, 'No saved record of this checkout permission')

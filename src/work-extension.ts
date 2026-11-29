@@ -288,6 +288,7 @@ export const createWorkExtension = ({
   workspaceBlockedAccess,
   onReactivationChange = () => undefined,
   childEntry,
+  piRelease,
   quietAfterMs,
   now = Date.now,
 }: {
@@ -306,6 +307,7 @@ export const createWorkExtension = ({
   readonly workspaceBlockedAccess: (didNotRun: string) => string
   readonly onReactivationChange?: () => void
   readonly childEntry?: URL
+  readonly piRelease?: string
   readonly quietAfterMs?: number
   readonly now?: () => number
 }): WorkExtension => {
@@ -373,6 +375,7 @@ export const createWorkExtension = ({
                       workspace.requestHandoff(handoff, workspace.attachment, context ?? ctx),
                   },
                   ...(childEntry === undefined ? {} : { childEntry }),
+                  ...(piRelease === undefined ? {} : { piRelease }),
                   ...(quietAfterMs === undefined ? {} : { quietAfterMs }),
                   onQuiet: change => {
                     if (

@@ -20,21 +20,16 @@ import {
   SessionId,
   TaskId,
 } from './work-domain.ts'
-import { gitRoot, globalPiAgentDir, globalPiAuthPath } from './preferences.ts'
+import { globalPiAgentDir, globalPiAuthPath } from './preferences.ts'
 import { loadPi } from './pi-runtime.ts'
 import { acquireRuntime } from './runtime-coordination.ts'
-import { createBackgroundCompaction, fenceRuntimeDisposal } from './background-compaction.ts'
 import type { ChildMessage, ChildResultMessage } from './work-protocol.ts'
 import { composeResources, loadCatalog } from './profiles.ts'
 import { AbsolutePath, WorkspaceGrantSchema } from './workspace-domain.ts'
 import { checkChildWorkspace, childWorkspaceExtension } from './work-child-workspace.ts'
 import { requestBrowserOwner } from './work-child-browser.ts'
-import { makeSessionRenderer } from './web-browser-owner.ts'
-import { makeWebReader } from './web-reader.ts'
-import { createWebExtension } from './web-extension.ts'
 import type { AddressResolver } from './web-network.ts'
 import { CODEMODE_TOOL, READ_URL_TOOL } from './integrated-tools.ts'
-import { loadCodemodeOutputLimit, showingOutputLimit } from './codemode-output-limit.ts'
 import { makeNativeWrites } from './workspace-native-write.ts'
 import { errorText, redactSecrets } from './error-text.ts'
 import {
@@ -794,32 +789,62 @@ function registerAbortSignal(
   })
 }
 
+let preloadedPi: Promise<Effect.Success<typeof loadPi>> | undefined
+
+const loadPiOnce = (): Effect.Effect<
+  Effect.Success<typeof loadPi>,
+  ChildError,
+  FileSystem.FileSystem
+> => {
+  const pending = preloadedPi
+  return pending === undefined
+    ? loadPi.pipe(Effect.mapError(toChildError))
+    : Effect.tryPromise({
+        try: () => pending,
+        catch: toChildError,
+      })
+}
+
 const acquireSession = Effect.fn('acquireSession')(function* (
   state: ChildState,
   request: ChildRequest,
   options: ChildServeOptions,
   link: CoordinatorLink | undefined
 ) {
-  const lease = yield* acquireRuntime(request.dataHome, {
-    namespacePath: request.authorityRoot,
-    ...(options.installationPath === undefined
-      ? {}
-      : { installationPath: options.installationPath(request) }),
-  }).pipe(Effect.mapError(toChildError))
   if (request.access === 'read-only')
     yield* Effect.sync(() => {
       process.env.PI_OFFLINE = '1'
     })
-  const loaded = yield* loadPi.pipe(Effect.mapError(toChildError))
-  const catalog = yield* loadCatalog.pipe(Effect.mapError(toChildError))
-  const profile = yield* catalog.load(request.profile).pipe(Effect.mapError(toChildError))
-  const projectGitRoot = yield* gitRoot(request.cwd).pipe(Effect.mapError(toChildError))
+  const { lease, loaded, profile, modules } = yield* Effect.all(
+    {
+      lease: acquireRuntime(request.dataHome, {
+        namespacePath: request.authorityRoot,
+        ...(options.installationPath === undefined
+          ? {}
+          : { installationPath: options.installationPath(request) }),
+      }).pipe(Effect.mapError(toChildError)),
+      loaded: loadPiOnce(),
+      profile: loadCatalog.pipe(
+        Effect.flatMap(catalog => catalog.load(request.profile)),
+        Effect.mapError(toChildError)
+      ),
+      modules: Effect.tryPromise({
+        try: () =>
+          Promise.all([
+            import('./background-compaction.ts'),
+            import('./codemode-output-limit.ts'),
+            import('./web-browser-owner.ts'),
+            import('./web-reader.ts'),
+            import('./web-extension.ts'),
+          ]),
+        catch: toChildError,
+      }),
+    },
+    { concurrency: 'unbounded' }
+  )
+  const [compactionMod, codemodeMod, browserOwnerMod, webReaderMod, webExtensionMod] = modules
+  const projectGitRoot = request.workspace.checkout
   const sourceRepoRoot = sourceRepositoryOf(projectGitRoot)
-  const resources = yield* composeResources({
-    cwd: request.cwd,
-    gitRoot: projectGitRoot,
-    profile,
-  }).pipe(Effect.mapError(toChildError))
   const projectTrusted = yield* Effect.try({
     try: () => {
       if (request.access !== 'write') return false
@@ -839,29 +864,45 @@ const acquireSession = Effect.fn('acquireSession')(function* (
       }),
     catch: toChildError,
   })
-  const modelRuntime = yield* options.modelRuntime === undefined
-    ? Effect.tryPromise({
-        try: () => loaded.api.ModelRuntime.create({ authPath: globalPiAuthPath() }),
-        catch: toChildError,
-      })
-    : options.modelRuntime(loaded, request)
   const nativeWrites = makeNativeWrites({
     runPromise: Effect.runPromise,
     onError: message => console.error(message),
   })
-  const compaction = yield* createBackgroundCompaction(loaded.api, loaded.packageInfo.root).pipe(
-    Effect.mapError(toChildError)
-  )
-  const codemodeOutputLimit = yield* loadCodemodeOutputLimit(loaded.packageInfo.root).pipe(
-    Effect.mapError(toChildError)
-  )
-  const webReader = yield* Effect.flatMap(
-    makeSessionRenderer({ dataHome: request.dataHome, ensureOwner: requestBrowserOwner() }),
-    renderer =>
-      makeWebReader({
-        renderer,
-        ...(options.resolveAddress === undefined ? {} : { resolveAddress: options.resolveAddress }),
-      })
+  const { resources, modelRuntime, compaction, codemodeOutputLimit, webReader } = yield* Effect.all(
+    {
+      resources: composeResources({
+        cwd: request.cwd,
+        gitRoot: projectGitRoot,
+        profile,
+      }).pipe(Effect.mapError(toChildError)),
+      modelRuntime:
+        options.modelRuntime === undefined
+          ? Effect.tryPromise({
+              try: () => loaded.api.ModelRuntime.create({ authPath: globalPiAuthPath() }),
+              catch: toChildError,
+            })
+          : options.modelRuntime(loaded, request),
+      compaction: compactionMod
+        .createBackgroundCompaction(loaded.api, loaded.packageInfo.root, { interactive: false })
+        .pipe(Effect.mapError(toChildError)),
+      codemodeOutputLimit: codemodeMod
+        .loadCodemodeOutputLimit(loaded.packageInfo.root)
+        .pipe(Effect.mapError(toChildError)),
+      webReader: Effect.flatMap(
+        browserOwnerMod.makeSessionRenderer({
+          dataHome: request.dataHome,
+          ensureOwner: requestBrowserOwner(),
+        }),
+        renderer =>
+          webReaderMod.makeWebReader({
+            renderer,
+            ...(options.resolveAddress === undefined
+              ? {}
+              : { resolveAddress: options.resolveAddress }),
+          })
+      ),
+    },
+    { concurrency: 'unbounded' }
   )
   const services = yield* Effect.tryPromise({
     try: () =>
@@ -884,10 +925,10 @@ const acquireSession = Effect.fn('acquireSession')(function* (
                 nativeWrites
               ),
             },
-            { name: 'dev:web', factory: createWebExtension(webReader).factory },
+            { name: 'dev:web', factory: webExtensionMod.createWebExtension(webReader).factory },
             {
               name: 'dev:codemode',
-              factory: showingOutputLimit(
+              factory: codemodeMod.showingOutputLimit(
                 loaded.api.createCodemodeExtension({ mode: 'on', models: false })
               ),
             },
@@ -983,7 +1024,7 @@ const acquireSession = Effect.fn('acquireSession')(function* (
     catch: toChildError,
   })
   state.runtime = runtime
-  fenceRuntimeDisposal(runtime)
+  compactionMod.fenceRuntimeDisposal(runtime)
   const { model } = session
   if (!model) return yield* new ChildError({ message: 'Pi did not select a model for this run' })
   const modelText = modelReference(model)
@@ -1262,4 +1303,10 @@ function isMainModule(): boolean {
   }
 }
 
-if (isMainModule()) serveChild()
+if (isMainModule()) {
+  if (process.env.DEV_PI_RELEASE !== undefined && process.env.DEV_PI_RELEASE.length > 0) {
+    preloadedPi = Effect.runPromise(loadPi.pipe(Effect.provide(NodeServices.layer)))
+    void preloadedPi.catch(() => {})
+  }
+  serveChild()
+}
