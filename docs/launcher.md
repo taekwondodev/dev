@@ -47,7 +47,7 @@ Maintenance options that take a value use `--flag value`. An unknown option or a
 
 Close every dev TUI before setup, update, rollback or upgrade: these take exclusive installation admission. `pi:update` runs beside open sessions; see [Upgrade](upgrade.md#before-starting). Update and rollback require a clean checkout; update (also named `upgrade`) reinstalls dependencies when the merged `package-lock.json` changed, then runs `pi update`; it never compares Pi with the pin. When `.dev/` exists, update and rollback also refuse revisions that would track it or stop ignoring it.
 
-Setup and update prepare dev's native addon; see [Development](DEVELOPMENT.md#native-addon) for toolchain requirements and build recovery.
+Setup, update and rollback prepare dev's native addon and bundled entrypoints; see [Development](DEVELOPMENT.md#native-addon) for toolchain requirements and build recovery.
 
 Setup records Node and Pi in the data home's `dependency-observation.json`.
 
@@ -59,7 +59,7 @@ For the upgrade workflow, including the post-merge update, read [Upgrade](upgrad
 
 Dev uses Node's best-effort module compile cache. The first launch populates it; later launches can reuse compiled code. Profiles, resources and workspace state are still validated on every launch.
 
-The cache lives in the operating system's temporary directory (`node-compile-cache`), or `NODE_COMPILE_CACHE`. Set `NODE_DISABLE_COMPILE_CACHE=1` to disable it. An unavailable cache does not prevent startup, and source or runtime changes need no manual reset.
+The cache lives in `~/Library/Caches/dev/node-compile-cache`, or `NODE_COMPILE_CACHE`. Set `NODE_DISABLE_COMPILE_CACHE=1` to disable it. An unavailable cache does not prevent startup, and source or runtime changes need no manual reset.
 
 Dev-started runtimes share the cache. Commands they run do not inherit a cache setting enabled by dev; an explicit `NODE_COMPILE_CACHE` setting is passed on unchanged.
 

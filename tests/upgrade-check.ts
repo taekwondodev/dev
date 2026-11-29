@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   realpathSync,
   readFileSync,
   rmSync,
@@ -12,15 +13,17 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import * as NodeServices from '@effect/platform-node/NodeServices'
 import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
 import * as Layer from 'effect/Layer'
+import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
 import * as Scope from 'effect/Scope'
 import type * as Upgrade from '../scripts/upgrade.ts'
+import type { PiVersion } from '../scripts/pi-pin.ts'
 import { acquireRuntime } from '../src/runtime-coordination.ts'
 import { WorkspaceAuthority, registerWorkspace } from '../src/workspace-authority.ts'
 import { acquireStructureGate } from '../src/workspace-gates.ts'
@@ -38,6 +41,11 @@ const worktree = join(checkout, '.dev', 'upgrade', 'worktree')
 const branch = 'chore/upgrade-2026-10-15'
 const piCalls = join(sandbox, 'pi-calls')
 const piFailure = join(sandbox, 'pi-fails')
+const readyPath = (output: string, prefix: string): string => {
+  const match = new RegExp(`^${prefix} at (.+)$`, 'm').exec(output)
+  assert.ok(match !== null, `expected "${prefix} at ..." in:\n${output}`)
+  return match[1]
+}
 const git = (args: readonly string[], cwd = checkout): string => {
   const result = spawnSync('git', [...args], { cwd, encoding: 'utf8' })
   assert.equal(result.status, 0, `${args.join(' ')}: ${result.stderr}`)
@@ -92,9 +100,15 @@ try {
     JSON.stringify({ kind: 'pi-managed-install', schemaVersion: 1, layout: 'releases-v1' })
   )
   writeFileSync(join(installation, 'current-version'), '1.0.0\n')
+  mkdirSync(join(piPackage, 'dist'), { recursive: true })
+  writeFileSync(join(piPackage, 'dist', 'index.d.ts'), 'export {}\n')
   writeFileSync(
     join(piPackage, 'package.json'),
-    JSON.stringify({ name: '@earendil-works/pi-coding-agent', version: '1.0.0' })
+    JSON.stringify({
+      name: '@earendil-works/pi-coding-agent',
+      version: '1.0.0',
+      types: 'dist/index.d.ts',
+    })
   )
   mkdirSync(checkout)
   writeFileSync(
@@ -214,7 +228,7 @@ registerHooks({
     '',
     'an absent worktree does not authorize guessing a branch'
   )
-  const { claimUpgrade, placeWorktree, UpgradeWorktree } = (await import(
+  const { claimUpgrade, placeWorktree, renderReport, UpgradeWorktree } = (await import(
     pathToFileURL(join(checkout, 'scripts', 'upgrade.ts')).href
   )) as typeof Upgrade
   const place = (start: string, head: Upgrade.WorktreeHead) =>
@@ -318,10 +332,14 @@ registerHooks({
   const nativeCache = join(worktree, '.dev', 'native', 'dev-native-0123456789abcdef.node')
   mkdirSync(join(worktree, '.dev', 'native'), { recursive: true })
   writeFileSync(nativeCache, 'addon\n')
+  const distCache = join(worktree, '.dev', 'dist', '0123456789abcdef', 'launcher-runtime.mjs')
+  mkdirSync(join(worktree, '.dev', 'dist', '0123456789abcdef'), { recursive: true })
+  writeFileSync(distCache, 'bundle\n')
   await place('origin/main', { kind: 'created', branch: 'chore/upgrade-2026-10-17' })
   assert.equal(git(['branch', '--show-current'], worktree), 'chore/upgrade-2026-10-17')
   assert.equal(readFileSync(join(worktree, 'tracked.txt'), 'utf8'), 'upgrade\n')
   assert.equal(existsSync(join(worktree, 'node_modules')), false)
+  assert.equal(existsSync(join(worktree, '.dev', 'dist')), false, 'dist cache is cleared on reuse')
   assert.ok(existsSync(join(piRelease, 'package.json')), 'the linked Pi release is left intact')
   assert.ok(existsSync(nativeCache), 'the native addon cache survives reuse')
   update()
@@ -356,8 +374,137 @@ registerHooks({
     '1.0.0\n',
     'dev itself never switches the active Pi'
   )
+  const reportBase = {
+    branch: { name: branch, detached: false },
+    verified: { commit: '0123456789abcdef0123456789abcdef01234567', upgraded: true },
+    pins: { from: '1.0.0' as PiVersion, to: '1.0.0' as PiVersion },
+    changes: [{ name: 'esbuild', from: '0.28.1', to: '0.28.2' }],
+    engine: undefined,
+  }
+  const greenWithScripts = renderReport(
+    {
+      ...reportBase,
+      verification: {
+        install: {
+          step: 'install',
+          command: 'npm update --ignore-scripts',
+          passed: true,
+          ms: 100,
+          output: '',
+        },
+        checks: Option.some({
+          ms: 200,
+          output: '',
+          outcomes: Option.some([
+            { suite: 'smoke', command: 'node tests/smoke.ts', passed: true, ms: 200, output: '' },
+          ]),
+        }),
+        pi: Option.none(),
+        audit: Option.none(),
+        installScripts: Option.some(['esbuild']),
+      },
+    },
+    { docs: true, tail: 20 },
+    '2026-10-15'
+  )
+  assert.match(greenWithScripts, /### Before merging\n\n#### Install scripts not run/)
+  assert.match(greenWithScripts, /`esbuild`/)
+  assert.doesNotMatch(greenWithScripts, /Fix `chore\/upgrade-/)
+  const redWithScripts = renderReport(
+    {
+      ...reportBase,
+      verification: {
+        install: {
+          step: 'install',
+          command: 'npm update --ignore-scripts',
+          passed: true,
+          ms: 100,
+          output: '',
+        },
+        checks: Option.some({
+          ms: 200,
+          output: '',
+          outcomes: Option.some([
+            {
+              suite: 'smoke',
+              command: 'node tests/smoke.ts',
+              passed: false,
+              ms: 200,
+              output: 'boom\n',
+            },
+          ]),
+        }),
+        pi: Option.none(),
+        audit: Option.none(),
+        installScripts: Option.some(['esbuild']),
+      },
+    },
+    { docs: true, tail: 20 },
+    '2026-10-15'
+  )
+  assert.match(redWithScripts, /### Before merging\n\nFix `chore\/upgrade-/)
+  assert.match(redWithScripts, /#### `smoke` failed/)
+  assert.match(redWithScripts, /#### Install scripts not run/)
+
+  const revisionCheckout = join(sandbox, 'revision-dev')
+  const revisionData = join(sandbox, 'revision-data')
+  mkdirSync(revisionCheckout)
+  writeFileSync(
+    join(revisionCheckout, 'package.json'),
+    JSON.stringify({ type: 'module', scripts: manifest.scripts, config: { pi: '1.0.0' } })
+  )
+  writeFileSync(join(revisionCheckout, '.gitignore'), '/.dev/\n/node_modules/\n')
+  cpSync(join(source, 'src'), join(revisionCheckout, 'src'), { recursive: true })
+  cpSync(join(source, 'scripts'), join(revisionCheckout, 'scripts'), { recursive: true })
+  mkdirSync(join(revisionCheckout, 'node_modules'))
+  for (const entry of readdirSync(join(source, 'node_modules')))
+    if (entry !== '@earendil-works')
+      symlinkSync(
+        join(source, 'node_modules', entry),
+        join(revisionCheckout, 'node_modules', entry)
+      )
+  const originalDistBundle = readFileSync(join(revisionCheckout, 'src', 'dist-bundle.ts'), 'utf8')
+  rmSync(join(revisionCheckout, 'src', 'dist-bundle.ts'))
+  git(['init', '--quiet', '-b', 'main'], revisionCheckout)
+  git(['config', 'user.name', 'Upgrade Check'], revisionCheckout)
+  git(['config', 'user.email', 'upgrade@example.invalid'], revisionCheckout)
+  git(['add', '.'], revisionCheckout)
+  git(['commit', '--quiet', '-m', 'pre-dist revision'], revisionCheckout)
+  const preDistCommit = git(['rev-parse', 'HEAD'], revisionCheckout)
+  writeFileSync(join(revisionCheckout, 'src', 'dist-bundle.ts'), originalDistBundle)
+  git(['add', 'src/dist-bundle.ts'], revisionCheckout)
+  git(['commit', '--quiet', '-m', 'dist v1'], revisionCheckout)
+  const distV1Commit = git(['rev-parse', 'HEAD'], revisionCheckout)
+  git(['clone', '--quiet', '--bare', revisionCheckout, join(sandbox, 'revision-origin.git')])
+  git(['remote', 'add', 'origin', join(sandbox, 'revision-origin.git')], revisionCheckout)
+  const nativeSourceFile = join(revisionCheckout, 'src', 'native', 'dev-native.c')
+  writeFileSync(nativeSourceFile, `${readFileSync(nativeSourceFile, 'utf8')}\n`)
+  writeFileSync(
+    join(revisionCheckout, 'src', 'dist-bundle.ts'),
+    originalDistBundle.replace('dev-dist-esm-node26', 'dev-dist-esm-node26-v2')
+  )
+  git(['commit', '--quiet', '-am', 'dist v2 and updated native source'], revisionCheckout)
+  git(['push', '--quiet', 'origin', 'main'], revisionCheckout)
+  git(['reset', '--quiet', '--hard', distV1Commit], revisionCheckout)
+  const setupV1 = update('setup', ['--data-home', revisionData], {}, revisionCheckout)
+  const v1Native = readyPath(setupV1, 'native addon ready')
+  const v1Dist = readyPath(setupV1, 'bundled entrypoints ready')
+  const updateV2 = update('update', [], {}, revisionCheckout)
+  const v2Native = readyPath(updateV2, 'native addon ready')
+  const v2Dist = readyPath(updateV2, 'bundled entrypoints ready')
+  assert.notEqual(v2Native, v1Native, 'update builds the newly merged native addon source')
+  assert.notEqual(v2Dist, v1Dist, 'update builds the bundle using the newly merged dist-bundle.ts')
+  assert.ok(existsSync(v2Native))
+  assert.ok(existsSync(v2Dist))
+  assert.deepEqual(readdirSync(join(revisionCheckout, '.dev', 'dist')), [basename(dirname(v2Dist))])
+  const setupV2 = update('setup', ['--data-home', revisionData], {}, revisionCheckout)
+  assert.equal(readyPath(setupV2, 'native addon ready'), v2Native)
+  assert.equal(readyPath(setupV2, 'bundled entrypoints ready'), v2Dist)
+  const rolledBack = update('rollback', ['--ref', preDistCommit], {}, revisionCheckout)
+  assert.match(rolledBack, /rolled dev checkout back to/)
+  assert.doesNotMatch(rolledBack, /bundled entrypoints ready/)
   console.log(
-    'upgrade cleanup and maintenance: update alias, Pi preparation rename, pi update after dev update and its failure, candidate cleanup, main cleanup, squash, scope, lock, repeat, path reuse, in-place worktree reuse beside a running session and the worktree claim passed'
+    'upgrade cleanup and maintenance: update alias, Pi preparation rename, pi update after dev update and its failure, candidate cleanup, main cleanup, squash, scope, lock, repeat, path reuse, in-place worktree reuse beside a running session, dist cache cleanup, report rendering, post-checkout artifact builds and the worktree claim passed'
   )
 } finally {
   authority.close()

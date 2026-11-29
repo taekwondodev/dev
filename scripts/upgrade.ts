@@ -125,7 +125,7 @@ interface Verification {
   readonly installScripts: Option.Option<readonly string[]>
 }
 
-interface Upgrade {
+export interface Upgrade {
   readonly branch: { readonly name: string; readonly detached: boolean }
   readonly verified: { readonly commit: string; readonly upgraded: boolean }
   readonly pins: { readonly from: PiVersion; readonly to: PiVersion }
@@ -134,7 +134,7 @@ interface Upgrade {
   readonly verification: Verification
 }
 
-interface Detail {
+export interface Detail {
   readonly docs: boolean
   readonly tail: number
 }
@@ -447,6 +447,7 @@ const reclaimWorktree = Effect.gen(function* () {
     path =>
       !path.startsWith('node_modules/') &&
       !path.startsWith('.dev/native/') &&
+      !path.startsWith('.dev/dist/') &&
       basename(path) !== '.DS_Store'
   )
   const branch = yield* inWorktree(['branch', '--show-current'])
@@ -474,6 +475,7 @@ const reclaimWorktree = Effect.gen(function* () {
       )
   }
   yield* fs.remove(join(worktree, 'node_modules'), { recursive: true, force: true })
+  yield* fs.remove(join(worktree, '.dev', 'dist'), { recursive: true, force: true })
   return true
 })
 
@@ -660,7 +662,7 @@ const beforeMerging = (upgrade: Upgrade, tail: number): readonly string[] => {
   const scripts = Option.getOrElse(upgrade.verification.installScripts, () => [])
   if (failed.length === 0 && scripts.length === 0) return []
   return [
-    `### Before merging\n\n${howToFix(upgrade)}`,
+    failed.length === 0 ? '### Before merging' : `### Before merging\n\n${howToFix(upgrade)}`,
     ...failed.map(result =>
       [
         `#### \`${result.step}\` failed`,
@@ -756,7 +758,7 @@ const renderSummary = (upgrade: Upgrade): readonly string[] => {
 const verifiedLine = (upgrade: Upgrade, date: string): string =>
   `Verified ${upgrade.verified.upgraded ? 'the upgrade of main at ' : ''}${upgrade.verified.commit.slice(0, 12)} on ${date} with Node ${process.version}.`
 
-const renderReport = (upgrade: Upgrade, detail: Detail, date: string): string => {
+export const renderReport = (upgrade: Upgrade, detail: Detail, date: string): string => {
   const pi = Option.getOrUndefined(upgrade.verification.pi)
   return `${[
     ...renderSummary(upgrade),
@@ -768,6 +770,9 @@ const renderReport = (upgrade: Upgrade, detail: Detail, date: string): string =>
     verifiedLine(upgrade, date),
   ].join('\n\n')}\n`
 }
+
+const overflowNote =
+  'The full report exceeds the pull request body limit. It is saved in `.dev/upgrade/report.md` of the installation that ran `npm run pi:update`.'
 
 const fittedBody = (upgrade: Upgrade, date: string): string => {
   const details: readonly Detail[] = [
@@ -782,7 +787,9 @@ const fittedBody = (upgrade: Upgrade, date: string): string => {
   }
   return `${[
     ...renderSummary(upgrade),
-    `${howToFix(upgrade)}\n\nThe full report exceeds the pull request body limit. It is saved in \`.dev/upgrade/report.md\` of the installation that ran \`npm run pi:update\`.`,
+    failures(upgrade.verification).length === 0
+      ? overflowNote
+      : `${howToFix(upgrade)}\n\n${overflowNote}`,
     afterMerging(upgrade),
     verifiedLine(upgrade, date),
   ].join('\n\n')}\n`
