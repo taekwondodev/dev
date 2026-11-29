@@ -5,7 +5,6 @@ import {
   fchmodSync,
   fstatSync,
   fsyncSync,
-  lstatSync,
   openSync,
   unlinkSync,
 } from 'node:fs'
@@ -15,15 +14,9 @@ import * as Option from 'effect/Option'
 import * as Predicate from 'effect/Predicate'
 import * as Schema from 'effect/Schema'
 import { blocked, invalid, requireReview, unavailable, WorkspaceError } from './workspace-domain.ts'
-import {
-  effectiveUid,
-  fsyncParent,
-  lstatIfExists,
-  privateDirectory,
-  privateFile,
-} from './workspace-platform.ts'
+import { effectiveUid, fsyncParent, lstatIfExists, privateDirectory } from './workspace-platform.ts'
 import { errorText } from './error-text.ts'
-import { native } from './native.ts'
+import { native, type SqliteVerificationResult } from './native.ts'
 
 export const sqliteCode = (cause: unknown): number | undefined =>
   Predicate.hasProperty(cause, 'errcode') && Predicate.isNumber(cause.errcode)
@@ -58,6 +51,19 @@ const CATALOG_SQL = `
     payload TEXT NOT NULL
   ) STRICT;
   CREATE UNIQUE INDEX repositories_by_physical_identity ON repositories(volume_uuid, inode);
+  CREATE TABLE workspace_repos(
+    workspace_id TEXT PRIMARY KEY,
+    repository_id TEXT NOT NULL
+  ) STRICT;
+  CREATE TABLE binding_repos(
+    conversation_key TEXT PRIMARY KEY,
+    repository_id TEXT NOT NULL
+  ) STRICT;
+  CREATE TABLE task_repos(
+    task_id TEXT NOT NULL,
+    repository_id TEXT NOT NULL,
+    PRIMARY KEY(task_id, repository_id)
+  ) STRICT;
 `
 const SHARD_SQL = `
   CREATE TABLE shard_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
@@ -344,25 +350,38 @@ export const createPublishedDatabase = (
   }
 }
 
-export const databaseFile = (path: string): void => {
-  privateFile(path)
-  for (const suffix of ['-wal', '-shm', '-journal']) {
-    const sidecar = lstatIfExists(`${path}${suffix}`)
-    if (
-      sidecar !== undefined &&
-      (!sidecar.isFile() ||
-        sidecar.isSymbolicLink() ||
-        sidecar.uid !== effectiveUid() ||
-        (sidecar.mode & 0o077) !== 0)
-    )
-      unavailable(`Unsafe SQLite companion file: ${path}${suffix}`)
+const throwSqliteVerificationFailure = (
+  result: Extract<SqliteVerificationResult, { readonly ok: false }>
+): never => {
+  switch (result.kind) {
+    case 'dir-missing':
+      return unavailable(`Dev storage directory is missing: ${result.target}`)
+    case 'dir-unsafe':
+      return unavailable(`Unsafe dev storage directory: ${result.target}`)
+    case 'dir-not-private':
+      return unavailable(`Dev storage directory is not private to this account: ${result.target}`)
+    case 'missing':
+    case 'file-unsafe':
+      return unavailable(`Unsafe dev storage file: ${result.target}`)
+    case 'file-not-private':
+      return unavailable(`Dev storage file is not private to this account: ${result.target}`)
+    case 'sidecar-unsafe':
+      return unavailable(`Unsafe SQLite companion file: ${result.target}`)
   }
 }
-const validatedFiles = new Set<string>()
-const validatedIdentity = (path: string): string => {
-  const info = lstatSync(path, { bigint: true })
-  return `${path}\0${info.dev}:${info.ino}`
+
+const verifyDatabaseIdentity = (path: string, parentDir?: string): string => {
+  const result = native().verifySqliteFiles(path, effectiveUid(), parentDir)
+  if (!result.ok) return throwSqliteVerificationFailure(result)
+  return `${path}\0${result.identity}`
 }
+
+export const databaseFile = (path: string): void => {
+  verifyDatabaseIdentity(path)
+}
+const validatedFiles = new Set<string>()
+const readDataVersion = (db: DatabaseSync): number =>
+  numberField(first(db, 'PRAGMA data_version'), 'data_version')
 const requireWal = (db: DatabaseSync, path: string): void => {
   const journal = textField(first(db, 'PRAGMA journal_mode'), 'journal_mode')
   if (journal.toLowerCase() !== 'wal')
@@ -370,14 +389,14 @@ const requireWal = (db: DatabaseSync, path: string): void => {
 }
 const configureRecordDb = (db: DatabaseSync, path: string, kind: 'catalog' | 'shard'): string => {
   db.exec(
-    `PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA fullfsync = ON; PRAGMA wal_autocheckpoint = 1000;`
+    `PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA fullfsync = ON; PRAGMA wal_autocheckpoint = 1000; PRAGMA mmap_size = 67108864; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000; PRAGMA journal_size_limit = 67108864;`
   )
   requireWal(db, path)
   const synchronous = numberField(first(db, 'PRAGMA synchronous'), 'synchronous')
   const fullfsync = numberField(first(db, 'PRAGMA fullfsync'), 'fullfsync')
   if (synchronous !== 1 || fullfsync !== 1)
     unavailable(`Dev's checkout database has unsafe save settings: ${path}`)
-  const identity = validatedIdentity(path)
+  const identity = verifyDatabaseIdentity(path)
   if (!validatedFiles.has(identity)) {
     if (schemaCatalog(db) !== expectedCatalog(schemaFor(kind)))
       unavailable(
@@ -386,13 +405,13 @@ const configureRecordDb = (db: DatabaseSync, path: string, kind: 'catalog' | 'sh
     if (textField(first(db, 'PRAGMA integrity_check'), 'integrity_check') !== 'ok')
       requireReview(`Dev's checkout database is corrupt: ${path}`)
   }
-  databaseFile(path)
   validatedFiles.add(identity)
   return identity
 }
 export interface RecordConnection {
   readonly db: DatabaseSync
   readonly identity: string | undefined
+  dataVersion: number
 }
 export const cannotEnableWalText = (path: string): string =>
   `Cannot enable WAL for dev's new checkout database: ${path}`
@@ -408,8 +427,7 @@ export const openRecordConnection = (
       if (initialize === undefined) unavailable(`Dev checkout database is missing: ${path}`)
       createPublishedDatabase(path, kind, initialize)
     }
-    databaseFile(path)
-    const opening = validatedIdentity(path)
+    const opening = verifyDatabaseIdentity(path)
     const db = new DatabaseSync(path, {
       timeout: BUSY_TIMEOUT_MS,
       allowExtension: false,
@@ -422,7 +440,11 @@ export const openRecordConnection = (
         if (mode.toLowerCase() !== 'wal') unavailable(cannotEnableWalText(path))
       }
       const identity = configureRecordDb(db, path, kind)
-      return { db, identity: identity === opening ? identity : undefined }
+      return {
+        db,
+        identity: identity === opening ? identity : undefined,
+        dataVersion: readDataVersion(db),
+      }
     } catch (cause) {
       db.close()
       throw cause
@@ -433,12 +455,28 @@ export const openRecordConnection = (
     unavailable(`Cannot open the dev checkout database ${path}: ${errorText(cause)}`)
   }
 }
-export const recordConnectionCurrent = (connection: RecordConnection, path: string): boolean => {
-  if (connection.identity === undefined || lstatIfExists(path) === undefined) return false
-  if (validatedIdentity(path) !== connection.identity) return false
-  databaseFile(path)
+export interface RecordConnectionStatus {
+  readonly current: boolean
+  readonly changed: boolean
+}
+export const recordConnectionCurrent = (
+  connection: RecordConnection,
+  path: string,
+  parentDir?: string
+): RecordConnectionStatus => {
+  if (connection.identity === undefined) return { current: false, changed: true }
+  const verified = native().verifySqliteFiles(path, effectiveUid(), parentDir)
+  if (!verified.ok) {
+    if (verified.kind === 'missing') return { current: false, changed: true }
+    return throwSqliteVerificationFailure(verified)
+  }
+  if (`${path}\0${verified.identity}` !== connection.identity)
+    return { current: false, changed: true }
+  const version = readDataVersion(connection.db)
+  if (version === connection.dataVersion) return { current: true, changed: false }
   requireWal(connection.db, path)
-  return true
+  connection.dataVersion = version
+  return { current: true, changed: true }
 }
 export const transaction = <A>(db: DatabaseSync, operation: () => A): A => {
   db.exec('BEGIN IMMEDIATE')

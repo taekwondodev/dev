@@ -280,7 +280,11 @@ export const WorkspaceExecutionFactSchema = Schema.Union([
     kind: Schema.Literal('observed'),
     processes: Schema.Array(WorkspaceProcessSchema),
   }),
-  Schema.Struct({ kind: Schema.Literal('quiescent'), reason: Schema.NonEmptyString }),
+  Schema.Struct({
+    kind: Schema.Literal('quiescent'),
+    reason: Schema.NonEmptyString,
+    observedEmpty: Schema.optional(Schema.Literal(true)),
+  }),
   Schema.Struct({ kind: Schema.Literal('launch-failed'), reason: Schema.NonEmptyString }),
   Schema.Struct({ kind: Schema.Literal('unknown'), reason: Schema.NonEmptyString }),
   Schema.Struct({ kind: Schema.Literal('operation-started') }),

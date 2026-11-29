@@ -34,6 +34,7 @@ import {
   type RpcSuccess,
 } from './work-store-protocol.ts'
 import { withCompileCache } from './compile-cache.ts'
+import { withNativeAddon } from './native.ts'
 
 const LOG_FILES = { stdout: 'stdout.log', stderr: 'stderr.log', result: 'result.txt' } as const
 const LOG_FILE_NAMES = new Set<string>(Object.values(LOG_FILES))
@@ -398,7 +399,7 @@ const openStoreWorker = Effect.fnUntraced(function* (
       NodeWorker.layer(() => {
         thread = new Worker(new URL('./work-store-worker.ts', import.meta.url), {
           workerData: { root, databasePath, sessionId },
-          env: withCompileCache(process.env),
+          env: withNativeAddon(withCompileCache(process.env)),
         })
         return thread
       })

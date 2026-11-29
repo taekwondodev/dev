@@ -62,7 +62,8 @@
     {
       "files": ["src/**"],
       "rules": {
-        "dev/no-blind-fs-catch": "error"
+        "dev/no-blind-fs-catch": "error",
+        "dev/no-select-changes": "error"
       }
     },
     {

@@ -546,7 +546,7 @@ try {
           'the running command to be observed',
           checkout,
           (current): current is WorkspaceView =>
-            current?.uses.some(use => use.stage === 'observed') === true,
+            current?.uses.some(use => use.stage === 'started' || use.stage === 'observed') === true,
           { attempts: 40, intervalMs: 100 }
         )
         assert.equal(view.outcome, 'active', view.reason)

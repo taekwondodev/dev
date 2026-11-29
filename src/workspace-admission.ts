@@ -78,6 +78,7 @@ import {
   putUse,
   saveUse,
   getActiveUseRows,
+  hasForeignActiveWriter,
   openOperations,
   assertWithinLiveInDb,
   type WorkspaceRecord,
@@ -114,38 +115,33 @@ export const currentSource = (
   }
 }
 
-const validateWithinGrant = (
-  authority: WorkspaceAuthority,
-  attachment: AttachmentHandle,
-  grant: WorkspaceGrant,
-  observed: GitWorkspace | undefined
-): { readonly lease: GrantLease; readonly workspace: WorkspaceRecord; readonly use: UseRecord } => {
-  const owners = attachment.state.leaseAttachments.get(grant.useId)
-  if (owners === undefined || !owners.has(attachment.token))
-    requireReview('No permission for this operation in this conversation')
-  const lease = validateGrant(authority, attachment.state, grant, observed)
-  const result = inDb(authority, grant.repositoryId, db => {
-    const { workspace, use } = fencedUse(
-      db,
-      grant,
-      'Permission for this operation is no longer active'
-    )
-    if (use.effect !== undefined || use.execution !== undefined)
-      invalid('This operation needs checkout access')
-    if (use.access !== grant.access || use.stage === 'quiescent')
-      requireReview('Permission for this operation ended')
-    if (use.stage !== 'authorized') blocked(`Dev cannot confirm permission for this operation`)
-    return { workspace, use }
-  })
-  return { lease, ...result }
+const checkWithinGrantInDb = (
+  db: DatabaseSync,
+  lease: GrantLease,
+  grant: WorkspaceGrant
+): { readonly workspace: WorkspaceRecord; readonly use: UseRecord } => {
+  const scoped = isScoped(lease) ? lease : undefined
+  const fenced = fencedUse(db, grant, 'Dev lost the record of this checkout permission')
+  if (
+    !matchesGrant(fenced.use, grant) ||
+    fenced.use.effect !== scoped?.kind ||
+    fenced.use.withinUseId !== scoped?.withinUseId
+  )
+    requireReview('Permission no longer matches checkout use')
+  if (!holdsCurrentAcquisition(db, grant))
+    requireReview('This run no longer has permission to write')
+  if (fenced.use.effect !== undefined || fenced.use.execution !== undefined)
+    invalid('This operation needs checkout access')
+  if (fenced.use.access !== grant.access || fenced.use.stage === 'quiescent')
+    requireReview('Permission for this operation ended')
+  if (fenced.use.stage !== 'authorized') blocked(`Dev cannot confirm permission for this operation`)
+  return fenced
 }
 
 const foreignWriters =
   (state: ConversationState, workspaceId: WorkspaceId) =>
   (db: DatabaseSync): boolean =>
-    getActiveUseRows(db, workspaceId).some(
-      use => use.access === 'write' && !state.leases.has(use.id)
-    )
+    hasForeignActiveWriter(db, workspaceId, state.leases)
 
 interface Takeover {
   readonly from: ReservationRecord
@@ -501,6 +497,7 @@ const admitFrom = <Reply>(
       createdAt: now(),
       updatedAt: now(),
     } satisfies UseRecord
+    authority.ensureTaskIndexed(source.repo, taskId)
     inDb(authority, source.repo, db =>
       transaction(db, () => {
         const currentBinding = getBinding(db, state.key)
@@ -673,6 +670,7 @@ const reserveForeignWriter = (
       createdAt: now(),
       updatedAt: now(),
     } satisfies UseRecord
+    authority.ensureTaskIndexed(repo, taskId)
     inDb(authority, repo, db =>
       transaction(db, () => {
         reserveForTask(
@@ -752,21 +750,14 @@ const attributeReader = (
   return executionUse(authority, state, validateGrant(authority, state, base.grant), execution)
 }
 
-const authorizeScoped = (
+const buildScopedUse = (
   authority: WorkspaceAuthority,
-  attachment: AttachmentHandle,
+  state: ConversationState,
+  workspace: WorkspaceRecord,
+  withinUse: UseRecord,
   operation: ScopedOperation,
-  observed: GitWorkspace | undefined
-): Extract<WorkspaceAuthorization, { readonly kind: 'ready' }> => {
-  const { state } = attachment
-  const { within } = operation
-  const {
-    lease: withinLease,
-    workspace,
-    use: withinUse,
-  } = validateWithinGrant(authority, attachment, within, observed)
-  if (within.access !== 'write') blocked('Read-only access does not allow writes')
-  const cwd = realpathSync(resolve(operation.cwd ?? within.cwd))
+  cwd: string
+): { readonly kind: LeaseKind; readonly use: UseRecord } => {
   if (!isWithin(workspace.path, cwd)) invalid(`Working directory is outside the checkout: ${cwd}`)
   const kind: LeaseKind =
     operation.kind === 'native-file-write'
@@ -783,6 +774,7 @@ const authorizeScoped = (
   if (destination !== undefined && destination.kind !== 'workspace')
     invalid('Write permission covers only this checkout')
   const operationPath = destination?.path
+  const timestamp = now()
   const use = {
     id: newId(),
     workspaceId: workspace.id,
@@ -799,26 +791,70 @@ const authorizeScoped = (
     incarnation: state.incarnation,
     bindingRevision: withinUse.bindingRevision,
     revision: 0,
-    createdAt: now(),
-    updatedAt: now(),
+    createdAt: timestamp,
+    updatedAt: timestamp,
   } satisfies UseRecord
-  inDb(authority, withinLease.repositoryId, db =>
-    transaction(db, () => {
-      const currentWithin = getUse(db, withinUse.id)
-      if (
-        currentWithin === undefined ||
-        currentWithin.workspaceId !== workspace.id ||
-        currentWithin.bindingRevision !== withinUse.bindingRevision ||
-        currentWithin.acquisitionId !== withinUse.acquisitionId ||
-        currentWithin.reservationId !== withinUse.reservationId ||
-        currentWithin.taskId !== withinUse.taskId ||
-        currentWithin.access !== within.access ||
-        currentWithin.stage !== 'authorized'
-      )
-        requireReview('Checkout permission changed before the operation')
-      putUse(db, use)
-    })
-  )
+  return { kind, use }
+}
+
+const authorizeScoped = (
+  authority: WorkspaceAuthority,
+  attachment: AttachmentHandle,
+  operation: ScopedOperation,
+  observed: GitWorkspace | undefined
+): Extract<WorkspaceAuthorization, { readonly kind: 'ready' }> => {
+  const { state } = attachment
+  const { within } = operation
+  const owners = state.leaseAttachments.get(within.useId)
+  if (owners === undefined || !owners.has(attachment.token))
+    requireReview('No permission for this operation in this conversation')
+  if (within.namespaceId !== authority.initialize())
+    requireReview('Permission came from different dev storage')
+  const withinLease = state.leases.get(within.useId)
+  if (withinLease === undefined || withinLease.released || !sameGrant(withinLease.grant, within))
+    requireReview('No current permission in this conversation')
+  const cwd = realpathSync(resolve(operation.cwd ?? within.cwd))
+  let workspace: WorkspaceRecord
+  let kind: LeaseKind
+  let use: UseRecord
+  if (observed === undefined) {
+    const prechecked = inDb(authority, withinLease.repositoryId, db =>
+      checkWithinGrantInDb(db, withinLease, within)
+    )
+    validateWorkspace(authority, prechecked.workspace)
+    if (within.access !== 'write') blocked('Read-only access does not allow writes')
+    ;({ workspace } = prechecked)
+    ;({ kind, use } = buildScopedUse(authority, state, workspace, prechecked.use, operation, cwd))
+    inDb(authority, withinLease.repositoryId, db =>
+      transaction(db, () => {
+        const currentWithin = getUse(db, prechecked.use.id)
+        if (
+          currentWithin === undefined ||
+          currentWithin.workspaceId !== workspace.id ||
+          currentWithin.bindingRevision !== prechecked.use.bindingRevision ||
+          currentWithin.acquisitionId !== prechecked.use.acquisitionId ||
+          currentWithin.reservationId !== prechecked.use.reservationId ||
+          currentWithin.taskId !== prechecked.use.taskId ||
+          currentWithin.access !== within.access ||
+          currentWithin.stage !== 'authorized'
+        )
+          requireReview('Checkout permission changed before the operation')
+        putUse(db, use)
+      })
+    )
+  } else {
+    const committed = inDb(authority, withinLease.repositoryId, db =>
+      transaction(db, () => {
+        const fenced = checkWithinGrantInDb(db, withinLease, within)
+        validateWorkspace(authority, fenced.workspace, observed)
+        if (within.access !== 'write') blocked('Read-only access does not allow writes')
+        const built = buildScopedUse(authority, state, fenced.workspace, fenced.use, operation, cwd)
+        putUse(db, built.use)
+        return { workspace: fenced.workspace, ...built }
+      })
+    )
+    ;({ workspace, kind, use } = committed)
+  }
   const grant = toGrant(authority, withinLease.repositoryId, workspace, use, cwd, 'write')
   state.leases.set(use.id, {
     ...kind,
@@ -894,13 +930,7 @@ const writerWarning = (
   repo: WorkspaceId,
   workspaceIdValue: WorkspaceId
 ): string | undefined => {
-  if (
-    inDb(authority, repo, db =>
-      getActiveUseRows(db, workspaceIdValue).some(
-        use => use.access === 'write' && !state.leases.has(use.id)
-      )
-    )
-  )
+  if (inDb(authority, repo, db => hasForeignActiveWriter(db, workspaceIdValue, state.leases)))
     return 'Another session can write here. Files may change while you read.'
   return undefined
 }
@@ -1243,6 +1273,21 @@ const recordExecutionFact = (
           return true
         }
         case 'quiescent': {
+          if (fact.observedEmpty === true) {
+            if (!['spawned', 'started', 'observed'].includes(current.stage))
+              requireReview(
+                `Cannot record a process observation after ${checkoutUseStage(current.stage)}`
+              )
+            saveUse(db, {
+              ...current,
+              stage: 'quiescent',
+              processes: [],
+              reason: fact.reason,
+              revision: current.revision + 1,
+              updatedAt,
+            })
+            return true
+          }
           if (current.stage !== 'observed' || current.processes.length > 0)
             requireReview(`Dev must confirm the process and its descendants stopped`)
           saveUse(db, {

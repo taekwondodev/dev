@@ -29,6 +29,7 @@ import {
   type WorkspaceWorkerMessage,
 } from './workspace-protocol.ts'
 import { withCompileCache } from './compile-cache.ts'
+import { withNativeAddon } from './native.ts'
 import { errorText } from './error-text.ts'
 import { defaultAuthorityRoot } from './workspace-authority-root.ts'
 
@@ -37,7 +38,6 @@ const STARTUP_TIMEOUT = Duration.seconds(12)
 const CLOSE_TIMEOUT = Duration.seconds(1)
 const MAX_PENDING_REQUESTS = 64
 const MAX_ATTACHMENTS = 256
-const MAX_MESSAGE_BYTES = 4 * 1024 * 1024
 
 type WorkerPhase = 'starting' | 'ready' | 'closing' | 'closed' | 'failed'
 
@@ -62,13 +62,6 @@ const unavailableError = (message: string): WorkspaceError =>
 const invalidError = (message: string): WorkspaceError =>
   new WorkspaceError({ outcome: 'invalid', message })
 const closedAttachment = attachmentClosed()
-const byteLength = (value: unknown): number => {
-  try {
-    return Buffer.byteLength(JSON.stringify(value), 'utf8')
-  } catch {
-    return Number.POSITIVE_INFINITY
-  }
-}
 
 export interface WorkspaceWorkerPort {
   postMessage(value: unknown, transferList: readonly Transferable[]): void
@@ -103,7 +96,7 @@ export const makeWorkspaceLifecycle = Effect.fnUntraced(function* (options?: {
     Effect.sync(() =>
       startWorker(new URL('./workspace-worker.ts', import.meta.url), {
         workerData: options?.root === undefined ? {} : { root: options.root },
-        env: withCompileCache(process.env),
+        env: withNativeAddon(withCompileCache(process.env)),
         execArgv: process.execArgv.filter(argument => !argument.startsWith('--input-type')),
       })
     ),
@@ -143,10 +136,6 @@ export const makeWorkspaceLifecycle = Effect.fnUntraced(function* (options?: {
       ok: outcome !== undefined,
       ...(outcome === undefined ? {} : { outcome }),
     }
-    if (byteLength(message) > MAX_MESSAGE_BYTES) {
-      fail(unavailableError('Checkout callback response exceeded its size limit'))
-      return
-    }
     post(message, 'Dev lost the result of the checkout switch')
   }
 
@@ -170,10 +159,6 @@ export const makeWorkspaceLifecycle = Effect.fnUntraced(function* (options?: {
   }
 
   const onMessage = (raw: unknown): void => {
-    if (byteLength(raw) > MAX_MESSAGE_BYTES) {
-      fail(unavailableError('Dev checkout response exceeded the size limit'))
-      return
-    }
     let message: WorkspaceWorkerMessage
     try {
       message = decodeWorkspaceWorkerMessage(raw)
@@ -289,10 +274,6 @@ export const makeWorkspaceLifecycle = Effect.fnUntraced(function* (options?: {
     }
     const sentAt = yield* Clock.currentTimeMillis
     const envelope = { id, sentAt, request }
-    if (byteLength(envelope) > MAX_MESSAGE_BYTES) {
-      if (callbackId !== undefined) callbacks.delete(callbackId)
-      return yield* invalidError('Checkout request exceeded its size limit')
-    }
     const result = yield* Deferred.make<unknown, WorkspaceError>()
 
     pending.set(id, { op: request.op, result })

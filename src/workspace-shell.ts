@@ -13,8 +13,10 @@ import * as Schema from 'effect/Schema'
 import type * as Scope from 'effect/Scope'
 import { errorText } from './error-text.ts'
 import {
+  familySignature,
   processGate,
   processGateScript,
+  processInfo,
   observeFamily,
   processTable,
   transientRetry,
@@ -39,8 +41,19 @@ export interface WorkspaceAdmission {
 
 export type ShellExecutionOf = (attachment: WorkspaceAttachment) => WorkspaceExecution
 
+export const leadShellExecution = (attachment: WorkspaceAttachment): WorkspaceExecution => ({
+  sessionId: attachment.binding.conversation.sessionId,
+  taskKey: 'lead-shell',
+  attemptId: randomUUID(),
+  generation: 'lead',
+})
+
 export interface WorkspaceShell {
   readonly operations: BashOperations
+  readonly withAdmission: (
+    admission: WorkspaceAdmission,
+    onUnused: Effect.Effect<void>
+  ) => BashOperations
   live(): number
   readonly stop: Effect.Effect<void>
 }
@@ -149,19 +162,21 @@ export const makeWorkspaceShell = Effect.fnUntraced(function* (
         pid: shell.root.pid,
         root: shell.root,
         known: shell.known,
-        reported: undefined,
+        reported: familySignature([shell.root]),
       }
       for (;;) {
         const rootExited = child.exitCode !== null || child.signalCode !== null
         family = yield* observeFamily(family, {
           rootExited,
-          report: processes => report({ kind: 'observed', processes }),
+          report: processes =>
+            processes.length === 0 ? Effect.void : report({ kind: 'observed', processes }),
         })
         shell.known = family.known
         if (family.known.length === 0) {
           yield* report({
             kind: 'quiescent',
             reason: 'The shell process group and every tracked descendant were observed gone',
+            observedEmpty: true,
           }).pipe(Effect.retry(transientRetry))
           return
         }
@@ -213,15 +228,11 @@ export const makeWorkspaceShell = Effect.fnUntraced(function* (
     command: string,
     cwd: string,
     env: NodeJS.ProcessEnv | undefined,
-    signal: AbortSignal | undefined
+    signal: AbortSignal | undefined,
+    providedAdmission: WorkspaceAdmission | undefined
   ): Effect.fn.Return<Launched, ShellCommandError | WorkspaceError> {
-    const attemptId = randomUUID()
-    const { attachment, execution, scoped } = yield* admit(cwd, admitting => ({
-      sessionId: admitting.binding.conversation.sessionId,
-      taskKey: 'lead-shell',
-      attemptId,
-      generation: 'lead',
-    }))
+    const { attachment, execution, scoped } =
+      providedAdmission ?? (yield* admit(cwd, leadShellExecution))
     const grant = scopedGrantOf(scoped)
     if (grant === undefined)
       return yield* failure('The checkout changed before start. The command did not run.')
@@ -274,8 +285,7 @@ export const makeWorkspaceShell = Effect.fnUntraced(function* (
         try: () => processGate(child),
         catch: cause => failure(errorText(cause)),
       })
-      const table = yield* processTable.pipe(Effect.mapError(cause => failure(cause.message)))
-      const root = table.find(item => item.pid === pid)
+      const root = yield* processInfo(pid).pipe(Effect.mapError(cause => failure(cause.message)))
       if (root === undefined) return yield* failure('dev could not identify the new shell')
       return { gate, root }
     }).pipe(
@@ -329,58 +339,76 @@ export const makeWorkspaceShell = Effect.fnUntraced(function* (
   const execute = Effect.fnUntraced(function* (
     command: string,
     cwd: string,
-    options: Parameters<BashOperations['exec']>[2]
+    options: Parameters<BashOperations['exec']>[2],
+    provided?: { readonly admission: WorkspaceAdmission; readonly onUnused: Effect.Effect<void> }
   ): Effect.fn.Return<{ exitCode: number }, ShellCommandError | WorkspaceError> {
-    const { onData, signal, timeout, env } = options
-    if (signal?.aborted) return yield* failure('aborted')
-    const timeoutMs = timeout === undefined ? undefined : timeout * 1000
-    if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs <= 0))
-      return yield* failure('Invalid timeout: must be a finite number of seconds')
-    if (stopping) return yield* failure('The shell is stopping. The command did not run.')
-    const launching = Deferred.makeUnsafe<void>()
-    launches.add(launching)
-    const launched = yield* launch(command, cwd, env, signal).pipe(
-      Effect.ensuring(
-        Effect.sync(() => {
-          launches.delete(launching)
-          Deferred.doneUnsafe(launching, Exit.void)
-        })
+    let unused = provided?.onUnused
+    return yield* Effect.gen(function* () {
+      const { onData, signal, timeout, env } = options
+      if (signal?.aborted) return yield* failure('aborted')
+      const timeoutMs = timeout === undefined ? undefined : timeout * 1000
+      if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs <= 0))
+        return yield* failure('Invalid timeout: must be a finite number of seconds')
+      if (stopping) return yield* failure('The shell is stopping. The command did not run.')
+      const launching = Deferred.makeUnsafe<void>()
+      launches.add(launching)
+      const admission = provided?.admission
+      unused = undefined
+      const launched = yield* launch(command, cwd, env, signal, admission).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            launches.delete(launching)
+            Deferred.doneUnsafe(launching, Exit.void)
+          })
+        )
       )
-    )
-    const { child, exited, shell, detach, aborted } = launched
-    child.stdout?.on('data', onData)
-    child.stderr?.on('data', onData)
-    let timedOut = false
-    const timer =
-      timeoutMs === undefined
-        ? undefined
-        : setTimeout(() => {
-            timedOut = true
-            runInBackground(terminate(shell))
-          }, timeoutMs)
-    return yield* Deferred.await(exited).pipe(
-      Effect.flatMap(outcome => {
-        if (aborted()) return Effect.fail(failure('aborted'))
-        if (timedOut) return Effect.fail(failure(`timeout:${timeout}`))
-        return Effect.succeed({
-          exitCode:
-            outcome.code ??
-            (outcome.signal === null ? 1 : 128 + (osConstants.signals[outcome.signal] ?? 0)),
-        })
-      }),
-      Effect.ensuring(
-        Effect.sync(() => {
-          if (timer !== undefined) clearTimeout(timer)
-          detach()
-        })
+      const { child, exited, shell, detach, aborted } = launched
+      child.stdout?.on('data', onData)
+      child.stderr?.on('data', onData)
+      let timedOut = false
+      const timer =
+        timeoutMs === undefined
+          ? undefined
+          : setTimeout(() => {
+              timedOut = true
+              runInBackground(terminate(shell))
+            }, timeoutMs)
+      return yield* Deferred.await(exited).pipe(
+        Effect.flatMap(outcome => {
+          if (aborted()) return Effect.fail(failure('aborted'))
+          if (timedOut) return Effect.fail(failure(`timeout:${timeout}`))
+          return Effect.succeed({
+            exitCode:
+              outcome.code ??
+              (outcome.signal === null ? 1 : 128 + (osConstants.signals[outcome.signal] ?? 0)),
+          })
+        }),
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (timer !== undefined) clearTimeout(timer)
+            detach()
+          })
+        )
       )
-    )
+    }).pipe(Effect.ensuring(Effect.suspend(() => unused ?? Effect.void)))
   })
 
   const runPromise = Effect.runPromiseWith(yield* Effect.context<never>())
   return {
     operations: {
       exec: (command, cwd, options) => runPromise(execute(command, cwd, options)),
+    },
+    withAdmission: (admission, onUnused) => {
+      let remaining:
+        | { readonly admission: WorkspaceAdmission; readonly onUnused: Effect.Effect<void> }
+        | undefined = { admission, onUnused }
+      return {
+        exec: (command, cwd, options) => {
+          const current = remaining
+          remaining = undefined
+          return runPromise(execute(command, cwd, options, current))
+        },
+      }
     },
     live: () => live.size,
     stop: Effect.gen(function* () {

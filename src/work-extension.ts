@@ -850,9 +850,11 @@ export const createWorkExtension = ({
     for (const [id, notice] of quietLedger.held()) if (notice.reach === 'model') deliverQuiet(id)
   }
 
-  const takeHeldQuiet = (): Promise<Pi.BeforeAgentStartEventResult['message']> => {
+  const takeHeldQuiet = (): Promise<Pi.BeforeAgentStartEventResult['message']> | undefined => {
+    if (quietLedger.held().length === 0) return undefined
     const taken = quietLedger.takeForRun()
     onReactivationChange()
+    if (taken.length === 0) return undefined
     return collectQuiet(taken)
   }
 
@@ -1021,30 +1023,43 @@ export const createWorkExtension = ({
       view.batchStart = Date.now()
       scheduleView(true)
     })
-    pi.on('turn_end', async event => {
+    pi.on('turn_end', event => {
       if (event.outcome !== 'completed' || sessionOwner?._tag !== 'active') return undefined
-      const message = await collectQuiet(quietLedger.takeForBoundary())
-      return message === undefined
-        ? undefined
-        : {
-            entries: [...event.entries, { type: 'custom_message' as const, ...message }],
-            continue: true,
-          }
+      const taken = quietLedger.takeForBoundary()
+      if (taken.length === 0) return undefined
+      return collectQuiet(taken).then(message =>
+        message === undefined
+          ? undefined
+          : {
+              entries: [...event.entries, { type: 'custom_message' as const, ...message }],
+              continue: true,
+            }
+      )
     })
-    pi.on('before_agent_start', async () => {
-      const message = await takeHeldQuiet()
-      return message === undefined ? undefined : { message }
+    pi.on('before_agent_start', () => {
+      const pendingQuiet = takeHeldQuiet()
+      if (pendingQuiet === undefined) return undefined
+      return pendingQuiet.then(message => (message === undefined ? undefined : { message }))
     })
-    pi.on('agent_start', async () => {
+    pi.on('agent_start', () => {
       runExhaustions = undefined
       const owner = sessionOwner
-      if (owner?._tag !== 'active') return
-      const counted = await Effect.runPromise(
-        ownedBy(owner, work => work.exhaustions).pipe(Effect.option)
+      if (owner?._tag !== 'active') return undefined
+      const synced = owner.runtime.runSyncExit(withOwner(work => work.exhaustions))
+      if (Exit.isSuccess(synced)) {
+        runExhaustions = synced.value
+        return undefined
+      }
+      return Effect.runPromise(
+        ownedBy(owner, work => work.exhaustions).pipe(
+          Effect.option,
+          Effect.map(counted => {
+            if (counted._tag === 'Some') runExhaustions = counted.value
+          })
+        )
       )
-      if (counted._tag === 'Some') runExhaustions = counted.value
     })
-    pi.on('agent_before_settle', async (event, ctx) => {
+    pi.on('agent_before_settle', (event, ctx) => {
       idleDeliveryReady = false
 
       if (event.outcome === 'error') reactivation = 'suspended'
@@ -1052,12 +1067,25 @@ export const createWorkExtension = ({
         reactivation = event.outcome === 'completed' ? 'ready' : 'awaiting-success'
       scheduleView(false)
       if (sessionOwner?._tag !== 'active') return undefined
+      if (
+        sessionOwner.sessionId === ctx.sessionManager.getSessionId() &&
+        pending.size === 0 &&
+        quietLedger.held().length === 0 &&
+        (event.outcome !== 'completed' || runExhaustions === undefined || runExhaustions === 0)
+      ) {
+        context = ctx
+        return undefined
+      }
       return Effect.runPromise(settleBoundary(event, ctx))
     })
-    pi.on('agent_settled', async (_event, ctx) => {
+    pi.on('agent_settled', (_event, ctx) => {
       idleDeliveryReady = false
-      if (sessionOwner?._tag !== 'active') return
-      await Effect.runPromise(reconcileSettled(ctx))
+      if (sessionOwner?._tag !== 'active') return undefined
+      if (sessionOwner.sessionId === ctx.sessionManager.getSessionId() && pending.size === 0) {
+        context = ctx
+        return undefined
+      }
+      return Effect.runPromise(reconcileSettled(ctx))
     })
     pi.on('input', event => {
       if (event.source !== 'extension') {
@@ -1066,7 +1094,7 @@ export const createWorkExtension = ({
         scheduleView(false)
         onReactivationChange()
       }
-      scheduleDelivery()
+      if (pending.size > 0) scheduleDelivery()
     })
     pi.on('agent_end', async event => {
       const last = event.messages.findLast(message => message.role === 'assistant')

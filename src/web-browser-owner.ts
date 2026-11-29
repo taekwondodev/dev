@@ -30,6 +30,7 @@ import * as Scope from 'effect/Scope'
 import * as Semaphore from 'effect/Semaphore'
 import type * as ChildProcessSpawner from 'effect/process/ChildProcessSpawner'
 import { withCompileCache } from './compile-cache.ts'
+import { withNativeAddon } from './native.ts'
 import { errorText } from './error-text.ts'
 import {
   acquireExclusiveLock,
@@ -1415,7 +1416,7 @@ export const makeOwnerBootstrap = (options: {
         detached: true,
         execArgv: [],
         stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
-        env: withCompileCache({ ...process.env, DEV_DATA_HOME: options.dataHome }),
+        env: withNativeAddon(withCompileCache({ ...process.env, DEV_DATA_HOME: options.dataHome })),
       })
     } catch (cause) {
       resume(Effect.fail(ownerFailure('bootstrap', errorText(cause))))

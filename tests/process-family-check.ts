@@ -4,7 +4,12 @@ import { once } from 'node:events'
 import * as Effect from 'effect/Effect'
 import * as Result from 'effect/Result'
 import { native } from '../src/native.ts'
-import { observeFamily, processTable, type ObservedProcess } from '../src/process-family.ts'
+import {
+  observeFamily,
+  processInfo,
+  processTable,
+  type ObservedProcess,
+} from '../src/process-family.ts'
 import { makeClaims } from './workspace/workspace-check-support.ts'
 import { waitUntil } from './wait.ts'
 
@@ -31,6 +36,8 @@ try {
     assert.equal(first.parent, process.ppid)
     assert.match(first.birth, /^[1-9][0-9]*\.[0-9]{6}$/)
     assert.equal(find(await read(), process.pid)?.birth, first.birth)
+    const direct = await Effect.runPromise(processInfo(process.pid))
+    assert.deepEqual(direct, first)
   })
 
   await claim('a detached child appears as its own group led by itself, owned by us', async () => {
@@ -61,9 +68,12 @@ try {
     )
     const table = await read()
     assert.equal(find(table, zombie), undefined)
+    assert.equal(await Effect.runPromise(processInfo(zombie)), undefined)
     assert.equal(find(table, parent.pid)?.pid, parent.pid)
+    assert.equal((await Effect.runPromise(processInfo(parent.pid!)))?.pid, parent.pid)
     parent.kill('SIGKILL')
     await once(parent, 'exit')
+    assert.equal(await Effect.runPromise(processInfo(parent.pid!)), undefined)
   })
 
   await claim('a shell family is observed alive and then observed gone', async () => {
@@ -98,6 +108,129 @@ try {
       { attempts: 100, intervalMs: 20 }
     )
   })
+
+  await claim(
+    'observeFamily tracks a surviving descendant after root exit, detects reused or malformed root births, excludes mismatched known PIDs and propagates ownedProcessFamily failures',
+    async () => {
+      const parent = spawn('/bin/sh', ['-c', 'sleep 30 & echo $!; read dummy'], {
+        detached: true,
+        stdio: ['pipe', 'pipe', 'ignore'],
+      })
+      children.push(parent)
+      const stdoutChunk = once(parent.stdout, 'data')
+      const parentExit = once(parent, 'exit')
+      await once(parent, 'spawn')
+      let descendantPid: number | undefined
+      try {
+        const [chunk] = (await stdoutChunk) as unknown[]
+        descendantPid = Number(String(chunk).trim())
+        const root = await Effect.runPromise(processInfo(parent.pid!))
+        assert.ok(root !== undefined)
+        parent.stdin.end()
+        await parentExit
+        const survived = await Effect.runPromise(
+          observeFamily(
+            { pid: root.pid, root, known: [root], reported: undefined },
+            { rootExited: true, report }
+          )
+        )
+        assert.ok(survived.known.some(item => item.pid === descendantPid))
+        process.kill(descendantPid, 'SIGKILL')
+        await waitUntil(
+          'the surviving descendant to exit',
+          async () => {
+            const next = await Effect.runPromise(
+              observeFamily(survived, { rootExited: true, report })
+            )
+            return next.known
+          },
+          known => known.length === 0,
+          { attempts: 100, intervalMs: 20 }
+        )
+      } finally {
+        parent.stdin.end()
+        if (descendantPid !== undefined && Number.isInteger(descendantPid))
+          try {
+            process.kill(descendantPid, 'SIGKILL')
+          } catch {}
+      }
+
+      const self = await Effect.runPromise(processInfo(process.pid))
+      if (self === undefined) throw new Error('missing self process')
+      const assertBadBirthRejected = async (badBirth: string) => {
+        const reused = await Effect.runPromise(
+          Effect.result(
+            observeFamily(
+              {
+                pid: process.pid,
+                root: { ...self, birth: badBirth },
+                known: [],
+                reported: undefined,
+              },
+              { rootExited: false, report }
+            )
+          )
+        )
+        assert.ok(Result.isFailure(reused), `expected PID reuse failure for ${badBirth}`)
+        assert.equal(reused.failure._tag, 'ProcessObservationLost')
+      }
+      for (const badBirth of ['1.000000', 'corrupted', '1700000000.123', '1700000000.'])
+        await assertBadBirthRejected(badBirth)
+
+      const pidUndefinedReused = await Effect.runPromise(
+        Effect.result(
+          observeFamily(
+            {
+              pid: undefined,
+              root: { ...self, birth: '1.000000' },
+              known: [],
+              reported: undefined,
+            },
+            { rootExited: false, report }
+          )
+        )
+      )
+      assert.ok(Result.isFailure(pidUndefinedReused))
+      assert.equal(pidUndefinedReused.failure._tag, 'ProcessObservationLost')
+
+      const blockedKnown = await Effect.runPromise(
+        observeFamily(
+          {
+            pid: 999_999,
+            root: undefined,
+            known: [{ ...self, birth: '1.000000' }],
+            reported: undefined,
+          },
+          { rootExited: true, report }
+        )
+      )
+      assert.deepEqual(blockedKnown.known, [])
+
+      const addon = native()
+      const original = Object.getOwnPropertyDescriptor(addon, 'ownedProcessFamily')!
+      Object.defineProperty(addon, 'ownedProcessFamily', {
+        ...original,
+        value: () => {
+          throw new Error('fixture ownedProcessFamily failure')
+        },
+      })
+      try {
+        const failed = await Effect.runPromise(
+          Effect.result(
+            observeFamily(
+              { pid: process.pid, root: self, known: [self], reported: undefined },
+              { rootExited: false, report }
+            )
+          )
+        )
+        assert.ok(Result.isFailure(failed))
+        assert.equal(failed.failure._tag, 'ProcessObservationLost')
+        assert.match(failed.failure.message, /fixture ownedProcessFamily failure/)
+      } finally {
+        Object.defineProperty(addon, 'ownedProcessFamily', original)
+      }
+    }
+  )
 
   await claim(
     'a failed native read is reported and the next read observes processes again',

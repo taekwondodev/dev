@@ -22,6 +22,7 @@ const FUNCTION_OR_CLASS = new Set([
   'ClassExpression',
 ])
 const DIRECTIVE = /^\s*(?:oxlint|eslint)-(?:disable|enable)/
+const SELECT_CHANGES = /\bSELECT\s+changes\s*\(\)/i
 const QUERY_LANGUAGE =
   /^\s*(?:SELECT\b[\s\S]*\bFROM\b|INSERT\s+(?:OR\s+\w+\s+)?INTO\b|UPDATE\s+\w+\s+SET\b|DELETE\s+FROM\b|CREATE\s+(?:TABLE|INDEX|UNIQUE\s+INDEX)\b|PRAGMA\s+\w+|(?:BEGIN(?:\s+(?:EXCLUSIVE|IMMEDIATE))?|COMMIT|ROLLBACK)\s*$|query\()/
 const PROSE = /\S\s+\S/
@@ -487,6 +488,28 @@ const plugin = {
               context.report({ node: handler, messageId: 'blindFsRethrow' })
             if (hasFsReadCall && returnsBoolean)
               context.report({ node: handler, messageId: 'blindFsReadBoolean' })
+          },
+        }
+      },
+    } satisfies Rule,
+    'no-select-changes': {
+      meta: {
+        type: 'problem',
+        schema: [],
+        messages: {
+          useRunChanges:
+            'Use StatementSync.run().changes instead of an extra SELECT changes() SQLite query. This rule has no allowlist.',
+        },
+      },
+      createOnce(context) {
+        return {
+          Literal(node) {
+            if (typeof node.value === 'string' && SELECT_CHANGES.test(node.value))
+              context.report({ node, messageId: 'useRunChanges' })
+          },
+          TemplateLiteral(node) {
+            if (SELECT_CHANGES.test(written(node)))
+              context.report({ node, messageId: 'useRunChanges' })
           },
         }
       },

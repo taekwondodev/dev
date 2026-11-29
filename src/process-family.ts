@@ -6,8 +6,8 @@ import * as Schedule from 'effect/Schedule'
 import * as Schema from 'effect/Schema'
 import { errorText } from './error-text.ts'
 import { native } from './native.ts'
-import { ownedProcesses, type ProcessObservation } from './work-lifecycle.ts'
-import { WorkspaceProcessSchema, type WorkspaceProcess } from './workspace-domain.ts'
+import type { ProcessObservation } from './work-lifecycle.ts'
+import type { WorkspaceProcess } from './workspace-domain.ts'
 
 export const processGateScript = 'IFS= read -r _ <&3 || exit 125; exec 3<&-; exec /bin/bash -c "$1"'
 
@@ -20,6 +20,9 @@ export const processGate = (child: ChildProcess): Writable => {
 }
 
 export type ObservedProcess = ProcessObservation & { readonly birth: string }
+
+export const familySignature = (processes: readonly ProcessObservation[]): string =>
+  processes.map(item => `${item.pid}:${item.parent}:${item.group}:${item.birth ?? ''}`).join('|')
 
 export const rootIdentityReused = (
   table: readonly ProcessObservation[],
@@ -39,32 +42,78 @@ export class ProcessObservationLost extends Schema.TaggedError<
 export const transientRetry = { times: 4, schedule: Schedule.spaced(Duration.millis(250)) }
 
 const PROCESS_COLUMNS = 5
+const KNOWN_COLUMNS = 5
+const BIRTH_PATTERN = /^(0|[1-9][0-9]*)\.([0-9]{6})$/
+
+const formatBirth = (seconds: number, microseconds: number): string =>
+  `${seconds}.${String(microseconds).padStart(6, '0')}`
+
+const decodeRow = (rows: Float64Array, offset: number): ObservedProcess => ({
+  pid: rows[offset] ?? 0,
+  parent: rows[offset + 1] ?? 0,
+  group: rows[offset + 2] ?? 0,
+  birth: formatBirth(rows[offset + 3] ?? 0, rows[offset + 4] ?? 0),
+})
+
+const decodeRows = (rows: Float64Array): ObservedProcess[] => {
+  const table: ObservedProcess[] = []
+  for (let index = 0; index + PROCESS_COLUMNS <= rows.length; index += PROCESS_COLUMNS)
+    table.push(decodeRow(rows, index))
+  return table
+}
+
+const parseBirth = (birth: string | undefined): readonly [number, number, number] => {
+  if (birth === undefined) return [0, 0, 0]
+  const match = BIRTH_PATTERN.exec(birth)
+  if (match === null) return [Number.NaN, Number.NaN, 1]
+  const sec = Number(match[1])
+  const usec = Number(match[2])
+  return Number.isSafeInteger(sec) && Number.isSafeInteger(usec)
+    ? [sec, usec, 1]
+    : [Number.NaN, Number.NaN, 1]
+}
+
+const writePackedRow = (target: Float64Array, offset: number, item: ProcessObservation): void => {
+  const [sec, usec, hasBirth] = parseBirth(item.birth)
+  target[offset] = item.pid
+  target[offset + 1] = item.group
+  target[offset + 2] = sec
+  target[offset + 3] = usec
+  target[offset + 4] = hasBirth
+}
+
+const packKnown = (known: readonly ProcessObservation[]): Float64Array => {
+  const packed = new Float64Array(known.length * KNOWN_COLUMNS)
+  for (let index = 0; index < known.length; index += 1) {
+    const item = known[index]
+    if (item !== undefined) writePackedRow(packed, index * KNOWN_COLUMNS, item)
+  }
+  return packed
+}
+
+const packProcess = (item: ProcessObservation): Float64Array => packKnown([item])
+
+export const processInfo = (
+  pid: number
+): Effect.Effect<ObservedProcess | undefined, ProcessObservationLost> =>
+  Effect.try({
+    try: () => {
+      const row = native().processInfo(pid)
+      return row === null || row.length < PROCESS_COLUMNS ? undefined : decodeRow(row, 0)
+    },
+    catch: cause =>
+      new ProcessObservationLost({
+        message: `The process table could not be read: ${errorText(cause)}`,
+      }),
+  })
 
 export const processTable: Effect.Effect<ObservedProcess[], ProcessObservationLost> = Effect.try({
-  try: () => {
-    const rows = native().processTable()
-    const table: ObservedProcess[] = []
-    for (let index = 0; index + PROCESS_COLUMNS <= rows.length; index += PROCESS_COLUMNS) {
-      const [pid = 0, parent = 0, group = 0, seconds = 0, microseconds = 0] = rows.subarray(
-        index,
-        index + PROCESS_COLUMNS
-      )
-      table.push({
-        pid,
-        parent,
-        group,
-        birth: `${seconds}.${String(microseconds).padStart(6, '0')}`,
-      })
-    }
-    return table
-  },
+  try: () => decodeRows(native().processTable()),
   catch: cause =>
     new ProcessObservationLost({
       message: `The process table could not be read: ${errorText(cause)}`,
     }),
 })
-
-const decodeFamily = Schema.decodeUnknownEffect(Schema.Array(WorkspaceProcessSchema))
 
 export interface TrackedFamily {
   readonly pid: number | undefined
@@ -80,19 +129,42 @@ export const observeFamily = Effect.fnUntraced(function* <E>(
     readonly report: (processes: readonly WorkspaceProcess[]) => Effect.Effect<void, E>
   }
 ): Effect.fn.Return<TrackedFamily, ProcessObservationLost | E> {
-  const table = yield* processTable
-  if (rootIdentityReused(table, family.root, options.rootExited))
+  if (family.pid === undefined) {
+    if (family.root !== undefined) {
+      const current = yield* processInfo(family.root.pid)
+      if (
+        current !== undefined &&
+        (family.root.birth === undefined ? options.rootExited : current.birth !== family.root.birth)
+      )
+        return yield* new ProcessObservationLost({
+          message: 'The process ID was reused; dev cannot confirm the processes stopped',
+        })
+    }
+    const signature = familySignature([])
+    if (signature !== family.reported) yield* options.report([]).pipe(Effect.retry(transientRetry))
+    return { ...family, known: [], reported: signature }
+  }
+  const { pid } = family
+  const rows = yield* Effect.try({
+    try: () =>
+      native().ownedProcessFamily(
+        pid,
+        family.root === undefined ? null : packProcess(family.root),
+        options.rootExited,
+        packKnown(family.known)
+      ),
+    catch: cause =>
+      new ProcessObservationLost({
+        message: `The process table could not be read: ${errorText(cause)}`,
+      }),
+  })
+  if (rows === null)
     return yield* new ProcessObservationLost({
       message: 'The process ID was reused; dev cannot confirm the processes stopped',
     })
-  const known = ownedProcesses(table, family.pid, family.known, family.root)
-  const processes = yield* decodeFamily(known).pipe(
-    Effect.mapError(
-      () => new ProcessObservationLost({ message: 'A tracked process has no recorded start time' })
-    )
-  )
-  const signature = JSON.stringify(processes)
+  const processes = decodeRows(rows)
+  const signature = familySignature(processes)
   if (signature !== family.reported)
     yield* options.report(processes).pipe(Effect.retry(transientRetry))
-  return { ...family, known, reported: signature }
+  return { ...family, known: processes, reported: signature }
 })

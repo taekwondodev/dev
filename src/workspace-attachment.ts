@@ -157,6 +157,7 @@ export const attachConversation = (
         revision: (previous?.binding.revision ?? -1) + 1,
       }
       if (previous === undefined) {
+        authority.indexBinding(selected.repo, binding.key)
         inDb(authority, selected.repo, db => transaction(db, () => putBinding(db, binding)))
       } else if (previous.repo === selected.repo) {
         inDb(authority, selected.repo, db =>
@@ -181,6 +182,7 @@ export const attachConversation = (
           })
         )
         inDb(authority, selected.repo, db => transaction(db, () => putBinding(db, binding)))
+        authority.tryIndexBinding(selected.repo, binding.key)
       }
       repoId = selected.repo
     } else if (previous === undefined) {
@@ -197,6 +199,7 @@ export const attachConversation = (
         cwd: actualCwd,
         revision: 0,
       }
+      authority.indexBinding(repoId, binding.key)
       inDb(authority, repoId, db => transaction(db, () => putBinding(db, binding)))
     } else {
       ;({ repo: repoId, binding } = previous)
