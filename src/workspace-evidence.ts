@@ -1,13 +1,15 @@
 import { execFile as execFileCallback, execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { lstatSync, realpathSync } from 'node:fs'
+import { realpathSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
+import { getSystemErrorName } from 'node:util'
 import * as DateTime from 'effect/DateTime'
 import * as Option from 'effect/Option'
 import * as Predicate from 'effect/Predicate'
 import * as Result from 'effect/Result'
 import * as Schema from 'effect/Schema'
 import { errorText } from './error-text.ts'
+import { native } from './native.ts'
 import {
   branchName,
   integrationUnknown,
@@ -243,9 +245,57 @@ const ghSync = (args: readonly string[], timeoutMs: number, what: string): GhRes
     return ghFailure(what, stderrOf(cause), cause)
   }
 }
+let cachedGhToken: string | undefined
+
+const envGhToken = (): string | undefined => {
+  const fromGh = process.env.GH_TOKEN?.trim()
+  if (fromGh !== undefined && fromGh.length > 0) return fromGh
+  const fromGithub = process.env.GITHUB_TOKEN?.trim()
+  return fromGithub !== undefined && fromGithub.length > 0 ? fromGithub : undefined
+}
+
+const resolveGhTokenAsync = (
+  timeoutMs: number,
+  signal: AbortSignal,
+  forceRefresh: boolean
+): Promise<{ readonly token: string; readonly fromEnv: boolean } | undefined> => {
+  if (process.env.GH_HOST !== undefined && process.env.GH_HOST.length > 0)
+    return Promise.resolve(undefined)
+  const fromEnv = envGhToken()
+  if (fromEnv !== undefined) return Promise.resolve({ token: fromEnv, fromEnv: true })
+  if (!forceRefresh && cachedGhToken !== undefined)
+    return Promise.resolve({ token: cachedGhToken, fromEnv: false })
+  return new Promise(resolve => {
+    execFileCallback(
+      'gh',
+      ['auth', 'token', '--hostname', 'github.com'],
+      {
+        encoding: 'utf8',
+        env: { ...process.env, GH_PROMPT_DISABLED: '1', NO_COLOR: '1' },
+        maxBuffer: 1024 * 64,
+        timeout: Math.max(1, Math.min(timeoutMs, 3000)),
+        signal,
+      },
+      (cause, stdout) => {
+        if (cause !== null) {
+          resolve(undefined)
+          return
+        }
+        const token = stdout.trim()
+        if (token.length === 0) {
+          resolve(undefined)
+          return
+        }
+        cachedGhToken = token
+        resolve({ token, fromEnv: false })
+      }
+    )
+  })
+}
+
 const ghGraphql: GhGraphqlCall = (repository, ref, number, timeoutMs) =>
   ghSync(graphqlArgs(repository, ref, number), timeoutMs, 'gh api graphql')
-const ghGraphqlAsync: GhGraphqlCallAsync = (repository, ref, number, timeoutMs, signal) =>
+const ghGraphqlCliAsync: GhGraphqlCallAsync = (repository, ref, number, timeoutMs, signal) =>
   new Promise((resolve, reject) => {
     execFileCallback(
       'gh',
@@ -264,6 +314,55 @@ const ghGraphqlAsync: GhGraphqlCallAsync = (repository, ref, number, timeoutMs, 
       }
     )
   })
+const postGraphql = (
+  token: string,
+  owner: string,
+  name: string,
+  number: number,
+  ref: string,
+  timeoutMs: number,
+  signal: AbortSignal
+): Promise<Response> => {
+  const timeoutSignal = AbortSignal.timeout(Math.max(1, timeoutMs))
+  const combined = AbortSignal.any([signal, timeoutSignal])
+  return fetch('https://api.github.com/graphql', {
+    method: 'POST',
+    redirect: 'error',
+    headers: {
+      Accept: 'application/vnd.github+json',
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+      'User-Agent': 'dev-pi-environment',
+    },
+    body: JSON.stringify({
+      query: PULL_REQUEST_EVIDENCE_QUERY,
+      variables: { owner, name, number, ref },
+    }),
+    signal: combined,
+  })
+}
+const ghGraphqlAsync: GhGraphqlCallAsync = async (repository, ref, number, timeoutMs, signal) => {
+  const startedAt = performance.now()
+  const remaining = (): number =>
+    Math.max(1, Math.ceil(timeoutMs - (performance.now() - startedAt)))
+  const resolved = await resolveGhTokenAsync(remaining(), signal, false)
+  if (resolved === undefined) return ghGraphqlCliAsync(repository, ref, number, remaining(), signal)
+  const [owner, name] = repository.split('/')
+  if (owner === undefined || name === undefined)
+    throw new Error(`Invalid GitHub repository name: ${repository}`)
+  let response = await postGraphql(resolved.token, owner, name, number, ref, remaining(), signal)
+  if (response.status === 401 && !resolved.fromEnv) {
+    cachedGhToken = undefined
+    const refreshed = await resolveGhTokenAsync(remaining(), signal, true)
+    if (refreshed !== undefined && refreshed.token !== resolved.token)
+      response = await postGraphql(refreshed.token, owner, name, number, ref, remaining(), signal)
+  }
+  const text = await response.text()
+  if (response.status === 404) return { status: 'not-found', text: '' }
+  if (!response.ok)
+    throw new Error(`gh api graphql failed: HTTP ${response.status} ${text.trim().slice(0, 400)}`)
+  return { status: 'ok', text }
+}
 const ghApi: GhCall = (endpoint, timeoutMs) =>
   ghSync(
     ['api', '-H', 'Accept: application/vnd.github+json', endpoint],
@@ -537,51 +636,97 @@ export const sensitiveName = (relativePath: string): boolean => {
   return SENSITIVE_PARTS.some(part => name.includes(part))
 }
 
-const inventoryFileOf = (
+const formatErrnoDetail = (errCode: number): string => {
+  if (errCode <= 0) return 'unknown'
+  try {
+    return getSystemErrorName(-errCode)
+  } catch {
+    return `errno ${errCode}`
+  }
+}
+
+const inspectBatchInventoryFiles = (
   checkout: string,
   device: string,
-  entry: string,
+  entries: readonly string[],
   canonicalParents: Map<string, boolean>,
   ignored = false
-): InventoryFile => {
-  if (entry.endsWith('/')) return { path: entry.slice(0, -1), kind: 'nested-repository' }
-  let stat
-  try {
+): InventoryFile[] => {
+  if (entries.length === 0) return []
+  const output: InventoryFile[] = Array.from<InventoryFile>({ length: entries.length })
+  const toStat: string[] = []
+  const toStatIndices: number[] = []
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index]
+    if (entry === undefined) continue
+    if (entry.endsWith('/')) {
+      output[index] = { path: entry.slice(0, -1), kind: 'nested-repository' }
+      continue
+    }
     if (!ignored) {
       const parent = dirname(join(checkout, entry))
       let canonical = canonicalParents.get(parent)
       if (canonical === undefined) {
-        canonical = realpathSync(parent) === parent
-        canonicalParents.set(parent, canonical)
+        try {
+          canonical = realpathSync(parent) === parent
+          canonicalParents.set(parent, canonical)
+        } catch (cause) {
+          output[index] = {
+            path: entry,
+            kind: hasErrorCode(cause, 'ENOENT') ? 'absent' : 'unreadable',
+            detail: errorText(cause),
+          }
+          continue
+        }
       }
-      if (!canonical) return { path: entry, kind: 'other', detail: 'has a symbolic-link ancestor' }
+      if (!canonical) {
+        output[index] = { path: entry, kind: 'other', detail: 'has a symbolic-link ancestor' }
+        continue
+      }
     }
-    stat = lstatSync(join(checkout, entry), { bigint: true })
-  } catch (cause) {
-    return {
-      path: entry,
-      kind: hasErrorCode(cause, 'ENOENT') ? 'absent' : 'unreadable',
-      detail: errorText(cause),
+    toStat.push(entry)
+    toStatIndices.push(index)
+  }
+  if (toStat.length > 0) {
+    const stats = native().inspectWorktreeFiles(checkout, device, toStat, !ignored)
+    for (let i = 0; i < toStat.length; i += 1) {
+      const entry = toStat[i]
+      const targetIndex = toStatIndices[i]
+      if (entry === undefined || targetIndex === undefined) continue
+      const kind = stats[i * 3] ?? 3
+      const size = stats[i * 3 + 1] ?? 0
+      const errCode = stats[i * 3 + 2] ?? 0
+      if (kind === 0) output[targetIndex] = { path: entry, kind: 'file', size }
+      else if (kind === 1) output[targetIndex] = { path: entry, kind: 'symlink', size }
+      else if (kind === 2)
+        output[targetIndex] = { path: entry, kind: 'absent', detail: formatErrnoDetail(errCode) }
+      else if (kind === 4)
+        output[targetIndex] = { path: entry, kind: 'other', detail: 'crosses a mount boundary' }
+      else if (kind === 5)
+        output[targetIndex] = { path: entry, kind: 'other', detail: 'has hard links' }
+      else if (kind === 6)
+        output[targetIndex] = { path: entry, kind: 'other', detail: 'is not a regular file' }
+      else
+        output[targetIndex] = {
+          path: entry,
+          kind: 'unreadable',
+          detail: formatErrnoDetail(errCode),
+        }
     }
   }
-  if (String(stat.dev) !== device)
-    return { path: entry, kind: 'other', detail: 'crosses a mount boundary' }
-  const size = Number(stat.size)
-  if (stat.isSymbolicLink()) return { path: entry, kind: 'symlink', size }
-  if (stat.isFile()) {
-    if (!ignored && Number(stat.nlink) !== 1)
-      return { path: entry, kind: 'other', detail: 'has hard links' }
-    return { path: entry, kind: 'file', size }
-  }
-  return { path: entry, kind: 'other', detail: 'is not a regular file' }
+  return output
 }
 
 export const readInventory = (checkout: string, head: string | undefined): Inventory => {
   const device = observeDevice(checkout)
   const index = indexPaths(checkout)
   const canonicalParents = new Map<string, boolean>()
-  const trackedFiles = index.flatMap(entry => {
-    const file = inventoryFileOf(checkout, device, entry, canonicalParents)
+  const trackedFiles = inspectBatchInventoryFiles(
+    checkout,
+    device,
+    index,
+    canonicalParents
+  ).flatMap(file => {
     if (file.kind === 'absent') return []
     if (file.kind !== 'file' && file.kind !== 'symlink')
       return blocked(`Cannot inspect tracked entry ${file.path}: ${file.kind}`)
@@ -589,10 +734,8 @@ export const readInventory = (checkout: string, head: string | undefined): Inven
   })
   const others = untrackedPaths(checkout)
   const files = [
-    ...others.untracked.map(entry => inventoryFileOf(checkout, device, entry, canonicalParents)),
-    ...others.ignored.map(entry =>
-      inventoryFileOf(checkout, device, entry, canonicalParents, true)
-    ),
+    ...inspectBatchInventoryFiles(checkout, device, others.untracked, canonicalParents, false),
+    ...inspectBatchInventoryFiles(checkout, device, others.ignored, canonicalParents, true),
   ]
   assertUnfilteredIndex(checkout, index)
   return {

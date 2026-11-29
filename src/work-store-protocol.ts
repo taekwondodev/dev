@@ -2,6 +2,9 @@ import * as Schema from 'effect/Schema'
 import type * as Option from 'effect/Option'
 import { AttemptId, AttemptRecordSchema, SessionId } from './work-domain.ts'
 
+export const WORK_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
+export const WORK_RETENTION_COUNT = 64
+
 const RpcId = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))
 const Timestamp = Schema.Finite
 const AttemptIds = Schema.Array(AttemptId)

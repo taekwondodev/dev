@@ -33,8 +33,11 @@ import {
   type RpcInput,
   type RpcSuccess,
 } from './work-store-protocol.ts'
+
 import { withCompileCache } from './compile-cache.ts'
 import { withNativeAddon } from './native.ts'
+
+export type ProtectedReferences = typeof ProtectedConversationsSchema.Type
 
 const LOG_FILES = { stdout: 'stdout.log', stderr: 'stderr.log', result: 'result.txt' } as const
 const LOG_FILE_NAMES = new Set<string>(Object.values(LOG_FILES))
@@ -181,7 +184,12 @@ const openManagedPath = async (
   directory: boolean,
   optional = false
 ): Promise<
-  { readonly handle: Awaited<ReturnType<typeof openNative>>; readonly mode: number } | undefined
+  | {
+      readonly handle: Awaited<ReturnType<typeof openNative>>
+      readonly mode: number
+      readonly currentMode: number
+    }
+  | undefined
 > => {
   let handle: Awaited<ReturnType<typeof openNative>> | undefined
   try {
@@ -191,7 +199,7 @@ const openManagedPath = async (
     const info = await handle.stat()
     if ((directory && !info.isDirectory()) || (!directory && !info.isFile()))
       throw new StorePreparationError({ code: 'unsafe-path' })
-    return { handle, mode: directory ? 0o700 : 0o600 }
+    return { handle, mode: directory ? 0o700 : 0o600, currentMode: info.mode & 0o7777 }
   } catch (cause) {
     try {
       await handle?.close()
@@ -202,10 +210,33 @@ const openManagedPath = async (
   }
 }
 
-const inspectLayout = async (root: string, databasePath: string): Promise<void> => {
+const repairManagedPath = async (
+  path: string,
+  directory: boolean,
+  optional = false
+): Promise<void> => {
+  const managedPath = await openManagedPath(path, directory, optional)
+  if (managedPath === undefined) return
+  try {
+    if (managedPath.currentMode !== managedPath.mode)
+      await managedPath.handle.chmod(managedPath.mode)
+  } finally {
+    await managedPath.handle.close().catch(() => undefined)
+  }
+}
+
+const inspectAndRepairLayout = async (
+  home: string,
+  work: string,
+  root: string,
+  databasePath: string
+): Promise<void> => {
+  await repairManagedPath(home, true)
+  await repairManagedPath(work, true)
   const rootInfo = await optionalLstat(root)
   if (rootInfo === undefined || rootInfo.isSymbolicLink() || !rootInfo.isDirectory())
     throw new StorePreparationError({ code: 'unsafe-path' })
+  await repairManagedPath(root, true)
   let entries
   try {
     entries = await readdir(root, { withFileTypes: true })
@@ -217,6 +248,7 @@ const inspectLayout = async (root: string, databasePath: string): Promise<void> 
     if (!entry.isDirectory() || !isAttemptId(entry.name))
       throw new StorePreparationError({ code: 'unsupported-format' })
     const directory = join(root, entry.name)
+    await repairManagedPath(directory, true)
     let children
     try {
       children = await readdir(directory, { withFileTypes: true })
@@ -227,6 +259,7 @@ const inspectLayout = async (root: string, databasePath: string): Promise<void> 
       if (child.isSymbolicLink()) throw new StorePreparationError({ code: 'unsafe-path' })
       if (!child.isFile() || !LOG_FILE_NAMES.has(child.name))
         throw new StorePreparationError({ code: 'unsupported-format' })
+      await repairManagedPath(join(directory, child.name), false)
     }
   }
   for (const path of [
@@ -256,22 +289,8 @@ const preparePersistence = async (
   await ensureDirectory(home)
   await ensureDirectory(work)
   await ensureDirectory(root)
-  await inspectLayout(root, databasePath)
+  await inspectAndRepairLayout(home, work, root, databasePath)
   return { home, root, databasePath, work }
-}
-
-const repairManagedPath = async (
-  path: string,
-  directory: boolean,
-  optional = false
-): Promise<void> => {
-  const managedPath = await openManagedPath(path, directory, optional)
-  if (managedPath === undefined) return
-  try {
-    await managedPath.handle.chmod(managedPath.mode)
-  } finally {
-    await managedPath.handle.close().catch(() => undefined)
-  }
 }
 
 const utf8SequenceLength = (first: number): number => {
@@ -280,32 +299,6 @@ const utf8SequenceLength = (first: number): number => {
   if ((first & 240) === 224) return 3
   if ((first & 248) === 240) return 4
   return 1
-}
-
-const repairPersistenceModes = async (paths: {
-  readonly home: string
-  readonly root: string
-  readonly databasePath: string
-  readonly work: string
-}): Promise<void> => {
-  await inspectLayout(paths.root, paths.databasePath)
-  await repairManagedPath(paths.home, true)
-  await repairManagedPath(paths.work, true)
-  await repairManagedPath(paths.root, true)
-  const entries = await readdir(paths.root, { withFileTypes: true })
-  for (const entry of entries) {
-    const directory = join(paths.root, entry.name)
-    await repairManagedPath(directory, true)
-    const children = await readdir(directory, { withFileTypes: true })
-    for (const child of children) await repairManagedPath(join(directory, child.name), false)
-  }
-  await repairManagedPath(paths.databasePath, false, true)
-  for (const sidecar of [
-    `${paths.databasePath}-wal`,
-    `${paths.databasePath}-shm`,
-    `${paths.databasePath}-journal`,
-  ])
-    await repairManagedPath(sidecar, false, true)
 }
 
 const makeRecordDirectory = async (root: string, id: AttemptId): Promise<void> => {
@@ -317,7 +310,7 @@ const makeRecordDirectory = async (root: string, id: AttemptId): Promise<void> =
     const managed = await openManagedPath(path, true)
     if (managed === undefined) throw new StorePreparationError({ code: 'unsafe-path' })
     try {
-      await managed.handle.chmod(managed.mode)
+      if (managed.currentMode !== managed.mode) await managed.handle.chmod(managed.mode)
     } finally {
       await managed.handle.close()
     }
@@ -499,7 +492,7 @@ export class WorkStore extends Context.Service<
       },
       WorkPersistenceError
     >
-    readonly maintain: Effect.Effect<typeof ProtectedConversationsSchema.Type, WorkPersistenceError>
+    readonly maintain: Effect.Effect<ProtectedReferences, WorkPersistenceError>
     readonly plannedLogPath: (id: AttemptId, stream: LogStream) => string
     readonly logPath: (id: AttemptId, stream: LogStream) => string
     readonly saveResult: (id: AttemptId, text: string) => Effect.Effect<void, WorkPersistenceError>
@@ -526,10 +519,6 @@ export class WorkStore extends Context.Service<
         const worker = yield* openStoreWorker(paths.root, paths.databasePath, sessionId).pipe(
           Effect.mapError(persistenceError)
         )
-        yield* Effect.tryPromise({
-          try: () => repairPersistenceModes(paths),
-          catch: cause => persistenceError(cause),
-        })
         const { root } = paths
         const authorized = new Set<AttemptId>()
 

@@ -24,7 +24,7 @@ const FUNCTION_OR_CLASS = new Set([
 const DIRECTIVE = /^\s*(?:oxlint|eslint)-(?:disable|enable)/
 const SELECT_CHANGES = /\bSELECT\s+changes\s*\(\)/i
 const QUERY_LANGUAGE =
-  /^\s*(?:SELECT\b[\s\S]*\bFROM\b|INSERT\s+(?:OR\s+\w+\s+)?INTO\b|UPDATE\s+\w+\s+SET\b|DELETE\s+FROM\b|CREATE\s+(?:TABLE|INDEX|UNIQUE\s+INDEX)\b|PRAGMA\s+\w+|(?:BEGIN(?:\s+(?:EXCLUSIVE|IMMEDIATE))?|COMMIT|ROLLBACK)\s*$|query\()/
+  /^\s*(?:SELECT\b[\s\S]*\bFROM\b|INSERT\s+(?:OR\s+\w+\s+)?INTO\b|UPDATE\s+\w+\s+SET\b|DELETE\s+FROM\b|CREATE\s+(?:TABLE|INDEX|UNIQUE\s+INDEX|TRIGGER)\b|PRAGMA\s+\w+|(?:BEGIN(?:\s+(?:EXCLUSIVE|IMMEDIATE))?|COMMIT|ROLLBACK(?:\s+TO\s+SAVEPOINT\s+\w+)?|(?:RELEASE\s+)?SAVEPOINT\s+\w+)\s*$|query\()/
 const PROSE = /\S\s+\S/
 const MESSAGE_LABEL = /^dev\/[a-z0-9-]+$/
 const WORDS = /[A-Za-z]{2}/
@@ -246,6 +246,38 @@ const astMemberOf = (callee: unknown): { object: string[]; property: string } | 
     return undefined
   const object = astObjectPath(callee.object)
   return object && { object, property: callee.property.name }
+}
+
+const containsStringLiteral = (root: unknown, target: string): boolean => {
+  let found = false
+  walkScope(root, current => {
+    if (current.type === 'Literal' && current.value === target) found = true
+  })
+  return found
+}
+
+const tryCallsRealpath = (node: unknown): boolean => {
+  let current = node
+  while (isAstNode(current)) {
+    if (current.type === 'TryStatement') {
+      let callsRealpath = false
+      walkScope(current.block, inner => {
+        if (
+          inner.type === 'CallExpression' &&
+          isAstNode(inner.callee) &&
+          ((inner.callee.type === 'Identifier' && inner.callee.name === 'realpathSync') ||
+            (inner.callee.type === 'MemberExpression' &&
+              isAstNode(inner.callee.property) &&
+              inner.callee.property.type === 'Identifier' &&
+              inner.callee.property.name === 'realpathSync'))
+        )
+          callsRealpath = true
+      })
+      return callsRealpath
+    }
+    current = current.parent
+  }
+  return false
 }
 
 const plugin = {
@@ -510,6 +542,67 @@ const plugin = {
           TemplateLiteral(node) {
             if (SELECT_CHANGES.test(written(node)))
               context.report({ node, messageId: 'useRunChanges' })
+          },
+        }
+      },
+    } satisfies Rule,
+    'no-enotdir-as-missing': {
+      meta: {
+        type: 'problem',
+        schema: [],
+        messages: {
+          noEnotdirMissing:
+            'Do not treat ENOTDIR as missing alongside ENOENT; ENOTDIR can indicate a regular file or symlink replacing a parent directory.',
+        },
+      },
+      createOnce(context) {
+        return {
+          LogicalExpression(node) {
+            if (node.operator !== '||' && node.operator !== '&&') return
+            const combines =
+              (containsStringLiteral(node.left, 'ENOENT') &&
+                containsStringLiteral(node.right, 'ENOTDIR')) ||
+              (containsStringLiteral(node.left, 'ENOTDIR') &&
+                containsStringLiteral(node.right, 'ENOENT'))
+            if (combines && !tryCallsRealpath(node))
+              context.report({ node, messageId: 'noEnotdirMissing' })
+          },
+        }
+      },
+    } satisfies Rule,
+    'no-unpinned-gh-auth-token': {
+      meta: {
+        type: 'problem',
+        schema: [],
+        messages: {
+          pinHostname:
+            "Pass '--hostname' when invoking 'gh auth token' so default enterprise host tokens are never sent to github.com.",
+        },
+      },
+      createOnce(context) {
+        return {
+          CallExpression(node) {
+            const [first, second] = node.arguments
+            if (
+              !isAstNode(first) ||
+              first.type !== 'Literal' ||
+              first.value !== 'gh' ||
+              !isAstNode(second) ||
+              second.type !== 'ArrayExpression'
+            )
+              return
+            const elements = second.elements.flatMap(item =>
+              isAstNode(item) && item.type === 'Literal' && typeof item.value === 'string'
+                ? [item.value]
+                : []
+            )
+            if (
+              elements[0] === 'auth' &&
+              elements[1] === 'token' &&
+              !elements.includes('--hostname') &&
+              !elements.includes('-h')
+            )
+              context.report({ node: second, messageId: 'pinHostname' })
           },
         }
       },

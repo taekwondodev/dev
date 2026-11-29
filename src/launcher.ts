@@ -4,5 +4,5 @@ import { enableCompileCache } from 'node:module'
 enableCompileCache()
 process.env.DEV_CODING_AGENT = 'true'
 
-const { main } = await import('./launcher-runtime.ts')
-main()
+const { runCli } = await import('./launcher-cli.ts')
+await runCli(process.argv.slice(2))

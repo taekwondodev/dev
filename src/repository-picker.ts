@@ -30,7 +30,9 @@ export interface Repository {
 const SessionHeader = Schema.fromJsonString(
   Schema.Struct({ type: Schema.Literal('session'), cwd: Schema.String })
 )
+const HEADER_INITIAL_BYTES = 4 * 1024
 const HEADER_BYTES = 64 * 1024
+const UTF8_DECODER = new TextDecoder()
 const SESSION_READS = 16
 const VISIBLE = 8
 const CHROME_ROWS = 6
@@ -52,12 +54,32 @@ const INITIALIZE = 'initialize'
 
 const sessionUse = Effect.fnUntraced(function* (path: string) {
   const fs = yield* FileSystem.FileSystem
-  const { head, modified } = yield* Effect.scoped(
+  const { line, modified } = yield* Effect.scoped(
     fs.open(path).pipe(
       Effect.flatMap(file =>
         Effect.all(
           {
-            head: file.readAlloc(HEADER_BYTES),
+            line: file.readAlloc(HEADER_INITIAL_BYTES).pipe(
+              Effect.flatMap(first => {
+                if (Option.isNone(first)) return Effect.succeed('')
+                const chunk = first.value
+                const newline = chunk.indexOf(10)
+                if (newline !== -1 || chunk.byteLength < HEADER_INITIAL_BYTES)
+                  return Effect.succeed(
+                    UTF8_DECODER.decode(newline === -1 ? chunk : chunk.subarray(0, newline))
+                  )
+                return file.readAlloc(HEADER_BYTES - HEADER_INITIAL_BYTES).pipe(
+                  Effect.map(rest => {
+                    if (Option.isNone(rest)) return UTF8_DECODER.decode(chunk)
+                    const combined = new Uint8Array(chunk.byteLength + rest.value.byteLength)
+                    combined.set(chunk, 0)
+                    combined.set(rest.value, chunk.byteLength)
+                    const nl = combined.indexOf(10)
+                    return UTF8_DECODER.decode(nl === -1 ? combined : combined.subarray(0, nl))
+                  })
+                )
+              })
+            ),
             modified: Effect.map(file.stat, info => info.mtime),
           },
           { concurrency: 'unbounded' }
@@ -65,8 +87,7 @@ const sessionUse = Effect.fnUntraced(function* (path: string) {
       )
     )
   )
-  const text = new TextDecoder().decode(Option.getOrElse(head, () => new Uint8Array()))
-  const header = yield* Schema.decodeEffect(SessionHeader)(text.split('\n', 1)[0] ?? '')
+  const header = yield* Schema.decodeEffect(SessionHeader)(line)
   return Option.map(modified, at => ({ cwd: header.cwd, at: at.getTime() }))
 })
 

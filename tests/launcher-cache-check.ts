@@ -46,42 +46,70 @@ try {
   const blocked = join(sandbox, 'not-a-directory')
   writeFileSync(blocked, '')
   for (const mode of ['enabled', 'disabled', 'unavailable'] as const) {
-    const preload = `import assert from 'node:assert/strict';
-      import { getCompileCacheDir, registerHooks } from 'node:module';
-      registerHooks({
-        resolve(specifier, context, nextResolve) {
-          assert.notEqual(specifier, '@effect/platform-node', 'launcher startup must use specific platform modules');
-          assert.notEqual(specifier, 'effect', 'launcher startup must use specific Effect modules');
-          assert.ok(specifier !== 'linkedom' && specifier !== '@mozilla/readability', 'launcher startup must not load the HTML libraries');
-          assert.ok(specifier !== 'node:http' && specifier !== 'node:https', 'launcher startup must not load the HTTP client');
-          if (specifier === './launcher-runtime.ts')
-            assert.equal(process.env.DEV_CODING_AGENT, 'true', 'launcher sets its identity before loading the runtime');
-          return nextResolve(specifier, context);
-        },
-      });
-      process.on('exit', () => assert.equal(getCompileCacheDir() !== undefined, ${mode === 'enabled'}));`
-    const result = spawnSync(
-      process.execPath,
-      [
-        '--import',
-        `data:text/javascript,${encodeURIComponent(preload)}`,
-        'src/launcher.ts',
-        '--help',
-      ],
-      {
-        encoding: 'utf8',
-        env: {
-          ...process.env,
-          TMPDIR: mode === 'unavailable' ? blocked : join(sandbox, mode),
-          NODE_COMPILE_CACHE: undefined,
-          NODE_DISABLE_COMPILE_CACHE: mode === 'disabled' ? '1' : undefined,
-        },
-        timeout: 30_000,
-      }
-    )
-    assert.equal(result.status, 0, result.stderr)
-    assert.match(result.stdout, /Usage: dev \[options\]/)
+    for (const [args, expectRuntime] of [
+      [['--help'], false],
+      [['--cwd', '.', '--help'], true],
+    ] as const) {
+      const preload = `import assert from 'node:assert/strict';
+        import { getCompileCacheDir, registerHooks } from 'node:module';
+        let sawRuntime = false;
+        registerHooks({
+          resolve(specifier, context, nextResolve) {
+            assert.notEqual(specifier, '@effect/platform-node', 'launcher startup must use specific platform modules');
+            assert.notEqual(specifier, 'effect', 'launcher startup must use specific Effect modules');
+            assert.ok(specifier !== 'linkedom' && specifier !== '@mozilla/readability', 'launcher startup must not load the HTML libraries');
+            assert.ok(specifier !== 'node:http' && specifier !== 'node:https', 'launcher startup must not load the HTTP client');
+            if (specifier === './launcher-runtime.ts') {
+              sawRuntime = true;
+              assert.equal(process.env.DEV_CODING_AGENT, 'true', 'launcher sets its identity before loading the runtime');
+            }
+            return nextResolve(specifier, context);
+          },
+        });
+        process.on('exit', () => {
+          assert.equal(sawRuntime, ${expectRuntime}, 'runtime resolution matched expected CLI path');
+          assert.equal(getCompileCacheDir() !== undefined, ${mode === 'enabled'});
+        });`
+      const result = spawnSync(
+        process.execPath,
+        [
+          '--import',
+          `data:text/javascript,${encodeURIComponent(preload)}`,
+          'src/launcher.ts',
+          ...args,
+        ],
+        {
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            TMPDIR: mode === 'unavailable' ? blocked : join(sandbox, mode),
+            NODE_COMPILE_CACHE: undefined,
+            NODE_DISABLE_COMPILE_CACHE: mode === 'disabled' ? '1' : undefined,
+          },
+          timeout: 30_000,
+        }
+      )
+      assert.equal(result.status, 0, result.stderr)
+      assert.match(result.stdout, /Usage: dev \[options\]/)
+    }
   }
+  const fastEmptyProfiles = spawnSync(process.execPath, ['src/launcher.ts', '--help'], {
+    encoding: 'utf8',
+    env: { ...process.env, DEV_PROFILES: '' },
+    timeout: 30_000,
+  })
+  const runtimeEmptyProfiles = spawnSync(
+    process.execPath,
+    ['src/launcher.ts', '--cwd', '.', '--help'],
+    {
+      encoding: 'utf8',
+      env: { ...process.env, DEV_PROFILES: '' },
+      timeout: 30_000,
+    }
+  )
+  assert.equal(fastEmptyProfiles.status, 0, fastEmptyProfiles.stderr)
+  assert.equal(runtimeEmptyProfiles.status, 0, runtimeEmptyProfiles.stderr)
+  assert.equal(fastEmptyProfiles.stdout, runtimeEmptyProfiles.stdout)
   assert.ok(
     readdirSync(join(sandbox, 'enabled', 'node-compile-cache'), { recursive: true }).length > 1
   )

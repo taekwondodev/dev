@@ -221,6 +221,17 @@ const files: Record<string, string> = {
     "export const okQuery = 'UPDATE items SET value=? WHERE id=?'",
     '',
   ].join('\n'),
+  'src/enotdir-missing.ts': [
+    "export const bad = (code: string) => code === 'ENOENT' || code === 'ENOTDIR'",
+    "export const ok = (code: string) => code === 'ENOENT'",
+    '',
+  ].join('\n'),
+  'src/gh-token.ts': [
+    'declare const execFile: (cmd: string, args: readonly string[]) => void',
+    "execFile('gh', ['auth', 'token'])",
+    "execFile('gh', ['auth', 'token', '--hostname', 'github.com'])",
+    '',
+  ].join('\n'),
 }
 
 const expected: Record<string, string[]> = {
@@ -231,6 +242,8 @@ const expected: Record<string, string[]> = {
   'src/term-groups.ts': termSamples.map((_, index) => `no-internal-terms:${index + 1}`),
   'src/fs-blind.ts': [7, 14, 21, 28].map(line => `no-blind-fs-catch:${line}`),
   'src/sqlite-changes.ts': ['no-select-changes:1', 'no-select-changes:2'],
+  'src/enotdir-missing.ts': ['no-enotdir-as-missing:1'],
+  'src/gh-token.ts': ['no-unpinned-gh-auth-token:2'],
   'tests/disabled-line.ts': ['no-source-comments:1'],
   'tests/disabled-file.ts': ['no-source-comments:1'],
   'tests/disabled-later.ts': ['no-source-comments:1'],

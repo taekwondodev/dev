@@ -161,7 +161,11 @@ const circle = (
   fill(
     canvas,
     [cx - radius - 1, cy - radius - 1, cx + radius + 1, cy + radius + 1],
-    (x, y) => Math.hypot(x - cx, y - cy) - radius,
+    (x, y) => {
+      const dx = x - cx
+      const dy = y - cy
+      return Math.sqrt(dx * dx + dy * dy) - radius
+    },
     solid(rgb, alpha)
   )
 
@@ -177,7 +181,11 @@ const ring = (
   fill(
     canvas,
     [cx - radius - width, cy - radius - width, cx + radius + width, cy + radius + width],
-    (x, y) => Math.abs(Math.hypot(x - cx, y - cy) - radius) - width / 2,
+    (x, y) => {
+      const dx = x - cx
+      const dy = y - cy
+      return Math.abs(Math.sqrt(dx * dx + dy * dy) - radius) - width / 2
+    },
     solid(rgb, alpha)
   )
 
@@ -193,7 +201,16 @@ const segmentDistance = (
   const dy = by - ay
   const length2 = dx * dx + dy * dy || 1
   const t = clamp01(((px - ax) * dx + (py - ay) * dy) / length2)
-  return Math.hypot(px - ax - t * dx, py - ay - t * dy)
+  const rx = px - ax - t * dx
+  const ry = py - ay - t * dy
+  return Math.sqrt(rx * rx + ry * ry)
+}
+
+let coverageScratch = new Float32Array(0)
+
+const ensureCoverage = (size: number): Float32Array => {
+  if (coverageScratch.length < size) coverageScratch = new Float32Array(size)
+  return coverageScratch
 }
 
 const polyline = (
@@ -203,25 +220,48 @@ const polyline = (
   rgb: Rgb,
   alpha: number
 ): void => {
-  const coverage = new Map<number, number>()
+  if (points.length < 2) return
+  const { width: canvasWidth, height: canvasHeight } = canvas
+  const coverage = ensureCoverage(canvasWidth * canvasHeight)
+  const halfWidth = width / 2
+  let minX = canvasWidth
+  let minY = canvasHeight
+  let maxX = -1
+  let maxY = -1
   for (let i = 1; i < points.length; i += 1) {
     const a = points[i - 1] as Point
     const b = points[i] as Point
     const x0 = Math.max(0, Math.floor(Math.min(a[0], b[0]) - width))
     const y0 = Math.max(0, Math.floor(Math.min(a[1], b[1]) - width))
-    const x1 = Math.min(canvas.width - 1, Math.ceil(Math.max(a[0], b[0]) + width))
-    const y1 = Math.min(canvas.height - 1, Math.ceil(Math.max(a[1], b[1]) + width))
-    for (let y = y0; y <= y1; y += 1)
+    const x1 = Math.min(canvasWidth - 1, Math.ceil(Math.max(a[0], b[0]) + width))
+    const y1 = Math.min(canvasHeight - 1, Math.ceil(Math.max(a[1], b[1]) + width))
+    for (let y = y0; y <= y1; y += 1) {
+      const rowOffset = y * canvasWidth
+      const py = y + 0.5
       for (let x = x0; x <= x1; x += 1) {
-        const distance = segmentDistance(x + 0.5, y + 0.5, a[0], a[1], b[0], b[1]) - width / 2
+        const distance = segmentDistance(x + 0.5, py, a[0], a[1], b[0], b[1]) - halfWidth
         const cover = clamp01(0.5 - distance)
         if (cover <= 0) continue
-        const index = y * canvas.width + x
-        coverage.set(index, Math.max(coverage.get(index) ?? 0, cover))
+        const index = rowOffset + x
+        if (cover > (coverage[index] ?? 0)) coverage[index] = cover
+        if (x < minX) minX = x
+        if (x > maxX) maxX = x
+        if (y < minY) minY = y
+        if (y > maxY) maxY = y
       }
+    }
   }
-  for (const [index, cover] of coverage)
-    blend(canvas, index % canvas.width, Math.floor(index / canvas.width), rgb, alpha * cover)
+  if (maxX < minX || maxY < minY) return
+  for (let y = minY; y <= maxY; y += 1) {
+    const rowOffset = y * canvasWidth
+    for (let x = minX; x <= maxX; x += 1) {
+      const index = rowOffset + x
+      const cover = coverage[index] ?? 0
+      if (cover <= 0) continue
+      coverage[index] = 0
+      blend(canvas, x, y, rgb, alpha * cover)
+    }
+  }
 }
 
 const subPath = (points: readonly Point[], from: number, to: number): readonly Point[] => {
@@ -230,7 +270,9 @@ const subPath = (points: readonly Point[], from: number, to: number): readonly P
   for (let i = 1; i < points.length; i += 1) {
     const a = points[i - 1] as Point
     const b = points[i] as Point
-    lengths.push((lengths[i - 1] ?? 0) + Math.hypot(b[0] - a[0], b[1] - a[1]))
+    const dx = b[0] - a[0]
+    const dy = b[1] - a[1]
+    lengths.push((lengths[i - 1] ?? 0) + Math.sqrt(dx * dx + dy * dy))
   }
   const total = lengths[lengths.length - 1] ?? 1
   const at = (fraction: number): Point => {
@@ -275,7 +317,12 @@ interface Layout {
   readonly width: number
 }
 
+const layoutCache = new Map<string, Layout>()
+
 const layout = (H: number, shape: SceneShape): Layout => {
+  const key = `${H}:${shape.dots}:${shape.branches}`
+  const cached = layoutCache.get(key)
+  if (cached !== undefined) return cached
   const left = 0.3 * H
   const mainY = 0.7 * H
   const nodeY = 0.22 * H
@@ -291,7 +338,9 @@ const layout = (H: number, shape: SceneShape): Layout => {
     ? (lastBranch[lastBranch.length - 1] as Point)[0]
     : (lastDot ?? left + 0.4 * H)
   const lineEnd = lastX + 0.9 * H
-  return { left, mainY, dots, branches, lineEnd, width: lineEnd + 0.2 * H }
+  const result: Layout = { left, mainY, dots, branches, lineEnd, width: lineEnd + 0.2 * H }
+  layoutCache.set(key, result)
+  return result
 }
 
 export const stripColumns = (graphics: QuitGraphics, shape: SceneShape): number =>
@@ -528,8 +577,10 @@ export const deleteImage = (id: number): string => `\x1b_Ga=d,d=I,i=${id},q=2\x1
 export const selectFrame = (id: number, frame: number): string =>
   `\x1b_Ga=a,i=${id},c=${frame},q=2\x1b\\`
 
-const transmit = (first: string, rest: string, pixels: Buffer): string => {
-  const data = deflateSync(pixels, { level: 1 }).toString('base64')
+const encodePayload = (pixels: Buffer): string =>
+  deflateSync(pixels, { level: 1 }).toString('base64')
+
+const transmitData = (first: string, rest: string, data: string): string => {
   let chunks = ''
   for (let i = 0; i < data.length; i += CHUNK) {
     const more = i + CHUNK < data.length ? 1 : 0
@@ -537,6 +588,9 @@ const transmit = (first: string, rest: string, pixels: Buffer): string => {
   }
   return chunks
 }
+
+const transmit = (first: string, rest: string, pixels: Buffer): string =>
+  transmitData(first, rest, encodePayload(pixels))
 
 interface Rect {
   readonly x: number
@@ -550,15 +604,28 @@ const changedRect = (a: Buffer, b: Buffer, widthPx: number, heightPx: number): R
   let top = heightPx
   let right = -1
   let bottom = -1
+  const aligned = (a.byteOffset & 3) === 0 && (b.byteOffset & 3) === 0
+  const wordsA = aligned ? new Uint32Array(a.buffer, a.byteOffset, widthPx * heightPx) : undefined
+  const wordsB = aligned ? new Uint32Array(b.buffer, b.byteOffset, widthPx * heightPx) : undefined
   for (let y = 0; y < heightPx; y += 1) {
-    const row = y * widthPx * 4
-    if (a.compare(b, row, row + widthPx * 4, row, row + widthPx * 4) === 0) continue
+    const rowBytes = y * widthPx * 4
+    if (a.compare(b, rowBytes, rowBytes + widthPx * 4, rowBytes, rowBytes + widthPx * 4) === 0)
+      continue
     if (y < top) top = y
     bottom = y
-    for (let x = 0; x < widthPx; x += 1) {
-      if (a.readUInt32LE(row + x * 4) === b.readUInt32LE(row + x * 4)) continue
-      if (x < left) left = x
-      if (x > right) right = x
+    if (wordsA !== undefined && wordsB !== undefined) {
+      const rowWords = y * widthPx
+      for (let x = 0; x < widthPx; x += 1) {
+        if (wordsA[rowWords + x] === wordsB[rowWords + x]) continue
+        if (x < left) left = x
+        if (x > right) right = x
+      }
+    } else {
+      for (let x = 0; x < widthPx; x += 1) {
+        if (a.readUInt32LE(rowBytes + x * 4) === b.readUInt32LE(rowBytes + x * 4)) continue
+        if (x < left) left = x
+        if (x > right) right = x
+      }
     }
   }
   return right < 0
@@ -575,30 +642,68 @@ const cut = (rgba: Buffer, widthPx: number, rect: Rect): Buffer => {
   return out
 }
 
+export interface EncodedClipFrame {
+  readonly index: number
+  readonly rect?: Rect
+  readonly data: string
+}
+
+export const encodeClipFrameData = (
+  previous: Buffer | undefined,
+  frame: Buffer,
+  index: number,
+  widthPx: number,
+  heightPx: number
+): EncodedClipFrame => {
+  if (previous === undefined || index === 0) return { index: 0, data: encodePayload(frame) }
+  const rect = changedRect(previous, frame, widthPx, heightPx)
+  return { index, rect, data: encodePayload(cut(frame, widthPx, rect)) }
+}
+
 export interface KittyClip extends Omit<KittyFrame, 'rgba'> {
   readonly frames: readonly Buffer[]
 }
 
-export const encodeClip = (clip: KittyClip): string => {
+export interface KittyEncodedClip extends Omit<KittyFrame, 'rgba'> {
+  readonly frames: readonly EncodedClipFrame[]
+}
+
+export const assembleClip = (clip: KittyEncodedClip): string => {
   const { widthPx, heightPx, id } = clip
-  const root = clip.frames[0] as Buffer
-  let chunks = transmit(
-    `a=T,f=32,o=z,s=${widthPx},v=${heightPx},i=${id},p=1,c=${clip.columns},r=${ROWS},C=1,q=2`,
-    '',
-    root
-  )
-  for (let index = 1; index < clip.frames.length; index += 1) {
-    const frame = clip.frames[index] as Buffer
-    const rect = changedRect(clip.frames[index - 1] as Buffer, frame, widthPx, heightPx)
-    chunks += transmit(
-      `a=f,f=32,o=z,i=${id},c=${index},x=${rect.x},y=${rect.y},s=${rect.width},v=${rect.height},X=1,q=2`,
-      'a=f,',
-      cut(frame, widthPx, rect)
-    )
+  let chunks = ''
+  for (const frame of clip.frames) {
+    if (frame.index === 0 || frame.rect === undefined) {
+      chunks += transmitData(
+        `a=T,f=32,o=z,s=${widthPx},v=${heightPx},i=${id},p=1,c=${clip.columns},r=${ROWS},C=1,q=2`,
+        '',
+        frame.data
+      )
+    } else {
+      const { rect } = frame
+      chunks += transmitData(
+        `a=f,f=32,o=z,i=${id},c=${frame.index},x=${rect.x},y=${rect.y},s=${rect.width},v=${rect.height},X=1,q=2`,
+        'a=f,',
+        frame.data
+      )
+    }
   }
   const removal = clip.previousId === undefined ? '' : deleteImage(clip.previousId)
   return `${SYNC_BEGIN}${clip.before}${chunks}${removal}${clip.after}${SYNC_END}`
 }
+
+export const encodeClip = (clip: KittyClip): string =>
+  assembleClip({
+    ...clip,
+    frames: clip.frames.map((frame, index) =>
+      encodeClipFrameData(
+        index === 0 ? undefined : clip.frames[index - 1],
+        frame,
+        index,
+        clip.widthPx,
+        clip.heightPx
+      )
+    ),
+  })
 
 export const encodeFrame = (frame: KittyFrame): string => {
   const chunks = transmit(

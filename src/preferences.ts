@@ -173,17 +173,28 @@ const withPreferencePublication = <A, E, R>(
     release => Effect.sync(release)
   )
 
+const PREFERENCE_TEMP_PATTERN = /^[a-f0-9]{32}\.json\.[1-9][0-9]*\.tmp$/
+
 export const cleanPreferenceTemporaries = Effect.fnUntraced(function* (dataHome: string) {
   const fs = yield* FileSystem.FileSystem
   const directory = join(dataHome, 'preferences')
   if (!(yield* fs.exists(directory))) return 0
+  const hasCandidates = yield* Effect.try({
+    try: () => {
+      const info = lstatSync(directory)
+      if (!info.isDirectory() || info.isSymbolicLink()) return true
+      return readdirSync(directory).some(name => PREFERENCE_TEMP_PATTERN.test(name))
+    },
+    catch: cause => toPreferencesError(cause, 'Cannot inspect preference temporaries'),
+  })
+  if (!hasCandidates) return 0
   return yield* withPreferencePublication(
     directory,
     Effect.try({
       try: () => {
         let removed = 0
         for (const name of readdirSync(directory)) {
-          if (!/^[a-f0-9]{32}\.json\.[1-9][0-9]*\.tmp$/.test(name)) continue
+          if (!PREFERENCE_TEMP_PATTERN.test(name)) continue
           const path = join(directory, name)
           const info = lstatSync(path)
           if (!info.isFile() || info.nlink !== 1) continue

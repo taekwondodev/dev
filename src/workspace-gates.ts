@@ -1,4 +1,4 @@
-import { rmSync } from 'node:fs'
+import { lstatSync, rmSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { dirname, join } from 'node:path'
 import * as Schema from 'effect/Schema'
@@ -29,6 +29,29 @@ export const MOMENTARY_HOLD_WAIT_MS = 250
 
 export type GateRelease = () => void
 
+const MAX_VALIDATED_LOCKS = 512
+const validatedLockFiles = new Set<string>()
+
+const cacheableLockPath = (path: string): boolean => !path.includes('/incarnations/')
+
+const lockIdentity = (path: string, ddl: string): string | undefined => {
+  if (!cacheableLockPath(path)) return undefined
+  try {
+    const info = lstatSync(path, { bigint: true })
+    if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1n) return undefined
+    return `${path}\0${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}\0${ddl}`
+  } catch (cause) {
+    if (typeof cause === 'object' && cause !== null && 'code' in cause && cause.code === 'ENOENT')
+      return undefined
+    throw cause
+  }
+}
+
+const rememberValidatedLock = (identity: string): void => {
+  if (validatedLockFiles.size >= MAX_VALIDATED_LOCKS) validatedLockFiles.clear()
+  validatedLockFiles.add(identity)
+}
+
 const lockFormatSupported = (db: DatabaseSync, ddl: string): boolean =>
   textField(first(db, 'PRAGMA journal_mode'), 'journal_mode').toLowerCase() === 'delete' &&
   schemaCatalog(db) === expectedCatalog(ddl)
@@ -41,17 +64,19 @@ const openLock = (lock: {
   readonly readOnly?: boolean
 }): DatabaseSync => {
   privateFile(lock.path)
+  const identity = lockIdentity(lock.path, lock.ddl)
   const db = new DatabaseSync(lock.path, {
     readOnly: lock.readOnly === true,
     timeout: 0,
     allowExtension: false,
   })
   try {
-    db.exec(
-      `PRAGMA busy_timeout = ${lock.waitMs}; PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;`
-    )
-    if (!lockFormatSupported(db, lock.ddl))
-      unavailable(`${lock.name} has an unsupported format: ${lock.path}`)
+    db.exec(`PRAGMA busy_timeout = ${lock.waitMs}; PRAGMA cache_size = 2;`)
+    if (identity === undefined || !validatedLockFiles.has(identity)) {
+      if (!lockFormatSupported(db, lock.ddl))
+        unavailable(`${lock.name} has an unsupported format: ${lock.path}`)
+      if (identity !== undefined) rememberValidatedLock(identity)
+    }
     return db
   } catch (cause) {
     db.close()

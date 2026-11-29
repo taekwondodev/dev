@@ -38,6 +38,7 @@ import {
   saveOperation,
   getActiveUseRows,
   type BindingRecord,
+  type UseRecord,
 } from './workspace-records.ts'
 import { transaction } from './workspace-sqlite.ts'
 import { now, hash, lstatIfExists } from './workspace-platform.ts'
@@ -308,14 +309,30 @@ export const settleClosingState = (
   try {
     const preserved = state.pending?.targetLease.useId
     const leases = [...state.leases.values()]
+    const useIdsByRepo = new Map<WorkspaceId, WorkspaceId[]>()
+    for (const lease of leases) {
+      if (lease.useId === preserved) continue
+      const ids = useIdsByRepo.get(lease.repositoryId)
+      if (ids === undefined) useIdsByRepo.set(lease.repositoryId, [lease.useId])
+      else ids.push(lease.useId)
+    }
+    const usesByKey = new Map<string, UseRecord>()
+    for (const [repositoryId, useIds] of useIdsByRepo) {
+      try {
+        inDb(authority, repositoryId, db => {
+          for (const useId of useIds) {
+            try {
+              const use = getUse(db, useId)
+              if (use !== undefined) usesByKey.set(`${repositoryId}/${useId}`, use)
+            } catch {}
+          }
+        })
+      } catch {}
+    }
     const closing = leases.flatMap(lease => {
       if (lease.useId === preserved) return []
-      try {
-        const use = inDb(authority, lease.repositoryId, db => getUse(db, lease.useId))
-        return use === undefined ? [] : [{ lease, use }]
-      } catch {
-        return []
-      }
+      const use = usesByKey.get(`${lease.repositoryId}/${lease.useId}`)
+      return use === undefined ? [] : [{ lease, use }]
     })
 
     settleDependentsFirst(

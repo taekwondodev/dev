@@ -3,6 +3,7 @@ import {
   closeSync,
   constants,
   fchmodSync,
+  fstatSync,
   linkSync,
   lstatSync,
   openSync,
@@ -30,18 +31,24 @@ import {
 import {
   decodeRpcEnvelope,
   decodeWorkerData,
+  WORK_RETENTION_COUNT,
+  WORK_RETENTION_MS,
   type ListValue,
   type RpcRequest,
   type RpcSuccess,
   type WorkerData,
 } from './work-store-protocol.ts'
 
-const RETENTION_MS = 7 * 24 * 60 * 60 * 1000
-const RETENTION_COUNT = 64
+const RETENTION_MS = WORK_RETENTION_MS
+const RETENTION_COUNT = WORK_RETENTION_COUNT
 const BUSY_TIMEOUT_MS = 5000
 const LOG_FILES = new Set(['stdout.log', 'stderr.log', 'result.txt'])
-const CANONICAL_SCHEMA = `
-  CREATE TABLE attempts(
+const CANONICAL_DDL = [
+  {
+    type: 'table',
+    name: 'attempts',
+    table: 'attempts',
+    sql: `CREATE TABLE attempts(
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
     task_id TEXT NOT NULL,
@@ -54,19 +61,42 @@ const CANONICAL_SCHEMA = `
     revision INTEGER NOT NULL,
     payload TEXT NOT NULL,
     retention_blocked INTEGER NOT NULL DEFAULT 0 CHECK(retention_blocked IN (0, 1))
-  ) STRICT;
-  CREATE INDEX attempts_by_session ON attempts(session_id, started_at DESC, id ASC);
-  CREATE INDEX attempts_completed ON attempts(completed_at DESC, id ASC)
-    WHERE completed_at IS NOT NULL AND retention_blocked = 0;
-  CREATE TRIGGER attempts_reconsider_retention
+  ) STRICT`,
+  },
+  {
+    type: 'index',
+    name: 'attempts_by_session',
+    table: 'attempts',
+    sql: 'CREATE INDEX attempts_by_session ON attempts(session_id, started_at DESC, id ASC)',
+  },
+  {
+    type: 'index',
+    name: 'attempts_completed',
+    table: 'attempts',
+    sql: `CREATE INDEX attempts_completed ON attempts(completed_at DESC, id ASC)
+    WHERE completed_at IS NOT NULL AND retention_blocked = 0`,
+  },
+  {
+    type: 'trigger',
+    name: 'attempts_reconsider_retention',
+    table: 'attempts',
+    sql: `CREATE TRIGGER attempts_reconsider_retention
     AFTER UPDATE OF id, session_id, task_id, generation, owner_attempt_id, kind,
       controller_pid, started_at, completed_at, revision, payload ON attempts
     WHEN OLD.retention_blocked = 1
     BEGIN
       UPDATE attempts SET retention_blocked = 0 WHERE id = NEW.id;
-    END;
-  CREATE TABLE cleanup(id TEXT PRIMARY KEY) STRICT;
-`
+    END`,
+  },
+  {
+    type: 'table',
+    name: 'cleanup',
+    table: 'cleanup',
+    sql: 'CREATE TABLE cleanup(id TEXT PRIMARY KEY) STRICT',
+  },
+] as const
+
+const CANONICAL_SCHEMA = CANONICAL_DDL.map(entry => `${entry.sql};`).join('\n')
 
 class StoreFault extends Error {
   readonly code: string
@@ -358,23 +388,36 @@ const schemaCatalog = (db: DatabaseSync): string => {
   return JSON.stringify({ objects, tables })
 }
 
-const canonicalCatalog = (): string => {
-  const reference = new DatabaseSync(':memory:', { enableForeignKeyConstraints: true })
-  try {
-    createSchema(reference)
-    return schemaCatalog(reference)
-  } finally {
-    reference.close()
-  }
+const compareCodePoint = (left: string, right: string): number => {
+  if (left < right) return -1
+  return left > right ? 1 : 0
 }
 
+const CANONICAL_CATALOG = JSON.stringify({
+  objects: CANONICAL_DDL.map(entry => ({
+    type: entry.type,
+    name: entry.name,
+    table: entry.table,
+    sql: normalizeSql(entry.sql),
+  })).toSorted(
+    (left, right) =>
+      compareCodePoint(left.type, right.type) ||
+      compareCodePoint(left.name, right.name) ||
+      compareCodePoint(left.table, right.table)
+  ),
+  tables: [
+    { schema: 'main', name: 'attempts', type: 'table', columns: 12, withoutRowid: 0, strict: 1 },
+    { schema: 'main', name: 'cleanup', type: 'table', columns: 1, withoutRowid: 0, strict: 1 },
+  ],
+})
+
 const validateExistingSchema = (db: DatabaseSync): void => {
-  if (schemaCatalog(db) !== canonicalCatalog()) fail('unsupported-format')
+  if (schemaCatalog(db) !== CANONICAL_CATALOG) fail('unsupported-format')
 }
 
 const integrityIsGood = (db: DatabaseSync): boolean => {
-  const row = db.prepare('PRAGMA integrity_check').get()
-  return row !== undefined && row.integrity_check === 'ok'
+  const row = db.prepare('PRAGMA quick_check(1)').get()
+  return row !== undefined && row.quick_check === 'ok'
 }
 
 const fieldText = (row: SqlRow | undefined, key: string): string =>
@@ -387,8 +430,11 @@ const chmodRegularFile = (path: string): void => {
   let descriptor: number | undefined
   try {
     descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW)
-    fchmodSync(descriptor, 0o600)
+    const info = fstatSync(descriptor)
+    if (!info.isFile()) fail('unsafe-path')
+    if ((info.mode & 0o7777) !== 0o600) fchmodSync(descriptor, 0o600)
   } catch (cause) {
+    if (cause instanceof StoreFault) throw cause
     if (!hasCode(cause, 'ENOENT')) fail(pathFailureCode(cause))
   } finally {
     if (descriptor !== undefined) {
@@ -465,6 +511,8 @@ const initializeDatabase = async (
 ): Promise<{
   readonly sqliteVersion: string
   readonly database: DatabaseSync
+  readonly journalMode: string
+  readonly synchronous: number
 }> => {
   if (!nodeVersionIsSupported()) fail('unsafe-sqlite')
   const sqliteVersion = process.versions.sqlite
@@ -480,8 +528,8 @@ const initializeDatabase = async (
     validateExistingSchema(db)
     await enableWal(db)
     db.exec('PRAGMA synchronous = NORMAL; PRAGMA wal_autocheckpoint = 1000;')
-    if (fieldText(db.prepare('PRAGMA journal_mode').get(), 'journal_mode') !== 'wal')
-      fail('unsafe-sqlite')
+    const journalMode = fieldText(db.prepare('PRAGMA journal_mode').get(), 'journal_mode')
+    if (journalMode !== 'wal') fail('unsafe-sqlite')
     const synchronous = numberField(db.prepare('PRAGMA synchronous').get() ?? {}, 'synchronous')
     if (synchronous !== 1) fail('unsafe-sqlite')
     chmodRegularFile(data.databasePath)
@@ -491,7 +539,7 @@ const initializeDatabase = async (
       `${data.databasePath}-journal`,
     ])
       chmodRegularFile(sidecar)
-    return { sqliteVersion, database: db }
+    return { sqliteVersion, database: db, journalMode, synchronous }
   } catch (cause) {
     try {
       db?.close()
@@ -769,8 +817,8 @@ const open = async (): Promise<unknown> => {
   return {
     type: 'ready',
     sqliteVersion: initialized.sqliteVersion,
-    journalMode: fieldText(connection().prepare('PRAGMA journal_mode').get(), 'journal_mode'),
-    synchronous: numberField(connection().prepare('PRAGMA synchronous').get() ?? {}, 'synchronous'),
+    journalMode: initialized.journalMode,
+    synchronous: initialized.synchronous,
   }
 }
 
