@@ -80,7 +80,8 @@ export interface DevNative {
     rootPath: string,
     expectedDevice: string,
     paths: readonly string[],
-    checkHardlinks: boolean
+    checkHardlinks: boolean,
+    checkParentSymlinks: boolean
   ) => Float64Array
   readonly flockAcquire: (
     path: string,
@@ -105,6 +106,13 @@ export interface DevNative {
     common: string,
     admin: string
   ) => string | null
+  readonly syncFileCoW: (source: string, destination: string, allowReuse: boolean) => void
+  readonly syncDirectoryCoW: (
+    source: string,
+    destination: string,
+    allowReuse: boolean,
+    skipNames: readonly string[]
+  ) => void
 }
 
 export const nativeSourcePath = join(INSTALLATION_ROOT, 'src', 'native', 'dev-native.c')

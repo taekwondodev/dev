@@ -1,3 +1,4 @@
+#include <copyfile.h>
 #include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -9,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/attr.h>
+#include <sys/clonefile.h>
 #include <sys/event.h>
 #include <sys/file.h>
 #include <sys/mount.h>
@@ -16,6 +18,7 @@
 #include <sys/proc.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <sys/vnode.h>
 #include <time.h>
 #include <unistd.h>
 #include <uuid/uuid.h>
@@ -945,6 +948,7 @@ typedef enum {
   WORKTREE_FILE_WRONG_DEVICE = 4,
   WORKTREE_FILE_HARDLINK = 5,
   WORKTREE_FILE_OTHER = 6,
+  WORKTREE_FILE_SYMLINK_ANCESTOR = 7,
 } WorktreeFileKind;
 
 typedef struct {
@@ -952,6 +956,168 @@ typedef struct {
   double size;
   int err;
 } WorktreeFileResult;
+
+__attribute__((no_sanitize("unsigned-integer-overflow"))) static uint32_t fnv1a_bytes(
+    const char *data, size_t len) {
+  uint32_t hash = 2166136261u;
+  for (size_t i = 0; i < len; i += 1) {
+    hash ^= (uint8_t)data[i];
+    hash *= 16777619u;
+  }
+  return hash;
+}
+
+typedef enum {
+  PARENT_UNOCCUPIED = 0,
+  PARENT_OK = 1,
+  PARENT_SYMLINK = 2,
+  PARENT_MISSING = 3,
+  PARENT_ERROR = 4,
+} ParentState;
+
+typedef struct {
+  const char *key;
+  size_t len;
+  uint32_t hash;
+  ParentState state;
+  int err;
+} ParentSlot;
+
+typedef struct {
+  ParentSlot *slots;
+  size_t cap;
+  size_t count;
+} ParentCache;
+
+static bool parent_cache_init(ParentCache *cache, size_t initial_cap) {
+  cache->slots = calloc(initial_cap, sizeof(ParentSlot));
+  if (cache->slots == NULL) {
+    cache->cap = 0;
+    cache->count = 0;
+    return false;
+  }
+  cache->cap = initial_cap;
+  cache->count = 0;
+  return true;
+}
+
+static void parent_cache_free(ParentCache *cache) {
+  free(cache->slots);
+  cache->slots = NULL;
+  cache->cap = 0;
+  cache->count = 0;
+}
+
+static bool parent_cache_find(
+    const ParentCache *cache, const char *key, size_t len, uint32_t hash, ParentState *out_state,
+    int *out_err) {
+  size_t mask = cache->cap - 1;
+  size_t idx = (size_t)hash & mask;
+  while (cache->slots[idx].state != PARENT_UNOCCUPIED) {
+    const ParentSlot *slot = &cache->slots[idx];
+    if (slot->hash == hash && slot->len == len && memcmp(slot->key, key, len) == 0) {
+      *out_state = slot->state;
+      *out_err = slot->err;
+      return true;
+    }
+    idx = (idx + 1) & mask;
+  }
+  return false;
+}
+
+static bool parent_cache_grow(ParentCache *cache) {
+  if (cache->cap > SIZE_MAX / (2 * sizeof(ParentSlot))) return false;
+  size_t next_cap = cache->cap * 2;
+  ParentSlot *next_slots = calloc(next_cap, sizeof(ParentSlot));
+  if (next_slots == NULL) return false;
+  size_t mask = next_cap - 1;
+  for (size_t i = 0; i < cache->cap; i += 1) {
+    if (cache->slots[i].state == PARENT_UNOCCUPIED) continue;
+    size_t idx = (size_t)cache->slots[i].hash & mask;
+    while (next_slots[idx].state != PARENT_UNOCCUPIED) idx = (idx + 1) & mask;
+    next_slots[idx] = cache->slots[i];
+  }
+  free(cache->slots);
+  cache->slots = next_slots;
+  cache->cap = next_cap;
+  return true;
+}
+
+static bool parent_cache_insert(
+    ParentCache *cache, const char *key, size_t len, uint32_t hash, ParentState state, int err) {
+  if ((cache->count + 1) * 2 >= cache->cap) {
+    if (!parent_cache_grow(cache)) return false;
+  }
+  size_t mask = cache->cap - 1;
+  size_t idx = (size_t)hash & mask;
+  while (cache->slots[idx].state != PARENT_UNOCCUPIED) {
+    ParentSlot *slot = &cache->slots[idx];
+    if (slot->hash == hash && slot->len == len && memcmp(slot->key, key, len) == 0) {
+      slot->state = state;
+      slot->err = err;
+      return true;
+    }
+    idx = (idx + 1) & mask;
+  }
+  cache->slots[idx].key = key;
+  cache->slots[idx].len = len;
+  cache->slots[idx].hash = hash;
+  cache->slots[idx].state = state;
+  cache->slots[idx].err = err;
+  cache->count += 1;
+  return true;
+}
+
+static bool verify_parent_ancestors(
+    int dirfd,
+    ParentCache *cache,
+    const char *path,
+    size_t parent_len,
+    ParentState *out_state,
+    int *out_err) {
+  uint32_t full_hash = fnv1a_bytes(path, parent_len);
+  if (parent_cache_find(cache, path, parent_len, full_hash, out_state, out_err)) return true;
+
+  for (size_t pos = 1; pos <= parent_len; pos += 1) {
+    if (pos < parent_len && path[pos] != '/') continue;
+    if (path[pos - 1] == '/') continue;
+    uint32_t seg_hash = pos == parent_len ? full_hash : fnv1a_bytes(path, pos);
+    ParentState seg_state = PARENT_UNOCCUPIED;
+    int seg_err = 0;
+    if (!parent_cache_find(cache, path, pos, seg_hash, &seg_state, &seg_err)) {
+      char prefix[PATH_MAX];
+      memcpy(prefix, path, pos);
+      prefix[pos] = '\0';
+      struct stat st;
+      if (fstatat(dirfd, prefix, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        seg_err = errno;
+        seg_state = seg_err == ENOENT ? PARENT_MISSING : PARENT_ERROR;
+      } else if (S_ISLNK(st.st_mode)) {
+        seg_state = PARENT_SYMLINK;
+        seg_err = 0;
+      } else if (!S_ISDIR(st.st_mode)) {
+        seg_state = PARENT_ERROR;
+        seg_err = ENOTDIR;
+      } else {
+        seg_state = PARENT_OK;
+        seg_err = 0;
+      }
+      if (!parent_cache_insert(cache, path, pos, seg_hash, seg_state, seg_err)) return false;
+    }
+    if (seg_state != PARENT_OK) {
+      if (pos < parent_len) {
+        if (!parent_cache_insert(cache, path, parent_len, full_hash, seg_state, seg_err))
+          return false;
+      }
+      *out_state = seg_state;
+      *out_err = seg_err;
+      return true;
+    }
+  }
+  *out_state = PARENT_OK;
+  *out_err = 0;
+  return true;
+}
 
 static bool is_safe_relative_path(const char *path, size_t len) {
   if (len == 0 || path[0] == '/') return false;
@@ -1001,10 +1167,11 @@ static void inspect_one_worktree_file(
 }
 
 static napi_value inspect_worktree_files(napi_env env, napi_callback_info info) {
-  size_t argc = 4;
-  napi_value argv[4];
-  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 4)
-    return reject(env, "Worktree root, device, paths and hardlink flag are required");
+  size_t argc = 5;
+  napi_value argv[5];
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 5)
+    return reject(
+        env, "Worktree root, device, paths, hardlink flag and parent-symlink flag are required");
   char root_path[PATH_MAX];
   napi_value failure;
   if (!read_string(env, argv[0], root_path, &failure)) return failure;
@@ -1038,6 +1205,10 @@ static napi_value inspect_worktree_files(napi_env env, napi_callback_info info) 
   if (napi_get_value_bool(env, argv[3], &check_hardlinks) != napi_ok)
     return reject(env, "A boolean checkHardlinks flag is required");
 
+  bool check_parent_symlinks = false;
+  if (napi_get_value_bool(env, argv[4], &check_parent_symlinks) != napi_ok)
+    return reject(env, "A boolean checkParentSymlinks flag is required");
+
   if (count == 0) {
     napi_value empty_buf;
     napi_value empty_arr;
@@ -1053,10 +1224,18 @@ static napi_value inspect_worktree_files(napi_env env, napi_callback_info info) 
   size_t path_buf_cap = (size_t)count * 64 + 256;
   char *path_buf = malloc(path_buf_cap);
   size_t *offsets = malloc((size_t)count * sizeof(size_t));
+  size_t *lengths = malloc((size_t)count * sizeof(size_t));
+  uint32_t *stat_indices = malloc((size_t)count * sizeof(uint32_t));
   WorktreeFileResult *results = calloc((size_t)count, sizeof(WorktreeFileResult));
+  ParentCache parent_cache = {NULL, 0, 0};
   napi_value err_return = NULL;
-  if (path_buf == NULL || offsets == NULL || results == NULL) {
+  if (path_buf == NULL || offsets == NULL || lengths == NULL || stat_indices == NULL ||
+      results == NULL) {
     err_return = fail(env, "malloc", ENOMEM);
+    goto cleanup;
+  }
+  if (check_parent_symlinks && !parent_cache_init(&parent_cache, 64)) {
+    err_return = fail(env, "calloc", ENOMEM);
     goto cleanup;
   }
 
@@ -1091,6 +1270,7 @@ static napi_value inspect_worktree_files(napi_env env, napi_callback_info info) 
       path_buf_cap = next_cap;
     }
     offsets[i] = path_buf_used;
+    lengths[i] = len;
     size_t written = 0;
     if (napi_get_value_string_utf8(env, item, path_buf + path_buf_used, len + 1, &written) !=
             napi_ok ||
@@ -1102,16 +1282,65 @@ static napi_value inspect_worktree_files(napi_env env, napi_callback_info info) 
     path_buf_used += written + 1;
   }
 
-  if (count >= 64) {
+  size_t stat_count = 0;
+  if (check_parent_symlinks) {
+    for (uint32_t i = 0; i < count; i += 1) {
+      const char *rel = path_buf + offsets[i];
+      size_t len = lengths[i];
+      size_t last_slash = len;
+      for (size_t pos = len; pos > 0; pos -= 1) {
+        if (rel[pos - 1] == '/') {
+          last_slash = pos - 1;
+          break;
+        }
+      }
+      if (last_slash < len && last_slash > 0) {
+        ParentState state = PARENT_OK;
+        int parent_err = 0;
+        if (!verify_parent_ancestors(dirfd, &parent_cache, rel, last_slash, &state, &parent_err)) {
+          err_return = fail(env, "calloc", ENOMEM);
+          goto cleanup;
+        }
+        if (state == PARENT_SYMLINK) {
+          results[i].kind = WORKTREE_FILE_SYMLINK_ANCESTOR;
+          results[i].size = 0.0;
+          results[i].err = 0;
+          continue;
+        }
+        if (state == PARENT_MISSING) {
+          results[i].kind = WORKTREE_FILE_MISSING;
+          results[i].size = 0.0;
+          results[i].err = parent_err;
+          continue;
+        }
+        if (state == PARENT_ERROR) {
+          results[i].kind = WORKTREE_FILE_STAT_ERROR;
+          results[i].size = 0.0;
+          results[i].err = parent_err;
+          continue;
+        }
+      }
+      stat_indices[stat_count] = i;
+      stat_count += 1;
+    }
+  } else {
+    for (uint32_t i = 0; i < count; i += 1) stat_indices[i] = i;
+    stat_count = (size_t)count;
+  }
+  parent_cache_free(&parent_cache);
+
+  if (stat_count >= 64) {
     dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-    dispatch_apply((size_t)count, queue, ^(size_t idx) {
+    dispatch_apply(stat_count, queue, ^(size_t slot) {
+      uint32_t idx = stat_indices[slot];
       inspect_one_worktree_file(
           dirfd, expected_dev, check_hardlinks, path_buf + offsets[idx], &results[idx]);
     });
   } else {
-    for (uint32_t i = 0; i < count; i += 1) {
+    for (size_t slot = 0; slot < stat_count; slot += 1) {
+      uint32_t idx = stat_indices[slot];
       inspect_one_worktree_file(
-          dirfd, expected_dev, check_hardlinks, path_buf + offsets[i], &results[i]);
+          dirfd, expected_dev, check_hardlinks, path_buf + offsets[idx], &results[idx]);
     }
   }
   close(dirfd);
@@ -1120,6 +1349,10 @@ static napi_value inspect_worktree_files(napi_env env, napi_callback_info info) 
   path_buf = NULL;
   free(offsets);
   offsets = NULL;
+  free(lengths);
+  lengths = NULL;
+  free(stat_indices);
+  stat_indices = NULL;
 
   napi_value buffer;
   napi_value array;
@@ -1141,8 +1374,11 @@ static napi_value inspect_worktree_files(napi_env env, napi_callback_info info) 
 
 cleanup:
   if (dirfd >= 0) close(dirfd);
+  parent_cache_free(&parent_cache);
   free(path_buf);
   free(offsets);
+  free(lengths);
+  free(stat_indices);
   free(results);
   return err_return;
 }
@@ -1804,6 +2040,1000 @@ static napi_value verify_git_workspace_links(napi_env env, napi_callback_info in
   return text(env, config_stamp);
 }
 
+#define COW_BULK_BUF_SIZE 32768
+#define COW_MAX_DEPTH 64
+
+typedef struct {
+  size_t name_offset;
+  size_t name_len;
+  uint32_t objtype;
+  uint32_t mode;
+  int64_t size;
+  struct timespec mtime;
+  struct timespec atime;
+  bool has_meta;
+} BulkEntry;
+
+typedef struct {
+  BulkEntry *entries;
+  size_t count;
+  size_t cap;
+  char *names;
+  size_t names_used;
+  size_t names_cap;
+} BulkDirList;
+
+typedef struct {
+  size_t index;
+  uint32_t hash;
+  bool occupied;
+} BulkNameSlot;
+
+typedef struct {
+  BulkNameSlot *slots;
+  size_t cap;
+} BulkNameMap;
+
+static void bulk_dir_list_free(BulkDirList *list) {
+  free(list->entries);
+  free(list->names);
+  list->entries = NULL;
+  list->names = NULL;
+  list->count = 0;
+  list->cap = 0;
+  list->names_used = 0;
+  list->names_cap = 0;
+}
+
+static bool bulk_dir_list_append(
+    BulkDirList *list,
+    const char *name,
+    size_t name_len,
+    uint32_t objtype,
+    uint32_t mode,
+    int64_t size,
+    struct timespec mtime,
+    struct timespec atime,
+    bool has_meta) {
+  if (list->count == list->cap) {
+    size_t next_cap = list->cap == 0 ? 32 : list->cap * 2;
+    if (next_cap < list->cap || next_cap > SIZE_MAX / sizeof(BulkEntry)) return false;
+    BulkEntry *grown = realloc(list->entries, next_cap * sizeof(BulkEntry));
+    if (grown == NULL) return false;
+    list->entries = grown;
+    list->cap = next_cap;
+  }
+  if (name_len >= SIZE_MAX - 1 || list->names_used > SIZE_MAX - name_len - 1) return false;
+  size_t needed = list->names_used + name_len + 1;
+  if (needed > list->names_cap) {
+    size_t next_cap = list->names_cap == 0 ? 1024 : list->names_cap;
+    while (next_cap < needed) {
+      if (next_cap > SIZE_MAX / 2) return false;
+      next_cap *= 2;
+    }
+    char *grown = realloc(list->names, next_cap);
+    if (grown == NULL) return false;
+    list->names = grown;
+    list->names_cap = next_cap;
+  }
+  size_t offset = list->names_used;
+  memcpy(list->names + offset, name, name_len);
+  list->names[offset + name_len] = '\0';
+  list->names_used = needed;
+  BulkEntry *entry = &list->entries[list->count];
+  entry->name_offset = offset;
+  entry->name_len = name_len;
+  entry->objtype = objtype;
+  entry->mode = mode;
+  entry->size = size;
+  entry->mtime = mtime;
+  entry->atime = atime;
+  entry->has_meta = has_meta;
+  list->count += 1;
+  return true;
+}
+
+static bool bulk_name_map_build(BulkNameMap *map, const BulkDirList *list) {
+  size_t cap = 32;
+  while (cap < (list->count + 1) * 2) {
+    if (cap > SIZE_MAX / (2 * sizeof(BulkNameSlot))) return false;
+    cap *= 2;
+  }
+  map->slots = calloc(cap, sizeof(BulkNameSlot));
+  if (map->slots == NULL) {
+    map->cap = 0;
+    return false;
+  }
+  map->cap = cap;
+  size_t mask = cap - 1;
+  for (size_t i = 0; i < list->count; i += 1) {
+    const BulkEntry *entry = &list->entries[i];
+    const char *name = list->names + entry->name_offset;
+    uint32_t hash = fnv1a_bytes(name, entry->name_len);
+    size_t slot = (size_t)hash & mask;
+    while (map->slots[slot].occupied) {
+      const BulkEntry *existing = &list->entries[map->slots[slot].index];
+      if (map->slots[slot].hash == hash && existing->name_len == entry->name_len &&
+          memcmp(list->names + existing->name_offset, name, entry->name_len) == 0) {
+        map->slots[slot].index = i;
+        break;
+      }
+      slot = (slot + 1) & mask;
+    }
+    if (!map->slots[slot].occupied) {
+      map->slots[slot].occupied = true;
+      map->slots[slot].hash = hash;
+      map->slots[slot].index = i;
+    }
+  }
+  return true;
+}
+
+static bool bulk_name_map_find(
+    const BulkNameMap *map, const BulkDirList *list, const char *name, size_t len,
+    size_t *out_index) {
+  if (map->cap == 0 || map->slots == NULL || list->entries == NULL || list->names == NULL)
+    return false;
+  uint32_t hash = fnv1a_bytes(name, len);
+  size_t mask = map->cap - 1;
+  size_t slot = (size_t)hash & mask;
+  while (map->slots[slot].occupied) {
+    const BulkEntry *entry = &list->entries[map->slots[slot].index];
+    if (map->slots[slot].hash == hash && entry->name_len == len &&
+        memcmp(list->names + entry->name_offset, name, len) == 0) {
+      *out_index = map->slots[slot].index;
+      return true;
+    }
+    slot = (slot + 1) & mask;
+  }
+  return false;
+}
+
+static int read_dir_bulk(
+    int dirfd, void *bulk_buf, bool with_meta, BulkDirList *out, const char **err_call) {
+  struct attrlist al;
+  memset(&al, 0, sizeof al);
+  al.bitmapcount = ATTR_BIT_MAP_COUNT;
+  if (with_meta) {
+    al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE |
+                    ATTR_CMN_MODTIME | ATTR_CMN_ACCTIME | ATTR_CMN_ACCESSMASK;
+    al.fileattr = ATTR_FILE_DATALENGTH;
+  } else {
+    al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE;
+  }
+  for (;;) {
+    int count = getattrlistbulk(dirfd, &al, bulk_buf, COW_BULK_BUF_SIZE, 0);
+    if (count < 0) {
+      if (errno == EINTR) continue;
+      *err_call = "getattrlistbulk";
+      return errno;
+    }
+    if (count == 0) return 0;
+    size_t offset = 0;
+    for (int i = 0; i < count; i += 1) {
+      if (offset > COW_BULK_BUF_SIZE - sizeof(uint32_t)) {
+        *err_call = "getattrlistbulk";
+        return EIO;
+      }
+      uint32_t entry_len = 0;
+      memcpy(&entry_len, (const char *)bulk_buf + offset, sizeof entry_len);
+      if (entry_len < sizeof(uint32_t) + sizeof(attribute_set_t) ||
+          entry_len > COW_BULK_BUF_SIZE - offset) {
+        *err_call = "getattrlistbulk";
+        return EIO;
+      }
+      const char *entry_start = (const char *)bulk_buf + offset;
+      const char *entry_end = entry_start + entry_len;
+      const char *cur = entry_start + sizeof(uint32_t);
+      attribute_set_t ret;
+      memcpy(&ret, cur, sizeof ret);
+      cur += sizeof ret;
+
+      const char *name = NULL;
+      size_t name_len = 0;
+      if ((ret.commonattr & ATTR_CMN_NAME) != 0) {
+        if ((size_t)(entry_end - cur) < sizeof(attrreference_t)) {
+          *err_call = "getattrlistbulk";
+          return EIO;
+        }
+        attrreference_t ref;
+        memcpy(&ref, cur, sizeof ref);
+        if (ref.attr_dataoffset < 0 || (size_t)ref.attr_dataoffset > (size_t)(entry_end - cur) ||
+            ref.attr_length == 0 ||
+            (size_t)ref.attr_length > (size_t)(entry_end - cur) - (size_t)ref.attr_dataoffset) {
+          *err_call = "getattrlistbulk";
+          return EIO;
+        }
+        name = cur + ref.attr_dataoffset;
+        name_len = strnlen(name, (size_t)ref.attr_length);
+        cur += sizeof ref;
+      }
+
+      uint32_t objtype = VNON;
+      bool has_objtype = false;
+      if ((ret.commonattr & ATTR_CMN_OBJTYPE) != 0) {
+        if ((size_t)(entry_end - cur) < sizeof(fsobj_type_t)) {
+          *err_call = "getattrlistbulk";
+          return EIO;
+        }
+        fsobj_type_t raw_type = VNON;
+        memcpy(&raw_type, cur, sizeof raw_type);
+        objtype = raw_type;
+        has_objtype = true;
+        cur += sizeof raw_type;
+      }
+
+      struct timespec mtime = {0, 0};
+      bool has_mtime = false;
+      if ((ret.commonattr & ATTR_CMN_MODTIME) != 0) {
+        if ((size_t)(entry_end - cur) < sizeof mtime) {
+          *err_call = "getattrlistbulk";
+          return EIO;
+        }
+        memcpy(&mtime, cur, sizeof mtime);
+        has_mtime = true;
+        cur += sizeof mtime;
+      }
+
+      struct timespec atime = {0, 0};
+      bool has_atime = false;
+      if ((ret.commonattr & ATTR_CMN_ACCTIME) != 0) {
+        if ((size_t)(entry_end - cur) < sizeof atime) {
+          *err_call = "getattrlistbulk";
+          return EIO;
+        }
+        memcpy(&atime, cur, sizeof atime);
+        has_atime = true;
+        cur += sizeof atime;
+      }
+
+      uint32_t mode = 0;
+      bool has_mode = false;
+      if ((ret.commonattr & ATTR_CMN_ACCESSMASK) != 0) {
+        if ((size_t)(entry_end - cur) < sizeof mode) {
+          *err_call = "getattrlistbulk";
+          return EIO;
+        }
+        memcpy(&mode, cur, sizeof mode);
+        has_mode = true;
+        cur += sizeof mode;
+      }
+
+      int64_t size = 0;
+      bool has_size = false;
+      if ((ret.fileattr & ATTR_FILE_DATALENGTH) != 0) {
+        if ((size_t)(entry_end - cur) < sizeof(off_t)) {
+          *err_call = "getattrlistbulk";
+          return EIO;
+        }
+        off_t raw_size = 0;
+        memcpy(&raw_size, cur, sizeof raw_size);
+        size = (int64_t)raw_size;
+        has_size = true;
+      }
+
+      offset += entry_len;
+      if (name == NULL || name_len == 0) continue;
+      if ((name_len == 1 && name[0] == '.') || (name_len == 2 && name[0] == '.' && name[1] == '.'))
+        continue;
+      if (!has_objtype && name_len < PATH_MAX) {
+        char name_buf[PATH_MAX];
+        memcpy(name_buf, name, name_len);
+        name_buf[name_len] = '\0';
+        struct stat st;
+        if (fstatat(dirfd, name_buf, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+          if (S_ISREG(st.st_mode)) objtype = VREG;
+          else if (S_ISDIR(st.st_mode)) objtype = VDIR;
+          else if (S_ISLNK(st.st_mode)) objtype = VLNK;
+          mode = (uint32_t)(st.st_mode & 07777);
+          size = (int64_t)st.st_size;
+          mtime = st.st_mtimespec;
+          atime = st.st_atimespec;
+          has_mtime = true;
+          has_atime = true;
+          has_mode = true;
+          has_size = true;
+        }
+      }
+      bool has_meta = with_meta && has_mtime && has_atime && has_mode &&
+                      (objtype != VREG || has_size);
+      if (!bulk_dir_list_append(
+              out, name, name_len, objtype, mode & 07777u, size, mtime, atime, has_meta)) {
+        *err_call = "realloc";
+        return ENOMEM;
+      }
+    }
+  }
+}
+
+static int remove_entry_at(
+    int dirfd, const char *name, bool is_dir_hint, int depth, void *bulk_buf,
+    const char **err_call);
+
+static int remove_dir_contents(int dirfd, int depth, void *bulk_buf, const char **err_call) {
+  if (depth > COW_MAX_DEPTH) {
+    *err_call = "remove";
+    return ELOOP;
+  }
+  BulkDirList list = {NULL, 0, 0, NULL, 0, 0};
+  int code = read_dir_bulk(dirfd, bulk_buf, false, &list, err_call);
+  if (code != 0) {
+    bulk_dir_list_free(&list);
+    return code;
+  }
+  for (size_t i = 0; i < list.count; i += 1) {
+    const BulkEntry *entry = &list.entries[i];
+    const char *child_name = list.names + entry->name_offset;
+    code = remove_entry_at(
+        dirfd, child_name, entry->objtype == VDIR, depth + 1, bulk_buf, err_call);
+    if (code != 0) {
+      bulk_dir_list_free(&list);
+      return code;
+    }
+  }
+  bulk_dir_list_free(&list);
+  return 0;
+}
+
+static int remove_entry_at(
+    int dirfd, const char *name, bool is_dir_hint, int depth, void *bulk_buf,
+    const char **err_call) {
+  if (!is_dir_hint) {
+    if (unlinkat(dirfd, name, 0) == 0 || errno == ENOENT) return 0;
+    if (errno != EISDIR && errno != EPERM) {
+      *err_call = "unlinkat";
+      return errno;
+    }
+  }
+  struct stat st;
+  if (fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+    if (errno == ENOENT) return 0;
+    *err_call = "fstatat";
+    return errno;
+  }
+  if (!S_ISDIR(st.st_mode)) {
+    if (unlinkat(dirfd, name, 0) == 0 || errno == ENOENT) return 0;
+    *err_call = "unlinkat";
+    return errno;
+  }
+  int subfd = openat(dirfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (subfd < 0 && errno == EACCES) {
+    if (fchmodat(dirfd, name, 0700, AT_SYMLINK_NOFOLLOW) == 0)
+      subfd = openat(dirfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  }
+  if (subfd < 0) {
+    if (errno == ENOENT) return 0;
+    *err_call = "openat";
+    return errno;
+  }
+  struct stat opened_st;
+  if (fstat(subfd, &opened_st) == 0 && (opened_st.st_mode & 0700) != 0700) {
+    if (fchmod(subfd, 0700) != 0) {
+      int code = errno;
+      close(subfd);
+      *err_call = "fchmod";
+      return code;
+    }
+  }
+  int code = remove_dir_contents(subfd, depth, bulk_buf, err_call);
+  close(subfd);
+  if (code != 0) return code;
+  if (unlinkat(dirfd, name, AT_REMOVEDIR) != 0 && errno != ENOENT) {
+    *err_call = "unlinkat";
+    return errno;
+  }
+  return 0;
+}
+
+static int remove_path_recursive(const char *path, void *bulk_buf, const char **err_call) {
+  struct stat st;
+  if (lstat(path, &st) != 0) {
+    if (errno == ENOENT) return 0;
+    *err_call = "lstat";
+    return errno;
+  }
+  if (!S_ISDIR(st.st_mode)) {
+    if (unlink(path) == 0 || errno == ENOENT) return 0;
+    *err_call = "unlink";
+    return errno;
+  }
+  int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0 && errno == EACCES) {
+    if (fchmodat(AT_FDCWD, path, 0700, AT_SYMLINK_NOFOLLOW) == 0)
+      fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  }
+  if (fd < 0) {
+    if (errno == ENOENT) return 0;
+    *err_call = "open";
+    return errno;
+  }
+  struct stat opened_st;
+  if (fstat(fd, &opened_st) == 0 && (opened_st.st_mode & 0700) != 0700) {
+    if (fchmod(fd, 0700) != 0) {
+      int code = errno;
+      close(fd);
+      *err_call = "fchmod";
+      return code;
+    }
+  }
+  void *owned_buf = NULL;
+  if (bulk_buf == NULL) {
+    owned_buf = malloc(COW_BULK_BUF_SIZE);
+    if (owned_buf == NULL) {
+      close(fd);
+      *err_call = "malloc";
+      return ENOMEM;
+    }
+    bulk_buf = owned_buf;
+  }
+  int code = remove_dir_contents(fd, 0, bulk_buf, err_call);
+  free(owned_buf);
+  close(fd);
+  if (code != 0) return code;
+  if (rmdir(path) != 0 && errno != ENOENT) {
+    *err_call = "rmdir";
+    return errno;
+  }
+  return 0;
+}
+
+static int mkdir_p_private(const char *path, const char **err_call) {
+  char buf[PATH_MAX];
+  size_t len = strlen(path);
+  if (len == 0 || len >= sizeof buf) {
+    *err_call = "mkdir";
+    return EINVAL;
+  }
+  memcpy(buf, path, len + 1);
+  for (size_t i = 1; i < len; i += 1) {
+    if (buf[i] != '/') continue;
+    buf[i] = '\0';
+    if (mkdir(buf, 0700) != 0 && errno != EEXIST) {
+      *err_call = "mkdir";
+      return errno;
+    }
+    buf[i] = '/';
+  }
+  if (mkdir(buf, 0700) != 0 && errno != EEXIST) {
+    *err_call = "mkdir";
+    return errno;
+  }
+  int fd = open(buf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0 && errno == EACCES) {
+    if (fchmodat(AT_FDCWD, buf, 0700, AT_SYMLINK_NOFOLLOW) == 0)
+      fd = open(buf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  }
+  if (fd < 0) {
+    *err_call = "open";
+    return errno;
+  }
+  if (fchmod(fd, 0700) != 0) {
+    int code = errno;
+    close(fd);
+    *err_call = "fchmod";
+    return code;
+  }
+  close(fd);
+  return 0;
+}
+
+static int copy_regular_file_at(
+    int src_dirfd,
+    const char *src_name,
+    int dst_dirfd,
+    const char *dst_name,
+    const char **err_call) {
+  int sfd = openat(src_dirfd, src_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+  if (sfd < 0) {
+    if (errno == ELOOP) return 0;
+    *err_call = "openat";
+    return errno;
+  }
+  struct stat sst;
+  if (fstat(sfd, &sst) != 0) {
+    int code = errno;
+    close(sfd);
+    *err_call = "fstat";
+    return code;
+  }
+  if (!S_ISREG(sst.st_mode)) {
+    close(sfd);
+    return 0;
+  }
+  if (fclonefileat(sfd, dst_dirfd, dst_name, CLONE_NOOWNERCOPY) == 0) {
+    close(sfd);
+    if (fchmodat(dst_dirfd, dst_name, 0600, AT_SYMLINK_NOFOLLOW) != 0) {
+      int code = errno;
+      unlinkat(dst_dirfd, dst_name, 0);
+      *err_call = "fchmodat";
+      return code;
+    }
+    return 0;
+  }
+  if (errno != EXDEV && errno != ENOTSUP && errno != EOPNOTSUPP && errno != EINVAL) {
+    int code = errno;
+    close(sfd);
+    *err_call = "fclonefileat";
+    return code;
+  }
+  int dfd = openat(dst_dirfd, dst_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (dfd < 0) {
+    int code = errno;
+    close(sfd);
+    *err_call = "openat";
+    return code;
+  }
+  if (fcopyfile(sfd, dfd, NULL, COPYFILE_DATA) != 0) {
+    int code = errno;
+    close(dfd);
+    close(sfd);
+    unlinkat(dst_dirfd, dst_name, 0);
+    *err_call = "fcopyfile";
+    return code;
+  }
+  close(sfd);
+  if (fchmod(dfd, 0600) != 0) {
+    int code = errno;
+    close(dfd);
+    unlinkat(dst_dirfd, dst_name, 0);
+    *err_call = "fchmod";
+    return code;
+  }
+  struct timespec times[2];
+  times[0] = sst.st_atimespec;
+  times[1] = sst.st_mtimespec;
+  if (futimens(dfd, times) != 0) {
+    int code = errno;
+    close(dfd);
+    unlinkat(dst_dirfd, dst_name, 0);
+    *err_call = "futimens";
+    return code;
+  }
+  if (close(dfd) != 0) {
+    int code = errno;
+    unlinkat(dst_dirfd, dst_name, 0);
+    *err_call = "close";
+    return code;
+  }
+  return 0;
+}
+
+static bool name_is_skipped(
+    const char *name, size_t len, const char *const *skip_names, const size_t *skip_lens,
+    size_t skip_count) {
+  for (size_t i = 0; i < skip_count; i += 1) {
+    if (skip_lens[i] == len && memcmp(skip_names[i], name, len) == 0) return true;
+  }
+  return false;
+}
+
+static int sync_dir_fds(
+    int src_fd,
+    int dst_fd,
+    bool allow_reuse,
+    const char *const *skip_names,
+    const size_t *skip_lens,
+    size_t skip_count,
+    int depth,
+    void *bulk_buf,
+    const char **err_call) {
+  if (depth > COW_MAX_DEPTH) {
+    *err_call = "syncDirectoryCoW";
+    return ELOOP;
+  }
+  BulkDirList src_list = {NULL, 0, 0, NULL, 0, 0};
+  BulkDirList dst_list = {NULL, 0, 0, NULL, 0, 0};
+  BulkNameMap kept_map = {NULL, 0};
+  BulkNameMap dst_map = {NULL, 0};
+  BulkDirList kept_list = {NULL, 0, 0, NULL, 0, 0};
+  int code = read_dir_bulk(src_fd, bulk_buf, true, &src_list, err_call);
+  if (code != 0) goto done;
+  code = read_dir_bulk(dst_fd, bulk_buf, true, &dst_list, err_call);
+  if (code != 0) goto done;
+
+  for (size_t i = 0; i < src_list.count; i += 1) {
+    const BulkEntry *entry = &src_list.entries[i];
+    if (entry->objtype != VREG && entry->objtype != VDIR) continue;
+    const char *name = src_list.names + entry->name_offset;
+    if (name_is_skipped(name, entry->name_len, skip_names, skip_lens, skip_count)) continue;
+    if (!bulk_dir_list_append(
+            &kept_list,
+            name,
+            entry->name_len,
+            entry->objtype,
+            entry->mode,
+            entry->size,
+            entry->mtime,
+            entry->atime,
+            entry->has_meta)) {
+      *err_call = "realloc";
+      code = ENOMEM;
+      goto done;
+    }
+  }
+  bulk_dir_list_free(&src_list);
+
+  if (!bulk_name_map_build(&kept_map, &kept_list) || !bulk_name_map_build(&dst_map, &dst_list)) {
+    *err_call = "calloc";
+    code = ENOMEM;
+    goto done;
+  }
+
+  for (size_t i = 0; i < dst_list.count; i += 1) {
+    const BulkEntry *entry = &dst_list.entries[i];
+    const char *name = dst_list.names + entry->name_offset;
+    size_t kept_idx = 0;
+    if (!bulk_name_map_find(&kept_map, &kept_list, name, entry->name_len, &kept_idx)) {
+      code = remove_entry_at(dst_fd, name, entry->objtype == VDIR, depth, bulk_buf, err_call);
+      if (code != 0) goto done;
+    }
+  }
+
+  for (size_t i = 0; i < kept_list.count; i += 1) {
+    BulkEntry *src_entry = &kept_list.entries[i];
+    if (src_entry->objtype != VREG) continue;
+    const char *name = kept_list.names + src_entry->name_offset;
+    if (!src_entry->has_meta) {
+      struct stat st;
+      if (fstatat(src_fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        *err_call = "fstatat";
+        code = errno;
+        goto done;
+      }
+      if (!S_ISREG(st.st_mode)) continue;
+      src_entry->size = (int64_t)st.st_size;
+      src_entry->mtime = st.st_mtimespec;
+      src_entry->atime = st.st_atimespec;
+      src_entry->mode = (uint32_t)(st.st_mode & 07777);
+      src_entry->has_meta = true;
+    }
+    size_t dst_idx = 0;
+    bool dst_exists = bulk_name_map_find(&dst_map, &dst_list, name, src_entry->name_len, &dst_idx);
+    if (dst_exists) {
+      BulkEntry *dst_entry = &dst_list.entries[dst_idx];
+      if (allow_reuse && dst_entry->objtype == VREG) {
+        if (!dst_entry->has_meta) {
+          struct stat dst_st;
+          if (fstatat(dst_fd, name, &dst_st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(dst_st.st_mode)) {
+            dst_entry->size = (int64_t)dst_st.st_size;
+            dst_entry->mtime = dst_st.st_mtimespec;
+            dst_entry->mode = (uint32_t)(dst_st.st_mode & 07777);
+            dst_entry->has_meta = true;
+          }
+        }
+        if (dst_entry->has_meta && dst_entry->size == src_entry->size &&
+            dst_entry->mtime.tv_sec == src_entry->mtime.tv_sec &&
+            dst_entry->mtime.tv_nsec == src_entry->mtime.tv_nsec &&
+            (dst_entry->mode & 07777u) == 0600u)
+          continue;
+      }
+      code = remove_entry_at(dst_fd, name, dst_entry->objtype == VDIR, depth, bulk_buf, err_call);
+      if (code != 0) goto done;
+    }
+    code = copy_regular_file_at(src_fd, name, dst_fd, name, err_call);
+    if (code != 0) goto done;
+  }
+
+  for (size_t i = 0; i < kept_list.count; i += 1) {
+    const BulkEntry *src_entry = &kept_list.entries[i];
+    if (src_entry->objtype != VDIR) continue;
+    const char *name = kept_list.names + src_entry->name_offset;
+    size_t dst_idx = 0;
+    bool dst_exists = bulk_name_map_find(&dst_map, &dst_list, name, src_entry->name_len, &dst_idx);
+    bool need_mkdir = !dst_exists;
+    bool need_chmod = !dst_exists;
+    if (dst_exists) {
+      const BulkEntry *dst_entry = &dst_list.entries[dst_idx];
+      if (dst_entry->objtype != VDIR) {
+        code = remove_entry_at(dst_fd, name, false, depth, bulk_buf, err_call);
+        if (code != 0) goto done;
+        need_mkdir = true;
+        need_chmod = true;
+      } else if (!dst_entry->has_meta || (dst_entry->mode & 07777u) != 0700u) {
+        need_chmod = true;
+      }
+    }
+    if (need_mkdir && mkdirat(dst_fd, name, 0700) != 0 && errno != EEXIST) {
+      *err_call = "mkdirat";
+      code = errno;
+      goto done;
+    }
+    int sub_src = openat(src_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (sub_src < 0) {
+      *err_call = "openat";
+      code = errno;
+      goto done;
+    }
+    int sub_dst = openat(dst_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (sub_dst < 0 && errno == EACCES) {
+      if (fchmodat(dst_fd, name, 0700, AT_SYMLINK_NOFOLLOW) == 0)
+        sub_dst = openat(dst_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    }
+    if (sub_dst < 0) {
+      code = errno;
+      close(sub_src);
+      *err_call = "openat";
+      goto done;
+    }
+    struct stat sub_src_st;
+    struct stat sub_dst_st;
+    if (fstat(sub_src, &sub_src_st) != 0 || fstat(sub_dst, &sub_dst_st) != 0) {
+      code = errno;
+      close(sub_dst);
+      close(sub_src);
+      *err_call = "fstat";
+      goto done;
+    }
+    if (sub_src_st.st_dev == sub_dst_st.st_dev && sub_src_st.st_ino == sub_dst_st.st_ino) {
+      close(sub_dst);
+      close(sub_src);
+      *err_call = "syncDirectoryCoW";
+      code = EINVAL;
+      goto done;
+    }
+    if ((need_chmod || (sub_dst_st.st_mode & 07777) != 0700) && fchmod(sub_dst, 0700) != 0) {
+      code = errno;
+      close(sub_dst);
+      close(sub_src);
+      *err_call = "fchmod";
+      goto done;
+    }
+    code = sync_dir_fds(
+        sub_src, sub_dst, allow_reuse, skip_names, skip_lens, skip_count, depth + 1, bulk_buf,
+        err_call);
+    close(sub_dst);
+    close(sub_src);
+    if (code != 0) goto done;
+  }
+
+done:
+  free(kept_map.slots);
+  free(dst_map.slots);
+  bulk_dir_list_free(&src_list);
+  bulk_dir_list_free(&dst_list);
+  bulk_dir_list_free(&kept_list);
+  return code;
+}
+
+static bool read_nonroot_path(napi_env env, napi_value value, char *path, napi_value *failure) {
+  if (!read_string(env, value, path, failure)) return false;
+  size_t len = strlen(path);
+  if (len == 0 || path[len - 1] == '/') {
+    *failure = reject(env, "Path must not be empty or end with a trailing slash");
+    return false;
+  }
+  return true;
+}
+
+static napi_value sync_file_cow(napi_env env, napi_callback_info info) {
+  size_t argc = 3;
+  napi_value argv[3];
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 3)
+    return reject(env, "Source path, destination path and allowReuse flag are required");
+  char source[PATH_MAX];
+  char destination[PATH_MAX];
+  napi_value failure;
+  if (!read_nonroot_path(env, argv[0], source, &failure) ||
+      !read_nonroot_path(env, argv[1], destination, &failure))
+    return failure;
+  bool allow_reuse = false;
+  if (napi_get_value_bool(env, argv[2], &allow_reuse) != napi_ok)
+    return reject(env, "A boolean allowReuse flag is required");
+
+  napi_value undef;
+  REQUIRE(napi_get_undefined(env, &undef));
+
+  struct stat src_st;
+  if (lstat(source, &src_st) != 0) return fail(env, "lstat", errno);
+  if (!S_ISREG(src_st.st_mode)) return undef;
+
+  struct stat dst_st;
+  bool dst_exists = false;
+  if (lstat(destination, &dst_st) == 0) {
+    dst_exists = true;
+    if (src_st.st_dev == dst_st.st_dev && src_st.st_ino == dst_st.st_ino)
+      return reject(env, "Source and destination refer to the same file");
+    if (allow_reuse && S_ISREG(dst_st.st_mode) && dst_st.st_size == src_st.st_size &&
+        dst_st.st_mtimespec.tv_sec == src_st.st_mtimespec.tv_sec &&
+        dst_st.st_mtimespec.tv_nsec == src_st.st_mtimespec.tv_nsec &&
+        (dst_st.st_mode & 07777) == 0600) {
+      return undef;
+    }
+  } else if (errno != ENOENT) {
+    return fail(env, "lstat", errno);
+  }
+
+  const char *err_call = "syncFileCoW";
+  if (dst_exists) {
+    int rm_code = remove_path_recursive(destination, NULL, &err_call);
+    if (rm_code != 0) return fail(env, err_call, rm_code);
+  }
+
+  int copy_code = copy_regular_file_at(AT_FDCWD, source, AT_FDCWD, destination, &err_call);
+  if (copy_code != 0) return fail(env, err_call, copy_code);
+  return undef;
+}
+
+static napi_value sync_directory_cow(napi_env env, napi_callback_info info) {
+  size_t argc = 4;
+  napi_value argv[4];
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 4)
+    return reject(
+        env, "Source path, destination path, allowReuse flag and skipNames array are required");
+  char source[PATH_MAX];
+  char destination[PATH_MAX];
+  napi_value failure;
+  if (!read_nonroot_path(env, argv[0], source, &failure) ||
+      !read_nonroot_path(env, argv[1], destination, &failure))
+    return failure;
+  bool allow_reuse = false;
+  if (napi_get_value_bool(env, argv[2], &allow_reuse) != napi_ok)
+    return reject(env, "A boolean allowReuse flag is required");
+  bool is_array = false;
+  REQUIRE(napi_is_array(env, argv[3], &is_array));
+  if (!is_array) return reject(env, "A skipNames string array is required");
+  uint32_t skip_count_u32 = 0;
+  REQUIRE(napi_get_array_length(env, argv[3], &skip_count_u32));
+  size_t skip_count = (size_t)skip_count_u32;
+
+  char **skip_names = NULL;
+  size_t *skip_lens = NULL;
+  void *bulk_buf = NULL;
+  int src_fd = -1;
+  int dst_fd = -1;
+  napi_value err_return = NULL;
+
+  if (skip_count > 0) {
+    skip_names = calloc(skip_count, sizeof(char *));
+    skip_lens = calloc(skip_count, sizeof(size_t));
+    if (skip_names == NULL || skip_lens == NULL) {
+      err_return = fail(env, "calloc", ENOMEM);
+      goto cleanup;
+    }
+    for (uint32_t i = 0; i < skip_count_u32; i += 1) {
+      napi_value item;
+      if (napi_get_element(env, argv[3], i, &item) != napi_ok) {
+        err_return = reject(env, "Node-API call failed: napi_get_element");
+        goto cleanup;
+      }
+      size_t len = 0;
+      if (napi_get_value_string_utf8(env, item, NULL, 0, &len) != napi_ok || len >= PATH_MAX) {
+        err_return = reject(env, "A valid skip name string is required");
+        goto cleanup;
+      }
+      char *copy = malloc(len + 1);
+      if (copy == NULL) {
+        err_return = fail(env, "malloc", ENOMEM);
+        goto cleanup;
+      }
+      size_t written = 0;
+      if (napi_get_value_string_utf8(env, item, copy, len + 1, &written) != napi_ok ||
+          written != len || memchr(copy, '\0', written) != NULL) {
+        free(copy);
+        err_return = reject(env, "A valid skip name string is required");
+        goto cleanup;
+      }
+      skip_names[i] = copy;
+      skip_lens[i] = written;
+    }
+  }
+
+  bulk_buf = malloc(COW_BULK_BUF_SIZE);
+  if (bulk_buf == NULL) {
+    err_return = fail(env, "malloc", ENOMEM);
+    goto cleanup;
+  }
+
+  const char *err_call = "syncDirectoryCoW";
+  struct stat src_st;
+  if (lstat(source, &src_st) != 0) {
+    if (errno == ENOENT) {
+      int rm_code = remove_path_recursive(destination, bulk_buf, &err_call);
+      if (rm_code != 0) err_return = fail(env, err_call, rm_code);
+      goto cleanup;
+    }
+    err_return = fail(env, "lstat", errno);
+    goto cleanup;
+  }
+  if (!S_ISDIR(src_st.st_mode)) {
+    struct stat check_dst;
+    if (lstat(destination, &check_dst) == 0 && src_st.st_dev == check_dst.st_dev &&
+        src_st.st_ino == check_dst.st_ino) {
+      err_return = reject(env, "Source and destination refer to the same entry");
+      goto cleanup;
+    }
+    int rm_code = remove_path_recursive(destination, bulk_buf, &err_call);
+    if (rm_code != 0) err_return = fail(env, err_call, rm_code);
+    goto cleanup;
+  }
+
+  struct stat dst_st;
+  if (lstat(destination, &dst_st) != 0) {
+    if (errno != ENOENT) {
+      err_return = fail(env, "lstat", errno);
+      goto cleanup;
+    }
+    int mk_code = mkdir_p_private(destination, &err_call);
+    if (mk_code != 0) {
+      err_return = fail(env, err_call, mk_code);
+      goto cleanup;
+    }
+  } else {
+    if (src_st.st_dev == dst_st.st_dev && src_st.st_ino == dst_st.st_ino) {
+      err_return = reject(env, "Source and destination refer to the same directory");
+      goto cleanup;
+    }
+    if (!S_ISDIR(dst_st.st_mode)) {
+      int rm_code = remove_path_recursive(destination, bulk_buf, &err_call);
+      if (rm_code != 0) {
+        err_return = fail(env, err_call, rm_code);
+        goto cleanup;
+      }
+      int mk_code = mkdir_p_private(destination, &err_call);
+      if (mk_code != 0) {
+        err_return = fail(env, err_call, mk_code);
+        goto cleanup;
+      }
+    }
+  }
+
+  src_fd = open(source, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (src_fd < 0) {
+    err_return = fail(env, "open", errno);
+    goto cleanup;
+  }
+  dst_fd = open(destination, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (dst_fd < 0 && errno == EACCES) {
+    if (fchmodat(AT_FDCWD, destination, 0700, AT_SYMLINK_NOFOLLOW) == 0)
+      dst_fd = open(destination, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  }
+  if (dst_fd < 0) {
+    err_return = fail(env, "open", errno);
+    goto cleanup;
+  }
+
+  struct stat src_open;
+  struct stat dst_open;
+  if (fstat(src_fd, &src_open) != 0 || fstat(dst_fd, &dst_open) != 0) {
+    err_return = fail(env, "fstat", errno);
+    goto cleanup;
+  }
+  if (src_open.st_dev == dst_open.st_dev && src_open.st_ino == dst_open.st_ino) {
+    err_return = reject(env, "Source and destination refer to the same directory");
+    goto cleanup;
+  }
+  if ((dst_open.st_mode & 07777) != 0700 && fchmod(dst_fd, 0700) != 0) {
+    err_return = fail(env, "fchmod", errno);
+    goto cleanup;
+  }
+
+  int sync_code = sync_dir_fds(
+      src_fd,
+      dst_fd,
+      allow_reuse,
+      (const char *const *)skip_names,
+      skip_lens,
+      skip_count,
+      0,
+      bulk_buf,
+      &err_call);
+  if (sync_code != 0) err_return = fail(env, err_call, sync_code);
+
+cleanup:
+  if (dst_fd >= 0) close(dst_fd);
+  if (src_fd >= 0) close(src_fd);
+  free(bulk_buf);
+  if (skip_names != NULL) {
+    for (size_t i = 0; i < skip_count; i += 1) free(skip_names[i]);
+    free(skip_names);
+  }
+  free(skip_lens);
+  if (err_return != NULL) return err_return;
+  napi_value undef;
+  REQUIRE(napi_get_undefined(env, &undef));
+  return undef;
+}
+
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 NAPI_MODULE_INIT() {
@@ -1836,6 +3066,8 @@ NAPI_MODULE_INIT() {
       {"vnodeWatcherPoll", vnode_watcher_poll},
       {"vnodeWatcherClose", vnode_watcher_close},
       {"verifyGitWorkspaceLinks", verify_git_workspace_links},
+      {"syncFileCoW", sync_file_cow},
+      {"syncDirectoryCoW", sync_directory_cow},
   };
   for (size_t i = 0; i < sizeof(EXPORTS) / sizeof(EXPORTS[0]); i += 1) {
     napi_value function;

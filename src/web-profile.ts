@@ -7,12 +7,10 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
-  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
   statSync,
-  utimesSync,
   writeFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
@@ -26,6 +24,7 @@ import * as Schedule from 'effect/Schedule'
 import * as Schema from 'effect/Schema'
 import { runtimeEntryUrl } from './installation-root.ts'
 import { errorText } from './error-text.ts'
+import { native as nativeAddon } from './native.ts'
 import { acquireExclusiveLock } from './runtime-coordination.ts'
 import type { GateRelease } from './workspace-gates.ts'
 
@@ -272,87 +271,11 @@ const duplicateSnapshot = (snapshot: string, destination: string): void => {
 }
 
 const syncFileCoW = (source: string, destination: string, allowReuse: boolean): void => {
-  const srcInfo = lstatSync(source, { bigint: true })
-  if (!srcInfo.isFile() || srcInfo.isSymbolicLink()) return
-  let destinationExists = false
-  try {
-    const dstInfo = lstatSync(destination, { bigint: true })
-    destinationExists = true
-    if (
-      allowReuse &&
-      dstInfo.isFile() &&
-      !dstInfo.isSymbolicLink() &&
-      dstInfo.size === srcInfo.size &&
-      dstInfo.mtimeNs === srcInfo.mtimeNs &&
-      (Number(dstInfo.mode) & 0o777) === 0o600
-    )
-      return
-  } catch (cause) {
-    if (
-      !(typeof cause === 'object' && cause !== null && 'code' in cause && cause.code === 'ENOENT')
-    )
-      throw cause
-  }
-  if (destinationExists) rmSync(destination, { recursive: true, force: true })
-  copyFileSync(source, destination, constants.COPYFILE_FICLONE)
-  chmodSync(destination, 0o600)
-  const srcTimes = lstatSync(source)
-  utimesSync(destination, srcTimes.atime, srcTimes.mtime)
-}
-
-const ensureCleanDirectory = (destination: string): void => {
-  try {
-    const info = lstatSync(destination)
-    if (!info.isDirectory() || info.isSymbolicLink()) {
-      rmSync(destination, { recursive: true, force: true })
-      mkdirSync(destination, { recursive: true, mode: 0o700 })
-      chmodSync(destination, 0o700)
-    } else if ((info.mode & 0o777) !== 0o700) chmodSync(destination, 0o700)
-  } catch (cause) {
-    if (typeof cause === 'object' && cause !== null && 'code' in cause && cause.code === 'ENOENT') {
-      mkdirSync(destination, { recursive: true, mode: 0o700 })
-      chmodSync(destination, 0o700)
-    } else throw cause
-  }
+  nativeAddon().syncFileCoW(source, destination, allowReuse)
 }
 
 const copyDirectorySnapshot = (source: string, destination: string, allowReuse: boolean): void => {
-  let srcInfo
-  try {
-    srcInfo = lstatSync(source)
-  } catch (cause) {
-    if (typeof cause === 'object' && cause !== null && 'code' in cause && cause.code === 'ENOENT') {
-      rmSync(destination, { recursive: true, force: true })
-      return
-    }
-    throw cause
-  }
-  if (!srcInfo.isDirectory() || srcInfo.isSymbolicLink()) {
-    rmSync(destination, { recursive: true, force: true })
-    return
-  }
-  ensureCleanDirectory(destination)
-  const sourceEntries = readdirSync(source, { withFileTypes: true })
-  const keptNames = new Set<string>()
-  const subdirs: string[] = []
-  const files: string[] = []
-  for (const entry of sourceEntries) {
-    if (entry.name === LEVELDB_LOCK || entry.isSymbolicLink()) continue
-    if (entry.isDirectory()) {
-      keptNames.add(entry.name)
-      subdirs.push(entry.name)
-    } else if (entry.isFile()) {
-      keptNames.add(entry.name)
-      files.push(entry.name)
-    }
-  }
-  for (const existing of readdirSync(destination)) {
-    if (!keptNames.has(existing))
-      rmSync(join(destination, existing), { recursive: true, force: true })
-  }
-  for (const name of files) syncFileCoW(join(source, name), join(destination, name), allowReuse)
-  for (const name of subdirs)
-    copyDirectorySnapshot(join(source, name), join(destination, name), allowReuse)
+  nativeAddon().syncDirectoryCoW(source, destination, allowReuse, [LEVELDB_LOCK])
 }
 
 export interface ProfileCopy {

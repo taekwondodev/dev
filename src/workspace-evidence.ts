@@ -1,7 +1,6 @@
 import { execFile as execFileCallback, execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { realpathSync } from 'node:fs'
-import { basename, dirname, join } from 'node:path'
+import { basename, join } from 'node:path'
 import { getSystemErrorName } from 'node:util'
 import * as DateTime from 'effect/DateTime'
 import * as Option from 'effect/Option'
@@ -46,7 +45,7 @@ import {
   untrackedPaths,
   type TrackedChange,
 } from './workspace-git.ts'
-import { hasErrorCode, regularFileDigest } from './workspace-platform.ts'
+import { regularFileDigest } from './workspace-platform.ts'
 import { observeDevice } from './workspace-identity.ts'
 
 export const sha256Hex = (bytes: Uint8Array | string): string =>
@@ -649,7 +648,6 @@ const inspectBatchInventoryFiles = (
   checkout: string,
   device: string,
   entries: readonly string[],
-  canonicalParents: Map<string, boolean>,
   ignored = false
 ): InventoryFile[] => {
   if (entries.length === 0) return []
@@ -663,32 +661,11 @@ const inspectBatchInventoryFiles = (
       output[index] = { path: entry.slice(0, -1), kind: 'nested-repository' }
       continue
     }
-    if (!ignored) {
-      const parent = dirname(join(checkout, entry))
-      let canonical = canonicalParents.get(parent)
-      if (canonical === undefined) {
-        try {
-          canonical = realpathSync(parent) === parent
-          canonicalParents.set(parent, canonical)
-        } catch (cause) {
-          output[index] = {
-            path: entry,
-            kind: hasErrorCode(cause, 'ENOENT') ? 'absent' : 'unreadable',
-            detail: errorText(cause),
-          }
-          continue
-        }
-      }
-      if (!canonical) {
-        output[index] = { path: entry, kind: 'other', detail: 'has a symbolic-link ancestor' }
-        continue
-      }
-    }
     toStat.push(entry)
     toStatIndices.push(index)
   }
   if (toStat.length > 0) {
-    const stats = native().inspectWorktreeFiles(checkout, device, toStat, !ignored)
+    const stats = native().inspectWorktreeFiles(checkout, device, toStat, !ignored, !ignored)
     for (let i = 0; i < toStat.length; i += 1) {
       const entry = toStat[i]
       const targetIndex = toStatIndices[i]
@@ -706,6 +683,8 @@ const inspectBatchInventoryFiles = (
         output[targetIndex] = { path: entry, kind: 'other', detail: 'has hard links' }
       else if (kind === 6)
         output[targetIndex] = { path: entry, kind: 'other', detail: 'is not a regular file' }
+      else if (kind === 7)
+        output[targetIndex] = { path: entry, kind: 'other', detail: 'has a symbolic-link ancestor' }
       else
         output[targetIndex] = {
           path: entry,
@@ -720,13 +699,7 @@ const inspectBatchInventoryFiles = (
 export const readInventory = (checkout: string, head: string | undefined): Inventory => {
   const device = observeDevice(checkout)
   const index = indexPaths(checkout)
-  const canonicalParents = new Map<string, boolean>()
-  const trackedFiles = inspectBatchInventoryFiles(
-    checkout,
-    device,
-    index,
-    canonicalParents
-  ).flatMap(file => {
+  const trackedFiles = inspectBatchInventoryFiles(checkout, device, index).flatMap(file => {
     if (file.kind === 'absent') return []
     if (file.kind !== 'file' && file.kind !== 'symlink')
       return blocked(`Cannot inspect tracked entry ${file.path}: ${file.kind}`)
@@ -734,8 +707,8 @@ export const readInventory = (checkout: string, head: string | undefined): Inven
   })
   const others = untrackedPaths(checkout)
   const files = [
-    ...inspectBatchInventoryFiles(checkout, device, others.untracked, canonicalParents, false),
-    ...inspectBatchInventoryFiles(checkout, device, others.ignored, canonicalParents, true),
+    ...inspectBatchInventoryFiles(checkout, device, others.untracked, false),
+    ...inspectBatchInventoryFiles(checkout, device, others.ignored, true),
   ]
   assertUnfilteredIndex(checkout, index)
   return {
