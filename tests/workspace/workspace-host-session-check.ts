@@ -2377,7 +2377,7 @@ try {
     }
   )
   await claim(
-    'unconsumed pre-admitted bash calls and early-aborted user_bash invocations settle their opaque use without leaking active uses or blocking handoff',
+    'unconsumed pre-admitted bash calls and early-aborted user_bash invocations settle their opaque use on end, abort, and host close without leaking active uses',
     async () => {
       const shellRepo = join(fixture, 'shell-settle')
       mkdirSync(shellRepo)
@@ -2432,15 +2432,22 @@ try {
           /aborted/
         )
 
-        const views = await lifecycle.inspect({ cwd: shellRepo })
-        assert.equal(views.length, 1)
-        const activeScoped = (views[0]?.uses ?? []).filter(
-          use => use.effect === 'opaque' && use.stage !== 'quiescent'
-        )
-        assert.deepEqual(activeScoped, [])
+        const danglingCall = await openedShell.runtime.session.extensionRunner.emitToolCall({
+          type: 'tool_call',
+          toolName: 'bash',
+          toolCallId: 'dangling-bash-on-close',
+          input: { command: 'true' },
+        })
+        assert.equal(danglingCall?.block, undefined)
       } finally {
         await openedShell.close()
       }
+      const views = await lifecycle.inspect({ cwd: shellRepo })
+      assert.equal(views.length, 1)
+      const activeScoped = (views[0]?.uses ?? []).filter(
+        use => use.effect === 'opaque' && use.stage !== 'quiescent'
+      )
+      assert.deepEqual(activeScoped, [])
     }
   )
   await claim(
