@@ -1,7 +1,17 @@
 import { spawnSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { nativeSourcePath, nativeWarningFlags, nodeIncludeDirectory } from '../src/native.ts'
+
+const THREAD_UNSAFE_CALLS = /\b(?:strerror|strtok|gmtime|localtime|readdir)\s*\(/g
+const source = readFileSync(nativeSourcePath, 'utf8')
+const unsafeMatches = [...source.matchAll(THREAD_UNSAFE_CALLS)].map(match => match[0])
+if (unsafeMatches.length > 0) {
+  process.stderr.write(
+    `Thread-unsafe POSIX calls in ${nativeSourcePath}: ${[...new Set(unsafeMatches)].join(', ')}. Use reentrant _r equivalents.\n`
+  )
+  process.exit(1)
+}
 
 const include = nodeIncludeDirectory()
 if (!existsSync(join(include, 'node_api.h'))) {

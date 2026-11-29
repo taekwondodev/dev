@@ -312,6 +312,68 @@ try {
       assert.equal(rawPathOut.artifact, parentOut.artifact)
     }
   )
+
+  await claim(
+    'inspectWorktreeFiles classifies files, symlinks, directories, hardlinks, wrong devices, missing paths and GCD batches',
+    async () => {
+      const { native } = await import('../src/native.ts')
+      const wt = join(root, 'worktree-inspect')
+      mkdirSync(join(wt, 'plain-dir'), { recursive: true })
+      writeFileSync(join(wt, 'alpha.txt'), 'hello')
+      symlinkSync('alpha.txt', join(wt, 'link.txt'))
+      linkSync(join(wt, 'alpha.txt'), join(wt, 'hardlink.txt'))
+      const bulkPaths: string[] = []
+      for (let i = 0; i < 70; i += 1) {
+        const rel = `bulk-${i}.txt`
+        writeFileSync(join(wt, rel), `data-${i}`)
+        bulkPaths.push(rel)
+      }
+      const dev = String(lstatSync(wt, { bigint: true }).dev)
+      const paths = ['alpha.txt', 'link.txt', 'plain-dir', 'missing.txt', ...bulkPaths]
+      const results = native().inspectWorktreeFiles(wt, dev, paths, true)
+      assert.equal(results.length, paths.length * 3)
+      assert.equal(results[0], 5)
+      assert.equal(results[3], 1)
+      assert.equal(results[6], 6)
+      assert.equal(results[9], 2)
+      assert.equal(results[12], 0)
+      assert.equal(results[13], 6)
+      assert.equal(results[73 * 3], 0)
+      assert.equal(results[73 * 3 + 1], 7)
+      const noHardlink = native().inspectWorktreeFiles(wt, dev, ['alpha.txt'], false)
+      assert.deepEqual([...noHardlink], [0, 5, 0])
+      const wrongDev = native().inspectWorktreeFiles(wt, '999999999', ['alpha.txt'], false)
+      assert.equal(wrongDev[0], 4)
+      const empty = native().inspectWorktreeFiles(wt, dev, [], true)
+      assert.equal(empty.length, 0)
+      const restrictedDir = join(wt, 'restricted')
+      mkdirSync(restrictedDir, { mode: 0o700 })
+      writeFileSync(join(restrictedDir, 'secret.txt'), 'x')
+      chmodSync(restrictedDir, 0o000)
+      try {
+        const unreadable = native().inspectWorktreeFiles(wt, dev, ['restricted/secret.txt'], false)
+        assert.equal(unreadable[0], 3)
+        assert.ok((unreadable[2] ?? 0) > 0)
+      } finally {
+        chmodSync(restrictedDir, 0o700)
+      }
+      assert.throws(() => native().inspectWorktreeFiles(wt, dev, ['/etc/passwd'], true))
+      assert.throws(() => native().inspectWorktreeFiles(wt, dev, ['../escape'], true))
+      assert.throws(() => native().inspectWorktreeFiles(wt, dev, ['plain-dir/../alpha.txt'], true))
+      assert.throws(() => native().inspectWorktreeFiles(wt, dev, [''], true))
+      assert.throws(() => native().inspectWorktreeFiles(wt, dev, ['alpha\0.txt'], true))
+      assert.throws(() => native().inspectWorktreeFiles(wt, '-1', ['alpha.txt'], true))
+      assert.throws(() =>
+        native().inspectWorktreeFiles(wt, '9999999999999999999999999999999999', ['alpha.txt'], true)
+      )
+      const wrappedDev = String(BigInt(dev) + (1n << 32n))
+      const wrapped = native().inspectWorktreeFiles(wt, wrappedDev, ['alpha.txt'], false)
+      assert.equal(wrapped[0], 4)
+      const wtLink = join(root, 'worktree-link')
+      symlinkSync(wt, wtLink)
+      assert.throws(() => native().inspectWorktreeFiles(wtLink, dev, ['alpha.txt'], true))
+    }
+  )
   console.log(JSON.stringify({ result: 'passed', checks: passed }, null, 2))
 } finally {
   await Promise.all(workers.map(worker => worker.terminate()))

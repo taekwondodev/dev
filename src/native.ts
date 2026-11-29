@@ -58,6 +58,12 @@ export interface DevNative {
     known: Float64Array
   ) => Float64Array | null
   readonly renameExclusive: (from: string, to: string) => boolean
+  readonly inspectWorktreeFiles: (
+    rootPath: string,
+    expectedDevice: string,
+    paths: readonly string[],
+    checkHardlinks: boolean
+  ) => Float64Array
 }
 
 export const nativeSourcePath = fileURLToPath(new URL('./native/dev-native.c', import.meta.url))

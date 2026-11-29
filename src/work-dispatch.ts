@@ -20,8 +20,6 @@ const DEFAULT_DISPATCH = fileURLToPath(
   new URL('../config/default-crew-dispatch.json', import.meta.url)
 )
 
-export const DISPATCH_GUIDE = fileURLToPath(new URL('../config/README.md', import.meta.url))
-
 export const dispatchPaths = Effect.map(profilesRoot, root => ({
   personal: join(root, DISPATCH_FILE),
   fallback: DEFAULT_DISPATCH,

@@ -6,7 +6,7 @@ import {
   acquireConversationFileGate,
   conversationPresent,
 } from './workspace-gates.ts'
-import { getAllBindings, getActiveUseRows, openOperations } from './workspace-records.ts'
+import { getAllBindings, openOperations } from './workspace-records.ts'
 import { rows, textField } from './workspace-sqlite.ts'
 import { holdConversationInventory } from './runtime-coordination.ts'
 
@@ -28,18 +28,24 @@ export const retentionFacts = (authority: WorkspaceAuthority): RetentionFacts =>
   for (const repository of authority.listRepositories()) {
     inDb(authority, repository.id, db => {
       const operations = openOperations(db)
-      for (const operation of operations)
+      const activeOperationWorkspaces = new Set<string>()
+      const activeOperationTasks = new Set<string>()
+      for (const operation of operations) {
         if (operation.kind !== 'release') keys.add(operation.conversationKey)
+        activeOperationWorkspaces.add(operation.workspaceId)
+        if (operation.taskId !== undefined) activeOperationTasks.add(operation.taskId)
+      }
+      const activeUseWorkspaces = new Set<string>()
+      for (const row of rows(db, "SELECT DISTINCT workspace_id FROM uses WHERE stage<>'quiescent'"))
+        activeUseWorkspaces.add(textField(row, 'workspace_id'))
       for (const row of rows(db, 'SELECT DISTINCT task_id FROM reservations'))
         reservedTasks.add(textField(row, 'task_id'))
       for (const binding of getAllBindings(db)) {
         if (
           binding.pendingOperationId !== undefined ||
-          operations.some(
-            operation =>
-              operation.workspaceId === binding.workspaceId || operation.taskId === binding.taskId
-          ) ||
-          getActiveUseRows(db, binding.workspaceId).length > 0
+          activeOperationWorkspaces.has(binding.workspaceId) ||
+          (binding.taskId !== undefined && activeOperationTasks.has(binding.taskId)) ||
+          activeUseWorkspaces.has(binding.workspaceId)
         ) {
           files.add(binding.conversation.sessionFile)
           sessions.add(sessionKey(binding.conversation))
@@ -114,6 +120,29 @@ export const withDisposableConversation = <A>(
     return holdConversationGates(authority, normalized, () =>
       retentionFacts(authority).retains(normalized) ? undefined : admitted()
     )
+  } finally {
+    releaseInventory()
+  }
+}
+
+export const withBatchedDisposableConversations = (
+  authority: WorkspaceAuthority,
+  dataHome: string,
+  run: (
+    dispose: <A>(conversation: WorkspaceConversation, admitted: () => A) => A | undefined
+  ) => void
+): void => {
+  const releaseInventory = holdConversationInventory(authority, dataHome, 'removal')
+  try {
+    let facts = retentionFacts(authority)
+    run((conversation, admitted) => {
+      const normalized = conversationRecord(conversation)
+      if (facts.retains(normalized)) return undefined
+      return holdConversationGates(authority, normalized, () => {
+        facts = retentionFacts(authority)
+        return facts.retains(normalized) ? undefined : admitted()
+      })
+    })
   } finally {
     releaseInventory()
   }

@@ -320,18 +320,21 @@ export const createPublishedDatabase = (
     )
     closeSync(fd)
     fd = undefined
-    db = new DatabaseSync(candidate, {
+    const created = new DatabaseSync(candidate, {
       timeout: 0,
       allowExtension: false,
       enableForeignKeyConstraints: true,
     })
-    db.exec('PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;')
-    db.exec(schemaFor(kind))
-    initialize(db)
-    const check = first(db, 'PRAGMA integrity_check')
-    if (textField(check, 'integrity_check') !== 'ok')
+    db = created
+    created.exec('PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;')
+    transaction(created, () => {
+      created.exec(schemaFor(kind))
+      initialize(created)
+    })
+    const check = first(created, 'PRAGMA quick_check(1)')
+    if (textField(check, 'quick_check') !== 'ok')
       unavailable(`New dev database failed its integrity check: ${path}`)
-    db.close()
+    created.close()
     db = undefined
     syncNewFile(candidate)
     native().renameExclusive(candidate, path)

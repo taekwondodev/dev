@@ -127,10 +127,22 @@ export const resolveIdentityGit = (launcher: GitLauncher = XCRUN_LAUNCHER): void
 
 const identityResult = (cwd: string, args: readonly string[]): GitResult => gitResult(cwd, args)
 
+const gitSubcommand = (args: readonly string[]): string => {
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index]
+    if (arg === '-c' || arg === '-C') {
+      index += 1
+      continue
+    }
+    if (arg !== undefined && !arg.startsWith('-')) return arg
+  }
+  return args[0] ?? 'command'
+}
+
 const succeeded = (args: readonly string[], result: GitResult): string => {
   if (result.status !== 0)
     throw gitBlocked(
-      `Git ${args[0] ?? 'command'} failed${result.stderr.trim() ? `: ${result.stderr.trim()}` : ''}`
+      `Git ${gitSubcommand(args)} failed${result.stderr.trim() ? `: ${result.stderr.trim()}` : ''}`
     )
   return result.stdout.replace(/\n$/, '')
 }
@@ -475,7 +487,7 @@ export const addDetachedWorktree = (
 ): GitWorkspace => {
   if (!isAbsolute(destination) || basename(destination).length === 0)
     throw gitBlocked('Managed worktree destination must be an absolute path')
-  git(source.path, ['worktree', 'add', '--detach', destination, commit])
+  git(source.path, ['-c', 'checkout.workers=6', 'worktree', 'add', '--detach', destination, commit])
   const created = canonicalGitWorkspace(destination)
   if (
     created.path !== resolve(destination) ||

@@ -1,3 +1,4 @@
+#include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -832,6 +833,205 @@ static napi_value owned_process_family(napi_env env, napi_callback_info info) {
   return array;
 }
 
+typedef struct {
+  uint8_t kind;
+  double size;
+  int err;
+} WorktreeFileResult;
+
+static bool is_safe_relative_path(const char *path, size_t len) {
+  if (len == 0 || path[0] == '/') return false;
+  size_t segment_start = 0;
+  for (size_t i = 0; i <= len; i += 1) {
+    if (i == len || path[i] == '/') {
+      size_t segment_len = i - segment_start;
+      if (segment_len == 2 && path[segment_start] == '.' && path[segment_start + 1] == '.')
+        return false;
+      segment_start = i + 1;
+    }
+  }
+  return true;
+}
+
+static void inspect_one_worktree_file(
+    int dirfd,
+    uint64_t expected_dev,
+    bool check_hardlinks,
+    const char *rel_path,
+    WorktreeFileResult *out) {
+  struct stat st;
+  if (fstatat(dirfd, rel_path, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+    out->kind = errno == ENOENT ? 2 : 3;
+    out->size = 0.0;
+    out->err = errno;
+    return;
+  }
+  if ((uint64_t)st.st_dev != expected_dev) {
+    out->kind = 4;
+    out->size = 0.0;
+    out->err = 0;
+    return;
+  }
+  out->size = (double)st.st_size;
+  out->err = 0;
+  if (S_ISLNK(st.st_mode)) {
+    out->kind = 1;
+    return;
+  }
+  if (S_ISREG(st.st_mode)) {
+    out->kind = (check_hardlinks && st.st_nlink != 1) ? 5 : 0;
+    return;
+  }
+  out->kind = 6;
+}
+
+static napi_value inspect_worktree_files(napi_env env, napi_callback_info info) {
+  size_t argc = 4;
+  napi_value argv[4];
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 4)
+    return reject(env, "Worktree root, device, paths and hardlink flag are required");
+  char root_path[PATH_MAX];
+  napi_value failure;
+  if (!read_string(env, argv[0], root_path, &failure)) return failure;
+  size_t dev_len = 0;
+  if (napi_get_value_string_utf8(env, argv[1], NULL, 0, &dev_len) != napi_ok || dev_len == 0 ||
+      dev_len >= 32)
+    return reject(env, "A numeric device string is required");
+  char dev_str[32];
+  size_t dev_written = 0;
+  if (napi_get_value_string_utf8(env, argv[1], dev_str, sizeof dev_str, &dev_written) != napi_ok ||
+      dev_written != dev_len)
+    return reject(env, "A numeric device string is required");
+  for (size_t i = 0; i < dev_written; i += 1) {
+    if (dev_str[i] < '0' || dev_str[i] > '9')
+      return reject(env, "A numeric device string is required");
+  }
+  char *dev_end = NULL;
+  errno = 0;
+  unsigned long long dev_val = strtoull(dev_str, &dev_end, 10);
+  if (errno != 0 || dev_end == NULL || *dev_end != '\0')
+    return reject(env, "A numeric device string is required");
+  uint64_t expected_dev = (uint64_t)dev_val;
+
+  bool is_array = false;
+  REQUIRE(napi_is_array(env, argv[2], &is_array));
+  if (!is_array) return reject(env, "A path array is required");
+  uint32_t count = 0;
+  REQUIRE(napi_get_array_length(env, argv[2], &count));
+
+  bool check_hardlinks = false;
+  if (napi_get_value_bool(env, argv[3], &check_hardlinks) != napi_ok)
+    return reject(env, "A boolean checkHardlinks flag is required");
+
+  if (count == 0) {
+    napi_value empty_buf;
+    napi_value empty_arr;
+    void *empty_ptr = NULL;
+    REQUIRE(napi_create_arraybuffer(env, 0, &empty_ptr, &empty_buf));
+    REQUIRE(napi_create_typedarray(env, napi_float64_array, 0, empty_buf, 0, &empty_arr));
+    return empty_arr;
+  }
+
+  int dirfd = open(root_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (dirfd < 0) return fail(env, "open", errno);
+
+  size_t path_buf_cap = (size_t)count * 64 + 256;
+  char *path_buf = malloc(path_buf_cap);
+  size_t *offsets = malloc((size_t)count * sizeof(size_t));
+  WorktreeFileResult *results = calloc((size_t)count, sizeof(WorktreeFileResult));
+  napi_value err_return = NULL;
+  if (path_buf == NULL || offsets == NULL || results == NULL) {
+    err_return = fail(env, "malloc", ENOMEM);
+    goto cleanup;
+  }
+
+  size_t path_buf_used = 0;
+  for (uint32_t i = 0; i < count; i += 1) {
+    napi_value item;
+    if (napi_get_element(env, argv[2], i, &item) != napi_ok) {
+      err_return = reject(env, "Node-API call failed: napi_get_element");
+      goto cleanup;
+    }
+    size_t len = 0;
+    if (napi_get_value_string_utf8(env, item, NULL, 0, &len) != napi_ok || len == 0 ||
+        len >= PATH_MAX) {
+      err_return = reject(env, "A valid relative path string is required");
+      goto cleanup;
+    }
+    if (path_buf_used + len + 1 > path_buf_cap) {
+      size_t next_cap = path_buf_cap;
+      while (next_cap < path_buf_used + len + 1) {
+        if (next_cap > SIZE_MAX / 2) {
+          err_return = fail(env, "realloc", ENOMEM);
+          goto cleanup;
+        }
+        next_cap *= 2;
+      }
+      char *grown = realloc(path_buf, next_cap);
+      if (grown == NULL) {
+        err_return = fail(env, "realloc", ENOMEM);
+        goto cleanup;
+      }
+      path_buf = grown;
+      path_buf_cap = next_cap;
+    }
+    offsets[i] = path_buf_used;
+    size_t written = 0;
+    if (napi_get_value_string_utf8(env, item, path_buf + path_buf_used, len + 1, &written) !=
+            napi_ok ||
+        written != len || memchr(path_buf + path_buf_used, '\0', written) != NULL ||
+        !is_safe_relative_path(path_buf + path_buf_used, written)) {
+      err_return = reject(env, "A valid relative path string is required");
+      goto cleanup;
+    }
+    path_buf_used += written + 1;
+  }
+
+  if (count >= 64) {
+    dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    dispatch_apply((size_t)count, queue, ^(size_t idx) {
+      inspect_one_worktree_file(
+          dirfd, expected_dev, check_hardlinks, path_buf + offsets[idx], &results[idx]);
+    });
+  } else {
+    for (uint32_t i = 0; i < count; i += 1) {
+      inspect_one_worktree_file(
+          dirfd, expected_dev, check_hardlinks, path_buf + offsets[i], &results[i]);
+    }
+  }
+  close(dirfd);
+  dirfd = -1;
+  free(path_buf);
+  path_buf = NULL;
+  free(offsets);
+  offsets = NULL;
+
+  napi_value buffer;
+  napi_value array;
+  double *out = NULL;
+  if (napi_create_arraybuffer(env, (size_t)count * 3 * sizeof(double), (void **)&out, &buffer) !=
+      napi_ok) {
+    err_return = reject(env, "Node-API call failed: napi_create_arraybuffer");
+    goto cleanup;
+  }
+  for (uint32_t i = 0; i < count; i += 1) {
+    out[(size_t)i * 3] = (double)results[i].kind;
+    out[(size_t)i * 3 + 1] = results[i].size;
+    out[(size_t)i * 3 + 2] = (double)results[i].err;
+  }
+  free(results);
+  results = NULL;
+  REQUIRE(napi_create_typedarray(env, napi_float64_array, (size_t)count * 3, buffer, 0, &array));
+  return array;
+
+cleanup:
+  if (dirfd >= 0) close(dirfd);
+  free(path_buf);
+  free(offsets);
+  free(results);
+  return err_return;
+}
+
 NAPI_MODULE_INIT() {
   NativeState *state = calloc(1, sizeof(NativeState));
   if (state == NULL) return fail(env, "calloc", ENOMEM);
@@ -860,5 +1060,8 @@ NAPI_MODULE_INIT() {
   REQUIRE(napi_create_function(
       env, "renameExclusive", NAPI_AUTO_LENGTH, rename_exclusive, NULL, &function));
   REQUIRE(napi_set_named_property(env, exports, "renameExclusive", function));
+  REQUIRE(napi_create_function(
+      env, "inspectWorktreeFiles", NAPI_AUTO_LENGTH, inspect_worktree_files, NULL, &function));
+  REQUIRE(napi_set_named_property(env, exports, "inspectWorktreeFiles", function));
   return exports;
 }
