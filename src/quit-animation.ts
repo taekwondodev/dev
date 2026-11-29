@@ -17,17 +17,19 @@ import {
   SCAN_SHAPE,
   VANISH_MS,
   assembleClip,
+  clearCanvas,
   deleteImage,
   drawRelease,
   drawSweep,
   encodeClipFrameData,
+  encodeClipStep,
   encodeFrame,
+  encodeFrameDelta,
   fadeAway,
   fitsStrip,
   makeCanvas,
   releaseEnd,
   releasePeriod,
-  selectFrame,
   settleDuration,
   stripColumns,
   toRgba,
@@ -39,10 +41,9 @@ export type QuitTerminal = Pick<
   'getCapabilities' | 'getCellDimensions' | 'allocateImageId'
 >
 
-const FRAME_MS = 16
-const CLIP_FRAME_MS = 1000 / 60
-const CLIP_FRAMES_PER_TICK = 10
-const HOLD_MS = 250
+const FRAME_INTERVAL_MS = 1000 / 60
+const CLIP_FRAMES_PER_TICK = 4
+const HOLD_MS = 80
 const NOTHING: SceneShape = { dots: 0, branches: 0 }
 const DEFAULT_COLUMNS = 80
 const PROGRESS_ACTIVE = '\x1b]9;4;3\x07'
@@ -50,6 +51,11 @@ const PROGRESS_KEEPALIVE_FRAMES = 60
 const BOTTOM_ROW = `\x1b[${ROWS - 1}B`
 const RESERVE_ROWS = `${'\n'.repeat(ROWS)}\x1b[${ROWS}A`
 const CLEAR_ROWS = `\x1b8${Array.from({ length: ROWS }, () => '\x1b[2K').join('\x1b[1B')}\x1b8\r`
+
+const sleepUntil = (deadline: number): Effect.Effect<void> =>
+  Effect.flatMap(Clock.currentTimeMillis, now =>
+    Effect.sleep(Math.max(1, Math.ceil(deadline - now)))
+  )
 
 export const loadQuitGraphics = (
   live: boolean,
@@ -81,7 +87,7 @@ export const stripFits = (
 interface Strip {
   readonly widthPx: (columns: number) => number
   readonly heightPx: number
-  readonly raster: (columns: number, draw: (canvas: Canvas) => void) => Buffer
+  readonly rasterInto: (columns: number, draw: (canvas: Canvas) => void, target?: Buffer) => Buffer
   readonly clip: (
     columns: number,
     frames: readonly EncodedClipFrame[],
@@ -109,6 +115,15 @@ const openStrip = Effect.fnUntraced(function* (
   let previousId: number | undefined
   let opened = false
   let finished = false
+  let scratchCanvas: Canvas | undefined
+  let streamed:
+    | {
+        readonly id: number
+        readonly columns: number
+        rgba: Buffer
+        scratch: Buffer
+      }
+    | undefined
   let held:
     | {
         readonly frames: readonly EncodedClipFrame[]
@@ -136,21 +151,46 @@ const openStrip = Effect.fnUntraced(function* (
       columns + 2 + stripVTControlCharacters(label).length <= graphics.columns ? label : ''
     return `\x1b8${BOTTOM_ROW}\x1b[K${shown.length === 0 ? '' : `\x1b[${columns + 2}C${shown}`}\x1b8`
   }
-  const raster: Strip['raster'] = (columns, draw) => {
-    const canvas = makeCanvas(columns * graphics.cellWidth, heightPx)
+  const canvasFor = (columns: number): Canvas => {
+    const widthPx = columns * graphics.cellWidth
+    if (scratchCanvas === undefined || scratchCanvas.width !== widthPx)
+      scratchCanvas = makeCanvas(widthPx, heightPx)
+    else clearCanvas(scratchCanvas)
+    return scratchCanvas
+  }
+  const rasterInto: Strip['rasterInto'] = (columns, draw, target) => {
+    const canvas = canvasFor(columns)
     draw(canvas)
-    return toRgba(canvas)
+    return toRgba(canvas, target)
   }
   const frame: Strip['frame'] = (columns, draw, label) =>
     Effect.sync(() => {
       if (finished) return
       open()
       held = undefined
+      const widthPx = columns * graphics.cellWidth
+      if (streamed !== undefined && streamed.columns === columns) {
+        const next = rasterInto(columns, draw, streamed.scratch)
+        out.write(
+          encodeFrameDelta({
+            previous: streamed.rgba,
+            rgba: next,
+            widthPx,
+            heightPx,
+            id: streamed.id,
+            after: beside(columns, label),
+          })
+        )
+        streamed.scratch = streamed.rgba
+        streamed.rgba = next
+        return
+      }
       const id = graphics.allocateImageId()
+      const rgba = rasterInto(columns, draw)
       out.write(
         encodeFrame({
-          rgba: raster(columns, draw),
-          widthPx: columns * graphics.cellWidth,
+          rgba,
+          widthPx,
           heightPx,
           columns,
           id,
@@ -160,11 +200,13 @@ const openStrip = Effect.fnUntraced(function* (
         })
       )
       previousId = id
+      streamed = { id, columns, rgba, scratch: Buffer.allocUnsafe(rgba.length) }
     })
   const clip: Strip['clip'] = (columns, frames, shown, label) =>
     Effect.sync(() => {
       if (finished) return
       open()
+      streamed = undefined
       if (held?.frames !== frames) {
         const id = graphics.allocateImageId()
         out.write(
@@ -183,9 +225,12 @@ const openStrip = Effect.fnUntraced(function* (
         held = { frames, id, shown: 1 }
       }
       const text = beside(columns, label)
-      out.write(
-        `${held.shown === shown ? '' : selectFrame(held.id, shown)}${held.label === text ? '' : text}`
+      const step = encodeClipStep(
+        held.id,
+        held.shown === shown ? undefined : shown,
+        held.label === text ? '' : text
       )
+      if (step.length > 0) out.write(step)
       held.shown = shown
       held.label = text
     })
@@ -193,8 +238,10 @@ const openStrip = Effect.fnUntraced(function* (
     if (opened) {
       yield* Effect.sleep(holdMs)
       const begun = yield* Clock.currentTimeMillis
+      let nextTick = begun
       for (;;) {
-        const elapsed = Math.min((yield* Clock.currentTimeMillis) - begun, VANISH_MS)
+        const now = yield* Clock.currentTimeMillis
+        const elapsed = Math.min(now - begun, VANISH_MS)
         yield* frame(
           columns,
           canvas => {
@@ -204,7 +251,8 @@ const openStrip = Effect.fnUntraced(function* (
           label
         )
         if (elapsed >= VANISH_MS) break
-        yield* Effect.sleep(FRAME_MS)
+        nextTick = Math.max(now, nextTick) + FRAME_INTERVAL_MS
+        yield* sleepUntil(nextTick)
       }
     }
     yield* close
@@ -212,7 +260,7 @@ const openStrip = Effect.fnUntraced(function* (
   return {
     widthPx: columns => columns * graphics.cellWidth,
     heightPx,
-    raster,
+    rasterInto,
     clip,
     frame,
     leave,
@@ -229,20 +277,23 @@ interface Loop extends Settled {
   readonly count: number
   readonly frames: EncodedClipFrame[]
   lastFrame: Buffer | undefined
+  nextFrame: Buffer | undefined
 }
 
 const loopPlayer = (strip: Strip, columns: number) => {
   let loop: Loop | undefined
   const widthPx = strip.widthPx(columns)
+  const frameBytes = widthPx * strip.heightPx * 4
   const held = (t: number, settled: Settled): Loop =>
     loop !== undefined && loop.key === settled.key && loop.period === settled.period
       ? loop
       : {
           ...settled,
           from: t,
-          count: Math.max(1, Math.round(settled.period / CLIP_FRAME_MS)),
+          count: Math.max(1, Math.round(settled.period / FRAME_INTERVAL_MS)),
           frames: [],
           lastFrame: undefined,
+          nextFrame: undefined,
         }
   return (
     t: number,
@@ -256,9 +307,17 @@ const loopPlayer = (strip: Strip, columns: number) => {
     for (let made = 0; frames.length < count && made < CLIP_FRAMES_PER_TICK; made += 1) {
       const index = frames.length
       const moment = from + (index * period) / count
-      const rgba = strip.raster(columns, canvas => draw(canvas, moment))
+      const target = loop.nextFrame ?? Buffer.allocUnsafe(frameBytes)
+      const rgba = strip.rasterInto(columns, canvas => draw(canvas, moment), target)
       frames.push(encodeClipFrameData(loop.lastFrame, rgba, index, widthPx, strip.heightPx))
-      loop.lastFrame = index + 1 < count ? rgba : undefined
+      if (index + 1 < count) {
+        const recycled = loop.lastFrame
+        loop.lastFrame = rgba
+        loop.nextFrame = recycled
+      } else {
+        loop.lastFrame = undefined
+        loop.nextFrame = undefined
+      }
     }
     if (frames.length < count) return strip.frame(columns, canvas => draw(canvas, t), label)
     const turn = period === 0 ? 0 : ((t - from) % period) / period
@@ -286,6 +345,7 @@ export const sweepStrip = Effect.fnUntraced(function* (
       yield* Effect.sleep(delayMs)
       const shown = yield* Clock.currentTimeMillis
       origin = shown
+      let nextTick = shown
       for (let index = 0; ; index += 1) {
         const now = yield* Clock.currentTimeMillis
         const t = now - shown
@@ -299,7 +359,8 @@ export const sweepStrip = Effect.fnUntraced(function* (
           yield* Effect.sync(() => {
             out.write(PROGRESS_ACTIVE)
           })
-        yield* Effect.sleep(FRAME_MS)
+        nextTick = Math.max(now, nextTick) + FRAME_INTERVAL_MS
+        yield* sleepUntil(nextTick)
       }
     }),
     { uninterruptible: false }
@@ -312,11 +373,14 @@ export const sweepStrip = Effect.fnUntraced(function* (
   ) {
     const begun = origin ?? (yield* Clock.currentTimeMillis)
     const at = (yield* Clock.currentTimeMillis) - begun
+    let nextTick = begun + at
     for (;;) {
-      const t = Math.min((yield* Clock.currentTimeMillis) - begun, at + duration)
+      const now = yield* Clock.currentTimeMillis
+      const t = Math.min(now - begun, at + duration)
       yield* strip.frame(columns, canvas => draw(canvas, at, t), label)
       if (t >= at + duration) break
-      yield* Effect.sleep(FRAME_MS)
+      nextTick = Math.max(now, nextTick) + FRAME_INTERVAL_MS
+      yield* sleepUntil(nextTick)
     }
     return at
   })
@@ -372,9 +436,12 @@ export const releaseStrip = Effect.fnUntraced(function* (
   }
   const loop = yield* Effect.forkScoped(
     Effect.gen(function* () {
+      let nextTick = started
       for (;;) {
-        yield* render((yield* Clock.currentTimeMillis) - started)
-        yield* Effect.sleep(FRAME_MS)
+        const now = yield* Clock.currentTimeMillis
+        yield* render(now - started)
+        nextTick = Math.max(now, nextTick) + FRAME_INTERVAL_MS
+        yield* sleepUntil(nextTick)
       }
     }),
     { uninterruptible: false }
@@ -391,10 +458,12 @@ export const releaseStrip = Effect.fnUntraced(function* (
     mark(index, at => ({ kind: merged ? 'merged' : 'failed', at }))
   const finish: ReleaseStrip['finish'] = Effect.fnUntraced(function* (summary) {
     result = summary
+    let nextTick = yield* Clock.currentTimeMillis
     for (;;) {
-      const t = (yield* Clock.currentTimeMillis) - started
-      if (t >= releaseEnd(scene)) break
-      yield* Effect.sleep(FRAME_MS)
+      const now = yield* Clock.currentTimeMillis
+      if (now - started >= releaseEnd(scene)) break
+      nextTick = Math.max(now, nextTick) + FRAME_INTERVAL_MS
+      yield* sleepUntil(nextTick)
     }
     yield* Fiber.interrupt(loop)
     const last = Math.max((yield* Clock.currentTimeMillis) - started, releaseEnd(scene))

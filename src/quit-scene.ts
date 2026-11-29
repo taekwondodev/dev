@@ -50,17 +50,20 @@ export const SETTLED_AT = -1_000_000
 export const SCAN_SHAPE: SceneShape = { dots: 2, branches: 2 }
 
 const WAITING = 0.6
-const STAGGER = 60
+const STAGGER = 35
 export const SCAN_PERIOD = 1100
 export const SCAN_DRAW_MS = 320
-export const VANISH_MS = 180
+export const VANISH_MS = 90
 const PULSE_PERIOD = 820
 const LOOP_LIMIT_MS = 2000
-const SLIDE_MS = 420
-const RING_MS = 460
-const FINALE_MS = 520
-const FINALE_GAP = 60
-const FAILED_TAIL = 360
+const SLIDE_MS = 240
+const RING_MS = 260
+const FINALE_MS = 280
+const FINALE_GAP = 40
+const FAILED_TAIL = 220
+const SWEEP_GROW_MS = 200
+const SWEEP_SPRING_MS = 220
+const SWEEP_HEAD_DELAY_MS = 160
 
 const bezier = (x1: number, y1: number, x2: number, y2: number) => {
   const cx = (t: number): number => 3 * x1 * t * (1 - t) ** 2 + 3 * x2 * t * t * (1 - t) + t ** 3
@@ -113,6 +116,10 @@ export const makeCanvas = (width: number, height: number): Canvas => ({
   height,
   px: new Float32Array(width * height * 4),
 })
+
+export const clearCanvas = (canvas: Canvas): void => {
+  canvas.px.fill(0)
+}
 
 const blend = (canvas: Canvas, x: number, y: number, rgb: Rgb, alpha: number): void => {
   if (alpha <= 0.002) return
@@ -264,8 +271,11 @@ const polyline = (
   }
 }
 
-const subPath = (points: readonly Point[], from: number, to: number): readonly Point[] => {
-  if (to - from < 0.0001) return []
+const pathLengthsCache = new WeakMap<readonly Point[], readonly number[]>()
+
+const pathLengths = (points: readonly Point[]): readonly number[] => {
+  const cached = pathLengthsCache.get(points)
+  if (cached !== undefined) return cached
   const lengths = [0]
   for (let i = 1; i < points.length; i += 1) {
     const a = points[i - 1] as Point
@@ -274,6 +284,13 @@ const subPath = (points: readonly Point[], from: number, to: number): readonly P
     const dy = b[1] - a[1]
     lengths.push((lengths[i - 1] ?? 0) + Math.sqrt(dx * dx + dy * dy))
   }
+  pathLengthsCache.set(points, lengths)
+  return lengths
+}
+
+const subPath = (points: readonly Point[], from: number, to: number): readonly Point[] => {
+  if (to - from < 0.0001) return []
+  const lengths = pathLengths(points)
   const total = lengths[lengths.length - 1] ?? 1
   const at = (fraction: number): Point => {
     const target = fraction * total
@@ -295,8 +312,17 @@ const subPath = (points: readonly Point[], from: number, to: number): readonly P
 }
 
 const pointAt = (points: readonly Point[], fraction: number): Point => {
-  const path = subPath(points, 0, Math.max(fraction, 0.0001))
-  return path[path.length - 1] ?? (points[0] as Point)
+  if (points.length === 0) return [0, 0]
+  const lengths = pathLengths(points)
+  const total = lengths[lengths.length - 1] ?? 1
+  const target = Math.max(fraction, 0.0001) * total
+  let i = 1
+  while (i < points.length - 1 && (lengths[i] ?? 0) < target) i += 1
+  const a = points[i - 1] as Point
+  const b = points[i] as Point
+  const before = lengths[i - 1] ?? 0
+  const k = (target - before) / ((lengths[i] ?? 0) - before || 1)
+  return [mix(a[0], b[0], k), mix(a[1], b[1], k)]
 }
 
 const cubic = (p0: Point, p1: Point, p2: Point, p3: Point, steps = 28): readonly Point[] =>
@@ -387,7 +413,7 @@ const shake = (since: number, amplitude: number): number =>
   since < FAILED_TAIL ? Math.sin(since / 18) * amplitude * (1 - since / FAILED_TAIL) : 0
 
 export const settleDuration = (shape: SceneShape): number =>
-  STAGGER * (shape.dots + shape.branches) + 420
+  STAGGER * (shape.dots + shape.branches) + SWEEP_GROW_MS + 40
 
 const scanReach = (scan: Layout, t: number): number =>
   mix(scan.left, scan.lineEnd, easeOut(progress(t, 0, SCAN_DRAW_MS)))
@@ -407,18 +433,18 @@ export const drawSweep = (canvas: Canvas, t: number, settled?: Settled): void =>
   }
   const L = layout(H, settled.shape)
   const s = t - settled.at
-  const extend = easeOut(progress(s, 0, 340))
+  const extend = easeOut(progress(s, 0, SWEEP_GROW_MS))
   const end = mix(scan.lineEnd, L.lineEnd, extend)
   const startedAt = scanReach(scan, settled.at)
   mainLine(canvas, L, mix(startedAt, end, extend), end, PALETTE.gray, 0.55)
   L.dots.forEach((_, j) => {
     const local = s - j * STAGGER
-    dotAt(canvas, L, j, local < 0 ? 0 : spring(local, 0.6, 380))
+    dotAt(canvas, L, j, local < 0 ? 0 : spring(local, 0.6, SWEEP_SPRING_MS))
   })
   L.branches.forEach((path, i) => {
     const local = s - (settled.shape.dots + i) * STAGGER
     if (local < 0) return
-    const grown = easeOut(progress(local, 0, 340))
+    const grown = easeOut(progress(local, 0, SWEEP_GROW_MS))
     polyline(canvas, subPath(path, 1 - grown, 1), 0.065 * H, PALETTE.purple, WAITING)
     const head = path[0] as Point
     if (grown > 0.8)
@@ -426,7 +452,7 @@ export const drawSweep = (canvas: Canvas, t: number, settled?: Settled): void =>
         canvas,
         head[0],
         head[1],
-        0.15 * H * spring(local - 270, 0.7, 380),
+        0.15 * H * spring(local - SWEEP_HEAD_DELAY_MS, 0.7, SWEEP_SPRING_MS),
         PALETTE.purple,
         WAITING
       )
@@ -545,14 +571,26 @@ export const drawRelease = (canvas: Canvas, scene: Scene, t: number): void => {
   })
 }
 
-export const toRgba = (canvas: Canvas): Buffer => {
-  const out = Buffer.alloc(canvas.width * canvas.height * 4)
-  for (let i = 0; i < canvas.width * canvas.height; i += 1) {
-    const alpha = canvas.px[i * 4 + 3] ?? 0
-    out[i * 4 + 3] = Math.round(alpha * 255)
-    if (alpha > 0)
-      for (let k = 0; k < 3; k += 1)
-        out[i * 4 + k] = Math.round(clamp01((canvas.px[i * 4 + k] ?? 0) / alpha) * 255)
+export const toRgba = (canvas: Canvas, target?: Buffer): Buffer => {
+  const bytes = canvas.width * canvas.height * 4
+  const out = target !== undefined && target.length === bytes ? target : Buffer.alloc(bytes)
+  const pixels = canvas.width * canvas.height
+  const { px } = canvas
+  for (let i = 0; i < pixels; i += 1) {
+    const o = i * 4
+    const alpha = px[o + 3] ?? 0
+    if (alpha > 0) {
+      const invAlpha = 1 / alpha
+      out[o] = Math.round(clamp01((px[o] ?? 0) * invAlpha) * 255)
+      out[o + 1] = Math.round(clamp01((px[o + 1] ?? 0) * invAlpha) * 255)
+      out[o + 2] = Math.round(clamp01((px[o + 2] ?? 0) * invAlpha) * 255)
+      out[o + 3] = Math.round(alpha * 255)
+    } else {
+      out[o] = 0
+      out[o + 1] = 0
+      out[o + 2] = 0
+      out[o + 3] = 0
+    }
   }
   return out
 }
@@ -576,6 +614,11 @@ export const deleteImage = (id: number): string => `\x1b_Ga=d,d=I,i=${id},q=2\x1
 
 export const selectFrame = (id: number, frame: number): string =>
   `\x1b_Ga=a,i=${id},c=${frame},q=2\x1b\\`
+
+export const encodeClipStep = (id: number, frame: number | undefined, label: string): string => {
+  const body = `${frame === undefined ? '' : selectFrame(id, frame)}${label}`
+  return body.length === 0 ? '' : `${SYNC_BEGIN}${body}${SYNC_END}`
+}
 
 const encodePayload = (pixels: Buffer): string =>
   deflateSync(pixels, { level: 1 }).toString('base64')
@@ -704,6 +747,25 @@ export const encodeClip = (clip: KittyClip): string =>
       )
     ),
   })
+
+export interface KittyFrameDelta {
+  readonly previous: Buffer
+  readonly rgba: Buffer
+  readonly widthPx: number
+  readonly heightPx: number
+  readonly id: number
+  readonly after: string
+}
+
+export const encodeFrameDelta = (delta: KittyFrameDelta): string => {
+  const rect = changedRect(delta.previous, delta.rgba, delta.widthPx, delta.heightPx)
+  const chunks = transmit(
+    `a=f,f=32,o=z,i=${delta.id},r=1,x=${rect.x},y=${rect.y},s=${rect.width},v=${rect.height},X=1,q=2`,
+    'a=f,',
+    cut(delta.rgba, delta.widthPx, rect)
+  )
+  return `${SYNC_BEGIN}${chunks}${delta.after}${SYNC_END}`
+}
 
 export const encodeFrame = (frame: KittyFrame): string => {
   const chunks = transmit(

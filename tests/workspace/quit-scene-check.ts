@@ -23,6 +23,7 @@ import {
   drawSweep,
   encodeClip,
   encodeFrame,
+  encodeFrameDelta,
   fadeAway,
   fitsStrip,
   makeCanvas,
@@ -73,8 +74,8 @@ const assertHoldsThenLeaves = (frameTimes: readonly number[]) => {
   const gaps = frameTimes.slice(1).map((time, index) => time - (frameTimes[index] ?? time))
   const longest = Math.max(...gaps)
   const fadeFrames = frameTimes.length - 1 - gaps.indexOf(longest)
-  assert.ok(longest >= 240, `the final frame held for ${longest} ms`)
-  assert.ok(fadeFrames >= 2 && fadeFrames <= 14, `${fadeFrames} frames after the hold`)
+  assert.ok(longest >= 75, `the final frame held for ${longest} ms`)
+  assert.ok(fadeFrames >= 2 && fadeFrames <= 10, `${fadeFrames} frames after the hold`)
 }
 
 const pixel = (scene: Scene, t: number, x: number, y: number) => {
@@ -126,7 +127,7 @@ await claim('a fully merged scene ends with the main line green', () => {
       { kind: 'merged', at: 1700 },
     ],
   })
-  assert.ok(end > 1700 + 420 + 60 + 520)
+  assert.ok(end > 1700 + 240 + 40 + 280)
   const finalFrame = pixel(
     { dots: 2, branches: [100, 900, 1700].map(at => ({ kind: 'merged', at })) },
     end,
@@ -279,6 +280,19 @@ await claim(
         after: '',
       }).includes('a=d')
     )
+    const next = Buffer.from(rgba)
+    const offset = (12 * 100 + 25) * 4
+    next.writeUInt32LE((rgba.readUInt32LE(offset) ^ 0x11223344) >>> 0, offset)
+    const delta = encodeFrameDelta({
+      previous: rgba,
+      rgba: next,
+      widthPx: 100,
+      heightPx: 100,
+      id: 55,
+      after: '<after>',
+    })
+    assert.ok(delta.startsWith('\x1b[?2026h\x1b_Ga=f,f=32,o=z,i=55,r=1,x=25,y=12,s=1,v=1,X=1,q=2'))
+    assert.ok(delta.endsWith('<after>\x1b[?2026l'))
   }
 )
 
@@ -447,8 +461,20 @@ await claim(
 const kittyCommandsSent = (text: string, command: string): number =>
   text.split(`\x1b_G${command}`).length - 1
 
+const kittyCommands = (text: string): (readonly [string, string])[] =>
+  text
+    .split('\x1b_G')
+    .slice(1)
+    .map(part => {
+      const body = part.slice(0, part.indexOf('\x1b\\'))
+      const separator = body.indexOf(';')
+      return separator === -1 ? [body, ''] : [body.slice(0, separator), body.slice(separator + 1)]
+    })
+const controlKeys = (control: string): Record<string, string> =>
+  Object.fromEntries(control.split(',').map(pair => pair.split('=') as [string, string]))
+
 await claim(
-  'a sweep streams its opening, uploads its settled scan once, and leaves nothing behind',
+  'a sweep streams its opening via in-place frame edits, uploads its settled scan once, and leaves nothing behind',
   async () => {
     const out = collector()
     await Effect.runPromise(
@@ -456,14 +482,32 @@ await claim(
         Effect.gen(function* () {
           const indicator = yield* sweepIndicator(live, out.stream, graphics)
           yield* TestClock.adjust(300)
-          assert.ok(placedIds(out.text()).length > 1, 'the scan opening streams full images')
-          assert.equal(kittyCommandsSent(out.text(), 'a=f,'), 0, 'no loop during the opening')
-          yield* TestClock.adjust(450)
-          assert.ok(kittyCommandsSent(out.text(), 'a=f,') > 0, 'the settled loop was uploaded')
+          assert.equal(placedIds(out.text()).length, 1, 'the scan opening places one image')
+          assert.ok(
+            kittyCommands(out.text())
+              .map(([control]) => controlKeys(control))
+              .filter(keys => keys.a === 'f' && keys.r === '1').length > 1,
+            'subsequent opening frames edit frame 1 in place'
+          )
+          assert.equal(
+            kittyCommands(out.text())
+              .map(([control]) => controlKeys(control))
+              .filter(keys => keys.a === 'f' && keys.c !== undefined).length,
+            0,
+            'no loop frames during the opening'
+          )
+          yield* TestClock.adjust(550)
+          assert.ok(
+            kittyCommands(out.text())
+              .map(([control]) => controlKeys(control))
+              .some(keys => keys.a === 'f' && keys.c !== undefined),
+            'the settled loop was uploaded'
+          )
           const settled = out.chunks.length
           yield* TestClock.adjust(300)
           const whileSettled = out.chunks.slice(settled).join('')
           assert.ok(kittyCommandsSent(whileSettled, 'a=a,') > 1, 'dev selects frames')
+          assert.ok(whileSettled.includes('\x1b[?2026h'), 'settled steps are synchronized')
           assert.equal(kittyCommandsSent(whileSettled, 'a=T,'), 0, 'no image while settled')
           assert.equal(kittyCommandsSent(whileSettled, 'a=f,'), 0, 'no frame while settled')
           assert.ok(whileSettled.includes('\x1b[2mCleaning up checkouts… '), 'the time still runs')
@@ -476,18 +520,6 @@ await claim(
     assertNothingLeft(out.text())
   }
 )
-
-const kittyCommands = (text: string): (readonly [string, string])[] =>
-  text
-    .split('\x1b_G')
-    .slice(1)
-    .map(part => {
-      const body = part.slice(0, part.indexOf('\x1b\\'))
-      const separator = body.indexOf(';')
-      return separator === -1 ? [body, ''] : [body.slice(0, separator), body.slice(separator + 1)]
-    })
-const controlKeys = (control: string): Record<string, string> =>
-  Object.fromEntries(control.split(',').map(pair => pair.split('=') as [string, string]))
 
 const playClip = (text: string, widthPx: number): Buffer[] => {
   const frames: Buffer[] = []
@@ -629,7 +661,7 @@ await claim(
   }
 )
 
-await claim('a sweep summary holds its final frame for 250 ms, then fades out', async () => {
+await claim('a sweep summary holds its final frame briefly, then fades out', async () => {
   assertHoldsThenLeaves((await sweepOutput(live, graphics, found)).frameTimes)
 })
 
@@ -645,7 +677,8 @@ await claim('a slow sweep with nothing to show deletes its strip and keeps no ro
   for (const shape of [empty, { dots: 40, branches: 40 }]) {
     const text = await runSweep(live, graphics, shape)
     assert.ok(text.includes('\x1b[2mCleaning up checkouts… 0.'))
-    assert.ok(placedIds(text).length >= 5)
+    assert.ok(placedIds(text).length >= 1)
+    assert.ok(kittyCommandsSent(text, 'a=f,') >= 5)
     assertNothingLeft(text)
   }
 })
@@ -751,8 +784,20 @@ await claim(
           yield* strip.end(0, true)
           yield* TestClock.adjust(250)
           const landing = since(ended)
-          assert.ok(placedIds(landing).length > 1, 'the landing streams full images')
-          assert.equal(kittyCommandsSent(landing, 'a=f,'), 0, 'no loop while the branch lands')
+          assert.equal(placedIds(landing).length, 1, 'the landing places one image')
+          assert.ok(
+            kittyCommands(landing)
+              .map(([control]) => controlKeys(control))
+              .filter(keys => keys.a === 'f' && keys.r === '1').length > 1,
+            'the landing edits frame 1 in place'
+          )
+          assert.equal(
+            kittyCommands(landing)
+              .map(([control]) => controlKeys(control))
+              .filter(keys => keys.a === 'f' && keys.c !== undefined).length,
+            0,
+            'no loop frames while the branch lands'
+          )
           const finish = yield* Effect.forkChild(strip.finish(RESULT))
           yield* TestClock.adjust(2_000)
           yield* Fiber.join(finish)
@@ -792,7 +837,7 @@ await claim(
       Effect.scoped(
         Effect.gen(function* () {
           yield* sweepIndicator(live, out.stream, held)
-          yield* TestClock.adjust(750)
+          yield* TestClock.adjust(900)
           assert.ok(selectedFrames(out.text()).length > 1, 'the scan is selecting held frames')
         })
       ).pipe(Effect.provide(TestClock.layer()))
