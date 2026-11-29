@@ -105,21 +105,38 @@ static napi_value reject(napi_env env, const char *message) {
   return NULL;
 }
 
+#define MAX_JS_SAFE_INTEGER 9007199254740991.0
+#define FLOCK_RACE_ATTEMPTS 8
+
 static bool double_to_int32_exact(double raw, int32_t *out) {
-  if (!isfinite(raw) || trunc(raw) != raw || raw < (double)INT32_MIN || raw > (double)INT32_MAX)
-    return false;
-  *out = (int32_t)raw;
+  if (!isfinite(raw) || raw < (double)INT32_MIN || raw > (double)INT32_MAX) return false;
+  int32_t integer = (int32_t)raw;
+  if ((double)integer < raw || (double)integer > raw) return false;
+  *out = integer;
+  return true;
+}
+
+static bool double_to_int64_exact(double raw, int64_t *out) {
+  if (!isfinite(raw) || raw < 0.0 || raw > MAX_JS_SAFE_INTEGER) return false;
+  int64_t integer = (int64_t)raw;
+  if ((double)integer < raw || (double)integer > raw) return false;
+  *out = integer;
   return true;
 }
 
 static bool read_uint32_exact(napi_env env, napi_value value, uint32_t *out, const char *message) {
   double raw = 0.0;
-  if (napi_get_value_double(env, value, &raw) != napi_ok || !isfinite(raw) || trunc(raw) != raw ||
-      raw < 0.0 || raw > (double)UINT32_MAX) {
+  if (napi_get_value_double(env, value, &raw) != napi_ok || !isfinite(raw) || raw < 0.0 ||
+      raw > (double)UINT32_MAX) {
     reject(env, message);
     return false;
   }
-  *out = (uint32_t)raw;
+  uint32_t integer = (uint32_t)raw;
+  if ((double)integer < raw || (double)integer > raw) {
+    reject(env, message);
+    return false;
+  }
+  *out = integer;
   return true;
 }
 
@@ -636,7 +653,7 @@ typedef struct {
   bool occupied;
 } PidSlot;
 
-static size_t pid_hash(int32_t pid) {
+__attribute__((no_sanitize("unsigned-integer-overflow"))) static size_t pid_hash(int32_t pid) {
   uint32_t x = (uint32_t)pid;
   x = ((x >> 16) ^ x) * 0x45d9f3bu;
   x = ((x >> 16) ^ x) * 0x45d9f3bu;
@@ -668,6 +685,12 @@ static bool pid_map_insert_if_absent(PidSlot *slots, size_t mask, int32_t pid, s
   return true;
 }
 
+typedef enum {
+  PROCESS_MARK_UNVISITED = 0,
+  PROCESS_MARK_OWNED = 1,
+  PROCESS_MARK_FOREIGN = 2,
+} ProcessMark;
+
 static napi_value owned_process_family(napi_env env, napi_callback_info info) {
   size_t argc = 4;
   napi_value argv[4];
@@ -680,8 +703,8 @@ static napi_value owned_process_family(napi_env env, napi_callback_info info) {
   bool has_root = false;
   int32_t root_pid = 0;
   int32_t root_group = 0;
-  double root_sec = 0;
-  double root_usec = 0;
+  int64_t root_sec = 0;
+  int64_t root_usec = 0;
   bool root_has_birth = false;
   napi_valuetype root_type = napi_undefined;
   REQUIRE(napi_typeof(env, argv[1], &root_type));
@@ -698,9 +721,10 @@ static napi_value owned_process_family(napi_env env, napi_callback_info info) {
         !double_to_int32_exact(root_vals[1], &root_group))
       return reject(env, "Root process ID and group must be valid 32-bit integers");
     has_root = true;
-    root_sec = root_vals[2];
-    root_usec = root_vals[3];
-    root_has_birth = root_vals[4] != 0.0;
+    root_has_birth = root_vals[4] > 0.5 || root_vals[4] < -0.5;
+    if (root_has_birth && (!double_to_int64_exact(root_vals[2], &root_sec) ||
+                           !double_to_int64_exact(root_vals[3], &root_usec)))
+      return reject(env, "Root process birth time must be valid integers");
   }
 
   bool root_exited = false;
@@ -723,6 +747,13 @@ static napi_value owned_process_family(napi_env env, napi_callback_info info) {
     if (!double_to_int32_exact(row[0], &checked_pid) ||
         !double_to_int32_exact(row[1], &checked_group))
       return reject(env, "Known process IDs and groups must be valid 32-bit integers");
+    if (row[4] > 0.5 || row[4] < -0.5) {
+      int64_t checked_sec = 0;
+      int64_t checked_usec = 0;
+      if (!double_to_int64_exact(row[2], &checked_sec) ||
+          !double_to_int64_exact(row[3], &checked_usec))
+        return reject(env, "Known process birth times must be valid integers");
+    }
   }
 
   NativeState *state = get_state(env);
@@ -760,8 +791,8 @@ static napi_value owned_process_family(napi_env env, napi_callback_info info) {
       const struct kinfo_proc *cur = &procs[live_indices[root_live_idx]];
       bool reused = !root_has_birth
                         ? root_exited
-                        : ((double)cur->kp_proc.p_starttime.tv_sec != root_sec ||
-                           (double)cur->kp_proc.p_starttime.tv_usec != root_usec);
+                        : ((int64_t)cur->kp_proc.p_starttime.tv_sec != root_sec ||
+                           (int64_t)cur->kp_proc.p_starttime.tv_usec != root_usec);
       if (reused) {
         free(live_indices);
         free(pid_map);
@@ -772,7 +803,7 @@ static napi_value owned_process_family(napi_env env, napi_callback_info info) {
     }
   }
 
-  uint8_t *marks = calloc(live_count > 0 ? live_count : 1, sizeof(uint8_t));
+  ProcessMark *marks = calloc(live_count > 0 ? live_count : 1, sizeof(ProcessMark));
   size_t *queue = malloc((live_count > 0 ? live_count : 1) * sizeof(size_t));
   if (marks == NULL || queue == NULL) {
     free(live_indices);
@@ -785,17 +816,17 @@ static napi_value owned_process_family(napi_env env, napi_callback_info info) {
   bool has_remembered = has_root;
   int32_t rem_pid = root_pid;
   int32_t rem_group = root_group;
-  double rem_sec = root_sec;
-  double rem_usec = root_usec;
+  int64_t rem_sec = root_sec;
+  int64_t rem_usec = root_usec;
   bool rem_has_birth = root_has_birth;
 
   for (size_t k = 0; k < known_count; k += 1) {
     const double *row = known + k * KNOWN_COLUMNS;
     int32_t k_pid = (int32_t)row[0];
     int32_t k_group = (int32_t)row[1];
-    double k_sec = row[2];
-    double k_usec = row[3];
-    bool k_has_birth = row[4] != 0.0;
+    bool k_has_birth = row[4] > 0.5 || row[4] < -0.5;
+    int64_t k_sec = k_has_birth ? (int64_t)row[2] : 0;
+    int64_t k_usec = k_has_birth ? (int64_t)row[3] : 0;
     if (!has_remembered && k_pid == target_pid) {
       has_remembered = true;
       rem_pid = k_pid;
@@ -807,11 +838,11 @@ static napi_value owned_process_family(napi_env env, napi_callback_info info) {
     size_t idx = 0;
     if (pid_map_find(pid_map, mask, k_pid, &idx)) {
       const struct kinfo_proc *cur = &procs[live_indices[idx]];
-      if (k_has_birth && (double)cur->kp_proc.p_starttime.tv_sec == k_sec &&
-          (double)cur->kp_proc.p_starttime.tv_usec == k_usec) {
-        marks[idx] = 1;
+      if (k_has_birth && (int64_t)cur->kp_proc.p_starttime.tv_sec == k_sec &&
+          (int64_t)cur->kp_proc.p_starttime.tv_usec == k_usec) {
+        marks[idx] = PROCESS_MARK_OWNED;
       } else {
-        marks[idx] = 2;
+        marks[idx] = PROCESS_MARK_FOREIGN;
       }
     }
   }
@@ -821,21 +852,17 @@ static napi_value owned_process_family(napi_env env, napi_callback_info info) {
   bool root_matches = false;
   if (has_current_root) {
     const struct kinfo_proc *cur = &procs[live_indices[current_root_idx]];
-    if (!has_remembered) {
-      root_matches = true;
-    } else if (rem_has_birth) {
-      root_matches = rem_pid == target_pid &&
-                     (double)cur->kp_proc.p_starttime.tv_sec == rem_sec &&
-                     (double)cur->kp_proc.p_starttime.tv_usec == rem_usec;
-    } else {
-      root_matches = true;
-    }
+    root_matches = !has_remembered || !rem_has_birth ||
+                   (rem_pid == target_pid &&
+                    (int64_t)cur->kp_proc.p_starttime.tv_sec == rem_sec &&
+                    (int64_t)cur->kp_proc.p_starttime.tv_usec == rem_usec);
   }
 
   bool has_group = false;
   int32_t group_id = 0;
   if (root_matches) {
-    if (marks[current_root_idx] != 2) marks[current_root_idx] = 1;
+    if (marks[current_root_idx] != PROCESS_MARK_FOREIGN)
+      marks[current_root_idx] = PROCESS_MARK_OWNED;
     has_group = true;
     group_id = procs[live_indices[current_root_idx]].kp_eproc.e_pgid;
   } else if (!has_current_root && has_remembered && rem_has_birth) {
@@ -845,22 +872,25 @@ static napi_value owned_process_family(napi_env env, napi_callback_info info) {
 
   if (has_group) {
     for (size_t i = 0; i < live_count; i += 1) {
-      if (marks[i] == 0 && procs[live_indices[i]].kp_eproc.e_pgid == group_id) marks[i] = 1;
+      if (marks[i] == PROCESS_MARK_UNVISITED &&
+          procs[live_indices[i]].kp_eproc.e_pgid == group_id)
+        marks[i] = PROCESS_MARK_OWNED;
     }
   }
 
   size_t q_head = 0;
   size_t q_tail = 0;
   for (size_t i = 0; i < live_count; i += 1) {
-    if (marks[i] == 1) queue[q_tail++] = i;
+    if (marks[i] == PROCESS_MARK_OWNED) queue[q_tail++] = i;
   }
 
   while (q_head < q_tail) {
     size_t parent_idx = queue[q_head++];
     int32_t parent_pid = procs[live_indices[parent_idx]].kp_proc.p_pid;
     for (size_t i = 0; i < live_count; i += 1) {
-      if (marks[i] == 0 && procs[live_indices[i]].kp_eproc.e_ppid == parent_pid) {
-        marks[i] = 1;
+      if (marks[i] == PROCESS_MARK_UNVISITED &&
+          procs[live_indices[i]].kp_eproc.e_ppid == parent_pid) {
+        marks[i] = PROCESS_MARK_OWNED;
         queue[q_tail++] = i;
       }
     }
@@ -868,7 +898,7 @@ static napi_value owned_process_family(napi_env env, napi_callback_info info) {
 
   size_t selected_count = 0;
   for (size_t i = 0; i < live_count; i += 1) {
-    if (marks[i] == 1) selected_count += 1;
+    if (marks[i] == PROCESS_MARK_OWNED) selected_count += 1;
   }
 
   napi_value buffer;
@@ -886,7 +916,7 @@ static napi_value owned_process_family(napi_env env, napi_callback_info info) {
 
   size_t out_row = 0;
   for (size_t i = 0; i < live_count; i += 1) {
-    if (marks[i] != 1) continue;
+    if (marks[i] != PROCESS_MARK_OWNED) continue;
     const struct kinfo_proc *item = &procs[live_indices[i]];
     double *out = out_rows + out_row * PROCESS_COLUMNS;
     out[0] = item->kp_proc.p_pid;
@@ -907,8 +937,18 @@ static napi_value owned_process_family(napi_env env, napi_callback_info info) {
   return array;
 }
 
+typedef enum {
+  WORKTREE_FILE_REGULAR = 0,
+  WORKTREE_FILE_SYMLINK = 1,
+  WORKTREE_FILE_MISSING = 2,
+  WORKTREE_FILE_STAT_ERROR = 3,
+  WORKTREE_FILE_WRONG_DEVICE = 4,
+  WORKTREE_FILE_HARDLINK = 5,
+  WORKTREE_FILE_OTHER = 6,
+} WorktreeFileKind;
+
 typedef struct {
-  uint8_t kind;
+  WorktreeFileKind kind;
   double size;
   int err;
 } WorktreeFileResult;
@@ -935,13 +975,13 @@ static void inspect_one_worktree_file(
     WorktreeFileResult *out) {
   struct stat st;
   if (fstatat(dirfd, rel_path, &st, AT_SYMLINK_NOFOLLOW) != 0) {
-    out->kind = errno == ENOENT ? 2 : 3;
+    out->kind = errno == ENOENT ? WORKTREE_FILE_MISSING : WORKTREE_FILE_STAT_ERROR;
     out->size = 0.0;
     out->err = errno;
     return;
   }
   if ((uint64_t)st.st_dev != expected_dev) {
-    out->kind = 4;
+    out->kind = WORKTREE_FILE_WRONG_DEVICE;
     out->size = 0.0;
     out->err = 0;
     return;
@@ -949,14 +989,15 @@ static void inspect_one_worktree_file(
   out->size = (double)st.st_size;
   out->err = 0;
   if (S_ISLNK(st.st_mode)) {
-    out->kind = 1;
+    out->kind = WORKTREE_FILE_SYMLINK;
     return;
   }
   if (S_ISREG(st.st_mode)) {
-    out->kind = (check_hardlinks && st.st_nlink != 1) ? 5 : 0;
+    out->kind =
+        (check_hardlinks && st.st_nlink != 1) ? WORKTREE_FILE_HARDLINK : WORKTREE_FILE_REGULAR;
     return;
   }
-  out->kind = 6;
+  out->kind = WORKTREE_FILE_OTHER;
 }
 
 static napi_value inspect_worktree_files(napi_env env, napi_callback_info info) {
@@ -1179,7 +1220,7 @@ static napi_value flock_acquire(napi_env env, napi_callback_info info) {
   uint64_t deadline = wait_ms > 0 ? monotonic_ns() + (uint64_t)wait_ms * 1000000ULL : 0;
   int lock_op = (shared ? LOCK_SH : LOCK_EX) | LOCK_NB;
 
-  for (int race = 0; race < 8; race += 1) {
+  for (int race = 0; race < FLOCK_RACE_ATTEMPTS; race += 1) {
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | (create ? O_CREAT : 0), 0600);
     if (fd < 0) {
       if (errno == ENOENT) return make_flock_error(env, "missing");
@@ -1231,7 +1272,7 @@ static napi_value flock_acquire(napi_env env, napi_callback_info info) {
       int code = errno;
       close(fd);
       if (code == ENOENT) {
-        if (create && race + 1 < 8) continue;
+        if (create && race + 1 < FLOCK_RACE_ATTEMPTS) continue;
         return make_flock_error(env, "missing");
       }
       return fail(env, "lstat", code);
@@ -1240,7 +1281,7 @@ static napi_value flock_acquire(napi_env env, napi_callback_info info) {
         current.st_ino != st.st_ino || current.st_uid != st.st_uid ||
         (current.st_mode & 07777) != (st.st_mode & 07777) || current.st_nlink != st.st_nlink) {
       close(fd);
-      if (create && race + 1 < 8) continue;
+      if (create && race + 1 < FLOCK_RACE_ATTEMPTS) continue;
       return make_flock_error(env, "unsafe");
     }
 
@@ -1763,71 +1804,44 @@ static napi_value verify_git_workspace_links(napi_env env, napi_callback_info in
   return text(env, config_stamp);
 }
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
 NAPI_MODULE_INIT() {
+#pragma clang diagnostic pop
   NativeState *state = calloc(1, sizeof(NativeState));
   if (state == NULL) return fail(env, "calloc", ENOMEM);
   if (napi_set_instance_data(env, state, finalize_native_state, NULL) != napi_ok) {
     free(state);
     return reject(env, "Node-API call failed: napi_set_instance_data");
   }
-  napi_value function;
-  REQUIRE(napi_create_function(
-      env, "observeDirectories", NAPI_AUTO_LENGTH, observe_directories, NULL, &function));
-  REQUIRE(napi_set_named_property(env, exports, "observeDirectories", function));
-  REQUIRE(napi_create_function(
-      env, "verifySqliteFiles", NAPI_AUTO_LENGTH, verify_sqlite_files, NULL, &function));
-  REQUIRE(napi_set_named_property(env, exports, "verifySqliteFiles", function));
-  REQUIRE(napi_create_function(
-      env, "verifySqliteSidecars", NAPI_AUTO_LENGTH, verify_sqlite_sidecars, NULL, &function));
-  REQUIRE(napi_set_named_property(env, exports, "verifySqliteSidecars", function));
-  REQUIRE(napi_create_function(env, "filesystem", NAPI_AUTO_LENGTH, filesystem, NULL, &function));
-  REQUIRE(napi_set_named_property(env, exports, "filesystem", function));
-  REQUIRE(napi_create_function(
-      env, "processInfo", NAPI_AUTO_LENGTH, process_info, NULL, &function));
-  REQUIRE(napi_set_named_property(env, exports, "processInfo", function));
-  REQUIRE(napi_create_function(
-      env, "processTable", NAPI_AUTO_LENGTH, process_table, NULL, &function));
-  REQUIRE(napi_set_named_property(env, exports, "processTable", function));
-  REQUIRE(napi_create_function(
-      env, "ownedProcessFamily", NAPI_AUTO_LENGTH, owned_process_family, NULL, &function));
-  REQUIRE(napi_set_named_property(env, exports, "ownedProcessFamily", function));
-  REQUIRE(napi_create_function(
-      env, "renameExclusive", NAPI_AUTO_LENGTH, rename_exclusive, NULL, &function));
-  REQUIRE(napi_set_named_property(env, exports, "renameExclusive", function));
-  REQUIRE(napi_create_function(
-      env, "inspectWorktreeFiles", NAPI_AUTO_LENGTH, inspect_worktree_files, NULL, &function));
-  REQUIRE(napi_set_named_property(env, exports, "inspectWorktreeFiles", function));
-  REQUIRE(napi_create_function(
-      env, "flockAcquire", NAPI_AUTO_LENGTH, flock_acquire, NULL, &function));
-  REQUIRE(napi_set_named_property(env, exports, "flockAcquire", function));
-  REQUIRE(napi_create_function(
-      env, "flockRelease", NAPI_AUTO_LENGTH, flock_release, NULL, &function));
-  REQUIRE(napi_set_named_property(env, exports, "flockRelease", function));
-  REQUIRE(napi_create_function(
-      env, "flockProbe", NAPI_AUTO_LENGTH, flock_probe, NULL, &function));
-  REQUIRE(napi_set_named_property(env, exports, "flockProbe", function));
-  REQUIRE(napi_create_function(
-      env, "vnodeWatcherCreate", NAPI_AUTO_LENGTH, vnode_watcher_create, NULL, &function));
-  REQUIRE(napi_set_named_property(env, exports, "vnodeWatcherCreate", function));
-  REQUIRE(napi_create_function(
-      env, "vnodeWatcherWatch", NAPI_AUTO_LENGTH, vnode_watcher_watch, NULL, &function));
-  REQUIRE(napi_set_named_property(env, exports, "vnodeWatcherWatch", function));
-  REQUIRE(napi_create_function(
-      env, "vnodeWatcherUnwatch", NAPI_AUTO_LENGTH, vnode_watcher_unwatch, NULL, &function));
-  REQUIRE(napi_set_named_property(env, exports, "vnodeWatcherUnwatch", function));
-  REQUIRE(napi_create_function(
-      env, "vnodeWatcherPoll", NAPI_AUTO_LENGTH, vnode_watcher_poll, NULL, &function));
-  REQUIRE(napi_set_named_property(env, exports, "vnodeWatcherPoll", function));
-  REQUIRE(napi_create_function(
-      env, "vnodeWatcherClose", NAPI_AUTO_LENGTH, vnode_watcher_close, NULL, &function));
-  REQUIRE(napi_set_named_property(env, exports, "vnodeWatcherClose", function));
-  REQUIRE(napi_create_function(
-      env,
-      "verifyGitWorkspaceLinks",
-      NAPI_AUTO_LENGTH,
-      verify_git_workspace_links,
-      NULL,
-      &function));
-  REQUIRE(napi_set_named_property(env, exports, "verifyGitWorkspaceLinks", function));
+  static const struct {
+    const char *name;
+    napi_callback fn;
+  } EXPORTS[] = {
+      {"observeDirectories", observe_directories},
+      {"verifySqliteFiles", verify_sqlite_files},
+      {"verifySqliteSidecars", verify_sqlite_sidecars},
+      {"filesystem", filesystem},
+      {"processInfo", process_info},
+      {"processTable", process_table},
+      {"ownedProcessFamily", owned_process_family},
+      {"renameExclusive", rename_exclusive},
+      {"inspectWorktreeFiles", inspect_worktree_files},
+      {"flockAcquire", flock_acquire},
+      {"flockRelease", flock_release},
+      {"flockProbe", flock_probe},
+      {"vnodeWatcherCreate", vnode_watcher_create},
+      {"vnodeWatcherWatch", vnode_watcher_watch},
+      {"vnodeWatcherUnwatch", vnode_watcher_unwatch},
+      {"vnodeWatcherPoll", vnode_watcher_poll},
+      {"vnodeWatcherClose", vnode_watcher_close},
+      {"verifyGitWorkspaceLinks", verify_git_workspace_links},
+  };
+  for (size_t i = 0; i < sizeof(EXPORTS) / sizeof(EXPORTS[0]); i += 1) {
+    napi_value function;
+    REQUIRE(
+        napi_create_function(env, EXPORTS[i].name, NAPI_AUTO_LENGTH, EXPORTS[i].fn, NULL, &function));
+    REQUIRE(napi_set_named_property(env, exports, EXPORTS[i].name, function));
+  }
   return exports;
 }

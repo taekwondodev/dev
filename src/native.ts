@@ -110,32 +110,21 @@ export interface DevNative {
 export const nativeSourcePath = join(INSTALLATION_ROOT, 'src', 'native', 'dev-native.c')
 const artifactDirectory = join(INSTALLATION_ROOT, '.dev', 'native')
 
-export const nativeWarningFlags = [
-  '-std=c17',
-  '-O3',
-  '-mcpu=native',
-  '-Wall',
-  '-Wextra',
+export const nativeBuildFlags = ['-std=c17', '-O3', '-mcpu=native'] as const
+
+export const nativeLintFlags = [
+  ...nativeBuildFlags,
+  '-Weverything',
   '-Werror',
-  '-Wshadow',
-  '-Wstrict-prototypes',
-  '-Wundef',
-  '-Wnull-dereference',
-  '-Wconversion',
-  '-Wsign-conversion',
-  '-Wformat=2',
-  '-Wcast-qual',
-  '-Wwrite-strings',
-  '-Wredundant-decls',
-  '-Wdouble-promotion',
-  '-Wimplicit-fallthrough',
-  '-Wunreachable-code',
-  '-Wcomma',
-  '-Wconditional-uninitialized',
-  '-Wshorten-64-to-32',
+  '-Wno-padded',
+  '-Wno-declaration-after-statement',
+  '-Wno-implicit-void-ptr-cast',
+  '-Wno-jump-misses-init',
+  '-Wno-c++-keyword',
+  '-Wno-poison-system-directories',
 ] as const
 
-const compilerFlags = [...nativeWarningFlags, '-bundle', '-undefined', 'dynamic_lookup'] as const
+const compilerFlags = [...nativeBuildFlags, '-bundle', '-undefined', 'dynamic_lookup'] as const
 
 const flagsDigest = createHash('sha256').update(compilerFlags.join('\0')).digest('hex').slice(0, 16)
 

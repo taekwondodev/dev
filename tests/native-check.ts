@@ -16,10 +16,12 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Worker } from 'node:worker_threads'
+import type { DevNative } from '../src/native.ts'
 import { makeClaims } from './workspace/workspace-check-support.ts'
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'dev-native-check-')))
@@ -546,6 +548,82 @@ try {
       rmSync(join(wtDir, '.git'))
       execFileSync('mkfifo', [join(wtDir, '.git')])
       assert.equal(native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir), null)
+    }
+  )
+
+  await claim(
+    'an undefined-behavior-sanitized addon executes all native surfaces without trapping and rejects invalid process birth timestamps',
+    async () => {
+      const { nativeSourcePath, nodeIncludeDirectory } = await import('../src/native.ts')
+      const ubsanOut = join(root, 'dev-native-ubsan.node')
+      execFileSync(
+        'clang',
+        [
+          '-std=c17',
+          '-O1',
+          '-g',
+          '-fsanitize=undefined,integer,nullability',
+          '-fsanitize-trap=all',
+          '-bundle',
+          '-undefined',
+          'dynamic_lookup',
+          `-I${nodeIncludeDirectory()}`,
+          '-o',
+          ubsanOut,
+          nativeSourcePath,
+        ],
+        { stdio: 'pipe' }
+      )
+      const ubsan = createRequire(import.meta.url)(ubsanOut) as DevNative
+      const probeDir = join(root, 'ubsan-probe')
+      mkdirSync(probeDir, { mode: 0o700 })
+      const probeDb = join(probeDir, 'db.sqlite')
+      writeFileSync(probeDb, '', { mode: 0o600 })
+      assert.equal(Array.isArray(ubsan.observeDirectories([probeDir])), true)
+      assert.equal(ubsan.verifySqliteFiles(probeDb, process.geteuid?.() ?? 0, probeDir).ok, true)
+      assert.equal(ubsan.verifySqliteSidecars(probeDb, process.geteuid?.() ?? 0), null)
+      assert.ok(ubsan.processTable().length > 0)
+      const selfInfo = ubsan.processInfo(process.pid)
+      assert.ok(selfInfo !== null)
+      const family = ubsan.ownedProcessFamily(
+        process.pid,
+        new Float64Array([process.pid, selfInfo[2] ?? 0, selfInfo[3] ?? 0, selfInfo[4] ?? 0, 1]),
+        false,
+        new Float64Array(0)
+      )
+      assert.ok(family !== null && family.length > 0)
+      assert.throws(
+        () =>
+          ubsan.ownedProcessFamily(
+            process.pid,
+            new Float64Array([process.pid, selfInfo[2] ?? 0, Number.NaN, 0, 1]),
+            false,
+            new Float64Array(0)
+          ),
+        /birth time/
+      )
+      assert.throws(
+        () =>
+          ubsan.ownedProcessFamily(
+            process.pid,
+            null,
+            false,
+            new Float64Array([process.pid, selfInfo[2] ?? 0, 1.5, 0, 1])
+          ),
+        /birth time/
+      )
+      const lockFile = join(probeDir, 'ubsan.lock')
+      const lock = ubsan.flockAcquire(lockFile, false, 0, true)
+      assert.equal(lock.ok, true)
+      assert.equal(ubsan.flockProbe(lockFile, true), 'held')
+      ubsan.flockRelease(lock.fd)
+      const watcher = ubsan.vnodeWatcherCreate()
+      try {
+        assert.equal(ubsan.vnodeWatcherWatch(watcher, 1, probeDir, true), true)
+        assert.equal(ubsan.vnodeWatcherPoll(watcher), null)
+      } finally {
+        ubsan.vnodeWatcherClose(watcher)
+      }
     }
   )
   console.log(JSON.stringify({ result: 'passed', checks: passed }, null, 2))
