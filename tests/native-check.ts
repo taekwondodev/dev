@@ -281,14 +281,17 @@ try {
         const { ensureNative } = await import(${JSON.stringify(entry)})
         console.log(JSON.stringify({ remaining: process.env.DEV_NATIVE_ADDON ?? null, artifact: ensureNative() }))
       `
+      const adoptedArtifact = join(checkout, '.dev/native/dev-native-adopted000000000.node')
+      copyFileSync(parentOut.artifact, adoptedArtifact)
+      const adoptedToken = JSON.stringify({ ...parsed, path: adoptedArtifact })
       const childOut = JSON.parse(
         execFileSync(process.execPath, ['--input-type=module', '-e', childScript], {
-          env: { ...process.env, DEV_NATIVE_ADDON: parentOut.token },
+          env: { ...process.env, DEV_NATIVE_ADDON: adoptedToken },
           encoding: 'utf8',
         })
       ) as { remaining: string | null; artifact: string }
       assert.equal(childOut.remaining, null)
-      assert.equal(childOut.artifact, parentOut.artifact)
+      assert.equal(childOut.artifact, adoptedArtifact)
 
       const staleArtifact = join(checkout, '.dev/native/dev-native-0000000000000000.node')
       writeFileSync(staleArtifact, 'stale')

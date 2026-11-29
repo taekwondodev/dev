@@ -112,31 +112,48 @@ try {
   await claim(
     'observeFamily tracks a surviving descendant after root exit, detects reused or malformed root births, excludes mismatched known PIDs and propagates ownedProcessFamily failures',
     async () => {
-      const parent = await start('/bin/sh', ['-c', 'sleep 30 & echo $!'], true)
-      const root = await Effect.runPromise(processInfo(parent.pid!))
-      assert.ok(root !== undefined)
-      const [chunk] = (await once(parent.stdout!, 'data')) as unknown[]
-      const descendantPid = Number(String(chunk).trim())
-      await once(parent, 'exit')
-      const survived = await Effect.runPromise(
-        observeFamily(
-          { pid: root.pid, root, known: [root], reported: undefined },
-          { rootExited: true, report }
-        )
-      )
-      assert.ok(survived.known.some(item => item.pid === descendantPid))
-      process.kill(descendantPid, 'SIGKILL')
-      await waitUntil(
-        'the surviving descendant to exit',
-        async () => {
-          const next = await Effect.runPromise(
-            observeFamily(survived, { rootExited: true, report })
+      const parent = spawn('/bin/sh', ['-c', 'sleep 30 & echo $!; read dummy'], {
+        detached: true,
+        stdio: ['pipe', 'pipe', 'ignore'],
+      })
+      children.push(parent)
+      const stdoutChunk = once(parent.stdout, 'data')
+      const parentExit = once(parent, 'exit')
+      await once(parent, 'spawn')
+      let descendantPid: number | undefined
+      try {
+        const [chunk] = (await stdoutChunk) as unknown[]
+        descendantPid = Number(String(chunk).trim())
+        const root = await Effect.runPromise(processInfo(parent.pid!))
+        assert.ok(root !== undefined)
+        parent.stdin.end()
+        await parentExit
+        const survived = await Effect.runPromise(
+          observeFamily(
+            { pid: root.pid, root, known: [root], reported: undefined },
+            { rootExited: true, report }
           )
-          return next.known
-        },
-        known => known.length === 0,
-        { attempts: 100, intervalMs: 20 }
-      )
+        )
+        assert.ok(survived.known.some(item => item.pid === descendantPid))
+        process.kill(descendantPid, 'SIGKILL')
+        await waitUntil(
+          'the surviving descendant to exit',
+          async () => {
+            const next = await Effect.runPromise(
+              observeFamily(survived, { rootExited: true, report })
+            )
+            return next.known
+          },
+          known => known.length === 0,
+          { attempts: 100, intervalMs: 20 }
+        )
+      } finally {
+        parent.stdin.end()
+        if (descendantPid !== undefined && Number.isInteger(descendantPid))
+          try {
+            process.kill(descendantPid, 'SIGKILL')
+          } catch {}
+      }
 
       const self = await Effect.runPromise(processInfo(process.pid))
       if (self === undefined) throw new Error('missing self process')
