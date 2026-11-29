@@ -11,6 +11,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -379,7 +380,7 @@ try {
   )
 
   await claim(
-    'flockAcquire, flockRelease and flockProbe enforce shared/exclusive locking, symlinks and missing files',
+    'flockAcquire, flockRelease and flockProbe enforce shared/exclusive locking, symlinks, FIFOs, mode/hardlink safety and worker-exit release',
     async () => {
       const { native } = await import('../src/native.ts')
       const lockDir = join(root, 'flock-tests')
@@ -437,16 +438,47 @@ try {
       rmSync(hardlinkPath)
       assert.equal(native().flockProbe(lockPath, true), 'held')
       native().flockRelease(held.fd)
+      const workerLock = join(lockDir, 'worker-exit.lock')
+      const holder = new Worker(
+        `
+          import { parentPort, workerData } from 'node:worker_threads'
+          const { native } = await import(workerData.nativeUrl)
+          const acquired = native().flockAcquire(workerData.lockPath, false, 0, true)
+          parentPort.postMessage(acquired.ok)
+          setInterval(() => {}, 1000)
+        `,
+        {
+          eval: true,
+          workerData: {
+            nativeUrl: new URL('../src/native.ts', import.meta.url).href,
+            lockPath: workerLock,
+          },
+        }
+      )
+      workers.push(holder)
+      const workerHeld = await new Promise<boolean>((resolve, reject) => {
+        holder.once('message', value => resolve(Boolean(value)))
+        holder.once('error', reject)
+      })
+      assert.equal(workerHeld, true)
+      assert.equal(native().flockProbe(workerLock, true), 'held')
+      await holder.terminate()
+      assert.equal(
+        native().flockProbe(workerLock, true),
+        'free',
+        'worker termination releases tracked flock descriptors'
+      )
     }
   )
 
   await claim(
-    'vnodeWatcher detects file rename, chmod and directory writes via kqueue EVFILT_VNODE and unwatch stops notifications',
+    'vnodeWatcher detects file chmod, rename and directory writes via kqueue EVFILT_VNODE and unwatch stops notifications',
     async () => {
       const { native } = await import('../src/native.ts')
       const dir = join(root, 'vnode-tests')
       mkdirSync(dir, { recursive: true })
       const file = join(dir, 'watched.sqlite')
+      const renamed = join(dir, 'watched-renamed.sqlite')
       writeFileSync(file, 'initial', { mode: 0o600 })
       const watcher = native().vnodeWatcherCreate()
       try {
@@ -460,8 +492,12 @@ try {
         writeFileSync(join(dir, 'sidecar.wal'), 'wal')
         const afterDirWrite = native().vnodeWatcherPoll(watcher)
         assert.ok(afterDirWrite !== null && afterDirWrite.includes(10))
+        assert.equal(native().vnodeWatcherPoll(watcher), null)
+        renameSync(file, renamed)
+        const afterRename = native().vnodeWatcherPoll(watcher)
+        assert.ok(afterRename !== null && afterRename.includes(10))
         native().vnodeWatcherUnwatch(watcher, 10)
-        chmodSync(file, 0o600)
+        chmodSync(renamed, 0o600)
         assert.equal(native().vnodeWatcherPoll(watcher), null)
       } finally {
         native().vnodeWatcherClose(watcher)
@@ -470,7 +506,7 @@ try {
   )
 
   await claim(
-    'verifyGitWorkspaceLinks observes main and linked worktrees and rejects mismatched links, FIFOs and missing Git structure',
+    'verifyGitWorkspaceLinks observes main and linked worktrees, detects config edits, and rejects mismatched links, FIFOs and missing Git structure',
     async () => {
       const { native } = await import('../src/native.ts')
       const repoDir = join(root, 'git-links-repo')
@@ -493,6 +529,12 @@ try {
       writeFileSync(join(adminDir, 'gitdir'), `${join(wtDir, '.git')}\n`)
       const wtLinks = native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir)
       assert.equal(wtLinks, mainLinks)
+      writeFileSync(join(repoDir, '.git', 'config'), '[core]\n\tbare = false\n')
+      const updatedLinks = native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir)
+      assert.ok(updatedLinks !== null && updatedLinks !== mainLinks)
+      rmSync(join(repoDir, '.git', 'objects'), { recursive: true })
+      assert.equal(native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir), null)
+      mkdirSync(join(repoDir, '.git', 'objects'), { recursive: true })
       writeFileSync(join(adminDir, 'gitdir'), `${join(repoDir, '.git')}\n`)
       assert.equal(native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir), null)
       writeFileSync(join(adminDir, 'gitdir'), `${join(wtDir, '.git')}\n`)

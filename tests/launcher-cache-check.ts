@@ -1,10 +1,19 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as Schema from 'effect/Schema'
-import { distSourceDigest, ensureDistBundle } from '../src/dist-bundle.ts'
+import { CLEANUP_STAMP_FILE } from '../src/cleanup-launch.ts'
+import { ensureDistBundle } from '../src/dist-bundle.ts'
 
 const decodeInherited = Schema.decodeUnknownSync(
   Schema.fromJsonString(
@@ -122,12 +131,17 @@ try {
   )
   const builtDist = await ensureDistBundle()
   assert.ok(existsSync(builtDist), 'ensureDistBundle built the launcher runtime bundle')
+  const builtStat = statSync(builtDist, { bigint: true })
   assert.equal(
     await ensureDistBundle(),
     builtDist,
     'ensureDistBundle reuses the cached bundle when sources are unchanged'
   )
-  assert.ok(builtDist.includes(distSourceDigest()))
+  assert.equal(
+    statSync(builtDist, { bigint: true }).ino,
+    builtStat.ino,
+    'second ensureDistBundle call did not rebuild or replace the cached bundle'
+  )
   const distDir = join(builtDist, '..')
   const ownerBoot = spawnSync(process.execPath, [join(distDir, 'web-browser-owner.mjs')], {
     encoding: 'utf8',
@@ -139,11 +153,34 @@ try {
     /must be forked with an IPC channel/,
     'bundled web-browser-owner.mjs executes serveBrowserOwner instead of exiting silently'
   )
-  const cleanupBoot = spawnSync(process.execPath, [join(distDir, 'cleanup-runtime.mjs')], {
+  const childBoot = spawnSync(process.execPath, [join(distDir, 'pi-child.mjs')], {
     encoding: 'utf8',
     timeout: 15_000,
   })
-  assert.notEqual(cleanupBoot.status, 0, 'bundled cleanup-runtime.mjs runs its main entrypoint')
+  assert.notEqual(childBoot.status, 0, 'bundled pi-child.mjs runs its main entrypoint')
+  assert.match(
+    childBoot.stderr,
+    /must be forked with an IPC channel/,
+    'bundled pi-child.mjs executes serveChild instead of exiting silently'
+  )
+  const cleanupHome = join(sandbox, 'cleanup-boot')
+  mkdirSync(cleanupHome, { mode: 0o700 })
+  const cleanupBoot = spawnSync(
+    process.execPath,
+    [
+      join(distDir, 'cleanup-runtime.mjs'),
+      JSON.stringify({ dataHome: cleanupHome, trigger: 'graceful-exit' }),
+    ],
+    {
+      encoding: 'utf8',
+      timeout: 15_000,
+    }
+  )
+  assert.equal(cleanupBoot.status, 0, cleanupBoot.stderr)
+  assert.ok(
+    existsSync(join(cleanupHome, CLEANUP_STAMP_FILE)),
+    'bundled cleanup-runtime.mjs executed cleanup and wrote its completion stamp'
+  )
   const base = { ...process.env, TMPDIR: join(sandbox, 'inherit'), NODE_COMPILE_CACHE: undefined }
   const inherited = inherit(base)
   assert.ok(inherited.parent !== undefined, 'the parent enabled its compile cache')

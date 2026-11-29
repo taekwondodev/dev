@@ -480,13 +480,55 @@ try {
       }
     )
     await claim(
+      'work-conserving fairness lets a quiet client acquire the next freed slot ahead of a saturated client burst',
+      async () => {
+        const scope = newScope()
+        const greedy = await openRenderer(dataHome, scope, failures)
+        const quiet = await openRenderer(dataHome, scope, failures)
+        const holding = Array.from({ length: 4 }, (_, index) =>
+          Effect.runFork(greedy.render(`${origin}/slow.html?m=FAIRHOLD${index}`, MAX_HTML))
+        )
+        await waitUntil(
+          'four active greedy renders',
+          () => activityOf(admin),
+          activity => activity.rendering === 4
+        )
+        const greedyQueued = [
+          Effect.runFork(greedy.render(`${origin}/slow.html?m=FAIRGREEDY0`, MAX_HTML)),
+          Effect.runFork(greedy.render(`${origin}/slow.html?m=FAIRGREEDY1`, MAX_HTML)),
+        ]
+        await waitUntil('two greedy renders queued', queuedRenders, count => count === 2)
+        const quietRender = Effect.runPromise(
+          quiet.render(`${origin}/page.html?m=FAIRQUIET`, MAX_HTML)
+        )
+        await waitUntil(
+          'quiet client queued alongside greedy burst',
+          queuedRenders,
+          count => count === 3
+        )
+        const [firstHolding, ...restHolding] = holding
+        assert.ok(firstHolding !== undefined)
+        await Effect.runPromise(Fiber.interrupt(firstHolding))
+        const quietPage = await quietRender
+        assert.match(text(quietPage.html), /MARKER FAIRQUIET/)
+        for (const fiber of [...greedyQueued, ...restHolding])
+          await Effect.runPromise(Fiber.interrupt(fiber))
+        await waitUntil(
+          'fairness claim renders to settle',
+          () => activityOf(admin),
+          activity => activity.rendering === 0 && activity.queued === 0
+        )
+      }
+    )
+    await claim(
       'with post-disconnect grace enabled, a reconnecting client reuses the same owner and Chrome, and expiry settles Chrome and exits',
       async () => {
         const graceHome = join(fixture, 'grace-data')
         mkdirSync(graceHome, { mode: 0o700 })
         const graceLocator = join(graceHome, 'browser', 'owner.json')
+        const graceCopyDir = join(graceHome, 'browser', 'user-data')
         const graceProfile = makeProfileOptions(graceHome)
-        selectOwnerFixture({ ...baseFixture, emptyOwnerGraceMs: 1200 })
+        selectOwnerFixture({ ...baseFixture, emptyOwnerGraceMs: 2500 })
         try {
           const first = await openRenderer(graceHome, newScope(), failures)
           const pageOne = await Effect.runPromise(
@@ -496,6 +538,10 @@ try {
           const firstOwner = JSON.parse(readFileSync(graceLocator, 'utf8')) as { pid: number }
           await closeClients()
           assert.ok(ownerPublished(graceHome), 'owner stays live during post-disconnect grace')
+          assert.ok(
+            chromeRunningOn(graceCopyDir) > 0,
+            'Chrome stays live during post-disconnect grace'
+          )
           const second = await openRenderer(graceHome, newScope(), failures)
           const pageTwo = await Effect.runPromise(
             second.render(`${origin}/page.html?m=GRACE2`, MAX_HTML)

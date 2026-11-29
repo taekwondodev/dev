@@ -3508,20 +3508,28 @@ try {
         chmodSync(walPath, 0o644)
         assert.throws(
           () => authority.existingNamespaceId(),
-          error => error instanceof WorkspaceError
+          error =>
+            error instanceof WorkspaceError && /Unsafe SQLite companion file:/.test(error.message)
         )
         if (existsSync(walPath)) chmodSync(walPath, 0o600)
         assert.equal(authority.existingNamespaceId(), ns)
         chmodSync(authority.paths.protocol, 0o644)
         assert.throws(
           () => authority.existingNamespaceId(),
-          error => error instanceof WorkspaceError
+          error =>
+            error instanceof WorkspaceError &&
+            /Dev storage file is not private to this account:/.test(error.message)
         )
         chmodSync(authority.paths.protocol, 0o600)
         assert.equal(authority.existingNamespaceId(), ns)
         authority.withHandles(() => {
           authority.close()
         })
+        assert.throws(
+          () => authority.existingNamespaceId(),
+          error =>
+            error instanceof WorkspaceError && /Dev checkout service is closed/.test(error.message)
+        )
       } finally {
         authority.close()
       }
