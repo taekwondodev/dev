@@ -14,7 +14,7 @@ npm start
 
 `npm start` and `npm run dev` work on this checkout; use `--cwd` to work elsewhere. [Linking](launcher.md#maintenance) points the `dev` command at the checkout.
 
-TypeScript sources are strict and erasable, and can run directly through Node type stripping (`DEV_NO_DIST=1`). By default the launcher auto-bundles entrypoints with `esbuild` into content-addressed `.dev/dist/<hash>/` directories, which the [maintenance commands](launcher.md#maintenance) prebuild, and uses the [startup cache](launcher.md#startup-cache). `package.json` owns the Node minimum and the pinned Effect version. On macOS, prefer the official statically linked nodejs.org binary over Homebrew's dynamically linked Node formula, which adds ~70 ms of shared-library load latency to every launch and child process. Follow the [Effect reading rule](../AGENTS.md#learning-more-about-effect) before writing Effect code.
+TypeScript sources are strict and erasable, and can run directly through Node type stripping (`DEV_NO_DIST=1`). By default the launcher auto-bundles entrypoints with `esbuild` into content-addressed `.dev/dist/<hash>/` directories, which the [maintenance commands](launcher.md#maintenance) prebuild, and uses the [startup cache](launcher.md#startup-cache). `package.json` owns the Node minimum and the pinned Effect version. On macOS, prefer the official statically linked nodejs.org binary over Homebrew's dynamically linked Node formula, whose shared-library loading slows every launch and child process. Follow the [Effect reading rule](../AGENTS.md#learning-more-about-effect) before writing Effect code.
 
 ### Native addon
 
@@ -68,7 +68,7 @@ The source-comment policy in `scripts/code-policy.ts` allows shebangs and commen
 
 The `dev/no-internal-terms` rule rejects the internal terms in the sentences and message labels of `src/`; the rule owns what it checks. [`scripts/model-text-terms.ts`](../scripts/model-text-terms.ts) owns the vocabulary: each group of internal terms with its model-visible wording, or the instruction to leave it out. The rule's pattern and its error derive from that list, so a new term gets its wording there. The rule follows a `const` only within its file, so a word that reaches a sentence through an import, a function result or a saved value follows the same vocabulary by review. [The model text check](../tests/model-text-check.ts) covers structured keys, the values of enumerations that sentences interpolate and a sample of rendered results. Add an enumeration to that check when a sentence starts to interpolate it.
 
-The separate type-aware configuration, `.oxlintrc-type-aware.json`, lists its rules explicitly, so the general preset's dormant type-aware style rules stay inactive. Explicit `void` remains an opt-out for intentional Promise detachment, not proof that rejection is handled.
+The separate type-aware configuration, `.oxlintrc-type-aware.json`, lists its rules explicitly, so the type-aware style rules in `.oxlintrc.json`, dormant without type information, stay inactive. Explicit `void` remains an opt-out for intentional Promise detachment, not proof that rejection is handled.
 
 In `.oxlintrc.json`, `prefer-const` skips a variable read before its single assignment, because a closure that reads it before the value exists cannot use `const`. `promise/always-return` skips the last callback of a chain, because nothing consumes its value.
 
