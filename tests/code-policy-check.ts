@@ -12,7 +12,7 @@ const { scripts } = JSON.parse(readFileSync(join(checkout, 'package.json'), 'utf
   scripts: Record<string, string>
 }
 const config = JSON.parse(readFileSync(join(checkout, '.oxlintrc.json'), 'utf8')) as {
-  extends: string[]
+  extends?: string[]
   jsPlugins: { name: string; specifier: string }[]
 }
 
@@ -353,7 +353,9 @@ try {
     join(fixture, '.oxlintrc.json'),
     JSON.stringify({
       ...config,
-      extends: config.extends.map(path => resolve(checkout, path)),
+      ...(config.extends === undefined
+        ? {}
+        : { extends: config.extends.map(path => resolve(checkout, path)) }),
       jsPlugins: absolutePlugins(),
     })
   )
