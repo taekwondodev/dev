@@ -8,7 +8,6 @@ import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
 import type * as Pi from '@earendil-works/pi-coding-agent'
 import type * as PiSessions from '../node_modules/@earendil-works/pi-coding-agent/dist/core/session-manager.js'
-import type * as PiPaths from '../node_modules/@earendil-works/pi-coding-agent/dist/utils/paths.js'
 import { INSTALLATION_ROOT } from './installation-root.ts'
 import { errorText } from './error-text.ts'
 
@@ -157,16 +156,6 @@ export const findRecentSession = Effect.fnUntraced(function* (
     try: () => sessions.findMostRecentSession(sessionsPath, cwd) ?? undefined,
     catch: piFailure('Cannot find recent Pi session'),
   })
-})
-
-export const loadPiPathResolver = Effect.fnUntraced(function* (packageRoot: string) {
-  const paths = yield* Effect.tryPromise({
-    try: () => importPiModule<typeof PiPaths>(join(packageRoot, 'dist/utils/paths.js')),
-    catch: piFailure('Cannot load Pi path resolution'),
-  })
-  if (typeof paths.resolvePath !== 'function')
-    return yield* new PiError({ message: 'Installed Pi does not provide its path resolution' })
-  return (input: string): string => paths.resolvePath(input)
 })
 
 export const linkPiDeclarations = Effect.gen(function* () {

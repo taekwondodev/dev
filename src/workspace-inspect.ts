@@ -150,7 +150,6 @@ export const sampledPaths = (paths: readonly string[]): string =>
 const DECIDER_TEXT: Record<ReleaseDecider, string> = {
   user: 'By dev workspace release',
   quit: 'By cleanup at quit',
-  replacement: 'By cleanup when changing conversations',
   allocation: 'By cleanup before creating a worktree',
   admission: 'By allowing a write before the first commit',
 }

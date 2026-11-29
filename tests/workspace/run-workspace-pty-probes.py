@@ -290,8 +290,7 @@ PROBES = {
         ),
         expect=('This checkout holds a paused task on feat/paused', 'Work separately',
                 'Exit 0: done.'),
-        expect_flowed=('on feat/paused. The user chose to continue it here. 1 changed file '
-                       'remains from earlier work. Earlier messages are not here.',),
+        reject_raw_after=('Continue that task here', ('The user chose to continue it here',)),
         env=(('LAUNCHER_PICKER', 'ask'),),
     ),
 

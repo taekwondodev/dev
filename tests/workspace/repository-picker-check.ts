@@ -7,7 +7,6 @@ import * as Effect from 'effect/Effect'
 import { displayPath } from '../../src/display-text.ts'
 import { findRepositories } from '../../src/repository-picker.ts'
 import {
-  joinedTaskNote,
   pausedTaskQuestion,
   resumableRowText,
   resumableWorkspaces,
@@ -311,34 +310,6 @@ try {
         pausedTaskQuestion({ ...task, changedFiles: 0 }, now).title,
         'This checkout holds a paused task on no branch (0 changed files). Continue it, or work separately?'
       )
-    }
-  )
-
-  await claim(
-    'the note of a continued task tells the model who chose it and that the changed files, when there are any, come from work whose history it does not hold',
-    () => {
-      const task = {
-        taskId: fixtureId(1),
-        reservationId: fixtureId(41),
-        reservationRevision: 3,
-        workspaceId: fixtureId(21),
-        path: '/opt/area/repo',
-        head: { kind: 'branch' as const, name: 'feat/resume' },
-      }
-      const joined = `This conversation now continues task ${fixtureId(1)} in /opt/area/repo on feat/resume. The user chose to continue it here.`
-      assert.equal(
-        joinedTaskNote({ ...task, changedFiles: 3 }),
-        `${joined} 3 changed files remain from earlier work. Earlier messages are not here.`
-      )
-      assert.equal(
-        joinedTaskNote({ ...task, changedFiles: 1 }),
-        `${joined} 1 changed file remains from earlier work. Earlier messages are not here.`
-      )
-      for (const changedFiles of [0, undefined])
-        assert.equal(
-          joinedTaskNote({ ...task, ...(changedFiles === undefined ? {} : { changedFiles }) }),
-          `${joined} Earlier messages are not here.`
-        )
     }
   )
 

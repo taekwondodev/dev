@@ -35,7 +35,6 @@ import {
   WorkspaceId,
   type AllocationReason,
   type CompletionVerdict,
-  type ClosingSweepMoment,
   type NextAction,
   type SweepMoment,
   type SweepOutcome,
@@ -1611,7 +1610,6 @@ export interface SweepInput {
 
 const SWEEP_BUDGET_MS: Record<SweepMoment, number> = {
   quit: (WORKER_REQUEST_TIMEOUT_MS * 2) / 3,
-  replacement: WORKER_REQUEST_TIMEOUT_MS / 3,
   allocation: WORKER_REQUEST_TIMEOUT_MS / 3,
 }
 export const sweepDeadline = (moment: SweepMoment, requestedAt: number): number =>
@@ -1814,7 +1812,7 @@ export const sweepRepositoryForAllocation = (
 
 export const sweepRepositoryAtClose = async (
   authority: WorkspaceAuthority,
-  input: SweepInput & { readonly moment: ClosingSweepMoment },
+  input: SweepInput & { readonly moment: 'quit' },
   readers: EvidenceReaders
 ): Promise<SweepReceipt> => {
   const sweep = startSweep(authority, input, readers)

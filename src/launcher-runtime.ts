@@ -48,7 +48,6 @@ import {
   findRecentSession,
   importPiModule,
   loadPi,
-  loadPiPathResolver,
   resolvePiPackage,
   type PiApi,
 } from './pi-runtime.ts'
@@ -1431,7 +1430,7 @@ const run = Effect.fnUntraced(function* (
   const { makeWebReader } = webModules.reader
   const { fenceRuntimeDisposal } = webModules.compaction
   const canPrefetchLaunchResources = pausedWork === undefined && resumedPath === undefined
-  const { attachment, resolveImportPath, webReader, prefetchedLaunch } = yield* Effect.all(
+  const { attachment, webReader, prefetchedLaunch } = yield* Effect.all(
     {
       attachment: workspaceLifecycle
         .attach({
@@ -1448,7 +1447,6 @@ const run = Effect.fnUntraced(function* (
               })
           )
         ),
-      resolveImportPath: loadPiPathResolver(packageInfo.root),
       webReader: Scope.provide(readerScope)(
         Effect.flatMap(
           makeSessionRenderer({
@@ -1508,7 +1506,6 @@ const run = Effect.fnUntraced(function* (
     dataHome,
     openSessionManager: (file, cwdOverride) =>
       api.SessionManager.open(file, sessionsPath, cwdOverride),
-    resolveImportPath,
     onParkingChange: programStatus.changed,
   })
   const sameLaunchCwd = resolve(effectiveCwd) === resolve(launchCwd)
@@ -1627,7 +1624,8 @@ const run = Effect.fnUntraced(function* (
     if (ended.phase === 'signalled') return yield* exitOnSignal(ended.code)
     if (ended.phase !== 'quitting') return false
     yield* lease.release
-    const { binding, delegatedCwds } = workspaceHost.attachment
+    const { binding } = workspaceHost.attachment
+    const { delegatedCwds } = workspaceHost
     yield* Effect.sync(() => {
       try {
         process.chdir(returnCwd)

@@ -64,6 +64,10 @@ const HandoffRequestSchema = Schema.Struct({
   transition: WorkspaceHandoffSchema,
   callbackId: CallbackId,
 })
+const CanContinueRequestSchema = Schema.Struct({
+  op: Schema.Literal('can-continue'),
+  attachmentId: AttachmentId,
+})
 const CloseAttachmentRequestSchema = Schema.Struct({
   op: Schema.Literal('close-attachment'),
   attachmentId: AttachmentId,
@@ -113,6 +117,7 @@ const WorkspaceRpcInputSchema = Schema.Union([
   SelectRequestSchema,
   ReportRequestSchema,
   HandoffRequestSchema,
+  CanContinueRequestSchema,
   CloseAttachmentRequestSchema,
   InspectRequestSchema,
   ValidateRequestSchema,
@@ -135,6 +140,7 @@ const RpcReplySchemas = {
   select: WorkspaceHandoffSchema,
   'report-execution': WorkspaceExecutionReportSchema,
   handoff: Schema.Null,
+  'can-continue': Schema.Null,
   'close-attachment': Schema.Null,
   inspect: Schema.Array(WorkspaceViewSchema),
   validate: Schema.Null,
@@ -159,6 +165,7 @@ export const decodeWorkspaceRpcReply: {
   select: Schema.decodeUnknownOption(RpcReplySchemas.select),
   'report-execution': Schema.decodeUnknownOption(RpcReplySchemas['report-execution']),
   handoff: Schema.decodeUnknownOption(RpcReplySchemas.handoff),
+  'can-continue': Schema.decodeUnknownOption(RpcReplySchemas['can-continue']),
   'close-attachment': Schema.decodeUnknownOption(RpcReplySchemas['close-attachment']),
   inspect: Schema.decodeUnknownOption(RpcReplySchemas.inspect),
   validate: Schema.decodeUnknownOption(RpcReplySchemas.validate),
@@ -182,6 +189,7 @@ const SuccessSchema = Schema.Struct({
     'select',
     'report-execution',
     'handoff',
+    'can-continue',
     'close-attachment',
     'inspect',
     'validate',
