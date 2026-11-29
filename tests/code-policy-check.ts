@@ -232,6 +232,11 @@ const files: Record<string, string> = {
     "execFile('gh', ['auth', 'token', '--hostname', 'github.com'])",
     '',
   ].join('\n'),
+  'src/json-eq.ts': [
+    'export const bad = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)',
+    'export const ok = (a: unknown) => JSON.stringify(a) === "{}"',
+    '',
+  ].join('\n'),
 }
 
 const expected: Record<string, string[]> = {
@@ -244,6 +249,7 @@ const expected: Record<string, string[]> = {
   'src/sqlite-changes.ts': ['no-select-changes:1', 'no-select-changes:2'],
   'src/enotdir-missing.ts': ['no-enotdir-as-missing:1'],
   'src/gh-token.ts': ['no-unpinned-gh-auth-token:2'],
+  'src/json-eq.ts': ['no-json-stringify-equality:1'],
   'tests/disabled-line.ts': ['no-source-comments:1'],
   'tests/disabled-file.ts': ['no-source-comments:1'],
   'tests/disabled-later.ts': ['no-source-comments:1'],

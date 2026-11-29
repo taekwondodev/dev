@@ -558,6 +558,9 @@ const prepareStatements = (db: DatabaseSync) => ({
   retentionStats: db.prepare(
     'SELECT COUNT(*) AS count, MIN(completed_at) AS oldest FROM attempts WHERE completed_at IS NOT NULL AND retention_blocked = 0'
   ),
+  retentionExpiredByAge: db.prepare(
+    'SELECT * FROM attempts WHERE completed_at IS NOT NULL AND retention_blocked = 0 AND completed_at < ? ORDER BY completed_at DESC, id ASC'
+  ),
   retentionCandidates: db.prepare(
     'SELECT * FROM attempts WHERE completed_at IS NOT NULL AND retention_blocked = 0 ORDER BY completed_at DESC, id ASC'
   ),
@@ -588,6 +591,22 @@ const prepareStatements = (db: DatabaseSync) => ({
 let dbConnection: DatabaseSync | undefined
 let preparedStatements: ReturnType<typeof prepareStatements> | undefined
 let cleanupMayRemain = true
+const validatedPayloads = new Map<string, string>()
+
+const payloadKey = (row: AttemptRow): string => `${row.revision}\0${row.payload}`
+
+const isRowPayloadValid = (row: AttemptRow): boolean => {
+  const key = payloadKey(row)
+  if (validatedPayloads.get(row.id) === key) return true
+  try {
+    decodePayload(row)
+    validatedPayloads.set(row.id, key)
+    return true
+  } catch {
+    validatedPayloads.delete(row.id)
+    return false
+  }
+}
 
 const connection = (): DatabaseSync => dbConnection ?? fail('worker-closed')
 const statements = (): ReturnType<typeof prepareStatements> =>
@@ -622,26 +641,41 @@ const prune = (now: number): void => {
   const oldest = oldestValue === null ? null : numberField(stats ?? {}, 'oldest')
   const cutoff = now - RETENTION_MS
   if (count <= RETENTION_COUNT && (oldest === null || oldest >= cutoff)) return
-  const candidates = attemptRows(prepared.retentionCandidates.all())
-  const valid: { readonly row: AttemptRow; readonly record: AttemptRecord }[] = []
-  for (const row of candidates) {
-    try {
-      valid.push({ row, record: decodePayload(row) })
-    } catch {
-      prepared.blockRetention.run(row.id)
-      continue
-    }
-  }
-  for (const [index, item] of valid.entries()) {
-    const { row } = item
-    const { completedAt, id } = row
-    if (completedAt === null) continue
-    if (index >= RETENTION_COUNT || completedAt < cutoff) {
+  if (count <= RETENTION_COUNT) {
+    for (const row of attemptRows(prepared.retentionExpiredByAge.all(cutoff))) {
+      if (!isRowPayloadValid(row)) {
+        prepared.blockRetention.run(row.id)
+        continue
+      }
+      const { completedAt, id } = row
+      if (completedAt === null) continue
       const deleted = prepared.deleteCompleted.run(id, completedAt)
       if (changed(deleted.changes)) {
+        validatedPayloads.delete(id)
         prepared.queueCleanup.run(id)
         cleanupMayRemain = true
       }
+    }
+    return
+  }
+  const candidates = attemptRows(prepared.retentionCandidates.all())
+  let validKept = 0
+  for (const row of candidates) {
+    if (!isRowPayloadValid(row)) {
+      prepared.blockRetention.run(row.id)
+      continue
+    }
+    const { completedAt, id } = row
+    if (completedAt === null) continue
+    if (validKept < RETENTION_COUNT && completedAt >= cutoff) {
+      validKept += 1
+      continue
+    }
+    const deleted = prepared.deleteCompleted.run(id, completedAt)
+    if (changed(deleted.changes)) {
+      validatedPayloads.delete(id)
+      prepared.queueCleanup.run(id)
+      cleanupMayRemain = true
     }
   }
 }
@@ -729,7 +763,7 @@ const create = (request: Extract<RpcRequest, { readonly op: 'create' }>): null =
       metadata.payload
     )
     if (!changed(inserted.changes)) fail('owner-conflict')
-    prune(request.now)
+    if (metadata.completedAt !== null) prune(request.now)
     return null
   })
 
@@ -774,7 +808,7 @@ const save = (request: Extract<RpcRequest, { readonly op: 'save' }>): null =>
       existingRow.revision
     )
     if (!changed(updated.changes)) fail('revision-conflict')
-    prune(request.now)
+    if (metadata.completedAt !== null) prune(request.now)
     return null
   })
 

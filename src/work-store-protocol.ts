@@ -77,7 +77,7 @@ export const RpcRequestSchema = Schema.Union([
   ReadRequestSchema,
   AckRequestSchema,
   CloseRequestSchema,
-])
+]).pipe(Schema.toTaggedUnion('op'))
 
 export type RpcRequest = typeof RpcRequestSchema.Type
 export type RpcOperation = RpcRequest['op']

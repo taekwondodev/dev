@@ -187,7 +187,7 @@ const lockDatabase = (
   let database: DatabaseSync | undefined
   try {
     database = new DatabaseSync(path, { timeout: 0, allowExtension: false })
-    database.exec(`PRAGMA busy_timeout = ${waitMs}`)
+    database.exec(`PRAGMA busy_timeout = ${waitMs}; PRAGMA cache_size = 2;`)
     Schema.decodeUnknownSync(JournalMode)(database.prepare('PRAGMA journal_mode').get())
     if (
       database.prepare("SELECT sql FROM sqlite_schema WHERE name = 'guard'").get()?.sql !==

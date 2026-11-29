@@ -280,6 +280,18 @@ const tryCallsRealpath = (node: unknown): boolean => {
   return false
 }
 
+const isJsonStringifyCall = (node: unknown): boolean =>
+  isAstNode(node) &&
+  node.type === 'CallExpression' &&
+  isAstNode(node.callee) &&
+  node.callee.type === 'MemberExpression' &&
+  isAstNode(node.callee.object) &&
+  node.callee.object.type === 'Identifier' &&
+  node.callee.object.name === 'JSON' &&
+  isAstNode(node.callee.property) &&
+  node.callee.property.type === 'Identifier' &&
+  node.callee.property.name === 'stringify'
+
 const plugin = {
   meta: { name: 'dev' },
   rules: {
@@ -603,6 +615,31 @@ const plugin = {
               !elements.includes('-h')
             )
               context.report({ node: second, messageId: 'pinHostname' })
+          },
+        }
+      },
+    } satisfies Rule,
+    'no-json-stringify-equality': {
+      meta: {
+        type: 'problem',
+        schema: [],
+        messages: {
+          avoidStringifyEquality:
+            'Compare fields directly instead of allocating with JSON.stringify(a) === JSON.stringify(b).',
+        },
+      },
+      createOnce(context) {
+        return {
+          BinaryExpression(node) {
+            if (
+              node.operator !== '===' &&
+              node.operator !== '!==' &&
+              node.operator !== '==' &&
+              node.operator !== '!='
+            )
+              return
+            if (isJsonStringifyCall(node.left) && isJsonStringifyCall(node.right))
+              context.report({ node, messageId: 'avoidStringifyEquality' })
           },
         }
       },

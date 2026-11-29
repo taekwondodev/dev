@@ -144,8 +144,25 @@ export const liveLevel = (state: ActivityState): ChildLive => {
   return activity === undefined ? { turns: state.turns } : { turns: state.turns, activity }
 }
 
+const sameActivity = (
+  left: ChildActivity | undefined,
+  right: ChildActivity | undefined
+): boolean => {
+  if (left === right) return true
+  if (left === undefined || right === undefined || left.kind !== right.kind) return false
+  switch (left.kind) {
+    case 'tool':
+      return right.kind === 'tool' && left.name === right.name && left.target === right.target
+    case 'retrying':
+      return right.kind === 'retrying' && left.message === right.message
+    case 'thinking':
+    case 'writing':
+      return true
+  }
+}
+
 const sameLevel = (left: ChildLive | undefined, right: ChildLive): boolean =>
-  left !== undefined && JSON.stringify(left) === JSON.stringify(right)
+  left !== undefined && left.turns === right.turns && sameActivity(left.activity, right.activity)
 
 export interface ActivityClock {
   readonly now: () => number

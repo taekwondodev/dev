@@ -154,7 +154,7 @@ export const ChildActivitySchema = Schema.Union([
   Schema.Struct({ kind: Schema.Literal('thinking') }),
   Schema.Struct({ kind: Schema.Literal('writing') }),
   Schema.Struct({ kind: Schema.Literal('retrying'), message: ActivityText }),
-])
+]).pipe(Schema.toTaggedUnion('kind'))
 export type ChildActivity = typeof ChildActivitySchema.Type
 
 export const ChildLiveSchema = Schema.Struct({

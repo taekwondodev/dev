@@ -502,6 +502,14 @@ export class WorkStore extends Context.Service<
       offset?: number,
       limit?: number
     ) => Effect.Effect<LogRead, WorkPersistenceError>
+    readonly readLogs: (
+      id: AttemptId,
+      requests: readonly {
+        readonly stream: LogStream
+        readonly offset?: number
+        readonly limit?: number
+      }[]
+    ) => Effect.Effect<readonly LogRead[], WorkPersistenceError>
   }
 >()('dev/work/WorkStore') {
   static readonly layer = (
@@ -698,25 +706,14 @@ export class WorkStore extends Context.Service<
           }
         })
 
-        const readLog = Effect.fnUntraced(
+        const readLogFile = Effect.fnUntraced(
           function* (
             id: AttemptId,
-            stream: LogStream = 'stdout',
+            stream: LogStream,
             offset?: number,
             limit: number = DEFAULT_LOG_READ_BYTES
           ) {
-            if (
-              (offset !== undefined && (!Number.isSafeInteger(offset) || offset < 0)) ||
-              !Number.isSafeInteger(limit) ||
-              limit < 1 ||
-              limit > MAX_LOG_READ_BYTES
-            )
-              return yield* persistenceError(new WorkerRpcError({ code: 'invalid-record' }))
-            yield* read(id)
             const path = logPath(id, stream)
-            const directory = yield* lstatPath(join(root, id))
-            if (directory === undefined || directory.isSymbolicLink() || !directory.isDirectory())
-              return yield* persistenceError(new WorkerRpcError({ code: 'unsafe-path' }))
             const info = yield* lstatPath(path)
             if (info === undefined)
               return { available: false, path, reason: 'Log unavailable or expired' }
@@ -763,6 +760,50 @@ export class WorkStore extends Context.Service<
           )
         )
 
+        const readLogs = Effect.fnUntraced(function* (
+          id: AttemptId,
+          requests: readonly {
+            readonly stream: LogStream
+            readonly offset?: number
+            readonly limit?: number
+          }[]
+        ) {
+          for (const request of requests) {
+            const limit = request.limit ?? DEFAULT_LOG_READ_BYTES
+            if (
+              (request.offset !== undefined &&
+                (!Number.isSafeInteger(request.offset) || request.offset < 0)) ||
+              !Number.isSafeInteger(limit) ||
+              limit < 1 ||
+              limit > MAX_LOG_READ_BYTES
+            )
+              return yield* persistenceError(new WorkerRpcError({ code: 'invalid-record' }))
+          }
+          yield* read(id)
+          const directory = yield* lstatPath(join(root, id))
+          if (directory === undefined || directory.isSymbolicLink() || !directory.isDirectory())
+            return yield* persistenceError(new WorkerRpcError({ code: 'unsafe-path' }))
+          return yield* Effect.forEach(
+            requests,
+            request => readLogFile(id, request.stream, request.offset, request.limit),
+            { concurrency: 'unbounded' }
+          )
+        })
+
+        const readLog = (
+          id: AttemptId,
+          stream: LogStream = 'stdout',
+          offset?: number,
+          limit: number = DEFAULT_LOG_READ_BYTES
+        ): Effect.Effect<LogRead, WorkPersistenceError> =>
+          readLogs(id, [{ stream, ...(offset === undefined ? {} : { offset }), limit }]).pipe(
+            Effect.flatMap(([first]) =>
+              first === undefined
+                ? persistenceError(new WorkerRpcError({ code: 'persistence-failed' }))
+                : Effect.succeed(first)
+            )
+          )
+
         return WorkStore.of({
           create,
           save,
@@ -777,6 +818,7 @@ export class WorkStore extends Context.Service<
           logPath,
           saveResult,
           readLog,
+          readLogs,
         })
       }).pipe(Effect.uninterruptible)
     )

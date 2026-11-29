@@ -138,27 +138,28 @@ export const childWorkspaceExtension =
               outcome: 'blocked',
               message: 'This agent has read-only access',
             })
-          yield* checkChildWorkspace(grant, read ? 'read' : 'write', channel)
           if (nativeWrite) {
             const destination = yield* Effect.try({
               try: () =>
                 classifyWriteDestination(scope, grant.cwd, decodeWriteOperand(event.input)),
               catch: cause => new WorkspaceError({ outcome: 'invalid', message: errorText(cause) }),
             })
-            if (destination.kind === 'foreign')
-              yield* checkChildWorkspace(
-                grant,
-                { kind: 'foreign-write', checkout: destination.checkout },
-                channel
-              )
-            const validate = yield* Effect.cached(checkChildWorkspace(grant, 'write', channel))
+            yield* destination.kind === 'foreign'
+              ? checkChildWorkspace(
+                  grant,
+                  { kind: 'foreign-write', checkout: destination.checkout },
+                  channel
+                )
+              : checkChildWorkspace(grant, 'write', channel)
             yield* nativeWrites.admit({
               toolCallId: event.toolCallId,
               scope,
               destination,
-              lifecycle: { kind: 'local', validate },
+              lifecycle: { kind: 'local', validate: Effect.void },
             })
+            return undefined
           }
+          yield* checkChildWorkspace(grant, read ? 'read' : 'write', channel)
           return undefined
         }).pipe(Effect.catch(error => Effect.succeed({ block: true, reason: error.message })))
       )
