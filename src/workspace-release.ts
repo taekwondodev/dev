@@ -41,7 +41,6 @@ import {
   type CompletionVerdict,
   type OrbPresenceRequest,
   type OrbPresenceSettlement,
-  type ClosingSweepMoment,
   type NextAction,
   type SweepMoment,
   type SweepOutcome,
@@ -159,13 +158,16 @@ type Worktree = Pick<WorkspaceRecord, 'path' | 'commonPath' | 'repositoryId'> & 
   readonly gitAdminPath: string | undefined
 }
 
-const adminServesAnotherWorktree = (workspace: Worktree): boolean => {
-  if (workspace.gitAdminPath === undefined) return false
+type AdminLink = 'free' | 'other-worktree' | { readonly unreadable: string }
+
+const inspectAdminLink = (workspace: Worktree): AdminLink => {
+  if (workspace.gitAdminPath === undefined) return 'free'
   try {
     const gitdir = readFileSync(join(workspace.gitAdminPath, 'gitdir'), 'utf8').trim()
-    return gitdir.length > 0 && dirname(gitdir) !== workspace.path
-  } catch {
-    return false
+    return gitdir.length > 0 && dirname(gitdir) !== workspace.path ? 'other-worktree' : 'free'
+  } catch (cause) {
+    if (hasErrorCode(cause, 'ENOENT')) return 'free'
+    return { unreadable: errorText(cause) }
   }
 }
 const listed = (workspace: Worktree): boolean | undefined => {
@@ -186,22 +188,23 @@ const observeRemoval = (workspace: Worktree): RemovalObservation => {
     workspace.gitAdminPath === undefined
       ? 'absent'
       : observeAbsence(workspace.gitAdminPath, workspace.commonPath)
+  const adminLink = admin === 'present' ? inspectAdminLink(workspace) : 'free'
   const registered = listed(workspace)
   let registrationText = 'worktree not registered'
   if (registered === undefined) registrationText = 'worktree registration unreadable'
   else if (registered) registrationText = 'worktree still registered'
+  let adminText = 'no admin directory linked'
+  if (workspace.gitAdminPath !== undefined) {
+    adminText = absenceText(`admin directory ${workspace.gitAdminPath}`, admin)
+    if (typeof adminLink === 'object')
+      adminText = `${adminText} (gitdir unreadable: ${adminLink.unreadable})`
+  }
   return {
     complete:
       directory === 'absent' &&
       registered === false &&
-      (admin === 'absent' || adminServesAnotherWorktree(workspace)),
-    text: [
-      absenceText('directory', directory),
-      workspace.gitAdminPath === undefined
-        ? 'no admin directory linked'
-        : absenceText(`admin directory ${workspace.gitAdminPath}`, admin),
-      registrationText,
-    ].join('; '),
+      (admin === 'absent' || adminLink === 'other-worktree'),
+    text: [absenceText('directory', directory), adminText, registrationText].join('; '),
   }
 }
 
@@ -210,19 +213,30 @@ type Identity =
   | { readonly kind: 'absent' }
   | { readonly kind: 'unverifiable'; readonly reason: string }
 
-const assessIdentity = (authority: WorkspaceAuthority, workspace: WorkspaceRecord): Identity => {
+const assessIdentity = (
+  authority: WorkspaceAuthority,
+  workspace: WorkspaceRecord,
+  cache?: Map<WorkspaceId, Identity>
+): Identity => {
+  const cached = cache?.get(workspace.id)
+  if (cached !== undefined) return cached
+  let result: Identity
   try {
-    return { kind: 'verified', git: validateWorkspace(authority, workspace) }
+    result = { kind: 'verified', git: validateWorkspace(authority, workspace) }
   } catch (cause) {
-    if (workspace.origin !== 'managed') return { kind: 'unverifiable', reason: errorText(cause) }
-    const observed = observeAbsence(workspace.path)
-    if (observed === 'absent') return { kind: 'absent' }
-    if (observed === 'present') return { kind: 'unverifiable', reason: errorText(cause) }
-    return {
-      kind: 'unverifiable',
-      reason: `Checkout directory is inaccessible (${observed.inaccessible}): ${workspace.path}`,
-    }
+    if (workspace.origin === 'managed') {
+      const observed = observeAbsence(workspace.path)
+      if (observed === 'absent') result = { kind: 'absent' }
+      else if (observed === 'present') result = { kind: 'unverifiable', reason: errorText(cause) }
+      else
+        result = {
+          kind: 'unverifiable',
+          reason: `Checkout directory is inaccessible (${observed.inaccessible}): ${workspace.path}`,
+        }
+    } else result = { kind: 'unverifiable', reason: errorText(cause) }
   }
+  cache?.set(workspace.id, result)
+  return result
 }
 
 interface UseAssessment {
@@ -242,7 +256,8 @@ const assessUses = (
   db: DatabaseSync,
   workspaceId: WorkspaceId,
   own: OwnConversation | undefined,
-  taskId: string | undefined
+  taskId: string | undefined,
+  presenceCache?: Map<string, boolean>
 ): UseAssessment => {
   const uses = getUseRows(db, workspaceId)
   const unknown = uses.filter(use => use.stage === 'unknown')
@@ -257,10 +272,16 @@ const assessUses = (
   const live = uses.filter(use => isActiveUse(use) && !owned.has(use))
   const bindings = getBindingRows(db, workspaceId).filter(binding => binding.superseded !== true)
   const ownBound = bindings.some(binding => binding.key === own?.conversationKey)
+  const isPresent = (identity: string): boolean => {
+    const cached = presenceCache?.get(identity)
+    if (cached !== undefined) return cached
+    const present = conversationPresent(authority.paths, identity)
+    presenceCache?.set(identity, present)
+    return present
+  }
   const conversations = bindings.filter(
     binding =>
-      binding.key !== own?.conversationKey &&
-      conversationPresent(authority.paths, conversationIdentity(binding.conversation))
+      binding.key !== own?.conversationKey && isPresent(conversationIdentity(binding.conversation))
   )
   const abandoned = abandonedUseIds(authority, db, uses)
   const reasons: string[] = []
@@ -362,6 +383,8 @@ interface AssessmentContext {
   readonly own?: OwnConversation
   readonly excluded?: ReadonlySet<WorkspaceId>
   readonly sweptSiblings?: Map<WorkspaceId, SiblingsOf>
+  readonly validatedWorkspaces?: Map<WorkspaceId, Identity>
+  readonly conversationPresence?: Map<string, boolean>
 }
 const AT_QUIT: AssessmentContext = { moment: 'quit' }
 
@@ -415,7 +438,7 @@ const stageWorkspace = (
   context: AssessmentContext,
   siblings: Siblings
 ): Assessed | Staged => {
-  const identity = assessIdentity(authority, workspace)
+  const identity = assessIdentity(authority, workspace, context.validatedWorkspaces)
   const head =
     identity.kind === 'verified' && identity.git.head.length > 0 ? identity.git.head : undefined
   const open = openOperations(db, workspace.id)
@@ -436,7 +459,14 @@ const stageWorkspace = (
     ),
   ]
   const allocation = allocationOf(db, workspace)
-  const uses = assessUses(authority, db, workspace.id, context.own, reservation?.taskId)
+  const uses = assessUses(
+    authority,
+    db,
+    workspace.id,
+    context.own,
+    reservation?.taskId,
+    context.conversationPresence
+  )
   const unknownIds = new Set(uses.unknown.map(use => use.id))
   const abandoned = uses.abandoned.filter(id => !unknownIds.has(id))
   const factsBase: CompletionFacts = {
@@ -693,12 +723,23 @@ const siblingAt = (db: DatabaseSync, workspace: WorkspaceRecord, head: string): 
 const liveSibling = (
   authority: WorkspaceAuthority,
   db: DatabaseSync,
-  workspace: WorkspaceRecord
+  workspace: WorkspaceRecord,
+  cache?: Map<WorkspaceId, Identity>
 ): Sibling => {
   if (workspace.origin !== 'managed') return NO_SIBLING
+  const cached = cache?.get(workspace.id)
+  if (cached !== undefined) {
+    if (cached.kind === 'verified')
+      return cached.git.head.length > 0 ? siblingAt(db, workspace, cached.git.head) : NO_SIBLING
+    return {
+      kind: 'unknown',
+      reason: `Could not read HEAD of checkout ${workspace.id}; dev skipped its PRs: ${cached.kind === 'unverifiable' ? cached.reason : `The managed worktree directory is absent: ${workspace.path}`}`,
+    }
+  }
   let validated: ReturnType<typeof validateWorkspace>
   try {
     validated = validateWorkspace(authority, workspace)
+    cache?.set(workspace.id, { kind: 'verified', git: validated })
   } catch (cause) {
     return {
       kind: 'unknown',
@@ -727,18 +768,21 @@ const taskSiblings = (
 ): SiblingsOf => {
   const swept = context.sweptSiblings?.get(taskId)
   if (swept !== undefined) return swept
-  const siblingsOf = readTaskSiblings(authority, taskId, entries())
+  const siblingsOf = readTaskSiblings(authority, taskId, entries(), context.validatedWorkspaces)
   context.sweptSiblings?.set(taskId, siblingsOf)
   return siblingsOf
 }
 const readTaskSiblings = (
   authority: WorkspaceAuthority,
   taskId: WorkspaceId,
-  entries: ReturnType<typeof taskWorkspaces>
+  entries: ReturnType<typeof taskWorkspaces>,
+  validatedWorkspaces?: Map<WorkspaceId, Identity>
 ): SiblingsOf => {
   const live = entries.map(({ repo, workspace }) => ({
     id: workspace.id,
-    sibling: inDb(authority, repo, db => liveSibling(authority, db, workspace)),
+    sibling: inDb(authority, repo, db =>
+      liveSibling(authority, db, workspace, validatedWorkspaces)
+    ),
   }))
   const removed = removedSiblings(authority, taskId)
   return workspaceId => {
@@ -999,11 +1043,26 @@ const attemptUnderGates = (
   context: AssessmentContext,
   siblings: Siblings
 ): SweepAttempt => {
+  const uncachedContext: AssessmentContext = {
+    moment: context.moment,
+    ...(context.own === undefined ? {} : { own: context.own }),
+    ...(context.excluded === undefined ? {} : { excluded: context.excluded }),
+    ...(context.sweptSiblings === undefined ? {} : { sweptSiblings: context.sweptSiblings }),
+  }
   const fresh = inDb(authority, repo, db => {
     const workspace = getWorkspace(db, workspaceId)
     const reservation = getReservation(db, workspaceId)
     if (workspace === undefined || reservation === undefined) return undefined
-    return assessWorkspace(authority, db, repo, reservation, workspace, readers, context, siblings)
+    return assessWorkspace(
+      authority,
+      db,
+      repo,
+      reservation,
+      workspace,
+      readers,
+      uncachedContext,
+      siblings
+    )
   })
   if (fresh === undefined)
     return {
@@ -1126,17 +1185,21 @@ const disposeWorktree = (authority: WorkspaceAuthority, workspace: Worktree): st
     if (listed(workspace) !== false) return detail
   }
   try {
-    const servesMoved = adminServesAnotherWorktree(workspace)
+    const adminLink = inspectAdminLink(workspace)
     const unsafe = [
       deleteBelow(resolve(authority.paths.worktrees, workspace.repositoryId), workspace.path),
-      servesMoved || workspace.gitAdminPath === undefined
+      adminLink !== 'free' || workspace.gitAdminPath === undefined
         ? undefined
         : deleteBelow(join(workspace.commonPath, 'worktrees'), workspace.gitAdminPath),
     ].filter(path => path !== undefined)
-    const moved = servesMoved ? `; ${workspace.gitAdminPath} serves a moved worktree and stays` : ''
+    let adminNote = ''
+    if (adminLink === 'other-worktree')
+      adminNote = `; ${workspace.gitAdminPath} serves a moved worktree and stays`
+    else if (adminLink !== 'free')
+      adminNote = `; ${workspace.gitAdminPath} could not be checked (${adminLink.unreadable}) and stays`
     return unsafe.length === 0
-      ? `${detail}; dev deleted what remained of it${moved}`
-      : `${detail}; dev kept ${unsafe.join(' and ')}: outside dev's managed root or the repository's worktrees directory, or reached through a symbolic link${moved}`
+      ? `${detail}; dev deleted what remained of it${adminNote}`
+      : `${detail}; dev kept ${unsafe.join(' and ')}: outside dev's managed root or the repository's worktrees directory, or reached through a symbolic link${adminNote}`
   } catch (cause) {
     return `${detail}; dev could not delete what remained: ${errorText(cause)}`
   }
@@ -1336,13 +1399,14 @@ const linkedAdminPath = (commonPath: string, target: string): string | undefined
   const linksBack = (admin: string): boolean => {
     try {
       return readFileSync(join(admin, 'gitdir'), 'utf8').trim() === join(target, '.git')
-    } catch {
-      return false
+    } catch (cause) {
+      if (hasErrorCode(cause, 'ENOENT')) return false
+      throw cause
     }
   }
   let pointer: string | undefined
   try {
-    pointer = /^gitdir: (.+)$/m.exec(readFileSync(join(target, '.git'), 'utf8'))?.[1]
+    pointer = /^gitdir: ([^\r\n]+)(?:\r?\n)?$/.exec(readFileSync(join(target, '.git'), 'utf8'))?.[1]
   } catch {}
   if (pointer !== undefined && dirname(pointer) === admins && linksBack(pointer)) return pointer
   const named = join(admins, basename(target))
@@ -1681,7 +1745,6 @@ export interface SweepInput {
 
 const SWEEP_BUDGET_MS: Record<SweepMoment, number> = {
   quit: (WORKER_REQUEST_TIMEOUT_MS * 2) / 3,
-  replacement: WORKER_REQUEST_TIMEOUT_MS / 3,
   allocation: WORKER_REQUEST_TIMEOUT_MS / 3,
 }
 export const sweepDeadline = (moment: SweepMoment, requestedAt: number): number =>
@@ -1709,16 +1772,18 @@ const startSweep = (
     moment: input.moment,
     ...(input.excluded === undefined ? {} : { excluded: input.excluded }),
     sweptSiblings: new Map(),
+    validatedWorkspaces: new Map(),
+    conversationPresence: new Map(),
   }
   const seconds = SWEEP_BUDGET_MS[input.moment] / 1000
-  const taskIds =
-    authority.inspectExisting() === undefined
-      ? []
-      : inDb(authority, input.repositoryId, db =>
-          rows(db, 'SELECT DISTINCT task_id FROM reservations ORDER BY task_id').map(row =>
-            WorkspaceId.make(textField(row, 'task_id'))
-          )
+  const hasExistingAuthority = authority.inspectExisting() !== undefined
+  const taskIds = hasExistingAuthority
+    ? inDb(authority, input.repositoryId, db =>
+        rows(db, 'SELECT DISTINCT task_id FROM reservations ORDER BY task_id').map(row =>
+          WorkspaceId.make(textField(row, 'task_id'))
         )
+      )
+    : []
   const deferFrom = (index: number, started: boolean): void => {
     receipt.push(
       ...taskIds.slice(index).map((taskId, offset) => ({
@@ -1824,7 +1889,7 @@ const startSweep = (
       return false
     },
     unfinished: () => {
-      if (authority.inspectExisting() === undefined) return
+      if (!hasExistingAuthority) return
       const reason =
         'Worktree creation did not finish. Releasing the task removes what Git created.'
       receipt.push(
@@ -1882,7 +1947,7 @@ export const sweepRepositoryForAllocation = (
 
 export const sweepRepositoryAtClose = async (
   authority: WorkspaceAuthority,
-  input: SweepInput & { readonly moment: ClosingSweepMoment },
+  input: SweepInput & { readonly moment: 'quit' },
   readers: EvidenceReaders
 ): Promise<SweepReceipt> => {
   const sweep = startSweep(authority, input, readers)

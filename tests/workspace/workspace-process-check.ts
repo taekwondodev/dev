@@ -53,6 +53,7 @@ const withReport = (
   select: selection => base.select(selection),
   handoff: (transition, replace) => base.handoff(transition, replace),
   withdrawOrbPresence: grant => base.withdrawOrbPresence(grant),
+  canContinue: base.canContinue,
   sweeps: base.sweeps,
   close: base.close,
   reportExecution,
@@ -137,7 +138,7 @@ try {
           /Dev private storage/
         )
         await assert.rejects(
-          validatePath(join(outside, '.dev', 'coordination', 'installation.sqlite')),
+          validatePath(join(outside, '.dev', 'coordination', 'installation.lock')),
           /Dev private storage/
         )
         const foreign = join(root, 'foreign')
@@ -547,7 +548,7 @@ try {
           'the running command to be observed',
           checkout,
           (current): current is WorkspaceView =>
-            current?.uses.some(use => use.stage === 'observed') === true,
+            current?.uses.some(use => use.stage === 'started' || use.stage === 'observed') === true,
           { attempts: 40, intervalMs: 100 }
         )
         assert.equal(view.outcome, 'active', view.reason)

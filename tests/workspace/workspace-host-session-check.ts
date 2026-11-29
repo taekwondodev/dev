@@ -11,10 +11,9 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { homedir, tmpdir } from 'node:os'
-import { basename, join, relative, resolve } from 'node:path'
+import { tmpdir } from 'node:os'
+import { basename, join, resolve } from 'node:path'
 import { mock } from 'node:test'
-import { pathToFileURL } from 'node:url'
 import type * as Pi from '@earendil-works/pi-coding-agent'
 import * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
@@ -48,6 +47,8 @@ import { readSessions } from '../../scripts/usage-sessions.ts'
 import * as NodeServices from '@effect/platform-node/NodeServices'
 import { switchNotRequested } from '../../src/workspace-model-text.ts'
 import { interactiveStartup } from '../../src/launcher-runtime.ts'
+import { authorityPaths } from '../../src/workspace-authority-root.ts'
+import { acquirePathGates, releaseGates } from '../../src/workspace-gates.ts'
 import { openLifecycle } from './workspace-test-lifecycle.ts'
 
 const { pi, packageInfo, importFromPi } = await loadInstalledPi()
@@ -1092,7 +1093,7 @@ try {
     }
   )
   await claim(
-    'with a UI, the first write in a checkout a paused task holds asks once before isolating: continuing runs that call in the same session and checkout for that task, and one message after the results of its batch tells the user and the next model request of the join and of the changed file left by earlier work',
+    'with a UI, the first write in a checkout a paused task holds asks once before isolating: continuing runs that call in the same session and checkout for that task without sending any model message',
     async () => {
       const paused = await pausedCheckout('ask-continue')
       const script = scripted([
@@ -1143,31 +1144,13 @@ try {
         )
         assert.equal(dialog.asked[0]?.options[0], CONTINUE_HERE)
         assert.equal(dialog.asked[0]?.options.length, 2)
-        const note = `This conversation now continues task ${paused.taskId} in ${paused.checkout} on feat/ask-continue. The user chose to continue it here. 1 changed file remains from earlier work. Earlier messages are not here.`
-        assert.deepEqual(shown(opened.runtime), [note])
-        assert.deepEqual(
-          shownDetails(opened.runtime),
-          [
-            {
-              kind: 'join',
-              taskId: paused.taskId,
-              workspaceId: opened.host.attachment.binding.workspaceId,
-              path: paused.checkout,
-              head: { kind: 'branch', name: 'feat/ask-continue' },
-              changedFiles: 1,
-            },
-          ],
-          'a renderer draws the join from details'
+        assert.deepEqual(shown(opened.runtime), [], 'continuing sends no dev/workspace message')
+        assert.deepEqual(shownDetails(opened.runtime), [])
+        assert.deepEqual(dialog.notices, [])
+        assert.ok(
+          !requests.some(request => request.includes('The user chose to continue it here')),
+          'no join announcement reached the model'
         )
-        assert.deepEqual(dialog.notices, [], 'the message is the only announcement')
-        assert.ok(!requests[0]?.includes(note), 'the request that asked did not know of the join')
-        const second = requests[1] ?? ''
-        const noteAt = second.indexOf(note)
-        assert.equal(second.split(note).length - 1, 1, 'the next request holds the join once')
-        for (const call of ['ask-write', 'ask-bash']) {
-          const resultAt = second.lastIndexOf(`"toolCallId":"${call}"`)
-          assert.ok(resultAt !== -1 && resultAt < noteAt, `the join follows the result of ${call}`)
-        }
         assert.ok(!result('ask-write').text.includes(paused.taskId), result('ask-write').text)
         assert.equal(opened.runtime.cwd, paused.checkout)
         assert.equal(opened.runtime.session.sessionManager.getSessionId(), sessionId)
@@ -1186,7 +1169,7 @@ try {
     }
   )
   await claim(
-    'a second writer admitted while the question is open waits for the answer: a ! command asks nothing more, runs for the continued task, and the join is announced once',
+    'a second writer admitted while the question is open waits for the answer: a ! command asks nothing more, runs for the continued task, and no join message is sent',
     async () => {
       const paused = await pausedCheckout('ask-overlap')
       const { offline: model } = await offlineScript('ask-overlap', [
@@ -1246,9 +1229,7 @@ try {
         assert.equal(asked.length, 1, 'one answer admitted both writers')
         assert.equal(opened.host.attachment.binding.taskId, paused.taskId)
         assert.equal(readFileSync(join(paused.checkout, 'asked.txt'), 'utf8'), 'continued\n')
-        assert.deepEqual(shown(opened.runtime), [
-          `This conversation now continues task ${paused.taskId} in ${paused.checkout} on feat/ask-overlap. The user chose to continue it here. 1 changed file remains from earlier work. Earlier messages are not here.`,
-        ])
+        assert.deepEqual(shown(opened.runtime), [])
       } finally {
         await opened.close()
       }
@@ -1822,92 +1803,23 @@ try {
     }
   )
   await claim(
-    'importing a stored conversation that another dev session keeps live, named by path, ~/ path or file URL, is cancelled before Pi tears the current session down',
-    async () => {
-      const held = storedConversation(offline, lead)
-      const holder = await openLifecycle({ root: join(fixture, 'authority') })
-      const holding = await holder.attach({ conversation: conversationAt(held.manager), cwd: lead })
-      try {
-        const current = runtime.session.sessionManager.getSessionId()
-        for (const named of [
-          held.file,
-          `~/${relative(homedir(), held.file)}`,
-          pathToFileURL(held.file).href,
-        ])
-          assert.deepEqual(await runtime.importFromJsonl(named), { cancelled: true }, named)
-        assert.equal(runtime.session.sessionManager.getSessionId(), current)
-        assert.equal(host.isParked(), false, 'a refused import leaves the host usable')
-      } finally {
-        await holding.close()
-        await holder.close()
-      }
-    }
-  )
-  await claim(
-    'importing a copied conversation whose working directory, read as Pi reads it, is not inside a Git checkout is cancelled before Pi tears the current session down',
-    async () => {
-      const outside = join(fixture, 'outside-git')
-      const exported = join(fixture, 'exported')
-      mkdirSync(outside)
-      mkdirSync(exported)
-      const copied = storedConversation(offline, outside, exported)
-      const blankFirst = join(exported, 'blank-first-line.jsonl')
-      writeFileSync(blankFirst, `\n${readFileSync(copied.file, 'utf8')}`)
-      const noCwd = join(exported, 'no-cwd.jsonl')
-      rewriteHeader(copied.file, ({ cwd: _cwd, ...header }) => header, noCwd)
-      const current = runtime.session.sessionManager.getSessionId()
-      const launchDirectory = process.cwd()
-      for (const [file, directory] of [
-        [copied.file, launchDirectory],
-        [blankFirst, launchDirectory],
-        [noCwd, outside],
-      ] as const) {
-        const bytes = readFileSync(file)
-        process.chdir(directory)
-        try {
-          assert.deepEqual(await runtime.importFromJsonl(file), { cancelled: true }, file)
-        } finally {
-          process.chdir(launchDirectory)
-        }
-        assert.deepEqual(readFileSync(file), bytes, `${file} is unchanged`)
-      }
-      assert.equal(runtime.session.sessionManager.getSessionId(), current)
-      assert.equal(host.isParked(), false)
-    }
-  )
-  await claim(
-    'importing a path in the session directory that does not exist, or a dangling link there, is left to Pi, which reports it and keeps the current session; resuming the dangling link is cancelled',
+    'resuming a dangling link in the session directory is cancelled and keeps the current session',
     async () => {
       const current = runtime.session.sessionManager.getSessionId()
-      const missing = join(sessionDir, 'typo-does-not-exist.jsonl')
       const dangling = join(sessionDir, 'dangling.jsonl')
       symlinkSync(join(fixture, 'nowhere.jsonl'), dangling)
-      for (const named of [missing, dangling])
-        await assert.rejects(
-          runtime.importFromJsonl(named),
-          { name: 'SessionImportFileNotFoundError' },
-          named
-        )
       assert.deepEqual(await runtime.switchSession(dangling), { cancelled: true })
       assert.equal(runtime.session.sessionManager.getSessionId(), current)
-      assert.ok(!existsSync(missing), 'no conversation was created at the missing path')
       assert.equal(host.isParked(), false)
     }
   )
   await claim(
-    'a conversation whose header names a parent that does not exist here, such as a fork copied from another machine, can be resumed and imported as a copy',
+    'a conversation whose header names a parent that does not exist here, such as a fork copied from another machine, can be resumed',
     async () => {
       const stored = storedConversation(offline, lead)
       orphanFork(stored.file)
       assert.deepEqual(await runtime.switchSession(stored.file), { cancelled: false })
       assert.equal(host.attachment.binding.conversation.sessionId, stored.manager.getSessionId())
-      const exported = join(fixture, 'exported-fork')
-      mkdirSync(exported)
-      const copied = storedConversation(offline, lead, exported)
-      orphanFork(copied.file)
-      assert.deepEqual(await runtime.importFromJsonl(copied.file), { cancelled: false })
-      assert.equal(host.attachment.binding.conversation.sessionId, copied.manager.getSessionId())
-      assert.equal(runtime.session.sessionManager.getSessionId(), copied.manager.getSessionId())
       await unparked(host, 'the host to leave the parked state')
     }
   )
@@ -1986,7 +1898,6 @@ try {
     ['new', 'before', 0],
     ['resume', 'before', 0],
     ['resume', 'after', 0],
-    ['import', 'after', 0],
     ['new', 'before', 1500],
   ] as const)
     await claim(
@@ -2007,7 +1918,6 @@ try {
         const replacements = {
           new: () => runtimeRef?.newSession(),
           resume: () => runtimeRef?.switchSession(other.file),
-          import: () => runtimeRef?.importFromJsonl(other.file),
         }
         const racingAdmission = {
           before: (authorizing: Effect.Effect<WorkspaceAuthorization, WorkspaceError>) =>
@@ -2075,21 +1985,24 @@ try {
     )
 
   await claim(
-    'a /new from a conversation holding a clean checkout releases that reservation at the replacement, so the next conversation keeps the checkout on its first write; a checkout modified before the next /new stays reserved and that conversation is isolated as before',
+    'a /new from a conversation with a task keeps that task, checkout and subdirectory without sweeping, even with a concurrent reader or modified files, and admits the next write without asking or isolating',
     async () => {
       const fresh = join(fixture, 'fresh')
+      const subdir = join(fresh, 'packages', 'app')
       mkdirSync(join(fresh, 'scratch'), { recursive: true })
+      mkdirSync(subdir, { recursive: true })
       git(['init', '--quiet', '-b', 'main'], fresh)
       git(['config', 'user.email', 'host-session@example.invalid'], fresh)
       git(['config', 'user.name', 'host session check'], fresh)
       writeFileSync(join(fresh, 'AGENTS.md'), 'fresh checkout\n')
       writeFileSync(join(fresh, '.gitignore'), 'scratch/\n')
-      git(['add', 'AGENTS.md', '.gitignore'], fresh)
+      writeFileSync(join(subdir, 'index.ts'), 'export const value = 1\n')
+      git(['add', 'AGENTS.md', '.gitignore', 'packages/app/index.ts'], fresh)
       git(['commit', '--quiet', '-m', 'fresh fixture'], fresh)
       const scratchWrite = (id: string) =>
         toolCall(id, 'write', { path: join(fresh, 'scratch', `${id}.txt`), content: id })
       const { offline: freshModel, script: freshScript } = await offlineScript(
-        'host-session-new-clean',
+        'host-session-new-continue',
         [
           [scratchWrite('first-write')],
           [{ type: 'text', text: 'done' }],
@@ -2099,15 +2012,22 @@ try {
           [{ type: 'text', text: 'done' }],
         ]
       )
-      const freshManager = pi.SessionManager.create(fresh, sessionDir)
+      const dialog = interactive((_title, options) => options[0])
+      const freshManager = pi.SessionManager.create(subdir, sessionDir)
       const freshAttached = await lifecycle.attach({
         conversation: conversationAt(freshManager),
-        cwd: fresh,
+        cwd: subdir,
       })
       const freshHost = await openLeadHost({
         attachment: freshAttached.effect,
         manager: freshManager,
         offline: freshModel,
+        cwd: subdir,
+        ui: dialog.ui,
+      })
+      const readerManager = pi.SessionManager.create(fresh, sessionDir)
+      const concurrentReader = await lifecycle.attach({
+        conversation: conversationAt(readerManager),
         cwd: fresh,
       })
       const checkoutView = async () =>
@@ -2115,12 +2035,7 @@ try {
           view => resolve(view.path) === resolve(fresh)
         )
       const output = mock.method(process.stderr, 'write')
-      const receipts = () =>
-        output.mock.calls
-          .map(call => String(call.arguments[0]))
-          .join('')
-          .split('Automatic cleanup when switching conversations')
-          .slice(1)
+      const stderrText = () => output.mock.calls.map(call => String(call.arguments[0])).join('')
       const sessionId = () => freshHost.runtime.session.sessionManager.getSessionId()
       const replace = async (what: string) => {
         const previous = sessionId()
@@ -2137,131 +2052,509 @@ try {
         assert.equal(first.isError, false, first.text)
         const firstTask = (await checkoutView())?.taskId
         assert.ok(firstTask !== undefined, 'the first conversation reserves the checkout')
+        assert.equal((await concurrentReader.authorize({ kind: 'read' })).kind, 'ready')
 
         await replace('the first /new')
-        assert.equal(receipts().length, 1, 'the replacement shows one receipt before the next turn')
-        assert.ok(receipts()[0]?.includes(freshAttached.binding.workspaceId))
-        assert.match(receipts()[0] ?? '', /released \(automatic\)/)
-        assert.match(receipts()[0] ?? '', /finished \(clean-checkout\)/)
+        assert.equal(freshHost.host.attachment.binding.taskId, firstTask)
+        assert.equal(
+          freshHost.host.attachment.binding.workspaceId,
+          freshAttached.binding.workspaceId
+        )
+        assert.equal(resolve(freshHost.host.attachment.binding.cwd), resolve(subdir))
+        assert.equal(resolve(freshHost.runtime.cwd), resolve(subdir))
+        assert.ok(!stderrText().includes('Automatic cleanup'), stderrText())
+        assert.deepEqual(shown(freshHost.runtime), [], 'no receipt or join message is sent')
+
         await freshHost.runtime.session.prompt('Write another scratch file.')
         await freshHost.runtime.session.waitForIdle()
         const next = toolResults(freshHost.runtime)('next-write')
         assert.equal(next.isError, false, next.text)
-        assert.equal(
-          resolve(freshHost.host.attachment.binding.cwd),
-          resolve(fresh),
-          'the next conversation keeps the checkout'
-        )
-        assert.equal(freshHost.host.attachment.binding.conversation.sessionId, sessionId())
-        const nextTask = (await checkoutView())?.taskId
-        assert.ok(
-          nextTask !== undefined && nextTask !== firstTask,
-          'the next conversation reserves the released checkout under its own task'
-        )
+        assert.equal(dialog.asked.length, 0, 'continuing via /new asks no question')
+        assert.equal(resolve(freshHost.host.attachment.binding.cwd), resolve(subdir))
+        assert.equal((await checkoutView())?.taskId, firstTask)
         assert.equal(freshScript.calls(), 4, 'each prompt reached the model once per turn')
 
         writeFileSync(join(fresh, 'AGENTS.md'), 'modified before the next /new\n')
         await replace('the second /new')
-        assert.equal(receipts().length, 2, 'the second replacement shows one more receipt')
-        assert.ok(receipts()[1]?.includes(freshAttached.binding.workspaceId))
-        assert.match(receipts()[1] ?? '', /retained \(checkout-modified\)/)
+        assert.equal(freshHost.host.attachment.binding.taskId, firstTask)
+        assert.equal(resolve(freshHost.host.attachment.binding.cwd), resolve(subdir))
+        assert.ok(!stderrText().includes('Automatic cleanup'), stderrText())
         await freshHost.runtime.session.prompt('Write one more scratch file.')
         await freshHost.runtime.session.waitForIdle()
-        assert.equal(toolResults(freshHost.runtime)('modified-write').isError, true)
-        await unparked(freshHost.host, 'the handoff to finish', { attempts: 80, intervalMs: 100 })
-        assert.notEqual(
-          resolve(freshHost.host.attachment.binding.cwd),
-          resolve(fresh),
-          'the modified checkout stays with its task and the newest conversation is isolated'
-        )
-        assert.equal(
-          (await checkoutView())?.taskId,
-          nextTask,
-          'the modified checkout keeps its reservation'
-        )
+        const modified = toolResults(freshHost.runtime)('modified-write')
+        assert.equal(modified.isError, false, modified.text)
+        assert.equal(dialog.asked.length, 0)
+        assert.equal(resolve(freshHost.host.attachment.binding.cwd), resolve(subdir))
+        assert.equal((await checkoutView())?.taskId, firstTask)
         assert.equal(
           readFileSync(join(fresh, 'AGENTS.md'), 'utf8'),
           'modified before the next /new\n'
         )
-        assert.equal(receipts().length, 2, 'later turns do not replay replacement receipts')
       } finally {
         output.mock.restore()
+        await concurrentReader.close()
         await freshHost.close()
       }
     }
   )
 
+  const makeNewRepo = (name: string) => {
+    const dir = join(fixture, name)
+    mkdirSync(dir, { recursive: true })
+    git(['init', '--quiet', '-b', 'main'], dir)
+    git(['config', 'user.email', 'host-session@example.invalid'], dir)
+    git(['config', 'user.name', 'host session check'], dir)
+    writeFileSync(join(dir, 'AGENTS.md'), `${name}\n`)
+    git(['add', 'AGENTS.md'], dir)
+    git(['commit', '--quiet', '-m', `${name} fixture`], dir)
+    return dir
+  }
+
+  const openNewHost = async (input: {
+    readonly id: string
+    readonly cwd: string
+    readonly steps: readonly ScriptedContent[]
+    readonly selection?: { readonly taskId: WorkspaceId; readonly workspaceId: WorkspaceId }
+    readonly ui?: Partial<Pi.ExtensionUIContext>
+  }) => {
+    const { script, offline: model } = await offlineScript(input.id, input.steps)
+    const sessionManager = pi.SessionManager.create(input.cwd, sessionDir)
+    const sessionAttached = await lifecycle.attach({
+      conversation: conversationAt(sessionManager),
+      cwd: input.cwd,
+      ...(input.selection === undefined ? {} : { selection: input.selection }),
+    })
+    const openedHost = await openLeadHost({
+      attachment: sessionAttached.effect,
+      manager: sessionManager,
+      offline: model,
+      cwd: input.cwd,
+      ...(input.ui === undefined ? {} : { ui: input.ui }),
+    })
+    return { ...openedHost, attached: sessionAttached, script }
+  }
+
   await claim(
-    'a /new whose leaving attachment fails to close reports the failure and starts the next conversation, keeping the reservation and isolating its first write',
+    'a finished managed worktree is not removed at /new and is still swept at quit, and foreign delegatedCwds from before /new remain tracked on the host',
     async () => {
-      const held = join(fixture, 'held')
-      mkdirSync(join(held, 'scratch'), { recursive: true })
-      git(['init', '--quiet', '-b', 'main'], held)
-      git(['config', 'user.email', 'host-session@example.invalid'], held)
-      git(['config', 'user.name', 'host session check'], held)
-      writeFileSync(join(held, 'AGENTS.md'), 'held checkout\n')
-      writeFileSync(join(held, '.gitignore'), 'scratch/\n')
-      git(['add', 'AGENTS.md', '.gitignore'], held)
-      git(['commit', '--quiet', '-m', 'held fixture'], held)
-      const scratchWrite = (id: string) =>
-        toolCall(id, 'write', { path: join(held, 'scratch', `${id}.txt`), content: id })
-      const { offline: heldModel } = await offlineScript('host-session-new-close-failure', [
-        [scratchWrite('held-first')],
-        [{ type: 'text', text: 'done' }],
-        [scratchWrite('held-next')],
-        [{ type: 'text', text: 'done' }],
-      ])
-      const heldManager = pi.SessionManager.create(held, sessionDir)
-      const heldAttached = await lifecycle.attach({
-        conversation: conversationAt(heldManager),
-        cwd: held,
+      const repo = makeNewRepo('finished-managed')
+      const foreign = makeNewRepo('foreign-before-new')
+      const blocker = await lifecycle.attach({
+        conversation: conversationAt(pi.SessionManager.create(repo, sessionDir)),
+        cwd: repo,
       })
-      const heldHost = await openLeadHost({
-        attachment: overriding(heldAttached.effect, {
-          close: Effect.fail(
-            new WorkspaceError({ outcome: 'blocked', message: 'close refused by the probe' })
-          ),
-        }),
-        manager: heldManager,
-        offline: heldModel,
-        cwd: held,
+      assert.equal((await blocker.authorize({ kind: 'write' })).kind, 'ready')
+      const managedHost = await openNewHost({
+        id: 'host-session-new-managed',
+        cwd: repo,
+        steps: [
+          [toolCall('isolate-write', 'write', { path: 'temp.txt', content: 'temp\n' })],
+          [
+            toolCall('foreign-write', 'write', {
+              path: join(foreign, 'note.txt'),
+              content: 'hi\n',
+            }),
+          ],
+          [{ type: 'text', text: 'done' }],
+        ],
       })
-      const checkoutTask = async () =>
-        (await lifecycle.inspect({ cwd: held })).find(view => resolve(view.path) === resolve(held))
-          ?.taskId
-      const output = mock.method(process.stderr, 'write')
       try {
-        await heldHost.runtime.session.prompt('Write a scratch file.')
-        await heldHost.runtime.session.waitForIdle()
-        const first = toolResults(heldHost.runtime)('held-first')
-        assert.equal(first.isError, false, first.text)
-        const firstTask = await checkoutTask()
-        assert.ok(firstTask !== undefined)
-        const previous = heldHost.runtime.session.sessionManager.getSessionId()
-        assert.deepEqual(await within(heldHost.runtime.newSession(), 20000, 'the /new'), {
+        await managedHost.runtime.session.prompt('Write in repo.')
+        await unparked(managedHost.host, 'isolation handoff to finish', {
+          attempts: 80,
+          intervalMs: 100,
+        })
+        await waitFor(
+          'foreign write turn after isolation',
+          () => (managedHost.script.calls() >= 3 ? true : undefined),
+          IN_MEMORY_POLL
+        )
+        await managedHost.runtime.session.waitForIdle()
+        const managedPath = managedHost.host.attachment.binding.cwd
+        const managedWorkspaceId = managedHost.host.attachment.binding.workspaceId
+        const managedTaskId = managedHost.host.attachment.binding.taskId
+        assert.notEqual(resolve(managedPath), resolve(repo))
+        assert.ok(managedTaskId !== undefined)
+        assert.equal(readFileSync(join(foreign, 'note.txt'), 'utf8'), 'hi\n')
+        assert.ok(
+          managedHost.host.delegatedCwds.some(path => resolve(path) === resolve(foreign)),
+          'foreign write recorded delegatedCwd before /new'
+        )
+
+        rmSync(join(managedPath, 'temp.txt'), { force: true })
+        assert.deepEqual(await within(managedHost.runtime.newSession(), 20000, 'managed /new'), {
           cancelled: false,
         })
-        await unparked(heldHost.host, 'the next conversation to leave the parked state')
-        assert.notEqual(heldHost.runtime.session.sessionManager.getSessionId(), previous)
-        assert.equal(await checkoutTask(), firstTask, 'the reservation is untouched')
-        const receipt = output.mock.calls.map(call => String(call.arguments[0])).join('')
-        assert.match(receipt, /Automatic cleanup when switching conversations/)
-        assert.match(receipt, /close refused by the probe/)
-        assert.match(receipt, /Automatic cleanup did not run/)
-        await heldHost.runtime.session.prompt('Write another scratch file.')
-        await heldHost.runtime.session.waitForIdle()
-        assert.equal(toolResults(heldHost.runtime)('held-next').isError, true)
-        await unparked(heldHost.host, 'the handoff to finish', { attempts: 80, intervalMs: 100 })
-        assert.notEqual(resolve(heldHost.host.attachment.binding.cwd), resolve(held))
-        assert.equal(
-          await checkoutTask(),
-          firstTask,
-          'the reservation still belongs to the first task'
+        await unparked(managedHost.host, 'managed /new to settle')
+        assert.equal(existsSync(managedPath), true, 'finished worktree is kept across /new')
+        assert.equal(managedHost.host.attachment.binding.taskId, managedTaskId)
+        assert.equal(managedHost.host.attachment.binding.workspaceId, managedWorkspaceId)
+        assert.ok(
+          managedHost.host.delegatedCwds.some(path => resolve(path) === resolve(foreign)),
+          'foreign delegatedCwd survives /new for quit sweep'
+        )
+
+        const { binding } = managedHost.host.attachment
+        const { delegatedCwds } = managedHost.host
+        await managedHost.close()
+        const receipt = await lifecycle.sweep({
+          moment: 'quit',
+          anchorWorkspaceId: binding.workspaceId,
+          delegatedCwds: [...delegatedCwds],
+          occupiedPaths: [binding.conversation.sessionFile],
+        })
+        const removed = receipt.rows.find(
+          row => row.kind === 'workspace' && row.workspaceId === managedWorkspaceId
+        )
+        assert.equal(removed?.kind === 'workspace' ? removed.outcome : undefined, 'removed')
+        assert.equal(existsSync(managedPath), false, 'quit sweep removes the finished worktree')
+        const foreignSwept = receipt.rows.find(
+          row => row.kind === 'workspace' && resolve(row.path) === resolve(foreign)
+        )
+        assert.ok(
+          foreignSwept !== undefined,
+          'quit sweep includes foreign repositories touched before /new'
         )
       } finally {
+        await managedHost.close()
+        await blocker.close()
+      }
+    }
+  )
+
+  await claim(
+    'a /new from a conversation that never wrote starts a new conversation without a task and shows no receipt',
+    async () => {
+      const idleRepo = makeNewRepo('idle-new')
+      const idleHost = await openNewHost({
+        id: 'host-session-new-idle',
+        cwd: idleRepo,
+        steps: [],
+      })
+      const output = mock.method(process.stderr, 'write')
+      try {
+        const previous = idleHost.runtime.session.sessionManager.getSessionId()
+        assert.equal(idleHost.host.attachment.binding.taskId, undefined)
+        assert.deepEqual(await within(idleHost.runtime.newSession(), 20000, 'idle /new'), {
+          cancelled: false,
+        })
+        await unparked(idleHost.host, 'idle /new to settle')
+        assert.notEqual(idleHost.runtime.session.sessionManager.getSessionId(), previous)
+        assert.equal(idleHost.host.attachment.binding.taskId, undefined)
+        assert.equal(resolve(idleHost.host.attachment.binding.cwd), resolve(idleRepo))
+        const printed = output.mock.calls.map(call => String(call.arguments[0])).join('')
+        assert.ok(!printed.includes('Automatic cleanup'), printed)
+      } finally {
         output.mock.restore()
-        await heldHost.close()
-        await heldAttached.close()
+        await idleHost.close()
+      }
+    }
+  )
+
+  await claim(
+    'a /new from a deleted subdirectory inside an intact checkout falls back to the checkout root and keeps the current task usable',
+    async () => {
+      const repo = makeNewRepo('new-deleted-subdir')
+      const subdir = join(repo, 'packages', 'api')
+      mkdirSync(subdir, { recursive: true })
+      const subdirHost = await openNewHost({
+        id: 'host-session-new-deleted-subdir',
+        cwd: subdir,
+        steps: [
+          [toolCall('sub-write', 'write', { path: 'first.txt', content: 'first\n' })],
+          [{ type: 'text', text: 'wrote first' }],
+          [toolCall('root-write', 'write', { path: 'root.txt', content: 'root\n' })],
+          [{ type: 'text', text: 'wrote root' }],
+        ],
+      })
+      try {
+        await subdirHost.runtime.session.prompt('Write first.txt in the subdirectory.')
+        await subdirHost.runtime.session.waitForIdle()
+        const first = toolResults(subdirHost.runtime)('sub-write')
+        assert.equal(first.isError, false, first.text)
+        const { taskId, workspaceId } = subdirHost.host.attachment.binding
+        assert.ok(taskId !== undefined)
+        const sessionBefore = subdirHost.runtime.session.sessionManager.getSessionId()
+
+        rmSync(subdir, { recursive: true, force: true })
+        assert.deepEqual(
+          await within(subdirHost.runtime.newSession(), 20000, 'deleted-subdir /new'),
+          {
+            cancelled: false,
+          }
+        )
+        await unparked(subdirHost.host, 'deleted-subdir /new to settle')
+        assert.notEqual(subdirHost.runtime.session.sessionManager.getSessionId(), sessionBefore)
+        assert.equal(subdirHost.host.attachment.binding.taskId, taskId)
+        assert.equal(subdirHost.host.attachment.binding.workspaceId, workspaceId)
+        assert.equal(resolve(subdirHost.host.attachment.binding.cwd), resolve(repo))
+        assert.equal(resolve(subdirHost.runtime.cwd), resolve(repo))
+        assert.equal(resolve(subdirHost.runtime.session.sessionManager.getCwd()), resolve(repo))
+
+        await subdirHost.runtime.session.prompt('Write root.txt at the checkout root.')
+        await subdirHost.runtime.session.waitForIdle()
+        const after = toolResults(subdirHost.runtime)('root-write')
+        assert.equal(after.isError, false, after.text)
+        assert.equal(readFileSync(join(repo, 'root.txt'), 'utf8'), 'root\n')
+      } finally {
+        await subdirHost.close()
+      }
+    }
+  )
+
+  await claim(
+    'a /new whose current task cannot be continued cancels before teardown with a warning and keeps the current session open and usable',
+    async () => {
+      const releasedRepo = makeNewRepo('new-refused-released')
+      const releasedDialog = interactive(() => undefined)
+      const releasedHost = await openNewHost({
+        id: 'host-session-new-released',
+        cwd: releasedRepo,
+        steps: [
+          [toolCall('w1', 'write', { path: 'a.txt', content: 'a\n' })],
+          [{ type: 'text', text: 'done' }],
+          [toolCall('r-released', 'read', { path: 'AGENTS.md' })],
+          [{ type: 'text', text: 'still usable' }],
+        ],
+        ui: releasedDialog.ui,
+      })
+      try {
+        await releasedHost.runtime.session.prompt('Write a.txt.')
+        await releasedHost.runtime.session.waitForIdle()
+        const { taskId } = releasedHost.host.attachment.binding
+        assert.ok(taskId !== undefined)
+        const sessionBefore = releasedHost.runtime.session.sessionManager.getSessionId()
+        await lifecycle.release(taskId)
+        assert.deepEqual(await releasedHost.runtime.newSession(), { cancelled: true })
+        assert.equal(releasedHost.runtime.session.sessionManager.getSessionId(), sessionBefore)
+        assert.equal(releasedHost.host.isParked(), false)
+        assert.match(
+          releasedDialog.notices.at(-1) ?? '',
+          new RegExp(`The session was not replaced: No saved checkout matches task ${taskId}`)
+        )
+        await releasedHost.runtime.session.prompt('Read AGENTS.md after refused /new.')
+        await releasedHost.runtime.session.waitForIdle()
+        const afterRead = toolResults(releasedHost.runtime)('r-released')
+        assert.equal(afterRead.isError, false, afterRead.text)
+        assert.equal(releasedHost.runtime.session.sessionManager.getSessionId(), sessionBefore)
+      } finally {
+        await releasedHost.close()
+      }
+
+      const deletedRepo = makeNewRepo('new-refused-deleted')
+      const deletedDialog = interactive(() => undefined)
+      const deletedHost = await openNewHost({
+        id: 'host-session-new-deleted',
+        cwd: deletedRepo,
+        steps: [
+          [toolCall('w-del', 'write', { path: 'd.txt', content: 'd\n' })],
+          [{ type: 'text', text: 'done' }],
+          [{ type: 'text', text: 'still open after deleted checkout refusal' }],
+        ],
+        ui: deletedDialog.ui,
+      })
+      try {
+        await deletedHost.runtime.session.prompt('Write d.txt.')
+        await deletedHost.runtime.session.waitForIdle()
+        const sessionBefore = deletedHost.runtime.session.sessionManager.getSessionId()
+        rmSync(deletedRepo, { recursive: true, force: true })
+        assert.deepEqual(await deletedHost.runtime.newSession(), { cancelled: true })
+        assert.equal(deletedHost.runtime.session.sessionManager.getSessionId(), sessionBefore)
+        assert.equal(deletedHost.host.isParked(), false)
+        assert.match(
+          deletedDialog.notices.at(-1) ?? '',
+          /The session was not replaced: Cannot verify checkout /
+        )
+        const callsBefore = deletedHost.script.calls()
+        await deletedHost.runtime.session.prompt('Confirm session stays open.')
+        await deletedHost.runtime.session.waitForIdle()
+        assert.equal(deletedHost.script.calls(), callsBefore + 1)
+        assert.equal(deletedHost.runtime.session.sessionManager.getSessionId(), sessionBefore)
+      } finally {
+        await deletedHost.close()
+      }
+
+      const reviewRepo = makeNewRepo('new-refused-release-review')
+      const reviewBlocker = await lifecycle.attach({
+        conversation: conversationAt(pi.SessionManager.create(reviewRepo, sessionDir)),
+        cwd: reviewRepo,
+      })
+      assert.equal((await reviewBlocker.authorize({ kind: 'write' })).kind, 'ready')
+      const reviewSetupHost = await openNewHost({
+        id: 'host-session-new-review-setup',
+        cwd: reviewRepo,
+        steps: [
+          [toolCall('setup-iso', 'write', { path: 'iso.txt', content: 'iso\n' })],
+          [{ type: 'text', text: 'isolated' }],
+        ],
+      })
+      let reviewTaskId: WorkspaceId
+      let reviewWorkspaceId: WorkspaceId
+      let reviewManagedPath: string
+      try {
+        await reviewSetupHost.runtime.session.prompt('Write iso.txt.')
+        await unparked(reviewSetupHost.host, 'release-review fixture isolation', {
+          attempts: 80,
+          intervalMs: 100,
+        })
+        await waitFor(
+          'release-review fixture turn to finish',
+          () => (reviewSetupHost.script.calls() >= 2 ? true : undefined),
+          IN_MEMORY_POLL
+        )
+        await reviewSetupHost.runtime.session.waitForIdle()
+        const { taskId, workspaceId, cwd } = reviewSetupHost.host.attachment.binding
+        assert.ok(taskId !== undefined)
+        reviewTaskId = taskId
+        reviewWorkspaceId = workspaceId
+        reviewManagedPath = cwd
+      } finally {
+        await reviewSetupHost.close()
+      }
+      const reviewDialog = interactive(() => undefined)
+      const reviewHost = await openNewHost({
+        id: 'host-session-new-review',
+        cwd: reviewManagedPath,
+        selection: { taskId: reviewTaskId, workspaceId: reviewWorkspaceId },
+        steps: [
+          [toolCall('r-review', 'read', { path: 'AGENTS.md' })],
+          [{ type: 'text', text: 'read after release-review refusal' }],
+        ],
+        ui: reviewDialog.ui,
+      })
+      try {
+        git(['worktree', 'lock', '--reason', 'fixture lock', '--', reviewManagedPath], reviewRepo)
+        try {
+          await lifecycle.release(reviewTaskId)
+        } finally {
+          git(['worktree', 'unlock', '--', reviewManagedPath], reviewRepo)
+        }
+        const sessionBefore = reviewHost.runtime.session.sessionManager.getSessionId()
+        assert.deepEqual(await reviewHost.runtime.newSession(), { cancelled: true })
+        assert.equal(reviewHost.runtime.session.sessionManager.getSessionId(), sessionBefore)
+        assert.equal(reviewHost.host.isParked(), false)
+        assert.match(
+          reviewDialog.notices.at(-1) ?? '',
+          /The session was not replaced:.*did not finish on checkout/
+        )
+        await reviewHost.runtime.session.prompt('Read AGENTS.md after release-review refusal.')
+        await reviewHost.runtime.session.waitForIdle()
+        const afterReviewRead = toolResults(reviewHost.runtime)('r-review')
+        assert.equal(afterReviewRead.isError, false, afterReviewRead.text)
+        assert.equal(reviewHost.runtime.session.sessionManager.getSessionId(), sessionBefore)
+      } finally {
+        await reviewHost.close()
+        await reviewBlocker.close()
+      }
+
+      const foreignRepo = makeNewRepo('new-refused-foreign-writer')
+      const foreignSeed = await lifecycle.attach({
+        conversation: conversationAt(pi.SessionManager.create(foreignRepo, sessionDir)),
+        cwd: foreignRepo,
+      })
+      const seedWrite = await foreignSeed.authorize({ kind: 'write' })
+      assert.equal(seedWrite.kind, 'ready')
+      const { taskId: foreignTaskId, workspaceId: foreignWorkspaceId } = foreignSeed.binding
+      assert.ok(foreignTaskId !== undefined)
+      await foreignSeed.close()
+
+      const foreignDialog = interactive(() => undefined)
+      const foreignHost = await openNewHost({
+        id: 'host-session-new-foreign',
+        cwd: foreignRepo,
+        selection: { taskId: foreignTaskId, workspaceId: foreignWorkspaceId },
+        steps: [
+          [toolCall('r-foreign', 'read', { path: 'AGENTS.md' })],
+          [{ type: 'text', text: 'read after foreign writer refusal' }],
+        ],
+        ui: foreignDialog.ui,
+      })
+      const foreignWriter = await lifecycle.attach({
+        conversation: conversationAt(pi.SessionManager.create(foreignRepo, sessionDir)),
+        cwd: foreignRepo,
+        selection: { taskId: foreignTaskId, workspaceId: foreignWorkspaceId },
+      })
+      try {
+        const sessionBefore = foreignHost.runtime.session.sessionManager.getSessionId()
+        const heldGate = acquirePathGates(
+          authorityPaths(join(fixture, 'authority')),
+          foreignRepo,
+          'writer'
+        )
+        try {
+          assert.deepEqual(await foreignHost.runtime.newSession(), { cancelled: true })
+          assert.equal(foreignHost.runtime.session.sessionManager.getSessionId(), sessionBefore)
+          assert.equal(foreignHost.host.isParked(), false)
+          assert.match(
+            foreignDialog.notices.at(-1) ?? '',
+            /The session was not replaced: Write lock is busy:/
+          )
+        } finally {
+          releaseGates(heldGate)
+        }
+
+        assert.equal((await foreignWriter.authorize({ kind: 'write' })).kind, 'ready')
+        assert.deepEqual(await foreignHost.runtime.newSession(), { cancelled: true })
+        assert.equal(foreignHost.runtime.session.sessionManager.getSessionId(), sessionBefore)
+        assert.equal(foreignHost.host.isParked(), false)
+        assert.match(
+          foreignDialog.notices.at(-1) ?? '',
+          /The session was not replaced: Dev cannot confirm prior use stopped/
+        )
+        await foreignHost.runtime.session.prompt('Read AGENTS.md after foreign writer refusal.')
+        await foreignHost.runtime.session.waitForIdle()
+        const afterForeignRead = toolResults(foreignHost.runtime)('r-foreign')
+        assert.equal(afterForeignRead.isError, false, afterForeignRead.text)
+        assert.equal(foreignHost.runtime.session.sessionManager.getSessionId(), sessionBefore)
+      } finally {
+        await foreignWriter.close()
+        await foreignHost.close()
+      }
+
+      const unknownRepo = makeNewRepo('new-refused-unknown')
+      const unknownDialog = interactive(() => undefined)
+      const unknownHost = await openNewHost({
+        id: 'host-session-new-unknown',
+        cwd: unknownRepo,
+        steps: [
+          [toolCall('w2', 'write', { path: 'b.txt', content: 'b\n' })],
+          [{ type: 'text', text: 'done' }],
+          [toolCall('r-unknown', 'read', { path: 'AGENTS.md' })],
+          [{ type: 'text', text: 'read after unknown refusal' }],
+        ],
+        ui: unknownDialog.ui,
+      })
+      try {
+        await unknownHost.runtime.session.prompt('Write b.txt.')
+        await unknownHost.runtime.session.waitForIdle()
+        const admitted = await unknownHost.attached.authorize({ kind: 'write' })
+        if (admitted.kind !== 'ready') throw new Error('expected write grant')
+        const scoped = await unknownHost.attached.authorize({
+          kind: 'native-file-write',
+          within: admitted.grant,
+          path: 'b.txt',
+          cwd: unknownRepo,
+        })
+        if (scoped.kind !== 'ready') throw new Error('expected scoped grant')
+        await unknownHost.attached.reportExecution(scoped.grant, {
+          kind: 'unknown',
+          reason: 'simulated lost observation',
+        })
+        const sessionBefore = unknownHost.runtime.session.sessionManager.getSessionId()
+        assert.deepEqual(await unknownHost.runtime.newSession(), { cancelled: true })
+        assert.equal(unknownHost.runtime.session.sessionManager.getSessionId(), sessionBefore)
+        assert.equal(unknownHost.host.isParked(), false)
+        assert.match(
+          unknownDialog.notices.at(-1) ?? '',
+          /The session was not replaced: Dev cannot confirm prior use stopped/
+        )
+        await unknownHost.runtime.session.prompt('Read AGENTS.md after unknown refusal.')
+        await unknownHost.runtime.session.waitForIdle()
+        const afterUnknownRead = toolResults(unknownHost.runtime)('r-unknown')
+        assert.equal(afterUnknownRead.isError, false, afterUnknownRead.text)
+        assert.equal(unknownHost.runtime.session.sessionManager.getSessionId(), sessionBefore)
+      } finally {
+        await unknownHost.close()
       }
     }
   )
@@ -2374,6 +2667,80 @@ try {
       } finally {
         await reload.close()
       }
+    }
+  )
+  await claim(
+    'unconsumed pre-admitted bash calls and early-aborted user_bash invocations settle their opaque use on end, abort, and host close without leaking active uses',
+    async () => {
+      const shellRepo = join(fixture, 'shell-settle')
+      mkdirSync(shellRepo)
+      git(['init', '--quiet', '-b', 'main'], shellRepo)
+      git(['config', 'user.email', 'host-session@example.invalid'], shellRepo)
+      git(['config', 'user.name', 'host session check'], shellRepo)
+      writeFileSync(join(shellRepo, 'AGENTS.md'), 'shell settle fixture\n')
+      git(['add', 'AGENTS.md'], shellRepo)
+      git(['commit', '--quiet', '-m', 'shell settle fixture'], shellRepo)
+      const { offline: shellModel } = await offlineScript('host-session-shell-settle', [])
+      const shellManager = pi.SessionManager.create(shellRepo, sessionDir)
+      const shellAttached = await lifecycle.attach({
+        conversation: conversationAt(shellManager),
+        cwd: shellRepo,
+      })
+      const openedShell = await openLeadHost({
+        attachment: shellAttached.effect,
+        manager: shellManager,
+        offline: shellModel,
+        cwd: shellRepo,
+      })
+      try {
+        const blockedCall = await openedShell.runtime.session.extensionRunner.emitToolCall({
+          type: 'tool_call',
+          toolName: 'bash',
+          toolCallId: 'unconsumed-bash',
+          input: { command: 'true' },
+        })
+        assert.equal(blockedCall?.block, undefined)
+        await openedShell.runtime.session.extensionRunner.emit({
+          type: 'tool_execution_end',
+          toolCallId: 'unconsumed-bash',
+          toolName: 'bash',
+          result: { content: [], details: undefined },
+          isError: true,
+        })
+
+        const userBash = await openedShell.runtime.session.extensionRunner.emitUserBash({
+          type: 'user_bash',
+          command: 'true',
+          excludeFromContext: false,
+          cwd: shellRepo,
+        })
+        assert.ok(userBash?.operations !== undefined)
+        const aborted = new AbortController()
+        aborted.abort()
+        await assert.rejects(
+          userBash.operations.exec('true', shellRepo, {
+            onData: () => undefined,
+            signal: aborted.signal,
+          }),
+          /aborted/
+        )
+
+        const danglingCall = await openedShell.runtime.session.extensionRunner.emitToolCall({
+          type: 'tool_call',
+          toolName: 'bash',
+          toolCallId: 'dangling-bash-on-close',
+          input: { command: 'true' },
+        })
+        assert.equal(danglingCall?.block, undefined)
+      } finally {
+        await openedShell.close()
+      }
+      const views = await lifecycle.inspect({ cwd: shellRepo })
+      assert.equal(views.length, 1)
+      const activeScoped = (views[0]?.uses ?? []).filter(
+        use => use.effect === 'opaque' && use.stage !== 'quiescent'
+      )
+      assert.deepEqual(activeScoped, [])
     }
   )
   await claim(

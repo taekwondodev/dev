@@ -3,22 +3,24 @@ import { createHash } from 'node:crypto'
 import {
   constants,
   closeSync,
+  existsSync,
   fstatSync,
   openSync,
   lstatSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   unlinkSync,
 } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
-import { fileURLToPath } from 'node:url'
 import * as Config from 'effect/Config'
 import * as Context from 'effect/Context'
 import * as Effect from 'effect/Effect'
 import * as FileSystem from 'effect/FileSystem'
 import * as Layer from 'effect/Layer'
 import * as Schema from 'effect/Schema'
+import { INSTALLATION_ROOT } from './installation-root.ts'
 import { errorText } from './error-text.ts'
 import { acquireExclusiveLock } from './runtime-coordination.ts'
 
@@ -59,7 +61,7 @@ export interface SaveSelectionOptions {
   readonly profile: string
 }
 
-const defaultPath = resolve(fileURLToPath(new URL('../.dev/', import.meta.url)))
+const defaultPath = join(INSTALLATION_ROOT, '.dev')
 
 const toPreferencesError = (error: unknown, operation: string): PreferencesError =>
   error instanceof PreferencesError
@@ -93,8 +95,105 @@ export const globalPiAgentDir = (): string => join(homedir(), '.pi', 'agent')
 
 export const globalPiAuthPath = (): string => join(globalPiAgentDir(), 'auth.json')
 
+type GitInspection =
+  | { readonly kind: 'repo'; readonly root: string; readonly commonDir: string }
+  | { readonly kind: 'none' }
+
+const GIT_DISCOVERY_ENV_VARS = [
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_COMMON_DIR',
+  'GIT_CEILING_DIRECTORIES',
+  'GIT_DISCOVERY_ACROSS_FILESYSTEM',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_CONFIG',
+  'GIT_CONFIG_GLOBAL',
+  'GIT_CONFIG_SYSTEM',
+  'GIT_CONFIG_NOSYSTEM',
+  'GIT_CONFIG_PARAMETERS',
+  'GIT_CONFIG_COUNT',
+] as const
+
+const hasGitEnvOverride = (): boolean =>
+  GIT_DISCOVERY_ENV_VARS.some(name => process.env[name] !== undefined)
+
+const canonicalMatches = (path: string): boolean => {
+  try {
+    return realpathSync(path) === path
+  } catch {
+    return false
+  }
+}
+
+const readErrorCode = (cause: unknown): string | undefined =>
+  typeof cause === 'object' && cause !== null && 'code' in cause && typeof cause.code === 'string'
+    ? cause.code
+    : undefined
+
+const inspectGitDirectory = (cwd: string): GitInspection | undefined => {
+  if (hasGitEnvOverride()) return undefined
+  const resolved = resolve(cwd)
+  if (!canonicalMatches(resolved)) return undefined
+  let current = resolved
+  for (;;) {
+    if (existsSync(join(current, 'HEAD')) && existsSync(join(current, 'objects'))) return undefined
+    const dotGit = join(current, '.git')
+    let info: ReturnType<typeof lstatSync> | undefined
+    try {
+      info = lstatSync(dotGit)
+    } catch (cause) {
+      if (readErrorCode(cause) !== 'ENOENT') return undefined
+    }
+    if (info !== undefined) {
+      if (info.isDirectory()) {
+        if (!existsSync(join(dotGit, 'HEAD')) || !existsSync(join(dotGit, 'objects')))
+          return undefined
+        return { kind: 'repo', root: current, commonDir: dotGit }
+      }
+      if (info.isFile()) {
+        let content: string
+        try {
+          content = readFileSync(dotGit, 'utf8')
+        } catch {
+          return undefined
+        }
+        const match = /^gitdir:\s*([^\r\n]+)(?:\r?\n)?$/.exec(content)
+        const target = match?.[1]?.trim()
+        if (target === undefined || target.length === 0) return undefined
+        const gitDir = resolve(current, target)
+        if (!canonicalMatches(gitDir) || !existsSync(join(gitDir, 'HEAD'))) return undefined
+        const commonFile = join(gitDir, 'commondir')
+        let commonDir = gitDir
+        if (existsSync(commonFile)) {
+          let commonText: string
+          try {
+            commonText = readFileSync(commonFile, 'utf8').trim()
+          } catch {
+            return undefined
+          }
+          if (commonText.length === 0) return undefined
+          commonDir = resolve(gitDir, commonText)
+          if (!canonicalMatches(commonDir)) return undefined
+        }
+        if (!existsSync(join(commonDir, 'objects'))) return undefined
+        return { kind: 'repo', root: current, commonDir }
+      }
+      return undefined
+    }
+    const parent = dirname(current)
+    if (parent === current) return { kind: 'none' }
+    current = parent
+  }
+}
+
 export const gitRoot = (cwd: string): Effect.Effect<string | undefined> =>
-  runGit(cwd, ['rev-parse', '--show-toplevel']).pipe(Effect.orElseSucceed(() => undefined))
+  Effect.suspend(() => {
+    const inspected = inspectGitDirectory(cwd)
+    if (inspected !== undefined)
+      return Effect.succeed(inspected.kind === 'repo' ? inspected.root : undefined)
+    return runGit(cwd, ['rev-parse', '--show-toplevel']).pipe(Effect.orElseSucceed(() => undefined))
+  })
 
 export const initRepository = (cwd: string): Effect.Effect<void, PreferencesError> =>
   runGit(cwd, ['init', '--quiet']).pipe(
@@ -110,10 +209,15 @@ export class RepositoryRoot extends Context.Service<
 }
 
 const projectIdentity = (cwd: string): Effect.Effect<string> =>
-  runGit(cwd, ['rev-parse', '--git-common-dir']).pipe(
-    Effect.map(commonDir => resolve(cwd, commonDir)),
-    Effect.orElseSucceed(() => resolve(cwd))
-  )
+  Effect.suspend(() => {
+    const inspected = inspectGitDirectory(cwd)
+    if (inspected !== undefined)
+      return Effect.succeed(inspected.kind === 'repo' ? inspected.commonDir : resolve(cwd))
+    return runGit(cwd, ['rev-parse', '--git-common-dir']).pipe(
+      Effect.map(commonDir => resolve(cwd, commonDir)),
+      Effect.orElseSucceed(() => resolve(cwd))
+    )
+  })
 
 const preferencePath = (dataHome: string, identity: string): string => {
   const key = createHash('sha256').update(identity).digest('hex').slice(0, 32)
@@ -162,7 +266,7 @@ const withPreferencePublication = <A, E, R>(
         if (!lstatSync(directory).isDirectory())
           throw new Error(`Preference directory must not be a symlink: ${directory}`)
         return acquireExclusiveLock(
-          join(directory, '.publication.sqlite'),
+          join(directory, '.publication.lock'),
           'Preference publication is in progress',
           2000
         )
@@ -173,17 +277,28 @@ const withPreferencePublication = <A, E, R>(
     release => Effect.sync(release)
   )
 
+const PREFERENCE_TEMP_PATTERN = /^[a-f0-9]{32}\.json\.[1-9][0-9]*\.tmp$/
+
 export const cleanPreferenceTemporaries = Effect.fnUntraced(function* (dataHome: string) {
   const fs = yield* FileSystem.FileSystem
   const directory = join(dataHome, 'preferences')
   if (!(yield* fs.exists(directory))) return 0
+  const hasCandidates = yield* Effect.try({
+    try: () => {
+      const info = lstatSync(directory)
+      if (!info.isDirectory() || info.isSymbolicLink()) return true
+      return readdirSync(directory).some(name => PREFERENCE_TEMP_PATTERN.test(name))
+    },
+    catch: cause => toPreferencesError(cause, 'Cannot inspect preference temporaries'),
+  })
+  if (!hasCandidates) return 0
   return yield* withPreferencePublication(
     directory,
     Effect.try({
       try: () => {
         let removed = 0
         for (const name of readdirSync(directory)) {
-          if (!/^[a-f0-9]{32}\.json\.[1-9][0-9]*\.tmp$/.test(name)) continue
+          if (!PREFERENCE_TEMP_PATTERN.test(name)) continue
           const path = join(directory, name)
           const info = lstatSync(path)
           if (!info.isFile() || info.nlink !== 1) continue

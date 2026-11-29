@@ -8,6 +8,7 @@ import {
   type Canvas,
   type OrbScene,
   type OrbStartScene,
+  type EncodedClipFrame,
   type QuitGraphics,
   type Scene,
   type SceneShape,
@@ -18,12 +19,13 @@ import {
   SCAN_PERIOD,
   SCAN_SHAPE,
   VANISH_MS,
+  assembleClip,
   deleteImage,
   drawOrb,
   drawOrbStart,
   drawRelease,
   drawSweep,
-  encodeClip,
+  encodeClipFrameData,
   encodeFrame,
   fadeAway,
   fitsStrip,
@@ -87,10 +89,12 @@ export const stripFits = (
 
 interface Strip {
   readonly note: (text: string) => void
+  readonly widthPx: (columns: number) => number
+  readonly heightPx: number
   readonly raster: (columns: number, draw: (canvas: Canvas) => void) => Buffer
   readonly clip: (
     columns: number,
-    frames: readonly Buffer[],
+    frames: readonly EncodedClipFrame[],
     frame: number,
     label: string
   ) => Effect.Effect<void>
@@ -116,7 +120,12 @@ const openStrip = Effect.fnUntraced(function* (
   let opened = false
   let finished = false
   let held:
-    | { readonly frames: readonly Buffer[]; readonly id: number; shown: number; label?: string }
+    | {
+        readonly frames: readonly EncodedClipFrame[]
+        readonly id: number
+        shown: number
+        label?: string
+      }
     | undefined
   const close = Effect.sync(() => {
     if (finished) return
@@ -169,7 +178,7 @@ const openStrip = Effect.fnUntraced(function* (
       if (held?.frames !== frames) {
         const id = graphics.allocateImageId()
         out.write(
-          encodeClip({
+          assembleClip({
             frames,
             widthPx: columns * graphics.cellWidth,
             heightPx,
@@ -221,7 +230,15 @@ const openStrip = Effect.fnUntraced(function* (
     }
     yield* close
   })
-  return { note, raster, clip, frame, leave }
+  return {
+    note,
+    widthPx: columns => columns * graphics.cellWidth,
+    heightPx,
+    raster,
+    clip,
+    frame,
+    leave,
+  }
 })
 
 export interface SweepStrip {
@@ -280,8 +297,9 @@ export const sweepStrip = Effect.fnUntraced(function* (
   })
   const settle = Effect.fnUntraced(function* (requested: SceneShape, label: string) {
     yield* Fiber.interrupt(scan)
+    if (origin === undefined) return
     if (requested.dots + requested.branches === 0 || !fitsStrip(graphics, requested, 0)) {
-      const at = origin === undefined ? 0 : (yield* Clock.currentTimeMillis) - origin
+      const at = (yield* Clock.currentTimeMillis) - origin
       yield* strip.leave(
         scanColumns,
         canvas => drawSweep(canvas, at, { shape: NOTHING, at }),
@@ -327,11 +345,13 @@ interface Settled {
 interface Loop extends Settled {
   readonly from: number
   readonly count: number
-  readonly frames: Buffer[]
+  readonly frames: EncodedClipFrame[]
+  lastFrame: Buffer | undefined
 }
 
 const loopPlayer = (strip: Strip, columns: number) => {
   let loop: Loop | undefined
+  const widthPx = strip.widthPx(columns)
   const held = (t: number, settled: Settled): Loop =>
     loop !== undefined && loop.key === settled.key && loop.period === settled.period
       ? loop
@@ -340,6 +360,7 @@ const loopPlayer = (strip: Strip, columns: number) => {
           from: t,
           count: Math.max(1, Math.round(settled.period / CLIP_FRAME_MS)),
           frames: [],
+          lastFrame: undefined,
         }
   return (
     t: number,
@@ -351,8 +372,11 @@ const loopPlayer = (strip: Strip, columns: number) => {
     if (loop === undefined) return strip.frame(columns, canvas => draw(canvas, t), label)
     const { from, period, count, frames } = loop
     for (let made = 0; frames.length < count && made < CLIP_FRAMES_PER_TICK; made += 1) {
-      const moment = from + (frames.length * period) / count
-      frames.push(strip.raster(columns, canvas => draw(canvas, moment)))
+      const index = frames.length
+      const moment = from + (index * period) / count
+      const rgba = strip.raster(columns, canvas => draw(canvas, moment))
+      frames.push(encodeClipFrameData(loop.lastFrame, rgba, index, widthPx, strip.heightPx))
+      loop.lastFrame = index + 1 < count ? rgba : undefined
     }
     if (frames.length < count) return strip.frame(columns, canvas => draw(canvas, t), label)
     const turn = period === 0 ? 0 : ((t - from) % period) / period

@@ -1,6 +1,16 @@
-import { rmSync } from 'node:fs'
-import { DatabaseSync } from 'node:sqlite'
-import { dirname, join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import {
+  closeSync,
+  constants,
+  fsyncSync,
+  openSync,
+  readFileSync,
+  readSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { basename, dirname, join } from 'node:path'
 import * as Schema from 'effect/Schema'
 import type { AuthorityPaths } from './workspace-authority-root.ts'
 import {
@@ -12,114 +22,148 @@ import {
 } from './workspace-domain.ts'
 import type { GitWorkspace } from './workspace-git.ts'
 import { canonicalPathSlot, conversationFileSlot } from './workspace-paths.ts'
-import {
-  PROTOCOL_SQL,
-  GATE_SQL,
-  first,
-  textField,
-  schemaCatalog,
-  expectedCatalog,
-  createPublishedDatabase,
-  sqliteBusy,
-} from './workspace-sqlite.ts'
 import { errorText } from './error-text.ts'
-import { hash, lstatIfExists, newId, privateDirectory, privateFile } from './workspace-platform.ts'
+import { native } from './native.ts'
+import {
+  effectiveUid,
+  fsyncParent,
+  hasErrorCode,
+  hash,
+  lstatIfExists,
+  newId,
+  privateDirectory,
+  privateFile,
+} from './workspace-platform.ts'
 
 export const MOMENTARY_HOLD_WAIT_MS = 250
 
 export type GateRelease = () => void
 
-const lockFormatSupported = (db: DatabaseSync, ddl: string): boolean =>
-  textField(first(db, 'PRAGMA journal_mode'), 'journal_mode').toLowerCase() === 'delete' &&
-  schemaCatalog(db) === expectedCatalog(ddl)
+const MAX_VALIDATED_LOCKS = 512
+const validatedLockFiles = new Set<string>()
 
-const openLock = (lock: {
-  readonly path: string
-  readonly name: 'Checkout lock' | 'Dev storage lock'
-  readonly ddl: string
-  readonly waitMs: number
-  readonly readOnly?: boolean
-}): DatabaseSync => {
-  privateFile(lock.path)
-  const db = new DatabaseSync(lock.path, {
-    readOnly: lock.readOnly === true,
-    timeout: 0,
-    allowExtension: false,
-  })
+const cacheableLockPath = (path: string): boolean => !path.includes('/incarnations/')
+
+const rememberValidatedLock = (identity: string): void => {
+  if (validatedLockFiles.size >= MAX_VALIDATED_LOCKS) validatedLockFiles.clear()
+  validatedLockFiles.add(identity)
+}
+
+const readMarkerFromFd = (fd: number): string => {
+  const chunks: Buffer[] = []
+  let position = 0
+  for (;;) {
+    const buffer = Buffer.allocUnsafe(4096)
+    const bytes = readSync(fd, buffer, 0, buffer.length, position)
+    if (bytes === 0) break
+    chunks.push(bytes === buffer.length ? buffer : buffer.subarray(0, bytes))
+    position += bytes
+    if (position > 65536) break
+  }
+  return Buffer.concat(chunks).toString('utf8')
+}
+
+const publishMarkerFile = (path: string, content: string, durable: boolean): void => {
+  privateDirectory(dirname(path), false)
+  if (lstatIfExists(path) !== undefined) return
+  const candidate = join(dirname(path), `.${basename(path)}.candidate.${randomUUID()}`)
+  let fd: number | undefined
   try {
-    db.exec(
-      `PRAGMA busy_timeout = ${lock.waitMs}; PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;`
+    fd = openSync(
+      candidate,
+      constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
+      0o600
     )
-    if (!lockFormatSupported(db, lock.ddl))
-      unavailable(`${lock.name} has an unsupported format: ${lock.path}`)
-    return db
+    writeFileSync(fd, content, 'utf8')
+    if (durable) fsyncSync(fd)
+    closeSync(fd)
+    fd = undefined
+    native().renameExclusive(candidate, path)
+    if (durable) fsyncParent(path)
   } catch (cause) {
-    db.close()
-    throw cause
+    if (cause instanceof WorkspaceError) throw cause
+    unavailable(`Cannot save lock file ${path}: ${errorText(cause)}`)
+  } finally {
+    if (fd !== undefined) closeSync(fd)
+    const candidateInfo = lstatIfExists(candidate)
+    if (candidateInfo !== undefined && candidateInfo.isFile() && !candidateInfo.isSymbolicLink())
+      unlinkSync(candidate)
   }
 }
 
+const protocolMarkerText = (namespaceId: WorkspaceId): string => JSON.stringify({ namespaceId })
+const decodeProtocolMarker = Schema.decodeUnknownSync(
+  Schema.fromJsonString(Schema.Struct({ namespaceId: WorkspaceId }))
+)
+
 const holdLock = (lock: {
   readonly path: string
-  readonly ddl: string
   readonly name: 'Checkout lock' | 'Dev storage lock'
   readonly waitMs: number
   readonly exclusive: boolean
-  readonly verifyMarker: (db: DatabaseSync) => void
-  readonly verifyHeld: (db: DatabaseSync) => void
+  readonly expectedMarker: string
+  readonly mismatch: string
   readonly busy: string
   readonly releaseFailure: string
 }): GateRelease => {
-  let db: DatabaseSync | undefined
+  let fd: number | undefined
   try {
-    db = openLock(lock)
-    lock.verifyMarker(db)
-    db.exec(lock.exclusive ? 'BEGIN EXCLUSIVE' : 'BEGIN')
-    lock.verifyHeld(db)
-    const locked = db
-    db = undefined
+    const acquired = native().flockAcquire(lock.path, !lock.exclusive, lock.waitMs, false)
+    if (!acquired.ok) {
+      if (acquired.kind === 'busy') blocked(lock.busy)
+      if (acquired.kind === 'missing')
+        unavailable(`Cannot acquire ${lock.name.toLowerCase()} ${lock.path}: file is missing`)
+      unavailable(`Unsafe ${lock.name.toLowerCase()}: ${lock.path}`)
+    }
+    ;({ fd } = acquired)
+    if (acquired.nlink !== 1) unavailable(`Unsafe ${lock.name.toLowerCase()}: ${lock.path}`)
+    if (acquired.uid !== effectiveUid() || (acquired.mode & 0o077) !== 0)
+      unavailable(`${lock.name} is not private to this account: ${lock.path}`)
+    const cacheKey = cacheableLockPath(lock.path)
+      ? `${lock.path}\0${acquired.dev}:${acquired.ino}\0${lock.expectedMarker}`
+      : undefined
+    if (cacheKey === undefined || !validatedLockFiles.has(cacheKey)) {
+      if (readMarkerFromFd(fd) !== lock.expectedMarker) requireReview(lock.mismatch)
+      if (cacheKey !== undefined) rememberValidatedLock(cacheKey)
+    }
+    const lockedFd = fd
+    fd = undefined
     let released = false
     return () => {
       if (released) return
       try {
-        locked.close()
+        native().flockRelease(lockedFd)
         released = true
       } catch (cause) {
         unavailable(`${lock.releaseFailure}: ${errorText(cause)}`)
       }
     }
   } catch (cause) {
-    db?.close()
+    if (fd !== undefined) {
+      try {
+        native().flockRelease(fd)
+      } catch {}
+    }
     if (cause instanceof WorkspaceError) throw cause
-    if (sqliteBusy(cause)) blocked(lock.busy)
     unavailable(`Cannot acquire ${lock.name.toLowerCase()} ${lock.path}: ${errorText(cause)}`)
   }
 }
 
-export const createProtocolDatabase = (path: string, namespaceId: WorkspaceId): void =>
-  createPublishedDatabase(path, 'protocol', db => {
-    db.prepare('INSERT INTO protocol_marker(id, namespace_id) VALUES(1, ?)').run(namespaceId)
-  })
+export const createProtocolLock = (path: string, namespaceId: WorkspaceId): void =>
+  publishMarkerFile(path, protocolMarkerText(namespaceId), true)
 
 export const validateProtocol = (path: string): WorkspaceId => {
-  let db: DatabaseSync | undefined
   try {
-    db = openLock({
-      path,
-      name: 'Dev storage lock',
-      ddl: PROTOCOL_SQL,
-      waitMs: 0,
-    })
-    const row = first(db, 'SELECT namespace_id FROM protocol_marker WHERE id = 1')
-    const actual = textField(row, 'namespace_id')
-    if (!Schema.is(WorkspaceId)(actual))
+    privateFile(path)
+    const raw = readFileSync(path, 'utf8')
+    try {
+      return decodeProtocolMarker(raw).namespaceId
+    } catch {
       return requireReview(`Dev storage lock does not match ${path}`)
-    return actual
+    }
   } catch (cause) {
     if (cause instanceof WorkspaceError) throw cause
-    unavailable(`Cannot verify dev storage lock ${path}: ${errorText(cause)}`)
-  } finally {
-    db?.close()
+    return unavailable(`Cannot verify dev storage lock ${path}: ${errorText(cause)}`)
   }
 }
 
@@ -130,20 +174,11 @@ export const acquireProtocolGate = (
 ): GateRelease =>
   holdLock({
     path,
-    ddl: PROTOCOL_SQL,
     name: 'Dev storage lock',
     waitMs: 0,
     exclusive: false,
-    verifyMarker: db => {
-      const marker = first(db, 'SELECT namespace_id FROM protocol_marker WHERE id=1')
-      if (textField(marker, 'namespace_id') !== namespaceId)
-        requireReview(`Dev storage lock changed at ${path}`)
-    },
-    verifyHeld: db => {
-      const marker = first(db, 'SELECT namespace_id FROM protocol_marker WHERE id=1')
-      if (textField(marker, 'namespace_id') !== namespaceId)
-        requireReview(`Dev storage lock changed while opening ${root}`)
-    },
+    expectedMarker: protocolMarkerText(namespaceId),
+    mismatch: `Dev storage lock changed at ${path}`,
     busy: `Dev storage lock is busy: ${root}`,
     releaseFailure: `Cannot close dev storage lock ${root}`,
   })
@@ -173,15 +208,8 @@ interface GateIdentity {
   readonly key: string
 }
 
-const verifyGateMarker = (db: DatabaseSync, path: string, identity: GateIdentity): void => {
-  const marker = first(db, 'SELECT kind, path, key FROM gate_marker WHERE id=1')
-  if (
-    textField(marker, 'kind') !== identity.kind ||
-    textField(marker, 'path') !== identity.path ||
-    textField(marker, 'key') !== identity.key
-  )
-    requireReview(`Lock no longer matches the real path: ${path}`)
-}
+const gateMarkerText = (identity: GateIdentity): string =>
+  JSON.stringify({ kind: identity.kind, path: identity.path, key: identity.key })
 
 const acquireGate = (
   path: string,
@@ -189,26 +217,15 @@ const acquireGate = (
   exclusive: boolean,
   waitMs = exclusive ? 0 : MOMENTARY_HOLD_WAIT_MS
 ): GateRelease => {
-  privateDirectory(dirname(path), false)
-  if (lstatIfExists(path) === undefined)
-    createPublishedDatabase(path, 'gate', db => {
-      db.prepare('INSERT INTO gate_marker(id, kind, path, key) VALUES(1, ?, ?, ?)').run(
-        identity.kind,
-        identity.path,
-        identity.key
-      )
-    })
+  const expectedMarker = gateMarkerText(identity)
+  if (lstatIfExists(path) === undefined) publishMarkerFile(path, expectedMarker, false)
   return holdLock({
     path,
-    ddl: GATE_SQL,
     name: 'Checkout lock',
     waitMs,
     exclusive,
-    verifyMarker: db => verifyGateMarker(db, path, identity),
-    verifyHeld: db => {
-      if (textField(first(db, 'SELECT kind FROM gate_marker WHERE id=1'), 'kind') !== identity.kind)
-        requireReview(`Checkout lock changed while opening ${path}`)
-    },
+    expectedMarker,
+    mismatch: `Lock no longer matches the real path: ${path}`,
     busy: `${LOCK_NAME[identity.kind]} lock is busy: ${identity.path}`,
     releaseFailure: `Cannot close checkout lock ${path}`,
   })
@@ -228,7 +245,7 @@ export const acquirePathGates = (
   const key = hash(canonical)
   const directory = gateDirectory(paths, 'paths', key)
   const presence = acquireGate(
-    join(directory, 'use.sqlite'),
+    join(directory, 'use.lock'),
     { kind: 'use', path: canonical, key },
     mode === 'removal'
   )
@@ -237,7 +254,7 @@ export const acquirePathGates = (
     return {
       use: presence,
       writer: acquireGate(
-        join(directory, 'writer.sqlite'),
+        join(directory, 'writer.lock'),
         { kind: 'writer', path: canonical, key },
         true
       ),
@@ -256,11 +273,7 @@ export const acquireConversationFileGate = (
   const canonical = conversationFileSlot(path, info?.isSymbolicLink() === true ? undefined : info)
   const key = hash(`conversation-file:${canonical}`)
   const directory = gateDirectory(paths, 'paths', key)
-  return acquireGate(
-    join(directory, 'use.sqlite'),
-    { kind: 'use', path: canonical, key },
-    exclusive
-  )
+  return acquireGate(join(directory, 'use.lock'), { kind: 'use', path: canonical, key }, exclusive)
 }
 
 export const acquireStructureGate = (
@@ -272,7 +285,7 @@ export const acquireStructureGate = (
   const key = repositoryId
   const directory = gateDirectory(paths, 'repos', key)
   return acquireGate(
-    join(directory, 'structure.sqlite'),
+    join(directory, 'structure.lock'),
     { kind: 'structure', path: repository.commonPath, key },
     true,
     waitMs
@@ -285,16 +298,37 @@ const conversationGate = (
   const key = hash(identity)
   return {
     key,
-    path: join(paths.gates, 'conversations', key, 'conversation.sqlite'),
+    path: join(paths.gates, 'conversations', key, 'conversation.lock'),
   }
 }
 const incarnationGate = (paths: AuthorityPaths, incarnation: WorkspaceId): string =>
-  join(paths.gates, 'incarnations', incarnation, 'incarnation.sqlite')
+  join(paths.gates, 'incarnations', incarnation, 'incarnation.lock')
 const incarnationIdentity = (incarnation: WorkspaceId): GateIdentity => ({
   kind: 'incarnation',
   path: incarnation,
   key: incarnation,
 })
+
+export const acquireConversationGate = (
+  paths: AuthorityPaths,
+  identity: string,
+  waitMs: number
+): GateRelease => {
+  const gate = conversationGate(paths, identity)
+  gateDirectory(paths, 'conversations', gate.key)
+  try {
+    return acquireGate(
+      gate.path,
+      { kind: 'conversation', path: identity, key: gate.key },
+      true,
+      waitMs
+    )
+  } catch (cause) {
+    if (cause instanceof WorkspaceError && cause.outcome === 'blocked')
+      blocked('This conversation is open in another dev session; close it there first')
+    throw cause
+  }
+}
 
 export interface ConversationPresence {
   readonly incarnation: WorkspaceId
@@ -306,21 +340,7 @@ export const acquireConversationPresence = (
   identity: string,
   waitMs: number
 ): ConversationPresence => {
-  const gate = conversationGate(paths, identity)
-  gateDirectory(paths, 'conversations', gate.key)
-  let releaseConversation: GateRelease
-  try {
-    releaseConversation = acquireGate(
-      gate.path,
-      { kind: 'conversation', path: identity, key: gate.key },
-      true,
-      waitMs
-    )
-  } catch (cause) {
-    if (cause instanceof WorkspaceError && cause.outcome === 'blocked')
-      blocked('This conversation is open in another dev session; close it there first')
-    throw cause
-  }
+  const releaseConversation = acquireConversationGate(paths, identity, waitMs)
   const incarnation = newId()
   const directory = gateDirectory(paths, 'incarnations', incarnation)
   try {
@@ -349,26 +369,25 @@ export const acquireConversationPresence = (
 }
 
 const gateHeld = (path: string, identity: GateIdentity): boolean => {
-  const removed = () => lstatIfExists(path) === undefined
-  if (removed()) return false
-  let db: DatabaseSync | undefined
+  let probe: 'held' | 'free' | 'missing' | 'unsafe'
   try {
-    db = openLock({
-      path,
-      name: 'Checkout lock',
-      ddl: GATE_SQL,
-      waitMs: 0,
-      readOnly: true,
-    })
-    verifyGateMarker(db, path, identity)
+    probe = native().flockProbe(path, true)
+  } catch (cause) {
+    if (lstatIfExists(path) === undefined) return false
+    return unavailable(`Cannot check checkout lock ${path}: ${errorText(cause)}`)
+  }
+  if (probe === 'missing') return false
+  if (probe === 'held') return true
+  if (probe === 'unsafe') return unavailable(`Unsafe checkout lock: ${path}`)
+  try {
+    privateFile(path)
+    if (readFileSync(path, 'utf8') !== gateMarkerText(identity))
+      return requireReview(`Lock no longer matches the real path: ${path}`)
     return false
   } catch (cause) {
-    if (sqliteBusy(cause)) return true
-    if (removed()) return false
+    if (hasErrorCode(cause, 'ENOENT') || lstatIfExists(path) === undefined) return false
     if (cause instanceof WorkspaceError) throw cause
     return unavailable(`Cannot check checkout lock ${path}: ${errorText(cause)}`)
-  } finally {
-    db?.close()
   }
 }
 export const incarnationHeld = (paths: AuthorityPaths, incarnation: WorkspaceId): boolean =>

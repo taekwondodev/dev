@@ -49,9 +49,9 @@ Use the task artifact directory for files that must stay outside the commit scop
 
 A writing child whose grant carries the task may write there when the lead passes the path in its assignment; children receive no automatic announcement. `/workspace` and `dev workspace inspect <task-id>` show the path while the directory exists.
 
-The directory is retained while the task reserves any workspace across repositories. A [sweep](workspace-cleanup.md#sweep) removes it after the attempt ending the last reservation; quit and replacement sweeps also remove orphan directories within their budget. Explicit [task release](workspace-cleanup.md#release) lists the directory in its confirmation and removes it once no reservations remain.
+The directory is retained while the task reserves any workspace across repositories. A [sweep](workspace-cleanup.md#sweep) removes it after the attempt ending the last reservation; quit sweeps also remove orphan directories within their budget. Explicit [task release](workspace-cleanup.md#release) lists the directory in its confirmation and removes it once no reservations remain.
 
-Removal outcomes appear in receipts and release results. Failed or interrupted artifact deletion can be retried by a later quit or replacement sweep. A link or non-directory entry is left for review with an inspect command; entries not named after a task are left untouched.
+Removal outcomes appear in receipts and release results. Failed or interrupted artifact deletion can be retried by a later quit sweep. A link or non-directory entry is left for review with an inspect command; entries not named after a task are left untouched.
 
 ## Process uses and gates
 

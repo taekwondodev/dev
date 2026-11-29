@@ -2,13 +2,14 @@ import './compile-cache-adoption.ts'
 import { fork, type ChildProcess } from 'node:child_process'
 import {
   chmodSync,
-  existsSync,
   lstatSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
   rmSync,
+  watch,
   writeFileSync,
+  type FSWatcher,
 } from 'node:fs'
 import { createConnection, createServer, type Server, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -30,6 +31,8 @@ import * as Scope from 'effect/Scope'
 import * as Semaphore from 'effect/Semaphore'
 import type * as ChildProcessSpawner from 'effect/process/ChildProcessSpawner'
 import { withCompileCache } from './compile-cache.ts'
+import { INSTALLATION_ROOT, isMainEntry, runtimeEntryUrl } from './installation-root.ts'
+import { native, withNativeAddon } from './native.ts'
 import { errorText } from './error-text.ts'
 import {
   acquireExclusiveLock,
@@ -64,6 +67,7 @@ import {
   resolvePublicAddress,
   validateUrl,
   type AddressResolver,
+  type WebNetworkError,
 } from './web-network.ts'
 
 export class BrowserOwnerError extends Schema.TaggedError<
@@ -103,10 +107,11 @@ const MAX_QUEUED_RENDERS = 64
 const ACTIVE_RENDERS = 4
 const BOOTSTRAP_BUDGET = Duration.seconds(10)
 const FIRST_CLIENT_GRACE = Duration.seconds(10)
+const EMPTY_OWNER_GRACE = Duration.seconds(120)
 const BROWSER_IDLE = Duration.minutes(3)
 const RENDER_BUDGET = Duration.seconds(40)
 const REVOKE_SETTLE = Duration.seconds(10)
-const DRAIN_INTERVAL = Duration.millis(200)
+const WATCH_FALLBACK_MS = 100
 
 const RequestId = Schema.String.pipe(
   Schema.check(Schema.isMaxLength(64)),
@@ -227,17 +232,88 @@ const decodeLocator = Schema.decodeUnknownResult(Schema.fromJsonString(LocatorSc
 const decodeBootstrap = Schema.decodeUnknownResult(BootstrapMessageSchema)
 const decodeBootstrapReply = Schema.decodeUnknownResult(BootstrapReplySchema)
 
-const installationPath = (): string => realpathSync(fileURLToPath(new URL('../', import.meta.url)))
+const installationPath = (): string => realpathSync(INSTALLATION_ROOT)
 
 const replyLimit = (maxHtmlChars: number): number => 3 * maxHtmlChars + 64 * 1024
 
 const frameOf = (text: string): Uint8Array => {
-  const payload = Buffer.from(text, 'utf8')
-  const framed = Buffer.alloc(4 + payload.length)
-  framed.writeUInt32BE(payload.length, 0)
-  payload.copy(framed, 4)
+  const byteLength = Buffer.byteLength(text, 'utf8')
+  const framed = Buffer.allocUnsafe(4 + byteLength)
+  framed.writeUInt32BE(byteLength, 0)
+  framed.write(text, 4, byteLength, 'utf8')
   return framed
 }
+
+const watchCondition = <A>(
+  directory: string,
+  budget: Duration.Duration,
+  check: () => { readonly done: boolean; readonly value: A }
+): Effect.Effect<A> =>
+  Effect.callback<A>(resume => {
+    let initial: { readonly done: boolean; readonly value: A }
+    try {
+      initial = check()
+    } catch (cause) {
+      resume(Effect.die(cause))
+      return
+    }
+    if (initial.done) {
+      resume(Effect.succeed(initial.value))
+      return
+    }
+    let settled = false
+    let watcher: FSWatcher | undefined
+    const cleanup = () => {
+      clearTimeout(deadline)
+      clearInterval(fallback)
+      if (watcher !== undefined) {
+        watcher.close()
+        watcher = undefined
+      }
+    }
+    const finish = (value: A) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resume(Effect.succeed(value))
+    }
+    const failCheck = (cause: unknown) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resume(Effect.die(cause))
+    }
+    const recheck = () => {
+      if (settled) return
+      try {
+        const current = check()
+        if (current.done) finish(current.value)
+      } catch (cause) {
+        failCheck(cause)
+      }
+    }
+    try {
+      watcher = watch(directory, () => recheck())
+      watcher.on('error', () => {
+        watcher?.close()
+        watcher = undefined
+      })
+    } catch {
+      watcher = undefined
+    }
+    const fallback = setInterval(recheck, WATCH_FALLBACK_MS)
+    const deadline = setTimeout(() => {
+      try {
+        finish(check().value)
+      } catch (cause) {
+        failCheck(cause)
+      }
+    }, Duration.toMillis(budget))
+    return Effect.sync(() => {
+      settled = true
+      cleanup()
+    })
+  })
 
 interface FrameChannel {
   readonly write: (text: string) => boolean
@@ -318,10 +394,17 @@ const privateSocketDirectory = (): string => {
 }
 
 const readLocator = (paths: BrowserProfilePaths): Locator | undefined => {
-  if (!existsSync(paths.locator)) return undefined
-  const info = lstatSync(paths.locator)
-  if (!info.isFile()) return undefined
-  const decoded = decodeLocator(readFileSync(paths.locator, 'utf8'))
+  const info = lstatSync(paths.locator, { throwIfNoEntry: false })
+  if (info === undefined || !info.isFile()) return undefined
+  let text: string
+  try {
+    text = readFileSync(paths.locator, 'utf8')
+  } catch (cause) {
+    if (typeof cause === 'object' && cause !== null && 'code' in cause && cause.code === 'ENOENT')
+      return undefined
+    throw cause
+  }
+  const decoded = decodeLocator(text)
   if (decoded._tag !== 'Success') return undefined
   return decoded.success.installation === installationPath() ? decoded.success : undefined
 }
@@ -400,18 +483,11 @@ export const makeSessionRenderer = Effect.fnUntraced(function* (options: {
 
   const awaitSupersession = (epoch: string | undefined): Effect.Effect<void> =>
     Effect.asVoid(
-      Effect.repeat(
-        Effect.sync(() => {
-          const locator = readLocator(paths)
-          return locator === undefined || locator.epoch !== epoch || !gateHeld(paths)
-        }),
-        {
-          schedule: Schedule.spaced(Duration.millis(100)).pipe(
-            Schedule.upTo({ duration: BOOTSTRAP_BUDGET })
-          ),
-          until: (superseded: boolean) => superseded,
-        }
-      )
+      watchCondition(paths.root, BOOTSTRAP_BUDGET, () => {
+        const locator = readLocator(paths)
+        const done = locator === undefined || locator.epoch !== epoch || !gateHeld(paths)
+        return { done, value: done }
+      })
     )
 
   const connect: Effect.Effect<Connection, BrowserOwnerError> = connecting.withPermits(1)(
@@ -626,8 +702,8 @@ const requireSettledOwner = (paths: BrowserProfilePaths): Effect.Effect<void, Br
 const gateHeld = (paths: BrowserProfilePaths): boolean => {
   try {
     privateBrowserDirectory(paths.root)
-    acquireExclusiveLock(paths.gate, 'held')()
-    return false
+    const probe = native().flockProbe(paths.gate, true)
+    return probe !== 'free' && probe !== 'missing'
   } catch {
     return true
   }
@@ -747,6 +823,7 @@ interface OwnerServeOptions {
   readonly browserIdle?: Duration.Duration
   readonly coordination?: CoordinationOptions
   readonly firstClientGrace?: Duration.Duration
+  readonly emptyOwnerGrace?: Duration.Duration
 }
 
 interface ShutdownBox {
@@ -764,7 +841,6 @@ interface LiveChrome {
 
 interface OwnerClient {
   readonly channel: FrameChannel
-  readonly active: Semaphore.Semaphore
   readonly renders: Map<string, Fiber.Fiber<void>>
   rendering: boolean
   closed: boolean
@@ -834,10 +910,140 @@ const runBrowserOwner = Effect.fnUntraced(function* (
   }
   const chromeLock = yield* Semaphore.make(1)
   const admin = yield* Semaphore.make(1)
-  const slots = yield* Semaphore.make(ACTIVE_RENDERS)
+  let availableSlots = ACTIVE_RENDERS
+  interface SlotWaiter {
+    readonly client: OwnerClient
+    readonly grant: Deferred.Deferred<void>
+    acquired: boolean
+    cancelled: boolean
+  }
+  const waitQueues = new Map<OwnerClient, SlotWaiter[]>()
+  const clientOrder: OwnerClient[] = []
+  const activePerClient = new Map<OwnerClient, number>()
+
+  const removeWaiter = (waiter: SlotWaiter): void => {
+    const queue = waitQueues.get(waiter.client)
+    if (queue === undefined) return
+    const idx = queue.indexOf(waiter)
+    if (idx !== -1) queue.splice(idx, 1)
+    if (queue.length === 0) {
+      waitQueues.delete(waiter.client)
+      const orderIdx = clientOrder.indexOf(waiter.client)
+      if (orderIdx !== -1) clientOrder.splice(orderIdx, 1)
+    }
+  }
+
+  const dispatchSlots = (): void => {
+    while (availableSlots > 0 && clientOrder.length > 0) {
+      let bestIndex = 0
+      const [firstClient] = clientOrder
+      if (firstClient === undefined) break
+      let bestActive = activePerClient.get(firstClient) ?? 0
+      for (let i = 1; i < clientOrder.length; i += 1) {
+        const candidateClient = clientOrder[i]
+        if (candidateClient === undefined) continue
+        const currentActive = activePerClient.get(candidateClient) ?? 0
+        if (currentActive < bestActive) {
+          bestActive = currentActive
+          bestIndex = i
+        }
+      }
+      const chosen = clientOrder[bestIndex]
+      if (chosen === undefined) break
+      const queue = waitQueues.get(chosen)
+      let next: SlotWaiter | undefined
+      if (queue !== undefined) {
+        while (queue.length > 0) {
+          const candidate = queue.shift()
+          if (candidate !== undefined && !candidate.cancelled) {
+            next = candidate
+            break
+          }
+        }
+      }
+      clientOrder.splice(bestIndex, 1)
+      if (queue !== undefined && queue.length > 0) clientOrder.push(chosen)
+      else waitQueues.delete(chosen)
+      if (next === undefined) continue
+      availableSlots -= 1
+      activePerClient.set(chosen, (activePerClient.get(chosen) ?? 0) + 1)
+      next.acquired = true
+      Deferred.doneUnsafe(next.grant, Exit.void)
+    }
+  }
+
+  const withFairSlot = <A, E>(
+    client: OwnerClient,
+    effect: Effect.Effect<A, E>
+  ): Effect.Effect<A, E> =>
+    Effect.uninterruptibleMask(restore =>
+      Effect.suspend(() => {
+        let acquired = false
+        let released = false
+        const releaseSlot = (): void => {
+          if (!acquired || released) return
+          released = true
+          const remaining = (activePerClient.get(client) ?? 1) - 1
+          if (remaining <= 0) activePerClient.delete(client)
+          else activePerClient.set(client, remaining)
+          availableSlots += 1
+          dispatchSlots()
+        }
+        if (availableSlots > 0 && clientOrder.length === 0) {
+          availableSlots -= 1
+          activePerClient.set(client, (activePerClient.get(client) ?? 0) + 1)
+          acquired = true
+          return restore(effect).pipe(Effect.ensuring(Effect.sync(releaseSlot)))
+        }
+        const grant = Deferred.makeUnsafe<void>()
+        const waiter: SlotWaiter = { client, grant, acquired: false, cancelled: false }
+        let queue = waitQueues.get(client)
+        if (queue === undefined) {
+          queue = []
+          waitQueues.set(client, queue)
+          clientOrder.push(client)
+        }
+        queue.push(waiter)
+        return restore(Deferred.await(grant)).pipe(
+          Effect.onInterrupt(() =>
+            Effect.sync(() => {
+              waiter.cancelled = true
+              removeWaiter(waiter)
+              if (waiter.acquired) {
+                acquired = true
+                releaseSlot()
+              }
+            })
+          ),
+          Effect.flatMap(() => {
+            acquired = true
+            return restore(effect).pipe(Effect.ensuring(Effect.sync(releaseSlot)))
+          })
+        )
+      })
+    )
+
   let live: LiveChrome | undefined
   let retained: { readonly release: () => void; readonly message: string } | undefined
   const retire = yield* Deferred.make<void>()
+  let emptyTimer: ReturnType<typeof setTimeout> | undefined
+  const clearEmptyTimer = (): void => {
+    if (emptyTimer === undefined) return
+    clearTimeout(emptyTimer)
+    emptyTimer = undefined
+  }
+  const scheduleEmptyRetire = (): void => {
+    clearEmptyTimer()
+    const graceMs = Duration.toMillis(options.emptyOwnerGrace ?? EMPTY_OWNER_GRACE)
+    if (graceMs <= 0) {
+      Deferred.doneUnsafe(retire, Exit.void)
+      return
+    }
+    emptyTimer = setTimeout(() => {
+      emptyTimer = undefined
+      if (clients.size === 0 && !state.draining) Deferred.doneUnsafe(retire, Exit.void)
+    }, graceMs)
+  }
 
   const closeChrome = Effect.fnUntraced(function* (
     beforeRelease: Effect.Effect<void> = Effect.void
@@ -888,10 +1094,37 @@ const runBrowserOwner = Effect.fnUntraced(function* (
     )
   })
 
+  const inFlightDns = new Map<string, Deferred.Deferred<string, WebNetworkError>>()
+  const resolveSingleflight = (hostname: string): Effect.Effect<string, WebNetworkError> =>
+    Effect.suspend(() => {
+      const key = hostname.toLowerCase()
+      const existing = inFlightDns.get(key)
+      if (existing !== undefined) return Deferred.await(existing)
+      return Effect.gen(function* () {
+        const current = inFlightDns.get(key)
+        if (current !== undefined) return yield* Deferred.await(current)
+        const pending = yield* Deferred.make<string, WebNetworkError>()
+        inFlightDns.set(key, pending)
+        yield* Effect.forkIn(
+          resolve(hostname).pipe(
+            Effect.onExit(outcome =>
+              Effect.sync(() => {
+                if (inFlightDns.get(key) === pending) inFlightDns.delete(key)
+                Deferred.doneUnsafe(pending, outcome)
+              })
+            ),
+            Effect.ignore
+          ),
+          ownerScope
+        )
+        return yield* Deferred.await(pending)
+      })
+    })
+
   const policy = {
     admit: (url: string) =>
       validateUrl(url).pipe(
-        Effect.flatMap(valid => resolve(valid.hostname)),
+        Effect.flatMap(valid => resolveSingleflight(valid.hostname)),
         Effect.asVoid
       ),
   }
@@ -1014,60 +1247,85 @@ const runBrowserOwner = Effect.fnUntraced(function* (
         if (!waiting) return
         waiting = false
         state.queued -= 1
+        notifyIdle()
       })
       const budget = Duration.millis(
         Math.max(1, Math.min(request.budgetMs, Duration.toMillis(RENDER_BUDGET)))
       )
-      return client.active
-        .withPermits(1)(
-          slots.withPermits(1)(
-            Effect.gen(function* () {
-              yield* leaveQueue
-              state.rendering += 1
-              return yield* Effect.ensuring(
-                renderOne(request.url, request.maxHtmlChars),
-                Effect.sync(() => {
-                  state.rendering -= 1
-                })
-              )
+      return withFairSlot(
+        client,
+        Effect.gen(function* () {
+          state.rendering += 1
+          return yield* Effect.ensuring(
+            Effect.andThen(leaveQueue, renderOne(request.url, request.maxHtmlChars)),
+            Effect.sync(() => {
+              state.rendering -= 1
+              notifyIdle()
             })
           )
-        )
-        .pipe(
-          Effect.timeoutOrElse({
-            duration: budget,
-            orElse: () =>
-              Effect.fail(
-                ownerFailure(
-                  'capacity',
-                  `Browser read timed out after ${Duration.toSeconds(budget)} seconds`
-                )
-              ),
+        })
+      ).pipe(
+        Effect.timeoutOrElse({
+          duration: budget,
+          orElse: () =>
+            Effect.fail(
+              ownerFailure(
+                'capacity',
+                `Browser read timed out after ${Duration.toSeconds(budget)} seconds`
+              )
+            ),
+        }),
+        Effect.match({
+          onFailure: (error: RenderFailure): OwnerReply => ({
+            type: 'failed',
+            requestId: request.requestId,
+            error,
           }),
-          Effect.match({
-            onFailure: (error: RenderFailure): OwnerReply => ({
-              type: 'failed',
-              requestId: request.requestId,
-              error,
-            }),
-            onSuccess: (page): OwnerReply => ({
-              type: 'rendered',
-              requestId: request.requestId,
-              page: { ...page, ...(page.status === undefined ? {} : { status: page.status }) },
-            }),
+          onSuccess: (page): OwnerReply => ({
+            type: 'rendered',
+            requestId: request.requestId,
+            page: { ...page, ...(page.status === undefined ? {} : { status: page.status }) },
           }),
-          Effect.ensuring(leaveQueue)
-        )
+        }),
+        Effect.ensuring(leaveQueue)
+      )
     })
 
+  const idleWaiters = new Set<() => void>()
+  const notifyIdle = (): void => {
+    if (state.rendering + state.queued !== 0 || idleWaiters.size === 0) return
+    const waiters = [...idleWaiters]
+    idleWaiters.clear()
+    for (const wake of waiters) wake()
+  }
+
   const drainRenders = (wait: Duration.Duration): Effect.Effect<boolean> =>
-    Effect.repeat(
-      Effect.sync((): boolean => state.rendering + state.queued === 0),
-      {
-        schedule: Schedule.spaced(DRAIN_INTERVAL).pipe(Schedule.upTo({ duration: wait })),
-        until: (idle: boolean) => idle,
+    Effect.callback<boolean>(resume => {
+      if (state.rendering + state.queued === 0) {
+        resume(Effect.succeed(true))
+        return
       }
-    )
+      let settled = false
+      const wake = () => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        idleWaiters.delete(wake)
+        resume(Effect.succeed(true))
+      }
+      idleWaiters.add(wake)
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        idleWaiters.delete(wake)
+        resume(Effect.succeed(state.rendering + state.queued === 0))
+      }, Duration.toMillis(wait))
+      return Effect.sync(() => {
+        settled = true
+        clearTimeout(timer)
+        idleWaiters.delete(wake)
+      })
+    })
 
   const revokeThroughOwner = (
     wait: Duration.Duration
@@ -1211,6 +1469,7 @@ const runBrowserOwner = Effect.fnUntraced(function* (
       socket.destroy()
       return
     }
+    clearEmptyTimer()
     const silent = setTimeout(() => socket.destroy(), Duration.toMillis(BOOTSTRAP_BUDGET))
     const bound: OwnerClient = {
       channel: readFrames(
@@ -1232,10 +1491,9 @@ const runBrowserOwner = Effect.fnUntraced(function* (
           clients.delete(bound)
           for (const fiber of bound.renders.values()) runFork(Fiber.interrupt(fiber))
           bound.renders.clear()
-          if (clients.size === 0 && state.everConnected) Deferred.doneUnsafe(retire, Exit.void)
+          if (clients.size === 0 && state.everConnected && !state.draining) scheduleEmptyRetire()
         }
       ),
-      active: Semaphore.makeUnsafe(1),
       renders: new Map(),
       rendering: false,
       closed: false,
@@ -1309,6 +1567,7 @@ const runBrowserOwner = Effect.fnUntraced(function* (
   ).pipe(
     Effect.ensuring(
       Effect.sync(() => {
+        clearEmptyTimer()
         state.draining = true
       }).pipe(Effect.andThen(chromeLock.withPermits(1)(Effect.asVoid(closeChrome()))))
     )
@@ -1398,7 +1657,7 @@ export const serveBrowserOwner = (options: OwnerServeOptions = {}): void => {
   )
 }
 
-const OWNER_ENTRY = new URL('./web-browser-owner.ts', import.meta.url)
+const OWNER_ENTRY = runtimeEntryUrl('web-browser-owner')
 
 export const makeOwnerBootstrap = (options: {
   readonly dataHome: string
@@ -1415,7 +1674,7 @@ export const makeOwnerBootstrap = (options: {
         detached: true,
         execArgv: [],
         stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
-        env: withCompileCache({ ...process.env, DEV_DATA_HOME: options.dataHome }),
+        env: withNativeAddon(withCompileCache({ ...process.env, DEV_DATA_HOME: options.dataHome })),
       })
     } catch (cause) {
       resume(Effect.fail(ownerFailure('bootstrap', errorText(cause))))
@@ -1486,12 +1745,14 @@ export const makeOwnerBootstrap = (options: {
     if (readLocator(paths) !== undefined) return 'published'
     return gateHeld(paths) ? 'held' : 'free'
   }
-  const awaitGateOutcome: Effect.Effect<GateOutcome> = Effect.repeat(Effect.sync(gateOutcome), {
-    schedule: Schedule.spaced(Duration.millis(100)).pipe(
-      Schedule.upTo({ duration: BOOTSTRAP_BUDGET })
-    ),
-    until: (outcome: GateOutcome) => outcome !== 'held',
-  })
+  const awaitGateOutcome: Effect.Effect<GateOutcome> = watchCondition(
+    paths.root,
+    BOOTSTRAP_BUDGET,
+    () => {
+      const outcome = gateOutcome()
+      return { done: outcome !== 'held', value: outcome }
+    }
+  )
   const heldWithoutOwner = ownerFailure(
     'bootstrap',
     'Dev locked browser startup but no browser service was ready within ten seconds'
@@ -1535,14 +1796,4 @@ export const makeOwnerBootstrap = (options: {
   }
 }
 
-const isMainModule = (): boolean => {
-  const [, argument] = process.argv
-  if (argument === undefined) return false
-  try {
-    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(argument)
-  } catch {
-    return false
-  }
-}
-
-if (isMainModule()) serveBrowserOwner()
+if (isMainEntry('web-browser-owner')) serveBrowserOwner()

@@ -5,7 +5,6 @@ import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
 import * as Fiber from 'effect/Fiber'
 import * as FiberSet from 'effect/FiberSet'
-import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
 import type * as Scope from 'effect/Scope'
 import * as Semaphore from 'effect/Semaphore'
@@ -16,12 +15,11 @@ import {
   lstatSync,
   existsSync,
   openSync,
-  readSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs'
-import { StringDecoder } from 'node:string_decoder'
-import { basename, resolve } from 'node:path'
+import { resolve } from 'node:path'
 import type {
   AgentSessionRuntime,
   BashOperations,
@@ -32,6 +30,7 @@ import type {
   ProjectTrustContext,
   SessionManager,
   ToolCallEventResult,
+  UserBashEventResult,
   WriteOperations,
 } from '@earendil-works/pi-coding-agent'
 import type { ReplacedSessionContext } from '../node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/types.js'
@@ -42,8 +41,6 @@ import {
   WorkspaceCommandError,
   formatSweepReceipt,
   isReleaseCommand,
-  joinedTaskNote,
-  joinedTaskNotice,
   notResumableText,
   parseWorkspaceCommand,
   pausedTaskQuestion,
@@ -53,15 +50,12 @@ import {
   runReadOnlyWorkspaceCommand,
   type ResumeCandidate,
   type WorkspaceCommandResult,
-  type WorkspaceReport,
 } from './workspace-command.ts'
 import {
   HANDOFF_MESSAGE,
   blockedAccess,
   blockedByMismatch,
   type BlockedConversation,
-  joinDetails,
-  type JoinDetails,
   notDoneWhileBlocked,
   RECEIPT_ENTRY,
   REFUSAL_ENTRY,
@@ -79,7 +73,6 @@ import {
   scopedGrantOf,
   WorkspaceError,
   type WorkspaceId,
-  type PausedTask,
   type ScopedContinuation,
   type ScopedOutcome,
   type SweepReceipt,
@@ -87,10 +80,12 @@ import {
   type WorkspaceBinding,
   type BoundConversation,
   type WorkspaceConversation,
+  type WorkspaceExecution,
   type WorkspaceGrant,
   type WorkspaceAuthorization,
   type WorkspaceHandoff,
   type WorkspaceLifecycle,
+  type WorkspaceSelection,
   type WriteOperation,
 } from './workspace-domain.ts'
 import { makeWorkspaceTool, type PublicationDestinations } from './workspace-tool.ts'
@@ -103,7 +98,7 @@ import {
   isWithin,
 } from './workspace-paths.ts'
 import { hasErrorCode } from './workspace-platform.ts'
-import { makeWorkspaceShell } from './workspace-shell.ts'
+import { leadShellExecution, makeWorkspaceShell } from './workspace-shell.ts'
 import { isIntegratedCodemode, isIntegratedReader, orbToolAccess } from './integrated-tools.ts'
 
 export class WorkspaceHostError extends Schema.TaggedError<
@@ -116,7 +111,6 @@ export interface WorkspaceHostOptions {
   readonly attachment: WorkspaceAttachment
   readonly dataHome: string
   readonly openSessionManager: (sessionFile: string, cwdOverride?: string) => SessionManager
-  readonly resolveImportPath: (input: string) => string
   readonly orbMode?: boolean
   readonly onParkingChange?: () => void
 }
@@ -130,6 +124,7 @@ export interface RuntimeWorkspace {
 export interface WorkspaceHost {
   readonly extensionFactory: (api: ExtensionAPI) => void
   readonly attachment: WorkspaceAttachment
+  readonly delegatedCwds: readonly string[]
   readonly shellOperations: BashOperations
   readonly writeOperations: WriteOperations
   readonly editOperations: EditOperations
@@ -203,6 +198,10 @@ interface Replacement {
   blocking: boolean
 }
 
+type ReplacementIntent =
+  | { readonly kind: 'new'; readonly selection?: WorkspaceSelection }
+  | { readonly kind: 'fork'; readonly cwd: string }
+
 type ChangeOutcome = 'confirmed' | 'cancelled' | 'unconfirmed'
 
 const changeOutcome = (changed: boolean, unchanged: boolean): ChangeOutcome => {
@@ -217,24 +216,32 @@ const dismissedQuestionRefusal: RefusedAdmission = {
     'The question about the paused task in this checkout was dismissed, so the operation was not executed and nothing changed. The next write asks again.',
 }
 
-const settleRefusedWrite = (
+const settleRefusedOperation = (
   attachment: WorkspaceAttachment,
   grant: WorkspaceGrant,
-  context: ExtensionContext,
-  toolName: string
+  context: ExtensionContext | undefined,
+  toolName: string,
+  kind: 'native-file-write' | 'opaque'
 ): Effect.Effect<void> =>
-  attachment.reportExecution(grant, { kind: 'operation-completed' }).pipe(
-    Effect.asVoid,
-    Effect.catch(settleError =>
-      Effect.sync(() =>
-        notify(
-          context,
-          `Dev could not close the refused ${toolName} call: ${settleError.message}`,
-          'error'
+  attachment
+    .reportExecution(
+      grant,
+      kind === 'opaque'
+        ? { kind: 'launch-failed', reason: 'The shell command did not run' }
+        : { kind: 'operation-completed' }
+    )
+    .pipe(
+      Effect.asVoid,
+      Effect.catch(settleError =>
+        Effect.sync(() =>
+          notify(
+            context,
+            `Dev could not close the refused ${toolName} call: ${settleError.message}`,
+            'error'
+          )
         )
       )
     )
-  )
 
 const endRun = (context: ExtensionContext, purpose: string): void => {
   try {
@@ -270,44 +277,6 @@ interface ConversationIdentity {
 
 const hostFailure = (message: string) => new WorkspaceHostError({ message })
 const WRITE_ADMISSION_CHANGED = 'the checkout changed before the write'
-const decodeSessionLine = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown))
-const decodeSessionHeader = Schema.decodeUnknownOption(
-  Schema.Struct({
-    type: Schema.Literal('session'),
-    id: Schema.String,
-    cwd: Schema.optional(Schema.String),
-  })
-)
-
-const SESSION_HEADER_CHUNK_BYTES = 64 * 1024
-const headerCwd = (line: string): string | undefined => {
-  const entry = decodeSessionLine(line)
-  if (Option.isNone(entry) || !entry.value) return undefined
-  const header = decodeSessionHeader(entry.value)
-  return Option.isSome(header) ? (header.value.cwd ?? process.cwd()) : undefined
-}
-const sessionFileCwd = (file: string): string => {
-  const fd = openSync(file, 'r')
-  try {
-    const chunk = Buffer.allocUnsafe(SESSION_HEADER_CHUNK_BYTES)
-    const decoder = new StringDecoder('utf8')
-    let buffered = ''
-    for (;;) {
-      const count = readSync(fd, chunk, 0, chunk.length, null)
-      const ended = count === 0
-      buffered += ended ? decoder.end() : decoder.write(chunk.subarray(0, count))
-      const lines = buffered.split('\n')
-      buffered = ended ? '' : (lines.pop() ?? '')
-      for (const line of lines) {
-        const cwd = headerCwd(line)
-        if (cwd !== undefined) return cwd
-      }
-      if (ended) return process.cwd()
-    }
-  } finally {
-    closeSync(fd)
-  }
-}
 
 const piCall = <A>(call: () => Promise<A>): Effect.Effect<A> => Effect.promise(call)
 const NO_SESSION_FILE = 'Dev needs a saved Pi session file for this conversation'
@@ -386,20 +355,15 @@ const notify = (
 const display = (
   api: ExtensionAPI,
   context: ExtensionContext,
-  {
-    text,
-    report,
-    join,
-  }: Pick<WorkspaceCommandResult, 'text' | 'report'> & { readonly join?: JoinDetails }
+  { text, report }: Pick<WorkspaceCommandResult, 'text' | 'report'>
 ): void => {
   if (context.hasUI) {
-    const details: WorkspaceReport | JoinDetails | undefined = report ?? join
     api.sendMessage(
       {
         customType: WORKSPACE_MESSAGE,
         content: report === undefined ? text : reportText(report),
         display: true,
-        ...(details === undefined ? {} : { details }),
+        ...(report === undefined ? {} : { details: report }),
       },
       { triggerTurn: false }
     )
@@ -453,10 +417,7 @@ const alreadyWorksFor = (taskId: WorkspaceId, binding: WorkspaceBinding): string
 const handoffTurnEndNotice = (handoff: WorkspaceHandoff): string =>
   `Ending the turn to switch checkouts: ${handoff.reason}.`
 
-export const keptConversationGuidance = (
-  sessionFile: string,
-  scope: 'workspace' | 'import' = 'workspace'
-): string => {
+export const keptConversationGuidance = (sessionFile: string): string => {
   let fileState: string
   try {
     const stat = lstatSync(sessionFile)
@@ -469,11 +430,7 @@ export const keptConversationGuidance = (
       ? `No conversation file currently exists at: ${sessionFile}`
       : `The conversation file state could not be verified; dev did not modify it: ${sessionFile}`
   }
-  const nextAction =
-    scope === 'workspace'
-      ? 'Resolve the reported refusal before retrying this conversation. A new conversation does not bypass repository identity checks.'
-      : 'Resolve the session import refusal before retrying; dev did not modify the source file.'
-  return `${fileState}\n${nextAction}`
+  return `${fileState}\nResolve the reported refusal before retrying this conversation. A new conversation does not bypass repository identity checks.`
 }
 
 type ToolEffect =
@@ -486,11 +443,13 @@ type ToolEffect =
   | 'web-read'
   | 'codemode'
 
+const READ_BUILTIN_TOOLS = new Set(['read', 'grep', 'find', 'ls'])
+
 export function toolEffect(tool: HostToolInfo | undefined): ToolEffect | undefined {
   if (!tool) return undefined
   if (orbToolAccess(tool) !== undefined) return 'orb-remote'
   const { source, path } = tool.sourceInfo
-  if (source === 'builtin' && ['read', 'grep', 'find', 'ls'].includes(tool.name)) return 'read'
+  if (source === 'builtin' && READ_BUILTIN_TOOLS.has(tool.name)) return 'read'
   if (source === 'sdk' && path === '<sdk:bash>') return 'workspace-shell'
   if (source === 'sdk' && (path === '<sdk:write>' || path === '<sdk:edit>')) return 'native-write'
   if (source === 'inline' && path === '<inline:dev:work>' && tool.name === 'work')
@@ -502,11 +461,17 @@ export function toolEffect(tool: HostToolInfo | undefined): ToolEffect | undefin
   return undefined
 }
 
-function getToolInfo(api: ExtensionAPI, toolName: string): HostToolInfo | undefined {
-  return api
-    .getAllTools()
-    .filter(tool => tool.name === toolName)
-    .at(-1)
+const resolveToolEffect = (api: ExtensionAPI, toolName: string): ToolEffect | undefined =>
+  toolEffect(api.getAllTools().find(tool => tool.name === toolName))
+
+const canonicalShellCwd = (cwd: string): string => {
+  const resolved = resolve(cwd)
+  try {
+    return realpathSync(resolved)
+  } catch (cause) {
+    if (hasErrorCode(cause, 'ENOENT') || hasErrorCode(cause, 'ENOTDIR')) return resolved
+    throw cause
+  }
 }
 
 const workspaceConversation = (
@@ -519,11 +484,6 @@ const workspaceConversation = (
     return Effect.succeed({ sessionId: manager.getSessionId(), sessionFile, dataHome })
   })
 
-const replacementSweepFailure = (reason: string): SweepReceipt => ({
-  moment: 'replacement',
-  rows: [{ kind: 'sweep-failure', reason }],
-})
-
 const withdraw = (source: WorkspaceAttachment, handoff: WorkspaceHandoff) =>
   source
     .handoff(handoff, () => Effect.succeed('cancelled' as const))
@@ -533,12 +493,14 @@ type UnwrittenConversation = Pick<SessionManager, 'getHeader' | 'getEntries' | '
 const writeUnwrittenConversation = (
   outgoing: UnwrittenConversation,
   sessionFile: string,
-  reopen: (sessionFile: string) => Pick<SessionManager, 'getSessionId'>
+  reopen: (sessionFile: string) => Pick<SessionManager, 'getSessionId'>,
+  cwdOverride?: string
 ): void => {
   if (existsSync(sessionFile)) return
   const header = outgoing.getHeader()
   if (header === null) throw new Error('Pi holds no session header for the conversation')
-  const lines = [header, ...outgoing.getEntries()].map(entry => `${JSON.stringify(entry)}\n`)
+  const writtenHeader = cwdOverride === undefined ? header : { ...header, cwd: cwdOverride }
+  const lines = [writtenHeader, ...outgoing.getEntries()].map(entry => `${JSON.stringify(entry)}\n`)
   const fd = openSync(sessionFile, 'wx')
   try {
     try {
@@ -568,14 +530,18 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
   let activeManager: SessionManager | undefined
   let runtime: AgentSessionRuntime | undefined
   let currentContext: ExtensionContext | undefined
-  let startedSessionId: string | undefined
   let currentApi: ExtensionAPI | undefined
 
   let closed = false
   let quitting = false
   let pending: PendingTransition | undefined
   let replacement: Replacement | undefined
+  let replacementIntent: ReplacementIntent | undefined
   let hold: Hold | undefined
+  const sessionDelegatedCwds = new Set<string>()
+  const rememberDelegatedCwds = (attachment: WorkspaceAttachment): void => {
+    for (const cwd of attachment.delegatedCwds) sessionDelegatedCwds.add(cwd)
+  }
   const isBlocked = (): boolean =>
     hold !== undefined || pending !== undefined || replacement?.blocking === true
   const updateAccess = (change: () => void): void => {
@@ -653,6 +619,57 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
   const preservedInput: string[] = []
   const readerWarnings = new Map<string, string>()
   let writerWarned = false
+  const checkoutRoots = new Map<string, string>()
+  const resolveCheckoutRoot = Effect.fnUntraced(function* (binding: WorkspaceBinding) {
+    const key = `${binding.workspaceId}\0${binding.cwd}`
+    const cached = checkoutRoots.get(key)
+    if (cached !== undefined) return cached
+    const resolved = yield* repositoryRoot.resolve(binding.cwd)
+    if (resolved !== undefined) checkoutRoots.set(key, resolved)
+    return resolved
+  })
+  interface PendingShellAdmission {
+    readonly toolCallId: string
+    readonly cwd: string
+    readonly attachment: WorkspaceAttachment
+    readonly execution: WorkspaceExecution
+    readonly grant: WorkspaceGrant
+  }
+  const pendingShellAdmissions: PendingShellAdmission[] = []
+  const consumePendingShell = (
+    attachment: WorkspaceAttachment,
+    cwd: string
+  ): PendingShellAdmission | undefined => {
+    const resolvedCwd = canonicalShellCwd(cwd)
+    const index = pendingShellAdmissions.findIndex(
+      entry => entry.attachment === attachment && entry.cwd === resolvedCwd
+    )
+    if (index === -1) return undefined
+    const [matched] = pendingShellAdmissions.splice(index, 1)
+    return matched
+  }
+  const settleUnconsumedShell = (
+    toolCallId: string,
+    context: ExtensionContext
+  ): Effect.Effect<void> =>
+    Effect.suspend(() => {
+      const index = pendingShellAdmissions.findIndex(entry => entry.toolCallId === toolCallId)
+      if (index === -1) return Effect.void
+      const [unconsumed] = pendingShellAdmissions.splice(index, 1)
+      return unconsumed === undefined
+        ? Effect.void
+        : settleRefusedOperation(unconsumed.attachment, unconsumed.grant, context, 'bash', 'opaque')
+    })
+  const settleAllPendingShells = Effect.suspend(() => {
+    if (pendingShellAdmissions.length === 0) return Effect.void
+    const remaining = pendingShellAdmissions.splice(0)
+    return Effect.forEach(
+      remaining,
+      entry =>
+        settleRefusedOperation(entry.attachment, entry.grant, currentContext, 'bash', 'opaque'),
+      { concurrency: 'unbounded', discard: true }
+    )
+  })
 
   const runPromise = Effect.runPromiseWith(yield* Effect.context<PublicationDestinations>())
   const nativeWrites = makeNativeWrites({
@@ -662,6 +679,13 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
   const shell = yield* makeWorkspaceShell((cwd, executionOf) =>
     Effect.suspend(() => {
       const attachment = activeAttachment
+      const preadmitted = consumePendingShell(attachment, cwd)
+      if (preadmitted !== undefined)
+        return Effect.succeed({
+          attachment: preadmitted.attachment,
+          execution: preadmitted.execution,
+          scoped: { kind: 'ready' as const, grant: preadmitted.grant },
+        })
       const execution = executionOf(attachment)
       return attachment
         .authorize({ kind: 'write', cwd, scoped: { kind: 'opaque', execution, cwd } })
@@ -685,22 +709,6 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
 
   const runDeferred = (effect: Effect.Effect<void>) =>
     runInBackground(Effect.yieldNow.pipe(Effect.andThen(effect)))
-
-  const importOutsideCheckout = Effect.fnUntraced(function* (
-    source: string,
-    cwdOverride: string | undefined
-  ): Effect.fn.Return<string | undefined> {
-    const cwd =
-      cwdOverride ??
-      (yield* Effect.try({ try: () => sessionFileCwd(source), catch: () => undefined }).pipe(
-        Effect.orElseSucceed(() => undefined)
-      ))
-    if (cwd === undefined) return undefined
-    const resolved = options.resolveImportPath(cwd)
-    if (!(yield* Effect.sync(() => existsSync(resolved)))) return undefined
-    if ((yield* repositoryRoot.resolve(resolved)) !== undefined) return undefined
-    return `The session was not imported: its working directory is not inside a Git checkout: ${resolved}\n${keptConversationGuidance(source, 'import')}`
-  })
 
   const showSweep = (receipt: SweepReceipt): void => {
     if (currentApi === undefined || !currentContext?.hasUI) {
@@ -742,16 +750,9 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
   }
   followSweeps(options.attachment)
 
-  let replacementReceipt: SweepReceipt | undefined
-  const showReplacementReceipt = (sessionId: string): void => {
-    const receipt = replacementReceipt
-    if (receipt === undefined || activeConversation.sessionId !== sessionId) return
-    replacementReceipt = undefined
-    if (receipt.rows.length > 0) showSweep(receipt)
-  }
-
   const closeAttachmentOnce = (attachment: WorkspaceAttachment) =>
     Effect.suspend(() => {
+      rememberDelegatedCwds(attachment)
       if (closedAttachments.has(attachment)) return Effect.void
       closedAttachments.add(attachment)
       const withdrawal = withdrawals.get(attachment)
@@ -909,6 +910,7 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
         capturePendingInput(transition.surface)
         yield* assertSessionIdle
         yield* shell.stop
+        yield* settleAllPendingShells
         if (pending !== transition || quitting) return
         const identity = yield* currentSessionIdentity
         const outgoing = runtime?.session.sessionManager
@@ -1060,16 +1062,6 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     endRun(context, 'switching checkouts')
   }
 
-  const showJoin = (context: ExtensionContext, task: PausedTask): void => {
-    const api = currentApi
-    if (api !== undefined)
-      try {
-        display(api, context, { text: joinedTaskNote(task), join: joinDetails(task) })
-        return
-      } catch {}
-    notify(context, joinedTaskNotice(task))
-  }
-
   const endRunForDismissal = (context: ExtensionContext): void => {
     if (!armedDismissalEnd) return
     armedDismissalEnd = false
@@ -1110,8 +1102,6 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
         reservationId: task.reservationId,
         reservationRevision: task.reservationRevision,
       })
-      if (admitted.kind === 'ready' && admitted.grant.taskId === task.taskId)
-        showJoin(context, task)
     }
     return admitted
   })
@@ -1129,6 +1119,21 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
       answerPausedTask(attachment, operation, context, origin)
     )
   })
+
+  const recordReviewRefusal = (error: unknown, origin: 'tool-call' | 'user-bash'): boolean => {
+    const endsTurn = error instanceof WorkspaceError && error.outcome === 'review-required'
+    if (endsTurn) {
+      const refusal: RefusalDetails = {
+        kind: 'refusal',
+        reason: errorText(error),
+        endedTurn: origin === 'tool-call',
+        next: '/workspace shows the state and its next action.',
+      }
+      if (refusal.endedTurn) armedReviewEnd = refusal
+      else showRefusal(refusal)
+    }
+    return endsTurn
+  }
 
   const authorization = Effect.fnUntraced(
     function* (
@@ -1179,17 +1184,7 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
         Effect.sync((): Admission => {
           const error = Cause.squash(cause)
           const reason = `The call did not run: ${errorText(error)}`
-          const endsTurn = error instanceof WorkspaceError && error.outcome === 'review-required'
-          if (endsTurn) {
-            const refusal: RefusalDetails = {
-              kind: 'refusal',
-              reason: errorText(error),
-              endedTurn: origin === 'tool-call',
-              next: '/workspace shows the state and its next action.',
-            }
-            if (refusal.endedTurn) armedReviewEnd = refusal
-            else showRefusal(refusal)
-          }
+          const endsTurn = recordReviewRefusal(error, origin)
           return { kind: 'refused', endsTurn, reason }
         })
       )
@@ -1229,7 +1224,13 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     if (mismatch) {
       holdAccess('mismatch')
       if (within !== undefined && scoped !== undefined && !(scoped instanceof WorkspaceError))
-        yield* settleRefusedWrite(admitted.attachment, scoped, context, within.toolName)
+        yield* settleRefusedOperation(
+          admitted.attachment,
+          scoped,
+          context,
+          within.toolName,
+          within.operation.kind
+        )
       return { kind: 'refused', refusal: { block: true, terminate: true, reason: mismatch } }
     }
     return { kind: 'admitted', attachment: admitted.attachment, grant: admitted.grant, scoped }
@@ -1259,7 +1260,7 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     function* (event: HostToolCallEvent, context: ExtensionContext) {
       const attachment = activeAttachment
       const { binding } = attachment
-      const checkout = yield* repositoryRoot.resolve(binding.cwd)
+      const checkout = yield* resolveCheckoutRoot(binding)
       if (checkout === undefined) return yield* hostFailure('Cannot identify the current checkout')
       const scope = {
         checkout,
@@ -1354,7 +1355,13 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
         if (scoped instanceof WorkspaceError) return yield* scoped
         if (scoped === undefined) return yield* hostFailure(WRITE_ADMISSION_CHANGED)
         if (writer.attachment !== attachment) {
-          yield* settleRefusedWrite(writer.attachment, scoped, context, event.toolName)
+          yield* settleRefusedOperation(
+            writer.attachment,
+            scoped,
+            context,
+            event.toolName,
+            'native-file-write'
+          )
           return yield* hostFailure(WRITE_ADMISSION_CHANGED)
         }
         operationGrant = scoped
@@ -1368,7 +1375,13 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
         })
         .pipe(
           Effect.tapError(() =>
-            settleRefusedWrite(attachment, operationGrant, context, event.toolName)
+            settleRefusedOperation(
+              attachment,
+              operationGrant,
+              context,
+              event.toolName,
+              'native-file-write'
+            )
           )
         )
       return undefined
@@ -1403,7 +1416,7 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
         terminate: true,
         reason: blockedNow('the tool did not run'),
       })
-    const effect = toolEffect(getToolInfo(api, event.toolName))
+    const effect = resolveToolEffect(api, event.toolName)
     switch (effect) {
       case undefined:
         return Effect.succeed({
@@ -1418,10 +1431,50 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
       case 'read':
       case 'workspace-tool':
         return admitRead(event.toolCallId, context)
-      case 'workspace-shell':
-        return Effect.map(admitWriter(context), writer =>
-          writer.kind === 'refused' ? writer.refusal : undefined
+      case 'workspace-shell': {
+        const execution = leadShellExecution(activeAttachment)
+        return Effect.flatMap(
+          admitWriter(context, {
+            toolName: event.toolName,
+            operation: { kind: 'opaque', execution, cwd: context.cwd },
+          }),
+          writer => {
+            if (writer.kind === 'refused') return Effect.succeed(writer.refusal)
+            if (writer.scoped instanceof WorkspaceError) {
+              const endsTurn = recordReviewRefusal(writer.scoped, 'tool-call')
+              return Effect.succeed({
+                block: true,
+                ...(endsTurn ? { terminate: true } : {}),
+                reason: `The call did not run: ${writer.scoped.message}`,
+              })
+            }
+            if (writer.scoped !== undefined) {
+              if (writer.attachment !== activeAttachment)
+                return settleRefusedOperation(
+                  writer.attachment,
+                  writer.scoped,
+                  context,
+                  event.toolName,
+                  'opaque'
+                ).pipe(
+                  Effect.as({
+                    block: true,
+                    reason:
+                      'The call did not run: the checkout changed before the command started.',
+                  })
+                )
+              pendingShellAdmissions.push({
+                toolCallId: event.toolCallId,
+                cwd: canonicalShellCwd(context.cwd),
+                attachment: writer.attachment,
+                execution,
+                grant: writer.scoped,
+              })
+            }
+            return Effect.undefined
+          }
         )
+      }
       case 'native-write':
         return admitNativeWrite(event, context)
       default: {
@@ -1434,10 +1487,17 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
   const attachForManager = Effect.fnUntraced(function* (
     manager: SessionManager,
     cwd: string,
-    existing?: WorkspaceAttachment
+    existing?: WorkspaceAttachment,
+    selection?: WorkspaceSelection
   ) {
     const conversation = yield* workspaceConversation(manager, options.dataHome)
-    const attachment = existing ?? (yield* authority.attach({ conversation, cwd }))
+    const attachment =
+      existing ??
+      (yield* authority.attach({
+        conversation,
+        cwd,
+        ...(selection === undefined ? {} : { selection }),
+      }))
     if (attachment !== activeAttachment) preparedAttachments.add(attachment)
     followSweeps(attachment)
     const effectiveCwd = attachment.binding.cwd
@@ -1445,8 +1505,23 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     if (
       resolve(effectiveCwd) !== resolve(cwd) ||
       resolve(manager.getCwd()) !== resolve(effectiveCwd)
-    )
+    ) {
+      if (!existsSync(conversation.sessionFile))
+        yield* Effect.try({
+          try: () =>
+            writeUnwrittenConversation(
+              manager,
+              conversation.sessionFile,
+              options.openSessionManager,
+              effectiveCwd
+            ),
+          catch: cause =>
+            hostFailure(
+              `This conversation has no message yet, and its file could not be written for the checkout root: ${errorText(cause)}`
+            ),
+        })
       reopened = options.openSessionManager(conversation.sessionFile, effectiveCwd)
+    }
     if (!sameConversation(identityOf(reopened), conversation))
       return yield* hostFailure('Reopened Pi SessionManager changed conversation identity')
     return { attachment, manager: reopened, cwd: effectiveCwd }
@@ -1462,9 +1537,6 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     if (!file) return yield* hostFailure(NO_SESSION_FILE)
     let manager = input.sessionManager
     const key = sessionKey(file, identity.sessionId)
-    const parent = manager.getHeader()?.parentSession
-    const forkOfActive =
-      parent !== undefined && conversationFile(parent) === activeConversation.sessionFile
     const reopenTarget = pendingReopen
     const unwritten =
       reopenTarget !== undefined &&
@@ -1492,12 +1564,16 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     }
     const staged = stagedAttachments.get(key)
     const canReuse = !reopen && !staged && isBoundTo(activeConversation, identity)
-    if (!reopen && !staged && !canReuse && !forkOfActive) yield* sweepLeavingWorkspaces(file)
+    const intent = !reopen && !staged && !canReuse ? replacementIntent : undefined
+    const continuingSelection = intent?.kind === 'new' ? intent.selection : undefined
+    if (continuingSelection !== undefined) yield* closeAttachmentOnce(activeAttachment)
+    const targetCwd = intent?.kind === 'fork' ? intent.cwd : input.cwd
 
     const resolved = yield* attachForManager(
       manager,
-      forkOfActive ? activeAttachment.binding.cwd : input.cwd,
-      staged ?? (canReuse ? activeAttachment : undefined)
+      targetCwd,
+      staged ?? (canReuse ? activeAttachment : undefined),
+      continuingSelection
     )
     if (staged) stagedAttachments.delete(key)
     if (
@@ -1513,34 +1589,6 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     }
   })
 
-  const sweepLeavingWorkspaces = Effect.fnUntraced(function* (arrivingSessionFile: string) {
-    const leaving = activeAttachment
-    const { binding, delegatedCwds } = leaving
-    const closing = yield* Effect.exit(closeAttachmentOnce(leaving))
-    if (Exit.isFailure(closing)) {
-      replacementReceipt = replacementSweepFailure(
-        `Could not close the previous conversation's checkout access. Automatic cleanup did not run: ${errorText(Cause.squash(closing.cause))}`
-      )
-      return
-    }
-    replacementReceipt = yield* authority
-      .sweep({
-        moment: 'replacement',
-        anchorWorkspaceId: binding.workspaceId,
-        delegatedCwds,
-        occupiedPaths: [process.cwd(), binding.conversation.sessionFile, arrivingSessionFile],
-      })
-      .pipe(
-        Effect.catch(error =>
-          Effect.succeed(
-            replacementSweepFailure(
-              `Automatic cleanup failed; nothing was released: ${error.message}`
-            )
-          )
-        )
-      )
-  })
-
   const commitRuntime = Effect.fnUntraced(function* (attachment: WorkspaceAttachment) {
     const previous = activeAttachment
     const nextIdentity = attachment.binding.conversation
@@ -1552,8 +1600,6 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     activeConversation = nextIdentity
     activeManager = runtime?.session.sessionManager
     if (previous !== attachment && !continuing) yield* closeAttachmentOnce(previous)
-    if (startedSessionId === undefined || startedSessionId === nextIdentity.sessionId)
-      showReplacementReceipt(nextIdentity.sessionId)
     const owner = replacement
     if (owner !== undefined && !continuing) {
       const expectedId = nextIdentity.sessionId
@@ -1585,37 +1631,41 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     if (yield* refusedWhileSwitching) return { cancelled: true }
     const owner = beginReplacement()
     return yield* Effect.onExit(replace, exit =>
-      Effect.sync(() =>
+      Effect.sync(() => {
+        if (replacement === owner) replacementIntent = undefined
         settleReplacement(
           owner,
           changeOutcome(Exit.isSuccess(exit) && !exit.value.cancelled, !owner.blocking)
         )
-      )
-    )
-  })
-  const importConversation = Effect.fnUntraced(function* (
-    rawSwitch: AgentSessionRuntime['switchSession'],
-    rawImport: AgentSessionRuntime['importFromJsonl'],
-    inputPath: string,
-    cwdOverride: string | undefined
-  ) {
-    const source = options.resolveImportPath(inputPath)
-    const sessionDir = runtime?.session.sessionManager.getSessionDir()
-
-    const stored =
-      sessionDir !== undefined &&
-      resolve(sessionDir, basename(source)) === source &&
-      (yield* Effect.sync(() => existsSync(source)))
-    if (stored) return yield* switchSession(rawSwitch, source, undefined)
-    return yield* guardedReplacement(
-      Effect.gen(function* () {
-        const refusal = yield* importOutsideCheckout(source, cwdOverride)
-        if (refusal === undefined) return yield* piCall(() => rawImport(inputPath, cwdOverride))
-        notify(currentContext, refusal, 'warning')
-        return { cancelled: true }
       })
     )
   })
+  const startNewSession = (
+    rawNew: AgentSessionRuntime['newSession'],
+    newOptions: Parameters<AgentSessionRuntime['newSession']>[0]
+  ) =>
+    guardedReplacement(
+      Effect.gen(function* () {
+        const leaving = activeAttachment
+        const { taskId, workspaceId } = leaving.binding
+        if (taskId !== undefined) {
+          const ready = yield* Effect.exit(leaving.canContinue)
+          if (Exit.isFailure(ready)) {
+            notify(
+              currentContext,
+              `The session was not replaced: ${errorText(Cause.squash(ready.cause))}`,
+              'warning'
+            )
+            return { cancelled: true }
+          }
+        }
+        replacementIntent =
+          taskId === undefined
+            ? { kind: 'new' }
+            : { kind: 'new', selection: { taskId, workspaceId, preserveCwd: true } }
+        return yield* piCall(() => rawNew(newOptions))
+      })
+    )
 
   const switchSession = Effect.fnUntraced(function* (
     rawSwitch: AgentSessionRuntime['switchSession'],
@@ -1709,6 +1759,7 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     closed = true
     if (reached(pending, 'switch-started')) return
     yield* nativeWrites.settle
+    yield* settleAllPendingShells
     yield* shell.stop
     for (const attachment of stagedAttachments.values()) yield* closeAttachmentOnce(attachment)
     stagedAttachments.clear()
@@ -1721,6 +1772,7 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     if (reason === 'quit') quitting = true
     else if (reason !== 'reload' && replacement !== undefined) blockForReplacement(replacement)
     yield* nativeWrites.settle
+    yield* settleAllPendingShells
     if (reason !== 'reload') yield* shell.stop
     if (reason !== 'quit') return
     if (reached(pending, 'switch-started')) return
@@ -1869,6 +1921,9 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     get attachment() {
       return activeAttachment
     },
+    get delegatedCwds() {
+      return [...new Set([...sessionDelegatedCwds, ...activeAttachment.delegatedCwds])]
+    },
     shellOperations: shell.operations,
     writeOperations: nativeWrites.writeOperations,
     editOperations: nativeWrites.editOperations,
@@ -1902,25 +1957,27 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
       nextRuntime.switchSession = (sessionFile, switchOptions) =>
         runPromise(switchSession(rawSwitch, sessionFile, switchOptions))
       const rawNew = nextRuntime.newSession.bind(nextRuntime)
-      nextRuntime.newSession = newOptions =>
-        runPromise(guardedReplacement(piCall(() => rawNew(newOptions))))
+      nextRuntime.newSession = newOptions => runPromise(startNewSession(rawNew, newOptions))
       const rawFork = nextRuntime.fork.bind(nextRuntime)
       nextRuntime.fork = (entryId, forkOptions) =>
-        runPromise(guardedReplacement(piCall(() => rawFork(entryId, forkOptions))))
-      const rawImport = nextRuntime.importFromJsonl.bind(nextRuntime)
-      nextRuntime.importFromJsonl = (inputPath, cwdOverride) =>
-        runPromise(importConversation(rawSwitch, rawImport, inputPath, cwdOverride))
+        runPromise(
+          guardedReplacement(
+            Effect.suspend(() => {
+              replacementIntent = { kind: 'fork', cwd: activeAttachment.binding.cwd }
+              return piCall(() => rawFork(entryId, forkOptions))
+            })
+          )
+        )
     },
     close,
     extensionFactory(api) {
       currentApi = api
       api.on('session_start', (_event, context) => {
         currentContext = context
-        startedSessionId = context.sessionManager.getSessionId()
-        if (activeAttachment.binding.conversation.sessionId === startedSessionId) {
+        if (
+          activeAttachment.binding.conversation.sessionId === context.sessionManager.getSessionId()
+        )
           activeManager = context.sessionManager as SessionManager
-          showReplacementReceipt(startedSessionId)
-        }
       })
 
       api.on('tool_call', (event, context) => runPromise(safeToolCall(api, event, context)))
@@ -1928,6 +1985,7 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
       api.on('tool_execution_end', (event, context) =>
         runPromise(
           nativeWrites.finish(event.toolCallId).pipe(
+            Effect.andThen(settleUnconsumedShell(event.toolCallId, context)),
             Effect.ensuring(
               Effect.sync(() => {
                 readerWarnings.delete(event.toolCallId)
@@ -1952,26 +2010,77 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
         }
       })
 
-      api.on('user_bash', (event, context) =>
-        options.orbMode === true
-          ? undefined
-          : runPromise(
-              Effect.map(
-                authorization(context, 'write', event.cwd, 'user-bash', undefined),
-                admitted =>
-                  admitted.kind === 'admitted'
-                    ? { operations: shell.operations }
-                    : {
-                        result: {
-                          output: admitted.reason,
-                          exitCode: 1,
-                          cancelled: false,
-                          truncated: false,
-                        },
-                      }
-              )
-            )
-      )
+      api.on('user_bash', (event, context) => {
+        if (options.orbMode === true) return undefined
+        const execution = leadShellExecution(activeAttachment)
+        return runPromise(
+          Effect.flatMap(
+            authorization(context, 'write', event.cwd, 'user-bash', {
+              kind: 'opaque',
+              execution,
+              cwd: event.cwd,
+            }),
+            (admitted): Effect.Effect<UserBashEventResult> => {
+              if (admitted.kind !== 'admitted')
+                return Effect.succeed({
+                  result: {
+                    output: admitted.reason,
+                    exitCode: 1,
+                    cancelled: false,
+                    truncated: false,
+                  },
+                })
+              const scoped = scopedGrantOf(admitted.scoped)
+              if (scoped instanceof WorkspaceError) {
+                recordReviewRefusal(scoped, 'user-bash')
+                return Effect.succeed({
+                  result: {
+                    output: `The command did not run: ${scoped.message}`,
+                    exitCode: 1,
+                    cancelled: false,
+                    truncated: false,
+                  },
+                })
+              }
+              if (scoped === undefined) return Effect.succeed({ operations: shell.operations })
+              if (admitted.attachment !== activeAttachment)
+                return settleRefusedOperation(
+                  admitted.attachment,
+                  scoped,
+                  context,
+                  'user-bash',
+                  'opaque'
+                ).pipe(
+                  Effect.as({
+                    result: {
+                      output:
+                        'The command did not run: the checkout changed before the command started.',
+                      exitCode: 1,
+                      cancelled: false,
+                      truncated: false,
+                    },
+                  })
+                )
+              return Effect.succeed({
+                operations: shell.withAdmission(
+                  {
+                    attachment: admitted.attachment,
+                    execution,
+                    scoped: { kind: 'ready', grant: scoped },
+                  },
+                  settleRefusedOperation(
+                    admitted.attachment,
+                    scoped,
+                    context,
+                    'user-bash',
+                    'opaque'
+                  )
+                ),
+              })
+            }
+          )
+        )
+      })
 
       api.on('turn_end', (_event, context) => {
         if (!pending || startsWithoutTurn(pending.origin)) return

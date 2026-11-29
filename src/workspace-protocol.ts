@@ -72,6 +72,10 @@ const WithdrawOrbPresenceRequestSchema = Schema.Struct({
   attachmentId: AttachmentId,
   grant: WorkspaceGrantSchema,
 })
+const CanContinueRequestSchema = Schema.Struct({
+  op: Schema.Literal('can-continue'),
+  attachmentId: AttachmentId,
+})
 const CloseAttachmentRequestSchema = Schema.Struct({
   op: Schema.Literal('close-attachment'),
   attachmentId: AttachmentId,
@@ -130,6 +134,7 @@ const WorkspaceRpcInputSchema = Schema.Union([
   ReportRequestSchema,
   HandoffRequestSchema,
   WithdrawOrbPresenceRequestSchema,
+  CanContinueRequestSchema,
   CloseAttachmentRequestSchema,
   InspectRequestSchema,
   ValidateRequestSchema,
@@ -155,6 +160,7 @@ const RpcReplySchemas = {
   'report-execution': WorkspaceExecutionReportSchema,
   handoff: Schema.Null,
   'withdraw-orb-presence': OrbPresenceSettlementSchema,
+  'can-continue': Schema.Null,
   'close-attachment': Schema.Null,
   inspect: Schema.Array(WorkspaceViewSchema),
   validate: Schema.Null,
@@ -182,6 +188,7 @@ export const decodeWorkspaceRpcReply: {
   'report-execution': Schema.decodeUnknownOption(RpcReplySchemas['report-execution']),
   handoff: Schema.decodeUnknownOption(RpcReplySchemas.handoff),
   'withdraw-orb-presence': Schema.decodeUnknownOption(RpcReplySchemas['withdraw-orb-presence']),
+  'can-continue': Schema.decodeUnknownOption(RpcReplySchemas['can-continue']),
   'close-attachment': Schema.decodeUnknownOption(RpcReplySchemas['close-attachment']),
   inspect: Schema.decodeUnknownOption(RpcReplySchemas.inspect),
   validate: Schema.decodeUnknownOption(RpcReplySchemas.validate),
@@ -208,6 +215,7 @@ const SuccessSchema = Schema.Struct({
     'report-execution',
     'handoff',
     'withdraw-orb-presence',
+    'can-continue',
     'close-attachment',
     'inspect',
     'validate',

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
+import * as Deferred from 'effect/Deferred'
 import * as Effect from 'effect/Effect'
 import { makeClaims } from '../workspace/workspace-check-support.ts'
 import { waitFor } from '../wait.ts'
@@ -73,6 +74,51 @@ try {
   } finally {
     await owner.close()
   }
+  await claim(
+    'an explicit stop between process spawn and the start message settles the attempt as cancelled with the stop reason',
+    async () => {
+      const startedReached = await Effect.runPromise(Deferred.make<void>())
+      const allowStarted = await Effect.runPromise(Deferred.make<void>())
+      const pausedOwner = fixture.openOwner(undefined, base => ({
+        ...base,
+        reportExecution(grant, fact) {
+          if (fact.kind !== 'started') return base.reportExecution(grant, fact)
+          return base
+            .reportExecution(grant, fact)
+            .pipe(
+              Effect.tap(() =>
+                Deferred.succeed(startedReached, undefined).pipe(
+                  Effect.andThen(Deferred.await(allowStarted))
+                )
+              )
+            )
+        },
+      }))
+      try {
+        const launching = pausedOwner.delegate({
+          taskId: 'stopped-mid-launch',
+          prompt: `Stopped mid launch\n${script([{ delayMs: 60_000, content: [{ type: 'text', text: 'never' }] }])}`,
+        })
+        await Effect.runPromise(Deferred.await(startedReached))
+        const interrupted = pausedOwner.call(actions => actions.interrupt('explicit stop'))
+        await Effect.runPromise(Deferred.succeed(allowStarted, undefined))
+        await assert.rejects(launching, /Launch no longer allowed/)
+        await interrupted
+        const record = await pausedOwner.attempt(
+          'the mid-launch cancelled child to settle',
+          candidate => candidate.owner.taskId === 'stopped-mid-launch',
+          settled
+        )
+        assertStatus(record, 'cancelled')
+        assert.equal(record.cancelReason, 'explicit stop')
+        assert.equal(record.error, undefined)
+        assert.ok(!fixture.modelCalls().includes(record.id), 'the child never reached the model')
+      } finally {
+        await Effect.runPromise(Deferred.succeed(allowStarted, undefined))
+        await pausedOwner.close()
+      }
+    }
+  )
 } finally {
   await fixture.close()
 }

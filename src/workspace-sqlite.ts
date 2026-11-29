@@ -5,7 +5,6 @@ import {
   fchmodSync,
   fstatSync,
   fsyncSync,
-  lstatSync,
   openSync,
   unlinkSync,
 } from 'node:fs'
@@ -15,15 +14,9 @@ import * as Option from 'effect/Option'
 import * as Predicate from 'effect/Predicate'
 import * as Schema from 'effect/Schema'
 import { blocked, invalid, requireReview, unavailable, WorkspaceError } from './workspace-domain.ts'
-import {
-  effectiveUid,
-  fsyncParent,
-  lstatIfExists,
-  privateDirectory,
-  privateFile,
-} from './workspace-platform.ts'
+import { effectiveUid, fsyncParent, lstatIfExists, privateDirectory } from './workspace-platform.ts'
 import { errorText } from './error-text.ts'
-import { native } from './native.ts'
+import { native, type SqliteVerificationResult } from './native.ts'
 
 export const sqliteCode = (cause: unknown): number | undefined =>
   Predicate.hasProperty(cause, 'errcode') && Predicate.isNumber(cause.errcode)
@@ -38,15 +31,28 @@ const BUSY_TIMEOUT_MS = 5000
 
 export type SqlRow = Record<string, unknown>
 
-export const PROTOCOL_SQL = `
-  CREATE TABLE protocol_marker(
-    id INTEGER PRIMARY KEY CHECK(id = 1),
-    namespace_id TEXT NOT NULL
-  ) STRICT;
-`
-const CATALOG_SQL = `
-  CREATE TABLE catalog_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
-  CREATE TABLE repositories(
+interface SchemaObjectSpec {
+  readonly type: 'table' | 'index'
+  readonly name: string
+  readonly table: string
+  readonly sql: string
+  readonly columns?: number
+}
+
+const CATALOG_DDL: readonly SchemaObjectSpec[] = [
+  {
+    type: 'table',
+    name: 'catalog_meta',
+    table: 'catalog_meta',
+    columns: 2,
+    sql: 'CREATE TABLE catalog_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT',
+  },
+  {
+    type: 'table',
+    name: 'repositories',
+    table: 'repositories',
+    columns: 9,
+    sql: `CREATE TABLE repositories(
     id TEXT PRIMARY KEY,
     common_path TEXT NOT NULL UNIQUE,
     volume_uuid TEXT NOT NULL,
@@ -56,13 +62,68 @@ const CATALOG_SQL = `
     provision_id TEXT NOT NULL,
     revision INTEGER NOT NULL,
     payload TEXT NOT NULL
-  ) STRICT;
-  CREATE UNIQUE INDEX repositories_by_physical_identity ON repositories(volume_uuid, inode);
-`
-const SHARD_SQL = `
-  CREATE TABLE shard_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
-  CREATE TABLE tasks(id TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload TEXT NOT NULL) STRICT;
-  CREATE TABLE workspaces(
+  ) STRICT`,
+  },
+  {
+    type: 'index',
+    name: 'repositories_by_physical_identity',
+    table: 'repositories',
+    sql: 'CREATE UNIQUE INDEX repositories_by_physical_identity ON repositories(volume_uuid, inode)',
+  },
+  {
+    type: 'table',
+    name: 'workspace_repos',
+    table: 'workspace_repos',
+    columns: 2,
+    sql: `CREATE TABLE workspace_repos(
+    workspace_id TEXT PRIMARY KEY,
+    repository_id TEXT NOT NULL
+  ) STRICT`,
+  },
+  {
+    type: 'table',
+    name: 'binding_repos',
+    table: 'binding_repos',
+    columns: 2,
+    sql: `CREATE TABLE binding_repos(
+    conversation_key TEXT PRIMARY KEY,
+    repository_id TEXT NOT NULL
+  ) STRICT`,
+  },
+  {
+    type: 'table',
+    name: 'task_repos',
+    table: 'task_repos',
+    columns: 2,
+    sql: `CREATE TABLE task_repos(
+    task_id TEXT NOT NULL,
+    repository_id TEXT NOT NULL,
+    PRIMARY KEY(task_id, repository_id)
+  ) STRICT`,
+  },
+]
+
+const SHARD_DDL: readonly SchemaObjectSpec[] = [
+  {
+    type: 'table',
+    name: 'shard_meta',
+    table: 'shard_meta',
+    columns: 2,
+    sql: 'CREATE TABLE shard_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT',
+  },
+  {
+    type: 'table',
+    name: 'tasks',
+    table: 'tasks',
+    columns: 3,
+    sql: 'CREATE TABLE tasks(id TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload TEXT NOT NULL) STRICT',
+  },
+  {
+    type: 'table',
+    name: 'workspaces',
+    table: 'workspaces',
+    columns: 7,
+    sql: `CREATE TABLE workspaces(
     id TEXT PRIMARY KEY,
     path_key TEXT NOT NULL UNIQUE,
     path TEXT NOT NULL,
@@ -70,25 +131,53 @@ const SHARD_SQL = `
     status TEXT NOT NULL CHECK(status IN ('provisioning', 'ready', 'removed')),
     revision INTEGER NOT NULL,
     payload TEXT NOT NULL
-  ) STRICT;
-  CREATE TABLE reservations(
+  ) STRICT`,
+  },
+  {
+    type: 'table',
+    name: 'reservations',
+    table: 'reservations',
+    columns: 6,
+    sql: `CREATE TABLE reservations(
     id TEXT PRIMARY KEY,
     workspace_id TEXT NOT NULL UNIQUE,
     task_id TEXT NOT NULL,
     acquisition_id TEXT,
     revision INTEGER NOT NULL,
     payload TEXT NOT NULL
-  ) STRICT;
-  CREATE INDEX reservations_by_task ON reservations(task_id, id);
-  CREATE TABLE bindings(
+  ) STRICT`,
+  },
+  {
+    type: 'index',
+    name: 'reservations_by_task',
+    table: 'reservations',
+    sql: 'CREATE INDEX reservations_by_task ON reservations(task_id, id)',
+  },
+  {
+    type: 'table',
+    name: 'bindings',
+    table: 'bindings',
+    columns: 5,
+    sql: `CREATE TABLE bindings(
     conversation_key TEXT PRIMARY KEY,
     workspace_id TEXT NOT NULL,
     task_id TEXT,
     revision INTEGER NOT NULL,
     payload TEXT NOT NULL
-  ) STRICT;
-  CREATE INDEX bindings_by_workspace ON bindings(workspace_id, conversation_key);
-  CREATE TABLE uses(
+  ) STRICT`,
+  },
+  {
+    type: 'index',
+    name: 'bindings_by_workspace',
+    table: 'bindings',
+    sql: 'CREATE INDEX bindings_by_workspace ON bindings(workspace_id, conversation_key)',
+  },
+  {
+    type: 'table',
+    name: 'uses',
+    table: 'uses',
+    columns: 10,
+    sql: `CREATE TABLE uses(
     id TEXT PRIMARY KEY,
     workspace_id TEXT NOT NULL,
     task_id TEXT,
@@ -99,11 +188,32 @@ const SHARD_SQL = `
     within_use_id TEXT,
     revision INTEGER NOT NULL,
     payload TEXT NOT NULL
-  ) STRICT;
-  CREATE INDEX uses_by_workspace ON uses(workspace_id, stage, id);
-  CREATE INDEX uses_by_within ON uses(within_use_id, stage);
-  CREATE INDEX uses_by_reservation ON uses(reservation_id, stage);
-  CREATE TABLE operations(
+  ) STRICT`,
+  },
+  {
+    type: 'index',
+    name: 'uses_by_workspace',
+    table: 'uses',
+    sql: 'CREATE INDEX uses_by_workspace ON uses(workspace_id, stage, id)',
+  },
+  {
+    type: 'index',
+    name: 'uses_by_within',
+    table: 'uses',
+    sql: 'CREATE INDEX uses_by_within ON uses(within_use_id, stage)',
+  },
+  {
+    type: 'index',
+    name: 'uses_by_reservation',
+    table: 'uses',
+    sql: 'CREATE INDEX uses_by_reservation ON uses(reservation_id, stage)',
+  },
+  {
+    type: 'table',
+    name: 'operations',
+    table: 'operations',
+    columns: 8,
+    sql: `CREATE TABLE operations(
     id TEXT PRIMARY KEY,
     kind TEXT NOT NULL,
     phase TEXT NOT NULL,
@@ -112,27 +222,44 @@ const SHARD_SQL = `
     revision INTEGER NOT NULL,
     created_at REAL NOT NULL,
     payload TEXT NOT NULL
-  ) STRICT;
-  CREATE INDEX operations_open ON operations(phase, created_at) WHERE phase IN ('intent', 'started', 'unknown', 'review-required');
-  CREATE INDEX operations_by_workspace ON operations(workspace_id, created_at, id);
-  CREATE INDEX operations_by_task ON operations(task_id, kind, phase);
-  CREATE TABLE publications(
+  ) STRICT`,
+  },
+  {
+    type: 'index',
+    name: 'operations_open',
+    table: 'operations',
+    sql: "CREATE INDEX operations_open ON operations(phase, created_at) WHERE phase IN ('intent', 'started', 'unknown', 'review-required')",
+  },
+  {
+    type: 'index',
+    name: 'operations_by_workspace',
+    table: 'operations',
+    sql: 'CREATE INDEX operations_by_workspace ON operations(workspace_id, created_at, id)',
+  },
+  {
+    type: 'index',
+    name: 'operations_by_task',
+    table: 'operations',
+    sql: 'CREATE INDEX operations_by_task ON operations(task_id, kind, phase)',
+  },
+  {
+    type: 'table',
+    name: 'publications',
+    table: 'publications',
+    columns: 5,
+    sql: `CREATE TABLE publications(
     id TEXT PRIMARY KEY,
     task_id TEXT NOT NULL,
     relative_path TEXT NOT NULL,
     sha256 TEXT NOT NULL,
     payload TEXT NOT NULL,
     UNIQUE(task_id, relative_path, sha256)
-  ) STRICT;
-`
-export const GATE_SQL = `
-  CREATE TABLE gate_marker(
-    id INTEGER PRIMARY KEY CHECK(id = 1),
-    kind TEXT NOT NULL,
-    path TEXT NOT NULL,
-    key TEXT NOT NULL
-  ) STRICT;
-`
+  ) STRICT`,
+  },
+]
+
+const CATALOG_SQL = CATALOG_DDL.map(entry => `${entry.sql};`).join('\n')
+const SHARD_SQL = SHARD_DDL.map(entry => `${entry.sql};`).join('\n')
 
 export const encode = (value: unknown): string => {
   const result = JSON.stringify(value)
@@ -273,7 +400,41 @@ export const schemaCatalog = (db: DatabaseSync): string =>
       }))
       .toSorted((left, right) => String(left.name).localeCompare(String(right.name))),
   })
-const expectedCatalogs = new Map<string, string>()
+const compareCodePoint = (left: string, right: string): number => {
+  if (left < right) return -1
+  return left > right ? 1 : 0
+}
+
+const canonicalCatalog = (entries: readonly SchemaObjectSpec[]): string =>
+  JSON.stringify({
+    objects: entries
+      .map(entry => ({
+        type: entry.type,
+        name: entry.name,
+        table: entry.table,
+        sql: normalizeSql(entry.sql),
+      }))
+      .toSorted(
+        (left, right) =>
+          compareCodePoint(left.type, right.type) || compareCodePoint(left.name, right.name)
+      ),
+    tables: entries
+      .filter(entry => entry.type === 'table')
+      .map(entry => ({
+        schema: 'main',
+        name: entry.name,
+        type: 'table',
+        columns: entry.columns ?? 0,
+        withoutRowid: 0,
+        strict: 1,
+      }))
+      .toSorted((left, right) => left.name.localeCompare(right.name)),
+  })
+
+const expectedCatalogs = new Map<string, string>([
+  [CATALOG_SQL, canonicalCatalog(CATALOG_DDL)],
+  [SHARD_SQL, canonicalCatalog(SHARD_DDL)],
+])
 export const expectedCatalog = (ddl: string): string => {
   const known = expectedCatalogs.get(ddl)
   if (known !== undefined) return known
@@ -288,17 +449,15 @@ export const expectedCatalog = (ddl: string): string => {
   }
 }
 const schemas = {
-  protocol: PROTOCOL_SQL,
   catalog: CATALOG_SQL,
   shard: SHARD_SQL,
-  gate: GATE_SQL,
 } as const
 
 const schemaFor = (kind: keyof typeof schemas): string => schemas[kind]
 
 export const createPublishedDatabase = (
   path: string,
-  kind: 'protocol' | 'catalog' | 'shard' | 'gate',
+  kind: 'catalog' | 'shard',
   initialize: (db: DatabaseSync) => void
 ): void => {
   privateDirectory(dirname(path), false)
@@ -314,18 +473,21 @@ export const createPublishedDatabase = (
     )
     closeSync(fd)
     fd = undefined
-    db = new DatabaseSync(candidate, {
+    const created = new DatabaseSync(candidate, {
       timeout: 0,
       allowExtension: false,
       enableForeignKeyConstraints: true,
     })
-    db.exec('PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;')
-    db.exec(schemaFor(kind))
-    initialize(db)
-    const check = first(db, 'PRAGMA integrity_check')
-    if (textField(check, 'integrity_check') !== 'ok')
+    db = created
+    created.exec('PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; PRAGMA fullfsync = OFF;')
+    transaction(created, () => {
+      created.exec(schemaFor(kind))
+      initialize(created)
+    })
+    const check = first(created, 'PRAGMA quick_check(1)')
+    if (textField(check, 'quick_check') !== 'ok')
       unavailable(`New dev database failed its integrity check: ${path}`)
-    db.close()
+    created.close()
     db = undefined
     syncNewFile(candidate)
     native().renameExclusive(candidate, path)
@@ -344,25 +506,38 @@ export const createPublishedDatabase = (
   }
 }
 
-export const databaseFile = (path: string): void => {
-  privateFile(path)
-  for (const suffix of ['-wal', '-shm', '-journal']) {
-    const sidecar = lstatIfExists(`${path}${suffix}`)
-    if (
-      sidecar !== undefined &&
-      (!sidecar.isFile() ||
-        sidecar.isSymbolicLink() ||
-        sidecar.uid !== effectiveUid() ||
-        (sidecar.mode & 0o077) !== 0)
-    )
-      unavailable(`Unsafe SQLite companion file: ${path}${suffix}`)
+const throwSqliteVerificationFailure = (
+  result: Extract<SqliteVerificationResult, { readonly ok: false }>
+): never => {
+  switch (result.kind) {
+    case 'dir-missing':
+      return unavailable(`Dev storage directory is missing: ${result.target}`)
+    case 'dir-unsafe':
+      return unavailable(`Unsafe dev storage directory: ${result.target}`)
+    case 'dir-not-private':
+      return unavailable(`Dev storage directory is not private to this account: ${result.target}`)
+    case 'missing':
+    case 'file-unsafe':
+      return unavailable(`Unsafe dev storage file: ${result.target}`)
+    case 'file-not-private':
+      return unavailable(`Dev storage file is not private to this account: ${result.target}`)
+    case 'sidecar-unsafe':
+      return unavailable(`Unsafe SQLite companion file: ${result.target}`)
   }
 }
-const validatedFiles = new Set<string>()
-const validatedIdentity = (path: string): string => {
-  const info = lstatSync(path, { bigint: true })
-  return `${path}\0${info.dev}:${info.ino}`
+
+const verifyDatabaseIdentity = (path: string, parentDir?: string): string => {
+  const result = native().verifySqliteFiles(path, effectiveUid(), parentDir)
+  if (!result.ok) return throwSqliteVerificationFailure(result)
+  return `${path}\0${result.identity}`
 }
+
+export const databaseFile = (path: string): void => {
+  verifyDatabaseIdentity(path)
+}
+const validatedFiles = new Set<string>()
+const readDataVersion = (db: DatabaseSync): number =>
+  numberField(first(db, 'PRAGMA data_version'), 'data_version')
 const requireWal = (db: DatabaseSync, path: string): void => {
   const journal = textField(first(db, 'PRAGMA journal_mode'), 'journal_mode')
   if (journal.toLowerCase() !== 'wal')
@@ -370,14 +545,12 @@ const requireWal = (db: DatabaseSync, path: string): void => {
 }
 const configureRecordDb = (db: DatabaseSync, path: string, kind: 'catalog' | 'shard'): string => {
   db.exec(
-    `PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA fullfsync = ON; PRAGMA wal_autocheckpoint = 1000;`
+    `PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA fullfsync = OFF; PRAGMA wal_autocheckpoint = 1000; PRAGMA mmap_size = 67108864; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000; PRAGMA journal_size_limit = 67108864;`
   )
   requireWal(db, path)
   const synchronous = numberField(first(db, 'PRAGMA synchronous'), 'synchronous')
-  const fullfsync = numberField(first(db, 'PRAGMA fullfsync'), 'fullfsync')
-  if (synchronous !== 1 || fullfsync !== 1)
-    unavailable(`Dev's checkout database has unsafe save settings: ${path}`)
-  const identity = validatedIdentity(path)
+  if (synchronous !== 1) unavailable(`Dev's checkout database has unsafe save settings: ${path}`)
+  const identity = verifyDatabaseIdentity(path)
   if (!validatedFiles.has(identity)) {
     if (schemaCatalog(db) !== expectedCatalog(schemaFor(kind)))
       unavailable(
@@ -386,13 +559,13 @@ const configureRecordDb = (db: DatabaseSync, path: string, kind: 'catalog' | 'sh
     if (textField(first(db, 'PRAGMA integrity_check'), 'integrity_check') !== 'ok')
       requireReview(`Dev's checkout database is corrupt: ${path}`)
   }
-  databaseFile(path)
   validatedFiles.add(identity)
   return identity
 }
 export interface RecordConnection {
   readonly db: DatabaseSync
   readonly identity: string | undefined
+  dataVersion: number
 }
 export const cannotEnableWalText = (path: string): string =>
   `Cannot enable WAL for dev's new checkout database: ${path}`
@@ -408,8 +581,7 @@ export const openRecordConnection = (
       if (initialize === undefined) unavailable(`Dev checkout database is missing: ${path}`)
       createPublishedDatabase(path, kind, initialize)
     }
-    databaseFile(path)
-    const opening = validatedIdentity(path)
+    const opening = verifyDatabaseIdentity(path)
     const db = new DatabaseSync(path, {
       timeout: BUSY_TIMEOUT_MS,
       allowExtension: false,
@@ -422,7 +594,11 @@ export const openRecordConnection = (
         if (mode.toLowerCase() !== 'wal') unavailable(cannotEnableWalText(path))
       }
       const identity = configureRecordDb(db, path, kind)
-      return { db, identity: identity === opening ? identity : undefined }
+      return {
+        db,
+        identity: identity === opening ? identity : undefined,
+        dataVersion: readDataVersion(db),
+      }
     } catch (cause) {
       db.close()
       throw cause
@@ -433,12 +609,34 @@ export const openRecordConnection = (
     unavailable(`Cannot open the dev checkout database ${path}: ${errorText(cause)}`)
   }
 }
-export const recordConnectionCurrent = (connection: RecordConnection, path: string): boolean => {
-  if (connection.identity === undefined || lstatIfExists(path) === undefined) return false
-  if (validatedIdentity(path) !== connection.identity) return false
-  databaseFile(path)
+export interface RecordConnectionStatus {
+  readonly current: boolean
+  readonly changed: boolean
+}
+export const recordConnectionCurrent = (
+  connection: RecordConnection,
+  path: string,
+  parentDir?: string,
+  skipFileVerify = false
+): RecordConnectionStatus => {
+  if (connection.identity === undefined) return { current: false, changed: true }
+  if (skipFileVerify) {
+    const sidecarFailure = native().verifySqliteSidecars(path, effectiveUid())
+    if (sidecarFailure !== null) return throwSqliteVerificationFailure(sidecarFailure)
+  } else {
+    const verified = native().verifySqliteFiles(path, effectiveUid(), parentDir)
+    if (!verified.ok) {
+      if (verified.kind === 'missing') return { current: false, changed: true }
+      return throwSqliteVerificationFailure(verified)
+    }
+    if (`${path}\0${verified.identity}` !== connection.identity)
+      return { current: false, changed: true }
+  }
+  const version = readDataVersion(connection.db)
+  if (version === connection.dataVersion) return { current: true, changed: false }
   requireWal(connection.db, path)
-  return true
+  connection.dataVersion = version
+  return { current: true, changed: true }
 }
 export const transaction = <A>(db: DatabaseSync, operation: () => A): A => {
   db.exec('BEGIN IMMEDIATE')

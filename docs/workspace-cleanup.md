@@ -20,17 +20,15 @@ Use `record-publication` for selected reports or artifacts already published in 
 
 ## Sweep
 
-Automatic sweeps run at quit, at a conversation replacement by `/new` or a copied import, and before managed allocation. Startup, turn end, `/fork`, `/resume`, crash and signal shutdown do not trigger them. Allocation skips clean pre-existing checkouts and the workspaces the allocating conversation is working in.
+Automatic sweeps run at quit and before managed allocation. Startup, turn end, `/new`, `/fork`, `/resume`, crash and signal shutdown do not trigger them. Allocation skips clean pre-existing checkouts and the workspaces the allocating conversation is working in.
 
-The replacement sweep runs after the leaving conversation's attachment closes and before the new conversation attaches. Releasing a clean pre-existing checkout lets the new conversation's first write keep it; a modified checkout stays reserved and that write isolates, except [without commits](workspace-admission.md#admission-and-isolation). A sweep failure appears in the receipt without failing the replacement.
-
-A closing sweep lists a worktree allocation that did not finish as an unresolved transition of its task and leaves it for [release](#release).
+A quit sweep lists a worktree allocation that did not finish as an unresolved transition of its task and leaves it for [release](#release).
 
 Each finished workspace gets one fenced removal attempt after reassessment. A pre-existing checkout loses only its reservation and settled use records; a managed worktree is removed. Live gates, occupied worktrees, active installation coordination or changed evidence retain it. Incomplete removal becomes `release-review`, refuses resume and is never retried automatically. Task artifact cleanup follows its [reservation-based lifecycle](workspace-admission.md#task-artifacts).
 
-The budget runs from the request, including queue time; [the sweep implementation](../src/workspace-release.ts) owns its limits. Unstarted tasks become `task-deferred`. Quit and replacement also sweep repositories reached by native writes or selected for delegation during the leaving session, including refused delegations, within the same budget. A repository assessment failure is reported without preventing the others from proceeding; a later sweep can assess it again.
+The budget runs from the request, including queue time; [the sweep implementation](../src/workspace-release.ts) owns its limits. Unstarted tasks become `task-deferred`. Quit also sweeps repositories reached by native writes or selected for delegation during the session (including before `/new`), including refused delegations, within the same budget. A repository assessment failure is reported without preventing the others from proceeding; a later sweep can assess it again.
 
-Allocation and replacement receipts appear in the conversation when there are rows; [model-visible messages](workspace.md#model-visible-messages) define what the model reads. At quit, the receipt shows totals and elapsed time, then one line per retained workspace with its complete release command and a short status. Release commands for tasks left out of the offer are marked `Not offered:`. Tasks with a workspace still used by a live session or process are left out: that session's own quit sweeps them. Failed or deferred assessments get a check command instead. Use `dev workspace check <task-id>` for paths and detailed evidence.
+Allocation receipts appear in the conversation when there are rows; [model-visible messages](workspace.md#model-visible-messages) define what the model reads. At quit, the receipt shows totals and elapsed time, then one line per retained workspace with its complete release command and a short status. Release commands for tasks left out of the offer are marked `Not offered:`. Tasks with a workspace still used by a live session or process are left out: that session's own quit sweeps them. Failed or deferred assessments get a check command instead. Use `dev workspace check <task-id>` for paths and detailed evidence.
 
 ## Release
 
@@ -77,7 +75,7 @@ Declining quit's release offer keeps the sweep's code. A successful `check` can 
 
 The account-wide location is in the launcher's [state map](launcher-state.md#state). All installations share that authority, independently of `HOME` and data-home overrides; managed worktrees and task artifact directories live inside it.
 
-First use creates an absent authority. Missing parts of a known authority, invalid layout and damaged storage are refused, not reset. Each process validates a database's schema and integrity on first opening that file identity. In-place overwrites are not rechecked until another process starts, and running sessions keep their database connections and WAL files open: stop every dev session before restoring or copying over a database. Keep coordination databases on disk during normal operation; use [private state maintenance](private-state.md#discard-obsolete-state) for obsolete-state removal.
+First use creates an absent authority. Missing parts of a known authority, invalid layout and damaged storage are refused, not reset. Each process validates a database's schema and integrity on first opening that file identity. In-place overwrites are not rechecked until another process starts, and running sessions keep their database connections and WAL files open: stop every dev session before restoring or copying over a database. Keep coordination lock files on disk during normal operation; use [private state maintenance](private-state.md#discard-obsolete-state) for obsolete-state removal.
 
 After an operating-system crash or power loss, inspect `dev workspace check <task-id>` results and `git worktree list` before trusting a release decision. This inspection does not certify that all acknowledged facts survived; see [durability by lifetime](adr/0004-authoritative-lifecycle-incremental-store.md#durability-by-lifetime).
 

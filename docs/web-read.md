@@ -34,9 +34,9 @@ A continuation reads more of the same saved text without fetching again. If the 
 
 ## Shared browser lifecycle
 
-Dev runs one browser service per data home. Reads from different conversations can run at the same time. Cancelling a read or closing a conversation leaves other reads alone. If Chrome or the service fails, pending reads can fail without being retried.
+Dev runs one browser service per data home. Reads from one or several conversations can run in parallel up to the shared render limit, and competing conversations share capacity fairly. Cancelling a read or closing a conversation leaves other reads alone. If Chrome or the service fails, pending reads can fail without being retried.
 
-Chrome closes after an idle period and reopens on demand; [the browser service](../src/web-browser-owner.ts) owns lifecycle time limits. When the last reader disconnects, the service closes Chrome and exits. Dev refreshes the copy before each launch. If Chrome locks its cookie database or a refresh fails, dev reports the error rather than opening an incomplete copy.
+Chrome closes after an idle period and reopens on demand; [the browser service](../src/web-browser-owner.ts) owns lifecycle time limits. When the last reader disconnects, the service waits through a grace period so a subsequent session can reuse the warm service and Chrome instance, then closes Chrome and exits. Dev refreshes the copy before each launch. If Chrome locks its cookie database or a refresh fails, dev reports the error rather than opening an incomplete copy.
 
 If dev cannot verify that Chrome stopped, it keeps the profile locked and reports why in `dev browser status`. A later Chrome read or revoke retries shutdown. If dev missed the main process's identity at launch, it waits for Chrome's process group to empty without force-stopping its helpers. If the service dies, the OS frees the locks, but Chrome may still be running. The leftover record blocks a restart, refresh or deletion. Follow the recovery steps below.
 
@@ -53,7 +53,7 @@ If a browser command times out, dev cannot confirm it finished. Check `dev brows
 1. Stop dev's browser service and any remaining Chrome processes using this data home's copy. Verify they are gone.
 2. Only then remove `<data-home>/browser/owner.json` and retry revoke or rendering; enable first if disabled.
 
-Keep `owner.sqlite` and `profile.sqlite` in place: unlinking a lock database while a process holds it can split ownership. A missing record and free locks alone never prove Chrome stopped. Dev does not adopt or automatically settle orphan processes.
+Keep `owner.lock` and `profile.lock` in place: unlinking a lock file while a process holds it can split ownership. A missing record and free locks alone never prove Chrome stopped. Dev does not adopt or automatically settle orphan processes.
 
 ## State
 
@@ -61,9 +61,9 @@ Keep `owner.sqlite` and `profile.sqlite` in place: unlinking a lock database whi
 | ------------------------------------- | ----------------------------------------------- |
 | `<data-home>/browser/user-data/`      | Dev's copy of the active Chrome profile         |
 | `<data-home>/browser/copy-state.json` | Source and refresh status                       |
-| `<data-home>/browser/profile.sqlite`  | Profile-copy lock database                      |
+| `<data-home>/browser/profile.lock`    | Profile-copy lock file                          |
 | `<data-home>/browser/disabled`        | Revocation marker                               |
-| `<data-home>/browser/owner.sqlite`    | Browser-owner lock database                     |
+| `<data-home>/browser/owner.lock`      | Browser-owner lock file                         |
 | `<data-home>/browser/owner.json`      | Published browser-owner connection and identity |
 
 The copy contains authentication data and is as sensitive as your Chrome profile. [Read URL security](web-read-security.md#browser-profile-copy) owns what is copied, account sharing and protection limits; [Architecture](ARCHITECTURE.md#components) locates the implementation.

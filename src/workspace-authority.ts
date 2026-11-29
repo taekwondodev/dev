@@ -7,13 +7,13 @@ import {
   requireReview,
   unavailable,
   WorkspaceError,
+  WorkspaceId,
   type WorkspaceGrant,
-  type WorkspaceId,
 } from './workspace-domain.ts'
 import {
   acquireProtocolGate,
   acquireStructureGate,
-  createProtocolDatabase,
+  createProtocolLock,
   MOMENTARY_HOLD_WAIT_MS,
   validateProtocol,
   type GateRelease,
@@ -31,6 +31,8 @@ import {
   getReservationById,
   getBinding,
   validateWorkspacePath,
+  validateWorkspacePathIdentity,
+  type GitWorkspaceIdentity,
   type RepositoryCatalogRecord,
   type WorkspaceRecord,
   type ReservationRecord,
@@ -42,8 +44,10 @@ import {
   encode,
   parseRecord,
   assertSqliteSafety,
+  sqliteBusy,
   rows,
   first,
+  statement,
   textField,
   numberField,
   createPublishedDatabase,
@@ -59,12 +63,14 @@ import {
 import { errorText } from './error-text.ts'
 import { native } from './native.ts'
 import {
+  effectiveUid,
   newId,
   fsyncPath,
   fsyncParent,
   hasErrorCode,
   lstatIfExists,
   privateDirectory,
+  privateFile,
   ensureDirectoryPath,
 } from './workspace-platform.ts'
 
@@ -139,10 +145,10 @@ const createCatalogDatabase = (path: string, namespaceId: WorkspaceId): void => 
   let db: DatabaseSync | undefined
   try {
     db = new DatabaseSync(path, { timeout: 0, allowExtension: false })
-    db.exec('PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;')
+    db.exec('PRAGMA synchronous = FULL; PRAGMA fullfsync = OFF;')
     const mode = textField(first(db, 'PRAGMA journal_mode = WAL'), 'journal_mode')
     if (mode.toLowerCase() !== 'wal') unavailable(cannotEnableWalText(path))
-    db.exec('PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;')
+    db.exec('PRAGMA synchronous = FULL; PRAGMA fullfsync = OFF;')
     db.close()
     db = undefined
     fsyncPath(path, false)
@@ -216,17 +222,53 @@ const validateRepositoryRecord = (
   return value
 }
 
-const RETAINED_SHARDS = 8
+const RETAINED_SHARDS = 64
+const PROTOCOL_WATCH_KEY = 1
+const CATALOG_WATCH_KEY = 2
+
+const parentDirDevIno = (dir: string): string | undefined => {
+  const stat = lstatIfExists(dir)
+  return stat !== undefined && stat.isDirectory() && !stat.isSymbolicLink()
+    ? `${stat.dev}:${stat.ino}`
+    : undefined
+}
+
+const protocolStamp = (path: string): string | undefined => {
+  const stat = lstatIfExists(path)
+  if (
+    stat === undefined ||
+    !stat.isFile() ||
+    stat.isSymbolicLink() ||
+    stat.nlink !== 1 ||
+    stat.uid !== effectiveUid() ||
+    (stat.mode & 0o077) !== 0
+  )
+    return undefined
+  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.uid}:${stat.mode & 0o7777}:${stat.nlink}`
+}
+
+interface SqliteWatch {
+  readonly watched: boolean
+  readonly parentDevIno: string | undefined
+}
 
 interface ShardConnection extends RecordConnection {
   readonly record: RepositoryCatalogRecord
 }
 interface HeldCatalog extends RecordConnection {
   region: number
+  vnodeWatched: boolean
+  vnodeClean: boolean
+  parentDevIno: string | undefined
+  readonly repositories: Map<WorkspaceId, RepositoryCatalogRecord>
 }
 interface HeldShard extends RecordConnection {
   record: RepositoryCatalogRecord
   region: number
+  watchKey: number
+  vnodeWatched: boolean
+  vnodeClean: boolean
+  parentDevIno: string | undefined
 }
 interface HeldHandles {
   catalog: HeldCatalog | undefined
@@ -257,7 +299,12 @@ export class WorkspaceAuthority {
   private readonly retained: HeldHandles = { catalog: undefined, shards: new Map() }
   private region = 0
   private namespaceId: WorkspaceId | undefined
+  private protocolIdentity: string | undefined
+  private protocolClean = false
   private protocolRelease: GateRelease | undefined
+  private watcherId: number | undefined
+  private nextWatchKey = 3
+  private readonly watchKeyToRepo = new Map<number, WorkspaceId>()
   private initialized = false
   private storageChecked = false
   private closed = false
@@ -267,22 +314,113 @@ export class WorkspaceAuthority {
     this.paths = authorityPaths(this.root)
   }
 
+  private ensureWatcher(): number {
+    this.watcherId ??= native().vnodeWatcherCreate()
+    return this.watcherId
+  }
+
+  private unwatchKey(key: number): void {
+    if (this.watcherId !== undefined) native().vnodeWatcherUnwatch(this.watcherId, key)
+    this.watchKeyToRepo.delete(key)
+  }
+
+  private pollVnodes(): void {
+    if (this.watcherId === undefined) return
+    const dirty = native().vnodeWatcherPoll(this.watcherId)
+    if (dirty === null) return
+    for (const key of dirty) {
+      if (key === PROTOCOL_WATCH_KEY) this.protocolClean = false
+      else if (key === CATALOG_WATCH_KEY) {
+        if (this.retained.catalog !== undefined) this.retained.catalog.vnodeClean = false
+      } else {
+        const repoId = this.watchKeyToRepo.get(key)
+        if (repoId !== undefined) {
+          const shard = this.retained.shards.get(repoId)
+          if (shard !== undefined) shard.vnodeClean = false
+        }
+      }
+    }
+  }
+
+  private closeWatcher(): void {
+    const watcher = this.watcherId
+    this.watcherId = undefined
+    this.protocolClean = false
+    this.watchKeyToRepo.clear()
+    if (watcher !== undefined) {
+      try {
+        native().vnodeWatcherClose(watcher)
+      } catch {}
+    }
+  }
+
+  private watchSqliteTarget(key: number, path: string, parentDir: string): SqliteWatch {
+    const parentDevIno = parentDirDevIno(parentDir)
+    if (parentDevIno === undefined) return { watched: false, parentDevIno: undefined }
+    const watcher = this.ensureWatcher()
+    const dirWatched = native().vnodeWatcherWatch(watcher, key, parentDir, true)
+    const fileWatched = native().vnodeWatcherWatch(watcher, key, path, false)
+    if (!dirWatched || !fileWatched) {
+      native().vnodeWatcherUnwatch(watcher, key)
+      return { watched: false, parentDevIno: undefined }
+    }
+    return { watched: true, parentDevIno }
+  }
+
+  private watchProtocol(): void {
+    if (this.protocolIdentity === undefined) {
+      this.protocolClean = false
+      return
+    }
+    const watcher = this.ensureWatcher()
+    native().vnodeWatcherUnwatch(watcher, PROTOCOL_WATCH_KEY)
+    const dirWatched = native().vnodeWatcherWatch(watcher, PROTOCOL_WATCH_KEY, this.root, true)
+    const fileWatched = native().vnodeWatcherWatch(
+      watcher,
+      PROTOCOL_WATCH_KEY,
+      this.paths.protocol,
+      false
+    )
+    if (!dirWatched || !fileWatched) {
+      native().vnodeWatcherUnwatch(watcher, PROTOCOL_WATCH_KEY)
+      this.protocolClean = false
+      return
+    }
+    if (protocolStamp(this.paths.protocol) !== this.protocolIdentity) {
+      native().vnodeWatcherUnwatch(watcher, PROTOCOL_WATCH_KEY)
+      this.protocolClean = false
+      return
+    }
+    this.protocolClean = true
+  }
+
   private checkStorage(): void {
     if (this.storageChecked) return
     assertSupportedStorage(this.root)
     this.storageChecked = true
   }
 
-  private joinNamespace(): { readonly id: WorkspaceId; readonly release: GateRelease } {
+  private joinNamespace(retain = false): {
+    readonly id: WorkspaceId
+    readonly release: GateRelease
+  } {
     const id = validateProtocol(this.paths.protocol)
     const release = acquireProtocolGate(this.paths.protocol, this.root, id)
     try {
-      const catalog = this.openCatalog()
-      try {
-        if (catalogNamespace(catalog) !== id)
-          requireReview(`Checkout data does not match dev storage at ${this.root}`)
-      } finally {
-        catalog.close()
+      if (retain) {
+        this.holding(held => {
+          const catalog = this.currentCatalog(held, id)
+          if (catalogNamespace(catalog) !== id)
+            requireReview(`Checkout data does not match dev storage at ${this.root}`)
+        })
+      } else {
+        const catalog = this.openCatalog(id)
+        try {
+          if (catalogNamespace(catalog) !== id)
+            requireReview(`Checkout data does not match dev storage at ${this.root}`)
+        } finally {
+          catalog.close()
+        }
       }
     } catch (cause) {
       release()
@@ -316,16 +454,45 @@ export class WorkspaceAuthority {
         }
       })
       if (hasEvidence) requireReview(`Dev data exists but its storage ID is missing: ${this.root}`)
-      createProtocolDatabase(this.paths.protocol, newId())
+      createProtocolLock(this.paths.protocol, newId())
       createCatalogDatabase(this.paths.catalog, validateProtocol(this.paths.protocol))
     } else if (!protocolExists || !catalogExists) {
       requireReview(`Dev storage ID is incomplete: ${this.root}`)
     }
-    const { id, release } = this.joinNamespace()
+    const { id, release } = this.joinNamespace(true)
+    this.protocolIdentity = protocolStamp(this.paths.protocol)
     this.namespaceId = id
     this.protocolRelease = release
     this.initialized = true
+    this.watchProtocol()
     return id
+  }
+
+  existingNamespaceId(): WorkspaceId | undefined {
+    if (this.closed) unavailable(CHECKOUT_SERVICE_CLOSED)
+    this.pollVnodes()
+    if (this.initialized && this.namespaceId !== undefined && this.protocolIdentity !== undefined) {
+      if (this.protocolClean) {
+        this.holding(held => {
+          this.currentCatalog(held)
+        })
+        return this.namespaceId
+      }
+      if (protocolStamp(this.paths.protocol) === this.protocolIdentity) {
+        privateDirectory(this.root, false)
+        privateFile(this.paths.protocol)
+        this.watchProtocol()
+        this.holding(held => {
+          this.currentCatalog(held)
+        })
+        return this.namespaceId
+      }
+    }
+    return this.inspectExisting()
+  }
+
+  hasReadyRepository(repositoryId: WorkspaceId): boolean {
+    return this.readRepository(repositoryId)?.state === 'ready'
   }
 
   inspectExisting(): WorkspaceId | undefined {
@@ -343,7 +510,7 @@ export class WorkspaceAuthority {
     }
     if (protocol === undefined || catalog === undefined)
       requireReview(`Dev storage is incomplete: ${this.root}`)
-    const { id, release } = this.joinNamespace()
+    const { id, release } = this.joinNamespace(false)
     release()
     return id
   }
@@ -359,6 +526,7 @@ export class WorkspaceAuthority {
     if (this.holdDepth === 0) {
       this.held = held
       this.region += 1
+      this.pollVnodes()
     }
     this.holdDepth += 1
     const release = (ok: boolean): void => {
@@ -366,6 +534,7 @@ export class WorkspaceAuthority {
       if (this.holdDepth === 0) {
         this.held = undefined
         this.releaseHandles(held, !ok || this.closed)
+        if (this.closed) this.closeWatcher()
       }
     }
     let result: A
@@ -398,6 +567,7 @@ export class WorkspaceAuthority {
         try {
           shard.db.close()
         } catch {}
+        this.unwatchKey(shard.watchKey)
       }
     const leastRecent = [...held.shards]
       .toSorted(([, left], [, right]) => right.region - left.region)
@@ -407,6 +577,7 @@ export class WorkspaceAuthority {
       try {
         shard.db.close()
       } catch {}
+      this.unwatchKey(shard.watchKey)
     }
     if (held.catalog !== undefined && (all || held.catalog.db.isTransaction)) {
       const { db } = held.catalog
@@ -414,10 +585,11 @@ export class WorkspaceAuthority {
       try {
         db.close()
       } catch {}
+      this.unwatchKey(CATALOG_WATCH_KEY)
     }
   }
 
-  private currentCatalog(held: HeldHandles): DatabaseSync {
+  private currentCatalog(held: HeldHandles, expectedId?: WorkspaceId): DatabaseSync {
     const known = held.catalog
     if (known !== undefined) {
       if (known.region === this.region || this.catalogCurrent(known)) {
@@ -426,16 +598,41 @@ export class WorkspaceAuthority {
       }
       held.catalog = undefined
       known.db.close()
+      this.unwatchKey(CATALOG_WATCH_KEY)
     }
-    const opened = this.openCatalogConnection()
-    held.catalog = { ...opened, region: this.region }
+    const watch = this.watchSqliteTarget(CATALOG_WATCH_KEY, this.paths.catalog, this.root)
+    let opened: RecordConnection
+    try {
+      opened = this.openCatalogConnection(expectedId)
+    } catch (cause) {
+      if (watch.watched) this.unwatchKey(CATALOG_WATCH_KEY)
+      throw cause
+    }
+    const watchValid = watch.watched && opened.identity !== undefined
+    held.catalog = {
+      ...opened,
+      region: this.region,
+      vnodeWatched: watchValid,
+      vnodeClean: watchValid,
+      parentDevIno: watch.parentDevIno,
+      repositories: new Map(),
+    }
     return opened.db
   }
 
   private catalogCurrent(known: HeldCatalog): boolean {
-    if (!recordConnectionCurrent(known, this.paths.catalog)) return false
-    if (catalogNamespace(known.db) !== this.expectedNamespace())
-      requireReview(checkoutRecordsMovedText(this.paths.catalog))
+    const wasClean = known.vnodeClean
+    const status = recordConnectionCurrent(known, this.paths.catalog, this.root, wasClean)
+    if (!status.current) return false
+    if (!wasClean && known.vnodeWatched) {
+      if (parentDirDevIno(this.root) !== known.parentDevIno) return false
+      known.vnodeClean = true
+    }
+    if (status.changed) {
+      if (catalogNamespace(known.db) !== this.expectedNamespace())
+        requireReview(checkoutRecordsMovedText(this.paths.catalog))
+      known.repositories.clear()
+    }
     return true
   }
 
@@ -448,6 +645,7 @@ export class WorkspaceAuthority {
     }
     held.shards.delete(repositoryId)
     known.db.close()
+    this.unwatchKey(known.watchKey)
     return undefined
   }
 
@@ -456,10 +654,17 @@ export class WorkspaceAuthority {
     const record = this.readRepository(repositoryId)
     if (record === undefined) return unavailable(repositoryNotRecordedText(repositoryId))
     if (record.state !== 'ready') return false
-    privateDirectory(dirname(path), false)
-    if (!recordConnectionCurrent(known, path)) return false
-    this.validateShardMeta(known.db, record)
-    known.record = record
+    const wasClean = known.vnodeClean
+    const status = recordConnectionCurrent(known, path, dirname(path), wasClean)
+    if (!status.current) return false
+    if (!wasClean && known.vnodeWatched) {
+      if (parentDirDevIno(dirname(path)) !== known.parentDevIno) return false
+      known.vnodeClean = true
+    }
+    if (status.changed || known.record !== record) {
+      this.validateShardMeta(known.db, record)
+      known.record = record
+    }
     return true
   }
 
@@ -489,11 +694,40 @@ export class WorkspaceAuthority {
           requireReview(savedRepositoryMismatchText(repositoryId))
         return work(shared.db)
       }
-      const opened = this.openShardRecord(repositoryId, create, repository)
       if (shared === undefined) {
-        held.shards.set(repositoryId, { ...opened, region: this.region })
+        const watchKey = this.nextWatchKey
+        this.nextWatchKey += 1
+        const path = this.shardPath(repositoryId)
+        const watch = this.watchSqliteTarget(watchKey, path, dirname(path))
+        let opened: ShardConnection
+        try {
+          opened = this.openShardRecord(repositoryId, create, repository)
+        } catch (cause) {
+          if (watch.watched) this.unwatchKey(watchKey)
+          throw cause
+        }
+        const watchValid =
+          watch.watched && opened.identity !== undefined && opened.record.state === 'ready'
+        if (!watchValid) {
+          try {
+            return work(opened.db)
+          } finally {
+            opened.db.close()
+            if (watch.watched) this.unwatchKey(watchKey)
+          }
+        }
+        this.watchKeyToRepo.set(watchKey, repositoryId)
+        held.shards.set(repositoryId, {
+          ...opened,
+          region: this.region,
+          watchKey,
+          vnodeWatched: true,
+          vnodeClean: true,
+          parentDevIno: watch.parentDevIno,
+        })
         return work(opened.db)
       }
+      const opened = this.openShardRecord(repositoryId, create, repository)
       try {
         return work(opened.db)
       } finally {
@@ -506,8 +740,8 @@ export class WorkspaceAuthority {
     return this.namespaceId ?? validateProtocol(this.paths.protocol)
   }
 
-  private openCatalogConnection(): RecordConnection {
-    const namespaceId = this.expectedNamespace()
+  private openCatalogConnection(expectedId?: WorkspaceId): RecordConnection {
+    const namespaceId = expectedId ?? this.expectedNamespace()
     const connection = openRecordConnection(this.paths.catalog, 'catalog')
     try {
       if (catalogNamespace(connection.db) !== namespaceId)
@@ -519,14 +753,24 @@ export class WorkspaceAuthority {
     }
   }
 
-  private openCatalog(): DatabaseSync {
-    return this.openCatalogConnection().db
+  private openCatalog(expectedId?: WorkspaceId): DatabaseSync {
+    return this.openCatalogConnection(expectedId).db
   }
 
   private readRepository(repositoryId: WorkspaceId): RepositoryCatalogRecord | undefined {
-    return this.inCatalog(catalog => {
+    return this.holding(held => {
+      const catalog = this.currentCatalog(held)
+      const cached =
+        !catalog.isTransaction && held.catalog?.db === catalog
+          ? held.catalog.repositories.get(repositoryId)
+          : undefined
+      if (cached !== undefined) return cached
       const row = repositoryRow(catalog, 'id=?', repositoryId)
-      return row === undefined ? undefined : parseRepositoryCatalogRow(row)
+      if (row === undefined) return undefined
+      const record = parseRepositoryCatalogRow(row)
+      if (record.state === 'ready' && !catalog.isTransaction && held.catalog?.db === catalog)
+        held.catalog.repositories.set(repositoryId, record)
+      return record
     })
   }
 
@@ -555,7 +799,7 @@ export class WorkspaceAuthority {
       requireReview(savedRepositoryMismatchText(repositoryId))
     const provision = create && record.state === 'provisioning'
     privateDirectory(dirname(path), provision)
-    const { db, identity } = openRecordConnection(
+    const { db, identity, dataVersion } = openRecordConnection(
       path,
       'shard',
       provision
@@ -579,7 +823,7 @@ export class WorkspaceAuthority {
     try {
       this.validateShardMeta(db, record)
       if (record.state === 'provisioning') this.markRepositoryReady(repositoryId)
-      return { db, identity, record }
+      return { db, identity, dataVersion, record }
     } catch (cause) {
       db.close()
       throw cause
@@ -616,47 +860,46 @@ export class WorkspaceAuthority {
           state: 'ready',
           revision: current.revision + 1,
         }
-        db.prepare(`UPDATE repositories SET state=?, revision=?, payload=?
-          WHERE id=? AND state='provisioning' AND revision=?`).run(
-          ready.state,
-          ready.revision,
-          encode(ready),
-          repositoryId,
-          current.revision
-        )
-        if (numberField(first(db, 'SELECT changes() AS count'), 'count') !== 1)
+        const result = statement(
+          db,
+          `UPDATE repositories SET state=?, revision=?, payload=?
+          WHERE id=? AND state='provisioning' AND revision=?`
+        ).run(ready.state, ready.revision, encode(ready), repositoryId, current.revision)
+        if (Number(result.changes) !== 1)
           requireReview(`Could not save repository database: ${repositoryId}`)
       })
     })
+    this.retained.catalog?.repositories.delete(repositoryId)
   }
 
   registerRepository(repository: GitWorkspace): WorkspaceId {
     this.initialize()
-    const catalog = this.openCatalog()
     let registered: RepositoryCatalogRecord | undefined
     let registrationConflict = false
-    try {
-      const { byPath, byPhysical } = registrationRows(catalog, repository)
-      if (byPath === undefined && byPhysical !== undefined)
-        requireReview(
-          `Repository common directory has an unrecognized path alias: ${repository.commonPath}`
-        )
-      if (byPath === undefined) {
-        const provisioning: RepositoryCatalogRecord = {
-          id: newId(),
-          commonPath: repository.commonPath,
-          volumeUuid: repository.commonIdentity.volumeUuid,
-          inode: repository.commonIdentity.inode,
-          objectFormat: repository.objectFormat,
-          state: 'provisioning',
-          provisionId: newId(),
-          revision: 0,
-        }
-        transaction(catalog, () => {
-          catalog
-            .prepare(`INSERT INTO repositories(id, common_path, volume_uuid, inode, object_format, state, provision_id, revision, payload)
-            VALUES(?,?,?,?,?,'provisioning',?,0,?)`)
-            .run(
+    this.inCatalog(catalog => {
+      try {
+        const { byPath, byPhysical } = registrationRows(catalog, repository)
+        if (byPath === undefined && byPhysical !== undefined)
+          requireReview(
+            `Repository common directory has an unrecognized path alias: ${repository.commonPath}`
+          )
+        if (byPath === undefined) {
+          const provisioning: RepositoryCatalogRecord = {
+            id: newId(),
+            commonPath: repository.commonPath,
+            volumeUuid: repository.commonIdentity.volumeUuid,
+            inode: repository.commonIdentity.inode,
+            objectFormat: repository.objectFormat,
+            state: 'provisioning',
+            provisionId: newId(),
+            revision: 0,
+          }
+          transaction(catalog, () => {
+            statement(
+              catalog,
+              `INSERT INTO repositories(id, common_path, volume_uuid, inode, object_format, state, provision_id, revision, payload)
+              VALUES(?,?,?,?,?,'provisioning',?,0,?)`
+            ).run(
               provisioning.id,
               provisioning.commonPath,
               provisioning.volumeUuid,
@@ -665,23 +908,21 @@ export class WorkspaceAuthority {
               provisioning.provisionId,
               encode(provisioning)
             )
-        })
-        registered = provisioning
-      } else {
-        if (byPhysical === undefined || textField(byPath, 'id') !== textField(byPhysical, 'id'))
-          requireReview(`Repository physical identity changed: ${repository.commonPath}`)
-        registered = validateRepositoryRecord(repository, byPath)
+          })
+          registered = provisioning
+        } else {
+          if (byPhysical === undefined || textField(byPath, 'id') !== textField(byPhysical, 'id'))
+            requireReview(`Repository physical identity changed: ${repository.commonPath}`)
+          registered = validateRepositoryRecord(repository, byPath)
+        }
+      } catch (cause) {
+        if (cause instanceof WorkspaceError) throw cause
+        if (sqliteCode(cause) === 19) registrationConflict = true
+        else unavailable(`Cannot register repository ${repository.commonPath}: ${errorText(cause)}`)
       }
-    } catch (cause) {
-      if (cause instanceof WorkspaceError) throw cause
-      if (sqliteCode(cause) === 19) registrationConflict = true
-      else unavailable(`Cannot register repository ${repository.commonPath}: ${errorText(cause)}`)
-    } finally {
-      catalog.close()
-    }
+    })
     if (registrationConflict) {
-      const retry = this.openCatalog()
-      try {
+      this.inCatalog(retry => {
         const { byPath, byPhysical } = registrationRows(retry, repository)
         if (
           byPath === undefined ||
@@ -692,9 +933,7 @@ export class WorkspaceAuthority {
             `This repository does not match dev's saved record of it: ${repository.commonPath}`
           )
         registered = validateRepositoryRecord(repository, byPath)
-      } finally {
-        retry.close()
-      }
+      })
     }
     if (registered === undefined)
       requireReview(`Dev could not save repository data: ${repository.commonPath}`)
@@ -713,7 +952,7 @@ export class WorkspaceAuthority {
       if (current.state === 'ready') {
         const path = this.shardPath(repositoryId)
         if (lstatIfExists(path) === undefined) requireReview(repositoryDatabaseMissingText(path))
-        this.openShard(repositoryId, false, repository).close()
+        this.inShard(repositoryId, () => undefined, false, repository)
       } else {
         privateDirectory(dirname(this.shardPath(repositoryId)), true)
         this.openShard(repositoryId, true, repository).close()
@@ -743,13 +982,130 @@ export class WorkspaceAuthority {
     )
   }
 
+  indexWorkspace(repositoryId: WorkspaceId, workspaceId: WorkspaceId): void {
+    this.inCatalog(db => {
+      statement(
+        db,
+        'INSERT OR REPLACE INTO workspace_repos(workspace_id, repository_id) VALUES(?, ?)'
+      ).run(workspaceId, repositoryId)
+    })
+  }
+
+  ensureWorkspaceIndexed(repositoryId: WorkspaceId, workspaceId: WorkspaceId): void {
+    this.inCatalog(db => {
+      const existing = first(
+        db,
+        'SELECT repository_id FROM workspace_repos WHERE workspace_id=?',
+        workspaceId
+      )
+      if (existing !== undefined && textField(existing, 'repository_id') === repositoryId) return
+      statement(
+        db,
+        'INSERT OR REPLACE INTO workspace_repos(workspace_id, repository_id) VALUES(?, ?)'
+      ).run(workspaceId, repositoryId)
+    })
+  }
+
+  indexBinding(repositoryId: WorkspaceId, conversationKey: string): void {
+    this.inCatalog(db => {
+      statement(
+        db,
+        'INSERT OR REPLACE INTO binding_repos(conversation_key, repository_id) VALUES(?, ?)'
+      ).run(conversationKey, repositoryId)
+    })
+  }
+
+  tryIndexBinding(repositoryId: WorkspaceId, conversationKey: string): void {
+    try {
+      this.indexBinding(repositoryId, conversationKey)
+    } catch (cause) {
+      if (sqliteBusy(cause) || (cause instanceof WorkspaceError && cause.outcome === 'blocked'))
+        return
+      throw cause
+    }
+  }
+
+  tryIndexWorkspace(repositoryId: WorkspaceId, workspaceId: WorkspaceId): void {
+    try {
+      this.indexWorkspace(repositoryId, workspaceId)
+    } catch (cause) {
+      if (sqliteBusy(cause) || (cause instanceof WorkspaceError && cause.outcome === 'blocked'))
+        return
+      throw cause
+    }
+  }
+
+  tryEnsureTaskIndexed(repositoryId: WorkspaceId, taskId: WorkspaceId): void {
+    try {
+      this.ensureTaskIndexed(repositoryId, taskId)
+    } catch (cause) {
+      if (sqliteBusy(cause) || (cause instanceof WorkspaceError && cause.outcome === 'blocked'))
+        return
+      throw cause
+    }
+  }
+
+  ensureTaskIndexed(repositoryId: WorkspaceId, taskId: WorkspaceId): void {
+    this.inCatalog(db => {
+      const existing = first(
+        db,
+        'SELECT 1 AS found FROM task_repos WHERE task_id=? AND repository_id=?',
+        taskId,
+        repositoryId
+      )
+      if (existing !== undefined) return
+      statement(db, 'INSERT OR IGNORE INTO task_repos(task_id, repository_id) VALUES(?, ?)').run(
+        taskId,
+        repositoryId
+      )
+    })
+  }
+
+  repositoryForWorkspace(workspaceId: WorkspaceId): WorkspaceId | undefined {
+    return this.inCatalog(db => {
+      const row = first(
+        db,
+        'SELECT repository_id FROM workspace_repos WHERE workspace_id=?',
+        workspaceId
+      )
+      return row === undefined ? undefined : WorkspaceId.make(textField(row, 'repository_id'))
+    })
+  }
+
+  repositoryForBinding(conversationKey: string): WorkspaceId | undefined {
+    return this.inCatalog(db => {
+      const row = first(
+        db,
+        'SELECT repository_id FROM binding_repos WHERE conversation_key=?',
+        conversationKey
+      )
+      return row === undefined ? undefined : WorkspaceId.make(textField(row, 'repository_id'))
+    })
+  }
+
+  repositoriesForTask(taskId: WorkspaceId): readonly WorkspaceId[] {
+    return this.inCatalog(db =>
+      rows(
+        db,
+        'SELECT repository_id FROM task_repos WHERE task_id=? ORDER BY repository_id',
+        taskId
+      ).map(row => WorkspaceId.make(textField(row, 'repository_id')))
+    )
+  }
+
   close(): void {
     if (this.closed) return
     const releaseProtocol = this.protocolRelease
     this.protocolRelease = undefined
     this.closed = true
     try {
-      if (this.held === undefined) this.releaseHandles(this.retained, true)
+      if (this.held === undefined) {
+        try {
+          this.releaseHandles(this.retained, true)
+        } finally {
+          this.closeWatcher()
+        }
+      }
     } finally {
       releaseProtocol?.()
     }
@@ -798,8 +1154,8 @@ export const registerWorkspace = (
   authority: WorkspaceAuthority,
   repo: WorkspaceId,
   git: GitWorkspace
-): WorkspaceRecord =>
-  inDb(
+): WorkspaceRecord => {
+  const { record } = inDb(
     authority,
     repo,
     db =>
@@ -810,15 +1166,18 @@ export const registerWorkspace = (
             requireReview(`Checkout path was replaced: ${existing.path}`)
           if (existing.status !== 'ready')
             requireReview(unfinishedWorktreeCreationText(existing.path))
-          return existing
+          return { record: existing }
         }
-        const record = makeWorkspaceRecord(repo, git, 'pre-existing')
-        putWorkspace(db, record)
-        return record
+        const fresh = makeWorkspaceRecord(repo, git, 'pre-existing')
+        putWorkspace(db, fresh)
+        return { record: fresh }
       }),
     true,
     git
   )
+  authority.ensureWorkspaceIndexed(repo, record.id)
+  return record
+}
 export const taskWorkspaces = (
   authority: WorkspaceAuthority,
   taskId: WorkspaceId
@@ -828,22 +1187,28 @@ export const taskWorkspaces = (
     reservation: ReservationRecord
     workspace: WorkspaceRecord
   }[] = []
-  for (const repository of authority.listRepositories()) {
-    inDb(authority, repository.id, db => {
+  const indexed = authority.repositoriesForTask(taskId)
+  const candidates =
+    indexed.length > 0 ? indexed : authority.listRepositories().map(repository => repository.id)
+  for (const repo of candidates) {
+    let found = false
+    inDb(authority, repo, db => {
       for (const row of rows(
         db,
         'SELECT id FROM reservations WHERE task_id=? ORDER BY id',
         taskId
       )) {
+        found = true
         const reservation = getReservationById(db, textField(row, 'id'))
         if (reservation === undefined || reservation.taskId !== taskId)
           requireReview(`Saved checkout disagrees with task: ${taskId}`)
         const workspace = getWorkspace(db, reservation.workspaceId)
         if (workspace === undefined)
           requireReview(`Checkout kept for task is missing: ${reservation.workspaceId}`)
-        result.push({ repo: repository.id, reservation, workspace })
+        result.push({ repo, reservation, workspace })
       }
     })
+    if (found && indexed.length === 0) authority.tryEnsureTaskIndexed(repo, taskId)
   }
   return result
 }
@@ -851,17 +1216,21 @@ export const findBinding = (
   authority: WorkspaceAuthority,
   key: string
 ): { repo: WorkspaceId; binding: BindingRecord } | undefined => {
+  const indexed = authority.repositoryForBinding(key)
+  if (indexed !== undefined) {
+    const binding = inDb(authority, indexed, db => getBinding(db, key))
+    if (binding !== undefined && binding.superseded !== true) return { repo: indexed, binding }
+  }
   const matches: { repo: WorkspaceId; binding: BindingRecord }[] = []
   for (const repository of authority.listRepositories()) {
-    inDb(authority, repository.id, db => {
-      const binding = getBinding(db, key)
-      if (binding !== undefined && binding.superseded !== true)
-        matches.push({ repo: repository.id, binding })
-    })
+    const binding = inDb(authority, repository.id, db => getBinding(db, key))
+    if (binding !== undefined && binding.superseded !== true)
+      matches.push({ repo: repository.id, binding })
   }
-  if (matches.length > 1)
-    requireReview(`Multiple checkouts claim to be current for this conversation: ${key}`)
-  return matches[0]
+  if (matches.length > 1) requireReview(`Conversation is active in multiple repositories: ${key}`)
+  const [match] = matches
+  if (match !== undefined) authority.tryIndexBinding(match.repo, key)
+  return match
 }
 
 export const validateWorkspace = (
@@ -870,6 +1239,20 @@ export const validateWorkspace = (
   observed?: GitWorkspace
 ): GitWorkspace => {
   const actual = validateWorkspacePath(workspace, observed)
+  if (workspace.origin === 'managed') {
+    const base = resolve(authority.paths.worktrees, workspace.repositoryId)
+    if (!isWithin(base, workspace.path) || workspace.path === base)
+      requireReview(`Dev-created worktree is outside dev storage: ${workspace.path}`)
+  }
+  return actual
+}
+
+export const validateWorkspaceIdentity = (
+  authority: WorkspaceAuthority,
+  workspace: WorkspaceRecord,
+  observed?: GitWorkspaceIdentity
+): GitWorkspaceIdentity => {
+  const actual = validateWorkspacePathIdentity(workspace, observed)
   if (workspace.origin === 'managed') {
     const base = resolve(authority.paths.worktrees, workspace.repositoryId)
     if (!isWithin(base, workspace.path) || workspace.path === base)

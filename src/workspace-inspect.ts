@@ -1,6 +1,6 @@
 import { lstatSync, realpathSync } from 'node:fs'
 import type { DatabaseSync } from 'node:sqlite'
-import { inDb, validateWorkspace, type WorkspaceAuthority } from './workspace-authority.ts'
+import { inDb, validateWorkspaceIdentity, type WorkspaceAuthority } from './workspace-authority.ts'
 import {
   requireReview,
   type ReleaseDecider,
@@ -150,7 +150,6 @@ export const sampledPaths = (paths: readonly string[]): string =>
 const DECIDER_TEXT: Record<ReleaseDecider, string> = {
   user: 'By dev workspace release',
   quit: 'By cleanup at quit',
-  replacement: 'By cleanup when changing conversations',
   allocation: 'By cleanup before creating a worktree',
   'orb-recovery': 'By the orb recovery at dev --orb startup',
   'orb-start': 'By the failed dev --orb start that kept it',
@@ -209,7 +208,7 @@ export const workspaceStanding = (
   let identityReason: string | undefined = missing ? MISSING_REASON : undefined
   if (!missing)
     try {
-      validateWorkspace(authority, workspace)
+      validateWorkspaceIdentity(authority, workspace)
     } catch (cause) {
       identityReason = errorText(cause)
     }
@@ -260,10 +259,20 @@ export const inspectWorkspaces = (
     repositoryFilter = authority.findRepository(canonicalGitWorkspace(input.cwd))
     if (repositoryFilter === undefined) return []
   }
-  const repositories =
-    repositoryFilter === undefined
-      ? authority.listRepositories()
-      : authority.listRepositories().filter(repository => repository.id === repositoryFilter)
+  let repositories: readonly { readonly id: WorkspaceId; readonly commonPath: string }[]
+  if (repositoryFilter !== undefined) {
+    repositories = authority
+      .listRepositories()
+      .filter(repository => repository.id === repositoryFilter)
+  } else if (input.taskId === undefined) {
+    repositories = authority.listRepositories()
+  } else {
+    const taskRepoIds = new Set(authority.repositoriesForTask(input.taskId))
+    repositories =
+      taskRepoIds.size === 0
+        ? authority.listRepositories()
+        : authority.listRepositories().filter(repository => taskRepoIds.has(repository.id))
+  }
   const views: WorkspaceView[] = []
   const visibleOperationIds = new Set<string>()
   for (const repository of repositories) {

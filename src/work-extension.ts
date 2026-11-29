@@ -1,4 +1,6 @@
+import { lstatSync, readdirSync } from 'node:fs'
 import { join, resolve as resolvePath } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import * as Cause from 'effect/Cause'
 import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
@@ -46,6 +48,7 @@ import type {
   WorkspaceLifecycle,
 } from './workspace-domain.ts'
 import type { SwitchRequest } from './workspace-model-text.ts'
+import { hasErrorCode } from './workspace-platform.ts'
 import { errorText } from './error-text.ts'
 
 export const leadWorkParameters = Schema.toJsonSchemaDocument(LeadWorkInputSchema, {
@@ -194,6 +197,90 @@ export interface WorkExtension {
   readonly close: (reason?: string) => Promise<void>
 }
 
+const isPrivateDir = (path: string, allowMissing: boolean): boolean => {
+  try {
+    const info = lstatSync(path)
+    return !info.isSymbolicLink() && info.isDirectory() && (info.mode & 0o7777) === 0o700
+  } catch (cause) {
+    return allowMissing && hasErrorCode(cause, 'ENOENT')
+  }
+}
+
+const isSafeSidecarOrMissing = (path: string): boolean => {
+  try {
+    const info = lstatSync(path)
+    return !info.isSymbolicLink() && info.isFile() && (info.mode & 0o7777) === 0o600
+  } catch (cause) {
+    return hasErrorCode(cause, 'ENOENT')
+  }
+}
+
+const canDeferWorkStore = (dataHome: string, sessionId: string): boolean => {
+  const resolvedHome = resolvePath(dataHome)
+  try {
+    const homeInfo = lstatSync(resolvedHome)
+    if (homeInfo.isSymbolicLink() || !homeInfo.isDirectory()) return false
+  } catch (cause) {
+    return hasErrorCode(cause, 'ENOENT')
+  }
+  const workDir = join(resolvedHome, 'work')
+  try {
+    const workInfo = lstatSync(workDir)
+    if (workInfo.isSymbolicLink() || !workInfo.isDirectory() || (workInfo.mode & 0o7777) !== 0o700)
+      return false
+  } catch (cause) {
+    return hasErrorCode(cause, 'ENOENT')
+  }
+  const dbPath = join(workDir, 'attempts.sqlite')
+  const attemptsDir = join(workDir, 'attempts')
+  let dbInfo
+  try {
+    dbInfo = lstatSync(dbPath)
+  } catch (cause) {
+    if (!hasErrorCode(cause, 'ENOENT')) return false
+    for (const sidecar of [`${dbPath}-wal`, `${dbPath}-shm`, `${dbPath}-journal`]) {
+      try {
+        lstatSync(sidecar)
+        return false
+      } catch (sidecarCause) {
+        if (!hasErrorCode(sidecarCause, 'ENOENT')) return false
+      }
+    }
+    try {
+      const dirInfo = lstatSync(attemptsDir)
+      return (
+        !dirInfo.isSymbolicLink() &&
+        dirInfo.isDirectory() &&
+        (dirInfo.mode & 0o7777) === 0o700 &&
+        readdirSync(attemptsDir).length === 0
+      )
+    } catch (dirCause) {
+      return hasErrorCode(dirCause, 'ENOENT')
+    }
+  }
+  if (dbInfo.isSymbolicLink() || !dbInfo.isFile() || (dbInfo.mode & 0o7777) !== 0o600) return false
+  if (!isPrivateDir(attemptsDir, true)) return false
+  for (const sidecar of [`${dbPath}-wal`, `${dbPath}-shm`, `${dbPath}-journal`]) {
+    if (!isSafeSidecarOrMissing(sidecar)) return false
+  }
+  let db: DatabaseSync | undefined
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 0, allowExtension: false })
+    const integrity = db.prepare('PRAGMA quick_check(1)').get() as
+      | { readonly quick_check?: unknown }
+      | undefined
+    if (integrity?.quick_check !== 'ok') return false
+    const row = db
+      .prepare('SELECT 1 AS found FROM attempts WHERE session_id = ? LIMIT 1')
+      .get(sessionId)
+    return row === undefined
+  } catch {
+    return false
+  } finally {
+    db?.close()
+  }
+}
+
 export const createWorkExtension = ({
   dataHome,
   profile,
@@ -203,6 +290,7 @@ export const createWorkExtension = ({
   workspaceBlockedAccess,
   onReactivationChange = () => undefined,
   childEntry,
+  piRelease,
   quietAfterMs,
   now = Date.now,
 }: {
@@ -222,6 +310,7 @@ export const createWorkExtension = ({
   readonly workspaceBlockedAccess: (didNotRun: string) => string
   readonly onReactivationChange?: () => void
   readonly childEntry?: URL
+  readonly piRelease?: string
   readonly quietAfterMs?: number
   readonly now?: () => number
 }): WorkExtension => {
@@ -290,6 +379,7 @@ export const createWorkExtension = ({
                   },
                   ...(remote === undefined ? {} : { remote }),
                   ...(childEntry === undefined ? {} : { childEntry }),
+                  ...(piRelease === undefined ? {} : { piRelease }),
                   ...(quietAfterMs === undefined ? {} : { quietAfterMs }),
                   onQuiet: change => {
                     if (
@@ -417,6 +507,7 @@ export const createWorkExtension = ({
   }
 
   const scheduleView = (refresh: boolean): void => {
+    if (sessionOwner?._tag !== 'active') return
     if (refresh) view.stale = true
     if (view.publishing) {
       view.again = true
@@ -854,9 +945,11 @@ export const createWorkExtension = ({
     for (const [id, notice] of quietLedger.held()) if (notice.reach === 'model') deliverQuiet(id)
   }
 
-  const takeHeldQuiet = (): Promise<Pi.BeforeAgentStartEventResult['message']> => {
+  const takeHeldQuiet = (): Promise<Pi.BeforeAgentStartEventResult['message']> | undefined => {
+    if (quietLedger.held().length === 0) return undefined
     const taken = quietLedger.takeForRun()
     onReactivationChange()
+    if (taken.length === 0) return undefined
     return collectQuiet(taken)
   }
 
@@ -895,6 +988,10 @@ export const createWorkExtension = ({
     idleDeliveryReady = false
     const current = sessionOwner
     if (current?._tag === 'active') closeView(current)
+    else if (view.timer !== undefined) {
+      clearTimeout(view.timer)
+      view.timer = undefined
+    }
     context = undefined
     const shutdown =
       current === undefined || current._tag !== 'active'
@@ -950,6 +1047,35 @@ export const createWorkExtension = ({
     return waitRefusal(active.map(record => `${record.owner.taskId} ${record.status}`).join(', '))
   }
 
+  const handleCorruptDatabase = (
+    ctx: Pi.ExtensionContext,
+    error: WorkSetupError
+  ): Effect.Effect<string, WorkSetupError> => {
+    if (!(error.cause instanceof WorkPersistenceError) || error.cause.code !== 'corrupt-database')
+      return Effect.fail(error)
+    const attempts = join(resolvePath(dataHome), 'work', 'attempts')
+    const command = `rm -rf -- '${attempts.replaceAll("'", String.raw`'\''`)}'{.sqlite,.sqlite-wal,.sqlite-shm,.sqlite-journal,}`
+    const message = [
+      'Saved runs database is corrupt. Background work is unavailable.',
+      'To reset it:',
+      '1. Stop all dev sessions and maintenance using this data directory.',
+      `2. Run: ${command}`,
+      '3. Restart dev.',
+      'Warning: this deletes saved runs, logs and results.',
+    ].join('\n')
+    const current = sessionOwner
+    return (current?._tag === 'active' ? current.runtime.disposeEffect : Effect.void).pipe(
+      Effect.andThen(
+        Effect.sync(() => {
+          sessionOwner = { _tag: 'unavailable', message }
+          context = undefined
+          if (ctx.hasUI) ctx.ui.notify(message, 'error')
+          return message
+        })
+      )
+    )
+  }
+
   const factory: Pi.ExtensionFactory = pi => {
     ;({ events } = pi)
     pi.on('session_start', async (_event, ctx) => {
@@ -962,38 +1088,36 @@ export const createWorkExtension = ({
         }
       }
       if (sessionOwner?._tag === 'unavailable') return
+      if (
+        sessionOwner === undefined &&
+        canDeferWorkStore(dataHome, ctx.sessionManager.getSessionId())
+      ) {
+        context = ctx
+        view.batchStart = Date.now()
+        if (session !== undefined && removeSessionListener === undefined) bindSession(session)
+        removeInputListener?.()
+        if (ctx.hasUI) {
+          removeInputListener = ctx.ui.onTerminalInput(data => {
+            if (
+              (data === '\u001b' || data === '\u001b[27u') &&
+              session?.isStreaming &&
+              sessionOwner?._tag === 'active'
+            )
+              Effect.runFork(
+                interruptOwned(ctx, 'voluntary interruption').pipe(Effect.catchCause(reportFailure))
+              )
+          })
+        }
+        return
+      }
       const ownerSnapshot = await Effect.runPromise(
         runOwned(
           ctx,
           withOwner(owner => owner.snapshot)
         ).pipe(
-          Effect.catchTag('WorkSetupError', error => {
-            if (
-              !(error.cause instanceof WorkPersistenceError) ||
-              error.cause.code !== 'corrupt-database'
-            )
-              return Effect.fail(error)
-            const attempts = join(resolvePath(dataHome), 'work', 'attempts')
-            const command = `rm -rf -- '${attempts.replaceAll("'", String.raw`'\''`)}'{.sqlite,.sqlite-wal,.sqlite-shm,.sqlite-journal,}`
-            const message = [
-              'Saved runs database is corrupt. Background work is unavailable.',
-              'To reset it:',
-              '1. Stop all dev sessions and maintenance using this data directory.',
-              `2. Run: ${command}`,
-              '3. Restart dev.',
-              'Warning: this deletes saved runs, logs and results.',
-            ].join('\n')
-            const current = sessionOwner
-            return (current?._tag === 'active' ? current.runtime.disposeEffect : Effect.void).pipe(
-              Effect.andThen(
-                Effect.sync(() => {
-                  sessionOwner = { _tag: 'unavailable', message }
-                  context = undefined
-                  if (ctx.hasUI) ctx.ui.notify(message, 'error')
-                })
-              )
-            )
-          })
+          Effect.catchTag('WorkSetupError', error =>
+            handleCorruptDatabase(ctx, error).pipe(Effect.as(undefined))
+          )
         )
       )
       if (ownerSnapshot === undefined) return
@@ -1028,30 +1152,43 @@ export const createWorkExtension = ({
       view.batchStart = Date.now()
       scheduleView(true)
     })
-    pi.on('turn_end', async event => {
+    pi.on('turn_end', event => {
       if (event.outcome !== 'completed' || sessionOwner?._tag !== 'active') return undefined
-      const message = await collectQuiet(quietLedger.takeForBoundary())
-      return message === undefined
-        ? undefined
-        : {
-            entries: [...event.entries, { type: 'custom_message' as const, ...message }],
-            continue: true,
-          }
+      const taken = quietLedger.takeForBoundary()
+      if (taken.length === 0) return undefined
+      return collectQuiet(taken).then(message =>
+        message === undefined
+          ? undefined
+          : {
+              entries: [...event.entries, { type: 'custom_message' as const, ...message }],
+              continue: true,
+            }
+      )
     })
-    pi.on('before_agent_start', async () => {
-      const message = await takeHeldQuiet()
-      return message === undefined ? undefined : { message }
+    pi.on('before_agent_start', () => {
+      const pendingQuiet = takeHeldQuiet()
+      if (pendingQuiet === undefined) return undefined
+      return pendingQuiet.then(message => (message === undefined ? undefined : { message }))
     })
-    pi.on('agent_start', async () => {
+    pi.on('agent_start', () => {
       runExhaustions = undefined
       const owner = sessionOwner
-      if (owner?._tag !== 'active') return
-      const counted = await Effect.runPromise(
-        ownedBy(owner, work => work.exhaustions).pipe(Effect.option)
+      if (owner?._tag !== 'active') return undefined
+      const synced = owner.runtime.runSyncExit(withOwner(work => work.exhaustions))
+      if (Exit.isSuccess(synced)) {
+        runExhaustions = synced.value
+        return undefined
+      }
+      return Effect.runPromise(
+        ownedBy(owner, work => work.exhaustions).pipe(
+          Effect.option,
+          Effect.map(counted => {
+            if (counted._tag === 'Some') runExhaustions = counted.value
+          })
+        )
       )
-      if (counted._tag === 'Some') runExhaustions = counted.value
     })
-    pi.on('agent_before_settle', async (event, ctx) => {
+    pi.on('agent_before_settle', (event, ctx) => {
       idleDeliveryReady = false
 
       if (event.outcome === 'error') reactivation = 'suspended'
@@ -1059,12 +1196,25 @@ export const createWorkExtension = ({
         reactivation = event.outcome === 'completed' ? 'ready' : 'awaiting-success'
       scheduleView(false)
       if (sessionOwner?._tag !== 'active') return undefined
+      if (
+        sessionOwner.sessionId === ctx.sessionManager.getSessionId() &&
+        pending.size === 0 &&
+        quietLedger.held().length === 0 &&
+        (event.outcome !== 'completed' || runExhaustions === undefined || runExhaustions === 0)
+      ) {
+        context = ctx
+        return undefined
+      }
       return Effect.runPromise(settleBoundary(event, ctx))
     })
-    pi.on('agent_settled', async (_event, ctx) => {
+    pi.on('agent_settled', (_event, ctx) => {
       idleDeliveryReady = false
-      if (sessionOwner?._tag !== 'active') return
-      await Effect.runPromise(reconcileSettled(ctx))
+      if (sessionOwner?._tag !== 'active') return undefined
+      if (sessionOwner.sessionId === ctx.sessionManager.getSessionId() && pending.size === 0) {
+        context = ctx
+        return undefined
+      }
+      return Effect.runPromise(reconcileSettled(ctx))
     })
     pi.on('input', event => {
       if (event.source !== 'extension') {
@@ -1073,13 +1223,13 @@ export const createWorkExtension = ({
         scheduleView(false)
         onReactivationChange()
       }
-      scheduleDelivery()
+      if (pending.size > 0) scheduleDelivery()
     })
     pi.on('agent_end', async event => {
       const last = event.messages.findLast(message => message.role === 'assistant')
       if (last?.stopReason === 'aborted' && context !== undefined && !isWorkspaceParked()) {
         if (reactivation !== 'suspended') reactivation = 'awaiting-success'
-        await interrupt(context, 'conversation interrupted')
+        if (sessionOwner?._tag === 'active') await interrupt(context, 'conversation interrupted')
       }
     })
     pi.on('message_end', async event => {
@@ -1109,7 +1259,7 @@ export const createWorkExtension = ({
       )
     })
     pi.on('session_tree', (_event, ctx) =>
-      sessionOwner?._tag === 'unavailable' ? undefined : interrupt(ctx, 'session navigation')
+      sessionOwner?._tag === 'active' ? interrupt(ctx, 'session navigation') : undefined
     )
     pi.on('session_shutdown', event => close(event.reason))
 
@@ -1122,6 +1272,11 @@ export const createWorkExtension = ({
       execute: (toolCallId, input, _signal, _onUpdate, ctx) =>
         Effect.runPromise(
           runOwned(ctx, decodeInput(input).pipe(Effect.flatMap(execute))).pipe(
+            Effect.catchTag('WorkSetupError', error =>
+              handleCorruptDatabase(ctx, error).pipe(
+                Effect.flatMap(message => Effect.fail(new WorkError({ message })))
+              )
+            ),
             Effect.map(result => ({
               content: [{ type: 'text' as const, text: workResultText(result) }],
               details: result,

@@ -1,6 +1,6 @@
 import { accessSync, constants, statSync } from 'node:fs'
 import { basename, delimiter, dirname, join, resolve } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { pathToFileURL } from 'node:url'
 import * as Config from 'effect/Config'
 import * as Effect from 'effect/Effect'
 import * as FileSystem from 'effect/FileSystem'
@@ -8,7 +8,7 @@ import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
 import type * as Pi from '@earendil-works/pi-coding-agent'
 import type * as PiSessions from '../node_modules/@earendil-works/pi-coding-agent/dist/core/session-manager.js'
-import type * as PiPaths from '../node_modules/@earendil-works/pi-coding-agent/dist/utils/paths.js'
+import { INSTALLATION_ROOT } from './installation-root.ts'
 import { errorText } from './error-text.ts'
 
 export type PiApi = typeof Pi
@@ -158,16 +158,6 @@ export const findRecentSession = Effect.fnUntraced(function* (
   })
 })
 
-export const loadPiPathResolver = Effect.fnUntraced(function* (packageRoot: string) {
-  const paths = yield* Effect.tryPromise({
-    try: () => importPiModule<typeof PiPaths>(join(packageRoot, 'dist/utils/paths.js')),
-    catch: piFailure('Cannot load Pi path resolution'),
-  })
-  if (typeof paths.resolvePath !== 'function')
-    return yield* new PiError({ message: 'Installed Pi does not provide its path resolution' })
-  return (input: string): string => paths.resolvePath(input)
-})
-
 export const linkPiDeclarations = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem
   const { root, packageJson } = yield* resolvePiPackage
@@ -177,7 +167,7 @@ export const linkPiDeclarations = Effect.gen(function* () {
     })
   }
   const scope = dirname(root)
-  const link = fileURLToPath(new URL('../node_modules/@earendil-works', import.meta.url))
+  const link = join(INSTALLATION_ROOT, 'node_modules', '@earendil-works')
   const existing = yield* fs.readLink(link).pipe(Effect.result)
   if (existing._tag === 'Success') {
     if (existing.success === scope) return

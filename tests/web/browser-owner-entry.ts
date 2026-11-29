@@ -14,6 +14,7 @@ const FixtureSchema = Schema.Struct({
   chromeArguments: Schema.optional(Schema.Array(Schema.String)),
   browserIdleMs: Schema.optional(Schema.Finite),
   firstClientGraceMs: Schema.optional(Schema.Finite),
+  emptyOwnerGraceMs: Schema.optional(Schema.Finite),
   installationPath: Schema.String,
   namespacePath: Schema.String,
   allowSuffix: Schema.String,
@@ -35,10 +36,24 @@ const observationBlock = fixture.processObservationBlock
 if (observationBlock !== undefined) {
   const addon = native()
   const read = addon.processTable
+  const readInfo = addon.processInfo
+  const readFamily = addon.ownedProcessFamily
   Object.defineProperty(addon, 'processTable', {
     value: () => {
       if (existsSync(observationBlock)) throw new Error('fixture process observation failure')
       return read()
+    },
+  })
+  Object.defineProperty(addon, 'processInfo', {
+    value: (pid: number) => {
+      if (existsSync(observationBlock)) throw new Error('fixture process observation failure')
+      return readInfo(pid)
+    },
+  })
+  Object.defineProperty(addon, 'ownedProcessFamily', {
+    value: (pid: number, root: Float64Array | null, rootExited: boolean, known: Float64Array) => {
+      if (existsSync(observationBlock)) throw new Error('fixture process observation failure')
+      return readFamily(pid, root, rootExited, known)
     },
   })
 }
@@ -79,6 +94,9 @@ else
     ...(fixture.firstClientGraceMs === undefined
       ? {}
       : { firstClientGrace: Duration.millis(fixture.firstClientGraceMs) }),
+    ...(fixture.emptyOwnerGraceMs === undefined
+      ? {}
+      : { emptyOwnerGrace: Duration.millis(fixture.emptyOwnerGraceMs) }),
     coordination: {
       installationPath: fixture.installationPath,
       namespacePath: fixture.namespacePath,

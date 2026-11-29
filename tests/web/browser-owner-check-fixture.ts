@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
-import { createServer } from 'node:http'
+import { createServer, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as Effect from 'effect/Effect'
@@ -51,6 +51,13 @@ export const makeBrowserOwnerCheckFixture = async () => {
   mkdirSync(namespacePath, { recursive: true, mode: 0o700 })
 
   const seen: string[] = []
+  const heldGates: ServerResponse[] = []
+  const releaseGates = (): void => {
+    for (const response of heldGates.splice(0)) {
+      response.writeHead(200, { 'content-type': 'text/javascript' })
+      response.end('')
+    }
+  }
   const server = createServer((request, response) => {
     const url = new URL(request.url ?? '/', 'http://fixture')
     const marker = url.searchParams.get('m') ?? 'none'
@@ -63,6 +70,8 @@ export const makeBrowserOwnerCheckFixture = async () => {
       case '/page.html': {
         const cookie = request.headers.cookie ?? ''
         const account = cookie.includes(`session=${SECRET}`) ? 'SIGNED IN' : 'ANONYMOUS'
+        const gate =
+          url.searchParams.get('hold') === '1' ? `<script src="/gate.js?m=${marker}"></script>` : ''
         return reply(
           'text/html',
           `<!doctype html><html><head><title>Page ${marker}</title></head><body><main id="root">loading</main><script>
@@ -73,7 +82,7 @@ fetch("http://${BLOCKED}:${url.port || 0}/blocked?m=${marker}").catch(() => {})
 Promise.all([fetch("/page-fetch?m=${marker}").then(r => r.text()), workerDone]).then(([page, worker]) => {
   root.innerHTML = "<h1>MARKER ${marker} ${account}</h1><p>" + page + " / " + worker + ". " + "Body padding for extraction. ".repeat(12) + "</p>"
 })
-</script><iframe src="/frame.html?m=${marker}"></iframe></body></html>`
+</script>${gate}<iframe src="/frame.html?m=${marker}"></iframe></body></html>`
         )
       }
       case '/frame.html':
@@ -92,6 +101,9 @@ Promise.all([fetch("/page-fetch?m=${marker}").then(r => r.text()), workerDone]).
           '<!doctype html><html><head><title>Slow</title></head><body><div id="root">loading</div><script src="/hang.js"></script></body></html>'
         )
       case '/hang.js':
+        return
+      case '/gate.js':
+        heldGates.push(response)
         return
       default:
         return reply('text/plain', `${url.pathname} ${marker}`)
@@ -121,6 +133,7 @@ Promise.all([fetch("/page-fetch?m=${marker}").then(r => r.text()), workerDone]).
     chromeArguments: ['--host-resolver-rules=MAP *.fixture.invalid 127.0.0.1'],
     browserIdleMs: 5000,
     firstClientGraceMs: 30_000,
+    emptyOwnerGraceMs: 0,
     installationPath: fixture,
     namespacePath,
     allowSuffix: '.fixture.invalid',
@@ -141,6 +154,7 @@ Promise.all([fetch("/page-fetch?m=${marker}").then(r => r.text()), workerDone]).
     for (const scope of scopes.splice(0)) await Effect.runPromise(Scope.close(scope, Exit.void))
   }
   const close = async (homes: readonly string[]) => {
+    releaseGates()
     await closeClients()
     for (const home of homes) await ownerExited(home).catch(() => false)
     server.close()
@@ -152,6 +166,7 @@ Promise.all([fetch("/page-fetch?m=${marker}").then(r => r.text()), workerDone]).
     chrome,
     source,
     seen,
+    releaseGates,
     origin,
     profileOptions,
     baseFixture,

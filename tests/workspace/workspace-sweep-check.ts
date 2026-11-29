@@ -13,7 +13,7 @@ import {
   type WorkspaceId,
 } from '../../src/workspace-domain.ts'
 import { WorkspaceAuthority } from '../../src/workspace-authority.ts'
-import { formatSweepReceipt, sweepExitCode } from '../../src/workspace-command.ts'
+import { sweepExitCode } from '../../src/workspace-command.ts'
 import { makeGitHubReader, type GitHubReader } from '../../src/workspace-evidence.ts'
 import {
   checkTask,
@@ -1018,76 +1018,6 @@ try {
         ['removed', 'removed', 'released'],
         'once the caller has quit, its workspaces are finished and swept'
       )
-    }
-  )
-
-  await claim(
-    'a sweep at a conversation replacement releases the clean pre-existing reservation and removes its finished worktree, retains a modified checkout and a live child with their reasons, and records the replacement as the decider',
-    async () => {
-      const activeOwner = await reserve(userCheckout('replacement-live'))
-      const activeChild = ready(
-        await activeOwner.owner.authorize({
-          kind: 'delegated-write',
-          execution: {
-            sessionId: 'replacement-live',
-            taskKey: 'live-child',
-            attemptId: newId(),
-            generation: '1',
-          },
-        })
-      )
-      const cleanCheckout = userCheckout('replacement-clean')
-      const cleanOwner = await reserve(cleanCheckout)
-      const finishedChild = ready(await cleanOwner.owner.authorize({ kind: 'delegated-write' }))
-      await cleanOwner.owner.close()
-      const modifiedCheckout = userCheckout('replacement-modified')
-      const modifiedOwner = await reserve(modifiedCheckout)
-      await modifiedOwner.owner.close()
-      writeFileSync(join(modifiedCheckout, 'tracked.txt'), 'edited before the replacement\n')
-
-      const receipt = await lifecycle.sweep({
-        moment: 'replacement',
-        anchorWorkspaceId: cleanOwner.write.workspaceId,
-        delegatedCwds: [],
-        occupiedPaths: [],
-      })
-      assert.equal(receipt.moment, 'replacement')
-      const released = rowOf(receipt, cleanOwner.write.workspaceId)
-      assert.deepEqual(
-        [released.outcome, verdictName(released.verdict)],
-        ['released', 'clean-checkout']
-      )
-      assert.ok(
-        !(await reservedTasks()).includes(cleanOwner.taskId),
-        'the clean checkout is free for the next conversation'
-      )
-      assert.equal(readFileSync(join(cleanCheckout, 'tracked.txt'), 'utf8'), 'tracked\n')
-      const removed = rowOf(receipt, finishedChild.workspaceId)
-      assert.deepEqual([removed.outcome, verdictName(removed.verdict)], ['removed', 'nothing-left'])
-      assert.equal(existsSync(finishedChild.checkout), false)
-      const modified = rowOf(receipt, modifiedOwner.write.workspaceId)
-      assert.deepEqual(
-        [modified.outcome, verdictName(modified.verdict)],
-        ['retained', 'retained:checkout-modified']
-      )
-      assert.ok((await reservedTasks()).includes(modifiedOwner.taskId))
-      const active = rowOf(receipt, activeChild.workspaceId)
-      assert.deepEqual(
-        [active.outcome, verdictName(active.verdict)],
-        ['retained', 'retained:use-live']
-      )
-      assert.ok(existsSync(activeChild.checkout), 'the live child worktree is untouched')
-      assert.ok((await reservedTasks()).includes(activeOwner.taskId))
-      assert.ok(
-        formatSweepReceipt(receipt).startsWith('Automatic cleanup when switching conversations'),
-        formatSweepReceipt(receipt)
-      )
-      const view = (await lifecycle.inspect({ taskId: cleanOwner.taskId })).find(
-        entry => entry.workspaceId === finishedChild.workspaceId
-      )
-      assert.equal(view?.outcome, 'removed')
-      assert.ok(view?.reason.startsWith('By cleanup when changing conversations'), view?.reason)
-      await activeOwner.owner.close()
     }
   )
 

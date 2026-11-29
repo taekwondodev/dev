@@ -169,6 +169,7 @@ const attachment: WorkspaceAttachment = {
   reportExecution: () => Effect.succeed({}),
   handoff: () => Effect.void,
   withdrawOrbPresence: () => Effect.fail(refused),
+  canContinue: Effect.void,
   sweeps: Stream.fromQueue(receipts),
   close: Effect.void,
 }

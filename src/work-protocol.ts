@@ -210,7 +210,7 @@ export const ChildMessageSchema = Schema.Union([
     'type',
     'attempts',
   ]),
-])
+]).pipe(Schema.toTaggedUnion('type'))
 
 export type ChildMessage = typeof ChildMessageSchema.Type
 export type CoordinationMessage = Extract<

@@ -164,6 +164,16 @@ try {
       } finally {
         await lifecycle.close()
       }
+      if (scenario === 'ask') {
+        const sessionFiles = readdirSync(sessions).filter(
+          file => file.endsWith('.jsonl') && file !== 'earlier.jsonl'
+        )
+        for (const file of sessionFiles)
+          assert.ok(
+            !readFileSync(join(sessions, file), 'utf8').includes('"customType":"dev/workspace"'),
+            'continuing a paused task sends no dev/workspace message'
+          )
+      }
     }
     if (!started && !resumes) assert.deepEqual(readdirSync(sessions), ['earlier.jsonl'])
     if (empty) assert.equal(existsSync(join(area, '.git')), started)

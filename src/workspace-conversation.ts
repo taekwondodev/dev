@@ -201,37 +201,45 @@ export const retryDeferredGateReleases = (
     return warning === undefined ? [] : [warning]
   })
 
-const dropPrunedLeases = (
-  authority: WorkspaceAuthority,
-  state: ConversationState,
-  workspaceId: WorkspaceId,
-  excludeUseId?: WorkspaceId
-): void => {
-  for (const lease of state.leases.values()) {
-    if (lease.grant.workspaceId !== workspaceId || lease.useId === excludeUseId) continue
-    if (inDb(authority, lease.repositoryId, db => getUse(db, lease.useId)) !== undefined) continue
-    assertPrunedLeaseSettled(lease)
-    if (lease.gates !== undefined) {
-      releaseGates(lease.gates)
-      lease.gates = undefined
-    }
-    forgetPrunedLease(state, lease)
-  }
-}
-
 export const outgoingUses = (
   authority: WorkspaceAuthority,
   state: ConversationState,
   sourceWorkspaceId: WorkspaceId,
   excludeUseId?: WorkspaceId
 ): { readonly lease: GrantLease; readonly use: UseRecord }[] => {
-  dropPrunedLeases(authority, state, sourceWorkspaceId, excludeUseId)
-  return [...state.leases.values()]
-    .filter(lease => lease.grant.workspaceId === sourceWorkspaceId && lease.useId !== excludeUseId)
-    .flatMap(lease => {
-      const use = inDb(authority, lease.repositoryId, db => getUse(db, lease.useId))
-      return use === undefined ? [] : [{ lease, use }]
+  const matching = [...state.leases.values()].filter(
+    lease => lease.grant.workspaceId === sourceWorkspaceId && lease.useId !== excludeUseId
+  )
+  const leasesByRepo = new Map<WorkspaceId, GrantLease[]>()
+  for (const lease of matching) {
+    const group = leasesByRepo.get(lease.repositoryId)
+    if (group === undefined) leasesByRepo.set(lease.repositoryId, [lease])
+    else group.push(lease)
+  }
+  const usesByKey = new Map<string, UseRecord>()
+  for (const [repositoryId, group] of leasesByRepo) {
+    inDb(authority, repositoryId, db => {
+      for (const lease of group) {
+        const use = getUse(db, lease.useId)
+        if (use !== undefined) usesByKey.set(`${repositoryId}/${lease.useId}`, use)
+      }
     })
+  }
+  const result: { readonly lease: GrantLease; readonly use: UseRecord }[] = []
+  for (const lease of matching) {
+    const use = usesByKey.get(`${lease.repositoryId}/${lease.useId}`)
+    if (use === undefined) {
+      assertPrunedLeaseSettled(lease)
+      if (lease.gates !== undefined) {
+        releaseGates(lease.gates)
+        lease.gates = undefined
+      }
+      forgetPrunedLease(state, lease)
+      continue
+    }
+    result.push({ lease, use })
+  }
+  return result
 }
 
 export type UseSettlement = Pick<UseRecord, 'stage' | 'reason'>
@@ -245,26 +253,72 @@ export const settleDependentsFirst = (
     throw cause
   }
 ): void => {
-  for (const { lease, use } of entries.toReversed()) {
-    if (use.stage === 'quiescent' || use.stage === 'unknown') continue
-    const settlement = settlementOf(use)
+  const pending: { readonly lease: GrantLease; readonly use: UseRecord }[] = []
+  for (const entry of entries.toReversed()) {
+    if (entry.use.stage === 'quiescent' || entry.use.stage === 'unknown') continue
+    pending.push(entry)
+  }
+  let index = 0
+  while (index < pending.length) {
+    const first = pending[index]
+    if (first === undefined) break
+    const { repositoryId } = first.lease
+    const batch = [first]
+    index += 1
+    while (index < pending.length) {
+      const next = pending[index]
+      if (next === undefined || next.lease.repositoryId !== repositoryId) break
+      batch.push(next)
+      index += 1
+    }
+    let aborted: { readonly cause: unknown } | undefined
+    let txAborted = false
     try {
-      inDb(authority, lease.repositoryId, db =>
+      inDb(authority, repositoryId, db =>
         transaction(db, () => {
-          const dependents = settlement.stage === 'quiescent' ? activeDependentUses(db, use.id) : []
-          const settled: UseSettlement =
-            dependents.length === 0
-              ? settlement
-              : {
-                  stage: 'unknown',
-                  reason: `${dependentsReason}: ${dependents.map(dependent => dependent.id).join(', ')}`,
-                }
-          saveUse(db, { ...use, ...settled, revision: use.revision + 1, updatedAt: now() })
+          for (const { use } of batch) {
+            let settlement: UseSettlement
+            try {
+              settlement = settlementOf(use)
+            } catch (cause) {
+              aborted = { cause }
+              break
+            }
+            db.exec('SAVEPOINT settle_use')
+            try {
+              const dependents =
+                settlement.stage === 'quiescent' ? activeDependentUses(db, use.id) : []
+              const settled: UseSettlement =
+                dependents.length === 0
+                  ? settlement
+                  : {
+                      stage: 'unknown',
+                      reason: `${dependentsReason}: ${dependents.map(dependent => dependent.id).join(', ')}`,
+                    }
+              saveUse(db, { ...use, ...settled, revision: use.revision + 1, updatedAt: now() })
+              db.exec('RELEASE SAVEPOINT settle_use')
+            } catch (cause) {
+              try {
+                db.exec('ROLLBACK TO SAVEPOINT settle_use')
+                db.exec('RELEASE SAVEPOINT settle_use')
+              } catch {
+                txAborted = true
+              }
+              try {
+                onFailure(cause)
+              } catch (propagated) {
+                aborted = { cause: propagated }
+                break
+              }
+              if (txAborted) break
+            }
+          }
         })
       )
     } catch (cause) {
-      onFailure(cause)
+      if (aborted === undefined && !txAborted) onFailure(cause)
     }
+    if (aborted !== undefined) throw aborted.cause
   }
 }
 

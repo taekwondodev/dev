@@ -1,7 +1,12 @@
 import { closeSync, constants, fchmodSync, fsyncSync, openSync } from 'node:fs'
 import { join } from 'node:path'
 import { taskRelease } from './workspace-labels.ts'
-import { toGrant, inDb, validateWorkspace, type WorkspaceAuthority } from './workspace-authority.ts'
+import {
+  toGrant,
+  inDb,
+  validateWorkspaceIdentity,
+  type WorkspaceAuthority,
+} from './workspace-authority.ts'
 import {
   assertNoLiveExecution,
   type ConversationState,
@@ -160,7 +165,7 @@ const orderedAllocationGates = (
     const record = inDb(authority, group.repositoryId, db => getWorkspace(db, group.workspaceId))
     if (record === undefined || record.path !== group.path)
       requireReview(`Lock no longer matches its checkout: ${group.path}`)
-    validateWorkspace(authority, record)
+    validateWorkspaceIdentity(authority, record)
   }
   const acquired = acquireInOrder(authority, groups)
   const sourceGates = acquired.find(held => held.path === source.path)?.gates
@@ -289,6 +294,7 @@ const allocateWorktree = (
       )
         requireReview('This conversation switched checkouts before worktree creation')
     })
+    authority.ensureTaskIndexed(source.repo, taskId)
     inDb(authority, source.repo, db =>
       transaction(db, () => {
         const task = getTask(db, taskId)
@@ -421,6 +427,7 @@ export const allocateDelegatedWorkspace = (
       )
       const kind: LeaseKind =
         execution === undefined ? { kind: 'ordinary' } : { kind: 'execution', execution }
+      authority.ensureWorkspaceIndexed(source.repo, allocation.workspace.id)
       inDb(authority, source.repo, db =>
         transaction(db, () => {
           putWorkspace(db, allocation.workspace)
@@ -498,6 +505,7 @@ export const isolateContendedWriter = (
         kind: 'ordinary',
         released: false,
       }
+      authority.ensureWorkspaceIndexed(source.repo, allocation.workspace.id)
       inDb(authority, source.repo, db =>
         transaction(db, () => {
           putWorkspace(db, allocation.workspace)

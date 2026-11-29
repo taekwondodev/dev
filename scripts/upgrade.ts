@@ -447,6 +447,7 @@ const reclaimWorktree = Effect.gen(function* () {
     path =>
       !path.startsWith('node_modules/') &&
       !path.startsWith('.dev/native/') &&
+      !path.startsWith('.dev/dist/') &&
       basename(path) !== '.DS_Store'
   )
   const branch = yield* inWorktree(['branch', '--show-current'])
@@ -474,6 +475,7 @@ const reclaimWorktree = Effect.gen(function* () {
       )
   }
   yield* fs.remove(join(worktree, 'node_modules'), { recursive: true, force: true })
+  yield* fs.remove(join(worktree, '.dev', 'dist'), { recursive: true, force: true })
   return true
 })
 
@@ -655,12 +657,15 @@ const howToFix = (upgrade: Upgrade): string => {
   return `Fix \`${name}\` in any worktree of the dev checkout that ran \`npm run pi:update\`. In a separate worktree, first run \`git fetch origin ${name}\`, \`git switch --detach origin/${name}\`, \`npm ci --ignore-scripts\` and \`${candidatePrefix(upgrade)}npm run types:pi\`; its \`.dev/upgrade/worktree\` is already prepared.${candidatePrefix(upgrade) === '' ? '' : ' Do not run the commands below while `npm run pi:update` runs: it rebuilds the Pi candidate they use.'} Push with \`git push origin HEAD:${name}\`, then run \`npm run pi:update\` again from that dev checkout: it re-verifies this pull request and replaces this report. It refuses while a dev session is open in \`.dev/upgrade/worktree\`; quit that session first.`
 }
 
+const fixSteps = (upgrade: Upgrade): readonly string[] =>
+  isGreen(upgrade) ? [] : [howToFix(upgrade)]
+
 const beforeMerging = (upgrade: Upgrade, tail: number): readonly string[] => {
   const failed = failures(upgrade.verification)
   const scripts = Option.getOrElse(upgrade.verification.installScripts, () => [])
   if (failed.length === 0 && scripts.length === 0) return []
   return [
-    `### Before merging\n\n${howToFix(upgrade)}`,
+    ['### Before merging', ...fixSteps(upgrade)].join('\n\n'),
     ...failed.map(result =>
       [
         `#### \`${result.step}\` failed`,
@@ -756,7 +761,7 @@ const renderSummary = (upgrade: Upgrade): readonly string[] => {
 const verifiedLine = (upgrade: Upgrade, date: string): string =>
   `Verified ${upgrade.verified.upgraded ? 'the upgrade of main at ' : ''}${upgrade.verified.commit.slice(0, 12)} on ${date} with Node ${process.version}.`
 
-const renderReport = (upgrade: Upgrade, detail: Detail, date: string): string => {
+export const renderReport = (upgrade: Upgrade, detail: Detail, date: string): string => {
   const pi = Option.getOrUndefined(upgrade.verification.pi)
   return `${[
     ...renderSummary(upgrade),
@@ -782,7 +787,10 @@ const fittedBody = (upgrade: Upgrade, date: string): string => {
   }
   return `${[
     ...renderSummary(upgrade),
-    `${howToFix(upgrade)}\n\nThe full report exceeds the pull request body limit. It is saved in \`.dev/upgrade/report.md\` of the installation that ran \`npm run pi:update\`.`,
+    [
+      ...fixSteps(upgrade),
+      'The full report exceeds the pull request body limit. It is saved in `.dev/upgrade/report.md` of the installation that ran `npm run pi:update`.',
+    ].join('\n\n'),
     afterMerging(upgrade),
     verifiedLine(upgrade, date),
   ].join('\n\n')}\n`

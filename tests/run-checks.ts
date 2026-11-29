@@ -5,11 +5,13 @@ import { dirname, join } from 'node:path'
 import { parseArgs } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import type { CheckOutcome } from '../scripts/upgrade-checks.ts'
+import { linkPiDeclarationsSync } from '../scripts/resolve-pi.ts'
 
 interface Job {
   readonly suite: string
   readonly label: string
   readonly argv: readonly [string, ...string[]]
+  readonly command?: string
 }
 
 interface Outcome extends Job {
@@ -26,13 +28,21 @@ const files =
   (...paths: string[]) =>
   () =>
     paths.map(path => ({ label: path, argv: [process.execPath, path] as const }))
-const npmScript = (script: string) => () => [
-  { label: `npm run ${script}`, argv: ['npm', 'run', '-s', script] as const },
-]
-
 const suites: Record<string, () => readonly Omit<Job, 'suite'>[]> = {
-  lint: npmScript('lint'),
-  'format:check': npmScript('format:check'),
+  lint: () => [
+    {
+      label: 'npm run lint',
+      command: 'npm run lint',
+      argv: [process.execPath, 'scripts/lint.ts', '--skip-types-pi'] as const,
+    },
+  ],
+  'format:check': () => [
+    {
+      label: 'npm run format:check',
+      command: 'npm run format:check',
+      argv: [join(checkout, 'node_modules', '.bin', 'oxfmt'), '--check', '.'] as const,
+    },
+  ],
   smoke: files(
     'tests/code-policy-check.ts',
     'tests/install-check.ts',
@@ -211,17 +221,15 @@ if (options.all && selected.length > 0) throw new Error('--all takes no suite na
 const everySuite = options.all ? Object.keys(suites) : recurringSuites
 const chosen = selected.length > 0 ? selected : everySuite
 
-execFileSync(process.execPath, ['scripts/resolve-pi.ts'], { cwd: checkout, stdio: 'inherit' })
+linkPiDeclarationsSync()
 const durations = readDurations()
 const jobs = chosen.flatMap(suite =>
-  suites[suite]!().map(({ label, argv }) => ({ suite, label, argv }))
+  suites[suite]!().map(({ label, argv, command }) => ({ suite, label, argv, command }))
 )
 const unmeasured = Number.MAX_SAFE_INTEGER
-const longestFirst = jobs
-  .toSorted(
-    (left, right) => (durations[right.label] ?? unmeasured) - (durations[left.label] ?? unmeasured)
-  )
-  .values()
+const queue = jobs.toSorted(
+  (left, right) => (durations[right.label] ?? unmeasured) - (durations[left.label] ?? unmeasured)
+)
 let attachedDevice: string | undefined
 let ramDisk: string | undefined
 const terminateChild = (child: ChildProcess): void => {
@@ -241,7 +249,8 @@ const stopOnSignal = (exitCode: number) => () => {
 }
 process.once('SIGINT', stopOnSignal(130))
 process.once('SIGTERM', stopOnSignal(143))
-const needsRamDisk = (suite: string): boolean => suite !== 'lint' && suite !== 'format:check'
+const skipRamDiskSuites = new Set(['lint', 'format:check', 'smoke', 'profile:check'])
+const needsRamDisk = (suite: string): boolean => !skipRamDiskSuites.has(suite)
 if (chosen.some(needsRamDisk))
   ramDisk = mountRamDisk(device => {
     attachedDevice = device
@@ -251,9 +260,42 @@ const env = {
   NODE_COMPILE_CACHE: `${cacheDirectory}/compile`,
   ...(ramDisk === undefined ? {} : { TMPDIR: `${ramDisk}/` }),
 }
+const maxConcurrentWeb = 2
+let webInFlight = 0
+const waiters: (() => void)[] = []
+const notifyWaiters = (): void => {
+  while (waiters.length > 0) waiters.shift()?.()
+}
+const nextJob = async (): Promise<Job | undefined> => {
+  while (queue.length > 0) {
+    const index = queue.findIndex(
+      job => job.suite !== 'web:check' || webInFlight < maxConcurrentWeb
+    )
+    if (index !== -1) {
+      const [job] = queue.splice(index, 1)
+      if (job?.suite === 'web:check') webInFlight += 1
+      return job
+    }
+    await new Promise<void>(resolve => {
+      waiters.push(resolve)
+    })
+  }
+  return undefined
+}
 const outcomes: Outcome[] = []
 const worker = async () => {
-  for (const job of longestFirst) outcomes.push(await run(job, env))
+  while (true) {
+    const job = await nextJob()
+    if (job === undefined) return
+    try {
+      outcomes.push(await run(job, env))
+    } finally {
+      if (job.suite === 'web:check') {
+        webInFlight -= 1
+        notifyWaiters()
+      }
+    }
+  }
 }
 try {
   await Promise.all(Array.from({ length: Math.min(availableParallelism(), jobs.length) }, worker))
@@ -291,9 +333,9 @@ if (options.report !== undefined)
   writeFileSync(
     options.report,
     JSON.stringify(
-      ordered.map(({ suite, argv: [file, ...args], code, ms, output }): CheckOutcome => ({
+      ordered.map(({ suite, command, argv: [file, ...args], code, ms, output }): CheckOutcome => ({
         suite,
-        command: [file === process.execPath ? 'node' : file, ...args].join(' '),
+        command: command ?? [file === process.execPath ? 'node' : file, ...args].join(' '),
         passed: code === 0,
         ms,
         output,

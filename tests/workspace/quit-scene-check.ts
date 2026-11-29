@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import { Writable } from 'node:stream'
 import { inflateSync } from 'node:zlib'
+import * as Clock from 'effect/Clock'
 import * as Effect from 'effect/Effect'
 import * as Fiber from 'effect/Fiber'
 import * as TestClock from 'effect/testing/TestClock'
@@ -55,14 +56,14 @@ const load = (isLive = true, ...columns: [number?]) =>
     loadQuitGraphics(isLive, columns.length === 0 ? 120 : columns[0], graphics.hold, terminal)
   )
 
-const collector = () => {
+const collector = (now: () => number = () => performance.now()) => {
   const chunks: string[] = []
   const frameTimes: number[] = []
   const stream = new Writable({
     write(chunk, _encoding, done) {
       const text = String(chunk)
       chunks.push(text)
-      if (text.includes('\x1b[?2026h')) frameTimes.push(performance.now())
+      if (text.includes('\x1b[?2026h')) frameTimes.push(now())
       done()
     },
   })
@@ -325,18 +326,26 @@ const sweepOutput = (
   settle: SceneShape | undefined,
   sweepMs = 400,
   label = SUMMARY
-) => {
-  const out = collector()
-  return Effect.runPromise(
-    Effect.scoped(
-      Effect.gen(function* () {
-        const indicator = yield* sweepIndicator(style, out.stream, withGraphics)
-        yield* indicator.sweepDone.pipe(Effect.delay(sweepMs))
-        if (settle !== undefined) yield* indicator.settle(settle, label)
-      })
-    )
-  ).then(() => out)
-}
+) =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const clock = yield* Clock.Clock
+      const out = collector(() => clock.currentTimeMillisUnsafe())
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const indicator = yield* sweepIndicator(style, out.stream, withGraphics)
+          yield* TestClock.adjust(sweepMs)
+          yield* indicator.sweepDone
+          if (settle !== undefined) {
+            const settling = yield* Effect.forkChild(indicator.settle(settle, label))
+            yield* TestClock.adjust(3_000)
+            yield* Fiber.join(settling)
+          }
+        })
+      )
+      return out
+    }).pipe(Effect.provide(TestClock.layer()))
+  )
 
 const SUMMARY = '\x1b[32m✓ 1 worktree removed\x1b[0m\x1b[2m · 0.4s\x1b[0m'
 const runSweep = (...args: Parameters<typeof sweepOutput>) =>
@@ -506,23 +515,28 @@ await claim('a label that does not fit beside the strip is left out', async () =
     )
 })
 
-const heldSweep = async (sweepMs: number, shape: SceneShape) => {
-  const out = collector()
-  const holding: QuitGraphics = {
-    ...graphics,
-    hold: { begin: () => out.stream.write('<held>'), end: () => out.stream.write('<free>') },
-  }
-  await Effect.runPromise(
-    Effect.scoped(
-      Effect.gen(function* () {
-        const indicator = yield* sweepIndicator(live, out.stream, holding)
-        yield* indicator.sweepDone.pipe(Effect.delay(sweepMs))
-        yield* indicator.settle(shape, SUMMARY)
-      })
-    )
+const heldSweep = async (sweepMs: number, shape: SceneShape) =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const clock = yield* Clock.Clock
+      const out = collector(() => clock.currentTimeMillisUnsafe())
+      const holding: QuitGraphics = {
+        ...graphics,
+        hold: { begin: () => out.stream.write('<held>'), end: () => out.stream.write('<free>') },
+      }
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const indicator = yield* sweepIndicator(live, out.stream, holding)
+          yield* TestClock.adjust(sweepMs)
+          yield* indicator.sweepDone
+          const settling = yield* Effect.forkChild(indicator.settle(shape, SUMMARY))
+          yield* TestClock.adjust(3_000)
+          yield* Fiber.join(settling)
+        })
+      )
+      return out.text()
+    }).pipe(Effect.provide(TestClock.layer()))
   )
-  return out.text()
-}
 
 await claim(
   'a strip holds other terminal output from its first frame until its rows are cleared',
@@ -543,18 +557,12 @@ await claim('a sweep summary holds its final frame for 250 ms, then fades out', 
   assertHoldsThenLeaves((await sweepOutput(live, graphics, found)).frameTimes)
 })
 
-await claim('a sweep finishing within the indicator delay shows no progress', async () => {
+await claim('a sweep finishing within the indicator delay shows no progress or strip', async () => {
   for (const available of [graphics, undefined]) {
     assert.equal(await runSweep(live, available, empty, 20), '')
     assert.equal(await runSweep(live, available, undefined, 20), '')
+    assert.equal(await runSweep(live, available, found, 20), '')
   }
-  const summary = await runSweep(live, graphics, found, 20)
-  assert.ok(
-    summary.startsWith(`\n\n\x1b[${ROWS}A\x1b[?25l\x1b7`),
-    JSON.stringify(summary.slice(0, 40))
-  )
-  assert.ok(!summary.includes('Cleaning up checkouts'))
-  assertNothingLeft(summary)
 })
 
 await claim('a slow sweep with nothing to show deletes its strip and keeps no rows', async () => {
@@ -575,22 +583,29 @@ await claim('release strips show progress and result, then leave nothing', async
     available: QuitGraphics | undefined,
     succeeds = true,
     finished = true
-  ) => {
-    const out = collector()
-    const strip = await Effect.runPromise(
-      Effect.scoped(
-        Effect.gen(function* () {
-          const active = yield* releaseIndicator(style, out.stream, available, initial, 1)
-          if (active === undefined) return false
-          yield* active.begin(0)
-          yield* active.end(0, succeeds).pipe(Effect.delay(80))
-          if (finished) yield* active.finish(RESULT)
-          return true
-        })
-      )
+  ) =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const clock = yield* Clock.Clock
+        const out = collector(() => clock.currentTimeMillisUnsafe())
+        const strip = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const active = yield* releaseIndicator(style, out.stream, available, initial, 1)
+            if (active === undefined) return false
+            yield* active.begin(0)
+            yield* TestClock.adjust(80)
+            yield* active.end(0, succeeds)
+            if (finished) {
+              const finishing = yield* Effect.forkChild(active.finish(RESULT))
+              yield* TestClock.adjust(3_000)
+              yield* Fiber.join(finishing)
+            }
+            return true
+          })
+        )
+        return { strip, text: out.text(), frameTimes: out.frameTimes }
+      }).pipe(Effect.provide(TestClock.layer()))
     )
-    return { strip, text: out.text(), frameTimes: out.frameTimes }
-  }
   const shown = await run(live, graphics)
   assert.ok(shown.strip)
   assert.ok(shown.text.includes('\x1b[2mReleasing 1 task… 0.'))

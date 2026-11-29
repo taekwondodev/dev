@@ -1,4 +1,5 @@
 import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import * as NodeRuntime from '@effect/platform-node/NodeRuntime'
 import * as NodeServices from '@effect/platform-node/NodeServices'
 import * as Arr from 'effect/Array'
@@ -10,7 +11,6 @@ import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
 import * as FetchHttpClient from 'effect/http/FetchHttpClient'
 import { errorText } from '../src/error-text.ts'
-import { ensureNative } from '../src/native.ts'
 import { defaultDataHome, sessionDir } from '../src/preferences.ts'
 import { acquireMaintenance } from '../src/runtime-coordination.ts'
 import { defaultAuthorityRoot } from '../src/workspace-authority-root.ts'
@@ -65,10 +65,51 @@ const assertPrivateDataProtected = Effect.fnUntraced(
   )
 )
 
-const buildNative = Effect.try({
-  try: ensureNative,
-  catch: cause => failed('Cannot build the native addon', cause),
-}).pipe(Effect.flatMap(artifact => say(`native addon ready at ${artifact}\n`)))
+const buildNativeScript = `
+delete process.env.DEV_NATIVE_ADDON
+const { ensureNative } = await import(process.argv[1])
+process.stdout.write(ensureNative())
+`
+
+const buildDistScript = `
+import { basename, dirname } from 'node:path'
+const { ensureDistBundle, pruneDistBundles } = await import(process.argv[1])
+const entry = await ensureDistBundle()
+pruneDistBundles(basename(dirname(entry)))
+process.stdout.write(entry)
+`
+
+const buildCheckoutArtifact = Effect.fnUntraced(function* (options: {
+  readonly relativeModule: string
+  readonly script: string
+  readonly failureLabel: string
+  readonly readyLabel: string
+}) {
+  const fs = yield* FileSystem.FileSystem
+  const modulePath = join(checkout, options.relativeModule)
+  if (!(yield* fs.exists(modulePath))) return
+  const { stdout } = yield* run(process.execPath, [
+    '--input-type=module',
+    '--eval',
+    options.script,
+    pathToFileURL(modulePath).href,
+  ]).pipe(Effect.mapError(cause => failed(options.failureLabel, cause)))
+  yield* say(`${options.readyLabel} at ${stdout}\n`)
+})
+
+const buildNative = buildCheckoutArtifact({
+  relativeModule: join('src', 'native.ts'),
+  script: buildNativeScript,
+  failureLabel: 'Cannot build the native addon',
+  readyLabel: 'native addon ready',
+})
+
+const buildDist = buildCheckoutArtifact({
+  relativeModule: join('src', 'dist-bundle.ts'),
+  script: buildDistScript,
+  failureLabel: 'Cannot build the bundled entrypoints',
+  readyLabel: 'bundled entrypoints ready',
+})
 
 const setup = Effect.fnUntraced(
   function* (requestedDataHome: Option.Option<string>) {
@@ -80,6 +121,7 @@ const setup = Effect.fnUntraced(
     const pi = yield* resolvePiPackage
     yield* linkPiDeclarations
     yield* buildNative
+    yield* buildDist
     yield* fs.makeDirectory(dataHome, { recursive: true, mode: 0o700 })
     yield* sessionDir(dataHome)
     const observation = {
@@ -143,6 +185,7 @@ const update = Effect.fnUntraced(
       yield* say('reinstalled dependencies from the updated package-lock.json\n')
     }
     yield* buildNative
+    yield* buildDist
     const cleanup = yield* Effect.try({
       try: () => cleanupUpgradeWorkspace(authority, claim, candidateRelease),
       catch: cause => failed('Dev updated, but upgrade cleanup failed', cause),
@@ -205,6 +248,7 @@ const rollback = Effect.fnUntraced(
     }
     yield* linkPiDeclarations
     yield* buildNative
+    yield* buildDist
     yield* say(
       `rolled dev checkout back to ${ref.value}; external Pi, workflow, credentials and sessions were not changed\n`
     )

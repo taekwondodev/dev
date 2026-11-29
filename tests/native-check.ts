@@ -1,21 +1,27 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import {
+  chmodSync,
   copyFileSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Worker } from 'node:worker_threads'
+import type { DevNative } from '../src/native.ts'
 import { makeClaims } from './workspace/workspace-check-support.ts'
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'dev-native-check-')))
@@ -24,7 +30,7 @@ const workers: Worker[] = []
 
 const copySources = (checkout: string): string => {
   mkdirSync(join(checkout, 'src/native'), { recursive: true })
-  for (const file of ['native.ts', 'error-text.ts', 'native/dev-native.c'])
+  for (const file of ['native.ts', 'error-text.ts', 'installation-root.ts', 'native/dev-native.c'])
     copyFileSync(new URL(`../src/${file}`, import.meta.url), join(checkout, 'src', file))
   return pathToFileURL(join(checkout, 'src/native.ts')).href
 }
@@ -119,6 +125,505 @@ try {
         () => native().renameExclusive(candidate, join(directory, 'absent')),
         /ENOENT|No such file/
       )
+    }
+  )
+  await claim(
+    'observeDirectories validates canonical real directories and rejects non-directories, symlinks, noncanonical paths and missing targets',
+    async () => {
+      const { native } = await import('../src/native.ts')
+      const directory = join(root, 'observe')
+      const childDir = join(directory, 'nested')
+      mkdirSync(childDir, { recursive: true, mode: 0o700 })
+      const observed = native().observeDirectories([directory, childDir])
+      if ('kind' in observed) throw new Error(`unexpected error: ${JSON.stringify(observed)}`)
+      assert.equal(observed.length, 2)
+      const checkObserved = (index: number, target: string) => {
+        const stat = lstatSync(target, { bigint: true })
+        const tuple = observed[index]
+        if (tuple === undefined) throw new Error(`missing tuple at ${index}`)
+        assert.equal(tuple[0], String(stat.dev))
+        assert.equal(tuple[1], String(stat.ino))
+        assert.match(tuple[2], /^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$/)
+      }
+      checkObserved(0, directory)
+      checkObserved(1, childDir)
+      const regularFile = join(directory, 'plain.txt')
+      writeFileSync(regularFile, 'plain')
+      assert.deepEqual(native().observeDirectories([directory, regularFile]), {
+        kind: 'not-directory',
+        index: 1,
+      })
+      const dirLink = join(directory, 'dir-link')
+      symlinkSync(childDir, dirLink)
+      assert.deepEqual(native().observeDirectories([dirLink]), {
+        kind: 'not-directory',
+        index: 0,
+      })
+      const nestedViaLink = join(dirLink, 'leaf')
+      mkdirSync(join(childDir, 'leaf'))
+      assert.deepEqual(native().observeDirectories([nestedViaLink]), {
+        kind: 'noncanonical',
+        index: 0,
+      })
+      assert.deepEqual(native().observeDirectories([`${childDir}/`]), {
+        kind: 'noncanonical',
+        index: 0,
+      })
+      const missing = native().observeDirectories([join(directory, 'missing-dir')])
+      assert.ok('kind' in missing && missing.kind === 'unavailable' && missing.index === 0)
+    }
+  )
+
+  await claim(
+    'verifySqliteFiles enforces parent privacy, regular single-link files, private sidecars and exact uid validation',
+    async () => {
+      const { native } = await import('../src/native.ts')
+      const uid = process.getuid?.() ?? 0
+      const base = join(root, 'sqlite-verify')
+      const privateDir = join(base, 'private')
+      mkdirSync(privateDir, { recursive: true, mode: 0o700 })
+      chmodSync(privateDir, 0o700)
+      const dbPath = join(privateDir, 'records.sqlite')
+      writeFileSync(dbPath, 'fixture', { mode: 0o600 })
+      chmodSync(dbPath, 0o600)
+      const stat = lstatSync(dbPath, { bigint: true })
+      assert.deepEqual(native().verifySqliteFiles(dbPath, uid, privateDir), {
+        ok: true,
+        identity: `${stat.dev}:${stat.ino}`,
+      })
+      assert.throws(() => native().verifySqliteFiles(dbPath, Number.NaN, privateDir))
+      assert.throws(() => native().verifySqliteFiles(dbPath, -1, privateDir))
+      assert.deepEqual(native().verifySqliteFiles(dbPath, uid, join(base, 'no-such-dir')), {
+        ok: false,
+        kind: 'dir-missing',
+        target: join(base, 'no-such-dir'),
+      })
+      const parentLink = join(base, 'dir-link')
+      symlinkSync(privateDir, parentLink)
+      assert.deepEqual(native().verifySqliteFiles(dbPath, uid, parentLink), {
+        ok: false,
+        kind: 'dir-unsafe',
+        target: parentLink,
+      })
+      const publicDir = join(base, 'public')
+      mkdirSync(publicDir, { mode: 0o755 })
+      chmodSync(publicDir, 0o755)
+      assert.deepEqual(native().verifySqliteFiles(dbPath, uid, publicDir), {
+        ok: false,
+        kind: 'dir-not-private',
+        target: publicDir,
+      })
+      const missingDb = join(privateDir, 'missing.sqlite')
+      assert.deepEqual(native().verifySqliteFiles(missingDb, uid, privateDir), {
+        ok: false,
+        kind: 'missing',
+        target: missingDb,
+      })
+      const dbLink = join(privateDir, 'link.sqlite')
+      symlinkSync(dbPath, dbLink)
+      assert.deepEqual(native().verifySqliteFiles(dbLink, uid, privateDir), {
+        ok: false,
+        kind: 'file-unsafe',
+        target: dbLink,
+      })
+      const hardlinked = join(privateDir, 'hardlinked.sqlite')
+      writeFileSync(hardlinked, 'fixture', { mode: 0o600 })
+      chmodSync(hardlinked, 0o600)
+      linkSync(hardlinked, join(privateDir, 'hardlinked-alias.sqlite'))
+      assert.deepEqual(native().verifySqliteFiles(hardlinked, uid, privateDir), {
+        ok: false,
+        kind: 'file-unsafe',
+        target: hardlinked,
+      })
+      const publicDb = join(privateDir, 'public.sqlite')
+      writeFileSync(publicDb, 'fixture', { mode: 0o644 })
+      chmodSync(publicDb, 0o644)
+      assert.deepEqual(native().verifySqliteFiles(publicDb, uid, privateDir), {
+        ok: false,
+        kind: 'file-not-private',
+        target: publicDb,
+      })
+      const walPath = `${dbPath}-wal`
+      writeFileSync(walPath, 'wal', { mode: 0o644 })
+      chmodSync(walPath, 0o644)
+      assert.deepEqual(native().verifySqliteFiles(dbPath, uid, privateDir), {
+        ok: false,
+        kind: 'sidecar-unsafe',
+        target: walPath,
+      })
+      rmSync(walPath)
+      const shmPath = `${dbPath}-shm`
+      symlinkSync(dbPath, shmPath)
+      assert.deepEqual(native().verifySqliteFiles(dbPath, uid, privateDir), {
+        ok: false,
+        kind: 'sidecar-unsafe',
+        target: shmPath,
+      })
+    }
+  )
+
+  await claim(
+    'withNativeAddon propagates a validated token on cold boot, clears DEV_NATIVE_ADDON on adoption, and rejects stale or mismatched tokens',
+    () => {
+      const checkout = join(root, 'addon-env')
+      const entry = copySources(checkout)
+      const parentScript = `
+        const { withNativeAddon, ensureNative } = await import(${JSON.stringify(entry)})
+        const env = withNativeAddon({})
+        console.log(JSON.stringify({ token: env.DEV_NATIVE_ADDON, artifact: ensureNative() }))
+      `
+      const parentOut = JSON.parse(
+        execFileSync(process.execPath, ['--input-type=module', '-e', parentScript], {
+          encoding: 'utf8',
+        })
+      ) as { token: string; artifact: string }
+      assert.ok(parentOut.token.length > 0)
+      const parsed = JSON.parse(parentOut.token) as { path: string; node: string; flags: string }
+      assert.equal(parsed.path, parentOut.artifact)
+      const childScript = `
+        const { ensureNative } = await import(${JSON.stringify(entry)})
+        console.log(JSON.stringify({ remaining: process.env.DEV_NATIVE_ADDON ?? null, artifact: ensureNative() }))
+      `
+      const adoptedArtifact = join(checkout, '.dev/native/dev-native-adopted000000000.node')
+      copyFileSync(parentOut.artifact, adoptedArtifact)
+      const adoptedToken = JSON.stringify({ ...parsed, path: adoptedArtifact })
+      const childOut = JSON.parse(
+        execFileSync(process.execPath, ['--input-type=module', '-e', childScript], {
+          env: { ...process.env, DEV_NATIVE_ADDON: adoptedToken },
+          encoding: 'utf8',
+        })
+      ) as { remaining: string | null; artifact: string }
+      assert.equal(childOut.remaining, null)
+      assert.equal(childOut.artifact, adoptedArtifact)
+
+      const staleArtifact = join(checkout, '.dev/native/dev-native-0000000000000000.node')
+      writeFileSync(staleArtifact, 'stale')
+      const staleToken = JSON.stringify({ ...parsed, path: staleArtifact, node: '0.0.0' })
+      const staleOut = JSON.parse(
+        execFileSync(process.execPath, ['--input-type=module', '-e', childScript], {
+          env: { ...process.env, DEV_NATIVE_ADDON: staleToken },
+          encoding: 'utf8',
+        })
+      ) as { remaining: string | null; artifact: string }
+      assert.equal(staleOut.remaining, null)
+      assert.equal(staleOut.artifact, parentOut.artifact)
+
+      const rawPathOut = JSON.parse(
+        execFileSync(process.execPath, ['--input-type=module', '-e', childScript], {
+          env: { ...process.env, DEV_NATIVE_ADDON: staleArtifact },
+          encoding: 'utf8',
+        })
+      ) as { remaining: string | null; artifact: string }
+      assert.equal(rawPathOut.remaining, null)
+      assert.equal(rawPathOut.artifact, parentOut.artifact)
+    }
+  )
+
+  await claim(
+    'inspectWorktreeFiles classifies files, symlinks, directories, hardlinks, wrong devices, missing paths and GCD batches',
+    async () => {
+      const { native } = await import('../src/native.ts')
+      const wt = join(root, 'worktree-inspect')
+      mkdirSync(join(wt, 'plain-dir'), { recursive: true })
+      writeFileSync(join(wt, 'alpha.txt'), 'hello')
+      symlinkSync('alpha.txt', join(wt, 'link.txt'))
+      linkSync(join(wt, 'alpha.txt'), join(wt, 'hardlink.txt'))
+      const bulkPaths: string[] = []
+      for (let i = 0; i < 70; i += 1) {
+        const rel = `bulk-${i}.txt`
+        writeFileSync(join(wt, rel), `data-${i}`)
+        bulkPaths.push(rel)
+      }
+      const dev = String(lstatSync(wt, { bigint: true }).dev)
+      const paths = ['alpha.txt', 'link.txt', 'plain-dir', 'missing.txt', ...bulkPaths]
+      const results = native().inspectWorktreeFiles(wt, dev, paths, true)
+      assert.equal(results.length, paths.length * 3)
+      assert.equal(results[0], 5)
+      assert.equal(results[3], 1)
+      assert.equal(results[6], 6)
+      assert.equal(results[9], 2)
+      assert.equal(results[12], 0)
+      assert.equal(results[13], 6)
+      assert.equal(results[73 * 3], 0)
+      assert.equal(results[73 * 3 + 1], 7)
+      const noHardlink = native().inspectWorktreeFiles(wt, dev, ['alpha.txt'], false)
+      assert.deepEqual([...noHardlink], [0, 5, 0])
+      const wrongDev = native().inspectWorktreeFiles(wt, '999999999', ['alpha.txt'], false)
+      assert.equal(wrongDev[0], 4)
+      const empty = native().inspectWorktreeFiles(wt, dev, [], true)
+      assert.equal(empty.length, 0)
+      const restrictedDir = join(wt, 'restricted')
+      mkdirSync(restrictedDir, { mode: 0o700 })
+      writeFileSync(join(restrictedDir, 'secret.txt'), 'x')
+      chmodSync(restrictedDir, 0o000)
+      try {
+        const unreadable = native().inspectWorktreeFiles(wt, dev, ['restricted/secret.txt'], false)
+        assert.equal(unreadable[0], 3)
+        assert.ok((unreadable[2] ?? 0) > 0)
+      } finally {
+        chmodSync(restrictedDir, 0o700)
+      }
+      assert.throws(() => native().inspectWorktreeFiles(wt, dev, ['/etc/passwd'], true))
+      assert.throws(() => native().inspectWorktreeFiles(wt, dev, ['../escape'], true))
+      assert.throws(() => native().inspectWorktreeFiles(wt, dev, ['plain-dir/../alpha.txt'], true))
+      assert.throws(() => native().inspectWorktreeFiles(wt, dev, [''], true))
+      assert.throws(() => native().inspectWorktreeFiles(wt, dev, ['alpha\0.txt'], true))
+      assert.throws(() => native().inspectWorktreeFiles(wt, '-1', ['alpha.txt'], true))
+      assert.throws(() =>
+        native().inspectWorktreeFiles(wt, '9999999999999999999999999999999999', ['alpha.txt'], true)
+      )
+      const wrappedDev = String(BigInt(dev) + (1n << 32n))
+      const wrapped = native().inspectWorktreeFiles(wt, wrappedDev, ['alpha.txt'], false)
+      assert.equal(wrapped[0], 4)
+      const wtLink = join(root, 'worktree-link')
+      symlinkSync(wt, wtLink)
+      assert.throws(() => native().inspectWorktreeFiles(wtLink, dev, ['alpha.txt'], true))
+    }
+  )
+
+  await claim(
+    'flockAcquire, flockRelease and flockProbe enforce shared/exclusive locking, symlinks, FIFOs, mode/hardlink safety and worker-exit release',
+    async () => {
+      const { native } = await import('../src/native.ts')
+      const lockDir = join(root, 'flock-tests')
+      mkdirSync(lockDir, { recursive: true })
+      const lockPath = join(lockDir, 'sample.lock')
+      assert.equal(native().flockProbe(lockPath, true), 'missing')
+      assert.deepEqual(native().flockAcquire(lockPath, false, 0, false), {
+        ok: false,
+        kind: 'missing',
+      })
+      const exclusive = native().flockAcquire(lockPath, false, 0, true)
+      assert.equal(exclusive.ok, true)
+      assert.equal(native().flockProbe(lockPath, true), 'held')
+      assert.deepEqual(native().flockAcquire(lockPath, true, 0, false), { ok: false, kind: 'busy' })
+      assert.deepEqual(native().flockAcquire(lockPath, false, 5, false), {
+        ok: false,
+        kind: 'busy',
+      })
+      native().flockRelease(exclusive.fd)
+      assert.equal(native().flockProbe(lockPath, true), 'free')
+      const sharedOne = native().flockAcquire(lockPath, true, 0, false)
+      const sharedTwo = native().flockAcquire(lockPath, true, 0, false)
+      assert.equal(sharedOne.ok, true)
+      assert.equal(sharedTwo.ok, true)
+      assert.deepEqual(native().flockAcquire(lockPath, false, 0, false), {
+        ok: false,
+        kind: 'busy',
+      })
+      assert.equal(native().flockProbe(lockPath, false), 'held')
+      assert.equal(native().flockProbe(lockPath, true), 'free')
+      native().flockRelease(sharedOne.fd)
+      native().flockRelease(sharedTwo.fd)
+      const symlinkPath = join(lockDir, 'link.lock')
+      symlinkSync(lockPath, symlinkPath)
+      assert.equal(native().flockProbe(symlinkPath, true), 'unsafe')
+      assert.deepEqual(native().flockAcquire(symlinkPath, false, 0, false), {
+        ok: false,
+        kind: 'unsafe',
+      })
+      const fifoPath = join(lockDir, 'fifo.lock')
+      execFileSync('mkfifo', [fifoPath])
+      assert.equal(native().flockProbe(fifoPath, true), 'unsafe')
+      assert.deepEqual(native().flockAcquire(fifoPath, false, 0, false), {
+        ok: false,
+        kind: 'unsafe',
+      })
+      const held = native().flockAcquire(lockPath, false, 0, false)
+      assert.equal(held.ok, true)
+      chmodSync(lockPath, 0o644)
+      assert.equal(native().flockProbe(lockPath, true), 'unsafe')
+      chmodSync(lockPath, 0o600)
+      const hardlinkPath = join(lockDir, 'hardlink.lock')
+      linkSync(lockPath, hardlinkPath)
+      assert.equal(native().flockProbe(lockPath, true), 'unsafe')
+      rmSync(hardlinkPath)
+      assert.equal(native().flockProbe(lockPath, true), 'held')
+      native().flockRelease(held.fd)
+      const workerLock = join(lockDir, 'worker-exit.lock')
+      const holder = new Worker(
+        `
+          import { parentPort, workerData } from 'node:worker_threads'
+          const { native } = await import(workerData.nativeUrl)
+          const acquired = native().flockAcquire(workerData.lockPath, false, 0, true)
+          parentPort.postMessage(acquired.ok)
+          setInterval(() => {}, 1000)
+        `,
+        {
+          eval: true,
+          workerData: {
+            nativeUrl: new URL('../src/native.ts', import.meta.url).href,
+            lockPath: workerLock,
+          },
+        }
+      )
+      workers.push(holder)
+      const workerHeld = await new Promise<boolean>((resolve, reject) => {
+        holder.once('message', value => resolve(Boolean(value)))
+        holder.once('error', reject)
+      })
+      assert.equal(workerHeld, true)
+      assert.equal(native().flockProbe(workerLock, true), 'held')
+      await holder.terminate()
+      assert.equal(
+        native().flockProbe(workerLock, true),
+        'free',
+        'worker termination releases tracked flock descriptors'
+      )
+    }
+  )
+
+  await claim(
+    'vnodeWatcher detects file chmod, rename and directory writes via kqueue EVFILT_VNODE and unwatch stops notifications',
+    async () => {
+      const { native } = await import('../src/native.ts')
+      const dir = join(root, 'vnode-tests')
+      mkdirSync(dir, { recursive: true })
+      const file = join(dir, 'watched.sqlite')
+      const renamed = join(dir, 'watched-renamed.sqlite')
+      writeFileSync(file, 'initial', { mode: 0o600 })
+      const watcher = native().vnodeWatcherCreate()
+      try {
+        assert.equal(native().vnodeWatcherWatch(watcher, 10, dir, true), true)
+        assert.equal(native().vnodeWatcherWatch(watcher, 10, file, false), true)
+        assert.equal(native().vnodeWatcherPoll(watcher), null)
+        chmodSync(file, 0o644)
+        const afterChmod = native().vnodeWatcherPoll(watcher)
+        assert.ok(afterChmod !== null && afterChmod.includes(10))
+        assert.equal(native().vnodeWatcherPoll(watcher), null)
+        writeFileSync(join(dir, 'sidecar.wal'), 'wal')
+        const afterDirWrite = native().vnodeWatcherPoll(watcher)
+        assert.ok(afterDirWrite !== null && afterDirWrite.includes(10))
+        assert.equal(native().vnodeWatcherPoll(watcher), null)
+        renameSync(file, renamed)
+        const afterRename = native().vnodeWatcherPoll(watcher)
+        assert.ok(afterRename !== null && afterRename.includes(10))
+        native().vnodeWatcherUnwatch(watcher, 10)
+        chmodSync(renamed, 0o600)
+        assert.equal(native().vnodeWatcherPoll(watcher), null)
+      } finally {
+        native().vnodeWatcherClose(watcher)
+      }
+    }
+  )
+
+  await claim(
+    'verifyGitWorkspaceLinks observes main and linked worktrees, detects config edits, and rejects mismatched links, FIFOs and missing Git structure',
+    async () => {
+      const { native } = await import('../src/native.ts')
+      const repoDir = join(root, 'git-links-repo')
+      mkdirSync(join(repoDir, '.git', 'worktrees', 'wt1'), { recursive: true })
+      mkdirSync(join(repoDir, '.git', 'objects'), { recursive: true })
+      writeFileSync(join(repoDir, '.git', 'HEAD'), 'ref: refs/heads/main\n')
+      writeFileSync(join(repoDir, '.git', 'config'), '[core]\n')
+      const mainLinks = native().verifyGitWorkspaceLinks(
+        repoDir,
+        join(repoDir, '.git'),
+        join(repoDir, '.git')
+      )
+      assert.ok(mainLinks !== null && mainLinks.length > 0)
+      const wtDir = join(root, 'git-links-wt')
+      mkdirSync(wtDir, { recursive: true })
+      const adminDir = join(repoDir, '.git', 'worktrees', 'wt1')
+      writeFileSync(join(wtDir, '.git'), `gitdir: ${adminDir}\n`)
+      writeFileSync(join(adminDir, 'HEAD'), 'ref: refs/heads/wt1\n')
+      writeFileSync(join(adminDir, 'commondir'), '../..\n')
+      writeFileSync(join(adminDir, 'gitdir'), `${join(wtDir, '.git')}\n`)
+      const wtLinks = native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir)
+      assert.equal(wtLinks, mainLinks)
+      writeFileSync(join(repoDir, '.git', 'config'), '[core]\n\tbare = false\n')
+      const updatedLinks = native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir)
+      assert.ok(updatedLinks !== null && updatedLinks !== mainLinks)
+      rmSync(join(repoDir, '.git', 'objects'), { recursive: true })
+      assert.equal(native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir), null)
+      mkdirSync(join(repoDir, '.git', 'objects'), { recursive: true })
+      writeFileSync(join(adminDir, 'gitdir'), `${join(repoDir, '.git')}\n`)
+      assert.equal(native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir), null)
+      writeFileSync(join(adminDir, 'gitdir'), `${join(wtDir, '.git')}\n`)
+      rmSync(join(adminDir, 'HEAD'))
+      assert.equal(native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir), null)
+      writeFileSync(join(adminDir, 'HEAD'), 'ref: refs/heads/wt1\n')
+      writeFileSync(join(wtDir, '.git'), 'gitdir: /nonexistent/path\n')
+      assert.equal(native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir), null)
+      rmSync(join(wtDir, '.git'))
+      execFileSync('mkfifo', [join(wtDir, '.git')])
+      assert.equal(native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir), null)
+    }
+  )
+
+  await claim(
+    'an undefined-behavior-sanitized addon executes all native surfaces without trapping and rejects invalid process birth timestamps',
+    async () => {
+      const { nativeSourcePath, nodeIncludeDirectory } = await import('../src/native.ts')
+      const ubsanOut = join(root, 'dev-native-ubsan.node')
+      execFileSync(
+        'clang',
+        [
+          '-std=c17',
+          '-O1',
+          '-g',
+          '-fsanitize=undefined,integer,nullability',
+          '-fsanitize-trap=all',
+          '-bundle',
+          '-undefined',
+          'dynamic_lookup',
+          `-I${nodeIncludeDirectory()}`,
+          '-o',
+          ubsanOut,
+          nativeSourcePath,
+        ],
+        { stdio: 'pipe' }
+      )
+      const ubsan = createRequire(import.meta.url)(ubsanOut) as DevNative
+      const probeDir = join(root, 'ubsan-probe')
+      mkdirSync(probeDir, { mode: 0o700 })
+      const probeDb = join(probeDir, 'db.sqlite')
+      writeFileSync(probeDb, '', { mode: 0o600 })
+      assert.equal(Array.isArray(ubsan.observeDirectories([probeDir])), true)
+      assert.equal(ubsan.verifySqliteFiles(probeDb, process.geteuid?.() ?? 0, probeDir).ok, true)
+      assert.equal(ubsan.verifySqliteSidecars(probeDb, process.geteuid?.() ?? 0), null)
+      assert.ok(ubsan.processTable().length > 0)
+      const selfInfo = ubsan.processInfo(process.pid)
+      assert.ok(selfInfo !== null)
+      const family = ubsan.ownedProcessFamily(
+        process.pid,
+        new Float64Array([process.pid, selfInfo[2] ?? 0, selfInfo[3] ?? 0, selfInfo[4] ?? 0, 1]),
+        false,
+        new Float64Array(0)
+      )
+      assert.ok(family !== null && family.length > 0)
+      assert.throws(
+        () =>
+          ubsan.ownedProcessFamily(
+            process.pid,
+            new Float64Array([process.pid, selfInfo[2] ?? 0, Number.NaN, 0, 1]),
+            false,
+            new Float64Array(0)
+          ),
+        /birth time/
+      )
+      assert.throws(
+        () =>
+          ubsan.ownedProcessFamily(
+            process.pid,
+            null,
+            false,
+            new Float64Array([process.pid, selfInfo[2] ?? 0, 1.5, 0, 1])
+          ),
+        /birth time/
+      )
+      const lockFile = join(probeDir, 'ubsan.lock')
+      const lock = ubsan.flockAcquire(lockFile, false, 0, true)
+      assert.equal(lock.ok, true)
+      assert.equal(ubsan.flockProbe(lockFile, true), 'held')
+      ubsan.flockRelease(lock.fd)
+      const watcher = ubsan.vnodeWatcherCreate()
+      try {
+        assert.equal(ubsan.vnodeWatcherWatch(watcher, 1, probeDir, true), true)
+        assert.equal(ubsan.vnodeWatcherPoll(watcher), null)
+      } finally {
+        ubsan.vnodeWatcherClose(watcher)
+      }
     }
   )
   console.log(JSON.stringify({ result: 'passed', checks: passed }, null, 2))
