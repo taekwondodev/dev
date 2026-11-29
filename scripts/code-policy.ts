@@ -280,6 +280,46 @@ const tryCallsRealpath = (node: unknown): boolean => {
   return false
 }
 
+const isProcessArgvOne = (node: unknown): boolean =>
+  isAstNode(node) &&
+  node.type === 'MemberExpression' &&
+  node.computed === true &&
+  isAstNode(node.property) &&
+  node.property.type === 'Literal' &&
+  node.property.value === 1 &&
+  isAstNode(node.object) &&
+  node.object.type === 'MemberExpression' &&
+  node.object.computed === false &&
+  isAstNode(node.object.object) &&
+  node.object.object.type === 'Identifier' &&
+  node.object.object.name === 'process' &&
+  isAstNode(node.object.property) &&
+  node.object.property.type === 'Identifier' &&
+  node.object.property.name === 'argv'
+
+const isInsideTryBlock = (node: unknown): boolean => {
+  let child: unknown = node
+  let current = isAstNode(node) ? node.parent : undefined
+  while (isAstNode(current)) {
+    if (
+      current.type === 'FunctionDeclaration' ||
+      current.type === 'FunctionExpression' ||
+      current.type === 'ArrowFunctionExpression'
+    )
+      return false
+    if (
+      current.type === 'TryStatement' &&
+      current.block === child &&
+      current.handler !== null &&
+      current.handler !== undefined
+    )
+      return true
+    child = current
+    current = current.parent
+  }
+  return false
+}
+
 const isJsonStringifyCall = (node: unknown): boolean =>
   isAstNode(node) &&
   node.type === 'CallExpression' &&
@@ -640,6 +680,34 @@ const plugin = {
               return
             if (isJsonStringifyCall(node.left) && isJsonStringifyCall(node.right))
               context.report({ node, messageId: 'avoidStringifyEquality' })
+          },
+        }
+      },
+    } satisfies Rule,
+    'no-unguarded-argv-realpath': {
+      meta: {
+        type: 'problem',
+        schema: [],
+        messages: {
+          guardRealpath:
+            'Wrap realpathSync(process.argv[1]) in a try/catch so importing this module with a non-file argv[1] does not throw ENOENT.',
+        },
+      },
+      createOnce(context) {
+        return {
+          CallExpression(node) {
+            const { callee } = node
+            const isRealpath =
+              isAstNode(callee) &&
+              ((callee.type === 'Identifier' && callee.name === 'realpathSync') ||
+                (callee.type === 'MemberExpression' &&
+                  callee.computed === false &&
+                  isAstNode(callee.property) &&
+                  callee.property.type === 'Identifier' &&
+                  callee.property.name === 'realpathSync'))
+            if (!isRealpath) return
+            if (!isProcessArgvOne(node.arguments[0])) return
+            if (!isInsideTryBlock(node)) context.report({ node, messageId: 'guardRealpath' })
           },
         }
       },
