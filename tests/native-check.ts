@@ -320,64 +320,221 @@ try {
   )
 
   await claim(
-    'inspectWorktreeFiles classifies files, symlinks, directories, hardlinks, wrong devices, missing paths and GCD batches',
+    'inspectWorktreeFiles classifies files, symlinks, directories, hardlinks, wrong devices, missing paths, parent symlinks and GCD batches',
     async () => {
       const { native } = await import('../src/native.ts')
       const wt = join(root, 'worktree-inspect')
-      mkdirSync(join(wt, 'plain-dir'), { recursive: true })
+      mkdirSync(join(wt, 'plain-dir', 'nested'), { recursive: true })
       writeFileSync(join(wt, 'alpha.txt'), 'hello')
+      writeFileSync(join(wt, 'plain-dir', 'nested', 'deep.txt'), 'deep')
       symlinkSync('alpha.txt', join(wt, 'link.txt'))
+      symlinkSync(join(wt, 'plain-dir'), join(wt, 'dir-link'))
       linkSync(join(wt, 'alpha.txt'), join(wt, 'hardlink.txt'))
       const bulkPaths: string[] = []
       for (let i = 0; i < 70; i += 1) {
-        const rel = `bulk-${i}.txt`
+        const rel = `plain-dir/nested/bulk-${i}.txt`
         writeFileSync(join(wt, rel), `data-${i}`)
         bulkPaths.push(rel)
       }
       const dev = String(lstatSync(wt, { bigint: true }).dev)
-      const paths = ['alpha.txt', 'link.txt', 'plain-dir', 'missing.txt', ...bulkPaths]
-      const results = native().inspectWorktreeFiles(wt, dev, paths, true)
+      const paths = [
+        'alpha.txt',
+        'link.txt',
+        'plain-dir',
+        'missing.txt',
+        'dir-link/nested/deep.txt',
+        'no-such-dir/child.txt',
+        'alpha.txt/child.txt',
+        ...bulkPaths,
+      ]
+      const results = native().inspectWorktreeFiles(wt, dev, paths, true, true)
       assert.equal(results.length, paths.length * 3)
       assert.equal(results[0], 5)
       assert.equal(results[3], 1)
       assert.equal(results[6], 6)
       assert.equal(results[9], 2)
-      assert.equal(results[12], 0)
-      assert.equal(results[13], 6)
-      assert.equal(results[73 * 3], 0)
-      assert.equal(results[73 * 3 + 1], 7)
-      const noHardlink = native().inspectWorktreeFiles(wt, dev, ['alpha.txt'], false)
+      assert.equal(results[12], 7)
+      assert.equal(results[15], 2)
+      assert.equal(results[18], 3)
+      assert.ok((results[20] ?? 0) > 0)
+      assert.equal(results[21], 0)
+      assert.equal(results[22], 6)
+      assert.equal(results[76 * 3], 0)
+      assert.equal(results[76 * 3 + 1], 7)
+      const ignoredParent = native().inspectWorktreeFiles(
+        wt,
+        dev,
+        ['dir-link/nested/deep.txt'],
+        false,
+        false
+      )
+      assert.deepEqual([...ignoredParent], [0, 4, 0])
+      const noHardlink = native().inspectWorktreeFiles(wt, dev, ['alpha.txt'], false, true)
       assert.deepEqual([...noHardlink], [0, 5, 0])
-      const wrongDev = native().inspectWorktreeFiles(wt, '999999999', ['alpha.txt'], false)
+      const wrongDev = native().inspectWorktreeFiles(wt, '999999999', ['alpha.txt'], false, true)
       assert.equal(wrongDev[0], 4)
-      const empty = native().inspectWorktreeFiles(wt, dev, [], true)
+      const empty = native().inspectWorktreeFiles(wt, dev, [], true, true)
       assert.equal(empty.length, 0)
       const restrictedDir = join(wt, 'restricted')
-      mkdirSync(restrictedDir, { mode: 0o700 })
+      mkdirSync(join(restrictedDir, 'sub'), { recursive: true, mode: 0o700 })
       writeFileSync(join(restrictedDir, 'secret.txt'), 'x')
+      writeFileSync(join(restrictedDir, 'sub', 'deep.txt'), 'y')
       chmodSync(restrictedDir, 0o000)
       try {
-        const unreadable = native().inspectWorktreeFiles(wt, dev, ['restricted/secret.txt'], false)
+        const unreadable = native().inspectWorktreeFiles(
+          wt,
+          dev,
+          ['restricted/secret.txt', 'restricted/sub/deep.txt'],
+          false,
+          true
+        )
         assert.equal(unreadable[0], 3)
         assert.ok((unreadable[2] ?? 0) > 0)
+        assert.equal(unreadable[3], 3)
+        assert.ok((unreadable[5] ?? 0) > 0)
       } finally {
         chmodSync(restrictedDir, 0o700)
       }
-      assert.throws(() => native().inspectWorktreeFiles(wt, dev, ['/etc/passwd'], true))
-      assert.throws(() => native().inspectWorktreeFiles(wt, dev, ['../escape'], true))
-      assert.throws(() => native().inspectWorktreeFiles(wt, dev, ['plain-dir/../alpha.txt'], true))
-      assert.throws(() => native().inspectWorktreeFiles(wt, dev, [''], true))
-      assert.throws(() => native().inspectWorktreeFiles(wt, dev, ['alpha\0.txt'], true))
-      assert.throws(() => native().inspectWorktreeFiles(wt, '-1', ['alpha.txt'], true))
+      assert.throws(() => native().inspectWorktreeFiles(wt, dev, ['/etc/passwd'], true, true))
+      assert.throws(() => native().inspectWorktreeFiles(wt, dev, ['../escape'], true, true))
       assert.throws(() =>
-        native().inspectWorktreeFiles(wt, '9999999999999999999999999999999999', ['alpha.txt'], true)
+        native().inspectWorktreeFiles(wt, dev, ['plain-dir/../alpha.txt'], true, true)
+      )
+      assert.throws(() => native().inspectWorktreeFiles(wt, dev, [''], true, true))
+      assert.throws(() => native().inspectWorktreeFiles(wt, dev, ['alpha\0.txt'], true, true))
+      assert.throws(() => native().inspectWorktreeFiles(wt, '-1', ['alpha.txt'], true, true))
+      assert.throws(() =>
+        native().inspectWorktreeFiles(
+          wt,
+          '9999999999999999999999999999999999',
+          ['alpha.txt'],
+          true,
+          true
+        )
       )
       const wrappedDev = String(BigInt(dev) + (1n << 32n))
-      const wrapped = native().inspectWorktreeFiles(wt, wrappedDev, ['alpha.txt'], false)
+      const wrapped = native().inspectWorktreeFiles(wt, wrappedDev, ['alpha.txt'], false, true)
       assert.equal(wrapped[0], 4)
       const wtLink = join(root, 'worktree-link')
       symlinkSync(wt, wtLink)
-      assert.throws(() => native().inspectWorktreeFiles(wtLink, dev, ['alpha.txt'], true))
+      assert.throws(() => native().inspectWorktreeFiles(wtLink, dev, ['alpha.txt'], true, true))
+    }
+  )
+
+  await claim(
+    'syncFileCoW and syncDirectoryCoW clone files with exact nanosecond reuse, 0600/0700 modes, symlink/skip filtering and stale pruning',
+    async () => {
+      const { native } = await import('../src/native.ts')
+      const cowRoot = join(root, 'cow-sync')
+      const srcFile = join(cowRoot, 'src.txt')
+      const dstFile = join(cowRoot, 'dst.txt')
+      mkdirSync(cowRoot, { recursive: true })
+      writeFileSync(srcFile, 'alpha-payload', { mode: 0o644 })
+      native().syncFileCoW(srcFile, dstFile, false)
+      const firstStat = lstatSync(dstFile, { bigint: true })
+      const srcStat = lstatSync(srcFile, { bigint: true })
+      assert.equal(readFileSync(dstFile, 'utf8'), 'alpha-payload')
+      assert.equal(Number(firstStat.mode) & 0o777, 0o600)
+      assert.equal(firstStat.mtimeNs, srcStat.mtimeNs)
+      native().syncFileCoW(srcFile, dstFile, true)
+      assert.equal(lstatSync(dstFile, { bigint: true }).ino, firstStat.ino)
+      native().syncFileCoW(srcFile, dstFile, false)
+      assert.notEqual(lstatSync(dstFile, { bigint: true }).ino, firstStat.ino)
+      const secondIno = lstatSync(dstFile, { bigint: true }).ino
+      writeFileSync(srcFile, 'updated-payload-longer')
+      native().syncFileCoW(srcFile, dstFile, true)
+      assert.notEqual(lstatSync(dstFile, { bigint: true }).ino, secondIno)
+      assert.equal(readFileSync(dstFile, 'utf8'), 'updated-payload-longer')
+      const symSrc = join(cowRoot, 'sym-src.txt')
+      const symDst = join(cowRoot, 'sym-dst.txt')
+      symlinkSync(srcFile, symSrc)
+      native().syncFileCoW(symSrc, symDst, false)
+      assert.equal(existsSync(symDst), false)
+
+      const srcDir = join(cowRoot, 'src-dir')
+      const dstDir = join(cowRoot, 'dst-dir')
+      mkdirSync(join(srcDir, 'nested'), { recursive: true })
+      writeFileSync(join(srcDir, 'keep.ldb'), 'keep-data', { mode: 0o644 })
+      writeFileSync(join(srcDir, 'LOCK'), 'lock-data')
+      writeFileSync(join(srcDir, 'nested', 'inner.ldb'), 'inner-data', { mode: 0o644 })
+      symlinkSync(join(srcDir, 'keep.ldb'), join(srcDir, 'link.ldb'))
+      symlinkSync(join(srcDir, 'nested'), join(srcDir, 'link-dir'))
+      native().syncDirectoryCoW(srcDir, dstDir, false, ['LOCK'])
+      assert.equal(lstatSync(dstDir).mode & 0o777, 0o700)
+      assert.equal(lstatSync(join(dstDir, 'nested')).mode & 0o777, 0o700)
+      assert.equal(lstatSync(join(dstDir, 'keep.ldb')).mode & 0o777, 0o600)
+      assert.equal(readFileSync(join(dstDir, 'keep.ldb'), 'utf8'), 'keep-data')
+      assert.equal(readFileSync(join(dstDir, 'nested', 'inner.ldb'), 'utf8'), 'inner-data')
+      assert.equal(existsSync(join(dstDir, 'LOCK')), false)
+      assert.equal(existsSync(join(dstDir, 'link.ldb')), false)
+      assert.equal(existsSync(join(dstDir, 'link-dir')), false)
+      mkdirSync(join(dstDir, 'stale-dir'), { recursive: true })
+      writeFileSync(join(dstDir, 'stale-dir', 'old.ldb'), 'old')
+      writeFileSync(join(dstDir, 'stale.ldb'), 'old')
+      const keepBefore = lstatSync(join(dstDir, 'keep.ldb'), { bigint: true }).ino
+      const innerBefore = lstatSync(join(dstDir, 'nested', 'inner.ldb'), { bigint: true }).ino
+      native().syncDirectoryCoW(srcDir, dstDir, true, ['LOCK'])
+      assert.equal(lstatSync(join(dstDir, 'keep.ldb'), { bigint: true }).ino, keepBefore)
+      assert.equal(
+        lstatSync(join(dstDir, 'nested', 'inner.ldb'), { bigint: true }).ino,
+        innerBefore
+      )
+      assert.equal(existsSync(join(dstDir, 'stale.ldb')), false)
+      assert.equal(existsSync(join(dstDir, 'stale-dir')), false)
+      native().syncDirectoryCoW(join(cowRoot, 'missing-dir'), dstDir, true, ['LOCK'])
+      assert.equal(existsSync(dstDir), false)
+
+      assert.throws(() => native().syncFileCoW(srcFile, srcFile, false), /same file/)
+      assert.equal(readFileSync(srcFile, 'utf8'), 'updated-payload-longer')
+      assert.throws(() => native().syncDirectoryCoW(srcDir, srcDir, false, ['LOCK']), /same dir/)
+      assert.equal(readFileSync(join(srcDir, 'keep.ldb'), 'utf8'), 'keep-data')
+      assert.throws(() => native().syncFileCoW(`${srcFile}/`, dstFile, false), /trailing slash/)
+      assert.throws(
+        () => native().syncDirectoryCoW(`${srcDir}/`, dstDir, false, []),
+        /trailing slash/
+      )
+
+      const dirOverFile = join(cowRoot, 'dir-over-file')
+      mkdirSync(join(dirOverFile, 'inner'), { recursive: true })
+      writeFileSync(join(dirOverFile, 'inner', 'a.txt'), 'a')
+      native().syncFileCoW(srcFile, dirOverFile, false)
+      assert.equal(lstatSync(dirOverFile).isFile(), true)
+      assert.equal(readFileSync(dirOverFile, 'utf8'), 'updated-payload-longer')
+
+      native().syncDirectoryCoW(srcDir, dstDir, false, ['LOCK'])
+      const roStale = join(dstDir, 'ro-stale')
+      mkdirSync(roStale, { mode: 0o700 })
+      writeFileSync(join(roStale, 'old.txt'), 'old')
+      chmodSync(roStale, 0o500)
+      chmodSync(join(dstDir, 'nested'), 0o000)
+      native().syncDirectoryCoW(srcDir, dstDir, true, ['LOCK'])
+      assert.equal(existsSync(roStale), false)
+      assert.equal(lstatSync(join(dstDir, 'nested')).mode & 0o777, 0o700)
+      assert.equal(readFileSync(join(dstDir, 'nested', 'inner.ldb'), 'utf8'), 'inner-data')
+    }
+  )
+
+  await claim(
+    'checkNativeSource rejects symlink-following chmod/utime, path-based clonefile and missing NOFOLLOW/NOOWNERCOPY flags',
+    async () => {
+      const { checkNativeSource } = await import('../scripts/lint-native.ts')
+      assert.deepEqual(
+        checkNativeSource(
+          'int f(int fd, int dfd) { fchmod(fd, 0600); fchmodat(dfd, "a", 0600, AT_SYMLINK_NOFOLLOW); utimensat(dfd, "a", t, AT_SYMLINK_NOFOLLOW); fclonefileat(fd, dfd, "a", CLONE_NOOWNERCOPY); return 0; }',
+          'ok.c'
+        ),
+        []
+      )
+      const bad = checkNativeSource(
+        'int f(int fd, int dfd) { chmod("a", 0700); utimes("a", t); fchmodat(dfd, "a", 0600, 0); utimensat(dfd, "a", t, 0); clonefileat(fd, "a", dfd, "b", CLONE_NOFOLLOW); fclonefileat(fd, dfd, "a", 0); return 0; }',
+        'bad.c'
+      )
+      assert.ok(bad.some(msg => msg.includes('chmod(')))
+      assert.ok(bad.some(msg => msg.includes('utimes(')))
+      assert.ok(bad.some(msg => msg.includes('clonefileat(')))
+      assert.ok(bad.some(msg => msg.includes('fchmodat')))
+      assert.ok(bad.some(msg => msg.includes('utimensat')))
+      assert.ok(bad.some(msg => msg.includes('CLONE_NOOWNERCOPY')))
     }
   )
 
@@ -624,6 +781,28 @@ try {
       } finally {
         ubsan.vnodeWatcherClose(watcher)
       }
+      const ubsanCowSrc = join(probeDir, 'cow-src')
+      const ubsanCowDst = join(probeDir, 'cow-dst')
+      mkdirSync(join(ubsanCowSrc, 'sub'), { recursive: true })
+      writeFileSync(join(ubsanCowSrc, 'sub', 'item.txt'), 'ubsan')
+      symlinkSync(join(ubsanCowSrc, 'sub', 'item.txt'), join(ubsanCowSrc, 'link.txt'))
+      ubsan.syncFileCoW(join(ubsanCowSrc, 'sub', 'item.txt'), join(probeDir, 'single.txt'), false)
+      ubsan.syncFileCoW(join(ubsanCowSrc, 'sub', 'item.txt'), join(probeDir, 'single.txt'), true)
+      ubsan.syncDirectoryCoW(ubsanCowSrc, ubsanCowDst, false, ['LOCK'])
+      writeFileSync(join(ubsanCowDst, 'stale.txt'), 'stale')
+      ubsan.syncDirectoryCoW(ubsanCowSrc, ubsanCowDst, true, ['LOCK'])
+      symlinkSync(join(ubsanCowSrc, 'sub'), join(probeDir, 'cow-link'))
+      const ubsanDev = String(lstatSync(probeDir, { bigint: true }).dev)
+      const ubsanInv = ubsan.inspectWorktreeFiles(
+        probeDir,
+        ubsanDev,
+        ['cow-src/sub/item.txt', 'cow-link/item.txt', 'missing-parent/item.txt'],
+        true,
+        true
+      )
+      assert.equal(ubsanInv[0], 0)
+      assert.equal(ubsanInv[3], 7)
+      assert.equal(ubsanInv[6], 2)
     }
   )
   console.log(JSON.stringify({ result: 'passed', checks: passed }, null, 2))

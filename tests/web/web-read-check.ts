@@ -2,12 +2,15 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
+  writeFileSync,
 } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -981,6 +984,57 @@ try {
         beforeMutate,
         'next launch overwrote Chrome mutations in the copy from the source'
       )
+    }
+  )
+  await claim(
+    'profile refresh reuses unchanged files with nanosecond timestamps, skips LevelDB LOCK and symlinks, and prunes stale destination entries',
+    async () => {
+      const reuseSource = join(fixture, 'profile-reuse-source')
+      const reuseHome = join(fixture, 'profile-reuse-home')
+      const reuseSourceProfile = join(reuseSource, 'Default')
+      mkdirSync(join(reuseSourceProfile, 'Network'), { recursive: true })
+      mkdirSync(join(reuseSourceProfile, 'IndexedDB', 'site.leveldb'), { recursive: true })
+      mkdirSync(reuseHome, { mode: 0o700 })
+      writeFileSync(
+        join(reuseSource, 'Local State'),
+        JSON.stringify({ profile: { last_used: 'Default' } })
+      )
+      writeFileSync(join(reuseSourceProfile, 'Preferences'), '{"ok":true}')
+      const reuseDb = new DatabaseSync(join(reuseSourceProfile, 'Network', 'Cookies'))
+      try {
+        reuseDb.exec('CREATE TABLE cookies(name TEXT, value TEXT)')
+      } finally {
+        reuseDb.close()
+      }
+      const idbFile = join(reuseSourceProfile, 'IndexedDB', 'site.leveldb', '000001.ldb')
+      writeFileSync(idbFile, 'indexeddb-content')
+      writeFileSync(join(reuseSourceProfile, 'IndexedDB', 'site.leveldb', 'LOCK'), 'locked')
+      symlinkSync(idbFile, join(reuseSourceProfile, 'IndexedDB', 'site.leveldb', 'link.ldb'))
+      const owner = makeBrowserProfileOwner({
+        dataHome: reuseHome,
+        sourceUserData: reuseSource,
+        chromeExecutables: [chrome ?? process.execPath],
+      })
+      const first = await Effect.runPromise(owner.acquire(Date.now()))
+      first.release()
+      const dstProfile = join(first.copy.userDataDir, first.copy.profileDirectory)
+      const dstPrefs = join(dstProfile, 'Preferences')
+      const dstIdb = join(dstProfile, 'IndexedDB', 'site.leveldb', '000001.ldb')
+      assert.equal(existsSync(join(dstProfile, 'IndexedDB', 'site.leveldb', 'LOCK')), false)
+      assert.equal(existsSync(join(dstProfile, 'IndexedDB', 'site.leveldb', 'link.ldb')), false)
+      assert.equal(lstatSync(dstPrefs).mode & 0o777, 0o600)
+      assert.equal(lstatSync(dstIdb).mode & 0o777, 0o600)
+      const stalePath = join(dstProfile, 'IndexedDB', 'site.leveldb', 'stale.ldb')
+      writeFileSync(stalePath, 'stale')
+      const prefsBefore = lstatSync(dstPrefs, { bigint: true })
+      const idbBefore = lstatSync(dstIdb, { bigint: true })
+      const second = await Effect.runPromise(owner.acquire(Date.now() + 1))
+      second.release()
+      const prefsAfter = lstatSync(dstPrefs, { bigint: true })
+      const idbAfter = lstatSync(dstIdb, { bigint: true })
+      assert.equal(prefsAfter.ino, prefsBefore.ino, 'unchanged Preferences reused its inode')
+      assert.equal(idbAfter.ino, idbBefore.ino, 'unchanged IndexedDB file reused its inode')
+      assert.equal(existsSync(stalePath), false, 'stale destination entries were pruned')
     }
   )
 
