@@ -2,7 +2,7 @@ import * as Effect from 'effect/Effect'
 import * as FileSystem from 'effect/FileSystem'
 import * as Schema from 'effect/Schema'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { INSTALLATION_ROOT } from './installation-root.ts'
 import {
   WorkDispatchError,
   DispatchProfileSchema,
@@ -16,9 +16,7 @@ import { profilesRoot, selectPersonalFile } from './profiles.ts'
 
 const DISPATCH_FILE = 'crew-dispatch.json'
 
-const DEFAULT_DISPATCH = fileURLToPath(
-  new URL('../config/default-crew-dispatch.json', import.meta.url)
-)
+const DEFAULT_DISPATCH = join(INSTALLATION_ROOT, 'config', 'default-crew-dispatch.json')
 
 export const dispatchPaths = Effect.map(profilesRoot, root => ({
   personal: join(root, DISPATCH_FILE),

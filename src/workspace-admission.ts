@@ -11,6 +11,7 @@ import {
   inDb,
   registerWorkspace,
   validateWorkspace,
+  validateWorkspaceIdentity,
   type WorkspaceAuthority,
 } from './workspace-authority.ts'
 import {
@@ -81,6 +82,7 @@ import {
   hasForeignActiveWriter,
   openOperations,
   assertWithinLiveInDb,
+  type GitWorkspaceIdentity,
   type WorkspaceRecord,
   type BindingRecord,
   type ReservationRecord,
@@ -95,6 +97,31 @@ const claimGrant = (attachment: AttachmentHandle, grant: WorkspaceGrant): void =
   const owners = attachment.state.leaseAttachments.get(grant.useId) ?? new Set<WorkspaceId>()
   owners.add(attachment.token)
   attachment.state.leaseAttachments.set(grant.useId, owners)
+}
+
+interface CurrentSourceIdentity {
+  readonly repo: WorkspaceId
+  readonly binding: BindingRecord
+  readonly workspace: WorkspaceRecord
+  readonly git: GitWorkspaceIdentity
+}
+
+const currentSourceIdentity = (
+  authority: WorkspaceAuthority,
+  state: ConversationState
+): CurrentSourceIdentity => {
+  const binding =
+    state.pending !== undefined && state.pending.phase === 'confirmed'
+      ? state.pending.targetBinding
+      : state.binding
+  const workspace = inDb(authority, state.repositoryId, db => getWorkspace(db, binding.workspaceId))
+  if (workspace === undefined) requireReview(missingCheckoutText(binding.workspaceId))
+  return {
+    repo: state.repositoryId,
+    binding,
+    workspace,
+    git: validateWorkspaceIdentity(authority, workspace),
+  }
 }
 
 export const currentSource = (
@@ -225,7 +252,7 @@ const reserveForTask = (
 
 export interface AdmittedOperation<Authorization = WorkspaceAuthorization> {
   readonly authorization: Authorization
-  readonly observed?: GitWorkspace
+  readonly observed?: GitWorkspaceIdentity
 }
 
 type HeldCheckoutDecision<Reply> =
@@ -329,7 +356,7 @@ export const authorizeScopedWithin = (
   attachment: AttachmentHandle,
   within: WorkspaceGrant,
   continuation: ScopedContinuation,
-  observed: GitWorkspace | undefined
+  observed: GitWorkspaceIdentity | undefined
 ): WorkspaceGrant => {
   assertAdmitting(authority, attachment)
   const { grant } = authorizeScoped(authority, attachment, { ...continuation, within }, observed)
@@ -357,7 +384,10 @@ const admit = <Reply>(
   operation: WorkspaceOperation,
   sweep: AllocationSweep,
   onHeld: OnHeldCheckout<Reply>
-): { readonly authorization: WorkspaceAuthorization | Reply; readonly source?: CurrentSource } => {
+): {
+  readonly authorization: WorkspaceAuthorization | Reply
+  readonly source?: CurrentSourceIdentity
+} => {
   assertAdmitting(authority, attachment)
   if (operation.kind === 'native-file-write' || operation.kind === 'opaque')
     return { authorization: authorizeScoped(authority, attachment, operation, undefined) }
@@ -372,6 +402,49 @@ const admit = <Reply>(
     }
   if (operation.kind === 'delegated-write' && operation.coordinator !== undefined)
     assertLocalCoordinator(attachment, operation.coordinator)
+  if (
+    operation.kind === 'read' ||
+    (operation.kind === 'write' && attachment.state.writeGrant !== undefined)
+  ) {
+    const fast = currentSourceIdentity(authority, attachment.state)
+    const cwd =
+      operation.cwd === undefined ? fast.binding.cwd : realpathSync(resolve(operation.cwd))
+    if (operation.kind === 'read' && isWithin(fast.workspace.path, cwd)) {
+      const ready = authorizeRead(
+        authority,
+        attachment.state,
+        fast,
+        fast.binding.taskId,
+        fast.binding.revision,
+        cwd
+      )
+      return {
+        authorization:
+          operation.execution === undefined
+            ? ready
+            : attributeReader(authority, attachment.state, ready.grant, operation.execution),
+        source: fast,
+      }
+    }
+    const existing = attachment.state.writeGrant
+    if (
+      operation.kind === 'write' &&
+      isWithin(fast.workspace.path, cwd) &&
+      existing !== undefined &&
+      existing.workspaceId === fast.workspace.id &&
+      existing.taskId === fast.binding.taskId
+    ) {
+      const lease = validateGrant(authority, attachment.state, existing, fast.git)
+      const grant = lease.grant.cwd === cwd ? lease.grant : { ...lease.grant, cwd }
+      return {
+        authorization:
+          operation.execution === undefined
+            ? { kind: 'ready', grant }
+            : executionUse(authority, attachment.state, lease, operation.execution),
+        source: fast,
+      }
+    }
+  }
   const source = currentSource(authority, attachment.state)
   return {
     authorization: admitFrom(authority, attachment, operation, source, sweep, onHeld),
@@ -401,18 +474,6 @@ const admitFrom = <Reply>(
   }
   if (!isWithin(source.workspace.path, cwd))
     return authorizeForeign(authority, state, operation, source.binding.revision, cwd, sweep)
-  if (operation.kind === 'read') {
-    const ready = authorizeRead(
-      authority,
-      state,
-      source,
-      source.binding.taskId,
-      source.binding.revision,
-      cwd
-    )
-    if (operation.execution === undefined) return ready
-    return attributeReader(authority, state, ready.grant, operation.execution)
-  }
   if (operation.kind === 'delegated-write')
     return allocateDelegatedWorkspace(
       authority,
@@ -422,18 +483,6 @@ const admitFrom = <Reply>(
       operation.execution,
       sweep
     )
-  const existing = state.writeGrant
-  if (
-    existing !== undefined &&
-    existing.workspaceId === source.workspace.id &&
-    existing.taskId === source.binding.taskId
-  ) {
-    const lease = validateGrant(authority, state, existing, source.git)
-    const grant = lease.grant.cwd === cwd ? lease.grant : { ...lease.grant, cwd }
-    return operation.execution === undefined
-      ? { kind: 'ready', grant }
-      : executionUse(authority, state, lease, operation.execution)
-  }
   const reservation = inDb(authority, source.repo, db => getReservation(db, source.workspace.id))
   const writers = foreignWriters(state, source.workspace.id)
   const unborn = hasNoCommits(source.git)
@@ -801,7 +850,7 @@ const authorizeScoped = (
   authority: WorkspaceAuthority,
   attachment: AttachmentHandle,
   operation: ScopedOperation,
-  observed: GitWorkspace | undefined
+  observed: GitWorkspaceIdentity | undefined
 ): Extract<WorkspaceAuthorization, { readonly kind: 'ready' }> => {
   const { state } = attachment
   const { within } = operation
@@ -821,7 +870,7 @@ const authorizeScoped = (
     const prechecked = inDb(authority, withinLease.repositoryId, db =>
       checkWithinGrantInDb(db, withinLease, within)
     )
-    validateWorkspace(authority, prechecked.workspace)
+    validateWorkspaceIdentity(authority, prechecked.workspace)
     if (within.access !== 'write') blocked('Read-only access does not allow writes')
     ;({ workspace } = prechecked)
     ;({ kind, use } = buildScopedUse(authority, state, workspace, prechecked.use, operation, cwd))
@@ -846,7 +895,7 @@ const authorizeScoped = (
     const committed = inDb(authority, withinLease.repositoryId, db =>
       transaction(db, () => {
         const fenced = checkWithinGrantInDb(db, withinLease, within)
-        validateWorkspace(authority, fenced.workspace, observed)
+        validateWorkspaceIdentity(authority, fenced.workspace, observed)
         if (within.access !== 'write') blocked('Read-only access does not allow writes')
         const built = buildScopedUse(authority, state, fenced.workspace, fenced.use, operation, cwd)
         putUse(db, built.use)
@@ -869,7 +918,7 @@ const authorizeScoped = (
 const authorizeRead = (
   authority: WorkspaceAuthority,
   state: ConversationState,
-  source: WorkspaceSource,
+  source: Pick<WorkspaceSource, 'repo' | 'workspace'>,
   taskId: WorkspaceId | undefined,
   bindingRevision: number,
   cwd: string
@@ -1083,10 +1132,10 @@ export const validateGrant = (
   authority: WorkspaceAuthority,
   state: ConversationState,
   grant: WorkspaceGrant,
-  observed?: GitWorkspace
+  observed?: GitWorkspaceIdentity
 ): GrantLease => {
   const { lease, workspace } = grantRecords(authority, state, grant)
-  validateWorkspace(authority, workspace, observed)
+  validateWorkspaceIdentity(authority, workspace, observed)
   return lease
 }
 
@@ -1137,7 +1186,7 @@ export const validateDurableGrant = (
   }
   if (actualCwd !== grant.cwd || !isWithin(workspace.path, actualCwd))
     requireReview('Working directory does not match the permitted path')
-  validateWorkspace(authority, workspace)
+  validateWorkspaceIdentity(authority, workspace)
 }
 
 const withWarnings = (
@@ -1177,7 +1226,7 @@ const recordExecutionFact = (
   )
     blocked('No operation can start while switching checkouts')
   const { lease, workspace } = grantRecords(authority, state, grant)
-  if (confirmsCheckout(fact)) validateWorkspace(authority, workspace)
+  if (confirmsCheckout(fact)) validateWorkspaceIdentity(authority, workspace)
   if (isScoped(lease)) {
     const owners = state.leaseAttachments.get(lease.useId)
     if (owners === undefined || !owners.has(attachment.token))

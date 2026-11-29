@@ -9,11 +9,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/attr.h>
+#include <sys/event.h>
+#include <sys/file.h>
 #include <sys/mount.h>
 #include <sys/param.h>
 #include <sys/proc.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <time.h>
 #include <unistd.h>
 #include <uuid/uuid.h>
 
@@ -27,15 +30,57 @@ typedef struct {
 } __attribute__((packed)) VolumeUuidReply;
 
 typedef struct {
+  int fd;
+  int32_t key;
+} VnodeEntry;
+
+typedef struct {
+  int kq;
+  VnodeEntry *entries;
+  size_t count;
+  size_t capacity;
+} VnodeWatcher;
+
+typedef struct {
   struct kinfo_proc *procs;
   size_t capacity;
+  int *flock_fds;
+  size_t flock_count;
+  size_t flock_capacity;
+  VnodeWatcher *watchers;
+  size_t watcher_count;
+  size_t watcher_capacity;
 } NativeState;
+
+static void close_vnode_watcher(VnodeWatcher *watcher) {
+  if (watcher->entries != NULL) {
+    for (size_t i = 0; i < watcher->count; i += 1) {
+      if (watcher->entries[i].fd >= 0) close(watcher->entries[i].fd);
+    }
+    free(watcher->entries);
+    watcher->entries = NULL;
+  }
+  watcher->count = 0;
+  watcher->capacity = 0;
+  if (watcher->kq >= 0) {
+    close(watcher->kq);
+    watcher->kq = -1;
+  }
+}
 
 static void finalize_native_state(napi_env env, void *data, void *hint) {
   (void)env;
   (void)hint;
   NativeState *state = (NativeState *)data;
   if (state != NULL) {
+    for (size_t i = 0; i < state->flock_count; i += 1) {
+      if (state->flock_fds[i] >= 0) close(state->flock_fds[i]);
+    }
+    free(state->flock_fds);
+    for (size_t i = 0; i < state->watcher_count; i += 1) {
+      close_vnode_watcher(&state->watchers[i]);
+    }
+    free(state->watchers);
     free(state->procs);
     free(state);
   }
@@ -60,21 +105,38 @@ static napi_value reject(napi_env env, const char *message) {
   return NULL;
 }
 
+#define MAX_JS_SAFE_INTEGER 9007199254740991.0
+#define FLOCK_RACE_ATTEMPTS 8
+
 static bool double_to_int32_exact(double raw, int32_t *out) {
-  if (!isfinite(raw) || trunc(raw) != raw || raw < (double)INT32_MIN || raw > (double)INT32_MAX)
-    return false;
-  *out = (int32_t)raw;
+  if (!isfinite(raw) || raw < (double)INT32_MIN || raw > (double)INT32_MAX) return false;
+  int32_t integer = (int32_t)raw;
+  if ((double)integer < raw || (double)integer > raw) return false;
+  *out = integer;
+  return true;
+}
+
+static bool double_to_int64_exact(double raw, int64_t *out) {
+  if (!isfinite(raw) || raw < 0.0 || raw > MAX_JS_SAFE_INTEGER) return false;
+  int64_t integer = (int64_t)raw;
+  if ((double)integer < raw || (double)integer > raw) return false;
+  *out = integer;
   return true;
 }
 
 static bool read_uint32_exact(napi_env env, napi_value value, uint32_t *out, const char *message) {
   double raw = 0.0;
-  if (napi_get_value_double(env, value, &raw) != napi_ok || !isfinite(raw) || trunc(raw) != raw ||
-      raw < 0.0 || raw > (double)UINT32_MAX) {
+  if (napi_get_value_double(env, value, &raw) != napi_ok || !isfinite(raw) || raw < 0.0 ||
+      raw > (double)UINT32_MAX) {
     reject(env, message);
     return false;
   }
-  *out = (uint32_t)raw;
+  uint32_t integer = (uint32_t)raw;
+  if ((double)integer < raw || (double)integer > raw) {
+    reject(env, message);
+    return false;
+  }
+  *out = integer;
   return true;
 }
 
@@ -285,6 +347,52 @@ static napi_value observe_directories(napi_env env, napi_callback_info info) {
   return results;
 }
 
+static bool check_sqlite_sidecars(
+    napi_env env, const char *path, uid_t expected_uid, napi_value *error_out) {
+  static const char *const suffixes[3] = {"-wal", "-shm", "-journal"};
+  size_t path_len = strlen(path);
+  for (size_t i = 0; i < 3; i += 1) {
+    size_t suffix_len = strlen(suffixes[i]);
+    if (path_len + suffix_len >= PATH_MAX) {
+      *error_out = reject(env, "The SQLite companion path is too long");
+      return false;
+    }
+    char sidecar[PATH_MAX];
+    memcpy(sidecar, path, path_len);
+    memcpy(sidecar + path_len, suffixes[i], suffix_len + 1);
+    struct stat sidecar_stat;
+    if (lstat(sidecar, &sidecar_stat) != 0) {
+      if (errno == ENOENT) continue;
+      *error_out = fail(env, "lstat", errno);
+      return false;
+    }
+    if (!S_ISREG(sidecar_stat.st_mode) || sidecar_stat.st_uid != expected_uid ||
+        (sidecar_stat.st_mode & 0077) != 0) {
+      *error_out = make_verify_error(env, "sidecar-unsafe", sidecar);
+      return false;
+    }
+  }
+  return true;
+}
+
+static napi_value verify_sqlite_sidecars(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value argv[2];
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 2)
+    return reject(env, "A database path and expected uid are required");
+  char path[PATH_MAX];
+  napi_value failure;
+  if (!read_string(env, argv[0], path, &failure)) return failure;
+  uint32_t expected_uid_raw = 0;
+  if (!read_uint32_exact(env, argv[1], &expected_uid_raw, "A valid unsigned integer uid is required"))
+    return NULL;
+  napi_value error_out = NULL;
+  if (!check_sqlite_sidecars(env, path, (uid_t)expected_uid_raw, &error_out)) return error_out;
+  napi_value null_val;
+  REQUIRE(napi_get_null(env, &null_val));
+  return null_val;
+}
+
 static napi_value verify_sqlite_files(napi_env env, napi_callback_info info) {
   size_t argc = 3;
   napi_value argv[3];
@@ -326,25 +434,8 @@ static napi_value verify_sqlite_files(napi_env env, napi_callback_info info) {
   if (db_stat.st_uid != expected_uid || (db_stat.st_mode & 0077) != 0)
     return make_verify_error(env, "file-not-private", path);
 
-  static const char *const suffixes[3] = {"-wal", "-shm", "-journal"};
-  size_t path_len = strlen(path);
-  for (size_t i = 0; i < 3; i += 1) {
-    size_t suffix_len = strlen(suffixes[i]);
-    if (path_len + suffix_len >= PATH_MAX)
-      return reject(env, "The SQLite companion path is too long");
-    char sidecar[PATH_MAX];
-    memcpy(sidecar, path, path_len);
-    memcpy(sidecar + path_len, suffixes[i], suffix_len + 1);
-    struct stat sidecar_stat;
-    if (lstat(sidecar, &sidecar_stat) != 0) {
-      if (errno == ENOENT) continue;
-      return fail(env, "lstat", errno);
-    }
-    if (!S_ISREG(sidecar_stat.st_mode) || sidecar_stat.st_uid != expected_uid ||
-        (sidecar_stat.st_mode & 0077) != 0) {
-      return make_verify_error(env, "sidecar-unsafe", sidecar);
-    }
-  }
+  napi_value sidecar_error = NULL;
+  if (!check_sqlite_sidecars(env, path, expected_uid, &sidecar_error)) return sidecar_error;
 
   char identity[80];
   snprintf(
@@ -562,7 +653,7 @@ typedef struct {
   bool occupied;
 } PidSlot;
 
-static size_t pid_hash(int32_t pid) {
+__attribute__((no_sanitize("unsigned-integer-overflow"))) static size_t pid_hash(int32_t pid) {
   uint32_t x = (uint32_t)pid;
   x = ((x >> 16) ^ x) * 0x45d9f3bu;
   x = ((x >> 16) ^ x) * 0x45d9f3bu;
@@ -594,6 +685,12 @@ static bool pid_map_insert_if_absent(PidSlot *slots, size_t mask, int32_t pid, s
   return true;
 }
 
+typedef enum {
+  PROCESS_MARK_UNVISITED = 0,
+  PROCESS_MARK_OWNED = 1,
+  PROCESS_MARK_FOREIGN = 2,
+} ProcessMark;
+
 static napi_value owned_process_family(napi_env env, napi_callback_info info) {
   size_t argc = 4;
   napi_value argv[4];
@@ -606,8 +703,8 @@ static napi_value owned_process_family(napi_env env, napi_callback_info info) {
   bool has_root = false;
   int32_t root_pid = 0;
   int32_t root_group = 0;
-  double root_sec = 0;
-  double root_usec = 0;
+  int64_t root_sec = 0;
+  int64_t root_usec = 0;
   bool root_has_birth = false;
   napi_valuetype root_type = napi_undefined;
   REQUIRE(napi_typeof(env, argv[1], &root_type));
@@ -624,9 +721,10 @@ static napi_value owned_process_family(napi_env env, napi_callback_info info) {
         !double_to_int32_exact(root_vals[1], &root_group))
       return reject(env, "Root process ID and group must be valid 32-bit integers");
     has_root = true;
-    root_sec = root_vals[2];
-    root_usec = root_vals[3];
-    root_has_birth = root_vals[4] != 0.0;
+    root_has_birth = root_vals[4] > 0.5 || root_vals[4] < -0.5;
+    if (root_has_birth && (!double_to_int64_exact(root_vals[2], &root_sec) ||
+                           !double_to_int64_exact(root_vals[3], &root_usec)))
+      return reject(env, "Root process birth time must be valid integers");
   }
 
   bool root_exited = false;
@@ -649,6 +747,13 @@ static napi_value owned_process_family(napi_env env, napi_callback_info info) {
     if (!double_to_int32_exact(row[0], &checked_pid) ||
         !double_to_int32_exact(row[1], &checked_group))
       return reject(env, "Known process IDs and groups must be valid 32-bit integers");
+    if (row[4] > 0.5 || row[4] < -0.5) {
+      int64_t checked_sec = 0;
+      int64_t checked_usec = 0;
+      if (!double_to_int64_exact(row[2], &checked_sec) ||
+          !double_to_int64_exact(row[3], &checked_usec))
+        return reject(env, "Known process birth times must be valid integers");
+    }
   }
 
   NativeState *state = get_state(env);
@@ -686,8 +791,8 @@ static napi_value owned_process_family(napi_env env, napi_callback_info info) {
       const struct kinfo_proc *cur = &procs[live_indices[root_live_idx]];
       bool reused = !root_has_birth
                         ? root_exited
-                        : ((double)cur->kp_proc.p_starttime.tv_sec != root_sec ||
-                           (double)cur->kp_proc.p_starttime.tv_usec != root_usec);
+                        : ((int64_t)cur->kp_proc.p_starttime.tv_sec != root_sec ||
+                           (int64_t)cur->kp_proc.p_starttime.tv_usec != root_usec);
       if (reused) {
         free(live_indices);
         free(pid_map);
@@ -698,7 +803,7 @@ static napi_value owned_process_family(napi_env env, napi_callback_info info) {
     }
   }
 
-  uint8_t *marks = calloc(live_count > 0 ? live_count : 1, sizeof(uint8_t));
+  ProcessMark *marks = calloc(live_count > 0 ? live_count : 1, sizeof(ProcessMark));
   size_t *queue = malloc((live_count > 0 ? live_count : 1) * sizeof(size_t));
   if (marks == NULL || queue == NULL) {
     free(live_indices);
@@ -711,17 +816,17 @@ static napi_value owned_process_family(napi_env env, napi_callback_info info) {
   bool has_remembered = has_root;
   int32_t rem_pid = root_pid;
   int32_t rem_group = root_group;
-  double rem_sec = root_sec;
-  double rem_usec = root_usec;
+  int64_t rem_sec = root_sec;
+  int64_t rem_usec = root_usec;
   bool rem_has_birth = root_has_birth;
 
   for (size_t k = 0; k < known_count; k += 1) {
     const double *row = known + k * KNOWN_COLUMNS;
     int32_t k_pid = (int32_t)row[0];
     int32_t k_group = (int32_t)row[1];
-    double k_sec = row[2];
-    double k_usec = row[3];
-    bool k_has_birth = row[4] != 0.0;
+    bool k_has_birth = row[4] > 0.5 || row[4] < -0.5;
+    int64_t k_sec = k_has_birth ? (int64_t)row[2] : 0;
+    int64_t k_usec = k_has_birth ? (int64_t)row[3] : 0;
     if (!has_remembered && k_pid == target_pid) {
       has_remembered = true;
       rem_pid = k_pid;
@@ -733,11 +838,11 @@ static napi_value owned_process_family(napi_env env, napi_callback_info info) {
     size_t idx = 0;
     if (pid_map_find(pid_map, mask, k_pid, &idx)) {
       const struct kinfo_proc *cur = &procs[live_indices[idx]];
-      if (k_has_birth && (double)cur->kp_proc.p_starttime.tv_sec == k_sec &&
-          (double)cur->kp_proc.p_starttime.tv_usec == k_usec) {
-        marks[idx] = 1;
+      if (k_has_birth && (int64_t)cur->kp_proc.p_starttime.tv_sec == k_sec &&
+          (int64_t)cur->kp_proc.p_starttime.tv_usec == k_usec) {
+        marks[idx] = PROCESS_MARK_OWNED;
       } else {
-        marks[idx] = 2;
+        marks[idx] = PROCESS_MARK_FOREIGN;
       }
     }
   }
@@ -747,21 +852,17 @@ static napi_value owned_process_family(napi_env env, napi_callback_info info) {
   bool root_matches = false;
   if (has_current_root) {
     const struct kinfo_proc *cur = &procs[live_indices[current_root_idx]];
-    if (!has_remembered) {
-      root_matches = true;
-    } else if (rem_has_birth) {
-      root_matches = rem_pid == target_pid &&
-                     (double)cur->kp_proc.p_starttime.tv_sec == rem_sec &&
-                     (double)cur->kp_proc.p_starttime.tv_usec == rem_usec;
-    } else {
-      root_matches = true;
-    }
+    root_matches = !has_remembered || !rem_has_birth ||
+                   (rem_pid == target_pid &&
+                    (int64_t)cur->kp_proc.p_starttime.tv_sec == rem_sec &&
+                    (int64_t)cur->kp_proc.p_starttime.tv_usec == rem_usec);
   }
 
   bool has_group = false;
   int32_t group_id = 0;
   if (root_matches) {
-    if (marks[current_root_idx] != 2) marks[current_root_idx] = 1;
+    if (marks[current_root_idx] != PROCESS_MARK_FOREIGN)
+      marks[current_root_idx] = PROCESS_MARK_OWNED;
     has_group = true;
     group_id = procs[live_indices[current_root_idx]].kp_eproc.e_pgid;
   } else if (!has_current_root && has_remembered && rem_has_birth) {
@@ -771,22 +872,25 @@ static napi_value owned_process_family(napi_env env, napi_callback_info info) {
 
   if (has_group) {
     for (size_t i = 0; i < live_count; i += 1) {
-      if (marks[i] == 0 && procs[live_indices[i]].kp_eproc.e_pgid == group_id) marks[i] = 1;
+      if (marks[i] == PROCESS_MARK_UNVISITED &&
+          procs[live_indices[i]].kp_eproc.e_pgid == group_id)
+        marks[i] = PROCESS_MARK_OWNED;
     }
   }
 
   size_t q_head = 0;
   size_t q_tail = 0;
   for (size_t i = 0; i < live_count; i += 1) {
-    if (marks[i] == 1) queue[q_tail++] = i;
+    if (marks[i] == PROCESS_MARK_OWNED) queue[q_tail++] = i;
   }
 
   while (q_head < q_tail) {
     size_t parent_idx = queue[q_head++];
     int32_t parent_pid = procs[live_indices[parent_idx]].kp_proc.p_pid;
     for (size_t i = 0; i < live_count; i += 1) {
-      if (marks[i] == 0 && procs[live_indices[i]].kp_eproc.e_ppid == parent_pid) {
-        marks[i] = 1;
+      if (marks[i] == PROCESS_MARK_UNVISITED &&
+          procs[live_indices[i]].kp_eproc.e_ppid == parent_pid) {
+        marks[i] = PROCESS_MARK_OWNED;
         queue[q_tail++] = i;
       }
     }
@@ -794,7 +898,7 @@ static napi_value owned_process_family(napi_env env, napi_callback_info info) {
 
   size_t selected_count = 0;
   for (size_t i = 0; i < live_count; i += 1) {
-    if (marks[i] == 1) selected_count += 1;
+    if (marks[i] == PROCESS_MARK_OWNED) selected_count += 1;
   }
 
   napi_value buffer;
@@ -812,7 +916,7 @@ static napi_value owned_process_family(napi_env env, napi_callback_info info) {
 
   size_t out_row = 0;
   for (size_t i = 0; i < live_count; i += 1) {
-    if (marks[i] != 1) continue;
+    if (marks[i] != PROCESS_MARK_OWNED) continue;
     const struct kinfo_proc *item = &procs[live_indices[i]];
     double *out = out_rows + out_row * PROCESS_COLUMNS;
     out[0] = item->kp_proc.p_pid;
@@ -833,8 +937,18 @@ static napi_value owned_process_family(napi_env env, napi_callback_info info) {
   return array;
 }
 
+typedef enum {
+  WORKTREE_FILE_REGULAR = 0,
+  WORKTREE_FILE_SYMLINK = 1,
+  WORKTREE_FILE_MISSING = 2,
+  WORKTREE_FILE_STAT_ERROR = 3,
+  WORKTREE_FILE_WRONG_DEVICE = 4,
+  WORKTREE_FILE_HARDLINK = 5,
+  WORKTREE_FILE_OTHER = 6,
+} WorktreeFileKind;
+
 typedef struct {
-  uint8_t kind;
+  WorktreeFileKind kind;
   double size;
   int err;
 } WorktreeFileResult;
@@ -861,13 +975,13 @@ static void inspect_one_worktree_file(
     WorktreeFileResult *out) {
   struct stat st;
   if (fstatat(dirfd, rel_path, &st, AT_SYMLINK_NOFOLLOW) != 0) {
-    out->kind = errno == ENOENT ? 2 : 3;
+    out->kind = errno == ENOENT ? WORKTREE_FILE_MISSING : WORKTREE_FILE_STAT_ERROR;
     out->size = 0.0;
     out->err = errno;
     return;
   }
   if ((uint64_t)st.st_dev != expected_dev) {
-    out->kind = 4;
+    out->kind = WORKTREE_FILE_WRONG_DEVICE;
     out->size = 0.0;
     out->err = 0;
     return;
@@ -875,14 +989,15 @@ static void inspect_one_worktree_file(
   out->size = (double)st.st_size;
   out->err = 0;
   if (S_ISLNK(st.st_mode)) {
-    out->kind = 1;
+    out->kind = WORKTREE_FILE_SYMLINK;
     return;
   }
   if (S_ISREG(st.st_mode)) {
-    out->kind = (check_hardlinks && st.st_nlink != 1) ? 5 : 0;
+    out->kind =
+        (check_hardlinks && st.st_nlink != 1) ? WORKTREE_FILE_HARDLINK : WORKTREE_FILE_REGULAR;
     return;
   }
-  out->kind = 6;
+  out->kind = WORKTREE_FILE_OTHER;
 }
 
 static napi_value inspect_worktree_files(napi_env env, napi_callback_info info) {
@@ -1032,36 +1147,701 @@ cleanup:
   return err_return;
 }
 
+static uint64_t monotonic_ns(void) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+  return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static napi_value make_flock_error(napi_env env, const char *kind) {
+  napi_value object;
+  napi_value ok_value;
+  napi_value kind_value = text(env, kind);
+  if (kind_value == NULL) return NULL;
+  REQUIRE(napi_create_object(env, &object));
+  REQUIRE(napi_get_boolean(env, false, &ok_value));
+  REQUIRE(napi_set_named_property(env, object, "ok", ok_value));
+  REQUIRE(napi_set_named_property(env, object, "kind", kind_value));
+  return object;
+}
+
+static bool state_track_flock_fd(napi_env env, NativeState *state, int fd) {
+  if (state->flock_count == state->flock_capacity) {
+    size_t next_cap = state->flock_capacity == 0 ? 16 : state->flock_capacity * 2;
+    if (next_cap < state->flock_capacity || next_cap > SIZE_MAX / sizeof(int)) {
+      fail(env, "realloc", ENOMEM);
+      return false;
+    }
+    int *grown = realloc(state->flock_fds, next_cap * sizeof(int));
+    if (grown == NULL) {
+      fail(env, "realloc", ENOMEM);
+      return false;
+    }
+    state->flock_fds = grown;
+    state->flock_capacity = next_cap;
+  }
+  state->flock_fds[state->flock_count] = fd;
+  state->flock_count += 1;
+  return true;
+}
+
+static bool state_untrack_flock_fd(NativeState *state, int fd) {
+  for (size_t i = 0; i < state->flock_count; i += 1) {
+    if (state->flock_fds[i] == fd) {
+      state->flock_count -= 1;
+      state->flock_fds[i] = state->flock_fds[state->flock_count];
+      return true;
+    }
+  }
+  return false;
+}
+
+static napi_value flock_acquire(napi_env env, napi_callback_info info) {
+  size_t argc = 4;
+  napi_value argv[4];
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 4)
+    return reject(env, "Lock path, shared flag, waitMs and create flag are required");
+  char path[PATH_MAX];
+  napi_value failure;
+  if (!read_string(env, argv[0], path, &failure)) return failure;
+  bool shared = false;
+  if (napi_get_value_bool(env, argv[1], &shared) != napi_ok)
+    return reject(env, "A boolean shared flag is required");
+  uint32_t wait_ms = 0;
+  if (!read_uint32_exact(env, argv[2], &wait_ms, "A non-negative integer waitMs is required"))
+    return NULL;
+  bool create = false;
+  if (napi_get_value_bool(env, argv[3], &create) != napi_ok)
+    return reject(env, "A boolean create flag is required");
+
+  NativeState *state = get_state(env);
+  if (state == NULL) return NULL;
+
+  uint64_t deadline = wait_ms > 0 ? monotonic_ns() + (uint64_t)wait_ms * 1000000ULL : 0;
+  int lock_op = (shared ? LOCK_SH : LOCK_EX) | LOCK_NB;
+
+  for (int race = 0; race < FLOCK_RACE_ATTEMPTS; race += 1) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | (create ? O_CREAT : 0), 0600);
+    if (fd < 0) {
+      if (errno == ENOENT) return make_flock_error(env, "missing");
+      if (errno == ELOOP || errno == EISDIR) return make_flock_error(env, "unsafe");
+      return fail(env, "open", errno);
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+      int code = errno;
+      close(fd);
+      return fail(env, "fstat", code);
+    }
+    if (!S_ISREG(st.st_mode)) {
+      close(fd);
+      return make_flock_error(env, "unsafe");
+    }
+    for (;;) {
+      if (flock(fd, lock_op) == 0) break;
+      if (errno == EINTR) continue;
+      if (errno != EWOULDBLOCK) {
+        int code = errno;
+        close(fd);
+        return fail(env, "flock", code);
+      }
+      if (wait_ms == 0) {
+        close(fd);
+        return make_flock_error(env, "busy");
+      }
+      uint64_t now = monotonic_ns();
+      if (now >= deadline) {
+        close(fd);
+        return make_flock_error(env, "busy");
+      }
+      uint64_t remaining = deadline - now;
+      uint64_t step_ns = remaining < 2000000ULL ? remaining : 2000000ULL;
+      struct timespec delay;
+      delay.tv_sec = (time_t)(step_ns / 1000000000ULL);
+      delay.tv_nsec = (long)(step_ns % 1000000000ULL);
+      nanosleep(&delay, NULL);
+    }
+
+    if (fstat(fd, &st) != 0) {
+      int code = errno;
+      close(fd);
+      return fail(env, "fstat", code);
+    }
+    struct stat current;
+    if (lstat(path, &current) != 0) {
+      int code = errno;
+      close(fd);
+      if (code == ENOENT) {
+        if (create && race + 1 < FLOCK_RACE_ATTEMPTS) continue;
+        return make_flock_error(env, "missing");
+      }
+      return fail(env, "lstat", code);
+    }
+    if (!S_ISREG(st.st_mode) || !S_ISREG(current.st_mode) || current.st_dev != st.st_dev ||
+        current.st_ino != st.st_ino || current.st_uid != st.st_uid ||
+        (current.st_mode & 07777) != (st.st_mode & 07777) || current.st_nlink != st.st_nlink) {
+      close(fd);
+      if (create && race + 1 < FLOCK_RACE_ATTEMPTS) continue;
+      return make_flock_error(env, "unsafe");
+    }
+
+    char dev_str[32];
+    char ino_str[32];
+    snprintf(dev_str, sizeof dev_str, "%llu", (unsigned long long)(uint64_t)st.st_dev);
+    snprintf(ino_str, sizeof ino_str, "%llu", (unsigned long long)st.st_ino);
+
+    napi_value object = NULL;
+    napi_value ok_val = NULL;
+    napi_value fd_val = NULL;
+    napi_value dev_val = NULL;
+    napi_value ino_val = NULL;
+    napi_value uid_val = NULL;
+    napi_value mode_val = NULL;
+    napi_value nlink_val = NULL;
+    if (napi_create_object(env, &object) != napi_ok ||
+        napi_get_boolean(env, true, &ok_val) != napi_ok ||
+        napi_create_int32(env, fd, &fd_val) != napi_ok ||
+        napi_create_string_utf8(env, dev_str, NAPI_AUTO_LENGTH, &dev_val) != napi_ok ||
+        napi_create_string_utf8(env, ino_str, NAPI_AUTO_LENGTH, &ino_val) != napi_ok ||
+        napi_create_uint32(env, (uint32_t)st.st_uid, &uid_val) != napi_ok ||
+        napi_create_uint32(env, (uint32_t)(st.st_mode & 07777), &mode_val) != napi_ok ||
+        napi_create_uint32(env, (uint32_t)st.st_nlink, &nlink_val) != napi_ok ||
+        napi_set_named_property(env, object, "ok", ok_val) != napi_ok ||
+        napi_set_named_property(env, object, "fd", fd_val) != napi_ok ||
+        napi_set_named_property(env, object, "dev", dev_val) != napi_ok ||
+        napi_set_named_property(env, object, "ino", ino_val) != napi_ok ||
+        napi_set_named_property(env, object, "uid", uid_val) != napi_ok ||
+        napi_set_named_property(env, object, "mode", mode_val) != napi_ok ||
+        napi_set_named_property(env, object, "nlink", nlink_val) != napi_ok) {
+      close(fd);
+      return reject(env, "Node-API call failed while building flock result");
+    }
+    if (!state_track_flock_fd(env, state, fd)) {
+      close(fd);
+      return NULL;
+    }
+    return object;
+  }
+  return make_flock_error(env, "unsafe");
+}
+
+static napi_value flock_release(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1];
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1)
+    return reject(env, "A lock file descriptor is required");
+  int32_t fd = -1;
+  if (!read_int32_exact(env, argv[0], &fd, "A non-negative file descriptor is required"))
+    return NULL;
+  if (fd < 0) return reject(env, "A non-negative file descriptor is required");
+  NativeState *state = get_state(env);
+  if (state == NULL) return NULL;
+  if (!state_untrack_flock_fd(state, fd))
+    return reject(env, "Lock file descriptor is not held by this runtime");
+  if (close(fd) != 0) return fail(env, "close", errno);
+  napi_value undef;
+  REQUIRE(napi_get_undefined(env, &undef));
+  return undef;
+}
+
+static napi_value flock_probe(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value argv[2];
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 2)
+    return reject(env, "Lock path and shared flag are required");
+  char path[PATH_MAX];
+  napi_value failure;
+  if (!read_string(env, argv[0], path, &failure)) return failure;
+  bool shared = false;
+  if (napi_get_value_bool(env, argv[1], &shared) != napi_ok)
+    return reject(env, "A boolean shared flag is required");
+
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+  if (fd < 0) {
+    if (errno == ENOENT) return text(env, "missing");
+    if (errno == ELOOP || errno == EISDIR) return text(env, "unsafe");
+    return fail(env, "open", errno);
+  }
+  struct stat st;
+  if (fstat(fd, &st) != 0) {
+    int code = errno;
+    close(fd);
+    return fail(env, "fstat", code);
+  }
+  if (st.st_nlink == 0) {
+    close(fd);
+    return text(env, "missing");
+  }
+  if (!S_ISREG(st.st_mode) || st.st_nlink > 1 || st.st_uid != geteuid() ||
+      (st.st_mode & 0077) != 0) {
+    close(fd);
+    return text(env, "unsafe");
+  }
+  int lock_op = (shared ? LOCK_SH : LOCK_EX) | LOCK_NB;
+  for (;;) {
+    if (flock(fd, lock_op) == 0) {
+      close(fd);
+      return text(env, "free");
+    }
+    if (errno == EINTR) continue;
+    if (errno == EWOULDBLOCK) {
+      close(fd);
+      return text(env, "held");
+    }
+    int code = errno;
+    close(fd);
+    return fail(env, "flock", code);
+  }
+}
+
+static VnodeWatcher *find_watcher(napi_env env, NativeState *state, int32_t id) {
+  if (id < 0 || (size_t)id >= state->watcher_count || state->watchers[id].kq < 0) {
+    reject(env, "Invalid vnode watcher handle");
+    return NULL;
+  }
+  return &state->watchers[id];
+}
+
+static napi_value vnode_watcher_create(napi_env env, napi_callback_info info) {
+  (void)info;
+  NativeState *state = get_state(env);
+  if (state == NULL) return NULL;
+  int kq = kqueue();
+  if (kq < 0) return fail(env, "kqueue", errno);
+  if (fcntl(kq, F_SETFD, FD_CLOEXEC) != 0) {
+    int code = errno;
+    close(kq);
+    return fail(env, "fcntl", code);
+  }
+  size_t slot = state->watcher_count;
+  for (size_t i = 0; i < state->watcher_count; i += 1) {
+    if (state->watchers[i].kq < 0) {
+      slot = i;
+      break;
+    }
+  }
+  if (slot > (size_t)INT32_MAX) {
+    close(kq);
+    return reject(env, "Too many vnode watchers");
+  }
+  if (slot == state->watcher_count) {
+    if (state->watcher_count == state->watcher_capacity) {
+      size_t next_cap = state->watcher_capacity == 0 ? 8 : state->watcher_capacity * 2;
+      if (next_cap < state->watcher_capacity || next_cap > SIZE_MAX / sizeof(VnodeWatcher)) {
+        close(kq);
+        return fail(env, "realloc", ENOMEM);
+      }
+      VnodeWatcher *grown = realloc(state->watchers, next_cap * sizeof(VnodeWatcher));
+      if (grown == NULL) {
+        close(kq);
+        return fail(env, "realloc", ENOMEM);
+      }
+      state->watchers = grown;
+      state->watcher_capacity = next_cap;
+    }
+    state->watcher_count += 1;
+  }
+  state->watchers[slot].kq = kq;
+  state->watchers[slot].entries = NULL;
+  state->watchers[slot].count = 0;
+  state->watchers[slot].capacity = 0;
+  napi_value id_value = NULL;
+  if (napi_create_int32(env, (int32_t)slot, &id_value) != napi_ok) {
+    close_vnode_watcher(&state->watchers[slot]);
+    return reject(env, "Node-API call failed: napi_create_int32");
+  }
+  return id_value;
+}
+
+static napi_value vnode_watcher_watch(napi_env env, napi_callback_info info) {
+  size_t argc = 4;
+  napi_value argv[4];
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 4)
+    return reject(env, "Watcher id, key, path and isDir flag are required");
+  int32_t id = -1;
+  if (!read_int32_exact(env, argv[0], &id, "A valid watcher id is required")) return NULL;
+  int32_t key = 0;
+  if (!read_int32_exact(env, argv[1], &key, "A valid watch key is required")) return NULL;
+  char path[PATH_MAX];
+  napi_value failure;
+  if (!read_string(env, argv[2], path, &failure)) return failure;
+  bool is_dir = false;
+  if (napi_get_value_bool(env, argv[3], &is_dir) != napi_ok)
+    return reject(env, "A boolean isDir flag is required");
+
+  NativeState *state = get_state(env);
+  if (state == NULL) return NULL;
+  VnodeWatcher *watcher = find_watcher(env, state, id);
+  if (watcher == NULL) return NULL;
+
+  int fd = open(path, O_EVTONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) {
+    napi_value result;
+    REQUIRE(napi_get_boolean(env, false, &result));
+    return result;
+  }
+  uint32_t fflags = is_dir
+                        ? (uint32_t)(NOTE_WRITE | NOTE_DELETE | NOTE_RENAME | NOTE_ATTRIB | NOTE_REVOKE)
+                        : (uint32_t)(NOTE_DELETE | NOTE_RENAME | NOTE_ATTRIB | NOTE_LINK | NOTE_REVOKE);
+  struct kevent change;
+  EV_SET(&change, (uintptr_t)fd, EVFILT_VNODE, EV_ADD | EV_CLEAR, fflags, 0,
+         (void *)(uintptr_t)(uint32_t)key);
+  int registered = -1;
+  do {
+    registered = kevent(watcher->kq, &change, 1, NULL, 0, NULL);
+  } while (registered != 0 && errno == EINTR);
+  if (registered != 0) {
+    close(fd);
+    napi_value result;
+    REQUIRE(napi_get_boolean(env, false, &result));
+    return result;
+  }
+  if (watcher->count == watcher->capacity) {
+    size_t next_cap = watcher->capacity == 0 ? 16 : watcher->capacity * 2;
+    if (next_cap < watcher->capacity || next_cap > SIZE_MAX / sizeof(VnodeEntry)) {
+      close(fd);
+      return fail(env, "realloc", ENOMEM);
+    }
+    VnodeEntry *grown = realloc(watcher->entries, next_cap * sizeof(VnodeEntry));
+    if (grown == NULL) {
+      close(fd);
+      return fail(env, "realloc", ENOMEM);
+    }
+    watcher->entries = grown;
+    watcher->capacity = next_cap;
+  }
+  watcher->entries[watcher->count].fd = fd;
+  watcher->entries[watcher->count].key = key;
+  watcher->count += 1;
+  napi_value result;
+  REQUIRE(napi_get_boolean(env, true, &result));
+  return result;
+}
+
+static napi_value vnode_watcher_unwatch(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value argv[2];
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 2)
+    return reject(env, "Watcher id and key are required");
+  int32_t id = -1;
+  if (!read_int32_exact(env, argv[0], &id, "A valid watcher id is required")) return NULL;
+  int32_t key = 0;
+  if (!read_int32_exact(env, argv[1], &key, "A valid watch key is required")) return NULL;
+  NativeState *state = get_state(env);
+  if (state == NULL) return NULL;
+  VnodeWatcher *watcher = find_watcher(env, state, id);
+  if (watcher == NULL) return NULL;
+  size_t write_idx = 0;
+  for (size_t i = 0; i < watcher->count; i += 1) {
+    if (watcher->entries[i].key == key) {
+      if (watcher->entries[i].fd >= 0) close(watcher->entries[i].fd);
+    } else {
+      watcher->entries[write_idx] = watcher->entries[i];
+      write_idx += 1;
+    }
+  }
+  watcher->count = write_idx;
+  napi_value undef;
+  REQUIRE(napi_get_undefined(env, &undef));
+  return undef;
+}
+
+static napi_value vnode_watcher_poll(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1];
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1)
+    return reject(env, "Watcher id is required");
+  int32_t id = -1;
+  if (!read_int32_exact(env, argv[0], &id, "A valid watcher id is required")) return NULL;
+  NativeState *state = get_state(env);
+  if (state == NULL) return NULL;
+  VnodeWatcher *watcher = find_watcher(env, state, id);
+  if (watcher == NULL) return NULL;
+
+  struct timespec zero = {0, 0};
+  struct kevent events[64];
+  int32_t keys_stack[64];
+  int32_t *keys = keys_stack;
+  size_t key_count = 0;
+  size_t key_cap = 64;
+  bool heap_keys = false;
+
+  for (;;) {
+    int ready = kevent(watcher->kq, NULL, 0, events, 64, &zero);
+    if (ready < 0) {
+      if (errno == EINTR) continue;
+      int code = errno;
+      if (heap_keys) free(keys);
+      return fail(env, "kevent", code);
+    }
+    if (ready == 0) break;
+    for (int i = 0; i < ready; i += 1) {
+      int32_t key = (int32_t)(uint32_t)(uintptr_t)events[i].udata;
+      bool seen = false;
+      for (size_t j = 0; j < key_count; j += 1) {
+        if (keys[j] == key) {
+          seen = true;
+          break;
+        }
+      }
+      if (seen) continue;
+      if (key_count == key_cap) {
+        if (key_cap > SIZE_MAX / (2 * sizeof(int32_t))) {
+          if (heap_keys) free(keys);
+          return fail(env, "realloc", ENOMEM);
+        }
+        size_t next_cap = key_cap * 2;
+        int32_t *grown = heap_keys ? realloc(keys, next_cap * sizeof(int32_t))
+                                   : malloc(next_cap * sizeof(int32_t));
+        if (grown == NULL) {
+          if (heap_keys) free(keys);
+          return fail(env, "realloc", ENOMEM);
+        }
+        if (!heap_keys) memcpy(grown, keys_stack, key_count * sizeof(int32_t));
+        keys = grown;
+        key_cap = next_cap;
+        heap_keys = true;
+      }
+      keys[key_count] = key;
+      key_count += 1;
+    }
+    if (ready < 64) break;
+  }
+
+  if (key_count == 0) {
+    if (heap_keys) free(keys);
+    napi_value null_value;
+    REQUIRE(napi_get_null(env, &null_value));
+    return null_value;
+  }
+
+  napi_value buffer;
+  napi_value array;
+  int32_t *out = NULL;
+  if (napi_create_arraybuffer(env, key_count * sizeof(int32_t), (void **)&out, &buffer) !=
+      napi_ok) {
+    if (heap_keys) free(keys);
+    return reject(env, "Node-API call failed: napi_create_arraybuffer");
+  }
+  memcpy(out, keys, key_count * sizeof(int32_t));
+  if (heap_keys) free(keys);
+  REQUIRE(napi_create_typedarray(env, napi_int32_array, key_count, buffer, 0, &array));
+  return array;
+}
+
+static napi_value vnode_watcher_close(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1];
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1)
+    return reject(env, "Watcher id is required");
+  int32_t id = -1;
+  if (!read_int32_exact(env, argv[0], &id, "A valid watcher id is required")) return NULL;
+  NativeState *state = get_state(env);
+  if (state == NULL) return NULL;
+  if (id >= 0 && (size_t)id < state->watcher_count) close_vnode_watcher(&state->watchers[id]);
+  napi_value undef;
+  REQUIRE(napi_get_undefined(env, &undef));
+  return undef;
+}
+
+static bool read_small_regular_file(const char *path, char *out, size_t out_size, size_t *out_len) {
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+  if (fd < 0) return false;
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+      (uint64_t)st.st_size >= (uint64_t)out_size) {
+    close(fd);
+    return false;
+  }
+  size_t total = 0;
+  while (total < (size_t)st.st_size) {
+    ssize_t n = read(fd, out + total, (size_t)st.st_size - total);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      close(fd);
+      return false;
+    }
+    if (n == 0) break;
+    total += (size_t)n;
+  }
+  close(fd);
+  if (total == 0 || memchr(out, '\0', total) != NULL) return false;
+  out[total] = '\0';
+  *out_len = total;
+  return true;
+}
+
+static bool resolve_git_link_target(const char *base_dir, const char *target, char *canonical) {
+  char joined[PATH_MAX];
+  if (target[0] == '/') {
+    size_t target_len = strlen(target);
+    if (target_len >= sizeof joined) return false;
+    memcpy(joined, target, target_len + 1);
+  } else {
+    int written = snprintf(joined, sizeof joined, "%s/%s", base_dir, target);
+    if (written < 0 || (size_t)written >= sizeof joined) return false;
+  }
+  return realpath(joined, canonical) != NULL;
+}
+
+static napi_value verify_git_workspace_links(napi_env env, napi_callback_info info) {
+  size_t argc = 3;
+  napi_value argv[3];
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 3)
+    return reject(env, "Checkout, common and admin paths are required");
+  char checkout[PATH_MAX];
+  char common[PATH_MAX];
+  char admin[PATH_MAX];
+  napi_value failure;
+  if (!read_string(env, argv[0], checkout, &failure) ||
+      !read_string(env, argv[1], common, &failure) || !read_string(env, argv[2], admin, &failure))
+    return failure;
+
+  napi_value null_val;
+  REQUIRE(napi_get_null(env, &null_val));
+
+  char dotgit[PATH_MAX];
+  int dotgit_len = snprintf(dotgit, sizeof dotgit, "%s/.git", checkout);
+  if (dotgit_len < 0 || (size_t)dotgit_len >= sizeof dotgit) return null_val;
+  if (strcmp(dotgit, admin) == 0) {
+    struct stat dg;
+    struct stat ad;
+    if (lstat(dotgit, &dg) != 0 || lstat(admin, &ad) != 0 || !S_ISDIR(dg.st_mode) ||
+        dg.st_dev != ad.st_dev || dg.st_ino != ad.st_ino)
+      return null_val;
+  } else {
+    char content[PATH_MAX + 64];
+    size_t content_len = 0;
+    if (!read_small_regular_file(dotgit, content, sizeof content, &content_len)) return null_val;
+    if (content_len < 7 || strncmp(content, "gitdir:", 7) != 0) return null_val;
+    char *target = content + 7;
+    while (*target == ' ' || *target == '\t') target += 1;
+    size_t tlen = strlen(target);
+    while (tlen > 0 && (target[tlen - 1] == '\n' || target[tlen - 1] == '\r')) {
+      target[tlen - 1] = '\0';
+      tlen -= 1;
+    }
+    if (tlen == 0 || strchr(target, '\n') != NULL) return null_val;
+    char resolved_admin[PATH_MAX];
+    if (!resolve_git_link_target(checkout, target, resolved_admin) ||
+        strcmp(resolved_admin, admin) != 0)
+      return null_val;
+  }
+
+  char commondir[PATH_MAX];
+  int commondir_len = snprintf(commondir, sizeof commondir, "%s/commondir", admin);
+  if (commondir_len < 0 || (size_t)commondir_len >= sizeof commondir) return null_val;
+  if (strcmp(admin, common) == 0) {
+    struct stat cd_st;
+    if (lstat(commondir, &cd_st) == 0 || errno != ENOENT) return null_val;
+  } else {
+    char content[PATH_MAX + 64];
+    size_t content_len = 0;
+    if (!read_small_regular_file(commondir, content, sizeof content, &content_len))
+      return null_val;
+    size_t tlen = content_len;
+    while (tlen > 0 && (content[tlen - 1] == '\n' || content[tlen - 1] == '\r')) {
+      content[tlen - 1] = '\0';
+      tlen -= 1;
+    }
+    if (tlen == 0 || strchr(content, '\n') != NULL) return null_val;
+    char resolved_common[PATH_MAX];
+    if (!resolve_git_link_target(admin, content, resolved_common) ||
+        strcmp(resolved_common, common) != 0)
+      return null_val;
+  }
+
+  char head_path[PATH_MAX];
+  int head_len = snprintf(head_path, sizeof head_path, "%s/HEAD", admin);
+  if (head_len < 0 || (size_t)head_len >= sizeof head_path) return null_val;
+  struct stat head_st;
+  if (lstat(head_path, &head_st) != 0 || !S_ISREG(head_st.st_mode)) return null_val;
+
+  char objects_path[PATH_MAX];
+  int objects_len = snprintf(objects_path, sizeof objects_path, "%s/objects", common);
+  if (objects_len < 0 || (size_t)objects_len >= sizeof objects_path) return null_val;
+  struct stat objects_st;
+  if (lstat(objects_path, &objects_st) != 0 || !S_ISDIR(objects_st.st_mode)) return null_val;
+
+  if (strcmp(admin, common) != 0) {
+    char admin_gitdir[PATH_MAX];
+    int ag_len = snprintf(admin_gitdir, sizeof admin_gitdir, "%s/gitdir", admin);
+    if (ag_len < 0 || (size_t)ag_len >= sizeof admin_gitdir) return null_val;
+    char ag_content[PATH_MAX + 64];
+    size_t ag_content_len = 0;
+    if (!read_small_regular_file(admin_gitdir, ag_content, sizeof ag_content, &ag_content_len))
+      return null_val;
+    size_t ag_tlen = ag_content_len;
+    while (ag_tlen > 0 && (ag_content[ag_tlen - 1] == '\n' || ag_content[ag_tlen - 1] == '\r')) {
+      ag_content[ag_tlen - 1] = '\0';
+      ag_tlen -= 1;
+    }
+    if (ag_tlen == 0 || strchr(ag_content, '\n') != NULL) return null_val;
+    char resolved_dotgit[PATH_MAX];
+    if (!resolve_git_link_target(admin, ag_content, resolved_dotgit) ||
+        strcmp(resolved_dotgit, dotgit) != 0)
+      return null_val;
+  }
+
+  char config_path[PATH_MAX];
+  int config_len = snprintf(config_path, sizeof config_path, "%s/config", common);
+  if (config_len < 0 || (size_t)config_len >= sizeof config_path) return null_val;
+  struct stat cfg_st;
+  if (lstat(config_path, &cfg_st) != 0 || !S_ISREG(cfg_st.st_mode)) return null_val;
+  char config_stamp[160];
+  snprintf(
+      config_stamp,
+      sizeof config_stamp,
+      "%llu:%llu:%lld:%lld:%ld:%lld:%ld",
+      (unsigned long long)(uint64_t)cfg_st.st_dev,
+      (unsigned long long)cfg_st.st_ino,
+      (long long)cfg_st.st_size,
+      (long long)cfg_st.st_mtimespec.tv_sec,
+      cfg_st.st_mtimespec.tv_nsec,
+      (long long)cfg_st.st_ctimespec.tv_sec,
+      cfg_st.st_ctimespec.tv_nsec);
+
+  return text(env, config_stamp);
+}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
 NAPI_MODULE_INIT() {
+#pragma clang diagnostic pop
   NativeState *state = calloc(1, sizeof(NativeState));
   if (state == NULL) return fail(env, "calloc", ENOMEM);
   if (napi_set_instance_data(env, state, finalize_native_state, NULL) != napi_ok) {
     free(state);
     return reject(env, "Node-API call failed: napi_set_instance_data");
   }
-  napi_value function;
-  REQUIRE(napi_create_function(
-      env, "observeDirectories", NAPI_AUTO_LENGTH, observe_directories, NULL, &function));
-  REQUIRE(napi_set_named_property(env, exports, "observeDirectories", function));
-  REQUIRE(napi_create_function(
-      env, "verifySqliteFiles", NAPI_AUTO_LENGTH, verify_sqlite_files, NULL, &function));
-  REQUIRE(napi_set_named_property(env, exports, "verifySqliteFiles", function));
-  REQUIRE(napi_create_function(env, "filesystem", NAPI_AUTO_LENGTH, filesystem, NULL, &function));
-  REQUIRE(napi_set_named_property(env, exports, "filesystem", function));
-  REQUIRE(napi_create_function(
-      env, "processInfo", NAPI_AUTO_LENGTH, process_info, NULL, &function));
-  REQUIRE(napi_set_named_property(env, exports, "processInfo", function));
-  REQUIRE(napi_create_function(
-      env, "processTable", NAPI_AUTO_LENGTH, process_table, NULL, &function));
-  REQUIRE(napi_set_named_property(env, exports, "processTable", function));
-  REQUIRE(napi_create_function(
-      env, "ownedProcessFamily", NAPI_AUTO_LENGTH, owned_process_family, NULL, &function));
-  REQUIRE(napi_set_named_property(env, exports, "ownedProcessFamily", function));
-  REQUIRE(napi_create_function(
-      env, "renameExclusive", NAPI_AUTO_LENGTH, rename_exclusive, NULL, &function));
-  REQUIRE(napi_set_named_property(env, exports, "renameExclusive", function));
-  REQUIRE(napi_create_function(
-      env, "inspectWorktreeFiles", NAPI_AUTO_LENGTH, inspect_worktree_files, NULL, &function));
-  REQUIRE(napi_set_named_property(env, exports, "inspectWorktreeFiles", function));
+  static const struct {
+    const char *name;
+    napi_callback fn;
+  } EXPORTS[] = {
+      {"observeDirectories", observe_directories},
+      {"verifySqliteFiles", verify_sqlite_files},
+      {"verifySqliteSidecars", verify_sqlite_sidecars},
+      {"filesystem", filesystem},
+      {"processInfo", process_info},
+      {"processTable", process_table},
+      {"ownedProcessFamily", owned_process_family},
+      {"renameExclusive", rename_exclusive},
+      {"inspectWorktreeFiles", inspect_worktree_files},
+      {"flockAcquire", flock_acquire},
+      {"flockRelease", flock_release},
+      {"flockProbe", flock_probe},
+      {"vnodeWatcherCreate", vnode_watcher_create},
+      {"vnodeWatcherWatch", vnode_watcher_watch},
+      {"vnodeWatcherUnwatch", vnode_watcher_unwatch},
+      {"vnodeWatcherPoll", vnode_watcher_poll},
+      {"vnodeWatcherClose", vnode_watcher_close},
+      {"verifyGitWorkspaceLinks", verify_git_workspace_links},
+  };
+  for (size_t i = 0; i < sizeof(EXPORTS) / sizeof(EXPORTS[0]); i += 1) {
+    napi_value function;
+    REQUIRE(
+        napi_create_function(env, EXPORTS[i].name, NAPI_AUTO_LENGTH, EXPORTS[i].fn, NULL, &function));
+    REQUIRE(napi_set_named_property(env, exports, EXPORTS[i].name, function));
+  }
   return exports;
 }

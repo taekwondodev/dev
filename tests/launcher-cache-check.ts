@@ -1,9 +1,19 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as Schema from 'effect/Schema'
+import { CLEANUP_STAMP_FILE } from '../src/cleanup-launch.ts'
+import { ensureDistBundle } from '../src/dist-bundle.ts'
 
 const decodeInherited = Schema.decodeUnknownSync(
   Schema.fromJsonString(
@@ -59,7 +69,10 @@ try {
             assert.notEqual(specifier, 'effect', 'launcher startup must use specific Effect modules');
             assert.ok(specifier !== 'linkedom' && specifier !== '@mozilla/readability', 'launcher startup must not load the HTML libraries');
             assert.ok(specifier !== 'node:http' && specifier !== 'node:https', 'launcher startup must not load the HTTP client');
-            if (specifier === './launcher-runtime.ts') {
+            if (
+              specifier === './launcher-runtime.ts' ||
+              specifier.endsWith('/launcher-runtime.mjs')
+            ) {
               sawRuntime = true;
               assert.equal(process.env.DEV_CODING_AGENT, 'true', 'launcher sets its identity before loading the runtime');
             }
@@ -82,6 +95,7 @@ try {
           encoding: 'utf8',
           env: {
             ...process.env,
+            HOME: mode === 'unavailable' ? blocked : join(sandbox, mode),
             TMPDIR: mode === 'unavailable' ? blocked : join(sandbox, mode),
             NODE_COMPILE_CACHE: undefined,
             NODE_DISABLE_COMPILE_CACHE: mode === 'disabled' ? '1' : undefined,
@@ -111,7 +125,61 @@ try {
   assert.equal(runtimeEmptyProfiles.status, 0, runtimeEmptyProfiles.stderr)
   assert.equal(fastEmptyProfiles.stdout, runtimeEmptyProfiles.stdout)
   assert.ok(
-    readdirSync(join(sandbox, 'enabled', 'node-compile-cache'), { recursive: true }).length > 1
+    readdirSync(join(sandbox, 'enabled', 'Library', 'Caches', 'dev', 'node-compile-cache'), {
+      recursive: true,
+    }).length > 1
+  )
+  const builtDist = await ensureDistBundle()
+  assert.ok(existsSync(builtDist), 'ensureDistBundle built the launcher runtime bundle')
+  const builtStat = statSync(builtDist, { bigint: true })
+  assert.equal(
+    await ensureDistBundle(),
+    builtDist,
+    'ensureDistBundle reuses the cached bundle when sources are unchanged'
+  )
+  assert.equal(
+    statSync(builtDist, { bigint: true }).ino,
+    builtStat.ino,
+    'second ensureDistBundle call did not rebuild or replace the cached bundle'
+  )
+  const distDir = join(builtDist, '..')
+  const ownerBoot = spawnSync(process.execPath, [join(distDir, 'web-browser-owner.mjs')], {
+    encoding: 'utf8',
+    timeout: 15_000,
+  })
+  assert.notEqual(ownerBoot.status, 0, 'bundled web-browser-owner.mjs runs its main entrypoint')
+  assert.match(
+    ownerBoot.stderr,
+    /must be forked with an IPC channel/,
+    'bundled web-browser-owner.mjs executes serveBrowserOwner instead of exiting silently'
+  )
+  const childBoot = spawnSync(process.execPath, [join(distDir, 'pi-child.mjs')], {
+    encoding: 'utf8',
+    timeout: 15_000,
+  })
+  assert.notEqual(childBoot.status, 0, 'bundled pi-child.mjs runs its main entrypoint')
+  assert.match(
+    childBoot.stderr,
+    /must be forked with an IPC channel/,
+    'bundled pi-child.mjs executes serveChild instead of exiting silently'
+  )
+  const cleanupHome = join(sandbox, 'cleanup-boot')
+  mkdirSync(cleanupHome, { mode: 0o700 })
+  const cleanupBoot = spawnSync(
+    process.execPath,
+    [
+      join(distDir, 'cleanup-runtime.mjs'),
+      JSON.stringify({ dataHome: cleanupHome, trigger: 'graceful-exit' }),
+    ],
+    {
+      encoding: 'utf8',
+      timeout: 15_000,
+    }
+  )
+  assert.equal(cleanupBoot.status, 0, cleanupBoot.stderr)
+  assert.ok(
+    existsSync(join(cleanupHome, CLEANUP_STAMP_FILE)),
+    'bundled cleanup-runtime.mjs executed cleanup and wrote its completion stamp'
   )
   const base = { ...process.env, TMPDIR: join(sandbox, 'inherit'), NODE_COMPILE_CACHE: undefined }
   const inherited = inherit(base)

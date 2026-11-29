@@ -1,21 +1,26 @@
 import './compile-cache-adoption.ts'
 import { randomUUID } from 'node:crypto'
-import { lstatSync, readdirSync } from 'node:fs'
+import { closeSync, constants, lstatSync, openSync, readdirSync, renameSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { fileURLToPath } from 'node:url'
 import * as NodeRuntime from '@effect/platform-node/NodeRuntime'
 import * as NodeServices from '@effect/platform-node/NodeServices'
 import * as Effect from 'effect/Effect'
 import * as Layer from 'effect/Layer'
 import * as Schema from 'effect/Schema'
+import { CLEANUP_STAMP_FILE } from './cleanup-launch.ts'
+import { isMainEntry } from './installation-root.ts'
 import { acquireCleanupRuntime, purgeConversationLocks } from './runtime-coordination.ts'
 import { cleanConversations, cleanConversationsWithProtected } from './conversation-cleanup.ts'
 import { cleanPreferenceTemporaries } from './preferences.ts'
 import { hasErrorCode } from './workspace-platform.ts'
 import { SessionId } from './work-domain.ts'
-import { WORK_RETENTION_COUNT, WORK_RETENTION_MS } from './work-store-protocol.ts'
-import { WorkStore, type ProtectedReferences } from './work-store.ts'
+import {
+  WORK_RETENTION_COUNT,
+  WORK_RETENTION_MS,
+  WorkStore,
+  type ProtectedReferences,
+} from './work-store.ts'
 
 const CleanupRequest = Schema.Struct({
   dataHome: Schema.NonEmptyString,
@@ -144,6 +149,29 @@ const readProtectedIfMaintenanceIdle = (dataHome: string): ProtectedReferences |
   }
 }
 
+const recordCleanupStamp = (dataHome: string): void => {
+  try {
+    const homeInfo = lstatSync(dataHome)
+    if (homeInfo.isSymbolicLink() || !homeInfo.isDirectory()) return
+    const stamp = join(dataHome, CLEANUP_STAMP_FILE)
+    const temporary = join(dataHome, `${CLEANUP_STAMP_FILE}.${randomUUID()}.tmp`)
+    let fd: number | undefined
+    try {
+      fd = openSync(
+        temporary,
+        constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
+        0o600
+      )
+      closeSync(fd)
+      fd = undefined
+      renameSync(temporary, stamp)
+    } finally {
+      if (fd !== undefined) closeSync(fd)
+      rmSync(temporary, { force: true })
+    }
+  } catch {}
+}
+
 const cleanup = Effect.fnUntraced(function* (request: CleanupRequest) {
   yield* purgeConversationLocks(request.coordination).pipe(Effect.ignore)
   yield* acquireCleanupRuntime(request.dataHome, request.coordination)
@@ -155,6 +183,7 @@ const cleanup = Effect.fnUntraced(function* (request: CleanupRequest) {
       protectedData,
       request.coordination?.namespacePath
     )
+    yield* Effect.sync(() => recordCleanupStamp(request.dataHome))
     return
   }
   yield* cleanConversations(request.dataHome, request.coordination?.namespacePath).pipe(
@@ -164,9 +193,10 @@ const cleanup = Effect.fnUntraced(function* (request: CleanupRequest) {
       )
     )
   )
+  yield* Effect.sync(() => recordCleanupStamp(request.dataHome))
 })
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (isMainEntry('cleanup-runtime')) {
   NodeRuntime.runMain(
     Schema.decodeEffect(Schema.fromJsonString(CleanupRequest))(process.argv[2]).pipe(
       Effect.flatMap(cleanup),

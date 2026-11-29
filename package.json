@@ -46,6 +46,7 @@
     "@effect/platform-node": "4.1.7",
     "@mozilla/readability": "0.6.0",
     "effect": "4.1.7",
+    "esbuild": "0.28.2",
     "linkedom": "0.18.15"
   },
   "devDependencies": {

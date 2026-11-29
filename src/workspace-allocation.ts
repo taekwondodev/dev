@@ -1,7 +1,12 @@
 import { closeSync, constants, fchmodSync, fsyncSync, openSync } from 'node:fs'
 import { join } from 'node:path'
 import { taskRelease } from './workspace-labels.ts'
-import { toGrant, inDb, validateWorkspace, type WorkspaceAuthority } from './workspace-authority.ts'
+import {
+  toGrant,
+  inDb,
+  validateWorkspaceIdentity,
+  type WorkspaceAuthority,
+} from './workspace-authority.ts'
 import {
   assertNoLiveExecution,
   type ConversationState,
@@ -158,7 +163,7 @@ const orderedAllocationGates = (
     const record = inDb(authority, group.repositoryId, db => getWorkspace(db, group.workspaceId))
     if (record === undefined || record.path !== group.path)
       requireReview(`Lock no longer matches its checkout: ${group.path}`)
-    validateWorkspace(authority, record)
+    validateWorkspaceIdentity(authority, record)
   }
   const acquired = acquireInOrder(authority, groups)
   const sourceGates = acquired.find(held => held.path === source.path)?.gates

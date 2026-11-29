@@ -11,14 +11,17 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Worker } from 'node:worker_threads'
+import type { DevNative } from '../src/native.ts'
 import { makeClaims } from './workspace/workspace-check-support.ts'
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'dev-native-check-')))
@@ -27,7 +30,7 @@ const workers: Worker[] = []
 
 const copySources = (checkout: string): string => {
   mkdirSync(join(checkout, 'src/native'), { recursive: true })
-  for (const file of ['native.ts', 'error-text.ts', 'native/dev-native.c'])
+  for (const file of ['native.ts', 'error-text.ts', 'installation-root.ts', 'native/dev-native.c'])
     copyFileSync(new URL(`../src/${file}`, import.meta.url), join(checkout, 'src', file))
   return pathToFileURL(join(checkout, 'src/native.ts')).href
 }
@@ -375,6 +378,252 @@ try {
       const wtLink = join(root, 'worktree-link')
       symlinkSync(wt, wtLink)
       assert.throws(() => native().inspectWorktreeFiles(wtLink, dev, ['alpha.txt'], true))
+    }
+  )
+
+  await claim(
+    'flockAcquire, flockRelease and flockProbe enforce shared/exclusive locking, symlinks, FIFOs, mode/hardlink safety and worker-exit release',
+    async () => {
+      const { native } = await import('../src/native.ts')
+      const lockDir = join(root, 'flock-tests')
+      mkdirSync(lockDir, { recursive: true })
+      const lockPath = join(lockDir, 'sample.lock')
+      assert.equal(native().flockProbe(lockPath, true), 'missing')
+      assert.deepEqual(native().flockAcquire(lockPath, false, 0, false), {
+        ok: false,
+        kind: 'missing',
+      })
+      const exclusive = native().flockAcquire(lockPath, false, 0, true)
+      assert.equal(exclusive.ok, true)
+      assert.equal(native().flockProbe(lockPath, true), 'held')
+      assert.deepEqual(native().flockAcquire(lockPath, true, 0, false), { ok: false, kind: 'busy' })
+      assert.deepEqual(native().flockAcquire(lockPath, false, 5, false), {
+        ok: false,
+        kind: 'busy',
+      })
+      native().flockRelease(exclusive.fd)
+      assert.equal(native().flockProbe(lockPath, true), 'free')
+      const sharedOne = native().flockAcquire(lockPath, true, 0, false)
+      const sharedTwo = native().flockAcquire(lockPath, true, 0, false)
+      assert.equal(sharedOne.ok, true)
+      assert.equal(sharedTwo.ok, true)
+      assert.deepEqual(native().flockAcquire(lockPath, false, 0, false), {
+        ok: false,
+        kind: 'busy',
+      })
+      assert.equal(native().flockProbe(lockPath, false), 'held')
+      assert.equal(native().flockProbe(lockPath, true), 'free')
+      native().flockRelease(sharedOne.fd)
+      native().flockRelease(sharedTwo.fd)
+      const symlinkPath = join(lockDir, 'link.lock')
+      symlinkSync(lockPath, symlinkPath)
+      assert.equal(native().flockProbe(symlinkPath, true), 'unsafe')
+      assert.deepEqual(native().flockAcquire(symlinkPath, false, 0, false), {
+        ok: false,
+        kind: 'unsafe',
+      })
+      const fifoPath = join(lockDir, 'fifo.lock')
+      execFileSync('mkfifo', [fifoPath])
+      assert.equal(native().flockProbe(fifoPath, true), 'unsafe')
+      assert.deepEqual(native().flockAcquire(fifoPath, false, 0, false), {
+        ok: false,
+        kind: 'unsafe',
+      })
+      const held = native().flockAcquire(lockPath, false, 0, false)
+      assert.equal(held.ok, true)
+      chmodSync(lockPath, 0o644)
+      assert.equal(native().flockProbe(lockPath, true), 'unsafe')
+      chmodSync(lockPath, 0o600)
+      const hardlinkPath = join(lockDir, 'hardlink.lock')
+      linkSync(lockPath, hardlinkPath)
+      assert.equal(native().flockProbe(lockPath, true), 'unsafe')
+      rmSync(hardlinkPath)
+      assert.equal(native().flockProbe(lockPath, true), 'held')
+      native().flockRelease(held.fd)
+      const workerLock = join(lockDir, 'worker-exit.lock')
+      const holder = new Worker(
+        `
+          import { parentPort, workerData } from 'node:worker_threads'
+          const { native } = await import(workerData.nativeUrl)
+          const acquired = native().flockAcquire(workerData.lockPath, false, 0, true)
+          parentPort.postMessage(acquired.ok)
+          setInterval(() => {}, 1000)
+        `,
+        {
+          eval: true,
+          workerData: {
+            nativeUrl: new URL('../src/native.ts', import.meta.url).href,
+            lockPath: workerLock,
+          },
+        }
+      )
+      workers.push(holder)
+      const workerHeld = await new Promise<boolean>((resolve, reject) => {
+        holder.once('message', value => resolve(Boolean(value)))
+        holder.once('error', reject)
+      })
+      assert.equal(workerHeld, true)
+      assert.equal(native().flockProbe(workerLock, true), 'held')
+      await holder.terminate()
+      assert.equal(
+        native().flockProbe(workerLock, true),
+        'free',
+        'worker termination releases tracked flock descriptors'
+      )
+    }
+  )
+
+  await claim(
+    'vnodeWatcher detects file chmod, rename and directory writes via kqueue EVFILT_VNODE and unwatch stops notifications',
+    async () => {
+      const { native } = await import('../src/native.ts')
+      const dir = join(root, 'vnode-tests')
+      mkdirSync(dir, { recursive: true })
+      const file = join(dir, 'watched.sqlite')
+      const renamed = join(dir, 'watched-renamed.sqlite')
+      writeFileSync(file, 'initial', { mode: 0o600 })
+      const watcher = native().vnodeWatcherCreate()
+      try {
+        assert.equal(native().vnodeWatcherWatch(watcher, 10, dir, true), true)
+        assert.equal(native().vnodeWatcherWatch(watcher, 10, file, false), true)
+        assert.equal(native().vnodeWatcherPoll(watcher), null)
+        chmodSync(file, 0o644)
+        const afterChmod = native().vnodeWatcherPoll(watcher)
+        assert.ok(afterChmod !== null && afterChmod.includes(10))
+        assert.equal(native().vnodeWatcherPoll(watcher), null)
+        writeFileSync(join(dir, 'sidecar.wal'), 'wal')
+        const afterDirWrite = native().vnodeWatcherPoll(watcher)
+        assert.ok(afterDirWrite !== null && afterDirWrite.includes(10))
+        assert.equal(native().vnodeWatcherPoll(watcher), null)
+        renameSync(file, renamed)
+        const afterRename = native().vnodeWatcherPoll(watcher)
+        assert.ok(afterRename !== null && afterRename.includes(10))
+        native().vnodeWatcherUnwatch(watcher, 10)
+        chmodSync(renamed, 0o600)
+        assert.equal(native().vnodeWatcherPoll(watcher), null)
+      } finally {
+        native().vnodeWatcherClose(watcher)
+      }
+    }
+  )
+
+  await claim(
+    'verifyGitWorkspaceLinks observes main and linked worktrees, detects config edits, and rejects mismatched links, FIFOs and missing Git structure',
+    async () => {
+      const { native } = await import('../src/native.ts')
+      const repoDir = join(root, 'git-links-repo')
+      mkdirSync(join(repoDir, '.git', 'worktrees', 'wt1'), { recursive: true })
+      mkdirSync(join(repoDir, '.git', 'objects'), { recursive: true })
+      writeFileSync(join(repoDir, '.git', 'HEAD'), 'ref: refs/heads/main\n')
+      writeFileSync(join(repoDir, '.git', 'config'), '[core]\n')
+      const mainLinks = native().verifyGitWorkspaceLinks(
+        repoDir,
+        join(repoDir, '.git'),
+        join(repoDir, '.git')
+      )
+      assert.ok(mainLinks !== null && mainLinks.length > 0)
+      const wtDir = join(root, 'git-links-wt')
+      mkdirSync(wtDir, { recursive: true })
+      const adminDir = join(repoDir, '.git', 'worktrees', 'wt1')
+      writeFileSync(join(wtDir, '.git'), `gitdir: ${adminDir}\n`)
+      writeFileSync(join(adminDir, 'HEAD'), 'ref: refs/heads/wt1\n')
+      writeFileSync(join(adminDir, 'commondir'), '../..\n')
+      writeFileSync(join(adminDir, 'gitdir'), `${join(wtDir, '.git')}\n`)
+      const wtLinks = native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir)
+      assert.equal(wtLinks, mainLinks)
+      writeFileSync(join(repoDir, '.git', 'config'), '[core]\n\tbare = false\n')
+      const updatedLinks = native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir)
+      assert.ok(updatedLinks !== null && updatedLinks !== mainLinks)
+      rmSync(join(repoDir, '.git', 'objects'), { recursive: true })
+      assert.equal(native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir), null)
+      mkdirSync(join(repoDir, '.git', 'objects'), { recursive: true })
+      writeFileSync(join(adminDir, 'gitdir'), `${join(repoDir, '.git')}\n`)
+      assert.equal(native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir), null)
+      writeFileSync(join(adminDir, 'gitdir'), `${join(wtDir, '.git')}\n`)
+      rmSync(join(adminDir, 'HEAD'))
+      assert.equal(native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir), null)
+      writeFileSync(join(adminDir, 'HEAD'), 'ref: refs/heads/wt1\n')
+      writeFileSync(join(wtDir, '.git'), 'gitdir: /nonexistent/path\n')
+      assert.equal(native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir), null)
+      rmSync(join(wtDir, '.git'))
+      execFileSync('mkfifo', [join(wtDir, '.git')])
+      assert.equal(native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir), null)
+    }
+  )
+
+  await claim(
+    'an undefined-behavior-sanitized addon executes all native surfaces without trapping and rejects invalid process birth timestamps',
+    async () => {
+      const { nativeSourcePath, nodeIncludeDirectory } = await import('../src/native.ts')
+      const ubsanOut = join(root, 'dev-native-ubsan.node')
+      execFileSync(
+        'clang',
+        [
+          '-std=c17',
+          '-O1',
+          '-g',
+          '-fsanitize=undefined,integer,nullability',
+          '-fsanitize-trap=all',
+          '-bundle',
+          '-undefined',
+          'dynamic_lookup',
+          `-I${nodeIncludeDirectory()}`,
+          '-o',
+          ubsanOut,
+          nativeSourcePath,
+        ],
+        { stdio: 'pipe' }
+      )
+      const ubsan = createRequire(import.meta.url)(ubsanOut) as DevNative
+      const probeDir = join(root, 'ubsan-probe')
+      mkdirSync(probeDir, { mode: 0o700 })
+      const probeDb = join(probeDir, 'db.sqlite')
+      writeFileSync(probeDb, '', { mode: 0o600 })
+      assert.equal(Array.isArray(ubsan.observeDirectories([probeDir])), true)
+      assert.equal(ubsan.verifySqliteFiles(probeDb, process.geteuid?.() ?? 0, probeDir).ok, true)
+      assert.equal(ubsan.verifySqliteSidecars(probeDb, process.geteuid?.() ?? 0), null)
+      assert.ok(ubsan.processTable().length > 0)
+      const selfInfo = ubsan.processInfo(process.pid)
+      assert.ok(selfInfo !== null)
+      const family = ubsan.ownedProcessFamily(
+        process.pid,
+        new Float64Array([process.pid, selfInfo[2] ?? 0, selfInfo[3] ?? 0, selfInfo[4] ?? 0, 1]),
+        false,
+        new Float64Array(0)
+      )
+      assert.ok(family !== null && family.length > 0)
+      assert.throws(
+        () =>
+          ubsan.ownedProcessFamily(
+            process.pid,
+            new Float64Array([process.pid, selfInfo[2] ?? 0, Number.NaN, 0, 1]),
+            false,
+            new Float64Array(0)
+          ),
+        /birth time/
+      )
+      assert.throws(
+        () =>
+          ubsan.ownedProcessFamily(
+            process.pid,
+            null,
+            false,
+            new Float64Array([process.pid, selfInfo[2] ?? 0, 1.5, 0, 1])
+          ),
+        /birth time/
+      )
+      const lockFile = join(probeDir, 'ubsan.lock')
+      const lock = ubsan.flockAcquire(lockFile, false, 0, true)
+      assert.equal(lock.ok, true)
+      assert.equal(ubsan.flockProbe(lockFile, true), 'held')
+      ubsan.flockRelease(lock.fd)
+      const watcher = ubsan.vnodeWatcherCreate()
+      try {
+        assert.equal(ubsan.vnodeWatcherWatch(watcher, 1, probeDir, true), true)
+        assert.equal(ubsan.vnodeWatcherPoll(watcher), null)
+      } finally {
+        ubsan.vnodeWatcherClose(watcher)
+      }
     }
   )
   console.log(JSON.stringify({ result: 'passed', checks: passed }, null, 2))

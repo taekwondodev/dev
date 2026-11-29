@@ -1,6 +1,6 @@
 import { lstatSync, realpathSync } from 'node:fs'
 import type { DatabaseSync } from 'node:sqlite'
-import { inDb, validateWorkspace, type WorkspaceAuthority } from './workspace-authority.ts'
+import { inDb, validateWorkspaceIdentity, type WorkspaceAuthority } from './workspace-authority.ts'
 import {
   requireReview,
   type ReleaseDecider,
@@ -207,7 +207,7 @@ export const workspaceStanding = (
   let identityReason: string | undefined = missing ? MISSING_REASON : undefined
   if (!missing)
     try {
-      validateWorkspace(authority, workspace)
+      validateWorkspaceIdentity(authority, workspace)
     } catch (cause) {
       identityReason = errorText(cause)
     }

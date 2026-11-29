@@ -107,12 +107,35 @@ const inventory = (directory: string, retained: number): readonly Candidate[] =>
   })
 }
 
+const countSessionFiles = (directory: string): number => {
+  try {
+    const info = lstatSync(directory)
+    if (!info.isDirectory() || info.uid !== process.getuid?.()) return 0
+    return readdirSync(directory).filter(name => name.endsWith('.jsonl')).length
+  } catch {
+    return 0
+  }
+}
+
 export const cleanConversationsWithProtected = Effect.fnUntraced(function* (
   dataHome: string,
   protectedData: ProtectedReferences,
   authorityRoot: string = defaultAuthorityRoot(),
   retained: number = RETAINED_CONVERSATIONS
 ) {
+  const home = yield* Effect.try({
+    try: () => {
+      const resolved = realpathSync(dataHome)
+      if (!lstatSync(dataHome).isDirectory() || lstatSync(resolved).uid !== process.getuid?.())
+        throw new Error('Cleanup requires a data home of the current user, without a symlink')
+      return resolved
+    },
+    catch: cleanupError,
+  })
+  const hasExcess = ['sessions', 'child-sessions'].some(
+    category => countSessionFiles(join(home, category)) > retained
+  )
+  if (!hasExcess) return 0
   const sessions = new Set<string>(protectedData.sessionIds)
   const files = new Set(
     yield* Effect.try({
@@ -126,9 +149,6 @@ export const cleanConversationsWithProtected = Effect.fnUntraced(function* (
   )
   return yield* Effect.try({
     try: () => {
-      const home = realpathSync(dataHome)
-      if (!lstatSync(dataHome).isDirectory() || lstatSync(home).uid !== process.getuid?.())
-        throw new Error('Cleanup requires a data home of the current user, without a symlink')
       authority.initialize()
       const facts = retentionFacts(authority)
       const identify = (candidate: Candidate): ConversationIdentity | undefined => {

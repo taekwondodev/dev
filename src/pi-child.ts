@@ -2,7 +2,6 @@ import './compile-cache-adoption.ts'
 import { spawn } from 'node:child_process'
 import { lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, resolve as resolvePath } from 'node:path'
-import { fileURLToPath } from 'node:url'
 
 import * as NodeServices from '@effect/platform-node/NodeServices'
 import * as Clock from 'effect/Clock'
@@ -21,6 +20,7 @@ import {
   TaskId,
 } from './work-domain.ts'
 import { globalPiAgentDir, globalPiAuthPath } from './preferences.ts'
+import { isMainEntry } from './installation-root.ts'
 import { loadPi } from './pi-runtime.ts'
 import { acquireRuntime } from './runtime-coordination.ts'
 import type { ChildMessage, ChildResultMessage } from './work-protocol.ts'
@@ -284,6 +284,12 @@ const validateRequest = Effect.fn('validateRequest')(function* (raw: unknown) {
     return yield* new ChildError({
       message: requestCwdNotDirectoryText(request.cwd),
     })
+  yield* Effect.try({
+    try: () => {
+      if (process.cwd() !== request.cwd) process.chdir(request.cwd)
+    },
+    catch: toChildError,
+  })
   yield* fs
     .makeDirectory(request.dataHome, { recursive: true, mode: 0o700 })
     .pipe(Effect.mapError(toChildError))
@@ -805,6 +811,26 @@ const loadPiOnce = (): Effect.Effect<
       })
 }
 
+const loadChildModulesPromise = () =>
+  Promise.all([
+    import('./background-compaction.ts'),
+    import('./codemode-output-limit.ts'),
+    import('./web-browser-owner.ts'),
+    import('./web-reader.ts'),
+    import('./web-extension.ts'),
+  ])
+
+let preloadedModules: ReturnType<typeof loadChildModulesPromise> | undefined
+
+const loadChildModulesOnce = () => {
+  const pending = preloadedModules
+  preloadedModules = undefined
+  return Effect.tryPromise({
+    try: () => pending ?? loadChildModulesPromise(),
+    catch: toChildError,
+  })
+}
+
 const acquireSession = Effect.fn('acquireSession')(function* (
   state: ChildState,
   request: ChildRequest,
@@ -828,17 +854,7 @@ const acquireSession = Effect.fn('acquireSession')(function* (
         Effect.flatMap(catalog => catalog.load(request.profile)),
         Effect.mapError(toChildError)
       ),
-      modules: Effect.tryPromise({
-        try: () =>
-          Promise.all([
-            import('./background-compaction.ts'),
-            import('./codemode-output-limit.ts'),
-            import('./web-browser-owner.ts'),
-            import('./web-reader.ts'),
-            import('./web-extension.ts'),
-          ]),
-        catch: toChildError,
-      }),
+      modules: loadChildModulesOnce(),
     },
     { concurrency: 'unbounded' }
   )
@@ -1261,6 +1277,11 @@ export function serveChild(options: ChildServeOptions = {}): void {
   const abort = () => {
     pendingAbort = true
     controller?.abort()
+    if (!started) {
+      closing = true
+      if (process.connected) process.disconnect?.()
+      process.exitCode = 0
+    }
   }
   process.on('SIGTERM', abort)
   process.on('SIGINT', abort)
@@ -1294,19 +1315,19 @@ export function serveChild(options: ChildServeOptions = {}): void {
   })
 }
 
-function isMainModule(): boolean {
-  if (!process.argv[1]) return false
-  try {
-    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])
-  } catch {
-    return false
-  }
-}
-
-if (isMainModule()) {
-  if (process.env.DEV_PI_RELEASE !== undefined && process.env.DEV_PI_RELEASE.length > 0) {
+if (isMainEntry('pi-child')) {
+  const standby = process.env.DEV_WORK_STANDBY === '1'
+  delete process.env.DEV_WORK_STANDBY
+  if (
+    standby ||
+    (process.env.DEV_PI_RELEASE !== undefined && process.env.DEV_PI_RELEASE.length > 0)
+  ) {
     preloadedPi = Effect.runPromise(loadPi.pipe(Effect.provide(NodeServices.layer)))
     void preloadedPi.catch(() => {})
+  }
+  if (standby) {
+    preloadedModules = loadChildModulesPromise()
+    void preloadedModules.catch(() => {})
   }
   serveChild()
 }

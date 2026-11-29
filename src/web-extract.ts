@@ -2,6 +2,7 @@ import type * as WorkerThreads from 'node:worker_threads'
 import type * as ReadabilityModule from '@mozilla/readability'
 import * as Effect from 'effect/Effect'
 import type * as Linkedom from 'linkedom'
+import { runtimeEntryUrl } from './installation-root.ts'
 import type { PageLink } from './web-documents.ts'
 
 export interface Extracted {
@@ -591,7 +592,7 @@ const dropWorker = (state: ExtractWorkerState, error: Error): void => {
 const getExtractWorker = (): ExtractWorkerState => {
   if (extractWorkerState !== undefined) return extractWorkerState
   const threads: typeof WorkerThreads = process.getBuiltinModule('node:worker_threads')
-  const worker = new threads.Worker(new URL('./web-extract-worker.ts', import.meta.url))
+  const worker = new threads.Worker(runtimeEntryUrl('web-extract-worker'))
   const state: ExtractWorkerState = { worker, pending: new Map() }
   worker.on('message', (reply: WorkerReply) => {
     const waiter = state.pending.get(reply.id)

@@ -2,25 +2,26 @@ import { createHash, randomUUID } from 'node:crypto'
 import {
   chmodSync,
   closeSync,
+  constants,
   existsSync,
-  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
+  readSync,
   readdirSync,
   realpathSync,
   renameSync,
   rmSync,
-  unlinkSync,
+  writeFileSync,
 } from 'node:fs'
 import { join, relative, resolve, sep } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
-import { fileURLToPath } from 'node:url'
 import * as Effect from 'effect/Effect'
 import * as Predicate from 'effect/Predicate'
 import * as Schema from 'effect/Schema'
 import * as Semaphore from 'effect/Semaphore'
 import type * as Scope from 'effect/Scope'
+import { INSTALLATION_ROOT } from './installation-root.ts'
+import { native as nativeAddon } from './native.ts'
 import { canonicalConversationFile, conversationFileSlot, isWithin } from './workspace-paths.ts'
 import { WorkspaceAuthority } from './workspace-authority.ts'
 import { defaultAuthorityRoot } from './workspace-authority-root.ts'
@@ -60,7 +61,7 @@ export interface RuntimeLease {
   ) => Effect.Effect<A, E | CoordinationError, R>
 }
 
-const installationPath = fileURLToPath(new URL('../', import.meta.url))
+const installationPath = INSTALLATION_ROOT
 
 export interface CoordinationOptions {
   readonly installationPath?: string
@@ -120,8 +121,9 @@ const sourcePresence = (options: CoordinationOptions): GateRelease => {
     throw cause
   }
 }
-const markerSql = 'CREATE TABLE guard (id INTEGER PRIMARY KEY CHECK (id = 1)) STRICT'
-const JournalMode = Schema.Struct({ journal_mode: Schema.Literal('delete') })
+const LOCK_MARKER = 'dev-lock\n'
+const MAX_VALIDATED_COORDINATION_LOCKS = 512
+const validatedCoordinationLocks = new Set<string>()
 
 const native = <A>(operation: () => A): Effect.Effect<A, CoordinationError> =>
   Effect.try({
@@ -153,67 +155,78 @@ const canonicalConversation = (path: string): string => {
   return canonical
 }
 
-const publishLockDatabase = (path: string): void => {
+const publishLockFile = (path: string): void => {
   if (existsSync(path)) return
   const candidate = `${path}.${randomUUID()}.tmp`
-  let database: DatabaseSync | undefined
-  closeSync(openSync(candidate, 'wx', 0o600))
+  let fd: number | undefined
   try {
-    database = new DatabaseSync(candidate)
-    database.exec(`${markerSql}; INSERT INTO guard VALUES (1)`)
-    database.close()
-    database = undefined
-    try {
-      linkSync(candidate, path)
-    } catch (cause) {
-      if (!(Predicate.isObject(cause) && cause.code === 'EEXIST')) throw cause
-    }
+    fd = openSync(
+      candidate,
+      constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
+      0o600
+    )
+    writeFileSync(fd, LOCK_MARKER, 'utf8')
+    closeSync(fd)
+    fd = undefined
+    nativeAddon().renameExclusive(candidate, path)
   } finally {
-    database?.close()
-    unlinkSync(candidate)
+    if (fd !== undefined) closeSync(fd)
+    rmSync(candidate, { force: true })
   }
 }
 
-const lockDatabase = (
+const readLockMarker = (fd: number): string => {
+  const buffer = Buffer.allocUnsafe(32)
+  const bytes = readSync(fd, buffer, 0, buffer.length, 0)
+  return buffer.toString('utf8', 0, bytes)
+}
+
+const lockFile = (
   path: string,
   shared: boolean,
   conflict: string,
   create = true,
   waitMs = 0
 ): (() => void) => {
-  if (create) publishLockDatabase(path)
-  if (!lstatSync(path).isFile()) throw new Error(`Invalid lock file: ${path}`)
-  chmodSync(path, 0o600)
-  let database: DatabaseSync | undefined
+  const addon = nativeAddon()
+  let acquired = addon.flockAcquire(path, shared, waitMs, false)
+  if (!acquired.ok && acquired.kind === 'missing' && create) {
+    publishLockFile(path)
+    acquired = addon.flockAcquire(path, shared, waitMs, false)
+  }
+  if (!acquired.ok) {
+    if (acquired.kind === 'busy') throw new CoordinationError({ message: conflict })
+    if (acquired.kind === 'missing') throw new Error(`Lock file does not exist: ${path}`)
+    throw new Error(`Invalid lock file: ${path}`)
+  }
+  const { fd } = acquired
   try {
-    database = new DatabaseSync(path, { timeout: 0, allowExtension: false })
-    database.exec(`PRAGMA busy_timeout = ${waitMs}; PRAGMA cache_size = 2;`)
-    Schema.decodeUnknownSync(JournalMode)(database.prepare('PRAGMA journal_mode').get())
-    if (
-      database.prepare("SELECT sql FROM sqlite_schema WHERE name = 'guard'").get()?.sql !==
-      markerSql
-    )
-      throw new Error(`Unknown lock file format: ${path}`)
-    database.exec(shared ? 'BEGIN' : 'BEGIN EXCLUSIVE')
-    if (database.prepare('SELECT id FROM guard WHERE id = 1').get() === undefined)
-      throw new Error(`Invalid lock file marker: ${path}`)
-    const acquired = database
+    const uid = process.geteuid?.() ?? -1
+    if (acquired.nlink !== 1 || acquired.uid !== uid || (acquired.mode & 0o077) !== 0)
+      throw new Error(`Invalid lock file: ${path}`)
+    const cacheKey = `${path}\0${acquired.dev}:${acquired.ino}`
+    if (!validatedCoordinationLocks.has(cacheKey)) {
+      if (readLockMarker(fd) !== LOCK_MARKER) throw new Error(`Unknown lock file format: ${path}`)
+      if (validatedCoordinationLocks.size >= MAX_VALIDATED_COORDINATION_LOCKS)
+        validatedCoordinationLocks.clear()
+      validatedCoordinationLocks.add(cacheKey)
+    }
     let closed = false
     return () => {
       if (closed) return
-      acquired.close()
+      addon.flockRelease(fd)
       closed = true
     }
   } catch (cause) {
-    database?.close()
-    if (Predicate.isObject(cause) && cause.errcode === 5)
-      throw new CoordinationError({ message: conflict, cause })
+    try {
+      addon.flockRelease(fd)
+    } catch {}
     throw cause
   }
 }
 
 export const acquireExclusiveLock = (path: string, conflict: string, waitMs = 0): GateRelease =>
-  lockDatabase(path, false, conflict, true, waitMs)
+  lockFile(path, false, conflict, true, waitMs)
 
 export const holdExistingInstallationForRemoval = (checkout: string): GateRelease => {
   let directory = checkout
@@ -228,8 +241,8 @@ export const holdExistingInstallationForRemoval = (checkout: string): GateReleas
       throw cause
     }
   }
-  return lockDatabase(
-    join(directory, 'installation.sqlite'),
+  return lockFile(
+    join(directory, 'installation.lock'),
     false,
     `Target installation is still in use: ${checkout}`,
     false
@@ -249,8 +262,8 @@ const RETIRED_CONVERSATION_LOCKS = /^conversations\.[0-9a-f-]{36}\.retired$/
 const retireConversationLocks = (root: string): void => {
   let releaseInstallation: GateRelease
   try {
-    releaseInstallation = lockDatabase(
-      join(root, 'installation.sqlite'),
+    releaseInstallation = lockFile(
+      join(root, 'installation.lock'),
       false,
       'Dev runtimes or maintenance hold the installation'
     )
@@ -310,8 +323,8 @@ const makeRuntimeLease = (dataHome: string, options: CoordinationOptions): Runti
     root = prepareCoordination(options)
     mkdirSync(dataHome, { recursive: true, mode: 0o700 })
     home = realpathSync.native(dataHome)
-    releaseInstallation = lockDatabase(
-      join(root, 'installation.sqlite'),
+    releaseInstallation = lockFile(
+      join(root, 'installation.lock'),
       true,
       'Dev maintenance is active; retry after it finishes.',
       true,
@@ -365,8 +378,8 @@ const makeRuntimeLease = (dataHome: string, options: CoordinationOptions): Runti
           for (const key of keys(conversation)) {
             if (claims.has(key)) continue
             const name = createHash('sha256').update(key).digest('hex')
-            const releaseLocal = lockDatabase(
-              join(root, 'conversations', `${name}.sqlite`),
+            const releaseLocal = lockFile(
+              join(root, 'conversations', `${name}.lock`),
               false,
               `This conversation is already open in another dev session: ${conversation.path}`
             )
@@ -445,8 +458,8 @@ export const acquireCleanupRuntime = (
       let releaseInstallation: GateRelease | undefined
       try {
         const root = prepareCoordination(options)
-        releaseInstallation = lockDatabase(
-          join(root, 'installation.sqlite'),
+        releaseInstallation = lockFile(
+          join(root, 'installation.lock'),
           true,
           'Installation maintenance is active'
         )
@@ -482,8 +495,8 @@ export const acquireMaintenance = (
       const releaseSource = sourcePresence(options)
       try {
         const root = prepareCoordination(options)
-        const releaseDatabase = lockDatabase(
-          join(root, 'installation.sqlite'),
+        const releaseDatabase = lockFile(
+          join(root, 'installation.lock'),
           false,
           'Dev sessions or another maintenance operation are active; stop them before updating or rolling back.'
         )

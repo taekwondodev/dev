@@ -2,7 +2,7 @@ import { type WorkspaceAuthority, inDb } from './workspace-authority.ts'
 import { conversationRecord } from './workspace-attachment.ts'
 import type { WorkspaceConversation } from './workspace-domain.ts'
 import {
-  acquireConversationPresence,
+  acquireConversationGate,
   acquireConversationFileGate,
   conversationPresent,
 } from './workspace-gates.ts'
@@ -78,11 +78,11 @@ const holdConversationGates = <A>(
     true
   )
   try {
-    const presence = acquireConversationPresence(authority.paths, conversation.identity, 0)
+    const releaseConversation = acquireConversationGate(authority.paths, conversation.identity, 0)
     try {
       return held()
     } finally {
-      presence.release()
+      releaseConversation()
     }
   } finally {
     releaseFile()

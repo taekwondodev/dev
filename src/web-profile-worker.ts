@@ -1,3 +1,4 @@
+import './compile-cache-adoption.ts'
 import { parentPort, workerData } from 'node:worker_threads'
 import { BrowserProfileError, refreshProfileCopySync, type RefreshInput } from './web-profile.ts'
 

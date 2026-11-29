@@ -90,6 +90,7 @@ export interface OwnerFixture {
   readonly chromeArguments?: readonly string[]
   readonly browserIdleMs?: number
   readonly firstClientGraceMs?: number
+  readonly emptyOwnerGraceMs?: number
   readonly installationPath: string
   readonly namespacePath: string
   readonly allowSuffix: string

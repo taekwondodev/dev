@@ -207,7 +207,7 @@ try {
   )
 
   await claim(
-    'a write admission continued into a scoped operation reads the checkout identity once, where the same two admissions as separate requests read it twice',
+    'hot-path write and scoped admissions verify checkout identity in native code without spawning git until git config changes',
     async () => {
       const counted = join(sandbox, 'counted')
       const log = join(sandbox, 'counted.log')
@@ -234,14 +234,18 @@ try {
           return runs(log) - before
         }
         const scoped = { kind: 'native-file-write', path: 'file.txt' } as const
-        assert.equal(await reads(() => attachment.authorize({ kind: 'write', scoped })), 1)
+        assert.equal(await reads(() => attachment.authorize({ kind: 'write', scoped })), 0)
         assert.equal(
           await reads(async () => {
             await attachment.authorize({ kind: 'write' })
             await attachment.authorize({ ...scoped, within: writer.grant })
           }),
-          2
+          0
         )
+        const configPath = join(committed, '.git', 'config')
+        writeFileSync(configPath, `${readFileSync(configPath, 'utf8')}\n`)
+        assert.equal(await reads(() => attachment.authorize({ kind: 'write', scoped })), 1)
+        assert.equal(await reads(() => attachment.authorize({ kind: 'write', scoped })), 0)
         await attachment.close()
       } finally {
         await lifecycle.close()

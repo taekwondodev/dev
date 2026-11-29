@@ -277,6 +277,25 @@ const files: Record<string, string> = {
     'export const ok = () => Effect.promise(() => worker.terminate())',
     '',
   ].join('\n'),
+  'src/import-meta-url.ts': [
+    "import { fileURLToPath } from 'node:url'",
+    'export const bad = fileURLToPath(import.meta.url)',
+    '',
+  ].join('\n'),
+  'src/installation-root.ts': [
+    "import { fileURLToPath } from 'node:url'",
+    'export const ok = fileURLToPath(import.meta.url)',
+    '',
+  ].join('\n'),
+  'src/acquire-interrupt.ts': [
+    'declare const Effect: Record<string, (...args: unknown[]) => unknown>',
+    'declare const wait: { pipe: (...args: unknown[]) => unknown }',
+    'export const badDirect = Effect.acquireUseRelease(Effect.onInterrupt(Effect.void, () => Effect.void), () => Effect.void, () => Effect.void)',
+    'export const badNested = Effect.acquireRelease(Effect.suspend(() => wait.pipe(Effect.onInterrupt(() => Effect.void))), () => Effect.void)',
+    'export const okInterruptible = Effect.acquireUseRelease(Effect.interruptible(Effect.onInterrupt(Effect.void, () => Effect.void)), () => Effect.void, () => Effect.void)',
+    'export const okMask = Effect.acquireUseRelease(Effect.uninterruptibleMask((restore: (x: unknown) => unknown) => restore(wait).pipe(Effect.onInterrupt(() => Effect.void))), () => Effect.void, () => Effect.void)',
+    '',
+  ].join('\n'),
 }
 
 const expected: Record<string, string[]> = {
@@ -293,6 +312,11 @@ const expected: Record<string, string[]> = {
   'scripts/argv-realpath.ts': ['no-unguarded-argv-realpath:2'],
   'src/heavy-imports.ts': ['no-eager-heavy-import:1', 'no-eager-heavy-import:3'],
   'src/void-terminate.ts': ['no-void-worker-terminate:3'],
+  'src/import-meta-url.ts': ['no-import-meta-file-url:2'],
+  'src/acquire-interrupt.ts': [
+    'no-uninterruptible-acquire-interrupt:3',
+    'no-uninterruptible-acquire-interrupt:4',
+  ],
   'tests/disabled-line.ts': ['no-source-comments:1'],
   'tests/disabled-file.ts': ['no-source-comments:1'],
   'tests/disabled-later.ts': ['no-source-comments:1'],

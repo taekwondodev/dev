@@ -1,6 +1,7 @@
-import { fileURLToPath } from 'node:url'
+import { join } from 'node:path'
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
 import type * as PiTui from '../node_modules/@earendil-works/pi-tui/dist/index.js'
+import { INSTALLATION_ROOT } from './installation-root.ts'
 
 export type TerminalModule = Pick<
   typeof PiTui,
@@ -23,9 +24,7 @@ export const makeTerminalModuleSource = (): TerminalModuleSource => {
     terminalModule = answered
   }
   return {
-    answeringExtensionPath: fileURLToPath(
-      new URL('./terminal-module-extension.ts', import.meta.url)
-    ),
+    answeringExtensionPath: join(INSTALLATION_ROOT, 'src', 'terminal-module-extension.ts'),
     askingExtension: pi => {
       pi.events.emit(TERMINAL_MODULE_REQUEST, answer)
     },

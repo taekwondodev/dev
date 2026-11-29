@@ -1,51 +1,133 @@
-import * as NodeWorker from '@effect/platform-node/NodeWorker'
 import * as ByteSize from 'effect/ByteSize'
 import * as Clock from 'effect/Clock'
 import * as Context from 'effect/Context'
-import * as Deferred from 'effect/Deferred'
 import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
-import * as Fiber from 'effect/Fiber'
 import * as FileSystem from 'effect/FileSystem'
 import * as Layer from 'effect/Layer'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
-import type * as Scope from 'effect/Scope'
-import * as EffectWorker from 'effect/workers/Worker'
-import { constants } from 'node:fs'
-import { lstat, mkdir, open as openNative, readdir, rm } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
-import { Worker } from 'node:worker_threads'
+import { randomUUID } from 'node:crypto'
 import {
+  closeSync,
+  constants,
+  fchmodSync,
+  fstatSync,
+  linkSync,
+  lstatSync,
+  openSync,
+  unlinkSync,
+} from 'node:fs'
+import { lstat, mkdir, open as openNative, readdir, rm } from 'node:fs/promises'
+import { dirname, join, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import {
+  OwnerIdentitySchema,
+  SessionId,
   WorkPersistenceError,
+  asAttemptId,
   decodeAttemptRecord,
   isAttemptId,
   type AttemptId,
   type AttemptRecord,
   type OwnerIdentity,
-  type SessionId,
 } from './work-domain.ts'
-import {
-  decodeListValue,
-  decodeWorkerMessage,
-  ProtectedConversationsSchema,
-  type RpcEnvelope,
-  type RpcInput,
-  type RpcSuccess,
-} from './work-store-protocol.ts'
 
-import { withCompileCache } from './compile-cache.ts'
-import { withNativeAddon } from './native.ts'
+export const WORK_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
+export const WORK_RETENTION_COUNT = 64
+
+export const ProtectedConversationsSchema = Schema.Struct({
+  sessionIds: Schema.Array(SessionId),
+  files: Schema.Array(Schema.String),
+})
 
 export type ProtectedReferences = typeof ProtectedConversationsSchema.Type
 
 const LOG_FILES = { stdout: 'stdout.log', stderr: 'stderr.log', result: 'result.txt' } as const
 const LOG_FILE_NAMES = new Set<string>(Object.values(LOG_FILES))
-const RPC_TIMEOUT_MS = 12000
-const STARTUP_TIMEOUT_MS = 12000
+const BUSY_TIMEOUT_MS = 5000
 const DEFAULT_LOG_READ_BYTES = 12000
 const MAX_LOG_READ_BYTES = 64000
-const EXIT_TIMEOUT_MS = 1000
+
+const CANONICAL_DDL = [
+  {
+    type: 'table',
+    name: 'attempts',
+    table: 'attempts',
+    sql: `CREATE TABLE attempts(
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    generation TEXT NOT NULL,
+    owner_attempt_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('process', 'agent')),
+    controller_pid INTEGER NOT NULL,
+    started_at REAL NOT NULL,
+    completed_at REAL,
+    revision INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    retention_blocked INTEGER NOT NULL DEFAULT 0 CHECK(retention_blocked IN (0, 1))
+  ) STRICT`,
+  },
+  {
+    type: 'index',
+    name: 'attempts_by_session',
+    table: 'attempts',
+    sql: 'CREATE INDEX attempts_by_session ON attempts(session_id, started_at DESC, id ASC)',
+  },
+  {
+    type: 'index',
+    name: 'attempts_completed',
+    table: 'attempts',
+    sql: `CREATE INDEX attempts_completed ON attempts(completed_at DESC, id ASC)
+    WHERE completed_at IS NOT NULL AND retention_blocked = 0`,
+  },
+  {
+    type: 'trigger',
+    name: 'attempts_reconsider_retention',
+    table: 'attempts',
+    sql: `CREATE TRIGGER attempts_reconsider_retention
+    AFTER UPDATE OF id, session_id, task_id, generation, owner_attempt_id, kind,
+      controller_pid, started_at, completed_at, revision, payload ON attempts
+    WHEN OLD.retention_blocked = 1
+    BEGIN
+      UPDATE attempts SET retention_blocked = 0 WHERE id = NEW.id;
+    END`,
+  },
+  {
+    type: 'table',
+    name: 'cleanup',
+    table: 'cleanup',
+    sql: 'CREATE TABLE cleanup(id TEXT PRIMARY KEY) STRICT',
+  },
+] as const
+
+const CANONICAL_SCHEMA = CANONICAL_DDL.map(entry => `${entry.sql};`).join('\n')
+
+const normalizeSql = (sql: string): string => sql.replace(/\s+/g, ' ').trim()
+
+const compareCodePoint = (left: string, right: string): number => {
+  if (left < right) return -1
+  return left > right ? 1 : 0
+}
+
+const CANONICAL_CATALOG = JSON.stringify({
+  objects: CANONICAL_DDL.map(entry => ({
+    type: entry.type,
+    name: entry.name,
+    table: entry.table,
+    sql: normalizeSql(entry.sql),
+  })).toSorted(
+    (left, right) =>
+      compareCodePoint(left.type, right.type) ||
+      compareCodePoint(left.name, right.name) ||
+      compareCodePoint(left.table, right.table)
+  ),
+  tables: [
+    { schema: 'main', name: 'attempts', type: 'table', columns: 12, withoutRowid: 0, strict: 1 },
+    { schema: 'main', name: 'cleanup', type: 'table', columns: 1, withoutRowid: 0, strict: 1 },
+  ],
+})
 
 type LogStream = keyof typeof LOG_FILES
 type AttemptRecordCreateFields = Pick<AttemptRecord, 'kind' | 'cwd' | 'controllerPid'> &
@@ -90,25 +172,24 @@ type AttemptRecordCreateFields = Pick<AttemptRecord, 'kind' | 'cwd' | 'controlle
 export const compactText = (text: string, limit = 6000): string =>
   text.length <= limit ? text : `${text.slice(0, limit)}\n[truncated; full output is retained]`
 
-class StorePreparationError extends Schema.TaggedError<
-  StorePreparationError,
-  { readonly brand: unique symbol }
->()('StorePreparationError', { code: Schema.String }) {}
+class StoreFault extends Schema.TaggedError<StoreFault, { readonly brand: unique symbol }>()(
+  'StoreFault',
+  { code: Schema.String }
+) {}
 
-class WorkerRpcError extends Schema.TaggedError<
-  WorkerRpcError,
-  { readonly brand: unique symbol }
->()('WorkerRpcError', {
-  code: Schema.String,
-}) {}
-
-const rpcError = (code: string): WorkerRpcError => new WorkerRpcError({ code })
+const fail = (code: string): never => {
+  throw new StoreFault({ code })
+}
 
 const codeOf = (cause: unknown): string | undefined => {
   if (!(cause instanceof Error) || !('code' in cause)) return undefined
   const { code } = cause
-  return typeof code === 'string' ? code : undefined
+  return typeof code === 'string' && code !== '' ? code : undefined
 }
+
+const looksCorrupt = (cause: unknown): boolean =>
+  cause instanceof Error &&
+  /not a database|malformed|file is encrypted|database disk image/i.test(cause.message)
 
 export const isRecordUnavailable = (error: WorkPersistenceError): boolean =>
   error.code === 'record-unavailable'
@@ -123,16 +204,15 @@ const persistenceMessage = (code: string): string => {
   if (code === 'record-unavailable') return 'Saved run unavailable'
   if (code === 'invalid-record') return 'Invalid saved run'
   if (code === 'session-mismatch') return 'Saved run belongs to another conversation'
-  if (code === 'worker-closed') return 'Storage for saved runs is closed'
-  if (code === 'worker-protocol') return 'Invalid reply from storage for saved runs'
+  if (code === 'store-closed') return 'Storage for saved runs is closed'
   return 'Could not access saved runs'
 }
 
 const persistenceError = (cause: unknown): WorkPersistenceError => {
-  const code =
-    cause instanceof StorePreparationError || cause instanceof WorkerRpcError
-      ? cause.code
-      : (codeOf(cause) ?? 'persistence-failed')
+  let code: string
+  if (cause instanceof StoreFault) ({ code } = cause)
+  else if (looksCorrupt(cause)) code = 'corrupt-database'
+  else code = codeOf(cause) ?? 'persistence-failed'
   return new WorkPersistenceError({ code, message: persistenceMessage(code) })
 }
 
@@ -140,18 +220,18 @@ const safeRecord = (value: unknown): AttemptRecord => {
   try {
     return decodeAttemptRecord(value)
   } catch {
-    throw new StorePreparationError({ code: 'invalid-record' })
+    return fail('invalid-record')
   }
 }
 
 const UNSAFE_PATH_CODES = new Set(['ELOOP', 'ENOTDIR', 'EISDIR'])
 
-const pathFailure = (cause: unknown): StorePreparationError => {
-  if (cause instanceof StorePreparationError) return cause
+const pathFailure = (cause: unknown): StoreFault => {
+  if (cause instanceof StoreFault) return cause
   const code = codeOf(cause)
   if (code !== undefined && UNSAFE_PATH_CODES.has(code))
-    return new StorePreparationError({ code: 'unsafe-path' })
-  return new StorePreparationError({ code: code ?? 'persistence-failed' })
+    return new StoreFault({ code: 'unsafe-path' })
+  return new StoreFault({ code: code ?? 'persistence-failed' })
 }
 
 const optionalLstat = async (
@@ -175,8 +255,7 @@ const ensureDirectory = async (path: string): Promise<void> => {
     }
     info = await optionalLstat(path)
   }
-  if (info === undefined || info.isSymbolicLink() || !info.isDirectory())
-    throw new StorePreparationError({ code: 'unsafe-path' })
+  if (info === undefined || info.isSymbolicLink() || !info.isDirectory()) fail('unsafe-path')
 }
 
 const openManagedPath = async (
@@ -197,14 +276,13 @@ const openManagedPath = async (
       constants.O_RDONLY | constants.O_NOFOLLOW | (directory ? constants.O_DIRECTORY : 0)
     handle = await openNative(path, flags)
     const info = await handle.stat()
-    if ((directory && !info.isDirectory()) || (!directory && !info.isFile()))
-      throw new StorePreparationError({ code: 'unsafe-path' })
+    if ((directory && !info.isDirectory()) || (!directory && !info.isFile())) fail('unsafe-path')
     return { handle, mode: directory ? 0o700 : 0o600, currentMode: info.mode & 0o7777 }
   } catch (cause) {
     try {
       await handle?.close()
     } catch {}
-    if (cause instanceof StorePreparationError) throw cause
+    if (cause instanceof StoreFault) throw cause
     if (optional && codeOf(cause) === 'ENOENT') return undefined
     throw pathFailure(cause)
   }
@@ -230,12 +308,12 @@ const inspectAndRepairLayout = async (
   work: string,
   root: string,
   databasePath: string
-): Promise<void> => {
+): Promise<boolean> => {
   await repairManagedPath(home, true)
   await repairManagedPath(work, true)
   const rootInfo = await optionalLstat(root)
   if (rootInfo === undefined || rootInfo.isSymbolicLink() || !rootInfo.isDirectory())
-    throw new StorePreparationError({ code: 'unsafe-path' })
+    fail('unsafe-path')
   await repairManagedPath(root, true)
   let entries
   try {
@@ -244,9 +322,8 @@ const inspectAndRepairLayout = async (
     throw pathFailure(cause)
   }
   for (const entry of entries) {
-    if (entry.isSymbolicLink()) throw new StorePreparationError({ code: 'unsafe-path' })
-    if (!entry.isDirectory() || !isAttemptId(entry.name))
-      throw new StorePreparationError({ code: 'unsupported-format' })
+    if (entry.isSymbolicLink()) fail('unsafe-path')
+    if (!entry.isDirectory() || !isAttemptId(entry.name)) fail('unsupported-format')
     const directory = join(root, entry.name)
     await repairManagedPath(directory, true)
     let children
@@ -256,22 +333,24 @@ const inspectAndRepairLayout = async (
       throw pathFailure(cause)
     }
     for (const child of children) {
-      if (child.isSymbolicLink()) throw new StorePreparationError({ code: 'unsafe-path' })
-      if (!child.isFile() || !LOG_FILE_NAMES.has(child.name))
-        throw new StorePreparationError({ code: 'unsupported-format' })
+      if (child.isSymbolicLink()) fail('unsafe-path')
+      if (!child.isFile() || !LOG_FILE_NAMES.has(child.name)) fail('unsupported-format')
       await repairManagedPath(join(directory, child.name), false)
     }
   }
-  for (const path of [
-    databasePath,
-    `${databasePath}-wal`,
-    `${databasePath}-shm`,
-    `${databasePath}-journal`,
-  ]) {
-    const info = await optionalLstat(path)
-    if (info !== undefined && (info.isSymbolicLink() || !info.isFile()))
-      throw new StorePreparationError({ code: 'unsafe-path' })
+  const dbInfo = await optionalLstat(databasePath)
+  if (dbInfo !== undefined && (dbInfo.isSymbolicLink() || !dbInfo.isFile())) fail('unsafe-path')
+  const databaseExists = dbInfo !== undefined
+  let hasSidecars = false
+  for (const sidecar of [`${databasePath}-wal`, `${databasePath}-shm`, `${databasePath}-journal`]) {
+    const info = await optionalLstat(sidecar)
+    if (info !== undefined) {
+      if (info.isSymbolicLink() || !info.isFile()) fail('unsafe-path')
+      hasSidecars = true
+    }
   }
+  if (!databaseExists && hasSidecars) fail('unsafe-path')
+  return databaseExists
 }
 
 const preparePersistence = async (
@@ -281,6 +360,7 @@ const preparePersistence = async (
   readonly root: string
   readonly databasePath: string
   readonly work: string
+  readonly databaseExists: boolean
 }> => {
   const home = resolve(dataHome)
   const work = join(home, 'work')
@@ -289,8 +369,8 @@ const preparePersistence = async (
   await ensureDirectory(home)
   await ensureDirectory(work)
   await ensureDirectory(root)
-  await inspectAndRepairLayout(home, work, root, databasePath)
-  return { home, root, databasePath, work }
+  const databaseExists = await inspectAndRepairLayout(home, work, root, databasePath)
+  return { home, root, databasePath, work, databaseExists }
 }
 
 const utf8SequenceLength = (first: number): number => {
@@ -304,11 +384,11 @@ const utf8SequenceLength = (first: number): number => {
 const makeRecordDirectory = async (root: string, id: AttemptId): Promise<void> => {
   const path = join(root, id)
   const existing = await optionalLstat(path)
-  if (existing !== undefined) throw new StorePreparationError({ code: 'owner-conflict' })
+  if (existing !== undefined) fail('owner-conflict')
   try {
     await mkdir(path, { mode: 0o700 })
     const managed = await openManagedPath(path, true)
-    if (managed === undefined) throw new StorePreparationError({ code: 'unsafe-path' })
+    if (managed === undefined) return fail('unsafe-path')
     try {
       if (managed.currentMode !== managed.mode) await managed.handle.chmod(managed.mode)
     } finally {
@@ -323,140 +403,409 @@ const removeDirectory = async (root: string, id: AttemptId): Promise<void> => {
   const path = join(root, id)
   const info = await optionalLstat(path)
   if (info === undefined) return
-  if (info.isSymbolicLink() || !info.isDirectory())
-    throw new StorePreparationError({ code: 'unsafe-path' })
+  if (info.isSymbolicLink() || !info.isDirectory()) fail('unsafe-path')
   try {
     await rm(path, { recursive: true, force: true })
   } catch (cause) {
     throw pathFailure(cause)
   }
-  if ((await optionalLstat(path)) !== undefined)
-    throw new StorePreparationError({ code: 'persistence-failed' })
+  if ((await optionalLstat(path)) !== undefined) fail('persistence-failed')
 }
 
-type WorkerPhase = 'starting' | 'ready' | 'closing' | 'closed' | 'failed'
+type SqlRow = Record<string, unknown>
 
-interface StoreWorker {
-  readonly request: (input: RpcInput) => Effect.Effect<RpcSuccess, WorkerRpcError>
+interface AttemptRow {
+  readonly id: string
+  readonly sessionId: string
+  readonly taskId: string
+  readonly generation: string
+  readonly ownerAttemptId: string
+  readonly kind: string
+  readonly controllerPid: number
+  readonly startedAt: number
+  readonly completedAt: number | null
+  readonly revision: number
+  readonly payload: string
 }
 
-const openStoreWorker = Effect.fnUntraced(function* (
-  root: string,
-  databasePath: string,
-  sessionId: SessionId
-): Effect.fn.Return<StoreWorker, WorkerRpcError, Scope.Scope> {
-  const pending = new Map<number, Deferred.Deferred<RpcSuccess, WorkerRpcError>>()
-  const ready = yield* Deferred.make<void, WorkerRpcError>()
-  let phase: WorkerPhase = 'starting'
-  let nextId = 0
-  let thread: Worker | undefined
+const parseVersion = (value: string): readonly [number, number, number] | undefined => {
+  const match = /^([0-9]+)\.([0-9]+)\.([0-9]+)$/.exec(value)
+  if (match === null) return undefined
+  const major = Number(match[1])
+  const minor = Number(match[2])
+  const patch = Number(match[3])
+  return Number.isSafeInteger(major) && Number.isSafeInteger(minor) && Number.isSafeInteger(patch)
+    ? [major, minor, patch]
+    : undefined
+}
 
-  const currentPhase = (): WorkerPhase => phase
+const compareVersion = (
+  left: readonly [number, number, number],
+  right: readonly [number, number, number]
+): number => left[0] - right[0] || left[1] - right[1] || left[2] - right[2]
 
-  const fail = (cause: WorkerRpcError): void => {
-    if (phase === 'closed' || phase === 'failed') return
-    const wasStarting = phase === 'starting'
-    phase = 'failed'
-    if (wasStarting) Deferred.doneUnsafe(ready, Exit.fail(cause))
-    for (const result of pending.values()) Deferred.doneUnsafe(result, Exit.fail(cause))
-    pending.clear()
-    void thread?.terminate()
+const walResetSafe = (value: string): boolean => {
+  const version = parseVersion(value)
+  if (version === undefined) return false
+  if (version[0] > 3) return true
+  if (version[0] < 3) return false
+  return (
+    version[1] > 51 ||
+    (version[1] === 51 && version[2] >= 3) ||
+    (version[1] === 50 && version[2] >= 7) ||
+    (version[1] === 44 && version[2] >= 6)
+  )
+}
+
+const nodeVersionIsSupported = (): boolean => {
+  const version = parseVersion(process.versions.node)
+  return version !== undefined && compareVersion(version, [26, 0, 0]) >= 0
+}
+
+const stringField = (row: SqlRow, key: string): string => {
+  const value = row[key]
+  return typeof value === 'string' ? value : fail('corrupt-database')
+}
+
+const numberField = (row: SqlRow, key: string): number => {
+  const value = row[key]
+  return typeof value === 'number' && Number.isFinite(value) ? value : fail('corrupt-database')
+}
+
+const fieldText = (row: SqlRow | undefined, key: string): string =>
+  row === undefined ? fail('corrupt-database') : stringField(row, key)
+
+const isOwnerIdentity = Schema.is(OwnerIdentitySchema)
+
+const AttemptRowSchema = Schema.Struct({
+  id: Schema.String,
+  session_id: Schema.String,
+  task_id: Schema.String,
+  generation: Schema.String,
+  owner_attempt_id: Schema.String,
+  kind: Schema.String,
+  controller_pid: Schema.Int,
+  started_at: Schema.Finite,
+  completed_at: Schema.NullOr(Schema.Finite),
+  revision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  payload: Schema.String,
+}).check(
+  Schema.makeFilter(row =>
+    isOwnerIdentity({
+      sessionId: row.session_id,
+      taskId: row.task_id,
+      attemptId: row.owner_attempt_id,
+      generation: row.generation,
+    })
+  )
+)
+const decodeAttemptRow = Schema.decodeUnknownOption(AttemptRowSchema)
+
+const attemptRow = (value: SqlRow): AttemptRow => {
+  const decoded = decodeAttemptRow(value)
+  if (Option.isNone(decoded)) return fail('corrupt-database')
+  const row = decoded.value
+  return {
+    id: row.id,
+    sessionId: row.session_id,
+    taskId: row.task_id,
+    generation: row.generation,
+    ownerAttemptId: row.owner_attempt_id,
+    kind: row.kind,
+    controllerPid: row.controller_pid,
+    startedAt: row.started_at,
+    completedAt: row.completed_at,
+    revision: row.revision,
+    payload: row.payload,
   }
+}
 
-  const receive = (raw: unknown): Effect.Effect<void> =>
-    Effect.sync(() => {
-      const decoded = decodeWorkerMessage(raw)
-      if (Option.isNone(decoded)) return fail(rpcError('worker-protocol'))
-      const message = decoded.value
-      if ('type' in message) {
-        if (message.type === 'startup-error') return fail(rpcError(message.code))
-        if (phase !== 'starting') return
-        phase = 'ready'
-        Deferred.doneUnsafe(ready, Exit.void)
-        return
-      }
-      const result = pending.get(message.id)
-      if (result === undefined) return
-      pending.delete(message.id)
-      Deferred.doneUnsafe(
-        result,
-        message.ok ? Exit.succeed(message) : Exit.fail(rpcError(message.code))
-      )
+const attemptRows = (rows: readonly SqlRow[]): AttemptRow[] => rows.map(attemptRow)
+
+const payloadOf = (record: AttemptRecord): string => {
+  try {
+    const payload = JSON.stringify(record)
+    return typeof payload === 'string' ? payload : fail('invalid-record')
+  } catch {
+    return fail('invalid-record')
+  }
+}
+
+const safelyAttributable = (row: AttemptRow, sessionId: SessionId): boolean =>
+  row.sessionId === sessionId && isAttemptId(row.id) && row.ownerAttemptId === row.id
+
+const sameNullable = (left: number | undefined, right: number | null): boolean =>
+  (left ?? null) === right
+
+const agreement = (record: AttemptRecord, row: AttemptRow): boolean =>
+  record.id === row.id &&
+  record.owner.sessionId === row.sessionId &&
+  record.owner.taskId === row.taskId &&
+  record.owner.generation === row.generation &&
+  record.owner.attemptId === row.ownerAttemptId &&
+  record.kind === row.kind &&
+  record.controllerPid === row.controllerPid &&
+  record.startedAt === row.startedAt &&
+  sameNullable(record.completedAt, row.completedAt) &&
+  record.revision === row.revision
+
+const decodePayload = (row: AttemptRow): AttemptRecord => {
+  let value: unknown
+  try {
+    value = JSON.parse(row.payload)
+  } catch {
+    fail('corrupt-record')
+  }
+  let record: AttemptRecord
+  try {
+    record = decodeAttemptRecord(value)
+  } catch {
+    return fail('corrupt-record')
+  }
+  if (!agreement(record, row)) fail('owner-conflict')
+  return record
+}
+
+const metadataOf = (record: AttemptRecord, payload: string) => ({
+  id: record.id,
+  sessionId: record.owner.sessionId,
+  taskId: record.owner.taskId,
+  generation: record.owner.generation,
+  ownerAttemptId: record.owner.attemptId,
+  kind: record.kind,
+  controllerPid: record.controllerPid,
+  startedAt: record.startedAt,
+  completedAt: record.completedAt ?? null,
+  revision: record.revision,
+  payload,
+})
+
+const changed = (value: number | bigint): boolean => Number(value) === 1
+
+const schemaCatalog = (db: DatabaseSync): string => {
+  const objects = db
+    .prepare(
+      "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
+    )
+    .all()
+    .map(row => ({
+      type: stringField(row, 'type'),
+      name: stringField(row, 'name'),
+      table: stringField(row, 'tbl_name'),
+      sql: normalizeSql(stringField(row, 'sql')),
+    }))
+  const tables = db
+    .prepare('PRAGMA table_list')
+    .all()
+    .filter(row => {
+      const name = stringField(row, 'name')
+      return name !== 'sqlite_schema' && name !== 'sqlite_temp_schema'
     })
+    .map(row => ({
+      schema: stringField(row, 'schema'),
+      name: stringField(row, 'name'),
+      type: stringField(row, 'type'),
+      columns: numberField(row, 'ncol'),
+      withoutRowid: numberField(row, 'wr'),
+      strict: numberField(row, 'strict'),
+    }))
+    .toSorted((left, right) => left.name.localeCompare(right.name))
+  return JSON.stringify({ objects, tables })
+}
 
-  const worker = yield* Effect.gen(function* () {
-    const platform = yield* EffectWorker.WorkerPlatform
-    return yield* platform.spawn<unknown, RpcEnvelope>(0)
-  }).pipe(
-    Effect.provide(
-      NodeWorker.layer(() => {
-        thread = new Worker(new URL('./work-store-worker.ts', import.meta.url), {
-          workerData: { root, databasePath, sessionId },
-          env: withNativeAddon(withCompileCache(process.env)),
-        })
-        return thread
-      })
-    ),
-    Effect.mapError(() => rpcError('worker-unavailable'))
-  )
+const integrityIsGood = (db: DatabaseSync): boolean => {
+  const row = db.prepare('PRAGMA quick_check(1)').get()
+  return row !== undefined && row.quick_check === 'ok'
+}
 
-  const running = yield* worker.run(receive).pipe(
-    Effect.onExit(() =>
-      Effect.sync(() => {
-        if (phase !== 'closing' && phase !== 'closed') fail(rpcError('worker-unavailable'))
-        phase = 'closed'
-      })
-    ),
-    Effect.forkScoped
-  )
+const chmodRegularFile = (path: string): void => {
+  let descriptor: number | undefined
+  try {
+    descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW)
+    const info = fstatSync(descriptor)
+    if (!info.isFile()) fail('unsafe-path')
+    if ((info.mode & 0o7777) !== 0o600) fchmodSync(descriptor, 0o600)
+  } catch (cause) {
+    if (cause instanceof StoreFault) throw cause
+    if (codeOf(cause) !== 'ENOENT') throw pathFailure(cause)
+  } finally {
+    if (descriptor !== undefined) {
+      try {
+        closeSync(descriptor)
+      } catch {}
+    }
+  }
+}
 
-  yield* Deferred.await(ready).pipe(
-    Effect.timeoutOrElse({
-      duration: STARTUP_TIMEOUT_MS,
-      orElse: () => {
-        const cause = rpcError('worker-unavailable')
-        fail(cause)
-        return Effect.fail(cause)
+const removeCandidate = (path: string): void => {
+  try {
+    const info = lstatSync(path)
+    if (info.isSymbolicLink() || !info.isFile()) fail('unsafe-path')
+    unlinkSync(path)
+  } catch (cause) {
+    if (codeOf(cause) !== 'ENOENT') {
+      if (cause instanceof StoreFault) throw cause
+      fail('database-unavailable')
+    }
+  }
+}
+
+const publishCandidate = (databasePath: string): void => {
+  const candidate = join(dirname(databasePath), `.attempts.sqlite.candidate.${randomUUID()}`)
+  let database: DatabaseSync | undefined
+  try {
+    database = new DatabaseSync(candidate, { enableForeignKeyConstraints: true })
+    database.exec(CANONICAL_SCHEMA)
+    if (!integrityIsGood(database)) fail('corrupt-database')
+    database.close()
+    database = undefined
+    chmodRegularFile(candidate)
+    try {
+      linkSync(candidate, databasePath)
+    } catch (cause) {
+      if (codeOf(cause) !== 'EEXIST') throw cause
+    }
+  } catch (cause) {
+    if (cause instanceof StoreFault) throw cause
+    if (looksCorrupt(cause)) fail('corrupt-database')
+    fail('database-unavailable')
+  } finally {
+    try {
+      database?.close()
+    } finally {
+      removeCandidate(candidate)
+    }
+  }
+}
+
+const toStoreFault = (cause: unknown): StoreFault => {
+  if (cause instanceof StoreFault) return cause
+  if (looksCorrupt(cause)) return new StoreFault({ code: 'corrupt-database' })
+  return new StoreFault({ code: 'database-unavailable' })
+}
+
+const enableWal = Effect.fnUntraced(function* (db: DatabaseSync) {
+  const deadline = performance.now() + BUSY_TIMEOUT_MS
+  for (;;) {
+    const attempt = yield* Effect.try({
+      try: () => {
+        const mode = fieldText(db.prepare('PRAGMA journal_mode = WAL').get(), 'journal_mode')
+        if (mode !== 'wal') fail('unsafe-sqlite')
+        return true
       },
-    }),
-    Effect.tapError(() => Fiber.await(running))
-  )
-
-  const request = (input: RpcInput): Effect.Effect<RpcSuccess, WorkerRpcError> =>
-    Effect.suspend(() => {
-      if (phase !== 'ready') return Effect.fail(rpcError('worker-closed'))
-      nextId += 1
-      const id = nextId
-      const result = Deferred.makeUnsafe<RpcSuccess, WorkerRpcError>()
-      pending.set(id, result)
-      return worker.send({ id, request: { ...input, id } }).pipe(
-        Effect.mapError(() => rpcError('worker-unavailable')),
-        Effect.andThen(Deferred.await(result)),
-        Effect.timeoutOrElse({
-          duration: RPC_TIMEOUT_MS,
-          orElse: () => Effect.fail(rpcError('worker-unavailable')),
-        }),
-        Effect.ensuring(Effect.sync(() => pending.delete(id)))
+      catch: (cause): 'retry' | StoreFault => {
+        if (
+          cause instanceof Error &&
+          'errcode' in cause &&
+          cause.errcode === 5 &&
+          performance.now() < deadline
+        )
+          return 'retry'
+        return toStoreFault(cause)
+      },
+    }).pipe(
+      Effect.catchIf(
+        err => err === 'retry',
+        () => Effect.succeed(false)
       )
-    })
+    )
+    if (attempt) return
+    yield* Effect.sleep('10 millis')
+  }
+})
 
-  yield* Effect.addFinalizer(() =>
-    Effect.gen(function* () {
-      if (phase === 'closed') return
-      if (phase === 'failed') {
-        yield* Fiber.await(running)
-        return
+const prepareStatements = (db: DatabaseSync) => ({
+  selectById: db.prepare('SELECT * FROM attempts WHERE id = ?'),
+  activeReferences: db.prepare('SELECT * FROM attempts WHERE completed_at IS NULL'),
+  retentionStats: db.prepare(
+    'SELECT COUNT(*) AS count, MIN(completed_at) AS oldest FROM attempts WHERE completed_at IS NOT NULL AND retention_blocked = 0'
+  ),
+  retentionExpiredByAge: db.prepare(
+    'SELECT * FROM attempts WHERE completed_at IS NOT NULL AND retention_blocked = 0 AND completed_at < ? ORDER BY completed_at DESC, id ASC'
+  ),
+  retentionCandidates: db.prepare(
+    'SELECT * FROM attempts WHERE completed_at IS NOT NULL AND retention_blocked = 0 ORDER BY completed_at DESC, id ASC'
+  ),
+  blockRetention: db.prepare('UPDATE attempts SET retention_blocked = 1 WHERE id = ?'),
+  deleteCompleted: db.prepare('DELETE FROM attempts WHERE id = ? AND completed_at = ?'),
+  queueCleanup: db.prepare('INSERT OR IGNORE INTO cleanup(id) VALUES (?)'),
+  cleanupIds: db.prepare('SELECT id FROM cleanup ORDER BY id ASC'),
+  listBySession: db.prepare(
+    'SELECT * FROM attempts WHERE session_id = ? ORDER BY started_at DESC, id ASC'
+  ),
+  insert: db.prepare(
+    `INSERT INTO attempts(
+      id, session_id, task_id, generation, owner_attempt_id, kind,
+      controller_pid, started_at, completed_at, revision, payload
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ),
+  update: db.prepare(
+    `UPDATE attempts SET
+      session_id = ?, task_id = ?, generation = ?, owner_attempt_id = ?, kind = ?,
+      controller_pid = ?, started_at = ?, completed_at = ?, revision = ?, payload = ?
+    WHERE id = ? AND session_id = ? AND revision = ?`
+  ),
+  acknowledge: db.prepare(
+    'DELETE FROM cleanup WHERE id = ? AND NOT EXISTS (SELECT 1 FROM attempts WHERE id = ?)'
+  ),
+})
+
+const openLocalDatabase = Effect.fnUntraced(function* (
+  databasePath: string,
+  databaseExists: boolean
+): Effect.fn.Return<DatabaseSync, WorkPersistenceError> {
+  const db = yield* Effect.try({
+    try: () => {
+      if (!nodeVersionIsSupported()) fail('unsafe-sqlite')
+      const sqliteVersion = process.versions.sqlite
+      if (sqliteVersion === undefined || !walResetSafe(sqliteVersion)) fail('unsafe-sqlite')
+      if (!databaseExists) publishCandidate(databasePath)
+      const opened = new DatabaseSync(databasePath, { enableForeignKeyConstraints: true })
+      try {
+        opened.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS};`)
+        if (!integrityIsGood(opened)) fail('corrupt-database')
+        if (schemaCatalog(opened) !== CANONICAL_CATALOG) fail('unsupported-format')
+        return opened
+      } catch (cause) {
+        try {
+          opened.close()
+        } catch {}
+        throw cause
       }
-      yield* Effect.ignore(request({ op: 'close', sessionId }))
-      phase = 'closing'
-      yield* Fiber.await(running).pipe(Effect.timeoutOption(EXIT_TIMEOUT_MS))
-      if (currentPhase() !== 'closing') return
-      yield* Effect.promise(async () => thread?.terminate())
-      phase = 'closed'
+    },
+    catch: cause => persistenceError(toStoreFault(cause)),
+  })
+  return yield* Effect.gen(function* () {
+    yield* enableWal(db).pipe(Effect.mapError(persistenceError))
+    yield* Effect.try({
+      try: () => {
+        db.exec(
+          'PRAGMA synchronous = NORMAL; PRAGMA fullfsync = OFF; PRAGMA wal_autocheckpoint = 1000; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -8000;'
+        )
+        const journalMode = fieldText(db.prepare('PRAGMA journal_mode').get(), 'journal_mode')
+        if (journalMode !== 'wal') fail('unsafe-sqlite')
+        const synchronous = numberField(db.prepare('PRAGMA synchronous').get() ?? {}, 'synchronous')
+        if (synchronous !== 1) fail('unsafe-sqlite')
+        chmodRegularFile(databasePath)
+        for (const sidecar of [
+          `${databasePath}-wal`,
+          `${databasePath}-shm`,
+          `${databasePath}-journal`,
+        ])
+          chmodRegularFile(sidecar)
+      },
+      catch: cause => persistenceError(toStoreFault(cause)),
     })
+    return db
+  }).pipe(
+    Effect.onError(() =>
+      Effect.sync(() => {
+        try {
+          if (db.isOpen) db.close()
+        } catch {}
+      })
+    )
   )
-
-  return { request }
 })
 
 type AttemptRecordCreate = AttemptRecordCreateFields & {
@@ -522,39 +871,175 @@ export class WorkStore extends Context.Service<
         const fs = yield* FileSystem.FileSystem
         const paths = yield* Effect.tryPromise({
           try: () => preparePersistence(dataHome),
-          catch: cause => persistenceError(cause),
+          catch: persistenceError,
         })
-        const worker = yield* openStoreWorker(paths.root, paths.databasePath, sessionId).pipe(
-          Effect.mapError(persistenceError)
+        let closed = false
+        const db = yield* Effect.acquireRelease(
+          openLocalDatabase(paths.databasePath, paths.databaseExists),
+          connection =>
+            Effect.sync(() => {
+              if (closed) return
+              closed = true
+              try {
+                if (connection.isOpen) connection.close()
+              } catch {}
+            })
         )
-        const { root } = paths
+        const prepared = yield* Effect.try({
+          try: () => prepareStatements(db),
+          catch: persistenceError,
+        })
+        let cleanupMayRemain = true
+        const validatedPayloads = new Map<string, string>()
         const authorized = new Set<AttemptId>()
+        const { root } = paths
+
+        const ensureOpen = (): void => {
+          if (closed || !db.isOpen) fail('store-closed')
+        }
+
+        const isRowPayloadValid = (row: AttemptRow): boolean => {
+          const key = `${row.revision}\0${row.payload}`
+          if (validatedPayloads.get(row.id) === key) return true
+          try {
+            decodePayload(row)
+            validatedPayloads.set(row.id, key)
+            return true
+          } catch {
+            validatedPayloads.delete(row.id)
+            return false
+          }
+        }
+
+        const selectById = (id: AttemptId): AttemptRow | undefined => {
+          const row = prepared.selectById.get(id)
+          return row === undefined ? undefined : attemptRow(row)
+        }
+
+        const transaction = <A>(body: () => A): A => {
+          db.exec('BEGIN IMMEDIATE')
+          try {
+            const value = body()
+            db.exec('COMMIT')
+            return value
+          } catch (cause) {
+            try {
+              db.exec('ROLLBACK')
+            } catch {
+              throw new StoreFault({ code: 'database-unavailable' })
+            }
+            throw cause
+          }
+        }
+
+        const needsPrune = (now: number): boolean => {
+          const stats = prepared.retentionStats.get()
+          const count = numberField(stats ?? {}, 'count')
+          const oldestValue = stats?.oldest
+          const oldest = oldestValue === null ? null : numberField(stats ?? {}, 'oldest')
+          return (
+            count > WORK_RETENTION_COUNT || (oldest !== null && oldest < now - WORK_RETENTION_MS)
+          )
+        }
+
+        const prune = (now: number): void => {
+          const stats = prepared.retentionStats.get()
+          const count = numberField(stats ?? {}, 'count')
+          const oldestValue = stats?.oldest
+          const oldest = oldestValue === null ? null : numberField(stats ?? {}, 'oldest')
+          const cutoff = now - WORK_RETENTION_MS
+          if (count <= WORK_RETENTION_COUNT && (oldest === null || oldest >= cutoff)) return
+          if (count <= WORK_RETENTION_COUNT) {
+            for (const row of attemptRows(prepared.retentionExpiredByAge.all(cutoff))) {
+              if (!isRowPayloadValid(row)) {
+                prepared.blockRetention.run(row.id)
+                continue
+              }
+              const { completedAt, id } = row
+              if (completedAt === null) continue
+              const deleted = prepared.deleteCompleted.run(id, completedAt)
+              if (changed(deleted.changes)) {
+                validatedPayloads.delete(id)
+                prepared.queueCleanup.run(id)
+                cleanupMayRemain = true
+              }
+            }
+            return
+          }
+          const candidates = attemptRows(prepared.retentionCandidates.all())
+          let validKept = 0
+          for (const row of candidates) {
+            if (!isRowPayloadValid(row)) {
+              prepared.blockRetention.run(row.id)
+              continue
+            }
+            const { completedAt, id } = row
+            if (completedAt === null) continue
+            if (validKept < WORK_RETENTION_COUNT && completedAt >= cutoff) {
+              validKept += 1
+              continue
+            }
+            const deleted = prepared.deleteCompleted.run(id, completedAt)
+            if (changed(deleted.changes)) {
+              validatedPayloads.delete(id)
+              prepared.queueCleanup.run(id)
+              cleanupMayRemain = true
+            }
+          }
+        }
+
+        const readCleanupIds = (): AttemptId[] => {
+          if (!cleanupMayRemain) return []
+          const ids = prepared.cleanupIds.all().flatMap(row => {
+            const { id } = row
+            return typeof id === 'string' && isAttemptId(id)
+              ? [asAttemptId(id)]
+              : fail('corrupt-database')
+          })
+          cleanupMayRemain = ids.length > 0
+          return ids
+        }
 
         const removeRecordDirectory = (id: AttemptId): Effect.Effect<void, WorkPersistenceError> =>
           Effect.tryPromise({
             try: () => removeDirectory(root, id),
-            catch: cause => persistenceError(cause),
+            catch: persistenceError,
           })
 
         const postCommitCleanup = Effect.fnUntraced(function* (
-          response: RpcSuccess
+          ids: readonly AttemptId[]
         ): Effect.fn.Return<void, WorkPersistenceError> {
-          if (response.cleanup.length === 0) return
+          if (ids.length === 0) return
           const acknowledged: AttemptId[] = []
-          for (const id of response.cleanup) {
+          for (const id of ids) {
             yield* removeRecordDirectory(id)
             authorized.delete(id)
             acknowledged.push(id)
           }
-          yield* worker
-            .request({ op: 'ack', sessionId, attemptIds: acknowledged })
-            .pipe(Effect.mapError(persistenceError))
+          yield* Effect.try({
+            try: () => {
+              ensureOpen()
+              transaction(() => {
+                for (const id of acknowledged) prepared.acknowledge.run(id, id)
+              })
+            },
+            catch: persistenceError,
+          })
         })
 
-        const call = (input: RpcInput): Effect.Effect<unknown, WorkPersistenceError> =>
-          worker.request(input).pipe(
-            Effect.mapError(persistenceError),
-            Effect.flatMap(response => postCommitCleanup(response).pipe(Effect.as(response.value)))
+        const runDb = <A>(operation: () => A): Effect.Effect<A, WorkPersistenceError> =>
+          Effect.try({
+            try: () => {
+              ensureOpen()
+              const value = operation()
+              const cleanup = readCleanupIds()
+              return { value, cleanup }
+            },
+            catch: persistenceError,
+          }).pipe(
+            Effect.flatMap(({ value, cleanup }) =>
+              postCommitCleanup(cleanup).pipe(Effect.as(value))
+            )
           )
 
         const lstatPath = (
@@ -562,33 +1047,31 @@ export class WorkStore extends Context.Service<
         ): Effect.Effect<Awaited<ReturnType<typeof lstat>> | undefined, WorkPersistenceError> =>
           Effect.tryPromise({
             try: () => optionalLstat(path),
-            catch: cause => persistenceError(cause),
+            catch: persistenceError,
           })
 
         const writeLog = Effect.fnUntraced(
           function* (id: AttemptId, path: string, text: string) {
             const directory = yield* lstatPath(join(root, id))
             if (directory === undefined || directory.isSymbolicLink() || !directory.isDirectory())
-              return yield* persistenceError(new WorkerRpcError({ code: 'unsafe-path' }))
+              return yield* persistenceError(new StoreFault({ code: 'unsafe-path' }))
             const existing = yield* lstatPath(path)
             if (existing !== undefined && (existing.isSymbolicLink() || !existing.isFile()))
-              return yield* persistenceError(new WorkerRpcError({ code: 'unsafe-path' }))
+              return yield* persistenceError(new StoreFault({ code: 'unsafe-path' }))
             yield* fs.writeFileString(path, text, { flag: 'w', mode: 0o600 })
             yield* fs.chmod(path, 0o600)
           },
           Effect.mapError(cause =>
             cause instanceof WorkPersistenceError
               ? cause
-              : persistenceError(new WorkerRpcError({ code: 'persistence-failed' }))
+              : persistenceError(new StoreFault({ code: 'persistence-failed' }))
           )
         )
 
         const removeLog = (path: string): Effect.Effect<void, WorkPersistenceError> =>
           fs.remove(path, { force: true }).pipe(
             Effect.asVoid,
-            Effect.mapError(() =>
-              persistenceError(new WorkerRpcError({ code: 'persistence-failed' }))
-            )
+            Effect.mapError(() => persistenceError(new StoreFault({ code: 'persistence-failed' })))
           )
 
         const create = (
@@ -599,13 +1082,11 @@ export class WorkStore extends Context.Service<
           try {
             snapshot = structuredClone(fields)
           } catch {
-            return Effect.fail(
-              persistenceError(new StorePreparationError({ code: 'invalid-record' }))
-            )
+            return Effect.fail(persistenceError(new StoreFault({ code: 'invalid-record' })))
           }
           return Effect.gen(function* () {
             if (snapshot.owner.sessionId !== sessionId)
-              return yield* persistenceError(new WorkerRpcError({ code: 'session-mismatch' }))
+              return yield* persistenceError(new StoreFault({ code: 'session-mismatch' }))
             const startedAt = yield* Clock.currentTimeMillis
             const record = yield* Effect.try({
               try: () =>
@@ -617,13 +1098,34 @@ export class WorkStore extends Context.Service<
                   startedAt,
                   status: 'waiting',
                 }),
-              catch: cause => persistenceError(cause),
+              catch: persistenceError,
             })
             yield* Effect.tryPromise({
               try: () => makeRecordDirectory(root, id),
-              catch: cause => persistenceError(cause),
+              catch: persistenceError,
             })
-            yield* call({ op: 'create', sessionId, now: startedAt, record })
+            yield* runDb(() =>
+              transaction(() => {
+                if (record.owner.sessionId !== sessionId) fail('record-unavailable')
+                if (record.revision !== 0) fail('revision-conflict')
+                const metadata = metadataOf(record, payloadOf(record))
+                const inserted = prepared.insert.run(
+                  metadata.id,
+                  metadata.sessionId,
+                  metadata.taskId,
+                  metadata.generation,
+                  metadata.ownerAttemptId,
+                  metadata.kind,
+                  metadata.controllerPid,
+                  metadata.startedAt,
+                  metadata.completedAt,
+                  metadata.revision,
+                  metadata.payload
+                )
+                if (!changed(inserted.changes)) fail('owner-conflict')
+                if (metadata.completedAt !== null) prune(startedAt)
+              })
+            )
             authorized.add(id)
             return record
           })
@@ -638,45 +1140,120 @@ export class WorkStore extends Context.Service<
           }
           return Clock.currentTimeMillis.pipe(
             Effect.flatMap(now =>
-              call({ op: 'save', sessionId, now, record: snapshot }).pipe(Effect.asVoid)
+              runDb(() =>
+                transaction(() => {
+                  if (snapshot.owner.sessionId !== sessionId) fail('record-unavailable')
+                  const payload = payloadOf(snapshot)
+                  const existingRow = selectById(snapshot.id)
+                  if (existingRow === undefined || existingRow.sessionId !== sessionId)
+                    return fail('record-unavailable')
+                  if (
+                    existingRow.id !== snapshot.id ||
+                    existingRow.ownerAttemptId !== snapshot.owner.attemptId ||
+                    existingRow.taskId !== snapshot.owner.taskId ||
+                    existingRow.generation !== snapshot.owner.generation ||
+                    existingRow.sessionId !== snapshot.owner.sessionId ||
+                    existingRow.kind !== snapshot.kind ||
+                    existingRow.controllerPid !== snapshot.controllerPid ||
+                    existingRow.startedAt !== snapshot.startedAt
+                  )
+                    fail('owner-conflict')
+                  if (snapshot.revision === existingRow.revision) {
+                    if (payload === existingRow.payload) return
+                    fail('revision-conflict')
+                  }
+                  if (snapshot.revision < existingRow.revision) fail('revision-conflict')
+                  const metadata = metadataOf(snapshot, payload)
+                  const updated = prepared.update.run(
+                    metadata.sessionId,
+                    metadata.taskId,
+                    metadata.generation,
+                    metadata.ownerAttemptId,
+                    metadata.kind,
+                    metadata.controllerPid,
+                    metadata.startedAt,
+                    metadata.completedAt,
+                    metadata.revision,
+                    metadata.payload,
+                    metadata.id,
+                    existingRow.sessionId,
+                    existingRow.revision
+                  )
+                  if (!changed(updated.changes)) fail('revision-conflict')
+                  if (metadata.completedAt !== null) prune(now)
+                })
+              )
             )
           )
         }
 
         const read = (id: AttemptId): Effect.Effect<AttemptRecord, WorkPersistenceError> => {
           if (!isAttemptId(id))
-            return Effect.fail(persistenceError(new WorkerRpcError({ code: 'record-unavailable' })))
+            return Effect.fail(persistenceError(new StoreFault({ code: 'record-unavailable' })))
           return Clock.currentTimeMillis.pipe(
             Effect.flatMap(now =>
-              call({ op: 'read', sessionId, now, attemptId: id }).pipe(
-                Effect.flatMap(value =>
-                  Effect.try({
-                    try: () => {
-                      const record = safeRecord(value)
-                      authorized.add(record.id)
-                      return record
-                    },
-                    catch: cause => persistenceError(cause),
-                  })
-                )
-              )
+              runDb(() => {
+                if (needsPrune(now)) transaction(() => prune(now))
+                const row = selectById(id)
+                if (row === undefined || row.sessionId !== sessionId)
+                  return fail('record-unavailable')
+                try {
+                  return decodePayload(row)
+                } catch {
+                  return fail('record-unavailable')
+                }
+              })
+            ),
+            Effect.tap(record =>
+              Effect.sync(() => {
+                authorized.add(record.id)
+              })
             )
           )
         }
 
         const list = Clock.currentTimeMillis.pipe(
           Effect.flatMap(now =>
-            call({ op: 'list', sessionId, now }).pipe(
-              Effect.flatMap(value =>
-                Effect.try({
-                  try: () => {
-                    const listed = decodeListValue(value)
-                    for (const record of listed.records) authorized.add(record.id)
-                    return listed
-                  },
-                  catch: cause => persistenceError(cause),
-                })
-              )
+            runDb(() => {
+              if (needsPrune(now)) transaction(() => prune(now))
+              const records: AttemptRecord[] = []
+              const unavailable: { readonly id: AttemptId; readonly error: string }[] = []
+              for (const row of attemptRows(prepared.listBySession.all(sessionId))) {
+                try {
+                  records.push(decodePayload(row))
+                } catch (cause) {
+                  if (!(cause instanceof StoreFault) || cause.code !== 'corrupt-record') throw cause
+                  if (!safelyAttributable(row, sessionId)) fail('corrupt-database')
+                  unavailable.push({
+                    id: asAttemptId(row.id),
+                    error: 'Saved run data is unreadable',
+                  })
+                }
+              }
+              return { records, unavailable }
+            })
+          ),
+          Effect.tap(listed =>
+            Effect.sync(() => {
+              for (const record of listed.records) authorized.add(record.id)
+            })
+          )
+        )
+
+        const maintain = Clock.currentTimeMillis.pipe(
+          Effect.flatMap(now =>
+            runDb(() =>
+              transaction(() => {
+                prune(now)
+                const sessionIds = new Set<SessionId>()
+                const files = new Set<string>()
+                for (const row of attemptRows(prepared.activeReferences.all())) {
+                  const record = decodePayload(row)
+                  sessionIds.add(record.owner.sessionId)
+                  if (record.sessionFile !== undefined) files.add(record.sessionFile)
+                }
+                return { sessionIds: [...sessionIds], files: [...files] }
+              })
             )
           )
         )
@@ -718,11 +1295,11 @@ export class WorkStore extends Context.Service<
             if (info === undefined)
               return { available: false, path, reason: 'Log unavailable or expired' }
             if (info.isSymbolicLink() || !info.isFile())
-              return yield* persistenceError(new WorkerRpcError({ code: 'unsafe-path' }))
+              return yield* persistenceError(new StoreFault({ code: 'unsafe-path' }))
             const file = yield* fs.open(path, { flag: 'r' })
             const size = Number(ByteSize.toBigInt((yield* file.stat).size))
             if (!Number.isSafeInteger(size))
-              return yield* persistenceError(new WorkerRpcError({ code: 'invalid-record' }))
+              return yield* persistenceError(new StoreFault({ code: 'invalid-record' }))
             const start = offset ?? Math.max(0, size - limit)
             yield* file.seek(BigInt(start), 'start')
             const buffer = new Uint8Array(Math.min(limit, Math.max(0, size - start)))
@@ -756,7 +1333,7 @@ export class WorkStore extends Context.Service<
           Effect.mapError(cause =>
             cause instanceof WorkPersistenceError
               ? cause
-              : persistenceError(new WorkerRpcError({ code: 'persistence-failed' }))
+              : persistenceError(new StoreFault({ code: 'persistence-failed' }))
           )
         )
 
@@ -777,12 +1354,12 @@ export class WorkStore extends Context.Service<
               limit < 1 ||
               limit > MAX_LOG_READ_BYTES
             )
-              return yield* persistenceError(new WorkerRpcError({ code: 'invalid-record' }))
+              return yield* persistenceError(new StoreFault({ code: 'invalid-record' }))
           }
           yield* read(id)
           const directory = yield* lstatPath(join(root, id))
           if (directory === undefined || directory.isSymbolicLink() || !directory.isDirectory())
-            return yield* persistenceError(new WorkerRpcError({ code: 'unsafe-path' }))
+            return yield* persistenceError(new StoreFault({ code: 'unsafe-path' }))
           return yield* Effect.forEach(
             requests,
             request => readLogFile(id, request.stream, request.offset, request.limit),
@@ -799,7 +1376,7 @@ export class WorkStore extends Context.Service<
           readLogs(id, [{ stream, ...(offset === undefined ? {} : { offset }), limit }]).pipe(
             Effect.flatMap(([first]) =>
               first === undefined
-                ? persistenceError(new WorkerRpcError({ code: 'persistence-failed' }))
+                ? persistenceError(new StoreFault({ code: 'persistence-failed' }))
                 : Effect.succeed(first)
             )
           )
@@ -809,11 +1386,7 @@ export class WorkStore extends Context.Service<
           save,
           read,
           list,
-          maintain: Clock.currentTimeMillis.pipe(
-            Effect.flatMap(now => call({ op: 'maintain', sessionId, now })),
-            Effect.flatMap(Schema.decodeUnknownEffect(ProtectedConversationsSchema)),
-            Effect.mapError(persistenceError)
-          ),
+          maintain,
           plannedLogPath,
           logPath,
           saveResult,

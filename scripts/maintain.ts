@@ -1,4 +1,4 @@
-import { join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import * as NodeRuntime from '@effect/platform-node/NodeRuntime'
 import * as NodeServices from '@effect/platform-node/NodeServices'
 import * as Arr from 'effect/Array'
@@ -9,6 +9,7 @@ import * as Layer from 'effect/Layer'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
 import * as FetchHttpClient from 'effect/http/FetchHttpClient'
+import { ensureDistBundle, pruneDistBundles } from '../src/dist-bundle.ts'
 import { errorText } from '../src/error-text.ts'
 import { ensureNative } from '../src/native.ts'
 import { defaultDataHome, sessionDir } from '../src/preferences.ts'
@@ -70,6 +71,15 @@ const buildNative = Effect.try({
   catch: cause => failed('Cannot build the native addon', cause),
 }).pipe(Effect.flatMap(artifact => say(`native addon ready at ${artifact}\n`)))
 
+const buildDist = Effect.tryPromise({
+  try: async () => {
+    const entry = await ensureDistBundle()
+    pruneDistBundles(basename(dirname(entry)))
+    return entry
+  },
+  catch: cause => failed('Cannot build the bundled entrypoints', cause),
+}).pipe(Effect.flatMap(entry => say(`bundled entrypoints ready at ${entry}\n`)))
+
 const setup = Effect.fnUntraced(
   function* (requestedDataHome: Option.Option<string>) {
     const fs = yield* FileSystem.FileSystem
@@ -80,6 +90,7 @@ const setup = Effect.fnUntraced(
     const pi = yield* resolvePiPackage
     yield* linkPiDeclarations
     yield* buildNative
+    yield* buildDist
     yield* fs.makeDirectory(dataHome, { recursive: true, mode: 0o700 })
     yield* sessionDir(dataHome)
     const observation = {
@@ -143,6 +154,7 @@ const update = Effect.fnUntraced(
       yield* say('reinstalled dependencies from the updated package-lock.json\n')
     }
     yield* buildNative
+    yield* buildDist
     const cleanup = yield* Effect.try({
       try: () => cleanupUpgradeWorkspace(authority, claim, candidateRelease),
       catch: cause => failed('Dev updated, but upgrade cleanup failed', cause),
@@ -205,6 +217,7 @@ const rollback = Effect.fnUntraced(
     }
     yield* linkPiDeclarations
     yield* buildNative
+    yield* buildDist
     yield* say(
       `rolled dev checkout back to ${ref.value}; external Pi, workflow, credentials and sessions were not changed\n`
     )

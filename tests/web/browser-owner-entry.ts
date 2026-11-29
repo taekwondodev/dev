@@ -14,6 +14,7 @@ const FixtureSchema = Schema.Struct({
   chromeArguments: Schema.optional(Schema.Array(Schema.String)),
   browserIdleMs: Schema.optional(Schema.Finite),
   firstClientGraceMs: Schema.optional(Schema.Finite),
+  emptyOwnerGraceMs: Schema.optional(Schema.Finite),
   installationPath: Schema.String,
   namespacePath: Schema.String,
   allowSuffix: Schema.String,
@@ -93,6 +94,9 @@ else
     ...(fixture.firstClientGraceMs === undefined
       ? {}
       : { firstClientGrace: Duration.millis(fixture.firstClientGraceMs) }),
+    ...(fixture.emptyOwnerGraceMs === undefined
+      ? {}
+      : { emptyOwnerGrace: Duration.millis(fixture.emptyOwnerGraceMs) }),
     coordination: {
       installationPath: fixture.installationPath,
       namespacePath: fixture.namespacePath,

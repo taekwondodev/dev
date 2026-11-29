@@ -31,12 +31,6 @@ const BUSY_TIMEOUT_MS = 5000
 
 export type SqlRow = Record<string, unknown>
 
-export const PROTOCOL_SQL = `
-  CREATE TABLE protocol_marker(
-    id INTEGER PRIMARY KEY CHECK(id = 1),
-    namespace_id TEXT NOT NULL
-  ) STRICT;
-`
 const CATALOG_SQL = `
   CREATE TABLE catalog_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
   CREATE TABLE repositories(
@@ -129,14 +123,6 @@ const SHARD_SQL = `
     sha256 TEXT NOT NULL,
     payload TEXT NOT NULL,
     UNIQUE(task_id, relative_path, sha256)
-  ) STRICT;
-`
-export const GATE_SQL = `
-  CREATE TABLE gate_marker(
-    id INTEGER PRIMARY KEY CHECK(id = 1),
-    kind TEXT NOT NULL,
-    path TEXT NOT NULL,
-    key TEXT NOT NULL
   ) STRICT;
 `
 
@@ -294,17 +280,15 @@ export const expectedCatalog = (ddl: string): string => {
   }
 }
 const schemas = {
-  protocol: PROTOCOL_SQL,
   catalog: CATALOG_SQL,
   shard: SHARD_SQL,
-  gate: GATE_SQL,
 } as const
 
 const schemaFor = (kind: keyof typeof schemas): string => schemas[kind]
 
 export const createPublishedDatabase = (
   path: string,
-  kind: 'protocol' | 'catalog' | 'shard' | 'gate',
+  kind: 'catalog' | 'shard',
   initialize: (db: DatabaseSync) => void
 ): void => {
   privateDirectory(dirname(path), false)
@@ -326,7 +310,7 @@ export const createPublishedDatabase = (
       enableForeignKeyConstraints: true,
     })
     db = created
-    created.exec('PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;')
+    created.exec('PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; PRAGMA fullfsync = OFF;')
     transaction(created, () => {
       created.exec(schemaFor(kind))
       initialize(created)
@@ -392,13 +376,11 @@ const requireWal = (db: DatabaseSync, path: string): void => {
 }
 const configureRecordDb = (db: DatabaseSync, path: string, kind: 'catalog' | 'shard'): string => {
   db.exec(
-    `PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA fullfsync = ON; PRAGMA wal_autocheckpoint = 1000; PRAGMA mmap_size = 67108864; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000; PRAGMA journal_size_limit = 67108864;`
+    `PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA fullfsync = OFF; PRAGMA wal_autocheckpoint = 1000; PRAGMA mmap_size = 67108864; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000; PRAGMA journal_size_limit = 67108864;`
   )
   requireWal(db, path)
   const synchronous = numberField(first(db, 'PRAGMA synchronous'), 'synchronous')
-  const fullfsync = numberField(first(db, 'PRAGMA fullfsync'), 'fullfsync')
-  if (synchronous !== 1 || fullfsync !== 1)
-    unavailable(`Dev's checkout database has unsafe save settings: ${path}`)
+  if (synchronous !== 1) unavailable(`Dev's checkout database has unsafe save settings: ${path}`)
   const identity = verifyDatabaseIdentity(path)
   if (!validatedFiles.has(identity)) {
     if (schemaCatalog(db) !== expectedCatalog(schemaFor(kind)))
@@ -465,16 +447,22 @@ export interface RecordConnectionStatus {
 export const recordConnectionCurrent = (
   connection: RecordConnection,
   path: string,
-  parentDir?: string
+  parentDir?: string,
+  skipFileVerify = false
 ): RecordConnectionStatus => {
   if (connection.identity === undefined) return { current: false, changed: true }
-  const verified = native().verifySqliteFiles(path, effectiveUid(), parentDir)
-  if (!verified.ok) {
-    if (verified.kind === 'missing') return { current: false, changed: true }
-    return throwSqliteVerificationFailure(verified)
+  if (skipFileVerify) {
+    const sidecarFailure = native().verifySqliteSidecars(path, effectiveUid())
+    if (sidecarFailure !== null) return throwSqliteVerificationFailure(sidecarFailure)
+  } else {
+    const verified = native().verifySqliteFiles(path, effectiveUid(), parentDir)
+    if (!verified.ok) {
+      if (verified.kind === 'missing') return { current: false, changed: true }
+      return throwSqliteVerificationFailure(verified)
+    }
+    if (`${path}\0${verified.identity}` !== connection.identity)
+      return { current: false, changed: true }
   }
-  if (`${path}\0${verified.identity}` !== connection.identity)
-    return { current: false, changed: true }
   const version = readDataVersion(connection.db)
   if (version === connection.dataVersion) return { current: true, changed: false }
   requireWal(connection.db, path)

@@ -24,6 +24,7 @@ import * as Effect from 'effect/Effect'
 import * as Option from 'effect/Option'
 import * as Schedule from 'effect/Schedule'
 import * as Schema from 'effect/Schema'
+import { runtimeEntryUrl } from './installation-root.ts'
 import { errorText } from './error-text.ts'
 import { acquireExclusiveLock } from './runtime-coordination.ts'
 import type { GateRelease } from './workspace-gates.ts'
@@ -54,8 +55,8 @@ export const browserProfilePaths = (dataHome: string): BrowserProfilePaths => {
   return {
     root,
     userDataDir: join(root, 'user-data'),
-    lock: join(root, 'profile.sqlite'),
-    gate: join(root, 'owner.sqlite'),
+    lock: join(root, 'profile.lock'),
+    gate: join(root, 'owner.lock'),
     locator: join(root, 'owner.json'),
     disabled: join(root, 'disabled'),
     state: join(root, 'copy-state.json'),
@@ -557,7 +558,7 @@ const refreshProfileCopyAsync = (
     const threads: typeof WorkerThreads = process.getBuiltinModule('node:worker_threads')
     let worker: WorkerThreads.Worker
     try {
-      worker = new threads.Worker(new URL('./web-profile-worker.ts', import.meta.url), {
+      worker = new threads.Worker(runtimeEntryUrl('web-profile-worker'), {
         workerData: input,
       })
     } catch (cause) {

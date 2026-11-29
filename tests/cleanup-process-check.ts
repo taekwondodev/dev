@@ -100,7 +100,7 @@ try {
   assert.equal(run().status, 0)
   assert.deepEqual(
     readdirSync(coordinationRoot).toSorted(),
-    ['conversations.kept', 'installation.sqlite'],
+    ['conversations.kept', 'installation.lock'],
     'released conversation locks are purged'
   )
   await Effect.runPromise(Effect.scoped(claim('held')))
@@ -143,11 +143,14 @@ try {
       '-e',
       `
       import childProcess from 'node:child_process';
-      import { writeFileSync } from 'node:fs';
+      import { existsSync, utimesSync, writeFileSync } from 'node:fs';
       import { syncBuiltinESMExports } from 'node:module';
-      import { requestCleanup } from ${JSON.stringify(new URL('../src/cleanup-launch.ts', import.meta.url).href)};
+      import { join } from 'node:path';
+      import { CLEANUP_STAMP_FILE, requestCleanup } from ${JSON.stringify(new URL('../src/cleanup-launch.ts', import.meta.url).href)};
+      let spawns = 0;
       childProcess.spawn = new Proxy(childProcess.spawn, {
         apply(target, receiver, args) {
+          spawns += 1;
           const child = Reflect.apply(target, receiver, args);
           writeFileSync(${JSON.stringify(marker)}, JSON.stringify(child.pid));
           child.kill('SIGSTOP');
@@ -155,11 +158,19 @@ try {
         },
       });
       syncBuiltinESMExports();
+      const stampPath = join(${JSON.stringify(home)}, CLEANUP_STAMP_FILE);
+      if (!existsSync(stampPath)) throw new Error('expected prior cleanup run to write stamp');
       requestCleanup(${JSON.stringify(home)}, 'startup', ${JSON.stringify(coordination)});
+      if (spawns !== 0) throw new Error('expected recent startup cleanup to be debounced');
+      const stale = new Date(Date.now() - 25 * 60 * 60 * 1000);
+      utimesSync(stampPath, stale, stale);
+      requestCleanup(${JSON.stringify(home)}, 'startup', ${JSON.stringify(coordination)});
+      if (spawns !== 1) throw new Error('expected stale-stamp startup cleanup to spawn');
     `,
     ],
     { encoding: 'utf8', timeout: 10000 }
   )
+  assert.equal(parent.status, 0, parent.stderr)
   const pid = JSON.parse(readFileSync(marker, 'utf8')) as number
   process.kill(pid, 0)
   process.kill(pid, 'SIGCONT')
@@ -168,6 +179,49 @@ try {
     () => {
       try {
         process.kill(pid, 0)
+        return false
+      } catch (error) {
+        assert.match(String(error), /ESRCH/)
+        return true
+      }
+    },
+    exited => exited,
+    { attempts: 800, intervalMs: 25 }
+  )
+  const gracefulMarker = join(root, 'graceful-pid.json')
+  const gracefulParent = spawnSync(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `
+      import childProcess from 'node:child_process';
+      import { writeFileSync } from 'node:fs';
+      import { syncBuiltinESMExports } from 'node:module';
+      import { requestCleanup } from ${JSON.stringify(new URL('../src/cleanup-launch.ts', import.meta.url).href)};
+      let spawns = 0;
+      childProcess.spawn = new Proxy(childProcess.spawn, {
+        apply(target, receiver, args) {
+          spawns += 1;
+          const child = Reflect.apply(target, receiver, args);
+          writeFileSync(${JSON.stringify(gracefulMarker)}, JSON.stringify(child.pid));
+          return child;
+        },
+      });
+      syncBuiltinESMExports();
+      requestCleanup(${JSON.stringify(home)}, 'graceful-exit', ${JSON.stringify(coordination)});
+      if (spawns !== 1) throw new Error('expected graceful-exit cleanup to bypass startup debounce');
+    `,
+    ],
+    { encoding: 'utf8', timeout: 10000 }
+  )
+  assert.equal(gracefulParent.status, 0, gracefulParent.stderr)
+  const gracefulPid = JSON.parse(readFileSync(gracefulMarker, 'utf8')) as number
+  await waitUntil(
+    'the graceful-exit cleanup process to exit',
+    () => {
+      try {
+        process.kill(gracefulPid, 0)
         return false
       } catch (error) {
         assert.match(String(error), /ESRCH/)
