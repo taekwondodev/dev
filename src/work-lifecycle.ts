@@ -57,6 +57,7 @@ export interface AttemptLifecycle {
   readonly rootProcess: () => ProcessObservation | undefined
   readonly transition: {
     readonly spawn: (token: AttemptLifecycleToken, pid: number) => LifecycleTransition
+    readonly start: (token: AttemptLifecycleToken) => LifecycleTransition
     readonly progress: (
       token: AttemptLifecycleToken,
       facts: AttemptProgressFacts
@@ -66,13 +67,13 @@ export interface AttemptLifecycle {
       facts: AttemptResultFacts
     ) => LifecycleTransition
     readonly processError: (token: AttemptLifecycleToken, message: string) => LifecycleTransition
-    readonly protocolError: (token: AttemptLifecycleToken, message: string) => LifecycleTransition
     readonly rejectedMessage: (token: AttemptLifecycleToken, message: string) => LifecycleTransition
     readonly exit: (
       token: AttemptLifecycleToken,
       code: number | null,
       signal: NodeJS.Signals | null
     ) => LifecycleTransition
+    readonly finishRun: (token: AttemptLifecycleToken) => LifecycleTransition
     readonly processes: (
       token: AttemptLifecycleToken,
       processes: readonly ProcessObservation[]
@@ -247,6 +248,16 @@ const makeLifecycle = (initial: AttemptRecord): AttemptLifecycle => {
         return didChange
       })
     },
+    start(eventToken: AttemptLifecycleToken): LifecycleTransition {
+      if (!active(eventToken) || state.record.cancelRequestedAt !== undefined) return rejected()
+      return changed(() => {
+        if (state.phase._tag === 'active' && state.phase.status !== 'running') {
+          state.phase = activeAttemptState('running')
+          return true
+        }
+        return false
+      })
+    },
     progress(eventToken: AttemptLifecycleToken, facts: AttemptProgressFacts): LifecycleTransition {
       if (
         !active(eventToken) ||
@@ -279,10 +290,6 @@ const makeLifecycle = (initial: AttemptRecord): AttemptLifecycle => {
       if (!active(eventToken)) return rejected()
       return changed(() => put('error', message))
     },
-    protocolError(eventToken: AttemptLifecycleToken, message: string): LifecycleTransition {
-      if (!active(eventToken)) return rejected()
-      return changed(() => put('protocolError', message))
-    },
     rejectedMessage(eventToken: AttemptLifecycleToken, message: string): LifecycleTransition {
       if (!active(eventToken)) return rejected()
       return changed(() => {
@@ -301,6 +308,13 @@ const makeLifecycle = (initial: AttemptRecord): AttemptLifecycle => {
         state.exited = true
         put('exitCode', code)
         put('signal', signal)
+        return true
+      })
+    },
+    finishRun(eventToken: AttemptLifecycleToken): LifecycleTransition {
+      if (!active(eventToken) || state.exited) return rejected()
+      return changed(() => {
+        state.exited = true
         return true
       })
     },
@@ -367,13 +381,13 @@ const makeLifecycle = (initial: AttemptRecord): AttemptLifecycle => {
       const cleanupBlocked =
         state.record.cleanupError !== undefined || facts.cleanupError !== undefined
       let terminalStatus: 'completed' | 'failed' | 'cancelled' = 'failed'
-      if (
-        typeof exitCode === 'number' &&
-        state.record.signal === null &&
-        state.record.error === undefined &&
-        (state.record.kind === 'process' || (exitCode === 0 && state.resultReceived))
-      )
-        terminalStatus = 'completed'
+      const succeeded =
+        state.record.kind === 'process'
+          ? typeof exitCode === 'number' &&
+            state.record.signal === null &&
+            state.record.error === undefined
+          : state.exited && state.resultReceived && state.record.error === undefined
+      if (succeeded) terminalStatus = 'completed'
       if (
         state.record.cancelRequestedAt !== undefined &&
         state.record.protocolError === undefined &&

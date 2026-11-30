@@ -276,7 +276,10 @@ export type ScopedOperation = Extract<WorkspaceOperation, { readonly within: Wor
 export const WorkspaceExecutionFactSchema = Schema.Union([
   Schema.Struct({ kind: Schema.Literal('launch-intent'), execution: WorkspaceExecutionSchema }),
   Schema.Struct({ kind: Schema.Literal('spawned'), process: WorkspaceProcessSchema }),
-  Schema.Struct({ kind: Schema.Literal('started') }),
+  Schema.Struct({
+    kind: Schema.Literal('started'),
+    inProcess: Schema.optional(Schema.Literal(true)),
+  }),
   Schema.Struct({
     kind: Schema.Literal('observed'),
     processes: Schema.Array(WorkspaceProcessSchema),

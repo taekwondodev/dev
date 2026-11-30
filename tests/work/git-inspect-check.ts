@@ -37,18 +37,26 @@ const commit = (subject: string, files: Readonly<Record<string, string | Buffer>
   return git('rev-parse', 'HEAD')
 }
 
-const tool = createReviewGitTool(root)
+let echoed = 0
+const tool = createReviewGitTool(root, {
+  writeStdout: chunk => {
+    echoed += Buffer.byteLength(chunk)
+  },
+  writeStderr: () => {},
+})
 const inspect = async (
   input: Readonly<Record<string, unknown>>
 ): Promise<{ readonly text: string; readonly echoed: number }> => {
   const write = process.stdout.write.bind(process.stdout)
-  let echoed = 0
+  let processWrites = 0
+  echoed = 0
   process.stdout.write = chunk => {
-    echoed += Buffer.byteLength(chunk)
+    processWrites += Buffer.byteLength(chunk)
     return true
   }
   try {
     const result = await tool.execute('check', input, undefined, undefined, undefined as never)
+    assert.equal(processWrites, 0, 'in-process git_inspect must not write to process.stdout')
     return {
       text: result.content.map(block => (block.type === 'text' ? block.text : '')).join(''),
       echoed,
@@ -219,6 +227,20 @@ try {
       assert.match(range.text, /^\+two$/m)
     }
   )
+  await claim('an already-aborted signal refuses to spawn git', async () => {
+    const controller = new AbortController()
+    controller.abort()
+    await assert.rejects(
+      tool.execute(
+        'check',
+        { operation: 'status' },
+        controller.signal,
+        undefined,
+        undefined as never
+      ),
+      /aborted/i
+    )
+  })
   await claim(
     "the delegated agent's entry loads where node_modules holds no Pi package, as after a plain npm ci",
     async () => {

@@ -1277,7 +1277,10 @@ const recordExecutionFact = (
           return false
         }
         case 'started': {
-          if (current.stage !== 'spawned')
+          if (
+            current.stage !== 'spawned' &&
+            !(fact.inProcess === true && current.stage === 'launch-intent')
+          )
             requireReview(`Dev must verify the process before letting code run`)
           saveUse(db, { ...current, stage: 'started', revision: current.revision + 1, updatedAt })
           return false

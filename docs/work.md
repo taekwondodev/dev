@@ -34,9 +34,9 @@ Writing agents show their worktree path as `blocked` if it may still be in use, 
 
 ### Execution and access
 
-A launch returns an attempt ID once the process exists. A local command runs Bash with the user's permissions under the lead checkout's writer admission. For `process`, omit `cwd` or choose a directory inside this conversation's checkout. To run elsewhere, change directory in the command itself.
+A launch returns an attempt ID once the command process exists or the delegated agent starts. A local command runs Bash with the user's permissions under the lead checkout's writer admission. For `process`, omit `cwd` or choose a directory inside this conversation's checkout. To run elsewhere, change directory in the command itself.
 
-Every child receives its working project's instructions, Pi's base prompt and profile guidance, not the lead's conversation. Its skill catalog lists only the skill named by `skill` and skills named in the assignment prompt. Name any additional skills the child should see in that catalog; this filter does not restrict file access. Read-only children have inspection tools, `read_url`, `codemode` and `work` for coordinators, but no shell, edit or `gh` tool. Put issue, PR or other external text in the prompt or a workspace file. `git_inspect` cuts Git output past 64 KB; for a diff or commit that is larger and changes several files it can return those files with their added and removed line counts instead, to be read one `path` at a time. The run's `stdout` keeps the whole output, and its `stderr` Git's own messages. An extension tool reusing an inspection tool's name is blocked, so the child loses that tool. Writing children follow the lead's [native destination policy](workspace-admission.md#native-writes).
+Every child runs in-process inside the lead and receives its working project's instructions, Pi's base prompt and profile guidance, not the lead's conversation. Children do not load ordinary global extensions, `.pi/` project extensions, themes or prompt templates; only provider-registering global extensions already loaded in the lead are forwarded for model routing, with their tools, commands, shortcuts, flags and renderers stripped. Its skill catalog lists only the skill named by `skill` and skills named in the assignment prompt. Name any additional skills the child should see in that catalog; this filter does not restrict file access. Read-only children have inspection tools, `read_url`, `codemode` and `work` for coordinators, but no shell, edit or `gh` tool. Put issue, PR or other external text in the prompt or a workspace file. `git_inspect` cuts Git output past 64 KB; for a diff or commit that is larger and changes several files it can return those files with their added and removed line counts instead, to be read one `path` at a time. The run's `stdout` keeps the whole output, and its `stderr` Git's own messages. Writing children follow the lead's [native destination policy](workspace-admission.md#native-writes).
 
 Children can [read URLs](web-read.md) directly or through codemode, including authenticated pages. [Codemode's trust boundary](../SECURITY.md#trusted-base) covers what scripts can reach.
 
@@ -70,7 +70,7 @@ A read-only leaf reads its coordinator's admitted workspace, including uncommitt
 
 Leaf outcomes arrive after the coordinator's turn ends with the same content as lead outcomes. Repeated delivery adds no message. The controller withholds the coordinator's result while a request is pending, a leaf is live or an outcome remains undelivered; an early report is a protocol failure.
 
-Aborting a coordinator tool call interrupts its local wait, not an IPC request already sent: the controller may still admit that leaf. Stop the coordinator to cancel its owned work.
+Aborting a coordinator tool call interrupts its local wait, not a request already sent to the controller: the controller may still admit that leaf. Stop the coordinator to cancel its owned work.
 
 ### Delivery and verification
 
@@ -88,7 +88,7 @@ A coordinator's cancellation, failure or exit stops its leaves, including leaves
 
 ### Failures and visibility
 
-A local command that exits normally is `completed`, even with a nonzero exit code. Inspection and outcome delivery retain `exitCode`; completion does not mean a test passed or the command achieved its goal. `failed` indicates an execution failure, such as a process error or unexpected signal termination, or a child that could not return normally because of a provider, launch or protocol failure. Requested interruption remains `cancelled`; unobserved termination remains `unknown`.
+A local command that exits normally is `completed`, even with a nonzero exit code. Inspection and outcome delivery retain `exitCode` for local commands (in-process delegated agents have no OS exit code); completion does not mean a test passed or the command achieved its goal. `failed` indicates an execution failure, such as a process error or unexpected signal termination, or a child that could not return normally because of a provider, launch or protocol failure. Requested interruption remains `cancelled`; unobserved termination remains `unknown`.
 
 Subscription exhaustion from any attempt, including a leaf, blocks new agents and automatic continuation and disables the lead's provider retries. A user message alone does not clear it. The block lifts and retries return to their prior setting when a lead run that started after the last exhaustion completes; exhaustion reported during a run outlasts that run. Choosing another lead model, by setting or cycling it, lifts the block at once, even when the exhaustion came from a child; restoring a model when a session resumes does not. Existing commands finish and their outcomes are recorded. A final lead provider or transport failure after Pi retries suspends automatic reactivation until the next user message. Tool, build, test and child failures are not lead-run failures.
 

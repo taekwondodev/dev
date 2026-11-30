@@ -3,7 +3,6 @@ import * as Predicate from 'effect/Predicate'
 import * as Schema from 'effect/Schema'
 import { relative, isAbsolute } from 'node:path'
 import type { SessionEntry, SessionManager } from '@earendil-works/pi-coding-agent'
-import { WorkspaceId } from './workspace-domain.ts'
 import {
   AttemptFactsSchema,
   AttemptId,
@@ -181,79 +180,20 @@ export const decodeWorkInput =
       Effect.mapError(cause => new WorkError({ message: cause.message, cause }))
     )
 
-const RequestId = Schema.NonEmptyString
-
 export const ChildMessageSchema = Schema.Union([
   ReadyMessageSchema,
   ProgressMessageSchema,
   ResultMessageSchema,
   ActivityMessageSchema,
-  Schema.Struct({
-    type: Schema.Literal('workspace-check'),
-    requestId: WorkspaceId,
-    useId: WorkspaceId,
-    operation: Schema.Literals(['read', 'write', 'foreign-write']),
-    checkout: Schema.optional(Schema.NonEmptyString),
-  }),
-  strictMessage({ type: Schema.Literal('browser-ensure'), requestId: RequestId }, [
-    'type',
-    'requestId',
-  ]),
-  strictMessage(
-    { type: Schema.Literal('work-request'), requestId: RequestId, input: Schema.Unknown },
-    ['type', 'requestId', 'input']
-  ),
-  strictMessage({ type: Schema.Literal('work-idle'), requestId: RequestId }, ['type', 'requestId']),
-  strictMessage({ type: Schema.Literal('work-outcomes-ack'), attempts: Schema.Array(AttemptId) }, [
-    'type',
-    'attempts',
-  ]),
 ]).pipe(Schema.toTaggedUnion('type'))
 
 export type ChildMessage = typeof ChildMessageSchema.Type
-export type CoordinationMessage = Extract<
-  ChildMessage,
-  { readonly type: 'work-request' | 'work-idle' | 'work-outcomes-ack' }
->
-export const isCoordinationMessage = (message: ChildMessage): message is CoordinationMessage =>
-  message.type === 'work-request' ||
-  message.type === 'work-idle' ||
-  message.type === 'work-outcomes-ack'
 
 const LeafOutcomeSchema = Schema.Struct({
   outcome: AttemptOutcomeSchema,
   facts: AttemptFactsSchema,
 })
 export type OutcomeEntry = typeof LeafOutcomeSchema.Type
-
-export const ControllerWorkMessageSchema = Schema.Union([
-  Schema.Struct({
-    type: Schema.Literal('work-reply'),
-    requestId: RequestId,
-    ok: Schema.Literal(true),
-    result: Schema.Unknown,
-  }),
-  Schema.Struct({
-    type: Schema.Literal('work-reply'),
-    requestId: RequestId,
-    ok: Schema.Literal(false),
-    error: Schema.String,
-  }),
-  Schema.Struct({
-    type: Schema.Literal('work-pending'),
-    requestId: RequestId,
-    live: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
-    outcomes: Schema.Array(LeafOutcomeSchema),
-  }),
-  Schema.Struct({ type: Schema.Literal('work-wake') }),
-  Schema.Struct({
-    type: Schema.Literal('browser-ready'),
-    requestId: RequestId,
-    ok: Schema.Boolean,
-    reason: Schema.optional(Schema.String),
-  }),
-])
-export type ControllerWorkMessage = typeof ControllerWorkMessageSchema.Type
 
 const OUTCOME_MESSAGE = 'dev/work-result'
 
@@ -331,13 +271,7 @@ const validateMessageContext = (
   message: ChildMessage,
   options: { readonly cwd: string; readonly sessionDir: string }
 ): ChildMessage => {
-  if (
-    message.type === 'workspace-check' ||
-    message.type === 'browser-ensure' ||
-    message.type === 'activity' ||
-    isCoordinationMessage(message)
-  )
-    return message
+  if (message.type === 'activity') return message
   if (message.sessionFile !== undefined)
     validateSessionFile(message.sessionFile, options.sessionDir)
   if (message.resources !== undefined) validateResources(message.resources, options.cwd)

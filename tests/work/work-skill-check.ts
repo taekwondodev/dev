@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
-import { chmodSync, existsSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { createProviderExtensionForwarder } from '../../src/launcher-runtime.ts'
 import { INTEGRATED_CHILD_TOOLS, READ_ONLY_CHILD_TOOLS } from '../../src/work-domain.ts'
-import { makeClaims, toolCall } from '../workspace/workspace-check-support.ts'
+import { loadInstalledPi, makeClaims, toolCall } from '../workspace/workspace-check-support.ts'
 import { assertStatus, openWorkFixture, script } from './work-check-support.ts'
 
 const count = (text: string, part: string): number => text.split(part).length - 1
@@ -57,14 +58,18 @@ try {
       "    pi.setActiveTools([...pi.getActiveTools(), 'provider_tool', 'bash', 'write'])",
       "    widened = pi.getActiveTools().sort().join(',')",
       '  })',
+      "  pi.on('session_shutdown', () => {",
+      "    pi.unregisterProvider('ext-fixture')",
+      '  })',
       "  pi.registerProvider('ext-fixture', {",
       "    name: 'Extension fixture', api: model.api, baseUrl: 'http://127.0.0.1:9', apiKey: 'offline',",
       "    authHeader: false, models: [{ id: model.model, name: 'Extension model', reasoning: false,",
       "      input: ['text'], contextWindow: 200000, maxTokens: 1000,",
       '      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],',
-      '    streamSimple: () => {',
+      '    streamSimple: (_model, context) => {',
       '      const stream = createAssistantMessageEventStream()',
-      "      const text = 'EXTENSION-MODEL session-tools=' + pi.getAllTools().map(tool => tool.name).sort().join(',') + ' after-widening=' + widened",
+      "      const tools = context.messages.flatMap(m => m.role === 'system' ? (m.toolsAdded ?? []).map(t => t.name) : []).sort().join(',')",
+      "      const text = 'EXTENSION-MODEL context-tools=' + tools + ' after-widening=' + widened",
       "      const message = { role: 'assistant', content: [{ type: 'text', text }], ...model,",
       "        stopReason: 'stop', timestamp: Date.now(), usage }",
       "      queueMicrotask(() => { stream.push({ type: 'done', reason: 'stop', message }); stream.end() })",
@@ -182,46 +187,132 @@ try {
         }
       ),
       claim(
-        'another command, a prompt template and a colliding extension command execute nothing',
+        'ordinary global extensions and prompt templates are not loaded in children, so commands and templates stay text and cannot collide with skills',
         async () => {
-          const [command, template, collision] = await Promise.all([
+          const [command, template, skill] = await Promise.all([
             base.run({ taskId: 'command', access: 'write', prompt: '/marker PLAIN-COMMAND' }),
             base.run({ taskId: 'template', access: 'write', prompt: '/tpl TEMPLATE-ARGUMENT' }),
             base.run({ taskId: 'collision', access: 'write', skill: 'collide', prompt: 'run' }),
           ])
           assertStatus(command.view, 'completed')
           assert.ok(
-            command.view.resources?.tools.includes('marker_tool'),
-            'the fixture extension was loaded in the writing child'
+            !command.view.resources?.tools.includes('marker_tool'),
+            'non-provider global extensions are not loaded in writing children'
           )
           assert.match(command.text, /^MODEL-SAW\n\/marker PLAIN-COMMAND\n/)
           assertStatus(template.view, 'completed')
           assert.match(template.text, /^MODEL-SAW\n\/tpl TEMPLATE-ARGUMENT\n/)
           assert.equal(count(template.text, 'TEMPLATE-BODY'), 0)
-          assert.equal(collision.view.status, 'failed')
-          assert.match(collision.view.error ?? '', /extension command named "skill:collide"/)
-          assert.ok(!fixture.modelCalls().includes(collision.view.id))
+          assertStatus(skill.view, 'completed')
+          assert.equal(count(skill.text, 'COLLIDE-BODY'), 1)
           assert.ok(!existsSync(marker), 'an extension command ran')
         }
       ),
       claim(
-        'a read-only child completes a turn on a model registered by a global extension provider, and that extension cannot add a tool to the allowlist',
+        'a read-only child completes turns on a model from a Lead-forwarded user provider extension without inheriting tools, forwarding .pi/ project providers, mutating Lead tools, or unregistering Lead providers on child exit',
         async () => {
-          const { view, text } = await base.run({
-            taskId: 'extension-model',
-            model: 'ext-fixture/ext-model',
-            prompt: 'Review with the extension model.',
+          const installed = await loadInstalledPi()
+          const projectExtDir = join(fixture.repository, '.pi', 'extensions')
+          mkdirSync(projectExtDir, { recursive: true })
+          const projectStarts = join(fixture.root, 'project-provider-starts.log')
+          writeFileSync(
+            join(projectExtDir, 'project-provider.ts'),
+            [
+              "import { appendFileSync } from 'node:fs'",
+              'export default function (pi) {',
+              `  pi.on('session_start', () => appendFileSync(${JSON.stringify(projectStarts)}, 'start\\n'))`,
+              "  pi.registerProvider('proj-fixture', {",
+              "    name: 'Project fixture', api: 'proj-fixture-api', baseUrl: 'http://127.0.0.1:9', apiKey: 'offline',",
+              "    authHeader: false, models: [{ id: 'proj-model', name: 'Project model', reasoning: false,",
+              "      input: ['text'], contextWindow: 200000, maxTokens: 1000,",
+              '      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],',
+              '  })',
+              '}',
+              '',
+            ].join('\n')
+          )
+          const modelRuntime = await installed.pi.ModelRuntime.create({
+            authPath: join(fixture.agentDir, 'auth.json'),
           })
-          assertStatus(view, 'completed')
-          assert.equal(view.model, 'ext-fixture/ext-model')
-          assert.equal(
-            text,
-            'EXTENSION-MODEL session-tools=codemode,find,git_inspect,grep,ls,read,read_url after-widening=codemode,find,git_inspect,grep,ls,read,read_url'
+          const forwarder = createProviderExtensionForwarder()
+          const leadServices = await installed.pi.createAgentSessionServices({
+            cwd: fixture.repository,
+            agentDir: fixture.agentDir,
+            modelRuntime,
+            settingsManager: installed.pi.SettingsManager.create(
+              fixture.repository,
+              fixture.agentDir,
+              { projectTrusted: true }
+            ),
+            resourceLoaderOptions: {
+              extensionsOverride: forwarder.record,
+            },
+          })
+          const { session: leadSession } = await installed.pi.createAgentSessionFromServices({
+            services: leadServices,
+            sessionManager: installed.pi.SessionManager.inMemory(fixture.repository),
+          })
+          await leadSession.bindExtensions({ mode: 'json' })
+          leadSession.setActiveToolsByName(['read'])
+          const leadToolsBefore = leadSession.getActiveToolNames().toSorted()
+          const loadedExtensions = leadServices.resourceLoader.getExtensions().extensions
+          const preview = forwarder.forChild(
+            loadedExtensions,
+            installed.pi.createExtensionRuntime()
           )
-          assert.deepEqual(
-            view.resources?.tools.toSorted(),
-            [...READ_ONLY_CHILD_TOOLS, ...INTEGRATED_CHILD_TOOLS].toSorted()
-          )
+          assert.equal(preview.length, 1, 'only the user-scoped provider extension is forwarded')
+          const providerOwner = fixture.openOwner(undefined, attachment => attachment, {
+            pi: { api: installed.pi, packageInfo: installed.packageInfo },
+            modelRuntime,
+            createModelRuntime: undefined,
+            providerExtensions: childRuntime => forwarder.forChild(loadedExtensions, childRuntime),
+          })
+          try {
+            const expectedTools = [...READ_ONLY_CHILD_TOOLS, ...INTEGRATED_CHILD_TOOLS]
+              .toSorted()
+              .join(',')
+            const first = await providerOwner.run({
+              taskId: 'extension-model-1',
+              model: 'ext-fixture/ext-model',
+              prompt: 'Review with the extension model.',
+            })
+            assertStatus(first.view, 'completed')
+            assert.equal(first.view.model, 'ext-fixture/ext-model')
+            assert.equal(
+              first.text,
+              `EXTENSION-MODEL context-tools=${expectedTools} after-widening=${expectedTools}`
+            )
+            assert.deepEqual(
+              first.view.resources?.tools.toSorted(),
+              [...READ_ONLY_CHILD_TOOLS, ...INTEGRATED_CHILD_TOOLS].toSorted()
+            )
+            assert.deepEqual(
+              leadSession.getActiveToolNames().toSorted(),
+              leadToolsBefore,
+              'child session_start must not mutate Lead active tools'
+            )
+            const second = await providerOwner.run({
+              taskId: 'extension-model-2',
+              model: 'ext-fixture/ext-model',
+              prompt: 'Second review after first child shut down.',
+            })
+            assertStatus(second.view, 'completed')
+            assert.equal(
+              second.text,
+              `EXTENSION-MODEL context-tools=${expectedTools} after-widening=${expectedTools}`
+            )
+            const starts = existsSync(projectStarts)
+              ? readFileSync(projectStarts, 'utf8').trim().split('\n').filter(Boolean)
+              : []
+            assert.equal(
+              starts.length,
+              1,
+              'project-scoped provider extension must run only in Lead, never in children'
+            )
+          } finally {
+            await providerOwner.close()
+            leadSession.dispose()
+          }
         }
       ),
       claim('the default catalog does not contain the skill of another profile', async () => {
@@ -309,7 +400,7 @@ try {
       {
         result: 'passed',
         checks: passed,
-        limitation: 'Offline scripted model in real child processes; no live credentials or model',
+        limitation: 'Offline scripted model in-process; no live credentials or model',
       },
       null,
       2

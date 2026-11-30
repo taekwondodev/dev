@@ -26,7 +26,14 @@ import { installProfileFixture } from '../profile-fixture.ts'
 import { ownerEffect } from '../workspace/workspace-check-support.ts'
 import { waitFor, within } from '../wait.ts'
 import { openLifecycle } from '../workspace/workspace-test-lifecycle.ts'
-import { CHILD_EFFORT, CHILD_MODEL, MODEL_CALLS, SCRIPT_MARKER } from './work-child-model.ts'
+import {
+  CHILD_EFFORT,
+  CHILD_MODEL,
+  MODEL_CALLS,
+  SCRIPT_MARKER,
+  makeScriptedAgentHost,
+} from './work-child-model.ts'
+import type { AgentHost } from '../../src/pi-child.ts'
 
 export const script = (steps: readonly unknown[]): string =>
   `${SCRIPT_MARKER}${JSON.stringify(steps)}`
@@ -120,7 +127,8 @@ export const openWorkFixture = async (name: string) => {
 
   const openOwner = (
     profile = profiles.defaultProfile,
-    wrap: (base: WorkspaceAttachment) => WorkspaceAttachment = base => base
+    wrap: (base: WorkspaceAttachment) => WorkspaceAttachment = base => base,
+    hostOverrides: Partial<AgentHost> = {}
   ) => {
     const outcomes = new Map<string, AttemptView>()
     const awaited = new Map<string, ((attempt: AttemptView) => void)[]>()
@@ -137,7 +145,7 @@ export const openWorkFixture = async (name: string) => {
             throw new Error('no work check expects a workspace handoff')
           },
         },
-        childEntry: new URL('./work-child-entry.ts', import.meta.url),
+        host: makeScriptedAgentHost(hostOverrides),
         browserOwnerEntry: new URL('../web/browser-owner-entry.ts', import.meta.url),
         onOutcome: attempt => {
           outcomes.set(attempt.id, attempt)
