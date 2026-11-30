@@ -132,7 +132,7 @@ const recordHandle = (
 const takeLock = (directory: string, id: string) =>
   sync('Cannot take the orb record lock', () =>
     acquireExclusiveLock(
-      join(directory, 'owner.sqlite'),
+      join(directory, 'owner.lock'),
       `Orb record ${id} is held by another process`
     )
   )

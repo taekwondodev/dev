@@ -1465,6 +1465,7 @@ await claim(
             presence: record.presenceUseId,
             key: lstatSync(join(directory, 'key')).mode & 0o777,
             pub: readFileSync(join(directory, 'key.pub'), 'utf8').startsWith('ssh-ed25519 '),
+            lock: readFileSync(join(directory, 'owner.lock'), 'utf8'),
           }
           return Effect.fail(orbFailure('the check stops before orbit'))
         }),
@@ -1525,6 +1526,7 @@ await claim(
       presence: 'presence-use',
       key: 0o600,
       pub: true,
+      lock: 'dev-lock\n',
     })
     assert.deepEqual(
       readdirSync(join(dataHome, 'orbs')),
