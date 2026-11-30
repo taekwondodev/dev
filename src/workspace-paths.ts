@@ -1,11 +1,12 @@
-import { lstatSync, realpathSync, type Stats, statSync } from 'node:fs'
+import { realpathSync, type Stats, statSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { getSystemErrorName } from 'node:util'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
 import { blocked, invalid, requireReview } from './workspace-domain.ts'
 import { lstatIfExists } from './workspace-platform.ts'
 import { errorText } from './error-text.ts'
-import { authorityPaths, taskArtifactsPath } from './workspace-authority-root.ts'
+import { native } from './native.ts'
 import { gitResult } from './workspace-git.ts'
 
 export const isWithin = (root: string, path: string): boolean => {
@@ -127,6 +128,14 @@ export const assertNonAdministrativePath = (path: string): void => {
     invalid(DEV_PRIVATE_STORAGE_NOT_WRITABLE)
 }
 
+const throwSystemError = (call: string, err: number): never => {
+  let code = `ERRNO_${err}`
+  try {
+    code = getSystemErrorName(-err)
+  } catch {}
+  throw Object.assign(new Error(`${code}: ${call}`), { code, errno: -err, syscall: call })
+}
+
 export const classifyWriteDestination = (
   scope: WriteScope,
   cwd: string,
@@ -135,59 +144,56 @@ export const classifyWriteDestination = (
   assertLiteralOperand(requested)
   const absolute = resolve(cwd, requested)
   assertNonAdministrativePath(absolute)
-  const { path, ancestor, missing } = canonicalPath(absolute)
-  assertNonAdministrativePath(path)
-  if (missing.length > 0 && !statSync(ancestor).isDirectory())
-    invalid(`Write path parent is not a directory: ${ancestor}`)
-  if (missing.length === 0) {
-    const info = lstatSync(absolute)
-    if (!info.isFile() || info.nlink !== 1)
-      invalid('Write destination must be a regular file without hard links')
+  const inspected = native().inspectWriteDestination(
+    absolute,
+    resolve(scope.checkout),
+    resolve(scope.authorityRoot),
+    scope.taskId ?? null
+  )
+  switch (inspected.kind) {
+    case 'os-error':
+      return throwSystemError(inspected.call, inspected.err)
+    case 'cannot-verify':
+      return invalid(`Could not verify the write path: ${inspected.target ?? absolute}`)
+    case 'git-admin':
+      return invalid(WRITE_DESTINATION_TARGETS_GIT_ADMIN_PATHS)
+    case 'private-storage':
+      return invalid(DEV_PRIVATE_STORAGE_NOT_WRITABLE)
+    case 'parent-not-dir':
+      return invalid(`Write path parent is not a directory: ${inspected.target ?? absolute}`)
+    case 'not-regular-file':
+      return invalid('Write destination must be a regular file without hard links')
+    case 'other-worktree':
+      return invalid('Ask the conversation using this checkout to make the change')
+    case 'mount-boundary':
+      return invalid(`Write destination crosses an unsupported mount boundary: ${absolute}`)
+    case 'artifact':
+      return { kind: 'artifact', operand: absolute, path: inspected.path }
+    case 'ok':
+      break
   }
-  const checkout = realpathSync.native(scope.checkout)
-  const workspace = isWithin(checkout, path)
-  const authority = authorityPaths(canonicalPath(resolve(scope.authorityRoot)).path)
-  const artifacts =
-    scope.taskId === undefined ? undefined : taskArtifactsPath(authority, scope.taskId)
-  const artifact = artifacts !== undefined && path !== artifacts && isWithin(artifacts, path)
-  if (
-    isWithin(authority.root, path) &&
-    !artifact &&
-    !(workspace && isWithin(authority.worktrees, checkout))
-  ) {
-    if (isWithin(authority.worktrees, path))
-      invalid('Ask the conversation using this checkout to make the change')
-    invalid(DEV_PRIVATE_STORAGE_NOT_WRITABLE)
-  }
-  if (artifact) return { kind: 'artifact', operand: absolute, path }
-  const device = workspace ? lstatSync(checkout).dev : undefined
-  for (
-    let directory = missing.length > 0 ? ancestor : dirname(path);
-    ;
-    directory = dirname(directory)
-  ) {
-    if (device !== undefined && lstatSync(directory).dev !== device)
-      invalid(`Write destination crosses an unsupported mount boundary: ${absolute}`)
-    if (
-      lstatIfExists(join(directory, 'HEAD')) !== undefined &&
-      (['objects', 'refs'].every(part => lstatIfExists(join(directory, part)) !== undefined) ||
-        lstatIfExists(join(directory, 'commondir')) !== undefined)
-    ) {
+  if (inspected.gitDirCandidates !== undefined) {
+    for (const directory of inspected.gitDirCandidates) {
       const git = gitResult(directory, ['rev-parse', '--is-inside-git-dir'])
       if (git.status !== 0) invalid(`Cannot inspect Git administrative identity: ${directory}`)
       if (git.stdout.trim() === 'true') invalid(WRITE_DESTINATION_TARGETS_GIT_ADMIN_PATHS)
     }
-    if (directory === checkout) break
-    if (lstatIfExists(join(directory, '.git')) !== undefined) {
-      if (sameRepository(checkout, directory)) refuseSameRepository(checkout, directory, path)
-      return { kind: 'foreign', operand: absolute, path, checkout: directory }
-    }
-    if (dirname(directory) === directory) break
   }
-  let kind: WriteDestination['kind'] = 'external'
-  if (artifact) kind = 'artifact'
-  else if (workspace) kind = 'workspace'
-  return { kind, operand: absolute, path }
+  if (inspected.foreignCheckout !== undefined) {
+    if (sameRepository(inspected.checkout, inspected.foreignCheckout))
+      refuseSameRepository(inspected.checkout, inspected.foreignCheckout, inspected.path)
+    return {
+      kind: 'foreign',
+      operand: absolute,
+      path: inspected.path,
+      checkout: inspected.foreignCheckout,
+    }
+  }
+  return {
+    kind: inspected.workspace ? 'workspace' : 'external',
+    operand: absolute,
+    path: inspected.path,
+  }
 }
 
 export const assertDestinationUnchanged = (scope: WriteScope, recorded: WriteDestination): void => {

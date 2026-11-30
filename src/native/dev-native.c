@@ -1581,8 +1581,8 @@ static napi_value flock_release(napi_env env, napi_callback_info info) {
 }
 
 static napi_value flock_probe(napi_env env, napi_callback_info info) {
-  size_t argc = 2;
-  napi_value argv[2];
+  size_t argc = 3;
+  napi_value argv[3];
   if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 2)
     return reject(env, "Lock path and shared flag are required");
   char path[PATH_MAX];
@@ -1592,40 +1592,111 @@ static napi_value flock_probe(napi_env env, napi_callback_info info) {
   if (napi_get_value_bool(env, argv[1], &shared) != napi_ok)
     return reject(env, "A boolean shared flag is required");
 
+  bool has_expected = false;
+  char expected_stack[4096];
+  char *expected = expected_stack;
+  char *expected_heap = NULL;
+  size_t expected_len = 0;
+  if (argc >= 3) {
+    napi_valuetype marker_type = napi_undefined;
+    REQUIRE(napi_typeof(env, argv[2], &marker_type));
+    if (marker_type != napi_undefined && marker_type != napi_null) {
+      if (napi_get_value_string_utf8(env, argv[2], NULL, 0, &expected_len) != napi_ok)
+        return reject(env, "An expected marker string is required");
+      if (expected_len > 65536) return reject(env, "Expected marker is too long");
+      if (expected_len >= sizeof expected_stack) {
+        expected_heap = malloc(expected_len + 1);
+        if (expected_heap == NULL) return fail(env, "malloc", ENOMEM);
+        expected = expected_heap;
+      }
+      size_t written = 0;
+      if (napi_get_value_string_utf8(env, argv[2], expected, expected_len + 1, &written) !=
+              napi_ok ||
+          written != expected_len) {
+        free(expected_heap);
+        return reject(env, "Cannot read expected marker string");
+      }
+      has_expected = true;
+    }
+  }
+
   int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
   if (fd < 0) {
-    if (errno == ENOENT) return text(env, "missing");
-    if (errno == ELOOP || errno == EISDIR) return text(env, "unsafe");
-    return fail(env, "open", errno);
+    int code = errno;
+    free(expected_heap);
+    if (code == ENOENT) return text(env, "missing");
+    if (code == ELOOP || code == EISDIR) return text(env, "unsafe");
+    return fail(env, "open", code);
   }
   struct stat st;
   if (fstat(fd, &st) != 0) {
     int code = errno;
     close(fd);
+    free(expected_heap);
     return fail(env, "fstat", code);
   }
   if (st.st_nlink == 0) {
     close(fd);
+    free(expected_heap);
     return text(env, "missing");
   }
   if (!S_ISREG(st.st_mode) || st.st_nlink > 1 || st.st_uid != geteuid() ||
       (st.st_mode & 0077) != 0) {
     close(fd);
+    free(expected_heap);
     return text(env, "unsafe");
   }
   int lock_op = (shared ? LOCK_SH : LOCK_EX) | LOCK_NB;
   for (;;) {
     if (flock(fd, lock_op) == 0) {
+      if (!has_expected) {
+        close(fd);
+        free(expected_heap);
+        return text(env, "free");
+      }
+      size_t want = expected_len + 1;
+      char actual_stack[4096];
+      char *actual = actual_stack;
+      char *actual_heap = NULL;
+      if (want > sizeof actual_stack) {
+        actual_heap = malloc(want);
+        if (actual_heap == NULL) {
+          close(fd);
+          free(expected_heap);
+          return fail(env, "malloc", ENOMEM);
+        }
+        actual = actual_heap;
+      }
+      size_t total = 0;
+      while (total < want) {
+        ssize_t n = read(fd, actual + total, want - total);
+        if (n < 0) {
+          if (errno == EINTR) continue;
+          int code = errno;
+          close(fd);
+          free(actual_heap);
+          free(expected_heap);
+          return fail(env, "read", code);
+        }
+        if (n == 0) break;
+        total += (size_t)n;
+      }
       close(fd);
-      return text(env, "free");
+      bool matched = total == expected_len &&
+                     (expected_len == 0 || memcmp(actual, expected, expected_len) == 0);
+      free(actual_heap);
+      free(expected_heap);
+      return text(env, matched ? "free" : "mismatch");
     }
     if (errno == EINTR) continue;
     if (errno == EWOULDBLOCK) {
       close(fd);
+      free(expected_heap);
       return text(env, "held");
     }
     int code = errno;
     close(fd);
+    free(expected_heap);
     return fail(env, "flock", code);
   }
 }
@@ -2042,6 +2113,7 @@ static napi_value verify_git_workspace_links(napi_env env, napi_callback_info in
 
 #define COW_BULK_BUF_SIZE 32768
 #define COW_MAX_DEPTH 64
+#define REMOVE_MAX_DEPTH 128
 
 typedef struct {
   size_t name_offset;
@@ -2351,7 +2423,7 @@ static int remove_entry_at(
     const char **err_call);
 
 static int remove_dir_contents(int dirfd, int depth, void *bulk_buf, const char **err_call) {
-  if (depth > COW_MAX_DEPTH) {
+  if (depth > REMOVE_MAX_DEPTH) {
     *err_call = "remove";
     return ELOOP;
   }
@@ -2425,7 +2497,21 @@ static int remove_entry_at(
   return 0;
 }
 
+static bool path_ends_with_dot_segment(const char *path) {
+  size_t len = strlen(path);
+  if (len == 1 && path[0] == '.') return true;
+  if (len == 2 && path[0] == '.' && path[1] == '.') return true;
+  if (len >= 2 && path[len - 1] == '.' && path[len - 2] == '/') return true;
+  if (len >= 3 && path[len - 1] == '.' && path[len - 2] == '.' && path[len - 3] == '/')
+    return true;
+  return false;
+}
+
 static int remove_path_recursive(const char *path, void *bulk_buf, const char **err_call) {
+  if (path_ends_with_dot_segment(path)) {
+    *err_call = "remove";
+    return EINVAL;
+  }
   struct stat st;
   if (lstat(path, &st) != 0) {
     if (errno == ENOENT) return 0;
@@ -3034,6 +3120,1256 @@ cleanup:
   return undef;
 }
 
+static bool read_bounded_string(
+    napi_env env, napi_value value, char *buf, size_t cap, const char *message) {
+  size_t length = 0;
+  if (napi_get_value_string_utf8(env, value, NULL, 0, &length) != napi_ok || length == 0 ||
+      length >= cap) {
+    reject(env, message);
+    return false;
+  }
+  size_t written = 0;
+  if (napi_get_value_string_utf8(env, value, buf, length + 1, &written) != napi_ok ||
+      written != length || memchr(buf, '\0', written) != NULL) {
+    reject(env, message);
+    return false;
+  }
+  return true;
+}
+
+static bool read_absolute_normalized_path(
+    napi_env env, napi_value value, char *path, napi_value *failure) {
+  if (!read_string(env, value, path, failure)) return false;
+  size_t len = strlen(path);
+  if (len == 0 || path[0] != '/') {
+    *failure = reject(env, "An absolute path string is required");
+    return false;
+  }
+  if (len > 1 && path[len - 1] == '/') {
+    *failure = reject(env, "Path must not end with a trailing slash");
+    return false;
+  }
+  return true;
+}
+
+static napi_value remove_path_recursive_js(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1];
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1)
+    return reject(env, "A path string is required");
+  char path[PATH_MAX];
+  napi_value failure;
+  if (!read_nonroot_path(env, argv[0], path, &failure)) return failure;
+  if (path_ends_with_dot_segment(path))
+    return reject(env, "Path must not end with a dot segment");
+  const char *err_call = "removePathRecursive";
+  int code = remove_path_recursive(path, NULL, &err_call);
+  if (code != 0) return fail(env, err_call, code);
+  napi_value undef;
+  REQUIRE(napi_get_undefined(env, &undef));
+  return undef;
+}
+
+static bool is_unsafe_work_errno(int code) {
+  return code == ELOOP || code == ENOTDIR || code == EISDIR;
+}
+
+static bool is_lower_hex_char(char c) {
+  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+}
+
+static bool is_attempt_uuid(const char *name, size_t len) {
+  if (len != 36) return false;
+  for (size_t i = 0; i < 36; i += 1) {
+    if (i == 8 || i == 13 || i == 18 || i == 23) {
+      if (name[i] != '-') return false;
+    } else if (!is_lower_hex_char(name[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool is_work_log_name(const char *name, size_t len) {
+  return (len == 10 && memcmp(name, "stdout.log", 10) == 0) ||
+         (len == 10 && memcmp(name, "stderr.log", 10) == 0) ||
+         (len == 10 && memcmp(name, "result.txt", 10) == 0);
+}
+
+static int mkdir_p_missing(const char *path) {
+  char buf[PATH_MAX];
+  size_t len = strlen(path);
+  if (len == 0 || len >= sizeof buf) return EINVAL;
+  memcpy(buf, path, len + 1);
+  size_t existing_len = len;
+  while (existing_len > 1) {
+    struct stat st;
+    if (stat(buf, &st) == 0) break;
+    if (errno != ENOENT) return errno;
+    while (existing_len > 1 && buf[existing_len - 1] == '/') existing_len -= 1;
+    while (existing_len > 1 && buf[existing_len - 1] != '/') existing_len -= 1;
+    while (existing_len > 1 && buf[existing_len - 1] == '/') existing_len -= 1;
+    buf[existing_len] = '\0';
+  }
+  memcpy(buf, path, len + 1);
+  for (size_t i = existing_len + 1; i <= len; i += 1) {
+    if (i < len && buf[i] != '/') continue;
+    if (buf[i - 1] == '/') continue;
+    char saved = buf[i];
+    buf[i] = '\0';
+    if (mkdir(buf, 0700) != 0 && errno != EEXIST) return errno;
+    buf[i] = saved;
+  }
+  return 0;
+}
+
+static bool ensure_work_dir(
+    const char *path, int *out_fd, bool keep_fd, const char **kind_out, int *err_out) {
+  struct stat st;
+  if (lstat(path, &st) != 0) {
+    if (errno != ENOENT) {
+      int code = errno;
+      *kind_out = is_unsafe_work_errno(code) ? "unsafe-path" : "error";
+      *err_out = code;
+      return false;
+    }
+    int mk_err = mkdir_p_missing(path);
+    if (mk_err != 0) {
+      *kind_out = is_unsafe_work_errno(mk_err) ? "unsafe-path" : "error";
+      *err_out = mk_err;
+      return false;
+    }
+    if (lstat(path, &st) != 0) {
+      int code = errno;
+      if (code == ENOENT || is_unsafe_work_errno(code)) {
+        *kind_out = "unsafe-path";
+        *err_out = 0;
+      } else {
+        *kind_out = "error";
+        *err_out = code;
+      }
+      return false;
+    }
+  }
+  if (!S_ISDIR(st.st_mode)) {
+    *kind_out = "unsafe-path";
+    *err_out = 0;
+    return false;
+  }
+  int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) {
+    int code = errno;
+    *kind_out = is_unsafe_work_errno(code) ? "unsafe-path" : "error";
+    *err_out = code;
+    return false;
+  }
+  struct stat fst;
+  if (fstat(fd, &fst) != 0) {
+    int code = errno;
+    close(fd);
+    *kind_out = is_unsafe_work_errno(code) ? "unsafe-path" : "error";
+    *err_out = code;
+    return false;
+  }
+  if (!S_ISDIR(fst.st_mode)) {
+    close(fd);
+    *kind_out = "unsafe-path";
+    *err_out = 0;
+    return false;
+  }
+  if ((fst.st_mode & 07777) != 0700) {
+    if (fchmod(fd, 0700) != 0) {
+      int code = errno;
+      close(fd);
+      *kind_out = is_unsafe_work_errno(code) ? "unsafe-path" : "error";
+      *err_out = code;
+      return false;
+    }
+  }
+  if (keep_fd) {
+    *out_fd = fd;
+  } else {
+    close(fd);
+  }
+  return true;
+}
+
+static napi_value make_work_layout_error(napi_env env, const char *kind, int err_code) {
+  napi_value object;
+  napi_value ok_val;
+  napi_value kind_val = text(env, kind);
+  if (kind_val == NULL) return NULL;
+  REQUIRE(napi_create_object(env, &object));
+  REQUIRE(napi_get_boolean(env, false, &ok_val));
+  REQUIRE(napi_set_named_property(env, object, "ok", ok_val));
+  REQUIRE(napi_set_named_property(env, object, "kind", kind_val));
+  if (err_code != 0) {
+    napi_value code_val;
+    REQUIRE(napi_create_int32(env, (int32_t)err_code, &code_val));
+    REQUIRE(napi_set_named_property(env, object, "err", code_val));
+  }
+  return object;
+}
+
+static napi_value inspect_work_store_layout(napi_env env, napi_callback_info info) {
+  size_t argc = 4;
+  napi_value argv[4];
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 4)
+    return reject(env, "Home, work, root and database paths are required");
+  char home[PATH_MAX];
+  char work[PATH_MAX];
+  char root[PATH_MAX];
+  char db_path[PATH_MAX];
+  napi_value failure;
+  if (!read_absolute_normalized_path(env, argv[0], home, &failure) ||
+      !read_absolute_normalized_path(env, argv[1], work, &failure) ||
+      !read_absolute_normalized_path(env, argv[2], root, &failure) ||
+      !read_absolute_normalized_path(env, argv[3], db_path, &failure))
+    return failure;
+
+  const char *err_kind = NULL;
+  int err_code = 0;
+  int root_fd = -1;
+  void *bulk_buf = NULL;
+  BulkDirList attempts = {NULL, 0, 0, NULL, 0, 0};
+
+  if (!ensure_work_dir(home, NULL, false, &err_kind, &err_code))
+    return make_work_layout_error(env, err_kind, err_code);
+  if (!ensure_work_dir(work, NULL, false, &err_kind, &err_code))
+    return make_work_layout_error(env, err_kind, err_code);
+  if (!ensure_work_dir(root, &root_fd, true, &err_kind, &err_code))
+    return make_work_layout_error(env, err_kind, err_code);
+
+  bulk_buf = malloc(COW_BULK_BUF_SIZE);
+  if (bulk_buf == NULL) {
+    close(root_fd);
+    return fail(env, "malloc", ENOMEM);
+  }
+
+  const char *bulk_call = "getattrlistbulk";
+  int list_code = read_dir_bulk(root_fd, bulk_buf, true, &attempts, &bulk_call);
+  if (list_code != 0) {
+    err_kind = is_unsafe_work_errno(list_code) ? "unsafe-path" : "error";
+    err_code = list_code;
+    goto fail_layout;
+  }
+
+  for (size_t i = 0; i < attempts.count; i += 1) {
+    const BulkEntry *entry = &attempts.entries[i];
+    const char *name = attempts.names + entry->name_offset;
+    if (entry->objtype == VLNK) {
+      err_kind = "unsafe-path";
+      err_code = 0;
+      goto fail_layout;
+    }
+    if (entry->objtype != VDIR || !is_attempt_uuid(name, entry->name_len)) {
+      err_kind = "unsupported-format";
+      err_code = 0;
+      goto fail_layout;
+    }
+    int subfd = openat(root_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (subfd < 0) {
+      int code = errno;
+      err_kind = is_unsafe_work_errno(code) ? "unsafe-path" : "error";
+      err_code = code;
+      goto fail_layout;
+    }
+    if (!entry->has_meta || (entry->mode & 07777u) != 0700u) {
+      struct stat st;
+      if (fstat(subfd, &st) != 0) {
+        int code = errno;
+        close(subfd);
+        err_kind = is_unsafe_work_errno(code) ? "unsafe-path" : "error";
+        err_code = code;
+        goto fail_layout;
+      }
+      if (!S_ISDIR(st.st_mode)) {
+        close(subfd);
+        err_kind = "unsafe-path";
+        err_code = 0;
+        goto fail_layout;
+      }
+      if ((st.st_mode & 07777) != 0700 && fchmod(subfd, 0700) != 0) {
+        int code = errno;
+        close(subfd);
+        err_kind = is_unsafe_work_errno(code) ? "unsafe-path" : "error";
+        err_code = code;
+        goto fail_layout;
+      }
+    }
+    BulkDirList children = {NULL, 0, 0, NULL, 0, 0};
+    int child_code = read_dir_bulk(subfd, bulk_buf, true, &children, &bulk_call);
+    if (child_code != 0) {
+      bulk_dir_list_free(&children);
+      close(subfd);
+      err_kind = is_unsafe_work_errno(child_code) ? "unsafe-path" : "error";
+      err_code = child_code;
+      goto fail_layout;
+    }
+    for (size_t j = 0; j < children.count; j += 1) {
+      const BulkEntry *child = &children.entries[j];
+      const char *cname = children.names + child->name_offset;
+      if (child->objtype == VLNK) {
+        bulk_dir_list_free(&children);
+        close(subfd);
+        err_kind = "unsafe-path";
+        err_code = 0;
+        goto fail_layout;
+      }
+      if (child->objtype != VREG || !is_work_log_name(cname, child->name_len)) {
+        bulk_dir_list_free(&children);
+        close(subfd);
+        err_kind = "unsupported-format";
+        err_code = 0;
+        goto fail_layout;
+      }
+      if (!child->has_meta || (child->mode & 07777u) != 0600u) {
+        int cfd = openat(subfd, cname, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+        if (cfd < 0) {
+          int code = errno;
+          bulk_dir_list_free(&children);
+          close(subfd);
+          err_kind = is_unsafe_work_errno(code) ? "unsafe-path" : "error";
+          err_code = code;
+          goto fail_layout;
+        }
+        struct stat cst;
+        if (fstat(cfd, &cst) != 0) {
+          int code = errno;
+          close(cfd);
+          bulk_dir_list_free(&children);
+          close(subfd);
+          err_kind = is_unsafe_work_errno(code) ? "unsafe-path" : "error";
+          err_code = code;
+          goto fail_layout;
+        }
+        if (!S_ISREG(cst.st_mode)) {
+          close(cfd);
+          bulk_dir_list_free(&children);
+          close(subfd);
+          err_kind = "unsafe-path";
+          err_code = 0;
+          goto fail_layout;
+        }
+        if ((cst.st_mode & 07777) != 0600 && fchmod(cfd, 0600) != 0) {
+          int code = errno;
+          close(cfd);
+          bulk_dir_list_free(&children);
+          close(subfd);
+          err_kind = is_unsafe_work_errno(code) ? "unsafe-path" : "error";
+          err_code = code;
+          goto fail_layout;
+        }
+        close(cfd);
+      }
+    }
+    bulk_dir_list_free(&children);
+    close(subfd);
+  }
+
+  bulk_dir_list_free(&attempts);
+  free(bulk_buf);
+  bulk_buf = NULL;
+  close(root_fd);
+  root_fd = -1;
+
+  bool database_exists = false;
+  struct stat db_st;
+  if (lstat(db_path, &db_st) == 0) {
+    if (!S_ISREG(db_st.st_mode)) return make_work_layout_error(env, "unsafe-path", 0);
+    database_exists = true;
+  } else if (errno != ENOENT) {
+    int code = errno;
+    return make_work_layout_error(env, is_unsafe_work_errno(code) ? "unsafe-path" : "error", code);
+  }
+
+  bool has_sidecars = false;
+  static const char *const suffixes[3] = {"-wal", "-shm", "-journal"};
+  size_t db_len = strlen(db_path);
+  for (size_t i = 0; i < 3; i += 1) {
+    size_t slen = strlen(suffixes[i]);
+    if (db_len + slen >= PATH_MAX) return make_work_layout_error(env, "error", ENAMETOOLONG);
+    char sidecar[PATH_MAX];
+    memcpy(sidecar, db_path, db_len);
+    memcpy(sidecar + db_len, suffixes[i], slen + 1);
+    struct stat sc_st;
+    if (lstat(sidecar, &sc_st) == 0) {
+      if (!S_ISREG(sc_st.st_mode)) return make_work_layout_error(env, "unsafe-path", 0);
+      has_sidecars = true;
+    } else if (errno != ENOENT) {
+      int code = errno;
+      return make_work_layout_error(
+          env, is_unsafe_work_errno(code) ? "unsafe-path" : "error", code);
+    }
+  }
+  if (!database_exists && has_sidecars) return make_work_layout_error(env, "unsafe-path", 0);
+
+  napi_value result;
+  napi_value ok_val;
+  napi_value exists_val;
+  REQUIRE(napi_create_object(env, &result));
+  REQUIRE(napi_get_boolean(env, true, &ok_val));
+  REQUIRE(napi_get_boolean(env, database_exists, &exists_val));
+  REQUIRE(napi_set_named_property(env, result, "ok", ok_val));
+  REQUIRE(napi_set_named_property(env, result, "databaseExists", exists_val));
+  return result;
+
+fail_layout:
+  bulk_dir_list_free(&attempts);
+  free(bulk_buf);
+  if (root_fd >= 0) close(root_fd);
+  return make_work_layout_error(env, err_kind != NULL ? err_kind : "error", err_code);
+}
+
+static char ascii_tolower_char(char c) {
+  return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+}
+
+static bool segment_equals_ci(const char *seg, size_t len, const char *lit) {
+  size_t lit_len = strlen(lit);
+  if (len != lit_len) return false;
+  for (size_t i = 0; i < len; i += 1) {
+    if (ascii_tolower_char(seg[i]) != lit[i]) return false;
+  }
+  return true;
+}
+
+static int check_admin_path(const char *path) {
+  bool prev_dev = false;
+  bool found_private = false;
+  const char *p = path;
+  for (;;) {
+    const char *slash = strchr(p, '/');
+    size_t len = slash != NULL ? (size_t)(slash - p) : strlen(p);
+    if (segment_equals_ci(p, len, ".git")) return 1;
+    if (prev_dev && segment_equals_ci(p, len, "coordination")) found_private = true;
+    prev_dev = segment_equals_ci(p, len, ".dev");
+    if (slash == NULL) break;
+    p = slash + 1;
+  }
+  return found_private ? 2 : 0;
+}
+
+static bool path_is_within(const char *root, const char *candidate) {
+  if (root[0] == '/' && root[1] == '\0') return candidate[0] == '/';
+  size_t root_len = strlen(root);
+  return strncmp(candidate, root, root_len) == 0 &&
+         (candidate[root_len] == '\0' || candidate[root_len] == '/');
+}
+
+static size_t parent_dir_len(const char *path, size_t len) {
+  while (len > 1 && path[len - 1] == '/') len -= 1;
+  while (len > 1 && path[len - 1] != '/') len -= 1;
+  while (len > 1 && path[len - 1] == '/') len -= 1;
+  return len == 0 ? 1 : len;
+}
+
+static int canonicalize_allowing_missing(
+    const char *input,
+    char *out_path,
+    char *out_ancestor,
+    size_t *out_missing,
+    struct stat *out_existing_st,
+    const char **err_call) {
+  char cur[PATH_MAX];
+  size_t input_len = strlen(input);
+  if (input_len == 0 || input_len >= sizeof cur) {
+    *err_call = "lstat";
+    return EINVAL;
+  }
+  memcpy(cur, input, input_len + 1);
+  size_t cur_len = input_len;
+  size_t missing = 0;
+  struct stat st;
+  for (;;) {
+    if (lstat(cur, &st) == 0) break;
+    int code = errno;
+    if (code != ENOENT) {
+      *err_call = "lstat";
+      return code != 0 ? code : EIO;
+    }
+    size_t next_len = parent_dir_len(cur, cur_len);
+    if (next_len == cur_len) {
+      *err_call = "cannot-verify";
+      return ENOENT;
+    }
+    cur[next_len] = '\0';
+    cur_len = next_len;
+    missing += 1;
+  }
+  if (out_existing_st != NULL && missing == 0) *out_existing_st = st;
+  if (realpath(cur, out_ancestor) == NULL) {
+    int code = errno;
+    *err_call = "realpath";
+    return code != 0 ? code : EIO;
+  }
+  *out_missing = missing;
+  if (missing == 0) {
+    size_t anc_len = strlen(out_ancestor);
+    memcpy(out_path, out_ancestor, anc_len + 1);
+    return 0;
+  }
+  const char *suffix = input + cur_len;
+  while (*suffix == '/') suffix += 1;
+  size_t anc_len = strlen(out_ancestor);
+  size_t suf_len = strlen(suffix);
+  if (anc_len == 1 && out_ancestor[0] == '/') {
+    if (1 + suf_len >= PATH_MAX) {
+      *err_call = "realpath";
+      return ENAMETOOLONG;
+    }
+    out_path[0] = '/';
+    memcpy(out_path + 1, suffix, suf_len + 1);
+  } else {
+    if (anc_len + 1 + suf_len >= PATH_MAX) {
+      *err_call = "realpath";
+      return ENAMETOOLONG;
+    }
+    memcpy(out_path, out_ancestor, anc_len);
+    out_path[anc_len] = '/';
+    memcpy(out_path + anc_len + 1, suffix, suf_len + 1);
+  }
+  return 0;
+}
+
+static bool lstat_child_exists(const char *dir, const char *child, bool *exists_out, int *err_out) {
+  char joined[PATH_MAX];
+  int written = (dir[0] == '/' && dir[1] == '\0')
+                    ? snprintf(joined, sizeof joined, "/%s", child)
+                    : snprintf(joined, sizeof joined, "%s/%s", dir, child);
+  if (written < 0 || (size_t)written >= sizeof joined) {
+    *err_out = ENAMETOOLONG;
+    return false;
+  }
+  struct stat st;
+  if (lstat(joined, &st) == 0) {
+    *exists_out = true;
+    return true;
+  }
+  if (errno == ENOENT) {
+    *exists_out = false;
+    return true;
+  }
+  *err_out = errno;
+  return false;
+}
+
+static napi_value make_write_dest_refusal(
+    napi_env env, const char *kind, const char *target) {
+  napi_value object;
+  napi_value kind_val = text(env, kind);
+  if (kind_val == NULL) return NULL;
+  REQUIRE(napi_create_object(env, &object));
+  REQUIRE(napi_set_named_property(env, object, "kind", kind_val));
+  if (target != NULL) {
+    napi_value target_val = text(env, target);
+    if (target_val == NULL) return NULL;
+    REQUIRE(napi_set_named_property(env, object, "target", target_val));
+  }
+  return object;
+}
+
+static napi_value make_write_dest_os_error(napi_env env, const char *call, int code) {
+  napi_value object;
+  napi_value kind_val = text(env, "os-error");
+  if (kind_val == NULL) return NULL;
+  napi_value call_val = text(env, call);
+  if (call_val == NULL) return NULL;
+  napi_value err_val;
+  REQUIRE(napi_create_int32(env, (int32_t)code, &err_val));
+  REQUIRE(napi_create_object(env, &object));
+  REQUIRE(napi_set_named_property(env, object, "kind", kind_val));
+  REQUIRE(napi_set_named_property(env, object, "call", call_val));
+  REQUIRE(napi_set_named_property(env, object, "err", err_val));
+  return object;
+}
+
+static napi_value inspect_write_destination(napi_env env, napi_callback_info info) {
+  size_t argc = 4;
+  napi_value argv[4];
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 3)
+    return reject(env, "Absolute path, checkout path and authority root are required");
+  char absolute[PATH_MAX];
+  char checkout_in[PATH_MAX];
+  char authority_in[PATH_MAX];
+  char task_id[PATH_MAX];
+  bool has_task_id = false;
+  napi_value failure;
+  if (!read_absolute_normalized_path(env, argv[0], absolute, &failure) ||
+      !read_absolute_normalized_path(env, argv[1], checkout_in, &failure) ||
+      !read_absolute_normalized_path(env, argv[2], authority_in, &failure))
+    return failure;
+  if (argc >= 4) {
+    napi_valuetype task_type = napi_undefined;
+    REQUIRE(napi_typeof(env, argv[3], &task_type));
+    if (task_type != napi_undefined && task_type != napi_null) {
+      if (!read_string(env, argv[3], task_id, &failure)) return failure;
+      has_task_id = true;
+    }
+  }
+
+  char canonical_path[PATH_MAX];
+  char canonical_ancestor[PATH_MAX];
+  size_t missing_count = 0;
+  struct stat existing_st;
+  memset(&existing_st, 0, sizeof existing_st);
+  const char *err_call = "lstat";
+  int canon_err = canonicalize_allowing_missing(
+      absolute, canonical_path, canonical_ancestor, &missing_count, &existing_st, &err_call);
+  if (canon_err != 0) {
+    if (strcmp(err_call, "cannot-verify") == 0)
+      return make_write_dest_refusal(env, "cannot-verify", absolute);
+    return make_write_dest_os_error(env, err_call, canon_err);
+  }
+
+  int admin_hit = check_admin_path(canonical_path);
+  if (admin_hit == 1) return make_write_dest_refusal(env, "git-admin", NULL);
+  if (admin_hit == 2) return make_write_dest_refusal(env, "private-storage", NULL);
+
+  if (missing_count > 0) {
+    struct stat anc_st;
+    if (stat(canonical_ancestor, &anc_st) != 0)
+      return make_write_dest_os_error(env, "stat", errno);
+    if (!S_ISDIR(anc_st.st_mode))
+      return make_write_dest_refusal(env, "parent-not-dir", canonical_ancestor);
+  } else {
+    if (!S_ISREG(existing_st.st_mode) || existing_st.st_nlink != 1)
+      return make_write_dest_refusal(env, "not-regular-file", NULL);
+  }
+
+  char canonical_checkout[PATH_MAX];
+  if (realpath(checkout_in, canonical_checkout) == NULL)
+    return make_write_dest_os_error(env, "realpath", errno);
+  bool workspace = path_is_within(canonical_checkout, canonical_path);
+
+  char canonical_authority[PATH_MAX];
+  char authority_ancestor[PATH_MAX];
+  size_t auth_missing = 0;
+  int auth_err = canonicalize_allowing_missing(
+      authority_in, canonical_authority, authority_ancestor, &auth_missing, NULL, &err_call);
+  if (auth_err != 0) {
+    if (strcmp(err_call, "cannot-verify") == 0)
+      return make_write_dest_refusal(env, "cannot-verify", authority_in);
+    return make_write_dest_os_error(env, err_call, auth_err);
+  }
+
+  char worktrees_dir[PATH_MAX];
+  int wt_len = (canonical_authority[0] == '/' && canonical_authority[1] == '\0')
+                   ? snprintf(worktrees_dir, sizeof worktrees_dir, "/worktrees")
+                   : snprintf(worktrees_dir, sizeof worktrees_dir, "%s/worktrees", canonical_authority);
+  if (wt_len < 0 || (size_t)wt_len >= sizeof worktrees_dir)
+    return make_write_dest_os_error(env, "path", ENAMETOOLONG);
+
+  bool artifact = false;
+  if (has_task_id) {
+    char artifacts_dir[PATH_MAX];
+    int art_len =
+        (canonical_authority[0] == '/' && canonical_authority[1] == '\0')
+            ? snprintf(artifacts_dir, sizeof artifacts_dir, "/artifacts/%s", task_id)
+            : snprintf(
+                  artifacts_dir, sizeof artifacts_dir, "%s/artifacts/%s", canonical_authority,
+                  task_id);
+    if (art_len < 0 || (size_t)art_len >= sizeof artifacts_dir)
+      return make_write_dest_os_error(env, "path", ENAMETOOLONG);
+    artifact = strcmp(canonical_path, artifacts_dir) != 0 &&
+               path_is_within(artifacts_dir, canonical_path);
+  }
+
+  if (path_is_within(canonical_authority, canonical_path) && !artifact &&
+      !(workspace && path_is_within(worktrees_dir, canonical_checkout))) {
+    if (path_is_within(worktrees_dir, canonical_path))
+      return make_write_dest_refusal(env, "other-worktree", NULL);
+    return make_write_dest_refusal(env, "private-storage", NULL);
+  }
+
+  if (artifact) {
+    napi_value object;
+    napi_value kind_val = text(env, "artifact");
+    if (kind_val == NULL) return NULL;
+    napi_value path_val = text(env, canonical_path);
+    if (path_val == NULL) return NULL;
+    REQUIRE(napi_create_object(env, &object));
+    REQUIRE(napi_set_named_property(env, object, "kind", kind_val));
+    REQUIRE(napi_set_named_property(env, object, "path", path_val));
+    return object;
+  }
+
+  dev_t checkout_dev = 0;
+  if (workspace) {
+    struct stat co_st;
+    if (lstat(canonical_checkout, &co_st) != 0)
+      return make_write_dest_os_error(env, "lstat", errno);
+    checkout_dev = co_st.st_dev;
+  }
+
+  char dir[PATH_MAX];
+  if (missing_count > 0) {
+    size_t len = strlen(canonical_ancestor);
+    memcpy(dir, canonical_ancestor, len + 1);
+  } else {
+    size_t plen = parent_dir_len(canonical_path, strlen(canonical_path));
+    memcpy(dir, canonical_path, plen);
+    dir[plen] = '\0';
+  }
+
+  char foreign_checkout[PATH_MAX];
+  bool has_foreign = false;
+  napi_value git_candidates = NULL;
+  uint32_t git_candidate_count = 0;
+
+  for (;;) {
+    if (workspace) {
+      struct stat dst;
+      if (lstat(dir, &dst) != 0) return make_write_dest_os_error(env, "lstat", errno);
+      if (dst.st_dev != checkout_dev)
+        return make_write_dest_refusal(env, "mount-boundary", absolute);
+    }
+    bool has_head = false;
+    int probe_err = 0;
+    if (!lstat_child_exists(dir, "HEAD", &has_head, &probe_err))
+      return make_write_dest_os_error(env, "lstat", probe_err);
+    if (has_head) {
+      bool has_objects = false;
+      bool has_refs = false;
+      bool has_commondir = false;
+      if (!lstat_child_exists(dir, "objects", &has_objects, &probe_err))
+        return make_write_dest_os_error(env, "lstat", probe_err);
+      if (has_objects && !lstat_child_exists(dir, "refs", &has_refs, &probe_err))
+        return make_write_dest_os_error(env, "lstat", probe_err);
+      if (!(has_objects && has_refs) &&
+          !lstat_child_exists(dir, "commondir", &has_commondir, &probe_err))
+        return make_write_dest_os_error(env, "lstat", probe_err);
+      if ((has_objects && has_refs) || has_commondir) {
+        if (git_candidates == NULL) REQUIRE(napi_create_array(env, &git_candidates));
+        napi_value cand_val = text(env, dir);
+        if (cand_val == NULL) return NULL;
+        REQUIRE(napi_set_element(env, git_candidates, git_candidate_count, cand_val));
+        git_candidate_count += 1;
+      }
+    }
+    if (strcmp(dir, canonical_checkout) == 0) break;
+    bool has_dotgit = false;
+    if (!lstat_child_exists(dir, ".git", &has_dotgit, &probe_err))
+      return make_write_dest_os_error(env, "lstat", probe_err);
+    if (has_dotgit) {
+      size_t dlen = strlen(dir);
+      memcpy(foreign_checkout, dir, dlen + 1);
+      has_foreign = true;
+      break;
+    }
+    size_t cur_len = strlen(dir);
+    size_t next_len = parent_dir_len(dir, cur_len);
+    if (next_len == cur_len) break;
+    dir[next_len] = '\0';
+  }
+
+  napi_value object;
+  napi_value kind_val = text(env, "ok");
+  if (kind_val == NULL) return NULL;
+  napi_value path_val = text(env, canonical_path);
+  if (path_val == NULL) return NULL;
+  napi_value checkout_val = text(env, canonical_checkout);
+  if (checkout_val == NULL) return NULL;
+  napi_value workspace_val;
+  REQUIRE(napi_get_boolean(env, workspace, &workspace_val));
+  REQUIRE(napi_create_object(env, &object));
+  REQUIRE(napi_set_named_property(env, object, "kind", kind_val));
+  REQUIRE(napi_set_named_property(env, object, "path", path_val));
+  REQUIRE(napi_set_named_property(env, object, "checkout", checkout_val));
+  REQUIRE(napi_set_named_property(env, object, "workspace", workspace_val));
+  if (has_foreign) {
+    napi_value foreign_val = text(env, foreign_checkout);
+    if (foreign_val == NULL) return NULL;
+    REQUIRE(napi_set_named_property(env, object, "foreignCheckout", foreign_val));
+  }
+  if (git_candidates != NULL) {
+    REQUIRE(napi_set_named_property(env, object, "gitDirCandidates", git_candidates));
+  }
+  return object;
+}
+
+#define SESSION_HEADER_INITIAL_BYTES 4096
+#define SESSION_HEADER_MAX_BYTES 65536
+
+typedef struct {
+  size_t name_offset;
+  size_t name_len;
+  uint32_t objtype;
+  dev_t dev;
+  uint64_t ino;
+  uid_t uid;
+  uint32_t nlink;
+  struct timespec mtime;
+  bool has_identity;
+} SessionBulkEntry;
+
+typedef struct {
+  SessionBulkEntry *entries;
+  size_t count;
+  size_t cap;
+  char *names;
+  size_t names_used;
+  size_t names_cap;
+} SessionBulkList;
+
+static void session_bulk_list_free(SessionBulkList *list) {
+  free(list->entries);
+  free(list->names);
+  list->entries = NULL;
+  list->names = NULL;
+  list->count = 0;
+  list->cap = 0;
+  list->names_used = 0;
+  list->names_cap = 0;
+}
+
+static bool session_bulk_list_append(
+    SessionBulkList *list,
+    const char *name,
+    size_t name_len,
+    uint32_t objtype,
+    dev_t dev,
+    uint64_t ino,
+    uid_t uid,
+    uint32_t nlink,
+    struct timespec mtime,
+    bool has_identity) {
+  if (list->count == list->cap) {
+    size_t next_cap = list->cap == 0 ? 64 : list->cap * 2;
+    if (next_cap < list->cap || next_cap > SIZE_MAX / sizeof(SessionBulkEntry)) return false;
+    SessionBulkEntry *grown = realloc(list->entries, next_cap * sizeof(SessionBulkEntry));
+    if (grown == NULL) return false;
+    list->entries = grown;
+    list->cap = next_cap;
+  }
+  if (name_len >= SIZE_MAX - 1 || list->names_used > SIZE_MAX - name_len - 1) return false;
+  size_t needed = list->names_used + name_len + 1;
+  if (needed > list->names_cap) {
+    size_t next_cap = list->names_cap == 0 ? 4096 : list->names_cap;
+    while (next_cap < needed) {
+      if (next_cap > SIZE_MAX / 2) return false;
+      next_cap *= 2;
+    }
+    char *grown = realloc(list->names, next_cap);
+    if (grown == NULL) return false;
+    list->names = grown;
+    list->names_cap = next_cap;
+  }
+  size_t offset = list->names_used;
+  memcpy(list->names + offset, name, name_len);
+  list->names[offset + name_len] = '\0';
+  list->names_used = needed;
+  SessionBulkEntry *entry = &list->entries[list->count];
+  entry->name_offset = offset;
+  entry->name_len = name_len;
+  entry->objtype = objtype;
+  entry->dev = dev;
+  entry->ino = ino;
+  entry->uid = uid;
+  entry->nlink = nlink;
+  entry->mtime = mtime;
+  entry->has_identity = has_identity;
+  list->count += 1;
+  return true;
+}
+
+static int read_session_dir_bulk(int dirfd, void *bulk_buf, SessionBulkList *out) {
+  struct attrlist al;
+  memset(&al, 0, sizeof al);
+  al.bitmapcount = ATTR_BIT_MAP_COUNT;
+  al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE |
+                  ATTR_CMN_MODTIME | ATTR_CMN_OWNERID | ATTR_CMN_FILEID;
+  al.fileattr = ATTR_FILE_LINKCOUNT;
+  for (;;) {
+    int count = getattrlistbulk(dirfd, &al, bulk_buf, COW_BULK_BUF_SIZE, 0);
+    if (count < 0) {
+      if (errno == EINTR) continue;
+      return errno;
+    }
+    if (count == 0) return 0;
+    size_t offset = 0;
+    for (int i = 0; i < count; i += 1) {
+      if (offset > COW_BULK_BUF_SIZE - sizeof(uint32_t)) return EIO;
+      uint32_t entry_len = 0;
+      memcpy(&entry_len, (const char *)bulk_buf + offset, sizeof entry_len);
+      if (entry_len < sizeof(uint32_t) + sizeof(attribute_set_t) ||
+          entry_len > COW_BULK_BUF_SIZE - offset)
+        return EIO;
+      const char *entry_start = (const char *)bulk_buf + offset;
+      const char *entry_end = entry_start + entry_len;
+      const char *cur = entry_start + sizeof(uint32_t);
+      attribute_set_t ret;
+      memcpy(&ret, cur, sizeof ret);
+      cur += sizeof ret;
+
+      const char *name = NULL;
+      size_t name_len = 0;
+      if ((ret.commonattr & ATTR_CMN_NAME) != 0) {
+        if ((size_t)(entry_end - cur) < sizeof(attrreference_t)) return EIO;
+        attrreference_t ref;
+        memcpy(&ref, cur, sizeof ref);
+        if (ref.attr_dataoffset < 0 || (size_t)ref.attr_dataoffset > (size_t)(entry_end - cur) ||
+            ref.attr_length == 0 ||
+            (size_t)ref.attr_length > (size_t)(entry_end - cur) - (size_t)ref.attr_dataoffset)
+          return EIO;
+        name = cur + ref.attr_dataoffset;
+        name_len = strnlen(name, (size_t)ref.attr_length);
+        cur += sizeof ref;
+      }
+
+      dev_t dev = 0;
+      bool has_dev = false;
+      if ((ret.commonattr & ATTR_CMN_DEVID) != 0) {
+        if ((size_t)(entry_end - cur) < sizeof dev) return EIO;
+        memcpy(&dev, cur, sizeof dev);
+        has_dev = true;
+        cur += sizeof dev;
+      }
+
+      uint32_t objtype = VNON;
+      bool has_objtype = false;
+      if ((ret.commonattr & ATTR_CMN_OBJTYPE) != 0) {
+        if ((size_t)(entry_end - cur) < sizeof(fsobj_type_t)) return EIO;
+        fsobj_type_t raw_type = VNON;
+        memcpy(&raw_type, cur, sizeof raw_type);
+        objtype = raw_type;
+        has_objtype = true;
+        cur += sizeof raw_type;
+      }
+
+      struct timespec mtime = {0, 0};
+      bool has_mtime = false;
+      if ((ret.commonattr & ATTR_CMN_MODTIME) != 0) {
+        if ((size_t)(entry_end - cur) < sizeof mtime) return EIO;
+        memcpy(&mtime, cur, sizeof mtime);
+        has_mtime = true;
+        cur += sizeof mtime;
+      }
+
+      uid_t uid = 0;
+      bool has_uid = false;
+      if ((ret.commonattr & ATTR_CMN_OWNERID) != 0) {
+        if ((size_t)(entry_end - cur) < sizeof uid) return EIO;
+        memcpy(&uid, cur, sizeof uid);
+        has_uid = true;
+        cur += sizeof uid;
+      }
+
+      uint64_t ino = 0;
+      bool has_ino = false;
+      if ((ret.commonattr & ATTR_CMN_FILEID) != 0) {
+        if ((size_t)(entry_end - cur) < sizeof ino) return EIO;
+        memcpy(&ino, cur, sizeof ino);
+        has_ino = true;
+        cur += sizeof ino;
+      }
+
+      uint32_t nlink = 0;
+      bool has_nlink = false;
+      if ((ret.fileattr & ATTR_FILE_LINKCOUNT) != 0) {
+        if ((size_t)(entry_end - cur) < sizeof nlink) return EIO;
+        memcpy(&nlink, cur, sizeof nlink);
+        has_nlink = true;
+      }
+
+      offset += entry_len;
+      if (name == NULL || name_len < 6) continue;
+      if (memcmp(name + name_len - 6, ".jsonl", 6) != 0) continue;
+      bool has_identity =
+          has_dev && has_objtype && has_mtime && has_uid && has_ino && has_nlink;
+      if (!session_bulk_list_append(
+              out, name, name_len, objtype, dev, ino, uid, nlink, mtime, has_identity))
+        return ENOMEM;
+    }
+  }
+}
+
+static bool format_timespec_ns(struct timespec ts, char *buf, size_t buf_size) {
+  if (ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000L) return false;
+  if (ts.tv_sec >= 0) {
+    if ((uint64_t)ts.tv_sec > (UINT64_MAX - (uint64_t)ts.tv_nsec) / 1000000000ULL) return false;
+    uint64_t ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+    int written = snprintf(buf, buf_size, "%llu", (unsigned long long)ns);
+    return written > 0 && (size_t)written < buf_size;
+  }
+  if (ts.tv_sec < INT64_MIN / 1000000000LL) return false;
+  int64_t ns = (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+  int written = snprintf(buf, buf_size, "%lld", (long long)ns);
+  return written > 0 && (size_t)written < buf_size;
+}
+
+static bool read_first_line(int fd, char *initial_buf, char **heap_buf_out, const char **line_out,
+                            size_t *len_out) {
+  *heap_buf_out = NULL;
+  size_t total = 0;
+  while (total < SESSION_HEADER_INITIAL_BYTES) {
+    ssize_t n = read(fd, initial_buf + total, SESSION_HEADER_INITIAL_BYTES - total);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (n == 0) break;
+    const void *nl = memchr(initial_buf + total, '\n', (size_t)n);
+    if (nl != NULL) {
+      *line_out = initial_buf;
+      *len_out = (size_t)((const char *)nl - initial_buf);
+      return true;
+    }
+    total += (size_t)n;
+  }
+  if (total < SESSION_HEADER_INITIAL_BYTES) {
+    *line_out = initial_buf;
+    *len_out = total;
+    return true;
+  }
+  char *large = malloc(SESSION_HEADER_MAX_BYTES);
+  if (large == NULL) return false;
+  memcpy(large, initial_buf, total);
+  while (total < SESSION_HEADER_MAX_BYTES) {
+    ssize_t n = read(fd, large + total, SESSION_HEADER_MAX_BYTES - total);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      free(large);
+      return false;
+    }
+    if (n == 0) {
+      *heap_buf_out = large;
+      *line_out = large;
+      *len_out = total;
+      return true;
+    }
+    const void *nl = memchr(large + total, '\n', (size_t)n);
+    if (nl != NULL) {
+      *heap_buf_out = large;
+      *line_out = large;
+      *len_out = (size_t)((const char *)nl - large);
+      return true;
+    }
+    total += (size_t)n;
+  }
+  free(large);
+  return false;
+}
+
+static napi_value scan_session_directory(napi_env env, napi_callback_info info) {
+  size_t argc = 3;
+  napi_value argv[3];
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 3)
+    return reject(env, "Directory path, expected uid and retained count are required");
+  char directory[PATH_MAX];
+  napi_value failure;
+  if (!read_string(env, argv[0], directory, &failure)) return failure;
+  uint32_t expected_uid_raw = 0;
+  if (!read_uint32_exact(env, argv[1], &expected_uid_raw, "A valid unsigned integer uid is required"))
+    return NULL;
+  uint32_t retained = 0;
+  if (!read_uint32_exact(env, argv[2], &retained, "A valid non-negative retained count is required"))
+    return NULL;
+  uid_t expected_uid = (uid_t)expected_uid_raw;
+
+  struct stat dir_st;
+  if (lstat(directory, &dir_st) != 0) return fail(env, "lstat", errno);
+  if (!S_ISDIR(dir_st.st_mode) || dir_st.st_uid != expected_uid)
+    return reject(env, "Cleanup requires a directory of the current user");
+
+  int dirfd = open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (dirfd < 0) return fail(env, "open", errno);
+  struct stat opened_dir;
+  if (fstat(dirfd, &opened_dir) != 0) {
+    int code = errno;
+    close(dirfd);
+    return fail(env, "fstat", code);
+  }
+  if (!S_ISDIR(opened_dir.st_mode) || opened_dir.st_uid != expected_uid ||
+      opened_dir.st_dev != dir_st.st_dev || opened_dir.st_ino != dir_st.st_ino) {
+    close(dirfd);
+    return reject(env, "Cleanup requires a directory of the current user");
+  }
+
+  void *bulk_buf = malloc(COW_BULK_BUF_SIZE);
+  if (bulk_buf == NULL) {
+    close(dirfd);
+    return fail(env, "malloc", ENOMEM);
+  }
+  SessionBulkList list = {NULL, 0, 0, NULL, 0, 0};
+  int bulk_err = read_session_dir_bulk(dirfd, bulk_buf, &list);
+  free(bulk_buf);
+  if (bulk_err != 0) {
+    session_bulk_list_free(&list);
+    close(dirfd);
+    return fail(env, "getattrlistbulk", bulk_err);
+  }
+
+  napi_value results;
+  if (list.count <= (size_t)retained) {
+    session_bulk_list_free(&list);
+    close(dirfd);
+    REQUIRE(napi_create_array_with_length(env, 0, &results));
+    return results;
+  }
+
+  if (napi_create_array(env, &results) != napi_ok) {
+    session_bulk_list_free(&list);
+    close(dirfd);
+    return reject(env, "Node-API call failed: napi_create_array");
+  }
+  uint32_t out_index = 0;
+  char initial_buf[SESSION_HEADER_INITIAL_BYTES];
+
+  for (size_t i = 0; i < list.count; i += 1) {
+    const SessionBulkEntry *entry = &list.entries[i];
+    const char *name = list.names + entry->name_offset;
+    dev_t before_dev = entry->dev;
+    uint64_t before_ino = entry->ino;
+    struct timespec before_mtime = entry->mtime;
+    if (entry->has_identity) {
+      if (entry->objtype != VREG || entry->nlink != 1 || entry->uid != expected_uid) continue;
+    } else {
+      struct stat before;
+      if (fstatat(dirfd, name, &before, AT_SYMLINK_NOFOLLOW) != 0) continue;
+      if (!S_ISREG(before.st_mode) || before.st_nlink != 1 || before.st_uid != expected_uid)
+        continue;
+      before_dev = before.st_dev;
+      before_ino = (uint64_t)before.st_ino;
+      before_mtime = before.st_mtimespec;
+    }
+
+    int fd = openat(dirfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) continue;
+    struct stat opened;
+    if (fstat(fd, &opened) != 0 || !S_ISREG(opened.st_mode) || opened.st_nlink != 1 ||
+        opened.st_uid != expected_uid || opened.st_dev != before_dev ||
+        (uint64_t)opened.st_ino != before_ino ||
+        opened.st_mtimespec.tv_sec != before_mtime.tv_sec ||
+        opened.st_mtimespec.tv_nsec != before_mtime.tv_nsec) {
+      close(fd);
+      continue;
+    }
+
+    char *heap_buf = NULL;
+    const char *line = NULL;
+    size_t line_len = 0;
+    bool got_line = read_first_line(fd, initial_buf, &heap_buf, &line, &line_len);
+    close(fd);
+    if (!got_line) continue;
+
+    char dev_str[32];
+    char ino_str[32];
+    char mtime_str[32];
+    snprintf(dev_str, sizeof dev_str, "%llu", (unsigned long long)(uint64_t)opened.st_dev);
+    snprintf(ino_str, sizeof ino_str, "%llu", (unsigned long long)opened.st_ino);
+    if (!format_timespec_ns(opened.st_mtimespec, mtime_str, sizeof mtime_str)) {
+      free(heap_buf);
+      continue;
+    }
+
+    napi_value tuple = NULL;
+    napi_value name_val = NULL;
+    napi_value line_val = NULL;
+    napi_value dev_val = NULL;
+    napi_value ino_val = NULL;
+    napi_value mtime_val = NULL;
+    if (napi_create_string_utf8(env, name, entry->name_len, &name_val) != napi_ok ||
+        napi_create_string_utf8(env, line, line_len, &line_val) != napi_ok ||
+        napi_create_string_utf8(env, dev_str, NAPI_AUTO_LENGTH, &dev_val) != napi_ok ||
+        napi_create_string_utf8(env, ino_str, NAPI_AUTO_LENGTH, &ino_val) != napi_ok ||
+        napi_create_string_utf8(env, mtime_str, NAPI_AUTO_LENGTH, &mtime_val) != napi_ok ||
+        napi_create_array_with_length(env, 5, &tuple) != napi_ok ||
+        napi_set_element(env, tuple, 0, name_val) != napi_ok ||
+        napi_set_element(env, tuple, 1, line_val) != napi_ok ||
+        napi_set_element(env, tuple, 2, dev_val) != napi_ok ||
+        napi_set_element(env, tuple, 3, ino_val) != napi_ok ||
+        napi_set_element(env, tuple, 4, mtime_val) != napi_ok ||
+        napi_set_element(env, results, out_index, tuple) != napi_ok) {
+      free(heap_buf);
+      session_bulk_list_free(&list);
+      close(dirfd);
+      return reject(env, "Node-API call failed while building session inventory");
+    }
+    free(heap_buf);
+    out_index += 1;
+  }
+
+  session_bulk_list_free(&list);
+  close(dirfd);
+  return results;
+}
+
+static bool parse_uint64_decimal(const char *str, uint64_t *out) {
+  if (str[0] == '\0') return false;
+  for (size_t i = 0; str[i] != '\0'; i += 1) {
+    if (str[i] < '0' || str[i] > '9') return false;
+  }
+  char *end = NULL;
+  errno = 0;
+  unsigned long long val = strtoull(str, &end, 10);
+  if (errno != 0 || end == NULL || *end != '\0') return false;
+  *out = (uint64_t)val;
+  return true;
+}
+
+static napi_value unlink_verified_file(napi_env env, napi_callback_info info) {
+  size_t argc = 5;
+  napi_value argv[5];
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 5)
+    return reject(env, "Directory, filename, dev, ino and mtimeNs are required");
+  char directory[PATH_MAX];
+  char name[PATH_MAX];
+  char dev_str[32];
+  char ino_str[32];
+  char mtime_str[32];
+  napi_value failure;
+  if (!read_string(env, argv[0], directory, &failure) ||
+      !read_string(env, argv[1], name, &failure))
+    return failure;
+  if (name[0] == '\0' || strchr(name, '/') != NULL || strcmp(name, ".") == 0 ||
+      strcmp(name, "..") == 0)
+    return reject(env, "A plain filename without path separators is required");
+
+  if (!read_bounded_string(
+          env, argv[2], dev_str, sizeof dev_str, "A numeric device string is required") ||
+      !read_bounded_string(
+          env, argv[3], ino_str, sizeof ino_str, "A numeric inode string is required") ||
+      !read_bounded_string(
+          env, argv[4], mtime_str, sizeof mtime_str, "A numeric mtimeNs string is required"))
+    return NULL;
+
+  uint64_t expected_dev = 0;
+  uint64_t expected_ino = 0;
+  if (!parse_uint64_decimal(dev_str, &expected_dev) ||
+      !parse_uint64_decimal(ino_str, &expected_ino))
+    return reject(env, "Numeric device and inode strings are required");
+
+  napi_value false_val;
+  REQUIRE(napi_get_boolean(env, false, &false_val));
+
+  int dirfd = open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (dirfd < 0) return false_val;
+  char resolved[PATH_MAX];
+  if (fcntl(dirfd, F_GETPATH, resolved) != 0 || strcmp(resolved, directory) != 0) {
+    close(dirfd);
+    return false_val;
+  }
+  struct stat st;
+  if (fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+    close(dirfd);
+    return false_val;
+  }
+  char actual_mtime[32];
+  if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || (uint64_t)st.st_dev != expected_dev ||
+      (uint64_t)st.st_ino != expected_ino ||
+      !format_timespec_ns(st.st_mtimespec, actual_mtime, sizeof actual_mtime) ||
+      strcmp(actual_mtime, mtime_str) != 0) {
+    close(dirfd);
+    return false_val;
+  }
+  bool unlinked = unlinkat(dirfd, name, 0) == 0;
+  close(dirfd);
+  napi_value result;
+  REQUIRE(napi_get_boolean(env, unlinked, &result));
+  return result;
+}
+
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 NAPI_MODULE_INIT() {
@@ -3068,6 +4404,11 @@ NAPI_MODULE_INIT() {
       {"verifyGitWorkspaceLinks", verify_git_workspace_links},
       {"syncFileCoW", sync_file_cow},
       {"syncDirectoryCoW", sync_directory_cow},
+      {"removePathRecursive", remove_path_recursive_js},
+      {"inspectWorkStoreLayout", inspect_work_store_layout},
+      {"inspectWriteDestination", inspect_write_destination},
+      {"scanSessionDirectory", scan_session_directory},
+      {"unlinkVerifiedFile", unlink_verified_file},
   };
   for (size_t i = 0; i < sizeof(EXPORTS) / sizeof(EXPORTS[0]); i += 1) {
     napi_value function;

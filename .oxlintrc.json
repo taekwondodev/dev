@@ -204,7 +204,8 @@
     {
       "files": ["src/**", "scripts/**"],
       "rules": {
-        "dev/no-unguarded-argv-realpath": "error"
+        "dev/no-unguarded-argv-realpath": "error",
+        "dev/no-unguarded-system-error-name": "error"
       }
     },
     {

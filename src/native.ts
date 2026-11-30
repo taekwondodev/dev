@@ -53,7 +53,40 @@ export type FlockAcquireResult =
     }
   | { readonly ok: false; readonly kind: 'busy' | 'missing' | 'unsafe' }
 
-export type FlockProbeResult = 'held' | 'free' | 'missing' | 'unsafe'
+export type FlockProbeResult = 'held' | 'free' | 'missing' | 'unsafe' | 'mismatch'
+
+export type WorkStoreLayoutResult =
+  | { readonly ok: true; readonly databaseExists: boolean }
+  | {
+      readonly ok: false
+      readonly kind: 'unsafe-path' | 'unsupported-format' | 'error'
+      readonly err?: number
+    }
+
+export type WriteDestinationInspection =
+  | {
+      readonly kind: 'ok'
+      readonly path: string
+      readonly checkout: string
+      readonly workspace: boolean
+      readonly foreignCheckout?: string
+      readonly gitDirCandidates?: readonly string[]
+    }
+  | { readonly kind: 'artifact'; readonly path: string }
+  | { readonly kind: 'os-error'; readonly call: string; readonly err: number }
+  | {
+      readonly kind:
+        | 'cannot-verify'
+        | 'git-admin'
+        | 'private-storage'
+        | 'parent-not-dir'
+        | 'not-regular-file'
+        | 'other-worktree'
+        | 'mount-boundary'
+      readonly target?: string
+    }
+
+export type SessionScanTuple = readonly [string, string, string, string, string]
 
 export interface DevNative {
   readonly observeDirectories: (paths: readonly string[]) => DirectoryObservationsResult
@@ -90,7 +123,7 @@ export interface DevNative {
     create: boolean
   ) => FlockAcquireResult
   readonly flockRelease: (fd: number) => void
-  readonly flockProbe: (path: string, shared: boolean) => FlockProbeResult
+  readonly flockProbe: (path: string, shared: boolean, expectedMarker?: string) => FlockProbeResult
   readonly vnodeWatcherCreate: () => number
   readonly vnodeWatcherWatch: (
     watcherId: number,
@@ -113,6 +146,31 @@ export interface DevNative {
     allowReuse: boolean,
     skipNames: readonly string[]
   ) => void
+  readonly removePathRecursive: (path: string) => void
+  readonly inspectWorkStoreLayout: (
+    home: string,
+    work: string,
+    root: string,
+    databasePath: string
+  ) => WorkStoreLayoutResult
+  readonly inspectWriteDestination: (
+    absolute: string,
+    checkout: string,
+    authorityRoot: string,
+    taskId?: string | null
+  ) => WriteDestinationInspection
+  readonly scanSessionDirectory: (
+    directory: string,
+    uid: number,
+    retained: number
+  ) => readonly SessionScanTuple[]
+  readonly unlinkVerifiedFile: (
+    directory: string,
+    name: string,
+    dev: string,
+    ino: string,
+    mtimeNs: string
+  ) => boolean
 }
 
 export const nativeSourcePath = join(INSTALLATION_ROOT, 'src', 'native', 'dev-native.c')

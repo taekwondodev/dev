@@ -6,11 +6,12 @@ import {
   releaseNext,
   releaseOnceStopped,
 } from './workspace-labels.ts'
-import { lstatSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync } from 'node:fs'
+import { lstatSync, readdirSync, readFileSync, realpathSync, rmdirSync } from 'node:fs'
 import type { DatabaseSync } from 'node:sqlite'
 import { basename, dirname, join, resolve } from 'node:path'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
+import { native } from './native.ts'
 import {
   inDb,
   taskWorkspaces,
@@ -1160,7 +1161,7 @@ const deleteBelow = (root: string, path: string): string | undefined => {
     canonical = isWithin(root, path) && path !== root && realpathSync(parent) === parent
   } catch {}
   if (!canonical) return path
-  rmSync(path, { recursive: true, force: true })
+  native().removePathRecursive(path)
   return undefined
 }
 
@@ -1243,7 +1244,7 @@ export const removeTaskArtifacts = (
         'review-required',
         'Dev kept the task files because their parent folder uses a symlink.'
       )
-    rmSync(path, { recursive: true, force: true })
+    native().removePathRecursive(path)
   } catch (cause) {
     return row(
       'review-required',

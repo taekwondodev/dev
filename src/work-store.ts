@@ -18,9 +18,11 @@ import {
   openSync,
   unlinkSync,
 } from 'node:fs'
-import { lstat, mkdir, open as openNative, readdir, rm } from 'node:fs/promises'
+import { lstat, mkdir, open as openNative, rm } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { getSystemErrorName } from 'node:util'
+import { native } from './native.ts'
 import {
   OwnerIdentitySchema,
   SessionId,
@@ -44,7 +46,6 @@ export const ProtectedConversationsSchema = Schema.Struct({
 export type ProtectedReferences = typeof ProtectedConversationsSchema.Type
 
 const LOG_FILES = { stdout: 'stdout.log', stderr: 'stderr.log', result: 'result.txt' } as const
-const LOG_FILE_NAMES = new Set<string>(Object.values(LOG_FILES))
 const BUSY_TIMEOUT_MS = 5000
 const DEFAULT_LOG_READ_BYTES = 12000
 const MAX_LOG_READ_BYTES = 64000
@@ -245,19 +246,6 @@ const optionalLstat = async (
   }
 }
 
-const ensureDirectory = async (path: string): Promise<void> => {
-  let info = await optionalLstat(path)
-  if (info === undefined) {
-    try {
-      await mkdir(path, { recursive: true, mode: 0o700 })
-    } catch (cause) {
-      throw pathFailure(cause)
-    }
-    info = await optionalLstat(path)
-  }
-  if (info === undefined || info.isSymbolicLink() || !info.isDirectory()) fail('unsafe-path')
-}
-
 const openManagedPath = async (
   path: string,
   directory: boolean,
@@ -288,89 +276,35 @@ const openManagedPath = async (
   }
 }
 
-const repairManagedPath = async (
-  path: string,
-  directory: boolean,
-  optional = false
-): Promise<void> => {
-  const managedPath = await openManagedPath(path, directory, optional)
-  if (managedPath === undefined) return
+const errnoCode = (err: number | undefined): string => {
+  if (err === undefined) return 'persistence-failed'
   try {
-    if (managedPath.currentMode !== managedPath.mode)
-      await managedPath.handle.chmod(managedPath.mode)
-  } finally {
-    await managedPath.handle.close().catch(() => undefined)
+    return getSystemErrorName(-err)
+  } catch {
+    return 'persistence-failed'
   }
 }
 
-const inspectAndRepairLayout = async (
-  home: string,
-  work: string,
-  root: string,
-  databasePath: string
-): Promise<boolean> => {
-  await repairManagedPath(home, true)
-  await repairManagedPath(work, true)
-  const rootInfo = await optionalLstat(root)
-  if (rootInfo === undefined || rootInfo.isSymbolicLink() || !rootInfo.isDirectory())
-    fail('unsafe-path')
-  await repairManagedPath(root, true)
-  let entries
-  try {
-    entries = await readdir(root, { withFileTypes: true })
-  } catch (cause) {
-    throw pathFailure(cause)
-  }
-  for (const entry of entries) {
-    if (entry.isSymbolicLink()) fail('unsafe-path')
-    if (!entry.isDirectory() || !isAttemptId(entry.name)) fail('unsupported-format')
-    const directory = join(root, entry.name)
-    await repairManagedPath(directory, true)
-    let children
-    try {
-      children = await readdir(directory, { withFileTypes: true })
-    } catch (cause) {
-      throw pathFailure(cause)
-    }
-    for (const child of children) {
-      if (child.isSymbolicLink()) fail('unsafe-path')
-      if (!child.isFile() || !LOG_FILE_NAMES.has(child.name)) fail('unsupported-format')
-      await repairManagedPath(join(directory, child.name), false)
-    }
-  }
-  const dbInfo = await optionalLstat(databasePath)
-  if (dbInfo !== undefined && (dbInfo.isSymbolicLink() || !dbInfo.isFile())) fail('unsafe-path')
-  const databaseExists = dbInfo !== undefined
-  let hasSidecars = false
-  for (const sidecar of [`${databasePath}-wal`, `${databasePath}-shm`, `${databasePath}-journal`]) {
-    const info = await optionalLstat(sidecar)
-    if (info !== undefined) {
-      if (info.isSymbolicLink() || !info.isFile()) fail('unsafe-path')
-      hasSidecars = true
-    }
-  }
-  if (!databaseExists && hasSidecars) fail('unsafe-path')
-  return databaseExists
-}
-
-const preparePersistence = async (
+const preparePersistence = (
   dataHome: string
-): Promise<{
+): {
   readonly home: string
   readonly root: string
   readonly databasePath: string
   readonly work: string
   readonly databaseExists: boolean
-}> => {
+} => {
   const home = resolve(dataHome)
   const work = join(home, 'work')
   const root = join(work, 'attempts')
   const databasePath = join(home, 'work', 'attempts.sqlite')
-  await ensureDirectory(home)
-  await ensureDirectory(work)
-  await ensureDirectory(root)
-  const databaseExists = await inspectAndRepairLayout(home, work, root, databasePath)
-  return { home, root, databasePath, work, databaseExists }
+  const layout = native().inspectWorkStoreLayout(home, work, root, databasePath)
+  if (!layout.ok) {
+    if (layout.kind === 'unsafe-path') return fail('unsafe-path')
+    if (layout.kind === 'unsupported-format') return fail('unsupported-format')
+    return fail(errnoCode(layout.err))
+  }
+  return { home, root, databasePath, work, databaseExists: layout.databaseExists }
 }
 
 const utf8SequenceLength = (first: number): number => {
@@ -869,7 +803,7 @@ export class WorkStore extends Context.Service<
       WorkStore,
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem
-        const paths = yield* Effect.tryPromise({
+        const paths = yield* Effect.try({
           try: () => preparePersistence(dataHome),
           catch: persistenceError,
         })

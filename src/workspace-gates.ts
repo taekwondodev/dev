@@ -27,7 +27,6 @@ import { native } from './native.ts'
 import {
   effectiveUid,
   fsyncParent,
-  hasErrorCode,
   hash,
   lstatIfExists,
   newId,
@@ -369,9 +368,9 @@ export const acquireConversationPresence = (
 }
 
 const gateHeld = (path: string, identity: GateIdentity): boolean => {
-  let probe: 'held' | 'free' | 'missing' | 'unsafe'
+  let probe: 'held' | 'free' | 'missing' | 'unsafe' | 'mismatch'
   try {
-    probe = native().flockProbe(path, true)
+    probe = native().flockProbe(path, true, gateMarkerText(identity))
   } catch (cause) {
     if (lstatIfExists(path) === undefined) return false
     return unavailable(`Cannot check checkout lock ${path}: ${errorText(cause)}`)
@@ -379,16 +378,8 @@ const gateHeld = (path: string, identity: GateIdentity): boolean => {
   if (probe === 'missing') return false
   if (probe === 'held') return true
   if (probe === 'unsafe') return unavailable(`Unsafe checkout lock: ${path}`)
-  try {
-    privateFile(path)
-    if (readFileSync(path, 'utf8') !== gateMarkerText(identity))
-      return requireReview(`Lock no longer matches the real path: ${path}`)
-    return false
-  } catch (cause) {
-    if (hasErrorCode(cause, 'ENOENT') || lstatIfExists(path) === undefined) return false
-    if (cause instanceof WorkspaceError) throw cause
-    return unavailable(`Cannot check checkout lock ${path}: ${errorText(cause)}`)
-  }
+  if (probe === 'mismatch') return requireReview(`Lock no longer matches the real path: ${path}`)
+  return false
 }
 export const incarnationHeld = (paths: AuthorityPaths, incarnation: WorkspaceId): boolean =>
   gateHeld(incarnationGate(paths, incarnation), incarnationIdentity(incarnation))

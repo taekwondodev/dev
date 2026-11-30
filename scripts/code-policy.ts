@@ -972,6 +972,33 @@ const plugin = {
         }
       },
     } satisfies Rule,
+    'no-unguarded-system-error-name': {
+      meta: {
+        type: 'problem',
+        schema: [],
+        messages: {
+          guardSystemErrorName:
+            'Wrap getSystemErrorName(...) in a try/catch so an unmapped OS errno never throws RangeError.',
+        },
+      },
+      createOnce(context) {
+        return {
+          CallExpression(node) {
+            const { callee } = node
+            const isSystemErrorName =
+              isAstNode(callee) &&
+              ((callee.type === 'Identifier' && callee.name === 'getSystemErrorName') ||
+                (callee.type === 'MemberExpression' &&
+                  callee.computed === false &&
+                  isAstNode(callee.property) &&
+                  callee.property.type === 'Identifier' &&
+                  callee.property.name === 'getSystemErrorName'))
+            if (!isSystemErrorName) return
+            if (!isInsideTryBlock(node)) context.report({ node, messageId: 'guardSystemErrorName' })
+          },
+        }
+      },
+    } satisfies Rule,
   },
 }
 
