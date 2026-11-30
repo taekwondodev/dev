@@ -1,6 +1,5 @@
 import { execFile as execFileCallback, execFileSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { basename, join } from 'node:path'
+import { join } from 'node:path'
 import { getSystemErrorName } from 'node:util'
 import * as DateTime from 'effect/DateTime'
 import * as Option from 'effect/Option'
@@ -45,11 +44,10 @@ import {
   untrackedPaths,
   type TrackedChange,
 } from './workspace-git.ts'
-import { regularFileDigest } from './workspace-platform.ts'
+import { regularFileDigest, sensitiveName } from './workspace-platform.ts'
 import { observeDevice } from './workspace-identity.ts'
 
-export const sha256Hex = (bytes: Uint8Array | string): string =>
-  createHash('sha256').update(bytes).digest('hex')
+export { sensitiveName, sha256Hex } from './workspace-platform.ts'
 
 export interface GitHubPullRequest {
   readonly merged: boolean
@@ -583,56 +581,6 @@ export interface Inventory {
   readonly files: readonly InventoryFile[]
   readonly untracked: readonly string[]
   readonly ignored: number
-}
-
-const SENSITIVE_NAMES = new Set([
-  '.env',
-  '.netrc',
-  '.npmrc',
-  '.pypirc',
-  '.git-credentials',
-  'auth.json',
-  'credentials',
-  'credentials.json',
-  'secrets.json',
-  'id_rsa',
-  'id_dsa',
-  'id_ecdsa',
-  'id_ed25519',
-])
-const SENSITIVE_SUFFIXES = [
-  '.pem',
-  '.key',
-  '.p12',
-  '.pfx',
-  '.jks',
-  '.keystore',
-  '.keychain',
-  '.keychain-db',
-  '.gpg',
-  '.asc',
-  '.kdbx',
-  '.mobileprovision',
-  '.p8',
-]
-const SENSITIVE_PARTS = [
-  'secret',
-  'password',
-  'passwd',
-  'token',
-  'credential',
-  'private_key',
-  'privatekey',
-]
-
-export const sensitiveName = (relativePath: string): boolean => {
-  const name = basename(relativePath).toLowerCase()
-  if (SENSITIVE_NAMES.has(name) || name.startsWith('.env.') || name.startsWith('id_rsa'))
-    return true
-  if (SENSITIVE_SUFFIXES.some(suffix => name.endsWith(suffix))) return true
-  if (relativePath.split('/').some(part => part === '.ssh' || part === '.aws' || part === '.gnupg'))
-    return true
-  return SENSITIVE_PARTS.some(part => name.includes(part))
 }
 
 const formatErrnoDetail = (errCode: number): string => {

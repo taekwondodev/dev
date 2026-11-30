@@ -1,6 +1,6 @@
 import { lstatSync, readdirSync } from 'node:fs'
 import { join, resolve as resolvePath } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
+import type * as Sqlite from 'node:sqlite'
 import * as Cause from 'effect/Cause'
 import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
@@ -12,10 +12,11 @@ import * as Schema from 'effect/Schema'
 import type * as Pi from '@earendil-works/pi-coding-agent'
 import { verbCompletions } from './command-completions.ts'
 import { executeWork, factsOf, outcomeView } from './work-actions.ts'
-import { WorkOwner, BACKGROUND_WORK_CLOSED } from './work-controller.ts'
 import {
   asSessionId,
+  BACKGROUND_WORK_CLOSED,
   WorkError,
+  WorkOwner,
   WorkPersistenceError,
   workResultOutputSchema,
   type AttemptId,
@@ -262,9 +263,11 @@ const canDeferWorkStore = (dataHome: string, sessionId: string): boolean => {
   for (const sidecar of [`${dbPath}-wal`, `${dbPath}-shm`, `${dbPath}-journal`]) {
     if (!isSafeSidecarOrMissing(sidecar)) return false
   }
-  let db: DatabaseSync | undefined
+  let db: Sqlite.DatabaseSync | undefined
   try {
-    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 0, allowExtension: false })
+    const sqlite = process.getBuiltinModule('node:sqlite') as typeof Sqlite | undefined
+    if (sqlite === undefined) return false
+    db = new sqlite.DatabaseSync(dbPath, { readOnly: true, timeout: 0, allowExtension: false })
     const integrity = db.prepare('PRAGMA quick_check(1)').get() as
       | { readonly quick_check?: unknown }
       | undefined
@@ -348,85 +351,97 @@ export const createWorkExtension = ({
   const quietLedger = makeQuietLedger()
   const handoffRefusals = new Set<string>()
 
-  const ownerRuntime = (
+  const currentOwner = (): OwnerState | undefined => sessionOwner
+
+  const ownerRuntime = Effect.fnUntraced(function* (
     ctx: Pi.ExtensionContext
-  ): Effect.Effect<ManagedRuntime.ManagedRuntime<WorkOwner, WorkSetupError>, WorkError> =>
-    Effect.try({
-      try: () => {
-        if (sessionOwner?._tag === 'closed')
-          throw new WorkError({ message: BACKGROUND_WORK_CLOSED })
-        if (sessionOwner?._tag === 'unavailable')
-          throw new WorkError({ message: sessionOwner.message })
-        const sessionId = asSessionId(ctx.sessionManager.getSessionId())
-        if (sessionOwner === undefined) {
-          const wake = Latch.makeUnsafe()
-          const runtime = ManagedRuntime.make(
-            Layer.effectDiscard(deliverOutcomes(wake)).pipe(
-              Layer.provideMerge(
-                WorkOwner.layer({
-                  dataHome,
-                  profile,
-                  cwd: ctx.cwd,
-                  sessionId,
-                  workspace: {
-                    lifecycle: workspace.lifecycle,
-                    attachment: workspace.attachment,
-                    requestHandoff: handoff =>
-                      workspace.requestHandoff(handoff, workspace.attachment, context ?? ctx),
-                  },
-                  ...(childEntry === undefined ? {} : { childEntry }),
-                  ...(piRelease === undefined ? {} : { piRelease }),
-                  ...(quietAfterMs === undefined ? {} : { quietAfterMs }),
-                  onQuiet: change => {
-                    if (
-                      context?.sessionManager.getSessionId() !== sessionId ||
-                      sessionOwner?._tag !== 'active' ||
-                      sessionOwner.runtime !== runtime
-                    )
-                      return
-                    if (change.kind === 'resumed') quietLedger.invalidate(change.id)
-                    else quietLedger.quiet(change.id, change.taskId, change.since)
-                    scheduleView(false)
-                    onReactivationChange()
-                    if (change.kind === 'quiet') deliverQuiet(change.id)
-                  },
-                  onChange: () => {
-                    scheduleView(true)
-                    onReactivationChange()
-                  },
-                  onLive: () => scheduleView(false),
-                  onExhaust: () => {
-                    retryBeforeExhaustion ??= session?.settingsManager.getRetryEnabled()
-                    session?.settingsManager.applyOverrides({ retry: { enabled: false } })
-                    scheduleView(true)
-                  },
-                  onOutcome: attempt => {
-                    if (
-                      context?.sessionManager.getSessionId() !== sessionId ||
-                      sessionOwner?._tag !== 'active' ||
-                      sessionOwner.runtime !== runtime
-                    )
-                      return
-                    quietLedger.invalidate(attempt.id)
-                    pending.set(attempt.id, { attempt, publication: { state: 'ready' } })
-                    scheduleDelivery()
-                  },
-                })
-              )
+  ): Effect.fn.Return<ManagedRuntime.ManagedRuntime<WorkOwner, WorkSetupError>, WorkError> {
+    const existing = currentOwner()
+    if (existing?._tag === 'closed')
+      return yield* new WorkError({ message: BACKGROUND_WORK_CLOSED })
+    if (existing?._tag === 'unavailable') return yield* new WorkError({ message: existing.message })
+    const sessionId = yield* Effect.try({
+      try: () => asSessionId(ctx.sessionManager.getSessionId()),
+      catch: cause => new WorkError({ message: errorText(cause), cause }),
+    })
+    if (existing === undefined) {
+      const { workOwnerLayer } = yield* Effect.tryPromise({
+        try: () => import('./work-controller.ts'),
+        catch: cause => new WorkError({ message: errorText(cause), cause }),
+      })
+      const afterLoad = currentOwner()
+      if (afterLoad?._tag === 'closed')
+        return yield* new WorkError({ message: BACKGROUND_WORK_CLOSED })
+      if (afterLoad?._tag === 'unavailable')
+        return yield* new WorkError({ message: afterLoad.message })
+      if (afterLoad === undefined) {
+        const wake = Latch.makeUnsafe()
+        const runtime = ManagedRuntime.make(
+          Layer.effectDiscard(deliverOutcomes(wake)).pipe(
+            Layer.provideMerge(
+              workOwnerLayer({
+                dataHome,
+                profile,
+                cwd: ctx.cwd,
+                sessionId,
+                workspace: {
+                  lifecycle: workspace.lifecycle,
+                  attachment: workspace.attachment,
+                  requestHandoff: handoff =>
+                    workspace.requestHandoff(handoff, workspace.attachment, context ?? ctx),
+                },
+                ...(childEntry === undefined ? {} : { childEntry }),
+                ...(piRelease === undefined ? {} : { piRelease }),
+                ...(quietAfterMs === undefined ? {} : { quietAfterMs }),
+                onQuiet: change => {
+                  if (
+                    context?.sessionManager.getSessionId() !== sessionId ||
+                    sessionOwner?._tag !== 'active' ||
+                    sessionOwner.runtime !== runtime
+                  )
+                    return
+                  if (change.kind === 'resumed') quietLedger.invalidate(change.id)
+                  else quietLedger.quiet(change.id, change.taskId, change.since)
+                  scheduleView(false)
+                  onReactivationChange()
+                  if (change.kind === 'quiet') deliverQuiet(change.id)
+                },
+                onChange: () => {
+                  scheduleView(true)
+                  onReactivationChange()
+                },
+                onLive: () => scheduleView(false),
+                onExhaust: () => {
+                  retryBeforeExhaustion ??= session?.settingsManager.getRetryEnabled()
+                  session?.settingsManager.applyOverrides({ retry: { enabled: false } })
+                  scheduleView(true)
+                },
+                onOutcome: attempt => {
+                  if (
+                    context?.sessionManager.getSessionId() !== sessionId ||
+                    sessionOwner?._tag !== 'active' ||
+                    sessionOwner.runtime !== runtime
+                  )
+                    return
+                  quietLedger.invalidate(attempt.id)
+                  pending.set(attempt.id, { attempt, publication: { state: 'ready' } })
+                  scheduleDelivery()
+                },
+              })
             )
           )
-          sessionOwner = { _tag: 'active', sessionId, runtime, wake }
-        }
-        if (sessionOwner.sessionId !== sessionId)
-          throw new WorkError({
-            message: 'Background work is unavailable in this conversation',
-          })
-        context = ctx
-        return sessionOwner.runtime
-      },
-      catch: cause =>
-        cause instanceof WorkError ? cause : new WorkError({ message: errorText(cause), cause }),
-    })
+        )
+        sessionOwner = { _tag: 'active', sessionId, runtime, wake }
+      }
+    }
+    const active = currentOwner()
+    if (active?._tag !== 'active' || active.sessionId !== sessionId)
+      return yield* new WorkError({
+        message: 'Background work is unavailable in this conversation',
+      })
+    context = ctx
+    return active.runtime
+  })
 
   const runOwned = <A>(
     ctx: Pi.ExtensionContext,

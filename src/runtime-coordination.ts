@@ -14,7 +14,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs'
-import { join, relative, resolve, sep } from 'node:path'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import * as Effect from 'effect/Effect'
 import * as Predicate from 'effect/Predicate'
 import * as Schema from 'effect/Schema'
@@ -22,18 +22,22 @@ import * as Semaphore from 'effect/Semaphore'
 import type * as Scope from 'effect/Scope'
 import { INSTALLATION_ROOT } from './installation-root.ts'
 import { native as nativeAddon } from './native.ts'
-import { canonicalConversationFile, conversationFileSlot, isWithin } from './workspace-paths.ts'
-import { WorkspaceAuthority } from './workspace-authority.ts'
-import { defaultAuthorityRoot } from './workspace-authority-root.ts'
+import {
+  canonicalConversationFile,
+  canonicalPath,
+  conversationFileSlot,
+  isWithin,
+  lstatIfExists,
+} from './workspace-platform.ts'
+import type { WorkspaceAuthority } from './workspace-authority.ts'
+import { authorityPaths, defaultAuthorityRoot } from './workspace-authority-root.ts'
 import {
   acquireConversationFileGate,
   acquirePathGates,
   MOMENTARY_HOLD_WAIT_MS,
   type GateRelease,
 } from './workspace-gates.ts'
-import { WorkspaceId } from './workspace-domain.ts'
-import { getWorkspace } from './workspace-records.ts'
-import { observePhysicalIdentity } from './workspace-identity.ts'
+import { invalid, unavailable, WorkspaceId } from './workspace-domain.ts'
 import { errorText } from './error-text.ts'
 
 export class CoordinationError extends Schema.TaggedError<
@@ -51,6 +55,7 @@ export interface ConversationClaim {
 
 export interface RuntimeLease {
   readonly release: Effect.Effect<void, CoordinationError>
+  readonly prepare: Effect.Effect<void, CoordinationError>
   readonly creating: <A, E, R>(
     operation: Effect.Effect<A, E, R>
   ) => Effect.Effect<A, E | CoordinationError, R>
@@ -68,59 +73,93 @@ export interface CoordinationOptions {
   readonly namespacePath?: string
 }
 
-const sourcePresence = (options: CoordinationOptions): GateRelease => {
-  const source = realpathSync(options.installationPath ?? installationPath)
-  const authority = new WorkspaceAuthority(options.namespacePath ?? defaultAuthorityRoot())
-  const { paths } = authority
-  if (!isWithin(paths.worktrees, source)) {
-    authority.close()
-    return () => {}
-  }
-  const [repository, workspace] = relative(paths.worktrees, source).split(sep)
-  if (!Schema.is(WorkspaceId)(repository) || !Schema.is(WorkspaceId)(workspace))
-    throw new CoordinationError({
-      message: 'Dev cannot identify the worktree it is installed in',
-    })
-  const root = join(paths.worktrees, repository, workspace)
-  const before = lstatSync(root, { bigint: true })
-  let release: GateRelease | undefined
-  try {
-    if (authority.inspectExisting() === undefined)
-      throw new CoordinationError({ message: "Dev's checkout records are unavailable" })
-    release = acquirePathGates(authority.paths, root, 'reader').use
-    const after = observePhysicalIdentity(root)
-    if (before.dev !== BigInt(after.device) || String(before.ino) !== after.identity.inode)
-      throw new CoordinationError({
-        message: 'The worktree dev is installed in changed during startup',
+const toCoordinationError = (cause: unknown): CoordinationError =>
+  cause instanceof CoordinationError
+    ? cause
+    : new CoordinationError({
+        message: errorText(cause),
+        cause,
       })
-    const db = authority.openShard(repository)
-    try {
-      const recorded = getWorkspace(db, workspace)
-      if (
-        recorded === undefined ||
-        recorded.status !== 'ready' ||
-        recorded.origin !== 'managed' ||
-        recorded.path !== root ||
-        recorded.physical.volumeUuid !== after.identity.volumeUuid ||
-        recorded.physical.inode !== after.identity.inode
-      )
-        throw new CoordinationError({
-          message: "The worktree dev is installed in no longer matches dev's record",
-        })
-    } finally {
-      db.close()
-    }
-    const held = release
-    return () => {
-      held()
-      authority.close()
-    }
-  } catch (cause) {
-    release?.()
-    authority.close()
-    throw cause
-  }
+
+const canonicalAuthorityRoot = (requested: string): string => {
+  if (!isAbsolute(requested)) invalid('Dev storage needs an absolute path')
+  const absolute = resolve(requested)
+  if (lstatIfExists(absolute)?.isSymbolicLink())
+    unavailable(`Dev storage cannot be a symlink: ${absolute}`)
+  return canonicalPath(absolute).path
 }
+
+const sourcePresence = Effect.fnUntraced(function* (
+  options: CoordinationOptions
+): Effect.fn.Return<GateRelease, CoordinationError> {
+  const checked = yield* native(() => {
+    const source = realpathSync(options.installationPath ?? installationPath)
+    const namespaceRoot = canonicalAuthorityRoot(options.namespacePath ?? defaultAuthorityRoot())
+    const paths = authorityPaths(namespaceRoot)
+    return { source, namespaceRoot, paths, inside: isWithin(paths.worktrees, source) }
+  })
+  if (!checked.inside) return () => {}
+  const [{ WorkspaceAuthority }, { getWorkspace }, { observePhysicalIdentity }] =
+    yield* Effect.tryPromise({
+      try: () =>
+        Promise.all([
+          import('./workspace-authority.ts'),
+          import('./workspace-records.ts'),
+          import('./workspace-identity.ts'),
+        ]),
+      catch: toCoordinationError,
+    })
+  return yield* native(() => {
+    const authority = new WorkspaceAuthority(checked.namespaceRoot)
+    const { paths } = authority
+    const [repository, workspace] = relative(paths.worktrees, checked.source).split(sep)
+    if (!Schema.is(WorkspaceId)(repository) || !Schema.is(WorkspaceId)(workspace)) {
+      authority.close()
+      throw new CoordinationError({
+        message: 'Dev cannot identify the worktree it is installed in',
+      })
+    }
+    const root = join(paths.worktrees, repository, workspace)
+    const before = lstatSync(root, { bigint: true })
+    let release: GateRelease | undefined
+    try {
+      if (authority.inspectExisting() === undefined)
+        throw new CoordinationError({ message: "Dev's checkout records are unavailable" })
+      release = acquirePathGates(authority.paths, root, 'reader').use
+      const after = observePhysicalIdentity(root)
+      if (before.dev !== BigInt(after.device) || String(before.ino) !== after.identity.inode)
+        throw new CoordinationError({
+          message: 'The worktree dev is installed in changed during startup',
+        })
+      const db = authority.openShard(repository)
+      try {
+        const recorded = getWorkspace(db, workspace)
+        if (
+          recorded === undefined ||
+          recorded.status !== 'ready' ||
+          recorded.origin !== 'managed' ||
+          recorded.path !== root ||
+          recorded.physical.volumeUuid !== after.identity.volumeUuid ||
+          recorded.physical.inode !== after.identity.inode
+        )
+          throw new CoordinationError({
+            message: "The worktree dev is installed in no longer matches dev's record",
+          })
+      } finally {
+        db.close()
+      }
+      const held = release
+      return () => {
+        held()
+        authority.close()
+      }
+    } catch (cause) {
+      release?.()
+      authority.close()
+      throw cause
+    }
+  })
+})
 const LOCK_MARKER = 'dev-lock\n'
 const MAX_VALIDATED_COORDINATION_LOCKS = 512
 const validatedCoordinationLocks = new Set<string>()
@@ -159,6 +198,7 @@ const publishLockFile = (path: string): void => {
   if (existsSync(path)) return
   const candidate = `${path}.${randomUUID()}.tmp`
   let fd: number | undefined
+  let renamed = false
   try {
     fd = openSync(
       candidate,
@@ -168,10 +208,10 @@ const publishLockFile = (path: string): void => {
     writeFileSync(fd, LOCK_MARKER, 'utf8')
     closeSync(fd)
     fd = undefined
-    nativeAddon().renameExclusive(candidate, path)
+    renamed = nativeAddon().renameExclusive(candidate, path)
   } finally {
     if (fd !== undefined) closeSync(fd)
-    rmSync(candidate, { force: true })
+    if (!renamed) rmSync(candidate, { force: true })
   }
 }
 
@@ -283,18 +323,18 @@ const retireConversationLocks = (root: string): void => {
 export const purgeConversationLocks = (
   options: CoordinationOptions = {}
 ): Effect.Effect<void, CoordinationError> =>
-  native(() => {
-    const releaseSource = sourcePresence(options)
-    try {
-      const root = prepareCoordination(options)
-      retireConversationLocks(root)
-      for (const entry of readdirSync(root, { withFileTypes: true }))
-        if (entry.isDirectory() && RETIRED_CONVERSATION_LOCKS.test(entry.name))
-          rmSync(join(root, entry.name), { recursive: true, force: true })
-    } finally {
-      releaseSource()
-    }
-  })
+  Effect.acquireUseRelease(
+    sourcePresence(options),
+    () =>
+      native(() => {
+        const root = prepareCoordination(options)
+        retireConversationLocks(root)
+        for (const entry of readdirSync(root, { withFileTypes: true }))
+          if (entry.isDirectory() && RETIRED_CONVERSATION_LOCKS.test(entry.name))
+            rmSync(join(root, entry.name), { recursive: true, force: true })
+      }),
+    releaseSource => Effect.sync(releaseSource)
+  )
 
 export const holdConversationInventory = (
   authority: WorkspaceAuthority,
@@ -313,37 +353,51 @@ export const holdConversationInventory = (
   }
 }
 
-const makeRuntimeLease = (dataHome: string, options: CoordinationOptions): RuntimeLease => {
-  const releaseSource = sourcePresence(options)
-  let root: string
-  let home: string
-  let releaseInstallation: GateRelease
-  let fileAuthority: WorkspaceAuthority
-  try {
-    root = prepareCoordination(options)
-    mkdirSync(dataHome, { recursive: true, mode: 0o700 })
-    home = realpathSync.native(dataHome)
-    releaseInstallation = lockFile(
-      join(root, 'installation.lock'),
-      true,
-      'Dev maintenance is active; retry after it finishes.',
-      true,
-      MOMENTARY_HOLD_WAIT_MS
-    )
+const makeRuntimeLease = Effect.fnUntraced(function* (
+  dataHome: string,
+  options: CoordinationOptions
+): Effect.fn.Return<RuntimeLease, CoordinationError> {
+  const releaseSource = yield* sourcePresence(options)
+  const { root, home, releaseInstallation } = yield* native(() => {
     try {
-      fileAuthority = new WorkspaceAuthority(options.namespacePath ?? defaultAuthorityRoot())
+      const coordinationRoot = prepareCoordination(options)
+      mkdirSync(dataHome, { recursive: true, mode: 0o700 })
+      const resolvedHome = realpathSync.native(dataHome)
+      const installation = lockFile(
+        join(coordinationRoot, 'installation.lock'),
+        true,
+        'Dev maintenance is active; retry after it finishes.',
+        true,
+        MOMENTARY_HOLD_WAIT_MS
+      )
+      return { root: coordinationRoot, home: resolvedHome, releaseInstallation: installation }
     } catch (cause) {
-      releaseInstallation()
+      releaseSource()
       throw cause
     }
-  } catch (cause) {
-    releaseSource()
-    throw cause
-  }
+  })
+  let fileAuthority: WorkspaceAuthority | undefined
   const claims = new Map<string, () => void>()
   const navigation = Semaphore.makeUnsafe(1)
   let admitted = true
   let closed = false
+  const assertOpen = (): void => {
+    if (closed || !admitted)
+      throw new CoordinationError({ message: 'Dev runtime ownership has closed' })
+  }
+  const getFileAuthority = Effect.gen(function* () {
+    yield* native(assertOpen)
+    if (fileAuthority !== undefined) return fileAuthority
+    const { WorkspaceAuthority } = yield* Effect.tryPromise({
+      try: () => import('./workspace-authority.ts'),
+      catch: toCoordinationError,
+    })
+    return yield* native(() => {
+      assertOpen()
+      fileAuthority ??= new WorkspaceAuthority(options.namespacePath ?? defaultAuthorityRoot())
+      return fileAuthority
+    })
+  })
   const keys = (conversation: ConversationClaim): readonly string[] => [
     `file:${canonicalConversation(conversation.path)}`,
     ...(conversation.sessionId === undefined ? [] : [`session:${home}:${conversation.sessionId}`]),
@@ -363,49 +417,64 @@ const makeRuntimeLease = (dataHome: string, options: CoordinationOptions): Runti
   }
   const creating = <A, E, R>(operation: Effect.Effect<A, E, R>) =>
     Effect.acquireUseRelease(
-      native(() => holdConversationInventory(fileAuthority, home, 'reader')),
+      Effect.flatMap(getFileAuthority, authority =>
+        native(() => {
+          assertOpen()
+          return holdConversationInventory(authority, home, 'reader')
+        })
+      ),
       () => operation,
       release => Effect.sync(release)
     )
+  const prepare = Effect.flatMap(getFileAuthority, authority =>
+    native(() => {
+      assertOpen()
+      if (existsSync(authority.paths.protocol) && existsSync(authority.paths.catalog))
+        authority.initialize()
+    })
+  )
   return {
+    prepare,
     creating,
     protect: conversation =>
-      native(() => {
-        if (!admitted) throw new Error('Dev runtime ownership has closed')
-        privateDirectory(join(root, 'conversations'))
-        const retained = new Set(claims.keys())
-        try {
-          for (const key of keys(conversation)) {
-            if (claims.has(key)) continue
-            const name = createHash('sha256').update(key).digest('hex')
-            const releaseLocal = lockFile(
-              join(root, 'conversations', `${name}.lock`),
-              false,
-              `This conversation is already open in another dev session: ${conversation.path}`
-            )
-            try {
-              fileAuthority.initialize()
-              const releaseFile = key.startsWith('file:')
-                ? acquireConversationFileGate(
-                    fileAuthority.paths,
-                    canonicalConversation(conversation.path),
-                    false
-                  )
-                : undefined
-              claims.set(key, () => {
-                releaseFile?.()
+      Effect.flatMap(getFileAuthority, authority =>
+        native(() => {
+          if (!admitted) throw new Error('Dev runtime ownership has closed')
+          privateDirectory(join(root, 'conversations'))
+          const retained = new Set(claims.keys())
+          try {
+            for (const key of keys(conversation)) {
+              if (claims.has(key)) continue
+              const name = createHash('sha256').update(key).digest('hex')
+              const releaseLocal = lockFile(
+                join(root, 'conversations', `${name}.lock`),
+                false,
+                `This conversation is already open in another dev session: ${conversation.path}`
+              )
+              try {
+                authority.initialize()
+                const releaseFile = key.startsWith('file:')
+                  ? acquireConversationFileGate(
+                      authority.paths,
+                      canonicalConversation(conversation.path),
+                      false
+                    )
+                  : undefined
+                claims.set(key, () => {
+                  releaseFile?.()
+                  releaseLocal()
+                })
+              } catch (cause) {
                 releaseLocal()
-              })
-            } catch (cause) {
-              releaseLocal()
-              throw cause
+                throw cause
+              }
             }
+          } catch (cause) {
+            releaseExcept(retained)
+            throw cause
           }
-        } catch (cause) {
-          releaseExcept(retained)
-          throw cause
-        }
-      }),
+        })
+      ),
     navigate: (operation, current) =>
       navigation.withPermit(
         creating(
@@ -429,22 +498,24 @@ const makeRuntimeLease = (dataHome: string, options: CoordinationOptions): Runti
         }
       }
       runStep(() => releaseExcept(new Set()))
-      runStep(() => fileAuthority.close())
+      if (fileAuthority !== undefined) {
+        const authority = fileAuthority
+        runStep(() => authority.close())
+      }
       runStep(releaseInstallation)
       runStep(releaseSource)
       if (failures.length === 1) throw failures[0]
       if (failures.length > 1) throw new AggregateError(failures, 'Cannot release runtime lease')
     }),
   }
-}
+})
 
 export const acquireRuntime = (
   dataHome: string,
   options: CoordinationOptions = {}
 ): Effect.Effect<RuntimeLease, CoordinationError, Scope.Scope> =>
-  Effect.acquireRelease(
-    native(() => makeRuntimeLease(dataHome, options)),
-    lease => lease.release.pipe(Effect.orDie)
+  Effect.acquireRelease(makeRuntimeLease(dataHome, options), lease =>
+    lease.release.pipe(Effect.orDie)
   )
 
 export const acquireCleanupRuntime = (
@@ -452,37 +523,49 @@ export const acquireCleanupRuntime = (
   options: CoordinationOptions = {}
 ): Effect.Effect<void, CoordinationError, Scope.Scope> =>
   Effect.acquireRelease(
-    native(() => {
-      const releaseSource = sourcePresence(options)
-      const authority = new WorkspaceAuthority(options.namespacePath ?? defaultAuthorityRoot())
-      let releaseInstallation: GateRelease | undefined
-      try {
-        const root = prepareCoordination(options)
-        releaseInstallation = lockFile(
-          join(root, 'installation.lock'),
-          true,
-          'Installation maintenance is active'
+    Effect.gen(function* () {
+      const releaseSource = yield* sourcePresence(options)
+      const { WorkspaceAuthority } = yield* Effect.tryPromise({
+        try: () => import('./workspace-authority.ts'),
+        catch: toCoordinationError,
+      }).pipe(
+        Effect.tapError(() =>
+          Effect.sync(() => {
+            releaseSource()
+          })
         )
-        authority.initialize()
-        const gates = acquirePathGates(
-          authority.paths,
-          join(realpathSync(dataHome), '.cleanup'),
-          'removal'
-        )
-        const installation = releaseInstallation
-        return () => {
-          gates.writer?.()
-          gates.use()
+      )
+      return yield* native(() => {
+        const authority = new WorkspaceAuthority(options.namespacePath ?? defaultAuthorityRoot())
+        let releaseInstallation: GateRelease | undefined
+        try {
+          const root = prepareCoordination(options)
+          releaseInstallation = lockFile(
+            join(root, 'installation.lock'),
+            true,
+            'Installation maintenance is active'
+          )
+          authority.initialize()
+          const gates = acquirePathGates(
+            authority.paths,
+            join(realpathSync(dataHome), '.cleanup'),
+            'removal'
+          )
+          const installation = releaseInstallation
+          return () => {
+            gates.writer?.()
+            gates.use()
+            authority.close()
+            installation()
+            releaseSource()
+          }
+        } catch (cause) {
           authority.close()
-          installation()
+          releaseInstallation?.()
           releaseSource()
+          throw cause
         }
-      } catch (cause) {
-        authority.close()
-        releaseInstallation?.()
-        releaseSource()
-        throw cause
-      }
+      })
     }),
     release => Effect.sync(release)
   ).pipe(Effect.asVoid)
@@ -491,23 +574,25 @@ export const acquireMaintenance = (
   options: CoordinationOptions = {}
 ): Effect.Effect<void, CoordinationError, Scope.Scope> =>
   Effect.acquireRelease(
-    native(() => {
-      const releaseSource = sourcePresence(options)
-      try {
-        const root = prepareCoordination(options)
-        const releaseDatabase = lockFile(
-          join(root, 'installation.lock'),
-          false,
-          'Dev sessions or another maintenance operation are active; stop them before updating or rolling back.'
-        )
-        return () => {
-          releaseDatabase()
+    Effect.gen(function* () {
+      const releaseSource = yield* sourcePresence(options)
+      return yield* native(() => {
+        try {
+          const root = prepareCoordination(options)
+          const releaseDatabase = lockFile(
+            join(root, 'installation.lock'),
+            false,
+            'Dev sessions or another maintenance operation are active; stop them before updating or rolling back.'
+          )
+          return () => {
+            releaseDatabase()
+            releaseSource()
+          }
+        } catch (cause) {
           releaseSource()
+          throw cause
         }
-      } catch (cause) {
-        releaseSource()
-        throw cause
-      }
+      })
     }),
     release => native(release).pipe(Effect.orDie)
   ).pipe(Effect.asVoid)

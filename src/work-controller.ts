@@ -2,7 +2,6 @@ import * as NodeChildProcessSpawner from '@effect/platform-node/NodeChildProcess
 import * as NodeFileSystem from '@effect/platform-node/NodeFileSystem'
 import * as NodePath from '@effect/platform-node/NodePath'
 import * as Clock from 'effect/Clock'
-import * as Context from 'effect/Context'
 import * as Deferred from 'effect/Deferred'
 import * as Duration from 'effect/Duration'
 import * as Effect from 'effect/Effect'
@@ -21,9 +20,11 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import type { Writable } from 'node:stream'
 import {
+  BACKGROUND_WORK_CLOSED,
   WorkDispatchError,
   WorkError,
   WorkHandoffRequired,
+  WorkOwner,
   WorkPersistenceError,
   WorkProtocolError,
   WorkSetupError,
@@ -105,7 +106,7 @@ import {
   type WorkspaceOperation,
 } from './workspace-domain.ts'
 import { SWITCH_REQUESTED, switchNotRequested, type SwitchRequest } from './workspace-model-text.ts'
-import { makeOwnerBootstrap } from './web-browser-owner.ts'
+import type { makeOwnerBootstrap } from './web-browser-owner.ts'
 import { errorText } from './error-text.ts'
 import { QUIET_AFTER_MS, watchQuiet, type QuietChange } from './work-quiet.ts'
 
@@ -526,40 +527,38 @@ const refuseStaleRequest = (job: Job, raw: unknown): Effect.Effect<void> => {
   return Effect.ignore(sendIpc(child, refusal))
 }
 
-export class WorkOwner extends Context.Service<WorkOwner, WorkOwnerService>()(
-  'dev/work/WorkOwner'
-) {
-  static readonly layer = (options: WorkOwnerOptions): Layer.Layer<WorkOwner, WorkSetupError> =>
-    Layer.effect(
-      WorkOwner,
-      Effect.acquireRelease(makeWorkOwner(options), owner =>
-        owner.close('session scope closed').pipe(Effect.orDie)
+export { BACKGROUND_WORK_CLOSED, WorkOwner } from './work-domain.ts'
+
+export const workOwnerLayer = (options: WorkOwnerOptions): Layer.Layer<WorkOwner, WorkSetupError> =>
+  Layer.effect(
+    WorkOwner,
+    Effect.acquireRelease(makeWorkOwner(options), owner =>
+      owner.close('session scope closed').pipe(Effect.orDie)
+    )
+  ).pipe(
+    Layer.provide(
+      Layer.unwrap(
+        Effect.sync(() =>
+          WorkStore.layer(
+            options.dataHome,
+            asSessionId(requiredString(options.sessionId, 'Session identity'))
+          )
+        )
+      ).pipe(
+        Layer.catch(cause =>
+          Layer.effect(
+            WorkStore,
+            Effect.fail(new WorkSetupError({ message: errorText(cause), cause }))
+          )
+        )
       )
-    ).pipe(
-      Layer.provide(
-        Layer.unwrap(
-          Effect.sync(() =>
-            WorkStore.layer(
-              options.dataHome,
-              asSessionId(requiredString(options.sessionId, 'Session identity'))
-            )
-          )
-        ).pipe(
-          Layer.catch(cause =>
-            Layer.effect(
-              WorkStore,
-              Effect.fail(new WorkSetupError({ message: errorText(cause), cause }))
-            )
-          )
-        )
-      ),
-      Layer.provide(
-        NodeChildProcessSpawner.layer.pipe(
-          Layer.provideMerge(Layer.mergeAll(NodeFileSystem.layer, NodePath.layer))
-        )
+    ),
+    Layer.provide(
+      NodeChildProcessSpawner.layer.pipe(
+        Layer.provideMerge(Layer.mergeAll(NodeFileSystem.layer, NodePath.layer))
       )
     )
-}
+  )
 
 class LaunchCancelledError extends Error {
   readonly reason: string
@@ -583,8 +582,6 @@ const STOPPED_BY_STARTING_AGENT = 'stopped by the agent that started it'
 
 const pidReuseDuringCleanupText = (detail: string): string =>
   `${detail}: PID reused; cleanup not confirmed`
-
-export const BACKGROUND_WORK_CLOSED = 'Background work has closed'
 
 const SESSION_CACHE_TTL_MS = 60_000
 
@@ -639,9 +636,19 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
   const onExhaust = options.onExhaust ?? (() => undefined)
   const quietAfterMs = options.quietAfterMs ?? QUIET_AFTER_MS
   const childEntry = options.childEntry ?? PI_CHILD_ENTRY
-  const browserOwner = makeOwnerBootstrap({
-    dataHome,
-    ...(options.browserOwnerEntry === undefined ? {} : { entry: options.browserOwnerEntry }),
+  let browserOwner: ReturnType<typeof makeOwnerBootstrap> | undefined
+  const ensureBrowserOwner = Effect.gen(function* () {
+    if (browserOwner === undefined) {
+      const { makeOwnerBootstrap } = yield* Effect.tryPromise({
+        try: () => import('./web-browser-owner.ts'),
+        catch: toFailure,
+      })
+      browserOwner ??= makeOwnerBootstrap({
+        dataHome,
+        ...(options.browserOwnerEntry === undefined ? {} : { entry: options.browserOwnerEntry }),
+      })
+    }
+    yield* browserOwner.ensure.pipe(Effect.mapError(toFailure))
   })
 
   interface StandbyChild {
@@ -1993,7 +2000,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
                   token.attemptId,
                   Effect.void
                 )
-                yield* browserOwner.ensure.pipe(Effect.mapError(toFailure))
+                yield* ensureBrowserOwner
               })
             )
             yield* Effect.ignore(

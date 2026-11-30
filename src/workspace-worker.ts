@@ -88,6 +88,11 @@ const startEngine = (): WorkspaceEngine | undefined => {
     resolveIdentityGit()
     const started = new WorkspaceEngine(data.root ?? defaultAuthorityRoot())
     send({ type: 'ready' })
+    setImmediate(() => {
+      try {
+        started.warm()
+      } catch {}
+    })
     return started
   } catch (cause) {
     send({ type: 'startup-failure', outcome: outcomeOf(cause), message: errorText(cause) })

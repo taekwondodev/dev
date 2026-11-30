@@ -26,7 +26,7 @@ import type * as Pi from '@earendil-works/pi-coding-agent'
 import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
 import * as Scope from 'effect/Scope'
-import { acquireRuntime } from '../../src/runtime-coordination.ts'
+import { acquireMaintenance, acquireRuntime } from '../../src/runtime-coordination.ts'
 import { loadInstalledPi, makeClaims } from './workspace-check-support.ts'
 import { openLifecycle } from './workspace-test-lifecycle.ts'
 
@@ -1268,6 +1268,44 @@ try {
         }
       }
     )
+  await claim(
+    'a launch during active installation maintenance fails on admission before opening the authority worker or creating the sessions directory, and a released lease refuses later preparation or creation',
+    async () => {
+      const maintenanceScope = Scope.makeUnsafe()
+      const blockedData = join(sandbox, 'maintenance-data')
+      const blockedRoot = join(sandbox, 'maintenance-authority')
+      try {
+        await Effect.runPromise(
+          Scope.provide(maintenanceScope)(
+            acquireMaintenance({ installationPath: sandbox, namespacePath: blockedRoot })
+          )
+        )
+        const refused = await runLauncher(
+          ['--cwd', repo, '--data-home', blockedData, '--profile', profiles.defaultProfile],
+          { REPORT_OPEN: '1', AUTHORITY_ROOT: blockedRoot }
+        )
+        assert.equal(refused.code, 1, refused.stderr)
+        assert.match(refused.stderr, /Dev maintenance is active/, refused.stderr)
+        assert.ok(!refused.stderr.includes('authority opened'), refused.stderr)
+        assert.ok(!existsSync(join(blockedData, 'sessions')), 'sessions directory was not created')
+        assert.ok(!existsSync(blockedRoot), 'authority root was not created')
+      } finally {
+        await Effect.runPromise(Scope.close(maintenanceScope, Exit.void))
+      }
+      const leaseScope = Scope.makeUnsafe()
+      const lease = await Effect.runPromise(
+        Scope.provide(leaseScope)(
+          acquireRuntime(caseHome, { installationPath: sandbox, namespacePath: authorityRoot })
+        )
+      )
+      await Effect.runPromise(Scope.close(leaseScope, Exit.void))
+      await assert.rejects(Effect.runPromise(lease.prepare), /Dev runtime ownership has closed/)
+      await assert.rejects(
+        Effect.runPromise(lease.creating(Effect.void)),
+        /Dev runtime ownership has closed/
+      )
+    }
+  )
   console.log(
     JSON.stringify(
       {

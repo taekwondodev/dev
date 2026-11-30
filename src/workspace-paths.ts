@@ -1,58 +1,21 @@
-import { realpathSync, type Stats, statSync } from 'node:fs'
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { realpathSync, statSync } from 'node:fs'
+import { join, relative, resolve, sep } from 'node:path'
 import { getSystemErrorName } from 'node:util'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
-import { blocked, invalid, requireReview } from './workspace-domain.ts'
-import { lstatIfExists } from './workspace-platform.ts'
+import { blocked, invalid } from './workspace-domain.ts'
+import { isWithin, lstatIfExists } from './workspace-platform.ts'
 import { errorText } from './error-text.ts'
 import { native } from './native.ts'
 import { gitResult } from './workspace-git.ts'
 
-export const isWithin = (root: string, path: string): boolean => {
-  const rel = relative(root, path)
-  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
-}
-
-const slotThrough =
-  (realpath: (path: string) => string) =>
-  (absolute: string, info: Stats | undefined): string =>
-    info === undefined
-      ? resolve(realpath(dirname(absolute)), basename(absolute))
-      : realpath(absolute)
-const canonicalSlot = slotThrough(realpathSync)
-
-export const conversationFileSlot = slotThrough(realpathSync.native)
-
-export const canonicalConversationFile = (file: string): string => {
-  const absolute = resolve(file)
-  return conversationFileSlot(absolute, lstatIfExists(absolute))
-}
-
-export const canonicalPathSlot = (path: string): string => {
-  const absolute = resolve(path)
-  const info = lstatIfExists(absolute)
-  if (info !== undefined && (info.isSymbolicLink() || !info.isDirectory()))
-    requireReview(`Checkout path is not a physical directory: ${absolute}`)
-  if (info === undefined && lstatIfExists(dirname(absolute)) === undefined)
-    return canonicalPath(absolute).path
-  return canonicalSlot(absolute, info)
-}
-
-export const canonicalPath = (
-  absolute: string
-): { readonly path: string; readonly ancestor: string; readonly missing: readonly string[] } => {
-  let ancestor = absolute
-  const missing: string[] = []
-  while (lstatIfExists(ancestor) === undefined) {
-    const parent = dirname(ancestor)
-    if (parent === ancestor) invalid(`Could not verify the write path: ${absolute}`)
-    missing.unshift(basename(ancestor))
-    ancestor = parent
-  }
-  const canonicalAncestor = realpathSync.native(ancestor)
-  return { path: resolve(canonicalAncestor, ...missing), ancestor: canonicalAncestor, missing }
-}
+export {
+  canonicalConversationFile,
+  canonicalPath,
+  canonicalPathSlot,
+  conversationFileSlot,
+  isWithin,
+} from './workspace-platform.ts'
 
 const assertLiteralOperand = (requested: string): void => {
   if (requested.length === 0 || requested.includes('\0')) invalid('Invalid write path')

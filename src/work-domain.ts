@@ -1,4 +1,5 @@
 import { isAbsolute } from 'node:path'
+import * as Context from 'effect/Context'
 import * as Schema from 'effect/Schema'
 import type * as Effect from 'effect/Effect'
 
@@ -603,3 +604,9 @@ export interface WorkOwnerService {
   readonly recover: (exhaustions: number) => Effect.Effect<boolean>
   readonly close: (reason?: string) => Effect.Effect<void, WorkFailure>
 }
+
+export const BACKGROUND_WORK_CLOSED = 'Background work has closed'
+
+export class WorkOwner extends Context.Service<WorkOwner, WorkOwnerService>()(
+  'dev/work/WorkOwner'
+) {}

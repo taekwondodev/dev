@@ -19,7 +19,7 @@ import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import * as Effect from 'effect/Effect'
 import * as ManagedRuntime from 'effect/ManagedRuntime'
-import { WorkOwner } from '../../src/work-controller.ts'
+import { workOwnerLayer } from '../../src/work-controller.ts'
 import { checkChildWorkspace } from '../../src/work-child-workspace.ts'
 import { classifyWriteDestination } from '../../src/workspace-paths.ts'
 import { deferred, makeClaims, ownerEffect } from './workspace-check-support.ts'
@@ -249,7 +249,7 @@ try {
 
     const outcome = deferred<AttemptView>()
     const runtime = ManagedRuntime.make(
-      WorkOwner.layer({
+      workOwnerLayer({
         dataHome,
         cwd: grant.cwd,
         sessionId,
@@ -805,7 +805,7 @@ try {
           })
         )
         const lossyRuntime = ManagedRuntime.make(
-          WorkOwner.layer({
+          workOwnerLayer({
             dataHome,
             cwd: grant.cwd,
             sessionId,
@@ -855,7 +855,7 @@ try {
           })
         )
         const flakyRuntime = ManagedRuntime.make(
-          WorkOwner.layer({
+          workOwnerLayer({
             dataHome,
             cwd: grant.cwd,
             sessionId,
@@ -896,7 +896,7 @@ try {
           )
         )
         const lockedRuntime = ManagedRuntime.make(
-          WorkOwner.layer({
+          workOwnerLayer({
             dataHome,
             cwd: grant.cwd,
             sessionId,
