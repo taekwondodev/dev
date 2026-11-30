@@ -89,7 +89,7 @@ const missingStorageMessage = (
     `1. Stop all dev sessions and maintenance, and back up anything needed in ${join(root, 'artifacts')}.`,
     `2. Run: rm -rf -- ${shellQuote(root)}`,
     '3. Run: git worktree prune (in each repository that had dev-managed worktrees)',
-    '4. Retry. (See docs/private-state.md#discard-obsolete-state)',
+    '4. Retry.',
   ].join('\n')
 }
 

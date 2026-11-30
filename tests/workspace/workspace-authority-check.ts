@@ -3552,12 +3552,27 @@ try {
     'incomplete or missing authority storage ID names missing files and direct reset commands during initialize and inspectExisting',
     async () => {
       const cases = [
-        { name: 'protocol', missing: ['protocol.lock'] },
-        { name: 'catalog', missing: ['catalog.sqlite'] },
-        { name: 'both', missing: ['protocol.lock', 'catalog.sqlite'] },
+        {
+          name: "incomplete it's protocol",
+          missing: ['protocol.lock'],
+          summary: '(protocol.lock is missing)',
+          reset: `Run: rm -rf -- '${sandbox}/incomplete it'\\''s protocol'`,
+        },
+        {
+          name: 'incomplete-catalog',
+          missing: ['catalog.sqlite'],
+          summary: '(catalog.sqlite is missing)',
+          reset: `Run: rm -rf -- '${sandbox}/incomplete-catalog'`,
+        },
+        {
+          name: 'incomplete-both',
+          missing: ['protocol.lock', 'catalog.sqlite'],
+          summary: '(protocol.lock and catalog.sqlite are missing)',
+          reset: `Run: rm -rf -- '${sandbox}/incomplete-both'`,
+        },
       ] as const
       for (const scenario of cases) {
-        const incompleteRoot = join(sandbox, `incomplete-${scenario.name}`)
+        const incompleteRoot = join(sandbox, scenario.name)
         const setupAuthority = new WorkspaceAuthority(incompleteRoot)
         try {
           setupAuthority.initialize()
@@ -3570,10 +3585,9 @@ try {
         const expected = (error: unknown): boolean =>
           error instanceof WorkspaceError &&
           error.outcome === 'review-required' &&
-          scenario.missing.every(file => error.message.includes(file)) &&
-          error.message.includes(`Run: rm -rf -- '${incompleteRoot}'`) &&
-          error.message.includes('Run: git worktree prune') &&
-          error.message.includes('docs/private-state.md#discard-obsolete-state')
+          error.message.includes(`${scenario.summary}: ${incompleteRoot}`) &&
+          error.message.includes(scenario.reset) &&
+          error.message.includes('Run: git worktree prune')
         const inspector = new WorkspaceAuthority(incompleteRoot)
         try {
           assert.throws(() => inspector.inspectExisting(), expected)

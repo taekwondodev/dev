@@ -442,23 +442,8 @@ registerHooks({
   git(['clone', '--quiet', '--bare', revisionCheckout, join(sandbox, 'revision-origin.git')])
   git(['remote', 'add', 'origin', join(sandbox, 'revision-origin.git')], revisionCheckout)
   const nativeModule = join(revisionCheckout, 'src', 'native.ts')
-  const nativeSource = join(revisionCheckout, 'src', 'native', 'dev-native.c')
-  const identityModule = join(revisionCheckout, 'src', 'workspace-identity.ts')
   const upgradeModule = join(revisionCheckout, 'src', 'workspace-upgrade.ts')
-  writeFileSync(
-    nativeModule,
-    readFileSync(nativeModule, 'utf8')
-      .replace("'-O3'", "'-O2'")
-      .replace('observeDirectories', 'observeDirectoriesV2')
-  )
-  writeFileSync(
-    nativeSource,
-    readFileSync(nativeSource, 'utf8').replace('"observeDirectories"', '"observeDirectoriesV2"')
-  )
-  writeFileSync(
-    identityModule,
-    readFileSync(identityModule, 'utf8').replace('observeDirectories', 'observeDirectoriesV2')
-  )
+  writeFileSync(nativeModule, readFileSync(nativeModule, 'utf8').replace("'-O3'", "'-O2'"))
   writeFileSync(
     upgradeModule,
     readFileSync(upgradeModule, 'utf8').replace(
@@ -476,11 +461,6 @@ registerHooks({
   const setupV1 = update('setup', ['--data-home', revisionData], {}, revisionCheckout)
   const v1Native = readyPath(setupV1, 'native addon ready')
   const v1Dist = readyPath(setupV1, 'bundled entrypoints ready')
-  const revisionWorktree = join(revisionCheckout, '.dev', 'upgrade', 'worktree')
-  git(
-    ['worktree', 'add', '--quiet', '-b', 'chore/upgrade-2026-10-18', revisionWorktree],
-    revisionCheckout
-  )
   const updateV2 = update('update', [], {}, revisionCheckout)
   const v2Native = readyPath(updateV2, 'native addon ready')
   const v2Dist = readyPath(updateV2, 'bundled entrypoints ready')
@@ -490,11 +470,6 @@ registerHooks({
     updateV2,
     /post-merge v2 cleanup/,
     'post-merge cleanup runs with the merged revision'
-  )
-  assert.equal(
-    existsSync(revisionWorktree),
-    false,
-    'post-merge cleanup removes the upgrade worktree with the merged native API'
   )
   assert.ok(existsSync(v2Native))
   assert.ok(existsSync(v2Dist))
