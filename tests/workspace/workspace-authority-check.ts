@@ -3548,6 +3548,57 @@ try {
     }
   )
 
+  await claim(
+    'incomplete or missing authority storage ID names missing files and direct reset commands during initialize and inspectExisting',
+    async () => {
+      const cases = [
+        {
+          name: "incomplete it's protocol",
+          missing: ['protocol.lock'],
+          summary: '(protocol.lock is missing)',
+          reset: `Run: rm -rf -- '${sandbox}/incomplete it'\\''s protocol'`,
+        },
+        {
+          name: 'incomplete-catalog',
+          missing: ['catalog.sqlite'],
+          summary: '(catalog.sqlite is missing)',
+          reset: `Run: rm -rf -- '${sandbox}/incomplete-catalog'`,
+        },
+        {
+          name: 'incomplete-both',
+          missing: ['protocol.lock', 'catalog.sqlite'],
+          summary: '(protocol.lock and catalog.sqlite are missing)',
+          reset: `Run: rm -rf -- '${sandbox}/incomplete-both'`,
+        },
+      ] as const
+      for (const scenario of cases) {
+        const incompleteRoot = join(sandbox, scenario.name)
+        const setupAuthority = new WorkspaceAuthority(incompleteRoot)
+        try {
+          setupAuthority.initialize()
+          if (scenario.missing.length === 2)
+            writeFileSync(join(setupAuthority.paths.repos, 'orphan'), 'data\n')
+        } finally {
+          setupAuthority.close()
+        }
+        for (const file of scenario.missing) rmSync(join(incompleteRoot, file))
+        const expected = (error: unknown): boolean =>
+          error instanceof WorkspaceError &&
+          error.outcome === 'review-required' &&
+          error.message.includes(`${scenario.summary}: ${incompleteRoot}`) &&
+          error.message.includes(scenario.reset) &&
+          error.message.includes('Run: git worktree prune')
+        const inspector = new WorkspaceAuthority(incompleteRoot)
+        try {
+          assert.throws(() => inspector.inspectExisting(), expected)
+          assert.throws(() => inspector.initialize(), expected)
+        } finally {
+          inspector.close()
+        }
+      }
+    }
+  )
+
   console.log(
     JSON.stringify(
       { result: 'passed', checks: passed, authorityRoot: root, fixtureRepository: repo },

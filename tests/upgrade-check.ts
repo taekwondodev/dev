@@ -442,7 +442,15 @@ registerHooks({
   git(['clone', '--quiet', '--bare', revisionCheckout, join(sandbox, 'revision-origin.git')])
   git(['remote', 'add', 'origin', join(sandbox, 'revision-origin.git')], revisionCheckout)
   const nativeModule = join(revisionCheckout, 'src', 'native.ts')
+  const upgradeModule = join(revisionCheckout, 'src', 'workspace-upgrade.ts')
   writeFileSync(nativeModule, readFileSync(nativeModule, 'utf8').replace("'-O3'", "'-O2'"))
+  writeFileSync(
+    upgradeModule,
+    readFileSync(upgradeModule, 'utf8').replace(
+      'return removeUpgradeWorktree(authority, claim) + removeCandidate(piCandidate)',
+      String.raw`return removeUpgradeWorktree(authority, claim) + removeCandidate(piCandidate) + 'post-merge v2 cleanup\n'`
+    )
+  )
   writeFileSync(
     join(revisionCheckout, 'src', 'dist-bundle.ts'),
     originalDistBundle.replace('dev-dist-esm-node26', 'dev-dist-esm-node26-v2')
@@ -458,6 +466,11 @@ registerHooks({
   const v2Dist = readyPath(updateV2, 'bundled entrypoints ready')
   assert.notEqual(v2Native, v1Native, 'update builds the native addon with the merged native.ts')
   assert.notEqual(v2Dist, v1Dist, 'the merged revision changes the bundle digest')
+  assert.match(
+    updateV2,
+    /post-merge v2 cleanup/,
+    'post-merge cleanup runs with the merged revision'
+  )
   assert.ok(existsSync(v2Native))
   assert.ok(existsSync(v2Dist))
   assert.deepEqual(readdirSync(join(revisionCheckout, '.dev', 'dist')), [basename(dirname(v2Dist))])

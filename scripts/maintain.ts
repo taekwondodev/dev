@@ -10,6 +10,8 @@ import * as Layer from 'effect/Layer'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
 import * as FetchHttpClient from 'effect/http/FetchHttpClient'
+import * as ChildProcess from 'effect/process/ChildProcess'
+import * as ChildProcessSpawner from 'effect/process/ChildProcessSpawner'
 import { errorText } from '../src/error-text.ts'
 import { defaultDataHome, sessionDir } from '../src/preferences.ts'
 import { acquireMaintenance } from '../src/runtime-coordination.ts'
@@ -141,55 +143,58 @@ const setup = Effect.fnUntraced(
   )
 )
 
-const update = Effect.fnUntraced(
-  function* (options: { readonly remote: string; readonly branch: Option.Option<string> }) {
-    const { remote } = options
-    yield* acquireMaintenance()
-    yield* Effect.mapError(refuseSelectedRelease('update'), reported)
-    const { authority, claim } = yield* Effect.mapError(
-      claimUpgrade(defaultAuthorityRoot()),
-      error => failed('Refusing update', error)
-    )
-    if (!(yield* checkoutIsClean))
-      return yield* new MaintenanceError({
-        message:
-          'Refusing update: dev checkout has local changes. Preserve them explicitly before updating.',
+const UPDATE_HANDOFF_ENV = 'DEV_UPDATE_POST_MERGE'
+
+const runPostMergeUpdate = Effect.fnUntraced(
+  function* (reinstalled: boolean) {
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
+    const args = [
+      join(checkout, 'scripts', 'maintain.ts'),
+      'finish-update',
+      ...(reinstalled ? ['--reinstalled'] : []),
+    ]
+    const handle = yield* spawner.spawn(
+      ChildProcess.make(process.execPath, args, {
+        cwd: checkout,
+        env: { DEV_NATIVE_ADDON: undefined, [UPDATE_HANDOFF_ENV]: '1' },
+        extendEnv: true,
+        stdin: 'ignore',
+        stdout: 'inherit',
+        stderr: 'inherit',
       })
-    const branch = Option.isSome(options.branch)
-      ? options.branch.value
-      : yield* git(['branch', '--show-current'])
-    if (branch === '')
-      return yield* new MaintenanceError({
-        message:
-          'Refusing update: dev checkout is on a detached HEAD. Pass --branch NAME or switch to a branch first.',
-      })
-    yield* git(['fetch', remote, branch])
-    yield* assertPrivateDataProtected(`${remote}/${branch}`)
-    const previous = yield* git(['rev-parse', 'HEAD'])
-    yield* git(['merge', '--ff-only', `${remote}/${branch}`])
-    yield* say(`updated dev checkout from ${remote}/${branch}\n`)
-    const lockfile = yield* run(
-      'git',
-      ['diff', '--quiet', previous, 'HEAD', '--', 'package-lock.json'],
-      {
-        exitCodes: [0, 1],
-      }
     )
-    if (lockfile.exitCode !== 0) {
-      const install = yield* streamed('npm', ['ci', ...npmInstallFlags])
-      if (!install.passed)
-        return yield* new MaintenanceError({
-          message: `Updated the checkout, but npm ci failed; rerun npm ci --ignore-scripts && npm run types:pi:\n${lastLines(install.output, 40)}`,
-        })
+    return yield* handle.exitCode
+  },
+  Effect.scoped,
+  Effect.mapError(cause => failed('Dev updated, but post-merge steps failed', cause))
+)
+
+const finishUpdate = Effect.fnUntraced(
+  function* (options: { readonly reinstalled: boolean }) {
+    const handedOff = yield* Effect.sync(() => {
+      const value = process.env[UPDATE_HANDOFF_ENV] === '1'
+      delete process.env[UPDATE_HANDOFF_ENV]
+      return value
+    })
+    if (!handedOff) yield* acquireMaintenance()
+    if (options.reinstalled) {
       yield* linkPiDeclarations
       yield* say('reinstalled dependencies from the updated package-lock.json\n')
     }
     yield* buildNative
     yield* buildDist
-    const cleanup = yield* Effect.try({
-      try: () => cleanupUpgradeWorkspace(authority, claim, candidateRelease),
-      catch: cause => failed('Dev updated, but upgrade cleanup failed', cause),
-    })
+    const cleanup = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const { authority, claim } = yield* Effect.mapError(
+          claimUpgrade(defaultAuthorityRoot()),
+          cause => failed('Dev updated, but upgrade cleanup failed', cause)
+        )
+        return yield* Effect.try({
+          try: () => cleanupUpgradeWorkspace(authority, claim, candidateRelease),
+          catch: cause => failed('Dev updated, but upgrade cleanup failed', cause),
+        })
+      })
+    )
     yield* say(cleanup)
     const piBefore = yield* Effect.option(resolvePiPackage)
     const pi = yield* streamed('pi', ['update'])
@@ -203,6 +208,64 @@ const update = Effect.fnUntraced(
       (!Option.isSome(piBefore) || piBefore.value.root !== piAfter.value.root)
     )
       yield* linkPiDeclarations
+  },
+  Effect.scoped,
+  Effect.mapError(error =>
+    error._tag === 'MaintenanceError' ? error : failed('Update failed', error)
+  )
+)
+
+const update = Effect.fnUntraced(
+  function* (options: { readonly remote: string; readonly branch: Option.Option<string> }) {
+    const { remote } = options
+    yield* acquireMaintenance()
+    yield* Effect.mapError(refuseSelectedRelease('update'), reported)
+    const reinstalled = yield* Effect.scoped(
+      Effect.gen(function* () {
+        yield* Effect.mapError(claimUpgrade(defaultAuthorityRoot()), error =>
+          failed('Refusing update', error)
+        )
+        if (!(yield* checkoutIsClean))
+          return yield* new MaintenanceError({
+            message:
+              'Refusing update: dev checkout has local changes. Preserve them explicitly before updating.',
+          })
+        const branch = Option.isSome(options.branch)
+          ? options.branch.value
+          : yield* git(['branch', '--show-current'])
+        if (branch === '')
+          return yield* new MaintenanceError({
+            message:
+              'Refusing update: dev checkout is on a detached HEAD. Pass --branch NAME or switch to a branch first.',
+          })
+        yield* git(['fetch', remote, branch])
+        yield* assertPrivateDataProtected(`${remote}/${branch}`)
+        const previous = yield* git(['rev-parse', 'HEAD'])
+        yield* git(['merge', '--ff-only', `${remote}/${branch}`])
+        yield* say(`updated dev checkout from ${remote}/${branch}\n`)
+        const lockfile = yield* run(
+          'git',
+          ['diff', '--quiet', previous, 'HEAD', '--', 'package-lock.json'],
+          {
+            exitCodes: [0, 1],
+          }
+        )
+        if (lockfile.exitCode !== 0) {
+          const install = yield* streamed('npm', ['ci', ...npmInstallFlags])
+          if (!install.passed)
+            return yield* new MaintenanceError({
+              message: `Updated the checkout, but npm ci failed; rerun npm ci --ignore-scripts && npm run types:pi:\n${lastLines(install.output, 40)}`,
+            })
+          return true
+        }
+        return false
+      })
+    )
+    const exitCode = yield* runPostMergeUpdate(reinstalled)
+    if (exitCode !== 0)
+      yield* Effect.sync(() => {
+        process.exitCode = exitCode
+      })
   },
   Effect.scoped,
   Effect.mapError(error =>
@@ -271,6 +334,11 @@ const commandOptions = {
     flags: ['--remote', '--branch'],
     switches: [],
     usage: '--remote NAME or --branch NAME',
+  },
+  'finish-update': {
+    flags: [],
+    switches: ['--reinstalled'],
+    usage: '--reinstalled',
   },
   rollback: { flags: ['--ref'], switches: [], usage: '--ref REF' },
   profile: {
@@ -370,6 +438,12 @@ const dispatch = Effect.fnUntraced(function* (command: string, args: readonly st
       return yield* update({
         remote: Option.getOrElse(remote, () => 'origin'),
         branch: yield* single('--branch', options('--branch')),
+      })
+    }
+    case 'finish-update': {
+      const options = yield* parseOptions('finish-update', args)
+      return yield* finishUpdate({
+        reinstalled: Option.isSome(yield* single('--reinstalled', options('--reinstalled'))),
       })
     }
     case 'rollback': {

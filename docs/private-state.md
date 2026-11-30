@@ -8,7 +8,7 @@ Stop dev runtimes and inventory dev-owned metadata before moving private state. 
 
 ## Discard obsolete state
 
-Follow [AGENTS.md](../AGENTS.md#boundaries) when changing a dev-owned format. Startup validates current layout and identity, refuses damaged or non-canonical storage, and never migrates or resets it.
+Follow [AGENTS.md](../AGENTS.md#boundaries) when changing a dev-owned format, and note any renamed or reshaped dev-owned files in the commit or PR description. Startup validates current layout and identity, refuses damaged or non-canonical storage, and never migrates or resets it.
 
 Stop affected runtimes and maintenance operations before deleting state, then restart on the current code. In particular, unlinking a lock file held by a running process splits ownership across inodes. Leave coordination lock files on disk during normal operation.
 
