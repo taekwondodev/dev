@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { nativeLintFlags, nativeSourcePath, nodeIncludeDirectory } from '../src/native.ts'
 
 const THREAD_UNSAFE_CALLS =
@@ -11,13 +12,271 @@ const PATH_CLONEFILE_CALLS = /\bclonefile(?:at)?\s*\(/g
 const OPEN_CALLS = /\bopen(?:at)?\s*\(([^;{}]+)\)/g
 const NOFOLLOW_AT_CALLS = /\b(?:fchmodat|utimensat)\s*\(([^;{}]+)\)/g
 const FCLONEFILEAT_CALLS = /\bfclonefileat\s*\(([^;{}]+)\)/g
+const C_STRING_OR_PATH_CONSUMERS =
+  /\b(?:strcmp|strncmp|strchr|strlen|strtoull|strtoll|open|openat|lstat|stat|fstatat|realpath|unlink|unlinkat|mkdir|mkdirat|rmdir)\s*\(([^;{}]+)\)/g
+
+interface ParsedFunction {
+  readonly name: string
+  readonly header: string
+  readonly body: string
+  readonly rawBody: string
+}
 
 const stripCommentsAndStrings = (input: string): string =>
-  input.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, match =>
-    match.startsWith('"') || match.startsWith("'") ? '""' : ' '
-  )
+  input.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, match => {
+    if (match === String.raw`'\0'`) return "'NUL'"
+    if (match.startsWith('"')) return '""'
+    if (match.startsWith("'")) return "''"
+    return match.replace(/[^\n]/g, ' ')
+  })
 
-const checkNativeSource = (rawSource: string, path: string): string[] => {
+const extractFunctions = (stripped: string, raw: string): ParsedFunction[] => {
+  const functions: ParsedFunction[] = []
+  let depth = 0
+  let headerStart = 0
+  for (let i = 0; i < stripped.length; i += 1) {
+    const ch = stripped[i]
+    if (ch === ';') {
+      if (depth === 0) headerStart = i + 1
+      continue
+    }
+    if (ch === '{') {
+      if (depth === 0) {
+        const header = stripped.slice(headerStart, i).trim()
+        const isFunction =
+          header.includes('(') &&
+          !header.startsWith('typedef') &&
+          !header.startsWith('#') &&
+          !/\b(?:struct|enum|union)\s+\w*\s*$/.test(header) &&
+          !/=\s*$/.test(header)
+        const bodyStart = i + 1
+        depth = 1
+        let j = i + 1
+        while (j < stripped.length && depth > 0) {
+          if (stripped[j] === '{') depth += 1
+          else if (stripped[j] === '}') depth -= 1
+          j += 1
+        }
+        const bodyEnd = j - 1
+        if (isFunction) {
+          const nameMatch = /([A-Za-z_]\w*)\s*\([^()]*\)\s*$/.exec(header)
+          const name = nameMatch?.[1] ?? 'anonymous'
+          functions.push({
+            name,
+            header,
+            body: stripped.slice(bodyStart, bodyEnd),
+            rawBody: raw.slice(bodyStart, bodyEnd),
+          })
+        }
+        i = bodyEnd
+        headerStart = j
+      } else {
+        depth += 1
+      }
+      continue
+    }
+    if (ch === '}') {
+      if (depth > 0) depth -= 1
+      if (depth === 0) headerStart = i + 1
+    }
+  }
+  return functions
+}
+
+const splitTopLevelArgs = (input: string): string[] => {
+  const args: string[] = []
+  let depth = 0
+  let start = 0
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i]
+    if (ch === '(') depth += 1
+    else if (ch === ')') depth -= 1
+    else if (ch === ',' && depth === 0) {
+      args.push(input.slice(start, i).trim())
+      start = i + 1
+    }
+  }
+  args.push(input.slice(start).trim())
+  return args
+}
+
+const findBalancedCalls = (
+  text: string,
+  callee: string
+): readonly { readonly index: number; readonly args: string }[] => {
+  const results: { readonly index: number; readonly args: string }[] = []
+  const pattern = new RegExp(`\\b${callee}\\s*\\(`, 'g')
+  for (const match of text.matchAll(pattern)) {
+    const openIdx = match.index + match[0].length - 1
+    let depth = 1
+    let i = openIdx + 1
+    while (i < text.length && depth > 0) {
+      if (text[i] === '(') depth += 1
+      else if (text[i] === ')') depth -= 1
+      i += 1
+    }
+    if (depth === 0) results.push({ index: match.index, args: text.slice(openIdx + 1, i - 1) })
+  }
+  return results
+}
+
+const checkNapiStringReads = (fn: ParsedFunction, path: string, errors: string[]): void => {
+  const calls = findBalancedCalls(fn.body, 'napi_get_value_string_utf8')
+  if (calls.length === 0) return
+  let probeCount = 0
+  let copyCount = 0
+  const copiedBuffers: string[] = []
+  for (const call of calls) {
+    const args = splitTopLevelArgs(call.args)
+    const bufArg = args[2] ?? ''
+    const capArg = args[3] ?? ''
+    if (bufArg === 'NULL' && capArg === '0') {
+      probeCount += 1
+    } else {
+      copyCount += 1
+      if (probeCount < copyCount)
+        errors.push(
+          `napi_get_value_string_utf8() copy without preceding (NULL, 0) length probe in ${fn.name} (${path}). Probe true UTF-8 length first to prevent silent truncation.`
+        )
+      const rootIdent = /^([A-Za-z_]\w*)/.exec(bufArg)?.[1]
+      if (rootIdent !== undefined) copiedBuffers.push(rootIdent)
+    }
+  }
+  const hasNulCheck = /\bmemchr\s*\([^,]+,\s*'NUL'\s*,/.test(fn.body)
+  if (hasNulCheck) return
+  for (const buf of copiedBuffers) {
+    const digitValidated = new RegExp(`\\b${buf}\\s*\\[[^\\]]+\\]\\s*<\\s*'0'`).test(fn.rawBody)
+    if (digitValidated) continue
+    const consumerPattern = new RegExp(C_STRING_OR_PATH_CONSUMERS.source, 'g')
+    for (const consumer of fn.body.matchAll(consumerPattern)) {
+      const consumerArgs = consumer[1] ?? ''
+      if (new RegExp(`\\b${buf}\\b`).test(consumerArgs)) {
+        errors.push(
+          `napi_get_value_string_utf8() buffer "${buf}" passed to NUL-terminated consumer without memchr(..., '\\0', ...) check in ${fn.name} (${path}).`
+        )
+        break
+      }
+    }
+  }
+}
+
+const applyReleases = (line: string, held: Set<string>): void => {
+  for (const m of line.matchAll(/\b(?:close|free)\s*\(\s*([A-Za-z_]\w*)\s*\)/g)) held.delete(m[1]!)
+  for (const m of line.matchAll(/\b\w+_free\s*\(\s*&([A-Za-z_]\w*)\s*\)/g)) held.delete(m[1]!)
+  for (const m of line.matchAll(/\b([A-Za-z_]\w*)\s*=\s*(?:NULL|-1)\s*;/g)) held.delete(m[1]!)
+  for (const m of line.matchAll(/\bnapi_set_instance_data\s*\([^,]+,\s*([A-Za-z_]\w*)\s*,/g))
+    held.delete(m[1]!)
+  for (const m of line.matchAll(
+    /->\s*(?:entries\s*\[[^\]]+\]\.fd|procs|flock_fds|watchers)\s*=\s*([A-Za-z_]\w*)\s*;/g
+  ))
+    held.delete(m[1]!)
+}
+
+const checkRequireResourceLeaks = (fn: ParsedFunction, path: string, errors: string[]): void => {
+  if (!/\bREQUIRE\s*\(/.test(fn.body)) return
+  const lines = fn.body.split('\n')
+  const scopeStack: { readonly held: Set<string>; readonly isBranch: boolean }[] = [
+    { held: new Set<string>(), isBranch: false },
+  ]
+  const currentHeld = (): Set<string> => scopeStack[scopeStack.length - 1]!.held
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim()
+    if (line.length === 0) continue
+    const opens = (line.match(/\{/g) ?? []).length
+    const closes = (line.match(/\}/g) ?? []).length
+    const isConditionalOpen =
+      opens > closes && /^\s*(?:else\s+)?(?:if|for|while|switch)\b|^\s*else\s*\{/.test(line)
+
+    if (closes > 0 && line.startsWith('}')) {
+      for (let c = 0; c < closes; c += 1) {
+        if (scopeStack.length > 1) scopeStack.pop()
+      }
+    }
+
+    const held = currentHeld()
+
+    if (opens > closes && isConditionalOpen) {
+      const branchHeld = new Set(held)
+      for (const m of line.matchAll(/\bif\s*\([^)]*\b([A-Za-z_]\w*)\s*(?:<\s*0|==\s*NULL)\b/g))
+        branchHeld.delete(m[1]!)
+      applyReleases(line, branchHeld)
+      if (/\bREQUIRE\s*\(/.test(line) && branchHeld.size > 0)
+        errors.push(
+          `REQUIRE() called while local resource (${[...branchHeld].join(', ')}) is still held in ${fn.name} (${path}). Check N-API status explicitly and release resources before returning.`
+        )
+      scopeStack.push({ held: branchHeld, isBranch: true })
+      continue
+    }
+
+    if (/\bif\s*\([^)]*\b([A-Za-z_]\w*)\s*(?:<\s*0|==\s*NULL)\b/.test(line) && opens === 0) {
+      const tempHeld = new Set(held)
+      for (const m of line.matchAll(/\bif\s*\([^)]*\b([A-Za-z_]\w*)\s*(?:<\s*0|==\s*NULL)\b/g))
+        tempHeld.delete(m[1]!)
+      applyReleases(line, tempHeld)
+      if (/\bREQUIRE\s*\(/.test(line) && tempHeld.size > 0)
+        errors.push(
+          `REQUIRE() called while local resource (${[...tempHeld].join(', ')}) is still held in ${fn.name} (${path}). Check N-API status explicitly and release resources before returning.`
+        )
+      continue
+    }
+
+    applyReleases(line, held)
+
+    if (/\bREQUIRE\s*\(/.test(line) && held.size > 0)
+      errors.push(
+        `REQUIRE() called while local resource (${[...held].join(', ')}) is still held in ${fn.name} (${path}). Check N-API status explicitly and release resources before returning.`
+      )
+
+    for (const m of line.matchAll(
+      /\b([A-Za-z_]\w*)\s*=\s*(?:open|openat|kqueue|malloc|calloc|realloc)\s*\(/g
+    ))
+      held.add(m[1]!)
+    for (const m of line.matchAll(/\bparent_cache_init\s*\(\s*&([A-Za-z_]\w*)\b/g)) held.add(m[1]!)
+    for (const call of findBalancedCalls(line, 'read_dir_bulk')) {
+      const outIdent = /^&\s*([A-Za-z_]\w*)$/.exec(splitTopLevelArgs(call.args)[3] ?? '')?.[1]
+      if (outIdent !== undefined) held.add(outIdent)
+    }
+    for (const call of findBalancedCalls(line, 'read_session_dir_bulk')) {
+      const outIdent = /^&\s*([A-Za-z_]\w*)$/.exec(splitTopLevelArgs(call.args)[2] ?? '')?.[1]
+      if (outIdent !== undefined) held.add(outIdent)
+    }
+
+    if (opens > closes && !isConditionalOpen) {
+      for (let o = 0; o < opens - closes; o += 1)
+        scopeStack.push({ held: new Set(held), isBranch: false })
+    } else if (closes > opens && !line.startsWith('}')) {
+      for (let c = 0; c < closes - opens; c += 1) {
+        if (scopeStack.length > 1) scopeStack.pop()
+      }
+    }
+  }
+}
+
+const checkPathBoundaryGuards = (fn: ParsedFunction, path: string, errors: string[]): void => {
+  if (fn.name === 'remove_path_recursive' && !/\bpath_ends_with_dot_segment\s*\(/.test(fn.body))
+    errors.push(
+      `remove_path_recursive() must reject '.' and '..' path endings with path_ends_with_dot_segment() in ${path}.`
+    )
+  const isNapiCallback = /\bnapi_callback_info\b/.test(fn.header)
+  if (!isNapiCallback) return
+  if (
+    /\bremove_path_recursive\s*\(/.test(fn.body) &&
+    !/\b(?:read_nonroot_path|read_absolute_normalized_path)\s*\(/.test(fn.body)
+  )
+    errors.push(
+      `N-API callback ${fn.name} calls remove_path_recursive() without validating path via read_nonroot_path() or read_absolute_normalized_path() in ${path}.`
+    )
+  if (
+    /\b(?:canonicalize_allowing_missing|mkdir_p_missing|ensure_work_dir)\s*\(/.test(fn.body) &&
+    !/\bread_absolute_normalized_path\s*\(/.test(fn.body)
+  )
+    errors.push(
+      `N-API callback ${fn.name} calls canonicalize_allowing_missing/mkdir_p_missing/ensure_work_dir without validating paths via read_absolute_normalized_path() in ${path}.`
+    )
+}
+
+export const checkNativeSource = (rawSource: string, path: string): string[] => {
   const errors: string[] = []
   const source = stripCommentsAndStrings(rawSource)
   const unsafeMatches = [...source.matchAll(THREAD_UNSAFE_CALLS)].map(match => match[0])
@@ -61,6 +320,11 @@ const checkNativeSource = (rawSource: string, path: string): string[] => {
     if (!args.includes('CLONE_NOOWNERCOPY'))
       errors.push(`fclonefileat() call missing CLONE_NOOWNERCOPY in ${path}: ${match[0].trim()}`)
   }
+  for (const fn of extractFunctions(source, rawSource)) {
+    checkNapiStringReads(fn, path, errors)
+    checkRequireResourceLeaks(fn, path, errors)
+    checkPathBoundaryGuards(fn, path, errors)
+  }
   return errors
 }
 
@@ -77,43 +341,57 @@ const runClang = (label: string, args: readonly string[]): void => {
   }
 }
 
-const invariantErrors = checkNativeSource(readFileSync(nativeSourcePath, 'utf8'), nativeSourcePath)
-if (invariantErrors.length > 0) {
-  for (const message of invariantErrors) process.stderr.write(`${message}\n`)
-  process.exit(1)
+const isEntrypoint = (): boolean => {
+  if (process.argv[1] === undefined) return false
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
+  } catch {
+    return false
+  }
 }
 
-const include = nodeIncludeDirectory()
-if (!existsSync(join(include, 'node_api.h'))) {
-  process.stderr.write(`Missing Node headers at ${join(include, 'node_api.h')}\n`)
-  process.exit(1)
-}
+if (isEntrypoint()) {
+  const invariantErrors = checkNativeSource(
+    readFileSync(nativeSourcePath, 'utf8'),
+    nativeSourcePath
+  )
+  if (invariantErrors.length > 0) {
+    for (const message of invariantErrors) process.stderr.write(`${message}\n`)
+    process.exit(1)
+  }
 
-runClang('clang syntax check', [
-  '-fsyntax-only',
-  ...nativeLintFlags,
-  `-I${include}`,
-  nativeSourcePath,
-])
-runClang('clang static analyzer', [
-  '--analyze',
-  ...nativeLintFlags,
-  `-I${include}`,
-  '-Xanalyzer',
-  '-analyzer-checker=security.insecureAPI.strcpy',
-  '-Xanalyzer',
-  '-analyzer-checker=optin.portability.UnixAPI',
-  '-Xanalyzer',
-  '-analyzer-checker=optin.performance.GCDAntipattern',
-  '-Xanalyzer',
-  '-analyzer-checker=optin.taint.TaintedAlloc',
-  '-Xanalyzer',
-  '-analyzer-config',
-  '-Xanalyzer',
-  'unix.StdCLibraryFunctions:ModelPOSIX=true',
-  '-Xanalyzer',
-  '-analyzer-output=text',
-  '-o',
-  '/dev/null',
-  nativeSourcePath,
-])
+  const include = nodeIncludeDirectory()
+  if (!existsSync(join(include, 'node_api.h'))) {
+    process.stderr.write(`Missing Node headers at ${join(include, 'node_api.h')}\n`)
+    process.exit(1)
+  }
+
+  runClang('clang syntax check', [
+    '-fsyntax-only',
+    ...nativeLintFlags,
+    `-I${include}`,
+    nativeSourcePath,
+  ])
+  runClang('clang static analyzer', [
+    '--analyze',
+    ...nativeLintFlags,
+    `-I${include}`,
+    '-Xanalyzer',
+    '-analyzer-checker=security.insecureAPI.strcpy',
+    '-Xanalyzer',
+    '-analyzer-checker=optin.portability.UnixAPI',
+    '-Xanalyzer',
+    '-analyzer-checker=optin.performance.GCDAntipattern',
+    '-Xanalyzer',
+    '-analyzer-checker=optin.taint.TaintedAlloc',
+    '-Xanalyzer',
+    '-analyzer-config',
+    '-Xanalyzer',
+    'unix.StdCLibraryFunctions:ModelPOSIX=true',
+    '-Xanalyzer',
+    '-analyzer-output=text',
+    '-o',
+    '/dev/null',
+    nativeSourcePath,
+  ])
+}

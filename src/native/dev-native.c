@@ -2497,7 +2497,21 @@ static int remove_entry_at(
   return 0;
 }
 
+static bool path_ends_with_dot_segment(const char *path) {
+  size_t len = strlen(path);
+  if (len == 1 && path[0] == '.') return true;
+  if (len == 2 && path[0] == '.' && path[1] == '.') return true;
+  if (len >= 2 && path[len - 1] == '.' && path[len - 2] == '/') return true;
+  if (len >= 3 && path[len - 1] == '.' && path[len - 2] == '.' && path[len - 3] == '/')
+    return true;
+  return false;
+}
+
 static int remove_path_recursive(const char *path, void *bulk_buf, const char **err_call) {
+  if (path_ends_with_dot_segment(path)) {
+    *err_call = "remove";
+    return EINVAL;
+  }
   struct stat st;
   if (lstat(path, &st) != 0) {
     if (errno == ENOENT) return 0;
@@ -3136,16 +3150,6 @@ static bool read_absolute_normalized_path(
     return false;
   }
   return true;
-}
-
-static bool path_ends_with_dot_segment(const char *path) {
-  size_t len = strlen(path);
-  if (len == 1 && path[0] == '.') return true;
-  if (len == 2 && path[0] == '.' && path[1] == '.') return true;
-  if (len >= 2 && path[len - 1] == '.' && path[len - 2] == '/') return true;
-  if (len >= 3 && path[len - 1] == '.' && path[len - 2] == '.' && path[len - 3] == '/')
-    return true;
-  return false;
 }
 
 static napi_value remove_path_recursive_js(napi_env env, napi_callback_info info) {
