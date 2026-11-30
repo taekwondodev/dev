@@ -1,6 +1,6 @@
 # Upgrade dev
 
-One command verifies dev against the latest Pi release and the latest release of every npm dependency and proposes the result as a single pull request. A second command updates dev, then runs Pi's own `pi update`. Both commands act on dev's installation, not on the current project.
+One command verifies dev against the latest Pi release and the latest release of every npm dependency and proposes the result as a single pull request. A second command updates dev, then runs Pi's own `pi update --all`. Both commands act on dev's installation, not on the current project.
 
 ## Before starting
 
@@ -40,25 +40,25 @@ If the command refuses to reuse the upgrade worktree, preserve local work as dir
 
 ## 3. Merge and update
 
-After merging the upgrade PR, run from dev's main installation checkout:
+After merging the upgrade PR, with the installation checkout on `main`, run `dev update` from any directory or `npm run update` in the checkout:
 
 ```bash
 git switch main
 npm run update
 ```
 
-For update options and its `upgrade` alias, see [Maintenance](launcher.md#maintenance).
+For update commands, options and aliases, see [Maintenance](launcher.md#maintenance).
 
 From this checkout on `main`, update removes the upgrade worktree, its attached local branch, its workspace registration and the Pi candidate, even when dev is already up to date.
 
-Update's last step, `pi update`, installs Pi's latest release, which can be newer than the `config.pi` the last upgrade verified.
+Update's last step, `pi update --all`, installs Pi's latest release, which can be newer than the `config.pi` the last upgrade verified.
 
 After a Pi change, run one normal session, then `npm run profile`. Use [Usage profile](usage-profile.md) to interpret the report and its limitations.
 
 ## If something fails
 
 - **The command stopped before publishing:** its error states what was committed or pushed and the exact command to finish.
-- **`pi update` failed during update:** dev is already updated; rerun `pi update`.
+- **`pi update --all` failed during update:** dev is already updated; rerun `pi update --all`.
 - **`npm ci` failed during update:** the checkout is already updated, so rerunning update does not reinstall; run `npm ci --ignore-scripts && npm run types:pi`, then `npm run update` to finish the update.
 
 For implementation and integration verification, see [Development](DEVELOPMENT.md#upgrades).

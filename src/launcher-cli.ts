@@ -14,7 +14,7 @@ const PROFILE_GUIDE = join(installationRoot, 'docs', 'launcher-profiles.md')
 const DISPATCH_GUIDE = join(installationRoot, 'config', 'README.md')
 
 export const helpText = (manifests: PersonalPaths, dispatch: PersonalPaths): string =>
-  `dev — Pi development environment\n\nUsage: dev [options]\n       dev [options] workspace [list | inspect <task-id> | check <task-id> | release <task-id> | release pre-existing]\n       dev [options] browser [status | revoke | enable]\n\nOptions:\n  --cwd PATH                    launch from PATH\n  --task [TASK-ID]             open a new conversation in paused work of this repository:\n                               the listed choice, or the exact task. Files and task come back,\n                               the earlier conversation does not: see --continue and --resume\n  --profile NAME        temporary profile, one defined in the profile manifest\n  --save-profile NAME   explicitly save a repository/directory preference\n  --resume PATH                resume a Pi JSONL session\n  --continue                    resume the newest session for this launch directory\n  --data-home PATH             dedicated dev data home\n  --diagnostics                resolve dependencies and print composition\n  --probe-runtime              exercise SDK startup without opening the TUI\n  --help                       show this help\n\nWorkspace commands:\n  workspace [list]             list checkouts for the Git repository at --cwd\n  workspace inspect <task-id>  inspect all exact-task records across repositories\n  workspace check <task-id>    read-only role, destination branch and cleanup verdict of every checkout of the task\n  workspace release <task-id>  confirm interactively, then clear every checkout of the task\n  workspace release pre-existing\n                               confirm interactively, then clear uses of ended sessions in checkouts at --cwd that no task keeps\n                               and forget those whose directory no longer exists\n\nBrowser commands:\n  browser [status]             show the authenticated Chrome profile copy used by read_url\n  browser revoke               disable authenticated rendering and delete dev's profile copy\n  browser enable               allow authenticated rendering again\n\nProfiles:\n  manifest                     ${manifests.personal}\n  default manifest             ${manifests.fallback}, used while the manifest is absent\n  format                       ${PROFILE_GUIDE}\n\nModels for delegated agents:\n  settings                     ${dispatch.personal}\n  default settings             ${dispatch.fallback}, used while the settings file is absent\n  format                       ${DISPATCH_GUIDE}\n\nQuitting dev cleans up the repository: finished checkouts are released automatically, the receipt is printed, and remaining tasks are offered for release, together or one at a time, except those still used by a live session.\n`
+  `dev — Pi development environment\n\nUsage: dev [options]\n       dev [options] workspace [list | inspect <task-id> | check <task-id> | release <task-id> | release pre-existing]\n       dev [options] browser [status | revoke | enable]\n       dev update [--remote NAME] [--branch NAME]\n\nOptions:\n  --cwd PATH                    launch from PATH\n  --task [TASK-ID]             open a new conversation in paused work of this repository:\n                               the listed choice, or the exact task. Files and task come back,\n                               the earlier conversation does not: see --continue and --resume\n  --profile NAME        temporary profile, one defined in the profile manifest\n  --save-profile NAME   explicitly save a repository/directory preference\n  --resume PATH                resume a Pi JSONL session\n  --continue                    resume the newest session for this launch directory\n  --data-home PATH             dedicated dev data home\n  --diagnostics                resolve dependencies and print composition\n  --probe-runtime              exercise SDK startup without opening the TUI\n  --help                       show this help\n\nWorkspace commands:\n  workspace [list]             list checkouts for the Git repository at --cwd\n  workspace inspect <task-id>  inspect all exact-task records across repositories\n  workspace check <task-id>    read-only role, destination branch and cleanup verdict of every checkout of the task\n  workspace release <task-id>  confirm interactively, then clear every checkout of the task\n  workspace release pre-existing\n                               confirm interactively, then clear uses of ended sessions in checkouts at --cwd that no task keeps\n                               and forget those whose directory no longer exists\n\nBrowser commands:\n  browser [status]             show the authenticated Chrome profile copy used by read_url\n  browser revoke               disable authenticated rendering and delete dev's profile copy\n  browser enable               allow authenticated rendering again\n\nUpdate command:\n  update                       fast-forward dev from its remote branch and run pi update --all\n\nProfiles:\n  manifest                     ${manifests.personal}\n  default manifest             ${manifests.fallback}, used while the manifest is absent\n  format                       ${PROFILE_GUIDE}\n\nModels for delegated agents:\n  settings                     ${dispatch.personal}\n  default settings             ${dispatch.fallback}, used while the settings file is absent\n  format                       ${DISPATCH_GUIDE}\n\nQuitting dev cleans up the repository: finished checkouts are released automatically, the receipt is printed, and remaining tasks are offered for release, together or one at a time, except those still used by a live session.\n`
 
 const defaultPersonalPaths = (): {
   readonly manifests: PersonalPaths
@@ -33,10 +33,41 @@ const defaultPersonalPaths = (): {
   }
 }
 
+const ignoreSigint = () => undefined
+
+const runUpdate = async (args: readonly string[]): Promise<void> => {
+  const { spawn } = await import('node:child_process')
+  const maintain = join(installationRoot, 'scripts', 'maintain.ts')
+  const exitCode = await new Promise<number>(resolveExit => {
+    process.on('SIGINT', ignoreSigint)
+    const child = spawn(process.execPath, [maintain, 'update', ...args], {
+      cwd: installationRoot,
+      stdio: 'inherit',
+    })
+    const finish = (code: number) => {
+      process.off('SIGINT', ignoreSigint)
+      resolveExit(code)
+    }
+    child.on('error', error => {
+      process.stderr.write(`Cannot run dev update: ${error.message}\n`)
+      finish(1)
+    })
+    child.on('exit', (code, signal) => {
+      if (code === null) finish(signal === 'SIGINT' ? 130 : 1)
+      else finish(code)
+    })
+  })
+  if (exitCode !== 0) process.exitCode = exitCode
+}
+
 export const runCli = async (argv: readonly string[]): Promise<void> => {
   if (argv.length === 1 && argv[0] === '--help') {
     const { manifests, dispatch } = defaultPersonalPaths()
     process.stdout.write(helpText(manifests, dispatch))
+    return
+  }
+  if (argv[0] === 'update') {
+    await runUpdate(argv.slice(1))
     return
   }
   let runtimeUrl = './launcher-runtime.ts'

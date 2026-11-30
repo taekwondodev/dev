@@ -49,6 +49,7 @@ const suites: Record<string, () => readonly Omit<Job, 'suite'>[]> = {
     'tests/launcher-cache-check.ts',
     'tests/model-text-check.ts',
     'tests/smoke.ts',
+    'tests/update-check.ts',
     'tests/upgrade-check.ts',
     'tests/upgrade-checks-check.ts'
   ),

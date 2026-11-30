@@ -23,7 +23,9 @@ import type * as FileSystem from 'effect/FileSystem'
 import type {
   AgentSessionServices,
   Extension as PiExtension,
+  ExtensionAPI,
   ExtensionRuntime as PiExtensionRuntime,
+  ExtensionUIContext,
   InlineExtension,
   LoadExtensionsResult,
   ProjectTrustContext,
@@ -82,7 +84,19 @@ import type { TaskReleasePlan, TerminalStyle } from './quit-display.ts'
 import type { QuitTerminal } from './quit-animation.ts'
 import { makeSessionEnd, type SessionEnd, type SignalCode } from './session-end.ts'
 import { makeLeadProgramStatus, type LeadProgramStatus } from './program-status.ts'
-import { makeTerminalModuleSource, type TerminalModuleSource } from './terminal-module.ts'
+import {
+  makeTerminalModuleSource,
+  type TerminalModule,
+  type TerminalModuleSource,
+} from './terminal-module.ts'
+import {
+  formatUpdateNoticeText,
+  isUpdateCheckDue,
+  readPendingUpdate,
+  refreshUpdateCheck,
+  renderUpdateNoticeLines,
+  type PendingUpdate,
+} from './update-check.ts'
 import type { BranchState, QuitGraphics, Scene, TerminalHold } from './quit-scene.ts'
 import type * as PiProjectTrust from '../node_modules/@earendil-works/pi-coding-agent/dist/core/project-trust.js'
 
@@ -151,7 +165,7 @@ const nextArgument = (argv: readonly string[], index: number, option: string): s
   return value
 }
 
-const SUBCOMMANDS: ReadonlySet<string> = new Set(['workspace', 'browser'])
+const SUBCOMMANDS: ReadonlySet<string> = new Set(['workspace', 'browser', 'update'])
 
 const parseArgs = (argv: readonly string[]): Effect.Effect<LaunchOptions, LauncherError> =>
   Effect.try({
@@ -198,6 +212,10 @@ const parseArgs = (argv: readonly string[]): Effect.Effect<LaunchOptions, Launch
         } else if (arg === 'browser') {
           values.browserArgs = argv.slice(index + 1)
           break
+        } else if (arg === 'update') {
+          throw new Error(
+            'update acts on the dev installation and takes no launcher options. Run: dev update [--remote NAME] [--branch NAME]'
+          )
         } else throw new Error(`Unknown option ${arg}. Use --help.`)
       }
       return {
@@ -270,6 +288,7 @@ export interface RuntimeParts {
   readonly webReader: WebReader
   readonly terminalModule: TerminalModuleSource
   readonly programStatus: LeadProgramStatus
+  readonly onUpdateUi?: (ui: ExtensionUIContext) => void
   readonly modelRuntime?: Effect.Effect<ModelRuntime, LauncherError>
   readonly model?: SessionModel
   readonly extensions?: (dev: readonly NamedExtension[], cwd: string) => readonly InlineExtension[]
@@ -589,6 +608,18 @@ const createRuntime = Effect.fnUntraced(function* (
     },
     { name: 'dev:codemode-output-limit', factory: codemodeOutputLimit },
     { name: 'dev:terminal-module', factory: parts.terminalModule.askingExtension },
+    ...(parts.onUpdateUi === undefined
+      ? []
+      : [
+          {
+            name: 'dev:update-notice',
+            factory: (pi: ExtensionAPI) => {
+              pi.on('session_start', (_event, ctx) => {
+                if (ctx.mode === 'tui') parts.onUpdateUi?.(ctx.ui)
+              })
+            },
+          },
+        ]),
   ]
   const services = yield* fromPromise('Cannot create Pi session services', () =>
     api.createAgentSessionServices({
@@ -701,11 +732,64 @@ const silenceToolExpansionStatus = (mode: object): void => {
   }
 }
 
+interface NoticeComponent {
+  render(width: number): string[]
+  invalidate(): void
+}
+
+interface InteractiveChatHost {
+  readonly chatContainer?: { readonly addChild: (component: NoticeComponent) => void }
+  readonly ui?: { readonly requestRender: () => void }
+}
+
+const makeUpdateBorder = (api: PiApi, borderColor: (text: string) => string): NoticeComponent =>
+  typeof api.DynamicBorder === 'function'
+    ? new api.DynamicBorder(borderColor)
+    : {
+        render: width => [borderColor('─'.repeat(Math.max(1, width)))],
+        invalidate: () => undefined,
+      }
+
+const showUpdateNotice = (
+  mode: object,
+  api: PiApi,
+  update: PendingUpdate,
+  uiContext: ExtensionUIContext | undefined,
+  tui: TerminalModule | undefined
+): void => {
+  if (uiContext === undefined) return
+  const host = mode as InteractiveChatHost
+  if (
+    typeof host.chatContainer?.addChild !== 'function' ||
+    typeof host.ui?.requestRender !== 'function'
+  ) {
+    uiContext.notify(formatUpdateNoticeText(update), 'info')
+    return
+  }
+  const borderColor = (text: string) => uiContext.theme.fg('accent', text)
+  const spacer: NoticeComponent =
+    tui === undefined ? { render: () => [''], invalidate: () => undefined } : new tui.Spacer(1)
+  const body: NoticeComponent = {
+    render: width => renderUpdateNoticeLines(update, uiContext.theme, width, tui?.wrapTextWithAnsi),
+    invalidate: () => undefined,
+  }
+  host.chatContainer.addChild(spacer)
+  host.chatContainer.addChild(makeUpdateBorder(api, borderColor))
+  host.chatContainer.addChild(body)
+  host.chatContainer.addChild(makeUpdateBorder(api, borderColor))
+  host.ui.requestRender()
+}
+
 const runInteractive = Effect.fnUntraced(function* (
   api: PiApi,
   runtime: AgentRuntime,
   ending: SessionEnd,
-  terminal: InteractiveTerminal | undefined
+  terminal: InteractiveTerminal | undefined,
+  updateNotice?: {
+    readonly update: PendingUpdate
+    readonly uiContext: () => ExtensionUIContext | undefined
+    readonly tui: TerminalModule | undefined
+  }
 ): Effect.fn.Return<void, LauncherError> {
   const mode = new api.InteractiveMode(runtime, {
     ...interactiveStartup(runtime),
@@ -713,7 +797,13 @@ const runInteractive = Effect.fnUntraced(function* (
   })
   silenceToolExpansionStatus(mode)
   yield* Effect.raceFirst(
-    fromPromise('Pi interactive mode failed', () => mode.run()),
+    fromPromise('Pi interactive mode failed', async () => {
+      if (updateNotice !== undefined) {
+        await mode.init()
+        showUpdateNotice(mode, api, updateNotice.update, updateNotice.uiContext(), updateNotice.tui)
+      }
+      await mode.run()
+    }),
     ending.requested
   )
   const endedPhase = ending.current().phase
@@ -1809,6 +1899,11 @@ const run = Effect.fnUntraced(function* (
       })
     })
   const terminalModule = makeTerminalModuleSource()
+  const installationRoot = dependencies.coordination?.installationPath
+  const pendingUpdate = options.probeRuntime
+    ? undefined
+    : readPendingUpdate(dataHome, installationRoot)
+  let updateUi: ExtensionUIContext | undefined
   const createRuntimeFactory = yield* makeRuntimeFactory(
     {
       api,
@@ -1822,6 +1917,13 @@ const run = Effect.fnUntraced(function* (
       webReader,
       terminalModule,
       programStatus,
+      ...(pendingUpdate === undefined
+        ? {}
+        : {
+            onUpdateUi: ui => {
+              updateUi = ui
+            },
+          }),
     },
     {
       cwd: effectiveCwd,
@@ -1879,6 +1981,16 @@ const run = Effect.fnUntraced(function* (
         return
       }
       requestCleanup(dataHome, 'startup', dependencies.coordination)
+      if (
+        (process.env.PI_OFFLINE ?? '') === '' &&
+        isUpdateCheckDue(dataHome, yield* Clock.currentTimeMillis, installationRoot)
+      )
+        yield* Effect.forkScoped(
+          refreshUpdateCheck({
+            dataHome,
+            ...(installationRoot === undefined ? {} : { installationRoot }),
+          }).pipe(Effect.ignore)
+        )
       setImmediate(() => flushCompileCache()).unref()
       yield* Scope.provide(outerScope)(ending.watchSignals)
       const tui = terminalModule.current()
@@ -1886,7 +1998,10 @@ const run = Effect.fnUntraced(function* (
         api,
         runtime,
         ending,
-        tui === undefined ? undefined : programStatus.attach(new tui.ProcessTerminal())
+        tui === undefined ? undefined : programStatus.attach(new tui.ProcessTerminal()),
+        pendingUpdate === undefined
+          ? undefined
+          : { update: pendingUpdate, uiContext: () => updateUi, tui }
       )
     })
   )
