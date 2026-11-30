@@ -24,16 +24,17 @@ dev --probe-runtime               # create a runtime without the TUI or a model 
 dev --help
 dev workspace ...                 # workspace observation and release commands
 dev browser [status|revoke|enable]  # authenticated Chrome profile copy and browser owner used by read_url
+dev update [--remote NAME] [--branch NAME]  # fast-forward dev, then run pi update --all
 ```
 
 ### Maintenance
 
-Run from the installation checkout:
+Run from the installation checkout (`dev update` also runs `update` from any directory):
 
 ```bash
 npm ci && npm run setup && npm link --ignore-scripts    # install dependencies, initialize state, link dev
 npm run setup -- --data-home PATH                       # initialize an explicit data home
-npm run update -- --remote origin --branch main         # fast-forward dev, then run pi update
+npm run update -- --remote origin --branch main         # fast-forward dev, then run pi update --all
 npm run upgrade                                        # alias for update, with the same options
 npm run rollback -- --ref REVISION                      # detach at a revision
 npm run profile [-- --data-home PATH]                   # private usage report
@@ -45,7 +46,7 @@ Maintenance options that take a value use `--flag value`. An unknown option or a
 
 `npm link` exposes the checkout's executable through npm's global prefix. Its `bin` directory must be on `PATH`; relink after moving the checkout. Source edits take effect on the next launch.
 
-Close every dev TUI before setup, update, rollback or upgrade: these take exclusive installation admission. `pi:update` runs beside open sessions; see [Upgrade](upgrade.md#before-starting). Update and rollback require a clean checkout; update (also named `upgrade`) reinstalls dependencies when the merged `package-lock.json` changed, then runs `pi update`; it never compares Pi with the pin. When `.dev/` exists, update and rollback also refuse revisions that would track it or stop ignoring it.
+Close every dev TUI before setup, update, rollback or upgrade: these take exclusive installation admission. `pi:update` runs beside open sessions; see [Upgrade](upgrade.md#before-starting). Update and rollback require a clean checkout; update (also named `upgrade` and `dev update`) reinstalls dependencies when the merged `package-lock.json` changed, then runs `pi update --all`; it never compares Pi with the pin. When `.dev/` exists, update and rollback also refuse revisions that would track it or stop ignoring it.
 
 Setup, update and rollback prepare dev's native addon and bundled entrypoints; see [Development](DEVELOPMENT.md#native-addon) for toolchain requirements and build recovery.
 
@@ -63,7 +64,11 @@ The cache lives in `~/Library/Caches/dev/node-compile-cache`, or `NODE_COMPILE_C
 
 Dev-started runtimes share the cache. Commands they run do not inherit a cache setting enabled by dev; an explicit `NODE_COMPILE_CACHE` setting is passed on unchanged.
 
-Help, diagnostics, save-only and browser commands do not start the workspace worker.
+Help, diagnostics, save-only, update and browser commands do not start the workspace worker.
+
+### Update check
+
+When the installation checkout is on `main`, an interactive launch checks `origin/main` in the background at most once every 24 hours without delaying startup and writes the result to `update-check.json` in the data home. If new commits are found on `origin/main` that are not already in local `HEAD`, the next interactive launch shows a themed update notice in the TUI directing the user to run `dev update`. Moving `HEAD` or running `dev update` clears the notice immediately on the next launch. Set `PI_OFFLINE=1` to skip the background check; non-interactive commands and probes do not check or print the notice.
 
 ### Outside a Git repository
 

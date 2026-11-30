@@ -1,4 +1,4 @@
-import { join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import * as NodeRuntime from '@effect/platform-node/NodeRuntime'
 import * as NodeServices from '@effect/platform-node/NodeServices'
@@ -12,9 +12,12 @@ import * as Schema from 'effect/Schema'
 import * as FetchHttpClient from 'effect/http/FetchHttpClient'
 import * as ChildProcess from 'effect/process/ChildProcess'
 import * as ChildProcessSpawner from 'effect/process/ChildProcessSpawner'
+import { ensureDistBundle, pruneDistBundles } from '../src/dist-bundle.ts'
 import { errorText } from '../src/error-text.ts'
+import { ensureNative } from '../src/native.ts'
 import { defaultDataHome, sessionDir } from '../src/preferences.ts'
 import { acquireMaintenance } from '../src/runtime-coordination.ts'
+import { readMainHead, recordUpToDateUpdateCheck } from '../src/update-check.ts'
 import { defaultAuthorityRoot } from '../src/workspace-authority-root.ts'
 import { cleanupUpgradeWorkspace } from '../src/workspace-upgrade.ts'
 import { linkPiDeclarations, resolvePiPackage } from '../src/pi-runtime.ts'
@@ -113,6 +116,37 @@ const buildDist = buildCheckoutArtifact({
   readyLabel: 'bundled entrypoints ready',
 })
 
+const buildNativeInProcess = Effect.try({
+  try: () => ensureNative(),
+  catch: cause => failed('Cannot build the native addon', cause),
+})
+
+const buildDistInProcess = Effect.tryPromise({
+  try: async () => {
+    const entry = await ensureDistBundle()
+    pruneDistBundles(basename(dirname(entry)))
+    return entry
+  },
+  catch: cause => failed('Cannot build the bundled entrypoints', cause),
+})
+
+const buildArtifactsInProcess = Effect.gen(function* () {
+  const [distEntry, nativePath] = yield* Effect.all([buildDistInProcess, buildNativeInProcess], {
+    concurrency: 'unbounded',
+  })
+  yield* say(`native addon ready at ${nativePath}\n`)
+  yield* say(`bundled entrypoints ready at ${distEntry}\n`)
+})
+
+const recordUpdateCheckIfMain = Effect.gen(function* () {
+  const head = readMainHead(checkout)
+  if (head === undefined) return
+  const dataHome = yield* defaultDataHome
+  yield* Effect.sync(() => {
+    recordUpToDateUpdateCheck(dataHome, head)
+  })
+}).pipe(Effect.ignore)
+
 const setup = Effect.fnUntraced(
   function* (requestedDataHome: Option.Option<string>) {
     const fs = yield* FileSystem.FileSystem
@@ -122,8 +156,7 @@ const setup = Effect.fnUntraced(
     yield* acquireMaintenance()
     const pi = yield* resolvePiPackage
     yield* linkPiDeclarations
-    yield* buildNative
-    yield* buildDist
+    yield* buildArtifactsInProcess
     yield* fs.makeDirectory(dataHome, { recursive: true, mode: 0o700 })
     yield* sessionDir(dataHome)
     const observation = {
@@ -169,6 +202,44 @@ const runPostMergeUpdate = Effect.fnUntraced(
   Effect.mapError(cause => failed('Dev updated, but post-merge steps failed', cause))
 )
 
+const completeUpdate = Effect.fnUntraced(function* (options: {
+  readonly reinstalled: boolean
+  readonly maintenanceHeld: boolean
+}) {
+  if (!options.maintenanceHeld) yield* acquireMaintenance()
+  if (options.reinstalled) {
+    yield* linkPiDeclarations
+    yield* say('reinstalled dependencies from the updated package-lock.json\n')
+  }
+  yield* buildArtifactsInProcess
+  const cleanup = yield* Effect.scoped(
+    Effect.gen(function* () {
+      const { authority, claim } = yield* Effect.mapError(
+        claimUpgrade(defaultAuthorityRoot()),
+        cause => failed('Dev updated, but upgrade cleanup failed', cause)
+      )
+      return yield* Effect.try({
+        try: () => cleanupUpgradeWorkspace(authority, claim, candidateRelease),
+        catch: cause => failed('Dev updated, but upgrade cleanup failed', cause),
+      })
+    })
+  )
+  yield* say(cleanup)
+  yield* recordUpdateCheckIfMain
+  const piBefore = yield* Effect.option(resolvePiPackage)
+  const pi = yield* streamed('pi', ['update', '--all'])
+  if (!pi.passed)
+    return yield* new MaintenanceError({
+      message: `Updated dev, but pi update --all failed; Pi was not updated. Rerun pi update --all:\n${lastLines(pi.output, 40)}`,
+    })
+  const piAfter = yield* Effect.option(resolvePiPackage)
+  if (
+    Option.isSome(piAfter) &&
+    (!Option.isSome(piBefore) || piBefore.value.root !== piAfter.value.root)
+  )
+    yield* linkPiDeclarations
+})
+
 const finishUpdate = Effect.fnUntraced(
   function* (options: { readonly reinstalled: boolean }) {
     const handedOff = yield* Effect.sync(() => {
@@ -176,38 +247,7 @@ const finishUpdate = Effect.fnUntraced(
       delete process.env[UPDATE_HANDOFF_ENV]
       return value
     })
-    if (!handedOff) yield* acquireMaintenance()
-    if (options.reinstalled) {
-      yield* linkPiDeclarations
-      yield* say('reinstalled dependencies from the updated package-lock.json\n')
-    }
-    yield* buildNative
-    yield* buildDist
-    const cleanup = yield* Effect.scoped(
-      Effect.gen(function* () {
-        const { authority, claim } = yield* Effect.mapError(
-          claimUpgrade(defaultAuthorityRoot()),
-          cause => failed('Dev updated, but upgrade cleanup failed', cause)
-        )
-        return yield* Effect.try({
-          try: () => cleanupUpgradeWorkspace(authority, claim, candidateRelease),
-          catch: cause => failed('Dev updated, but upgrade cleanup failed', cause),
-        })
-      })
-    )
-    yield* say(cleanup)
-    const piBefore = yield* Effect.option(resolvePiPackage)
-    const pi = yield* streamed('pi', ['update'])
-    if (!pi.passed)
-      return yield* new MaintenanceError({
-        message: `Updated dev, but pi update failed; Pi was not updated. Rerun pi update:\n${lastLines(pi.output, 40)}`,
-      })
-    const piAfter = yield* Effect.option(resolvePiPackage)
-    if (
-      Option.isSome(piAfter) &&
-      (!Option.isSome(piBefore) || piBefore.value.root !== piAfter.value.root)
-    )
-      yield* linkPiDeclarations
+    yield* completeUpdate({ reinstalled: options.reinstalled, maintenanceHeld: handedOff })
   },
   Effect.scoped,
   Effect.mapError(error =>
@@ -220,7 +260,7 @@ const update = Effect.fnUntraced(
     const { remote } = options
     yield* acquireMaintenance()
     yield* Effect.mapError(refuseSelectedRelease('update'), reported)
-    const reinstalled = yield* Effect.scoped(
+    const { moved, reinstalled } = yield* Effect.scoped(
       Effect.gen(function* () {
         yield* Effect.mapError(claimUpgrade(defaultAuthorityRoot()), error =>
           failed('Refusing update', error)
@@ -242,6 +282,13 @@ const update = Effect.fnUntraced(
         yield* assertPrivateDataProtected(`${remote}/${branch}`)
         const previous = yield* git(['rev-parse', 'HEAD'])
         yield* git(['merge', '--ff-only', `${remote}/${branch}`])
+        const current = yield* git(['rev-parse', 'HEAD'])
+        if (current === previous) {
+          yield* say(
+            `dev checkout already up to date with ${remote}/${branch} (${current.slice(0, 7)})\n`
+          )
+          return { moved: false, reinstalled: false }
+        }
         yield* say(`updated dev checkout from ${remote}/${branch}\n`)
         const lockfile = yield* run(
           'git',
@@ -256,11 +303,15 @@ const update = Effect.fnUntraced(
             return yield* new MaintenanceError({
               message: `Updated the checkout, but npm ci failed; rerun npm ci --ignore-scripts && npm run types:pi:\n${lastLines(install.output, 40)}`,
             })
-          return true
+          return { moved: true, reinstalled: true }
         }
-        return false
+        return { moved: true, reinstalled: false }
       })
     )
+    if (!moved) {
+      yield* completeUpdate({ reinstalled: false, maintenanceHeld: true })
+      return
+    }
     const exitCode = yield* runPostMergeUpdate(reinstalled)
     if (exitCode !== 0)
       yield* Effect.sync(() => {

@@ -14,18 +14,18 @@ The same pass applies [attempt retention](work.md#state) and removes recognized 
 
 ## State
 
-| Location                                                 | Content                                                                                                                         |
-| -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| Installation checkout                                    | Code, version-controlled defaults in `config/` and the ignored personal `profiles/` directory                                   |
-| Working project                                          | Project files and native project instructions                                                                                   |
-| `<installation>/.dev/`                                   | Default private data home: sessions, child sessions, work records/logs, usage reports, preferences and dependency observation   |
-| `<data-home>/browser/`                                   | Browser state and authenticated profile copy; layout in [Read URL](web-read.md#state)                                           |
-| `<installation>/.dev/coordination/`                      | Installation admission and conversation claims, regardless of data-home override                                                |
-| `<installation>/.dev/dist/`                              | [Bundled entrypoints](DEVELOPMENT.md#setup), regardless of data-home override                                                   |
-| `<installation>/.dev/native/`                            | [Native addon](DEVELOPMENT.md#native-addon) binaries, regardless of data-home override                                          |
-| `<installation>/.dev/upgrade/`                           | Upgrade `worktree/`, Pi candidate `pi/` and the last `report.md`                                                                |
-| Pi's [credential store](../SECURITY.md#credentials)      | Pi authentication shared by the lead and children                                                                               |
-| `~/Library/Application Support/dev/workspace-authority/` | Account-wide workspace records, gates, managed worktrees and [task artifact directories](workspace-admission.md#task-artifacts) |
+| Location                                                 | Content                                                                                                                                           |
+| -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Installation checkout                                    | Code, version-controlled defaults in `config/` and the ignored personal `profiles/` directory                                                     |
+| Working project                                          | Project files and native project instructions                                                                                                     |
+| `<installation>/.dev/`                                   | Default private data home: sessions, child sessions, work records/logs, usage reports, preferences, update check cache and dependency observation |
+| `<data-home>/browser/`                                   | Browser state and authenticated profile copy; layout in [Read URL](web-read.md#state)                                                             |
+| `<installation>/.dev/coordination/`                      | Installation admission and conversation claims, regardless of data-home override                                                                  |
+| `<installation>/.dev/dist/`                              | [Bundled entrypoints](DEVELOPMENT.md#setup), regardless of data-home override                                                                     |
+| `<installation>/.dev/native/`                            | [Native addon](DEVELOPMENT.md#native-addon) binaries, regardless of data-home override                                                            |
+| `<installation>/.dev/upgrade/`                           | Upgrade `worktree/`, Pi candidate `pi/` and the last `report.md`                                                                                  |
+| Pi's [credential store](../SECURITY.md#credentials)      | Pi authentication shared by the lead and children                                                                                                 |
+| `~/Library/Application Support/dev/workspace-authority/` | Account-wide workspace records, gates, managed worktrees and [task artifact directories](workspace-admission.md#task-artifacts)                   |
 
 `--data-home` and `DEV_DATA_HOME` move private runtime data only. Dispatch, profiles, authentication, installation coordination and workspace authority keep their own locations. `/login` updates the shared Pi credential store. Never force-add `.dev/`; Git exclusion is not an access-control boundary ([SECURITY](../SECURITY.md#outside-the-protection)).
 

@@ -181,7 +181,7 @@ registerHooks({
   assert.ok(existsSync(worktree))
   assert.ok(existsSync(join(candidate, 'keep')), 'an update off main keeps the Pi candidate')
   git(['switch', '--quiet', 'main'])
-  update()
+  assert.match(update(), /updated dev checkout from origin\/main/)
   assert.notEqual(git(['rev-parse', 'HEAD']), initial)
   assert.equal(existsSync(worktree), false, 'successful main update removes the upgrade worktree')
   assert.equal(git(['branch', '--list', branch]), '')
@@ -194,7 +194,7 @@ registerHooks({
   assert.notEqual(git(['branch', '--list', 'chore/upgrade-2026-10-14']), '')
   assert.match(
     update('upgrade', ['--remote', 'origin', '--branch', 'main']),
-    /updated dev checkout from origin\/main/
+    /dev checkout already up to date with origin\/main/
   )
   assert.throws(() => update('pi:update', ['x']), /pi:update takes no arguments, got: x/)
   const beforeRefusal = git(['rev-parse', 'HEAD'])
@@ -361,14 +361,46 @@ registerHooks({
   const updated = git(['rev-parse', 'HEAD'])
   git(['reset', '--quiet', '--hard', `${updated}^`])
   writeFileSync(piFailure, '')
-  assert.throws(update, /Updated dev, but pi update failed; Pi was not updated\. Rerun pi update/)
+  assert.throws(
+    update,
+    /Updated dev, but pi update --all failed; Pi was not updated\. Rerun pi update --all/
+  )
   assert.equal(git(['rev-parse', 'HEAD']), updated, 'dev is updated before Pi')
   rmSync(piFailure)
   git(['reset', '--quiet', '--hard', `${updated}^`])
   writeFileSync(piCalls, '')
   update()
   assert.equal(git(['rev-parse', 'HEAD']), updated)
-  assert.equal(readFileSync(piCalls, 'utf8'), 'update\n', 'update runs pi update once, last')
+  assert.equal(
+    readFileSync(piCalls, 'utf8'),
+    'update --all\n',
+    'update runs pi update --all once, last'
+  )
+  writeFileSync(piCalls, '')
+  const devUpdate = spawnSync(process.execPath, [join(checkout, 'src', 'launcher.ts'), 'update'], {
+    cwd: sandbox,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      DEV_PI_RELEASE: undefined,
+      DEV_DATA_HOME: undefined,
+      NODE_OPTIONS: `--import=${join(sandbox, 'preload.mjs')}`,
+      PATH: `${join(sandbox, 'pi', 'bin')}:${process.env.PATH}`,
+    },
+  })
+  assert.equal(devUpdate.status, 0, devUpdate.stderr)
+  assert.match(devUpdate.stdout, /dev checkout already up to date with origin\/main/)
+  assert.equal(
+    readFileSync(piCalls, 'utf8'),
+    'update --all\n',
+    'dev update from any directory runs pi update --all'
+  )
+  const updateCache = JSON.parse(
+    readFileSync(join(checkout, '.dev', 'update-check.json'), 'utf8')
+  ) as { readonly localHead: string; readonly remoteSha: string; readonly updateAvailable: boolean }
+  assert.equal(updateCache.localHead, updated)
+  assert.equal(updateCache.remoteSha, updated)
+  assert.equal(updateCache.updateAvailable, false)
   assert.equal(
     readFileSync(join(installation, 'current-version'), 'utf8'),
     '1.0.0\n',
