@@ -57,6 +57,6 @@ A process use ends only when its group and tracked descendants are observed gone
 
 A command whose checkout was replaced before user code is released never runs. A checkout replaced while a command runs, including by the command itself, does not end observation: stopping the shell still kills its family, and the use ends `unknown` instead of `quiescent`.
 
-A child's use becomes `quiescent` after observed termination or failure before process launch. It stops blocking once no other use, binding or pending switch needs access; its reservation and files remain until release.
+A child's use becomes `quiescent` after its run finishes and any spawned subprocesses are observed gone, or on failure before it starts. It stops blocking once no other use, binding or pending switch needs access; its reservation and files remain until release.
 
 A gate-close failure returns a warning and keeps the gate held. Dev retries at the next admission or execution report, and at close at the latest. Another failure warns again. A lost owning use instead fails as `review-required`; it is not a deferred gate close. Installation-source presence remains held for the runtime's lifetime.
