@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import * as Effect from 'effect/Effect'
 import * as Predicate from 'effect/Predicate'
@@ -94,24 +95,48 @@ const savedOutputPath = (details: unknown): string | undefined =>
     ? details.fullOutputPath
     : undefined
 
-export const loadCodemodeOutputLimit = Effect.fnUntraced(function* (packageRoot: string) {
-  const { parseCodemodeSource } = yield* Effect.tryPromise({
-    try: () =>
-      importPiModule<typeof CodemodeSource>(join(packageRoot, '../pi-codemode/dist/source.js')),
-    catch: cause => new PiError({ message: 'Cannot load Pi codemode source parsing', cause }),
-  })
-  if (typeof parseCodemodeSource !== 'function')
-    return yield* new PiError({
-      message: 'Installed Pi does not provide codemode source parsing',
+const cachedParsers = new Map<string, Promise<ParseCodemodeSource>>()
+
+const loadCodemodeParser = (sourcePath: string): Promise<ParseCodemodeSource> => {
+  const existing = cachedParsers.get(sourcePath)
+  if (existing !== undefined) return existing
+  const pending = importPiModule<typeof CodemodeSource>(sourcePath)
+    .then(({ parseCodemodeSource }) => {
+      if (typeof parseCodemodeSource !== 'function')
+        throw new PiError({
+          message: 'Installed Pi does not provide codemode source parsing',
+        })
+      return parseCodemodeSource
     })
+    .catch((cause: unknown) => {
+      cachedParsers.delete(sourcePath)
+      if (cause instanceof PiError) throw cause
+      throw new PiError({ message: 'Cannot load Pi codemode source parsing', cause })
+    })
+  cachedParsers.set(sourcePath, pending)
+  return pending
+}
+
+export const loadCodemodeOutputLimit = Effect.fnUntraced(function* (packageRoot: string) {
+  const sourcePath = join(packageRoot, '../pi-codemode/dist/source.js')
+  if (!existsSync(sourcePath))
+    return yield* new PiError({ message: 'Cannot load Pi codemode source parsing' })
+  let loadedParser: ParseCodemodeSource | undefined
   const factory: Pi.ExtensionFactory = pi => {
     pi.on('tool_call', event => {
       if (event.toolName !== CODEMODE_TOOL) return undefined
       const tool = pi.getAllTools().find(candidate => candidate.name === event.toolName)
       const { code } = event.input
-      if (isIntegratedCodemode(tool) && typeof code === 'string')
+      if (!isIntegratedCodemode(tool) || typeof code !== 'string') return undefined
+      if (loadedParser !== undefined) {
+        event.input.code = withOutputLimit(loadedParser, code)
+        return undefined
+      }
+      return loadCodemodeParser(sourcePath).then(parseCodemodeSource => {
+        loadedParser = parseCodemodeSource
         event.input.code = withOutputLimit(parseCodemodeSource, code)
-      return undefined
+        return undefined
+      })
     })
     pi.on('tool_result', event => {
       if (event.toolName !== CODEMODE_TOOL) return undefined

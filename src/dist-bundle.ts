@@ -3,8 +3,8 @@ import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from
 import { join } from 'node:path'
 import { INSTALLATION_ROOT } from './installation-root.ts'
 
-const DIST_ENTRIES = [
-  'launcher-runtime.ts',
+const LAUNCHER_ENTRY = 'launcher-runtime.ts'
+const STANDALONE_ENTRIES = [
   'pi-child.ts',
   'workspace-worker.ts',
   'cleanup-runtime.ts',
@@ -58,18 +58,30 @@ export const ensureDistBundle = async (root: string = INSTALLATION_ROOT): Promis
   const staging = join(distRoot, `.build-${randomUUID()}`)
   try {
     const esbuild = await import('esbuild')
-    await esbuild.build({
-      entryPoints: DIST_ENTRIES.map(file => join(root, 'src', file)),
+    const sharedOptions = {
       outdir: staging,
       bundle: true,
-      splitting: true,
-      format: 'esm',
-      platform: 'node',
+      format: 'esm' as const,
+      platform: 'node' as const,
       target: 'node26',
+      minifyWhitespace: true,
+      minifySyntax: true,
       outExtension: { '.js': '.mjs' },
       external: ['esbuild', '@earendil-works/*', 'linkedom', '@mozilla/readability'],
-      logLevel: 'silent',
-    })
+      logLevel: 'silent' as const,
+    }
+    await Promise.all([
+      esbuild.build({
+        ...sharedOptions,
+        entryPoints: [join(root, 'src', LAUNCHER_ENTRY)],
+        splitting: true,
+      }),
+      esbuild.build({
+        ...sharedOptions,
+        entryPoints: STANDALONE_ENTRIES.map(file => join(root, 'src', file)),
+        splitting: false,
+      }),
+    ])
     try {
       renameSync(staging, targetDir)
     } catch (cause) {

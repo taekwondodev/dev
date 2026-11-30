@@ -8,11 +8,13 @@ import {
   mkdirSync,
   openSync,
   readSync,
+  realpathSync,
+  type Stats,
 } from 'node:fs'
 import { userInfo } from 'node:os'
-import { dirname } from 'node:path'
+import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import * as Predicate from 'effect/Predicate'
-import { unavailable, WorkspaceId } from './workspace-domain.ts'
+import { invalid, requireReview, unavailable, WorkspaceId } from './workspace-domain.ts'
 
 export const hasErrorCode = (cause: unknown, code: string): boolean =>
   Predicate.hasProperty(cause, 'code') && cause.code === code
@@ -29,6 +31,100 @@ export const lstatIfExists = (path: string) => {
 export const newId = (): WorkspaceId => WorkspaceId.make(randomUUID())
 export const now = (): number => Date.now()
 export const hash = (text: string): string => createHash('sha256').update(text).digest('hex')
+export const sha256Hex = (bytes: Uint8Array | string): string =>
+  createHash('sha256').update(bytes).digest('hex')
+
+export const isWithin = (root: string, path: string): boolean => {
+  const rel = relative(root, path)
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
+}
+
+export const conversationFileSlot = (absolute: string, info: Stats | undefined): string =>
+  info === undefined
+    ? resolve(realpathSync.native(dirname(absolute)), basename(absolute))
+    : realpathSync.native(absolute)
+
+export const canonicalConversationFile = (file: string): string => {
+  const absolute = resolve(file)
+  return conversationFileSlot(absolute, lstatIfExists(absolute))
+}
+
+export const canonicalPathSlot = (path: string): string => {
+  const absolute = resolve(path)
+  const info = lstatIfExists(absolute)
+  if (info !== undefined && (info.isSymbolicLink() || !info.isDirectory()))
+    requireReview(`Checkout path is not a physical directory: ${absolute}`)
+  if (info === undefined && lstatIfExists(dirname(absolute)) === undefined)
+    return canonicalPath(absolute).path
+  return info === undefined
+    ? resolve(realpathSync(dirname(absolute)), basename(absolute))
+    : realpathSync(absolute)
+}
+
+export const canonicalPath = (
+  absolute: string
+): { readonly path: string; readonly ancestor: string; readonly missing: readonly string[] } => {
+  let ancestor = absolute
+  const missing: string[] = []
+  while (lstatIfExists(ancestor) === undefined) {
+    const parent = dirname(ancestor)
+    if (parent === ancestor) invalid(`Could not verify the write path: ${absolute}`)
+    missing.unshift(basename(ancestor))
+    ancestor = parent
+  }
+  const canonicalAncestor = realpathSync.native(ancestor)
+  return { path: resolve(canonicalAncestor, ...missing), ancestor: canonicalAncestor, missing }
+}
+
+const SENSITIVE_NAMES = new Set([
+  '.env',
+  '.netrc',
+  '.npmrc',
+  '.pypirc',
+  '.git-credentials',
+  'auth.json',
+  'credentials',
+  'credentials.json',
+  'secrets.json',
+  'id_rsa',
+  'id_dsa',
+  'id_ecdsa',
+  'id_ed25519',
+])
+const SENSITIVE_SUFFIXES = [
+  '.pem',
+  '.key',
+  '.p12',
+  '.pfx',
+  '.jks',
+  '.keystore',
+  '.keychain',
+  '.keychain-db',
+  '.gpg',
+  '.asc',
+  '.kdbx',
+  '.mobileprovision',
+  '.p8',
+]
+const SENSITIVE_PARTS = [
+  'secret',
+  'password',
+  'passwd',
+  'token',
+  'credential',
+  'private_key',
+  'privatekey',
+]
+
+export const sensitiveName = (relativePath: string): boolean => {
+  const name = basename(relativePath).toLowerCase()
+  if (SENSITIVE_NAMES.has(name) || name.startsWith('.env.') || name.startsWith('id_rsa'))
+    return true
+  if (SENSITIVE_SUFFIXES.some(suffix => name.endsWith(suffix))) return true
+  if (relativePath.split('/').some(part => part === '.ssh' || part === '.aws' || part === '.gnupg'))
+    return true
+  return SENSITIVE_PARTS.some(part => name.includes(part))
+}
 
 export const regularFileDigest = (path: string): string => {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)

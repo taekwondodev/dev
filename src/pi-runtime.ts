@@ -1,4 +1,4 @@
-import { accessSync, constants, statSync } from 'node:fs'
+import { accessSync, constants, readFileSync, realpathSync, statSync } from 'node:fs'
 import { basename, delimiter, dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import * as Config from 'effect/Config'
@@ -47,37 +47,43 @@ const ReleaseVersion = Schema.String.check(
   Schema.isPattern(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/)
 )
 
-const whichPi = Effect.try({
-  try: () => {
-    for (const directory of (process.env.PATH ?? '').split(delimiter)) {
-      if (directory === '') continue
-      const candidate = join(directory, 'pi')
-      try {
-        accessSync(candidate, constants.X_OK)
-        if (statSync(candidate).isFile()) return candidate
-      } catch {
-        continue
-      }
+const whichPiPath = (): string => {
+  for (const directory of (process.env.PATH ?? '').split(delimiter)) {
+    if (directory === '') continue
+    const candidate = join(directory, 'pi')
+    try {
+      accessSync(candidate, constants.X_OK)
+      if (statSync(candidate).isFile()) return candidate
+    } catch {
+      continue
     }
-    throw new Error('pi not found on PATH')
-  },
-  catch: cause => new PiError({ message: `No pi on PATH. Install Pi with: ${piInstaller}`, cause }),
-})
+  }
+  throw new PiError({ message: `No pi on PATH. Install Pi with: ${piInstaller}` })
+}
 
 const activeRelease = Effect.gen(function* () {
-  const fs = yield* FileSystem.FileSystem
-  const launcher = yield* fs.realPath(yield* whichPi)
+  const launcher = yield* Effect.try({
+    try: () => realpathSync(whichPiPath()),
+    catch: cause =>
+      cause instanceof PiError ? cause : piFailure(CANNOT_RESOLVE_PI_RELEASE)(cause),
+  })
   const install = join(dirname(dirname(launcher)), 'install')
   const notManaged = new PiError({
     message: `The pi on PATH (${launcher}) is not a managed installation from the pi.dev installer. Install Pi with: ${piInstaller}`,
   })
   if (basename(dirname(launcher)) !== 'bin') return yield* notManaged
-  yield* fs.readFileString(join(install, 'managed-install.json')).pipe(
-    Effect.flatMap(Schema.decodeEffect(ManagedInstallMarker)),
+  const markerText = yield* Effect.try({
+    try: () => readFileSync(join(install, 'managed-install.json'), 'utf8'),
+    catch: () => notManaged,
+  })
+  yield* Schema.decodeEffect(ManagedInstallMarker)(markerText).pipe(
     Effect.mapError(() => notManaged)
   )
-  const version = yield* fs.readFileString(join(install, 'current-version')).pipe(
-    Effect.flatMap(text => Schema.decodeEffect(ReleaseVersion)(text.trim())),
+  const versionText = yield* Effect.try({
+    try: () => readFileSync(join(install, 'current-version'), 'utf8').trim(),
+    catch: piFailure(`Cannot read the active Pi release in ${install}`),
+  })
+  const version = yield* Schema.decodeEffect(ReleaseVersion)(versionText).pipe(
     Effect.mapError(piFailure(`Cannot read the active Pi release in ${install}`))
   )
   return { install, release: join(install, 'releases', version), version }
@@ -86,18 +92,18 @@ const activeRelease = Effect.gen(function* () {
 export const CANNOT_RESOLVE_PI_RELEASE = 'Cannot resolve the installed Pi release'
 
 export const resolvePiPackage = Effect.gen(function* () {
-  const fs = yield* FileSystem.FileSystem
   const requested = yield* Config.option(Config.String('DEV_PI_RELEASE'))
   const selected = Option.isSome(requested)
     ? { install: undefined, release: resolve(requested.value), version: undefined }
     : yield* activeRelease
   const root = join(selected.release, 'node_modules', '@earendil-works', 'pi-coding-agent')
-  const packageJson = yield* fs
-    .readFileString(join(root, 'package.json'))
-    .pipe(
-      Effect.flatMap(Schema.decodeEffect(Schema.fromJsonString(Manifest))),
-      Effect.mapError(piFailure(`Cannot read the Pi release at ${selected.release}`))
-    )
+  const manifestText = yield* Effect.try({
+    try: () => readFileSync(join(root, 'package.json'), 'utf8'),
+    catch: piFailure(`Cannot read the Pi release at ${selected.release}`),
+  })
+  const packageJson = yield* Schema.decodeEffect(Schema.fromJsonString(Manifest))(
+    manifestText
+  ).pipe(Effect.mapError(piFailure(`Cannot read the Pi release at ${selected.release}`)))
   if (packageJson.name !== '@earendil-works/pi-coding-agent')
     return yield* new PiError({
       message: `The Pi release at ${selected.release} does not contain @earendil-works/pi-coding-agent.`,

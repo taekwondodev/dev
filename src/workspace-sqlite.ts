@@ -431,13 +431,20 @@ const canonicalCatalog = (entries: readonly SchemaObjectSpec[]): string =>
       .toSorted((left, right) => left.name.localeCompare(right.name)),
   })
 
-const expectedCatalogs = new Map<string, string>([
-  [CATALOG_SQL, canonicalCatalog(CATALOG_DDL)],
-  [SHARD_SQL, canonicalCatalog(SHARD_DDL)],
-])
+const expectedCatalogs = new Map<string, string>()
 export const expectedCatalog = (ddl: string): string => {
   const known = expectedCatalogs.get(ddl)
   if (known !== undefined) return known
+  if (ddl === CATALOG_SQL) {
+    const catalog = canonicalCatalog(CATALOG_DDL)
+    expectedCatalogs.set(ddl, catalog)
+    return catalog
+  }
+  if (ddl === SHARD_SQL) {
+    const catalog = canonicalCatalog(SHARD_DDL)
+    expectedCatalogs.set(ddl, catalog)
+    return catalog
+  }
   const db = new DatabaseSync(':memory:')
   try {
     db.exec(ddl)

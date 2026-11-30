@@ -21,10 +21,11 @@ import {
   WorkspaceId,
 } from './workspace-domain.ts'
 import type { GitWorkspace } from './workspace-git.ts'
-import { canonicalPathSlot, conversationFileSlot } from './workspace-paths.ts'
 import { errorText } from './error-text.ts'
 import { native } from './native.ts'
 import {
+  canonicalPathSlot,
+  conversationFileSlot,
   effectiveUid,
   fsyncParent,
   hash,
@@ -67,6 +68,7 @@ const publishMarkerFile = (path: string, content: string, durable: boolean): voi
   if (lstatIfExists(path) !== undefined) return
   const candidate = join(dirname(path), `.${basename(path)}.candidate.${randomUUID()}`)
   let fd: number | undefined
+  let renamed = false
   try {
     fd = openSync(
       candidate,
@@ -77,16 +79,18 @@ const publishMarkerFile = (path: string, content: string, durable: boolean): voi
     if (durable) fsyncSync(fd)
     closeSync(fd)
     fd = undefined
-    native().renameExclusive(candidate, path)
+    renamed = native().renameExclusive(candidate, path)
     if (durable) fsyncParent(path)
   } catch (cause) {
     if (cause instanceof WorkspaceError) throw cause
     unavailable(`Cannot save lock file ${path}: ${errorText(cause)}`)
   } finally {
     if (fd !== undefined) closeSync(fd)
-    const candidateInfo = lstatIfExists(candidate)
-    if (candidateInfo !== undefined && candidateInfo.isFile() && !candidateInfo.isSymbolicLink())
-      unlinkSync(candidate)
+    if (!renamed) {
+      const candidateInfo = lstatIfExists(candidate)
+      if (candidateInfo !== undefined && candidateInfo.isFile() && !candidateInfo.isSymbolicLink())
+        unlinkSync(candidate)
+    }
   }
 }
 

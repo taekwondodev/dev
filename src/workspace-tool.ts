@@ -30,12 +30,10 @@ import {
   type WorkspaceLifecycle,
   type WorkspaceView,
 } from './workspace-domain.ts'
-import { sensitiveName, sha256Hex } from './workspace-evidence.ts'
 import { SWITCH_REQUESTED, switchNotRequested, type SwitchRequest } from './workspace-model-text.ts'
 import { agentNextText } from './workspace-labels.ts'
-import { isWithin } from './workspace-paths.ts'
-import { GIT_TIMEOUT_MS, gitArguments, gitEnvironment } from './workspace-git.ts'
-import { newId } from './workspace-platform.ts'
+import { GIT_TIMEOUT_MS, gitArguments, gitEnvironment } from './workspace-git-env.ts'
+import { isWithin, newId, sensitiveName, sha256Hex } from './workspace-platform.ts'
 
 const isRelativeFile = Schema.is(RelativeFilePath)
 const isAbsolutePath = Schema.is(AbsolutePath)

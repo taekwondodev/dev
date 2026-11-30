@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import {
   attachConversation,
   conversationRecord,
@@ -79,6 +80,12 @@ export class WorkspaceEngine {
 
   constructor(root: string) {
     this.authority = new WorkspaceAuthority(root)
+  }
+
+  warm(): void {
+    if (this.closed) return
+    if (existsSync(this.authority.paths.protocol) && existsSync(this.authority.paths.catalog))
+      this.authority.initialize()
   }
 
   ownConversation(conversation: WorkspaceConversation | undefined): OwnConversation | undefined {

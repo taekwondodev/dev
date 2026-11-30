@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type * as Effect from 'effect/Effect'
 import * as ManagedRuntime from 'effect/ManagedRuntime'
-import { WorkOwner } from '../../src/work-controller.ts'
+import { workOwnerLayer } from '../../src/work-controller.ts'
 import type {
   AgentStartRequest,
   AttemptView,
@@ -125,7 +125,7 @@ export const openWorkFixture = async (name: string) => {
     const outcomes = new Map<string, AttemptView>()
     const awaited = new Map<string, ((attempt: AttemptView) => void)[]>()
     const runtime = ManagedRuntime.make(
-      WorkOwner.layer({
+      workOwnerLayer({
         dataHome,
         cwd: repository,
         sessionId,
