@@ -792,6 +792,9 @@ try {
       assert.equal(lock.ok, true)
       assert.equal(ubsan.flockProbe(lockFile, true), 'held')
       ubsan.flockRelease(lock.fd)
+      writeFileSync(lockFile, 'marker-1', { mode: 0o600 })
+      assert.equal(ubsan.flockProbe(lockFile, true, 'marker-1'), 'free')
+      assert.equal(ubsan.flockProbe(lockFile, true, 'marker-2'), 'mismatch')
       const watcher = ubsan.vnodeWatcherCreate()
       try {
         assert.equal(ubsan.vnodeWatcherWatch(watcher, 1, probeDir, true), true)
@@ -821,6 +824,351 @@ try {
       assert.equal(ubsanInv[0], 0)
       assert.equal(ubsanInv[3], 7)
       assert.equal(ubsanInv[6], 2)
+      const ubsanWork = join(probeDir, 'work-home')
+      const ubsanLayout = ubsan.inspectWorkStoreLayout(
+        ubsanWork,
+        join(ubsanWork, 'work'),
+        join(ubsanWork, 'work', 'attempts'),
+        join(ubsanWork, 'work', 'attempts.sqlite')
+      )
+      assert.deepEqual(ubsanLayout, { ok: true, databaseExists: false })
+      const ubsanDest = ubsan.inspectWriteDestination(
+        join(ubsanCowSrc, 'sub', 'item.txt'),
+        ubsanCowSrc,
+        join(probeDir, 'authority'),
+        null
+      )
+      assert.equal(ubsanDest.kind, 'ok')
+      const ubsanSessions = join(probeDir, 'sessions')
+      mkdirSync(ubsanSessions, { mode: 0o700 })
+      writeFileSync(join(ubsanSessions, 'a.jsonl'), '{"id":"a"}\n', { mode: 0o600 })
+      writeFileSync(join(ubsanSessions, 'b.jsonl'), '{"id":"b"}\n', { mode: 0o600 })
+      const ubsanScanned = ubsan.scanSessionDirectory(ubsanSessions, process.getuid?.() ?? 0, 1)
+      assert.equal(ubsanScanned.length, 2)
+      const [firstEntry] = ubsanScanned
+      assert.ok(firstEntry !== undefined)
+      assert.equal(
+        ubsan.unlinkVerifiedFile(
+          ubsanSessions,
+          firstEntry[0],
+          firstEntry[2],
+          firstEntry[3],
+          firstEntry[4]
+        ),
+        true
+      )
+      ubsan.removePathRecursive(ubsanCowDst)
+      assert.equal(existsSync(ubsanCowDst), false)
+    }
+  )
+
+  await claim(
+    'flockProbe verifies expected marker on the open fd and removePathRecursive removes nested and read-only trees without following symlinks',
+    async () => {
+      const { native } = await import('../src/native.ts')
+      const dir = join(root, 'probe-and-remove')
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      const lockPath = join(dir, 'gate.lock')
+      writeFileSync(lockPath, '{"kind":"incarnation","key":"abc"}', { mode: 0o600 })
+      chmodSync(lockPath, 0o600)
+      assert.equal(
+        native().flockProbe(lockPath, true, '{"kind":"incarnation","key":"abc"}'),
+        'free'
+      )
+      assert.equal(
+        native().flockProbe(lockPath, true, '{"kind":"incarnation","key":"xyz"}'),
+        'mismatch'
+      )
+      assert.equal(native().flockProbe(lockPath, true, '{"kind":"incarnation"}'), 'mismatch')
+      assert.equal(
+        native().flockProbe(lockPath, true, '{"kind":"incarnation","key":"abc"}extra'),
+        'mismatch'
+      )
+      const held = native().flockAcquire(lockPath, false, 0, false)
+      assert.equal(held.ok, true)
+      assert.equal(
+        native().flockProbe(lockPath, true, '{"kind":"incarnation","key":"abc"}'),
+        'held'
+      )
+      native().flockRelease(held.fd)
+
+      const outside = join(dir, 'outside-keep')
+      mkdirSync(outside, { mode: 0o700 })
+      writeFileSync(join(outside, 'keep.txt'), 'safe')
+      const tree = join(dir, 'tree')
+      const roSub = join(tree, 'readonly')
+      mkdirSync(roSub, { recursive: true, mode: 0o700 })
+      writeFileSync(join(roSub, 'a.txt'), 'a')
+      symlinkSync(outside, join(tree, 'link-outside'))
+      chmodSync(roSub, 0o500)
+      native().removePathRecursive(tree)
+      assert.equal(existsSync(tree), false)
+      assert.equal(readFileSync(join(outside, 'keep.txt'), 'utf8'), 'safe')
+      native().removePathRecursive(tree)
+      assert.throws(() => native().removePathRecursive(`${outside}/`), /trailing slash/)
+      assert.throws(() => native().removePathRecursive('.'), /dot segment/)
+      assert.throws(() => native().removePathRecursive('..'), /dot segment/)
+      assert.throws(() => native().removePathRecursive(`${outside}/..`), /dot segment/)
+      assert.throws(() => native().removePathRecursive(`${outside}/.`), /dot segment/)
+    }
+  )
+
+  await claim(
+    'inspectWorkStoreLayout repairs permissions, validates UUID layout and rejects symlinks, unexpected files, orphan sidecars and inaccessible directories',
+    async () => {
+      const { native } = await import('../src/native.ts')
+      const home = join(root, 'work-layout')
+      const work = join(home, 'work')
+      const attempts = join(work, 'attempts')
+      const dbPath = join(work, 'attempts.sqlite')
+      assert.deepEqual(native().inspectWorkStoreLayout(home, work, attempts, dbPath), {
+        ok: true,
+        databaseExists: false,
+      })
+      const validId = '01234567-89ab-cdef-0123-456789abcdef'
+      const attemptDir = join(attempts, validId)
+      mkdirSync(attemptDir, { mode: 0o755 })
+      chmodSync(attemptDir, 0o755)
+      const logFile = join(attemptDir, 'stdout.log')
+      writeFileSync(logFile, 'hi', { mode: 0o644 })
+      chmodSync(logFile, 0o644)
+      writeFileSync(dbPath, 'db', { mode: 0o600 })
+      assert.deepEqual(native().inspectWorkStoreLayout(home, work, attempts, dbPath), {
+        ok: true,
+        databaseExists: true,
+      })
+      assert.equal(lstatSync(attemptDir).mode & 0o777, 0o700)
+      assert.equal(lstatSync(logFile).mode & 0o777, 0o600)
+
+      writeFileSync(join(attemptDir, 'stray.txt'), 'bad')
+      assert.deepEqual(native().inspectWorkStoreLayout(home, work, attempts, dbPath), {
+        ok: false,
+        kind: 'unsupported-format',
+      })
+      rmSync(join(attemptDir, 'stray.txt'))
+
+      symlinkSync(logFile, join(attemptDir, 'stderr.log'))
+      assert.deepEqual(native().inspectWorkStoreLayout(home, work, attempts, dbPath), {
+        ok: false,
+        kind: 'unsafe-path',
+      })
+      rmSync(join(attemptDir, 'stderr.log'))
+
+      rmSync(dbPath)
+      writeFileSync(`${dbPath}-wal`, 'orphan')
+      assert.deepEqual(native().inspectWorkStoreLayout(home, work, attempts, dbPath), {
+        ok: false,
+        kind: 'unsafe-path',
+      })
+      rmSync(`${dbPath}-wal`)
+
+      chmodSync(attempts, 0o000)
+      try {
+        const denied = native().inspectWorkStoreLayout(home, work, attempts, dbPath)
+        assert.equal(denied.ok, false)
+        assert.equal(denied.kind, 'error')
+        assert.ok(typeof denied.err === 'number' && denied.err > 0)
+      } finally {
+        chmodSync(attempts, 0o700)
+      }
+    }
+  )
+
+  await claim(
+    'inspectWriteDestination classifies workspace, external, artifact, foreign and refused destinations accurately',
+    async () => {
+      const { native } = await import('../src/native.ts')
+      const base = join(root, 'write-dest')
+      const checkout = join(base, 'repo')
+      const authority = join(base, 'authority')
+      mkdirSync(join(checkout, 'src'), { recursive: true })
+      mkdirSync(join(authority, 'worktrees'), { recursive: true })
+      mkdirSync(join(authority, 'artifacts', 'task-1'), { recursive: true })
+      const file = join(checkout, 'src', 'a.ts')
+      writeFileSync(file, 'ok')
+      assert.deepEqual(native().inspectWriteDestination(file, checkout, authority, 'task-1'), {
+        kind: 'ok',
+        path: file,
+        checkout,
+        workspace: true,
+      })
+      const created = join(checkout, 'src', 'new-dir', 'b.ts')
+      assert.deepEqual(native().inspectWriteDestination(created, checkout, authority, 'task-1'), {
+        kind: 'ok',
+        path: created,
+        checkout,
+        workspace: true,
+      })
+      assert.deepEqual(
+        native().inspectWriteDestination(
+          join(authority, 'artifacts', 'task-1', 'note.md'),
+          checkout,
+          authority,
+          'task-1'
+        ),
+        {
+          kind: 'artifact',
+          path: join(authority, 'artifacts', 'task-1', 'note.md'),
+        }
+      )
+      assert.deepEqual(
+        native().inspectWriteDestination(
+          join(authority, 'catalog.sqlite'),
+          checkout,
+          authority,
+          'task-1'
+        ),
+        { kind: 'private-storage' }
+      )
+      assert.deepEqual(
+        native().inspectWriteDestination(
+          join(authority, 'worktrees', 'r1', 'w1', 'f.ts'),
+          checkout,
+          authority,
+          'task-1'
+        ),
+        { kind: 'other-worktree' }
+      )
+      assert.deepEqual(
+        native().inspectWriteDestination(
+          join(checkout, '.GIT', 'config'),
+          checkout,
+          authority,
+          null
+        ),
+        { kind: 'git-admin' }
+      )
+      const hardlink = join(checkout, 'src', 'hard.ts')
+      linkSync(file, hardlink)
+      assert.deepEqual(native().inspectWriteDestination(hardlink, checkout, authority, null), {
+        kind: 'not-regular-file',
+      })
+      rmSync(hardlink)
+      const notDir = native().inspectWriteDestination(
+        join(file, 'child.ts'),
+        checkout,
+        authority,
+        null
+      )
+      assert.equal(notDir.kind, 'os-error')
+      assert.equal(notDir.call, 'lstat')
+      assert.ok(notDir.err > 0)
+      assert.throws(
+        () => native().inspectWriteDestination('relative.ts', checkout, authority, null),
+        /absolute path/
+      )
+      assert.throws(
+        () =>
+          native().inspectWriteDestination(
+            `${join(authority, 'artifacts', 'task-1')}/`,
+            checkout,
+            authority,
+            'task-1'
+          ),
+        /trailing slash/
+      )
+      const foreign = join(base, 'foreign')
+      mkdirSync(join(foreign, '.git'), { recursive: true })
+      const foreignFile = join(foreign, 'x.ts')
+      writeFileSync(foreignFile, 'x')
+      assert.deepEqual(native().inspectWriteDestination(foreignFile, checkout, authority, null), {
+        kind: 'ok',
+        path: foreignFile,
+        checkout,
+        workspace: false,
+        foreignCheckout: foreign,
+      })
+    }
+  )
+
+  await claim(
+    'scanSessionDirectory and unlinkVerifiedFile enforce uid, symlinks, hardlinks, large headers, and nanosecond mtime identity',
+    async () => {
+      const { native } = await import('../src/native.ts')
+      const uid = process.getuid?.() ?? 0
+      const base = join(root, 'session-scan')
+      const dir = join(base, 'sessions')
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      const small = join(dir, 'small.jsonl')
+      const wideHeader = `{"type":"session","id":"wide","pad":"${'a'.repeat(5000)}"}`
+      const wide = join(dir, 'wide.jsonl')
+      const huge = join(dir, 'huge.jsonl')
+      const outside = join(base, 'outside.jsonl')
+      writeFileSync(small, '{"id":"small"}\nrest\n', { mode: 0o600 })
+      writeFileSync(wide, `${wideHeader}\n`, { mode: 0o600 })
+      writeFileSync(huge, 'z'.repeat(70000), { mode: 0o600 })
+      writeFileSync(outside, '{"id":"out"}\n', { mode: 0o600 })
+      symlinkSync(outside, join(dir, 'link.jsonl'))
+      linkSync(outside, join(dir, 'hard.jsonl'))
+      assert.deepEqual(native().scanSessionDirectory(dir, uid, 10), [])
+      const scanned = native().scanSessionDirectory(dir, uid, 1)
+      const byName = new Map(scanned.map(row => [row[0], row]))
+      assert.deepEqual([...byName.keys()].toSorted(), ['small.jsonl', 'wide.jsonl'])
+      assert.equal(byName.get('small.jsonl')?.[1], '{"id":"small"}')
+      assert.equal(byName.get('wide.jsonl')?.[1], wideHeader)
+      const smallRow = byName.get('small.jsonl')
+      assert.ok(smallRow !== undefined)
+      rewriteWithinSameSecond(small, '{"id":"small"}\nrest\n', BigInt(smallRow[4]))
+      assert.equal(
+        native().unlinkVerifiedFile(dir, smallRow[0], smallRow[2], smallRow[3], smallRow[4]),
+        false,
+        'nanosecond mtime change prevents unlink'
+      )
+      assert.equal(existsSync(small), true)
+      const rescanned = new Map(
+        native()
+          .scanSessionDirectory(dir, uid, 1)
+          .map(row => [row[0], row])
+      )
+      const freshSmall = rescanned.get('small.jsonl')
+      assert.ok(freshSmall !== undefined)
+      assert.equal(
+        native().unlinkVerifiedFile(
+          dir,
+          freshSmall[0],
+          freshSmall[2],
+          freshSmall[3],
+          freshSmall[4]
+        ),
+        true
+      )
+      assert.equal(existsSync(small), false)
+      const dirLink = join(base, 'sessions-link')
+      symlinkSync(dir, dirLink)
+      const wideRow = rescanned.get('wide.jsonl')
+      assert.ok(wideRow !== undefined)
+      assert.equal(
+        native().unlinkVerifiedFile(dirLink, wideRow[0], wideRow[2], wideRow[3], wideRow[4]),
+        false,
+        'symlinked directory prevents unlink'
+      )
+      assert.throws(
+        () =>
+          native().unlinkVerifiedFile(dir, '../outside.jsonl', wideRow[2], wideRow[3], wideRow[4]),
+        /path separators/
+      )
+      assert.throws(
+        () =>
+          native().unlinkVerifiedFile(
+            dir,
+            wideRow[0],
+            wideRow[2],
+            wideRow[3],
+            `${wideRow[4]}\0junk`
+          ),
+        /mtimeNs/
+      )
+      assert.throws(
+        () =>
+          native().unlinkVerifiedFile(
+            dir,
+            wideRow[0],
+            `${'0'.repeat(31)}999`,
+            wideRow[3],
+            wideRow[4]
+          ),
+        /device/
+      )
     }
   )
   console.log(JSON.stringify({ result: 'passed', checks: passed }, null, 2))

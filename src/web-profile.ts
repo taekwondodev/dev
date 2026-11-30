@@ -533,8 +533,7 @@ export const makeBrowserProfileOwner = (options: BrowserProfileOptions): Browser
     if (present) {
       const root = realpathSync(paths.root)
       const real = realpathSync(paths.userDataDir)
-      if (real !== root && real.startsWith(`${root}/`))
-        rmSync(real, { recursive: true, force: true })
+      if (real !== root && real.startsWith(`${root}/`)) nativeAddon().removePathRecursive(real)
     }
     rmSync(paths.state, { force: true })
     return present ? { kind: 'removed', path: paths.userDataDir } : { kind: 'already-absent' }

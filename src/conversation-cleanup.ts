@@ -1,15 +1,4 @@
-import {
-  constants,
-  openSync,
-  closeSync,
-  fstatSync,
-  lstatSync,
-  readSync,
-  readdirSync,
-  realpathSync,
-  unlinkSync,
-  type BigIntStats,
-} from 'node:fs'
+import { lstatSync, readdirSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
@@ -25,6 +14,7 @@ import {
 import { RETAINED_CONVERSATIONS, newestFirst } from './conversation-retention.ts'
 import { WorkStore, type ProtectedReferences } from './work-store.ts'
 import { errorText } from './error-text.ts'
+import { native } from './native.ts'
 import { canonicalPath } from './workspace-paths.ts'
 
 const Header = Schema.Struct({
@@ -34,9 +24,6 @@ const Header = Schema.Struct({
   cwd: Schema.NonEmptyString,
 })
 const decodeHeader = Schema.decodeUnknownSync(Schema.fromJsonString(Header))
-const HEADER_INITIAL_BYTES = 4 * 1024
-const HEADER_BYTES = 64 * 1024
-const smallHeaderBuffer = Buffer.allocUnsafe(HEADER_INITIAL_BYTES)
 
 export class CleanupError extends Schema.TaggedError<
   CleanupError,
@@ -47,64 +34,40 @@ export class CleanupError extends Schema.TaggedError<
 const cleanupError = (cause: unknown) => new CleanupError({ message: errorText(cause) })
 
 interface Candidate {
+  readonly name: string
   readonly path: string
   readonly sessionId: string
   readonly modifiedAt: bigint
-  readonly identity: BigIntStats
+  readonly dev: string
+  readonly ino: string
+  readonly mtimeNs: string
   eligible: boolean
-}
-const sameIdentity = (left: BigIntStats, right: BigIntStats): boolean =>
-  right.isFile() &&
-  right.nlink === 1n &&
-  left.dev === right.dev &&
-  left.ino === right.ino &&
-  left.mtimeNs === right.mtimeNs
-
-const readHeader = (fd: number): string | undefined => {
-  const firstRead = readSync(fd, smallHeaderBuffer, 0, HEADER_INITIAL_BYTES, 0)
-  const firstNewline = smallHeaderBuffer.subarray(0, firstRead).indexOf(10)
-  if (firstNewline !== -1) return smallHeaderBuffer.toString('utf8', 0, firstNewline)
-  if (firstRead < HEADER_INITIAL_BYTES) return smallHeaderBuffer.toString('utf8', 0, firstRead)
-  const buffer = Buffer.allocUnsafe(HEADER_BYTES)
-  smallHeaderBuffer.copy(buffer, 0, 0, firstRead)
-  const restRead = readSync(fd, buffer, firstRead, HEADER_BYTES - firstRead, firstRead)
-  const total = firstRead + restRead
-  const restNewline = buffer.subarray(firstRead, total).indexOf(10)
-  if (restNewline !== -1) return buffer.toString('utf8', 0, firstRead + restNewline)
-  return total < HEADER_BYTES ? buffer.toString('utf8', 0, total) : undefined
 }
 
 const inventory = (directory: string, retained: number): readonly Candidate[] => {
-  const info = lstatSync(directory)
-  if (!info.isDirectory() || info.uid !== process.getuid?.())
+  const uid = process.getuid?.()
+  if (uid === undefined)
     throw new Error(`Cleanup requires a directory of the current user: ${directory}`)
-  const names = readdirSync(directory).filter(name => name.endsWith('.jsonl'))
-  if (names.length <= retained) return []
-  return names.flatMap(name => {
-    const path = join(directory, name)
-    let fd: number | undefined
+  const entries = native().scanSessionDirectory(directory, uid, retained)
+  const candidates: Candidate[] = []
+  for (const [name, line, dev, ino, mtimeNs] of entries) {
     try {
-      const before = lstatSync(path, { bigint: true })
-      if (!before.isFile() || before.nlink !== 1n || before.uid !== BigInt(info.uid)) return []
-      fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW)
-      if (!sameIdentity(before, fstatSync(fd, { bigint: true }))) return []
-      const line = readHeader(fd)
-      if (line === undefined) return []
-      return [
-        {
-          path,
-          sessionId: decodeHeader(line).id,
-          modifiedAt: before.mtimeNs,
-          identity: before,
-          eligible: false,
-        },
-      ]
+      const sessionId = decodeHeader(line).id
+      candidates.push({
+        name,
+        path: join(directory, name),
+        sessionId,
+        modifiedAt: BigInt(mtimeNs),
+        dev,
+        ino,
+        mtimeNs,
+        eligible: false,
+      })
     } catch {
-      return []
-    } finally {
-      if (fd !== undefined) closeSync(fd)
+      continue
     }
-  })
+  }
+  return candidates
 }
 
 const countSessionFiles = (directory: string): number => {
@@ -195,16 +158,15 @@ export const cleanConversationsWithProtected = Effect.fnUntraced(function* (
                   { sessionId: candidate.sessionId, sessionFile: candidate.path, dataHome: home },
                   () => {
                     if (
-                      realpathSync(directory) !== directory ||
-                      !lstatSync(directory).isDirectory()
+                      native().unlinkVerifiedFile(
+                        directory,
+                        candidate.name,
+                        candidate.dev,
+                        candidate.ino,
+                        candidate.mtimeNs
+                      )
                     )
-                      return
-                    if (
-                      !sameIdentity(candidate.identity, lstatSync(candidate.path, { bigint: true }))
-                    )
-                      return
-                    unlinkSync(candidate.path)
-                    removed += 1
+                      removed += 1
                   }
                 )
               } catch {
