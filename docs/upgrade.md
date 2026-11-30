@@ -40,18 +40,18 @@ If the command refuses to reuse the upgrade worktree, preserve local work as dir
 
 ## 3. Merge and update
 
-After merging the upgrade PR, run `dev update` from any directory, or from dev's main installation checkout:
+After merging the upgrade PR, with the installation checkout on `main`, run `dev update` from any directory or `npm run update` in the checkout:
 
 ```bash
 git switch main
 npm run update
 ```
 
-For update options and its `upgrade` alias, see [Maintenance](launcher.md#maintenance).
+For update commands, options and aliases, see [Maintenance](launcher.md#maintenance).
 
 From this checkout on `main`, update removes the upgrade worktree, its attached local branch, its workspace registration and the Pi candidate, even when dev is already up to date.
 
-Update's last step, `pi update --all`, installs Pi's latest release and updates its global packages, which can be newer than the `config.pi` the last upgrade verified.
+Update's last step, `pi update --all`, installs Pi's latest release, which can be newer than the `config.pi` the last upgrade verified.
 
 After a Pi change, run one normal session, then `npm run profile`. Use [Usage profile](usage-profile.md) to interpret the report and its limitations.
 
