@@ -253,6 +253,71 @@ const checkRequireResourceLeaks = (fn: ParsedFunction, path: string, errors: str
   }
 }
 
+const checkFlockUnlockBeforeClose = (fn: ParsedFunction, path: string, errors: string[]): void => {
+  const hasLockUn = /\bflock\s*\([^;{}]*\bLOCK_UN\b/.test(fn.body)
+  if (hasLockUn && !/\bEINTR\b/.test(fn.body))
+    errors.push(
+      `flock(..., LOCK_UN) in ${fn.name} (${path}) must retry on EINTR so unlocking cannot be skipped by a signal.`
+    )
+
+  const lines = fn.body.split('\n').map(line => line.trim())
+  const hasPrecedingUnlock = (index: number, target: string): boolean => {
+    const escaped = target.replace(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`)
+    const unlockPattern = new RegExp(
+      `\\b(?:unlock_flock_fd\\s*\\(\\s*${escaped}\\s*\\)|flock\\s*\\(\\s*${escaped}\\s*,\\s*LOCK_UN\\s*\\))`
+    )
+    for (let back = index; back >= Math.max(0, index - 3); back -= 1) {
+      const candidate = lines[back] ?? ''
+      if (unlockPattern.test(candidate)) return true
+      if (back < index && candidate.length > 0 && !candidate.endsWith('{')) break
+    }
+    return false
+  }
+
+  let lockedDepth: number | undefined
+  let breakLoopDepth: number | undefined
+  let postBreakLockedDepth: number | undefined
+  let depth = 0
+  const isFlockReleaseFn =
+    fn.name === 'flock_release' || /\bstate_untrack_flock_fd\s*\(/.test(fn.body)
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i] ?? ''
+    if (line.length === 0) continue
+    const opens = (line.match(/\{/g) ?? []).length
+    const closes = (line.match(/\}/g) ?? []).length
+
+    if (/\bif\s*\(\s*flock\s*\([^)]+\)\s*==\s*0\s*\)\s*break\s*;/.test(line)) {
+      breakLoopDepth = depth
+    } else if (/\bif\s*\(\s*flock\s*\([^)]+\)\s*==\s*0\s*\)\s*\{/.test(line)) {
+      lockedDepth = depth + opens - closes
+    }
+
+    for (const match of line.matchAll(/\bclose\s*\(\s*([^)]+?)\s*\)/g)) {
+      const target = match[1]!.trim()
+      const closingTrackedFlock = /\bflock_fds\s*\[/.test(target)
+      const inLockedRegion =
+        closingTrackedFlock ||
+        isFlockReleaseFn ||
+        (postBreakLockedDepth !== undefined && depth >= postBreakLockedDepth) ||
+        (lockedDepth !== undefined && depth >= lockedDepth)
+      if (inLockedRegion && !hasPrecedingUnlock(i, target))
+        errors.push(
+          `close(${target}) on an flock-held descriptor without preceding unlock_flock_fd(${target}) or flock(${target}, LOCK_UN) in ${fn.name} (${path}). Unlock before close so a concurrently forked pre-exec child cannot hold the open file description locked.`
+        )
+    }
+
+    depth += opens - closes
+    if (lockedDepth !== undefined && depth < lockedDepth) lockedDepth = undefined
+    if (breakLoopDepth !== undefined && depth < breakLoopDepth) {
+      postBreakLockedDepth = depth
+      breakLoopDepth = undefined
+    } else if (postBreakLockedDepth !== undefined && depth < postBreakLockedDepth) {
+      postBreakLockedDepth = undefined
+    }
+  }
+}
+
 const checkPathBoundaryGuards = (fn: ParsedFunction, path: string, errors: string[]): void => {
   if (fn.name === 'remove_path_recursive' && !/\bpath_ends_with_dot_segment\s*\(/.test(fn.body))
     errors.push(
@@ -323,6 +388,7 @@ export const checkNativeSource = (rawSource: string, path: string): string[] => 
   for (const fn of extractFunctions(source, rawSource)) {
     checkNapiStringReads(fn, path, errors)
     checkRequireResourceLeaks(fn, path, errors)
+    checkFlockUnlockBeforeClose(fn, path, errors)
     checkPathBoundaryGuards(fn, path, errors)
   }
   return errors

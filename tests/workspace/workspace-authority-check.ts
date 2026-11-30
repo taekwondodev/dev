@@ -31,7 +31,11 @@ import { unsupportedAuthorityStorage, WorkspaceAuthority } from '../../src/works
 import { canonicalGitWorkspace } from '../../src/workspace-git.ts'
 import { authorityPaths } from '../../src/workspace-authority-root.ts'
 import { conversationRecord } from '../../src/workspace-attachment.ts'
-import { acquireConversationPresence } from '../../src/workspace-gates.ts'
+import {
+  acquireConversationPresence,
+  acquirePathGates,
+  releaseGates,
+} from '../../src/workspace-gates.ts'
 import { native } from '../../src/native.ts'
 import { deferred, equalWith, makeClaims } from './workspace-check-support.ts'
 import {
@@ -1150,14 +1154,24 @@ try {
         conversation: conversation('delegated'),
         cwd: repo,
       })
-      const delegatedResult = ready(await delegating.authorize({ kind: 'delegated-write' }))
+      const [delegatedResult, secondDelegated] = (
+        await Promise.all([
+          delegating.authorize({ kind: 'delegated-write' }),
+          delegating.authorize({ kind: 'delegated-write' }),
+        ])
+      ).map(ready)
       assert.equal(delegatedResult.origin, 'managed')
       assert.notEqual(delegatedResult.checkout, firstGrant.checkout)
       assert.equal(git(['rev-parse', 'HEAD'], delegatedResult.checkout), commit)
       assert.notEqual(delegatedResult.workspaceId, firstGrant.workspaceId)
-      const secondDelegated = ready(await delegating.authorize({ kind: 'delegated-write' }))
       assert.notEqual(secondDelegated.workspaceId, delegatedResult.workspaceId)
       assert.equal(git(['rev-parse', 'HEAD'], secondDelegated.checkout), commit)
+      for (const worktree of [delegatedResult, secondDelegated])
+        assert.throws(
+          () => acquirePathGates(authorityPaths(root), worktree.checkout, 'writer'),
+          /Write lock is busy/,
+          'concurrent delegated allocations must keep every sibling worktree writer lock held'
+        )
       return {
         readerOne: firstReader,
         readerTwo: secondReader,
@@ -1203,6 +1217,8 @@ try {
         'one foreign task per conversation and checkout'
       )
       assert.notEqual(second.workspaceId, elsewhere.workspaceId)
+      const foreignProbe = acquirePathGates(authorityPaths(root), foreignRepo, 'removal')
+      releaseGates(foreignProbe)
       const views = await lifecycle.inspect({ cwd: foreignRepo })
       for (const grant of [elsewhere, second])
         assert.ok(

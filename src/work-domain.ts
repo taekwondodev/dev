@@ -141,28 +141,18 @@ export const UsageSchema = Schema.Struct({
 })
 export type Usage = typeof UsageSchema.Type
 
-const Count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))
-
 export const ACTIVITY_TEXT_LIMIT = 120
-const ActivityText = Schema.String.check(Schema.isMaxLength(ACTIVITY_TEXT_LIMIT))
 
-export const ChildActivitySchema = Schema.Union([
-  Schema.Struct({
-    kind: Schema.Literal('tool'),
-    name: Schema.NonEmptyString.check(Schema.isMaxLength(ACTIVITY_TEXT_LIMIT)),
-    target: Schema.optionalKey(ActivityText),
-  }),
-  Schema.Struct({ kind: Schema.Literal('thinking') }),
-  Schema.Struct({ kind: Schema.Literal('writing') }),
-  Schema.Struct({ kind: Schema.Literal('retrying'), message: ActivityText }),
-]).pipe(Schema.toTaggedUnion('kind'))
-export type ChildActivity = typeof ChildActivitySchema.Type
+export type ChildActivity =
+  | { readonly kind: 'tool'; readonly name: string; readonly target?: string }
+  | { readonly kind: 'thinking' }
+  | { readonly kind: 'writing' }
+  | { readonly kind: 'retrying'; readonly message: string }
 
-export const ChildLiveSchema = Schema.Struct({
-  turns: Count,
-  activity: Schema.optionalKey(ChildActivitySchema),
-})
-export type ChildLive = typeof ChildLiveSchema.Type
+export interface ChildLive {
+  readonly turns: number
+  readonly activity?: ChildActivity
+}
 
 export const ContextUsageSchema = Schema.Struct({
   tokens: Schema.NullOr(Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0))),
@@ -226,7 +216,6 @@ const AttemptRecordFactFields = {
   cleanupError: Schema.optional(Schema.String),
   gateReleaseWarning: Schema.optional(Schema.String),
   deliveryError: Schema.optional(Schema.String),
-  protocolError: Schema.optional(Schema.String),
   processObservation: Schema.optional(Schema.String),
   recovery: Schema.optional(Schema.String),
   model: Schema.optional(Schema.String),
@@ -552,14 +541,6 @@ export class WorkPersistenceError extends Schema.TaggedError<
   cause: Schema.optional(Schema.Defect()),
 }) {}
 
-export class WorkProtocolError extends Schema.TaggedError<
-  WorkProtocolError,
-  { readonly brand: unique symbol }
->()('WorkProtocolError', {
-  message: Schema.String,
-  cause: Schema.optional(Schema.Defect()),
-}) {}
-
 export class WorkDispatchError extends Schema.TaggedError<
   WorkDispatchError,
   { readonly brand: unique symbol }
@@ -578,7 +559,6 @@ export type WorkFailure =
   | WorkHandoffRequired
   | WorkSetupError
   | WorkPersistenceError
-  | WorkProtocolError
   | WorkDispatchError
 
 export interface WorkOwnerService {

@@ -483,16 +483,6 @@ const finishConfirmed = (
       lease.gates = undefined
     }
   }
-  for (let index = state.extraGates.length - 1; index >= 0; index--) {
-    const held = state.extraGates[index]
-    if (
-      held?.workspaceId === sourceWorkspaceId &&
-      held.repositoryId === pending.sourceRepositoryId
-    ) {
-      releaseGates(held.gates)
-      state.extraGates.splice(index, 1)
-    }
-  }
   state.binding = confirmedBinding
   state.repositoryId = pending.targetRepositoryId
   state.pending = undefined

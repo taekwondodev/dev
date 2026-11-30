@@ -63,7 +63,6 @@ try {
           settled
         )
         assertStatus(record, 'cancelled')
-        assert.equal(record.protocolError, undefined)
         const file = cancelLog(fixture.dataHome, started.id)
         const signals = existsSync(file)
           ? readFileSync(file, 'utf8').split('\n').filter(Boolean).length

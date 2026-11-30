@@ -71,13 +71,20 @@ static void close_vnode_watcher(VnodeWatcher *watcher) {
   }
 }
 
+static void unlock_flock_fd(int fd) {
+  while (flock(fd, LOCK_UN) != 0 && errno == EINTR) {}
+}
+
 static void finalize_native_state(napi_env env, void *data, void *hint) {
   (void)env;
   (void)hint;
   NativeState *state = (NativeState *)data;
   if (state != NULL) {
     for (size_t i = 0; i < state->flock_count; i += 1) {
-      if (state->flock_fds[i] >= 0) close(state->flock_fds[i]);
+      if (state->flock_fds[i] >= 0) {
+        unlock_flock_fd(state->flock_fds[i]);
+        close(state->flock_fds[i]);
+      }
     }
     free(state->flock_fds);
     for (size_t i = 0; i < state->watcher_count; i += 1) {
@@ -1500,12 +1507,14 @@ static napi_value flock_acquire(napi_env env, napi_callback_info info) {
 
     if (fstat(fd, &st) != 0) {
       int code = errno;
+      unlock_flock_fd(fd);
       close(fd);
       return fail(env, "fstat", code);
     }
     struct stat current;
     if (lstat(path, &current) != 0) {
       int code = errno;
+      unlock_flock_fd(fd);
       close(fd);
       if (code == ENOENT) {
         if (create && race + 1 < FLOCK_RACE_ATTEMPTS) continue;
@@ -1516,6 +1525,7 @@ static napi_value flock_acquire(napi_env env, napi_callback_info info) {
     if (!S_ISREG(st.st_mode) || !S_ISREG(current.st_mode) || current.st_dev != st.st_dev ||
         current.st_ino != st.st_ino || current.st_uid != st.st_uid ||
         (current.st_mode & 07777) != (st.st_mode & 07777) || current.st_nlink != st.st_nlink) {
+      unlock_flock_fd(fd);
       close(fd);
       if (create && race + 1 < FLOCK_RACE_ATTEMPTS) continue;
       return make_flock_error(env, "unsafe");
@@ -1549,10 +1559,12 @@ static napi_value flock_acquire(napi_env env, napi_callback_info info) {
         napi_set_named_property(env, object, "uid", uid_val) != napi_ok ||
         napi_set_named_property(env, object, "mode", mode_val) != napi_ok ||
         napi_set_named_property(env, object, "nlink", nlink_val) != napi_ok) {
+      unlock_flock_fd(fd);
       close(fd);
       return reject(env, "Node-API call failed while building flock result");
     }
     if (!state_track_flock_fd(env, state, fd)) {
+      unlock_flock_fd(fd);
       close(fd);
       return NULL;
     }
@@ -1574,6 +1586,7 @@ static napi_value flock_release(napi_env env, napi_callback_info info) {
   if (state == NULL) return NULL;
   if (!state_untrack_flock_fd(state, fd))
     return reject(env, "Lock file descriptor is not held by this runtime");
+  unlock_flock_fd(fd);
   if (close(fd) != 0) return fail(env, "close", errno);
   napi_value undef;
   REQUIRE(napi_get_undefined(env, &undef));
@@ -1650,6 +1663,7 @@ static napi_value flock_probe(napi_env env, napi_callback_info info) {
   for (;;) {
     if (flock(fd, lock_op) == 0) {
       if (!has_expected) {
+        unlock_flock_fd(fd);
         close(fd);
         free(expected_heap);
         return text(env, "free");
@@ -1661,6 +1675,7 @@ static napi_value flock_probe(napi_env env, napi_callback_info info) {
       if (want > sizeof actual_stack) {
         actual_heap = malloc(want);
         if (actual_heap == NULL) {
+          unlock_flock_fd(fd);
           close(fd);
           free(expected_heap);
           return fail(env, "malloc", ENOMEM);
@@ -1673,6 +1688,7 @@ static napi_value flock_probe(napi_env env, napi_callback_info info) {
         if (n < 0) {
           if (errno == EINTR) continue;
           int code = errno;
+          unlock_flock_fd(fd);
           close(fd);
           free(actual_heap);
           free(expected_heap);
@@ -1681,6 +1697,7 @@ static napi_value flock_probe(napi_env env, napi_callback_info info) {
         if (n == 0) break;
         total += (size_t)n;
       }
+      unlock_flock_fd(fd);
       close(fd);
       bool matched = total == expected_len &&
                      (expected_len == 0 || memcmp(actual, expected, expected_len) == 0);

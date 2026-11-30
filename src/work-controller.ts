@@ -27,7 +27,6 @@ import {
   WorkHandoffRequired,
   WorkOwner,
   WorkPersistenceError,
-  WorkProtocolError,
   WorkSetupError,
   asAttemptId,
   asGenerationId,
@@ -73,7 +72,7 @@ import {
   unavailableAttempt,
   type WorkActions,
 } from './work-actions.ts'
-import { CoordinatorWorkInputSchema, decodeWorkInput, parseChildMessage } from './work-protocol.ts'
+import { CoordinatorWorkInputSchema, decodeWorkInput, type ChildMessage } from './work-protocol.ts'
 import {
   makeChildProcessTracker,
   runPiChild,
@@ -110,7 +109,7 @@ import { RUN_CANCELLED } from './work-model-text.ts'
 import { QUIET_AFTER_MS, watchQuiet, type QuietChange } from './work-quiet.ts'
 
 type ProcessEvent =
-  | { readonly type: 'message'; readonly raw: unknown }
+  | { readonly type: 'message'; readonly message: ChildMessage }
   | { readonly type: 'agent-done' }
   | { readonly type: 'exit'; readonly code: number | null; readonly signal: NodeJS.Signals | null }
   | { readonly type: 'error'; readonly message: string }
@@ -292,7 +291,6 @@ const toFailure = (cause: unknown): WorkFailure => {
     cause instanceof WorkHandoffRequired ||
     cause instanceof WorkDispatchError ||
     cause instanceof WorkPersistenceError ||
-    cause instanceof WorkProtocolError ||
     cause instanceof WorkSetupError
   )
     return cause
@@ -1266,13 +1264,12 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       request: input =>
         Effect.gen(function* () {
           const reply = yield* Deferred.make<unknown, WorkError>()
-          yield* Effect.forkIn(scope)(
-            Effect.exit(
-              Effect.acquireUseRelease(
-                Effect.sync(() => {
-                  job.pendingRequests += 1
-                }),
-                () =>
+          yield* Effect.uninterruptible(
+            Effect.gen(function* () {
+              if (state.closed) return yield* new WorkError({ message: BACKGROUND_WORK_CLOSED })
+              job.pendingRequests += 1
+              yield* Effect.forkIn(scope)(
+                Effect.exit(
                   Effect.gen(function* () {
                     yield* Effect.try({
                       try: () => assertCoordinatingUnsafe(job),
@@ -1287,18 +1284,28 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
                         ? cause
                         : new WorkError({ message: errorText(cause) })
                     )
+                  )
+                ).pipe(
+                  Effect.ensuring(
+                    Effect.sync(() => {
+                      job.pendingRequests -= 1
+                      if (
+                        job.pendingRequests === 0 &&
+                        job.leaves.size === 0 &&
+                        isCoordinatingUnsafe(job)
+                      )
+                        Queue.offerUnsafe(wake, undefined)
+                    })
                   ),
-                () =>
-                  Effect.sync(() => {
-                    job.pendingRequests -= 1
-                  })
+                  Effect.flatMap(exit => Deferred.done(reply, exit))
+                )
               )
-            ).pipe(Effect.flatMap(exit => Deferred.done(reply, exit)))
+            })
           )
           return yield* Deferred.await(reply)
         }),
       pending: Effect.gen(function* () {
-        const live = job.leaves.size
+        const live = job.leaves.size + job.pendingRequests
         const outcomes = yield* Effect.forEach(
           [...job.undelivered.values()],
           view =>
@@ -1644,8 +1651,8 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
           model: request.selection?.model,
           effort: request.selection?.effort,
         }
-        const emit = (message: unknown): void => {
-          Queue.offerUnsafe(job.events, { type: 'message', raw: message })
+        const emit = (message: ChildMessage): void => {
+          Queue.offerUnsafe(job.events, { type: 'message', message })
         }
         yield* Effect.forkIn(scope)(
           runPiChild(agentRequest, emit, {
@@ -1881,7 +1888,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
   })
 
   const childMessage = Effect.fnUntraced(
-    function* (job: Job, raw: unknown): Effect.fn.Return<void, WorkFailure> {
+    function* (job: Job, message: ChildMessage): Effect.fn.Return<void, WorkFailure> {
       const { token } = job.lifecycle
       if (
         !job.lifecycle.isActive() ||
@@ -1889,10 +1896,6 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
         token.generation !== state.generation
       )
         return
-      const message = yield* parseChildMessage(raw, {
-        cwd: job.cwd,
-        sessionDir: join(dataHome, 'child-sessions'),
-      }).pipe(Effect.mapError(toFailure))
       if (message.type === 'activity') {
         job.live = {
           turns: message.turns,
@@ -1925,11 +1928,6 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
           onChange()
         }
       } else {
-        const unresolved = job.pendingRequests + job.leaves.size + job.undelivered.size
-        if (message.error === undefined && unresolved > 0)
-          return yield* new WorkProtocolError({
-            message: `Agent reported with ${unresolved} requests or results pending`,
-          })
         const outcome = yield* commitCurrentBestEffort(job, token, () =>
           job.lifecycle.transition.result(token, {
             ...(message.model === undefined ? {} : { model: message.model }),
@@ -1962,12 +1960,12 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
             const { token } = job.lifecycle
             const message = errorText(error)
             const outcome = yield* commitCurrentBestEffort(job, token, () =>
-              error instanceof WorkProtocolError
-                ? job.lifecycle.transition.rejectedMessage(token, message)
-                : job.lifecycle.transition.persistenceError(token, message)
+              job.lifecycle.transition.persistenceError(token, message)
             )
             if (outcome !== undefined)
-              yield* Effect.forkIn(scope)(Effect.ignore(cancelJob(job, 'invalid agent message')))
+              yield* Effect.forkIn(scope)(
+                Effect.ignore(cancelJob(job, 'agent message persistence failed'))
+              )
           })
         )
       )
@@ -1981,7 +1979,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
         Effect.gen(function* () {
           if (!job.lifecycle.hasExited()) {
             const event = yield* Queue.take(job.events)
-            if (event.type === 'message') yield* childMessage(job, event.raw)
+            if (event.type === 'message') yield* childMessage(job, event.message)
             else if (event.type === 'error')
               yield* commitBestEffort(job, () =>
                 job.lifecycle.transition.processError(token, event.message)
@@ -1995,7 +1993,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
           const pending = yield* Queue.poll(job.events)
           if (Option.isSome(pending)) {
             const event = pending.value
-            if (event.type === 'message') yield* childMessage(job, event.raw)
+            if (event.type === 'message') yield* childMessage(job, event.message)
             else if (event.type === 'error')
               yield* commitBestEffort(job, () =>
                 job.lifecycle.transition.processError(token, event.message)
