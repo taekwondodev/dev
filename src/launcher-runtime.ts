@@ -1,6 +1,7 @@
 import * as NodeFileSystem from '@effect/platform-node/NodeFileSystem'
 import * as NodePath from '@effect/platform-node/NodePath'
 import * as NodeRuntime from '@effect/platform-node/NodeRuntime'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { realpathSync } from 'node:fs'
 import { flushCompileCache } from 'node:module'
 import { homedir } from 'node:os'
@@ -21,7 +22,10 @@ import * as Scope from 'effect/Scope'
 import type * as FileSystem from 'effect/FileSystem'
 import type {
   AgentSessionServices,
+  Extension as PiExtension,
+  ExtensionRuntime as PiExtensionRuntime,
   InlineExtension,
+  LoadExtensionsResult,
   ProjectTrustContext,
 } from '@earendil-works/pi-coding-agent'
 import {
@@ -257,7 +261,7 @@ const validateDiagnostics = (
 export interface RuntimeParts {
   readonly api: PiApi
   readonly packageRoot: string
-  readonly piRelease?: string
+  readonly packageVersion?: string
   readonly dataHome: string
   readonly profile: Profile
   readonly guard: SessionGuard
@@ -269,6 +273,135 @@ export interface RuntimeParts {
   readonly modelRuntime?: Effect.Effect<ModelRuntime, LauncherError>
   readonly model?: SessionModel
   readonly extensions?: (dev: readonly NamedExtension[], cwd: string) => readonly InlineExtension[]
+}
+
+const OMITTED_CHILD_EVENTS = new Set(['input', 'user_bash', 'resources_discover'])
+
+const guardRuntimeProperty = <K extends keyof PiExtensionRuntime>(
+  runtime: PiExtensionRuntime,
+  key: K,
+  onChild: (child: PiExtensionRuntime) => PiExtensionRuntime[K],
+  scope: AsyncLocalStorage<PiExtensionRuntime>
+): void => {
+  let current = runtime[key]
+  Object.defineProperty(runtime, key, {
+    configurable: true,
+    enumerable: true,
+    get: () => {
+      const child = scope.getStore()
+      return child === undefined ? current : onChild(child)
+    },
+    set: (next: PiExtensionRuntime[K]) => {
+      current = next
+    },
+  })
+}
+
+const guardLeadRuntime = (
+  runtime: PiExtensionRuntime,
+  scope: AsyncLocalStorage<PiExtensionRuntime>
+): void => {
+  guardRuntimeProperty(runtime, 'assertActive', child => () => child.assertActive(), scope)
+  guardRuntimeProperty(runtime, 'getActiveTools', child => () => child.getActiveTools(), scope)
+  guardRuntimeProperty(runtime, 'getAllTools', child => () => child.getAllTools(), scope)
+  guardRuntimeProperty(runtime, 'getSettings', child => () => child.getSettings(), scope)
+  guardRuntimeProperty(runtime, 'getThinkingLevel', child => () => child.getThinkingLevel(), scope)
+  guardRuntimeProperty(runtime, 'getSessionName', child => () => child.getSessionName(), scope)
+  guardRuntimeProperty(runtime, 'getCommands', child => () => child.getCommands(), scope)
+  guardRuntimeProperty(runtime, 'setActiveTools', () => () => undefined, scope)
+  guardRuntimeProperty(runtime, 'sendMessage', () => () => undefined, scope)
+  guardRuntimeProperty(runtime, 'sendUserMessage', () => () => undefined, scope)
+  guardRuntimeProperty(runtime, 'appendEntry', () => () => undefined, scope)
+  guardRuntimeProperty(runtime, 'setSessionName', () => () => undefined, scope)
+  guardRuntimeProperty(runtime, 'setLabel', () => () => undefined, scope)
+  guardRuntimeProperty(runtime, 'setModel', () => () => Promise.resolve(false), scope)
+  guardRuntimeProperty(runtime, 'setThinkingLevel', () => () => undefined, scope)
+  guardRuntimeProperty(runtime, 'refreshTools', () => () => undefined, scope)
+  guardRuntimeProperty(runtime, 'registerProvider', () => () => undefined, scope)
+  guardRuntimeProperty(runtime, 'unregisterProvider', () => () => undefined, scope)
+  guardRuntimeProperty(runtime, 'registerNativeProvider', () => () => undefined, scope)
+  guardRuntimeProperty(runtime, 'registerVirtualModel', () => () => undefined, scope)
+  guardRuntimeProperty(runtime, 'unregisterVirtualModel', () => () => undefined, scope)
+}
+
+const isUserProviderExtension = (extension: PiExtension, paths: ReadonlySet<string>): boolean =>
+  extension.sourceInfo.source !== 'sdk' &&
+  extension.sourceInfo.scope === 'user' &&
+  (paths.has(extension.resolvedPath) || paths.has(extension.path))
+
+export interface ProviderExtensionForwarder {
+  readonly record: (loaded: LoadExtensionsResult) => LoadExtensionsResult
+  readonly forChild: (
+    extensions: readonly PiExtension[],
+    childRuntime: PiExtensionRuntime
+  ) => readonly PiExtension[]
+}
+
+export const createProviderExtensionForwarder = (): ProviderExtensionForwarder => {
+  const activePaths = new Set<string>()
+  const childScope = new AsyncLocalStorage<PiExtensionRuntime>()
+  const guardedRuntimes = new WeakSet<PiExtensionRuntime>()
+
+  const record = (loaded: LoadExtensionsResult): LoadExtensionsResult => {
+    const registered = new Set<string>()
+    for (const registration of loaded.runtime.pendingProviderRegistrations)
+      registered.add(registration.extensionPath)
+    for (const registration of loaded.runtime.pendingNativeProviderRegistrations)
+      registered.add(registration.extensionPath)
+    for (const registration of loaded.runtime.pendingVirtualModelRegistrations)
+      registered.add(registration.extensionPath)
+    activePaths.clear()
+    for (const extension of loaded.extensions) {
+      if (!registered.has(extension.resolvedPath) && !registered.has(extension.path)) continue
+      activePaths.add(extension.resolvedPath)
+      activePaths.add(extension.path)
+    }
+    if (!guardedRuntimes.has(loaded.runtime)) {
+      guardedRuntimes.add(loaded.runtime)
+      guardLeadRuntime(loaded.runtime, childScope)
+    }
+    return loaded
+  }
+
+  const wrapForChild = (extension: PiExtension, childRuntime: PiExtensionRuntime): PiExtension => {
+    const handlers: PiExtension['handlers'] = new Map()
+    for (const [event, listeners] of extension.handlers) {
+      if (OMITTED_CHILD_EVENTS.has(event)) continue
+      handlers.set(
+        event,
+        listeners.map(
+          listener =>
+            (...args: unknown[]) =>
+              childScope.run(childRuntime, () => listener(...args))
+        )
+      )
+    }
+    return {
+      path: extension.path,
+      resolvedPath: extension.resolvedPath,
+      sourceInfo: extension.sourceInfo,
+      handlers,
+      tools: new Map(),
+      commands: new Map(),
+      shortcuts: new Map(),
+      flags: new Map(),
+      messageRenderers: new Map(),
+      entryRenderers: new Map(),
+      toolRenderers: [],
+    }
+  }
+
+  return {
+    record,
+    forChild: (extensions, childRuntime) => {
+      const selected: PiExtension[] = []
+      for (const extension of extensions) {
+        if (!isUserProviderExtension(extension, activePaths)) continue
+        selected.push(wrapForChild(extension, childRuntime))
+      }
+      return selected
+    },
+  }
 }
 
 type RuntimeFactoryServices = FileSystem.FileSystem
@@ -413,11 +546,31 @@ const createRuntime = Effect.fnUntraced(function* (
     },
     { concurrency: 'unbounded' }
   )
+  const providerForwarder = createProviderExtensionForwarder()
+  let sessionServices: AgentSessionServices | undefined
   const work = yield* fromSync('Cannot create background-work extension', () =>
     sessionModules.createWorkExtension({
       dataHome,
       profile: profile.name,
-      ...(parts.piRelease === undefined ? {} : { piRelease: parts.piRelease }),
+      host: {
+        pi: {
+          api,
+          packageInfo: { root: packageRoot, version: parts.packageVersion ?? api.VERSION },
+        },
+        modelRuntime,
+        profile,
+        codemode: {
+          showingOutputLimit: sessionModules.showingOutputLimit,
+          codemodeOutputLimit,
+        },
+        providerExtensions: childRuntime =>
+          sessionServices === undefined
+            ? []
+            : providerForwarder.forChild(
+                sessionServices.resourceLoader.getExtensions().extensions,
+                childRuntime
+              ),
+      },
       workspace: { lifecycle, attachment, requestHandoff: workspaceHost.requestHandoff },
       isWorkspaceParked: workspaceHost.isParked,
       workspaceBlockedAccess: workspaceHost.blockedAccess,
@@ -447,6 +600,7 @@ const createRuntime = Effect.fnUntraced(function* (
         additionalSkillPaths: [...resources.skillPaths],
         additionalExtensionPaths: [parts.terminalModule.answeringExtensionPath],
         appendSystemPrompt: [profile.guidance],
+        extensionsOverride: providerForwarder.record,
         extensionFactories: [...(parts.extensions?.(extensions, cwd) ?? extensions)],
       },
       resourceLoaderReloadOptions: {
@@ -466,6 +620,7 @@ const createRuntime = Effect.fnUntraced(function* (
       },
     })
   )
+  sessionServices = services
   const result = yield* fromPromise('Cannot create Pi session', () =>
     api.createAgentSessionFromServices({
       services,
@@ -1658,7 +1813,7 @@ const run = Effect.fnUntraced(function* (
     {
       api,
       packageRoot: packageInfo.root,
-      piRelease: packageInfo.release,
+      packageVersion: packageInfo.version,
       dataHome,
       profile,
       guard,

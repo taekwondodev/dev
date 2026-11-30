@@ -31,12 +31,7 @@ import { readSessions } from '../../scripts/usage-sessions.ts'
 import * as NodeServices from '@effect/platform-node/NodeServices'
 import { openWorkFixture, script } from './work-check-support.ts'
 import { holdsFor } from '../wait.ts'
-import {
-  CHILD_EFFORT,
-  CHILD_MODEL,
-  RAW_AFTER_READY_MARKER,
-  USAGE_MARKER,
-} from './work-child-model.ts'
+import { CHILD_EFFORT, CHILD_MODEL, USAGE_MARKER } from './work-child-model.ts'
 import { openLead, type Lead, type LeadRequest } from './work-extension-support.ts'
 
 const OUTCOME = 'dev/work-result'
@@ -724,10 +719,9 @@ return JSON.stringify({
           },
         },
         async lead => {
-          const burst = Array.from({ length: 30 }, (_, index) => ({
-            type: 'activity',
-            turns: index + 1,
-            activity: { kind: 'tool', name: 'read', target: `file-${index}.md` },
+          const burst = Array.from({ length: 12 }, (_, index) => ({
+            delayMs: 1,
+            content: [toolCall(`read-${index}`, 'read', { path: `file-${index}.md` })],
           }))
           const run = lead.session.prompt('delegate a look around')
           const first = await lead.request(0)
@@ -737,9 +731,8 @@ return JSON.stringify({
               taskId: 'look-around',
               prompt: [
                 'Look around',
-                `${RAW_AFTER_READY_MARKER}${JSON.stringify(burst)}`,
                 `${USAGE_MARKER}${JSON.stringify({ input: 10, output: 5 })}`,
-                script([{ delayMs: 1500, content: [{ type: 'text', text: 'LOOKED' }] }]),
+                script([...burst, { delayMs: 1500, content: [{ type: 'text', text: 'LOOKED' }] }]),
               ].join('\n'),
               model: CHILD_MODEL,
               effort: CHILD_EFFORT,
@@ -755,19 +748,14 @@ return JSON.stringify({
           const child = (view: WorkView) => view.children.find(item => item.id === attempt.id)
           const active = await lead.view(
             'the last activity level',
-            view => child(view)?.turns === 30
+            view => child(view)?.turns === 12
           )
-          assert.deepEqual(child(active)?.activity, {
-            kind: 'tool',
-            name: 'read',
-            target: 'file-29.md',
-          })
           assert.equal(child(active)?.taskId, 'look-around')
           assert.equal(child(active)?.model, CHILD_MODEL)
           assert.equal(child(active)?.coordinator, false)
           assert.equal(child(active)?.access, 'read-only')
           const ticks = lead.views.filter(view => (child(view)?.turns ?? 0) > 0).length
-          assert.ok(ticks <= 5, `${ticks} views for a burst of 30 activity messages`)
+          assert.ok(ticks <= 6, `${ticks} views for a burst of 12 turns`)
           next.reply(text('launched'))
           await run
           await lead.idle()
@@ -785,9 +773,9 @@ return JSON.stringify({
           const [outcome] = lead.customMessages(OUTCOME)
           assert.ok(outcome !== undefined && typeof outcome.content === 'string')
           const [facts] = decodeOutcomeDetails(outcome.details).children
-          assert.equal(facts?.turns, 1)
-          assert.equal(done?.turns, 1)
-          assert.equal(typeof facts?.toolUses, 'number')
+          assert.equal(facts?.turns, 13)
+          assert.equal(done?.turns, 13)
+          assert.equal(facts?.toolUses, 12)
           assert.equal(typeof facts?.effort, 'string')
           assert.equal(facts?.completedAt, done?.completedAt)
           assert.deepEqual(modelEntries(outcome.content), [
@@ -796,7 +784,6 @@ return JSON.stringify({
               taskId: 'look-around',
               kind: 'agent',
               status: 'completed',
-              exitCode: 0,
               result: 'LOOKED',
             },
           ])

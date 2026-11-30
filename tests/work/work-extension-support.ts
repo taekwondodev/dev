@@ -9,6 +9,7 @@ import {
 } from '../workspace/workspace-check-support.ts'
 import { waitFor } from '../wait.ts'
 import type { openWorkFixture } from './work-check-support.ts'
+import { makeScriptedAgentHost } from './work-child-model.ts'
 
 type WorkFixture = Awaited<ReturnType<typeof openWorkFixture>>
 type InstalledPi = Awaited<ReturnType<typeof loadInstalledPi>>
@@ -107,9 +108,7 @@ export const openLead = async (
     ...(options.onReactivationChange === undefined
       ? {}
       : { onReactivationChange: options.onReactivationChange }),
-    ...(options.children === true
-      ? { childEntry: new URL('./work-child-entry.ts', import.meta.url) }
-      : {}),
+    ...(options.children === true ? { host: makeScriptedAgentHost() } : {}),
     ...(options.quietAfterMs === undefined ? {} : { quietAfterMs: options.quietAfterMs }),
     ...(options.now === undefined ? {} : { now: options.now }),
   })

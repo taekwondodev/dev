@@ -5,7 +5,6 @@ import { INSTALLATION_ROOT } from './installation-root.ts'
 
 const LAUNCHER_ENTRY = 'launcher-runtime.ts'
 const STANDALONE_ENTRIES = [
-  'pi-child.ts',
   'workspace-worker.ts',
   'cleanup-runtime.ts',
   'web-browser-owner.ts',

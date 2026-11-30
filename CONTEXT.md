@@ -14,22 +14,22 @@ Text an agent reads while working on another repository, including the structure
 
 ## Background work
 
-| Term                 | Meaning                                                                                                               |
-| -------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| **Lead**             | The Pi conversation the user pairs with.                                                                              |
-| **Controller**       | The part of dev that owns one lead's attempts.                                                                        |
-| **Attempt**          | One command or child execution owned by a lead's controller, including a leaf started through a coordinator.          |
-| **Child**            | A delegated Pi conversation in a separate process with a focused assignment, access level and dispatch selection.     |
-| **Coordinator**      | A child authorized to delegate leaves for one assignment.                                                             |
-| **Leaf**             | A coordinator's child, with no further delegation authority.                                                          |
-| **Dispatch rule**    | A configured harness, model and effort selection for a skill or the default case.                                     |
-| **Outcome**          | An attempt's settled status with the answer or output its controller observed.                                        |
-| **Outcome delivery** | An attempt's outcome arriving in the conversation that started it, acknowledged on that conversation's active branch. |
-| **Quiet notice**     | A report that a running command has stopped producing output, distinct from its outcome.                              |
-| **Attempt summary**  | The compact operational view of an attempt returned to the caller.                                                    |
-| **Inspection**       | The detailed view of an attempt's retained facts and output.                                                          |
-| **Live view**        | The extension-facing view of a session's batch, running commands and blocking notices.                                |
-| **Batch**            | The group of delegated children retained together in a live view.                                                     |
+| Term                 | Meaning                                                                                                                        |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| **Lead**             | The Pi conversation the user pairs with.                                                                                       |
+| **Controller**       | The part of dev that owns one lead's attempts.                                                                                 |
+| **Attempt**          | One command or child execution owned by a lead's controller, including a leaf started through a coordinator.                   |
+| **Child**            | A delegated Pi conversation running in-process inside the lead with a focused assignment, access level and dispatch selection. |
+| **Coordinator**      | A child authorized to delegate leaves for one assignment.                                                                      |
+| **Leaf**             | A coordinator's child, with no further delegation authority.                                                                   |
+| **Dispatch rule**    | A configured harness, model and effort selection for a skill or the default case.                                              |
+| **Outcome**          | An attempt's settled status with the answer or output its controller observed.                                                 |
+| **Outcome delivery** | An attempt's outcome arriving in the conversation that started it, acknowledged on that conversation's active branch.          |
+| **Quiet notice**     | A report that a running command has stopped producing output, distinct from its outcome.                                       |
+| **Attempt summary**  | The compact operational view of an attempt returned to the caller.                                                             |
+| **Inspection**       | The detailed view of an attempt's retained facts and output.                                                                   |
+| **Live view**        | The extension-facing view of a session's batch, running commands and blocking notices.                                         |
+| **Batch**            | The group of delegated children retained together in a live view.                                                              |
 
 A `work` **task key** (`taskId`) is local to the controller. It is not the durable **workflow task** identity (`workflowTaskId`). [Work](docs/work.md) owns execution and delivery behavior; [dispatch](config/README.md) owns selection rules.
 

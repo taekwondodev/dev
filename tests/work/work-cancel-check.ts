@@ -5,7 +5,7 @@ import * as Effect from 'effect/Effect'
 import { makeClaims } from '../workspace/workspace-check-support.ts'
 import { waitFor } from '../wait.ts'
 import { assertStatus, openWorkFixture, script, settled } from './work-check-support.ts'
-import { cancelLog, HOLD_CANCEL } from './work-child-model.ts'
+import { cancelLog } from './work-child-model.ts'
 
 const { claim, passed } = makeClaims()
 const fixture = await openWorkFixture('work-cancel')
@@ -39,11 +39,11 @@ try {
       assert.equal(outcome.signal, 'SIGTERM')
     })
     await claim(
-      'concurrent cancellations of one attempt send its child one cancel message and settle it as cancelled',
+      'concurrent cancellations of one attempt abort the agent once and settle it as cancelled',
       async () => {
         const started = await owner.delegate({
           taskId: 'repeated-cancel',
-          prompt: `Repeated cancel\n${HOLD_CANCEL}\n${script([{ delayMs: 60_000, content: [{ type: 'text', text: 'slow reply' }] }])}`,
+          prompt: `Repeated cancel\n${script([{ delayMs: 60_000, content: [{ type: 'text', text: 'slow reply' }] }])}`,
         })
         await waitFor('the child to request its model', () =>
           fixture.modelCalls().includes(started.id) ? true : undefined
@@ -128,7 +128,7 @@ console.log(
     {
       result: 'passed',
       checks: passed,
-      limitation: 'Offline scripted model in a real child process; no live credentials or model',
+      limitation: 'Offline scripted model in-process; no live credentials or model',
     },
     null,
     2

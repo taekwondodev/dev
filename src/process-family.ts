@@ -10,6 +10,7 @@ import type { ProcessObservation } from './work-lifecycle.ts'
 import type { WorkspaceProcess } from './workspace-domain.ts'
 
 export const processGateScript = 'IFS= read -r _ <&3 || exit 125; exec 3<&-; exec /bin/bash -c "$1"'
+export const processExecGateScript = 'IFS= read -r _ <&3 || exit 125; exec 3<&-; exec "$@"'
 
 export const processGate = (child: ChildProcess): Writable => {
   const [, , , descriptor] = child.stdio

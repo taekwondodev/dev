@@ -12,6 +12,7 @@ import * as Schema from 'effect/Schema'
 import type * as Pi from '@earendil-works/pi-coding-agent'
 import { verbCompletions } from './command-completions.ts'
 import { executeWork, factsOf, outcomeView } from './work-actions.ts'
+import type { AgentHost } from './pi-child.ts'
 import {
   asSessionId,
   BACKGROUND_WORK_CLOSED,
@@ -290,8 +291,7 @@ export const createWorkExtension = ({
   isWorkspaceParked,
   workspaceBlockedAccess,
   onReactivationChange = () => undefined,
-  childEntry,
-  piRelease,
+  host,
   quietAfterMs,
   now = Date.now,
 }: {
@@ -309,8 +309,7 @@ export const createWorkExtension = ({
   readonly isWorkspaceParked: () => boolean
   readonly workspaceBlockedAccess: (didNotRun: string) => string
   readonly onReactivationChange?: () => void
-  readonly childEntry?: URL
-  readonly piRelease?: string
+  readonly host?: AgentHost
   readonly quietAfterMs?: number
   readonly now?: () => number
 }): WorkExtension => {
@@ -390,8 +389,7 @@ export const createWorkExtension = ({
                   requestHandoff: handoff =>
                     workspace.requestHandoff(handoff, workspace.attachment, context ?? ctx),
                 },
-                ...(childEntry === undefined ? {} : { childEntry }),
-                ...(piRelease === undefined ? {} : { piRelease }),
+                ...(host === undefined ? {} : { host }),
                 ...(quietAfterMs === undefined ? {} : { quietAfterMs }),
                 onQuiet: change => {
                   if (

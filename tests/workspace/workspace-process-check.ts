@@ -20,7 +20,6 @@ import { promisify } from 'node:util'
 import * as Effect from 'effect/Effect'
 import * as ManagedRuntime from 'effect/ManagedRuntime'
 import { workOwnerLayer } from '../../src/work-controller.ts'
-import { checkChildWorkspace } from '../../src/work-child-workspace.ts'
 import { classifyWriteDestination } from '../../src/workspace-paths.ts'
 import { deferred, makeClaims, ownerEffect } from './workspace-check-support.ts'
 import { waitUntil, within } from '../wait.ts'
@@ -774,7 +773,15 @@ try {
             toolCallId: 'disconnected',
             scope,
             destination: classifyWriteDestination(scope, grant.cwd, disconnected),
-            lifecycle: { kind: 'local', validate: checkChildWorkspace(grant, 'write') },
+            lifecycle: {
+              kind: 'local',
+              validate: Effect.fail(
+                new WorkspaceError({
+                  outcome: 'unavailable',
+                  message: 'Checkout permission unconfirmed: cannot reach dev',
+                })
+              ),
+            },
           })
         )
         await assert.rejects(

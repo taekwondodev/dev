@@ -1,5 +1,4 @@
 import { dirname, isAbsolute, join, resolve } from 'node:path'
-import * as Config from 'effect/Config'
 import * as Effect from 'effect/Effect'
 import * as FileSystem from 'effect/FileSystem'
 import * as Schema from 'effect/Schema'
@@ -65,10 +64,8 @@ const homeDirectory = Effect.sync(() => process.env.HOME ?? process.env.USERPROF
   )
 )
 
-export const profilesRoot: Effect.Effect<string, ProfileError> = Config.String('DEV_PROFILES').pipe(
-  Config.withDefault(join(installationRoot, 'profiles')),
-  Effect.map(path => resolve(path)),
-  Effect.mapError(error => toProfileError(error, 'Cannot resolve the profiles directory'))
+export const profilesRoot: Effect.Effect<string, ProfileError> = Effect.sync(() =>
+  resolve(process.env.DEV_PROFILES || join(installationRoot, 'profiles'))
 )
 
 export const manifestPaths: Effect.Effect<

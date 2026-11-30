@@ -153,16 +153,6 @@ try {
     /must be forked with an IPC channel/,
     'bundled web-browser-owner.mjs executes serveBrowserOwner instead of exiting silently'
   )
-  const childBoot = spawnSync(process.execPath, [join(distDir, 'pi-child.mjs')], {
-    encoding: 'utf8',
-    timeout: 15_000,
-  })
-  assert.notEqual(childBoot.status, 0, 'bundled pi-child.mjs runs its main entrypoint')
-  assert.match(
-    childBoot.stderr,
-    /must be forked with an IPC channel/,
-    'bundled pi-child.mjs executes serveChild instead of exiting silently'
-  )
   const cleanupHome = join(sandbox, 'cleanup-boot')
   mkdirSync(cleanupHome, { mode: 0o700 })
   const cleanupBoot = spawnSync(
@@ -190,7 +180,7 @@ try {
   const kept = inherit({ ...base, NODE_COMPILE_CACHE: chosen })
   assert.equal(kept.child, kept.parent, 'a cache chosen by the user reaches the child unchanged')
   assert.deepEqual(kept.leaked, [chosen], 'a cache chosen by the user stays in the environment')
-  for (const entry of ['src/pi-child.ts', 'src/cleanup-runtime.ts', 'src/web-browser-owner.ts']) {
+  for (const entry of ['src/cleanup-runtime.ts', 'src/web-browser-owner.ts']) {
     const started = spawnSync(
       process.execPath,
       [
