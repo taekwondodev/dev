@@ -1,7 +1,7 @@
 import { lstatSync, realpathSync, readdirSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { userInfo } from 'node:os'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import {
   invalid,
   requireReview,
@@ -73,6 +73,25 @@ import {
   privateFile,
   ensureDirectoryPath,
 } from './workspace-platform.ts'
+
+const shellQuote = (value: string): string => `'${value.replaceAll("'", String.raw`'\''`)}'`
+
+const missingStorageMessage = (
+  summary: string,
+  root: string,
+  missing: readonly string[]
+): string => {
+  const missingList = missing.join(' and ')
+  const verb = missing.length === 1 ? 'is' : 'are'
+  return [
+    `${summary} (${missingList} ${verb} missing): ${root}`,
+    'If this storage was written by an older dev:',
+    `1. Stop all dev sessions and maintenance, and back up anything needed in ${join(root, 'artifacts')}.`,
+    `2. Run: rm -rf -- ${shellQuote(root)}`,
+    '3. Run: git worktree prune (in each repository that had dev-managed worktrees)',
+    '4. Retry. (See docs/private-state.md#discard-obsolete-state)',
+  ].join('\n')
+}
 
 const canonicalRoot = (requested: string): string => {
   if (!isAbsolute(requested)) invalid('Dev storage needs an absolute path')
@@ -453,11 +472,21 @@ export class WorkspaceAuthority {
           return true
         }
       })
-      if (hasEvidence) requireReview(`Dev data exists but its storage ID is missing: ${this.root}`)
+      if (hasEvidence)
+        requireReview(
+          missingStorageMessage('Dev data exists but its storage ID is missing', this.root, [
+            basename(this.paths.protocol),
+            basename(this.paths.catalog),
+          ])
+        )
       createProtocolLock(this.paths.protocol, newId())
       createCatalogDatabase(this.paths.catalog, validateProtocol(this.paths.protocol))
     } else if (!protocolExists || !catalogExists) {
-      requireReview(`Dev storage ID is incomplete: ${this.root}`)
+      requireReview(
+        missingStorageMessage('Dev storage ID is incomplete', this.root, [
+          basename(protocolExists ? this.paths.catalog : this.paths.protocol),
+        ])
+      )
     }
     const { id, release } = this.joinNamespace(true)
     this.protocolIdentity = protocolStamp(this.paths.protocol)
@@ -506,10 +535,19 @@ export class WorkspaceAuthority {
     if (protocol === undefined && catalog === undefined) {
       const entries = entriesIfExists(this.root)
       if (entries.length === 0) return undefined
-      requireReview(`Dev files exist but the storage ID is invalid: ${this.root}`)
+      requireReview(
+        missingStorageMessage('Dev files exist but the storage ID is invalid', this.root, [
+          basename(this.paths.protocol),
+          basename(this.paths.catalog),
+        ])
+      )
     }
     if (protocol === undefined || catalog === undefined)
-      requireReview(`Dev storage is incomplete: ${this.root}`)
+      requireReview(
+        missingStorageMessage('Dev storage ID is incomplete', this.root, [
+          basename(protocol === undefined ? this.paths.protocol : this.paths.catalog),
+        ])
+      )
     const { id, release } = this.joinNamespace(false)
     release()
     return id

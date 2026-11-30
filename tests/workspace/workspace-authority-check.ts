@@ -3548,6 +3548,43 @@ try {
     }
   )
 
+  await claim(
+    'incomplete or missing authority storage ID names missing files and direct reset commands during initialize and inspectExisting',
+    async () => {
+      const cases = [
+        { name: 'protocol', missing: ['protocol.lock'] },
+        { name: 'catalog', missing: ['catalog.sqlite'] },
+        { name: 'both', missing: ['protocol.lock', 'catalog.sqlite'] },
+      ] as const
+      for (const scenario of cases) {
+        const incompleteRoot = join(sandbox, `incomplete-${scenario.name}`)
+        const setupAuthority = new WorkspaceAuthority(incompleteRoot)
+        try {
+          setupAuthority.initialize()
+          if (scenario.missing.length === 2)
+            writeFileSync(join(setupAuthority.paths.repos, 'orphan'), 'data\n')
+        } finally {
+          setupAuthority.close()
+        }
+        for (const file of scenario.missing) rmSync(join(incompleteRoot, file))
+        const expected = (error: unknown): boolean =>
+          error instanceof WorkspaceError &&
+          error.outcome === 'review-required' &&
+          scenario.missing.every(file => error.message.includes(file)) &&
+          error.message.includes(`Run: rm -rf -- '${incompleteRoot}'`) &&
+          error.message.includes('Run: git worktree prune') &&
+          error.message.includes('docs/private-state.md#discard-obsolete-state')
+        const inspector = new WorkspaceAuthority(incompleteRoot)
+        try {
+          assert.throws(() => inspector.inspectExisting(), expected)
+          assert.throws(() => inspector.initialize(), expected)
+        } finally {
+          inspector.close()
+        }
+      }
+    }
+  )
+
   console.log(
     JSON.stringify(
       { result: 'passed', checks: passed, authorityRoot: root, fixtureRepository: repo },
