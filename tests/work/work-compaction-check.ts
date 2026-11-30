@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import type * as Pi from '@earendil-works/pi-coding-agent'
 import * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
 import * as NodeFileSystem from '@effect/platform-node/NodeFileSystem'
@@ -199,22 +200,22 @@ try {
   await claim(
     'actual-child telemetry retains native totals when compaction removes the last projected assistant',
     async () => {
-      const replaceContextExt = {
+      const replaceContextExt: Pi.Extension = {
         path: '<fixture:replace-context>',
         resolvedPath: '<fixture:replace-context>',
         sourceInfo: {
-          source: 'local' as const,
-          scope: 'user' as const,
-          origin: 'top-level' as const,
+          source: 'local',
+          scope: 'user',
+          origin: 'top-level',
           path: '<fixture:replace-context>',
         },
         handlers: new Map([
           [
             'agent_before_settle',
             [
-              (event: { readonly entries: readonly unknown[] }) => ({
+              async (...args: unknown[]) => ({
                 entries: [
-                  ...event.entries,
+                  ...(args[0] as { readonly entries: readonly unknown[] }).entries,
                   {
                     type: 'compaction',
                     summary: 'retained summary only',
@@ -243,7 +244,7 @@ try {
         shortcuts: new Map(),
       }
       const compactingOwner = fixture.openOwner(undefined, base => base, {
-        providerExtensions: () => [replaceContextExt as never],
+        providerExtensions: () => [replaceContextExt],
       })
       try {
         const result = await compactingOwner.run({

@@ -767,28 +767,28 @@ try {
         )
         assert.equal(await readFile(join(original, 'file'), 'utf8'), 'one')
         assert.equal(await readFile(join(alternative, 'file'), 'utf8'), 'two')
-        const disconnected = join(external, 'disconnected')
+        const refused = join(external, 'refused')
         await Effect.runPromise(
           nativeWrites.admit({
-            toolCallId: 'disconnected',
+            toolCallId: 'refused',
             scope,
-            destination: classifyWriteDestination(scope, grant.cwd, disconnected),
+            destination: classifyWriteDestination(scope, grant.cwd, refused),
             lifecycle: {
               kind: 'local',
               validate: Effect.fail(
                 new WorkspaceError({
                   outcome: 'unavailable',
-                  message: 'Checkout permission unconfirmed: cannot reach dev',
+                  message: 'fixture validation refused',
                 })
               ),
             },
           })
         )
         await assert.rejects(
-          nativeWrites.writeOperations.writeFile(disconnected, 'forbidden'),
-          /cannot reach dev/
+          nativeWrites.writeOperations.writeFile(refused, 'forbidden'),
+          /fixture validation refused/
         )
-        assert.ok(!existsSync(disconnected))
+        assert.ok(!existsSync(refused))
         await admit(sentinel)
         await Effect.runPromise(nativeWrites.settle)
         await assert.rejects(

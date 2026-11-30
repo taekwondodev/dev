@@ -230,16 +230,12 @@ try {
   await claim('an already-aborted signal refuses to spawn git', async () => {
     const controller = new AbortController()
     controller.abort()
+    echoed = 0
     await assert.rejects(
-      tool.execute(
-        'check',
-        { operation: 'status' },
-        controller.signal,
-        undefined,
-        undefined as never
-      ),
+      tool.execute('check', { operation: 'log' }, controller.signal, undefined, undefined as never),
       /aborted/i
     )
+    assert.equal(echoed, 0, 'git ran and wrote its log to the run output')
   })
   await claim(
     "the delegated agent's entry loads where node_modules holds no Pi package, as after a plain npm ci",

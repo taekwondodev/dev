@@ -690,7 +690,7 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
         assert.equal(leafReader.cwd, coordinatorWorktree)
         assert.equal(count(await owner.result(leafReader.id), 'foreign committed'), 1)
         const treeResults = scriptResults(tree.view)
-        assert.match(treeResults.result('leaf-cwd').text, /\["cwd"\]|Unexpected|cwd/)
+        assert.match(treeResults.result('leaf-cwd').text, /- cwd: unknown field/)
         assert.match(treeResults.result('leaf-writer').text, /delegate only read-only work/)
         const records = await owner.records()
         for (const taskId of ['foreign-leaf-cwd', 'foreign-leaf-writer'])
@@ -844,6 +844,9 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
           ])}`,
         })
         assertStatus(view, 'completed')
+        const refused = scriptResults(view)
+        assert.match(refused.result('p').text, /- action: expected one of/)
+        assert.match(refused.result('n').text, /- coordinate: unknown field/)
         assert.equal(count(text, 'Read-only agents can delegate only read-only work'), 1)
         assert.equal(count(text, 'You did not start that run'), 1)
         assert.equal(count(text, 'No saved run with that id is available here'), 1)
@@ -861,38 +864,46 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
     await claim(
       'activity reaches only the controller memory: it changes no record revision, and settlement clears it',
       async () => {
-        const burst = Array.from({ length: 10 }, (_, index) => ({
+        const burst = {
           delayMs: 1,
-          content: [toolCall(`read-${index}`, 'read', { path: `file-${index}.md` })],
-        }))
+          content: Array.from({ length: 10 }, (_, index) =>
+            toolCall(`read-${index}`, 'read', { path: `file-${index}.md` })
+          ),
+        }
         const quiet = await owner.delegate({
           taskId: 'quiet-activity',
           prompt: `Quiet\n${script([slow(60_000)])}`,
         })
         const busy = await owner.delegate({
           taskId: 'busy-activity',
-          prompt: `Busy\n${script([...burst, slow(60_000)])}`,
+          prompt: `Busy\n${USAGE_MARKER}${JSON.stringify({ input: 10, output: 5 })}\n${script([burst, slow(60_000)])}`,
         })
         const level = await waitFor(
           'the last activity level',
           async () => {
             const live = await owner.call(controller => controller.live)
             const current = live.get(busy.id)
-            return current?.turns === 10 ? current : undefined
+            return current?.turns === 1 ? current : undefined
           },
           { attempts: 1200, intervalMs: 50 }
         )
-        assert.equal(level.turns, 10)
-        const ready = (id: string) =>
+        assert.equal(level.turns, 1)
+        const [quietRecord, busyRecord] = await Promise.all([
           owner.attempt(
-            `${id} ready`,
-            record => record.id === id,
+            'the quiet agent ready',
+            record => record.id === quiet.id,
             record => record.model !== undefined
-          )
-        const [quietRecord, busyRecord] = await Promise.all([ready(quiet.id), ready(busy.id)])
-        assert.ok(
-          busyRecord.revision <= quietRecord.revision + 1,
-          `expected activity not to bump revisions: busy=${busyRecord.revision} quiet=${quietRecord.revision}`
+          ),
+          owner.attempt(
+            'the busy agent to report the usage of its one finished turn',
+            record => record.id === busy.id,
+            record => record.model !== undefined && record.usage?.total === 15
+          ),
+        ])
+        assert.equal(
+          busyRecord.revision,
+          quietRecord.revision + 1,
+          'only the usage update of the one finished turn changed the busy record'
         )
         assert.equal('turns' in busyRecord || 'activity' in busyRecord, false)
         assert.equal((await owner.call(controller => controller.live)).has(quiet.id), false)
@@ -1015,7 +1026,7 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
     )
 
     await claim(
-      'a read-only git_inspect diff above 64 KB streams full output to the attempt stdout log without writing to process.stdout',
+      'a read-only git_inspect diff above 64 KB is cut in the result and streamed whole to the attempt stdout log',
       async () => {
         const repo = join(fixture.root, 'large-diff-repo')
         mkdirSync(repo, { recursive: true })
@@ -1032,27 +1043,15 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
         ).join('\n')
         writeFileSync(join(repo, 'big.txt'), `${payload}\n`)
 
-        let stdoutWrites = 0
-        const originalWrite = process.stdout.write.bind(process.stdout)
-        process.stdout.write = ((...args: Parameters<typeof process.stdout.write>) => {
-          stdoutWrites += 1
-          return originalWrite(...args)
-        }) as typeof process.stdout.write
-        let diffRun: Awaited<ReturnType<typeof owner.run>>
-        try {
-          diffRun = await owner.run({
-            taskId: 'inproc-large-git-diff',
-            access: 'read-only',
-            cwd: repo,
-            prompt: `Inspect large diff\n${script([
-              [toolCall('g', 'git_inspect', { operation: 'diff', path: 'big.txt' })],
-            ])}`,
-          })
-        } finally {
-          process.stdout.write = originalWrite
-        }
+        const diffRun = await owner.run({
+          taskId: 'inproc-large-git-diff',
+          access: 'read-only',
+          cwd: repo,
+          prompt: `Inspect large diff\n${script([
+            [toolCall('g', 'git_inspect', { operation: 'diff', path: 'big.txt' })],
+          ])}`,
+        })
         assertStatus(diffRun.view, 'completed')
-        assert.equal(stdoutWrites, 0, 'in-process git_inspect wrote to process.stdout')
         assert.match(diffRun.text, /truncated/i)
         let fullText = ''
         let offset: number | null = 0

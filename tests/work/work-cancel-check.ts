@@ -39,7 +39,7 @@ try {
       assert.equal(outcome.signal, 'SIGTERM')
     })
     await claim(
-      'concurrent cancellations of one attempt abort the agent once and settle it as cancelled',
+      'concurrent cancellations of one attempt both report it cancelled, abort its model request and settle it as cancelled without a protocol error',
       async () => {
         const started = await owner.delegate({
           taskId: 'repeated-cancel',
