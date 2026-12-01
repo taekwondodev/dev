@@ -354,11 +354,6 @@ try {
 
   const minimumNode = await run('minimum-node', { node: nodeMinimum })
   assert.equal(minimumNode.result.status, 0, minimumNode.result.output)
-  assert.equal(
-    existsSync(join(minimumNode.home, '.agents', 'skills')),
-    false,
-    'installing the skill library as a Pi package does not create ~/.agents/skills'
-  )
 
   const start = join(sandbox, 'relative-start')
   const decoys = join(sandbox, 'relative-decoys')
@@ -389,7 +384,11 @@ try {
     skillsPackage,
   ])
   assert.ok(accepted.calls().includes('pi-installer stdout=pipe'), 'Pi does not offer to start')
-  assert.equal(existsSync(join(accepted.home, '.agents', 'skills')), false)
+  assert.equal(
+    existsSync(join(accepted.home, '.agents', 'skills')),
+    false,
+    'installing the skill library as a Pi package does not create ~/.agents/skills'
+  )
 
   const declined = await run('declined', { answer: 'n' })
   assert.equal(declined.result.status, 0, declined.result.output)

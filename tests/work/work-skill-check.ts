@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict'
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import { dirname, join } from 'node:path'
 import { createProviderExtensionForwarder } from '../../src/launcher-runtime.ts'
 import { prioritizeSkills } from '../../src/profiles.ts'
 import { INTEGRATED_CHILD_TOOLS, READ_ONLY_CHILD_TOOLS } from '../../src/work-domain.ts'
@@ -409,6 +417,9 @@ try {
 
   const pkgRoot = join(fixture.root, 'skills-package')
   const pkgSkillsDir = join(pkgRoot, 'skills')
+  const packageSkill = (name: string): string => join(pkgSkillsDir, name, 'SKILL.md')
+  const sharedSkill = (name: string): string =>
+    join(fixture.home, '.agents', 'skills', name, 'SKILL.md')
   const pkgOnlyFile = writePackageSkill(pkgSkillsDir, 'pkg-only', 'PKG-ONLY-BODY')
   writePackageSkill(pkgSkillsDir, 'alpha', 'PKG-ALPHA-SHADOWED')
   writePackageSkill(pkgSkillsDir, fixture.profiles.skill, 'PKG-STACK-SHADOWED')
@@ -428,7 +439,7 @@ try {
   const precedenceOwner = fixture.openOwner(fixture.profiles.skillProfile)
   try {
     await claim(
-      'skills from a global Pi package load in lead and children while keeping project > profile > ~/.agents/skills > Pi package precedence without duplicate or inverted collision diagnostics',
+      'a delegated child invokes a skill from a global Pi package and resolves each name by project > profile > ~/.agents/skills > Pi package precedence, reading only the winning copy',
       async () => {
         const [pkgOnly, userWins, profileWins, projectWins] = await Promise.all([
           precedenceOwner.run({ taskId: 'pkg-only', skill: 'pkg-only', prompt: 'go' }),
@@ -474,13 +485,47 @@ try {
           name: 'project-override',
           path: projectOverrideFile,
         })
-
+      }
+    )
+    await claim(
+      'the skill list the lead and children receive reports a project skill warning once and names each shadowed copy in exactly one collision warning, against the copy that loads, whether or not Pi trusts the project',
+      async () => {
+        const warned = join(projectSkillsDir, 'long-description', 'SKILL.md')
+        mkdirSync(dirname(warned), { recursive: true })
+        writeFileSync(
+          warned,
+          [
+            '---',
+            'name: long-description',
+            `description: ${'x'.repeat(1025)}`,
+            '---',
+            'LONG-DESCRIPTION-BODY',
+            '',
+          ].join('\n')
+        )
         const installed = await loadInstalledPi()
         const modelRuntime = await installed.pi.ModelRuntime.create({
           authPath: join(fixture.agentDir, 'auth.json'),
         })
+        const profileSkill = join(fixture.profiles.skillPath, 'SKILL.md')
+        const expected = [
+          ['alpha', alpha, packageSkill('alpha')],
+          [fixture.profiles.skill, profileSkill, sharedSkill(fixture.profiles.skill)],
+          [fixture.profiles.skill, profileSkill, packageSkill(fixture.profiles.skill)],
+          [
+            'project-override',
+            projectOverrideFile,
+            join(fixture.profiles.skillsPath, 'project-override', 'SKILL.md'),
+          ],
+          ['project-override', projectOverrideFile, sharedSkill('project-override')],
+          ['project-override', projectOverrideFile, packageSkill('project-override')],
+        ]
+          .map(
+            ([name, winner, loser]) => `${name}: ${realpathSync(winner)} <- ${realpathSync(loser)}`
+          )
+          .toSorted()
         for (const projectTrusted of [false, true]) {
-          const leadServices = await installed.pi.createAgentSessionServices({
+          const services = await installed.pi.createAgentSessionServices({
             cwd: fixture.repository,
             agentDir: fixture.agentDir,
             modelRuntime,
@@ -505,39 +550,26 @@ try {
                 ),
             },
           })
-          const loadedSkills = leadServices.resourceLoader.getSkills()
-          const byName = new Map(loadedSkills.skills.map(skill => [skill.name, skill.filePath]))
-          assert.equal(byName.get('pkg-only'), pkgOnlyFile)
-          assert.equal(byName.get('alpha'), alpha)
-          assert.equal(
-            byName.get(fixture.profiles.skill),
-            join(fixture.profiles.skillPath, 'SKILL.md')
+          const { diagnostics } = services.resourceLoader.getSkills()
+          assert.deepEqual(
+            diagnostics
+              .filter(
+                ({ path }) => path !== undefined && realpathSync(path) === realpathSync(warned)
+              )
+              .map(({ message }) => message),
+            ['description exceeds 1024 characters (1025)'],
+            `projectTrusted: ${projectTrusted}`
           )
-          assert.equal(byName.get('project-override'), projectOverrideFile)
-          const collisions = loadedSkills.diagnostics.filter(
-            diagnostic => diagnostic.type === 'collision' && diagnostic.collision !== undefined
-          )
-          const collisionKeys = collisions.map(
-            diagnostic => `${diagnostic.collision?.name}:${diagnostic.collision?.loserPath}`
-          )
-          assert.equal(
-            new Set(collisionKeys).size,
-            collisionKeys.length,
-            'no duplicate collision diagnostics'
-          )
-          for (const diagnostic of collisions) {
-            const name = diagnostic.collision?.name ?? ''
-            assert.equal(
-              diagnostic.collision?.winnerPath,
-              byName.get(name),
-              `collision for ${name} reports the true winner`
+          const collisions = diagnostics
+            .flatMap(({ collision }) =>
+              collision === undefined
+                ? []
+                : [
+                    `${collision.name}: ${realpathSync(collision.winnerPath)} <- ${realpathSync(collision.loserPath)}`,
+                  ]
             )
-            assert.notEqual(
-              diagnostic.collision?.winnerPath,
-              diagnostic.collision?.loserPath,
-              `collision for ${name} never reports winner as loser`
-            )
-          }
+            .toSorted()
+          assert.deepEqual(collisions, expected, `projectTrusted: ${projectTrusted}`)
         }
       }
     )
