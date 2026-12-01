@@ -1,6 +1,7 @@
 import { isAbsolute } from 'node:path'
 import * as Context from 'effect/Context'
 import * as Schema from 'effect/Schema'
+import type { QuietSnapshot } from './work-quiet.ts'
 import type * as Effect from 'effect/Effect'
 
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
@@ -565,6 +566,7 @@ export interface WorkOwnerService {
   readonly snapshot: Effect.Effect<WorkSnapshot, WorkFailure>
   readonly live: Effect.Effect<ReadonlyMap<AttemptId, ChildLive>>
   readonly quiet: Effect.Effect<ReadonlyMap<AttemptId, number>>
+  readonly quietDetails: (id: AttemptId) => Effect.Effect<QuietSnapshot | undefined>
   readonly startProcess: (request: ProcessStartRequest) => Effect.Effect<AttemptView, WorkFailure>
   readonly startAgent: (request: AgentStartRequest) => Effect.Effect<AttemptView, WorkFailure>
   readonly cancel: (id: AttemptId, reason?: string) => Effect.Effect<AttemptView, WorkFailure>

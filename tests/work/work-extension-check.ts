@@ -1204,6 +1204,157 @@ return JSON.stringify({
       )
   )
 
+  await claim(
+    'a quiet notice distinguishes a parked command from a CPU-busy silent command via quiet-window activity',
+    async () => {
+      await withLead({ quietAfterMs: QUIET_AFTER_MS }, async lead => {
+        const { run, next, started } = await launch(lead, 0, [
+          `${JSON.stringify(process.execPath)} -e "console.log('parked-ready'); setInterval(() => {}, 1e9)"`,
+        ])
+        assert.ok(started[0])
+        next.reply(text('launched'))
+        await run
+        await lead.idle()
+        const woken = await lead.request(2)
+        assert.ok(quietIn(woken), seen(woken))
+        const [notice] = sentQuiet(lead)
+        assert.ok(notice !== undefined)
+        const [entry] = modelEntries(String(notice.content)) as {
+          activity?: {
+            processCount: number
+            processes: string[]
+            cpuSeconds: number
+            readBytes: number
+            writeBytes: number
+            networkSockets: number
+          }
+        }[]
+        assert.ok(entry?.activity !== undefined)
+        assert.ok(entry.activity.processCount >= 1)
+        assert.ok(entry.activity.processes.includes('node'))
+        assert.ok(
+          entry.activity.cpuSeconds <= 0.1,
+          `expected parked CPU near 0, got ${entry.activity.cpuSeconds}`
+        )
+        assert.equal(entry.activity.networkSockets, 0)
+        const [facts] = (notice.details as { quiet: { activity?: typeof entry.activity }[] }).quiet
+        assert.deepEqual(facts?.activity, entry.activity)
+        woken.reply(text('cancel'))
+        await lead.idle()
+      })
+
+      await withLead({ quietAfterMs: QUIET_AFTER_MS }, async lead => {
+        const { run, next, started } = await launch(lead, 0, [
+          `${JSON.stringify(process.execPath)} -e "console.log('busy-ready'); for (;;) {}"`,
+        ])
+        assert.ok(started[0])
+        next.reply(text('launched'))
+        await run
+        await lead.idle()
+        const woken = await lead.request(2)
+        assert.ok(quietIn(woken), seen(woken))
+        const [notice] = sentQuiet(lead)
+        assert.ok(notice !== undefined)
+        const [entry] = modelEntries(String(notice.content)) as {
+          activity?: {
+            processCount: number
+            processes: string[]
+            cpuSeconds: number
+          }
+        }[]
+        assert.ok(entry?.activity !== undefined)
+        assert.ok(entry.activity.processes.includes('node'))
+        assert.ok(
+          entry.activity.cpuSeconds >= 0.4,
+          `expected busy CPU >= 0.4s, got ${entry.activity.cpuSeconds}`
+        )
+        const [facts] = (notice.details as { quiet: { activity?: typeof entry.activity }[] }).quiet
+        assert.deepEqual(facts?.activity, entry.activity)
+        woken.reply(text('cancel'))
+        await lead.idle()
+      })
+    }
+  )
+
+  await claim(
+    'a command looping output to a redirected file stays non-quiet; a stalled redirect reports its file path and redacted tail and resumes on further writes, while fd >= 3 writes do not suppress quiet detection',
+    async () => {
+      await withLead({ quietAfterMs: QUIET_AFTER_MS }, async lead => {
+        const { run, next, started } = await launch(lead, 0, [
+          "sh -c 'while :; do date >> quiet-probe.log; sleep 0.1; done'",
+        ])
+        assert.ok(started[0])
+        next.reply(text('launched'))
+        await run
+        await lead.idle()
+        await noRequestBeyond(lead, 2)
+        assert.deepEqual(sentQuiet(lead), [])
+        assert.deepEqual(lead.work.restingState(), { state: 'working' })
+      })
+
+      await withLead({ quietAfterMs: QUIET_AFTER_MS }, async lead => {
+        const resumeGate = gate()
+        const { run, next, started } = await launch(lead, 0, [
+          `{ ${JSON.stringify(process.execPath)} -e "console.log('claim API_KEY=topsecret123')"; ${resumeGate.command}; echo resumed-in-file; sleep 60; } > stalled.log 2>&1`,
+        ])
+        assert.ok(started[0])
+        next.reply(text('launched'))
+        await run
+        await lead.idle()
+        const woken = await lead.request(2)
+        assert.ok(quietIn(woken), seen(woken))
+        const [notice] = sentQuiet(lead)
+        assert.ok(notice !== undefined)
+        const content = String(notice.content)
+        assert.ok(!content.includes('topsecret123'))
+        const [entry] = modelEntries(content) as {
+          outputFiles?: { path: string; sizeBytes: number; tail?: string }[]
+        }[]
+        assert.ok(entry?.outputFiles !== undefined && entry.outputFiles.length >= 1)
+        const redirected = entry.outputFiles.find(file => file.path.endsWith('/stalled.log'))
+        assert.ok(redirected !== undefined, JSON.stringify(entry.outputFiles))
+        assert.ok(redirected.sizeBytes > 0)
+        assert.ok(redirected.tail?.includes('claim API_KEY=[redacted]'))
+        const [facts] = (
+          notice.details as {
+            quiet: { outputFiles?: { path: string; sizeBytes: number; tail?: string }[] }[]
+          }
+        ).quiet
+        assert.ok(
+          facts?.outputFiles?.some(
+            file => file.path === redirected.path && file.tail?.includes('claim API_KEY=[redacted]')
+          )
+        )
+        const resumedFrom = lead.views.length
+        resumeGate.open()
+        await quietView(lead, false, resumedFrom)
+        woken.reply(text('noted'))
+        await lead.idle()
+      })
+
+      await withLead({ quietAfterMs: QUIET_AFTER_MS }, async lead => {
+        const { run, next, started } = await launch(lead, 0, [
+          `${JSON.stringify(process.execPath)} -e "const fs = require('node:fs'); setInterval(() => fs.appendFileSync('internal.dat', 'x'), 100)"`,
+        ])
+        assert.ok(started[0])
+        next.reply(text('launched'))
+        await run
+        await lead.idle()
+        const woken = await lead.request(2)
+        assert.ok(quietIn(woken), seen(woken))
+        const [notice] = sentQuiet(lead)
+        const [entry] = modelEntries(String(notice?.content)) as {
+          activity?: { processCount: number }
+          outputFiles?: unknown[]
+        }[]
+        assert.ok(entry?.activity !== undefined)
+        assert.equal(entry.outputFiles, undefined)
+        woken.reply(text('noted'))
+        await lead.idle()
+      })
+    }
+  )
+
   await claim('outcomes that complete together at idle each arrive once', () =>
     withLead({}, async lead => {
       const held = gate()
