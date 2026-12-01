@@ -88,6 +88,31 @@ export type WriteDestinationInspection =
 
 export type SessionScanTuple = readonly [string, string, string, string, string]
 
+export interface ObservedFamilyProcess {
+  readonly pid: number
+  readonly parent: number
+  readonly group: number
+  readonly birth: string
+  readonly name: string
+  readonly cpuNs: number
+  readonly readBytes: number
+  readonly writeBytes: number
+  readonly networkSockets: number
+}
+
+export interface ObservedOutputFile {
+  readonly path: string
+  readonly dev: string
+  readonly ino: string
+  readonly size: number
+  readonly mtimeNs: string
+}
+
+export interface ProcessFamilyInspection {
+  readonly processes: readonly ObservedFamilyProcess[]
+  readonly outputFiles: readonly ObservedOutputFile[]
+}
+
 export interface DevNative {
   readonly observeDirectories: (paths: readonly string[]) => DirectoryObservationsResult
   readonly verifySqliteFiles: (
@@ -108,6 +133,12 @@ export interface DevNative {
     rootExited: boolean,
     known: Float64Array
   ) => Float64Array | null
+  readonly inspectProcessFamily: (
+    pid: number,
+    root: Float64Array | null,
+    rootExited: boolean,
+    known: Float64Array
+  ) => ProcessFamilyInspection | null
   readonly renameExclusive: (from: string, to: string) => boolean
   readonly inspectWorktreeFiles: (
     rootPath: string,

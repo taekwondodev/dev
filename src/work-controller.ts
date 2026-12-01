@@ -83,12 +83,14 @@ import {
 import type { ChildWorkspaceOperation } from './work-child-workspace.ts'
 import type { CoordinatorLink } from './work-child-coordination.ts'
 import {
+  inspectFamily,
   processGate,
   processGateScript,
   observeFamily,
   processTable,
   rootIdentityReused,
   transientRetry,
+  type ProcessFamilyInspection,
 } from './process-family.ts'
 import {
   scopedGrantOf,
@@ -106,7 +108,18 @@ import { SWITCH_REQUESTED, switchNotRequested, type SwitchRequest } from './work
 import type { BrowserOwnerError, makeOwnerBootstrap } from './web-browser-owner.ts'
 import { errorText } from './error-text.ts'
 import { RUN_CANCELLED } from './work-model-text.ts'
-import { QUIET_AFTER_MS, watchQuiet, type QuietChange } from './work-quiet.ts'
+import {
+  extractRedirectTargets,
+  makeActivityTracker,
+  makeOutputFileTracker,
+  QUIET_AFTER_MS,
+  readOutputFileTails,
+  statRegularFile,
+  watchQuiet,
+  type QuietChange,
+  type QuietSnapshot,
+  type StaticCandidate,
+} from './work-quiet.ts'
 
 type ProcessEvent =
   | { readonly type: 'message'; readonly message: ChildMessage }
@@ -148,6 +161,7 @@ interface Job {
   readonly leaves: Set<Job>
   live?: ChildLive
   quietSince?: number
+  quietSnapshot?: () => Effect.Effect<QuietSnapshot | undefined>
   finishing?: Deferred.Deferred<void, WorkFailure>
 }
 
@@ -728,6 +742,35 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       )
   )
 
+  const quietDetails = (id: AttemptId): Effect.Effect<QuietSnapshot | undefined> =>
+    Effect.suspend(() => {
+      const job = active.get(id)
+      if (job === undefined || !job.lifecycle.isActive() || job.quietSnapshot === undefined)
+        return Effect.undefined
+      return job.quietSnapshot()
+    })
+
+  const prepareQuietObservation = Effect.fnUntraced(function* (
+    id: AttemptId,
+    command: string,
+    cwd: string
+  ) {
+    const [stdoutStamp, stderrStamp] = yield* Effect.all(
+      [statRegularFile(store.logPath(id, 'stdout')), statRegularFile(store.logPath(id, 'stderr'))],
+      { concurrency: 'unbounded' }
+    )
+    const excludedKeys = new Set<string>()
+    if (stdoutStamp !== undefined) excludedKeys.add(`${stdoutStamp.dev}:${stdoutStamp.ino}`)
+    if (stderrStamp !== undefined) excludedKeys.add(`${stderrStamp.dev}:${stderrStamp.ino}`)
+    const targets = extractRedirectTargets(command, cwd)
+    const candidates: readonly StaticCandidate[] = yield* Effect.forEach(
+      targets,
+      path => statRegularFile(path).pipe(Effect.map(initial => ({ path, initial }))),
+      { concurrency: 4 }
+    )
+    return { excludedKeys, candidates }
+  })
+
   const logSize = (id: AttemptId): Effect.Effect<number> =>
     Effect.forEach(
       ['stdout', 'stderr'] as const,
@@ -739,13 +782,91 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       { concurrency: 'unbounded' }
     ).pipe(Effect.map(([stdout = 0, stderr = 0]) => stdout + stderr))
 
-  const watchJobQuiet = (job: Job): Effect.Effect<void> => {
+  const watchJobQuiet = (
+    job: Job,
+    prep: {
+      readonly excludedKeys: ReadonlySet<string>
+      readonly candidates: readonly StaticCandidate[]
+    }
+  ): Effect.Effect<void> => {
     const { attemptId: id } = job.lifecycle.token
     const { taskId } = job.task
+    const activityTracker = makeActivityTracker()
+    const fileTracker = makeOutputFileTracker(prep)
+    let known: readonly ProcessObservation[] = job.lifecycle.knownProcesses()
+    let lastStdSize = 0
+    const sampleFamily = (): Effect.Effect<ProcessFamilyInspection | undefined> =>
+      inspectFamily(
+        {
+          pid: job.lifecycle.pid(),
+          root: job.lifecycle.rootProcess(),
+          known: known.length > 0 ? known : job.lifecycle.knownProcesses(),
+        },
+        { rootExited: hasProcessExitEvidence(job) }
+      ).pipe(
+        Effect.tap(inspection =>
+          Effect.sync(() => {
+            if (inspection.processes.length > 0)
+              known = inspection.processes.map(({ pid, parent, group, birth }) => ({
+                pid,
+                parent,
+                group,
+                birth,
+              }))
+          })
+        ),
+        Effect.orElseSucceed(() => undefined)
+      )
+    job.quietSnapshot = () =>
+      Effect.gen(function* () {
+        if (!job.lifecycle.isActive()) return undefined
+        const activity = activityTracker.snapshot()
+        const outputFiles = yield* readOutputFileTails(fileTracker.recentFiles())
+        if (activity === undefined && outputFiles.length === 0) return undefined
+        return {
+          ...(activity === undefined ? {} : { activity }),
+          ...(outputFiles.length === 0 ? {} : { outputFiles }),
+        } satisfies QuietSnapshot
+      })
     return watchQuiet({
-      size: logSize(id),
+      poll: (baseline, now) =>
+        Effect.gen(function* () {
+          const [stdSize, family] = yield* Effect.all([logSize(id), sampleFamily()], {
+            concurrency: 'unbounded',
+          })
+          const { candidates: candidatePaths, tracked: trackedPaths } = fileTracker.pathsToStat()
+          const [stattedCandidates, stattedTracked] = yield* Effect.all(
+            [
+              Effect.forEach(
+                candidatePaths,
+                path => statRegularFile(path).pipe(Effect.map(stamp => ({ path, stamp }))),
+                { concurrency: 4 }
+              ),
+              Effect.forEach(
+                trackedPaths,
+                path => statRegularFile(path).pipe(Effect.map(stamp => ({ path, stamp }))),
+                { concurrency: 4 }
+              ),
+            ],
+            { concurrency: 'unbounded' }
+          )
+          const filesChanged = fileTracker.update({
+            liveFiles: family?.outputFiles ?? [],
+            stattedCandidates,
+            stattedTracked,
+            now,
+            baseline,
+          })
+          const stdChanged = !baseline && stdSize !== lastStdSize
+          lastStdSize = stdSize
+          return {
+            outputChanged: stdChanged || filesChanged,
+            ...(family === undefined ? {} : { family }),
+          }
+        }),
       active: () => job.lifecycle.isActive(),
       quietAfterMs,
+      activity: activityTracker,
       onQuiet: since => {
         job.quietSince = since
         onQuiet({ kind: 'quiet', id, taskId, since })
@@ -1783,6 +1904,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       yield* reportWorkspace(job, { kind: 'spawned', process: processIdentity })
       job.workspaceLaunch = 'identity-recorded'
       yield* reportWorkspace(job, { kind: 'started' })
+      const quietPrep = yield* prepareQuietObservation(record.id, request.command, cwd)
       if (job.gate !== undefined) {
         yield* withPreparedPermit(
           token.sessionId,
@@ -1810,7 +1932,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
         record.id,
         Effect.gen(function* () {
           yield* Effect.forkIn(scope)(waitForOwnedExit(job))
-          yield* Effect.forkIn(scope)(watchJobQuiet(job))
+          yield* Effect.forkIn(scope)(watchJobQuiet(job, quietPrep))
         })
       )
       onChange()
@@ -2476,6 +2598,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
     snapshot,
     live: liveAttempts,
     quiet: quietAttempts,
+    quietDetails,
     dispatch,
     startProcess,
     startAgent,

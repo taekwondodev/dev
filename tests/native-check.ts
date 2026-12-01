@@ -833,6 +833,13 @@ try {
         new Float64Array(0)
       )
       assert.ok(family !== null && family.length > 0)
+      const inspected = ubsan.inspectProcessFamily(
+        process.pid,
+        new Float64Array([process.pid, selfInfo[2] ?? 0, selfInfo[3] ?? 0, selfInfo[4] ?? 0, 1]),
+        false,
+        new Float64Array(0)
+      )
+      assert.ok(inspected !== null && inspected.processes.some(item => item.pid === process.pid))
       assert.throws(
         () =>
           ubsan.ownedProcessFamily(

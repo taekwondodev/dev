@@ -2,7 +2,9 @@
 #include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <libproc.h>
 #include <limits.h>
+#include <mach/mach_time.h>
 #include <math.h>
 #include <node_api.h>
 #include <stdint.h>
@@ -16,6 +18,8 @@
 #include <sys/mount.h>
 #include <sys/param.h>
 #include <sys/proc.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/vnode.h>
@@ -26,6 +30,8 @@
 #define PROCESS_COLUMNS 5
 #define KNOWN_COLUMNS 5
 #define PROCESS_READ_ATTEMPTS 8
+#define MAX_INSPECTED_OUTPUT_FILES 64
+#define MAX_PID_FD_BUFFER_BYTES (16U * 1024U * 1024U)
 
 typedef struct {
   uint32_t length;
@@ -53,6 +59,8 @@ typedef struct {
   VnodeWatcher *watchers;
   size_t watcher_count;
   size_t watcher_capacity;
+  mach_timebase_info_data_t timebase;
+  bool timebase_ready;
 } NativeState;
 
 static void close_vnode_watcher(VnodeWatcher *watcher) {
@@ -701,14 +709,46 @@ typedef enum {
   PROCESS_MARK_FOREIGN = 2,
 } ProcessMark;
 
-static napi_value owned_process_family(napi_env env, napi_callback_info info) {
+typedef struct {
+  bool reused;
+  size_t *indices;
+  size_t count;
+} OwnedFamilySelection;
+
+static bool format_sec_nsec_ns(int64_t sec, int64_t nsec, char *buf, size_t buf_size) {
+  if (nsec < 0 || nsec >= 1000000000LL) return false;
+  if (sec >= 0) {
+    if ((uint64_t)sec > (UINT64_MAX - (uint64_t)nsec) / 1000000000ULL) return false;
+    uint64_t ns = (uint64_t)sec * 1000000000ULL + (uint64_t)nsec;
+    int written = snprintf(buf, buf_size, "%llu", (unsigned long long)ns);
+    return written > 0 && (size_t)written < buf_size;
+  }
+  if (sec < INT64_MIN / 1000000000LL) return false;
+  int64_t ns = sec * 1000000000LL + nsec;
+  int written = snprintf(buf, buf_size, "%lld", (long long)ns);
+  return written > 0 && (size_t)written < buf_size;
+}
+
+static bool find_owned_family(
+    napi_env env,
+    napi_callback_info info,
+    NativeState **state_out,
+    const struct kinfo_proc **procs_out,
+    OwnedFamilySelection *selection_out) {
+  selection_out->reused = false;
+  selection_out->indices = NULL;
+  selection_out->count = 0;
+
   size_t argc = 4;
   napi_value argv[4];
-  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 4)
-    return reject(env, "Process family arguments are required");
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 4) {
+    reject(env, "Process family arguments are required");
+    return false;
+  }
 
   int32_t target_pid = 0;
-  if (!read_int32_exact(env, argv[0], &target_pid, "A numeric process ID is required")) return NULL;
+  if (!read_int32_exact(env, argv[0], &target_pid, "A numeric process ID is required"))
+    return false;
 
   bool has_root = false;
   int32_t root_pid = 0;
@@ -717,37 +757,50 @@ static napi_value owned_process_family(napi_env env, napi_callback_info info) {
   int64_t root_usec = 0;
   bool root_has_birth = false;
   napi_valuetype root_type = napi_undefined;
-  REQUIRE(napi_typeof(env, argv[1], &root_type));
+  if (napi_typeof(env, argv[1], &root_type) != napi_ok) {
+    reject(env, "Node-API call failed: napi_typeof");
+    return false;
+  }
   if (root_type != napi_null && root_type != napi_undefined) {
     napi_typedarray_type array_type;
     size_t root_len = 0;
     void *root_ptr = NULL;
     if (napi_get_typedarray_info(env, argv[1], &array_type, &root_len, &root_ptr, NULL, NULL) !=
             napi_ok ||
-        array_type != napi_float64_array || root_len < KNOWN_COLUMNS)
-      return reject(env, "Root process description must be a 5-element Float64Array");
+        array_type != napi_float64_array || root_len < KNOWN_COLUMNS) {
+      reject(env, "Root process description must be a 5-element Float64Array");
+      return false;
+    }
     const double *root_vals = (const double *)root_ptr;
     if (!double_to_int32_exact(root_vals[0], &root_pid) ||
-        !double_to_int32_exact(root_vals[1], &root_group))
-      return reject(env, "Root process ID and group must be valid 32-bit integers");
+        !double_to_int32_exact(root_vals[1], &root_group)) {
+      reject(env, "Root process ID and group must be valid 32-bit integers");
+      return false;
+    }
     has_root = true;
     root_has_birth = root_vals[4] > 0.5 || root_vals[4] < -0.5;
     if (root_has_birth && (!double_to_int64_exact(root_vals[2], &root_sec) ||
-                           !double_to_int64_exact(root_vals[3], &root_usec)))
-      return reject(env, "Root process birth time must be valid integers");
+                           !double_to_int64_exact(root_vals[3], &root_usec))) {
+      reject(env, "Root process birth time must be valid integers");
+      return false;
+    }
   }
 
   bool root_exited = false;
-  if (napi_get_value_bool(env, argv[2], &root_exited) != napi_ok)
-    return reject(env, "A boolean rootExited flag is required");
+  if (napi_get_value_bool(env, argv[2], &root_exited) != napi_ok) {
+    reject(env, "A boolean rootExited flag is required");
+    return false;
+  }
 
   napi_typedarray_type known_type;
   size_t known_len = 0;
   void *known_ptr = NULL;
   if (napi_get_typedarray_info(env, argv[3], &known_type, &known_len, &known_ptr, NULL, NULL) !=
           napi_ok ||
-      known_type != napi_float64_array || (known_len % KNOWN_COLUMNS) != 0)
-    return reject(env, "Known processes must be a Float64Array of 5-element rows");
+      known_type != napi_float64_array || (known_len % KNOWN_COLUMNS) != 0) {
+    reject(env, "Known processes must be a Float64Array of 5-element rows");
+    return false;
+  }
   const double *known = (const double *)known_ptr;
   size_t known_count = known_len / KNOWN_COLUMNS;
   for (size_t k = 0; k < known_count; k += 1) {
@@ -755,24 +808,31 @@ static napi_value owned_process_family(napi_env env, napi_callback_info info) {
     int32_t checked_pid = 0;
     int32_t checked_group = 0;
     if (!double_to_int32_exact(row[0], &checked_pid) ||
-        !double_to_int32_exact(row[1], &checked_group))
-      return reject(env, "Known process IDs and groups must be valid 32-bit integers");
+        !double_to_int32_exact(row[1], &checked_group)) {
+      reject(env, "Known process IDs and groups must be valid 32-bit integers");
+      return false;
+    }
     if (row[4] > 0.5 || row[4] < -0.5) {
       int64_t checked_sec = 0;
       int64_t checked_usec = 0;
       if (!double_to_int64_exact(row[2], &checked_sec) ||
-          !double_to_int64_exact(row[3], &checked_usec))
-        return reject(env, "Known process birth times must be valid integers");
+          !double_to_int64_exact(row[3], &checked_usec)) {
+        reject(env, "Known process birth times must be valid integers");
+        return false;
+      }
     }
   }
 
   NativeState *state = get_state(env);
-  if (state == NULL) return NULL;
+  if (state == NULL) return false;
   const struct kinfo_proc *procs = NULL;
   size_t raw_count = 0;
-  if (!read_proc_table(env, state, &procs, &raw_count)) return NULL;
+  if (!read_proc_table(env, state, &procs, &raw_count)) return false;
 
-  if (raw_count > SIZE_MAX / 4 - 1) return fail(env, "malloc", ENOMEM);
+  if (raw_count > SIZE_MAX / 4 - 1) {
+    fail(env, "malloc", ENOMEM);
+    return false;
+  }
   size_t table_size = 64;
   while (table_size < (raw_count + 1) * 2) table_size *= 2;
   size_t mask = table_size - 1;
@@ -782,7 +842,8 @@ static napi_value owned_process_family(napi_env env, napi_callback_info info) {
   if (live_indices == NULL || pid_map == NULL) {
     free(live_indices);
     free(pid_map);
-    return fail(env, "malloc", ENOMEM);
+    fail(env, "malloc", ENOMEM);
+    return false;
   }
 
   size_t live_count = 0;
@@ -806,9 +867,10 @@ static napi_value owned_process_family(napi_env env, napi_callback_info info) {
       if (reused) {
         free(live_indices);
         free(pid_map);
-        napi_value null_value;
-        REQUIRE(napi_get_null(env, &null_value));
-        return null_value;
+        selection_out->reused = true;
+        *state_out = state;
+        *procs_out = procs;
+        return true;
       }
     }
   }
@@ -820,7 +882,8 @@ static napi_value owned_process_family(napi_env env, napi_callback_info info) {
     free(pid_map);
     free(marks);
     free(queue);
-    return fail(env, "malloc", ENOMEM);
+    fail(env, "malloc", ENOMEM);
+    return false;
   }
 
   bool has_remembered = has_root;
@@ -908,43 +971,317 @@ static napi_value owned_process_family(napi_env env, napi_callback_info info) {
 
   size_t selected_count = 0;
   for (size_t i = 0; i < live_count; i += 1) {
-    if (marks[i] == PROCESS_MARK_OWNED) selected_count += 1;
+    if (marks[i] == PROCESS_MARK_OWNED) {
+      live_indices[selected_count] = live_indices[i];
+      selected_count += 1;
+    }
+  }
+
+  free(pid_map);
+  free(marks);
+  free(queue);
+
+  selection_out->indices = live_indices;
+  selection_out->count = selected_count;
+  *state_out = state;
+  *procs_out = procs;
+  return true;
+}
+
+static napi_value owned_process_family(napi_env env, napi_callback_info info) {
+  NativeState *state = NULL;
+  const struct kinfo_proc *procs = NULL;
+  OwnedFamilySelection selection;
+  if (!find_owned_family(env, info, &state, &procs, &selection)) return NULL;
+  if (selection.reused) {
+    napi_value null_value;
+    REQUIRE(napi_get_null(env, &null_value));
+    return null_value;
   }
 
   napi_value buffer;
   napi_value array;
   double *out_rows = NULL;
   if (napi_create_arraybuffer(
-          env, selected_count * PROCESS_COLUMNS * sizeof(double), (void **)&out_rows, &buffer) !=
+          env, selection.count * PROCESS_COLUMNS * sizeof(double), (void **)&out_rows, &buffer) !=
       napi_ok) {
-    free(live_indices);
-    free(pid_map);
-    free(marks);
-    free(queue);
+    free(selection.indices);
     return reject(env, "Node-API call failed: napi_create_arraybuffer");
   }
 
-  size_t out_row = 0;
-  for (size_t i = 0; i < live_count; i += 1) {
-    if (marks[i] != PROCESS_MARK_OWNED) continue;
-    const struct kinfo_proc *item = &procs[live_indices[i]];
-    double *out = out_rows + out_row * PROCESS_COLUMNS;
+  for (size_t i = 0; i < selection.count; i += 1) {
+    const struct kinfo_proc *item = &procs[selection.indices[i]];
+    double *out = out_rows + i * PROCESS_COLUMNS;
     out[0] = item->kp_proc.p_pid;
     out[1] = item->kp_eproc.e_ppid;
     out[2] = item->kp_eproc.e_pgid;
     out[3] = (double)item->kp_proc.p_starttime.tv_sec;
     out[4] = item->kp_proc.p_starttime.tv_usec;
-    out_row += 1;
   }
 
-  free(live_indices);
-  free(pid_map);
-  free(marks);
-  free(queue);
+  free(selection.indices);
 
   REQUIRE(napi_create_typedarray(
-      env, napi_float64_array, selected_count * PROCESS_COLUMNS, buffer, 0, &array));
+      env, napi_float64_array, selection.count * PROCESS_COLUMNS, buffer, 0, &array));
   return array;
+}
+
+typedef struct {
+  int32_t pid;
+  int32_t parent;
+  int32_t group;
+  int64_t birth_sec;
+  int32_t birth_usec;
+  char name[MAXCOMLEN + 1];
+  double cpu_ns;
+  double read_bytes;
+  double write_bytes;
+  uint32_t network_sockets;
+} InspectedProcess;
+
+typedef struct {
+  uint64_t dev;
+  uint64_t ino;
+  int64_t size;
+  int64_t mtime_sec;
+  int64_t mtime_nsec;
+  char path[MAXPATHLEN];
+} InspectedOutputFile;
+
+static mach_timebase_info_data_t ensure_timebase(NativeState *state) {
+  if (!state->timebase_ready) {
+    mach_timebase_info(&state->timebase);
+    if (state->timebase.denom == 0) {
+      state->timebase.numer = 1;
+      state->timebase.denom = 1;
+    }
+    state->timebase_ready = true;
+  }
+  return state->timebase;
+}
+
+static bool record_output_file(
+    InspectedOutputFile *files,
+    size_t *file_count,
+    const struct vnode_fdinfowithpath *vinfo) {
+  if ((vinfo->pfi.fi_openflags & FWRITE) == 0) return false;
+  if (!S_ISREG(vinfo->pvip.vip_vi.vi_stat.vst_mode)) return false;
+  if (vinfo->pvip.vip_path[0] != '/') return false;
+  uint64_t dev = (uint64_t)vinfo->pvip.vip_vi.vi_stat.vst_dev;
+  uint64_t ino = (uint64_t)vinfo->pvip.vip_vi.vi_stat.vst_ino;
+  int64_t size = (int64_t)vinfo->pvip.vip_vi.vi_stat.vst_size;
+  int64_t mtime_sec = vinfo->pvip.vip_vi.vi_stat.vst_mtime;
+  int64_t mtime_nsec = vinfo->pvip.vip_vi.vi_stat.vst_mtimensec;
+  for (size_t i = 0; i < *file_count; i += 1) {
+    if (files[i].dev == dev && files[i].ino == ino) {
+      if (mtime_sec > files[i].mtime_sec ||
+          (mtime_sec == files[i].mtime_sec && mtime_nsec > files[i].mtime_nsec) ||
+          size > files[i].size) {
+        files[i].size = size;
+        files[i].mtime_sec = mtime_sec;
+        files[i].mtime_nsec = mtime_nsec;
+      }
+      return true;
+    }
+  }
+  if (*file_count >= MAX_INSPECTED_OUTPUT_FILES) return false;
+  InspectedOutputFile *entry = &files[*file_count];
+  entry->dev = dev;
+  entry->ino = ino;
+  entry->size = size;
+  entry->mtime_sec = mtime_sec;
+  entry->mtime_nsec = mtime_nsec;
+  size_t path_len = strnlen(vinfo->pvip.vip_path, sizeof vinfo->pvip.vip_path);
+  if (path_len >= sizeof entry->path) path_len = sizeof entry->path - 1;
+  memcpy(entry->path, vinfo->pvip.vip_path, path_len);
+  entry->path[path_len] = '\0';
+  *file_count += 1;
+  return true;
+}
+
+static napi_value inspect_process_family(napi_env env, napi_callback_info info) {
+  NativeState *state = NULL;
+  const struct kinfo_proc *procs = NULL;
+  OwnedFamilySelection selection;
+  if (!find_owned_family(env, info, &state, &procs, &selection)) return NULL;
+  if (selection.reused) {
+    napi_value null_value;
+    REQUIRE(napi_get_null(env, &null_value));
+    return null_value;
+  }
+
+  mach_timebase_info_data_t tb = ensure_timebase(state);
+  InspectedProcess *items = calloc(selection.count > 0 ? selection.count : 1, sizeof(InspectedProcess));
+  InspectedOutputFile *files = calloc(MAX_INSPECTED_OUTPUT_FILES, sizeof(InspectedOutputFile));
+  if (items == NULL || files == NULL) {
+    free(selection.indices);
+    free(items);
+    free(files);
+    return fail(env, "calloc", ENOMEM);
+  }
+
+  struct proc_fdinfo *fd_buf = NULL;
+  size_t fd_buf_cap = 0;
+  size_t file_count = 0;
+
+  for (size_t i = 0; i < selection.count; i += 1) {
+    const struct kinfo_proc *item = &procs[selection.indices[i]];
+    InspectedProcess *out = &items[i];
+    int32_t pid = item->kp_proc.p_pid;
+    out->pid = pid;
+    out->parent = item->kp_eproc.e_ppid;
+    out->group = item->kp_eproc.e_pgid;
+    out->birth_sec = (int64_t)item->kp_proc.p_starttime.tv_sec;
+    out->birth_usec = item->kp_proc.p_starttime.tv_usec;
+    size_t name_len = strnlen(item->kp_proc.p_comm, sizeof item->kp_proc.p_comm);
+    if (name_len >= sizeof out->name) name_len = sizeof out->name - 1;
+    memcpy(out->name, item->kp_proc.p_comm, name_len);
+    out->name[name_len] = '\0';
+
+    struct rusage_info_v4 ru;
+    memset(&ru, 0, sizeof ru);
+    if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)(void *)&ru) == 0) {
+      double ticks = (double)ru.ri_user_time + (double)ru.ri_system_time +
+                     (double)ru.ri_child_user_time + (double)ru.ri_child_system_time;
+      out->cpu_ns = (ticks * (double)tb.numer) / (double)tb.denom;
+      out->read_bytes = (double)ru.ri_diskio_bytesread;
+      uint64_t writes = ru.ri_logical_writes > ru.ri_diskio_byteswritten
+                            ? ru.ri_logical_writes
+                            : ru.ri_diskio_byteswritten;
+      out->write_bytes = (double)writes;
+    }
+
+    int needed = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
+    if (needed <= 0) continue;
+    size_t raw_bytes = (size_t)needed;
+    if (raw_bytes > MAX_PID_FD_BUFFER_BYTES) continue;
+    size_t target_bytes = raw_bytes + 16U * sizeof(struct proc_fdinfo);
+    if (target_bytes > MAX_PID_FD_BUFFER_BYTES) target_bytes = MAX_PID_FD_BUFFER_BYTES;
+    if (target_bytes > fd_buf_cap) {
+      struct proc_fdinfo *grown = realloc(fd_buf, target_bytes);
+      if (grown == NULL) continue;
+      fd_buf = grown;
+      fd_buf_cap = target_bytes;
+    }
+    int actual = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fd_buf, (int)fd_buf_cap);
+    if (actual <= 0) continue;
+    size_t fd_count = (size_t)actual / sizeof(struct proc_fdinfo);
+    for (size_t j = 0; j < fd_count; j += 1) {
+      if (fd_buf[j].proc_fdtype == PROX_FDTYPE_SOCKET) {
+        struct socket_fdinfo sinfo;
+        int sret = proc_pidfdinfo(
+            pid, fd_buf[j].proc_fd, PROC_PIDFDSOCKETINFO, &sinfo, (int)sizeof sinfo);
+        if (sret == (int)sizeof sinfo &&
+            (sinfo.psi.soi_family == AF_INET || sinfo.psi.soi_family == AF_INET6)) {
+          out->network_sockets += 1;
+        }
+      } else if (
+          (fd_buf[j].proc_fd == 1 || fd_buf[j].proc_fd == 2) &&
+          fd_buf[j].proc_fdtype == PROX_FDTYPE_VNODE) {
+        struct vnode_fdinfowithpath vinfo;
+        int vret = proc_pidfdinfo(
+            pid, fd_buf[j].proc_fd, PROC_PIDFDVNODEPATHINFO, &vinfo, (int)sizeof vinfo);
+        if (vret == (int)sizeof vinfo) {
+          record_output_file(files, &file_count, &vinfo);
+        }
+      }
+    }
+  }
+
+  free(fd_buf);
+  free(selection.indices);
+
+  napi_value result = NULL;
+  napi_value processes_array = NULL;
+  napi_value files_array = NULL;
+  if (napi_create_object(env, &result) != napi_ok ||
+      napi_create_array_with_length(env, selection.count, &processes_array) != napi_ok ||
+      napi_create_array_with_length(env, file_count, &files_array) != napi_ok) {
+    free(items);
+    free(files);
+    return reject(env, "Node-API call failed while creating process family inspection");
+  }
+
+  for (size_t i = 0; i < selection.count; i += 1) {
+    const InspectedProcess *item = &items[i];
+    char birth[48];
+    snprintf(birth, sizeof birth, "%lld.%06d", (long long)item->birth_sec, item->birth_usec);
+    napi_value obj = NULL;
+    napi_value v_pid = NULL;
+    napi_value v_parent = NULL;
+    napi_value v_group = NULL;
+    napi_value v_birth = NULL;
+    napi_value v_name = NULL;
+    napi_value v_cpu = NULL;
+    napi_value v_read = NULL;
+    napi_value v_write = NULL;
+    napi_value v_sockets = NULL;
+    if (napi_create_object(env, &obj) != napi_ok ||
+        napi_create_int32(env, item->pid, &v_pid) != napi_ok ||
+        napi_create_int32(env, item->parent, &v_parent) != napi_ok ||
+        napi_create_int32(env, item->group, &v_group) != napi_ok ||
+        napi_create_string_utf8(env, birth, NAPI_AUTO_LENGTH, &v_birth) != napi_ok ||
+        napi_create_string_utf8(env, item->name, NAPI_AUTO_LENGTH, &v_name) != napi_ok ||
+        napi_create_double(env, item->cpu_ns, &v_cpu) != napi_ok ||
+        napi_create_double(env, item->read_bytes, &v_read) != napi_ok ||
+        napi_create_double(env, item->write_bytes, &v_write) != napi_ok ||
+        napi_create_uint32(env, item->network_sockets, &v_sockets) != napi_ok ||
+        napi_set_named_property(env, obj, "pid", v_pid) != napi_ok ||
+        napi_set_named_property(env, obj, "parent", v_parent) != napi_ok ||
+        napi_set_named_property(env, obj, "group", v_group) != napi_ok ||
+        napi_set_named_property(env, obj, "birth", v_birth) != napi_ok ||
+        napi_set_named_property(env, obj, "name", v_name) != napi_ok ||
+        napi_set_named_property(env, obj, "cpuNs", v_cpu) != napi_ok ||
+        napi_set_named_property(env, obj, "readBytes", v_read) != napi_ok ||
+        napi_set_named_property(env, obj, "writeBytes", v_write) != napi_ok ||
+        napi_set_named_property(env, obj, "networkSockets", v_sockets) != napi_ok ||
+        napi_set_element(env, processes_array, (uint32_t)i, obj) != napi_ok) {
+      free(items);
+      free(files);
+      return reject(env, "Node-API call failed while populating process family inspection");
+    }
+  }
+
+  for (size_t i = 0; i < file_count; i += 1) {
+    const InspectedOutputFile *file = &files[i];
+    char dev_str[32];
+    char ino_str[32];
+    char mtime_str[32];
+    snprintf(dev_str, sizeof dev_str, "%llu", (unsigned long long)file->dev);
+    snprintf(ino_str, sizeof ino_str, "%llu", (unsigned long long)file->ino);
+    if (!format_sec_nsec_ns(file->mtime_sec, file->mtime_nsec, mtime_str, sizeof mtime_str)) {
+      snprintf(mtime_str, sizeof mtime_str, "0");
+    }
+    napi_value obj = NULL;
+    napi_value v_path = NULL;
+    napi_value v_dev = NULL;
+    napi_value v_ino = NULL;
+    napi_value v_size = NULL;
+    napi_value v_mtime = NULL;
+    if (napi_create_object(env, &obj) != napi_ok ||
+        napi_create_string_utf8(env, file->path, NAPI_AUTO_LENGTH, &v_path) != napi_ok ||
+        napi_create_string_utf8(env, dev_str, NAPI_AUTO_LENGTH, &v_dev) != napi_ok ||
+        napi_create_string_utf8(env, ino_str, NAPI_AUTO_LENGTH, &v_ino) != napi_ok ||
+        napi_create_double(env, (double)file->size, &v_size) != napi_ok ||
+        napi_create_string_utf8(env, mtime_str, NAPI_AUTO_LENGTH, &v_mtime) != napi_ok ||
+        napi_set_named_property(env, obj, "path", v_path) != napi_ok ||
+        napi_set_named_property(env, obj, "dev", v_dev) != napi_ok ||
+        napi_set_named_property(env, obj, "ino", v_ino) != napi_ok ||
+        napi_set_named_property(env, obj, "size", v_size) != napi_ok ||
+        napi_set_named_property(env, obj, "mtimeNs", v_mtime) != napi_ok ||
+        napi_set_element(env, files_array, (uint32_t)i, obj) != napi_ok) {
+      free(items);
+      free(files);
+      return reject(env, "Node-API call failed while populating output file inspection");
+    }
+  }
+
+  free(items);
+  free(files);
+
+  REQUIRE(napi_set_named_property(env, result, "processes", processes_array));
+  REQUIRE(napi_set_named_property(env, result, "outputFiles", files_array));
+  return result;
 }
 
 typedef enum {
@@ -4102,17 +4439,7 @@ static int read_session_dir_bulk(int dirfd, void *bulk_buf, SessionBulkList *out
 }
 
 static bool format_timespec_ns(struct timespec ts, char *buf, size_t buf_size) {
-  if (ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000L) return false;
-  if (ts.tv_sec >= 0) {
-    if ((uint64_t)ts.tv_sec > (UINT64_MAX - (uint64_t)ts.tv_nsec) / 1000000000ULL) return false;
-    uint64_t ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-    int written = snprintf(buf, buf_size, "%llu", (unsigned long long)ns);
-    return written > 0 && (size_t)written < buf_size;
-  }
-  if (ts.tv_sec < INT64_MIN / 1000000000LL) return false;
-  int64_t ns = (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
-  int written = snprintf(buf, buf_size, "%lld", (long long)ns);
-  return written > 0 && (size_t)written < buf_size;
+  return format_sec_nsec_ns((int64_t)ts.tv_sec, (int64_t)ts.tv_nsec, buf, buf_size);
 }
 
 static bool read_first_line(int fd, char *initial_buf, char **heap_buf_out, const char **line_out,
@@ -4408,6 +4735,7 @@ NAPI_MODULE_INIT() {
       {"processInfo", process_info},
       {"processTable", process_table},
       {"ownedProcessFamily", owned_process_family},
+      {"inspectProcessFamily", inspect_process_family},
       {"renameExclusive", rename_exclusive},
       {"inspectWorktreeFiles", inspect_worktree_files},
       {"flockAcquire", flock_acquire},

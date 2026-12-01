@@ -16,7 +16,7 @@ import {
   WorkStatusSchema,
 } from '../src/work-domain.ts'
 import { outwardRecord } from '../src/work-actions.ts'
-import { TRUNCATED_RESULT, workResultText } from '../src/work-model-text.ts'
+import { quietText, TRUNCATED_RESULT, workResultText } from '../src/work-model-text.ts'
 import { pendingOperationText, SWEEP_MOMENT_TEXT, verdictLabel } from '../src/workspace-command.ts'
 import { clear, RETAINED } from '../src/workspace-completion.ts'
 import {
@@ -172,6 +172,32 @@ const surfaces: Record<string, readonly string[]> = {
   git_inspect: toolTexts(createReviewGitTool(process.cwd())),
   'rendered results': [
     workResultText({ kind: 'run', run }),
+    quietText(
+      [
+        {
+          outcome: {
+            ...run,
+            kind: 'process',
+            status: 'running',
+            staleArtifact: 'unknown',
+            logs: [],
+          },
+          since: 0,
+          quietSeconds: 120,
+          runningSeconds: 125,
+          activity: {
+            processCount: 2,
+            processes: ['bash', 'node'],
+            cpuSeconds: 0,
+            readBytes: 0,
+            writeBytes: 0,
+            networkSockets: 0,
+          },
+          outputFiles: [{ path: '/tmp/run.log', sizeBytes: 12, tail: 'hello\n' }],
+        },
+      ],
+      QUIET_GUIDANCE
+    ),
     TRUNCATED_RESULT,
     agentNextText(clear('task-1')),
     ...Object.values(RETAINED)

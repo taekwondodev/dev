@@ -1,12 +1,21 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import * as Effect from 'effect/Effect'
 import * as Fiber from 'effect/Fiber'
 import * as TestClock from 'effect/testing/TestClock'
+import type { ProcessFamilyInspection } from '../../src/process-family.ts'
 import { asAttemptId } from '../../src/work-domain.ts'
 import {
   cacheWarm,
+  extractRedirectTargets,
+  makeActivityTracker,
+  makeOutputFileTracker,
   makeQuietLedger,
   QUIET_AFTER_MS,
+  readOutputFileTails,
   wakesForQuiet,
   watchQuiet,
 } from '../../src/work-quiet.ts'
@@ -57,24 +66,343 @@ await claim('a resting lead wakes only when idle, warm and allowed to continue',
   assert.equal(wakesForQuiet({ ...base, canReactivate: false }), false)
 })
 
+await claim(
+  'extractRedirectTargets finds static stdout/stderr redirects, nested shell scripts and tee targets, and skips /dev, fd duplications, fd >= 3 and dynamic expansions',
+  () => {
+    const cwd = '/work/repo'
+    assert.deepEqual(extractRedirectTargets('node script.ts > run.log 2>&1', cwd), [
+      resolve(cwd, 'run.log'),
+    ])
+    assert.deepEqual(
+      extractRedirectTargets(
+        "sh -c 'while :; do date >> /tmp/quiet-probe.log; sleep 1; done'",
+        cwd
+      ),
+      ['/tmp/quiet-probe.log']
+    )
+    assert.deepEqual(extractRedirectTargets(`bash -lc "make 1>'out dir/a.log' 2>>err.log"`, cwd), [
+      resolve(cwd, 'out dir/a.log'),
+      resolve(cwd, 'err.log'),
+    ])
+    assert.deepEqual(extractRedirectTargets('cmd >| forced.log && cmd2 &> both.log', cwd), [
+      resolve(cwd, 'forced.log'),
+      resolve(cwd, 'both.log'),
+    ])
+    assert.deepEqual(extractRedirectTargets('cmd | tee -a -- first.log second.log -', cwd), [
+      resolve(cwd, 'first.log'),
+      resolve(cwd, 'second.log'),
+    ])
+    assert.deepEqual(extractRedirectTargets('cd sub && make > build.log 2>&1', cwd), [
+      resolve(cwd, 'sub/build.log'),
+    ])
+    assert.deepEqual(
+      extractRedirectTargets(
+        'cmd > /dev/null 2>&1; cmd2 3>fd3.log; cmd3 > "$LOG"; cmd4 > /tmp/*.log',
+        cwd
+      ),
+      []
+    )
+    assert.deepEqual(extractRedirectTargets(`node -e 'const x = a > b ? 1 : 0'`, cwd), [])
+  }
+)
+
+const familyOf = (
+  processes: ProcessFamilyInspection['processes'],
+  outputFiles: ProcessFamilyInspection['outputFiles'] = []
+): ProcessFamilyInspection => ({ processes, outputFiles })
+
+const SECOND_NS = 1_000_000_000
+
+const proc = (
+  pid: number,
+  parent: number,
+  name: string,
+  cpuSeconds: number,
+  io: { readonly readBytes?: number; readonly writeBytes?: number; readonly sockets?: number } = {}
+): ProcessFamilyInspection['processes'][number] => ({
+  pid,
+  parent,
+  group: 10,
+  birth: `100.${String(pid).padStart(6, '0')}`,
+  name,
+  cpuNs: cpuSeconds * SECOND_NS,
+  readBytes: io.readBytes ?? 0,
+  writeBytes: io.writeBytes ?? 0,
+  networkSockets: io.sockets ?? 0,
+})
+
+await claim(
+  'makeActivityTracker accumulates quiet-window CPU and I/O deltas, does not double-count a child reaped by a live parent and keeps the quiet-window CPU of exited ancestors',
+  () => {
+    const tracker = makeActivityTracker()
+    assert.equal(tracker.snapshot(), undefined)
+
+    tracker.reset(
+      familyOf([
+        proc(10, 1, 'bash', 1, { readBytes: 100, writeBytes: 200 }),
+        proc(20, 10, 'node', 5, { readBytes: 1000, writeBytes: 2000, sockets: 1 }),
+      ])
+    )
+    assert.deepEqual(tracker.snapshot(), {
+      processCount: 2,
+      processes: ['bash', 'node'],
+      cpuSeconds: 0,
+      readBytes: 0,
+      writeBytes: 0,
+      networkSockets: 1,
+    })
+
+    tracker.record(
+      familyOf([
+        proc(10, 1, 'bash', 1.5, { readBytes: 150, writeBytes: 300 }),
+        proc(20, 10, 'node', 7, { readBytes: 1500, writeBytes: 3500, sockets: 2 }),
+      ])
+    )
+    assert.deepEqual(tracker.snapshot(), {
+      processCount: 2,
+      processes: ['bash', 'node'],
+      cpuSeconds: 2.5,
+      readBytes: 550,
+      writeBytes: 1600,
+      networkSockets: 2,
+    })
+
+    const bashSelfSeconds = 2.5
+    const reapedNodeSeconds = 7
+    tracker.record(
+      familyOf([
+        proc(10, 1, 'bash', bashSelfSeconds + reapedNodeSeconds, {
+          readBytes: 150,
+          writeBytes: 300,
+        }),
+      ])
+    )
+    assert.deepEqual(tracker.snapshot(), {
+      processCount: 1,
+      processes: ['bash'],
+      cpuSeconds: 3.5,
+      readBytes: 550,
+      writeBytes: 1600,
+      networkSockets: 0,
+    })
+
+    tracker.reset(
+      familyOf([proc(100, 1, 'bash', 2), proc(101, 100, 'sub', 4), proc(102, 101, 'grandchild', 0)])
+    )
+    tracker.record(
+      familyOf([
+        proc(100, 1, 'bash', 2.5),
+        proc(101, 100, 'sub', 5),
+        proc(102, 101, 'grandchild', 1),
+      ])
+    )
+    const launchd = 1
+    tracker.record(familyOf([proc(102, launchd, 'grandchild', 2)]))
+    assert.deepEqual(tracker.snapshot(), {
+      processCount: 1,
+      processes: ['grandchild'],
+      cpuSeconds: 3.5,
+      readBytes: 0,
+      writeBytes: 0,
+      networkSockets: 0,
+    })
+  }
+)
+
+await claim(
+  'makeOutputFileTracker excludes dev logs, activates static candidates only on change, detects mtime-only overwrites and caps reported files at 4 newest',
+  () => {
+    const tracker = makeOutputFileTracker({
+      excludedKeys: new Set(['1:100']),
+      candidates: [
+        {
+          path: '/tmp/untouched.log',
+          initial: { dev: '1', ino: '200', size: 10, mtimeNs: '1000' },
+        },
+        {
+          path: '/tmp/overwrite.log',
+          initial: { dev: '1', ino: '201', size: 29, mtimeNs: '1000' },
+        },
+      ],
+    })
+    assert.equal(
+      tracker.update({
+        liveFiles: [{ path: '/dev-log/stdout', dev: '1', ino: '100', size: 50, mtimeNs: '2000' }],
+        stattedCandidates: [
+          {
+            path: '/tmp/untouched.log',
+            stamp: { dev: '1', ino: '200', size: 10, mtimeNs: '1000' },
+          },
+          {
+            path: '/tmp/overwrite.log',
+            stamp: { dev: '1', ino: '201', size: 29, mtimeNs: '1000' },
+          },
+        ],
+        stattedTracked: [],
+        now: 100,
+        baseline: false,
+      }),
+      false
+    )
+    assert.deepEqual(tracker.recentFiles(), [])
+
+    assert.equal(
+      tracker.update({
+        liveFiles: [],
+        stattedCandidates: [
+          {
+            path: '/tmp/untouched.log',
+            stamp: { dev: '1', ino: '200', size: 10, mtimeNs: '1000' },
+          },
+          {
+            path: '/tmp/overwrite.log',
+            stamp: { dev: '1', ino: '201', size: 29, mtimeNs: '2000' },
+          },
+        ],
+        stattedTracked: [],
+        now: 200,
+        baseline: false,
+      }),
+      true,
+      'fixed-size overwrite with new mtimeNs counts as output'
+    )
+    assert.deepEqual(
+      tracker.recentFiles().map(file => file.path),
+      ['/tmp/overwrite.log']
+    )
+
+    for (let index = 1; index <= 5; index += 1) {
+      tracker.update({
+        liveFiles: [
+          {
+            path: `/tmp/f${index}.log`,
+            dev: '1',
+            ino: String(300 + index),
+            size: index * 10,
+            mtimeNs: String(3000 + index),
+          },
+        ],
+        stattedCandidates: [],
+        stattedTracked: [],
+        now: 300 + index,
+        baseline: false,
+      })
+    }
+    assert.deepEqual(
+      tracker.recentFiles().map(file => file.path),
+      ['/tmp/f5.log', '/tmp/f4.log', '/tmp/f3.log', '/tmp/f2.log']
+    )
+
+    assert.equal(
+      tracker.update({
+        liveFiles: [{ path: '/tmp/f5.log', dev: '1', ino: '305', size: 50, mtimeNs: '3005' }],
+        stattedCandidates: [],
+        stattedTracked: [
+          { path: '/tmp/f5.log', stamp: { dev: '1', ino: '305', size: 60, mtimeNs: '3010' } },
+        ],
+        now: 400,
+        baseline: false,
+      }),
+      true
+    )
+    assert.equal(
+      tracker.update({
+        liveFiles: [{ path: '/tmp/f5.log', dev: '1', ino: '305', size: 60, mtimeNs: '3010' }],
+        stattedCandidates: [],
+        stattedTracked: [
+          { path: '/tmp/f5.log', stamp: { dev: '1', ino: '305', size: 60, mtimeNs: '3010' } },
+        ],
+        now: 405,
+        baseline: false,
+      }),
+      false,
+      'newer stattedTracked stamp is not overwritten by older liveFiles from the same tick'
+    )
+  }
+)
+
+await claim(
+  'readOutputFileTails reads bounded redacted UTF-8 tails, omits binary or empty tails, never follows a symlink or blocks on a FIFO and handles missing files gracefully',
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dev-quiet-tails-'))
+    try {
+      const secretPath = join(dir, 'secret.log')
+      const binaryPath = join(dir, 'binary.bin')
+      const emptyPath = join(dir, 'empty.log')
+      const longPath = join(dir, 'long.log')
+      const missingPath = join(dir, 'missing.log')
+      writeFileSync(secretPath, 'token sk-abcdefghijklmnop\nstep 2\n')
+      writeFileSync(binaryPath, Buffer.from([0x61, 0x00, 0x62]))
+      writeFileSync(emptyPath, '')
+      writeFileSync(longPath, `${'a'.repeat(10_000)}END`)
+      const linkPath = join(dir, 'link.log')
+      const fifoPath = join(dir, 'fifo.log')
+      symlinkSync(secretPath, linkPath)
+      execFileSync('mkfifo', [fifoPath])
+
+      const tails = await Effect.runPromise(
+        readOutputFileTails([
+          { path: secretPath, dev: '1', ino: '1', size: 1, mtimeNs: '1', lastChangedAt: 5 },
+          { path: binaryPath, dev: '1', ino: '2', size: 3, mtimeNs: '1', lastChangedAt: 4 },
+          { path: emptyPath, dev: '1', ino: '3', size: 0, mtimeNs: '1', lastChangedAt: 3 },
+          { path: longPath, dev: '1', ino: '4', size: 10_003, mtimeNs: '1', lastChangedAt: 2 },
+          { path: missingPath, dev: '1', ino: '5', size: 42, mtimeNs: '1', lastChangedAt: 1 },
+          { path: linkPath, dev: '1', ino: '6', size: 7, mtimeNs: '1', lastChangedAt: 0 },
+          { path: fifoPath, dev: '1', ino: '7', size: 0, mtimeNs: '1', lastChangedAt: 0 },
+        ])
+      )
+      assert.equal(tails[0]?.tail, 'token [redacted]\nstep 2\n')
+      assert.equal(tails[0]?.truncated, undefined)
+      assert.deepEqual(tails[1], { path: binaryPath, sizeBytes: 3 })
+      assert.deepEqual(tails[2], { path: emptyPath, sizeBytes: 0 })
+      assert.equal(tails[3]?.truncated, true)
+      assert.ok(tails[3]?.tail?.endsWith('END'))
+      assert.deepEqual(tails[4], { path: missingPath, sizeBytes: 42 })
+      assert.deepEqual(tails[5], { path: linkPath, sizeBytes: 7 })
+      assert.deepEqual(tails[6], { path: fifoPath, sizeBytes: 0 })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+)
+
 const advance = (seconds: number) => TestClock.adjust(`${seconds} seconds`)
 
 const watched = Effect.gen(function* () {
   let size = 0
+  let lastSize = 0
+  let cpuSeconds = 0
+  let familyAvailable = true
   let active = true
   const events: string[] = []
+  const activity = makeActivityTracker()
   const fiber = yield* Effect.forkChild(
     watchQuiet({
-      size: Effect.sync(() => size),
+      poll: baseline =>
+        Effect.sync(() => {
+          const outputChanged = !baseline && size !== lastSize
+          lastSize = size
+          return {
+            outputChanged,
+            ...(familyAvailable ? { family: familyOf([proc(42, 1, 'node', cpuSeconds)]) } : {}),
+          }
+        }),
       active: () => active,
       quietAfterMs: QUIET_AFTER_MS,
-      onQuiet: since => events.push(`quiet since ${since / 1000}s`),
+      activity,
+      onQuiet: since =>
+        events.push(`quiet since ${since / 1000}s cpu=${activity.snapshot()?.cpuSeconds}`),
       onResumed: () => events.push('resumed'),
     })
   )
   yield* Effect.yieldNow
-  yield* advance(115)
+  cpuSeconds = 60
+  yield* advance(60)
+  familyAvailable = false
+  yield* advance(55)
   const beforeThreshold = [...events]
+  familyAvailable = true
+  cpuSeconds = 120
   yield* advance(5)
   const atThreshold = [...events]
   yield* advance(300)
@@ -100,15 +428,15 @@ const watched = Effect.gen(function* () {
 }).pipe(Effect.provide(TestClock.layer()))
 
 await claim(
-  'detection on the test clock: nothing before two minutes, one event at the threshold, output resets the episode, a later silence raises a new one, and steady output never does',
+  'detection on the test clock: nothing before two minutes, one event at the threshold with quiet-window CPU, output resets the episode and CPU baseline, a later silence raises a new one, and steady output never does',
   async () => {
     const seen = await Effect.runPromise(watched)
     assert.deepEqual(seen.beforeThreshold, [])
-    assert.deepEqual(seen.atThreshold, ['quiet since 0s'])
+    assert.deepEqual(seen.atThreshold, ['quiet since 0s cpu=120'])
     assert.deepEqual(seen.stillQuiet, seen.atThreshold, 'one event per silence')
-    assert.deepEqual(seen.resumed, ['quiet since 0s', 'resumed'])
+    assert.deepEqual(seen.resumed, ['quiet since 0s cpu=120', 'resumed'])
     assert.deepEqual(seen.beforeSecond, seen.resumed)
-    assert.deepEqual(seen.second, ['quiet since 0s', 'resumed', 'quiet since 425s'])
+    assert.deepEqual(seen.second, ['quiet since 0s cpu=120', 'resumed', 'quiet since 425s cpu=0'])
     assert.deepEqual(seen.busy, [...seen.second, 'resumed'])
   }
 )

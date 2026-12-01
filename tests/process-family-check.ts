@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
 import { once } from 'node:events'
+import { closeSync, mkdtempSync, openSync, realpathSync, rmSync } from 'node:fs'
+import { createServer } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import * as Effect from 'effect/Effect'
 import * as Result from 'effect/Result'
 import { native } from '../src/native.ts'
 import {
+  inspectFamily,
   observeFamily,
   processInfo,
   processTable,
@@ -252,6 +257,94 @@ try {
         Object.defineProperty(addon, 'processTable', original)
       }
       assert.equal(find(await read(), process.pid)?.pid, process.pid)
+    }
+  )
+
+  await claim(
+    'inspectFamily reports process name, CPU time, network sockets and redirected stdout regular files without command arguments',
+    async () => {
+      const server = await new Promise<{
+        readonly port: number
+        readonly close: () => Promise<void>
+      }>((resolveServer, rejectServer) => {
+        const listener = createServer(socket => {
+          socket.resume()
+        })
+        listener.once('error', rejectServer)
+        listener.listen(0, '127.0.0.1', () => {
+          const address = listener.address()
+          if (address === null || typeof address === 'string') {
+            rejectServer(new Error('unexpected address'))
+            return
+          }
+          resolveServer({
+            port: address.port,
+            close: () =>
+              new Promise<void>(resolveClose => {
+                listener.close(() => resolveClose())
+              }),
+          })
+        })
+      })
+      const directory = mkdtempSync(join(tmpdir(), 'dev-inspect-family-'))
+      const redirectedPath = join(directory, 'redirected.log')
+      const outFd = openSync(redirectedPath, 'w', 0o600)
+      const child = spawn(
+        process.execPath,
+        [
+          '-e',
+          `const net = require('node:net'); net.connect(${server.port}, '127.0.0.1', () => { console.log('connected'); }); setInterval(() => {}, 1e6);`,
+        ],
+        { detached: true, stdio: ['ignore', outFd, 'ignore'] }
+      )
+      closeSync(outFd)
+      children.push(child)
+      try {
+        await once(child, 'spawn')
+        assert.ok(child.pid !== undefined)
+        const root = await Effect.runPromise(processInfo(child.pid))
+        assert.ok(root !== undefined)
+        const observed = await waitUntil(
+          'child process inspection with open socket and redirected stdout',
+          () =>
+            Effect.runPromise(
+              inspectFamily({ pid: child.pid, root, known: [root] }, { rootExited: false })
+            ),
+          current => {
+            const proc = current.processes.find(item => item.pid === child.pid)
+            return proc !== undefined && proc.networkSockets >= 1
+          },
+          { attempts: 100, intervalMs: 50 }
+        )
+        const proc = observed.processes.find(item => item.pid === child.pid)
+        assert.ok(proc !== undefined)
+        assert.equal(proc.name, 'node')
+        assert.ok(proc.cpuNs > 0)
+        assert.ok(proc.networkSockets >= 1)
+        const canonical = realpathSync(redirectedPath)
+        assert.ok(
+          observed.outputFiles.some(file => file.path === canonical),
+          `expected ${canonical} in ${JSON.stringify(observed.outputFiles)}`
+        )
+        const reused = await Effect.runPromise(
+          Effect.result(
+            inspectFamily(
+              { pid: child.pid, root: { ...root, birth: '1.000000' }, known: [] },
+              { rootExited: false }
+            )
+          )
+        )
+        assert.ok(Result.isFailure(reused))
+        assert.equal(reused.failure._tag, 'ProcessObservationLost')
+      } finally {
+        if (child.pid !== undefined) {
+          try {
+            process.kill(-child.pid, 'SIGKILL')
+          } catch {}
+        }
+        await server.close()
+        rmSync(directory, { recursive: true, force: true })
+      }
     }
   )
 
