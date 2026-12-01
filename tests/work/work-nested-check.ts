@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
+import type * as Pi from '@earendil-works/pi-coding-agent'
 import * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
 import { executeWork } from '../../src/work-actions.ts'
@@ -928,24 +929,74 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
       }
     )
 
-    await claim('cancelling a coordinator stops its running leaf', async () => {
-      const started = await owner.delegate({
-        taskId: 'cancelling-coordinator',
-        coordinate: true,
-        prompt: phase('Cancelling phase', [
-          work('d', delegation('running-leaf', `Running leaf\n${script([slow(60_000)])}`)),
-        ]),
-      })
-      const runningLeaf = await owner.leaf(started.id, 'running-leaf', running)
-      const cancelled = await owner.call(actions => actions.cancel(started.id))
-      assert.equal(cancelled.status, 'cancelled')
-      const stopped = await owner.attempt(
-        'the running leaf to settle',
-        record => record.id === runningLeaf.id,
-        settled
-      )
-      assert.equal(stopped.status, 'cancelled')
-    })
+    await claim(
+      'cancelling a coordinator stops its running leaf and a leaf that already reported its result while waiting on a descendant',
+      async () => {
+        const started = await owner.delegate({
+          taskId: 'cancelling-coordinator',
+          coordinate: true,
+          prompt: phase('Cancelling phase', [
+            work('d', delegation('running-leaf', `Running leaf\n${script([slow(60_000)])}`)),
+          ]),
+        })
+        const runningLeaf = await owner.leaf(started.id, 'running-leaf', running)
+        const cancelled = await owner.call(actions => actions.cancel(started.id))
+        assert.equal(cancelled.status, 'cancelled')
+        const stopped = await owner.attempt(
+          'the running leaf to settle',
+          record => record.id === runningLeaf.id,
+          settled
+        )
+        assert.equal(stopped.status, 'cancelled')
+
+        const waitingPidFile = join(fixture.root, 'waiting-leaf.pid')
+        const waitingParent = await owner.delegate({
+          taskId: 'cancelling-waiting-coordinator',
+          access: 'write',
+          coordinate: true,
+          prompt: phase('Cancelling waiting leaf phase', [
+            work(
+              'd',
+              delegation(
+                'waiting-leaf',
+                `Waiting leaf\n${script([
+                  [
+                    toolCall('sh', 'bash', {
+                      command: `sleep 30 >/dev/null 2>&1 & printf '%s\\n' "$!" > ${JSON.stringify(waitingPidFile)}`,
+                    }),
+                  ],
+                  say('leaf reported'),
+                ])}`,
+                { access: 'write' }
+              )
+            ),
+          ]),
+        })
+        const waitingPid = await waitFor('the waiting leaf descendant pid', () => {
+          if (!existsSync(waitingPidFile)) return undefined
+          const value = Number.parseInt(readFileSync(waitingPidFile, 'utf8').trim(), 10)
+          return Number.isInteger(value) && value > 0 ? value : undefined
+        })
+        const waitingLeaf = await owner.leaf(
+          waitingParent.id,
+          'waiting-leaf',
+          record => record.status === 'waiting'
+        )
+        assert.equal(waitingLeaf.status, 'waiting')
+        assert.equal(isAlive(waitingPid), true)
+        const cancelledParent = await owner.call(actions => actions.cancel(waitingParent.id))
+        assertStatus(cancelledParent, 'cancelled')
+        const stoppedWaitingLeaf = await owner.attempt(
+          'the waiting leaf to settle',
+          record => record.id === waitingLeaf.id,
+          settled
+        )
+        assertStatus(stoppedWaitingLeaf, 'cancelled')
+        await waitFor('the waiting leaf descendant to exit', () =>
+          isAlive(waitingPid) ? undefined : true
+        )
+      }
+    )
 
     await claim(
       'a write subagent runs bash in its worktree, cancelling kills its bash process group, and a surviving background descendant holds the worktree in waiting until stopped',
@@ -1329,10 +1380,69 @@ const uncertain = await openWorkFixture('work-nested-unknown')
 try {
   const lost = new Set<string>()
   const warned = new Set<string>()
-  const held = new Set<string>()
-  const admissionEntered = latch()
-  const admissionReleased = latch()
-  const heldAdmissionEnding = latch<string>()
+  const newHold = (refuse: boolean) => ({
+    entered: latch(),
+    released: latch(),
+    ending: latch<string>(),
+    refuse,
+    uses: new Set<string>(),
+  })
+  const heldAdmissions = new Map<string, ReturnType<typeof newHold>>()
+  const releaseHolds: (() => void)[] = []
+  const holdAdmission = (leafTaskId: string, refuse = false) => {
+    const hold = newHold(refuse)
+    heldAdmissions.set(`/${leafTaskId}`, hold)
+    releaseHolds.push(hold.released.open)
+    return hold
+  }
+  const heldAdmission = holdAdmission('held-admission')
+  const timedOutAdmission = holdAdmission('timed-out-leaf')
+  const timedOutRefusedAdmission = holdAdmission('timed-out-refused-leaf', true)
+  const cancelRaceAdmission = holdAdmission('cancel-race-leaf')
+  const interruptRaceAdmission = holdAdmission('interrupt-race-leaf')
+  const holdShutdownPath = join(uncertain.root, 'hold-shutdown.ts')
+  writeFileSync(holdShutdownPath, 'export default function () {}\n')
+  let activeShutdownHold:
+    | { readonly entered: () => void; readonly released: Promise<void> }
+    | undefined
+  const holdNextShutdown = () => {
+    const entered = latch()
+    const released = latch()
+    activeShutdownHold = { entered: entered.open, released: released.opened }
+    releaseHolds.push(released.open)
+    return { entered: entered.opened, release: released.open }
+  }
+  const holdShutdownExtension: Pi.Extension = {
+    path: holdShutdownPath,
+    resolvedPath: holdShutdownPath,
+    sourceInfo: {
+      path: holdShutdownPath,
+      source: 'local',
+      scope: 'user',
+      origin: 'top-level',
+    },
+    handlers: new Map([
+      [
+        'session_shutdown',
+        [
+          async () => {
+            const hold = activeShutdownHold
+            if (hold === undefined) return
+            activeShutdownHold = undefined
+            hold.entered()
+            await hold.released
+          },
+        ],
+      ],
+    ]),
+    tools: new Map(),
+    commands: new Map(),
+    shortcuts: new Map(),
+    flags: new Map(),
+    messageRenderers: new Map(),
+    entryRenderers: new Map(),
+    toolRenderers: [],
+  }
   const losing = (base: WorkspaceAttachment): WorkspaceAttachment => ({
     get binding() {
       return base.binding
@@ -1347,38 +1457,38 @@ try {
     close: base.close,
     authorizeWriter: (operation, paused) => base.authorizeWriter(operation, paused),
     authorize: operation => {
+      const hold =
+        operation.kind === 'leaf-read'
+          ? [...heldAdmissions].find(([suffix]) =>
+              operation.execution.taskKey.endsWith(suffix)
+            )?.[1]
+          : undefined
       const admitted = base.authorize(operation).pipe(
         Effect.tap(authorization =>
           Effect.sync(() => {
+            if (authorization.kind !== 'ready') return
             if (
               operation.kind === 'leaf-read' &&
-              operation.execution.taskKey.endsWith('/lost-leaf') &&
-              authorization.kind === 'ready'
+              operation.execution.taskKey.endsWith('/lost-leaf')
             )
               lost.add(authorization.grant.useId)
-            if (
-              operation.kind === 'read' &&
-              operation.execution?.taskKey === 'gate-warning' &&
-              authorization.kind === 'ready'
-            )
+            if (operation.kind === 'read' && operation.execution?.taskKey === 'gate-warning')
               warned.add(authorization.grant.useId)
-            if (
-              operation.kind === 'leaf-read' &&
-              operation.execution.taskKey.endsWith('/held-admission') &&
-              authorization.kind === 'ready'
-            )
-              held.add(authorization.grant.useId)
+            hold?.uses.add(authorization.grant.useId)
           })
         )
       )
-      return operation.kind === 'leaf-read' &&
-        operation.execution.taskKey.endsWith('/held-admission')
-        ? Effect.sync(admissionEntered.open).pipe(
-            Effect.andThen(Effect.promise(() => admissionReleased.opened)),
-            Effect.andThen(admitted),
-            Effect.tapError(() => Effect.sync(() => heldAdmissionEnding.open('admission-refused')))
-          )
-        : admitted
+      if (hold !== undefined)
+        return Effect.sync(hold.entered.open).pipe(
+          Effect.andThen(Effect.promise(() => hold.released.opened)),
+          Effect.andThen(
+            hold.refuse
+              ? Effect.fail(new WorkspaceError({ outcome: 'blocked', message: 'injected refusal' }))
+              : admitted
+          ),
+          Effect.tapError(() => Effect.sync(() => hold.ending.open('admission-refused')))
+        )
+      return admitted
     },
     reportExecution: (grant, fact) =>
       lost.has(grant.useId) && (fact.kind === 'observed' || fact.kind === 'quiescent')
@@ -1391,12 +1501,15 @@ try {
             ),
             Effect.ensuring(
               Effect.sync(() => {
-                if (held.has(grant.useId)) heldAdmissionEnding.open(fact.kind)
+                for (const hold of heldAdmissions.values())
+                  if (hold.uses.has(grant.useId)) hold.ending.open(fact.kind)
               })
             )
           ),
   })
-  const owner = uncertain.openOwner(uncertain.profiles.defaultProfile, losing)
+  const owner = uncertain.openOwner(uncertain.profiles.defaultProfile, losing, {
+    providerExtensions: () => [holdShutdownExtension],
+  })
   try {
     await claim(
       'cancelling a coordinator while its request is still being admitted ends it cancelled with a quiescent use, and the request starts nothing',
@@ -1408,15 +1521,15 @@ try {
             work('d', delegation('held-admission', 'Leaf behind a held admission')),
           ]),
         })
-        await admissionEntered.opened
+        await heldAdmission.entered.opened
         const cancelled = await owner.call(actions => actions.cancel(started.id))
         assertStatus(cancelled, 'cancelled')
         const use = (await uncertain.lifecycle.inspect({ cwd: uncertain.repository }))
           .flatMap(workspace => workspace.uses)
           .find(candidate => candidate.execution?.attemptId === started.id)
         assert.equal(use?.stage, 'quiescent', JSON.stringify(use))
-        admissionReleased.open()
-        const ending = await heldAdmissionEnding.opened
+        heldAdmission.released.open()
+        const ending = await heldAdmission.ending.opened
         assert.ok(
           ending === 'admission-refused' || ending === 'launch-failed',
           `the released request went on to report ${ending}`
@@ -1426,6 +1539,123 @@ try {
           records.filter(record => record.owner.parent === started.id),
           [],
           'the interrupted request started a leaf'
+        )
+      }
+    )
+
+    await claim(
+      'a coordinator whose work call was aborted locally waits in coordinate until that request is admitted or refused',
+      async () => {
+        const abortedRequest = async (
+          taskId: string,
+          leafTaskId: string,
+          admission: typeof timedOutAdmission
+        ) => {
+          const code = [
+            '// @options: {"timeout_ms": 150}',
+            `await tools.work(${JSON.stringify(delegation(leafTaskId, 'Leaf behind a held admission'))})`,
+            'return "completed"',
+          ].join('\n')
+          const started = await owner.delegate({
+            taskId,
+            coordinate: true,
+            prompt: phase('Aborted request phase', [toolCall('cm', 'codemode', { code })]),
+          })
+          await admission.entered.opened
+          await waitFor('the coordinator to finish turn 2 and wait in coordinate', async () => {
+            const live = (await owner.call(controller => controller.live)).get(started.id)
+            return live !== undefined && live.turns >= 2 && live.activity === undefined
+              ? true
+              : undefined
+          })
+          admission.released.open()
+          assertStatus(await owner.outcome(started.id), 'completed')
+          return started
+        }
+
+        const admitted = await abortedRequest(
+          'timed-out-coordinator',
+          'timed-out-leaf',
+          timedOutAdmission
+        )
+        const leaf = await owner.leaf(admitted.id, 'timed-out-leaf', settled)
+        assertStatus(leaf, 'completed')
+        const text = await owner.result(admitted.id)
+        assert.equal(count(text, 'Delegated results:'), 1, text)
+        assert.ok(text.includes(leaf.id), text)
+
+        const refused = await abortedRequest(
+          'timed-out-refused-coordinator',
+          'timed-out-refused-leaf',
+          timedOutRefusedAdmission
+        )
+        assert.deepEqual(
+          (await owner.records()).filter(record => record.owner.parent === refused.id),
+          [],
+          'a refused timed-out request started a leaf'
+        )
+      }
+    )
+
+    await claim(
+      'an in-flight delegation from a coordinator whose cancellation was requested or whose generation is stale is refused before exit without starting a leaf',
+      async () => {
+        const refusedWhileStopping = async (
+          taskId: string,
+          leafTaskId: string,
+          admission: typeof cancelRaceAdmission,
+          stop: (id: AttemptView['id']) => Promise<unknown>,
+          stopping: (record: AttemptView) => boolean
+        ) => {
+          const parent = await owner.delegate({
+            taskId,
+            coordinate: true,
+            prompt: phase('Stopping phase', [
+              work('d', delegation(leafTaskId, 'Leaf behind a stopping coordinator')),
+            ]),
+          })
+          await admission.entered.opened
+          const shutdown = holdNextShutdown()
+          const stopped = stop(parent.id)
+          try {
+            await shutdown.entered
+            const midStop = (await owner.records()).find(record => record.id === parent.id)
+            assert.ok(
+              midStop !== undefined && midStop.completedAt === undefined && stopping(midStop),
+              JSON.stringify(midStop)
+            )
+            admission.released.open()
+            assert.equal(await admission.ending.opened, 'launch-failed')
+          } finally {
+            shutdown.release()
+          }
+          await stopped
+          const settledParent = await owner.attempt(
+            'the stopped coordinator to settle',
+            record => record.id === parent.id,
+            settled
+          )
+          assertStatus(settledParent, 'cancelled')
+          assert.deepEqual(
+            (await owner.records()).filter(record => record.owner.parent === parent.id),
+            [],
+            `${taskId} started a leaf`
+          )
+        }
+
+        await refusedWhileStopping(
+          'cancel-race-parent',
+          'cancel-race-leaf',
+          cancelRaceAdmission,
+          id => owner.call(actions => actions.cancel(id)),
+          record => record.cancelRequestedAt !== undefined
+        )
+        await refusedWhileStopping(
+          'interrupt-race-parent',
+          'interrupt-race-leaf',
+          interruptRaceAdmission,
+          () => owner.call(actions => actions.interrupt('explicit stop')),
+          () => true
         )
       }
     )
@@ -1457,6 +1687,8 @@ try {
       }
     )
   } finally {
+    activeShutdownHold = undefined
+    for (const release of releaseHolds) release()
     await owner.close()
   }
 } finally {

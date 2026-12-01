@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import {
   chmodSync,
   copyFileSync,
@@ -644,6 +644,72 @@ try {
         native().flockProbe(workerLock, true),
         'free',
         'worker termination releases tracked flock descriptors'
+      )
+
+      const raceLock = join(lockDir, 'spawn-race.lock')
+      const created = native().flockAcquire(raceLock, false, 0, true)
+      assert.equal(created.ok, true)
+      native().flockRelease(created.fd)
+      const racer = new Worker(
+        `
+          import { parentPort, workerData } from 'node:worker_threads'
+          const { native } = await import(workerData.nativeUrl)
+          const addon = native()
+          let busy = 0
+          const total = 2000
+          for (let i = 0; i < total; i += 1) {
+            const acquired = addon.flockAcquire(workerData.lockPath, false, 0, false)
+            if (!acquired.ok) {
+              busy += 1
+              continue
+            }
+            addon.flockRelease(acquired.fd)
+          }
+          parentPort.postMessage({ busy, total })
+        `,
+        {
+          eval: true,
+          workerData: {
+            nativeUrl: new URL('../src/native.ts', import.meta.url).href,
+            lockPath: raceLock,
+          },
+        }
+      )
+      workers.push(racer)
+      const raceState = { active: true }
+      const raceDone = new Promise<{ readonly busy: number; readonly total: number }>(
+        (resolve, reject) => {
+          racer.once('message', value => {
+            raceState.active = false
+            resolve(value as { readonly busy: number; readonly total: number })
+          })
+          racer.once('error', cause => {
+            raceState.active = false
+            reject(cause)
+          })
+        }
+      )
+      const spawner = (async () => {
+        while (raceState.active) {
+          await Promise.all(
+            Array.from(
+              { length: 4 },
+              () =>
+                new Promise<void>(resolve => {
+                  const child = spawn('/usr/bin/true', [], { cwd: lockDir, stdio: 'ignore' })
+                  child.on('close', () => resolve())
+                  child.on('error', () => resolve())
+                })
+            )
+          )
+        }
+      })()
+      const raceResult = await raceDone
+      await spawner
+      assert.equal(
+        raceResult.busy,
+        0,
+        `flockRelease must unlock before close so concurrent spawns never leave a lock busy (${raceResult.busy}/${raceResult.total} busy)`
       )
     }
   )

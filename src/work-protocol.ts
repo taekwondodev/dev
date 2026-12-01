@@ -1,112 +1,57 @@
 import * as Effect from 'effect/Effect'
-import * as Predicate from 'effect/Predicate'
 import * as Schema from 'effect/Schema'
-import { relative, isAbsolute } from 'node:path'
 import type { SessionEntry, SessionManager } from '@earendil-works/pi-coding-agent'
 import {
   AttemptFactsSchema,
   AttemptId,
   AttemptOutcomeSchema,
-  ChildLiveSchema,
-  ContextUsageSchema,
-  ChildResourcesSchema,
+  type ChildLive,
   type ChildResources,
+  type ContextUsage,
   READ_ONLY_CHILD_CAPABILITIES,
-  UsageSchema,
+  type Usage,
   WorkAccessSchema,
   WorkError,
-  WorkProtocolError,
 } from './work-domain.ts'
-import { errorText } from './error-text.ts'
 import { outcomeText } from './work-model-text.ts'
 
-const NonEmptyText = Schema.NonEmptyString
+export interface ChildTelemetryMessage {
+  readonly model?: string
+  readonly effort?: string
+  readonly sessionFile?: string
+  readonly resources?: ChildResources
+  readonly context?: ContextUsage
+  readonly usage?: Usage
+}
 
-const readyKeys = [
-  'type',
-  'model',
-  'effort',
-  'sessionFile',
-  'resources',
-  'context',
-  'usage',
-] as const
-const progressKeys = readyKeys
-const resultKeys = [...readyKeys, 'text', 'error', 'quotaExhausted'] as const
-const activityKeys = ['type', 'turns', 'activity'] as const
+export interface ChildReadyMessage extends ChildTelemetryMessage {
+  readonly type: 'ready'
+  readonly model: string
+  readonly effort: string
+  readonly sessionFile: string
+  readonly resources: ChildResources
+}
 
-const noUnexpectedKeys = (keys: readonly string[]) =>
-  Schema.makeFilter((value: unknown) => {
-    if (!Predicate.isObject(value) || Array.isArray(value)) return 'Invalid agent message'
-    return Object.keys(value).every(key => keys.includes(key))
-      ? undefined
-      : 'Unexpected agent message field'
-  })
+export interface ChildProgressMessage extends ChildTelemetryMessage {
+  readonly type: 'progress'
+}
 
-const strictMessage = <Fields extends Schema.Struct.Fields>(
-  fields: Fields,
-  keys: readonly string[]
-) =>
-  Schema.StructWithRest(Schema.Struct(fields), [Schema.Record(Schema.String, Schema.Unknown)]).pipe(
-    Schema.check(noUnexpectedKeys(keys))
-  )
+export interface ChildResultMessage extends ChildTelemetryMessage {
+  readonly type: 'result'
+  readonly text: string
+  readonly error?: string
+  readonly quotaExhausted?: boolean
+}
 
-const ReadyMessageSchema = strictMessage(
-  {
-    type: Schema.Literal('ready'),
-    model: NonEmptyText,
-    effort: NonEmptyText,
-    sessionFile: NonEmptyText,
-    resources: ChildResourcesSchema,
-    context: Schema.optional(ContextUsageSchema),
-    usage: Schema.optional(UsageSchema),
-  },
-  readyKeys
-)
+export interface ChildActivityMessage extends ChildLive {
+  readonly type: 'activity'
+}
 
-const ProgressMessageSchema = strictMessage(
-  {
-    type: Schema.Literal('progress'),
-    model: Schema.optional(NonEmptyText),
-    effort: Schema.optional(NonEmptyText),
-    sessionFile: Schema.optional(NonEmptyText),
-    resources: Schema.optional(ChildResourcesSchema),
-    context: Schema.optional(ContextUsageSchema),
-    usage: Schema.optional(UsageSchema),
-  },
-  progressKeys
-)
-
-const ResultMessageSchema = strictMessage(
-  {
-    type: Schema.Literal('result'),
-    model: Schema.optional(NonEmptyText),
-    effort: Schema.optional(NonEmptyText),
-    sessionFile: Schema.optional(NonEmptyText),
-    resources: Schema.optional(ChildResourcesSchema),
-    context: Schema.optional(ContextUsageSchema),
-    usage: Schema.optional(UsageSchema),
-    text: Schema.String,
-    error: Schema.optional(NonEmptyText),
-    quotaExhausted: Schema.optional(Schema.Boolean),
-  },
-  resultKeys
-).pipe(
-  Schema.check(
-    Schema.makeFilter((value: unknown) => {
-      if (!Predicate.isObject(value) || typeof value.text !== 'string')
-        return 'Invalid agent result text'
-      return value.text.trim() || value.error !== undefined
-        ? undefined
-        : 'Agent returned neither text nor an error'
-    })
-  )
-)
-
-const ActivityMessageSchema = strictMessage(
-  { type: Schema.Literal('activity'), ...ChildLiveSchema.fields },
-  activityKeys
-)
+export type ChildMessage =
+  | ChildReadyMessage
+  | ChildProgressMessage
+  | ChildResultMessage
+  | ChildActivityMessage
 
 const text = (description: string) => Schema.optionalKey(Schema.String.annotate({ description }))
 
@@ -180,15 +125,6 @@ export const decodeWorkInput =
       Effect.mapError(cause => new WorkError({ message: cause.message, cause }))
     )
 
-export const ChildMessageSchema = Schema.Union([
-  ReadyMessageSchema,
-  ProgressMessageSchema,
-  ResultMessageSchema,
-  ActivityMessageSchema,
-]).pipe(Schema.toTaggedUnion('type'))
-
-export type ChildMessage = typeof ChildMessageSchema.Type
-
 const LeafOutcomeSchema = Schema.Struct({
   outcome: AttemptOutcomeSchema,
   facts: AttemptFactsSchema,
@@ -251,51 +187,3 @@ export const trackOutcomeAttempts = (
     return received
   }
 }
-
-export type ChildResultMessage = Extract<ChildMessage, { readonly type: 'result' }>
-
-const validateSessionFile = (value: string, sessionDir: string): string => {
-  const path = relative(sessionDir, value)
-  if (!isAbsolute(value) || !path || path.startsWith('..') || isAbsolute(path)) {
-    throw new Error('Agent history path is outside its directory')
-  }
-  return value
-}
-
-const validateResources = (value: ChildResources, cwd: string): ChildResources => {
-  if (value.cwd !== cwd) throw new Error('Agent resources do not match its checkout')
-  return value
-}
-
-const validateMessageContext = (
-  message: ChildMessage,
-  options: { readonly cwd: string; readonly sessionDir: string }
-): ChildMessage => {
-  if (message.type === 'activity') return message
-  if (message.sessionFile !== undefined)
-    validateSessionFile(message.sessionFile, options.sessionDir)
-  if (message.resources !== undefined) validateResources(message.resources, options.cwd)
-  return message
-}
-
-const toProtocolError = (cause: unknown): WorkProtocolError =>
-  cause instanceof WorkProtocolError
-    ? cause
-    : new WorkProtocolError({
-        message: errorText(cause),
-        cause,
-      })
-
-export const parseChildMessage = (
-  value: unknown,
-  options: { readonly cwd: string; readonly sessionDir: string }
-): Effect.Effect<ChildMessage, WorkProtocolError> =>
-  Schema.decodeUnknownEffect(ChildMessageSchema)(value).pipe(
-    Effect.flatMap(message =>
-      Effect.try({
-        try: () => validateMessageContext(message, options),
-        catch: toProtocolError,
-      })
-    ),
-    Effect.mapError(toProtocolError)
-  )

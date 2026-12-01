@@ -230,7 +230,6 @@ export const attachConversation = (
       repositoryId: repoId,
       leases: new Map(),
       leaseAttachments: new Map(),
-      extraGates: [],
       deferredGateReleases: new Map(),
       foreignTasks: new Map(),
       refs: 0,
@@ -344,20 +343,13 @@ export const assertCanContinue = (
     blocked(
       `Dev cannot confirm prior use stopped, so it cannot continue this task: ${selected.workspace.id}`
     )
-  const holdsWriterGate =
-    [...state.leases.values()].some(
-      lease =>
-        !lease.released &&
-        lease.repositoryId === selected.repo &&
-        lease.grant.workspaceId === selected.workspace.id &&
-        lease.gates?.writer !== undefined
-    ) ||
-    state.extraGates.some(
-      held =>
-        held.repositoryId === selected.repo &&
-        held.workspaceId === selected.workspace.id &&
-        held.gates.writer !== undefined
-    )
+  const holdsWriterGate = [...state.leases.values()].some(
+    lease =>
+      !lease.released &&
+      lease.repositoryId === selected.repo &&
+      lease.grant.workspaceId === selected.workspace.id &&
+      lease.gates?.writer !== undefined
+  )
   if (!holdsWriterGate) {
     const probe = acquirePathGates(authority.paths, selected.workspace.path, 'writer')
     releaseGates(probe)
@@ -422,11 +414,6 @@ export const settleClosingState = (
         lease.gates = undefined
       }
       if (lease.useId !== preserved) lease.released = true
-    }
-    for (const held of state.extraGates.splice(0)) {
-      try {
-        releaseGates(held.gates)
-      } catch {}
     }
     state.deferredGateReleases.clear()
   } finally {

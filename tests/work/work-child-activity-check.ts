@@ -1,6 +1,4 @@
 import assert from 'node:assert/strict'
-import * as Effect from 'effect/Effect'
-import * as Result from 'effect/Result'
 import type * as Pi from '@earendil-works/pi-coding-agent'
 import {
   type ActivityClock,
@@ -12,7 +10,6 @@ import {
   toolTarget,
 } from '../../src/work-child-activity.ts'
 import type { ChildLive } from '../../src/work-domain.ts'
-import { parseChildMessage } from '../../src/work-protocol.ts'
 import { makeClaims } from '../workspace/workspace-check-support.ts'
 
 const { claim, passed } = makeClaims()
@@ -225,35 +222,6 @@ await claim(
     sender.offer({ turns: 3 })
     assert.equal(out.length, 3, 'nothing after stop')
     assert.deepEqual(delays, [150, 140])
-  }
-)
-
-const parse = (value: unknown) =>
-  Effect.runSync(Effect.result(parseChildMessage(value, { cwd: '/repo', sessionDir: '/s' })))
-
-await claim(
-  'the activity message is accepted, extra keys are rejected, and progress still rejects live keys',
-  () => {
-    const accepted = parse({
-      type: 'activity',
-      turns: 2,
-      activity: { kind: 'tool', name: 'read', target: 'a.md' },
-    })
-    assert.ok(Result.isSuccess(accepted))
-    assert.ok(Result.isSuccess(parse({ type: 'activity', turns: 0 })))
-    for (const rejected of [
-      { type: 'activity', turns: 1, usage: {} },
-      { type: 'activity', turns: -1 },
-      {
-        type: 'activity',
-        turns: 1,
-        activity: { kind: 'tool', name: 'read', target: 'x'.repeat(121) },
-      },
-      { type: 'activity', turns: 1, activity: { kind: 'sleeping' } },
-      { type: 'progress', turns: 1 },
-      { type: 'progress', activity: { kind: 'thinking' } },
-    ])
-      assert.ok(Result.isFailure(parse(rejected)), JSON.stringify(rejected))
   }
 )
 

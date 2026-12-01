@@ -67,7 +67,6 @@ export interface AttemptLifecycle {
       facts: AttemptResultFacts
     ) => LifecycleTransition
     readonly processError: (token: AttemptLifecycleToken, message: string) => LifecycleTransition
-    readonly rejectedMessage: (token: AttemptLifecycleToken, message: string) => LifecycleTransition
     readonly exit: (
       token: AttemptLifecycleToken,
       code: number | null,
@@ -290,14 +289,6 @@ const makeLifecycle = (initial: AttemptRecord): AttemptLifecycle => {
       if (!active(eventToken)) return rejected()
       return changed(() => put('error', message))
     },
-    rejectedMessage(eventToken: AttemptLifecycleToken, message: string): LifecycleTransition {
-      if (!active(eventToken)) return rejected()
-      return changed(() => {
-        let didChange = put('protocolError', message)
-        didChange = put('error', `Rejected agent message: ${message}`) || didChange
-        return didChange
-      })
-    },
     exit(
       eventToken: AttemptLifecycleToken,
       code: number | null,
@@ -390,7 +381,6 @@ const makeLifecycle = (initial: AttemptRecord): AttemptLifecycle => {
       if (succeeded) terminalStatus = 'completed'
       if (
         state.record.cancelRequestedAt !== undefined &&
-        state.record.protocolError === undefined &&
         state.record.persistenceError === undefined &&
         state.record.cancelReason !== 'launch failed'
       )

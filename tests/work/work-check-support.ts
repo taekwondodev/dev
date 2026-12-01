@@ -48,13 +48,7 @@ const TIMING = { attempts: WAIT_LIMIT_MS / POLL_INTERVAL_MS, intervalMs: POLL_IN
 export const settled = (record: AttemptView): boolean =>
   record.status !== 'running' && record.status !== 'waiting'
 
-const FAILURE_FACTS = [
-  'error',
-  'protocolError',
-  'cleanupError',
-  'observationError',
-  'persistenceError',
-] as const
+const FAILURE_FACTS = ['error', 'cleanupError', 'observationError', 'persistenceError'] as const
 
 export function assertStatus<Expected extends AttemptView['status']>(
   record: AttemptView,

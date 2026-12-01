@@ -25,7 +25,6 @@ import { getSystemErrorName } from 'node:util'
 import { native } from './native.ts'
 import {
   OwnerIdentitySchema,
-  SessionId,
   WorkPersistenceError,
   asAttemptId,
   decodeAttemptRecord,
@@ -33,17 +32,16 @@ import {
   type AttemptId,
   type AttemptRecord,
   type OwnerIdentity,
+  type SessionId,
 } from './work-domain.ts'
 
 export const WORK_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
 export const WORK_RETENTION_COUNT = 64
 
-export const ProtectedConversationsSchema = Schema.Struct({
-  sessionIds: Schema.Array(SessionId),
-  files: Schema.Array(Schema.String),
-})
-
-export type ProtectedReferences = typeof ProtectedConversationsSchema.Type
+export interface ProtectedReferences {
+  readonly sessionIds: readonly SessionId[]
+  readonly files: readonly string[]
+}
 
 const LOG_FILES = { stdout: 'stdout.log', stderr: 'stderr.log', result: 'result.txt' } as const
 const BUSY_TIMEOUT_MS = 5000
@@ -158,7 +156,6 @@ type AttemptRecordCreateFields = Pick<AttemptRecord, 'kind' | 'cwd' | 'controlle
       | 'cleanupError'
       | 'gateReleaseWarning'
       | 'deliveryError'
-      | 'protocolError'
       | 'processObservation'
       | 'recovery'
       | 'model'

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { lintJobs } from '../scripts/lint.ts'
 import { checkNativeSource } from '../scripts/lint-native.ts'
@@ -499,8 +499,124 @@ static napi_value bad_canon(napi_env env, napi_callback_info info) {
   assert.ok(boundaryErrors.some(msg => msg.includes('read_nonroot_path')))
   assert.ok(boundaryErrors.some(msg => msg.includes('read_absolute_normalized_path')))
 
+  const flockErrors = checkNativeSource(
+    `
+static void bad_unlock(int fd) {
+  flock(fd, LOCK_UN);
+}
+static void bad_finalize(NativeState *state) {
+  for (size_t i = 0; i < state->flock_count; i += 1) {
+    if (state->flock_fds[i] >= 0) close(state->flock_fds[i]);
+  }
+}
+static napi_value flock_release(napi_env env, napi_callback_info info) {
+  int fd = 3;
+  if (!state_untrack_flock_fd(state, fd)) return NULL;
+  close(fd);
+  return NULL;
+}
+static napi_value bad_probe(napi_env env, napi_callback_info info) {
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+  if (flock(fd, LOCK_SH | LOCK_NB) == 0) {
+    close(fd);
+    return NULL;
+  }
+  close(fd);
+  return NULL;
+}
+static napi_value bad_acquire(napi_env env, napi_callback_info info) {
+  for (int race = 0; race < 2; race += 1) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    for (;;) {
+      if (flock(fd, LOCK_EX | LOCK_NB) == 0) break;
+      close(fd);
+      return NULL;
+    }
+    if (fstat(fd, &st) != 0) {
+      close(fd);
+      return NULL;
+    }
+  }
+  return NULL;
+}
+`,
+    'fixture.c'
+  )
+  assert.ok(flockErrors.some(msg => msg.includes('EINTR') && msg.includes('bad_unlock')))
+  assert.ok(flockErrors.some(msg => msg.includes('bad_finalize')))
+  assert.ok(flockErrors.some(msg => msg.includes('flock_release')))
+  assert.ok(flockErrors.some(msg => msg.includes('bad_probe')))
+  assert.ok(flockErrors.some(msg => msg.includes('bad_acquire')))
+
+  const cleanFlockErrors = checkNativeSource(
+    `
+static void unlock_flock_fd(int fd) {
+  while (flock(fd, LOCK_UN) != 0 && errno == EINTR) {}
+}
+static void good_finalize(NativeState *state) {
+  for (size_t i = 0; i < state->flock_count; i += 1) {
+    if (state->flock_fds[i] >= 0) {
+      unlock_flock_fd(state->flock_fds[i]);
+      close(state->flock_fds[i]);
+    }
+  }
+}
+static napi_value flock_release(napi_env env, napi_callback_info info) {
+  int fd = 3;
+  if (!state_untrack_flock_fd(state, fd)) return NULL;
+  unlock_flock_fd(fd);
+  close(fd);
+  return NULL;
+}
+static napi_value good_probe(napi_env env, napi_callback_info info) {
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+  if (flock(fd, LOCK_SH | LOCK_NB) == 0) {
+    unlock_flock_fd(fd);
+    close(fd);
+    return NULL;
+  }
+  close(fd);
+  return NULL;
+}
+`,
+    'fixture.c'
+  )
+  assert.deepEqual(cleanFlockErrors, [])
+
+  const walkTs = (directory: string): string[] =>
+    readdirSync(directory, { withFileTypes: true }).flatMap(entry => {
+      const full = join(directory, entry.name)
+      if (entry.isDirectory()) return walkTs(full)
+      return entry.name.endsWith('.ts') ? [full] : []
+    })
+  const repoFiles = ['src', 'tests', 'scripts'].flatMap(dir => walkTs(join(checkout, dir)))
+  const repoContents = new Map(repoFiles.map(file => [file, readFileSync(file, 'utf8')]))
+  const unusedSchemas: string[] = []
+  for (const [file, content] of repoContents) {
+    if (!file.startsWith(join(checkout, 'src'))) continue
+    for (const match of content.matchAll(/export const ([A-Za-z0-9_]*Schema)\b/g)) {
+      const name = match[1]!
+      const pattern = new RegExp(`\\b${name}\\b`, 'g')
+      let runtimeUses = 0
+      for (const [otherFile, otherContent] of repoContents) {
+        for (const hit of otherContent.matchAll(pattern)) {
+          const before = otherContent.slice(Math.max(0, hit.index - 32), hit.index)
+          if (otherFile === file && before.endsWith('export const ')) continue
+          if (/typeof\s+$/.test(before) || /import\s+type\b/.test(before)) continue
+          runtimeUses += 1
+        }
+      }
+      if (runtimeUses === 0) unusedSchemas.push(`${relative(checkout, file)}:${name}`)
+    }
+  }
+  assert.deepEqual(
+    unusedSchemas,
+    [],
+    `exported runtime schemas with no runtime consumers should be plain TypeScript types: ${unusedSchemas.join(', ')}`
+  )
+
   console.log(
-    'code policy: fixed delays in tests, blind filesystem catches in src, internal terms in src text with their wording, line, file and later disable directives, partial Git environment checks, multi-line gitdir regexes, unguarded getSystemErrorName, native C invariants and nested lint configurations passed'
+    'code policy: fixed delays in tests, blind filesystem catches in src, internal terms in src text with their wording, line, file and later disable directives, partial Git environment checks, multi-line gitdir regexes, unguarded getSystemErrorName, native C invariants, unused runtime schemas and nested lint configurations passed'
   )
 } finally {
   rmSync(fixture, { recursive: true, force: true })

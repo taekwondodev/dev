@@ -1,18 +1,11 @@
 import { closeSync, constants, fchmodSync, fsyncSync, openSync } from 'node:fs'
 import { join } from 'node:path'
 import { taskRelease } from './workspace-labels.ts'
-import {
-  toGrant,
-  inDb,
-  validateWorkspaceIdentity,
-  type WorkspaceAuthority,
-} from './workspace-authority.ts'
+import { toGrant, inDb, type WorkspaceAuthority } from './workspace-authority.ts'
 import {
   assertNoLiveExecution,
   type ConversationState,
-  type GateIntent,
   type GrantLease,
-  type HeldPathGate,
   type LeaseKind,
   type WorkspaceSource,
 } from './workspace-conversation.ts'
@@ -40,7 +33,6 @@ import {
   sameIdentity,
   getTask,
   putTask,
-  getWorkspace,
   putWorkspace,
   putReservation,
   getBinding,
@@ -67,113 +59,53 @@ import {
   privateDirectory,
 } from './workspace-platform.ts'
 
-const releaseLocalGates = (state: ConversationState): GateIntent[] => {
-  const intents: GateIntent[] = []
+const holdsSourceGate = (
+  state: ConversationState,
+  sourceRepo: WorkspaceId,
+  source: WorkspaceRecord,
+  sourcePath: string
+): boolean => {
   for (const lease of state.leases.values()) {
     if (lease.gates === undefined) continue
-    intents.push({
-      repositoryId: lease.repositoryId,
-      workspaceId: lease.grant.workspaceId,
-      path: lease.grant.checkout,
-      writer: lease.gates.writer !== undefined,
-    })
-    releaseGates(lease.gates)
-    lease.gates = undefined
+    if (canonicalPathSlot(lease.grant.checkout) !== sourcePath) continue
+    if (lease.repositoryId !== sourceRepo || lease.grant.workspaceId !== source.id)
+      requireReview(`Two checkouts claim the locked path: ${sourcePath}`)
+    return true
   }
-  for (const held of state.extraGates.splice(0)) {
-    intents.push({
-      repositoryId: held.repositoryId,
-      workspaceId: held.workspaceId,
-      path: held.path,
-      writer: held.gates.writer !== undefined,
-    })
-    releaseGates(held.gates)
-  }
-  return intents
+  return false
 }
 
-const groupBySlot = (intents: readonly GateIntent[]): GateIntent[] => {
-  const groups = new Map<string, GateIntent>()
-  for (const intent of intents) {
-    const path = canonicalPathSlot(intent.path)
-    const current = groups.get(path)
-    if (
-      current !== undefined &&
-      (current.repositoryId !== intent.repositoryId || current.workspaceId !== intent.workspaceId)
-    )
-      requireReview(`Two checkouts claim the locked path: ${path}`)
-    groups.set(path, { ...intent, path, writer: intent.writer || current?.writer === true })
-  }
-  return [...groups.values()].toSorted((left, right) => left.path.localeCompare(right.path))
-}
-
-const acquireInOrder = (
-  authority: WorkspaceAuthority,
-  groups: readonly GateIntent[]
-): HeldPathGate[] => {
-  const acquired: HeldPathGate[] = []
-  try {
-    for (const group of groups)
-      acquired.push({
-        ...group,
-        gates: acquirePathGates(authority.paths, group.path, group.writer ? 'writer' : 'reader'),
-      })
-  } catch (cause) {
-    for (const held of acquired.toReversed()) releaseGates(held.gates)
-    throw cause
-  }
-  return acquired
-}
-
-const holdGates = (
-  authority: WorkspaceAuthority,
-  state: ConversationState,
-  intents: readonly GateIntent[]
-): void => {
-  state.extraGates.push(...acquireInOrder(authority, groupBySlot(intents)))
-}
-
-const orderedAllocationGates = (
+const acquireAllocationGates = (
   authority: WorkspaceAuthority,
   state: ConversationState,
   sourceRepo: WorkspaceId,
   source: WorkspaceRecord,
-  target: { readonly id: WorkspaceId; readonly path: string },
-  intents: readonly GateIntent[]
-): {
-  readonly source: PathGates
-  readonly target: PathGates
-  readonly extras: readonly HeldPathGate[]
-} => {
-  const targetPath = canonicalPathSlot(target.path)
-  const groups = groupBySlot([
-    ...intents,
-    {
-      repositoryId: sourceRepo,
-      workspaceId: source.id,
-      path: source.path,
-      writer:
-        state.writeGrant?.workspaceId === source.id ||
-        intents.some(intent => intent.workspaceId === source.id && intent.writer),
-    },
-    { repositoryId: sourceRepo, workspaceId: target.id, path: targetPath, writer: true },
-  ])
-  for (const group of groups) {
-    if (group.path === targetPath) continue
-    const record = inDb(authority, group.repositoryId, db => getWorkspace(db, group.workspaceId))
-    if (record === undefined || record.path !== group.path)
-      requireReview(`Lock no longer matches its checkout: ${group.path}`)
-    validateWorkspaceIdentity(authority, record)
+  targetPath: string
+): { readonly source?: PathGates; readonly target: PathGates } => {
+  const sourcePath = canonicalPathSlot(source.path)
+  if (holdsSourceGate(state, sourceRepo, source, sourcePath))
+    return { target: acquirePathGates(authority.paths, targetPath, 'writer') }
+  if (sourcePath.localeCompare(targetPath) <= 0) {
+    const sourceGates = acquirePathGates(authority.paths, sourcePath, 'reader')
+    try {
+      return {
+        source: sourceGates,
+        target: acquirePathGates(authority.paths, targetPath, 'writer'),
+      }
+    } catch (cause) {
+      releaseGates(sourceGates)
+      throw cause
+    }
   }
-  const acquired = acquireInOrder(authority, groups)
-  const sourceGates = acquired.find(held => held.path === source.path)?.gates
-  const targetGates = acquired.find(held => held.path === targetPath)?.gates
-  if (sourceGates === undefined || targetGates === undefined)
-    requireReview('Dev could not lock paths to create a worktree')
-  return {
-    source: sourceGates,
-    target: targetGates,
-    extras: acquired.filter(held => held.path !== targetPath),
+  const targetGates = acquirePathGates(authority.paths, targetPath, 'writer')
+  try {
+    return {
+      source: acquirePathGates(authority.paths, sourcePath, 'reader'),
+      target: targetGates,
+    }
+  } catch (cause) {
+    releaseGates(targetGates)
+    throw cause
   }
 }
 
@@ -235,14 +167,7 @@ const allocateWorktree = (
 
   const structure = acquireStructureGate(authority.paths, source.git, source.repo)
   state.parked = true
-  let gateIntents: GateIntent[] = []
-  let pathGates:
-    | {
-        readonly source: PathGates
-        readonly target: PathGates
-        readonly extras: readonly HeldPathGate[]
-      }
-    | undefined
+  let pathGates: { readonly source?: PathGates; readonly target: PathGates } | undefined
   let operation: TransitionOperationRecord | undefined
   try {
     privateDirectory(authority.paths.worktrees, true)
@@ -251,16 +176,7 @@ const allocateWorktree = (
       requireReview(`The new worktree path already exists: ${destination}`)
     if (canonicalPathSlot(destination) !== destination)
       requireReview(`The new worktree path is not its real path: ${destination}`)
-    gateIntents = releaseLocalGates(state)
-    pathGates = orderedAllocationGates(
-      authority,
-      state,
-      source.repo,
-      source.workspace,
-      { id: workspaceIdValue, path: destination },
-      gateIntents
-    )
-    state.extraGates.push(...pathGates.extras)
+    pathGates = acquireAllocationGates(authority, state, source.repo, source.workspace, destination)
     const intent = {
       id: allocationId,
       kind: 'allocation',
@@ -378,16 +294,14 @@ const allocateWorktree = (
         inDb(authority, source.repo, db => transaction(db, () => saveOperation(db, stopped)))
       } catch {}
     }
-    try {
-      if (pathGates === undefined) holdGates(authority, state, gateIntents)
-      state.parked = false
-    } catch {
-      state.parked = true
-      state.review ??=
-        'Dev could not restore checkout locks after worktree creation failed; review the checkout before continuing'
-    }
+    state.parked = false
     throw cause
   } finally {
+    if (pathGates?.source !== undefined) {
+      try {
+        releaseGates(pathGates.source)
+      } catch {}
+    }
     try {
       structure()
     } catch {}
