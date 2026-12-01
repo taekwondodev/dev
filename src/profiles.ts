@@ -1,4 +1,6 @@
+import { realpathSync } from 'node:fs'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
+import type * as Pi from '@earendil-works/pi-coding-agent'
 import * as Effect from 'effect/Effect'
 import * as FileSystem from 'effect/FileSystem'
 import * as Schema from 'effect/Schema'
@@ -35,6 +37,7 @@ export interface ResourceProvenance {
 
 export interface ComposedResources {
   readonly skillPaths: readonly string[]
+  readonly prioritySkillPaths: readonly string[]
   readonly provenance: readonly ResourceProvenance[]
   readonly guidance: string
   readonly soulPath: string
@@ -148,7 +151,6 @@ const selectManifest = Effect.fnUntraced(
 export const loadCatalog: Effect.Effect<ProfileCatalog, ProfileError, FileSystem.FileSystem> =
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem
-    const sharedSkills = resolve(yield* homeDirectory, '.agents/skills')
     const { path, root } = yield* selectManifest(fs, yield* profilesRoot)
     const manifest = yield* fs.readFileString(path).pipe(
       Effect.mapError(error => toProfileError(error, `Cannot read the profile manifest ${path}`)),
@@ -180,7 +182,7 @@ export const loadCatalog: Effect.Effect<ProfileCatalog, ProfileError, FileSystem
           )
         return {
           name,
-          skillPaths: [...(definition.skills ?? []).map(skill => join(root, skill)), sharedSkills],
+          skillPaths: (definition.skills ?? []).map(skill => join(root, skill)),
           soulPath,
           guidance,
         } satisfies Profile
@@ -228,14 +230,25 @@ export const composeResources: (
 ) => Effect.Effect<ComposedResources, ProfileError, FileSystem.FileSystem> = Effect.fnUntraced(
   function* (options) {
     const fs = yield* FileSystem.FileSystem
+    const sharedSkills = resolve(yield* homeDirectory, '.agents/skills')
     const canonicalCwd = yield* canonicalOrResolve(fs, options.cwd)
     const canonicalRoot =
       options.gitRoot === undefined ? undefined : yield* canonicalOrResolve(fs, options.gitRoot)
     const projectCandidates = projectSkillPathCandidates(canonicalCwd, canonicalRoot)
-    const projectPaths = yield* existingPaths(fs, projectCandidates)
+    const [projectPaths, sharedExists] = yield* Effect.all(
+      [existingPaths(fs, projectCandidates), fs.exists(sharedSkills)],
+      { concurrency: 'unbounded' }
+    )
     const taggedCandidates = [
-      ...projectPaths.map(path => ({ path, source: 'project' })),
-      ...options.profile.skillPaths.map(path => ({ path, source: options.profile.name })),
+      ...projectPaths.map(path => ({ path, source: 'project', priority: true })),
+      ...options.profile.skillPaths.map(path => ({
+        path,
+        source: options.profile.name,
+        priority: true,
+      })),
+      ...(sharedExists
+        ? [{ path: sharedSkills, source: options.profile.name, priority: false }]
+        : []),
     ]
     const canonical = yield* Effect.forEach(
       taggedCandidates,
@@ -247,15 +260,20 @@ export const composeResources: (
       { concurrency: 'unbounded' }
     )
     const seen = new Set<string>()
-    const deduped: { readonly path: string; readonly source: string }[] = []
+    const deduped: {
+      readonly path: string
+      readonly source: string
+      readonly priority: boolean
+    }[] = []
     for (const entry of canonical) {
       if (entry.resolved !== undefined) {
         if (seen.has(entry.resolved)) continue
         seen.add(entry.resolved)
       }
-      deduped.push({ path: entry.path, source: entry.source })
+      deduped.push({ path: entry.path, source: entry.source, priority: entry.priority })
     }
     const paths = deduped.map(({ path }) => path)
+    const prioritySkillPaths = deduped.filter(({ priority }) => priority).map(({ path }) => path)
     const provenance = deduped.map(({ path, source }, index) => ({
       path,
       source,
@@ -263,6 +281,7 @@ export const composeResources: (
     }))
     return {
       skillPaths: paths,
+      prioritySkillPaths,
       provenance,
       guidance: options.profile.guidance,
       soulPath: options.profile.soulPath,
@@ -270,6 +289,100 @@ export const composeResources: (
   },
   Effect.mapError(error => toProfileError(error, CANNOT_COMPOSE_PROFILE_RESOURCES))
 )
+
+const canonicalSkillPath = (path: string): string => {
+  try {
+    return realpathSync(path)
+  } catch {
+    return resolve(path)
+  }
+}
+
+const diagnosticKey = (diagnostic: Pi.ResourceDiagnostic): string => {
+  if (diagnostic.type === 'collision' && diagnostic.collision !== undefined) {
+    return `collision:${diagnostic.collision.name}:${canonicalSkillPath(diagnostic.collision.loserPath)}`
+  }
+  const path = diagnostic.path === undefined ? '' : canonicalSkillPath(diagnostic.path)
+  return `${diagnostic.type}:${path}:${diagnostic.message}`
+}
+
+export interface PrioritizeSkillsOptions {
+  readonly loadSkills: typeof Pi.loadSkills
+  readonly cwd: string
+  readonly agentDir: string
+  readonly skillPaths: readonly string[]
+}
+
+export function prioritizeSkills(
+  options: PrioritizeSkillsOptions,
+  base: Pi.LoadSkillsResult
+): Pi.LoadSkillsResult {
+  if (options.skillPaths.length === 0) return base
+  const priority = options.loadSkills({
+    cwd: options.cwd,
+    agentDir: options.agentDir,
+    skillPaths: [...options.skillPaths],
+    includeDefaults: false,
+  })
+  const skillMap = new Map<string, Pi.Skill>()
+  const realPaths = new Set<string>()
+  for (const skill of priority.skills) {
+    skillMap.set(skill.name, skill)
+    realPaths.add(canonicalSkillPath(skill.filePath))
+  }
+  const collisionDiagnostics: Pi.ResourceDiagnostic[] = []
+  for (const skill of base.skills) {
+    const realPath = canonicalSkillPath(skill.filePath)
+    if (realPaths.has(realPath)) continue
+    const existing = skillMap.get(skill.name)
+    if (existing !== undefined) {
+      collisionDiagnostics.push({
+        type: 'collision',
+        message: `name "${skill.name}" collision`,
+        path: skill.filePath,
+        collision: {
+          resourceType: 'skill',
+          name: skill.name,
+          winnerPath: existing.filePath,
+          loserPath: skill.filePath,
+        },
+      })
+      continue
+    }
+    skillMap.set(skill.name, skill)
+    realPaths.add(realPath)
+  }
+  const seenDiagnostics = new Set<string>()
+  const diagnostics: Pi.ResourceDiagnostic[] = []
+  const recordDiagnostic = (diagnostic: Pi.ResourceDiagnostic): void => {
+    const key = diagnosticKey(diagnostic)
+    if (seenDiagnostics.has(key)) return
+    seenDiagnostics.add(key)
+    diagnostics.push(diagnostic)
+  }
+  for (const diagnostic of priority.diagnostics) recordDiagnostic(diagnostic)
+  for (const diagnostic of base.diagnostics) {
+    if (diagnostic.type === 'collision' && diagnostic.collision !== undefined) {
+      const winner = skillMap.get(diagnostic.collision.name)
+      if (winner !== undefined) {
+        if (
+          canonicalSkillPath(winner.filePath) === canonicalSkillPath(diagnostic.collision.loserPath)
+        )
+          continue
+        if (winner.filePath !== diagnostic.collision.winnerPath) {
+          recordDiagnostic({
+            ...diagnostic,
+            collision: { ...diagnostic.collision, winnerPath: winner.filePath },
+          })
+          continue
+        }
+      }
+    }
+    recordDiagnostic(diagnostic)
+  }
+  for (const diagnostic of collisionDiagnostics) recordDiagnostic(diagnostic)
+  return { skills: [...skillMap.values()], diagnostics }
+}
 
 export function resourceSummary(resources: ComposedResources): string {
   return resources.provenance.map(({ source, path }) => `${source}: ${path}`).join('\n')

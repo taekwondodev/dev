@@ -48,6 +48,7 @@ import {
   composeResources,
   loadCatalog,
   manifestPaths,
+  prioritizeSkills,
   resourceSummary,
   type ComposedResources,
   type Profile,
@@ -628,10 +629,19 @@ const createRuntime = Effect.fnUntraced(function* (
       settingsManager,
       modelRuntime,
       resourceLoaderOptions: {
-        additionalSkillPaths: [...resources.skillPaths],
         additionalExtensionPaths: [parts.terminalModule.answeringExtensionPath],
         appendSystemPrompt: [profile.guidance],
         extensionsOverride: providerForwarder.record,
+        skillsOverride: base =>
+          prioritizeSkills(
+            {
+              loadSkills: api.loadSkills,
+              cwd,
+              agentDir: runtimeOptions.agentDir,
+              skillPaths: resources.prioritySkillPaths,
+            },
+            base
+          ),
         extensionFactories: [...(parts.extensions?.(extensions, cwd) ?? extensions)],
       },
       resourceLoaderReloadOptions: {

@@ -1009,7 +1009,7 @@ try {
     }
   )
   await claim(
-    'without a personal manifest the default manifest in config/ starts dev with general as the configured default and the default SOUL, also without the shared skill library; a personal manifest wins, one that is a dangling link refuses naming its target instead of falling back, and Git tracks nothing in profiles/',
+    'without a personal manifest the default manifest in config/ starts dev with general as the configured default and the default SOUL, omits an absent ~/.agents/skills while loading skills from configured Pi packages without missing-path warnings, includes ~/.agents/skills when present, and a personal manifest wins while a dangling link refuses naming its target and Git tracks nothing in profiles/',
     async () => {
       const root = join(sandbox, 'profiles-default')
       mkdirSync(root)
@@ -1024,7 +1024,25 @@ try {
       assert.match(readFileSync(soul, 'utf8'), /^# Interaction\n/)
       assert.ok(!readFileSync(soul, 'utf8').includes('dev-cycle'), 'no development section')
       const bareHome = join(sandbox, 'default-home')
-      mkdirSync(bareHome)
+      const pkgDir = join(sandbox, 'default-skills-package')
+      const pkgSkill = join(pkgDir, 'skills', 'pkg-skill', 'SKILL.md')
+      mkdirSync(join(pkgDir, 'skills', 'pkg-skill'), { recursive: true })
+      writeFileSync(
+        pkgSkill,
+        [
+          '---',
+          'name: pkg-skill',
+          'description: skill from a Pi package',
+          '---',
+          'PKG-BODY',
+          '',
+        ].join('\n')
+      )
+      mkdirSync(join(bareHome, '.pi', 'agent'), { recursive: true })
+      writeFileSync(
+        join(bareHome, '.pi', 'agent', 'settings.json'),
+        `${JSON.stringify({ packages: [pkgDir] })}\n`
+      )
       const started = await withOptions(['--diagnostics', '--cwd', repo], manifestData, {
         DEV_PROFILES: root,
         HOME: bareHome,
@@ -1033,8 +1051,34 @@ try {
       assert.match(started.stdout, /^selection: general \(configured default\)$/m)
       assert.ok(started.stdout.includes(`SOUL.md: ${soul}\n`), started.stdout)
       assert.ok(
-        started.stdout.includes(`general: ${join(bareHome, '.agents', 'skills')}\n`),
-        'the missing shared skill library is handed to Pi'
+        !started.stdout.includes(join(bareHome, '.agents', 'skills')),
+        'an absent ~/.agents/skills directory is omitted'
+      )
+      const probed = await runLauncher(
+        ['--probe-runtime', '--cwd', repo, '--data-home', manifestData],
+        {
+          DEV_PROFILES: root,
+          HOME: bareHome,
+          LAUNCHER_CHECK_ROOT: join(sandbox, 'probe-authority'),
+        }
+      )
+      assert.equal(probed.code, 0, probed.stderr)
+      assert.match(probed.stdout, /^skills loaded: 1$/m)
+      assert.ok(probed.stdout.includes(`pkg-skill -> ${pkgSkill}`), probed.stdout)
+      assert.ok(
+        !probed.stdout.includes('skill path does not exist') &&
+          !probed.stderr.includes('skill path does not exist'),
+        'omitting absent ~/.agents/skills produces no missing-path warning'
+      )
+      mkdirSync(join(bareHome, '.agents', 'skills'), { recursive: true })
+      const withShared = await withOptions(['--diagnostics', '--cwd', repo], manifestData, {
+        DEV_PROFILES: root,
+        HOME: bareHome,
+      })
+      assert.equal(withShared.code, 0, withShared.stderr)
+      assert.ok(
+        withShared.stdout.includes(`general: ${join(bareHome, '.agents', 'skills')}\n`),
+        'a present ~/.agents/skills directory is included'
       )
 
       writeProfileFixture(root)

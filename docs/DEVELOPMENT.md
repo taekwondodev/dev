@@ -89,6 +89,7 @@ Keep API dependencies in their adapters and regression tests, not a second API i
 `scripts/pi-upgrade.ts` reads the following links directly from this file and compares their shipped copies. Keep this list here. Online `main` pages are discovery references; the installed package is authoritative for the release in use.
 
 - [README](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/README.md)
+- [Packages](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/packages.md)
 - [Skills](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/skills.md)
 - [Settings](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/settings.md)
 - [Extensions](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/extensions.md)

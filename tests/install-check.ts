@@ -33,6 +33,7 @@ const installer = join(source, 'scripts', 'install.sh')
 const sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'dev-install-check-')))
 const remote = join(sandbox, 'remote')
 const extensions = ['dev-footer', 'dev-header', 'dev-hush', 'terminal-status-title']
+const skillsPackage = 'git:github.com/taekwondodev/skills'
 const nodeMinimum = (
   JSON.parse(readFileSync(join(source, 'package.json'), 'utf8')) as { engines: { node: string } }
 ).engines.node.replace('>=', '')
@@ -47,8 +48,6 @@ const tools = [
   'mkdir',
   'dirname',
   'cp',
-  'mv',
-  'rmdir',
   'chmod',
 ]
 
@@ -117,8 +116,6 @@ const run = async (
     readonly prepare?: (home: string) => void
     readonly answer?: string
     readonly npmPrefix?: string
-    readonly failCopyOf?: string
-    readonly failMoveOf?: string
     readonly cwd?: string
     readonly env?: Readonly<Record<string, string>>
     readonly destination?: string
@@ -134,20 +131,6 @@ const run = async (
   const omit = new Set(options.omit)
   for (const tool of [...tools, 'git'])
     if (!omit.has(tool)) symlinkSync(located(tool), join(bin, tool))
-  if (options.failCopyOf !== undefined) {
-    rmSync(join(bin, 'cp'))
-    executable(
-      join(bin, 'cp'),
-      `case "$*" in */skills/${options.failCopyOf}\\ *) exit 1 ;; esac\nexec '${located('cp')}' "$@"\n`
-    )
-  }
-  if (options.failMoveOf !== undefined) {
-    rmSync(join(bin, 'mv'))
-    executable(
-      join(bin, 'mv'),
-      `case "$*" in */${options.failMoveOf}\\ *) exit 1 ;; esac\nexec '${located('mv')}' "$@"\n`
-    )
-  }
   const npmPrefix = options.npmPrefix ?? join(root, 'npm-global')
   if (options.node !== undefined) executable(join(bin, 'node'), `echo v${options.node}\n`)
   else if (!omit.has('node')) symlinkSync(process.execPath, join(bin, 'node'))
@@ -270,15 +253,8 @@ const withTerminal = (
 const piInstalls = (calls: readonly string[]) =>
   calls.filter(line => line.startsWith('pi install ')).map(line => line.slice('pi install '.length))
 
-const installedSkills = (home: string) => readdirSync(join(home, '.agents', 'skills')).toSorted()
-
 try {
   publish('dev', { 'package.json': '{}\n', 'README.md': 'dev\n' })
-  publish('skills', {
-    'skills/alpha/SKILL.md': 'alpha\n',
-    'skills/beta/SKILL.md': 'beta\n',
-    'skills/beta/references/notes.md': 'notes\n',
-  })
 
   const missing = await run('missing', { omit: ['node', 'git'], toolchain: false })
   assert.notEqual(missing.result.status, 0)
@@ -361,67 +337,27 @@ try {
       args => `npm ${fresh.destination} ${args} pi=${piBin}`
     )
   )
-  assert.deepEqual(
-    piInstalls(calls),
-    extensions.map(extension => `git:github.com/taekwondodev/${extension}`)
-  )
+  assert.deepEqual(piInstalls(calls), [
+    ...extensions.map(extension => `git:github.com/taekwondodev/${extension}`),
+    skillsPackage,
+  ])
   assert.match(fresh.result.output, /No terminal to ask, so npm:pi-claude-bridge was not installed/)
-  assert.deepEqual(installedSkills(fresh.home), ['alpha', 'beta', 'mine'])
-  assert.equal(
-    readFileSync(join(fresh.home, '.agents', 'skills', 'beta', 'references', 'notes.md'), 'utf8'),
-    'notes\n'
+  assert.deepEqual(
+    readdirSync(join(fresh.home, '.agents', 'skills')).toSorted(),
+    ['mine'],
+    'personal skills in ~/.agents/skills are untouched'
   )
   assert.equal(
     readFileSync(join(fresh.home, '.agents', 'skills', 'mine', 'SKILL.md'), 'utf8'),
     'mine\n'
   )
+
+  const minimumNode = await run('minimum-node', { node: nodeMinimum })
+  assert.equal(minimumNode.result.status, 0, minimumNode.result.output)
   assert.equal(
-    existsSync(join(fresh.home, '.agents', 'skills', 'alpha', '.git')),
+    existsSync(join(minimumNode.home, '.agents', 'skills')),
     false,
-    'skills are copied, not checked out'
-  )
-
-  const colliding = await run('colliding', {
-    node: nodeMinimum,
-    prepare: home => {
-      mkdirSync(join(home, '.agents', 'skills', 'beta'), { recursive: true })
-      writeFileSync(join(home, '.agents', 'skills', 'beta', 'SKILL.md'), 'personal\n')
-    },
-  })
-  assert.equal(colliding.result.status, 0, colliding.result.output)
-  assert.match(colliding.result.output, /Skipped the whole skill library: .* names: beta\n/)
-  assert.deepEqual(installedSkills(colliding.home), ['beta'])
-  assert.equal(
-    readFileSync(join(colliding.home, '.agents', 'skills', 'beta', 'SKILL.md'), 'utf8'),
-    'personal\n'
-  )
-
-  const failedCopy = await run('failed-copy', {
-    failCopyOf: 'beta',
-    prepare: home => {
-      mkdirSync(join(home, '.agents', 'skills', 'mine'), { recursive: true })
-    },
-  })
-  assert.notEqual(failedCopy.result.status, 0)
-  assert.match(failedCopy.result.output, /No skill was installed and your entries are unchanged/)
-  assert.deepEqual(
-    readdirSync(join(failedCopy.home, '.agents', 'skills')),
-    ['mine'],
-    'a failed copy leaves no skill and no staging directory'
-  )
-
-  const failedMove = await run('failed-move', {
-    failMoveOf: 'beta',
-    prepare: home => {
-      mkdirSync(join(home, '.agents', 'skills', 'mine'), { recursive: true })
-    },
-  })
-  assert.notEqual(failedMove.result.status, 0)
-  assert.match(failedMove.result.output, /No skill was installed and your entries are unchanged/)
-  assert.deepEqual(
-    readdirSync(join(failedMove.home, '.agents', 'skills')),
-    ['mine'],
-    'a failed move removes the skills moved before it'
+    'installing the skill library as a Pi package does not create ~/.agents/skills'
   )
 
   const start = join(sandbox, 'relative-start')
@@ -450,13 +386,17 @@ try {
   assert.deepEqual(piInstalls(accepted.calls()), [
     ...extensions.map(extension => `git:github.com/taekwondodev/${extension}`),
     'npm:pi-claude-bridge',
+    skillsPackage,
   ])
   assert.ok(accepted.calls().includes('pi-installer stdout=pipe'), 'Pi does not offer to start')
-  assert.deepEqual(installedSkills(accepted.home), ['alpha', 'beta'])
+  assert.equal(existsSync(join(accepted.home, '.agents', 'skills')), false)
 
   const declined = await run('declined', { answer: 'n' })
   assert.equal(declined.result.status, 0, declined.result.output)
-  assert.equal(piInstalls(declined.calls()).includes('npm:pi-claude-bridge'), false)
+  assert.deepEqual(piInstalls(declined.calls()), [
+    ...extensions.map(extension => `git:github.com/taekwondodev/${extension}`),
+    skillsPackage,
+  ])
   assert.match(declined.result.output, /Skipped npm:pi-claude-bridge/)
 } finally {
   if (existsSync(join(sandbox, 'readonly-npm-prefix')))
