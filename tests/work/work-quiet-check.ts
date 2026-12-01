@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import * as Effect from 'effect/Effect'
@@ -110,36 +111,36 @@ const familyOf = (
   outputFiles: ProcessFamilyInspection['outputFiles'] = []
 ): ProcessFamilyInspection => ({ processes, outputFiles })
 
+const SECOND_NS = 1_000_000_000
+
+const proc = (
+  pid: number,
+  parent: number,
+  name: string,
+  cpuSeconds: number,
+  io: { readonly readBytes?: number; readonly writeBytes?: number; readonly sockets?: number } = {}
+): ProcessFamilyInspection['processes'][number] => ({
+  pid,
+  parent,
+  group: 10,
+  birth: `100.${String(pid).padStart(6, '0')}`,
+  name,
+  cpuNs: cpuSeconds * SECOND_NS,
+  readBytes: io.readBytes ?? 0,
+  writeBytes: io.writeBytes ?? 0,
+  networkSockets: io.sockets ?? 0,
+})
+
 await claim(
-  'makeActivityTracker accumulates quiet-window CPU and I/O deltas without double-counting reaped children, banks exited root CPU and resets on resumed output',
+  'makeActivityTracker accumulates quiet-window CPU and I/O deltas, does not double-count a child reaped by a live parent and keeps the quiet-window CPU of exited ancestors',
   () => {
     const tracker = makeActivityTracker()
     assert.equal(tracker.snapshot(), undefined)
 
     tracker.reset(
       familyOf([
-        {
-          pid: 10,
-          parent: 1,
-          group: 10,
-          birth: '100.000000',
-          name: 'bash',
-          cpuNs: 1_000_000_000,
-          readBytes: 100,
-          writeBytes: 200,
-          networkSockets: 0,
-        },
-        {
-          pid: 20,
-          parent: 10,
-          group: 10,
-          birth: '100.000001',
-          name: 'node',
-          cpuNs: 5_000_000_000,
-          readBytes: 1000,
-          writeBytes: 2000,
-          networkSockets: 1,
-        },
+        proc(10, 1, 'bash', 1, { readBytes: 100, writeBytes: 200 }),
+        proc(20, 10, 'node', 5, { readBytes: 1000, writeBytes: 2000, sockets: 1 }),
       ])
     )
     assert.deepEqual(tracker.snapshot(), {
@@ -153,28 +154,8 @@ await claim(
 
     tracker.record(
       familyOf([
-        {
-          pid: 10,
-          parent: 1,
-          group: 10,
-          birth: '100.000000',
-          name: 'bash',
-          cpuNs: 1_500_000_000,
-          readBytes: 150,
-          writeBytes: 300,
-          networkSockets: 0,
-        },
-        {
-          pid: 20,
-          parent: 10,
-          group: 10,
-          birth: '100.000001',
-          name: 'node',
-          cpuNs: 7_000_000_000,
-          readBytes: 1500,
-          writeBytes: 3500,
-          networkSockets: 2,
-        },
+        proc(10, 1, 'bash', 1.5, { readBytes: 150, writeBytes: 300 }),
+        proc(20, 10, 'node', 7, { readBytes: 1500, writeBytes: 3500, sockets: 2 }),
       ])
     )
     assert.deepEqual(tracker.snapshot(), {
@@ -186,19 +167,14 @@ await claim(
       networkSockets: 2,
     })
 
+    const bashSelfSeconds = 2.5
+    const reapedNodeSeconds = 7
     tracker.record(
       familyOf([
-        {
-          pid: 10,
-          parent: 1,
-          group: 10,
-          birth: '100.000000',
-          name: 'bash',
-          cpuNs: 9_500_000_000,
+        proc(10, 1, 'bash', bashSelfSeconds + reapedNodeSeconds, {
           readBytes: 150,
           writeBytes: 300,
-          networkSockets: 0,
-        },
+        }),
       ])
     )
     assert.deepEqual(tracker.snapshot(), {
@@ -211,170 +187,17 @@ await claim(
     })
 
     tracker.reset(
-      familyOf([
-        {
-          pid: 10,
-          parent: 1,
-          group: 10,
-          birth: '100.000000',
-          name: 'bash',
-          cpuNs: 10_000_000_000,
-          readBytes: 150,
-          writeBytes: 300,
-          networkSockets: 0,
-        },
-        {
-          pid: 30,
-          parent: 10,
-          group: 10,
-          birth: '100.000002',
-          name: 'worker',
-          cpuNs: 0,
-          readBytes: 0,
-          writeBytes: 0,
-          networkSockets: 0,
-        },
-      ])
+      familyOf([proc(100, 1, 'bash', 2), proc(101, 100, 'sub', 4), proc(102, 101, 'grandchild', 0)])
     )
     tracker.record(
       familyOf([
-        {
-          pid: 10,
-          parent: 1,
-          group: 10,
-          birth: '100.000000',
-          name: 'bash',
-          cpuNs: 11_000_000_000,
-          readBytes: 150,
-          writeBytes: 300,
-          networkSockets: 0,
-        },
-        {
-          pid: 30,
-          parent: 10,
-          group: 10,
-          birth: '100.000002',
-          name: 'worker',
-          cpuNs: 1_000_000_000,
-          readBytes: 0,
-          writeBytes: 0,
-          networkSockets: 0,
-        },
+        proc(100, 1, 'bash', 2.5),
+        proc(101, 100, 'sub', 5),
+        proc(102, 101, 'grandchild', 1),
       ])
     )
-    tracker.record(
-      familyOf([
-        {
-          pid: 30,
-          parent: 1,
-          group: 10,
-          birth: '100.000002',
-          name: 'worker',
-          cpuNs: 2_000_000_000,
-          readBytes: 0,
-          writeBytes: 0,
-          networkSockets: 0,
-        },
-      ])
-    )
-    assert.deepEqual(tracker.snapshot(), {
-      processCount: 1,
-      processes: ['worker'],
-      cpuSeconds: 3,
-      readBytes: 0,
-      writeBytes: 0,
-      networkSockets: 0,
-    })
-
-    tracker.reset(
-      familyOf([
-        {
-          pid: 100,
-          parent: 1,
-          group: 100,
-          birth: '200.000000',
-          name: 'bash',
-          cpuNs: 2_000_000_000,
-          readBytes: 0,
-          writeBytes: 0,
-          networkSockets: 0,
-        },
-        {
-          pid: 101,
-          parent: 100,
-          group: 100,
-          birth: '200.000001',
-          name: 'sub',
-          cpuNs: 4_000_000_000,
-          readBytes: 0,
-          writeBytes: 0,
-          networkSockets: 0,
-        },
-        {
-          pid: 102,
-          parent: 101,
-          group: 100,
-          birth: '200.000002',
-          name: 'grandchild',
-          cpuNs: 0,
-          readBytes: 0,
-          writeBytes: 0,
-          networkSockets: 0,
-        },
-      ])
-    )
-    tracker.record(
-      familyOf([
-        {
-          pid: 100,
-          parent: 1,
-          group: 100,
-          birth: '200.000000',
-          name: 'bash',
-          cpuNs: 2_500_000_000,
-          readBytes: 0,
-          writeBytes: 0,
-          networkSockets: 0,
-        },
-        {
-          pid: 101,
-          parent: 100,
-          group: 100,
-          birth: '200.000001',
-          name: 'sub',
-          cpuNs: 5_000_000_000,
-          readBytes: 0,
-          writeBytes: 0,
-          networkSockets: 0,
-        },
-        {
-          pid: 102,
-          parent: 101,
-          group: 100,
-          birth: '200.000002',
-          name: 'grandchild',
-          cpuNs: 1_000_000_000,
-          readBytes: 0,
-          writeBytes: 0,
-          networkSockets: 0,
-        },
-      ])
-    )
-    tracker.record(
-      familyOf([
-        {
-          pid: 102,
-          parent: 101,
-          group: 100,
-          birth: '200.000002',
-          name: 'grandchild',
-          cpuNs: 2_000_000_000,
-          readBytes: 0,
-          writeBytes: 0,
-          networkSockets: 0,
-        },
-      ])
-    )
+    const launchd = 1
+    tracker.record(familyOf([proc(102, launchd, 'grandchild', 2)]))
     assert.deepEqual(tracker.snapshot(), {
       processCount: 1,
       processes: ['grandchild'],
@@ -499,7 +322,7 @@ await claim(
 )
 
 await claim(
-  'readOutputFileTails reads bounded redacted UTF-8 tails, omits binary or empty tails and handles missing files gracefully',
+  'readOutputFileTails reads bounded redacted UTF-8 tails, omits binary or empty tails, never follows a symlink or blocks on a FIFO and handles missing files gracefully',
   async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dev-quiet-tails-'))
     try {
@@ -512,6 +335,10 @@ await claim(
       writeFileSync(binaryPath, Buffer.from([0x61, 0x00, 0x62]))
       writeFileSync(emptyPath, '')
       writeFileSync(longPath, `${'a'.repeat(10_000)}END`)
+      const linkPath = join(dir, 'link.log')
+      const fifoPath = join(dir, 'fifo.log')
+      symlinkSync(secretPath, linkPath)
+      execFileSync('mkfifo', [fifoPath])
 
       const tails = await Effect.runPromise(
         readOutputFileTails([
@@ -520,6 +347,8 @@ await claim(
           { path: emptyPath, dev: '1', ino: '3', size: 0, mtimeNs: '1', lastChangedAt: 3 },
           { path: longPath, dev: '1', ino: '4', size: 10_003, mtimeNs: '1', lastChangedAt: 2 },
           { path: missingPath, dev: '1', ino: '5', size: 42, mtimeNs: '1', lastChangedAt: 1 },
+          { path: linkPath, dev: '1', ino: '6', size: 7, mtimeNs: '1', lastChangedAt: 0 },
+          { path: fifoPath, dev: '1', ino: '7', size: 0, mtimeNs: '1', lastChangedAt: 0 },
         ])
       )
       assert.equal(tails[0]?.tail, 'token [redacted]\nstep 2\n')
@@ -529,6 +358,8 @@ await claim(
       assert.equal(tails[3]?.truncated, true)
       assert.ok(tails[3]?.tail?.endsWith('END'))
       assert.deepEqual(tails[4], { path: missingPath, sizeBytes: 42 })
+      assert.deepEqual(tails[5], { path: linkPath, sizeBytes: 7 })
+      assert.deepEqual(tails[6], { path: fifoPath, sizeBytes: 0 })
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
@@ -540,7 +371,7 @@ const advance = (seconds: number) => TestClock.adjust(`${seconds} seconds`)
 const watched = Effect.gen(function* () {
   let size = 0
   let lastSize = 0
-  let cpuNs = 0
+  let cpuSeconds = 0
   let familyAvailable = true
   let active = true
   const events: string[] = []
@@ -553,23 +384,7 @@ const watched = Effect.gen(function* () {
           lastSize = size
           return {
             outputChanged,
-            ...(familyAvailable
-              ? {
-                  family: familyOf([
-                    {
-                      pid: 42,
-                      parent: 1,
-                      group: 42,
-                      birth: '1.000000',
-                      name: 'node',
-                      cpuNs,
-                      readBytes: 0,
-                      writeBytes: 0,
-                      networkSockets: 0,
-                    },
-                  ]),
-                }
-              : {}),
+            ...(familyAvailable ? { family: familyOf([proc(42, 1, 'node', cpuSeconds)]) } : {}),
           }
         }),
       active: () => active,
@@ -581,13 +396,13 @@ const watched = Effect.gen(function* () {
     })
   )
   yield* Effect.yieldNow
-  cpuNs = 60_000_000_000
+  cpuSeconds = 60
   yield* advance(60)
   familyAvailable = false
   yield* advance(55)
   const beforeThreshold = [...events]
   familyAvailable = true
-  cpuNs = 120_000_000_000
+  cpuSeconds = 120
   yield* advance(5)
   const atThreshold = [...events]
   yield* advance(300)

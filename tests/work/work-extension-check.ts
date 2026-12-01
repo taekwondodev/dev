@@ -1334,7 +1334,7 @@ return JSON.stringify({
 
       await withLead({ quietAfterMs: QUIET_AFTER_MS }, async lead => {
         const { run, next, started } = await launch(lead, 0, [
-          `${JSON.stringify(process.execPath)} -e "const fs = require('node:fs'); setInterval(() => fs.appendFileSync('internal.dat', 'x'), 100)"`,
+          `${JSON.stringify(process.execPath)} -e "const fs = require('node:fs'); const fd = fs.openSync('internal.dat', 'a'); setInterval(() => fs.writeSync(fd, 'x'), 100)"`,
         ])
         assert.ok(started[0])
         next.reply(text('launched'))
