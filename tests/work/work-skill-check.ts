@@ -1,12 +1,32 @@
 import assert from 'node:assert/strict'
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import { dirname, join } from 'node:path'
 import { createProviderExtensionForwarder } from '../../src/launcher-runtime.ts'
+import { prioritizeSkills } from '../../src/profiles.ts'
 import { INTEGRATED_CHILD_TOOLS, READ_ONLY_CHILD_TOOLS } from '../../src/work-domain.ts'
 import { loadInstalledPi, makeClaims, toolCall } from '../workspace/workspace-check-support.ts'
 import { assertStatus, openWorkFixture, script } from './work-check-support.ts'
 
 const count = (text: string, part: string): number => text.split(part).length - 1
+
+const writePackageSkill = (directory: string, name: string, body: string): string => {
+  const skillDir = join(directory, name)
+  mkdirSync(skillDir, { recursive: true })
+  const file = join(skillDir, 'SKILL.md')
+  writeFileSync(
+    file,
+    ['---', `name: ${name}`, `description: ${name} fixture skill`, '---', body, ''].join('\n')
+  )
+  return file
+}
 
 const fixture = await openWorkFixture('work-skill')
 const catalogOf = (attemptId: string): readonly string[] =>
@@ -393,6 +413,171 @@ try {
     )
   } finally {
     await stack.close()
+  }
+
+  const pkgRoot = join(fixture.root, 'skills-package')
+  const pkgSkillsDir = join(pkgRoot, 'skills')
+  const packageSkill = (name: string): string => join(pkgSkillsDir, name, 'SKILL.md')
+  const sharedSkill = (name: string): string =>
+    join(fixture.home, '.agents', 'skills', name, 'SKILL.md')
+  const pkgOnlyFile = writePackageSkill(pkgSkillsDir, 'pkg-only', 'PKG-ONLY-BODY')
+  writePackageSkill(pkgSkillsDir, 'alpha', 'PKG-ALPHA-SHADOWED')
+  writePackageSkill(pkgSkillsDir, fixture.profiles.skill, 'PKG-STACK-SHADOWED')
+  writePackageSkill(pkgSkillsDir, 'project-override', 'PKG-PROJECT-SHADOWED')
+  fixture.writeSkill(fixture.profiles.skill, 'SHARED-STACK-SHADOWED')
+  fixture.writeSkill('project-override', 'SHARED-PROJECT-SHADOWED')
+  writePackageSkill(fixture.profiles.skillsPath, 'project-override', 'PROFILE-PROJECT-SHADOWED')
+  const projectSkillsDir = join(fixture.repository, '.agents', 'skills')
+  const projectOverrideFile = writePackageSkill(
+    projectSkillsDir,
+    'project-override',
+    'PROJECT-OVERRIDE-BODY'
+  )
+  const settingsPath = join(fixture.agentDir, 'settings.json')
+  writeFileSync(settingsPath, `${JSON.stringify({ packages: [pkgRoot] })}\n`)
+
+  const precedenceOwner = fixture.openOwner(fixture.profiles.skillProfile)
+  try {
+    await claim(
+      'a delegated child invokes a skill from a global Pi package and resolves each name by project > profile > ~/.agents/skills > Pi package precedence, reading only the winning copy',
+      async () => {
+        const [pkgOnly, userWins, profileWins, projectWins] = await Promise.all([
+          precedenceOwner.run({ taskId: 'pkg-only', skill: 'pkg-only', prompt: 'go' }),
+          precedenceOwner.run({ taskId: 'user-wins', skill: 'alpha', prompt: 'go' }),
+          precedenceOwner.run({
+            taskId: 'profile-wins',
+            skill: fixture.profiles.skill,
+            prompt: 'go',
+          }),
+          precedenceOwner.run({
+            taskId: 'project-wins',
+            skill: 'project-override',
+            prompt: 'go',
+          }),
+        ])
+        assertStatus(pkgOnly.view, 'completed')
+        assert.equal(count(pkgOnly.text, 'PKG-ONLY-BODY'), 1)
+        assert.deepEqual(pkgOnly.view.resources?.invokedSkill, {
+          name: 'pkg-only',
+          path: pkgOnlyFile,
+        })
+        assertStatus(userWins.view, 'completed')
+        assert.equal(count(userWins.text, 'ALPHA-BODY'), 1)
+        assert.equal(count(userWins.text, 'PKG-ALPHA-SHADOWED'), 0)
+        assert.deepEqual(userWins.view.resources?.invokedSkill, {
+          name: 'alpha',
+          path: alpha,
+        })
+        assertStatus(profileWins.view, 'completed')
+        assert.equal(count(profileWins.text, 'STACK-ONLY-BODY'), 1)
+        assert.equal(count(profileWins.text, 'PKG-STACK-SHADOWED'), 0)
+        assert.equal(count(profileWins.text, 'SHARED-STACK-SHADOWED'), 0)
+        assert.deepEqual(profileWins.view.resources?.invokedSkill, {
+          name: fixture.profiles.skill,
+          path: join(fixture.profiles.skillPath, 'SKILL.md'),
+        })
+        assertStatus(projectWins.view, 'completed')
+        assert.equal(count(projectWins.text, 'PROJECT-OVERRIDE-BODY'), 1)
+        assert.equal(count(projectWins.text, 'PROFILE-PROJECT-SHADOWED'), 0)
+        assert.equal(count(projectWins.text, 'SHARED-PROJECT-SHADOWED'), 0)
+        assert.equal(count(projectWins.text, 'PKG-PROJECT-SHADOWED'), 0)
+        assert.deepEqual(projectWins.view.resources?.invokedSkill, {
+          name: 'project-override',
+          path: projectOverrideFile,
+        })
+      }
+    )
+    await claim(
+      'the skill list the lead and children receive reports a project skill warning once and names each shadowed copy in exactly one collision warning, against the copy that loads, whether or not Pi trusts the project',
+      async () => {
+        const warned = join(projectSkillsDir, 'long-description', 'SKILL.md')
+        mkdirSync(dirname(warned), { recursive: true })
+        writeFileSync(
+          warned,
+          [
+            '---',
+            'name: long-description',
+            `description: ${'x'.repeat(1025)}`,
+            '---',
+            'LONG-DESCRIPTION-BODY',
+            '',
+          ].join('\n')
+        )
+        const installed = await loadInstalledPi()
+        const modelRuntime = await installed.pi.ModelRuntime.create({
+          authPath: join(fixture.agentDir, 'auth.json'),
+        })
+        const profileSkill = join(fixture.profiles.skillPath, 'SKILL.md')
+        const expected = [
+          ['alpha', alpha, packageSkill('alpha')],
+          [fixture.profiles.skill, profileSkill, sharedSkill(fixture.profiles.skill)],
+          [fixture.profiles.skill, profileSkill, packageSkill(fixture.profiles.skill)],
+          [
+            'project-override',
+            projectOverrideFile,
+            join(fixture.profiles.skillsPath, 'project-override', 'SKILL.md'),
+          ],
+          ['project-override', projectOverrideFile, sharedSkill('project-override')],
+          ['project-override', projectOverrideFile, packageSkill('project-override')],
+        ]
+          .map(
+            ([name, winner, loser]) => `${name}: ${realpathSync(winner)} <- ${realpathSync(loser)}`
+          )
+          .toSorted()
+        for (const projectTrusted of [false, true]) {
+          const services = await installed.pi.createAgentSessionServices({
+            cwd: fixture.repository,
+            agentDir: fixture.agentDir,
+            modelRuntime,
+            settingsManager: installed.pi.SettingsManager.create(
+              fixture.repository,
+              fixture.agentDir,
+              { projectTrusted }
+            ),
+            resourceLoaderOptions: {
+              noExtensions: true,
+              noThemes: true,
+              noPromptTemplates: true,
+              skillsOverride: loaded =>
+                prioritizeSkills(
+                  {
+                    loadSkills: installed.pi.loadSkills,
+                    cwd: fixture.repository,
+                    agentDir: fixture.agentDir,
+                    skillPaths: [projectSkillsDir, fixture.profiles.skillsPath],
+                  },
+                  loaded
+                ),
+            },
+          })
+          const { diagnostics } = services.resourceLoader.getSkills()
+          assert.deepEqual(
+            diagnostics
+              .filter(
+                ({ path }) => path !== undefined && realpathSync(path) === realpathSync(warned)
+              )
+              .map(({ message }) => message),
+            ['description exceeds 1024 characters (1025)'],
+            `projectTrusted: ${projectTrusted}`
+          )
+          const collisions = diagnostics
+            .flatMap(({ collision }) =>
+              collision === undefined
+                ? []
+                : [
+                    `${collision.name}: ${realpathSync(collision.winnerPath)} <- ${realpathSync(collision.loserPath)}`,
+                  ]
+            )
+            .toSorted()
+          assert.deepEqual(collisions, expected, `projectTrusted: ${projectTrusted}`)
+        }
+      }
+    )
+  } finally {
+    await precedenceOwner.close()
+    rmSync(settingsPath, { force: true })
+    rmSync(join(fixture.repository, '.agents'), { recursive: true, force: true })
+    rmSync(join(fixture.profiles.skillsPath, 'project-override'), { recursive: true, force: true })
   }
 
   console.log(

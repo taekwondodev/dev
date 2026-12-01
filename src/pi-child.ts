@@ -26,7 +26,7 @@ import { globalPiAgentDir, globalPiAuthPath } from './preferences.ts'
 import { loadPi, type PiApi } from './pi-runtime.ts'
 import { acquireRuntime } from './runtime-coordination.ts'
 import type { ChildMessage, ChildResultMessage } from './work-protocol.ts'
-import { composeResources, loadCatalog, type Profile } from './profiles.ts'
+import { composeResources, loadCatalog, prioritizeSkills, type Profile } from './profiles.ts'
 import { AbsolutePath, WorkspaceGrantSchema } from './workspace-domain.ts'
 import { childWorkspaceExtension, type CheckChildWorkspace } from './work-child-workspace.ts'
 import type { AddressResolver } from './web-network.ts'
@@ -1283,9 +1283,19 @@ const acquireSession = Effect.fn('acquireSession')(function* (
           noExtensions: true,
           noThemes: true,
           noPromptTemplates: true,
-          additionalSkillPaths: [...resources.skillPaths],
           appendSystemPrompt: [resources.guidance, childBrief(request)].filter(Boolean),
-          skillsOverride: base => ({ ...base, skills: assignedSkills(request, base.skills) }),
+          skillsOverride: base => {
+            const prioritized = prioritizeSkills(
+              {
+                loadSkills: loaded.api.loadSkills,
+                cwd: request.cwd,
+                agentDir: globalPiAgentDir(),
+                skillPaths: resources.prioritySkillPaths,
+              },
+              base
+            )
+            return { ...prioritized, skills: assignedSkills(request, prioritized.skills) }
+          },
           ...(providerExtensionsFor === undefined
             ? {}
             : {

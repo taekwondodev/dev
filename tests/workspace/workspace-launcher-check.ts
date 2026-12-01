@@ -50,6 +50,15 @@ const initRepository = (cwd: string) => {
     'fixture',
   ])
 }
+const writeNamedSkill = (directory: string, name: string): string => {
+  mkdirSync(join(directory, name), { recursive: true })
+  const file = join(directory, name, 'SKILL.md')
+  writeFileSync(
+    file,
+    ['---', `name: ${name}`, `description: ${name} fixture skill`, '---', name, ''].join('\n')
+  )
+  return file
+}
 const pathsUnder = (root: string) =>
   readdirSync(root, { recursive: true, encoding: 'utf8' }).toSorted()
 const authorityFiles = (root: string) =>
@@ -437,6 +446,68 @@ try {
       assert.ok(
         stacked.stdout.includes(`${profiles.skill} -> ${join(profiles.skillPath, 'SKILL.md')}`),
         stacked.stdout
+      )
+    }
+  )
+
+  await claim(
+    'dev --probe-runtime gives the lead project skills over profile skills, profile skills over ~/.agents/skills and ~/.agents/skills over Pi package skills, keeping one skill per name',
+    async () => {
+      const home = join(sandbox, 'precedence-home')
+      const project = join(sandbox, 'precedence-repo')
+      const packageRoot = join(sandbox, 'precedence-package')
+      const stack = writeProfileFixture(join(sandbox, 'precedence-profiles'))
+      mkdirSync(project)
+      initRepository(project)
+      const layers = {
+        project: join(project, '.agents', 'skills'),
+        profile: stack.skillsPath,
+        user: join(home, '.agents', 'skills'),
+        package: join(packageRoot, 'skills'),
+      }
+      const winners = {
+        'project-wins': writeNamedSkill(layers.project, 'project-wins'),
+        [stack.skill]: join(stack.skillPath, 'SKILL.md'),
+        'user-wins': writeNamedSkill(layers.user, 'user-wins'),
+        'package-only': writeNamedSkill(layers.package, 'package-only'),
+      }
+      for (const layer of [layers.profile, layers.user, layers.package])
+        writeNamedSkill(layer, 'project-wins')
+      for (const layer of [layers.user, layers.package]) writeNamedSkill(layer, stack.skill)
+      writeNamedSkill(layers.package, 'user-wins')
+      mkdirSync(join(home, '.pi', 'agent'), { recursive: true })
+      writeFileSync(
+        join(home, '.pi', 'agent', 'settings.json'),
+        `${JSON.stringify({ packages: [packageRoot] })}\n`
+      )
+      const probed = await runLauncher(
+        [
+          '--probe-runtime',
+          '--cwd',
+          project,
+          '--data-home',
+          dataHome,
+          '--profile',
+          stack.skillProfile,
+        ],
+        {
+          DEV_PROFILES: stack.root,
+          HOME: home,
+          LAUNCHER_CHECK_ROOT: join(sandbox, 'probe-authority'),
+        }
+      )
+      assert.equal(probed.code, 0, probed.stderr)
+      const provenance = probed.stdout
+        .slice(probed.stdout.indexOf('skill provenance:\n') + 'skill provenance:\n'.length)
+        .split('\n')
+        .filter(line => line.includes(' -> '))
+        .toSorted()
+      assert.deepEqual(
+        provenance,
+        Object.entries(winners)
+          .map(([name, file]) => `${name} -> ${file}`)
+          .toSorted(),
+        probed.stdout
       )
     }
   )
@@ -1009,7 +1080,7 @@ try {
     }
   )
   await claim(
-    'without a personal manifest the default manifest in config/ starts dev with general as the configured default and the default SOUL, also without the shared skill library; a personal manifest wins, one that is a dangling link refuses naming its target instead of falling back, and Git tracks nothing in profiles/',
+    'without a personal manifest the default manifest in config/ starts dev with general as the configured default and the default SOUL; an absent ~/.agents/skills is left out of the resources and the lead still starts and loads Pi package skills, a present one is listed; a personal manifest wins while a dangling link refuses naming its target and Git tracks nothing in profiles/',
     async () => {
       const root = join(sandbox, 'profiles-default')
       mkdirSync(root)
@@ -1024,7 +1095,25 @@ try {
       assert.match(readFileSync(soul, 'utf8'), /^# Interaction\n/)
       assert.ok(!readFileSync(soul, 'utf8').includes('dev-cycle'), 'no development section')
       const bareHome = join(sandbox, 'default-home')
-      mkdirSync(bareHome)
+      const pkgDir = join(sandbox, 'default-skills-package')
+      const pkgSkill = join(pkgDir, 'skills', 'pkg-skill', 'SKILL.md')
+      mkdirSync(join(pkgDir, 'skills', 'pkg-skill'), { recursive: true })
+      writeFileSync(
+        pkgSkill,
+        [
+          '---',
+          'name: pkg-skill',
+          'description: skill from a Pi package',
+          '---',
+          'PKG-BODY',
+          '',
+        ].join('\n')
+      )
+      mkdirSync(join(bareHome, '.pi', 'agent'), { recursive: true })
+      writeFileSync(
+        join(bareHome, '.pi', 'agent', 'settings.json'),
+        `${JSON.stringify({ packages: [pkgDir] })}\n`
+      )
       const started = await withOptions(['--diagnostics', '--cwd', repo], manifestData, {
         DEV_PROFILES: root,
         HOME: bareHome,
@@ -1033,8 +1122,29 @@ try {
       assert.match(started.stdout, /^selection: general \(configured default\)$/m)
       assert.ok(started.stdout.includes(`SOUL.md: ${soul}\n`), started.stdout)
       assert.ok(
-        started.stdout.includes(`general: ${join(bareHome, '.agents', 'skills')}\n`),
-        'the missing shared skill library is handed to Pi'
+        !started.stdout.includes(join(bareHome, '.agents', 'skills')),
+        'an absent ~/.agents/skills directory is omitted'
+      )
+      const probed = await runLauncher(
+        ['--probe-runtime', '--cwd', repo, '--data-home', manifestData],
+        {
+          DEV_PROFILES: root,
+          HOME: bareHome,
+          LAUNCHER_CHECK_ROOT: join(sandbox, 'probe-authority'),
+        }
+      )
+      assert.equal(probed.code, 0, probed.stderr)
+      assert.match(probed.stdout, /^skills loaded: 1$/m)
+      assert.ok(probed.stdout.includes(`pkg-skill -> ${pkgSkill}`), probed.stdout)
+      mkdirSync(join(bareHome, '.agents', 'skills'), { recursive: true })
+      const withShared = await withOptions(['--diagnostics', '--cwd', repo], manifestData, {
+        DEV_PROFILES: root,
+        HOME: bareHome,
+      })
+      assert.equal(withShared.code, 0, withShared.stderr)
+      assert.ok(
+        withShared.stdout.includes(`general: ${join(bareHome, '.agents', 'skills')}\n`),
+        'a present ~/.agents/skills directory is included'
       )
 
       writeProfileFixture(root)
