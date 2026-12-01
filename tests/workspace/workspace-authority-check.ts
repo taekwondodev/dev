@@ -1170,7 +1170,7 @@ try {
         assert.throws(
           () => acquirePathGates(authorityPaths(root), worktree.checkout, 'writer'),
           /Write lock is busy/,
-          'concurrent delegated allocations must keep every sibling worktree writer lock held'
+          'each delegated worktree keeps its writer lock after a sibling worktree is allocated'
         )
       return {
         readerOne: firstReader,
@@ -1217,8 +1217,10 @@ try {
         'one foreign task per conversation and checkout'
       )
       assert.notEqual(second.workspaceId, elsewhere.workspaceId)
-      const foreignProbe = acquirePathGates(authorityPaths(root), foreignRepo, 'removal')
-      releaseGates(foreignProbe)
+      assert.doesNotThrow(
+        () => releaseGates(acquirePathGates(authorityPaths(root), foreignRepo, 'removal')),
+        'allocating a foreign worktree releases its temporary lock on the source checkout'
+      )
       const views = await lifecycle.inspect({ cwd: foreignRepo })
       for (const grant of [elsewhere, second])
         assert.ok(

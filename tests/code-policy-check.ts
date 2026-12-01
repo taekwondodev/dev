@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { lintJobs } from '../scripts/lint.ts'
 import { checkNativeSource } from '../scripts/lint-native.ts'
@@ -606,7 +606,7 @@ static napi_value good_probe(napi_env env, napi_callback_info info) {
           runtimeUses += 1
         }
       }
-      if (runtimeUses === 0) unusedSchemas.push(`${file.slice(checkout.length + 1)}:${name}`)
+      if (runtimeUses === 0) unusedSchemas.push(`${relative(checkout, file)}:${name}`)
     }
   }
   assert.deepEqual(

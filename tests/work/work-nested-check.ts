@@ -1380,31 +1380,38 @@ const uncertain = await openWorkFixture('work-nested-unknown')
 try {
   const lost = new Set<string>()
   const warned = new Set<string>()
-  const held = new Set<string>()
-  const cancelRaceLeafUses = new Set<string>()
-  const interruptRaceLeafUses = new Set<string>()
-  const admissionEntered = latch()
-  const admissionReleased = latch()
-  const heldAdmissionEnding = latch<string>()
-  const timedOutEntered = latch()
-  const timedOutReleased = latch()
-  const timedOutRefusedEntered = latch()
-  const timedOutRefusedReleased = latch()
-  const cancelRaceEntered = latch()
-  const cancelRaceReleased = latch()
-  const cancelRaceEnding = latch<string>()
-  const cancelShutdownEntered = latch()
-  const cancelShutdownReleased = latch()
-  const interruptRaceEntered = latch()
-  const interruptRaceReleased = latch()
-  const interruptRaceEnding = latch<string>()
-  const interruptShutdownEntered = latch()
-  const interruptShutdownReleased = latch()
+  const newHold = (refuse: boolean) => ({
+    entered: latch(),
+    released: latch(),
+    ending: latch<string>(),
+    refuse,
+    uses: new Set<string>(),
+  })
+  const heldAdmissions = new Map<string, ReturnType<typeof newHold>>()
+  const releaseHolds: (() => void)[] = []
+  const holdAdmission = (leafTaskId: string, refuse = false) => {
+    const hold = newHold(refuse)
+    heldAdmissions.set(`/${leafTaskId}`, hold)
+    releaseHolds.push(hold.released.open)
+    return hold
+  }
+  const heldAdmission = holdAdmission('held-admission')
+  const timedOutAdmission = holdAdmission('timed-out-leaf')
+  const timedOutRefusedAdmission = holdAdmission('timed-out-refused-leaf', true)
+  const cancelRaceAdmission = holdAdmission('cancel-race-leaf')
+  const interruptRaceAdmission = holdAdmission('interrupt-race-leaf')
   const holdShutdownPath = join(uncertain.root, 'hold-shutdown.ts')
   writeFileSync(holdShutdownPath, 'export default function () {}\n')
   let activeShutdownHold:
     | { readonly entered: () => void; readonly released: Promise<void> }
     | undefined
+  const holdNextShutdown = () => {
+    const entered = latch()
+    const released = latch()
+    activeShutdownHold = { entered: entered.open, released: released.opened }
+    releaseHolds.push(released.open)
+    return { entered: entered.opened, release: released.open }
+  }
   const holdShutdownExtension: Pi.Extension = {
     path: holdShutdownPath,
     resolvedPath: holdShutdownPath,
@@ -1450,6 +1457,12 @@ try {
     close: base.close,
     authorizeWriter: (operation, paused) => base.authorizeWriter(operation, paused),
     authorize: operation => {
+      const hold =
+        operation.kind === 'leaf-read'
+          ? [...heldAdmissions].find(([suffix]) =>
+              operation.execution.taskKey.endsWith(suffix)
+            )?.[1]
+          : undefined
       const admitted = base.authorize(operation).pipe(
         Effect.tap(authorization =>
           Effect.sync(() => {
@@ -1461,56 +1474,20 @@ try {
               lost.add(authorization.grant.useId)
             if (operation.kind === 'read' && operation.execution?.taskKey === 'gate-warning')
               warned.add(authorization.grant.useId)
-            if (
-              operation.kind === 'leaf-read' &&
-              operation.execution.taskKey.endsWith('/held-admission')
-            )
-              held.add(authorization.grant.useId)
-            if (
-              operation.kind === 'leaf-read' &&
-              operation.execution.taskKey.endsWith('/cancel-race-leaf')
-            )
-              cancelRaceLeafUses.add(authorization.grant.useId)
-            if (
-              operation.kind === 'leaf-read' &&
-              operation.execution.taskKey.endsWith('/interrupt-race-leaf')
-            )
-              interruptRaceLeafUses.add(authorization.grant.useId)
+            hold?.uses.add(authorization.grant.useId)
           })
         )
       )
-      if (operation.kind === 'leaf-read') {
-        if (operation.execution.taskKey.endsWith('/held-admission'))
-          return Effect.sync(admissionEntered.open).pipe(
-            Effect.andThen(Effect.promise(() => admissionReleased.opened)),
-            Effect.andThen(admitted),
-            Effect.tapError(() => Effect.sync(() => heldAdmissionEnding.open('admission-refused')))
-          )
-        if (operation.execution.taskKey.endsWith('/timed-out-leaf'))
-          return Effect.sync(timedOutEntered.open).pipe(
-            Effect.andThen(Effect.promise(() => timedOutReleased.opened)),
-            Effect.andThen(admitted)
-          )
-        if (operation.execution.taskKey.endsWith('/timed-out-refused-leaf'))
-          return Effect.sync(timedOutRefusedEntered.open).pipe(
-            Effect.andThen(Effect.promise(() => timedOutRefusedReleased.opened)),
-            Effect.andThen(
-              Effect.fail(new WorkspaceError({ outcome: 'blocked', message: 'injected refusal' }))
-            )
-          )
-        if (operation.execution.taskKey.endsWith('/cancel-race-leaf'))
-          return Effect.sync(cancelRaceEntered.open).pipe(
-            Effect.andThen(Effect.promise(() => cancelRaceReleased.opened)),
-            Effect.andThen(admitted),
-            Effect.tapError(() => Effect.sync(() => cancelRaceEnding.open('admission-refused')))
-          )
-        if (operation.execution.taskKey.endsWith('/interrupt-race-leaf'))
-          return Effect.sync(interruptRaceEntered.open).pipe(
-            Effect.andThen(Effect.promise(() => interruptRaceReleased.opened)),
-            Effect.andThen(admitted),
-            Effect.tapError(() => Effect.sync(() => interruptRaceEnding.open('admission-refused')))
-          )
-      }
+      if (hold !== undefined)
+        return Effect.sync(hold.entered.open).pipe(
+          Effect.andThen(Effect.promise(() => hold.released.opened)),
+          Effect.andThen(
+            hold.refuse
+              ? Effect.fail(new WorkspaceError({ outcome: 'blocked', message: 'injected refusal' }))
+              : admitted
+          ),
+          Effect.tapError(() => Effect.sync(() => hold.ending.open('admission-refused')))
+        )
       return admitted
     },
     reportExecution: (grant, fact) =>
@@ -1524,9 +1501,8 @@ try {
             ),
             Effect.ensuring(
               Effect.sync(() => {
-                if (held.has(grant.useId)) heldAdmissionEnding.open(fact.kind)
-                if (cancelRaceLeafUses.has(grant.useId)) cancelRaceEnding.open(fact.kind)
-                if (interruptRaceLeafUses.has(grant.useId)) interruptRaceEnding.open(fact.kind)
+                for (const hold of heldAdmissions.values())
+                  if (hold.uses.has(grant.useId)) hold.ending.open(fact.kind)
               })
             )
           ),
@@ -1545,15 +1521,15 @@ try {
             work('d', delegation('held-admission', 'Leaf behind a held admission')),
           ]),
         })
-        await admissionEntered.opened
+        await heldAdmission.entered.opened
         const cancelled = await owner.call(actions => actions.cancel(started.id))
         assertStatus(cancelled, 'cancelled')
         const use = (await uncertain.lifecycle.inspect({ cwd: uncertain.repository }))
           .flatMap(workspace => workspace.uses)
           .find(candidate => candidate.execution?.attemptId === started.id)
         assert.equal(use?.stage, 'quiescent', JSON.stringify(use))
-        admissionReleased.open()
-        const ending = await heldAdmissionEnding.opened
+        heldAdmission.released.open()
+        const ending = await heldAdmission.ending.opened
         assert.ok(
           ending === 'admission-refused' || ending === 'launch-failed',
           `the released request went on to report ${ending}`
@@ -1568,56 +1544,53 @@ try {
     )
 
     await claim(
-      'a locally-aborted coordinator work call waits in coordinate for in-flight admission, whether the request admits a leaf or is refused',
+      'a coordinator whose work call was aborted locally waits in coordinate until that request is admitted or refused',
       async () => {
-        const awaitTurnTwoSettled = (id: AttemptView['id']) =>
-          waitFor('the coordinator to finish turn 2 and wait in coordinate', async () => {
-            const live = (await owner.call(controller => controller.live)).get(id)
+        const abortedRequest = async (
+          taskId: string,
+          leafTaskId: string,
+          admission: typeof timedOutAdmission
+        ) => {
+          const code = [
+            '// @options: {"timeout_ms": 150}',
+            `await tools.work(${JSON.stringify(delegation(leafTaskId, 'Leaf behind a held admission'))})`,
+            'return "completed"',
+          ].join('\n')
+          const started = await owner.delegate({
+            taskId,
+            coordinate: true,
+            prompt: phase('Aborted request phase', [toolCall('cm', 'codemode', { code })]),
+          })
+          await admission.entered.opened
+          await waitFor('the coordinator to finish turn 2 and wait in coordinate', async () => {
+            const live = (await owner.call(controller => controller.live)).get(started.id)
             return live !== undefined && live.turns >= 2 && live.activity === undefined
               ? true
               : undefined
           })
+          admission.released.open()
+          assertStatus(await owner.outcome(started.id), 'completed')
+          return started
+        }
 
-        const admittedCode = [
-          '// @options: {"timeout_ms": 150}',
-          `await tools.work(${JSON.stringify(delegation('timed-out-leaf', 'Timed out admission leaf'))})`,
-          'return "completed"',
-        ].join('\n')
-        const started = await owner.delegate({
-          taskId: 'timed-out-coordinator',
-          coordinate: true,
-          prompt: phase('Timed out phase', [toolCall('cm', 'codemode', { code: admittedCode })]),
-        })
-        await timedOutEntered.opened
-        await awaitTurnTwoSettled(started.id)
-        timedOutReleased.open()
-        const view = await owner.outcome(started.id)
-        assertStatus(view, 'completed')
-        const leaf = await owner.leaf(started.id, 'timed-out-leaf', settled)
+        const admitted = await abortedRequest(
+          'timed-out-coordinator',
+          'timed-out-leaf',
+          timedOutAdmission
+        )
+        const leaf = await owner.leaf(admitted.id, 'timed-out-leaf', settled)
         assertStatus(leaf, 'completed')
-        const text = await owner.result(started.id)
+        const text = await owner.result(admitted.id)
         assert.equal(count(text, 'Delegated results:'), 1, text)
         assert.ok(text.includes(leaf.id), text)
 
-        const refusedCode = [
-          '// @options: {"timeout_ms": 150}',
-          `await tools.work(${JSON.stringify(delegation('timed-out-refused-leaf', 'Refused timed out leaf'))})`,
-          'return "completed"',
-        ].join('\n')
-        const refusedParent = await owner.delegate({
-          taskId: 'timed-out-refused-coordinator',
-          coordinate: true,
-          prompt: phase('Timed out refused phase', [
-            toolCall('cm', 'codemode', { code: refusedCode }),
-          ]),
-        })
-        await timedOutRefusedEntered.opened
-        await awaitTurnTwoSettled(refusedParent.id)
-        timedOutRefusedReleased.open()
-        const refusedView = await owner.outcome(refusedParent.id)
-        assertStatus(refusedView, 'completed')
+        const refused = await abortedRequest(
+          'timed-out-refused-coordinator',
+          'timed-out-refused-leaf',
+          timedOutRefusedAdmission
+        )
         assert.deepEqual(
-          (await owner.records()).filter(record => record.owner.parent === refusedParent.id),
+          (await owner.records()).filter(record => record.owner.parent === refused.id),
           [],
           'a refused timed-out request started a leaf'
         )
@@ -1627,75 +1600,62 @@ try {
     await claim(
       'an in-flight delegation from a coordinator whose cancellation was requested or whose generation is stale is refused before exit without starting a leaf',
       async () => {
-        const cancelParent = await owner.delegate({
-          taskId: 'cancel-race-parent',
-          coordinate: true,
-          prompt: phase('Cancel race phase', [
-            work('d', delegation('cancel-race-leaf', 'Leaf behind active cancel')),
-          ]),
-        })
-        await cancelRaceEntered.opened
-        activeShutdownHold = {
-          entered: cancelShutdownEntered.open,
-          released: cancelShutdownReleased.opened,
-        }
-        const cancelling = owner.call(actions => actions.cancel(cancelParent.id))
-        try {
-          await cancelShutdownEntered.opened
-          const midCancel = (await owner.records()).find(record => record.id === cancelParent.id)
-          assert.ok(
-            midCancel?.cancelRequestedAt !== undefined && midCancel.completedAt === undefined
+        const refusedWhileStopping = async (
+          taskId: string,
+          leafTaskId: string,
+          admission: typeof cancelRaceAdmission,
+          stop: (id: AttemptView['id']) => Promise<unknown>,
+          stopping: (record: AttemptView) => boolean
+        ) => {
+          const parent = await owner.delegate({
+            taskId,
+            coordinate: true,
+            prompt: phase('Stopping phase', [
+              work('d', delegation(leafTaskId, 'Leaf behind a stopping coordinator')),
+            ]),
+          })
+          await admission.entered.opened
+          const shutdown = holdNextShutdown()
+          const stopped = stop(parent.id)
+          try {
+            await shutdown.entered
+            const midStop = (await owner.records()).find(record => record.id === parent.id)
+            assert.ok(
+              midStop !== undefined && midStop.completedAt === undefined && stopping(midStop),
+              JSON.stringify(midStop)
+            )
+            admission.released.open()
+            assert.equal(await admission.ending.opened, 'launch-failed')
+          } finally {
+            shutdown.release()
+          }
+          await stopped
+          const settledParent = await owner.attempt(
+            'the stopped coordinator to settle',
+            record => record.id === parent.id,
+            settled
           )
-          cancelRaceReleased.open()
-          const cancelEnding = await cancelRaceEnding.opened
-          assert.equal(cancelEnding, 'launch-failed')
-        } finally {
-          cancelShutdownReleased.open()
+          assertStatus(settledParent, 'cancelled')
+          assert.deepEqual(
+            (await owner.records()).filter(record => record.owner.parent === parent.id),
+            [],
+            `${taskId} started a leaf`
+          )
         }
-        const cancelledParent = await cancelling
-        assertStatus(cancelledParent, 'cancelled')
-        assert.deepEqual(
-          (await owner.records()).filter(record => record.owner.parent === cancelParent.id),
-          [],
-          'a cancelled coordinator started a leaf'
-        )
 
-        const interruptParent = await owner.delegate({
-          taskId: 'interrupt-race-parent',
-          coordinate: true,
-          prompt: phase('Interrupt race phase', [
-            work('d', delegation('interrupt-race-leaf', 'Leaf behind stale generation')),
-          ]),
-        })
-        await interruptRaceEntered.opened
-        activeShutdownHold = {
-          entered: interruptShutdownEntered.open,
-          released: interruptShutdownReleased.opened,
-        }
-        const interrupting = owner.call(actions => actions.interrupt('explicit stop'))
-        try {
-          await interruptShutdownEntered.opened
-          const midInterrupt = (await owner.records()).find(
-            record => record.id === interruptParent.id
-          )
-          assert.ok(midInterrupt?.completedAt === undefined)
-          interruptRaceReleased.open()
-          const interruptEnding = await interruptRaceEnding.opened
-          assert.equal(interruptEnding, 'launch-failed')
-        } finally {
-          interruptShutdownReleased.open()
-        }
-        await interrupting
-        const settledInterruptParent = await owner.attempt(
-          'the interrupted coordinator to settle',
-          record => record.id === interruptParent.id,
-          settled
+        await refusedWhileStopping(
+          'cancel-race-parent',
+          'cancel-race-leaf',
+          cancelRaceAdmission,
+          id => owner.call(actions => actions.cancel(id)),
+          record => record.cancelRequestedAt !== undefined
         )
-        assertStatus(settledInterruptParent, 'cancelled')
-        assert.deepEqual(
-          (await owner.records()).filter(record => record.owner.parent === interruptParent.id),
-          [],
-          'a stale-generation coordinator started a leaf'
+        await refusedWhileStopping(
+          'interrupt-race-parent',
+          'interrupt-race-leaf',
+          interruptRaceAdmission,
+          () => owner.call(actions => actions.interrupt('explicit stop')),
+          () => true
         )
       }
     )
@@ -1727,6 +1687,8 @@ try {
       }
     )
   } finally {
+    activeShutdownHold = undefined
+    for (const release of releaseHolds) release()
     await owner.close()
   }
 } finally {
