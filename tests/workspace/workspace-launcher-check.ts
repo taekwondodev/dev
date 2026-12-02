@@ -182,14 +182,10 @@ try {
   const historyBefore = createHash('sha256').update(readFileSync(sessionFile)).digest('hex')
 
   const workerOverride = bundledWorkerUrl()?.href
-  const driver = `
-    import * as NodeRuntime from '@effect/platform-node/NodeRuntime'
-    import { Worker } from 'node:worker_threads'
-    import * as Effect from 'effect/Effect'
+  const driverPrelude = `
     import { launch } from ${JSON.stringify(new URL('../../src/launcher-runtime.ts', import.meta.url).href)}
     import { WorkspaceError } from ${JSON.stringify(new URL('../../src/workspace-domain.ts', import.meta.url).href)}
     import { makeWorkspaceLifecycle } from ${JSON.stringify(new URL('../../src/workspace-lifecycle.ts', import.meta.url).href)}
-    const root = process.env.LAUNCHER_CHECK_ROOT
     const bundledWorker = ${JSON.stringify(workerOverride ?? null)}
     const stopAfterAttach = lifecycle => ({
       ...lifecycle,
@@ -209,6 +205,13 @@ try {
           )
         ),
     })
+  `
+  const driver = `
+    import * as NodeRuntime from '@effect/platform-node/NodeRuntime'
+    import { Worker } from 'node:worker_threads'
+    import * as Effect from 'effect/Effect'
+    ${driverPrelude}
+    const root = process.env.LAUNCHER_CHECK_ROOT
     const workspaceLifecycle = Effect.suspend(() =>
       root === undefined || root.length === 0
         ? Effect.die(new Error('the launcher check requires a temporary authority root'))
@@ -240,28 +243,7 @@ try {
     import * as ConfigProvider from 'effect/ConfigProvider'
     import * as Effect from 'effect/Effect'
     import * as Exit from 'effect/Exit'
-    import { launch } from ${JSON.stringify(new URL('../../src/launcher-runtime.ts', import.meta.url).href)}
-    import { WorkspaceError } from ${JSON.stringify(new URL('../../src/workspace-domain.ts', import.meta.url).href)}
-    import { makeWorkspaceLifecycle } from ${JSON.stringify(new URL('../../src/workspace-lifecycle.ts', import.meta.url).href)}
-    const bundledWorker = ${JSON.stringify(workerOverride ?? null)}
-    const stopAfterAttach = lifecycle => ({
-      ...lifecycle,
-      attach: input =>
-        lifecycle.attach(input).pipe(
-          Effect.tap(attachment =>
-            Effect.sync(() => {
-              const { workspaceId, taskId, cwd } = attachment.binding
-              process.stdout.write(JSON.stringify({ workspaceId, taskId, cwd }) + '\\n')
-            })
-          ),
-          Effect.tap(attachment => attachment.close),
-          Effect.andThen(
-            Effect.fail(
-              new WorkspaceError({ outcome: 'blocked', message: 'launcher check stops after attach' })
-            )
-          )
-        ),
-    })
+    ${driverPrelude}
     const originalEnv = { ...process.env }
     const origStdoutWrite = process.stdout.write.bind(process.stdout)
     const origStderrWrite = process.stderr.write.bind(process.stderr)
@@ -320,8 +302,9 @@ try {
         )
         await Promise.all(workerExits)
         code = Exit.isFailure(exit) ? 1 : (typeof process.exitCode === 'number' ? process.exitCode : 0)
-      } catch {
+      } catch (cause) {
         code = 1
+        stderr += String(cause) + '\\n'
       } finally {
         process.stdout.write = origStdoutWrite
         process.stderr.write = origStderrWrite

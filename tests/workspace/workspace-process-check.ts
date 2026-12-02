@@ -357,8 +357,9 @@ try {
       async () => {
         let output = ''
         const lateMarker = join(root, 'shell-late')
+        const lateRelease = join(root, 'shell-late-release')
         const result = await shell.operations.exec(
-          `printf visible; (sleep 0.6; printf late > ${JSON.stringify(lateMarker)}) & exit 3`,
+          `printf visible; (while [ ! -f ${JSON.stringify(lateRelease)} ]; do sleep 0.05; done; printf late > ${JSON.stringify(lateMarker)}) & exit 3`,
           grant.cwd,
           { onData: data => (output += data.toString()) }
         )
@@ -372,6 +373,7 @@ try {
           'quiescent',
           'the backgrounded descendant keeps the use live'
         )
+        await writeFile(lateRelease, '')
         const [ended] = await settled(1)
         assert.equal(await readFile(lateMarker, 'utf8'), 'late')
         assert.match(ended?.reason ?? '', /observed gone/)
@@ -406,7 +408,7 @@ try {
           grant.cwd,
           { ...silent, signal: early.signal }
         )
-        setTimeout(() => early.abort(), 5)
+        early.abort()
         await assert.rejects(abortedEarly, /aborted/)
         const barrier = new AbortController()
         const abortAtBarrier = withReport(attachment.effect, (reported, fact) =>
@@ -431,11 +433,21 @@ try {
           /aborted/
         )
         const controller = new AbortController()
+        const earlier = new Set((await shellUses()).map(use => use.id))
         const aborted = shell.operations.exec('sleep 30', grant.cwd, {
           ...silent,
           signal: controller.signal,
         })
-        setTimeout(() => controller.abort(), 350)
+        await waitUntil(
+          'the aborted command to start',
+          shellUses,
+          uses =>
+            uses.some(
+              use => !earlier.has(use.id) && (use.stage === 'started' || use.stage === 'observed')
+            ),
+          { attempts: 80, intervalMs: 25 }
+        )
+        controller.abort()
         await assert.rejects(aborted, /aborted/)
         await assert.rejects(
           shell.operations.exec('sleep 30', grant.cwd, { ...silent, timeout: 0.4 }),

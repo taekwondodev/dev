@@ -170,7 +170,13 @@ try {
     if (inheritedGitDir === undefined) delete process.env.GIT_DIR
     else process.env.GIT_DIR = inheritedGitDir
   }
-  assert.equal(gitArguments(['status']).at(-1), 'status')
+  const isolated = gitArguments(['status'])
+  assert.equal(isolated.at(-1), 'status')
+  assert.ok(
+    isolated.includes('core.hooksPath=/dev/null') &&
+      isolated.indexOf('core.hooksPath=/dev/null') < isolated.indexOf('status'),
+    'hooks are disabled before the Git subcommand'
+  )
 
   const misplacedUpdate = spawnSync(process.execPath, ['src/launcher.ts', '--cwd', '.', 'update'], {
     encoding: 'utf8',
