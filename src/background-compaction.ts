@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
+import * as Deferred from 'effect/Deferred'
 import * as Effect from 'effect/Effect'
 import * as Fiber from 'effect/Fiber'
 import * as Option from 'effect/Option'
@@ -32,7 +33,10 @@ import {
   type DiscardReason,
 } from './compaction-observation.ts'
 
-const ADVANCE_TOKENS = 32768
+const ADVANCE_TOKENS = 49152
+const NO_PRIOR_HISTORY = 'No prior history.'
+const advanceWindow = (threshold: number): number =>
+  Math.min(ADVANCE_TOKENS, Math.floor(threshold / 2))
 const NON_PROJECTED_ENTRY_TYPES = new Set([
   'model_change',
   'thinking_level_change',
@@ -84,9 +88,9 @@ interface Preparation {
   readonly branchIds: readonly string[]
   readonly projection: readonly string[]
   readonly controller: AbortController
+  readonly settled: Deferred.Deferred<Native.CompactionResult | undefined>
   readonly preparation: Native.CompactionPreparation
   readonly model: Model
-  readonly thinkingLevel: AgentSession['thinkingLevel']
   readonly messages: AgentSession['messages']
   readonly retry: ReturnType<AgentSession['settingsManager']['getRetrySettings']>
   readonly providerOptions: NonNullable<Parameters<Stream>[2]>
@@ -145,13 +149,24 @@ const updateActivity = (job: Preparation, active: boolean, now: number) => {
 
 const matchesCommit = (
   entry: SessionEntry,
-  proposed: CompactionEntryDraft
+  proposed: Pick<CompactionEntryDraft, 'summary' | 'firstKeptEntryId' | 'details'>
 ): entry is CompactionEntry =>
   entry.type === 'compaction' &&
   entry.fromHook === true &&
   entry.summary === proposed.summary &&
   entry.firstKeptEntryId === proposed.firstKeptEntryId &&
   entry.details === proposed.details
+
+const latestAssistantStopReason = (
+  messages: readonly AgentSession['messages'][number][]
+): string | undefined => {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]
+    if (message?.role === 'compactionSummary') return undefined
+    if (message?.role === 'assistant') return message.stopReason
+  }
+  return undefined
+}
 
 const closers = new WeakMap<AgentSession, () => void>()
 
@@ -273,13 +288,23 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
   let pendingCommit:
     | { readonly entry: CompactionEntryDraft; readonly job: Preparation; remaining: number }
     | undefined
+  let handoffJob: Preparation | undefined
+  let pendingHandoff:
+    | { readonly job: Preparation; readonly result: Native.CompactionResult }
+    | undefined
   let session: AgentSession | undefined
   let generation = 0
   let state: State = { phase: 'dormant' }
   let lastAttempt = ''
   let removeInput: (() => void) | undefined
   let unsubscribe: (() => void) | undefined
-  let publication: { readonly entry: CompactionEntryDraft; readonly job: Preparation } | undefined
+  let publication:
+    | {
+        readonly entry: CompactionEntryDraft
+        readonly job: Preparation
+        readonly result: Native.CompactionResult
+      }
+    | undefined
   let announcement: Fiber.Fiber<void> | undefined
   const fencedRunners = new WeakSet<AgentSession['extensionRunner']>()
   const takePublication = () => {
@@ -328,43 +353,67 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
     const job =
       state.phase === 'preparing' || state.phase === 'ready'
         ? state.job
-        : (publication?.job ?? pendingCommit?.job)
+        : (publication?.job ?? pendingCommit?.job ?? pendingHandoff?.job)
     if (state.phase === 'preparing' || state.phase === 'ready') state.job.controller.abort()
     state = { phase }
     const committed = pendingCommit
     pendingCommit = undefined
-    if (
-      job &&
-      !(
-        committed?.job === job &&
-        job.session.sessionManager.getBranch().some(entry => matchesCommit(entry, committed.entry))
-      )
-    )
-      endPreparation(job, { kind: 'discarded', reason })
+    const handed = pendingHandoff
+    pendingHandoff = undefined
+    if (job) runSync(Deferred.succeed(job.settled, undefined))
+    let committedTarget:
+      | Pick<CompactionEntryDraft, 'summary' | 'firstKeptEntryId' | 'details'>
+      | undefined
+    if (job !== undefined) {
+      if (committed?.job === job) committedTarget = committed.entry
+      else if (handed?.job === job) committedTarget = handed.result
+    }
+    const committedEntry =
+      job !== undefined && committedTarget !== undefined
+        ? job.session.sessionManager
+            .getBranch()
+            .findLast(entry => matchesCommit(entry, committedTarget))
+        : undefined
+    if (job) {
+      if (committedEntry)
+        endPreparation(job, {
+          kind: 'applied',
+          placement: 'boundary',
+          entryId: committedEntry.id,
+        })
+      else endPreparation(job, { kind: 'discarded', reason })
+    }
     if (phase === 'closed' && session) record(session, { runId, kind: 'detached' })
   }
 
   const valid = (
     job: Preparation,
     entries = job.session.sessionManager.buildSessionProjection().entries,
-    branch = job.session.sessionManager.getBranch()
+    branch = job.session.sessionManager.getBranch(),
+    allowCompacting = false
   ): boolean => {
     if (session !== job.session || generation !== job.generation || job.controller.signal.aborted)
       return false
-    if (!job.session.autoCompactionEnabled || job.session.isCompacting) return false
+    if (!job.session.autoCompactionEnabled || (!allowCompacting && job.session.isCompacting))
+      return false
     if (!job.branchIds.every((id, index) => branch[index]?.id === id)) return false
     if (branch.slice(job.branchIds.length).some(entry => entry.type === 'compaction')) return false
     const current = fingerprint(entries, job.projection.length)
     return job.projection.every((value, index) => current[index] === value)
   }
 
-  const belowNativeThreshold = (active: AgentSession, boundary?: BoundaryState): boolean => {
+  const tokensForApplication = (
+    active: AgentSession,
+    result: Native.CompactionResult,
+    boundary?: BoundaryState
+  ): number | undefined => {
     const loaded = internals
-    if (loaded === undefined) return false
+    if (loaded === undefined) return undefined
     const { native, virtual } = loaded
     const { model } = active
-    if (!model) return false
+    if (!model) return undefined
     const settings = active.settingsManager.getCompactionSettings(model)
+    if (!settings.enabled) return undefined
     const branch = active.sessionManager.getBranch()
     const projection = active.sessionManager.buildSessionProjection()
     if (boundary) {
@@ -377,35 +426,50 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
           .map(entry => entry.sourceEntry)
       )
     }
-    const window = virtual.isVirtualModel(model)
-      ? (active.getContextUsage()?.contextWindow ?? model.contextWindow)
-      : model.contextWindow
-    return (
-      settings.enabled &&
-      native.estimateProjectedContextTokens(projection, branch).tokens <=
-        window - settings.reserveTokens
-    )
-  }
-
-  const applyIdle = () => {
-    const loaded = internals
-    const ready = state
-    if (loaded === undefined || ready.phase !== 'ready' || !ready.job.session.isIdle) return
-    const { native, virtual } = loaded
-    const active = ready.job.session
-    const branch = active.sessionManager.getBranch()
-    const projection = active.sessionManager.buildSessionProjection()
-    const { model } = active
-    if (!model || !valid(ready.job, projection.entries, branch)) {
-      invalidate('dormant', 'stale-context')
-      return
-    }
-    const settings = active.settingsManager.getCompactionSettings(model)
+    const stopReason = latestAssistantStopReason(projection.messages)
+    if (stopReason === 'length' || stopReason === 'error') return undefined
     const tokensBefore = native.estimateProjectedContextTokens(projection, branch).tokens
     const window = virtual.isVirtualModel(model)
       ? (active.getContextUsage()?.contextWindow ?? model.contextWindow)
       : model.contextWindow
-    if (!settings.enabled || tokensBefore > window - settings.reserveTokens) {
+    if (tokensBefore > window) return undefined
+    const threshold = window - settings.reserveTokens
+    if (tokensBefore <= threshold) return tokensBefore
+    const keptIndex = projection.entries.findIndex(
+      entry => entry.sourceEntry.id === result.firstKeptEntryId
+    )
+    if (keptIndex === -1) return undefined
+    const postMessages: AgentSession['messages'][number][] = [
+      ...projection.messages.filter(message => message.role === 'system'),
+      {
+        role: 'compactionSummary',
+        summary: result.summary,
+        tokensBefore,
+        timestamp: 0,
+      },
+      ...projection.entries
+        .slice(keptIndex)
+        .flatMap(entry => entry.messages.filter(message => message.role !== 'system')),
+    ]
+    const keptTokens = native.estimateProjectedContextTokens(
+      { ...projection, entries: [], messages: postMessages },
+      []
+    ).tokens
+    return keptTokens <= threshold ? tokensBefore : undefined
+  }
+
+  const applyIdle = () => {
+    const ready = state
+    if (internals === undefined || ready.phase !== 'ready' || !ready.job.session.isIdle) return
+    const active = ready.job.session
+    const branch = active.sessionManager.getBranch()
+    const projection = active.sessionManager.buildSessionProjection()
+    if (!valid(ready.job, projection.entries, branch)) {
+      invalidate('dormant', 'stale-context')
+      return
+    }
+    const tokensBefore = tokensForApplication(active, ready.result)
+    if (tokensBefore === undefined) {
       invalidate('dormant', 'stale-context')
       return
     }
@@ -432,26 +496,13 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
           try: () =>
             active.modelRuntime.resolveModel(job.model, api.convertToLlm(job.messages), {
               reason: 'direct',
-              thinkingLevel: job.thinkingLevel,
+              thinkingLevel: 'off',
               signal,
             }),
           catch: inferenceFailure,
         })
-      : { model: job.model, thinkingLevel: job.thinkingLevel }
-    const auth = yield* Effect.tryPromise({
-      try: () => active.modelRuntime.getAuth(route.model, { signal }),
-      catch: inferenceFailure,
-    }).pipe(Effect.orElseSucceed(() => undefined))
+      : { model: job.model }
     if (signal.aborted) return
-    const model = auth?.auth.baseUrl ? { ...route.model, baseUrl: auth.auth.baseUrl } : route.model
-    const headers =
-      auth?.auth.headers === undefined
-        ? undefined
-        : Object.fromEntries(
-            Object.entries(auth.auth.headers).filter(
-              (entry): entry is [string, string] => entry[1] !== null
-            )
-          )
     const stream: Stream = async (requestModel, context, options) => {
       if (signal.aborted || generation !== job.generation)
         throw new Error('Background compaction cancelled')
@@ -482,24 +533,61 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
       )
       return response
     }
-    const result = yield* Effect.tryPromise({
-      try: () =>
-        native.compact(
-          job.preparation,
-          model,
-          auth?.auth.apiKey,
-          headers,
-          undefined,
-          signal,
-          route.thinkingLevel,
-          stream,
-          auth?.env,
-          job.retry
-        ),
-      catch: inferenceFailure,
-    })
+    const runCompact = (preparation: Native.CompactionPreparation) =>
+      Effect.tryPromise({
+        try: () =>
+          native.compact(
+            preparation,
+            route.model,
+            undefined,
+            undefined,
+            undefined,
+            signal,
+            'off',
+            stream,
+            undefined,
+            job.retry
+          ),
+        catch: inferenceFailure,
+      })
+    let result: Native.CompactionResult
+    if (
+      job.preparation.isSplitTurn &&
+      job.preparation.turnPrefixMessages.length > 0 &&
+      job.preparation.messagesToSummarize.length > 0
+    ) {
+      const abortBoth = () =>
+        Effect.sync(() => {
+          job.controller.abort()
+        })
+      const [historyResult, turnResult] = yield* Effect.all(
+        [
+          runCompact({
+            ...job.preparation,
+            isSplitTurn: false,
+            turnPrefixMessages: [],
+            fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+          }).pipe(Effect.tapError(abortBoth)),
+          runCompact({
+            ...job.preparation,
+            messagesToSummarize: [],
+            previousSummary: undefined,
+          }).pipe(Effect.tapError(abortBoth)),
+        ],
+        { concurrency: 2 }
+      )
+      if (!turnResult.summary.startsWith(NO_PRIOR_HISTORY))
+        return yield* inferenceFailure('Unexpected split-turn summary prefix')
+      result = {
+        ...turnResult,
+        summary: `${historyResult.summary}${turnResult.summary.slice(NO_PRIOR_HISTORY.length)}`,
+      }
+    } else {
+      result = yield* runCompact(job.preparation)
+    }
     if (state.phase !== 'preparing' || state.job !== job) return
-    if (!valid(job)) {
+    const thresholdCompacting = handoffJob === job || nativeSpan?.reason === 'threshold'
+    if (!valid(job, undefined, undefined, thresholdCompacting)) {
       invalidate('dormant', 'stale-context')
       return
     }
@@ -517,7 +605,8 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
       })
     }
     state = { phase: 'ready', job, result }
-    applyIdle()
+    yield* Deferred.succeed(job.settled, result)
+    if (!thresholdCompacting) applyIdle()
   })
 
   const ensureInternals = () => {
@@ -565,7 +654,7 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
       const quickTokens = fastProjectedTokens(active, native)
       if (
         quickTokens !== undefined &&
-        (quickTokens <= threshold - ADVANCE_TOKENS || quickTokens > threshold)
+        (quickTokens <= threshold - advanceWindow(threshold) || quickTokens > threshold)
       )
         return
     }
@@ -576,7 +665,7 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
       ? (active.getContextUsage()?.contextWindow ?? model.contextWindow)
       : model.contextWindow
     const threshold = window - settings.reserveTokens
-    if (tokens <= threshold - ADVANCE_TOKENS || tokens > threshold) return
+    if (tokens <= threshold - advanceWindow(threshold) || tokens > threshold) return
     const projected = fingerprint(projection.entries)
     const key = JSON.stringify([model.provider, model.id, settings, projected])
     if (key === lastAttempt) return
@@ -600,9 +689,9 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
       branchIds: branch.map(entry => entry.id),
       projection: projected,
       controller: new AbortController(),
+      settled: runSync(Deferred.make<Native.CompactionResult | undefined>()),
       preparation: shallowPreparation(preparation),
       model: { ...model },
-      thinkingLevel: active.thinkingLevel,
       messages: virtual.isVirtualModel(model) ? [...projection.messages] : [],
       retry: active.settingsManager.getRetrySettings(),
       stream: active.agent.streamFunction,
@@ -624,7 +713,8 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
               endPreparation(job, { kind: 'discarded', reason: 'failure' })
             }
           })
-        )
+        ),
+        Effect.ensuring(Deferred.succeed(job.settled, undefined))
       )
     )
   }
@@ -634,11 +724,15 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
       invalidate('suspended', event.outcome === 'aborted' ? 'abort' : 'failure')
       return
     }
+    if (latestAssistantStopReason(event.context.contextMessages) === 'length') {
+      invalidate('dormant', 'stale-context')
+      return
+    }
     const ready = state
     if (ready.phase !== 'ready') return
     if (
       !valid(ready.job, event.context.contextEntries) ||
-      !belowNativeThreshold(ready.job.session, event)
+      tokensForApplication(ready.job.session, ready.result, event) === undefined
     ) {
       invalidate('dormant', 'stale-context')
       return
@@ -650,7 +744,7 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
       firstKeptEntryId: ready.result.firstKeptEntryId,
       details: ready.result.details,
     }
-    publication = { entry, job: ready.job }
+    publication = { entry, job: ready.job, result: ready.result }
     return { entries: [...event.entries, entry] }
   }
 
@@ -692,7 +786,12 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
           const context = yield* Effect.promise(() => Promise.resolve(buildContext(entries)))
           if (
             valid(proposed.job, context.contextEntries) &&
-            belowNativeThreshold(active, { ...event, entries, context, continue: result.continue })
+            tokensForApplication(active, proposed.result, {
+              ...event,
+              entries,
+              context,
+              continue: result.continue,
+            }) !== undefined
           )
             return result
           endPreparation(proposed.job, { kind: 'discarded', reason: 'stale-context' })
@@ -726,9 +825,77 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
       removeInput?.()
       removeInput = undefined
     })
-    pi.on('session_before_compact', event => {
-      invalidate(event.reason === 'manual' ? 'suspended' : 'dormant', 'superseded')
+    pi.on('session_before_compact', async event => {
       inheritFiles(event.preparation, event.branchEntries)
+      if (event.reason !== 'threshold') {
+        invalidate(event.reason === 'manual' ? 'suspended' : 'dormant', 'superseded')
+        return
+      }
+      const active = session
+      if (!active || (state.phase !== 'preparing' && state.phase !== 'ready')) return
+      const { job } = state
+      if (!valid(job, undefined, event.branchEntries, true)) {
+        invalidate('dormant', 'stale-context')
+        return
+      }
+      const onAbort = () => {
+        if ((state.phase === 'preparing' || state.phase === 'ready') && state.job === job)
+          invalidate('dormant', 'abort')
+      }
+      if (event.signal.aborted) {
+        onAbort()
+        return
+      }
+      event.signal.addEventListener('abort', onAbort, { once: true })
+      handoffJob = job
+      try {
+        const result =
+          state.phase === 'ready'
+            ? state.result
+            : await Effect.runPromiseWith(services)(Deferred.await(job.settled))
+        if (
+          result === undefined ||
+          event.signal.aborted ||
+          state.phase !== 'ready' ||
+          state.job !== job
+        ) {
+          if ((state.phase === 'preparing' || state.phase === 'ready') && state.job === job)
+            invalidate('dormant', event.signal.aborted ? 'abort' : 'stale-context')
+          return
+        }
+        if (
+          !valid(job, undefined, undefined, true) ||
+          tokensForApplication(active, result) === undefined
+        ) {
+          invalidate('dormant', 'stale-context')
+          return
+        }
+        state = { phase: 'dormant' }
+        pendingHandoff = { job, result }
+        return {
+          compaction: {
+            summary: result.summary,
+            firstKeptEntryId: result.firstKeptEntryId,
+            tokensBefore: event.preparation.tokensBefore,
+            details: result.details,
+          },
+        }
+      } finally {
+        event.signal.removeEventListener('abort', onAbort)
+        if (handoffJob === job) handoffJob = undefined
+      }
+    })
+    pi.on('session_compact', event => {
+      const handed = pendingHandoff
+      if (!handed) return
+      if (event.fromExtension && matchesCommit(event.compactionEntry, handed.result)) {
+        pendingHandoff = undefined
+        endPreparation(handed.job, {
+          kind: 'applied',
+          placement: 'boundary',
+          entryId: event.compactionEntry.id,
+        })
+      }
     })
     pi.on('turn_end', boundary)
     pi.on('agent_before_settle', boundary)
@@ -770,7 +937,8 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
     }
     unsubscribe = active.subscribe(event => {
       if (event.type === 'compaction_start') {
-        invalidate(event.reason === 'manual' ? 'suspended' : 'dormant', 'superseded')
+        if (event.reason !== 'threshold')
+          invalidate(event.reason === 'manual' ? 'suspended' : 'dormant', 'superseded')
         nativeSpan = {
           id: Schema.decodeSync(NativeSpanId)(randomUUID()),
           startedAt: performance.now(),
@@ -780,6 +948,21 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
       } else if (event.type === 'compaction_end') {
         const span = nativeSpan
         nativeSpan = undefined
+        const handed = pendingHandoff
+        if (handed) {
+          pendingHandoff = undefined
+          endPreparation(handed.job, {
+            kind: 'discarded',
+            reason: event.aborted ? 'abort' : 'boundary-rejected',
+          })
+        } else if (
+          span?.reason === 'threshold' &&
+          (state.phase === 'preparing' || state.phase === 'ready')
+        ) {
+          if (event.result) invalidate('dormant', 'superseded')
+          else if (event.aborted) invalidate('dormant', 'abort')
+          else if (state.phase === 'ready') observe(applyIdle)
+        }
         const unsuccessful = event.aborted ? 'aborted' : 'failed'
         if (span && span.reason === event.reason)
           record(active, {
@@ -807,11 +990,12 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
         if (state.phase === 'preparing')
           updateActivity(state.job, event.type === 'agent_start', performance.now())
       } else if (event.type === 'turn_end') {
-        if (
-          event.message.role === 'assistant' &&
-          (event.message.stopReason === 'aborted' || event.message.stopReason === 'error')
-        )
-          invalidate('suspended', event.message.stopReason === 'aborted' ? 'abort' : 'failure')
+        if (event.message.role === 'assistant' && event.message.stopReason === 'aborted')
+          invalidate('suspended', 'abort')
+        else if (event.message.role === 'assistant' && event.message.stopReason === 'error')
+          invalidate('suspended', 'failure')
+        else if (event.message.role === 'assistant' && event.message.stopReason === 'length')
+          invalidate('dormant', 'stale-context')
         else observe(schedule)
       } else if (event.type === 'agent_settled') observe(applyIdle)
     })

@@ -10,9 +10,9 @@ Esc or programmatic abort cancels pending preparation and discards a ready summa
 
 ## What happens to context
 
-Preparation begins ahead of Pi's native blocking threshold when there is a valid cut. At most one preparation runs per session. Native compaction takes precedence if the blocking threshold is reached.
+Preparation begins ahead of Pi's native blocking threshold when there is a valid cut, running summarization with thinking disabled (`off`) without changing the lead's or any child's effort. At most one preparation runs per session.
 
-A ready summary applies at the first safe turn or settle boundary, or immediately while idle without a model request. The selected recent history and messages added during preparation remain verbatim. Raw conversation history stays stored.
+A ready summary applies at the first safe turn or settle boundary, or immediately while idle without a model request. If a turn crosses Pi's native threshold but still fits the context window, a ready summary applies when the compacted context fits under the threshold. A preparation still running at that point finishes and becomes the summary for Pi's threshold compaction. If it fails or becomes stale, Pi summarizes natively; cancelling that compaction also cancels the preparation. Manual `/compact` and overflow recovery supersede background preparation immediately. The selected recent history and messages added during preparation remain verbatim. Raw conversation history stays stored.
 
 Loaded extensions observe applied summaries before the next model request, so their view of history stays current. Discarded preparations send no notification. Background preparation does not show Pi's blocking-compaction UI.
 

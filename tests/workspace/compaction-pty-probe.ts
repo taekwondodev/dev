@@ -152,31 +152,41 @@ const readyResults = (sessions: Pi.SessionManager) =>
     ).length
 let closed = false
 try {
+  const cancelRequests = (startIndex: number) => {
+    const batch = held.slice(startIndex)
+    assert.ok(batch.length >= 1 && batch.length <= 2)
+    for (const item of batch) {
+      assert.equal(item.signal, batch[0]?.signal)
+      assert.equal(item.signal?.aborted, true)
+      item.finish()
+    }
+    return held.length
+  }
   const idle = await summary(0)
   await runtime.session.waitForIdle()
   assert.equal(runtime.session.isIdle, true)
   process.stdout.write('\nDEV_COMPACTION_IDLE_ESCAPE\n')
   await waitFor('real idle Escape', () => (escapes >= 1 ? true : undefined), { intervalMs: 10 })
   assert.equal(idle.signal?.aborted, true)
-  idle.finish()
+  const idleRequests = cancelRequests(0)
   await noLateCompaction('the escaped idle summary', manager)
-  assert.equal(held.length, 1)
+  assert.equal(held.length, idleRequests)
   assert.equal(ordinaryRequests, 1)
 
+  const readyStart = held.length
   await runtime.session.prompt(recent)
-  const ready = await summary(1)
+  const ready = await summary(readyStart)
   holdOrdinary = true
   const active = runtime.session.prompt('Continue while the summary is ready.')
   await waitFor('active streamed response', () => (ordinaryRequests === 3 ? true : undefined), {
     intervalMs: 10,
   })
-  const readyIndex = held.length
   const readyBefore = readyResults(manager)
   const isReady = () => (readyResults(manager) > readyBefore ? true : undefined)
   ready.finish()
   const split = await waitFor(
     'the summary to be ready or to request its split turn',
-    () => held[readyIndex] ?? (isReady() ? null : undefined),
+    () => held[readyStart + 1] ?? (isReady() ? null : undefined),
     { intervalMs: 10 }
   )
   if (split !== null) {
@@ -203,39 +213,36 @@ try {
   holdOrdinary = false
   const reloadIndex = held.length
   await runtime.session.prompt(recent)
-  const reloading = await summary(reloadIndex)
+  await summary(reloadIndex)
   await runtime.session.reload()
-  assert.equal(reloading.signal?.aborted, true)
-  reloading.finish()
+  const reloadRequests = cancelRequests(reloadIndex)
   await noLateCompaction('the summary cancelled by reload', manager)
-  assert.equal(held.length, reloadIndex + 1)
+  assert.equal(held.length, reloadRequests)
 
   const replacementIndex = held.length
   await runtime.session.prompt(recent)
-  const replacing = await summary(replacementIndex)
+  await summary(replacementIndex)
   await runtime.newSession()
-  assert.equal(replacing.signal?.aborted, true)
-  replacing.finish()
+  const replacementRequests = cancelRequests(replacementIndex)
   await noLateCompaction(
     'the summary cancelled by a new session',
     manager,
     runtime.session.sessionManager
   )
-  assert.equal(held.length, replacementIndex + 1)
+  assert.equal(held.length, replacementRequests)
 
   const shutdownIndex = held.length
   seed(runtime.session.sessionManager)
   runtime.session.refreshContext()
   await runtime.session.prompt(recent)
-  const shuttingDown = await summary(shutdownIndex)
+  await summary(shutdownIndex)
   const finalManager = runtime.session.sessionManager
   mode.stop('transcript')
   await opened.close()
   closed = true
-  assert.equal(shuttingDown.signal?.aborted, true)
-  shuttingDown.finish()
+  const shutdownRequests = cancelRequests(shutdownIndex)
   await noLateCompaction('the summary cancelled by shutdown', finalManager)
-  assert.equal(held.length, shutdownIndex + 1)
+  assert.equal(held.length, shutdownRequests)
   assert.equal(ordinaryRequests, 6)
   assert.equal(runFailure, undefined)
   const stored = [...manager.getEntries(), ...finalManager.getEntries()]
