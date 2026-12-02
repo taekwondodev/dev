@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url'
 import { waitUntil } from '../wait.ts'
 import { awaitCleanupExits, loadInstalledPi, makeClaims } from './workspace-check-support.ts'
 import { openLifecycle } from './workspace-test-lifecycle.ts'
+import { CLEANUP_STAMP_FILE } from '../../src/cleanup-launch.ts'
 import { WorkspaceId } from '../../src/workspace-domain.ts'
 
 const sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'dev-workspace-launcher-tui-')))
@@ -166,6 +167,8 @@ try {
       mkdirSync(dataHome, { mode: 0o700 })
     }
   }
+  if (process.env.LAUNCHER_TUI_CLEANUP !== '1')
+    writeFileSync(join(dataHome, CLEANUP_STAMP_FILE), '')
   if (undeliveredWorktree) {
     writeFileSync(join(worktree, 'undelivered.txt'), 'not integrated\n')
     git(['add', 'undelivered.txt'], worktree)

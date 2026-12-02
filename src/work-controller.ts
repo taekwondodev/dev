@@ -14,7 +14,7 @@ import * as Queue from 'effect/Queue'
 import * as Result from 'effect/Result'
 import * as Semaphore from 'effect/Semaphore'
 import * as Schema from 'effect/Schema'
-import type * as Scope from 'effect/Scope'
+import * as Scope from 'effect/Scope'
 import { createHash, randomUUID } from 'node:crypto'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { closeSync, createWriteStream, openSync, type WriteStream } from 'node:fs'
@@ -130,7 +130,7 @@ type ProcessEvent =
   | { readonly type: 'close'; readonly code: number | null; readonly signal: NodeJS.Signals | null }
 
 interface InProcessAgent {
-  readonly abort: AbortController
+  readonly abort: Effect.Effect<void>
   readonly tracker: ChildProcessTracker
   readonly wake?: Queue.Queue<void, WorkError>
   readonly closeLogs: Effect.Effect<void>
@@ -1726,7 +1726,9 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
         openAgentLogStreams(store.logPath(record.id, 'stdout'), store.logPath(record.id, 'stderr')),
       catch: cause => new WorkError({ message: errorText(cause), cause }),
     })
-    const abort = new AbortController()
+    const abortScope = yield* Scope.make()
+    const signal = yield* Effect.abortSignal.pipe(Scope.provide(abortScope))
+    const abort = Scope.close(abortScope, Exit.void)
     const tracker = makeChildProcessTracker()
     const wake = record.coordinator === true ? yield* Queue.sliding<void, WorkError>(1) : undefined
     job.agent = { abort, tracker, wake, closeLogs: openedLogs.close }
@@ -1749,8 +1751,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       record.id,
       Effect.gen(function* () {
         job.executionReleased = true
-        const coordinator =
-          wake === undefined ? undefined : makeCoordinatorLink(job, wake, abort.signal)
+        const coordinator = wake === undefined ? undefined : makeCoordinatorLink(job, wake, signal)
         const agentRequest = {
           dataHome,
           cwd,
@@ -1772,7 +1773,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
         yield* Effect.forkIn(scope)(
           runPiChild(agentRequest, emit, {
             host: options.host,
-            signal: abort.signal,
+            signal,
             checkWorkspace: checkJobWorkspace(job),
             ensureBrowserOwner: ensureJobBrowser(job),
             coordinator,
@@ -1946,7 +1947,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       yield* Effect.sync(() => abortChild(job.child, gate))
       if (job.agent !== undefined) {
         job.agent.tracker.stopNew()
-        job.agent.abort.abort()
+        yield* job.agent.abort
         yield* job.agent.closeLogs.pipe(Effect.timeoutOption(Duration.millis(500)))
       }
       yield* Effect.ignore(
@@ -2376,7 +2377,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       return yield* Deferred.await(job.settled)
     }
     agent.tracker.stopNew()
-    agent.abort.abort()
+    yield* agent.abort
     let observationError: string | undefined
     const termFailure = yield* agent.tracker.signalAll('SIGTERM')
     if (termFailure !== undefined) {
