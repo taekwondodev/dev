@@ -4,7 +4,12 @@ import { basename, delimiter, isAbsolute, join, resolve } from 'node:path'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
 import { errorText } from './error-text.ts'
-import { WorkspaceError, type WorkspaceHead } from './workspace-domain.ts'
+import {
+  invalid,
+  WorkspaceError,
+  type IsolateTarget,
+  type WorkspaceHead,
+} from './workspace-domain.ts'
 import { FileIdentitySchema, observePhysicalIdentities } from './workspace-identity.ts'
 import { GIT_TIMEOUT_MS, gitArguments, gitEnvironment } from './workspace-git-env.ts'
 
@@ -462,14 +467,168 @@ export const worktreeHeads = (repositoryPath: string): ReadonlyMap<string, Works
 export const removeWorktree = (repositoryPath: string, path: string): GitResult =>
   gitResult(repositoryPath, ['worktree', 'remove', '--force', '--', path])
 
-export const addDetachedWorktree = (
+export const checkoutHead = (checkoutPath: string): WorkspaceHead | undefined => {
+  const branch = gitResult(checkoutPath, ['symbolic-ref', '--quiet', 'HEAD'])
+  if (branch.status === 0) {
+    const ref = branch.stdout.trim()
+    if (ref.startsWith(BRANCH_PREFIX) && ref.length > BRANCH_PREFIX.length)
+      return { kind: 'branch', name: ref.slice(BRANCH_PREFIX.length) }
+  }
+  const commit = gitResult(checkoutPath, ['rev-parse', '--verify', '--quiet', 'HEAD'])
+  if (commit.status !== 0) return undefined
+  const sha = commit.stdout.trim()
+  if (sha.length === 0) return undefined
+  const subject = commitSubjects(checkoutPath, [sha]).get(sha)
+  return subject === undefined
+    ? { kind: 'detached', commit: sha }
+    : { kind: 'detached', commit: sha, subject }
+}
+
+export type ManagedWorktreePlan =
+  | { readonly mode: 'detached'; readonly commit: string }
+  | { readonly mode: 'branch'; readonly branch: string; readonly commit: string }
+  | { readonly mode: 'new-branch'; readonly branch: string; readonly commit: string }
+
+const assertValidBranchName = (repositoryPath: string, name: string, label: string): void => {
+  if (name.length === 0 || name.includes('\0') || name.startsWith('-') || name === 'HEAD')
+    invalid(`Invalid ${label} name: ${name}`)
+  const checked = gitResult(repositoryPath, ['check-ref-format', '--branch', name])
+  if (checked.status !== 0 || checked.stdout.trim() !== name)
+    invalid(`Invalid ${label} name: ${name}`)
+  const refChecked = gitResult(repositoryPath, ['check-ref-format', `refs/heads/${name}`])
+  if (refChecked.status !== 0) invalid(`Invalid ${label} name: ${name}`)
+}
+
+const checkedOutBranchPath = (repositoryPath: string, branch: string): string | undefined => {
+  for (const entry of listedWorktrees(repositoryPath).split('\0\0')) {
+    const fields = entry.split('\0')
+    const rawPath = fields.find(field => field.startsWith('worktree '))?.slice('worktree '.length)
+    const head = listedHead(fields)
+    if (rawPath === undefined || head === undefined) continue
+    if (head.kind !== 'branch' || head.name !== branch) continue
+    try {
+      return realpathSync(rawPath)
+    } catch {
+      return rawPath
+    }
+  }
+  return undefined
+}
+
+const localBranchNames = (repositoryPath: string): readonly string[] => {
+  const listed = gitResult(repositoryPath, [
+    'for-each-ref',
+    '--format=%(refname:lstrip=2)',
+    'refs/heads',
+  ])
+  if (listed.status !== 0)
+    throw gitBlocked(`Git could not list local branches: ${failureText(listed)}`)
+  return listed.stdout.split('\n').filter(line => line.length > 0)
+}
+
+const resolveCommitRef = (repositoryPath: string, ref: string, label: string): string => {
+  if (ref.length === 0 || ref.includes('\0') || ref.startsWith('-'))
+    invalid(`Invalid ${label}: ${ref}`)
+  const resolved = gitResult(repositoryPath, [
+    'rev-parse',
+    '--verify',
+    '--end-of-options',
+    `${ref}^{commit}`,
+  ])
+  if (resolved.status !== 0) invalid(`Cannot resolve ${label}: ${ref}`)
+  const sha = resolved.stdout.trim()
+  if (sha.length === 0) invalid(`Cannot resolve ${label}: ${ref}`)
+  return sha
+}
+
+export const resolveIsolatePlan = (
+  source: GitWorkspace,
+  target: IsolateTarget | undefined
+): ManagedWorktreePlan => {
+  if (target?.branch !== undefined && (target.newBranch !== undefined || target.from !== undefined))
+    invalid('Cannot combine branch with newBranch or from')
+  if (target?.branch !== undefined) {
+    assertValidBranchName(source.path, target.branch, 'branch')
+    const resolved = gitResult(source.path, [
+      'rev-parse',
+      '--verify',
+      '--end-of-options',
+      `refs/heads/${target.branch}^{commit}`,
+    ])
+    if (resolved.status !== 0)
+      invalid(
+        `Local branch does not exist: ${target.branch}. Use newBranch to create it, or pass from with a commit or remote ref.`
+      )
+    const commit = resolved.stdout.trim()
+    if (commit.length === 0) invalid(`Cannot resolve local branch: ${target.branch}`)
+    const checkedOutAt = checkedOutBranchPath(source.path, target.branch)
+    if (checkedOutAt !== undefined)
+      throw gitBlocked(
+        `Branch ${target.branch} is already checked out at ${checkedOutAt}. Omit branch for a detached worktree, or pass newBranch with from.`
+      )
+    return { mode: 'branch', branch: target.branch, commit }
+  }
+  if (target?.newBranch !== undefined) {
+    assertValidBranchName(source.path, target.newBranch, 'newBranch')
+    for (const existing of localBranchNames(source.path)) {
+      if (existing === target.newBranch)
+        invalid(
+          `Branch ${target.newBranch} already exists. Pass branch: "${target.newBranch}" to check it out, or choose another newBranch name.`
+        )
+      if (
+        existing.startsWith(`${target.newBranch}/`) ||
+        target.newBranch.startsWith(`${existing}/`)
+      )
+        invalid(
+          `Branch name ${target.newBranch} conflicts with existing branch ${existing}. Choose another newBranch name.`
+        )
+    }
+    const commit =
+      target.from === undefined
+        ? currentCommit(source)
+        : resolveCommitRef(source.path, target.from, 'start ref')
+    return { mode: 'new-branch', branch: target.newBranch, commit }
+  }
+  if (target?.from !== undefined)
+    return { mode: 'detached', commit: resolveCommitRef(source.path, target.from, 'start ref') }
+  return { mode: 'detached', commit: currentCommit(source) }
+}
+
+export const addManagedWorktree = (
   source: GitWorkspace,
   destination: string,
-  commit: string
-): GitWorkspace => {
+  plan: ManagedWorktreePlan
+): { readonly git: GitWorkspace; readonly head: WorkspaceHead } => {
   if (!isAbsolute(destination) || basename(destination).length === 0)
     throw gitBlocked('Managed worktree destination must be an absolute path')
-  git(source.path, ['-c', 'checkout.workers=6', 'worktree', 'add', '--detach', destination, commit])
+  switch (plan.mode) {
+    case 'detached':
+      git(source.path, [
+        '-c',
+        'checkout.workers=6',
+        'worktree',
+        'add',
+        '--detach',
+        destination,
+        plan.commit,
+      ])
+      break
+    case 'branch':
+      git(source.path, ['-c', 'checkout.workers=6', 'worktree', 'add', destination, plan.branch])
+      break
+    case 'new-branch':
+      git(source.path, [
+        '-c',
+        'checkout.workers=6',
+        'worktree',
+        'add',
+        '-b',
+        plan.branch,
+        destination,
+        plan.commit,
+      ])
+      break
+  }
   const created = canonicalGitWorkspace(destination)
   if (
     created.path !== resolve(destination) ||
@@ -478,8 +637,21 @@ export const addDetachedWorktree = (
     created.commonIdentity.volumeUuid !== source.commonIdentity.volumeUuid ||
     created.commonIdentity.inode !== source.commonIdentity.inode ||
     created.objectFormat !== source.objectFormat ||
-    created.head !== commit
+    created.head !== plan.commit
   )
     throw gitBlocked(`Git created a different worktree than requested: ${destination}`)
-  return created
+  if (plan.mode !== 'detached') {
+    const actualRef = git(destination, ['symbolic-ref', 'HEAD']).trim()
+    const expectedRef = `${BRANCH_PREFIX}${plan.branch}`
+    if (actualRef !== expectedRef)
+      throw gitBlocked(`Git checked out ${actualRef || 'detached HEAD'} instead of ${expectedRef}`)
+    return { git: created, head: { kind: 'branch', name: plan.branch } }
+  }
+  return { git: created, head: { kind: 'detached', commit: plan.commit } }
 }
+
+export const addDetachedWorktree = (
+  source: GitWorkspace,
+  destination: string,
+  commit: string
+): GitWorkspace => addManagedWorktree(source, destination, { mode: 'detached', commit }).git

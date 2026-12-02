@@ -4,6 +4,7 @@ import { resolve } from 'node:path'
 import {
   allocateDelegatedWorkspace,
   isolateContendedWriter,
+  isolateLeadWorkspace,
   type AllocationSweep,
 } from './workspace-allocation.ts'
 import {
@@ -33,6 +34,8 @@ import {
   WorkspaceError,
   sameExecution,
   sameGrant,
+  type IsolateResult,
+  type IsolateTarget,
   type PausedAuthorization,
   type PausedTask,
   type PausedTaskDecision,
@@ -350,6 +353,24 @@ export const authorizeWriter = (
       reply: { kind: 'paused', task: describePausedTask(source, holder, uses) },
     }
   })
+
+export const isolateWorkspace = (
+  authority: WorkspaceAuthority,
+  attachment: AttachmentHandle,
+  target: IsolateTarget | undefined,
+  sweep: AllocationSweep
+): IsolateResult => {
+  assertAdmitting(authority, attachment)
+  const source = currentSource(authority, attachment.state)
+  return isolateLeadWorkspace(
+    authority,
+    attachment.state,
+    source,
+    source.binding.taskId ?? newId(),
+    target,
+    sweep
+  )
+}
 
 export const authorizeScopedWithin = (
   authority: WorkspaceAuthority,

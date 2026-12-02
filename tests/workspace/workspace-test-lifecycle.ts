@@ -11,6 +11,8 @@ import { errorText } from '../../src/error-text.ts'
 import { INSTALLATION_ROOT } from '../../src/installation-root.ts'
 import {
   WorkspaceError,
+  type IsolateResult,
+  type IsolateTarget,
   type PausedTaskDecision,
   type PublicationReference,
   type SweepReceipt,
@@ -116,6 +118,7 @@ export interface TestAttachment {
   authorize(operation: WorkspaceOperation): Promise<WorkspaceAuthorization>
   authorizeWriter(operation: WriteOperation, paused: PausedTaskDecision): Promise<WriterAdmission>
   select(selection: WorkspaceSelection): Promise<WorkspaceHandoff>
+  isolate(target?: IsolateTarget): Promise<IsolateResult>
   reportExecution(
     grant: WorkspaceGrant,
     fact: WorkspaceExecutionFact
@@ -160,6 +163,7 @@ const promisedAttachment = (attachment: WorkspaceAttachment): TestAttachment => 
   authorizeWriter: (operation, paused) =>
     Effect.runPromise(attachment.authorizeWriter(operation, paused)),
   select: selection => Effect.runPromise(attachment.select(selection)),
+  isolate: target => Effect.runPromise(attachment.isolate(target)),
   reportExecution: (grant, fact) => Effect.runPromise(attachment.reportExecution(grant, fact)),
   handoff: (transition, replace) =>
     Effect.runPromise(

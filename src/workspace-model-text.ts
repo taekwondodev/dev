@@ -10,6 +10,7 @@ import type {
   SweepReceipt,
   SweepRow,
   WorkspaceAssessment,
+  WorkspaceHead,
   WorkspaceId,
   WorkspaceView,
 } from './workspace-domain.ts'
@@ -111,6 +112,8 @@ export interface SwitchDetails {
   readonly workspaceId: WorkspaceId
   readonly cwd: string
   readonly reason: string
+  readonly head?: WorkspaceHead
+  readonly artifactsPath?: string
 }
 
 type ModelObject = Record<string, unknown>

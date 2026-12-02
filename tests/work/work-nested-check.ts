@@ -1451,6 +1451,7 @@ try {
       return base.delegatedCwds
     },
     select: selection => base.select(selection),
+    isolate: target => base.isolate(target),
     handoff: (transition, replace) => base.handoff(transition, replace),
     canContinue: base.canContinue,
     sweeps: base.sweeps,

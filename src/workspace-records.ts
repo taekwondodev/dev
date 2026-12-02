@@ -159,7 +159,11 @@ const TransitionOperationSchema = Schema.Union([
   Schema.Struct({
     ...TransitionOperationFields,
     kind: Schema.Literal('handoff'),
-    reason: Schema.Literals(['isolate-contended-writer', 'explicit-task-resume']),
+    reason: Schema.Literals([
+      'isolate-contended-writer',
+      'explicit-task-resume',
+      'explicit-isolation',
+    ]),
   }),
 ])
 const ReleaseOperationSchema = Schema.Struct({

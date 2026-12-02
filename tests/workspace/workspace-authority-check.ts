@@ -2356,6 +2356,174 @@ try {
   await traversalAttachment.close()
   await traversalLifecycle.close()
 
+  await claim(
+    'explicit isolation allocates detached, branch, and newBranch worktrees, rejects unsafe or conflicting refs, live executions, and checkout filters, retains existing tasks, and reports already-isolated on managed checkouts',
+    async () => {
+      const isoRoot = join(sandbox, 'isolate-authority')
+      const isoRepo = join(sandbox, 'isolate-repo')
+      mkdirSync(isoRepo, { recursive: true })
+      git(['init', '--quiet', '-b', 'main', isoRepo])
+      git(['config', 'user.email', 'isolate@example.invalid'], isoRepo)
+      git(['config', 'user.name', 'Isolate Check'], isoRepo)
+      writeFileSync(join(isoRepo, 'file.txt'), 'base\n')
+      git(['add', 'file.txt'], isoRepo)
+      git(['commit', '--quiet', '-m', 'base'], isoRepo)
+      const baseCommit = git(['rev-parse', 'HEAD'], isoRepo).trim()
+      git(['switch', '--quiet', '-c', 'feature/existing'], isoRepo)
+      writeFileSync(join(isoRepo, 'file.txt'), 'feature\n')
+      git(['add', 'file.txt'], isoRepo)
+      git(['commit', '--quiet', '-m', 'feature'], isoRepo)
+      const featureCommit = git(['rev-parse', 'HEAD'], isoRepo).trim()
+      git(['branch', 'v1', featureCommit], isoRepo)
+      git(['tag', 'v1', baseCommit], isoRepo)
+      git(['switch', '--quiet', '-c', 'filtered-branch'], isoRepo)
+      writeFileSync(join(isoRepo, '.gitattributes'), '*.txt filter=fixture\n')
+      git(['add', '.gitattributes'], isoRepo)
+      git(['commit', '--quiet', '-m', 'filter'], isoRepo)
+      git(['switch', '--quiet', 'main'], isoRepo)
+      const prunableWorktree = join(sandbox, 'prunable-worktree')
+      git(
+        ['worktree', 'add', '--quiet', '-b', 'prunable-branch', prunableWorktree, 'HEAD'],
+        isoRepo
+      )
+      rmSync(prunableWorktree, { recursive: true, force: true })
+      writeFileSync(join(isoRepo, 'uncommitted.txt'), 'keep untouched\n')
+
+      const isoLifecycle = await openLifecycle({ root: isoRoot })
+      try {
+        const a1 = await isoLifecycle.attach({ conversation: conversation('iso-1'), cwd: isoRepo })
+        await expectWorkspaceError(
+          a1.isolate({ branch: 'feature/existing', newBranch: 'other' }),
+          'invalid'
+        )
+        await expectWorkspaceError(
+          a1.isolate({ branch: 'feature/existing', from: 'main' }),
+          'invalid'
+        )
+        await expectWorkspaceError(a1.isolate({ branch: '-bad' }), 'invalid')
+        await expectWorkspaceError(a1.isolate({ newBranch: 'HEAD' }), 'invalid')
+        await expectWorkspaceError(a1.isolate({ newBranch: '@{-1}' }), 'invalid')
+        await expectWorkspaceError(a1.isolate({ branch: '@{-1}' }), 'invalid')
+        await expectWorkspaceError(a1.isolate({ branch: 'does-not-exist' }), 'invalid')
+        await expectWorkspaceError(a1.isolate({ branch: 'main' }), 'blocked')
+        await expectWorkspaceError(a1.isolate({ branch: 'prunable-branch' }), 'blocked')
+        await expectWorkspaceError(a1.isolate({ newBranch: 'feature/existing' }), 'invalid')
+        await expectWorkspaceError(a1.isolate({ newBranch: 'feature' }), 'invalid')
+        await expectWorkspaceError(a1.isolate({ newBranch: 'feature/existing/child' }), 'invalid')
+        await expectWorkspaceError(a1.isolate({ newBranch: 'v1' }), 'invalid')
+        await expectWorkspaceError(a1.isolate({ newBranch: 'v1/sub' }), 'invalid')
+        await expectWorkspaceError(a1.isolate({ from: 'no-such-ref' }), 'invalid')
+        await expectWorkspaceError(a1.isolate({ branch: 'filtered-branch' }), 'blocked')
+
+        const onExisting = await a1.isolate({ branch: 'feature/existing' })
+        assert.equal(onExisting.kind, 'handoff')
+        if (onExisting.kind !== 'handoff') throw new Error('Expected handoff')
+        assert.deepEqual(onExisting.handoff.head, { kind: 'branch', name: 'feature/existing' })
+        await a1.handoff(onExisting.handoff, async () => 'confirmed')
+        assert.equal(
+          git(['symbolic-ref', '--short', 'HEAD'], a1.binding.cwd).trim(),
+          'feature/existing'
+        )
+        assert.equal(git(['rev-parse', 'HEAD'], a1.binding.cwd).trim(), featureCommit)
+        assert.equal(existsSync(join(a1.binding.cwd, 'uncommitted.txt')), false)
+        assert.equal(readFileSync(join(isoRepo, 'uncommitted.txt'), 'utf8'), 'keep untouched\n')
+
+        await expectWorkspaceError(a1.isolate({ branch: 'a', newBranch: 'b' }), 'invalid')
+        const already = await a1.isolate({ newBranch: 'ignored' })
+        assert.equal(already.kind, 'already-isolated')
+        if (already.kind !== 'already-isolated') throw new Error('Expected already-isolated')
+        assert.equal(already.path, a1.binding.cwd)
+        assert.deepEqual(already.head, { kind: 'branch', name: 'feature/existing' })
+        await a1.close()
+
+        const a2 = await isoLifecycle.attach({ conversation: conversation('iso-2'), cwd: isoRepo })
+        const onNew = await a2.isolate({ newBranch: 'fix/from-feature', from: 'feature/existing' })
+        assert.equal(onNew.kind, 'handoff')
+        if (onNew.kind !== 'handoff') throw new Error('Expected handoff')
+        assert.deepEqual(onNew.handoff.head, { kind: 'branch', name: 'fix/from-feature' })
+        await a2.handoff(onNew.handoff, async () => 'confirmed')
+        assert.equal(
+          git(['symbolic-ref', '--short', 'HEAD'], a2.binding.cwd).trim(),
+          'fix/from-feature'
+        )
+        assert.equal(git(['rev-parse', 'HEAD'], a2.binding.cwd).trim(), featureCommit)
+        await a2.close()
+
+        const a3 = await isoLifecycle.attach({ conversation: conversation('iso-3'), cwd: isoRepo })
+        const detachedDefault = await a3.isolate()
+        assert.equal(detachedDefault.kind, 'handoff')
+        if (detachedDefault.kind !== 'handoff') throw new Error('Expected handoff')
+        assert.deepEqual(detachedDefault.handoff.head, { kind: 'detached', commit: baseCommit })
+        await a3.handoff(detachedDefault.handoff, async () => 'confirmed')
+        assert.equal(git(['rev-parse', 'HEAD'], a3.binding.cwd).trim(), baseCommit)
+        await a3.close()
+
+        const a4 = await isoLifecycle.attach({ conversation: conversation('iso-4'), cwd: isoRepo })
+        const detachedFrom = await a4.isolate({ from: featureCommit })
+        assert.equal(detachedFrom.kind, 'handoff')
+        if (detachedFrom.kind !== 'handoff') throw new Error('Expected handoff')
+        assert.deepEqual(detachedFrom.handoff.head, { kind: 'detached', commit: featureCommit })
+        await a4.handoff(detachedFrom.handoff, async () => 'confirmed')
+        assert.equal(git(['rev-parse', 'HEAD'], a4.binding.cwd).trim(), featureCommit)
+        await a4.close()
+
+        const a4b = await isoLifecycle.attach({
+          conversation: conversation('iso-4b'),
+          cwd: isoRepo,
+        })
+        const ambiguousBranch = await a4b.isolate({ branch: 'v1' })
+        assert.equal(ambiguousBranch.kind, 'handoff')
+        if (ambiguousBranch.kind !== 'handoff') throw new Error('Expected handoff')
+        assert.deepEqual(ambiguousBranch.handoff.head, { kind: 'branch', name: 'v1' })
+        await a4b.handoff(ambiguousBranch.handoff, async () => 'confirmed')
+        assert.equal(git(['symbolic-ref', 'HEAD'], a4b.binding.cwd).trim(), 'refs/heads/v1')
+        assert.equal(git(['rev-parse', 'HEAD'], a4b.binding.cwd).trim(), featureCommit)
+        await a4b.close()
+
+        const primaryViews = (await isoLifecycle.inspect({ cwd: isoRepo })).filter(
+          view => view.origin === 'pre-existing'
+        )
+        assert.ok(
+          primaryViews.every(view => view.reservationId === undefined),
+          'explicit isolation never reserved the pre-existing checkout'
+        )
+
+        const a5 = await isoLifecycle.attach({ conversation: conversation('iso-5'), cwd: isoRepo })
+        const liveExecution = { ...execution, attemptId: 'iso-live' }
+        const liveWrite = ready(await a5.authorize({ kind: 'write', execution: liveExecution }))
+        const existingTaskId = a5.binding.taskId
+        assert.ok(existingTaskId !== undefined)
+        await a5.reportExecution(liveWrite, { kind: 'launch-intent', execution: liveExecution })
+        await a5.reportExecution(liveWrite, { kind: 'started', inProcess: true })
+        await expectWorkspaceError(a5.isolate(), 'blocked')
+        await a5.reportExecution(liveWrite, {
+          kind: 'quiescent',
+          reason: 'finished',
+          observedEmpty: true,
+        })
+        const retainedTask = await a5.isolate()
+        assert.equal(retainedTask.kind, 'handoff')
+        if (retainedTask.kind !== 'handoff') throw new Error('Expected handoff')
+        assert.equal(retainedTask.handoff.target.taskId, existingTaskId)
+        await a5.handoff(retainedTask.handoff, async () => 'confirmed')
+        assert.equal(a5.binding.taskId, existingTaskId)
+        await a5.close()
+
+        const unbornIso = join(sandbox, 'isolate-unborn')
+        mkdirSync(unbornIso, { recursive: true })
+        git(['init', '--quiet', '-b', 'main', unbornIso])
+        const a6 = await isoLifecycle.attach({
+          conversation: conversation('iso-6'),
+          cwd: unbornIso,
+        })
+        await expectWorkspaceError(a6.isolate(), 'blocked')
+        await a6.close()
+      } finally {
+        await isoLifecycle.close()
+      }
+    }
+  )
+
   console.log(
     JSON.stringify(
       { result: 'passed', checks: passed, authorityRoot: root, fixtureRepository: repo },
