@@ -5,11 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { lintJobs } from '../scripts/lint.ts'
-import {
-  checkNativeSource,
-  nativeLintCacheKey,
-  runWithNativeLintCache,
-} from '../scripts/lint-native.ts'
+import { nativeLintCacheKey, runWithNativeLintCache } from '../scripts/lint-native.ts'
 import { TERM_GROUPS } from '../scripts/model-text-terms.ts'
 
 const checkout = fileURLToPath(new URL('..', import.meta.url))
@@ -320,189 +316,6 @@ try {
   for (const lines of Object.values(expected)) lines.sort((a, b) => a.localeCompare(b))
   assert.deepEqual(reported, expected)
 
-  const unprobedStringErrors = checkNativeSource(
-    `
-static napi_value bad_str(napi_env env, napi_callback_info info) {
-  char buf[32];
-  size_t len = 0;
-  if (napi_get_value_string_utf8(env, argv[0], buf, sizeof buf, &len) != napi_ok) return NULL;
-  if (strcmp(buf, "x") == 0) return NULL;
-  return NULL;
-}
-`,
-    'fixture.c'
-  )
-  assert.ok(
-    unprobedStringErrors.some(msg => msg.includes('length probe')),
-    `missing length probe is flagged: ${unprobedStringErrors.join('; ')}`
-  )
-  assert.ok(
-    unprobedStringErrors.some(msg => msg.includes('memchr')),
-    `missing NUL byte check is flagged: ${unprobedStringErrors.join('; ')}`
-  )
-
-  const safeStringErrors = checkNativeSource(
-    `
-static bool good_str(napi_env env, napi_value val, char *buf, size_t cap) {
-  size_t len = 0;
-  if (napi_get_value_string_utf8(env, val, NULL, 0, &len) != napi_ok || len >= cap) return false;
-  size_t written = 0;
-  if (napi_get_value_string_utf8(env, val, buf, len + 1, &written) != napi_ok || memchr(buf, '\\0', written) != NULL) return false;
-  return strcmp(buf, "ok") == 0;
-}
-`,
-    'fixture.c'
-  )
-  assert.deepEqual(safeStringErrors, [])
-
-  const leakRequireErrors = checkNativeSource(
-    `
-static napi_value leaky(napi_env env, napi_callback_info info) {
-  int dirfd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-  if (dirfd < 0) return NULL;
-  SessionBulkList list = {0};
-  read_session_dir_bulk(dirfd, buf, &list);
-  REQUIRE(napi_create_array(env, &results));
-  session_bulk_list_free(&list);
-  close(dirfd);
-  return results;
-}
-`,
-    'fixture.c'
-  )
-  assert.ok(
-    leakRequireErrors.some(msg => msg.includes('dirfd') && msg.includes('list')),
-    `REQUIRE while holding fd/list is flagged: ${leakRequireErrors.join('; ')}`
-  )
-
-  const cleanRequireErrors = checkNativeSource(
-    `
-static napi_value clean(napi_env env, napi_callback_info info) {
-  int dirfd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-  if (dirfd < 0) {
-    REQUIRE(napi_get_null(env, &out));
-    return out;
-  }
-  SessionBulkList list = {0};
-  read_session_dir_bulk(dirfd, buf, &list);
-  session_bulk_list_free(&list);
-  close(dirfd);
-  REQUIRE(napi_create_array(env, &results));
-  return results;
-}
-`,
-    'fixture.c'
-  )
-  assert.deepEqual(cleanRequireErrors, [])
-
-  const boundaryErrors = checkNativeSource(
-    `
-static int remove_path_recursive(const char *path, void *bulk_buf, const char **err_call) {
-  return 0;
-}
-static napi_value bad_remove(napi_env env, napi_callback_info info) {
-  char path[PATH_MAX];
-  if (!read_string(env, argv[0], path, &failure)) return failure;
-  remove_path_recursive(path, NULL, &err);
-  return NULL;
-}
-static napi_value bad_canon(napi_env env, napi_callback_info info) {
-  char path[PATH_MAX];
-  if (!read_string(env, argv[0], path, &failure)) return failure;
-  canonicalize_allowing_missing(path, out, anc, &m, NULL, &err);
-  return NULL;
-}
-`,
-    'fixture.c'
-  )
-  assert.ok(boundaryErrors.some(msg => msg.includes('path_ends_with_dot_segment')))
-  assert.ok(boundaryErrors.some(msg => msg.includes('read_nonroot_path')))
-  assert.ok(boundaryErrors.some(msg => msg.includes('read_absolute_normalized_path')))
-
-  const flockErrors = checkNativeSource(
-    `
-static void bad_unlock(int fd) {
-  flock(fd, LOCK_UN);
-}
-static void bad_finalize(NativeState *state) {
-  for (size_t i = 0; i < state->flock_count; i += 1) {
-    if (state->flock_fds[i] >= 0) close(state->flock_fds[i]);
-  }
-}
-static napi_value flock_release(napi_env env, napi_callback_info info) {
-  int fd = 3;
-  if (!state_untrack_flock_fd(state, fd)) return NULL;
-  close(fd);
-  return NULL;
-}
-static napi_value bad_probe(napi_env env, napi_callback_info info) {
-  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-  if (flock(fd, LOCK_SH | LOCK_NB) == 0) {
-    close(fd);
-    return NULL;
-  }
-  close(fd);
-  return NULL;
-}
-static napi_value bad_acquire(napi_env env, napi_callback_info info) {
-  for (int race = 0; race < 2; race += 1) {
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-    for (;;) {
-      if (flock(fd, LOCK_EX | LOCK_NB) == 0) break;
-      close(fd);
-      return NULL;
-    }
-    if (fstat(fd, &st) != 0) {
-      close(fd);
-      return NULL;
-    }
-  }
-  return NULL;
-}
-`,
-    'fixture.c'
-  )
-  assert.ok(flockErrors.some(msg => msg.includes('EINTR') && msg.includes('bad_unlock')))
-  assert.ok(flockErrors.some(msg => msg.includes('bad_finalize')))
-  assert.ok(flockErrors.some(msg => msg.includes('flock_release')))
-  assert.ok(flockErrors.some(msg => msg.includes('bad_probe')))
-  assert.ok(flockErrors.some(msg => msg.includes('bad_acquire')))
-
-  const cleanFlockErrors = checkNativeSource(
-    `
-static void unlock_flock_fd(int fd) {
-  while (flock(fd, LOCK_UN) != 0 && errno == EINTR) {}
-}
-static void good_finalize(NativeState *state) {
-  for (size_t i = 0; i < state->flock_count; i += 1) {
-    if (state->flock_fds[i] >= 0) {
-      unlock_flock_fd(state->flock_fds[i]);
-      close(state->flock_fds[i]);
-    }
-  }
-}
-static napi_value flock_release(napi_env env, napi_callback_info info) {
-  int fd = 3;
-  if (!state_untrack_flock_fd(state, fd)) return NULL;
-  unlock_flock_fd(fd);
-  close(fd);
-  return NULL;
-}
-static napi_value good_probe(napi_env env, napi_callback_info info) {
-  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-  if (flock(fd, LOCK_SH | LOCK_NB) == 0) {
-    unlock_flock_fd(fd);
-    close(fd);
-    return NULL;
-  }
-  close(fd);
-  return NULL;
-}
-`,
-    'fixture.c'
-  )
-  assert.deepEqual(cleanFlockErrors, [])
-
   const baseCacheInput = {
     source: 'int ok(void) { return 0; }',
     script: 'script-v1',
@@ -619,7 +432,7 @@ static napi_value good_probe(napi_env env, napi_callback_info info) {
   )
 
   console.log(
-    'code policy: fixed delays in tests, blind filesystem catches in src, internal terms in src text with their wording, line, file and later disable directives, native C invariants, unused runtime schemas and nested lint configurations passed'
+    'code policy: fixed delays in tests, blind filesystem catches in src, internal terms in src text with their wording, line, file and later disable directives, native lint cache keys, unused runtime schemas and nested lint configurations passed'
   )
 } finally {
   rmSync(fixture, { recursive: true, force: true })

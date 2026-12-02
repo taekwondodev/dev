@@ -1,4 +1,3 @@
-import * as ByteSize from 'effect/ByteSize'
 import * as Clock from 'effect/Clock'
 import * as Context from 'effect/Context'
 import * as Effect from 'effect/Effect'
@@ -18,7 +17,7 @@ import {
   openSync,
   unlinkSync,
 } from 'node:fs'
-import { lstat, mkdir, open as openNative, rm } from 'node:fs/promises'
+import { lstat, mkdir, open as openNative, rename, rm } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { systemErrorName } from './error-text.ts'
@@ -546,7 +545,7 @@ const integrityIsGood = (db: DatabaseSync): boolean => {
 const chmodRegularFile = (path: string): void => {
   let descriptor: number | undefined
   try {
-    descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW)
+    descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     const info = fstatSync(descriptor)
     if (!info.isFile()) fail('unsafe-path')
     if ((info.mode & 0o7777) !== 0o600) fchmodSync(descriptor, 0o600)
@@ -622,7 +621,8 @@ const enableWal = Effect.fnUntraced(function* (db: DatabaseSync) {
         if (
           cause instanceof Error &&
           'errcode' in cause &&
-          cause.errcode === 5 &&
+          typeof cause.errcode === 'number' &&
+          (cause.errcode & 255) === 5 &&
           performance.now() < deadline
         )
           return 'retry'
@@ -983,8 +983,41 @@ export class WorkStore extends Context.Service<
             const existing = yield* lstatPath(path)
             if (existing !== undefined && (existing.isSymbolicLink() || !existing.isFile()))
               return yield* persistenceError(new StoreFault({ code: 'unsafe-path' }))
-            yield* fs.writeFileString(path, text, { flag: 'w', mode: 0o600 })
-            yield* fs.chmod(path, 0o600)
+            yield* Effect.tryPromise({
+              try: async () => {
+                const temporary = `${path}.${randomUUID()}.tmp`
+                let handle: Awaited<ReturnType<typeof openNative>> | undefined
+                let renamed = false
+                try {
+                  handle = await openNative(
+                    temporary,
+                    constants.O_WRONLY |
+                      constants.O_CREAT |
+                      constants.O_EXCL |
+                      constants.O_NOFOLLOW,
+                    0o600
+                  )
+                  await handle.writeFile(text, 'utf8')
+                  await handle.chmod(0o600)
+                  await handle.close()
+                  handle = undefined
+                  await rename(temporary, path)
+                  renamed = true
+                } finally {
+                  if (handle !== undefined) {
+                    try {
+                      await handle.close()
+                    } catch {}
+                  }
+                  if (!renamed) {
+                    try {
+                      await rm(temporary, { force: true })
+                    } catch {}
+                  }
+                }
+              },
+              catch: cause => persistenceError(pathFailure(cause)),
+            })
           },
           Effect.mapError(cause =>
             cause instanceof WorkPersistenceError
@@ -1050,6 +1083,15 @@ export class WorkStore extends Context.Service<
                 if (!changed(inserted.changes)) fail('owner-conflict')
                 if (metadata.completedAt !== null) prune(startedAt)
               })
+            ).pipe(
+              Effect.tapError(() =>
+                Effect.ignore(
+                  Effect.tryPromise({
+                    try: () => rm(join(root, id), { recursive: true, force: true }),
+                    catch: () => undefined,
+                  })
+                )
+              )
             )
             authorized.add(id)
             return record
@@ -1216,45 +1258,70 @@ export class WorkStore extends Context.Service<
             limit: number = DEFAULT_LOG_READ_BYTES
           ) {
             const path = logPath(id, stream)
-            const info = yield* lstatPath(path)
-            if (info === undefined)
-              return { available: false, path, reason: 'Log unavailable or expired' }
-            if (info.isSymbolicLink() || !info.isFile())
-              return yield* persistenceError(new StoreFault({ code: 'unsafe-path' }))
-            const file = yield* fs.open(path, { flag: 'r' })
-            const size = Number(ByteSize.toBigInt((yield* file.stat).size))
-            if (!Number.isSafeInteger(size))
-              return yield* persistenceError(new StoreFault({ code: 'invalid-record' }))
-            const start = offset ?? Math.max(0, size - limit)
-            yield* file.seek(BigInt(start), 'start')
-            const buffer = new Uint8Array(Math.min(limit, Math.max(0, size - start)))
-            const bytes = yield* file.read(buffer)
-            const raw = buffer.subarray(0, bytes)
-            let trimStart = 0
-            if (start > 0)
-              while (trimStart < raw.byteLength && ((raw[trimStart] ?? 0) & 192) === 128)
-                trimStart += 1
-            let trimEnd = raw.byteLength
-            if (start + raw.byteLength < size && trimEnd > trimStart) {
-              let lead = trimEnd - 1
-              while (lead > trimStart && ((raw[lead] ?? 0) & 192) === 128) lead -= 1
-              const expected = utf8SequenceLength(raw[lead] ?? 0)
-              if (trimEnd - lead < expected) trimEnd = lead
-            }
-            const alignedStart = trimStart < trimEnd ? start + trimStart : start
-            const chunk = trimStart < trimEnd ? raw.subarray(trimStart, trimEnd) : raw
-            const end = alignedStart + chunk.byteLength
-            return {
-              available: true,
-              path,
-              offset: alignedStart,
-              nextOffset: end < size ? end : null,
-              size,
-              truncated: alignedStart > 0 || end < size,
-              text: Buffer.from(chunk).toString('utf8'),
-            }
+            return yield* Effect.tryPromise({
+              try: async () => {
+                let handle: Awaited<ReturnType<typeof openNative>>
+                try {
+                  handle = await openNative(
+                    path,
+                    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+                  )
+                } catch (cause) {
+                  if (codeOf(cause) === 'ENOENT')
+                    return {
+                      available: false as const,
+                      path,
+                      reason: 'Log unavailable or expired',
+                    }
+                  throw pathFailure(cause)
+                }
+                try {
+                  const info = await handle.stat({ bigint: true })
+                  if (!info.isFile()) fail('unsafe-path')
+                  const size = Number(info.size)
+                  if (!Number.isSafeInteger(size)) fail('invalid-record')
+                  const start = offset ?? Math.max(0, size - limit)
+                  const want = Math.min(limit, Math.max(0, size - start))
+                  const buffer = new Uint8Array(want)
+                  let bytes = 0
+                  while (bytes < want) {
+                    const result = await handle.read(buffer, bytes, want - bytes, start + bytes)
+                    if (result.bytesRead === 0) break
+                    bytes += result.bytesRead
+                  }
+                  const raw = buffer.subarray(0, bytes)
+                  let trimStart = 0
+                  if (start > 0)
+                    while (trimStart < raw.byteLength && ((raw[trimStart] ?? 0) & 192) === 128)
+                      trimStart += 1
+                  let trimEnd = raw.byteLength
+                  if (start + raw.byteLength < size && trimEnd > trimStart) {
+                    let lead = trimEnd - 1
+                    while (lead > trimStart && ((raw[lead] ?? 0) & 192) === 128) lead -= 1
+                    const expected = utf8SequenceLength(raw[lead] ?? 0)
+                    if (trimEnd - lead < expected) trimEnd = lead
+                  }
+                  const alignedStart = trimStart < trimEnd ? start + trimStart : start
+                  const chunk = trimStart < trimEnd ? raw.subarray(trimStart, trimEnd) : raw
+                  const end = alignedStart + chunk.byteLength
+                  return {
+                    available: true as const,
+                    path,
+                    offset: alignedStart,
+                    nextOffset: end < size ? end : null,
+                    size,
+                    truncated: alignedStart > 0 || end < size,
+                    text: Buffer.from(chunk).toString('utf8'),
+                  }
+                } finally {
+                  try {
+                    await handle.close()
+                  } catch {}
+                }
+              },
+              catch: cause => persistenceError(cause),
+            })
           },
-          Effect.scoped,
           Effect.mapError(cause =>
             cause instanceof WorkPersistenceError
               ? cause

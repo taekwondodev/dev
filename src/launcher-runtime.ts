@@ -2031,12 +2031,21 @@ const run = Effect.fnUntraced(function* (
     yield* Effect.uninterruptible(
       Effect.suspend(() => {
         const interruption = ending.beginSweep(SWEEP_INTERRUPT_NOTICE)
+        let currentCwd: string | undefined
+        try {
+          currentCwd = process.cwd()
+        } catch {}
+        const occupiedPaths = [
+          returnCwd,
+          ...(currentCwd === undefined ? [] : [currentCwd]),
+          binding.conversation.sessionFile,
+        ]
         return interruption === undefined
           ? Effect.interrupt
           : sweepAtQuit(workspaceLifecycle, {
               anchorWorkspaceId: binding.workspaceId,
               delegatedCwds,
-              occupiedPaths: [returnCwd, process.cwd(), binding.conversation.sessionFile],
+              occupiedPaths,
               detached: workspaceHost.isDetached(),
               proceed: interruption.proceed,
               terminal: { hold: interruption.hold, module: terminalModule.current() },

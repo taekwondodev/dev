@@ -14,7 +14,14 @@ import {
 import { userInfo } from 'node:os'
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import * as Predicate from 'effect/Predicate'
-import { invalid, requireReview, unavailable, WorkspaceId } from './workspace-domain.ts'
+import { errorText } from './error-text.ts'
+import {
+  invalid,
+  requireReview,
+  unavailable,
+  WorkspaceError,
+  WorkspaceId,
+} from './workspace-domain.ts'
 
 export const hasErrorCode = (cause: unknown, code: string): boolean =>
   Predicate.hasProperty(cause, 'code') && cause.code === code
@@ -57,8 +64,8 @@ export const canonicalPathSlot = (path: string): string => {
   if (info === undefined && lstatIfExists(dirname(absolute)) === undefined)
     return canonicalPath(absolute).path
   return info === undefined
-    ? resolve(realpathSync(dirname(absolute)), basename(absolute))
-    : realpathSync(absolute)
+    ? resolve(realpathSync.native(dirname(absolute)), basename(absolute))
+    : realpathSync.native(absolute)
 }
 
 export const canonicalPath = (
@@ -148,7 +155,10 @@ export const regularFileDigest = (path: string): string => {
 }
 
 export const fsyncPath = (path: string, directory = false): void => {
-  const flags = constants.O_RDONLY | constants.O_NOFOLLOW | (directory ? constants.O_DIRECTORY : 0)
+  const flags =
+    constants.O_RDONLY |
+    constants.O_NOFOLLOW |
+    (directory ? constants.O_DIRECTORY : constants.O_NONBLOCK)
   const fd = openSync(path, flags)
   try {
     fsyncSync(fd)
@@ -157,19 +167,26 @@ export const fsyncPath = (path: string, directory = false): void => {
   }
 }
 export const fsyncParent = (path: string): void => fsyncPath(dirname(path), true)
-export const effectiveUid = (): number => process.getuid?.() ?? userInfo().uid
+export const effectiveUid = (): number =>
+  process.geteuid?.() ?? process.getuid?.() ?? userInfo().uid
 
 export const privateDirectory = (path: string, create: boolean): void => {
-  let info = lstatIfExists(path)
-  if (info === undefined && create) {
-    try {
-      mkdirSync(path, { mode: 0o700 })
-      fsyncParent(path)
-      fsyncPath(path, true)
-    } catch (cause) {
-      if (!hasErrorCode(cause, 'EEXIST')) throw cause
-    }
+  let info: Stats | undefined
+  try {
     info = lstatIfExists(path)
+    if (info === undefined && create) {
+      try {
+        mkdirSync(path, { mode: 0o700 })
+        fsyncParent(path)
+        fsyncPath(path, true)
+      } catch (cause) {
+        if (!hasErrorCode(cause, 'EEXIST')) throw cause
+      }
+      info = lstatIfExists(path)
+    }
+  } catch (cause) {
+    if (cause instanceof WorkspaceError) throw cause
+    return unavailable(`Cannot verify dev storage directory ${path}: ${errorText(cause)}`)
   }
   if (info === undefined) return unavailable(`Dev storage directory is missing: ${path}`)
   if (!info.isDirectory() || info.isSymbolicLink())
@@ -179,27 +196,45 @@ export const privateDirectory = (path: string, create: boolean): void => {
 }
 
 export const ensureDirectoryPath = (path: string): void => {
-  const info = lstatIfExists(path)
+  let info: Stats | undefined
+  try {
+    info = lstatIfExists(path)
+  } catch (cause) {
+    if (cause instanceof WorkspaceError) throw cause
+    unavailable(`Cannot verify parent of dev storage ${path}: ${errorText(cause)}`)
+  }
   if (info !== undefined) {
     if (!info.isDirectory() || info.isSymbolicLink())
       unavailable(`Unsafe parent of dev storage: ${path}`)
     return
   }
   ensureDirectoryPath(dirname(path))
+  let created: Stats | undefined
   try {
-    mkdirSync(path, { mode: 0o700 })
-    fsyncParent(path)
-    fsyncPath(path, true)
+    try {
+      mkdirSync(path, { mode: 0o700 })
+      fsyncParent(path)
+      fsyncPath(path, true)
+    } catch (cause) {
+      if (!hasErrorCode(cause, 'EEXIST')) throw cause
+    }
+    created = lstatIfExists(path)
   } catch (cause) {
-    if (!hasErrorCode(cause, 'EEXIST')) throw cause
+    if (cause instanceof WorkspaceError) throw cause
+    unavailable(`Cannot create dev storage directory ${path}: ${errorText(cause)}`)
   }
-  const created = lstatIfExists(path)
   if (created === undefined || !created.isDirectory() || created.isSymbolicLink())
     unavailable(`Cannot create dev storage directory: ${path}`)
 }
 
 export const privateFile = (path: string): void => {
-  const info = lstatIfExists(path)
+  let info: Stats | undefined
+  try {
+    info = lstatIfExists(path)
+  } catch (cause) {
+    if (cause instanceof WorkspaceError) throw cause
+    return unavailable(`Cannot verify dev storage file ${path}: ${errorText(cause)}`)
+  }
   if (info === undefined || !info.isFile() || info.isSymbolicLink() || info.nlink !== 1)
     return unavailable(`Unsafe dev storage file: ${path}`)
   if (info.uid !== effectiveUid() || (info.mode & 0o077) !== 0)

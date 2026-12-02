@@ -16,6 +16,7 @@ import { WorkStore, type ProtectedReferences } from './work-store.ts'
 import { errorText } from './error-text.ts'
 import { native } from './native.ts'
 import { canonicalPath } from './workspace-paths.ts'
+import { effectiveUid } from './workspace-platform.ts'
 
 const Header = Schema.Struct({
   type: Schema.Literal('session'),
@@ -45,9 +46,7 @@ interface Candidate {
 }
 
 const inventory = (directory: string, retained: number): readonly Candidate[] => {
-  const uid = process.getuid?.()
-  if (uid === undefined)
-    throw new Error(`Cleanup requires a directory of the current user: ${directory}`)
+  const uid = effectiveUid()
   const entries = native().scanSessionDirectory(directory, uid, retained)
   const candidates: Candidate[] = []
   for (const [name, line, dev, ino, mtimeNs] of entries) {
@@ -73,7 +72,7 @@ const inventory = (directory: string, retained: number): readonly Candidate[] =>
 const countSessionFiles = (directory: string): number => {
   try {
     const info = lstatSync(directory)
-    if (!info.isDirectory() || info.uid !== process.getuid?.()) return 0
+    if (!info.isDirectory() || info.uid !== effectiveUid()) return 0
     return readdirSync(directory).filter(name => name.endsWith('.jsonl')).length
   } catch {
     return 0
@@ -88,8 +87,8 @@ export const cleanConversationsWithProtected = Effect.fnUntraced(function* (
 ) {
   const home = yield* Effect.try({
     try: () => {
-      const resolved = realpathSync(dataHome)
-      if (!lstatSync(dataHome).isDirectory() || lstatSync(resolved).uid !== process.getuid?.())
+      const resolved = realpathSync.native(dataHome)
+      if (!lstatSync(dataHome).isDirectory() || lstatSync(resolved).uid !== effectiveUid())
         throw new Error('Cleanup requires a data home of the current user, without a symlink')
       return resolved
     },

@@ -360,13 +360,18 @@ const signalProcesses = (
 ): Effect.Effect<void, WorkError> =>
   Effect.try({
     try: () => {
+      const failures: unknown[] = []
       for (const item of items.toReversed()) {
         try {
           process.kill(item.pid, signal)
         } catch (cause) {
-          if (!(cause instanceof Error) || !('code' in cause) || cause.code !== 'ESRCH') throw cause
+          if (!(cause instanceof Error) || !('code' in cause) || cause.code !== 'ESRCH')
+            failures.push(cause)
         }
       }
+      if (failures.length === 1) throw failures[0]
+      if (failures.length > 1)
+        throw new AggregateError(failures, `Could not signal ${failures.length} processes`)
     },
     catch: cause => new WorkError({ message: errorText(cause), cause }),
   })

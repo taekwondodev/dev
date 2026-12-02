@@ -325,7 +325,15 @@ const singleRequest = (
           ? callback(null, resolved)
           : callback(null, primary.address, primary.family),
     }
-    const request = client.request(options)
+    let request: Http.ClientRequest
+    try {
+      request = client.request(options)
+    } catch (cause) {
+      resume(
+        Effect.fail(refuse('connection', `${url.origin} could not be read: ${errorText(cause)}`))
+      )
+      return Effect.void
+    }
     let activeTransforms: readonly Transform[] = []
     let settled = false
     const destroyTransforms = () => {
@@ -372,7 +380,7 @@ const singleRequest = (
         finish(
           Effect.fail(
             refuse(
-              'connection',
+              'limit',
               `${url.origin} returned an unsupported content encoding: ${built.encoding}`
             )
           )
@@ -421,6 +429,11 @@ const singleRequest = (
         })
       }
       response.on('error', failBody)
+      response.on('aborted', () => failBody(new Error('response was aborted')))
+      response.on('close', () => {
+        if (!settled && !truncated && !response.complete)
+          failBody(new Error('response closed before completion'))
+      })
       let output: Readable = response
       if (transforms.length > 0) {
         enforceLayerCap(response)

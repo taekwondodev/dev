@@ -6,7 +6,17 @@ import {
   releaseNext,
   releaseOnceStopped,
 } from './workspace-labels.ts'
-import { lstatSync, readdirSync, readFileSync, realpathSync, rmdirSync } from 'node:fs'
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readSync,
+  realpathSync,
+  rmdirSync,
+} from 'node:fs'
 import type { DatabaseSync } from 'node:sqlite'
 import { basename, dirname, join, resolve } from 'node:path'
 import * as Option from 'effect/Option'
@@ -153,10 +163,34 @@ type Worktree = Pick<WorkspaceRecord, 'path' | 'commonPath' | 'repositoryId'> & 
 
 type AdminLink = 'free' | 'other-worktree' | { readonly unreadable: string }
 
+const MAX_ADMIN_POINTER_BYTES = 64 * 1024
+
+const readRegularAdminText = (path: string): string => {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  try {
+    const info = fstatSync(fd)
+    if (!info.isFile()) throw new Error(`Admin pointer is not a regular file: ${path}`)
+    if (info.size > MAX_ADMIN_POINTER_BYTES) throw new Error(`Admin pointer is too large: ${path}`)
+    const buffer = Buffer.allocUnsafe(MAX_ADMIN_POINTER_BYTES + 1)
+    let offset = 0
+    for (;;) {
+      const count = readSync(fd, buffer, offset, buffer.length - offset, offset)
+      if (count === 0) break
+      offset += count
+      if (offset > MAX_ADMIN_POINTER_BYTES) throw new Error(`Admin pointer is too large: ${path}`)
+    }
+    return buffer.toString('utf8', 0, offset)
+  } finally {
+    try {
+      closeSync(fd)
+    } catch {}
+  }
+}
+
 const inspectAdminLink = (workspace: Worktree): AdminLink => {
   if (workspace.gitAdminPath === undefined) return 'free'
   try {
-    const gitdir = readFileSync(join(workspace.gitAdminPath, 'gitdir'), 'utf8').trim()
+    const gitdir = readRegularAdminText(join(workspace.gitAdminPath, 'gitdir')).trim()
     return gitdir.length > 0 && dirname(gitdir) !== workspace.path ? 'other-worktree' : 'free'
   } catch (cause) {
     if (hasErrorCode(cause, 'ENOENT')) return 'free'
@@ -1125,8 +1159,11 @@ const attemptFinished = (
   try {
     return attemptUnderGates(authority, input, repo, workspace.id, readers, context, siblings)
   } finally {
-    releaseGates(gates)
-    structure?.()
+    try {
+      releaseGates(gates)
+    } finally {
+      structure?.()
+    }
   }
 }
 
@@ -1159,7 +1196,7 @@ const deleteBelow = (root: string, path: string): string | undefined => {
   const parent = dirname(path)
   let canonical = false
   try {
-    canonical = isWithin(root, path) && path !== root && realpathSync(parent) === parent
+    canonical = isWithin(root, path) && path !== root && realpathSync.native(parent) === parent
   } catch {}
   if (!canonical) return path
   native().removePathRecursive(path)
@@ -1240,7 +1277,7 @@ export const removeTaskArtifacts = (
       'Dev kept the task files: the path is not a normal directory. Inspect it before removing.'
     )
   try {
-    if (realpathSync(authority.paths.artifacts) !== authority.paths.artifacts)
+    if (realpathSync.native(authority.paths.artifacts) !== authority.paths.artifacts)
       return row(
         'review-required',
         'Dev kept the task files because their parent folder uses a symlink.'
@@ -1391,7 +1428,7 @@ const linkedAdminPath = (commonPath: string, target: string): string | undefined
   const admins = join(commonPath, 'worktrees')
   const linksBack = (admin: string): boolean => {
     try {
-      return readFileSync(join(admin, 'gitdir'), 'utf8').trim() === join(target, '.git')
+      return readRegularAdminText(join(admin, 'gitdir')).trim() === join(target, '.git')
     } catch (cause) {
       if (hasErrorCode(cause, 'ENOENT')) return false
       throw cause
@@ -1399,7 +1436,7 @@ const linkedAdminPath = (commonPath: string, target: string): string | undefined
   }
   let pointer: string | undefined
   try {
-    pointer = gitdirPointer(readFileSync(join(target, '.git'), 'utf8'))
+    pointer = gitdirPointer(readRegularAdminText(join(target, '.git')))
   } catch {}
   if (pointer !== undefined && dirname(pointer) === admins && linksBack(pointer)) return pointer
   const named = join(admins, basename(target))
@@ -1477,8 +1514,11 @@ const clearUnfinishedAllocation = (
   } catch (cause) {
     return result('failed', fixCauseAndReleaseAgainText(errorText(cause)))
   } finally {
-    if (gates !== undefined) releaseGates(gates)
-    structure?.()
+    try {
+      if (gates !== undefined) releaseGates(gates)
+    } finally {
+      structure?.()
+    }
   }
 }
 

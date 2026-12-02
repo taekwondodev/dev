@@ -128,6 +128,7 @@ const makeCdpClient = Effect.fnUntraced(function* (
     }
   })
   input.on('end', () => settleAll(fail('shutdown', 'Chrome closed its DevTools connection')))
+  input.on('close', () => settleAll(fail('shutdown', 'Chrome closed its DevTools connection')))
   input.on('error', cause => settleAll(fail('protocol', chromeConnectionFailedText(cause))))
   output.on('error', cause => settleAll(fail('protocol', chromeConnectionFailedText(cause))))
   return {
@@ -222,9 +223,11 @@ const waitForExit = (child: ChildProcess): Effect.Effect<void> =>
   Effect.callback<void>(resume => {
     if (child.exitCode !== null || child.signalCode !== null) {
       resume(Effect.void)
-      return
+      return Effect.void
     }
-    child.once('exit', () => resume(Effect.void))
+    const onExit = () => resume(Effect.void)
+    child.once('exit', onExit)
+    return Effect.sync(() => child.removeListener('exit', onExit))
   })
 
 interface ChromeFamily {
@@ -252,19 +255,24 @@ const shutdown = Effect.fnUntraced(function* (
     yield* Effect.ignore(Effect.timeout(cdp.send('Browser.close'), Duration.seconds(2)))
   const exited = yield* Effect.timeoutOption(waitForExit(child), exitGrace)
   if (exited._tag === 'None') {
-    child.kill('SIGKILL')
+    yield* Effect.sync(() => {
+      try {
+        child.kill('SIGKILL')
+      } catch {}
+    })
     yield* Effect.ignore(Effect.timeout(waitForExit(child), exitGrace))
   }
   const { pid } = child
   if (pid === undefined) return { kind: 'settled' }
   const sweep = Effect.gen(function* () {
+    const rootExited = child.exitCode !== null || child.signalCode !== null
     if (family.root === undefined) {
       const table = yield* processTable
       return table.filter(item => item.group === pid).length
     }
     const observed = yield* observeFamily(
       { pid, root: family.root, known: family.known, reported: undefined },
-      { rootExited: true, report: () => Effect.void }
+      { rootExited, report: () => Effect.void }
     )
     family.known = observed.known.flatMap(item =>
       item.birth === undefined ? [] : [{ ...item, birth: item.birth }]
@@ -319,10 +327,15 @@ export const launchChrome = (
         catch: cause => fail('launch', chromeStartFailedText(cause)),
       })
       const spawned = yield* Effect.callback<void, BrowserError>(resume => {
-        child.once('spawn', () => resume(Effect.void))
-        child.once('error', cause =>
+        const onSpawn = () => resume(Effect.void)
+        const onError = (cause: unknown) =>
           resume(Effect.fail(fail('launch', chromeStartFailedText(cause))))
-        )
+        child.once('spawn', onSpawn)
+        child.once('error', onError)
+        return Effect.sync(() => {
+          child.removeListener('spawn', onSpawn)
+          child.removeListener('error', onError)
+        })
       }).pipe(Effect.exit)
       if (Exit.isFailure(spawned)) return yield* Effect.failCause(spawned.cause)
       const [, , , toChrome, fromChrome] = child.stdio
@@ -356,19 +369,21 @@ export const launchChrome = (
           )
         )
         .pipe(Effect.uninterruptible)
-      yield* Effect.timeoutOrElse(cdp.send('Browser.getVersion'), {
-        duration: LAUNCH_TIMEOUT,
-        orElse: () =>
-          Effect.fail(
-            fail(
-              'launch',
-              `Chrome did not answer within ${Duration.toSeconds(LAUNCH_TIMEOUT)} seconds`
-            )
-          ),
-      }).pipe(
-        Effect.andThen(cdp.send('Browser.setDownloadBehavior', { behavior: 'deny' })),
-        Effect.tapError(() => close)
-      )
+      yield* Effect.timeoutOrElse(
+        cdp
+          .send('Browser.getVersion')
+          .pipe(Effect.andThen(cdp.send('Browser.setDownloadBehavior', { behavior: 'deny' }))),
+        {
+          duration: LAUNCH_TIMEOUT,
+          orElse: () =>
+            Effect.fail(
+              fail(
+                'launch',
+                `Chrome did not answer within ${Duration.toSeconds(LAUNCH_TIMEOUT)} seconds`
+              )
+            ),
+        }
+      ).pipe(Effect.tapError(() => close))
       return { browser: { cdp, pid } satisfies Browser, close }
     }),
     ({ close }) => close

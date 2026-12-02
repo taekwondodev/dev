@@ -1,14 +1,18 @@
+import { randomUUID } from 'node:crypto'
 import {
   chmodSync,
   closeSync,
   constants,
   copyFileSync,
   existsSync,
+  fchmodSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -96,8 +100,10 @@ const activeProfileDirectory = (userData: string): string => {
   const lastUsed = Option.isSome(decoded) ? decoded.value.profile?.last_used : undefined
   return lastUsed === undefined ||
     lastUsed === '' ||
+    lastUsed === '.' ||
     lastUsed.includes('/') ||
-    lastUsed.includes('..')
+    lastUsed.includes('..') ||
+    lastUsed.includes('\0')
     ? 'Default'
     : lastUsed
 }
@@ -149,9 +155,18 @@ const LEVELDB_LOCK = 'LOCK'
 
 export const privateBrowserDirectory = (path: string): void => {
   mkdirSync(path, { recursive: true, mode: 0o700 })
-  if (lstatSync(path).isSymbolicLink())
-    throw new Error(`Browser storage must not be a symlink: ${path}`)
-  chmodSync(path, 0o700)
+  let fd: number | undefined
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
+    const info = fstatSync(fd)
+    if ((info.mode & 0o7777) !== 0o700) fchmodSync(fd, 0o700)
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {}
+    }
+  }
 }
 const privateDirectory = privateBrowserDirectory
 
@@ -376,7 +391,32 @@ const readStoredCopyState = (statePath: string): StoredCopyState | undefined => 
 }
 
 const writeStoredCopyState = (statePath: string, state: StoredCopyState): void => {
-  writeFileSync(statePath, `${encodeStoredCopyState(state)}\n`, { mode: 0o600 })
+  const temporary = `${statePath}.${randomUUID()}.tmp`
+  let fd: number | undefined
+  let renamed = false
+  try {
+    fd = openSync(
+      temporary,
+      constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
+      0o600
+    )
+    writeFileSync(fd, `${encodeStoredCopyState(state)}\n`, 'utf8')
+    closeSync(fd)
+    fd = undefined
+    renameSync(temporary, statePath)
+    renamed = true
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {}
+    }
+    if (!renamed) {
+      try {
+        rmSync(temporary, { force: true })
+      } catch {}
+    }
+  }
 }
 
 export const refreshProfileCopySync = (input: RefreshInput): RefreshOutput => {
@@ -529,18 +569,45 @@ export const makeBrowserProfileOwner = (options: BrowserProfileOptions): Browser
     }
   }
   const removeCopy = (): RevocationOutcome => {
-    const present = existsSync(paths.userDataDir)
-    if (present) {
-      const root = realpathSync(paths.root)
-      const real = realpathSync(paths.userDataDir)
-      if (real !== root && real.startsWith(`${root}/`)) nativeAddon().removePathRecursive(real)
+    const info = lstatSync(paths.userDataDir, { throwIfNoEntry: false })
+    let removed = false
+    if (info !== undefined) {
+      if (info.isSymbolicLink()) {
+        rmSync(paths.userDataDir, { force: true })
+        removed = true
+      } else {
+        const root = realpathSync.native(paths.root)
+        const real = realpathSync.native(paths.userDataDir)
+        if (real !== root && real.startsWith(`${root}/`)) {
+          nativeAddon().removePathRecursive(real)
+          removed = true
+        }
+      }
     }
     rmSync(paths.state, { force: true })
-    return present ? { kind: 'removed', path: paths.userDataDir } : { kind: 'already-absent' }
+    return removed ? { kind: 'removed', path: paths.userDataDir } : { kind: 'already-absent' }
   }
   const writeDisabled = (): void => {
     privateDirectory(paths.root)
-    closeSync(openSync(paths.disabled, 'a', 0o600))
+    const fd = openSync(
+      paths.disabled,
+      constants.O_WRONLY |
+        constants.O_CREAT |
+        constants.O_APPEND |
+        constants.O_NOFOLLOW |
+        constants.O_NONBLOCK,
+      0o600
+    )
+    try {
+      const info = fstatSync(fd)
+      if (!info.isFile())
+        throw new Error(`Disabled marker must be a regular file: ${paths.disabled}`)
+      if ((info.mode & 0o7777) !== 0o600) fchmodSync(fd, 0o600)
+    } finally {
+      try {
+        closeSync(fd)
+      } catch {}
+    }
   }
   return {
     paths,

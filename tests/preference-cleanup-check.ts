@@ -54,15 +54,16 @@ try {
   assert.equal(await run(), 0)
   mkdirSync(directory)
   const final = join(directory, `${'a'.repeat(32)}.json`)
-  const temporary = `${final}.123.tmp`
+  const uuid = '11111111-1111-4111-8111-111111111111'
+  const temporary = `${final}.123.${uuid}.tmp`
   writeFileSync(final, '{"profile":"fixture"}')
   writeFileSync(temporary, '{"profile":"fixture"}')
-  const malformed = join(directory, `${'b'.repeat(32)}.json.123.tmp`)
+  const malformed = join(directory, `${'b'.repeat(32)}.json.123.${uuid}.tmp`)
   writeFileSync(malformed, '{')
   const outside = join(root, 'outside')
   writeFileSync(outside, '{"profile":"outside"}')
-  const symbolic = join(directory, `${'c'.repeat(32)}.json.123.tmp`)
-  const hard = join(directory, `${'d'.repeat(32)}.json.123.tmp`)
+  const symbolic = join(directory, `${'c'.repeat(32)}.json.123.${uuid}.tmp`)
+  const hard = join(directory, `${'d'.repeat(32)}.json.123.${uuid}.tmp`)
   symlinkSync(outside, symbolic)
   linkSync(outside, hard)
   writeFileSync(join(directory, 'unknown.tmp'), '{}')

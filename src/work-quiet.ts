@@ -700,7 +700,7 @@ export const statRegularFile = (path: string): Effect.Effect<FileStamp | undefin
       const info = await stat(path, { bigint: true })
       if (!info.isFile()) return undefined
       return {
-        dev: String(info.dev),
+        dev: String(BigInt.asUintN(32, info.dev)),
         ino: String(info.ino),
         size: Number(info.size),
         mtimeNs: String(info.mtimeNs),

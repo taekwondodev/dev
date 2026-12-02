@@ -19,11 +19,12 @@ import {
   processInfo,
   observeFamily,
   processTable,
+  rootIdentityReused,
   transientRetry,
   type ObservedProcess,
   type TrackedFamily,
 } from './process-family.ts'
-import type { ProcessObservation } from './work-lifecycle.ts'
+import { ownedProcesses, type ProcessObservation } from './work-lifecycle.ts'
 import {
   scopedGrantOf,
   WorkspaceError,
@@ -69,6 +70,7 @@ interface ShellExit {
 }
 
 interface LiveShell {
+  readonly child: ChildProcess
   readonly root: ObservedProcess
   known: readonly ProcessObservation[]
   readonly settled: Deferred.Deferred<void>
@@ -96,9 +98,24 @@ const processIdentity = (item: ProcessObservation): string => `${item.pid}:${ite
 const terminate = Effect.fnUntraced(
   function* (shell: LiveShell) {
     for (;;) {
+      const rootExited = shell.child.exitCode !== null || shell.child.signalCode !== null
       const table = yield* Effect.option(processTable)
-      if (Option.isNone(table)) return
-      const grouped = table.value.some(item => item.group === shell.root.pid)
+      if (Option.isNone(table)) {
+        if (rootExited) return
+        yield* Effect.sync(() => {
+          try {
+            process.kill(-shell.root.pid, 'SIGKILL')
+          } catch {}
+        })
+        yield* Effect.sleep(KILL_RETRY)
+        continue
+      }
+      const reused = rootIdentityReused(table.value, shell.root, rootExited)
+      const grouped = !reused && table.value.some(item => item.group === shell.root.pid)
+      const owned = reused
+        ? []
+        : ownedProcesses(table.value, shell.root.pid, shell.known, shell.root)
+      if (owned.length > 0) shell.known = owned
       const identities = new Set(shell.known.map(processIdentity))
       const tracked = table.value.filter(item => identities.has(processIdentity(item)))
       if (!grouped && tracked.length === 0) return
@@ -209,7 +226,7 @@ export const makeWorkspaceShell = Effect.fnUntraced(function* (
     root: ObservedProcess,
     exited: Deferred.Deferred<ShellExit, ShellCommandError>
   ): LiveShell => {
-    const shell: LiveShell = { root, known: [root], settled: Deferred.makeUnsafe<void>() }
+    const shell: LiveShell = { child, root, known: [root], settled: Deferred.makeUnsafe<void>() }
     live.set(root.pid, shell)
     runInBackground(
       observe(report, child, shell, exited).pipe(
@@ -275,7 +292,12 @@ export const makeWorkspaceShell = Effect.fnUntraced(function* (
       )
     }
 
+    let gateHandle: Writable | undefined
     const killGated = () => {
+      try {
+        gateHandle?.destroy()
+      } catch {}
+      if (child.exitCode !== null || child.signalCode !== null) return
       try {
         process.kill(-pid, 'SIGKILL')
       } catch {}
@@ -285,6 +307,7 @@ export const makeWorkspaceShell = Effect.fnUntraced(function* (
         try: () => processGate(child),
         catch: cause => failure(errorText(cause)),
       })
+      gateHandle = gate
       const root = yield* processInfo(pid).pipe(Effect.mapError(cause => failure(cause.message)))
       if (root === undefined) return yield* failure('dev could not identify the new shell')
       return { gate, root }
@@ -301,6 +324,7 @@ export const makeWorkspaceShell = Effect.fnUntraced(function* (
           killGated()
 
           yield* report({ kind: 'launch-failed', reason: cause.message }).pipe(
+            Effect.andThen(Effect.ignore(Deferred.await(exited))),
             Effect.catch(() => Effect.sync(() => track(report, child, identity, exited)))
           )
           return yield* cause

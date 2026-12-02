@@ -280,7 +280,9 @@ const canDeferWorkStore = (dataHome: string, sessionId: string): boolean => {
   } catch {
     return false
   } finally {
-    db?.close()
+    try {
+      db?.close()
+    } catch {}
   }
 }
 
