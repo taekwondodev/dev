@@ -50,6 +50,7 @@ const withReport = (
   authorize: operation => base.authorize(operation),
   authorizeWriter: (operation, paused) => base.authorizeWriter(operation, paused),
   select: selection => base.select(selection),
+  isolate: target => base.isolate(target),
   handoff: (transition, replace) => base.handoff(transition, replace),
   canContinue: base.canContinue,
   sweeps: base.sweeps,

@@ -5,6 +5,7 @@ import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
 import * as Fiber from 'effect/Fiber'
 import * as FiberSet from 'effect/FiberSet'
+import * as Predicate from 'effect/Predicate'
 import * as Schema from 'effect/Schema'
 import type * as Scope from 'effect/Scope'
 import * as Semaphore from 'effect/Semaphore'
@@ -99,7 +100,8 @@ import {
   decodeWriteOperand,
   isWithin,
 } from './workspace-paths.ts'
-import { hasErrorCode } from './workspace-platform.ts'
+import { authorityPaths, taskArtifactsPath } from './workspace-authority-root.ts'
+import { hasErrorCode, privateDirectory } from './workspace-platform.ts'
 import { leadShellExecution, makeWorkspaceShell } from './workspace-shell.ts'
 import { isIntegratedCodemode, isIntegratedReader } from './integrated-tools.ts'
 
@@ -153,9 +155,19 @@ const reached = (transition: PendingTransition | undefined, stage: TransitionSta
   transition !== undefined &&
   TRANSITION_STAGES.indexOf(transition.stage) >= TRANSITION_STAGES.indexOf(stage)
 
-type TransitionOrigin = 'tool-call' | 'tool-resume' | 'user-bash' | 'user-resume'
+type TransitionOrigin =
+  | 'tool-call'
+  | 'tool-resume'
+  | 'tool-isolate'
+  | 'tool-artifacts'
+  | 'user-bash'
+  | 'user-resume'
 const startsWithoutTurn = (origin: TransitionOrigin): boolean =>
   origin === 'user-bash' || origin === 'user-resume'
+
+type ArtifactsOutcome =
+  | { readonly ok: true; readonly path: string }
+  | { readonly ok: false; readonly message: string }
 
 interface PendingTransition {
   readonly handoff: WorkspaceHandoff
@@ -165,6 +177,8 @@ interface PendingTransition {
   readonly transitionSource: WorkspaceAttachment
   stage: TransitionStage
   capturedInput: boolean
+  hadSiblings: boolean
+  artifacts?: ArtifactsOutcome
 }
 
 interface HostToolInfo {
@@ -378,17 +392,34 @@ const cancelledSiblingsNotice =
 
 const SUBMIT_NEW_PROMPT = 'Submit a new prompt.'
 
+const headClause = (head: WorkspaceHandoff['head']): string => {
+  if (head === undefined) return ''
+  return head.kind === 'branch'
+    ? ` (on branch ${head.name})`
+    : ` (detached at ${head.commit.slice(0, 12)})`
+}
+
+const artifactsClause = (artifacts: ArtifactsOutcome | undefined): string => {
+  if (artifacts === undefined) return ''
+  return artifacts.ok
+    ? ` Task folder: ${artifacts.path}.`
+    : ` Could not create the task folder: ${artifacts.message}. Call artifacts again to retry.`
+}
+
 const switchNotices = (
-  { origin, handoff }: PendingTransition,
+  { origin, handoff, hadSiblings, artifacts }: PendingTransition,
   binding: WorkspaceBinding
 ): { readonly details: SwitchDetails; readonly model: string; readonly unqueued: string } => {
-  const current = `Current checkout: ${handoff.target.cwd}.`
+  const current = `Current checkout: ${handoff.target.cwd}${headClause(handoff.head)}.`
+  const siblings = hadSiblings ? ` ${cancelledSiblingsNotice}` : ''
   const details: SwitchDetails = {
     kind: 'switch',
     resumed: origin === 'tool-resume' || origin === 'user-resume',
     workspaceId: binding.workspaceId,
     cwd: binding.cwd,
     reason: handoff.reason,
+    ...(handoff.head === undefined ? {} : { head: handoff.head }),
+    ...(artifacts?.ok === true ? { artifactsPath: artifacts.path } : {}),
   }
   if (origin === 'user-resume')
     return {
@@ -396,15 +427,21 @@ const switchNotices = (
       model: `The user chose /workspace resume. ${handoff.reason}. ${current}`,
       unqueued: SUBMIT_NEW_PROMPT,
     }
-  return origin === 'tool-resume'
+  if (origin === 'tool-artifacts')
+    return {
+      details,
+      model: `Dev switched checkouts and ended the requesting turn. ${handoff.reason}. ${current}${artifactsClause(artifacts)}${siblings}`,
+      unqueued: SUBMIT_NEW_PROMPT,
+    }
+  return origin === 'tool-resume' || origin === 'tool-isolate'
     ? {
         details,
-        model: `Dev switched checkouts and ended the requesting turn. ${handoff.reason}. ${current} ${cancelledSiblingsNotice}`,
+        model: `Dev switched checkouts and ended the requesting turn. ${handoff.reason}. ${current}${siblings}`,
         unqueued: SUBMIT_NEW_PROMPT,
       }
     : {
         details,
-        model: `Dev switched checkouts and ended that turn. ${handoff.reason}. ${current} The blocked call did not run. Check this checkout before deciding whether to retry. ${cancelledSiblingsNotice}`,
+        model: `Dev switched checkouts and ended that turn. ${handoff.reason}. ${current} The blocked call did not run. Check this checkout before deciding whether to retry.${siblings}`,
         unqueued: 'The blocked request was not replayed; submit a new prompt.',
       }
 }
@@ -961,6 +998,30 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
           return yield* hostFailure('Dev did not confirm the checkout switch')
         if (transition.transitionSource !== activeAttachment)
           yield* closeAttachmentOnce(transition.transitionSource)
+        if (transition.origin === 'tool-artifacts') {
+          const { taskId } = transition.handoff.target
+          if (taskId === undefined)
+            transition.artifacts = {
+              ok: false,
+              message: 'Dev could not find a task for this write',
+            }
+          else {
+            const paths = authorityPaths(authority.root)
+            const path = taskArtifactsPath(paths, taskId)
+            const created = yield* Effect.exit(
+              Effect.try({
+                try: () => {
+                  privateDirectory(paths.artifacts, true)
+                  privateDirectory(path, true)
+                },
+                catch: cause => errorText(cause),
+              })
+            )
+            transition.artifacts = Exit.isSuccess(created)
+              ? { ok: true, path }
+              : { ok: false, message: errorText(Cause.squash(created.cause)) }
+          }
+        }
         settleHandoff(transition, 'confirmed')
         queueReevaluation(transition)
       })
@@ -1024,6 +1085,7 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     transitionSource: activeAttachment,
     stage,
     capturedInput: false,
+    hadSiblings: false,
   })
 
   const declinedSwitch = (
@@ -2098,8 +2160,17 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
         )
       })
 
-      api.on('turn_end', (_event, context) => {
+      api.on('turn_end', (event, context) => {
         if (!pending || startsWithoutTurn(pending.origin)) return
+        if (
+          event.toolResults.length > 1 ||
+          (event.message.role === 'assistant' &&
+            Array.isArray(event.message.content) &&
+            event.message.content.filter(
+              part => Predicate.isObject(part) && 'type' in part && part.type === 'toolCall'
+            ).length > 1)
+        )
+          pending.hadSiblings = true
         capturePendingInput(context)
         scheduleHandoff(pending)
       })
@@ -2171,8 +2242,8 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
           lifecycle: authority,
           attachment: () => activeAttachment,
           runPromise,
-          requestResume: (handoff, source, context) =>
-            requestHandoff(handoff, 'tool-resume', context, false, source),
+          requestSwitch: (handoff, origin, source, context) =>
+            requestHandoff(handoff, origin, context, false, source),
           declinedSwitch,
         })
       )

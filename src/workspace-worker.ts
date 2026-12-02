@@ -6,6 +6,7 @@ import {
   authorizeOperation,
   authorizeScopedWithin,
   authorizeWriter,
+  isolateWorkspace,
   reportExecutionFact,
   validateDurableGrant,
   type AdmittedOperation,
@@ -342,6 +343,16 @@ if (port !== null && engine !== undefined) {
         return replyTo(
           'select',
           await engine.run(authority => selectWorkspace(authority, attachment, request.selection))
+        )
+      }
+      case 'isolate': {
+        const attachment = requireAttachment(request.attachmentId)
+        const sweep = allocationSweep(request.attachmentId, sentAt)
+        return replyTo(
+          'isolate',
+          await engine.run(authority =>
+            isolateWorkspace(authority, attachment, request.target, sweep)
+          )
         )
       }
       case 'report-execution': {

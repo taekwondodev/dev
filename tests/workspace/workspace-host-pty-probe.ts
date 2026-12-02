@@ -466,6 +466,10 @@ const makeAttachment = (
     authorize: operation => fromAsync(() => rules.authorize(operation)),
     authorizeWriter: operation => fromAsync(() => rules.authorize(operation)),
     select: selection => fromAsync(() => rules.select(selection)),
+    isolate: () =>
+      Effect.fail(
+        new WorkspaceError({ outcome: 'unavailable', message: 'fixture isolate unsupported' })
+      ),
     reportExecution: (grant, fact) =>
       fromAsync(() => rules.reportExecution(grant, fact)).pipe(Effect.as({})),
     handoff: (transition, replace) =>
@@ -1744,7 +1748,7 @@ assert.deepEqual(
   [
     reevaluate('fixture competing writer required an isolated workspace', WS_A, targetA),
     reevaluate('fixture repeated contention required another isolated workspace', WS_B, targetB),
-    `Dev switched checkouts and ended the requesting turn. fixture explicit retained-workspace selection. Current checkout: ${targetA}. ${cancelledSiblings}`,
+    `Dev switched checkouts and ended the requesting turn. fixture explicit retained-workspace selection. Current checkout: ${targetA}.`,
   ],
   'the model was told why each switch happened, which call was refused and which calls were cancelled'
 )

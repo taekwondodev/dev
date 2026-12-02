@@ -2141,7 +2141,7 @@ try {
               attachment: () => Effect.die('artifact discovery must not read an attachment'),
             })
           ),
-        requestResume: (handoff, source) => {
+        requestSwitch: (handoff, _origin, source) => {
           requested.push(handoff)
           sources.push(source)
           return accept
@@ -2193,8 +2193,10 @@ try {
       assert.equal(contended.terminate, true, 'the refused call ends the turn for a handoff')
       assert.equal(value(contended).artifacts, 'switch-requested')
       assert.ok(
-        JSON.stringify(contended.content).includes('No directory was created.'),
-        'the model reads that nothing was created and that the switch is only requested'
+        JSON.stringify(contended.content).includes(
+          'Dev creates the task folder once the switch completes'
+        ),
+        'the model reads that the switch is requested and the folder is created once it completes'
       )
       assert.equal(value(contended).path, undefined, 'no directory is announced before the handoff')
       assert.equal(requested.length, 1)
@@ -2277,7 +2279,7 @@ try {
               Effect.provideService(Clock.Clock, clock)
             )
           ),
-        requestResume: () => {
+        requestSwitch: () => {
           throw new Error('this claim resumes nothing')
         },
       })
@@ -2407,7 +2409,7 @@ try {
         attachment: () => elsewhere.effect,
         runPromise: effect =>
           Effect.runPromise(Effect.provideService(effect, PublicationDestinations, destinations)),
-        requestResume: handoff => {
+        requestSwitch: handoff => {
           requested.push(handoff)
           return 'requested'
         },
@@ -2486,7 +2488,7 @@ try {
         }),
         runPromise: effect =>
           Effect.runPromise(Effect.provideService(effect, PublicationDestinations, destinations)),
-        requestResume: () => {
+        requestSwitch: () => {
           throw new Error('a conversation already in the checkout requests no switch')
         },
       })

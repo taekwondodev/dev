@@ -20,9 +20,11 @@ import { authorityPaths, taskArtifactsPath } from './workspace-authority-root.ts
 import {
   AbsolutePath,
   GitHubRepositorySchema,
+  GitRefOperand,
   RelativeFilePath,
   TaskTargetSchema,
   WorkspaceId,
+  type IsolateTarget,
   type PublicationReference,
   type PublicationRoot,
   type WorkspaceAttachment,
@@ -48,6 +50,9 @@ const isAbsolutePath = Schema.is(AbsolutePath)
 const InputFields = {
   taskId: WorkspaceId,
   workspaceId: WorkspaceId,
+  branch: GitRefOperand,
+  newBranch: GitRefOperand,
+  from: GitRefOperand,
   target: TaskTargetSchema,
   path: Schema.String.check(
     Schema.makeFilter(value =>
@@ -70,6 +75,18 @@ export const WorkspaceToolInputSchema = Schema.Union([
     workspaceId: Schema.optional(InputFields.workspaceId),
   }),
   Schema.Struct({
+    action: Schema.Literal('isolate'),
+    branch: Schema.optional(InputFields.branch),
+    newBranch: Schema.optional(InputFields.newBranch),
+    from: Schema.optional(InputFields.from),
+  }).check(
+    Schema.makeFilter(value =>
+      value.branch !== undefined && (value.newBranch !== undefined || value.from !== undefined)
+        ? 'cannot combine branch with newBranch or from'
+        : undefined
+    )
+  ),
+  Schema.Struct({
     action: Schema.Literal('set-target'),
     taskId: Schema.optional(InputFields.taskId),
     target: InputFields.target,
@@ -85,9 +102,12 @@ export const WorkspaceToolInputSchema = Schema.Union([
 type WorkspaceToolInput = typeof WorkspaceToolInputSchema.Type
 
 const ToolParametersSchema = Schema.Struct({
-  action: Schema.Literals(['resume', 'set-target', 'record-publication', 'artifacts']),
+  action: Schema.Literals(['resume', 'isolate', 'set-target', 'record-publication', 'artifacts']),
   taskId: Schema.optionalKey(InputFields.taskId),
   workspaceId: Schema.optionalKey(InputFields.workspaceId),
+  branch: Schema.optionalKey(InputFields.branch),
+  newBranch: Schema.optionalKey(InputFields.newBranch),
+  from: Schema.optionalKey(InputFields.from),
   target: Schema.optionalKey(InputFields.target),
   path: Schema.optionalKey(InputFields.path),
   destination: Schema.optionalKey(InputFields.destination),
@@ -97,6 +117,11 @@ const fieldDescriptions: { readonly [Field in keyof typeof InputFields]: string 
   taskId:
     "Saved task ID. Required for resume; set-target and record-publication default to this conversation's task.",
   workspaceId: 'resume only: checkout ID, required if several are paused.',
+  branch:
+    'isolate only: existing local branch to check out directly in the new worktree. Cannot be combined with newBranch or from.',
+  newBranch:
+    'isolate only: new local branch to create and check out in the new worktree, starting at from (or current HEAD). Cannot be combined with branch.',
+  from: 'isolate only: commit or ref (such as origin/main) to start from, used with newBranch or alone for a detached worktree. Cannot be combined with branch.',
   target:
     'set-target only, required: a destination of kind local, remote or github with a full ref like refs/heads/main, not a bare branch. github also accepts a source repository and PR number.',
   path: 'record-publication only, required: published file, relative to the checkout or absolute inside the folder returned by artifacts.',
@@ -290,12 +315,15 @@ export class PublicationDestinations extends Context.Service<
   )
 }
 
+export type ToolSwitchOrigin = 'tool-resume' | 'tool-isolate' | 'tool-artifacts'
+
 export interface WorkspaceToolOptions {
   readonly lifecycle: WorkspaceLifecycle
   readonly attachment: () => WorkspaceAttachment
   readonly runPromise: <A>(effect: Effect.Effect<A, never, PublicationDestinations>) => Promise<A>
-  readonly requestResume: (
+  readonly requestSwitch: (
     handoff: WorkspaceHandoff,
+    origin: ToolSwitchOrigin,
     source: WorkspaceAttachment,
     context: ExtensionContext
   ) => SwitchRequest
@@ -311,7 +339,7 @@ interface ToolReply {
 }
 
 export const WORKSPACE_TOOL_DESCRIPTION =
-  "Manage this conversation's checkout and task. artifacts returns a folder outside Git for PR text, reports, logs or notes. Dev first checks permission to write, and deletes the folder when the last checkout kept for the task is freed or removed. resume asks dev to switch to a paused checkout at turn end; dev reports where this conversation works once the switch completes. set-target sets the destination branch instead of inferring it from origin. record-publication verifies a file already posted to a GitHub issue or PR (complete text or an exact uploaded file), and saves the proof. Nothing is uploaded or released. Dev checks for automatic cleanup at quit or before creating a worktree."
+  "Manage this conversation's checkout and task. isolate moves this conversation into its own new worktree at turn end without copying uncommitted files; pass branch for an existing local branch, newBranch (with optional from) to create a branch, or from alone to detach there. artifacts returns a folder outside Git for PR text, reports, logs or notes; if dev must switch checkouts first, it creates the folder once the switch completes and reports its path there. Dev deletes the folder when the last checkout kept for the task is freed or removed. resume asks dev to switch to a paused checkout at turn end; dev reports where this conversation works once the switch completes. set-target sets the destination branch instead of inferring it from origin. record-publication verifies a file already posted to a GitHub issue or PR (complete text or an exact uploaded file), and saves the proof. Nothing is uploaded or released. Dev checks for automatic cleanup at quit or before creating a worktree."
 
 const selectedArtifactUnreadableText = (path: string, cause: unknown): string =>
   `Selected artifact is unreadable: ${path} (${errorText(cause)})`
@@ -373,7 +401,7 @@ export const makeWorkspaceTool = (options: WorkspaceToolOptions): ToolDefinition
     const handoff = yield* attachment
       .select(candidate.selection)
       .pipe(Effect.mapError(error => refuse(`Could not switch checkouts: ${error.message}`)))
-    const request = options.requestResume(handoff, attachment, context)
+    const request = options.requestSwitch(handoff, 'tool-resume', attachment, context)
     if (request !== 'requested') return yield* refuse(switchNotRequested(request))
     const value = {
       resumed: 'requested',
@@ -391,13 +419,61 @@ export const makeWorkspaceTool = (options: WorkspaceToolOptions): ToolDefinition
     }
   })
 
+  const isolate = Effect.fnUntraced(function* (
+    input: Extract<WorkspaceToolInput, { readonly action: 'isolate' }>,
+    context: ExtensionContext
+  ) {
+    const attachment = options.attachment()
+    const declined = options.declinedSwitch(attachment)
+    if (declined !== undefined) return yield* refuse(switchNotRequested(declined))
+    const target: IsolateTarget = {
+      ...(input.branch === undefined ? {} : { branch: input.branch }),
+      ...(input.newBranch === undefined ? {} : { newBranch: input.newBranch }),
+      ...(input.from === undefined ? {} : { from: input.from }),
+    }
+    const result = yield* attachment
+      .isolate(Object.keys(target).length === 0 ? undefined : target)
+      .pipe(Effect.mapError(error => refuse(`Could not isolate checkout: ${error.message}`)))
+    if (result.kind === 'already-isolated') {
+      const value = {
+        isolated: 'already-isolated',
+        path: result.path,
+        ...(result.head === undefined ? {} : { head: result.head }),
+      }
+      return {
+        value,
+        model: {
+          ...value,
+          note: 'This conversation already uses its own isolated worktree; run git switch here directly if you need another branch.',
+        },
+        terminate: false,
+      }
+    }
+    const request = options.requestSwitch(result.handoff, 'tool-isolate', attachment, context)
+    if (request !== 'requested') return yield* refuse(switchNotRequested(request))
+    const value = {
+      isolated: 'requested',
+      workspaceId: result.handoff.target.workspaceId,
+      path: result.handoff.target.cwd,
+      ...(result.handoff.head === undefined ? {} : { head: result.handoff.head }),
+    }
+    return {
+      value,
+      model: {
+        ...value,
+        note: `${SWITCH_REQUESTED} No other calls run meanwhile.`,
+      },
+      terminate: true,
+    }
+  })
+
   const artifacts = Effect.fnUntraced(function* (context: ExtensionContext) {
     const attachment = options.attachment()
     const admitted = yield* attachment
       .authorize({ kind: 'write', cwd: attachment.binding.cwd })
       .pipe(Effect.mapError(error => refuse(`No permission to write: ${error.message}`)))
     if (admitted.kind === 'handoff') {
-      const request = options.requestResume(admitted.handoff, attachment, context)
+      const request = options.requestSwitch(admitted.handoff, 'tool-artifacts', attachment, context)
       if (request !== 'requested')
         return yield* refuse(
           `No directory was created: ${admitted.handoff.reason}. ${switchNotRequested(request)}`
@@ -407,7 +483,7 @@ export const makeWorkspaceTool = (options: WorkspaceToolOptions): ToolDefinition
         value,
         model: {
           ...value,
-          note: `No directory was created. ${SWITCH_REQUESTED} Once it does, call artifacts again there if the folder is still needed.`,
+          note: `${SWITCH_REQUESTED} Dev creates the task folder once the switch completes and reports its path there.`,
         },
         terminate: true,
       }
@@ -612,6 +688,8 @@ export const makeWorkspaceTool = (options: WorkspaceToolOptions): ToolDefinition
               switch (decoded.action) {
                 case 'resume':
                   return resume(decoded, context)
+                case 'isolate':
+                  return isolate(decoded, context)
                 case 'set-target':
                   return setTarget(decoded)
                 case 'record-publication':

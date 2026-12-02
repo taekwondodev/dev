@@ -2,6 +2,8 @@ import type * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
 import {
   AbsolutePath,
+  IsolateResultSchema,
+  IsolateTargetSchema,
   PausedTaskDecisionSchema,
   PublicationReferenceSchema,
   SweepReceiptSchema,
@@ -51,6 +53,11 @@ const SelectRequestSchema = Schema.Struct({
   op: Schema.Literal('select'),
   attachmentId: AttachmentId,
   selection: WorkspaceSelectionSchema,
+})
+const IsolateRequestSchema = Schema.Struct({
+  op: Schema.Literal('isolate'),
+  attachmentId: AttachmentId,
+  target: Schema.optional(IsolateTargetSchema),
 })
 const ReportRequestSchema = Schema.Struct({
   op: Schema.Literal('report-execution'),
@@ -115,6 +122,7 @@ const WorkspaceRpcInputSchema = Schema.Union([
   AuthorizeRequestSchema,
   AuthorizeWriterRequestSchema,
   SelectRequestSchema,
+  IsolateRequestSchema,
   ReportRequestSchema,
   HandoffRequestSchema,
   CanContinueRequestSchema,
@@ -138,6 +146,7 @@ const RpcReplySchemas = {
   authorize: WorkspaceAuthorizationSchema,
   'authorize-writer': WriterAdmissionSchema,
   select: WorkspaceHandoffSchema,
+  isolate: IsolateResultSchema,
   'report-execution': WorkspaceExecutionReportSchema,
   handoff: Schema.Null,
   'can-continue': Schema.Null,
@@ -163,6 +172,7 @@ export const decodeWorkspaceRpcReply: {
   authorize: Schema.decodeUnknownOption(RpcReplySchemas.authorize),
   'authorize-writer': Schema.decodeUnknownOption(RpcReplySchemas['authorize-writer']),
   select: Schema.decodeUnknownOption(RpcReplySchemas.select),
+  isolate: Schema.decodeUnknownOption(RpcReplySchemas.isolate),
   'report-execution': Schema.decodeUnknownOption(RpcReplySchemas['report-execution']),
   handoff: Schema.decodeUnknownOption(RpcReplySchemas.handoff),
   'can-continue': Schema.decodeUnknownOption(RpcReplySchemas['can-continue']),
@@ -187,6 +197,7 @@ const SuccessSchema = Schema.Struct({
     'authorize',
     'authorize-writer',
     'select',
+    'isolate',
     'report-execution',
     'handoff',
     'can-continue',

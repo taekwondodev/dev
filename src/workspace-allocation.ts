@@ -11,9 +11,12 @@ import {
 } from './workspace-conversation.ts'
 import {
   requireReview,
+  type IsolateResult,
+  type IsolateTarget,
   type WorkspaceAuthorization,
   type WorkspaceExecution,
   type WorkspaceHandoff,
+  type WorkspaceHead,
   type AllocationReason,
   type WorkspaceId,
 } from './workspace-domain.ts'
@@ -24,9 +27,12 @@ import {
   type PathGates,
 } from './workspace-gates.ts'
 import {
-  addDetachedWorktree,
+  addManagedWorktree,
   assertManagedCheckoutSupported,
+  checkoutHead,
   currentCommit,
+  resolveIsolatePlan,
+  type ManagedWorktreePlan,
 } from './workspace-git.ts'
 import { canonicalPathSlot } from './workspace-paths.ts'
 import {
@@ -117,6 +123,8 @@ interface Allocation {
   readonly intent: TransitionOperationRecord
   readonly confirmed: TransitionOperationRecord
   readonly gates: PathGates
+  readonly head: WorkspaceHead
+  readonly plan: ManagedWorktreePlan
 }
 
 const allocatedUse = (
@@ -147,16 +155,16 @@ export type AllocationSweep = (
   state: ConversationState
 ) => void
 
-const allocateWorktree = (
+const allocateWorktree = <Result>(
   authority: WorkspaceAuthority,
   state: ConversationState,
   source: WorkspaceSource,
   taskId: WorkspaceId,
   reason: AllocationReason,
+  resolvePlan: () => ManagedWorktreePlan,
   sweep: AllocationSweep,
-  admitWriter: (allocation: Allocation) => WorkspaceAuthorization
-): WorkspaceAuthorization => {
-  const commit = currentCommit(source.git)
+  admitWriter: (allocation: Allocation) => Result
+): Result => {
   sweep(authority, source.repo, state)
   const workspaceIdValue = newId()
   const allocationId = newId()
@@ -170,6 +178,8 @@ const allocateWorktree = (
   let pathGates: { readonly source?: PathGates; readonly target: PathGates } | undefined
   let operation: TransitionOperationRecord | undefined
   try {
+    const plan = resolvePlan()
+    const { commit } = plan
     privateDirectory(authority.paths.worktrees, true)
     privateDirectory(destinationParent, true)
     if (lstatIfExists(destination) !== undefined)
@@ -220,7 +230,7 @@ const allocateWorktree = (
     operation = started
     inDb(authority, source.repo, db => transaction(db, () => saveOperation(db, started)))
 
-    const createdGit = addDetachedWorktree(source.git, destination, commit)
+    const { git: createdGit, head } = addManagedWorktree(source.git, destination, plan)
     const rootFd = openSync(
       createdGit.path,
       constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW
@@ -264,9 +274,14 @@ const allocateWorktree = (
       confirmed: {
         ...started,
         phase: 'confirmed',
-        result: `Observed detached worktree at ${destination}`,
+        result:
+          plan.mode === 'detached'
+            ? `Observed detached worktree at ${destination}`
+            : `Observed branch worktree ${plan.branch} at ${destination}`,
       },
       gates: pathGates.target,
+      head,
+      plan,
     })
   } catch (cause) {
     if (pathGates !== undefined) {
@@ -319,47 +334,62 @@ export const allocateDelegatedWorkspace = (
   taskId: WorkspaceId,
   execution: WorkspaceExecution | undefined,
   sweep: AllocationSweep
-): WorkspaceAuthorization =>
-  allocateWorktree(authority, state, source, taskId, 'delegated-writer', sweep, allocation => {
-    const use = allocatedUse(state, allocation, state.binding.revision, execution)
-    const grant = toGrant(
-      authority,
-      source.repo,
-      allocation.workspace,
-      use,
-      allocation.intent.targetPath,
-      'write'
-    )
-    const kind: LeaseKind =
-      execution === undefined ? { kind: 'ordinary' } : { kind: 'execution', execution }
-    authority.ensureWorkspaceIndexed(source.repo, allocation.workspace.id)
-    inDb(authority, source.repo, db =>
-      transaction(db, () => {
-        putWorkspace(db, allocation.workspace)
-        putReservation(db, allocation.reservation)
-        putUse(db, use)
-        saveOperation(db, allocation.confirmed)
+): WorkspaceAuthorization => {
+  const commit = currentCommit(source.git)
+  return allocateWorktree(
+    authority,
+    state,
+    source,
+    taskId,
+    'delegated-writer',
+    () => ({ mode: 'detached', commit }),
+    sweep,
+    allocation => {
+      const use = allocatedUse(state, allocation, state.binding.revision, execution)
+      const grant = toGrant(
+        authority,
+        source.repo,
+        allocation.workspace,
+        use,
+        allocation.intent.targetPath,
+        'write'
+      )
+      const kind: LeaseKind =
+        execution === undefined ? { kind: 'ordinary' } : { kind: 'execution', execution }
+      authority.ensureWorkspaceIndexed(source.repo, allocation.workspace.id)
+      inDb(authority, source.repo, db =>
+        transaction(db, () => {
+          putWorkspace(db, allocation.workspace)
+          putReservation(db, allocation.reservation)
+          putUse(db, use)
+          saveOperation(db, allocation.confirmed)
+        })
+      )
+      state.leases.set(use.id, {
+        ...kind,
+        grant,
+        repositoryId: source.repo,
+        useId: use.id,
+        gates: allocation.gates,
+        released: false,
       })
-    )
-    state.leases.set(use.id, {
-      ...kind,
-      grant,
-      repositoryId: source.repo,
-      useId: use.id,
-      gates: allocation.gates,
-      released: false,
-    })
-    state.parked = false
-    return { kind: 'ready', grant }
-  })
+      state.parked = false
+      return { kind: 'ready', grant }
+    }
+  )
+}
 
-export const isolateContendedWriter = (
+const handoffToAllocatedWorktree = (
   authority: WorkspaceAuthority,
   state: ConversationState,
   source: WorkspaceSource,
   taskId: WorkspaceId,
+  allocationReason: AllocationReason,
+  handoffReason: 'isolate-contended-writer' | 'explicit-isolation',
+  message: (plan: ManagedWorktreePlan) => string,
+  resolvePlan: () => ManagedWorktreePlan,
   sweep: AllocationSweep
-): WorkspaceAuthorization => {
+): Extract<WorkspaceAuthorization, { readonly kind: 'handoff' }> => {
   const previousWriteGrant = state.writeGrant
   assertNoLiveExecution(
     authority,
@@ -372,7 +402,8 @@ export const isolateContendedWriter = (
     state,
     source,
     taskId,
-    'checkout-contention',
+    allocationReason,
+    resolvePlan,
     sweep,
     allocation => {
       const destination = allocation.intent.targetPath
@@ -380,7 +411,7 @@ export const isolateContendedWriter = (
         ...allocation.intent,
         id: newId(),
         kind: 'handoff',
-        reason: 'isolate-contended-writer',
+        reason: handoffReason,
         createdAt: now(),
       }
       const targetBinding: BindingRecord = {
@@ -397,8 +428,8 @@ export const isolateContendedWriter = (
         operationId: handoffOperation.id,
         from: toBinding(state.binding),
         target: grant,
-        reason:
-          'Another task uses or needs the requested checkout. The new detached worktree starts at its current commit; local edits and untracked files were not copied',
+        reason: message(allocation.plan),
+        head: allocation.head,
       }
       const targetLease: GrantLease = {
         grant,
@@ -436,5 +467,74 @@ export const isolateContendedWriter = (
       state.parked = true
       return { kind: 'handoff', handoff }
     }
+  )
+}
+
+export const isolateContendedWriter = (
+  authority: WorkspaceAuthority,
+  state: ConversationState,
+  source: WorkspaceSource,
+  taskId: WorkspaceId,
+  sweep: AllocationSweep
+): WorkspaceAuthorization => {
+  const commit = currentCommit(source.git)
+  return handoffToAllocatedWorktree(
+    authority,
+    state,
+    source,
+    taskId,
+    'checkout-contention',
+    'isolate-contended-writer',
+    () =>
+      'Another task uses or needs the requested checkout. The new detached worktree starts at its current commit; local edits and untracked files were not copied',
+    () => ({ mode: 'detached', commit }),
+    sweep
+  )
+}
+
+const explicitIsolationMessage = (plan: ManagedWorktreePlan): string => {
+  switch (plan.mode) {
+    case 'detached':
+      return 'Isolated this conversation into a new detached worktree; local edits and untracked files from the previous checkout were not copied'
+    case 'branch':
+      return `Isolated this conversation into a new worktree on branch ${plan.branch}; local edits and untracked files from the previous checkout were not copied`
+    case 'new-branch':
+      return `Isolated this conversation into a new worktree on new branch ${plan.branch}; local edits and untracked files from the previous checkout were not copied`
+  }
+}
+
+export const isolateLeadWorkspace = (
+  authority: WorkspaceAuthority,
+  state: ConversationState,
+  source: WorkspaceSource,
+  taskId: WorkspaceId,
+  target: IsolateTarget | undefined,
+  sweep: AllocationSweep
+): IsolateResult => {
+  assertNoLiveExecution(
+    authority,
+    state,
+    { workspaceId: source.workspace.id },
+    'moved to a separate worktree'
+  )
+  if (source.workspace.origin === 'managed') {
+    const head = checkoutHead(source.workspace.path)
+    return {
+      kind: 'already-isolated',
+      path: source.workspace.path,
+      ...(head === undefined ? {} : { head }),
+    }
+  }
+  if (target?.branch === undefined && target?.from === undefined) currentCommit(source.git)
+  return handoffToAllocatedWorktree(
+    authority,
+    state,
+    source,
+    taskId,
+    'explicit-isolation',
+    'explicit-isolation',
+    explicitIsolationMessage,
+    () => resolveIsolatePlan(source.git, target),
+    sweep
   )
 }

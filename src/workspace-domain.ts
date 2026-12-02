@@ -132,13 +132,55 @@ export const WorkspaceBindingSchema = Schema.Struct({
 export type WorkspaceBinding = typeof WorkspaceBindingSchema.Type
 export const sameBinding = Schema.toEquivalence(WorkspaceBindingSchema)
 
+export const GitRefOperand = Schema.NonEmptyString.check(
+  Schema.makeFilter(value =>
+    value.includes('\0') || value.startsWith('-')
+      ? 'must be a Git branch or ref name without NUL bytes or a leading dash'
+      : undefined
+  )
+)
+
+export const IsolateTargetSchema = Schema.Struct({
+  branch: Schema.optional(GitRefOperand),
+  newBranch: Schema.optional(GitRefOperand),
+  from: Schema.optional(GitRefOperand),
+}).check(
+  Schema.makeFilter(value =>
+    value.branch !== undefined && (value.newBranch !== undefined || value.from !== undefined)
+      ? 'cannot combine branch with newBranch or from'
+      : undefined
+  )
+)
+export type IsolateTarget = typeof IsolateTargetSchema.Type
+
+export const WorkspaceHeadSchema = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal('branch'), name: Schema.NonEmptyString }),
+  Schema.Struct({
+    kind: Schema.Literal('detached'),
+    commit: Schema.NonEmptyString,
+    subject: Schema.optional(Schema.NonEmptyString),
+  }),
+])
+export type WorkspaceHead = typeof WorkspaceHeadSchema.Type
+
 export const WorkspaceHandoffSchema = Schema.Struct({
   operationId: WorkspaceId,
   from: WorkspaceBindingSchema,
   target: WorkspaceGrantSchema,
   reason: Schema.NonEmptyString,
+  head: Schema.optional(WorkspaceHeadSchema),
 })
 export type WorkspaceHandoff = typeof WorkspaceHandoffSchema.Type
+
+export const IsolateResultSchema = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal('already-isolated'),
+    path: AbsolutePath,
+    head: Schema.optional(WorkspaceHeadSchema),
+  }),
+  Schema.Struct({ kind: Schema.Literal('handoff'), handoff: WorkspaceHandoffSchema }),
+])
+export type IsolateResult = typeof IsolateResultSchema.Type
 
 const ScopedOutcomeSchema = Schema.Union([
   Schema.Struct({ kind: Schema.Literal('ready'), grant: WorkspaceGrantSchema }),
@@ -160,16 +202,6 @@ export const WorkspaceAuthorizationSchema = Schema.Union([
   Schema.Struct({ kind: Schema.Literal('handoff'), handoff: WorkspaceHandoffSchema }),
 ])
 export type WorkspaceAuthorization = typeof WorkspaceAuthorizationSchema.Type
-
-export const WorkspaceHeadSchema = Schema.Union([
-  Schema.Struct({ kind: Schema.Literal('branch'), name: Schema.NonEmptyString }),
-  Schema.Struct({
-    kind: Schema.Literal('detached'),
-    commit: Schema.NonEmptyString,
-    subject: Schema.optional(Schema.NonEmptyString),
-  }),
-])
-export type WorkspaceHead = typeof WorkspaceHeadSchema.Type
 
 const PausedTaskFenceFields = {
   taskId: WorkspaceId,
@@ -424,7 +456,11 @@ export type PublicationReference = typeof PublicationReferenceSchema.Type
 export const EvidenceVerdictSchema = Schema.Literals(['valid', 'invalid', 'unknown'])
 export type EvidenceVerdict = typeof EvidenceVerdictSchema.Type
 
-export const AllocationReasonSchema = Schema.Literals(['delegated-writer', 'checkout-contention'])
+export const AllocationReasonSchema = Schema.Literals([
+  'delegated-writer',
+  'checkout-contention',
+  'explicit-isolation',
+])
 export type AllocationReason = typeof AllocationReasonSchema.Type
 
 export const SweepMomentSchema = Schema.Literals(['quit', 'allocation'])
@@ -609,6 +645,7 @@ export interface WorkspaceAttachment {
     paused: PausedTaskDecision
   ): Effect.Effect<WriterAdmission, WorkspaceError>
   select(selection: WorkspaceSelection): Effect.Effect<WorkspaceHandoff, WorkspaceError>
+  isolate(target?: IsolateTarget): Effect.Effect<IsolateResult, WorkspaceError>
   reportExecution(
     grant: WorkspaceGrant,
     fact: WorkspaceExecutionFact

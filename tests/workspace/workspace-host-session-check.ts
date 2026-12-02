@@ -2744,6 +2744,271 @@ try {
     }
   )
   await claim(
+    'workspace isolate lands directly on a requested branch or newBranch from a dirty unreserved checkout, reports head without sibling-cancel noise on solo calls, and returns already-isolated afterward',
+    async () => {
+      const isoRepo = join(fixture, 'isolate-host-repo')
+      mkdirSync(isoRepo)
+      git(['init', '--quiet', '-b', 'main'], isoRepo)
+      git(['config', 'user.email', 'host-session@example.invalid'], isoRepo)
+      git(['config', 'user.name', 'host session check'], isoRepo)
+      writeFileSync(join(isoRepo, 'README.md'), 'main copy\n')
+      git(['add', 'README.md'], isoRepo)
+      git(['commit', '--quiet', '-m', 'main base'], isoRepo)
+      git(['switch', '--quiet', '-c', 'pr-423'], isoRepo)
+      writeFileSync(join(isoRepo, 'README.md'), 'pr-423 copy\n')
+      git(['add', 'README.md'], isoRepo)
+      git(['commit', '--quiet', '-m', 'pr 423'], isoRepo)
+      git(['switch', '--quiet', 'main'], isoRepo)
+      writeFileSync(join(isoRepo, 'outside-agent.txt'), 'uncommitted outside work\n')
+
+      const isoSessionDir = join(fixture, 'sessions')
+      const isoManager = pi.SessionManager.create(isoRepo, isoSessionDir)
+      const sessionFile = isoManager.getSessionFile()
+      assert.ok(sessionFile !== undefined)
+      const isoAttached = await lifecycle.attach({
+        conversation: {
+          sessionId: isoManager.getSessionId(),
+          sessionFile,
+          dataHome,
+        },
+        cwd: isoRepo,
+      })
+      const { offline: isoOffline, script: isoScript } = await offlineScript('host-isolate', [
+        [toolCall('iso-1', 'workspace', { action: 'isolate', branch: 'pr-423' })],
+        [
+          toolCall('iso-write', 'write', { path: 'isolated.txt', content: 'from pr-423\n' }),
+          toolCall('iso-repeat', 'workspace', { action: 'isolate', newBranch: 'unused' }),
+        ],
+      ])
+      const isoOpened = await openLeadHost({
+        attachment: isoAttached.effect,
+        manager: isoManager,
+        offline: isoOffline,
+        cwd: isoRepo,
+      })
+      try {
+        await isoOpened.runtime.session.prompt('Isolate onto pr-423 and write a file.')
+        await waitFor(
+          'the isolated turns',
+          () => (isoScript.calls() >= 3 ? true : undefined),
+          IN_MEMORY_POLL
+        )
+        await isoOpened.runtime.session.waitForIdle()
+        assert.equal(isoScript.calls(), 3)
+        assert.notEqual(resolve(isoOpened.runtime.cwd), resolve(isoRepo))
+        assert.equal(
+          git(['symbolic-ref', '--short', 'HEAD'], isoOpened.runtime.cwd).trim(),
+          'pr-423'
+        )
+        assert.equal(
+          readFileSync(join(isoOpened.runtime.cwd, 'isolated.txt'), 'utf8'),
+          'from pr-423\n'
+        )
+        assert.equal(existsSync(join(isoRepo, 'isolated.txt')), false)
+        assert.equal(
+          readFileSync(join(isoRepo, 'outside-agent.txt'), 'utf8'),
+          'uncommitted outside work\n'
+        )
+        const isoResult = toolResults(isoOpened.runtime)
+        assert.equal(isoResult('iso-1').isError, false, isoResult('iso-1').text)
+        assert.equal(isoResult('iso-write').isError, false, isoResult('iso-write').text)
+        assert.equal(isoResult('iso-repeat').isError, false, isoResult('iso-repeat').text)
+        assert.ok(isoResult('iso-repeat').text.includes('"isolated":"already-isolated"'))
+        const handoffs = isoOpened.runtime.session.sessionManager.getEntries().flatMap(entry => {
+          const text = handoffText(entry)
+          return text === undefined ? [] : [text]
+        })
+        assert.equal(handoffs.length, 1)
+        assert.ok(
+          handoffs[0]?.includes(`Current checkout: ${isoOpened.runtime.cwd} (on branch pr-423).`),
+          handoffs[0]
+        )
+        assert.equal(
+          handoffs[0]?.includes('Other calls of that batch'),
+          false,
+          'solo isolate omits cancelled-siblings guidance'
+        )
+      } finally {
+        await isoOpened.close()
+      }
+      const preExisting = (await lifecycle.inspect({ cwd: isoRepo })).filter(
+        view => view.origin === 'pre-existing'
+      )
+      assert.equal(preExisting.length, 1, 'the pre-existing checkout is still listed')
+      assert.ok(
+        preExisting.every(view => view.reservationId === undefined),
+        'explicit isolation never reserved the pre-existing checkout'
+      )
+
+      const newBranchManager = pi.SessionManager.create(isoRepo, isoSessionDir)
+      const newBranchFile = newBranchManager.getSessionFile()
+      assert.ok(newBranchFile !== undefined)
+      const newBranchAttached = await lifecycle.attach({
+        conversation: {
+          sessionId: newBranchManager.getSessionId(),
+          sessionFile: newBranchFile,
+          dataHome,
+        },
+        cwd: isoRepo,
+      })
+      const { offline: newBranchOffline, script: newBranchScript } = await offlineScript(
+        'host-isolate-new-branch',
+        [
+          [
+            toolCall('iso-new', 'workspace', {
+              action: 'isolate',
+              newBranch: 'fix/from-pr-423',
+              from: 'pr-423',
+            }),
+          ],
+        ]
+      )
+      const newBranchOpened = await openLeadHost({
+        attachment: newBranchAttached.effect,
+        manager: newBranchManager,
+        offline: newBranchOffline,
+        cwd: isoRepo,
+      })
+      try {
+        await newBranchOpened.runtime.session.prompt('Isolate onto a new branch from pr-423.')
+        await waitFor(
+          'the new-branch isolated continuation',
+          () => (newBranchScript.calls() >= 2 ? true : undefined),
+          IN_MEMORY_POLL
+        )
+        await newBranchOpened.runtime.session.waitForIdle()
+        assert.equal(newBranchScript.calls(), 2, 'one switch, then one continuation turn')
+        assert.equal(
+          git(['symbolic-ref', '--short', 'HEAD'], newBranchOpened.runtime.cwd).trim(),
+          'fix/from-pr-423'
+        )
+        assert.equal(
+          readFileSync(join(newBranchOpened.runtime.cwd, 'README.md'), 'utf8'),
+          'pr-423 copy\n'
+        )
+      } finally {
+        await newBranchOpened.close()
+      }
+    }
+  )
+  await claim(
+    'workspace artifacts on a contended checkout creates the task folder once the switch confirms, reports its path in dev/workspace-switch without a second artifacts call, and creates nothing when the switch is cancelled',
+    async () => {
+      const artAuthorityRoot = join(fixture, 'artifacts-switch-authority')
+      const artLifecycle = await openLifecycle({ root: artAuthorityRoot })
+      const artSquatterManager = pi.SessionManager.create(lead, sessionDir)
+      const artSquatter = await artLifecycle.attach({
+        conversation: conversationAt(artSquatterManager),
+        cwd: lead,
+      })
+      try {
+        assert.equal((await artSquatter.authorize({ kind: 'write' })).kind, 'ready')
+
+        const cancelManager = pi.SessionManager.create(lead, sessionDir)
+        const cancelAttached = await artLifecycle.attach({
+          conversation: conversationAt(cancelManager),
+          cwd: lead,
+        })
+        const { offline: cancelOffline } = await offlineScript('host-artifacts-cancel', [
+          [toolCall('art-cancel', 'workspace', { action: 'artifacts' })],
+        ])
+        const cancelDialog = interactive(() => undefined)
+        const cancelOpened = await openLeadHost({
+          lifecycle: artLifecycle.effect,
+          attachment: cancelAttached.effect,
+          manager: cancelManager,
+          offline: cancelOffline,
+          cwd: lead,
+          ui: cancelDialog.ui,
+          extensions: [
+            {
+              name: 'cancel-artifacts-switch',
+              factory: ext => {
+                ext.on('session_before_switch', () => ({ cancel: true }))
+              },
+            },
+          ],
+        })
+        try {
+          await cancelOpened.runtime.session.prompt('Try artifacts when switch is cancelled.')
+          await cancelOpened.runtime.session.waitForIdle()
+          await waitFor(
+            'the cancelled artifacts switch to be reported',
+            () =>
+              cancelDialog.notices.includes(
+                'Checkout switch cancelled. Still using the previous checkout.'
+              )
+                ? true
+                : undefined,
+            IN_MEMORY_POLL
+          )
+          const cancelReply = toolResults(cancelOpened.runtime)('art-cancel')
+          assert.equal(cancelReply.isError, false, cancelReply.text)
+          assert.match(cancelReply.text, /"artifacts":"switch-requested"/)
+          assert.equal(resolve(cancelOpened.runtime.cwd), resolve(lead))
+          assert.equal(
+            existsSync(join(artAuthorityRoot, 'artifacts')),
+            false,
+            'a cancelled artifacts switch creates no artifacts directory'
+          )
+        } finally {
+          await cancelOpened.close()
+        }
+
+        const artManager = pi.SessionManager.create(lead, sessionDir)
+        const artAttached = await artLifecycle.attach({
+          conversation: conversationAt(artManager),
+          cwd: lead,
+        })
+        const { offline: artOffline, script: artScript } = await offlineScript(
+          'host-artifacts-switch',
+          [[toolCall('art-1', 'workspace', { action: 'artifacts' })]]
+        )
+        const artOpened = await openLeadHost({
+          lifecycle: artLifecycle.effect,
+          attachment: artAttached.effect,
+          manager: artManager,
+          offline: artOffline,
+          cwd: lead,
+        })
+        try {
+          await artOpened.runtime.session.prompt('Get the task artifacts folder.')
+          await waitFor(
+            'the artifacts switch continuation',
+            () => (artScript.calls() >= 2 ? true : undefined),
+            IN_MEMORY_POLL
+          )
+          await artOpened.runtime.session.waitForIdle()
+          assert.equal(artScript.calls(), 2, 'one continuation turn with no second artifacts call')
+          const switchedTask = artOpened.host.attachment.binding.taskId
+          assert.ok(switchedTask !== undefined)
+          const expectedDir = join(artAuthorityRoot, 'artifacts', switchedTask)
+          const handoffs = artOpened.runtime.session.sessionManager.getEntries().flatMap(entry => {
+            const text = handoffText(entry)
+            return text === undefined ? [] : [text]
+          })
+          assert.equal(handoffs.length, 1, JSON.stringify({ handoffs, switchedTask, expectedDir }))
+          assert.ok(
+            existsSync(expectedDir),
+            `task folder was created after switch confirmation: ${JSON.stringify({ expectedDir, handoffs })}`
+          )
+          assert.ok(handoffs[0]?.includes(`Task folder: ${expectedDir}.`), handoffs[0])
+          assert.ok(handoffs[0]?.includes('(detached at '), handoffs[0])
+          assert.equal(
+            handoffs[0]?.includes('Other calls of that batch'),
+            false,
+            'solo artifacts switch omits cancelled-siblings guidance'
+          )
+        } finally {
+          await artOpened.close()
+        }
+      } finally {
+        await artSquatter.close()
+        await artLifecycle.close()
+      }
+    }
+  )
+  await claim(
     'the usage profiler, reading the conversations these probes saved, classifies every tool error dev returned in them',
     async () => {
       const saved = await Effect.runPromise(

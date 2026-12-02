@@ -345,6 +345,14 @@ export const makeWorkspaceLifecycle = Effect.fnUntraced(function* (options?: {
       authorizeWriter: (operation, paused) =>
         open(request({ op: 'authorize-writer', attachmentId, operation, paused })),
       select: selection => open(request({ op: 'select', attachmentId, selection })),
+      isolate: target =>
+        open(
+          request({
+            op: 'isolate',
+            attachmentId,
+            ...(target === undefined ? {} : { target }),
+          })
+        ),
       reportExecution: (grant, fact) =>
         open(request({ op: 'report-execution', attachmentId, grant, fact })),
       handoff: (transition, replace) =>

@@ -28,6 +28,7 @@ import {
   type WorkspaceSelection,
 } from './workspace-domain.ts'
 import { acquirePathGates, releaseGates } from './workspace-gates.ts'
+import { checkoutHead } from './workspace-git.ts'
 import {
   assertNoUnresolvedRelease,
   getReservation,
@@ -87,6 +88,7 @@ export const selectWorkspace = (
   const target = resolveSelection(authority, selection)
   validateWorkspaceIdentity(authority, target.workspace)
   const source = currentSource(authority, state)
+  const targetHead = checkoutHead(target.workspace.path)
   if (
     source.repo === target.repo &&
     source.workspace.id === target.workspace.id &&
@@ -99,6 +101,7 @@ export const selectWorkspace = (
         from: toBinding(state.binding),
         target: current,
         reason: 'This conversation already uses the selected checkout.',
+        ...(targetHead === undefined ? {} : { head: targetHead }),
       }
   }
   const targetUses = inDb(authority, target.repo, db => getActiveUseRows(db, target.workspace.id))
@@ -162,6 +165,7 @@ export const selectWorkspace = (
     from: toBinding(state.binding),
     target: grant,
     reason: 'Using the selected checkout and its files. Nothing is copied',
+    ...(targetHead === undefined ? {} : { head: targetHead }),
   }
   const targetLease: GrantLease = {
     grant,

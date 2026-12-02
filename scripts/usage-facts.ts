@@ -98,7 +98,8 @@ const ERROR_TEXTS: readonly ErrorText[] = [
   },
   {
     outcome: 'blocked',
-    pattern: /^(?:No checkout switch was requested|No directory was created): /,
+    pattern:
+      /^(?:No checkout switch was requested|No directory was created|Could not isolate checkout): /,
     tools: ['workspace'],
   },
   {
