@@ -47,4 +47,4 @@ Quit is the only session-end sweep ([issue #44](https://github.com/taekwondodev/
 
 ## Accepted external-process race boundary
 
-Coordination does not contain concurrent filesystem changes by nonparticipants. This accepted limit lives in [SECURITY](../../SECURITY.md#outside-the-protection); [release](../workspace-cleanup.md#release) states the precaution. Revisit before supporting external writers during release or promising atomic deletion containment; it does not relax sweep gates or rechecks.
+Coordination does not contain concurrent filesystem changes by nonparticipants. This is an accepted limit; [release](../workspace-cleanup.md#release) states the precaution. Revisit before supporting external writers during release or promising atomic deletion containment; it does not relax sweep gates or rechecks.

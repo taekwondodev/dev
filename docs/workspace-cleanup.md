@@ -40,7 +40,7 @@ A pre-existing checkout no task reserves is never swept, so uses its ended sessi
 
 Release respects explicit Git worktree locks. A failed or interrupted removal stays `release-review`; rerun release to finish it. Leftover directories are deleted only within the [deletion bounds](adr/0012-workspace-release.md#fenced-effects), which require Git to confirm the worktree is no longer registered: an unreadable Git worktree list prevents that deletion. When the directory is already gone, retry retains the interrupted removal's recorded HEAD as sibling delivery evidence.
 
-Stop independently started tools and avoid external edits during removal. The [external-process race](../SECURITY.md#outside-the-protection) remains outside dev's protection.
+Stop independently started tools and avoid external edits during removal. A process outside dev that changes files during removal remains outside dev's protection.
 
 ## Quit and interruption
 

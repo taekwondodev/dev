@@ -44,4 +44,4 @@ A live process prevents switching or automatic isolation because moving its conv
 
 ## Executable extensions
 
-The [accepted policy](https://github.com/taekwondodev/dev/issues/36#issuecomment-5815706403) trusts Pi and installed extensions rather than sandboxing arbitrary plugins. Non-project presentation, status and notification effects need no admission; trust does not exempt project writes. This accepts targeted integration maintenance instead of universal containment. [SECURITY](../../SECURITY.md) owns the trusted base, Pi folder-trust exception and extension review requirements.
+The [accepted policy](https://github.com/taekwondodev/dev/issues/36#issuecomment-5815706403) trusts Pi and installed extensions rather than sandboxing arbitrary plugins. Non-project presentation, status and notification effects need no admission; trust does not exempt project writes. This accepts targeted integration maintenance instead of universal containment. [SECURITY](../../SECURITY.md) owns the trusted base and the Pi folder-trust exception.

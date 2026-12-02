@@ -18,7 +18,7 @@ Update the owner of each meaning; link to it from other artifacts. Issues and PR
 | `docs/ARCHITECTURE.md`                         | Current component responsibilities and a decision-record index                                 |
 | `README.md`                                    | Project introduction, installation entry point and documentation navigation                    |
 | Feature guide                                  | Use, observable behavior, limits and recovery for one capability                               |
-| `SECURITY.md`                                  | Trusted base, extension review requirements and protection limits                              |
+| `SECURITY.md`                                  | What a user trusts by installing dev, risks to watch for and how to report                     |
 | `docs/DEVELOPMENT.md`, `docs/private-state.md` | Contributor setup, verification and maintenance conventions                                    |
 | Code, tests and configuration                  | Exact APIs, algorithms, schemas and executable defaults                                        |
 | Shared workflow library                        | Portable development procedures and skill contracts                                            |

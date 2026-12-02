@@ -4,7 +4,7 @@ Version a default dispatch with the implementation and resolve it from the insta
 
 Keep private runtime state in checkout-local, Git-ignored `.dev/` by default; data-home overrides change private storage only. Clones then share code without distributing history or credentials, and code updates change the default dispatch without moving private data.
 
-Authentication is account-wide: Pi, dev and its children share the [Pi credential store](../../SECURITY.md#credentials), independently of data-home overrides. Keeping one canonical credential store avoids copies drifting apart when the user logs in from either environment.
+Authentication is account-wide: Pi, dev and its children share the [Pi credential store](../../SECURITY.md#what-to-watch-for), independently of data-home overrides. Keeping one canonical credential store avoids copies drifting apart when the user logs in from either environment.
 
 Workspace ownership is the narrow exception to checkout-local runtime storage. The [approved authority](https://github.com/taekwondodev/dev/issues/31#issuecomment-5798717688) uses the OS-account location in the [state map](../launcher-state.md#state), independent of `HOME`, installation location or a data-home override. All installations must discover the same reservations and stable gates, otherwise changing data home could admit competing writers. Managed worktrees live under that authority; existing checkouts, Pi conversations, credentials and other profiles are not relocated. Initial support is local, non-synchronized macOS storage, not multi-machine coordination.
 

@@ -84,7 +84,7 @@ For the command procedure and its publication effects, use [Upgrade](upgrade.md)
 
 Use the installed Pi contracts below and the integration tests when an API changes. Session replacement and tool termination are exercised in `tests/workspace/workspace-host-session-check.ts`; native skill invocation and coordinator delivery in `tests/work/`; compaction in `tests/compaction-check.ts`, child checks and TUI probes. Profiler decoding depends on recorded message shapes and error/continuation text, so type checking alone cannot verify it: run `profile:check` and retain the upgrade guide's live-session check.
 
-Keep API dependencies in their adapters and regression tests, not a second API inventory in an operator guide. Changed extension effects also require the [security review](../SECURITY.md#adding-or-updating-an-extension).
+Keep API dependencies in their adapters and regression tests, not a second API inventory in an operator guide.
 
 ### Pi contract pages
 
