@@ -3,7 +3,7 @@
 - Default mode: `pr`.
 - Integration target and PR base: `taekwondodev/dev`, remote `origin`, branch `main`.
 - PR source: branches on `origin`.
-- Required verification: run the relevant local checks documented in `docs/DEVELOPMENT.md`.
-- CI: none.
+- Remote CI: none.
+- Required verification: see `AGENTS.md` (and `docs/DEVELOPMENT.md` for targeted suites).
 
-Before selecting the route or preparing a branch, read the shared delivery reference supplied by `implement` (`references/delivery.md`).
+Before selecting the route or preparing a branch, load the `dev-cycle` skill's delivery reference.

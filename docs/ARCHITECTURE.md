@@ -1,6 +1,6 @@
 # Architecture
 
-Dev connects Pi, the shared workflow library, background execution and workspace coordination. This is a map of the current system. [CONTEXT](../CONTEXT.md) defines its terms, feature guides describe use, and the [decision records](#decision-records) explain architectural tradeoffs.
+Dev connects Pi, the shared workflow library, background execution and workspace coordination. This is a map of the current system. [GLOSSARY](../GLOSSARY.md) defines its terms, feature guides describe use, and the [decision records](#decision-records) explain architectural tradeoffs.
 
 ## Use cases
 

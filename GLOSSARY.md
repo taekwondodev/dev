@@ -1,6 +1,6 @@
-# Domain context
+# Dev Glossary
 
-Dev is a personal agent distro built on Pi. This glossary defines the terms contributors use in code, documentation and task artifacts. [Architecture](docs/ARCHITECTURE.md) maps their owners; feature guides describe their behavior. [Domain conventions](docs/agents/domain.md) cover a missing term and a conflict with an accepted decision.
+Dev is a personal agent distro built on Pi. This glossary defines the canonical terms contributors use in code, documentation, and task artifacts. [Architecture](docs/ARCHITECTURE.md) maps their owners; feature guides cover user-facing behavior. [Domain docs](docs/agents/domain.md) cover missing terms and conflicts with accepted decisions.
 
 Text an agent reads while working on another repository, including the structured values it carries, and text dev prints for the user use the [outward vocabulary](scripts/model-text-terms.ts) instead of these terms.
 
