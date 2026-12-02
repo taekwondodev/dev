@@ -34,7 +34,8 @@ interface HeldRequest {
   readonly context: RequestContext
   readonly options: RequestOptions
   finish(input?: number, output?: number, text?: string, error?: string, cost?: number): void
-  callTool(): void
+  finishLength(input?: number, output?: number, text?: string): void
+  callTool(input?: number): void
 }
 interface Announcement {
   readonly entryId: string
@@ -86,6 +87,9 @@ let sequence = 0
 const open = async (
   options: {
     readonly tokens?: number
+    readonly contextWindow?: number
+    readonly reasoning?: boolean
+    readonly thinkingLevel?: Pi.AgentSession['thinkingLevel']
     readonly enabled?: boolean
     readonly retry?: {
       enabled: boolean
@@ -98,6 +102,7 @@ const open = async (
     readonly before?: Pi.ExtensionFactory
     readonly files?: boolean
     readonly tool?: boolean
+    readonly toolResultText?: string
     readonly modelBudgets?: { readonly reserveTokens: number; readonly keepRecentTokens: number }
   } = {}
 ) => {
@@ -107,7 +112,7 @@ const open = async (
   const announcements: Announcement[] = []
   let bound: Pi.AgentSession | undefined
   let holdOrdinary = false
-  let tokens = options.tokens ?? 81921
+  let tokens = options.tokens ?? 65537
   const offline = await makeOfflineModel({
     pi,
     importFromPi,
@@ -137,7 +142,16 @@ const open = async (
           else stream.push({ type: 'done', reason: 'stop', message })
           stream.end()
         },
-        callTool() {
+        finishLength(input = 100000, output = 10, text = 'TRUNCATED-PARTIAL') {
+          const message = usage(
+            parts.assistantMessage([{ type: 'text', text }], 'length'),
+            input,
+            output
+          )
+          stream.push({ type: 'done', reason: 'length', message })
+          stream.end()
+        },
+        callTool(input = 100) {
           const message = usage(
             parts.assistantMessage(
               [
@@ -150,7 +164,7 @@ const open = async (
               ],
               'toolUse'
             ),
-            100
+            input
           )
           stream.push({ type: 'done', reason: 'toolUse', message })
           stream.end()
@@ -165,7 +179,8 @@ const open = async (
       return stream
     },
   })
-  offline.model.contextWindow = 131072
+  offline.model.contextWindow = options.contextWindow ?? 131072
+  if (options.reasoning) offline.model.reasoning = true
   const manager = pi.SessionManager.inMemory(fixture)
   const oldId = manager.appendMessage({
     role: 'user',
@@ -248,7 +263,7 @@ const open = async (
               description: 'Returns a fixed result.',
               parameters: { type: 'object', properties: {} },
               execute: async () => ({
-                content: [{ type: 'text', text: 'PROBE-TOOL-RESULT' }],
+                content: [{ type: 'text', text: options.toolResultText ?? 'PROBE-TOOL-RESULT' }],
                 details: undefined,
               }),
             })
@@ -261,6 +276,7 @@ const open = async (
     services,
     sessionManager: manager,
     model: offline.model,
+    thinkingLevel: options.thinkingLevel,
     tools: options.tool ? ['probe_tool'] : [],
   })
   bound = session
@@ -342,10 +358,11 @@ const open = async (
 
 try {
   await claim(
-    'advance eligibility is strict and respects disabled compaction and a missing cut',
+    'advance eligibility is strict and respects disabled compaction, small-window clamping and a missing cut',
     async () => {
       for (const options of [
-        { tokens: 81920 },
+        { tokens: 65536 },
+        { contextWindow: 65536, tokens: 24576 },
         { enabled: false },
         { keepRecentTokens: 1000000 },
       ]) {
@@ -363,6 +380,16 @@ try {
         } finally {
           await rig.close()
         }
+      }
+      const small = await open({ contextWindow: 65536, tokens: 24577 })
+      try {
+        await small.start()
+        const request = await small.summary()
+        request.finish()
+        await small.applied()
+        assert.equal(small.compactions().length, 1)
+      } finally {
+        await small.close()
       }
     }
   )
@@ -936,14 +963,14 @@ try {
     'effective per-model budgets determine eligibility and the retained cut',
     async () => {
       const rig = await open({
-        tokens: 82304,
+        tokens: 65920,
         keepRecentTokens: 1000000,
         modelBudgets: { reserveTokens: 16000, keepRecentTokens: 64 },
       })
       try {
         await rig.start()
         assert.equal(rig.summaries.length, 0)
-        rig.tokens(82305)
+        rig.tokens(65921)
         await rig.session.prompt(recent)
         assert.equal(rig.session.model?.contextWindow, 131072)
         assert.equal(
@@ -1262,6 +1289,437 @@ try {
       } finally {
         release.resolve()
         await rig.close()
+      }
+    }
+  )
+
+  await claim(
+    'background compaction disables thinking only for summarization without changing session effort',
+    async () => {
+      const rig = await open({ reasoning: true, thinkingLevel: 'high' })
+      try {
+        assert.equal(rig.session.thinkingLevel, 'high')
+        await rig.start()
+        const request = await rig.summary()
+        assert.equal(rig.ordinary[0]?.options?.reasoning, 'high')
+        assert.equal(request.options?.reasoning, undefined)
+        assert.equal(rig.session.thinkingLevel, 'high')
+        request.finish()
+        await rig.applied()
+        rig.tokens(100)
+        await rig.session.prompt('ordinary after compaction')
+        assert.equal(rig.ordinary[1]?.options?.reasoning, 'high')
+        assert.equal(rig.session.thinkingLevel, 'high')
+      } finally {
+        await rig.close()
+      }
+    }
+  )
+
+  await claim(
+    'split-turn background compaction runs history and turn-prefix summaries concurrently and preserves native merged output and cancellation',
+    async () => {
+      const rig = await open({ files: true, tool: true, keepRecentTokens: 64 })
+      try {
+        rig.hold()
+        const prompt = rig.session.prompt('SPLIT-TURN-USER '.repeat(60))
+        const firstTurn = await waitFor('split-turn tool request', () => rig.ordinary[0], {
+          intervalMs: 5,
+        })
+        firstTurn.callTool(100)
+        const secondTurn = await waitFor('split-turn continuation', () => rig.ordinary[1], {
+          intervalMs: 5,
+        })
+        secondTurn.finish(65537, 0, 'RECENT-ASSISTANT '.repeat(60))
+        await prompt
+        const firstSummary = await rig.summary(0)
+        const secondSummary = await rig.summary(1)
+        assert.equal(firstSummary.options?.signal, secondSummary.options?.signal)
+        const isTurnPrefix = (request: HeldRequest) =>
+          textOf(request.context).includes('Original Request')
+        const [historyReq, turnReq] = isTurnPrefix(firstSummary)
+          ? [secondSummary, firstSummary]
+          : [firstSummary, secondSummary]
+        assert.equal(isTurnPrefix(historyReq), false)
+        assert.equal(isTurnPrefix(turnReq), true)
+        turnReq.finish(6, 2, 'TURN-PREFIX-SUMMARY')
+        historyReq.finish(10, 4, 'HISTORY-SUMMARY')
+        const compacted = await rig.applied()
+        assert.equal(
+          compacted.summary,
+          'HISTORY-SUMMARY\n\n---\n\n**Turn Context (split turn):**\n\nTURN-PREFIX-SUMMARY\n\n<read-files>\ntracked.ts\n</read-files>'
+        )
+        assert.deepEqual(compacted.details, { readFiles: ['tracked.ts'], modifiedFiles: [] })
+        await rig.usageReaches(22)
+      } finally {
+        await rig.close()
+      }
+
+      const failing = await open({ tool: true, keepRecentTokens: 64 })
+      try {
+        failing.hold()
+        const prompt = failing.session.prompt('SPLIT-FAIL-USER '.repeat(60))
+        const firstTurn = await waitFor('split-fail tool request', () => failing.ordinary[0], {
+          intervalMs: 5,
+        })
+        firstTurn.callTool(100)
+        const secondTurn = await waitFor('split-fail continuation', () => failing.ordinary[1], {
+          intervalMs: 5,
+        })
+        secondTurn.finish(65537, 0, 'RECENT-FAIL-ASSISTANT '.repeat(60))
+        await prompt
+        const firstSummary = await failing.summary(0)
+        const secondSummary = await failing.summary(1)
+        firstSummary.finish(0, 0, '', 'split branch failed')
+        await failing.ended()
+        assert.equal(secondSummary.options?.signal?.aborted, true)
+        assert.equal(failing.compactions().length, 0)
+      } finally {
+        await failing.close()
+      }
+    }
+  )
+
+  await claim(
+    'a valid ready summary applies across a native threshold crossing without triggering native compaction, while overflow and unrelieved suffixes still defer',
+    async () => {
+      const rig = await open({ tool: true })
+      try {
+        await rig.start()
+        const summary = await rig.summary()
+        rig.hold()
+        const prompt = rig.session.prompt('cross threshold while ready')
+        const active = await waitFor('concurrent tool turn', () => rig.ordinary[1], {
+          intervalMs: 5,
+        })
+        summary.finish(10, 2, 'READY-ACROSS-THRESHOLD')
+        await rig.ready()
+        active.callTool(116000)
+        const continued = await waitFor('post-compaction continuation', () => rig.ordinary[2], {
+          intervalMs: 5,
+        })
+        assert.ok(textOf(continued.context).includes('READY-ACROSS-THRESHOLD'))
+        assert.equal(rig.summaries.length, 1)
+        assert.deepEqual(rig.reasons, [])
+        assert.equal(rig.observations().filter(event => event.kind === 'native-started').length, 0)
+        continued.finish(100, 0, 'done')
+        await prompt
+        const ended = rig.observations().filter(event => event.kind === 'background-ended')
+        assert.equal(ended.length, 1)
+        assert.equal(ended[0]?.outcome.kind, 'applied')
+      } finally {
+        await rig.close()
+      }
+
+      const overflow = await open({ tool: true })
+      try {
+        await overflow.start()
+        const summary = await overflow.summary()
+        overflow.hold()
+        const prompt = overflow.session.prompt('overflow while ready')
+        const active = await waitFor('overflowing turn', () => overflow.ordinary[1], {
+          intervalMs: 5,
+        })
+        summary.finish(10, 2, 'READY-BEFORE-OVERFLOW')
+        await overflow.ready()
+        active.finish(131073, 0, 'exceeded context window')
+        const native = await overflow.summary(1)
+        assert.deepEqual(overflow.reasons, ['overflow'])
+        native.finish(10, 2, 'NATIVE-OVERFLOW')
+        await prompt
+        assert.deepEqual(
+          overflow.observations().find(event => event.kind === 'background-ended')?.outcome,
+          { kind: 'discarded', reason: 'stale-context' }
+        )
+        assert.equal(
+          overflow.compactions().some(entry => entry.summary.includes('READY-BEFORE-OVERFLOW')),
+          false
+        )
+      } finally {
+        await overflow.close()
+      }
+
+      const truncated = await open()
+      try {
+        await truncated.start()
+        const summary = await truncated.summary()
+        truncated.hold()
+        const prompt = truncated.session.prompt('length stop while ready')
+        const active = await waitFor('length-stopped turn', () => truncated.ordinary[1], {
+          intervalMs: 5,
+        })
+        summary.finish(10, 2, 'READY-BEFORE-LENGTH')
+        await truncated.ready()
+        active.finishLength(100000, 10, 'TRUNCATED-PARTIAL')
+        const native = await truncated.summary(1)
+        assert.deepEqual(truncated.reasons, ['overflow'])
+        native.finish(10, 2, 'NATIVE-LENGTH-RECOVERY')
+        const retry = await waitFor('length recovery retry', () => truncated.ordinary[2], {
+          intervalMs: 5,
+        })
+        retry.finish(100, 0, 'recovered after length')
+        await prompt
+        assert.deepEqual(
+          truncated.observations().find(event => event.kind === 'background-ended')?.outcome,
+          { kind: 'discarded', reason: 'stale-context' }
+        )
+        assert.ok(truncated.manager.getEntries().some(entry => entry.type === 'context_edit'))
+        assert.equal(
+          truncated.compactions().some(entry => entry.summary.includes('READY-BEFORE-LENGTH')),
+          false
+        )
+        assert.ok(truncated.compactions()[0]?.summary.includes('NATIVE-LENGTH-RECOVERY'))
+      } finally {
+        await truncated.close()
+      }
+
+      const hugeSuffix = await open({ tool: true, toolResultText: 'X'.repeat(470000) })
+      try {
+        await hugeSuffix.start()
+        const summary = await hugeSuffix.summary()
+        hugeSuffix.hold()
+        const prompt = hugeSuffix.session.prompt('huge suffix crosses threshold')
+        const active = await waitFor('huge suffix turn', () => hugeSuffix.ordinary[1], {
+          intervalMs: 5,
+        })
+        summary.finish(10, 2, 'UNRELIEVED-SUMMARY')
+        await hugeSuffix.ready()
+        active.callTool(100)
+        const nativeHistory = await hugeSuffix.summary(1)
+        assert.deepEqual(hugeSuffix.reasons, ['threshold'])
+        nativeHistory.finish(10, 2, 'NATIVE-AFTER-HUGE-SUFFIX')
+        const nativeTurn = await hugeSuffix.summary(2)
+        nativeTurn.finish(6, 2, 'NATIVE-TURN-PREFIX')
+        const continued = await waitFor('post-native continuation', () => hugeSuffix.ordinary[2], {
+          intervalMs: 5,
+        })
+        continued.finish(100, 0, 'done')
+        await prompt
+        assert.deepEqual(
+          hugeSuffix.observations().find(event => event.kind === 'background-ended')?.outcome,
+          { kind: 'discarded', reason: 'stale-context' }
+        )
+        assert.equal(
+          hugeSuffix.compactions().some(entry => entry.summary.includes('UNRELIEVED-SUMMARY')),
+          false
+        )
+      } finally {
+        await hugeSuffix.close()
+      }
+    }
+  )
+
+  await claim(
+    'native threshold compaction hands off an in-flight background preparation, supports abort and falls back cleanly on failure',
+    async () => {
+      const rig = await open({ tool: true })
+      try {
+        await rig.start()
+        const background = await rig.summary()
+        rig.hold()
+        const prompt = rig.session.prompt('cross threshold while preparing')
+        const active = await waitFor('threshold crossing turn', () => rig.ordinary[1], {
+          intervalMs: 5,
+        })
+        active.callTool(116000)
+        await waitFor(
+          'native threshold started',
+          () => rig.observations().find(event => event.kind === 'native-started'),
+          { intervalMs: 5 }
+        )
+        assert.equal(background.options?.signal?.aborted, false)
+        assert.equal(rig.summaries.length, 1)
+        background.finish(10, 2, 'HANDOFF-SUMMARY')
+        const continued = await waitFor('continuation after handoff', () => rig.ordinary[2], {
+          intervalMs: 5,
+        })
+        assert.ok(textOf(continued.context).includes('HANDOFF-SUMMARY'))
+        continued.finish(100, 0, 'done')
+        await prompt
+        assert.equal(rig.summaries.length, 1)
+        assert.equal(rig.compactions().length, 1)
+        const [compacted] = rig.compactions()
+        assert.ok(compacted && compacted.summary.includes('HANDOFF-SUMMARY'))
+        assert.equal(compacted.fromHook, true)
+        assert.equal(compacted.usage, undefined)
+        await rig.usageReaches(12)
+        const ended = rig.observations().filter(event => event.kind === 'background-ended')
+        assert.equal(ended.length, 1)
+        assert.deepEqual(ended[0]?.outcome, {
+          kind: 'applied',
+          placement: 'boundary',
+          entryId: compacted.id,
+        })
+        assert.equal(
+          rig.observations().find(event => event.kind === 'native-ended')?.outcome,
+          'completed'
+        )
+      } finally {
+        await rig.close()
+      }
+
+      const aborted = await open({ tool: true })
+      try {
+        await aborted.start()
+        const background = await aborted.summary()
+        aborted.hold()
+        const prompt = aborted.session.prompt('abort during handoff')
+        const active = await waitFor('abort handoff turn', () => aborted.ordinary[1], {
+          intervalMs: 5,
+        })
+        active.callTool(116000)
+        await waitFor(
+          'native threshold started for abort',
+          () => aborted.observations().find(event => event.kind === 'native-started'),
+          { intervalMs: 5 }
+        )
+        aborted.session.abortCompaction()
+        await waitFor(
+          'handoff aborted',
+          () => (background.options?.signal?.aborted ? true : undefined),
+          { intervalMs: 5 }
+        )
+        background.finish(0, 0, '', 'aborted')
+        const continued = await waitFor(
+          'continuation after aborted handoff',
+          () => aborted.ordinary[2],
+          {
+            intervalMs: 5,
+          }
+        )
+        continued.finish(100, 0, 'done')
+        await prompt
+        assert.equal(aborted.compactions().length, 0)
+        assert.equal(
+          aborted.observations().find(event => event.kind === 'native-ended')?.outcome,
+          'aborted'
+        )
+      } finally {
+        await aborted.close()
+      }
+
+      const fallback = await open({ tool: true })
+      try {
+        await fallback.start()
+        const background = await fallback.summary()
+        fallback.hold()
+        const prompt = fallback.session.prompt('fallback when handoff fails')
+        const active = await waitFor('fallback handoff turn', () => fallback.ordinary[1], {
+          intervalMs: 5,
+        })
+        active.callTool(116000)
+        await waitFor(
+          'native threshold started for fallback',
+          () => fallback.observations().find(event => event.kind === 'native-started'),
+          { intervalMs: 5 }
+        )
+        background.finish(0, 0, '', 'background failed mid-handoff')
+        const native = await fallback.summary(1)
+        native.finish(10, 2, 'NATIVE-FALLBACK-AFTER-HANDOFF')
+        const continued = await waitFor('continuation after fallback', () => fallback.ordinary[2], {
+          intervalMs: 5,
+        })
+        continued.finish(100, 0, 'done')
+        await prompt
+        assert.equal(fallback.compactions().length, 1)
+        assert.ok(fallback.compactions()[0]?.summary.includes('NATIVE-FALLBACK-AFTER-HANDOFF'))
+        assert.deepEqual(
+          fallback.observations().find(event => event.kind === 'background-ended')?.outcome,
+          { kind: 'discarded', reason: 'failure' }
+        )
+      } finally {
+        await fallback.close()
+      }
+
+      const beforeEntered = deferred<void>()
+      const beforeRelease = deferred<void>()
+      const racedBefore = await open({
+        tool: true,
+        before: api => {
+          api.on('session_before_compact', async () => {
+            beforeEntered.resolve()
+            await beforeRelease.promise
+          })
+        },
+      })
+      try {
+        await racedBefore.start()
+        const background = await racedBefore.summary()
+        racedBefore.hold()
+        const prompt = racedBefore.session.prompt('ready during earlier session_before_compact')
+        const active = await waitFor('raced before turn', () => racedBefore.ordinary[1], {
+          intervalMs: 5,
+        })
+        active.callTool(116000)
+        await beforeEntered.promise
+        background.finish(10, 2, 'READY-DURING-BEFORE-COMPACT')
+        await racedBefore.ready()
+        beforeRelease.resolve()
+        const continued = await waitFor(
+          'raced before continuation',
+          () => racedBefore.ordinary[2],
+          {
+            intervalMs: 5,
+          }
+        )
+        assert.ok(textOf(continued.context).includes('READY-DURING-BEFORE-COMPACT'))
+        continued.finish(100, 0, 'done')
+        await prompt
+        assert.equal(racedBefore.summaries.length, 1)
+        const [compacted] = racedBefore.compactions()
+        assert.ok(compacted && compacted.summary.includes('READY-DURING-BEFORE-COMPACT'))
+        assert.deepEqual(
+          racedBefore.observations().find(event => event.kind === 'background-ended')?.outcome,
+          { kind: 'applied', placement: 'boundary', entryId: compacted.id }
+        )
+      } finally {
+        beforeRelease.resolve()
+        await racedBefore.close()
+      }
+
+      const compactEntered = deferred<void>()
+      const compactRelease = deferred<void>()
+      const racedCompact = await open({
+        tool: true,
+        before: api => {
+          api.on('session_compact', async () => {
+            compactEntered.resolve()
+            await compactRelease.promise
+          })
+        },
+      })
+      try {
+        await racedCompact.start()
+        const background = await racedCompact.summary()
+        racedCompact.hold()
+        const prompt = racedCompact.session.prompt('abort during earlier session_compact')
+        const active = await waitFor('raced compact turn', () => racedCompact.ordinary[1], {
+          intervalMs: 5,
+        })
+        active.callTool(116000)
+        await waitFor(
+          'native threshold started for raced compact',
+          () => racedCompact.observations().find(event => event.kind === 'native-started'),
+          { intervalMs: 5 }
+        )
+        background.finish(10, 2, 'COMMITTED-BEFORE-ABORT')
+        await compactEntered.promise
+        const aborting = racedCompact.session.abort()
+        compactRelease.resolve()
+        await aborting
+        await prompt
+        const [compacted] = racedCompact.compactions()
+        assert.ok(compacted && compacted.summary.includes('COMMITTED-BEFORE-ABORT'))
+        const ended = racedCompact.observations().filter(event => event.kind === 'background-ended')
+        assert.equal(ended.length, 1)
+        assert.deepEqual(ended[0]?.outcome, {
+          kind: 'applied',
+          placement: 'boundary',
+          entryId: compacted.id,
+        })
+      } finally {
+        compactRelease.resolve()
+        await racedCompact.close()
       }
     }
   )
