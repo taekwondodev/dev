@@ -16,22 +16,30 @@ import {
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import * as NodeServices from '@effect/platform-node/NodeServices'
-import * as Clock from 'effect/Clock'
-import * as Effect from 'effect/Effect'
-import * as Layer from 'effect/Layer'
-import { WorkStore } from '../../src/work-store.ts'
-import { RETAINED_CONVERSATIONS } from '../../src/conversation-retention.ts'
 import { waitUntil } from '../wait.ts'
-import { AttemptId, GenerationId, SessionId, TaskId } from '../../src/work-domain.ts'
 import { awaitCleanupExits, loadInstalledPi, makeClaims } from './workspace-check-support.ts'
 import { openLifecycle } from './workspace-test-lifecycle.ts'
+import { CLEANUP_STAMP_FILE } from '../../src/cleanup-launch.ts'
 import { WorkspaceId } from '../../src/workspace-domain.ts'
 
 const sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'dev-workspace-launcher-tui-')))
 const signal = (marker: string) => process.stdout.write(`\nDEV_LAUNCHER_TUI_${marker}\n`)
 const git = (args: readonly string[], cwd: string) =>
   execFileSync('git', [...args], { cwd, encoding: 'utf8' }).trim()
+const gitCommit = (message: string, cwd: string) =>
+  git(
+    [
+      '-c',
+      'user.name=Launcher TUI Probe',
+      '-c',
+      'user.email=launcher-tui@example.invalid',
+      'commit',
+      '--quiet',
+      '-m',
+      message,
+    ],
+    cwd
+  )
 const { claim, passed } = makeClaims()
 const stoppedCleaners = new Set<number>()
 const cleanupMarkers = join(sandbox, 'cleanup-markers')
@@ -119,11 +127,9 @@ try {
   mkdirSync(join(home, '.agents', 'skills'), { recursive: true })
   const profiles = installProfileFixture(join(sandbox, 'profiles'))
   git(['init', '--quiet', '-b', 'main'], repo)
-  git(['config', 'user.name', 'Launcher TUI Probe'], repo)
-  git(['config', 'user.email', 'launcher-tui@example.invalid'], repo)
   writeFileSync(join(repo, 'AGENTS.md'), 'launcher tui probe\n')
   git(['add', 'AGENTS.md'], repo)
-  git(['commit', '--quiet', '-m', 'fixture'], repo)
+  gitCommit('fixture', repo)
 
   const lifecycle = await openLifecycle({ root })
   const ownerHome = join(sandbox, 'owner')
@@ -154,17 +160,19 @@ try {
     git(['switch', '--quiet', '-c', 'delivered-installation'], worktree)
     writeFileSync(join(worktree, 'delivered.txt'), 'delivered\n')
     git(['add', 'delivered.txt', ...installation], worktree)
-    git(['commit', '--quiet', '-m', 'delivered'], worktree)
+    gitCommit('delivered', worktree)
     git(['merge', '--quiet', '--ff-only', 'delivered-installation'], repo)
     if (containedHistory) {
       dataHome = join(worktree, '.dev')
       mkdirSync(dataHome, { mode: 0o700 })
     }
   }
+  if (process.env.LAUNCHER_TUI_CLEANUP !== '1')
+    writeFileSync(join(dataHome, CLEANUP_STAMP_FILE), '')
   if (undeliveredWorktree) {
     writeFileSync(join(worktree, 'undelivered.txt'), 'not integrated\n')
     git(['add', 'undelivered.txt'], worktree)
-    git(['commit', '--quiet', '-m', 'undelivered'], worktree)
+    gitCommit('undelivered', worktree)
     writeFileSync(join(worktree, 'dirty.txt'), 'uncommitted\n')
   }
   await owner.close()
@@ -213,6 +221,23 @@ try {
   const exitExpired = join(dataHome, 'sessions', 'cleanup-exit.jsonl')
   let expiredLog: string | undefined
   if (process.env.LAUNCHER_TUI_CLEANUP === '1') {
+    const [
+      NodeServices,
+      Clock,
+      Effect,
+      Layer,
+      { WorkStore },
+      { RETAINED_CONVERSATIONS },
+      { AttemptId, GenerationId, SessionId, TaskId },
+    ] = await Promise.all([
+      import('@effect/platform-node/NodeServices'),
+      import('effect/Clock'),
+      import('effect/Effect'),
+      import('effect/Layer'),
+      import('../../src/work-store.ts'),
+      import('../../src/conversation-retention.ts'),
+      import('../../src/work-domain.ts'),
+    ])
     mkdirSync(join(dataHome, 'sessions'), { recursive: true })
     for (let index = 0; index <= RETAINED_CONVERSATIONS; index++) {
       const id = `cleanup-${String(index).padStart(3, '0')}`

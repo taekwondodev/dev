@@ -1,11 +1,12 @@
 import { FIXTURE_MANIFEST, writeProfileFixture } from '../profile-fixture.ts'
 import { MANIFEST_FILE } from '../../src/profiles.ts'
 import assert from 'node:assert/strict'
-import { execFile, execFileSync, spawnSync } from 'node:child_process'
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import {
   chmodSync,
   copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -28,27 +29,33 @@ import * as Exit from 'effect/Exit'
 import * as Scope from 'effect/Scope'
 import { acquireMaintenance, acquireRuntime } from '../../src/runtime-coordination.ts'
 import { loadInstalledPi, makeClaims } from './workspace-check-support.ts'
-import { openLifecycle } from './workspace-test-lifecycle.ts'
+import { bundledWorkerUrl, openLifecycle } from './workspace-test-lifecycle.ts'
 
 type SessionMessage = Parameters<Pi.SessionManager['appendMessage']>[0]
 
 const devRoot = fileURLToPath(new URL('../..', import.meta.url))
 const { pi, importFromPi } = await loadInstalledPi()
+let repoTemplate: string | undefined
 const initRepository = (cwd: string) => {
-  const git = (args: readonly string[]) => execFileSync('git', [...args], { cwd })
-  git(['init', '--quiet', '-b', 'main'])
-  writeFileSync(join(cwd, 'tracked.txt'), 'launcher fixture\n')
-  git(['add', 'tracked.txt'])
-  git([
-    '-c',
-    'user.name=Launcher Fixture',
-    '-c',
-    'user.email=launcher@example.invalid',
-    'commit',
-    '--quiet',
-    '-m',
-    'fixture',
-  ])
+  if (repoTemplate === undefined) {
+    repoTemplate = join(sandbox, '.repo-template')
+    mkdirSync(repoTemplate)
+    const git = (args: readonly string[]) => execFileSync('git', [...args], { cwd: repoTemplate })
+    git(['init', '--quiet', '-b', 'main'])
+    writeFileSync(join(repoTemplate, 'tracked.txt'), 'launcher fixture\n')
+    git(['add', 'tracked.txt'])
+    git([
+      '-c',
+      'user.name=Launcher Fixture',
+      '-c',
+      'user.email=launcher@example.invalid',
+      'commit',
+      '--quiet',
+      '-m',
+      'fixture',
+    ])
+  }
+  cpSync(repoTemplate, cwd, { recursive: true })
 }
 const writeNamedSkill = (directory: string, name: string): string => {
   mkdirSync(join(directory, name), { recursive: true })
@@ -76,6 +83,7 @@ const ignored = (path: string) =>
 const sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'dev-workspace-launcher-check-')))
 const profiles = writeProfileFixture(join(sandbox, 'profiles'))
 const { claim, passed } = makeClaims()
+let persistentDriverProcess: ReturnType<typeof spawn> | undefined
 try {
   const repo = join(sandbox, 'repo')
   const dataHome = join(sandbox, 'data')
@@ -173,14 +181,12 @@ try {
   rmSync(allocated.grant.checkout, { recursive: true, force: true })
   const historyBefore = createHash('sha256').update(readFileSync(sessionFile)).digest('hex')
 
-  const driver = `
-    import * as NodeRuntime from '@effect/platform-node/NodeRuntime'
-    import { Worker } from 'node:worker_threads'
-    import * as Effect from 'effect/Effect'
+  const workerOverride = bundledWorkerUrl()?.href
+  const driverPrelude = `
     import { launch } from ${JSON.stringify(new URL('../../src/launcher-runtime.ts', import.meta.url).href)}
     import { WorkspaceError } from ${JSON.stringify(new URL('../../src/workspace-domain.ts', import.meta.url).href)}
     import { makeWorkspaceLifecycle } from ${JSON.stringify(new URL('../../src/workspace-lifecycle.ts', import.meta.url).href)}
-    const root = process.env.LAUNCHER_CHECK_ROOT
+    const bundledWorker = ${JSON.stringify(workerOverride ?? null)}
     const stopAfterAttach = lifecycle => ({
       ...lifecycle,
       attach: input =>
@@ -199,13 +205,20 @@ try {
           )
         ),
     })
+  `
+  const driver = `
+    import * as NodeRuntime from '@effect/platform-node/NodeRuntime'
+    import { Worker } from 'node:worker_threads'
+    import * as Effect from 'effect/Effect'
+    ${driverPrelude}
+    const root = process.env.LAUNCHER_CHECK_ROOT
     const workspaceLifecycle = Effect.suspend(() =>
       root === undefined || root.length === 0
         ? Effect.die(new Error('the launcher check requires a temporary authority root'))
         : makeWorkspaceLifecycle({
             root,
             startWorker: (url, options) => {
-              const worker = new Worker(url, options)
+              const worker = new Worker(bundledWorker === null ? url : new URL(bundledWorker), options)
               if (process.env.REPORT_OPEN === '1')
                 worker.on('exit', () => process.stderr.write('authority worker exited\\n'))
               return worker
@@ -225,24 +238,123 @@ try {
     })
   `
 
+  const persistentDriver = `
+    import { Worker } from 'node:worker_threads'
+    import * as ConfigProvider from 'effect/ConfigProvider'
+    import * as Effect from 'effect/Effect'
+    import * as Exit from 'effect/Exit'
+    ${driverPrelude}
+    const originalEnv = { ...process.env }
+    const origStdoutWrite = process.stdout.write.bind(process.stdout)
+    const origStderrWrite = process.stderr.write.bind(process.stderr)
+    const applyEnv = nextEnv => {
+      for (const key of Object.keys(process.env))
+        if (!(key in nextEnv)) delete process.env[key]
+      for (const [key, value] of Object.entries(nextEnv))
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+    }
+    process.on('message', async message => {
+      if (message === null || typeof message !== 'object' || !('id' in message)) return
+      const { id, args, env } = message
+      let stdout = ''
+      let stderr = ''
+      const workerExits = []
+      const capture = target => (chunk, encoding, cb) => {
+        const text = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString(typeof encoding === 'string' ? encoding : 'utf8')
+        if (target === 'stdout') stdout += text
+        else stderr += text
+        if (typeof encoding === 'function') encoding()
+        else if (typeof cb === 'function') cb()
+        return true
+      }
+      applyEnv(env)
+      process.stdout.write = capture('stdout')
+      process.stderr.write = capture('stderr')
+      process.exitCode = 0
+      let code = 0
+      try {
+        const root = process.env.LAUNCHER_CHECK_ROOT
+        const workspaceLifecycle = Effect.suspend(() =>
+          root === undefined || root.length === 0
+            ? Effect.die(new Error('the launcher check requires a temporary authority root'))
+            : makeWorkspaceLifecycle({
+                root,
+                startWorker: (url, options) => {
+                  const worker = new Worker(bundledWorker === null ? url : new URL(bundledWorker), options)
+                  workerExits.push(new Promise(resolve => worker.once('exit', resolve)))
+                  if (process.env.REPORT_OPEN === '1')
+                    worker.on('exit', () => process.stderr.write('authority worker exited\\n'))
+                  return worker
+                },
+              }).pipe(
+                Effect.map(lifecycle => {
+                  if (process.env.REPORT_OPEN === '1') process.stderr.write('authority opened\\n')
+                  return process.env.STOP_AFTER_ATTACH === '1' ? stopAfterAttach(lifecycle) : lifecycle
+                })
+              )
+        )
+        const exit = await Effect.runPromiseExit(
+          launch(args, {
+            workspaceLifecycle,
+            coordination: { installationPath: ${JSON.stringify(sandbox)}, namespacePath: root },
+          }).pipe(Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromEnv({ env })))
+        )
+        await Promise.all(workerExits)
+        code = Exit.isFailure(exit) ? 1 : (typeof process.exitCode === 'number' ? process.exitCode : 0)
+      } catch (cause) {
+        code = 1
+        stderr += String(cause) + '\\n'
+      } finally {
+        process.stdout.write = origStdoutWrite
+        process.stderr.write = origStderrWrite
+        process.exitCode = 0
+        applyEnv(originalEnv)
+      }
+      process.send?.({ id, code, stdout, stderr })
+    })
+  `
+
   const launches = new Set<ReturnType<typeof execFile>>()
+  const persistent = spawn(process.execPath, ['--input-type=module', '-e', persistentDriver], {
+    cwd: devRoot,
+    env: { ...process.env, PI_OFFLINE: '1' },
+    stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+  })
+  persistentDriverProcess = persistent
+  const pendingPersistent = new Map<
+    number,
+    (result: { code: number | null; stdout: string; stderr: string }) => void
+  >()
+  let nextPersistentId = 0
+  persistent.on('message', (reply: unknown) => {
+    if (reply === null || typeof reply !== 'object' || !('id' in reply)) return
+    const parsed = reply as { id: number; code: number | null; stdout: string; stderr: string }
+    const resolve = pendingPersistent.get(parsed.id)
+    if (resolve === undefined) return
+    pendingPersistent.delete(parsed.id)
+    resolve({ code: parsed.code, stdout: parsed.stdout, stderr: parsed.stderr })
+  })
+  persistent.once('exit', () => {
+    for (const resolve of pendingPersistent.values())
+      resolve({ code: null, stdout: '', stderr: 'persistent launcher check driver exited' })
+    pendingPersistent.clear()
+  })
   process.on('exit', () => {
+    persistent.kill('SIGKILL')
     for (const launch of launches) launch.kill('SIGKILL')
   })
-  const runLauncher = (args: readonly string[], env: Readonly<Record<string, string>> = {}) =>
+  const runLauncherFresh = (
+    args: readonly string[],
+    env: Readonly<Record<string, string | undefined>>
+  ) =>
     new Promise<{ code: number | null; stdout: string; stderr: string }>(resolveRun => {
       const launch = execFile(
         process.execPath,
         ['--input-type=module', '-e', driver, '--', ...args],
         {
           cwd: devRoot,
-          env: {
-            ...process.env,
-            PI_OFFLINE: '1',
-            LAUNCHER_CHECK_ROOT: authorityRoot,
-            DEV_PROFILES: profiles.root,
-            ...env,
-          },
+          env,
           timeout: 60000,
         },
         (error, stdout, stderr) => {
@@ -254,6 +366,22 @@ try {
       )
       launches.add(launch)
     })
+  const runLauncher = (args: readonly string[], env: Readonly<Record<string, string>> = {}) => {
+    const mergedEnv: Readonly<Record<string, string | undefined>> = {
+      ...process.env,
+      PI_OFFLINE: '1',
+      LAUNCHER_CHECK_ROOT: authorityRoot,
+      DEV_PROFILES: profiles.root,
+      ...env,
+    }
+    if ('DEV_PI_RELEASE' in env || args.includes('--probe-runtime'))
+      return runLauncherFresh(args, mergedEnv)
+    return new Promise<{ code: number | null; stdout: string; stderr: string }>(resolveRun => {
+      const id = ++nextPersistentId
+      pendingPersistent.set(id, resolveRun)
+      persistent.send({ id, args, env: mergedEnv })
+    })
+  }
   await claim(
     'runtime startup acquires one worker before loading Pi and closes it on load failure without provisioning authority storage; non-runtime modes acquire none',
     async () => {
@@ -1429,5 +1557,9 @@ try {
     )
   )
 } finally {
+  if (persistentDriverProcess !== undefined) {
+    if (persistentDriverProcess.connected) persistentDriverProcess.disconnect()
+    persistentDriverProcess.kill('SIGTERM')
+  }
   rmSync(sandbox, { recursive: true, force: true })
 }

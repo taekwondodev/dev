@@ -1,3 +1,27 @@
+const GIT_DISCOVERY_ENV_VARS = [
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_COMMON_DIR',
+  'GIT_CEILING_DIRECTORIES',
+  'GIT_DISCOVERY_ACROSS_FILESYSTEM',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_CONFIG',
+  'GIT_CONFIG_GLOBAL',
+  'GIT_CONFIG_SYSTEM',
+  'GIT_CONFIG_NOSYSTEM',
+  'GIT_CONFIG_PARAMETERS',
+  'GIT_CONFIG_COUNT',
+] as const
+
+const GITDIR_POINTER = /^gitdir: ([^\r\n]+)(?:\r?\n)?$/
+
+export const gitDiscoveryOverridden = (env: NodeJS.ProcessEnv = process.env): boolean =>
+  GIT_DISCOVERY_ENV_VARS.some(name => env[name] !== undefined)
+
+export const gitdirPointer = (content: string): string | undefined =>
+  GITDIR_POINTER.exec(content)?.[1]
+
 const GIT_ISOLATION_ARGUMENTS = [
   '--no-pager',
   '-c',

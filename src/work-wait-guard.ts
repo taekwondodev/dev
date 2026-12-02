@@ -45,10 +45,14 @@ export const waitOnlyCommand = (command: string): boolean => {
 }
 
 export const leadingLongSleep = (command: string): boolean => {
-  const [first] = segmentsOf(command)
-  if (first === undefined) return false
-  const seconds = sleepSeconds(first)
-  return seconds !== undefined && seconds >= LONG_SLEEP_SECONDS
+  let total = 0
+  for (const segment of segmentsOf(command)) {
+    const seconds = sleepSeconds(segment)
+    if (seconds === undefined) break
+    total += seconds
+    if (total >= LONG_SLEEP_SECONDS) return true
+  }
+  return false
 }
 
 export const waitRefusal = (running: string): string =>

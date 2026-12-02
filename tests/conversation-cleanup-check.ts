@@ -27,7 +27,7 @@ import { conversationInUse, withDisposableConversation } from '../src/workspace-
 import { conversationRecord } from '../src/workspace-attachment.ts'
 import { acquireConversationPresence } from '../src/workspace-gates.ts'
 import { makeWorkspaceLifecycle } from '../src/workspace-lifecycle.ts'
-import { openLifecycle } from './workspace/workspace-test-lifecycle.ts'
+import { openLifecycle, startBundledWorker } from './workspace/workspace-test-lifecycle.ts'
 import { loadPi, findRecentSession } from '../src/pi-runtime.ts'
 
 const RETAINED = 3
@@ -203,7 +203,10 @@ try {
         )
         const { taskId, workspaceId } = attachment.binding
         assert.ok(taskId)
-        const lateLifecycle = yield* makeWorkspaceLifecycle({ root: namespace })
+        const lateLifecycle = yield* makeWorkspaceLifecycle({
+          root: namespace,
+          startWorker: startBundledWorker,
+        })
         const lateAttachment = yield* lateLifecycle.attach({
           conversation,
           cwd: repository,

@@ -270,7 +270,7 @@ try {
             ownerEffect(owner =>
               owner.startProcess({
                 taskId: 'controller-local-key',
-                command: `(sleep 1; printf done > ${JSON.stringify(descendantMarker)}) & printf "real process output\\n"`,
+                command: `(sleep 0.35; printf done > ${JSON.stringify(descendantMarker)}) & printf "real process output\\n"`,
               })
             )
           )
@@ -357,8 +357,9 @@ try {
       async () => {
         let output = ''
         const lateMarker = join(root, 'shell-late')
+        const lateRelease = join(root, 'shell-late-release')
         const result = await shell.operations.exec(
-          `printf visible; (sleep 1; printf late > ${JSON.stringify(lateMarker)}) & exit 3`,
+          `printf visible; (while [ ! -f ${JSON.stringify(lateRelease)} ]; do sleep 0.05; done; printf late > ${JSON.stringify(lateMarker)}) & exit 3`,
           grant.cwd,
           { onData: data => (output += data.toString()) }
         )
@@ -372,6 +373,7 @@ try {
           'quiescent',
           'the backgrounded descendant keeps the use live'
         )
+        await writeFile(lateRelease, '')
         const [ended] = await settled(1)
         assert.equal(await readFile(lateMarker, 'utf8'), 'late')
         assert.match(ended?.reason ?? '', /observed gone/)
@@ -383,7 +385,7 @@ try {
       async () => {
         const orphanMarker = join(root, 'shell-orphan')
         await shell.operations.exec(
-          `( sleep 0.3; ( sh -c 'sleep 2; printf orphan > ${JSON.stringify(orphanMarker)}' & ) ; sleep 0.05 ) &`,
+          `( sleep 0.2; ( sh -c 'sleep 0.6; printf orphan > ${JSON.stringify(orphanMarker)}' & ) ; sleep 0.05 ) &`,
           grant.cwd,
           silent
         )
@@ -406,7 +408,7 @@ try {
           grant.cwd,
           { ...silent, signal: early.signal }
         )
-        setTimeout(() => early.abort(), 5)
+        early.abort()
         await assert.rejects(abortedEarly, /aborted/)
         const barrier = new AbortController()
         const abortAtBarrier = withReport(attachment.effect, (reported, fact) =>
@@ -431,15 +433,25 @@ try {
           /aborted/
         )
         const controller = new AbortController()
+        const earlier = new Set((await shellUses()).map(use => use.id))
         const aborted = shell.operations.exec('sleep 30', grant.cwd, {
           ...silent,
           signal: controller.signal,
         })
-        setTimeout(() => controller.abort(), 1500)
+        await waitUntil(
+          'the aborted command to start',
+          shellUses,
+          uses =>
+            uses.some(
+              use => !earlier.has(use.id) && (use.stage === 'started' || use.stage === 'observed')
+            ),
+          { attempts: 80, intervalMs: 25 }
+        )
+        controller.abort()
         await assert.rejects(aborted, /aborted/)
         await assert.rejects(
-          shell.operations.exec('sleep 30', grant.cwd, { ...silent, timeout: 1.5 }),
-          /timeout:1.5/
+          shell.operations.exec('sleep 30', grant.cwd, { ...silent, timeout: 0.4 }),
+          /timeout:0\.4/
         )
         await settled(6)
         assert.ok(!existsSync(neverRan), 'a command aborted before release never runs')
@@ -450,8 +462,9 @@ try {
       'stopping the host shell kills a tracked descendant that moved to its own process group, and settles its use',
       async () => {
         const escapedPidFile = join(root, 'shell-escaped-pid')
+        const escapedMovedFile = join(root, 'shell-escaped-moved')
         await shell.operations.exec(
-          `perl -e 'open(F, ">", $ARGV[0]); print F $$; close(F); sleep 1; setpgrp(0, 0); sleep 30' ${JSON.stringify(escapedPidFile)} & sleep 2`,
+          `perl -e 'open(F, ">", $ARGV[0]); print F $$; close(F); select(undef, undef, undef, 0.8); setpgrp(0, 0); open(M, ">", $ARGV[1]); print M "1"; close(M); sleep 30' ${JSON.stringify(escapedPidFile)} ${JSON.stringify(escapedMovedFile)} & while [ ! -f ${JSON.stringify(escapedMovedFile)} ]; do sleep 0.05; done`,
           grant.cwd,
           silent
         )
@@ -537,7 +550,12 @@ try {
           if (writer.kind !== 'ready') throw new Error('Unexpected shell handoff')
           return { attachment: attachment.effect, grant: writer.grant }
         })
-        const running = observingShell.operations.exec('sleep 2', grant.cwd, silent)
+        const releaseFile = join(root, 'observing-shell-release')
+        const running = observingShell.operations.exec(
+          `while [ ! -f ${JSON.stringify(releaseFile)} ]; do sleep 0.05; done`,
+          grant.cwd,
+          silent
+        )
         const checkout = async () =>
           (await authority.inspect({ taskId: grant.taskId })).find(
             view => view.workspaceId === grant.workspaceId
@@ -547,9 +565,10 @@ try {
           checkout,
           (current): current is WorkspaceView =>
             current?.uses.some(use => use.stage === 'started' || use.stage === 'observed') === true,
-          { attempts: 40, intervalMs: 100 }
+          { attempts: 80, intervalMs: 25 }
         )
         assert.equal(view.outcome, 'active', view.reason)
+        await writeFile(releaseFile, 'done')
         await running
         await settled(11)
         await observingShell.stop()

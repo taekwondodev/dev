@@ -162,7 +162,12 @@ try {
         const userDataDir = join(home, 'browser', 'user-data')
         const flag = join(fixture, 'observation-blocked')
         writeFileSync(flag, 'blocked\n')
-        selectOwnerFixture({ ...baseFixture, processObservationBlock: flag })
+        selectOwnerFixture({
+          ...baseFixture,
+          processObservationBlock: flag,
+          shutdownGraceMs: 600,
+          descendantSettleMs: 600,
+        })
         const blindAdmin = makeBrowserAdmin(profileOptions(home))
         let helper: { readonly pid: number; readonly group: number } | undefined
         const helperOnCopy = () =>
@@ -269,7 +274,7 @@ try {
             Effect.flatMap(
               makeSessionRenderer({
                 dataHome: home,
-                ensureOwner: ownerBootstrap(home, failures).ensure,
+                ensureOwner: ownerBootstrap(home, failures, Duration.millis(800)).ensure,
               }),
               renderer => renderer.render(`${origin}/page.html?m=HANG`, MAX_HTML)
             )
@@ -300,7 +305,7 @@ try {
       async () => {
         const home = join(fixture, 'unvisited')
         mkdirSync(home, { mode: 0o700 })
-        selectOwnerFixture({ ...baseFixture, firstClientGraceMs: 1000 })
+        selectOwnerFixture({ ...baseFixture, firstClientGraceMs: 800 })
         assert.match(await startOwner(home), /started/)
         assert.ok(ownerPublished(home), 'the owner published after commit')
         const { pid } = JSON.parse(readFileSync(join(home, 'browser', 'owner.json'), 'utf8')) as {
@@ -403,8 +408,13 @@ try {
         const busy = await openRenderer(home, newScope(), failures)
         const pending = Effect.runFork(busy.render(`${origin}/slow.html?m=ORDER`, MAX_HTML))
         await renderInFlight(racedAdmin)
+        await waitUntil(
+          'Chrome to request the slow page before revoking',
+          () => seen.includes('/slow.html?ORDER'),
+          Boolean
+        )
         const order: string[] = []
-        const revoke = Effect.runPromise(racedAdmin.revoke(Duration.millis(1500))).then(outcome => {
+        const revoke = Effect.runPromise(racedAdmin.revoke(Duration.millis(500))).then(outcome => {
           order.push(`revoke:${outcome.kind}`)
           return outcome
         })

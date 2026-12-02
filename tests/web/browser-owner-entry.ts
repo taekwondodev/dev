@@ -15,6 +15,9 @@ const FixtureSchema = Schema.Struct({
   browserIdleMs: Schema.optional(Schema.Finite),
   firstClientGraceMs: Schema.optional(Schema.Finite),
   emptyOwnerGraceMs: Schema.optional(Schema.Finite),
+  controlHandshakeTimeoutMs: Schema.optional(Schema.Finite),
+  shutdownGraceMs: Schema.optional(Schema.Finite),
+  descendantSettleMs: Schema.optional(Schema.Finite),
   installationPath: Schema.String,
   namespacePath: Schema.String,
   allowSuffix: Schema.String,
@@ -97,6 +100,15 @@ else
     ...(fixture.emptyOwnerGraceMs === undefined
       ? {}
       : { emptyOwnerGrace: Duration.millis(fixture.emptyOwnerGraceMs) }),
+    ...(fixture.controlHandshakeTimeoutMs === undefined
+      ? {}
+      : { controlHandshakeTimeout: Duration.millis(fixture.controlHandshakeTimeoutMs) }),
+    ...(fixture.shutdownGraceMs === undefined
+      ? {}
+      : { shutdownGrace: Duration.millis(fixture.shutdownGraceMs) }),
+    ...(fixture.descendantSettleMs === undefined
+      ? {}
+      : { descendantSettle: Duration.millis(fixture.descendantSettleMs) }),
     coordination: {
       installationPath: fixture.installationPath,
       namespacePath: fixture.namespacePath,

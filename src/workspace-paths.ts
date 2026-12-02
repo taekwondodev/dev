@@ -1,11 +1,10 @@
 import { realpathSync, statSync } from 'node:fs'
 import { join, relative, resolve, sep } from 'node:path'
-import { getSystemErrorName } from 'node:util'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
 import { blocked, invalid } from './workspace-domain.ts'
 import { isWithin, lstatIfExists } from './workspace-platform.ts'
-import { errorText } from './error-text.ts'
+import { errorText, systemErrorName } from './error-text.ts'
 import { native } from './native.ts'
 import { gitResult } from './workspace-git.ts'
 
@@ -92,10 +91,7 @@ export const assertNonAdministrativePath = (path: string): void => {
 }
 
 const throwSystemError = (call: string, err: number): never => {
-  let code = `ERRNO_${err}`
-  try {
-    code = getSystemErrorName(-err)
-  } catch {}
+  const code = systemErrorName(err) ?? `ERRNO_${err}`
   throw Object.assign(new Error(`${code}: ${call}`), { code, errno: -err, syscall: call })
 }
 

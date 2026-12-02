@@ -27,6 +27,12 @@
 #include <unistd.h>
 #include <uuid/uuid.h>
 
+#undef strcpy
+#undef strcat
+#undef sprintf
+#undef vsprintf
+#pragma GCC poison strcpy strcat sprintf vsprintf gets strerror strtok gmtime localtime asctime ctime readdir rand srand ttyname getpwnam getpwuid getgrnam getgrgid getlogin getenv setenv unsetenv putenv chmod utime utimes clonefile clonefileat
+
 #define PROCESS_COLUMNS 5
 #define KNOWN_COLUMNS 5
 #define PROCESS_READ_ATTEMPTS 8

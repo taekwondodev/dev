@@ -1,10 +1,14 @@
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { Worker } from 'node:worker_threads'
-import * as NodeServices from '@effect/platform-node/NodeServices'
 import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
 import * as Schema from 'effect/Schema'
 import * as Scope from 'effect/Scope'
+import { distSourceDigest } from '../../src/dist-bundle.ts'
 import { errorText } from '../../src/error-text.ts'
+import { INSTALLATION_ROOT } from '../../src/installation-root.ts'
 import {
   WorkspaceError,
   type PausedTaskDecision,
@@ -31,7 +35,7 @@ import {
   type WriterAdmission,
 } from '../../src/workspace-domain.ts'
 import { makeWorkspaceLifecycle, type StartWorkspaceWorker } from '../../src/workspace-lifecycle.ts'
-import { makeWorkspaceShell, type WorkspaceAdmission } from '../../src/workspace-shell.ts'
+import type { WorkspaceAdmission } from '../../src/workspace-shell.ts'
 import {
   WorkspaceWorkerMessageSchema,
   type WorkspaceRpcOperation,
@@ -40,12 +44,32 @@ import type { BashOperations } from '../../node_modules/@earendil-works/pi-codin
 
 const isWorkerMessage = Schema.is(WorkspaceWorkerMessageSchema)
 
+const resolvedEntryPaths = new Map<string, string | null>()
+
+export const bundledEntryPath = (name: string): string | undefined => {
+  let resolved = resolvedEntryPaths.get(name)
+  if (resolved === undefined) {
+    const path = join(INSTALLATION_ROOT, '.dev', 'dist', distSourceDigest(), `${name}.mjs`)
+    resolved = existsSync(path) ? path : null
+    resolvedEntryPaths.set(name, resolved)
+  }
+  return resolved ?? undefined
+}
+
+export const bundledWorkerUrl = (): URL | undefined => {
+  const path = bundledEntryPath('workspace-worker')
+  return path === undefined ? undefined : pathToFileURL(path)
+}
+
+export const startBundledWorker: StartWorkspaceWorker = (url, options) =>
+  new Worker(bundledWorkerUrl() ?? url, options)
+
 export const faultInjector = () => {
   let started: Worker | undefined
   let armedFor: WorkspaceRpcOperation | undefined
   const dropped: WorkspaceRpcOperation[] = []
   const startWorker: StartWorkspaceWorker = (url, options) => {
-    const worker = new Worker(url, options)
+    const worker = new Worker(bundledWorkerUrl() ?? url, options)
     started = worker
     return {
       postMessage: (value, transferList) => worker.postMessage(value, transferList),
@@ -149,7 +173,14 @@ export const openLifecycle = async (options: {
   readonly startWorker?: StartWorkspaceWorker
 }): Promise<TestLifecycle> => {
   const scope = await Effect.runPromise(Scope.make())
-  const lifecycle = await Effect.runPromise(Scope.provide(scope)(makeWorkspaceLifecycle(options)))
+  const lifecycle = await Effect.runPromise(
+    Scope.provide(scope)(
+      makeWorkspaceLifecycle({
+        ...options,
+        startWorker: options.startWorker ?? startBundledWorker,
+      })
+    )
+  )
   return {
     effect: lifecycle,
     attach: input => Effect.runPromise(lifecycle.attach(input)).then(promisedAttachment),
@@ -180,6 +211,10 @@ export interface TestWriter {
 export const openShell = async (
   admit: (cwd: string) => Promise<TestWriter>
 ): Promise<TestShell> => {
+  const [NodeServices, { makeWorkspaceShell }] = await Promise.all([
+    import('@effect/platform-node/NodeServices'),
+    import('../../src/workspace-shell.ts'),
+  ])
   const scope = await Effect.runPromise(Scope.make())
   const shell = await Effect.runPromise(
     Scope.provide(scope)(

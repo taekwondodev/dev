@@ -18,7 +18,7 @@ import * as Effect from 'effect/Effect'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
 import { INSTALLATION_ROOT } from './installation-root.ts'
-import { gitArguments, gitEnvironment } from './workspace-git-env.ts'
+import { gitArguments, gitdirPointer, gitEnvironment } from './workspace-git-env.ts'
 
 export const UPDATE_CHECK_FILE = 'update-check.json'
 export const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000
@@ -27,7 +27,6 @@ const DEFAULT_TIMEOUT_MS = 5_000
 const MAIN_HEAD_REF = 'ref: refs/heads/main'
 const MAIN_REF_NAME = 'refs/heads/main'
 const COMMIT_SHA = /^[0-9a-f]{40}$/
-const GITDIR_POINTER = /^gitdir:\s*([^\r\n]+)(?:\r?\n)?$/
 
 const UpdateCheckRecord = Schema.fromJsonString(
   Schema.Struct({
@@ -64,7 +63,7 @@ const resolveGitDirs = (
     const info = statSync(dotGit)
     if (info.isDirectory()) return { gitDir: dotGit, commonDir: dotGit }
     if (!info.isFile()) return undefined
-    const pointer = GITDIR_POINTER.exec(readFileSync(dotGit, 'utf8'))?.[1]?.trim()
+    const pointer = gitdirPointer(readFileSync(dotGit, 'utf8'))?.trim()
     if (pointer === undefined || pointer === '') return undefined
     gitDir = resolve(installationRoot, pointer)
   } catch {

@@ -9,6 +9,7 @@ import { launch } from '../../src/launcher-runtime.ts'
 import type { WorkspaceLifecycle } from '../../src/workspace-domain.ts'
 import { makeWorkspaceLifecycle } from '../../src/workspace-lifecycle.ts'
 import { loadInstalledPi } from './workspace-check-support.ts'
+import { bundledEntryPath, startBundledWorker } from './workspace-test-lifecycle.ts'
 
 const root = process.env.LAUNCHER_TUI_ROOT
 if (root === undefined || root.length === 0)
@@ -21,8 +22,10 @@ const deliverSigint = Effect.callback<void>(resume => {
   return Effect.sync(() => process.removeListener('SIGINT', delivered))
 })
 
+const openDriverLifecycle = () => makeWorkspaceLifecycle({ root, startWorker: startBundledWorker })
+
 const interruptedAfterQuit = Effect.gen(function* () {
-  const real = yield* makeWorkspaceLifecycle({ root })
+  const real = yield* openDriverLifecycle()
   let signalled = false
   const signalOnce = Effect.suspend(() => {
     if (signalled) return Effect.void
@@ -48,7 +51,7 @@ const interruptedAfterQuit = Effect.gen(function* () {
 })
 
 const interruptedDuringSweep = Effect.gen(function* () {
-  const real = yield* makeWorkspaceLifecycle({ root })
+  const real = yield* openDriverLifecycle()
   const lifecycle: WorkspaceLifecycle = {
     ...real,
     sweep: input => deliverSigint.pipe(Effect.andThen(real.sweep(input))),
@@ -57,7 +60,7 @@ const interruptedDuringSweep = Effect.gen(function* () {
 })
 
 const interruptedDuringStrip = Effect.gen(function* () {
-  const real = yield* makeWorkspaceLifecycle({ root })
+  const real = yield* openDriverLifecycle()
   const lifecycle: WorkspaceLifecycle = {
     ...real,
     sweep: input =>
@@ -70,7 +73,7 @@ const interruptedDuringStrip = Effect.gen(function* () {
 })
 
 const slowSweep = Effect.gen(function* () {
-  const real = yield* makeWorkspaceLifecycle({ root })
+  const real = yield* openDriverLifecycle()
   const lifecycle: WorkspaceLifecycle = {
     ...real,
     sweep: input => real.sweep(input).pipe(Effect.delay(400)),
@@ -89,18 +92,32 @@ const lifecycleFor = (fault: string | undefined) => {
     case 'slow-sweep':
       return slowSweep
     default:
-      return makeWorkspaceLifecycle({ root })
+      return openDriverLifecycle()
   }
 }
 
+const isStringList = (value: unknown): value is readonly string[] => Array.isArray(value)
+const bundledCleanupPath =
+  process.env.LAUNCHER_TUI_INSTALLATION === undefined
+    ? bundledEntryPath('cleanup-runtime')
+    : undefined
 const cleanupMarkers = process.env.LAUNCHER_TUI_CLEANUP_MARKERS
 if (cleanupMarkers !== undefined) {
   const { spawn } = childProcess
   childProcess.spawn = new Proxy(spawn, {
     apply(target, _receiver, args: Parameters<typeof spawn>) {
-      const child = target(...args)
-      if (args[1]?.[0]?.endsWith('/cleanup-runtime.ts')) {
-        const request = JSON.parse(args[1][1] ?? '') as { trigger: string }
+      const [command, second, third] = args
+      const commandArgs = isStringList(second) ? second : undefined
+      const isCleanup = commandArgs?.[0]?.endsWith('/cleanup-runtime.ts') === true
+      let child: ReturnType<typeof spawn>
+      if (isCleanup && bundledCleanupPath !== undefined && commandArgs !== undefined) {
+        const rewritten = [bundledCleanupPath, ...commandArgs.slice(1)]
+        child = third === undefined ? target(command, rewritten) : target(command, rewritten, third)
+      } else {
+        child = target(...args)
+      }
+      if (isCleanup && commandArgs !== undefined) {
+        const request = JSON.parse(commandArgs[1] ?? '') as { trigger: string }
         assert.ok(child.pid)
         const marker = join(cleanupMarkers, `${request.trigger}.json`)
         writeFileSync(`${marker}.partial`, JSON.stringify(child.pid))
@@ -142,7 +159,7 @@ if (idleSignal !== undefined) {
   } = await loadInstalledPi()
   const { run } = InteractiveMode.prototype
   InteractiveMode.prototype.run = async function (this: InstanceType<typeof InteractiveMode>) {
-    setTimeout(() => process.kill(process.pid, idleSignal as NodeJS.Signals), 1500)
+    setTimeout(() => process.kill(process.pid, idleSignal as NodeJS.Signals), 400)
     await run.call(this)
   }
 }

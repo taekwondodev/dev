@@ -15,6 +15,12 @@ import {
   refreshUpdateCheck,
   renderUpdateNoticeLines,
 } from '../src/update-check.ts'
+import {
+  gitArguments,
+  gitDiscoveryOverridden,
+  gitdirPointer,
+  gitEnvironment,
+} from '../src/workspace-git-env.ts'
 
 const sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'dev-update-check-')))
 const git = (args: readonly string[], cwd: string): string => {
@@ -141,6 +147,35 @@ try {
   assert.equal(
     formatUpdateNoticeText({ localSha: firstSha, remoteSha }),
     `dev update available (${firstSha.slice(0, 7)} → ${remoteSha.slice(0, 7)}). Run dev update`
+  )
+
+  assert.equal(gitdirPointer('gitdir: /a/b\n'), '/a/b')
+  assert.equal(gitdirPointer('gitdir: /a/b'), '/a/b')
+  assert.equal(gitdirPointer('gitdir: /a/b\r\n'), '/a/b')
+  assert.equal(gitdirPointer('gitdir:/a/b'), undefined)
+  assert.equal(gitdirPointer('gitdir: /a\nmore'), undefined)
+  assert.equal(gitdirPointer(''), undefined)
+  assert.equal(gitDiscoveryOverridden({}), false)
+  assert.equal(gitDiscoveryOverridden({ GIT_EDITOR: 'vi' }), false)
+  assert.equal(gitDiscoveryOverridden({ GIT_DIR: '/x' }), true)
+  assert.equal(gitDiscoveryOverridden({ GIT_CONFIG_COUNT: '1' }), true)
+  const inheritedGitDir = process.env.GIT_DIR
+  process.env.GIT_DIR = join(sandbox, 'elsewhere.git')
+  try {
+    const environment = gitEnvironment()
+    assert.equal(environment.GIT_DIR, undefined)
+    assert.equal(environment.GIT_OPTIONAL_LOCKS, '0')
+    assert.equal(gitDiscoveryOverridden(), true)
+  } finally {
+    if (inheritedGitDir === undefined) delete process.env.GIT_DIR
+    else process.env.GIT_DIR = inheritedGitDir
+  }
+  const isolated = gitArguments(['status'])
+  assert.equal(isolated.at(-1), 'status')
+  assert.ok(
+    isolated.includes('core.hooksPath=/dev/null') &&
+      isolated.indexOf('core.hooksPath=/dev/null') < isolated.indexOf('status'),
+    'hooks are disabled before the Git subcommand'
   )
 
   const misplacedUpdate = spawnSync(process.execPath, ['src/launcher.ts', '--cwd', '.', 'update'], {

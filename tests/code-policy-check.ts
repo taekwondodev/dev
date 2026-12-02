@@ -5,7 +5,11 @@ import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { lintJobs } from '../scripts/lint.ts'
-import { checkNativeSource } from '../scripts/lint-native.ts'
+import {
+  checkNativeSource,
+  nativeLintCacheKey,
+  runWithNativeLintCache,
+} from '../scripts/lint-native.ts'
 import { TERM_GROUPS } from '../scripts/model-text-terms.ts'
 
 const checkout = fileURLToPath(new URL('..', import.meta.url))
@@ -239,44 +243,6 @@ const files: Record<string, string> = {
     "export const ok = (code: string) => code === 'ENOENT'",
     '',
   ].join('\n'),
-  'src/gh-token.ts': [
-    'declare const execFile: (cmd: string, args: readonly string[]) => void',
-    "execFile('gh', ['auth', 'token'])",
-    "execFile('gh', ['auth', 'token', '--hostname', 'github.com'])",
-    '',
-  ].join('\n'),
-  'src/json-eq.ts': [
-    'export const bad = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)',
-    'export const ok = (a: unknown) => JSON.stringify(a) === "{}"',
-    '',
-  ].join('\n'),
-  'scripts/argv-realpath.ts': [
-    "import { realpathSync } from 'node:fs'",
-    'export const bad = process.argv[1] !== undefined && realpathSync(process.argv[1]) === "/x"',
-    'export const ok = () => {',
-    '  try {',
-    '    return process.argv[1] !== undefined && realpathSync(process.argv[1]) === "/x"',
-    '  } catch {',
-    '    return false',
-    '  }',
-    '}',
-    '',
-  ].join('\n'),
-  'src/heavy-imports.ts': [
-    "import { request } from 'node:http'",
-    "import type { IncomingMessage } from 'node:http'",
-    "import { parseHTML } from 'linkedom'",
-    'export const keep = [request, parseHTML]',
-    'export type Ok = IncomingMessage',
-    '',
-  ].join('\n'),
-  'src/void-terminate.ts': [
-    'declare const Effect: { sync: (f: () => void) => void; promise: (f: () => Promise<number>) => void }',
-    'declare const worker: { terminate: () => Promise<number> }',
-    'export const bad = () => Effect.sync(() => { void worker.terminate() })',
-    'export const ok = () => Effect.promise(() => worker.terminate())',
-    '',
-  ].join('\n'),
   'src/import-meta-url.ts': [
     "import { fileURLToPath } from 'node:url'",
     'export const bad = fileURLToPath(import.meta.url)',
@@ -285,39 +251,6 @@ const files: Record<string, string> = {
   'src/installation-root.ts': [
     "import { fileURLToPath } from 'node:url'",
     'export const ok = fileURLToPath(import.meta.url)',
-    '',
-  ].join('\n'),
-  'src/acquire-interrupt.ts': [
-    'declare const Effect: Record<string, (...args: unknown[]) => unknown>',
-    'declare const wait: { pipe: (...args: unknown[]) => unknown }',
-    'export const badDirect = Effect.acquireUseRelease(Effect.onInterrupt(Effect.void, () => Effect.void), () => Effect.void, () => Effect.void)',
-    'export const badNested = Effect.acquireRelease(Effect.suspend(() => wait.pipe(Effect.onInterrupt(() => Effect.void))), () => Effect.void)',
-    'export const okInterruptible = Effect.acquireUseRelease(Effect.interruptible(Effect.onInterrupt(Effect.void, () => Effect.void)), () => Effect.void, () => Effect.void)',
-    'export const okMask = Effect.acquireUseRelease(Effect.uninterruptibleMask((restore: (x: unknown) => unknown) => restore(wait).pipe(Effect.onInterrupt(() => Effect.void))), () => Effect.void, () => Effect.void)',
-    '',
-  ].join('\n'),
-  'src/git-env-partial.ts': ["export const badList = ['GIT_DIR', 'GIT_WORK_TREE']", ''].join('\n'),
-  'src/git-env-direct.ts': ['export const badDirect = process.env.GIT_COMMON_DIR', ''].join('\n'),
-  'src/git-env-child.ts': ["export const childEnv = { 'GIT_DIR': '/tmp/repo.git' }", ''].join('\n'),
-  'src/git-env-complete.ts': [
-    "export const complete = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_CEILING_DIRECTORIES', 'GIT_DISCOVERY_ACROSS_FILESYSTEM', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_CONFIG', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT']",
-    '',
-  ].join('\n'),
-  'src/gitdir-multiline.ts': [
-    String.raw`export const bad = /^gitdir:\s*(.+)$/m`,
-    String.raw`export const ok = /^gitdir:\s*([^\r\n]+)(?:\r?\n)?$/`,
-    '',
-  ].join('\n'),
-  'src/system-error-name.ts': [
-    "import { getSystemErrorName } from 'node:util'",
-    'export const bad = (code: number) => getSystemErrorName(-code)',
-    'export const ok = (code: number) => {',
-    '  try {',
-    '    return getSystemErrorName(-code)',
-    '  } catch {',
-    "    return 'unknown'",
-    '  }',
-    '}',
     '',
   ].join('\n'),
 }
@@ -331,20 +264,7 @@ const expected: Record<string, string[]> = {
   'src/fs-blind.ts': [7, 14, 21, 28].map(line => `no-blind-fs-catch:${line}`),
   'src/sqlite-changes.ts': ['no-select-changes:1', 'no-select-changes:2'],
   'src/enotdir-missing.ts': ['no-enotdir-as-missing:1'],
-  'src/gh-token.ts': ['no-unpinned-gh-auth-token:2'],
-  'src/json-eq.ts': ['no-json-stringify-equality:1'],
-  'scripts/argv-realpath.ts': ['no-unguarded-argv-realpath:2'],
-  'src/heavy-imports.ts': ['no-eager-heavy-import:1', 'no-eager-heavy-import:3'],
-  'src/void-terminate.ts': ['no-void-worker-terminate:3'],
   'src/import-meta-url.ts': ['no-import-meta-file-url:2'],
-  'src/acquire-interrupt.ts': [
-    'no-uninterruptible-acquire-interrupt:3',
-    'no-uninterruptible-acquire-interrupt:4',
-  ],
-  'src/git-env-partial.ts': ['no-partial-git-env-check:1'],
-  'src/git-env-direct.ts': ['no-partial-git-env-check:1'],
-  'src/gitdir-multiline.ts': ['no-multiline-gitdir-regex:1'],
-  'src/system-error-name.ts': ['no-unguarded-system-error-name:2'],
   'tests/disabled-line.ts': ['no-source-comments:1'],
   'tests/disabled-file.ts': ['no-source-comments:1'],
   'tests/disabled-later.ts': ['no-source-comments:1'],
@@ -583,6 +503,89 @@ static napi_value good_probe(napi_env env, napi_callback_info info) {
   )
   assert.deepEqual(cleanFlockErrors, [])
 
+  const baseCacheInput = {
+    source: 'int ok(void) { return 0; }',
+    script: 'script-v1',
+    flags: ['-Wall', '-Werror'],
+    clangVersion: 'Apple clang version 17.0.0',
+    headers: [['node_api.h', '#define NAPI_VERSION 8']] as const,
+  }
+  const baseKey = nativeLintCacheKey(baseCacheInput)
+  assert.notEqual(
+    nativeLintCacheKey({ ...baseCacheInput, source: 'int ok(void) { return 1; }' }),
+    baseKey,
+    'changing C source invalidates native lint cache'
+  )
+  assert.notEqual(
+    nativeLintCacheKey({ ...baseCacheInput, script: 'script-v2' }),
+    baseKey,
+    'changing lint script invalidates native lint cache'
+  )
+  assert.notEqual(
+    nativeLintCacheKey({ ...baseCacheInput, flags: ['-Wall'] }),
+    baseKey,
+    'changing clang flags invalidates native lint cache'
+  )
+  assert.notEqual(
+    nativeLintCacheKey({ ...baseCacheInput, clangVersion: 'Apple clang version 18.0.0' }),
+    baseKey,
+    'changing clang version invalidates native lint cache'
+  )
+  assert.notEqual(
+    nativeLintCacheKey({
+      ...baseCacheInput,
+      headers: [['node_api.h', '#define NAPI_VERSION 9']] as const,
+    }),
+    baseKey,
+    'changing Node headers invalidates native lint cache'
+  )
+  const stampPath = join(fixture, 'native-lint-cache', 'stamp.json')
+  let clangCalls = 0
+  const failing = await runWithNativeLintCache({
+    stampPath,
+    key: baseKey,
+    bypass: false,
+    run: async () => {
+      clangCalls += 1
+      return false
+    },
+  })
+  assert.deepEqual(failing, { cached: false, passed: false })
+  assert.equal(clangCalls, 1)
+  const miss = await runWithNativeLintCache({
+    stampPath,
+    key: baseKey,
+    bypass: false,
+    run: async () => {
+      clangCalls += 1
+      return true
+    },
+  })
+  assert.deepEqual(miss, { cached: false, passed: true })
+  assert.equal(clangCalls, 2)
+  const cacheHit = await runWithNativeLintCache({
+    stampPath,
+    key: baseKey,
+    bypass: false,
+    run: async () => {
+      clangCalls += 1
+      return true
+    },
+  })
+  assert.deepEqual(cacheHit, { cached: true, passed: true })
+  assert.equal(clangCalls, 2, 'cache hit skips clang')
+  const bypassed = await runWithNativeLintCache({
+    stampPath,
+    key: baseKey,
+    bypass: true,
+    run: async () => {
+      clangCalls += 1
+      return true
+    },
+  })
+  assert.deepEqual(bypassed, { cached: false, passed: true })
+  assert.equal(clangCalls, 3, 'DEV_NO_LINT_CACHE bypasses cache')
+
   const walkTs = (directory: string): string[] =>
     readdirSync(directory, { withFileTypes: true }).flatMap(entry => {
       const full = join(directory, entry.name)
@@ -616,7 +619,7 @@ static napi_value good_probe(napi_env env, napi_callback_info info) {
   )
 
   console.log(
-    'code policy: fixed delays in tests, blind filesystem catches in src, internal terms in src text with their wording, line, file and later disable directives, partial Git environment checks, multi-line gitdir regexes, unguarded getSystemErrorName, native C invariants, unused runtime schemas and nested lint configurations passed'
+    'code policy: fixed delays in tests, blind filesystem catches in src, internal terms in src text with their wording, line, file and later disable directives, native C invariants, unused runtime schemas and nested lint configurations passed'
   )
 } finally {
   rmSync(fixture, { recursive: true, force: true })

@@ -21,7 +21,7 @@ import {
 import { lstat, mkdir, open as openNative, rm } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { getSystemErrorName } from 'node:util'
+import { systemErrorName } from './error-text.ts'
 import { native } from './native.ts'
 import {
   OwnerIdentitySchema,
@@ -273,14 +273,8 @@ const openManagedPath = async (
   }
 }
 
-const errnoCode = (err: number | undefined): string => {
-  if (err === undefined) return 'persistence-failed'
-  try {
-    return getSystemErrorName(-err)
-  } catch {
-    return 'persistence-failed'
-  }
-}
+const errnoCode = (err: number | undefined): string =>
+  (err === undefined ? undefined : systemErrorName(err)) ?? 'persistence-failed'
 
 const preparePersistence = (
   dataHome: string

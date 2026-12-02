@@ -91,6 +91,9 @@ export interface OwnerFixture {
   readonly browserIdleMs?: number
   readonly firstClientGraceMs?: number
   readonly emptyOwnerGraceMs?: number
+  readonly controlHandshakeTimeoutMs?: number
+  readonly shutdownGraceMs?: number
+  readonly descendantSettleMs?: number
   readonly installationPath: string
   readonly namespacePath: string
   readonly allowSuffix: string
@@ -105,11 +108,16 @@ export const selectOwnerFixture = (fixture: OwnerFixture): void => {
   process.env[FIXTURE_VARIABLE] = JSON.stringify(fixture)
 }
 
-export const ownerBootstrap = (dataHome: string, failures: string[] = []) =>
+export const ownerBootstrap = (
+  dataHome: string,
+  failures: string[] = [],
+  bootstrapBudget?: Duration.Duration
+) =>
   makeOwnerBootstrap({
     dataHome,
     entry: OWNER_ENTRY,
     onFailure: message => failures.push(message),
+    ...(bootstrapBudget === undefined ? {} : { bootstrapBudget }),
   })
 
 export const openRenderer = (

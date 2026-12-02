@@ -87,10 +87,15 @@ const publish = (name: string, files: Readonly<Record<string, string>>) => {
   git(['push', '--quiet', join(remote, name), 'main'], work)
 }
 
+const locatedCache = new Map<string, string>()
 const located = (tool: string): string => {
+  const cached = locatedCache.get(tool)
+  if (cached !== undefined) return cached
   const result = spawnSync('sh', ['-c', `command -v ${tool}`], { encoding: 'utf8' })
   assert.equal(result.status, 0, `${tool} is needed to run the installer check`)
-  return result.stdout.trim()
+  const found = result.stdout.trim()
+  locatedCache.set(tool, found)
+  return found
 }
 
 const executable = (path: string, body: string) =>
@@ -176,7 +181,7 @@ echo "npm $(pwd) $* pi=$(command -v pi)" >> "$CALLS"
   const result =
     options.answer === undefined
       ? await withoutTerminal(env, cwd)
-      : withTerminal(env, cwd, options.answer)
+      : await withTerminal(env, cwd, options.answer)
   return {
     home,
     destination: options.destination ?? join(home, '.local', 'share', 'dev'),
@@ -241,14 +246,19 @@ const withTerminal = (
   env: Readonly<Record<string, string>>,
   cwd: string,
   answer: string
-): Result => {
-  const result = spawnSync(
-    'python3',
-    ['-I', '-c', terminalDriver, JSON.stringify(env), cwd, installer, answer],
-    { encoding: 'utf8', timeout: 90_000 }
-  )
-  return { status: result.status, output: result.stdout + result.stderr }
-}
+): Promise<Result> =>
+  new Promise((resolve, reject) => {
+    const child = spawn(
+      'python3',
+      ['-I', '-c', terminalDriver, JSON.stringify(env), cwd, installer, answer],
+      { stdio: ['ignore', 'pipe', 'pipe'] }
+    )
+    let output = ''
+    child.stdout.on('data', chunk => (output += String(chunk)))
+    child.stderr.on('data', chunk => (output += String(chunk)))
+    child.on('error', reject)
+    child.on('close', status => resolve({ status, output }))
+  })
 
 const piInstalls = (calls: readonly string[]) =>
   calls.filter(line => line.startsWith('pi install ')).map(line => line.slice('pi install '.length))
@@ -256,7 +266,50 @@ const piInstalls = (calls: readonly string[]) =>
 try {
   publish('dev', { 'package.json': '{}\n', 'README.md': 'dev\n' })
 
-  const missing = await run('missing', { omit: ['node', 'git'], toolchain: false })
+  const lockedPrefix = join(sandbox, 'readonly-npm-prefix')
+  mkdirSync(lockedPrefix, { mode: 0o555 })
+  const start = join(sandbox, 'relative-start')
+  const decoys = join(sandbox, 'relative-decoys')
+  mkdirSync(start)
+  mkdirSync(join(decoys, 'dev'), { recursive: true })
+
+  const [
+    missing,
+    old,
+    prerelease,
+    locked,
+    existing,
+    fresh,
+    minimumNode,
+    relative,
+    accepted,
+    declined,
+  ] = await Promise.all([
+    run('missing', { omit: ['node', 'git'], toolchain: false }),
+    run('old-node', { node: '20.1.0' }),
+    run('prerelease-node', { node: `${nodeMinimum}-rc.1` }),
+    run('locked-prefix', { npmPrefix: lockedPrefix }),
+    run('existing', {
+      prepare: home => {
+        mkdirSync(join(home, '.local', 'share', 'dev', 'keep'), { recursive: true })
+      },
+    }),
+    run('fresh', {
+      prepare: home => {
+        mkdirSync(join(home, '.agents', 'skills', 'mine'), { recursive: true })
+        writeFileSync(join(home, '.agents', 'skills', 'mine', 'SKILL.md'), 'mine\n')
+      },
+    }),
+    run('minimum-node', { node: nodeMinimum }),
+    run('relative', {
+      cwd: start,
+      env: { DEV_DIR: 'dev', CDPATH: decoys },
+      destination: join(start, 'dev'),
+    }),
+    run('accepted', { answer: 'y' }),
+    run('declined', { answer: 'n' }),
+  ])
+
   assert.notEqual(missing.result.status, 0)
   assert.match(
     missing.result.output,
@@ -273,7 +326,6 @@ try {
   ])
   assert.deepEqual(readdirSync(missing.home), [], 'missing prerequisites change nothing')
 
-  const old = await run('old-node', { node: '20.1.0' })
   assert.notEqual(old.result.status, 0)
   assert.match(
     old.result.output,
@@ -281,14 +333,10 @@ try {
   )
   assert.deepEqual(readdirSync(old.home), [])
 
-  const prerelease = await run('prerelease-node', { node: `${nodeMinimum}-rc.1` })
   assert.notEqual(prerelease.result.status, 0)
   assert.match(prerelease.result.output, new RegExp(`found ${nodeMinimum}-rc\\.1`))
   assert.deepEqual(readdirSync(prerelease.home), [])
 
-  const lockedPrefix = join(sandbox, 'readonly-npm-prefix')
-  mkdirSync(lockedPrefix, { mode: 0o555 })
-  const locked = await run('locked-prefix', { npmPrefix: lockedPrefix })
   assert.notEqual(locked.result.status, 0)
   assert.match(locked.result.output, /npm cannot link the dev command without sudo/)
   assert.deepEqual(readdirSync(locked.home), [])
@@ -296,11 +344,6 @@ try {
     'curl https://raw.githubusercontent.com/taekwondodev/dev/main/package.json',
   ])
 
-  const existing = await run('existing', {
-    prepare: home => {
-      mkdirSync(join(home, '.local', 'share', 'dev', 'keep'), { recursive: true })
-    },
-  })
   assert.notEqual(existing.result.status, 0)
   assert.match(existing.result.output, /dev already exists/)
   assert.deepEqual(readdirSync(existing.destination), ['keep'])
@@ -310,12 +353,6 @@ try {
     'an existing destination stops before Pi and the clone'
   )
 
-  const fresh = await run('fresh', {
-    prepare: home => {
-      mkdirSync(join(home, '.agents', 'skills', 'mine'), { recursive: true })
-      writeFileSync(join(home, '.agents', 'skills', 'mine', 'SKILL.md'), 'mine\n')
-    },
-  })
   assert.equal(fresh.result.status, 0, fresh.result.output)
   const piBin = join(fresh.home, '.pi', 'agent', 'bin', 'pi')
   assert.equal(
@@ -352,18 +389,8 @@ try {
     'mine\n'
   )
 
-  const minimumNode = await run('minimum-node', { node: nodeMinimum })
   assert.equal(minimumNode.result.status, 0, minimumNode.result.output)
 
-  const start = join(sandbox, 'relative-start')
-  const decoys = join(sandbox, 'relative-decoys')
-  mkdirSync(start)
-  mkdirSync(join(decoys, 'dev'), { recursive: true })
-  const relative = await run('relative', {
-    cwd: start,
-    env: { DEV_DIR: 'dev', CDPATH: decoys },
-    destination: join(start, 'dev'),
-  })
   assert.equal(relative.result.status, 0, relative.result.output)
   assert.deepEqual(
     relative
@@ -376,7 +403,6 @@ try {
   assert.deepEqual(readdirSync(join(decoys, 'dev')), [])
   assert.equal(git(['rev-parse', '--abbrev-ref', 'HEAD'], relative.destination), 'main')
 
-  const accepted = await run('accepted', { answer: 'y' })
   assert.equal(accepted.result.status, 0, accepted.result.output)
   assert.deepEqual(piInstalls(accepted.calls()), [
     ...extensions.map(extension => `git:github.com/taekwondodev/${extension}`),
@@ -390,7 +416,6 @@ try {
     'installing the skill library as a Pi package does not create ~/.agents/skills'
   )
 
-  const declined = await run('declined', { answer: 'n' })
   assert.equal(declined.result.status, 0, declined.result.output)
   assert.deepEqual(piInstalls(declined.calls()), [
     ...extensions.map(extension => `git:github.com/taekwondodev/${extension}`),

@@ -1,12 +1,11 @@
 import { execFile as execFileCallback, execFileSync } from 'node:child_process'
 import { join } from 'node:path'
-import { getSystemErrorName } from 'node:util'
 import * as DateTime from 'effect/DateTime'
 import * as Option from 'effect/Option'
 import * as Predicate from 'effect/Predicate'
 import * as Result from 'effect/Result'
 import * as Schema from 'effect/Schema'
-import { errorText } from './error-text.ts'
+import { errorText, systemErrorName } from './error-text.ts'
 import { native } from './native.ts'
 import {
   branchName,
@@ -585,11 +584,7 @@ export interface Inventory {
 
 const formatErrnoDetail = (errCode: number): string => {
   if (errCode <= 0) return 'unknown'
-  try {
-    return getSystemErrorName(-errCode)
-  } catch {
-    return `errno ${errCode}`
-  }
+  return systemErrorName(errCode) ?? `errno ${errCode}`
 }
 
 const inspectBatchInventoryFiles = (

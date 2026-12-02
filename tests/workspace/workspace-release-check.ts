@@ -3,6 +3,7 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
   chmodSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -86,16 +87,22 @@ const { claim, passed } = makeClaims()
 const git = (args: readonly string[], cwd: string): string =>
   execFileSync('git', [...args], { cwd, encoding: 'utf8' }).trim()
 const sha256 = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest('hex')
+let repoTemplate: { readonly dir: string; readonly head: string } | undefined
 const initRepository = (path: string): string => {
-  mkdirSync(path, { recursive: true })
-  git(['init', '--quiet', '-b', 'main'], path)
-  git(['config', 'user.name', 'Release Check'], path)
-  git(['config', 'user.email', 'release-check@example.invalid'], path)
-  writeFileSync(join(path, 'tracked.txt'), 'tracked\n')
-  writeFileSync(join(path, '.gitignore'), 'build/\ncache/\n*.log\n')
-  git(['add', '.'], path)
-  git(['commit', '--quiet', '-m', 'fixture'], path)
-  return git(['rev-parse', 'HEAD'], path)
+  if (repoTemplate === undefined) {
+    const dir = join(sandbox, '.repo-template')
+    mkdirSync(dir, { recursive: true })
+    git(['init', '--quiet', '-b', 'main'], dir)
+    git(['config', 'user.name', 'Release Check'], dir)
+    git(['config', 'user.email', 'release-check@example.invalid'], dir)
+    writeFileSync(join(dir, 'tracked.txt'), 'tracked\n')
+    writeFileSync(join(dir, '.gitignore'), 'build/\ncache/\n*.log\n')
+    git(['add', '.'], dir)
+    git(['commit', '--quiet', '-m', 'fixture'], dir)
+    repoTemplate = { dir, head: git(['rev-parse', 'HEAD'], dir) }
+  }
+  cpSync(repoTemplate.dir, path, { recursive: true })
+  return repoTemplate.head
 }
 let conversationCount = 0
 const conversation = () => {

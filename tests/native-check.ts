@@ -22,6 +22,7 @@ import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Worker } from 'node:worker_threads'
+import { systemErrorName } from '../src/error-text.ts'
 import type { DevNative } from '../src/native.ts'
 import { makeClaims } from './workspace/workspace-check-support.ts'
 
@@ -47,6 +48,16 @@ const copySources = (checkout: string): string => {
 }
 
 try {
+  await claim(
+    'systemErrorName names positive errno values and returns undefined for values Node rejects',
+    () => {
+      assert.equal(systemErrorName(2), 'ENOENT')
+      assert.equal(systemErrorName(13), 'EACCES')
+      assert.equal(systemErrorName(0), undefined)
+      assert.equal(systemErrorName(-5), undefined)
+      assert.equal(systemErrorName(1.5), undefined)
+    }
+  )
   await claim('same-process workers publish independent native builds', async () => {
     const entry = copySources(join(root, 'race'))
     const barrier = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)

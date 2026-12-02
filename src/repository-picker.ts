@@ -11,6 +11,7 @@ import { ago, displayPath, dropControls, printable, withoutControls } from './di
 import { errorText } from './error-text.ts'
 import { importPiModule } from './pi-runtime.ts'
 import { globalPiAgentDir } from './preferences.ts'
+import { gitdirPointer } from './workspace-git-env.ts'
 
 export class RepositoryPickerError extends Schema.TaggedError<
   RepositoryPickerError,
@@ -109,7 +110,7 @@ const headFileOf = (fs: FileSystem.FileSystem, path: string) => {
       if (info.type === 'Directory') return Effect.succeed(join(dotGit, 'HEAD'))
       return fs.readFileString(dotGit).pipe(
         Effect.map(content => {
-          const pointer = /^gitdir:\s*([^\r\n]+)(?:\r?\n)?$/.exec(content)?.[1]?.trim()
+          const pointer = gitdirPointer(content)?.trim()
           return pointer === undefined ? join(dotGit, 'HEAD') : join(resolve(path, pointer), 'HEAD')
         })
       )
