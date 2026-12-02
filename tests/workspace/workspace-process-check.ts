@@ -182,7 +182,7 @@ try {
         await writeFile(join(outside, 'file-parent'), 'sentinel')
         await assert.rejects(
           validatePath(join(outside, 'file-parent', 'child')),
-          /directory|ENOTDIR/
+          /Write path parent is not a directory/
         )
         const unreadable = join(outside, 'unreadable')
         await mkdir(unreadable, { mode: 0o000 })

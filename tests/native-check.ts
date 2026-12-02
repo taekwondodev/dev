@@ -83,7 +83,8 @@ try {
         )
         .join('\n')
       const file = join(directory, 'probe.c')
-      writeFileSync(file, `${source}\n${probes}\n`)
+      const content = `${source}\n${probes}\n`
+      writeFileSync(file, content)
       const outcome = await new Promise<{
         readonly status: number | null
         readonly stderr: string
@@ -108,8 +109,19 @@ try {
         child.once('close', status => resolve({ status, stderr }))
       })
       assert.notEqual(outcome.status, 0)
-      const matches = outcome.stderr.match(/attempt to use a poisoned identifier/g) ?? []
-      assert.equal(matches.length, calls.length, outcome.stderr)
+      const lines = content.split('\n')
+      const poisonedProbes = [
+        ...outcome.stderr.matchAll(
+          /probe\.c:(\d+):\d+: error: attempt to use a poisoned identifier/g
+        ),
+      ].map(([, line]) =>
+        Number(/dev_poison_probe_(\d+)\(void\) \{/.exec(lines[Number(line) - 1] ?? '')?.[1])
+      )
+      assert.deepEqual(
+        poisonedProbes.toSorted((left, right) => left - right),
+        calls.map((_, index) => index),
+        outcome.stderr
+      )
     }
   )
   await claim('same-process workers publish independent native builds', async () => {
@@ -335,6 +347,8 @@ try {
         target: walPath,
       })
       rmSync(walHardlink)
+      assert.equal(native().verifySqliteFiles(dbPath, uid, privateDir).ok, true)
+      assert.equal(native().verifySqliteSidecars(dbPath, uid), null)
       chmodSync(walPath, 0o644)
       assert.deepEqual(native().verifySqliteFiles(dbPath, uid, privateDir), {
         ok: false,
@@ -500,11 +514,11 @@ try {
         native().inspectWorktreeFiles(wt, dev, ['plain-dir/../alpha.txt'], true, true)
       )
       assert.throws(() => native().inspectWorktreeFiles(wt, dev, [''], true, true))
-      assert.throws(() => native().inspectWorktreeFiles(wt, dev, ['alpha.txt/'], true, true))
-      assert.throws(() => native().inspectWorktreeFiles(wt, dev, ['./alpha.txt'], true, true))
-      assert.throws(() =>
-        native().inspectWorktreeFiles(wt, dev, ['plain-dir//alpha.txt'], true, true)
-      )
+      for (const unnormalized of ['alpha.txt/', './alpha.txt', 'plain-dir//alpha.txt'])
+        assert.throws(
+          () => native().inspectWorktreeFiles(wt, dev, [unnormalized], true, true),
+          /valid relative path/
+        )
       assert.throws(() => native().inspectWorktreeFiles(wt, dev, ['alpha\0.txt'], true, true))
       assert.throws(() => native().inspectWorktreeFiles(wt, '-1', ['alpha.txt'], true, true))
       assert.throws(() =>
@@ -630,7 +644,7 @@ try {
         )
       assert.throws(
         () => native().syncDirectoryCoW(join(cowRoot, 'missing-dir'), `${dstDir}/..`, true, []),
-        /remove/
+        /remove: Invalid argument/
       )
       assert.equal(readFileSync(join(srcDir, 'keep.ldb'), 'utf8'), 'KEEP-DATA')
       assert.throws(
@@ -646,7 +660,10 @@ try {
         readFileSync(join(symParentReal, 'through-symlink.txt'), 'utf8'),
         'updated-payload-longer'
       )
-      assert.throws(() => native().syncFileCoW(srcFile, `${symParentReal}/..`, false), /remove/)
+      assert.throws(
+        () => native().syncFileCoW(srcFile, `${symParentReal}/..`, false),
+        /remove: Invalid argument/
+      )
       assert.equal(
         readFileSync(join(symParentReal, 'through-symlink.txt'), 'utf8'),
         'updated-payload-longer'
