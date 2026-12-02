@@ -1371,7 +1371,7 @@ try {
         const firstSummary = await failing.summary(0)
         const secondSummary = await failing.summary(1)
         firstSummary.finish(0, 0, '', 'split branch failed')
-        await failing.ended()
+        assert.deepEqual((await failing.ended()).outcome, { kind: 'discarded', reason: 'failure' })
         assert.equal(secondSummary.options?.signal?.aborted, true)
         assert.equal(failing.compactions().length, 0)
       } finally {
@@ -1593,6 +1593,10 @@ try {
         assert.equal(
           aborted.observations().find(event => event.kind === 'native-ended')?.outcome,
           'aborted'
+        )
+        assert.deepEqual(
+          aborted.observations().find(event => event.kind === 'background-ended')?.outcome,
+          { kind: 'discarded', reason: 'abort' }
         )
       } finally {
         await aborted.close()
