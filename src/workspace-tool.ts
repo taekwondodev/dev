@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
-import { lstatSync, mkdirSync, realpathSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
+import { constants, realpathSync } from 'node:fs'
+import { open } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import type { ExtensionContext, ToolDefinition } from '@earendil-works/pi-coding-agent'
 import * as Cause from 'effect/Cause'
@@ -33,7 +33,14 @@ import {
 import { SWITCH_REQUESTED, switchNotRequested, type SwitchRequest } from './workspace-model-text.ts'
 import { agentNextText } from './workspace-labels.ts'
 import { GIT_TIMEOUT_MS, gitArguments, gitEnvironment } from './workspace-git-env.ts'
-import { isWithin, newId, sensitiveName, sha256Hex } from './workspace-platform.ts'
+import {
+  hasErrorCode,
+  isWithin,
+  newId,
+  privateDirectory,
+  sensitiveName,
+  sha256Hex,
+} from './workspace-platform.ts'
 
 const isRelativeFile = Schema.is(RelativeFilePath)
 const isAbsolutePath = Schema.is(AbsolutePath)
@@ -407,9 +414,13 @@ export const makeWorkspaceTool = (options: WorkspaceToolOptions): ToolDefinition
     }
     const { taskId } = admitted.grant
     if (taskId === undefined) return yield* refuse('Dev could not find a task for this write')
-    const path = taskArtifactsPath(authorityPaths(options.lifecycle.root), taskId)
+    const paths = authorityPaths(options.lifecycle.root)
+    const path = taskArtifactsPath(paths, taskId)
     yield* Effect.try({
-      try: () => mkdirSync(path, { recursive: true, mode: 0o700 }),
+      try: () => {
+        privateDirectory(paths.artifacts, true)
+        privateDirectory(path, true)
+      },
       catch: cause => refuse(`Could not create the task folder: ${errorText(cause)}`),
     })
     return {
@@ -474,19 +485,53 @@ export const makeWorkspaceTool = (options: WorkspaceToolOptions): ToolDefinition
           `Selected artifact must be reached without links outside the checkout: ${input.path}`
         )
     }
-    const info = yield* Effect.try({
-      try: () => lstatSync(absolute),
-      catch: cause => refuse(selectedArtifactUnreadableText(input.path, cause)),
-    })
-    if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1)
-      return yield* refuse(`Selected artifact must be a regular file without links: ${input.path}`)
     if (sensitiveName(relativePath))
       return yield* refuse(
         `File name looks sensitive; dev won't mark it safe to delete: ${input.path}`
       )
     const bytes = yield* Effect.tryPromise({
-      try: signal => readFile(absolute, { signal }),
-      catch: cause => refuse(`Selected artifact could not be read: ${errorText(cause)}`),
+      try: async signal => {
+        const handle = await open(
+          absolute,
+          constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+        )
+        try {
+          const info = await handle.stat()
+          if (!info.isFile() || info.nlink !== 1)
+            throw refuse(`Selected artifact must be a regular file without links: ${input.path}`)
+          if (info.size > MAX_ATTACHMENT_BYTES)
+            throw refuse(
+              `Selected artifact is larger than the ${MAX_ATTACHMENT_BYTES} byte limit: ${input.path}`
+            )
+          const chunks: Buffer[] = []
+          let total = 0
+          const chunk = Buffer.allocUnsafe(64 * 1024)
+          for (;;) {
+            if (signal.aborted) throw refuse('The tool call was cancelled')
+            const remaining = MAX_ATTACHMENT_BYTES + 1 - total
+            const toRead = Math.min(chunk.byteLength, remaining)
+            const { bytesRead } = await handle.read(chunk, 0, toRead, total)
+            if (bytesRead === 0) break
+            total += bytesRead
+            if (total > MAX_ATTACHMENT_BYTES)
+              throw refuse(
+                `Selected artifact is larger than the ${MAX_ATTACHMENT_BYTES} byte limit: ${input.path}`
+              )
+            chunks.push(Buffer.from(chunk.subarray(0, bytesRead)))
+          }
+          return Buffer.concat(chunks, total)
+        } finally {
+          try {
+            await handle.close()
+          } catch {}
+        }
+      },
+      catch: cause => {
+        if (cause instanceof WorkspaceToolError) return cause
+        if (hasErrorCode(cause, 'ELOOP'))
+          return refuse(`Selected artifact must be a regular file without links: ${input.path}`)
+        return refuse(`Selected artifact could not be read: ${errorText(cause)}`)
+      },
     })
     const digest = sha256Hex(bytes)
     const destinations = yield* PublicationDestinations
@@ -555,7 +600,8 @@ export const makeWorkspaceTool = (options: WorkspaceToolOptions): ToolDefinition
     label: 'Workspace',
     description: WORKSPACE_TOOL_DESCRIPTION,
     parameters: workspaceToolParameters,
-    async execute(_toolCallId, input, _signal, _onUpdate, context) {
+    async execute(_toolCallId, input, signal, _onUpdate, context) {
+      if (signal?.aborted) throw new Error('The tool call was cancelled')
       const run: Effect.Effect<ToolReply, WorkspaceToolError, PublicationDestinations> =
         decodeInput(input, {
           onExcessProperty: 'error',
@@ -576,7 +622,25 @@ export const makeWorkspaceTool = (options: WorkspaceToolOptions): ToolDefinition
             }
           )
         )
-      const outcome = await options.runPromise(Effect.exit(run))
+      const outcome = await options.runPromise(
+        Effect.exit(
+          signal === undefined
+            ? run
+            : Effect.raceFirst(
+                run,
+                Effect.callback<never, WorkspaceToolError>(resumeEffect => {
+                  const onAbort = () =>
+                    resumeEffect(Effect.fail(refuse('The tool call was cancelled')))
+                  if (signal.aborted) {
+                    onAbort()
+                    return Effect.void
+                  }
+                  signal.addEventListener('abort', onAbort, { once: true })
+                  return Effect.sync(() => signal.removeEventListener('abort', onAbort))
+                })
+              )
+        )
+      )
       if (Exit.isSuccess(outcome))
         return {
           content: [{ type: 'text', text: JSON.stringify(outcome.value.model) }],

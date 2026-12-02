@@ -294,14 +294,18 @@ export const parseRecord = <S extends Schema.Constraint & Schema.ConstraintDecod
 const syncNewFile = (path: string): void => {
   let fd: number | undefined
   try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW)
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     const info = fstatSync(fd)
-    if (!info.isFile() || info.uid !== effectiveUid())
+    if (!info.isFile() || info.nlink !== 1 || info.uid !== effectiveUid())
       unavailable(`Unsafe new dev database: ${path}`)
     fchmodSync(fd, 0o600)
     fsyncSync(fd)
   } finally {
-    if (fd !== undefined) closeSync(fd)
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {}
+    }
   }
 }
 
@@ -506,10 +510,16 @@ export const createPublishedDatabase = (
     try {
       db?.close()
     } catch {}
-    if (fd !== undefined) closeSync(fd)
-    const candidateInfo = lstatIfExists(candidate)
-    if (candidateInfo !== undefined && candidateInfo.isFile() && !candidateInfo.isSymbolicLink())
-      unlinkSync(candidate)
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {}
+    }
+    try {
+      const candidateInfo = lstatIfExists(candidate)
+      if (candidateInfo !== undefined && candidateInfo.isFile() && !candidateInfo.isSymbolicLink())
+        unlinkSync(candidate)
+    } catch {}
   }
 }
 
@@ -601,13 +611,16 @@ export const openRecordConnection = (
         if (mode.toLowerCase() !== 'wal') unavailable(cannotEnableWalText(path))
       }
       const identity = configureRecordDb(db, path, kind)
+      if (identity !== opening) unavailable(`Dev checkout database changed while opening: ${path}`)
       return {
         db,
-        identity: identity === opening ? identity : undefined,
+        identity,
         dataVersion: readDataVersion(db),
       }
     } catch (cause) {
-      db.close()
+      try {
+        db.close()
+      } catch {}
       throw cause
     }
   } catch (cause) {
@@ -627,23 +640,29 @@ export const recordConnectionCurrent = (
   skipFileVerify = false
 ): RecordConnectionStatus => {
   if (connection.identity === undefined) return { current: false, changed: true }
-  if (skipFileVerify) {
-    const sidecarFailure = native().verifySqliteSidecars(path, effectiveUid())
-    if (sidecarFailure !== null) return throwSqliteVerificationFailure(sidecarFailure)
-  } else {
-    const verified = native().verifySqliteFiles(path, effectiveUid(), parentDir)
-    if (!verified.ok) {
-      if (verified.kind === 'missing') return { current: false, changed: true }
-      return throwSqliteVerificationFailure(verified)
+  try {
+    if (skipFileVerify) {
+      const sidecarFailure = native().verifySqliteSidecars(path, effectiveUid())
+      if (sidecarFailure !== null) return throwSqliteVerificationFailure(sidecarFailure)
+    } else {
+      const verified = native().verifySqliteFiles(path, effectiveUid(), parentDir)
+      if (!verified.ok) {
+        if (verified.kind === 'missing') return { current: false, changed: true }
+        return throwSqliteVerificationFailure(verified)
+      }
+      if (`${path}\0${verified.identity}` !== connection.identity)
+        return { current: false, changed: true }
     }
-    if (`${path}\0${verified.identity}` !== connection.identity)
-      return { current: false, changed: true }
+    const version = readDataVersion(connection.db)
+    if (version === connection.dataVersion) return { current: true, changed: false }
+    requireWal(connection.db, path)
+    connection.dataVersion = version
+    return { current: true, changed: true }
+  } catch (cause) {
+    if (cause instanceof WorkspaceError) throw cause
+    if (sqliteBusy(cause)) blocked(`Dev checkout database is busy: ${path}`)
+    return unavailable(`Cannot verify dev checkout database ${path}: ${errorText(cause)}`)
   }
-  const version = readDataVersion(connection.db)
-  if (version === connection.dataVersion) return { current: true, changed: false }
-  requireWal(connection.db, path)
-  connection.dataVersion = version
-  return { current: true, changed: true }
 }
 export const transaction = <A>(db: DatabaseSync, operation: () => A): A => {
   db.exec('BEGIN IMMEDIATE')

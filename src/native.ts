@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   realpathSync,
@@ -333,11 +334,21 @@ const validateInheritedToken = (raw: string | undefined): string | undefined => 
   if (
     dirname(normalized) !== artifactDirectory ||
     !name.startsWith('dev-native-') ||
-    !name.endsWith('.node') ||
-    !existsSync(normalized)
+    !name.endsWith('.node')
   )
     return undefined
-  const stamp = readSourceStamp()
+  try {
+    const info = lstatSync(normalized)
+    if (info.isSymbolicLink() || !info.isFile()) return undefined
+  } catch {
+    return undefined
+  }
+  let stamp: SourceStamp | undefined
+  try {
+    stamp = readSourceStamp()
+  } catch {
+    return undefined
+  }
   if (
     stamp === undefined ||
     token.ino !== stamp.ino ||
@@ -393,13 +404,15 @@ export const ensureNative = (): string => {
   const name = artifactName(include)
   const artifact = join(artifactDirectory, name)
   if (!existsSync(artifact)) {
-    mkdirSync(artifactDirectory, { recursive: true })
+    mkdirSync(artifactDirectory, { recursive: true, mode: 0o700 })
     const temporary = join(artifactDirectory, `.${name}.${randomUUID()}.tmp`)
     try {
       compile(include, temporary)
       renameSync(temporary, artifact)
     } finally {
-      rmSync(temporary, { force: true })
+      try {
+        rmSync(temporary, { force: true })
+      } catch {}
     }
   }
   resolvedAddonPath = artifact

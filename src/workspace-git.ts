@@ -102,7 +102,7 @@ export const resolveIdentityGit = (launcher: GitLauncher = XCRUN_LAUNCHER): void
       const found = stdout.trim()
       if (error === null && isAbsolute(found) && found !== launcher.git) identityGit = found
     }
-  )
+  ).unref()
 }
 
 const identityResult = (cwd: string, args: readonly string[]): GitResult => gitResult(cwd, args)
@@ -163,13 +163,15 @@ export const canonicalGitWorkspace = (cwd: string): GitWorkspace => {
   )
     throw gitBlocked(`Git checkout paths containing a newline are not supported: ${cwd}`)
   let checkout: string
+  let common: string
+  let admin: string
   try {
-    checkout = realpathSync(toplevel)
+    checkout = realpathSync.native(toplevel)
+    common = realpathSync.native(commonValue)
+    admin = realpathSync.native(isAbsolute(adminValue) ? adminValue : resolve(checkout, adminValue))
   } catch (cause) {
     throw gitBlocked(`Cannot resolve Git checkout at ${cwd}: ${errorText(cause)}`)
   }
-  const common = realpathSync(commonValue)
-  const admin = realpathSync(isAbsolute(adminValue) ? adminValue : resolve(checkout, adminValue))
   const [physical, commonPhysical, adminPhysical] = observePhysicalIdentities([
     checkout,
     common,

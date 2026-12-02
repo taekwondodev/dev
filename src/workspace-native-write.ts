@@ -1,5 +1,5 @@
 import { constants } from 'node:fs'
-import { access, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, open } from 'node:fs/promises'
 import type { EditOperations, WriteOperations } from '@earendil-works/pi-coding-agent'
 import * as Deferred from 'effect/Deferred'
 import * as Duration from 'effect/Duration'
@@ -52,7 +52,9 @@ const destinationIdentity = (path: string): string =>
   path.normalize('NFC').toUpperCase().toLowerCase().normalize('NFC')
 
 const NO_FOLLOW_WRITE =
-  constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW
+  constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK
+const NO_FOLLOW_READ = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+const NO_FOLLOW_ACCESS = constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK
 
 export const makeNativeWrites = (options: {
   readonly runPromise: <A, E>(effect: Effect.Effect<A, E>) => Promise<A>
@@ -98,6 +100,7 @@ export const makeNativeWrites = (options: {
         try: () => assertDestinationUnchanged(write.scope, write.destination),
         catch: cause => new NativeWriteRefused({ message: errorText(cause) }),
       })
+      const needsRecheck = write.lifecycle.kind === 'local' || write.started === undefined
       if (write.lifecycle.kind === 'local') yield* write.lifecycle.validate
       else {
         write.started ??= yield* Effect.cached(
@@ -107,6 +110,11 @@ export const makeNativeWrites = (options: {
         )
         yield* write.started
       }
+      if (needsRecheck)
+        yield* Effect.try({
+          try: () => assertDestinationUnchanged(write.scope, write.destination),
+          catch: cause => new NativeWriteRefused({ message: errorText(cause) }),
+        })
     }
   })
 
@@ -138,9 +146,22 @@ export const makeNativeWrites = (options: {
     )
 
   const writeFileOperation = (path: string, content: string) =>
-    operate(path, 'destination', () =>
-      writeFile(path, content, { encoding: 'utf-8', flag: NO_FOLLOW_WRITE })
-    )
+    operate(path, 'destination', async () => {
+      const handle = await open(path, NO_FOLLOW_WRITE)
+      try {
+        const info = await handle.stat()
+        if (!info.isFile() || info.nlink !== 1)
+          throw new NativeWriteRefused({
+            message: 'Write destination must be a regular file without hard links',
+          })
+        await handle.truncate(0)
+        await handle.writeFile(content, { encoding: 'utf-8' })
+      } finally {
+        try {
+          await handle.close()
+        } catch {}
+      }
+    })
 
   return {
     writeOperations: {
@@ -152,8 +173,36 @@ export const makeNativeWrites = (options: {
     },
     editOperations: {
       access: path =>
-        operate(path, 'destination', () => access(path, constants.R_OK | constants.W_OK)),
-      readFile: path => operate(path, 'destination', () => readFile(path)),
+        operate(path, 'destination', async () => {
+          const handle = await open(path, NO_FOLLOW_ACCESS)
+          try {
+            const info = await handle.stat()
+            if (!info.isFile() || info.nlink !== 1)
+              throw new NativeWriteRefused({
+                message: 'Write destination must be a regular file without hard links',
+              })
+          } finally {
+            try {
+              await handle.close()
+            } catch {}
+          }
+        }),
+      readFile: path =>
+        operate(path, 'destination', async () => {
+          const handle = await open(path, NO_FOLLOW_READ)
+          try {
+            const info = await handle.stat()
+            if (!info.isFile() || info.nlink !== 1)
+              throw new NativeWriteRefused({
+                message: 'Write destination must be a regular file without hard links',
+              })
+            return await handle.readFile()
+          } finally {
+            try {
+              await handle.close()
+            } catch {}
+          }
+        }),
       writeFile: writeFileOperation,
     },
     admit: input =>

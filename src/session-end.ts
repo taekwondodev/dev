@@ -37,6 +37,12 @@ export interface SessionEnd {
   readonly beginSweep: (interruptNotice: string) => SweepInterruption | undefined
 }
 
+const writeNotice = (text: string): void => {
+  try {
+    process.stderr.write(text)
+  } catch {}
+}
+
 export const makeSessionEnd = (): SessionEnd => {
   const requested = Deferred.makeUnsafe<void>()
   let ending: Phase = { phase: 'running' }
@@ -58,12 +64,13 @@ export const makeSessionEnd = (): SessionEnd => {
       case 'sweeping':
         ending.interrupted = true
         if (ending.held) ending.deferred = true
-        else process.stderr.write(`\n${ending.notice}\n`)
+        else writeNotice(`\n${ending.notice}\n`)
     }
   }
   const onInterrupt = onSignal(130)
   const onTerminate = onSignal(1)
   const onHangup = onSignal(1)
+  let watchingSignals = false
   const quitUnlessSignalled = (): void => {
     if (ending.phase !== 'running') return
     process.removeListener('SIGHUP', onHangup)
@@ -87,17 +94,22 @@ export const makeSessionEnd = (): SessionEnd => {
     },
     watchSignals: Effect.acquireRelease(
       Effect.sync(() => {
+        if (watchingSignals) return false
+        watchingSignals = true
         process.on('SIGINT', onInterrupt)
         process.on('SIGTERM', onTerminate)
         process.on('SIGHUP', onHangup)
+        return true
       }),
-      () =>
+      registered =>
         Effect.sync(() => {
+          if (!registered) return
+          watchingSignals = false
           process.removeListener('SIGINT', onInterrupt)
           process.removeListener('SIGTERM', onTerminate)
           process.removeListener('SIGHUP', onHangup)
         })
-    ),
+    ).pipe(Effect.asVoid),
     requested: Deferred.await(requested),
     current: () => ending,
     beginSweep: interruptNotice => {
@@ -118,7 +130,7 @@ export const makeSessionEnd = (): SessionEnd => {
           },
           end: () => {
             sweeping.held = false
-            if (sweeping.deferred) process.stderr.write(`${interruptNotice}\n`)
+            if (sweeping.deferred) writeNotice(`${interruptNotice}\n`)
             sweeping.deferred = false
           },
         },

@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import {
   constants,
   closeSync,
@@ -10,7 +10,9 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   unlinkSync,
+  writeFileSync,
 } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
@@ -258,7 +260,7 @@ const withPreferencePublication = <A, E, R>(
     release => Effect.sync(release)
   )
 
-const PREFERENCE_TEMP_PATTERN = /^[a-f0-9]{32}\.json\.[1-9][0-9]*\.tmp$/
+const PREFERENCE_TEMP_PATTERN = /^[a-f0-9]{32}\.json\.[1-9][0-9]*\.[0-9a-f-]{36}\.tmp$/
 
 export const cleanPreferenceTemporaries = Effect.fnUntraced(function* (dataHome: string) {
   const fs = yield* FileSystem.FileSystem
@@ -281,36 +283,43 @@ export const cleanPreferenceTemporaries = Effect.fnUntraced(function* (dataHome:
         for (const name of readdirSync(directory)) {
           if (!PREFERENCE_TEMP_PATTERN.test(name)) continue
           const path = join(directory, name)
-          const info = lstatSync(path)
-          if (!info.isFile() || info.nlink !== 1) continue
-          const descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW)
           try {
-            const opened = fstatSync(descriptor)
+            const info = lstatSync(path)
+            if (!info.isFile() || info.nlink !== 1) continue
+            const descriptor = openSync(
+              path,
+              constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+            )
+            try {
+              const opened = fstatSync(descriptor)
+              if (
+                !opened.isFile() ||
+                opened.nlink !== 1 ||
+                opened.ino !== info.ino ||
+                opened.dev !== info.dev
+              )
+                continue
+              const decoded = Schema.decodeOption(Schema.fromJsonString(PreferenceSchema))(
+                readFileSync(descriptor, 'utf8')
+              )
+              if (decoded._tag === 'None') continue
+            } finally {
+              closeSync(descriptor)
+            }
+            const current = lstatSync(path)
             if (
-              !opened.isFile() ||
-              opened.nlink !== 1 ||
-              opened.ino !== info.ino ||
-              opened.dev !== info.dev
+              !current.isFile() ||
+              current.nlink !== 1 ||
+              current.ino !== info.ino ||
+              current.dev !== info.dev ||
+              current.mtimeMs !== info.mtimeMs
             )
               continue
-            const decoded = Schema.decodeOption(Schema.fromJsonString(PreferenceSchema))(
-              readFileSync(descriptor, 'utf8')
-            )
-            if (decoded._tag === 'None') continue
-          } finally {
-            closeSync(descriptor)
-          }
-          const current = lstatSync(path)
-          if (
-            !current.isFile() ||
-            current.nlink !== 1 ||
-            current.ino !== info.ino ||
-            current.dev !== info.dev ||
-            current.mtimeMs !== info.mtimeMs
-          )
+            unlinkSync(path)
+            removed += 1
+          } catch {
             continue
-          unlinkSync(path)
-          removed += 1
+          }
         }
         return removed
       },
@@ -329,14 +338,37 @@ export const saveSelection: (
     yield* fs.makeDirectory(dirname(path), { recursive: true, mode: 0o700 })
     yield* withPreferencePublication(
       dirname(path),
-      Effect.gen(function* () {
-        const temporary = `${path}.${process.pid}.tmp`
-        yield* fs.writeFileString(
-          temporary,
-          `${JSON.stringify({ profile: options.profile, project: identity }, null, 2)}\n`,
-          { mode: 0o600 }
-        )
-        yield* fs.rename(temporary, path)
+      Effect.try({
+        try: () => {
+          const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`
+          const payload = `${JSON.stringify({ profile: options.profile, project: identity }, null, 2)}\n`
+          let fd: number | undefined
+          let renamed = false
+          try {
+            fd = openSync(
+              temporary,
+              constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
+              0o600
+            )
+            writeFileSync(fd, payload, 'utf8')
+            closeSync(fd)
+            fd = undefined
+            renameSync(temporary, path)
+            renamed = true
+          } finally {
+            if (fd !== undefined) {
+              try {
+                closeSync(fd)
+              } catch {}
+            }
+            if (!renamed) {
+              try {
+                unlinkSync(temporary)
+              } catch {}
+            }
+          }
+        },
+        catch: cause => toPreferencesError(cause, 'Cannot save profile selection'),
       })
     )
     return path

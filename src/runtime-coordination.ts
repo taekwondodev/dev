@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto'
 import {
-  chmodSync,
   closeSync,
   constants,
   existsSync,
+  fchmodSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -93,7 +94,7 @@ const sourcePresence = Effect.fnUntraced(function* (
   options: CoordinationOptions
 ): Effect.fn.Return<GateRelease, CoordinationError> {
   const checked = yield* native(() => {
-    const source = realpathSync(options.installationPath ?? installationPath)
+    const source = realpathSync.native(options.installationPath ?? installationPath)
     const namespaceRoot = canonicalAuthorityRoot(options.namespacePath ?? defaultAuthorityRoot())
     const paths = authorityPaths(namespaceRoot)
     return { source, namespaceRoot, paths, inside: isWithin(paths.worktrees, source) }
@@ -127,7 +128,10 @@ const sourcePresence = Effect.fnUntraced(function* (
         throw new CoordinationError({ message: "Dev's checkout records are unavailable" })
       release = acquirePathGates(authority.paths, root, 'reader').use
       const after = observePhysicalIdentity(root)
-      if (before.dev !== BigInt(after.device) || String(before.ino) !== after.identity.inode)
+      if (
+        BigInt.asUintN(32, before.dev) !== BigInt(after.device) ||
+        String(before.ino) !== after.identity.inode
+      )
         throw new CoordinationError({
           message: 'The worktree dev is installed in changed during startup',
         })
@@ -150,12 +154,20 @@ const sourcePresence = Effect.fnUntraced(function* (
       }
       const held = release
       return () => {
-        held()
-        authority.close()
+        try {
+          held()
+        } finally {
+          authority.close()
+        }
       }
     } catch (cause) {
-      release?.()
-      authority.close()
+      try {
+        release?.()
+      } finally {
+        try {
+          authority.close()
+        } catch {}
+      }
       throw cause
     }
   })
@@ -178,24 +190,34 @@ const native = <A>(operation: () => A): Effect.Effect<A, CoordinationError> =>
 
 const privateDirectory = (path: string): void => {
   mkdirSync(path, { recursive: true, mode: 0o700 })
-  if (!lstatSync(path).isDirectory())
-    throw new Error(`Lock directory must not be a symlink: ${path}`)
-  chmodSync(path, 0o700)
+  let fd: number | undefined
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
+    const info = fstatSync(fd)
+    const uid = process.geteuid?.() ?? -1
+    if (!info.isDirectory() || info.uid !== uid) throw new Error(`Invalid lock directory: ${path}`)
+    if ((info.mode & 0o7777) !== 0o700) fchmodSync(fd, 0o700)
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {}
+    }
+  }
 }
 
 const canonicalConversation = (path: string): string => {
   const absolute = resolve(path)
-
   if (!existsSync(absolute)) return conversationFileSlot(absolute, undefined)
   const canonical = canonicalConversationFile(absolute)
   const info = lstatSync(canonical)
-  if (!info.isFile() || info.nlink !== 1)
+  if (info.isSymbolicLink() || !info.isFile() || info.nlink !== 1)
     throw new Error(`Conversation must be a regular file without hard links: ${path}`)
   return canonical
 }
 
 const publishLockFile = (path: string): void => {
-  if (existsSync(path)) return
+  if (lstatIfExists(path) !== undefined) return
   const candidate = `${path}.${randomUUID()}.tmp`
   let fd: number | undefined
   let renamed = false
@@ -210,8 +232,16 @@ const publishLockFile = (path: string): void => {
     fd = undefined
     renamed = nativeAddon().renameExclusive(candidate, path)
   } finally {
-    if (fd !== undefined) closeSync(fd)
-    if (!renamed) rmSync(candidate, { force: true })
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {}
+    }
+    if (!renamed) {
+      try {
+        rmSync(candidate, { force: true })
+      } catch {}
+    }
   }
 }
 
@@ -292,7 +322,7 @@ export const holdExistingInstallationForRemoval = (checkout: string): GateReleas
 const prepareCoordination = (options: CoordinationOptions): string => {
   const home = join(options.installationPath ?? installationPath, '.dev')
   privateDirectory(home)
-  const root = join(realpathSync(home), 'coordination')
+  const root = join(realpathSync.native(home), 'coordination')
   privateDirectory(root)
   return root
 }
@@ -344,12 +374,15 @@ export const holdConversationInventory = (
   authority.initialize()
   const gates = acquirePathGates(
     authority.paths,
-    join(realpathSync(dataHome), '.conversation-inventory'),
+    join(realpathSync.native(dataHome), '.conversation-inventory'),
     mode
   )
   return () => {
-    gates.writer?.()
-    gates.use()
+    try {
+      gates.writer?.()
+    } finally {
+      gates.use()
+    }
   }
 }
 
@@ -461,8 +494,11 @@ const makeRuntimeLease = Effect.fnUntraced(function* (
                     )
                   : undefined
                 claims.set(key, () => {
-                  releaseFile?.()
-                  releaseLocal()
+                  try {
+                    releaseFile?.()
+                  } finally {
+                    releaseLocal()
+                  }
                 })
               } catch (cause) {
                 releaseLocal()
@@ -548,21 +584,39 @@ export const acquireCleanupRuntime = (
           authority.initialize()
           const gates = acquirePathGates(
             authority.paths,
-            join(realpathSync(dataHome), '.cleanup'),
+            join(realpathSync.native(dataHome), '.cleanup'),
             'removal'
           )
           const installation = releaseInstallation
           return () => {
-            gates.writer?.()
-            gates.use()
-            authority.close()
-            installation()
-            releaseSource()
+            const failures: unknown[] = []
+            for (const step of [
+              () => gates.writer?.(),
+              () => gates.use(),
+              () => authority.close(),
+              () => installation(),
+              () => releaseSource(),
+            ]) {
+              try {
+                step()
+              } catch (cause) {
+                failures.push(cause)
+              }
+            }
+            if (failures.length === 1) throw failures[0]
+            if (failures.length > 1)
+              throw new AggregateError(failures, 'Cannot release cleanup runtime')
           }
         } catch (cause) {
-          authority.close()
-          releaseInstallation?.()
-          releaseSource()
+          for (const step of [
+            () => authority.close(),
+            () => releaseInstallation?.(),
+            () => releaseSource(),
+          ]) {
+            try {
+              step()
+            } catch {}
+          }
           throw cause
         }
       })
@@ -585,8 +639,11 @@ export const acquireMaintenance = (
             'Dev sessions or another maintenance operation are active; stop them before updating or rolling back.'
           )
           return () => {
-            releaseDatabase()
-            releaseSource()
+            try {
+              releaseDatabase()
+            } finally {
+              releaseSource()
+            }
           }
         } catch (cause) {
           releaseSource()

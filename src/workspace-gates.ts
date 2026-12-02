@@ -2,9 +2,9 @@ import { randomUUID } from 'node:crypto'
 import {
   closeSync,
   constants,
+  fstatSync,
   fsyncSync,
   openSync,
-  readFileSync,
   readSync,
   rmSync,
   unlinkSync,
@@ -32,7 +32,6 @@ import {
   lstatIfExists,
   newId,
   privateDirectory,
-  privateFile,
 } from './workspace-platform.ts'
 
 export const MOMENTARY_HOLD_WAIT_MS = 250
@@ -85,11 +84,21 @@ const publishMarkerFile = (path: string, content: string, durable: boolean): voi
     if (cause instanceof WorkspaceError) throw cause
     unavailable(`Cannot save lock file ${path}: ${errorText(cause)}`)
   } finally {
-    if (fd !== undefined) closeSync(fd)
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {}
+    }
     if (!renamed) {
-      const candidateInfo = lstatIfExists(candidate)
-      if (candidateInfo !== undefined && candidateInfo.isFile() && !candidateInfo.isSymbolicLink())
-        unlinkSync(candidate)
+      try {
+        const candidateInfo = lstatIfExists(candidate)
+        if (
+          candidateInfo !== undefined &&
+          candidateInfo.isFile() &&
+          !candidateInfo.isSymbolicLink()
+        )
+          unlinkSync(candidate)
+      } catch {}
     }
   }
 }
@@ -156,9 +165,14 @@ export const createProtocolLock = (path: string, namespaceId: WorkspaceId): void
   publishMarkerFile(path, protocolMarkerText(namespaceId), true)
 
 export const validateProtocol = (path: string): WorkspaceId => {
+  let fd: number | undefined
   try {
-    privateFile(path)
-    const raw = readFileSync(path, 'utf8')
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    const info = fstatSync(fd)
+    if (!info.isFile() || info.nlink !== 1) return unavailable(`Unsafe dev storage file: ${path}`)
+    if (info.uid !== effectiveUid() || (info.mode & 0o077) !== 0)
+      return unavailable(`Dev storage file is not private to this account: ${path}`)
+    const raw = readMarkerFromFd(fd)
     try {
       return decodeProtocolMarker(raw).namespaceId
     } catch {
@@ -167,6 +181,12 @@ export const validateProtocol = (path: string): WorkspaceId => {
   } catch (cause) {
     if (cause instanceof WorkspaceError) throw cause
     return unavailable(`Cannot verify dev storage lock ${path}: ${errorText(cause)}`)
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {}
+    }
   }
 }
 
@@ -221,17 +241,32 @@ const acquireGate = (
   waitMs = exclusive ? 0 : MOMENTARY_HOLD_WAIT_MS
 ): GateRelease => {
   const expectedMarker = gateMarkerText(identity)
-  if (lstatIfExists(path) === undefined) publishMarkerFile(path, expectedMarker, false)
-  return holdLock({
+  const lockSpec = {
     path,
-    name: 'Checkout lock',
+    name: 'Checkout lock' as const,
     waitMs,
     exclusive,
     expectedMarker,
     mismatch: `Lock no longer matches the real path: ${path}`,
     busy: `${LOCK_NAME[identity.kind]} lock is busy: ${identity.path}`,
     releaseFailure: `Cannot close checkout lock ${path}`,
-  })
+  }
+  if (lstatIfExists(path) === undefined) publishMarkerFile(path, expectedMarker, false)
+  try {
+    return holdLock(lockSpec)
+  } catch (cause) {
+    if (cause instanceof WorkspaceError && cause.outcome === 'unavailable') {
+      let missing = false
+      try {
+        missing = lstatIfExists(path) === undefined
+      } catch {}
+      if (missing) {
+        publishMarkerFile(path, expectedMarker, false)
+        return holdLock(lockSpec)
+      }
+    }
+    throw cause
+  }
 }
 
 export interface PathGates {
@@ -376,7 +411,9 @@ const gateHeld = (path: string, identity: GateIdentity): boolean => {
   try {
     probe = native().flockProbe(path, true, gateMarkerText(identity))
   } catch (cause) {
-    if (lstatIfExists(path) === undefined) return false
+    try {
+      if (lstatIfExists(path) === undefined) return false
+    } catch {}
     return unavailable(`Cannot check checkout lock ${path}: ${errorText(cause)}`)
   }
   if (probe === 'missing') return false

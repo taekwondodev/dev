@@ -269,7 +269,11 @@ const allocateWorktree = (
       gates: pathGates.target,
     })
   } catch (cause) {
-    if (pathGates !== undefined) releaseGates(pathGates.target)
+    if (pathGates !== undefined) {
+      try {
+        releaseGates(pathGates.target)
+      } catch {}
+    }
     if (operation?.phase === 'started') {
       const unresolved: TransitionOperationRecord = {
         ...operation,

@@ -3,6 +3,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { userInfo } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import {
+  blocked,
   invalid,
   requireReview,
   unavailable,
@@ -129,19 +130,22 @@ export const unsupportedAuthorityStorage = (input: {
 const assertSupportedStorage = (root: string): void => {
   if (process.platform !== 'darwin')
     unavailable(`Dev checkout support requires macOS, not ${process.platform}`)
-  let existing = root
-  while (lstatIfExists(existing) === undefined && dirname(existing) !== existing)
-    existing = dirname(existing)
   let filesystem: AuthorityFilesystem
+  let home: string
   try {
+    let existing = root
+    while (lstatIfExists(existing) === undefined && dirname(existing) !== existing)
+      existing = dirname(existing)
     const [type, local, mountPoint] = native().filesystem(existing)
     filesystem = { type, local, mountPoint }
+    home = realpathSync.native(userInfo().homedir)
   } catch (cause) {
+    if (cause instanceof WorkspaceError) throw cause
     return unavailable(`Cannot inspect the storage holding ${root}: ${errorText(cause)}`)
   }
   const reason = unsupportedAuthorityStorage({
     path: root,
-    home: realpathSync(userInfo().homedir),
+    home,
     filesystem,
   })
   if (reason !== undefined) unavailable(reason)
@@ -163,6 +167,7 @@ const createCatalogDatabase = (path: string, namespaceId: WorkspaceId): void => 
 
   let db: DatabaseSync | undefined
   try {
+    databaseFile(path)
     db = new DatabaseSync(path, { timeout: 0, allowExtension: false })
     db.exec('PRAGMA synchronous = FULL; PRAGMA fullfsync = OFF;')
     const mode = textField(first(db, 'PRAGMA journal_mode = WAL'), 'journal_mode')
@@ -175,11 +180,14 @@ const createCatalogDatabase = (path: string, namespaceId: WorkspaceId): void => 
     databaseFile(path)
   } catch (cause) {
     if (cause instanceof WorkspaceError) throw cause
+    if (sqliteBusy(cause)) blocked(`Dev checkout database is busy: ${path}`)
     unavailable(
       `Cannot durably enable WAL for dev's checkout database ${path}: ${errorText(cause)}`
     )
   } finally {
-    db?.close()
+    try {
+      db?.close()
+    } catch {}
   }
 }
 
@@ -246,24 +254,32 @@ const PROTOCOL_WATCH_KEY = 1
 const CATALOG_WATCH_KEY = 2
 
 const parentDirDevIno = (dir: string): string | undefined => {
-  const stat = lstatIfExists(dir)
-  return stat !== undefined && stat.isDirectory() && !stat.isSymbolicLink()
-    ? `${stat.dev}:${stat.ino}`
-    : undefined
+  try {
+    const stat = lstatIfExists(dir)
+    return stat !== undefined && stat.isDirectory() && !stat.isSymbolicLink()
+      ? `${stat.dev}:${stat.ino}`
+      : undefined
+  } catch {
+    return undefined
+  }
 }
 
 const protocolStamp = (path: string): string | undefined => {
-  const stat = lstatIfExists(path)
-  if (
-    stat === undefined ||
-    !stat.isFile() ||
-    stat.isSymbolicLink() ||
-    stat.nlink !== 1 ||
-    stat.uid !== effectiveUid() ||
-    (stat.mode & 0o077) !== 0
-  )
+  try {
+    const stat = lstatIfExists(path)
+    if (
+      stat === undefined ||
+      !stat.isFile() ||
+      stat.isSymbolicLink() ||
+      stat.nlink !== 1 ||
+      stat.uid !== effectiveUid() ||
+      (stat.mode & 0o077) !== 0
+    )
+      return undefined
+    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.uid}:${stat.mode & 0o7777}:${stat.nlink}`
+  } catch {
     return undefined
-  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.uid}:${stat.mode & 0o7777}:${stat.nlink}`
+  }
 }
 
 interface SqliteWatch {
@@ -333,19 +349,37 @@ export class WorkspaceAuthority {
     this.paths = authorityPaths(this.root)
   }
 
-  private ensureWatcher(): number {
-    this.watcherId ??= native().vnodeWatcherCreate()
-    return this.watcherId
+  private ensureWatcher(): number | undefined {
+    if (this.watcherId !== undefined) return this.watcherId
+    try {
+      this.watcherId = native().vnodeWatcherCreate()
+      return this.watcherId
+    } catch {
+      return undefined
+    }
   }
 
   private unwatchKey(key: number): void {
-    if (this.watcherId !== undefined) native().vnodeWatcherUnwatch(this.watcherId, key)
+    if (this.watcherId !== undefined) {
+      try {
+        native().vnodeWatcherUnwatch(this.watcherId, key)
+      } catch {}
+    }
     this.watchKeyToRepo.delete(key)
   }
 
   private pollVnodes(): void {
     if (this.watcherId === undefined) return
-    const dirty = native().vnodeWatcherPoll(this.watcherId)
+    let dirty: Int32Array | null
+    try {
+      dirty = native().vnodeWatcherPoll(this.watcherId)
+    } catch {
+      this.protocolClean = false
+      if (this.retained.catalog !== undefined) this.retained.catalog.vnodeClean = false
+      for (const shard of this.retained.shards.values()) shard.vnodeClean = false
+      this.closeWatcher()
+      return
+    }
     if (dirty === null) return
     for (const key of dirty) {
       if (key === PROTOCOL_WATCH_KEY) this.protocolClean = false
@@ -377,13 +411,19 @@ export class WorkspaceAuthority {
     const parentDevIno = parentDirDevIno(parentDir)
     if (parentDevIno === undefined) return { watched: false, parentDevIno: undefined }
     const watcher = this.ensureWatcher()
-    const dirWatched = native().vnodeWatcherWatch(watcher, key, parentDir, true)
-    const fileWatched = native().vnodeWatcherWatch(watcher, key, path, false)
-    if (!dirWatched || !fileWatched) {
-      native().vnodeWatcherUnwatch(watcher, key)
+    if (watcher === undefined) return { watched: false, parentDevIno: undefined }
+    try {
+      const dirWatched = native().vnodeWatcherWatch(watcher, key, parentDir, true)
+      const fileWatched = native().vnodeWatcherWatch(watcher, key, path, false)
+      if (!dirWatched || !fileWatched) {
+        this.unwatchKey(key)
+        return { watched: false, parentDevIno: undefined }
+      }
+      return { watched: true, parentDevIno }
+    } catch {
+      this.unwatchKey(key)
       return { watched: false, parentDevIno: undefined }
     }
-    return { watched: true, parentDevIno }
   }
 
   private watchProtocol(): void {
@@ -392,25 +432,34 @@ export class WorkspaceAuthority {
       return
     }
     const watcher = this.ensureWatcher()
-    native().vnodeWatcherUnwatch(watcher, PROTOCOL_WATCH_KEY)
-    const dirWatched = native().vnodeWatcherWatch(watcher, PROTOCOL_WATCH_KEY, this.root, true)
-    const fileWatched = native().vnodeWatcherWatch(
-      watcher,
-      PROTOCOL_WATCH_KEY,
-      this.paths.protocol,
-      false
-    )
-    if (!dirWatched || !fileWatched) {
-      native().vnodeWatcherUnwatch(watcher, PROTOCOL_WATCH_KEY)
+    if (watcher === undefined) {
       this.protocolClean = false
       return
     }
-    if (protocolStamp(this.paths.protocol) !== this.protocolIdentity) {
+    try {
       native().vnodeWatcherUnwatch(watcher, PROTOCOL_WATCH_KEY)
+      const dirWatched = native().vnodeWatcherWatch(watcher, PROTOCOL_WATCH_KEY, this.root, true)
+      const fileWatched = native().vnodeWatcherWatch(
+        watcher,
+        PROTOCOL_WATCH_KEY,
+        this.paths.protocol,
+        false
+      )
+      if (!dirWatched || !fileWatched) {
+        this.unwatchKey(PROTOCOL_WATCH_KEY)
+        this.protocolClean = false
+        return
+      }
+      if (protocolStamp(this.paths.protocol) !== this.protocolIdentity) {
+        this.unwatchKey(PROTOCOL_WATCH_KEY)
+        this.protocolClean = false
+        return
+      }
+      this.protocolClean = true
+    } catch {
+      this.unwatchKey(PROTOCOL_WATCH_KEY)
       this.protocolClean = false
-      return
     }
-    this.protocolClean = true
   }
 
   private checkStorage(): void {
@@ -635,7 +684,9 @@ export class WorkspaceAuthority {
         return known.db
       }
       held.catalog = undefined
-      known.db.close()
+      try {
+        known.db.close()
+      } catch {}
       this.unwatchKey(CATALOG_WATCH_KEY)
     }
     const watch = this.watchSqliteTarget(CATALOG_WATCH_KEY, this.paths.catalog, this.root)

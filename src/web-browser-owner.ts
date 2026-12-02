@@ -2,10 +2,15 @@ import './compile-cache-adoption.ts'
 import { fork, type ChildProcess } from 'node:child_process'
 import {
   chmodSync,
+  closeSync,
+  constants,
+  fstatSync,
   lstatSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   watch,
   writeFileSync,
@@ -394,15 +399,28 @@ const privateSocketDirectory = (): string => {
 }
 
 const readLocator = (paths: BrowserProfilePaths): Locator | undefined => {
-  const info = lstatSync(paths.locator, { throwIfNoEntry: false })
-  if (info === undefined || !info.isFile()) return undefined
-  let text: string
+  let fd: number
   try {
-    text = readFileSync(paths.locator, 'utf8')
+    fd = openSync(paths.locator, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   } catch (cause) {
-    if (typeof cause === 'object' && cause !== null && 'code' in cause && cause.code === 'ENOENT')
+    if (
+      typeof cause === 'object' &&
+      cause !== null &&
+      'code' in cause &&
+      (cause.code === 'ENOENT' || cause.code === 'ELOOP')
+    )
       return undefined
     throw cause
+  }
+  let text: string
+  try {
+    const info = fstatSync(fd)
+    if (!info.isFile()) return undefined
+    text = readFileSync(fd, 'utf8')
+  } finally {
+    try {
+      closeSync(fd)
+    } catch {}
   }
   const decoded = decodeLocator(text)
   if (decoded._tag !== 'Success') return undefined
@@ -442,7 +460,13 @@ export const makeSessionRenderer = Effect.fnUntraced(function* (options: {
 
   const bindSocket = (locator: Locator): Effect.Effect<Connection, BrowserOwnerError> =>
     Effect.callback<Connection, BrowserOwnerError>(resume => {
-      const socket = createConnection({ path: locator.socket })
+      let socket: Socket
+      try {
+        socket = createConnection({ path: locator.socket })
+      } catch (cause) {
+        resume(Effect.fail(ownerFailure('unavailable', errorText(cause))))
+        return Effect.void
+      }
       socket.unref()
       let settled = false
       const pending = new Map<string, PendingReply>()
@@ -478,7 +502,12 @@ export const makeSessionRenderer = Effect.fnUntraced(function* (options: {
         boundEpoch = locator.epoch
         resume(Effect.succeed(current))
       })
-      return Effect.void
+      return Effect.sync(() => {
+        if (!settled) {
+          settled = true
+          socket.destroy()
+        }
+      })
     })
 
   const awaitSupersession = (epoch: string | undefined): Effect.Effect<void> =>
@@ -1483,6 +1512,7 @@ const runBrowserOwner = Effect.fnUntraced(function* (
       () => socket.destroy(),
       Duration.toMillis(options.controlHandshakeTimeout ?? BOOTSTRAP_BUDGET)
     )
+    silent.unref()
     const bound: OwnerClient = {
       channel: readFrames(
         socket,
@@ -1518,22 +1548,39 @@ const runBrowserOwner = Effect.fnUntraced(function* (
     Effect.callback<Server, BrowserOwnerError>(resume => {
       const created = createServer(acceptClient)
       created.unref()
-      created.once('error', cause =>
-        resume(
-          Effect.fail(
-            ownerFailure('bootstrap', `Could not open browser connection: ${errorText(cause)}`)
+      let listening = false
+      created.on('error', cause => {
+        if (!listening)
+          resume(
+            Effect.fail(
+              ownerFailure('bootstrap', `Could not open browser connection: ${errorText(cause)}`)
+            )
           )
-        )
-      )
+      })
       created.listen(socketPath, () => {
+        listening = true
         try {
           chmodSync(socketPath, 0o600)
-        } catch {}
+        } catch (cause) {
+          created.close()
+          resume(
+            Effect.fail(
+              ownerFailure('bootstrap', `Could not secure browser connection: ${errorText(cause)}`)
+            )
+          )
+          return
+        }
         resume(Effect.succeed(created))
       })
-      return Effect.void
+      return Effect.sync(() => {
+        if (!listening) created.close()
+      })
     }),
-    created => Effect.sync(() => created.close())
+    created =>
+      Effect.sync(() => {
+        for (const client of clients) client.channel.close()
+        created.close()
+      })
   )
 
   yield* bootstrap.prepared(epoch, socketPath)
@@ -1545,17 +1592,39 @@ const runBrowserOwner = Effect.fnUntraced(function* (
   yield* Effect.acquireRelease(
     Effect.try({
       try: () => {
-        writeFileSync(
-          paths.locator,
-          `${encodeLocator({
-            epoch,
-            socket: socketPath,
-            pid: process.pid,
-            startedAt: Date.now(),
-            installation: installationPath(),
-          })}\n`,
-          { mode: 0o600 }
-        )
+        const temporary = `${paths.locator}.${randomUUID()}.tmp`
+        const payload = `${encodeLocator({
+          epoch,
+          socket: socketPath,
+          pid: process.pid,
+          startedAt: Date.now(),
+          installation: installationPath(),
+        })}\n`
+        let fd: number | undefined
+        let renamed = false
+        try {
+          fd = openSync(
+            temporary,
+            constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
+            0o600
+          )
+          writeFileSync(fd, payload, 'utf8')
+          closeSync(fd)
+          fd = undefined
+          renameSync(temporary, paths.locator)
+          renamed = true
+        } finally {
+          if (fd !== undefined) {
+            try {
+              closeSync(fd)
+            } catch {}
+          }
+          if (!renamed) {
+            try {
+              rmSync(temporary, { force: true })
+            } catch {}
+          }
+        }
       },
       catch: cause => ownerFailure('bootstrap', errorText(cause)),
     }),
@@ -1709,13 +1778,26 @@ export const makeOwnerBootstrap = (options: {
       }
       settle(Effect.fail(ownerFailure('bootstrap', message)))
     }
+    const sendIpc = (message: Record<string, unknown>): void => {
+      if (!child.connected) {
+        abandon('Browser service closed its startup channel')
+        return
+      }
+      try {
+        child.send(message, cause => {
+          if (cause !== null) abandon(errorText(cause))
+        })
+      } catch (cause) {
+        abandon(errorText(cause))
+      }
+    }
     child.on('message', (raw: unknown) => {
       const decoded = decodeBootstrapReply(raw)
       if (decoded._tag !== 'Success') return
       const reply = decoded.success
       if (reply.type === 'prepared') {
         transferred = true
-        child.send({ type: 'commit' })
+        sendIpc({ type: 'commit' })
         return
       }
       if (reply.type === 'ready') {
@@ -1731,7 +1813,7 @@ export const makeOwnerBootstrap = (options: {
       }
       settle(Effect.fail(ownerFailure(reply.reason, reply.message)))
     })
-    child.once('error', cause => abandon(errorText(cause)))
+    child.on('error', cause => abandon(errorText(cause)))
     child.once('exit', () => {
       if (transferred && readLocator(paths) !== undefined) {
         settle(Effect.void)
@@ -1739,9 +1821,14 @@ export const makeOwnerBootstrap = (options: {
       }
       abandon('Browser service stopped during startup')
     })
-    child.send({ type: 'prepare', dataHome: options.dataHome })
+    sendIpc({ type: 'prepare', dataHome: options.dataHome })
     return Effect.sync(() => {
-      if (!transferred) {
+      if (transferred) {
+        try {
+          if (child.connected) child.disconnect()
+        } catch {}
+        child.unref()
+      } else {
         try {
           child.kill('SIGKILL')
         } catch {}

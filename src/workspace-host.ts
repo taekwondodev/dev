@@ -12,6 +12,8 @@ import * as Stream from 'effect/Stream'
 import type * as ChildProcessSpawner from 'effect/process/ChildProcessSpawner'
 import {
   closeSync,
+  constants,
+  fsyncSync,
   lstatSync,
   existsSync,
   openSync,
@@ -461,9 +463,9 @@ const resolveToolEffect = (api: ExtensionAPI, toolName: string): ToolEffect | un
 const canonicalShellCwd = (cwd: string): string => {
   const resolved = resolve(cwd)
   try {
-    return realpathSync(resolved)
+    return realpathSync.native(resolved)
   } catch (cause) {
-    if (hasErrorCode(cause, 'ENOENT') || hasErrorCode(cause, 'ENOTDIR')) return resolved
+    if (hasErrorCode(cause, 'ENOENT')) return resolved
     throw cause
   }
 }
@@ -490,22 +492,38 @@ const writeUnwrittenConversation = (
   reopen: (sessionFile: string) => Pick<SessionManager, 'getSessionId'>,
   cwdOverride?: string
 ): void => {
-  if (existsSync(sessionFile)) return
+  try {
+    const info = lstatSync(sessionFile)
+    if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1)
+      throw new Error(`Conversation path is not a regular file without hard links: ${sessionFile}`)
+    return
+  } catch (cause) {
+    if (!hasErrorCode(cause, 'ENOENT')) throw cause
+  }
   const header = outgoing.getHeader()
   if (header === null) throw new Error('Pi holds no session header for the conversation')
   const writtenHeader = cwdOverride === undefined ? header : { ...header, cwd: cwdOverride }
   const lines = [writtenHeader, ...outgoing.getEntries()].map(entry => `${JSON.stringify(entry)}\n`)
-  const fd = openSync(sessionFile, 'wx')
+  const fd = openSync(
+    sessionFile,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+    0o600
+  )
   try {
     try {
       writeFileSync(fd, lines.join(''))
+      fsyncSync(fd)
     } finally {
-      closeSync(fd)
+      try {
+        closeSync(fd)
+      } catch {}
     }
     if (reopen(sessionFile).getSessionId() !== outgoing.getSessionId())
       throw new Error('Pi did not reopen the written file as the same conversation')
   } catch (cause) {
-    rmSync(sessionFile, { force: true })
+    try {
+      rmSync(sessionFile, { force: true })
+    } catch {}
     throw cause
   }
 }
@@ -634,7 +652,12 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     attachment: WorkspaceAttachment,
     cwd: string
   ): PendingShellAdmission | undefined => {
-    const resolvedCwd = canonicalShellCwd(cwd)
+    let resolvedCwd: string
+    try {
+      resolvedCwd = canonicalShellCwd(cwd)
+    } catch {
+      return undefined
+    }
     const index = pendingShellAdmissions.findIndex(
       entry => entry.attachment === attachment && entry.cwd === resolvedCwd
     )
@@ -1451,9 +1474,26 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
                       'The call did not run: the checkout changed before the command started.',
                   })
                 )
+              let cwd: string
+              try {
+                cwd = canonicalShellCwd(context.cwd)
+              } catch (cause) {
+                return settleRefusedOperation(
+                  writer.attachment,
+                  writer.scoped,
+                  context,
+                  event.toolName,
+                  'opaque'
+                ).pipe(
+                  Effect.as({
+                    block: true,
+                    reason: `The call did not run: dev could not verify the working directory (${errorText(cause)}).`,
+                  })
+                )
+              }
               pendingShellAdmissions.push({
                 toolCallId: event.toolCallId,
-                cwd: canonicalShellCwd(context.cwd),
+                cwd,
                 attachment: writer.attachment,
                 execution,
                 grant: writer.scoped,

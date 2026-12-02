@@ -1,3 +1,4 @@
+import type { ChildProcess } from 'node:child_process'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { ensureDistBundle } from './dist-bundle.ts'
@@ -37,24 +38,47 @@ const ignoreSigint = () => undefined
 
 const runUpdate = async (args: readonly string[]): Promise<void> => {
   const { spawn } = await import('node:child_process')
+  const { constants: osConstants } = await import('node:os')
   const maintain = join(installationRoot, 'scripts', 'maintain.ts')
   const exitCode = await new Promise<number>(resolveExit => {
-    process.on('SIGINT', ignoreSigint)
-    const child = spawn(process.execPath, [maintain, 'update', ...args], {
-      cwd: installationRoot,
-      stdio: 'inherit',
-    })
+    let finished = false
+    let child: ChildProcess | undefined
+    const forwardSigterm = () => {
+      try {
+        child?.kill('SIGTERM')
+      } catch {}
+    }
     const finish = (code: number) => {
+      if (finished) return
+      finished = true
       process.off('SIGINT', ignoreSigint)
+      process.off('SIGTERM', forwardSigterm)
       resolveExit(code)
+    }
+    process.on('SIGINT', ignoreSigint)
+    process.on('SIGTERM', forwardSigterm)
+    try {
+      child = spawn(process.execPath, [maintain, 'update', ...args], {
+        cwd: installationRoot,
+        stdio: 'inherit',
+      })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      process.stderr.write(`Cannot run dev update: ${message}\n`)
+      finish(1)
+      return
     }
     child.on('error', error => {
       process.stderr.write(`Cannot run dev update: ${error.message}\n`)
       finish(1)
     })
     child.on('exit', (code, signal) => {
-      if (code === null) finish(signal === 'SIGINT' ? 130 : 1)
-      else finish(code)
+      if (code === null) {
+        const number = signal === null ? undefined : osConstants.signals[signal]
+        finish(number === undefined ? 1 : 128 + number)
+      } else {
+        finish(code)
+      }
     })
   })
   if (exitCode !== 0) process.exitCode = exitCode

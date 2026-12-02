@@ -341,11 +341,20 @@ const exitOf = (child: ChildProcess): Deferred.Deferred<ShellExit, ChildError> =
 const terminateTrackedFamily = Effect.fnUntraced(
   function* (entry: TrackedSubprocess) {
     for (;;) {
-      const table = yield* Effect.option(processTable)
-      if (table._tag === 'None') return
       const rootExited = entry.child.exitCode !== null || entry.child.signalCode !== null
+      const table = yield* Effect.option(processTable)
+      if (table._tag === 'None') {
+        if (rootExited) return
+        yield* Effect.sync(() => killGroup(entry.root.pid, 'SIGKILL'))
+        yield* Effect.sleep(KILL_RETRY)
+        continue
+      }
       const reused = rootIdentityReused(table.value, entry.root, rootExited)
       const grouped = !reused && table.value.some(item => item.group === entry.root.pid)
+      const owned = reused
+        ? []
+        : ownedProcesses(table.value, entry.root.pid, entry.known, entry.root)
+      if (owned.length > 0) entry.known = owned
       const identities = new Set(entry.known.map(processIdentity))
       const tracked = table.value.filter(item => identities.has(processIdentity(item)))
       if (!grouped && tracked.length === 0) return
@@ -385,11 +394,13 @@ export const makeChildProcessTracker = (): ChildProcessTracker => {
       const { pid } = child
       if (pid === undefined)
         return yield* new ChildError({ message: 'The process exited before dev could identify it' })
+      let gateHandle: Writable | undefined
       const captured = yield* Effect.gen(function* () {
         const gate = yield* Effect.try({
           try: () => processGate(child),
           catch: toChildError,
         })
+        gateHandle = gate
         const root = yield* processInfo(pid).pipe(Effect.mapError(toChildError))
         if (root === undefined)
           return yield* new ChildError({ message: 'Dev could not identify the new process' })
@@ -397,7 +408,10 @@ export const makeChildProcessTracker = (): ChildProcessTracker => {
       }).pipe(
         Effect.tapError(() =>
           Effect.sync(() => {
-            killGroup(pid, 'SIGKILL')
+            try {
+              gateHandle?.destroy()
+            } catch {}
+            if (child.exitCode === null && child.signalCode === null) killGroup(pid, 'SIGKILL')
           })
         )
       )
@@ -480,6 +494,7 @@ export const makeChildProcessTracker = (): ChildProcessTracker => {
       )
     )
     return yield* Effect.race(waitExit, waitInterrupt).pipe(
+      Effect.onInterrupt(() => terminateTrackedFamily(entry)),
       Effect.ensuring(
         Effect.sync(() => {
           if (timer !== undefined) clearTimeout(timer)
@@ -573,6 +588,7 @@ export const makeChildProcessTracker = (): ChildProcessTracker => {
       }))
     )
     return yield* Effect.race(waitExit, waitAbort).pipe(
+      Effect.onInterrupt(() => terminateTrackedFamily(entry)),
       Effect.ensuring(
         Effect.sync(() => {
           signal?.removeEventListener('abort', onAbort)

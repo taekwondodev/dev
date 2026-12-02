@@ -13,7 +13,7 @@ import { isMainEntry } from './installation-root.ts'
 import { acquireCleanupRuntime, purgeConversationLocks } from './runtime-coordination.ts'
 import { cleanConversations, cleanConversationsWithProtected } from './conversation-cleanup.ts'
 import { cleanPreferenceTemporaries } from './preferences.ts'
-import { hasErrorCode } from './workspace-platform.ts'
+import { effectiveUid, hasErrorCode } from './workspace-platform.ts'
 import { SessionId } from './work-domain.ts'
 import {
   WORK_RETENTION_COUNT,
@@ -52,16 +52,19 @@ const isRegularFileOrMissing = (path: string): boolean => {
 }
 
 const readProtectedIfMaintenanceIdle = (dataHome: string): ProtectedReferences | undefined => {
+  const uid = effectiveUid()
   try {
     const homeInfo = lstatSync(dataHome)
-    if (homeInfo.isSymbolicLink() || !homeInfo.isDirectory()) return undefined
+    if (homeInfo.isSymbolicLink() || !homeInfo.isDirectory() || homeInfo.uid !== uid)
+      return undefined
   } catch (cause) {
     return hasErrorCode(cause, 'ENOENT') ? { sessionIds: [], files: [] } : undefined
   }
   const workDir = join(dataHome, 'work')
   try {
     const workInfo = lstatSync(workDir)
-    if (workInfo.isSymbolicLink() || !workInfo.isDirectory()) return undefined
+    if (workInfo.isSymbolicLink() || !workInfo.isDirectory() || workInfo.uid !== uid)
+      return undefined
   } catch (cause) {
     return hasErrorCode(cause, 'ENOENT') ? { sessionIds: [], files: [] } : undefined
   }
@@ -89,7 +92,7 @@ const readProtectedIfMaintenanceIdle = (dataHome: string): ProtectedReferences |
     }
     return { sessionIds: [], files: [] }
   }
-  if (!info.isFile() || info.isSymbolicLink()) return undefined
+  if (!info.isFile() || info.isSymbolicLink() || info.uid !== uid) return undefined
   for (const sidecar of [`${dbPath}-wal`, `${dbPath}-shm`, `${dbPath}-journal`]) {
     if (!isRegularFileOrMissing(sidecar)) return undefined
   }
@@ -145,14 +148,17 @@ const readProtectedIfMaintenanceIdle = (dataHome: string): ProtectedReferences |
   } catch {
     return undefined
   } finally {
-    db?.close()
+    try {
+      db?.close()
+    } catch {}
   }
 }
 
 const recordCleanupStamp = (dataHome: string): void => {
   try {
     const homeInfo = lstatSync(dataHome)
-    if (homeInfo.isSymbolicLink() || !homeInfo.isDirectory()) return
+    if (homeInfo.isSymbolicLink() || !homeInfo.isDirectory() || homeInfo.uid !== effectiveUid())
+      return
     const stamp = join(dataHome, CLEANUP_STAMP_FILE)
     const temporary = join(dataHome, `${CLEANUP_STAMP_FILE}.${randomUUID()}.tmp`)
     let fd: number | undefined
@@ -166,8 +172,14 @@ const recordCleanupStamp = (dataHome: string): void => {
       fd = undefined
       renameSync(temporary, stamp)
     } finally {
-      if (fd !== undefined) closeSync(fd)
-      rmSync(temporary, { force: true })
+      if (fd !== undefined) {
+        try {
+          closeSync(fd)
+        } catch {}
+      }
+      try {
+        rmSync(temporary, { force: true })
+      } catch {}
     }
   } catch {}
 }

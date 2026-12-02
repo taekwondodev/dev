@@ -37,7 +37,7 @@ const directoryStat = (path: string): BigIntStats => {
 
 const resolvedPath = (path: string): string => {
   try {
-    return realpathSync(path)
+    return realpathSync.native(path)
   } catch (cause) {
     throw physicalError(path, cause)
   }
@@ -78,7 +78,7 @@ export const observePhysicalIdentities = (
 export const observeDevice = (path: string): string => {
   const stat = directoryStat(path)
   if (resolvedPath(path) !== path) requireReview(noncanonicalIdentityPathText(path))
-  return String(stat.dev)
+  return String(BigInt.asUintN(32, stat.dev))
 }
 
 export const observePhysicalIdentity = (path: string): PhysicalObservation => {

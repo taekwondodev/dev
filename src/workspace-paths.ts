@@ -49,11 +49,15 @@ export type WriteDestination =
       readonly checkout: string
     }
 
-const gitCommonIdentity = (checkout: string): { readonly dev: number; readonly ino: number } => {
+const gitCommonIdentity = (checkout: string): { readonly dev: bigint; readonly ino: bigint } => {
   const git = gitResult(checkout, ['rev-parse', '--path-format=absolute', '--git-common-dir'])
   if (git.status !== 0) invalid(`Cannot inspect Git repository identity: ${checkout}`)
-  const info = statSync(realpathSync.native(git.stdout.trim()))
-  return { dev: info.dev, ino: info.ino }
+  try {
+    const info = statSync(realpathSync.native(git.stdout.trim()), { bigint: true })
+    return { dev: BigInt.asUintN(32, info.dev), ino: info.ino }
+  } catch (cause) {
+    return invalid(`Cannot inspect Git repository identity: ${checkout}: ${errorText(cause)}`)
+  }
 }
 
 const sameRepository = (checkout: string, other: string): boolean => {
