@@ -5,7 +5,11 @@ import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { lintJobs } from '../scripts/lint.ts'
-import { checkNativeSource } from '../scripts/lint-native.ts'
+import {
+  checkNativeSource,
+  nativeLintCacheKey,
+  runWithNativeLintCache,
+} from '../scripts/lint-native.ts'
 import { TERM_GROUPS } from '../scripts/model-text-terms.ts'
 
 const checkout = fileURLToPath(new URL('..', import.meta.url))
@@ -582,6 +586,89 @@ static napi_value good_probe(napi_env env, napi_callback_info info) {
     'fixture.c'
   )
   assert.deepEqual(cleanFlockErrors, [])
+
+  const baseCacheInput = {
+    source: 'int ok(void) { return 0; }',
+    script: 'script-v1',
+    flags: ['-Wall', '-Werror'],
+    clangVersion: 'Apple clang version 17.0.0',
+    headers: [['node_api.h', '#define NAPI_VERSION 8']] as const,
+  }
+  const baseKey = nativeLintCacheKey(baseCacheInput)
+  assert.notEqual(
+    nativeLintCacheKey({ ...baseCacheInput, source: 'int ok(void) { return 1; }' }),
+    baseKey,
+    'changing C source invalidates native lint cache'
+  )
+  assert.notEqual(
+    nativeLintCacheKey({ ...baseCacheInput, script: 'script-v2' }),
+    baseKey,
+    'changing lint script invalidates native lint cache'
+  )
+  assert.notEqual(
+    nativeLintCacheKey({ ...baseCacheInput, flags: ['-Wall'] }),
+    baseKey,
+    'changing clang flags invalidates native lint cache'
+  )
+  assert.notEqual(
+    nativeLintCacheKey({ ...baseCacheInput, clangVersion: 'Apple clang version 18.0.0' }),
+    baseKey,
+    'changing clang version invalidates native lint cache'
+  )
+  assert.notEqual(
+    nativeLintCacheKey({
+      ...baseCacheInput,
+      headers: [['node_api.h', '#define NAPI_VERSION 9']] as const,
+    }),
+    baseKey,
+    'changing Node headers invalidates native lint cache'
+  )
+  const stampPath = join(fixture, 'native-lint-cache', 'stamp.json')
+  let clangCalls = 0
+  const failing = await runWithNativeLintCache({
+    stampPath,
+    key: baseKey,
+    bypass: false,
+    run: async () => {
+      clangCalls += 1
+      return false
+    },
+  })
+  assert.deepEqual(failing, { cached: false, passed: false })
+  assert.equal(clangCalls, 1)
+  const miss = await runWithNativeLintCache({
+    stampPath,
+    key: baseKey,
+    bypass: false,
+    run: async () => {
+      clangCalls += 1
+      return true
+    },
+  })
+  assert.deepEqual(miss, { cached: false, passed: true })
+  assert.equal(clangCalls, 2)
+  const cacheHit = await runWithNativeLintCache({
+    stampPath,
+    key: baseKey,
+    bypass: false,
+    run: async () => {
+      clangCalls += 1
+      return true
+    },
+  })
+  assert.deepEqual(cacheHit, { cached: true, passed: true })
+  assert.equal(clangCalls, 2, 'cache hit skips clang')
+  const bypassed = await runWithNativeLintCache({
+    stampPath,
+    key: baseKey,
+    bypass: true,
+    run: async () => {
+      clangCalls += 1
+      return true
+    },
+  })
+  assert.deepEqual(bypassed, { cached: false, passed: true })
+  assert.equal(clangCalls, 3, 'DEV_NO_LINT_CACHE bypasses cache')
 
   const walkTs = (directory: string): string[] =>
     readdirSync(directory, { withFileTypes: true }).flatMap(entry => {

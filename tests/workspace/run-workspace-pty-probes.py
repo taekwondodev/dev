@@ -73,7 +73,7 @@ STUB_ACTIONS = (
 TUI_STOPPED = '\x1b[?2004l'
 
 QUIT_ACTIONS = (
-    Action('quit', 'terminal-module-extension.ts', '\x15/quit\r', delay=0.25),
+    Action('quit', 'terminal-module-extension.ts', '\x15/quit\r', delay=0.08),
 )
 
 
@@ -112,7 +112,7 @@ PROBES = {
                    '\x15/workspace check {TASK_HOST}\r'),
             Action('release-own', 'DEV_REAL_AUTHORITY_READY_FOR_OWN_RELEASE',
                    '\x15/workspace release {TASK_HOST}\r'),
-            Action('quit', 'DEV_REAL_AUTHORITY_READY_FOR_QUIT', '\x15/quit\r', delay=0.5),
+            Action('quit', 'DEV_REAL_AUTHORITY_READY_FOR_QUIT', '\x15/quit\r', delay=0.08),
         ),
         expect=('✓ 1 worktree removed', 'Exit 0: done.'),
     ),
@@ -123,7 +123,7 @@ PROBES = {
         passed_marker='DEV_LAUNCHER_TUI_PROBE_PASSED ',
         inputs_marker='DEV_LAUNCHER_TUI_INPUTS ',
         timeout=240.0,
-        actions=(Action('quit', 'DEV_LAUNCHER_TUI_CLEANUP_READY_FOR_QUIT', '\x15/quit\r', delay=0.5),),
+        actions=(Action('quit', 'DEV_LAUNCHER_TUI_CLEANUP_READY_FOR_QUIT', '\x15/quit\r', delay=0.08),),
         expect=('✓ 1 checkout released', '✓ 1 worktree removed', 'Exit 0: done.'),
         env=(('LAUNCHER_TUI_CLEANUP', '1'),),
     ),
@@ -145,7 +145,7 @@ PROBES = {
         passed_marker='DEV_LAUNCHER_TUI_PROBE_PASSED ',
         inputs_marker='DEV_LAUNCHER_TUI_INPUTS ',
         timeout=240.0,
-        actions=(*QUIT_ACTIONS, Action('confirm', '[y = release, Enter = keep]', 'y\r', delay=0.5)),
+        actions=(*QUIT_ACTIONS, Action('confirm', '[y = release, Enter = keep]', 'y\r', delay=0.06)),
         expect=('dev workspace release {TASK}  The worktree directory is missing',
                 'Release 1 task (1 managed worktree)?', 'including uncommitted changes and undelivered commits',
                 '✓ 1 worktree removed', 'Exit 0: done.'),
@@ -157,7 +157,7 @@ PROBES = {
         passed_marker='DEV_LAUNCHER_TUI_PROBE_PASSED ',
         inputs_marker='DEV_LAUNCHER_TUI_INPUTS ',
         timeout=240.0,
-        actions=(*QUIT_ACTIONS, Action('confirm', '[y = release, Enter = keep]', 'y\r', delay=0.5)),
+        actions=(*QUIT_ACTIONS, Action('confirm', '[y = release, Enter = keep]', 'y\r', delay=0.06)),
         expect=('dev workspace release {TASK}  The worktree directory is missing',),
         expect_raw_order=('\x1b_Ga=T,f=32,o=z', '\x1b8\x1b[1B\x1b[K\x1b[', 'Cleaning up checkouts…',
                           '\x1b_Ga=f,f=32,o=z', '✓ 1 checkout released', '\x1b8\x1b[2K\x1b[1B\x1b[2K\x1b8\r\x1b[?25h',
@@ -199,8 +199,8 @@ PROBES = {
         passed_marker='DEV_PICKER_PROBE_PASSED ',
         inputs_marker='DEV_PICKER_INPUTS ',
         actions=(
-            Action('filter', 'Open dev in:', 'al', delay=0.5),
-            Action('open', 'filter', '\r', delay=0.5),
+            Action('filter', 'Open dev in:', 'al', delay=0.08),
+            Action('open', 'filter', '\r', delay=0.08),
             *QUIT_ACTIONS,
         ),
         expect=('{ALPHA}', 'No checkouts kept for a task', 'Exit 0: done.'),
@@ -213,8 +213,8 @@ PROBES = {
         passed_marker='DEV_PICKER_PROBE_PASSED ',
         inputs_marker='DEV_PICKER_INPUTS ',
         actions=(
-            Action('paste', 'Open dev in:', '\x1b[200~ab\x1b]0;owned\x07\x1b[201~', delay=0.5),
-            Action('cancel', 'ab]0;owned', '\x1b', delay=0.5),
+            Action('paste', 'Open dev in:', '\x1b[200~ab\x1b]0;owned\x07\x1b[201~', delay=0.08),
+            Action('cancel', 'ab]0;owned', '\x1b', delay=0.08),
         ),
         expect=('No matching repositories',),
         reject_raw_after=('Open dev in:', ('\x1b[3J', 'Press ctrl+o', '\x1b]0;owned')),
@@ -226,8 +226,8 @@ PROBES = {
         passed_marker='DEV_PICKER_PROBE_PASSED ',
         inputs_marker='DEV_PICKER_INPUTS ',
         actions=(
-            Action('ignored', 'Initialize a repository here', 'x', delay=0.5),
-            Action('initialize', 'Initialize a repository here', '\r', delay=0.5),
+            Action('ignored', 'Initialize a repository here', 'x', delay=0.08),
+            Action('initialize', 'Initialize a repository here', '\r', delay=0.08),
             *QUIT_ACTIONS,
         ),
         expect=('No checkouts kept for a task', 'Exit 0: done.'),
@@ -242,7 +242,7 @@ PROBES = {
         passed_marker='DEV_PICKER_PROBE_PASSED ',
         inputs_marker='DEV_PICKER_INPUTS ',
         actions=(
-            Action('cancel', 'Initialize a repository here', '\x1b', delay=0.5),
+            Action('cancel', 'Initialize a repository here', '\x1b', delay=0.08),
         ),
         reject_raw_after=('Initialize a repository here', ('\x1b[3J', 'Press ctrl+o')),
         env=(('LAUNCHER_PICKER', 'init-cancel'),),
@@ -263,12 +263,12 @@ PROBES = {
         passed_marker='DEV_PICKER_PROBE_PASSED ',
         inputs_marker='DEV_PICKER_INPUTS ',
         actions=(
-            Action('filter', 'Resume:', 'main', delay=0.5),
-            Action('open', 'filter', '\r', delay=0.5),
+            Action('filter', 'Resume:', 'main', delay=0.08),
+            Action('open', 'filter', '\r', delay=0.08),
             Action('write', 'terminal-module-extension.ts',
-                   "\x15!printf 'dev-task-%s' written > bound.txt; cat bound.txt\r", delay=0.25),
-            Action('quit', 'dev-task-written', '\x15/quit\r', delay=0.25),
-            Action('decline', '[y = release, Enter = keep]', '\r', delay=0.15),
+                   "\x15!printf 'dev-task-%s' written > bound.txt; cat bound.txt\r", delay=0.08),
+            Action('quit', 'dev-task-written', '\x15/quit\r', delay=0.08),
+            Action('decline', '[y = release, Enter = keep]', '\r', delay=0.06),
         ),
         expect=('Exit 0: done.',),
         expect_raw_order=('holds paused work. Resume:', 'detached {COMMIT}', 'fixture', 'main',
@@ -283,10 +283,10 @@ PROBES = {
         inputs_marker='DEV_PICKER_INPUTS ',
         actions=(
             Action('write', 'terminal-module-extension.ts',
-                   "\x15!printf 'dev-task-%s' written > bound.txt; cat bound.txt\r", delay=0.25),
-            Action('continue', 'Continue that task here', '\r', delay=0.15),
-            Action('quit', 'dev-task-written', '\x15/quit\r', delay=0.25),
-            Action('decline', '[y = release, Enter = keep]', '\r', delay=0.15),
+                   "\x15!printf 'dev-task-%s' written > bound.txt; cat bound.txt\r", delay=0.08),
+            Action('continue', 'Continue that task here', '\r', delay=0.06),
+            Action('quit', 'dev-task-written', '\x15/quit\r', delay=0.08),
+            Action('decline', '[y = release, Enter = keep]', '\r', delay=0.06),
         ),
         expect=('This checkout holds a paused task on feat/paused', 'Work separately',
                 'Exit 0: done.'),
@@ -300,12 +300,12 @@ PROBES = {
         inputs_marker='DEV_PICKER_INPUTS ',
         actions=(
             Action('resume', 'terminal-module-extension.ts', '\x15/workspace resume\r',
-                   delay=0.25),
-            Action('choose', 'Resume paused work in:', '\r', delay=0.15),
+                   delay=0.08),
+            Action('choose', 'Resume paused work in:', '\r', delay=0.06),
             Action('write', 'The user chose /workspace resume.',
-                   "\x15!printf 'dev-task-%s' written > bound.txt; cat bound.txt\r", delay=0.25),
-            Action('quit', 'dev-task-written', '\x15/quit\r', delay=0.25),
-            Action('decline', '[y = release, Enter = keep]', '\r', delay=0.15),
+                   "\x15!printf 'dev-task-%s' written > bound.txt; cat bound.txt\r", delay=0.08),
+            Action('quit', 'dev-task-written', '\x15/quit\r', delay=0.08),
+            Action('decline', '[y = release, Enter = keep]', '\r', delay=0.06),
         ),
         expect=('feat/paused', 'Exit 0: done.'),
         reject_raw_after=('Resume paused work in:', ('Continue that task here',)),
@@ -317,7 +317,7 @@ PROBES = {
         passed_marker='DEV_LAUNCHER_TUI_PROBE_PASSED ',
         inputs_marker='DEV_LAUNCHER_TUI_INPUTS ',
         timeout=240.0,
-        actions=(*QUIT_ACTIONS, Action('decline', '[y = release, Enter = keep]', '\r', delay=0.5)),
+        actions=(*QUIT_ACTIONS, Action('decline', '[y = release, Enter = keep]', '\r', delay=0.06)),
         expect=('dev workspace release {TASK}', 'Exit 0: done.'),
         env=(('LAUNCHER_TUI_MISSING_WORKTREE', 'decline'),),
     ),
@@ -327,7 +327,7 @@ PROBES = {
         passed_marker='DEV_LAUNCHER_TUI_PROBE_PASSED ',
         inputs_marker='DEV_LAUNCHER_TUI_INPUTS ',
         timeout=240.0,
-        actions=(*QUIT_ACTIONS, Action('interrupt', '[y = release, Enter = keep]', '\x03', delay=0.5)),
+        actions=(*QUIT_ACTIONS, Action('interrupt', '[y = release, Enter = keep]', '\x03', delay=0.06)),
         expect=('(cancelled)', 'Exit 130: release cancelled; nothing was released.'),
         env=(('LAUNCHER_TUI_MISSING_WORKTREE', 'interrupt'),),
     ),
@@ -337,7 +337,7 @@ PROBES = {
         script='tests/workspace/workspace-launcher-tui-probe.ts',
         passed_marker='DEV_LAUNCHER_TUI_PROBE_PASSED ',
         inputs_marker='DEV_LAUNCHER_TUI_INPUTS ',
-        actions=(*QUIT_ACTIONS, Action('confirm', '[y = release, Enter = keep]', 'y\r', delay=0.5)),
+        actions=(*QUIT_ACTIONS, Action('confirm', '[y = release, Enter = keep]', 'y\r', delay=0.06)),
         expect=('dev workspace release {TASK}  Delivery to the destination branch could not be verified.',
                 'Release 1 task (1 managed worktree)?', '✓ 1 worktree removed', 'Exit 0: done.'),
         expect_raw=('\x1b[33mdev workspace release ', '\x1b[2mDelivery to the destination branch',
@@ -350,7 +350,7 @@ PROBES = {
         passed_marker='DEV_LAUNCHER_TUI_PROBE_PASSED ',
         inputs_marker='DEV_LAUNCHER_TUI_INPUTS ',
         timeout=240.0,
-        actions=(*QUIT_ACTIONS, Action('confirm', '[y = release, Enter = keep]', 'y\r', delay=0.5)),
+        actions=(*QUIT_ACTIONS, Action('confirm', '[y = release, Enter = keep]', 'y\r', delay=0.06)),
         expect=('Not offered: dev workspace release {CRASHED_TASK}  A previous session ended without settling its checkout use.',
                 'Release task {CRASHED_TASK} (1 managed worktree)? A previous session ended without settling its checkout use.',
                 'Exit 0: done.'),
@@ -475,16 +475,18 @@ PROBES = {
         inputs_marker='DEV_RELEASE_INPUTS ',
         timeout=180.0,
         actions=(
-            Action('cancel', 'DEV_RELEASE_READY_FOR_CANCEL', 'n\r', delay=1.0),
-
-            Action('ctrl-c', 'Type y to release, anything else to cancel: ', '\x03', delay=0.3,
+            Action('cancel', 'Type y to release, anything else to cancel: ', 'n\r', delay=0.06,
+                   occurrence=1),
+            Action('ctrl-c', 'Type y to release, anything else to cancel: ', '\x03', delay=0.06,
                    occurrence=2),
-            Action('ctrl-z', 'Type y to release, anything else to cancel: ', '\x1a', delay=0.3,
+            Action('ctrl-z', 'Type y to release, anything else to cancel: ', '\x1a', delay=0.06,
                    occurrence=3),
-            Action('ctrl-d', 'Type y to release, anything else to cancel: ', '\x04', delay=0.3,
+            Action('ctrl-d', 'Type y to release, anything else to cancel: ', '\x04', delay=0.06,
                    occurrence=4),
-            Action('unfinished-confirm', 'DEV_RELEASE_READY_FOR_UNFINISHED', 'y\r', delay=1.0),
-            Action('confirm', 'DEV_RELEASE_READY_FOR_CONFIRM', 'y\r', delay=1.0),
+            Action('unfinished-confirm', 'Type y to release, anything else to cancel: ', 'y\r',
+                   delay=0.06, occurrence=5),
+            Action('confirm', 'Type y to release, anything else to cancel: ', 'y\r', delay=0.06,
+                   occurrence=6),
         ),
         expect=(
             'the worktree and everything in it are deleted',
@@ -503,7 +505,7 @@ def stop(pid: int, grace: float = 10.0) -> int:
         done, status = os.waitpid(pid, os.WNOHANG)
         if done:
             return status
-        time.sleep(0.1)
+        time.sleep(0.02)
     os.kill(pid, signal.SIGKILL)
     return os.waitpid(pid, 0)[1]
 
@@ -535,7 +537,7 @@ def run(name: str, probe: Probe) -> bool:
     input_error = None
     with os.fdopen(log_fd, 'wb') as log:
         while time.monotonic() - start < probe.timeout:
-            ready, _, _ = select.select([master], [], [], 0.1)
+            ready, _, _ = select.select([master], [], [], 0.02)
             if ready:
                 try:
                     block = os.read(master, 65536)

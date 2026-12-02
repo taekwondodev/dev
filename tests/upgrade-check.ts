@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import {
   cpSync,
   existsSync,
@@ -51,8 +51,15 @@ const git = (args: readonly string[], cwd = checkout): string => {
   assert.equal(result.status, 0, `${args.join(' ')}: ${result.stderr}`)
   return result.stdout.trim()
 }
-const update = (
-  command = 'update',
+const maintainSubcommand: Record<string, string> = {
+  update: 'update',
+  upgrade: 'update',
+  'pi:update': 'pi-update',
+  setup: 'setup',
+  rollback: 'rollback',
+}
+const runNpm = (
+  command: string,
   args: readonly string[] = [],
   env: Readonly<Record<string, string>> = {},
   cwd = checkout
@@ -67,6 +74,189 @@ const update = (
       PATH: `${join(sandbox, 'pi', 'bin')}:${process.env.PATH}`,
       ...env,
     },
+  })
+  assert.equal(result.status, 0, result.stderr)
+  return result.stdout
+}
+let persistentMaintain: ReturnType<typeof spawn> | undefined
+const pendingMaintain = new Map<
+  number,
+  (result: { readonly status: number; readonly stdout: string; readonly stderr: string }) => void
+>()
+let nextMaintainId = 0
+const ensurePersistentMaintain = (): ReturnType<typeof spawn> => {
+  if (persistentMaintain !== undefined) return persistentMaintain
+  const workerScript = `
+    import * as ConfigProvider from 'effect/ConfigProvider'
+    import * as Effect from 'effect/Effect'
+    import { runMaintenance } from ${JSON.stringify(pathToFileURL(join(checkout, 'scripts', 'maintain.ts')).href)}
+    const originalEnv = { ...process.env }
+    const origStdout = process.stdout.write.bind(process.stdout)
+    const origStderr = process.stderr.write.bind(process.stderr)
+    const applyEnv = nextEnv => {
+      for (const key of Object.keys(process.env))
+        if (!(key in nextEnv)) delete process.env[key]
+      for (const [key, value] of Object.entries(nextEnv))
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+    }
+    process.on('message', async message => {
+      if (message === null || typeof message !== 'object' || !('id' in message)) return
+      const { id, argv, env } = message
+      let stdout = ''
+      let stderr = ''
+      const capture = target => (chunk, encoding, cb) => {
+        const text = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString(typeof encoding === 'string' ? encoding : 'utf8')
+        if (target === 'stdout') stdout += text
+        else stderr += text
+        if (typeof encoding === 'function') encoding()
+        else if (typeof cb === 'function') cb()
+        return true
+      }
+      applyEnv(env)
+      process.stdout.write = capture('stdout')
+      process.stderr.write = capture('stderr')
+      process.exitCode = 0
+      let status = 0
+      try {
+        await Effect.runPromise(
+          runMaintenance(argv).pipe(
+            Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromEnv({ env }))
+          )
+        )
+        status = typeof process.exitCode === 'number' ? process.exitCode : 0
+      } catch (cause) {
+        status = 1
+        stderr += String(cause) + '\\n'
+      } finally {
+        process.stdout.write = origStdout
+        process.stderr.write = origStderr
+        process.exitCode = 0
+        applyEnv(originalEnv)
+      }
+      const marker = '\\0__DEV_MAINTAIN_DONE_' + id + '__\\n'
+      origStdout(marker)
+      origStderr(marker)
+      process.send?.({ id, status, stdout, stderr })
+    })
+  `
+  const child = spawn(process.execPath, ['--input-type=module', '-e', workerScript], {
+    cwd: checkout,
+    env: {
+      ...process.env,
+      DEV_PI_RELEASE: undefined,
+      NODE_OPTIONS: `--import=${join(sandbox, 'preload.mjs')}`,
+      PATH: `${join(sandbox, 'pi', 'bin')}:${process.env.PATH}`,
+    },
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+  })
+  let inheritedStdout = ''
+  let inheritedStderr = ''
+  const receivedReplies = new Map<
+    number,
+    { readonly status: number; readonly stdout: string; readonly stderr: string }
+  >()
+  const tryFlush = () => {
+    for (const [id, parsed] of receivedReplies) {
+      const marker = `\0__DEV_MAINTAIN_DONE_${id}__\n`
+      const outIndex = inheritedStdout.indexOf(marker)
+      const errIndex = inheritedStderr.indexOf(marker)
+      if (outIndex === -1 || errIndex === -1) continue
+      const pipedOut = inheritedStdout.slice(0, outIndex)
+      const pipedErr = inheritedStderr.slice(0, errIndex)
+      inheritedStdout = inheritedStdout.slice(outIndex + marker.length)
+      inheritedStderr = inheritedStderr.slice(errIndex + marker.length)
+      receivedReplies.delete(id)
+      const resolve = pendingMaintain.get(id)
+      if (resolve !== undefined) {
+        pendingMaintain.delete(id)
+        resolve({
+          status: parsed.status,
+          stdout: pipedOut + parsed.stdout,
+          stderr: pipedErr + parsed.stderr,
+        })
+      }
+    }
+  }
+  child.stdout?.on('data', (chunk: Buffer) => {
+    inheritedStdout += chunk.toString('utf8')
+    tryFlush()
+  })
+  child.stderr?.on('data', (chunk: Buffer) => {
+    inheritedStderr += chunk.toString('utf8')
+    tryFlush()
+  })
+  child.on('message', (reply: unknown) => {
+    if (reply === null || typeof reply !== 'object' || !('id' in reply)) return
+    const parsed = reply as { id: number; status: number; stdout: string; stderr: string }
+    receivedReplies.set(parsed.id, {
+      status: parsed.status,
+      stdout: parsed.stdout,
+      stderr: parsed.stderr,
+    })
+    tryFlush()
+  })
+  child.once('exit', () => {
+    for (const resolve of pendingMaintain.values())
+      resolve({ status: 1, stdout: '', stderr: 'persistent maintenance worker exited' })
+    pendingMaintain.clear()
+  })
+  persistentMaintain = child
+  return child
+}
+
+const updateSync = (
+  command = 'update',
+  args: readonly string[] = [],
+  env: Readonly<Record<string, string>> = {},
+  cwd = checkout
+) => {
+  const subcommand = maintainSubcommand[command]
+  assert.ok(subcommand !== undefined, `unknown maintenance command ${command}`)
+  const result = spawnSync(
+    process.execPath,
+    [join(cwd, 'scripts', 'maintain.ts'), subcommand, ...args],
+    {
+      cwd,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        DEV_PI_RELEASE: undefined,
+        NODE_OPTIONS: `--import=${join(sandbox, 'preload.mjs')}`,
+        PATH: `${join(sandbox, 'pi', 'bin')}:${process.env.PATH}`,
+        ...env,
+      },
+    }
+  )
+  assert.equal(result.status, 0, result.stderr)
+  return result.stdout
+}
+
+const update = async (
+  command = 'update',
+  args: readonly string[] = [],
+  env: Readonly<Record<string, string>> = {},
+  cwd = checkout
+): Promise<string> => {
+  if (cwd !== checkout) return updateSync(command, args, env, cwd)
+  const subcommand = maintainSubcommand[command]
+  assert.ok(subcommand !== undefined, `unknown maintenance command ${command}`)
+  const child = ensurePersistentMaintain()
+  const mergedEnv: Readonly<Record<string, string | undefined>> = {
+    ...process.env,
+    DEV_PI_RELEASE: undefined,
+    NODE_OPTIONS: `--import=${join(sandbox, 'preload.mjs')}`,
+    PATH: `${join(sandbox, 'pi', 'bin')}:${process.env.PATH}`,
+    ...env,
+  }
+  const result = await new Promise<{
+    readonly status: number
+    readonly stdout: string
+    readonly stderr: string
+  }>(resolve => {
+    const id = ++nextMaintainId
+    pendingMaintain.set(id, resolve)
+    child.send({ id, argv: [subcommand, ...args], env: mergedEnv })
   })
   assert.equal(result.status, 0, result.stderr)
   return result.stdout
@@ -131,6 +321,10 @@ try {
   cpSync(join(source, 'src'), join(checkout, 'src'), { recursive: true })
   cpSync(join(source, 'scripts'), join(checkout, 'scripts'), { recursive: true })
   symlinkSync(join(source, 'node_modules'), join(checkout, 'node_modules'))
+  if (existsSync(join(source, '.dev', 'native')))
+    cpSync(join(source, '.dev', 'native'), join(checkout, '.dev', 'native'), { recursive: true })
+  for (const [script, subcommand] of Object.entries(maintainSubcommand))
+    assert.equal(manifest.scripts[script], `node scripts/maintain.ts ${subcommand}`)
   writeFileSync(
     join(sandbox, 'preload.mjs'),
     `
@@ -177,11 +371,11 @@ registerHooks({
 
   git(['switch', '--quiet', '-c', 'other'])
   git(['push', '--quiet', 'origin', 'other'])
-  update()
+  await update()
   assert.ok(existsSync(worktree))
   assert.ok(existsSync(join(candidate, 'keep')), 'an update off main keeps the Pi candidate')
   git(['switch', '--quiet', 'main'])
-  assert.match(update(), /updated dev checkout from origin\/main/)
+  assert.match(await update(), /updated dev checkout from origin\/main/)
   assert.notEqual(git(['rev-parse', 'HEAD']), initial)
   assert.equal(existsSync(worktree), false, 'successful main update removes the upgrade worktree')
   assert.equal(git(['branch', '--list', branch]), '')
@@ -193,12 +387,12 @@ registerHooks({
   assert.ok(existsSync(unrelated))
   assert.notEqual(git(['branch', '--list', 'chore/upgrade-2026-10-14']), '')
   assert.match(
-    update('upgrade', ['--remote', 'origin', '--branch', 'main']),
+    runNpm('upgrade', ['--remote', 'origin', '--branch', 'main']),
     /dev checkout already up to date with origin\/main/
   )
-  assert.throws(() => update('pi:update', ['x']), /pi:update takes no arguments, got: x/)
+  await assert.rejects(() => update('pi:update', ['x']), /pi:update takes no arguments, got: x/)
   const beforeRefusal = git(['rev-parse', 'HEAD'])
-  assert.throws(
+  await assert.rejects(
     () => update('update', [], { DEV_PI_RELEASE: join(sandbox, 'selected-pi') }),
     /Refusing update: DEV_PI_RELEASE selects another Pi release/
   )
@@ -213,12 +407,12 @@ registerHooks({
     await resuming.close()
   }
   git(['worktree', 'lock', worktree])
-  assert.throws(update, /locked/)
+  await assert.rejects(update, /locked/)
   assert.ok(existsSync(worktree))
   assert.ok(inspectWorkspaces(authority, { cwd: checkout }).some(view => view.path === worktree))
   git(['worktree', 'unlock', worktree])
   git(['worktree', 'remove', worktree])
-  update()
+  await update()
   assert.equal(
     inspectWorkspaces(authority, { cwd: checkout }).some(view => view.path === worktree),
     false
@@ -246,7 +440,7 @@ registerHooks({
       )
     )
     await place('origin/main', { kind: 'created', branch: pushed })
-    assert.throws(
+    await assert.rejects(
       () => update('pi:update'),
       /Cannot list open upgrade pull requests: .*gh is offline/s,
       'pi:update proceeds while a session runs from the installation'
@@ -288,7 +482,7 @@ registerHooks({
   cpSync(join(checkout, 'src'), join(worktree, 'src'), { recursive: true })
   cpSync(join(checkout, 'scripts'), join(worktree, 'scripts'), { recursive: true })
   symlinkSync(join(source, 'node_modules'), join(worktree, 'node_modules'))
-  assert.throws(
+  await assert.rejects(
     () => update('pi:update', [], {}, worktree),
     (error: Error) =>
       error.message.includes(
@@ -308,12 +502,12 @@ registerHooks({
   const claimed = Scope.makeUnsafe()
   try {
     await Effect.runPromise(Scope.provide(claimed)(claimUpgrade(root)))
-    assert.throws(update, /Refusing update: The upgrade worktree .* is in use/)
+    await assert.rejects(update, /Refusing update: The upgrade worktree .* is in use/)
     assert.equal(git(['rev-parse', 'HEAD']), beforeClaim, 'update refuses before merging')
   } finally {
     await Effect.runPromise(Scope.close(claimed, Exit.void))
   }
-  update()
+  await update()
   assert.equal(git(['rev-parse', 'HEAD']), released, 'update merges once the claim is released')
   await place('origin/main', { kind: 'created', branch: pushed })
   writeFileSync(join(worktree, 'tracked.txt'), 'fixed upgrade\n')
@@ -342,7 +536,7 @@ registerHooks({
   assert.equal(existsSync(join(worktree, '.dev', 'dist')), false, 'dist cache is cleared on reuse')
   assert.ok(existsSync(join(piRelease, 'package.json')), 'the linked Pi release is left intact')
   assert.ok(existsSync(nativeCache), 'the native addon cache survives reuse')
-  update()
+  await update()
   assert.equal(existsSync(worktree), false, 'a worktree reused by a later upgrade is cleaned up')
   assert.equal(
     inspectWorkspaces(authority, { cwd: checkout }).some(view => view.path === worktree),
@@ -355,13 +549,13 @@ registerHooks({
     join(checkout, 'package.json'),
     JSON.stringify({ type: 'module', scripts: manifest.scripts, config: { pi: '2.0.0' } })
   )
-  assert.throws(update, /checkout has local changes/)
+  await assert.rejects(update, /checkout has local changes/)
   git(['commit', '--quiet', '-am', 'new Pi pin'])
   git(['push', '--quiet', 'origin', 'main'])
   const updated = git(['rev-parse', 'HEAD'])
   git(['reset', '--quiet', '--hard', `${updated}^`])
   writeFileSync(piFailure, '')
-  assert.throws(
+  await assert.rejects(
     update,
     /Updated dev, but pi update --all failed; Pi was not updated\. Rerun pi update --all/
   )
@@ -369,7 +563,7 @@ registerHooks({
   rmSync(piFailure)
   git(['reset', '--quiet', '--hard', `${updated}^`])
   writeFileSync(piCalls, '')
-  update()
+  await update()
   assert.equal(git(['rev-parse', 'HEAD']), updated)
   assert.equal(
     readFileSync(piCalls, 'utf8'),
@@ -490,10 +684,10 @@ registerHooks({
   git(['commit', '--quiet', '-am', 'dist and native build v2'], revisionCheckout)
   git(['push', '--quiet', 'origin', 'main'], revisionCheckout)
   git(['reset', '--quiet', '--hard', distV1Commit], revisionCheckout)
-  const setupV1 = update('setup', ['--data-home', revisionData], {}, revisionCheckout)
+  const setupV1 = await update('setup', ['--data-home', revisionData], {}, revisionCheckout)
   const v1Native = readyPath(setupV1, 'native addon ready')
   const v1Dist = readyPath(setupV1, 'bundled entrypoints ready')
-  const updateV2 = update('update', [], {}, revisionCheckout)
+  const updateV2 = await update('update', [], {}, revisionCheckout)
   const v2Native = readyPath(updateV2, 'native addon ready')
   const v2Dist = readyPath(updateV2, 'bundled entrypoints ready')
   assert.notEqual(v2Native, v1Native, 'update builds the native addon with the merged native.ts')
@@ -506,7 +700,7 @@ registerHooks({
   assert.ok(existsSync(v2Native))
   assert.ok(existsSync(v2Dist))
   assert.deepEqual(readdirSync(join(revisionCheckout, '.dev', 'dist')), [basename(dirname(v2Dist))])
-  const setupV2 = update('setup', ['--data-home', revisionData], {}, revisionCheckout)
+  const setupV2 = await update('setup', ['--data-home', revisionData], {}, revisionCheckout)
   assert.equal(
     readyPath(setupV2, 'native addon ready'),
     v2Native,
@@ -517,13 +711,17 @@ registerHooks({
     v2Dist,
     'update builds the bundle the merged revision builds'
   )
-  const rolledBack = update('rollback', ['--ref', preDistCommit], {}, revisionCheckout)
+  const rolledBack = await update('rollback', ['--ref', preDistCommit], {}, revisionCheckout)
   assert.match(rolledBack, /rolled dev checkout back to/)
   assert.doesNotMatch(rolledBack, /bundled entrypoints ready/)
   console.log(
     'upgrade cleanup and maintenance: update alias, Pi preparation rename, pi update after dev update and its failure, candidate cleanup, main cleanup, squash, scope, lock, repeat, path reuse, in-place worktree reuse beside a running session, dist cache cleanup, report rendering, post-checkout artifact builds and the worktree claim passed'
   )
 } finally {
+  if (persistentMaintain !== undefined) {
+    if (persistentMaintain.connected) persistentMaintain.disconnect()
+    persistentMaintain.kill('SIGTERM')
+  }
   authority.close()
   rmSync(sandbox, { recursive: true, force: true })
 }

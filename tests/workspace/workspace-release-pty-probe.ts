@@ -17,7 +17,7 @@ import type { WorkspaceAuthorization, WorkspaceGrant } from '../../src/workspace
 import { makeWorkspaceLifecycle } from '../../src/workspace-lifecycle.ts'
 import { newId } from '../../src/workspace-platform.ts'
 import { makeClaims } from './workspace-check-support.ts'
-import { openLifecycle } from './workspace-test-lifecycle.ts'
+import { openLifecycle, startBundledWorker } from './workspace-test-lifecycle.ts'
 
 const sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'dev-workspace-release-pty-')))
 const signal = (marker: string) => process.stdout.write(`\nDEV_RELEASE_${marker}\n`)
@@ -39,11 +39,21 @@ try {
   mkdirSync(repo)
   mkdirSync(dataHome)
   git(['init', '--quiet', '-b', 'main'], repo)
-  git(['config', 'user.name', 'Release PTY Probe'], repo)
-  git(['config', 'user.email', 'release-pty@example.invalid'], repo)
   writeFileSync(join(repo, 'tracked.txt'), 'tracked\n')
   git(['add', 'tracked.txt'], repo)
-  git(['commit', '--quiet', '-m', 'fixture'], repo)
+  git(
+    [
+      '-c',
+      'user.name=Release PTY Probe',
+      '-c',
+      'user.email=release-pty@example.invalid',
+      'commit',
+      '--quiet',
+      '-m',
+      'fixture',
+    ],
+    repo
+  )
 
   const lifecycle = await openLifecycle({ root })
   const conversationAt = (name: string) => {
@@ -81,7 +91,11 @@ try {
 
   const run = async (args: readonly string[]): Promise<number> => {
     process.exitCode = 0
-    await Effect.runPromise(launch(args, { workspaceLifecycle: makeWorkspaceLifecycle({ root }) }))
+    await Effect.runPromise(
+      launch(args, {
+        workspaceLifecycle: makeWorkspaceLifecycle({ root, startWorker: startBundledWorker }),
+      })
+    )
     const code = typeof process.exitCode === 'number' ? process.exitCode : 0
     process.exitCode = 0
     return code

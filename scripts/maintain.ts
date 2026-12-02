@@ -1,15 +1,14 @@
+import { realpathSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import * as NodeRuntime from '@effect/platform-node/NodeRuntime'
 import * as NodeServices from '@effect/platform-node/NodeServices'
 import * as Arr from 'effect/Array'
 import * as Cause from 'effect/Cause'
 import * as Effect from 'effect/Effect'
 import * as FileSystem from 'effect/FileSystem'
-import * as Layer from 'effect/Layer'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
-import * as FetchHttpClient from 'effect/http/FetchHttpClient'
 import * as ChildProcess from 'effect/process/ChildProcess'
 import * as ChildProcessSpawner from 'effect/process/ChildProcessSpawner'
 import { ensureDistBundle, pruneDistBundles } from '../src/dist-bundle.ts'
@@ -25,8 +24,6 @@ import { checkout, checkoutIsClean, git, npmInstallFlags, run, streamed } from '
 import { candidateRelease, refuseSelectedRelease } from './pi-upgrade.ts'
 import { lastLines } from './report.ts'
 import { claimUpgrade, runUpgrade } from './upgrade.ts'
-import { conversationTimeline, listConversations } from './usage-conversations.ts'
-import { ALL_TIME, parsePeriod, profileUsage } from './usage-profile.ts'
 
 export class MaintenanceError extends Schema.TaggedError<
   MaintenanceError,
@@ -447,9 +444,19 @@ const profile = Effect.fnUntraced(
     const dataHome = Option.isSome(requestedDataHome)
       ? resolve(requestedDataHome.value)
       : yield* defaultDataHome
-    if (listing) return yield* say(yield* listConversations(dataHome))
-    if (Option.isSome(timeline))
+    if (listing) {
+      const { listConversations } = yield* Effect.promise(() => import('./usage-conversations.ts'))
+      return yield* say(yield* listConversations(dataHome))
+    }
+    if (Option.isSome(timeline)) {
+      const { conversationTimeline } = yield* Effect.promise(
+        () => import('./usage-conversations.ts')
+      )
       return yield* say(yield* conversationTimeline(dataHome, timeline.value))
+    }
+    const { ALL_TIME, parsePeriod, profileUsage } = yield* Effect.promise(
+      () => import('./usage-profile.ts')
+    )
     const parsed = yield* Effect.forEach(options('--period'), parsePeriod, { concurrency: 1 })
     const periods = Arr.isReadonlyArrayNonEmpty(parsed) ? parsed : Arr.of(ALL_TIME)
     const [period, ...more] = periods
@@ -503,9 +510,13 @@ const dispatch = Effect.fnUntraced(function* (command: string, args: readonly st
     }
     case 'profile':
       return yield* profile(args)
-    case 'pi-update':
+    case 'pi-update': {
       yield* withoutArguments('pi:update', args)
-      return yield* Effect.mapError(runUpgrade, reported)
+      const FetchHttpClient = yield* Effect.promise(() => import('effect/http/FetchHttpClient'))
+      return yield* Effect.mapError(runUpgrade, reported).pipe(
+        Effect.provide(FetchHttpClient.layer)
+      )
+    }
     default:
       return yield* new MaintenanceError({
         message: `Unknown maintenance command "${command}". Use setup, update, rollback, profile, or pi-update.`,
@@ -519,12 +530,23 @@ const fail = (message: string) =>
     process.exitCode = 1
   })
 
-const [command = 'setup', ...commandArguments] = process.argv.slice(2)
+export const runMaintenance = (argv: readonly string[]): Effect.Effect<void> => {
+  const [command = 'setup', ...commandArguments] = argv
+  return dispatch(command, commandArguments).pipe(
+    Effect.catch(error => fail(error.message)),
+    Effect.catchDefect(defect => fail(Cause.pretty(Cause.die(defect)))),
+    Effect.provide(NodeServices.layer)
+  )
+}
 
-const program = dispatch(command, commandArguments).pipe(
-  Effect.catch(error => fail(error.message)),
-  Effect.catchDefect(defect => fail(Cause.pretty(Cause.die(defect)))),
-  Effect.provide(Layer.mergeAll(NodeServices.layer, FetchHttpClient.layer))
-)
+const isMain = (): boolean => {
+  const [, entry] = process.argv
+  if (entry === undefined) return false
+  try {
+    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url))
+  } catch {
+    return false
+  }
+}
 
-NodeRuntime.runMain(program)
+if (isMain()) NodeRuntime.runMain(runMaintenance(process.argv.slice(2)))

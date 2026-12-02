@@ -17,6 +17,7 @@ import * as NodeFileSystem from '@effect/platform-node/NodeFileSystem'
 import * as DateTime from 'effect/DateTime'
 import * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
+import { runMaintenance } from '../scripts/maintain.ts'
 import { GIT_INSPECT_OPERATIONS, UsageExport } from '../scripts/usage-export.ts'
 import { ALL_TIME, parsePeriod, profileUsage, type Report } from '../scripts/usage-profile.ts'
 import type { Period } from '../scripts/usage-report.ts'
@@ -1040,11 +1041,49 @@ const digestTree = (directory: string): Record<string, string> =>
       .toSorted(([a], [b]) => (a ?? '').localeCompare(b ?? ''))
   )
 
-const maintenance = (...args: string[]) =>
-  spawnSync(process.execPath, ['scripts/maintain.ts', ...args], {
+const maintainSubprocess = (...args: string[]) =>
+  spawnSync(process.execPath, ['scripts/maintain.ts', 'profile', ...args], {
     cwd: checkout,
     encoding: 'utf8',
   })
+
+const maintenance = async (
+  ...args: string[]
+): Promise<{ readonly status: number; readonly stdout: string; readonly stderr: string }> => {
+  let stdout = ''
+  let stderr = ''
+  const origStdout = process.stdout.write.bind(process.stdout)
+  const origStderr = process.stderr.write.bind(process.stderr)
+  const capture = (target: 'stdout' | 'stderr'): typeof process.stdout.write =>
+    ((
+      chunk: string | Uint8Array,
+      encoding?: BufferEncoding | ((error?: Error | null) => void),
+      callback?: (error?: Error | null) => void
+    ): boolean => {
+      const text =
+        typeof chunk === 'string'
+          ? chunk
+          : Buffer.from(chunk).toString(typeof encoding === 'string' ? encoding : 'utf8')
+      if (target === 'stdout') stdout += text
+      else stderr += text
+      if (typeof encoding === 'function') encoding()
+      else callback?.()
+      return true
+    }) as typeof process.stdout.write
+  const previousCode = process.exitCode
+  process.exitCode = 0
+  process.stdout.write = capture('stdout')
+  process.stderr.write = capture('stderr')
+  try {
+    await Effect.runPromise(runMaintenance(args))
+    const status = typeof process.exitCode === 'number' ? process.exitCode : 0
+    return { status, stdout, stderr }
+  } finally {
+    process.stdout.write = origStdout
+    process.stderr.write = origStderr
+    process.exitCode = previousCode
+  }
+}
 const maintain = (...args: string[]) => maintenance('profile', ...args)
 
 const repositoryState = () => ({
@@ -1128,7 +1167,7 @@ try {
       await profile(home, [before])
       assert.equal(report(home, before.label).periods[0].codemode.coverage.results, 0)
       const exportWith = join(root, 'nested-export-with')
-      assert.equal(maintain('--data-home', home, '--export', exportWith).status, 0)
+      assert.equal((await maintain('--data-home', home, '--export', exportWith)).status, 0)
       writeSession(
         home,
         'sessions',
@@ -1144,7 +1183,7 @@ try {
       const withoutNested = report(home)
       assert.deepEqual(withoutCodemode(withNested), withoutCodemode(withoutNested))
       const exportWithout = join(root, 'nested-export-without')
-      assert.equal(maintain('--data-home', home, '--export', exportWithout).status, 0)
+      assert.equal((await maintain('--data-home', home, '--export', exportWithout)).status, 0)
       for (const name of ['usage-baseline.json', 'usage.svg', 'tools.svg'])
         assert.equal(
           readFileSync(join(exportWith, name), 'utf8'),
@@ -1227,7 +1266,7 @@ try {
           nestedResult(nestedRead('ok', { path: 'PRIVATE-F.ts', offset: 5, limit: 2 }))
         ),
       ])
-      const printed = maintain('--data-home', home)
+      const printed = await maintain('--data-home', home)
       assert.equal(printed.status, 0, printed.stderr)
       assert.match(
         printed.stdout,
@@ -1277,7 +1316,7 @@ try {
         lead.header({ parentSession: '/source.jsonl', timestamp: '2026-10-01T00:00:00Z' }),
         ...entries.slice(1),
       ])
-      const printed = maintain('--data-home', home)
+      const printed = await maintain('--data-home', home)
       assert.equal(printed.status, 0, printed.stderr)
       assert.match(
         printed.stdout,
@@ -1365,7 +1404,7 @@ try {
         lead.header({ parentSession: '/source.jsonl', timestamp: '2026-10-01T00:00:00Z' }),
         ...entries.slice(1),
       ])
-      const printed = maintain('--data-home', home)
+      const printed = await maintain('--data-home', home)
       assert.equal(printed.status, 0, printed.stderr)
       assert.match(
         printed.stdout,
@@ -1397,7 +1436,7 @@ try {
         forked.assistant('a2', 'r1', 5, { calls: [scriptCall('same')] }),
         forked.result('r2', 'a2', 6, scriptCall('same'), {}),
       ])
-      const branchedRun = maintain('--data-home', branched)
+      const branchedRun = await maintain('--data-home', branched)
       assert.equal(branchedRun.status, 0, branchedRun.stderr)
       assert.deepEqual(report(branched).periods[0].codemode.scripts.lead, {
         results: 3,
@@ -1927,7 +1966,7 @@ try {
       assert.equal(lateSummary.drilldowns[0].outcomeInPeriod, false)
       assert.deepEqual(lateSummary.elapsedMs, [])
       const directory = join(root, 'compaction-export')
-      const exported = maintain('--data-home', compactionHome, '--export', directory)
+      const exported = await maintain('--data-home', compactionHome, '--export', directory)
       assert.equal(exported.status, 0, exported.stderr)
       const aggregate = readFileSync(join(directory, 'usage-baseline.json'), 'utf8')
       assert.ok(!aggregate.includes('preparationMs'))
@@ -2233,7 +2272,7 @@ try {
           session.assistant('answer', 'next', 9),
         ])
         const directory = join(home, 'export')
-        const result = maintain('--data-home', home, '--export', directory)
+        const result = await maintain('--data-home', home, '--export', directory)
         assert.equal(result.status, 0, result.stderr)
         outputs.push(
           ['usage-baseline.json', 'usage.svg', 'tools.svg'].map(file =>
@@ -2340,7 +2379,7 @@ try {
           child.result('result', 'a', 60, pending, { text: 'a' }),
           child.result('outside', 'result', 60 + 24 * 3600, call('outside', 'ls')),
         ])
-        const selected = maintain('--data-home', home, '--period', '2026-09-30..2026-10-01')
+        const selected = await maintain('--data-home', home, '--period', '2026-09-30..2026-10-01')
         assert.equal(selected.status, 0, selected.stderr)
         const [resultOnly] = report(home, '2026-09-30..2026-10-01').periods
         assert.deepEqual(resultOnly.sample, {
@@ -2366,7 +2405,7 @@ try {
 
   await claim(
     'maintenance commands refuse an unknown option, a stray argument and a flag without its value before the command acts',
-    () => {
+    async () => {
       const before = repositoryState()
       for (const [args, reason] of [
         [['update', '--bogus', 'x'], /^Unknown update option "--bogus"/],
@@ -2375,7 +2414,7 @@ try {
         [['upgrade', 'x'], /^Unknown maintenance command "upgrade"/],
         [['pi-update', 'x'], /^pi:update takes no arguments, got: x\n$/],
       ] as const) {
-        const refused = maintenance(...args)
+        const refused = await maintenance(...args)
         assert.equal(refused.status, 1, args.join(' '))
         assert.match(refused.stderr, reason)
         assert.equal(refused.stdout, '', args.join(' '))
@@ -2391,7 +2430,7 @@ try {
       const sessions = digestTree(join(entryHome, 'sessions'))
       const children = digestTree(join(entryHome, 'child-sessions'))
 
-      const first = maintain('--data-home', entryHome)
+      const first = maintainSubprocess('--data-home', entryHome)
       assert.equal(first.status, 0, first.stderr)
       assert.match(first.stdout, /Wrote .*\/usage\/all\.json\n$/)
       assert.deepEqual(readdirSync(join(entryHome, 'usage')), ['all.json'])
@@ -2404,13 +2443,13 @@ try {
       assert.ok(written.includes(SENTINELS.path), 'private drilldowns keep the file reference')
 
       chmodSync(join(entryHome, 'usage', 'all.json'), 0o644)
-      const rerun = maintain('--data-home', entryHome)
+      const rerun = await maintain('--data-home', entryHome)
       assert.equal(rerun.status, 0, rerun.stderr)
       assert.equal(statSync(join(entryHome, 'usage', 'all.json')).mode & 0o777, 0o600)
       assert.equal(readFileSync(join(entryHome, 'usage', 'all.json'), 'utf8'), written)
 
       chmodSync(join(entryHome, 'usage', 'all.json'), 0o644)
-      const empty = maintain('--data-home', entryHome, '--period', '2020-01-01..2020-01-02')
+      const empty = await maintain('--data-home', entryHome, '--period', '2020-01-01..2020-01-02')
       assert.equal(empty.status, 1)
       assert.match(empty.stderr, /Nothing measurable .* existing reports were not changed/)
       assert.equal(statSync(join(entryHome, 'usage', 'all.json')).mode & 0o777, 0o644)
@@ -2419,15 +2458,15 @@ try {
 
       for (const [refused, reason] of [
         [
-          maintain('--data-home', entryHome, '--period', '2026-09-30..2026-09-29'),
+          await maintain('--data-home', entryHome, '--period', '2026-09-30..2026-09-29'),
           /Empty period "2026-09-30\.\.2026-09-29"/,
         ],
         [
-          maintain('--data-home', entryHome, '--since', '2026-09-30'),
+          await maintain('--data-home', entryHome, '--since', '2026-09-30'),
           /Unknown profile option "--since"/,
         ],
         [
-          maintain(
+          await maintain(
             '--data-home',
             entryHome,
             '--period',
@@ -2446,7 +2485,7 @@ try {
       assert.throws(() => readdirSync(join(root, 'refused')))
 
       const exportDirectory = join(root, 'export')
-      const exported = maintain('--data-home', entryHome, '--export', exportDirectory)
+      const exported = await maintain('--data-home', entryHome, '--export', exportDirectory)
       assert.equal(exported.status, 0, exported.stderr)
       assert.deepEqual(readdirSync(exportDirectory).toSorted(), [
         'tools.svg',
@@ -2502,7 +2541,7 @@ try {
         [toolsHome, [], '29.4%', '70.6%'],
         [periodsHome, ['--period', '2026-10-02..'], 'n/a', 'n/a'],
       ] as const) {
-        const result = maintain('--data-home', home, ...args, '--export', exportDirectory)
+        const result = await maintain('--data-home', home, ...args, '--export', exportDirectory)
         assert.equal(result.status, 0, result.stderr)
         const chart = readFileSync(join(exportDirectory, 'usage.svg'), 'utf8')
         assert.match(
@@ -2790,9 +2829,9 @@ try {
 
   await claim(
     '--conversations lists lead and child conversations newest first with their reference, project, counts and first request, and --timeline prints one line per event without result content',
-    () => {
+    async () => {
       const before = digestTree(conversationsHome)
-      const listed = conversations('--conversations')
+      const listed = await conversations('--conversations')
       assert.equal(listed.status, 0, listed.stderr)
       assert.deepEqual(listed.stdout.split('\n').slice(1), [
         '2026-10-01 11:00Z  delegated  bbbbbbbbbbbb  /fixture/child?[2Jproject  1 user, 0 tool calls  Review the unit',
@@ -2800,7 +2839,7 @@ try {
         '',
       ])
 
-      const timeline = conversations('--timeline', 'aaaaaaaaaaaa')
+      const timeline = await conversations('--timeline', 'aaaaaaaaaaaa')
       assert.equal(timeline.status, 0, timeline.stderr)
       const bytes = `${Buffer.byteLength(RESULT)} B`
       const [header, file, , ...events] = timeline.stdout.split('\n')
@@ -2828,9 +2867,9 @@ try {
         `10:00:11 answer: ?[31m${'A'.repeat(195)}…`,
         '',
       ])
-      assert.equal(conversations('--timeline', 'lead-aaaa').stdout, timeline.stdout)
+      assert.equal((await conversations('--timeline', 'lead-aaaa')).stdout, timeline.stdout)
       assert.match(
-        conversations('--timeline', `/elsewhere/child-sessions/${CHILD}.jsonl`).stdout,
+        (await conversations('--timeline', `/elsewhere/child-sessions/${CHILD}.jsonl`)).stdout,
         /^Conversation bbbbbbbbbbbb \(delegated\)[^\n]*\n[^\n]*\n[^\n]*\n2026-10-01 11:00:00 user: Review the unit\n11:00:01 answer: Reviewed\n$/
       )
       assert.deepEqual(digestTree(conversationsHome), before)
@@ -2839,9 +2878,9 @@ try {
 
   await claim(
     'an ambiguous reference lists its candidates and an unknown one names the list mode; both fail, as does combining the modes with each other, --period or --export, and none of them changes the data home',
-    () => {
+    async () => {
       const before = digestTree(conversationsHome)
-      const ambiguous = conversations('--timeline', '2026-10-01')
+      const ambiguous = await conversations('--timeline', '2026-10-01')
       assert.equal(ambiguous.status, 1)
       assert.equal(ambiguous.stdout, '')
       assert.match(
@@ -2851,14 +2890,14 @@ try {
       assert.match(ambiguous.stderr, /\n2026-10-01 11:00Z {2}delegated {2}bbbbbbbbbbbb {2}/)
       assert.match(ambiguous.stderr, /\n2026-10-01 10:00Z {2}main {7}aaaaaaaaaaaa {2}/)
 
-      const unknown = conversations('--timeline', 'zzzz')
+      const unknown = await conversations('--timeline', 'zzzz')
       assert.equal(unknown.status, 1)
       assert.equal(unknown.stdout, '')
       assert.match(
         unknown.stderr,
         /No saved conversation in .* matches "zzzz"\. Run npm run profile -- --conversations/
       )
-      const control = conversations('--timeline', 'zz\u001B]0;title\u0007zz')
+      const control = await conversations('--timeline', 'zz\u001B]0;title\u0007zz')
       assert.equal(control.status, 1)
       assert.match(control.stderr, /matches "zz\?\]0;title\?zz"/)
       assert.ok(!control.stderr.includes('\u001B'))
@@ -2868,7 +2907,7 @@ try {
         ['--conversations', '--period', '..2026-10-02'],
         ['--timeline', 'aaaa', '--export', join(root, 'conversations-export')],
       ]) {
-        const refused = conversations(...args)
+        const refused = await conversations(...args)
         assert.equal(refused.status, 1, args.join(' '))
         assert.equal(refused.stdout, '', args.join(' '))
         assert.match(

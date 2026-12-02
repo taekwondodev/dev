@@ -824,6 +824,9 @@ interface OwnerServeOptions {
   readonly coordination?: CoordinationOptions
   readonly firstClientGrace?: Duration.Duration
   readonly emptyOwnerGrace?: Duration.Duration
+  readonly controlHandshakeTimeout?: Duration.Duration
+  readonly shutdownGrace?: Duration.Duration
+  readonly descendantSettle?: Duration.Duration
 }
 
 interface ShutdownBox {
@@ -1166,6 +1169,12 @@ const runBrowserOwner = Effect.fnUntraced(function* (
               `--profile-directory=${acquired.copy.profileDirectory}`,
               ...(options.chromeArguments ?? []),
             ],
+            ...(options.shutdownGrace === undefined
+              ? {}
+              : { shutdownGrace: options.shutdownGrace }),
+            ...(options.descendantSettle === undefined
+              ? {}
+              : { descendantSettle: options.descendantSettle }),
           },
           reported => {
             outcome.current = reported
@@ -1470,7 +1479,10 @@ const runBrowserOwner = Effect.fnUntraced(function* (
       return
     }
     clearEmptyTimer()
-    const silent = setTimeout(() => socket.destroy(), Duration.toMillis(BOOTSTRAP_BUDGET))
+    const silent = setTimeout(
+      () => socket.destroy(),
+      Duration.toMillis(options.controlHandshakeTimeout ?? BOOTSTRAP_BUDGET)
+    )
     const bound: OwnerClient = {
       channel: readFrames(
         socket,
@@ -1663,9 +1675,11 @@ export const makeOwnerBootstrap = (options: {
   readonly dataHome: string
   readonly entry?: URL
   readonly onFailure?: (message: string) => void
+  readonly bootstrapBudget?: Duration.Duration
 }): EnsureOwner => {
   const paths = browserProfilePaths(options.dataHome)
   const entry = fileURLToPath(options.entry ?? OWNER_ENTRY)
+  const bootstrapBudget = options.bootstrapBudget ?? BOOTSTRAP_BUDGET
   const spawn = Effect.callback<void, BrowserOwnerError>(resume => {
     let child: ChildProcess
     try {
@@ -1735,7 +1749,7 @@ export const makeOwnerBootstrap = (options: {
     })
   }).pipe(
     Effect.timeoutOrElse({
-      duration: BOOTSTRAP_BUDGET,
+      duration: bootstrapBudget,
       orElse: () =>
         Effect.fail(ownerFailure('bootstrap', 'Browser service not ready within ten seconds')),
     })
@@ -1747,7 +1761,7 @@ export const makeOwnerBootstrap = (options: {
   }
   const awaitGateOutcome: Effect.Effect<GateOutcome> = watchCondition(
     paths.root,
-    BOOTSTRAP_BUDGET,
+    bootstrapBudget,
     () => {
       const outcome = gateOutcome()
       return { done: outcome !== 'held', value: outcome }

@@ -24,11 +24,21 @@ try {
   mkdirSync(root, { mode: 0o700 })
   const profiles = installProfileFixture(join(sandbox, 'profiles'))
   git(['init', '--quiet', '-b', 'main'], repo)
-  git(['config', 'user.name', 'Empty Quit Probe'], repo)
-  git(['config', 'user.email', 'empty-quit@example.invalid'], repo)
   writeFileSync(join(repo, 'AGENTS.md'), 'empty quit probe\n')
   git(['add', 'AGENTS.md'], repo)
-  git(['commit', '--quiet', '-m', 'fixture'], repo)
+  git(
+    [
+      '-c',
+      'user.name=Empty Quit Probe',
+      '-c',
+      'user.email=empty-quit@example.invalid',
+      'commit',
+      '--quiet',
+      '-m',
+      'fixture',
+    ],
+    repo
+  )
 
   const child = spawn(
     process.execPath,

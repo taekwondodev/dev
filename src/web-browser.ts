@@ -161,6 +161,8 @@ export interface ChromeLaunch {
   readonly executable: string
   readonly userDataDir: string
   readonly extraArguments?: readonly string[]
+  readonly shutdownGrace?: Duration.Duration
+  readonly descendantSettle?: Duration.Duration
 }
 
 const chromeArguments = (launch: ChromeLaunch): readonly string[] => [
@@ -215,7 +217,6 @@ const LAUNCH_TIMEOUT = Duration.seconds(35)
 const EXIT_GRACE = Duration.seconds(5)
 const DESCENDANT_SETTLE = Duration.seconds(10)
 const SETTLE_INTERVAL = Duration.millis(200)
-const SETTLE_HARD_CAP = Duration.times(DESCENDANT_SETTLE, 2)
 
 const waitForExit = (child: ChildProcess): Effect.Effect<void> =>
   Effect.callback<void>(resume => {
@@ -238,14 +239,21 @@ export type BrowserShutdown =
 const shutdown = Effect.fnUntraced(function* (
   child: ChildProcess,
   cdp: CdpClient,
-  family: ChromeFamily
+  family: ChromeFamily,
+  timings: {
+    readonly shutdownGrace?: Duration.Duration
+    readonly descendantSettle?: Duration.Duration
+  }
 ): Effect.fn.Return<BrowserShutdown> {
+  const exitGrace = timings.shutdownGrace ?? EXIT_GRACE
+  const descendantSettle = timings.descendantSettle ?? DESCENDANT_SETTLE
+  const settleHardCap = Duration.times(descendantSettle, 2)
   if (!Deferred.isDoneUnsafe(cdp.closed))
     yield* Effect.ignore(Effect.timeout(cdp.send('Browser.close'), Duration.seconds(2)))
-  const exited = yield* Effect.timeoutOption(waitForExit(child), EXIT_GRACE)
+  const exited = yield* Effect.timeoutOption(waitForExit(child), exitGrace)
   if (exited._tag === 'None') {
     child.kill('SIGKILL')
-    yield* Effect.ignore(Effect.timeout(waitForExit(child), EXIT_GRACE))
+    yield* Effect.ignore(Effect.timeout(waitForExit(child), exitGrace))
   }
   const { pid } = child
   if (pid === undefined) return { kind: 'settled' }
@@ -271,17 +279,17 @@ const shutdown = Effect.fnUntraced(function* (
     Effect.timeout(
       Effect.repeat(sweep, {
         schedule: Schedule.spaced(SETTLE_INTERVAL).pipe(
-          Schedule.upTo({ duration: DESCENDANT_SETTLE })
+          Schedule.upTo({ duration: descendantSettle })
         ),
         until: remaining => remaining === 0,
       }),
-      SETTLE_HARD_CAP
+      settleHardCap
     )
   )
   if (Exit.isSuccess(settled) && settled.value === 0) return { kind: 'settled' }
   return {
     kind: 'unobserved',
-    message: `Could not verify Chrome helpers stopped: ${Exit.isSuccess(settled) ? `${settled.value} still running after ${Duration.toSeconds(DESCENDANT_SETTLE)} seconds` : errorText(settled.cause)}`,
+    message: `Could not verify Chrome helpers stopped: ${Exit.isSuccess(settled) ? `${settled.value} still running after ${Duration.toSeconds(descendantSettle)} seconds` : errorText(settled.cause)}`,
   }
 })
 
@@ -335,7 +343,7 @@ export const launchChrome = (
           Effect.suspend(() =>
             settled
               ? Effect.succeed({ kind: 'settled' } as const)
-              : shutdown(child, cdp, family).pipe(
+              : shutdown(child, cdp, family, launch).pipe(
                   Effect.tap(outcome =>
                     Effect.sync(() => {
                       settled = outcome.kind === 'settled'

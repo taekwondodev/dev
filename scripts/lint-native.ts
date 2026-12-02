@@ -1,6 +1,14 @@
-import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync, realpathSync } from 'node:fs'
-import { join } from 'node:path'
+import { type ChildProcess, spawn, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  writeFileSync,
+} from 'node:fs'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { nativeLintFlags, nativeSourcePath, nodeIncludeDirectory } from '../src/native.ts'
 
@@ -394,18 +402,125 @@ export const checkNativeSource = (rawSource: string, path: string): string[] => 
   return errors
 }
 
-const runClang = (label: string, args: readonly string[]): void => {
-  const result = spawnSync('clang', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
-  const output = `${result.stdout ?? ''}${result.stderr ?? ''}`.trim()
-  if (result.error !== undefined) {
-    process.stderr.write(`${label} failed to run clang: ${result.error.message}\n`)
-    process.exit(1)
-  }
-  if (result.status !== 0 || output.length > 0) {
-    process.stderr.write(`${label} failed:\n${output}\n`)
-    process.exit(1)
+interface ClangResult {
+  readonly label: string
+  readonly status: number | null
+  readonly output: string
+  readonly error: Error | undefined
+}
+
+const runClangAsync = (
+  label: string,
+  args: readonly string[],
+  active: Set<ChildProcess>
+): Promise<ClangResult> =>
+  new Promise(resolve => {
+    const chunks: Buffer[] = []
+    let settled = false
+    const finish = (result: ClangResult) => {
+      if (settled) return
+      settled = true
+      active.delete(child)
+      resolve(result)
+    }
+    const child = spawn('clang', args, { stdio: ['ignore', 'pipe', 'pipe'] })
+    active.add(child)
+    child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk))
+    child.stderr.on('data', (chunk: Buffer) => chunks.push(chunk))
+    child.once('error', error => {
+      finish({ label, status: null, output: '', error })
+    })
+    child.once('close', status => {
+      finish({
+        label,
+        status,
+        output: Buffer.concat(chunks).toString('utf8').trim(),
+        error: undefined,
+      })
+    })
+  })
+
+const readClangVersion = (): string | undefined => {
+  const result = spawnSync('clang', ['--version'], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  if (result.error !== undefined || result.status !== 0) return undefined
+  const version = `${result.stdout ?? ''}${result.stderr ?? ''}`.trim()
+  return version.length > 0 ? version : undefined
+}
+
+const NODE_HEADERS = [
+  'node_api.h',
+  'node_api_types.h',
+  'js_native_api.h',
+  'js_native_api_types.h',
+] as const
+
+const readNodeHeaders = (include: string): readonly (readonly [string, string])[] =>
+  NODE_HEADERS.flatMap(name => {
+    const full = join(include, name)
+    return existsSync(full) ? [[name, readFileSync(full, 'utf8')] as const] : []
+  })
+
+export interface NativeLintCacheInput {
+  readonly source: string
+  readonly script: string
+  readonly flags: readonly string[]
+  readonly clangVersion: string
+  readonly headers: readonly (readonly [string, string])[]
+}
+
+export const nativeLintCacheKey = (input: NativeLintCacheInput): string => {
+  const hash = createHash('sha256')
+  hash.update('source\0').update(input.source).update('\0')
+  hash.update('script\0').update(input.script).update('\0')
+  hash.update('flags\0').update(JSON.stringify(input.flags)).update('\0')
+  hash.update('clang\0').update(input.clangVersion).update('\0')
+  for (const [name, content] of input.headers)
+    hash.update(name).update('\0').update(content).update('\0')
+  return hash.digest('hex')
+}
+
+const readCachedKey = (stampPath: string): string | undefined => {
+  if (!existsSync(stampPath)) return undefined
+  try {
+    const parsed = JSON.parse(readFileSync(stampPath, 'utf8')) as unknown
+    if (
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      'key' in parsed &&
+      typeof parsed.key === 'string'
+    )
+      return parsed.key
+    return undefined
+  } catch {
+    return undefined
   }
 }
+
+const writeCachedKey = (stampPath: string, key: string): void => {
+  mkdirSync(dirname(stampPath), { recursive: true })
+  const draft = `${stampPath}.${process.pid}`
+  writeFileSync(draft, `${JSON.stringify({ key })}\n`)
+  renameSync(draft, stampPath)
+}
+
+export const runWithNativeLintCache = async (options: {
+  readonly stampPath: string
+  readonly key: string
+  readonly bypass: boolean
+  readonly run: () => Promise<boolean>
+}): Promise<{ readonly cached: boolean; readonly passed: boolean }> => {
+  if (!options.bypass && readCachedKey(options.stampPath) === options.key)
+    return { cached: true, passed: true }
+  const passed = await options.run()
+  if (passed) writeCachedKey(options.stampPath, options.key)
+  return { cached: false, passed }
+}
+
+const checkout = fileURLToPath(new URL('..', import.meta.url))
+const defaultStampPath = join(checkout, 'node_modules', '.cache', 'dev-lint-native', 'stamp.json')
 
 const isEntrypoint = (): boolean => {
   if (process.argv[1] === undefined) return false
@@ -417,10 +532,8 @@ const isEntrypoint = (): boolean => {
 }
 
 if (isEntrypoint()) {
-  const invariantErrors = checkNativeSource(
-    readFileSync(nativeSourcePath, 'utf8'),
-    nativeSourcePath
-  )
+  const rawSource = readFileSync(nativeSourcePath, 'utf8')
+  const invariantErrors = checkNativeSource(rawSource, nativeSourcePath)
   if (invariantErrors.length > 0) {
     for (const message of invariantErrors) process.stderr.write(`${message}\n`)
     process.exit(1)
@@ -432,32 +545,82 @@ if (isEntrypoint()) {
     process.exit(1)
   }
 
-  runClang('clang syntax check', [
-    '-fsyntax-only',
-    ...nativeLintFlags,
-    `-I${include}`,
-    nativeSourcePath,
-  ])
-  runClang('clang static analyzer', [
-    '--analyze',
-    ...nativeLintFlags,
-    `-I${include}`,
-    '-Xanalyzer',
-    '-analyzer-checker=security.insecureAPI.strcpy',
-    '-Xanalyzer',
-    '-analyzer-checker=optin.portability.UnixAPI',
-    '-Xanalyzer',
-    '-analyzer-checker=optin.performance.GCDAntipattern',
-    '-Xanalyzer',
-    '-analyzer-checker=optin.taint.TaintedAlloc',
-    '-Xanalyzer',
-    '-analyzer-config',
-    '-Xanalyzer',
-    'unix.StdCLibraryFunctions:ModelPOSIX=true',
-    '-Xanalyzer',
-    '-analyzer-output=text',
-    '-o',
-    '/dev/null',
-    nativeSourcePath,
-  ])
+  const clangVersion = readClangVersion()
+  const key = nativeLintCacheKey({
+    source: rawSource,
+    script: readFileSync(fileURLToPath(import.meta.url), 'utf8'),
+    flags: nativeLintFlags,
+    clangVersion: clangVersion ?? 'unavailable',
+    headers: readNodeHeaders(include),
+  })
+
+  const outcome = await runWithNativeLintCache({
+    stampPath: defaultStampPath,
+    key,
+    bypass: process.env.DEV_NO_LINT_CACHE === '1' || clangVersion === undefined,
+    run: async () => {
+      const active = new Set<ChildProcess>()
+      let receivedSignal: NodeJS.Signals | undefined
+      const terminate = (signal: NodeJS.Signals) => {
+        receivedSignal = signal
+        for (const child of active) child.kill(signal)
+      }
+      const onSigint = () => terminate('SIGINT')
+      const onSigterm = () => terminate('SIGTERM')
+      process.on('SIGINT', onSigint)
+      process.on('SIGTERM', onSigterm)
+      const results = await Promise.all([
+        runClangAsync(
+          'clang syntax check',
+          ['-fsyntax-only', ...nativeLintFlags, `-I${include}`, nativeSourcePath],
+          active
+        ),
+        runClangAsync(
+          'clang static analyzer',
+          [
+            '--analyze',
+            ...nativeLintFlags,
+            `-I${include}`,
+            '-Xanalyzer',
+            '-analyzer-checker=security.insecureAPI.strcpy',
+            '-Xanalyzer',
+            '-analyzer-checker=optin.portability.UnixAPI',
+            '-Xanalyzer',
+            '-analyzer-checker=optin.performance.GCDAntipattern',
+            '-Xanalyzer',
+            '-analyzer-checker=optin.taint.TaintedAlloc',
+            '-Xanalyzer',
+            '-analyzer-config',
+            '-Xanalyzer',
+            'unix.StdCLibraryFunctions:ModelPOSIX=true',
+            '-Xanalyzer',
+            '-analyzer-output=text',
+            '-o',
+            '/dev/null',
+            nativeSourcePath,
+          ],
+          active
+        ),
+      ]).finally(() => {
+        process.off('SIGINT', onSigint)
+        process.off('SIGTERM', onSigterm)
+      })
+      if (receivedSignal !== undefined) {
+        process.exitCode = receivedSignal === 'SIGINT' ? 130 : 143
+        return false
+      }
+      for (const result of results) {
+        if (result.error !== undefined) {
+          process.stderr.write(`${result.label} failed to run clang: ${result.error.message}\n`)
+          return false
+        }
+        if (result.status !== 0 || result.output.length > 0) {
+          process.stderr.write(`${result.label} failed:\n${result.output}\n`)
+          return false
+        }
+      }
+      return true
+    },
+  })
+  if (!outcome.passed && process.exitCode === undefined) process.exit(1)
 }

@@ -56,11 +56,21 @@ try {
     const repo = join(area, name)
     mkdirSync(repo)
     git(['init', '--quiet', '-b', 'main'], repo)
-    git(['config', 'user.name', 'Picker Probe'], repo)
-    git(['config', 'user.email', 'picker@example.invalid'], repo)
     writeFileSync(join(repo, 'AGENTS.md'), `${name}\n`)
     git(['add', 'AGENTS.md'], repo)
-    git(['commit', '--quiet', '-m', 'fixture'], repo)
+    git(
+      [
+        '-c',
+        'user.name=Picker Probe',
+        '-c',
+        'user.email=picker@example.invalid',
+        'commit',
+        '--quiet',
+        '-m',
+        'fixture',
+      ],
+      repo
+    )
   }
   mkdirSync(join(area, 'notes'))
   writeFileSync(
