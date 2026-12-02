@@ -658,6 +658,7 @@ registerHooks({
   git(['init', '--quiet', '-b', 'main'], revisionCheckout)
   git(['config', 'user.name', 'Upgrade Check'], revisionCheckout)
   git(['config', 'user.email', 'upgrade@example.invalid'], revisionCheckout)
+  git(['config', 'maintenance.auto', 'false'], revisionCheckout)
   git(['add', '.'], revisionCheckout)
   git(['commit', '--quiet', '-m', 'pre-dist revision'], revisionCheckout)
   const preDistCommit = git(['rev-parse', 'HEAD'], revisionCheckout)
