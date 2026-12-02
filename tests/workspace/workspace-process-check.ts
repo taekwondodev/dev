@@ -149,21 +149,35 @@ try {
         })
         const linked = join(root, 'linked')
         await exec('git', ['-C', cwd, 'worktree', 'add', '--quiet', '--detach', linked, 'HEAD'])
-        await assert.rejects(validatePath(join(linked, 'tracked.txt')), error => {
-          const message = String((error as Error).message)
-          return (
-            /another worktree of this repository/.test(message) &&
-            message.includes(`instead: ${join(cwd, 'tracked.txt')}`)
-          )
-        })
-        await assert.rejects(validatePath(join(linked, 'new', 'file.txt')), error => {
-          const message = String((error as Error).message)
-          return (
-            /another worktree of this repository/.test(message) &&
-            message.includes('new/file.txt does not exist in the current checkout') &&
-            message.includes(`write ${join(cwd, 'new', 'file.txt')}`)
-          )
-        })
+        const nestedLinked = join(cwd, '.dev', 'worktrees', 'nested')
+        await mkdir(join(cwd, '.dev', 'worktrees'), { recursive: true })
+        await exec('git', [
+          '-C',
+          cwd,
+          'worktree',
+          'add',
+          '--quiet',
+          '--detach',
+          nestedLinked,
+          'HEAD',
+        ])
+        for (const worktree of [linked, nestedLinked]) {
+          await assert.rejects(validatePath(join(worktree, 'tracked.txt')), error => {
+            const message = String((error as Error).message)
+            return (
+              /another worktree of this repository/.test(message) &&
+              message.includes(`instead: ${join(cwd, 'tracked.txt')}`)
+            )
+          })
+          await assert.rejects(validatePath(join(worktree, 'new', 'file.txt')), error => {
+            const message = String((error as Error).message)
+            return (
+              /another worktree of this repository/.test(message) &&
+              message.includes('new/file.txt does not exist in the current checkout') &&
+              message.includes(`write ${join(cwd, 'new', 'file.txt')}`)
+            )
+          })
+        }
         await writeFile(join(outside, 'HEAD'), 'ordinary configuration')
         await mkdir(join(outside, 'refs'))
         assert.equal((await validatePath(join(outside, 'file.txt'))).kind, 'external')
@@ -196,8 +210,16 @@ try {
           await assert.rejects(validatePath(path), /traverse/)
         assert.ok(!existsSync(join(outside, 'file.txt')))
         await link(join(cwd, 'tracked.txt'), join(cwd, 'hardlink.txt'))
-        await mkdir(join(cwd, 'nested', '.git'), { recursive: true })
-        await assert.rejects(validatePath('nested/file.txt'), /unrecognized \.git entry/)
+        for (const stray of [join(cwd, 'nested'), join(linked, 'stray-git')]) {
+          await mkdir(join(stray, '.git'), { recursive: true })
+          await assert.rejects(validatePath(join(stray, 'file.txt')), error => {
+            const message = String((error as Error).message)
+            return (
+              message.includes(`unrecognized .git entry (${stray})`) &&
+              message.includes('remove or move that .git entry, or write a path outside it')
+            )
+          })
+        }
         const nestedClone = join(cwd, 'nested-clone')
         await exec('git', ['init', '--quiet', nestedClone])
         assert.deepEqual(await validatePath('nested-clone/file.txt'), {

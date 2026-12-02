@@ -464,6 +464,10 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
           assert.equal(readFileSync(path, 'utf8'), 'two')
         }
         assert.ok(!existsSync(join(fixture.repository, 'foreign.txt')))
+        assert.match(
+          scriptResults(writer.view).result('foreign').text,
+          /write did not run: Write destination is in another worktree of this repository/
+        )
         const reader = await owner.run({
           taskId: 'external-native-reader',
           access: 'read-only',
