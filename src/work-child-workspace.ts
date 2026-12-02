@@ -58,7 +58,11 @@ export const childWorkspaceExtension =
             const destination = yield* Effect.try({
               try: () =>
                 classifyWriteDestination(scope, grant.cwd, decodeWriteOperand(event.input)),
-              catch: cause => new WorkspaceError({ outcome: 'invalid', message: errorText(cause) }),
+              catch: cause =>
+                new WorkspaceError({
+                  outcome: 'invalid',
+                  message: `${event.toolName} did not run: ${errorText(cause)}`,
+                }),
             })
             yield* destination.kind === 'foreign'
               ? checkWorkspace({ kind: 'foreign-write', checkout: destination.checkout })

@@ -3,7 +3,7 @@ import { join, relative, resolve, sep } from 'node:path'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
 import { blocked, invalid } from './workspace-domain.ts'
-import { isWithin, lstatIfExists } from './workspace-platform.ts'
+import { lstatIfExists } from './workspace-platform.ts'
 import { errorText, systemErrorName } from './error-text.ts'
 import { native } from './native.ts'
 import { gitResult } from './workspace-git.ts'
@@ -49,26 +49,51 @@ export type WriteDestination =
       readonly checkout: string
     }
 
-const gitCommonIdentity = (checkout: string): { readonly dev: bigint; readonly ino: bigint } => {
-  const git = gitResult(checkout, ['rev-parse', '--path-format=absolute', '--git-common-dir'])
+interface GitCheckoutIdentity {
+  readonly dev: bigint
+  readonly ino: bigint
+  readonly toplevel: string
+}
+
+const gitCheckoutIdentity = (checkout: string): GitCheckoutIdentity => {
+  const git = gitResult(checkout, [
+    'rev-parse',
+    '--path-format=absolute',
+    '--git-common-dir',
+    '--show-toplevel',
+  ])
   if (git.status !== 0) invalid(`Cannot inspect Git repository identity: ${checkout}`)
+  const [commonDir, toplevel, extra] = git.stdout.replace(/\r?\n$/, '').split('\n')
+  if (
+    commonDir === undefined ||
+    toplevel === undefined ||
+    extra !== undefined ||
+    commonDir.length === 0 ||
+    toplevel.length === 0
+  )
+    invalid(`Cannot inspect Git repository identity: ${checkout}`)
   try {
-    const info = statSync(realpathSync.native(git.stdout.trim()), { bigint: true })
-    return { dev: BigInt.asUintN(32, info.dev), ino: info.ino }
+    const info = statSync(realpathSync.native(commonDir), { bigint: true })
+    return {
+      dev: BigInt.asUintN(32, info.dev),
+      ino: info.ino,
+      toplevel: realpathSync.native(toplevel),
+    }
   } catch (cause) {
     return invalid(`Cannot inspect Git repository identity: ${checkout}: ${errorText(cause)}`)
   }
 }
 
-const sameRepository = (checkout: string, other: string): boolean => {
-  const bound = gitCommonIdentity(checkout)
-  const foreign = gitCommonIdentity(other)
-  return bound.dev === foreign.dev && bound.ino === foreign.ino
-}
-
-const refuseSameRepository = (checkout: string, foreignRoot: string, path: string): never => {
-  if (isWithin(checkout, foreignRoot))
-    return invalid(`Write destination is under an unrecognized .git entry: ${foreignRoot}`)
+const refuseSameRepository = (
+  checkout: string,
+  foreignRoot: string,
+  foreignToplevel: string,
+  path: string
+): never => {
+  if (foreignToplevel !== foreignRoot)
+    return invalid(
+      `Write destination is under an unrecognized .git entry (${foreignRoot}); remove or move that .git entry, or write a path outside it`
+    )
   const relativePath = relative(foreignRoot, path)
   const equivalent = join(checkout, relativePath)
   const existing = lstatIfExists(equivalent)
@@ -143,8 +168,15 @@ export const classifyWriteDestination = (
     }
   }
   if (inspected.foreignCheckout !== undefined) {
-    if (sameRepository(inspected.checkout, inspected.foreignCheckout))
-      refuseSameRepository(inspected.checkout, inspected.foreignCheckout, inspected.path)
+    const bound = gitCheckoutIdentity(inspected.checkout)
+    const foreign = gitCheckoutIdentity(inspected.foreignCheckout)
+    if (bound.dev === foreign.dev && bound.ino === foreign.ino)
+      refuseSameRepository(
+        inspected.checkout,
+        inspected.foreignCheckout,
+        foreign.toplevel,
+        inspected.path
+      )
     return {
       kind: 'foreign',
       operand: absolute,
