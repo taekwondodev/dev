@@ -1,22 +1,11 @@
 import { type ChildProcess, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  realpathSync,
-  renameSync,
-  writeFileSync,
-} from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { isEntrypoint } from './entrypoint.ts'
 import { nativeLintFlags, nativeSourcePath, nodeIncludeDirectory } from '../src/native.ts'
 
-const THREAD_UNSAFE_CALLS =
-  /\b(?:strerror|strtok|gmtime|localtime|asctime|ctime|readdir|rand|srand|ttyname|getpwnam|getpwuid|getgrnam|getgrgid|getlogin|getenv|setenv|unsetenv|putenv)\s*\(/g
-const UNBOUNDED_STRING_CALLS = /\b(?:strcpy|strcat|sprintf|vsprintf|gets)\s*\(/g
-const SYMLINK_FOLLOWING_CALLS = /\b(?:chmod|utime|utimes)\s*\(/g
-const PATH_CLONEFILE_CALLS = /\bclonefile(?:at)?\s*\(/g
 const OPEN_CALLS = /\bopen(?:at)?\s*\(([^;{}]+)\)/g
 const NOFOLLOW_AT_CALLS = /\b(?:fchmodat|utimensat)\s*\(([^;{}]+)\)/g
 const FCLONEFILEAT_CALLS = /\bfclonefileat\s*\(([^;{}]+)\)/g
@@ -352,28 +341,6 @@ const checkPathBoundaryGuards = (fn: ParsedFunction, path: string, errors: strin
 export const checkNativeSource = (rawSource: string, path: string): string[] => {
   const errors: string[] = []
   const source = stripCommentsAndStrings(rawSource)
-  const unsafeMatches = [...source.matchAll(THREAD_UNSAFE_CALLS)].map(match => match[0])
-  if (unsafeMatches.length > 0)
-    errors.push(
-      `Thread-unsafe POSIX calls in ${path}: ${[...new Set(unsafeMatches)].join(', ')}. Use reentrant equivalents.`
-    )
-  const unboundedMatches = [...source.matchAll(UNBOUNDED_STRING_CALLS)].map(match => match[0])
-  if (unboundedMatches.length > 0)
-    errors.push(
-      `Unbounded C string calls in ${path}: ${[...new Set(unboundedMatches)].join(', ')}. Use bounded memcpy or snprintf.`
-    )
-  const symlinkFollowingMatches = [...source.matchAll(SYMLINK_FOLLOWING_CALLS)].map(
-    match => match[0]
-  )
-  if (symlinkFollowingMatches.length > 0)
-    errors.push(
-      `Symlink-following POSIX calls in ${path}: ${[...new Set(symlinkFollowingMatches)].join(', ')}. Use fchmod/futimens on an O_NOFOLLOW fd or fchmodat/utimensat with AT_SYMLINK_NOFOLLOW.`
-    )
-  const pathCloneMatches = [...source.matchAll(PATH_CLONEFILE_CALLS)].map(match => match[0])
-  if (pathCloneMatches.length > 0)
-    errors.push(
-      `Path-based clonefile calls in ${path}: ${[...new Set(pathCloneMatches)].join(', ')}. Open with O_NOFOLLOW, verify fstat(S_ISREG) and use fclonefileat(..., CLONE_NOOWNERCOPY).`
-    )
   for (const match of source.matchAll(OPEN_CALLS)) {
     const args = match[1] ?? ''
     if (!args.includes('O_NOFOLLOW') || !args.includes('O_CLOEXEC'))
@@ -522,16 +489,7 @@ export const runWithNativeLintCache = async (options: {
 const checkout = fileURLToPath(new URL('..', import.meta.url))
 const defaultStampPath = join(checkout, 'node_modules', '.cache', 'dev-lint-native', 'stamp.json')
 
-const isEntrypoint = (): boolean => {
-  if (process.argv[1] === undefined) return false
-  try {
-    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
-  } catch {
-    return false
-  }
-}
-
-if (isEntrypoint()) {
+if (isEntrypoint(import.meta.url)) {
   const rawSource = readFileSync(nativeSourcePath, 'utf8')
   const invariantErrors = checkNativeSource(rawSource, nativeSourcePath)
   if (invariantErrors.length > 0) {

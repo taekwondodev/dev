@@ -12,6 +12,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
 import { native } from './native.ts'
+import { gitdirPointer } from './workspace-git-env.ts'
 import {
   inDb,
   taskWorkspaces,
@@ -1398,7 +1399,7 @@ const linkedAdminPath = (commonPath: string, target: string): string | undefined
   }
   let pointer: string | undefined
   try {
-    pointer = /^gitdir: ([^\r\n]+)(?:\r?\n)?$/.exec(readFileSync(join(target, '.git'), 'utf8'))?.[1]
+    pointer = gitdirPointer(readFileSync(join(target, '.git'), 'utf8'))
   } catch {}
   if (pointer !== undefined && dirname(pointer) === admins && linksBack(pointer)) return pointer
   const named = join(admins, basename(target))

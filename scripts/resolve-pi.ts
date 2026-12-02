@@ -11,6 +11,7 @@ import {
 } from 'node:fs'
 import { basename, delimiter, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { isEntrypoint } from './entrypoint.ts'
 
 const PI_INSTALLER = 'curl -fsSL https://pi.dev/install.sh | sh'
 const RELEASE_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/
@@ -127,13 +128,4 @@ export const linkPiDeclarationsSync = (): void => {
   symlinkSync(scope, link)
 }
 
-const isEntrypoint = (): boolean => {
-  if (process.argv[1] === undefined) return false
-  try {
-    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
-  } catch {
-    return false
-  }
-}
-
-if (isEntrypoint()) linkPiDeclarationsSync()
+if (isEntrypoint(import.meta.url)) linkPiDeclarationsSync()

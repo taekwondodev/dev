@@ -107,6 +107,7 @@ import {
 import { SWITCH_REQUESTED, switchNotRequested, type SwitchRequest } from './workspace-model-text.ts'
 import type { BrowserOwnerError, makeOwnerBootstrap } from './web-browser-owner.ts'
 import { errorText } from './error-text.ts'
+import { gitArguments, gitEnvironment } from './workspace-git-env.ts'
 import { RUN_CANCELLED } from './work-model-text.ts'
 import {
   extractRedirectTargets,
@@ -403,13 +404,6 @@ const GIT_ARTIFACT_TIMEOUT_MS = 15000
 const EMPTY_SHA256 = createHash('sha256').update('').digest('hex')
 const PROGRESS_PERSIST_INTERVAL_MS = 10_000
 
-const gitArtifactEnv = (): NodeJS.ProcessEnv => ({
-  ...process.env,
-  GIT_OPTIONAL_LOCKS: '0',
-  GIT_TERMINAL_PROMPT: '0',
-  GIT_NO_LAZY_FETCH: '1',
-})
-
 const runGitStream = <A>(
   cwd: string,
   args: readonly string[],
@@ -429,8 +423,8 @@ const runGitStream = <A>(
     }
     let child: ChildProcess
     try {
-      child = spawn('git', ['--no-pager', '-c', 'core.hooksPath=/dev/null', '-C', cwd, ...args], {
-        env: gitArtifactEnv(),
+      child = spawn('git', gitArguments(['-C', cwd, ...args]), {
+        env: gitEnvironment(),
         stdio: ['ignore', 'pipe', 'ignore'],
       })
     } catch (cause) {

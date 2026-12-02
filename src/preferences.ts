@@ -23,6 +23,7 @@ import * as Schema from 'effect/Schema'
 import { INSTALLATION_ROOT } from './installation-root.ts'
 import { errorText } from './error-text.ts'
 import { acquireExclusiveLock } from './runtime-coordination.ts'
+import { gitDiscoveryOverridden, gitdirPointer } from './workspace-git-env.ts'
 
 export class PreferencesError extends Schema.TaggedError<
   PreferencesError,
@@ -99,25 +100,6 @@ type GitInspection =
   | { readonly kind: 'repo'; readonly root: string; readonly commonDir: string }
   | { readonly kind: 'none' }
 
-const GIT_DISCOVERY_ENV_VARS = [
-  'GIT_DIR',
-  'GIT_WORK_TREE',
-  'GIT_COMMON_DIR',
-  'GIT_CEILING_DIRECTORIES',
-  'GIT_DISCOVERY_ACROSS_FILESYSTEM',
-  'GIT_OBJECT_DIRECTORY',
-  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
-  'GIT_CONFIG',
-  'GIT_CONFIG_GLOBAL',
-  'GIT_CONFIG_SYSTEM',
-  'GIT_CONFIG_NOSYSTEM',
-  'GIT_CONFIG_PARAMETERS',
-  'GIT_CONFIG_COUNT',
-] as const
-
-const hasGitEnvOverride = (): boolean =>
-  GIT_DISCOVERY_ENV_VARS.some(name => process.env[name] !== undefined)
-
 const canonicalMatches = (path: string): boolean => {
   try {
     return realpathSync(path) === path
@@ -132,7 +114,7 @@ const readErrorCode = (cause: unknown): string | undefined =>
     : undefined
 
 const inspectGitDirectory = (cwd: string): GitInspection | undefined => {
-  if (hasGitEnvOverride()) return undefined
+  if (gitDiscoveryOverridden()) return undefined
   const resolved = resolve(cwd)
   if (!canonicalMatches(resolved)) return undefined
   let current = resolved
@@ -158,8 +140,7 @@ const inspectGitDirectory = (cwd: string): GitInspection | undefined => {
         } catch {
           return undefined
         }
-        const match = /^gitdir:\s*([^\r\n]+)(?:\r?\n)?$/.exec(content)
-        const target = match?.[1]?.trim()
+        const target = gitdirPointer(content)?.trim()
         if (target === undefined || target.length === 0) return undefined
         const gitDir = resolve(current, target)
         if (!canonicalMatches(gitDir) || !existsSync(join(gitDir, 'HEAD'))) return undefined
