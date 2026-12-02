@@ -2483,6 +2483,7 @@ try {
         const primaryViews = (await isoLifecycle.inspect({ cwd: isoRepo })).filter(
           view => view.origin === 'pre-existing'
         )
+        assert.equal(primaryViews.length, 1, 'the pre-existing checkout is still listed')
         assert.ok(
           primaryViews.every(view => view.reservationId === undefined),
           'explicit isolation never reserved the pre-existing checkout'

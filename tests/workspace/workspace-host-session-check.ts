@@ -2834,7 +2834,11 @@ try {
       const preExisting = (await lifecycle.inspect({ cwd: isoRepo })).filter(
         view => view.origin === 'pre-existing'
       )
-      assert.ok(preExisting.every(view => view.reservationId === undefined))
+      assert.equal(preExisting.length, 1, 'the pre-existing checkout is still listed')
+      assert.ok(
+        preExisting.every(view => view.reservationId === undefined),
+        'explicit isolation never reserved the pre-existing checkout'
+      )
 
       const newBranchManager = pi.SessionManager.create(isoRepo, isoSessionDir)
       const newBranchFile = newBranchManager.getSessionFile()
@@ -2873,6 +2877,7 @@ try {
           IN_MEMORY_POLL
         )
         await newBranchOpened.runtime.session.waitForIdle()
+        assert.equal(newBranchScript.calls(), 2, 'one switch, then one continuation turn')
         assert.equal(
           git(['symbolic-ref', '--short', 'HEAD'], newBranchOpened.runtime.cwd).trim(),
           'fix/from-pr-423'
@@ -2907,12 +2912,14 @@ try {
         const { offline: cancelOffline } = await offlineScript('host-artifacts-cancel', [
           [toolCall('art-cancel', 'workspace', { action: 'artifacts' })],
         ])
+        const cancelDialog = interactive(() => undefined)
         const cancelOpened = await openLeadHost({
           lifecycle: artLifecycle.effect,
           attachment: cancelAttached.effect,
           manager: cancelManager,
           offline: cancelOffline,
           cwd: lead,
+          ui: cancelDialog.ui,
           extensions: [
             {
               name: 'cancel-artifacts-switch',
@@ -2924,12 +2931,20 @@ try {
         })
         try {
           await cancelOpened.runtime.session.prompt('Try artifacts when switch is cancelled.')
+          await cancelOpened.runtime.session.waitForIdle()
           await waitFor(
-            'cancelled artifacts switch settles',
-            () => (cancelOpened.host.isParked() ? undefined : true),
+            'the cancelled artifacts switch to be reported',
+            () =>
+              cancelDialog.notices.includes(
+                'Checkout switch cancelled. Still using the previous checkout.'
+              )
+                ? true
+                : undefined,
             IN_MEMORY_POLL
           )
-          await cancelOpened.runtime.session.waitForIdle()
+          const cancelReply = toolResults(cancelOpened.runtime)('art-cancel')
+          assert.equal(cancelReply.isError, false, cancelReply.text)
+          assert.match(cancelReply.text, /"artifacts":"switch-requested"/)
           assert.equal(resolve(cancelOpened.runtime.cwd), resolve(lead))
           assert.equal(
             existsSync(join(artAuthorityRoot, 'artifacts')),

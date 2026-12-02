@@ -649,9 +649,3 @@ export const addManagedWorktree = (
   }
   return { git: created, head: { kind: 'detached', commit: plan.commit } }
 }
-
-export const addDetachedWorktree = (
-  source: GitWorkspace,
-  destination: string,
-  commit: string
-): GitWorkspace => addManagedWorktree(source, destination, { mode: 'detached', commit }).git
