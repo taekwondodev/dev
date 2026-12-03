@@ -332,6 +332,7 @@ const guardLeadRuntime = (
   guardRuntimeProperty(runtime, 'sendMessage', () => () => undefined, scope)
   guardRuntimeProperty(runtime, 'sendUserMessage', () => () => undefined, scope)
   guardRuntimeProperty(runtime, 'appendEntry', () => () => undefined, scope)
+  guardRuntimeProperty(runtime, 'appendUsage', () => () => undefined, scope)
   guardRuntimeProperty(runtime, 'setSessionName', () => () => undefined, scope)
   guardRuntimeProperty(runtime, 'setLabel', () => () => undefined, scope)
   guardRuntimeProperty(runtime, 'setModel', () => () => Promise.resolve(false), scope)

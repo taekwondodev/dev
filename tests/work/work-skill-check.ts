@@ -76,6 +76,7 @@ try {
       "  let widened = 'not-run'",
       "  pi.on('session_start', () => {",
       "    pi.setActiveTools([...pi.getActiveTools(), 'provider_tool', 'bash', 'write'])",
+      "    pi.appendUsage({ kind: 'ext_fixture', provider: model.provider, model: model.model, usage, note: 'session_start' })",
       "    widened = pi.getActiveTools().sort().join(',')",
       '  })',
       "  pi.on('session_shutdown', () => {",
@@ -229,7 +230,7 @@ try {
         }
       ),
       claim(
-        'a read-only child completes turns on a model from a Lead-forwarded user provider extension without inheriting tools, forwarding .pi/ project providers, mutating Lead tools, or unregistering Lead providers on child exit',
+        'a read-only child completes turns on a model from a Lead-forwarded user provider extension without inheriting tools, forwarding .pi/ project providers, mutating Lead tools or usage, or unregistering Lead providers on child exit',
         async () => {
           const installed = await loadInstalledPi()
           const projectExtDir = join(fixture.repository, '.pi', 'extensions')
@@ -275,6 +276,10 @@ try {
           await leadSession.bindExtensions({ mode: 'json' })
           leadSession.setActiveToolsByName(['read'])
           const leadToolsBefore = leadSession.getActiveToolNames().toSorted()
+          const leadUsageBefore = leadSession.sessionManager
+            .getEntries()
+            .filter(entry => entry.type === 'usage').length
+          assert.equal(leadUsageBefore, 1, 'Lead session_start appends its own usage entry')
           const loadedExtensions = leadServices.resourceLoader.getExtensions().extensions
           const preview = forwarder.forChild(
             loadedExtensions,
@@ -310,6 +315,12 @@ try {
               leadSession.getActiveToolNames().toSorted(),
               leadToolsBefore,
               'child session_start must not mutate Lead active tools'
+            )
+            assert.equal(
+              leadSession.sessionManager.getEntries().filter(entry => entry.type === 'usage')
+                .length,
+              leadUsageBefore,
+              'child session_start must not append usage entries to Lead'
             )
             const second = await providerOwner.run({
               taskId: 'extension-model-2',
