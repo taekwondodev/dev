@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { cpSync, existsSync, renameSync } from 'node:fs'
+import { existsSync, renameSync, symlinkSync } from 'node:fs'
 import {
   chmod,
   link,
@@ -81,7 +81,7 @@ const initCheckout = async (path: string): Promise<void> => {
 }
 const replaceCheckout = (path: string): void => {
   renameSync(path, `${path}.replaced`)
-  cpSync(`${path}.replaced`, path, { recursive: true })
+  symlinkSync(`${path}.replaced`, path)
 }
 const root = await realpath(await mkdtemp(join(tmpdir(), 'dev-workspace-process-')))
 const { claim, passed } = makeClaims()
@@ -1063,7 +1063,7 @@ try {
         let descendant: number | undefined
         try {
           await replaced.shell.operations.exec(
-            `mv "$PWD" "$PWD.replaced" && cp -R "$PWD.replaced" "$PWD" && { sleep 30 & printf "$!" > ${JSON.stringify(pidFile)}; }`,
+            `mv "$PWD" "$PWD.replaced" && ln -s "$PWD.replaced" "$PWD" && { sleep 30 & printf "$!" > ${JSON.stringify(pidFile)}; }`,
             replaced.checkout,
             silent
           )

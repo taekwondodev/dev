@@ -216,53 +216,6 @@ try {
     }
   )
   await claim(
-    'observeDirectories validates canonical real directories and rejects non-directories, symlinks, noncanonical paths and missing targets',
-    async () => {
-      const { native } = await import('../src/native.ts')
-      const directory = join(root, 'observe')
-      const childDir = join(directory, 'nested')
-      mkdirSync(childDir, { recursive: true, mode: 0o700 })
-      const observed = native().observeDirectories([directory, childDir])
-      if ('kind' in observed) throw new Error(`unexpected error: ${JSON.stringify(observed)}`)
-      assert.equal(observed.length, 2)
-      const checkObserved = (index: number, target: string) => {
-        const stat = lstatSync(target, { bigint: true })
-        const tuple = observed[index]
-        if (tuple === undefined) throw new Error(`missing tuple at ${index}`)
-        assert.equal(tuple[0], String(stat.dev))
-        assert.equal(tuple[1], String(stat.ino))
-        assert.match(tuple[2], /^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$/)
-      }
-      checkObserved(0, directory)
-      checkObserved(1, childDir)
-      const regularFile = join(directory, 'plain.txt')
-      writeFileSync(regularFile, 'plain')
-      assert.deepEqual(native().observeDirectories([directory, regularFile]), {
-        kind: 'not-directory',
-        index: 1,
-      })
-      const dirLink = join(directory, 'dir-link')
-      symlinkSync(childDir, dirLink)
-      assert.deepEqual(native().observeDirectories([dirLink]), {
-        kind: 'not-directory',
-        index: 0,
-      })
-      const nestedViaLink = join(dirLink, 'leaf')
-      mkdirSync(join(childDir, 'leaf'))
-      assert.deepEqual(native().observeDirectories([nestedViaLink]), {
-        kind: 'noncanonical',
-        index: 0,
-      })
-      assert.deepEqual(native().observeDirectories([`${childDir}/`]), {
-        kind: 'noncanonical',
-        index: 0,
-      })
-      const missing = native().observeDirectories([join(directory, 'missing-dir')])
-      assert.ok('kind' in missing && missing.kind === 'unavailable' && missing.index === 0)
-    }
-  )
-
-  await claim(
     'verifySqliteFiles enforces parent privacy, regular single-link files, private sidecars and exact uid validation',
     async () => {
       const { native } = await import('../src/native.ts')
@@ -919,6 +872,63 @@ try {
       writeFileSync(join(adminDir, 'HEAD'), 'ref: refs/heads/wt1\n')
       writeFileSync(join(wtDir, '.git'), 'gitdir: /nonexistent/path\n')
       assert.equal(native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir), null)
+      writeFileSync(join(wtDir, '.git'), `gitdir: ${adminDir}\n`)
+      assert.equal(
+        native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir),
+        updatedLinks
+      )
+      const linkRepo = join(root, 'git-links-repo-alias')
+      symlinkSync(repoDir, linkRepo)
+      assert.equal(
+        native().verifyGitWorkspaceLinks(linkRepo, join(linkRepo, '.git'), join(linkRepo, '.git')),
+        null
+      )
+      const linkRoot = join(root, 'git-links-root-alias')
+      symlinkSync(root, linkRoot)
+      const viaAncestorLink = join(linkRoot, 'git-links-repo')
+      assert.equal(
+        native().verifyGitWorkspaceLinks(
+          viaAncestorLink,
+          join(viaAncestorLink, '.git'),
+          join(viaAncestorLink, '.git')
+        ),
+        null
+      )
+      assert.equal(
+        native().verifyGitWorkspaceLinks(
+          `${repoDir}/`,
+          join(repoDir, '.git'),
+          join(repoDir, '.git')
+        ),
+        null
+      )
+      const regularFile = join(root, 'git-links-not-dir')
+      writeFileSync(regularFile, 'plain\n')
+      assert.equal(
+        native().verifyGitWorkspaceLinks(regularFile, join(repoDir, '.git'), join(repoDir, '.git')),
+        null
+      )
+      assert.equal(native().verifyGitWorkspaceLinks(wtDir, regularFile, adminDir), null)
+      assert.equal(
+        native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), regularFile),
+        null
+      )
+      const linkCheckout = join(root, 'git-links-checkout-alias')
+      symlinkSync(wtDir, linkCheckout)
+      assert.equal(
+        native().verifyGitWorkspaceLinks(linkCheckout, join(repoDir, '.git'), adminDir),
+        null
+      )
+      assert.equal(
+        native().verifyGitWorkspaceLinks(`${wtDir}/`, join(repoDir, '.git'), adminDir),
+        null
+      )
+      const linkCommon = join(root, 'git-links-common-alias')
+      symlinkSync(join(repoDir, '.git'), linkCommon)
+      assert.equal(native().verifyGitWorkspaceLinks(wtDir, linkCommon, adminDir), null)
+      const linkAdmin = join(root, 'git-links-admin-alias')
+      symlinkSync(adminDir, linkAdmin)
+      assert.equal(native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), linkAdmin), null)
       rmSync(join(wtDir, '.git'))
       execFileSync('mkfifo', [join(wtDir, '.git')])
       assert.equal(native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir), null)
@@ -953,7 +963,7 @@ try {
       mkdirSync(probeDir, { mode: 0o700 })
       const probeDb = join(probeDir, 'db.sqlite')
       writeFileSync(probeDb, '', { mode: 0o600 })
-      assert.equal(Array.isArray(ubsan.observeDirectories([probeDir])), true)
+      assert.equal(ubsan.verifyGitWorkspaceLinks(probeDir, probeDir, probeDir), null)
       assert.equal(ubsan.verifySqliteFiles(probeDb, process.geteuid?.() ?? 0, probeDir).ok, true)
       assert.equal(ubsan.verifySqliteSidecars(probeDb, process.geteuid?.() ?? 0), null)
       assert.ok(ubsan.processTable().length > 0)

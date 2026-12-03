@@ -100,13 +100,13 @@ const sourcePresence = Effect.fnUntraced(function* (
     return { source, namespaceRoot, paths, inside: isWithin(paths.worktrees, source) }
   })
   if (!checked.inside) return () => {}
-  const [{ WorkspaceAuthority }, { getWorkspace }, { observePhysicalIdentity }] =
+  const [{ WorkspaceAuthority }, { getWorkspace }, { assertCanonicalDirectory }] =
     yield* Effect.tryPromise({
       try: () =>
         Promise.all([
           import('./workspace-authority.ts'),
           import('./workspace-records.ts'),
-          import('./workspace-identity.ts'),
+          import('./workspace-platform.ts'),
         ]),
       catch: toCoordinationError,
     })
@@ -121,20 +121,12 @@ const sourcePresence = Effect.fnUntraced(function* (
       })
     }
     const root = join(paths.worktrees, repository, workspace)
-    const before = lstatSync(root, { bigint: true })
     let release: GateRelease | undefined
     try {
       if (authority.inspectExisting() === undefined)
         throw new CoordinationError({ message: "Dev's checkout records are unavailable" })
       release = acquirePathGates(authority.paths, root, 'reader').use
-      const after = observePhysicalIdentity(root)
-      if (
-        BigInt.asUintN(32, before.dev) !== BigInt(after.device) ||
-        String(before.ino) !== after.identity.inode
-      )
-        throw new CoordinationError({
-          message: 'The worktree dev is installed in changed during startup',
-        })
+      assertCanonicalDirectory(root)
       const db = authority.openShard(repository)
       try {
         const recorded = getWorkspace(db, workspace)
@@ -142,9 +134,7 @@ const sourcePresence = Effect.fnUntraced(function* (
           recorded === undefined ||
           recorded.status !== 'ready' ||
           recorded.origin !== 'managed' ||
-          recorded.path !== root ||
-          recorded.physical.volumeUuid !== after.identity.volumeUuid ||
-          recorded.physical.inode !== after.identity.inode
+          recorded.path !== root
         )
           throw new CoordinationError({
             message: "The worktree dev is installed in no longer matches dev's record",

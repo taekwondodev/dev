@@ -25,7 +25,6 @@
 #include <sys/vnode.h>
 #include <time.h>
 #include <unistd.h>
-#include <uuid/uuid.h>
 
 static uint64_t dev_to_u64(dev_t dev) {
   return (uint64_t)(uint32_t)dev;
@@ -134,11 +133,6 @@ static int take_fd(int *fd) {
 #define PROCESS_READ_ATTEMPTS 8
 #define MAX_INSPECTED_OUTPUT_FILES 64
 #define MAX_PID_FD_BUFFER_BYTES (16U * 1024U * 1024U)
-
-typedef struct {
-  uint32_t length;
-  uuid_t uuid;
-} VolumeUuidReply;
 
 typedef struct {
   int fd;
@@ -340,31 +334,6 @@ static napi_value text(napi_env env, const char *value) {
   return result;
 }
 
-static napi_value make_observe_error(
-    napi_env env, const char *kind, uint32_t index, const char *message) {
-  napi_value object;
-  napi_value kind_value = text(env, kind);
-  if (kind_value == NULL) return NULL;
-  napi_value index_value;
-  REQUIRE(napi_create_uint32(env, index, &index_value));
-  REQUIRE(napi_create_object(env, &object));
-  REQUIRE(napi_set_named_property(env, object, "kind", kind_value));
-  REQUIRE(napi_set_named_property(env, object, "index", index_value));
-  if (message != NULL) {
-    napi_value msg_value = text(env, message);
-    if (msg_value == NULL) return NULL;
-    REQUIRE(napi_set_named_property(env, object, "message", msg_value));
-  }
-  return object;
-}
-
-static napi_value make_observe_unavailable(
-    napi_env env, uint32_t index, const char *call, int code) {
-  char message[256];
-  format_errno(message, sizeof message, call, code);
-  return make_observe_error(env, "unavailable", index, message);
-}
-
 static napi_value make_verify_error(napi_env env, const char *kind, const char *target) {
   napi_value object;
   napi_value ok_value;
@@ -378,99 +347,6 @@ static napi_value make_verify_error(napi_env env, const char *kind, const char *
   REQUIRE(napi_set_named_property(env, object, "kind", kind_value));
   REQUIRE(napi_set_named_property(env, object, "target", target_value));
   return object;
-}
-
-static napi_value observe_directories(napi_env env, napi_callback_info info) {
-  size_t argc = 1;
-  napi_value argv[1];
-  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1)
-    return reject(env, "A path array is required");
-  bool is_array = false;
-  REQUIRE(napi_is_array(env, argv[0], &is_array));
-  if (!is_array) return reject(env, "A path array is required");
-  uint32_t count = 0;
-  REQUIRE(napi_get_array_length(env, argv[0], &count));
-  napi_value results;
-  REQUIRE(napi_create_array_with_length(env, count, &results));
-
-  struct attrlist request;
-  memset(&request, 0, sizeof request);
-  request.bitmapcount = ATTR_BIT_MAP_COUNT;
-  request.volattr = ATTR_VOL_INFO | ATTR_VOL_UUID;
-
-  for (uint32_t index = 0; index < count; index += 1) {
-    napi_value item;
-    REQUIRE(napi_get_element(env, argv[0], index, &item));
-    char path[PATH_MAX];
-    napi_value failure;
-    if (!read_string(env, item, path, &failure)) return failure;
-
-    struct stat before;
-    if (lstat(path, &before) != 0)
-      return make_observe_unavailable(env, index, "lstat", errno);
-    if (!S_ISDIR(before.st_mode))
-      return make_observe_error(env, "not-directory", index, NULL);
-
-    SCOPED_FD fd = open_nofollow(path, O_RDONLY | O_DIRECTORY);
-    if (fd < 0)
-      return make_observe_unavailable(env, index, "open", errno);
-
-    struct stat opened;
-    if (fstat(fd, &opened) != 0)
-      return make_observe_unavailable(env, index, "fstat", errno);
-
-    char resolved_before[PATH_MAX];
-    if (fcntl(fd, F_GETPATH, resolved_before) != 0)
-      return make_observe_unavailable(env, index, "fcntl", errno);
-    if (strcmp(resolved_before, path) != 0)
-      return make_observe_error(env, "noncanonical", index, NULL);
-
-    VolumeUuidReply reply;
-    memset(&reply, 0, sizeof reply);
-    if (fgetattrlist(fd, &request, &reply, sizeof reply, 0) != 0)
-      return make_observe_unavailable(env, index, "fgetattrlist", errno);
-    if (reply.length < sizeof reply || uuid_is_null(reply.uuid))
-      return make_observe_unavailable(env, index, "fgetattrlist", ENOTSUP);
-
-    struct stat after;
-    if (lstat(path, &after) != 0)
-      return make_observe_unavailable(env, index, "lstat", errno);
-    if (!S_ISDIR(after.st_mode))
-      return make_observe_error(env, "not-directory", index, NULL);
-
-    char resolved_after[PATH_MAX];
-    if (fcntl(fd, F_GETPATH, resolved_after) != 0)
-      return make_observe_unavailable(env, index, "fcntl", errno);
-    close(take_fd(&fd));
-
-    if (before.st_dev != opened.st_dev || before.st_ino != opened.st_ino ||
-        after.st_dev != opened.st_dev || after.st_ino != opened.st_ino ||
-        strcmp(resolved_after, path) != 0) {
-      return make_observe_error(env, "changed", index, NULL);
-    }
-
-    char device[32];
-    char inode[32];
-    char uuid[37];
-    snprintf(device, sizeof device, "%llu", (unsigned long long)dev_to_u64(opened.st_dev));
-    snprintf(inode, sizeof inode, "%llu", (unsigned long long)opened.st_ino);
-    uuid_unparse_upper(reply.uuid, uuid);
-
-    napi_value tuple;
-    napi_value device_text = text(env, device);
-    if (device_text == NULL) return NULL;
-    napi_value inode_text = text(env, inode);
-    if (inode_text == NULL) return NULL;
-    napi_value uuid_text = text(env, uuid);
-    if (uuid_text == NULL) return NULL;
-    REQUIRE(napi_create_array_with_length(env, 3, &tuple));
-    REQUIRE(napi_set_element(env, tuple, 0, device_text));
-    REQUIRE(napi_set_element(env, tuple, 1, inode_text));
-    REQUIRE(napi_set_element(env, tuple, 2, uuid_text));
-    REQUIRE(napi_set_element(env, results, index, tuple));
-  }
-
-  return results;
 }
 
 static bool check_sqlite_sidecars(
@@ -2402,6 +2278,14 @@ static bool resolve_git_link_target(const char *base_dir, const char *target, ch
   return realpath(joined, canonical) != NULL;
 }
 
+static bool is_canonical_real_directory(const char *path) {
+  struct stat st;
+  if (lstat(path, &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+  char resolved[PATH_MAX];
+  if (realpath(path, resolved) == NULL) return false;
+  return strcmp(resolved, path) == 0;
+}
+
 static napi_value verify_git_workspace_links(napi_env env, napi_callback_info info) {
   size_t argc = 3;
   napi_value argv[3];
@@ -2417,6 +2301,10 @@ static napi_value verify_git_workspace_links(napi_env env, napi_callback_info in
 
   napi_value null_val;
   REQUIRE(napi_get_null(env, &null_val));
+
+  if (!is_canonical_real_directory(checkout) || !is_canonical_real_directory(common) ||
+      !is_canonical_real_directory(admin))
+    return null_val;
 
   char dotgit[PATH_MAX];
   int dotgit_len = snprintf(dotgit, sizeof dotgit, "%s/.git", checkout);
@@ -4762,7 +4650,6 @@ NAPI_MODULE_INIT() {
     const char *name;
     napi_callback fn;
   } EXPORTS[] = {
-      {"observeDirectories", observe_directories},
       {"verifySqliteFiles", verify_sqlite_files},
       {"verifySqliteSidecars", verify_sqlite_sidecars},
       {"filesystem", filesystem},

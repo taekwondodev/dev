@@ -192,28 +192,9 @@ const createCatalogDatabase = (path: string, namespaceId: WorkspaceId): void => 
 }
 
 const REPOSITORY_ROW =
-  'SELECT id, common_path, volume_uuid, inode, object_format, state, provision_id, revision, payload FROM repositories'
+  'SELECT id, common_path, object_format, state, provision_id, revision, payload FROM repositories'
 const repositoryRow = (db: DatabaseSync, where: string, ...params: string[]): SqlRow | undefined =>
   first(db, `${REPOSITORY_ROW} WHERE ${where}`, ...params)
-const registrationRows = (
-  db: DatabaseSync,
-  repository: GitWorkspace
-): { readonly byPath: SqlRow | undefined; readonly byPhysical: SqlRow | undefined } => {
-  const { volumeUuid, inode } = repository.commonIdentity
-  const matches = rows(
-    db,
-    `${REPOSITORY_ROW} WHERE common_path=? OR (volume_uuid=? AND inode=?)`,
-    repository.commonPath,
-    volumeUuid,
-    inode
-  )
-  return {
-    byPath: matches.find(row => textField(row, 'common_path') === repository.commonPath),
-    byPhysical: matches.find(
-      row => textField(row, 'volume_uuid') === volumeUuid && textField(row, 'inode') === inode
-    ),
-  }
-}
 
 const parseRepositoryCatalogRow = (row: SqlRow): RepositoryCatalogRecord => {
   const value = parseRecord(
@@ -224,8 +205,6 @@ const parseRepositoryCatalogRow = (row: SqlRow): RepositoryCatalogRecord => {
   if (
     value.id !== textField(row, 'id') ||
     value.commonPath !== textField(row, 'common_path') ||
-    value.volumeUuid !== textField(row, 'volume_uuid') ||
-    value.inode !== textField(row, 'inode') ||
     value.objectFormat !== textField(row, 'object_format') ||
     value.state !== textField(row, 'state') ||
     value.provisionId !== textField(row, 'provision_id') ||
@@ -235,10 +214,7 @@ const parseRepositoryCatalogRow = (row: SqlRow): RepositoryCatalogRecord => {
   return value
 }
 const matchesRepository = (record: RepositoryCatalogRecord, repository: GitWorkspace): boolean =>
-  record.commonPath === repository.commonPath &&
-  record.volumeUuid === repository.commonIdentity.volumeUuid &&
-  record.inode === repository.commonIdentity.inode &&
-  record.objectFormat === repository.objectFormat
+  record.commonPath === repository.commonPath && record.objectFormat === repository.objectFormat
 const validateRepositoryRecord = (
   repository: GitWorkspace,
   row: SqlRow
@@ -900,8 +876,6 @@ export class WorkspaceAuthority {
             const values: readonly [string, string][] = [
               ['repository_id', repositoryId],
               ['common_path', repository.commonPath],
-              ['common_volume_uuid', repository.commonIdentity.volumeUuid],
-              ['common_inode', repository.commonIdentity.inode],
               ['object_format', repository.objectFormat],
             ]
             const insert = candidate.prepare('INSERT INTO shard_meta(key, value) VALUES(?, ?)')
@@ -927,11 +901,9 @@ export class WorkspaceAuthority {
       ])
     )
     if (
-      values.size !== 5 ||
+      values.size !== 3 ||
       values.get('repository_id') !== expected.id ||
       values.get('common_path') !== expected.commonPath ||
-      values.get('common_volume_uuid') !== expected.volumeUuid ||
-      values.get('common_inode') !== expected.inode ||
       values.get('object_format') !== expected.objectFormat
     )
       requireReview(`Repository database has the wrong ID or schema: ${expected.id}`)
@@ -967,17 +939,11 @@ export class WorkspaceAuthority {
     let registrationConflict = false
     this.inCatalog(catalog => {
       try {
-        const { byPath, byPhysical } = registrationRows(catalog, repository)
-        if (byPath === undefined && byPhysical !== undefined)
-          requireReview(
-            `Repository common directory has an unrecognized path alias: ${repository.commonPath}`
-          )
+        const byPath = repositoryRow(catalog, 'common_path=?', repository.commonPath)
         if (byPath === undefined) {
           const provisioning: RepositoryCatalogRecord = {
             id: newId(),
             commonPath: repository.commonPath,
-            volumeUuid: repository.commonIdentity.volumeUuid,
-            inode: repository.commonIdentity.inode,
             objectFormat: repository.objectFormat,
             state: 'provisioning',
             provisionId: newId(),
@@ -986,13 +952,11 @@ export class WorkspaceAuthority {
           transaction(catalog, () => {
             statement(
               catalog,
-              `INSERT INTO repositories(id, common_path, volume_uuid, inode, object_format, state, provision_id, revision, payload)
-              VALUES(?,?,?,?,?,'provisioning',?,0,?)`
+              `INSERT INTO repositories(id, common_path, object_format, state, provision_id, revision, payload)
+              VALUES(?,?,?,'provisioning',?,0,?)`
             ).run(
               provisioning.id,
               provisioning.commonPath,
-              provisioning.volumeUuid,
-              provisioning.inode,
               provisioning.objectFormat,
               provisioning.provisionId,
               encode(provisioning)
@@ -1000,8 +964,6 @@ export class WorkspaceAuthority {
           })
           registered = provisioning
         } else {
-          if (byPhysical === undefined || textField(byPath, 'id') !== textField(byPhysical, 'id'))
-            requireReview(`Repository physical identity changed: ${repository.commonPath}`)
           registered = validateRepositoryRecord(repository, byPath)
         }
       } catch (cause) {
@@ -1012,12 +974,8 @@ export class WorkspaceAuthority {
     })
     if (registrationConflict) {
       this.inCatalog(retry => {
-        const { byPath, byPhysical } = registrationRows(retry, repository)
-        if (
-          byPath === undefined ||
-          byPhysical === undefined ||
-          textField(byPath, 'id') !== textField(byPhysical, 'id')
-        )
+        const byPath = repositoryRow(retry, 'common_path=?', repository.commonPath)
+        if (byPath === undefined)
           requireReview(
             `This repository does not match dev's saved record of it: ${repository.commonPath}`
           )

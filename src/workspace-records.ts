@@ -22,13 +22,6 @@ import {
   type WorkspaceOrigin,
 } from './workspace-domain.ts'
 import { canonicalGitWorkspace, type GitWorkspace } from './workspace-git.ts'
-import {
-  FileIdentitySchema,
-  InodeSchema,
-  VolumeUuidSchema,
-  observePhysicalIdentities,
-  type FileIdentity,
-} from './workspace-identity.ts'
 import { canonicalPathSlot } from './workspace-paths.ts'
 import {
   encode,
@@ -55,8 +48,6 @@ const TaskSchema = Schema.Struct({
 export const RepositoryCatalogSchema = Schema.Struct({
   id: WorkspaceId,
   commonPath: Schema.NonEmptyString,
-  volumeUuid: VolumeUuidSchema,
-  inode: InodeSchema,
   objectFormat: Schema.NonEmptyString,
   state: Schema.Literals(['provisioning', 'ready']),
   provisionId: WorkspaceId,
@@ -67,11 +58,8 @@ const WorkspaceSchema = Schema.Struct({
   repositoryId: WorkspaceId,
   path: Schema.NonEmptyString,
   pathKey: Schema.NonEmptyString,
-  physical: FileIdentitySchema,
   gitAdminPath: Schema.NonEmptyString,
-  gitAdmin: FileIdentitySchema,
   commonPath: Schema.NonEmptyString,
-  common: FileIdentitySchema,
   objectFormat: Schema.NonEmptyString,
   origin: WorkspaceOriginSchema,
 
@@ -199,9 +187,6 @@ export const operationRevision = (operation: OperationRecord): number =>
     ? operation.expectedReservationRevision
     : operation.expectedBindingRevision
 const OPEN_PHASES = "('intent','started','unknown','review-required')"
-
-export const sameIdentity = (left: FileIdentity, right: FileIdentity): boolean =>
-  left.volumeUuid === right.volumeUuid && left.inode === right.inode
 
 export const getTask = (db: DatabaseSync, id: string): TaskRecord | undefined => {
   const row = first(db, 'SELECT id, revision, payload FROM tasks WHERE id=?', id)
@@ -653,11 +638,8 @@ export const makeWorkspaceRecord = (
   repositoryId,
   path: git.path,
   pathKey: hash(git.path),
-  physical: git.identity,
   gitAdminPath: git.gitAdminPath,
-  gitAdmin: git.gitAdminIdentity,
   commonPath: git.commonPath,
-  common: git.commonIdentity,
   objectFormat: git.objectFormat,
   origin,
   status: 'ready',
@@ -672,11 +654,8 @@ export const matchesGitWorkspaceIdentity = (
   git: GitWorkspaceIdentity
 ): boolean =>
   record.path === git.path &&
-  sameIdentity(record.physical, git.identity) &&
   record.gitAdminPath === git.gitAdminPath &&
-  sameIdentity(record.gitAdmin, git.gitAdminIdentity) &&
   record.commonPath === git.commonPath &&
-  sameIdentity(record.common, git.commonIdentity) &&
   record.objectFormat === git.objectFormat
 
 export const matchesGitWorkspace = (record: WorkspaceRecord, git: GitWorkspace): boolean =>
@@ -708,31 +687,10 @@ const fastVerifyWorkspaceIdentity = (record: WorkspaceRecord): GitWorkspaceIdent
   if (configStamp === null) return undefined
   if (verifiedConfigStamps.get(record.commonPath) !== `${record.objectFormat}\0${configStamp}`)
     return undefined
-  let observed
-  try {
-    observed = observePhysicalIdentities([record.path, record.commonPath, record.gitAdminPath])
-  } catch (cause) {
-    return requireReview(`Cannot verify checkout ${record.path}: ${errorText(cause)}`)
-  }
-  const [physical, commonPhysical, adminPhysical] = observed
-  if (physical === undefined || commonPhysical === undefined || adminPhysical === undefined)
-    return requireReview(`Cannot verify checkout ${record.path}`)
-  if (
-    !sameIdentity(record.physical, physical.identity) ||
-    !sameIdentity(record.common, commonPhysical.identity) ||
-    !sameIdentity(record.gitAdmin, adminPhysical.identity)
-  )
-    return requireReview(`Checkout path or Git identity was replaced: ${record.path}`)
   return {
     path: record.path,
-    identity: physical.identity,
-    identityDevice: physical.device,
     commonPath: record.commonPath,
-    commonIdentity: commonPhysical.identity,
-    commonDevice: commonPhysical.device,
     gitAdminPath: record.gitAdminPath,
-    gitAdminIdentity: adminPhysical.identity,
-    gitAdminDevice: adminPhysical.device,
     objectFormat: record.objectFormat,
   }
 }

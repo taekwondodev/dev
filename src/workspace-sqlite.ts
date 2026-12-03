@@ -51,24 +51,16 @@ const CATALOG_DDL: readonly SchemaObjectSpec[] = [
     type: 'table',
     name: 'repositories',
     table: 'repositories',
-    columns: 9,
+    columns: 7,
     sql: `CREATE TABLE repositories(
     id TEXT PRIMARY KEY,
     common_path TEXT NOT NULL UNIQUE,
-    volume_uuid TEXT NOT NULL,
-    inode TEXT NOT NULL,
     object_format TEXT NOT NULL,
     state TEXT NOT NULL CHECK(state IN ('provisioning', 'ready')),
     provision_id TEXT NOT NULL,
     revision INTEGER NOT NULL,
     payload TEXT NOT NULL
   ) STRICT`,
-  },
-  {
-    type: 'index',
-    name: 'repositories_by_physical_identity',
-    table: 'repositories',
-    sql: 'CREATE UNIQUE INDEX repositories_by_physical_identity ON repositories(volume_uuid, inode)',
   },
   {
     type: 'table',
