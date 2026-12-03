@@ -36,7 +36,6 @@ import {
 } from './workspace-git.ts'
 import { canonicalPathSlot } from './workspace-paths.ts'
 import {
-  sameIdentity,
   getTask,
   putTask,
   putWorkspace,
@@ -245,12 +244,7 @@ const allocateWorktree = <Result>(
     fsyncPath(createdGit.gitAdminPath, true)
     fsyncParent(createdGit.gitAdminPath)
     const actual = createdGit
-    if (
-      actual.head !== commit ||
-      actual.commonPath !== source.git.commonPath ||
-      actual.commonDevice !== source.git.commonDevice ||
-      !sameIdentity(actual.commonIdentity, source.git.commonIdentity)
-    )
+    if (actual.head !== commit || actual.commonPath !== source.git.commonPath)
       requireReview(`Git did not create the requested worktree: ${destination}`)
     return admitWriter({
       source,

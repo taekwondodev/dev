@@ -15,18 +15,6 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { errorText } from './error-text.ts'
 import { INSTALLATION_ROOT } from './installation-root.ts'
 
-export type DirectoryObservationTuple = readonly [string, string, string]
-
-export interface DirectoryObservationError {
-  readonly kind: 'unavailable' | 'not-directory' | 'noncanonical' | 'changed'
-  readonly index: number
-  readonly message?: string
-}
-
-export type DirectoryObservationsResult =
-  | readonly DirectoryObservationTuple[]
-  | DirectoryObservationError
-
 export type SqliteVerificationResult =
   | { readonly ok: true; readonly identity: string }
   | {
@@ -115,7 +103,6 @@ export interface ProcessFamilyInspection {
 }
 
 export interface DevNative {
-  readonly observeDirectories: (paths: readonly string[]) => DirectoryObservationsResult
   readonly verifySqliteFiles: (
     path: string,
     uid: number,

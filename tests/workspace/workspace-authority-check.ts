@@ -2,7 +2,6 @@ import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
 import {
   chmodSync,
-  cpSync,
   existsSync,
   mkdirSync,
   realpathSync,
@@ -13,7 +12,6 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
 import * as Effect from 'effect/Effect'
 import * as Stream from 'effect/Stream'
 import {
@@ -40,7 +38,6 @@ import {
   moduleUrl,
   processExecution,
   ready,
-  srcSpecifier,
   startProcessUse,
 } from './workspace-authority-check-support.ts'
 
@@ -87,79 +84,11 @@ const authorizeRead = async (
     await owner.close()
   }
 }
-const replaceDirectoryAtSamePath = (path: string) => {
+const replaceDirectoryWithSymlink = (path: string) => {
   const backup = `${path}.original`
   renameSync(path, backup)
-  cpSync(backup, path, { recursive: true })
+  symlinkSync(backup, path)
 }
-const deviceObserver = join(sandbox, 'simulated-device.mjs')
-writeFileSync(
-  deviceObserver,
-  `import fs from 'node:fs'
-import { syncBuiltinESMExports } from 'node:module'
-import { resolve, sep } from 'node:path'
-import { native } from ${srcSpecifier('native.ts')}
-const addon = native()
-const applies = path => {
-  const base = process.env.DEV_IDENTITY_PATH
-  const resolved = resolve(String(path))
-  return base !== undefined && (resolved === base || resolved.startsWith(base + sep))
-}
-const observe = original => (path, options) => {
-  const result = original(path, options)
-  if (result === undefined || result === null) return result
-  if (!applies(path)) return result
-  const device = process.env.DEV_IDENTITY_DEVICE
-  return new Proxy(result, {
-    get(target, property) {
-      if (property === 'dev' && device !== undefined)
-        return typeof target.dev === 'bigint' ? BigInt(device) : Number(device)
-      return Reflect.get(target, property, target)
-    }
-  })
-}
-fs.statSync = observe(fs.statSync)
-fs.lstatSync = observe(fs.lstatSync)
-const behavior = () => {
-  const control = process.env.DEV_IDENTITY_CONTROL
-  if (control !== undefined && fs.existsSync(control)) return fs.readFileSync(control, 'utf8')
-  return process.env.DEV_IDENTITY_BEHAVIOR ?? ''
-}
-const originalObservations = addon.observeDirectories
-addon.observeDirectories = paths => {
-  const observed = originalObservations(paths)
-  if (!Array.isArray(observed)) return observed
-  const result = []
-  for (let index = 0; index < observed.length; index += 1) {
-    const tuple = observed[index]
-    const path = paths[index]
-    if (!applies(path)) {
-      result.push(tuple)
-      continue
-    }
-    if (behavior() === 'fail') throw new Error('fixture volume UUID lookup failure')
-    if (behavior() === 'replace') {
-      const base = process.env.DEV_IDENTITY_PATH
-      fs.renameSync(base, base + '.identity-original')
-      fs.cpSync(base + '.identity-original', base, { recursive: true })
-      const after = fs.lstatSync(path, { bigint: true })
-      if (String(after.ino) !== tuple[1]) return { kind: 'changed', index }
-    }
-    result.push([process.env.DEV_IDENTITY_DEVICE ?? tuple[0], tuple[1], tuple[2]])
-  }
-  return result
-}
-syncBuiltinESMExports()
-`
-)
-const simulatedDevice = (path: string, device: string, behavior = '', control = ''): string => `
-  import { Worker } from 'node:worker_threads'
-  const startWorker = (url, options) => new Worker(url, {
-    ...options,
-    env: { ...process.env, DEV_IDENTITY_PATH: ${JSON.stringify(path)}, DEV_IDENTITY_DEVICE: ${JSON.stringify(device)}, DEV_IDENTITY_BEHAVIOR: ${JSON.stringify(behavior)}, DEV_IDENTITY_CONTROL: ${JSON.stringify(control)} },
-    execArgv: [...(options.execArgv ?? []), '--import', ${JSON.stringify(pathToFileURL(deviceObserver).href)}]
-  })
-`
 const foreignExecution = (attemptId: string): WorkspaceExecution => ({
   sessionId: 'delegated-session',
   taskKey: 'foreign',
@@ -179,150 +108,81 @@ try {
   const commit = initPrimaryRepo()
 
   await claim(
-    'a fresh attachment and a resumed conversation recognize the same checkout when its observed device number changes after reopening the authority',
+    'renaming or moving a registered repository directory keeps it usable at the new path while prior reservations report directory-missing',
     async () => {
-      const identityRepo = join(sandbox, 'reboot-identity-repo')
-      const identityRoot = join(sandbox, 'reboot-identity-authority')
-      initRepository(identityRepo, 'tracked.txt', 'reboot identity fixture\n')
-      const resumedConversation = conversation('reboot-identity-resume')
-      const freshConversation = conversation('reboot-identity-fresh')
-      const initial = JSON.parse(
-        await runChild(`
-          ${simulatedDevice(identityRepo, '16777234')}
-          const { openLifecycle } = await import(${JSON.stringify(moduleUrl)})
-          const lifecycle = await openLifecycle({ root: ${JSON.stringify(identityRoot)}, startWorker })
-          let attachment
-          let outcome
-          try {
-            attachment = await lifecycle.attach({ conversation: ${JSON.stringify(resumedConversation)}, cwd: ${JSON.stringify(identityRepo)} })
-            outcome = (await attachment.authorize({ kind: 'read' })).kind
-          } catch (error) {
-            outcome = error.outcome ?? 'error'
-          } finally {
-            if (attachment) await attachment.close()
-            await lifecycle.close()
-          }
-          console.log(JSON.stringify({ outcome }))
-        `)
-      ) as { outcome: string }
-      assert.equal(initial.outcome, 'ready')
-      const reopened = JSON.parse(
-        await runChild(`
-          ${simulatedDevice(identityRepo, '16777232')}
-          const { openLifecycle } = await import(${JSON.stringify(moduleUrl)})
-          const lifecycle = await openLifecycle({ root: ${JSON.stringify(identityRoot)}, startWorker })
-          const attach = async conversation => {
-            let attachment
-            try {
-              attachment = await lifecycle.attach({ conversation, cwd: ${JSON.stringify(identityRepo)} })
-              return { outcome: (await attachment.authorize({ kind: 'read' })).kind }
-            } catch (error) {
-              return { outcome: error.outcome ?? 'error', message: error.message }
-            } finally {
-              if (attachment) await attachment.close()
-            }
-          }
-          const fresh = await attach(${JSON.stringify(freshConversation)})
-          const resumed = await attach(${JSON.stringify(resumedConversation)})
-          await lifecycle.close()
-          console.log(JSON.stringify({ fresh, resumed }))
-        `)
-      ) as {
-        fresh: { outcome: string; message?: string }
-        resumed: { outcome: string; message?: string }
-      }
-      assert.deepEqual(reopened, {
-        fresh: { outcome: 'ready' },
-        resumed: { outcome: 'ready' },
-      })
-    }
-  )
+      const movedAuthority = join(sandbox, 'moved-repo-authority')
+      const originalPath = join(sandbox, 'rs-server')
+      const renamedPath = join(sandbox, 'rs-auth')
+      initRepository(originalPath, 'tracked.txt', 'rename fixture\n')
+      const owner = await openLifecycle({ root: movedAuthority })
+      try {
+        const beforeMove = await owner.attach({
+          conversation: conversation('moved-before'),
+          cwd: originalPath,
+        })
+        const beforeGrant = ready(await beforeMove.authorize({ kind: 'write' }))
+        await beforeMove.close()
 
-  await claim(
-    'native volume UUID lookup failures refuse without fallback and path replacement during lookup is detected',
-    async () => {
-      for (const behavior of ['fail', 'replace'] as const) {
-        const path = join(sandbox, `resolver-${behavior}-repo`)
-        const authorityRoot = join(sandbox, `resolver-${behavior}-authority`)
-        initRepository(path, 'tracked.txt', `resolver ${behavior} fixture\\n`)
-        const outcome = JSON.parse(
-          await runChild(`
-            ${simulatedDevice(path, '16777232', behavior)}
-            const { openLifecycle } = await import(${JSON.stringify(moduleUrl)})
-            const lifecycle = await openLifecycle({ root: ${JSON.stringify(authorityRoot)}, startWorker })
-            let attachment
-            let result
-            let message
-            try {
-              attachment = await lifecycle.attach({ conversation: ${JSON.stringify(conversation(`resolver-${behavior}`))}, cwd: ${JSON.stringify(path)} })
-              result = (await attachment.authorize({ kind: 'read' })).kind
-            } catch (error) {
-              result = error.outcome ?? 'error'
-              message = error.message
-            } finally {
-              if (attachment) await attachment.close()
-              await lifecycle.close()
-            }
-            console.log(JSON.stringify({ outcome: result, message }))
-          `)
-        ) as { outcome: string; message?: string }
-        assert.equal(
-          outcome.outcome,
-          behavior === 'replace' ? 'review-required' : 'unavailable',
-          JSON.stringify(outcome)
-        )
-        if (behavior !== 'replace')
-          assert.match(outcome.message ?? '', /Cannot observe persistent filesystem identity/)
+        renameSync(originalPath, renamedPath)
+
+        const afterMove = await owner.attach({
+          conversation: conversation('moved-after'),
+          cwd: renamedPath,
+        })
+        try {
+          const afterGrant = ready(await afterMove.authorize({ kind: 'write' }))
+          assert.equal(afterGrant.checkout, realpathSync(renamedPath))
+          assert.notEqual(afterGrant.repositoryId, beforeGrant.repositoryId)
+        } finally {
+          await afterMove.close()
+        }
+
+        const views = await owner.inspect({})
+        const prior = views.find(view => view.workspaceId === beforeGrant.workspaceId)
+        assert.ok(prior !== undefined, 'prior reservation remains inspectable for release')
+        assert.equal(prior.directoryMissing, true)
+      } finally {
+        await owner.close()
       }
     }
   )
 
   await claim(
-    'one process looks up volume identity afresh under a non-ASCII path: a failing lookup refuses admission and a recovered lookup admits again',
+    'deleting and re-cloning a repository at the same path remains usable without physical-identity refusal',
     async () => {
-      const path = join(sandbox, 'resolver-fresh-répertoire')
-      const authorityRoot = join(sandbox, 'resolver-fresh-authority')
-      const control = join(sandbox, 'resolver-fresh-control')
-      initRepository(path, 'tracked.txt', 'resolver fresh fixture\n')
-      const outcomes = JSON.parse(
-        await runChild(`
-          ${simulatedDevice(path, '16777232', '', control)}
-          import { writeFileSync } from 'node:fs'
-          const { openLifecycle } = await import(${JSON.stringify(moduleUrl)})
-          const lifecycle = await openLifecycle({ root: ${JSON.stringify(authorityRoot)}, startWorker })
-          const attachment = await lifecycle.attach({ conversation: ${JSON.stringify(conversation('resolver-fresh'))}, cwd: ${JSON.stringify(path)} })
-          const outcomes = []
-          try {
-            for (const behavior of ['', 'fail', '']) {
-              writeFileSync(${JSON.stringify(control)}, behavior)
-              const started = performance.now()
-              try {
-                outcomes.push({ behavior, outcome: (await attachment.authorize({ kind: 'read' })).kind, ms: performance.now() - started })
-              } catch (error) {
-                outcomes.push({ behavior, outcome: error.outcome ?? 'error', ms: performance.now() - started })
-              }
-            }
-          } finally {
-            await attachment.close()
-            await lifecycle.close()
-          }
-          console.log(JSON.stringify(outcomes))
-        `)
-      ) as { behavior: string; outcome: string; ms: number }[]
-      assert.deepEqual(
-        outcomes.map(({ behavior, outcome }) => ({ behavior, outcome })),
-        [
-          { behavior: '', outcome: 'ready' },
-          { behavior: 'fail', outcome: 'review-required' },
-          { behavior: '', outcome: 'ready' },
-        ],
-        JSON.stringify(outcomes)
-      )
+      const reclonedAuthority = join(sandbox, 'recloned-repo-authority')
+      const reclonedPath = join(sandbox, 'recloned-repo')
+      initRepository(reclonedPath, 'tracked.txt', 'first clone\n')
+      const owner = await openLifecycle({ root: reclonedAuthority })
+      try {
+        const initial = await owner.attach({
+          conversation: conversation('recloned-initial'),
+          cwd: reclonedPath,
+        })
+        ready(await initial.authorize({ kind: 'read' }))
+        await initial.close()
+
+        rmSync(reclonedPath, { recursive: true, force: true })
+        initRepository(reclonedPath, 'tracked.txt', 'fresh clone\n')
+
+        const fresh = await owner.attach({
+          conversation: conversation('recloned-fresh'),
+          cwd: reclonedPath,
+        })
+        try {
+          const grant = ready(await fresh.authorize({ kind: 'write' }))
+          assert.equal(grant.checkout, realpathSync(reclonedPath))
+        } finally {
+          await fresh.close()
+        }
+      } finally {
+        await owner.close()
+      }
     }
   )
 
   await claim(
-    'checkout, common-directory and Git-admin replacements at unchanged paths still refuse a resumed workspace',
+    'checkout, common-directory and Git-admin symlink replacements at unchanged paths still refuse a resumed workspace',
     async () => {
       const checkoutPath = join(sandbox, 'replaced-checkout')
       const checkoutGitDir = join(sandbox, 'replaced-checkout-git')
@@ -332,7 +192,7 @@ try {
       assert.deepEqual(await authorizeRead(checkoutAuthority, checkoutPath, checkoutConversation), {
         outcome: 'ready',
       })
-      replaceDirectoryAtSamePath(checkoutPath)
+      replaceDirectoryWithSymlink(checkoutPath)
       const checkoutResult = await authorizeRead(
         checkoutAuthority,
         checkoutPath,
@@ -348,7 +208,7 @@ try {
       assert.deepEqual(await authorizeRead(commonAuthority, commonPath, commonConversation), {
         outcome: 'ready',
       })
-      replaceDirectoryAtSamePath(commonGitDir)
+      replaceDirectoryWithSymlink(commonGitDir)
       const commonResult = await authorizeRead(commonAuthority, commonPath, commonConversation)
       equalWith(commonResult.outcome, 'review-required', commonResult.message)
 
@@ -362,7 +222,7 @@ try {
       assert.deepEqual(await authorizeRead(adminAuthority, adminPath, adminConversation), {
         outcome: 'ready',
       })
-      replaceDirectoryAtSamePath(adminDirectory)
+      replaceDirectoryWithSymlink(adminDirectory)
       const adminResult = await authorizeRead(adminAuthority, adminPath, adminConversation)
       equalWith(adminResult.outcome, 'review-required', adminResult.message)
     }

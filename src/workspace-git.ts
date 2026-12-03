@@ -10,21 +10,15 @@ import {
   type IsolateTarget,
   type WorkspaceHead,
 } from './workspace-domain.ts'
-import { FileIdentitySchema, observePhysicalIdentities } from './workspace-identity.ts'
+import { assertCanonicalDirectory } from './workspace-platform.ts'
 import { GIT_TIMEOUT_MS, gitArguments, gitEnvironment } from './workspace-git-env.ts'
 
 export { GIT_TIMEOUT_MS, gitArguments, gitEnvironment } from './workspace-git-env.ts'
 
 const GitWorkspaceSchema = Schema.Struct({
   path: Schema.NonEmptyString,
-  identity: FileIdentitySchema,
-  identityDevice: Schema.NonEmptyString,
   commonPath: Schema.NonEmptyString,
-  commonIdentity: FileIdentitySchema,
-  commonDevice: Schema.NonEmptyString,
   gitAdminPath: Schema.NonEmptyString,
-  gitAdminIdentity: FileIdentitySchema,
-  gitAdminDevice: Schema.NonEmptyString,
   objectFormat: Schema.NonEmptyString,
   head: Schema.String,
 })
@@ -177,23 +171,13 @@ export const canonicalGitWorkspace = (cwd: string): GitWorkspace => {
   } catch (cause) {
     throw gitBlocked(`Cannot resolve Git checkout at ${cwd}: ${errorText(cause)}`)
   }
-  const [physical, commonPhysical, adminPhysical] = observePhysicalIdentities([
-    checkout,
-    common,
-    admin,
-  ])
-  if (physical === undefined || commonPhysical === undefined || adminPhysical === undefined)
-    throw gitBlocked(`Filesystem identity observation was incomplete for ${checkout}`)
+  assertCanonicalDirectory(checkout)
+  assertCanonicalDirectory(common)
+  assertCanonicalDirectory(admin)
   const workspace = decodeGitWorkspace({
     path: checkout,
-    identity: physical.identity,
-    identityDevice: physical.device,
     commonPath: common,
-    commonIdentity: commonPhysical.identity,
-    commonDevice: commonPhysical.device,
     gitAdminPath: admin,
-    gitAdminIdentity: adminPhysical.identity,
-    gitAdminDevice: adminPhysical.device,
     objectFormat,
     head,
   })
@@ -633,9 +617,6 @@ export const addManagedWorktree = (
   if (
     created.path !== resolve(destination) ||
     created.commonPath !== source.commonPath ||
-    created.commonDevice !== source.commonDevice ||
-    created.commonIdentity.volumeUuid !== source.commonIdentity.volumeUuid ||
-    created.commonIdentity.inode !== source.commonIdentity.inode ||
     created.objectFormat !== source.objectFormat ||
     created.head !== plan.commit
   )

@@ -9,6 +9,7 @@ import {
   openSync,
   readSync,
   realpathSync,
+  type BigIntStats,
   type Stats,
 } from 'node:fs'
 import { userInfo } from 'node:os'
@@ -82,6 +83,32 @@ export const canonicalPath = (
   const canonicalAncestor = realpathSync.native(ancestor)
   return { path: resolve(canonicalAncestor, ...missing), ancestor: canonicalAncestor, missing }
 }
+
+const canonicalDirectoryStat = (path: string): BigIntStats => {
+  let stat: BigIntStats
+  try {
+    stat = lstatSync(path, { bigint: true })
+  } catch (cause) {
+    return unavailable(`Cannot inspect directory ${path}: ${errorText(cause)}`)
+  }
+  if (!stat.isDirectory() || stat.isSymbolicLink())
+    requireReview(`Checkout path is not a real directory: ${path}`)
+  let resolved: string
+  try {
+    resolved = realpathSync.native(path)
+  } catch (cause) {
+    return unavailable(`Cannot resolve directory ${path}: ${errorText(cause)}`)
+  }
+  if (resolved !== path) requireReview(`Checkout path is no longer canonical: ${path}`)
+  return stat
+}
+
+export const assertCanonicalDirectory = (path: string): void => {
+  canonicalDirectoryStat(path)
+}
+
+export const observeDevice = (path: string): string =>
+  String(BigInt.asUintN(32, canonicalDirectoryStat(path).dev))
 
 const SENSITIVE_NAMES = new Set([
   '.env',

@@ -43,8 +43,7 @@ import {
   untrackedPaths,
   type TrackedChange,
 } from './workspace-git.ts'
-import { regularFileDigest, sensitiveName } from './workspace-platform.ts'
-import { observeDevice } from './workspace-identity.ts'
+import { observeDevice, regularFileDigest, sensitiveName } from './workspace-platform.ts'
 
 export { sensitiveName, sha256Hex } from './workspace-platform.ts'
 
