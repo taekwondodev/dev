@@ -436,22 +436,19 @@ const compareSurfaces = Effect.fnUntraced(function* (
   } satisfies Surfaces
 })
 
-const contractPages = Effect.gen(function* () {
-  const fs = yield* FileSystem.FileSystem
-  const development = yield* fs.readFileString(join(checkout, 'docs', 'DEVELOPMENT.md'))
-  const pages = [
-    ...new Set(
-      Array.from(development.matchAll(/\]\(([^)\s#]+)/g), match => match[1])
-        .filter(url => url.startsWith(piSources) && url.endsWith('.md'))
-        .map(url => url.slice(piSources.length))
-    ),
-  ]
-  if (pages.length === 0)
-    return yield* new PiUpgradeError({
-      message: 'docs/DEVELOPMENT.md links no Pi contract page to compare',
-    })
-  return pages
-})
+export const PI_CONTRACT_PAGES = [
+  'README.md',
+  'docs/packages.md',
+  'docs/skills.md',
+  'docs/settings.md',
+  'docs/extensions.md',
+  'docs/sdk.md',
+  'docs/rpc.md',
+  'docs/session-format.md',
+  'docs/compaction.md',
+  'docs/codemode.md',
+  'docs/security.md',
+] as const
 
 const compareDocs = Effect.fnUntraced(function* (
   pages: readonly string[],
@@ -540,7 +537,7 @@ export const comparePi = Effect.fnUntraced(function* (pin: PiVersion, version: P
   const newRelease = pins.pin !== pins.candidate
   const drifted = baseline.version !== pins.pin
   const candidate = yield* installCandidate(pins.candidate)
-  const pages = yield* contractPages
+  const pages = PI_CONTRACT_PAGES
   const [changelog, surfaces, docs, audit] = yield* Effect.all(
     [
       changelogSections(pins, newRelease, candidate),

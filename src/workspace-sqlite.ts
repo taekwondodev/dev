@@ -17,6 +17,7 @@ import { blocked, invalid, requireReview, unavailable, WorkspaceError } from './
 import { effectiveUid, fsyncParent, lstatIfExists, privateDirectory } from './workspace-platform.ts'
 import { errorText } from './error-text.ts'
 import { native, type SqliteVerificationResult } from './native.ts'
+import { compareVersion, parseVersion, walResetSafe } from './sqlite-version.ts'
 
 export const sqliteCode = (cause: unknown): number | undefined =>
   Predicate.hasProperty(cause, 'errcode') && Predicate.isNumber(cause.errcode)
@@ -301,28 +302,6 @@ const syncNewFile = (path: string): void => {
   }
 }
 
-const parseVersion = (text: string): readonly [number, number, number] | undefined => {
-  const match = /^([0-9]+)\.([0-9]+)\.([0-9]+)$/.exec(text)
-  if (match === null) return undefined
-  const value = [Number(match[1]), Number(match[2]), Number(match[3])] as const
-  return value.every(Number.isSafeInteger) ? value : undefined
-}
-const compareVersion = (left: readonly number[], right: readonly number[]): number =>
-  (left[0] ?? 0) - (right[0] ?? 0) ||
-  (left[1] ?? 0) - (right[1] ?? 0) ||
-  (left[2] ?? 0) - (right[2] ?? 0)
-const walResetSafe = (text: string): boolean => {
-  const version = parseVersion(text)
-  if (version === undefined) return false
-  if (version[0] > 3) return true
-  if (version[0] < 3) return false
-  return (
-    version[1] > 51 ||
-    (version[1] === 51 && version[2] >= 3) ||
-    (version[1] === 50 && version[2] >= 7) ||
-    (version[1] === 44 && version[2] >= 6)
-  )
-}
 export const assertSqliteSafety = (): void => {
   const node = parseVersion(process.versions.node)
   const { sqlite } = process.versions

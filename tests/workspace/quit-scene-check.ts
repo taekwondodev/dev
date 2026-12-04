@@ -847,4 +847,43 @@ await claim(
   }
 )
 
+await claim(
+  'every reachable settled release scene has a combined period within 2000 ms and worst-case strip frame memory stays well under 128 MiB',
+  () => {
+    const branchStates: readonly BranchState[] = [
+      { kind: 'waiting' },
+      { kind: 'active', since: 0 },
+      { kind: 'merged', at: 100 },
+      { kind: 'failed', at: 100 },
+    ]
+    for (const first of branchStates) {
+      for (const second of branchStates) {
+        const scene: Scene = { dots: 1, branches: [first, second] }
+        const period = releasePeriod(scene)
+        const hasMovingBranch =
+          first.kind === 'waiting' ||
+          first.kind === 'active' ||
+          second.kind === 'waiting' ||
+          second.kind === 'active'
+        if (hasMovingBranch) {
+          assert.ok(period !== undefined && period <= 2000, `period=${String(period)}`)
+        }
+      }
+    }
+    const wideScene: Scene = {
+      dots: 1,
+      branches: Array.from({ length: 12 }, () => ({ kind: 'active', since: 0 }) as const),
+    }
+    const widePeriod = releasePeriod(wideScene)
+    assert.ok(widePeriod !== undefined && widePeriod <= 2000, `widePeriod=${String(widePeriod)}`)
+    const maxWidthPx = stripColumns(graphics, { dots: 1, branches: 12 }) * graphics.cellWidth
+    const maxFrames = Math.ceil(widePeriod / (1000 / 60))
+    const totalBytes = maxFrames * maxWidthPx * H * 4
+    assert.ok(
+      totalBytes < 64 * 1024 * 1024,
+      `expected < 64 MiB (half of Rex's 128 MiB cap), got ${totalBytes} bytes`
+    )
+  }
+)
+
 process.stdout.write(`${JSON.stringify({ result: 'passed', checks: passed }, null, 2)}\n`)

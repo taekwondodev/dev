@@ -3,8 +3,8 @@ import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from
 import { join } from 'node:path'
 import { INSTALLATION_ROOT } from './installation-root.ts'
 
-const LAUNCHER_ENTRY = 'launcher-runtime.ts'
-const STANDALONE_ENTRIES = [
+export const LAUNCHER_ENTRY = 'launcher-runtime.ts'
+export const STANDALONE_ENTRIES = [
   'workspace-worker.ts',
   'cleanup-runtime.ts',
   'web-browser-owner.ts',

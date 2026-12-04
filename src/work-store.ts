@@ -22,6 +22,7 @@ import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { systemErrorName } from './error-text.ts'
 import { native } from './native.ts'
+import { compareVersion, parseVersion, walResetSafe } from './sqlite-version.ts'
 import {
   OwnerIdentitySchema,
   WorkPersistenceError,
@@ -350,35 +351,6 @@ interface AttemptRow {
   readonly completedAt: number | null
   readonly revision: number
   readonly payload: string
-}
-
-const parseVersion = (value: string): readonly [number, number, number] | undefined => {
-  const match = /^([0-9]+)\.([0-9]+)\.([0-9]+)$/.exec(value)
-  if (match === null) return undefined
-  const major = Number(match[1])
-  const minor = Number(match[2])
-  const patch = Number(match[3])
-  return Number.isSafeInteger(major) && Number.isSafeInteger(minor) && Number.isSafeInteger(patch)
-    ? [major, minor, patch]
-    : undefined
-}
-
-const compareVersion = (
-  left: readonly [number, number, number],
-  right: readonly [number, number, number]
-): number => left[0] - right[0] || left[1] - right[1] || left[2] - right[2]
-
-const walResetSafe = (value: string): boolean => {
-  const version = parseVersion(value)
-  if (version === undefined) return false
-  if (version[0] > 3) return true
-  if (version[0] < 3) return false
-  return (
-    version[1] > 51 ||
-    (version[1] === 51 && version[2] >= 3) ||
-    (version[1] === 50 && version[2] >= 7) ||
-    (version[1] === 44 && version[2] >= 6)
-  )
 }
 
 const nodeVersionIsSupported = (): boolean => {

@@ -254,6 +254,31 @@ await claim(
   }
 )
 
+await claim(
+  'WorkView carries structured facts with no ANSI escapes or Nerd Font private-use glyphs',
+  () => {
+    const built = view(
+      [
+        record({ index: 1, assistantMessages: 2, skill: 'arena' }),
+        record({ index: 2, kind: 'process', taskId: 'tests', startedAt: 20 }),
+        record({ index: 3, status: 'failed', completedAt: 5, error: 'Timed out' }),
+      ],
+      {
+        live: new Map([
+          [
+            record({ index: 1 }).id,
+            { turns: 3, activity: { kind: 'tool', name: 'read', target: 'a.md' } },
+          ],
+        ]),
+        quiet: new Map([[record({ index: 2, kind: 'process' }).id, 500]]),
+      }
+    )
+    const serialized = JSON.stringify(built)
+    assert.doesNotMatch(serialized, /\\u001b/)
+    assert.doesNotMatch(serialized, /\p{Co}/u)
+  }
+)
+
 await claim('the empty view has no children, no commands and no blocks', () => {
   assert.deepEqual(emptyWorkView('session'), view([]))
   assert.deepEqual(emptyWorkView('session'), {
