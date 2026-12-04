@@ -149,8 +149,12 @@ const decodeStoredCopyState = Schema.decodeUnknownOption(Schema.fromJsonString(S
 const encodeStoredCopyState = Schema.encodeSync(Schema.fromJsonString(StoredCopyState))
 
 const AUTHENTICATION_DATABASES = ['Network/Cookies', 'Cookies'] as const
-const COPIED_PROFILE_FILES = ['Preferences', 'Secure Preferences', 'Network/TransportSecurity']
-const COPIED_PROFILE_DIRECTORIES = ['Local Storage', 'IndexedDB']
+export const COPIED_PROFILE_FILES = [
+  'Preferences',
+  'Secure Preferences',
+  'Network/TransportSecurity',
+] as const
+export const COPIED_PROFILE_DIRECTORIES = ['Local Storage', 'IndexedDB'] as const
 const LEVELDB_LOCK = 'LOCK'
 
 export const privateBrowserDirectory = (path: string): void => {

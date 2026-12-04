@@ -155,16 +155,23 @@
     {
       "files": ["tests/**"],
       "rules": {
-        "dev/no-fixed-sleep": "error"
+        "dev/no-fixed-sleep": "error",
+        "dev/no-real-profiles-in-tests": "error"
       }
     },
     {
       "files": ["src/**"],
       "rules": {
+        "dev/effect-boundary": "error",
         "dev/no-blind-fs-catch": "error",
         "dev/no-enotdir-as-missing": "error",
+        "dev/no-global-visual-coupling": "error",
         "dev/no-import-meta-file-url": "error",
+        "dev/no-schema-migrations": "error",
         "dev/no-select-changes": "error",
+        "dev/no-unsafe-workspace-ops": "error",
+        "dev/pi-subpath-allowlist": "error",
+        "dev/pure-modules": "error",
         "typescript/no-non-null-assertion": "error"
       }
     },

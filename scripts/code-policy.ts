@@ -23,6 +23,106 @@ const FUNCTION_OR_CLASS = new Set([
 ])
 const DIRECTIVE = /^\s*(?:oxlint|eslint)-(?:disable|enable)/
 const SELECT_CHANGES = /\bSELECT\s+changes\s*\(\)/i
+const PRAGMA_USER_VERSION = /\bPRAGMA\s+user_version\b/i
+const SCHEMA_VERSION_NAME = /^schema_?version$/i
+const MIGRATION_NAME =
+  /^(?:migrate(?:Schema|State|Db|Database|Storage|Store|Format|Data)|schemaMigration)$/i
+const GLOBAL_VISUAL_EXTENSIONS = /\b(?:dev-footer|dev-header|dev-hush|terminal-status-title)\b/
+const UNLINK_FUNCTIONS = new Set(['unlink', 'unlinkSync', 'rm', 'rmSync'])
+const LOCK_SUFFIX = /\.lock$/
+const REAL_PROFILES_LITERAL = /(?:^|\/)\.\.\/profiles(?:\/|$)/
+const REPO_ROOT_IDENTIFIERS = new Set([
+  'checkout',
+  'devRoot',
+  'repoRoot',
+  'installationRoot',
+  'INSTALLATION_ROOT',
+])
+const PI_SUBPATH_ALLOWLIST = new Set([
+  'src/pi-runtime.ts',
+  'src/background-compaction.ts',
+  'src/launcher-runtime.ts',
+  'src/repository-picker.ts',
+  'src/codemode-output-limit.ts',
+])
+const EFFECT_BOUNDARY_ALLOWLIST = new Map<string, ReadonlySet<string>>([
+  ['node:http', new Set()],
+  ['http', new Set()],
+  ['node:https', new Set()],
+  ['https', new Set()],
+  [
+    'node:worker_threads',
+    new Set([
+      'src/workspace-lifecycle.ts',
+      'src/workspace-worker.ts',
+      'src/web-extract-worker.ts',
+      'src/web-profile-worker.ts',
+    ]),
+  ],
+  [
+    'worker_threads',
+    new Set([
+      'src/workspace-lifecycle.ts',
+      'src/workspace-worker.ts',
+      'src/web-extract-worker.ts',
+      'src/web-profile-worker.ts',
+    ]),
+  ],
+  [
+    'node:sqlite',
+    new Set([
+      'src/workspace-authority.ts',
+      'src/workspace-sqlite.ts',
+      'src/work-store.ts',
+      'src/web-profile.ts',
+      'src/cleanup-runtime.ts',
+    ]),
+  ],
+  [
+    'sqlite',
+    new Set([
+      'src/workspace-authority.ts',
+      'src/workspace-sqlite.ts',
+      'src/work-store.ts',
+      'src/web-profile.ts',
+      'src/cleanup-runtime.ts',
+    ]),
+  ],
+  [
+    'node:child_process',
+    new Set([
+      'src/cleanup-launch.ts',
+      'src/native.ts',
+      'src/pi-child.ts',
+      'src/preferences.ts',
+      'src/update-check.ts',
+      'src/web-browser-owner.ts',
+      'src/web-browser.ts',
+      'src/work-controller.ts',
+      'src/workspace-evidence.ts',
+      'src/workspace-git.ts',
+      'src/workspace-shell.ts',
+      'src/workspace-tool.ts',
+    ]),
+  ],
+  [
+    'child_process',
+    new Set([
+      'src/cleanup-launch.ts',
+      'src/native.ts',
+      'src/pi-child.ts',
+      'src/preferences.ts',
+      'src/update-check.ts',
+      'src/web-browser-owner.ts',
+      'src/web-browser.ts',
+      'src/work-controller.ts',
+      'src/workspace-evidence.ts',
+      'src/workspace-git.ts',
+      'src/workspace-shell.ts',
+      'src/workspace-tool.ts',
+    ]),
+  ],
+])
 const QUERY_LANGUAGE =
   /^\s*(?:SELECT\b[\s\S]*\bFROM\b|INSERT\s+(?:OR\s+\w+\s+)?INTO\b|UPDATE\s+\w+\s+SET\b|DELETE\s+FROM\b|CREATE\s+(?:TABLE|INDEX|UNIQUE\s+INDEX|TRIGGER)\b|PRAGMA\s+\w+|(?:BEGIN(?:\s+(?:EXCLUSIVE|IMMEDIATE))?|COMMIT|ROLLBACK(?:\s+TO\s+SAVEPOINT\s+\w+)?|(?:RELEASE\s+)?SAVEPOINT\s+\w+)\s*$|query\()/
 const PROSE = /\S\s+\S/
@@ -246,6 +346,30 @@ const astMemberOf = (callee: unknown): { object: string[]; property: string } | 
     return undefined
   const object = astObjectPath(callee.object)
   return object && { object, property: callee.property.name }
+}
+
+const propertyKeyName = (key: Node): string | undefined => {
+  if (key.type === 'Identifier') return key.name
+  if (key.type === 'Literal' && typeof key.value === 'string') return key.value
+  return undefined
+}
+
+const hasLockSuffix = (node: unknown): boolean => {
+  let matched = false
+  walkScope(node, current => {
+    if (
+      current.type === 'Literal' &&
+      typeof current.value === 'string' &&
+      LOCK_SUFFIX.test(current.value)
+    )
+      matched = true
+    else if (current.type === 'TemplateLiteral') {
+      const quasis = current.quasis as readonly { readonly value: { readonly cooked?: string } }[]
+      const last = quasis.at(-1)?.value.cooked ?? ''
+      if (LOCK_SUFFIX.test(last)) matched = true
+    }
+  })
+  return matched
 }
 
 const containsStringLiteral = (root: unknown, target: string): boolean => {
@@ -611,6 +735,305 @@ const plugin = {
             )
               return
             context.report({ node, messageId: 'useInstallationRoot' })
+          },
+        }
+      },
+    } satisfies Rule,
+    'no-schema-migrations': {
+      meta: {
+        type: 'problem',
+        schema: [],
+        messages: {
+          noMigration:
+            'Dev is unreleased and keeps one schema with no versions or migrations. Change formats in place and delete obsolete state instead of adding schema versions or migration code.',
+        },
+      },
+      createOnce(context) {
+        const rel = () => relative(context.cwd, context.filename).replaceAll('\\', '/')
+        const checkName = (node: Node, name: string | undefined) => {
+          if (name === undefined) return
+          if (MIGRATION_NAME.test(name)) context.report({ node, messageId: 'noMigration' })
+          else if (SCHEMA_VERSION_NAME.test(name) && rel() !== 'src/pi-runtime.ts')
+            context.report({ node, messageId: 'noMigration' })
+        }
+        return {
+          Literal(node) {
+            if (typeof node.value === 'string' && PRAGMA_USER_VERSION.test(node.value))
+              context.report({ node, messageId: 'noMigration' })
+          },
+          TemplateLiteral(node) {
+            if (PRAGMA_USER_VERSION.test(written(node)))
+              context.report({ node, messageId: 'noMigration' })
+          },
+          Property(node) {
+            if (!node.computed) checkName(node, propertyKeyName(node.key))
+          },
+          TSPropertySignature(node) {
+            if (!node.computed) checkName(node, propertyKeyName(node.key))
+          },
+          VariableDeclarator(node) {
+            if (node.id.type === 'Identifier') checkName(node, node.id.name)
+          },
+          FunctionDeclaration(node) {
+            if (node.id !== null) checkName(node, node.id.name)
+          },
+        }
+      },
+    } satisfies Rule,
+    'effect-boundary': {
+      meta: {
+        type: 'problem',
+        schema: [],
+        messages: {
+          disallowedImport:
+            'Direct value import of "{{source}}" is outside the ADR 0009 Effect boundary. Use Effect services (or process.getBuiltinModule for lazy startup modules), or document a deliberate boundary exception in docs/adr/0009-effect-boundary.md and scripts/code-policy.ts.',
+        },
+      },
+      createOnce(context) {
+        return {
+          ImportDeclaration(node) {
+            const allowlist = EFFECT_BOUNDARY_ALLOWLIST.get(node.source.value)
+            if (allowlist === undefined) return
+            if (node.importKind === 'type') return
+            const hasValueSpecifier =
+              node.specifiers.length === 0 ||
+              node.specifiers.some(
+                specifier => !('importKind' in specifier) || specifier.importKind !== 'type'
+              )
+            if (!hasValueSpecifier) return
+            const rel = relative(context.cwd, context.filename).replaceAll('\\', '/')
+            if (!allowlist.has(rel))
+              context.report({
+                node,
+                messageId: 'disallowedImport',
+                data: { source: node.source.value },
+              })
+          },
+        }
+      },
+    } satisfies Rule,
+    'no-unsafe-workspace-ops': {
+      meta: {
+        type: 'problem',
+        schema: [],
+        messages: {
+          noWorkspaceLink:
+            'Never hard-link authority files in src/workspace-*.ts; publish atomically with native().renameExclusive instead.',
+          noWorktreePrune:
+            'Never invoke git worktree prune automatically in src/workspace-*.ts; only explicit release removes checkouts.',
+          noDoubleForce:
+            'Never pass double --force/-f to git in src/workspace-*.ts; use a single --force so locked worktrees stay protected.',
+          noLockUnlink:
+            'Never unlink .lock files outside src/runtime-coordination.ts; unlinking an active flock splits ownership across inodes.',
+        },
+      },
+      createOnce(context) {
+        const rel = () => relative(context.cwd, context.filename).replaceAll('\\', '/')
+        return {
+          ImportDeclaration(node) {
+            if (!rel().startsWith('src/workspace-') || !FS_MODULES.has(node.source.value)) return
+            for (const specifier of node.specifiers) {
+              const name = importedName(specifier)
+              if (name === 'link' || name === 'linkSync')
+                context.report({ node: specifier, messageId: 'noWorkspaceLink' })
+            }
+          },
+          CallExpression(node) {
+            const file = rel()
+            const member = memberOf(node.callee)
+            const calleeName =
+              node.callee.type === 'Identifier' ? node.callee.name : member?.property
+            if (
+              file.startsWith('src/workspace-') &&
+              (calleeName === 'link' || calleeName === 'linkSync')
+            )
+              context.report({ node, messageId: 'noWorkspaceLink' })
+            if (
+              file !== 'src/runtime-coordination.ts' &&
+              calleeName !== undefined &&
+              UNLINK_FUNCTIONS.has(calleeName) &&
+              hasLockSuffix(node.arguments[0])
+            )
+              context.report({ node, messageId: 'noLockUnlink' })
+          },
+          ArrayExpression(node) {
+            if (!rel().startsWith('src/workspace-')) return
+            const strings = node.elements.flatMap(element =>
+              element?.type === 'Literal' && typeof element.value === 'string'
+                ? [element.value]
+                : []
+            )
+            if (strings.includes('worktree') && strings.includes('prune'))
+              context.report({ node, messageId: 'noWorktreePrune' })
+            let forceCount = 0
+            for (const item of strings) {
+              if (item === '--force' || item === '-f') forceCount += 1
+              else if (/^-[a-z]*f[a-z]*f[a-z]*$/.test(item)) forceCount += 2
+            }
+            if (strings.includes('worktree') && forceCount >= 2)
+              context.report({ node, messageId: 'noDoubleForce' })
+          },
+        }
+      },
+    } satisfies Rule,
+    'pure-modules': {
+      meta: {
+        type: 'problem',
+        schema: [],
+        messages: {
+          pureWaitGuard:
+            'src/work-wait-guard.ts must stay a zero-import pure text classifier (ADR 0007).',
+          pureQuitScene:
+            'src/quit-scene.ts must stay a pure function of scene and elapsed time; do not read clocks or randomness.',
+        },
+      },
+      createOnce(context) {
+        const rel = () => relative(context.cwd, context.filename).replaceAll('\\', '/')
+        return {
+          ImportDeclaration(node) {
+            const file = rel()
+            if (file === 'src/work-wait-guard.ts')
+              context.report({ node, messageId: 'pureWaitGuard' })
+            else if (
+              file === 'src/quit-scene.ts' &&
+              (node.source.value === 'effect/Clock' ||
+                node.source.value === 'effect/DateTime' ||
+                node.source.value === 'effect/Random')
+            )
+              context.report({ node, messageId: 'pureQuitScene' })
+          },
+          CallExpression(node) {
+            if (rel() !== 'src/quit-scene.ts') return
+            const member = memberOf(node.callee)
+            if (member === undefined) return
+            let root: string | undefined
+            if (member.object.length === 2 && member.object[0] === 'globalThis')
+              [, root] = member.object
+            else if (member.object.length === 1) [root] = member.object
+            if (
+              (root === 'Date' && member.property === 'now') ||
+              (root === 'performance' && member.property === 'now') ||
+              (root === 'Math' && member.property === 'random')
+            )
+              context.report({ node, messageId: 'pureQuitScene' })
+          },
+          NewExpression(node) {
+            if (rel() !== 'src/quit-scene.ts') return
+            if (node.callee.type === 'Identifier' && node.callee.name === 'Date')
+              context.report({ node, messageId: 'pureQuitScene' })
+          },
+        }
+      },
+    } satisfies Rule,
+    'no-global-visual-coupling': {
+      meta: {
+        type: 'problem',
+        schema: [],
+        messages: {
+          noVisualCoupling:
+            'Do not couple src/ to global visual extensions ({{name}}); global extensions adapt to dev, never the reverse (ADR 0006).',
+        },
+      },
+      createOnce(context) {
+        const check = (node: NodeOf<'Literal'> | NodeOf<'TemplateLiteral'>, text: string) => {
+          const match = GLOBAL_VISUAL_EXTENSIONS.exec(text)
+          if (match !== null)
+            context.report({ node, messageId: 'noVisualCoupling', data: { name: match[0] } })
+        }
+        return {
+          Literal(node) {
+            if (typeof node.value === 'string') check(node, node.value)
+          },
+          TemplateLiteral(node) {
+            check(node, written(node))
+          },
+        }
+      },
+    } satisfies Rule,
+    'no-real-profiles-in-tests': {
+      meta: {
+        type: 'problem',
+        schema: [],
+        messages: {
+          noRealProfiles:
+            "Tests must use disposable profile fixtures (tests/profile-fixture.ts), never the owner's untracked profiles/ directory.",
+        },
+      },
+      createOnce(context) {
+        return {
+          Literal(node) {
+            if (typeof node.value === 'string' && REAL_PROFILES_LITERAL.test(node.value))
+              context.report({ node, messageId: 'noRealProfiles' })
+          },
+          TemplateLiteral(node) {
+            if (REAL_PROFILES_LITERAL.test(written(node)))
+              context.report({ node, messageId: 'noRealProfiles' })
+          },
+          CallExpression(node) {
+            const member = memberOf(node.callee)
+            const name = node.callee.type === 'Identifier' ? node.callee.name : member?.property
+            if (name !== 'join' && name !== 'resolve') return
+            const [first, second] = node.arguments
+            if (
+              first?.type === 'Identifier' &&
+              REPO_ROOT_IDENTIFIERS.has(first.name) &&
+              second?.type === 'Literal' &&
+              typeof second.value === 'string' &&
+              (second.value === 'profiles' || second.value.startsWith('profiles/'))
+            )
+              context.report({ node, messageId: 'noRealProfiles' })
+          },
+        }
+      },
+    } satisfies Rule,
+    'pi-subpath-allowlist': {
+      meta: {
+        type: 'problem',
+        schema: [],
+        messages: {
+          disallowedPiSubpath:
+            'Path imports into Pi hold private module copies whose state Pi never updates (ADR 0002). Only stateless allowlisted modules in scripts/code-policy.ts may call importPiModule or dynamically import @earendil-works/*.',
+        },
+      },
+      createOnce(context) {
+        const rel = () => relative(context.cwd, context.filename).replaceAll('\\', '/')
+        return {
+          ImportDeclaration(node) {
+            if (PI_SUBPATH_ALLOWLIST.has(rel()) || node.importKind === 'type') return
+            const hasValueSpecifier =
+              node.specifiers.length === 0 ||
+              node.specifiers.some(
+                specifier => !('importKind' in specifier) || specifier.importKind !== 'type'
+              )
+            if (hasValueSpecifier && /@earendil-works\/[^/]+\/.+/.test(node.source.value)) {
+              context.report({ node, messageId: 'disallowedPiSubpath' })
+              return
+            }
+            for (const specifier of node.specifiers) {
+              if (
+                (!('importKind' in specifier) || specifier.importKind !== 'type') &&
+                importedName(specifier) === 'importPiModule'
+              )
+                context.report({ node: specifier, messageId: 'disallowedPiSubpath' })
+            }
+          },
+          CallExpression(node) {
+            if (PI_SUBPATH_ALLOWLIST.has(rel())) return
+            const member = memberOf(node.callee)
+            if (
+              (node.callee.type === 'Identifier' && node.callee.name === 'importPiModule') ||
+              member?.property === 'importPiModule'
+            )
+              context.report({ node, messageId: 'disallowedPiSubpath' })
+          },
+          ImportExpression(node) {
+            if (PI_SUBPATH_ALLOWLIST.has(rel())) return
+            const { source } = node
+            let text = ''
+            if (source.type === 'Literal' && typeof source.value === 'string') text = source.value
+            else if (source.type === 'TemplateLiteral') text = written(source)
+            if (text.includes('@earendil-works/'))
+              context.report({ node, messageId: 'disallowedPiSubpath' })
           },
         }
       },

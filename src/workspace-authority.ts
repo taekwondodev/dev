@@ -384,6 +384,8 @@ export class WorkspaceAuthority {
   }
 
   private watchSqliteTarget(key: number, path: string, parentDir: string): SqliteWatch {
+    if (/-(?:wal|shm|journal)$/.test(path))
+      throw new Error(`Refusing to watch SQLite sidecar file: ${path}`)
     const parentDevIno = parentDirDevIno(parentDir)
     if (parentDevIno === undefined) return { watched: false, parentDevIno: undefined }
     const watcher = this.ensureWatcher()

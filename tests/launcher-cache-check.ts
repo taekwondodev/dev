@@ -69,6 +69,7 @@ try {
             assert.notEqual(specifier, 'effect', 'launcher startup must use specific Effect modules');
             assert.ok(specifier !== 'linkedom' && specifier !== '@mozilla/readability', 'launcher startup must not load the HTML libraries');
             assert.ok(specifier !== 'node:http' && specifier !== 'node:https', 'launcher startup must not load the HTTP client');
+            assert.ok(specifier !== 'node:readline' && specifier !== 'node:sqlite', 'launcher startup must defer readline and sqlite until needed');
             if (
               specifier === './launcher-runtime.ts' ||
               specifier.endsWith('/launcher-runtime.mjs')

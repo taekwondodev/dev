@@ -27,6 +27,7 @@ import type * as Pi from '@earendil-works/pi-coding-agent'
 import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
 import * as Scope from 'effect/Scope'
+import { LAUNCHER_CLI_ITEMS } from '../../src/launcher-cli.ts'
 import { acquireMaintenance, acquireRuntime } from '../../src/runtime-coordination.ts'
 import { loadInstalledPi, makeClaims } from './workspace-check-support.ts'
 import { bundledWorkerUrl, openLifecycle } from './workspace-test-lifecycle.ts'
@@ -1433,17 +1434,29 @@ try {
     }
   )
   await claim(
-    'dev --help exits 0 with a usage that names every option and command of the launcher guide; an undefined option, a stray argument and a value option without its value are refused naming the argument; none of them resolves a data home',
+    'dev --help exits 0 with a usage that names every launcher CLI option and command; an undefined option, a stray argument and a value option without its value are refused naming the argument; none of them resolves a data home',
     async () => {
-      const guide = readFileSync(join(devRoot, 'docs', 'launcher.md'), 'utf8')
-      const documented = [...guide.matchAll(/^dev (--[a-z-]+|workspace)\b/gm)].map(
-        ([, name]) => name
+      const runtimeSource = readFileSync(join(devRoot, 'src', 'launcher-runtime.ts'), 'utf8')
+      const parsedOptions = [
+        ...new Set(
+          Array.from(runtimeSource.matchAll(/arg === '(--[a-z-]+|[a-z][a-z-]+)'/g), m => m[1]!)
+        ),
+      ]
+      assert.ok(
+        parsedOptions.length >= 10,
+        `launcher-runtime.ts parses at least 10 CLI items: ${parsedOptions.join(', ')}`
       )
-      assert.ok(documented.length >= 10, `the launcher guide lists its options: ${documented}`)
+      assert.deepEqual(
+        parsedOptions.filter(
+          item => !LAUNCHER_CLI_ITEMS.includes(item as (typeof LAUNCHER_CLI_ITEMS)[number])
+        ),
+        [],
+        'every CLI option parsed by launcher-runtime.ts is listed in LAUNCHER_CLI_ITEMS'
+      )
       const help = await withOptions(['--help'], neverData)
       assert.equal(help.code, 0, help.stderr)
       assert.deepEqual(
-        documented.filter(name => name !== undefined && !help.stdout.includes(name)),
+        LAUNCHER_CLI_ITEMS.filter(name => !help.stdout.includes(name)),
         [],
         help.stdout
       )

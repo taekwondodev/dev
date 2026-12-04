@@ -7,7 +7,7 @@ import {
   decodeAttemptRecord,
   type WorkSnapshot,
 } from '../../src/work-domain.ts'
-import { emptyWorkView, workView } from '../../src/work-view.ts'
+import { decodeWorkView, emptyWorkView, workView } from '../../src/work-view.ts'
 import { makeClaims } from '../workspace/workspace-check-support.ts'
 
 const { claim, passed } = makeClaims()
@@ -251,6 +251,45 @@ await claim(
         { id: first.id, taskId: 'tests', since: 500 },
       ],
     })
+  }
+)
+
+await claim(
+  'WorkView carries structured facts with no ANSI escapes or Nerd Font private-use glyphs',
+  () => {
+    const built = view(
+      [
+        record({ index: 1, assistantMessages: 2, skill: 'arena' }),
+        record({ index: 2, kind: 'process', taskId: 'tests', startedAt: 20 }),
+        record({ index: 3, status: 'failed', completedAt: 5, error: 'Timed out' }),
+        record({ index: 4 }),
+        record({ index: 5 }),
+        record({ index: 6 }),
+        record({ index: 7 }),
+      ],
+      {
+        live: new Map([
+          [
+            record({ index: 1 }).id,
+            { turns: 3, activity: { kind: 'tool', name: 'read', target: 'a.md' } },
+          ],
+          [record({ index: 4 }).id, { turns: 1, activity: { kind: 'tool', name: 'ls' } }],
+          [record({ index: 5 }).id, { turns: 1, activity: { kind: 'thinking' } }],
+          [record({ index: 6 }).id, { turns: 1, activity: { kind: 'writing' } }],
+          [
+            record({ index: 7 }).id,
+            { turns: 2, activity: { kind: 'retrying', message: 'rate limited' } },
+          ],
+        ]),
+        quiet: new Map([[record({ index: 2, kind: 'process' }).id, 500]]),
+      }
+    )
+    assert.deepEqual(decodeWorkView(built), built)
+    assert.deepEqual(decodeWorkView(emptyWorkView('session')), emptyWorkView('session'))
+    assert.throws(() => decodeWorkView({ sessionId: 's', children: 'bad' }))
+    const serialized = JSON.stringify(built)
+    assert.doesNotMatch(serialized, /\\u001b/)
+    assert.doesNotMatch(serialized, /\p{Co}/u)
   }
 )
 

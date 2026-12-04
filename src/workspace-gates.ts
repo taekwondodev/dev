@@ -40,6 +40,33 @@ export type GateRelease = () => void
 
 const MAX_VALIDATED_LOCKS = 512
 const validatedLockFiles = new Set<string>()
+const heldPathGates = new Map<string, number>()
+let activeSqlTransactions = 0
+
+export const enterSqlTransaction = (): void => {
+  activeSqlTransactions += 1
+}
+
+export const exitSqlTransaction = (): void => {
+  activeSqlTransactions = Math.max(0, activeSqlTransactions - 1)
+}
+
+const holdsPathInRepository = (
+  paths: AuthorityPaths,
+  commonPath: string,
+  repositoryId: WorkspaceId
+): boolean => {
+  const canonicalCommon = canonicalPathSlot(commonPath)
+  const repoRoot = basename(canonicalCommon) === '.git' ? dirname(canonicalCommon) : undefined
+  const upgradeWorktree =
+    repoRoot === undefined ? undefined : join(repoRoot, '.dev', 'upgrade', 'worktree')
+  const managedPrefix = `${join(canonicalPathSlot(paths.worktrees), repositoryId)}/`
+  for (const [held, count] of heldPathGates) {
+    if (count <= 0) continue
+    if (held === repoRoot || held === upgradeWorktree || held.startsWith(managedPrefix)) return true
+  }
+  return false
+}
 
 const cacheableLockPath = (path: string): boolean => !path.includes('/incarnations/')
 
@@ -118,6 +145,10 @@ const holdLock = (lock: {
   readonly busy: string
   readonly releaseFailure: string
 }): GateRelease => {
+  if (activeSqlTransactions > 0)
+    unavailable(
+      `Lock order violation: cannot acquire ${lock.name.toLowerCase()} inside an active SQLite transaction`
+    )
   let fd: number | undefined
   try {
     const acquired = native().flockAcquire(lock.path, !lock.exclusive, lock.waitMs, false)
@@ -282,11 +313,21 @@ export const acquirePathGates = (
   const canonical = canonicalPathSlot(path)
   const key = hash(canonical)
   const directory = gateDirectory(paths, 'paths', key)
-  const presence = acquireGate(
+  const rawPresence = acquireGate(
     join(directory, 'use.lock'),
     { kind: 'use', path: canonical, key },
     mode === 'removal'
   )
+  heldPathGates.set(canonical, (heldPathGates.get(canonical) ?? 0) + 1)
+  let presenceReleased = false
+  const presence: GateRelease = () => {
+    if (presenceReleased) return
+    rawPresence()
+    presenceReleased = true
+    const next = (heldPathGates.get(canonical) ?? 1) - 1
+    if (next <= 0) heldPathGates.delete(canonical)
+    else heldPathGates.set(canonical, next)
+  }
   try {
     if (mode === 'reader') return { use: presence }
     return {
@@ -320,6 +361,10 @@ export const acquireStructureGate = (
   repositoryId: WorkspaceId,
   waitMs = 0
 ): GateRelease => {
+  if (waitMs > 0 && holdsPathInRepository(paths, repository.commonPath, repositoryId))
+    unavailable(
+      `Lock order violation: cannot wait for repository lock while holding a checkout path lock (${repository.commonPath})`
+    )
   const key = repositoryId
   const directory = gateDirectory(paths, 'repos', key)
   return acquireGate(

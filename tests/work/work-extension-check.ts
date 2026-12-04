@@ -449,7 +449,13 @@ return JSON.stringify({
       withLead({ tools: ['work', 'bash'] }, async lead => {
         for (const command of ['sleep 240; echo ok', 'sleep 5', 'sleep 1 && sleep 2\n'])
           assert.ok(waitOnlyCommand(command), command)
-        for (const command of ['sleep 1; ls', 'echo ok', 'sleep', 'while true; do sleep 1; done'])
+        for (const command of [
+          'sleep 1; ls',
+          'echo ok',
+          'sleep',
+          'node app &',
+          'while true; do sleep 1; done',
+        ])
           assert.ok(!waitOnlyCommand(command), command)
         for (const command of [
           'sleep 240; /tmp/ds.sh',
@@ -469,6 +475,7 @@ return JSON.stringify({
           'ls; sleep 240',
           'for i in 1 2; do sleep 30; done',
           'node app & pid=$!; sleep 8; kill $pid',
+          'sleep 60 &',
           'sleep x; ls',
           'sleep x; sleep 30; ls',
         ])

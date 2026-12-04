@@ -1,47 +1,59 @@
+import * as Schema from 'effect/Schema'
 import { attemptError, settledTurns } from './work-actions.ts'
-import type {
+import {
   AttemptId,
-  AttemptView,
-  ChildActivity,
-  ChildLive,
-  ContextUsage,
-  WorkAccess,
-  WorkSnapshot,
-  WorkStatus,
+  ChildActivitySchema,
+  ContextUsageSchema,
+  WorkAccessSchema,
+  WorkStatusSchema,
+  type AttemptView,
+  type ChildLive,
+  type WorkSnapshot,
 } from './work-domain.ts'
 
 export const WORK_VIEW_EVENT = 'dev/work-view'
 
-export interface WorkChildView {
-  readonly id: AttemptId
-  readonly taskId: string
-  readonly parent?: AttemptId
-  readonly status: WorkStatus
-  readonly skill?: string
-  readonly coordinator: boolean
-  readonly access?: WorkAccess
-  readonly model?: string
-  readonly effort?: string
-  readonly context?: ContextUsage
-  readonly startedAt: number
-  readonly completedAt?: number
-  readonly turns: number
-  readonly activity?: ChildActivity
-  readonly error?: string
-}
+export const WorkChildViewSchema = Schema.Struct({
+  id: AttemptId,
+  taskId: Schema.String,
+  parent: Schema.optionalKey(AttemptId),
+  status: WorkStatusSchema,
+  skill: Schema.optionalKey(Schema.String),
+  coordinator: Schema.Boolean,
+  access: Schema.optionalKey(WorkAccessSchema),
+  model: Schema.optionalKey(Schema.String),
+  effort: Schema.optionalKey(Schema.String),
+  context: Schema.optionalKey(ContextUsageSchema),
+  startedAt: Schema.Finite,
+  completedAt: Schema.optionalKey(Schema.Finite),
+  turns: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  activity: Schema.optionalKey(ChildActivitySchema),
+  error: Schema.optionalKey(Schema.String),
+})
+export type WorkChildView = typeof WorkChildViewSchema.Type
 
-export interface QuietCommandView {
-  readonly id: AttemptId
-  readonly taskId: string
-  readonly since: number
-}
+export const QuietCommandViewSchema = Schema.Struct({
+  id: AttemptId,
+  taskId: Schema.String,
+  since: Schema.Finite,
+})
+export type QuietCommandView = typeof QuietCommandViewSchema.Type
 
-export interface WorkView {
-  readonly sessionId: string
-  readonly children: readonly WorkChildView[]
-  readonly commands: { readonly running: number; readonly quiet: readonly QuietCommandView[] }
-  readonly blocks: { readonly agentsBlocked: boolean; readonly reactivationSuspended: boolean }
-}
+export const WorkViewSchema = Schema.Struct({
+  sessionId: Schema.String,
+  children: Schema.Array(WorkChildViewSchema),
+  commands: Schema.Struct({
+    running: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+    quiet: Schema.Array(QuietCommandViewSchema),
+  }),
+  blocks: Schema.Struct({
+    agentsBlocked: Schema.Boolean,
+    reactivationSuspended: Schema.Boolean,
+  }),
+})
+export type WorkView = typeof WorkViewSchema.Type
+
+export const decodeWorkView = Schema.decodeUnknownSync(WorkViewSchema)
 
 export interface WorkViewInput {
   readonly sessionId: string
