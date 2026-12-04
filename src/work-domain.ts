@@ -144,11 +144,17 @@ export type Usage = typeof UsageSchema.Type
 
 export const ACTIVITY_TEXT_LIMIT = 120
 
-export type ChildActivity =
-  | { readonly kind: 'tool'; readonly name: string; readonly target?: string }
-  | { readonly kind: 'thinking' }
-  | { readonly kind: 'writing' }
-  | { readonly kind: 'retrying'; readonly message: string }
+export const ChildActivitySchema = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal('tool'),
+    name: Schema.String,
+    target: Schema.optionalKey(Schema.String),
+  }),
+  Schema.Struct({ kind: Schema.Literal('thinking') }),
+  Schema.Struct({ kind: Schema.Literal('writing') }),
+  Schema.Struct({ kind: Schema.Literal('retrying'), message: Schema.String }),
+])
+export type ChildActivity = typeof ChildActivitySchema.Type
 
 export interface ChildLive {
   readonly turns: number

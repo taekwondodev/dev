@@ -38,6 +38,13 @@ const REPO_ROOT_IDENTIFIERS = new Set([
   'installationRoot',
   'INSTALLATION_ROOT',
 ])
+const PI_SUBPATH_ALLOWLIST = new Set([
+  'src/pi-runtime.ts',
+  'src/background-compaction.ts',
+  'src/launcher-runtime.ts',
+  'src/repository-picker.ts',
+  'src/codemode-output-limit.ts',
+])
 const EFFECT_BOUNDARY_ALLOWLIST = new Map<string, ReadonlySet<string>>([
   ['node:http', new Set()],
   ['http', new Set()],
@@ -975,6 +982,58 @@ const plugin = {
               (second.value === 'profiles' || second.value.startsWith('profiles/'))
             )
               context.report({ node, messageId: 'noRealProfiles' })
+          },
+        }
+      },
+    } satisfies Rule,
+    'pi-subpath-allowlist': {
+      meta: {
+        type: 'problem',
+        schema: [],
+        messages: {
+          disallowedPiSubpath:
+            'Path imports into Pi hold private module copies whose state Pi never updates (ADR 0002). Only stateless allowlisted modules in scripts/code-policy.ts may call importPiModule or dynamically import @earendil-works/*.',
+        },
+      },
+      createOnce(context) {
+        const rel = () => relative(context.cwd, context.filename).replaceAll('\\', '/')
+        return {
+          ImportDeclaration(node) {
+            if (PI_SUBPATH_ALLOWLIST.has(rel()) || node.importKind === 'type') return
+            const hasValueSpecifier =
+              node.specifiers.length === 0 ||
+              node.specifiers.some(
+                specifier => !('importKind' in specifier) || specifier.importKind !== 'type'
+              )
+            if (hasValueSpecifier && /@earendil-works\/[^/]+\/.+/.test(node.source.value)) {
+              context.report({ node, messageId: 'disallowedPiSubpath' })
+              return
+            }
+            for (const specifier of node.specifiers) {
+              if (
+                (!('importKind' in specifier) || specifier.importKind !== 'type') &&
+                importedName(specifier) === 'importPiModule'
+              )
+                context.report({ node: specifier, messageId: 'disallowedPiSubpath' })
+            }
+          },
+          CallExpression(node) {
+            if (PI_SUBPATH_ALLOWLIST.has(rel())) return
+            const member = memberOf(node.callee)
+            if (
+              (node.callee.type === 'Identifier' && node.callee.name === 'importPiModule') ||
+              member?.property === 'importPiModule'
+            )
+              context.report({ node, messageId: 'disallowedPiSubpath' })
+          },
+          ImportExpression(node) {
+            if (PI_SUBPATH_ALLOWLIST.has(rel())) return
+            const { source } = node
+            let text = ''
+            if (source.type === 'Literal' && typeof source.value === 'string') text = source.value
+            else if (source.type === 'TemplateLiteral') text = written(source)
+            if (text.includes('@earendil-works/'))
+              context.report({ node, messageId: 'disallowedPiSubpath' })
           },
         }
       },

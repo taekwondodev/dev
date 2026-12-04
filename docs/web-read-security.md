@@ -12,6 +12,5 @@ Part of [SECURITY](../SECURITY.md). Network policy and Chrome flags live in `src
 
 - **Chrome DNS rebinding:** Chrome resolves hostnames independently after DevTools admission, so DNS rebinding can reach private services if Chrome's own protections allow it. Static retrieval pins connections and does not share this gap.
 - **`preconnect`:** A private-address `preconnect` can open a data-less TCP handshake. Profile or background traffic outside DevTools interception is outside dev's enforcement.
-- **HTTPS `WebTransport` removal:** Removing `WebTransport` has not been verified on an HTTPS page ([PR #143](https://github.com/taekwondodev/dev/pull/143)).
 
 These limits do not authorize private-network access. Treat all fetched content as untrusted text, including pages read through your signed-in account.

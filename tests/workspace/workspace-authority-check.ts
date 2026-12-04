@@ -24,7 +24,8 @@ import {
 import { unsupportedAuthorityStorage, WorkspaceAuthority } from '../../src/workspace-authority.ts'
 import { canonicalGitWorkspace } from '../../src/workspace-git.ts'
 import { authorityPaths } from '../../src/workspace-authority-root.ts'
-import { acquirePathGates, releaseGates } from '../../src/workspace-gates.ts'
+import { acquirePathGates, acquireStructureGate, releaseGates } from '../../src/workspace-gates.ts'
+import { transaction } from '../../src/workspace-sqlite.ts'
 import { native } from '../../src/native.ts'
 import { equalWith } from './workspace-check-support.ts'
 import { faultInjector, openLifecycle, type TestAttachment } from './workspace-test-lifecycle.ts'
@@ -2381,6 +2382,86 @@ try {
         await a6.close()
       } finally {
         await isoLifecycle.close()
+      }
+    }
+  )
+
+  await claim(
+    'runtime lock-order assertions forbid waiting on a repository structure gate while holding a path gate and forbid acquiring any gate inside an active SQLite transaction, while allowing non-blocking waitMs=0 structure acquisition',
+    () => {
+      const gateRoot = join(sandbox, 'lock-order-root')
+      const paths = authorityPaths(gateRoot)
+      mkdirSync(paths.gates, { recursive: true, mode: 0o700 })
+      const repoId =
+        '00000000-0000-4000-8000-000000000099' as import('../../src/workspace-domain.ts').WorkspaceId
+      const otherRepoId =
+        '00000000-0000-4000-8000-000000000098' as import('../../src/workspace-domain.ts').WorkspaceId
+      const pathGates = acquirePathGates(paths, repo, 'writer')
+      try {
+        assert.throws(
+          () => acquireStructureGate(paths, { commonPath: join(repo, '.git') }, repoId, 250),
+          /Lock order violation/
+        )
+        const nonBlocking = acquireStructureGate(
+          paths,
+          { commonPath: join(repo, '.git') },
+          repoId,
+          0
+        )
+        nonBlocking()
+        const siblingBare = acquireStructureGate(
+          paths,
+          { commonPath: join(sandbox, 'sibling.git') },
+          otherRepoId,
+          250
+        )
+        siblingBare()
+      } finally {
+        releaseGates(pathGates)
+      }
+      const managedPath = join(paths.worktrees, repoId, '00000000-0000-4000-8000-000000000077')
+      mkdirSync(managedPath, { recursive: true, mode: 0o700 })
+      const managedGates = acquirePathGates(paths, managedPath, 'writer')
+      try {
+        assert.throws(
+          () => acquireStructureGate(paths, { commonPath: join(repo, '.git') }, repoId, 250),
+          /Lock order violation/
+        )
+      } finally {
+        releaseGates(managedGates)
+      }
+      const db = new DatabaseSync(':memory:')
+      try {
+        assert.throws(
+          () =>
+            transaction(db, () => {
+              const gate = acquireStructureGate(
+                paths,
+                { commonPath: join(repo, '.git') },
+                repoId,
+                0
+              )
+              gate()
+            }),
+          /Lock order violation/
+        )
+        assert.throws(
+          () =>
+            transaction(db, () => {
+              const gates = acquirePathGates(paths, repo, 'reader')
+              releaseGates(gates)
+            }),
+          /Lock order violation/
+        )
+        const afterRollback = acquireStructureGate(
+          paths,
+          { commonPath: join(repo, '.git') },
+          repoId,
+          0
+        )
+        afterRollback()
+      } finally {
+        db.close()
       }
     }
   )

@@ -14,6 +14,7 @@ import * as Option from 'effect/Option'
 import * as Predicate from 'effect/Predicate'
 import * as Schema from 'effect/Schema'
 import { blocked, invalid, requireReview, unavailable, WorkspaceError } from './workspace-domain.ts'
+import { enterSqlTransaction, exitSqlTransaction } from './workspace-gates.ts'
 import { effectiveUid, fsyncParent, lstatIfExists, privateDirectory } from './workspace-platform.ts'
 import { errorText } from './error-text.ts'
 import { native, type SqliteVerificationResult } from './native.ts'
@@ -637,6 +638,7 @@ export const recordConnectionCurrent = (
 }
 export const transaction = <A>(db: DatabaseSync, operation: () => A): A => {
   db.exec('BEGIN IMMEDIATE')
+  enterSqlTransaction()
   try {
     const result = operation()
     db.exec('COMMIT')
@@ -646,5 +648,7 @@ export const transaction = <A>(db: DatabaseSync, operation: () => A): A => {
       db.exec('ROLLBACK')
     } catch {}
     throw cause
+  } finally {
+    exitSqlTransaction()
   }
 }

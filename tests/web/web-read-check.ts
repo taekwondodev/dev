@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
   existsSync,
@@ -13,6 +14,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { createServer as createHttpsServer } from 'node:https'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -35,7 +37,12 @@ import {
 } from './chrome-fixture.ts'
 import { CHROME_EXECUTABLES, findChrome, makeBrowserProfileOwner } from '../../src/web-profile.ts'
 import { makeBrowserAdmin } from '../../src/web-browser-owner.ts'
-import { BrowserError, makeRenderHost, type CdpClient } from '../../src/web-browser.ts'
+import {
+  BrowserError,
+  launchChrome,
+  makeRenderHost,
+  type CdpClient,
+} from '../../src/web-browser.ts'
 import { makeWebReader, type ReadOutcome, type WebReader } from '../../src/web-reader.ts'
 import {
   fetchPublic,
@@ -1379,6 +1386,148 @@ try {
           2,
           'one static fetch and one browser load'
         )
+      }
+    )
+    await claim(
+      'on an HTTPS secure context, WebTransport is disabled in both the page and a dedicated worker with SecurityError',
+      async () => {
+        const tlsDir = join(fixture, 'https-tls')
+        mkdirSync(tlsDir, { recursive: true, mode: 0o700 })
+        const keyPath = join(tlsDir, 'key.pem')
+        const certPath = join(tlsDir, 'cert.pem')
+        execFileSync(
+          'openssl',
+          [
+            'req',
+            '-x509',
+            '-newkey',
+            'rsa:2048',
+            '-nodes',
+            '-keyout',
+            keyPath,
+            '-out',
+            certPath,
+            '-days',
+            '1',
+            '-subj',
+            '/CN=app.fixture.invalid',
+            '-addext',
+            'subjectAltName=DNS:app.fixture.invalid',
+          ],
+          { stdio: ['ignore', 'ignore', 'pipe'] }
+        )
+        let workerDone = false
+        const gateResponses: ServerResponse[] = []
+        const flushGates = () => {
+          while (gateResponses.length > 0) {
+            const pending = gateResponses.shift()
+            if (pending !== undefined && !pending.writableEnded) {
+              pending.writeHead(200, { 'content-type': 'image/gif' })
+              pending.end('')
+            }
+          }
+        }
+        const httpsServer = createHttpsServer(
+          { key: readFileSync(keyPath), cert: readFileSync(certPath) },
+          (request, response) => {
+            if (request.url === '/gate') {
+              if (workerDone) {
+                response.writeHead(200, { 'content-type': 'image/gif' })
+                response.end('')
+              } else gateResponses.push(response)
+              return
+            }
+            if (request.url === '/worker-done') {
+              workerDone = true
+              flushGates()
+              response.writeHead(204)
+              response.end()
+              return
+            }
+            if (request.url === '/wt-worker.js') {
+              response.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8' })
+              response.end(
+                `const lines = ["worker secure: " + String(self.isSecureContext)];
+try { new WebTransport("https://app.fixture.invalid/wt"); lines.push("worker webtransport: opened") }
+catch (error) { lines.push("worker webtransport: " + error.name + ": " + error.message) }
+postMessage(lines.join("\\n"))`
+              )
+              return
+            }
+            response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+            response.end(
+              `<!doctype html><html><head><title>HTTPS WebTransport</title></head><body><pre id="out"></pre><script>
+const lines = ["page secure: " + String(window.isSecureContext)]
+try { new WebTransport("https://app.fixture.invalid/wt"); lines.push("page webtransport: opened") }
+catch (error) { lines.push("page webtransport: " + error.name + ": " + error.message) }
+const finish = () => {
+  document.getElementById("out").textContent = lines.join("\\n")
+  fetch("/worker-done").catch(() => {})
+}
+const worker = new Worker("/wt-worker.js")
+worker.onmessage = event => { lines.push(event.data); finish() }
+worker.onerror = error => { lines.push("worker error: " + error.message); finish() }
+</script><img src="/gate"></body></html>`
+            )
+          }
+        )
+        await new Promise<void>(resolve => {
+          httpsServer.listen(0, '127.0.0.1', () => resolve())
+        })
+        try {
+          const httpsAddr = httpsServer.address()
+          if (httpsAddr === null || typeof httpsAddr === 'string')
+            throw new Error('https fixture server has no port')
+          const httpsScope = Scope.makeUnsafe()
+          const httpsUserData = join(fixture, 'https-chrome-profile')
+          mkdirSync(httpsUserData, { recursive: true, mode: 0o700 })
+          try {
+            const rendered = await Effect.runPromise(
+              Scope.provide(httpsScope)(
+                Effect.gen(function* () {
+                  const browser = yield* launchChrome({
+                    executable: chrome,
+                    userDataDir: httpsUserData,
+                    extraArguments: [
+                      '--host-resolver-rules=MAP *.fixture.invalid 127.0.0.1',
+                      '--ignore-certificate-errors',
+                    ],
+                  })
+                  const host = yield* makeRenderHost(browser, {
+                    admit: url =>
+                      url.startsWith(`https://app.fixture.invalid:${httpsAddr.port}/`)
+                        ? Effect.void
+                        : Effect.fail(
+                            new WebNetworkError({
+                              reason: 'destination',
+                              message: `blocked ${url}`,
+                            })
+                          ),
+                  })
+                  return yield* host.render(`https://app.fixture.invalid:${httpsAddr.port}/`, {
+                    timeout: Duration.seconds(20),
+                    maxHtmlChars: 96 * 1024,
+                  })
+                })
+              )
+            )
+            assert.match(rendered.html, /page secure: true/)
+            assert.match(
+              rendered.html,
+              /page webtransport: SecurityError: WebTransport is disabled in browser reads/
+            )
+            assert.match(rendered.html, /worker secure: true/)
+            assert.match(
+              rendered.html,
+              /worker webtransport: SecurityError: WebTransport is disabled in browser reads/
+            )
+          } finally {
+            await Effect.runPromise(Scope.close(httpsScope, Exit.void))
+          }
+        } finally {
+          flushGates()
+          httpsServer.close()
+        }
       }
     )
   }

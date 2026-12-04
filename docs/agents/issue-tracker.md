@@ -15,4 +15,4 @@ Issues, specs, and implementation tickets live in `taekwondodev/dev` on GitHub.
 
 Native dependency APIs take the blocker's numeric database `id`, not its issue number or `node_id`. `issue_dependencies_summary.blocked_by` counts open blockers; in fallback mode inspect referenced issue states directly.
 
-Wayfinding maps use `wayfinder:map`; children use `wayfinder:research`, `wayfinder:grilling`, or `wayfinder:task`. Frontier follows map order among unassigned children with no open blockers.
+Wayfinding maps use `wayfinder:map`; children use `wayfinder:research`, `wayfinder:decision`, or `wayfinder:prerequisite`. Frontier follows map order among unassigned children with no open blockers.

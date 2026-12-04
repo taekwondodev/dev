@@ -170,6 +170,7 @@
         "dev/no-schema-migrations": "error",
         "dev/no-select-changes": "error",
         "dev/no-unsafe-workspace-ops": "error",
+        "dev/pi-subpath-allowlist": "error",
         "dev/pure-modules": "error",
         "typescript/no-non-null-assertion": "error"
       }
