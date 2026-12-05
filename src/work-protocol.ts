@@ -118,12 +118,15 @@ export const CoordinatorWorkInputSchema = Schema.Struct({
 
 export type WorkInput = typeof LeadWorkInputSchema.Type
 
-export const decodeWorkInput =
-  <Input extends WorkInput>(schema: Schema.Codec<Input, unknown>) =>
-  (input: unknown): Effect.Effect<Input, WorkError> =>
-    Schema.decodeUnknownEffect(schema)(input, { onExcessProperty: 'error' }).pipe(
+export const decodeWorkInput = <Input extends WorkInput>(
+  schema: Schema.Codec<Input, unknown>
+): ((input: unknown) => Effect.Effect<Input, WorkError>) => {
+  const decode = Schema.decodeUnknownEffect(schema)
+  return input =>
+    decode(input, { onExcessProperty: 'error' }).pipe(
       Effect.mapError(cause => new WorkError({ message: cause.message, cause }))
     )
+}
 
 const LeafOutcomeSchema = Schema.Struct({
   outcome: AttemptOutcomeSchema,

@@ -570,6 +570,7 @@ export type WorkFailure =
 
 export interface WorkOwnerService {
   readonly snapshot: Effect.Effect<WorkSnapshot, WorkFailure>
+  readonly hasActive: Effect.Effect<boolean>
   readonly live: Effect.Effect<ReadonlyMap<AttemptId, ChildLive>>
   readonly quiet: Effect.Effect<ReadonlyMap<AttemptId, number>>
   readonly quietDetails: (id: AttemptId) => Effect.Effect<QuietSnapshot | undefined>

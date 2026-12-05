@@ -36,23 +36,40 @@ const sleepSeconds = (segment: string): number | undefined => {
   return total
 }
 
-export const waitOnlyCommand = (command: string): boolean => {
-  const segments = segmentsOf(command)
-  return (
-    segments.some(segment => SLEEP.test(segment)) &&
-    segments.every(segment => SLEEP.test(segment) || FILLER.test(segment))
-  )
-}
+const isWaitOnlySegments = (segments: readonly string[]): boolean =>
+  segments.some(segment => SLEEP.test(segment)) &&
+  segments.every(segment => SLEEP.test(segment) || FILLER.test(segment))
 
-export const leadingLongSleep = (command: string): boolean => {
+const isLeadingLongSleepSegments = (segments: readonly string[]): boolean => {
   let total = 0
-  for (const segment of segmentsOf(command)) {
+  for (const segment of segments) {
     const seconds = sleepSeconds(segment)
     if (seconds === undefined) break
     total += seconds
     if (total >= LONG_SLEEP_SECONDS) return true
   }
   return false
+}
+
+export const classifyBashWait = (
+  command: string
+): { readonly waitOnly: boolean; readonly leadingLongSleep: boolean } => {
+  if (!command.includes('sleep')) return { waitOnly: false, leadingLongSleep: false }
+  const segments = segmentsOf(command)
+  return {
+    waitOnly: isWaitOnlySegments(segments),
+    leadingLongSleep: isLeadingLongSleepSegments(segments),
+  }
+}
+
+export const waitOnlyCommand = (command: string): boolean => {
+  if (!command.includes('sleep')) return false
+  return isWaitOnlySegments(segmentsOf(command))
+}
+
+export const leadingLongSleep = (command: string): boolean => {
+  if (!command.includes('sleep')) return false
+  return isLeadingLongSleepSegments(segmentsOf(command))
 }
 
 export const waitRefusal = (running: string): string =>

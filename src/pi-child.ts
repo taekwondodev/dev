@@ -3,7 +3,6 @@ import { constants as osConstants } from 'node:os'
 import { isAbsolute } from 'node:path'
 import type { Writable } from 'node:stream'
 
-import * as Clock from 'effect/Clock'
 import * as Deferred from 'effect/Deferred'
 import * as Duration from 'effect/Duration'
 import * as Effect from 'effect/Effect'
@@ -12,6 +11,7 @@ import * as FileSystem from 'effect/FileSystem'
 import * as Predicate from 'effect/Predicate'
 import * as Result from 'effect/Result'
 import * as Schema from 'effect/Schema'
+import * as Scope from 'effect/Scope'
 import type * as Pi from '@earendil-works/pi-coding-agent'
 
 import {
@@ -31,6 +31,7 @@ import { AbsolutePath, WorkspaceGrantSchema } from './workspace-domain.ts'
 import { childWorkspaceExtension, type CheckChildWorkspace } from './work-child-workspace.ts'
 import type { AddressResolver } from './web-network.ts'
 import type { BrowserOwnerError } from './web-browser-owner.ts'
+import type { WebReader } from './web-reader.ts'
 import { CODEMODE_TOOL, READ_URL_TOOL } from './integrated-tools.ts'
 import { makeNativeWrites } from './workspace-native-write.ts'
 import { errorText, redactSecrets } from './error-text.ts'
@@ -53,6 +54,7 @@ import {
   processGateScript,
   processInfo,
   processTable,
+  readOwnedFamily,
   rootIdentityReused,
   type ObservedProcess,
 } from './process-family.ts'
@@ -317,8 +319,6 @@ const killGroup = (pid: number, signal: NodeJS.Signals): void => {
   }
 }
 
-const processIdentity = (item: ProcessObservation): string => `${item.pid}:${item.birth ?? ''}`
-
 const exitOf = (child: ChildProcess): Deferred.Deferred<ShellExit, ChildError> => {
   const exited = Deferred.makeUnsafe<ShellExit, ChildError>()
   child.once('error', cause => Deferred.doneUnsafe(exited, Exit.fail(toChildError(cause))))
@@ -342,25 +342,26 @@ const terminateTrackedFamily = Effect.fnUntraced(
   function* (entry: TrackedSubprocess) {
     for (;;) {
       const rootExited = entry.child.exitCode !== null || entry.child.signalCode !== null
-      const table = yield* Effect.option(processTable)
-      if (table._tag === 'None') {
+      const family = yield* Effect.option(
+        readOwnedFamily(
+          { pid: entry.root.pid, root: entry.root, known: entry.known },
+          { rootExited }
+        )
+      )
+      if (family._tag === 'None') {
         if (rootExited) return
         yield* Effect.sync(() => killGroup(entry.root.pid, 'SIGKILL'))
         yield* Effect.sleep(KILL_RETRY)
         continue
       }
-      const reused = rootIdentityReused(table.value, entry.root, rootExited)
-      const grouped = !reused && table.value.some(item => item.group === entry.root.pid)
-      const owned = reused
-        ? []
-        : ownedProcesses(table.value, entry.root.pid, entry.known, entry.root)
-      if (owned.length > 0) entry.known = owned
-      const identities = new Set(entry.known.map(processIdentity))
-      const tracked = table.value.filter(item => identities.has(processIdentity(item)))
-      if (!grouped && tracked.length === 0) return
+      if (family.value.reused) return
+      const owned = family.value.processes
+      if (owned.length === 0) return
+      entry.known = owned
+      const grouped = owned.some(item => item.group === entry.root.pid)
       yield* Effect.sync(() => {
         if (grouped) killGroup(entry.root.pid, 'SIGKILL')
-        for (const item of tracked)
+        for (const item of owned)
           try {
             process.kill(item.pid, 'SIGKILL')
           } catch {}
@@ -599,9 +600,20 @@ export const makeChildProcessTracker = (): ChildProcessTracker => {
 
   const snapshot: Effect.Effect<ChildProcessSnapshot, WorkError> = Effect.gen(function* () {
     if (families.size === 0) return { processes: [], identityReused: false }
-    const table = yield* processTable.pipe(
-      Effect.mapError(cause => new WorkError({ message: errorText(cause), cause }))
-    )
+    if (families.size === 1) {
+      const [entry] = families
+      if (entry === undefined) return { processes: [], identityReused: false }
+      const rootExited = entry.child.exitCode !== null || entry.child.signalCode !== null
+      const family = yield* readOwnedFamily(
+        { pid: entry.root.pid, root: entry.root, known: entry.known },
+        { rootExited }
+      )
+      if (family.reused) return { processes: [], identityReused: true }
+      entry.known = family.processes
+      if (family.processes.length === 0 && rootExited) families.delete(entry)
+      return { processes: family.processes, identityReused: false }
+    }
+    const table = yield* processTable
     const byPid = new Map<number, ProcessObservation>()
     let identityReused = false
     for (const entry of families) {
@@ -619,7 +631,7 @@ export const makeChildProcessTracker = (): ChildProcessTracker => {
       for (const item of known) byPid.set(item.pid, item)
     }
     return { processes: [...byPid.values()], identityReused }
-  })
+  }).pipe(Effect.mapError(cause => new WorkError({ message: errorText(cause), cause })))
 
   const signalAll = (signal: 'SIGTERM' | 'SIGKILL'): Effect.Effect<string | undefined> =>
     Effect.gen(function* () {
@@ -774,7 +786,8 @@ function assignedSkills(request: ChildRequest, skills: readonly Pi.Skill[]): Pi.
   return skills.filter(
     skill =>
       skill.name === request.skill ||
-      new RegExp(`(^|[^\\w-])${escapeRegExp(skill.name)}(?![\\w-])`).test(request.prompt)
+      (request.prompt.includes(skill.name) &&
+        new RegExp(`(^|[^\\w-])${escapeRegExp(skill.name)}(?![\\w-])`).test(request.prompt))
   )
 }
 
@@ -1177,8 +1190,6 @@ const loadChildModulesPromise = () =>
   Promise.all([
     import('./background-compaction.ts'),
     import('./codemode-output-limit.ts'),
-    import('./web-browser-owner.ts'),
-    import('./web-reader.ts'),
     import('./web-extension.ts'),
   ])
 
@@ -1195,6 +1206,52 @@ const loadChildModulesOnce = () =>
     },
     catch: toChildError,
   })
+
+const makeLazyChildWebReader = Effect.fnUntraced(function* (options: {
+  readonly dataHome: string
+  readonly ensureOwner: Effect.Effect<void, BrowserOwnerError>
+  readonly resolveAddress?: AddressResolver
+  readonly readerScope: Scope.Scope
+}): Effect.fn.Return<WebReader> {
+  let used = false
+  const reader = yield* Effect.cached(
+    Effect.gen(function* () {
+      const [{ makeSessionRenderer }, { makeWebReader }] = yield* Effect.all(
+        [
+          Effect.promise(() => import('./web-browser-owner.ts')),
+          Effect.promise(() => import('./web-reader.ts')),
+        ],
+        { concurrency: 'unbounded' }
+      )
+      return yield* Scope.provide(options.readerScope)(
+        Effect.flatMap(
+          makeSessionRenderer({
+            dataHome: options.dataHome,
+            ensureOwner: options.ensureOwner,
+          }),
+          renderer =>
+            makeWebReader({
+              renderer,
+              ...(options.resolveAddress === undefined
+                ? {}
+                : { resolveAddress: options.resolveAddress }),
+            })
+        )
+      )
+    })
+  )
+  return {
+    read: (input, signal) =>
+      Effect.suspend(() => {
+        used = true
+        return Effect.flatMap(reader, active => active.read(input, signal))
+      }),
+    endSession: reason =>
+      Effect.suspend(() =>
+        used ? Effect.flatMap(reader, active => active.endSession(reason)) : Effect.void
+      ),
+  }
+})
 
 const cachedCodemodeLimits = new Map<string, Pi.ExtensionFactory>()
 
@@ -1225,7 +1282,8 @@ const acquireSession = Effect.fn('acquireSession')(function* (
     },
     { concurrency: 'unbounded' }
   )
-  const [compactionMod, codemodeMod, browserOwnerMod, webReaderMod, webExtensionMod] = modules
+  const [compactionMod, codemodeMod, webExtensionMod] = modules
+  const readerScope = yield* Effect.scope
   const projectGitRoot = request.workspace.checkout
   const settingsManager = yield* Effect.try({
     try: () =>
@@ -1271,17 +1329,12 @@ const acquireSession = Effect.fn('acquireSession')(function* (
         .createBackgroundCompaction(loaded.api, loaded.packageInfo.root, { interactive: false })
         .pipe(Effect.mapError(toChildError)),
       codemodeOutputLimit: resolveCodemodeOutputLimit(),
-      webReader: Effect.flatMap(
-        browserOwnerMod.makeSessionRenderer({
-          dataHome: request.dataHome,
-          ensureOwner: ensureBrowserOwner,
-        }),
-        renderer =>
-          webReaderMod.makeWebReader({
-            renderer,
-            ...(host?.resolveAddress === undefined ? {} : { resolveAddress: host.resolveAddress }),
-          })
-      ),
+      webReader: makeLazyChildWebReader({
+        dataHome: request.dataHome,
+        ensureOwner: ensureBrowserOwner,
+        ...(host?.resolveAddress === undefined ? {} : { resolveAddress: host.resolveAddress }),
+        readerScope,
+      }),
     },
     { concurrency: 'unbounded' }
   )
@@ -1495,10 +1548,10 @@ const runSession = Effect.fnUntraced(
     state: ChildState,
     request: ChildRequest,
     send: (message: ChildMessage) => Effect.Effect<void, ChildError>,
+    emit: ChildEmitter,
     options: ChildRunOptions
   ) {
     const { signal, coordinator } = options
-    const context = yield* Effect.context()
     const resource = yield* Effect.acquireRelease(
       acquireSession(state, request, options),
       acquired => releaseSession(state, acquired, signal)
@@ -1515,35 +1568,35 @@ const runSession = Effect.fnUntraced(
       sessionFile: resource.sessionFile,
       resources: resource.resourceContext,
     })
-    const lastProgress = { value: 0 }
-    const emitProgress = Effect.fnUntraced(function* (force: boolean) {
-      const now = force ? 0 : yield* Clock.currentTimeMillis
-      if (!force && now - lastProgress.value < PROGRESS_INTERVAL_MS) return
-      if (!force) lastProgress.value = now
-      const current = telemetry(resource.session)
-      state.telemetry = current
-      yield* send({ type: 'progress', usage: current.usage, context: current.context })
-    })
-    yield* Effect.acquireRelease(
-      Effect.sync(() =>
-        resource.session.subscribe(event => {
-          if (event.type !== 'turn_end') return
-          void Effect.runPromiseWith(context)(emitProgress(false)).catch(() => {})
-        })
-      ),
-      cleanup => Effect.sync(cleanup)
-    )
+    const safeEmit = (message: ChildMessage): void => {
+      try {
+        emit(message)
+      } catch {}
+    }
+    let lastProgress = 0
     const activity = makeActivitySender(level => {
-      void Effect.runPromiseWith(context)(send({ type: 'activity', ...level })).catch(() => {})
+      safeEmit({ type: 'activity', ...level })
     })
     let observed = initialActivity
     yield* Effect.acquireRelease(
       Effect.sync(() =>
         resource.session.subscribe(event => {
+          if (event.type === 'turn_end') {
+            const now = Date.now()
+            if (now - lastProgress >= PROGRESS_INTERVAL_MS) {
+              lastProgress = now
+              try {
+                const current = telemetry(resource.session)
+                state.telemetry = current
+                safeEmit({ type: 'progress', usage: current.usage, context: current.context })
+              } catch {}
+            }
+          }
           const next = reduceActivity(observed, event)
-          if (next === observed) return
-          observed = next
-          activity.offer(liveLevel(next))
+          if (next !== observed) {
+            observed = next
+            activity.offer(liveLevel(next))
+          }
         })
       ),
       cleanup =>
@@ -1612,7 +1665,7 @@ export const runPiChild = Effect.fn('runPiChild')(function* (
     Effect.gen(function* () {
       const request = yield* validateRequest(rawRequest, options.checkWorkspace, options.signal)
       state.request = request
-      return yield* Effect.result(runSession(state, request, send, options))
+      return yield* Effect.result(runSession(state, request, send, emit, options))
     })
   )
 

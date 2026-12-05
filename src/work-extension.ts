@@ -30,11 +30,16 @@ import {
   type WorkSnapshot,
 } from './work-domain.ts'
 import { quotaExhausted } from './work-dispatch.ts'
-import { quietFacts, quietText, workResultText, type QuietOutcome } from './work-model-text.ts'
+import {
+  quietFacts,
+  quietTextFromFacts,
+  workResultText,
+  type QuietOutcome,
+} from './work-model-text.ts'
 import { cacheWarm, makeQuietLedger, wakesForQuiet, type QuietNotice } from './work-quiet.ts'
 import type { RestingState } from './program-status.ts'
 import { emptyWorkView, WORK_VIEW_EVENT, workView } from './work-view.ts'
-import { leadingLongSleep, sleepRefusal, waitOnlyCommand, waitRefusal } from './work-wait-guard.ts'
+import { classifyBashWait, sleepRefusal, waitRefusal } from './work-wait-guard.ts'
 import {
   decodeWorkInput,
   LeadWorkInputSchema,
@@ -168,18 +173,18 @@ const quietReached = (sessions: Pick<Pi.SessionManager, 'getBranch'>, id: Attemp
     return details._tag === 'Success' && details.success.attempts.includes(id)
   })
 
-const quietMessage = (items: readonly QuietItem[]) => ({
-  customType: QUIET_MESSAGE,
-  display: true,
-  content: quietText(
-    items.map(item => item.quiet),
-    QUIET_GUIDANCE
-  ),
-  details: {
-    attempts: items.map(item => item.id),
-    quiet: items.map(item => quietFacts(item.quiet)),
-  },
-})
+const quietMessage = (items: readonly QuietItem[]) => {
+  const facts = items.map(item => quietFacts(item.quiet))
+  return {
+    customType: QUIET_MESSAGE,
+    display: true,
+    content: quietTextFromFacts(facts, QUIET_GUIDANCE),
+    details: {
+      attempts: items.map(item => item.id),
+      quiet: facts,
+    },
+  }
+}
 
 const leadOutcomeMessage = (items: readonly AttemptView[]) =>
   outcomeMessage(
@@ -269,14 +274,14 @@ const canDeferWorkStore = (dataHome: string, sessionId: string): boolean => {
     const sqlite = process.getBuiltinModule('node:sqlite') as typeof Sqlite | undefined
     if (sqlite === undefined) return false
     db = new sqlite.DatabaseSync(dbPath, { readOnly: true, timeout: 0, allowExtension: false })
-    const integrity = db.prepare('PRAGMA quick_check(1)').get() as
-      | { readonly quick_check?: unknown }
-      | undefined
-    if (integrity?.quick_check !== 'ok') return false
     const row = db
       .prepare('SELECT 1 AS found FROM attempts WHERE session_id = ? LIMIT 1')
       .get(sessionId)
-    return row === undefined
+    if (row !== undefined) return false
+    const integrity = db.prepare('PRAGMA quick_check(1)').get() as
+      | { readonly quick_check?: unknown }
+      | undefined
+    return integrity?.quick_check === 'ok'
   } catch {
     return false
   } finally {
@@ -332,6 +337,7 @@ export const createWorkExtension = ({
     publishing: boolean
     again: boolean
     lastAt: number
+    lastEmittedJson?: string
     failureNotified: boolean
     batchStart: number
   } = {
@@ -484,17 +490,19 @@ export const createWorkExtension = ({
             view.snapshot = snapshot
             view.lastAt = Date.now()
             view.failureNotified = false
-            events?.emit(
-              WORK_VIEW_EVENT,
-              workView({
-                sessionId: owner.sessionId,
-                snapshot,
-                live,
-                quiet,
-                batchStart: view.batchStart,
-                reactivationSuspended: reactivation === 'suspended',
-              })
-            )
+            const nextView = workView({
+              sessionId: owner.sessionId,
+              snapshot,
+              live,
+              quiet,
+              batchStart: view.batchStart,
+              reactivationSuspended: reactivation === 'suspended',
+            })
+            const serialized = JSON.stringify(nextView)
+            if (serialized !== view.lastEmittedJson) {
+              view.lastEmittedJson = serialized
+              events?.emit(WORK_VIEW_EVENT, nextView)
+            }
           })
         ),
         Effect.catchCause(cause =>
@@ -518,7 +526,7 @@ export const createWorkExtension = ({
   }
 
   const scheduleView = (refresh: boolean): void => {
-    if (sessionOwner?._tag !== 'active') return
+    if (sessionOwner?._tag !== 'active' || context === undefined || !context.hasUI) return
     if (refresh) view.stale = true
     if (view.publishing) {
       view.again = true
@@ -534,6 +542,7 @@ export const createWorkExtension = ({
     view.snapshot = undefined
     view.stale = true
     view.again = false
+    view.lastEmittedJson = undefined
     view.failureNotified = false
     if (context?.hasUI) events?.emit(WORK_VIEW_EVENT, emptyWorkView(owner.sessionId))
   }
@@ -850,13 +859,19 @@ export const createWorkExtension = ({
     return Exit.isSuccess(status) && !status.value.agentsBlocked
   }
 
-  const canWakeForQuiet = (scope: DeliveryScope): boolean =>
-    wakesForQuiet({
-      streaming: scope.session.isStreaming,
-      idle: idleDeliveryReady && scope.context.isIdle(),
+  const canWakeForQuiet = (scope: DeliveryScope): boolean => {
+    const streaming = scope.session.isStreaming
+    const idle = idleDeliveryReady && scope.context.isIdle()
+    if (streaming || !idle) return false
+    const canReactivate = canWake(scope)
+    if (!canReactivate) return false
+    return wakesForQuiet({
+      streaming,
+      idle,
       warm: cacheWarm(scope.session.sessionManager.getBranch(), now()),
-      canReactivate: canWake(scope),
+      canReactivate,
     })
+  }
 
   const describeQuiet = (
     owner: SessionOwner,
@@ -1048,12 +1063,15 @@ export const createWorkExtension = ({
     })
   }
 
-  const activeWaitRefusal = async (command: string): Promise<string | undefined> => {
-    if (!waitOnlyCommand(command) || sessionOwner?._tag !== 'active') return undefined
+  const activeWaitRefusal = async (waitOnly: boolean): Promise<string | undefined> => {
+    const owner = sessionOwner
+    if (!waitOnly || owner?._tag !== 'active') return undefined
     const snapshot = await Effect.runPromise(
-      ownedBy(sessionOwner, owner => owner.snapshot).pipe(Effect.option)
+      ownedBy(owner, work =>
+        Effect.flatMap(work.hasActive, anyActive => (anyActive ? work.snapshot : Effect.undefined))
+      ).pipe(Effect.option)
     )
-    if (snapshot._tag === 'None') return undefined
+    if (snapshot._tag === 'None' || snapshot.value === undefined) return undefined
     const active = snapshot.value.records.filter(
       record => record.status === 'running' || record.status === 'waiting'
     )
@@ -1316,9 +1334,10 @@ export const createWorkExtension = ({
     pi.on('tool_call', async event => {
       const command = 'command' in event.input ? event.input.command : undefined
       if (event.toolName !== 'bash' || typeof command !== 'string') return undefined
+      const wait = classifyBashWait(command)
       const reason =
-        (await activeWaitRefusal(command)) ??
-        (leadingLongSleep(command) ? sleepRefusal() : undefined)
+        (await activeWaitRefusal(wait.waitOnly)) ??
+        (wait.leadingLongSleep ? sleepRefusal() : undefined)
       return reason === undefined ? undefined : { block: true, reason }
     })
     pi.registerCommand('work', {

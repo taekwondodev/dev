@@ -13,7 +13,11 @@ import {
   type AttemptView,
 } from '../../src/work-domain.ts'
 import { classifyWriteDestination } from '../../src/workspace-paths.ts'
-import { coordinate, type CoordinatorLink } from '../../src/work-child-coordination.ts'
+import {
+  coordinate,
+  coordinatorWaitGuard,
+  type CoordinatorLink,
+} from '../../src/work-child-coordination.ts'
 import { trackOutcomeAttempts } from '../../src/work-protocol.ts'
 import { WorkspaceError, type WorkspaceAttachment } from '../../src/workspace-domain.ts'
 import { loadInstalledPi, makeClaims, toolCall } from '../workspace/workspace-check-support.ts'
@@ -255,7 +259,7 @@ try {
       let ackCalls = 0
       let sent = 0
       const link: CoordinatorLink = {
-        request: () => Effect.succeed({}),
+        request: () => Effect.die('unused'),
         pending: Effect.sync(() => ({
           live: 0,
           outcomes: ackCalls < 2 ? [entry] : [],
@@ -1745,6 +1749,59 @@ try {
         assert.equal(await owner.call(actions => actions.recover(exhaustions)), true)
         const { view } = await owner.run({ taskId: 'recovered', prompt: 'Recovered' })
         assert.equal(view.status, 'completed')
+      }
+    )
+    await claim(
+      'coordinatorWaitGuard uses lightweight pendingStatus without invoking full pending inspection',
+      async () => {
+        let pendingCalled = 0
+        let statusCalled = 0
+        let currentStatus = { live: 1, undelivered: 2 }
+        let toolCallHandler:
+          | ((event: {
+              readonly toolName: string
+              readonly input: Record<string, unknown>
+            }) => Promise<unknown>)
+          | undefined
+        const guard = coordinatorWaitGuard({
+          request: () => Effect.die('unused'),
+          pending: Effect.sync(() => {
+            pendingCalled += 1
+            return { live: 1, outcomes: [] }
+          }),
+          pendingStatus: Effect.sync(() => {
+            statusCalled += 1
+            return currentStatus
+          }),
+          acknowledge: () => Effect.void,
+          wake: Effect.void,
+        })
+        await guard({
+          on: (event: string, handler: typeof toolCallHandler) => {
+            if (event === 'tool_call') toolCallHandler = handler
+          },
+        } as never)
+        assert.ok(toolCallHandler !== undefined)
+        const refused = await toolCallHandler({
+          toolName: 'bash',
+          input: { command: 'sleep 5' },
+        })
+        assert.equal(pendingCalled, 0)
+        assert.equal(statusCalled, 1)
+        assert.deepEqual(
+          typeof refused === 'object' && refused !== null && 'block' in refused
+            ? refused.block
+            : undefined,
+          true
+        )
+        currentStatus = { live: 0, undelivered: 0 }
+        const allowed = await toolCallHandler({
+          toolName: 'bash',
+          input: { command: 'sleep 5' },
+        })
+        assert.equal(allowed, undefined)
+        assert.equal(pendingCalled, 0)
+        assert.equal(statusCalled, 2)
       }
     )
   } finally {

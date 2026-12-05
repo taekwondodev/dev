@@ -1032,6 +1032,9 @@ return JSON.stringify({
         assert.deepEqual(lead.views.at(-1), emptyWorkView(lead.manager.getSessionId()))
         assert.ok(lead.views.every(view => view.children.length === 0))
         assert.ok(lead.views.length < 40, `${lead.views.length} views`)
+        for (let index = 1; index < lead.views.length; index += 1) {
+          assert.notDeepEqual(lead.views[index], lead.views[index - 1])
+        }
       })
   )
 

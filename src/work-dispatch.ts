@@ -63,6 +63,7 @@ export const resolveDispatch = Effect.fnUntraced(function* (
 ): Effect.fn.Return<DispatchProfile, WorkDispatchError, FileSystem.FileSystem> {
   const config = yield* readDispatch
   const selected = select(config, input)
+  if (input.model === undefined && input.effort === undefined) return selected
   return yield* decodeProfile({
     harness: 'pi',
     ...(selected.model === undefined ? {} : { model: selected.model }),
