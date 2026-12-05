@@ -123,6 +123,46 @@ export interface TrackedFamily {
   readonly reported: string | undefined
 }
 
+export type OwnedFamilyRead =
+  | { readonly reused: true }
+  | { readonly reused: false; readonly processes: readonly ObservedProcess[] }
+
+export const readOwnedFamily = (
+  family: Pick<TrackedFamily, 'pid' | 'root' | 'known'>,
+  options: { readonly rootExited: boolean }
+): Effect.Effect<OwnedFamilyRead, ProcessObservationLost> => {
+  if (family.pid === undefined) {
+    if (family.root === undefined) return Effect.succeed({ reused: false, processes: [] })
+    const { root } = family
+    return processInfo(root.pid).pipe(
+      Effect.map(current =>
+        current !== undefined &&
+        (root.birth === undefined ? options.rootExited : current.birth !== root.birth)
+          ? ({ reused: true } as const)
+          : ({ reused: false, processes: [] } as const)
+      )
+    )
+  }
+  const { pid } = family
+  return Effect.try({
+    try: () => {
+      const rows = native().ownedProcessFamily(
+        pid,
+        family.root === undefined ? null : packProcess(family.root),
+        options.rootExited,
+        packKnown(family.known)
+      )
+      return rows === null
+        ? ({ reused: true } as const)
+        : ({ reused: false, processes: decodeRows(rows) } as const)
+    },
+    catch: cause =>
+      new ProcessObservationLost({
+        message: `The process table could not be read: ${errorText(cause)}`,
+      }),
+  })
+}
+
 export const observeFamily = Effect.fnUntraced(function* <E>(
   family: TrackedFamily,
   options: {

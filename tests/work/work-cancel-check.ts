@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import * as Deferred from 'effect/Deferred'
 import * as Effect from 'effect/Effect'
 import { makeClaims } from '../workspace/workspace-check-support.ts'
@@ -68,6 +69,42 @@ try {
           ? readFileSync(file, 'utf8').split('\n').filter(Boolean).length
           : 0
         assert.equal(signals, 1)
+      }
+    )
+    await claim(
+      'dirty-checkout artifact inspection stays accurate from both repo root and subdirectories when tracked files change immediately after completion',
+      async () => {
+        const tracked = join(fixture.repository, 'tracked.txt')
+        const subdir = join(fixture.repository, 'sub')
+        mkdirSync(subdir, { recursive: true })
+        writeFileSync(tracked, 'dirty-v1\n')
+        try {
+          const rootStarted = await owner.call(actions =>
+            actions.startProcess({ taskId: 'dirty-stale-root', command: 'echo ok' })
+          )
+          const rootOutcome = await owner.outcome(rootStarted.id)
+          assertStatus(rootOutcome, 'completed')
+          const rootFresh = await owner.call(actions => actions.inspect(rootStarted.id))
+          assert.equal(rootFresh.staleArtifact, false)
+          writeFileSync(tracked, 'dirty-v2\n')
+          const rootStale = await owner.call(actions => actions.inspect(rootStarted.id))
+          assert.equal(rootStale.staleArtifact, true)
+
+          const subStarted = await owner.delegate({
+            taskId: 'dirty-stale-sub',
+            cwd: subdir,
+            prompt: `Subdir inspect\n${script([[{ type: 'text', text: 'ok' }]])}`,
+          })
+          const subOutcome = await owner.outcome(subStarted.id)
+          assertStatus(subOutcome, 'completed')
+          const subFresh = await owner.call(actions => actions.inspect(subStarted.id))
+          assert.equal(subFresh.staleArtifact, false)
+          writeFileSync(tracked, 'dirty-v3\n')
+          const subStale = await owner.call(actions => actions.inspect(subStarted.id))
+          assert.equal(subStale.staleArtifact, true)
+        } finally {
+          writeFileSync(tracked, 'committed\n')
+        }
       }
     )
   } finally {

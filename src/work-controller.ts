@@ -17,8 +17,8 @@ import * as Schema from 'effect/Schema'
 import * as Scope from 'effect/Scope'
 import { createHash, randomUUID } from 'node:crypto'
 import { spawn, type ChildProcess } from 'node:child_process'
-import { closeSync, createWriteStream, openSync, type WriteStream } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { closeSync, createWriteStream, lstatSync, openSync, type WriteStream } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
 import type { Writable } from 'node:stream'
 import {
   BACKGROUND_WORK_CLOSED,
@@ -53,11 +53,11 @@ import {
   type WorkDeliveryStatus,
   type WorkKind,
   type WorkOwnerService,
+  type WorkResult,
   type WorkSnapshot,
 } from './work-domain.ts'
 import {
   makeAttemptLifecycle,
-  ownedProcesses,
   type AttemptLifecycle,
   type LifecycleTransition,
   type ProcessObservation,
@@ -86,10 +86,11 @@ import {
   inspectFamily,
   processGate,
   processGateScript,
+  processInfo,
   observeFamily,
-  processTable,
-  rootIdentityReused,
+  readOwnedFamily,
   transientRetry,
+  type ObservedProcess,
   type ProcessFamilyInspection,
 } from './process-family.ts'
 import {
@@ -332,10 +333,22 @@ const worktreeReminder = (record: AttemptRecord) => {
   }
 }
 
-const viewOf = (record: AttemptRecord): AttemptView => ({
-  ...structuredClone(record),
-  ...(worktreeReminder(record) === undefined ? {} : { worktree: worktreeReminder(record) }),
-})
+const toView = (record: AttemptRecord): AttemptView => {
+  const worktree = worktreeReminder(record)
+  return worktree === undefined ? record : { ...record, worktree }
+}
+
+const viewOf = (record: AttemptRecord): AttemptView => toView(structuredClone(record))
+
+const cachedViewOf = (record: AttemptRecord): AttemptView =>
+  record.completedAt === undefined
+    ? viewOf({
+        ...record,
+        status: 'unknown',
+        processObservation: 'Could not confirm process start or exit',
+        recovery: 'Saved record does not authorize restart',
+      })
+    : viewOf(record)
 
 const changedArtifact = (
   before: ArtifactState | undefined,
@@ -408,6 +421,78 @@ const GIT_ARTIFACT_MAX_BYTES = 8 * 1024 * 1024
 const GIT_ARTIFACT_TIMEOUT_MS = 15000
 const EMPTY_SHA256 = createHash('sha256').update('').digest('hex')
 const PROGRESS_PERSIST_INTERVAL_MS = 10_000
+const MAX_CACHED_DIRTY_PATHS = 128
+const MAX_ARTIFACT_CACHE_ENTRIES = 16
+
+const decodeCoordinatorWorkInput = decodeWorkInput(CoordinatorWorkInputSchema)
+const decodeWorkspaceProcess = Schema.decodeEffect(WorkspaceProcessSchema)
+const decodeUnknownWorkspaceProcess = Schema.decodeUnknownEffect(WorkspaceProcessSchema)
+
+interface CachedArtifactDigest {
+  readonly head: string
+  readonly statusOutput: string
+  readonly dirtyFingerprint: string
+  readonly trackedDigest: string
+}
+
+const artifactDigestCache = new Map<string, CachedArtifactDigest>()
+
+interface DirtyStatusEntry {
+  readonly path: string
+  readonly deletedInWorktree: boolean
+}
+
+const findGitTopLevel = (cwd: string): string | undefined => {
+  let current = resolve(cwd)
+  for (;;) {
+    try {
+      lstatSync(join(current, '.git'))
+      return current
+    } catch (cause) {
+      if (!(cause instanceof Error) || !('code' in cause) || cause.code !== 'ENOENT')
+        return undefined
+    }
+    const parent = dirname(current)
+    if (parent === current) return undefined
+    current = parent
+  }
+}
+
+const dirtyPathFingerprint = (
+  topLevel: string,
+  entries: readonly DirtyStatusEntry[]
+): string | undefined => {
+  const parts: string[] = []
+  for (const item of entries) {
+    try {
+      const st = lstatSync(join(topLevel, item.path), { bigint: true })
+      parts.push(`${item.path}\0${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}:${st.mode}`)
+    } catch (cause) {
+      if (
+        item.deletedInWorktree &&
+        cause instanceof Error &&
+        'code' in cause &&
+        cause.code === 'ENOENT'
+      ) {
+        parts.push(`${item.path}\0ENOENT`)
+        continue
+      }
+      return undefined
+    }
+  }
+  return parts.join('\0\0')
+}
+
+const recordArtifactDigestCache = (topLevel: string, entry: CachedArtifactDigest): void => {
+  if (
+    artifactDigestCache.size >= MAX_ARTIFACT_CACHE_ENTRIES &&
+    !artifactDigestCache.has(topLevel)
+  ) {
+    const oldest = artifactDigestCache.keys().next().value
+    if (oldest !== undefined) artifactDigestCache.delete(oldest)
+  }
+  artifactDigestCache.set(topLevel, entry)
+}
 
 const runGitStream = <A>(
   cwd: string,
@@ -477,12 +562,12 @@ const runGitStream = <A>(
     })
   })
 
-const readArtifactState = (cwd: string): Effect.Effect<ArtifactState> =>
+const readArtifactStateUncached = (cwd: string): Effect.Effect<ArtifactState> =>
   Effect.suspend(() => {
     const chunks: Buffer[] = []
     return runGitStream(
       cwd,
-      ['status', '--porcelain=v2', '--branch', '--untracked-files=normal'],
+      ['status', '--porcelain=v2', '--branch', '--untracked-files=normal', '-z'],
       chunk => {
         chunks.push(chunk)
       },
@@ -492,37 +577,111 @@ const readArtifactState = (cwd: string): Effect.Effect<ArtifactState> =>
         let head: string | undefined
         let untracked = false
         let hasTrackedChanges = false
-        for (const line of output.split('\n')) {
-          if (line.length === 0) continue
-          if (line.startsWith('# branch.oid ')) {
-            const oid = line.slice('# branch.oid '.length).trim()
+        let cacheable = true
+        const dirtyEntries: DirtyStatusEntry[] = []
+        const entries = output.split('\0')
+        for (let index = 0; index < entries.length; index += 1) {
+          const entry = entries[index]
+          if (entry === undefined || entry.length === 0) continue
+          if (entry.startsWith('# branch.oid ')) {
+            const oid = entry.slice('# branch.oid '.length).trim()
             if (oid.length > 0 && oid !== '(initial)') head = oid
             continue
           }
-          if (line.startsWith('#')) continue
-          if (line.startsWith('? ')) {
+          if (entry.startsWith('#')) continue
+          if (entry.startsWith('? ')) {
             untracked = true
             break
           }
           hasTrackedChanges = true
+          if (entry.startsWith('2 ')) {
+            cacheable = false
+            index += 1
+            continue
+          }
+          if (entry.startsWith('1 ')) {
+            if (cacheable) {
+              if (dirtyEntries.length >= MAX_CACHED_DIRTY_PATHS) {
+                cacheable = false
+              } else {
+                const sub = entry.slice(5, 9)
+                if (sub.startsWith('S')) {
+                  cacheable = false
+                } else {
+                  let spaces = 0
+                  let pathStart = -1
+                  for (let pos = 0; pos < entry.length; pos += 1) {
+                    if (entry.charCodeAt(pos) === 32) {
+                      spaces += 1
+                      if (spaces === 8) {
+                        pathStart = pos + 1
+                        break
+                      }
+                    }
+                  }
+                  if (pathStart > 0 && pathStart < entry.length)
+                    dirtyEntries.push({
+                      path: entry.slice(pathStart),
+                      deletedInWorktree: entry.charCodeAt(3) === 68,
+                    })
+                  else cacheable = false
+                }
+              }
+            }
+            continue
+          }
+          cacheable = false
         }
         if (head === undefined) return Effect.succeed({ unavailable: true as const })
         if (untracked) return Effect.succeed({ head, trackedDigest: '', untracked: true })
         if (!hasTrackedChanges)
           return Effect.succeed({ head, trackedDigest: EMPTY_SHA256, untracked: false })
-        const hash = createHash('sha256')
         const resolvedHead = head
+        const topLevel = cacheable ? findGitTopLevel(cwd) : undefined
+        const dirtyFingerprint =
+          topLevel === undefined ? undefined : dirtyPathFingerprint(topLevel, dirtyEntries)
+        if (topLevel !== undefined && dirtyFingerprint !== undefined) {
+          const cached = artifactDigestCache.get(topLevel)
+          if (
+            cached !== undefined &&
+            cached.head === resolvedHead &&
+            cached.statusOutput === output &&
+            cached.dirtyFingerprint === dirtyFingerprint
+          ) {
+            return Effect.succeed({
+              head: resolvedHead,
+              trackedDigest: cached.trackedDigest,
+              untracked: false,
+            })
+          }
+        }
+        const hash = createHash('sha256')
         return runGitStream(
           cwd,
           ['diff', '--no-ext-diff', '--no-textconv', '--binary', 'HEAD', '--'],
           chunk => {
             hash.update(chunk)
           },
-          () => ({
-            head: resolvedHead,
-            trackedDigest: hash.digest('hex'),
-            untracked: false,
-          })
+          () => {
+            const trackedDigest = hash.digest('hex')
+            if (
+              topLevel !== undefined &&
+              dirtyFingerprint !== undefined &&
+              dirtyPathFingerprint(topLevel, dirtyEntries) === dirtyFingerprint
+            ) {
+              recordArtifactDigestCache(topLevel, {
+                head: resolvedHead,
+                statusOutput: output,
+                dirtyFingerprint,
+                trackedDigest,
+              })
+            }
+            return {
+              head: resolvedHead,
+              trackedDigest,
+              untracked: false,
+            }
+          }
         )
       })
     )
@@ -636,17 +795,40 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
   let sessionCache:
     | {
         readonly loadedAt: number
-        readonly records: Map<AttemptId, AttemptRecord>
+        readonly prunedEpoch: number
+        readonly views: Map<AttemptId, AttemptView>
         readonly unavailable: readonly { readonly id: string; readonly error: string }[]
       }
     | undefined
+  const inFlightStartArtifacts = new Map<string, Deferred.Deferred<ArtifactState>>()
+  const readArtifactStateForStart = (cwd: string): Effect.Effect<ArtifactState> =>
+    Effect.suspend(() => {
+      const existing = inFlightStartArtifacts.get(cwd)
+      if (existing !== undefined) return Deferred.await(existing)
+      const deferred = Deferred.makeUnsafe<ArtifactState>()
+      inFlightStartArtifacts.set(cwd, deferred)
+      return Effect.forkDetach(
+        readArtifactStateUncached(cwd).pipe(
+          Effect.onExit(exit =>
+            Effect.sync(() => {
+              if (inFlightStartArtifacts.get(cwd) === deferred) inFlightStartArtifacts.delete(cwd)
+              Deferred.doneUnsafe(
+                deferred,
+                Exit.isSuccess(exit) ? exit : Exit.succeed<ArtifactState>({ unavailable: true })
+              )
+            })
+          )
+        )
+      ).pipe(Effect.andThen(Deferred.await(deferred)))
+    })
   const rememberRecord = (record: AttemptRecord): void => {
     cacheEpoch += 1
-    if (record.completedAt !== undefined) {
+    if (sessionCache === undefined) return
+    if (store.prunedEpoch() !== sessionCache.prunedEpoch) {
       sessionCache = undefined
       return
     }
-    sessionCache?.records.set(record.id, record)
+    sessionCache.views.set(record.id, cachedViewOf(record))
   }
   const saveRecord = (record: AttemptRecord): Effect.Effect<void, WorkPersistenceError> =>
     store.save(record).pipe(
@@ -657,6 +839,26 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       )
     )
   const active = new Map<AttemptId, Job>()
+  const activeByScope = new Map<string, Set<AttemptId>>()
+  const addActive = (id: AttemptId, job: Job): void => {
+    active.set(id, job)
+    let bucket = activeByScope.get(job.scopeKey)
+    if (bucket === undefined) {
+      bucket = new Set()
+      activeByScope.set(job.scopeKey, bucket)
+    }
+    bucket.add(id)
+  }
+  const removeActive = (id: AttemptId): void => {
+    const job = active.get(id)
+    if (job === undefined) return
+    active.delete(id)
+    const bucket = activeByScope.get(job.scopeKey)
+    if (bucket !== undefined) {
+      bucket.delete(id)
+      if (bucket.size === 0) activeByScope.delete(job.scopeKey)
+    }
+  }
   const latest = new Map<string, AttemptId>()
   const reservations = new Set<string>()
   const quotaReporters = new Set<AttemptId>()
@@ -680,44 +882,76 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
   const quietAfterMs = options.quietAfterMs ?? QUIET_AFTER_MS
   let browserOwner: ReturnType<typeof makeOwnerBootstrap> | undefined
 
-  const snapshot: Effect.Effect<WorkSnapshot, WorkFailure> = Effect.gen(function* () {
+  const loadSessionRecords = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis
+    const currentPrunedEpoch = store.prunedEpoch()
     let cached =
-      sessionCache !== undefined && now - sessionCache.loadedAt < SESSION_CACHE_TTL_MS
+      sessionCache !== undefined &&
+      sessionCache.prunedEpoch === currentPrunedEpoch &&
+      now - sessionCache.loadedAt < SESSION_CACHE_TTL_MS
         ? sessionCache
         : undefined
     if (cached === undefined) {
       const epochBefore = cacheEpoch
       const listed = yield* store.list
-      const records = new Map<AttemptId, AttemptRecord>()
+      const views = new Map<AttemptId, AttemptView>()
       for (const record of listed.records) {
-        if (record.owner.sessionId === ownerSessionId) records.set(record.id, record)
+        if (record.owner.sessionId === ownerSessionId) views.set(record.id, cachedViewOf(record))
       }
-      cached = { loadedAt: now, records, unavailable: listed.unavailable }
+      cached = {
+        loadedAt: now,
+        prunedEpoch: store.prunedEpoch(),
+        views,
+        unavailable: listed.unavailable,
+      }
       if (cacheEpoch === epochBefore) sessionCache = cached
     }
+    return cached
+  })
+
+  const projectRecords = (
+    source: Iterable<AttemptView>,
+    parentFilter?: AttemptId
+  ): AttemptView[] => {
     const records: AttemptView[] = []
-    for (const record of cached.records.values()) {
-      const job = active.get(record.id)
-      if (job) records.push(viewOf(job.lifecycle.snapshot()))
-      else if (record.completedAt === undefined)
-        records.push(
-          viewOf({
-            ...record,
-            status: 'unknown',
-            processObservation: 'Could not confirm process start or exit',
-            recovery: 'Saved record does not authorize restart',
-          })
-        )
-      else records.push(viewOf(record))
+    for (const view of source) {
+      if (parentFilter !== undefined && view.owner.parent !== parentFilter) continue
+      const job = active.get(view.id)
+      records.push(job ? toView(job.lifecycle.snapshot()) : view)
     }
     records.sort((left, right) => {
       if (right.startedAt !== left.startedAt) return right.startedAt - left.startedAt
       if (left.id < right.id) return -1
       return left.id > right.id ? 1 : 0
     })
-    return { records, unavailable: cached.unavailable, agentsBlocked: state.exhausted }
-  }).pipe(Effect.mapError(toFailure))
+    return records
+  }
+
+  const snapshot: Effect.Effect<WorkSnapshot, WorkFailure> = loadSessionRecords.pipe(
+    Effect.map(cached => ({
+      records: projectRecords(cached.views.values()),
+      unavailable: cached.unavailable,
+      agentsBlocked: state.exhausted,
+    })),
+    Effect.mapError(toFailure)
+  )
+
+  const snapshotForParent = (parent: AttemptId): Effect.Effect<WorkSnapshot, WorkFailure> =>
+    loadSessionRecords.pipe(
+      Effect.map(cached => ({
+        records: projectRecords(cached.views.values(), parent),
+        unavailable: [],
+        agentsBlocked: state.exhausted,
+      })),
+      Effect.mapError(toFailure)
+    )
+
+  const hasActive: Effect.Effect<boolean> = Effect.sync(() => {
+    for (const job of active.values()) {
+      if (job.lifecycle.isActive()) return true
+    }
+    return false
+  })
 
   const liveAttempts = Effect.sync(
     (): ReadonlyMap<AttemptId, ChildLive> =>
@@ -830,36 +1064,53 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
     return watchQuiet({
       poll: (baseline, now) =>
         Effect.gen(function* () {
-          const [stdSize, family] = yield* Effect.all([logSize(id), sampleFamily()], {
-            concurrency: 'unbounded',
-          })
+          const stdSize = yield* logSize(id)
+          const stdChanged = !baseline && stdSize !== lastStdSize
+          lastStdSize = stdSize
+          if (stdChanged) {
+            return { outputChanged: true }
+          }
+          const family = yield* sampleFamily()
+          const liveFiles = family?.outputFiles ?? []
+          const livePaths =
+            liveFiles.length > 0 ? new Set(liveFiles.map(file => file.path)) : undefined
           const { candidates: candidatePaths, tracked: trackedPaths } = fileTracker.pathsToStat()
+          const filteredCandidates =
+            livePaths === undefined
+              ? candidatePaths
+              : candidatePaths.filter(path => !livePaths.has(path))
+          const filteredTracked =
+            livePaths === undefined
+              ? trackedPaths
+              : trackedPaths.filter(path => !livePaths.has(path))
           const [stattedCandidates, stattedTracked] = yield* Effect.all(
             [
-              Effect.forEach(
-                candidatePaths,
-                path => statRegularFile(path).pipe(Effect.map(stamp => ({ path, stamp }))),
-                { concurrency: 4 }
-              ),
-              Effect.forEach(
-                trackedPaths,
-                path => statRegularFile(path).pipe(Effect.map(stamp => ({ path, stamp }))),
-                { concurrency: 4 }
-              ),
+              filteredCandidates.length === 0
+                ? Effect.succeed([])
+                : Effect.forEach(
+                    filteredCandidates,
+                    path => statRegularFile(path).pipe(Effect.map(stamp => ({ path, stamp }))),
+                    { concurrency: 4 }
+                  ),
+              filteredTracked.length === 0
+                ? Effect.succeed([])
+                : Effect.forEach(
+                    filteredTracked,
+                    path => statRegularFile(path).pipe(Effect.map(stamp => ({ path, stamp }))),
+                    { concurrency: 4 }
+                  ),
             ],
             { concurrency: 'unbounded' }
           )
           const filesChanged = fileTracker.update({
-            liveFiles: family?.outputFiles ?? [],
+            liveFiles,
             stattedCandidates,
             stattedTracked,
             now,
             baseline,
           })
-          const stdChanged = !baseline && stdSize !== lastStdSize
-          lastStdSize = stdSize
           return {
-            outputChanged: stdChanged || filesChanged,
+            outputChanged: filesChanged,
             ...(family === undefined ? {} : { family }),
           }
         }),
@@ -931,21 +1182,20 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
     Effect.mapError(toFailure)
   )
 
-  const inspect = Effect.fnUntraced(function* (
-    id: AttemptId
+  const inspectRecord = Effect.fnUntraced(function* (
+    record: AttemptRecord
   ): Effect.fn.Return<AttemptDescription, WorkFailure> {
-    const record = yield* recordFor(id)
     const needsArtifact =
       record.completedAt !== undefined &&
       record.artifactAtCompletion !== undefined &&
       !record.artifactAtCompletion.unavailable &&
       !record.artifactAtCompletion.untracked
-    const current = needsArtifact ? yield* readArtifactState(record.cwd) : undefined
+    const current = needsArtifact ? yield* readArtifactStateUncached(record.cwd) : undefined
     const staleArtifact = changedArtifact(record.artifactAtCompletion, current)
     const streams: readonly LogRequest['stream'][] =
       record.kind === 'agent' ? ['result', 'stderr'] : ['stdout', 'stderr']
     const rawLogs = yield* store.readLogs(
-      id,
+      record.id,
       streams.map(stream => ({ stream, limit: 6000 }))
     )
     const logs = streams.flatMap((stream, index) => {
@@ -961,10 +1211,17 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
           ]
     })
     return {
-      ...viewOf(record),
+      ...toView(record),
       staleArtifact,
       logs,
     }
+  }, Effect.mapError(toFailure))
+
+  const inspect = Effect.fnUntraced(function* (
+    id: AttemptId
+  ): Effect.fn.Return<AttemptDescription, WorkFailure> {
+    const record = yield* recordFor(id)
+    return yield* inspectRecord(record)
   }, Effect.mapError(toFailure))
 
   const readLog = (request: LogRequest): Effect.Effect<LogPage, WorkFailure> =>
@@ -1122,7 +1379,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
         const { grant: selected } = admission
         grant = selected
         const { cwd } = selected
-        const artifactAtStart = yield* readArtifactState(cwd)
+        const artifactAtStart = yield* readArtifactStateForStart(cwd)
         yield* assertPrepared(
           reservation.sessionId,
           reservation.generation,
@@ -1194,7 +1451,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
                 reservation.task,
                 request.kind
               )
-              active.set(record.id, job)
+              addActive(record.id, job)
               parent?.leaves.add(job)
               installed = true
               latest.set(scopeKey(reservation.task), record.id)
@@ -1205,7 +1462,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
         yield* launch(job, request, cwd, reservation.generation).pipe(
           Effect.ensuring(Deferred.succeed(prepared, undefined))
         )
-        return viewOf(job.lifecycle.snapshot())
+        return toView(job.lifecycle.snapshot())
       }).pipe(
         Effect.tapError(error => {
           const selected = grant
@@ -1300,10 +1557,10 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
     )
 
   const hasActiveTaskUnsafe = (task: TaskScope, except?: AttemptId): boolean => {
-    const key = scopeKey(task)
-    for (const job of active.values())
-      if (job.lifecycle.token.attemptId !== except && job.scopeKey === key) return true
-    return false
+    const bucket = activeByScope.get(scopeKey(task))
+    if (bucket === undefined || bucket.size === 0) return false
+    if (except === undefined) return true
+    return bucket.size > 1 || !bucket.has(except)
   }
 
   const isCoordinatingUnsafe = (job: Job): boolean => {
@@ -1329,7 +1586,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
     const { parent } = job
     if (parent === undefined || !parent.leaves.delete(job)) return
     if (!isCoordinatingUnsafe(parent)) return
-    const view = viewOf(job.lifecycle.snapshot())
+    const view = toView(job.lifecycle.snapshot())
     parent.undelivered.set(view.id, view)
     const wake = parent.agent?.wake
     if (wake !== undefined) Queue.offerUnsafe(wake, undefined)
@@ -1348,24 +1605,32 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
   const scoped = (job: Job): WorkActions => {
     const coordinator = job.lifecycle.token.attemptId
     const refused = new WorkError({ message: 'You did not start that run' })
-    const owned = <A>(id: AttemptId, use: Effect.Effect<A, WorkFailure>, refusal = refused) =>
+    const owned = <A>(
+      id: AttemptId,
+      use: (record: AttemptRecord) => Effect.Effect<A, WorkFailure>,
+      refusal = refused
+    ) =>
       recordFor(id).pipe(
         Effect.mapError(() => refusal),
-        Effect.flatMap(record => (record.owner.parent === coordinator ? use : Effect.fail(refusal)))
+        Effect.flatMap(record =>
+          record.owner.parent === coordinator ? use(record) : Effect.fail(refusal)
+        )
       )
     return {
-      snapshot: snapshot.pipe(
-        Effect.map(current => ({
-          ...current,
-          unavailable: [],
-          records: current.records.filter(record => record.owner.parent === coordinator),
-        }))
-      ),
+      snapshot: snapshotForParent(coordinator),
       dispatch,
       startAgent: request => delegate(request, job),
-      cancel: id => owned(id, cancel(id, STOPPED_BY_STARTING_AGENT)),
-      inspect: id => owned(id, inspect(id), unavailableAttempt()),
-      readLog: request => owned(request.id, readLog(request), unavailableAttempt()),
+      cancel: id => owned(id, () => cancel(id, STOPPED_BY_STARTING_AGENT)),
+      inspect: id => owned(id, record => inspectRecord(record), unavailableAttempt()),
+      readLog: request =>
+        owned(
+          request.id,
+          () =>
+            store
+              .readLog(request.id, request.stream, request.offset, request.limit)
+              .pipe(Effect.mapError(toFailure)),
+          unavailableAttempt()
+        ),
       interrupt: reason => cancelLeaves(job, reason ?? STOPPED_BY_STARTING_AGENT),
     }
   }
@@ -1380,10 +1645,37 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
     }
     signal.addEventListener('abort', onAbort, { once: true })
     if (signal.aborted) onAbort()
+    const pendingFor = (delivered?: ReadonlySet<AttemptId>) =>
+      Effect.gen(function* () {
+        const live = job.leaves.size + job.pendingRequests
+        const alreadyDelivered: AttemptId[] = []
+        const toInspect: AttemptView[] = []
+        for (const view of job.undelivered.values()) {
+          if (delivered !== undefined && delivered.has(view.id)) alreadyDelivered.push(view.id)
+          else toInspect.push(view)
+        }
+        const outcomes = yield* Effect.forEach(
+          toInspect,
+          view =>
+            inspect(view.id).pipe(
+              Effect.map(description => ({
+                outcome: outcomeView(description),
+                facts: factsOf(description),
+              })),
+              Effect.orElseSucceed(() => ({ outcome: outcomeView(view), facts: factsOf(view) }))
+            ),
+          { concurrency: 'unbounded' }
+        )
+        return {
+          live,
+          outcomes,
+          ...(alreadyDelivered.length === 0 ? {} : { alreadyDelivered }),
+        }
+      })
     return {
       request: input =>
         Effect.gen(function* () {
-          const reply = yield* Deferred.make<unknown, WorkError>()
+          const reply = yield* Deferred.make<WorkResult, WorkError>()
           yield* Effect.uninterruptible(
             Effect.gen(function* () {
               if (state.closed) return yield* new WorkError({ message: BACKGROUND_WORK_CLOSED })
@@ -1395,9 +1687,8 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
                       try: () => assertCoordinatingUnsafe(job),
                       catch: toFailure,
                     })
-                    const decoded = yield* decodeWorkInput(CoordinatorWorkInputSchema)(input)
-                    const result = yield* executeWork(scoped(job), decoded)
-                    return result ?? {}
+                    const decoded = yield* decodeCoordinatorWorkInput(input)
+                    return yield* executeWork(scoped(job), decoded)
                   }).pipe(
                     Effect.mapError(cause =>
                       cause instanceof WorkError
@@ -1424,22 +1715,12 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
           )
           return yield* Deferred.await(reply)
         }),
-      pending: Effect.gen(function* () {
-        const live = job.leaves.size + job.pendingRequests
-        const outcomes = yield* Effect.forEach(
-          [...job.undelivered.values()],
-          view =>
-            inspect(view.id).pipe(
-              Effect.map(description => ({
-                outcome: outcomeView(description),
-                facts: factsOf(description),
-              })),
-              Effect.orElseSucceed(() => ({ outcome: outcomeView(view), facts: factsOf(view) }))
-            ),
-          { concurrency: 'unbounded' }
-        )
-        return { live, outcomes }
-      }),
+      pending: pendingFor(),
+      pendingFor,
+      pendingStatus: Effect.sync(() => ({
+        live: job.leaves.size + job.pendingRequests,
+        undelivered: job.undelivered.size,
+      })),
       acknowledge: attempts =>
         Effect.sync(() => {
           for (const id of attempts) job.undelivered.delete(id)
@@ -1459,18 +1740,17 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
             message: 'Checkout permissions do not allow that operation',
           })
         yield* workspace.lifecycle.validate(job.workspace)
-        yield* withPreparedPermit(
-          token.sessionId,
-          token.generation,
-          job.task,
-          job.kind,
-          token.attemptId,
-          Effect.void
-        ).pipe(
-          Effect.mapError(
-            cause => new WorkspaceError({ outcome: 'blocked', message: errorText(cause) })
-          )
-        )
+        yield* Effect.try({
+          try: () =>
+            assertPreparedUnsafe(
+              token.sessionId,
+              token.generation,
+              job.task,
+              job.kind,
+              token.attemptId
+            ),
+          catch: cause => new WorkspaceError({ outcome: 'blocked', message: errorText(cause) }),
+        })
         if (typeof operation !== 'string') {
           const reserved = yield* workspace.attachment.authorize({
             kind: 'foreign-write',
@@ -1526,10 +1806,10 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       const parent = active.get(task.parent)
       if (parent === undefined) return 'delegating agent stopped'
       if (!isCoordinatingUnsafe(parent)) {
-        const parentReason = parent.lifecycle.snapshot().cancelReason
+        const parentReason = parent.lifecycle.cancelReason()
         if (parentReason !== undefined) return `delegating agent stopped: ${parentReason}`
         if (parent.lifecycle.hasExited()) return 'delegating agent exited'
-        if (parent.lifecycle.snapshot().error !== undefined) return 'delegating agent failed'
+        if (parent.lifecycle.error() !== undefined) return 'delegating agent failed'
         return 'delegating agent stopped'
       }
     }
@@ -1676,7 +1956,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
   const settle = (job: Job): Effect.Effect<void, never> =>
     Effect.suspend(() => {
       routeLeaf(job)
-      return Deferred.succeed(job.settled, viewOf(job.lifecycle.snapshot()))
+      return Deferred.succeed(job.settled, toView(job.lifecycle.snapshot()))
     }).pipe(
       Effect.andThen(job.agent?.wake === undefined ? Effect.void : Queue.shutdown(job.agent.wake)),
       Effect.ignore,
@@ -1886,21 +2166,14 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
         record.id,
         Effect.void
       )
-      const initialTable = yield* processTable.pipe(Effect.mapError(toFailure))
-      const root = initialTable.find(item => item.pid === childPid)
-      const known = ownedProcesses(initialTable, childPid, [])
-      if (
-        root === undefined ||
-        root.birth === undefined ||
-        !known.some(item => item.pid === root.pid && item.birth === root.birth)
-      )
+      const root = yield* processInfo(childPid).pipe(Effect.mapError(toFailure))
+      if (root === undefined)
         return yield* new WorkError({
           message: 'Dev could not verify the new process; no work ran',
         })
+      const known: readonly ObservedProcess[] = [root]
       yield* commit(job, () => job.lifecycle.transition.processes(token, known))
-      const processIdentity = yield* Schema.decodeEffect(WorkspaceProcessSchema)(root).pipe(
-        Effect.mapError(toFailure)
-      )
+      const processIdentity = yield* decodeWorkspaceProcess(root).pipe(Effect.mapError(toFailure))
       yield* reportWorkspace(job, { kind: 'spawned', process: processIdentity })
       job.workspaceLaunch = 'identity-recorded'
       yield* reportWorkspace(job, { kind: 'started' })
@@ -2093,8 +2366,11 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       )
   )
 
+  const EXIT_POLL_STEPS_MS = [15, 25, 50, 100, 200, 500] as const
+
   const waitForAgentExit = (job: Job): Effect.Effect<void, WorkFailure> => {
     const { token } = job.lifecycle
+    let pollStep = 0
     return Effect.whileLoop({
       while: () => job.lifecycle.isActive(),
       body: () =>
@@ -2133,9 +2409,10 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
           if (snapped.identityReused)
             return yield* new WorkError({ message: 'PID reused; cleanup not confirmed' })
           const known = snapped.processes
-          const observed = yield* commitBestEffort(job, () =>
-            job.lifecycle.transition.processes(token, known)
-          )
+          const observedChanged = job.lifecycle.sameProcesses(known)
+            ? false
+            : (yield* commitBestEffort(job, () => job.lifecycle.transition.processes(token, known)))
+                .changed
           if (known.length === 0) {
             yield* agent.closeLogs.pipe(Effect.timeoutOption(Duration.millis(500)))
             yield* finish(job)
@@ -2145,20 +2422,21 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
           if (signature !== job.observedProcesses) {
             const encoded = yield* Effect.forEach(
               known,
-              item =>
-                Schema.decodeUnknownEffect(WorkspaceProcessSchema)(item).pipe(
-                  Effect.mapError(toFailure)
-                ),
+              item => decodeUnknownWorkspaceProcess(item).pipe(Effect.mapError(toFailure)),
               { concurrency: 1 }
             )
             yield* reportWorkspace(job, { kind: 'observed', processes: encoded })
             job.observedProcesses = signature
           }
-          const waiting = yield* commitBestEffort(job, () =>
-            job.lifecycle.transition.waiting(token)
-          )
-          if (observed.changed || waiting.changed) onChange()
-          yield* Effect.sleep(Duration.millis(500))
+          const waitingChanged = job.lifecycle.isWaiting()
+            ? false
+            : (yield* commitBestEffort(job, () => job.lifecycle.transition.waiting(token))).changed
+          if (observedChanged || waitingChanged) onChange()
+          const sleepMs = job.lifecycle.cancelRequested()
+            ? EXIT_POLL_STEPS_MS[0]
+            : (EXIT_POLL_STEPS_MS[pollStep] ?? 500)
+          if (pollStep < EXIT_POLL_STEPS_MS.length - 1) pollStep += 1
+          yield* Effect.sleep(Duration.millis(sleepMs))
         }),
       step: () => undefined,
     }).pipe(
@@ -2170,6 +2448,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
   const waitForOwnedExit = (job: Job): Effect.Effect<void, WorkFailure> => {
     if (job.kind === 'agent') return waitForAgentExit(job)
     const { token } = job.lifecycle
+    let pollStep = 0
     return Effect.whileLoop({
       while: () => job.lifecycle.isActive(),
       body: () =>
@@ -2216,18 +2495,23 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
           )
           job.observedProcesses = family.reported
           const { known } = family
-          const observed = yield* commitBestEffort(job, () =>
-            job.lifecycle.transition.processes(token, known)
-          )
+          const observedChanged = job.lifecycle.sameProcesses(known)
+            ? false
+            : (yield* commitBestEffort(job, () => job.lifecycle.transition.processes(token, known)))
+                .changed
           if (known.length === 0) {
             yield* finish(job)
             return
           }
-          const waiting = yield* commitBestEffort(job, () =>
-            job.lifecycle.transition.waiting(token)
-          )
-          if (observed.changed || waiting.changed) onChange()
-          yield* Effect.sleep(Duration.millis(500))
+          const waitingChanged = job.lifecycle.isWaiting()
+            ? false
+            : (yield* commitBestEffort(job, () => job.lifecycle.transition.waiting(token))).changed
+          if (observedChanged || waitingChanged) onChange()
+          const sleepMs = job.lifecycle.cancelRequested()
+            ? EXIT_POLL_STEPS_MS[0]
+            : (EXIT_POLL_STEPS_MS[pollStep] ?? 500)
+          if (pollStep < EXIT_POLL_STEPS_MS.length - 1) pollStep += 1
+          yield* Effect.sleep(Duration.millis(sleepMs))
         }),
       step: () => undefined,
     }).pipe(
@@ -2269,13 +2553,13 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
     )
     if (job.lifecycle.isTerminal()) {
       if (cause instanceof WorkPersistenceError) yield* notePersistenceFailure(job, cause)
-      active.delete(token.attemptId)
+      removeActive(token.attemptId)
       yield* Queue.shutdown(job.events).pipe(Effect.ignore)
       yield* settle(job)
       return
     }
     if (job.lifecycle.isUnknown()) {
-      active.delete(token.attemptId)
+      removeActive(token.attemptId)
       yield* Queue.shutdown(job.events).pipe(Effect.ignore)
       yield* settle(job)
       return
@@ -2286,7 +2570,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       )
     )
     if (Result.isFailure(outcome)) yield* notePersistenceFailure(job, outcome.failure)
-    active.delete(token.attemptId)
+    removeActive(token.attemptId)
     yield* Queue.shutdown(job.events).pipe(Effect.ignore)
     yield* settle(job)
   })
@@ -2309,7 +2593,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
         if (Result.isFailure(observation)) cleanupError = errorText(observation.failure)
 
         const completedAt = yield* Clock.currentTimeMillis
-        const artifactAtCompletion = yield* readArtifactState(record.cwd)
+        const artifactAtCompletion = yield* readArtifactStateUncached(record.cwd)
         const changedDuringRun = changedArtifact(record.artifactAtStart, artifactAtCompletion)
         const saved = yield* Effect.result(
           commit(job, () =>
@@ -2332,8 +2616,8 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
         yield* Queue.shutdown(job.events).pipe(Effect.ignore)
         yield* Effect.sync(() => {
           routeLeaf(job)
-          active.delete(saved.success.snapshot.id)
-          const completed = viewOf(job.lifecycle.snapshot())
+          removeActive(saved.success.snapshot.id)
+          const completed = toView(job.lifecycle.snapshot())
           if (job.parent === undefined && canDeliverUnsafe(completed)) onOutcome(completed)
         }).pipe(Effect.ensuring(settle(job)))
       })
@@ -2444,28 +2728,32 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       return yield* Deferred.await(job.settled)
     }
 
+    const snapshotFamily = () =>
+      readOwnedFamily(
+        {
+          pid: job.lifecycle.pid(),
+          root: job.lifecycle.rootProcess(),
+          known: job.lifecycle.knownProcesses(),
+        },
+        { rootExited: hasProcessExitEvidence(job) }
+      )
     let known: readonly ProcessObservation[] = []
     let identityReused = false
     let observationError: string | undefined
-    const initialTable = yield* Effect.result(processTable)
-    if (Result.isSuccess(initialTable)) {
-      const root = job.lifecycle.rootProcess()
-      identityReused = rootIdentityReused(initialTable.success, root, hasProcessExitEvidence(job))
-      if (identityReused) {
+    const initialFamily = yield* Effect.result(snapshotFamily())
+    if (Result.isSuccess(initialFamily)) {
+      if (initialFamily.success.reused) {
+        identityReused = true
         known = []
         observationError = 'PID reused; cleanup not confirmed'
       } else {
-        known = ownedProcesses(
-          initialTable.success,
-          job.lifecycle.pid(),
-          job.lifecycle.knownProcesses(),
-          root
-        )
-        yield* commitBestEffort(job, () => job.lifecycle.transition.processes(token, known))
+        known = initialFamily.success.processes
+        if (!job.lifecycle.sameProcesses(known))
+          yield* commitBestEffort(job, () => job.lifecycle.transition.processes(token, known))
       }
     } else {
       known = []
-      observationError = `Cancellation process table unavailable: ${errorText(initialTable.failure)}`
+      observationError = `Cancellation process table unavailable: ${errorText(initialFamily.failure)}`
       const group = yield* Effect.result(signalOwnedGroup(job, 'SIGTERM'))
       if (Result.isFailure(group))
         observationError = `${observationError}; process-group signal failed: ${errorText(group.failure)}`
@@ -2484,32 +2772,27 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       yield* Deferred.await(job.settled).pipe(Effect.timeoutOption('2 seconds'))
 
     if (job.lifecycle.isActive()) {
-      const remainingTable = yield* Effect.result(processTable)
-      if (Result.isSuccess(remainingTable)) {
-        const root = job.lifecycle.rootProcess()
-        if (rootIdentityReused(remainingTable.success, root, hasProcessExitEvidence(job))) {
+      const remainingFamily = yield* Effect.result(snapshotFamily())
+      if (Result.isSuccess(remainingFamily)) {
+        if (remainingFamily.success.reused) {
           identityReused = true
           known = []
           observationError = pidReuseDuringCleanupText(observationError ?? 'Cancellation')
         } else {
-          known = ownedProcesses(
-            remainingTable.success,
-            job.lifecycle.pid(),
-            job.lifecycle.knownProcesses(),
-            root
-          )
-          yield* commitBestEffort(job, () => job.lifecycle.transition.processes(token, known))
+          known = remainingFamily.success.processes
+          if (!job.lifecycle.sameProcesses(known))
+            yield* commitBestEffort(job, () => job.lifecycle.transition.processes(token, known))
         }
       } else {
         known = []
-        observationError = `${observationError ?? 'Cancellation'} process table unavailable after SIGTERM: ${errorText(remainingTable.failure)}`
+        observationError = `${observationError ?? 'Cancellation'} process table unavailable after SIGTERM: ${errorText(remainingFamily.failure)}`
       }
-      if (Result.isFailure(remainingTable)) {
+      if (Result.isFailure(remainingFamily)) {
         const group = yield* Effect.result(signalOwnedGroup(job, 'SIGKILL'))
         if (Result.isFailure(group))
           observationError = `${observationError ?? 'Cancellation'} process-group SIGKILL failed: ${errorText(group.failure)}`
       }
-      if (known.length > 0 || Result.isFailure(remainingTable)) {
+      if (known.length > 0 || Result.isFailure(remainingFamily)) {
         const kill = yield* Effect.result(signalOwnedProcesses(known, 'SIGKILL'))
         if (Result.isFailure(kill))
           observationError = `${observationError ?? 'Cancellation'} SIGKILL failed: ${errorText(kill.failure)}`
@@ -2524,21 +2807,16 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
     }
 
     if (job.lifecycle.isActive()) {
-      const finalTable = yield* Effect.result(processTable)
-      if (Result.isSuccess(finalTable)) {
-        const root = job.lifecycle.rootProcess()
-        if (rootIdentityReused(finalTable.success, root, hasProcessExitEvidence(job))) {
+      const finalFamily = yield* Effect.result(snapshotFamily())
+      if (Result.isSuccess(finalFamily)) {
+        if (finalFamily.success.reused) {
           identityReused = true
           known = []
           observationError = pidReuseDuringCleanupText(observationError ?? 'Cancellation')
         } else {
-          known = ownedProcesses(
-            finalTable.success,
-            job.lifecycle.pid(),
-            job.lifecycle.knownProcesses(),
-            root
-          )
-          yield* commitBestEffort(job, () => job.lifecycle.transition.processes(token, known))
+          known = finalFamily.success.processes
+          if (!job.lifecycle.sameProcesses(known))
+            yield* commitBestEffort(job, () => job.lifecycle.transition.processes(token, known))
         }
         if (known.length > 0) {
           observationError = `${observationError ?? 'Cancellation requested'} but processes from this run remain`
@@ -2556,7 +2834,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
         }
       } else {
         known = []
-        observationError = `${observationError ?? 'Cancellation requested'} process table unavailable during final cleanup: ${errorText(finalTable.failure)}`
+        observationError = `${observationError ?? 'Cancellation requested'} process table unavailable during final cleanup: ${errorText(finalFamily.failure)}`
       }
     }
     if (job.lifecycle.isActive())
@@ -2596,6 +2874,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
 
   return WorkOwner.of({
     snapshot,
+    hasActive,
     live: liveAttempts,
     quiet: quietAttempts,
     quietDetails,
