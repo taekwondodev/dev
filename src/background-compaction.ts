@@ -33,6 +33,8 @@ import {
   type DiscardReason,
 } from './compaction-observation.ts'
 
+const VIRTUAL_MODEL_API: typeof VirtualModels.VIRTUAL_MODEL_API = 'pi-virtual'
+const isVirtualModel = (model: { readonly api: string }): boolean => model.api === VIRTUAL_MODEL_API
 const ADVANCE_TOKENS = 49152
 const NO_PRIOR_HISTORY = 'No prior history.'
 const advanceWindow = (threshold: number): number =>
@@ -47,7 +49,11 @@ const NON_PROJECTED_ENTRY_TYPES = new Set([
 ])
 const entryDigests = new WeakMap<
   object,
-  { readonly messages: readonly unknown[]; readonly digest: string }
+  {
+    readonly messages: readonly unknown[]
+    readonly content?: unknown
+    readonly digest: string
+  }
 >()
 const shallowPreparation = (
   preparation: Native.CompactionPreparation
@@ -102,6 +108,76 @@ type State =
   | { readonly phase: 'preparing'; readonly job: Preparation }
   | { readonly phase: 'ready'; readonly job: Preparation; readonly result: Native.CompactionResult }
 
+interface AttemptSignature {
+  readonly provider: string
+  readonly modelId: string
+  readonly enabled: boolean
+  readonly reserveTokens: number
+  readonly keepRecentTokens: number
+  readonly projected: readonly string[]
+}
+
+const sameAttempt = (previous: AttemptSignature | undefined, next: AttemptSignature): boolean =>
+  previous !== undefined &&
+  previous.provider === next.provider &&
+  previous.modelId === next.modelId &&
+  previous.enabled === next.enabled &&
+  previous.reserveTokens === next.reserveTokens &&
+  previous.keepRecentTokens === next.keepRecentTokens &&
+  previous.projected.length === next.projected.length &&
+  previous.projected.every((value, index) => value === next.projected[index])
+
+const isUneditedProjectedEntry = (entry: ProjectedSessionEntry): boolean => {
+  const { sourceEntry, messages } = entry
+  switch (sourceEntry.type) {
+    case 'message':
+      return messages.length === 1 && messages[0] === sourceEntry.message
+    case 'custom_message': {
+      if (messages.length !== 1) return false
+      const [message] = messages
+      if (message?.role !== 'custom') return false
+      return (
+        message.customType === sourceEntry.customType &&
+        message.display === sourceEntry.display &&
+        message.details === sourceEntry.details &&
+        (sourceEntry.content === null || sourceEntry.content === undefined
+          ? Array.isArray(message.content) && message.content.length === 0
+          : message.content === sourceEntry.content)
+      )
+    }
+    case 'compaction': {
+      if (sourceEntry.systemMessage) {
+        if (messages.length !== 2) return false
+        const [system, summary] = messages
+        return (
+          system === sourceEntry.systemMessage &&
+          summary?.role === 'compactionSummary' &&
+          summary.summary === sourceEntry.summary &&
+          summary.tokensBefore === sourceEntry.tokensBefore
+        )
+      }
+      if (messages.length !== 1) return false
+      const [summary] = messages
+      return (
+        summary?.role === 'compactionSummary' &&
+        summary.summary === sourceEntry.summary &&
+        summary.tokensBefore === sourceEntry.tokensBefore
+      )
+    }
+    case 'branch_summary': {
+      if (messages.length !== 1) return false
+      const [summary] = messages
+      return (
+        summary?.role === 'branchSummary' &&
+        summary.summary === sourceEntry.summary &&
+        summary.fromId === sourceEntry.fromId
+      )
+    }
+    default:
+      return false
+  }
+}
+
 const fingerprint = (
   entries: readonly ProjectedSessionEntry[],
   limit = Number.POSITIVE_INFINITY
@@ -110,19 +186,37 @@ const fingerprint = (
   for (const entry of entries) {
     if (digests.length >= limit) break
     if (entry.messages.length === 0) continue
+    if (isUneditedProjectedEntry(entry)) {
+      digests.push(`u:${entry.sourceEntry.id}`)
+      continue
+    }
     const cached = entryDigests.get(entry.sourceEntry)
+    const first = entry.messages[0]
+    const singleContent =
+      entry.messages.length === 1 && first !== undefined && 'content' in first
+        ? first.content
+        : undefined
     if (
       cached !== undefined &&
       cached.messages.length === entry.messages.length &&
-      cached.messages.every((message, index) => message === entry.messages[index])
+      (cached.messages.every((message, index) => message === entry.messages[index]) ||
+        (entry.messages.length === 1 &&
+          singleContent !== undefined &&
+          cached.content === singleContent &&
+          cached.messages[0] !== undefined &&
+          (cached.messages[0] as { readonly role?: unknown }).role === first?.role))
     ) {
       digests.push(cached.digest)
       continue
     }
-    const digest = createHash('sha256')
+    const digest = `e:${entry.sourceEntry.id}:${createHash('sha256')
       .update(JSON.stringify([entry.sourceEntry.id, entry.messages]))
-      .digest('hex')
-    entryDigests.set(entry.sourceEntry, { messages: [...entry.messages], digest })
+      .digest('hex')}`
+    entryDigests.set(entry.sourceEntry, {
+      messages: [...entry.messages],
+      content: singleContent,
+      digest,
+    })
     digests.push(digest)
   }
   return digests
@@ -178,12 +272,7 @@ export const fenceRuntimeDisposal = (runtime: AgentSessionRuntime): void => {
   }
 }
 
-interface CompactionInternals {
-  readonly native: typeof Native
-  readonly virtual: typeof VirtualModels
-}
-
-const fastProjectedTokens = (active: AgentSession, native: typeof Native): number | undefined => {
+const fastProjectedTokens = (active: AgentSession, api: PiApi): number | undefined => {
   let id = active.sessionManager.getLeafId()
   let trailingTokens = 0
   while (id !== null) {
@@ -196,10 +285,27 @@ const fastProjectedTokens = (active: AgentSession, native: typeof Native): numbe
         message.stopReason !== 'aborted' &&
         message.stopReason !== 'error'
       ) {
-        const usageTokens = native.calculateContextTokens(message.usage)
+        const usageTokens = api.calculateContextTokens(message.usage)
         if (usageTokens > 0) return usageTokens + trailingTokens
       }
-      trailingTokens += native.estimateTokens(message)
+      if (
+        (message.role === 'user' ||
+          message.role === 'assistant' ||
+          message.role === 'toolResult' ||
+          message.role === 'system') &&
+        (message.content === null || message.content === undefined)
+      )
+        return undefined
+      trailingTokens += api.estimateTokens(message)
+    } else if (entry.type === 'custom_message') {
+      trailingTokens += api.estimateTokens({
+        role: 'custom',
+        customType: entry.customType,
+        content: entry.content ?? [],
+        display: entry.display,
+        details: entry.details,
+        timestamp: 0,
+      })
     } else if (!NON_PROJECTED_ENTRY_TYPES.has(entry.type)) {
       return undefined
     }
@@ -208,7 +314,7 @@ const fastProjectedTokens = (active: AgentSession, native: typeof Native): numbe
   return undefined
 }
 
-const cachedInternals = new Map<string, CompactionInternals>()
+const cachedNative = new Map<string, typeof Native>()
 const cachedKeys = new Map<string, typeof Keys>()
 
 export const createBackgroundCompaction = Effect.fnUntraced(function* (
@@ -218,36 +324,24 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
 ) {
   const interactive = config?.interactive ?? true
   const nativePath = join(packageRoot, 'dist/core/compaction/compaction.js')
-  const virtualPath = join(packageRoot, 'dist/core/virtual-models.js')
   const keysPath = join(packageRoot, '../pi-tui/dist/keys.js')
-  if (!existsSync(nativePath))
+  let loadedNative = cachedNative.get(packageRoot)
+  let keys = interactive ? cachedKeys.get(packageRoot) : undefined
+  if (loadedNative === undefined && !existsSync(nativePath))
     return yield* new PiError({ message: 'Cannot load native Pi compaction' })
-  if (!existsSync(virtualPath))
-    return yield* new PiError({ message: 'Cannot load native Pi model routing' })
-  if (interactive && !existsSync(keysPath))
+  if (interactive && keys === undefined && !existsSync(keysPath))
     return yield* new PiError({ message: 'Cannot load Pi terminal key parsing' })
   const services = yield* Effect.context<never>()
   const runFork = Effect.runForkWith(services)
   const runSync = Effect.runSyncWith(services)
   const runId = yield* Schema.decodeEffect(CompactionRunId)(randomUUID()).pipe(Effect.orDie)
-  let internals = cachedInternals.get(packageRoot)
-  let internalsLoading = false
+  let nativeLoading = false
   let pendingSchedule = false
-  let keys = interactive ? cachedKeys.get(packageRoot) : undefined
   let keysLoading = false
-  const loadInternals = Effect.all(
-    {
-      native: Effect.tryPromise({
-        try: () => importPiModule<typeof Native>(nativePath),
-        catch: cause => new PiError({ message: 'Cannot load native Pi compaction', cause }),
-      }),
-      virtual: Effect.tryPromise({
-        try: () => importPiModule<typeof VirtualModels>(virtualPath),
-        catch: cause => new PiError({ message: 'Cannot load native Pi model routing', cause }),
-      }),
-    },
-    { concurrency: 'unbounded' }
-  )
+  const loadNative = Effect.tryPromise({
+    try: () => importPiModule<typeof Native>(nativePath),
+    catch: cause => new PiError({ message: 'Cannot load native Pi compaction', cause }),
+  })
   const ensureKeys = () => {
     if (!interactive || keys !== undefined || keysLoading || state.phase === 'closed') return
     keysLoading = true
@@ -295,7 +389,7 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
   let session: AgentSession | undefined
   let generation = 0
   let state: State = { phase: 'dormant' }
-  let lastAttempt = ''
+  let lastAttempt: AttemptSignature | undefined
   let removeInput: (() => void) | undefined
   let unsubscribe: (() => void) | undefined
   let publication:
@@ -303,6 +397,8 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
         readonly entry: CompactionEntryDraft
         readonly job: Preparation
         readonly result: Native.CompactionResult
+        readonly validatedLeafId: string | null
+        readonly validatedEntries: BoundaryState['entries']
       }
     | undefined
   let announcement: Fiber.Fiber<void> | undefined
@@ -389,47 +485,67 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
   const valid = (
     job: Preparation,
     entries = job.session.sessionManager.buildSessionProjection().entries,
-    branch = job.session.sessionManager.getBranch(),
+    branch: readonly SessionEntry[] = job.session.sessionManager.getBranch(),
     allowCompacting = false
   ): boolean => {
     if (session !== job.session || generation !== job.generation || job.controller.signal.aborted)
       return false
     if (!job.session.autoCompactionEnabled || (!allowCompacting && job.session.isCompacting))
       return false
+    if (branch.length < job.branchIds.length) return false
     if (!job.branchIds.every((id, index) => branch[index]?.id === id)) return false
-    if (branch.slice(job.branchIds.length).some(entry => entry.type === 'compaction')) return false
+    for (let index = job.branchIds.length; index < branch.length; index++) {
+      if (branch[index]?.type === 'compaction') return false
+    }
     const current = fingerprint(entries, job.projection.length)
     return job.projection.every((value, index) => current[index] === value)
   }
 
+  type SessionProjection = ReturnType<AgentSession['sessionManager']['buildSessionProjection']>
+
   const tokensForApplication = (
     active: AgentSession,
     result: Native.CompactionResult,
-    boundary?: BoundaryState
+    context?: {
+      readonly boundary?: BoundaryState
+      readonly branch?: readonly SessionEntry[]
+      readonly projection?: SessionProjection
+    }
   ): number | undefined => {
-    const loaded = internals
-    if (loaded === undefined) return undefined
-    const { native, virtual } = loaded
+    const native = loadedNative
+    if (native === undefined) return undefined
     const { model } = active
     if (!model) return undefined
     const settings = active.settingsManager.getCompactionSettings(model)
     if (!settings.enabled) return undefined
-    const branch = active.sessionManager.getBranch()
-    const projection = active.sessionManager.buildSessionProjection()
+    const boundary = context?.boundary
+    const projection: SessionProjection = boundary
+      ? {
+          entries: boundary.context.contextEntries,
+          messages: boundary.context.contextMessages,
+          thinkingLevel: 'off',
+          model: null,
+        }
+      : (context?.projection ?? active.sessionManager.buildSessionProjection())
+    let branch: SessionEntry[]
     if (boundary) {
-      projection.entries = boundary.context.contextEntries
-      projection.messages = boundary.context.contextMessages
-      const ids = new Set(branch.map(entry => entry.id))
-      branch.push(
-        ...projection.entries
-          .filter(entry => !ids.has(entry.sourceEntry.id))
-          .map(entry => entry.sourceEntry)
-      )
+      const baseBranch = context?.branch ?? active.sessionManager.getBranch()
+      if (boundary.entries.length === 0) {
+        branch = baseBranch as SessionEntry[]
+      } else {
+        const ids = new Set(baseBranch.map(entry => entry.id))
+        branch = [...baseBranch]
+        for (const entry of projection.entries) {
+          if (!ids.has(entry.sourceEntry.id)) branch.push(entry.sourceEntry)
+        }
+      }
+    } else {
+      branch = (context?.branch ?? active.sessionManager.getBranch()) as SessionEntry[]
     }
     const stopReason = latestAssistantStopReason(projection.messages)
     if (stopReason === 'length' || stopReason === 'error') return undefined
     const tokensBefore = native.estimateProjectedContextTokens(projection, branch).tokens
-    const window = virtual.isVirtualModel(model)
+    const window = isVirtualModel(model)
       ? (active.getContextUsage()?.contextWindow ?? model.contextWindow)
       : model.contextWindow
     if (tokensBefore > window) return undefined
@@ -458,17 +574,27 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
     return keptTokens <= threshold ? tokensBefore : undefined
   }
 
-  const applyIdle = () => {
+  const applyIdle = (validated?: {
+    readonly job: Preparation
+    readonly branch: readonly SessionEntry[]
+    readonly projection: SessionProjection
+  }) => {
     const ready = state
-    if (internals === undefined || ready.phase !== 'ready' || !ready.job.session.isIdle) return
+    if (loadedNative === undefined || ready.phase !== 'ready' || !ready.job.session.isIdle) return
     const active = ready.job.session
-    const branch = active.sessionManager.getBranch()
-    const projection = active.sessionManager.buildSessionProjection()
-    if (!valid(ready.job, projection.entries, branch)) {
-      invalidate('dormant', 'stale-context')
-      return
+    let branch: readonly SessionEntry[]
+    let projection: SessionProjection
+    if (validated !== undefined && validated.job === ready.job) {
+      ;({ branch, projection } = validated)
+    } else {
+      branch = active.sessionManager.getBranch()
+      projection = active.sessionManager.buildSessionProjection()
+      if (!valid(ready.job, projection.entries, branch)) {
+        invalidate('dormant', 'stale-context')
+        return
+      }
     }
-    const tokensBefore = tokensForApplication(active, ready.result)
+    const tokensBefore = tokensForApplication(active, ready.result, { branch, projection })
     if (tokensBefore === undefined) {
       invalidate('dormant', 'stale-context')
       return
@@ -487,11 +613,10 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
     if (entry?.type === 'compaction') announce(active, entry)
   }
 
-  const generate = Effect.fnUntraced(function* (job: Preparation, loaded: CompactionInternals) {
-    const { native, virtual } = loaded
+  const generate = Effect.fnUntraced(function* (job: Preparation) {
     const active = job.session
     const { signal } = job.controller
-    const route = virtual.isVirtualModel(job.model)
+    const route = isVirtualModel(job.model)
       ? yield* Effect.tryPromise({
           try: () =>
             active.modelRuntime.resolveModel(job.model, api.convertToLlm(job.messages), {
@@ -536,7 +661,7 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
     const runCompact = (preparation: Native.CompactionPreparation) =>
       Effect.tryPromise({
         try: () =>
-          native.compact(
+          api.compact(
             preparation,
             route.model,
             undefined,
@@ -587,7 +712,9 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
     }
     if (state.phase !== 'preparing' || state.job !== job) return
     const thresholdCompacting = handoffJob === job || nativeSpan?.reason === 'threshold'
-    if (!valid(job, undefined, undefined, thresholdCompacting)) {
+    const branch = active.sessionManager.getBranch()
+    const projection = active.sessionManager.buildSessionProjection()
+    if (!valid(job, projection.entries, branch, thresholdCompacting)) {
       invalidate('dormant', 'stale-context')
       return
     }
@@ -606,18 +733,18 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
     }
     state = { phase: 'ready', job, result }
     yield* Deferred.succeed(job.settled, result)
-    if (!thresholdCompacting) applyIdle()
+    if (!thresholdCompacting) applyIdle({ job, branch, projection })
   })
 
-  const ensureInternals = () => {
-    if (internals !== undefined || internalsLoading || state.phase === 'closed') return
-    internalsLoading = true
+  const ensureNative = () => {
+    if (loadedNative !== undefined || nativeLoading || state.phase === 'closed') return
+    nativeLoading = true
     runFork(
-      loadInternals.pipe(
+      loadNative.pipe(
         Effect.tap(loaded =>
           Effect.sync(() => {
-            internals = loaded
-            cachedInternals.set(packageRoot, loaded)
+            loadedNative = loaded
+            cachedNative.set(packageRoot, loaded)
             if (pendingSchedule && state.phase === 'dormant') {
               pendingSchedule = false
               observe(schedule)
@@ -626,7 +753,7 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
         ),
         Effect.ensuring(
           Effect.sync(() => {
-            internalsLoading = false
+            nativeLoading = false
           })
         ),
         Effect.ignoreCause
@@ -637,42 +764,45 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
   const schedule = () => {
     const active = session
     if (!active || state.phase !== 'dormant' || active.isCompacting) return
-    const loaded = internals
-    if (loaded === undefined) {
-      pendingSchedule = true
-      ensureInternals()
-      return
-    }
-    const { native, virtual } = loaded
     const { model } = active
     if (!model) return
     const settings = active.settingsManager.getCompactionSettings(model)
     if (!settings.enabled) return
-    const isVirtual = virtual.isVirtualModel(model)
-    if (!isVirtual) {
-      const threshold = model.contextWindow - settings.reserveTokens
-      const quickTokens = fastProjectedTokens(active, native)
-      if (
-        quickTokens !== undefined &&
-        (quickTokens <= threshold - advanceWindow(threshold) || quickTokens > threshold)
-      )
-        return
-    }
-    const branch = active.sessionManager.getBranch()
-    const projection = active.sessionManager.buildSessionProjection()
-    const { tokens } = native.estimateProjectedContextTokens(projection, branch)
+    const isVirtual = isVirtualModel(model)
     const window = isVirtual
       ? (active.getContextUsage()?.contextWindow ?? model.contextWindow)
       : model.contextWindow
     const threshold = window - settings.reserveTokens
+    const quickTokens = fastProjectedTokens(active, api)
+    if (
+      quickTokens !== undefined &&
+      (quickTokens <= threshold - advanceWindow(threshold) || quickTokens > threshold)
+    )
+      return
+    const native = loadedNative
+    if (native === undefined) {
+      pendingSchedule = true
+      ensureNative()
+      return
+    }
+    const branch = active.sessionManager.getBranch()
+    const projection = active.sessionManager.buildSessionProjection()
+    const tokens = quickTokens ?? native.estimateProjectedContextTokens(projection, branch).tokens
     if (tokens <= threshold - advanceWindow(threshold) || tokens > threshold) return
     const projected = fingerprint(projection.entries)
-    const key = JSON.stringify([model.provider, model.id, settings, projected])
-    if (key === lastAttempt) return
+    const attempt: AttemptSignature = {
+      provider: model.provider,
+      modelId: model.id,
+      enabled: settings.enabled,
+      reserveTokens: settings.reserveTokens,
+      keepRecentTokens: settings.keepRecentTokens,
+      projected,
+    }
+    if (sameAttempt(lastAttempt, attempt)) return
     const preparation = native.prepareCompaction(branch, settings)
     if (!preparation) return
     inheritFiles(preparation, branch)
-    lastAttempt = key
+    lastAttempt = attempt
     const provider = active.settingsManager.getProviderRetrySettings()
     const timeout = active.settingsManager.getHttpIdleTimeoutMs()
     const startedAt = performance.now()
@@ -692,7 +822,7 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
       settled: runSync(Deferred.make<Native.CompactionResult | undefined>()),
       preparation: shallowPreparation(preparation),
       model: { ...model },
-      messages: virtual.isVirtualModel(model) ? [...projection.messages] : [],
+      messages: isVirtual ? [...projection.messages] : [],
       retry: active.settingsManager.getRetrySettings(),
       stream: active.agent.streamFunction,
       providerOptions: {
@@ -705,7 +835,7 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
     state = { phase: 'preparing', job }
     record(active, { runId, kind: 'background-started', id: job.id })
     runFork(
-      generate(job, loaded).pipe(
+      generate(job).pipe(
         Effect.catchCause(() =>
           Effect.sync(() => {
             if (state.phase === 'preparing' && state.job === job) {
@@ -730,9 +860,11 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
     }
     const ready = state
     if (ready.phase !== 'ready') return
+    const active = ready.job.session
+    const branch = active.sessionManager.getBranch()
     if (
-      !valid(ready.job, event.context.contextEntries) ||
-      tokensForApplication(ready.job.session, ready.result, event) === undefined
+      !valid(ready.job, event.context.contextEntries, branch) ||
+      tokensForApplication(active, ready.result, { boundary: event, branch }) === undefined
     ) {
       invalidate('dormant', 'stale-context')
       return
@@ -744,7 +876,13 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
       firstKeptEntryId: ready.result.firstKeptEntryId,
       details: ready.result.details,
     }
-    publication = { entry, job: ready.job, result: ready.result }
+    publication = {
+      entry,
+      job: ready.job,
+      result: ready.result,
+      validatedLeafId: active.sessionManager.getLeafId(),
+      validatedEntries: event.entries,
+    }
     return { entries: [...event.entries, entry] }
   }
 
@@ -783,14 +921,31 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
           }
           const remaining = result.entries.indexOf(proposed.entry)
           pendingCommit = remaining === -1 ? undefined : { ...proposed, remaining }
-          const context = yield* Effect.promise(() => Promise.resolve(buildContext(entries)))
+          const unchangedEntries =
+            entries.length === proposed.validatedEntries.length &&
+            entries.every((item, index) => item === proposed.validatedEntries[index])
           if (
-            valid(proposed.job, context.contextEntries) &&
+            unchangedEntries &&
+            session === active &&
+            generation === proposed.job.generation &&
+            !proposed.job.controller.signal.aborted &&
+            active.autoCompactionEnabled &&
+            !active.isCompacting &&
+            active.sessionManager.getLeafId() === proposed.validatedLeafId
+          )
+            return result
+          const context = yield* Effect.promise(() => Promise.resolve(buildContext(entries)))
+          const branch = active.sessionManager.getBranch()
+          if (
+            valid(proposed.job, context.contextEntries, branch) &&
             tokensForApplication(active, proposed.result, {
-              ...event,
-              entries,
-              context,
-              continue: result.continue,
+              boundary: {
+                ...event,
+                entries,
+                context,
+                continue: result.continue,
+              },
+              branch,
             }) !== undefined
           )
             return result
@@ -812,7 +967,7 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
       if (interactive) {
         ensureKeys()
         removeInput = context.ui.onTerminalInput(data => {
-          if (keys !== undefined && keys.matchesKey(data, keys.Key.escape))
+          if (data === '\u001b' || (keys !== undefined && keys.matchesKey(data, keys.Key.escape)))
             invalidate('suspended', 'escape')
         })
       }
@@ -834,7 +989,9 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
       const active = session
       if (!active || (state.phase !== 'preparing' && state.phase !== 'ready')) return
       const { job } = state
-      if (!valid(job, undefined, event.branchEntries, true)) {
+      const initialBranch = active.sessionManager.getBranch()
+      const initialProjection = active.sessionManager.buildSessionProjection()
+      if (!valid(job, initialProjection.entries, initialBranch, true)) {
         invalidate('dormant', 'stale-context')
         return
       }
@@ -849,10 +1006,10 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
       event.signal.addEventListener('abort', onAbort, { once: true })
       handoffJob = job
       try {
+        const readyResult = state.phase === 'ready' ? state.result : undefined
+        const wasReady = readyResult !== undefined
         const result =
-          state.phase === 'ready'
-            ? state.result
-            : await Effect.runPromiseWith(services)(Deferred.await(job.settled))
+          readyResult ?? (await Effect.runPromiseWith(services)(Deferred.await(job.settled)))
         if (
           result === undefined ||
           event.signal.aborted ||
@@ -863,12 +1020,26 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
             invalidate('dormant', event.signal.aborted ? 'abort' : 'stale-context')
           return
         }
-        if (
-          !valid(job, undefined, undefined, true) ||
-          tokensForApplication(active, result) === undefined
-        ) {
-          invalidate('dormant', 'stale-context')
-          return
+        if (wasReady) {
+          if (
+            tokensForApplication(active, result, {
+              branch: initialBranch,
+              projection: initialProjection,
+            }) === undefined
+          ) {
+            invalidate('dormant', 'stale-context')
+            return
+          }
+        } else {
+          const branch = active.sessionManager.getBranch()
+          const projection = active.sessionManager.buildSessionProjection()
+          if (
+            !valid(job, projection.entries, branch, true) ||
+            tokensForApplication(active, result, { branch, projection }) === undefined
+          ) {
+            invalidate('dormant', 'stale-context')
+            return
+          }
         }
         state = { phase: 'dormant' }
         pendingHandoff = { job, result }
@@ -986,7 +1157,6 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
           }
         }
       } else if (event.type === 'agent_start' || event.type === 'agent_end') {
-        if (event.type === 'agent_start') ensureInternals()
         if (state.phase === 'preparing')
           updateActivity(state.job, event.type === 'agent_start', performance.now())
       } else if (event.type === 'turn_end') {
