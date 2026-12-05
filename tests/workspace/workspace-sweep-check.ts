@@ -520,7 +520,7 @@ try {
   )
 
   await claim(
-    'a repository whose records cannot be read at quit yields a sweep-failure row naming it instead of losing the receipt: the anchor repository still reports its tasks, nothing is touched, and the next sweep finishes both',
+    'a repository whose records cannot be read at quit yields a sweep-failure row naming it instead of losing the receipt: the anchor repository still finishes its own tasks, the unreadable repository is untouched, and the next sweep finishes it',
     async () => {
       const foreignRepo = join(sandbox, 'foreign-repo')
       const owner = await reserve(userCheckout('foreign-failure'))
@@ -539,8 +539,9 @@ try {
       } finally {
         chmodSync(shardDirectory, 0o700)
       }
-      assert.ok(
-        receipt.rows.some(row => row.kind === 'task-failure' && row.taskId === owner.taskId),
+      assert.equal(
+        rowOf(receipt, owner.write.workspaceId).outcome,
+        'released',
         `the anchor repository's receipt survived: ${JSON.stringify(receipt.rows)}`
       )
       const failure = receipt.rows.find(row => row.kind === 'sweep-failure')
@@ -551,7 +552,6 @@ try {
       )
       assert.ok(existsSync(child.checkout), 'the unassessed worktree is untouched')
       const recovery = await sweepWith(lifecycle, owner.write.workspaceId, [foreignRepo])
-      assert.equal(rowOf(recovery, owner.write.workspaceId).outcome, 'released')
       const recovered = rowOf(recovery, child.workspaceId)
       assert.deepEqual(
         [recovered.outcome, verdictName(recovered.verdict)],

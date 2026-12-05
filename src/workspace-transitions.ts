@@ -1,4 +1,4 @@
-import { currentSource, validateGrant } from './workspace-admission.ts'
+import { currentSourceIdentity, validateGrant } from './workspace-admission.ts'
 import {
   toGrant,
   inDb,
@@ -87,8 +87,8 @@ export const selectWorkspace = (
   assertNoLiveExecution(authority, state, state.binding, 'switched')
   const target = resolveSelection(authority, selection)
   validateWorkspaceIdentity(authority, target.workspace)
-  const source = currentSource(authority, state)
-  const targetHead = checkoutHead(target.workspace.path)
+  const source = currentSourceIdentity(authority, state)
+  const targetHead = checkoutHead(target.workspace.path, target.workspace.gitAdminPath)
   if (
     source.repo === target.repo &&
     source.workspace.id === target.workspace.id &&

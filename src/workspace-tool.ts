@@ -10,9 +10,9 @@ import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
 import type * as JsonSchema from 'effect/JsonSchema'
 import * as Layer from 'effect/Layer'
-import * as Option from 'effect/Option'
 import * as Result from 'effect/Result'
 import * as Schema from 'effect/Schema'
+import * as Semaphore from 'effect/Semaphore'
 import { commandRunner, type RunCommand } from './command.ts'
 import { errorText } from './error-text.ts'
 import { resumeCandidates, checkoutInspectionFailedText } from './workspace-command.ts'
@@ -35,6 +35,8 @@ import {
 import { SWITCH_REQUESTED, switchNotRequested, type SwitchRequest } from './workspace-model-text.ts'
 import { agentNextText } from './workspace-labels.ts'
 import { GIT_TIMEOUT_MS, gitArguments, gitEnvironment } from './workspace-git-env.ts'
+import { readDirectHeadCommit } from './workspace-git-metadata.ts'
+import { gitExecutable } from './workspace-git.ts'
 import {
   hasErrorCode,
   isWithin,
@@ -256,18 +258,24 @@ const readAttachment = (url: string) =>
   })
 
 const readHead = (cwd: string): Effect.Effect<string, WorkspaceToolError> =>
-  Effect.callback<string, WorkspaceToolError>((resume, signal) => {
-    execFile(
-      'git',
-      gitArguments(['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']),
-      { cwd, encoding: 'utf8', timeout: GIT_TIMEOUT_MS, env: gitEnvironment(), signal },
-      (error, stdout) => {
-        if (error === null) resume(Effect.succeed(stdout.trim()))
-        else if (error.code === 1) resume(Effect.succeed(''))
-        else resume(Effect.fail(refuse(`Could not read checkout HEAD: ${errorText(error)}`)))
-      }
-    )
+  Effect.suspend(() => {
+    const direct = readDirectHeadCommit(cwd)
+    if (direct !== undefined) return Effect.succeed(direct)
+    return Effect.callback<string, WorkspaceToolError>((resume, signal) => {
+      execFile(
+        gitExecutable(),
+        gitArguments(['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']),
+        { cwd, encoding: 'utf8', timeout: GIT_TIMEOUT_MS, env: gitEnvironment(), signal },
+        (error, stdout) => {
+          if (error === null) resume(Effect.succeed(stdout.trim()))
+          else if (error.code === 1) resume(Effect.succeed(''))
+          else resume(Effect.fail(refuse(`Could not read checkout HEAD: ${errorText(error)}`)))
+        }
+      )
+    })
   })
+
+const ATTACHMENT_CONCURRENCY = 4
 
 const ATTACHMENT_URL =
   /https:\/\/(?:github\.com\/(?:user-attachments\/assets|[^\s/]+\/[^\s/]+\/assets)\/[^\s)"'<>]+|user-images\.githubusercontent\.com\/[^\s)"'<>]+|private-user-images\.githubusercontent\.com\/[^\s)"'<>]+)/g
@@ -345,20 +353,6 @@ const selectedArtifactUnreadableText = (path: string, cause: unknown): string =>
   `Selected artifact is unreadable: ${path} (${errorText(cause)})`
 
 export const makeWorkspaceTool = (options: WorkspaceToolOptions): ToolDefinition => {
-  const boundWorkspace = Effect.fnUntraced(function* (requestedTaskId: WorkspaceId | undefined) {
-    const { binding } = options.attachment()
-    const taskId = requestedTaskId ?? binding.taskId
-    if (taskId === undefined)
-      return yield* refuse(
-        'This conversation gets a task when dev first allows a write. Pass taskId to select another task.'
-      )
-    const views = yield* options.lifecycle
-      .inspect({ taskId })
-      .pipe(Effect.mapError(error => refuse(checkoutInspectionFailedText(error.message))))
-    const view = views.find(item => item.workspaceId === binding.workspaceId)
-    return { taskId, binding, view, views }
-  })
-
   const resume = Effect.fnUntraced(function* (
     input: Extract<WorkspaceToolInput, { readonly action: 'resume' }>,
     context: ExtensionContext
@@ -509,7 +503,12 @@ export const makeWorkspaceTool = (options: WorkspaceToolOptions): ToolDefinition
   const setTarget = Effect.fnUntraced(function* (
     input: Extract<WorkspaceToolInput, { readonly action: 'set-target' }>
   ) {
-    const { taskId } = yield* boundWorkspace(input.taskId)
+    const { binding } = options.attachment()
+    const taskId = input.taskId ?? binding.taskId
+    if (taskId === undefined)
+      return yield* refuse(
+        'This conversation gets a task when dev first allows a write. Pass taskId to select another task.'
+      )
     yield* options.lifecycle
       .recordTarget({ taskId, target: input.target })
       .pipe(
@@ -522,7 +521,16 @@ export const makeWorkspaceTool = (options: WorkspaceToolOptions): ToolDefinition
   const recordPublication = Effect.fnUntraced(function* (
     input: Extract<WorkspaceToolInput, { readonly action: 'record-publication' }>
   ) {
-    const { taskId, binding, view } = yield* boundWorkspace(input.taskId)
+    const { binding } = options.attachment()
+    const taskId = input.taskId ?? binding.taskId
+    if (taskId === undefined)
+      return yield* refuse(
+        'This conversation gets a task when dev first allows a write. Pass taskId to select another task.'
+      )
+    const views = yield* options.lifecycle
+      .inspect({ taskId })
+      .pipe(Effect.mapError(error => refuse(checkoutInspectionFailedText(error.message))))
+    const view = views.find(item => item.workspaceId === binding.workspaceId)
     if (view === undefined)
       return yield* refuse(
         `Checkout ${binding.workspaceId} is not held for task ${taskId}. Use a checkout of that task.`
@@ -611,21 +619,40 @@ export const makeWorkspaceTool = (options: WorkspaceToolOptions): ToolDefinition
     })
     const digest = sha256Hex(bytes)
     const destinations = yield* PublicationDestinations
-    const destination = yield* destinations.body(
-      input.destination.repository,
-      input.destination.number,
-      input.destination.commentId
+    const [destination, headExit] = yield* Effect.all(
+      [
+        destinations.body(
+          input.destination.repository,
+          input.destination.number,
+          input.destination.commentId
+        ),
+        Effect.exit(readHead(view.path)),
+      ],
+      { concurrency: 2 }
     )
     const text = utf8Text(bytes)
     let readBack: PublicationReference['destination']['readBack'] | undefined
     if (text !== undefined && containsWholeLines(destination.body, text)) readBack = 'text-in-body'
     else {
       const urls = [...new Set(destination.body.match(ATTACHMENT_URL) ?? [])]
-      for (const url of urls) {
-        const fetched = yield* Effect.option(destinations.attachment(url))
-        if (Option.isSome(fetched) && sha256Hex(fetched.value) === digest) {
-          readBack = 'attachment-sha256'
-          break
+      const [firstUrl] = urls
+      if (firstUrl !== undefined) {
+        const match = (url: string) =>
+          destinations.attachment(url).pipe(
+            Effect.mapError(() => 'no-match' as const),
+            Effect.flatMap(fetched =>
+              sha256Hex(fetched) === digest
+                ? Effect.succeed('attachment-sha256' as const)
+                : Effect.fail('no-match' as const)
+            )
+          )
+        if (urls.length === 1) {
+          readBack = yield* match(firstUrl).pipe(Effect.orElseSucceed(() => undefined))
+        } else {
+          const permits = yield* Semaphore.make(ATTACHMENT_CONCURRENCY)
+          readBack = yield* Effect.raceAll(
+            urls.map(url => permits.withPermits(1)(match(url)))
+          ).pipe(Effect.orElseSucceed(() => undefined))
         }
       }
     }
@@ -633,7 +660,7 @@ export const makeWorkspaceTool = (options: WorkspaceToolOptions): ToolDefinition
       return yield* refuse(
         `${destination.url} lacks the complete text or exact uploaded file for ${input.path} (${bytes.byteLength} bytes, SHA-256 ${digest.slice(0, 12)}). Publish the file there first; dev uploads nothing.`
       )
-    const head = yield* readHead(view.path)
+    const head = yield* headExit
     const reference: PublicationReference = {
       id: newId(),
       taskId,

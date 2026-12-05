@@ -973,6 +973,13 @@ export class WorkspaceAuthority {
     })
   }
 
+  findRepositoryByCommonPath(commonPath: string): RepositoryCatalogRecord | undefined {
+    return this.inCatalog(catalog => {
+      const row = repositoryRow(catalog, 'common_path=?', commonPath)
+      return row === undefined ? undefined : parseRepositoryCatalogRow(row)
+    })
+  }
+
   listRepositories(): readonly {
     readonly id: WorkspaceId
     readonly commonPath: string

@@ -39,8 +39,7 @@ import {
   remoteTip,
   remoteUrl,
   resolveLocalRef,
-  trackedChanges,
-  untrackedPaths,
+  worktreeStatus,
   type TrackedChange,
 } from './workspace-git.ts'
 import { observeDevice, regularFileDigest, sensitiveName } from './workspace-platform.ts'
@@ -638,7 +637,11 @@ const inspectBatchInventoryFiles = (
   return output
 }
 
-export const readInventory = (checkout: string, head: string | undefined): Inventory => {
+export const readInventory = (
+  checkout: string,
+  head: string | undefined,
+  commonPath?: string
+): Inventory => {
   const device = observeDevice(checkout)
   const index = indexPaths(checkout)
   const trackedFiles = inspectBatchInventoryFiles(checkout, device, index).flatMap(file => {
@@ -647,19 +650,19 @@ export const readInventory = (checkout: string, head: string | undefined): Inven
       return blocked(`Cannot inspect tracked entry ${file.path}: ${file.kind}`)
     return [file]
   })
-  const others = untrackedPaths(checkout)
+  assertUnfilteredIndex(checkout, index, commonPath)
+  const status = worktreeStatus(checkout)
   const files = [
-    ...inspectBatchInventoryFiles(checkout, device, others.untracked, false),
-    ...inspectBatchInventoryFiles(checkout, device, others.ignored, true),
+    ...inspectBatchInventoryFiles(checkout, device, status.untracked, false),
+    ...inspectBatchInventoryFiles(checkout, device, status.ignored, true),
   ]
-  assertUnfilteredIndex(checkout, index)
   return {
     head,
-    tracked: trackedChanges(checkout),
+    tracked: status.tracked,
     trackedFiles,
     files,
-    untracked: others.untracked,
-    ignored: others.ignored.length,
+    untracked: status.untracked,
+    ignored: status.ignored.length,
   }
 }
 
