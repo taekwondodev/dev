@@ -55,7 +55,9 @@ import {
   type WorkOwnerService,
   type WorkResult,
   type WorkSnapshot,
+  type WorkViewState,
 } from './work-domain.ts'
+import { sameLive } from './work-child-activity.ts'
 import {
   makeAttemptLifecycle,
   type AttemptLifecycle,
@@ -840,6 +842,24 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
     )
   const active = new Map<AttemptId, Job>()
   const activeByScope = new Map<string, Set<AttemptId>>()
+  let liveVersion = 0
+  let liveCacheVersion = -1
+  let liveCache: ReadonlyMap<AttemptId, ChildLive> = new Map()
+  let quietVersion = 0
+  let quietCacheVersion = -1
+  let quietCache: ReadonlyMap<AttemptId, number> = new Map()
+  const bumpLive = (): void => {
+    liveVersion += 1
+  }
+  const bumpQuiet = (): void => {
+    quietVersion += 1
+  }
+  const syncJobViewState = (job: Job, wasActive: boolean, wasAwaiting: boolean): void => {
+    const isActive = job.lifecycle.isActive()
+    const isAwaiting = job.lifecycle.hasExited() || job.lifecycle.hasResult()
+    if (job.live !== undefined && (wasActive !== isActive || wasAwaiting !== isAwaiting)) bumpLive()
+    if (job.quietSince !== undefined && wasActive !== isActive) bumpQuiet()
+  }
   const addActive = (id: AttemptId, job: Job): void => {
     active.set(id, job)
     let bucket = activeByScope.get(job.scopeKey)
@@ -853,6 +873,8 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
     const job = active.get(id)
     if (job === undefined) return
     active.delete(id)
+    if (job.live !== undefined) bumpLive()
+    if (job.quietSince !== undefined) bumpQuiet()
     const bucket = activeByScope.get(job.scopeKey)
     if (bucket !== undefined) {
       bucket.delete(id)
@@ -953,27 +975,41 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
     return false
   })
 
-  const liveAttempts = Effect.sync(
-    (): ReadonlyMap<AttemptId, ChildLive> =>
-      new Map(
-        [...active].flatMap(([id, job]) => {
-          if (job.live === undefined || !job.lifecycle.isActive()) return []
-          const awaitingSettlement = job.lifecycle.hasExited() || job.lifecycle.hasResult()
-          return [[id, awaitingSettlement ? { turns: job.live.turns } : job.live] as const]
-        })
-      )
-  )
+  const readLive = (): ReadonlyMap<AttemptId, ChildLive> => {
+    if (liveCacheVersion === liveVersion) return liveCache
+    const next = new Map<AttemptId, ChildLive>()
+    for (const [id, job] of active) {
+      if (job.live === undefined || !job.lifecycle.isActive()) continue
+      const awaitingSettlement = job.lifecycle.hasExited() || job.lifecycle.hasResult()
+      next.set(id, awaitingSettlement ? { turns: job.live.turns } : job.live)
+    }
+    liveCache = next
+    liveCacheVersion = liveVersion
+    return liveCache
+  }
 
-  const quietAttempts = Effect.sync(
-    (): ReadonlyMap<AttemptId, number> =>
-      new Map(
-        [...active].flatMap(([id, job]) =>
-          job.quietSince === undefined || !job.lifecycle.isActive()
-            ? []
-            : [[id, job.quietSince] as const]
-        )
-      )
-  )
+  const readQuiet = (): ReadonlyMap<AttemptId, number> => {
+    if (quietCacheVersion === quietVersion) return quietCache
+    const next = new Map<AttemptId, number>()
+    for (const [id, job] of active) {
+      if (job.quietSince === undefined || !job.lifecycle.isActive()) continue
+      next.set(id, job.quietSince)
+    }
+    quietCache = next
+    quietCacheVersion = quietVersion
+    return quietCache
+  }
+
+  const viewState = (): WorkViewState => ({
+    live: readLive(),
+    quiet: readQuiet(),
+    liveVersion,
+    quietVersion,
+  })
+
+  const liveAttempts = Effect.sync(readLive)
+
+  const quietAttempts = Effect.sync(readQuiet)
 
   const quietDetails = (id: AttemptId): Effect.Effect<QuietSnapshot | undefined> =>
     Effect.suspend(() => {
@@ -1118,11 +1154,17 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       quietAfterMs,
       activity: activityTracker,
       onQuiet: since => {
-        job.quietSince = since
+        if (job.quietSince !== since) {
+          job.quietSince = since
+          bumpQuiet()
+        }
         onQuiet({ kind: 'quiet', id, taskId, since })
       },
       onResumed: () => {
-        job.quietSince = undefined
+        if (job.quietSince !== undefined) {
+          job.quietSince = undefined
+          bumpQuiet()
+        }
         onQuiet({ kind: 'resumed', id })
       },
     })
@@ -1888,7 +1930,13 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       Effect.gen(function* () {
         const outcome = yield* admissionLock.withPermit(
           Effect.try({
-            try: transition,
+            try: () => {
+              const wasActive = job.lifecycle.isActive()
+              const wasAwaiting = job.lifecycle.hasExited() || job.lifecycle.hasResult()
+              const next = transition()
+              syncJobViewState(job, wasActive, wasAwaiting)
+              return next
+            },
             catch: cause => new WorkError({ message: errorText(cause), cause }),
           })
         )
@@ -1915,7 +1963,13 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
             )
               return Effect.undefined
             return Effect.try({
-              try: transition,
+              try: () => {
+                const wasActive = job.lifecycle.isActive()
+                const wasAwaiting = job.lifecycle.hasExited() || job.lifecycle.hasResult()
+                const next = transition()
+                syncJobViewState(job, wasActive, wasAwaiting)
+                return next
+              },
               catch: cause => new WorkError({ message: errorText(cause), cause }),
             })
           })
@@ -2292,11 +2346,15 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       )
         return
       if (message.type === 'activity') {
-        job.live = {
+        const nextLive: ChildLive = {
           turns: message.turns,
           ...(message.activity === undefined ? {} : { activity: message.activity }),
         }
-        onLive()
+        if (!sameLive(job.live, nextLive)) {
+          job.live = nextLive
+          bumpLive()
+          onLive()
+        }
         return
       }
       if (message.type === 'ready' || message.type === 'progress') {
@@ -2877,6 +2935,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
     hasActive,
     live: liveAttempts,
     quiet: quietAttempts,
+    viewState,
     quietDetails,
     dispatch,
     startProcess,

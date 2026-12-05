@@ -297,6 +297,141 @@ export interface RuntimeParts {
 
 const OMITTED_CHILD_EVENTS = new Set(['input', 'user_bash', 'resources_discover'])
 
+interface GuardedGlobalSymbol {
+  readonly enumerable: boolean
+  readonly prototype?: object
+  value: unknown
+  readonly get: () => unknown
+  readonly set: (next: unknown) => void
+}
+
+const childShutdownScope = new AsyncLocalStorage<boolean>()
+const guardedGlobalSymbols = new Map<symbol, GuardedGlobalSymbol>()
+let activeChildShutdowns = 0
+
+const globalFallbackPrototype = (): object | undefined => {
+  const proto: unknown = Object.getPrototypeOf(globalThis)
+  return proto !== null &&
+    typeof proto === 'object' &&
+    proto !== Object.prototype &&
+    Object.isExtensible(proto)
+    ? proto
+    : undefined
+}
+
+const installGlobalSymbolAccessor = (symbol: symbol, entry: GuardedGlobalSymbol): void => {
+  Object.defineProperty(globalThis, symbol, {
+    configurable: true,
+    enumerable: entry.enumerable,
+    get: entry.get,
+    set: entry.set,
+  })
+}
+
+const acquireGlobalSymbolGuard = (): void => {
+  activeChildShutdowns += 1
+  const fallbackProto = globalFallbackPrototype()
+  for (const symbol of Object.getOwnPropertySymbols(globalThis)) {
+    if (guardedGlobalSymbols.has(symbol)) continue
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, symbol)
+    if (
+      descriptor === undefined ||
+      !descriptor.configurable ||
+      !descriptor.writable ||
+      !('value' in descriptor)
+    )
+      continue
+    const prototype =
+      fallbackProto !== undefined && !Object.hasOwn(fallbackProto, symbol)
+        ? fallbackProto
+        : undefined
+    const entry: GuardedGlobalSymbol = {
+      enumerable: descriptor.enumerable === true,
+      ...(prototype === undefined ? {} : { prototype }),
+      value: descriptor.value,
+      get: () => entry.value,
+      set: next => {
+        if (childShutdownScope.getStore() === true) return
+        entry.value = next
+      },
+    }
+    guardedGlobalSymbols.set(symbol, entry)
+    installGlobalSymbolAccessor(symbol, entry)
+    if (prototype !== undefined)
+      Object.defineProperty(prototype, symbol, {
+        configurable: true,
+        enumerable: false,
+        get: entry.get,
+        set: entry.set,
+      })
+  }
+}
+
+const restoreDeletedGlobalSymbols = (): void => {
+  for (const [symbol, entry] of guardedGlobalSymbols) {
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, symbol)
+    if (descriptor === undefined) {
+      installGlobalSymbolAccessor(symbol, entry)
+      continue
+    }
+    if (!descriptor.configurable) continue
+    if (descriptor.get !== entry.get || descriptor.set !== entry.set)
+      installGlobalSymbolAccessor(symbol, entry)
+  }
+}
+
+const releaseGlobalSymbolGuard = (): void => {
+  activeChildShutdowns -= 1
+  if (activeChildShutdowns > 0) {
+    restoreDeletedGlobalSymbols()
+    return
+  }
+  const entries = [...guardedGlobalSymbols]
+  guardedGlobalSymbols.clear()
+  for (const [symbol, entry] of entries) {
+    if (entry.prototype !== undefined) {
+      const protoDescriptor = Object.getOwnPropertyDescriptor(entry.prototype, symbol)
+      if (
+        protoDescriptor !== undefined &&
+        protoDescriptor.configurable &&
+        protoDescriptor.get === entry.get &&
+        protoDescriptor.set === entry.set
+      )
+        Reflect.deleteProperty(entry.prototype, symbol)
+    }
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, symbol)
+    if (descriptor !== undefined && !descriptor.configurable) continue
+    Object.defineProperty(globalThis, symbol, {
+      configurable: true,
+      enumerable: entry.enumerable,
+      writable: true,
+      value: entry.value,
+    })
+  }
+}
+
+const isPromiseLike = (value: unknown): value is PromiseLike<unknown> =>
+  (typeof value === 'object' || typeof value === 'function') &&
+  value !== null &&
+  'then' in value &&
+  typeof value.then === 'function'
+
+const runGuardedChildShutdown = (run: () => Promise<unknown>): Promise<unknown> => {
+  acquireGlobalSymbolGuard()
+  try {
+    const result: unknown = childShutdownScope.run(true, run)
+    if (!isPromiseLike(result)) {
+      releaseGlobalSymbolGuard()
+      return Promise.resolve(result)
+    }
+    restoreDeletedGlobalSymbols()
+    return Promise.resolve(result).finally(releaseGlobalSymbolGuard)
+  } catch (cause) {
+    releaseGlobalSymbolGuard()
+    throw cause
+  }
+}
+
 const guardRuntimeProperty = <K extends keyof PiExtensionRuntime>(
   runtime: PiExtensionRuntime,
   key: K,
@@ -393,7 +528,11 @@ export const createProviderExtensionForwarder = (): ProviderExtensionForwarder =
         listeners.map(
           listener =>
             (...args: unknown[]) =>
-              childScope.run(childRuntime, () => listener(...args))
+              childScope.run(childRuntime, () =>
+                event === 'session_shutdown'
+                  ? runGuardedChildShutdown(() => listener(...args))
+                  : listener(...args)
+              )
         )
       )
     }

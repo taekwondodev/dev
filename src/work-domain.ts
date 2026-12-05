@@ -568,11 +568,19 @@ export type WorkFailure =
   | WorkPersistenceError
   | WorkDispatchError
 
+export interface WorkViewState {
+  readonly live: ReadonlyMap<AttemptId, ChildLive>
+  readonly quiet: ReadonlyMap<AttemptId, number>
+  readonly liveVersion: number
+  readonly quietVersion: number
+}
+
 export interface WorkOwnerService {
   readonly snapshot: Effect.Effect<WorkSnapshot, WorkFailure>
   readonly hasActive: Effect.Effect<boolean>
   readonly live: Effect.Effect<ReadonlyMap<AttemptId, ChildLive>>
   readonly quiet: Effect.Effect<ReadonlyMap<AttemptId, number>>
+  readonly viewState: () => WorkViewState
   readonly quietDetails: (id: AttemptId) => Effect.Effect<QuietSnapshot | undefined>
   readonly startProcess: (request: ProcessStartRequest) => Effect.Effect<AttemptView, WorkFailure>
   readonly startAgent: (request: AgentStartRequest) => Effect.Effect<AttemptView, WorkFailure>
