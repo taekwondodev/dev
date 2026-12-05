@@ -35,7 +35,8 @@ import {
 import { SWITCH_REQUESTED, switchNotRequested, type SwitchRequest } from './workspace-model-text.ts'
 import { agentNextText } from './workspace-labels.ts'
 import { GIT_TIMEOUT_MS, gitArguments, gitEnvironment } from './workspace-git-env.ts'
-import { gitExecutable, readDirectHeadCommit } from './workspace-git.ts'
+import { readDirectHeadCommit } from './workspace-git-metadata.ts'
+import { gitExecutable } from './workspace-git.ts'
 import {
   hasErrorCode,
   isWithin,
@@ -352,20 +353,6 @@ const selectedArtifactUnreadableText = (path: string, cause: unknown): string =>
   `Selected artifact is unreadable: ${path} (${errorText(cause)})`
 
 export const makeWorkspaceTool = (options: WorkspaceToolOptions): ToolDefinition => {
-  const boundWorkspace = Effect.fnUntraced(function* (requestedTaskId: WorkspaceId | undefined) {
-    const { binding } = options.attachment()
-    const taskId = requestedTaskId ?? binding.taskId
-    if (taskId === undefined)
-      return yield* refuse(
-        'This conversation gets a task when dev first allows a write. Pass taskId to select another task.'
-      )
-    const views = yield* options.lifecycle
-      .inspect({ taskId })
-      .pipe(Effect.mapError(error => refuse(checkoutInspectionFailedText(error.message))))
-    const view = views.find(item => item.workspaceId === binding.workspaceId)
-    return { taskId, binding, view, views }
-  })
-
   const resume = Effect.fnUntraced(function* (
     input: Extract<WorkspaceToolInput, { readonly action: 'resume' }>,
     context: ExtensionContext
@@ -534,7 +521,16 @@ export const makeWorkspaceTool = (options: WorkspaceToolOptions): ToolDefinition
   const recordPublication = Effect.fnUntraced(function* (
     input: Extract<WorkspaceToolInput, { readonly action: 'record-publication' }>
   ) {
-    const { taskId, binding, view } = yield* boundWorkspace(input.taskId)
+    const { binding } = options.attachment()
+    const taskId = input.taskId ?? binding.taskId
+    if (taskId === undefined)
+      return yield* refuse(
+        'This conversation gets a task when dev first allows a write. Pass taskId to select another task.'
+      )
+    const views = yield* options.lifecycle
+      .inspect({ taskId })
+      .pipe(Effect.mapError(error => refuse(checkoutInspectionFailedText(error.message))))
+    const view = views.find(item => item.workspaceId === binding.workspaceId)
     if (view === undefined)
       return yield* refuse(
         `Checkout ${binding.workspaceId} is not held for task ${taskId}. Use a checkout of that task.`

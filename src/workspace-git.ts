@@ -1,15 +1,4 @@
-import {
-  accessSync,
-  closeSync,
-  constants,
-  existsSync,
-  fstatSync,
-  lstatSync,
-  openSync,
-  readSync,
-  realpathSync,
-  statSync,
-} from 'node:fs'
+import { accessSync, constants, existsSync, lstatSync, realpathSync, statSync } from 'node:fs'
 import { execFile, spawnSync, type SpawnSyncReturns } from 'node:child_process'
 import { homedir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
@@ -24,9 +13,23 @@ import {
   type WorkspaceHead,
 } from './workspace-domain.ts'
 import { assertCanonicalDirectory } from './workspace-platform.ts'
-import { GIT_TIMEOUT_MS, gitArguments, gitEnvironment, gitdirPointer } from './workspace-git-env.ts'
+import { GIT_TIMEOUT_MS, gitArguments, gitEnvironment } from './workspace-git-env.ts'
+import {
+  BRANCH_PREFIX,
+  MAX_PACKED_REFS_BYTES,
+  readDirectHead,
+  readSmallRegularFile,
+  resolveDirectBranchRef,
+  resolveGitDirs,
+} from './workspace-git-metadata.ts'
 
 export { GIT_TIMEOUT_MS, gitArguments, gitEnvironment } from './workspace-git-env.ts'
+export {
+  readDirectHead,
+  readDirectHeadCommit,
+  resolveGitDirs,
+  type DirectHead,
+} from './workspace-git-metadata.ts'
 
 const GitWorkspaceSchema = Schema.Struct({
   path: Schema.NonEmptyString,
@@ -120,143 +123,6 @@ export const resolveIdentityGit = (launcher: GitLauncher = XCRUN_LAUNCHER): void
 export const gitExecutable = (): string => {
   if (identityGit !== PATH_GIT && existsSync(identityGit)) return identityGit
   return PATH_GIT
-}
-
-const COMMIT_HEX = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
-const REFTABLE_SENTINEL = 'refs/heads/.invalid'
-const MAX_SMALL_GIT_FILE_BYTES = 64 * 1024
-const MAX_PACKED_REFS_BYTES = 4 * 1024 * 1024
-
-const readSmallRegularFile = (
-  path: string,
-  maxBytes = MAX_SMALL_GIT_FILE_BYTES
-):
-  | { readonly kind: 'ok'; readonly content: string }
-  | { readonly kind: 'missing' }
-  | { readonly kind: 'unsafe' } => {
-  let fd: number | undefined
-  try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-    const info = fstatSync(fd)
-    if (!info.isFile() || info.size > maxBytes) return { kind: 'unsafe' }
-    if (info.size === 0) return { kind: 'ok', content: '' }
-    const buffer = Buffer.allocUnsafe(info.size)
-    let offset = 0
-    while (offset < info.size) {
-      const count = readSync(fd, buffer, offset, info.size - offset, offset)
-      if (count === 0) break
-      offset += count
-    }
-    return { kind: 'ok', content: buffer.toString('utf8', 0, offset) }
-  } catch (cause) {
-    if (typeof cause === 'object' && cause !== null && 'code' in cause && cause.code === 'ENOENT')
-      return { kind: 'missing' }
-    return { kind: 'unsafe' }
-  } finally {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd)
-      } catch {}
-    }
-  }
-}
-
-export const resolveGitDirs = (
-  checkout: string
-): { readonly gitAdminPath: string; readonly commonPath: string } | undefined => {
-  const dotGit = join(checkout, '.git')
-  try {
-    const info = lstatSync(dotGit)
-    if (info.isSymbolicLink()) return undefined
-    if (info.isDirectory()) {
-      const admin = realpathSync.native(dotGit)
-      return { gitAdminPath: admin, commonPath: admin }
-    }
-    if (!info.isFile()) return undefined
-  } catch {
-    return undefined
-  }
-  const pointerFile = readSmallRegularFile(dotGit)
-  if (pointerFile.kind !== 'ok') return undefined
-  const rawAdmin = gitdirPointer(pointerFile.content)
-  if (rawAdmin === undefined) return undefined
-  let admin: string
-  try {
-    admin = realpathSync.native(isAbsolute(rawAdmin) ? rawAdmin : resolve(checkout, rawAdmin))
-  } catch {
-    return undefined
-  }
-  const commondirFile = readSmallRegularFile(join(admin, 'commondir'))
-  if (commondirFile.kind === 'missing') return { gitAdminPath: admin, commonPath: admin }
-  if (commondirFile.kind !== 'ok') return undefined
-  const rawCommon = commondirFile.content.trim()
-  if (rawCommon.length === 0 || rawCommon.includes('\n')) return undefined
-  try {
-    const common = realpathSync.native(
-      isAbsolute(rawCommon) ? rawCommon : resolve(admin, rawCommon)
-    )
-    return { gitAdminPath: admin, commonPath: common }
-  } catch {
-    return undefined
-  }
-}
-
-export type DirectHead =
-  | { readonly kind: 'branch'; readonly ref: string; readonly name: string }
-  | { readonly kind: 'detached'; readonly commit: string }
-
-export const readDirectHead = (gitAdminPath: string): DirectHead | undefined => {
-  const file = readSmallRegularFile(join(gitAdminPath, 'HEAD'), 4096)
-  if (file.kind !== 'ok') return undefined
-  const raw = file.content.trim()
-  if (raw.startsWith('ref:')) {
-    const ref = raw.slice('ref:'.length).trim()
-    if (
-      ref === REFTABLE_SENTINEL ||
-      !ref.startsWith(BRANCH_PREFIX) ||
-      ref.length <= BRANCH_PREFIX.length ||
-      /[\r\n\0]/.test(ref)
-    )
-      return undefined
-    return { kind: 'branch', ref, name: ref.slice(BRANCH_PREFIX.length) }
-  }
-  return COMMIT_HEX.test(raw) ? { kind: 'detached', commit: raw } : undefined
-}
-
-const resolveDirectBranchRef = (commonPath: string, ref: string): string | undefined => {
-  if (!ref.startsWith(BRANCH_PREFIX) || ref.includes('\0') || ref.includes('..')) return undefined
-  const loose = readSmallRegularFile(join(commonPath, ref), 4096)
-  if (loose.kind === 'ok') {
-    const value = loose.content.trim()
-    return COMMIT_HEX.test(value) ? value : undefined
-  }
-  if (loose.kind !== 'missing') return undefined
-  const packed = readSmallRegularFile(join(commonPath, 'packed-refs'), MAX_PACKED_REFS_BYTES)
-  if (packed.kind !== 'ok') return undefined
-  const suffix = ` ${ref}`
-  for (const line of packed.content.split('\n')) {
-    if (line.length === 0 || line.startsWith('#') || line.startsWith('^')) continue
-    if (!line.endsWith(suffix)) continue
-    const sha = line.slice(0, line.length - suffix.length)
-    if (COMMIT_HEX.test(sha)) return sha
-  }
-  return undefined
-}
-
-export const readDirectHeadCommit = (
-  checkout: string,
-  gitAdminPath?: string,
-  commonPath?: string
-): string | undefined => {
-  const dirs =
-    gitAdminPath !== undefined && commonPath !== undefined
-      ? { gitAdminPath, commonPath }
-      : resolveGitDirs(checkout)
-  if (dirs === undefined) return undefined
-  const head = readDirectHead(dirs.gitAdminPath)
-  if (head === undefined) return undefined
-  if (head.kind === 'detached') return head.commit
-  return resolveDirectBranchRef(dirs.commonPath, head.ref)
 }
 
 const fileHasAttributeRules = (path: string): boolean => {
@@ -695,8 +561,6 @@ export const registeredWorktrees = (repositoryPath: string): readonly string[] =
     .split('\0')
     .filter(line => line.startsWith('worktree '))
     .map(line => line.slice('worktree '.length))
-
-const BRANCH_PREFIX = 'refs/heads/'
 
 const listedHead = (fields: readonly string[]): WorkspaceHead | undefined => {
   const value = (name: string): string | undefined =>
