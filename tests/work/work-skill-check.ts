@@ -243,182 +243,6 @@ try {
           assert.ok(!existsSync(marker), 'an extension command ran')
         }
       ),
-      claim(
-        'a read-only child completes turns on a model from a Lead-forwarded user provider extension without inheriting tools, forwarding .pi/ project providers, mutating Lead tools or usage, or unregistering Lead providers on child exit',
-        async () => {
-          const installed = await loadInstalledPi()
-          const projectExtDir = join(fixture.repository, '.pi', 'extensions')
-          mkdirSync(projectExtDir, { recursive: true })
-          const projectStarts = join(fixture.root, 'project-provider-starts.log')
-          writeFileSync(
-            join(projectExtDir, 'project-provider.ts'),
-            [
-              "import { appendFileSync } from 'node:fs'",
-              'export default function (pi) {',
-              `  pi.on('session_start', () => appendFileSync(${JSON.stringify(projectStarts)}, 'start\\n'))`,
-              "  pi.registerProvider('proj-fixture', {",
-              "    name: 'Project fixture', api: 'proj-fixture-api', baseUrl: 'http://127.0.0.1:9', apiKey: 'offline',",
-              "    authHeader: false, models: [{ id: 'proj-model', name: 'Project model', reasoning: false,",
-              "      input: ['text'], contextWindow: 200000, maxTokens: 1000,",
-              '      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],',
-              '  })',
-              '}',
-              '',
-            ].join('\n')
-          )
-          const modelRuntime = await installed.pi.ModelRuntime.create({
-            authPath: join(fixture.agentDir, 'auth.json'),
-          })
-          const forwarder = createProviderExtensionForwarder()
-          const leadServices = await installed.pi.createAgentSessionServices({
-            cwd: fixture.repository,
-            agentDir: fixture.agentDir,
-            modelRuntime,
-            settingsManager: installed.pi.SettingsManager.create(
-              fixture.repository,
-              fixture.agentDir,
-              { projectTrusted: true }
-            ),
-            resourceLoaderOptions: {
-              extensionsOverride: forwarder.record,
-            },
-          })
-          const { session: leadSession } = await installed.pi.createAgentSessionFromServices({
-            services: leadServices,
-            sessionManager: installed.pi.SessionManager.inMemory(fixture.repository),
-          })
-          await leadSession.bindExtensions({ mode: 'json' })
-          leadSession.setActiveToolsByName(['read'])
-          const leadToolsBefore = leadSession.getActiveToolNames().toSorted()
-          const leadUsageBefore = leadSession.sessionManager
-            .getEntries()
-            .filter(entry => entry.type === 'usage').length
-          assert.equal(leadUsageBefore, 1, 'Lead session_start appends its own usage entry')
-          const loadedExtensions = leadServices.resourceLoader.getExtensions().extensions
-          const preview = forwarder.forChild(
-            loadedExtensions,
-            installed.pi.createExtensionRuntime()
-          )
-          assert.equal(preview.length, 1, 'only the user-scoped provider extension is forwarded')
-          const providerOwner = fixture.openOwner(undefined, attachment => attachment, {
-            pi: { api: installed.pi, packageInfo: installed.packageInfo },
-            modelRuntime,
-            createModelRuntime: undefined,
-            providerExtensions: childRuntime => forwarder.forChild(loadedExtensions, childRuntime),
-          })
-          const assignKey = Symbol.for('dev.test.ext-fixture.active-assign')
-          const deleteKey = Symbol.for('dev.test.ext-fixture.active-delete')
-          const cleanedKey = Symbol.for('dev.test.ext-fixture.cleaned-sessions')
-          const globals = globalThis as Record<symbol, unknown>
-          const initialAssign = globals[assignKey]
-          const initialDelete = globals[deleteKey]
-          assert.ok(initialAssign !== undefined && initialAssign === initialDelete)
-          try {
-            const expectedTools = [...READ_ONLY_CHILD_TOOLS, ...INTEGRATED_CHILD_TOOLS]
-              .toSorted()
-              .join(',')
-            const first = await providerOwner.run({
-              taskId: 'extension-model-1',
-              model: 'ext-fixture/ext-model',
-              prompt: 'Review with the extension model.',
-            })
-            assertStatus(first.view, 'completed')
-            assert.equal(first.view.model, 'ext-fixture/ext-model')
-            assert.equal(
-              first.text,
-              `EXTENSION-MODEL context-tools=${expectedTools} after-widening=${expectedTools}`
-            )
-            assert.deepEqual(
-              first.view.resources?.tools.toSorted(),
-              [...READ_ONLY_CHILD_TOOLS, ...INTEGRATED_CHILD_TOOLS].toSorted()
-            )
-            assert.deepEqual(
-              leadSession.getActiveToolNames().toSorted(),
-              leadToolsBefore,
-              'child session_start must not mutate Lead active tools'
-            )
-            assert.equal(
-              leadSession.sessionManager.getEntries().filter(entry => entry.type === 'usage')
-                .length,
-              leadUsageBefore,
-              'child session_start must not append usage entries to Lead'
-            )
-            assert.equal(
-              globals[assignKey],
-              initialAssign,
-              'child session_shutdown must not clear Lead global registration by assignment'
-            )
-            assert.equal(
-              globals[deleteKey],
-              initialDelete,
-              'child session_shutdown must not delete Lead global registration'
-            )
-            const cleanedAfterFirst = globals[cleanedKey] as ReadonlySet<string>
-            assert.equal(
-              cleanedAfterFirst.size,
-              1,
-              'child session_shutdown must still run per-session cleanup'
-            )
-            assert.equal(
-              cleanedAfterFirst.has(leadSession.sessionManager.getSessionId()),
-              false,
-              'child shutdown cleanup must target the child session, not the Lead session'
-            )
-            const second = await providerOwner.run({
-              taskId: 'extension-model-2',
-              model: 'ext-fixture/ext-model',
-              prompt: 'Second review after first child shut down.',
-            })
-            assertStatus(second.view, 'completed')
-            assert.equal(
-              second.text,
-              `EXTENSION-MODEL context-tools=${expectedTools} after-widening=${expectedTools}`
-            )
-            assert.equal(globals[assignKey], initialAssign)
-            assert.equal(globals[deleteKey], initialDelete)
-            assert.equal(
-              (globals[cleanedKey] as ReadonlySet<string>).size,
-              2,
-              'second child session_shutdown must also run per-session cleanup'
-            )
-            const starts = existsSync(projectStarts)
-              ? readFileSync(projectStarts, 'utf8').trim().split('\n').filter(Boolean)
-              : []
-            assert.equal(
-              starts.length,
-              1,
-              'project-scoped provider extension must run only in Lead, never in children'
-            )
-            await providerOwner.close()
-            await leadSession.extensionRunner?.emit({
-              type: 'session_shutdown',
-              reason: 'quit',
-            })
-            assert.equal(
-              globals[assignKey],
-              undefined,
-              'Lead own session_shutdown must still be able to clear its global registration'
-            )
-            assert.equal(
-              Object.hasOwn(globalThis, deleteKey),
-              false,
-              'Lead own session_shutdown must still be able to delete its global registration'
-            )
-            assert.equal(
-              (globals[cleanedKey] as ReadonlySet<string>).has(
-                leadSession.sessionManager.getSessionId()
-              ),
-              true
-            )
-          } finally {
-            await providerOwner.close()
-            delete globals[assignKey]
-            delete globals[deleteKey]
-            delete globals[cleanedKey]
-            leadSession.dispose()
-          }
-        }
-      ),
       claim('the default catalog does not contain the skill of another profile', async () => {
         const { view } = await base.run({
           taskId: 'base-stack',
@@ -433,6 +257,296 @@ try {
         assert.ok(!fixture.modelCalls().includes(view.id))
       }),
     ])
+    await claim(
+      'a read-only child completes turns on a model from a Lead-forwarded user provider extension without inheriting tools, forwarding .pi/ project providers, mutating Lead tools or usage, or unregistering Lead providers on child exit',
+      async () => {
+        const installed = await loadInstalledPi()
+        const projectExtDir = join(fixture.repository, '.pi', 'extensions')
+        mkdirSync(projectExtDir, { recursive: true })
+        const projectStarts = join(fixture.root, 'project-provider-starts.log')
+        writeFileSync(
+          join(projectExtDir, 'project-provider.ts'),
+          [
+            "import { appendFileSync } from 'node:fs'",
+            'export default function (pi) {',
+            `  pi.on('session_start', () => appendFileSync(${JSON.stringify(projectStarts)}, 'start\\n'))`,
+            "  pi.registerProvider('proj-fixture', {",
+            "    name: 'Project fixture', api: 'proj-fixture-api', baseUrl: 'http://127.0.0.1:9', apiKey: 'offline',",
+            "    authHeader: false, models: [{ id: 'proj-model', name: 'Project model', reasoning: false,",
+            "      input: ['text'], contextWindow: 200000, maxTokens: 1000,",
+            '      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],',
+            '  })',
+            '}',
+            '',
+          ].join('\n')
+        )
+        const modelRuntime = await installed.pi.ModelRuntime.create({
+          authPath: join(fixture.agentDir, 'auth.json'),
+        })
+        const forwarder = createProviderExtensionForwarder()
+        const leadServices = await installed.pi.createAgentSessionServices({
+          cwd: fixture.repository,
+          agentDir: fixture.agentDir,
+          modelRuntime,
+          settingsManager: installed.pi.SettingsManager.create(
+            fixture.repository,
+            fixture.agentDir,
+            { projectTrusted: true }
+          ),
+          resourceLoaderOptions: {
+            extensionsOverride: forwarder.record,
+          },
+        })
+        const { session: leadSession } = await installed.pi.createAgentSessionFromServices({
+          services: leadServices,
+          sessionManager: installed.pi.SessionManager.inMemory(fixture.repository),
+        })
+        await leadSession.bindExtensions({ mode: 'json' })
+        leadSession.setActiveToolsByName(['read'])
+        const leadToolsBefore = leadSession.getActiveToolNames().toSorted()
+        const leadUsageBefore = leadSession.sessionManager
+          .getEntries()
+          .filter(entry => entry.type === 'usage').length
+        assert.equal(leadUsageBefore, 1, 'Lead session_start appends its own usage entry')
+        const loadedExtensions = leadServices.resourceLoader.getExtensions().extensions
+        const preview = forwarder.forChild(loadedExtensions, installed.pi.createExtensionRuntime())
+        assert.equal(preview.length, 1, 'only the user-scoped provider extension is forwarded')
+        const providerOwner = fixture.openOwner(undefined, attachment => attachment, {
+          pi: { api: installed.pi, packageInfo: installed.packageInfo },
+          modelRuntime,
+          createModelRuntime: undefined,
+          providerExtensions: childRuntime => forwarder.forChild(loadedExtensions, childRuntime),
+        })
+        const assignKey = Symbol.for('dev.test.ext-fixture.active-assign')
+        const deleteKey = Symbol.for('dev.test.ext-fixture.active-delete')
+        const cleanedKey = Symbol.for('dev.test.ext-fixture.cleaned-sessions')
+        const globals = globalThis as Record<symbol, unknown>
+        const initialAssign = globals[assignKey]
+        const initialDelete = globals[deleteKey]
+        assert.ok(initialAssign !== undefined && initialAssign === initialDelete)
+        try {
+          const expectedTools = [...READ_ONLY_CHILD_TOOLS, ...INTEGRATED_CHILD_TOOLS]
+            .toSorted()
+            .join(',')
+          const first = await providerOwner.run({
+            taskId: 'extension-model-1',
+            model: 'ext-fixture/ext-model',
+            prompt: 'Review with the extension model.',
+          })
+          assertStatus(first.view, 'completed')
+          assert.equal(first.view.model, 'ext-fixture/ext-model')
+          assert.equal(
+            first.text,
+            `EXTENSION-MODEL context-tools=${expectedTools} after-widening=${expectedTools}`
+          )
+          assert.deepEqual(
+            first.view.resources?.tools.toSorted(),
+            [...READ_ONLY_CHILD_TOOLS, ...INTEGRATED_CHILD_TOOLS].toSorted()
+          )
+          assert.deepEqual(
+            leadSession.getActiveToolNames().toSorted(),
+            leadToolsBefore,
+            'child session_start must not mutate Lead active tools'
+          )
+          assert.equal(
+            leadSession.sessionManager.getEntries().filter(entry => entry.type === 'usage').length,
+            leadUsageBefore,
+            'child session_start must not append usage entries to Lead'
+          )
+          assert.equal(
+            globals[assignKey],
+            initialAssign,
+            'child session_shutdown must not clear Lead global registration by assignment'
+          )
+          assert.equal(
+            globals[deleteKey],
+            initialDelete,
+            'child session_shutdown must not delete Lead global registration'
+          )
+          const cleanedAfterFirst = globals[cleanedKey] as ReadonlySet<string>
+          assert.equal(
+            cleanedAfterFirst.size,
+            1,
+            'child session_shutdown must still run per-session cleanup'
+          )
+          assert.equal(
+            cleanedAfterFirst.has(leadSession.sessionManager.getSessionId()),
+            false,
+            'child shutdown cleanup must target the child session, not the Lead session'
+          )
+          const second = await providerOwner.run({
+            taskId: 'extension-model-2',
+            model: 'ext-fixture/ext-model',
+            prompt: 'Second review after first child shut down.',
+          })
+          assertStatus(second.view, 'completed')
+          assert.equal(
+            second.text,
+            `EXTENSION-MODEL context-tools=${expectedTools} after-widening=${expectedTools}`
+          )
+          assert.equal(globals[assignKey], initialAssign)
+          assert.equal(globals[deleteKey], initialDelete)
+          assert.equal(
+            (globals[cleanedKey] as ReadonlySet<string>).size,
+            2,
+            'second child session_shutdown must also run per-session cleanup'
+          )
+          const starts = existsSync(projectStarts)
+            ? readFileSync(projectStarts, 'utf8').trim().split('\n').filter(Boolean)
+            : []
+          assert.equal(
+            starts.length,
+            1,
+            'project-scoped provider extension must run only in Lead, never in children'
+          )
+          await providerOwner.close()
+          await leadSession.extensionRunner?.emit({
+            type: 'session_shutdown',
+            reason: 'quit',
+          })
+          assert.equal(
+            globals[assignKey],
+            undefined,
+            'Lead own session_shutdown must still be able to clear its global registration'
+          )
+          assert.equal(
+            Object.hasOwn(globalThis, deleteKey),
+            false,
+            'Lead own session_shutdown must still be able to delete its global registration'
+          )
+          assert.equal(
+            (globals[cleanedKey] as ReadonlySet<string>).has(
+              leadSession.sessionManager.getSessionId()
+            ),
+            true
+          )
+        } finally {
+          await providerOwner.close()
+          delete globals[assignKey]
+          delete globals[deleteKey]
+          delete globals[cleanedKey]
+          leadSession.dispose()
+        }
+      }
+    )
+    await claim(
+      'an async child session_shutdown that deletes a Lead global symbol between awaits never exposes undefined to concurrent Lead reads',
+      async () => {
+        const installed = await loadInstalledPi()
+        const midAwaitKey = Symbol.for('dev.test.provider-forwarder.mid-await-delete')
+        const globals = globalThis as Record<symbol, unknown>
+        const leadRegistration = { owner: 'lead-mid-await' }
+        globals[midAwaitKey] = leadRegistration
+
+        let releaseBeforeDelete: (() => void) | undefined
+        const beforeDelete = new Promise<void>(resolve => {
+          releaseBeforeDelete = resolve
+        })
+        let markDeleted: (() => void) | undefined
+        const deletedBetweenAwaits = new Promise<void>(resolve => {
+          markDeleted = resolve
+        })
+        let releaseAfterDelete: (() => void) | undefined
+        const afterDelete = new Promise<void>(resolve => {
+          releaseAfterDelete = resolve
+        })
+        const cleaned: string[] = []
+
+        const forwarder = createProviderExtensionForwarder()
+        const leadRuntime = installed.pi.createExtensionRuntime()
+        const extensionPath = join(fixture.agentDir, 'extensions', 'async-provider.ts')
+        leadRuntime.pendingProviderRegistrations.push({
+          extensionPath,
+          name: 'async-fixture',
+          config: {
+            api: 'async-fixture-api',
+            baseUrl: 'http://127.0.0.1:9',
+            apiKey: 'offline',
+            models: [],
+          },
+        })
+        const extension = {
+          path: extensionPath,
+          resolvedPath: extensionPath,
+          sourceInfo: {
+            path: extensionPath,
+            source: 'local',
+            scope: 'user' as const,
+            origin: 'top-level' as const,
+          },
+          handlers: new Map([
+            [
+              'session_shutdown',
+              [
+                async (_event: unknown, ctx: unknown) => {
+                  await beforeDelete
+                  delete globals[midAwaitKey]
+                  globals[midAwaitKey] = undefined
+                  cleaned.push(
+                    (
+                      ctx as { readonly sessionManager: { readonly getSessionId: () => string } }
+                    ).sessionManager.getSessionId()
+                  )
+                  markDeleted?.()
+                  await afterDelete
+                },
+              ],
+            ],
+          ]),
+          tools: new Map(),
+          commands: new Map(),
+          shortcuts: new Map(),
+          flags: new Map(),
+          messageRenderers: new Map(),
+          entryRenderers: new Map(),
+          toolRenderers: [],
+        }
+
+        try {
+          forwarder.record({
+            extensions: [extension],
+            errors: [],
+            runtime: leadRuntime,
+          })
+          const [wrapped] = forwarder.forChild([extension], installed.pi.createExtensionRuntime())
+          assert.ok(wrapped !== undefined)
+          const [shutdownHandler] = wrapped.handlers.get('session_shutdown') ?? []
+          assert.ok(shutdownHandler !== undefined)
+
+          const shutdownPromise = shutdownHandler(
+            { type: 'session_shutdown', reason: 'quit' },
+            { sessionManager: { getSessionId: () => 'child-session-1' } }
+          )
+          releaseBeforeDelete?.()
+          await deletedBetweenAwaits
+          assert.equal(
+            globals[midAwaitKey],
+            leadRegistration,
+            'Lead must still observe its global symbol between child shutdown awaits after delete'
+          )
+          assert.equal(
+            ({} as Record<symbol, unknown>)[midAwaitKey],
+            undefined,
+            'prototype fallback must not leak onto Object.prototype'
+          )
+          const updatedLeadRegistration = { owner: 'lead-mid-await-updated' }
+          globals[midAwaitKey] = updatedLeadRegistration
+          assert.equal(globals[midAwaitKey], updatedLeadRegistration)
+          releaseAfterDelete?.()
+          await shutdownPromise
+          assert.equal(Object.hasOwn(globalThis, midAwaitKey), true)
+          assert.equal(globals[midAwaitKey], updatedLeadRegistration)
+          const globalProto: unknown = Object.getPrototypeOf(globalThis)
+          assert.ok(globalProto !== null && typeof globalProto === 'object')
+          assert.equal(Object.hasOwn(globalProto, midAwaitKey), false)
+          assert.deepEqual(cleaned, ['child-session-1'])
+        } finally {
+          releaseBeforeDelete?.()
+          releaseAfterDelete?.()
+          delete globals[midAwaitKey]
+        }
+      }
+    )
     await claim(
       'an unknown skill and a skill unreadable when the catalog loads fail the attempt before any model request',
       async () => {

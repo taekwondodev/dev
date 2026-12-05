@@ -299,6 +299,7 @@ const OMITTED_CHILD_EVENTS = new Set(['input', 'user_bash', 'resources_discover'
 
 interface GuardedGlobalSymbol {
   readonly enumerable: boolean
+  readonly prototype?: object
   value: unknown
   readonly get: () => unknown
   readonly set: (next: unknown) => void
@@ -307,6 +308,16 @@ interface GuardedGlobalSymbol {
 const childShutdownScope = new AsyncLocalStorage<boolean>()
 const guardedGlobalSymbols = new Map<symbol, GuardedGlobalSymbol>()
 let activeChildShutdowns = 0
+
+const globalFallbackPrototype = (): object | undefined => {
+  const proto: unknown = Object.getPrototypeOf(globalThis)
+  return proto !== null &&
+    typeof proto === 'object' &&
+    proto !== Object.prototype &&
+    Object.isExtensible(proto)
+    ? proto
+    : undefined
+}
 
 const installGlobalSymbolAccessor = (symbol: symbol, entry: GuardedGlobalSymbol): void => {
   Object.defineProperty(globalThis, symbol, {
@@ -319,6 +330,7 @@ const installGlobalSymbolAccessor = (symbol: symbol, entry: GuardedGlobalSymbol)
 
 const acquireGlobalSymbolGuard = (): void => {
   activeChildShutdowns += 1
+  const fallbackProto = globalFallbackPrototype()
   for (const symbol of Object.getOwnPropertySymbols(globalThis)) {
     if (guardedGlobalSymbols.has(symbol)) continue
     const descriptor = Object.getOwnPropertyDescriptor(globalThis, symbol)
@@ -329,8 +341,13 @@ const acquireGlobalSymbolGuard = (): void => {
       !('value' in descriptor)
     )
       continue
+    const prototype =
+      fallbackProto !== undefined && !Object.hasOwn(fallbackProto, symbol)
+        ? fallbackProto
+        : undefined
     const entry: GuardedGlobalSymbol = {
       enumerable: descriptor.enumerable === true,
+      ...(prototype === undefined ? {} : { prototype }),
       value: descriptor.value,
       get: () => entry.value,
       set: next => {
@@ -340,6 +357,13 @@ const acquireGlobalSymbolGuard = (): void => {
     }
     guardedGlobalSymbols.set(symbol, entry)
     installGlobalSymbolAccessor(symbol, entry)
+    if (prototype !== undefined)
+      Object.defineProperty(prototype, symbol, {
+        configurable: true,
+        enumerable: false,
+        get: entry.get,
+        set: entry.set,
+      })
   }
 }
 
@@ -365,6 +389,16 @@ const releaseGlobalSymbolGuard = (): void => {
   const entries = [...guardedGlobalSymbols]
   guardedGlobalSymbols.clear()
   for (const [symbol, entry] of entries) {
+    if (entry.prototype !== undefined) {
+      const protoDescriptor = Object.getOwnPropertyDescriptor(entry.prototype, symbol)
+      if (
+        protoDescriptor !== undefined &&
+        protoDescriptor.configurable &&
+        protoDescriptor.get === entry.get &&
+        protoDescriptor.set === entry.set
+      )
+        Reflect.deleteProperty(entry.prototype, symbol)
+    }
     const descriptor = Object.getOwnPropertyDescriptor(globalThis, symbol)
     if (descriptor !== undefined && !descriptor.configurable) continue
     Object.defineProperty(globalThis, symbol, {
