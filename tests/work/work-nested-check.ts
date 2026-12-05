@@ -897,6 +897,17 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
           { attempts: 1200, intervalMs: 50 }
         )
         assert.equal(level.turns, 1)
+        const firstViewState = await owner.call(controller =>
+          Effect.sync(() => controller.viewState())
+        )
+        const secondViewState = await owner.call(controller =>
+          Effect.sync(() => controller.viewState())
+        )
+        assert.equal(secondViewState.liveVersion, firstViewState.liveVersion)
+        assert.equal(secondViewState.live, firstViewState.live)
+        assert.equal(secondViewState.quietVersion, firstViewState.quietVersion)
+        assert.equal(secondViewState.quiet, firstViewState.quiet)
+        assert.equal(firstViewState.live.get(busy.id)?.turns, 1)
         const [quietRecord, busyRecord] = await Promise.all([
           owner.attempt(
             'the quiet agent ready',
@@ -919,6 +930,11 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
         await Promise.all(
           [quiet.id, busy.id].map(id => owner.call(controller => controller.cancel(id)))
         )
+        const afterCancel = await owner.call(controller =>
+          Effect.sync(() => controller.viewState())
+        )
+        assert.ok(afterCancel.liveVersion > firstViewState.liveVersion)
+        assert.equal(afterCancel.live.size, 0)
         assert.equal((await owner.call(controller => controller.live)).size, 0)
       }
     )

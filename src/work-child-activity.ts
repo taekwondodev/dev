@@ -174,7 +174,7 @@ const sameActivity = (
   }
 }
 
-const sameLevel = (left: ChildLive | undefined, right: ChildLive): boolean =>
+export const sameLive = (left: ChildLive | undefined, right: ChildLive): boolean =>
   left !== undefined && left.turns === right.turns && sameActivity(left.activity, right.activity)
 
 export interface ActivityClock {
@@ -208,7 +208,7 @@ export const makeActivitySender = (
   let stopped = false
   const flush = (): void => {
     cancel = undefined
-    if (stopped || latest === undefined || sameLevel(sent, latest)) return
+    if (stopped || latest === undefined || sameLive(sent, latest)) return
     sent = latest
     sentAt = clock.now()
     send(latest)
@@ -218,7 +218,7 @@ export const makeActivitySender = (
       if (stopped) return
       latest = level
       if (cancel !== undefined) return
-      if (sameLevel(sent, level)) return
+      if (sameLive(sent, level)) return
       const wait = sentAt + intervalMs - clock.now()
       if (wait <= 0) flush()
       else cancel = clock.schedule(flush, wait)
