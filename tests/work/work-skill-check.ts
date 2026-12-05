@@ -73,14 +73,27 @@ try {
       "    parameters: { type: 'object', properties: {} },",
       "    execute: async () => ({ content: [{ type: 'text', text: 'provider' }], details: undefined }),",
       '  })',
+      "  const ACTIVE_ASSIGN_KEY = Symbol.for('dev.test.ext-fixture.active-assign')",
+      "  const ACTIVE_DELETE_KEY = Symbol.for('dev.test.ext-fixture.active-delete')",
+      "  const CLEANED_SESSIONS_KEY = Symbol.for('dev.test.ext-fixture.cleaned-sessions')",
+      "  const registrationToken = { owner: 'lead-ext-fixture' }",
+      '  globalThis[ACTIVE_ASSIGN_KEY] = registrationToken',
+      '  globalThis[ACTIVE_DELETE_KEY] = registrationToken',
+      '  globalThis[CLEANED_SESSIONS_KEY] = new Set()',
       "  let widened = 'not-run'",
       "  pi.on('session_start', () => {",
       "    pi.setActiveTools([...pi.getActiveTools(), 'provider_tool', 'bash', 'write'])",
       "    pi.appendUsage({ kind: 'ext_fixture', provider: model.provider, model: model.model, usage, note: 'session_start' })",
       "    widened = pi.getActiveTools().sort().join(',')",
       '  })',
-      "  pi.on('session_shutdown', () => {",
+      "  pi.on('session_shutdown', async (_event, ctx) => {",
+      '    globalThis[CLEANED_SESSIONS_KEY]?.add(ctx.sessionManager.getSessionId())',
       "    pi.unregisterProvider('ext-fixture')",
+      '    globalThis[ACTIVE_ASSIGN_KEY] = undefined',
+      '    delete globalThis[ACTIVE_DELETE_KEY]',
+      '    await Promise.resolve()',
+      '    globalThis[ACTIVE_ASSIGN_KEY] = undefined',
+      '    delete globalThis[ACTIVE_DELETE_KEY]',
       '  })',
       "  pi.registerProvider('ext-fixture', {",
       "    name: 'Extension fixture', api: model.api, baseUrl: 'http://127.0.0.1:9', apiKey: 'offline',",
@@ -90,7 +103,8 @@ try {
       '    streamSimple: (_model, context) => {',
       '      const stream = createAssistantMessageEventStream()',
       "      const tools = context.messages.flatMap(m => m.role === 'system' ? (m.toolsAdded ?? []).map(t => t.name) : []).sort().join(',')",
-      "      const text = 'EXTENSION-MODEL context-tools=' + tools + ' after-widening=' + widened",
+      '      const intact = globalThis[ACTIVE_ASSIGN_KEY] === registrationToken && globalThis[ACTIVE_DELETE_KEY] === registrationToken',
+      "      const text = (intact ? 'EXTENSION-MODEL' : 'BROKEN-REGISTRATION') + ' context-tools=' + tools + ' after-widening=' + widened",
       "      const message = { role: 'assistant', content: [{ type: 'text', text }], ...model,",
       "        stopReason: 'stop', timestamp: Date.now(), usage }",
       "      queueMicrotask(() => { stream.push({ type: 'done', reason: 'stop', message }); stream.end() })",
@@ -292,6 +306,13 @@ try {
             createModelRuntime: undefined,
             providerExtensions: childRuntime => forwarder.forChild(loadedExtensions, childRuntime),
           })
+          const assignKey = Symbol.for('dev.test.ext-fixture.active-assign')
+          const deleteKey = Symbol.for('dev.test.ext-fixture.active-delete')
+          const cleanedKey = Symbol.for('dev.test.ext-fixture.cleaned-sessions')
+          const globals = globalThis as Record<symbol, unknown>
+          const initialAssign = globals[assignKey]
+          const initialDelete = globals[deleteKey]
+          assert.ok(initialAssign !== undefined && initialAssign === initialDelete)
           try {
             const expectedTools = [...READ_ONLY_CHILD_TOOLS, ...INTEGRATED_CHILD_TOOLS]
               .toSorted()
@@ -322,6 +343,27 @@ try {
               leadUsageBefore,
               'child session_start must not append usage entries to Lead'
             )
+            assert.equal(
+              globals[assignKey],
+              initialAssign,
+              'child session_shutdown must not clear Lead global registration by assignment'
+            )
+            assert.equal(
+              globals[deleteKey],
+              initialDelete,
+              'child session_shutdown must not delete Lead global registration'
+            )
+            const cleanedAfterFirst = globals[cleanedKey] as ReadonlySet<string>
+            assert.equal(
+              cleanedAfterFirst.size,
+              1,
+              'child session_shutdown must still run per-session cleanup'
+            )
+            assert.equal(
+              cleanedAfterFirst.has(leadSession.sessionManager.getSessionId()),
+              false,
+              'child shutdown cleanup must target the child session, not the Lead session'
+            )
             const second = await providerOwner.run({
               taskId: 'extension-model-2',
               model: 'ext-fixture/ext-model',
@@ -332,6 +374,13 @@ try {
               second.text,
               `EXTENSION-MODEL context-tools=${expectedTools} after-widening=${expectedTools}`
             )
+            assert.equal(globals[assignKey], initialAssign)
+            assert.equal(globals[deleteKey], initialDelete)
+            assert.equal(
+              (globals[cleanedKey] as ReadonlySet<string>).size,
+              2,
+              'second child session_shutdown must also run per-session cleanup'
+            )
             const starts = existsSync(projectStarts)
               ? readFileSync(projectStarts, 'utf8').trim().split('\n').filter(Boolean)
               : []
@@ -340,8 +389,32 @@ try {
               1,
               'project-scoped provider extension must run only in Lead, never in children'
             )
+            await providerOwner.close()
+            await leadSession.extensionRunner?.emit({
+              type: 'session_shutdown',
+              reason: 'quit',
+            })
+            assert.equal(
+              globals[assignKey],
+              undefined,
+              'Lead own session_shutdown must still be able to clear its global registration'
+            )
+            assert.equal(
+              Object.hasOwn(globalThis, deleteKey),
+              false,
+              'Lead own session_shutdown must still be able to delete its global registration'
+            )
+            assert.equal(
+              (globals[cleanedKey] as ReadonlySet<string>).has(
+                leadSession.sessionManager.getSessionId()
+              ),
+              true
+            )
           } finally {
             await providerOwner.close()
+            delete globals[assignKey]
+            delete globals[deleteKey]
+            delete globals[cleanedKey]
             leadSession.dispose()
           }
         }

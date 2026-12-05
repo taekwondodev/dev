@@ -19,7 +19,7 @@ import {
 } from '../../src/work-domain.ts'
 import { workResultText } from '../../src/work-model-text.ts'
 import { childBrief } from '../../src/pi-child.ts'
-import { emptyWorkView, type WorkView } from '../../src/work-view.ts'
+import { emptyWorkView, VIEW_INTERVAL_MS, type WorkView } from '../../src/work-view.ts'
 import { leadingLongSleep, waitOnlyCommand } from '../../src/work-wait-guard.ts'
 import { sessionFacts } from '../../scripts/usage-facts.ts'
 import { readSessions } from '../../scripts/usage-sessions.ts'
@@ -41,6 +41,13 @@ import {
   userTurn,
   type Lead,
 } from './work-extension-support.ts'
+
+const makeBurst = (prefix: string, delayMs: number) => ({
+  delayMs,
+  content: Array.from({ length: 6 }, (_, index) =>
+    toolCall(`${prefix}-${index}`, 'read', { path: `${prefix}-${index}.md` })
+  ),
+})
 
 const keysOf = (value: unknown, keys: string[] = []): string[] => {
   if (typeof value !== 'object' || value === null) return keys
@@ -709,6 +716,95 @@ return JSON.stringify({
         }
       )
     }
+  )
+
+  await claim(
+    'staggered live updates from multiple parallel children coalesce onto bounded view ticks without emitting duplicate payloads or losing transitions',
+    () =>
+      withLead({ children: true }, async lead => {
+        const startedAt = Date.now()
+        const run = lead.session.prompt('delegate three staggered children')
+        const first = await lead.request(0)
+        const usageLine = `${USAGE_MARKER}${JSON.stringify({ input: 10, output: 5 })}`
+        first.reply([
+          toolCall('w1', 'work', {
+            action: 'delegate',
+            taskId: 'worker-a',
+            prompt: [
+              'Worker A',
+              usageLine,
+              script([
+                makeBurst('a', 10),
+                { delayMs: 350, content: [{ type: 'text', text: 'DONE-A' }] },
+              ]),
+            ].join('\n'),
+            model: CHILD_MODEL,
+            effort: CHILD_EFFORT,
+          }),
+          toolCall('w2', 'work', {
+            action: 'delegate',
+            taskId: 'worker-b',
+            prompt: [
+              'Worker B',
+              usageLine,
+              script([
+                makeBurst('b', 40),
+                { delayMs: 350, content: [{ type: 'text', text: 'DONE-B' }] },
+              ]),
+            ].join('\n'),
+            model: CHILD_MODEL,
+            effort: CHILD_EFFORT,
+          }),
+          toolCall('w3', 'work', {
+            action: 'delegate',
+            taskId: 'worker-c',
+            prompt: [
+              'Worker C',
+              usageLine,
+              script([
+                makeBurst('c', 70),
+                { delayMs: 350, content: [{ type: 'text', text: 'DONE-C' }] },
+              ]),
+            ].join('\n'),
+            model: CHILD_MODEL,
+            effort: CHILD_EFFORT,
+          }),
+        ])
+        const next = await lead.request(1)
+        const started = toolResults(next)
+          .slice(-3)
+          .map(result => decodeModelAttempt(result))
+        assert.equal(started.length, 3)
+        next.reply(text('launched all three'))
+        await run
+        await lead.idle()
+        await readOutcomes(lead, 2, 3)
+        const settledView = await lead.view('all three children completed', view =>
+          started.every(item => {
+            const found = view.children.find(child => child.id === item.id)
+            return (
+              found?.status === 'completed' && found.turns === 2 && found.activity === undefined
+            )
+          })
+        )
+        assert.equal(settledView.children.length, 3)
+        const elapsedMs = Date.now() - startedAt
+        const maxCoalescedViews = Math.ceil(elapsedMs / VIEW_INTERVAL_MS) + 6
+        assert.ok(
+          lead.views.length <= maxCoalescedViews,
+          `expected coalesced views <= ${maxCoalescedViews} over ${elapsedMs}ms across 3 children (18 tool calls), saw ${lead.views.length}`
+        )
+        const nextRequestIndex = lead.requests.length
+        await userTurn(lead, nextRequestIndex, 'clear batch')
+        await lead.view('batch cleared', view => view.children.length === 0)
+        for (let index = 1; index < lead.views.length; index += 1) {
+          assert.notEqual(
+            JSON.stringify(lead.views[index]),
+            JSON.stringify(lead.views[index - 1]),
+            `duplicate WORK_VIEW_EVENT emitted at index ${index}`
+          )
+        }
+      })
   )
 
   await claim(
