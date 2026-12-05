@@ -1,5 +1,16 @@
-import { accessSync, constants, readFileSync, realpathSync, statSync } from 'node:fs'
+import {
+  accessSync,
+  closeSync,
+  constants,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+  statSync,
+} from 'node:fs'
 import { basename, delimiter, dirname, join, resolve } from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
 import { pathToFileURL } from 'node:url'
 import * as Config from 'effect/Config'
 import * as Effect from 'effect/Effect'
@@ -7,7 +18,6 @@ import * as FileSystem from 'effect/FileSystem'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
 import type * as Pi from '@earendil-works/pi-coding-agent'
-import type * as PiSessions from '../node_modules/@earendil-works/pi-coding-agent/dist/core/session-manager.js'
 import { INSTALLATION_ROOT } from './installation-root.ts'
 import { errorText } from './error-text.ts'
 
@@ -145,21 +155,115 @@ export const loadPi = Effect.gen(function* () {
   return { api, packageInfo }
 })
 
-export const findRecentSession = Effect.fnUntraced(function* (
-  packageRoot: string,
-  cwd: string,
-  sessionsPath: string
-) {
-  const sessions = yield* Effect.tryPromise({
-    try: () => importPiModule<typeof PiSessions>(join(packageRoot, 'dist/core/session-manager.js')),
-    catch: piFailure('Cannot load Pi recent-session discovery'),
-  })
-  if (typeof sessions.findMostRecentSession !== 'function')
-    return yield* new PiError({
-      message: 'Installed Pi does not provide read-only recent-session discovery',
-    })
+const SESSION_HEADER_READ_BUFFER_SIZE = 4096
+const MAX_SESSION_HEADER_SCAN_BYTES = 1024 * 1024
+
+interface SessionHeaderCandidate {
+  readonly type: 'session'
+  readonly id: string
+  readonly cwd?: unknown
+}
+
+const parseSessionHeaderLine = (line: string): SessionHeaderCandidate | null | undefined => {
+  if (line.trim().length === 0) return undefined
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(line)
+  } catch {
+    return undefined
+  }
+  if (!parsed) return undefined
+  if (typeof parsed !== 'object') return null
+  const record = parsed as Record<string, unknown>
+  if (record.type !== 'session' || typeof record.id !== 'string') return null
+  return { type: 'session', id: record.id, cwd: record.cwd }
+}
+
+const readSessionHeaderForDiscovery = (filePath: string): SessionHeaderCandidate | null => {
+  let fd: number | undefined
+  try {
+    fd = openSync(filePath, 'r')
+    const decoder = new StringDecoder('utf8')
+    const buffer = Buffer.allocUnsafe(SESSION_HEADER_READ_BUFFER_SIZE)
+    const chunks: string[] = []
+    let scannedBytes = 0
+    while (scannedBytes < MAX_SESSION_HEADER_SCAN_BYTES) {
+      const readLength = Math.min(buffer.length, MAX_SESSION_HEADER_SCAN_BYTES - scannedBytes)
+      const bytesRead = readSync(fd, buffer, 0, readLength, null)
+      if (bytesRead === 0) {
+        chunks.push(decoder.end())
+        return parseSessionHeaderLine(chunks.join('')) ?? null
+      }
+      scannedBytes += bytesRead
+      const text = decoder.write(buffer.subarray(0, bytesRead))
+      let lineStart = 0
+      let newlineIndex = text.indexOf('\n', lineStart)
+      while (newlineIndex !== -1) {
+        chunks.push(text.slice(lineStart, newlineIndex))
+        const header = parseSessionHeaderLine(chunks.join(''))
+        if (header !== undefined) return header
+        chunks.length = 0
+        lineStart = newlineIndex + 1
+        newlineIndex = text.indexOf('\n', lineStart)
+      }
+      chunks.push(text.slice(lineStart))
+    }
+    const probe = Buffer.allocUnsafe(1)
+    if (readSync(fd, probe, 0, probe.length, null) === 0) {
+      chunks.push(decoder.end())
+      return parseSessionHeaderLine(chunks.join('')) ?? null
+    }
+    return null
+  } catch {
+    return null
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {}
+    }
+  }
+}
+
+const findMostRecentSessionPath = (sessionsPath: string, cwd: string): string | undefined => {
+  const resolvedDir = resolve(sessionsPath)
+  const resolvedCwd = cwd.length > 0 ? resolve(cwd) : undefined
+  let entries: string[]
+  try {
+    entries = readdirSync(resolvedDir)
+  } catch {
+    return undefined
+  }
+  const files: { readonly path: string; readonly mtime: number }[] = []
+  for (const name of entries) {
+    if (!name.endsWith('.jsonl')) continue
+    const path = join(resolvedDir, name)
+    try {
+      const info = statSync(path)
+      if (!info.isFile()) continue
+      files.push({ path, mtime: info.mtimeMs })
+    } catch {
+      continue
+    }
+  }
+  files.sort((left, right) => right.mtime - left.mtime)
+  for (const { path } of files) {
+    const header = readSessionHeaderForDiscovery(path)
+    if (header === null) continue
+    if (resolvedCwd === undefined) return path
+    if (
+      typeof header.cwd === 'string' &&
+      header.cwd.length > 0 &&
+      resolve(header.cwd) === resolvedCwd
+    )
+      return path
+  }
+  return undefined
+}
+
+export const findRecentSession = Effect.fnUntraced(function* (cwd: string, sessionsPath: string) {
   return yield* Effect.try({
-    try: () => sessions.findMostRecentSession(sessionsPath, cwd) ?? undefined,
+    try: () => findMostRecentSessionPath(sessionsPath, cwd),
     catch: piFailure('Cannot find recent Pi session'),
   })
 })

@@ -434,6 +434,11 @@ export interface LaunchResources {
   readonly sessionModules?: typeof LauncherSessionModules
 }
 
+const hasProjectTrustHandlers = (extensionsResult: LoadExtensionsResult): boolean =>
+  extensionsResult.extensions.some(
+    extension => (extension.handlers.get('project_trust')?.length ?? 0) > 0
+  )
+
 const fallbackNoUiTrustContext = (cwd: string): ProjectTrustContext => ({
   cwd,
   mode: 'tui',
@@ -453,12 +458,8 @@ const makeLazyWebReader = Effect.fnUntraced(function* (
   let used = false
   const reader = yield* Effect.cached(
     Effect.gen(function* () {
-      const [{ makeOwnerBootstrap, makeSessionRenderer }, { makeWebReader }] = yield* Effect.all(
-        [
-          Effect.promise(() => import('./web-browser-owner.ts')),
-          Effect.promise(() => import('./web-reader.ts')),
-        ],
-        { concurrency: 'unbounded' }
+      const { makeOwnerBootstrap, makeSessionRenderer, makeWebReader } = yield* Effect.promise(
+        () => import('./web-runtime.ts')
       )
       return yield* Scope.provide(readerScope)(
         Effect.flatMap(
@@ -648,13 +649,20 @@ const createRuntime = Effect.fnUntraced(function* (
       resourceLoaderReloadOptions: {
         resolveProjectTrust: async ({ extensionsResult }) => {
           if (!api.hasTrustRequiringProjectResources(cwd)) return trustStore.get(cwd) ?? true
+          const defaultProjectTrust = settingsManager.getDefaultProjectTrust()
+          if (!hasProjectTrustHandlers(extensionsResult)) {
+            const decision = trustStore.get(cwd)
+            if (decision !== null) return decision
+            if (defaultProjectTrust === 'always') return true
+            if (defaultProjectTrust === 'never' || !projectTrustContext.hasUI) return false
+          }
           const trustResolver = await importPiModule<typeof PiProjectTrust>(
             resolve(packageRoot, 'dist/core/project-trust.js')
           )
           return trustResolver.resolveProjectTrusted({
             cwd,
             trustStore,
-            defaultProjectTrust: settingsManager.getDefaultProjectTrust(),
+            defaultProjectTrust,
             extensionsResult,
             projectTrustContext,
           })
@@ -1037,14 +1045,8 @@ export const sweepAtQuit = Effect.fnUntraced(function* (
     }
   }
 ): Effect.fn.Return<void> {
-  const { workspaceCommand, quitDisplay, quitAnimation, quitScene } = yield* Effect.all(
-    {
-      workspaceCommand: Effect.promise(() => import('./workspace-command.ts')),
-      quitDisplay: Effect.promise(() => import('./quit-display.ts')),
-      quitAnimation: Effect.promise(() => import('./quit-animation.ts')),
-      quitScene: Effect.promise(() => import('./quit-scene.ts')),
-    },
-    { concurrency: 'unbounded' }
+  const { workspaceCommand, quitDisplay, quitAnimation, quitScene } = yield* Effect.promise(
+    () => import('./quit-runtime.ts')
   )
   const style = quitDisplay.terminalStyle(process.stdout, process.env)
   const graphics =
@@ -1322,7 +1324,7 @@ const browserCommand = Effect.fnUntraced(function* (
   }
   const { makeBrowserAdmin } = yield* fromPromise(
     'Cannot load browser admin module',
-    () => import('./web-browser-owner.ts')
+    () => import('./web-runtime.ts')
   )
   const owner = makeBrowserAdmin({ dataHome })
   const operations = {
@@ -1771,9 +1773,7 @@ const run = Effect.fnUntraced(function* (
   }
   const resumedPath =
     options.resume ??
-    (options.continueSession
-      ? yield* findRecentSession(packageInfo.root, launchCwd, sessionsPath)
-      : undefined)
+    (options.continueSession ? yield* findRecentSession(launchCwd, sessionsPath) : undefined)
   const openSessions = Effect.gen(function* () {
     if (resumedPath !== undefined && !options.diagnostics)
       yield* lease.protect({ path: resumedPath })

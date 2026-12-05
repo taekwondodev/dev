@@ -1557,6 +1557,270 @@ try {
       )
     }
   )
+  await claim(
+    'project-trust fast path resolves stored, default, and non-UI trust decisions without importing unbundled project-trust.js, and warm runtime leases avoid loading sqlite on the main thread while incomplete storage still refuses',
+    async () => {
+      const trustRepo = join(sandbox, 'trust-fast-path-repo')
+      mkdirSync(trustRepo)
+      initRepository(trustRepo)
+      mkdirSync(join(trustRepo, '.pi', 'extensions'), { recursive: true })
+      writeFileSync(join(trustRepo, '.pi', 'settings.json'), '{}\n')
+      writeFileSync(
+        join(trustRepo, '.pi', 'extensions', 'trust-probe.js'),
+        "export default function () { process.stdout.write('TRUST_PROBE_EXTENSION_LOADED\\n') }\n"
+      )
+      const trustAgentHome = join(sandbox, 'trust-fast-path-home')
+      const trustAgentDir = join(trustAgentHome, '.pi', 'agent')
+      mkdirSync(trustAgentDir, { recursive: true })
+      const trustDataHome = join(sandbox, 'trust-fast-path-data')
+      mkdirSync(trustDataHome, { mode: 0o700 })
+
+      const trustPreload = `import assert from 'node:assert/strict';
+        import { registerHooks } from 'node:module';
+        registerHooks({
+          resolve(specifier, context, nextResolve) {
+            assert.ok(
+              !specifier.includes('project-trust.js'),
+              'fast-path project trust must not load unbundled project-trust.js: ' + specifier
+            );
+            return nextResolve(specifier, context);
+          },
+        });`
+      const runTrustProbe = () =>
+        spawnSync(
+          process.execPath,
+          [
+            '--import',
+            `data:text/javascript,${encodeURIComponent(trustPreload)}`,
+            '--input-type=module',
+            '--eval',
+            driver,
+            '--',
+            '--probe-runtime',
+            '--cwd',
+            trustRepo,
+            '--data-home',
+            trustDataHome,
+            '--profile',
+            profiles.defaultProfile,
+          ],
+          {
+            cwd: devRoot,
+            encoding: 'utf8',
+            env: {
+              ...process.env,
+              HOME: trustAgentHome,
+              DEV_PROFILES: profiles.root,
+              LAUNCHER_CHECK_ROOT: authorityRoot,
+              PI_OFFLINE: '1',
+              PI_TELEMETRY_DISABLED: '1',
+            },
+            timeout: 60_000,
+          }
+        )
+
+      const untrustedNonUi = runTrustProbe()
+      assert.equal(untrustedNonUi.status, 0, untrustedNonUi.stderr)
+      assert.match(untrustedNonUi.stdout, /runtime probe: ok/)
+      assert.ok(
+        !untrustedNonUi.stdout.includes('TRUST_PROBE_EXTENSION_LOADED'),
+        'untrusted non-UI project does not execute project extension'
+      )
+
+      const trustStore = new pi.ProjectTrustStore(trustAgentDir)
+      trustStore.set(trustRepo, true)
+      const trustedStored = runTrustProbe()
+      assert.equal(trustedStored.status, 0, trustedStored.stderr)
+      assert.ok(
+        trustedStored.stdout.includes('TRUST_PROBE_EXTENSION_LOADED'),
+        'stored trusted project executes project extension without importing project-trust.js'
+      )
+
+      trustStore.set(trustRepo, false)
+      const untrustedStored = runTrustProbe()
+      assert.equal(untrustedStored.status, 0, untrustedStored.stderr)
+      assert.ok(
+        !untrustedStored.stdout.includes('TRUST_PROBE_EXTENSION_LOADED'),
+        'stored untrusted project blocks project extension without importing project-trust.js'
+      )
+
+      rmSync(join(trustAgentDir, 'trust.json'), { force: true })
+      writeFileSync(join(trustAgentDir, 'settings.json'), '{"defaultProjectTrust":"always"}\n')
+      const trustedDefault = runTrustProbe()
+      assert.equal(trustedDefault.status, 0, trustedDefault.stderr)
+      assert.ok(
+        trustedDefault.stdout.includes('TRUST_PROBE_EXTENSION_LOADED'),
+        'defaultProjectTrust=always executes project extension without importing project-trust.js'
+      )
+
+      writeFileSync(join(trustAgentDir, 'settings.json'), '{"defaultProjectTrust":"never"}\n')
+      const neverDefault = runTrustProbe()
+      assert.equal(neverDefault.status, 0, neverDefault.stderr)
+      assert.ok(
+        !neverDefault.stdout.includes('TRUST_PROBE_EXTENSION_LOADED'),
+        'defaultProjectTrust=never blocks project extension without importing project-trust.js'
+      )
+
+      trustStore.set(trustRepo, false)
+      mkdirSync(join(trustAgentDir, 'extensions'), { recursive: true })
+      writeFileSync(
+        join(trustAgentDir, 'extensions', 'allow-trust.js'),
+        "export default function (pi) { pi.on('project_trust', () => ({ trusted: 'yes' })) }\n"
+      )
+      const handlerDelegated = spawnSync(
+        process.execPath,
+        [
+          '--input-type=module',
+          '--eval',
+          driver,
+          '--',
+          '--probe-runtime',
+          '--cwd',
+          trustRepo,
+          '--data-home',
+          trustDataHome,
+          '--profile',
+          profiles.defaultProfile,
+        ],
+        {
+          cwd: devRoot,
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            HOME: trustAgentHome,
+            DEV_PROFILES: profiles.root,
+            LAUNCHER_CHECK_ROOT: authorityRoot,
+            PI_OFFLINE: '1',
+            PI_TELEMETRY_DISABLED: '1',
+          },
+          timeout: 60_000,
+        }
+      )
+      assert.equal(handlerDelegated.status, 0, handlerDelegated.stderr)
+      assert.ok(
+        handlerDelegated.stdout.includes('TRUST_PROBE_EXTENSION_LOADED'),
+        'project_trust extension handler delegates to project-trust.js and overrides stored untrusted decision'
+      )
+
+      const warmLeasePreload = `import assert from 'node:assert/strict';
+        import { registerHooks } from 'node:module';
+        registerHooks({
+          resolve(specifier, context, nextResolve) {
+            assert.notEqual(specifier, 'node:sqlite', 'warm runtime lease must not load node:sqlite');
+            assert.ok(
+              !specifier.endsWith('/workspace-authority.ts') && specifier !== './workspace-authority.ts',
+              'warm runtime lease must not load workspace-authority: ' + specifier
+            );
+            return nextResolve(specifier, context);
+          },
+        });`
+      const warmLeaseProbe = spawnSync(
+        process.execPath,
+        [
+          '--import',
+          `data:text/javascript,${encodeURIComponent(warmLeasePreload)}`,
+          '--input-type=module',
+          '--eval',
+          `
+            import * as Effect from 'effect/Effect'
+            import * as Exit from 'effect/Exit'
+            import * as Scope from 'effect/Scope'
+            import { acquireRuntime } from ${JSON.stringify(new URL('../../src/runtime-coordination.ts', import.meta.url).href)}
+            const scope = Scope.makeUnsafe()
+            const lease = await Effect.runPromise(
+              Scope.provide(scope)(acquireRuntime(${JSON.stringify(trustDataHome)}, {
+                installationPath: ${JSON.stringify(sandbox)},
+                namespacePath: ${JSON.stringify(authorityRoot)},
+              }))
+            )
+            try {
+              await Effect.runPromise(lease.prepare)
+              await Effect.runPromise(lease.creating(lease.protect({ path: ${JSON.stringify(join(trustDataHome, 'warm-session.jsonl'))}, sessionId: 'warm-lease' })))
+              await Effect.runPromise(lease.protect({ path: ${JSON.stringify(join(trustDataHome, 'warm-session.jsonl'))}, sessionId: 'warm-lease' }))
+            } finally {
+              await Effect.runPromise(Scope.close(scope, Exit.void))
+            }
+          `,
+        ],
+        { cwd: devRoot, encoding: 'utf8', timeout: 30_000 }
+      )
+      assert.equal(warmLeaseProbe.status, 0, warmLeaseProbe.stderr)
+
+      const incompleteRoot = join(sandbox, 'incomplete-authority')
+      mkdirSync(join(incompleteRoot, 'repos'), { recursive: true, mode: 0o700 })
+      mkdirSync(join(incompleteRoot, 'gates'), { recursive: true, mode: 0o700 })
+      mkdirSync(join(incompleteRoot, 'worktrees'), { recursive: true, mode: 0o700 })
+      writeFileSync(
+        join(incompleteRoot, 'protocol.lock'),
+        JSON.stringify({ namespaceId: randomUUID() }),
+        { mode: 0o600 }
+      )
+      const incompleteScope = Scope.makeUnsafe()
+      try {
+        const incompleteLease = await Effect.runPromise(
+          Scope.provide(incompleteScope)(
+            acquireRuntime(trustDataHome, {
+              installationPath: sandbox,
+              namespacePath: incompleteRoot,
+            })
+          )
+        )
+        await assert.rejects(
+          Effect.runPromise(incompleteLease.creating(Effect.void)),
+          /Dev storage ID is incomplete/
+        )
+      } finally {
+        await Effect.runPromise(Scope.close(incompleteScope, Exit.void))
+      }
+
+      const makeWarmRoot = (name: string) => {
+        const dir = join(sandbox, name)
+        mkdirSync(dir, { mode: 0o700 })
+        for (const sub of ['repos', 'gates', 'worktrees'])
+          mkdirSync(join(dir, sub), { mode: 0o700 })
+        writeFileSync(join(dir, 'protocol.lock'), JSON.stringify({ namespaceId: randomUUID() }), {
+          mode: 0o600,
+        })
+        writeFileSync(join(dir, 'catalog.sqlite'), '', { mode: 0o600 })
+        return dir
+      }
+      const assertWarmRefused = async (dir: string, pattern: RegExp) => {
+        const scope = Scope.makeUnsafe()
+        try {
+          const warmLease = await Effect.runPromise(
+            Scope.provide(scope)(
+              acquireRuntime(trustDataHome, {
+                installationPath: sandbox,
+                namespacePath: dir,
+              })
+            )
+          )
+          await assert.rejects(Effect.runPromise(warmLease.creating(Effect.void)), pattern)
+        } finally {
+          await Effect.runPromise(Scope.close(scope, Exit.void))
+        }
+      }
+
+      const publicGatesRoot = makeWarmRoot('warm-public-gates')
+      chmodSync(join(publicGatesRoot, 'gates'), 0o755)
+      await assertWarmRefused(publicGatesRoot, /not private to this account/)
+
+      const symlinkCatalogRoot = makeWarmRoot('warm-symlink-catalog')
+      const catalogTarget = join(sandbox, 'catalog-target.sqlite')
+      writeFileSync(catalogTarget, '', { mode: 0o600 })
+      rmSync(join(symlinkCatalogRoot, 'catalog.sqlite'))
+      symlinkSync(catalogTarget, join(symlinkCatalogRoot, 'catalog.sqlite'))
+      await assertWarmRefused(symlinkCatalogRoot, /Unsafe dev storage file/)
+
+      const corruptProtocolRoot = makeWarmRoot('warm-corrupt-protocol')
+      writeFileSync(join(corruptProtocolRoot, 'protocol.lock'), 'not-json\n', { mode: 0o600 })
+      await assertWarmRefused(corruptProtocolRoot, /Dev storage lock does not match/)
+
+      const fileAsRoot = join(sandbox, 'warm-file-as-root')
+      writeFileSync(fileAsRoot, '', { mode: 0o600 })
+      await assertWarmRefused(fileAsRoot, /Unsafe dev storage directory/)
+    }
+  )
   console.log(
     JSON.stringify(
       {
