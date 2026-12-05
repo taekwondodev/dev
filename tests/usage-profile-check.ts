@@ -2136,6 +2136,40 @@ try {
           ],
           expected: { coverage: 'available', starts: 0, incomplete: 1 },
         },
+        {
+          name: 'started-before-detached-then-attached',
+          entries: [
+            session.observation('early-start', null, 0.1, {
+              runId,
+              id,
+              kind: 'background-started',
+            }),
+            session.observation('detached-first', 'early-start', 0.11, {
+              runId,
+              kind: 'detached',
+            }),
+            session.observation('attached-late', 'detached-first', 0.12, {
+              runId,
+              kind: 'attached',
+            }),
+            session.observation('late-end', 'attached-late', 0.13, {
+              runId,
+              id,
+              kind: 'background-ended',
+              outcome: { kind: 'discarded', reason: 'abort' },
+              elapsedMs: 30,
+              activeRunOverlapMs: 10,
+            }),
+          ],
+          expected: {
+            coverage: 'partial',
+            starts: 1,
+            discards: 1,
+            incomplete: 1,
+            elapsedMs: [],
+            overlapMs: [],
+          },
+        },
       ]
       for (const test of cases) {
         const home = join(root, test.name)

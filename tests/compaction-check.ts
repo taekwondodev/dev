@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
 import type * as Pi from '@earendil-works/pi-coding-agent'
@@ -59,6 +60,19 @@ const messageText = (
     ? content
     : content.flatMap(part => (part.type === 'text' ? [part.text] : [])).join('')
 const recent = 'RECENT-MUST-STAY '.repeat(40)
+const appendTrailingCustom: Pi.ExtensionFactory = api => {
+  api.on('turn_end', event => ({
+    entries: [
+      ...event.entries,
+      {
+        type: 'custom_message',
+        customType: 'dev/work-result',
+        content: [{ type: 'text', text: 'A'.repeat(200) }],
+        display: false,
+      },
+    ],
+  }))
+}
 const holdAnnouncement = () => {
   let held = false
   const release = deferred<void>()
@@ -104,6 +118,9 @@ const open = async (
     readonly tool?: boolean
     readonly toolResultText?: string
     readonly modelBudgets?: { readonly reserveTokens: number; readonly keepRecentTokens: number }
+    readonly packageRoot?: string
+    readonly interactive?: boolean
+    readonly captureTerminal?: boolean
   } = {}
 ) => {
   const summaries: HeldRequest[] = []
@@ -222,7 +239,11 @@ const open = async (
     retry: { enabled: false, maxRetries: 0, ...options.retry, provider: { maxRetries: 0 } },
     cacheWarming: 'off',
   })
-  const background = await Effect.runPromise(createBackgroundCompaction(pi, packageInfo.root))
+  const background = await Effect.runPromise(
+    createBackgroundCompaction(pi, options.packageRoot ?? packageInfo.root, {
+      interactive: options.interactive ?? true,
+    })
+  )
   const reasons: string[] = []
   const services = await pi.createAgentSessionServices({
     cwd: fixture,
@@ -284,8 +305,25 @@ const open = async (
     if (event.type === 'entry_appended' && event.entry.type === 'compaction')
       timeline.push(`appended:${event.entry.id}`)
   })
+  const terminalHandlers: Pi.TerminalInputHandler[] = []
   background.bindSession(session)
-  await session.bindExtensions({ mode: 'json' })
+  await session.bindExtensions({
+    mode: 'json',
+    ...(options.captureTerminal
+      ? {
+          uiContext: {
+            ...session.extensionRunner.getUIContext(),
+            onTerminalInput: handler => {
+              terminalHandlers.push(handler)
+              return () => {
+                const index = terminalHandlers.indexOf(handler)
+                if (index !== -1) terminalHandlers.splice(index, 1)
+              }
+            },
+          },
+        }
+      : {}),
+  })
   const runtime = new pi.AgentSessionRuntime(session, services, async () => {
     throw new Error('This native-session fixture does not replace sessions')
   })
@@ -349,6 +387,9 @@ const open = async (
     },
     tokens: (value: number) => {
       tokens = value
+    },
+    sendTerminalInput: (data: string) => {
+      for (const handler of terminalHandlers) handler(data)
     },
     async close() {
       await runtime.dispose()
@@ -1724,6 +1765,196 @@ try {
       } finally {
         compactRelease.resolve()
         await racedCompact.close()
+      }
+    }
+  )
+
+  await claim(
+    'trailing custom messages stay on the fast token path below the boundary and trigger compaction once past it',
+    async () => {
+      const isolatedBase = join(fixture, 'isolated-fast-path')
+      const isolatedRoot = join(isolatedBase, 'pi-coding-agent')
+      const importedMarker = join(isolatedBase, 'compaction-imported')
+      mkdirSync(join(isolatedRoot, 'dist', 'core', 'compaction'), { recursive: true })
+      writeFileSync(
+        join(isolatedRoot, 'dist', 'core', 'compaction', 'compaction.js'),
+        `import { writeFileSync } from 'node:fs'\nwriteFileSync(${JSON.stringify(importedMarker)}, 'imported')\nthrow new Error('compaction.js should stay unloaded below the advance window')\n`
+      )
+      const below = await open({
+        tokens: 65486,
+        before: appendTrailingCustom,
+        packageRoot: isolatedRoot,
+        interactive: false,
+      })
+      try {
+        await below.start()
+        await holdsFor(
+          'compaction.js stays unloaded when trailing custom_message remains below advance boundary',
+          30,
+          () => !existsSync(importedMarker)
+        )
+        assert.equal(existsSync(importedMarker), false)
+        assert.equal(below.summaries.length, 0)
+        assert.equal(below.compactions().length, 0)
+      } finally {
+        await below.close()
+      }
+      const above = await open({ tokens: 65487, before: appendTrailingCustom })
+      try {
+        await above.start()
+        const request = await above.summary()
+        request.finish()
+        await above.applied()
+        assert.equal(above.compactions().length, 1)
+      } finally {
+        await above.close()
+      }
+    }
+  )
+
+  await claim(
+    'raw Escape cancels and suspends immediately before keys.js finishes loading',
+    async () => {
+      const isolatedBase = join(fixture, 'isolated-escape')
+      const isolatedRoot = join(isolatedBase, 'pi-coding-agent')
+      const isolatedTui = join(isolatedBase, 'pi-tui', 'dist')
+      mkdirSync(join(isolatedRoot, 'dist', 'core', 'compaction'), { recursive: true })
+      mkdirSync(isolatedTui, { recursive: true })
+      const realCompactionUrl = pathToFileURL(
+        join(packageInfo.root, 'dist', 'core', 'compaction', 'compaction.js')
+      ).href
+      writeFileSync(
+        join(isolatedRoot, 'dist', 'core', 'compaction', 'compaction.js'),
+        `export * from ${JSON.stringify(realCompactionUrl)}\n`
+      )
+      const gatePath = join(isolatedTui, 'gate.mjs')
+      writeFileSync(
+        gatePath,
+        `export let loaded = false\nexport let release = () => {}\nexport const ready = new Promise(resolve => { release = resolve })\nexport const markLoaded = () => { loaded = true }\n`
+      )
+      writeFileSync(
+        join(isolatedTui, 'keys.js'),
+        `import { markLoaded, ready } from './gate.mjs'\nawait ready\nmarkLoaded()\nexport const Key = { escape: 'escape' }\nexport const matchesKey = () => false\n`
+      )
+      const gate = (await import(pathToFileURL(gatePath).href)) as {
+        readonly loaded: boolean
+        readonly release: () => void
+      }
+      const rig = await open({
+        packageRoot: isolatedRoot,
+        interactive: true,
+        captureTerminal: true,
+      })
+      try {
+        await rig.start()
+        const request = await rig.summary()
+        assert.equal(gate.loaded, false)
+        rig.sendTerminalInput('\u001b')
+        assert.equal(request.options?.signal?.aborted, true)
+        assert.equal(gate.loaded, false)
+        request.finish(3, 1, 'ESCAPED-BEFORE-KEYS')
+        const outcome = await rig.ended()
+        assert.deepEqual(outcome.outcome, { kind: 'discarded', reason: 'escape' })
+        assert.equal(rig.compactions().length, 0)
+        assert.deepEqual(rig.announcements, [])
+      } finally {
+        gate.release()
+        await rig.close()
+      }
+    }
+  )
+
+  await claim(
+    'context_edit replacements on message and custom_message entries invalidate in-flight preparations',
+    async () => {
+      for (const targetKind of ['message', 'custom_message'] as const) {
+        const rig = await open()
+        try {
+          const customId = rig.manager.appendCustomMessageEntry(
+            'dev/work-result',
+            [{ type: 'text', text: 'ORIGINAL-CUSTOM-MESSAGE' }],
+            false,
+            { attemptId: 'att-1' }
+          )
+          rig.session.refreshContext()
+          await rig.start()
+          const request = await rig.summary()
+          const targetId = targetKind === 'message' ? rig.oldId : customId
+          rig.manager.appendContextEdit(targetId, { content: 'REPLACED-PREFIX-CONTENT' })
+          rig.session.refreshContext()
+          request.finish(3, 1, 'STALE-AFTER-REPLACEMENT')
+          const outcome = await rig.ended()
+          assert.deepEqual(outcome.outcome, { kind: 'discarded', reason: 'stale-context' })
+          assert.equal(rig.compactions().length, 0)
+          assert.deepEqual(rig.announcements, [])
+        } finally {
+          await rig.close()
+        }
+      }
+    }
+  )
+
+  await claim(
+    'a later boundary handler that appends a context_edit draft or mutates the session invalidates a proposed summary',
+    async () => {
+      for (const mode of ['draft', 'session'] as const) {
+        let mutate = false
+        let manager: Pi.SessionManager | undefined
+        const rig = await open({
+          extensions: [
+            api => {
+              api.on('turn_end', (event, context) => {
+                if (!mutate || !event.entries.some(entry => entry.type === 'compaction')) return
+                const target = context.sessionManager
+                  .getBranch()
+                  .find(entry => entry.type === 'message' && entry.message.role === 'user')
+                assert.ok(target)
+                if (mode === 'draft')
+                  return {
+                    entries: [
+                      ...event.entries,
+                      {
+                        type: 'context_edit',
+                        targetId: target.id,
+                        replacement: { content: 'LATER-BOUNDARY-EDIT' },
+                      },
+                    ],
+                  }
+                assert.ok(manager)
+                manager.appendContextEdit(target.id, null)
+                return undefined
+              })
+            },
+          ],
+        })
+        ;({ manager } = rig)
+        try {
+          await rig.start()
+          const summary = await rig.summary()
+          rig.hold()
+          const prompt = rig.session.prompt('turn with later handler mutation')
+          const active = await waitFor('ordinary turn for later handler', () => rig.ordinary[1], {
+            intervalMs: 5,
+          })
+          summary.finish(3, 1, 'INVALIDATED-BY-LATER-HANDLER')
+          await rig.ready()
+          mutate = true
+          active.finish(81930, 0, 'finished')
+          await prompt
+          assert.equal(rig.compactions().length, 0)
+          assert.deepEqual(rig.announcements, [])
+          assert.deepEqual(
+            rig.observations().find(event => event.kind === 'background-ended')?.outcome,
+            { kind: 'discarded', reason: 'stale-context' }
+          )
+          assert.ok(
+            rig.manager
+              .getEntries()
+              .some(entry => entry.type === 'context_edit' && entry.targetId === rig.oldId)
+          )
+        } finally {
+          await rig.close()
+        }
       }
     }
   )
