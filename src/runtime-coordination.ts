@@ -24,18 +24,28 @@ import type * as Scope from 'effect/Scope'
 import { INSTALLATION_ROOT } from './installation-root.ts'
 import { native as nativeAddon } from './native.ts'
 import {
+  assertCanonicalDirectory,
+  assertSupportedStorage,
   canonicalConversationFile,
   canonicalPath,
   conversationFileSlot,
   isWithin,
   lstatIfExists,
+  privateDirectory as assertPrivateDirectory,
+  privateFile as assertPrivateFile,
 } from './workspace-platform.ts'
 import type { WorkspaceAuthority } from './workspace-authority.ts'
-import { authorityPaths, defaultAuthorityRoot } from './workspace-authority-root.ts'
+import {
+  authorityPaths,
+  defaultAuthorityRoot,
+  type AuthorityPaths,
+} from './workspace-authority-root.ts'
 import {
   acquireConversationFileGate,
   acquirePathGates,
+  acquireProtocolGate,
   MOMENTARY_HOLD_WAIT_MS,
+  validateProtocol,
   type GateRelease,
 } from './workspace-gates.ts'
 import { invalid, unavailable, WorkspaceId } from './workspace-domain.ts'
@@ -100,16 +110,10 @@ const sourcePresence = Effect.fnUntraced(function* (
     return { source, namespaceRoot, paths, inside: isWithin(paths.worktrees, source) }
   })
   if (!checked.inside) return () => {}
-  const [{ WorkspaceAuthority }, { getWorkspace }, { assertCanonicalDirectory }] =
-    yield* Effect.tryPromise({
-      try: () =>
-        Promise.all([
-          import('./workspace-authority.ts'),
-          import('./workspace-records.ts'),
-          import('./workspace-platform.ts'),
-        ]),
-      catch: toCoordinationError,
-    })
+  const { WorkspaceAuthority, getWorkspace } = yield* Effect.tryPromise({
+    try: () => import('./workspace-authority.ts'),
+    catch: toCoordinationError,
+  })
   return yield* native(() => {
     const authority = new WorkspaceAuthority(checked.namespaceRoot)
     const { paths } = authority
@@ -399,7 +403,7 @@ const makeRuntimeLease = Effect.fnUntraced(function* (
       throw cause
     }
   })
-  let fileAuthority: WorkspaceAuthority | undefined
+  let gateAuthority: { readonly paths: AuthorityPaths; readonly release: GateRelease } | undefined
   const claims = new Map<string, () => void>()
   const navigation = Semaphore.makeUnsafe(1)
   let admitted = true
@@ -408,17 +412,54 @@ const makeRuntimeLease = Effect.fnUntraced(function* (
     if (closed || !admitted)
       throw new CoordinationError({ message: 'Dev runtime ownership has closed' })
   }
-  const getFileAuthority = Effect.gen(function* () {
-    yield* native(assertOpen)
-    if (fileAuthority !== undefined) return fileAuthority
+  const tryWarmGatePaths = (): AuthorityPaths | undefined => {
+    if (gateAuthority !== undefined) return gateAuthority.paths
+    const namespaceRoot = canonicalAuthorityRoot(options.namespacePath ?? defaultAuthorityRoot())
+    if (lstatIfExists(namespaceRoot) === undefined) return undefined
+    assertSupportedStorage(namespaceRoot)
+    assertPrivateDirectory(namespaceRoot, false)
+    const paths = authorityPaths(namespaceRoot)
+    if (
+      lstatIfExists(paths.repos) === undefined ||
+      lstatIfExists(paths.gates) === undefined ||
+      lstatIfExists(paths.worktrees) === undefined ||
+      lstatIfExists(paths.protocol) === undefined ||
+      lstatIfExists(paths.catalog) === undefined
+    )
+      return undefined
+    assertPrivateDirectory(paths.repos, false)
+    assertPrivateDirectory(paths.gates, false)
+    assertPrivateDirectory(paths.worktrees, false)
+    assertPrivateFile(paths.catalog)
+    const id = validateProtocol(paths.protocol)
+    const release = acquireProtocolGate(paths.protocol, namespaceRoot, id)
+    gateAuthority = { paths, release }
+    return paths
+  }
+  const ensureGatePaths = Effect.gen(function* () {
+    const warm = yield* native(() => {
+      assertOpen()
+      return tryWarmGatePaths()
+    })
+    if (warm !== undefined) return warm
     const { WorkspaceAuthority } = yield* Effect.tryPromise({
       try: () => import('./workspace-authority.ts'),
       catch: toCoordinationError,
     })
     return yield* native(() => {
       assertOpen()
-      fileAuthority ??= new WorkspaceAuthority(options.namespacePath ?? defaultAuthorityRoot())
-      return fileAuthority
+      if (gateAuthority !== undefined) return gateAuthority.paths
+      const authority = new WorkspaceAuthority(options.namespacePath ?? defaultAuthorityRoot())
+      try {
+        authority.initialize()
+      } catch (cause) {
+        try {
+          authority.close()
+        } catch {}
+        throw cause
+      }
+      gateAuthority = { paths: authority.paths, release: () => authority.close() }
+      return authority.paths
     })
   })
   const keys = (conversation: ConversationClaim): readonly string[] => [
@@ -440,33 +481,51 @@ const makeRuntimeLease = Effect.fnUntraced(function* (
   }
   const creating = <A, E, R>(operation: Effect.Effect<A, E, R>) =>
     Effect.acquireUseRelease(
-      Effect.flatMap(getFileAuthority, authority =>
+      Effect.flatMap(ensureGatePaths, paths =>
         native(() => {
           assertOpen()
-          return holdConversationInventory(authority, home, 'reader')
+          const gates = acquirePathGates(paths, join(home, '.conversation-inventory'), 'reader')
+          return () => {
+            try {
+              gates.writer?.()
+            } finally {
+              gates.use()
+            }
+          }
         })
       ),
       () => operation,
       release => Effect.sync(release)
     )
-  const prepare = Effect.flatMap(getFileAuthority, authority =>
-    native(() => {
-      assertOpen()
-      if (existsSync(authority.paths.protocol) && existsSync(authority.paths.catalog))
-        authority.initialize()
-    })
-  )
+  const prepare = native(() => {
+    assertOpen()
+    tryWarmGatePaths()
+  })
   return {
     prepare,
     creating,
     protect: conversation =>
-      Effect.flatMap(getFileAuthority, authority =>
-        native(() => {
-          if (!admitted) throw new Error('Dev runtime ownership has closed')
+      Effect.gen(function* () {
+        const hasPending = yield* native(() => {
+          assertOpen()
+          return keys(conversation).some(key => !claims.has(key))
+        })
+        if (!hasPending) return
+        const paths = yield* ensureGatePaths
+        yield* native(() => {
+          assertOpen()
+          const canonical = canonicalConversation(conversation.path)
+          const pendingKeys = [
+            `file:${canonical}`,
+            ...(conversation.sessionId === undefined
+              ? []
+              : [`session:${home}:${conversation.sessionId}`]),
+          ].filter(key => !claims.has(key))
+          if (pendingKeys.length === 0) return
           privateDirectory(join(root, 'conversations'))
           const retained = new Set(claims.keys())
           try {
-            for (const key of keys(conversation)) {
+            for (const key of pendingKeys) {
               if (claims.has(key)) continue
               const name = createHash('sha256').update(key).digest('hex')
               const releaseLocal = lockFile(
@@ -475,13 +534,8 @@ const makeRuntimeLease = Effect.fnUntraced(function* (
                 `This conversation is already open in another dev session: ${conversation.path}`
               )
               try {
-                authority.initialize()
                 const releaseFile = key.startsWith('file:')
-                  ? acquireConversationFileGate(
-                      authority.paths,
-                      canonicalConversation(conversation.path),
-                      false
-                    )
+                  ? acquireConversationFileGate(paths, canonical, false)
                   : undefined
                 claims.set(key, () => {
                   try {
@@ -500,7 +554,7 @@ const makeRuntimeLease = Effect.fnUntraced(function* (
             throw cause
           }
         })
-      ),
+      }),
     navigate: (operation, current) =>
       navigation.withPermit(
         creating(
@@ -524,9 +578,10 @@ const makeRuntimeLease = Effect.fnUntraced(function* (
         }
       }
       runStep(() => releaseExcept(new Set()))
-      if (fileAuthority !== undefined) {
-        const authority = fileAuthority
-        runStep(() => authority.close())
+      if (gateAuthority !== undefined) {
+        const active = gateAuthority
+        gateAuthority = undefined
+        runStep(active.release)
       }
       runStep(releaseInstallation)
       runStep(releaseSource)

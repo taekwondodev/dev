@@ -13,9 +13,10 @@ import {
   type Stats,
 } from 'node:fs'
 import { userInfo } from 'node:os'
-import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import * as Predicate from 'effect/Predicate'
 import { errorText } from './error-text.ts'
+import { native } from './native.ts'
 import {
   invalid,
   requireReview,
@@ -266,4 +267,56 @@ export const privateFile = (path: string): void => {
     return unavailable(`Unsafe dev storage file: ${path}`)
   if (info.uid !== effectiveUid() || (info.mode & 0o077) !== 0)
     return unavailable(`Dev storage file is not private to this account: ${path}`)
+}
+
+const SUPPORTED_FILESYSTEMS = new Set(['apfs', 'hfs'])
+const SYNCHRONIZED_FOLDERS = [
+  ['Library', 'Mobile Documents'],
+  ['Library', 'CloudStorage'],
+] as const
+
+export interface AuthorityFilesystem {
+  readonly type: string
+  readonly local: boolean
+  readonly mountPoint: string
+}
+
+export const unsupportedAuthorityStorage = (input: {
+  readonly path: string
+  readonly home: string
+  readonly filesystem: AuthorityFilesystem
+}): string | undefined => {
+  for (const parts of SYNCHRONIZED_FOLDERS) {
+    const folder = join(input.home, ...parts)
+    if (isWithin(folder, input.path)) return `Dev storage cannot use a synced folder: ${folder}`
+  }
+  const { type, local, mountPoint } = input.filesystem
+  if (!local) return `Dev needs local storage; ${mountPoint} is a ${type} mount`
+  if (!SUPPORTED_FILESYSTEMS.has(type))
+    return `Dev does not support ${type} storage at ${mountPoint}`
+  return undefined
+}
+
+export const assertSupportedStorage = (root: string): void => {
+  if (process.platform !== 'darwin')
+    unavailable(`Dev checkout support requires macOS, not ${process.platform}`)
+  let filesystem: AuthorityFilesystem
+  let home: string
+  try {
+    let existing = root
+    while (lstatIfExists(existing) === undefined && dirname(existing) !== existing)
+      existing = dirname(existing)
+    const [type, local, mountPoint] = native().filesystem(existing)
+    filesystem = { type, local, mountPoint }
+    home = realpathSync.native(userInfo().homedir)
+  } catch (cause) {
+    if (cause instanceof WorkspaceError) throw cause
+    return unavailable(`Cannot inspect the storage holding ${root}: ${errorText(cause)}`)
+  }
+  const reason = unsupportedAuthorityStorage({
+    path: root,
+    home,
+    filesystem,
+  })
+  if (reason !== undefined) unavailable(reason)
 }
