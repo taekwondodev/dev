@@ -515,6 +515,15 @@ const integrityIsGood = (db: DatabaseSync): boolean => {
 }
 
 const chmodRegularFile = (path: string): void => {
+  try {
+    const stat = lstatSync(path)
+    if (stat.isSymbolicLink() || !stat.isFile()) fail('unsafe-path')
+    if ((stat.mode & 0o7777) === 0o600) return
+  } catch (cause) {
+    if (cause instanceof StoreFault) throw cause
+    if (codeOf(cause) === 'ENOENT') return
+    throw pathFailure(cause)
+  }
   let descriptor: number | undefined
   try {
     descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
@@ -546,7 +555,7 @@ const removeCandidate = (path: string): void => {
   }
 }
 
-const publishCandidate = (databasePath: string): void => {
+const publishCandidate = (databasePath: string): boolean => {
   const candidate = join(dirname(databasePath), `.attempts.sqlite.candidate.${randomUUID()}`)
   let database: DatabaseSync | undefined
   try {
@@ -558,13 +567,15 @@ const publishCandidate = (databasePath: string): void => {
     chmodRegularFile(candidate)
     try {
       linkSync(candidate, databasePath)
+      return true
     } catch (cause) {
       if (codeOf(cause) !== 'EEXIST') throw cause
+      return false
     }
   } catch (cause) {
     if (cause instanceof StoreFault) throw cause
-    if (looksCorrupt(cause)) fail('corrupt-database')
-    fail('database-unavailable')
+    if (looksCorrupt(cause)) return fail('corrupt-database')
+    return fail('database-unavailable')
   } finally {
     try {
       database?.close()
@@ -585,6 +596,8 @@ const enableWal = Effect.fnUntraced(function* (db: DatabaseSync) {
   for (;;) {
     const attempt = yield* Effect.try({
       try: () => {
+        const currentMode = fieldText(db.prepare('PRAGMA journal_mode').get(), 'journal_mode')
+        if (currentMode === 'wal') return true
         const mode = fieldText(db.prepare('PRAGMA journal_mode = WAL').get(), 'journal_mode')
         if (mode !== 'wal') fail('unsafe-sqlite')
         return true
@@ -613,6 +626,10 @@ const enableWal = Effect.fnUntraced(function* (db: DatabaseSync) {
 
 const prepareStatements = (db: DatabaseSync) => ({
   selectById: db.prepare('SELECT * FROM attempts WHERE id = ?'),
+  selectMetaById: db.prepare(
+    'SELECT id, session_id, task_id, generation, owner_attempt_id, kind, controller_pid, started_at, revision FROM attempts WHERE id = ?'
+  ),
+  selectPayloadById: db.prepare('SELECT payload FROM attempts WHERE id = ?'),
   activeReferences: db.prepare('SELECT * FROM attempts WHERE completed_at IS NULL'),
   retentionStats: db.prepare(
     'SELECT COUNT(*) AS count, MIN(completed_at) AS oldest FROM attempts WHERE completed_at IS NOT NULL AND retention_blocked = 0'
@@ -656,12 +673,14 @@ const openLocalDatabase = Effect.fnUntraced(function* (
       if (!nodeVersionIsSupported()) fail('unsafe-sqlite')
       const sqliteVersion = process.versions.sqlite
       if (sqliteVersion === undefined || !walResetSafe(sqliteVersion)) fail('unsafe-sqlite')
-      if (!databaseExists) publishCandidate(databasePath)
+      const justPublished = !databaseExists && publishCandidate(databasePath)
       const opened = new DatabaseSync(databasePath, { enableForeignKeyConstraints: true })
       try {
         opened.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS};`)
-        if (!integrityIsGood(opened)) fail('corrupt-database')
-        if (schemaCatalog(opened) !== CANONICAL_CATALOG) fail('unsupported-format')
+        if (!justPublished) {
+          if (!integrityIsGood(opened)) fail('corrupt-database')
+          if (schemaCatalog(opened) !== CANONICAL_CATALOG) fail('unsupported-format')
+        }
         return opened
       } catch (cause) {
         try {
@@ -748,6 +767,7 @@ export class WorkStore extends Context.Service<
       offset?: number,
       limit?: number
     ) => Effect.Effect<LogRead, WorkPersistenceError>
+    readonly prunedEpoch: () => number
     readonly readLogs: (
       id: AttemptId,
       requests: readonly {
@@ -787,6 +807,7 @@ export class WorkStore extends Context.Service<
           catch: persistenceError,
         })
         let cleanupMayRemain = true
+        let sessionPruneEpoch = 0
         const validatedPayloads = new Map<string, string>()
         const authorized = new Set<AttemptId>()
         const { root } = paths
@@ -829,21 +850,26 @@ export class WorkStore extends Context.Service<
           }
         }
 
-        const needsPrune = (now: number): boolean => {
+        const readRetentionStats = (): {
+          readonly count: number
+          readonly oldest: number | null
+        } => {
           const stats = prepared.retentionStats.get()
           const count = numberField(stats ?? {}, 'count')
           const oldestValue = stats?.oldest
           const oldest = oldestValue === null ? null : numberField(stats ?? {}, 'oldest')
+          return { count, oldest }
+        }
+
+        const needsPrune = (now: number): boolean => {
+          const { count, oldest } = readRetentionStats()
           return (
             count > WORK_RETENTION_COUNT || (oldest !== null && oldest < now - WORK_RETENTION_MS)
           )
         }
 
         const prune = (now: number): void => {
-          const stats = prepared.retentionStats.get()
-          const count = numberField(stats ?? {}, 'count')
-          const oldestValue = stats?.oldest
-          const oldest = oldestValue === null ? null : numberField(stats ?? {}, 'oldest')
+          const { count, oldest } = readRetentionStats()
           const cutoff = now - WORK_RETENTION_MS
           if (count <= WORK_RETENTION_COUNT && (oldest === null || oldest >= cutoff)) return
           if (count <= WORK_RETENTION_COUNT) {
@@ -857,6 +883,7 @@ export class WorkStore extends Context.Service<
               const deleted = prepared.deleteCompleted.run(id, completedAt)
               if (changed(deleted.changes)) {
                 validatedPayloads.delete(id)
+                if (row.sessionId === sessionId) sessionPruneEpoch += 1
                 prepared.queueCleanup.run(id)
                 cleanupMayRemain = true
               }
@@ -879,6 +906,7 @@ export class WorkStore extends Context.Service<
             const deleted = prepared.deleteCompleted.run(id, completedAt)
             if (changed(deleted.changes)) {
               validatedPayloads.delete(id)
+              if (row.sessionId === sessionId) sessionPruneEpoch += 1
               prepared.queueCleanup.run(id)
               cleanupMayRemain = true
             }
@@ -908,11 +936,19 @@ export class WorkStore extends Context.Service<
         ): Effect.fn.Return<void, WorkPersistenceError> {
           if (ids.length === 0) return
           const acknowledged: AttemptId[] = []
-          for (const id of ids) {
-            yield* removeRecordDirectory(id)
-            authorized.delete(id)
-            acknowledged.push(id)
-          }
+          yield* Effect.forEach(
+            ids,
+            id =>
+              removeRecordDirectory(id).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    authorized.delete(id)
+                    acknowledged.push(id)
+                  })
+                )
+              ),
+            { concurrency: 4, discard: true }
+          )
           yield* Effect.try({
             try: () => {
               ensureOpen()
@@ -1008,21 +1044,15 @@ export class WorkStore extends Context.Service<
           id: AttemptId,
           fields: AttemptRecordCreate
         ): Effect.Effect<AttemptRecord, WorkPersistenceError> => {
-          let snapshot: typeof fields
-          try {
-            snapshot = structuredClone(fields)
-          } catch {
-            return Effect.fail(persistenceError(new StoreFault({ code: 'invalid-record' })))
-          }
           return Effect.gen(function* () {
-            if (snapshot.owner.sessionId !== sessionId)
+            if (fields.owner.sessionId !== sessionId)
               return yield* persistenceError(new StoreFault({ code: 'session-mismatch' }))
             const startedAt = yield* Clock.currentTimeMillis
             const record = yield* Effect.try({
               try: () =>
                 safeRecord({
-                  ...snapshot,
-                  owner: { ...snapshot.owner, attemptId: id },
+                  ...fields,
+                  owner: { ...fields.owner, attemptId: id },
                   revision: 0,
                   id,
                   startedAt,
@@ -1053,6 +1083,7 @@ export class WorkStore extends Context.Service<
                   metadata.payload
                 )
                 if (!changed(inserted.changes)) fail('owner-conflict')
+                validatedPayloads.set(metadata.id, `${metadata.revision}\0${metadata.payload}`)
                 if (metadata.completedAt !== null) prune(startedAt)
               })
             ).pipe(
@@ -1083,25 +1114,45 @@ export class WorkStore extends Context.Service<
                 transaction(() => {
                   if (snapshot.owner.sessionId !== sessionId) fail('record-unavailable')
                   const payload = payloadOf(snapshot)
-                  const existingRow = selectById(snapshot.id)
-                  if (existingRow === undefined || existingRow.sessionId !== sessionId)
-                    return fail('record-unavailable')
+                  const existingMeta = prepared.selectMetaById.get(snapshot.id)
+                  if (existingMeta === undefined) return fail('record-unavailable')
                   if (
-                    existingRow.id !== snapshot.id ||
-                    existingRow.ownerAttemptId !== snapshot.owner.attemptId ||
-                    existingRow.taskId !== snapshot.owner.taskId ||
-                    existingRow.generation !== snapshot.owner.generation ||
-                    existingRow.sessionId !== snapshot.owner.sessionId ||
-                    existingRow.kind !== snapshot.kind ||
-                    existingRow.controllerPid !== snapshot.controllerPid ||
-                    existingRow.startedAt !== snapshot.startedAt
+                    typeof existingMeta.id !== 'string' ||
+                    typeof existingMeta.session_id !== 'string' ||
+                    typeof existingMeta.task_id !== 'string' ||
+                    typeof existingMeta.generation !== 'string' ||
+                    typeof existingMeta.owner_attempt_id !== 'string' ||
+                    (existingMeta.kind !== 'process' && existingMeta.kind !== 'agent') ||
+                    typeof existingMeta.controller_pid !== 'number' ||
+                    !Number.isSafeInteger(existingMeta.controller_pid) ||
+                    existingMeta.controller_pid < 1 ||
+                    typeof existingMeta.started_at !== 'number' ||
+                    !Number.isFinite(existingMeta.started_at) ||
+                    typeof existingMeta.revision !== 'number' ||
+                    !Number.isSafeInteger(existingMeta.revision) ||
+                    existingMeta.revision < 0
+                  )
+                    return fail('corrupt-database')
+                  const existingSession = existingMeta.session_id
+                  if (existingSession !== sessionId) return fail('record-unavailable')
+                  const existingRevision = existingMeta.revision
+                  if (
+                    existingMeta.id !== snapshot.id ||
+                    existingMeta.owner_attempt_id !== snapshot.owner.attemptId ||
+                    existingMeta.task_id !== snapshot.owner.taskId ||
+                    existingMeta.generation !== snapshot.owner.generation ||
+                    existingMeta.kind !== snapshot.kind ||
+                    existingMeta.controller_pid !== snapshot.controllerPid ||
+                    existingMeta.started_at !== snapshot.startedAt
                   )
                     fail('owner-conflict')
-                  if (snapshot.revision === existingRow.revision) {
-                    if (payload === existingRow.payload) return
+                  if (snapshot.revision === existingRevision) {
+                    const existingPayload = prepared.selectPayloadById.get(snapshot.id)?.payload
+                    if (typeof existingPayload !== 'string') return fail('corrupt-database')
+                    if (existingPayload === payload) return
                     fail('revision-conflict')
                   }
-                  if (snapshot.revision < existingRow.revision) fail('revision-conflict')
+                  if (snapshot.revision < existingRevision) fail('revision-conflict')
                   const metadata = metadataOf(snapshot, payload)
                   const updated = prepared.update.run(
                     metadata.sessionId,
@@ -1115,13 +1166,35 @@ export class WorkStore extends Context.Service<
                     metadata.revision,
                     metadata.payload,
                     metadata.id,
-                    existingRow.sessionId,
-                    existingRow.revision
+                    existingSession,
+                    existingRevision
                   )
                   if (!changed(updated.changes)) fail('revision-conflict')
+                  validatedPayloads.set(metadata.id, `${metadata.revision}\0${metadata.payload}`)
                   if (metadata.completedAt !== null) prune(now)
                 })
               )
+            )
+          )
+        }
+
+        const verifyValidOwned = (id: AttemptId): Effect.Effect<void, WorkPersistenceError> => {
+          if (!isAttemptId(id))
+            return Effect.fail(persistenceError(new StoreFault({ code: 'record-unavailable' })))
+          return Clock.currentTimeMillis.pipe(
+            Effect.flatMap(now =>
+              runDb(() => {
+                if (needsPrune(now)) transaction(() => prune(now))
+                const row = selectById(id)
+                if (row === undefined || row.sessionId !== sessionId)
+                  return fail('record-unavailable')
+                if (!isRowPayloadValid(row)) return fail('record-unavailable')
+              })
+            ),
+            Effect.tap(() =>
+              Effect.sync(() => {
+                authorized.add(id)
+              })
             )
           )
         }
@@ -1137,7 +1210,9 @@ export class WorkStore extends Context.Service<
                 if (row === undefined || row.sessionId !== sessionId)
                   return fail('record-unavailable')
                 try {
-                  return decodePayload(row)
+                  const decoded = decodePayload(row)
+                  validatedPayloads.set(row.id, `${row.revision}\0${row.payload}`)
+                  return decoded
                 } catch {
                   return fail('record-unavailable')
                 }
@@ -1212,10 +1287,10 @@ export class WorkStore extends Context.Service<
           id: AttemptId,
           text: string
         ): Effect.fn.Return<void, WorkPersistenceError> {
-          yield* read(id)
+          yield* verifyValidOwned(id)
           const path = logPath(id, 'result')
           yield* writeLog(id, path, text)
-          const checked = yield* Effect.exit(read(id))
+          const checked = yield* Effect.exit(verifyValidOwned(id))
           if (Exit.isFailure(checked)) {
             yield* removeLog(path).pipe(Effect.ignore)
             return yield* Effect.failCause(checked.cause)
@@ -1283,7 +1358,9 @@ export class WorkStore extends Context.Service<
                     nextOffset: end < size ? end : null,
                     size,
                     truncated: alignedStart > 0 || end < size,
-                    text: Buffer.from(chunk).toString('utf8'),
+                    text: Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength).toString(
+                      'utf8'
+                    ),
                   }
                 } finally {
                   try {
@@ -1320,7 +1397,7 @@ export class WorkStore extends Context.Service<
             )
               return yield* persistenceError(new StoreFault({ code: 'invalid-record' }))
           }
-          yield* read(id)
+          yield* verifyValidOwned(id)
           const directory = yield* lstatPath(join(root, id))
           if (directory === undefined || directory.isSymbolicLink() || !directory.isDirectory())
             return yield* persistenceError(new StoreFault({ code: 'unsafe-path' }))
@@ -1356,6 +1433,7 @@ export class WorkStore extends Context.Service<
           saveResult,
           readLog,
           readLogs,
+          prunedEpoch: () => sessionPruneEpoch,
         })
       }).pipe(Effect.uninterruptible)
     )

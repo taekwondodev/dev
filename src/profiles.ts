@@ -290,19 +290,30 @@ export const composeResources: (
   Effect.mapError(error => toProfileError(error, CANNOT_COMPOSE_PROFILE_RESOURCES))
 )
 
-const canonicalSkillPath = (path: string): string => {
-  try {
-    return realpathSync(path)
-  } catch {
-    return resolve(path)
+const makeCanonicalSkillPath = () => {
+  const cache = new Map<string, string>()
+  return (path: string): string => {
+    const cached = cache.get(path)
+    if (cached !== undefined) return cached
+    let resolved: string
+    try {
+      resolved = realpathSync(path)
+    } catch {
+      resolved = resolve(path)
+    }
+    cache.set(path, resolved)
+    return resolved
   }
 }
 
-const diagnosticKey = (diagnostic: Pi.ResourceDiagnostic): string => {
+const diagnosticKey = (
+  diagnostic: Pi.ResourceDiagnostic,
+  canonicalPath: (path: string) => string
+): string => {
   if (diagnostic.type === 'collision' && diagnostic.collision !== undefined) {
-    return `collision:${diagnostic.collision.name}:${canonicalSkillPath(diagnostic.collision.loserPath)}`
+    return `collision:${diagnostic.collision.name}:${canonicalPath(diagnostic.collision.loserPath)}`
   }
-  const path = diagnostic.path === undefined ? '' : canonicalSkillPath(diagnostic.path)
+  const path = diagnostic.path === undefined ? '' : canonicalPath(diagnostic.path)
   return `${diagnostic.type}:${path}:${diagnostic.message}`
 }
 
@@ -324,15 +335,17 @@ export function prioritizeSkills(
     skillPaths: [...options.skillPaths],
     includeDefaults: false,
   })
+  if (priority.skills.length === 0 && priority.diagnostics.length === 0) return base
+  const canonicalPath = makeCanonicalSkillPath()
   const skillMap = new Map<string, Pi.Skill>()
   const realPaths = new Set<string>()
   for (const skill of priority.skills) {
     skillMap.set(skill.name, skill)
-    realPaths.add(canonicalSkillPath(skill.filePath))
+    realPaths.add(canonicalPath(skill.filePath))
   }
   const collisionDiagnostics: Pi.ResourceDiagnostic[] = []
   for (const skill of base.skills) {
-    const realPath = canonicalSkillPath(skill.filePath)
+    const realPath = canonicalPath(skill.filePath)
     if (realPaths.has(realPath)) continue
     const existing = skillMap.get(skill.name)
     if (existing !== undefined) {
@@ -355,7 +368,7 @@ export function prioritizeSkills(
   const seenDiagnostics = new Set<string>()
   const diagnostics: Pi.ResourceDiagnostic[] = []
   const recordDiagnostic = (diagnostic: Pi.ResourceDiagnostic): void => {
-    const key = diagnosticKey(diagnostic)
+    const key = diagnosticKey(diagnostic, canonicalPath)
     if (seenDiagnostics.has(key)) return
     seenDiagnostics.add(key)
     diagnostics.push(diagnostic)
@@ -365,9 +378,7 @@ export function prioritizeSkills(
     if (diagnostic.type === 'collision' && diagnostic.collision !== undefined) {
       const winner = skillMap.get(diagnostic.collision.name)
       if (winner !== undefined) {
-        if (
-          canonicalSkillPath(winner.filePath) === canonicalSkillPath(diagnostic.collision.loserPath)
-        )
+        if (canonicalPath(winner.filePath) === canonicalPath(diagnostic.collision.loserPath))
           continue
         if (winner.filePath !== diagnostic.collision.winnerPath) {
           recordDiagnostic({

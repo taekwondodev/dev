@@ -30,12 +30,25 @@ export const childWorkspaceExtension =
       authorityRoot,
       ...(grant.taskId === undefined ? {} : { taskId: grant.taskId }),
     }
-    pi.on('tool_result', event => Effect.runPromise(nativeWrites.finish(event.toolCallId)))
-    pi.on('session_shutdown', () => Effect.runPromise(nativeWrites.settle))
+    const findTool = (name: string) => {
+      for (const candidate of pi.getAllTools()) {
+        if (candidate.name === name) return candidate
+      }
+      return undefined
+    }
+    const admittedWrites = new Set<string>()
+    pi.on('tool_result', event => {
+      if (!admittedWrites.delete(event.toolCallId)) return undefined
+      return Effect.runPromise(nativeWrites.finish(event.toolCallId))
+    })
+    pi.on('session_shutdown', () => {
+      admittedWrites.clear()
+      return Effect.runPromise(nativeWrites.settle)
+    })
     pi.on('tool_call', event =>
       Effect.runPromise(
         Effect.gen(function* () {
-          const tool = pi.getAllTools().find(candidate => candidate.name === event.toolName)
+          const tool = findTool(event.toolName)
           const builtin = tool?.sourceInfo.source === 'builtin'
           const nativeWrite =
             (event.toolName === 'write' || event.toolName === 'edit') &&
@@ -73,6 +86,7 @@ export const childWorkspaceExtension =
               destination,
               lifecycle: { kind: 'local', validate: Effect.void },
             })
+            admittedWrites.add(event.toolCallId)
             return undefined
           }
           yield* checkWorkspace(read ? 'read' : 'write')
