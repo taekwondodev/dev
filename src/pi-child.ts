@@ -32,6 +32,9 @@ import { childWorkspaceExtension, type CheckChildWorkspace } from './work-child-
 import type { AddressResolver } from './web-network.ts'
 import type { BrowserOwnerError } from './web-browser-owner.ts'
 import { CODEMODE_TOOL, READ_URL_TOOL } from './integrated-tools.ts'
+import { createBackgroundCompaction, fenceRuntimeDisposal } from './background-compaction.ts'
+import { loadCodemodeOutputLimit, showingOutputLimit } from './codemode-output-limit.ts'
+import { createWebExtension } from './web-extension.ts'
 import { makeNativeWrites } from './workspace-native-write.ts'
 import { errorText, redactSecrets } from './error-text.ts'
 import {
@@ -1173,25 +1176,18 @@ const loadPiOnce = (
   )
 }
 
-const loadChildModulesPromise = () =>
-  Promise.all([
-    import('./background-compaction.ts'),
-    import('./codemode-output-limit.ts'),
-    import('./web-browser-owner.ts'),
-    import('./web-reader.ts'),
-    import('./web-extension.ts'),
-  ])
+const loadWebRuntimePromise = () => import('./web-runtime.ts')
 
-let cachedModules: ReturnType<typeof loadChildModulesPromise> | undefined
+let cachedWebRuntime: ReturnType<typeof loadWebRuntimePromise> | undefined
 
-const loadChildModulesOnce = () =>
+const loadWebRuntimeOnce = () =>
   Effect.tryPromise({
     try: () => {
-      cachedModules ??= loadChildModulesPromise().catch((cause: unknown) => {
-        cachedModules = undefined
+      cachedWebRuntime ??= loadWebRuntimePromise().catch((cause: unknown) => {
+        cachedWebRuntime = undefined
         throw cause
       })
-      return cachedModules
+      return cachedWebRuntime
     },
     catch: toChildError,
   })
@@ -1205,7 +1201,7 @@ const acquireSession = Effect.fn('acquireSession')(function* (
 ) {
   const { host, signal, checkWorkspace, ensureBrowserOwner, coordinator, logs, processes } = options
   if (signal?.aborted) return yield* new ChildError({ message: RUN_CANCELLED })
-  const { lease, loaded, profile, modules } = yield* Effect.all(
+  const { lease, loaded, profile, webRuntime } = yield* Effect.all(
     {
       lease: acquireRuntime(request.dataHome, {
         namespacePath: request.authorityRoot,
@@ -1221,11 +1217,10 @@ const acquireSession = Effect.fn('acquireSession')(function* (
               Effect.flatMap(catalog => catalog.load(request.profile)),
               Effect.mapError(toChildError)
             ),
-      modules: loadChildModulesOnce(),
+      webRuntime: loadWebRuntimeOnce(),
     },
     { concurrency: 'unbounded' }
   )
-  const [compactionMod, codemodeMod, browserOwnerMod, webReaderMod, webExtensionMod] = modules
   const projectGitRoot = request.workspace.checkout
   const settingsManager = yield* Effect.try({
     try: () =>
@@ -1250,7 +1245,7 @@ const acquireSession = Effect.fn('acquireSession')(function* (
     if (host?.codemode !== undefined) return Effect.succeed(host.codemode.codemodeOutputLimit)
     const cachedLimit = cachedCodemodeLimits.get(loaded.packageInfo.root)
     if (cachedLimit !== undefined) return Effect.succeed(cachedLimit)
-    return codemodeMod.loadCodemodeOutputLimit(loaded.packageInfo.root).pipe(
+    return loadCodemodeOutputLimit(loaded.packageInfo.root).pipe(
       Effect.tap(factory =>
         Effect.sync(() => {
           cachedCodemodeLimits.set(loaded.packageInfo.root, factory)
@@ -1267,17 +1262,17 @@ const acquireSession = Effect.fn('acquireSession')(function* (
         profile,
       }).pipe(Effect.mapError(toChildError)),
       modelRuntime: resolveModelRuntime(),
-      compaction: compactionMod
-        .createBackgroundCompaction(loaded.api, loaded.packageInfo.root, { interactive: false })
-        .pipe(Effect.mapError(toChildError)),
+      compaction: createBackgroundCompaction(loaded.api, loaded.packageInfo.root, {
+        interactive: false,
+      }).pipe(Effect.mapError(toChildError)),
       codemodeOutputLimit: resolveCodemodeOutputLimit(),
       webReader: Effect.flatMap(
-        browserOwnerMod.makeSessionRenderer({
+        webRuntime.makeSessionRenderer({
           dataHome: request.dataHome,
           ensureOwner: ensureBrowserOwner,
         }),
         renderer =>
-          webReaderMod.makeWebReader({
+          webRuntime.makeWebReader({
             renderer,
             ...(host?.resolveAddress === undefined ? {} : { resolveAddress: host.resolveAddress }),
           })
@@ -1285,7 +1280,7 @@ const acquireSession = Effect.fn('acquireSession')(function* (
     },
     { concurrency: 'unbounded' }
   )
-  const showingOutputLimit = host?.codemode?.showingOutputLimit ?? codemodeMod.showingOutputLimit
+  const applyShowingOutputLimit = host?.codemode?.showingOutputLimit ?? showingOutputLimit
   if (signal?.aborted) return yield* new ChildError({ message: RUN_CANCELLED })
   const providerExtensionsFor = host?.providerExtensions
   const services = yield* Effect.tryPromise({
@@ -1333,10 +1328,10 @@ const acquireSession = Effect.fn('acquireSession')(function* (
                 checkWorkspace
               ),
             },
-            { name: 'dev:web', factory: webExtensionMod.createWebExtension(webReader).factory },
+            { name: 'dev:web', factory: createWebExtension(webReader).factory },
             {
               name: 'dev:codemode',
-              factory: showingOutputLimit(
+              factory: applyShowingOutputLimit(
                 loaded.api.createCodemodeExtension({ mode: 'on', models: false })
               ),
             },
@@ -1445,7 +1440,7 @@ const acquireSession = Effect.fn('acquireSession')(function* (
     catch: toChildError,
   })
   state.runtime = runtime
-  compactionMod.fenceRuntimeDisposal(runtime)
+  fenceRuntimeDisposal(runtime)
   const { model } = session
   if (!model) return yield* new ChildError({ message: 'Pi did not select a model for this run' })
   const modelText = modelReference(model)

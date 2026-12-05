@@ -165,27 +165,39 @@ const RpcReplySchemas = {
 export type WorkspaceRpcResults = {
   readonly [K in WorkspaceRpcOperation]: (typeof RpcReplySchemas)[K]['Type']
 }
+type ReplyDecoder<K extends WorkspaceRpcOperation> = (
+  value: unknown
+) => Option.Option<WorkspaceRpcResults[K]>
+
+const lazyReplyDecoder = <K extends WorkspaceRpcOperation>(op: K): ReplyDecoder<K> => {
+  let cached: ReplyDecoder<K> | undefined
+  return value => {
+    cached ??= Schema.decodeUnknownOption(RpcReplySchemas[op]) as ReplyDecoder<K>
+    return cached(value)
+  }
+}
+
 export const decodeWorkspaceRpcReply: {
-  readonly [K in WorkspaceRpcOperation]: (value: unknown) => Option.Option<WorkspaceRpcResults[K]>
+  readonly [K in WorkspaceRpcOperation]: ReplyDecoder<K>
 } = {
-  attach: Schema.decodeUnknownOption(RpcReplySchemas.attach),
-  authorize: Schema.decodeUnknownOption(RpcReplySchemas.authorize),
-  'authorize-writer': Schema.decodeUnknownOption(RpcReplySchemas['authorize-writer']),
-  select: Schema.decodeUnknownOption(RpcReplySchemas.select),
-  isolate: Schema.decodeUnknownOption(RpcReplySchemas.isolate),
-  'report-execution': Schema.decodeUnknownOption(RpcReplySchemas['report-execution']),
-  handoff: Schema.decodeUnknownOption(RpcReplySchemas.handoff),
-  'can-continue': Schema.decodeUnknownOption(RpcReplySchemas['can-continue']),
-  'close-attachment': Schema.decodeUnknownOption(RpcReplySchemas['close-attachment']),
-  inspect: Schema.decodeUnknownOption(RpcReplySchemas.inspect),
-  validate: Schema.decodeUnknownOption(RpcReplySchemas.validate),
-  close: Schema.decodeUnknownOption(RpcReplySchemas.close),
-  check: Schema.decodeUnknownOption(RpcReplySchemas.check),
-  release: Schema.decodeUnknownOption(RpcReplySchemas.release),
-  'release-pre-existing': Schema.decodeUnknownOption(RpcReplySchemas['release-pre-existing']),
-  sweep: Schema.decodeUnknownOption(RpcReplySchemas.sweep),
-  'record-target': Schema.decodeUnknownOption(RpcReplySchemas['record-target']),
-  'record-publication': Schema.decodeUnknownOption(RpcReplySchemas['record-publication']),
+  attach: lazyReplyDecoder('attach'),
+  authorize: lazyReplyDecoder('authorize'),
+  'authorize-writer': lazyReplyDecoder('authorize-writer'),
+  select: lazyReplyDecoder('select'),
+  isolate: lazyReplyDecoder('isolate'),
+  'report-execution': lazyReplyDecoder('report-execution'),
+  handoff: lazyReplyDecoder('handoff'),
+  'can-continue': lazyReplyDecoder('can-continue'),
+  'close-attachment': lazyReplyDecoder('close-attachment'),
+  inspect: lazyReplyDecoder('inspect'),
+  validate: lazyReplyDecoder('validate'),
+  close: lazyReplyDecoder('close'),
+  check: lazyReplyDecoder('check'),
+  release: lazyReplyDecoder('release'),
+  'release-pre-existing': lazyReplyDecoder('release-pre-existing'),
+  sweep: lazyReplyDecoder('sweep'),
+  'record-target': lazyReplyDecoder('record-target'),
+  'record-publication': lazyReplyDecoder('record-publication'),
 }
 
 const EnvelopeSchema = Schema.Struct({ id: RpcId, sentAt: Schema.Finite, request: Schema.Unknown })
@@ -271,10 +283,24 @@ export type WorkspaceWorkerMessage = typeof WorkspaceWorkerMessageSchema.Type
 type WorkspaceParentMessage = typeof WorkspaceParentMessageSchema.Type
 type WorkspaceWorkerData = typeof WorkspaceWorkerDataSchema.Type
 
-export const decodeWorkspaceParentMessage = (value: unknown): WorkspaceParentMessage =>
-  Schema.decodeUnknownSync(WorkspaceParentMessageSchema)(value)
-export const decodeWorkspaceRpcInput = Schema.decodeUnknownOption(WorkspaceRpcInputSchema)
-export const decodeWorkspaceWorkerMessage = (value: unknown): WorkspaceWorkerMessage =>
-  Schema.decodeUnknownSync(WorkspaceWorkerMessageSchema)(value)
-export const decodeWorkspaceWorkerData = (value: unknown): WorkspaceWorkerData =>
-  Schema.decodeUnknownSync(WorkspaceWorkerDataSchema)(value)
+let cachedParentDecoder: ((value: unknown) => WorkspaceParentMessage) | undefined
+let cachedRpcInputDecoder: ((value: unknown) => Option.Option<WorkspaceRpcInput>) | undefined
+let cachedWorkerMessageDecoder: ((value: unknown) => WorkspaceWorkerMessage) | undefined
+let cachedWorkerDataDecoder: ((value: unknown) => WorkspaceWorkerData) | undefined
+
+export const decodeWorkspaceParentMessage = (value: unknown): WorkspaceParentMessage => {
+  cachedParentDecoder ??= Schema.decodeUnknownSync(WorkspaceParentMessageSchema)
+  return cachedParentDecoder(value)
+}
+export const decodeWorkspaceRpcInput = (value: unknown): Option.Option<WorkspaceRpcInput> => {
+  cachedRpcInputDecoder ??= Schema.decodeUnknownOption(WorkspaceRpcInputSchema)
+  return cachedRpcInputDecoder(value)
+}
+export const decodeWorkspaceWorkerMessage = (value: unknown): WorkspaceWorkerMessage => {
+  cachedWorkerMessageDecoder ??= Schema.decodeUnknownSync(WorkspaceWorkerMessageSchema)
+  return cachedWorkerMessageDecoder(value)
+}
+export const decodeWorkspaceWorkerData = (value: unknown): WorkspaceWorkerData => {
+  cachedWorkerDataDecoder ??= Schema.decodeUnknownSync(WorkspaceWorkerDataSchema)
+  return cachedWorkerDataDecoder(value)
+}
