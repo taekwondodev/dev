@@ -26,9 +26,21 @@ const OPAQUE_SEGMENT_LENGTH = 20
 const isOpaqueSegment = (segment: string): boolean =>
   segment.length >= OPAQUE_SEGMENT_LENGTH && /\d/.test(segment) && /[A-Za-z]/.test(segment)
 
+const CONTROL_CHAR = /^\p{Cc}$/u
+
 export const activityText = (text: string): string => {
   let kept = ''
-  for (const point of text.replaceAll(/\p{Cc}+/gu, ' ')) {
+  let inControl = false
+  for (const point of text) {
+    if (CONTROL_CHAR.test(point)) {
+      if (!inControl) {
+        if (kept.length + 1 > ACTIVITY_TEXT_LIMIT) break
+        kept += ' '
+        inControl = true
+      }
+      continue
+    }
+    inControl = false
     if (kept.length + point.length > ACTIVITY_TEXT_LIMIT) break
     kept += point
   }
@@ -42,8 +54,9 @@ const field = (args: unknown, name: string): string | undefined => {
 }
 
 export const publicUrl = (value: string | undefined): string | undefined => {
-  if (value === undefined || !URL.canParse(value)) return undefined
-  const url = new URL(value)
+  if (value === undefined) return undefined
+  const url = URL.parse(value)
+  if (url === null) return undefined
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined
   const path = url.pathname
     .split('/')

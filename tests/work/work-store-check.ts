@@ -73,6 +73,8 @@ try {
             db.prepare('UPDATE attempts SET payload=? WHERE id=?').run(payload, record.id)
           })
           assert.equal((yield* Effect.result(store.read(record.id)))._tag, 'Failure')
+          assert.ok(unavailable(yield* Effect.result(store.saveResult(record.id, 'blocked'))))
+          assert.ok(unavailable(yield* Effect.result(store.readLog(record.id, 'stdout'))))
           const listed = yield* store.list
           assert.deepEqual(listed.records, [])
           assert.deepEqual(
@@ -84,6 +86,14 @@ try {
             db.prepare('SELECT payload FROM attempts WHERE id=?').get(record.id)?.payload,
             payload
           )
+          yield* Effect.sync(() => {
+            db.prepare('UPDATE attempts SET revision=-1 WHERE id=?').run(record.id)
+          })
+          const corruptSave = yield* Effect.result(
+            store.save({ ...record, revision: record.revision + 1 })
+          )
+          assert.equal(corruptSave._tag, 'Failure')
+          assert.equal(corruptSave.failure.code, 'corrupt-database')
         }).pipe(
           Effect.scoped,
           Effect.provide(

@@ -54,9 +54,20 @@ const unavailableStreams = (logs: readonly LogView[]) => {
 }
 
 export const outputPreview = (text: string, truncated: boolean): string => {
-  const points = [...text]
-  if (points.length <= OUTPUT_PREVIEW) return truncated ? `…${text}` : text
-  return `…${points.slice(-OUTPUT_PREVIEW).join('')}`
+  if (text.length <= OUTPUT_PREVIEW) return truncated ? `…${text}` : text
+  let count = 0
+  let index = text.length
+  while (index > 0 && count < OUTPUT_PREVIEW) {
+    index -= 1
+    const code = text.charCodeAt(index)
+    if (code >= 0xdc00 && code <= 0xdfff && index > 0) {
+      const prev = text.charCodeAt(index - 1)
+      if (prev >= 0xd800 && prev <= 0xdbff) index -= 1
+    }
+    count += 1
+  }
+  if (index === 0) return truncated ? `…${text}` : text
+  return `…${text.slice(index)}`
 }
 
 const outcomeObject = (outcome: AttemptOutcome): ModelObject => {
@@ -192,15 +203,8 @@ const quietOutputFileObject = (file: QuietOutputFile): ModelObject =>
     ],
   ])
 
-const quietObject = (quiet: QuietOutcome): ModelObject => {
-  const {
-    since: _since,
-    quietSeconds,
-    runningSeconds,
-    activity,
-    outputFiles,
-    ...outcome
-  } = quietFacts(quiet)
+const quietObjectFromFacts = (quiet: QuietFacts): ModelObject => {
+  const { since: _since, quietSeconds, runningSeconds, activity, outputFiles, ...outcome } = quiet
   const { kind: _kind, status: _status, staleArtifact: _stale, ...facts } = outcomeObject(outcome)
   return {
     ...facts,
@@ -218,5 +222,8 @@ const quietObject = (quiet: QuietOutcome): ModelObject => {
   }
 }
 
+export const quietTextFromFacts = (facts: readonly QuietFacts[], guidance: string): string =>
+  `${guidance}\n${JSON.stringify(facts.map(quietObjectFromFacts))}`
+
 export const quietText = (notices: readonly QuietOutcome[], guidance: string): string =>
-  `${guidance}\n${JSON.stringify(notices.map(quietObject))}`
+  quietTextFromFacts(notices.map(quietFacts), guidance)
