@@ -27,7 +27,6 @@ import {
   type WorkOwnerService,
   type WorkResult,
   type WorkSetupError,
-  type WorkSnapshot,
 } from './work-domain.ts'
 import { quotaExhausted } from './work-dispatch.ts'
 import {
@@ -38,7 +37,7 @@ import {
 } from './work-model-text.ts'
 import { cacheWarm, makeQuietLedger, wakesForQuiet, type QuietNotice } from './work-quiet.ts'
 import type { RestingState } from './program-status.ts'
-import { emptyWorkView, WORK_VIEW_EVENT, workView } from './work-view.ts'
+import { makeWorkViewPublisher, WORK_VIEW_EVENT, type SnapshotFetchResult } from './work-view.ts'
 import { classifyBashWait, sleepRefusal, waitRefusal } from './work-wait-guard.ts'
 import {
   decodeWorkInput,
@@ -78,6 +77,7 @@ interface SessionOwner {
   readonly sessionId: SessionId
   readonly runtime: ManagedRuntime.ManagedRuntime<WorkOwner, WorkSetupError>
   readonly wake: Latch.Latch
+  service?: WorkOwnerService
 }
 
 type OwnerState =
@@ -127,9 +127,19 @@ const ownedBy = <A>(
   owner: SessionOwner,
   f: (work: WorkOwnerService) => Effect.Effect<A, WorkFailure>
 ): Effect.Effect<A, WorkFailure> =>
-  owner.runtime.contextEffect.pipe(
-    Effect.flatMap(services => Effect.provideContext(withOwner(f), services))
-  )
+  owner.service === undefined
+    ? owner.runtime.contextEffect.pipe(
+        Effect.flatMap(services =>
+          Effect.provideContext(
+            withOwner(work => {
+              owner.service = work
+              return f(work)
+            }),
+            services
+          )
+        )
+      )
+    : f(owner.service)
 
 const nextMacrotask = Effect.callback<void>(resume => {
   const scheduled = setImmediate(() => resume(Effect.void))
@@ -142,8 +152,6 @@ const isFailure = (cause: Cause.Cause<unknown>): boolean => !Cause.hasInterrupts
 
 export const LEAD_OUTCOME_GUIDANCE =
   'Work results: verify against files or test output. Keep user approval steps; report remaining checkouts.'
-
-const VIEW_INTERVAL_MS = 100
 
 const QUIET_MESSAGE = 'dev/work-quiet'
 export const QUIET_GUIDANCE =
@@ -330,24 +338,6 @@ export const createWorkExtension = ({
   let reactivation: 'awaiting-success' | 'ready' | 'suspended' = 'awaiting-success'
   let runExhaustions: number | undefined
   let retryBeforeExhaustion: boolean | undefined
-  const view: {
-    snapshot?: WorkSnapshot
-    stale: boolean
-    timer?: NodeJS.Timeout
-    publishing: boolean
-    again: boolean
-    lastAt: number
-    lastEmittedJson?: string
-    failureNotified: boolean
-    batchStart: number
-  } = {
-    stale: true,
-    publishing: false,
-    again: false,
-    lastAt: 0,
-    failureNotified: false,
-    batchStart: Date.now(),
-  }
   let receipts:
     | {
         readonly sessions: WorkSession['sessionManager']
@@ -454,103 +444,79 @@ export const createWorkExtension = ({
     effect: Effect.Effect<A, WorkFailure, WorkOwner>
   ): Effect.Effect<A, WorkFailure> =>
     ownerRuntime(ctx).pipe(
-      Effect.flatMap(runtime => runtime.contextEffect),
-      Effect.flatMap(services => Effect.provideContext(effect, services))
+      Effect.flatMap(runtime =>
+        runtime.contextEffect.pipe(
+          Effect.flatMap(services =>
+            Effect.provideContext(
+              Effect.flatMap(WorkOwner, work => {
+                if (sessionOwner?._tag === 'active' && sessionOwner.runtime === runtime)
+                  sessionOwner.service = work
+                return effect
+              }),
+              services
+            )
+          )
+        )
+      )
     )
   const run = <A>(
     ctx: Pi.ExtensionContext,
     effect: Effect.Effect<A, WorkFailure, WorkOwner>
   ): Promise<A> => Effect.runPromise(runOwned(ctx, effect))
 
-  const publishView = (): void => {
-    view.timer = undefined
-    const current = context
-    const owner = sessionOwner
-    if (current === undefined || !current.hasUI || owner?._tag !== 'active') return
-    const refresh = view.stale || view.snapshot === undefined
-    view.stale = false
-    view.publishing = true
-    Effect.runFork(
-      ownedBy(owner, work =>
-        Effect.all(
-          {
-            snapshot:
-              refresh || view.snapshot === undefined
-                ? work.snapshot
-                : Effect.succeed(view.snapshot),
-            live: work.live,
-            quiet: work.quiet,
-          },
-          { concurrency: 1 }
-        )
-      ).pipe(
-        Effect.flatMap(({ snapshot, live, quiet }) =>
-          Effect.sync(() => {
-            if (sessionOwner !== owner) return
-            view.snapshot = snapshot
-            view.lastAt = Date.now()
-            view.failureNotified = false
-            const nextView = workView({
-              sessionId: owner.sessionId,
-              snapshot,
-              live,
-              quiet,
-              batchStart: view.batchStart,
-              reactivationSuspended: reactivation === 'suspended',
-            })
-            const serialized = JSON.stringify(nextView)
-            if (serialized !== view.lastEmittedJson) {
-              view.lastEmittedJson = serialized
-              events?.emit(WORK_VIEW_EVENT, nextView)
-            }
-          })
-        ),
-        Effect.catchCause(cause =>
-          Effect.sync(() => {
-            if (refresh) view.stale = true
-            view.lastAt = Date.now()
-            if (!view.failureNotified) notifyError(Cause.squash(cause))
-            view.failureNotified = true
-          })
-        ),
-        Effect.ensuring(
-          Effect.sync(() => {
-            view.publishing = false
-            if (!view.again) return
-            view.again = false
-            scheduleView(false)
-          })
-        )
-      )
-    )
-  }
-
-  const scheduleView = (refresh: boolean): void => {
-    if (sessionOwner?._tag !== 'active' || context === undefined || !context.hasUI) return
-    if (refresh) view.stale = true
-    if (view.publishing) {
-      view.again = true
-      return
-    }
-    if (view.timer !== undefined) return
-    view.timer = setTimeout(publishView, Math.max(0, view.lastAt + VIEW_INTERVAL_MS - Date.now()))
-  }
-
-  const closeView = (owner: SessionOwner): void => {
-    clearTimeout(view.timer)
-    view.timer = undefined
-    view.snapshot = undefined
-    view.stale = true
-    view.again = false
-    view.lastEmittedJson = undefined
-    view.failureNotified = false
-    if (context?.hasUI) events?.emit(WORK_VIEW_EVENT, emptyWorkView(owner.sessionId))
-  }
-
   const notifyError = (cause: unknown): void => {
     const message = errorText(cause)
     if (context?.hasUI) context.ui.notify(`Background work: ${message}`, 'error')
   }
+
+  const viewPublisher = makeWorkViewPublisher({
+    sessionId: () => (sessionOwner?._tag === 'active' ? sessionOwner.sessionId : undefined),
+    hasUI: () => context?.hasUI === true,
+    readState: () =>
+      sessionOwner?._tag === 'active' ? sessionOwner.service?.viewState() : undefined,
+    reactivationSuspended: () => reactivation === 'suspended',
+    fetchSnapshot: onDone => {
+      const owner = sessionOwner
+      if (owner?._tag !== 'active') {
+        onDone({ ok: false, skipped: true })
+        return
+      }
+      let settled = false
+      const finish = (result: SnapshotFetchResult): void => {
+        if (settled) return
+        settled = true
+        onDone(result)
+      }
+      Effect.runFork(
+        ownedBy(owner, work => work.snapshot).pipe(
+          Effect.flatMap(snapshot =>
+            Effect.sync(() => {
+              if (sessionOwner === owner) finish({ ok: true, snapshot })
+              else finish({ ok: false, skipped: true })
+            })
+          ),
+          Effect.catchCause(cause =>
+            Effect.sync(() => {
+              finish(
+                Cause.hasInterruptsOnly(cause)
+                  ? { ok: false, skipped: true }
+                  : { ok: false, skipped: false, cause: Cause.squash(cause) }
+              )
+            })
+          ),
+          Effect.ensuring(Effect.sync(() => finish({ ok: false, skipped: true })))
+        )
+      )
+    },
+    emit: nextView => {
+      events?.emit(WORK_VIEW_EVENT, nextView)
+    },
+    onError: notifyError,
+  })
+
+  const scheduleView = (refresh: boolean): void => viewPublisher.schedule(refresh)
+
+  const closeView = (owner: SessionOwner): void => viewPublisher.close(owner.sessionId)
   const reportFailure = (cause: Cause.Cause<unknown>): Effect.Effect<void> =>
     Effect.sync(() => notifyError(Cause.squash(cause))).pipe(Effect.ignoreCause)
 
@@ -1020,10 +986,7 @@ export const createWorkExtension = ({
     idleDeliveryReady = false
     const current = sessionOwner
     if (current?._tag === 'active') closeView(current)
-    else if (view.timer !== undefined) {
-      clearTimeout(view.timer)
-      view.timer = undefined
-    }
+    else viewPublisher.close()
     context = undefined
     const shutdown =
       current === undefined || current._tag !== 'active'
@@ -1125,7 +1088,7 @@ export const createWorkExtension = ({
         canDeferWorkStore(dataHome, ctx.sessionManager.getSessionId())
       ) {
         context = ctx
-        view.batchStart = Date.now()
+        viewPublisher.setBatchStart(Date.now())
         if (session !== undefined && removeSessionListener === undefined) bindSession(session)
         removeInputListener?.()
         if (ctx.hasUI) {
@@ -1181,7 +1144,7 @@ export const createWorkExtension = ({
           { triggerTurn: false }
         )
       }
-      view.batchStart = Date.now()
+      viewPublisher.setBatchStart(Date.now())
       scheduleView(true)
     })
     pi.on('turn_end', event => {
@@ -1251,7 +1214,7 @@ export const createWorkExtension = ({
     pi.on('input', event => {
       if (event.source !== 'extension') {
         reactivation = 'awaiting-success'
-        view.batchStart = Date.now()
+        viewPublisher.setBatchStart(Date.now())
         scheduleView(false)
         onReactivationChange()
       }
