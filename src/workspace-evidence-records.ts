@@ -15,11 +15,23 @@ const inTaskShard = <A>(
   work: (db: DatabaseSync, repositoryId: WorkspaceId) => A
 ): A => {
   authority.initialize()
+  const indexed = authority.repositoriesForTask(taskId)
+  for (const repositoryId of indexed) {
+    const found = inDb(authority, repositoryId, db =>
+      getTask(db, taskId) === undefined ? undefined : { value: work(db, repositoryId) }
+    )
+    if (found !== undefined) return found.value
+  }
+  const checked = new Set(indexed)
   for (const repository of authority.listRepositories()) {
+    if (checked.has(repository.id)) continue
     const found = inDb(authority, repository.id, db =>
       getTask(db, taskId) === undefined ? undefined : { value: work(db, repository.id) }
     )
-    if (found !== undefined) return found.value
+    if (found !== undefined) {
+      authority.tryEnsureTaskIndexed(repository.id, taskId)
+      return found.value
+    }
   }
   return invalid(`No saved task ${taskId}. Dev creates one when it first allows a write`)
 }

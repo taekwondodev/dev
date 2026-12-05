@@ -33,7 +33,9 @@ const addsWorktree = (args: readonly string[] | undefined): boolean =>
   args !== undefined && args.includes('worktree') && args.includes('add')
 
 const checksAllocationSource = (args: readonly string[] | undefined): boolean =>
-  args !== undefined && args.includes('check-attr') && args.some(arg => arg.startsWith('--source='))
+  args !== undefined &&
+  ((args.includes('ls-tree') && args.includes('--name-only')) ||
+    (args.includes('check-attr') && args.some(arg => arg.startsWith('--source='))))
 
 const arm = (fault: ReleaseFault): void => {
   const spawn = childProcess.spawnSync

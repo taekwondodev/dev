@@ -278,7 +278,12 @@ export const settleDependentsFirst = (
                       stage: 'unknown',
                       reason: `${dependentsReason}: ${dependents.map(dependent => dependent.id).join(', ')}`,
                     }
-              saveUse(db, { ...use, ...settled, revision: use.revision + 1, updatedAt: now() })
+              saveUse(
+                db,
+                { ...use, ...settled, revision: use.revision + 1, updatedAt: now() },
+                use,
+                true
+              )
               db.exec('RELEASE SAVEPOINT settle_use')
             } catch (cause) {
               try {

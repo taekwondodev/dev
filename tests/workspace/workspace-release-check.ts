@@ -2361,6 +2361,116 @@ try {
       })
       assert.ok(attached.ok, attached.text)
       assert.equal(reply(attached.details).reference?.destination.readBack, 'attachment-sha256')
+
+      let slowAborted = false
+      let inspectCalls = 0
+      let inFlightAttachments = 0
+      let peakInFlightAttachments = 0
+      let releaseFirstWave: (() => void) | undefined
+      const firstWaveFilled = new Promise<void>(resolveWave => {
+        releaseFirstWave = resolveWave
+      })
+      const concurrentTool = makeWorkspaceTool({
+        lifecycle: {
+          ...lifecycle.effect,
+          inspect: input => {
+            inspectCalls += 1
+            return lifecycle.effect.inspect(input)
+          },
+        },
+        declinedSwitch: () => undefined,
+        attachment: () => bound.effect,
+        runPromise: effect =>
+          Effect.runPromise(
+            effect.pipe(
+              Effect.provideService(PublicationDestinations, {
+                body: () =>
+                  Effect.succeed({
+                    body: [
+                      '![slow-1](https://github.com/user-attachments/assets/slow-1)',
+                      '![slow-2](https://github.com/user-attachments/assets/slow-2)',
+                      '![slow-3](https://github.com/user-attachments/assets/slow-3)',
+                      '![missing](https://github.com/user-attachments/assets/missing)',
+                      '![wrong](https://github.com/user-attachments/assets/wrong)',
+                      '![shot](https://github.com/user-attachments/assets/shot)',
+                    ].join('\n'),
+                    url: 'https://github.com/owner/repo/issues/39',
+                  }),
+                attachment: url =>
+                  Effect.tryPromise({
+                    try: async signal => {
+                      inFlightAttachments += 1
+                      peakInFlightAttachments = Math.max(
+                        peakInFlightAttachments,
+                        inFlightAttachments
+                      )
+                      if (inFlightAttachments === 4) releaseFirstWave?.()
+                      try {
+                        if (url.includes('/slow-'))
+                          return await new Promise<Uint8Array>((_resolve, reject) => {
+                            signal.addEventListener(
+                              'abort',
+                              () => {
+                                slowAborted = true
+                                reject(new Error('aborted'))
+                              },
+                              { once: true }
+                            )
+                          })
+                        await firstWaveFilled
+                        if (url.endsWith('/missing')) throw new Error('HTTP 404')
+                        if (url.endsWith('/wrong')) return new Uint8Array([9, 9, 9])
+                        return new Uint8Array([1, 2, 3, 4])
+                      } finally {
+                        inFlightAttachments -= 1
+                      }
+                    },
+                    catch: () => new WorkspaceToolError({ message: 'attachment failed' }),
+                  }),
+              }),
+              Effect.provideService(Clock.Clock, clock)
+            )
+          ),
+        requestSwitch: () => {
+          throw new Error('unexpected switch')
+        },
+      })
+      const targetNoInspect = await concurrentTool.execute(
+        'target-fast',
+        { action: 'set-target', target: localMain },
+        undefined,
+        undefined,
+        context()
+      )
+      assert.equal(reply(targetNoInspect.details).recorded, 'target')
+      assert.equal(inspectCalls, 0, 'set-target must not trigger a full workspace inspection')
+      const concurrentPub = await concurrentTool.execute(
+        'pub-concurrent',
+        {
+          action: 'record-publication',
+          path: 'shot.bin',
+          destination: { repository: 'owner/repo', number: 39 },
+        },
+        undefined,
+        undefined,
+        context()
+      )
+      assert.equal(
+        reply(concurrentPub.details).reference?.destination.readBack,
+        'attachment-sha256'
+      )
+      assert.equal(
+        reply(concurrentPub.details).reference?.commit,
+        git(['rev-parse', 'HEAD'], checkout),
+        'record-publication must record the checkout HEAD commit'
+      )
+      assert.equal(
+        peakInFlightAttachments,
+        4,
+        'attachment verification must run concurrently capped at 4'
+      )
+      assert.equal(slowAborted, true, 'matching an attachment aborts remaining slower downloads')
+
       const sensitive = await call({
         action: 'record-publication',
         path: 'id_rsa',
