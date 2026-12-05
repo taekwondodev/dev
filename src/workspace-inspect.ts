@@ -1,4 +1,5 @@
 import { lstatSync, realpathSync } from 'node:fs'
+import { isAbsolute } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { inDb, validateWorkspaceIdentity, type WorkspaceAuthority } from './workspace-authority.ts'
 import {
@@ -9,7 +10,12 @@ import {
   type WorkspaceView,
 } from './workspace-domain.ts'
 import { incarnationHeld } from './workspace-gates.ts'
-import { canonicalGitWorkspace, worktreeHeads } from './workspace-git.ts'
+import {
+  canonicalGitWorkspace,
+  resolveGitDirs,
+  worktreeHeads,
+  workspaceHeadsFor,
+} from './workspace-git.ts'
 import {
   getWorkspace,
   getReservation,
@@ -17,6 +23,7 @@ import {
   getUse,
   getUseRows,
   isActiveUse,
+  matchesVerifiedConfigStamp,
   openOperations,
   type ReleaseOperationRecord,
   type ReservationRecord,
@@ -246,15 +253,41 @@ export const repositoryHeads = (commonPath: string): ReadonlyMap<string, Workspa
   }
 }
 
+const resolveRepositoryForCwd = (
+  authority: WorkspaceAuthority,
+  cwd: string
+): WorkspaceId | undefined => {
+  if (isAbsolute(cwd)) {
+    try {
+      const resolvedCwd = realpathSync.native(cwd)
+      const dirs = resolveGitDirs(resolvedCwd)
+      if (dirs !== undefined) {
+        const record = authority.findRepositoryByCommonPath(dirs.commonPath)
+        if (
+          record !== undefined &&
+          matchesVerifiedConfigStamp(
+            resolvedCwd,
+            dirs.commonPath,
+            dirs.gitAdminPath,
+            record.objectFormat
+          )
+        )
+          return record.id
+      }
+    } catch {}
+  }
+  return authority.findRepository(canonicalGitWorkspace(cwd))
+}
+
 export const inspectWorkspaces = (
   authority: WorkspaceAuthority,
   input: { readonly cwd?: string; readonly taskId?: WorkspaceId }
 ): readonly WorkspaceView[] => {
-  const namespace = authority.inspectExisting()
+  const namespace = authority.existingNamespaceId()
   if (namespace === undefined) return []
   let repositoryFilter: WorkspaceId | undefined
   if (input.cwd !== undefined) {
-    repositoryFilter = authority.findRepository(canonicalGitWorkspace(input.cwd))
+    repositoryFilter = resolveRepositoryForCwd(authority, input.cwd)
     if (repositoryFilter === undefined) return []
   }
   let repositories: readonly { readonly id: WorkspaceId; readonly commonPath: string }[]
@@ -274,7 +307,6 @@ export const inspectWorkspaces = (
   const views: WorkspaceView[] = []
   const visibleOperationIds = new Set<string>()
   for (const repository of repositories) {
-    let heads: ReadonlyMap<string, WorkspaceHead> | undefined
     inDb(authority, repository.id, db => {
       const workspaceRows =
         input.taskId === undefined
@@ -289,6 +321,12 @@ export const inspectWorkspaces = (
               input.taskId
             )
       const present = new Set<string>()
+      const pendingViews: {
+        readonly workspace: WorkspaceRecord
+        readonly reservation: ReservationRecord | undefined
+        readonly uses: readonly UseRecord[]
+        readonly standing: WorkspaceStanding
+      }[] = []
       for (const row of workspaceRows) {
         const id = textField(row, 'id')
         const workspace = getWorkspace(db, id)
@@ -299,7 +337,7 @@ export const inspectWorkspaces = (
 
         if (workspace.status === 'removed') continue
         const uses = getUseRows(db, id)
-        const { outcome, reason, nextAction, missing, pending } = workspaceStanding(
+        const standing = workspaceStanding(
           authority,
           db,
           workspace,
@@ -307,8 +345,25 @@ export const inspectWorkspaces = (
           uses,
           reservation?.taskId
         )
-        for (const operation of pending) visibleOperationIds.add(operation.id)
-        heads ??= repositoryHeads(repository.commonPath)
+        for (const operation of standing.pending) visibleOperationIds.add(operation.id)
+        pendingViews.push({ workspace, reservation, uses, standing })
+      }
+      let heads: ReadonlyMap<string, WorkspaceHead> = new Map()
+      if (pendingViews.length > 0) {
+        try {
+          heads = workspaceHeadsFor(
+            repository.commonPath,
+            pendingViews.map(({ workspace }) => ({
+              path: workspace.path,
+              gitAdminPath: workspace.gitAdminPath,
+            }))
+          )
+        } catch {
+          heads = repositoryHeads(repository.commonPath)
+        }
+      }
+      for (const { workspace, reservation, uses, standing } of pendingViews) {
+        const { outcome, reason, nextAction, missing, pending } = standing
         const head = heads.get(workspace.path)
         const usedAt = lastUsedAt(reservation, uses)
         views.push({

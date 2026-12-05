@@ -512,7 +512,7 @@ export const isolateLeadWorkspace = (
     'moved to a separate worktree'
   )
   if (source.workspace.origin === 'managed') {
-    const head = checkoutHead(source.workspace.path)
+    const head = checkoutHead(source.workspace.path, source.workspace.gitAdminPath)
     return {
       kind: 'already-isolated',
       path: source.workspace.path,

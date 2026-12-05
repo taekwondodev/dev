@@ -92,6 +92,7 @@ import {
   type WriteOperation,
 } from './workspace-domain.ts'
 import { makeWorkspaceTool, type PublicationDestinations } from './workspace-tool.ts'
+import { resolveIdentityGit } from './workspace-git.ts'
 import { RepositoryRoot } from './preferences.ts'
 import { makeNativeWrites } from './workspace-native-write.ts'
 import {
@@ -572,6 +573,7 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
   never,
   Scope.Scope | RepositoryRoot | PublicationDestinations | ChildProcessSpawner.ChildProcessSpawner
 > {
+  resolveIdentityGit()
   const authority = options.lifecycle
   const repositoryRoot = yield* RepositoryRoot
   let activeAttachment = options.attachment

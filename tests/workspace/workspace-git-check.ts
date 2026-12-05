@@ -14,7 +14,20 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { canonicalGitWorkspace, resolveIdentityGit } from '../../src/workspace-git.ts'
+import {
+  assertManagedCheckoutSupported,
+  assertUnfilteredIndex,
+  canonicalGitWorkspace,
+  checkoutHead,
+  indexPaths,
+  readDirectHead,
+  readDirectHeadCommit,
+  resolveIdentityGit,
+  resolveIsolatePlan,
+  symbolicBranch,
+  workspaceHeadsFor,
+  worktreeStatus,
+} from '../../src/workspace-git.ts'
 import { makeClaims } from './workspace-check-support.ts'
 import { openLifecycle } from './workspace-test-lifecycle.ts'
 import { holdsFor, waitUntil } from '../wait.ts'
@@ -23,6 +36,19 @@ const { claim, passed } = makeClaims()
 const sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'dev-workspace-git-')))
 const originalPath = process.env.PATH ?? ''
 const systemGit = execFileSync('/usr/bin/which', ['git'], { encoding: 'utf8' }).trim()
+
+const runSystemGit = (cwd: string, ...args: string[]): string =>
+  execFileSync(systemGit, args, {
+    cwd,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'check',
+      GIT_AUTHOR_EMAIL: 'check@example.invalid',
+      GIT_COMMITTER_NAME: 'check',
+      GIT_COMMITTER_EMAIL: 'check@example.invalid',
+    },
+  }).trim()
 
 const repository = (name: string, commit: boolean): string => {
   const path = join(sandbox, name)
@@ -249,6 +275,177 @@ try {
         await attachment.close()
       } finally {
         await lifecycle.close()
+      }
+    }
+  )
+
+  await claim(
+    'direct HEAD readers handle branch, packed-refs, detached, unborn, deleted checkouts and reftable sentinels while filter checks still refuse nested .gitattributes, info/attributes and core.attributesFile',
+    async () => {
+      const featureRepo = join(sandbox, 'direct-head-repo')
+      mkdirSync(featureRepo)
+      runSystemGit(featureRepo, 'init', '--quiet', '-b', 'main')
+      mkdirSync(join(featureRepo, 'nested', 'dir'), { recursive: true })
+      writeFileSync(join(featureRepo, 'nested', 'dir', 'a.txt'), 'a\n')
+      writeFileSync(join(featureRepo, '.gitignore'), 'ignored/\n')
+      runSystemGit(featureRepo, 'add', '.')
+      runSystemGit(featureRepo, 'commit', '--quiet', '-m', 'Initial direct commit')
+      const headSha = runSystemGit(featureRepo, 'rev-parse', 'HEAD')
+      const ws = canonicalGitWorkspace(featureRepo)
+
+      assert.deepEqual(readDirectHead(ws.gitAdminPath), {
+        kind: 'branch',
+        ref: 'refs/heads/main',
+        name: 'main',
+      })
+      assert.equal(readDirectHeadCommit(featureRepo, ws.gitAdminPath, ws.commonPath), headSha)
+      assert.equal(symbolicBranch(featureRepo, ws.gitAdminPath), 'refs/heads/main')
+      assert.deepEqual(checkoutHead(featureRepo, ws.gitAdminPath), { kind: 'branch', name: 'main' })
+
+      runSystemGit(featureRepo, 'pack-refs', '--all')
+      assert.equal(
+        existsSync(join(ws.commonPath, 'refs', 'heads', 'main')),
+        false,
+        'pack-refs removed the loose branch ref'
+      )
+      assert.equal(readDirectHeadCommit(featureRepo, ws.gitAdminPath, ws.commonPath), headSha)
+
+      runSystemGit(featureRepo, 'checkout', '--quiet', '--detach', 'HEAD')
+      assert.deepEqual(readDirectHead(ws.gitAdminPath), { kind: 'detached', commit: headSha })
+      assert.equal(symbolicBranch(featureRepo, ws.gitAdminPath), undefined)
+      assert.deepEqual(checkoutHead(featureRepo, ws.gitAdminPath), {
+        kind: 'detached',
+        commit: headSha,
+        subject: 'Initial direct commit',
+      })
+      const heads = workspaceHeadsFor(ws.commonPath, [
+        { path: featureRepo, gitAdminPath: ws.gitAdminPath },
+        { path: join(sandbox, 'deleted-checkout'), gitAdminPath: ws.gitAdminPath },
+      ])
+      assert.deepEqual(heads.get(featureRepo), {
+        kind: 'detached',
+        commit: headSha,
+        subject: 'Initial direct commit',
+      })
+      assert.equal(heads.has(join(sandbox, 'deleted-checkout')), false)
+
+      const fakeAdmin = join(sandbox, 'reftable-admin')
+      mkdirSync(fakeAdmin)
+      writeFileSync(join(fakeAdmin, 'HEAD'), 'ref: refs/heads/.invalid\n')
+      assert.equal(readDirectHead(fakeAdmin), undefined)
+      writeFileSync(join(fakeAdmin, 'HEAD'), 'ref: refs/heads/bad\rname\n')
+      assert.equal(readDirectHead(fakeAdmin), undefined)
+      writeFileSync(join(fakeAdmin, 'HEAD'), 'ref: refs/heads/bad\0name\n')
+      assert.equal(readDirectHead(fakeAdmin), undefined)
+      assert.equal(readDirectHeadCommit(unborn), undefined)
+
+      runSystemGit(featureRepo, 'checkout', '--quiet', 'main')
+      const branchWs = canonicalGitWorkspace(featureRepo)
+      assert.equal(
+        resolveIsolatePlan(branchWs, { newBranch: 'feat/perf-440_ok.1' }).mode,
+        'new-branch'
+      )
+      assert.equal(resolveIsolatePlan(branchWs, { newBranch: 'feat/plus+ok' }).mode, 'new-branch')
+      for (const bad of ['-bad', 'a..b', 'a//b', 'a/.b', 'a.lock', 'a/b.lock', 'HEAD', 'a@{1}']) {
+        assert.throws(() => resolveIsolatePlan(branchWs, { newBranch: bad }), /Invalid newBranch/)
+      }
+
+      writeFileSync(join(featureRepo, 'nested', 'dir', 'a.txt'), 'edited\n')
+      writeFileSync(join(featureRepo, 'untracked.txt'), 'u\n')
+      mkdirSync(join(featureRepo, 'ignored'), { recursive: true })
+      writeFileSync(join(featureRepo, 'ignored', 'cache.bin'), 'i\n')
+      mkdirSync(join(featureRepo, 'subrepo'), { recursive: true })
+      runSystemGit(join(featureRepo, 'subrepo'), 'init', '--quiet', '-b', 'main')
+      const status = worktreeStatus(featureRepo)
+      assert.deepEqual(status.tracked, [{ path: 'nested/dir/a.txt', kind: 'changed' }])
+      assert.deepEqual([...status.untracked].toSorted(), ['subrepo/', 'untracked.txt'])
+      assert.deepEqual(status.ignored, ['ignored/cache.bin'])
+
+      const fastGitDir = join(sandbox, 'fast-git')
+      const fastGitLog = join(sandbox, 'fast-git.log')
+      const cleanHome = join(sandbox, 'clean-home')
+      const cleanXdg = join(sandbox, 'clean-xdg')
+      mkdirSync(fastGitDir)
+      mkdirSync(cleanHome)
+      mkdirSync(cleanXdg)
+      recordingGit(join(fastGitDir, 'git'), fastGitLog)
+      const checkAttrRuns = (): number =>
+        existsSync(fastGitLog)
+          ? readFileSync(fastGitLog, 'utf8')
+              .split('\n')
+              .filter(line => line.includes('check-attr')).length
+          : 0
+      const savedEnv = {
+        PATH: process.env.PATH,
+        HOME: process.env.HOME,
+        XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+        GIT_CONFIG: process.env.GIT_CONFIG,
+        GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,
+        GIT_CONFIG_SYSTEM: process.env.GIT_CONFIG_SYSTEM,
+      }
+      process.env.PATH = `${fastGitDir}:${originalPath}`
+      process.env.HOME = cleanHome
+      process.env.XDG_CONFIG_HOME = cleanXdg
+      delete process.env.GIT_CONFIG
+      delete process.env.GIT_CONFIG_GLOBAL
+      delete process.env.GIT_CONFIG_SYSTEM
+      try {
+        const idx = indexPaths(featureRepo)
+        assertUnfilteredIndex(featureRepo, idx, branchWs.commonPath)
+        assertManagedCheckoutSupported(branchWs, branchWs.head)
+        assert.equal(
+          checkAttrRuns(),
+          0,
+          'clean checkout must take the attribute fast path without spawning git check-attr'
+        )
+
+        const nestedAttr = join(featureRepo, 'nested', '.gitattributes')
+        writeFileSync(nestedAttr, '*.txt filter=tripwire\n')
+        assert.throws(() => assertUnfilteredIndex(featureRepo, idx, branchWs.commonPath), /filter/)
+        assert.ok(checkAttrRuns() > 0, 'working-tree .gitattributes triggers git check-attr')
+
+        runSystemGit(featureRepo, 'add', 'nested/.gitattributes')
+        rmSync(nestedAttr)
+        const idxWithTrackedAttr = indexPaths(featureRepo)
+        assert.throws(
+          () => assertUnfilteredIndex(featureRepo, idxWithTrackedAttr, branchWs.commonPath),
+          /filter/
+        )
+        runSystemGit(featureRepo, 'reset', '--quiet', '--', 'nested/.gitattributes')
+
+        const infoAttr = join(branchWs.commonPath, 'info', 'attributes')
+        writeFileSync(infoAttr, '*.txt filter=tripwire\n')
+        assert.throws(() => assertUnfilteredIndex(featureRepo, idx, branchWs.commonPath), /filter/)
+        assert.throws(() => assertManagedCheckoutSupported(branchWs, branchWs.head), /filter/)
+        rmSync(infoAttr)
+
+        const externalAttr = join(sandbox, 'ext.gitattributes')
+        writeFileSync(externalAttr, '*.txt filter=tripwire\n')
+        runSystemGit(featureRepo, 'config', 'core.attributesFile', externalAttr)
+        assert.throws(() => assertUnfilteredIndex(featureRepo, idx, branchWs.commonPath), /filter/)
+        assert.throws(() => assertManagedCheckoutSupported(branchWs, branchWs.head), /filter/)
+        runSystemGit(featureRepo, 'config', '--unset', 'core.attributesFile')
+
+        runSystemGit(featureRepo, 'config', 'extensions.worktreeConfig', 'true')
+        runSystemGit(featureRepo, 'config', '--worktree', 'core.attributesFile', externalAttr)
+        assert.throws(() => assertUnfilteredIndex(featureRepo, idx, branchWs.commonPath), /filter/)
+        assert.throws(() => assertManagedCheckoutSupported(branchWs, branchWs.head), /filter/)
+        runSystemGit(featureRepo, 'config', '--worktree', '--unset', 'core.attributesFile')
+        runSystemGit(featureRepo, 'config', '--unset', 'extensions.worktreeConfig')
+
+        const beforeCleanRecheck = checkAttrRuns()
+        assertUnfilteredIndex(featureRepo, idx, branchWs.commonPath)
+        assertManagedCheckoutSupported(branchWs, branchWs.head)
+        assert.equal(
+          checkAttrRuns(),
+          beforeCleanRecheck,
+          'removing external attribute sources restores the fast path'
+        )
+      } finally {
+        for (const [key, value] of Object.entries(savedEnv)) {
+          if (value === undefined) delete process.env[key]
+          else process.env[key] = value
+        }
       }
     }
   )
