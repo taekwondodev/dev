@@ -507,10 +507,12 @@ const runGitStream = <A>(
     let bytes = 0
     let failed: WorkError | undefined
     let timer: ReturnType<typeof setTimeout> | undefined
+    let killTimer: ReturnType<typeof setTimeout> | undefined
     const finish = (effect: Effect.Effect<A, WorkError>) => {
       if (settled) return
       settled = true
       clearTimeout(timer)
+      clearTimeout(killTimer)
       resume(effect)
     }
     let child: ChildProcess
@@ -523,9 +525,20 @@ const runGitStream = <A>(
       finish(Effect.fail(new WorkError({ message: errorText(cause), cause })))
       return
     }
-    timer = setTimeout(() => {
-      failed = new WorkError({ message: 'Git artifact read timed out' })
+    const terminateStream = (reason: WorkError) => {
+      if (failed !== undefined) return
+      failed = reason
+      clearTimeout(timer)
       child.kill()
+      killTimer = setTimeout(() => {
+        child.kill('SIGKILL')
+        child.stdout?.destroy()
+        finish(Effect.fail(reason))
+      }, 2000)
+      killTimer.unref()
+    }
+    timer = setTimeout(() => {
+      terminateStream(new WorkError({ message: 'Git artifact read timed out' }))
     }, GIT_ARTIFACT_TIMEOUT_MS)
     timer.unref()
     child.stdout?.on('data', (chunk: Buffer | string) => {
@@ -533,8 +546,7 @@ const runGitStream = <A>(
       const buffer = typeof chunk === 'string' ? Buffer.from(chunk) : chunk
       bytes += buffer.byteLength
       if (bytes > GIT_ARTIFACT_MAX_BYTES) {
-        failed = new WorkError({ message: 'Git artifact output exceeded limit' })
-        child.kill()
+        terminateStream(new WorkError({ message: 'Git artifact output exceeded limit' }))
         return
       }
       onData(buffer)
@@ -560,7 +572,11 @@ const runGitStream = <A>(
     })
     return Effect.sync(() => {
       clearTimeout(timer)
-      if (!settled) child.kill()
+      clearTimeout(killTimer)
+      if (!settled) {
+        child.kill()
+        child.stdout?.destroy()
+      }
     })
   })
 
@@ -2799,6 +2815,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
     let identityReused = false
     let observationError: string | undefined
     const initialFamily = yield* Effect.result(snapshotFamily())
+    let initialChanged = false
     if (Result.isSuccess(initialFamily)) {
       if (initialFamily.success.reused) {
         identityReused = true
@@ -2806,8 +2823,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
         observationError = 'PID reused; cleanup not confirmed'
       } else {
         known = initialFamily.success.processes
-        if (!job.lifecycle.sameProcesses(known))
-          yield* commitBestEffort(job, () => job.lifecycle.transition.processes(token, known))
+        initialChanged = !job.lifecycle.sameProcesses(known)
       }
     } else {
       known = []
@@ -2818,6 +2834,8 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
     }
 
     const term = yield* Effect.result(signalOwnedProcesses(known, 'SIGTERM'))
+    if (initialChanged)
+      yield* commitBestEffort(job, () => job.lifecycle.transition.processes(token, known))
     if (Result.isFailure(term))
       observationError = `${observationError ?? 'Cancellation'} signal failed: ${errorText(term.failure)}`
     else if (term.success !== undefined) {
@@ -2831,6 +2849,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
 
     if (job.lifecycle.isActive()) {
       const remainingFamily = yield* Effect.result(snapshotFamily())
+      let remainingChanged = false
       if (Result.isSuccess(remainingFamily)) {
         if (remainingFamily.success.reused) {
           identityReused = true
@@ -2838,8 +2857,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
           observationError = pidReuseDuringCleanupText(observationError ?? 'Cancellation')
         } else {
           known = remainingFamily.success.processes
-          if (!job.lifecycle.sameProcesses(known))
-            yield* commitBestEffort(job, () => job.lifecycle.transition.processes(token, known))
+          remainingChanged = !job.lifecycle.sameProcesses(known)
         }
       } else {
         known = []
@@ -2852,6 +2870,8 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       }
       if (known.length > 0 || Result.isFailure(remainingFamily)) {
         const kill = yield* Effect.result(signalOwnedProcesses(known, 'SIGKILL'))
+        if (remainingChanged)
+          yield* commitBestEffort(job, () => job.lifecycle.transition.processes(token, known))
         if (Result.isFailure(kill))
           observationError = `${observationError ?? 'Cancellation'} SIGKILL failed: ${errorText(kill.failure)}`
         else if (kill.success !== undefined) {
@@ -2861,6 +2881,8 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
         }
         if (job.lifecycle.isActive())
           yield* Deferred.await(job.settled).pipe(Effect.timeoutOption('2 seconds'))
+      } else if (remainingChanged) {
+        yield* commitBestEffort(job, () => job.lifecycle.transition.processes(token, known))
       }
     }
 
