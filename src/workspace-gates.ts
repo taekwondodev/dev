@@ -179,7 +179,10 @@ const holdLock = (lock: {
         released = true
       } catch (cause) {
         const detail = errorText(cause)
-        if (detail.startsWith('close: ') || detail === 'Lock file descriptor is not held by this runtime')
+        if (
+          detail.startsWith('close: ') ||
+          detail === 'Lock file descriptor is not held by this runtime'
+        )
           released = true
         unavailable(`${lock.releaseFailure}: ${detail}`)
       }
