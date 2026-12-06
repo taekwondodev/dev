@@ -111,6 +111,7 @@ import { SWITCH_REQUESTED, switchNotRequested, type SwitchRequest } from './work
 import type { BrowserOwnerError, makeOwnerBootstrap } from './web-browser-owner.ts'
 import { errorText } from './error-text.ts'
 import { gitArguments, gitEnvironment } from './workspace-git-env.ts'
+import { gitExecutable, resolveIdentityGit } from './workspace-git.ts'
 import { RUN_CANCELLED } from './work-model-text.ts'
 import {
   extractRedirectTargets,
@@ -517,7 +518,7 @@ const runGitStream = <A>(
     }
     let child: ChildProcess
     try {
-      child = spawn('git', gitArguments(['-C', cwd, ...args]), {
+      child = spawn(gitExecutable(), gitArguments(['-C', cwd, ...args]), {
         env: gitEnvironment(),
         stdio: ['ignore', 'pipe', 'ignore'],
       })
@@ -752,8 +753,9 @@ export { BACKGROUND_WORK_CLOSED, WorkOwner } from './work-domain.ts'
 export const workOwnerLayer = (options: WorkOwnerOptions): Layer.Layer<WorkOwner, WorkSetupError> =>
   Layer.effect(
     WorkOwner,
-    Effect.acquireRelease(makeWorkOwner(options), owner =>
-      owner.close('session scope closed').pipe(Effect.orDie)
+    Effect.acquireRelease(
+      Effect.sync(resolveIdentityGit).pipe(Effect.andThen(makeWorkOwner(options))),
+      owner => owner.close('session scope closed').pipe(Effect.orDie)
     )
   ).pipe(
     Layer.provide(

@@ -17,7 +17,7 @@ import * as Schema from 'effect/Schema'
 import { errorText } from './error-text.ts'
 import { INSTALLATION_ROOT } from './installation-root.ts'
 import { native } from './native.ts'
-import { privateBrowserDirectory, type BrowserProfilePaths } from './web-profile-sync.ts'
+import type { BrowserProfilePaths } from './web-profile-sync.ts'
 
 export class BrowserError extends Schema.TaggedError<
   BrowserError,
@@ -200,7 +200,12 @@ export const decodeLocator = Schema.decodeUnknownResult(Schema.fromJsonString(Lo
 export const decodeBootstrap = Schema.decodeUnknownResult(BootstrapMessageSchema)
 export const decodeBootstrapReply = Schema.decodeUnknownResult(BootstrapReplySchema)
 
-export const installationPath = (): string => realpathSync.native(INSTALLATION_ROOT)
+let cachedInstallationPath: string | undefined
+
+export const installationPath = (): string => {
+  cachedInstallationPath ??= realpathSync.native(INSTALLATION_ROOT)
+  return cachedInstallationPath
+}
 
 export const replyLimit = (maxHtmlChars: number): number => 3 * maxHtmlChars + 64 * 1024
 
@@ -406,7 +411,6 @@ export const requireSettledOwner = (
 
 export const gateHeld = (paths: BrowserProfilePaths): boolean => {
   try {
-    privateBrowserDirectory(paths.root)
     const probe = native().flockProbe(paths.gate, true)
     return probe !== 'free' && probe !== 'missing'
   } catch {

@@ -182,7 +182,16 @@ export const makeWorkspaceShell = Effect.fnUntraced(function* (
         reported: familySignature([shell.root]),
       }
       for (;;) {
-        const rootExited = child.exitCode !== null || child.signalCode !== null
+        let rootExited = child.exitCode !== null || child.signalCode !== null
+        if (!rootExited) {
+          yield* Effect.ignore(Deferred.await(exited)).pipe(
+            Effect.timeoutOrElse({
+              duration: OBSERVATION_INTERVAL,
+              orElse: () => Effect.void,
+            })
+          )
+          rootExited = child.exitCode !== null || child.signalCode !== null
+        }
         family = yield* observeFamily(family, {
           rootExited,
           report: processes =>
@@ -197,14 +206,7 @@ export const makeWorkspaceShell = Effect.fnUntraced(function* (
           }).pipe(Effect.retry(transientRetry))
           return
         }
-        yield* rootExited
-          ? Effect.sleep(OBSERVATION_INTERVAL)
-          : Effect.ignore(Deferred.await(exited)).pipe(
-              Effect.timeoutOrElse({
-                duration: OBSERVATION_INTERVAL,
-                orElse: () => Effect.void,
-              })
-            )
+        if (rootExited) yield* Effect.sleep(OBSERVATION_INTERVAL)
       }
     },
     (effect, report) =>

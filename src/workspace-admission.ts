@@ -406,6 +406,17 @@ type OrdinaryOperation = Exclude<
   { readonly kind: 'native-file-write' | 'opaque' | 'leaf-read' }
 >
 
+const resolveOperationCwd = (
+  operationCwd: string | undefined,
+  bindingCwd: string,
+  workspacePath: string
+): string => {
+  if (operationCwd === undefined) return bindingCwd
+  const rawCwd = resolve(operationCwd)
+  if (rawCwd === workspacePath) return workspacePath
+  return realpathSync.native(rawCwd)
+}
+
 const admit = <Reply>(
   authority: WorkspaceAuthority,
   attachment: AttachmentHandle,
@@ -435,8 +446,7 @@ const admit = <Reply>(
     (operation.kind === 'write' && attachment.state.writeGrant !== undefined)
   ) {
     const fast = currentSourceIdentity(authority, attachment.state)
-    const cwd =
-      operation.cwd === undefined ? fast.binding.cwd : realpathSync.native(resolve(operation.cwd))
+    const cwd = resolveOperationCwd(operation.cwd, fast.binding.cwd, fast.workspace.path)
     if (operation.kind === 'read' && isWithin(fast.workspace.path, cwd)) {
       const ready = authorizeRead(
         authority,
@@ -489,8 +499,7 @@ const admitFrom = <Reply>(
   onHeld: OnHeldCheckout<Reply>
 ): WorkspaceAuthorization | Reply => {
   const { state } = attachment
-  const cwd =
-    operation.cwd === undefined ? source.binding.cwd : realpathSync.native(resolve(operation.cwd))
+  const cwd = resolveOperationCwd(operation.cwd, source.binding.cwd, source.workspace.path)
   if (operation.kind === 'foreign-write') {
     assertForeignWriteScope(authority, attachment, cwd, operation.caller)
     const foreign = foreignSource(authority, cwd)
@@ -890,48 +899,33 @@ const authorizeScoped = (
   const withinLease = state.leases.get(within.useId)
   if (withinLease === undefined || withinLease.released || !sameGrant(withinLease.grant, within))
     requireReview('No current permission in this conversation')
-  const cwd = realpathSync.native(resolve(operation.cwd ?? within.cwd))
-  let workspace: WorkspaceRecord
-  let kind: LeaseKind
-  let use: UseRecord
-  if (observed === undefined) {
-    const prechecked = inDb(authority, withinLease.repositoryId, db =>
-      checkWithinGrantInDb(db, withinLease, within)
-    )
-    validateWorkspaceIdentity(authority, prechecked.workspace)
-    if (within.access !== 'write') blocked('Read-only access does not allow writes')
-    ;({ workspace } = prechecked)
-    ;({ kind, use } = buildScopedUse(authority, state, workspace, prechecked.use, operation, cwd))
-    inDb(authority, withinLease.repositoryId, db =>
-      transaction(db, () => {
-        const currentWithin = getUse(db, prechecked.use.id)
-        if (
-          currentWithin === undefined ||
-          currentWithin.workspaceId !== workspace.id ||
-          currentWithin.bindingRevision !== prechecked.use.bindingRevision ||
-          currentWithin.acquisitionId !== prechecked.use.acquisitionId ||
-          currentWithin.reservationId !== prechecked.use.reservationId ||
-          currentWithin.taskId !== prechecked.use.taskId ||
-          currentWithin.access !== within.access ||
-          currentWithin.stage !== 'authorized'
-        )
-          requireReview('Checkout permission changed before the operation')
-        putUse(db, use)
-      })
-    )
-  } else {
-    const committed = inDb(authority, withinLease.repositoryId, db =>
-      transaction(db, () => {
-        const fenced = checkWithinGrantInDb(db, withinLease, within)
-        validateWorkspaceIdentity(authority, fenced.workspace, observed)
-        if (within.access !== 'write') blocked('Read-only access does not allow writes')
-        const built = buildScopedUse(authority, state, fenced.workspace, fenced.use, operation, cwd)
-        putUse(db, built.use)
-        return { workspace: fenced.workspace, ...built }
-      })
-    )
-    ;({ workspace, kind, use } = committed)
-  }
+  const rawCwd = resolve(operation.cwd ?? within.cwd)
+  const cwd =
+    rawCwd === within.cwd && within.cwd === withinLease.grant.checkout
+      ? within.cwd
+      : realpathSync.native(rawCwd)
+  const prechecked = inDb(authority, withinLease.repositoryId, db =>
+    checkWithinGrantInDb(db, withinLease, within)
+  )
+  validateWorkspaceIdentity(authority, prechecked.workspace, observed)
+  if (within.access !== 'write') blocked('Read-only access does not allow writes')
+  const { workspace } = prechecked
+  const { kind, use } = buildScopedUse(authority, state, workspace, prechecked.use, operation, cwd)
+  inDb(authority, withinLease.repositoryId, db =>
+    transaction(db, () => {
+      const current = checkWithinGrantInDb(db, withinLease, within)
+      if (
+        current.workspace.id !== workspace.id ||
+        current.use.id !== prechecked.use.id ||
+        current.use.bindingRevision !== prechecked.use.bindingRevision ||
+        current.use.acquisitionId !== prechecked.use.acquisitionId ||
+        current.use.reservationId !== prechecked.use.reservationId ||
+        current.use.taskId !== prechecked.use.taskId
+      )
+        requireReview('Checkout permission changed before the operation')
+      putUse(db, use)
+    })
+  )
   const grant = toGrant(authority, withinLease.repositoryId, workspace, use, cwd, 'write')
   state.leases.set(use.id, {
     ...kind,

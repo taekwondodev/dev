@@ -96,10 +96,8 @@ const parseJsonObject = (text: string): Record<string, unknown> | undefined => {
   }
 }
 
-export const activeProfileDirectory = (userData: string): string => {
-  const localState = join(userData, 'Local State')
-  if (!existsSync(localState)) return 'Default'
-  const decoded = parseJsonObject(readFileSync(localState, 'utf8'))
+const parseActiveProfile = (text: string): string => {
+  const decoded = parseJsonObject(text)
   const profile = decoded !== undefined && isRecord(decoded.profile) ? decoded.profile : undefined
   const lastUsed =
     profile !== undefined && typeof profile.last_used === 'string' ? profile.last_used : undefined
@@ -111,6 +109,21 @@ export const activeProfileDirectory = (userData: string): string => {
     lastUsed.includes('\0')
     ? 'Default'
     : lastUsed
+}
+
+const readLocalStateText = (userData: string): string | undefined => {
+  try {
+    return readFileSync(join(userData, 'Local State'), 'utf8')
+  } catch (cause) {
+    if (typeof cause === 'object' && cause !== null && 'code' in cause && cause.code === 'ENOENT')
+      return undefined
+    throw cause
+  }
+}
+
+export const activeProfileDirectory = (userData: string): string => {
+  const text = readLocalStateText(userData)
+  return text === undefined ? 'Default' : parseActiveProfile(text)
 }
 
 export interface FileStamp {
@@ -228,10 +241,21 @@ export const CHROME_READS_DISABLED =
   'Chrome reads are disabled. Run `dev browser enable` to allow them.'
 
 export const privateBrowserDirectory = (path: string): void => {
-  mkdirSync(path, { recursive: true, mode: 0o700 })
   let fd: number | undefined
   try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
+    try {
+      fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
+    } catch (cause) {
+      if (
+        typeof cause !== 'object' ||
+        cause === null ||
+        !('code' in cause) ||
+        cause.code !== 'ENOENT'
+      )
+        throw cause
+      mkdirSync(path, { recursive: true, mode: 0o700 })
+      fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
+    }
     const info = fstatSync(fd)
     if ((info.mode & 0o7777) !== 0o700) fchmodSync(fd, 0o700)
   } finally {
@@ -315,16 +339,32 @@ const readDestinationCookiesStamp = (
   return { root, network }
 }
 
-const databaseDestinationIntact = (destination: string): boolean => {
+const inspectDestinationDatabase = (
+  destination: string
+): { readonly stamp: FileStamp; readonly intact: boolean } | undefined => {
+  let info: ReturnType<typeof lstatSync>
   try {
-    const info = lstatSync(destination)
-    if (!info.isFile() || info.isSymbolicLink() || (info.mode & 0o777) !== 0o600) return false
-  } catch {
-    return false
+    info = lstatSync(destination, { bigint: true })
+  } catch (cause) {
+    if (typeof cause === 'object' && cause !== null && 'code' in cause && cause.code === 'ENOENT')
+      return undefined
+    throw cause
   }
-  for (const sidecar of ['-journal', '-wal', '-shm'])
-    if (existsSync(`${destination}${sidecar}`)) return false
-  return true
+  if (!info.isFile() || info.isSymbolicLink()) return undefined
+  const stamp: FileStamp = {
+    ino: String(info.ino),
+    size: Number(info.size),
+    mtimeNs: String(info.mtimeNs),
+  }
+  let intact = (Number(info.mode) & 0o777) === 0o600
+  if (intact) {
+    for (const sidecar of ['-journal', '-wal', '-shm'])
+      if (existsSync(`${destination}${sidecar}`)) {
+        intact = false
+        break
+      }
+  }
+  return { stamp, intact }
 }
 
 const sqliteModule = (): typeof Sqlite => process.getBuiltinModule('node:sqlite')
@@ -432,9 +472,10 @@ export const refreshProfileCopySync = (input: RefreshInput): RefreshOutput => {
       'Google Chrome is not installed in /Applications or ~/Applications.'
     )
   if (regularSource(paths.disabled)) throw fail('disabled', CHROME_READS_DISABLED)
-  if (!existsSync(join(source, 'Local State')))
+  const localStateText = readLocalStateText(source)
+  if (localStateText === undefined)
     throw fail('source', `No Chrome profile found at ${source}. Sign in to Chrome first.`)
-  const profileDirectory = activeProfileDirectory(source)
+  const profileDirectory = parseActiveProfile(localStateText)
   const sourceProfile = join(source, profileDirectory)
   if (!existsSync(sourceProfile))
     throw fail('source', `Chrome's active profile directory is missing: ${sourceProfile}`)
@@ -463,20 +504,30 @@ export const refreshProfileCopySync = (input: RefreshInput): RefreshOutput => {
     rmSync(join(paths.userDataDir, stale), { force: true })
   syncFileCoW(join(source, 'Local State'), join(paths.userDataDir, 'Local State'), allowReuse)
   const snapshot = join(destinationProfile, 'Cookies')
-  const networkSnapshot = join(destinationProfile, 'Network', 'Cookies')
+  const networkDirectory = join(destinationProfile, 'Network')
+  const networkSnapshot = join(networkDirectory, 'Cookies')
+  let destinationCookiesStamp: DestinationCookiesStamp | undefined
   try {
-    privateBrowserDirectory(join(destinationProfile, 'Network'))
-    const currentDestinationStamp = readDestinationCookiesStamp(snapshot, networkSnapshot)
+    privateBrowserDirectory(networkDirectory)
+    const rootDestination = inspectDestinationDatabase(snapshot)
+    const networkDestination = inspectDestinationDatabase(networkSnapshot)
+    const currentDestinationStamp =
+      rootDestination !== undefined && networkDestination !== undefined
+        ? { root: rootDestination.stamp, network: networkDestination.stamp }
+        : undefined
     const canReuseCookies =
       allowReuse &&
       cookiesStampsMatch(previous.cookiesStamp, currentStamp) &&
       destinationCookiesStampsMatch(previous.destinationCookiesStamp, currentDestinationStamp) &&
-      databaseDestinationIntact(snapshot) &&
-      databaseDestinationIntact(networkSnapshot)
-    if (canReuseCookies) verifyDatabaseReadable(cookieDatabase)
-    else {
+      rootDestination?.intact === true &&
+      networkDestination?.intact === true
+    if (canReuseCookies) {
+      verifyDatabaseReadable(cookieDatabase)
+      destinationCookiesStamp = currentDestinationStamp
+    } else {
       snapshotDatabase(cookieDatabase, snapshot)
       duplicateSnapshot(snapshot, networkSnapshot)
+      destinationCookiesStamp = readDestinationCookiesStamp(snapshot, networkSnapshot)
     }
   } catch (cause) {
     throw fail(
@@ -484,7 +535,7 @@ export const refreshProfileCopySync = (input: RefreshInput): RefreshOutput => {
       `Couldn't copy Chrome's cookie database. Close Chrome or retry shortly: ${errorText(cause)}`
     )
   }
-  const destinationCookiesStamp = readDestinationCookiesStamp(snapshot, networkSnapshot)
+  const verifiedDirs = new Set<string>([paths.userDataDir, destinationProfile, networkDirectory])
   for (const name of COPIED_PROFILE_FILES) {
     const from = join(sourceProfile, name)
     const to = join(destinationProfile, name)
@@ -492,7 +543,11 @@ export const refreshProfileCopySync = (input: RefreshInput): RefreshOutput => {
       rmSync(to, { force: true })
       continue
     }
-    privateBrowserDirectory(dirname(to))
+    const targetDir = dirname(to)
+    if (!verifiedDirs.has(targetDir)) {
+      privateBrowserDirectory(targetDir)
+      verifiedDirs.add(targetDir)
+    }
     syncFileCoW(from, to, allowReuse)
   }
   for (const name of COPIED_PROFILE_DIRECTORIES)

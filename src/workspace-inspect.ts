@@ -140,15 +140,19 @@ export const abandonedUseIds = (
   authority: WorkspaceAuthority,
   db: DatabaseSync,
   uses: readonly UseRecord[]
-): readonly WorkspaceId[] =>
-  uses
-    .filter(
-      use =>
-        isActiveUse(use) &&
-        !incarnationHeld(authority.paths, use.incarnation) &&
-        stillActive(db, use.id)
-    )
+): readonly WorkspaceId[] => {
+  const heldByIncarnation = new Map<WorkspaceId, boolean>()
+  const isHeld = (incarnation: WorkspaceId): boolean => {
+    const cached = heldByIncarnation.get(incarnation)
+    if (cached !== undefined) return cached
+    const live = incarnationHeld(authority.paths, incarnation)
+    heldByIncarnation.set(incarnation, live)
+    return live
+  }
+  return uses
+    .filter(use => isActiveUse(use) && !isHeld(use.incarnation) && stillActive(db, use.id))
     .map(use => use.id)
+}
 
 const LISTED_PATHS = 5
 export const sampledPaths = (paths: readonly string[]): string =>

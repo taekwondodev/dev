@@ -681,6 +681,7 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
   })
   interface PendingShellAdmission {
     readonly toolCallId: string
+    readonly rawCwd: string
     readonly cwd: string
     readonly attachment: WorkspaceAttachment
     readonly execution: WorkspaceExecution
@@ -691,6 +692,17 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     attachment: WorkspaceAttachment,
     cwd: string
   ): PendingShellAdmission | undefined => {
+    const resolvedRaw = resolve(cwd)
+    const rawIndex = pendingShellAdmissions.findIndex(
+      entry =>
+        entry.attachment === attachment &&
+        entry.rawCwd === entry.cwd &&
+        entry.rawCwd === resolvedRaw
+    )
+    if (rawIndex !== -1) {
+      const [matched] = pendingShellAdmissions.splice(rawIndex, 1)
+      return matched
+    }
     let resolvedCwd: string
     try {
       resolvedCwd = canonicalShellCwd(cwd)
@@ -1557,6 +1569,7 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
               }
               pendingShellAdmissions.push({
                 toolCallId: event.toolCallId,
+                rawCwd: resolve(context.cwd),
                 cwd,
                 attachment: writer.attachment,
                 execution,

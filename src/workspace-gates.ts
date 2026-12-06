@@ -135,7 +135,7 @@ const decodeProtocolMarker = Schema.decodeUnknownSync(
   Schema.fromJsonString(Schema.Struct({ namespaceId: WorkspaceId }))
 )
 
-const holdLock = (lock: {
+interface LockSpec {
   readonly path: string
   readonly name: 'Checkout lock' | 'Dev storage lock'
   readonly waitMs: number
@@ -144,7 +144,9 @@ const holdLock = (lock: {
   readonly mismatch: string
   readonly busy: string
   readonly releaseFailure: string
-}): GateRelease => {
+}
+
+const tryHoldLock = (lock: LockSpec): GateRelease | 'missing' => {
   if (activeSqlTransactions > 0)
     unavailable(
       `Lock order violation: cannot acquire ${lock.name.toLowerCase()} inside an active SQLite transaction`
@@ -154,8 +156,7 @@ const holdLock = (lock: {
     const acquired = native().flockAcquire(lock.path, !lock.exclusive, lock.waitMs, false)
     if (!acquired.ok) {
       if (acquired.kind === 'busy') blocked(lock.busy)
-      if (acquired.kind === 'missing')
-        unavailable(`Cannot acquire ${lock.name.toLowerCase()} ${lock.path}: file is missing`)
+      if (acquired.kind === 'missing') return 'missing'
       unavailable(`Unsafe ${lock.name.toLowerCase()}: ${lock.path}`)
     }
     ;({ fd } = acquired)
@@ -196,6 +197,13 @@ const holdLock = (lock: {
     if (cause instanceof WorkspaceError) throw cause
     unavailable(`Cannot acquire ${lock.name.toLowerCase()} ${lock.path}: ${errorText(cause)}`)
   }
+}
+
+const holdLock = (lock: LockSpec): GateRelease => {
+  const held = tryHoldLock(lock)
+  if (held === 'missing')
+    unavailable(`Cannot acquire ${lock.name.toLowerCase()} ${lock.path}: file is missing`)
+  return held
 }
 
 export const createProtocolLock = (path: string, namespaceId: WorkspaceId): void =>
@@ -249,8 +257,8 @@ const gateDirectory = (
   key: string
 ): string => {
   const directory = join(paths.gates, family, key)
-  privateDirectory(join(paths.gates, family), true)
-  privateDirectory(directory, true)
+  privateDirectory(join(paths.gates, family), true, false)
+  privateDirectory(directory, true, false)
   return directory
 }
 
@@ -288,22 +296,10 @@ const acquireGate = (
     busy: `${LOCK_NAME[identity.kind]} lock is busy: ${identity.path}`,
     releaseFailure: `Cannot close checkout lock ${path}`,
   }
-  if (lstatIfExists(path) === undefined) publishMarkerFile(path, expectedMarker, false)
-  try {
-    return holdLock(lockSpec)
-  } catch (cause) {
-    if (cause instanceof WorkspaceError && cause.outcome === 'unavailable') {
-      let missing = false
-      try {
-        missing = lstatIfExists(path) === undefined
-      } catch {}
-      if (missing) {
-        publishMarkerFile(path, expectedMarker, false)
-        return holdLock(lockSpec)
-      }
-    }
-    throw cause
-  }
+  const first = tryHoldLock(lockSpec)
+  if (first !== 'missing') return first
+  publishMarkerFile(path, expectedMarker, false)
+  return holdLock(lockSpec)
 }
 
 export interface PathGates {
@@ -352,10 +348,15 @@ export const acquirePathGates = (
 export const acquireConversationFileGate = (
   paths: AuthorityPaths,
   path: string,
-  exclusive: boolean
+  exclusive: boolean,
+  alreadyCanonical = false
 ): GateRelease => {
-  const info = lstatIfExists(path)
-  const canonical = conversationFileSlot(path, info?.isSymbolicLink() === true ? undefined : info)
+  const canonical = alreadyCanonical
+    ? path
+    : (() => {
+        const info = lstatIfExists(path)
+        return conversationFileSlot(path, info?.isSymbolicLink() === true ? undefined : info)
+      })()
   const key = hash(`conversation-file:${canonical}`)
   const directory = gateDirectory(paths, 'paths', key)
   return acquireGate(join(directory, 'use.lock'), { kind: 'use', path: canonical, key }, exclusive)
@@ -457,10 +458,10 @@ export const acquireConversationPresence = (
   }
 }
 
-const gateHeld = (path: string, identity: GateIdentity): boolean => {
+const gateHeld = (path: string, identity: GateIdentity, shared = true): boolean => {
   let probe: 'held' | 'free' | 'missing' | 'unsafe' | 'mismatch'
   try {
-    probe = native().flockProbe(path, true, gateMarkerText(identity))
+    probe = native().flockProbe(path, shared, gateMarkerText(identity))
   } catch (cause) {
     try {
       if (lstatIfExists(path) === undefined) return false
@@ -472,6 +473,17 @@ const gateHeld = (path: string, identity: GateIdentity): boolean => {
   if (probe === 'unsafe') return unavailable(`Unsafe checkout lock: ${path}`)
   if (probe === 'mismatch') return requireReview(`Lock no longer matches the real path: ${path}`)
   return false
+}
+export const conversationFileHeld = (
+  paths: AuthorityPaths,
+  canonicalSessionFile: string
+): boolean => {
+  const key = hash(`conversation-file:${canonicalSessionFile}`)
+  return gateHeld(
+    join(paths.gates, 'paths', key, 'use.lock'),
+    { kind: 'use', path: canonicalSessionFile, key },
+    false
+  )
 }
 export const incarnationHeld = (paths: AuthorityPaths, incarnation: WorkspaceId): boolean =>
   gateHeld(incarnationGate(paths, incarnation), incarnationIdentity(incarnation))

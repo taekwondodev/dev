@@ -4,7 +4,9 @@ import type { WorkspaceConversation } from './workspace-domain.ts'
 import {
   acquireConversationGate,
   acquireConversationFileGate,
+  conversationFileHeld,
   conversationPresent,
+  type GateRelease,
 } from './workspace-gates.ts'
 import { getAllBindings, openOperations } from './workspace-records.ts'
 import { rows, textField } from './workspace-sqlite.ts'
@@ -75,6 +77,7 @@ const holdConversationGates = <A>(
   const releaseFile = acquireConversationFileGate(
     authority.paths,
     conversation.conversation.sessionFile,
+    true,
     true
   )
   try {
@@ -94,16 +97,10 @@ export const conversationInUse = (
   conversation: ConversationIdentity
 ): boolean => {
   try {
-    const releaseFile = acquireConversationFileGate(
-      authority.paths,
-      conversation.conversation.sessionFile,
-      true
+    return (
+      conversationFileHeld(authority.paths, conversation.conversation.sessionFile) ||
+      conversationPresent(authority.paths, conversation.identity)
     )
-    try {
-      return conversationPresent(authority.paths, conversation.identity)
-    } finally {
-      releaseFile()
-    }
   } catch {
     return true
   }
@@ -125,24 +122,83 @@ export const withDisposableConversation = <A>(
   }
 }
 
+const DISPOSAL_CHUNK_SIZE = 32
+
 export const withBatchedDisposableConversations = (
   authority: WorkspaceAuthority,
   dataHome: string,
   run: (
-    dispose: <A>(conversation: WorkspaceConversation, admitted: () => A) => A | undefined
+    disposeIdentities: <T extends { readonly identity: ConversationIdentity }>(
+      candidates: readonly T[],
+      admitted: (disposable: readonly T[]) => void
+    ) => void
   ) => void
 ): void => {
   const releaseInventory = holdConversationInventory(authority, dataHome, 'removal')
   try {
     let facts = retentionFacts(authority)
-    run((conversation, admitted) => {
-      const normalized = conversationRecord(conversation)
-      if (facts.retains(normalized)) return undefined
-      return holdConversationGates(authority, normalized, () => {
-        facts = retentionFacts(authority)
-        return facts.retains(normalized) ? undefined : admitted()
-      })
-    })
+    const disposeIdentities = <T extends { readonly identity: ConversationIdentity }>(
+      candidates: readonly T[],
+      admitted: (disposable: readonly T[]) => void
+    ): void => {
+      for (let offset = 0; offset < candidates.length; offset += DISPOSAL_CHUNK_SIZE) {
+        const chunk = candidates.slice(offset, offset + DISPOSAL_CHUNK_SIZE)
+        const locked: { readonly item: T; readonly release: GateRelease }[] = []
+        try {
+          for (const item of chunk) {
+            if (facts.retains(item.identity)) continue
+            let releaseFile: GateRelease | undefined
+            let releaseConversation: GateRelease | undefined
+            try {
+              releaseFile = acquireConversationFileGate(
+                authority.paths,
+                item.identity.conversation.sessionFile,
+                true,
+                true
+              )
+              releaseConversation = acquireConversationGate(
+                authority.paths,
+                item.identity.identity,
+                0
+              )
+            } catch {
+              try {
+                releaseConversation?.()
+              } catch {}
+              try {
+                releaseFile?.()
+              } catch {}
+              continue
+            }
+            const fileGate = releaseFile
+            const convGate = releaseConversation
+            locked.push({
+              item,
+              release: () => {
+                try {
+                  convGate()
+                } finally {
+                  fileGate()
+                }
+              },
+            })
+          }
+          if (locked.length === 0) continue
+          facts = retentionFacts(authority)
+          const disposable = locked
+            .filter(entry => !facts.retains(entry.item.identity))
+            .map(entry => entry.item)
+          if (disposable.length > 0) admitted(disposable)
+        } finally {
+          for (let i = locked.length - 1; i >= 0; i -= 1) {
+            try {
+              locked[i]?.release()
+            } catch {}
+          }
+        }
+      }
+    }
+    run(disposeIdentities)
   } finally {
     releaseInventory()
   }
