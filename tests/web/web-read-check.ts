@@ -304,6 +304,24 @@ const anchor = document.createElement("a"); anchor.href = "/attachment"; anchor.
         800
       )
       return
+    case '/worker-slow.html':
+      return reply(
+        200,
+        'text/html',
+        `<!doctype html><html><head><title>Worker Slow</title></head><body><main id="root">loading</main><script>
+const worker = new Worker('/worker-slow.js')
+worker.onmessage = event => { document.getElementById('root').innerHTML = '<h1>Worker Slow Done</h1><p>' + event.data + '</p>' }
+</script></body></html>`
+      )
+    case '/worker-slow.js':
+      return reply(
+        200,
+        'text/javascript',
+        `fetch('/worker-slow-data').then(r => r.text()).then(text => postMessage(text))`
+      )
+    case '/worker-slow-data':
+      setTimeout(() => reply(200, 'text/plain', 'WORKER-SLOW-PAYLOAD-OK'), 120)
+      return
     case '/slow-doc.md': {
       inFlight += 1
       maxInFlight = Math.max(maxInFlight, inFlight)
@@ -1118,6 +1136,293 @@ try {
       assert.equal(existsSync(stalePath), false, 'stale destination entries were pruned')
     }
   )
+  await claim(
+    'interrupting a blocked profile refresh terminates the stuck worker, releases the lock, and lets another refresh succeed immediately on a fresh worker',
+    async () => {
+      const cancelSource = join(fixture, 'profile-cancel-source')
+      const cancelHome = join(fixture, 'profile-cancel-home')
+      const cancelSourceProfile = join(cancelSource, 'Default')
+      mkdirSync(join(cancelSourceProfile, 'Network'), { recursive: true })
+      mkdirSync(cancelHome, { mode: 0o700 })
+      writeFileSync(
+        join(cancelSource, 'Local State'),
+        JSON.stringify({ profile: { last_used: 'Default' } })
+      )
+      const cancelCookies = join(cancelSourceProfile, 'Network', 'Cookies')
+      const initDb = new DatabaseSync(cancelCookies)
+      try {
+        initDb.exec('CREATE TABLE cookies(name TEXT, value TEXT)')
+      } finally {
+        initDb.close()
+      }
+      const otherSource = join(fixture, 'profile-cancel-other-source')
+      const otherHome = join(fixture, 'profile-cancel-other-home')
+      const otherSourceProfile = join(otherSource, 'Default')
+      mkdirSync(join(otherSourceProfile, 'Network'), { recursive: true })
+      mkdirSync(otherHome, { mode: 0o700 })
+      writeFileSync(
+        join(otherSource, 'Local State'),
+        JSON.stringify({ profile: { last_used: 'Default' } })
+      )
+      const otherDb = new DatabaseSync(join(otherSourceProfile, 'Network', 'Cookies'))
+      try {
+        otherDb.exec('CREATE TABLE cookies(name TEXT, value TEXT)')
+      } finally {
+        otherDb.close()
+      }
+      const owner = makeBrowserProfileOwner({
+        dataHome: cancelHome,
+        sourceUserData: cancelSource,
+        chromeExecutables: [chrome ?? process.execPath],
+      })
+      const otherOwner = makeBrowserProfileOwner({
+        dataHome: otherHome,
+        sourceUserData: otherSource,
+        chromeExecutables: [chrome ?? process.execPath],
+      })
+      const warm = await Effect.runPromise(owner.acquire(Date.now()))
+      warm.release()
+      const holder = new DatabaseSync(cancelCookies)
+      holder.exec('BEGIN EXCLUSIVE')
+      try {
+        holder.exec("INSERT INTO cookies VALUES ('k', 'v')")
+        const interrupted = await Effect.runPromise(
+          Effect.timeoutOption(owner.acquire(Date.now() + 1), Duration.millis(120))
+        )
+        assert.equal(
+          interrupted._tag,
+          'None',
+          'blocked refresh was interrupted before SQLite timeout'
+        )
+        const whileLocked = await Effect.runPromise(owner.status)
+        assert.equal(whileLocked.inUse, false, 'interrupted refresh released the profile lock')
+        assert.equal(whileLocked.copy?.complete, false, 'interrupted refresh stayed incomplete')
+        const parallelFresh = await Effect.runPromise(
+          Effect.timeoutOption(otherOwner.acquire(Date.now() + 2), Duration.millis(500))
+        )
+        assert.equal(
+          parallelFresh._tag,
+          'Some',
+          'another refresh succeeded immediately on a fresh worker while the original DB stayed locked'
+        )
+        if (parallelFresh._tag === 'Some') parallelFresh.value.release()
+      } finally {
+        holder.exec('ROLLBACK')
+        holder.close()
+      }
+      assert.equal(
+        (await Effect.runPromise(owner.status)).copy?.complete,
+        false,
+        'rolled-back cancelled copy remained incomplete until explicitly refreshed'
+      )
+      const recovered = await Effect.runPromise(owner.acquire(Date.now() + 3))
+      recovered.release()
+      assert.equal(
+        (await Effect.runPromise(owner.status)).copy?.complete,
+        true,
+        'next refresh succeeded on a fresh worker after cancellation'
+      )
+    }
+  )
+  await claim(
+    'prewarmed render host claims isolated spare targets, uses fast-path post without Runtime.enable, and closes unused spares on shutdown',
+    async () => {
+      const sent: { method: string; params: unknown; sessionId: string | undefined }[] = []
+      const posted: { method: string; params: unknown; sessionId: string | undefined }[] = []
+      let targetSeq = 0
+      const spareOneReady = await Effect.runPromise(Deferred.make<void>())
+      const spareThreeReady = await Effect.runPromise(Deferred.make<void>())
+      const closed = await Effect.runPromise(Deferred.make<void, BrowserError>())
+      let listener:
+        | ((event: {
+            readonly method: string
+            readonly sessionId: string | undefined
+            readonly params: unknown
+          }) => void)
+        | undefined
+      const cdp: CdpClient = {
+        closed,
+        subscribe: fn => {
+          listener = fn
+          return () => {
+            listener = undefined
+          }
+        },
+        post: (method, params = {}, sessionId) => {
+          posted.push({ method, params, sessionId })
+        },
+        send: (method, params = {}, sessionId) => {
+          sent.push({ method, params, sessionId })
+          if (method === 'Target.createTarget') {
+            targetSeq += 1
+            return Effect.succeed({ targetId: `spare-t-${targetSeq}` })
+          }
+          if (method === 'Target.attachToTarget') {
+            const targetId =
+              typeof params === 'object' && params !== null && 'targetId' in params
+                ? String(params.targetId)
+                : 'unknown'
+            const attachedSession = `spare-s-${targetId}`
+            queueMicrotask(() => {
+              listener?.({
+                method: 'Target.attachedToTarget',
+                sessionId: undefined,
+                params: {
+                  sessionId: attachedSession,
+                  waitingForDebugger: false,
+                  targetInfo: { targetId, type: 'page' },
+                },
+              })
+            })
+            return Effect.succeed({ sessionId: attachedSession })
+          }
+          if (method === 'Network.enable') {
+            if (sessionId === 'spare-s-spare-t-1')
+              queueMicrotask(() => Deferred.doneUnsafe(spareOneReady, Exit.void))
+            if (sessionId === 'spare-s-spare-t-3')
+              queueMicrotask(() => Deferred.doneUnsafe(spareThreeReady, Exit.void))
+            return Effect.void
+          }
+          if (method === 'Page.navigate') {
+            const sid = sessionId ?? ''
+            const tid = sid.replace('spare-s-', '')
+            queueMicrotask(() => {
+              listener?.({
+                method: 'Fetch.requestPaused',
+                sessionId: sid,
+                params: {
+                  requestId: `req-doc-${tid}`,
+                  frameId: tid,
+                  resourceType: 'Document',
+                  request: { url: 'https://fast.example.com/index' },
+                },
+              })
+              listener?.({
+                method: 'Fetch.requestPaused',
+                sessionId: sid,
+                params: {
+                  requestId: `req-img-${tid}`,
+                  frameId: tid,
+                  resourceType: 'Image',
+                  request: { url: 'https://fast.example.com/logo.png' },
+                },
+              })
+              listener?.({
+                method: 'Fetch.requestPaused',
+                sessionId: sid,
+                params: {
+                  requestId: `req-cred-${tid}`,
+                  frameId: tid,
+                  resourceType: 'Fetch',
+                  request: { url: 'https://user:pw@fast.example.com/secret' },
+                },
+              })
+              listener?.({ method: 'Page.loadEventFired', sessionId: sid, params: {} })
+            })
+            return Effect.succeed({})
+          }
+          if (method === 'Runtime.evaluate')
+            return Effect.succeed({
+              result: {
+                value: {
+                  url: 'https://fast.example.com/index',
+                  title: 'Fast',
+                  html: '<html><body>fast</body></html>',
+                  truncated: false,
+                },
+              },
+            })
+          if (method === 'Target.closeTarget') {
+            const targetId =
+              typeof params === 'object' && params !== null && 'targetId' in params
+                ? String(params.targetId)
+                : 'unknown'
+            queueMicrotask(() => {
+              listener?.({
+                method: 'Target.detachedFromTarget',
+                sessionId: undefined,
+                params: { sessionId: `spare-s-${targetId}` },
+              })
+            })
+          }
+          return Effect.void
+        },
+      }
+      const [first, second] = await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const scope = yield* Effect.scope
+            const policy = makeRenderSubrequestPolicy(() => Effect.succeed('93.184.216.34'), scope)
+            const host = yield* makeRenderHost({ cdp, pid: 1 }, policy, { prewarm: true })
+            yield* Effect.timeout(Deferred.await(spareOneReady), Duration.seconds(2))
+            assert.equal(
+              targetSeq,
+              1,
+              'host prewarmed one spare target before the first render started'
+            )
+            const a = yield* host.render('https://fast.example.com/index', {
+              timeout: Duration.seconds(2),
+              maxHtmlChars: 1000,
+            })
+            const b = yield* host.render('https://fast.example.com/index', {
+              timeout: Duration.seconds(2),
+              maxHtmlChars: 1000,
+            })
+            yield* Effect.timeout(Deferred.await(spareThreeReady), Duration.seconds(2))
+            return [a, b] as const
+          })
+        )
+      )
+      assert.equal(first.blockedRequests, 1)
+      assert.equal(second.blockedRequests, 1)
+      assert.equal(
+        sent.filter(call => call.method === 'Runtime.enable').length,
+        0,
+        'enablePage does not send unused Runtime.enable'
+      )
+      assert.equal(
+        sent.filter(call => call.method === 'Target.detachFromTarget').length,
+        0,
+        'prewarmed spares are never prematurely detached'
+      )
+      assert.equal(
+        sent.filter(
+          call => call.method === 'Fetch.continueRequest' || call.method === 'Fetch.failRequest'
+        ).length,
+        0,
+        'Fetch responses bypassed cdp.send when cdp.post was available'
+      )
+      const navigatedSessions = sent
+        .filter(call => call.method === 'Page.navigate')
+        .map(call => call.sessionId)
+      assert.deepEqual(
+        navigatedSessions,
+        ['spare-s-spare-t-1', 'spare-s-spare-t-2'],
+        'consecutive renders claimed distinct prewarmed targets'
+      )
+      assert.ok(
+        posted.some(call => call.method === 'Fetch.continueRequest') &&
+          posted.some(call => call.method === 'Fetch.failRequest'),
+        'Fetch.requestPaused used fire-and-forget cdp.post'
+      )
+      assert.equal(targetSeq, 3, 'two rendered targets plus one unused spare were created')
+      const createdTargets = new Set(['spare-t-1', 'spare-t-2', 'spare-t-3'])
+      const closedTargets = new Set(
+        sent
+          .filter(call => call.method === 'Target.closeTarget')
+          .map(call =>
+            typeof call.params === 'object' && call.params !== null && 'targetId' in call.params
+              ? String(call.params.targetId)
+              : ''
+          )
+      )
+      assert.deepEqual(
+        closedTargets,
+        createdTargets,
+        'every created target including the unused spare was closed cleanly on shutdown'
+      )
+    }
+  )
 
   if (chrome === undefined) {
     await claim(
@@ -1656,6 +1961,19 @@ try {
           seen.filter(item => item.url === '/forbidden.html').length,
           2,
           'one static fetch and one browser load'
+        )
+      }
+    )
+    await claim(
+      'a dedicated worker fetch slower than the post-load quiet window is awaited through worker network tracking',
+      async () => {
+        seen.length = 0
+        const slice = renderedOf(await read(reader, { url: `${origin}/worker-slow.html` }))
+        assert.match(slice.text, /Worker Slow Done/)
+        assert.match(slice.text, /WORKER-SLOW-PAYLOAD-OK/)
+        assert.ok(
+          seen.some(item => item.url === '/worker-slow-data'),
+          'the delayed worker fetch completed before snapshot'
         )
       }
     )

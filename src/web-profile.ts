@@ -132,53 +132,128 @@ const native = <A>(operation: () => A): Effect.Effect<A, BrowserProfileError> =>
     },
   })
 
+const PROFILE_WORKER_IDLE_MS = 30_000
+
 interface RefreshWorkerReply {
+  readonly id: number
   readonly ok: boolean
   readonly result?: RefreshOutput
   readonly reason?: BrowserProfileError['reason']
   readonly message?: string
 }
 
+interface PendingRefresh {
+  readonly succeed: (result: RefreshOutput) => void
+  readonly fail: (error: BrowserProfileError) => void
+}
+
+interface ProfileWorkerState {
+  readonly worker: WorkerThreads.Worker
+  readonly pending: Map<number, PendingRefresh>
+}
+
+let profileWorkerState: ProfileWorkerState | undefined
+let profileWorkerIdle: ReturnType<typeof setTimeout> | undefined
+let nextRefreshId = 0
+
+const clearProfileWorkerIdle = (): void => {
+  if (profileWorkerIdle !== undefined) {
+    clearTimeout(profileWorkerIdle)
+    profileWorkerIdle = undefined
+  }
+}
+
+const scheduleProfileWorkerIdle = (state: ProfileWorkerState): void => {
+  if (profileWorkerState !== state) return
+  clearProfileWorkerIdle()
+  if (state.pending.size > 0) return
+  state.worker.unref()
+  profileWorkerIdle = setTimeout(() => {
+    profileWorkerIdle = undefined
+    if (profileWorkerState !== state || state.pending.size > 0) return
+    profileWorkerState = undefined
+    void state.worker.terminate()
+  }, PROFILE_WORKER_IDLE_MS)
+  profileWorkerIdle.unref()
+}
+
+const dropProfileWorker = (state: ProfileWorkerState, error: BrowserProfileError): void => {
+  if (profileWorkerState === state) {
+    profileWorkerState = undefined
+    clearProfileWorkerIdle()
+  }
+  for (const [id, waiter] of state.pending) {
+    state.pending.delete(id)
+    waiter.fail(error)
+  }
+}
+
+const getProfileWorker = (): ProfileWorkerState => {
+  if (profileWorkerState !== undefined) return profileWorkerState
+  const threads: typeof WorkerThreads = process.getBuiltinModule('node:worker_threads')
+  const worker = new threads.Worker(runtimeEntryUrl('web-profile-worker'), {
+    env: withNativeAddon(process.env),
+  })
+  const state: ProfileWorkerState = { worker, pending: new Map() }
+  worker.on('message', (reply: RefreshWorkerReply) => {
+    const waiter = state.pending.get(reply.id)
+    if (waiter === undefined) return
+    state.pending.delete(reply.id)
+    if (reply.ok && reply.result !== undefined) waiter.succeed(reply.result)
+    else waiter.fail(fail(reply.reason ?? 'storage', reply.message ?? 'Chrome profile copy failed'))
+    scheduleProfileWorkerIdle(state)
+  })
+  worker.on('error', cause => {
+    dropProfileWorker(state, fail('storage', `Chrome profile copy failed: ${errorText(cause)}`))
+  })
+  worker.on('exit', code => {
+    if (state.pending.size > 0)
+      dropProfileWorker(
+        state,
+        fail('storage', `Chrome profile copy helper exited unexpectedly (${code})`)
+      )
+    else if (profileWorkerState === state) {
+      profileWorkerState = undefined
+      clearProfileWorkerIdle()
+    }
+  })
+  worker.unref()
+  profileWorkerState = state
+  return state
+}
+
 const refreshProfileCopyAsync = (
   input: RefreshInput
 ): Effect.Effect<RefreshOutput, BrowserProfileError> =>
   Effect.callback<RefreshOutput, BrowserProfileError>(resume => {
-    const threads: typeof WorkerThreads = process.getBuiltinModule('node:worker_threads')
-    let worker: WorkerThreads.Worker
+    let state: ProfileWorkerState
     try {
-      worker = new threads.Worker(runtimeEntryUrl('web-profile-worker'), {
-        workerData: input,
-        env: withNativeAddon(process.env),
-      })
+      state = getProfileWorker()
     } catch (cause) {
       resume(Effect.fail(fail('storage', `Chrome profile copy failed: ${errorText(cause)}`)))
       return
     }
-    let settled = false
-    const finish = (effect: Effect.Effect<RefreshOutput, BrowserProfileError>) => {
-      if (settled) return
-      settled = true
-      resume(effect)
+    clearProfileWorkerIdle()
+    state.worker.ref()
+    nextRefreshId += 1
+    const id = nextRefreshId
+    state.pending.set(id, {
+      succeed: result => resume(Effect.succeed(result)),
+      fail: error => resume(Effect.fail(error)),
+    })
+    try {
+      state.worker.postMessage({ id, input }, [])
+    } catch (cause) {
+      state.pending.delete(id)
+      scheduleProfileWorkerIdle(state)
+      resume(Effect.fail(fail('storage', `Chrome profile copy failed: ${errorText(cause)}`)))
+      return
     }
-    worker.once('message', (reply: RefreshWorkerReply) => {
-      if (reply.ok && reply.result !== undefined) finish(Effect.succeed(reply.result))
-      else
-        finish(
-          Effect.fail(
-            fail(reply.reason ?? 'storage', reply.message ?? 'Chrome profile copy failed')
-          )
-        )
+    return Effect.suspend(() => {
+      if (!state.pending.delete(id)) return Effect.void
+      dropProfileWorker(state, fail('storage', 'Chrome profile copy was cancelled'))
+      return Effect.ignore(Effect.promise(() => state.worker.terminate()))
     })
-    worker.once('error', cause => {
-      finish(Effect.fail(fail('storage', `Chrome profile copy failed: ${errorText(cause)}`)))
-    })
-    worker.once('exit', code => {
-      if (!settled)
-        finish(
-          Effect.fail(fail('storage', `Chrome profile copy helper exited unexpectedly (${code})`))
-        )
-    })
-    return Effect.ignore(Effect.promise(() => worker.terminate()))
   })
 
 export const makeBrowserProfileOwner = (options: BrowserProfileOptions): BrowserProfileOwner => {

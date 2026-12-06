@@ -69,36 +69,50 @@ const forbiddenHostSuffixes = ['localhost', 'local', 'internal', 'localdomain', 
 
 const normalizedHost = (host: string): string => bracketless(host).toLowerCase().replace(/\.+$/, '')
 
+export type UrlValidationResult =
+  | { readonly ok: true; readonly url: URL }
+  | { readonly ok: false; readonly error: WebNetworkError }
+
+export const validateUrlSync = (input: string): UrlValidationResult => {
+  let url: URL
+  try {
+    url = new URL(input)
+  } catch {
+    return { ok: false, error: refuse('url', `Not an absolute URL: ${input}`) }
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:')
+    return {
+      ok: false,
+      error: refuse('url', `Only http and https destinations are read; refused ${url.protocol}`),
+    }
+  if (url.username !== '' || url.password !== '')
+    return { ok: false, error: refuse('url', 'URLs carrying credentials are refused') }
+  const host = normalizedHost(url.hostname)
+  if (host === '') return { ok: false, error: refuse('url', 'The URL names no host') }
+  const literal = isIP(host) !== 0
+  if (literal && !isPublicAddress(host))
+    return {
+      ok: false,
+      error: refuse('destination', `Non-public address refused before connecting: ${host}`),
+    }
+  const last = host.split('.').at(-1) ?? ''
+  if (
+    !literal &&
+    (forbiddenHostSuffixes.some(suffix => host === suffix || host.endsWith(`.${suffix}`)) ||
+      /^\d+$/.test(last))
+  )
+    return {
+      ok: false,
+      error: refuse('destination', `Non-public host name refused: ${host}`),
+    }
+  url.hash = ''
+  return { ok: true, url }
+}
+
 export const validateUrl = (input: string): Effect.Effect<URL, WebNetworkError> =>
   Effect.suspend(() => {
-    let url: URL
-    try {
-      url = new URL(input)
-    } catch {
-      return Effect.fail(refuse('url', `Not an absolute URL: ${input}`))
-    }
-    if (url.protocol !== 'http:' && url.protocol !== 'https:')
-      return Effect.fail(
-        refuse('url', `Only http and https destinations are read; refused ${url.protocol}`)
-      )
-    if (url.username !== '' || url.password !== '')
-      return Effect.fail(refuse('url', 'URLs carrying credentials are refused'))
-    const host = normalizedHost(url.hostname)
-    if (host === '') return Effect.fail(refuse('url', 'The URL names no host'))
-    const literal = isIP(host) !== 0
-    if (literal && !isPublicAddress(host))
-      return Effect.fail(
-        refuse('destination', `Non-public address refused before connecting: ${host}`)
-      )
-    const last = host.split('.').at(-1) ?? ''
-    if (
-      !literal &&
-      (forbiddenHostSuffixes.some(suffix => host === suffix || host.endsWith(`.${suffix}`)) ||
-        /^\d+$/.test(last))
-    )
-      return Effect.fail(refuse('destination', `Non-public host name refused: ${host}`))
-    url.hash = ''
-    return Effect.succeed(url)
+    const result = validateUrlSync(input)
+    return result.ok ? Effect.succeed(result.url) : Effect.fail(result.error)
   })
 
 const DNS_TIMEOUT = Duration.seconds(10)
