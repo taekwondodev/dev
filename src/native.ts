@@ -412,14 +412,18 @@ export const ensureNative = (): string => {
   if (!isTrustedRegularBinary(artifact)) {
     mkdirSync(artifactDirectory, { recursive: true, mode: 0o700 })
     const temporary = join(artifactDirectory, `.${name}.${randomUUID()}.tmp`)
+    let renamed = false
     try {
       compile(include, temporary)
       chmodSync(temporary, 0o700)
       renameSync(temporary, artifact)
+      renamed = true
     } finally {
-      try {
-        rmSync(temporary, { force: true })
-      } catch {}
+      if (!renamed) {
+        try {
+          rmSync(temporary, { force: true })
+        } catch {}
+      }
     }
   }
   resolvedAddonPath = artifact

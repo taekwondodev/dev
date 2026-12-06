@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import {
   closeSync,
   constants,
+  fstatSync,
   lstatSync,
   openSync,
   readFileSync,
@@ -45,12 +46,20 @@ export interface PendingUpdate {
 }
 
 const readTextFile = (path: string): string | undefined => {
+  let fd: number | undefined
   try {
-    const info = lstatSync(path)
-    if (!info.isFile() || info.isSymbolicLink()) return undefined
-    return readFileSync(path, 'utf8')
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    const info = fstatSync(fd)
+    if (!info.isFile()) return undefined
+    return readFileSync(fd, 'utf8')
   } catch {
     return undefined
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {}
+    }
   }
 }
 
@@ -113,6 +122,7 @@ const writeRecord = (dataHome: string, record: UpdateCheckRecord): void => {
     const target = join(dataHome, UPDATE_CHECK_FILE)
     const temporary = join(dataHome, `${UPDATE_CHECK_FILE}.${randomUUID()}.tmp`)
     let fd: number | undefined
+    let renamed = false
     try {
       fd = openSync(
         temporary,
@@ -123,11 +133,51 @@ const writeRecord = (dataHome: string, record: UpdateCheckRecord): void => {
       closeSync(fd)
       fd = undefined
       renameSync(temporary, target)
+      renamed = true
     } finally {
       if (fd !== undefined) closeSync(fd)
-      rmSync(temporary, { force: true })
+      if (!renamed) rmSync(temporary, { force: true })
     }
   } catch {}
+}
+
+export interface UpdateCheckStatus {
+  readonly pending: PendingUpdate | undefined
+  readonly due: boolean
+}
+
+const pendingFromRecord = (
+  localSha: string,
+  record: UpdateCheckRecord | undefined
+): PendingUpdate | undefined => {
+  if (record === undefined || !record.updateAvailable) return undefined
+  if (record.remoteSha === undefined || !COMMIT_SHA.test(record.remoteSha)) return undefined
+  if (record.localHead !== localSha || record.remoteSha === localSha) return undefined
+  return { localSha, remoteSha: record.remoteSha }
+}
+
+const dueFromRecord = (
+  localSha: string,
+  record: UpdateCheckRecord | undefined,
+  now: number
+): boolean => {
+  if (record === undefined || record.localHead !== localSha) return true
+  const age = now - record.checkedAt
+  return !(age >= -FUTURE_CLOCK_SKEW_MS && age < UPDATE_CHECK_INTERVAL_MS)
+}
+
+export const inspectUpdateCheck = (
+  dataHome: string,
+  now: number = Date.now(),
+  installationRoot: string = INSTALLATION_ROOT
+): UpdateCheckStatus => {
+  const localSha = readMainHead(installationRoot)
+  if (localSha === undefined) return { pending: undefined, due: false }
+  const record = readRecord(dataHome)
+  return {
+    pending: pendingFromRecord(localSha, record),
+    due: dueFromRecord(localSha, record, now),
+  }
 }
 
 export const readPendingUpdate = (
@@ -136,11 +186,7 @@ export const readPendingUpdate = (
 ): PendingUpdate | undefined => {
   const localSha = readMainHead(installationRoot)
   if (localSha === undefined) return undefined
-  const record = readRecord(dataHome)
-  if (record === undefined || !record.updateAvailable) return undefined
-  if (record.remoteSha === undefined || !COMMIT_SHA.test(record.remoteSha)) return undefined
-  if (record.localHead !== localSha || record.remoteSha === localSha) return undefined
-  return { localSha, remoteSha: record.remoteSha }
+  return pendingFromRecord(localSha, readRecord(dataHome))
 }
 
 export const isUpdateCheckDue = (
@@ -150,10 +196,7 @@ export const isUpdateCheckDue = (
 ): boolean => {
   const localSha = readMainHead(installationRoot)
   if (localSha === undefined) return false
-  const record = readRecord(dataHome)
-  if (record === undefined || record.localHead !== localSha) return true
-  const age = now - record.checkedAt
-  return !(age >= -FUTURE_CLOCK_SKEW_MS && age < UPDATE_CHECK_INTERVAL_MS)
+  return dueFromRecord(localSha, readRecord(dataHome), now)
 }
 
 export const recordUpToDateUpdateCheck = (

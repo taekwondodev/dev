@@ -3,9 +3,7 @@ import {
   closeSync,
   constants,
   fstatSync,
-  lstatSync,
   openSync,
-  readdirSync,
   readFileSync,
   readSync,
   realpathSync,
@@ -22,6 +20,7 @@ import * as Schema from 'effect/Schema'
 import type * as Pi from '@earendil-works/pi-coding-agent'
 import { INSTALLATION_ROOT } from './installation-root.ts'
 import { errorText } from './error-text.ts'
+import { native } from './native.ts'
 
 export type PiApi = typeof Pi
 
@@ -231,26 +230,20 @@ const readSessionHeaderForDiscovery = (filePath: string): SessionHeaderCandidate
 const findMostRecentSessionPath = (sessionsPath: string, cwd: string): string | undefined => {
   const resolvedDir = resolve(sessionsPath)
   const resolvedCwd = cwd.length > 0 ? resolve(cwd) : undefined
-  let entries: string[]
+  const addon = native()
+  let names: readonly string[]
+  let mtimesMs: Float64Array
   try {
-    entries = readdirSync(resolvedDir)
+    ;({ names, mtimesMs } = addon.listRegularFilesMtime(resolvedDir, '.jsonl'))
   } catch {
     return undefined
   }
-  const files: { readonly path: string; readonly mtime: number }[] = []
-  for (const name of entries) {
-    if (!name.endsWith('.jsonl')) continue
+  const order = names.map((_, index) => index)
+  order.sort((left, right) => (mtimesMs[right] ?? 0) - (mtimesMs[left] ?? 0))
+  for (const index of order) {
+    const name = names[index]
+    if (name === undefined) continue
     const path = join(resolvedDir, name)
-    try {
-      const info = lstatSync(path)
-      if (!info.isFile()) continue
-      files.push({ path, mtime: info.mtimeMs })
-    } catch {
-      continue
-    }
-  }
-  files.sort((left, right) => right.mtime - left.mtime)
-  for (const { path } of files) {
     const header = readSessionHeaderForDiscovery(path)
     if (header === null) continue
     if (resolvedCwd === undefined) return path

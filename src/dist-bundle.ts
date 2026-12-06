@@ -1,13 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import {
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readdirSync,
-  renameSync,
-  rmSync,
-  statSync,
-} from 'node:fs'
+import { lstatSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { INSTALLATION_ROOT } from './installation-root.ts'
 
@@ -45,7 +37,11 @@ export const distSourceDigest = (root: string = INSTALLATION_ROOT): string => {
     .update(process.arch)
   hashFileStamp(hash, 'package.json', join(root, 'package.json'))
   const lockPath = join(root, 'package-lock.json')
-  if (existsSync(lockPath)) hashFileStamp(hash, 'package-lock.json', lockPath)
+  try {
+    hashFileStamp(hash, 'package-lock.json', lockPath)
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') throw cause
+  }
   const srcDir = join(root, 'src')
   const files = readdirSync(srcDir)
     .filter(name => name.endsWith('.ts'))
@@ -72,6 +68,7 @@ export const ensureDistBundle = async (root: string = INSTALLATION_ROOT): Promis
 
   mkdirSync(distRoot, { recursive: true, mode: 0o700 })
   const staging = join(distRoot, `.build-${randomUUID()}`)
+  let renamed = false
   try {
     const esbuild = await import('esbuild')
     const sharedOptions = {
@@ -100,20 +97,27 @@ export const ensureDistBundle = async (root: string = INSTALLATION_ROOT): Promis
     ])
     try {
       renameSync(staging, targetDir)
+      renamed = true
     } catch (cause) {
       if (!isRegularNonSymlink(launcherEntry)) throw cause
     }
   } finally {
-    rmSync(staging, { recursive: true, force: true })
+    if (!renamed) rmSync(staging, { recursive: true, force: true })
   }
   return launcherEntry
 }
 
 export const pruneDistBundles = (keepDigest: string, root: string = INSTALLATION_ROOT): void => {
   const distRoot = join(root, '.dev', 'dist')
-  if (!existsSync(distRoot)) return
+  let entries: string[]
+  try {
+    entries = readdirSync(distRoot)
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === 'ENOENT') return
+    throw cause
+  }
   const cutoff = Date.now() - BUILD_STAGING_GRACE_MS
-  for (const entry of readdirSync(distRoot)) {
+  for (const entry of entries) {
     if (entry === keepDigest) continue
     const target = join(distRoot, entry)
     if (DIST_HASH_NAME.test(entry)) {

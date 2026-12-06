@@ -198,6 +198,13 @@ export const fsyncParent = (path: string): void => fsyncPath(dirname(path), true
 export const effectiveUid = (): number =>
   process.geteuid?.() ?? process.getuid?.() ?? userInfo().uid
 
+export const assertPrivateDirectoryInfo = (path: string, info: Stats): void => {
+  if (!info.isDirectory() || info.isSymbolicLink())
+    return unavailable(`Unsafe dev storage directory: ${path}`)
+  if (info.uid !== effectiveUid() || (info.mode & 0o077) !== 0)
+    return unavailable(`Dev storage directory is not private to this account: ${path}`)
+}
+
 export const privateDirectory = (path: string, create: boolean, durable = true): void => {
   let info: Stats | undefined
   try {
@@ -219,10 +226,7 @@ export const privateDirectory = (path: string, create: boolean, durable = true):
     return unavailable(`Cannot verify dev storage directory ${path}: ${errorText(cause)}`)
   }
   if (info === undefined) return unavailable(`Dev storage directory is missing: ${path}`)
-  if (!info.isDirectory() || info.isSymbolicLink())
-    return unavailable(`Unsafe dev storage directory: ${path}`)
-  if (info.uid !== effectiveUid() || (info.mode & 0o077) !== 0)
-    return unavailable(`Dev storage directory is not private to this account: ${path}`)
+  assertPrivateDirectoryInfo(path, info)
 }
 
 export const ensureDirectoryPath = (path: string): void => {
@@ -257,6 +261,13 @@ export const ensureDirectoryPath = (path: string): void => {
     unavailable(`Cannot create dev storage directory: ${path}`)
 }
 
+export const assertPrivateFileInfo = (path: string, info: Stats): void => {
+  if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1)
+    return unavailable(`Unsafe dev storage file: ${path}`)
+  if (info.uid !== effectiveUid() || (info.mode & 0o077) !== 0)
+    return unavailable(`Dev storage file is not private to this account: ${path}`)
+}
+
 export const privateFile = (path: string): void => {
   let info: Stats | undefined
   try {
@@ -265,10 +276,8 @@ export const privateFile = (path: string): void => {
     if (cause instanceof WorkspaceError) throw cause
     return unavailable(`Cannot verify dev storage file ${path}: ${errorText(cause)}`)
   }
-  if (info === undefined || !info.isFile() || info.isSymbolicLink() || info.nlink !== 1)
-    return unavailable(`Unsafe dev storage file: ${path}`)
-  if (info.uid !== effectiveUid() || (info.mode & 0o077) !== 0)
-    return unavailable(`Dev storage file is not private to this account: ${path}`)
+  if (info === undefined) return unavailable(`Unsafe dev storage file: ${path}`)
+  assertPrivateFileInfo(path, info)
 }
 
 const SUPPORTED_FILESYSTEMS = new Set(['apfs', 'hfs'])
