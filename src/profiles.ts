@@ -121,14 +121,18 @@ export const selectPersonalFile = Effect.fnUntraced(function* (
   name: string
 ) {
   const { personal, fallback } = paths
-  const link = yield* fs.readLink(personal).pipe(Effect.orElseSucceed(() => undefined))
   const present = yield* fs.exists(personal).pipe(
     Effect.catchIf(
-      error => link !== undefined && error.reason._tag === 'BadResource',
-      () => Effect.succeed(false)
+      error => error.reason._tag === 'BadResource',
+      error =>
+        fs.readLink(personal).pipe(
+          Effect.as(false),
+          Effect.mapError(() => error)
+        )
     )
   )
   if (present) return personal
+  const link = yield* fs.readLink(personal).pipe(Effect.orElseSucceed(() => undefined))
   if (link !== undefined)
     return yield* new ProfileError({
       message: `The ${name} ${personal} is a symbolic link to ${link}, which does not exist. Restore the link target or replace the link with the ${name}.`,
@@ -169,17 +173,15 @@ export const loadCatalog: Effect.Effect<ProfileCatalog, ProfileError, FileSystem
             message: `Unknown profile "${name}". Choose one of: ${names.join(', ')} (defined in ${path}).`,
           })
         const soulPath = join(root, definition.soul)
-        if (!(yield* fs.exists(soulPath)))
-          return yield* new ProfileError({
-            message: `Profile "${name}" is unavailable: its SOUL ${soulPath} is missing. Restore the file or change its entry in ${path}.`,
-          })
-        const guidance = yield* fs
-          .readFileString(soulPath)
-          .pipe(
-            Effect.mapError(error =>
-              toProfileError(error, `Cannot read SOUL of profile "${name}" at ${soulPath}`)
-            )
+        const guidance = yield* fs.readFileString(soulPath).pipe(
+          Effect.mapError(error =>
+            error.reason._tag === 'NotFound'
+              ? new ProfileError({
+                  message: `Profile "${name}" is unavailable: its SOUL ${soulPath} is missing. Restore the file or change its entry in ${path}.`,
+                })
+              : toProfileError(error, `Cannot read SOUL of profile "${name}" at ${soulPath}`)
           )
+        )
         return {
           name,
           skillPaths: (definition.skills ?? []).map(skill => join(root, skill)),
@@ -213,15 +215,11 @@ const projectSkillPathCandidates = (
   return paths
 }
 
-const existingPaths = (
+const resolveRealPath = (
   fs: FileSystem.FileSystem,
-  paths: readonly string[]
-): Effect.Effect<readonly string[], unknown> =>
-  Effect.forEach(
-    paths,
-    path => fs.exists(path).pipe(Effect.map(exists => (exists ? path : undefined))),
-    { concurrency: 'unbounded' }
-  ).pipe(Effect.map(values => values.filter((path): path is string => path !== undefined)))
+  path: string
+): Effect.Effect<string | undefined> =>
+  fs.realPath(path).pipe(Effect.orElseSucceed(() => undefined))
 
 export const CANNOT_COMPOSE_PROFILE_RESOURCES = 'Cannot compose profile resources'
 
@@ -235,30 +233,51 @@ export const composeResources: (
     const canonicalRoot =
       options.gitRoot === undefined ? undefined : yield* canonicalOrResolve(fs, options.gitRoot)
     const projectCandidates = projectSkillPathCandidates(canonicalCwd, canonicalRoot)
-    const [projectPaths, sharedExists] = yield* Effect.all(
-      [existingPaths(fs, projectCandidates), fs.exists(sharedSkills)],
-      { concurrency: 'unbounded' }
-    )
-    const taggedCandidates = [
-      ...projectPaths.map(path => ({ path, source: 'project', priority: true })),
-      ...options.profile.skillPaths.map(path => ({
-        path,
-        source: options.profile.name,
-        priority: true,
-      })),
-      ...(sharedExists
-        ? [{ path: sharedSkills, source: options.profile.name, priority: false }]
-        : []),
-    ]
-    const canonical = yield* Effect.forEach(
-      taggedCandidates,
-      entry =>
-        fs.realPath(entry.path).pipe(
-          Effect.map(resolved => ({ ...entry, resolved })),
-          Effect.orElseSucceed(() => ({ ...entry, resolved: undefined }))
+    const [projectResolved, profileResolved, sharedResolved] = yield* Effect.all(
+      [
+        Effect.forEach(
+          projectCandidates,
+          path =>
+            resolveRealPath(fs, path).pipe(
+              Effect.map(resolved =>
+                resolved === undefined
+                  ? undefined
+                  : { path, source: 'project', priority: true, resolved }
+              )
+            ),
+          { concurrency: 'unbounded' }
         ),
+        Effect.forEach(
+          options.profile.skillPaths,
+          path =>
+            resolveRealPath(fs, path).pipe(
+              Effect.map(resolved => ({
+                path,
+                source: options.profile.name,
+                priority: true,
+                resolved,
+              }))
+            ),
+          { concurrency: 'unbounded' }
+        ),
+        resolveRealPath(fs, sharedSkills),
+      ],
       { concurrency: 'unbounded' }
     )
+    const canonical = [
+      ...projectResolved.filter((entry): entry is NonNullable<typeof entry> => entry !== undefined),
+      ...profileResolved,
+      ...(sharedResolved === undefined
+        ? []
+        : [
+            {
+              path: sharedSkills,
+              source: options.profile.name,
+              priority: false,
+              resolved: sharedResolved,
+            },
+          ]),
+    ]
     const seen = new Set<string>()
     const deduped: {
       readonly path: string

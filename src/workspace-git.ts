@@ -1,4 +1,12 @@
-import { accessSync, constants, existsSync, lstatSync, realpathSync, statSync } from 'node:fs'
+import {
+  accessSync,
+  constants,
+  existsSync,
+  lstatSync,
+  realpathSync,
+  statSync,
+  type BigIntStats,
+} from 'node:fs'
 import { execFile, spawnSync, type SpawnSyncReturns } from 'node:child_process'
 import { homedir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
@@ -8,11 +16,12 @@ import { errorText } from './error-text.ts'
 import { native } from './native.ts'
 import {
   invalid,
+  requireReview,
+  unavailable,
   WorkspaceError,
   type IsolateTarget,
   type WorkspaceHead,
 } from './workspace-domain.ts'
-import { assertCanonicalDirectory } from './workspace-platform.ts'
 import { GIT_TIMEOUT_MS, gitArguments, gitEnvironment } from './workspace-git-env.ts'
 import {
   BRANCH_PREFIX,
@@ -86,12 +95,21 @@ const completed = (cwd: string, result: SpawnSyncReturns<string>): GitResult => 
 }
 
 let identityGit = PATH_GIT
+let identityPath: string | undefined
+let defaultResolutionStarted = false
+let defaultResolutionPath: string | undefined
+
+const resetIdentityGit = (): void => {
+  identityGit = PATH_GIT
+  identityPath = undefined
+}
 
 export const gitResult = (cwd: string, args: readonly string[], input?: string): GitResult => {
-  if (identityGit === PATH_GIT) return completed(cwd, runGit(PATH_GIT, cwd, args, input))
-  const result = runGit(identityGit, cwd, args, input)
-  if (result.error === undefined || existsSync(identityGit)) return completed(cwd, result)
-  identityGit = PATH_GIT
+  const executable = gitExecutable()
+  if (executable === PATH_GIT) return completed(cwd, runGit(PATH_GIT, cwd, args, input))
+  const result = runGit(executable, cwd, args, input)
+  if (result.error === undefined || existsSync(executable)) return completed(cwd, result)
+  resetIdentityGit()
   return completed(cwd, runGit(PATH_GIT, cwd, args, input))
 }
 
@@ -108,6 +126,12 @@ const selectedInEveryDirectory = (name: string): string | undefined => {
 }
 
 export const resolveIdentityGit = (launcher: GitLauncher = XCRUN_LAUNCHER): void => {
+  const currentPath = process.env.PATH
+  if (launcher === XCRUN_LAUNCHER) {
+    if (defaultResolutionStarted && defaultResolutionPath === currentPath) return
+    defaultResolutionStarted = true
+    defaultResolutionPath = currentPath
+  }
   if (selectedInEveryDirectory(PATH_GIT) !== launcher.git) return
   execFile(
     launcher.finder,
@@ -115,13 +139,24 @@ export const resolveIdentityGit = (launcher: GitLauncher = XCRUN_LAUNCHER): void
     { encoding: 'utf8', timeout: GIT_TIMEOUT_MS },
     (error, stdout) => {
       const found = stdout.trim()
-      if (error === null && isAbsolute(found) && found !== launcher.git) identityGit = found
+      if (
+        error === null &&
+        isAbsolute(found) &&
+        found !== launcher.git &&
+        process.env.PATH === currentPath
+      ) {
+        identityGit = found
+        identityPath = currentPath
+      }
     }
   ).unref()
 }
 
 export const gitExecutable = (): string => {
-  if (identityGit !== PATH_GIT && existsSync(identityGit)) return identityGit
+  if (identityGit !== PATH_GIT && process.env.PATH === identityPath) {
+    if (existsSync(identityGit)) return identityGit
+    resetIdentityGit()
+  }
   return PATH_GIT
 }
 
@@ -164,7 +199,8 @@ const hasExternalGitAttributes = (commonPath: string): boolean => {
     return true
   if (fileHasAttributeRules(join(commonPath, 'info', 'attributes'))) return true
   if (configMayReferenceAttributes(join(commonPath, 'config'))) return true
-  const resolvedBin = identityGit === PATH_GIT ? selectedInEveryDirectory(PATH_GIT) : identityGit
+  const executable = gitExecutable()
+  const resolvedBin = executable === PATH_GIT ? selectedInEveryDirectory(PATH_GIT) : executable
   if (resolvedBin === undefined || resolvedBin === XCRUN_LAUNCHER.git) return true
   const prefixDir = resolve(dirname(resolvedBin), '..')
   const prefixEtc = join(prefixDir, 'etc')
@@ -239,6 +275,17 @@ const describeCheckout = (cwd: string): { readonly lines: string[]; readonly hea
   return { lines: lines.slice(0, -1), head: lines.at(-1) ?? '' }
 }
 
+const assertRealDirectory = (path: string): void => {
+  let stat: BigIntStats
+  try {
+    stat = lstatSync(path, { bigint: true })
+  } catch (cause) {
+    return unavailable(`Cannot inspect directory ${path}: ${errorText(cause)}`)
+  }
+  if (!stat.isDirectory() || stat.isSymbolicLink())
+    requireReview(`Checkout path is not a real directory: ${path}`)
+}
+
 export const canonicalGitWorkspace = (cwd: string): GitWorkspace => {
   if (!isAbsolute(cwd)) throw gitBlocked(`Checkout cwd must be absolute: ${cwd}`)
   const { lines: described, head } = describeCheckout(cwd)
@@ -261,9 +308,9 @@ export const canonicalGitWorkspace = (cwd: string): GitWorkspace => {
   } catch (cause) {
     throw gitBlocked(`Cannot resolve Git checkout at ${cwd}: ${errorText(cause)}`)
   }
-  assertCanonicalDirectory(checkout)
-  assertCanonicalDirectory(common)
-  assertCanonicalDirectory(admin)
+  assertRealDirectory(checkout)
+  assertRealDirectory(common)
+  if (admin !== common) assertRealDirectory(admin)
   const workspace = decodeGitWorkspace({
     path: checkout,
     commonPath: common,

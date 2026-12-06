@@ -1,10 +1,10 @@
-import { lstatSync, readdirSync, realpathSync } from 'node:fs'
+import { lstatSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
 import { WorkspaceAuthority } from './workspace-authority.ts'
 import { defaultAuthorityRoot } from './workspace-authority-root.ts'
-import { conversationRecord } from './workspace-attachment.ts'
+import { conversationRecordFromCanonical } from './workspace-attachment.ts'
 import {
   type ConversationIdentity,
   conversationInUse,
@@ -14,7 +14,7 @@ import {
 import { RETAINED_CONVERSATIONS, newestFirst } from './conversation-retention.ts'
 import { WorkStore, type ProtectedReferences } from './work-store.ts'
 import { errorText } from './error-text.ts'
-import { native } from './native.ts'
+import { native, type VerifiedUnlinkTuple } from './native.ts'
 import { canonicalPath } from './workspace-paths.ts'
 import { effectiveUid } from './workspace-platform.ts'
 
@@ -42,6 +42,7 @@ interface Candidate {
   readonly dev: string
   readonly ino: string
   readonly mtimeNs: string
+  identity: ConversationIdentity | undefined
   eligible: boolean
 }
 
@@ -60,6 +61,7 @@ const inventory = (directory: string, retained: number): readonly Candidate[] =>
         dev,
         ino,
         mtimeNs,
+        identity: undefined,
         eligible: false,
       })
     } catch {
@@ -69,14 +71,22 @@ const inventory = (directory: string, retained: number): readonly Candidate[] =>
   return candidates
 }
 
-const countSessionFiles = (directory: string): number => {
-  try {
-    const info = lstatSync(directory)
-    if (!info.isDirectory() || info.uid !== effectiveUid()) return 0
-    return readdirSync(directory).filter(name => name.endsWith('.jsonl')).length
-  } catch {
-    return 0
+const scanExcessCategories = (
+  home: string,
+  retained: number
+): readonly { readonly directory: string; readonly candidates: readonly Candidate[] }[] => {
+  const scanned: { readonly directory: string; readonly candidates: readonly Candidate[] }[] = []
+  for (const category of ['sessions', 'child-sessions']) {
+    const directory = join(home, category)
+    try {
+      if (realpathSync.native(directory) !== directory) continue
+      const candidates = inventory(directory, retained)
+      if (candidates.length > retained) scanned.push({ directory, candidates })
+    } catch {
+      continue
+    }
   }
+  return scanned
 }
 
 export const cleanConversationsWithProtected = Effect.fnUntraced(function* (
@@ -88,16 +98,16 @@ export const cleanConversationsWithProtected = Effect.fnUntraced(function* (
   const home = yield* Effect.try({
     try: () => {
       const resolved = realpathSync.native(dataHome)
-      if (!lstatSync(dataHome).isDirectory() || lstatSync(resolved).uid !== effectiveUid())
+      const directInfo = lstatSync(dataHome)
+      const resolvedInfo = resolved === dataHome ? directInfo : lstatSync(resolved)
+      if (!directInfo.isDirectory() || resolvedInfo.uid !== effectiveUid())
         throw new Error('Cleanup requires a data home of the current user, without a symlink')
       return resolved
     },
     catch: cleanupError,
   })
-  const hasExcess = ['sessions', 'child-sessions'].some(
-    category => countSessionFiles(join(home, category)) > retained
-  )
-  if (!hasExcess) return 0
+  const scannedCategories = scanExcessCategories(home, retained)
+  if (scannedCategories.length === 0) return 0
   const sessions = new Set<string>(protectedData.sessionIds)
   const files = new Set(
     yield* Effect.try({
@@ -116,7 +126,7 @@ export const cleanConversationsWithProtected = Effect.fnUntraced(function* (
       const identify = (candidate: Candidate): ConversationIdentity | undefined => {
         if (sessions.has(candidate.sessionId) || files.has(candidate.path)) return undefined
         try {
-          const identity = conversationRecord({
+          const identity = conversationRecordFromCanonical({
             sessionId: candidate.sessionId,
             sessionFile: candidate.path,
             dataHome: home,
@@ -127,15 +137,7 @@ export const cleanConversationsWithProtected = Effect.fnUntraced(function* (
         }
       }
       let removed = 0
-      for (const category of ['sessions', 'child-sessions']) {
-        const directory = join(home, category)
-        let candidates: readonly Candidate[]
-        try {
-          candidates = inventory(directory, retained)
-        } catch {
-          continue
-        }
-        if (candidates.length <= retained) continue
+      for (const { directory, candidates } of scannedCategories) {
         const ordered = candidates.toSorted(newestFirst)
         let kept = 0
         for (const candidate of ordered) {
@@ -145,33 +147,27 @@ export const cleanConversationsWithProtected = Effect.fnUntraced(function* (
             if (conversationInUse(authority, identity)) continue
             kept += 1
           }
+          candidate.identity = identity
           candidate.eligible = true
         }
-        const expired = ordered.filter(candidate => candidate.eligible).slice(retained)
+        const expired = ordered
+          .filter(
+            (candidate): candidate is Candidate & { readonly identity: ConversationIdentity } =>
+              candidate.eligible && candidate.identity !== undefined
+          )
+          .slice(retained)
         if (expired.length === 0) continue
         try {
-          withBatchedDisposableConversations(authority, home, dispose => {
-            for (const candidate of expired) {
-              try {
-                dispose(
-                  { sessionId: candidate.sessionId, sessionFile: candidate.path, dataHome: home },
-                  () => {
-                    if (
-                      native().unlinkVerifiedFile(
-                        directory,
-                        candidate.name,
-                        candidate.dev,
-                        candidate.ino,
-                        candidate.mtimeNs
-                      )
-                    )
-                      removed += 1
-                  }
-                )
-              } catch {
-                continue
-              }
-            }
+          withBatchedDisposableConversations(authority, home, disposeIdentities => {
+            disposeIdentities(expired, disposable => {
+              const tuples: VerifiedUnlinkTuple[] = disposable.map(candidate => [
+                candidate.name,
+                candidate.dev,
+                candidate.ino,
+                candidate.mtimeNs,
+              ])
+              removed += native().unlinkVerifiedFiles(directory, tuples)
+            })
           })
         } catch {
           continue

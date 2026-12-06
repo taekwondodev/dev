@@ -25,14 +25,15 @@ import { INSTALLATION_ROOT } from './installation-root.ts'
 import { native as nativeAddon } from './native.ts'
 import {
   assertCanonicalDirectory,
+  assertPrivateDirectoryInfo,
+  assertPrivateFileInfo,
   assertSupportedStorage,
   canonicalConversationFile,
   canonicalPath,
   conversationFileSlot,
+  hasErrorCode,
   isWithin,
   lstatIfExists,
-  privateDirectory as assertPrivateDirectory,
-  privateFile as assertPrivateFile,
 } from './workspace-platform.ts'
 import type { WorkspaceAuthority } from './workspace-authority.ts'
 import {
@@ -183,10 +184,15 @@ const native = <A>(operation: () => A): Effect.Effect<A, CoordinationError> =>
   })
 
 const privateDirectory = (path: string): void => {
-  mkdirSync(path, { recursive: true, mode: 0o700 })
   let fd: number | undefined
   try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
+    try {
+      fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
+    } catch (cause) {
+      if (!hasErrorCode(cause, 'ENOENT')) throw cause
+      mkdirSync(path, { recursive: true, mode: 0o700 })
+      fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
+    }
     const info = fstatSync(fd)
     const uid = process.geteuid?.() ?? -1
     if (!info.isDirectory() || info.uid !== uid) throw new Error(`Invalid lock directory: ${path}`)
@@ -209,11 +215,13 @@ const canonicalConversation = (path: string): string => {
       `Conversation file is not a regular, uniquely linked file: ${path}. The session path is not a regular conversation file; its filesystem entry was not modified.`
     )
   const canonical = canonicalConversationFile(absolute)
-  const info = lstatSync(canonical)
-  if (info.isSymbolicLink() || !info.isFile() || info.nlink !== 1)
-    throw new Error(
-      `Conversation file is not a regular, uniquely linked file: ${path}. The session path is not a regular conversation file; its filesystem entry was not modified.`
-    )
+  if (canonical !== absolute) {
+    const info = lstatSync(canonical)
+    if (info.isSymbolicLink() || !info.isFile() || info.nlink !== 1)
+      throw new Error(
+        `Conversation file is not a regular, uniquely linked file: ${path}. The session path is not a regular conversation file; its filesystem entry was not modified.`
+      )
+  }
   return canonical
 }
 
@@ -422,22 +430,28 @@ const makeRuntimeLease = Effect.fnUntraced(function* (
   const tryWarmGatePaths = (): AuthorityPaths | undefined => {
     if (gateAuthority !== undefined) return gateAuthority.paths
     const namespaceRoot = canonicalAuthorityRoot(options.namespacePath ?? defaultAuthorityRoot())
-    if (lstatIfExists(namespaceRoot) === undefined) return undefined
+    const rootInfo = lstatIfExists(namespaceRoot)
+    if (rootInfo === undefined) return undefined
     assertSupportedStorage(namespaceRoot)
-    assertPrivateDirectory(namespaceRoot, false)
+    assertPrivateDirectoryInfo(namespaceRoot, rootInfo)
     const paths = authorityPaths(namespaceRoot)
+    const reposInfo = lstatIfExists(paths.repos)
+    const gatesInfo = lstatIfExists(paths.gates)
+    const worktreesInfo = lstatIfExists(paths.worktrees)
+    const protocolInfo = lstatIfExists(paths.protocol)
+    const catalogInfo = lstatIfExists(paths.catalog)
     if (
-      lstatIfExists(paths.repos) === undefined ||
-      lstatIfExists(paths.gates) === undefined ||
-      lstatIfExists(paths.worktrees) === undefined ||
-      lstatIfExists(paths.protocol) === undefined ||
-      lstatIfExists(paths.catalog) === undefined
+      reposInfo === undefined ||
+      gatesInfo === undefined ||
+      worktreesInfo === undefined ||
+      protocolInfo === undefined ||
+      catalogInfo === undefined
     )
       return undefined
-    assertPrivateDirectory(paths.repos, false)
-    assertPrivateDirectory(paths.gates, false)
-    assertPrivateDirectory(paths.worktrees, false)
-    assertPrivateFile(paths.catalog)
+    assertPrivateDirectoryInfo(paths.repos, reposInfo)
+    assertPrivateDirectoryInfo(paths.gates, gatesInfo)
+    assertPrivateDirectoryInfo(paths.worktrees, worktreesInfo)
+    assertPrivateFileInfo(paths.catalog, catalogInfo)
     const id = validateProtocol(paths.protocol)
     const release = acquireProtocolGate(paths.protocol, namespaceRoot, id)
     gateAuthority = { paths, release }
@@ -504,6 +518,44 @@ const makeRuntimeLease = Effect.fnUntraced(function* (
       () => operation,
       release => Effect.sync(release)
     )
+  const acquirePendingClaims = (
+    paths: AuthorityPaths,
+    canonical: string,
+    pendingKeys: readonly string[],
+    rawPath: string
+  ): void => {
+    privateDirectory(join(root, 'conversations'))
+    const retained = new Set(claims.keys())
+    try {
+      for (const key of pendingKeys) {
+        if (claims.has(key)) continue
+        const name = createHash('sha256').update(key).digest('hex')
+        const releaseLocal = lockFile(
+          join(root, 'conversations', `${name}.lock`),
+          false,
+          `This conversation is already open in another dev session: ${rawPath}`
+        )
+        try {
+          const releaseFile = key.startsWith('file:')
+            ? acquireConversationFileGate(paths, canonical, false)
+            : undefined
+          claims.set(key, () => {
+            try {
+              releaseFile?.()
+            } finally {
+              releaseLocal()
+            }
+          })
+        } catch (cause) {
+          releaseLocal()
+          throw cause
+        }
+      }
+    } catch (cause) {
+      releaseExcept(retained)
+      throw cause
+    }
+  }
   const prepare = native(() => {
     assertOpen()
     tryWarmGatePaths()
@@ -513,11 +565,22 @@ const makeRuntimeLease = Effect.fnUntraced(function* (
     creating,
     protect: conversation =>
       Effect.gen(function* () {
-        const hasPending = yield* native(() => {
+        const done = yield* native(() => {
           assertOpen()
-          return keys(conversation).some(key => !claims.has(key))
+          const canonical = canonicalConversation(conversation.path)
+          const pendingKeys = [
+            `file:${canonical}`,
+            ...(conversation.sessionId === undefined
+              ? []
+              : [`session:${home}:${conversation.sessionId}`]),
+          ].filter(key => !claims.has(key))
+          if (pendingKeys.length === 0) return true
+          const warm = tryWarmGatePaths()
+          if (warm === undefined) return false
+          acquirePendingClaims(warm, canonical, pendingKeys, conversation.path)
+          return true
         })
-        if (!hasPending) return
+        if (done) return
         const paths = yield* ensureGatePaths
         yield* native(() => {
           assertOpen()
@@ -529,37 +592,7 @@ const makeRuntimeLease = Effect.fnUntraced(function* (
               : [`session:${home}:${conversation.sessionId}`]),
           ].filter(key => !claims.has(key))
           if (pendingKeys.length === 0) return
-          privateDirectory(join(root, 'conversations'))
-          const retained = new Set(claims.keys())
-          try {
-            for (const key of pendingKeys) {
-              if (claims.has(key)) continue
-              const name = createHash('sha256').update(key).digest('hex')
-              const releaseLocal = lockFile(
-                join(root, 'conversations', `${name}.lock`),
-                false,
-                `This conversation is already open in another dev session: ${conversation.path}`
-              )
-              try {
-                const releaseFile = key.startsWith('file:')
-                  ? acquireConversationFileGate(paths, canonical, false)
-                  : undefined
-                claims.set(key, () => {
-                  try {
-                    releaseFile?.()
-                  } finally {
-                    releaseLocal()
-                  }
-                })
-              } catch (cause) {
-                releaseLocal()
-                throw cause
-              }
-            }
-          } catch (cause) {
-            releaseExcept(retained)
-            throw cause
-          }
+          acquirePendingClaims(paths, canonical, pendingKeys, conversation.path)
         })
       }),
     navigate: (operation, current) =>
