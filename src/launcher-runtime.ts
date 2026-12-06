@@ -39,10 +39,12 @@ import {
   globalPiAuthPath,
   gitRoot,
   initRepository,
+  inspectGitRoot,
   RepositoryRoot,
   resolveSelection,
   saveSelection,
   sessionDir,
+  type GitRootIdentity,
 } from './preferences.ts'
 import {
   composeResources,
@@ -92,8 +94,7 @@ import {
 } from './terminal-module.ts'
 import {
   formatUpdateNoticeText,
-  isUpdateCheckDue,
-  readPendingUpdate,
+  inspectUpdateCheck,
   refreshUpdateCheck,
   renderUpdateNoticeLines,
   type PendingUpdate,
@@ -172,7 +173,7 @@ const parseArgs = (argv: readonly string[]): Effect.Effect<LaunchOptions, Launch
   Effect.try({
     try: () => {
       const values: {
-        cwd: string
+        cwd?: string
         dataHome?: string
         profile?: string
         saveProfile?: string
@@ -185,7 +186,6 @@ const parseArgs = (argv: readonly string[]): Effect.Effect<LaunchOptions, Launch
         browserArgs?: readonly string[]
         task?: { readonly id?: string }
       } = {
-        cwd: realpathSync.native(process.cwd()),
         continueSession: false,
         diagnostics: false,
         probeRuntime: false,
@@ -222,7 +222,7 @@ const parseArgs = (argv: readonly string[]): Effect.Effect<LaunchOptions, Launch
       }
       return {
         ...values,
-        cwd: values.cwd,
+        cwd: values.cwd ?? realpathSync.native(process.cwd()),
         dataHome: values.dataHome,
         resume: values.resume,
       }
@@ -1765,17 +1765,19 @@ const run = Effect.fnUntraced(function* (
     return
   }
 
-  const knownRoots = new Map<string, string>()
-  const rootOf = (cwd: string): Effect.Effect<string | undefined> => {
-    const known = knownRoots.get(cwd)
+  const knownGit = new Map<string, GitRootIdentity>()
+  const inspectCwd = (cwd: string): Effect.Effect<GitRootIdentity> => {
+    const known = knownGit.get(cwd)
     return known === undefined
-      ? Effect.tap(gitRoot(cwd), root =>
+      ? Effect.tap(inspectGitRoot(cwd), info =>
           Effect.sync(() => {
-            if (root !== undefined) knownRoots.set(cwd, root)
+            if (info.root !== undefined) knownGit.set(cwd, info)
           })
         )
       : Effect.succeed(known)
   }
+  const rootOf = (cwd: string): Effect.Effect<string | undefined> =>
+    inspectCwd(cwd).pipe(Effect.map(info => info.root))
   const launchCwd = yield* launchDirectory(options, rootOf)
   if (launchCwd === undefined) return
   const dataHome = options.dataHome ?? (yield* defaultDataHome)
@@ -1826,11 +1828,13 @@ const run = Effect.fnUntraced(function* (
       lifecycle: options.diagnostics ? Effect.void : Effect.asVoid(prepareLifecycle),
       leasePrepare: options.diagnostics ? Effect.void : Effect.ignore(lease.prepare),
       profileState: Effect.gen(function* () {
+        const launchGit = yield* inspectCwd(launchCwd)
         const resolvedSelection = yield* resolveSelection({
           cwd: launchCwd,
           dataHome,
           defaultProfile: catalog.defaultProfile,
           explicit: options.profile,
+          identity: launchGit.identity,
         }).pipe(Effect.mapError(error => toLauncherError(error, CANNOT_RESOLVE_PROFILE_SELECTION)))
         const prefetched = canPrefetchFreshLaunch
           ? yield* Effect.exit(
@@ -2071,9 +2075,10 @@ const run = Effect.fnUntraced(function* (
     })
   const terminalModule = makeTerminalModuleSource()
   const installationRoot = dependencies.coordination?.installationPath
-  const pendingUpdate = options.probeRuntime
-    ? undefined
-    : readPendingUpdate(dataHome, installationRoot)
+  const updateCheck = options.probeRuntime
+    ? { pending: undefined, due: false }
+    : inspectUpdateCheck(dataHome, yield* Clock.currentTimeMillis, installationRoot)
+  const pendingUpdate = updateCheck.pending
   let updateUi: ExtensionUIContext | undefined
   const createRuntimeFactory = yield* makeRuntimeFactory(
     {
@@ -2152,10 +2157,7 @@ const run = Effect.fnUntraced(function* (
         return
       }
       requestCleanup(dataHome, 'startup', dependencies.coordination)
-      if (
-        (process.env.PI_OFFLINE ?? '') === '' &&
-        isUpdateCheckDue(dataHome, yield* Clock.currentTimeMillis, installationRoot)
-      )
+      if ((process.env.PI_OFFLINE ?? '') === '' && updateCheck.due)
         yield* Effect.forkScoped(
           refreshUpdateCheck({
             dataHome,

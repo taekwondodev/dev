@@ -162,6 +162,7 @@ const recordCleanupStamp = (dataHome: string): void => {
     const stamp = join(dataHome, CLEANUP_STAMP_FILE)
     const temporary = join(dataHome, `${CLEANUP_STAMP_FILE}.${randomUUID()}.tmp`)
     let fd: number | undefined
+    let renamed = false
     try {
       fd = openSync(
         temporary,
@@ -171,15 +172,18 @@ const recordCleanupStamp = (dataHome: string): void => {
       closeSync(fd)
       fd = undefined
       renameSync(temporary, stamp)
+      renamed = true
     } finally {
       if (fd !== undefined) {
         try {
           closeSync(fd)
         } catch {}
       }
-      try {
-        rmSync(temporary, { force: true })
-      } catch {}
+      if (!renamed) {
+        try {
+          rmSync(temporary, { force: true })
+        } catch {}
+      }
     }
   } catch {}
 }

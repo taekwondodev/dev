@@ -62,6 +62,7 @@ export interface ResolveSelectionOptions {
   readonly dataHome: string
   readonly defaultProfile: string
   readonly explicit?: string
+  readonly identity?: string
 }
 
 export interface SaveSelectionOptions {
@@ -195,6 +196,34 @@ const inspectGitDirectory = (cwd: string): GitInspection | undefined => {
   }
 }
 
+export interface GitRootIdentity {
+  readonly root: string | undefined
+  readonly identity: string
+}
+
+export const inspectGitRoot = (cwd: string): Effect.Effect<GitRootIdentity> =>
+  Effect.suspend(() => {
+    const inspected = inspectGitDirectory(cwd)
+    if (inspected !== undefined)
+      return Effect.succeed(
+        inspected.kind === 'repo'
+          ? { root: inspected.root, identity: inspected.commonDir }
+          : { root: undefined, identity: resolve(cwd) }
+      )
+    return Effect.all(
+      {
+        root: runGit(cwd, ['rev-parse', '--show-toplevel']).pipe(
+          Effect.orElseSucceed(() => undefined)
+        ),
+        identity: runGit(cwd, ['rev-parse', '--git-common-dir']).pipe(
+          Effect.map(commonDir => resolve(cwd, commonDir)),
+          Effect.orElseSucceed(() => resolve(cwd))
+        ),
+      },
+      { concurrency: 'unbounded' }
+    )
+  })
+
 export const gitRoot = (cwd: string): Effect.Effect<string | undefined> =>
   Effect.suspend(() => {
     const inspected = inspectGitDirectory(cwd)
@@ -235,8 +264,14 @@ const preferencePath = (dataHome: string, identity: string): string => {
 const readPreference = Effect.fnUntraced(
   function* (path: string) {
     const fs = yield* FileSystem.FileSystem
-    if (!(yield* fs.exists(path))) return {}
-    return yield* decodePreference(yield* fs.readFileString(path))
+    const text = yield* fs.readFileString(path).pipe(
+      Effect.catchIf(
+        error => error.reason._tag === 'NotFound',
+        () => Effect.undefined
+      )
+    )
+    if (text === undefined) return {}
+    return yield* decodePreference(text)
   },
   (effect, path) =>
     Effect.mapError(effect, error =>
@@ -248,7 +283,7 @@ export const resolveSelection: (
   options: ResolveSelectionOptions
 ) => Effect.Effect<Selection, PreferencesError, FileSystem.FileSystem> = Effect.fnUntraced(
   function* (options) {
-    const identity = yield* projectIdentity(options.cwd)
+    const identity = options.identity ?? (yield* projectIdentity(options.cwd))
     const path = preferencePath(options.dataHome, identity)
     const saved = (yield* readPreference(path)).profile
     let source: SelectionSource = 'configured default'
@@ -288,12 +323,16 @@ const withPreferencePublication = <A, E, R>(
 const PREFERENCE_TEMP_PATTERN = /^[a-f0-9]{32}\.json\.[1-9][0-9]*\.[0-9a-f-]{36}\.tmp$/
 
 export const cleanPreferenceTemporaries = Effect.fnUntraced(function* (dataHome: string) {
-  const fs = yield* FileSystem.FileSystem
   const directory = join(dataHome, 'preferences')
-  if (!(yield* fs.exists(directory))) return 0
   const hasCandidates = yield* Effect.try({
     try: () => {
-      const info = lstatSync(directory)
+      let info: ReturnType<typeof lstatSync>
+      try {
+        info = lstatSync(directory)
+      } catch (cause) {
+        if (readErrorCode(cause) === 'ENOENT') return false
+        throw cause
+      }
       if (!info.isDirectory() || info.isSymbolicLink()) return true
       return readdirSync(directory).some(name => PREFERENCE_TEMP_PATTERN.test(name))
     },

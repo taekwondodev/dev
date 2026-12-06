@@ -695,7 +695,9 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     const resolvedRaw = resolve(cwd)
     const rawIndex = pendingShellAdmissions.findIndex(
       entry =>
-        entry.attachment === attachment && entry.rawCwd === entry.cwd && entry.rawCwd === resolvedRaw
+        entry.attachment === attachment &&
+        entry.rawCwd === entry.cwd &&
+        entry.rawCwd === resolvedRaw
     )
     if (rawIndex !== -1) {
       const [matched] = pendingShellAdmissions.splice(rawIndex, 1)
