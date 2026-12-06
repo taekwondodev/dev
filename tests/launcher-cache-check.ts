@@ -177,6 +177,10 @@ try {
     ],
     ['./src/web-profile-worker.ts', ['effect', '@effect/platform-node']],
     ['./src/web-extract-worker.ts', ['effect', '@effect/platform-node']],
+    [
+      './src/web-browser-owner.ts',
+      ['@effect/platform-node/NodeServices', 'effect/process/ChildProcessSpawner'],
+    ],
   ] as const) {
     const webIsolation = spawnSync(
       process.execPath,
