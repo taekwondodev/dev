@@ -36,7 +36,7 @@ import {
   selectOwnerFixture,
 } from './chrome-fixture.ts'
 import { CHROME_EXECUTABLES, findChrome, makeBrowserProfileOwner } from '../../src/web-profile.ts'
-import { makeBrowserAdmin } from '../../src/web-browser-owner.ts'
+import { makeBrowserAdmin, makeRenderSubrequestPolicy } from '../../src/web-browser-owner.ts'
 import {
   BrowserError,
   launchChrome,
@@ -133,6 +133,18 @@ const server = createServer((request, response) => {
           body: 'Rendered body from JSON.',
         })
       )
+    case '/images-and-waves.html':
+      return reply(
+        200,
+        'text/html',
+        `<!doctype html><html><head><title>Images And Waves</title></head><body><main id="root">loading</main><img src="/pub-image.png" alt="Architecture diagram"><img src="http://${BLOCKED_HOST}:${port}/pixel.gif"><script>fetch('/wave-1').then(r => r.text()).then(first => fetch('/wave-2').then(r => r.text()).then(second => { document.getElementById('root').innerHTML = '<h1>Images And Waves</h1><p>' + first + ' / ' + second + '</p><img src="/pub-image.png" alt="Architecture diagram"><p>' + 'Wave content body. '.repeat(20) + '</p>' }))</script></body></html>`
+      )
+    case '/pub-image.png':
+      return reply(200, 'image/png', Buffer.alloc(64, 0x42))
+    case '/wave-1':
+      return reply(200, 'text/plain', 'wave-1-ok')
+    case '/wave-2':
+      return reply(200, 'text/plain', 'wave-2-ok')
     case '/account': {
       const cookie = request.headers.cookie ?? ''
       const markers = [
@@ -243,7 +255,7 @@ addEventListener("pagehide", () => {
       return reply(
         200,
         'text/html',
-        `<!doctype html><html><head><title>Subredirect</title></head><body><div id="root">loading</div><script>document.getElementById("root").innerHTML = "<h1>Redirected image</h1><p>" + "An image whose origin redirects to a private host. ".repeat(10) + "</p>"</script><img src="/redirect-blocked"></body></html>`
+        `<!doctype html><html><head><title>Subredirect</title></head><body><div id="root">loading</div><script>fetch("/redirect-blocked").catch(() => {}); document.getElementById("root").innerHTML = "<h1>Redirected subrequest</h1><p>" + "A subrequest whose origin redirects to a private host. ".repeat(10) + "</p>"</script></body></html>`
       )
     case '/redirect-blocked':
       return reply(302, 'text/plain', '', {
@@ -505,11 +517,18 @@ try {
       const dom = await Effect.runPromise(loadDom)
       const extracted = extractHtml(
         dom,
-        `<!doctype html><html><body><article><p>${'Promo card text. '.repeat(20)}</p></article><main><h1>Real Doc</h1><p>${'Main documentation body. '.repeat(20)}</p></main></body></html>`,
+        `<!doctype html><html><head><meta property="og:title" content="OG Title"><title>Fallback Title</title></head><body><article><p>${'Promo card text. '.repeat(20)}</p></article><main><h1>Real Doc</h1><p>${'Main documentation body. '.repeat(20)}</p><blockquote><p>Quoted note.</p></blockquote><table><thead><tr><th>Key</th><th>Val</th></tr></thead><tbody><tr><td>a</td><td>1</td></tr></tbody><tfoot><tr><td>total</td><td>1</td></tr></tfoot></table></main></body></html>`,
         'https://example.com/'
       )
+      assert.equal(extracted.title, 'OG Title')
       assert.match(extracted.text, /Real Doc/)
       assert.doesNotMatch(extracted.text, /Promo card/)
+      assert.match(extracted.text, /> Quoted note\./)
+      assert.match(
+        extracted.text,
+        /\| Key \| Val \|\n\| --- \| --- \|\n\| a \| 1 \|\n\| total \| 1 \|/
+      )
+      assert.deepEqual(extracted.links, [])
     }
   )
   await claim(
@@ -610,6 +629,61 @@ try {
       assert.equal(ok.requestedUrl, `${origin}/redirect-ok`)
       assert.equal(ok.finalUrl, `${origin}/doc.md`)
       assert.deepEqual(ok.redirects, [`${origin}/doc.md`])
+      let connections = 0
+      let stalledSocketClosed = false
+      const keepAliveServer = createServer((req, res) => {
+        if (req.url === '/hop') {
+          res.writeHead(302, { location: '/dest', 'content-length': '0' })
+          res.end()
+          return
+        }
+        if (req.url === '/hop-stalled') {
+          res.writeHead(302, { location: '/dest', 'content-length': '100' })
+          res.flushHeaders()
+          req.socket.once('close', () => {
+            stalledSocketClosed = true
+          })
+          return
+        }
+        res.writeHead(200, { 'content-type': 'text/plain', 'content-length': '2' })
+        res.end('ok')
+      })
+      keepAliveServer.on('connection', () => {
+        connections += 1
+      })
+      await new Promise<void>(resolve => {
+        keepAliveServer.listen(0, '127.0.0.1', resolve)
+      })
+      try {
+        const kaAddr = keepAliveServer.address()
+        assert.ok(kaAddr && typeof kaAddr === 'object')
+        const reused = await Effect.runPromise(
+          fetchPublic(`http://keepalive.fixture.invalid:${kaAddr.port}/hop`, {
+            resolve: fixtureResolver,
+          })
+        )
+        assert.equal(reused.status, 200)
+        assert.equal(connections, 1, 'same-origin zero-body redirect reused the keep-alive socket')
+        const stalled = await Effect.runPromise(
+          fetchPublic(`http://stalled.fixture.invalid:${kaAddr.port}/hop-stalled`, {
+            resolve: fixtureResolver,
+          })
+        )
+        assert.equal(stalled.status, 200)
+        await waitUntil(
+          'stalled redirect socket closes',
+          () => stalledSocketClosed,
+          closed => closed,
+          { attempts: 100, intervalMs: 20 }
+        )
+        assert.equal(
+          stalledSocketClosed,
+          true,
+          'non-zero stalled redirect destroyed its socket instead of leaking it'
+        )
+      } finally {
+        keepAliveServer.close()
+      }
     }
   )
 
@@ -1084,6 +1158,203 @@ try {
         assert.equal(state.complete, true)
         assert.equal(state.source, sourceUserData)
         assert.ok(existsSync(join(dataHome, 'browser', 'user-data', 'Default', 'Cookies')))
+      }
+    )
+    await claim(
+      'browser rendering skips public images while still counting blocked private images and serving sequential same-host fetches',
+      async () => {
+        seen.length = 0
+        const slice = renderedOf(await read(reader, { url: `${origin}/images-and-waves.html` }))
+        assert.match(slice.text, /wave-1-ok \/ wave-2-ok/)
+        assert.match(slice.text, /!\[Architecture diagram\]/)
+        assert.ok(
+          !seen.some(item => item.url === '/pub-image.png'),
+          'public images are skipped instead of fetched'
+        )
+        assert.ok(
+          !seen.some(item => item.url === '/pixel.gif'),
+          'blocked private images never connect'
+        )
+        assert.match(
+          slice.document.limitations.join('\n'),
+          /Blocked requests to non-public addresses: 1\./
+        )
+      }
+    )
+    await claim(
+      'render-scoped subrequest policy deduplicates same-host waves within one render while keeping validation, failure retries and cross-render DNS freshness',
+      async () => {
+        let renderIndex = 0
+        const closed = await Effect.runPromise(Deferred.make<void, BrowserError>())
+        let listener:
+          | ((event: {
+              readonly method: string
+              readonly sessionId: string | undefined
+              readonly params: unknown
+            }) => void)
+          | undefined
+        const cdp: CdpClient = {
+          closed,
+          subscribe: fn => {
+            listener = fn
+            return () => {
+              listener = undefined
+            }
+          },
+          send: method => {
+            if (method === 'Target.createTarget') {
+              renderIndex += 1
+              return Effect.succeed({ targetId: `t-${renderIndex}` })
+            }
+            if (method === 'Target.attachToTarget')
+              return Effect.succeed({ sessionId: `s-${renderIndex}` })
+            if (method === 'Page.navigate') {
+              const id = renderIndex
+              queueMicrotask(() => {
+                listener?.({
+                  method: 'Fetch.requestPaused',
+                  sessionId: `s-${id}`,
+                  params: {
+                    requestId: `r1-${id}`,
+                    frameId: `t-${id}`,
+                    resourceType: 'Document',
+                    request: { url: 'https://docs.example.com/a' },
+                  },
+                })
+                listener?.({
+                  method: 'Fetch.requestPaused',
+                  sessionId: `s-${id}`,
+                  params: {
+                    requestId: `r2-${id}`,
+                    frameId: `t-${id}`,
+                    resourceType: 'Script',
+                    request: { url: 'https://docs.example.com./b.js' },
+                  },
+                })
+                listener?.({
+                  method: 'Fetch.requestPaused',
+                  sessionId: `s-${id}`,
+                  params: {
+                    requestId: `r3-${id}`,
+                    frameId: `t-${id}`,
+                    resourceType: 'Fetch',
+                    request: { url: 'https://user:pass@docs.example.com/secret' },
+                  },
+                })
+                listener?.({ method: 'Page.loadEventFired', sessionId: `s-${id}`, params: {} })
+              })
+              return Effect.succeed({})
+            }
+            if (method === 'Runtime.evaluate')
+              return Effect.succeed({
+                result: {
+                  value: {
+                    url: 'https://docs.example.com/a',
+                    title: 'A',
+                    html: '<html><body>ok</body></html>',
+                    truncated: false,
+                  },
+                },
+              })
+            if (method === 'Target.closeTarget') {
+              const sessionId = `s-${renderIndex}`
+              queueMicrotask(() => {
+                listener?.({
+                  method: 'Target.detachedFromTarget',
+                  sessionId: undefined,
+                  params: { sessionId },
+                })
+              })
+            }
+            return Effect.void
+          },
+        }
+        let docsResolutions = 0
+        let hostResolutions = 0
+        let flakyAttempts = 0
+        const [firstRender, secondRender] = await Effect.runPromise(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const scope = yield* Effect.scope
+              const policy = makeRenderSubrequestPolicy(host => {
+                const normalized = host.toLowerCase().replace(/\.+$/, '')
+                if (normalized === 'flaky.example.com') {
+                  flakyAttempts += 1
+                  return flakyAttempts === 1
+                    ? Effect.fail(
+                        new WebNetworkError({ reason: 'dns', message: 'temporary dns failure' })
+                      )
+                    : Effect.succeed('93.184.216.34')
+                }
+                if (normalized === 'wave.example.com') {
+                  docsResolutions += 1
+                  return docsResolutions === 1
+                    ? Effect.succeed('93.184.216.34')
+                    : Effect.fail(
+                        new WebNetworkError({
+                          reason: 'destination',
+                          message: 'rebound to private',
+                        })
+                      )
+                }
+                hostResolutions += 1
+                return hostResolutions === 1
+                  ? Effect.succeed('93.184.216.34')
+                  : Effect.fail(
+                      new WebNetworkError({ reason: 'destination', message: 'rebound to private' })
+                    )
+              }, scope)
+              const firstScope = policy.forRender?.() ?? policy
+              yield* firstScope.admit('https://wave.example.com/1')
+              yield* firstScope.admit('https://wave.example.com./2')
+              assert.equal(
+                docsResolutions,
+                1,
+                'sequential waves to the same host (including trailing dot) resolve once per render'
+              )
+              const credRefused = yield* Effect.exit(
+                firstScope.admit('https://user:pass@wave.example.com/secret')
+              )
+              assert.ok(Exit.isFailure(credRefused), 'credentials are still refused on cached host')
+              const failedFirst = yield* Effect.exit(
+                firstScope.admit('https://flaky.example.com/1')
+              )
+              assert.ok(Exit.isFailure(failedFirst), 'initial DNS failure is refused')
+              yield* firstScope.admit('https://flaky.example.com/2')
+              assert.equal(flakyAttempts, 2, 'failed admission is not cached')
+              const secondScope = policy.forRender?.() ?? policy
+              const reboundNextRender = yield* Effect.exit(
+                secondScope.admit('https://wave.example.com/3')
+              )
+              assert.ok(
+                Exit.isFailure(reboundNextRender),
+                'next render resolves fresh and sees rebound private host'
+              )
+              assert.equal(docsResolutions, 2)
+              const host = yield* makeRenderHost({ cdp, pid: 1 }, policy)
+              const first = yield* host.render('https://docs.example.com/a', {
+                timeout: Duration.seconds(2),
+                maxHtmlChars: 1000,
+              })
+              const second = yield* host.render('https://docs.example.com/a', {
+                timeout: Duration.seconds(2),
+                maxHtmlChars: 1000,
+              })
+              return [first, second] as const
+            })
+          )
+        )
+        assert.equal(
+          firstRender.blockedRequests,
+          1,
+          'credentialed URL on an already-admitted host was still refused'
+        )
+        assert.equal(
+          secondRender.blockedRequests,
+          3,
+          'second render got a fresh render-scoped policy and refused the newly private host'
+        )
+        assert.ok(hostResolutions >= 2, 'render 2 resolved fresh instead of reusing render 1 cache')
       }
     )
     await claim(

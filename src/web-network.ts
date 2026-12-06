@@ -216,6 +216,13 @@ type PinnedRequestOptions = Http.RequestOptions & {
 const MAX_CONTENT_ENCODINGS = 3
 const HAPPY_EYEBALLS_TIMEOUT_MS = 250
 
+const toUint8Array = (chunks: readonly Buffer[], total: number): Uint8Array => {
+  if (total === 0) return new Uint8Array()
+  const [only] = chunks
+  const combined = chunks.length === 1 && only !== undefined ? only : Buffer.concat(chunks, total)
+  return new Uint8Array(combined.buffer, combined.byteOffset, combined.byteLength)
+}
+
 let cachedHttpAgent: Http.Agent | undefined
 let cachedHttpsAgent: Https.Agent | undefined
 
@@ -358,15 +365,22 @@ const singleRequest = (
     request.on('response', response => {
       const status = response.statusCode ?? 0
       if (redirectStatuses.has(status) && singleHeader(response.headers.location) !== undefined) {
+        const rawLength = singleHeader(response.headers['content-length'])?.trim()
+        const redirectResult = Effect.succeed({
+          status,
+          headers: response.headers,
+          body: new Uint8Array(),
+          truncated: false,
+        })
+        if (rawLength === '0') {
+          response.on('error', () => finish(redirectResult))
+          response.once('end', () => process.nextTick(() => finish(redirectResult)))
+          response.once('close', () => finish(redirectResult))
+          response.resume()
+          return
+        }
         response.destroy()
-        finish(
-          Effect.succeed({
-            status,
-            headers: response.headers,
-            body: new Uint8Array(),
-            truncated: false,
-          })
-        )
+        finish(redirectResult)
         return
       }
       const built = buildDecompressors(response.headers['content-encoding'])
@@ -398,7 +412,7 @@ const singleRequest = (
           Effect.succeed({
             status,
             headers: response.headers,
-            body: new Uint8Array(Buffer.concat(chunks, received)),
+            body: toUint8Array(chunks, received),
             truncated,
           })
         )

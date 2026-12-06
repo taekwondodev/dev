@@ -1,26 +1,19 @@
 import './compile-cache-adoption.ts'
-import { fork, type ChildProcess } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import {
   chmodSync,
   closeSync,
   constants,
-  fstatSync,
-  lstatSync,
   mkdtempSync,
   openSync,
-  readFileSync,
   realpathSync,
   renameSync,
   rmSync,
-  watch,
   writeFileSync,
-  type FSWatcher,
 } from 'node:fs'
-import { createConnection, createServer, type Server, type Socket } from 'node:net'
+import { createServer, type Server, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
-import { randomUUID } from 'node:crypto'
-import { fileURLToPath } from 'node:url'
+import { join } from 'node:path'
 import * as NodeRuntime from '@effect/platform-node/NodeRuntime'
 import * as NodeServices from '@effect/platform-node/NodeServices'
 import * as Cause from 'effect/Cause'
@@ -31,13 +24,10 @@ import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
 import * as Fiber from 'effect/Fiber'
 import * as Schedule from 'effect/Schedule'
-import * as Schema from 'effect/Schema'
 import * as Scope from 'effect/Scope'
 import * as Semaphore from 'effect/Semaphore'
 import type * as ChildProcessSpawner from 'effect/process/ChildProcessSpawner'
-import { withCompileCache } from './compile-cache.ts'
-import { INSTALLATION_ROOT, isMainEntry, runtimeEntryUrl } from './installation-root.ts'
-import { native, withNativeAddon } from './native.ts'
+import { isMainEntry } from './installation-root.ts'
 import { errorText } from './error-text.ts'
 import {
   acquireExclusiveLock,
@@ -54,46 +44,56 @@ import {
   type BrowserShutdown,
   type RenderHost,
   type RenderedPage,
+  type SubrequestPolicy,
 } from './web-browser.ts'
+import { connectForAdmin } from './web-browser-client.ts'
+import {
+  BOOTSTRAP_BUDGET,
+  BrowserOwnerError,
+  decodeBootstrap,
+  decodeRequest,
+  encodeLocator,
+  encodeReply,
+  installationPath,
+  MAX_CONTROL_FRAME,
+  newRequestId,
+  ownerFailure,
+  ownerRecorded,
+  readFrames,
+  readLocator,
+  RENDER_BUDGET,
+  requireSettledOwner,
+  REVOKE_SETTLE,
+  type FrameChannel,
+  type OwnerActivity,
+  type OwnerReply,
+  type OwnerRequest,
+  type RenderFailure,
+} from './web-browser-protocol.ts'
 import {
   BrowserProfileError,
   browserProfilePaths,
+  CHROME_READS_DISABLED,
   makeBrowserProfileOwner,
   privateBrowserDirectory,
-  RevocationOutcomeSchema,
   type BrowserProfileOptions,
   type BrowserProfilePaths,
   type BrowserProfileStatus,
   type RevocationOutcome,
-  CHROME_READS_DISABLED,
 } from './web-profile.ts'
 import {
-  defaultFetchLimits,
   resolvePublicAddress,
   validateUrl,
   type AddressResolver,
   type WebNetworkError,
 } from './web-network.ts'
 
-export class BrowserOwnerError extends Schema.TaggedError<
-  BrowserOwnerError,
-  { readonly brand: unique symbol }
->()('BrowserOwnerError', {
-  reason: Schema.Literals([
-    'bootstrap',
-    'conflict',
-    'unavailable',
-    'capacity',
-    'retiring',
-    'protocol',
-  ]),
-  message: Schema.String,
-}) {}
-
-const ownerFailure = (reason: BrowserOwnerError['reason'], message: string) =>
-  new BrowserOwnerError({ reason, message })
-
-type RenderFailure = BrowserError | BrowserProfileError | BrowserOwnerError
+export { BrowserOwnerError } from './web-browser-protocol.ts'
+export {
+  makeOwnerBootstrap,
+  makeSessionRenderer,
+  type SessionRenderer,
+} from './web-browser-client.ts'
 
 const wireFailure = (cause: Cause.Cause<RenderFailure>): RenderFailure => {
   const squashed = Cause.squash(cause)
@@ -104,521 +104,19 @@ const wireFailure = (cause: Cause.Cause<RenderFailure>): RenderFailure => {
     : ownerFailure('protocol', errorText(squashed))
 }
 
-const MAX_CONTROL_FRAME = 16 * 1024
-const MAX_URL_CHARS = 8 * 1024
 const MAX_RENDER_CLIENTS = 64
 const MAX_CONNECTIONS = MAX_RENDER_CLIENTS + 16
 const MAX_QUEUED_RENDERS = 64
 const ACTIVE_RENDERS = 4
-const BOOTSTRAP_BUDGET = Duration.seconds(10)
 const FIRST_CLIENT_GRACE = Duration.seconds(10)
 const EMPTY_OWNER_GRACE = Duration.seconds(120)
 const BROWSER_IDLE = Duration.minutes(3)
-const RENDER_BUDGET = Duration.seconds(40)
-const REVOKE_SETTLE = Duration.seconds(10)
-const WATCH_FALLBACK_MS = 100
-
-const RequestId = Schema.String.pipe(
-  Schema.check(Schema.isMaxLength(64)),
-  Schema.brand('dev/web/RequestId')
-)
-type RequestId = typeof RequestId.Type
-
-const OwnerRequestSchema = Schema.Union([
-  Schema.Struct({
-    type: Schema.Literal('render'),
-    requestId: RequestId,
-    url: Schema.String.check(Schema.isMaxLength(MAX_URL_CHARS)),
-    budgetMs: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
-    maxHtmlChars: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1024)),
-  }),
-  Schema.Struct({ type: Schema.Literal('cancel'), requestId: RequestId }),
-  Schema.Struct({ type: Schema.Literal('status'), requestId: RequestId }),
-  Schema.Struct({
-    type: Schema.Literal('revoke'),
-    requestId: RequestId,
-    waitMs: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
-  }),
-  Schema.Struct({ type: Schema.Literal('enable'), requestId: RequestId }),
-])
-type OwnerRequest = typeof OwnerRequestSchema.Type
-
-const RenderedPageSchema = Schema.Struct({
-  finalUrl: Schema.String,
-  title: Schema.String,
-  html: Schema.String,
-  htmlTruncated: Schema.Boolean,
-  status: Schema.optional(Schema.Int),
-  blockedRequests: Schema.Int,
-})
-
-const CopyStateSchema = Schema.Struct({
-  complete: Schema.Boolean,
-  source: Schema.String,
-  profileDirectory: Schema.String,
-  refreshedAt: Schema.Finite,
-})
-
-const ProfileStatusSchema = Schema.Struct({
-  chrome: Schema.optional(Schema.String),
-  source: Schema.String,
-  profileDirectory: Schema.String,
-  enabled: Schema.Boolean,
-  copy: Schema.optional(CopyStateSchema),
-  inUse: Schema.Boolean,
-})
-
-const OwnerActivitySchema = Schema.Struct({
-  clients: Schema.Int,
-  rendering: Schema.Int,
-  queued: Schema.Int,
-  draining: Schema.Boolean,
-  chrome: Schema.Boolean,
-  unobserved: Schema.optional(Schema.String),
-})
-type OwnerActivity = typeof OwnerActivitySchema.Type
-
-const OwnerReplySchema = Schema.Union([
-  Schema.Struct({
-    type: Schema.Literal('rendered'),
-    requestId: RequestId,
-    page: RenderedPageSchema,
-  }),
-  Schema.Struct({
-    type: Schema.Literal('failed'),
-    requestId: RequestId,
-    error: Schema.Union([BrowserError, BrowserProfileError, BrowserOwnerError]),
-  }),
-  Schema.Struct({
-    type: Schema.Literal('status'),
-    requestId: RequestId,
-    profile: ProfileStatusSchema,
-    activity: OwnerActivitySchema,
-  }),
-  Schema.Struct({
-    type: Schema.Literal('revoked'),
-    requestId: RequestId,
-    outcome: RevocationOutcomeSchema,
-  }),
-  Schema.Struct({ type: Schema.Literal('enabled'), requestId: RequestId }),
-])
-type OwnerReply = typeof OwnerReplySchema.Type
-
-const LocatorSchema = Schema.Struct({
-  epoch: Schema.String,
-  socket: Schema.String,
-  pid: Schema.Int,
-  startedAt: Schema.Finite,
-  installation: Schema.String,
-})
-type Locator = typeof LocatorSchema.Type
-
-const BootstrapMessageSchema = Schema.Union([
-  Schema.Struct({ type: Schema.Literal('prepare'), dataHome: Schema.String }),
-  Schema.Struct({ type: Schema.Literal('commit') }),
-])
-
-const BootstrapReplySchema = Schema.Union([
-  Schema.Struct({ type: Schema.Literal('prepared'), epoch: Schema.String, socket: Schema.String }),
-  Schema.Struct({ type: Schema.Literal('ready') }),
-  Schema.Struct({
-    type: Schema.Literal('bootstrap-failed'),
-    reason: BrowserOwnerError.fields.reason,
-    message: Schema.String,
-  }),
-])
-
-const encodeRequest = Schema.encodeSync(Schema.fromJsonString(OwnerRequestSchema))
-const decodeRequest = Schema.decodeUnknownResult(Schema.fromJsonString(OwnerRequestSchema))
-const encodeReply = Schema.encodeSync(Schema.fromJsonString(OwnerReplySchema))
-const decodeReply = Schema.decodeUnknownResult(Schema.fromJsonString(OwnerReplySchema))
-const encodeLocator = Schema.encodeSync(Schema.fromJsonString(LocatorSchema))
-const decodeLocator = Schema.decodeUnknownResult(Schema.fromJsonString(LocatorSchema))
-const decodeBootstrap = Schema.decodeUnknownResult(BootstrapMessageSchema)
-const decodeBootstrapReply = Schema.decodeUnknownResult(BootstrapReplySchema)
-
-const installationPath = (): string => realpathSync(INSTALLATION_ROOT)
-
-const replyLimit = (maxHtmlChars: number): number => 3 * maxHtmlChars + 64 * 1024
-
-const frameOf = (text: string): Uint8Array => {
-  const byteLength = Buffer.byteLength(text, 'utf8')
-  const framed = Buffer.allocUnsafe(4 + byteLength)
-  framed.writeUInt32BE(byteLength, 0)
-  framed.write(text, 4, byteLength, 'utf8')
-  return framed
-}
-
-const watchCondition = <A>(
-  directory: string,
-  budget: Duration.Duration,
-  check: () => { readonly done: boolean; readonly value: A }
-): Effect.Effect<A> =>
-  Effect.callback<A>(resume => {
-    let initial: { readonly done: boolean; readonly value: A }
-    try {
-      initial = check()
-    } catch (cause) {
-      resume(Effect.die(cause))
-      return
-    }
-    if (initial.done) {
-      resume(Effect.succeed(initial.value))
-      return
-    }
-    let settled = false
-    let watcher: FSWatcher | undefined
-    const cleanup = () => {
-      clearTimeout(deadline)
-      clearInterval(fallback)
-      if (watcher !== undefined) {
-        watcher.close()
-        watcher = undefined
-      }
-    }
-    const finish = (value: A) => {
-      if (settled) return
-      settled = true
-      cleanup()
-      resume(Effect.succeed(value))
-    }
-    const failCheck = (cause: unknown) => {
-      if (settled) return
-      settled = true
-      cleanup()
-      resume(Effect.die(cause))
-    }
-    const recheck = () => {
-      if (settled) return
-      try {
-        const current = check()
-        if (current.done) finish(current.value)
-      } catch (cause) {
-        failCheck(cause)
-      }
-    }
-    try {
-      watcher = watch(directory, () => recheck())
-      watcher.on('error', () => {
-        watcher?.close()
-        watcher = undefined
-      })
-    } catch {
-      watcher = undefined
-    }
-    const fallback = setInterval(recheck, WATCH_FALLBACK_MS)
-    const deadline = setTimeout(() => {
-      try {
-        finish(check().value)
-      } catch (cause) {
-        failCheck(cause)
-      }
-    }, Duration.toMillis(budget))
-    return Effect.sync(() => {
-      settled = true
-      cleanup()
-    })
-  })
-
-interface FrameChannel {
-  readonly write: (text: string) => boolean
-  readonly close: () => void
-}
-
-const BROWSER_CONNECTION_CLOSED = 'Browser connection closed'
-
-const readFrames = (
-  socket: Socket,
-  limit: number,
-  onFrame: (text: string) => void,
-  onBroken: (message: string) => void
-): FrameChannel => {
-  let pending: Uint8Array[] = []
-  let buffered = 0
-  let frameLength: number | undefined
-  const broken = (message: string): void => {
-    onBroken(message)
-    socket.destroy()
-  }
-  const coalesced = (): Buffer => {
-    const [only] = pending
-    const whole =
-      pending.length === 1 && only !== undefined
-        ? Buffer.from(only.buffer, only.byteOffset, only.byteLength)
-        : Buffer.concat(pending, buffered)
-    pending = [whole]
-    return whole
-  }
-  socket.on('data', (chunk: Uint8Array) => {
-    if (buffered + chunk.length > 2 * (4 + limit)) {
-      broken(`Browser connection exceeded its ${2 * (4 + limit)}-byte limit`)
-      return
-    }
-    pending.push(chunk)
-    buffered += chunk.length
-    for (;;) {
-      if (frameLength === undefined) {
-        if (buffered < 4) return
-        const length = coalesced().readUInt32BE(0)
-        if (length > limit) {
-          broken(`Browser message too large: ${length} bytes (limit ${limit})`)
-          return
-        }
-        frameLength = length
-      }
-      if (buffered < 4 + frameLength) return
-      const whole = coalesced()
-      const text = whole.subarray(4, 4 + frameLength).toString('utf8')
-      const rest = whole.subarray(4 + frameLength)
-      pending = rest.length === 0 ? [] : [rest]
-      buffered = rest.length
-      frameLength = undefined
-      onFrame(text)
-    }
-  })
-  socket.on('error', cause => onBroken(`Browser connection failed: ${errorText(cause)}`))
-  socket.on('close', () => onBroken(BROWSER_CONNECTION_CLOSED))
-  return {
-    write: text => {
-      if (socket.destroyed || socket.writableEnded) return false
-      if (socket.writableLength > 2 * limit) {
-        broken('Browser connection could not send more data')
-        return false
-      }
-      socket.write(frameOf(text))
-      return true
-    },
-    close: () => socket.destroy(),
-  }
-}
 
 const privateSocketDirectory = (): string => {
   const directory = mkdtempSync(join(realpathSync(tmpdir()), 'dev-browser-'))
   chmodSync(directory, 0o700)
   return directory
 }
-
-const readLocator = (paths: BrowserProfilePaths): Locator | undefined => {
-  let fd: number
-  try {
-    fd = openSync(paths.locator, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-  } catch (cause) {
-    if (
-      typeof cause === 'object' &&
-      cause !== null &&
-      'code' in cause &&
-      (cause.code === 'ENOENT' || cause.code === 'ELOOP')
-    )
-      return undefined
-    throw cause
-  }
-  let text: string
-  try {
-    const info = fstatSync(fd)
-    if (!info.isFile()) return undefined
-    text = readFileSync(fd, 'utf8')
-  } finally {
-    try {
-      closeSync(fd)
-    } catch {}
-  }
-  const decoded = decodeLocator(text)
-  if (decoded._tag !== 'Success') return undefined
-  return decoded.success.installation === installationPath() ? decoded.success : undefined
-}
-
-export interface SessionRenderer {
-  render(url: string, maxHtmlChars: number): Effect.Effect<RenderedPage, RenderFailure>
-  readonly endSession: Effect.Effect<void>
-}
-
-interface EnsureOwner {
-  readonly ensure: Effect.Effect<void, BrowserOwnerError>
-}
-
-interface PendingReply {
-  readonly settle: (reply: OwnerReply) => void
-  readonly broken: (message: string) => void
-}
-
-interface Connection {
-  readonly channel: FrameChannel
-  readonly pending: Map<string, PendingReply>
-  closed: boolean
-}
-
-export const makeSessionRenderer = Effect.fnUntraced(function* (options: {
-  readonly dataHome: string
-  readonly ensureOwner: Effect.Effect<void, BrowserOwnerError>
-  readonly renderBudget?: Duration.Duration
-}): Effect.fn.Return<SessionRenderer, never, Scope.Scope> {
-  const paths = browserProfilePaths(options.dataHome)
-  const budget = options.renderBudget ?? RENDER_BUDGET
-  const connecting = yield* Semaphore.make(1)
-  let connection: Connection | undefined
-  let boundEpoch: string | undefined
-
-  const bindSocket = (locator: Locator): Effect.Effect<Connection, BrowserOwnerError> =>
-    Effect.callback<Connection, BrowserOwnerError>(resume => {
-      let socket: Socket
-      try {
-        socket = createConnection({ path: locator.socket })
-      } catch (cause) {
-        resume(Effect.fail(ownerFailure('unavailable', errorText(cause))))
-        return Effect.void
-      }
-      socket.unref()
-      let settled = false
-      const pending = new Map<string, PendingReply>()
-      const current: Connection = {
-        pending,
-        closed: false,
-        channel: readFrames(
-          socket,
-          replyLimit(defaultFetchLimits.maxBytes),
-          text => {
-            const decoded = decodeReply(text)
-            if (decoded._tag !== 'Success') return
-            const waiter = pending.get(decoded.success.requestId)
-            pending.delete(decoded.success.requestId)
-            waiter?.settle(decoded.success)
-          },
-          message => {
-            current.closed = true
-            if (connection === current) connection = undefined
-            const waiting = [...pending.values()]
-            pending.clear()
-            for (const waiter of waiting) waiter.broken(message)
-            if (!settled) {
-              settled = true
-              resume(Effect.fail(ownerFailure('unavailable', message)))
-            }
-          }
-        ),
-      }
-      socket.once('connect', () => {
-        if (settled) return
-        settled = true
-        boundEpoch = locator.epoch
-        resume(Effect.succeed(current))
-      })
-      return Effect.sync(() => {
-        if (!settled) {
-          settled = true
-          socket.destroy()
-        }
-      })
-    })
-
-  const awaitSupersession = (epoch: string | undefined): Effect.Effect<void> =>
-    Effect.asVoid(
-      watchCondition(paths.root, BOOTSTRAP_BUDGET, () => {
-        const locator = readLocator(paths)
-        const done = locator === undefined || locator.epoch !== epoch || !gateHeld(paths)
-        return { done, value: done }
-      })
-    )
-
-  const connect: Effect.Effect<Connection, BrowserOwnerError> = connecting.withPermits(1)(
-    Effect.suspend(() => {
-      const current = connection
-      if (current !== undefined && !current.closed) return Effect.succeed(current)
-      const attempt = Effect.suspend(() => {
-        const locator = readLocator(paths)
-        return locator === undefined
-          ? Effect.fail(ownerFailure('unavailable', 'No shared browser service available'))
-          : bindSocket(locator)
-      })
-      return attempt.pipe(
-        Effect.catchTag('BrowserOwnerError', () => Effect.andThen(options.ensureOwner, attempt)),
-        Effect.tap(bound =>
-          Effect.sync(() => {
-            connection = bound
-          })
-        )
-      )
-    })
-  )
-
-  const exchange = <A>(
-    request: (requestId: RequestId) => OwnerRequest,
-    accept: (reply: OwnerReply, requestId: RequestId) => Effect.Effect<A, RenderFailure>
-  ): Effect.Effect<A, RenderFailure> =>
-    Effect.flatMap(connect, bound =>
-      Effect.callback<OwnerReply, BrowserOwnerError>(resume => {
-        const requestId = newRequestId()
-        const sent = (): void => {
-          bound.pending.set(requestId, {
-            settle: reply => resume(Effect.succeed(reply)),
-            broken: message => resume(Effect.fail(ownerFailure('unavailable', message))),
-          })
-          if (!bound.channel.write(encodeRequest(request(requestId)))) {
-            bound.pending.delete(requestId)
-            resume(Effect.fail(ownerFailure('unavailable', BROWSER_CONNECTION_CLOSED)))
-          }
-        }
-        sent()
-        return Effect.sync(() => {
-          if (!bound.pending.delete(requestId)) return
-          bound.channel.write(encodeRequest({ type: 'cancel', requestId }))
-        })
-      }).pipe(Effect.flatMap(reply => accept(reply, asRequestId(reply.requestId))))
-    )
-
-  const attempt = (url: string, maxHtmlChars: number): Effect.Effect<RenderedPage, RenderFailure> =>
-    exchange(
-      requestId => ({
-        type: 'render',
-        requestId,
-        url,
-        budgetMs: Duration.toMillis(budget),
-        maxHtmlChars,
-      }),
-      reply => {
-        if (reply.type === 'rendered')
-          return Effect.succeed({ ...reply.page, status: reply.page.status })
-        if (reply.type === 'failed') return Effect.fail(reply.error)
-        return Effect.fail(ownerFailure('protocol', 'Browser service returned an unexpected reply'))
-      }
-    )
-
-  const render = (url: string, maxHtmlChars: number): Effect.Effect<RenderedPage, RenderFailure> =>
-    Effect.timeoutOrElse(renderWithReconnect(url, maxHtmlChars), {
-      duration: budget,
-      orElse: () =>
-        Effect.fail(
-          ownerFailure(
-            'unavailable',
-            `Browser read timed out after ${Duration.toSeconds(budget)} seconds, including startup and waiting`
-          )
-        ),
-    })
-
-  const renderWithReconnect = (
-    url: string,
-    maxHtmlChars: number
-  ): Effect.Effect<RenderedPage, RenderFailure> =>
-    attempt(url, maxHtmlChars).pipe(
-      Effect.catchIf(
-        error => error._tag === 'BrowserOwnerError' && error.reason === 'unavailable',
-        () =>
-          Effect.sync(() => {
-            const stale = boundEpoch
-            connection?.channel.close()
-            connection = undefined
-            return stale
-          }).pipe(Effect.flatMap(awaitSupersession), Effect.andThen(attempt(url, maxHtmlChars)))
-      )
-    )
-
-  const endSession = Effect.sync(() => {
-    const current = connection
-    connection = undefined
-    current?.channel.close()
-  })
-  yield* Scope.addFinalizer(yield* Effect.scope, endSession)
-  return { render, endSession }
-})
 
 export interface BrowserOwnerStatus {
   readonly profile: BrowserProfileStatus
@@ -634,108 +132,6 @@ interface BrowserAdmin {
     wait: Duration.Duration
   ) => Effect.Effect<RevocationOutcome, BrowserProfileError | BrowserOwnerError>
   readonly enable: Effect.Effect<void, BrowserProfileError | BrowserOwnerError>
-}
-
-const connectForAdmin = (
-  paths: BrowserProfilePaths
-): Effect.Effect<
-  {
-    readonly request: (request: OwnerRequest) => Effect.Effect<OwnerReply, BrowserOwnerError>
-    readonly close: Effect.Effect<void>
-  },
-  BrowserOwnerError,
-  Scope.Scope
-> =>
-  Effect.gen(function* () {
-    const locator = readLocator(paths)
-    if (locator === undefined)
-      return yield* ownerFailure('unavailable', 'No browser service available')
-    const socket = yield* Effect.acquireRelease(
-      Effect.try({
-        try: () => createConnection({ path: locator.socket }),
-        catch: cause => ownerFailure('unavailable', errorText(cause)),
-      }),
-      acquired => Effect.sync(() => acquired.destroy())
-    )
-    socket.unref()
-    const bound = yield* Effect.callback<
-      { readonly channel: FrameChannel; readonly pending: Map<string, PendingReply> },
-      BrowserOwnerError
-    >(resume => {
-      const pending = new Map<string, PendingReply>()
-      let settled = false
-      const channel = readFrames(
-        socket,
-        replyLimit(defaultFetchLimits.maxBytes),
-        text => {
-          const decoded = decodeReply(text)
-          if (decoded._tag !== 'Success') return
-          const waiter = pending.get(decoded.success.requestId)
-          pending.delete(decoded.success.requestId)
-          waiter?.settle(decoded.success)
-        },
-        message => {
-          const waiting = [...pending.values()]
-          pending.clear()
-          for (const waiter of waiting) waiter.broken(message)
-          if (!settled) {
-            settled = true
-            resume(Effect.fail(ownerFailure('unavailable', message)))
-          }
-        }
-      )
-      socket.once('connect', () => {
-        if (settled) return
-        settled = true
-        resume(Effect.succeed({ channel, pending }))
-      })
-      return Effect.void
-    })
-    return {
-      close: Effect.sync(() => bound.channel.close()),
-      request: (request: OwnerRequest) =>
-        Effect.callback<OwnerReply, BrowserOwnerError>(resume => {
-          bound.pending.set(request.requestId, {
-            settle: reply => resume(Effect.succeed(reply)),
-            broken: message => resume(Effect.fail(ownerFailure('unavailable', message))),
-          })
-          if (!bound.channel.write(encodeRequest(request))) {
-            bound.pending.delete(request.requestId)
-            resume(Effect.fail(ownerFailure('unavailable', BROWSER_CONNECTION_CLOSED)))
-          }
-          return Effect.sync(() => {
-            bound.pending.delete(request.requestId)
-          })
-        }),
-    }
-  })
-
-const asRequestId = Schema.decodeSync(RequestId)
-const newRequestId = (): RequestId => asRequestId(randomUUID())
-
-const ownerRecorded = (paths: BrowserProfilePaths): boolean =>
-  lstatSync(paths.locator, { throwIfNoEntry: false }) !== undefined
-
-const requireSettledOwner = (paths: BrowserProfilePaths): Effect.Effect<void, BrowserOwnerError> =>
-  Effect.suspend(() =>
-    ownerRecorded(paths)
-      ? Effect.fail(
-          ownerFailure(
-            'unavailable',
-            `Chrome shutdown is unverified. Stop dev's browser service and Chrome processes for this copy. Verify they are gone before removing ${paths.locator}.`
-          )
-        )
-      : Effect.void
-  )
-
-const gateHeld = (paths: BrowserProfilePaths): boolean => {
-  try {
-    privateBrowserDirectory(paths.root)
-    const probe = native().flockProbe(paths.gate, true)
-    return probe !== 'free' && probe !== 'missing'
-  } catch {
-    return true
-  }
 }
 
 const withStartupGate = <A, E>(
@@ -876,6 +272,63 @@ interface OwnerClient {
   readonly renders: Map<string, Fiber.Fiber<void>>
   rendering: boolean
   closed: boolean
+}
+
+const normalizeHostKey = (hostname: string): string => hostname.toLowerCase().replace(/\.+$/, '')
+
+export const makeRenderSubrequestPolicy = (
+  resolve: AddressResolver,
+  scope: Scope.Scope
+): SubrequestPolicy => {
+  const inFlightDns = new Map<string, Deferred.Deferred<string, WebNetworkError>>()
+  const resolveSingleflight = (hostname: string): Effect.Effect<string, WebNetworkError> =>
+    Effect.suspend(() => {
+      const key = normalizeHostKey(hostname)
+      const existing = inFlightDns.get(key)
+      if (existing !== undefined) return Deferred.await(existing)
+      return Effect.gen(function* () {
+        const current = inFlightDns.get(key)
+        if (current !== undefined) return yield* Deferred.await(current)
+        const pending = yield* Deferred.make<string, WebNetworkError>()
+        inFlightDns.set(key, pending)
+        yield* Effect.forkIn(
+          resolve(hostname).pipe(
+            Effect.onExit(outcome =>
+              Effect.sync(() => {
+                if (inFlightDns.get(key) === pending) inFlightDns.delete(key)
+                Deferred.doneUnsafe(pending, outcome)
+              })
+            ),
+            Effect.ignore
+          ),
+          scope
+        )
+        return yield* Deferred.await(pending)
+      })
+    })
+  const admitWithCache = (admittedHosts: Set<string>) => (url: string) =>
+    validateUrl(url).pipe(
+      Effect.flatMap(valid => {
+        const key = normalizeHostKey(valid.hostname)
+        if (admittedHosts.has(key)) return Effect.void
+        return resolveSingleflight(valid.hostname).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              admittedHosts.add(key)
+            })
+          ),
+          Effect.asVoid
+        )
+      })
+    )
+  return {
+    admit: url =>
+      validateUrl(url).pipe(
+        Effect.flatMap(valid => resolveSingleflight(valid.hostname)),
+        Effect.asVoid
+      ),
+    forRender: () => ({ admit: admitWithCache(new Set()) }),
+  }
 }
 
 const runBrowserOwner = Effect.fnUntraced(function* (
@@ -1126,40 +579,7 @@ const runBrowserOwner = Effect.fnUntraced(function* (
     )
   })
 
-  const inFlightDns = new Map<string, Deferred.Deferred<string, WebNetworkError>>()
-  const resolveSingleflight = (hostname: string): Effect.Effect<string, WebNetworkError> =>
-    Effect.suspend(() => {
-      const key = hostname.toLowerCase()
-      const existing = inFlightDns.get(key)
-      if (existing !== undefined) return Deferred.await(existing)
-      return Effect.gen(function* () {
-        const current = inFlightDns.get(key)
-        if (current !== undefined) return yield* Deferred.await(current)
-        const pending = yield* Deferred.make<string, WebNetworkError>()
-        inFlightDns.set(key, pending)
-        yield* Effect.forkIn(
-          resolve(hostname).pipe(
-            Effect.onExit(outcome =>
-              Effect.sync(() => {
-                if (inFlightDns.get(key) === pending) inFlightDns.delete(key)
-                Deferred.doneUnsafe(pending, outcome)
-              })
-            ),
-            Effect.ignore
-          ),
-          ownerScope
-        )
-        return yield* Deferred.await(pending)
-      })
-    })
-
-  const policy = {
-    admit: (url: string) =>
-      validateUrl(url).pipe(
-        Effect.flatMap(valid => resolveSingleflight(valid.hostname)),
-        Effect.asVoid
-      ),
-  }
+  const policy = makeRenderSubrequestPolicy(resolve, ownerScope)
 
   const openChrome: Effect.Effect<LiveChrome, BrowserError | BrowserProfileError> =
     Effect.uninterruptible(
@@ -1736,165 +1156,6 @@ export const serveBrowserOwner = (options: OwnerServeOptions = {}): void => {
     ),
     { disableErrorReporting: true }
   )
-}
-
-const OWNER_ENTRY = runtimeEntryUrl('web-browser-owner')
-
-export const makeOwnerBootstrap = (options: {
-  readonly dataHome: string
-  readonly entry?: URL
-  readonly onFailure?: (message: string) => void
-  readonly bootstrapBudget?: Duration.Duration
-}): EnsureOwner => {
-  const paths = browserProfilePaths(options.dataHome)
-  const entry = fileURLToPath(options.entry ?? OWNER_ENTRY)
-  const bootstrapBudget = options.bootstrapBudget ?? BOOTSTRAP_BUDGET
-  const spawn = Effect.callback<void, BrowserOwnerError>(resume => {
-    let child: ChildProcess
-    try {
-      child = fork(entry, [], {
-        cwd: dirname(paths.root),
-        detached: true,
-        execArgv: [],
-        stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
-        env: withNativeAddon(withCompileCache({ ...process.env, DEV_DATA_HOME: options.dataHome })),
-      })
-    } catch (cause) {
-      resume(Effect.fail(ownerFailure('bootstrap', errorText(cause))))
-      return
-    }
-    let transferred = false
-    let settled = false
-    const settle = (result: Effect.Effect<void, BrowserOwnerError>): void => {
-      if (settled) return
-      settled = true
-      resume(result)
-    }
-    const abandon = (message: string): void => {
-      if (!transferred) {
-        try {
-          child.kill('SIGKILL')
-        } catch {}
-      }
-      settle(Effect.fail(ownerFailure('bootstrap', message)))
-    }
-    const sendIpc = (message: Record<string, unknown>): void => {
-      if (!child.connected) {
-        abandon('Browser service closed its startup channel')
-        return
-      }
-      try {
-        child.send(message, cause => {
-          if (cause !== null) abandon(errorText(cause))
-        })
-      } catch (cause) {
-        abandon(errorText(cause))
-      }
-    }
-    child.on('message', (raw: unknown) => {
-      const decoded = decodeBootstrapReply(raw)
-      if (decoded._tag !== 'Success') return
-      const reply = decoded.success
-      if (reply.type === 'prepared') {
-        transferred = true
-        sendIpc({ type: 'commit' })
-        return
-      }
-      if (reply.type === 'ready') {
-        child.unref()
-        settle(Effect.void)
-        return
-      }
-      options.onFailure?.(reply.message)
-      if (!transferred) {
-        try {
-          child.kill('SIGKILL')
-        } catch {}
-      }
-      settle(Effect.fail(ownerFailure(reply.reason, reply.message)))
-    })
-    child.on('error', cause => abandon(errorText(cause)))
-    child.once('exit', () => {
-      if (transferred && readLocator(paths) !== undefined) {
-        settle(Effect.void)
-        return
-      }
-      abandon('Browser service stopped during startup')
-    })
-    sendIpc({ type: 'prepare', dataHome: options.dataHome })
-    return Effect.sync(() => {
-      if (transferred) {
-        try {
-          if (child.connected) child.disconnect()
-        } catch {}
-        child.unref()
-      } else {
-        try {
-          child.kill('SIGKILL')
-        } catch {}
-      }
-    })
-  }).pipe(
-    Effect.timeoutOrElse({
-      duration: bootstrapBudget,
-      orElse: () =>
-        Effect.fail(ownerFailure('bootstrap', 'Browser service not ready within ten seconds')),
-    })
-  )
-  type GateOutcome = 'published' | 'free' | 'held'
-  const gateOutcome = (): GateOutcome => {
-    if (readLocator(paths) !== undefined) return 'published'
-    return gateHeld(paths) ? 'held' : 'free'
-  }
-  const awaitGateOutcome: Effect.Effect<GateOutcome> = watchCondition(
-    paths.root,
-    bootstrapBudget,
-    () => {
-      const outcome = gateOutcome()
-      return { done: outcome !== 'held', value: outcome }
-    }
-  )
-  const heldWithoutOwner = ownerFailure(
-    'bootstrap',
-    'Dev locked browser startup but no browser service was ready within ten seconds'
-  )
-  const followPublication: Effect.Effect<void, BrowserOwnerError> = Effect.flatMap(
-    awaitGateOutcome,
-    outcome =>
-      outcome === 'published'
-        ? Effect.void
-        : Effect.fail(
-            outcome === 'held'
-              ? heldWithoutOwner
-              : ownerFailure('bootstrap', 'Browser startup ended without a running service')
-          )
-  )
-  const spawnOrFollow: Effect.Effect<void, BrowserOwnerError> = spawn.pipe(
-    Effect.catchIf(
-      error => error.reason === 'conflict',
-      () => followPublication
-    )
-  )
-  const follow = (outcome: GateOutcome): Effect.Effect<void, BrowserOwnerError> => {
-    switch (outcome) {
-      case 'published':
-        return Effect.void
-      case 'free':
-        return spawnOrFollow
-      case 'held':
-        return Effect.fail(heldWithoutOwner)
-    }
-  }
-  const starting = Semaphore.makeUnsafe(1)
-  return {
-    ensure: starting.withPermits(1)(
-      Effect.suspend(() =>
-        gateHeld(paths)
-          ? Effect.flatMap(awaitGateOutcome, follow)
-          : Effect.andThen(requireSettledOwner(paths), spawnOrFollow)
-      )
-    ),
-  }
 }
 
 if (isMainEntry('web-browser-owner')) serveBrowserOwner()
