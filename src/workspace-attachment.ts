@@ -49,6 +49,27 @@ import { now, hash, lstatIfExists } from './workspace-platform.ts'
 import { resolveSelection } from './workspace-transitions.ts'
 import { missingCheckoutText } from './workspace-labels.ts'
 
+export const conversationRecordFromCanonical = (input: {
+  readonly sessionId: string
+  readonly sessionFile: string
+  readonly dataHome: string
+}): {
+  readonly conversation: BoundConversation
+  readonly key: string
+  readonly identity: string
+} => {
+  const conversation = {
+    sessionId: input.sessionId,
+    sessionFile: CanonicalSessionFile.make(input.sessionFile),
+    dataHome: input.dataHome,
+  }
+  return {
+    conversation,
+    key: hash(JSON.stringify(conversation)),
+    identity: conversationIdentity(conversation),
+  }
+}
+
 export const conversationRecord = (
   input: WorkspaceConversation
 ): {
@@ -63,16 +84,11 @@ export const conversationRecord = (
     (!sessionInfo.isFile() || sessionInfo.isSymbolicLink() || sessionInfo.nlink !== 1)
   )
     requireReview(`Conversation file is not a regular, uniquely linked file: ${sessionPath}`)
-  const sessionFile = CanonicalSessionFile.make(conversationFileSlot(sessionPath, sessionInfo))
+  const sessionFile = conversationFileSlot(sessionPath, sessionInfo)
   const dataHome = realpathSync.native(resolve(input.dataHome))
   if (!statSync(dataHome).isDirectory())
     invalid(`Conversation data home is not a directory: ${dataHome}`)
-  const conversation = { sessionId: input.sessionId, sessionFile, dataHome }
-  return {
-    conversation,
-    key: hash(JSON.stringify(conversation)),
-    identity: conversationIdentity(conversation),
-  }
+  return conversationRecordFromCanonical({ sessionId: input.sessionId, sessionFile, dataHome })
 }
 
 const CHECKOUT_CHANGED_DURING_RECOVERY = 'The checkout changed during recovery'

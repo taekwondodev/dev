@@ -227,7 +227,7 @@ try {
           dataHome: home,
         })
         const published = () =>
-          ['conversations', 'incarnations'].map(family =>
+          ['paths', 'conversations', 'incarnations'].map(family =>
             readdirSync(join(namespace, 'gates', family)).toSorted()
           )
         const before = published()
@@ -235,7 +235,28 @@ try {
         assert.deepEqual(
           published(),
           before,
-          'probing a conversation publishes no conversation or incarnation gate'
+          'probing a conversation publishes no path, conversation or incarnation gate'
+        )
+        const activeRecord = conversationRecord({
+          sessionId: 'active',
+          sessionFile: active,
+          dataHome: home,
+        })
+        assert.equal(
+          conversationInUse(observer, activeRecord),
+          true,
+          'probing detects a conversation held via file gate without creating gates'
+        )
+        assert.deepEqual(
+          published(),
+          before,
+          'probing a file-gate-held conversation publishes no new gate'
+        )
+        const releasedRecord = conversationRecord(conversation)
+        assert.equal(
+          conversationInUse(observer, releasedRecord),
+          false,
+          'probing an existing released conversation file gate returns false'
         )
         const presence = acquireConversationPresence(observer.paths, probed.identity, 0)
         try {
@@ -251,7 +272,7 @@ try {
   const quotaHome = join(root, 'quota-home')
   const quotaLeads = join(quotaHome, 'sessions')
   mkdirSync(quotaLeads, { recursive: true })
-  for (let index = 0; index <= 500; index++)
+  for (let index = 0; index <= 540; index++)
     makeSession(quotaLeads, String(index).padStart(3, '0'), 1000 + index)
   assert.equal(
     await Effect.runPromise(
@@ -264,11 +285,12 @@ try {
         )
       )
     ),
-    1,
-    'the production default retains the newest 500 lead conversations'
+    41,
+    'the production default retains the newest 500 lead conversations across multi-chunk disposal'
   )
   assert.equal(existsSync(join(quotaLeads, '000.jsonl')), false)
-  assert.ok(existsSync(join(quotaLeads, '001.jsonl')))
+  assert.equal(existsSync(join(quotaLeads, '040.jsonl')), false)
+  assert.ok(existsSync(join(quotaLeads, '041.jsonl')))
 
   const discoveryDir = join(root, 'recent-discovery')
   assert.equal(
