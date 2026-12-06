@@ -1,6 +1,6 @@
 import './compile-cache-adoption.ts'
 import { parentPort, workerData } from 'node:worker_threads'
-import { BrowserProfileError, refreshProfileCopySync, type RefreshInput } from './web-profile.ts'
+import { ProfileSyncError, refreshProfileCopySync, type RefreshInput } from './web-profile-sync.ts'
 
 const port = parentPort
 if (port !== null) {
@@ -8,7 +8,7 @@ if (port !== null) {
     const result = refreshProfileCopySync(workerData as RefreshInput)
     port.postMessage({ ok: true, result })
   } catch (cause) {
-    if (cause instanceof BrowserProfileError)
+    if (cause instanceof ProfileSyncError)
       port.postMessage({ ok: false, reason: cause.reason, message: cause.message })
     else
       port.postMessage({

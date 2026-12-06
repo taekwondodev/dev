@@ -1811,7 +1811,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
   const ensureJobBrowser = (job: Job): Effect.Effect<void, BrowserOwnerError> => {
     const { token } = job.lifecycle
     return Effect.gen(function* () {
-      const webBrowserOwner = yield* Effect.promise(() => import('./web-runtime.ts'))
+      const webBrowserOwner = yield* Effect.promise(() => import('./web-browser-client.ts'))
       const toBrowserError = (cause: unknown): BrowserOwnerError =>
         cause instanceof webBrowserOwner.BrowserOwnerError
           ? cause

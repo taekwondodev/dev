@@ -154,6 +154,54 @@ try {
     /must be forked with an IPC channel/,
     'bundled web-browser-owner.mjs executes serveBrowserOwner instead of exiting silently'
   )
+  for (const [webModule, forbidden] of [
+    [
+      './src/web-reader.ts',
+      [
+        'web-browser-owner',
+        'web-browser.ts',
+        'web-profile.ts',
+        'node:sqlite',
+        '@effect/platform-node',
+      ],
+    ],
+    [
+      './src/web-browser-client.ts',
+      [
+        'web-browser-owner',
+        'web-browser.ts',
+        'web-profile.ts',
+        'node:sqlite',
+        '@effect/platform-node',
+      ],
+    ],
+    ['./src/web-profile-worker.ts', ['effect', '@effect/platform-node']],
+    ['./src/web-extract-worker.ts', ['effect', '@effect/platform-node']],
+  ] as const) {
+    const webIsolation = spawnSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '--eval',
+        `import assert from 'node:assert/strict'
+        import { registerHooks } from 'node:module'
+        const forbidden = ${JSON.stringify(forbidden)}
+        registerHooks({
+          resolve(specifier, context, nextResolve) {
+            for (const entry of forbidden)
+              assert.ok(
+                specifier !== entry && !specifier.startsWith(\`\${entry}/\`) && !specifier.includes(entry),
+                \`\${${JSON.stringify(webModule)}} must not eagerly load \${entry} (got \${specifier})\`
+              )
+            return nextResolve(specifier, context)
+          },
+        })
+        await import(${JSON.stringify(webModule)})`,
+      ],
+      { encoding: 'utf8', timeout: 30_000 }
+    )
+    assert.equal(webIsolation.status, 0, webIsolation.stderr)
+  }
   const cleanupHome = join(sandbox, 'cleanup-boot')
   mkdirSync(cleanupHome, { mode: 0o700 })
   const cleanupBoot = spawnSync(
