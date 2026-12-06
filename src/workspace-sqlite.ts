@@ -29,7 +29,7 @@ export const sqliteBusy = (cause: unknown): boolean => {
   return code === 5 || code === 6
 }
 
-const BUSY_TIMEOUT_MS = 5000
+export const BUSY_TIMEOUT_MS = 5000
 
 export type SqlRow = Record<string, unknown>
 
@@ -522,7 +522,7 @@ const verifyDatabaseIdentity = (path: string, parentDir?: string): string => {
 }
 
 export const databaseFile = (path: string): void => {
-  verifyDatabaseIdentity(path)
+  verifyDatabaseIdentity(path, dirname(path))
 }
 const validatedFiles = new Set<string>()
 const readDataVersion = (db: DatabaseSync): number =>
@@ -539,7 +539,7 @@ const configureRecordDb = (db: DatabaseSync, path: string, kind: 'catalog' | 'sh
   requireWal(db, path)
   const synchronous = numberField(first(db, 'PRAGMA synchronous'), 'synchronous')
   if (synchronous !== 1) unavailable(`Dev's checkout database has unsafe save settings: ${path}`)
-  const identity = verifyDatabaseIdentity(path)
+  const identity = verifyDatabaseIdentity(path, dirname(path))
   if (!validatedFiles.has(identity)) {
     if (schemaCatalog(db) !== expectedCatalog(schemaFor(kind)))
       unavailable(
@@ -570,7 +570,7 @@ export const openRecordConnection = (
       if (initialize === undefined) unavailable(`Dev checkout database is missing: ${path}`)
       createPublishedDatabase(path, kind, initialize)
     }
-    const opening = verifyDatabaseIdentity(path)
+    const opening = verifyDatabaseIdentity(path, dirname(path))
     const db = new DatabaseSync(path, {
       timeout: BUSY_TIMEOUT_MS,
       allowExtension: false,

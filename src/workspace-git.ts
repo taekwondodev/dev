@@ -607,7 +607,7 @@ export const worktreeHeads = (repositoryPath: string): ReadonlyMap<string, Works
     const head = listedHead(fields)
     if (path === undefined || head === undefined) continue
     try {
-      listed.push([realpathSync(path), head])
+      listed.push([realpathSync.native(path), head])
     } catch {}
   }
   const subjects = commitSubjects(
@@ -736,7 +736,7 @@ const checkedOutBranchPath = (repositoryPath: string, branch: string): string | 
     if (rawPath === undefined || head === undefined) continue
     if (head.kind !== 'branch' || head.name !== branch) continue
     try {
-      return realpathSync(rawPath)
+      return realpathSync.native(rawPath)
     } catch {
       return rawPath
     }

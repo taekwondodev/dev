@@ -44,7 +44,7 @@ const logAvailability = (path: string): boolean | undefined => {
       info.nlink === 1 &&
       info.uid === effectiveUid() &&
       (info.mode & 0o400) !== 0 &&
-      realpathSync(path) === path
+      realpathSync.native(path) === path
     )
   } catch (cause) {
     return hasErrorCode(cause, 'ENOENT') ? false : undefined
