@@ -680,29 +680,37 @@ const rememberConfigStamp = (record: WorkspaceRecord): void => {
   verifiedConfigStamps.set(record.commonPath, `${record.objectFormat}\0${configStamp}`)
 }
 
+export const hasVerifiedConfigStamp = (commonPath: string, objectFormat: string): boolean => {
+  const known = verifiedConfigStamps.get(commonPath)
+  return known !== undefined && known.startsWith(`${objectFormat}\0`)
+}
+
 export const matchesVerifiedConfigStamp = (
   path: string,
   commonPath: string,
   gitAdminPath: string,
   objectFormat: string
 ): boolean => {
+  const known = verifiedConfigStamps.get(commonPath)
+  if (known === undefined || !known.startsWith(`${objectFormat}\0`)) return false
   const configStamp = native().verifyGitWorkspaceLinks(path, commonPath, gitAdminPath)
-  return (
-    configStamp !== null &&
-    verifiedConfigStamps.get(commonPath) === `${objectFormat}\0${configStamp}`
-  )
+  return configStamp !== null && known === `${objectFormat}\0${configStamp}`
 }
 
-const fastVerifyWorkspaceIdentity = (record: WorkspaceRecord): GitWorkspaceIdentity | undefined => {
-  if (
-    !matchesVerifiedConfigStamp(
-      record.path,
-      record.commonPath,
-      record.gitAdminPath,
-      record.objectFormat
-    )
-  )
-    return undefined
+const fastVerifyWorkspaceIdentity = (
+  record: WorkspaceRecord,
+  verifyLinks?: (record: WorkspaceRecord) => boolean
+): GitWorkspaceIdentity | undefined => {
+  const verified =
+    verifyLinks === undefined
+      ? matchesVerifiedConfigStamp(
+          record.path,
+          record.commonPath,
+          record.gitAdminPath,
+          record.objectFormat
+        )
+      : verifyLinks(record)
+  if (!verified) return undefined
   return {
     path: record.path,
     commonPath: record.commonPath,
@@ -716,7 +724,8 @@ const matchesObjectFormatLength = (objectFormat: string, sha: string): boolean =
 
 export const validateWorkspacePath = (
   record: WorkspaceRecord,
-  observed?: GitWorkspace
+  observed?: GitWorkspace,
+  verifyLinks?: (record: WorkspaceRecord) => boolean
 ): GitWorkspace => {
   if (record.status === 'removed')
     return requireReview(
@@ -724,7 +733,7 @@ export const validateWorkspacePath = (
     )
   if (record.status !== 'ready') return requireReview(unfinishedWorktreeCreationText(record.path))
   if (observed === undefined) {
-    const fast = fastVerifyWorkspaceIdentity(record)
+    const fast = fastVerifyWorkspaceIdentity(record, verifyLinks)
     if (fast !== undefined) {
       const head = readDirectHeadCommit(record.path, record.gitAdminPath, record.commonPath)
       if (head !== undefined && matchesObjectFormatLength(record.objectFormat, head))
