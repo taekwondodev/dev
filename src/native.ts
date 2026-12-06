@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -215,7 +216,7 @@ const compilerFlags = [...nativeBuildFlags, '-bundle', '-undefined', 'dynamic_lo
 const flagsDigest = createHash('sha256').update(compilerFlags.join('\0')).digest('hex').slice(0, 16)
 
 export const nodeIncludeDirectory = (): string =>
-  join(dirname(dirname(realpathSync(process.execPath))), 'include', 'node')
+  join(dirname(dirname(realpathSync.native(process.execPath))), 'include', 'node')
 
 const artifactName = (include: string): string => {
   const hash = createHash('sha256').update(readFileSync(nativeSourcePath))
@@ -240,6 +241,8 @@ const compile = (include: string, output: string): void => {
     execFileSync('clang', [...compilerFlags, `-I${include}`, '-o', output, nativeSourcePath], {
       stdio: ['ignore', 'pipe', 'pipe'],
       encoding: 'utf8',
+      timeout: 60_000,
+      maxBuffer: 16 * 1024 * 1024,
     })
   } catch (cause) {
     throw new Error(
@@ -307,6 +310,20 @@ const parseAddonToken = (raw: string): AddonToken | undefined => {
   }
 }
 
+const ADDON_ARTIFACT_NAME = /^dev-native-[0-9a-f]{16}\.node$/
+
+const isTrustedRegularBinary = (path: string): boolean => {
+  try {
+    const info = lstatSync(path)
+    if (info.isSymbolicLink() || !info.isFile()) return false
+    const uid = process.geteuid?.()
+    if (uid !== undefined && info.uid !== uid) return false
+    return (info.mode & 0o022) === 0
+  } catch {
+    return false
+  }
+}
+
 const validateInheritedToken = (raw: string | undefined): string | undefined => {
   if (raw === undefined || raw.length === 0) return undefined
   const token = parseAddonToken(raw)
@@ -319,18 +336,9 @@ const validateInheritedToken = (raw: string | undefined): string | undefined => 
     return undefined
   const normalized = resolve(token.path)
   const name = basename(normalized)
-  if (
-    dirname(normalized) !== artifactDirectory ||
-    !name.startsWith('dev-native-') ||
-    !name.endsWith('.node')
-  )
+  if (dirname(normalized) !== artifactDirectory || !ADDON_ARTIFACT_NAME.test(name))
     return undefined
-  try {
-    const info = lstatSync(normalized)
-    if (info.isSymbolicLink() || !info.isFile()) return undefined
-  } catch {
-    return undefined
-  }
+  if (!isTrustedRegularBinary(normalized)) return undefined
   let stamp: SourceStamp | undefined
   try {
     stamp = readSourceStamp()
@@ -391,11 +399,12 @@ export const ensureNative = (): string => {
   const include = nodeIncludeDirectory()
   const name = artifactName(include)
   const artifact = join(artifactDirectory, name)
-  if (!existsSync(artifact)) {
+  if (!isTrustedRegularBinary(artifact)) {
     mkdirSync(artifactDirectory, { recursive: true, mode: 0o700 })
     const temporary = join(artifactDirectory, `.${name}.${randomUUID()}.tmp`)
     try {
       compile(include, temporary)
+      chmodSync(temporary, 0o700)
       renameSync(temporary, artifact)
     } finally {
       try {
