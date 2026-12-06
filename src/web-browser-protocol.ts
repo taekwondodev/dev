@@ -200,7 +200,7 @@ export const decodeLocator = Schema.decodeUnknownResult(Schema.fromJsonString(Lo
 export const decodeBootstrap = Schema.decodeUnknownResult(BootstrapMessageSchema)
 export const decodeBootstrapReply = Schema.decodeUnknownResult(BootstrapReplySchema)
 
-export const installationPath = (): string => realpathSync(INSTALLATION_ROOT)
+export const installationPath = (): string => realpathSync.native(INSTALLATION_ROOT)
 
 export const replyLimit = (maxHtmlChars: number): number => 3 * maxHtmlChars + 64 * 1024
 
@@ -292,9 +292,10 @@ export const BROWSER_CONNECTION_CLOSED = 'Browser connection closed'
 
 export const readFrames = (
   socket: Socket,
-  limit: number,
+  readLimit: number,
   onFrame: (text: string) => void,
-  onBroken: (message: string) => void
+  onBroken: (message: string) => void,
+  writeLimit: number = readLimit
 ): FrameChannel => {
   let pending: Uint8Array[] = []
   let buffered = 0
@@ -313,18 +314,20 @@ export const readFrames = (
     return whole
   }
   socket.on('data', (chunk: Uint8Array) => {
-    if (buffered + chunk.length > 2 * (4 + limit)) {
-      broken(`Browser connection exceeded its ${2 * (4 + limit)}-byte limit`)
+    if (socket.destroyed) return
+    if (buffered + chunk.length > 2 * (4 + readLimit)) {
+      broken(`Browser connection exceeded its ${2 * (4 + readLimit)}-byte limit`)
       return
     }
     pending.push(chunk)
     buffered += chunk.length
     for (;;) {
+      if (socket.destroyed) return
       if (frameLength === undefined) {
         if (buffered < 4) return
         const length = coalesced().readUInt32BE(0)
-        if (length > limit) {
-          broken(`Browser message too large: ${length} bytes (limit ${limit})`)
+        if (length > readLimit) {
+          broken(`Browser message too large: ${length} bytes (limit ${readLimit})`)
           return
         }
         frameLength = length
@@ -344,7 +347,7 @@ export const readFrames = (
   return {
     write: text => {
       if (socket.destroyed || socket.writableEnded) return false
-      if (socket.writableLength > 2 * limit) {
+      if (socket.writableLength > 2 * writeLimit) {
         broken('Browser connection could not send more data')
         return false
       }

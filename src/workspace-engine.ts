@@ -136,12 +136,31 @@ export class WorkspaceEngine {
   close(): Promise<void> {
     return attempt(() => {
       if (this.closed) return
-      for (const state of this.states.values()) {
-        this.authority.withHandles(() => settleClosingState(this.authority, state))
-        state.releaseConversation()
-      }
       this.closed = true
-      this.authority.close()
+      const states = [...this.states.values()]
+      this.states.clear()
+      let firstError: WorkspaceError | undefined
+      try {
+        for (const state of states) {
+          try {
+            this.authority.withHandles(() => settleClosingState(this.authority, state))
+          } catch (cause) {
+            firstError ??= asWorkspaceError(cause)
+          }
+          try {
+            state.releaseConversation()
+          } catch (cause) {
+            firstError ??= asWorkspaceError(cause)
+          }
+        }
+      } finally {
+        try {
+          this.authority.close()
+        } catch (cause) {
+          firstError ??= asWorkspaceError(cause)
+        }
+      }
+      if (firstError !== undefined) throw firstError
     })
   }
 }

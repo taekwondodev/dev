@@ -239,6 +239,15 @@ const files: Record<string, string> = {
     "export const ok = (code: string) => code === 'ENOENT'",
     '',
   ].join('\n'),
+  'src/realpath-bad.ts': [
+    "import { realpathSync } from 'node:fs'",
+    "import * as fs from 'node:fs'",
+    'export const jsDirect = (path: string) => realpathSync(path)',
+    'export const jsNamespace = (path: string) => fs.realpathSync(path)',
+    'export const nativeDirect = (path: string) => realpathSync.native(path)',
+    'export const nativeNamespace = (path: string) => fs.realpathSync.native(path)',
+    '',
+  ].join('\n'),
   'src/import-meta-url.ts': [
     "import { fileURLToPath } from 'node:url'",
     'export const bad = fileURLToPath(import.meta.url)',
@@ -335,6 +344,7 @@ const expected: Record<string, string[]> = {
   'src/fs-blind.ts': [7, 14, 21, 28].map(line => `no-blind-fs-catch:${line}`),
   'src/sqlite-changes.ts': ['no-select-changes:1', 'no-select-changes:2'],
   'src/enotdir-missing.ts': ['no-enotdir-as-missing:1'],
+  'src/realpath-bad.ts': ['no-js-realpath:3', 'no-js-realpath:4'],
   'src/import-meta-url.ts': ['no-import-meta-file-url:2'],
   'src/migration-bad.ts': [
     'no-schema-migrations:1',

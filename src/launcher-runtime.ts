@@ -185,7 +185,7 @@ const parseArgs = (argv: readonly string[]): Effect.Effect<LaunchOptions, Launch
         browserArgs?: readonly string[]
         task?: { readonly id?: string }
       } = {
-        cwd: realpathSync(process.cwd()),
+        cwd: realpathSync.native(process.cwd()),
         continueSession: false,
         diagnostics: false,
         probeRuntime: false,
@@ -193,7 +193,8 @@ const parseArgs = (argv: readonly string[]): Effect.Effect<LaunchOptions, Launch
       }
       for (let index = 0; index < argv.length; index += 1) {
         const arg = argv[index]
-        if (arg === '--cwd') values.cwd = realpathSync(resolve(nextArgument(argv, ++index, arg)))
+        if (arg === '--cwd')
+          values.cwd = realpathSync.native(resolve(nextArgument(argv, ++index, arg)))
         else if (arg === '--data-home') values.dataHome = resolve(nextArgument(argv, ++index, arg))
         else if (arg === '--profile') values.profile = nextArgument(argv, ++index, arg)
         else if (arg === '--save-profile') values.saveProfile = nextArgument(argv, ++index, arg)
@@ -1646,7 +1647,7 @@ const CANNOT_LOAD_SELECTED_PROFILE = 'Cannot load selected profile'
 const diagnosticNodeLine = (): string => {
   let executable: string
   try {
-    executable = realpathSync(process.execPath)
+    executable = realpathSync.native(process.execPath)
   } catch {
     executable = process.execPath
   }
@@ -1660,7 +1661,8 @@ const diagnosticNodeLine = (): string => {
 
 const run = Effect.fnUntraced(function* (
   argv: readonly string[],
-  dependencies: LauncherDependencies
+  dependencies: LauncherDependencies,
+  exitSignal?: { code: SignalCode | undefined }
 ) {
   const options = yield* parseArgs(argv)
   if (options.help) {
@@ -2106,12 +2108,12 @@ const run = Effect.fnUntraced(function* (
   const returnCwd = process.cwd()
   const outerScope = yield* Effect.scope
   const ending = makeSessionEnd()
-  const exitOnSignal = (code: SignalCode): Effect.Effect<never> =>
+  const recordSignalExit = (code: SignalCode): Effect.Effect<void> =>
     reported(lease.release.pipe(Effect.orDie)).pipe(
       Effect.andThen(
         Effect.sync(() => {
           process.exitCode = code
-          return process.exit(code)
+          if (exitSignal !== undefined) exitSignal.code = code
         })
       )
     )
@@ -2177,7 +2179,10 @@ const run = Effect.fnUntraced(function* (
   return yield* Effect.gen(function* () {
     yield* Effect.ensuring(sessionProgram, Scope.close(readerScope, Exit.void))
     const ended = ending.current()
-    if (ended.phase === 'signalled') return yield* exitOnSignal(ended.code)
+    if (ended.phase === 'signalled') {
+      yield* recordSignalExit(ended.code)
+      return false
+    }
     if (ended.phase !== 'quitting') return false
     yield* lease.release
     const { binding } = workspaceHost.attachment
@@ -2226,7 +2231,7 @@ const run = Effect.fnUntraced(function* (
             Cause.hasInterruptsOnly(exit.cause)
               ? Effect.void
               : write(errorText(Cause.squash(exit.cause)), process.stderr)
-          ).pipe(Effect.andThen(exitOnSignal(ended.code)))
+          ).pipe(Effect.andThen(recordSignalExit(ended.code)))
         case 'quitting':
           return write(quitFailureNotice(workspaceHost.isDetached(), exit.cause))
       }
@@ -2240,21 +2245,29 @@ export const launch = (
   argv: readonly string[],
   dependencies: LauncherDependencies = { workspaceLifecycle: makeWorkspaceLifecycle() }
 ) =>
-  run(argv, dependencies).pipe(
-    Effect.catch(error =>
-      Effect.sync(() => {
-        process.stderr.write(`${error.message}\n`)
-        process.exitCode = error._tag === 'WorkspaceCommandError' ? error.exitCode : 1
-        return false
-      })
-    ),
-
-    Effect.tap(quit =>
-      quit === true ? Effect.sync(() => process.exit(process.exitCode ?? 0)) : Effect.void
-    ),
-    Effect.asVoid,
-    Effect.provide(LauncherServices)
-  )
+  Effect.suspend(() => {
+    const exitSignal: { code: SignalCode | undefined } = { code: undefined }
+    return run(argv, dependencies, exitSignal).pipe(
+      Effect.catch(error =>
+        Effect.sync(() => {
+          if (exitSignal.code !== undefined) return false
+          process.stderr.write(`${error.message}\n`)
+          process.exitCode = error._tag === 'WorkspaceCommandError' ? error.exitCode : 1
+          return false
+        })
+      ),
+      Effect.onExit(() =>
+        exitSignal.code === undefined
+          ? Effect.void
+          : Effect.sync(() => process.exit(exitSignal.code))
+      ),
+      Effect.tap(quit =>
+        quit === true ? Effect.sync(() => process.exit(process.exitCode ?? 0)) : Effect.void
+      ),
+      Effect.asVoid,
+      Effect.provide(LauncherServices)
+    )
+  })
 
 export const main = () =>
   NodeRuntime.runMain(launch(process.argv.slice(2)), { disableErrorReporting: true })

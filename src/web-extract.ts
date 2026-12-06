@@ -104,7 +104,7 @@ const getExtractWorker = (): ExtractWorkerState => {
 const extractHtmlInWorker = (html: string, base: string): Effect.Effect<Extracted> =>
   Effect.callback<Extracted>(resume => {
     let id = 0
-    let state: ExtractWorkerState
+    let state: ExtractWorkerState | undefined
     try {
       state = getExtractWorker()
       clearWorkerIdle()
@@ -117,12 +117,17 @@ const extractHtmlInWorker = (html: string, base: string): Effect.Effect<Extracte
       })
       state.worker.postMessage({ id, html, base }, [])
     } catch {
+      if (state !== undefined) {
+        if (id !== 0) state.pending.delete(id)
+        scheduleWorkerIdle(state)
+      }
       resume(Effect.map(loadDom, dom => extractHtml(dom, html, base)))
       return
     }
+    const activeState = state
     return Effect.sync(() => {
-      state.pending.delete(id)
-      scheduleWorkerIdle(state)
+      activeState.pending.delete(id)
+      scheduleWorkerIdle(activeState)
     })
   })
 

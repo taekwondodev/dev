@@ -37,7 +37,16 @@ static int safe_open_flags(int flags) {
   return safe;
 }
 
+static bool has_nonroot_trailing_slash(const char *path) {
+  size_t len = strlen(path);
+  return len > 1 && path[len - 1] == '/';
+}
+
 static int open_nofollow(const char *path, int flags) {
+  if (has_nonroot_trailing_slash(path)) {
+    errno = EINVAL;
+    return -1;
+  }
   int safe = safe_open_flags(flags);
   int fd;
   do {
@@ -47,6 +56,10 @@ static int open_nofollow(const char *path, int flags) {
 }
 
 static int openat_nofollow(int dirfd, const char *name, int flags) {
+  if (has_nonroot_trailing_slash(name)) {
+    errno = EINVAL;
+    return -1;
+  }
   int safe = safe_open_flags(flags);
   int fd;
   do {
@@ -56,6 +69,10 @@ static int openat_nofollow(int dirfd, const char *name, int flags) {
 }
 
 static int chmod_nofollow_at(int dirfd, const char *name, mode_t mode) {
+  if (has_nonroot_trailing_slash(name)) {
+    errno = EINVAL;
+    return -1;
+  }
   int res;
   do {
     res = fchmodat(dirfd, name, mode, AT_SYMLINK_NOFOLLOW);
@@ -85,7 +102,11 @@ static int open_dir_0700_at(int dirfd, const char *name, int *out_err) {
 }
 
 static int clone_private_at(int src_fd, int dst_dirfd, const char *dst_name) {
-  return fclonefileat(src_fd, dst_dirfd, dst_name, CLONE_NOOWNERCOPY);
+  int res;
+  do {
+    res = fclonefileat(src_fd, dst_dirfd, dst_name, CLONE_NOOWNERCOPY);
+  } while (res != 0 && errno == EINTR);
+  return res;
 }
 
 static int lock_flock_fd(int fd, int operation) {
@@ -106,11 +127,19 @@ static int release_flock_fd(int fd) {
 }
 
 static void close_fd_scope(int *fd) {
-  if (*fd >= 0) close(*fd);
+  if (*fd >= 0) {
+    int saved = errno;
+    close(*fd);
+    errno = saved;
+  }
 }
 
 static void unlock_flock_scope(int *fd) {
-  if (*fd >= 0) unlock_flock_fd(*fd);
+  if (*fd >= 0) {
+    int saved = errno;
+    unlock_flock_fd(*fd);
+    errno = saved;
+  }
 }
 
 static int take_fd(int *fd) {
@@ -126,7 +155,7 @@ static int take_fd(int *fd) {
 #undef strcat
 #undef sprintf
 #undef vsprintf
-#pragma GCC poison strcpy strcat sprintf vsprintf gets strerror strtok gmtime localtime asctime ctime readdir rand srand ttyname getpwnam getpwuid getgrnam getgrgid getlogin getenv setenv unsetenv putenv chmod utime utimes clonefile clonefileat fclonefileat open openat fchmodat utimensat flock
+#pragma GCC poison strcpy strcat sprintf vsprintf gets strerror strtok gmtime localtime asctime ctime readdir rand srand ttyname getpwnam getpwuid getgrnam getgrgid getlogin getenv setenv unsetenv putenv chmod fchmod creat utime utimes clonefile clonefileat fclonefileat open openat fchmodat utimensat flock
 
 #define PROCESS_COLUMNS 5
 #define KNOWN_COLUMNS 5
@@ -414,6 +443,8 @@ static napi_value verify_sqlite_files(napi_env env, napi_callback_info info) {
     if (parent_type != napi_undefined && parent_type != napi_null) {
       char parent_dir[PATH_MAX];
       if (!read_string(env, argv[2], parent_dir, &failure)) return failure;
+      if (has_nonroot_trailing_slash(parent_dir))
+        return make_verify_error(env, "dir-unsafe", parent_dir);
       struct stat dir_stat;
       if (lstat(parent_dir, &dir_stat) != 0) {
         if (errno == ENOENT) return make_verify_error(env, "dir-missing", parent_dir);
@@ -425,6 +456,8 @@ static napi_value verify_sqlite_files(napi_env env, napi_callback_info info) {
         return make_verify_error(env, "dir-not-private", parent_dir);
     }
   }
+
+  if (has_nonroot_trailing_slash(path)) return make_verify_error(env, "file-unsafe", path);
 
   struct stat db_stat;
   if (lstat(path, &db_stat) != 0) {
@@ -1419,9 +1452,16 @@ static bool verify_parent_ancestors(
       memcpy(prefix, path, pos);
       prefix[pos] = '\0';
       struct stat st;
-      if (fstatat(dirfd, prefix, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+      if (fstatat(
+              dirfd, prefix, &st,
+              AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY | AT_RESOLVE_BENEATH) != 0) {
         seg_err = errno;
-        seg_state = seg_err == ENOENT ? PARENT_MISSING : PARENT_ERROR;
+        if (seg_err == ELOOP) {
+          seg_state = PARENT_SYMLINK;
+          seg_err = 0;
+        } else {
+          seg_state = seg_err == ENOENT ? PARENT_MISSING : PARENT_ERROR;
+        }
       } else if (S_ISLNK(st.st_mode)) {
         seg_state = PARENT_SYMLINK;
         seg_err = 0;
@@ -1806,7 +1846,8 @@ static napi_value flock_acquire(napi_env env, napi_callback_info info) {
     SCOPED_FD fd = open_nofollow(path, O_RDONLY | (create ? O_CREAT : 0));
     if (fd < 0) {
       if (errno == ENOENT) return make_flock_error(env, "missing");
-      if (errno == ELOOP || errno == EISDIR) return make_flock_error(env, "unsafe");
+      if (errno == ELOOP || errno == EISDIR || errno == EOPNOTSUPP)
+        return make_flock_error(env, "unsafe");
       return fail(env, "open", errno);
     }
     struct stat st;
@@ -1925,39 +1966,70 @@ static int read_up_to(int fd, char *buffer, size_t want, size_t *total) {
 
 static napi_value probe_flock_marker(
     napi_env env, const char *path, bool shared, const char *expected, size_t expected_len) {
-  SCOPED_FD fd = open_nofollow(path, O_RDONLY);
-  if (fd < 0) {
-    int code = errno;
-    if (code == ENOENT) return text(env, "missing");
-    if (code == ELOOP || code == EISDIR) return text(env, "unsafe");
-    return fail(env, "open", code);
-  }
-  struct stat st;
-  if (fstat(fd, &st) != 0) return fail(env, "fstat", errno);
-  if (st.st_nlink == 0) return text(env, "missing");
-  if (!S_ISREG(st.st_mode) || st.st_nlink > 1 || st.st_uid != geteuid() ||
-      (st.st_mode & 0077) != 0)
-    return text(env, "unsafe");
-  int lock_code = lock_flock_fd(fd, (shared ? LOCK_SH : LOCK_EX) | LOCK_NB);
-  if (lock_code == EWOULDBLOCK) return text(env, "held");
-  if (lock_code != 0) return fail(env, "flock", lock_code);
-  SCOPED_FLOCK locked = fd;
-  if (expected == NULL) return text(env, "free");
-  size_t want = expected_len + 1;
-  char actual_stack[4096];
-  char *actual_heap = want > sizeof actual_stack ? malloc(want) : NULL;
-  if (want > sizeof actual_stack && actual_heap == NULL) return fail(env, "malloc", ENOMEM);
-  char *actual = actual_heap != NULL ? actual_heap : actual_stack;
-  size_t total = 0;
-  int read_code = read_up_to(fd, actual, want, &total);
-  if (read_code != 0) {
+  for (int race = 0; race < FLOCK_RACE_ATTEMPTS; race += 1) {
+    SCOPED_FD fd = open_nofollow(path, O_RDONLY);
+    if (fd < 0) {
+      int code = errno;
+      if (code == ENOENT) return text(env, "missing");
+      if (code == ELOOP || code == EISDIR || code == EOPNOTSUPP) return text(env, "unsafe");
+      return fail(env, "open", code);
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) return fail(env, "fstat", errno);
+    if (st.st_nlink == 0) {
+      if (race + 1 < FLOCK_RACE_ATTEMPTS) continue;
+      return text(env, "missing");
+    }
+    if (!S_ISREG(st.st_mode) || st.st_nlink > 1 || st.st_uid != geteuid() ||
+        (st.st_mode & 0077) != 0)
+      return text(env, "unsafe");
+    int lock_code = lock_flock_fd(fd, (shared ? LOCK_SH : LOCK_EX) | LOCK_NB);
+    if (lock_code == EWOULDBLOCK) return text(env, "held");
+    if (lock_code != 0) return fail(env, "flock", lock_code);
+    SCOPED_FLOCK locked = fd;
+    if (fstat(fd, &st) != 0) return fail(env, "fstat", errno);
+    if (st.st_nlink == 0) {
+      if (race + 1 < FLOCK_RACE_ATTEMPTS) continue;
+      return text(env, "missing");
+    }
+    struct stat current;
+    if (lstat(path, &current) != 0) {
+      int code = errno;
+      if (code == ENOENT) {
+        if (race + 1 < FLOCK_RACE_ATTEMPTS) continue;
+        return text(env, "missing");
+      }
+      return fail(env, "lstat", code);
+    }
+    if (current.st_nlink == 0) {
+      if (race + 1 < FLOCK_RACE_ATTEMPTS) continue;
+      return text(env, "missing");
+    }
+    if (!S_ISREG(st.st_mode) || !S_ISREG(current.st_mode) || st.st_nlink > 1 ||
+        st.st_uid != geteuid() || (st.st_mode & 0077) != 0 || current.st_dev != st.st_dev ||
+        current.st_ino != st.st_ino || current.st_uid != st.st_uid ||
+        (current.st_mode & 07777) != (st.st_mode & 07777) || current.st_nlink != st.st_nlink) {
+      if (S_ISREG(current.st_mode) && race + 1 < FLOCK_RACE_ATTEMPTS) continue;
+      return text(env, "unsafe");
+    }
+    if (expected == NULL) return text(env, "free");
+    size_t want = expected_len + 1;
+    char actual_stack[4096];
+    char *actual_heap = want > sizeof actual_stack ? malloc(want) : NULL;
+    if (want > sizeof actual_stack && actual_heap == NULL) return fail(env, "malloc", ENOMEM);
+    char *actual = actual_heap != NULL ? actual_heap : actual_stack;
+    size_t total = 0;
+    int read_code = read_up_to(fd, actual, want, &total);
+    if (read_code != 0) {
+      free(actual_heap);
+      return fail(env, "read", read_code);
+    }
+    bool matched =
+        total == expected_len && (expected_len == 0 || memcmp(actual, expected, expected_len) == 0);
     free(actual_heap);
-    return fail(env, "read", read_code);
+    return text(env, matched ? "free" : "mismatch");
   }
-  bool matched =
-      total == expected_len && (expected_len == 0 || memcmp(actual, expected, expected_len) == 0);
-  free(actual_heap);
-  return text(env, matched ? "free" : "mismatch");
+  return text(env, "unsafe");
 }
 
 static napi_value flock_probe(napi_env env, napi_callback_info info) {
@@ -2054,8 +2126,8 @@ static napi_value vnode_watcher_create(napi_env env, napi_callback_info info) {
 }
 
 static napi_value vnode_watcher_watch(napi_env env, napi_callback_info info) {
-  size_t argc = 4;
-  napi_value argv[4];
+  size_t argc = 5;
+  napi_value argv[5];
   if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 4)
     return reject(env, "Watcher id, key, path and isDir flag are required");
   int32_t id = -1;
@@ -2068,21 +2140,34 @@ static napi_value vnode_watcher_watch(napi_env env, napi_callback_info info) {
   bool is_dir = false;
   if (napi_get_value_bool(env, argv[3], &is_dir) != napi_ok)
     return reject(env, "A boolean isDir flag is required");
+  bool watch_write = false;
+  if (argc >= 5) {
+    napi_valuetype write_type = napi_undefined;
+    REQUIRE(napi_typeof(env, argv[4], &write_type));
+    if (write_type != napi_undefined && write_type != napi_null) {
+      if (napi_get_value_bool(env, argv[4], &watch_write) != napi_ok)
+        return reject(env, "A boolean watchWrite flag is required");
+    }
+  }
 
   NativeState *state = get_state(env);
   if (state == NULL) return NULL;
   VnodeWatcher *watcher = find_watcher(env, state, id);
   if (watcher == NULL) return NULL;
 
-  SCOPED_FD fd = open_nofollow(path, O_EVTONLY);
+  SCOPED_FD fd = open_nofollow(path, O_EVTONLY | (is_dir ? O_DIRECTORY : 0));
   if (fd < 0) {
     napi_value result;
     REQUIRE(napi_get_boolean(env, false, &result));
     return result;
   }
-  uint32_t fflags = is_dir
-                        ? (uint32_t)(NOTE_WRITE | NOTE_DELETE | NOTE_RENAME | NOTE_ATTRIB | NOTE_REVOKE)
-                        : (uint32_t)(NOTE_DELETE | NOTE_RENAME | NOTE_ATTRIB | NOTE_LINK | NOTE_REVOKE);
+  uint32_t fflags =
+      is_dir
+          ? (uint32_t)(NOTE_WRITE | NOTE_DELETE | NOTE_RENAME | NOTE_ATTRIB | NOTE_REVOKE)
+          : (watch_write
+                 ? (uint32_t)(NOTE_WRITE | NOTE_EXTEND | NOTE_DELETE | NOTE_RENAME | NOTE_ATTRIB |
+                              NOTE_LINK | NOTE_REVOKE)
+                 : (uint32_t)(NOTE_DELETE | NOTE_RENAME | NOTE_ATTRIB | NOTE_LINK | NOTE_REVOKE));
   struct kevent change;
   EV_SET(&change, (uintptr_t)fd, EVFILT_VNODE, EV_ADD | EV_CLEAR, fflags, 0,
          (void *)(uintptr_t)(uint32_t)key);
@@ -2248,8 +2333,12 @@ static bool read_small_regular_file(const char *path, char *out, size_t out_size
     return false;
   }
   size_t total = 0;
-  while (total < (size_t)st.st_size) {
-    ssize_t n = read(fd, out + total, (size_t)st.st_size - total);
+  for (;;) {
+    if (total == out_size) {
+      close(fd);
+      return false;
+    }
+    ssize_t n = read(fd, out + total, out_size - total);
     if (n < 0) {
       if (errno == EINTR) continue;
       close(fd);
@@ -2259,7 +2348,7 @@ static bool read_small_regular_file(const char *path, char *out, size_t out_size
     total += (size_t)n;
   }
   close(fd);
-  if (total == 0 || memchr(out, '\0', total) != NULL) return false;
+  if (total == 0 || total >= out_size || memchr(out, '\0', total) != NULL) return false;
   out[total] = '\0';
   *out_len = total;
   return true;
@@ -2419,6 +2508,9 @@ typedef struct {
   size_t name_len;
   uint32_t objtype;
   uint32_t mode;
+  dev_t dev;
+  uint64_t ino;
+  uint32_t nlink;
   int64_t size;
   struct timespec mtime;
   struct timespec atime;
@@ -2462,6 +2554,9 @@ static bool bulk_dir_list_append(
     size_t name_len,
     uint32_t objtype,
     uint32_t mode,
+    dev_t dev,
+    uint64_t ino,
+    uint32_t nlink,
     int64_t size,
     struct timespec mtime,
     struct timespec atime,
@@ -2496,6 +2591,9 @@ static bool bulk_dir_list_append(
   entry->name_len = name_len;
   entry->objtype = objtype;
   entry->mode = mode;
+  entry->dev = dev;
+  entry->ino = ino;
+  entry->nlink = nlink;
   entry->size = size;
   entry->mtime = mtime;
   entry->atime = atime;
@@ -2566,9 +2664,9 @@ static int read_dir_bulk(
   memset(&al, 0, sizeof al);
   al.bitmapcount = ATTR_BIT_MAP_COUNT;
   if (with_meta) {
-    al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE |
-                    ATTR_CMN_MODTIME | ATTR_CMN_ACCTIME | ATTR_CMN_ACCESSMASK;
-    al.fileattr = ATTR_FILE_DATALENGTH;
+    al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE |
+                    ATTR_CMN_MODTIME | ATTR_CMN_ACCTIME | ATTR_CMN_ACCESSMASK | ATTR_CMN_FILEID;
+    al.fileattr = ATTR_FILE_LINKCOUNT | ATTR_FILE_DATALENGTH;
   } else {
     al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE;
   }
@@ -2618,6 +2716,18 @@ static int read_dir_bulk(
         name = cur + ref.attr_dataoffset;
         name_len = strnlen(name, (size_t)ref.attr_length);
         cur += sizeof ref;
+      }
+
+      dev_t dev = 0;
+      bool has_dev = false;
+      if ((ret.commonattr & ATTR_CMN_DEVID) != 0) {
+        if ((size_t)(entry_end - cur) < sizeof dev) {
+          *err_call = "getattrlistbulk";
+          return EIO;
+        }
+        memcpy(&dev, cur, sizeof dev);
+        has_dev = true;
+        cur += sizeof dev;
       }
 
       uint32_t objtype = VNON;
@@ -2670,6 +2780,30 @@ static int read_dir_bulk(
         cur += sizeof mode;
       }
 
+      uint64_t ino = 0;
+      bool has_ino = false;
+      if ((ret.commonattr & ATTR_CMN_FILEID) != 0) {
+        if ((size_t)(entry_end - cur) < sizeof ino) {
+          *err_call = "getattrlistbulk";
+          return EIO;
+        }
+        memcpy(&ino, cur, sizeof ino);
+        has_ino = true;
+        cur += sizeof ino;
+      }
+
+      uint32_t nlink = 0;
+      bool has_nlink = false;
+      if ((ret.fileattr & ATTR_FILE_LINKCOUNT) != 0) {
+        if ((size_t)(entry_end - cur) < sizeof nlink) {
+          *err_call = "getattrlistbulk";
+          return EIO;
+        }
+        memcpy(&nlink, cur, sizeof nlink);
+        has_nlink = true;
+        cur += sizeof nlink;
+      }
+
       int64_t size = 0;
       bool has_size = false;
       if ((ret.fileattr & ATTR_FILE_DATALENGTH) != 0) {
@@ -2696,20 +2830,27 @@ static int read_dir_bulk(
           if (S_ISREG(st.st_mode)) objtype = VREG;
           else if (S_ISDIR(st.st_mode)) objtype = VDIR;
           else if (S_ISLNK(st.st_mode)) objtype = VLNK;
+          dev = st.st_dev;
+          ino = (uint64_t)st.st_ino;
+          nlink = (uint32_t)st.st_nlink;
           mode = (uint32_t)(st.st_mode & 07777);
           size = (int64_t)st.st_size;
           mtime = st.st_mtimespec;
           atime = st.st_atimespec;
+          has_dev = true;
+          has_ino = true;
+          has_nlink = true;
           has_mtime = true;
           has_atime = true;
           has_mode = true;
           has_size = true;
         }
       }
-      bool has_meta = with_meta && has_mtime && has_atime && has_mode &&
-                      (objtype != VREG || has_size);
+      bool has_meta = with_meta && has_dev && has_ino && has_mtime && has_atime && has_mode &&
+                      (objtype != VREG || (has_size && has_nlink));
       if (!bulk_dir_list_append(
-              out, name, name_len, objtype, mode & 07777u, size, mtime, atime, has_meta)) {
+              out, name, name_len, objtype, mode & 07777u, dev, ino, nlink, size, mtime, atime,
+              has_meta)) {
         *err_call = "realloc";
         return ENOMEM;
       }
@@ -2950,8 +3091,13 @@ static int copy_regular_file_at(
     if (fcopyfile(sfd, dfd, NULL, COPYFILE_DATA) == 0) break;
     int code = errno;
     if (code == EINTR) {
-      if (lseek(sfd, 0, SEEK_SET) == 0 && lseek(dfd, 0, SEEK_SET) == 0 && ftruncate(dfd, 0) == 0)
-        continue;
+      int trunc_res = -1;
+      if (lseek(sfd, 0, SEEK_SET) == 0 && lseek(dfd, 0, SEEK_SET) == 0) {
+        do {
+          trunc_res = ftruncate(dfd, 0);
+        } while (trunc_res != 0 && errno == EINTR);
+      }
+      if (trunc_res == 0) continue;
       code = errno;
     }
     close(take_fd(&dfd));
@@ -2970,7 +3116,11 @@ static int copy_regular_file_at(
   struct timespec times[2];
   times[0] = sst.st_atimespec;
   times[1] = sst.st_mtimespec;
-  if (futimens(dfd, times) != 0) {
+  int utime_res;
+  do {
+    utime_res = futimens(dfd, times);
+  } while (utime_res != 0 && errno == EINTR);
+  if (utime_res != 0) {
     int code = errno;
     close(take_fd(&dfd));
     unlinkat(dst_dirfd, dst_name, 0);
@@ -3031,6 +3181,9 @@ static int sync_dir_fds(
             entry->name_len,
             entry->objtype,
             entry->mode,
+            entry->dev,
+            entry->ino,
+            entry->nlink,
             entry->size,
             entry->mtime,
             entry->atime,
@@ -3071,6 +3224,9 @@ static int sync_dir_fds(
         goto done;
       }
       if (!S_ISREG(st.st_mode)) continue;
+      src_entry->dev = st.st_dev;
+      src_entry->ino = (uint64_t)st.st_ino;
+      src_entry->nlink = (uint32_t)st.st_nlink;
       src_entry->size = (int64_t)st.st_size;
       src_entry->mtime = st.st_mtimespec;
       src_entry->atime = st.st_atimespec;
@@ -3085,13 +3241,18 @@ static int sync_dir_fds(
         if (!dst_entry->has_meta) {
           struct stat dst_st;
           if (fstatat(dst_fd, name, &dst_st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(dst_st.st_mode)) {
+            dst_entry->dev = dst_st.st_dev;
+            dst_entry->ino = (uint64_t)dst_st.st_ino;
+            dst_entry->nlink = (uint32_t)dst_st.st_nlink;
             dst_entry->size = (int64_t)dst_st.st_size;
             dst_entry->mtime = dst_st.st_mtimespec;
             dst_entry->mode = (uint32_t)(dst_st.st_mode & 07777);
             dst_entry->has_meta = true;
           }
         }
-        if (dst_entry->has_meta && dst_entry->size == src_entry->size &&
+        bool same_file = dst_entry->dev == src_entry->dev && dst_entry->ino == src_entry->ino;
+        if (dst_entry->has_meta && !same_file && dst_entry->nlink == 1u &&
+            dst_entry->size == src_entry->size &&
             dst_entry->mtime.tv_sec == src_entry->mtime.tv_sec &&
             dst_entry->mtime.tv_nsec == src_entry->mtime.tv_nsec &&
             (dst_entry->mode & 07777u) == 0600u)
@@ -3120,8 +3281,13 @@ static int sync_dir_fds(
         if (code != 0) goto done;
         need_mkdir = true;
         need_chmod = true;
-      } else if (!dst_entry->has_meta || (dst_entry->mode & 07777u) != 0700u) {
-        need_chmod = true;
+      } else {
+        if (dst_entry->has_meta && dst_entry->dev != dst_dev) {
+          *err_call = "syncDirectoryCoW";
+          code = EXDEV;
+          goto done;
+        }
+        if (!dst_entry->has_meta || (dst_entry->mode & 07777u) != 0700u) need_chmod = true;
       }
     }
     if (need_mkdir && mkdirat(dst_fd, name, 0700) != 0 && errno != EEXIST) {
@@ -3154,14 +3320,19 @@ static int sync_dir_fds(
       code = EINVAL;
       goto done;
     }
+    if (sub_dst_st.st_dev != dst_dev) {
+      *err_call = "syncDirectoryCoW";
+      code = EXDEV;
+      goto done;
+    }
     if ((need_chmod || (sub_dst_st.st_mode & 07777) != 0700) && fchmod_retry(sub_dst, 0700) != 0) {
       code = errno;
       *err_call = "fchmod";
       goto done;
     }
     code = sync_dir_fds(
-        sub_src, sub_dst, sub_dst_st.st_dev, allow_reuse, skip_names, skip_lens, skip_count,
-        depth + 1, bulk_buf, err_call);
+        sub_src, sub_dst, dst_dev, allow_reuse, skip_names, skip_lens, skip_count, depth + 1,
+        bulk_buf, err_call);
     if (code != 0) goto done;
   }
 
@@ -3196,6 +3367,8 @@ static napi_value sync_file_cow(napi_env env, napi_callback_info info) {
   if (!read_nonroot_path(env, argv[0], &source_path, &failure) ||
       !read_nonroot_path(env, argv[1], &destination_path, &failure))
     return failure;
+  if (path_ends_with_dot_segment(destination_path.text))
+    return reject(env, "Path must not end with a dot segment");
   const char *source = source_path.text;
   const char *destination = destination_path.text;
   bool allow_reuse = false;
@@ -3215,7 +3388,8 @@ static napi_value sync_file_cow(napi_env env, napi_callback_info info) {
     dst_exists = true;
     if (src_st.st_dev == dst_st.st_dev && src_st.st_ino == dst_st.st_ino)
       return reject(env, "Source and destination refer to the same file");
-    if (allow_reuse && S_ISREG(dst_st.st_mode) && dst_st.st_size == src_st.st_size &&
+    if (allow_reuse && S_ISREG(dst_st.st_mode) && dst_st.st_nlink == 1 &&
+        dst_st.st_size == src_st.st_size &&
         dst_st.st_mtimespec.tv_sec == src_st.st_mtimespec.tv_sec &&
         dst_st.st_mtimespec.tv_nsec == src_st.st_mtimespec.tv_nsec &&
         (dst_st.st_mode & 07777) == 0600) {
@@ -3353,6 +3527,8 @@ static napi_value sync_directory_cow(napi_env env, napi_callback_info info) {
   if (!read_nonroot_path(env, argv[0], &source_path, &failure) ||
       !read_nonroot_path(env, argv[1], &destination_path, &failure))
     return failure;
+  if (path_ends_with_dot_segment(destination_path.text))
+    return reject(env, "Path must not end with a dot segment");
   bool allow_reuse = false;
   if (napi_get_value_bool(env, argv[2], &allow_reuse) != napi_ok)
     return reject(env, "A boolean allowReuse flag is required");
@@ -3882,8 +4058,14 @@ static int canonicalize_allowing_missing(
   if (out_existing_st != NULL && missing == 0) *out_existing_st = st;
   if (realpath(cur, out_ancestor) == NULL) {
     int code = errno;
-    if (missing == 0 && S_ISLNK(st.st_mode) && (code == ENOENT || code == ELOOP)) {
-      *err_call = "not-regular-file";
+    if (S_ISLNK(st.st_mode) && (code == ENOENT || code == ELOOP || code == ENOTDIR)) {
+      if (missing == 0) {
+        *err_call = "not-regular-file";
+      } else {
+        size_t cur_bytes = strlen(cur);
+        memcpy(out_ancestor, cur, cur_bytes + 1);
+        *err_call = "parent-not-dir";
+      }
       return code;
     }
     *err_call = "realpath";
@@ -4017,6 +4199,8 @@ static napi_value inspect_write_destination(napi_env env, napi_callback_info inf
       return make_write_dest_refusal(env, "cannot-verify", absolute);
     if (strcmp(err_call, "not-regular-file") == 0)
       return make_write_dest_refusal(env, "not-regular-file", NULL);
+    if (strcmp(err_call, "parent-not-dir") == 0)
+      return make_write_dest_refusal(env, "parent-not-dir", canonical_ancestor);
     return make_write_dest_os_error(env, err_call, canon_err);
   }
 
@@ -4046,7 +4230,8 @@ static napi_value inspect_write_destination(napi_env env, napi_callback_info inf
   int auth_err = canonicalize_allowing_missing(
       &authority_path, canonical_authority, authority_ancestor, &auth_missing, NULL, &err_call);
   if (auth_err != 0) {
-    if (strcmp(err_call, "cannot-verify") == 0 || strcmp(err_call, "not-regular-file") == 0)
+    if (strcmp(err_call, "cannot-verify") == 0 || strcmp(err_call, "not-regular-file") == 0 ||
+        strcmp(err_call, "parent-not-dir") == 0)
       return make_write_dest_refusal(env, "cannot-verify", authority_in);
     return make_write_dest_os_error(env, err_call, auth_err);
   }

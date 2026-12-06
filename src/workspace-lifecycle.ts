@@ -112,7 +112,7 @@ export const makeWorkspaceLifecycle = Effect.fnUntraced(function* (options?: {
     for (const request of pending.values()) Deferred.doneUnsafe(request.result, Exit.fail(cause))
     pending.clear()
     callbacks.clear()
-    void worker.terminate()
+    void worker.terminate().catch(() => undefined)
   }
 
   const sendToWorker = worker.postMessage.bind(worker)

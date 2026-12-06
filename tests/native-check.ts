@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import {
+  appendFileSync,
   chmodSync,
   copyFileSync,
   existsSync,
@@ -18,6 +19,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { createRequire } from 'node:module'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -70,6 +72,8 @@ try {
         'open("/x", O_RDONLY)',
         'openat(AT_FDCWD, "x", O_RDONLY)',
         'fchmodat(AT_FDCWD, "x", 0600, 0)',
+        'fchmod(0, 0600)',
+        'creat("/x", 0600)',
         'fclonefileat(0, AT_FDCWD, "x", 0)',
         'flock(0, LOCK_UN)',
         '(int)napi_get_value_string_utf8(NULL, NULL, NULL, 0, NULL)',
@@ -341,8 +345,9 @@ try {
         const { ensureNative } = await import(${JSON.stringify(entry)})
         console.log(JSON.stringify({ remaining: process.env.DEV_NATIVE_ADDON ?? null, artifact: ensureNative() }))
       `
-      const adoptedArtifact = join(checkout, '.dev/native/dev-native-adopted000000000.node')
+      const adoptedArtifact = join(checkout, '.dev/native/dev-native-a000000000000001.node')
       copyFileSync(parentOut.artifact, adoptedArtifact)
+      chmodSync(adoptedArtifact, 0o700)
       const adoptedToken = JSON.stringify({ ...parsed, path: adoptedArtifact })
       const childOut = JSON.parse(
         execFileSync(process.execPath, ['--input-type=module', '-e', childScript], {
@@ -352,6 +357,17 @@ try {
       ) as { remaining: string | null; artifact: string }
       assert.equal(childOut.remaining, null)
       assert.equal(childOut.artifact, adoptedArtifact)
+
+      chmodSync(adoptedArtifact, 0o777)
+      const writableOut = JSON.parse(
+        execFileSync(process.execPath, ['--input-type=module', '-e', childScript], {
+          env: { ...process.env, DEV_NATIVE_ADDON: adoptedToken },
+          encoding: 'utf8',
+        })
+      ) as { remaining: string | null; artifact: string }
+      assert.equal(writableOut.remaining, null)
+      assert.equal(writableOut.artifact, parentOut.artifact)
+      chmodSync(adoptedArtifact, 0o700)
 
       const staleArtifact = join(checkout, '.dev/native/dev-native-0000000000000000.node')
       writeFileSync(staleArtifact, 'stale')
@@ -597,8 +613,13 @@ try {
         )
       assert.throws(
         () => native().syncDirectoryCoW(join(cowRoot, 'missing-dir'), `${dstDir}/..`, true, []),
-        /remove: Invalid argument/
+        /dot segment/
       )
+      assert.throws(
+        () => native().syncDirectoryCoW(srcDir, `${dstDir}/..`, true, []),
+        /dot segment/
+      )
+      assert.throws(() => native().syncDirectoryCoW(srcDir, `${dstDir}/.`, true, []), /dot segment/)
       assert.equal(readFileSync(join(srcDir, 'keep.ldb'), 'utf8'), 'KEEP-DATA')
       assert.throws(
         () => native().syncDirectoryCoW(srcDir, join(cowRoot, 'skip-nul'), false, ['LO\0CK']),
@@ -615,12 +636,51 @@ try {
       )
       assert.throws(
         () => native().syncFileCoW(srcFile, `${symParentReal}/..`, false),
-        /remove: Invalid argument/
+        /dot segment/
       )
       assert.equal(
         readFileSync(join(symParentReal, 'through-symlink.txt'), 'utf8'),
         'updated-payload-longer'
       )
+
+      const hardlinkSrcDir = join(cowRoot, 'hl-src')
+      const hardlinkDstDir = join(cowRoot, 'hl-dst')
+      mkdirSync(hardlinkSrcDir, { mode: 0o700 })
+      mkdirSync(hardlinkDstDir, { mode: 0o700 })
+      const hlSrcFile = join(hardlinkSrcDir, 'shared.txt')
+      const hlDstFile = join(hardlinkDstDir, 'shared.txt')
+      writeFileSync(hlSrcFile, 'shared-body', { mode: 0o600 })
+      chmodSync(hlSrcFile, 0o600)
+      linkSync(hlSrcFile, hlDstFile)
+      assert.equal(lstatSync(hlDstFile).ino, lstatSync(hlSrcFile).ino)
+      native().syncDirectoryCoW(hardlinkSrcDir, hardlinkDstDir, true, [])
+      assert.equal(lstatSync(hlDstFile).nlink, 1)
+      assert.notEqual(lstatSync(hlDstFile).ino, lstatSync(hlSrcFile).ino)
+      const hlDirAlias = join(cowRoot, 'hl-dir-alias.txt')
+      const clonedDirIno = lstatSync(hlDstFile).ino
+      linkSync(hlDstFile, hlDirAlias)
+      assert.equal(
+        lstatSync(hlDstFile, { bigint: true }).mtimeNs,
+        lstatSync(hlSrcFile, { bigint: true }).mtimeNs
+      )
+      assert.equal(lstatSync(hlDstFile).nlink, 2)
+      native().syncDirectoryCoW(hardlinkSrcDir, hardlinkDstDir, true, [])
+      assert.equal(lstatSync(hlDstFile).nlink, 1)
+      assert.notEqual(lstatSync(hlDstFile).ino, clonedDirIno)
+
+      const hlExtra = join(cowRoot, 'hl-extra.txt')
+      const hlSingleDst = join(cowRoot, 'hl-single-dst.txt')
+      native().syncFileCoW(hlSrcFile, hlSingleDst, false)
+      const clonedSingleIno = lstatSync(hlSingleDst).ino
+      linkSync(hlSingleDst, hlExtra)
+      assert.equal(
+        lstatSync(hlSingleDst, { bigint: true }).mtimeNs,
+        lstatSync(hlSrcFile, { bigint: true }).mtimeNs
+      )
+      assert.equal(lstatSync(hlSingleDst).nlink, 2)
+      native().syncFileCoW(hlSrcFile, hlSingleDst, true)
+      assert.equal(lstatSync(hlSingleDst).nlink, 1)
+      assert.notEqual(lstatSync(hlSingleDst).ino, clonedSingleIno)
 
       const dirOverFile = join(cowRoot, 'dir-over-file')
       mkdirSync(join(dirOverFile, 'inner'), { recursive: true })
@@ -1443,6 +1503,112 @@ try {
             wideRow[4]
           ),
         /device/
+      )
+    }
+  )
+  await claim(
+    'trailing slashes, Unix sockets, dangling symlink ancestors and write-watched vnodes fail closed',
+    async () => {
+      const { native } = await import('../src/native.ts')
+      const uid = process.getuid?.() ?? 0
+      const base = join(root, 'hardening-regressions')
+      const realDir = join(base, 'real')
+      const linkDir = join(base, 'link')
+      mkdirSync(realDir, { recursive: true, mode: 0o700 })
+      chmodSync(realDir, 0o700)
+      symlinkSync(realDir, linkDir)
+
+      const dbPath = join(realDir, 'state.sqlite')
+      writeFileSync(dbPath, 'db', { mode: 0o600 })
+      chmodSync(dbPath, 0o600)
+      assert.deepEqual(native().verifySqliteFiles(dbPath, uid, `${linkDir}/`), {
+        ok: false,
+        kind: 'dir-unsafe',
+        target: `${linkDir}/`,
+      })
+      assert.deepEqual(native().verifySqliteFiles(`${dbPath}/`, uid, realDir), {
+        ok: false,
+        kind: 'file-unsafe',
+        target: `${dbPath}/`,
+      })
+
+      const dev = String(lstatSync(realDir, { bigint: true }).dev)
+      assert.throws(
+        () => native().inspectWorktreeFiles(`${linkDir}/`, dev, ['state.sqlite'], true, true),
+        /Invalid argument/
+      )
+
+      const watcher = native().vnodeWatcherCreate()
+      try {
+        assert.equal(native().vnodeWatcherWatch(watcher, 1, `${linkDir}/`, true), false)
+        assert.equal(native().vnodeWatcherWatch(watcher, 2, dbPath, true), false)
+        const protocolPath = join(realDir, 'protocol')
+        writeFileSync(protocolPath, 'v1', { mode: 0o600 })
+        assert.equal(native().vnodeWatcherWatch(watcher, 3, protocolPath, false, false), true)
+        assert.equal(native().vnodeWatcherWatch(watcher, 4, protocolPath, false, true), true)
+        appendFileSync(protocolPath, '-mutated')
+        const dirty = native().vnodeWatcherPoll(watcher)
+        assert.ok(dirty !== null)
+        assert.equal(dirty.includes(4), true)
+        assert.equal(dirty.includes(3), false)
+      } finally {
+        native().vnodeWatcherClose(watcher)
+      }
+
+      const socketDir = realpathSync(mkdtempSync('/tmp/dev-sock-'))
+      const socketPath = join(socketDir, 's')
+      const server = createServer()
+      let listening = false
+      try {
+        await new Promise<void>((resolve, reject) => {
+          server.once('error', reject)
+          server.listen(socketPath, () => {
+            listening = true
+            resolve()
+          })
+        })
+        assert.deepEqual(native().flockAcquire(socketPath, false, 0, false), {
+          ok: false,
+          kind: 'unsafe',
+        })
+        assert.equal(native().flockProbe(socketPath, false), 'unsafe')
+      } finally {
+        if (listening) {
+          await new Promise<void>(resolve => {
+            server.close(() => {
+              resolve()
+            })
+          })
+        }
+        rmSync(socketDir, { recursive: true, force: true })
+      }
+
+      const checkout = join(base, 'checkout')
+      const authority = join(base, 'authority')
+      mkdirSync(checkout, { recursive: true })
+      mkdirSync(authority, { recursive: true })
+      const dangling = join(checkout, 'dangling-dir')
+      symlinkSync(join(checkout, 'missing-target'), dangling)
+      assert.deepEqual(
+        native().inspectWriteDestination(join(dangling, 'child.txt'), checkout, authority, null),
+        {
+          kind: 'parent-not-dir',
+          target: dangling,
+        }
+      )
+      const danglingAuth = join(base, 'dangling-auth')
+      symlinkSync(join(base, 'missing-auth-target'), danglingAuth)
+      assert.deepEqual(
+        native().inspectWriteDestination(
+          join(checkout, 'ok.txt'),
+          checkout,
+          join(danglingAuth, 'nested'),
+          null
+        ),
+        {
+          kind: 'cannot-verify',
+          target: join(danglingAuth, 'nested'),
+        }
       )
     }
   )

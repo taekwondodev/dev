@@ -229,7 +229,7 @@ export const refreshUpdateCheck = Effect.fnUntraced(function* (
   const now = yield* Clock.currentTimeMillis
   const existing = readRecord(options.dataHome)
   const listed = yield* runGitProbe(
-    ['ls-remote', '--heads', remote, 'main'],
+    ['ls-remote', '--heads', '--', remote, 'main'],
     installationRoot,
     timeoutMs
   )

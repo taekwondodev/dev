@@ -62,6 +62,7 @@ import {
   readFrames,
   readLocator,
   RENDER_BUDGET,
+  replyLimit,
   requireSettledOwner,
   REVOKE_SETTLE,
   type FrameChannel,
@@ -82,6 +83,7 @@ import {
   type RevocationOutcome,
 } from './web-profile.ts'
 import {
+  defaultFetchLimits,
   resolvePublicAddress,
   validateUrl,
   type AddressResolver,
@@ -112,8 +114,30 @@ const FIRST_CLIENT_GRACE = Duration.seconds(10)
 const EMPTY_OWNER_GRACE = Duration.seconds(120)
 const BROWSER_IDLE = Duration.minutes(3)
 
+const MAX_UNIX_SOCKET_BYTES = 103
+const SOCKET_NAME = 'render.sock'
+
 const privateSocketDirectory = (): string => {
-  const directory = mkdtempSync(join(realpathSync(tmpdir()), 'dev-browser-'))
+  const candidates: readonly (readonly [() => string, string])[] = [
+    [() => realpathSync.native(tmpdir()), 'dev-browser-'],
+    [() => realpathSync.native('/tmp'), 'dev-b-'],
+  ]
+  for (const [resolveBase, prefix] of candidates) {
+    let base: string
+    try {
+      base = resolveBase()
+    } catch {
+      continue
+    }
+    if (
+      Buffer.byteLength(join(base, `${prefix}XXXXXX`, SOCKET_NAME), 'utf8') <= MAX_UNIX_SOCKET_BYTES
+    ) {
+      const directory = mkdtempSync(join(base, prefix))
+      chmodSync(directory, 0o700)
+      return directory
+    }
+  }
+  const directory = mkdtempSync(join(realpathSync.native(tmpdir()), 'dev-browser-'))
   chmodSync(directory, 0o700)
   return directory
 }
@@ -384,7 +408,7 @@ const runBrowserOwner = Effect.fnUntraced(function* (
     }),
     directory => Effect.sync(() => rmSync(directory, { recursive: true, force: true }))
   )
-  const socketPath = join(socketDirectory, 'render.sock')
+  const socketPath = join(socketDirectory, SOCKET_NAME)
 
   const clients = new Set<OwnerClient>()
   const state = {
@@ -655,6 +679,7 @@ const runBrowserOwner = Effect.fnUntraced(function* (
     maxHtmlChars: number
   ): Effect.fn.Return<RenderedPage, RenderFailure> {
     if (state.draining) return yield* ownerFailure('retiring', 'Dev is closing its browser service')
+    yield* validateUrl(url).pipe(Effect.mapError(error => ownerFailure('protocol', error.message)))
     if (yield* profile.disabled)
       return yield* new BrowserProfileError({
         reason: 'disabled',
@@ -787,9 +812,11 @@ const runBrowserOwner = Effect.fnUntraced(function* (
 
   const revokeThroughOwner = (
     wait: Duration.Duration
-  ): Effect.Effect<RevocationOutcome, BrowserProfileError> =>
+  ): Effect.Effect<RevocationOutcome, BrowserProfileError | BrowserOwnerError> =>
     admin.withPermits(1)(
       Effect.gen(function* () {
+        if (state.draining)
+          return yield* ownerFailure('retiring', 'Dev is closing its browser service')
         yield* profile.disable
         const drained = yield* drainRenders(wait)
         if (!drained)
@@ -813,9 +840,14 @@ const runBrowserOwner = Effect.fnUntraced(function* (
       })
     )
 
-  const enableThroughOwner: Effect.Effect<void, BrowserProfileError> = admin.withPermits(1)(
-    profile.enable
-  )
+  const enableThroughOwner: Effect.Effect<void, BrowserProfileError | BrowserOwnerError> =
+    admin.withPermits(1)(
+      Effect.gen(function* () {
+        if (state.draining)
+          return yield* ownerFailure('retiring', 'Dev is closing its browser service')
+        yield* profile.enable
+      })
+    )
 
   const renderClients = (): number => [...clients].filter(client => client.rendering).length
   const activity = (): OwnerActivity => ({
@@ -954,7 +986,8 @@ const runBrowserOwner = Effect.fnUntraced(function* (
           for (const fiber of bound.renders.values()) runFork(Fiber.interrupt(fiber))
           bound.renders.clear()
           if (clients.size === 0 && state.everConnected && !state.draining) scheduleEmptyRetire()
-        }
+        },
+        replyLimit(defaultFetchLimits.maxBytes)
       ),
       renders: new Map(),
       rendering: false,
@@ -1070,7 +1103,11 @@ const runBrowserOwner = Effect.fnUntraced(function* (
       Effect.sync(() => {
         clearEmptyTimer()
         state.draining = true
-      }).pipe(Effect.andThen(chromeLock.withPermits(1)(Effect.asVoid(closeChrome()))))
+      }).pipe(
+        Effect.andThen(
+          admin.withPermits(1)(chromeLock.withPermits(1)(Effect.asVoid(closeChrome())))
+        )
+      )
     )
   )
 }, Effect.scoped)

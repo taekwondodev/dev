@@ -288,7 +288,8 @@ export const unsupportedAuthorityStorage = (input: {
 }): string | undefined => {
   for (const parts of SYNCHRONIZED_FOLDERS) {
     const folder = join(input.home, ...parts)
-    if (isWithin(folder, input.path)) return `Dev storage cannot use a synced folder: ${folder}`
+    if (isWithin(folder.toLowerCase(), input.path.toLowerCase()))
+      return `Dev storage cannot use a synced folder: ${folder}`
   }
   const { type, local, mountPoint } = input.filesystem
   if (!local) return `Dev needs local storage; ${mountPoint} is a ${type} mount`

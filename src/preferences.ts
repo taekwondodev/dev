@@ -25,7 +25,13 @@ import * as Schema from 'effect/Schema'
 import { INSTALLATION_ROOT } from './installation-root.ts'
 import { errorText } from './error-text.ts'
 import { acquireExclusiveLock } from './runtime-coordination.ts'
-import { gitDiscoveryOverridden, gitdirPointer } from './workspace-git-env.ts'
+import {
+  GIT_TIMEOUT_MS,
+  gitArguments,
+  gitDiscoveryOverridden,
+  gitEnvironment,
+  gitdirPointer,
+} from './workspace-git-env.ts'
 
 export class PreferencesError extends Schema.TaggedError<
   PreferencesError,
@@ -71,12 +77,31 @@ const toPreferencesError = (error: unknown, operation: string): PreferencesError
     ? error
     : new PreferencesError({ message: `${operation}: ${errorText(error)}`, cause: error })
 
-const runGit = (cwd: string, args: readonly string[]): Effect.Effect<string, unknown> =>
+const runGit = (
+  cwd: string,
+  args: readonly string[],
+  isolated = false
+): Effect.Effect<string, unknown> =>
   Effect.callback(resume => {
-    const child = execFile('git', ['-C', cwd, ...args], { encoding: 'utf8' }, (error, stdout) => {
-      if (error) resume(Effect.fail(error))
-      else resume(Effect.succeed(stdout.toString().trim()))
-    })
+    const argv = isolated
+      ? gitArguments(['-C', cwd, ...args])
+      : ['--no-pager', '-c', 'core.hooksPath=/dev/null', '-C', cwd, ...args]
+    const env = isolated
+      ? gitEnvironment()
+      : {
+          ...process.env,
+          GIT_OPTIONAL_LOCKS: '0',
+          GIT_TERMINAL_PROMPT: '0',
+        }
+    const child = execFile(
+      'git',
+      argv,
+      { encoding: 'utf8', timeout: GIT_TIMEOUT_MS, maxBuffer: 1024 * 1024, env },
+      (error, stdout) => {
+        if (error) resume(Effect.fail(error))
+        else resume(Effect.succeed(stdout.toString().trim()))
+      }
+    )
     return Effect.sync(() => {
       child.kill()
     })
@@ -104,7 +129,7 @@ type GitInspection =
 
 const canonicalMatches = (path: string): boolean => {
   try {
-    return realpathSync(path) === path
+    return realpathSync.native(path) === path
   } catch {
     return false
   }
@@ -179,7 +204,7 @@ export const gitRoot = (cwd: string): Effect.Effect<string | undefined> =>
   })
 
 export const initRepository = (cwd: string): Effect.Effect<void, PreferencesError> =>
-  runGit(cwd, ['init', '--quiet']).pipe(
+  runGit(cwd, ['init', '--quiet'], true).pipe(
     Effect.asVoid,
     Effect.mapError(error => toPreferencesError(error, 'Cannot initialize a Git repository'))
   )

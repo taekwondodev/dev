@@ -376,22 +376,27 @@ const containsStringLiteral = (root: unknown, target: string): boolean => {
   return found
 }
 
+const isRealpathCallee = (callee: unknown): boolean => {
+  if (!isAstNode(callee)) return false
+  if (callee.type === 'Identifier' && callee.name === 'realpathSync') return true
+  if (
+    callee.type === 'MemberExpression' &&
+    isAstNode(callee.property) &&
+    callee.property.type === 'Identifier'
+  ) {
+    if (callee.property.name === 'realpathSync') return true
+    if (callee.property.name === 'native') return isRealpathCallee(callee.object)
+  }
+  return false
+}
+
 const tryCallsRealpath = (node: unknown): boolean => {
   let current = node
   while (isAstNode(current)) {
     if (current.type === 'TryStatement') {
       let callsRealpath = false
       walkScope(current.block, inner => {
-        if (
-          inner.type === 'CallExpression' &&
-          isAstNode(inner.callee) &&
-          ((inner.callee.type === 'Identifier' && inner.callee.name === 'realpathSync') ||
-            (inner.callee.type === 'MemberExpression' &&
-              isAstNode(inner.callee.property) &&
-              inner.callee.property.type === 'Identifier' &&
-              inner.callee.property.name === 'realpathSync'))
-        )
-          callsRealpath = true
+        if (inner.type === 'CallExpression' && isRealpathCallee(inner.callee)) callsRealpath = true
       })
       return callsRealpath
     }
@@ -978,6 +983,49 @@ const plugin = {
               (second.value === 'profiles' || second.value.startsWith('profiles/'))
             )
               context.report({ node, messageId: 'noRealProfiles' })
+          },
+        }
+      },
+    } satisfies Rule,
+    'no-js-realpath': {
+      meta: {
+        type: 'problem',
+        schema: [],
+        messages: {
+          useNativeRealpath:
+            'Use realpathSync.native(...) instead of realpathSync(...) so macOS APFS paths return canonical on-disk case without per-segment JS stat loops.',
+        },
+      },
+      createOnce(context) {
+        const realpathNames = new Set<string>()
+        const fsNamespaces = new Set<string>()
+        return {
+          before() {
+            realpathNames.clear()
+            fsNamespaces.clear()
+          },
+          ImportDeclaration(node) {
+            if (!FS_MODULES.has(node.source.value)) return
+            for (const specifier of node.specifiers) {
+              const name = importedName(specifier)
+              const local = specifier.local.name
+              if (name === undefined) fsNamespaces.add(local)
+              else if (name === 'realpathSync') realpathNames.add(local)
+            }
+          },
+          CallExpression(node) {
+            if (node.callee.type === 'Identifier' && realpathNames.has(node.callee.name)) {
+              context.report({ node, messageId: 'useNativeRealpath' })
+              return
+            }
+            const member = memberOf(node.callee)
+            if (
+              member !== undefined &&
+              member.property === 'realpathSync' &&
+              member.object.length === 1 &&
+              fsNamespaces.has(member.object[0] ?? '')
+            )
+              context.report({ node, messageId: 'useNativeRealpath' })
           },
         }
       },
