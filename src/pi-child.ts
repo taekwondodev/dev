@@ -1196,25 +1196,39 @@ const makeLazyChildWebReader = Effect.fnUntraced(function* (options: {
   readonly readerScope: Scope.Scope
 }): Effect.fn.Return<WebReader> {
   let used = false
+  let browserUsed = false
+  const browserRenderer = yield* Effect.cached(
+    Effect.gen(function* () {
+      const { makeSessionRenderer } = yield* Effect.promise(() => import('./web-browser-client.ts'))
+      return yield* Scope.provide(options.readerScope)(
+        makeSessionRenderer({
+          dataHome: options.dataHome,
+          ensureOwner: options.ensureOwner,
+        })
+      )
+    })
+  )
   const reader = yield* Effect.cached(
     Effect.gen(function* () {
-      const { makeSessionRenderer, makeWebReader } = yield* Effect.promise(
-        () => import('./web-runtime.ts')
-      )
+      const { makeWebReader } = yield* Effect.promise(() => import('./web-reader.ts'))
       return yield* Scope.provide(options.readerScope)(
-        Effect.flatMap(
-          makeSessionRenderer({
-            dataHome: options.dataHome,
-            ensureOwner: options.ensureOwner,
-          }),
-          renderer =>
-            makeWebReader({
-              renderer,
-              ...(options.resolveAddress === undefined
-                ? {}
-                : { resolveAddress: options.resolveAddress }),
-            })
-        )
+        makeWebReader({
+          renderer: {
+            render: (url, maxHtmlChars) =>
+              Effect.suspend(() => {
+                browserUsed = true
+                return Effect.flatMap(browserRenderer, active => active.render(url, maxHtmlChars))
+              }),
+            endSession: Effect.suspend(() =>
+              browserUsed
+                ? Effect.flatMap(browserRenderer, active => active.endSession)
+                : Effect.void
+            ),
+          },
+          ...(options.resolveAddress === undefined
+            ? {}
+            : { resolveAddress: options.resolveAddress }),
+        })
       )
     })
   )

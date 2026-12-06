@@ -595,24 +595,43 @@ const makeLazyWebReader = Effect.fnUntraced(function* (
   readerScope: Scope.Scope
 ): Effect.fn.Return<WebReader> {
   let used = false
-  const reader = yield* Effect.cached(
+  let browserUsed = false
+  const browserRenderer = yield* Effect.cached(
     Effect.gen(function* () {
-      const { makeOwnerBootstrap, makeSessionRenderer, makeWebReader } = yield* Effect.promise(
-        () => import('./web-runtime.ts')
+      const { makeOwnerBootstrap, makeSessionRenderer } = yield* Effect.promise(
+        () => import('./web-browser-client.ts')
       )
       return yield* Scope.provide(readerScope)(
-        Effect.flatMap(
-          makeSessionRenderer({
+        makeSessionRenderer({
+          dataHome,
+          ensureOwner: makeOwnerBootstrap({
             dataHome,
-            ensureOwner: makeOwnerBootstrap({
-              dataHome,
-              onFailure: message => {
-                process.stderr.write(`The shared dev browser could not start: ${message}\n`)
-              },
-            }).ensure,
-          }),
-          renderer => makeWebReader({ renderer })
-        )
+            onFailure: message => {
+              process.stderr.write(`The shared dev browser could not start: ${message}\n`)
+            },
+          }).ensure,
+        })
+      )
+    })
+  )
+  const reader = yield* Effect.cached(
+    Effect.gen(function* () {
+      const { makeWebReader } = yield* Effect.promise(() => import('./web-reader.ts'))
+      return yield* Scope.provide(readerScope)(
+        makeWebReader({
+          renderer: {
+            render: (url, maxHtmlChars) =>
+              Effect.suspend(() => {
+                browserUsed = true
+                return Effect.flatMap(browserRenderer, active => active.render(url, maxHtmlChars))
+              }),
+            endSession: Effect.suspend(() =>
+              browserUsed
+                ? Effect.flatMap(browserRenderer, active => active.endSession)
+                : Effect.void
+            ),
+          },
+        })
       )
     })
   )
@@ -1463,7 +1482,7 @@ const browserCommand = Effect.fnUntraced(function* (
   }
   const { makeBrowserAdmin } = yield* fromPromise(
     'Cannot load browser admin module',
-    () => import('./web-runtime.ts')
+    () => import('./web-browser-owner.ts')
   )
   const owner = makeBrowserAdmin({ dataHome })
   const operations = {

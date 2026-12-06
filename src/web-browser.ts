@@ -11,16 +11,11 @@ import * as Schema from 'effect/Schema'
 import * as Scope from 'effect/Scope'
 import * as Semaphore from 'effect/Semaphore'
 import { errorText } from './error-text.ts'
-import { observeFamily, processTable, type ObservedProcess } from './process-family.ts'
+import { observeFamily, processInfo, processTable, type ObservedProcess } from './process-family.ts'
+import { BrowserError, type RenderedPage } from './web-browser-protocol.ts'
 import type { WebNetworkError } from './web-network.ts'
 
-export class BrowserError extends Schema.TaggedError<
-  BrowserError,
-  { readonly brand: unique symbol }
->()('BrowserError', {
-  reason: Schema.Literals(['launch', 'protocol', 'navigation', 'timeout', 'shutdown']),
-  message: Schema.String,
-}) {}
+export { BrowserError, type RenderedPage } from './web-browser-protocol.ts'
 
 const fail = (reason: BrowserError['reason'], message: string) =>
   new BrowserError({ reason, message })
@@ -345,8 +340,8 @@ export const launchChrome = (
       }
       const { pid } = child
       if (pid === undefined) return yield* fail('launch', 'Chrome reported no process id')
-      const table = yield* processTable.pipe(Effect.orElseSucceed(() => []))
-      const family: ChromeFamily = { root: table.find(item => item.pid === pid), known: [] }
+      const root = yield* processInfo(pid).pipe(Effect.orElseSucceed(() => undefined))
+      const family: ChromeFamily = { root, known: [] }
       const cdp = yield* makeCdpClient(fromChrome, toChrome)
       const closing = yield* Semaphore.make(1)
       const key = resolve(launch.userDataDir)
@@ -370,9 +365,13 @@ export const launchChrome = (
         )
         .pipe(Effect.uninterruptible)
       yield* Effect.timeoutOrElse(
-        cdp
-          .send('Browser.getVersion')
-          .pipe(Effect.andThen(cdp.send('Browser.setDownloadBehavior', { behavior: 'deny' }))),
+        Effect.all(
+          [
+            cdp.send('Browser.getVersion'),
+            cdp.send('Browser.setDownloadBehavior', { behavior: 'deny' }),
+          ],
+          { discard: true, concurrency: 'unbounded' }
+        ),
         {
           duration: LAUNCH_TIMEOUT,
           orElse: () =>
@@ -389,17 +388,9 @@ export const launchChrome = (
     ({ close }) => close
   ).pipe(Effect.map(({ browser }) => browser))
 
-export interface RenderedPage {
-  readonly finalUrl: string
-  readonly title: string
-  readonly html: string
-  readonly htmlTruncated: boolean
-  readonly status: number | undefined
-  readonly blockedRequests: number
-}
-
 export interface SubrequestPolicy {
   admit(url: string): Effect.Effect<void, WebNetworkError>
+  readonly forRender?: () => SubrequestPolicy
 }
 
 export interface RenderOptions {
@@ -485,7 +476,7 @@ const DISABLED_PAGE_CHANNELS_SCRIPT = [
 ].join(';')
 const FETCH_PATTERNS = { patterns: [{ urlPattern: '*', requestStage: 'Request' }] }
 const WORKER_TARGETS = new Set(['worker', 'shared_worker', 'service_worker'])
-const SKIPPED_RESOURCE_TYPES = new Set(['Font', 'Media', 'Manifest', 'Ping'])
+const SKIPPED_RESOURCE_TYPES = new Set(['Font', 'Image', 'Media', 'Manifest', 'Ping'])
 
 const SETTLE_QUIET_MS = 120
 const SETTLE_MAX_MS = 750
@@ -497,6 +488,7 @@ type RenderPhase = 'active' | 'closing' | 'closed'
 
 interface OwnedRender {
   readonly key: number
+  readonly policy: SubrequestPolicy
   readonly targets: Set<string>
   readonly sessions: Set<string>
   readonly pageSessions: Set<string>
@@ -582,7 +574,7 @@ export const makeRenderHost = Effect.fnUntraced(function* (
       { autoAttach: true, waitForDebuggerOnStart: true, flatten: true },
       sessionId
     )
-  const enablePage = (owner: OwnedRender, sessionId: string) =>
+  const enablePage = (owner: OwnedRender, sessionId: string, includeNetwork = false) =>
     Effect.all(
       [
         Effect.sync(() => owner.pageSessions.add(sessionId)),
@@ -594,6 +586,7 @@ export const makeRenderHost = Effect.fnUntraced(function* (
           sessionId
         ),
         autoAttach(sessionId),
+        ...(includeNetwork ? [cdp.send('Network.enable', {}, sessionId)] : []),
       ],
       { discard: true, concurrency: 'unbounded' }
     )
@@ -653,7 +646,7 @@ export const makeRenderHost = Effect.fnUntraced(function* (
     }
     owner.outstanding.set(paused.requestId, sessionId)
     notifyActivity(owner)
-    const admitted = yield* Effect.exit(policy.admit(paused.request.url))
+    const admitted = yield* Effect.exit(owner.policy.admit(paused.request.url))
     const stillOwned = owner.outstanding.delete(paused.requestId)
     notifyActivity(owner)
     if (stillOwned && owner.phase === 'active') {
@@ -802,6 +795,7 @@ export const makeRenderHost = Effect.fnUntraced(function* (
       nextKey += 1
       const owner: OwnedRender = {
         key: nextKey,
+        policy: policy.forRender?.() ?? policy,
         targets: new Set(),
         sessions: new Set(),
         pageSessions: new Set(),
@@ -832,8 +826,7 @@ export const makeRenderHost = Effect.fnUntraced(function* (
         owner.main = { sessionId: attached.sessionId }
         owner.sessions.add(attached.sessionId)
         sessionOwners.set(attached.sessionId, owner)
-        yield* enablePage(owner, attached.sessionId)
-        yield* cdp.send('Network.enable', {}, attached.sessionId)
+        yield* enablePage(owner, attached.sessionId, true)
         const navigated = yield* cdp
           .send('Page.navigate', { url }, attached.sessionId)
           .pipe(Effect.flatMap(decodeNavigateResult))
