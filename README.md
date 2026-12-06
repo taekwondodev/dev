@@ -4,17 +4,17 @@
 
 <h1 align="center">dev</h1>
 
-<p align="center">My personal agent distro built on top of <a href="https://github.com/earendil-works/pi">Pi</a>.</p>
+<p align="center">A local agent runtime for <a href="https://github.com/earendil-works/pi">Pi</a> — concurrent Git workspaces, in-process delegation, background work, and shared host capabilities.</p>
 
 ## Why I made this
 
-I wanted a terminal-first experience built on Pi, which already owns inference, sessions, and the TUI, keeping only the parts Pi does not have:
+I wanted a terminal-first runtime built on Pi, which already owns inference, sessions, and the TUI, keeping only the parts Pi does not have:
 
-- **`dev`** launches Pi with selectable guidance/skills profiles and keeps private state out of project Git repos.
-- **`work`** runs background commands and in-process delegated Pi children with per-skill model dispatch and branch-aware outcome delivery.
 - **`workspace`** coordinates concurrent sessions and delegated writers on one Git repository, allocating and releasing disposable worktrees.
+- **`work`** runs background commands and in-process delegated Pi children with per-skill model dispatch and branch-aware outcome delivery.
 - **`read_url`** retrieves and extracts web pages, escalating to a shared authenticated Chrome profile copy when needed.
 - **Background compaction** prepares long-session summaries while work continues.
+- **`dev`** launches Pi with selectable guidance/skills profiles and keeps private state out of project Git repos.
 
 ## Install and use
 

@@ -1,6 +1,6 @@
 # Security
 
-Dev is a personal Pi setup maintained by one person. It runs with your account's permissions and has no sandbox. Read this before installing it.
+Dev is a local agent runtime for Pi maintained by one person. It runs with your account's permissions and has no sandbox. Read this before installing it.
 
 ## What dev trusts
 

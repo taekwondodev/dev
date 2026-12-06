@@ -1,6 +1,6 @@
 # Architecture
 
-Dev connects Pi, the shared workflow library, background execution, and workspace coordination. [GLOSSARY](../GLOSSARY.md) defines canonical terms; [SECURITY](../SECURITY.md) defines the trust boundary.
+Dev is a local agent runtime for Pi — connecting Pi, the shared workflow library, background execution, workspace coordination, and shared host capabilities. [GLOSSARY](../GLOSSARY.md) defines canonical terms; [SECURITY](../SECURITY.md) defines the trust boundary.
 
 ## Use cases
 
