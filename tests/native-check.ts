@@ -1121,8 +1121,11 @@ try {
       writeFileSync(join(ubsanSessions, 'b.jsonl'), '{"id":"b"}\n', { mode: 0o600 })
       const ubsanScanned = ubsan.scanSessionDirectory(ubsanSessions, process.getuid?.() ?? 0, 1)
       assert.equal(ubsanScanned.length, 2)
-      const [firstEntry] = ubsanScanned
-      assert.ok(firstEntry !== undefined)
+      const ubsanListed = ubsan.listRegularFilesMtime(ubsanSessions, '.jsonl')
+      assert.equal(ubsanListed.names.length, 2)
+      assert.equal(ubsanListed.mtimesMs.length, 2)
+      const [firstEntry, secondEntry] = ubsanScanned
+      assert.ok(firstEntry !== undefined && secondEntry !== undefined)
       assert.equal(
         ubsan.unlinkVerifiedFile(
           ubsanSessions,
@@ -1132,6 +1135,12 @@ try {
           firstEntry[4]
         ),
         true
+      )
+      assert.equal(
+        ubsan.unlinkVerifiedFiles(ubsanSessions, [
+          [secondEntry[0], secondEntry[2], secondEntry[3], secondEntry[4]],
+        ]),
+        1
       )
       ubsan.removePathRecursive(ubsanCowDst)
       assert.equal(existsSync(ubsanCowDst), false)
@@ -1504,6 +1513,105 @@ try {
           ),
         /device/
       )
+      assert.equal(
+        native().unlinkVerifiedFiles(dir, [[wideRow[0], wideRow[2], wideRow[3], '0']]),
+        0,
+        'batched unlink rejects mismatched mtimeNs'
+      )
+      assert.equal(
+        native().unlinkVerifiedFiles(dirLink, [[wideRow[0], wideRow[2], wideRow[3], wideRow[4]]]),
+        0,
+        'batched unlink rejects symlinked directory'
+      )
+      assert.throws(
+        () =>
+          native().unlinkVerifiedFiles(dir, [
+            ['../outside.jsonl', wideRow[2], wideRow[3], wideRow[4]],
+          ]),
+        /path separators/
+      )
+      assert.equal(
+        native().unlinkVerifiedFiles(dir, [[wideRow[0], wideRow[2], wideRow[3], wideRow[4]]]),
+        1
+      )
+      assert.equal(existsSync(wide), false)
+    }
+  )
+
+  await claim(
+    'listRegularFilesMtime filters by suffix, skips symlinks and directories, and dense inspectWorktreeFiles preserves all classifications',
+    async () => {
+      const { native } = await import('../src/native.ts')
+      const base = join(root, 'bulk-helpers')
+      const dir = join(base, 'dense')
+      mkdirSync(join(dir, 'sub'), { recursive: true, mode: 0o700 })
+      const outside = join(base, 'ext.jsonl')
+      writeFileSync(outside, 'x', { mode: 0o600 })
+      symlinkSync(outside, join(dir, 'sym.jsonl'))
+      writeFileSync(join(dir, 'ignore.txt'), 'txt', { mode: 0o600 })
+      const expectedFiles: string[] = []
+      for (let i = 0; i < 12; i += 1) {
+        const name = `f-${i}.jsonl`
+        writeFileSync(join(dir, name), `content-${i}`, { mode: 0o600 })
+        expectedFiles.push(name)
+      }
+      const listed = native().listRegularFilesMtime(dir, '.jsonl')
+      assert.deepEqual([...listed.names].toSorted(), expectedFiles.toSorted())
+      assert.equal(listed.mtimesMs.length, expectedFiles.length)
+      for (const [index, name] of listed.names.entries()) {
+        const expectedMtime = lstatSync(join(dir, name)).mtimeMs
+        assert.ok(Math.abs((listed.mtimesMs[index] ?? 0) - expectedMtime) < 1)
+      }
+      const allListed = native().listRegularFilesMtime(dir, '')
+      assert.equal(allListed.names.includes('ignore.txt'), true)
+      assert.equal(allListed.names.includes('sym.jsonl'), false)
+      assert.equal(allListed.names.includes('sub'), false)
+
+      const batchOne = join(dir, 'batch-1.jsonl')
+      const batchTwo = join(dir, 'batch-2.jsonl')
+      writeFileSync(batchOne, '1\n', { mode: 0o600 })
+      writeFileSync(batchTwo, '2\n', { mode: 0o600 })
+      const b1 = lstatSync(batchOne, { bigint: true })
+      const b2 = lstatSync(batchTwo, { bigint: true })
+      assert.throws(
+        () =>
+          native().unlinkVerifiedFiles(dir, [
+            ['batch-1.jsonl', String(b1.dev), String(b1.ino), String(b1.mtimeNs)],
+            ['../escape.jsonl', String(b2.dev), String(b2.ino), String(b2.mtimeNs)],
+          ]),
+        /path separators/
+      )
+      assert.equal(existsSync(batchOne), true, 'validation rejects batch before unlinking')
+      assert.equal(
+        native().unlinkVerifiedFiles(dir, [
+          ['batch-1.jsonl', String(b1.dev), String(b1.ino), String(b1.mtimeNs)],
+          ['batch-2.jsonl', String(b2.dev), String(b2.ino), String(b2.mtimeNs)],
+        ]),
+        2
+      )
+      assert.equal(existsSync(batchOne), false)
+      assert.equal(existsSync(batchTwo), false)
+
+      const hardTarget = join(dir, 'hard-link.jsonl')
+      linkSync(outside, hardTarget)
+      const wtPaths = [
+        ...expectedFiles.map(name => `dense/${name}`),
+        'dense/sym.jsonl',
+        'dense/hard-link.jsonl',
+        'dense/sub',
+        'dense/missing.jsonl',
+      ]
+      const dev = String(lstatSync(base, { bigint: true }).dev)
+      const inspected = native().inspectWorktreeFiles(base, dev, wtPaths, true, true)
+      assert.equal(inspected.length, wtPaths.length * 3)
+      for (let i = 0; i < expectedFiles.length; i += 1) {
+        assert.equal(inspected[i * 3], 0)
+        assert.equal(inspected[i * 3 + 1], `content-${i}`.length)
+      }
+      assert.equal(inspected[expectedFiles.length * 3], 1, 'symlink classification')
+      assert.equal(inspected[(expectedFiles.length + 1) * 3], 5, 'hardlink classification')
+      assert.equal(inspected[(expectedFiles.length + 2) * 3], 6, 'directory classification')
+      assert.equal(inspected[(expectedFiles.length + 3) * 3], 2, 'missing classification')
     }
   )
   await claim(
@@ -1572,6 +1680,9 @@ try {
           kind: 'unsafe',
         })
         assert.equal(native().flockProbe(socketPath, false), 'unsafe')
+        const socketCopy = join(realDir, 'socket-copy')
+        native().syncFileCoW(socketPath, socketCopy, false)
+        assert.equal(existsSync(socketCopy), false)
       } finally {
         if (listening) {
           await new Promise<void>(resolve => {

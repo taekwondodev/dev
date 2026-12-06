@@ -77,6 +77,12 @@ export type WriteDestinationInspection =
     }
 
 export type SessionScanTuple = readonly [string, string, string, string, string]
+export type VerifiedUnlinkTuple = readonly [string, string, string, string]
+
+export interface RegularFilesMtime {
+  readonly names: readonly string[]
+  readonly mtimesMs: Float64Array
+}
 
 export interface ObservedFamilyProcess {
   readonly pid: number
@@ -192,6 +198,11 @@ export interface DevNative {
     ino: string,
     mtimeNs: string
   ) => boolean
+  readonly unlinkVerifiedFiles: (
+    directory: string,
+    entries: readonly VerifiedUnlinkTuple[]
+  ) => number
+  readonly listRegularFilesMtime: (directory: string, suffix: string) => RegularFilesMtime
 }
 
 export const nativeSourcePath = join(INSTALLATION_ROOT, 'src', 'native', 'dev-native.c')
