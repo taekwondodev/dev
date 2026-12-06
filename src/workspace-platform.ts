@@ -198,15 +198,17 @@ export const fsyncParent = (path: string): void => fsyncPath(dirname(path), true
 export const effectiveUid = (): number =>
   process.geteuid?.() ?? process.getuid?.() ?? userInfo().uid
 
-export const privateDirectory = (path: string, create: boolean): void => {
+export const privateDirectory = (path: string, create: boolean, durable = true): void => {
   let info: Stats | undefined
   try {
     info = lstatIfExists(path)
     if (info === undefined && create) {
       try {
         mkdirSync(path, { mode: 0o700 })
-        fsyncParent(path)
-        fsyncPath(path, true)
+        if (durable) {
+          fsyncParent(path)
+          fsyncPath(path, true)
+        }
       } catch (cause) {
         if (!hasErrorCode(cause, 'EEXIST')) throw cause
       }
