@@ -15,7 +15,6 @@ import { createServer, type Server, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as NodeRuntime from '@effect/platform-node/NodeRuntime'
-import * as NodeServices from '@effect/platform-node/NodeServices'
 import * as Cause from 'effect/Cause'
 import * as Clock from 'effect/Clock'
 import * as Deferred from 'effect/Deferred'
@@ -26,7 +25,6 @@ import * as Fiber from 'effect/Fiber'
 import * as Schedule from 'effect/Schedule'
 import * as Scope from 'effect/Scope'
 import * as Semaphore from 'effect/Semaphore'
-import type * as ChildProcessSpawner from 'effect/process/ChildProcessSpawner'
 import { isMainEntry } from './installation-root.ts'
 import { errorText } from './error-text.ts'
 import {
@@ -45,6 +43,7 @@ import {
   type RenderHost,
   type RenderedPage,
   type SubrequestPolicy,
+  type SyncAdmission,
 } from './web-browser.ts'
 import { connectForAdmin } from './web-browser-client.ts'
 import {
@@ -86,6 +85,7 @@ import {
   defaultFetchLimits,
   resolvePublicAddress,
   validateUrl,
+  validateUrlSync,
   type AddressResolver,
   type WebNetworkError,
 } from './web-network.ts'
@@ -288,7 +288,7 @@ interface LiveChrome {
   readonly scope: Scope.Closeable
   readonly release: () => void
   readonly outcome: ShutdownBox
-  idleTimer: Fiber.Fiber<void> | undefined
+  idleTimer: ReturnType<typeof setTimeout> | undefined
 }
 
 interface OwnerClient {
@@ -299,6 +299,14 @@ interface OwnerClient {
 }
 
 const normalizeHostKey = (hostname: string): string => hostname.toLowerCase().replace(/\.+$/, '')
+
+const admitSyncWithCache =
+  (admittedHosts: Set<string>) =>
+  (url: string): SyncAdmission => {
+    const validated = validateUrlSync(url)
+    if (!validated.ok) return 'refused'
+    return admittedHosts.has(normalizeHostKey(validated.url.hostname)) ? 'admitted' : 'async'
+  }
 
 export const makeRenderSubrequestPolicy = (
   resolve: AddressResolver,
@@ -351,7 +359,14 @@ export const makeRenderSubrequestPolicy = (
         Effect.flatMap(valid => resolveSingleflight(valid.hostname)),
         Effect.asVoid
       ),
-    forRender: () => ({ admit: admitWithCache(new Set()) }),
+    admitSync: (url: string): SyncAdmission => (validateUrlSync(url).ok ? 'async' : 'refused'),
+    forRender: () => {
+      const admittedHosts = new Set<string>()
+      return {
+        admit: admitWithCache(admittedHosts),
+        admitSync: admitSyncWithCache(admittedHosts),
+      }
+    },
   }
 }
 
@@ -363,17 +378,13 @@ const runBrowserOwner = Effect.fnUntraced(function* (
     readonly commit: Effect.Effect<void, BrowserOwnerError>
     readonly ready: Effect.Effect<void>
   }
-): Effect.fn.Return<
-  void,
-  BrowserOwnerError | BrowserProfileError,
-  Scope.Scope | ChildProcessSpawner.ChildProcessSpawner
-> {
+): Effect.fn.Return<void, BrowserOwnerError | BrowserProfileError, Scope.Scope> {
   const ownerScope = yield* Effect.scope
   const paths = browserProfilePaths(dataHome)
   const profileOptions = options.profile?.(dataHome) ?? { dataHome }
   const profile = makeBrowserProfileOwner(profileOptions)
   const resolve = options.resolveAddress ?? resolvePublicAddress
-  const spawnerContext = yield* Effect.context<ChildProcessSpawner.ChildProcessSpawner>()
+  const runFork = Effect.runForkWith(yield* Effect.context<never>())
   const epoch = randomUUID()
   yield* Effect.try({
     try: () => privateBrowserDirectory(paths.root),
@@ -554,6 +565,13 @@ const runBrowserOwner = Effect.fnUntraced(function* (
     }, graceMs)
   }
 
+  const clearIdleTimer = (current: LiveChrome): void => {
+    const timer = current.idleTimer
+    if (timer === undefined) return
+    current.idleTimer = undefined
+    clearTimeout(timer)
+  }
+
   const closeChrome = Effect.fnUntraced(function* (
     beforeRelease: Effect.Effect<void> = Effect.void
   ): Effect.fn.Return<BrowserShutdown> {
@@ -568,9 +586,7 @@ const runBrowserOwner = Effect.fnUntraced(function* (
       return previous
     }
     live = undefined
-    const timer = current.idleTimer
-    current.idleTimer = undefined
-    if (timer !== undefined) yield* Fiber.interrupt(timer)
+    clearIdleTimer(current)
     yield* Scope.close(current.scope, Exit.void)
     const outcome = current.outcome.current ?? { kind: 'settled' as const }
     if (outcome.kind === 'settled') {
@@ -583,25 +599,23 @@ const runBrowserOwner = Effect.fnUntraced(function* (
   const closeWhenIdle = (current: LiveChrome) =>
     chromeLock.withPermits(1)(
       Effect.suspend(() => {
-        if (live !== current || current.host.active() > 0) return Effect.void
-        current.idleTimer = undefined
+        if (live !== current || state.rendering > 0 || current.host.active() > 0) return Effect.void
+        clearIdleTimer(current)
         return Effect.asVoid(closeChrome())
       })
     )
 
-  const scheduleIdleClose = Effect.fnUntraced(function* (current: LiveChrome) {
+  const scheduleIdleClose = (current: LiveChrome): void => {
     if (live !== current) return
-    const previous = current.idleTimer
-    current.idleTimer = undefined
-    if (previous !== undefined) yield* Fiber.interrupt(previous)
-    current.idleTimer = yield* Effect.forkIn(
-      Effect.sleep(options.browserIdle ?? BROWSER_IDLE).pipe(
-        Effect.andThen(closeWhenIdle(current)),
-        Effect.asVoid
-      ),
-      ownerScope
-    )
-  })
+    clearIdleTimer(current)
+    if (current.host.active() > 0) return
+    const delayMs = Duration.toMillis(options.browserIdle ?? BROWSER_IDLE)
+    const timer = setTimeout(() => {
+      if (current.idleTimer === timer) current.idleTimer = undefined
+      runFork(Effect.ignore(closeWhenIdle(current)))
+    }, delayMs)
+    current.idleTimer = timer
+  }
 
   const policy = makeRenderSubrequestPolicy(resolve, ownerScope)
 
@@ -609,7 +623,10 @@ const runBrowserOwner = Effect.fnUntraced(function* (
     Effect.uninterruptible(
       Effect.gen(function* () {
         if (live !== undefined) {
-          if (!Deferred.isDoneUnsafe(live.browser.cdp.closed)) return live
+          if (!Deferred.isDoneUnsafe(live.browser.cdp.closed)) {
+            clearIdleTimer(live)
+            return live
+          }
           yield* closeChrome()
         }
         const previous = yield* retryChromeShutdown(paths.userDataDir)
@@ -654,10 +671,9 @@ const runBrowserOwner = Effect.fnUntraced(function* (
           }
         ).pipe(
           Scope.provide(scope),
-          Effect.provide(spawnerContext),
           Effect.tapError(() => abandon)
         )
-        const host = yield* makeRenderHost(browser, policy).pipe(
+        const host = yield* makeRenderHost(browser, policy, { prewarm: true }).pipe(
           Scope.provide(scope),
           Effect.tapError(() => abandon)
         )
@@ -685,18 +701,19 @@ const runBrowserOwner = Effect.fnUntraced(function* (
         reason: 'disabled',
         message: CHROME_READS_DISABLED,
       })
-    const current = yield* chromeLock.withPermits(1)(openChrome)
-    return yield* current.host.render(url, { timeout: RENDER_BUDGET, maxHtmlChars }).pipe(
-      Effect.ensuring(
-        chromeLock.withPermits(1)(
-          Effect.suspend(() => {
-            if (live !== current) return Effect.void
-            if (Deferred.isDoneUnsafe(current.browser.cdp.closed))
-              return Effect.asVoid(closeChrome())
-            return scheduleIdleClose(current)
-          })
-        )
-      )
+    return yield* Effect.acquireUseRelease(
+      chromeLock.withPermits(1)(openChrome),
+      current => current.host.render(url, { timeout: RENDER_BUDGET, maxHtmlChars }),
+      current =>
+        Effect.suspend(() => {
+          if (live !== current) return Effect.void
+          if (Deferred.isDoneUnsafe(current.browser.cdp.closed))
+            return chromeLock.withPermits(1)(
+              Effect.suspend(() => (live === current ? Effect.asVoid(closeChrome()) : Effect.void))
+            )
+          scheduleIdleClose(current)
+          return Effect.void
+        })
     )
   })
 
@@ -952,8 +969,6 @@ const runBrowserOwner = Effect.fnUntraced(function* (
     })
   })
 
-  const runFork = Effect.runForkWith(yield* Effect.context<never>())
-
   const acceptClient = (socket: Socket): void => {
     if (clients.size >= MAX_CONNECTIONS || state.draining) {
       socket.destroy()
@@ -1188,8 +1203,7 @@ export const serveBrowserOwner = (options: OwnerServeOptions = {}): void => {
         Effect.sync(() => {
           if (process.connected) process.disconnect?.()
         })
-      ),
-      Effect.provide(NodeServices.layer)
+      )
     ),
     { disableErrorReporting: true }
   )
