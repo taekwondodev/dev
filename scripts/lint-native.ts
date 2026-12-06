@@ -1,6 +1,16 @@
 import { type ChildProcess, spawn, spawnSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import {
+  closeSync,
+  constants,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isEntrypoint } from './entrypoint.ts'
@@ -105,9 +115,32 @@ const readCachedKey = (stampPath: string): string | undefined => {
 
 const writeCachedKey = (stampPath: string, key: string): void => {
   mkdirSync(dirname(stampPath), { recursive: true })
-  const draft = `${stampPath}.${process.pid}`
-  writeFileSync(draft, `${JSON.stringify({ key })}\n`)
-  renameSync(draft, stampPath)
+  const draft = `${stampPath}.${randomUUID()}.tmp`
+  let fd: number | undefined
+  let renamed = false
+  try {
+    fd = openSync(
+      draft,
+      constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
+      0o600
+    )
+    writeFileSync(fd, `${JSON.stringify({ key })}\n`)
+    closeSync(fd)
+    fd = undefined
+    renameSync(draft, stampPath)
+    renamed = true
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {}
+    }
+    if (!renamed) {
+      try {
+        rmSync(draft, { force: true })
+      } catch {}
+    }
+  }
 }
 
 export const runWithNativeLintCache = async (options: {

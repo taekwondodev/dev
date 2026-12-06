@@ -237,6 +237,8 @@ export type BrowserShutdown =
 const shutdown = Effect.fnUntraced(function* (
   child: ChildProcess,
   cdp: CdpClient,
+  toChrome: Writable,
+  fromChrome: Readable,
   family: ChromeFamily,
   timings: {
     readonly shutdownGrace?: Duration.Duration
@@ -248,6 +250,10 @@ const shutdown = Effect.fnUntraced(function* (
   const settleHardCap = Duration.times(descendantSettle, 2)
   if (!Deferred.isDoneUnsafe(cdp.closed))
     yield* Effect.ignore(Effect.timeout(cdp.send('Browser.close'), Duration.seconds(2)))
+  yield* Effect.sync(() => {
+    toChrome.destroy()
+    fromChrome.destroy()
+  })
   const exited = yield* Effect.timeoutOption(waitForExit(child), exitGrace)
   if (exited._tag === 'None') {
     yield* Effect.sync(() => {
@@ -351,7 +357,7 @@ export const launchChrome = (
           Effect.suspend(() =>
             settled
               ? Effect.succeed({ kind: 'settled' } as const)
-              : shutdown(child, cdp, family, launch).pipe(
+              : shutdown(child, cdp, toChrome, fromChrome, family, launch).pipe(
                   Effect.tap(outcome =>
                     Effect.sync(() => {
                       settled = outcome.kind === 'settled'
@@ -813,6 +819,14 @@ export const makeRenderHost = Effect.fnUntraced(function* (
       }
       renders.add(owner)
       const work = Effect.gen(function* () {
+        const parsedUrl = URL.parse(url)
+        if (parsedUrl === null)
+          return yield* fail('navigation', `Refused invalid URL for Chrome navigation: ${url}`)
+        if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:')
+          return yield* fail(
+            'navigation',
+            `Only http and https URLs are loaded in Chrome; refused ${parsedUrl.protocol}`
+          )
         const created = yield* cdp
           .send('Target.createTarget', { url: 'about:blank' })
           .pipe(Effect.flatMap(decodeCreated))
