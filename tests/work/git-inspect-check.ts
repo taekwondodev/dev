@@ -239,46 +239,49 @@ try {
     )
     assert.equal(echoed, 0, 'git ran and wrote its log to the run output')
   })
-  await claim('git_inspect strips ambient GIT_* env vars and process tracker prunes completed commands', async () => {
-    const decoyGitDir = join(root, 'not-a-git-dir')
-    mkdirSync(decoyGitDir)
-    process.env.GIT_DIR = decoyGitDir
-    process.env.GIT_CONFIG_COUNT = '1'
-    process.env.GIT_CONFIG_KEY_0 = 'core.fsmonitor'
-    process.env.GIT_CONFIG_VALUE_0 = '/nonexistent-dev-fsmonitor-hook'
-    try {
-      const result = await tool.execute(
-        'env-check',
-        { operation: 'status' },
-        undefined,
-        undefined,
-        undefined as never
-      )
-      assert.equal(result.content[0]?.type, 'text')
-    } finally {
-      delete process.env.GIT_DIR
-      delete process.env.GIT_CONFIG_COUNT
-      delete process.env.GIT_CONFIG_KEY_0
-      delete process.env.GIT_CONFIG_VALUE_0
+  await claim(
+    'git_inspect strips ambient GIT_* env vars and process tracker prunes completed commands',
+    async () => {
+      const decoyGitDir = join(root, 'not-a-git-dir')
+      mkdirSync(decoyGitDir)
+      process.env.GIT_DIR = decoyGitDir
+      process.env.GIT_CONFIG_COUNT = '1'
+      process.env.GIT_CONFIG_KEY_0 = 'core.fsmonitor'
+      process.env.GIT_CONFIG_VALUE_0 = '/nonexistent-dev-fsmonitor-hook'
+      try {
+        const result = await tool.execute(
+          'env-check',
+          { operation: 'status' },
+          undefined,
+          undefined,
+          undefined as never
+        )
+        assert.equal(result.content[0]?.type, 'text')
+      } finally {
+        delete process.env.GIT_DIR
+        delete process.env.GIT_CONFIG_COUNT
+        delete process.env.GIT_CONFIG_KEY_0
+        delete process.env.GIT_CONFIG_VALUE_0
+      }
+      const tracker = makeChildProcessTracker()
+      const outcome = await tracker.operations.exec('true', root, { onData: () => {} })
+      assert.equal(outcome.exitCode, 0)
+      const addon = native() as { ownedProcessFamily: DevNative['ownedProcessFamily'] }
+      const originalOwned = addon.ownedProcessFamily
+      let familyLookups = 0
+      addon.ownedProcessFamily = (...args) => {
+        familyLookups += 1
+        return originalOwned(...args)
+      }
+      try {
+        const snap = await Effect.runPromise(tracker.snapshot)
+        assert.deepEqual(snap, { processes: [], identityReused: false })
+        assert.equal(familyLookups, 0, 'completed command should already be pruned from families')
+      } finally {
+        addon.ownedProcessFamily = originalOwned
+      }
     }
-    const tracker = makeChildProcessTracker()
-    const outcome = await tracker.operations.exec('true', root, { onData: () => {} })
-    assert.equal(outcome.exitCode, 0)
-    const addon = native() as { ownedProcessFamily: DevNative['ownedProcessFamily'] }
-    const originalOwned = addon.ownedProcessFamily
-    let familyLookups = 0
-    addon.ownedProcessFamily = (...args) => {
-      familyLookups += 1
-      return originalOwned(...args)
-    }
-    try {
-      const snap = await Effect.runPromise(tracker.snapshot)
-      assert.deepEqual(snap, { processes: [], identityReused: false })
-      assert.equal(familyLookups, 0, 'completed command should already be pruned from families')
-    } finally {
-      addon.ownedProcessFamily = originalOwned
-    }
-  })
+  )
   await claim(
     "the delegated agent's entry loads where node_modules holds no Pi package, as after a plain npm ci",
     async () => {

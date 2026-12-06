@@ -11,11 +11,7 @@ import {
   writeFileSync,
   writeSync,
 } from 'node:fs'
-import {
-  createConnection,
-  createServer as createSocketServer,
-  type Socket,
-} from 'node:net'
+import { createConnection, createServer as createSocketServer, type Socket } from 'node:net'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as Cause from 'effect/Cause'

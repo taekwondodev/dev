@@ -336,8 +336,7 @@ const validateInheritedToken = (raw: string | undefined): string | undefined => 
     return undefined
   const normalized = resolve(token.path)
   const name = basename(normalized)
-  if (dirname(normalized) !== artifactDirectory || !ADDON_ARTIFACT_NAME.test(name))
-    return undefined
+  if (dirname(normalized) !== artifactDirectory || !ADDON_ARTIFACT_NAME.test(name)) return undefined
   if (!isTrustedRegularBinary(normalized)) return undefined
   let stamp: SourceStamp | undefined
   try {

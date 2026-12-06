@@ -1104,7 +1104,9 @@ const runBrowserOwner = Effect.fnUntraced(function* (
         clearEmptyTimer()
         state.draining = true
       }).pipe(
-        Effect.andThen(admin.withPermits(1)(chromeLock.withPermits(1)(Effect.asVoid(closeChrome()))))
+        Effect.andThen(
+          admin.withPermits(1)(chromeLock.withPermits(1)(Effect.asVoid(closeChrome())))
+        )
       )
     )
   )

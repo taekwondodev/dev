@@ -659,7 +659,10 @@ try {
       const hlDirAlias = join(cowRoot, 'hl-dir-alias.txt')
       const clonedDirIno = lstatSync(hlDstFile).ino
       linkSync(hlDstFile, hlDirAlias)
-      assert.equal(lstatSync(hlDstFile, { bigint: true }).mtimeNs, lstatSync(hlSrcFile, { bigint: true }).mtimeNs)
+      assert.equal(
+        lstatSync(hlDstFile, { bigint: true }).mtimeNs,
+        lstatSync(hlSrcFile, { bigint: true }).mtimeNs
+      )
       assert.equal(lstatSync(hlDstFile).nlink, 2)
       native().syncDirectoryCoW(hardlinkSrcDir, hardlinkDstDir, true, [])
       assert.equal(lstatSync(hlDstFile).nlink, 1)

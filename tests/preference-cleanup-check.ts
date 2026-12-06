@@ -196,9 +196,9 @@ try {
           namespacePath: join(runtimeRoot, 'authority'),
         })
         const liveError = yield* Effect.flip(runtimeLease.protect({ path: liveLink }))
-        assert.match(liveError.message, /regular file without hard links/)
+        assert.match(liveError.message, /not a regular, uniquely linked file/)
         const danglingError = yield* Effect.flip(runtimeLease.protect({ path: danglingLink }))
-        assert.match(danglingError.message, /regular file without hard links/)
+        assert.match(danglingError.message, /not a regular, uniquely linked file/)
       })
     )
   )
