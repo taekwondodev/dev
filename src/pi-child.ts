@@ -38,6 +38,7 @@ import { loadCodemodeOutputLimit, showingOutputLimit } from './codemode-output-l
 import { createWebExtension } from './web-extension.ts'
 import { makeNativeWrites } from './workspace-native-write.ts'
 import { errorText, redactSecrets } from './error-text.ts'
+import { gitEnvironment as isolatedGitEnvironment } from './workspace-git-env.ts'
 import {
   initialActivity,
   liveLevel,
@@ -111,6 +112,10 @@ const SAFE_GIT_OPTIONS = [
   '--no-optional-locks',
   '-c',
   'core.hooksPath=/dev/null',
+  '-c',
+  'core.fsmonitor=false',
+  '-c',
+  'advice.graftFileDeprecated=false',
   '-c',
   'diff.external=',
   '-c',
@@ -315,11 +320,7 @@ function fail(message: string): never {
 const killGroup = (pid: number, signal: NodeJS.Signals): void => {
   try {
     process.kill(-pid, signal)
-  } catch {
-    try {
-      process.kill(pid, signal)
-    } catch {}
-  }
+  } catch {}
 }
 
 const exitOf = (child: ChildProcess): Deferred.Deferred<ShellExit, ChildError> => {
@@ -425,6 +426,8 @@ export const makeChildProcessTracker = (): ChildProcessTracker => {
       if (stopping || signal?.aborted === true) {
         gate.destroy()
         killGroup(pid, 'SIGKILL')
+        yield* terminateTrackedFamily(entry)
+        yield* pruneCompletedFamily(entry)
         return yield* new ChildError({
           message: signal?.aborted === true ? 'aborted' : 'The shell is stopping',
         })
@@ -441,6 +444,21 @@ export const makeChildProcessTracker = (): ChildProcessTracker => {
       )
     )
   })
+
+  const pruneCompletedFamily = (entry: TrackedSubprocess): Effect.Effect<void> =>
+    Effect.gen(function* () {
+      const rootExited = entry.child.exitCode !== null || entry.child.signalCode !== null
+      if (!rootExited) return
+      const family = yield* Effect.option(
+        readOwnedFamily(
+          { pid: entry.root.pid, root: entry.root, known: entry.known },
+          { rootExited: true }
+        )
+      )
+      if (family._tag !== 'Some' || family.value.reused) return
+      entry.known = family.value.processes
+      if (family.value.processes.length === 0) families.delete(entry)
+    })
 
   const executeBash = Effect.fnUntraced(function* (
     command: string,
@@ -480,6 +498,7 @@ export const makeChildProcessTracker = (): ChildProcessTracker => {
             Deferred.doneUnsafe(interrupted, Exit.succeed('timeout'))
           }, timeoutMs)
     const waitExit = Deferred.await(exited).pipe(
+      Effect.tap(() => pruneCompletedFamily(entry)),
       Effect.map(outcome => ({
         exitCode:
           outcome.code ??
@@ -489,6 +508,7 @@ export const makeChildProcessTracker = (): ChildProcessTracker => {
     const waitInterrupt = Deferred.await(interrupted).pipe(
       Effect.flatMap(reason =>
         terminateTrackedFamily(entry).pipe(
+          Effect.tap(() => pruneCompletedFamily(entry)),
           Effect.andThen(
             Effect.fail(
               new ChildError({ message: reason === 'abort' ? 'aborted' : `timeout:${timeout}` })
@@ -498,7 +518,9 @@ export const makeChildProcessTracker = (): ChildProcessTracker => {
       )
     )
     return yield* Effect.race(waitExit, waitInterrupt).pipe(
-      Effect.onInterrupt(() => terminateTrackedFamily(entry)),
+      Effect.onInterrupt(() =>
+        terminateTrackedFamily(entry).pipe(Effect.andThen(pruneCompletedFamily(entry)))
+      ),
       Effect.ensuring(
         Effect.sync(() => {
           if (timer !== undefined) clearTimeout(timer)
@@ -560,6 +582,7 @@ export const makeChildProcessTracker = (): ChildProcessTracker => {
     signal?.addEventListener('abort', onAbort, { once: true })
     if (signal?.aborted) onAbort()
     const waitExit = Deferred.await(exited).pipe(
+      Effect.tap(() => pruneCompletedFamily(entry)),
       Effect.map(outcome => ({
         error:
           outcome.code === 0
@@ -584,6 +607,7 @@ export const makeChildProcessTracker = (): ChildProcessTracker => {
     )
     const waitAbort = Deferred.await(interrupted).pipe(
       Effect.flatMap(() => terminateTrackedFamily(entry)),
+      Effect.tap(() => pruneCompletedFamily(entry)),
       Effect.map(() => ({
         error: new Error('Git terminated by abort'),
         stdout: capturedGitText(stdoutCapture),
@@ -592,7 +616,9 @@ export const makeChildProcessTracker = (): ChildProcessTracker => {
       }))
     )
     return yield* Effect.race(waitExit, waitAbort).pipe(
-      Effect.onInterrupt(() => terminateTrackedFamily(entry)),
+      Effect.onInterrupt(() =>
+        terminateTrackedFamily(entry).pipe(Effect.andThen(pruneCompletedFamily(entry)))
+      ),
       Effect.ensuring(
         Effect.sync(() => {
           signal?.removeEventListener('abort', onAbort)
@@ -836,12 +862,9 @@ function wholeLines(lines: readonly string[], cut: boolean): string {
 
 function gitEnvironment(): NodeJS.ProcessEnv {
   return {
-    ...process.env,
+    ...isolatedGitEnvironment(),
     GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_CONFIG_NOSYSTEM: '1',
-    GIT_NO_LAZY_FETCH: '1',
-    GIT_OPTIONAL_LOCKS: '0',
-    GIT_TERMINAL_PROMPT: '0',
   }
 }
 

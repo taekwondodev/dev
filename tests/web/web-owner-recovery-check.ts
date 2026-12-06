@@ -3,6 +3,7 @@ import { execFileSync, fork, spawn } from 'node:child_process'
 import {
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   readdirSync,
   realpathSync,
@@ -10,7 +11,7 @@ import {
   writeFileSync,
   writeSync,
 } from 'node:fs'
-import { createServer as createSocketServer, type Socket } from 'node:net'
+import { createConnection, createServer as createSocketServer, type Socket } from 'node:net'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as Cause from 'effect/Cause'
@@ -23,6 +24,7 @@ import { holdsFor, waitFor, waitUntil, within } from '../wait.ts'
 import { processTable } from '../../src/process-family.ts'
 import { makeBrowserProfileOwner } from '../../src/web-profile.ts'
 import { makeBrowserAdmin, makeSessionRenderer } from '../../src/web-browser-owner.ts'
+import { MAX_CONTROL_FRAME, readFrames, replyLimit } from '../../src/web-browser-protocol.ts'
 import {
   assertCopyReleased,
   chromeProcessesOn,
@@ -40,6 +42,14 @@ import {
   renderInFlight,
   text,
 } from './browser-owner-check-fixture.ts'
+
+const framePayload = (payload: string) => {
+  const len = Buffer.byteLength(payload, 'utf8')
+  const buf = Buffer.allocUnsafe(4 + len)
+  buf.writeUInt32BE(len, 0)
+  buf.write(payload, 4, len, 'utf8')
+  return buf
+}
 
 const {
   fixture,
@@ -527,6 +537,95 @@ try {
       }
     )
   }
+
+  await claim(
+    'readFrames enforces separate writeLimit for large replies and stops dispatching buffered frames after destroy',
+    async () => {
+      const sockDir = mkdtempSync(join(realpathSync.native('/tmp'), 'dev-frame-'))
+      const sockPath = join(sockDir, 's')
+      const receivedByClient: string[] = []
+      const receivedByServer: string[] = []
+      const writeOutcomes: boolean[] = []
+      const openSockets = new Set<Socket>()
+      const server = createSocketServer(socket => {
+        openSockets.add(socket)
+        socket.once('close', () => openSockets.delete(socket))
+        const channel = readFrames(
+          socket,
+          MAX_CONTROL_FRAME,
+          body => {
+            receivedByServer.push(body)
+            if (body === 'bad') {
+              socket.destroy()
+              return
+            }
+            const large = 'x'.repeat(64 * 1024)
+            writeOutcomes.push(channel.write(large), channel.write(large))
+          },
+          () => {},
+          replyLimit(1024 * 1024)
+        )
+      })
+      try {
+        await new Promise<void>((resolve, reject) => {
+          server.once('error', reject)
+          server.listen(sockPath, () => {
+            resolve()
+          })
+        })
+        const client1 = createConnection({ path: sockPath })
+        openSockets.add(client1)
+        client1.once('close', () => openSockets.delete(client1))
+        await new Promise<void>((resolve, reject) => {
+          client1.once('error', reject)
+          client1.once('connect', () => {
+            resolve()
+          })
+        })
+        readFrames(
+          client1,
+          replyLimit(1024 * 1024),
+          body => receivedByClient.push(body),
+          () => {},
+          MAX_CONTROL_FRAME
+        )
+        client1.write(framePayload('send-two-large'))
+        await waitFor('both large replies arrive over UDS', () =>
+          receivedByClient.length === 2 ? true : undefined
+        )
+        assert.deepEqual(writeOutcomes, [true, true])
+        assert.equal(receivedByClient[0]?.length, 64 * 1024)
+        assert.equal(receivedByClient[1]?.length, 64 * 1024)
+        client1.destroy()
+
+        const client2 = createConnection({ path: sockPath })
+        openSockets.add(client2)
+        client2.once('close', () => openSockets.delete(client2))
+        await new Promise<void>((resolve, reject) => {
+          client2.once('error', reject)
+          client2.once('connect', () => {
+            resolve()
+          })
+        })
+        const closed = new Promise<void>(resolve => {
+          client2.once('close', () => {
+            resolve()
+          })
+        })
+        client2.write(Buffer.concat([framePayload('bad'), framePayload('must-not-run')]))
+        await closed
+        assert.deepEqual(receivedByServer, ['send-two-large', 'bad'])
+      } finally {
+        for (const socket of openSockets) socket.destroy()
+        await new Promise<void>(resolve => {
+          server.close(() => {
+            resolve()
+          })
+        })
+        rmSync(sockDir, { recursive: true, force: true })
+      }
+    }
+  )
 } finally {
   await close([
     join(fixture, 'unlaunchable'),

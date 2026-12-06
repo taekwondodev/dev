@@ -1,5 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs'
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+} from 'node:fs'
 import { join } from 'node:path'
 import { INSTALLATION_ROOT } from './installation-root.ts'
 
@@ -46,12 +54,21 @@ export const distSourceDigest = (root: string = INSTALLATION_ROOT): string => {
   return hash.digest('hex').slice(0, 16)
 }
 
+const isRegularNonSymlink = (path: string): boolean => {
+  try {
+    const info = lstatSync(path)
+    return !info.isSymbolicLink() && info.isFile()
+  } catch {
+    return false
+  }
+}
+
 export const ensureDistBundle = async (root: string = INSTALLATION_ROOT): Promise<string> => {
   const digest = distSourceDigest(root)
   const distRoot = join(root, '.dev', 'dist')
   const targetDir = join(distRoot, digest)
   const launcherEntry = join(targetDir, 'launcher-runtime.mjs')
-  if (existsSync(launcherEntry)) return launcherEntry
+  if (isRegularNonSymlink(launcherEntry)) return launcherEntry
 
   mkdirSync(distRoot, { recursive: true, mode: 0o700 })
   const staging = join(distRoot, `.build-${randomUUID()}`)
@@ -84,7 +101,7 @@ export const ensureDistBundle = async (root: string = INSTALLATION_ROOT): Promis
     try {
       renameSync(staging, targetDir)
     } catch (cause) {
-      if (!existsSync(launcherEntry)) throw cause
+      if (!isRegularNonSymlink(launcherEntry)) throw cause
     }
   } finally {
     rmSync(staging, { recursive: true, force: true })
@@ -105,7 +122,7 @@ export const pruneDistBundles = (keepDigest: string, root: string = INSTALLATION
     }
     if (entry.startsWith('.build-')) {
       try {
-        if (statSync(target).mtimeMs < cutoff) rmSync(target, { recursive: true, force: true })
+        if (lstatSync(target).mtimeMs < cutoff) rmSync(target, { recursive: true, force: true })
       } catch (cause) {
         if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') throw cause
       }

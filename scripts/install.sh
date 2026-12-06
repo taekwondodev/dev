@@ -138,7 +138,7 @@ install_pi() {
 install_dev() {
   step "Cloning dev into $destination"
   mkdir -p "$(dirname "$destination")"
-  run "git clone of $git_base/dev" git clone --branch main "$git_base/dev" "$destination"
+  run "git clone of $git_base/dev" git clone --branch main -- "$git_base/dev" "$destination"
   record "dev cloned into $destination"
   cd "$destination"
 
@@ -186,8 +186,18 @@ cleanup() {
   if [ -n "$work" ]; then rm -rf "$work"; fi
 }
 
+on_signal() {
+  sig=$1
+  trap - EXIT INT TERM HUP
+  cleanup
+  kill -"$sig" $$
+}
+
 main() {
   trap cleanup EXIT
+  trap 'on_signal INT' INT
+  trap 'on_signal TERM' TERM
+  trap 'on_signal HUP' HUP
   work=$(mktemp -d "${TMPDIR:-/tmp}/dev-install.XXXXXX")
   check_prerequisites
   install_pi

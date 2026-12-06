@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import {
   accessSync,
   constants,
@@ -5,9 +6,10 @@ import {
   readFileSync,
   readlinkSync,
   realpathSync,
+  renameSync,
+  rmSync,
   statSync,
   symlinkSync,
-  unlinkSync,
 } from 'node:fs'
 import { basename, delimiter, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -121,11 +123,20 @@ export const linkPiDeclarationsSync = (): void => {
     if (code !== 'ENOENT')
       throw new Error(`Refusing to replace a non-generated Pi declaration path: ${link}`, { cause })
   }
-  if (existing !== undefined) {
-    if (existing === scope) return
-    unlinkSync(link)
+  if (existing === scope) return
+  const temporary = join(dirname(link), `.@earendil-works.${randomUUID()}.tmp`)
+  let renamed = false
+  try {
+    symlinkSync(scope, temporary)
+    renameSync(temporary, link)
+    renamed = true
+  } finally {
+    if (!renamed) {
+      try {
+        rmSync(temporary, { force: true })
+      } catch {}
+    }
   }
-  symlinkSync(scope, link)
 }
 
 if (isEntrypoint(import.meta.url)) linkPiDeclarationsSync()

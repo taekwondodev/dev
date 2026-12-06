@@ -80,9 +80,16 @@ export const claimUpgradeWorktree = (
   authority: WorkspaceAuthority,
   installation: string
 ): UpgradeWorktreeClaim => {
-  const root = realpathSync(installation)
-  const path = join(root, '.dev', 'upgrade', 'worktree')
-  mkdirSync(join(root, '.dev', 'upgrade'), { recursive: true, mode: 0o700 })
+  const root = realpathSync.native(installation)
+  const dotDev = join(root, '.dev')
+  const upgradeDir = join(dotDev, 'upgrade')
+  for (const directory of [dotDev, upgradeDir]) {
+    const info = lstatIfExists(directory)
+    if (info !== undefined && !info.isDirectory())
+      requireReview(`Upgrade worktree path is not canonical: ${directory}`)
+  }
+  const path = join(upgradeDir, 'worktree')
+  mkdirSync(upgradeDir, { recursive: true, mode: 0o700 })
   if (canonicalPathSlot(path) !== path)
     requireReview(`Upgrade worktree path is not canonical: ${path}`)
   const source = canonicalGitWorkspace(root)
@@ -158,7 +165,7 @@ const removeUpgradeWorktree = (
           const listed = field.slice('worktree '.length)
           if (listed === path) return true
           try {
-            return realpathSync(listed) === path
+            return realpathSync.native(listed) === path
           } catch {
             return false
           }

@@ -178,7 +178,13 @@ const holdLock = (lock: {
         native().flockRelease(lockedFd)
         released = true
       } catch (cause) {
-        unavailable(`${lock.releaseFailure}: ${errorText(cause)}`)
+        const detail = errorText(cause)
+        if (
+          detail.startsWith('close: ') ||
+          detail === 'Lock file descriptor is not held by this runtime'
+        )
+          released = true
+        unavailable(`${lock.releaseFailure}: ${detail}`)
       }
     }
   } catch (cause) {

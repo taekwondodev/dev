@@ -194,7 +194,7 @@ export const attachConversation = (
       const git = canonicalGitWorkspace(input.cwd)
       repoId = authority.registerRepository(git)
       const workspace = registerWorkspace(authority, repoId, git)
-      const actualCwd = realpathSync(resolve(input.cwd))
+      const actualCwd = realpathSync.native(resolve(input.cwd))
       if (!isWithin(workspace.path, actualCwd))
         invalid(`Conversation cwd is outside its Git checkout: ${input.cwd}`)
       binding = {
@@ -300,7 +300,7 @@ const selectionCwd = (
 ): string => {
   if (preserveCwd !== true) return workspacePath
   if (lstatIfExists(cwd)?.isDirectory() !== true) return workspacePath
-  const actual = realpathSync(resolve(cwd))
+  const actual = realpathSync.native(resolve(cwd))
   return isWithin(workspacePath, actual) ? actual : workspacePath
 }
 

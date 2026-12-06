@@ -18,6 +18,7 @@ import {
   decodeReply,
   encodeRequest,
   gateHeld,
+  MAX_CONTROL_FRAME,
   newRequestId,
   ownerFailure,
   readFrames,
@@ -105,7 +106,8 @@ export const makeSessionRenderer = Effect.fnUntraced(function* (options: {
               settled = true
               resume(Effect.fail(ownerFailure('unavailable', message)))
             }
-          }
+          },
+          MAX_CONTROL_FRAME
         ),
       }
       socket.once('connect', () => {
@@ -281,7 +283,8 @@ export const connectForAdmin = (
             settled = true
             resume(Effect.fail(ownerFailure('unavailable', message)))
           }
-        }
+        },
+        MAX_CONTROL_FRAME
       )
       socket.once('connect', () => {
         if (settled) return
