@@ -436,7 +436,7 @@ const admit = <Reply>(
   ) {
     const fast = currentSourceIdentity(authority, attachment.state)
     const cwd =
-      operation.cwd === undefined ? fast.binding.cwd : realpathSync(resolve(operation.cwd))
+      operation.cwd === undefined ? fast.binding.cwd : realpathSync.native(resolve(operation.cwd))
     if (operation.kind === 'read' && isWithin(fast.workspace.path, cwd)) {
       const ready = authorizeRead(
         authority,
@@ -490,7 +490,7 @@ const admitFrom = <Reply>(
 ): WorkspaceAuthorization | Reply => {
   const { state } = attachment
   const cwd =
-    operation.cwd === undefined ? source.binding.cwd : realpathSync(resolve(operation.cwd))
+    operation.cwd === undefined ? source.binding.cwd : realpathSync.native(resolve(operation.cwd))
   if (operation.kind === 'foreign-write') {
     assertForeignWriteScope(authority, attachment, cwd, operation.caller)
     const foreign = foreignSource(authority, cwd)
@@ -890,7 +890,7 @@ const authorizeScoped = (
   const withinLease = state.leases.get(within.useId)
   if (withinLease === undefined || withinLease.released || !sameGrant(withinLease.grant, within))
     requireReview('No current permission in this conversation')
-  const cwd = realpathSync(resolve(operation.cwd ?? within.cwd))
+  const cwd = realpathSync.native(resolve(operation.cwd ?? within.cwd))
   let workspace: WorkspaceRecord
   let kind: LeaseKind
   let use: UseRecord
@@ -1212,7 +1212,7 @@ export const validateDurableGrant = (
     requireReview('Working directory is outside the permitted checkout')
   let actualCwd: string
   try {
-    actualCwd = realpathSync(grant.cwd)
+    actualCwd = realpathSync.native(grant.cwd)
   } catch {
     return requireReview(`Permitted working directory unavailable: ${grant.cwd}`)
   }

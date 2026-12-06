@@ -2,6 +2,8 @@ import {
   accessSync,
   closeSync,
   constants,
+  fstatSync,
+  lstatSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -73,7 +75,7 @@ const whichPiPath = (): string => {
 
 const activeRelease = Effect.gen(function* () {
   const launcher = yield* Effect.try({
-    try: () => realpathSync(whichPiPath()),
+    try: () => realpathSync.native(whichPiPath()),
     catch: cause =>
       cause instanceof PiError ? cause : piFailure(CANNOT_RESOLVE_PI_RELEASE)(cause),
   })
@@ -182,7 +184,8 @@ const parseSessionHeaderLine = (line: string): SessionHeaderCandidate | null | u
 const readSessionHeaderForDiscovery = (filePath: string): SessionHeaderCandidate | null => {
   let fd: number | undefined
   try {
-    fd = openSync(filePath, 'r')
+    fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    if (!fstatSync(fd).isFile()) return null
     const decoder = new StringDecoder('utf8')
     const buffer = Buffer.allocUnsafe(SESSION_HEADER_READ_BUFFER_SIZE)
     const chunks: string[] = []
@@ -239,7 +242,7 @@ const findMostRecentSessionPath = (sessionsPath: string, cwd: string): string | 
     if (!name.endsWith('.jsonl')) continue
     const path = join(resolvedDir, name)
     try {
-      const info = statSync(path)
+      const info = lstatSync(path)
       if (!info.isFile()) continue
       files.push({ path, mtime: info.mtimeMs })
     } catch {

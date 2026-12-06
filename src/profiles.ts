@@ -297,7 +297,7 @@ const makeCanonicalSkillPath = () => {
     if (cached !== undefined) return cached
     let resolved: string
     try {
-      resolved = realpathSync(path)
+      resolved = realpathSync.native(path)
     } catch {
       resolved = resolve(path)
     }

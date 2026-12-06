@@ -41,6 +41,7 @@ import {
   unfinishedWorktreeCreationText,
 } from './workspace-records.ts'
 import {
+  BUSY_TIMEOUT_MS,
   encode,
   parseRecord,
   assertSqliteSafety,
@@ -122,7 +123,7 @@ const createCatalogDatabase = (path: string, namespaceId: WorkspaceId): void => 
   let db: DatabaseSync | undefined
   try {
     databaseFile(path)
-    db = new DatabaseSync(path, { timeout: 0, allowExtension: false })
+    db = new DatabaseSync(path, { timeout: BUSY_TIMEOUT_MS, allowExtension: false })
     db.exec('PRAGMA synchronous = FULL; PRAGMA fullfsync = OFF;')
     const mode = textField(first(db, 'PRAGMA journal_mode = WAL'), 'journal_mode')
     if (mode.toLowerCase() !== 'wal') unavailable(cannotEnableWalText(path))
@@ -329,6 +330,14 @@ export class WorkspaceAuthority {
     const watcher = this.watcherId
     this.watcherId = undefined
     this.protocolClean = false
+    if (this.retained.catalog !== undefined) {
+      this.retained.catalog.vnodeWatched = false
+      this.retained.catalog.vnodeClean = false
+    }
+    for (const shard of this.retained.shards.values()) {
+      shard.vnodeWatched = false
+      shard.vnodeClean = false
+    }
     this.watchKeyToRepo.clear()
     if (watcher !== undefined) {
       try {
@@ -375,7 +384,8 @@ export class WorkspaceAuthority {
         watcher,
         PROTOCOL_WATCH_KEY,
         this.paths.protocol,
-        false
+        false,
+        true
       )
       if (!dirWatched || !fileWatched) {
         this.unwatchKey(PROTOCOL_WATCH_KEY)
@@ -645,11 +655,25 @@ export class WorkspaceAuthority {
     const wasClean = known.vnodeClean
     const status = recordConnectionCurrent(known, this.paths.catalog, this.root, wasClean)
     if (!status.current) return false
-    if (!wasClean && known.vnodeWatched) {
-      if (parentDirDevIno(this.root) !== known.parentDevIno) return false
-      known.vnodeClean = true
+    let { changed } = status
+    if (!wasClean && known.vnodeWatched && this.watcherId !== undefined) {
+      this.unwatchKey(CATALOG_WATCH_KEY)
+      const watch = this.watchSqliteTarget(CATALOG_WATCH_KEY, this.paths.catalog, this.root)
+      const rechecked =
+        watch.watched && watch.parentDevIno === known.parentDevIno
+          ? recordConnectionCurrent(known, this.paths.catalog, this.root, false)
+          : undefined
+      if (rechecked !== undefined && rechecked.current) {
+        changed = changed || rechecked.changed
+        known.vnodeClean = true
+      } else {
+        if (watch.watched) this.unwatchKey(CATALOG_WATCH_KEY)
+        known.vnodeWatched = false
+        known.vnodeClean = false
+        return false
+      }
     }
-    if (status.changed) {
+    if (changed) {
       if (catalogNamespace(known.db) !== this.expectedNamespace())
         requireReview(checkoutRecordsMovedText(this.paths.catalog))
       known.repositories.clear()
@@ -678,11 +702,26 @@ export class WorkspaceAuthority {
     const wasClean = known.vnodeClean
     const status = recordConnectionCurrent(known, path, dirname(path), wasClean)
     if (!status.current) return false
-    if (!wasClean && known.vnodeWatched) {
-      if (parentDirDevIno(dirname(path)) !== known.parentDevIno) return false
-      known.vnodeClean = true
+    let { changed } = status
+    if (!wasClean && known.vnodeWatched && this.watcherId !== undefined) {
+      this.unwatchKey(known.watchKey)
+      const watch = this.watchSqliteTarget(known.watchKey, path, dirname(path))
+      if (watch.watched) this.watchKeyToRepo.set(known.watchKey, repositoryId)
+      const rechecked =
+        watch.watched && watch.parentDevIno === known.parentDevIno
+          ? recordConnectionCurrent(known, path, dirname(path), false)
+          : undefined
+      if (rechecked !== undefined && rechecked.current) {
+        changed = changed || rechecked.changed
+        known.vnodeClean = true
+      } else {
+        if (watch.watched) this.unwatchKey(known.watchKey)
+        known.vnodeWatched = false
+        known.vnodeClean = false
+        return false
+      }
     }
-    if (status.changed || known.record !== record) {
+    if (changed || known.record !== record) {
       this.validateShardMeta(known.db, record)
       known.record = record
     }

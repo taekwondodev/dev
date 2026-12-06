@@ -9,17 +9,22 @@ import {
   realpathSync,
   rmSync,
   readFileSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { userInfo } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { native, type DevNative } from '../../src/native.ts'
 import { WorkspaceError } from '../../src/workspace-domain.ts'
 import { WorkspaceAuthority } from '../../src/workspace-authority.ts'
+import { WorkspaceEngine } from '../../src/workspace-engine.ts'
 import { canonicalGitWorkspace } from '../../src/workspace-git.ts'
 import { authorityPaths } from '../../src/workspace-authority-root.ts'
 import { conversationRecord } from '../../src/workspace-attachment.ts'
 import { acquireConversationPresence } from '../../src/workspace-gates.ts'
+import { unsupportedAuthorityStorage } from '../../src/workspace-platform.ts'
+import { claimUpgradeWorktree } from '../../src/workspace-upgrade.ts'
 import { deferred } from './workspace-check-support.ts'
 import { openLifecycle } from './workspace-test-lifecycle.ts'
 import {
@@ -1190,6 +1195,189 @@ try {
         } finally {
           inspector.close()
         }
+      }
+    }
+  )
+
+  await claim(
+    'WorkspaceAuthority keeps verifying SQLite privacy after a vnode watcher poll error and on catalog reopen',
+    async () => {
+      const watchRoot = join(sandbox, 'vnode-error-root')
+      const authority = new WorkspaceAuthority(watchRoot)
+      const addon = native() as { vnodeWatcherPoll: DevNative['vnodeWatcherPoll'] }
+      const originalPoll = addon.vnodeWatcherPoll
+      try {
+        authority.initialize()
+        const repoId = authority.registerRepository(canonicalGitWorkspace(repo))
+        authority.inShard(repoId, () => undefined)
+        const shardDir = join(authority.paths.repos, repoId)
+        const shardPath = join(shardDir, 'records.sqlite')
+        const benign = join(shardDir, 'benign.tmp')
+        writeFileSync(benign, 'x', { mode: 0o600 })
+        rmSync(benign)
+        authority.inShard(repoId, () => undefined)
+        chmodSync(shardPath, 0o644)
+        assert.throws(
+          () => authority.inShard(repoId, () => undefined),
+          error => error instanceof WorkspaceError && error.outcome === 'unavailable'
+        )
+        chmodSync(shardPath, 0o600)
+        authority.inShard(repoId, () => undefined)
+        let tripped = false
+        addon.vnodeWatcherPoll = id => {
+          if (!tripped) {
+            tripped = true
+            throw new Error('injected vnodeWatcherPoll failure')
+          }
+          return originalPoll(id)
+        }
+        authority.inShard(repoId, () => undefined)
+        assert.equal(tripped, true)
+        authority.inShard(repoId, () => undefined)
+        chmodSync(authority.paths.catalog, 0o644)
+        assert.throws(
+          () => authority.inShard(repoId, () => undefined),
+          error => error instanceof WorkspaceError && error.outcome === 'unavailable'
+        )
+        chmodSync(authority.paths.catalog, 0o600)
+        chmodSync(watchRoot, 0o755)
+        assert.throws(
+          () => authority.inShard(repoId, () => undefined),
+          error => error instanceof WorkspaceError && error.outcome === 'unavailable'
+        )
+        chmodSync(watchRoot, 0o700)
+      } finally {
+        addon.vnodeWatcherPoll = originalPoll
+        chmodSync(watchRoot, 0o700)
+        if (existsSync(authority.paths.catalog)) chmodSync(authority.paths.catalog, 0o600)
+        authority.close()
+      }
+    }
+  )
+
+  await claim(
+    'APFS case-mismatched paths preserve containment, cloud-folder rejection, symlink upgrade safety and WorkspaceEngine.close cleanup',
+    async () => {
+      assert.ok(
+        unsupportedAuthorityStorage({
+          path: '/Users/example/Library/cloudstorage/dev-root',
+          home: '/Users/example',
+          filesystem: { type: 'apfs', local: true, mountPoint: '/' },
+        }) !== undefined
+      )
+
+      const upgradeRepo = join(sandbox, 'upgrade-symlink-repo')
+      const symlinkTarget = join(sandbox, 'upgrade-symlink-target')
+      initRepository(upgradeRepo, 'README.md', 'upgrade symlink test\n')
+      mkdirSync(symlinkTarget, { mode: 0o700 })
+      symlinkSync(symlinkTarget, join(upgradeRepo, '.dev'))
+      const upgradeAuthority = new WorkspaceAuthority(join(sandbox, 'upgrade-symlink-root'))
+      try {
+        upgradeAuthority.initialize()
+        assert.throws(
+          () => claimUpgradeWorktree(upgradeAuthority, upgradeRepo),
+          error => error instanceof WorkspaceError && error.outcome === 'review-required'
+        )
+        assert.equal(existsSync(join(symlinkTarget, 'upgrade')), false)
+      } finally {
+        upgradeAuthority.close()
+      }
+
+      const caseRoot = join(sandbox, 'apfs-case-root')
+      const caseRepo = join(sandbox, 'apfs-case-repo')
+      initRepository(caseRepo, 'README.md', 'case test\n')
+      mkdirSync(join(caseRepo, 'SubDir'))
+      const caseLifecycle = await openLifecycle({ root: caseRoot })
+      const secondEngine = new WorkspaceEngine(caseRoot)
+      try {
+        const lowerSub = join(caseRepo, 'subdir')
+        const caseInsensitive = existsSync(lowerSub)
+        if (caseInsensitive) {
+          const attached = await caseLifecycle.attach({
+            conversation: conversation('apfs-case'),
+            cwd: lowerSub,
+          })
+          assert.equal(attached.binding.cwd, join(realpathSync.native(caseRepo), 'SubDir'))
+          const delegated = ready(
+            await attached.authorize({
+              kind: 'delegated-write',
+              execution: processExecution('apfs-delegated'),
+            })
+          )
+          const mismatchedManaged = delegated.checkout.replace('/worktrees/', '/WORKTREES/')
+          await assert.rejects(
+            () =>
+              attached.authorize({
+                kind: 'foreign-write',
+                cwd: mismatchedManaged,
+              }),
+            error =>
+              error instanceof WorkspaceError &&
+              error.outcome === 'invalid' &&
+              /Ask the conversation using that checkout/.test(error.message)
+          )
+          await attached.close()
+        }
+        const firstConversation = conversation('engine-close-first')
+        const secondConversation = conversation('engine-close-second')
+        const first = await secondEngine.attach({ conversation: firstConversation, cwd: caseRepo })
+        const second = await secondEngine.attach({
+          conversation: secondConversation,
+          cwd: caseRepo,
+        })
+        assert.notEqual(first.token, second.token)
+        const addon = native() as { flockRelease: DevNative['flockRelease'] }
+        const originalRelease = addon.flockRelease
+        let failedOnce = false
+        addon.flockRelease = fd => {
+          if (!failedOnce) {
+            failedOnce = true
+            originalRelease(fd)
+            throw new Error('close: Input/output error')
+          }
+          originalRelease(fd)
+        }
+        try {
+          await assert.rejects(() => secondEngine.close(), /Input\/output error/)
+          assert.equal(failedOnce, true)
+        } finally {
+          addon.flockRelease = originalRelease
+        }
+        await assert.rejects(
+          () => secondEngine.attach({ conversation: conversation('engine-closed'), cwd: caseRepo }),
+          /closed/
+        )
+        const reacquired = acquireConversationPresence(
+          authorityPaths(caseRoot),
+          conversationRecord(secondConversation).identity,
+          0
+        )
+        reacquired.release()
+        const retryProbe = acquireConversationPresence(
+          authorityPaths(caseRoot),
+          conversationRecord(conversation('hold-lock-close-error')).identity,
+          0
+        )
+        let calls = 0
+        addon.flockRelease = fd => {
+          calls += 1
+          originalRelease(fd)
+          throw new Error('close: Input/output error')
+        }
+        try {
+          assert.throws(
+            () => retryProbe.release(),
+            error => error instanceof WorkspaceError && /Input\/output error/.test(error.message)
+          )
+          assert.equal(calls, 2)
+          retryProbe.release()
+          assert.equal(calls, 2)
+        } finally {
+          addon.flockRelease = originalRelease
+        }
+      } finally {
+        await caseLifecycle.close()
+        await secondEngine.close()
       }
     }
   )

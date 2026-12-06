@@ -23,7 +23,9 @@ export const isMainEntry = (name: string): boolean => {
   const [, argument] = process.argv
   if (argument === undefined) return false
   try {
-    return realpathSync(fileURLToPath(runtimeEntryUrl(name))) === realpathSync(argument)
+    return (
+      realpathSync.native(fileURLToPath(runtimeEntryUrl(name))) === realpathSync.native(argument)
+    )
   } catch {
     return false
   }
