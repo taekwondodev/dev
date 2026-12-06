@@ -148,7 +148,8 @@ export interface DevNative {
     watcherId: number,
     key: number,
     path: string,
-    isDir: boolean
+    isDir: boolean,
+    watchWrite?: boolean
   ) => boolean
   readonly vnodeWatcherUnwatch: (watcherId: number, key: number) => void
   readonly vnodeWatcherPoll: (watcherId: number) => Int32Array | null
