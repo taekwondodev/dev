@@ -66,7 +66,9 @@ import {
   recordedTarget,
   integrationFacts,
   readInventory,
+  readPreExistingResidue,
   verifyInventory,
+  type CheckoutResidue,
   type GitHubReader,
   type Inventory,
   type InventoryVerdict,
@@ -360,7 +362,10 @@ const assessUses = (
   }
 }
 
-const residualOf = (inventory: Inventory | undefined, head: string | undefined): string[] => {
+const residualOf = (
+  inventory: Inventory | CheckoutResidue | undefined,
+  head: string | undefined
+): string[] => {
   const residual: string[] = []
   if (head !== undefined) residual.push(`HEAD ${short(head)}`)
   if (inventory === undefined) return residual
@@ -370,14 +375,17 @@ const residualOf = (inventory: Inventory | undefined, head: string | undefined):
         inventory.tracked.map(change => change.path)
       )}`
     )
-  if (inventory.files.length > 0)
-    residual.push(
-      `${inventory.untracked.length} untracked and ${inventory.ignored} ignored path(s) remain in place`
-    )
+  if ('ignored' in inventory) {
+    if (inventory.files.length > 0)
+      residual.push(
+        `${inventory.untracked.length} untracked and ${inventory.ignored} ignored path(s) remain in place`
+      )
+  } else if (inventory.untracked.length > 0)
+    residual.push(`${inventory.untracked.length} untracked path(s) remain in place`)
   return residual
 }
 const residueOf = (
-  inventory: Inventory,
+  inventory: CheckoutResidue,
   unpublished: number = inventory.untracked.length
 ): Residue => ({
   tracked: inventory.tracked.length,
@@ -587,18 +595,31 @@ const stageWorkspace = (
         reasons: uses.reasons,
         nextActions: uses.nextActions,
       })
-    let inventory: Inventory | undefined
+    if (factsBase.releaseReview) {
+      const completion = decideCompletion(factsBase)
+      return shape({
+        reasons: [
+          ...uses.reasons,
+          'Releasing a pre-existing checkout keeps its files and commits untouched.',
+          completion.reason,
+        ],
+        nextActions: retainedActions(completion, reservation.taskId),
+        residual: residualOf(undefined, head),
+        completion,
+      })
+    }
+    let residueStatus: CheckoutResidue | undefined
     const reasons = [...uses.reasons]
     try {
-      inventory = readInventory(workspace.path, head, workspace.commonPath)
+      residueStatus = readPreExistingResidue(workspace.path, workspace.commonPath)
     } catch (cause) {
       reasons.push(`Could not read checkout changes: ${errorText(cause)}`)
     }
     const completion = decideCompletion({
       ...factsBase,
-      ...(inventory === undefined ? {} : { residue: residueOf(inventory) }),
+      ...(residueStatus === undefined ? {} : { residue: residueOf(residueStatus) }),
     })
-    const residual = residualOf(inventory, head)
+    const residual = residualOf(residueStatus, head)
     return shape({
       reasons: [
         ...reasons,

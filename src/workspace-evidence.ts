@@ -571,12 +571,14 @@ export type InventoryFile =
       readonly path: string
       readonly detail?: string
     }
-export interface Inventory {
-  readonly head: string | undefined
+export interface CheckoutResidue {
   readonly tracked: readonly TrackedChange[]
+  readonly untracked: readonly string[]
+}
+export interface Inventory extends CheckoutResidue {
+  readonly head: string | undefined
   readonly trackedFiles: readonly InventoryFile[]
   readonly files: readonly InventoryFile[]
-  readonly untracked: readonly string[]
   readonly ignored: number
 }
 
@@ -637,12 +639,11 @@ const inspectBatchInventoryFiles = (
   return output
 }
 
-export const readInventory = (
+const inspectTrackedIndex = (
   checkout: string,
-  head: string | undefined,
+  device: string,
   commonPath?: string
-): Inventory => {
-  const device = observeDevice(checkout)
+): readonly InventoryFile[] => {
   const index = indexPaths(checkout)
   const trackedFiles = inspectBatchInventoryFiles(checkout, device, index).flatMap(file => {
     if (file.kind === 'absent') return []
@@ -651,6 +652,26 @@ export const readInventory = (
     return [file]
   })
   assertUnfilteredIndex(checkout, index, commonPath)
+  return trackedFiles
+}
+
+export const readPreExistingResidue = (checkout: string, commonPath?: string): CheckoutResidue => {
+  const device = observeDevice(checkout)
+  inspectTrackedIndex(checkout, device, commonPath)
+  const status = worktreeStatus(checkout, { includeIgnored: false })
+  return {
+    tracked: status.tracked,
+    untracked: status.untracked,
+  }
+}
+
+export const readInventory = (
+  checkout: string,
+  head: string | undefined,
+  commonPath?: string
+): Inventory => {
+  const device = observeDevice(checkout)
+  const trackedFiles = inspectTrackedIndex(checkout, device, commonPath)
   const status = worktreeStatus(checkout)
   const files = [
     ...inspectBatchInventoryFiles(checkout, device, status.untracked, false),

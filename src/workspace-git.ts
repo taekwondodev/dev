@@ -485,28 +485,23 @@ const parsePorcelainV2 = (
   return { tracked, untracked, ignored }
 }
 
-export const worktreeStatus = (checkout: string): WorktreeStatus =>
+export const worktreeStatus = (
+  checkout: string,
+  options?: { readonly includeIgnored?: boolean }
+): WorktreeStatus =>
   parsePorcelainV2(
     git(checkout, [
       'status',
       '--porcelain=v2',
       '-z',
       '--untracked-files=all',
-      '--ignored=traditional',
+      options?.includeIgnored === false ? '--ignored=no' : '--ignored=traditional',
       '--ignore-submodules=none',
     ])
   )
 
 export const changedFileCount = (checkout: string): number => {
-  const { tracked, untracked } = parsePorcelainV2(
-    git(checkout, [
-      'status',
-      '--porcelain=v2',
-      '-z',
-      '--untracked-files=all',
-      '--ignore-submodules=none',
-    ])
-  )
+  const { tracked, untracked } = worktreeStatus(checkout, { includeIgnored: false })
   return tracked.length + untracked.length
 }
 

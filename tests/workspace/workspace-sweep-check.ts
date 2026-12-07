@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -12,9 +12,16 @@ import {
   type WorkspaceExecution,
   type WorkspaceId,
 } from '../../src/workspace-domain.ts'
-import { WorkspaceAuthority } from '../../src/workspace-authority.ts'
+import { WorkspaceAuthority, inDb } from '../../src/workspace-authority.ts'
 import { sweepExitCode } from '../../src/workspace-command.ts'
 import { makeGitHubReader, type GitHubReader } from '../../src/workspace-evidence.ts'
+import { acquirePathGates, releaseGates } from '../../src/workspace-gates.ts'
+import {
+  getReservation,
+  getWorkspace,
+  putOperation,
+  startedRelease,
+} from '../../src/workspace-records.ts'
 import {
   checkTask,
   sweepDeadline,
@@ -987,6 +994,233 @@ try {
         ['removed', 'removed', 'released'],
         'once the caller has quit, its workspaces are finished and swept'
       )
+    }
+  )
+
+  await claim(
+    'quit sweep and check read pre-existing checkout status with --ignored=no, omit ignored counts from residuals, avoid locking dirty checkouts, and skip status reads when in use or in release-review',
+    async () => {
+      const preRepo = join(sandbox, 'pre-existing-ignored-repo')
+      mkdirSync(preRepo)
+      git(['init', '--quiet', '-b', 'main'], preRepo)
+      git(['config', 'user.name', 'Sweep Check'], preRepo)
+      git(['config', 'user.email', 'sweep-check@example.invalid'], preRepo)
+      writeFileSync(join(preRepo, 'tracked.txt'), 'base\n')
+      writeFileSync(join(preRepo, '.gitignore'), 'ignored-tree/\n')
+      git(['add', '.'], preRepo)
+      git(['commit', '--quiet', '-m', 'base'], preRepo)
+      mkdirSync(join(preRepo, 'ignored-tree', 'nested'), { recursive: true })
+      writeFileSync(join(preRepo, 'ignored-tree', 'nested', 'cache.bin'), 'ignored\n')
+
+      const systemGit = execFileSync('/usr/bin/which', ['git'], { encoding: 'utf8' }).trim()
+      const gitShimDir = join(sandbox, 'pre-existing-git-shim')
+      const gitLog = join(sandbox, 'pre-existing-git.log')
+      mkdirSync(gitShimDir)
+      writeFileSync(
+        join(gitShimDir, 'git'),
+        `#!/bin/sh\nprintf '%s\\n' "$*" >> ${JSON.stringify(gitLog)}\nexec ${JSON.stringify(systemGit)} "$@"\n`
+      )
+      chmodSync(join(gitShimDir, 'git'), 0o755)
+      const statusCalls = (): readonly string[] =>
+        existsSync(gitLog)
+          ? readFileSync(gitLog, 'utf8')
+              .split('\n')
+              .filter(line => line.includes(' status '))
+          : []
+      const clearGitLog = (): void => {
+        if (existsSync(gitLog)) rmSync(gitLog)
+      }
+      const readers: EvidenceReaders = { github: makeGitHubReader() }
+
+      const savedPath = process.env.PATH ?? ''
+      const authority = new WorkspaceAuthority(root)
+      try {
+        const cleanOwner = await reserve(preRepo)
+        await cleanOwner.owner.close()
+        process.env.PATH = `${gitShimDir}:${savedPath}`
+
+        clearGitLog()
+        const [cleanView] = checkTask(authority, cleanOwner.taskId, readers)
+        assert.ok(cleanView !== undefined)
+        assert.equal(verdictName(cleanView.completion), 'clean-checkout')
+        assert.ok(
+          !cleanView.residual.some(line => line.includes('ignored')),
+          JSON.stringify(cleanView.residual)
+        )
+        const checkCalls = statusCalls()
+        assert.equal(checkCalls.length, 1, JSON.stringify(checkCalls))
+        assert.ok(
+          checkCalls[0]?.includes('--ignored=no') === true &&
+            checkCalls[0]?.includes('--ignored=traditional') === false,
+          checkCalls[0]
+        )
+
+        clearGitLog()
+        const cleanReceipt = await sweepRepositoryAtClose(
+          authority,
+          {
+            repositoryId: cleanOwner.write.repositoryId,
+            moment: 'quit',
+            deadline: sweepDeadline('quit', Date.now()),
+            occupiedPaths: [],
+          },
+          readers
+        )
+        const cleanRow = rowOf(cleanReceipt, cleanOwner.write.workspaceId)
+        assert.deepEqual(
+          [cleanRow.outcome, verdictName(cleanRow.verdict)],
+          ['released', 'clean-checkout']
+        )
+        assert.equal(
+          readFileSync(join(preRepo, 'ignored-tree', 'nested', 'cache.bin'), 'utf8'),
+          'ignored\n'
+        )
+        const cleanQuitCalls = statusCalls()
+        assert.ok(cleanQuitCalls.length > 0, JSON.stringify(cleanQuitCalls))
+        assert.ok(
+          cleanQuitCalls.every(
+            line => line.includes('--ignored=no') && !line.includes('--ignored=traditional')
+          ),
+          JSON.stringify(cleanQuitCalls)
+        )
+
+        process.env.PATH = savedPath
+        const dirtyPreOwner = await reserve(preRepo)
+        await dirtyPreOwner.owner.close()
+        writeFileSync(join(preRepo, 'untracked.txt'), 'dirty\n')
+        process.env.PATH = `${gitShimDir}:${savedPath}`
+
+        const [dirtyView] = checkTask(authority, dirtyPreOwner.taskId, readers)
+        assert.ok(dirtyView !== undefined)
+        assert.equal(verdictName(dirtyView.completion), 'retained:checkout-modified')
+        assert.ok(
+          dirtyView.residual.some(line => line === '1 untracked path(s) remain in place'),
+          JSON.stringify(dirtyView.residual)
+        )
+
+        const heldGate = acquirePathGates(authority.paths, preRepo, 'reader')
+        try {
+          clearGitLog()
+          const dirtyReceipt = await sweepRepositoryAtClose(
+            authority,
+            {
+              repositoryId: dirtyPreOwner.write.repositoryId,
+              moment: 'quit',
+              deadline: sweepDeadline('quit', Date.now()),
+              occupiedPaths: [],
+            },
+            readers
+          )
+          const dirtyRow = rowOf(dirtyReceipt, dirtyPreOwner.write.workspaceId)
+          assert.deepEqual(
+            [dirtyRow.outcome, verdictName(dirtyRow.verdict)],
+            ['retained', 'retained:checkout-modified']
+          )
+          const dirtyQuitCalls = statusCalls()
+          assert.equal(dirtyQuitCalls.length, 1, JSON.stringify(dirtyQuitCalls))
+          assert.ok(dirtyQuitCalls[0]?.includes('--ignored=no') === true, dirtyQuitCalls[0])
+        } finally {
+          releaseGates(heldGate)
+        }
+
+        rmSync(join(preRepo, 'untracked.txt'))
+        const sentinel = join(sandbox, 'pre-existing-filter-sentinel')
+        process.env.PATH = savedPath
+        git(['config', 'filter.tripwire.clean', `touch "${sentinel}"`], preRepo)
+        writeFileSync(join(preRepo, '.gitattributes'), 'tracked.txt filter=tripwire\n')
+        process.env.PATH = `${gitShimDir}:${savedPath}`
+        clearGitLog()
+        const filterReceipt = await sweepRepositoryAtClose(
+          authority,
+          {
+            repositoryId: dirtyPreOwner.write.repositoryId,
+            moment: 'quit',
+            deadline: sweepDeadline('quit', Date.now()),
+            occupiedPaths: [],
+          },
+          readers
+        )
+        const filterRow = rowOf(filterReceipt, dirtyPreOwner.write.workspaceId)
+        assert.deepEqual(
+          [filterRow.outcome, verdictName(filterRow.verdict)],
+          ['retained', 'retained:residue-unreadable']
+        )
+        assert.equal(existsSync(sentinel), false, 'checkout filter must not execute')
+        assert.equal(statusCalls().length, 0, 'filter rejection happens before git status')
+        rmSync(join(preRepo, '.gitattributes'))
+        process.env.PATH = savedPath
+        git(['config', '--unset', 'filter.tripwire.clean'], preRepo)
+        await lifecycle.release(dirtyPreOwner.taskId)
+
+        const livePreOwner = await reserve(preRepo)
+        process.env.PATH = `${gitShimDir}:${savedPath}`
+        clearGitLog()
+        const liveReceipt = await sweepRepositoryAtClose(
+          authority,
+          {
+            repositoryId: livePreOwner.write.repositoryId,
+            moment: 'quit',
+            deadline: sweepDeadline('quit', Date.now()),
+            occupiedPaths: [],
+          },
+          readers
+        )
+        const liveRow = rowOf(liveReceipt, livePreOwner.write.workspaceId)
+        assert.deepEqual(
+          [liveRow.outcome, verdictName(liveRow.verdict)],
+          ['retained', 'retained:use-live']
+        )
+        assert.equal(statusCalls().length, 0, 'in-use pre-existing checkout skips git status')
+        process.env.PATH = savedPath
+        await livePreOwner.owner.close()
+
+        inDb(authority, livePreOwner.write.repositoryId, db => {
+          const workspace = getWorkspace(db, livePreOwner.write.workspaceId)
+          const reservation = getReservation(db, livePreOwner.write.workspaceId)
+          assert.ok(workspace !== undefined && reservation !== undefined)
+          putOperation(db, {
+            ...startedRelease(
+              livePreOwner.write.repositoryId,
+              reservation,
+              workspace,
+              'quit',
+              'release-reservation',
+              undefined
+            ),
+            phase: 'review-required',
+            result: 'earlier release interrupted',
+          })
+        })
+        process.env.PATH = `${gitShimDir}:${savedPath}`
+        clearGitLog()
+        const [reviewView] = checkTask(authority, livePreOwner.taskId, readers)
+        assert.ok(reviewView !== undefined)
+        assert.equal(verdictName(reviewView.completion), 'retained:release-review')
+        assert.equal(statusCalls().length, 0, 'release-review check skips git status')
+
+        clearGitLog()
+        const reviewReceipt = await sweepRepositoryAtClose(
+          authority,
+          {
+            repositoryId: livePreOwner.write.repositoryId,
+            moment: 'quit',
+            deadline: sweepDeadline('quit', Date.now()),
+            occupiedPaths: [],
+          },
+          readers
+        )
+        const reviewRow = rowOf(reviewReceipt, livePreOwner.write.workspaceId)
+        assert.deepEqual(
+          [reviewRow.outcome, verdictName(reviewRow.verdict)],
+          ['review-required', 'retained:release-review']
+        )
+        assert.equal(statusCalls().length, 0, 'release-review quit sweep skips git status')
+        process.env.PATH = savedPath
+        await lifecycle.release(livePreOwner.taskId)
+      } finally {
+        process.env.PATH = savedPath
+        authority.close()
+      }
     }
   )
 
