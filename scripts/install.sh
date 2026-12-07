@@ -4,15 +4,14 @@ set -eu
 manifest_url=https://raw.githubusercontent.com/taekwondodev/dev/main/package.json
 pi_installer_url=https://pi.dev/install.sh
 extensions='dev-footer dev-header dev-hush terminal-status-title'
+skills_package=git:github.com/taekwondodev/skills
 bridge=npm:pi-claude-bridge
 
 git_base=${DEV_INSTALL_GIT_BASE:-https://github.com/taekwondodev}
 destination=${DEV_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/dev}
-skills_dir=$HOME/.agents/skills
 pi_bin=${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/bin
 completed=
 work=
-staging=
 case $destination in
   /*) ;;
   *) destination=$PWD/$destination ;;
@@ -139,7 +138,7 @@ install_pi() {
 install_dev() {
   step "Cloning dev into $destination"
   mkdir -p "$(dirname "$destination")"
-  run "git clone of $git_base/dev" git clone --branch main "$git_base/dev" "$destination"
+  run "git clone of $git_base/dev" git clone --branch main -- "$git_base/dev" "$destination"
   record "dev cloned into $destination"
   cd "$destination"
 
@@ -178,53 +177,27 @@ offer_bridge() {
 }
 
 install_skills() {
-  step "Copying the skill library into $skills_dir"
-  run "git clone of $git_base/skills" git clone --quiet --depth 1 --branch main "$git_base/skills" "$work/skills"
-  library=$work/skills/skills
-  collisions=
-  for entry in "$library"/*; do
-    [ -e "$entry" ] || [ -L "$entry" ] || continue
-    name=${entry##*/}
-    if [ -e "$skills_dir/$name" ] || [ -L "$skills_dir/$name" ]; then
-      collisions="$collisions $name"
-    fi
-  done
-  if [ -n "$collisions" ]; then
-    say "Skipped the whole skill library: $skills_dir already has entries with these names:$collisions"
-    say "No skill was copied and your entries are unchanged. Copy the library from $git_base/skills by hand once the names no longer collide."
-    return 0
-  fi
-  mkdir -p "$skills_dir"
-  staging=$(mktemp -d "$skills_dir/.dev-install.XXXXXX")
-  for entry in "$library"/*; do
-    [ -e "$entry" ] || [ -L "$entry" ] || continue
-    cp -R "$entry" "$staging/" || fail "copying the skill library into $skills_dir failed. No skill was installed and your entries are unchanged."
-  done
-  published=$work/published
-  : >"$published"
-  for entry in "$staging"/*; do
-    [ -e "$entry" ] || [ -L "$entry" ] || continue
-    name=${entry##*/}
-    if ! mv "$entry" "$skills_dir/"; then
-      while IFS= read -r installed; do
-        [ -n "$installed" ] && rm -rf "${skills_dir:?}/$installed"
-      done <"$published"
-      fail "moving the skill library into $skills_dir failed. No skill was installed and your entries are unchanged."
-    fi
-    printf '%s\n' "$name" >>"$published"
-  done
-  rmdir "$staging"
-  staging=
-  record "skill library copied into $skills_dir"
+  step 'Installing the skill library as a Pi package'
+  run "pi install $skills_package" pi install "$skills_package"
+  record "Pi package $skills_package installed"
 }
 
 cleanup() {
   if [ -n "$work" ]; then rm -rf "$work"; fi
-  if [ -n "$staging" ]; then rm -rf "$staging"; fi
+}
+
+on_signal() {
+  sig=$1
+  trap - EXIT INT TERM HUP
+  cleanup
+  kill -"$sig" $$
 }
 
 main() {
   trap cleanup EXIT
+  trap 'on_signal INT' INT
+  trap 'on_signal TERM' TERM
+  trap 'on_signal HUP' HUP
   work=$(mktemp -d "${TMPDIR:-/tmp}/dev-install.XXXXXX")
   check_prerequisites
   install_pi

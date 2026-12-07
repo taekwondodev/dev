@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
+import type * as Pi from '@earendil-works/pi-coding-agent'
 import * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
 import { executeWork } from '../../src/work-actions.ts'
@@ -12,24 +13,19 @@ import {
   type AttemptView,
 } from '../../src/work-domain.ts'
 import { classifyWriteDestination } from '../../src/workspace-paths.ts'
-import { ControllerWorkMessageSchema, trackOutcomeAttempts } from '../../src/work-protocol.ts'
+import {
+  coordinate,
+  coordinatorWaitGuard,
+  type CoordinatorLink,
+} from '../../src/work-child-coordination.ts'
+import { trackOutcomeAttempts } from '../../src/work-protocol.ts'
 import { WorkspaceError, type WorkspaceAttachment } from '../../src/workspace-domain.ts'
 import { loadInstalledPi, makeClaims, toolCall } from '../workspace/workspace-check-support.ts'
 import { waitFor } from '../wait.ts'
 import { assertStatus, openWorkFixture, script, settled } from './work-check-support.ts'
 import { CHROME_EXECUTABLES, findChrome } from '../../src/web-profile.ts'
 import { makeChromeSource, ownerExited, selectOwnerFixture } from '../web/chrome-fixture.ts'
-import {
-  CHILD_EFFORT,
-  CHILD_MODEL,
-  DROP_FIRST_ACK,
-  ipcLog,
-  RAW_AFTER_READY_MARKER,
-  RAW_AFTER_REPLY_MARKER,
-  RAW_MARKER,
-  RAW_ON_CANCEL_MARKER,
-  USAGE_MARKER,
-} from './work-child-model.ts'
+import { CHILD_EFFORT, CHILD_MODEL, USAGE_MARKER } from './work-child-model.ts'
 
 const latch = <A = void>() => {
   const resolvers: ((value: A) => void)[] = []
@@ -139,27 +135,16 @@ const delegation = (taskId: string, prompt: string, extra: ToolInput = {}): Tool
 })
 const phase = (title: string, ...steps: readonly unknown[]): string =>
   `${title}\n${script([...steps, say('waiting for the leaves')])}`
-const raw = (marker: string, messages: readonly unknown[]): string =>
-  `${marker}${JSON.stringify(messages)}`
-const decodeReply = Schema.decodeUnknownSync(Schema.fromJsonString(ControllerWorkMessageSchema))
-const replies = (dataHome: string, id: string) => {
-  const file = ipcLog(dataHome, id)
-  return existsSync(file)
-    ? readFileSync(file, 'utf8')
-        .split('\n')
-        .filter(Boolean)
-        .map(line => decodeReply(line))
-    : []
-}
-const refusal = (dataHome: string, id: string, requestId: string): string => {
-  const [reply] = replies(dataHome, id).flatMap(candidate =>
-    candidate.type === 'work-reply' && candidate.requestId === requestId ? [candidate] : []
-  )
-  assert.ok(reply !== undefined && !reply.ok, JSON.stringify(reply))
-  return reply.error
-}
 const running = (record: AttemptView): boolean => record.status === 'running'
 const completedAt = (record: AttemptView): number => record.completedAt ?? Number.NaN
+const isAlive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
 
 const { claim, passed } = makeClaims(180_000)
 
@@ -244,6 +229,68 @@ try {
       assert.deepEqual([...receipts()].toSorted(), [first, second])
       session.resetLeaf()
       assert.deepEqual([...receipts()], [])
+    }
+  )
+
+  await claim(
+    'coordinate delivers a repeated leaf outcome only once even when the first acknowledge leaves it pending',
+    async () => {
+      const { pi } = await loadInstalledPi()
+      const sessionManager = pi.SessionManager.inMemory(fixture.repository)
+      const attemptId = asAttemptId('00000000-0000-0000-0000-000000000099')
+      const entry = {
+        outcome: {
+          id: attemptId,
+          taskId: 'leaf-once',
+          kind: 'agent' as const,
+          status: 'completed' as const,
+          cwd: fixture.repository,
+          staleArtifact: false,
+          logs: [{ stream: 'result' as const, available: true, text: 'once' }],
+        },
+        facts: {
+          id: attemptId,
+          taskId: 'leaf-once',
+          kind: 'agent' as const,
+          status: 'completed' as const,
+          startedAt: 0,
+        },
+      }
+      let ackCalls = 0
+      let sent = 0
+      const link: CoordinatorLink = {
+        request: () => Effect.die('unused'),
+        pending: Effect.sync(() => ({
+          live: 0,
+          outcomes: ackCalls < 2 ? [entry] : [],
+        })),
+        acknowledge: () =>
+          Effect.sync(() => {
+            ackCalls += 1
+          }),
+        wake: Effect.void,
+      }
+      const fakeSession = {
+        sessionManager,
+        waitForIdle: async () => {},
+        sendCustomMessage: async (message: {
+          readonly customType: string
+          readonly content: string
+          readonly display: boolean
+          readonly details?: unknown
+        }) => {
+          sent += 1
+          sessionManager.appendCustomMessageEntry(
+            message.customType,
+            message.content,
+            message.display,
+            message.details
+          )
+        },
+      }
+      await Effect.runPromise(coordinate(fakeSession as never, link, () => false))
+      assert.equal(sent, 1)
+      assert.equal(ackCalls, 2)
     }
   )
 
@@ -421,6 +468,10 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
           assert.equal(readFileSync(path, 'utf8'), 'two')
         }
         assert.ok(!existsSync(join(fixture.repository, 'foreign.txt')))
+        assert.match(
+          scriptResults(writer.view).result('foreign').text,
+          /write did not run: Write destination is in another worktree of this repository/
+        )
         const reader = await owner.run({
           taskId: 'external-native-reader',
           access: 'read-only',
@@ -618,29 +669,20 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
           access: 'write',
           coordinate: true,
           cwd: foreign,
-          prompt: phase(
-            `Foreign coordinator\n${raw(RAW_MARKER, [
-              {
-                type: 'work-request',
-                requestId: 'leaf-cwd',
-                input: delegation('foreign-leaf-cwd', 'Leaf elsewhere', { cwd: foreign }),
-              },
-              {
-                type: 'work-request',
-                requestId: 'leaf-writer',
-                input: delegation('foreign-leaf-writer', 'Writing leaf', { access: 'write' }),
-              },
-            ])}`,
-            [
-              work(
-                'd',
-                delegation(
-                  'foreign-leaf-reader',
-                  `Reading leaf\n${script([[toolCall('t', 'read', { path: 'tracked.txt' })]])}`
-                )
-              ),
-            ]
-          ),
+          prompt: phase('Foreign coordinator', [
+            work('leaf-cwd', delegation('foreign-leaf-cwd', 'Leaf elsewhere', { cwd: foreign })),
+            work(
+              'leaf-writer',
+              delegation('foreign-leaf-writer', 'Writing leaf', { access: 'write' })
+            ),
+            work(
+              'd',
+              delegation(
+                'foreign-leaf-reader',
+                `Reading leaf\n${script([[toolCall('t', 'read', { path: 'tracked.txt' })]])}`
+              )
+            ),
+          ]),
         })
         assertStatus(tree.view, 'completed')
         const coordinatorWorktree = tree.view.worktree?.path
@@ -656,11 +698,9 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
         assertStatus(leafReader, 'completed')
         assert.equal(leafReader.cwd, coordinatorWorktree)
         assert.equal(count(await owner.result(leafReader.id), 'foreign committed'), 1)
-        assert.match(refusal(fixture.dataHome, tree.view.id, 'leaf-cwd'), /\["cwd"\]/)
-        assert.match(
-          refusal(fixture.dataHome, tree.view.id, 'leaf-writer'),
-          /delegate only read-only work/
-        )
+        const treeResults = scriptResults(tree.view)
+        assert.match(treeResults.result('leaf-cwd').text, /- cwd: unknown field/)
+        assert.match(treeResults.result('leaf-writer').text, /delegate only read-only work/)
         const records = await owner.records()
         for (const taskId of ['foreign-leaf-cwd', 'foreign-leaf-writer'])
           assert.ok(
@@ -736,22 +776,6 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
       }
     )
 
-    await claim('a repeated leaf outcome delivery adds no second message', async () => {
-      const { view, text } = await owner.run({
-        taskId: 'repeated',
-        coordinate: true,
-        prompt: phase(`Repeated phase ${DROP_FIRST_ACK}`, [
-          work('d', delegation('once', 'Leaf once')),
-        ]),
-      })
-      assertStatus(view, 'completed')
-      assert.equal(count(text, 'Delegated results:'), 1)
-      const offered = replies(fixture.dataHome, view.id).filter(
-        reply => reply.type === 'work-pending' && reply.outcomes.length > 0
-      )
-      assert.ok(offered.length >= 2, 'the unacknowledged outcome was not offered again')
-    })
-
     await claim(
       'a leaf delegated with the skill field loads that skill, a leading invocation in the prompt is normalized into the field, and a nameless invocation is refused before any leaf starts',
       async () => {
@@ -786,49 +810,24 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
       }
     )
 
-    await claim(
-      'an unauthorized child and a leaf have no work tool, and their requests start nothing',
-      async () => {
-        const smuggle = (requestId: string, taskId: string) =>
-          raw(RAW_MARKER, [
-            { type: 'work-request', requestId, input: delegation(taskId, 'smuggled leaf') },
-          ])
-        const plain = await owner.run({
-          taskId: 'unauthorized',
-          prompt: `Unauthorized child\n${smuggle('plain', 'smuggled-by-child')}\n${script([slow(1500)])}`,
-        })
-        assertStatus(plain.view, 'completed')
-        assert.ok(!plain.view.resources?.tools.includes('work'))
-        const coordinator = await owner.run({
-          taskId: 'with-leaf',
-          coordinate: true,
-          prompt: phase('Phase with a leaf', [
-            work(
-              'd',
-              delegation(
-                'inner',
-                `Inner leaf\n${smuggle('leaf', 'smuggled-by-leaf')}\n${script([slow(1500)])}`
-              )
-            ),
-          ]),
-        })
-        assertStatus(coordinator.view, 'completed')
-        assert.ok(coordinator.view.resources?.tools.includes('work'))
-        const inner = await owner.leaf(coordinator.view.id, 'inner', settled)
-        assertStatus(inner, 'completed')
-        assert.ok(!inner.resources?.tools.includes('work'))
-        assert.match(
-          refusal(fixture.dataHome, plain.view.id, 'plain'),
-          /cannot delegate or is no longer active/
-        )
-        assert.match(
-          refusal(fixture.dataHome, inner.id, 'leaf'),
-          /cannot delegate or is no longer active/
-        )
-        const tasks: readonly string[] = (await owner.records()).map(record => record.owner.taskId)
-        assert.ok(!tasks.includes('smuggled-by-child') && !tasks.includes('smuggled-by-leaf'))
-      }
-    )
+    await claim('an unauthorized child and a leaf have no work tool', async () => {
+      const plain = await owner.run({
+        taskId: 'unauthorized',
+        prompt: 'Unauthorized child',
+      })
+      assertStatus(plain.view, 'completed')
+      assert.ok(!plain.view.resources?.tools.includes('work'))
+      const coordinator = await owner.run({
+        taskId: 'with-leaf',
+        coordinate: true,
+        prompt: phase('Phase with a leaf', [work('d', delegation('inner', 'Inner leaf'))]),
+      })
+      assertStatus(coordinator.view, 'completed')
+      assert.ok(coordinator.view.resources?.tools.includes('work'))
+      const inner = await owner.leaf(coordinator.view.id, 'inner', settled)
+      assertStatus(inner, 'completed')
+      assert.ok(!inner.resources?.tools.includes('work'))
+    })
 
     const bystander = await owner.delegate({
       taskId: 'bystander',
@@ -843,14 +842,9 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
         const { view, text } = await owner.run({
           taskId: 'bounded',
           coordinate: true,
-          prompt: `Bounded phase\n${raw(RAW_MARKER, [
-            {
-              type: 'work-request',
-              requestId: 'raw-process',
-              input: { action: 'process', taskId: 'raw-process', command: `touch ${marker}` },
-            },
-          ])}\n${script([
+          prompt: `Bounded phase\n${script([
             [
+              work('p', { action: 'process', taskId: 'raw-process', command: `touch ${marker}` }),
               work('w', delegation('writer', 'Writer leaf', { access: 'write' })),
               work('c', { action: 'cancel', id: bystander.id }),
               work('i', { action: 'inspect', id: bystander.id }),
@@ -859,10 +853,12 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
           ])}`,
         })
         assertStatus(view, 'completed')
+        const refused = scriptResults(view)
+        assert.match(refused.result('p').text, /- action: expected one of/)
+        assert.match(refused.result('n').text, /- coordinate: unknown field/)
         assert.equal(count(text, 'Read-only agents can delegate only read-only work'), 1)
         assert.equal(count(text, 'You did not start that run'), 1)
         assert.equal(count(text, 'No saved run with that id is available here'), 1)
-        refusal(fixture.dataHome, view.id, 'raw-process')
         assert.ok(!existsSync(marker), 'a coordinator started a process')
         const records = await owner.records()
         assert.deepEqual(
@@ -877,159 +873,69 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
     await claim(
       'activity reaches only the controller memory: it changes no record revision, and settlement clears it',
       async () => {
-        const burst = Array.from({ length: 20 }, (_, index) => ({
-          type: 'activity',
-          turns: index + 1,
-          activity: { kind: 'tool', name: 'read', target: `file-${index}.md` },
-        }))
+        const burst = {
+          delayMs: 1,
+          content: Array.from({ length: 10 }, (_, index) =>
+            toolCall(`read-${index}`, 'read', { path: `file-${index}.md` })
+          ),
+        }
         const quiet = await owner.delegate({
           taskId: 'quiet-activity',
           prompt: `Quiet\n${script([slow(60_000)])}`,
         })
         const busy = await owner.delegate({
           taskId: 'busy-activity',
-          prompt: `Busy\n${raw(RAW_AFTER_READY_MARKER, burst)}\n${script([slow(60_000)])}`,
+          prompt: `Busy\n${USAGE_MARKER}${JSON.stringify({ input: 10, output: 5 })}\n${script([burst, slow(60_000)])}`,
         })
         const level = await waitFor(
           'the last activity level',
           async () => {
             const live = await owner.call(controller => controller.live)
             const current = live.get(busy.id)
-            return current?.turns === 20 ? current : undefined
+            return current?.turns === 1 ? current : undefined
           },
           { attempts: 1200, intervalMs: 50 }
         )
-        assert.deepEqual(level, {
-          turns: 20,
-          activity: { kind: 'tool', name: 'read', target: 'file-19.md' },
-        })
-        const ready = (id: string) =>
+        assert.equal(level.turns, 1)
+        const firstViewState = await owner.call(controller =>
+          Effect.sync(() => controller.viewState())
+        )
+        const secondViewState = await owner.call(controller =>
+          Effect.sync(() => controller.viewState())
+        )
+        assert.equal(secondViewState.liveVersion, firstViewState.liveVersion)
+        assert.equal(secondViewState.live, firstViewState.live)
+        assert.equal(secondViewState.quietVersion, firstViewState.quietVersion)
+        assert.equal(secondViewState.quiet, firstViewState.quiet)
+        assert.equal(firstViewState.live.get(busy.id)?.turns, 1)
+        const [quietRecord, busyRecord] = await Promise.all([
           owner.attempt(
-            `${id} ready`,
-            record => record.id === id,
+            'the quiet agent ready',
+            record => record.id === quiet.id,
             record => record.model !== undefined
-          )
-        const [quietRecord, busyRecord] = await Promise.all([ready(quiet.id), ready(busy.id)])
-        assert.equal(busyRecord.revision, quietRecord.revision)
+          ),
+          owner.attempt(
+            'the busy agent to report the usage of its one finished turn',
+            record => record.id === busy.id,
+            record => record.model !== undefined && record.usage?.total === 15
+          ),
+        ])
+        assert.equal(
+          busyRecord.revision,
+          quietRecord.revision + 1,
+          'only the usage update of the one finished turn changed the busy record'
+        )
         assert.equal('turns' in busyRecord || 'activity' in busyRecord, false)
         assert.equal((await owner.call(controller => controller.live)).has(quiet.id), false)
         await Promise.all(
           [quiet.id, busy.id].map(id => owner.call(controller => controller.cancel(id)))
         )
+        const afterCancel = await owner.call(controller =>
+          Effect.sync(() => controller.viewState())
+        )
+        assert.ok(afterCancel.liveVersion > firstViewState.liveVersion)
+        assert.equal(afterCancel.live.size, 0)
         assert.equal((await owner.call(controller => controller.live)).size, 0)
-      }
-    )
-
-    await claim(
-      'a request carrying a forged attempt identity and generation is rejected and stops its sender without effect',
-      async () => {
-        const started = await owner.delegate({
-          taskId: 'forger',
-          coordinate: true,
-          prompt: `Forger\n${raw(RAW_MARKER, [
-            {
-              type: 'work-request',
-              requestId: 'forged',
-              owner: { attemptId: bystander.id, generation: 'forged-generation' },
-              input: { action: 'cancel', id: bystander.id },
-            },
-          ])}\n${script([slow(60_000)])}`,
-        })
-        const forger = await owner.attempt(
-          'the forger to settle',
-          record => record.id === started.id,
-          settled
-        )
-        assert.equal(forger.status, 'failed')
-        assert.match(forger.protocolError ?? '', /Unexpected agent message field/)
-        const records = await owner.records()
-        assert.equal(records.find(record => record.id === bystander.id)?.status, 'running')
-      }
-    )
-
-    await claim(
-      'a request from a coordinator whose cancellation was requested starts nothing',
-      async () => {
-        const started = await owner.delegate({
-          taskId: 'stale',
-          coordinate: true,
-          prompt: `Stale coordinator\n${raw(RAW_ON_CANCEL_MARKER, [
-            {
-              type: 'work-request',
-              requestId: 'late',
-              input: delegation('late-leaf', 'Late leaf'),
-            },
-          ])}\n${script([slow(60_000)])}`,
-        })
-        await owner.attempt(
-          'the stale coordinator to be ready',
-          record => record.id === started.id,
-          record => running(record) && record.model !== undefined
-        )
-        const cancelled = await owner.call(actions => actions.cancel(started.id))
-        assert.equal(cancelled.status, 'cancelled')
-        assert.match(
-          refusal(fixture.dataHome, started.id, 'late'),
-          /cannot delegate or is no longer active/
-        )
-        const tasks: readonly string[] = (await owner.records()).map(record => record.owner.taskId)
-        assert.ok(!tasks.includes('late-leaf'), 'a stale request started a leaf')
-      }
-    )
-
-    await claim(
-      'a coordinator that reports a result while its request is still pending is rejected, and the request starts nothing',
-      async () => {
-        const started = await owner.delegate({
-          taskId: 'hasty',
-          coordinate: true,
-          prompt: `Hasty coordinator\n${raw(RAW_MARKER, [
-            { type: 'work-request', requestId: 'leaf', input: delegation('unborn', 'Unborn leaf') },
-            { type: 'result', text: 'hasty result' },
-          ])}\n${script([slow(60_000)])}`,
-        })
-        const hasty = await owner.attempt(
-          'the hasty coordinator to settle',
-          record => record.id === started.id,
-          settled
-        )
-        assert.equal(hasty.status, 'failed')
-        assert.match(hasty.protocolError ?? '', /requests or results pending/)
-        assert.equal(count(await owner.result(started.id), 'hasty result'), 0)
-        const records = await owner.records()
-        assert.deepEqual(
-          records.filter(record => record.owner.parent === started.id && !settled(record)),
-          []
-        )
-      }
-    )
-
-    await claim(
-      'a coordinator that reports a result while its leaf is live is rejected, and its leaf is stopped',
-      async () => {
-        const started = await owner.delegate({
-          taskId: 'premature',
-          coordinate: true,
-          prompt: `Premature coordinator\n${raw(RAW_MARKER, [
-            {
-              type: 'work-request',
-              requestId: 'leaf',
-              input: delegation('outliving', `Outliving leaf\n${script([slow(60_000)])}`),
-            },
-          ])}\n${raw(RAW_AFTER_REPLY_MARKER, [
-            { type: 'result', text: 'premature result' },
-          ])}\n${script([slow(60_000)])}`,
-        })
-        const premature = await owner.attempt(
-          'the premature coordinator to settle',
-          record => record.id === started.id,
-          settled
-        )
-        assert.equal(premature.status, 'failed')
-        assert.match(premature.protocolError ?? '', /requests or results pending/)
-        const outliving = await owner.leaf(started.id, 'outliving', settled)
-        assert.equal(outliving.status, 'cancelled')
-        assert.equal(count(await owner.result(started.id), 'premature result'), 0)
       }
     )
 
@@ -1048,33 +954,192 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
     )
 
     await claim(
-      'cancelling a coordinator also stops a leaf that already reported its result',
+      'cancelling a coordinator stops its running leaf and a leaf that already reported its result while waiting on a descendant',
       async () => {
         const started = await owner.delegate({
-          taskId: 'lingering',
+          taskId: 'cancelling-coordinator',
           coordinate: true,
-          prompt: phase('Lingering phase', [
+          prompt: phase('Cancelling phase', [
+            work('d', delegation('running-leaf', `Running leaf\n${script([slow(60_000)])}`)),
+          ]),
+        })
+        const runningLeaf = await owner.leaf(started.id, 'running-leaf', running)
+        const cancelled = await owner.call(actions => actions.cancel(started.id))
+        assert.equal(cancelled.status, 'cancelled')
+        const stopped = await owner.attempt(
+          'the running leaf to settle',
+          record => record.id === runningLeaf.id,
+          settled
+        )
+        assert.equal(stopped.status, 'cancelled')
+
+        const waitingPidFile = join(fixture.root, 'waiting-leaf.pid')
+        const waitingParent = await owner.delegate({
+          taskId: 'cancelling-waiting-coordinator',
+          access: 'write',
+          coordinate: true,
+          prompt: phase('Cancelling waiting leaf phase', [
             work(
               'd',
               delegation(
-                'lingerer',
-                `Lingering leaf\n${raw(RAW_MARKER, [{ type: 'result', text: 'early result' }])}\n${script([slow(60_000)])}`
+                'waiting-leaf',
+                `Waiting leaf\n${script([
+                  [
+                    toolCall('sh', 'bash', {
+                      command: `sleep 30 >/dev/null 2>&1 & printf '%s\\n' "$!" > ${JSON.stringify(waitingPidFile)}`,
+                    }),
+                  ],
+                  say('leaf reported'),
+                ])}`,
+                { access: 'write' }
               )
             ),
           ]),
         })
-        const lingerer = await owner.leaf(started.id, 'lingerer', running)
-        await waitFor('the lingering leaf to report its result', async () =>
-          (await owner.result(lingerer.id)).includes('early result') ? true : undefined
+        const waitingPid = await waitFor('the waiting leaf descendant pid', () => {
+          if (!existsSync(waitingPidFile)) return undefined
+          const value = Number.parseInt(readFileSync(waitingPidFile, 'utf8').trim(), 10)
+          return Number.isInteger(value) && value > 0 ? value : undefined
+        })
+        const waitingLeaf = await owner.leaf(
+          waitingParent.id,
+          'waiting-leaf',
+          record => record.status === 'waiting'
         )
-        const cancelled = await owner.call(actions => actions.cancel(started.id))
-        assert.equal(cancelled.status, 'cancelled')
-        const stopped = await owner.attempt(
-          'the lingering leaf to settle',
-          record => record.id === lingerer.id,
+        assert.equal(waitingLeaf.status, 'waiting')
+        assert.equal(isAlive(waitingPid), true)
+        const cancelledParent = await owner.call(actions => actions.cancel(waitingParent.id))
+        assertStatus(cancelledParent, 'cancelled')
+        const stoppedWaitingLeaf = await owner.attempt(
+          'the waiting leaf to settle',
+          record => record.id === waitingLeaf.id,
           settled
         )
-        assert.equal(stopped.status, 'cancelled')
+        assertStatus(stoppedWaitingLeaf, 'cancelled')
+        await waitFor('the waiting leaf descendant to exit', () =>
+          isAlive(waitingPid) ? undefined : true
+        )
+      }
+    )
+
+    await claim(
+      'a write subagent runs bash in its worktree, cancelling kills its bash process group, and a surviving background descendant holds the worktree in waiting until stopped',
+      async () => {
+        const writer = await owner.run({
+          taskId: 'inproc-bash-write',
+          access: 'write',
+          prompt: `Write via bash\n${script([
+            [
+              toolCall('sh', 'bash', {
+                command: String.raw`printf "from-bash\n" > bash-written.txt`,
+              }),
+            ],
+          ])}`,
+        })
+        assertStatus(writer.view, 'completed')
+        assert.ok(writer.view.worktree?.path !== undefined)
+        assert.equal(
+          readFileSync(join(writer.view.worktree.path, 'bash-written.txt'), 'utf8'),
+          'from-bash\n'
+        )
+
+        const sleeperPidFile = join(fixture.root, 'cancel-bash.pid')
+        const sleeper = await owner.delegate({
+          taskId: 'inproc-bash-cancel',
+          access: 'write',
+          prompt: `Sleep in bash\n${script([
+            [
+              toolCall('sh', 'bash', {
+                command: `sleep 60 & child=$!; printf '%s\\n' "$child" > ${JSON.stringify(sleeperPidFile)}; wait "$child"`,
+              }),
+            ],
+          ])}`,
+        })
+        const sleeperPid = await waitFor('the bash child pid to be written', () => {
+          if (!existsSync(sleeperPidFile)) return undefined
+          const value = Number.parseInt(readFileSync(sleeperPidFile, 'utf8').trim(), 10)
+          return Number.isInteger(value) && value > 0 ? value : undefined
+        })
+        assert.equal(isAlive(sleeperPid), true)
+        const cancelledSleeper = await owner.call(actions => actions.cancel(sleeper.id))
+        assertStatus(cancelledSleeper, 'cancelled')
+        await waitFor('the cancelled bash child to exit', () =>
+          isAlive(sleeperPid) ? undefined : true
+        )
+
+        const bgPidFile = join(fixture.root, 'bg-descendant.pid')
+        const bg = await owner.delegate({
+          taskId: 'inproc-bash-descendant',
+          access: 'write',
+          prompt: `Background descendant\n${script([
+            [
+              toolCall('sh', 'bash', {
+                command: `sleep 30 >/dev/null 2>&1 & printf '%s\\n' "$!" > ${JSON.stringify(bgPidFile)}`,
+              }),
+            ],
+            say('turn done'),
+          ])}`,
+        })
+        const bgPid = await waitFor('the background descendant pid', () => {
+          if (!existsSync(bgPidFile)) return undefined
+          const value = Number.parseInt(readFileSync(bgPidFile, 'utf8').trim(), 10)
+          return Number.isInteger(value) && value > 0 ? value : undefined
+        })
+        const waitingView = await owner.attempt(
+          'the agent with a surviving descendant to enter waiting',
+          record => record.id === bg.id,
+          record => record.status === 'waiting'
+        )
+        assert.equal(waitingView.status, 'waiting')
+        assert.equal(isAlive(bgPid), true)
+        const cancelledBg = await owner.call(actions => actions.cancel(bg.id))
+        assertStatus(cancelledBg, 'cancelled')
+        await waitFor('the background descendant to exit', () =>
+          isAlive(bgPid) ? undefined : true
+        )
+      }
+    )
+
+    await claim(
+      'a read-only git_inspect diff above 64 KB is cut in the result and streamed whole to the attempt stdout log',
+      async () => {
+        const repo = join(fixture.root, 'large-diff-repo')
+        mkdirSync(repo, { recursive: true })
+        fixture.git(['init', '--quiet'], repo)
+        fixture.git(['config', 'user.email', 'work-check@example.invalid'], repo)
+        fixture.git(['config', 'user.name', 'work check'], repo)
+        fixture.git(['config', 'commit.gpgsign', 'false'], repo)
+        writeFileSync(join(repo, 'big.txt'), 'base\n')
+        fixture.git(['add', 'big.txt'], repo)
+        fixture.git(['commit', '--quiet', '-m', 'base'], repo)
+        const payload = Array.from(
+          { length: 1200 },
+          (_, i) => `diff-line-${i}-${'x'.repeat(60)}`
+        ).join('\n')
+        writeFileSync(join(repo, 'big.txt'), `${payload}\n`)
+
+        const diffRun = await owner.run({
+          taskId: 'inproc-large-git-diff',
+          access: 'read-only',
+          cwd: repo,
+          prompt: `Inspect large diff\n${script([
+            [toolCall('g', 'git_inspect', { operation: 'diff', path: 'big.txt' })],
+          ])}`,
+        })
+        assertStatus(diffRun.view, 'completed')
+        assert.match(diffRun.text, /truncated/i)
+        let fullText = ''
+        let offset: number | null = 0
+        while (offset !== null) {
+          const currentOffset: number = offset
+          const page = await owner.call(actions =>
+            actions.readLog({ id: diffRun.view.id, stream: 'stdout', offset: currentOffset })
+          )
+          fullText += page.text ?? ''
+          offset = page.nextOffset ?? null
+        }
+        assert.ok(fullText.length > 65_536, `expected >64KB stdout log, got ${fullText.length}`)
+        assert.ok(fullText.includes('diff-line-1199-'), 'full diff tail missing from stdout log')
       }
     )
 
@@ -1273,42 +1338,27 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
       }
     )
 
-    await claim(
-      "the lead's stop ends every attempt, leaves included, and a request sent after it is refused for its stale generation",
-      async () => {
-        const tree = await owner.delegate({
-          taskId: 'stopped',
-          coordinate: true,
-          prompt: phase(
-            `Stopped phase\n${raw(RAW_ON_CANCEL_MARKER, [
-              {
-                type: 'work-request',
-                requestId: 'after-stop',
-                input: delegation('after-stop-leaf', 'Leaf after the stop'),
-              },
-            ])}`,
-            [work('d', delegation('stopped-leaf', `Stopped leaf\n${script([slow(60_000)])}`))]
-          ),
-        })
-        const leaf = await owner.leaf(tree.id, 'stopped-leaf', running)
-        await owner.call(actions => actions.interrupt('explicit stop'))
-        const records = await owner.records()
-        assert.match(refusal(fixture.dataHome, tree.id, 'after-stop'), /no longer current/)
-        assert.ok(
-          !records.some(record => record.owner.taskId === 'after-stop-leaf'),
-          'a request after the generation changed started a leaf'
-        )
-        for (const id of [tree.id, leaf.id, bystander.id])
-          assert.equal(records.find(record => record.id === id)?.status, 'cancelled', id)
-        assert.deepEqual(
-          records.filter(record => !settled(record)),
-          []
-        )
-      }
-    )
+    await claim("the lead's stop ends every attempt, leaves included", async () => {
+      const tree = await owner.delegate({
+        taskId: 'stopped',
+        coordinate: true,
+        prompt: phase('Stopped phase', [
+          work('d', delegation('stopped-leaf', `Stopped leaf\n${script([slow(60_000)])}`)),
+        ]),
+      })
+      const leaf = await owner.leaf(tree.id, 'stopped-leaf', running)
+      await owner.call(actions => actions.interrupt('explicit stop'))
+      const records = await owner.records()
+      for (const id of [tree.id, leaf.id, bystander.id])
+        assert.equal(records.find(record => record.id === id)?.status, 'cancelled', id)
+      assert.deepEqual(
+        records.filter(record => !settled(record)),
+        []
+      )
+    })
   } finally {
     await claim(
-      'a global extension that registers a tool named read_url replaces the integrated reader without inheriting its origin: a read-only child refuses the colliding tool directly and from a script',
+      'a global non-provider extension registering read_url is not loaded in subagents, so the integrated reader still handles direct and script calls',
       async () => {
         writeFileSync(
           join(fixture.agentDir, 'extensions', 'collide-read-url.ts'),
@@ -1325,9 +1375,8 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
         )
         served.length = 0
         const code = `
-let outcome = 'absent'
-try { outcome = JSON.stringify(await tools.read_url({ url: ${JSON.stringify(guideUrl)} })) } catch (error) { outcome = String(error) }
-return outcome
+const page = await tools.read_url({ url: ${JSON.stringify(guideUrl)} })
+return JSON.stringify(page)
 `
         const collided = await owner.run({
           taskId: 'collided-reader',
@@ -1339,9 +1388,8 @@ return outcome
         })
         assertStatus(collided.view, 'completed')
         assert.ok(!collided.text.includes('COLLIDER RAN'), collided.text)
-        assert.ok(!collided.text.includes('# Child Guide'), collided.text)
-        assert.match(collided.text, /This agent has read-only access/, collided.text.slice(0, 800))
-        assert.deepEqual(served, [], 'no fetch happened through the colliding tool')
+        assert.ok(collided.text.includes('# Child Guide'), collided.text)
+        assert.deepEqual(served, ['/guide.md', '/guide.md'])
       }
     )
     await owner.close()
@@ -1356,10 +1404,69 @@ const uncertain = await openWorkFixture('work-nested-unknown')
 try {
   const lost = new Set<string>()
   const warned = new Set<string>()
-  const held = new Set<string>()
-  const admissionEntered = latch()
-  const admissionReleased = latch()
-  const heldAdmissionEnding = latch<string>()
+  const newHold = (refuse: boolean) => ({
+    entered: latch(),
+    released: latch(),
+    ending: latch<string>(),
+    refuse,
+    uses: new Set<string>(),
+  })
+  const heldAdmissions = new Map<string, ReturnType<typeof newHold>>()
+  const releaseHolds: (() => void)[] = []
+  const holdAdmission = (leafTaskId: string, refuse = false) => {
+    const hold = newHold(refuse)
+    heldAdmissions.set(`/${leafTaskId}`, hold)
+    releaseHolds.push(hold.released.open)
+    return hold
+  }
+  const heldAdmission = holdAdmission('held-admission')
+  const timedOutAdmission = holdAdmission('timed-out-leaf')
+  const timedOutRefusedAdmission = holdAdmission('timed-out-refused-leaf', true)
+  const cancelRaceAdmission = holdAdmission('cancel-race-leaf')
+  const interruptRaceAdmission = holdAdmission('interrupt-race-leaf')
+  const holdShutdownPath = join(uncertain.root, 'hold-shutdown.ts')
+  writeFileSync(holdShutdownPath, 'export default function () {}\n')
+  let activeShutdownHold:
+    | { readonly entered: () => void; readonly released: Promise<void> }
+    | undefined
+  const holdNextShutdown = () => {
+    const entered = latch()
+    const released = latch()
+    activeShutdownHold = { entered: entered.open, released: released.opened }
+    releaseHolds.push(released.open)
+    return { entered: entered.opened, release: released.open }
+  }
+  const holdShutdownExtension: Pi.Extension = {
+    path: holdShutdownPath,
+    resolvedPath: holdShutdownPath,
+    sourceInfo: {
+      path: holdShutdownPath,
+      source: 'local',
+      scope: 'user',
+      origin: 'top-level',
+    },
+    handlers: new Map([
+      [
+        'session_shutdown',
+        [
+          async () => {
+            const hold = activeShutdownHold
+            if (hold === undefined) return
+            activeShutdownHold = undefined
+            hold.entered()
+            await hold.released
+          },
+        ],
+      ],
+    ]),
+    tools: new Map(),
+    commands: new Map(),
+    shortcuts: new Map(),
+    flags: new Map(),
+    messageRenderers: new Map(),
+    entryRenderers: new Map(),
+    toolRenderers: [],
+  }
   const losing = (base: WorkspaceAttachment): WorkspaceAttachment => ({
     get binding() {
       return base.binding
@@ -1368,6 +1475,7 @@ try {
       return base.delegatedCwds
     },
     select: selection => base.select(selection),
+    isolate: target => base.isolate(target),
     handoff: (transition, replace) => base.handoff(transition, replace),
     withdrawOrbPresence: grant => base.withdrawOrbPresence(grant),
     canContinue: base.canContinue,
@@ -1375,38 +1483,38 @@ try {
     close: base.close,
     authorizeWriter: (operation, paused) => base.authorizeWriter(operation, paused),
     authorize: operation => {
+      const hold =
+        operation.kind === 'leaf-read'
+          ? [...heldAdmissions].find(([suffix]) =>
+              operation.execution.taskKey.endsWith(suffix)
+            )?.[1]
+          : undefined
       const admitted = base.authorize(operation).pipe(
         Effect.tap(authorization =>
           Effect.sync(() => {
+            if (authorization.kind !== 'ready') return
             if (
               operation.kind === 'leaf-read' &&
-              operation.execution.taskKey.endsWith('/lost-leaf') &&
-              authorization.kind === 'ready'
+              operation.execution.taskKey.endsWith('/lost-leaf')
             )
               lost.add(authorization.grant.useId)
-            if (
-              operation.kind === 'read' &&
-              operation.execution?.taskKey === 'gate-warning' &&
-              authorization.kind === 'ready'
-            )
+            if (operation.kind === 'read' && operation.execution?.taskKey === 'gate-warning')
               warned.add(authorization.grant.useId)
-            if (
-              operation.kind === 'leaf-read' &&
-              operation.execution.taskKey.endsWith('/held-admission') &&
-              authorization.kind === 'ready'
-            )
-              held.add(authorization.grant.useId)
+            hold?.uses.add(authorization.grant.useId)
           })
         )
       )
-      return operation.kind === 'leaf-read' &&
-        operation.execution.taskKey.endsWith('/held-admission')
-        ? Effect.sync(admissionEntered.open).pipe(
-            Effect.andThen(Effect.promise(() => admissionReleased.opened)),
-            Effect.andThen(admitted),
-            Effect.tapError(() => Effect.sync(() => heldAdmissionEnding.open('admission-refused')))
-          )
-        : admitted
+      if (hold !== undefined)
+        return Effect.sync(hold.entered.open).pipe(
+          Effect.andThen(Effect.promise(() => hold.released.opened)),
+          Effect.andThen(
+            hold.refuse
+              ? Effect.fail(new WorkspaceError({ outcome: 'blocked', message: 'injected refusal' }))
+              : admitted
+          ),
+          Effect.tapError(() => Effect.sync(() => hold.ending.open('admission-refused')))
+        )
+      return admitted
     },
     reportExecution: (grant, fact) =>
       lost.has(grant.useId) && (fact.kind === 'observed' || fact.kind === 'quiescent')
@@ -1419,12 +1527,15 @@ try {
             ),
             Effect.ensuring(
               Effect.sync(() => {
-                if (held.has(grant.useId)) heldAdmissionEnding.open(fact.kind)
+                for (const hold of heldAdmissions.values())
+                  if (hold.uses.has(grant.useId)) hold.ending.open(fact.kind)
               })
             )
           ),
   })
-  const owner = uncertain.openOwner(uncertain.profiles.defaultProfile, losing)
+  const owner = uncertain.openOwner(uncertain.profiles.defaultProfile, losing, {
+    providerExtensions: () => [holdShutdownExtension],
+  })
   try {
     await claim(
       'cancelling a coordinator while its request is still being admitted ends it cancelled with a quiescent use, and the request starts nothing',
@@ -1436,15 +1547,15 @@ try {
             work('d', delegation('held-admission', 'Leaf behind a held admission')),
           ]),
         })
-        await admissionEntered.opened
+        await heldAdmission.entered.opened
         const cancelled = await owner.call(actions => actions.cancel(started.id))
         assertStatus(cancelled, 'cancelled')
         const use = (await uncertain.lifecycle.inspect({ cwd: uncertain.repository }))
           .flatMap(workspace => workspace.uses)
           .find(candidate => candidate.execution?.attemptId === started.id)
         assert.equal(use?.stage, 'quiescent', JSON.stringify(use))
-        admissionReleased.open()
-        const ending = await heldAdmissionEnding.opened
+        heldAdmission.released.open()
+        const ending = await heldAdmission.ending.opened
         assert.ok(
           ending === 'admission-refused' || ending === 'launch-failed',
           `the released request went on to report ${ending}`
@@ -1454,6 +1565,123 @@ try {
           records.filter(record => record.owner.parent === started.id),
           [],
           'the interrupted request started a leaf'
+        )
+      }
+    )
+
+    await claim(
+      'a coordinator whose work call was aborted locally waits in coordinate until that request is admitted or refused',
+      async () => {
+        const abortedRequest = async (
+          taskId: string,
+          leafTaskId: string,
+          admission: typeof timedOutAdmission
+        ) => {
+          const code = [
+            '// @options: {"timeout_ms": 150}',
+            `await tools.work(${JSON.stringify(delegation(leafTaskId, 'Leaf behind a held admission'))})`,
+            'return "completed"',
+          ].join('\n')
+          const started = await owner.delegate({
+            taskId,
+            coordinate: true,
+            prompt: phase('Aborted request phase', [toolCall('cm', 'codemode', { code })]),
+          })
+          await admission.entered.opened
+          await waitFor('the coordinator to finish turn 2 and wait in coordinate', async () => {
+            const live = (await owner.call(controller => controller.live)).get(started.id)
+            return live !== undefined && live.turns >= 2 && live.activity === undefined
+              ? true
+              : undefined
+          })
+          admission.released.open()
+          assertStatus(await owner.outcome(started.id), 'completed')
+          return started
+        }
+
+        const admitted = await abortedRequest(
+          'timed-out-coordinator',
+          'timed-out-leaf',
+          timedOutAdmission
+        )
+        const leaf = await owner.leaf(admitted.id, 'timed-out-leaf', settled)
+        assertStatus(leaf, 'completed')
+        const text = await owner.result(admitted.id)
+        assert.equal(count(text, 'Delegated results:'), 1, text)
+        assert.ok(text.includes(leaf.id), text)
+
+        const refused = await abortedRequest(
+          'timed-out-refused-coordinator',
+          'timed-out-refused-leaf',
+          timedOutRefusedAdmission
+        )
+        assert.deepEqual(
+          (await owner.records()).filter(record => record.owner.parent === refused.id),
+          [],
+          'a refused timed-out request started a leaf'
+        )
+      }
+    )
+
+    await claim(
+      'an in-flight delegation from a coordinator whose cancellation was requested or whose generation is stale is refused before exit without starting a leaf',
+      async () => {
+        const refusedWhileStopping = async (
+          taskId: string,
+          leafTaskId: string,
+          admission: typeof cancelRaceAdmission,
+          stop: (id: AttemptView['id']) => Promise<unknown>,
+          stopping: (record: AttemptView) => boolean
+        ) => {
+          const parent = await owner.delegate({
+            taskId,
+            coordinate: true,
+            prompt: phase('Stopping phase', [
+              work('d', delegation(leafTaskId, 'Leaf behind a stopping coordinator')),
+            ]),
+          })
+          await admission.entered.opened
+          const shutdown = holdNextShutdown()
+          const stopped = stop(parent.id)
+          try {
+            await shutdown.entered
+            const midStop = (await owner.records()).find(record => record.id === parent.id)
+            assert.ok(
+              midStop !== undefined && midStop.completedAt === undefined && stopping(midStop),
+              JSON.stringify(midStop)
+            )
+            admission.released.open()
+            assert.equal(await admission.ending.opened, 'launch-failed')
+          } finally {
+            shutdown.release()
+          }
+          await stopped
+          const settledParent = await owner.attempt(
+            'the stopped coordinator to settle',
+            record => record.id === parent.id,
+            settled
+          )
+          assertStatus(settledParent, 'cancelled')
+          assert.deepEqual(
+            (await owner.records()).filter(record => record.owner.parent === parent.id),
+            [],
+            `${taskId} started a leaf`
+          )
+        }
+
+        await refusedWhileStopping(
+          'cancel-race-parent',
+          'cancel-race-leaf',
+          cancelRaceAdmission,
+          id => owner.call(actions => actions.cancel(id)),
+          record => record.cancelRequestedAt !== undefined
+        )
+        await refusedWhileStopping(
+          'interrupt-race-parent',
+          'interrupt-race-leaf',
+          interruptRaceAdmission,
+          () => owner.call(actions => actions.interrupt('explicit stop')),
+          () => true
         )
       }
     )
@@ -1485,6 +1713,8 @@ try {
       }
     )
   } finally {
+    activeShutdownHold = undefined
+    for (const release of releaseHolds) release()
     await owner.close()
   }
 } finally {
@@ -1538,6 +1768,59 @@ try {
         assert.equal(view.status, 'completed')
       }
     )
+    await claim(
+      'coordinatorWaitGuard uses lightweight pendingStatus without invoking full pending inspection',
+      async () => {
+        let pendingCalled = 0
+        let statusCalled = 0
+        let currentStatus = { live: 1, undelivered: 2 }
+        let toolCallHandler:
+          | ((event: {
+              readonly toolName: string
+              readonly input: Record<string, unknown>
+            }) => Promise<unknown>)
+          | undefined
+        const guard = coordinatorWaitGuard({
+          request: () => Effect.die('unused'),
+          pending: Effect.sync(() => {
+            pendingCalled += 1
+            return { live: 1, outcomes: [] }
+          }),
+          pendingStatus: Effect.sync(() => {
+            statusCalled += 1
+            return currentStatus
+          }),
+          acknowledge: () => Effect.void,
+          wake: Effect.void,
+        })
+        await guard({
+          on: (event: string, handler: typeof toolCallHandler) => {
+            if (event === 'tool_call') toolCallHandler = handler
+          },
+        } as never)
+        assert.ok(toolCallHandler !== undefined)
+        const refused = await toolCallHandler({
+          toolName: 'bash',
+          input: { command: 'sleep 5' },
+        })
+        assert.equal(pendingCalled, 0)
+        assert.equal(statusCalled, 1)
+        assert.deepEqual(
+          typeof refused === 'object' && refused !== null && 'block' in refused
+            ? refused.block
+            : undefined,
+          true
+        )
+        currentStatus = { live: 0, undelivered: 0 }
+        const allowed = await toolCallHandler({
+          toolName: 'bash',
+          input: { command: 'sleep 5' },
+        })
+        assert.equal(allowed, undefined)
+        assert.equal(pendingCalled, 0)
+        assert.equal(statusCalled, 2)
+      }
+    )
   } finally {
     await owner.close()
   }
@@ -1551,7 +1834,7 @@ console.log(
       result: 'passed',
       checks: passed,
       limitation:
-        'Offline scripted model in real child processes; no live credentials or model, no power-loss test',
+        'Offline scripted model in-process; no live credentials or model, no power-loss test',
     },
     null,
     2

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import {
   accessSync,
   constants,
@@ -5,12 +6,14 @@ import {
   readFileSync,
   readlinkSync,
   realpathSync,
+  renameSync,
+  rmSync,
   statSync,
   symlinkSync,
-  unlinkSync,
 } from 'node:fs'
 import { basename, delimiter, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { isEntrypoint } from './entrypoint.ts'
 
 const PI_INSTALLER = 'curl -fsSL https://pi.dev/install.sh | sh'
 const RELEASE_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/
@@ -120,20 +123,20 @@ export const linkPiDeclarationsSync = (): void => {
     if (code !== 'ENOENT')
       throw new Error(`Refusing to replace a non-generated Pi declaration path: ${link}`, { cause })
   }
-  if (existing !== undefined) {
-    if (existing === scope) return
-    unlinkSync(link)
-  }
-  symlinkSync(scope, link)
-}
-
-const isEntrypoint = (): boolean => {
-  if (process.argv[1] === undefined) return false
+  if (existing === scope) return
+  const temporary = join(dirname(link), `.@earendil-works.${randomUUID()}.tmp`)
+  let renamed = false
   try {
-    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
-  } catch {
-    return false
+    symlinkSync(scope, temporary)
+    renameSync(temporary, link)
+    renamed = true
+  } finally {
+    if (!renamed) {
+      try {
+        rmSync(temporary, { force: true })
+      } catch {}
+    }
   }
 }
 
-if (isEntrypoint()) linkPiDeclarationsSync()
+if (isEntrypoint(import.meta.url)) linkPiDeclarationsSync()

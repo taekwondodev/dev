@@ -1,26 +1,22 @@
 import { closeSync, constants, fchmodSync, fsyncSync, openSync } from 'node:fs'
 import { join } from 'node:path'
 import { taskRelease } from './workspace-labels.ts'
-import {
-  toGrant,
-  inDb,
-  validateWorkspaceIdentity,
-  type WorkspaceAuthority,
-} from './workspace-authority.ts'
+import { toGrant, inDb, type WorkspaceAuthority } from './workspace-authority.ts'
 import {
   assertNoLiveExecution,
   type ConversationState,
-  type GateIntent,
   type GrantLease,
-  type HeldPathGate,
   type LeaseKind,
   type WorkspaceSource,
 } from './workspace-conversation.ts'
 import {
   requireReview,
+  type IsolateResult,
+  type IsolateTarget,
   type WorkspaceAuthorization,
   type WorkspaceExecution,
   type WorkspaceHandoff,
+  type WorkspaceHead,
   type AllocationReason,
   type StartCommit,
   type WorkspaceId,
@@ -32,17 +28,18 @@ import {
   type PathGates,
 } from './workspace-gates.ts'
 import {
-  addDetachedWorktree,
+  addManagedWorktree,
   assertManagedCheckoutSupported,
+  checkoutHead,
   currentCommit,
   pinnedCommit,
+  resolveIsolatePlan,
+  type ManagedWorktreePlan,
 } from './workspace-git.ts'
 import { canonicalPathSlot } from './workspace-paths.ts'
 import {
-  sameIdentity,
   getTask,
   putTask,
-  getWorkspace,
   putWorkspace,
   putReservation,
   getBinding,
@@ -69,113 +66,53 @@ import {
   privateDirectory,
 } from './workspace-platform.ts'
 
-const releaseLocalGates = (state: ConversationState): GateIntent[] => {
-  const intents: GateIntent[] = []
+const holdsSourceGate = (
+  state: ConversationState,
+  sourceRepo: WorkspaceId,
+  source: WorkspaceRecord,
+  sourcePath: string
+): boolean => {
   for (const lease of state.leases.values()) {
     if (lease.gates === undefined) continue
-    intents.push({
-      repositoryId: lease.repositoryId,
-      workspaceId: lease.grant.workspaceId,
-      path: lease.grant.checkout,
-      writer: lease.gates.writer !== undefined,
-    })
-    releaseGates(lease.gates)
-    lease.gates = undefined
+    if (canonicalPathSlot(lease.grant.checkout) !== sourcePath) continue
+    if (lease.repositoryId !== sourceRepo || lease.grant.workspaceId !== source.id)
+      requireReview(`Two checkouts claim the locked path: ${sourcePath}`)
+    return true
   }
-  for (const held of state.extraGates.splice(0)) {
-    intents.push({
-      repositoryId: held.repositoryId,
-      workspaceId: held.workspaceId,
-      path: held.path,
-      writer: held.gates.writer !== undefined,
-    })
-    releaseGates(held.gates)
-  }
-  return intents
+  return false
 }
 
-const groupBySlot = (intents: readonly GateIntent[]): GateIntent[] => {
-  const groups = new Map<string, GateIntent>()
-  for (const intent of intents) {
-    const path = canonicalPathSlot(intent.path)
-    const current = groups.get(path)
-    if (
-      current !== undefined &&
-      (current.repositoryId !== intent.repositoryId || current.workspaceId !== intent.workspaceId)
-    )
-      requireReview(`Two checkouts claim the locked path: ${path}`)
-    groups.set(path, { ...intent, path, writer: intent.writer || current?.writer === true })
-  }
-  return [...groups.values()].toSorted((left, right) => left.path.localeCompare(right.path))
-}
-
-const acquireInOrder = (
-  authority: WorkspaceAuthority,
-  groups: readonly GateIntent[]
-): HeldPathGate[] => {
-  const acquired: HeldPathGate[] = []
-  try {
-    for (const group of groups)
-      acquired.push({
-        ...group,
-        gates: acquirePathGates(authority.paths, group.path, group.writer ? 'writer' : 'reader'),
-      })
-  } catch (cause) {
-    for (const held of acquired.toReversed()) releaseGates(held.gates)
-    throw cause
-  }
-  return acquired
-}
-
-const holdGates = (
-  authority: WorkspaceAuthority,
-  state: ConversationState,
-  intents: readonly GateIntent[]
-): void => {
-  state.extraGates.push(...acquireInOrder(authority, groupBySlot(intents)))
-}
-
-const orderedAllocationGates = (
+const acquireAllocationGates = (
   authority: WorkspaceAuthority,
   state: ConversationState,
   sourceRepo: WorkspaceId,
   source: WorkspaceRecord,
-  target: { readonly id: WorkspaceId; readonly path: string },
-  intents: readonly GateIntent[]
-): {
-  readonly source: PathGates
-  readonly target: PathGates
-  readonly extras: readonly HeldPathGate[]
-} => {
-  const targetPath = canonicalPathSlot(target.path)
-  const groups = groupBySlot([
-    ...intents,
-    {
-      repositoryId: sourceRepo,
-      workspaceId: source.id,
-      path: source.path,
-      writer:
-        state.writeGrant?.workspaceId === source.id ||
-        intents.some(intent => intent.workspaceId === source.id && intent.writer),
-    },
-    { repositoryId: sourceRepo, workspaceId: target.id, path: targetPath, writer: true },
-  ])
-  for (const group of groups) {
-    if (group.path === targetPath) continue
-    const record = inDb(authority, group.repositoryId, db => getWorkspace(db, group.workspaceId))
-    if (record === undefined || record.path !== group.path)
-      requireReview(`Lock no longer matches its checkout: ${group.path}`)
-    validateWorkspaceIdentity(authority, record)
+  targetPath: string
+): { readonly source?: PathGates; readonly target: PathGates } => {
+  const sourcePath = canonicalPathSlot(source.path)
+  if (holdsSourceGate(state, sourceRepo, source, sourcePath))
+    return { target: acquirePathGates(authority.paths, targetPath, 'writer') }
+  if (sourcePath.localeCompare(targetPath) <= 0) {
+    const sourceGates = acquirePathGates(authority.paths, sourcePath, 'reader')
+    try {
+      return {
+        source: sourceGates,
+        target: acquirePathGates(authority.paths, targetPath, 'writer'),
+      }
+    } catch (cause) {
+      releaseGates(sourceGates)
+      throw cause
+    }
   }
-  const acquired = acquireInOrder(authority, groups)
-  const sourceGates = acquired.find(held => held.path === source.path)?.gates
-  const targetGates = acquired.find(held => held.path === targetPath)?.gates
-  if (sourceGates === undefined || targetGates === undefined)
-    requireReview('Dev could not lock paths to create a worktree')
-  return {
-    source: sourceGates,
-    target: targetGates,
-    extras: acquired.filter(held => held.path !== targetPath),
+  const targetGates = acquirePathGates(authority.paths, targetPath, 'writer')
+  try {
+    return {
+      source: acquirePathGates(authority.paths, sourcePath, 'reader'),
+      target: targetGates,
+    }
+  } catch (cause) {
+    releaseGates(targetGates)
+    throw cause
   }
 }
 
@@ -187,6 +124,8 @@ interface Allocation {
   readonly intent: TransitionOperationRecord
   readonly confirmed: TransitionOperationRecord
   readonly gates: PathGates
+  readonly head: WorkspaceHead
+  readonly plan: ManagedWorktreePlan
 }
 
 const allocatedUse = (
@@ -217,17 +156,16 @@ export type AllocationSweep = (
   state: ConversationState
 ) => void
 
-const allocateWorktree = (
+const allocateWorktree = <Result>(
   authority: WorkspaceAuthority,
   state: ConversationState,
   source: WorkspaceSource,
   taskId: WorkspaceId,
   reason: AllocationReason,
-  start: StartCommit | undefined,
+  resolvePlan: () => ManagedWorktreePlan,
   sweep: AllocationSweep,
-  admitWriter: (allocation: Allocation) => WorkspaceAuthorization
-): WorkspaceAuthorization => {
-  if (start === undefined) currentCommit(source.git)
+  admitWriter: (allocation: Allocation) => Result
+): Result => {
   sweep(authority, source.repo, state)
   const workspaceIdValue = newId()
   const allocationId = newId()
@@ -238,33 +176,18 @@ const allocateWorktree = (
 
   const structure = acquireStructureGate(authority.paths, source.git, source.repo)
   state.parked = true
-  let gateIntents: GateIntent[] = []
-  let pathGates:
-    | {
-        readonly source: PathGates
-        readonly target: PathGates
-        readonly extras: readonly HeldPathGate[]
-      }
-    | undefined
+  let pathGates: { readonly source?: PathGates; readonly target: PathGates } | undefined
   let operation: TransitionOperationRecord | undefined
   try {
+    const plan = resolvePlan()
+    const { commit } = plan
     privateDirectory(authority.paths.worktrees, true)
     privateDirectory(destinationParent, true)
     if (lstatIfExists(destination) !== undefined)
       requireReview(`The new worktree path already exists: ${destination}`)
     if (canonicalPathSlot(destination) !== destination)
       requireReview(`The new worktree path is not its real path: ${destination}`)
-    gateIntents = releaseLocalGates(state)
-    pathGates = orderedAllocationGates(
-      authority,
-      state,
-      source.repo,
-      source.workspace,
-      { id: workspaceIdValue, path: destination },
-      gateIntents
-    )
-    state.extraGates.push(...pathGates.extras)
-    const commit = start === undefined ? currentCommit(source.git) : pinnedCommit(source.git, start)
+    pathGates = acquireAllocationGates(authority, state, source.repo, source.workspace, destination)
     const intent = {
       id: allocationId,
       kind: 'allocation',
@@ -308,7 +231,7 @@ const allocateWorktree = (
     operation = started
     inDb(authority, source.repo, db => transaction(db, () => saveOperation(db, started)))
 
-    const createdGit = addDetachedWorktree(source.git, destination, commit)
+    const { git: createdGit, head } = addManagedWorktree(source.git, destination, plan)
     const rootFd = openSync(
       createdGit.path,
       constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW
@@ -323,12 +246,7 @@ const allocateWorktree = (
     fsyncPath(createdGit.gitAdminPath, true)
     fsyncParent(createdGit.gitAdminPath)
     const actual = createdGit
-    if (
-      actual.head !== commit ||
-      actual.commonPath !== source.git.commonPath ||
-      actual.commonDevice !== source.git.commonDevice ||
-      !sameIdentity(actual.commonIdentity, source.git.commonIdentity)
-    )
+    if (actual.head !== commit || actual.commonPath !== source.git.commonPath)
       requireReview(`Git did not create the requested worktree: ${destination}`)
     return admitWriter({
       source,
@@ -352,12 +270,21 @@ const allocateWorktree = (
       confirmed: {
         ...started,
         phase: 'confirmed',
-        result: `Observed detached worktree at ${destination}`,
+        result:
+          plan.mode === 'detached'
+            ? `Observed detached worktree at ${destination}`
+            : `Observed branch worktree ${plan.branch} at ${destination}`,
       },
       gates: pathGates.target,
+      head,
+      plan,
     })
   } catch (cause) {
-    if (pathGates !== undefined) releaseGates(pathGates.target)
+    if (pathGates !== undefined) {
+      try {
+        releaseGates(pathGates.target)
+      } catch {}
+    }
     if (operation?.phase === 'started') {
       const unresolved: TransitionOperationRecord = {
         ...operation,
@@ -382,16 +309,14 @@ const allocateWorktree = (
         inDb(authority, source.repo, db => transaction(db, () => saveOperation(db, stopped)))
       } catch {}
     }
-    try {
-      if (pathGates === undefined) holdGates(authority, state, gateIntents)
-      state.parked = false
-    } catch {
-      state.parked = true
-      state.review ??=
-        'Dev could not restore checkout locks after worktree creation failed; review the checkout before continuing'
-    }
+    state.parked = false
     throw cause
   } finally {
+    if (pathGates?.source !== undefined) {
+      try {
+        releaseGates(pathGates.source)
+      } catch {}
+    }
     try {
       structure()
     } catch {}
@@ -406,14 +331,18 @@ export const allocateDelegatedWorkspace = (
   execution: WorkspaceExecution | undefined,
   start: StartCommit | undefined,
   sweep: AllocationSweep
-): WorkspaceAuthorization =>
-  allocateWorktree(
+): WorkspaceAuthorization => {
+  if (start === undefined) currentCommit(source.git)
+  return allocateWorktree(
     authority,
     state,
     source,
     taskId,
     'delegated-writer',
-    start,
+    () => ({
+      mode: 'detached',
+      commit: start === undefined ? currentCommit(source.git) : pinnedCommit(source.git, start),
+    }),
     sweep,
     allocation => {
       const use = allocatedUse(state, allocation, state.binding.revision, execution)
@@ -448,14 +377,19 @@ export const allocateDelegatedWorkspace = (
       return { kind: 'ready', grant }
     }
   )
+}
 
-export const isolateContendedWriter = (
+const handoffToAllocatedWorktree = (
   authority: WorkspaceAuthority,
   state: ConversationState,
   source: WorkspaceSource,
   taskId: WorkspaceId,
+  allocationReason: AllocationReason,
+  handoffReason: 'isolate-contended-writer' | 'explicit-isolation',
+  message: (plan: ManagedWorktreePlan) => string,
+  resolvePlan: () => ManagedWorktreePlan,
   sweep: AllocationSweep
-): WorkspaceAuthorization => {
+): Extract<WorkspaceAuthorization, { readonly kind: 'handoff' }> => {
   const previousWriteGrant = state.writeGrant
   assertNoLiveExecution(
     authority,
@@ -468,8 +402,8 @@ export const isolateContendedWriter = (
     state,
     source,
     taskId,
-    'checkout-contention',
-    undefined,
+    allocationReason,
+    resolvePlan,
     sweep,
     allocation => {
       const destination = allocation.intent.targetPath
@@ -477,7 +411,7 @@ export const isolateContendedWriter = (
         ...allocation.intent,
         id: newId(),
         kind: 'handoff',
-        reason: 'isolate-contended-writer',
+        reason: handoffReason,
         createdAt: now(),
       }
       const targetBinding: BindingRecord = {
@@ -494,8 +428,8 @@ export const isolateContendedWriter = (
         operationId: handoffOperation.id,
         from: toBinding(state.binding),
         target: grant,
-        reason:
-          'Another task uses or needs the requested checkout. The new detached worktree starts at its current commit; local edits and untracked files were not copied',
+        reason: message(allocation.plan),
+        head: allocation.head,
       }
       const targetLease: GrantLease = {
         grant,
@@ -533,5 +467,74 @@ export const isolateContendedWriter = (
       state.parked = true
       return { kind: 'handoff', handoff }
     }
+  )
+}
+
+export const isolateContendedWriter = (
+  authority: WorkspaceAuthority,
+  state: ConversationState,
+  source: WorkspaceSource,
+  taskId: WorkspaceId,
+  sweep: AllocationSweep
+): WorkspaceAuthorization => {
+  const commit = currentCommit(source.git)
+  return handoffToAllocatedWorktree(
+    authority,
+    state,
+    source,
+    taskId,
+    'checkout-contention',
+    'isolate-contended-writer',
+    () =>
+      'Another task uses or needs the requested checkout. The new detached worktree starts at its current commit; local edits and untracked files were not copied',
+    () => ({ mode: 'detached', commit }),
+    sweep
+  )
+}
+
+const explicitIsolationMessage = (plan: ManagedWorktreePlan): string => {
+  switch (plan.mode) {
+    case 'detached':
+      return 'Isolated this conversation into a new detached worktree; local edits and untracked files from the previous checkout were not copied'
+    case 'branch':
+      return `Isolated this conversation into a new worktree on branch ${plan.branch}; local edits and untracked files from the previous checkout were not copied`
+    case 'new-branch':
+      return `Isolated this conversation into a new worktree on new branch ${plan.branch}; local edits and untracked files from the previous checkout were not copied`
+  }
+}
+
+export const isolateLeadWorkspace = (
+  authority: WorkspaceAuthority,
+  state: ConversationState,
+  source: WorkspaceSource,
+  taskId: WorkspaceId,
+  target: IsolateTarget | undefined,
+  sweep: AllocationSweep
+): IsolateResult => {
+  assertNoLiveExecution(
+    authority,
+    state,
+    { workspaceId: source.workspace.id },
+    'moved to a separate worktree'
+  )
+  if (source.workspace.origin === 'managed') {
+    const head = checkoutHead(source.workspace.path, source.workspace.gitAdminPath)
+    return {
+      kind: 'already-isolated',
+      path: source.workspace.path,
+      ...(head === undefined ? {} : { head }),
+    }
+  }
+  if (target?.branch === undefined && target?.from === undefined) currentCommit(source.git)
+  return handoffToAllocatedWorktree(
+    authority,
+    state,
+    source,
+    taskId,
+    'explicit-isolation',
+    'explicit-isolation',
+    explicitIsolationMessage,
+    () => resolveIsolatePlan(source.git, target),
+    sweep
   )
 }

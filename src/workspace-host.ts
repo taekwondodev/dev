@@ -5,6 +5,7 @@ import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
 import * as Fiber from 'effect/Fiber'
 import * as FiberSet from 'effect/FiberSet'
+import * as Predicate from 'effect/Predicate'
 import * as Schema from 'effect/Schema'
 import type * as Scope from 'effect/Scope'
 import * as Semaphore from 'effect/Semaphore'
@@ -12,6 +13,8 @@ import * as Stream from 'effect/Stream'
 import type * as ChildProcessSpawner from 'effect/process/ChildProcessSpawner'
 import {
   closeSync,
+  constants,
+  fsyncSync,
   lstatSync,
   existsSync,
   openSync,
@@ -89,6 +92,7 @@ import {
   type WriteOperation,
 } from './workspace-domain.ts'
 import { makeWorkspaceTool, type PublicationDestinations } from './workspace-tool.ts'
+import { resolveIdentityGit } from './workspace-git.ts'
 import { RepositoryRoot } from './preferences.ts'
 import { makeNativeWrites } from './workspace-native-write.ts'
 import {
@@ -97,7 +101,8 @@ import {
   decodeWriteOperand,
   isWithin,
 } from './workspace-paths.ts'
-import { hasErrorCode } from './workspace-platform.ts'
+import { authorityPaths, taskArtifactsPath } from './workspace-authority-root.ts'
+import { hasErrorCode, privateDirectory } from './workspace-platform.ts'
 import { leadShellExecution, makeWorkspaceShell } from './workspace-shell.ts'
 import { isIntegratedCodemode, isIntegratedReader, orbToolAccess } from './integrated-tools.ts'
 
@@ -152,9 +157,19 @@ const reached = (transition: PendingTransition | undefined, stage: TransitionSta
   transition !== undefined &&
   TRANSITION_STAGES.indexOf(transition.stage) >= TRANSITION_STAGES.indexOf(stage)
 
-type TransitionOrigin = 'tool-call' | 'tool-resume' | 'user-bash' | 'user-resume'
+type TransitionOrigin =
+  | 'tool-call'
+  | 'tool-resume'
+  | 'tool-isolate'
+  | 'tool-artifacts'
+  | 'user-bash'
+  | 'user-resume'
 const startsWithoutTurn = (origin: TransitionOrigin): boolean =>
   origin === 'user-bash' || origin === 'user-resume'
+
+type ArtifactsOutcome =
+  | { readonly ok: true; readonly path: string }
+  | { readonly ok: false; readonly message: string }
 
 interface PendingTransition {
   readonly handoff: WorkspaceHandoff
@@ -164,6 +179,8 @@ interface PendingTransition {
   readonly transitionSource: WorkspaceAttachment
   stage: TransitionStage
   capturedInput: boolean
+  hadSiblings: boolean
+  artifacts?: ArtifactsOutcome
 }
 
 interface HostToolInfo {
@@ -380,17 +397,34 @@ const cancelledSiblingsNotice =
 
 const SUBMIT_NEW_PROMPT = 'Submit a new prompt.'
 
+const headClause = (head: WorkspaceHandoff['head']): string => {
+  if (head === undefined) return ''
+  return head.kind === 'branch'
+    ? ` (on branch ${head.name})`
+    : ` (detached at ${head.commit.slice(0, 12)})`
+}
+
+const artifactsClause = (artifacts: ArtifactsOutcome | undefined): string => {
+  if (artifacts === undefined) return ''
+  return artifacts.ok
+    ? ` Task folder: ${artifacts.path}.`
+    : ` Could not create the task folder: ${artifacts.message}. Call artifacts again to retry.`
+}
+
 const switchNotices = (
-  { origin, handoff }: PendingTransition,
+  { origin, handoff, hadSiblings, artifacts }: PendingTransition,
   binding: WorkspaceBinding
 ): { readonly details: SwitchDetails; readonly model: string; readonly unqueued: string } => {
-  const current = `Current checkout: ${handoff.target.cwd}.`
+  const current = `Current checkout: ${handoff.target.cwd}${headClause(handoff.head)}.`
+  const siblings = hadSiblings ? ` ${cancelledSiblingsNotice}` : ''
   const details: SwitchDetails = {
     kind: 'switch',
     resumed: origin === 'tool-resume' || origin === 'user-resume',
     workspaceId: binding.workspaceId,
     cwd: binding.cwd,
     reason: handoff.reason,
+    ...(handoff.head === undefined ? {} : { head: handoff.head }),
+    ...(artifacts?.ok === true ? { artifactsPath: artifacts.path } : {}),
   }
   if (origin === 'user-resume')
     return {
@@ -398,15 +432,21 @@ const switchNotices = (
       model: `The user chose /workspace resume. ${handoff.reason}. ${current}`,
       unqueued: SUBMIT_NEW_PROMPT,
     }
-  return origin === 'tool-resume'
+  if (origin === 'tool-artifacts')
+    return {
+      details,
+      model: `Dev switched checkouts and ended the requesting turn. ${handoff.reason}. ${current}${artifactsClause(artifacts)}${siblings}`,
+      unqueued: SUBMIT_NEW_PROMPT,
+    }
+  return origin === 'tool-resume' || origin === 'tool-isolate'
     ? {
         details,
-        model: `Dev switched checkouts and ended the requesting turn. ${handoff.reason}. ${current} ${cancelledSiblingsNotice}`,
+        model: `Dev switched checkouts and ended the requesting turn. ${handoff.reason}. ${current}${siblings}`,
         unqueued: SUBMIT_NEW_PROMPT,
       }
     : {
         details,
-        model: `Dev switched checkouts and ended that turn. ${handoff.reason}. ${current} The blocked call did not run. Check this checkout before deciding whether to retry. ${cancelledSiblingsNotice}`,
+        model: `Dev switched checkouts and ended that turn. ${handoff.reason}. ${current} The blocked call did not run. Check this checkout before deciding whether to retry.${siblings}`,
         unqueued: 'The blocked request was not replayed; submit a new prompt.',
       }
 }
@@ -467,9 +507,9 @@ const resolveToolEffect = (api: ExtensionAPI, toolName: string): ToolEffect | un
 const canonicalShellCwd = (cwd: string): string => {
   const resolved = resolve(cwd)
   try {
-    return realpathSync(resolved)
+    return realpathSync.native(resolved)
   } catch (cause) {
-    if (hasErrorCode(cause, 'ENOENT') || hasErrorCode(cause, 'ENOTDIR')) return resolved
+    if (hasErrorCode(cause, 'ENOENT')) return resolved
     throw cause
   }
 }
@@ -496,22 +536,38 @@ const writeUnwrittenConversation = (
   reopen: (sessionFile: string) => Pick<SessionManager, 'getSessionId'>,
   cwdOverride?: string
 ): void => {
-  if (existsSync(sessionFile)) return
+  try {
+    const info = lstatSync(sessionFile)
+    if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1)
+      throw new Error(`Conversation path is not a regular file without hard links: ${sessionFile}`)
+    return
+  } catch (cause) {
+    if (!hasErrorCode(cause, 'ENOENT')) throw cause
+  }
   const header = outgoing.getHeader()
   if (header === null) throw new Error('Pi holds no session header for the conversation')
   const writtenHeader = cwdOverride === undefined ? header : { ...header, cwd: cwdOverride }
   const lines = [writtenHeader, ...outgoing.getEntries()].map(entry => `${JSON.stringify(entry)}\n`)
-  const fd = openSync(sessionFile, 'wx')
+  const fd = openSync(
+    sessionFile,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+    0o600
+  )
   try {
     try {
       writeFileSync(fd, lines.join(''))
+      fsyncSync(fd)
     } finally {
-      closeSync(fd)
+      try {
+        closeSync(fd)
+      } catch {}
     }
     if (reopen(sessionFile).getSessionId() !== outgoing.getSessionId())
       throw new Error('Pi did not reopen the written file as the same conversation')
   } catch (cause) {
-    rmSync(sessionFile, { force: true })
+    try {
+      rmSync(sessionFile, { force: true })
+    } catch {}
     throw cause
   }
 }
@@ -523,6 +579,7 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
   never,
   Scope.Scope | RepositoryRoot | PublicationDestinations | ChildProcessSpawner.ChildProcessSpawner
 > {
+  resolveIdentityGit()
   const authority = options.lifecycle
   const repositoryRoot = yield* RepositoryRoot
   let activeAttachment = options.attachment
@@ -630,6 +687,7 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
   })
   interface PendingShellAdmission {
     readonly toolCallId: string
+    readonly rawCwd: string
     readonly cwd: string
     readonly attachment: WorkspaceAttachment
     readonly execution: WorkspaceExecution
@@ -640,7 +698,23 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     attachment: WorkspaceAttachment,
     cwd: string
   ): PendingShellAdmission | undefined => {
-    const resolvedCwd = canonicalShellCwd(cwd)
+    const resolvedRaw = resolve(cwd)
+    const rawIndex = pendingShellAdmissions.findIndex(
+      entry =>
+        entry.attachment === attachment &&
+        entry.rawCwd === entry.cwd &&
+        entry.rawCwd === resolvedRaw
+    )
+    if (rawIndex !== -1) {
+      const [matched] = pendingShellAdmissions.splice(rawIndex, 1)
+      return matched
+    }
+    let resolvedCwd: string
+    try {
+      resolvedCwd = canonicalShellCwd(cwd)
+    } catch {
+      return undefined
+    }
     const index = pendingShellAdmissions.findIndex(
       entry => entry.attachment === attachment && entry.cwd === resolvedCwd
     )
@@ -944,6 +1018,30 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
           return yield* hostFailure('Dev did not confirm the checkout switch')
         if (transition.transitionSource !== activeAttachment)
           yield* closeAttachmentOnce(transition.transitionSource)
+        if (transition.origin === 'tool-artifacts') {
+          const { taskId } = transition.handoff.target
+          if (taskId === undefined)
+            transition.artifacts = {
+              ok: false,
+              message: 'Dev could not find a task for this write',
+            }
+          else {
+            const paths = authorityPaths(authority.root)
+            const path = taskArtifactsPath(paths, taskId)
+            const created = yield* Effect.exit(
+              Effect.try({
+                try: () => {
+                  privateDirectory(paths.artifacts, true)
+                  privateDirectory(path, true)
+                },
+                catch: cause => errorText(cause),
+              })
+            )
+            transition.artifacts = Exit.isSuccess(created)
+              ? { ok: true, path }
+              : { ok: false, message: errorText(Cause.squash(created.cause)) }
+          }
+        }
         settleHandoff(transition, 'confirmed')
         queueReevaluation(transition)
       })
@@ -1007,11 +1105,13 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     transitionSource: activeAttachment,
     stage,
     capturedInput: false,
+    hadSiblings: false,
   })
 
   const declinedSwitch = (
     source: WorkspaceAttachment
   ): Exclude<SwitchRequest, 'requested'> | undefined => {
+    if (options.orbMode === true) return 'orb'
     const cause = blockCause(source)
     return cause === 'switch' || cause === 'replacing' ? 'busy' : cause
   }
@@ -1023,13 +1123,9 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     immediate: boolean,
     source: WorkspaceAttachment
   ): SwitchRequest => {
-    if (options.orbMode === true) {
-      notify(context, orbReplacementNotice, 'warning')
-      withdrawals.set(source, runDeferred(withdrawOrReport(source, handoff)))
-      return 'orb'
-    }
     const declined = declinedSwitch(source)
     if (declined !== undefined) {
+      if (declined === 'orb') notify(context, orbReplacementNotice, 'warning')
       const previous = withdrawals.get(source)
       const next = runDeferred(
         (previous === undefined ? Effect.void : Fiber.await(previous)).pipe(
@@ -1463,9 +1559,27 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
                       'The call did not run: the checkout changed before the command started.',
                   })
                 )
+              let cwd: string
+              try {
+                cwd = canonicalShellCwd(context.cwd)
+              } catch (cause) {
+                return settleRefusedOperation(
+                  writer.attachment,
+                  writer.scoped,
+                  context,
+                  event.toolName,
+                  'opaque'
+                ).pipe(
+                  Effect.as({
+                    block: true,
+                    reason: `The call did not run: dev could not verify the working directory (${errorText(cause)}).`,
+                  })
+                )
+              }
               pendingShellAdmissions.push({
                 toolCallId: event.toolCallId,
-                cwd: canonicalShellCwd(context.cwd),
+                rawCwd: resolve(context.cwd),
+                cwd,
                 attachment: writer.attachment,
                 execution,
                 grant: writer.scoped,
@@ -1835,6 +1949,7 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     context: ExtensionCommandContext,
     source: WorkspaceAttachment
   ): string | undefined => {
+    if (options.orbMode === true) return notDoneWhileBlocked('orb', CONVERSATION_NOT_SWITCHED)
     const cause = blockCause(source)
     if (cause !== undefined) return notDoneWhileBlocked(cause, CONVERSATION_NOT_SWITCHED)
     if (!context.isIdle())
@@ -2082,8 +2197,17 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
         )
       })
 
-      api.on('turn_end', (_event, context) => {
+      api.on('turn_end', (event, context) => {
         if (!pending || startsWithoutTurn(pending.origin)) return
+        if (
+          event.toolResults.length > 1 ||
+          (event.message.role === 'assistant' &&
+            Array.isArray(event.message.content) &&
+            event.message.content.filter(
+              part => Predicate.isObject(part) && 'type' in part && part.type === 'toolCall'
+            ).length > 1)
+        )
+          pending.hadSiblings = true
         capturePendingInput(context)
         scheduleHandoff(pending)
       })
@@ -2155,8 +2279,8 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
           lifecycle: authority,
           attachment: () => activeAttachment,
           runPromise,
-          requestResume: (handoff, source, context) =>
-            requestHandoff(handoff, 'tool-resume', context, false, source),
+          requestSwitch: (handoff, origin, source, context) =>
+            requestHandoff(handoff, origin, context, false, source),
           declinedSwitch,
         })
       )

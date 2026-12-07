@@ -6,8 +6,18 @@ import {
   type ChildLive,
   decodeAttemptRecord,
   type WorkSnapshot,
+  type WorkViewState,
 } from '../../src/work-domain.ts'
-import { emptyWorkView, workView } from '../../src/work-view.ts'
+import {
+  decodeWorkView,
+  emptyWorkView,
+  makeWorkViewPublisher,
+  VIEW_INTERVAL_MS,
+  workView,
+  type SnapshotFetchResult,
+  type ViewClock,
+  type WorkView,
+} from '../../src/work-view.ts'
 import { makeClaims } from '../workspace/workspace-check-support.ts'
 
 const { claim, passed } = makeClaims()
@@ -254,6 +264,45 @@ await claim(
   }
 )
 
+await claim(
+  'WorkView carries structured facts with no ANSI escapes or Nerd Font private-use glyphs',
+  () => {
+    const built = view(
+      [
+        record({ index: 1, assistantMessages: 2, skill: 'arena' }),
+        record({ index: 2, kind: 'process', taskId: 'tests', startedAt: 20 }),
+        record({ index: 3, status: 'failed', completedAt: 5, error: 'Timed out' }),
+        record({ index: 4 }),
+        record({ index: 5 }),
+        record({ index: 6 }),
+        record({ index: 7 }),
+      ],
+      {
+        live: new Map([
+          [
+            record({ index: 1 }).id,
+            { turns: 3, activity: { kind: 'tool', name: 'read', target: 'a.md' } },
+          ],
+          [record({ index: 4 }).id, { turns: 1, activity: { kind: 'tool', name: 'ls' } }],
+          [record({ index: 5 }).id, { turns: 1, activity: { kind: 'thinking' } }],
+          [record({ index: 6 }).id, { turns: 1, activity: { kind: 'writing' } }],
+          [
+            record({ index: 7 }).id,
+            { turns: 2, activity: { kind: 'retrying', message: 'rate limited' } },
+          ],
+        ]),
+        quiet: new Map([[record({ index: 2, kind: 'process' }).id, 500]]),
+      }
+    )
+    assert.deepEqual(decodeWorkView(built), built)
+    assert.deepEqual(decodeWorkView(emptyWorkView('session')), emptyWorkView('session'))
+    assert.throws(() => decodeWorkView({ sessionId: 's', children: 'bad' }))
+    const serialized = JSON.stringify(built)
+    assert.doesNotMatch(serialized, /\\u001b/)
+    assert.doesNotMatch(serialized, /\p{Co}/u)
+  }
+)
+
 await claim('the empty view has no children, no commands and no blocks', () => {
   assert.deepEqual(emptyWorkView('session'), view([]))
   assert.deepEqual(emptyWorkView('session'), {
@@ -263,5 +312,239 @@ await claim('the empty view has no children, no commands and no blocks', () => {
     blocks: { agentsBlocked: false, reactivationSuspended: false },
   })
 })
+
+const makeVirtualClock = () => {
+  let current = 1000
+  let nextId = 0
+  const timers = new Map<number, { readonly at: number; readonly run: () => void }>()
+  const clock: ViewClock = {
+    now: () => current,
+    schedule: (run, delayMs) => {
+      const id = ++nextId
+      timers.set(id, { at: current + Math.max(0, delayMs), run })
+      return () => {
+        timers.delete(id)
+      }
+    },
+  }
+  const advanceTo = (target: number): void => {
+    for (;;) {
+      let next: { readonly id: number; readonly at: number; readonly run: () => void } | undefined
+      for (const [id, timer] of timers) {
+        if (timer.at > target) continue
+        if (next === undefined || timer.at < next.at || (timer.at === next.at && id < next.id))
+          next = { id, ...timer }
+      }
+      if (next === undefined) break
+      timers.delete(next.id)
+      current = next.at
+      next.run()
+    }
+    current = target
+  }
+  return { clock, now: () => current, pending: () => timers.size, advanceTo }
+}
+
+await claim(
+  'warm live-only updates publish synchronously without redundant snapshot fetches, identical ticks emit nothing, and identical refreshed snapshots are deduplicated',
+  () => {
+    const timer = makeVirtualClock()
+    const worker = record({ index: 1, taskId: 'worker-1', startedAt: 10 })
+    const cmd = record({ index: 2, kind: 'process', taskId: 'build', startedAt: 20 })
+    let currentSnapshot = snapshot([worker, cmd])
+    let state: WorkViewState = {
+      live: new Map(),
+      quiet: new Map(),
+      liveVersion: 0,
+      quietVersion: 0,
+    }
+    let suspended = false
+    let fetches = 0
+    const emitted: WorkView[] = []
+    const errors: unknown[] = []
+    const publisher = makeWorkViewPublisher({
+      sessionId: () => 'session',
+      hasUI: () => true,
+      readState: () => state,
+      reactivationSuspended: () => suspended,
+      fetchSnapshot: onDone => {
+        fetches += 1
+        onDone({ ok: true, snapshot: currentSnapshot })
+      },
+      emit: nextView => emitted.push(nextView),
+      onError: cause => errors.push(cause),
+      clock: timer.clock,
+    })
+
+    publisher.schedule(true)
+    timer.advanceTo(1000)
+    assert.equal(fetches, 1)
+    assert.equal(emitted.length, 1)
+    assert.equal(emitted[0]?.children[0]?.turns, 0)
+
+    state = {
+      ...state,
+      live: new Map([
+        [worker.id, { turns: 1, activity: { kind: 'tool', name: 'read', target: 'a.ts' } }],
+      ]),
+      liveVersion: 1,
+    }
+    publisher.schedule(false)
+    timer.advanceTo(1000 + VIEW_INTERVAL_MS)
+    assert.equal(fetches, 1)
+    assert.equal(emitted.length, 2)
+    assert.deepEqual(emitted[1]?.children[0]?.activity, {
+      kind: 'tool',
+      name: 'read',
+      target: 'a.ts',
+    })
+
+    publisher.schedule(false)
+    timer.advanceTo(1000 + VIEW_INTERVAL_MS * 2)
+    assert.equal(fetches, 1)
+    assert.equal(emitted.length, 2)
+
+    state = {
+      ...state,
+      quiet: new Map([[cmd.id, 1150]]),
+      quietVersion: 1,
+    }
+    suspended = true
+    publisher.schedule(false)
+    timer.advanceTo(1000 + VIEW_INTERVAL_MS * 3)
+    assert.equal(fetches, 1)
+    assert.equal(emitted.length, 3)
+    assert.equal(emitted[2]?.commands.quiet.length, 1)
+    assert.equal(emitted[2]?.blocks.reactivationSuspended, true)
+
+    currentSnapshot = snapshot([worker, cmd])
+    publisher.schedule(true)
+    timer.advanceTo(1000 + VIEW_INTERVAL_MS * 4)
+    assert.equal(fetches, 2)
+    assert.equal(emitted.length, 3)
+
+    publisher.setBatchStart(1500)
+    publisher.schedule(false)
+    timer.advanceTo(1000 + VIEW_INTERVAL_MS * 5)
+    assert.equal(fetches, 2)
+    assert.equal(emitted.length, 3)
+    assert.deepEqual(errors, [])
+  }
+)
+
+await claim(
+  'staggered bursts across multiple children coalesce onto the bounded view interval without back-to-back again publishes, and in-flight live updates are absorbed cleanly',
+  () => {
+    const timer = makeVirtualClock()
+    const workers = [1, 2, 3, 4].map(index =>
+      record({ index, taskId: `worker-${index}`, startedAt: index * 10 })
+    )
+    const currentSnapshot = snapshot(workers)
+    let live = new Map<AttemptId, ChildLive>()
+    let liveVersion = 0
+    let fetches = 0
+    const pendingFetches: ((result: SnapshotFetchResult) => void)[] = []
+    const emitted: { readonly at: number; readonly view: WorkView }[] = []
+    const errors: unknown[] = []
+    const publisher = makeWorkViewPublisher({
+      sessionId: () => 'session',
+      hasUI: () => true,
+      readState: () => ({ live, quiet: new Map(), liveVersion, quietVersion: 0 }),
+      reactivationSuspended: () => false,
+      fetchSnapshot: onDone => {
+        fetches += 1
+        pendingFetches.push(onDone)
+      },
+      emit: nextView => emitted.push({ at: timer.now(), view: nextView }),
+      onError: cause => errors.push(cause),
+      clock: timer.clock,
+    })
+
+    const updateChild = (index: number, turns: number, tool: string): void => {
+      live = new Map(live)
+      live.set(workers[index]!.id, { turns, activity: { kind: 'tool', name: tool } })
+      liveVersion += 1
+      publisher.schedule(false)
+    }
+
+    publisher.schedule(true)
+    timer.advanceTo(1000)
+    assert.equal(fetches, 1)
+    const resolveInitial = pendingFetches.shift()
+    assert.ok(resolveInitial !== undefined)
+    updateChild(0, 1, 'read')
+    resolveInitial({ ok: true, snapshot: currentSnapshot })
+    assert.equal(
+      timer.pending(),
+      0,
+      'in-flight live-only update should not schedule redundant tick'
+    )
+    assert.equal(emitted.length, 1)
+    assert.equal(emitted[0]?.view.children[0]?.turns, 1)
+
+    timer.advanceTo(1025)
+    updateChild(1, 1, 'grep')
+    timer.advanceTo(1050)
+    updateChild(2, 1, 'find')
+    timer.advanceTo(1075)
+    updateChild(3, 1, 'ls')
+    assert.equal(emitted.length, 1)
+    timer.advanceTo(1100)
+    assert.equal(fetches, 1)
+    assert.equal(emitted.length, 2)
+    assert.equal(emitted[1]?.at, 1100)
+    assert.deepEqual(
+      emitted[1]?.view.children.map(child => child.turns),
+      [1, 1, 1, 1]
+    )
+
+    timer.advanceTo(1120)
+    updateChild(0, 2, 'edit')
+    timer.advanceTo(1145)
+    updateChild(1, 2, 'write')
+    timer.advanceTo(1170)
+    updateChild(2, 2, 'read')
+    timer.advanceTo(1190)
+    updateChild(3, 2, 'grep')
+    timer.advanceTo(1200)
+    assert.equal(fetches, 1)
+    assert.equal(emitted.length, 3)
+    assert.equal(emitted[2]?.at, 1200)
+    assert.deepEqual(
+      emitted[2]?.view.children.map(child => child.turns),
+      [2, 2, 2, 2]
+    )
+
+    publisher.schedule(true)
+    timer.advanceTo(1300)
+    assert.equal(fetches, 2)
+    const failFetch = pendingFetches.shift()
+    assert.ok(failFetch !== undefined)
+    failFetch({ ok: false, skipped: false, cause: new Error('db busy') })
+    assert.equal(errors.length, 1)
+    publisher.schedule(false)
+    timer.advanceTo(1400)
+    assert.equal(fetches, 3, 'failed refresh stays stale and retries snapshot fetch')
+    const recoverFetch = pendingFetches.shift()
+    assert.ok(recoverFetch !== undefined)
+    recoverFetch({ ok: true, snapshot: currentSnapshot })
+    assert.equal(emitted.length, 3, 'recovered identical snapshot emits no duplicate')
+
+    publisher.schedule(true)
+    timer.advanceTo(1500)
+    assert.equal(fetches, 4)
+    const skippedFetch = pendingFetches.shift()
+    assert.ok(skippedFetch !== undefined)
+    skippedFetch({ ok: false, skipped: true })
+    assert.equal(errors.length, 1, 'skipped fetch does not notify an error')
+    publisher.schedule(false)
+    timer.advanceTo(1600)
+    assert.equal(fetches, 5, 'skipped refresh stays stale and retries snapshot fetch')
+    const afterSkipFetch = pendingFetches.shift()
+    assert.ok(afterSkipFetch !== undefined)
+    afterSkipFetch({ ok: true, snapshot: currentSnapshot })
+    assert.equal(emitted.length, 3)
+  }
+)
 
 console.log(JSON.stringify({ result: 'passed', checks: passed }, null, 2))

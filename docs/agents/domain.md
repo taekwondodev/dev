@@ -1,5 +1,7 @@
-# Domain conventions
+# Domain Docs
 
-Use [CONTEXT](../../CONTEXT.md) for domain terms in issues, specs, tests and code. Before changing a boundary, use the [decision index](../ARCHITECTURE.md#decision-records) to find and read its rationale.
+Single-context layout: [GLOSSARY.md](../../GLOSSARY.md) at repo root and ADRs in `docs/adr/`.
 
-A missing term is a modeling question: check whether an existing term already fits, otherwise note the gap for `domain-modeling`. Surface conflicts with an accepted decision explicitly, naming the record and the proposed change, rather than silently overriding it.
+- Use glossary terms across issues, specs, tickets, tests, and internal code (keep them out of outward strings; `dev/no-internal-terms` enforces the vocabulary).
+- Note missing terms for `domain-modeling` after checking existing terms.
+- Surface contradictions against an existing ADR explicitly, naming the record and proposed change.

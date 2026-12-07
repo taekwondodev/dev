@@ -5,11 +5,12 @@ import * as Effect from 'effect/Effect'
 import * as Schedule from 'effect/Schedule'
 import * as Schema from 'effect/Schema'
 import { errorText } from './error-text.ts'
-import { native } from './native.ts'
+import { native, type ProcessFamilyInspection } from './native.ts'
 import type { ProcessObservation } from './work-lifecycle.ts'
 import type { WorkspaceProcess } from './workspace-domain.ts'
 
 export const processGateScript = 'IFS= read -r _ <&3 || exit 125; exec 3<&-; exec /bin/bash -c "$1"'
+export const processExecGateScript = 'IFS= read -r _ <&3 || exit 125; exec 3<&-; exec "$@"'
 
 export const processGate = (child: ChildProcess): Writable => {
   const [, , , descriptor] = child.stdio
@@ -122,6 +123,46 @@ export interface TrackedFamily {
   readonly reported: string | undefined
 }
 
+export type OwnedFamilyRead =
+  | { readonly reused: true }
+  | { readonly reused: false; readonly processes: readonly ObservedProcess[] }
+
+export const readOwnedFamily = (
+  family: Pick<TrackedFamily, 'pid' | 'root' | 'known'>,
+  options: { readonly rootExited: boolean }
+): Effect.Effect<OwnedFamilyRead, ProcessObservationLost> => {
+  if (family.pid === undefined) {
+    if (family.root === undefined) return Effect.succeed({ reused: false, processes: [] })
+    const { root } = family
+    return processInfo(root.pid).pipe(
+      Effect.map(current =>
+        current !== undefined &&
+        (root.birth === undefined ? options.rootExited : current.birth !== root.birth)
+          ? ({ reused: true } as const)
+          : ({ reused: false, processes: [] } as const)
+      )
+    )
+  }
+  const { pid } = family
+  return Effect.try({
+    try: () => {
+      const rows = native().ownedProcessFamily(
+        pid,
+        family.root === undefined ? null : packProcess(family.root),
+        options.rootExited,
+        packKnown(family.known)
+      )
+      return rows === null
+        ? ({ reused: true } as const)
+        : ({ reused: false, processes: decodeRows(rows) } as const)
+    },
+    catch: cause =>
+      new ProcessObservationLost({
+        message: `The process table could not be read: ${errorText(cause)}`,
+      }),
+  })
+}
+
 export const observeFamily = Effect.fnUntraced(function* <E>(
   family: TrackedFamily,
   options: {
@@ -168,3 +209,39 @@ export const observeFamily = Effect.fnUntraced(function* <E>(
     yield* options.report(processes).pipe(Effect.retry(transientRetry))
   return { ...family, known: processes, reported: signature }
 })
+
+export type {
+  ObservedFamilyProcess,
+  ObservedOutputFile,
+  ProcessFamilyInspection,
+} from './native.ts'
+
+export const inspectFamily = (
+  family: Pick<TrackedFamily, 'pid' | 'root' | 'known'>,
+  options: { readonly rootExited: boolean }
+): Effect.Effect<ProcessFamilyInspection, ProcessObservationLost> => {
+  const { pid } = family
+  if (pid === undefined)
+    return Effect.succeed({ processes: [], outputFiles: [] } satisfies ProcessFamilyInspection)
+  return Effect.try({
+    try: () =>
+      native().inspectProcessFamily(
+        pid,
+        family.root === undefined ? null : packProcess(family.root),
+        options.rootExited,
+        packKnown(family.known)
+      ),
+    catch: cause =>
+      new ProcessObservationLost({
+        message: `The process family could not be inspected: ${errorText(cause)}`,
+      }),
+  }).pipe(
+    Effect.filterOrFail(
+      (inspection): inspection is ProcessFamilyInspection => inspection !== null,
+      () =>
+        new ProcessObservationLost({
+          message: 'The process ID was reused; dev cannot confirm the processes stopped',
+        })
+    )
+  )
+}

@@ -4,66 +4,39 @@
 
 <h1 align="center">dev</h1>
 
-<p align="center">My personal agent distro built on top of <a href="https://github.com/earendil-works/pi">Pi</a>.</p>
+<p align="center">A local agent runtime for <a href="https://github.com/earendil-works/pi">Pi</a> — concurrent Git workspaces, in-process delegation, background work, and shared host capabilities.</p>
 
 ## Why I made this
 
-I wanted a terminal-first experience. I was a Hermes main, but I wanted to come back to the terminal, and its CLI was not that enjoyable. So I built the environment I wanted on Pi, which already owns inference, sessions and the TUI, and kept for myself only the parts Pi does not have.
+I wanted a terminal-first runtime built on Pi, which already owns inference, sessions, and the TUI, keeping only the parts Pi does not have:
 
-## What it does
+- **`workspace`** coordinates concurrent sessions and delegated writers on one Git repository, allocating and releasing disposable worktrees.
+- **`work`** runs background commands and in-process delegated Pi children with per-skill model dispatch and branch-aware outcome delivery.
+- **`read_url`** retrieves and extracts web pages, escalating to a shared authenticated Chrome profile copy when needed.
+- **Background compaction** prepares long-session summaries while work continues.
+- **`dev`** launches Pi with selectable guidance/skills profiles and keeps private state out of project Git repos.
 
-- **`dev`** opens Pi from the project you are working on, with a profile that selects guidance and skills, and keeps private state out of the project and out of Git. [launcher](docs/launcher.md)
-- **`work`** runs commands and delegated Pi children in the background, in separate processes, with version-controlled model dispatch and outcomes delivered back into the conversation. [work](docs/work.md), [dispatch](config/README.md)
-- **`workspace`** lets several sessions and their children write to one repository without overwriting each other, allocating worktrees when needed and releasing them once the work is delivered. [workspace](docs/workspace.md)
-- **`read_url`** gives the lead and children sourced page text, using an authenticated Chrome profile copy when needed. Pi's native codemode can compose reads in scripts. [read URL](docs/web-read.md)
-- **Background compaction** prepares long-session summaries while the lead and children keep working. [compaction](docs/compaction.md)
-
-The component map and decision-record index are in [ARCHITECTURE](docs/ARCHITECTURE.md). What dev trusts and what it does not protect: [SECURITY](SECURITY.md).
-
-## Use dev
+## Install and use
 
 Read [SECURITY](SECURITY.md) before installing.
-
-### Install
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/taekwondodev/dev/main/scripts/install.sh | sh
 ```
 
-dev starts with its default profile, `config/default-profiles.json`. To customize, write `profiles/manifest.json`. The format is in the [launcher guide](docs/launcher-profiles.md#profiles-and-resources).
-
-Delegated agents use your Pi default model. To choose models and effort per skill, write `profiles/crew-dispatch.json`; the [model settings guide](config/README.md) has the format.
-
-Then, from any Git project:
-
-```bash
-cd /path/to/your/project
-dev
-```
+From any Git project, run `dev` (see `dev --help` for all options, subcommands, and personal `profiles/manifest.json` / `profiles/crew-dispatch.json` shapes; never edit the defaults under `config/`).
 
 ## Documentation
 
-| Task                                                    | Start here                             |
-| ------------------------------------------------------- | -------------------------------------- |
-| Launch, select a profile or resume                      | [Launcher](docs/launcher.md)           |
-| Run background commands or delegate                     | [Work](docs/work.md)                   |
-| Inspect retained work and release worktrees             | [Workspace](docs/workspace.md)         |
-| Read documentation URLs, manage the Chrome profile copy | [Read URL](docs/web-read.md)           |
-| Understand long-session context handling                | [Compaction](docs/compaction.md)       |
-| Read private metrics, export charts or a conversation   | [Usage profile](docs/usage-profile.md) |
-| Upgrade Pi and dev's dependencies                       | [Upgrade](docs/upgrade.md)             |
-| Change dev's code                                       | [Development](docs/DEVELOPMENT.md)     |
-| Find components and decision records                    | [Architecture](docs/ARCHITECTURE.md)   |
-| Look up domain terms                                    | [CONTEXT](CONTEXT.md)                  |
-
-Agent contributors start from [AGENTS.md](AGENTS.md); the [security model](SECURITY.md) applies to every integration.
+- [SECURITY](SECURITY.md) and [Read URL security](docs/web-read-security.md): trust boundary and accepted limits
+- [Architecture](docs/ARCHITECTURE.md) and [GLOSSARY](GLOSSARY.md): ownership map, decision records, and domain terms
+- [Development](docs/DEVELOPMENT.md), [Private state](docs/private-state.md), and [Upgrade](docs/upgrade.md): contributor setup, recovery, and upgrades
+- [AGENTS.md](AGENTS.md): contributor agent instructions
 
 ## Performance
 
-Measured on my own use of dev, not on benchmarks: every lead and child session file in my data home, abandoned branches included. Each chart names its sample size and date range.
+Measured on my own sessions in my data home (abandoned branches included); tool success rate measures returned calls, not task correctness. Regenerate committed charts with `npm run profile -- --export docs/performance` (never commit private `<data-home>/usage/` reports or run `--conversations`/`--timeline` from an agent).
 
 <p align="center">
   <img src="docs/performance/usage.svg" alt="Lead cache-read share, tool calls without and with error across all sessions, mean children per lead session, p50 model latency and mean tool result size">
 </p>
-
-The [metric definitions](docs/usage-profile.md#read-the-results) explain what these charts establish, including why tool success is not task correctness. To regenerate the committed charts, follow [export for publication](docs/usage-profile.md#export-for-publication); private reports and drilldowns are not public exports.

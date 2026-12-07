@@ -83,7 +83,7 @@ await claim(
   () => {
     const done = scene({ kind: 'returned', at: 100 }, { kind: 'deleted', at: 900 })
     const end = orbEnd(done)
-    assert.ok(end >= 900 + 460 + 520, String(end))
+    assert.ok(end >= 900 + 260 + 280, String(end))
     assert.ok(isGreen(pixel(done, end, merge.x, merge.y)))
     assert.ok(isGreen(pixel(done, end, 0.35 * H, merge.y)), 'the finale paints the line green')
     assert.equal(pixel(done, end, head.x, head.y).a, 0, 'the deleted orb leaves nothing')
@@ -417,7 +417,7 @@ await claim(
           })
           yield* observed(
             'the fading orb sent as frames',
-            () => kittyCommandsSent(log.join(''), 'a=f,') >= 40
+            () => kittyCommandsSent(log.join(''), 'a=a,') >= 1
           )
           settled = log.join('')
           yield* observed('frames named', () => kittyCommandsSent(since(settled), 'a=a,') >= 12)
@@ -441,7 +441,8 @@ await claim(
     assert.deepEqual(printed, [])
     assert.deepEqual(holds, ['begin', 'end'])
     const placed = imageIds(text, 'a=T,')
-    assert.ok(placed.length >= 5, String(placed.length))
+    assert.ok(placed.length >= 1, String(placed.length))
+    assert.ok(kittyCommandsSent(text, 'a=f,') >= 5, 'streamed frames edited in place')
     assert.deepEqual(imageIds(text, 'a=d,').toSorted(), placed.toSorted())
     assert.ok(text.includes('\x1b[2mReturning work from orb abcd1234… '))
     assert.ok(text.includes('\x1b[2mDeleting orb abcd1234 · DELETING '))

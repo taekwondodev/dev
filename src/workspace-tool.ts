@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
-import { lstatSync, mkdirSync, realpathSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
+import { constants, realpathSync } from 'node:fs'
+import { open } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import type { ExtensionContext, ToolDefinition } from '@earendil-works/pi-coding-agent'
 import * as Cause from 'effect/Cause'
@@ -10,9 +10,9 @@ import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
 import type * as JsonSchema from 'effect/JsonSchema'
 import * as Layer from 'effect/Layer'
-import * as Option from 'effect/Option'
 import * as Result from 'effect/Result'
 import * as Schema from 'effect/Schema'
+import * as Semaphore from 'effect/Semaphore'
 import { commandRunner, type RunCommand } from './command.ts'
 import { errorText } from './error-text.ts'
 import { resumeCandidates, checkoutInspectionFailedText } from './workspace-command.ts'
@@ -20,9 +20,11 @@ import { authorityPaths, taskArtifactsPath } from './workspace-authority-root.ts
 import {
   AbsolutePath,
   GitHubRepositorySchema,
+  GitRefOperand,
   RelativeFilePath,
   TaskTargetSchema,
   WorkspaceId,
+  type IsolateTarget,
   type PublicationReference,
   type PublicationRoot,
   type WorkspaceAttachment,
@@ -30,12 +32,19 @@ import {
   type WorkspaceLifecycle,
   type WorkspaceView,
 } from './workspace-domain.ts'
-import { sensitiveName, sha256Hex } from './workspace-evidence.ts'
 import { SWITCH_REQUESTED, switchNotRequested, type SwitchRequest } from './workspace-model-text.ts'
 import { agentNextText } from './workspace-labels.ts'
-import { isWithin } from './workspace-paths.ts'
-import { GIT_TIMEOUT_MS, gitArguments, gitEnvironment } from './workspace-git.ts'
-import { newId } from './workspace-platform.ts'
+import { GIT_TIMEOUT_MS, gitArguments, gitEnvironment } from './workspace-git-env.ts'
+import { readDirectHeadCommit } from './workspace-git-metadata.ts'
+import { gitExecutable } from './workspace-git.ts'
+import {
+  hasErrorCode,
+  isWithin,
+  newId,
+  privateDirectory,
+  sensitiveName,
+  sha256Hex,
+} from './workspace-platform.ts'
 
 const isRelativeFile = Schema.is(RelativeFilePath)
 const isAbsolutePath = Schema.is(AbsolutePath)
@@ -43,6 +52,9 @@ const isAbsolutePath = Schema.is(AbsolutePath)
 const InputFields = {
   taskId: WorkspaceId,
   workspaceId: WorkspaceId,
+  branch: GitRefOperand,
+  newBranch: GitRefOperand,
+  from: GitRefOperand,
   target: TaskTargetSchema,
   path: Schema.String.check(
     Schema.makeFilter(value =>
@@ -65,6 +77,18 @@ export const WorkspaceToolInputSchema = Schema.Union([
     workspaceId: Schema.optional(InputFields.workspaceId),
   }),
   Schema.Struct({
+    action: Schema.Literal('isolate'),
+    branch: Schema.optional(InputFields.branch),
+    newBranch: Schema.optional(InputFields.newBranch),
+    from: Schema.optional(InputFields.from),
+  }).check(
+    Schema.makeFilter(value =>
+      value.branch !== undefined && (value.newBranch !== undefined || value.from !== undefined)
+        ? 'cannot combine branch with newBranch or from'
+        : undefined
+    )
+  ),
+  Schema.Struct({
     action: Schema.Literal('set-target'),
     taskId: Schema.optional(InputFields.taskId),
     target: InputFields.target,
@@ -80,9 +104,12 @@ export const WorkspaceToolInputSchema = Schema.Union([
 type WorkspaceToolInput = typeof WorkspaceToolInputSchema.Type
 
 const ToolParametersSchema = Schema.Struct({
-  action: Schema.Literals(['resume', 'set-target', 'record-publication', 'artifacts']),
+  action: Schema.Literals(['resume', 'isolate', 'set-target', 'record-publication', 'artifacts']),
   taskId: Schema.optionalKey(InputFields.taskId),
   workspaceId: Schema.optionalKey(InputFields.workspaceId),
+  branch: Schema.optionalKey(InputFields.branch),
+  newBranch: Schema.optionalKey(InputFields.newBranch),
+  from: Schema.optionalKey(InputFields.from),
   target: Schema.optionalKey(InputFields.target),
   path: Schema.optionalKey(InputFields.path),
   destination: Schema.optionalKey(InputFields.destination),
@@ -92,6 +119,11 @@ const fieldDescriptions: { readonly [Field in keyof typeof InputFields]: string 
   taskId:
     "Saved task ID. Required for resume; set-target and record-publication default to this conversation's task.",
   workspaceId: 'resume only: checkout ID, required if several are paused.',
+  branch:
+    'isolate only: existing local branch to check out directly in the new worktree. Cannot be combined with newBranch or from.',
+  newBranch:
+    'isolate only: new local branch to create and check out in the new worktree, starting at from (or current HEAD). Cannot be combined with branch.',
+  from: 'isolate only: commit or ref (such as origin/main) to start from, used with newBranch or alone for a detached worktree. Cannot be combined with branch.',
   target:
     'set-target only, required: a destination of kind local, remote or github with a full ref like refs/heads/main, not a bare branch. github also accepts a source repository and PR number.',
   path: 'record-publication only, required: published file, relative to the checkout or absolute inside the folder returned by artifacts.',
@@ -226,18 +258,24 @@ const readAttachment = (url: string) =>
   })
 
 const readHead = (cwd: string): Effect.Effect<string, WorkspaceToolError> =>
-  Effect.callback<string, WorkspaceToolError>((resume, signal) => {
-    execFile(
-      'git',
-      gitArguments(['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']),
-      { cwd, encoding: 'utf8', timeout: GIT_TIMEOUT_MS, env: gitEnvironment(), signal },
-      (error, stdout) => {
-        if (error === null) resume(Effect.succeed(stdout.trim()))
-        else if (error.code === 1) resume(Effect.succeed(''))
-        else resume(Effect.fail(refuse(`Could not read checkout HEAD: ${errorText(error)}`)))
-      }
-    )
+  Effect.suspend(() => {
+    const direct = readDirectHeadCommit(cwd)
+    if (direct !== undefined) return Effect.succeed(direct)
+    return Effect.callback<string, WorkspaceToolError>((resume, signal) => {
+      execFile(
+        gitExecutable(),
+        gitArguments(['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']),
+        { cwd, encoding: 'utf8', timeout: GIT_TIMEOUT_MS, env: gitEnvironment(), signal },
+        (error, stdout) => {
+          if (error === null) resume(Effect.succeed(stdout.trim()))
+          else if (error.code === 1) resume(Effect.succeed(''))
+          else resume(Effect.fail(refuse(`Could not read checkout HEAD: ${errorText(error)}`)))
+        }
+      )
+    })
   })
+
+const ATTACHMENT_CONCURRENCY = 4
 
 const ATTACHMENT_URL =
   /https:\/\/(?:github\.com\/(?:user-attachments\/assets|[^\s/]+\/[^\s/]+\/assets)\/[^\s)"'<>]+|user-images\.githubusercontent\.com\/[^\s)"'<>]+|private-user-images\.githubusercontent\.com\/[^\s)"'<>]+)/g
@@ -285,12 +323,15 @@ export class PublicationDestinations extends Context.Service<
   )
 }
 
+export type ToolSwitchOrigin = 'tool-resume' | 'tool-isolate' | 'tool-artifacts'
+
 export interface WorkspaceToolOptions {
   readonly lifecycle: WorkspaceLifecycle
   readonly attachment: () => WorkspaceAttachment
   readonly runPromise: <A>(effect: Effect.Effect<A, never, PublicationDestinations>) => Promise<A>
-  readonly requestResume: (
+  readonly requestSwitch: (
     handoff: WorkspaceHandoff,
+    origin: ToolSwitchOrigin,
     source: WorkspaceAttachment,
     context: ExtensionContext
   ) => SwitchRequest
@@ -306,26 +347,12 @@ interface ToolReply {
 }
 
 export const WORKSPACE_TOOL_DESCRIPTION =
-  "Manage this conversation's checkout and task. artifacts returns a folder outside Git for PR text, reports, logs or notes. Dev first checks permission to write, and deletes the folder when the last checkout kept for the task is freed or removed. resume asks dev to switch to a paused checkout at turn end; dev reports where this conversation works once the switch completes. set-target sets the destination branch instead of inferring it from origin. record-publication verifies a file already posted to a GitHub issue or PR (complete text or an exact uploaded file), and saves the proof. Nothing is uploaded or released. Dev checks for automatic cleanup at quit or before creating a worktree."
+  "Manage this conversation's checkout and task. isolate moves this conversation into its own new worktree at turn end without copying uncommitted files; pass branch for an existing local branch, newBranch (with optional from) to create a branch, or from alone to detach there. artifacts returns a folder outside Git for PR text, reports, logs or notes; if dev must switch checkouts first, it creates the folder once the switch completes and reports its path there. Dev deletes the folder when the last checkout kept for the task is freed or removed. resume asks dev to switch to a paused checkout at turn end; dev reports where this conversation works once the switch completes. set-target sets the destination branch instead of inferring it from origin. record-publication verifies a file already posted to a GitHub issue or PR (complete text or an exact uploaded file), and saves the proof. Nothing is uploaded or released. Dev checks for automatic cleanup at quit or before creating a worktree."
 
 const selectedArtifactUnreadableText = (path: string, cause: unknown): string =>
   `Selected artifact is unreadable: ${path} (${errorText(cause)})`
 
 export const makeWorkspaceTool = (options: WorkspaceToolOptions): ToolDefinition => {
-  const boundWorkspace = Effect.fnUntraced(function* (requestedTaskId: WorkspaceId | undefined) {
-    const { binding } = options.attachment()
-    const taskId = requestedTaskId ?? binding.taskId
-    if (taskId === undefined)
-      return yield* refuse(
-        'This conversation gets a task when dev first allows a write. Pass taskId to select another task.'
-      )
-    const views = yield* options.lifecycle
-      .inspect({ taskId })
-      .pipe(Effect.mapError(error => refuse(checkoutInspectionFailedText(error.message))))
-    const view = views.find(item => item.workspaceId === binding.workspaceId)
-    return { taskId, binding, view, views }
-  })
-
   const resume = Effect.fnUntraced(function* (
     input: Extract<WorkspaceToolInput, { readonly action: 'resume' }>,
     context: ExtensionContext
@@ -368,7 +395,7 @@ export const makeWorkspaceTool = (options: WorkspaceToolOptions): ToolDefinition
     const handoff = yield* attachment
       .select(candidate.selection)
       .pipe(Effect.mapError(error => refuse(`Could not switch checkouts: ${error.message}`)))
-    const request = options.requestResume(handoff, attachment, context)
+    const request = options.requestSwitch(handoff, 'tool-resume', attachment, context)
     if (request !== 'requested') return yield* refuse(switchNotRequested(request))
     const value = {
       resumed: 'requested',
@@ -386,13 +413,61 @@ export const makeWorkspaceTool = (options: WorkspaceToolOptions): ToolDefinition
     }
   })
 
+  const isolate = Effect.fnUntraced(function* (
+    input: Extract<WorkspaceToolInput, { readonly action: 'isolate' }>,
+    context: ExtensionContext
+  ) {
+    const attachment = options.attachment()
+    const declined = options.declinedSwitch(attachment)
+    if (declined !== undefined) return yield* refuse(switchNotRequested(declined))
+    const target: IsolateTarget = {
+      ...(input.branch === undefined ? {} : { branch: input.branch }),
+      ...(input.newBranch === undefined ? {} : { newBranch: input.newBranch }),
+      ...(input.from === undefined ? {} : { from: input.from }),
+    }
+    const result = yield* attachment
+      .isolate(Object.keys(target).length === 0 ? undefined : target)
+      .pipe(Effect.mapError(error => refuse(`Could not isolate checkout: ${error.message}`)))
+    if (result.kind === 'already-isolated') {
+      const value = {
+        isolated: 'already-isolated',
+        path: result.path,
+        ...(result.head === undefined ? {} : { head: result.head }),
+      }
+      return {
+        value,
+        model: {
+          ...value,
+          note: 'This conversation already uses its own isolated worktree; run git switch here directly if you need another branch.',
+        },
+        terminate: false,
+      }
+    }
+    const request = options.requestSwitch(result.handoff, 'tool-isolate', attachment, context)
+    if (request !== 'requested') return yield* refuse(switchNotRequested(request))
+    const value = {
+      isolated: 'requested',
+      workspaceId: result.handoff.target.workspaceId,
+      path: result.handoff.target.cwd,
+      ...(result.handoff.head === undefined ? {} : { head: result.handoff.head }),
+    }
+    return {
+      value,
+      model: {
+        ...value,
+        note: `${SWITCH_REQUESTED} No other calls run meanwhile.`,
+      },
+      terminate: true,
+    }
+  })
+
   const artifacts = Effect.fnUntraced(function* (context: ExtensionContext) {
     const attachment = options.attachment()
     const admitted = yield* attachment
       .authorize({ kind: 'write', cwd: attachment.binding.cwd })
       .pipe(Effect.mapError(error => refuse(`No permission to write: ${error.message}`)))
     if (admitted.kind === 'handoff') {
-      const request = options.requestResume(admitted.handoff, attachment, context)
+      const request = options.requestSwitch(admitted.handoff, 'tool-artifacts', attachment, context)
       if (request !== 'requested')
         return yield* refuse(
           `No directory was created: ${admitted.handoff.reason}. ${switchNotRequested(request)}`
@@ -402,16 +477,20 @@ export const makeWorkspaceTool = (options: WorkspaceToolOptions): ToolDefinition
         value,
         model: {
           ...value,
-          note: `No directory was created. ${SWITCH_REQUESTED} Once it does, call artifacts again there if the folder is still needed.`,
+          note: `${SWITCH_REQUESTED} Dev creates the task folder once the switch completes and reports its path there.`,
         },
         terminate: true,
       }
     }
     const { taskId } = admitted.grant
     if (taskId === undefined) return yield* refuse('Dev could not find a task for this write')
-    const path = taskArtifactsPath(authorityPaths(options.lifecycle.root), taskId)
+    const paths = authorityPaths(options.lifecycle.root)
+    const path = taskArtifactsPath(paths, taskId)
     yield* Effect.try({
-      try: () => mkdirSync(path, { recursive: true, mode: 0o700 }),
+      try: () => {
+        privateDirectory(paths.artifacts, true)
+        privateDirectory(path, true)
+      },
       catch: cause => refuse(`Could not create the task folder: ${errorText(cause)}`),
     })
     return {
@@ -424,7 +503,12 @@ export const makeWorkspaceTool = (options: WorkspaceToolOptions): ToolDefinition
   const setTarget = Effect.fnUntraced(function* (
     input: Extract<WorkspaceToolInput, { readonly action: 'set-target' }>
   ) {
-    const { taskId } = yield* boundWorkspace(input.taskId)
+    const { binding } = options.attachment()
+    const taskId = input.taskId ?? binding.taskId
+    if (taskId === undefined)
+      return yield* refuse(
+        'This conversation gets a task when dev first allows a write. Pass taskId to select another task.'
+      )
     yield* options.lifecycle
       .recordTarget({ taskId, target: input.target })
       .pipe(
@@ -437,7 +521,16 @@ export const makeWorkspaceTool = (options: WorkspaceToolOptions): ToolDefinition
   const recordPublication = Effect.fnUntraced(function* (
     input: Extract<WorkspaceToolInput, { readonly action: 'record-publication' }>
   ) {
-    const { taskId, binding, view } = yield* boundWorkspace(input.taskId)
+    const { binding } = options.attachment()
+    const taskId = input.taskId ?? binding.taskId
+    if (taskId === undefined)
+      return yield* refuse(
+        'This conversation gets a task when dev first allows a write. Pass taskId to select another task.'
+      )
+    const views = yield* options.lifecycle
+      .inspect({ taskId })
+      .pipe(Effect.mapError(error => refuse(checkoutInspectionFailedText(error.message))))
+    const view = views.find(item => item.workspaceId === binding.workspaceId)
     if (view === undefined)
       return yield* refuse(
         `Checkout ${binding.workspaceId} is not held for task ${taskId}. Use a checkout of that task.`
@@ -476,37 +569,90 @@ export const makeWorkspaceTool = (options: WorkspaceToolOptions): ToolDefinition
           `Selected artifact must be reached without links outside the checkout: ${input.path}`
         )
     }
-    const info = yield* Effect.try({
-      try: () => lstatSync(absolute),
-      catch: cause => refuse(selectedArtifactUnreadableText(input.path, cause)),
-    })
-    if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1)
-      return yield* refuse(`Selected artifact must be a regular file without links: ${input.path}`)
     if (sensitiveName(relativePath))
       return yield* refuse(
         `File name looks sensitive; dev won't mark it safe to delete: ${input.path}`
       )
     const bytes = yield* Effect.tryPromise({
-      try: signal => readFile(absolute, { signal }),
-      catch: cause => refuse(`Selected artifact could not be read: ${errorText(cause)}`),
+      try: async signal => {
+        const handle = await open(
+          absolute,
+          constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+        )
+        try {
+          const info = await handle.stat()
+          if (!info.isFile() || info.nlink !== 1)
+            throw refuse(`Selected artifact must be a regular file without links: ${input.path}`)
+          if (info.size > MAX_ATTACHMENT_BYTES)
+            throw refuse(
+              `Selected artifact is larger than the ${MAX_ATTACHMENT_BYTES} byte limit: ${input.path}`
+            )
+          const chunks: Buffer[] = []
+          let total = 0
+          const chunk = Buffer.allocUnsafe(64 * 1024)
+          for (;;) {
+            if (signal.aborted) throw refuse('The tool call was cancelled')
+            const remaining = MAX_ATTACHMENT_BYTES + 1 - total
+            const toRead = Math.min(chunk.byteLength, remaining)
+            const { bytesRead } = await handle.read(chunk, 0, toRead, total)
+            if (bytesRead === 0) break
+            total += bytesRead
+            if (total > MAX_ATTACHMENT_BYTES)
+              throw refuse(
+                `Selected artifact is larger than the ${MAX_ATTACHMENT_BYTES} byte limit: ${input.path}`
+              )
+            chunks.push(Buffer.from(chunk.subarray(0, bytesRead)))
+          }
+          return Buffer.concat(chunks, total)
+        } finally {
+          try {
+            await handle.close()
+          } catch {}
+        }
+      },
+      catch: cause => {
+        if (cause instanceof WorkspaceToolError) return cause
+        if (hasErrorCode(cause, 'ELOOP'))
+          return refuse(`Selected artifact must be a regular file without links: ${input.path}`)
+        return refuse(`Selected artifact could not be read: ${errorText(cause)}`)
+      },
     })
     const digest = sha256Hex(bytes)
     const destinations = yield* PublicationDestinations
-    const destination = yield* destinations.body(
-      input.destination.repository,
-      input.destination.number,
-      input.destination.commentId
+    const [destination, headExit] = yield* Effect.all(
+      [
+        destinations.body(
+          input.destination.repository,
+          input.destination.number,
+          input.destination.commentId
+        ),
+        Effect.exit(readHead(view.path)),
+      ],
+      { concurrency: 2 }
     )
     const text = utf8Text(bytes)
     let readBack: PublicationReference['destination']['readBack'] | undefined
     if (text !== undefined && containsWholeLines(destination.body, text)) readBack = 'text-in-body'
     else {
       const urls = [...new Set(destination.body.match(ATTACHMENT_URL) ?? [])]
-      for (const url of urls) {
-        const fetched = yield* Effect.option(destinations.attachment(url))
-        if (Option.isSome(fetched) && sha256Hex(fetched.value) === digest) {
-          readBack = 'attachment-sha256'
-          break
+      const [firstUrl] = urls
+      if (firstUrl !== undefined) {
+        const match = (url: string) =>
+          destinations.attachment(url).pipe(
+            Effect.mapError(() => 'no-match' as const),
+            Effect.flatMap(fetched =>
+              sha256Hex(fetched) === digest
+                ? Effect.succeed('attachment-sha256' as const)
+                : Effect.fail('no-match' as const)
+            )
+          )
+        if (urls.length === 1) {
+          readBack = yield* match(firstUrl).pipe(Effect.orElseSucceed(() => undefined))
+        } else {
+          const permits = yield* Semaphore.make(ATTACHMENT_CONCURRENCY)
+          readBack = yield* Effect.raceAll(
+            urls.map(url => permits.withPermits(1)(match(url)))
+          ).pipe(Effect.orElseSucceed(() => undefined))
         }
       }
     }
@@ -514,7 +660,7 @@ export const makeWorkspaceTool = (options: WorkspaceToolOptions): ToolDefinition
       return yield* refuse(
         `${destination.url} lacks the complete text or exact uploaded file for ${input.path} (${bytes.byteLength} bytes, SHA-256 ${digest.slice(0, 12)}). Publish the file there first; dev uploads nothing.`
       )
-    const head = yield* readHead(view.path)
+    const head = yield* headExit
     const reference: PublicationReference = {
       id: newId(),
       taskId,
@@ -557,7 +703,8 @@ export const makeWorkspaceTool = (options: WorkspaceToolOptions): ToolDefinition
     label: 'Workspace',
     description: WORKSPACE_TOOL_DESCRIPTION,
     parameters: workspaceToolParameters,
-    async execute(_toolCallId, input, _signal, _onUpdate, context) {
+    async execute(_toolCallId, input, signal, _onUpdate, context) {
+      if (signal?.aborted) throw new Error('The tool call was cancelled')
       const run: Effect.Effect<ToolReply, WorkspaceToolError, PublicationDestinations> =
         decodeInput(input, {
           onExcessProperty: 'error',
@@ -568,6 +715,8 @@ export const makeWorkspaceTool = (options: WorkspaceToolOptions): ToolDefinition
               switch (decoded.action) {
                 case 'resume':
                   return resume(decoded, context)
+                case 'isolate':
+                  return isolate(decoded, context)
                 case 'set-target':
                   return setTarget(decoded)
                 case 'record-publication':
@@ -578,7 +727,25 @@ export const makeWorkspaceTool = (options: WorkspaceToolOptions): ToolDefinition
             }
           )
         )
-      const outcome = await options.runPromise(Effect.exit(run))
+      const outcome = await options.runPromise(
+        Effect.exit(
+          signal === undefined
+            ? run
+            : Effect.raceFirst(
+                run,
+                Effect.callback<never, WorkspaceToolError>(resumeEffect => {
+                  const onAbort = () =>
+                    resumeEffect(Effect.fail(refuse('The tool call was cancelled')))
+                  if (signal.aborted) {
+                    onAbort()
+                    return Effect.void
+                  }
+                  signal.addEventListener('abort', onAbort, { once: true })
+                  return Effect.sync(() => signal.removeEventListener('abort', onAbort))
+                })
+              )
+        )
+      )
       if (Exit.isSuccess(outcome))
         return {
           content: [{ type: 'text', text: JSON.stringify(outcome.value.model) }],

@@ -4,6 +4,7 @@ import { resolve } from 'node:path'
 import {
   allocateDelegatedWorkspace,
   isolateContendedWriter,
+  isolateLeadWorkspace,
   type AllocationSweep,
 } from './workspace-allocation.ts'
 import {
@@ -33,6 +34,8 @@ import {
   WorkspaceError,
   sameExecution,
   sameGrant,
+  type IsolateResult,
+  type IsolateTarget,
   type PausedAuthorization,
   type PausedTask,
   type PausedTaskDecision,
@@ -106,7 +109,7 @@ interface CurrentSourceIdentity {
   readonly git: GitWorkspaceIdentity
 }
 
-const currentSourceIdentity = (
+export const currentSourceIdentity = (
   authority: WorkspaceAuthority,
   state: ConversationState
 ): CurrentSourceIdentity => {
@@ -351,6 +354,31 @@ export const authorizeWriter = (
     }
   })
 
+export const isolateWorkspace = (
+  authority: WorkspaceAuthority,
+  attachment: AttachmentHandle,
+  target: IsolateTarget | undefined,
+  sweep: AllocationSweep
+): IsolateResult => {
+  assertAdmitting(authority, attachment)
+  const identity = currentSourceIdentity(authority, attachment.state)
+  const needsHead =
+    identity.workspace.origin !== 'managed' &&
+    target?.branch === undefined &&
+    target?.from === undefined
+  const git: GitWorkspace = needsHead
+    ? validateWorkspace(authority, identity.workspace)
+    : { ...identity.git, head: '' }
+  return isolateLeadWorkspace(
+    authority,
+    attachment.state,
+    { ...identity, git },
+    identity.binding.taskId ?? newId(),
+    target,
+    sweep
+  )
+}
+
 export const authorizeScopedWithin = (
   authority: WorkspaceAuthority,
   attachment: AttachmentHandle,
@@ -377,6 +405,17 @@ type OrdinaryOperation = Exclude<
   WorkspaceOperation,
   { readonly kind: 'native-file-write' | 'orb-return' | 'opaque' | 'leaf-read' }
 >
+
+const resolveOperationCwd = (
+  operationCwd: string | undefined,
+  bindingCwd: string,
+  workspacePath: string
+): string => {
+  if (operationCwd === undefined) return bindingCwd
+  const rawCwd = resolve(operationCwd)
+  if (rawCwd === workspacePath) return workspacePath
+  return realpathSync.native(rawCwd)
+}
 
 const admit = <Reply>(
   authority: WorkspaceAuthority,
@@ -411,8 +450,7 @@ const admit = <Reply>(
     (operation.kind === 'write' && attachment.state.writeGrant !== undefined)
   ) {
     const fast = currentSourceIdentity(authority, attachment.state)
-    const cwd =
-      operation.cwd === undefined ? fast.binding.cwd : realpathSync(resolve(operation.cwd))
+    const cwd = resolveOperationCwd(operation.cwd, fast.binding.cwd, fast.workspace.path)
     if (operation.kind === 'read' && isWithin(fast.workspace.path, cwd)) {
       const ready = authorizeRead(
         authority,
@@ -465,8 +503,7 @@ const admitFrom = <Reply>(
   onHeld: OnHeldCheckout<Reply>
 ): WorkspaceAuthorization | Reply => {
   const { state } = attachment
-  const cwd =
-    operation.cwd === undefined ? source.binding.cwd : realpathSync(resolve(operation.cwd))
+  const cwd = resolveOperationCwd(operation.cwd, source.binding.cwd, source.workspace.path)
   if (operation.kind === 'foreign-write') {
     assertForeignWriteScope(authority, attachment, cwd, operation.caller)
     const foreign = foreignSource(authority, cwd)
@@ -868,48 +905,33 @@ const authorizeScoped = (
   const withinLease = state.leases.get(within.useId)
   if (withinLease === undefined || withinLease.released || !sameGrant(withinLease.grant, within))
     requireReview('No current permission in this conversation')
-  const cwd = realpathSync(resolve(operation.cwd ?? within.cwd))
-  let workspace: WorkspaceRecord
-  let kind: LeaseKind
-  let use: UseRecord
-  if (observed === undefined) {
-    const prechecked = inDb(authority, withinLease.repositoryId, db =>
-      checkWithinGrantInDb(db, withinLease, within)
-    )
-    validateWorkspaceIdentity(authority, prechecked.workspace)
-    if (within.access !== 'write') blocked('Read-only access does not allow writes')
-    ;({ workspace } = prechecked)
-    ;({ kind, use } = buildScopedUse(authority, state, workspace, prechecked.use, operation, cwd))
-    inDb(authority, withinLease.repositoryId, db =>
-      transaction(db, () => {
-        const currentWithin = getUse(db, prechecked.use.id)
-        if (
-          currentWithin === undefined ||
-          currentWithin.workspaceId !== workspace.id ||
-          currentWithin.bindingRevision !== prechecked.use.bindingRevision ||
-          currentWithin.acquisitionId !== prechecked.use.acquisitionId ||
-          currentWithin.reservationId !== prechecked.use.reservationId ||
-          currentWithin.taskId !== prechecked.use.taskId ||
-          currentWithin.access !== within.access ||
-          currentWithin.stage !== 'authorized'
-        )
-          requireReview('Checkout permission changed before the operation')
-        putUse(db, use)
-      })
-    )
-  } else {
-    const committed = inDb(authority, withinLease.repositoryId, db =>
-      transaction(db, () => {
-        const fenced = checkWithinGrantInDb(db, withinLease, within)
-        validateWorkspaceIdentity(authority, fenced.workspace, observed)
-        if (within.access !== 'write') blocked('Read-only access does not allow writes')
-        const built = buildScopedUse(authority, state, fenced.workspace, fenced.use, operation, cwd)
-        putUse(db, built.use)
-        return { workspace: fenced.workspace, ...built }
-      })
-    )
-    ;({ workspace, kind, use } = committed)
-  }
+  const rawCwd = resolve(operation.cwd ?? within.cwd)
+  const cwd =
+    rawCwd === within.cwd && within.cwd === withinLease.grant.checkout
+      ? within.cwd
+      : realpathSync.native(rawCwd)
+  const prechecked = inDb(authority, withinLease.repositoryId, db =>
+    checkWithinGrantInDb(db, withinLease, within)
+  )
+  validateWorkspaceIdentity(authority, prechecked.workspace, observed)
+  if (within.access !== 'write') blocked('Read-only access does not allow writes')
+  const { workspace } = prechecked
+  const { kind, use } = buildScopedUse(authority, state, workspace, prechecked.use, operation, cwd)
+  inDb(authority, withinLease.repositoryId, db =>
+    transaction(db, () => {
+      const current = checkWithinGrantInDb(db, withinLease, within)
+      if (
+        current.workspace.id !== workspace.id ||
+        current.use.id !== prechecked.use.id ||
+        current.use.bindingRevision !== prechecked.use.bindingRevision ||
+        current.use.acquisitionId !== prechecked.use.acquisitionId ||
+        current.use.reservationId !== prechecked.use.reservationId ||
+        current.use.taskId !== prechecked.use.taskId
+      )
+        requireReview('Checkout permission changed before the operation')
+      putUse(db, use)
+    })
+  )
   const grant = toGrant(authority, withinLease.repositoryId, workspace, use, cwd, 'write')
   state.leases.set(use.id, {
     ...kind,
@@ -1112,26 +1134,30 @@ const grantRecords = (
   authority: WorkspaceAuthority,
   state: ConversationState,
   grant: WorkspaceGrant
-): { readonly lease: GrantLease; readonly workspace: WorkspaceRecord } => {
+): {
+  readonly lease: GrantLease
+  readonly workspace: WorkspaceRecord
+  readonly use: UseRecord
+} => {
   if (grant.namespaceId !== authority.initialize())
     requireReview('Permission came from different dev storage')
   const lease = state.leases.get(grant.useId)
   if (lease === undefined || lease.released || !sameGrant(lease.grant, grant))
     requireReview('No current permission in this conversation')
   const scoped = isScoped(lease) ? lease : undefined
-  const workspace = inDb(authority, grant.repositoryId, db => {
-    const fenced = fencedUse(db, grant, 'Dev lost the record of this checkout permission')
+  const fenced = inDb(authority, grant.repositoryId, db => {
+    const row = fencedUse(db, grant, 'Dev lost the record of this checkout permission')
     if (
-      !matchesGrant(fenced.use, grant) ||
-      fenced.use.effect !== scoped?.kind ||
-      fenced.use.withinUseId !== scoped?.withinUseId
+      !matchesGrant(row.use, grant) ||
+      row.use.effect !== scoped?.kind ||
+      row.use.withinUseId !== scoped?.withinUseId
     )
       requireReview('Permission no longer matches checkout use')
     if (!holdsCurrentAcquisition(db, grant))
       requireReview('This run no longer has permission to write')
-    return fenced.workspace
+    return row
   })
-  return { lease, workspace }
+  return { lease, workspace: fenced.workspace, use: fenced.use }
 }
 
 export const validateGrant = (
@@ -1186,7 +1212,7 @@ export const validateDurableGrant = (
     requireReview('Working directory is outside the permitted checkout')
   let actualCwd: string
   try {
-    actualCwd = realpathSync(grant.cwd)
+    actualCwd = realpathSync.native(grant.cwd)
   } catch {
     return requireReview(`Permitted working directory unavailable: ${grant.cwd}`)
   }
@@ -1231,7 +1257,7 @@ const recordExecutionFact = (
     ['launch-intent', 'spawned', 'started', 'operation-started'].includes(fact.kind)
   )
     blocked('No operation can start while switching checkouts')
-  const { lease, workspace } = grantRecords(authority, state, grant)
+  const { lease, workspace, use } = grantRecords(authority, state, grant)
   if (confirmsCheckout(fact)) validateWorkspaceIdentity(authority, workspace)
   if (isScoped(lease)) {
     const owners = state.leaseAttachments.get(lease.useId)
@@ -1240,7 +1266,7 @@ const recordExecutionFact = (
   }
   if (lease.kind === 'ordinary') invalid('No permission for this operation')
   if (lease.kind === 'native-file-write' || lease.kind === 'orb-return') {
-    reportScopedOperation(authority, lease, fact)
+    reportScopedOperation(authority, lease, fact, use, workspace)
     return {}
   }
   if (fact.kind === 'operation-started' || fact.kind === 'operation-completed')
@@ -1262,30 +1288,45 @@ const recordExecutionFact = (
             invalid('Launch does not match the permitted operation')
           if (current.stage !== 'authorized')
             requireReview(`Cannot record a planned launch after ${checkoutUseStage(current.stage)}`)
-          saveUse(db, {
-            ...current,
-            stage: 'launch-intent',
-            revision: current.revision + 1,
-            updatedAt,
-          })
+          saveUse(
+            db,
+            {
+              ...current,
+              stage: 'launch-intent',
+              revision: current.revision + 1,
+              updatedAt,
+            },
+            current
+          )
           return false
         }
         case 'spawned': {
           if (current.stage !== 'launch-intent')
             requireReview(`Cannot record process identity after ${checkoutUseStage(current.stage)}`)
-          saveUse(db, {
-            ...current,
-            stage: 'spawned',
-            processes: [fact.process],
-            revision: current.revision + 1,
-            updatedAt,
-          })
+          saveUse(
+            db,
+            {
+              ...current,
+              stage: 'spawned',
+              processes: [fact.process],
+              revision: current.revision + 1,
+              updatedAt,
+            },
+            current
+          )
           return false
         }
         case 'started': {
-          if (current.stage !== 'spawned')
+          if (
+            current.stage !== 'spawned' &&
+            !(fact.inProcess === true && current.stage === 'launch-intent')
+          )
             requireReview(`Dev must verify the process before letting code run`)
-          saveUse(db, { ...current, stage: 'started', revision: current.revision + 1, updatedAt })
+          saveUse(
+            db,
+            { ...current, stage: 'started', revision: current.revision + 1, updatedAt },
+            current
+          )
           return false
         }
         case 'observed': {
@@ -1293,23 +1334,31 @@ const recordExecutionFact = (
             requireReview(
               `Cannot record a process observation after ${checkoutUseStage(current.stage)}`
             )
-          saveUse(db, {
-            ...current,
-            stage: 'observed',
-            processes: fact.processes,
-            revision: current.revision + 1,
-            updatedAt,
-          })
+          saveUse(
+            db,
+            {
+              ...current,
+              stage: 'observed',
+              processes: fact.processes,
+              revision: current.revision + 1,
+              updatedAt,
+            },
+            current
+          )
           return false
         }
         case 'unknown': {
-          saveUse(db, {
-            ...current,
-            stage: 'unknown',
-            reason: fact.reason,
-            revision: current.revision + 1,
-            updatedAt,
-          })
+          saveUse(
+            db,
+            {
+              ...current,
+              stage: 'unknown',
+              reason: fact.reason,
+              revision: current.revision + 1,
+              updatedAt,
+            },
+            current
+          )
           return false
         }
         case 'launch-failed': {
@@ -1317,13 +1366,17 @@ const recordExecutionFact = (
             requireReview(
               `A launch cannot be reported failed after ${checkoutUseStage(current.stage)}`
             )
-          saveUse(db, {
-            ...current,
-            stage: 'quiescent',
-            reason: `launch-failed: ${fact.reason}`,
-            revision: current.revision + 1,
-            updatedAt,
-          })
+          saveUse(
+            db,
+            {
+              ...current,
+              stage: 'quiescent',
+              reason: `launch-failed: ${fact.reason}`,
+              revision: current.revision + 1,
+              updatedAt,
+            },
+            current
+          )
           return true
         }
         case 'quiescent': {
@@ -1332,25 +1385,33 @@ const recordExecutionFact = (
               requireReview(
                 `Cannot record a process observation after ${checkoutUseStage(current.stage)}`
               )
-            saveUse(db, {
-              ...current,
-              stage: 'quiescent',
-              processes: [],
-              reason: fact.reason,
-              revision: current.revision + 1,
-              updatedAt,
-            })
+            saveUse(
+              db,
+              {
+                ...current,
+                stage: 'quiescent',
+                processes: [],
+                reason: fact.reason,
+                revision: current.revision + 1,
+                updatedAt,
+              },
+              current
+            )
             return true
           }
           if (current.stage !== 'observed' || current.processes.length > 0)
             requireReview(`Dev must confirm the process and its descendants stopped`)
-          saveUse(db, {
-            ...current,
-            stage: 'quiescent',
-            reason: fact.reason,
-            revision: current.revision + 1,
-            updatedAt,
-          })
+          saveUse(
+            db,
+            {
+              ...current,
+              stage: 'quiescent',
+              reason: fact.reason,
+              revision: current.revision + 1,
+              updatedAt,
+            },
+            current
+          )
           return true
         }
         default: {
@@ -1368,7 +1429,9 @@ const recordExecutionFact = (
 const reportScopedOperation = (
   authority: WorkspaceAuthority,
   lease: Extract<GrantLease, { readonly kind: 'native-file-write' | 'orb-return' }>,
-  fact: WorkspaceExecutionFact
+  fact: WorkspaceExecutionFact,
+  current: UseRecord,
+  targetWorkspace: WorkspaceRecord
 ): void => {
   if (
     fact.kind !== 'operation-started' &&
@@ -1376,20 +1439,8 @@ const reportScopedOperation = (
     fact.kind !== 'unknown'
   )
     invalid('Dev needs a start or stop report for this file operation')
-  const precheck = inDb(authority, lease.repositoryId, db => {
-    const use = getUse(db, lease.useId)
-    if (use === undefined || use.effect !== lease.kind)
-      requireReview('Dev lost the record of this operation')
-    const workspace =
-      fact.kind === 'operation-started' && use.operationPath !== undefined
-        ? getWorkspace(db, use.workspaceId)
-        : undefined
-    return { current: use, workspace }
-  })
-  const { current, workspace: targetWorkspace } = precheck
+  if (current.effect !== lease.kind) requireReview('Dev lost the record of this operation')
   if (fact.kind === 'operation-started' && current.operationPath !== undefined) {
-    if (targetWorkspace === undefined)
-      requireReview(`The checkout for the operation disappeared: ${current.workspaceId}`)
     assertDestinationUnchanged(
       { checkout: targetWorkspace.path, authorityRoot: authority.root },
       { kind: 'workspace', operand: current.operationPath, path: current.operationPath }
@@ -1415,7 +1466,7 @@ const reportScopedOperation = (
           revision: latest.revision + 1,
           updatedAt: now(),
         }
-        saveUse(db, started)
+        saveUse(db, started, latest)
         return started
       }
       if (fact.kind === 'operation-completed') {
@@ -1431,7 +1482,7 @@ const reportScopedOperation = (
           revision: latest.revision + 1,
           updatedAt: now(),
         }
-        saveUse(db, completed)
+        saveUse(db, completed, latest)
         return completed
       }
       if (latest.stage !== 'authorized' && latest.stage !== 'operation-started')
@@ -1443,7 +1494,7 @@ const reportScopedOperation = (
         revision: latest.revision + 1,
         updatedAt: now(),
       }
-      saveUse(db, unknown)
+      saveUse(db, unknown, latest)
       return unknown
     })
   )

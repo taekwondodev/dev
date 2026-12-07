@@ -1,21 +1,10 @@
-import {
-  constants,
-  openSync,
-  closeSync,
-  fstatSync,
-  lstatSync,
-  readSync,
-  readdirSync,
-  realpathSync,
-  unlinkSync,
-  type BigIntStats,
-} from 'node:fs'
+import { lstatSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
 import { WorkspaceAuthority } from './workspace-authority.ts'
 import { defaultAuthorityRoot } from './workspace-authority-root.ts'
-import { conversationRecord } from './workspace-attachment.ts'
+import { conversationRecordFromCanonical } from './workspace-attachment.ts'
 import {
   type ConversationIdentity,
   conversationInUse,
@@ -25,7 +14,9 @@ import {
 import { RETAINED_CONVERSATIONS, newestFirst } from './conversation-retention.ts'
 import { WorkStore, type ProtectedReferences } from './work-store.ts'
 import { errorText } from './error-text.ts'
+import { native, type VerifiedUnlinkTuple } from './native.ts'
 import { canonicalPath } from './workspace-paths.ts'
+import { effectiveUid } from './workspace-platform.ts'
 
 const Header = Schema.Struct({
   type: Schema.Literal('session'),
@@ -34,9 +25,6 @@ const Header = Schema.Struct({
   cwd: Schema.NonEmptyString,
 })
 const decodeHeader = Schema.decodeUnknownSync(Schema.fromJsonString(Header))
-const HEADER_INITIAL_BYTES = 4 * 1024
-const HEADER_BYTES = 64 * 1024
-const smallHeaderBuffer = Buffer.allocUnsafe(HEADER_INITIAL_BYTES)
 
 export class CleanupError extends Schema.TaggedError<
   CleanupError,
@@ -47,74 +35,58 @@ export class CleanupError extends Schema.TaggedError<
 const cleanupError = (cause: unknown) => new CleanupError({ message: errorText(cause) })
 
 interface Candidate {
+  readonly name: string
   readonly path: string
   readonly sessionId: string
   readonly modifiedAt: bigint
-  readonly identity: BigIntStats
+  readonly dev: string
+  readonly ino: string
+  readonly mtimeNs: string
+  identity: ConversationIdentity | undefined
   eligible: boolean
-}
-const sameIdentity = (left: BigIntStats, right: BigIntStats): boolean =>
-  right.isFile() &&
-  right.nlink === 1n &&
-  left.dev === right.dev &&
-  left.ino === right.ino &&
-  left.mtimeNs === right.mtimeNs
-
-const readHeader = (fd: number): string | undefined => {
-  const firstRead = readSync(fd, smallHeaderBuffer, 0, HEADER_INITIAL_BYTES, 0)
-  const firstNewline = smallHeaderBuffer.subarray(0, firstRead).indexOf(10)
-  if (firstNewline !== -1) return smallHeaderBuffer.toString('utf8', 0, firstNewline)
-  if (firstRead < HEADER_INITIAL_BYTES) return smallHeaderBuffer.toString('utf8', 0, firstRead)
-  const buffer = Buffer.allocUnsafe(HEADER_BYTES)
-  smallHeaderBuffer.copy(buffer, 0, 0, firstRead)
-  const restRead = readSync(fd, buffer, firstRead, HEADER_BYTES - firstRead, firstRead)
-  const total = firstRead + restRead
-  const restNewline = buffer.subarray(firstRead, total).indexOf(10)
-  if (restNewline !== -1) return buffer.toString('utf8', 0, firstRead + restNewline)
-  return total < HEADER_BYTES ? buffer.toString('utf8', 0, total) : undefined
 }
 
 const inventory = (directory: string, retained: number): readonly Candidate[] => {
-  const info = lstatSync(directory)
-  if (!info.isDirectory() || info.uid !== process.getuid?.())
-    throw new Error(`Cleanup requires a directory of the current user: ${directory}`)
-  const names = readdirSync(directory).filter(name => name.endsWith('.jsonl'))
-  if (names.length <= retained) return []
-  return names.flatMap(name => {
-    const path = join(directory, name)
-    let fd: number | undefined
+  const uid = effectiveUid()
+  const entries = native().scanSessionDirectory(directory, uid, retained)
+  const candidates: Candidate[] = []
+  for (const [name, line, dev, ino, mtimeNs] of entries) {
     try {
-      const before = lstatSync(path, { bigint: true })
-      if (!before.isFile() || before.nlink !== 1n || before.uid !== BigInt(info.uid)) return []
-      fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW)
-      if (!sameIdentity(before, fstatSync(fd, { bigint: true }))) return []
-      const line = readHeader(fd)
-      if (line === undefined) return []
-      return [
-        {
-          path,
-          sessionId: decodeHeader(line).id,
-          modifiedAt: before.mtimeNs,
-          identity: before,
-          eligible: false,
-        },
-      ]
+      const sessionId = decodeHeader(line).id
+      candidates.push({
+        name,
+        path: join(directory, name),
+        sessionId,
+        modifiedAt: BigInt(mtimeNs),
+        dev,
+        ino,
+        mtimeNs,
+        identity: undefined,
+        eligible: false,
+      })
     } catch {
-      return []
-    } finally {
-      if (fd !== undefined) closeSync(fd)
+      continue
     }
-  })
+  }
+  return candidates
 }
 
-const countSessionFiles = (directory: string): number => {
-  try {
-    const info = lstatSync(directory)
-    if (!info.isDirectory() || info.uid !== process.getuid?.()) return 0
-    return readdirSync(directory).filter(name => name.endsWith('.jsonl')).length
-  } catch {
-    return 0
+const scanExcessCategories = (
+  home: string,
+  retained: number
+): readonly { readonly directory: string; readonly candidates: readonly Candidate[] }[] => {
+  const scanned: { readonly directory: string; readonly candidates: readonly Candidate[] }[] = []
+  for (const category of ['sessions', 'child-sessions']) {
+    const directory = join(home, category)
+    try {
+      if (realpathSync.native(directory) !== directory) continue
+      const candidates = inventory(directory, retained)
+      if (candidates.length > retained) scanned.push({ directory, candidates })
+    } catch {
+      continue
+    }
   }
+  return scanned
 }
 
 export const cleanConversationsWithProtected = Effect.fnUntraced(function* (
@@ -125,17 +97,17 @@ export const cleanConversationsWithProtected = Effect.fnUntraced(function* (
 ) {
   const home = yield* Effect.try({
     try: () => {
-      const resolved = realpathSync(dataHome)
-      if (!lstatSync(dataHome).isDirectory() || lstatSync(resolved).uid !== process.getuid?.())
+      const resolved = realpathSync.native(dataHome)
+      const directInfo = lstatSync(dataHome)
+      const resolvedInfo = resolved === dataHome ? directInfo : lstatSync(resolved)
+      if (!directInfo.isDirectory() || resolvedInfo.uid !== effectiveUid())
         throw new Error('Cleanup requires a data home of the current user, without a symlink')
       return resolved
     },
     catch: cleanupError,
   })
-  const hasExcess = ['sessions', 'child-sessions'].some(
-    category => countSessionFiles(join(home, category)) > retained
-  )
-  if (!hasExcess) return 0
+  const scannedCategories = scanExcessCategories(home, retained)
+  if (scannedCategories.length === 0) return 0
   const sessions = new Set<string>(protectedData.sessionIds)
   const files = new Set(
     yield* Effect.try({
@@ -154,7 +126,7 @@ export const cleanConversationsWithProtected = Effect.fnUntraced(function* (
       const identify = (candidate: Candidate): ConversationIdentity | undefined => {
         if (sessions.has(candidate.sessionId) || files.has(candidate.path)) return undefined
         try {
-          const identity = conversationRecord({
+          const identity = conversationRecordFromCanonical({
             sessionId: candidate.sessionId,
             sessionFile: candidate.path,
             dataHome: home,
@@ -165,15 +137,7 @@ export const cleanConversationsWithProtected = Effect.fnUntraced(function* (
         }
       }
       let removed = 0
-      for (const category of ['sessions', 'child-sessions']) {
-        const directory = join(home, category)
-        let candidates: readonly Candidate[]
-        try {
-          candidates = inventory(directory, retained)
-        } catch {
-          continue
-        }
-        if (candidates.length <= retained) continue
+      for (const { directory, candidates } of scannedCategories) {
         const ordered = candidates.toSorted(newestFirst)
         let kept = 0
         for (const candidate of ordered) {
@@ -183,34 +147,27 @@ export const cleanConversationsWithProtected = Effect.fnUntraced(function* (
             if (conversationInUse(authority, identity)) continue
             kept += 1
           }
+          candidate.identity = identity
           candidate.eligible = true
         }
-        const expired = ordered.filter(candidate => candidate.eligible).slice(retained)
+        const expired = ordered
+          .filter(
+            (candidate): candidate is Candidate & { readonly identity: ConversationIdentity } =>
+              candidate.eligible && candidate.identity !== undefined
+          )
+          .slice(retained)
         if (expired.length === 0) continue
         try {
-          withBatchedDisposableConversations(authority, home, dispose => {
-            for (const candidate of expired) {
-              try {
-                dispose(
-                  { sessionId: candidate.sessionId, sessionFile: candidate.path, dataHome: home },
-                  () => {
-                    if (
-                      realpathSync(directory) !== directory ||
-                      !lstatSync(directory).isDirectory()
-                    )
-                      return
-                    if (
-                      !sameIdentity(candidate.identity, lstatSync(candidate.path, { bigint: true }))
-                    )
-                      return
-                    unlinkSync(candidate.path)
-                    removed += 1
-                  }
-                )
-              } catch {
-                continue
-              }
-            }
+          withBatchedDisposableConversations(authority, home, disposeIdentities => {
+            disposeIdentities(expired, disposable => {
+              const tuples: VerifiedUnlinkTuple[] = disposable.map(candidate => [
+                candidate.name,
+                candidate.dev,
+                candidate.ino,
+                candidate.mtimeNs,
+              ])
+              removed += native().unlinkVerifiedFiles(directory, tuples)
+            })
           })
         } catch {
           continue

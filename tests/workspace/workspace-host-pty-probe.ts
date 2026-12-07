@@ -9,7 +9,6 @@ import {
   realpathSync,
   writeFileSync,
 } from 'node:fs'
-import { EventEmitter } from 'node:events'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import * as Effect from 'effect/Effect'
@@ -30,7 +29,7 @@ import type {
 import type { AgentSessionRuntime } from '../../node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session-runtime.js'
 import { errorText } from '../../src/error-text.ts'
 import { WorkResultSchema } from '../../src/work-domain.ts'
-import { childWorkspaceExtension, type ControllerChannel } from '../../src/work-child-workspace.ts'
+import { childWorkspaceExtension } from '../../src/work-child-workspace.ts'
 import {
   WorkspaceError,
   type WorkspaceAttachment,
@@ -473,6 +472,10 @@ const makeAttachment = (
     authorize: operation => fromAsync(() => rules.authorize(operation)),
     authorizeWriter: operation => fromAsync(() => rules.authorize(operation)),
     select: selection => fromAsync(() => rules.select(selection)),
+    isolate: () =>
+      Effect.fail(
+        new WorkspaceError({ outcome: 'unavailable', message: 'fixture isolate unsupported' })
+      ),
     reportExecution: (grant, fact) =>
       fromAsync(() => rules.reportExecution(grant, fact)).pipe(Effect.as({})),
     handoff: (transition, replace) =>
@@ -1754,7 +1757,7 @@ assert.deepEqual(
   [
     reevaluate('fixture competing writer required an isolated workspace', WS_A, targetA),
     reevaluate('fixture repeated contention required another isolated workspace', WS_B, targetB),
-    `Dev switched checkouts and ended the requesting turn. fixture explicit retained-workspace selection. Current checkout: ${targetA}. ${cancelledSiblings}`,
+    `Dev switched checkouts and ended the requesting turn. fixture explicit retained-workspace selection. Current checkout: ${targetA}.`,
   ],
   'the model was told why each switch happened, which call was refused and which calls were cancelled'
 )
@@ -1807,28 +1810,8 @@ assert.deepEqual(
 assert.ok(terminalInputs.length > 0)
 assert.equal(processResults.size, 3)
 
-class GrantingController extends EventEmitter implements ControllerChannel {
-  readonly connected = true
-  readonly operations: string[] = []
-  send(
-    message: Parameters<NonNullable<ControllerChannel['send']>>[0],
-    callback: (error: Error | null) => void
-  ): boolean {
-    this.operations.push(message.operation)
-    setImmediate(() => {
-      this.emit('message', {
-        type: 'workspace-checked',
-        requestId: message.requestId,
-        useId: message.useId,
-        allowed: true,
-      })
-      callback(null)
-    })
-    return true
-  }
-}
 const childRead = async (grant: WorkspaceGrant, extensions: readonly ExtensionFactory[]) => {
-  const controller = new GrantingController()
+  const operations: string[] = []
   const services = await pi.createAgentSessionServices({
     cwd: grant.cwd,
     agentDir,
@@ -1848,7 +1831,10 @@ const childRead = async (grant: WorkspaceGrant, extensions: readonly ExtensionFa
                 throw new Error(message)
               },
             }),
-            controller
+            operation =>
+              Effect.sync(() => {
+                operations.push(typeof operation === 'string' ? operation : operation.kind)
+              })
           ),
         },
       ],
@@ -1867,7 +1853,7 @@ const childRead = async (grant: WorkspaceGrant, extensions: readonly ExtensionFa
       input: { path: 'AGENTS.md' },
     })
     const source = session.getAllTools().find(tool => tool.name === 'read')?.sourceInfo.source
-    return { source, result, operations: controller.operations }
+    return { source, result, operations }
   } finally {
     session.dispose()
   }

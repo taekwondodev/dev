@@ -14,7 +14,9 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { createReviewGitTool } from '../../src/pi-child.ts'
+import * as Effect from 'effect/Effect'
+import { native, type DevNative } from '../../src/native.ts'
+import { createReviewGitTool, makeChildProcessTracker } from '../../src/pi-child.ts'
 import { makeClaims } from '../workspace/workspace-check-support.ts'
 
 const { claim, passed } = makeClaims()
@@ -37,22 +39,26 @@ const commit = (subject: string, files: Readonly<Record<string, string | Buffer>
   return git('rev-parse', 'HEAD')
 }
 
-const tool = createReviewGitTool(root, (args, env) => ({
-  file: 'git',
-  args,
-  env: { ...process.env, ...env },
-}))
+let echoed = 0
+const tool = createReviewGitTool(root, {
+  writeStdout: chunk => {
+    echoed += Buffer.byteLength(chunk)
+  },
+  writeStderr: () => {},
+})
 const inspect = async (
   input: Readonly<Record<string, unknown>>
 ): Promise<{ readonly text: string; readonly echoed: number }> => {
   const write = process.stdout.write.bind(process.stdout)
-  let echoed = 0
+  let processWrites = 0
+  echoed = 0
   process.stdout.write = chunk => {
-    echoed += Buffer.byteLength(chunk)
+    processWrites += Buffer.byteLength(chunk)
     return true
   }
   try {
     const result = await tool.execute('check', input, undefined, undefined, undefined as never)
+    assert.equal(processWrites, 0, 'in-process git_inspect must not write to process.stdout')
     return {
       text: result.content.map(block => (block.type === 'text' ? block.text : '')).join(''),
       echoed,
@@ -221,6 +227,59 @@ try {
         path: 'small.txt',
       })
       assert.match(range.text, /^\+two$/m)
+    }
+  )
+  await claim('an already-aborted signal refuses to spawn git', async () => {
+    const controller = new AbortController()
+    controller.abort()
+    echoed = 0
+    await assert.rejects(
+      tool.execute('check', { operation: 'log' }, controller.signal, undefined, undefined as never),
+      /aborted/i
+    )
+    assert.equal(echoed, 0, 'git ran and wrote its log to the run output')
+  })
+  await claim(
+    'git_inspect strips ambient GIT_* env vars and process tracker prunes completed commands',
+    async () => {
+      const decoyGitDir = join(root, 'not-a-git-dir')
+      mkdirSync(decoyGitDir)
+      process.env.GIT_DIR = decoyGitDir
+      process.env.GIT_CONFIG_COUNT = '1'
+      process.env.GIT_CONFIG_KEY_0 = 'core.fsmonitor'
+      process.env.GIT_CONFIG_VALUE_0 = '/nonexistent-dev-fsmonitor-hook'
+      try {
+        const result = await tool.execute(
+          'env-check',
+          { operation: 'status' },
+          undefined,
+          undefined,
+          undefined as never
+        )
+        assert.equal(result.content[0]?.type, 'text')
+      } finally {
+        delete process.env.GIT_DIR
+        delete process.env.GIT_CONFIG_COUNT
+        delete process.env.GIT_CONFIG_KEY_0
+        delete process.env.GIT_CONFIG_VALUE_0
+      }
+      const tracker = makeChildProcessTracker()
+      const outcome = await tracker.operations.exec('true', root, { onData: () => {} })
+      assert.equal(outcome.exitCode, 0)
+      const addon = native() as { ownedProcessFamily: DevNative['ownedProcessFamily'] }
+      const originalOwned = addon.ownedProcessFamily
+      let familyLookups = 0
+      addon.ownedProcessFamily = (...args) => {
+        familyLookups += 1
+        return originalOwned(...args)
+      }
+      try {
+        const snap = await Effect.runPromise(tracker.snapshot)
+        assert.deepEqual(snap, { processes: [], identityReused: false })
+        assert.equal(familyLookups, 0, 'completed command should already be pruned from families')
+      } finally {
+        addon.ownedProcessFamily = originalOwned
+      }
     }
   )
   await claim(

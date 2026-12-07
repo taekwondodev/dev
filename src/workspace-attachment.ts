@@ -49,6 +49,27 @@ import { now, hash, lstatIfExists } from './workspace-platform.ts'
 import { resolveSelection } from './workspace-transitions.ts'
 import { missingCheckoutText } from './workspace-labels.ts'
 
+export const conversationRecordFromCanonical = (input: {
+  readonly sessionId: string
+  readonly sessionFile: string
+  readonly dataHome: string
+}): {
+  readonly conversation: BoundConversation
+  readonly key: string
+  readonly identity: string
+} => {
+  const conversation = {
+    sessionId: input.sessionId,
+    sessionFile: CanonicalSessionFile.make(input.sessionFile),
+    dataHome: input.dataHome,
+  }
+  return {
+    conversation,
+    key: hash(JSON.stringify(conversation)),
+    identity: conversationIdentity(conversation),
+  }
+}
+
 export const conversationRecord = (
   input: WorkspaceConversation
 ): {
@@ -63,16 +84,11 @@ export const conversationRecord = (
     (!sessionInfo.isFile() || sessionInfo.isSymbolicLink() || sessionInfo.nlink !== 1)
   )
     requireReview(`Conversation file is not a regular, uniquely linked file: ${sessionPath}`)
-  const sessionFile = CanonicalSessionFile.make(conversationFileSlot(sessionPath, sessionInfo))
+  const sessionFile = conversationFileSlot(sessionPath, sessionInfo)
   const dataHome = realpathSync.native(resolve(input.dataHome))
   if (!statSync(dataHome).isDirectory())
     invalid(`Conversation data home is not a directory: ${dataHome}`)
-  const conversation = { sessionId: input.sessionId, sessionFile, dataHome }
-  return {
-    conversation,
-    key: hash(JSON.stringify(conversation)),
-    identity: conversationIdentity(conversation),
-  }
+  return conversationRecordFromCanonical({ sessionId: input.sessionId, sessionFile, dataHome })
 }
 
 const CHECKOUT_CHANGED_DURING_RECOVERY = 'The checkout changed during recovery'
@@ -194,7 +210,7 @@ export const attachConversation = (
       const git = canonicalGitWorkspace(input.cwd)
       repoId = authority.registerRepository(git)
       const workspace = registerWorkspace(authority, repoId, git)
-      const actualCwd = realpathSync(resolve(input.cwd))
+      const actualCwd = realpathSync.native(resolve(input.cwd))
       if (!isWithin(workspace.path, actualCwd))
         invalid(`Conversation cwd is outside its Git checkout: ${input.cwd}`)
       binding = {
@@ -230,7 +246,6 @@ export const attachConversation = (
       repositoryId: repoId,
       leases: new Map(),
       leaseAttachments: new Map(),
-      extraGates: [],
       deferredGateReleases: new Map(),
       foreignTasks: new Map(),
       refs: 0,
@@ -301,7 +316,7 @@ const selectionCwd = (
 ): string => {
   if (preserveCwd !== true) return workspacePath
   if (lstatIfExists(cwd)?.isDirectory() !== true) return workspacePath
-  const actual = realpathSync(resolve(cwd))
+  const actual = realpathSync.native(resolve(cwd))
   return isWithin(workspacePath, actual) ? actual : workspacePath
 }
 
@@ -344,20 +359,13 @@ export const assertCanContinue = (
     blocked(
       `Dev cannot confirm prior use stopped, so it cannot continue this task: ${selected.workspace.id}`
     )
-  const holdsWriterGate =
-    [...state.leases.values()].some(
-      lease =>
-        !lease.released &&
-        lease.repositoryId === selected.repo &&
-        lease.grant.workspaceId === selected.workspace.id &&
-        lease.gates?.writer !== undefined
-    ) ||
-    state.extraGates.some(
-      held =>
-        held.repositoryId === selected.repo &&
-        held.workspaceId === selected.workspace.id &&
-        held.gates.writer !== undefined
-    )
+  const holdsWriterGate = [...state.leases.values()].some(
+    lease =>
+      !lease.released &&
+      lease.repositoryId === selected.repo &&
+      lease.grant.workspaceId === selected.workspace.id &&
+      lease.gates?.writer !== undefined
+  )
   if (!holdsWriterGate) {
     const probe = acquirePathGates(authority.paths, selected.workspace.path, 'writer')
     releaseGates(probe)
@@ -422,11 +430,6 @@ export const settleClosingState = (
         lease.gates = undefined
       }
       if (lease.useId !== preserved) lease.released = true
-    }
-    for (const held of state.extraGates.splice(0)) {
-      try {
-        releaseGates(held.gates)
-      } catch {}
     }
     state.deferredGateReleases.clear()
   } finally {

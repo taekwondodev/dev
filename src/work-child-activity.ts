@@ -26,9 +26,21 @@ const OPAQUE_SEGMENT_LENGTH = 20
 const isOpaqueSegment = (segment: string): boolean =>
   segment.length >= OPAQUE_SEGMENT_LENGTH && /\d/.test(segment) && /[A-Za-z]/.test(segment)
 
+const CONTROL_CHAR = /^\p{Cc}$/u
+
 export const activityText = (text: string): string => {
   let kept = ''
-  for (const point of text.replaceAll(/\p{Cc}+/gu, ' ')) {
+  let inControl = false
+  for (const point of text) {
+    if (CONTROL_CHAR.test(point)) {
+      if (!inControl) {
+        if (kept.length + 1 > ACTIVITY_TEXT_LIMIT) break
+        kept += ' '
+        inControl = true
+      }
+      continue
+    }
+    inControl = false
     if (kept.length + point.length > ACTIVITY_TEXT_LIMIT) break
     kept += point
   }
@@ -42,8 +54,9 @@ const field = (args: unknown, name: string): string | undefined => {
 }
 
 export const publicUrl = (value: string | undefined): string | undefined => {
-  if (value === undefined || !URL.canParse(value)) return undefined
-  const url = new URL(value)
+  if (value === undefined) return undefined
+  const url = URL.parse(value)
+  if (url === null) return undefined
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined
   const path = url.pathname
     .split('/')
@@ -161,7 +174,7 @@ const sameActivity = (
   }
 }
 
-const sameLevel = (left: ChildLive | undefined, right: ChildLive): boolean =>
+export const sameLive = (left: ChildLive | undefined, right: ChildLive): boolean =>
   left !== undefined && left.turns === right.turns && sameActivity(left.activity, right.activity)
 
 export interface ActivityClock {
@@ -195,7 +208,7 @@ export const makeActivitySender = (
   let stopped = false
   const flush = (): void => {
     cancel = undefined
-    if (stopped || latest === undefined || sameLevel(sent, latest)) return
+    if (stopped || latest === undefined || sameLive(sent, latest)) return
     sent = latest
     sentAt = clock.now()
     send(latest)
@@ -205,7 +218,7 @@ export const makeActivitySender = (
       if (stopped) return
       latest = level
       if (cancel !== undefined) return
-      if (sameLevel(sent, level)) return
+      if (sameLive(sent, level)) return
       const wait = sentAt + intervalMs - clock.now()
       if (wait <= 0) flush()
       else cancel = clock.schedule(flush, wait)

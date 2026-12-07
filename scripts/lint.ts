@@ -1,7 +1,8 @@
 import { type ChildProcess, spawn } from 'node:child_process'
-import { readdirSync, realpathSync } from 'node:fs'
+import { readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { isEntrypoint } from './entrypoint.ts'
 import { linkPiDeclarationsSync } from './resolve-pi.ts'
 
 export const OXLINT_FLAGS = ['--disable-nested-config', '--max-warnings=0'] as const
@@ -126,15 +127,6 @@ const runAll = async (): Promise<void> => {
   else if (failed) process.exitCode = 1
 }
 
-const isEntrypoint = (): boolean => {
-  if (process.argv[1] === undefined) return false
-  try {
-    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
-  } catch {
-    return false
-  }
-}
-
-if (isEntrypoint()) {
+if (isEntrypoint(import.meta.url)) {
   await runAll()
 }

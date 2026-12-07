@@ -1,12 +1,14 @@
+import * as NodeFileSystem from '@effect/platform-node/NodeFileSystem'
+import * as NodePath from '@effect/platform-node/NodePath'
 import * as NodeRuntime from '@effect/platform-node/NodeRuntime'
-import * as NodeServices from '@effect/platform-node/NodeServices'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { realpathSync } from 'node:fs'
 import { flushCompileCache } from 'node:module'
 import { homedir } from 'node:os'
 import { join, parse, resolve } from 'node:path'
+import type * as Readline from 'node:readline'
 import { requestCleanup } from './cleanup-launch.ts'
 import { helpText, type PersonalPaths } from './launcher-cli.ts'
-import { createInterface } from 'node:readline'
 import * as Cause from 'effect/Cause'
 import * as Clock from 'effect/Clock'
 import * as DateTime from 'effect/DateTime'
@@ -21,7 +23,16 @@ import * as Schema from 'effect/Schema'
 import * as Scope from 'effect/Scope'
 import type * as FileSystem from 'effect/FileSystem'
 import type * as ChildProcessSpawner from 'effect/process/ChildProcessSpawner'
-import type { AgentSessionServices, InlineExtension } from '@earendil-works/pi-coding-agent'
+import type {
+  AgentSessionServices,
+  Extension as PiExtension,
+  ExtensionAPI,
+  ExtensionRuntime as PiExtensionRuntime,
+  ExtensionUIContext,
+  InlineExtension,
+  LoadExtensionsResult,
+  ProjectTrustContext,
+} from '@earendil-works/pi-coding-agent'
 import {
   CANNOT_PREPARE_SESSION_DIRECTORY,
   CANNOT_RESOLVE_DATA_HOME,
@@ -31,15 +42,18 @@ import {
   globalPiAuthPath,
   gitRoot,
   initRepository,
+  inspectGitRoot,
   RepositoryRoot,
   resolveSelection,
   saveSelection,
   sessionDir,
+  type GitRootIdentity,
 } from './preferences.ts'
 import {
   composeResources,
   loadCatalog,
   manifestPaths,
+  prioritizeSkills,
   resourceSummary,
   type ComposedResources,
   type Profile,
@@ -55,11 +69,9 @@ import {
   type PiApi,
 } from './pi-runtime.ts'
 import { displayPath } from './display-text.ts'
-import { createWorkExtension } from './work-extension.ts'
+import type * as LauncherSessionModules from './launcher-session-modules.ts'
 import type { WebReader } from './web-reader.ts'
 import type { BrowserOwnerStatus } from './web-browser-owner.ts'
-import { PublicationDestinations } from './workspace-tool.ts'
-import { dispatchPaths, readDispatch } from './work-dispatch.ts'
 import { acquireRuntime, type CoordinationOptions } from './runtime-coordination.ts'
 import { createSessionGuard } from './session-guard.ts'
 import { makeWorkspaceLifecycle } from './workspace-lifecycle.ts'
@@ -70,32 +82,9 @@ import type {
   WorkspaceLifecycle,
   WorkspaceReleaseResult,
 } from './workspace-domain.ts'
-import {
-  keptConversationGuidance,
-  makeWorkspaceHost,
-  noUiTrustContext,
-  sameConversation,
-  type WorkspaceHost,
-} from './workspace-host.ts'
-import {
-  exactId,
-  headSubject,
-  headText,
-  notResumableText,
-  parseWorkspaceCommand,
-  resumableWorkspaces,
-  runReadOnlyWorkspaceCommand,
-  existingTaskArtifacts,
-  formatReleaseResults,
-  isReleaseCommand,
-  preExistingReleasePlan,
-  releaseExitCode,
-  releasePlan,
-  reservedViews,
-  unreservedCheckoutViews,
-  sweepExitCode,
-  type ResumeCandidate,
-} from './workspace-command.ts'
+import type { WorkspaceHost } from './workspace-host.ts'
+import type * as WorkspaceCommand from './workspace-command.ts'
+import type { ResumeCandidate } from './workspace-command.ts'
 import type * as QuitDisplay from './quit-display.ts'
 import type { TaskReleasePlan, TerminalStyle } from './quit-display.ts'
 import type { QuitTerminal } from './quit-animation.ts'
@@ -104,8 +93,16 @@ import { makeLeadProgramStatus, type LeadProgramStatus } from './program-status.
 import {
   loadStartupTerminalModule,
   makeTerminalModuleSource,
+  type TerminalModule,
   type TerminalModuleSource,
 } from './terminal-module.ts'
+import {
+  formatUpdateNoticeText,
+  inspectUpdateCheck,
+  refreshUpdateCheck,
+  renderUpdateNoticeLines,
+  type PendingUpdate,
+} from './update-check.ts'
 import type { BranchState, QuitGraphics, Scene, TerminalHold } from './quit-scene.ts'
 import type * as PiProjectTrust from '../node_modules/@earendil-works/pi-coding-agent/dist/core/project-trust.js'
 import type { OrbOpenInput, OrbQuit, OrbSession } from './orb/session.ts'
@@ -177,13 +174,13 @@ const nextArgument = (argv: readonly string[], index: number, option: string): s
   return value
 }
 
-const SUBCOMMANDS: ReadonlySet<string> = new Set(['workspace', 'browser', 'orb'])
+const SUBCOMMANDS: ReadonlySet<string> = new Set(['workspace', 'browser', 'orb', 'update'])
 
 const parseArgs = (argv: readonly string[]): Effect.Effect<LaunchOptions, LauncherError> =>
   Effect.try({
     try: () => {
       const values: {
-        cwd: string
+        cwd?: string
         dataHome?: string
         profile?: string
         saveProfile?: string
@@ -198,7 +195,6 @@ const parseArgs = (argv: readonly string[]): Effect.Effect<LaunchOptions, Launch
         orbArgs?: readonly string[]
         task?: { readonly id?: string }
       } = {
-        cwd: realpathSync(process.cwd()),
         continueSession: false,
         diagnostics: false,
         probeRuntime: false,
@@ -207,7 +203,8 @@ const parseArgs = (argv: readonly string[]): Effect.Effect<LaunchOptions, Launch
       }
       for (let index = 0; index < argv.length; index += 1) {
         const arg = argv[index]
-        if (arg === '--cwd') values.cwd = realpathSync(resolve(nextArgument(argv, ++index, arg)))
+        if (arg === '--cwd')
+          values.cwd = realpathSync.native(resolve(nextArgument(argv, ++index, arg)))
         else if (arg === '--data-home') values.dataHome = resolve(nextArgument(argv, ++index, arg))
         else if (arg === '--profile') values.profile = nextArgument(argv, ++index, arg)
         else if (arg === '--save-profile') values.saveProfile = nextArgument(argv, ++index, arg)
@@ -231,11 +228,15 @@ const parseArgs = (argv: readonly string[]): Effect.Effect<LaunchOptions, Launch
         } else if (arg === 'orb') {
           values.orbArgs = argv.slice(index + 1)
           break
+        } else if (arg === 'update') {
+          throw new Error(
+            'update acts on the dev installation and takes no launcher options. Run: dev update [--remote NAME] [--branch NAME]'
+          )
         } else throw new Error(`Unknown option ${arg}. Use --help.`)
       }
       return {
         ...values,
-        cwd: values.cwd,
+        cwd: values.cwd ?? realpathSync.native(process.cwd()),
         dataHome: values.dataHome,
         resume: values.resume,
       }
@@ -294,7 +295,7 @@ const validateDiagnostics = (
 export interface RuntimeParts {
   readonly api: PiApi
   readonly packageRoot: string
-  readonly piRelease?: string
+  readonly packageVersion?: string
   readonly dataHome: string
   readonly profile: Profile
   readonly guard: SessionGuard
@@ -303,6 +304,7 @@ export interface RuntimeParts {
   readonly webReader: WebReader
   readonly terminalModule: TerminalModuleSource
   readonly programStatus: LeadProgramStatus
+  readonly onUpdateUi?: (ui: ExtensionUIContext) => void
   readonly modelRuntime?: Effect.Effect<ModelRuntime, LauncherError>
   readonly model?: SessionModel
   readonly extensions?: (dev: readonly NamedExtension[], cwd: string) => readonly InlineExtension[]
@@ -314,13 +316,358 @@ export interface OrbRuntime {
   bindWork(close: () => Promise<void>): void
 }
 
+const OMITTED_CHILD_EVENTS = new Set(['input', 'user_bash', 'resources_discover'])
+
+interface GuardedGlobalSymbol {
+  readonly enumerable: boolean
+  readonly prototype?: object
+  value: unknown
+  readonly get: () => unknown
+  readonly set: (next: unknown) => void
+}
+
+const childShutdownScope = new AsyncLocalStorage<boolean>()
+const guardedGlobalSymbols = new Map<symbol, GuardedGlobalSymbol>()
+let activeChildShutdowns = 0
+
+const globalFallbackPrototype = (): object | undefined => {
+  const proto: unknown = Object.getPrototypeOf(globalThis)
+  return proto !== null &&
+    typeof proto === 'object' &&
+    proto !== Object.prototype &&
+    Object.isExtensible(proto)
+    ? proto
+    : undefined
+}
+
+const installGlobalSymbolAccessor = (symbol: symbol, entry: GuardedGlobalSymbol): void => {
+  Object.defineProperty(globalThis, symbol, {
+    configurable: true,
+    enumerable: entry.enumerable,
+    get: entry.get,
+    set: entry.set,
+  })
+}
+
+const acquireGlobalSymbolGuard = (): void => {
+  activeChildShutdowns += 1
+  const fallbackProto = globalFallbackPrototype()
+  for (const symbol of Object.getOwnPropertySymbols(globalThis)) {
+    if (guardedGlobalSymbols.has(symbol)) continue
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, symbol)
+    if (
+      descriptor === undefined ||
+      !descriptor.configurable ||
+      !descriptor.writable ||
+      !('value' in descriptor)
+    )
+      continue
+    const prototype =
+      fallbackProto !== undefined && !Object.hasOwn(fallbackProto, symbol)
+        ? fallbackProto
+        : undefined
+    const entry: GuardedGlobalSymbol = {
+      enumerable: descriptor.enumerable === true,
+      ...(prototype === undefined ? {} : { prototype }),
+      value: descriptor.value,
+      get: () => entry.value,
+      set: next => {
+        if (childShutdownScope.getStore() === true) return
+        entry.value = next
+      },
+    }
+    guardedGlobalSymbols.set(symbol, entry)
+    installGlobalSymbolAccessor(symbol, entry)
+    if (prototype !== undefined)
+      Object.defineProperty(prototype, symbol, {
+        configurable: true,
+        enumerable: false,
+        get: entry.get,
+        set: entry.set,
+      })
+  }
+}
+
+const restoreDeletedGlobalSymbols = (): void => {
+  for (const [symbol, entry] of guardedGlobalSymbols) {
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, symbol)
+    if (descriptor === undefined) {
+      installGlobalSymbolAccessor(symbol, entry)
+      continue
+    }
+    if (!descriptor.configurable) continue
+    if (descriptor.get !== entry.get || descriptor.set !== entry.set)
+      installGlobalSymbolAccessor(symbol, entry)
+  }
+}
+
+const releaseGlobalSymbolGuard = (): void => {
+  activeChildShutdowns -= 1
+  if (activeChildShutdowns > 0) {
+    restoreDeletedGlobalSymbols()
+    return
+  }
+  const entries = [...guardedGlobalSymbols]
+  guardedGlobalSymbols.clear()
+  for (const [symbol, entry] of entries) {
+    if (entry.prototype !== undefined) {
+      const protoDescriptor = Object.getOwnPropertyDescriptor(entry.prototype, symbol)
+      if (
+        protoDescriptor !== undefined &&
+        protoDescriptor.configurable &&
+        protoDescriptor.get === entry.get &&
+        protoDescriptor.set === entry.set
+      )
+        Reflect.deleteProperty(entry.prototype, symbol)
+    }
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, symbol)
+    if (descriptor !== undefined && !descriptor.configurable) continue
+    Object.defineProperty(globalThis, symbol, {
+      configurable: true,
+      enumerable: entry.enumerable,
+      writable: true,
+      value: entry.value,
+    })
+  }
+}
+
+const isPromiseLike = (value: unknown): value is PromiseLike<unknown> =>
+  (typeof value === 'object' || typeof value === 'function') &&
+  value !== null &&
+  'then' in value &&
+  typeof value.then === 'function'
+
+const runGuardedChildShutdown = (run: () => Promise<unknown>): Promise<unknown> => {
+  acquireGlobalSymbolGuard()
+  try {
+    const result: unknown = childShutdownScope.run(true, run)
+    if (!isPromiseLike(result)) {
+      releaseGlobalSymbolGuard()
+      return Promise.resolve(result)
+    }
+    restoreDeletedGlobalSymbols()
+    return Promise.resolve(result).finally(releaseGlobalSymbolGuard)
+  } catch (cause) {
+    releaseGlobalSymbolGuard()
+    throw cause
+  }
+}
+
+const guardRuntimeProperty = <K extends keyof PiExtensionRuntime>(
+  runtime: PiExtensionRuntime,
+  key: K,
+  onChild: (child: PiExtensionRuntime) => PiExtensionRuntime[K],
+  scope: AsyncLocalStorage<PiExtensionRuntime>
+): void => {
+  let current = runtime[key]
+  Object.defineProperty(runtime, key, {
+    configurable: true,
+    enumerable: true,
+    get: () => {
+      const child = scope.getStore()
+      return child === undefined ? current : onChild(child)
+    },
+    set: (next: PiExtensionRuntime[K]) => {
+      current = next
+    },
+  })
+}
+
+const guardLeadRuntime = (
+  runtime: PiExtensionRuntime,
+  scope: AsyncLocalStorage<PiExtensionRuntime>
+): void => {
+  guardRuntimeProperty(runtime, 'assertActive', child => () => child.assertActive(), scope)
+  guardRuntimeProperty(runtime, 'getActiveTools', child => () => child.getActiveTools(), scope)
+  guardRuntimeProperty(runtime, 'getAllTools', child => () => child.getAllTools(), scope)
+  guardRuntimeProperty(runtime, 'getSettings', child => () => child.getSettings(), scope)
+  guardRuntimeProperty(runtime, 'getThinkingLevel', child => () => child.getThinkingLevel(), scope)
+  guardRuntimeProperty(runtime, 'getSessionName', child => () => child.getSessionName(), scope)
+  guardRuntimeProperty(runtime, 'getCommands', child => () => child.getCommands(), scope)
+  guardRuntimeProperty(runtime, 'setActiveTools', () => () => undefined, scope)
+  guardRuntimeProperty(runtime, 'sendMessage', () => () => undefined, scope)
+  guardRuntimeProperty(runtime, 'sendUserMessage', () => () => undefined, scope)
+  guardRuntimeProperty(runtime, 'appendEntry', () => () => undefined, scope)
+  guardRuntimeProperty(runtime, 'appendUsage', () => () => undefined, scope)
+  guardRuntimeProperty(runtime, 'setSessionName', () => () => undefined, scope)
+  guardRuntimeProperty(runtime, 'setLabel', () => () => undefined, scope)
+  guardRuntimeProperty(runtime, 'setModel', () => () => Promise.resolve(false), scope)
+  guardRuntimeProperty(runtime, 'setThinkingLevel', () => () => undefined, scope)
+  guardRuntimeProperty(runtime, 'refreshTools', () => () => undefined, scope)
+  guardRuntimeProperty(runtime, 'registerProvider', () => () => undefined, scope)
+  guardRuntimeProperty(runtime, 'unregisterProvider', () => () => undefined, scope)
+  guardRuntimeProperty(runtime, 'registerNativeProvider', () => () => undefined, scope)
+  guardRuntimeProperty(runtime, 'registerVirtualModel', () => () => undefined, scope)
+  guardRuntimeProperty(runtime, 'unregisterVirtualModel', () => () => undefined, scope)
+}
+
+const isUserProviderExtension = (extension: PiExtension, paths: ReadonlySet<string>): boolean =>
+  extension.sourceInfo.source !== 'sdk' &&
+  extension.sourceInfo.scope === 'user' &&
+  (paths.has(extension.resolvedPath) || paths.has(extension.path))
+
+export interface ProviderExtensionForwarder {
+  readonly record: (loaded: LoadExtensionsResult) => LoadExtensionsResult
+  readonly forChild: (
+    extensions: readonly PiExtension[],
+    childRuntime: PiExtensionRuntime
+  ) => readonly PiExtension[]
+}
+
+export const createProviderExtensionForwarder = (): ProviderExtensionForwarder => {
+  const activePaths = new Set<string>()
+  const childScope = new AsyncLocalStorage<PiExtensionRuntime>()
+  const guardedRuntimes = new WeakSet<PiExtensionRuntime>()
+
+  const record = (loaded: LoadExtensionsResult): LoadExtensionsResult => {
+    const registered = new Set<string>()
+    for (const registration of loaded.runtime.pendingProviderRegistrations)
+      registered.add(registration.extensionPath)
+    for (const registration of loaded.runtime.pendingNativeProviderRegistrations)
+      registered.add(registration.extensionPath)
+    for (const registration of loaded.runtime.pendingVirtualModelRegistrations)
+      registered.add(registration.extensionPath)
+    activePaths.clear()
+    for (const extension of loaded.extensions) {
+      if (!registered.has(extension.resolvedPath) && !registered.has(extension.path)) continue
+      activePaths.add(extension.resolvedPath)
+      activePaths.add(extension.path)
+    }
+    if (!guardedRuntimes.has(loaded.runtime)) {
+      guardedRuntimes.add(loaded.runtime)
+      guardLeadRuntime(loaded.runtime, childScope)
+    }
+    return loaded
+  }
+
+  const wrapForChild = (extension: PiExtension, childRuntime: PiExtensionRuntime): PiExtension => {
+    const handlers: PiExtension['handlers'] = new Map()
+    for (const [event, listeners] of extension.handlers) {
+      if (OMITTED_CHILD_EVENTS.has(event)) continue
+      handlers.set(
+        event,
+        listeners.map(
+          listener =>
+            (...args: unknown[]) =>
+              childScope.run(childRuntime, () =>
+                event === 'session_shutdown'
+                  ? runGuardedChildShutdown(() => listener(...args))
+                  : listener(...args)
+              )
+        )
+      )
+    }
+    return {
+      path: extension.path,
+      resolvedPath: extension.resolvedPath,
+      sourceInfo: extension.sourceInfo,
+      handlers,
+      tools: new Map(),
+      commands: new Map(),
+      shortcuts: new Map(),
+      flags: new Map(),
+      messageRenderers: new Map(),
+      entryRenderers: new Map(),
+      toolRenderers: [],
+    }
+  }
+
+  return {
+    record,
+    forChild: (extensions, childRuntime) => {
+      const selected: PiExtension[] = []
+      for (const extension of extensions) {
+        if (!isUserProviderExtension(extension, activePaths)) continue
+        selected.push(wrapForChild(extension, childRuntime))
+      }
+      return selected
+    },
+  }
+}
+
 type RuntimeFactoryServices = FileSystem.FileSystem | ChildProcessSpawner.ChildProcessSpawner
 
 export interface LaunchResources {
   readonly cwd: string
   readonly resources: ComposedResources
   readonly modelRuntime?: ModelRuntime
+  readonly sessionModules?: typeof LauncherSessionModules
 }
+
+const hasProjectTrustHandlers = (extensionsResult: LoadExtensionsResult): boolean =>
+  extensionsResult.extensions.some(
+    extension => (extension.handlers.get('project_trust')?.length ?? 0) > 0
+  )
+
+const fallbackNoUiTrustContext = (cwd: string): ProjectTrustContext => ({
+  cwd,
+  mode: 'tui',
+  hasUI: false,
+  ui: {
+    select: async () => undefined,
+    confirm: async () => false,
+    input: async () => undefined,
+    notify: () => undefined,
+  },
+})
+
+const makeLazyWebReader = Effect.fnUntraced(function* (
+  dataHome: string,
+  readerScope: Scope.Scope
+): Effect.fn.Return<WebReader> {
+  let used = false
+  let browserUsed = false
+  const browserRenderer = yield* Effect.cached(
+    Effect.gen(function* () {
+      const { makeOwnerBootstrap, makeSessionRenderer } = yield* Effect.promise(
+        () => import('./web-browser-client.ts')
+      )
+      return yield* Scope.provide(readerScope)(
+        makeSessionRenderer({
+          dataHome,
+          ensureOwner: makeOwnerBootstrap({
+            dataHome,
+            onFailure: message => {
+              process.stderr.write(`The shared dev browser could not start: ${message}\n`)
+            },
+          }).ensure,
+        })
+      )
+    })
+  )
+  const reader = yield* Effect.cached(
+    Effect.gen(function* () {
+      const { makeWebReader } = yield* Effect.promise(() => import('./web-reader.ts'))
+      return yield* Scope.provide(readerScope)(
+        makeWebReader({
+          renderer: {
+            render: (url, maxHtmlChars) =>
+              Effect.suspend(() => {
+                browserUsed = true
+                return Effect.flatMap(browserRenderer, active => active.render(url, maxHtmlChars))
+              }),
+            endSession: Effect.suspend(() =>
+              browserUsed
+                ? Effect.flatMap(browserRenderer, active => active.endSession)
+                : Effect.void
+            ),
+          },
+        })
+      )
+    })
+  )
+  return {
+    read: (input, signal) =>
+      Effect.suspend(() => {
+        used = true
+        return Effect.flatMap(reader, active => active.read(input, signal))
+      }),
+    endSession: reason =>
+      Effect.suspend(() =>
+        used ? Effect.flatMap(reader, active => active.endSession(reason)) : Effect.void
+      ),
+  }
+})
 
 const createRuntime = Effect.fnUntraced(function* (
   parts: RuntimeParts,
@@ -373,25 +720,12 @@ const createRuntime = Effect.fnUntraced(function* (
           conversation: sessionManager.getSessionFile() ?? sessionManager.getSessionId(),
           ...(commandPrefix === undefined ? {} : { commandPrefix }),
         })
-  const work = yield* fromSync('Cannot create background-work extension', () =>
-    createWorkExtension({
-      dataHome,
-      profile: profile.name,
-      ...(parts.piRelease === undefined ? {} : { piRelease: parts.piRelease }),
-      workspace: { lifecycle, attachment, requestHandoff: workspaceHost.requestHandoff },
-      isWorkspaceParked: workspaceHost.isParked,
-      workspaceBlockedAccess: workspaceHost.blockedAccess,
-      onReactivationChange: parts.programStatus.changed,
-      ...(orb === undefined ? {} : { remote: orb.workRemote }),
-    })
-  )
-  parts.orb?.bindWork(() => work.close('quit'))
   const trustStore = new api.ProjectTrustStore(runtimeOptions.agentDir)
   const projectTrustContext =
     runtimeOptions.projectTrustContext?.cwd === cwd
       ? runtimeOptions.projectTrustContext
-      : noUiTrustContext(cwd)
-  const { modelRuntime, compaction, codemode, webExtension } = yield* Effect.all(
+      : fallbackNoUiTrustContext(cwd)
+  const { modelRuntime, sessionModules } = yield* Effect.all(
     {
       modelRuntime:
         parts.modelRuntime ??
@@ -400,54 +734,89 @@ const createRuntime = Effect.fnUntraced(function* (
               api.ModelRuntime.create({ authPath: globalPiAuthPath() })
             )
           : Effect.succeed(launched.modelRuntime)),
-      compaction: fromPromise(
-        'Cannot load background compaction module',
-        () => import('./background-compaction.ts')
-      ).pipe(
-        Effect.flatMap(module =>
-          module
-            .createBackgroundCompaction(api, packageRoot)
-            .pipe(
-              Effect.mapError(error => toLauncherError(error, 'Cannot load background compaction'))
+      sessionModules:
+        launched?.sessionModules === undefined
+          ? fromPromise(
+              'Cannot load session runtime modules',
+              () => import('./launcher-session-modules.ts')
             )
-        )
-      ),
-      codemode: fromPromise(
-        'Cannot load codemode output limit module',
-        () => import('./codemode-output-limit.ts')
-      ).pipe(
-        Effect.flatMap(module =>
-          module.loadCodemodeOutputLimit(packageRoot).pipe(
-            Effect.map(codemodeOutputLimit => ({
-              showingOutputLimit: module.showingOutputLimit,
-              codemodeOutputLimit,
-            })),
-            Effect.mapError(error =>
-              toLauncherError(error, 'Cannot load the codemode output limit')
-            )
-          )
-        )
-      ),
-      webExtension: fromPromise(
-        'Cannot load web extension module',
-        () => import('./web-extension.ts')
-      ),
+          : Effect.succeed(launched.sessionModules),
     },
     { concurrency: 'unbounded' }
   )
+  const { compaction, codemodeOutputLimit } = yield* Effect.all(
+    {
+      compaction: sessionModules
+        .createBackgroundCompaction(api, packageRoot)
+        .pipe(
+          Effect.mapError(error => toLauncherError(error, 'Cannot load background compaction'))
+        ),
+      codemodeOutputLimit: sessionModules
+        .loadCodemodeOutputLimit(packageRoot)
+        .pipe(
+          Effect.mapError(error => toLauncherError(error, 'Cannot load the codemode output limit'))
+        ),
+    },
+    { concurrency: 'unbounded' }
+  )
+  const providerForwarder = createProviderExtensionForwarder()
+  let sessionServices: AgentSessionServices | undefined
+  const work = yield* fromSync('Cannot create background-work extension', () =>
+    sessionModules.createWorkExtension({
+      dataHome,
+      profile: profile.name,
+      host: {
+        pi: {
+          api,
+          packageInfo: { root: packageRoot, version: parts.packageVersion ?? api.VERSION },
+        },
+        modelRuntime,
+        profile,
+        codemode: {
+          showingOutputLimit: sessionModules.showingOutputLimit,
+          codemodeOutputLimit,
+        },
+        providerExtensions: childRuntime =>
+          sessionServices === undefined
+            ? []
+            : providerForwarder.forChild(
+                sessionServices.resourceLoader.getExtensions().extensions,
+                childRuntime
+              ),
+      },
+      workspace: { lifecycle, attachment, requestHandoff: workspaceHost.requestHandoff },
+      isWorkspaceParked: workspaceHost.isParked,
+      workspaceBlockedAccess: workspaceHost.blockedAccess,
+      onReactivationChange: parts.programStatus.changed,
+      ...(orb === undefined ? {} : { remote: orb.workRemote }),
+    })
+  )
+  parts.orb?.bindWork(() => work.close('quit'))
   const extensions: readonly NamedExtension[] = [
     { name: 'dev:background-compaction', factory: compaction.factory },
     { name: 'dev:session-guard', factory: guard.factory },
     { name: 'dev:work', factory: work.factory },
     { name: 'dev:workspace-host', factory: workspaceHost.extensionFactory },
-    { name: 'dev:web', factory: webExtension.createWebExtension(webReader).factory },
+    { name: 'dev:web', factory: sessionModules.createWebExtension(webReader).factory },
     {
       name: 'dev:codemode',
-      factory: codemode.showingOutputLimit(api.createCodemodeExtension({ mode: 'on' })),
+      factory: sessionModules.showingOutputLimit(api.createCodemodeExtension({ mode: 'on' })),
     },
-    { name: 'dev:codemode-output-limit', factory: codemode.codemodeOutputLimit },
+    { name: 'dev:codemode-output-limit', factory: codemodeOutputLimit },
     ...(orb === undefined ? [] : [{ name: 'dev:orb', factory: orb.extensionFactory }]),
     { name: 'dev:terminal-module', factory: parts.terminalModule.askingExtension },
+    ...(parts.onUpdateUi === undefined
+      ? []
+      : [
+          {
+            name: 'dev:update-notice',
+            factory: (pi: ExtensionAPI) => {
+              pi.on('session_start', (_event, ctx) => {
+                if (ctx.mode === 'tui') parts.onUpdateUi?.(ctx.ui)
+              })
+            },
+          },
+        ]),
   ]
   const services = yield* fromPromise('Cannot create Pi session services', () =>
     api.createAgentSessionServices({
@@ -456,21 +825,38 @@ const createRuntime = Effect.fnUntraced(function* (
       settingsManager,
       modelRuntime,
       resourceLoaderOptions: {
-        additionalSkillPaths: [...resources.skillPaths],
         additionalExtensionPaths: [parts.terminalModule.answeringExtensionPath],
         appendSystemPrompt: [profile.guidance],
+        extensionsOverride: providerForwarder.record,
+        skillsOverride: base =>
+          prioritizeSkills(
+            {
+              loadSkills: api.loadSkills,
+              cwd,
+              agentDir: runtimeOptions.agentDir,
+              skillPaths: resources.prioritySkillPaths,
+            },
+            base
+          ),
         extensionFactories: [...(parts.extensions?.(extensions, cwd) ?? extensions)],
       },
       resourceLoaderReloadOptions: {
         resolveProjectTrust: async ({ extensionsResult }) => {
           if (!api.hasTrustRequiringProjectResources(cwd)) return trustStore.get(cwd) ?? true
+          const defaultProjectTrust = settingsManager.getDefaultProjectTrust()
+          if (!hasProjectTrustHandlers(extensionsResult)) {
+            const decision = trustStore.get(cwd)
+            if (decision !== null) return decision
+            if (defaultProjectTrust === 'always') return true
+            if (defaultProjectTrust === 'never' || !projectTrustContext.hasUI) return false
+          }
           const trustResolver = await importPiModule<typeof PiProjectTrust>(
             resolve(packageRoot, 'dist/core/project-trust.js')
           )
           return trustResolver.resolveProjectTrusted({
             cwd,
             trustStore,
-            defaultProjectTrust: settingsManager.getDefaultProjectTrust(),
+            defaultProjectTrust,
             extensionsResult,
             projectTrustContext,
           })
@@ -478,6 +864,7 @@ const createRuntime = Effect.fnUntraced(function* (
       },
     })
   )
+  sessionServices = services
   const result = yield* fromPromise('Cannot create Pi session', () =>
     api.createAgentSessionFromServices({
       services,
@@ -561,11 +948,64 @@ const silenceToolExpansionStatus = (mode: object): void => {
   }
 }
 
+interface NoticeComponent {
+  render(width: number): string[]
+  invalidate(): void
+}
+
+interface InteractiveChatHost {
+  readonly chatContainer?: { readonly addChild: (component: NoticeComponent) => void }
+  readonly ui?: { readonly requestRender: () => void }
+}
+
+const makeUpdateBorder = (api: PiApi, borderColor: (text: string) => string): NoticeComponent =>
+  typeof api.DynamicBorder === 'function'
+    ? new api.DynamicBorder(borderColor)
+    : {
+        render: width => [borderColor('─'.repeat(Math.max(1, width)))],
+        invalidate: () => undefined,
+      }
+
+const showUpdateNotice = (
+  mode: object,
+  api: PiApi,
+  update: PendingUpdate,
+  uiContext: ExtensionUIContext | undefined,
+  tui: TerminalModule | undefined
+): void => {
+  if (uiContext === undefined) return
+  const host = mode as InteractiveChatHost
+  if (
+    typeof host.chatContainer?.addChild !== 'function' ||
+    typeof host.ui?.requestRender !== 'function'
+  ) {
+    uiContext.notify(formatUpdateNoticeText(update), 'info')
+    return
+  }
+  const borderColor = (text: string) => uiContext.theme.fg('accent', text)
+  const spacer: NoticeComponent =
+    tui === undefined ? { render: () => [''], invalidate: () => undefined } : new tui.Spacer(1)
+  const body: NoticeComponent = {
+    render: width => renderUpdateNoticeLines(update, uiContext.theme, width, tui?.wrapTextWithAnsi),
+    invalidate: () => undefined,
+  }
+  host.chatContainer.addChild(spacer)
+  host.chatContainer.addChild(makeUpdateBorder(api, borderColor))
+  host.chatContainer.addChild(body)
+  host.chatContainer.addChild(makeUpdateBorder(api, borderColor))
+  host.ui.requestRender()
+}
+
 const runInteractive = Effect.fnUntraced(function* (
   api: PiApi,
   runtime: AgentRuntime,
   ending: SessionEnd,
-  terminal: InteractiveTerminal | undefined
+  terminal: InteractiveTerminal | undefined,
+  updateNotice?: {
+    readonly update: PendingUpdate
+    readonly uiContext: () => ExtensionUIContext | undefined
+    readonly tui: TerminalModule | undefined
+  }
 ): Effect.fn.Return<void, LauncherError> {
   const mode = new api.InteractiveMode(runtime, {
     ...interactiveStartup(runtime),
@@ -573,7 +1013,13 @@ const runInteractive = Effect.fnUntraced(function* (
   })
   silenceToolExpansionStatus(mode)
   yield* Effect.raceFirst(
-    fromPromise('Pi interactive mode failed', () => mode.run()),
+    fromPromise('Pi interactive mode failed', async () => {
+      if (updateNotice !== undefined) {
+        await mode.init()
+        showUpdateNotice(mode, api, updateNotice.update, updateNotice.uiContext(), updateNotice.tui)
+      }
+      await mode.run()
+    }),
     ending.requested
   )
   const endedPhase = ending.current().phase
@@ -583,7 +1029,7 @@ const runInteractive = Effect.fnUntraced(function* (
     })
 })
 
-type ReleaseExitCode = ReturnType<typeof releaseExitCode> | 130
+type ReleaseExitCode = ReturnType<typeof WorkspaceCommand.releaseExitCode> | 130
 
 const exitText = (code: ReleaseExitCode): string => {
   switch (code) {
@@ -609,12 +1055,13 @@ interface QuitExit {
   readonly text: string
 }
 
-const sweepExit = (receipt: SweepReceipt): QuitExit => {
-  const code = sweepExitCode(receipt)
+const sweepExit = (workspaceCommand: typeof WorkspaceCommand, receipt: SweepReceipt): QuitExit => {
+  const code = workspaceCommand.sweepExitCode(receipt)
   return { code, text: exitText(code) }
 }
 
 const releaseAtQuit = Effect.fnUntraced(function* (
+  workspaceCommand: typeof WorkspaceCommand,
   quitDisplay: typeof QuitDisplay,
   settledAt: number,
   lifecycle: WorkspaceLifecycle,
@@ -625,7 +1072,7 @@ const releaseAtQuit = Effect.fnUntraced(function* (
   graphics: QuitGraphics | undefined,
   settle: (branches: number) => Effect.Effect<void>
 ): Effect.fn.Return<QuitExit> {
-  const swept = sweepExit(receipt)
+  const swept = sweepExit(workspaceCommand, receipt)
   const excluded = new Map<WorkspaceId, string>()
   const preflight = Effect.fnUntraced(function* (
     taskIds: readonly WorkspaceId[],
@@ -643,13 +1090,13 @@ const releaseAtQuit = Effect.fnUntraced(function* (
         excluded.set(taskId, 'The task could not be inspected before confirmation.')
         continue
       }
-      const views = reservedViews(listed.value)
+      const views = workspaceCommand.reservedViews(listed.value)
       const reason = exclusion(receipt, views)
       if (reason !== undefined) {
         excluded.set(taskId, reason)
         continue
       }
-      const artifacts = existingTaskArtifacts(lifecycle.root, taskId)
+      const artifacts = workspaceCommand.existingTaskArtifacts(lifecycle.root, taskId)
       plans.push({ taskId, views, ...(artifacts === undefined ? {} : { artifacts }) })
     }
     return plans
@@ -724,7 +1171,7 @@ const releaseAtQuit = Effect.fnUntraced(function* (
               yield* report(taskId, 'unreported')
               continue
             }
-            const merged = releaseExitCode(results.value) === 0
+            const merged = workspaceCommand.releaseExitCode(results.value) === 0
             outcomes.set(
               taskId,
               merged ? { kind: 'merged', at: settledAt } : { kind: 'failed', at: settledAt }
@@ -773,7 +1220,7 @@ const releaseAtQuit = Effect.fnUntraced(function* (
       text: 'interrupted; each started release reached its recorded result and no other was started',
     }
   if (failed) return { code: 1, text: 'at least one release at quit failed or did not report back' }
-  return sweepExit({
+  return sweepExit(workspaceCommand, {
     ...receipt,
     rows: receipt.rows.filter(row => row.kind !== 'workspace' || !released.has(row.taskId)),
   })
@@ -795,13 +1242,8 @@ export const sweepAtQuit = Effect.fnUntraced(function* (
     }
   }
 ): Effect.fn.Return<void> {
-  const { quitDisplay, quitAnimation, quitScene } = yield* Effect.all(
-    {
-      quitDisplay: Effect.promise(() => import('./quit-display.ts')),
-      quitAnimation: Effect.promise(() => import('./quit-animation.ts')),
-      quitScene: Effect.promise(() => import('./quit-scene.ts')),
-    },
-    { concurrency: 'unbounded' }
+  const { workspaceCommand, quitDisplay, quitAnimation, quitScene } = yield* Effect.promise(
+    () => import('./quit-runtime.ts')
   )
   const style = quitDisplay.terminalStyle(process.stdout, process.env)
   const graphics =
@@ -841,7 +1283,7 @@ export const sweepAtQuit = Effect.fnUntraced(function* (
         return
       }
       const receipt = swept.value
-      const sweptExit = sweepExit(receipt)
+      const sweptExit = sweepExit(workspaceCommand, receipt)
       const settle = (branches: number): Effect.Effect<void> =>
         indicator
           .settle(
@@ -863,6 +1305,7 @@ export const sweepAtQuit = Effect.fnUntraced(function* (
       let exit: QuitExit
       if (input.proceed() && process.stdin.isTTY === true && process.stdout.isTTY === true) {
         exit = yield* releaseAtQuit(
+          workspaceCommand,
           quitDisplay,
           quitScene.SETTLED_AT,
           lifecycle,
@@ -909,7 +1352,12 @@ type Confirmation = 'confirmed' | 'declined' | 'interrupted'
 
 const askConfirmation = (prompt: string): Effect.Effect<Confirmation> =>
   Effect.callback<Confirmation>(resume => {
-    const reader = createInterface({ input: process.stdin, output: process.stdout, terminal: true })
+    const readline = process.getBuiltinModule('node:readline') as typeof Readline
+    const reader = readline.createInterface({
+      input: process.stdin,
+      output: process.stdout,
+      terminal: true,
+    })
     let answered = false
     const answer = (confirmation: Confirmation): void => {
       if (answered) return
@@ -999,6 +1447,7 @@ const write = (text: string, stream: NodeJS.WriteStream = process.stdout): Effec
   })
 
 const confirmRelease = Effect.fnUntraced(function* (
+  workspaceCommand: typeof WorkspaceCommand,
   plan: string,
   subject: string,
   inspectCommand: string,
@@ -1018,14 +1467,15 @@ const confirmRelease = Effect.fnUntraced(function* (
     )
     return 1
   }
-  yield* write(formatReleaseResults(subject, released.value))
-  return releaseExitCode(released.value)
+  yield* write(workspaceCommand.formatReleaseResults(subject, released.value))
+  return workspaceCommand.releaseExitCode(released.value)
 })
 
 const releaseInspectionFailedText = (detail: string): string =>
   `Checkout inspection failed; nothing was released: ${detail}`
 
 const terminalRelease = Effect.fnUntraced(function* (
+  workspaceCommand: typeof WorkspaceCommand,
   dependencies: LauncherDependencies,
   taskId: WorkspaceId
 ): Effect.fn.Return<ReleaseExitCode, never, Scope.Scope> {
@@ -1035,13 +1485,18 @@ const terminalRelease = Effect.fnUntraced(function* (
     yield* write(releaseInspectionFailedText(errorText(Cause.squash(listed.cause))), process.stderr)
     return 1
   }
-  const views = reservedViews(listed.value)
+  const views = workspaceCommand.reservedViews(listed.value)
   if (views.length === 0) {
     yield* write(`Task ${taskId} keeps no checkout; nothing to release.`, process.stderr)
     return 1
   }
   return yield* confirmRelease(
-    releasePlan(taskId, views, existingTaskArtifacts(lifecycle.root, taskId)),
+    workspaceCommand,
+    workspaceCommand.releasePlan(
+      taskId,
+      views,
+      workspaceCommand.existingTaskArtifacts(lifecycle.root, taskId)
+    ),
     `task ${taskId}`,
     `dev workspace inspect ${taskId}`,
     lifecycle.release({ taskId })
@@ -1049,6 +1504,7 @@ const terminalRelease = Effect.fnUntraced(function* (
 })
 
 const terminalPreExistingRelease = Effect.fnUntraced(function* (
+  workspaceCommand: typeof WorkspaceCommand,
   dependencies: LauncherDependencies,
   repositoryRoot: string | undefined
 ): Effect.fn.Return<ReleaseExitCode, never, Scope.Scope> {
@@ -1065,7 +1521,7 @@ const terminalPreExistingRelease = Effect.fnUntraced(function* (
     yield* write(releaseInspectionFailedText(errorText(Cause.squash(listed.cause))), process.stderr)
     return 1
   }
-  const views = unreservedCheckoutViews(listed.value)
+  const views = workspaceCommand.unreservedCheckoutViews(listed.value)
   const [first] = views
   if (first === undefined) {
     yield* write(
@@ -1075,7 +1531,8 @@ const terminalPreExistingRelease = Effect.fnUntraced(function* (
     return 1
   }
   return yield* confirmRelease(
-    preExistingReleasePlan(views),
+    workspaceCommand,
+    workspaceCommand.preExistingReleasePlan(views),
     `the pre-existing checkouts of ${repositoryRoot}`,
     `dev --cwd ${repositoryRoot} workspace list`,
     lifecycle.releasePreExisting({
@@ -1167,7 +1624,7 @@ const orbCommand = Effect.fnUntraced(function* (
   args: readonly string[],
   dataHome: string,
   dependencies: LauncherDependencies
-): Effect.fn.Return<number, LauncherError, RuntimeFactoryServices | Scope.Scope> {
+): Effect.fn.Return<number, LauncherError, FileSystem.FileSystem | Scope.Scope> {
   const [command, ...rest] = args
   const deleting = command === 'delete' && rest.length === 1
   if (!(command === 'setup' && rest.length === 0) && !deleting) {
@@ -1184,7 +1641,19 @@ const orbCommand = Effect.fnUntraced(function* (
     )
     return 2
   }
-  const orb = yield* fromPromise('Cannot load orb mode', () => import('./orb/command.ts'))
+  const { orb, spawner } = yield* Effect.all(
+    {
+      orb: fromPromise('Cannot load orb mode', () => import('./orb/command.ts')),
+      spawner: fromPromise(
+        'Cannot load process spawner',
+        () => import('@effect/platform-node/NodeChildProcessSpawner')
+      ),
+    },
+    { concurrency: 'unbounded' }
+  )
+  const spawnerLayer = spawner.layer.pipe(
+    Layer.provide(Layer.mergeAll(NodeFileSystem.layer, NodePath.layer))
+  )
   return yield* (
     deleting
       ? Effect.flatMap(dependencies.workspaceLifecycle, lifecycle =>
@@ -1192,6 +1661,7 @@ const orbCommand = Effect.fnUntraced(function* (
         )
       : orb.setupOrb({ dataHome, prompt: orb.terminalPrompt, print: printLine })
   ).pipe(
+    Effect.provide(spawnerLayer),
     Effect.as(0),
     Effect.catch(error =>
       Effect.as(write(error.message, process.stderr), error.status === 130 ? 130 : 1)
@@ -1282,6 +1752,7 @@ type TaskChoice =
   | { readonly kind: 'cancelled' }
 
 const chooseTask = Effect.fnUntraced(function* (
+  workspaceCommand: typeof WorkspaceCommand,
   lifecycle: WorkspaceLifecycle,
   repositoryRoot: string,
   taskId: WorkspaceId | undefined,
@@ -1290,7 +1761,7 @@ const chooseTask = Effect.fnUntraced(function* (
   const views = yield* lifecycle
     .inspect({ cwd: repositoryRoot })
     .pipe(Effect.mapError(error => toLauncherError(error, 'Checkout inspection failed')))
-  const resumable = resumableWorkspaces(views)
+  const resumable = workspaceCommand.resumableWorkspaces(views)
   const candidates =
     taskId === undefined
       ? resumable
@@ -1301,8 +1772,8 @@ const chooseTask = Effect.fnUntraced(function* (
       kind: 'refused',
       reason:
         taskId === undefined
-          ? notResumableText({ repositoryRoot }, views)
-          : notResumableText(
+          ? workspaceCommand.notResumableText({ repositoryRoot }, views)
+          : workspaceCommand.notResumableText(
               { repositoryRoot, taskId },
               views.filter(view => view.taskId === taskId)
             ),
@@ -1321,8 +1792,8 @@ const chooseTask = Effect.fnUntraced(function* (
     packageRoot,
     repositoryRoot,
     candidates.map(({ view }) => ({
-      head: headText(view.head),
-      subject: headSubject(view.head),
+      head: workspaceCommand.headText(view.head),
+      subject: workspaceCommand.headSubject(view.head),
       path: view.path,
       lastUsed: view.lastUsedAt,
     }))
@@ -1336,7 +1807,7 @@ const CANNOT_LOAD_SELECTED_PROFILE = 'Cannot load selected profile'
 const diagnosticNodeLine = (): string => {
   let executable: string
   try {
-    executable = realpathSync(process.execPath)
+    executable = realpathSync.native(process.execPath)
   } catch {
     executable = process.execPath
   }
@@ -1350,17 +1821,25 @@ const diagnosticNodeLine = (): string => {
 
 const run = Effect.fnUntraced(function* (
   argv: readonly string[],
-  dependencies: LauncherDependencies
+  dependencies: LauncherDependencies,
+  exitSignal?: { code: SignalCode | undefined }
 ) {
   const options = yield* parseArgs(argv)
-  if (options.help) return yield* printHelp(yield* manifestPaths, yield* dispatchPaths)
+  if (options.help) {
+    const { dispatchPaths } = yield* fromPromise(
+      'Cannot load dispatch configuration module',
+      () => import('./work-dispatch.ts')
+    )
+    return yield* printHelp(yield* manifestPaths, yield* dispatchPaths)
+  }
   const taskRefusal = options.task === undefined ? undefined : taskUsageRefusal(options)
   if (taskRefusal !== undefined) return yield* usageError(taskRefusal)
-  const requestedTaskId =
-    options.task?.id === undefined ? undefined : yield* exactId(options.task.id, 'Task')
-
   if (options.workspaceArgs !== undefined) {
-    const command = yield* parseWorkspaceCommand(options.workspaceArgs)
+    const workspaceCommand = yield* fromPromise(
+      'Cannot load checkout command module',
+      () => import('./workspace-command.ts')
+    )
+    const command = yield* workspaceCommand.parseWorkspaceCommand(options.workspaceArgs)
     if (
       options.saveProfile !== undefined ||
       options.resume !== undefined ||
@@ -1376,10 +1855,14 @@ const run = Effect.fnUntraced(function* (
       })
       return
     }
-    if (!isReleaseCommand(command)) {
-      const result = yield* runReadOnlyWorkspaceCommand(dependencies.workspaceLifecycle, command, {
-        repositoryRoot: gitRoot(options.cwd),
-      })
+    if (!workspaceCommand.isReleaseCommand(command)) {
+      const result = yield* workspaceCommand.runReadOnlyWorkspaceCommand(
+        dependencies.workspaceLifecycle,
+        command,
+        {
+          repositoryRoot: gitRoot(options.cwd),
+        }
+      )
       yield* Effect.sync(() => {
         ;(result.exitCode === 0 ? process.stdout : process.stderr).write(`${result.text}\n`)
         process.exitCode = result.exitCode
@@ -1397,10 +1880,25 @@ const run = Effect.fnUntraced(function* (
     }
     process.exitCode =
       command.kind === 'release'
-        ? yield* terminalRelease(dependencies, command.taskId)
-        : yield* terminalPreExistingRelease(dependencies, yield* gitRoot(options.cwd))
+        ? yield* terminalRelease(workspaceCommand, dependencies, command.taskId)
+        : yield* terminalPreExistingRelease(
+            workspaceCommand,
+            dependencies,
+            yield* gitRoot(options.cwd)
+          )
     return
   }
+  const taskWorkspaceCommand =
+    options.task === undefined
+      ? undefined
+      : yield* fromPromise(
+          'Cannot load checkout command module',
+          () => import('./workspace-command.ts')
+        )
+  const requestedTaskId =
+    options.task?.id === undefined || taskWorkspaceCommand === undefined
+      ? undefined
+      : yield* taskWorkspaceCommand.exactId(options.task.id, 'Task')
 
   if (options.browserArgs !== undefined) {
     if (
@@ -1435,10 +1933,11 @@ const run = Effect.fnUntraced(function* (
       options.resume !== undefined ||
       options.continueSession ||
       options.diagnostics ||
-      options.probeRuntime
+      options.probeRuntime ||
+      options.task !== undefined
     ) {
       yield* write(
-        'orb commands cannot be combined with --orb, --profile, --save-profile, --resume, --continue, --diagnostics, or --probe-runtime.',
+        'orb commands cannot be combined with --orb, --profile, --save-profile, --resume, --continue, --task, --diagnostics, or --probe-runtime.',
         process.stderr
       )
       process.exitCode = 2
@@ -1456,17 +1955,19 @@ const run = Effect.fnUntraced(function* (
     return yield* new LauncherError({
       message: '--orb cannot be combined with --diagnostics or --probe-runtime.',
     })
-  const knownRoots = new Map<string, string>()
-  const rootOf = (cwd: string): Effect.Effect<string | undefined> => {
-    const known = knownRoots.get(cwd)
+  const knownGit = new Map<string, GitRootIdentity>()
+  const inspectCwd = (cwd: string): Effect.Effect<GitRootIdentity> => {
+    const known = knownGit.get(cwd)
     return known === undefined
-      ? Effect.tap(gitRoot(cwd), root =>
+      ? Effect.tap(inspectGitRoot(cwd), info =>
           Effect.sync(() => {
-            if (root !== undefined) knownRoots.set(cwd, root)
+            if (info.root !== undefined) knownGit.set(cwd, info)
           })
         )
       : Effect.succeed(known)
   }
+  const rootOf = (cwd: string): Effect.Effect<string | undefined> =>
+    inspectCwd(cwd).pipe(Effect.map(info => info.root))
   const launchCwd = yield* launchDirectory(options, rootOf)
   if (launchCwd === undefined) return
   const dataHome = options.dataHome ?? (yield* defaultDataHome)
@@ -1501,47 +2002,114 @@ const run = Effect.fnUntraced(function* (
       return
   }
   const prepareLifecycle = yield* Effect.cached(dependencies.workspaceLifecycle)
+  const canPrefetchFreshLaunch =
+    !options.diagnostics &&
+    options.task === undefined &&
+    options.resume === undefined &&
+    !options.continueSession
+  const diagnosticsWithoutPiApi =
+    options.diagnostics && options.resume === undefined && !options.continueSession
   const {
-    selection,
-    pi: { api, packageInfo },
+    profileState: { selection, prefetchedLaunch },
+    pi,
     sessionsPath,
-    webModules,
   } = yield* Effect.all(
     {
       lifecycle: options.diagnostics ? Effect.void : Effect.asVoid(prepareLifecycle),
-      selection: resolveSelection({
-        cwd: launchCwd,
-        dataHome,
-        defaultProfile: catalog.defaultProfile,
-        explicit: options.profile,
-      }).pipe(Effect.mapError(error => toLauncherError(error, CANNOT_RESOLVE_PROFILE_SELECTION))),
-      pi: loadPi.pipe(Effect.tap(() => Effect.sync(() => flushCompileCache()))),
+      leasePrepare: options.diagnostics ? Effect.void : Effect.ignore(lease.prepare),
+      profileState: Effect.gen(function* () {
+        const launchGit = yield* inspectCwd(launchCwd)
+        const resolvedSelection = yield* resolveSelection({
+          cwd: launchCwd,
+          dataHome,
+          defaultProfile: catalog.defaultProfile,
+          explicit: options.profile,
+          identity: launchGit.identity,
+        }).pipe(Effect.mapError(error => toLauncherError(error, CANNOT_RESOLVE_PROFILE_SELECTION)))
+        const prefetched = canPrefetchFreshLaunch
+          ? yield* Effect.exit(
+              Effect.gen(function* () {
+                const prefetchedProfile = yield* catalog
+                  .load(resolvedSelection.profile)
+                  .pipe(
+                    Effect.mapError(error => toLauncherError(error, CANNOT_LOAD_SELECTED_PROFILE))
+                  )
+                const prefetchedRoot = yield* rootOf(launchCwd)
+                const prefetchedResources = yield* composeResources({
+                  cwd: launchCwd,
+                  gitRoot: prefetchedRoot,
+                  profile: prefetchedProfile,
+                }).pipe(
+                  Effect.mapError(error => toLauncherError(error, CANNOT_COMPOSE_PROFILE_RESOURCES))
+                )
+                return { profile: prefetchedProfile, resources: prefetchedResources }
+              })
+            )
+          : undefined
+        return { selection: resolvedSelection, prefetchedLaunch: prefetched }
+      }),
+      pi: diagnosticsWithoutPiApi
+        ? resolvePiPackage.pipe(Effect.map(packageInfo => ({ api: undefined, packageInfo })))
+        : loadPi,
       sessionsPath: sessionDir(dataHome).pipe(
         Effect.mapError(error => toLauncherError(error, CANNOT_PREPARE_SESSION_DIRECTORY))
       ),
-      webModules: options.diagnostics
-        ? Effect.undefined
-        : Effect.all(
-            {
-              owner: fromPromise(
-                'Cannot load browser module',
-                () => import('./web-browser-owner.ts')
-              ),
-              reader: fromPromise('Cannot load web reader module', () => import('./web-reader.ts')),
-              compaction: fromPromise(
-                'Cannot load background compaction module',
-                () => import('./background-compaction.ts')
-              ),
-            },
-            { concurrency: 'unbounded' }
-          ),
     },
     { concurrency: 'unbounded' }
   )
+  const { packageInfo } = pi
+  const printDiagnostics = (recordedProfile: string | undefined) =>
+    Effect.gen(function* () {
+      const diagnosticProfile = yield* catalog
+        .load(recordedProfile ?? selection.profile)
+        .pipe(Effect.mapError(error => toLauncherError(error, CANNOT_LOAD_SELECTED_PROFILE)))
+      const { diagnosticResources, dispatch } = yield* Effect.all(
+        {
+          diagnosticResources: rootOf(launchCwd).pipe(
+            Effect.flatMap(root =>
+              composeResources({
+                cwd: launchCwd,
+                gitRoot: root,
+                profile: diagnosticProfile,
+              })
+            ),
+            Effect.mapError(error => toLauncherError(error, CANNOT_COMPOSE_PROFILE_RESOURCES))
+          ),
+          dispatch: fromPromise(
+            'Cannot load dispatch configuration module',
+            () => import('./work-dispatch.ts')
+          ).pipe(
+            Effect.flatMap(({ readDispatch }) =>
+              readDispatch.pipe(
+                Effect.mapError(error =>
+                  toLauncherError(error, 'Cannot read dispatch configuration')
+                )
+              )
+            )
+          ),
+        },
+        { concurrency: 'unbounded' }
+      )
+      yield* Effect.sync(() => {
+        process.stdout.write(
+          `cwd: ${launchCwd}\n${diagnosticNodeLine()}\npi: ${packageInfo.version} (${packageInfo.root})\ndata home: ${dataHome}\ndispatch: ${dispatch.path}\nselection: ${recordedProfile ?? selection.profile} (${recordedProfile === undefined ? selection.source : 'conversation metadata'})\n`
+        )
+        process.stdout.write(
+          `SOUL.md: ${diagnosticResources.soulPath}\nresource paths:\n${resourceSummary(diagnosticResources)}\n`
+        )
+      })
+    })
+  if (diagnosticsWithoutPiApi) {
+    yield* printDiagnostics(undefined)
+    return
+  }
+  const { api } = pi
+  if (api === undefined) return yield* new LauncherError({ message: CANNOT_RESOLVE_PI_RELEASE })
   const guard = createSessionGuard(lease)
   let pausedWork: ResumeCandidate | undefined
-  if (options.task !== undefined) {
+  if (options.task !== undefined && taskWorkspaceCommand !== undefined) {
     const choice = yield* chooseTask(
+      taskWorkspaceCommand,
       yield* prepareLifecycle,
       (yield* rootOf(launchCwd)) ?? launchCwd,
       requestedTaskId,
@@ -1559,9 +2127,7 @@ const run = Effect.fnUntraced(function* (
   }
   const resumedPath =
     options.resume ??
-    (options.continueSession
-      ? yield* findRecentSession(packageInfo.root, launchCwd, sessionsPath)
-      : undefined)
+    (options.continueSession ? yield* findRecentSession(launchCwd, sessionsPath) : undefined)
   const openSessions = Effect.gen(function* () {
     if (resumedPath !== undefined && !options.diagnostics)
       yield* lease.protect({ path: resumedPath })
@@ -1582,35 +2148,7 @@ const run = Effect.fnUntraced(function* (
         'This conversation has no dev profile metadata. Resume it with an explicit --profile choice.',
     })
   if (options.diagnostics) {
-    const diagnosticProfile = yield* catalog
-      .load(recorded ?? selection.profile)
-      .pipe(Effect.mapError(error => toLauncherError(error, CANNOT_LOAD_SELECTED_PROFILE)))
-    const { diagnosticResources, dispatch } = yield* Effect.all(
-      {
-        diagnosticResources: rootOf(launchCwd).pipe(
-          Effect.flatMap(root =>
-            composeResources({
-              cwd: launchCwd,
-              gitRoot: root,
-              profile: diagnosticProfile,
-            })
-          ),
-          Effect.mapError(error => toLauncherError(error, CANNOT_COMPOSE_PROFILE_RESOURCES))
-        ),
-        dispatch: readDispatch.pipe(
-          Effect.mapError(error => toLauncherError(error, 'Cannot read dispatch configuration'))
-        ),
-      },
-      { concurrency: 'unbounded' }
-    )
-    yield* Effect.sync(() => {
-      process.stdout.write(
-        `cwd: ${launchCwd}\n${diagnosticNodeLine()}\npi: ${packageInfo.version} (${packageInfo.root})\ndata home: ${dataHome}\ndispatch: ${dispatch.path}\nselection: ${recorded ?? selection.profile} (${recorded === undefined ? selection.source : 'conversation metadata'})\n`
-      )
-      process.stdout.write(
-        `SOUL.md: ${diagnosticResources.soulPath}\nresource paths:\n${resourceSummary(diagnosticResources)}\n`
-      )
-    })
+    yield* printDiagnostics(recorded)
     return
   }
   const workspaceLifecycle = yield* prepareLifecycle
@@ -1623,72 +2161,45 @@ const run = Effect.fnUntraced(function* (
   const readerScope = yield* Effect.acquireRelease(Scope.make(), scope =>
     Scope.close(scope, Exit.void)
   )
-  if (webModules === undefined)
-    return yield* new LauncherError({ message: 'Web modules were not loaded for session startup' })
-  const { makeOwnerBootstrap, makeSessionRenderer } = webModules.owner
-  const { makeWebReader } = webModules.reader
-  const { fenceRuntimeDisposal } = webModules.compaction
-  const canPrefetchLaunchResources = pausedWork === undefined && resumedPath === undefined
-  const { attachment, webReader, prefetchedLaunch, prefetchedModelRuntime } = yield* Effect.all(
+  const webReader = yield* makeLazyWebReader(dataHome, readerScope)
+  const { attachment, prefetchedModelRuntime, sessionModules } = yield* Effect.all(
     {
-      attachment: workspaceLifecycle
-        .attach({
+      attachment: Effect.exit(
+        workspaceLifecycle.attach({
           conversation: { sessionId, sessionFile, dataHome },
           cwd: sessions.getCwd(),
           ...(pausedWork === undefined ? {} : { selection: pausedWork.selection }),
         })
-        .pipe(
-          Effect.mapError(
-            error =>
-              new LauncherError({
-                message: `Cannot attach this conversation to a checkout: ${error.message}\n${keptConversationGuidance(sessionFile)}`,
-                cause: error,
-              })
-          )
-        ),
-      webReader: Scope.provide(readerScope)(
-        Effect.flatMap(
-          makeSessionRenderer({
-            dataHome,
-            ensureOwner: makeOwnerBootstrap({
-              dataHome,
-              onFailure: message => {
-                process.stderr.write(`The shared dev browser could not start: ${message}\n`)
-              },
-            }).ensure,
-          }),
-          renderer => makeWebReader({ renderer })
-        )
       ),
       prefetchedModelRuntime: Effect.exit(
         fromPromise('Cannot create Pi model runtime', () =>
           api.ModelRuntime.create({ authPath: globalPiAuthPath() })
         )
       ),
-      prefetchedLaunch: canPrefetchLaunchResources
-        ? Effect.exit(
-            Effect.gen(function* () {
-              const prefetchedProfile = yield* catalog
-                .load(selection.profile)
-                .pipe(
-                  Effect.mapError(error => toLauncherError(error, CANNOT_LOAD_SELECTED_PROFILE))
-                )
-              const prefetchedRoot = yield* rootOf(launchCwd)
-              const prefetchedResources = yield* composeResources({
-                cwd: launchCwd,
-                gitRoot: prefetchedRoot,
-                profile: prefetchedProfile,
-              }).pipe(
-                Effect.mapError(error => toLauncherError(error, CANNOT_COMPOSE_PROFILE_RESOURCES))
-              )
-              return { profile: prefetchedProfile, resources: prefetchedResources }
-            })
-          )
-        : Effect.undefined,
+      sessionModules: fromPromise(
+        'Cannot load session runtime modules',
+        () => import('./launcher-session-modules.ts')
+      ),
     },
     { concurrency: 'unbounded' }
   )
-  const effectiveCwd = attachment.binding.cwd
+  const {
+    fenceRuntimeDisposal,
+    keptConversationGuidance,
+    makeWorkspaceHost,
+    nodeChildProcessSpawnerLayer,
+    PublicationDestinations,
+    sameConversation,
+  } = sessionModules
+  if (Exit.isFailure(attachment)) {
+    const cause = Cause.squash(attachment.cause)
+    return yield* new LauncherError({
+      message: `Cannot attach this conversation to a checkout: ${errorText(cause)}\n${keptConversationGuidance(sessionFile)}`,
+      cause,
+    })
+  }
+  const attached = attachment.value
+  const effectiveCwd = attached.binding.cwd
   if (resolve(sessions.getCwd()) !== resolve(effectiveCwd)) {
     sessions = yield* fromSync('Cannot reopen Pi session at its authorized checkout cwd', () =>
       api.SessionManager.open(sessionFile, sessionsPath, effectiveCwd)
@@ -1704,15 +2215,19 @@ const run = Effect.fnUntraced(function* (
       })
   }
   const programStatus = makeLeadProgramStatus()
+  const hostServices = PublicationDestinations.layer.pipe(
+    Layer.provideMerge(nodeChildProcessSpawnerLayer),
+    Layer.provideMerge(Layer.mergeAll(NodeFileSystem.layer, NodePath.layer))
+  )
   const workspaceHost = yield* makeWorkspaceHost({
     lifecycle: workspaceLifecycle,
-    attachment,
+    attachment: attached,
     dataHome,
     openSessionManager: (file, cwdOverride) =>
       api.SessionManager.open(file, sessionsPath, cwdOverride),
     orbMode: options.orb,
     onParkingChange: programStatus.changed,
-  })
+  }).pipe(Effect.provide(hostServices))
   const sameLaunchCwd = resolve(effectiveCwd) === resolve(launchCwd)
   const effectiveSelection = sameLaunchCwd
     ? selection
@@ -1812,11 +2327,17 @@ const run = Effect.fnUntraced(function* (
           },
         }
   const terminalModule = makeTerminalModuleSource()
+  const installationRoot = dependencies.coordination?.installationPath
+  const updateCheck = options.probeRuntime
+    ? { pending: undefined, due: false }
+    : inspectUpdateCheck(dataHome, yield* Clock.currentTimeMillis, installationRoot)
+  const pendingUpdate = updateCheck.pending
+  let updateUi: ExtensionUIContext | undefined
   const createRuntimeFactory = yield* makeRuntimeFactory(
     {
       api,
       packageRoot: packageInfo.root,
-      piRelease: packageInfo.release,
+      packageVersion: packageInfo.version,
       dataHome,
       profile,
       guard,
@@ -1826,6 +2347,13 @@ const run = Effect.fnUntraced(function* (
       terminalModule,
       programStatus,
       ...(orbRuntime === undefined ? {} : { orb: orbRuntime }),
+      ...(pendingUpdate === undefined
+        ? {}
+        : {
+            onUpdateUi: ui => {
+              updateUi = ui
+            },
+          }),
     },
     {
       cwd: effectiveCwd,
@@ -1833,17 +2361,18 @@ const run = Effect.fnUntraced(function* (
       ...(Exit.isSuccess(prefetchedModelRuntime)
         ? { modelRuntime: prefetchedModelRuntime.value }
         : {}),
+      sessionModules,
     }
-  )
+  ).pipe(Effect.provide(hostServices))
   const returnCwd = process.cwd()
   const outerScope = yield* Effect.scope
   const ending = makeSessionEnd()
-  const exitOnSignal = (code: SignalCode): Effect.Effect<never> =>
+  const recordSignalExit = (code: SignalCode): Effect.Effect<void> =>
     reported(lease.release.pipe(Effect.orDie)).pipe(
       Effect.andThen(
         Effect.sync(() => {
           process.exitCode = code
-          return process.exit(code)
+          if (exitSignal !== undefined) exitSignal.code = code
         })
       )
     )
@@ -1891,13 +2420,24 @@ const run = Effect.fnUntraced(function* (
         return
       }
       requestCleanup(dataHome, 'startup', dependencies.coordination)
+      if ((process.env.PI_OFFLINE ?? '') === '' && updateCheck.due)
+        yield* Effect.forkScoped(
+          refreshUpdateCheck({
+            dataHome,
+            ...(installationRoot === undefined ? {} : { installationRoot }),
+          }).pipe(Effect.ignore)
+        )
+      setImmediate(() => flushCompileCache()).unref()
       yield* Scope.provide(outerScope)(ending.watchSignals)
       const tui = terminalModule.current()
       yield* runInteractive(
         api,
         runtime,
         ending,
-        tui === undefined ? undefined : programStatus.attach(new tui.ProcessTerminal())
+        tui === undefined ? undefined : programStatus.attach(new tui.ProcessTerminal()),
+        pendingUpdate === undefined
+          ? undefined
+          : { update: pendingUpdate, uiContext: () => updateUi, tui }
       )
       const closing = orbSession
       const step = closing === undefined ? undefined : ending.beginQuitStep(ORB_INTERRUPT_NOTICE)
@@ -1928,7 +2468,10 @@ const run = Effect.fnUntraced(function* (
   return yield* Effect.gen(function* () {
     yield* Effect.ensuring(sessionProgram, Scope.close(readerScope, Exit.void))
     const ended = ending.current()
-    if (ended.phase === 'signalled') return yield* exitOnSignal(ended.code)
+    if (ended.phase === 'signalled') {
+      yield* recordSignalExit(ended.code)
+      return false
+    }
     if (ended.phase !== 'quitting') return false
     yield* lease.release
     const { binding } = workspaceHost.attachment
@@ -1941,12 +2484,21 @@ const run = Effect.fnUntraced(function* (
     yield* Effect.uninterruptible(
       Effect.suspend(() => {
         const interruption = ending.beginSweep(SWEEP_INTERRUPT_NOTICE)
+        let currentCwd: string | undefined
+        try {
+          currentCwd = process.cwd()
+        } catch {}
+        const occupiedPaths = [
+          returnCwd,
+          ...(currentCwd === undefined ? [] : [currentCwd]),
+          binding.conversation.sessionFile,
+        ]
         return interruption === undefined
           ? Effect.interrupt
           : sweepAtQuit(workspaceLifecycle, {
               anchorWorkspaceId: binding.workspaceId,
               delegatedCwds,
-              occupiedPaths: [returnCwd, process.cwd(), binding.conversation.sessionFile],
+              occupiedPaths,
               detached: workspaceHost.isDetached(),
               proceed: interruption.proceed,
               terminal: { hold: interruption.hold, module: terminalModule.current() },
@@ -1968,7 +2520,7 @@ const run = Effect.fnUntraced(function* (
             Cause.hasInterruptsOnly(exit.cause)
               ? Effect.void
               : write(errorText(Cause.squash(exit.cause)), process.stderr)
-          ).pipe(Effect.andThen(exitOnSignal(ended.code)))
+          ).pipe(Effect.andThen(recordSignalExit(ended.code)))
         case 'quitting':
           return write(quitFailureNotice(workspaceHost.isDetached(), exit.cause))
       }
@@ -1976,29 +2528,35 @@ const run = Effect.fnUntraced(function* (
   )
 }, Effect.scoped)
 
-const LauncherServices = Layer.mergeAll(RepositoryRoot.layer, PublicationDestinations.layer).pipe(
-  Layer.provideMerge(NodeServices.layer)
-)
+const LauncherServices = Layer.mergeAll(RepositoryRoot.layer, NodeFileSystem.layer, NodePath.layer)
 
 export const launch = (
   argv: readonly string[],
   dependencies: LauncherDependencies = { workspaceLifecycle: makeWorkspaceLifecycle() }
 ) =>
-  run(argv, dependencies).pipe(
-    Effect.catch(error =>
-      Effect.sync(() => {
-        process.stderr.write(`${error.message}\n`)
-        process.exitCode = error._tag === 'WorkspaceCommandError' ? error.exitCode : 1
-        return false
-      })
-    ),
-
-    Effect.tap(quit =>
-      quit === true ? Effect.sync(() => process.exit(process.exitCode ?? 0)) : Effect.void
-    ),
-    Effect.asVoid,
-    Effect.provide(LauncherServices)
-  )
+  Effect.suspend(() => {
+    const exitSignal: { code: SignalCode | undefined } = { code: undefined }
+    return run(argv, dependencies, exitSignal).pipe(
+      Effect.catch(error =>
+        Effect.sync(() => {
+          if (exitSignal.code !== undefined) return false
+          process.stderr.write(`${error.message}\n`)
+          process.exitCode = error._tag === 'WorkspaceCommandError' ? error.exitCode : 1
+          return false
+        })
+      ),
+      Effect.onExit(() =>
+        exitSignal.code === undefined
+          ? Effect.void
+          : Effect.sync(() => process.exit(exitSignal.code))
+      ),
+      Effect.tap(quit =>
+        quit === true ? Effect.sync(() => process.exit(process.exitCode ?? 0)) : Effect.void
+      ),
+      Effect.asVoid,
+      Effect.provide(LauncherServices)
+    )
+  })
 
 export const main = () =>
   NodeRuntime.runMain(launch(process.argv.slice(2)), { disableErrorReporting: true })

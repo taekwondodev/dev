@@ -6,35 +6,62 @@ import * as Deferred from 'effect/Deferred'
 import * as Duration from 'effect/Duration'
 import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
+import * as Fiber from 'effect/Fiber'
 import * as Schedule from 'effect/Schedule'
-import * as Schema from 'effect/Schema'
 import * as Scope from 'effect/Scope'
 import * as Semaphore from 'effect/Semaphore'
 import { errorText } from './error-text.ts'
-import { observeFamily, processTable, type ObservedProcess } from './process-family.ts'
+import { observeFamily, processInfo, processTable, type ObservedProcess } from './process-family.ts'
+import { BrowserError, type RenderedPage } from './web-browser-protocol.ts'
 import type { WebNetworkError } from './web-network.ts'
 
-export class BrowserError extends Schema.TaggedError<
-  BrowserError,
-  { readonly brand: unique symbol }
->()('BrowserError', {
-  reason: Schema.Literals(['launch', 'protocol', 'navigation', 'timeout', 'shutdown']),
-  message: Schema.String,
-}) {}
+export { BrowserError, type RenderedPage } from './web-browser-protocol.ts'
 
 const fail = (reason: BrowserError['reason'], message: string) =>
   new BrowserError({ reason, message })
 
-const CdpMessage = Schema.Struct({
-  id: Schema.optional(Schema.Finite),
-  sessionId: Schema.optional(Schema.String),
-  method: Schema.optional(Schema.String),
-  params: Schema.optional(Schema.Unknown),
-  result: Schema.optional(Schema.Unknown),
-  error: Schema.optional(Schema.Struct({ code: Schema.Finite, message: Schema.String })),
-})
-type CdpMessage = typeof CdpMessage.Type
-const decodeMessage = Schema.decodeUnknownResult(Schema.fromJsonString(CdpMessage))
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+
+const isFiniteNumber = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isFinite(value)
+
+interface CdpMessage {
+  readonly id?: number
+  readonly sessionId?: string
+  readonly method?: string
+  readonly params?: unknown
+  readonly result?: unknown
+  readonly error?: { readonly code: number; readonly message: string }
+}
+
+const parseCdpMessage = (raw: string): CdpMessage | undefined => {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return undefined
+  }
+  if (!isRecord(parsed)) return undefined
+  const { id, sessionId, method, params, result, error } = parsed
+  if (id !== undefined && !isFiniteNumber(id)) return undefined
+  if (sessionId !== undefined && typeof sessionId !== 'string') return undefined
+  if (method !== undefined && typeof method !== 'string') return undefined
+  let parsedError: { readonly code: number; readonly message: string } | undefined
+  if (error !== undefined) {
+    if (!isRecord(error) || !isFiniteNumber(error.code) || typeof error.message !== 'string')
+      return undefined
+    parsedError = { code: error.code, message: error.message }
+  }
+  return {
+    ...(id === undefined ? {} : { id }),
+    ...(sessionId === undefined ? {} : { sessionId }),
+    ...(method === undefined ? {} : { method }),
+    ...(params === undefined ? {} : { params }),
+    ...(result === undefined ? {} : { result }),
+    ...(parsedError === undefined ? {} : { error: parsedError }),
+  }
+}
 
 export interface CdpEvent {
   readonly method: string
@@ -44,6 +71,7 @@ export interface CdpEvent {
 
 export interface CdpClient {
   send(method: string, params?: unknown, sessionId?: string): Effect.Effect<unknown, BrowserError>
+  readonly post?: (method: string, params?: unknown, sessionId?: string) => void
   subscribe(listener: (event: CdpEvent) => void): () => void
   readonly closed: Deferred.Deferred<void, BrowserError>
 }
@@ -71,8 +99,9 @@ const makeCdpClient = Effect.fnUntraced(function* (
   const dispatch = (message: CdpMessage) => {
     if (message.id !== undefined) {
       const resume = pending.get(message.id)
+      if (resume === undefined) return
       pending.delete(message.id)
-      resume?.(
+      resume(
         message.error === undefined
           ? Exit.succeed(message.result)
           : Exit.fail(fail('protocol', `${message.error.message} (${message.error.code})`))
@@ -109,8 +138,8 @@ const makeCdpClient = Effect.fnUntraced(function* (
         pendingChunks = []
         pendingBytes = 0
       }
-      const decoded = decodeMessage(raw)
-      if (decoded._tag === 'Success') dispatch(decoded.success)
+      const decoded = parseCdpMessage(raw)
+      if (decoded !== undefined) dispatch(decoded)
       offset = separator + 1
       separator = chunk.indexOf(0, offset)
     }
@@ -128,8 +157,14 @@ const makeCdpClient = Effect.fnUntraced(function* (
     }
   })
   input.on('end', () => settleAll(fail('shutdown', 'Chrome closed its DevTools connection')))
+  input.on('close', () => settleAll(fail('shutdown', 'Chrome closed its DevTools connection')))
   input.on('error', cause => settleAll(fail('protocol', chromeConnectionFailedText(cause))))
   output.on('error', cause => settleAll(fail('protocol', chromeConnectionFailedText(cause))))
+  const writeFrame = (id: number, method: string, params: unknown, sessionId?: string): void => {
+    output.write(
+      `${JSON.stringify({ id, method, params, ...(sessionId === undefined ? {} : { sessionId }) })}\0`
+    )
+  }
   return {
     closed,
     subscribe(listener) {
@@ -137,6 +172,11 @@ const makeCdpClient = Effect.fnUntraced(function* (
       return () => {
         listeners.delete(listener)
       }
+    },
+    post(method, params = {}, sessionId) {
+      if (Deferred.isDoneUnsafe(closed)) return
+      nextId += 1
+      writeFrame(nextId, method, params, sessionId)
     },
     send: (method, params = {}, sessionId) =>
       Effect.callback<unknown, BrowserError>(resume => {
@@ -147,9 +187,7 @@ const makeCdpClient = Effect.fnUntraced(function* (
         nextId += 1
         const id = nextId
         pending.set(id, exit => resume(exit))
-        output.write(
-          `${JSON.stringify({ id, method, params, ...(sessionId === undefined ? {} : { sessionId }) })}\0`
-        )
+        writeFrame(id, method, params, sessionId)
         return Effect.sync(() => {
           pending.delete(id)
         })
@@ -161,6 +199,8 @@ export interface ChromeLaunch {
   readonly executable: string
   readonly userDataDir: string
   readonly extraArguments?: readonly string[]
+  readonly shutdownGrace?: Duration.Duration
+  readonly descendantSettle?: Duration.Duration
 }
 
 const chromeArguments = (launch: ChromeLaunch): readonly string[] => [
@@ -169,14 +209,20 @@ const chromeArguments = (launch: ChromeLaunch): readonly string[] => [
   `--user-data-dir=${launch.userDataDir}`,
   '--no-first-run',
   '--no-default-browser-check',
+  '--disable-background-mode',
   '--disable-background-networking',
+  '--disable-client-side-phishing-detection',
   '--disable-sync',
   '--disable-extensions',
   '--disable-component-update',
   '--disable-default-apps',
+  '--disable-domain-reliability',
   '--disable-breakpad',
   '--disable-crash-reporter',
+  '--disable-hang-monitor',
+  '--disable-prompt-on-repost',
   '--metrics-recording-only',
+  '--no-pings',
   '--no-service-autorun',
   '--proxy-server=direct://',
   '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
@@ -184,6 +230,7 @@ const chromeArguments = (launch: ChromeLaunch): readonly string[] => [
   '--disable-renderer-backgrounding',
   '--disable-background-timer-throttling',
   '--disable-backgrounding-occluded-windows',
+  '--disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,AudioServiceOutOfProcess',
   '--disk-cache-size=67108864',
   '--js-flags=--max-old-space-size=512',
   '--mute-audio',
@@ -214,16 +261,18 @@ const chromeEnvironment = (): NodeJS.ProcessEnv => {
 const LAUNCH_TIMEOUT = Duration.seconds(35)
 const EXIT_GRACE = Duration.seconds(5)
 const DESCENDANT_SETTLE = Duration.seconds(10)
+const SETTLE_INITIAL_INTERVAL = Duration.millis(20)
 const SETTLE_INTERVAL = Duration.millis(200)
-const SETTLE_HARD_CAP = Duration.times(DESCENDANT_SETTLE, 2)
 
 const waitForExit = (child: ChildProcess): Effect.Effect<void> =>
   Effect.callback<void>(resume => {
     if (child.exitCode !== null || child.signalCode !== null) {
       resume(Effect.void)
-      return
+      return Effect.void
     }
-    child.once('exit', () => resume(Effect.void))
+    const onExit = () => resume(Effect.void)
+    child.once('exit', onExit)
+    return Effect.sync(() => child.removeListener('exit', onExit))
   })
 
 interface ChromeFamily {
@@ -238,25 +287,43 @@ export type BrowserShutdown =
 const shutdown = Effect.fnUntraced(function* (
   child: ChildProcess,
   cdp: CdpClient,
-  family: ChromeFamily
+  toChrome: Writable,
+  fromChrome: Readable,
+  family: ChromeFamily,
+  timings: {
+    readonly shutdownGrace?: Duration.Duration
+    readonly descendantSettle?: Duration.Duration
+  }
 ): Effect.fn.Return<BrowserShutdown> {
+  const exitGrace = timings.shutdownGrace ?? EXIT_GRACE
+  const descendantSettle = timings.descendantSettle ?? DESCENDANT_SETTLE
+  const settleHardCap = Duration.times(descendantSettle, 2)
   if (!Deferred.isDoneUnsafe(cdp.closed))
     yield* Effect.ignore(Effect.timeout(cdp.send('Browser.close'), Duration.seconds(2)))
-  const exited = yield* Effect.timeoutOption(waitForExit(child), EXIT_GRACE)
+  yield* Effect.sync(() => {
+    toChrome.destroy()
+    fromChrome.destroy()
+  })
+  const exited = yield* Effect.timeoutOption(waitForExit(child), exitGrace)
   if (exited._tag === 'None') {
-    child.kill('SIGKILL')
-    yield* Effect.ignore(Effect.timeout(waitForExit(child), EXIT_GRACE))
+    yield* Effect.sync(() => {
+      try {
+        child.kill('SIGKILL')
+      } catch {}
+    })
+    yield* Effect.ignore(Effect.timeout(waitForExit(child), exitGrace))
   }
   const { pid } = child
   if (pid === undefined) return { kind: 'settled' }
   const sweep = Effect.gen(function* () {
+    const rootExited = child.exitCode !== null || child.signalCode !== null
     if (family.root === undefined) {
       const table = yield* processTable
       return table.filter(item => item.group === pid).length
     }
     const observed = yield* observeFamily(
       { pid, root: family.root, known: family.known, reported: undefined },
-      { rootExited: true, report: () => Effect.void }
+      { rootExited, report: () => Effect.void }
     )
     family.known = observed.known.flatMap(item =>
       item.birth === undefined ? [] : [{ ...item, birth: item.birth }]
@@ -270,18 +337,21 @@ const shutdown = Effect.fnUntraced(function* (
   const settled = yield* Effect.exit(
     Effect.timeout(
       Effect.repeat(sweep, {
-        schedule: Schedule.spaced(SETTLE_INTERVAL).pipe(
-          Schedule.upTo({ duration: DESCENDANT_SETTLE })
+        schedule: Schedule.exponential(SETTLE_INITIAL_INTERVAL, 2).pipe(
+          Schedule.modifyDelay(({ duration }) =>
+            Effect.succeed(Duration.min(duration, SETTLE_INTERVAL))
+          ),
+          Schedule.upTo({ duration: descendantSettle })
         ),
         until: remaining => remaining === 0,
       }),
-      SETTLE_HARD_CAP
+      settleHardCap
     )
   )
   if (Exit.isSuccess(settled) && settled.value === 0) return { kind: 'settled' }
   return {
     kind: 'unobserved',
-    message: `Could not verify Chrome helpers stopped: ${Exit.isSuccess(settled) ? `${settled.value} still running after ${Duration.toSeconds(DESCENDANT_SETTLE)} seconds` : errorText(settled.cause)}`,
+    message: `Could not verify Chrome helpers stopped: ${Exit.isSuccess(settled) ? `${settled.value} still running after ${Duration.toSeconds(descendantSettle)} seconds` : errorText(settled.cause)}`,
   }
 })
 
@@ -311,10 +381,15 @@ export const launchChrome = (
         catch: cause => fail('launch', chromeStartFailedText(cause)),
       })
       const spawned = yield* Effect.callback<void, BrowserError>(resume => {
-        child.once('spawn', () => resume(Effect.void))
-        child.once('error', cause =>
+        const onSpawn = () => resume(Effect.void)
+        const onError = (cause: unknown) =>
           resume(Effect.fail(fail('launch', chromeStartFailedText(cause))))
-        )
+        child.once('spawn', onSpawn)
+        child.once('error', onError)
+        return Effect.sync(() => {
+          child.removeListener('spawn', onSpawn)
+          child.removeListener('error', onError)
+        })
       }).pipe(Effect.exit)
       if (Exit.isFailure(spawned)) return yield* Effect.failCause(spawned.cause)
       const [, , , toChrome, fromChrome] = child.stdio
@@ -324,8 +399,8 @@ export const launchChrome = (
       }
       const { pid } = child
       if (pid === undefined) return yield* fail('launch', 'Chrome reported no process id')
-      const table = yield* processTable.pipe(Effect.orElseSucceed(() => []))
-      const family: ChromeFamily = { root: table.find(item => item.pid === pid), known: [] }
+      const root = yield* processInfo(pid).pipe(Effect.orElseSucceed(() => undefined))
+      const family: ChromeFamily = { root, known: [] }
       const cdp = yield* makeCdpClient(fromChrome, toChrome)
       const closing = yield* Semaphore.make(1)
       const key = resolve(launch.userDataDir)
@@ -335,7 +410,7 @@ export const launchChrome = (
           Effect.suspend(() =>
             settled
               ? Effect.succeed({ kind: 'settled' } as const)
-              : shutdown(child, cdp, family).pipe(
+              : shutdown(child, cdp, toChrome, fromChrome, family, launch).pipe(
                   Effect.tap(outcome =>
                     Effect.sync(() => {
                       settled = outcome.kind === 'settled'
@@ -348,7 +423,7 @@ export const launchChrome = (
           )
         )
         .pipe(Effect.uninterruptible)
-      yield* Effect.timeoutOrElse(cdp.send('Browser.getVersion'), {
+      yield* Effect.timeoutOrElse(cdp.send('Browser.setDownloadBehavior', { behavior: 'deny' }), {
         duration: LAUNCH_TIMEOUT,
         orElse: () =>
           Effect.fail(
@@ -357,26 +432,18 @@ export const launchChrome = (
               `Chrome did not answer within ${Duration.toSeconds(LAUNCH_TIMEOUT)} seconds`
             )
           ),
-      }).pipe(
-        Effect.andThen(cdp.send('Browser.setDownloadBehavior', { behavior: 'deny' })),
-        Effect.tapError(() => close)
-      )
+      }).pipe(Effect.tapError(() => close))
       return { browser: { cdp, pid } satisfies Browser, close }
     }),
     ({ close }) => close
   ).pipe(Effect.map(({ browser }) => browser))
 
-export interface RenderedPage {
-  readonly finalUrl: string
-  readonly title: string
-  readonly html: string
-  readonly htmlTruncated: boolean
-  readonly status: number | undefined
-  readonly blockedRequests: number
-}
+export type SyncAdmission = 'admitted' | 'refused' | 'async'
 
 export interface SubrequestPolicy {
   admit(url: string): Effect.Effect<void, WebNetworkError>
+  readonly admitSync?: (url: string) => SyncAdmission
+  readonly forRender?: () => SubrequestPolicy
 }
 
 export interface RenderOptions {
@@ -384,68 +451,149 @@ export interface RenderOptions {
   readonly maxHtmlChars: number
 }
 
+export interface RenderHostOptions {
+  readonly prewarm?: boolean
+}
+
 export interface RenderHost {
   render(url: string, options: RenderOptions): Effect.Effect<RenderedPage, BrowserError>
   readonly active: () => number
 }
 
-const Attached = Schema.Struct({ sessionId: Schema.String })
-const Created = Schema.Struct({ targetId: Schema.String })
-const Evaluated = Schema.Struct({
-  result: Schema.Struct({ value: Schema.optional(Schema.Unknown) }),
-})
-const PausedRequest = Schema.Struct({
-  requestId: Schema.String,
-  frameId: Schema.optional(Schema.String),
-  resourceType: Schema.optional(Schema.String),
-  request: Schema.Struct({ url: Schema.String }),
-})
-const DetachedEvent = Schema.Struct({ sessionId: Schema.String })
-const AttachedEvent = Schema.Struct({
-  sessionId: Schema.String,
-  waitingForDebugger: Schema.Boolean,
-  targetInfo: Schema.Struct({ targetId: Schema.String, type: Schema.String }),
-})
-const FrameAttachedEvent = Schema.Struct({ frameId: Schema.String })
-const NetworkRequestEvent = Schema.Struct({ requestId: Schema.String })
-const ResponseReceived = Schema.Struct({
-  type: Schema.String,
-  frameId: Schema.optional(Schema.String),
-  response: Schema.Struct({ status: Schema.Finite, url: Schema.String }),
-})
-const NavigateResult = Schema.Struct({ errorText: Schema.optional(Schema.String) })
-const PageSnapshot = Schema.Struct({
-  url: Schema.String,
-  title: Schema.String,
-  html: Schema.String,
-  truncated: Schema.Boolean,
-})
-const decode = <T>(schema: Schema.Decoder<T>) => {
-  const run = Schema.decodeUnknownResult(schema)
-  return (value: unknown): Effect.Effect<T, BrowserError> => {
-    const decoded = run(value)
-    return decoded._tag === 'Success'
-      ? Effect.succeed(decoded.success)
-      : Effect.fail(fail('protocol', `Invalid Chrome reply: ${errorText(decoded.failure)}`))
+interface PausedRequest {
+  readonly requestId: string
+  readonly frameId: string | undefined
+  readonly resourceType: string | undefined
+  readonly url: string
+}
+
+interface AttachedEvent {
+  readonly sessionId: string
+  readonly waitingForDebugger: boolean
+  readonly targetId: string
+  readonly targetType: string
+}
+
+interface PageSnapshot {
+  readonly url: string
+  readonly title: string
+  readonly html: string
+  readonly truncated: boolean
+}
+
+const protocolError = (detail: string): BrowserError =>
+  fail('protocol', `Invalid Chrome reply: ${detail}`)
+
+const decodeCreated = (
+  value: unknown
+): Effect.Effect<{ readonly targetId: string }, BrowserError> =>
+  isRecord(value) && typeof value.targetId === 'string'
+    ? Effect.succeed({ targetId: value.targetId })
+    : Effect.fail(protocolError('missing targetId'))
+
+const decodeAttached = (
+  value: unknown
+): Effect.Effect<{ readonly sessionId: string }, BrowserError> =>
+  isRecord(value) && typeof value.sessionId === 'string'
+    ? Effect.succeed({ sessionId: value.sessionId })
+    : Effect.fail(protocolError('missing sessionId'))
+
+const decodeNavigateResult = (
+  value: unknown
+): Effect.Effect<{ readonly errorText: string | undefined }, BrowserError> => {
+  if (!isRecord(value)) return Effect.fail(protocolError('expected navigation object'))
+  if (value.errorText !== undefined && typeof value.errorText !== 'string')
+    return Effect.fail(protocolError('invalid errorText'))
+  return Effect.succeed({ errorText: value.errorText })
+}
+
+const decodeEvaluatedValue = (value: unknown): Effect.Effect<unknown, BrowserError> =>
+  isRecord(value) && isRecord(value.result)
+    ? Effect.succeed(value.result.value)
+    : Effect.fail(protocolError('missing evaluation result'))
+
+const parsePageSnapshot = (value: unknown): PageSnapshot | undefined => {
+  if (!isRecord(value)) return undefined
+  if (
+    typeof value.url !== 'string' ||
+    typeof value.title !== 'string' ||
+    typeof value.html !== 'string' ||
+    typeof value.truncated !== 'boolean'
+  )
+    return undefined
+  return {
+    url: value.url,
+    title: value.title,
+    html: value.html,
+    truncated: value.truncated,
   }
 }
 
-const decodeAttached = decode(Attached)
-const decodeCreated = decode(Created)
-const decodeEvaluated = decode(Evaluated)
-const decodePausedRequest = decode(PausedRequest)
-const decodeAttachedEvent = decode(AttachedEvent)
-const decodeNavigateResult = decode(NavigateResult)
-const decodePageSnapshot = decode(PageSnapshot)
-const decodeDetachedEvent = Schema.decodeUnknownResult(DetachedEvent)
-const decodeFrameAttachedEvent = Schema.decodeUnknownResult(FrameAttachedEvent)
-const decodeNetworkRequestEvent = Schema.decodeUnknownResult(NetworkRequestEvent)
-const decodeResponseReceived = Schema.decodeUnknownResult(ResponseReceived)
+const decodePageSnapshot = (value: unknown): Effect.Effect<PageSnapshot, BrowserError> => {
+  const parsed = parsePageSnapshot(value)
+  return parsed === undefined
+    ? Effect.fail(protocolError('invalid page snapshot'))
+    : Effect.succeed(parsed)
+}
+
+const parsePausedRequest = (value: unknown): PausedRequest | undefined => {
+  if (!isRecord(value) || typeof value.requestId !== 'string' || !isRecord(value.request))
+    return undefined
+  if (typeof value.request.url !== 'string') return undefined
+  const { frameId, resourceType } = value
+  if (frameId !== undefined && typeof frameId !== 'string') return undefined
+  if (resourceType !== undefined && typeof resourceType !== 'string') return undefined
+  return { requestId: value.requestId, frameId, resourceType, url: value.request.url }
+}
+
+const parseAttachedEvent = (value: unknown): AttachedEvent | undefined => {
+  if (
+    !isRecord(value) ||
+    typeof value.sessionId !== 'string' ||
+    typeof value.waitingForDebugger !== 'boolean' ||
+    !isRecord(value.targetInfo) ||
+    typeof value.targetInfo.targetId !== 'string' ||
+    typeof value.targetInfo.type !== 'string'
+  )
+    return undefined
+  return {
+    sessionId: value.sessionId,
+    waitingForDebugger: value.waitingForDebugger,
+    targetId: value.targetInfo.targetId,
+    targetType: value.targetInfo.type,
+  }
+}
+
+const parseStringField = (value: unknown, key: string): string | undefined => {
+  if (!isRecord(value)) return undefined
+  const field = value[key]
+  return typeof field === 'string' ? field : undefined
+}
+
+const parseResponseReceived = (
+  value: unknown
+):
+  | { readonly type: string; readonly frameId: string | undefined; readonly status: number }
+  | undefined => {
+  if (
+    !isRecord(value) ||
+    typeof value.type !== 'string' ||
+    !isRecord(value.response) ||
+    !isFiniteNumber(value.response.status) ||
+    typeof value.response.url !== 'string'
+  )
+    return undefined
+  if (value.frameId !== undefined && typeof value.frameId !== 'string') return undefined
+  return { type: value.type, frameId: value.frameId, status: value.response.status }
+}
 
 const MAX_TITLE_CHARS = 4096
 const MAX_URL_CHARS = 32 * 1024
 const snapshotScript = (maxHtmlChars: number): string =>
   `(() => { const html = document.documentElement ? document.documentElement.outerHTML : ""; return { url: location.href.slice(0, ${MAX_URL_CHARS}), title: document.title.slice(0, ${MAX_TITLE_CHARS}), html: html.slice(0, ${maxHtmlChars}), truncated: html.length > ${maxHtmlChars} } })()`
+
+const staticSnapshotScript = (maxHtmlChars: number): string =>
+  `(() => { if (document.scripts.length > 0 || window.frames.length > 0 || document.querySelector('script, meta[http-equiv="refresh" i]') !== null || document.body?.hasAttribute('onload') === true) return null; const html = document.documentElement ? document.documentElement.outerHTML : ""; return { url: location.href.slice(0, ${MAX_URL_CHARS}), title: document.title.slice(0, ${MAX_TITLE_CHARS}), html: html.slice(0, ${maxHtmlChars}), truncated: html.length > ${maxHtmlChars} } })()`
 
 const disabledConstructor = (name: string): string =>
   `Object.defineProperty(globalThis, ${JSON.stringify(name)}, { configurable: false, writable: false, value: function ${name}() { throw new DOMException(${JSON.stringify(`${name} is disabled in browser reads`)}, "SecurityError") } })`
@@ -461,10 +609,15 @@ const DISABLED_PAGE_CHANNELS_SCRIPT = [
   'Object.defineProperty(Navigator.prototype, "serviceWorker", { configurable: false, get() { return undefined } })',
 ].join(';')
 const FETCH_PATTERNS = { patterns: [{ urlPattern: '*', requestStage: 'Request' }] }
+const NETWORK_ENABLE_PARAMS = {
+  maxTotalBufferSize: 0,
+  maxResourceBufferSize: 0,
+  maxPostDataSize: 0,
+}
 const WORKER_TARGETS = new Set(['worker', 'shared_worker', 'service_worker'])
-const SKIPPED_RESOURCE_TYPES = new Set(['Font', 'Media', 'Manifest', 'Ping'])
+const SKIPPED_RESOURCE_TYPES = new Set(['Font', 'Image', 'Media', 'Manifest', 'Ping'])
 
-const SETTLE_QUIET_MS = 120
+const SETTLE_QUIET_MS = 40
 const SETTLE_MAX_MS = 750
 const TEARDOWN_SETTLE = Duration.seconds(2)
 const ATTRIBUTION_BUDGET = Duration.millis(500)
@@ -472,8 +625,14 @@ const TOMBSTONE_GRACE = Duration.seconds(2)
 
 type RenderPhase = 'active' | 'closing' | 'closed'
 
+interface PreparedTarget {
+  readonly targetId: string
+  readonly sessionId: string
+}
+
 interface OwnedRender {
   readonly key: number
+  readonly policy: SubrequestPolicy
   readonly targets: Set<string>
   readonly sessions: Set<string>
   readonly pageSessions: Set<string>
@@ -485,10 +644,15 @@ interface OwnedRender {
   readonly detached: Deferred.Deferred<void>
   targetId: string | undefined
   main: { readonly sessionId: string } | undefined
+  navigating: boolean
+  pendingAttaches: number
   blocked: number
   status: number | undefined
   phase: RenderPhase
 }
+
+const isQuiet = (owner: OwnedRender): boolean =>
+  owner.outstanding.size === 0 && owner.inFlightNetwork.size === 0 && owner.pendingAttaches === 0
 
 const notifyActivity = (owner: OwnedRender): void => {
   for (const listener of owner.activityListeners) listener()
@@ -513,8 +677,7 @@ const awaitSettled = (owner: OwnedRender): Effect.Effect<void> =>
         clearTimeout(quietTimer)
         quietTimer = undefined
       }
-      if (owner.outstanding.size === 0 && owner.inFlightNetwork.size === 0)
-        quietTimer = setTimeout(finish, SETTLE_QUIET_MS)
+      if (isQuiet(owner)) quietTimer = setTimeout(finish, SETTLE_QUIET_MS)
     }
     owner.activityListeners.add(reschedule)
     maxTimer = setTimeout(finish, SETTLE_MAX_MS)
@@ -529,9 +692,11 @@ const awaitSettled = (owner: OwnedRender): Effect.Effect<void> =>
 
 export const makeRenderHost = Effect.fnUntraced(function* (
   browser: Browser,
-  policy: SubrequestPolicy
+  policy: SubrequestPolicy,
+  hostOptions: RenderHostOptions = {}
 ): Effect.fn.Return<RenderHost, BrowserError, Scope.Scope> {
   const { cdp } = browser
+  const prewarm = hostOptions.prewarm === true
   const hostScope = yield* Effect.scope
   const handlers = yield* Scope.make()
   const runFork = Effect.runForkWith(yield* Effect.context<never>())
@@ -542,7 +707,12 @@ export const makeRenderHost = Effect.fnUntraced(function* (
   const frameOwners = new Map<string, OwnedRender>()
   const frameWaiters = new Map<string, Set<(owner: OwnedRender) => void>>()
   const renders = new Set<OwnedRender>()
+  const pendingTeardowns = new Set<Fiber.Fiber<void>>()
+  const spareTargets = new Set<string>()
   let nextKey = 0
+  let hostClosing = false
+  let spareReady: PreparedTarget | undefined
+  let spareWarming: Deferred.Deferred<void> | undefined
 
   const registerFrameOwner = (frameId: string, owner: OwnedRender): void => {
     owner.frames.add(frameId)
@@ -559,27 +729,170 @@ export const makeRenderHost = Effect.fnUntraced(function* (
       { autoAttach: true, waitForDebuggerOnStart: true, flatten: true },
       sessionId
     )
-  const enablePage = (owner: OwnedRender, sessionId: string) =>
+  const enablePageSession = (sessionId: string) =>
     Effect.all(
       [
-        Effect.sync(() => owner.pageSessions.add(sessionId)),
         cdp.send('Page.enable', {}, sessionId),
-        cdp.send('Runtime.enable', {}, sessionId),
         cdp.send(
           'Page.addScriptToEvaluateOnNewDocument',
           { source: DISABLED_PAGE_CHANNELS_SCRIPT, runImmediately: true },
           sessionId
         ),
         autoAttach(sessionId),
+        cdp.send('Network.enable', NETWORK_ENABLE_PARAMS, sessionId),
       ],
       { discard: true, concurrency: 'unbounded' }
     )
+  const enablePage = (owner: OwnedRender, sessionId: string) =>
+    Effect.sync(() => owner.pageSessions.add(sessionId)).pipe(
+      Effect.andThen(enablePageSession(sessionId))
+    )
   const enableWorker = (sessionId: string) =>
-    cdp
-      .send('Runtime.evaluate', { expression: DISABLED_WORKER_CHANNELS_SCRIPT }, sessionId)
-      .pipe(Effect.andThen(Effect.ignore(autoAttach(sessionId))))
+    Effect.all(
+      [
+        cdp.send('Runtime.evaluate', { expression: DISABLED_WORKER_CHANNELS_SCRIPT }, sessionId),
+        Effect.ignore(autoAttach(sessionId)),
+        Effect.ignore(cdp.send('Network.enable', NETWORK_ENABLE_PARAMS, sessionId)),
+      ],
+      { discard: true, concurrency: 'unbounded' }
+    )
   const refuse = (requestId: string, sessionId: string | undefined) =>
     cdp.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }, sessionId)
+  const postCommand = (method: string, params: unknown, sessionId: string | undefined): void => {
+    if (cdp.post === undefined) runEvent(cdp.send(method, params, sessionId))
+    else cdp.post(method, params, sessionId)
+  }
+  const postRefuse = (requestId: string, sessionId: string | undefined): void => {
+    postCommand('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }, sessionId)
+  }
+  const postContinue = (requestId: string, sessionId: string | undefined): void => {
+    postCommand('Fetch.continueRequest', { requestId }, sessionId)
+  }
+
+  const closeTarget = (targetId: string) =>
+    Effect.ignore(cdp.send('Target.closeTarget', { targetId }))
+
+  const scheduleWarmSpare = (): void => {
+    if (
+      !prewarm ||
+      hostClosing ||
+      Deferred.isDoneUnsafe(cdp.closed) ||
+      spareReady !== undefined ||
+      spareWarming !== undefined
+    )
+      return
+    const pending = Deferred.makeUnsafe<void>()
+    spareWarming = pending
+    const finishPending = () =>
+      Effect.sync(() => {
+        if (spareWarming === pending) spareWarming = undefined
+        Deferred.doneUnsafe(pending, Exit.void)
+      })
+    runEvent(
+      Effect.gen(function* () {
+        let createdTargetId: string | undefined
+        const cleanupOrphan = () =>
+          Effect.suspend(() => {
+            const orphan = createdTargetId
+            createdTargetId = undefined
+            if (orphan === undefined) return Effect.void
+            spareTargets.delete(orphan)
+            return closeTarget(orphan)
+          })
+        const prepared = yield* Effect.exit(
+          Effect.gen(function* () {
+            const created = yield* cdp
+              .send('Target.createTarget', { url: 'about:blank' })
+              .pipe(Effect.flatMap(decodeCreated))
+            createdTargetId = created.targetId
+            spareTargets.add(created.targetId)
+            const attached = yield* cdp
+              .send('Target.attachToTarget', { targetId: created.targetId, flatten: true })
+              .pipe(Effect.flatMap(decodeAttached))
+            yield* enablePageSession(attached.sessionId)
+            return {
+              targetId: created.targetId,
+              sessionId: attached.sessionId,
+            } satisfies PreparedTarget
+          })
+        ).pipe(Effect.onInterrupt(() => cleanupOrphan().pipe(Effect.andThen(finishPending()))))
+        yield* Effect.uninterruptible(
+          Effect.gen(function* () {
+            if (Exit.isFailure(prepared)) {
+              yield* cleanupOrphan()
+              yield* finishPending()
+              return
+            }
+            const target = prepared.value
+            if (hostClosing || Deferred.isDoneUnsafe(cdp.closed) || spareReady !== undefined) {
+              createdTargetId = undefined
+              spareTargets.delete(target.targetId)
+              yield* finishPending()
+              yield* closeTarget(target.targetId)
+              return
+            }
+            createdTargetId = undefined
+            spareReady = target
+            yield* finishPending()
+          })
+        )
+      })
+    )
+  }
+
+  const bindPrepared = (owner: OwnedRender, prepared: PreparedTarget): void => {
+    spareTargets.delete(prepared.targetId)
+    owner.targetId = prepared.targetId
+    owner.targets.add(prepared.targetId)
+    targetOwners.set(prepared.targetId, owner)
+    registerFrameOwner(prepared.targetId, owner)
+    owner.main = { sessionId: prepared.sessionId }
+    owner.sessions.add(prepared.sessionId)
+    owner.pageSessions.add(prepared.sessionId)
+    sessionOwners.set(prepared.sessionId, owner)
+  }
+
+  const takeSpare = (): PreparedTarget | undefined => {
+    const prepared = spareReady
+    if (prepared === undefined) return undefined
+    spareReady = undefined
+    return prepared
+  }
+
+  const claimOrCreateTarget = (owner: OwnedRender): Effect.Effect<PreparedTarget, BrowserError> =>
+    Effect.gen(function* () {
+      const immediate = takeSpare()
+      if (immediate !== undefined) {
+        bindPrepared(owner, immediate)
+        return immediate
+      }
+      if (spareWarming !== undefined) {
+        yield* Effect.raceFirst(
+          Deferred.await(spareWarming),
+          Deferred.await(cdp.closed).pipe(Effect.ignore)
+        )
+        const warmed = takeSpare()
+        if (warmed !== undefined) {
+          bindPrepared(owner, warmed)
+          return warmed
+        }
+      }
+      const created = yield* cdp
+        .send('Target.createTarget', { url: 'about:blank' })
+        .pipe(Effect.flatMap(decodeCreated))
+      owner.targetId = created.targetId
+      owner.targets.add(created.targetId)
+      targetOwners.set(created.targetId, owner)
+      registerFrameOwner(created.targetId, owner)
+      const attached = yield* cdp
+        .send('Target.attachToTarget', { targetId: created.targetId, flatten: true })
+        .pipe(Effect.flatMap(decodeAttached))
+      owner.main = { sessionId: attached.sessionId }
+      owner.sessions.add(attached.sessionId)
+      sessionOwners.set(attached.sessionId, owner)
+      yield* enablePage(owner, attached.sessionId)
+      return { targetId: created.targetId, sessionId: attached.sessionId } satisfies PreparedTarget
+    })
 
   const awaitAttribution = (frameId: string): Effect.Effect<OwnedRender | undefined> =>
     Effect.callback<OwnedRender | undefined>(resume => {
@@ -616,108 +929,196 @@ export const makeRenderHost = Effect.fnUntraced(function* (
       })
     })
 
-  const handlePaused = Effect.fnUntraced(function* (
+  const handlePausedAsync = Effect.fnUntraced(function* (
     sessionId: string | undefined,
-    params: unknown
+    paused: PausedRequest,
+    knownOwner?: OwnedRender
   ): Effect.fn.Return<void, BrowserError> {
-    const paused = yield* decodePausedRequest(params)
-    const { frameId } = paused
-    let owner = frameId === undefined ? undefined : frameOwners.get(frameId)
-    if (owner === undefined && frameId !== undefined) owner = yield* awaitAttribution(frameId)
+    let owner = knownOwner
+    if (owner === undefined && paused.frameId !== undefined)
+      owner = yield* awaitAttribution(paused.frameId)
     if (owner === undefined || owner.phase !== 'active') {
-      yield* refuse(paused.requestId, sessionId)
+      if (knownOwner !== undefined && knownOwner.outstanding.delete(paused.requestId))
+        notifyActivity(knownOwner)
+      postRefuse(paused.requestId, sessionId)
       return
     }
-    owner.outstanding.set(paused.requestId, sessionId)
-    notifyActivity(owner)
-    const admitted = yield* Effect.exit(policy.admit(paused.request.url))
+    if (knownOwner === undefined) {
+      const syncDecision = owner.policy.admitSync?.(paused.url) ?? 'async'
+      if (syncDecision === 'refused') {
+        if (/^https?:/i.test(paused.url)) owner.blocked += 1
+        postRefuse(paused.requestId, sessionId)
+        return
+      }
+      if (syncDecision === 'admitted') {
+        if (paused.resourceType !== undefined && SKIPPED_RESOURCE_TYPES.has(paused.resourceType))
+          postRefuse(paused.requestId, sessionId)
+        else postContinue(paused.requestId, sessionId)
+        return
+      }
+      owner.outstanding.set(paused.requestId, sessionId)
+      notifyActivity(owner)
+    }
+    const admitted = yield* Effect.exit(owner.policy.admit(paused.url)).pipe(
+      Effect.onInterrupt(() =>
+        Effect.sync(() => {
+          if (owner.outstanding.delete(paused.requestId)) notifyActivity(owner)
+          postRefuse(paused.requestId, sessionId)
+        })
+      )
+    )
     const stillOwned = owner.outstanding.delete(paused.requestId)
     notifyActivity(owner)
     if (stillOwned && owner.phase === 'active') {
       if (Exit.isFailure(admitted)) {
-        if (/^https?:/i.test(paused.request.url)) owner.blocked += 1
-        yield* refuse(paused.requestId, sessionId)
+        if (/^https?:/i.test(paused.url)) owner.blocked += 1
+        postRefuse(paused.requestId, sessionId)
       } else if (
         paused.resourceType !== undefined &&
         SKIPPED_RESOURCE_TYPES.has(paused.resourceType)
       ) {
-        yield* refuse(paused.requestId, sessionId)
-      } else yield* cdp.send('Fetch.continueRequest', { requestId: paused.requestId }, sessionId)
-    } else yield* refuse(paused.requestId, sessionId)
+        postRefuse(paused.requestId, sessionId)
+      } else postContinue(paused.requestId, sessionId)
+    } else postRefuse(paused.requestId, sessionId)
   })
+
+  const dispatchPaused = (sessionId: string | undefined, params: unknown): void => {
+    const paused = parsePausedRequest(params)
+    if (paused === undefined) return
+    const { frameId } = paused
+    const owner = frameId === undefined ? undefined : frameOwners.get(frameId)
+    if (owner === undefined) {
+      if (frameId === undefined) postRefuse(paused.requestId, sessionId)
+      else runEvent(handlePausedAsync(sessionId, paused))
+      return
+    }
+    if (owner.phase !== 'active') {
+      postRefuse(paused.requestId, sessionId)
+      return
+    }
+    const syncDecision = owner.policy.admitSync?.(paused.url) ?? 'async'
+    if (syncDecision === 'refused') {
+      if (/^https?:/i.test(paused.url)) owner.blocked += 1
+      postRefuse(paused.requestId, sessionId)
+      return
+    }
+    if (syncDecision === 'admitted') {
+      if (paused.resourceType !== undefined && SKIPPED_RESOURCE_TYPES.has(paused.resourceType))
+        postRefuse(paused.requestId, sessionId)
+      else postContinue(paused.requestId, sessionId)
+      return
+    }
+    owner.outstanding.set(paused.requestId, sessionId)
+    notifyActivity(owner)
+    runEvent(handlePausedAsync(sessionId, paused, owner))
+  }
 
   const handleAttached = Effect.fnUntraced(function* (
     via: string | undefined,
-    params: unknown
+    attached: AttachedEvent,
+    owner: OwnedRender | undefined
   ): Effect.fn.Return<void, BrowserError> {
-    const { sessionId, waitingForDebugger, targetInfo } = yield* decodeAttachedEvent(params)
-    const inherited = targetInfo.type === 'page' ? undefined : sessionOwners.get(via ?? '')
-    const owner = via === undefined ? targetOwners.get(targetInfo.targetId) : inherited
-    if (owner === undefined || owner.phase !== 'active') {
+    const { sessionId, waitingForDebugger, targetId, targetType } = attached
+    if (owner === undefined) {
       yield* Effect.ignore(cdp.send('Target.detachFromTarget', { sessionId }))
-      if (via !== undefined)
-        yield* Effect.ignore(cdp.send('Target.closeTarget', { targetId: targetInfo.targetId }))
+      if (via !== undefined) yield* closeTarget(targetId)
       return
     }
-    owner.sessions.add(sessionId)
-    owner.targets.add(targetInfo.targetId)
-    sessionOwners.set(sessionId, owner)
-    targetOwners.set(targetInfo.targetId, owner)
-    if (WORKER_TARGETS.has(targetInfo.type)) yield* enableWorker(sessionId)
-    else {
-      registerFrameOwner(targetInfo.targetId, owner)
-      if (via !== undefined) yield* enablePage(owner, sessionId)
-    }
-    if (waitingForDebugger) yield* cdp.send('Runtime.runIfWaitingForDebugger', {}, sessionId)
+    yield* Effect.ensuring(
+      Effect.gen(function* () {
+        if (owner.phase !== 'active') {
+          yield* Effect.ignore(cdp.send('Target.detachFromTarget', { sessionId }))
+          if (via !== undefined) yield* closeTarget(targetId)
+          return
+        }
+        owner.sessions.add(sessionId)
+        owner.targets.add(targetId)
+        sessionOwners.set(sessionId, owner)
+        targetOwners.set(targetId, owner)
+        if (WORKER_TARGETS.has(targetType)) yield* enableWorker(sessionId)
+        else {
+          registerFrameOwner(targetId, owner)
+          if (via !== undefined) yield* enablePage(owner, sessionId)
+        }
+        if (waitingForDebugger) yield* cdp.send('Runtime.runIfWaitingForDebugger', {}, sessionId)
+      }),
+      Effect.sync(() => {
+        owner.pendingAttaches -= 1
+        notifyActivity(owner)
+      })
+    )
   })
 
   const unsubscribe = cdp.subscribe(event => {
-    if (event.method === 'Fetch.requestPaused')
-      runEvent(handlePaused(event.sessionId, event.params))
-    else if (event.method === 'Target.attachedToTarget')
-      runEvent(handleAttached(event.sessionId, event.params))
-    else if (event.method === 'Target.detachedFromTarget') {
-      const decoded = decodeDetachedEvent(event.params)
-      if (decoded._tag !== 'Success') return
-      const owner = sessionOwners.get(decoded.success.sessionId)
-      if (owner?.main?.sessionId === decoded.success.sessionId)
-        Deferred.doneUnsafe(owner.detached, Exit.void)
+    if (event.method === 'Fetch.requestPaused') dispatchPaused(event.sessionId, event.params)
+    else if (event.method === 'Target.attachedToTarget') {
+      const parsed = parseAttachedEvent(event.params)
+      if (parsed === undefined) return
+      if (event.sessionId === undefined && spareTargets.has(parsed.targetId)) return
+      const inherited =
+        parsed.targetType === 'page' ? undefined : sessionOwners.get(event.sessionId ?? '')
+      const owner = event.sessionId === undefined ? targetOwners.get(parsed.targetId) : inherited
+      if (owner !== undefined && owner.phase === 'active') {
+        owner.pendingAttaches += 1
+        notifyActivity(owner)
+        runEvent(handleAttached(event.sessionId, parsed, owner))
+      } else runEvent(handleAttached(event.sessionId, parsed, undefined))
+    } else if (event.method === 'Target.detachedFromTarget') {
+      const detachedId = parseStringField(event.params, 'sessionId')
+      if (detachedId === undefined) return
+      if (spareReady?.sessionId === detachedId) {
+        spareTargets.delete(spareReady.targetId)
+        spareReady = undefined
+        return
+      }
+      const owner = sessionOwners.get(detachedId)
+      if (owner === undefined) return
+      const prefix = `${detachedId}\0`
+      let cleared = false
+      for (const key of owner.inFlightNetwork) {
+        if (key.startsWith(prefix)) {
+          owner.inFlightNetwork.delete(key)
+          cleared = true
+        }
+      }
+      if (cleared) notifyActivity(owner)
+      if (owner.main?.sessionId === detachedId) Deferred.doneUnsafe(owner.detached, Exit.void)
     } else if (event.sessionId === undefined) return
     else if (event.method === 'Page.frameAttached') {
       const owner = sessionOwners.get(event.sessionId)
-      const decoded = decodeFrameAttachedEvent(event.params)
-      if (owner === undefined || decoded._tag !== 'Success') return
-      registerFrameOwner(decoded.success.frameId, owner)
+      const frameId = parseStringField(event.params, 'frameId')
+      if (owner === undefined || frameId === undefined) return
+      registerFrameOwner(frameId, owner)
     } else if (event.method === 'Page.loadEventFired') {
       const owner = sessionOwners.get(event.sessionId)
-      if (owner?.main?.sessionId === event.sessionId) Deferred.doneUnsafe(owner.loaded, Exit.void)
+      if (owner?.main?.sessionId === event.sessionId && owner.navigating)
+        Deferred.doneUnsafe(owner.loaded, Exit.void)
     } else if (event.method === 'Network.requestWillBeSent') {
       const owner = sessionOwners.get(event.sessionId)
-      if (owner?.main?.sessionId !== event.sessionId) return
-      const decoded = decodeNetworkRequestEvent(event.params)
-      if (decoded._tag !== 'Success') return
-      owner.inFlightNetwork.add(decoded.success.requestId)
+      if (owner === undefined) return
+      const requestId = parseStringField(event.params, 'requestId')
+      if (requestId === undefined) return
+      owner.inFlightNetwork.add(`${event.sessionId}\0${requestId}`)
       notifyActivity(owner)
     } else if (
       event.method === 'Network.loadingFinished' ||
       event.method === 'Network.loadingFailed'
     ) {
       const owner = sessionOwners.get(event.sessionId)
-      if (owner?.main?.sessionId !== event.sessionId) return
-      const decoded = decodeNetworkRequestEvent(event.params)
-      if (decoded._tag !== 'Success') return
-      owner.inFlightNetwork.delete(decoded.success.requestId)
-      notifyActivity(owner)
+      if (owner === undefined) return
+      const requestId = parseStringField(event.params, 'requestId')
+      if (requestId === undefined) return
+      if (owner.inFlightNetwork.delete(`${event.sessionId}\0${requestId}`)) notifyActivity(owner)
     } else if (event.method === 'Network.responseReceived') {
       const owner = sessionOwners.get(event.sessionId)
       if (owner?.main?.sessionId !== event.sessionId) return
-      const decoded = decodeResponseReceived(event.params)
+      const parsed = parseResponseReceived(event.params)
       if (
-        decoded._tag === 'Success' &&
-        decoded.success.type === 'Document' &&
-        (decoded.success.frameId === undefined || decoded.success.frameId === owner.targetId)
+        parsed !== undefined &&
+        parsed.type === 'Document' &&
+        (parsed.frameId === undefined || parsed.frameId === owner.targetId)
       )
-        owner.status = decoded.success.response.status
+        owner.status = parsed.status
     }
   })
 
@@ -736,42 +1137,56 @@ export const makeRenderHost = Effect.fnUntraced(function* (
       )
     )
 
-  const teardown = (owner: OwnedRender): Effect.Effect<void> =>
+  const closeOwnedTargets = (owner: OwnedRender, targetId: string | undefined) =>
+    Effect.forEach(
+      owner.pageSessions,
+      sessionId =>
+        Effect.ignore(cdp.send('Emulation.setScriptExecutionDisabled', { value: true }, sessionId)),
+      { discard: true, concurrency: 'unbounded' }
+    ).pipe(
+      Effect.andThen(
+        targetId === undefined
+          ? Effect.void
+          : closeTarget(targetId).pipe(
+              Effect.andThen(
+                owner.main === undefined
+                  ? Effect.void
+                  : Effect.timeoutOption(Deferred.await(owner.detached), TEARDOWN_SETTLE)
+              )
+            )
+      ),
+      Effect.andThen(Effect.forkIn(forget(owner), hostScope)),
+      Effect.asVoid,
+      Effect.uninterruptible
+    )
+
+  const teardown = (owner: OwnedRender, asyncClose: boolean): Effect.Effect<void> =>
     Effect.suspend(() => {
+      if (owner.phase !== 'active') return Effect.void
       owner.phase = 'closing'
       const pending = [...owner.outstanding]
       owner.outstanding.clear()
       const { targetId } = owner
+      if (asyncClose) {
+        for (const [requestId, sessionId] of pending) postRefuse(requestId, sessionId)
+        return Effect.forkIn(closeOwnedTargets(owner, targetId), hostScope).pipe(
+          Effect.tap(fiber =>
+            Effect.sync(() => {
+              pendingTeardowns.add(fiber)
+              fiber.addObserver(() => {
+                pendingTeardowns.delete(fiber)
+              })
+            })
+          ),
+          Effect.asVoid,
+          Effect.uninterruptible
+        )
+      }
       return Effect.forEach(
         pending,
         ([requestId, sessionId]) => Effect.ignore(refuse(requestId, sessionId)),
         { discard: true, concurrency: 'unbounded' }
-      ).pipe(
-        Effect.andThen(
-          Effect.forEach(
-            owner.pageSessions,
-            sessionId =>
-              Effect.ignore(
-                cdp.send('Emulation.setScriptExecutionDisabled', { value: true }, sessionId)
-              ),
-            { discard: true, concurrency: 'unbounded' }
-          )
-        ),
-        Effect.andThen(
-          targetId === undefined
-            ? Effect.void
-            : Effect.ignore(cdp.send('Target.closeTarget', { targetId })).pipe(
-                Effect.andThen(
-                  owner.main === undefined
-                    ? Effect.void
-                    : Effect.timeoutOption(Deferred.await(owner.detached), TEARDOWN_SETTLE)
-                )
-              )
-        ),
-        Effect.andThen(Effect.forkIn(forget(owner), hostScope)),
-        Effect.asVoid,
-        Effect.uninterruptible
-      )
+      ).pipe(Effect.andThen(closeOwnedTargets(owner, targetId)), Effect.uninterruptible)
     })
 
   const render = (url: string, options: RenderOptions): Effect.Effect<RenderedPage, BrowserError> =>
@@ -779,6 +1194,7 @@ export const makeRenderHost = Effect.fnUntraced(function* (
       nextKey += 1
       const owner: OwnedRender = {
         key: nextKey,
+        policy: policy.forRender?.() ?? policy,
         targets: new Set(),
         sessions: new Set(),
         pageSessions: new Set(),
@@ -790,29 +1206,27 @@ export const makeRenderHost = Effect.fnUntraced(function* (
         detached: yield* Deferred.make<void>(),
         targetId: undefined,
         main: undefined,
+        navigating: false,
+        pendingAttaches: 0,
         blocked: 0,
         status: undefined,
         phase: 'active',
       }
       renders.add(owner)
+      let completed = false
       const work = Effect.gen(function* () {
-        const created = yield* cdp
-          .send('Target.createTarget', { url: 'about:blank' })
-          .pipe(Effect.flatMap(decodeCreated))
-        owner.targetId = created.targetId
-        owner.targets.add(created.targetId)
-        targetOwners.set(created.targetId, owner)
-        registerFrameOwner(created.targetId, owner)
-        const attached = yield* cdp
-          .send('Target.attachToTarget', { targetId: created.targetId, flatten: true })
-          .pipe(Effect.flatMap(decodeAttached))
-        owner.main = { sessionId: attached.sessionId }
-        owner.sessions.add(attached.sessionId)
-        sessionOwners.set(attached.sessionId, owner)
-        yield* enablePage(owner, attached.sessionId)
-        yield* cdp.send('Network.enable', {}, attached.sessionId)
+        const parsedUrl = URL.parse(url)
+        if (parsedUrl === null)
+          return yield* fail('navigation', `Refused invalid URL for Chrome navigation: ${url}`)
+        if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:')
+          return yield* fail(
+            'navigation',
+            `Only http and https URLs are loaded in Chrome; refused ${parsedUrl.protocol}`
+          )
+        const target = yield* claimOrCreateTarget(owner)
+        owner.navigating = true
         const navigated = yield* cdp
-          .send('Page.navigate', { url }, attached.sessionId)
+          .send('Page.navigate', { url }, target.sessionId)
           .pipe(Effect.flatMap(decodeNavigateResult))
         if (navigated.errorText !== undefined)
           return yield* fail('navigation', `Chrome could not load ${url}: ${navigated.errorText}`)
@@ -822,22 +1236,34 @@ export const makeRenderHost = Effect.fnUntraced(function* (
             Effect.andThen(Effect.fail(fail('protocol', 'Chrome closed while loading the page')))
           )
         )
-        yield* Effect.raceFirst(
-          awaitSettled(owner),
-          Deferred.await(cdp.closed).pipe(
-            Effect.andThen(Effect.fail(fail('protocol', 'Chrome closed while loading the page')))
+        let snapshot: PageSnapshot | undefined
+        if (owner.sessions.size === 1 && owner.frames.size <= 1 && isQuiet(owner)) {
+          const fast = yield* cdp
+            .send(
+              'Runtime.evaluate',
+              { expression: staticSnapshotScript(options.maxHtmlChars), returnByValue: true },
+              target.sessionId
+            )
+            .pipe(Effect.flatMap(decodeEvaluatedValue))
+          if (fast !== null && fast !== undefined) snapshot = yield* decodePageSnapshot(fast)
+        }
+        if (snapshot === undefined) {
+          scheduleWarmSpare()
+          yield* Effect.raceFirst(
+            awaitSettled(owner),
+            Deferred.await(cdp.closed).pipe(
+              Effect.andThen(Effect.fail(fail('protocol', 'Chrome closed while loading the page')))
+            )
           )
-        )
-        const snapshot = yield* cdp
-          .send(
-            'Runtime.evaluate',
-            { expression: snapshotScript(options.maxHtmlChars), returnByValue: true },
-            attached.sessionId
-          )
-          .pipe(
-            Effect.flatMap(decodeEvaluated),
-            Effect.flatMap(({ result }) => decodePageSnapshot(result.value))
-          )
+          snapshot = yield* cdp
+            .send(
+              'Runtime.evaluate',
+              { expression: snapshotScript(options.maxHtmlChars), returnByValue: true },
+              target.sessionId
+            )
+            .pipe(Effect.flatMap(decodeEvaluatedValue), Effect.flatMap(decodePageSnapshot))
+        }
+        completed = true
         return {
           finalUrl: snapshot.url,
           title: snapshot.title,
@@ -856,14 +1282,58 @@ export const makeRenderHost = Effect.fnUntraced(function* (
               `Chrome did not finish loading ${url} within ${Duration.toSeconds(options.timeout)} seconds`
             )
           ),
-      }).pipe(Effect.ensuring(teardown(owner)))
+      }).pipe(
+        Effect.ensuring(
+          Effect.suspend(() =>
+            teardown(owner, completed).pipe(
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  if (completed) scheduleWarmSpare()
+                })
+              )
+            )
+          )
+        )
+      )
     })
 
   yield* cdp.send('Fetch.enable', FETCH_PATTERNS)
+  scheduleWarmSpare()
   yield* Scope.addFinalizer(
     hostScope,
-    Scope.close(handlers, Exit.void).pipe(
-      Effect.andThen(Effect.ignore(Effect.timeout(cdp.send('Fetch.disable'), Duration.seconds(2)))),
+    Effect.sync(() => {
+      hostClosing = true
+    }).pipe(
+      Effect.andThen(Scope.close(handlers, Exit.void)),
+      Effect.andThen(
+        Effect.all(
+          [
+            Effect.suspend(() => {
+              const unused = spareReady
+              spareReady = undefined
+              if (unused === undefined) return Effect.void
+              spareTargets.delete(unused.targetId)
+              return closeTarget(unused.targetId)
+            }),
+            Effect.suspend(() => {
+              const closing = [...pendingTeardowns]
+              return closing.length === 0
+                ? Effect.void
+                : Effect.ignore(
+                    Effect.timeout(
+                      Effect.forEach(closing, fiber => Fiber.await(fiber), {
+                        discard: true,
+                        concurrency: 'unbounded',
+                      }),
+                      TEARDOWN_SETTLE
+                    )
+                  )
+            }),
+            Effect.ignore(Effect.timeout(cdp.send('Fetch.disable'), Duration.seconds(2))),
+          ],
+          { discard: true, concurrency: 'unbounded' }
+        )
+      ),
       Effect.andThen(Effect.sync(unsubscribe))
     )
   )

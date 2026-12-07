@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { cpSync, existsSync, renameSync } from 'node:fs'
+import { existsSync, renameSync, symlinkSync } from 'node:fs'
 import {
   chmod,
   link,
@@ -19,8 +19,7 @@ import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import * as Effect from 'effect/Effect'
 import * as ManagedRuntime from 'effect/ManagedRuntime'
-import { WorkOwner } from '../../src/work-controller.ts'
-import { checkChildWorkspace } from '../../src/work-child-workspace.ts'
+import { workOwnerLayer } from '../../src/work-controller.ts'
 import { classifyWriteDestination } from '../../src/workspace-paths.ts'
 import { deferred, makeClaims, ownerEffect } from './workspace-check-support.ts'
 import { waitUntil, within } from '../wait.ts'
@@ -51,6 +50,7 @@ const withReport = (
   authorize: operation => base.authorize(operation),
   authorizeWriter: (operation, paused) => base.authorizeWriter(operation, paused),
   select: selection => base.select(selection),
+  isolate: target => base.isolate(target),
   handoff: (transition, replace) => base.handoff(transition, replace),
   withdrawOrbPresence: grant => base.withdrawOrbPresence(grant),
   canContinue: base.canContinue,
@@ -82,7 +82,7 @@ const initCheckout = async (path: string): Promise<void> => {
 }
 const replaceCheckout = (path: string): void => {
   renameSync(path, `${path}.replaced`)
-  cpSync(`${path}.replaced`, path, { recursive: true })
+  symlinkSync(`${path}.replaced`, path)
 }
 const root = await realpath(await mkdtemp(join(tmpdir(), 'dev-workspace-process-')))
 const { claim, passed } = makeClaims()
@@ -151,21 +151,35 @@ try {
         })
         const linked = join(root, 'linked')
         await exec('git', ['-C', cwd, 'worktree', 'add', '--quiet', '--detach', linked, 'HEAD'])
-        await assert.rejects(validatePath(join(linked, 'tracked.txt')), error => {
-          const message = String((error as Error).message)
-          return (
-            /another worktree of this repository/.test(message) &&
-            message.includes(`instead: ${join(cwd, 'tracked.txt')}`)
-          )
-        })
-        await assert.rejects(validatePath(join(linked, 'new', 'file.txt')), error => {
-          const message = String((error as Error).message)
-          return (
-            /another worktree of this repository/.test(message) &&
-            message.includes('new/file.txt does not exist in the current checkout') &&
-            message.includes(`write ${join(cwd, 'new', 'file.txt')}`)
-          )
-        })
+        const nestedLinked = join(cwd, '.dev', 'worktrees', 'nested')
+        await mkdir(join(cwd, '.dev', 'worktrees'), { recursive: true })
+        await exec('git', [
+          '-C',
+          cwd,
+          'worktree',
+          'add',
+          '--quiet',
+          '--detach',
+          nestedLinked,
+          'HEAD',
+        ])
+        for (const worktree of [linked, nestedLinked]) {
+          await assert.rejects(validatePath(join(worktree, 'tracked.txt')), error => {
+            const message = String((error as Error).message)
+            return (
+              /another worktree of this repository/.test(message) &&
+              message.includes(`instead: ${join(cwd, 'tracked.txt')}`)
+            )
+          })
+          await assert.rejects(validatePath(join(worktree, 'new', 'file.txt')), error => {
+            const message = String((error as Error).message)
+            return (
+              /another worktree of this repository/.test(message) &&
+              message.includes('new/file.txt does not exist in the current checkout') &&
+              message.includes(`write ${join(cwd, 'new', 'file.txt')}`)
+            )
+          })
+        }
         await writeFile(join(outside, 'HEAD'), 'ordinary configuration')
         await mkdir(join(outside, 'refs'))
         assert.equal((await validatePath(join(outside, 'file.txt'))).kind, 'external')
@@ -184,7 +198,7 @@ try {
         await writeFile(join(outside, 'file-parent'), 'sentinel')
         await assert.rejects(
           validatePath(join(outside, 'file-parent', 'child')),
-          /directory|ENOTDIR/
+          /Write path parent is not a directory/
         )
         const unreadable = join(outside, 'unreadable')
         await mkdir(unreadable, { mode: 0o000 })
@@ -198,8 +212,16 @@ try {
           await assert.rejects(validatePath(path), /traverse/)
         assert.ok(!existsSync(join(outside, 'file.txt')))
         await link(join(cwd, 'tracked.txt'), join(cwd, 'hardlink.txt'))
-        await mkdir(join(cwd, 'nested', '.git'), { recursive: true })
-        await assert.rejects(validatePath('nested/file.txt'), /unrecognized \.git entry/)
+        for (const stray of [join(cwd, 'nested'), join(linked, 'stray-git')]) {
+          await mkdir(join(stray, '.git'), { recursive: true })
+          await assert.rejects(validatePath(join(stray, 'file.txt')), error => {
+            const message = String((error as Error).message)
+            return (
+              message.includes(`unrecognized .git entry (${stray})`) &&
+              message.includes('remove or move that .git entry, or write a path outside it')
+            )
+          })
+        }
         const nestedClone = join(cwd, 'nested-clone')
         await exec('git', ['init', '--quiet', nestedClone])
         assert.deepEqual(await validatePath('nested-clone/file.txt'), {
@@ -250,7 +272,7 @@ try {
 
     const outcome = deferred<AttemptView>()
     const runtime = ManagedRuntime.make(
-      WorkOwner.layer({
+      workOwnerLayer({
         dataHome,
         cwd: grant.cwd,
         sessionId,
@@ -272,7 +294,7 @@ try {
             ownerEffect(owner =>
               owner.startProcess({
                 taskId: 'controller-local-key',
-                command: `(sleep 1; printf done > ${JSON.stringify(descendantMarker)}) & printf "real process output\\n"`,
+                command: `(sleep 0.35; printf done > ${JSON.stringify(descendantMarker)}) & printf "real process output\\n"`,
               })
             )
           )
@@ -359,8 +381,9 @@ try {
       async () => {
         let output = ''
         const lateMarker = join(root, 'shell-late')
+        const lateRelease = join(root, 'shell-late-release')
         const result = await shell.operations.exec(
-          `printf visible; (sleep 1; printf late > ${JSON.stringify(lateMarker)}) & exit 3`,
+          `printf visible; (while [ ! -f ${JSON.stringify(lateRelease)} ]; do sleep 0.05; done; printf late > ${JSON.stringify(lateMarker)}) & exit 3`,
           grant.cwd,
           { onData: data => (output += data.toString()) }
         )
@@ -374,6 +397,7 @@ try {
           'quiescent',
           'the backgrounded descendant keeps the use live'
         )
+        await writeFile(lateRelease, '')
         const [ended] = await settled(1)
         assert.equal(await readFile(lateMarker, 'utf8'), 'late')
         assert.match(ended?.reason ?? '', /observed gone/)
@@ -385,7 +409,7 @@ try {
       async () => {
         const orphanMarker = join(root, 'shell-orphan')
         await shell.operations.exec(
-          `( sleep 0.3; ( sh -c 'sleep 2; printf orphan > ${JSON.stringify(orphanMarker)}' & ) ; sleep 0.05 ) &`,
+          `( sleep 0.2; ( sh -c 'sleep 0.6; printf orphan > ${JSON.stringify(orphanMarker)}' & ) ; sleep 0.05 ) &`,
           grant.cwd,
           silent
         )
@@ -408,7 +432,7 @@ try {
           grant.cwd,
           { ...silent, signal: early.signal }
         )
-        setTimeout(() => early.abort(), 5)
+        early.abort()
         await assert.rejects(abortedEarly, /aborted/)
         const barrier = new AbortController()
         const abortAtBarrier = withReport(attachment.effect, (reported, fact) =>
@@ -433,15 +457,25 @@ try {
           /aborted/
         )
         const controller = new AbortController()
+        const earlier = new Set((await shellUses()).map(use => use.id))
         const aborted = shell.operations.exec('sleep 30', grant.cwd, {
           ...silent,
           signal: controller.signal,
         })
-        setTimeout(() => controller.abort(), 1500)
+        await waitUntil(
+          'the aborted command to start',
+          shellUses,
+          uses =>
+            uses.some(
+              use => !earlier.has(use.id) && (use.stage === 'started' || use.stage === 'observed')
+            ),
+          { attempts: 80, intervalMs: 25 }
+        )
+        controller.abort()
         await assert.rejects(aborted, /aborted/)
         await assert.rejects(
-          shell.operations.exec('sleep 30', grant.cwd, { ...silent, timeout: 1.5 }),
-          /timeout:1.5/
+          shell.operations.exec('sleep 30', grant.cwd, { ...silent, timeout: 0.4 }),
+          /timeout:0\.4/
         )
         await settled(6)
         assert.ok(!existsSync(neverRan), 'a command aborted before release never runs')
@@ -452,8 +486,9 @@ try {
       'stopping the host shell kills a tracked descendant that moved to its own process group, and settles its use',
       async () => {
         const escapedPidFile = join(root, 'shell-escaped-pid')
+        const escapedMovedFile = join(root, 'shell-escaped-moved')
         await shell.operations.exec(
-          `perl -e 'open(F, ">", $ARGV[0]); print F $$; close(F); sleep 1; setpgrp(0, 0); sleep 30' ${JSON.stringify(escapedPidFile)} & sleep 2`,
+          `perl -e 'open(F, ">", $ARGV[0]); print F $$; close(F); select(undef, undef, undef, 0.8); setpgrp(0, 0); open(M, ">", $ARGV[1]); print M "1"; close(M); sleep 30' ${JSON.stringify(escapedPidFile)} ${JSON.stringify(escapedMovedFile)} & while [ ! -f ${JSON.stringify(escapedMovedFile)} ]; do sleep 0.05; done`,
           grant.cwd,
           silent
         )
@@ -539,7 +574,12 @@ try {
           if (writer.kind !== 'ready') throw new Error('Unexpected shell handoff')
           return { attachment: attachment.effect, grant: writer.grant }
         })
-        const running = observingShell.operations.exec('sleep 2', grant.cwd, silent)
+        const releaseFile = join(root, 'observing-shell-release')
+        const running = observingShell.operations.exec(
+          `while [ ! -f ${JSON.stringify(releaseFile)} ]; do sleep 0.05; done`,
+          grant.cwd,
+          silent
+        )
         const checkout = async () =>
           (await authority.inspect({ taskId: grant.taskId })).find(
             view => view.workspaceId === grant.workspaceId
@@ -549,9 +589,10 @@ try {
           checkout,
           (current): current is WorkspaceView =>
             current?.uses.some(use => use.stage === 'started' || use.stage === 'observed') === true,
-          { attempts: 40, intervalMs: 100 }
+          { attempts: 80, intervalMs: 25 }
         )
         assert.equal(view.outcome, 'active', view.reason)
+        await writeFile(releaseFile, 'done')
         await running
         await settled(11)
         await observingShell.stop()
@@ -769,20 +810,28 @@ try {
         )
         assert.equal(await readFile(join(original, 'file'), 'utf8'), 'one')
         assert.equal(await readFile(join(alternative, 'file'), 'utf8'), 'two')
-        const disconnected = join(external, 'disconnected')
+        const refused = join(external, 'refused')
         await Effect.runPromise(
           nativeWrites.admit({
-            toolCallId: 'disconnected',
+            toolCallId: 'refused',
             scope,
-            destination: classifyWriteDestination(scope, grant.cwd, disconnected),
-            lifecycle: { kind: 'local', validate: checkChildWorkspace(grant, 'write') },
+            destination: classifyWriteDestination(scope, grant.cwd, refused),
+            lifecycle: {
+              kind: 'local',
+              validate: Effect.fail(
+                new WorkspaceError({
+                  outcome: 'unavailable',
+                  message: 'fixture validation refused',
+                })
+              ),
+            },
           })
         )
         await assert.rejects(
-          nativeWrites.writeOperations.writeFile(disconnected, 'forbidden'),
-          /cannot reach dev/
+          nativeWrites.writeOperations.writeFile(refused, 'forbidden'),
+          /fixture validation refused/
         )
-        assert.ok(!existsSync(disconnected))
+        assert.ok(!existsSync(refused))
         await admit(sentinel)
         await Effect.runPromise(nativeWrites.settle)
         await assert.rejects(
@@ -806,7 +855,7 @@ try {
           })
         )
         const lossyRuntime = ManagedRuntime.make(
-          WorkOwner.layer({
+          workOwnerLayer({
             dataHome,
             cwd: grant.cwd,
             sessionId,
@@ -856,7 +905,7 @@ try {
           })
         )
         const flakyRuntime = ManagedRuntime.make(
-          WorkOwner.layer({
+          workOwnerLayer({
             dataHome,
             cwd: grant.cwd,
             sessionId,
@@ -897,7 +946,7 @@ try {
           )
         )
         const lockedRuntime = ManagedRuntime.make(
-          WorkOwner.layer({
+          workOwnerLayer({
             dataHome,
             cwd: grant.cwd,
             sessionId,
@@ -1015,7 +1064,7 @@ try {
         let descendant: number | undefined
         try {
           await replaced.shell.operations.exec(
-            `mv "$PWD" "$PWD.replaced" && cp -R "$PWD.replaced" "$PWD" && { sleep 30 & printf "$!" > ${JSON.stringify(pidFile)}; }`,
+            `mv "$PWD" "$PWD.replaced" && ln -s "$PWD.replaced" "$PWD" && { sleep 30 & printf "$!" > ${JSON.stringify(pidFile)}; }`,
             replaced.checkout,
             silent
           )

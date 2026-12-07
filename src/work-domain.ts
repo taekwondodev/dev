@@ -1,5 +1,7 @@
 import { isAbsolute } from 'node:path'
+import * as Context from 'effect/Context'
 import * as Schema from 'effect/Schema'
+import type { QuietSnapshot } from './work-quiet.ts'
 import type * as Effect from 'effect/Effect'
 import { AbsolutePath } from './workspace-domain.ts'
 
@@ -142,28 +144,24 @@ export const UsageSchema = Schema.Struct({
 })
 export type Usage = typeof UsageSchema.Type
 
-const Count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))
-
 export const ACTIVITY_TEXT_LIMIT = 120
-const ActivityText = Schema.String.check(Schema.isMaxLength(ACTIVITY_TEXT_LIMIT))
 
 export const ChildActivitySchema = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal('tool'),
-    name: Schema.NonEmptyString.check(Schema.isMaxLength(ACTIVITY_TEXT_LIMIT)),
-    target: Schema.optionalKey(ActivityText),
+    name: Schema.String,
+    target: Schema.optionalKey(Schema.String),
   }),
   Schema.Struct({ kind: Schema.Literal('thinking') }),
   Schema.Struct({ kind: Schema.Literal('writing') }),
-  Schema.Struct({ kind: Schema.Literal('retrying'), message: ActivityText }),
-]).pipe(Schema.toTaggedUnion('kind'))
+  Schema.Struct({ kind: Schema.Literal('retrying'), message: Schema.String }),
+])
 export type ChildActivity = typeof ChildActivitySchema.Type
 
-export const ChildLiveSchema = Schema.Struct({
-  turns: Count,
-  activity: Schema.optionalKey(ChildActivitySchema),
-})
-export type ChildLive = typeof ChildLiveSchema.Type
+export interface ChildLive {
+  readonly turns: number
+  readonly activity?: ChildActivity
+}
 
 export const ContextUsageSchema = Schema.Struct({
   tokens: Schema.NullOr(Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0))),
@@ -235,7 +233,6 @@ const AttemptRecordFactFields = {
   cleanupError: Schema.optional(Schema.String),
   gateReleaseWarning: Schema.optional(Schema.String),
   deliveryError: Schema.optional(Schema.String),
-  protocolError: Schema.optional(Schema.String),
   processObservation: Schema.optional(Schema.String),
   recovery: Schema.optional(Schema.String),
   model: Schema.optional(Schema.String),
@@ -572,14 +569,6 @@ export class WorkPersistenceError extends Schema.TaggedError<
   cause: Schema.optional(Schema.Defect()),
 }) {}
 
-export class WorkProtocolError extends Schema.TaggedError<
-  WorkProtocolError,
-  { readonly brand: unique symbol }
->()('WorkProtocolError', {
-  message: Schema.String,
-  cause: Schema.optional(Schema.Defect()),
-}) {}
-
 export class WorkDispatchError extends Schema.TaggedError<
   WorkDispatchError,
   { readonly brand: unique symbol }
@@ -598,7 +587,6 @@ export type WorkFailure =
   | WorkHandoffRequired
   | WorkSetupError
   | WorkPersistenceError
-  | WorkProtocolError
   | WorkDispatchError
 
 export const OrbReaderSchema = Schema.Struct({
@@ -612,17 +600,11 @@ export const OrbReaderSchema = Schema.Struct({
 })
 export type OrbReader = typeof OrbReaderSchema.Type
 
-export const OrbReturnSchema = Schema.Union([
-  Schema.Struct({ kind: Schema.Literal('unchanged') }),
-  Schema.Struct({
-    kind: Schema.Literal('returned'),
-    commits: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
-    files: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
-  }),
-  Schema.Struct({ kind: Schema.Literal('diverged'), reason: Schema.NonEmptyString }),
-  Schema.Struct({ kind: Schema.Literal('failed'), reason: Schema.NonEmptyString }),
-])
-export type OrbReturn = typeof OrbReturnSchema.Type
+export type OrbReturn =
+  | { readonly kind: 'unchanged' }
+  | { readonly kind: 'returned'; readonly commits: number; readonly files: number }
+  | { readonly kind: 'diverged'; readonly reason: string }
+  | { readonly kind: 'failed'; readonly reason: string }
 
 export interface PinnedStart {
   readonly ref: string
@@ -661,10 +643,20 @@ export interface WorkRemote {
   ): { readonly file: string; readonly args: readonly string[] }
 }
 
+export interface WorkViewState {
+  readonly live: ReadonlyMap<AttemptId, ChildLive>
+  readonly quiet: ReadonlyMap<AttemptId, number>
+  readonly liveVersion: number
+  readonly quietVersion: number
+}
+
 export interface WorkOwnerService {
   readonly snapshot: Effect.Effect<WorkSnapshot, WorkFailure>
+  readonly hasActive: Effect.Effect<boolean>
   readonly live: Effect.Effect<ReadonlyMap<AttemptId, ChildLive>>
   readonly quiet: Effect.Effect<ReadonlyMap<AttemptId, number>>
+  readonly viewState: () => WorkViewState
+  readonly quietDetails: (id: AttemptId) => Effect.Effect<QuietSnapshot | undefined>
   readonly startProcess: (request: ProcessStartRequest) => Effect.Effect<AttemptView, WorkFailure>
   readonly startAgent: (request: AgentStartRequest) => Effect.Effect<AttemptView, WorkFailure>
   readonly cancel: (id: AttemptId, reason?: string) => Effect.Effect<AttemptView, WorkFailure>
@@ -684,3 +676,9 @@ export interface WorkOwnerService {
   readonly recover: (exhaustions: number) => Effect.Effect<boolean>
   readonly close: (reason?: string) => Effect.Effect<void, WorkFailure>
 }
+
+export const BACKGROUND_WORK_CLOSED = 'Background work has closed'
+
+export class WorkOwner extends Context.Service<WorkOwner, WorkOwnerService>()(
+  'dev/work/WorkOwner'
+) {}

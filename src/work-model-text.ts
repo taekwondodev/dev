@@ -9,6 +9,7 @@ import type {
   WorkSnapshotView,
 } from './work-domain.ts'
 import { redactSecrets } from './error-text.ts'
+import type { QuietActivity, QuietOutputFile } from './work-quiet.ts'
 
 export const RUN_CANCELLED = 'Run cancelled'
 
@@ -54,9 +55,20 @@ const unavailableStreams = (logs: readonly LogView[]) => {
 }
 
 export const outputPreview = (text: string, truncated: boolean): string => {
-  const points = [...text]
-  if (points.length <= OUTPUT_PREVIEW) return truncated ? `…${text}` : text
-  return `…${points.slice(-OUTPUT_PREVIEW).join('')}`
+  if (text.length <= OUTPUT_PREVIEW) return truncated ? `…${text}` : text
+  let count = 0
+  let index = text.length
+  while (index > 0 && count < OUTPUT_PREVIEW) {
+    index -= 1
+    const code = text.charCodeAt(index)
+    if (code >= 0xdc00 && code <= 0xdfff && index > 0) {
+      const prev = text.charCodeAt(index - 1)
+      if (prev >= 0xd800 && prev <= 0xdbff) index -= 1
+    }
+    count += 1
+  }
+  if (index === 0) return truncated ? `…${text}` : text
+  return `…${text.slice(index)}`
 }
 
 const outcomeObject = (outcome: AttemptOutcome): ModelObject => {
@@ -153,23 +165,66 @@ export interface QuietOutcome {
   readonly since: number
   readonly quietSeconds: number
   readonly runningSeconds: number
+  readonly activity?: QuietActivity
+  readonly outputFiles?: readonly QuietOutputFile[]
 }
 
 export type QuietFacts = AttemptOutcome & Omit<QuietOutcome, 'outcome'>
 
-export const quietFacts = ({ outcome, ...times }: QuietOutcome): QuietFacts => ({
-  ...outcome,
-  logs: outcome.logs.map(log =>
-    log.text === undefined ? log : { ...log, text: redactSecrets(log.text) }
-  ),
-  ...times,
-})
+const redactOutputFiles = (
+  files: readonly QuietOutputFile[] | undefined
+): readonly QuietOutputFile[] | undefined =>
+  files === undefined || files.length === 0
+    ? undefined
+    : files.map(file =>
+        file.tail === undefined ? file : { ...file, tail: redactSecrets(file.tail) }
+      )
 
-const quietObject = (quiet: QuietOutcome): ModelObject => {
-  const { since: _since, quietSeconds, runningSeconds, ...outcome } = quietFacts(quiet)
-  const { kind: _kind, status: _status, staleArtifact: _stale, ...facts } = outcomeObject(outcome)
-  return { ...facts, runningSeconds, quietSeconds }
+export const quietFacts = ({ outcome, outputFiles, ...rest }: QuietOutcome): QuietFacts => {
+  const redactedFiles = redactOutputFiles(outputFiles)
+  return {
+    ...outcome,
+    logs: outcome.logs.map(log =>
+      log.text === undefined ? log : { ...log, text: redactSecrets(log.text) }
+    ),
+    ...rest,
+    ...(redactedFiles === undefined ? {} : { outputFiles: redactedFiles }),
+  }
 }
 
+const quietOutputFileObject = (file: QuietOutputFile): ModelObject =>
+  present([
+    ['path', file.path],
+    ['sizeBytes', file.sizeBytes],
+    [
+      'tail',
+      file.tail === undefined || file.tail.length === 0
+        ? undefined
+        : outputPreview(file.tail, file.truncated === true),
+    ],
+  ])
+
+const quietObjectFromFacts = (quiet: QuietFacts): ModelObject => {
+  const { since: _since, quietSeconds, runningSeconds, activity, outputFiles, ...outcome } = quiet
+  const { kind: _kind, status: _status, staleArtifact: _stale, ...facts } = outcomeObject(outcome)
+  return {
+    ...facts,
+    runningSeconds,
+    quietSeconds,
+    ...present([
+      ['activity', activity],
+      [
+        'outputFiles',
+        outputFiles === undefined || outputFiles.length === 0
+          ? undefined
+          : outputFiles.map(quietOutputFileObject),
+      ],
+    ]),
+  }
+}
+
+export const quietTextFromFacts = (facts: readonly QuietFacts[], guidance: string): string =>
+  `${guidance}\n${JSON.stringify(facts.map(quietObjectFromFacts))}`
+
 export const quietText = (notices: readonly QuietOutcome[], guidance: string): string =>
-  `${guidance}\n${JSON.stringify(notices.map(quietObject))}`
+  quietTextFromFacts(notices.map(quietFacts), guidance)

@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type * as Effect from 'effect/Effect'
 import * as ManagedRuntime from 'effect/ManagedRuntime'
-import { WorkOwner } from '../../src/work-controller.ts'
+import { workOwnerLayer } from '../../src/work-controller.ts'
 import type {
   AgentStartRequest,
   AttemptView,
@@ -27,7 +27,14 @@ import { installProfileFixture } from '../profile-fixture.ts'
 import { ownerEffect } from '../workspace/workspace-check-support.ts'
 import { waitFor, within } from '../wait.ts'
 import { openLifecycle } from '../workspace/workspace-test-lifecycle.ts'
-import { CHILD_EFFORT, CHILD_MODEL, MODEL_CALLS, SCRIPT_MARKER } from './work-child-model.ts'
+import {
+  CHILD_EFFORT,
+  CHILD_MODEL,
+  MODEL_CALLS,
+  SCRIPT_MARKER,
+  makeScriptedAgentHost,
+} from './work-child-model.ts'
+import type { AgentHost } from '../../src/pi-child.ts'
 
 export const script = (steps: readonly unknown[]): string =>
   `${SCRIPT_MARKER}${JSON.stringify(steps)}`
@@ -42,13 +49,7 @@ const TIMING = { attempts: WAIT_LIMIT_MS / POLL_INTERVAL_MS, intervalMs: POLL_IN
 export const settled = (record: AttemptView): boolean =>
   record.status !== 'provisioning' && record.status !== 'running' && record.status !== 'waiting'
 
-const FAILURE_FACTS = [
-  'error',
-  'protocolError',
-  'cleanupError',
-  'observationError',
-  'persistenceError',
-] as const
+const FAILURE_FACTS = ['error', 'cleanupError', 'observationError', 'persistenceError'] as const
 
 export function assertStatus<Expected extends AttemptView['status']>(
   record: AttemptView,
@@ -122,12 +123,13 @@ export const openWorkFixture = async (name: string) => {
   const openOwner = (
     profile = profiles.defaultProfile,
     wrap: (base: WorkspaceAttachment) => WorkspaceAttachment = base => base,
+    hostOverrides: Partial<AgentHost> = {},
     remote?: WorkRemote
   ) => {
     const outcomes = new Map<string, AttemptView>()
     const awaited = new Map<string, ((attempt: AttemptView) => void)[]>()
     const runtime = ManagedRuntime.make(
-      WorkOwner.layer({
+      workOwnerLayer({
         dataHome,
         cwd: repository,
         sessionId,
@@ -139,7 +141,7 @@ export const openWorkFixture = async (name: string) => {
             throw new Error('no work check expects a workspace handoff')
           },
         },
-        childEntry: new URL('./work-child-entry.ts', import.meta.url),
+        host: makeScriptedAgentHost(hostOverrides),
         browserOwnerEntry: new URL('../web/browser-owner-entry.ts', import.meta.url),
         ...(remote === undefined ? {} : { remote }),
         onOutcome: attempt => {

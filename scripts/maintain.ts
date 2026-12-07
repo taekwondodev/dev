@@ -1,18 +1,22 @@
-import { join, resolve } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { realpathSync } from 'node:fs'
+import { basename, dirname, join, resolve } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import * as NodeRuntime from '@effect/platform-node/NodeRuntime'
 import * as NodeServices from '@effect/platform-node/NodeServices'
 import * as Arr from 'effect/Array'
 import * as Cause from 'effect/Cause'
 import * as Effect from 'effect/Effect'
 import * as FileSystem from 'effect/FileSystem'
-import * as Layer from 'effect/Layer'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
-import * as FetchHttpClient from 'effect/http/FetchHttpClient'
+import * as ChildProcess from 'effect/process/ChildProcess'
+import * as ChildProcessSpawner from 'effect/process/ChildProcessSpawner'
+import { ensureDistBundle, pruneDistBundles } from '../src/dist-bundle.ts'
 import { errorText } from '../src/error-text.ts'
+import { ensureNative } from '../src/native.ts'
 import { defaultDataHome, sessionDir } from '../src/preferences.ts'
 import { acquireMaintenance } from '../src/runtime-coordination.ts'
+import { readMainHead, recordUpToDateUpdateCheck } from '../src/update-check.ts'
 import { defaultAuthorityRoot } from '../src/workspace-authority-root.ts'
 import { cleanupUpgradeWorkspace } from '../src/workspace-upgrade.ts'
 import { linkPiDeclarations, resolvePiPackage } from '../src/pi-runtime.ts'
@@ -20,8 +24,6 @@ import { checkout, checkoutIsClean, git, npmInstallFlags, run, streamed } from '
 import { candidateRelease, refuseSelectedRelease } from './pi-upgrade.ts'
 import { lastLines } from './report.ts'
 import { claimUpgrade, runUpgrade } from './upgrade.ts'
-import { conversationTimeline, listConversations } from './usage-conversations.ts'
-import { ALL_TIME, parsePeriod, profileUsage } from './usage-profile.ts'
 
 export class MaintenanceError extends Schema.TaggedError<
   MaintenanceError,
@@ -111,6 +113,37 @@ const buildDist = buildCheckoutArtifact({
   readyLabel: 'bundled entrypoints ready',
 })
 
+const buildNativeInProcess = Effect.try({
+  try: () => ensureNative(),
+  catch: cause => failed('Cannot build the native addon', cause),
+})
+
+const buildDistInProcess = Effect.tryPromise({
+  try: async () => {
+    const entry = await ensureDistBundle()
+    pruneDistBundles(basename(dirname(entry)))
+    return entry
+  },
+  catch: cause => failed('Cannot build the bundled entrypoints', cause),
+})
+
+const buildArtifactsInProcess = Effect.gen(function* () {
+  const [distEntry, nativePath] = yield* Effect.all([buildDistInProcess, buildNativeInProcess], {
+    concurrency: 'unbounded',
+  })
+  yield* say(`native addon ready at ${nativePath}\n`)
+  yield* say(`bundled entrypoints ready at ${distEntry}\n`)
+})
+
+const recordUpdateCheckIfMain = Effect.gen(function* () {
+  const head = readMainHead(checkout)
+  if (head === undefined) return
+  const dataHome = yield* defaultDataHome
+  yield* Effect.sync(() => {
+    recordUpToDateUpdateCheck(dataHome, head)
+  })
+}).pipe(Effect.ignore)
+
 const setup = Effect.fnUntraced(
   function* (requestedDataHome: Option.Option<string>) {
     const fs = yield* FileSystem.FileSystem
@@ -120,8 +153,7 @@ const setup = Effect.fnUntraced(
     yield* acquireMaintenance()
     const pi = yield* resolvePiPackage
     yield* linkPiDeclarations
-    yield* buildNative
-    yield* buildDist
+    yield* buildArtifactsInProcess
     yield* fs.makeDirectory(dataHome, { recursive: true, mode: 0o700 })
     yield* sessionDir(dataHome)
     const observation = {
@@ -141,68 +173,147 @@ const setup = Effect.fnUntraced(
   )
 )
 
+const UPDATE_HANDOFF_ENV = 'DEV_UPDATE_POST_MERGE'
+
+const runPostMergeUpdate = Effect.fnUntraced(
+  function* (reinstalled: boolean) {
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
+    const args = [
+      join(checkout, 'scripts', 'maintain.ts'),
+      'finish-update',
+      ...(reinstalled ? ['--reinstalled'] : []),
+    ]
+    const handle = yield* spawner.spawn(
+      ChildProcess.make(process.execPath, args, {
+        cwd: checkout,
+        env: { DEV_NATIVE_ADDON: undefined, [UPDATE_HANDOFF_ENV]: '1' },
+        extendEnv: true,
+        stdin: 'ignore',
+        stdout: 'inherit',
+        stderr: 'inherit',
+      })
+    )
+    return yield* handle.exitCode
+  },
+  Effect.scoped,
+  Effect.mapError(cause => failed('Dev updated, but post-merge steps failed', cause))
+)
+
+const completeUpdate = Effect.fnUntraced(function* (options: {
+  readonly reinstalled: boolean
+  readonly maintenanceHeld: boolean
+}) {
+  if (!options.maintenanceHeld) yield* acquireMaintenance()
+  if (options.reinstalled) {
+    yield* linkPiDeclarations
+    yield* say('reinstalled dependencies from the updated package-lock.json\n')
+  }
+  yield* buildArtifactsInProcess
+  const cleanup = yield* Effect.scoped(
+    Effect.gen(function* () {
+      const { authority, claim } = yield* Effect.mapError(
+        claimUpgrade(defaultAuthorityRoot()),
+        cause => failed('Dev updated, but upgrade cleanup failed', cause)
+      )
+      return yield* Effect.try({
+        try: () => cleanupUpgradeWorkspace(authority, claim, candidateRelease),
+        catch: cause => failed('Dev updated, but upgrade cleanup failed', cause),
+      })
+    })
+  )
+  yield* say(cleanup)
+  yield* recordUpdateCheckIfMain
+  const piBefore = yield* Effect.option(resolvePiPackage)
+  const pi = yield* streamed('pi', ['update', '--all'])
+  if (!pi.passed)
+    return yield* new MaintenanceError({
+      message: `Updated dev, but pi update --all failed; Pi was not updated. Rerun pi update --all:\n${lastLines(pi.output, 40)}`,
+    })
+  const piAfter = yield* Effect.option(resolvePiPackage)
+  if (
+    Option.isSome(piAfter) &&
+    (!Option.isSome(piBefore) || piBefore.value.root !== piAfter.value.root)
+  )
+    yield* linkPiDeclarations
+})
+
+const finishUpdate = Effect.fnUntraced(
+  function* (options: { readonly reinstalled: boolean }) {
+    const handedOff = yield* Effect.sync(() => {
+      const value = process.env[UPDATE_HANDOFF_ENV] === '1'
+      delete process.env[UPDATE_HANDOFF_ENV]
+      return value
+    })
+    yield* completeUpdate({ reinstalled: options.reinstalled, maintenanceHeld: handedOff })
+  },
+  Effect.scoped,
+  Effect.mapError(error =>
+    error._tag === 'MaintenanceError' ? error : failed('Update failed', error)
+  )
+)
+
 const update = Effect.fnUntraced(
   function* (options: { readonly remote: string; readonly branch: Option.Option<string> }) {
     const { remote } = options
     yield* acquireMaintenance()
     yield* Effect.mapError(refuseSelectedRelease('update'), reported)
-    const { authority, claim } = yield* Effect.mapError(
-      claimUpgrade(defaultAuthorityRoot()),
-      error => failed('Refusing update', error)
-    )
-    if (!(yield* checkoutIsClean))
-      return yield* new MaintenanceError({
-        message:
-          'Refusing update: dev checkout has local changes. Preserve them explicitly before updating.',
+    const { moved, reinstalled } = yield* Effect.scoped(
+      Effect.gen(function* () {
+        yield* Effect.mapError(claimUpgrade(defaultAuthorityRoot()), error =>
+          failed('Refusing update', error)
+        )
+        if (!(yield* checkoutIsClean))
+          return yield* new MaintenanceError({
+            message:
+              'Refusing update: dev checkout has local changes. Preserve them explicitly before updating.',
+          })
+        const branch = Option.isSome(options.branch)
+          ? options.branch.value
+          : yield* git(['branch', '--show-current'])
+        if (branch === '')
+          return yield* new MaintenanceError({
+            message:
+              'Refusing update: dev checkout is on a detached HEAD. Pass --branch NAME or switch to a branch first.',
+          })
+        yield* git(['fetch', remote, branch])
+        yield* assertPrivateDataProtected(`${remote}/${branch}`)
+        const previous = yield* git(['rev-parse', 'HEAD'])
+        yield* git(['merge', '--ff-only', `${remote}/${branch}`])
+        const current = yield* git(['rev-parse', 'HEAD'])
+        if (current === previous) {
+          yield* say(
+            `dev checkout already up to date with ${remote}/${branch} (${current.slice(0, 7)})\n`
+          )
+          return { moved: false, reinstalled: false }
+        }
+        yield* say(`updated dev checkout from ${remote}/${branch}\n`)
+        const lockfile = yield* run(
+          'git',
+          ['diff', '--quiet', previous, 'HEAD', '--', 'package-lock.json'],
+          {
+            exitCodes: [0, 1],
+          }
+        )
+        if (lockfile.exitCode !== 0) {
+          const install = yield* streamed('npm', ['ci', ...npmInstallFlags])
+          if (!install.passed)
+            return yield* new MaintenanceError({
+              message: `Updated the checkout, but npm ci failed; rerun npm ci --ignore-scripts && npm run types:pi, then npm run update:\n${lastLines(install.output, 40)}`,
+            })
+          return { moved: true, reinstalled: true }
+        }
+        return { moved: true, reinstalled: false }
       })
-    const branch = Option.isSome(options.branch)
-      ? options.branch.value
-      : yield* git(['branch', '--show-current'])
-    if (branch === '')
-      return yield* new MaintenanceError({
-        message:
-          'Refusing update: dev checkout is on a detached HEAD. Pass --branch NAME or switch to a branch first.',
-      })
-    yield* git(['fetch', remote, branch])
-    yield* assertPrivateDataProtected(`${remote}/${branch}`)
-    const previous = yield* git(['rev-parse', 'HEAD'])
-    yield* git(['merge', '--ff-only', `${remote}/${branch}`])
-    yield* say(`updated dev checkout from ${remote}/${branch}\n`)
-    const lockfile = yield* run(
-      'git',
-      ['diff', '--quiet', previous, 'HEAD', '--', 'package-lock.json'],
-      {
-        exitCodes: [0, 1],
-      }
     )
-    if (lockfile.exitCode !== 0) {
-      const install = yield* streamed('npm', ['ci', ...npmInstallFlags])
-      if (!install.passed)
-        return yield* new MaintenanceError({
-          message: `Updated the checkout, but npm ci failed; rerun npm ci --ignore-scripts && npm run types:pi:\n${lastLines(install.output, 40)}`,
-        })
-      yield* linkPiDeclarations
-      yield* say('reinstalled dependencies from the updated package-lock.json\n')
+    if (!moved) {
+      yield* completeUpdate({ reinstalled: false, maintenanceHeld: true })
+      return
     }
-    yield* buildNative
-    yield* buildDist
-    const cleanup = yield* Effect.try({
-      try: () => cleanupUpgradeWorkspace(authority, claim, candidateRelease),
-      catch: cause => failed('Dev updated, but upgrade cleanup failed', cause),
-    })
-    yield* say(cleanup)
-    const piBefore = yield* Effect.option(resolvePiPackage)
-    const pi = yield* streamed('pi', ['update'])
-    if (!pi.passed)
-      return yield* new MaintenanceError({
-        message: `Updated dev, but pi update failed; Pi was not updated. Rerun pi update:\n${lastLines(pi.output, 40)}`,
+    const exitCode = yield* runPostMergeUpdate(reinstalled)
+    if (exitCode !== 0)
+      yield* Effect.sync(() => {
+        process.exitCode = exitCode
       })
-    const piAfter = yield* Effect.option(resolvePiPackage)
-    if (
-      Option.isSome(piAfter) &&
-      (!Option.isSome(piBefore) || piBefore.value.root !== piAfter.value.root)
-    )
-      yield* linkPiDeclarations
   },
   Effect.scoped,
   Effect.mapError(error =>
@@ -272,6 +383,11 @@ const commandOptions = {
     switches: [],
     usage: '--remote NAME or --branch NAME',
   },
+  'finish-update': {
+    flags: [],
+    switches: ['--reinstalled'],
+    usage: '--reinstalled',
+  },
   rollback: { flags: ['--ref'], switches: [], usage: '--ref REF' },
   profile: {
     flags: ['--data-home', '--period', '--export', '--timeline'],
@@ -328,9 +444,19 @@ const profile = Effect.fnUntraced(
     const dataHome = Option.isSome(requestedDataHome)
       ? resolve(requestedDataHome.value)
       : yield* defaultDataHome
-    if (listing) return yield* say(yield* listConversations(dataHome))
-    if (Option.isSome(timeline))
+    if (listing) {
+      const { listConversations } = yield* Effect.promise(() => import('./usage-conversations.ts'))
+      return yield* say(yield* listConversations(dataHome))
+    }
+    if (Option.isSome(timeline)) {
+      const { conversationTimeline } = yield* Effect.promise(
+        () => import('./usage-conversations.ts')
+      )
       return yield* say(yield* conversationTimeline(dataHome, timeline.value))
+    }
+    const { ALL_TIME, parsePeriod, profileUsage } = yield* Effect.promise(
+      () => import('./usage-profile.ts')
+    )
     const parsed = yield* Effect.forEach(options('--period'), parsePeriod, { concurrency: 1 })
     const periods = Arr.isReadonlyArrayNonEmpty(parsed) ? parsed : Arr.of(ALL_TIME)
     const [period, ...more] = periods
@@ -372,15 +498,25 @@ const dispatch = Effect.fnUntraced(function* (command: string, args: readonly st
         branch: yield* single('--branch', options('--branch')),
       })
     }
+    case 'finish-update': {
+      const options = yield* parseOptions('finish-update', args)
+      return yield* finishUpdate({
+        reinstalled: Option.isSome(yield* single('--reinstalled', options('--reinstalled'))),
+      })
+    }
     case 'rollback': {
       const options = yield* parseOptions('rollback', args)
       return yield* rollback(yield* single('--ref', options('--ref')))
     }
     case 'profile':
       return yield* profile(args)
-    case 'pi-update':
+    case 'pi-update': {
       yield* withoutArguments('pi:update', args)
-      return yield* Effect.mapError(runUpgrade, reported)
+      const FetchHttpClient = yield* Effect.promise(() => import('effect/http/FetchHttpClient'))
+      return yield* Effect.mapError(runUpgrade, reported).pipe(
+        Effect.provide(FetchHttpClient.layer)
+      )
+    }
     default:
       return yield* new MaintenanceError({
         message: `Unknown maintenance command "${command}". Use setup, update, rollback, profile, or pi-update.`,
@@ -394,12 +530,23 @@ const fail = (message: string) =>
     process.exitCode = 1
   })
 
-const [command = 'setup', ...commandArguments] = process.argv.slice(2)
+export const runMaintenance = (argv: readonly string[]): Effect.Effect<void> => {
+  const [command = 'setup', ...commandArguments] = argv
+  return dispatch(command, commandArguments).pipe(
+    Effect.catch(error => fail(error.message)),
+    Effect.catchDefect(defect => fail(Cause.pretty(Cause.die(defect)))),
+    Effect.provide(NodeServices.layer)
+  )
+}
 
-const program = dispatch(command, commandArguments).pipe(
-  Effect.catch(error => fail(error.message)),
-  Effect.catchDefect(defect => fail(Cause.pretty(Cause.die(defect)))),
-  Effect.provide(Layer.mergeAll(NodeServices.layer, FetchHttpClient.layer))
-)
+const isMain = (): boolean => {
+  const [, entry] = process.argv
+  if (entry === undefined) return false
+  try {
+    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url))
+  } catch {
+    return false
+  }
+}
 
-NodeRuntime.runMain(program)
+if (isMain()) NodeRuntime.runMain(runMaintenance(process.argv.slice(2)))

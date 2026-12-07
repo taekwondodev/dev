@@ -3,6 +3,7 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
   chmodSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -86,16 +87,22 @@ const { claim, passed } = makeClaims()
 const git = (args: readonly string[], cwd: string): string =>
   execFileSync('git', [...args], { cwd, encoding: 'utf8' }).trim()
 const sha256 = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest('hex')
+let repoTemplate: { readonly dir: string; readonly head: string } | undefined
 const initRepository = (path: string): string => {
-  mkdirSync(path, { recursive: true })
-  git(['init', '--quiet', '-b', 'main'], path)
-  git(['config', 'user.name', 'Release Check'], path)
-  git(['config', 'user.email', 'release-check@example.invalid'], path)
-  writeFileSync(join(path, 'tracked.txt'), 'tracked\n')
-  writeFileSync(join(path, '.gitignore'), 'build/\ncache/\n*.log\n')
-  git(['add', '.'], path)
-  git(['commit', '--quiet', '-m', 'fixture'], path)
-  return git(['rev-parse', 'HEAD'], path)
+  if (repoTemplate === undefined) {
+    const dir = join(sandbox, '.repo-template')
+    mkdirSync(dir, { recursive: true })
+    git(['init', '--quiet', '-b', 'main'], dir)
+    git(['config', 'user.name', 'Release Check'], dir)
+    git(['config', 'user.email', 'release-check@example.invalid'], dir)
+    writeFileSync(join(dir, 'tracked.txt'), 'tracked\n')
+    writeFileSync(join(dir, '.gitignore'), 'build/\ncache/\n*.log\n')
+    git(['add', '.'], dir)
+    git(['commit', '--quiet', '-m', 'fixture'], dir)
+    repoTemplate = { dir, head: git(['rev-parse', 'HEAD'], dir) }
+  }
+  cpSync(repoTemplate.dir, path, { recursive: true })
+  return repoTemplate.head
 }
 let conversationCount = 0
 const conversation = () => {
@@ -2134,7 +2141,7 @@ try {
               attachment: () => Effect.die('artifact discovery must not read an attachment'),
             })
           ),
-        requestResume: (handoff, source) => {
+        requestSwitch: (handoff, _origin, source) => {
           requested.push(handoff)
           sources.push(source)
           return accept
@@ -2186,8 +2193,10 @@ try {
       assert.equal(contended.terminate, true, 'the refused call ends the turn for a handoff')
       assert.equal(value(contended).artifacts, 'switch-requested')
       assert.ok(
-        JSON.stringify(contended.content).includes('No directory was created.'),
-        'the model reads that nothing was created and that the switch is only requested'
+        JSON.stringify(contended.content).includes(
+          'Dev creates the task folder once the switch completes'
+        ),
+        'the model reads that the switch is requested and the folder is created once it completes'
       )
       assert.equal(value(contended).path, undefined, 'no directory is announced before the handoff')
       assert.equal(requested.length, 1)
@@ -2270,7 +2279,7 @@ try {
               Effect.provideService(Clock.Clock, clock)
             )
           ),
-        requestResume: () => {
+        requestSwitch: () => {
           throw new Error('this claim resumes nothing')
         },
       })
@@ -2352,6 +2361,116 @@ try {
       })
       assert.ok(attached.ok, attached.text)
       assert.equal(reply(attached.details).reference?.destination.readBack, 'attachment-sha256')
+
+      let slowAborted = false
+      let inspectCalls = 0
+      let inFlightAttachments = 0
+      let peakInFlightAttachments = 0
+      let releaseFirstWave: (() => void) | undefined
+      const firstWaveFilled = new Promise<void>(resolveWave => {
+        releaseFirstWave = resolveWave
+      })
+      const concurrentTool = makeWorkspaceTool({
+        lifecycle: {
+          ...lifecycle.effect,
+          inspect: input => {
+            inspectCalls += 1
+            return lifecycle.effect.inspect(input)
+          },
+        },
+        declinedSwitch: () => undefined,
+        attachment: () => bound.effect,
+        runPromise: effect =>
+          Effect.runPromise(
+            effect.pipe(
+              Effect.provideService(PublicationDestinations, {
+                body: () =>
+                  Effect.succeed({
+                    body: [
+                      '![slow-1](https://github.com/user-attachments/assets/slow-1)',
+                      '![slow-2](https://github.com/user-attachments/assets/slow-2)',
+                      '![slow-3](https://github.com/user-attachments/assets/slow-3)',
+                      '![missing](https://github.com/user-attachments/assets/missing)',
+                      '![wrong](https://github.com/user-attachments/assets/wrong)',
+                      '![shot](https://github.com/user-attachments/assets/shot)',
+                    ].join('\n'),
+                    url: 'https://github.com/owner/repo/issues/39',
+                  }),
+                attachment: url =>
+                  Effect.tryPromise({
+                    try: async signal => {
+                      inFlightAttachments += 1
+                      peakInFlightAttachments = Math.max(
+                        peakInFlightAttachments,
+                        inFlightAttachments
+                      )
+                      if (inFlightAttachments === 4) releaseFirstWave?.()
+                      try {
+                        if (url.includes('/slow-'))
+                          return await new Promise<Uint8Array>((_resolve, reject) => {
+                            signal.addEventListener(
+                              'abort',
+                              () => {
+                                slowAborted = true
+                                reject(new Error('aborted'))
+                              },
+                              { once: true }
+                            )
+                          })
+                        await firstWaveFilled
+                        if (url.endsWith('/missing')) throw new Error('HTTP 404')
+                        if (url.endsWith('/wrong')) return new Uint8Array([9, 9, 9])
+                        return new Uint8Array([1, 2, 3, 4])
+                      } finally {
+                        inFlightAttachments -= 1
+                      }
+                    },
+                    catch: () => new WorkspaceToolError({ message: 'attachment failed' }),
+                  }),
+              }),
+              Effect.provideService(Clock.Clock, clock)
+            )
+          ),
+        requestSwitch: () => {
+          throw new Error('unexpected switch')
+        },
+      })
+      const targetNoInspect = await concurrentTool.execute(
+        'target-fast',
+        { action: 'set-target', target: localMain },
+        undefined,
+        undefined,
+        context()
+      )
+      assert.equal(reply(targetNoInspect.details).recorded, 'target')
+      assert.equal(inspectCalls, 0, 'set-target must not trigger a full workspace inspection')
+      const concurrentPub = await concurrentTool.execute(
+        'pub-concurrent',
+        {
+          action: 'record-publication',
+          path: 'shot.bin',
+          destination: { repository: 'owner/repo', number: 39 },
+        },
+        undefined,
+        undefined,
+        context()
+      )
+      assert.equal(
+        reply(concurrentPub.details).reference?.destination.readBack,
+        'attachment-sha256'
+      )
+      assert.equal(
+        reply(concurrentPub.details).reference?.commit,
+        git(['rev-parse', 'HEAD'], checkout),
+        'record-publication must record the checkout HEAD commit'
+      )
+      assert.equal(
+        peakInFlightAttachments,
+        4,
+        'attachment verification must run concurrently capped at 4'
+      )
+      assert.equal(slowAborted, true, 'matching an attachment aborts remaining slower downloads')
+
       const sensitive = await call({
         action: 'record-publication',
         path: 'id_rsa',
@@ -2400,7 +2519,7 @@ try {
         attachment: () => elsewhere.effect,
         runPromise: effect =>
           Effect.runPromise(Effect.provideService(effect, PublicationDestinations, destinations)),
-        requestResume: handoff => {
+        requestSwitch: handoff => {
           requested.push(handoff)
           return 'requested'
         },
@@ -2479,7 +2598,7 @@ try {
         }),
         runPromise: effect =>
           Effect.runPromise(Effect.provideService(effect, PublicationDestinations, destinations)),
-        requestResume: () => {
+        requestSwitch: () => {
           throw new Error('a conversation already in the checkout requests no switch')
         },
       })

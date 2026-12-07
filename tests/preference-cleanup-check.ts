@@ -18,10 +18,11 @@ import * as Effect from 'effect/Effect'
 import {
   cleanPreferenceTemporaries,
   gitRoot,
+  initRepository,
   resolveSelection,
   saveSelection,
 } from '../src/preferences.ts'
-import { acquireExclusiveLock } from '../src/runtime-coordination.ts'
+import { acquireExclusiveLock, acquireRuntime } from '../src/runtime-coordination.ts'
 
 const git = (cwd: string, args: readonly string[]) =>
   execFileSync('git', [...args], {
@@ -54,15 +55,16 @@ try {
   assert.equal(await run(), 0)
   mkdirSync(directory)
   const final = join(directory, `${'a'.repeat(32)}.json`)
-  const temporary = `${final}.123.tmp`
+  const uuid = '11111111-1111-4111-8111-111111111111'
+  const temporary = `${final}.123.${uuid}.tmp`
   writeFileSync(final, '{"profile":"fixture"}')
   writeFileSync(temporary, '{"profile":"fixture"}')
-  const malformed = join(directory, `${'b'.repeat(32)}.json.123.tmp`)
+  const malformed = join(directory, `${'b'.repeat(32)}.json.123.${uuid}.tmp`)
   writeFileSync(malformed, '{')
   const outside = join(root, 'outside')
   writeFileSync(outside, '{"profile":"outside"}')
-  const symbolic = join(directory, `${'c'.repeat(32)}.json.123.tmp`)
-  const hard = join(directory, `${'d'.repeat(32)}.json.123.tmp`)
+  const symbolic = join(directory, `${'c'.repeat(32)}.json.123.${uuid}.tmp`)
+  const hard = join(directory, `${'d'.repeat(32)}.json.123.${uuid}.tmp`)
   symlinkSync(outside, symbolic)
   linkSync(outside, hard)
   writeFileSync(join(directory, 'unknown.tmp'), '{}')
@@ -159,9 +161,47 @@ try {
       if (previousCommon === undefined) delete process.env.GIT_COMMON_DIR
       else process.env.GIT_COMMON_DIR = previousCommon
     }
+
+    const isolatedInit = join(gitSandbox, 'isolated-init')
+    const decoyDir = join(gitSandbox, 'decoy-git-dir')
+    mkdirSync(isolatedInit)
+    const previousGitDir = process.env.GIT_DIR
+    process.env.GIT_DIR = decoyDir
+    try {
+      await Effect.runPromise(initRepository(isolatedInit))
+      assert.equal(existsSync(join(isolatedInit, '.git', 'HEAD')), true)
+      assert.equal(existsSync(decoyDir), false)
+    } finally {
+      if (previousGitDir === undefined) delete process.env.GIT_DIR
+      else process.env.GIT_DIR = previousGitDir
+    }
   } finally {
     rmSync(gitSandbox, { recursive: true, force: true })
   }
+
+  const runtimeRoot = join(root, 'runtime-symlinks')
+  const runtimeInstallation = join(runtimeRoot, 'installation')
+  mkdirSync(runtimeInstallation, { recursive: true, mode: 0o700 })
+  const realConv = join(runtimeRoot, 'real.jsonl')
+  writeFileSync(realConv, '', { mode: 0o600 })
+  const liveLink = join(runtimeRoot, 'live.jsonl')
+  const danglingLink = join(runtimeRoot, 'dangling.jsonl')
+  symlinkSync(realConv, liveLink)
+  symlinkSync(join(runtimeRoot, 'absent.jsonl'), danglingLink)
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const runtimeLease = yield* acquireRuntime(runtimeRoot, {
+          installationPath: runtimeInstallation,
+          namespacePath: join(runtimeRoot, 'authority'),
+        })
+        const liveError = yield* Effect.flip(runtimeLease.protect({ path: liveLink }))
+        assert.match(liveError.message, /not a regular, uniquely linked file/)
+        const danglingError = yield* Effect.flip(runtimeLease.protect({ path: danglingLink }))
+        assert.match(danglingError.message, /not a regular, uniquely linked file/)
+      })
+    )
+  )
 
   console.log(
     'preference cleanup: real publisher exclusion, abandoned files, links, git discovery and retry passed'

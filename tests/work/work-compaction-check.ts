@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import type * as Pi from '@earendil-works/pi-coding-agent'
 import * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
 import * as NodeFileSystem from '@effect/platform-node/NodeFileSystem'
@@ -39,7 +40,11 @@ const review = (title: string) =>
     title,
     'Preserve the review findings and finish with REVIEW-COMPLETE.',
     'Earlier review detail. '.repeat(100),
-    `${USAGE_MARKER}${JSON.stringify({ input: 151000, output: 0 })}`,
+    `${USAGE_MARKER}${JSON.stringify([
+      { input: 170000, output: 0 },
+      { input: 185000, output: 0 },
+      { input: 100000, output: 0 },
+    ])}`,
     script([
       [toolCall('read-1', 'read', { path: 'tracked.txt' })],
       { delayMs: 500, content: [toolCall('read-2', 'read', { path: 'tracked.txt' })] },
@@ -88,7 +93,7 @@ const observedRun = (file: string | undefined) => {
 const owner = fixture.openOwner()
 try {
   await claim(
-    'read-only and writable children independently compact through actual composition and both load ordinary global extensions',
+    'read-only and writable children independently compact through actual composition without loading ordinary global or project extensions',
     async () => {
       const readonly = await owner.run({
         taskId: 'readonly-compaction',
@@ -97,7 +102,7 @@ try {
       assertStatus(readonly.view, 'completed')
       assert.equal(readonly.text, 'REVIEW-COMPLETE')
       assert.ok(entries(readonly.view.sessionFile).some(entry => entry.type === 'compaction'))
-      assert.equal(readFileSync(marker, 'utf8'), 'loaded\n')
+      assert.equal(existsSync(marker), false)
       assert.equal(existsSync(projectMarker), false)
       assert.deepEqual(
         readonly.view.resources?.tools.filter(name => ['write', 'edit', 'bash'].includes(name)),
@@ -112,7 +117,8 @@ try {
       assertStatus(writer.view, 'completed')
       assert.equal(writer.text, 'REVIEW-COMPLETE')
       assert.ok(entries(writer.view.sessionFile).some(entry => entry.type === 'compaction'))
-      assert.equal(readFileSync(marker, 'utf8'), 'loaded\nloaded\n')
+      assert.equal(existsSync(marker), false)
+      assert.equal(existsSync(projectMarker), false)
       assert.ok(writer.view.resources?.tools.includes('write'))
       assert.notEqual(writer.view.sessionFile, readonly.view.sessionFile)
       assert.notEqual(observedRun(writer.view.sessionFile), observedRun(readonly.view.sessionFile))
@@ -125,7 +131,11 @@ try {
       const childPrompt = review('Leaf long review')
       const prompt = [
         'Coordinate this review. '.repeat(100),
-        `${USAGE_MARKER}${JSON.stringify({ input: 151000, output: 0 })}`,
+        `${USAGE_MARKER}${JSON.stringify([
+          { input: 170000, output: 0 },
+          { input: 185000, output: 0 },
+          { input: 100000, output: 0 },
+        ])}`,
         script([
           [
             toolCall('delegate-review', 'work', {
@@ -198,30 +208,71 @@ try {
   await claim(
     'actual-child telemetry retains native totals when compaction removes the last projected assistant',
     async () => {
-      writeFileSync(
-        join(fixture.agentDir, 'extensions', 'replace-context.ts'),
-        `export default function (pi) {
-      pi.on('agent_before_settle', event => ({ entries: [...event.entries, {
-        type: 'compaction', summary: 'retained summary only', firstKeptEntryId: null, tokensBefore: 4,
-        usage: { input: 10, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 12, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }
-      }] }))
-    }`
-      )
-      const result = await owner.run({
-        taskId: 'compacted-usage',
-        access: 'write',
-        prompt: `Usage check\n${USAGE_MARKER}{"input":3,"output":1}\n${script([[{ type: 'text', text: 'finished' }]])}`,
+      const replaceContextExt: Pi.Extension = {
+        path: '<fixture:replace-context>',
+        resolvedPath: '<fixture:replace-context>',
+        sourceInfo: {
+          source: 'local',
+          scope: 'user',
+          origin: 'top-level',
+          path: '<fixture:replace-context>',
+        },
+        handlers: new Map([
+          [
+            'agent_before_settle',
+            [
+              async (...args: unknown[]) => ({
+                entries: [
+                  ...(args[0] as { readonly entries: readonly unknown[] }).entries,
+                  {
+                    type: 'compaction',
+                    summary: 'retained summary only',
+                    firstKeptEntryId: null,
+                    tokensBefore: 4,
+                    usage: {
+                      input: 10,
+                      output: 2,
+                      cacheRead: 0,
+                      cacheWrite: 0,
+                      totalTokens: 12,
+                      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+                    },
+                  },
+                ],
+              }),
+            ],
+          ],
+        ]),
+        tools: new Map(),
+        messageRenderers: new Map(),
+        entryRenderers: new Map(),
+        toolRenderers: [],
+        commands: new Map(),
+        flags: new Map(),
+        shortcuts: new Map(),
+      }
+      const compactingOwner = fixture.openOwner(undefined, base => base, {
+        providerExtensions: () => [replaceContextExt],
       })
-      assert.equal(result.view.usage?.total, 16)
-      assert.equal(result.view.usage?.assistantMessages, 1)
-      const file = result.view.sessionFile
-      assert.ok(file)
-      const manager = pi.SessionManager.open(file)
-      assert.equal(
-        manager.buildSessionProjection().messages.some(message => message.role === 'assistant'),
-        false
-      )
-      assert.ok(readFileSync(file, 'utf8').includes('finished'))
+      try {
+        const result = await compactingOwner.run({
+          taskId: 'compacted-usage',
+          access: 'write',
+          prompt: `Usage check\n${USAGE_MARKER}{"input":3,"output":1}\n${script([[{ type: 'text', text: 'finished' }]])}`,
+        })
+        assert.equal(result.view.usage?.total, 16)
+        assert.equal(result.view.usage?.assistantMessages, 1)
+        const file = result.view.sessionFile
+        assert.ok(file)
+        const manager = pi.SessionManager.open(file)
+        assert.equal(
+          manager.buildSessionProjection().messages.some(message => message.role === 'assistant'),
+          false
+        )
+        assert.ok(readFileSync(file, 'utf8').includes('finished'))
+      } finally {
+        await compactingOwner.close()
+      }
     }
   )
   console.log(JSON.stringify({ checks: passed.length, claims: passed }))

@@ -6,6 +6,8 @@ import { parseArgs } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import type { CheckOutcome } from '../scripts/upgrade-checks.ts'
 import { linkPiDeclarationsSync } from '../scripts/resolve-pi.ts'
+import { ensureDistBundle } from '../src/dist-bundle.ts'
+import { ensureNative } from '../src/native.ts'
 
 interface Job {
   readonly suite: string
@@ -45,10 +47,12 @@ const suites: Record<string, () => readonly Omit<Job, 'suite'>[]> = {
   ],
   smoke: files(
     'tests/code-policy-check.ts',
+    'tests/doc-integrity-check.ts',
     'tests/install-check.ts',
     'tests/launcher-cache-check.ts',
     'tests/model-text-check.ts',
     'tests/smoke.ts',
+    'tests/update-check.ts',
     'tests/upgrade-check.ts',
     'tests/upgrade-checks-check.ts'
   ),
@@ -65,6 +69,7 @@ const suites: Record<string, () => readonly Omit<Job, 'suite'>[]> = {
     'tests/workspace/quit-display-check.ts',
     'tests/workspace/quit-scene-check.ts',
     'tests/workspace/workspace-authority-check.ts',
+    'tests/workspace/workspace-authority-recovery-check.ts',
     'tests/workspace/workspace-release-check.ts',
     'tests/workspace/workspace-sweep-check.ts',
     'tests/workspace/workspace-model-text-check.ts',
@@ -97,7 +102,8 @@ const suites: Record<string, () => readonly Omit<Job, 'suite'>[]> = {
     'tests/work/work-nested-check.ts',
     'tests/work/work-cancel-check.ts',
     'tests/work/work-compaction-check.ts',
-    'tests/work/work-extension-check.ts'
+    'tests/work/work-extension-check.ts',
+    'tests/work/work-extension-quiet-check.ts'
   ),
   'web:check': files(
     'tests/web/web-read-check.ts',
@@ -139,11 +145,35 @@ const alive = (pid: number): boolean => {
   }
 }
 
+const running = new Set<ChildProcess>()
 const ramDiskPrefix = 'dev-checks-'
 const ramDiskName = new RegExp(`^${ramDiskPrefix}(\\d+)$`)
 const ramDiskSectors = 4 * 1024 * 1024
 const diskutil = (...args: string[]): string =>
   execFileSync('diskutil', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+const diskutilAsync = (...args: string[]): Promise<string> =>
+  new Promise((resolveDiskutil, rejectDiskutil) => {
+    const stdout: Buffer[] = []
+    const stderr: Buffer[] = []
+    const child = spawn('diskutil', args, { detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    running.add(child)
+    child.stdout.on('data', (chunk: Buffer) => stdout.push(chunk))
+    child.stderr.on('data', (chunk: Buffer) => stderr.push(chunk))
+    child.on('error', error => {
+      running.delete(child)
+      rejectDiskutil(error)
+    })
+    child.on('close', (code, signal) => {
+      running.delete(child)
+      if (code === 0) resolveDiskutil(Buffer.concat(stdout).toString('utf8'))
+      else
+        rejectDiskutil(
+          new Error(
+            `diskutil ${args.join(' ')} failed (${signal ?? `exit ${String(code)}`}): ${Buffer.concat(stderr).toString('utf8').trim()}`
+          )
+        )
+    })
+  })
 const ejectRamDisk = (mountPoint: string): void => {
   try {
     diskutil('eject', 'force', mountPoint)
@@ -151,22 +181,25 @@ const ejectRamDisk = (mountPoint: string): void => {
     process.stderr.write(`Cannot eject the check RAM disk ${mountPoint}: ${String(cause)}\n`)
   }
 }
-const mountRamDisk = (onDevice: (device: string | undefined) => void): string | undefined => {
+const mountRamDisk = async (
+  onDevice: (device: string | undefined) => void
+): Promise<string | undefined> => {
   if (process.platform !== 'darwin') return undefined
   const name = `${ramDiskPrefix}${process.pid}`
   try {
     for (const volume of readdirSync('/Volumes')) {
       const owner = ramDiskName.exec(volume)?.[1]
-      if (owner !== undefined && !alive(Number(owner))) ejectRamDisk(join('/Volumes', volume))
+      if (owner !== undefined && !alive(Number(owner)))
+        await diskutilAsync('eject', 'force', join('/Volumes', volume)).catch(() => undefined)
     }
-    const device = diskutil('image', 'attach', '--noMount', `ram://${ramDiskSectors}`)
+    const device = (await diskutilAsync('image', 'attach', '--noMount', `ram://${ramDiskSectors}`))
       .trim()
       .split(/\s+/)[0]!
     onDevice(device)
     try {
-      diskutil('erasevolume', 'APFS', name, device)
+      await diskutilAsync('erasevolume', 'APFS', name, device)
     } catch (cause) {
-      diskutil('eject', device)
+      await diskutilAsync('eject', device).catch(() => undefined)
       onDevice(undefined)
       throw cause
     }
@@ -180,7 +213,6 @@ const mountRamDisk = (onDevice: (device: string | undefined) => void): string | 
   }
 }
 
-const running = new Set<ChildProcess>()
 const run = (job: Job, env: NodeJS.ProcessEnv): Promise<Outcome> =>
   new Promise((resolveRun, rejectRun) => {
     const startedAt = performance.now()
@@ -222,6 +254,11 @@ const everySuite = options.all ? Object.keys(suites) : recurringSuites
 const chosen = selected.length > 0 ? selected : everySuite
 
 linkPiDeclarationsSync()
+const runtimeFreeSuites = new Set(['lint', 'format:check'])
+if (chosen.some(suite => !runtimeFreeSuites.has(suite))) {
+  ensureNative()
+  await ensureDistBundle()
+}
 const durations = readDurations()
 const jobs = chosen.flatMap(suite =>
   suites[suite]!().map(({ label, argv, command }) => ({ suite, label, argv, command }))
@@ -251,30 +288,52 @@ process.once('SIGINT', stopOnSignal(130))
 process.once('SIGTERM', stopOnSignal(143))
 const skipRamDiskSuites = new Set(['lint', 'format:check', 'smoke', 'profile:check'])
 const needsRamDisk = (suite: string): boolean => !skipRamDiskSuites.has(suite)
-if (chosen.some(needsRamDisk))
-  ramDisk = mountRamDisk(device => {
-    attachedDevice = device
-  })
-const env = {
+const willMountRamDisk = chosen.some(needsRamDisk)
+let ramDiskSettled = !willMountRamDisk
+const baseEnv: NodeJS.ProcessEnv = {
   ...process.env,
   NODE_COMPILE_CACHE: `${cacheDirectory}/compile`,
-  ...(ramDisk === undefined ? {} : { TMPDIR: `${ramDisk}/` }),
 }
-const maxConcurrentWeb = 2
+let ramDiskEnv: NodeJS.ProcessEnv = baseEnv
+const maxConcurrentWeb = 3
+const maxIoBonus = 2
+let inFlight = 0
 let webInFlight = 0
+let lintInFlight = false
 const waiters: (() => void)[] = []
 const notifyWaiters = (): void => {
   while (waiters.length > 0) waiters.shift()?.()
 }
+const ramDiskMount = willMountRamDisk
+  ? (async () => {
+      const mounted = await mountRamDisk(device => {
+        attachedDevice = device
+      })
+      ramDisk = mounted
+      ramDiskEnv = mounted === undefined ? baseEnv : { ...baseEnv, TMPDIR: `${mounted}/` }
+      ramDiskSettled = true
+      notifyWaiters()
+    })()
+  : Promise.resolve()
+const usesRamDisk = (job: Job): boolean =>
+  needsRamDisk(job.suite) || (willMountRamDisk && job.label === 'tests/upgrade-check.ts')
+const baseParallelism = availableParallelism()
 const nextJob = async (): Promise<Job | undefined> => {
   while (queue.length > 0) {
-    const index = queue.findIndex(
-      job => job.suite !== 'web:check' || webInFlight < maxConcurrentWeb
-    )
-    if (index !== -1) {
-      const [job] = queue.splice(index, 1)
-      if (job?.suite === 'web:check') webInFlight += 1
-      return job
+    const limit = baseParallelism + (lintInFlight ? 0 : Math.min(maxIoBonus, webInFlight))
+    if (inFlight < limit) {
+      const index = queue.findIndex(
+        job =>
+          (ramDiskSettled || !usesRamDisk(job)) &&
+          (job.suite !== 'web:check' || webInFlight < maxConcurrentWeb)
+      )
+      if (index !== -1) {
+        const [job] = queue.splice(index, 1)
+        inFlight += 1
+        if (job?.suite === 'web:check') webInFlight += 1
+        if (job?.suite === 'lint') lintInFlight = true
+        return job
+      }
     }
     await new Promise<void>(resolve => {
       waiters.push(resolve)
@@ -287,19 +346,22 @@ const worker = async () => {
   while (true) {
     const job = await nextJob()
     if (job === undefined) return
+    const jobEnv = usesRamDisk(job) ? ramDiskEnv : baseEnv
     try {
-      outcomes.push(await run(job, env))
+      outcomes.push(await run(job, jobEnv))
     } finally {
-      if (job.suite === 'web:check') {
-        webInFlight -= 1
-        notifyWaiters()
-      }
+      inFlight -= 1
+      if (job.suite === 'web:check') webInFlight -= 1
+      if (job.suite === 'lint') lintInFlight = false
+      notifyWaiters()
     }
   }
 }
+const workerCount = Math.min(baseParallelism + maxIoBonus, jobs.length)
 try {
-  await Promise.all(Array.from({ length: Math.min(availableParallelism(), jobs.length) }, worker))
+  await Promise.all(Array.from({ length: workerCount }, worker))
 } finally {
+  await ramDiskMount
   if (ramDisk !== undefined) ejectRamDisk(ramDisk)
 }
 

@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import * as Deferred from 'effect/Deferred'
 import * as Effect from 'effect/Effect'
 import { makeClaims } from '../workspace/workspace-check-support.ts'
 import { waitFor } from '../wait.ts'
 import { assertStatus, openWorkFixture, script, settled } from './work-check-support.ts'
-import { cancelLog, HOLD_CANCEL } from './work-child-model.ts'
+import { cancelLog } from './work-child-model.ts'
 
 const { claim, passed } = makeClaims()
 const fixture = await openWorkFixture('work-cancel')
@@ -39,11 +40,11 @@ try {
       assert.equal(outcome.signal, 'SIGTERM')
     })
     await claim(
-      'concurrent cancellations of one attempt send its child one cancel message and settle it as cancelled',
+      'concurrent cancellations of one attempt both report it cancelled, abort its model request and settle it as cancelled without a protocol error',
       async () => {
         const started = await owner.delegate({
           taskId: 'repeated-cancel',
-          prompt: `Repeated cancel\n${HOLD_CANCEL}\n${script([{ delayMs: 60_000, content: [{ type: 'text', text: 'slow reply' }] }])}`,
+          prompt: `Repeated cancel\n${script([{ delayMs: 60_000, content: [{ type: 'text', text: 'slow reply' }] }])}`,
         })
         await waitFor('the child to request its model', () =>
           fixture.modelCalls().includes(started.id) ? true : undefined
@@ -63,12 +64,47 @@ try {
           settled
         )
         assertStatus(record, 'cancelled')
-        assert.equal(record.protocolError, undefined)
         const file = cancelLog(fixture.dataHome, started.id)
         const signals = existsSync(file)
           ? readFileSync(file, 'utf8').split('\n').filter(Boolean).length
           : 0
         assert.equal(signals, 1)
+      }
+    )
+    await claim(
+      'dirty-checkout artifact inspection stays accurate from both repo root and subdirectories when tracked files change immediately after completion',
+      async () => {
+        const tracked = join(fixture.repository, 'tracked.txt')
+        const subdir = join(fixture.repository, 'sub')
+        mkdirSync(subdir, { recursive: true })
+        writeFileSync(tracked, 'dirty-v1\n')
+        try {
+          const rootStarted = await owner.call(actions =>
+            actions.startProcess({ taskId: 'dirty-stale-root', command: 'echo ok' })
+          )
+          const rootOutcome = await owner.outcome(rootStarted.id)
+          assertStatus(rootOutcome, 'completed')
+          const rootFresh = await owner.call(actions => actions.inspect(rootStarted.id))
+          assert.equal(rootFresh.staleArtifact, false)
+          writeFileSync(tracked, 'dirty-v2\n')
+          const rootStale = await owner.call(actions => actions.inspect(rootStarted.id))
+          assert.equal(rootStale.staleArtifact, true)
+
+          const subStarted = await owner.delegate({
+            taskId: 'dirty-stale-sub',
+            cwd: subdir,
+            prompt: `Subdir inspect\n${script([[{ type: 'text', text: 'ok' }]])}`,
+          })
+          const subOutcome = await owner.outcome(subStarted.id)
+          assertStatus(subOutcome, 'completed')
+          const subFresh = await owner.call(actions => actions.inspect(subStarted.id))
+          assert.equal(subFresh.staleArtifact, false)
+          writeFileSync(tracked, 'dirty-v3\n')
+          const subStale = await owner.call(actions => actions.inspect(subStarted.id))
+          assert.equal(subStale.staleArtifact, true)
+        } finally {
+          writeFileSync(tracked, 'committed\n')
+        }
       }
     )
   } finally {
@@ -128,7 +164,7 @@ console.log(
     {
       result: 'passed',
       checks: passed,
-      limitation: 'Offline scripted model in a real child process; no live credentials or model',
+      limitation: 'Offline scripted model in-process; no live credentials or model',
     },
     null,
     2

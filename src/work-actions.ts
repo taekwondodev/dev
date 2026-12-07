@@ -1,5 +1,4 @@
 import * as Effect from 'effect/Effect'
-import * as Schema from 'effect/Schema'
 import {
   inProgress,
   asAttemptId,
@@ -33,8 +32,13 @@ export type WorkActions = Pick<
 > &
   Partial<Pick<WorkOwnerService, 'startProcess'>>
 
-const defined = <T extends object>(value: { readonly [K in keyof T]: T[K] | undefined }): T =>
-  Object.fromEntries(Object.entries(value).filter(([, field]) => field !== undefined)) as T
+const defined = <T extends object>(value: { readonly [K in keyof T]: T[K] | undefined }): T => {
+  const result: Record<string, unknown> = {}
+  for (const [key, field] of Object.entries(value)) {
+    if (field !== undefined) result[key] = field
+  }
+  return result as T
+}
 
 export const summarize = (record: AttemptView): AttemptSummary =>
   defined<AttemptSummary>({
@@ -120,8 +124,6 @@ export const outcomeView = (attempt: AttemptView | AttemptDescription): AttemptO
   logs: 'logs' in attempt ? attempt.logs.map(log => logView(log, log.stream)) : [],
 })
 
-const decodeRecord = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.JsonObject))
-
 const OUTWARD_RECORD_KEYS: Readonly<Record<string, string>> = {
   attemptId: 'runId',
   coordinator: 'coordinate',
@@ -131,16 +133,36 @@ const OUTWARD_RECORD_KEYS: Readonly<Record<string, string>> = {
   workspaceAcquisitionId: 'writePermissionId',
 }
 
-const outwardKeys = (value: unknown): unknown => {
-  if (Array.isArray(value)) return value.map(outwardKeys)
-  if (typeof value !== 'object' || value === null) return value
-  return Object.fromEntries(
-    Object.entries(value).map(([key, item]) => [OUTWARD_RECORD_KEYS[key] ?? key, outwardKeys(item)])
-  )
+const outwardJsonValue = (value: unknown): unknown => {
+  if (value === null) return null
+  switch (typeof value) {
+    case 'string':
+    case 'boolean':
+      return value
+    case 'number':
+      return Number.isFinite(value) ? value : null
+    case 'object': {
+      if (Array.isArray(value)) {
+        return value.map(item => {
+          const converted = outwardJsonValue(item)
+          return converted === undefined ? null : converted
+        })
+      }
+      const out: Record<string, unknown> = {}
+      for (const [key, item] of Object.entries(value)) {
+        if (item === undefined) continue
+        const converted = outwardJsonValue(item)
+        if (converted !== undefined) out[OUTWARD_RECORD_KEYS[key] ?? key] = converted
+      }
+      return out
+    }
+    default:
+      return undefined
+  }
 }
 
 export const outwardRecord = (record: object): AttemptInspection['record'] =>
-  decodeRecord(JSON.stringify(outwardKeys(record)))
+  outwardJsonValue(record) as AttemptInspection['record']
 
 const inspectionView = (description: AttemptDescription): AttemptInspection => {
   const { staleArtifact, logs, worktree: _worktree, ...record } = description

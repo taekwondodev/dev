@@ -451,6 +451,61 @@ await claim(
 )
 
 await claim(
+  'a quiet notice includes activity and redacted, preview-bounded outputFiles when present and omits them when empty',
+  () => {
+    const longTail = `${'z'.repeat(600)}API_KEY=supersecret999`
+    const quiet = {
+      outcome: outcome({
+        kind: 'process',
+        taskId: 'build',
+        status: 'running',
+        exitCode: undefined,
+        completedAt: undefined,
+        staleArtifact: 'unknown',
+        logs: [],
+      }),
+      since: 2_000,
+      quietSeconds: 120,
+      runningSeconds: 180,
+      activity: {
+        processCount: 2,
+        processes: ['bash', 'node'],
+        cpuSeconds: 118.5,
+        readBytes: 4096,
+        writeBytes: 8192,
+        networkSockets: 1,
+      },
+      outputFiles: [
+        { path: '/tmp/build.log', sizeBytes: 1200, tail: longTail, truncated: true },
+        { path: '/tmp/empty.log', sizeBytes: 0 },
+      ],
+    }
+    const text = quietText([quiet], 'Quiet guidance.')
+    assert.ok(!text.includes('supersecret999'))
+    const [entry] = entries(text) as {
+      activity?: unknown
+      outputFiles?: { path: string; sizeBytes: number; tail?: string }[]
+    }[]
+    assert.deepEqual(entry?.activity, quiet.activity)
+    assert.equal(entry?.outputFiles?.length, 2)
+    assert.equal(entry?.outputFiles?.[0]?.path, '/tmp/build.log')
+    assert.equal(entry?.outputFiles?.[0]?.sizeBytes, 1200)
+    assert.ok(entry?.outputFiles?.[0]?.tail?.startsWith('…'))
+    assert.ok(entry?.outputFiles?.[0]?.tail?.endsWith('API_KEY=[redacted]'))
+    assert.equal([...(entry?.outputFiles?.[0]?.tail ?? '')].length, 513)
+    assert.deepEqual(entry?.outputFiles?.[1], { path: '/tmp/empty.log', sizeBytes: 0 })
+    const facts = quietFacts(quiet)
+    assert.ok(!facts.outputFiles?.[0]?.tail?.includes('supersecret999'))
+    assert.deepEqual(facts.activity, quiet.activity)
+
+    const emptyFilesText = quietText([{ ...quiet, activity: undefined, outputFiles: [] }], 'Quiet.')
+    const [minimal] = entries(emptyFilesText) as Record<string, unknown>[]
+    assert.equal('activity' in (minimal ?? {}), false)
+    assert.equal('outputFiles' in (minimal ?? {}), false)
+  }
+)
+
+await claim(
   'the coordinator work tool sends the same model text as the projection, with the full result in details',
   async () => {
     const result: WorkResult = { kind: 'run', run: summary() }

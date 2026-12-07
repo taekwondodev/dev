@@ -1,4 +1,3 @@
-import * as ByteSize from 'effect/ByteSize'
 import * as Clock from 'effect/Clock'
 import * as Context from 'effect/Context'
 import * as Effect from 'effect/Effect'
@@ -18,12 +17,14 @@ import {
   openSync,
   unlinkSync,
 } from 'node:fs'
-import { lstat, mkdir, open as openNative, readdir, rm } from 'node:fs/promises'
+import { lstat, mkdir, open as openNative, rename, rm } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { systemErrorName } from './error-text.ts'
+import { native } from './native.ts'
+import { compareVersion, parseVersion, walResetSafe } from './sqlite-version.ts'
 import {
   OwnerIdentitySchema,
-  SessionId,
   WorkPersistenceError,
   asAttemptId,
   decodeAttemptRecord,
@@ -31,20 +32,18 @@ import {
   type AttemptId,
   type AttemptRecord,
   type OwnerIdentity,
+  type SessionId,
 } from './work-domain.ts'
 
 export const WORK_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
 export const WORK_RETENTION_COUNT = 64
 
-export const ProtectedConversationsSchema = Schema.Struct({
-  sessionIds: Schema.Array(SessionId),
-  files: Schema.Array(Schema.String),
-})
-
-export type ProtectedReferences = typeof ProtectedConversationsSchema.Type
+export interface ProtectedReferences {
+  readonly sessionIds: readonly SessionId[]
+  readonly files: readonly string[]
+}
 
 const LOG_FILES = { stdout: 'stdout.log', stderr: 'stderr.log', result: 'result.txt' } as const
-const LOG_FILE_NAMES = new Set<string>(Object.values(LOG_FILES))
 const BUSY_TIMEOUT_MS = 5000
 const DEFAULT_LOG_READ_BYTES = 12000
 const MAX_LOG_READ_BYTES = 64000
@@ -157,7 +156,6 @@ type AttemptRecordCreateFields = Pick<AttemptRecord, 'kind' | 'cwd' | 'controlle
       | 'cleanupError'
       | 'gateReleaseWarning'
       | 'deliveryError'
-      | 'protocolError'
       | 'processObservation'
       | 'recovery'
       | 'model'
@@ -245,19 +243,6 @@ const optionalLstat = async (
   }
 }
 
-const ensureDirectory = async (path: string): Promise<void> => {
-  let info = await optionalLstat(path)
-  if (info === undefined) {
-    try {
-      await mkdir(path, { recursive: true, mode: 0o700 })
-    } catch (cause) {
-      throw pathFailure(cause)
-    }
-    info = await optionalLstat(path)
-  }
-  if (info === undefined || info.isSymbolicLink() || !info.isDirectory()) fail('unsafe-path')
-}
-
 const openManagedPath = async (
   path: string,
   directory: boolean,
@@ -288,89 +273,29 @@ const openManagedPath = async (
   }
 }
 
-const repairManagedPath = async (
-  path: string,
-  directory: boolean,
-  optional = false
-): Promise<void> => {
-  const managedPath = await openManagedPath(path, directory, optional)
-  if (managedPath === undefined) return
-  try {
-    if (managedPath.currentMode !== managedPath.mode)
-      await managedPath.handle.chmod(managedPath.mode)
-  } finally {
-    await managedPath.handle.close().catch(() => undefined)
-  }
-}
+const errnoCode = (err: number | undefined): string =>
+  (err === undefined ? undefined : systemErrorName(err)) ?? 'persistence-failed'
 
-const inspectAndRepairLayout = async (
-  home: string,
-  work: string,
-  root: string,
-  databasePath: string
-): Promise<boolean> => {
-  await repairManagedPath(home, true)
-  await repairManagedPath(work, true)
-  const rootInfo = await optionalLstat(root)
-  if (rootInfo === undefined || rootInfo.isSymbolicLink() || !rootInfo.isDirectory())
-    fail('unsafe-path')
-  await repairManagedPath(root, true)
-  let entries
-  try {
-    entries = await readdir(root, { withFileTypes: true })
-  } catch (cause) {
-    throw pathFailure(cause)
-  }
-  for (const entry of entries) {
-    if (entry.isSymbolicLink()) fail('unsafe-path')
-    if (!entry.isDirectory() || !isAttemptId(entry.name)) fail('unsupported-format')
-    const directory = join(root, entry.name)
-    await repairManagedPath(directory, true)
-    let children
-    try {
-      children = await readdir(directory, { withFileTypes: true })
-    } catch (cause) {
-      throw pathFailure(cause)
-    }
-    for (const child of children) {
-      if (child.isSymbolicLink()) fail('unsafe-path')
-      if (!child.isFile() || !LOG_FILE_NAMES.has(child.name)) fail('unsupported-format')
-      await repairManagedPath(join(directory, child.name), false)
-    }
-  }
-  const dbInfo = await optionalLstat(databasePath)
-  if (dbInfo !== undefined && (dbInfo.isSymbolicLink() || !dbInfo.isFile())) fail('unsafe-path')
-  const databaseExists = dbInfo !== undefined
-  let hasSidecars = false
-  for (const sidecar of [`${databasePath}-wal`, `${databasePath}-shm`, `${databasePath}-journal`]) {
-    const info = await optionalLstat(sidecar)
-    if (info !== undefined) {
-      if (info.isSymbolicLink() || !info.isFile()) fail('unsafe-path')
-      hasSidecars = true
-    }
-  }
-  if (!databaseExists && hasSidecars) fail('unsafe-path')
-  return databaseExists
-}
-
-const preparePersistence = async (
+const preparePersistence = (
   dataHome: string
-): Promise<{
+): {
   readonly home: string
   readonly root: string
   readonly databasePath: string
   readonly work: string
   readonly databaseExists: boolean
-}> => {
+} => {
   const home = resolve(dataHome)
   const work = join(home, 'work')
   const root = join(work, 'attempts')
   const databasePath = join(home, 'work', 'attempts.sqlite')
-  await ensureDirectory(home)
-  await ensureDirectory(work)
-  await ensureDirectory(root)
-  const databaseExists = await inspectAndRepairLayout(home, work, root, databasePath)
-  return { home, root, databasePath, work, databaseExists }
+  const layout = native().inspectWorkStoreLayout(home, work, root, databasePath)
+  if (!layout.ok) {
+    if (layout.kind === 'unsafe-path') return fail('unsafe-path')
+    if (layout.kind === 'unsupported-format') return fail('unsupported-format')
+    return fail(errnoCode(layout.err))
+  }
+  return { home, root, databasePath, work, databaseExists: layout.databaseExists }
 }
 
 const utf8SequenceLength = (first: number): number => {
@@ -426,35 +351,6 @@ interface AttemptRow {
   readonly completedAt: number | null
   readonly revision: number
   readonly payload: string
-}
-
-const parseVersion = (value: string): readonly [number, number, number] | undefined => {
-  const match = /^([0-9]+)\.([0-9]+)\.([0-9]+)$/.exec(value)
-  if (match === null) return undefined
-  const major = Number(match[1])
-  const minor = Number(match[2])
-  const patch = Number(match[3])
-  return Number.isSafeInteger(major) && Number.isSafeInteger(minor) && Number.isSafeInteger(patch)
-    ? [major, minor, patch]
-    : undefined
-}
-
-const compareVersion = (
-  left: readonly [number, number, number],
-  right: readonly [number, number, number]
-): number => left[0] - right[0] || left[1] - right[1] || left[2] - right[2]
-
-const walResetSafe = (value: string): boolean => {
-  const version = parseVersion(value)
-  if (version === undefined) return false
-  if (version[0] > 3) return true
-  if (version[0] < 3) return false
-  return (
-    version[1] > 51 ||
-    (version[1] === 51 && version[2] >= 3) ||
-    (version[1] === 50 && version[2] >= 7) ||
-    (version[1] === 44 && version[2] >= 6)
-  )
 }
 
 const nodeVersionIsSupported = (): boolean => {
@@ -619,9 +515,18 @@ const integrityIsGood = (db: DatabaseSync): boolean => {
 }
 
 const chmodRegularFile = (path: string): void => {
+  try {
+    const stat = lstatSync(path)
+    if (stat.isSymbolicLink() || !stat.isFile()) fail('unsafe-path')
+    if ((stat.mode & 0o7777) === 0o600) return
+  } catch (cause) {
+    if (cause instanceof StoreFault) throw cause
+    if (codeOf(cause) === 'ENOENT') return
+    throw pathFailure(cause)
+  }
   let descriptor: number | undefined
   try {
-    descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW)
+    descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     const info = fstatSync(descriptor)
     if (!info.isFile()) fail('unsafe-path')
     if ((info.mode & 0o7777) !== 0o600) fchmodSync(descriptor, 0o600)
@@ -650,7 +555,7 @@ const removeCandidate = (path: string): void => {
   }
 }
 
-const publishCandidate = (databasePath: string): void => {
+const publishCandidate = (databasePath: string): boolean => {
   const candidate = join(dirname(databasePath), `.attempts.sqlite.candidate.${randomUUID()}`)
   let database: DatabaseSync | undefined
   try {
@@ -662,13 +567,15 @@ const publishCandidate = (databasePath: string): void => {
     chmodRegularFile(candidate)
     try {
       linkSync(candidate, databasePath)
+      return true
     } catch (cause) {
       if (codeOf(cause) !== 'EEXIST') throw cause
+      return false
     }
   } catch (cause) {
     if (cause instanceof StoreFault) throw cause
-    if (looksCorrupt(cause)) fail('corrupt-database')
-    fail('database-unavailable')
+    if (looksCorrupt(cause)) return fail('corrupt-database')
+    return fail('database-unavailable')
   } finally {
     try {
       database?.close()
@@ -689,6 +596,8 @@ const enableWal = Effect.fnUntraced(function* (db: DatabaseSync) {
   for (;;) {
     const attempt = yield* Effect.try({
       try: () => {
+        const currentMode = fieldText(db.prepare('PRAGMA journal_mode').get(), 'journal_mode')
+        if (currentMode === 'wal') return true
         const mode = fieldText(db.prepare('PRAGMA journal_mode = WAL').get(), 'journal_mode')
         if (mode !== 'wal') fail('unsafe-sqlite')
         return true
@@ -697,7 +606,8 @@ const enableWal = Effect.fnUntraced(function* (db: DatabaseSync) {
         if (
           cause instanceof Error &&
           'errcode' in cause &&
-          cause.errcode === 5 &&
+          typeof cause.errcode === 'number' &&
+          (cause.errcode & 255) === 5 &&
           performance.now() < deadline
         )
           return 'retry'
@@ -716,6 +626,10 @@ const enableWal = Effect.fnUntraced(function* (db: DatabaseSync) {
 
 const prepareStatements = (db: DatabaseSync) => ({
   selectById: db.prepare('SELECT * FROM attempts WHERE id = ?'),
+  selectMetaById: db.prepare(
+    'SELECT id, session_id, task_id, generation, owner_attempt_id, kind, controller_pid, started_at, revision FROM attempts WHERE id = ?'
+  ),
+  selectPayloadById: db.prepare('SELECT payload FROM attempts WHERE id = ?'),
   activeReferences: db.prepare('SELECT * FROM attempts WHERE completed_at IS NULL'),
   retentionStats: db.prepare(
     'SELECT COUNT(*) AS count, MIN(completed_at) AS oldest FROM attempts WHERE completed_at IS NOT NULL AND retention_blocked = 0'
@@ -759,12 +673,14 @@ const openLocalDatabase = Effect.fnUntraced(function* (
       if (!nodeVersionIsSupported()) fail('unsafe-sqlite')
       const sqliteVersion = process.versions.sqlite
       if (sqliteVersion === undefined || !walResetSafe(sqliteVersion)) fail('unsafe-sqlite')
-      if (!databaseExists) publishCandidate(databasePath)
+      const justPublished = !databaseExists && publishCandidate(databasePath)
       const opened = new DatabaseSync(databasePath, { enableForeignKeyConstraints: true })
       try {
         opened.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS};`)
-        if (!integrityIsGood(opened)) fail('corrupt-database')
-        if (schemaCatalog(opened) !== CANONICAL_CATALOG) fail('unsupported-format')
+        if (!justPublished) {
+          if (!integrityIsGood(opened)) fail('corrupt-database')
+          if (schemaCatalog(opened) !== CANONICAL_CATALOG) fail('unsupported-format')
+        }
         return opened
       } catch (cause) {
         try {
@@ -851,6 +767,7 @@ export class WorkStore extends Context.Service<
       offset?: number,
       limit?: number
     ) => Effect.Effect<LogRead, WorkPersistenceError>
+    readonly prunedEpoch: () => number
     readonly readLogs: (
       id: AttemptId,
       requests: readonly {
@@ -869,7 +786,7 @@ export class WorkStore extends Context.Service<
       WorkStore,
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem
-        const paths = yield* Effect.tryPromise({
+        const paths = yield* Effect.try({
           try: () => preparePersistence(dataHome),
           catch: persistenceError,
         })
@@ -890,6 +807,7 @@ export class WorkStore extends Context.Service<
           catch: persistenceError,
         })
         let cleanupMayRemain = true
+        let sessionPruneEpoch = 0
         const validatedPayloads = new Map<string, string>()
         const authorized = new Set<AttemptId>()
         const { root } = paths
@@ -932,21 +850,26 @@ export class WorkStore extends Context.Service<
           }
         }
 
-        const needsPrune = (now: number): boolean => {
+        const readRetentionStats = (): {
+          readonly count: number
+          readonly oldest: number | null
+        } => {
           const stats = prepared.retentionStats.get()
           const count = numberField(stats ?? {}, 'count')
           const oldestValue = stats?.oldest
           const oldest = oldestValue === null ? null : numberField(stats ?? {}, 'oldest')
+          return { count, oldest }
+        }
+
+        const needsPrune = (now: number): boolean => {
+          const { count, oldest } = readRetentionStats()
           return (
             count > WORK_RETENTION_COUNT || (oldest !== null && oldest < now - WORK_RETENTION_MS)
           )
         }
 
         const prune = (now: number): void => {
-          const stats = prepared.retentionStats.get()
-          const count = numberField(stats ?? {}, 'count')
-          const oldestValue = stats?.oldest
-          const oldest = oldestValue === null ? null : numberField(stats ?? {}, 'oldest')
+          const { count, oldest } = readRetentionStats()
           const cutoff = now - WORK_RETENTION_MS
           if (count <= WORK_RETENTION_COUNT && (oldest === null || oldest >= cutoff)) return
           if (count <= WORK_RETENTION_COUNT) {
@@ -960,6 +883,7 @@ export class WorkStore extends Context.Service<
               const deleted = prepared.deleteCompleted.run(id, completedAt)
               if (changed(deleted.changes)) {
                 validatedPayloads.delete(id)
+                if (row.sessionId === sessionId) sessionPruneEpoch += 1
                 prepared.queueCleanup.run(id)
                 cleanupMayRemain = true
               }
@@ -982,6 +906,7 @@ export class WorkStore extends Context.Service<
             const deleted = prepared.deleteCompleted.run(id, completedAt)
             if (changed(deleted.changes)) {
               validatedPayloads.delete(id)
+              if (row.sessionId === sessionId) sessionPruneEpoch += 1
               prepared.queueCleanup.run(id)
               cleanupMayRemain = true
             }
@@ -1011,11 +936,19 @@ export class WorkStore extends Context.Service<
         ): Effect.fn.Return<void, WorkPersistenceError> {
           if (ids.length === 0) return
           const acknowledged: AttemptId[] = []
-          for (const id of ids) {
-            yield* removeRecordDirectory(id)
-            authorized.delete(id)
-            acknowledged.push(id)
-          }
+          yield* Effect.forEach(
+            ids,
+            id =>
+              removeRecordDirectory(id).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    authorized.delete(id)
+                    acknowledged.push(id)
+                  })
+                )
+              ),
+            { concurrency: 4, discard: true }
+          )
           yield* Effect.try({
             try: () => {
               ensureOpen()
@@ -1058,8 +991,41 @@ export class WorkStore extends Context.Service<
             const existing = yield* lstatPath(path)
             if (existing !== undefined && (existing.isSymbolicLink() || !existing.isFile()))
               return yield* persistenceError(new StoreFault({ code: 'unsafe-path' }))
-            yield* fs.writeFileString(path, text, { flag: 'w', mode: 0o600 })
-            yield* fs.chmod(path, 0o600)
+            yield* Effect.tryPromise({
+              try: async () => {
+                const temporary = `${path}.${randomUUID()}.tmp`
+                let handle: Awaited<ReturnType<typeof openNative>> | undefined
+                let renamed = false
+                try {
+                  handle = await openNative(
+                    temporary,
+                    constants.O_WRONLY |
+                      constants.O_CREAT |
+                      constants.O_EXCL |
+                      constants.O_NOFOLLOW,
+                    0o600
+                  )
+                  await handle.writeFile(text, 'utf8')
+                  await handle.chmod(0o600)
+                  await handle.close()
+                  handle = undefined
+                  await rename(temporary, path)
+                  renamed = true
+                } finally {
+                  if (handle !== undefined) {
+                    try {
+                      await handle.close()
+                    } catch {}
+                  }
+                  if (!renamed) {
+                    try {
+                      await rm(temporary, { force: true })
+                    } catch {}
+                  }
+                }
+              },
+              catch: cause => persistenceError(pathFailure(cause)),
+            })
           },
           Effect.mapError(cause =>
             cause instanceof WorkPersistenceError
@@ -1078,21 +1044,15 @@ export class WorkStore extends Context.Service<
           id: AttemptId,
           fields: AttemptRecordCreate
         ): Effect.Effect<AttemptRecord, WorkPersistenceError> => {
-          let snapshot: typeof fields
-          try {
-            snapshot = structuredClone(fields)
-          } catch {
-            return Effect.fail(persistenceError(new StoreFault({ code: 'invalid-record' })))
-          }
           return Effect.gen(function* () {
-            if (snapshot.owner.sessionId !== sessionId)
+            if (fields.owner.sessionId !== sessionId)
               return yield* persistenceError(new StoreFault({ code: 'session-mismatch' }))
             const startedAt = yield* Clock.currentTimeMillis
             const record = yield* Effect.try({
               try: () =>
                 safeRecord({
-                  ...snapshot,
-                  owner: { ...snapshot.owner, attemptId: id },
+                  ...fields,
+                  owner: { ...fields.owner, attemptId: id },
                   revision: 0,
                   id,
                   startedAt,
@@ -1123,8 +1083,18 @@ export class WorkStore extends Context.Service<
                   metadata.payload
                 )
                 if (!changed(inserted.changes)) fail('owner-conflict')
+                validatedPayloads.set(metadata.id, `${metadata.revision}\0${metadata.payload}`)
                 if (metadata.completedAt !== null) prune(startedAt)
               })
+            ).pipe(
+              Effect.tapError(() =>
+                Effect.ignore(
+                  Effect.tryPromise({
+                    try: () => rm(join(root, id), { recursive: true, force: true }),
+                    catch: () => undefined,
+                  })
+                )
+              )
             )
             authorized.add(id)
             return record
@@ -1144,25 +1114,45 @@ export class WorkStore extends Context.Service<
                 transaction(() => {
                   if (snapshot.owner.sessionId !== sessionId) fail('record-unavailable')
                   const payload = payloadOf(snapshot)
-                  const existingRow = selectById(snapshot.id)
-                  if (existingRow === undefined || existingRow.sessionId !== sessionId)
-                    return fail('record-unavailable')
+                  const existingMeta = prepared.selectMetaById.get(snapshot.id)
+                  if (existingMeta === undefined) return fail('record-unavailable')
                   if (
-                    existingRow.id !== snapshot.id ||
-                    existingRow.ownerAttemptId !== snapshot.owner.attemptId ||
-                    existingRow.taskId !== snapshot.owner.taskId ||
-                    existingRow.generation !== snapshot.owner.generation ||
-                    existingRow.sessionId !== snapshot.owner.sessionId ||
-                    existingRow.kind !== snapshot.kind ||
-                    existingRow.controllerPid !== snapshot.controllerPid ||
-                    existingRow.startedAt !== snapshot.startedAt
+                    typeof existingMeta.id !== 'string' ||
+                    typeof existingMeta.session_id !== 'string' ||
+                    typeof existingMeta.task_id !== 'string' ||
+                    typeof existingMeta.generation !== 'string' ||
+                    typeof existingMeta.owner_attempt_id !== 'string' ||
+                    (existingMeta.kind !== 'process' && existingMeta.kind !== 'agent') ||
+                    typeof existingMeta.controller_pid !== 'number' ||
+                    !Number.isSafeInteger(existingMeta.controller_pid) ||
+                    existingMeta.controller_pid < 1 ||
+                    typeof existingMeta.started_at !== 'number' ||
+                    !Number.isFinite(existingMeta.started_at) ||
+                    typeof existingMeta.revision !== 'number' ||
+                    !Number.isSafeInteger(existingMeta.revision) ||
+                    existingMeta.revision < 0
+                  )
+                    return fail('corrupt-database')
+                  const existingSession = existingMeta.session_id
+                  if (existingSession !== sessionId) return fail('record-unavailable')
+                  const existingRevision = existingMeta.revision
+                  if (
+                    existingMeta.id !== snapshot.id ||
+                    existingMeta.owner_attempt_id !== snapshot.owner.attemptId ||
+                    existingMeta.task_id !== snapshot.owner.taskId ||
+                    existingMeta.generation !== snapshot.owner.generation ||
+                    existingMeta.kind !== snapshot.kind ||
+                    existingMeta.controller_pid !== snapshot.controllerPid ||
+                    existingMeta.started_at !== snapshot.startedAt
                   )
                     fail('owner-conflict')
-                  if (snapshot.revision === existingRow.revision) {
-                    if (payload === existingRow.payload) return
+                  if (snapshot.revision === existingRevision) {
+                    const existingPayload = prepared.selectPayloadById.get(snapshot.id)?.payload
+                    if (typeof existingPayload !== 'string') return fail('corrupt-database')
+                    if (existingPayload === payload) return
                     fail('revision-conflict')
                   }
-                  if (snapshot.revision < existingRow.revision) fail('revision-conflict')
+                  if (snapshot.revision < existingRevision) fail('revision-conflict')
                   const metadata = metadataOf(snapshot, payload)
                   const updated = prepared.update.run(
                     metadata.sessionId,
@@ -1176,13 +1166,35 @@ export class WorkStore extends Context.Service<
                     metadata.revision,
                     metadata.payload,
                     metadata.id,
-                    existingRow.sessionId,
-                    existingRow.revision
+                    existingSession,
+                    existingRevision
                   )
                   if (!changed(updated.changes)) fail('revision-conflict')
+                  validatedPayloads.set(metadata.id, `${metadata.revision}\0${metadata.payload}`)
                   if (metadata.completedAt !== null) prune(now)
                 })
               )
+            )
+          )
+        }
+
+        const verifyValidOwned = (id: AttemptId): Effect.Effect<void, WorkPersistenceError> => {
+          if (!isAttemptId(id))
+            return Effect.fail(persistenceError(new StoreFault({ code: 'record-unavailable' })))
+          return Clock.currentTimeMillis.pipe(
+            Effect.flatMap(now =>
+              runDb(() => {
+                if (needsPrune(now)) transaction(() => prune(now))
+                const row = selectById(id)
+                if (row === undefined || row.sessionId !== sessionId)
+                  return fail('record-unavailable')
+                if (!isRowPayloadValid(row)) return fail('record-unavailable')
+              })
+            ),
+            Effect.tap(() =>
+              Effect.sync(() => {
+                authorized.add(id)
+              })
             )
           )
         }
@@ -1198,7 +1210,9 @@ export class WorkStore extends Context.Service<
                 if (row === undefined || row.sessionId !== sessionId)
                   return fail('record-unavailable')
                 try {
-                  return decodePayload(row)
+                  const decoded = decodePayload(row)
+                  validatedPayloads.set(row.id, `${row.revision}\0${row.payload}`)
+                  return decoded
                 } catch {
                   return fail('record-unavailable')
                 }
@@ -1273,10 +1287,10 @@ export class WorkStore extends Context.Service<
           id: AttemptId,
           text: string
         ): Effect.fn.Return<void, WorkPersistenceError> {
-          yield* read(id)
+          yield* verifyValidOwned(id)
           const path = logPath(id, 'result')
           yield* writeLog(id, path, text)
-          const checked = yield* Effect.exit(read(id))
+          const checked = yield* Effect.exit(verifyValidOwned(id))
           if (Exit.isFailure(checked)) {
             yield* removeLog(path).pipe(Effect.ignore)
             return yield* Effect.failCause(checked.cause)
@@ -1291,45 +1305,72 @@ export class WorkStore extends Context.Service<
             limit: number = DEFAULT_LOG_READ_BYTES
           ) {
             const path = logPath(id, stream)
-            const info = yield* lstatPath(path)
-            if (info === undefined)
-              return { available: false, path, reason: 'Log unavailable or expired' }
-            if (info.isSymbolicLink() || !info.isFile())
-              return yield* persistenceError(new StoreFault({ code: 'unsafe-path' }))
-            const file = yield* fs.open(path, { flag: 'r' })
-            const size = Number(ByteSize.toBigInt((yield* file.stat).size))
-            if (!Number.isSafeInteger(size))
-              return yield* persistenceError(new StoreFault({ code: 'invalid-record' }))
-            const start = offset ?? Math.max(0, size - limit)
-            yield* file.seek(BigInt(start), 'start')
-            const buffer = new Uint8Array(Math.min(limit, Math.max(0, size - start)))
-            const bytes = yield* file.read(buffer)
-            const raw = buffer.subarray(0, bytes)
-            let trimStart = 0
-            if (start > 0)
-              while (trimStart < raw.byteLength && ((raw[trimStart] ?? 0) & 192) === 128)
-                trimStart += 1
-            let trimEnd = raw.byteLength
-            if (start + raw.byteLength < size && trimEnd > trimStart) {
-              let lead = trimEnd - 1
-              while (lead > trimStart && ((raw[lead] ?? 0) & 192) === 128) lead -= 1
-              const expected = utf8SequenceLength(raw[lead] ?? 0)
-              if (trimEnd - lead < expected) trimEnd = lead
-            }
-            const alignedStart = trimStart < trimEnd ? start + trimStart : start
-            const chunk = trimStart < trimEnd ? raw.subarray(trimStart, trimEnd) : raw
-            const end = alignedStart + chunk.byteLength
-            return {
-              available: true,
-              path,
-              offset: alignedStart,
-              nextOffset: end < size ? end : null,
-              size,
-              truncated: alignedStart > 0 || end < size,
-              text: Buffer.from(chunk).toString('utf8'),
-            }
+            return yield* Effect.tryPromise({
+              try: async () => {
+                let handle: Awaited<ReturnType<typeof openNative>>
+                try {
+                  handle = await openNative(
+                    path,
+                    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+                  )
+                } catch (cause) {
+                  if (codeOf(cause) === 'ENOENT')
+                    return {
+                      available: false as const,
+                      path,
+                      reason: 'Log unavailable or expired',
+                    }
+                  throw pathFailure(cause)
+                }
+                try {
+                  const info = await handle.stat({ bigint: true })
+                  if (!info.isFile()) fail('unsafe-path')
+                  const size = Number(info.size)
+                  if (!Number.isSafeInteger(size)) fail('invalid-record')
+                  const start = offset ?? Math.max(0, size - limit)
+                  const want = Math.min(limit, Math.max(0, size - start))
+                  const buffer = new Uint8Array(want)
+                  let bytes = 0
+                  while (bytes < want) {
+                    const result = await handle.read(buffer, bytes, want - bytes, start + bytes)
+                    if (result.bytesRead === 0) break
+                    bytes += result.bytesRead
+                  }
+                  const raw = buffer.subarray(0, bytes)
+                  let trimStart = 0
+                  if (start > 0)
+                    while (trimStart < raw.byteLength && ((raw[trimStart] ?? 0) & 192) === 128)
+                      trimStart += 1
+                  let trimEnd = raw.byteLength
+                  if (start + raw.byteLength < size && trimEnd > trimStart) {
+                    let lead = trimEnd - 1
+                    while (lead > trimStart && ((raw[lead] ?? 0) & 192) === 128) lead -= 1
+                    const expected = utf8SequenceLength(raw[lead] ?? 0)
+                    if (trimEnd - lead < expected) trimEnd = lead
+                  }
+                  const alignedStart = trimStart < trimEnd ? start + trimStart : start
+                  const chunk = trimStart < trimEnd ? raw.subarray(trimStart, trimEnd) : raw
+                  const end = alignedStart + chunk.byteLength
+                  return {
+                    available: true as const,
+                    path,
+                    offset: alignedStart,
+                    nextOffset: end < size ? end : null,
+                    size,
+                    truncated: alignedStart > 0 || end < size,
+                    text: Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength).toString(
+                      'utf8'
+                    ),
+                  }
+                } finally {
+                  try {
+                    await handle.close()
+                  } catch {}
+                }
+              },
+              catch: cause => persistenceError(cause),
+            })
           },
-          Effect.scoped,
           Effect.mapError(cause =>
             cause instanceof WorkPersistenceError
               ? cause
@@ -1356,7 +1397,7 @@ export class WorkStore extends Context.Service<
             )
               return yield* persistenceError(new StoreFault({ code: 'invalid-record' }))
           }
-          yield* read(id)
+          yield* verifyValidOwned(id)
           const directory = yield* lstatPath(join(root, id))
           if (directory === undefined || directory.isSymbolicLink() || !directory.isDirectory())
             return yield* persistenceError(new StoreFault({ code: 'unsafe-path' }))
@@ -1392,6 +1433,7 @@ export class WorkStore extends Context.Service<
           saveResult,
           readLog,
           readLogs,
+          prunedEpoch: () => sessionPruneEpoch,
         })
       }).pipe(Effect.uninterruptible)
     )

@@ -1,10 +1,11 @@
 import { FIXTURE_MANIFEST, MANIFEST_FILE, writeProfileFixture } from '../profile-fixture.ts'
 import assert from 'node:assert/strict'
-import { execFile, execFileSync, spawnSync } from 'node:child_process'
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import {
   chmodSync,
   copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -25,29 +26,45 @@ import type * as Pi from '@earendil-works/pi-coding-agent'
 import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
 import * as Scope from 'effect/Scope'
-import { acquireRuntime } from '../../src/runtime-coordination.ts'
+import { LAUNCHER_CLI_ITEMS } from '../../src/launcher-cli.ts'
+import { acquireMaintenance, acquireRuntime } from '../../src/runtime-coordination.ts'
 import { loadInstalledPi, makeClaims } from './workspace-check-support.ts'
-import { openLifecycle } from './workspace-test-lifecycle.ts'
+import { bundledWorkerUrl, openLifecycle } from './workspace-test-lifecycle.ts'
 
 type SessionMessage = Parameters<Pi.SessionManager['appendMessage']>[0]
 
 const devRoot = fileURLToPath(new URL('../..', import.meta.url))
 const { pi, importFromPi } = await loadInstalledPi()
+let repoTemplate: string | undefined
 const initRepository = (cwd: string) => {
-  const git = (args: readonly string[]) => execFileSync('git', [...args], { cwd })
-  git(['init', '--quiet', '-b', 'main'])
-  writeFileSync(join(cwd, 'tracked.txt'), 'launcher fixture\n')
-  git(['add', 'tracked.txt'])
-  git([
-    '-c',
-    'user.name=Launcher Fixture',
-    '-c',
-    'user.email=launcher@example.invalid',
-    'commit',
-    '--quiet',
-    '-m',
-    'fixture',
-  ])
+  if (repoTemplate === undefined) {
+    repoTemplate = join(sandbox, '.repo-template')
+    mkdirSync(repoTemplate)
+    const git = (args: readonly string[]) => execFileSync('git', [...args], { cwd: repoTemplate })
+    git(['init', '--quiet', '-b', 'main'])
+    writeFileSync(join(repoTemplate, 'tracked.txt'), 'launcher fixture\n')
+    git(['add', 'tracked.txt'])
+    git([
+      '-c',
+      'user.name=Launcher Fixture',
+      '-c',
+      'user.email=launcher@example.invalid',
+      'commit',
+      '--quiet',
+      '-m',
+      'fixture',
+    ])
+  }
+  cpSync(repoTemplate, cwd, { recursive: true })
+}
+const writeNamedSkill = (directory: string, name: string): string => {
+  mkdirSync(join(directory, name), { recursive: true })
+  const file = join(directory, name, 'SKILL.md')
+  writeFileSync(
+    file,
+    ['---', `name: ${name}`, `description: ${name} fixture skill`, '---', name, ''].join('\n')
+  )
+  return file
 }
 const pathsUnder = (root: string) =>
   readdirSync(root, { recursive: true, encoding: 'utf8' }).toSorted()
@@ -66,6 +83,7 @@ const ignored = (path: string) =>
 const sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'dev-workspace-launcher-check-')))
 const profiles = writeProfileFixture(join(sandbox, 'profiles'))
 const { claim, passed } = makeClaims()
+let persistentDriverProcess: ReturnType<typeof spawn> | undefined
 try {
   const repo = join(sandbox, 'repo')
   const dataHome = join(sandbox, 'data')
@@ -163,14 +181,12 @@ try {
   rmSync(allocated.grant.checkout, { recursive: true, force: true })
   const historyBefore = createHash('sha256').update(readFileSync(sessionFile)).digest('hex')
 
-  const driver = `
-    import * as NodeRuntime from '@effect/platform-node/NodeRuntime'
-    import { Worker } from 'node:worker_threads'
-    import * as Effect from 'effect/Effect'
+  const workerOverride = bundledWorkerUrl()?.href
+  const driverPrelude = `
     import { launch } from ${JSON.stringify(new URL('../../src/launcher-runtime.ts', import.meta.url).href)}
     import { WorkspaceError } from ${JSON.stringify(new URL('../../src/workspace-domain.ts', import.meta.url).href)}
     import { makeWorkspaceLifecycle } from ${JSON.stringify(new URL('../../src/workspace-lifecycle.ts', import.meta.url).href)}
-    const root = process.env.LAUNCHER_CHECK_ROOT
+    const bundledWorker = ${JSON.stringify(workerOverride ?? null)}
     const stopAfterAttach = lifecycle => ({
       ...lifecycle,
       attach: input =>
@@ -189,13 +205,20 @@ try {
           )
         ),
     })
+  `
+  const driver = `
+    import * as NodeRuntime from '@effect/platform-node/NodeRuntime'
+    import { Worker } from 'node:worker_threads'
+    import * as Effect from 'effect/Effect'
+    ${driverPrelude}
+    const root = process.env.LAUNCHER_CHECK_ROOT
     const workspaceLifecycle = Effect.suspend(() =>
       root === undefined || root.length === 0
         ? Effect.die(new Error('the launcher check requires a temporary authority root'))
         : makeWorkspaceLifecycle({
             root,
             startWorker: (url, options) => {
-              const worker = new Worker(url, options)
+              const worker = new Worker(bundledWorker === null ? url : new URL(bundledWorker), options)
               if (process.env.REPORT_OPEN === '1')
                 worker.on('exit', () => process.stderr.write('authority worker exited\\n'))
               return worker
@@ -215,24 +238,123 @@ try {
     })
   `
 
+  const persistentDriver = `
+    import { Worker } from 'node:worker_threads'
+    import * as ConfigProvider from 'effect/ConfigProvider'
+    import * as Effect from 'effect/Effect'
+    import * as Exit from 'effect/Exit'
+    ${driverPrelude}
+    const originalEnv = { ...process.env }
+    const origStdoutWrite = process.stdout.write.bind(process.stdout)
+    const origStderrWrite = process.stderr.write.bind(process.stderr)
+    const applyEnv = nextEnv => {
+      for (const key of Object.keys(process.env))
+        if (!(key in nextEnv)) delete process.env[key]
+      for (const [key, value] of Object.entries(nextEnv))
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+    }
+    process.on('message', async message => {
+      if (message === null || typeof message !== 'object' || !('id' in message)) return
+      const { id, args, env } = message
+      let stdout = ''
+      let stderr = ''
+      const workerExits = []
+      const capture = target => (chunk, encoding, cb) => {
+        const text = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString(typeof encoding === 'string' ? encoding : 'utf8')
+        if (target === 'stdout') stdout += text
+        else stderr += text
+        if (typeof encoding === 'function') encoding()
+        else if (typeof cb === 'function') cb()
+        return true
+      }
+      applyEnv(env)
+      process.stdout.write = capture('stdout')
+      process.stderr.write = capture('stderr')
+      process.exitCode = 0
+      let code = 0
+      try {
+        const root = process.env.LAUNCHER_CHECK_ROOT
+        const workspaceLifecycle = Effect.suspend(() =>
+          root === undefined || root.length === 0
+            ? Effect.die(new Error('the launcher check requires a temporary authority root'))
+            : makeWorkspaceLifecycle({
+                root,
+                startWorker: (url, options) => {
+                  const worker = new Worker(bundledWorker === null ? url : new URL(bundledWorker), options)
+                  workerExits.push(new Promise(resolve => worker.once('exit', resolve)))
+                  if (process.env.REPORT_OPEN === '1')
+                    worker.on('exit', () => process.stderr.write('authority worker exited\\n'))
+                  return worker
+                },
+              }).pipe(
+                Effect.map(lifecycle => {
+                  if (process.env.REPORT_OPEN === '1') process.stderr.write('authority opened\\n')
+                  return process.env.STOP_AFTER_ATTACH === '1' ? stopAfterAttach(lifecycle) : lifecycle
+                })
+              )
+        )
+        const exit = await Effect.runPromiseExit(
+          launch(args, {
+            workspaceLifecycle,
+            coordination: { installationPath: ${JSON.stringify(sandbox)}, namespacePath: root },
+          }).pipe(Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromEnv({ env })))
+        )
+        await Promise.all(workerExits)
+        code = Exit.isFailure(exit) ? 1 : (typeof process.exitCode === 'number' ? process.exitCode : 0)
+      } catch (cause) {
+        code = 1
+        stderr += String(cause) + '\\n'
+      } finally {
+        process.stdout.write = origStdoutWrite
+        process.stderr.write = origStderrWrite
+        process.exitCode = 0
+        applyEnv(originalEnv)
+      }
+      process.send?.({ id, code, stdout, stderr })
+    })
+  `
+
   const launches = new Set<ReturnType<typeof execFile>>()
+  const persistent = spawn(process.execPath, ['--input-type=module', '-e', persistentDriver], {
+    cwd: devRoot,
+    env: { ...process.env, PI_OFFLINE: '1' },
+    stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+  })
+  persistentDriverProcess = persistent
+  const pendingPersistent = new Map<
+    number,
+    (result: { code: number | null; stdout: string; stderr: string }) => void
+  >()
+  let nextPersistentId = 0
+  persistent.on('message', (reply: unknown) => {
+    if (reply === null || typeof reply !== 'object' || !('id' in reply)) return
+    const parsed = reply as { id: number; code: number | null; stdout: string; stderr: string }
+    const resolve = pendingPersistent.get(parsed.id)
+    if (resolve === undefined) return
+    pendingPersistent.delete(parsed.id)
+    resolve({ code: parsed.code, stdout: parsed.stdout, stderr: parsed.stderr })
+  })
+  persistent.once('exit', () => {
+    for (const resolve of pendingPersistent.values())
+      resolve({ code: null, stdout: '', stderr: 'persistent launcher check driver exited' })
+    pendingPersistent.clear()
+  })
   process.on('exit', () => {
+    persistent.kill('SIGKILL')
     for (const launch of launches) launch.kill('SIGKILL')
   })
-  const runLauncher = (args: readonly string[], env: Readonly<Record<string, string>> = {}) =>
+  const runLauncherFresh = (
+    args: readonly string[],
+    env: Readonly<Record<string, string | undefined>>
+  ) =>
     new Promise<{ code: number | null; stdout: string; stderr: string }>(resolveRun => {
       const launch = execFile(
         process.execPath,
         ['--input-type=module', '-e', driver, '--', ...args],
         {
           cwd: devRoot,
-          env: {
-            ...process.env,
-            PI_OFFLINE: '1',
-            LAUNCHER_CHECK_ROOT: authorityRoot,
-            DEV_PROFILES: profiles.root,
-            ...env,
-          },
+          env,
           timeout: 60000,
         },
         (error, stdout, stderr) => {
@@ -244,6 +366,22 @@ try {
       )
       launches.add(launch)
     })
+  const runLauncher = (args: readonly string[], env: Readonly<Record<string, string>> = {}) => {
+    const mergedEnv: Readonly<Record<string, string | undefined>> = {
+      ...process.env,
+      PI_OFFLINE: '1',
+      LAUNCHER_CHECK_ROOT: authorityRoot,
+      DEV_PROFILES: profiles.root,
+      ...env,
+    }
+    if ('DEV_PI_RELEASE' in env || args.includes('--probe-runtime'))
+      return runLauncherFresh(args, mergedEnv)
+    return new Promise<{ code: number | null; stdout: string; stderr: string }>(resolveRun => {
+      const id = ++nextPersistentId
+      pendingPersistent.set(id, resolveRun)
+      persistent.send({ id, args, env: mergedEnv })
+    })
+  }
   await claim(
     'runtime startup acquires one worker before loading Pi and closes it on load failure without provisioning authority storage; non-runtime modes acquire none',
     async () => {
@@ -436,6 +574,68 @@ try {
       assert.ok(
         stacked.stdout.includes(`${profiles.skill} -> ${join(profiles.skillPath, 'SKILL.md')}`),
         stacked.stdout
+      )
+    }
+  )
+
+  await claim(
+    'dev --probe-runtime gives the lead project skills over profile skills, profile skills over ~/.agents/skills and ~/.agents/skills over Pi package skills, keeping one skill per name',
+    async () => {
+      const home = join(sandbox, 'precedence-home')
+      const project = join(sandbox, 'precedence-repo')
+      const packageRoot = join(sandbox, 'precedence-package')
+      const stack = writeProfileFixture(join(sandbox, 'precedence-profiles'))
+      mkdirSync(project)
+      initRepository(project)
+      const layers = {
+        project: join(project, '.agents', 'skills'),
+        profile: stack.skillsPath,
+        user: join(home, '.agents', 'skills'),
+        package: join(packageRoot, 'skills'),
+      }
+      const winners = {
+        'project-wins': writeNamedSkill(layers.project, 'project-wins'),
+        [stack.skill]: join(stack.skillPath, 'SKILL.md'),
+        'user-wins': writeNamedSkill(layers.user, 'user-wins'),
+        'package-only': writeNamedSkill(layers.package, 'package-only'),
+      }
+      for (const layer of [layers.profile, layers.user, layers.package])
+        writeNamedSkill(layer, 'project-wins')
+      for (const layer of [layers.user, layers.package]) writeNamedSkill(layer, stack.skill)
+      writeNamedSkill(layers.package, 'user-wins')
+      mkdirSync(join(home, '.pi', 'agent'), { recursive: true })
+      writeFileSync(
+        join(home, '.pi', 'agent', 'settings.json'),
+        `${JSON.stringify({ packages: [packageRoot] })}\n`
+      )
+      const probed = await runLauncher(
+        [
+          '--probe-runtime',
+          '--cwd',
+          project,
+          '--data-home',
+          dataHome,
+          '--profile',
+          stack.skillProfile,
+        ],
+        {
+          DEV_PROFILES: stack.root,
+          HOME: home,
+          LAUNCHER_CHECK_ROOT: join(sandbox, 'probe-authority'),
+        }
+      )
+      assert.equal(probed.code, 0, probed.stderr)
+      const provenance = probed.stdout
+        .slice(probed.stdout.indexOf('skill provenance:\n') + 'skill provenance:\n'.length)
+        .split('\n')
+        .filter(line => line.includes(' -> '))
+        .toSorted()
+      assert.deepEqual(
+        provenance,
+        Object.entries(winners)
+          .map(([name, file]) => `${name} -> ${file}`)
+          .toSorted(),
+        probed.stdout
       )
     }
   )
@@ -1008,7 +1208,7 @@ try {
     }
   )
   await claim(
-    'without a personal manifest the default manifest in config/ starts dev with general as the configured default and the default SOUL, also without the shared skill library; a personal manifest wins, one that is a dangling link refuses naming its target instead of falling back, and Git tracks nothing in profiles/',
+    'without a personal manifest the default manifest in config/ starts dev with general as the configured default and the default SOUL; an absent ~/.agents/skills is left out of the resources and the lead still starts and loads Pi package skills, a present one is listed; a personal manifest wins while a dangling link refuses naming its target and Git tracks nothing in profiles/',
     async () => {
       const root = join(sandbox, 'profiles-default')
       mkdirSync(root)
@@ -1023,7 +1223,25 @@ try {
       assert.match(readFileSync(soul, 'utf8'), /^# Interaction\n/)
       assert.ok(!readFileSync(soul, 'utf8').includes('dev-cycle'), 'no development section')
       const bareHome = join(sandbox, 'default-home')
-      mkdirSync(bareHome)
+      const pkgDir = join(sandbox, 'default-skills-package')
+      const pkgSkill = join(pkgDir, 'skills', 'pkg-skill', 'SKILL.md')
+      mkdirSync(join(pkgDir, 'skills', 'pkg-skill'), { recursive: true })
+      writeFileSync(
+        pkgSkill,
+        [
+          '---',
+          'name: pkg-skill',
+          'description: skill from a Pi package',
+          '---',
+          'PKG-BODY',
+          '',
+        ].join('\n')
+      )
+      mkdirSync(join(bareHome, '.pi', 'agent'), { recursive: true })
+      writeFileSync(
+        join(bareHome, '.pi', 'agent', 'settings.json'),
+        `${JSON.stringify({ packages: [pkgDir] })}\n`
+      )
       const started = await withOptions(['--diagnostics', '--cwd', repo], manifestData, {
         DEV_PROFILES: root,
         HOME: bareHome,
@@ -1032,8 +1250,29 @@ try {
       assert.match(started.stdout, /^selection: general \(configured default\)$/m)
       assert.ok(started.stdout.includes(`SOUL.md: ${soul}\n`), started.stdout)
       assert.ok(
-        started.stdout.includes(`general: ${join(bareHome, '.agents', 'skills')}\n`),
-        'the missing shared skill library is handed to Pi'
+        !started.stdout.includes(join(bareHome, '.agents', 'skills')),
+        'an absent ~/.agents/skills directory is omitted'
+      )
+      const probed = await runLauncher(
+        ['--probe-runtime', '--cwd', repo, '--data-home', manifestData],
+        {
+          DEV_PROFILES: root,
+          HOME: bareHome,
+          LAUNCHER_CHECK_ROOT: join(sandbox, 'probe-authority'),
+        }
+      )
+      assert.equal(probed.code, 0, probed.stderr)
+      assert.match(probed.stdout, /^skills loaded: 1$/m)
+      assert.ok(probed.stdout.includes(`pkg-skill -> ${pkgSkill}`), probed.stdout)
+      mkdirSync(join(bareHome, '.agents', 'skills'), { recursive: true })
+      const withShared = await withOptions(['--diagnostics', '--cwd', repo], manifestData, {
+        DEV_PROFILES: root,
+        HOME: bareHome,
+      })
+      assert.equal(withShared.code, 0, withShared.stderr)
+      assert.ok(
+        withShared.stdout.includes(`general: ${join(bareHome, '.agents', 'skills')}\n`),
+        'a present ~/.agents/skills directory is included'
       )
 
       writeProfileFixture(root)
@@ -1194,17 +1433,29 @@ try {
     }
   )
   await claim(
-    'dev --help exits 0 with a usage that names every option and command of the launcher guide; an undefined option, a stray argument and a value option without its value are refused naming the argument; none of them resolves a data home',
+    'dev --help exits 0 with a usage that names every launcher CLI option and command; an undefined option, a stray argument and a value option without its value are refused naming the argument; none of them resolves a data home',
     async () => {
-      const guide = readFileSync(join(devRoot, 'docs', 'launcher.md'), 'utf8')
-      const documented = [...guide.matchAll(/^dev (--[a-z-]+|workspace)\b/gm)].map(
-        ([, name]) => name
+      const runtimeSource = readFileSync(join(devRoot, 'src', 'launcher-runtime.ts'), 'utf8')
+      const parsedOptions = [
+        ...new Set(
+          Array.from(runtimeSource.matchAll(/arg === '(--[a-z-]+|[a-z][a-z-]+)'/g), m => m[1]!)
+        ),
+      ]
+      assert.ok(
+        parsedOptions.length >= 10,
+        `launcher-runtime.ts parses at least 10 CLI items: ${parsedOptions.join(', ')}`
       )
-      assert.ok(documented.length >= 10, `the launcher guide lists its options: ${documented}`)
+      assert.deepEqual(
+        parsedOptions.filter(
+          item => !LAUNCHER_CLI_ITEMS.includes(item as (typeof LAUNCHER_CLI_ITEMS)[number])
+        ),
+        [],
+        'every CLI option parsed by launcher-runtime.ts is listed in LAUNCHER_CLI_ITEMS'
+      )
       const help = await withOptions(['--help'], neverData)
       assert.equal(help.code, 0, help.stderr)
       assert.deepEqual(
-        documented.filter(name => name !== undefined && !help.stdout.includes(name)),
+        LAUNCHER_CLI_ITEMS.filter(name => !help.stdout.includes(name)),
         [],
         help.stdout
       )
@@ -1267,6 +1518,308 @@ try {
         }
       }
     )
+  await claim(
+    'a launch during active installation maintenance fails on admission before opening the authority worker or creating the sessions directory, and a released lease refuses later preparation or creation',
+    async () => {
+      const maintenanceScope = Scope.makeUnsafe()
+      const blockedData = join(sandbox, 'maintenance-data')
+      const blockedRoot = join(sandbox, 'maintenance-authority')
+      try {
+        await Effect.runPromise(
+          Scope.provide(maintenanceScope)(
+            acquireMaintenance({ installationPath: sandbox, namespacePath: blockedRoot })
+          )
+        )
+        const refused = await runLauncher(
+          ['--cwd', repo, '--data-home', blockedData, '--profile', profiles.defaultProfile],
+          { REPORT_OPEN: '1', AUTHORITY_ROOT: blockedRoot }
+        )
+        assert.equal(refused.code, 1, refused.stderr)
+        assert.match(refused.stderr, /Dev maintenance is active/, refused.stderr)
+        assert.ok(!refused.stderr.includes('authority opened'), refused.stderr)
+        assert.ok(!existsSync(join(blockedData, 'sessions')), 'sessions directory was not created')
+        assert.ok(!existsSync(blockedRoot), 'authority root was not created')
+      } finally {
+        await Effect.runPromise(Scope.close(maintenanceScope, Exit.void))
+      }
+      const leaseScope = Scope.makeUnsafe()
+      const lease = await Effect.runPromise(
+        Scope.provide(leaseScope)(
+          acquireRuntime(caseHome, { installationPath: sandbox, namespacePath: authorityRoot })
+        )
+      )
+      await Effect.runPromise(Scope.close(leaseScope, Exit.void))
+      await assert.rejects(Effect.runPromise(lease.prepare), /Dev runtime ownership has closed/)
+      await assert.rejects(
+        Effect.runPromise(lease.creating(Effect.void)),
+        /Dev runtime ownership has closed/
+      )
+    }
+  )
+  await claim(
+    'project-trust fast path resolves stored, default, and non-UI trust decisions without importing unbundled project-trust.js, and warm runtime leases avoid loading sqlite on the main thread while incomplete storage still refuses',
+    async () => {
+      const trustRepo = join(sandbox, 'trust-fast-path-repo')
+      mkdirSync(trustRepo)
+      initRepository(trustRepo)
+      mkdirSync(join(trustRepo, '.pi', 'extensions'), { recursive: true })
+      writeFileSync(join(trustRepo, '.pi', 'settings.json'), '{}\n')
+      writeFileSync(
+        join(trustRepo, '.pi', 'extensions', 'trust-probe.js'),
+        "export default function () { process.stdout.write('TRUST_PROBE_EXTENSION_LOADED\\n') }\n"
+      )
+      const trustAgentHome = join(sandbox, 'trust-fast-path-home')
+      const trustAgentDir = join(trustAgentHome, '.pi', 'agent')
+      mkdirSync(trustAgentDir, { recursive: true })
+      const trustDataHome = join(sandbox, 'trust-fast-path-data')
+      mkdirSync(trustDataHome, { mode: 0o700 })
+
+      const trustPreload = `import assert from 'node:assert/strict';
+        import { registerHooks } from 'node:module';
+        registerHooks({
+          resolve(specifier, context, nextResolve) {
+            assert.ok(
+              !specifier.includes('project-trust.js'),
+              'fast-path project trust must not load unbundled project-trust.js: ' + specifier
+            );
+            return nextResolve(specifier, context);
+          },
+        });`
+      const runTrustProbe = () =>
+        spawnSync(
+          process.execPath,
+          [
+            '--import',
+            `data:text/javascript,${encodeURIComponent(trustPreload)}`,
+            '--input-type=module',
+            '--eval',
+            driver,
+            '--',
+            '--probe-runtime',
+            '--cwd',
+            trustRepo,
+            '--data-home',
+            trustDataHome,
+            '--profile',
+            profiles.defaultProfile,
+          ],
+          {
+            cwd: devRoot,
+            encoding: 'utf8',
+            env: {
+              ...process.env,
+              HOME: trustAgentHome,
+              DEV_PROFILES: profiles.root,
+              LAUNCHER_CHECK_ROOT: authorityRoot,
+              PI_OFFLINE: '1',
+              PI_TELEMETRY_DISABLED: '1',
+            },
+            timeout: 60_000,
+          }
+        )
+
+      const untrustedNonUi = runTrustProbe()
+      assert.equal(untrustedNonUi.status, 0, untrustedNonUi.stderr)
+      assert.match(untrustedNonUi.stdout, /runtime probe: ok/)
+      assert.ok(
+        !untrustedNonUi.stdout.includes('TRUST_PROBE_EXTENSION_LOADED'),
+        'untrusted non-UI project does not execute project extension'
+      )
+
+      const trustStore = new pi.ProjectTrustStore(trustAgentDir)
+      trustStore.set(trustRepo, true)
+      const trustedStored = runTrustProbe()
+      assert.equal(trustedStored.status, 0, trustedStored.stderr)
+      assert.ok(
+        trustedStored.stdout.includes('TRUST_PROBE_EXTENSION_LOADED'),
+        'stored trusted project executes project extension without importing project-trust.js'
+      )
+
+      trustStore.set(trustRepo, false)
+      const untrustedStored = runTrustProbe()
+      assert.equal(untrustedStored.status, 0, untrustedStored.stderr)
+      assert.ok(
+        !untrustedStored.stdout.includes('TRUST_PROBE_EXTENSION_LOADED'),
+        'stored untrusted project blocks project extension without importing project-trust.js'
+      )
+
+      rmSync(join(trustAgentDir, 'trust.json'), { force: true })
+      writeFileSync(join(trustAgentDir, 'settings.json'), '{"defaultProjectTrust":"always"}\n')
+      const trustedDefault = runTrustProbe()
+      assert.equal(trustedDefault.status, 0, trustedDefault.stderr)
+      assert.ok(
+        trustedDefault.stdout.includes('TRUST_PROBE_EXTENSION_LOADED'),
+        'defaultProjectTrust=always executes project extension without importing project-trust.js'
+      )
+
+      writeFileSync(join(trustAgentDir, 'settings.json'), '{"defaultProjectTrust":"never"}\n')
+      const neverDefault = runTrustProbe()
+      assert.equal(neverDefault.status, 0, neverDefault.stderr)
+      assert.ok(
+        !neverDefault.stdout.includes('TRUST_PROBE_EXTENSION_LOADED'),
+        'defaultProjectTrust=never blocks project extension without importing project-trust.js'
+      )
+
+      trustStore.set(trustRepo, false)
+      mkdirSync(join(trustAgentDir, 'extensions'), { recursive: true })
+      writeFileSync(
+        join(trustAgentDir, 'extensions', 'allow-trust.js'),
+        "export default function (pi) { pi.on('project_trust', () => ({ trusted: 'yes' })) }\n"
+      )
+      const handlerDelegated = spawnSync(
+        process.execPath,
+        [
+          '--input-type=module',
+          '--eval',
+          driver,
+          '--',
+          '--probe-runtime',
+          '--cwd',
+          trustRepo,
+          '--data-home',
+          trustDataHome,
+          '--profile',
+          profiles.defaultProfile,
+        ],
+        {
+          cwd: devRoot,
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            HOME: trustAgentHome,
+            DEV_PROFILES: profiles.root,
+            LAUNCHER_CHECK_ROOT: authorityRoot,
+            PI_OFFLINE: '1',
+            PI_TELEMETRY_DISABLED: '1',
+          },
+          timeout: 60_000,
+        }
+      )
+      assert.equal(handlerDelegated.status, 0, handlerDelegated.stderr)
+      assert.ok(
+        handlerDelegated.stdout.includes('TRUST_PROBE_EXTENSION_LOADED'),
+        'project_trust extension handler delegates to project-trust.js and overrides stored untrusted decision'
+      )
+
+      const warmLeasePreload = `import assert from 'node:assert/strict';
+        import { registerHooks } from 'node:module';
+        registerHooks({
+          resolve(specifier, context, nextResolve) {
+            assert.notEqual(specifier, 'node:sqlite', 'warm runtime lease must not load node:sqlite');
+            assert.ok(
+              !specifier.endsWith('/workspace-authority.ts') && specifier !== './workspace-authority.ts',
+              'warm runtime lease must not load workspace-authority: ' + specifier
+            );
+            return nextResolve(specifier, context);
+          },
+        });`
+      const warmLeaseProbe = spawnSync(
+        process.execPath,
+        [
+          '--import',
+          `data:text/javascript,${encodeURIComponent(warmLeasePreload)}`,
+          '--input-type=module',
+          '--eval',
+          `
+            import * as Effect from 'effect/Effect'
+            import * as Exit from 'effect/Exit'
+            import * as Scope from 'effect/Scope'
+            import { acquireRuntime } from ${JSON.stringify(new URL('../../src/runtime-coordination.ts', import.meta.url).href)}
+            const scope = Scope.makeUnsafe()
+            const lease = await Effect.runPromise(
+              Scope.provide(scope)(acquireRuntime(${JSON.stringify(trustDataHome)}, {
+                installationPath: ${JSON.stringify(sandbox)},
+                namespacePath: ${JSON.stringify(authorityRoot)},
+              }))
+            )
+            try {
+              await Effect.runPromise(lease.prepare)
+              await Effect.runPromise(lease.creating(lease.protect({ path: ${JSON.stringify(join(trustDataHome, 'warm-session.jsonl'))}, sessionId: 'warm-lease' })))
+              await Effect.runPromise(lease.protect({ path: ${JSON.stringify(join(trustDataHome, 'warm-session.jsonl'))}, sessionId: 'warm-lease' }))
+            } finally {
+              await Effect.runPromise(Scope.close(scope, Exit.void))
+            }
+          `,
+        ],
+        { cwd: devRoot, encoding: 'utf8', timeout: 30_000 }
+      )
+      assert.equal(warmLeaseProbe.status, 0, warmLeaseProbe.stderr)
+
+      const incompleteRoot = join(sandbox, 'incomplete-authority')
+      mkdirSync(join(incompleteRoot, 'repos'), { recursive: true, mode: 0o700 })
+      mkdirSync(join(incompleteRoot, 'gates'), { recursive: true, mode: 0o700 })
+      mkdirSync(join(incompleteRoot, 'worktrees'), { recursive: true, mode: 0o700 })
+      writeFileSync(
+        join(incompleteRoot, 'protocol.lock'),
+        JSON.stringify({ namespaceId: randomUUID() }),
+        { mode: 0o600 }
+      )
+      const incompleteScope = Scope.makeUnsafe()
+      try {
+        const incompleteLease = await Effect.runPromise(
+          Scope.provide(incompleteScope)(
+            acquireRuntime(trustDataHome, {
+              installationPath: sandbox,
+              namespacePath: incompleteRoot,
+            })
+          )
+        )
+        await assert.rejects(
+          Effect.runPromise(incompleteLease.creating(Effect.void)),
+          /Dev storage ID is incomplete/
+        )
+      } finally {
+        await Effect.runPromise(Scope.close(incompleteScope, Exit.void))
+      }
+
+      const makeWarmRoot = (name: string) => {
+        const dir = join(sandbox, name)
+        mkdirSync(dir, { mode: 0o700 })
+        for (const sub of ['repos', 'gates', 'worktrees'])
+          mkdirSync(join(dir, sub), { mode: 0o700 })
+        writeFileSync(join(dir, 'protocol.lock'), JSON.stringify({ namespaceId: randomUUID() }), {
+          mode: 0o600,
+        })
+        writeFileSync(join(dir, 'catalog.sqlite'), '', { mode: 0o600 })
+        return dir
+      }
+      const assertWarmRefused = async (dir: string, pattern: RegExp) => {
+        const scope = Scope.makeUnsafe()
+        try {
+          const warmLease = await Effect.runPromise(
+            Scope.provide(scope)(
+              acquireRuntime(trustDataHome, {
+                installationPath: sandbox,
+                namespacePath: dir,
+              })
+            )
+          )
+          await assert.rejects(Effect.runPromise(warmLease.creating(Effect.void)), pattern)
+        } finally {
+          await Effect.runPromise(Scope.close(scope, Exit.void))
+        }
+      }
+
+      const publicGatesRoot = makeWarmRoot('warm-public-gates')
+      chmodSync(join(publicGatesRoot, 'gates'), 0o755)
+      await assertWarmRefused(publicGatesRoot, /not private to this account/)
+
+      const symlinkCatalogRoot = makeWarmRoot('warm-symlink-catalog')
+      const catalogTarget = join(sandbox, 'catalog-target.sqlite')
+      writeFileSync(catalogTarget, '', { mode: 0o600 })
+      rmSync(join(symlinkCatalogRoot, 'catalog.sqlite'))
+      symlinkSync(catalogTarget, join(symlinkCatalogRoot, 'catalog.sqlite'))
+      await assertWarmRefused(symlinkCatalogRoot, /Unsafe dev storage file/)
+
+      const corruptProtocolRoot = makeWarmRoot('warm-corrupt-protocol')
+      writeFileSync(join(corruptProtocolRoot, 'protocol.lock'), 'not-json\n', { mode: 0o600 })
+      await assertWarmRefused(corruptProtocolRoot, /Dev storage lock does not match/)
+
+      const fileAsRoot = join(sandbox, 'warm-file-as-root')
+      writeFileSync(fileAsRoot, '', { mode: 0o600 })
+      await assertWarmRefused(fileAsRoot, /Unsafe dev storage directory/)
+    }
+  )
   console.log(
     JSON.stringify(
       {
@@ -1280,5 +1833,9 @@ try {
     )
   )
 } finally {
+  if (persistentDriverProcess !== undefined) {
+    if (persistentDriverProcess.connected) persistentDriverProcess.disconnect()
+    persistentDriverProcess.kill('SIGTERM')
+  }
   rmSync(sandbox, { recursive: true, force: true })
 }

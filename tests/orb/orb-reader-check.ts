@@ -82,7 +82,7 @@ const remote: WorkRemote = {
 const other = join(fixture.root, 'other')
 mkdirSync(other)
 execFileSync('git', ['init', '--quiet', other])
-const owner = fixture.openOwner(undefined, undefined, remote)
+const owner = fixture.openOwner(undefined, undefined, {}, remote)
 try {
   await claim(
     "in orb mode a delegation into another checkout is refused, and so is a writing child while the lead's orb cannot be read",

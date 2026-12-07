@@ -4,12 +4,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
-import {
-  loadInstalledPi,
-  makeClaims,
-  toolCall,
-  type ScriptedContent,
-} from '../workspace/workspace-check-support.ts'
+import { loadInstalledPi, makeClaims, toolCall } from '../workspace/workspace-check-support.ts'
 import {
   createCoordinatorWorkTool,
   type CoordinatorLink,
@@ -24,22 +19,36 @@ import {
 } from '../../src/work-domain.ts'
 import { workResultText } from '../../src/work-model-text.ts'
 import { childBrief } from '../../src/pi-child.ts'
-import { emptyWorkView, type WorkView } from '../../src/work-view.ts'
+import { emptyWorkView, VIEW_INTERVAL_MS, type WorkView } from '../../src/work-view.ts'
 import { leadingLongSleep, waitOnlyCommand } from '../../src/work-wait-guard.ts'
 import { sessionFacts } from '../../scripts/usage-facts.ts'
 import { readSessions } from '../../scripts/usage-sessions.ts'
 import * as NodeServices from '@effect/platform-node/NodeServices'
 import { openWorkFixture, script } from './work-check-support.ts'
-import { holdsFor } from '../wait.ts'
+import { CHILD_EFFORT, CHILD_MODEL, USAGE_MARKER } from './work-child-model.ts'
 import {
-  CHILD_EFFORT,
-  CHILD_MODEL,
-  RAW_AFTER_READY_MARKER,
-  USAGE_MARKER,
-} from './work-child-model.ts'
-import { openLead, type Lead, type LeadRequest } from './work-extension-support.ts'
+  decodeModelAttempt,
+  delivered,
+  launch,
+  makeExtensionHelpers,
+  modelEntries,
+  openLead,
+  OUTCOME,
+  readOutcomes,
+  seen,
+  text,
+  toolResults,
+  userTurn,
+  type Lead,
+} from './work-extension-support.ts'
 
-const OUTCOME = 'dev/work-result'
+const makeBurst = (prefix: string, delayMs: number) => ({
+  delayMs,
+  content: Array.from({ length: 6 }, (_, index) =>
+    toolCall(`${prefix}-${index}`, 'read', { path: `${prefix}-${index}.md` })
+  ),
+})
+
 const keysOf = (value: unknown, keys: string[] = []): string[] => {
   if (typeof value !== 'object' || value === null) return keys
   for (const [key, item] of Object.entries(value)) {
@@ -49,37 +58,19 @@ const keysOf = (value: unknown, keys: string[] = []): string[] => {
   return keys
 }
 const INSPECTION = 'dev/work-inspection'
-const QUIET = 'dev/work-quiet'
 
 const installed = await loadInstalledPi()
 const { claim, passed } = makeClaims()
 const fixture = await openWorkFixture('work-extension')
 process.env.PI_CODING_AGENT_DIR = fixture.agentDir
+const { gate, withLead } = makeExtensionHelpers(installed, fixture)
 
-const ModelAttemptSchema = Schema.Struct({
-  id: Schema.String,
-  taskId: Schema.String,
-  kind: Schema.Literals(['process', 'agent']),
-  status: Schema.String,
-  parent: Schema.optionalKey(Schema.String),
-  coordinator: Schema.optionalKey(Schema.Literal(true)),
-  exitCode: Schema.optionalKey(Schema.Int),
-  error: Schema.optionalKey(Schema.String),
-  worktree: Schema.optionalKey(Schema.Struct({ path: Schema.String, cleanup: Schema.String })),
-})
 const strict = { onExcessProperty: 'error' } as const
-const decodeModelAttempt = Schema.decodeUnknownSync(
-  Schema.fromJsonString(ModelAttemptSchema),
-  strict
-)
 const decodeStructured = Schema.decodeUnknownSync(WorkResultSchema, strict)
 const decodeShown = Schema.decodeUnknownSync(
   Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown))
 )
 const decodeShownRecords = Schema.decodeUnknownSync(Schema.Array(Schema.Unknown))
-const decodeDelivered = Schema.decodeUnknownSync(
-  Schema.Struct({ attempts: Schema.Array(Schema.String) })
-)
 const decodeOutcomeDetails = Schema.decodeUnknownSync(
   Schema.Struct({
     attempts: Schema.Array(Schema.String),
@@ -98,25 +89,6 @@ const decodeParameters = Schema.decodeUnknownSync(
 )
 const decodeRecordPid = Schema.decodeUnknownSync(Schema.Struct({ pid: Schema.Int }))
 
-let gates = 0
-const gate = () => {
-  const path = join(fixture.root, `gate-${++gates}`)
-  return {
-    path,
-    command: `while [ ! -e '${path}' ]; do sleep 0.05; done`,
-    open: () => writeFileSync(path, ''),
-  }
-}
-
-const text = (value: string): ScriptedContent => [{ type: 'text', text: value }]
-const seen = (request: LeadRequest): string => JSON.stringify(request.context.messages.at(-1))
-const toolResults = (request: LeadRequest): string[] =>
-  request.context.messages.flatMap(message => {
-    if (message.role !== 'toolResult' || typeof message.content === 'string') return []
-    return [message.content.flatMap(part => (part.type === 'text' ? [part.text] : [])).join('\n')]
-  })
-const modelEntries = (content: string): unknown =>
-  JSON.parse(content.slice(content.indexOf('\n') + 1))
 const byKind = (items: readonly WorkResult[]) =>
   items.toSorted((left, right) => left.kind.localeCompare(right.kind))
 const alive = (pid: number): boolean => {
@@ -127,42 +99,6 @@ const alive = (pid: number): boolean => {
     return false
   }
 }
-
-const withLead = async <A>(
-  options: Parameters<typeof openLead>[2],
-  body: (lead: Lead) => Promise<A>
-): Promise<A> => {
-  const lead = await openLead(installed, fixture, options)
-  try {
-    const result = await body(lead)
-    assert.deepEqual(lead.handlerErrors, [])
-    return result
-  } finally {
-    await lead.close()
-  }
-}
-
-const launch = async (lead: Lead, index: number, commands: readonly string[]) => {
-  const run = lead.session.prompt('start background work')
-  const first = await lead.request(index)
-  first.reply(
-    commands.map((command, position) =>
-      toolCall(`launch-${index}-${position}`, 'work', {
-        action: 'process',
-        taskId: `task-${index}-${position}`,
-        command,
-      })
-    )
-  )
-  const next = await lead.request(index + 1)
-  const started = toolResults(next)
-    .slice(-commands.length)
-    .map(result => decodeModelAttempt(result))
-  return { run, next, started, from: lead.views.length }
-}
-
-const delivered = (lead: Lead): string[] =>
-  lead.customMessages(OUTCOME).flatMap(entry => decodeDelivered(entry.details).attempts)
 
 const displayed = async (lead: Lead, command: string) => {
   await lead.session.prompt(command)
@@ -185,48 +121,6 @@ const pidOf = async (lead: Lead, id: string): Promise<number> => {
   assert.equal(kind, 'inspection')
   assert.ok(inspection !== undefined)
   return decodeRecordPid(inspection.record).pid
-}
-
-const readOutcomes = async (lead: Lead, from: number, expected: number): Promise<void> => {
-  const settled = () => delivered(lead).length >= expected && lead.session.isIdle
-  for (let index = from; ; index += 1) {
-    const request = await lead.wait(
-      'a continuation or every outcome delivered',
-      () => lead.requests[index] ?? (settled() ? null : undefined)
-    )
-    if (request === null) break
-    request.reply(text('outcome read'))
-  }
-}
-
-const QUIET_AFTER_MS = 1200
-const sentQuiet = (lead: Lead) => lead.customMessages(QUIET)
-const quietIn = (request: LeadRequest): boolean =>
-  JSON.stringify(request.context.messages).includes('Still running with no output')
-const quietView = (lead: Lead, quiet: boolean, from = 0) =>
-  lead.view(
-    quiet ? 'a quiet command' : 'no quiet command',
-    view => view.commands.quiet.length > 0 === quiet,
-    from
-  )
-const noRequestBeyond = (lead: Lead, count: number): Promise<void> =>
-  holdsFor(
-    `no request beyond ${count}`,
-    QUIET_AFTER_MS * 2,
-    () => lead.requests.length === count,
-    50
-  )
-
-const userTurn = async (lead: Lead, index: number, prompt: string): Promise<void> => {
-  const run = lead.session.prompt(prompt)
-  const request = await lead.request(index)
-  assert.ok(
-    seen(request).includes(prompt),
-    `request ${index} is not the user turn: ${seen(request)}`
-  )
-  request.reply(text('acknowledged'))
-  await run
-  await lead.idle()
 }
 
 const unusedLink: CoordinatorLink = {
@@ -562,21 +456,35 @@ return JSON.stringify({
       withLead({ tools: ['work', 'bash'] }, async lead => {
         for (const command of ['sleep 240; echo ok', 'sleep 5', 'sleep 1 && sleep 2\n'])
           assert.ok(waitOnlyCommand(command), command)
-        for (const command of ['sleep 1; ls', 'echo ok', 'sleep', 'while true; do sleep 1; done'])
+        for (const command of [
+          'sleep 1; ls',
+          'echo ok',
+          'sleep',
+          'node app &',
+          'while true; do sleep 1; done',
+        ])
           assert.ok(!waitOnlyCommand(command), command)
         for (const command of [
           'sleep 240; /tmp/ds.sh',
           'sleep 30',
           'sleep 1m && ls',
           'sleep 20 15; ls',
+          'sleep 29; sleep 29; sleep 29; sleep 29; ps',
+          'sleep 15 && sleep 15; ls',
+          'sleep 10\nsleep 20\nls',
+          'sleep 15 || sleep 15; ls',
         ])
           assert.ok(leadingLongSleep(command), command)
         for (const command of [
           'sleep 29; curl https://example.test',
+          'sleep 10; sleep 19; ls',
+          'sleep 10; ls; sleep 30',
           'ls; sleep 240',
           'for i in 1 2; do sleep 30; done',
           'node app & pid=$!; sleep 8; kill $pid',
+          'sleep 60 &',
           'sleep x; ls',
+          'sleep x; sleep 30; ls',
         ])
           assert.ok(!leadingLongSleep(command), command)
         const held = gate()
@@ -605,8 +513,16 @@ return JSON.stringify({
         assert.ok(toolResults(long).at(-1)?.includes('work (action: "process")'), seen(long))
         assert.ok(seen(long).includes('until <check>; do sleep 30; done'), seen(long))
         assert.ok(!seen(long).includes('task-0-0'), seen(long))
-        long.reply([toolCall('idle', 'bash', { command: 'sleep 0; echo idle-ok' })])
-        const idle = await lead.request(7)
+        long.reply([
+          toolCall('chained', 'bash', {
+            command: 'sleep 29; sleep 29; sleep 29; sleep 29; ls',
+          }),
+        ])
+        const chained = await lead.request(7)
+        assert.ok(seen(chained).includes('Refused'), seen(chained))
+        assert.ok(toolResults(chained).at(-1)?.includes('work (action: "process")'), seen(chained))
+        chained.reply([toolCall('idle', 'bash', { command: 'sleep 0; echo idle-ok' })])
+        const idle = await lead.request(8)
         assert.ok(seen(idle).includes('idle-ok'), seen(idle))
         idle.reply(text('done'))
         await lead.idle()
@@ -626,7 +542,7 @@ return JSON.stringify({
         )
         assert.deepEqual(
           facts?.calls.filter(call => call.tool === 'bash').map(call => call.outcome),
-          ['blocked', 'blocked', 'returned', 'blocked', 'returned'],
+          ['blocked', 'blocked', 'returned', 'blocked', 'blocked', 'returned'],
           'the usage profiler reads the saved wait refusals as blocked'
         )
       })
@@ -724,11 +640,12 @@ return JSON.stringify({
           },
         },
         async lead => {
-          const burst = Array.from({ length: 30 }, (_, index) => ({
-            type: 'activity',
-            turns: index + 1,
-            activity: { kind: 'tool', name: 'read', target: `file-${index}.md` },
-          }))
+          const burst = {
+            delayMs: 1,
+            content: Array.from({ length: 12 }, (_, index) =>
+              toolCall(`read-${index}`, 'read', { path: `file-${index}.md` })
+            ),
+          }
           const run = lead.session.prompt('delegate a look around')
           const first = await lead.request(0)
           first.reply([
@@ -737,9 +654,8 @@ return JSON.stringify({
               taskId: 'look-around',
               prompt: [
                 'Look around',
-                `${RAW_AFTER_READY_MARKER}${JSON.stringify(burst)}`,
                 `${USAGE_MARKER}${JSON.stringify({ input: 10, output: 5 })}`,
-                script([{ delayMs: 1500, content: [{ type: 'text', text: 'LOOKED' }] }]),
+                script([burst, { delayMs: 1500, content: [{ type: 'text', text: 'LOOKED' }] }]),
               ].join('\n'),
               model: CHILD_MODEL,
               effort: CHILD_EFFORT,
@@ -755,19 +671,14 @@ return JSON.stringify({
           const child = (view: WorkView) => view.children.find(item => item.id === attempt.id)
           const active = await lead.view(
             'the last activity level',
-            view => child(view)?.turns === 30
+            view => child(view)?.turns === 1
           )
-          assert.deepEqual(child(active)?.activity, {
-            kind: 'tool',
-            name: 'read',
-            target: 'file-29.md',
-          })
           assert.equal(child(active)?.taskId, 'look-around')
           assert.equal(child(active)?.model, CHILD_MODEL)
           assert.equal(child(active)?.coordinator, false)
           assert.equal(child(active)?.access, 'read-only')
-          const ticks = lead.views.filter(view => (child(view)?.turns ?? 0) > 0).length
-          assert.ok(ticks <= 5, `${ticks} views for a burst of 30 activity messages`)
+          const ticks = lead.views.filter(view => child(view) !== undefined).length
+          assert.ok(ticks <= 6, `${ticks} views for a turn of 12 tool calls`)
           next.reply(text('launched'))
           await run
           await lead.idle()
@@ -785,9 +696,9 @@ return JSON.stringify({
           const [outcome] = lead.customMessages(OUTCOME)
           assert.ok(outcome !== undefined && typeof outcome.content === 'string')
           const [facts] = decodeOutcomeDetails(outcome.details).children
-          assert.equal(facts?.turns, 1)
-          assert.equal(done?.turns, 1)
-          assert.equal(typeof facts?.toolUses, 'number')
+          assert.equal(facts?.turns, 2)
+          assert.equal(done?.turns, 2)
+          assert.equal(facts?.toolUses, 12)
           assert.equal(typeof facts?.effort, 'string')
           assert.equal(facts?.completedAt, done?.completedAt)
           assert.deepEqual(modelEntries(outcome.content), [
@@ -796,7 +707,6 @@ return JSON.stringify({
               taskId: 'look-around',
               kind: 'agent',
               status: 'completed',
-              exitCode: 0,
               result: 'LOOKED',
             },
           ])
@@ -806,6 +716,95 @@ return JSON.stringify({
         }
       )
     }
+  )
+
+  await claim(
+    'staggered live updates from multiple parallel children coalesce onto bounded view ticks without emitting duplicate payloads or losing transitions',
+    () =>
+      withLead({ children: true }, async lead => {
+        const startedAt = Date.now()
+        const run = lead.session.prompt('delegate three staggered children')
+        const first = await lead.request(0)
+        const usageLine = `${USAGE_MARKER}${JSON.stringify({ input: 10, output: 5 })}`
+        first.reply([
+          toolCall('w1', 'work', {
+            action: 'delegate',
+            taskId: 'worker-a',
+            prompt: [
+              'Worker A',
+              usageLine,
+              script([
+                makeBurst('a', 10),
+                { delayMs: 350, content: [{ type: 'text', text: 'DONE-A' }] },
+              ]),
+            ].join('\n'),
+            model: CHILD_MODEL,
+            effort: CHILD_EFFORT,
+          }),
+          toolCall('w2', 'work', {
+            action: 'delegate',
+            taskId: 'worker-b',
+            prompt: [
+              'Worker B',
+              usageLine,
+              script([
+                makeBurst('b', 40),
+                { delayMs: 350, content: [{ type: 'text', text: 'DONE-B' }] },
+              ]),
+            ].join('\n'),
+            model: CHILD_MODEL,
+            effort: CHILD_EFFORT,
+          }),
+          toolCall('w3', 'work', {
+            action: 'delegate',
+            taskId: 'worker-c',
+            prompt: [
+              'Worker C',
+              usageLine,
+              script([
+                makeBurst('c', 70),
+                { delayMs: 350, content: [{ type: 'text', text: 'DONE-C' }] },
+              ]),
+            ].join('\n'),
+            model: CHILD_MODEL,
+            effort: CHILD_EFFORT,
+          }),
+        ])
+        const next = await lead.request(1)
+        const started = toolResults(next)
+          .slice(-3)
+          .map(result => decodeModelAttempt(result))
+        assert.equal(started.length, 3)
+        next.reply(text('launched all three'))
+        await run
+        await lead.idle()
+        await readOutcomes(lead, 2, 3)
+        const settledView = await lead.view('all three children completed', view =>
+          started.every(item => {
+            const found = view.children.find(child => child.id === item.id)
+            return (
+              found?.status === 'completed' && found.turns === 2 && found.activity === undefined
+            )
+          })
+        )
+        assert.equal(settledView.children.length, 3)
+        const elapsedMs = Date.now() - startedAt
+        const maxCoalescedViews = Math.ceil(elapsedMs / VIEW_INTERVAL_MS) + 6
+        assert.ok(
+          lead.views.length <= maxCoalescedViews,
+          `expected coalesced views <= ${maxCoalescedViews} over ${elapsedMs}ms across 3 children (18 tool calls), saw ${lead.views.length}`
+        )
+        const nextRequestIndex = lead.requests.length
+        await userTurn(lead, nextRequestIndex, 'clear batch')
+        await lead.view('batch cleared', view => view.children.length === 0)
+        for (let index = 1; index < lead.views.length; index += 1) {
+          assert.notEqual(
+            JSON.stringify(lead.views[index]),
+            JSON.stringify(lead.views[index - 1]),
+            `duplicate WORK_VIEW_EVENT emitted at index ${index}`
+          )
+        }
+      })
   )
 
   await claim(
@@ -875,344 +874,6 @@ return JSON.stringify({
         }
       )
     }
-  )
-
-  await claim(
-    'a silent command wakes a resting lead on a warm cache once, with its runtime, quiet time and latest output',
-    () =>
-      withLead({ quietAfterMs: QUIET_AFTER_MS }, async lead => {
-        const held = gate()
-        const { run, next, started } = await launch(lead, 0, [
-          `echo before-silence; ${held.command}`,
-        ])
-        const [attempt] = started
-        assert.ok(attempt)
-        next.reply(text('launched'))
-        await run
-        await lead.idle()
-        const woken = await lead.request(2)
-        assert.ok(quietIn(woken), seen(woken))
-        const [notice] = sentQuiet(lead)
-        assert.ok(notice !== undefined)
-        const [entry] = modelEntries(String(notice.content)) as {
-          id: string
-          taskId: string
-          stdout?: string
-          quietSeconds: number
-          runningSeconds: number
-        }[]
-        assert.ok(entry !== undefined)
-        assert.equal(entry.id, attempt.id)
-        assert.equal(entry.taskId, 'task-0-0')
-        assert.ok(entry.stdout?.includes('before-silence'))
-        assert.ok(entry.runningSeconds >= entry.quietSeconds)
-        const [facts] = (
-          notice.details as {
-            quiet: {
-              id: string
-              taskId: string
-              kind: string
-              status: string
-              since: number
-              quietSeconds: number
-              runningSeconds: number
-              logs: { stream: string; text?: string }[]
-            }[]
-          }
-        ).quiet
-        assert.ok(facts !== undefined)
-        assert.deepEqual(
-          { id: facts.id, taskId: facts.taskId, kind: facts.kind, status: facts.status },
-          { id: attempt.id, taskId: 'task-0-0', kind: 'process', status: 'running' }
-        )
-        assert.equal(facts.quietSeconds, entry.quietSeconds)
-        assert.equal(facts.runningSeconds, entry.runningSeconds)
-        assert.ok(Number.isFinite(facts.since) && facts.since <= Date.now())
-        assert.ok(
-          facts.logs.find(page => page.stream === 'stdout')?.text?.includes('before-silence')
-        )
-        woken.reply(text('keep waiting'))
-        await lead.idle()
-        assert.deepEqual(lead.work.restingState(), { state: 'working' })
-        await noRequestBeyond(lead, 3)
-        held.open()
-        await readOutcomes(lead, 3, 1)
-        assert.equal(sentQuiet(lead).length, 1)
-        assert.deepEqual(delivered(lead), [attempt.id])
-      })
-  )
-
-  await claim('a command that goes quiet during a run reaches that run at its next step', () =>
-    withLead({ quietAfterMs: QUIET_AFTER_MS }, async lead => {
-      const held = gate()
-      const { run, next, from } = await launch(lead, 0, [held.command])
-      let settled = false
-      void run.then(() => {
-        settled = true
-      })
-      await quietView(lead, true, from)
-      next.reply(text('still working'))
-      const continued = await lead.request(2)
-      assert.ok(quietIn(continued), seen(continued))
-      assert.equal(settled, false, 'the notice continued the same run')
-      continued.reply(text('keep waiting'))
-      await run
-      await lead.idle()
-      await noRequestBeyond(lead, 3)
-      held.open()
-      await readOutcomes(lead, 3, 1)
-      assert.equal(sentQuiet(lead).length, 1)
-    })
-  )
-
-  await claim(
-    'a notice waiting for the next step is dropped when its command prints again before it',
-    () =>
-      withLead({ quietAfterMs: QUIET_AFTER_MS }, async lead => {
-        const first = gate()
-        const second = gate()
-        const ticking = `while [ ! -e '${second.path}' ]; do echo tick; sleep 0.2; done`
-        const { run, next, from } = await launch(lead, 0, [`${first.command}; ${ticking}`])
-        await quietView(lead, true, from)
-        const resumedFrom = lead.views.length
-        first.open()
-        await quietView(lead, false, resumedFrom)
-        next.reply(text('still working'))
-        await run
-        await lead.idle()
-        await noRequestBeyond(lead, 2)
-        second.open()
-        await readOutcomes(lead, 2, 1)
-        assert.deepEqual(sentQuiet(lead), [])
-        assert.ok(!lead.requests.some(quietIn))
-      })
-  )
-
-  await claim(
-    'on a cold cache a quiet command starts no model request, reports blocked over working, and joins the next user turn',
-    () =>
-      withLead(
-        { quietAfterMs: QUIET_AFTER_MS, now: () => Date.now() + 10 * 60 * 1000 },
-        async lead => {
-          const held = gate()
-          const { run, next, from } = await launch(lead, 0, [held.command])
-          next.reply(text('launched'))
-          await run
-          await lead.idle()
-          await quietView(lead, true, from)
-          await noRequestBeyond(lead, 2)
-          assert.equal(lead.work.willReactivate(), true)
-          assert.deepEqual(lead.work.restingState(), {
-            state: 'blocked',
-            message: 'Quiet command: task-0-0',
-          })
-          const turn = lead.session.prompt('what is happening?')
-          const request = await lead.request(2)
-          const messages = JSON.stringify(request.context.messages)
-          assert.ok(messages.includes('what is happening?'))
-          assert.ok(quietIn(request), messages)
-          request.reply(text('a command is quiet'))
-          await turn
-          await lead.idle()
-          assert.deepEqual(lead.work.restingState(), { state: 'working' })
-          held.open()
-          await readOutcomes(lead, 3, 1)
-          assert.equal(sentQuiet(lead).length, 1)
-        }
-      )
-  )
-
-  await claim(
-    'a later silence of a command that already reached the model is reported only to the user',
-    () =>
-      withLead({ quietAfterMs: QUIET_AFTER_MS }, async lead => {
-        const first = gate()
-        const second = gate()
-        const { run, next, from } = await launch(lead, 0, [
-          `${first.command}; echo resumed; ${second.command}`,
-        ])
-        next.reply(text('launched'))
-        await run
-        await lead.idle()
-        const woken = await lead.request(2)
-        assert.ok(quietIn(woken))
-        woken.reply(text('keep waiting'))
-        await lead.idle()
-        const resumedFrom = lead.views.length
-        first.open()
-        await quietView(lead, false, resumedFrom)
-        assert.deepEqual(lead.work.restingState(), { state: 'working' })
-        await quietView(lead, true, lead.views.length)
-        await noRequestBeyond(lead, 3)
-        assert.deepEqual(lead.work.restingState(), {
-          state: 'blocked',
-          message: 'Quiet command: task-0-0',
-        })
-        assert.ok(from < resumedFrom)
-        second.open()
-        await readOutcomes(lead, 3, 1)
-        assert.equal(sentQuiet(lead).length, 1)
-        assert.deepEqual(lead.work.restingState(), { state: 'done' })
-      })
-  )
-
-  await claim(
-    'a refused quiet notice is held for the next run without spending the command allowance',
-    async () => {
-      let refusals = 1
-      await withLead(
-        {
-          quietAfterMs: QUIET_AFTER_MS,
-          send: deliver => (message, options) => {
-            if (message.customType !== QUIET || refusals === 0) return deliver(message, options)
-            refusals -= 1
-            return Promise.reject(new Error('conversation transport down'))
-          },
-        },
-        async lead => {
-          const held = gate()
-          const { run, next } = await launch(lead, 0, [held.command])
-          next.reply(text('launched'))
-          await run
-          await lead.idle()
-          await lead.wait('the refused notice to be reported', () => lead.notices[0])
-          assert.deepEqual(lead.notices, [
-            { message: 'Background work: conversation transport down', level: 'error' },
-          ])
-          assert.deepEqual(lead.work.restingState(), {
-            state: 'blocked',
-            message: 'Quiet command: task-0-0',
-          })
-          assert.equal(lead.requests.length, 2)
-          const turn = lead.session.prompt('anything new?')
-          const request = await lead.request(2)
-          assert.ok(quietIn(request))
-          request.reply(text('a command is quiet'))
-          await turn
-          await lead.idle()
-          assert.equal(sentQuiet(lead).length, 1)
-          held.open()
-          await readOutcomes(lead, 3, 1)
-        }
-      )
-    }
-  )
-
-  await claim(
-    'when a delayed send is refused after the command resumed and fell silent again, only the newer notice reaches the next run',
-    async () => {
-      let refuse: ((cause: Error) => void) | undefined
-      await withLead(
-        {
-          quietAfterMs: QUIET_AFTER_MS,
-          send: deliver => (message, options) => {
-            if (message.customType !== QUIET || refuse !== undefined)
-              return deliver(message, options)
-            return new Promise<void>((_resolve, reject) => {
-              refuse = reject
-            })
-          },
-        },
-        async lead => {
-          const first = gate()
-          const second = gate()
-          const { run, next } = await launch(lead, 0, [
-            `${first.command}; echo resumed; ${second.command}`,
-          ])
-          next.reply(text('launched'))
-          await run
-          await lead.idle()
-          const pendingSend = await lead.wait('the first notice to be sent', () => refuse)
-          const resumedFrom = lead.views.length
-          first.open()
-          await quietView(lead, false, resumedFrom)
-          await quietView(lead, true, lead.views.length)
-          pendingSend(new Error('conversation transport down'))
-          await lead.wait('the refused send to be reported', () => lead.notices[0])
-          assert.equal(lead.requests.length, 2)
-          assert.equal(lead.work.restingState().state, 'blocked')
-          const turn = lead.session.prompt('anything new?')
-          const request = await lead.request(2)
-          assert.ok(quietIn(request))
-          request.reply(text('a command is quiet'))
-          await turn
-          await lead.idle()
-          const [notice] = sentQuiet(lead)
-          assert.equal(sentQuiet(lead).length, 1)
-          const [entry] = modelEntries(String(notice?.content)) as { stdout?: string }[]
-          assert.ok(entry?.stdout?.includes('resumed'), 'the newer silence was delivered')
-          second.open()
-          await readOutcomes(lead, 3, 1)
-        }
-      )
-    }
-  )
-
-  await claim(
-    'a wake that fails after its notice reached the model still spends the command allowance',
-    () =>
-      withLead({ quietAfterMs: QUIET_AFTER_MS }, async lead => {
-        const first = gate()
-        const second = gate()
-        const { run, next } = await launch(lead, 0, [
-          `${first.command}; echo resumed; ${second.command}`,
-        ])
-        next.reply(text('launched'))
-        await run
-        await lead.idle()
-        const woken = await lead.request(2)
-        assert.ok(quietIn(woken))
-        let armed = true
-        const unsubscribe = lead.session.subscribe(event => {
-          if (event.type !== 'agent_settled' || !armed) return
-          armed = false
-          throw new Error('settlement listener failed')
-        })
-        try {
-          const resumedFrom = lead.views.length
-          first.open()
-          await quietView(lead, false, resumedFrom)
-          await quietView(lead, true, lead.views.length)
-          woken.reply(text('keep waiting'))
-          await lead.wait('the late rejection to be reported', () => lead.notices[0])
-        } finally {
-          unsubscribe()
-        }
-        await lead.idle()
-        assert.deepEqual(lead.work.restingState(), {
-          state: 'blocked',
-          message: 'Quiet command: task-0-0',
-        })
-        await userTurn(lead, 3, 'anything new?')
-        assert.equal(sentQuiet(lead).length, 1, 'the newer silence stayed with the user')
-        second.open()
-        await readOutcomes(lead, 4, 1)
-      })
-  )
-
-  await claim(
-    'a held notice is discarded when its command settles first, and its outcome carries no quiet notice',
-    () =>
-      withLead(
-        { quietAfterMs: QUIET_AFTER_MS, now: () => Date.now() + 10 * 60 * 1000 },
-        async lead => {
-          const held = gate()
-          const { run, next, started, from } = await launch(lead, 0, [held.command])
-          const [attempt] = started
-          assert.ok(attempt)
-          next.reply(text('launched'))
-          await run
-          await lead.idle()
-          await quietView(lead, true, from)
-          assert.equal(lead.work.restingState().state, 'blocked')
-          held.open()
-          await readOutcomes(lead, 2, 1)
-          assert.deepEqual(delivered(lead), [attempt.id])
-          assert.deepEqual(sentQuiet(lead), [])
-          assert.ok(!lead.requests.some(quietIn))
-          assert.deepEqual(lead.work.restingState(), { state: 'done' })
-        }
-      )
   )
 
   await claim('outcomes that complete together at idle each arrive once', () =>
@@ -1467,6 +1128,9 @@ return JSON.stringify({
         assert.deepEqual(lead.views.at(-1), emptyWorkView(lead.manager.getSessionId()))
         assert.ok(lead.views.every(view => view.children.length === 0))
         assert.ok(lead.views.length < 40, `${lead.views.length} views`)
+        for (let index = 1; index < lead.views.length; index += 1) {
+          assert.notDeepEqual(lead.views[index], lead.views[index - 1])
+        }
       })
   )
 

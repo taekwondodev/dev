@@ -1,5 +1,5 @@
 {
-  "name": "dev-pi-environment",
+  "name": "dev-pi-runtime",
   "version": "0.1.0",
   "private": true,
   "bin": {
@@ -44,22 +44,22 @@
     "format:check": "oxfmt --check ."
   },
   "dependencies": {
-    "@effect/platform-node": "4.1.7",
+    "@effect/platform-node": "4.2.0",
     "@mozilla/readability": "0.6.0",
-    "effect": "4.1.7",
+    "effect": "4.2.0",
     "esbuild": "0.28.2",
     "linkedom": "0.18.15"
   },
   "devDependencies": {
-    "@effect/tsgo": "0.73.7",
+    "@effect/tsgo": "0.74.3",
     "@types/node": "26.6.11",
-    "oxfmt": "^0.80.0",
-    "oxlint": "^1.95.0",
+    "oxfmt": "^0.81.0",
+    "oxlint": "^1.96.0",
     "oxlint-tsgolint": "7.0.2009",
     "typescript": "7.0.2"
   },
   "config": {
-    "pi": "1.7.0"
+    "pi": "1.8.0"
   },
   "engines": {
     "node": ">=26.0.0"

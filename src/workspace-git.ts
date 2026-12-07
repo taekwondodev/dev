@@ -1,22 +1,49 @@
-import { accessSync, constants, existsSync, realpathSync, statSync } from 'node:fs'
+import {
+  accessSync,
+  constants,
+  existsSync,
+  lstatSync,
+  realpathSync,
+  statSync,
+  type BigIntStats,
+} from 'node:fs'
 import { execFile, spawnSync, type SpawnSyncReturns } from 'node:child_process'
-import { basename, delimiter, isAbsolute, join, resolve } from 'node:path'
+import { homedir } from 'node:os'
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
 import { errorText } from './error-text.ts'
-import { WorkspaceError, type WorkspaceHead } from './workspace-domain.ts'
-import { FileIdentitySchema, observePhysicalIdentities } from './workspace-identity.ts'
+import { native } from './native.ts'
+import {
+  invalid,
+  requireReview,
+  unavailable,
+  WorkspaceError,
+  type IsolateTarget,
+  type WorkspaceHead,
+} from './workspace-domain.ts'
+import { GIT_TIMEOUT_MS, gitArguments, gitEnvironment } from './workspace-git-env.ts'
+import {
+  BRANCH_PREFIX,
+  MAX_PACKED_REFS_BYTES,
+  readDirectHead,
+  readSmallRegularFile,
+  resolveDirectBranchRef,
+  resolveGitDirs,
+} from './workspace-git-metadata.ts'
+
+export { GIT_TIMEOUT_MS, gitArguments, gitEnvironment } from './workspace-git-env.ts'
+export {
+  readDirectHead,
+  readDirectHeadCommit,
+  resolveGitDirs,
+  type DirectHead,
+} from './workspace-git-metadata.ts'
 
 const GitWorkspaceSchema = Schema.Struct({
   path: Schema.NonEmptyString,
-  identity: FileIdentitySchema,
-  identityDevice: Schema.NonEmptyString,
   commonPath: Schema.NonEmptyString,
-  commonIdentity: FileIdentitySchema,
-  commonDevice: Schema.NonEmptyString,
   gitAdminPath: Schema.NonEmptyString,
-  gitAdminIdentity: FileIdentitySchema,
-  gitAdminDevice: Schema.NonEmptyString,
   objectFormat: Schema.NonEmptyString,
   head: Schema.String,
 })
@@ -31,29 +58,6 @@ export interface GitResult {
   readonly stdout: string
   readonly stderr: string
 }
-
-const GIT_ISOLATION_ARGUMENTS = [
-  '--no-pager',
-  '-c',
-  'core.hooksPath=/dev/null',
-  '-c',
-  'submodule.recurse=false',
-  '-c',
-  'advice.graftFileDeprecated=false',
-] as const
-export const gitArguments = (args: readonly string[]): string[] => [
-  ...GIT_ISOLATION_ARGUMENTS,
-  ...args,
-]
-export const gitEnvironment = (): NodeJS.ProcessEnv => ({
-  ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))),
-  GIT_OPTIONAL_LOCKS: '0',
-  GIT_TERMINAL_PROMPT: '0',
-  GIT_NO_LAZY_FETCH: '1',
-  GIT_NO_REPLACE_OBJECTS: '1',
-  GIT_GRAFT_FILE: '/dev/null',
-})
-export const GIT_TIMEOUT_MS = 30_000
 
 const PATH_GIT = 'git'
 
@@ -91,12 +95,21 @@ const completed = (cwd: string, result: SpawnSyncReturns<string>): GitResult => 
 }
 
 let identityGit = PATH_GIT
+let identityPath: string | undefined
+let defaultResolutionStarted = false
+let defaultResolutionPath: string | undefined
+
+const resetIdentityGit = (): void => {
+  identityGit = PATH_GIT
+  identityPath = undefined
+}
 
 export const gitResult = (cwd: string, args: readonly string[], input?: string): GitResult => {
-  if (identityGit === PATH_GIT) return completed(cwd, runGit(PATH_GIT, cwd, args, input))
-  const result = runGit(identityGit, cwd, args, input)
-  if (result.error === undefined || existsSync(identityGit)) return completed(cwd, result)
-  identityGit = PATH_GIT
+  const executable = gitExecutable()
+  if (executable === PATH_GIT) return completed(cwd, runGit(PATH_GIT, cwd, args, input))
+  const result = runGit(executable, cwd, args, input)
+  if (result.error === undefined || existsSync(executable)) return completed(cwd, result)
+  resetIdentityGit()
   return completed(cwd, runGit(PATH_GIT, cwd, args, input))
 }
 
@@ -113,6 +126,12 @@ const selectedInEveryDirectory = (name: string): string | undefined => {
 }
 
 export const resolveIdentityGit = (launcher: GitLauncher = XCRUN_LAUNCHER): void => {
+  const currentPath = process.env.PATH
+  if (launcher === XCRUN_LAUNCHER) {
+    if (defaultResolutionStarted && defaultResolutionPath === currentPath) return
+    defaultResolutionStarted = true
+    defaultResolutionPath = currentPath
+  }
   if (selectedInEveryDirectory(PATH_GIT) !== launcher.git) return
   execFile(
     launcher.finder,
@@ -120,9 +139,95 @@ export const resolveIdentityGit = (launcher: GitLauncher = XCRUN_LAUNCHER): void
     { encoding: 'utf8', timeout: GIT_TIMEOUT_MS },
     (error, stdout) => {
       const found = stdout.trim()
-      if (error === null && isAbsolute(found) && found !== launcher.git) identityGit = found
+      if (
+        error === null &&
+        isAbsolute(found) &&
+        found !== launcher.git &&
+        process.env.PATH === currentPath
+      ) {
+        identityGit = found
+        identityPath = currentPath
+      }
     }
+  ).unref()
+}
+
+export const gitExecutable = (): string => {
+  if (identityGit !== PATH_GIT && process.env.PATH === identityPath) {
+    if (existsSync(identityGit)) return identityGit
+    resetIdentityGit()
+  }
+  return PATH_GIT
+}
+
+const fileHasAttributeRules = (path: string): boolean => {
+  const file = readSmallRegularFile(path, MAX_PACKED_REFS_BYTES)
+  if (file.kind === 'missing') return false
+  if (file.kind === 'unsafe') return true
+  for (const rawLine of file.content.split('\n')) {
+    const line = rawLine.trim()
+    if (line.length > 0 && !line.startsWith('#')) return true
+  }
+  return false
+}
+
+const fileHasNonDiffAttributeRules = (path: string): boolean => {
+  const file = readSmallRegularFile(path, MAX_PACKED_REFS_BYTES)
+  if (file.kind === 'missing') return false
+  if (file.kind === 'unsafe') return true
+  for (const rawLine of file.content.split('\n')) {
+    const line = rawLine.trim()
+    if (line.length === 0 || line.startsWith('#')) continue
+    if (!/^\S+(?:\s+diff=\S+)+$/.test(line)) return true
+  }
+  return false
+}
+
+const configMayReferenceAttributes = (path: string): boolean => {
+  const file = readSmallRegularFile(path, MAX_PACKED_REFS_BYTES)
+  if (file.kind === 'missing') return false
+  if (file.kind === 'unsafe') return true
+  return /attributesfile|\[include|worktreeconfig/i.test(file.content)
+}
+
+const hasExternalGitAttributes = (commonPath: string): boolean => {
+  if (
+    process.env.GIT_CONFIG !== undefined ||
+    process.env.GIT_CONFIG_GLOBAL !== undefined ||
+    process.env.GIT_CONFIG_SYSTEM !== undefined
   )
+    return true
+  if (fileHasAttributeRules(join(commonPath, 'info', 'attributes'))) return true
+  if (configMayReferenceAttributes(join(commonPath, 'config'))) return true
+  const executable = gitExecutable()
+  const resolvedBin = executable === PATH_GIT ? selectedInEveryDirectory(PATH_GIT) : executable
+  if (resolvedBin === undefined || resolvedBin === XCRUN_LAUNCHER.git) return true
+  const prefixDir = resolve(dirname(resolvedBin), '..')
+  const prefixEtc = join(prefixDir, 'etc')
+  const prefixShare = join(prefixDir, 'share', 'git-core')
+  const home = process.env.HOME || homedir()
+  const rawXdg = process.env.XDG_CONFIG_HOME
+  const xdgConfig = rawXdg !== undefined && isAbsolute(rawXdg) ? rawXdg : join(home, '.config')
+  const attributeFiles = [
+    join(xdgConfig, 'git', 'attributes'),
+    '/etc/gitattributes',
+    join(prefixEtc, 'gitattributes'),
+  ]
+  for (const path of attributeFiles) {
+    if (fileHasAttributeRules(path)) return true
+  }
+  if (fileHasNonDiffAttributeRules(join(prefixShare, 'gitattributes'))) return true
+  const configFiles = [
+    join(home, '.gitconfig'),
+    join(xdgConfig, 'git', 'config'),
+    '/etc/gitconfig',
+    join(prefixEtc, 'gitconfig'),
+    join(prefixShare, 'gitconfig'),
+  ]
+  for (const path of configFiles) {
+    if (configMayReferenceAttributes(path)) return true
+  }
+  return false
 }
 
 const identityResult = (cwd: string, args: readonly string[]): GitResult => gitResult(cwd, args)
@@ -170,6 +275,17 @@ const describeCheckout = (cwd: string): { readonly lines: string[]; readonly hea
   return { lines: lines.slice(0, -1), head: lines.at(-1) ?? '' }
 }
 
+const assertRealDirectory = (path: string): void => {
+  let stat: BigIntStats
+  try {
+    stat = lstatSync(path, { bigint: true })
+  } catch (cause) {
+    return unavailable(`Cannot inspect directory ${path}: ${errorText(cause)}`)
+  }
+  if (!stat.isDirectory() || stat.isSymbolicLink())
+    requireReview(`Checkout path is not a real directory: ${path}`)
+}
+
 export const canonicalGitWorkspace = (cwd: string): GitWorkspace => {
   if (!isAbsolute(cwd)) throw gitBlocked(`Checkout cwd must be absolute: ${cwd}`)
   const { lines: described, head } = describeCheckout(cwd)
@@ -183,30 +299,22 @@ export const canonicalGitWorkspace = (cwd: string): GitWorkspace => {
   )
     throw gitBlocked(`Git checkout paths containing a newline are not supported: ${cwd}`)
   let checkout: string
+  let common: string
+  let admin: string
   try {
-    checkout = realpathSync(toplevel)
+    checkout = realpathSync.native(toplevel)
+    common = realpathSync.native(commonValue)
+    admin = realpathSync.native(isAbsolute(adminValue) ? adminValue : resolve(checkout, adminValue))
   } catch (cause) {
     throw gitBlocked(`Cannot resolve Git checkout at ${cwd}: ${errorText(cause)}`)
   }
-  const common = realpathSync(commonValue)
-  const admin = realpathSync(isAbsolute(adminValue) ? adminValue : resolve(checkout, adminValue))
-  const [physical, commonPhysical, adminPhysical] = observePhysicalIdentities([
-    checkout,
-    common,
-    admin,
-  ])
-  if (physical === undefined || commonPhysical === undefined || adminPhysical === undefined)
-    throw gitBlocked(`Filesystem identity observation was incomplete for ${checkout}`)
+  assertRealDirectory(checkout)
+  assertRealDirectory(common)
+  if (admin !== common) assertRealDirectory(admin)
   const workspace = decodeGitWorkspace({
     path: checkout,
-    identity: physical.identity,
-    identityDevice: physical.device,
     commonPath: common,
-    commonIdentity: commonPhysical.identity,
-    commonDevice: commonPhysical.device,
     gitAdminPath: admin,
-    gitAdminIdentity: adminPhysical.identity,
-    gitAdminDevice: adminPhysical.device,
     objectFormat,
     head,
   })
@@ -238,6 +346,12 @@ export const pinnedCommit = (
 
 export const assertManagedCheckoutSupported = (source: GitWorkspace, commit: string): void => {
   const trackedPaths = git(source.path, ['ls-tree', '-r', '--name-only', '-z', commit])
+  if (trackedPaths.length === 0) return
+  const hasTreeAttributes =
+    trackedPaths.startsWith('.gitattributes\0') ||
+    trackedPaths.includes('\0.gitattributes\0') ||
+    trackedPaths.includes('/.gitattributes\0')
+  if (!hasTreeAttributes && !hasExternalGitAttributes(source.commonPath)) return
   const attributes = git(
     source.path,
     ['check-attr', `--source=${commit}`, '--stdin', '-z', 'filter'],
@@ -275,7 +389,67 @@ export const indexPaths = (checkout: string): readonly string[] => {
   return [...paths]
 }
 
-export const assertUnfilteredIndex = (checkout: string, paths: readonly string[]): void => {
+const uniqueAncestorDirectories = (
+  paths: readonly string[],
+  limit: number
+): readonly string[] | undefined => {
+  const dirs = new Set<string>([''])
+  for (const rawPath of paths) {
+    const path = rawPath.endsWith('/') ? rawPath.slice(0, -1) : rawPath
+    let slash = path.lastIndexOf('/')
+    while (slash !== -1) {
+      const dir = path.slice(0, slash)
+      if (dirs.has(dir)) break
+      dirs.add(dir)
+      if (dirs.size > limit) return undefined
+      slash = dir.lastIndexOf('/')
+    }
+  }
+  return [...dirs]
+}
+
+const MAX_FAST_ATTR_DIRS = 256
+
+export const assertUnfilteredIndex = (
+  checkout: string,
+  paths: readonly string[],
+  commonPath?: string
+): void => {
+  if (paths.length === 0) return
+  const hasIndexedAttributes = paths.some(
+    path => path === '.gitattributes' || path.endsWith('/.gitattributes')
+  )
+  const resolvedCommon = hasIndexedAttributes
+    ? undefined
+    : (commonPath ?? resolveGitDirs(checkout)?.commonPath)
+  if (resolvedCommon !== undefined && !hasExternalGitAttributes(resolvedCommon)) {
+    const dirs = uniqueAncestorDirectories(paths, MAX_FAST_ATTR_DIRS)
+    if (dirs !== undefined) {
+      let foundAttributesFile = false
+      for (const dir of dirs) {
+        const candidate =
+          dir.length === 0
+            ? join(checkout, '.gitattributes')
+            : join(checkout, dir, '.gitattributes')
+        try {
+          lstatSync(candidate)
+          foundAttributesFile = true
+          break
+        } catch (cause) {
+          if (!(
+            typeof cause === 'object' &&
+            cause !== null &&
+            'code' in cause &&
+            cause.code === 'ENOENT'
+          )) {
+            foundAttributesFile = true
+            break
+          }
+        }
+      }
+      if (!foundAttributesFile) return
+    }
+  }
   const attributes = git(
     checkout,
     ['check-attr', '--stdin', '-z', 'filter'],
@@ -289,50 +463,71 @@ export const assertUnfilteredIndex = (checkout: string, paths: readonly string[]
     throw gitBlocked('Tracked files use Git checkout filters, which dev does not run')
 }
 
-export const trackedChanges = (checkout: string): readonly TrackedChange[] => {
-  const output = git(checkout, [
-    'status',
-    '--porcelain=v2',
-    '-z',
-    '--untracked-files=no',
-    '--ignore-submodules=none',
-  ])
+export interface WorktreeStatus {
+  readonly tracked: readonly TrackedChange[]
+  readonly untracked: readonly string[]
+  readonly ignored: readonly string[]
+}
+
+const parsePorcelainV2 = (
+  output: string
+): {
+  readonly tracked: readonly TrackedChange[]
+  readonly untracked: readonly string[]
+  readonly ignored: readonly string[]
+} => {
   const fields = output.split('\0')
-  const changes: TrackedChange[] = []
+  const tracked: TrackedChange[] = []
+  const untracked: string[] = []
+  const ignored: string[] = []
   for (let index = 0; index < fields.length; index += 1) {
     const line = fields[index] ?? ''
     if (line.length === 0) continue
     const [kind] = line
-    if (kind === '1') changes.push({ path: line.split(' ').slice(8).join(' '), kind: 'changed' })
+    if (kind === '1') tracked.push({ path: line.split(' ').slice(8).join(' '), kind: 'changed' })
     else if (kind === '2') {
-      changes.push({ path: line.split(' ').slice(9).join(' '), kind: 'renamed' })
+      tracked.push({ path: line.split(' ').slice(9).join(' '), kind: 'renamed' })
       index += 1
     } else if (kind === 'u')
-      changes.push({ path: line.split(' ').slice(10).join(' '), kind: 'conflict' })
+      tracked.push({ path: line.split(' ').slice(10).join(' '), kind: 'conflict' })
+    else if (kind === '?') untracked.push(line.slice(2))
+    else if (kind === '!') ignored.push(line.slice(2))
     else if (kind !== '#') throw gitBlocked(`Unrecognized Git status entry: ${line}`)
   }
-  return changes
+  return { tracked, untracked, ignored }
 }
 
-const nulSeparated = (output: string): readonly string[] =>
-  output.split('\0').filter(entry => entry.length > 0)
+export const worktreeStatus = (checkout: string): WorktreeStatus =>
+  parsePorcelainV2(
+    git(checkout, [
+      'status',
+      '--porcelain=v2',
+      '-z',
+      '--untracked-files=all',
+      '--ignored=traditional',
+      '--ignore-submodules=none',
+    ])
+  )
 
-const untrackedFiles = (checkout: string): readonly string[] =>
-  nulSeparated(git(checkout, ['ls-files', '--others', '--exclude-standard', '-z']))
+export const changedFileCount = (checkout: string): number => {
+  const { tracked, untracked } = parsePorcelainV2(
+    git(checkout, [
+      'status',
+      '--porcelain=v2',
+      '-z',
+      '--untracked-files=all',
+      '--ignore-submodules=none',
+    ])
+  )
+  return tracked.length + untracked.length
+}
 
-export const untrackedPaths = (
-  checkout: string
-): { readonly untracked: readonly string[]; readonly ignored: readonly string[] } => ({
-  untracked: untrackedFiles(checkout),
-  ignored: nulSeparated(
-    git(checkout, ['ls-files', '--others', '--ignored', '--exclude-standard', '-z'])
-  ),
-})
-
-export const changedFileCount = (checkout: string): number =>
-  trackedChanges(checkout).length + untrackedFiles(checkout).length
-
-export const symbolicBranch = (checkout: string): string | undefined => {
+export const symbolicBranch = (checkout: string, gitAdminPath?: string): string | undefined => {
+  const admin = gitAdminPath ?? resolveGitDirs(checkout)?.gitAdminPath
+  if (admin !== undefined) {
+    const direct = readDirectHead(admin)
+    if (direct !== undefined) return direct.kind === 'branch' ? direct.ref : undefined
+  }
   const result = gitResult(checkout, ['symbolic-ref', '--quiet', 'HEAD'])
   if (result.status === 0) return result.stdout.trim()
   if (result.status === 1) return undefined
@@ -426,8 +621,6 @@ export const registeredWorktrees = (repositoryPath: string): readonly string[] =
     .filter(line => line.startsWith('worktree '))
     .map(line => line.slice('worktree '.length))
 
-const BRANCH_PREFIX = 'refs/heads/'
-
 const listedHead = (fields: readonly string[]): WorkspaceHead | undefined => {
   const value = (name: string): string | undefined =>
     fields.find(field => field.startsWith(`${name} `))?.slice(name.length + 1)
@@ -473,7 +666,7 @@ export const worktreeHeads = (repositoryPath: string): ReadonlyMap<string, Works
     const head = listedHead(fields)
     if (path === undefined || head === undefined) continue
     try {
-      listed.push([realpathSync(path), head])
+      listed.push([realpathSync.native(path), head])
     } catch {}
   }
   const subjects = commitSubjects(
@@ -489,27 +682,286 @@ export const worktreeHeads = (repositoryPath: string): ReadonlyMap<string, Works
   )
 }
 
+export const workspaceHeadsFor = (
+  repositoryPath: string,
+  targets: readonly { readonly path: string; readonly gitAdminPath: string }[]
+): ReadonlyMap<string, WorkspaceHead> => {
+  if (targets.length === 0) return new Map()
+  const resolved = new Map<string, WorkspaceHead>()
+  const detached: (readonly [path: string, commit: string])[] = []
+  let needsFallback = false
+  for (const target of targets) {
+    try {
+      if (!lstatSync(target.path).isDirectory()) continue
+    } catch {
+      continue
+    }
+    const direct = readDirectHead(target.gitAdminPath)
+    if (direct === undefined) {
+      needsFallback = true
+      continue
+    }
+    if (direct.kind === 'branch') resolved.set(target.path, { kind: 'branch', name: direct.name })
+    else detached.push([target.path, direct.commit])
+  }
+  if (needsFallback) {
+    const fallback = worktreeHeads(repositoryPath)
+    for (const target of targets) {
+      if (resolved.has(target.path)) continue
+      const head = fallback.get(target.path)
+      if (head !== undefined) resolved.set(target.path, head)
+    }
+    return resolved
+  }
+  if (detached.length > 0) {
+    const subjects = commitSubjects(
+      repositoryPath,
+      detached.map(([, commit]) => commit)
+    )
+    for (const [path, commit] of detached) {
+      const subject = subjects.get(commit)
+      resolved.set(
+        path,
+        subject === undefined ? { kind: 'detached', commit } : { kind: 'detached', commit, subject }
+      )
+    }
+  }
+  return resolved
+}
+
 export const removeWorktree = (repositoryPath: string, path: string): GitResult =>
   gitResult(repositoryPath, ['worktree', 'remove', '--force', '--', path])
 
-export const addDetachedWorktree = (
+export const checkoutHead = (
+  checkoutPath: string,
+  gitAdminPath?: string
+): WorkspaceHead | undefined => {
+  const admin = gitAdminPath ?? resolveGitDirs(checkoutPath)?.gitAdminPath
+  if (admin !== undefined) {
+    const direct = readDirectHead(admin)
+    if (direct !== undefined) {
+      if (direct.kind === 'branch') return { kind: 'branch', name: direct.name }
+      const subject = commitSubjects(checkoutPath, [direct.commit]).get(direct.commit)
+      return subject === undefined
+        ? { kind: 'detached', commit: direct.commit }
+        : { kind: 'detached', commit: direct.commit, subject }
+    }
+  }
+  const branch = gitResult(checkoutPath, ['symbolic-ref', '--quiet', 'HEAD'])
+  if (branch.status === 0) {
+    const ref = branch.stdout.trim()
+    if (ref.startsWith(BRANCH_PREFIX) && ref.length > BRANCH_PREFIX.length)
+      return { kind: 'branch', name: ref.slice(BRANCH_PREFIX.length) }
+  }
+  const commit = gitResult(checkoutPath, ['rev-parse', '--verify', '--quiet', 'HEAD'])
+  if (commit.status !== 0) return undefined
+  const sha = commit.stdout.trim()
+  if (sha.length === 0) return undefined
+  const subject = commitSubjects(checkoutPath, [sha]).get(sha)
+  return subject === undefined
+    ? { kind: 'detached', commit: sha }
+    : { kind: 'detached', commit: sha, subject }
+}
+
+export type ManagedWorktreePlan =
+  | { readonly mode: 'detached'; readonly commit: string }
+  | { readonly mode: 'branch'; readonly branch: string; readonly commit: string }
+  | { readonly mode: 'new-branch'; readonly branch: string; readonly commit: string }
+
+const SAFE_BRANCH_NAME =
+  /^(?!\/)(?!.*\/\/)(?!.*\.\.)(?!.*\/\.)(?!.*\.$)[A-Za-z0-9][A-Za-z0-9._/-]*$/
+
+const isSafeBranchName = (name: string): boolean =>
+  SAFE_BRANCH_NAME.test(name) &&
+  !name.endsWith('/') &&
+  !name.split('/').some(part => part.endsWith('.lock'))
+
+const assertValidBranchName = (repositoryPath: string, name: string, label: string): void => {
+  if (name.length === 0 || name.includes('\0') || name.startsWith('-') || name === 'HEAD')
+    invalid(`Invalid ${label} name: ${name}`)
+  if (isSafeBranchName(name)) return
+  const checked = gitResult(repositoryPath, ['check-ref-format', '--branch', name])
+  if (checked.status !== 0 || checked.stdout.trim() !== name)
+    invalid(`Invalid ${label} name: ${name}`)
+  const refChecked = gitResult(repositoryPath, ['check-ref-format', `refs/heads/${name}`])
+  if (refChecked.status !== 0) invalid(`Invalid ${label} name: ${name}`)
+}
+
+const checkedOutBranchPath = (repositoryPath: string, branch: string): string | undefined => {
+  for (const entry of listedWorktrees(repositoryPath).split('\0\0')) {
+    const fields = entry.split('\0')
+    const rawPath = fields.find(field => field.startsWith('worktree '))?.slice('worktree '.length)
+    const head = listedHead(fields)
+    if (rawPath === undefined || head === undefined) continue
+    if (head.kind !== 'branch' || head.name !== branch) continue
+    try {
+      return realpathSync.native(rawPath)
+    } catch {
+      return rawPath
+    }
+  }
+  return undefined
+}
+
+const localBranchNames = (repositoryPath: string): readonly string[] => {
+  const listed = gitResult(repositoryPath, [
+    'for-each-ref',
+    '--format=%(refname:lstrip=2)',
+    'refs/heads',
+  ])
+  if (listed.status !== 0)
+    throw gitBlocked(`Git could not list local branches: ${failureText(listed)}`)
+  return listed.stdout.split('\n').filter(line => line.length > 0)
+}
+
+const resolveCommitRef = (repositoryPath: string, ref: string, label: string): string => {
+  if (ref.length === 0 || ref.includes('\0') || ref.startsWith('-'))
+    invalid(`Invalid ${label}: ${ref}`)
+  const resolved = gitResult(repositoryPath, [
+    'rev-parse',
+    '--verify',
+    '--end-of-options',
+    `${ref}^{commit}`,
+  ])
+  if (resolved.status !== 0) invalid(`Cannot resolve ${label}: ${ref}`)
+  const sha = resolved.stdout.trim()
+  if (sha.length === 0) invalid(`Cannot resolve ${label}: ${ref}`)
+  return sha
+}
+
+export const resolveIsolatePlan = (
+  source: GitWorkspace,
+  target: IsolateTarget | undefined
+): ManagedWorktreePlan => {
+  if (target?.branch !== undefined && (target.newBranch !== undefined || target.from !== undefined))
+    invalid('Cannot combine branch with newBranch or from')
+  if (target?.branch !== undefined) {
+    assertValidBranchName(source.path, target.branch, 'branch')
+    const resolved = gitResult(source.path, [
+      'rev-parse',
+      '--verify',
+      '--end-of-options',
+      `refs/heads/${target.branch}^{commit}`,
+    ])
+    if (resolved.status !== 0)
+      invalid(
+        `Local branch does not exist: ${target.branch}. Use newBranch to create it, or pass from with a commit or remote ref.`
+      )
+    const commit = resolved.stdout.trim()
+    if (commit.length === 0) invalid(`Cannot resolve local branch: ${target.branch}`)
+    const checkedOutAt = checkedOutBranchPath(source.path, target.branch)
+    if (checkedOutAt !== undefined)
+      throw gitBlocked(
+        `Branch ${target.branch} is already checked out at ${checkedOutAt}. Omit branch for a detached worktree, or pass newBranch with from.`
+      )
+    return { mode: 'branch', branch: target.branch, commit }
+  }
+  if (target?.newBranch !== undefined) {
+    assertValidBranchName(source.path, target.newBranch, 'newBranch')
+    for (const existing of localBranchNames(source.path)) {
+      if (existing === target.newBranch)
+        invalid(
+          `Branch ${target.newBranch} already exists. Pass branch: "${target.newBranch}" to check it out, or choose another newBranch name.`
+        )
+      if (
+        existing.startsWith(`${target.newBranch}/`) ||
+        target.newBranch.startsWith(`${existing}/`)
+      )
+        invalid(
+          `Branch name ${target.newBranch} conflicts with existing branch ${existing}. Choose another newBranch name.`
+        )
+    }
+    const commit =
+      target.from === undefined
+        ? currentCommit(source)
+        : resolveCommitRef(source.path, target.from, 'start ref')
+    return { mode: 'new-branch', branch: target.newBranch, commit }
+  }
+  if (target?.from !== undefined)
+    return { mode: 'detached', commit: resolveCommitRef(source.path, target.from, 'start ref') }
+  return { mode: 'detached', commit: currentCommit(source) }
+}
+
+const verifyCreatedWorktreeFast = (
   source: GitWorkspace,
   destination: string,
-  commit: string
-): GitWorkspace => {
+  plan: ManagedWorktreePlan
+): { readonly git: GitWorkspace; readonly head: WorkspaceHead } | undefined => {
+  const resolvedDest = resolve(destination)
+  const dirs = resolveGitDirs(resolvedDest)
+  if (dirs === undefined || dirs.commonPath !== source.commonPath) return undefined
+  if (native().verifyGitWorkspaceLinks(resolvedDest, source.commonPath, dirs.gitAdminPath) === null)
+    return undefined
+  const directHead = readDirectHead(dirs.gitAdminPath)
+  if (directHead === undefined) return undefined
+  const gitWorkspace: GitWorkspace = {
+    path: resolvedDest,
+    commonPath: source.commonPath,
+    gitAdminPath: dirs.gitAdminPath,
+    objectFormat: source.objectFormat,
+    head: plan.commit,
+  }
+  if (plan.mode === 'detached') {
+    if (directHead.kind !== 'detached' || directHead.commit !== plan.commit) return undefined
+    return { git: gitWorkspace, head: { kind: 'detached', commit: plan.commit } }
+  }
+  const expectedRef = `${BRANCH_PREFIX}${plan.branch}`
+  if (directHead.kind !== 'branch' || directHead.ref !== expectedRef) return undefined
+  if (resolveDirectBranchRef(source.commonPath, expectedRef) !== plan.commit) return undefined
+  return { git: gitWorkspace, head: { kind: 'branch', name: plan.branch } }
+}
+
+export const addManagedWorktree = (
+  source: GitWorkspace,
+  destination: string,
+  plan: ManagedWorktreePlan
+): { readonly git: GitWorkspace; readonly head: WorkspaceHead } => {
   if (!isAbsolute(destination) || basename(destination).length === 0)
     throw gitBlocked('Managed worktree destination must be an absolute path')
-  git(source.path, ['-c', 'checkout.workers=6', 'worktree', 'add', '--detach', destination, commit])
+  switch (plan.mode) {
+    case 'detached':
+      git(source.path, [
+        '-c',
+        'checkout.workers=6',
+        'worktree',
+        'add',
+        '--detach',
+        destination,
+        plan.commit,
+      ])
+      break
+    case 'branch':
+      git(source.path, ['-c', 'checkout.workers=6', 'worktree', 'add', destination, plan.branch])
+      break
+    case 'new-branch':
+      git(source.path, [
+        '-c',
+        'checkout.workers=6',
+        'worktree',
+        'add',
+        '-b',
+        plan.branch,
+        destination,
+        plan.commit,
+      ])
+      break
+  }
+  const fast = verifyCreatedWorktreeFast(source, destination, plan)
+  if (fast !== undefined) return fast
   const created = canonicalGitWorkspace(destination)
   if (
     created.path !== resolve(destination) ||
     created.commonPath !== source.commonPath ||
-    created.commonDevice !== source.commonDevice ||
-    created.commonIdentity.volumeUuid !== source.commonIdentity.volumeUuid ||
-    created.commonIdentity.inode !== source.commonIdentity.inode ||
     created.objectFormat !== source.objectFormat ||
-    created.head !== commit
+    created.head !== plan.commit
   )
     throw gitBlocked(`Git created a different worktree than requested: ${destination}`)
-  return created
+  if (plan.mode !== 'detached') {
+    const actualRef = git(destination, ['symbolic-ref', 'HEAD']).trim()
+    const expectedRef = `${BRANCH_PREFIX}${plan.branch}`
+    if (actualRef !== expectedRef)
+      throw gitBlocked(`Git checked out ${actualRef || 'detached HEAD'} instead of ${expectedRef}`)
+    return { git: created, head: { kind: 'branch', name: plan.branch } }
+  }
+  return { git: created, head: { kind: 'detached', commit: plan.commit } }
 }

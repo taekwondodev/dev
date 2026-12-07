@@ -1,7 +1,6 @@
 import './compile-cache-adoption.ts'
 import { parentPort } from 'node:worker_threads'
-import * as Effect from 'effect/Effect'
-import { extractHtml, loadDom } from './web-extract.ts'
+import { extractHtml, loadDomPromise } from './web-extract-core.ts'
 
 interface ExtractRequest {
   readonly id: number
@@ -11,7 +10,7 @@ interface ExtractRequest {
 
 const port = parentPort
 if (port !== null) {
-  const domPromise = Effect.runPromise(loadDom)
+  const domPromise = loadDomPromise()
   port.on('message', (request: ExtractRequest) => {
     void domPromise.then(
       dom => {

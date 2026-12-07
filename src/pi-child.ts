@@ -1,15 +1,17 @@
-import './compile-cache-adoption.ts'
-import { spawn } from 'node:child_process'
-import { lstatSync, readFileSync, realpathSync } from 'node:fs'
-import { basename, dirname, isAbsolute, join, resolve as resolvePath } from 'node:path'
+import { spawn, type ChildProcess } from 'node:child_process'
+import { constants as osConstants } from 'node:os'
+import { isAbsolute } from 'node:path'
+import type { Writable } from 'node:stream'
 
-import * as NodeServices from '@effect/platform-node/NodeServices'
-import * as Clock from 'effect/Clock'
+import * as Deferred from 'effect/Deferred'
+import * as Duration from 'effect/Duration'
 import * as Effect from 'effect/Effect'
+import * as Exit from 'effect/Exit'
 import * as FileSystem from 'effect/FileSystem'
-import * as Option from 'effect/Option'
 import * as Predicate from 'effect/Predicate'
+import * as Result from 'effect/Result'
 import * as Schema from 'effect/Schema'
+import * as Scope from 'effect/Scope'
 import type * as Pi from '@earendil-works/pi-coding-agent'
 
 import {
@@ -19,22 +21,28 @@ import {
   SKILL_COMMAND,
   SessionId,
   TaskId,
+  WorkError,
   type OrbReturn,
 } from './work-domain.ts'
 import { globalPiAgentDir, globalPiAuthPath } from './preferences.ts'
 import { authorityPaths, taskArtifactsPath } from './workspace-authority-root.ts'
-import { isMainEntry } from './installation-root.ts'
-import { loadPi } from './pi-runtime.ts'
+import { loadPi, type PiApi } from './pi-runtime.ts'
 import { acquireRuntime } from './runtime-coordination.ts'
 import type { ChildMessage, ChildResultMessage } from './work-protocol.ts'
-import { composeResources, loadCatalog } from './profiles.ts'
+import { composeResources, loadCatalog, prioritizeSkills, type Profile } from './profiles.ts'
 import { AbsolutePath, WorkspaceGrantSchema } from './workspace-domain.ts'
-import { checkChildWorkspace, childWorkspaceExtension } from './work-child-workspace.ts'
-import { requestBrowserOwner } from './work-child-browser.ts'
+import { childWorkspaceExtension, type CheckChildWorkspace } from './work-child-workspace.ts'
 import type { AddressResolver } from './web-network.ts'
+import type { BrowserOwnerError } from './web-browser-owner.ts'
+import type { WebReader } from './web-reader.ts'
 import { CODEMODE_TOOL, READ_URL_TOOL } from './integrated-tools.ts'
+import { createBackgroundCompaction, fenceRuntimeDisposal } from './background-compaction.ts'
+import { loadCodemodeOutputLimit, showingOutputLimit } from './codemode-output-limit.ts'
+import { createWebExtension } from './web-extension.ts'
 import { makeNativeWrites } from './workspace-native-write.ts'
 import { errorText, redactSecrets } from './error-text.ts'
+import { gitEnvironment as isolatedGitEnvironment } from './workspace-git-env.ts'
+import { gitExecutable, resolveIdentityGit } from './workspace-git.ts'
 import {
   initialActivity,
   liveLevel,
@@ -42,13 +50,23 @@ import {
   reduceActivity,
 } from './work-child-activity.ts'
 import {
-  acquireCoordinatorLink,
   coordinate,
   coordinatorWaitGuard,
   createCoordinatorWorkTool,
   type CoordinatorLink,
 } from './work-child-coordination.ts'
 import { RUN_CANCELLED } from './work-model-text.ts'
+import {
+  processExecGateScript,
+  processGate,
+  processGateScript,
+  processInfo,
+  processTable,
+  readOwnedFamily,
+  rootIdentityReused,
+  type ObservedProcess,
+} from './process-family.ts'
+import { ownedProcesses, type ProcessObservation } from './work-lifecycle.ts'
 
 export class ChildError extends Schema.TaggedError<ChildError, { readonly brand: unique symbol }>()(
   'ChildError',
@@ -90,11 +108,18 @@ const MAX_GIT_OUTPUT = 64 * 1024
 const FILES_INSTEAD_OF_PATCH = `The patch is larger than ${MAX_GIT_OUTPUT / 1024} KB. Its changed files follow as added lines, removed lines and path. Pass path to read one file's patch.`
 const CHANGED_FILE = /^(?:\d+|-)\t(?:\d+|-)\t/
 const PROGRESS_INTERVAL_MS = 1000
+const EXIT_DRAIN_MS = 100
+const STOP_WAIT = Duration.seconds(5)
+const KILL_RETRY = Duration.millis(100)
 const SAFE_GIT_OPTIONS = [
   '--no-pager',
   '--no-optional-locks',
   '-c',
   'core.hooksPath=/dev/null',
+  '-c',
+  'core.fsmonitor=false',
+  '-c',
+  'advice.graftFileDeprecated=false',
   '-c',
   'diff.external=',
   '-c',
@@ -102,24 +127,6 @@ const SAFE_GIT_OPTIONS = [
   '-c',
   'protocol.allow=never',
 ] as const
-
-const sourceRepositoryOf = (checkout: string | undefined): string | undefined => {
-  if (checkout === undefined) return undefined
-  try {
-    const dotGit = join(checkout, '.git')
-    if (!lstatSync(dotGit).isFile()) return undefined
-    const pointer = /^gitdir:\s*([^\r\n]+)(?:\r?\n)?$/
-      .exec(readFileSync(dotGit, 'utf8'))?.[1]
-      ?.trim()
-    if (pointer === undefined) return undefined
-    const admin = resolvePath(checkout, pointer)
-    const commonPointer = readFileSync(join(admin, 'commondir'), 'utf8').trim()
-    const common = realpathSync(resolvePath(admin, commonPointer))
-    return basename(common) === '.git' ? dirname(common) : undefined
-  } catch {
-    return undefined
-  }
-}
 
 const OwnerAttemptId = Schema.NonEmptyString.pipe(Schema.brand('dev/child/AttemptId'))
 
@@ -146,6 +153,66 @@ export const ChildRequestEnvelope = Schema.Struct({
 })
 
 export type ChildRequest = typeof ChildRequestEnvelope.Type
+
+export interface LoadedPiInfo {
+  readonly api: PiApi
+  readonly packageInfo: {
+    readonly root: string
+    readonly version: string
+  }
+}
+
+export interface AgentHost {
+  readonly pi?: LoadedPiInfo
+  readonly modelRuntime?: Pi.ModelRuntime
+  readonly providerExtensions?: (childRuntime: Pi.ExtensionRuntime) => readonly Pi.Extension[]
+  readonly profile?: Profile
+  readonly codemode?: {
+    readonly showingOutputLimit: (codemode: Pi.ExtensionFactory) => Pi.ExtensionFactory
+    readonly codemodeOutputLimit: Pi.ExtensionFactory
+  }
+  readonly resolveAddress?: AddressResolver
+  readonly createModelRuntime?: (
+    pi: LoadedPiInfo,
+    request: ChildRequest
+  ) => Effect.Effect<Pi.ModelRuntime, ChildError>
+  readonly installationPath?: (request: ChildRequest) => string
+}
+
+export interface ChildLogSink {
+  readonly writeStdout: (chunk: Buffer | string) => void
+  readonly writeStderr: (chunk: Buffer | string) => void
+}
+
+export interface ChildProcessSnapshot {
+  readonly processes: readonly ProcessObservation[]
+  readonly identityReused: boolean
+}
+
+export interface ChildProcessTracker {
+  readonly operations: Pi.BashOperations
+  readonly runGit: (
+    cwd: string,
+    args: readonly string[],
+    signal: AbortSignal | undefined,
+    logs?: ChildLogSink,
+    git?: GitRunner
+  ) => Effect.Effect<GitResult>
+  readonly snapshot: Effect.Effect<ChildProcessSnapshot, WorkError>
+  readonly signalAll: (signal: 'SIGTERM' | 'SIGKILL') => Effect.Effect<string | undefined>
+  readonly stopNew: () => void
+  readonly awaitLaunches: Effect.Effect<void>
+}
+
+export interface ChildRunOptions {
+  readonly host?: AgentHost
+  readonly signal?: AbortSignal
+  readonly checkWorkspace: CheckChildWorkspace
+  readonly ensureBrowserOwner: Effect.Effect<void, BrowserOwnerError>
+  readonly coordinator?: CoordinatorLink
+  readonly logs?: ChildLogSink
+  readonly processes?: ChildProcessTracker
+}
 
 interface Resources {
   readonly skillPaths: readonly string[]
@@ -188,19 +255,7 @@ interface ResourceContext {
   readonly tools: readonly string[]
 }
 
-type ChildEmitter = (message: ChildMessage) => Promise<void>
-type LoadedPi = Effect.Success<typeof loadPi>
-export interface ChildServeOptions {
-  readonly modelRuntime?: (
-    pi: LoadedPi,
-    request: ChildRequest
-  ) => Effect.Effect<Pi.ModelRuntime, ChildError>
-  readonly resolveAddress?: AddressResolver
-  readonly installationPath?: (request: ChildRequest) => string
-}
-interface ChildRunOptions extends ChildServeOptions {
-  readonly signal?: AbortSignal
-}
+type ChildEmitter = (message: ChildMessage) => void
 
 interface InitialPrompt {
   readonly text: string
@@ -255,6 +310,17 @@ interface SessionOutcome {
   readonly error?: string
 }
 
+interface ShellExit {
+  readonly code: number | null
+  readonly signal: NodeJS.Signals | null
+}
+
+interface TrackedSubprocess {
+  readonly child: ChildProcess
+  readonly root: ObservedProcess
+  known: readonly ProcessObservation[]
+}
+
 function errorMessage(error: unknown): string {
   return redactSecrets(errorText(error))
 }
@@ -269,10 +335,431 @@ function fail(message: string): never {
   throw new ChildError({ message })
 }
 
+const killGroup = (pid: number, signal: NodeJS.Signals): void => {
+  try {
+    process.kill(-pid, signal)
+  } catch {}
+}
+
+const exitOf = (child: ChildProcess): Deferred.Deferred<ShellExit, ChildError> => {
+  const exited = Deferred.makeUnsafe<ShellExit, ChildError>()
+  child.once('error', cause => Deferred.doneUnsafe(exited, Exit.fail(toChildError(cause))))
+  child.once('exit', (code, signal) => {
+    let settled = false
+    const settle = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(bound)
+      child.stdout?.destroy()
+      child.stderr?.destroy()
+      Deferred.doneUnsafe(exited, Exit.succeed({ code, signal }))
+    }
+    const bound = setTimeout(settle, EXIT_DRAIN_MS)
+    child.once('close', settle)
+  })
+  return exited
+}
+
+type TerminationState = 'empty' | 'reused' | 'remaining'
+
+const terminateTrackedFamily = Effect.fnUntraced(
+  function* (entry: TrackedSubprocess): Effect.fn.Return<TerminationState> {
+    for (;;) {
+      const rootExited = entry.child.exitCode !== null || entry.child.signalCode !== null
+      const family = yield* Effect.option(
+        readOwnedFamily(
+          { pid: entry.root.pid, root: entry.root, known: entry.known },
+          { rootExited }
+        )
+      )
+      if (family._tag === 'None') {
+        if (rootExited) return 'remaining'
+        yield* Effect.sync(() => killGroup(entry.root.pid, 'SIGKILL'))
+        yield* Effect.sleep(KILL_RETRY)
+        continue
+      }
+      if (family.value.reused) return 'reused'
+      const owned = family.value.processes
+      entry.known = owned
+      if (owned.length === 0) return 'empty'
+      const grouped = owned.some(item => item.group === entry.root.pid)
+      yield* Effect.sync(() => {
+        if (grouped) killGroup(entry.root.pid, 'SIGKILL')
+        for (const item of owned)
+          try {
+            process.kill(item.pid, 'SIGKILL')
+          } catch {}
+      })
+      yield* Effect.sleep(KILL_RETRY)
+    }
+  },
+  Effect.timeoutOrElse({
+    duration: STOP_WAIT,
+    orElse: () => Effect.succeed<TerminationState>('remaining'),
+  })
+)
+
+export const makeChildProcessTracker = (): ChildProcessTracker => {
+  resolveIdentityGit()
+  const families = new Set<TrackedSubprocess>()
+  const launches = new Set<Deferred.Deferred<void>>()
+  let stopping = false
+
+  const finishTerminatedFamily = (
+    entry: TrackedSubprocess,
+    state: TerminationState
+  ): Effect.Effect<void> => {
+    if (state === 'reused') return Effect.void
+    if (state === 'empty') {
+      if (entry.child.exitCode !== null || entry.child.signalCode !== null) families.delete(entry)
+      return Effect.void
+    }
+    return pruneCompletedFamily(entry)
+  }
+
+  const spawnGated = Effect.fnUntraced(function* (
+    start: () => ChildProcess,
+    signal: AbortSignal | undefined,
+    attach?: (child: ChildProcess) => void
+  ) {
+    if (signal?.aborted) return yield* new ChildError({ message: 'aborted' })
+    if (stopping)
+      return yield* new ChildError({
+        message: 'The shell is stopping. The command did not run.',
+      })
+    const launching = Deferred.makeUnsafe<void>()
+    launches.add(launching)
+    return yield* Effect.gen(function* () {
+      const child = yield* Effect.try({ try: start, catch: toChildError })
+      const exited = exitOf(child)
+      const { pid } = child
+      if (pid === undefined)
+        return yield* new ChildError({ message: 'The process exited before dev could identify it' })
+      let gateHandle: Writable | undefined
+      const captured = yield* Effect.gen(function* () {
+        const gate = yield* Effect.try({
+          try: () => processGate(child),
+          catch: toChildError,
+        })
+        gateHandle = gate
+        const root = yield* processInfo(pid).pipe(Effect.mapError(toChildError))
+        if (root === undefined)
+          return yield* new ChildError({ message: 'Dev could not identify the new process' })
+        return { gate, root }
+      }).pipe(
+        Effect.tapError(() =>
+          Effect.sync(() => {
+            try {
+              gateHandle?.destroy()
+            } catch {}
+            if (child.exitCode === null && child.signalCode === null) killGroup(pid, 'SIGKILL')
+          })
+        )
+      )
+      const entry: TrackedSubprocess = { child, root: captured.root, known: [captured.root] }
+      families.add(entry)
+      const gate: Writable = captured.gate
+      if (stopping || signal?.aborted === true) {
+        gate.destroy()
+        killGroup(pid, 'SIGKILL')
+        const state = yield* terminateTrackedFamily(entry)
+        yield* finishTerminatedFamily(entry, state)
+        return yield* new ChildError({
+          message: signal?.aborted === true ? 'aborted' : 'The shell is stopping',
+        })
+      }
+      attach?.(child)
+      gate.end('\n')
+      return { child, exited, entry }
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          launches.delete(launching)
+          Deferred.doneUnsafe(launching, Exit.void)
+        })
+      )
+    )
+  })
+
+  const pruneCompletedFamily = (entry: TrackedSubprocess): Effect.Effect<void> =>
+    Effect.gen(function* () {
+      const rootExited = entry.child.exitCode !== null || entry.child.signalCode !== null
+      if (!rootExited) return
+      const family = yield* Effect.option(
+        readOwnedFamily(
+          { pid: entry.root.pid, root: entry.root, known: entry.known },
+          { rootExited: true }
+        )
+      )
+      if (family._tag !== 'Some' || family.value.reused) return
+      entry.known = family.value.processes
+      if (family.value.processes.length === 0) families.delete(entry)
+    })
+
+  const executeBash = Effect.fnUntraced(function* (
+    command: string,
+    cwd: string,
+    options: Parameters<Pi.BashOperations['exec']>[2]
+  ): Effect.fn.Return<{ exitCode: number }, ChildError> {
+    const { onData, signal, timeout, env } = options
+    const timeoutMs = timeout === undefined ? undefined : timeout * 1000
+    if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs <= 0))
+      return yield* new ChildError({
+        message: 'Invalid timeout: must be a finite number of seconds',
+      })
+    const { exited, entry } = yield* spawnGated(
+      () =>
+        spawn('/bin/bash', ['-c', processGateScript, 'dev-work-shell', command], {
+          cwd,
+          detached: true,
+          env: env ?? process.env,
+          stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
+        }),
+      signal,
+      child => {
+        child.stdout?.on('data', onData)
+        child.stderr?.on('data', onData)
+      }
+    )
+    const interrupted = Deferred.makeUnsafe<'abort' | 'timeout'>()
+    const onAbort = () => {
+      Deferred.doneUnsafe(interrupted, Exit.succeed('abort'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    if (signal?.aborted) onAbort()
+    const timer =
+      timeoutMs === undefined
+        ? undefined
+        : setTimeout(() => {
+            Deferred.doneUnsafe(interrupted, Exit.succeed('timeout'))
+          }, timeoutMs)
+    const waitExit = Deferred.await(exited).pipe(
+      Effect.tap(() => pruneCompletedFamily(entry)),
+      Effect.map(outcome => ({
+        exitCode:
+          outcome.code ??
+          (outcome.signal === null ? 1 : 128 + (osConstants.signals[outcome.signal] ?? 0)),
+      }))
+    )
+    const waitInterrupt = Deferred.await(interrupted).pipe(
+      Effect.flatMap(reason =>
+        terminateTrackedFamily(entry).pipe(
+          Effect.flatMap(state => finishTerminatedFamily(entry, state)),
+          Effect.andThen(
+            Effect.fail(
+              new ChildError({ message: reason === 'abort' ? 'aborted' : `timeout:${timeout}` })
+            )
+          )
+        )
+      )
+    )
+    return yield* Effect.race(waitExit, waitInterrupt).pipe(
+      Effect.onInterrupt(() =>
+        terminateTrackedFamily(entry).pipe(
+          Effect.flatMap(state => finishTerminatedFamily(entry, state))
+        )
+      ),
+      Effect.ensuring(
+        Effect.sync(() => {
+          if (timer !== undefined) clearTimeout(timer)
+          signal?.removeEventListener('abort', onAbort)
+        })
+      )
+    )
+  })
+
+  const executeTrackedGit = Effect.fnUntraced(function* (
+    cwd: string,
+    args: readonly string[],
+    signal: AbortSignal | undefined,
+    logs?: ChildLogSink,
+    git?: GitRunner
+  ): Effect.fn.Return<GitResult> {
+    const stdoutCapture: GitCapture = { chunks: [], bytes: 0, truncated: false }
+    const stderrCapture: GitCapture = { chunks: [], bytes: 0, truncated: false }
+    const command =
+      git === undefined
+        ? {
+            file: gitExecutable(),
+            args: [...SAFE_GIT_OPTIONS, '-C', cwd, ...args],
+            env: gitEnvironment(),
+          }
+        : git([...SAFE_GIT_OPTIONS, '-C', cwd, ...args], REMOTE_GIT_ENVIRONMENT)
+    const launched = yield* Effect.result(
+      spawnGated(
+        () =>
+          spawn(
+            '/bin/bash',
+            ['-c', processExecGateScript, 'dev-git-inspect', command.file, ...command.args],
+            {
+              detached: true,
+              env: command.env,
+              stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
+            }
+          ),
+        signal,
+        child => {
+          child.stdout?.on('data', (chunk: Buffer | string) => {
+            logs?.writeStdout(chunk)
+            captureGitChunk(stdoutCapture, chunk)
+          })
+          child.stderr?.on('data', (chunk: Buffer | string) => {
+            logs?.writeStderr(chunk)
+            captureGitChunk(stderrCapture, chunk)
+          })
+        }
+      )
+    )
+    if (Result.isFailure(launched))
+      return { error: launched.failure, stdout: '', stderr: '', truncated: false }
+    const { exited, entry } = launched.success
+    const interrupted = Deferred.makeUnsafe<void>()
+    const onAbort = () => {
+      Deferred.doneUnsafe(interrupted, Exit.void)
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    if (signal?.aborted) onAbort()
+    const waitExit = Deferred.await(exited).pipe(
+      Effect.tap(() => pruneCompletedFamily(entry)),
+      Effect.map(outcome => ({
+        error:
+          outcome.code === 0
+            ? undefined
+            : new Error(
+                outcome.signal
+                  ? `Git terminated by ${outcome.signal}`
+                  : `Git exited with status ${outcome.code}`
+              ),
+        stdout: capturedGitText(stdoutCapture),
+        stderr: capturedGitText(stderrCapture),
+        truncated: stdoutCapture.truncated || stderrCapture.truncated,
+      })),
+      Effect.catch(error =>
+        Effect.succeed({
+          error,
+          stdout: capturedGitText(stdoutCapture),
+          stderr: capturedGitText(stderrCapture),
+          truncated: stdoutCapture.truncated || stderrCapture.truncated,
+        })
+      )
+    )
+    const waitAbort = Deferred.await(interrupted).pipe(
+      Effect.flatMap(() => terminateTrackedFamily(entry)),
+      Effect.flatMap(state => finishTerminatedFamily(entry, state)),
+      Effect.map(() => ({
+        error: new Error('Git terminated by abort'),
+        stdout: capturedGitText(stdoutCapture),
+        stderr: capturedGitText(stderrCapture),
+        truncated: stdoutCapture.truncated || stderrCapture.truncated,
+      }))
+    )
+    return yield* Effect.race(waitExit, waitAbort).pipe(
+      Effect.onInterrupt(() =>
+        terminateTrackedFamily(entry).pipe(
+          Effect.flatMap(state => finishTerminatedFamily(entry, state))
+        )
+      ),
+      Effect.ensuring(
+        Effect.sync(() => {
+          signal?.removeEventListener('abort', onAbort)
+        })
+      )
+    )
+  })
+
+  const snapshot: Effect.Effect<ChildProcessSnapshot, WorkError> = Effect.gen(function* () {
+    if (families.size === 0) return { processes: [], identityReused: false }
+    if (families.size === 1) {
+      const [entry] = families
+      if (entry === undefined) return { processes: [], identityReused: false }
+      const rootExited = entry.child.exitCode !== null || entry.child.signalCode !== null
+      const family = yield* readOwnedFamily(
+        { pid: entry.root.pid, root: entry.root, known: entry.known },
+        { rootExited }
+      )
+      if (family.reused) return { processes: [], identityReused: true }
+      entry.known = family.processes
+      if (family.processes.length === 0 && rootExited) families.delete(entry)
+      return { processes: family.processes, identityReused: false }
+    }
+    const table = yield* processTable
+    const byPid = new Map<number, ProcessObservation>()
+    let identityReused = false
+    for (const entry of families) {
+      const rootExited = entry.child.exitCode !== null || entry.child.signalCode !== null
+      if (rootIdentityReused(table, entry.root, rootExited)) {
+        identityReused = true
+        continue
+      }
+      const known = ownedProcesses(table, entry.root.pid, entry.known, entry.root)
+      entry.known = known
+      if (known.length === 0 && rootExited) {
+        families.delete(entry)
+        continue
+      }
+      for (const item of known) byPid.set(item.pid, item)
+    }
+    return { processes: [...byPid.values()], identityReused }
+  }).pipe(Effect.mapError(cause => new WorkError({ message: errorText(cause), cause })))
+
+  const signalAll = (signal: 'SIGTERM' | 'SIGKILL'): Effect.Effect<string | undefined> =>
+    Effect.gen(function* () {
+      const snapped = yield* Effect.result(snapshot)
+      const failures: string[] = []
+      const sendTo = (target: number, label: string): void => {
+        try {
+          process.kill(target, signal)
+        } catch (cause) {
+          const code = Predicate.isObject(cause) && 'code' in cause ? cause.code : undefined
+          if (code !== 'ESRCH') failures.push(`${label}: ${errorText(cause)}`)
+        }
+      }
+      if (Result.isSuccess(snapped)) {
+        const signalledPids = new Set<number>()
+        for (const item of snapped.success.processes.toReversed()) {
+          if (signalledPids.has(item.pid)) continue
+          signalledPids.add(item.pid)
+          sendTo(item.pid, `${item.pid}`)
+        }
+      } else {
+        const signalledGroups = new Set<number>()
+        for (const entry of families) {
+          if (entry.child.exitCode !== null || entry.child.signalCode !== null) continue
+          if (entry.root.group < 1 || signalledGroups.has(entry.root.group)) continue
+          signalledGroups.add(entry.root.group)
+          sendTo(-entry.root.group, `group ${entry.root.group}`)
+        }
+      }
+      return failures.length === 0 ? undefined : failures.join('; ')
+    })
+
+  return {
+    operations: {
+      exec: (command, cwd, options) => Effect.runPromise(executeBash(command, cwd, options)),
+    },
+    runGit: executeTrackedGit,
+    snapshot,
+    signalAll,
+    stopNew: () => {
+      stopping = true
+    },
+    awaitLaunches: Effect.suspend(() =>
+      Effect.forEach([...launches], Deferred.await, { discard: true, concurrency: 1 }).pipe(
+        Effect.timeoutOrElse({ duration: STOP_WAIT, orElse: () => Effect.void })
+      )
+    ),
+  }
+}
+
 const requestCwdNotDirectoryText = (cwd: string): string =>
   `request.cwd must be an existing directory: ${cwd}`
 
-const validateRequest = Effect.fn('validateRequest')(function* (raw: unknown) {
+const validateRequest = Effect.fn('validateRequest')(function* (
+  raw: unknown,
+  checkWorkspace: CheckChildWorkspace,
+  signal: AbortSignal | undefined
+) {
+  if (signal?.aborted) return yield* new ChildError({ message: RUN_CANCELLED })
   const request = yield* Schema.decodeUnknownEffect(ChildRequestEnvelope)(raw).pipe(
     Effect.mapError(
       cause =>
@@ -299,7 +786,7 @@ const validateRequest = Effect.fn('validateRequest')(function* (raw: unknown) {
     return yield* new ChildError({
       message: "A writing agent works on its own orb; a read-only agent reads another agent's orb",
     })
-  yield* checkChildWorkspace(request.workspace, 'read').pipe(Effect.mapError(toChildError))
+  yield* checkWorkspace('read').pipe(Effect.mapError(toChildError))
   if (!cwdExists)
     return yield* new ChildError({
       message: requestCwdNotDirectoryText(request.cwd),
@@ -309,12 +796,6 @@ const validateRequest = Effect.fn('validateRequest')(function* (raw: unknown) {
     return yield* new ChildError({
       message: requestCwdNotDirectoryText(request.cwd),
     })
-  yield* Effect.try({
-    try: () => {
-      if (process.cwd() !== request.cwd) process.chdir(request.cwd)
-    },
-    catch: toChildError,
-  })
   yield* fs
     .makeDirectory(request.dataHome, { recursive: true, mode: 0o700 })
     .pipe(Effect.mapError(toChildError))
@@ -381,7 +862,8 @@ function assignedSkills(request: ChildRequest, skills: readonly Pi.Skill[]): Pi.
   return skills.filter(
     skill =>
       skill.name === request.skill ||
-      new RegExp(`(^|[^\\w-])${escapeRegExp(skill.name)}(?![\\w-])`).test(request.prompt)
+      (request.prompt.includes(skill.name) &&
+        new RegExp(`(^|[^\\w-])${escapeRegExp(skill.name)}(?![\\w-])`).test(request.prompt))
   )
 }
 
@@ -425,7 +907,7 @@ function wholeLines(lines: readonly string[], cut: boolean): string {
   return `${kept.join('\n')}${cut || kept.length < lines.length ? GIT_OUTPUT_CUT : ''}`
 }
 
-const GIT_ENVIRONMENT = {
+const REMOTE_GIT_ENVIRONMENT = {
   GIT_CONFIG_GLOBAL: '/dev/null',
   GIT_CONFIG_NOSYSTEM: '1',
   GIT_NO_LAZY_FETCH: '1',
@@ -433,7 +915,13 @@ const GIT_ENVIRONMENT = {
   GIT_TERMINAL_PROMPT: '0',
 }
 
-const localGit: GitRunner = (args, env) => ({ file: 'git', args, env: { ...process.env, ...env } })
+function gitEnvironment(): NodeJS.ProcessEnv {
+  return {
+    ...isolatedGitEnvironment(),
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1',
+  }
+}
 
 function captureGitChunk(capture: GitCapture, chunk: Buffer | string): void {
   const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
@@ -453,73 +941,14 @@ function capturedGitText(capture: GitCapture): string {
 }
 
 const runGit = (
-  git: GitRunner,
   cwd: string,
   args: readonly string[],
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  logs?: ChildLogSink,
+  processes?: ChildProcessTracker,
+  git?: GitRunner
 ): Effect.Effect<GitResult> =>
-  Effect.callback<GitResult>(resume => {
-    const stdoutCapture: GitCapture = { chunks: [], bytes: 0, truncated: false }
-    const stderrCapture: GitCapture = { chunks: [], bytes: 0, truncated: false }
-    let spawnError: unknown
-    let child: ReturnType<typeof spawn> | undefined
-    let settled = false
-
-    const finish = (result: GitResult) => {
-      if (settled) return
-      settled = true
-      resume(Effect.succeed(result))
-    }
-
-    try {
-      const command = git([...SAFE_GIT_OPTIONS, '-C', cwd, ...args], GIT_ENVIRONMENT)
-      child = spawn(command.file, command.args, {
-        env: command.env,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      })
-    } catch (error) {
-      finish({ error, stdout: '', stderr: '', truncated: false })
-      return
-    }
-
-    const abort = () => {
-      child?.kill()
-    }
-    signal?.addEventListener('abort', abort, { once: true })
-    if (signal?.aborted) abort()
-    child.stdout?.on('data', (chunk: Buffer | string) => {
-      process.stdout.write(chunk)
-      captureGitChunk(stdoutCapture, chunk)
-    })
-    child.stderr?.on('data', (chunk: Buffer | string) => {
-      process.stderr.write(chunk)
-      captureGitChunk(stderrCapture, chunk)
-    })
-    child.once('error', error => {
-      spawnError = error
-    })
-    child.once('close', (code, signalName) => {
-      signal?.removeEventListener('abort', abort)
-      const error =
-        spawnError ??
-        (code === 0
-          ? undefined
-          : new Error(
-              signalName ? `Git terminated by ${signalName}` : `Git exited with status ${code}`
-            ))
-      finish({
-        error,
-        stdout: capturedGitText(stdoutCapture),
-        stderr: capturedGitText(stderrCapture),
-        truncated: stdoutCapture.truncated || stderrCapture.truncated,
-      })
-    })
-
-    return Effect.sync(() => {
-      signal?.removeEventListener('abort', abort)
-      if (!settled) child?.kill()
-    })
-  })
+  (processes ?? makeChildProcessTracker()).runGit(cwd, args, signal, logs, git)
 
 function validateRelativePath(path: string | undefined): string | undefined {
   if (path === undefined) return undefined
@@ -600,7 +1029,12 @@ function toolResult(text: string): Pi.AgentToolResult<undefined> {
   }
 }
 
-export function createReviewGitTool(cwd: string, git: GitRunner): Pi.ToolDefinition {
+export function createReviewGitTool(
+  cwd: string,
+  logs?: ChildLogSink,
+  processes?: ChildProcessTracker,
+  git?: GitRunner
+): Pi.ToolDefinition {
   return {
     name: 'git_inspect',
     label: 'git_inspect',
@@ -612,7 +1046,7 @@ export function createReviewGitTool(cwd: string, git: GitRunner): Pi.ToolDefinit
       const result = await Effect.runPromise(
         Effect.gen(function* () {
           const request = yield* Effect.try({ try: () => gitRequest(params), catch: toChildError })
-          const gitResult = yield* runGit(git, cwd, request.args, signal).pipe(
+          const gitResult = yield* runGit(cwd, request.args, signal, logs, processes, git).pipe(
             Effect.mapError(toChildError)
           )
           if (
@@ -620,7 +1054,7 @@ export function createReviewGitTool(cwd: string, git: GitRunner): Pi.ToolDefinit
             gitResult.truncated &&
             request.changedFiles !== undefined
           ) {
-            const listed = yield* runGit(git, cwd, request.changedFiles, signal)
+            const listed = yield* runGit(cwd, request.changedFiles, signal, logs, processes, git)
             if (signal?.aborted === true)
               return yield* new ChildError({ message: 'git_inspect was cancelled' })
             const records = listed.stdout.split('\0').map(record => record.trimStart())
@@ -733,19 +1167,16 @@ function makeContext(
   }
 }
 
-function serialEmitter(
+function syncEmitter(
   emit: ChildEmitter
 ): (message: ChildMessage) => Effect.Effect<void, ChildError> {
-  let pending = Promise.resolve()
   return message =>
-    Effect.tryPromise({
+    Effect.try({
       try: () => {
-        const next = pending.then(() => emit(message))
-        pending = next.catch(() => {})
-        return next
+        emit(message)
       },
       catch: toChildError,
-    }).pipe(Effect.asVoid)
+    })
 }
 
 function abortSession(state: ChildState): Effect.Effect<void, ChildError> {
@@ -821,11 +1252,31 @@ function registerAbortSignal(
   })
 }
 
+const awaitAbort = (signal: AbortSignal): Effect.Effect<never, ChildError> =>
+  Effect.callback<never, ChildError>(resume => {
+    const cancel = () => {
+      resume(Effect.fail(new ChildError({ message: RUN_CANCELLED })))
+    }
+    if (signal.aborted) {
+      cancel()
+      return
+    }
+    signal.addEventListener('abort', cancel, { once: true })
+    return Effect.sync(() => {
+      signal.removeEventListener('abort', cancel)
+    })
+  })
+
 const openChildOrb = Effect.fnUntraced(function* (
-  pi: LoadedPi['api'],
+  pi: PiApi,
   request: ChildRequest,
   handle: NonNullable<ChildRequest['orb']>,
-  options: { readonly skillPaths: readonly string[]; readonly commandPrefix: string | undefined }
+  options: {
+    readonly skillPaths: readonly string[]
+    readonly commandPrefix: string | undefined
+    readonly signal: AbortSignal | undefined
+    readonly checkWorkspace: CheckChildWorkspace
+  }
 ) {
   const { openOrbReader, openOrbWriter } = yield* Effect.tryPromise({
     try: () => import('./orb/child.ts'),
@@ -841,6 +1292,7 @@ const openChildOrb = Effect.fnUntraced(function* (
       request.workspace.taskId === undefined
         ? []
         : [taskArtifactsPath(authorityPaths(request.authorityRoot), request.workspace.taskId)],
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
   }
   if (handle.record === undefined) {
     const reader = openOrbReader(input)
@@ -850,6 +1302,10 @@ const openChildOrb = Effect.fnUntraced(function* (
     ...input,
     record: handle.record,
     ...(options.commandPrefix === undefined ? {} : { commandPrefix: options.commandPrefix }),
+    beforeWrite: Effect.gen(function* () {
+      if (options.signal?.aborted === true) return yield* Effect.interrupt
+      yield* options.checkWorkspace('write')
+    }),
   })
   return {
     extensionFactory: writer.extensionFactory,
@@ -858,95 +1314,141 @@ const openChildOrb = Effect.fnUntraced(function* (
   }
 })
 
-let preloadedPi: Promise<Effect.Success<typeof loadPi>> | undefined
+let cachedPi: LoadedPiInfo | undefined
 
-const loadPiOnce = (): Effect.Effect<
-  Effect.Success<typeof loadPi>,
-  ChildError,
-  FileSystem.FileSystem
-> => {
-  const pending = preloadedPi
-  return pending === undefined
-    ? loadPi.pipe(Effect.mapError(toChildError))
-    : Effect.tryPromise({
-        try: () => pending,
-        catch: toChildError,
+const loadPiOnce = (
+  host: AgentHost | undefined
+): Effect.Effect<LoadedPiInfo, ChildError, FileSystem.FileSystem> => {
+  if (host?.pi !== undefined) return Effect.succeed(host.pi)
+  if (cachedPi !== undefined) return Effect.succeed(cachedPi)
+  return loadPi.pipe(
+    Effect.tap(loaded =>
+      Effect.sync(() => {
+        cachedPi = loaded
       })
+    ),
+    Effect.mapError(toChildError)
+  )
 }
 
-const loadChildModulesPromise = () =>
-  Promise.all([
-    import('./background-compaction.ts'),
-    import('./codemode-output-limit.ts'),
-    import('./web-browser-owner.ts'),
-    import('./web-reader.ts'),
-    import('./web-extension.ts'),
-  ])
+const makeLazyChildWebReader = Effect.fnUntraced(function* (options: {
+  readonly dataHome: string
+  readonly ensureOwner: Effect.Effect<void, BrowserOwnerError>
+  readonly resolveAddress?: AddressResolver
+  readonly readerScope: Scope.Scope
+}): Effect.fn.Return<WebReader> {
+  let used = false
+  let browserUsed = false
+  const browserRenderer = yield* Effect.cached(
+    Effect.gen(function* () {
+      const { makeSessionRenderer } = yield* Effect.promise(() => import('./web-browser-client.ts'))
+      return yield* Scope.provide(options.readerScope)(
+        makeSessionRenderer({
+          dataHome: options.dataHome,
+          ensureOwner: options.ensureOwner,
+        })
+      )
+    })
+  )
+  const reader = yield* Effect.cached(
+    Effect.gen(function* () {
+      const { makeWebReader } = yield* Effect.promise(() => import('./web-reader.ts'))
+      return yield* Scope.provide(options.readerScope)(
+        makeWebReader({
+          renderer: {
+            render: (url, maxHtmlChars) =>
+              Effect.suspend(() => {
+                browserUsed = true
+                return Effect.flatMap(browserRenderer, active => active.render(url, maxHtmlChars))
+              }),
+            endSession: Effect.suspend(() =>
+              browserUsed
+                ? Effect.flatMap(browserRenderer, active => active.endSession)
+                : Effect.void
+            ),
+          },
+          ...(options.resolveAddress === undefined
+            ? {}
+            : { resolveAddress: options.resolveAddress }),
+        })
+      )
+    })
+  )
+  return {
+    read: (input, signal) =>
+      Effect.suspend(() => {
+        used = true
+        return Effect.flatMap(reader, active => active.read(input, signal))
+      }),
+    endSession: reason =>
+      Effect.suspend(() =>
+        used ? Effect.flatMap(reader, active => active.endSession(reason)) : Effect.void
+      ),
+  }
+})
 
-let preloadedModules: ReturnType<typeof loadChildModulesPromise> | undefined
-
-const loadChildModulesOnce = () => {
-  const pending = preloadedModules
-  preloadedModules = undefined
-  return Effect.tryPromise({
-    try: () => pending ?? loadChildModulesPromise(),
-    catch: toChildError,
-  })
-}
+const cachedCodemodeLimits = new Map<string, Pi.ExtensionFactory>()
 
 const acquireSession = Effect.fn('acquireSession')(function* (
   state: ChildState,
   request: ChildRequest,
-  options: ChildServeOptions,
-  link: CoordinatorLink | undefined
+  options: ChildRunOptions
 ) {
-  if (request.access === 'read-only')
-    yield* Effect.sync(() => {
-      process.env.PI_OFFLINE = '1'
-    })
-  const { lease, loaded, profile, modules } = yield* Effect.all(
+  const { host, signal, checkWorkspace, ensureBrowserOwner, coordinator, logs, processes } = options
+  if (signal?.aborted) return yield* new ChildError({ message: RUN_CANCELLED })
+  const { lease, loaded, profile } = yield* Effect.all(
     {
       lease: acquireRuntime(request.dataHome, {
         namespacePath: request.authorityRoot,
-        ...(options.installationPath === undefined
+        ...(host?.installationPath === undefined
           ? {}
-          : { installationPath: options.installationPath(request) }),
+          : { installationPath: host.installationPath(request) }),
       }).pipe(Effect.mapError(toChildError)),
-      loaded: loadPiOnce(),
-      profile: loadCatalog.pipe(
-        Effect.flatMap(catalog => catalog.load(request.profile)),
-        Effect.mapError(toChildError)
-      ),
-      modules: loadChildModulesOnce(),
+      loaded: loadPiOnce(host),
+      profile:
+        host?.profile !== undefined && host.profile.name === request.profile
+          ? Effect.succeed(host.profile)
+          : loadCatalog.pipe(
+              Effect.flatMap(catalog => catalog.load(request.profile)),
+              Effect.mapError(toChildError)
+            ),
     },
     { concurrency: 'unbounded' }
   )
-  const [compactionMod, codemodeMod, browserOwnerMod, webReaderMod, webExtensionMod] = modules
+  const readerScope = yield* Effect.scope
   const projectGitRoot = request.workspace.checkout
-  const sourceRepoRoot = sourceRepositoryOf(projectGitRoot)
-  const projectTrusted = yield* Effect.try({
-    try: () => {
-      if (request.access !== 'write') return false
-      if (!loaded.api.hasTrustRequiringProjectResources(request.cwd)) return true
-      const store = new loaded.api.ProjectTrustStore(globalPiAgentDir())
-      const candidates = [request.cwd, projectGitRoot, sourceRepoRoot].filter(
-        (candidate): candidate is string => candidate !== undefined
-      )
-      return candidates.some(candidate => store.get(candidate) === true)
-    },
-    catch: toChildError,
-  })
   const settingsManager = yield* Effect.try({
     try: () =>
       loaded.api.SettingsManager.create(request.cwd, globalPiAgentDir(), {
-        projectTrusted,
+        projectTrusted: false,
       }),
     catch: toChildError,
   })
   const nativeWrites = makeNativeWrites({
     runPromise: Effect.runPromise,
-    onError: message => console.error(message),
+    onError: message => logs?.writeStderr(`${message}\n`),
   })
+  const resolveModelRuntime = () => {
+    if (host?.createModelRuntime !== undefined) return host.createModelRuntime(loaded, request)
+    if (host?.modelRuntime !== undefined) return Effect.succeed(host.modelRuntime)
+    return Effect.tryPromise({
+      try: () => loaded.api.ModelRuntime.create({ authPath: globalPiAuthPath() }),
+      catch: toChildError,
+    })
+  }
+  const resolveCodemodeOutputLimit = () => {
+    if (host?.codemode !== undefined) return Effect.succeed(host.codemode.codemodeOutputLimit)
+    const cachedLimit = cachedCodemodeLimits.get(loaded.packageInfo.root)
+    if (cachedLimit !== undefined) return Effect.succeed(cachedLimit)
+    return loadCodemodeOutputLimit(loaded.packageInfo.root).pipe(
+      Effect.tap(factory =>
+        Effect.sync(() => {
+          cachedCodemodeLimits.set(loaded.packageInfo.root, factory)
+        })
+      ),
+      Effect.mapError(toChildError)
+    )
+  }
   const { resources, modelRuntime, compaction, codemodeOutputLimit, webReader } = yield* Effect.all(
     {
       resources: composeResources({
@@ -954,32 +1456,17 @@ const acquireSession = Effect.fn('acquireSession')(function* (
         gitRoot: projectGitRoot,
         profile,
       }).pipe(Effect.mapError(toChildError)),
-      modelRuntime:
-        options.modelRuntime === undefined
-          ? Effect.tryPromise({
-              try: () => loaded.api.ModelRuntime.create({ authPath: globalPiAuthPath() }),
-              catch: toChildError,
-            })
-          : options.modelRuntime(loaded, request),
-      compaction: compactionMod
-        .createBackgroundCompaction(loaded.api, loaded.packageInfo.root, { interactive: false })
-        .pipe(Effect.mapError(toChildError)),
-      codemodeOutputLimit: codemodeMod
-        .loadCodemodeOutputLimit(loaded.packageInfo.root)
-        .pipe(Effect.mapError(toChildError)),
-      webReader: Effect.flatMap(
-        browserOwnerMod.makeSessionRenderer({
-          dataHome: request.dataHome,
-          ensureOwner: requestBrowserOwner(),
-        }),
-        renderer =>
-          webReaderMod.makeWebReader({
-            renderer,
-            ...(options.resolveAddress === undefined
-              ? {}
-              : { resolveAddress: options.resolveAddress }),
-          })
-      ),
+      modelRuntime: resolveModelRuntime(),
+      compaction: createBackgroundCompaction(loaded.api, loaded.packageInfo.root, {
+        interactive: false,
+      }).pipe(Effect.mapError(toChildError)),
+      codemodeOutputLimit: resolveCodemodeOutputLimit(),
+      webReader: makeLazyChildWebReader({
+        dataHome: request.dataHome,
+        ensureOwner: ensureBrowserOwner,
+        ...(host?.resolveAddress === undefined ? {} : { resolveAddress: host.resolveAddress }),
+        readerScope,
+      }),
     },
     { concurrency: 'unbounded' }
   )
@@ -989,7 +1476,12 @@ const acquireSession = Effect.fn('acquireSession')(function* (
       : yield* openChildOrb(loaded.api, request, request.orb, {
           skillPaths: resources.skillPaths,
           commandPrefix: settingsManager.getShellCommandPrefix(),
+          signal,
+          checkWorkspace,
         })
+  const applyShowingOutputLimit = host?.codemode?.showingOutputLimit ?? showingOutputLimit
+  if (signal?.aborted) return yield* new ChildError({ message: RUN_CANCELLED })
+  const providerExtensionsFor = host?.providerExtensions
   const services = yield* Effect.tryPromise({
     try: () =>
       loaded.api.createAgentSessionServices({
@@ -998,9 +1490,32 @@ const acquireSession = Effect.fn('acquireSession')(function* (
         modelRuntime,
         settingsManager,
         resourceLoaderOptions: {
-          additionalSkillPaths: [...resources.skillPaths],
+          noExtensions: true,
+          noThemes: true,
+          noPromptTemplates: true,
           appendSystemPrompt: [resources.guidance, childBrief(request)].filter(Boolean),
-          skillsOverride: base => ({ ...base, skills: assignedSkills(request, base.skills) }),
+          skillsOverride: base => {
+            const prioritized = prioritizeSkills(
+              {
+                loadSkills: loaded.api.loadSkills,
+                cwd: request.cwd,
+                agentDir: globalPiAgentDir(),
+                skillPaths: resources.prioritySkillPaths,
+              },
+              base
+            )
+            return { ...prioritized, skills: assignedSkills(request, prioritized.skills) }
+          },
+          ...(providerExtensionsFor === undefined
+            ? {}
+            : {
+                extensionsOverride: base => {
+                  const extra = providerExtensionsFor(base.runtime)
+                  return extra.length === 0
+                    ? base
+                    : { ...base, extensions: [...base.extensions, ...extra] }
+                },
+              }),
           extensionFactories: [
             { name: 'dev:background-compaction', factory: compaction.factory },
             {
@@ -1008,26 +1523,33 @@ const acquireSession = Effect.fn('acquireSession')(function* (
               factory: childWorkspaceExtension(
                 request.workspace,
                 request.authorityRoot,
-                nativeWrites
+                nativeWrites,
+                checkWorkspace
               ),
             },
-            { name: 'dev:web', factory: webExtensionMod.createWebExtension(webReader).factory },
+            { name: 'dev:web', factory: createWebExtension(webReader).factory },
             {
               name: 'dev:codemode',
-              factory: codemodeMod.showingOutputLimit(
+              factory: applyShowingOutputLimit(
                 loaded.api.createCodemodeExtension({ mode: 'on', models: false })
               ),
             },
             { name: 'dev:codemode-output-limit', factory: codemodeOutputLimit },
-            ...(link === undefined
+            ...(coordinator === undefined
               ? []
-              : [{ name: 'dev:coordinator-wait-guard', factory: coordinatorWaitGuard(link) }]),
+              : [
+                  {
+                    name: 'dev:coordinator-wait-guard',
+                    factory: coordinatorWaitGuard(coordinator),
+                  },
+                ]),
             ...(orb === undefined ? [] : [{ name: 'dev:orb', factory: orb.extensionFactory }]),
           ],
         },
       }),
     catch: toChildError,
   })
+  if (signal?.aborted) return yield* new ChildError({ message: RUN_CANCELLED })
   const startupErrors = services.diagnostics.filter(diagnostic => diagnostic.type === 'error')
   if (startupErrors.length > 0)
     return yield* new ChildError({
@@ -1056,10 +1578,17 @@ const acquireSession = Effect.fn('acquireSession')(function* (
       })
     )
     .pipe(Effect.mapError(toChildError))
+  const tracker = processes ?? makeChildProcessTracker()
   const nativeEditTools =
     request.access === 'read-only' || orb !== undefined
       ? []
       : [
+          loaded.api.defineTool(
+            loaded.api.createBashToolDefinition(request.cwd, {
+              operations: tracker.operations,
+              commandPrefix: settingsManager.getShellCommandPrefix(),
+            })
+          ),
           loaded.api.defineTool(
             loaded.api.createWriteToolDefinition(request.cwd, {
               operations: nativeWrites.writeOperations,
@@ -1073,9 +1602,9 @@ const acquireSession = Effect.fn('acquireSession')(function* (
         ]
   const customTools = [
     ...(request.access === 'read-only'
-      ? [createReviewGitTool(request.cwd, orb?.git ?? localGit)]
+      ? [createReviewGitTool(request.cwd, logs, tracker, orb?.git)]
       : nativeEditTools),
-    ...(link === undefined ? [] : [createCoordinatorWorkTool(link)]),
+    ...(coordinator === undefined ? [] : [createCoordinatorWorkTool(coordinator)]),
   ]
   const tools =
     request.access === 'read-only'
@@ -1083,7 +1612,7 @@ const acquireSession = Effect.fn('acquireSession')(function* (
           ...READ_ONLY_CHILD_TOOLS,
           READ_URL_TOOL,
           CODEMODE_TOOL,
-          ...(link === undefined ? [] : ['work']),
+          ...(coordinator === undefined ? [] : ['work']),
         ]
       : [`+${CODEMODE_TOOL}`]
   const created = yield* Effect.tryPromise({
@@ -1115,7 +1644,7 @@ const acquireSession = Effect.fn('acquireSession')(function* (
     catch: toChildError,
   })
   state.runtime = runtime
-  compactionMod.fenceRuntimeDisposal(runtime)
+  fenceRuntimeDisposal(runtime)
   const { model } = session
   if (!model) return yield* new ChildError({ message: 'Pi did not select a model for this run' })
   const modelText = modelReference(model)
@@ -1166,13 +1695,12 @@ const runSession = Effect.fnUntraced(
     state: ChildState,
     request: ChildRequest,
     send: (message: ChildMessage) => Effect.Effect<void, ChildError>,
+    emit: ChildEmitter,
     options: ChildRunOptions
   ) {
-    const { signal } = options
-    const context = yield* Effect.context()
-    const link = request.coordinate === true ? yield* acquireCoordinatorLink(signal) : undefined
+    const { signal, coordinator } = options
     const resource = yield* Effect.acquireRelease(
-      acquireSession(state, request, options, link),
+      acquireSession(state, request, options),
       acquired => releaseSession(state, acquired, signal)
     )
     state.managed = true
@@ -1187,35 +1715,35 @@ const runSession = Effect.fnUntraced(
       sessionFile: resource.sessionFile,
       resources: resource.resourceContext,
     })
-    const lastProgress = { value: 0 }
-    const emitProgress = Effect.fnUntraced(function* (force: boolean) {
-      const now = force ? 0 : yield* Clock.currentTimeMillis
-      if (!force && now - lastProgress.value < PROGRESS_INTERVAL_MS) return
-      if (!force) lastProgress.value = now
-      const current = telemetry(resource.session)
-      state.telemetry = current
-      yield* send({ type: 'progress', usage: current.usage, context: current.context })
-    })
-    yield* Effect.acquireRelease(
-      Effect.sync(() =>
-        resource.session.subscribe(event => {
-          if (event.type !== 'turn_end') return
-          void Effect.runPromiseWith(context)(emitProgress(false)).catch(() => {})
-        })
-      ),
-      cleanup => Effect.sync(cleanup)
-    )
+    const safeEmit = (message: ChildMessage): void => {
+      try {
+        emit(message)
+      } catch {}
+    }
+    let lastProgress = 0
     const activity = makeActivitySender(level => {
-      void Effect.runPromiseWith(context)(send({ type: 'activity', ...level })).catch(() => {})
+      safeEmit({ type: 'activity', ...level })
     })
     let observed = initialActivity
     yield* Effect.acquireRelease(
       Effect.sync(() =>
         resource.session.subscribe(event => {
+          if (event.type === 'turn_end') {
+            const now = Date.now()
+            if (now - lastProgress >= PROGRESS_INTERVAL_MS) {
+              lastProgress = now
+              try {
+                const current = telemetry(resource.session)
+                state.telemetry = current
+                safeEmit({ type: 'progress', usage: current.usage, context: current.context })
+              } catch {}
+            }
+          }
           const next = reduceActivity(observed, event)
-          if (next === observed) return
-          observed = next
-          activity.offer(liveLevel(next))
+          if (next !== observed) {
+            observed = next
+            activity.offer(liveLevel(next))
+          }
         })
       ),
       cleanup =>
@@ -1240,22 +1768,28 @@ const runSession = Effect.fnUntraced(
       return yield* new ChildError({
         message: `Pi did not expand the invocation of skill "${initialPrompt.skill.name}"`,
       })
-    if (link !== undefined)
+    if (coordinator !== undefined)
       yield* coordinate(
         resource.session,
-        link,
+        coordinator,
         () => signal?.aborted === true || turnFailed(resource.session)
       ).pipe(Effect.mapError(toChildError))
     if (signal?.aborted) return yield* new ChildError({ message: RUN_CANCELLED })
     const outcome = finalAssistantOutcome(resource.session)
     state.telemetry = telemetry(resource.session)
     if (resource.returnWork === undefined) return outcome
-    const returned = yield* checkChildWorkspace(request.workspace, 'write').pipe(
+    if (signal?.aborted) return yield* new ChildError({ message: RUN_CANCELLED })
+    const runReturn = options.checkWorkspace('write').pipe(
       Effect.andThen(resource.returnWork),
       Effect.catch(error =>
         Effect.succeed<OrbReturn>({ kind: 'failed', reason: errorMessage(error) })
       )
     )
+    const returned =
+      signal === undefined
+        ? yield* runReturn
+        : yield* Effect.raceFirst(runReturn, awaitAbort(signal))
+    if (signal?.aborted) return yield* new ChildError({ message: RUN_CANCELLED })
     state.orbReturn = returned
     return returned.kind === 'failed' && outcome.error === undefined
       ? { ...outcome, error: `The return from the orb failed: ${returned.reason}` }
@@ -1284,23 +1818,22 @@ function childResult(state: ChildState, text: string, error?: string): ChildResu
   }
 }
 
-const runPiChild = Effect.fn('runPiChild')(function* (
+export const runPiChild = Effect.fn('runPiChild')(function* (
   rawRequest: unknown,
   emit: ChildEmitter,
-  options: ChildRunOptions = {}
+  options: ChildRunOptions
 ) {
-  const send = serialEmitter(emit)
+  const send = syncEmitter(emit)
   const state: ChildState = { managed: false }
   const attempt = yield* Effect.result(
     Effect.gen(function* () {
-      const request = yield* validateRequest(rawRequest)
+      const request = yield* validateRequest(rawRequest, options.checkWorkspace, options.signal)
       state.request = request
-      return yield* Effect.result(runSession(state, request, send, options))
+      return yield* Effect.result(runSession(state, request, send, emit, options))
     })
   )
 
   let result: ChildResultMessage
-  let exitCode = 1
   if (attempt._tag === 'Failure') {
     const cancelled = options.signal?.aborted === true
     result = childResult(state, '', cancelled ? RUN_CANCELLED : errorMessage(attempt.failure))
@@ -1315,7 +1848,6 @@ const runPiChild = Effect.fn('runPiChild')(function* (
     const outcome = attempt.success.success
     if (outcome.error !== undefined) {
       result = childResult(state, outcome.text, outcome.error)
-      exitCode = 1
     } else if (state.shutdownError) {
       result = childResult(
         state,
@@ -1324,97 +1856,7 @@ const runPiChild = Effect.fn('runPiChild')(function* (
       )
     } else {
       result = childResult(state, outcome.text)
-      exitCode = 0
     }
   }
   yield* send(result)
-  return exitCode
 })
-
-function sendIpc(message: ChildMessage): Promise<void> {
-  return new Promise(resolve => {
-    if (typeof process.send !== 'function' || !process.connected) {
-      resolve()
-      return
-    }
-    try {
-      process.send(message, () => resolve())
-    } catch {
-      resolve()
-    }
-  })
-}
-
-const IpcMessage = Schema.Union([
-  Schema.Struct({ type: Schema.Literal('cancel') }),
-  Schema.Struct({ type: Schema.Literal('start'), request: Schema.optional(Schema.Unknown) }),
-])
-const decodeIpcMessage = Schema.decodeUnknownOption(IpcMessage)
-
-export function serveChild(options: ChildServeOptions = {}): void {
-  if (typeof process.send !== 'function') {
-    console.error('The agent process must be forked with an IPC channel')
-    process.exitCode = 2
-    return
-  }
-  let controller: AbortController | undefined
-  let started = false
-  let closing = false
-  let pendingAbort = false
-  const abort = () => {
-    pendingAbort = true
-    controller?.abort()
-    if (!started) {
-      closing = true
-      if (process.connected) process.disconnect?.()
-      process.exitCode = 0
-    }
-  }
-  process.on('SIGTERM', abort)
-  process.on('SIGINT', abort)
-  process.on('disconnect', abort)
-  process.on('message', (rawMessage: unknown) => {
-    const decoded = decodeIpcMessage(rawMessage)
-    if (Option.isNone(decoded)) return
-    const message = decoded.value
-    if (message.type === 'cancel') {
-      abort()
-      return
-    }
-    if (started || closing) return
-    started = true
-    controller = new AbortController()
-    if (pendingAbort) controller.abort()
-    const program = runPiChild(message.request, sendIpc, {
-      ...options,
-      signal: controller.signal,
-    }).pipe(Effect.provide(NodeServices.layer))
-    void Effect.runPromise(program)
-      .catch((error: unknown) => {
-        console.error(errorMessage(error))
-        return 1
-      })
-      .then(exitCode => {
-        closing = true
-        if (process.connected) process.disconnect?.()
-        process.exitCode = exitCode ?? 1
-      })
-  })
-}
-
-if (isMainEntry('pi-child')) {
-  const standby = process.env.DEV_WORK_STANDBY === '1'
-  delete process.env.DEV_WORK_STANDBY
-  if (
-    standby ||
-    (process.env.DEV_PI_RELEASE !== undefined && process.env.DEV_PI_RELEASE.length > 0)
-  ) {
-    preloadedPi = Effect.runPromise(loadPi.pipe(Effect.provide(NodeServices.layer)))
-    void preloadedPi.catch(() => {})
-  }
-  if (standby) {
-    preloadedModules = loadChildModulesPromise()
-    void preloadedModules.catch(() => {})
-  }
-  serveChild()
-}

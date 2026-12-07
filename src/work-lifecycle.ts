@@ -47,21 +47,23 @@ export interface AttemptLifecycle {
   readonly token: AttemptLifecycleToken
   readonly snapshot: () => AttemptRecord
   readonly state: () => AttemptState
+  readonly status: () => AttemptRecord['status']
   readonly isActive: () => boolean
+  readonly isWaiting: () => boolean
   readonly isUnknown: () => boolean
   readonly isTerminal: () => boolean
   readonly hasExited: () => boolean
   readonly hasResult: () => boolean
   readonly cancelRequested: () => boolean
+  readonly cancelReason: () => string | undefined
+  readonly error: () => string | undefined
   readonly pid: () => number | undefined
+  readonly sameProcesses: (processes: readonly ProcessObservation[]) => boolean
   readonly knownProcesses: () => readonly ProcessObservation[]
   readonly rootProcess: () => ProcessObservation | undefined
   readonly transition: {
-    readonly spawn: (
-      token: AttemptLifecycleToken,
-      pid: number,
-      provisioning?: AttemptOrb
-    ) => LifecycleTransition
+    readonly spawn: (token: AttemptLifecycleToken, pid: number) => LifecycleTransition
+    readonly start: (token: AttemptLifecycleToken, provisioning?: AttemptOrb) => LifecycleTransition
     readonly provisioned: (token: AttemptLifecycleToken, orb: AttemptOrb) => LifecycleTransition
     readonly orb: (token: AttemptLifecycleToken, orb: AttemptOrb) => LifecycleTransition
     readonly progress: (
@@ -73,13 +75,12 @@ export interface AttemptLifecycle {
       facts: AttemptResultFacts
     ) => LifecycleTransition
     readonly processError: (token: AttemptLifecycleToken, message: string) => LifecycleTransition
-    readonly protocolError: (token: AttemptLifecycleToken, message: string) => LifecycleTransition
-    readonly rejectedMessage: (token: AttemptLifecycleToken, message: string) => LifecycleTransition
     readonly exit: (
       token: AttemptLifecycleToken,
       code: number | null,
       signal: NodeJS.Signals | null
     ) => LifecycleTransition
+    readonly finishRun: (token: AttemptLifecycleToken) => LifecycleTransition
     readonly processes: (
       token: AttemptLifecycleToken,
       processes: readonly ProcessObservation[]
@@ -167,7 +168,7 @@ const makePhase = (record: AttemptRecord): AttemptState => {
   }
 }
 
-const phaseOf = (phase: AttemptState): AttemptState => structuredClone(phase)
+const phaseOf = (phase: AttemptState): AttemptState => ({ ...phase })
 
 const recordOf = (state: MutableAttemptState): AttemptRecord => {
   const record = structuredClone(state.record)
@@ -181,16 +182,31 @@ const recordOf = (state: MutableAttemptState): AttemptRecord => {
   }
 }
 
+const statusOf = (phase: AttemptState): AttemptRecord['status'] => {
+  switch (phase._tag) {
+    case 'active':
+      return phase.status
+    case 'unknown':
+      return 'unknown'
+    case 'terminal':
+      return phase.status
+  }
+}
+
+const cloneValue = <T>(value: T): T =>
+  typeof value === 'object' && value !== null ? structuredClone(value) : value
+
 const resultOf = (
   state: MutableAttemptState,
   accepted: boolean,
   changed: boolean,
+  cachedSnapshot?: AttemptRecord,
   resultText?: string,
   quotaExhausted?: boolean
 ): LifecycleTransition => ({
   accepted,
   changed,
-  snapshot: recordOf(state),
+  snapshot: cachedSnapshot ?? recordOf(state),
   state: phaseOf(state.phase),
   ...(resultText === undefined ? {} : { resultText }),
   ...(quotaExhausted === undefined ? {} : { quotaExhausted }),
@@ -213,6 +229,11 @@ const makeLifecycle = (initial: AttemptRecord): AttemptLifecycle => {
     resultReceived: initial.kind === 'process' || initial.status === 'completed',
   }
 
+  let cachedSnapshot: AttemptRecord | undefined
+  const currentSnapshot = (): AttemptRecord => {
+    cachedSnapshot ??= recordOf(state)
+    return cachedSnapshot
+  }
   const accepts = (eventToken: AttemptLifecycleToken): boolean => sameToken(token, eventToken)
   const active = (eventToken: AttemptLifecycleToken): boolean =>
     accepts(eventToken) && state.phase._tag === 'active'
@@ -220,13 +241,25 @@ const makeLifecycle = (initial: AttemptRecord): AttemptLifecycle => {
     accepts(eventToken) && state.phase._tag !== 'terminal'
   const changed = (mutate: () => boolean): LifecycleTransition => {
     const didChange = mutate()
-    if (didChange) state.record.revision = nextRevision(state.record.revision)
-    return resultOf(state, true, didChange)
+    if (didChange) {
+      state.record.revision = nextRevision(state.record.revision)
+      cachedSnapshot = undefined
+    }
+    return resultOf(state, true, didChange, didChange ? undefined : currentSnapshot())
   }
-  const rejected = (): LifecycleTransition => resultOf(state, false, false)
+  const rejected = (): LifecycleTransition => resultOf(state, false, false, currentSnapshot())
   const put = <K extends keyof AttemptFacts>(key: K, value: AttemptFacts[K]): boolean => {
-    if (isDeepStrictEqual(state.record[key], value)) return false
-    state.record[key] = structuredClone(value)
+    const existing = state.record[key]
+    if (existing === value) return false
+    if (
+      typeof existing === 'object' &&
+      existing !== null &&
+      typeof value === 'object' &&
+      value !== null &&
+      isDeepStrictEqual(existing, value)
+    )
+      return false
+    state.record[key] = cloneValue(value)
     return true
   }
   const applyProgress = (facts: AttemptProgressFacts): boolean => {
@@ -242,16 +275,23 @@ const makeLifecycle = (initial: AttemptRecord): AttemptLifecycle => {
   }
 
   const transition = {
-    spawn(
-      eventToken: AttemptLifecycleToken,
-      pid: number,
-      provisioning?: AttemptOrb
-    ): LifecycleTransition {
+    spawn(eventToken: AttemptLifecycleToken, pid: number): LifecycleTransition {
       if (!active(eventToken) || state.record.cancelRequestedAt !== undefined) return rejected()
       return changed(() => {
         let didChange = false
         didChange = put('pid', pid) || didChange
         if (state.root === undefined) state.root = { pid, parent: 0, group: pid, birth: undefined }
+        if (state.phase._tag === 'active' && state.phase.status !== 'running') {
+          state.phase = activeAttemptState('running')
+          didChange = true
+        }
+        return didChange
+      })
+    },
+    start(eventToken: AttemptLifecycleToken, provisioning?: AttemptOrb): LifecycleTransition {
+      if (!active(eventToken) || state.record.cancelRequestedAt !== undefined) return rejected()
+      return changed(() => {
+        let didChange = false
         const status = provisioning === undefined ? 'running' : 'provisioning'
         if (provisioning !== undefined) didChange = put('orb', provisioning) || didChange
         if (state.phase._tag === 'active' && state.phase.status !== status) {
@@ -310,18 +350,6 @@ const makeLifecycle = (initial: AttemptRecord): AttemptLifecycle => {
       if (!active(eventToken)) return rejected()
       return changed(() => put('error', message))
     },
-    protocolError(eventToken: AttemptLifecycleToken, message: string): LifecycleTransition {
-      if (!active(eventToken)) return rejected()
-      return changed(() => put('protocolError', message))
-    },
-    rejectedMessage(eventToken: AttemptLifecycleToken, message: string): LifecycleTransition {
-      if (!active(eventToken)) return rejected()
-      return changed(() => {
-        let didChange = put('protocolError', message)
-        didChange = put('error', `Rejected agent message: ${message}`) || didChange
-        return didChange
-      })
-    },
     exit(
       eventToken: AttemptLifecycleToken,
       code: number | null,
@@ -332,6 +360,13 @@ const makeLifecycle = (initial: AttemptRecord): AttemptLifecycle => {
         state.exited = true
         put('exitCode', code)
         put('signal', signal)
+        return true
+      })
+    },
+    finishRun(eventToken: AttemptLifecycleToken): LifecycleTransition {
+      if (!active(eventToken) || state.exited) return rejected()
+      return changed(() => {
+        state.exited = true
         return true
       })
     },
@@ -398,16 +433,15 @@ const makeLifecycle = (initial: AttemptRecord): AttemptLifecycle => {
       const cleanupBlocked =
         state.record.cleanupError !== undefined || facts.cleanupError !== undefined
       let terminalStatus: 'completed' | 'failed' | 'cancelled' = 'failed'
-      if (
-        typeof exitCode === 'number' &&
-        state.record.signal === null &&
-        state.record.error === undefined &&
-        (state.record.kind === 'process' || (exitCode === 0 && state.resultReceived))
-      )
-        terminalStatus = 'completed'
+      const succeeded =
+        state.record.kind === 'process'
+          ? typeof exitCode === 'number' &&
+            state.record.signal === null &&
+            state.record.error === undefined
+          : state.exited && state.resultReceived && state.record.error === undefined
+      if (succeeded) terminalStatus = 'completed'
       if (
         state.record.cancelRequestedAt !== undefined &&
-        state.record.protocolError === undefined &&
         state.record.persistenceError === undefined &&
         state.record.cancelReason !== 'launch failed'
       )
@@ -452,13 +486,18 @@ const makeLifecycle = (initial: AttemptRecord): AttemptLifecycle => {
     token,
     snapshot: () => recordOf(state),
     state: () => phaseOf(state.phase),
+    status: () => statusOf(state.phase),
     isActive: () => state.phase._tag === 'active',
+    isWaiting: () => state.phase._tag === 'active' && state.phase.status === 'waiting',
     isUnknown: () => state.phase._tag === 'unknown',
     isTerminal: () => state.phase._tag === 'terminal',
     hasExited: () => state.exited,
     hasResult: () => state.resultReceived,
     cancelRequested: () => state.record.cancelRequestedAt !== undefined,
+    cancelReason: () => state.record.cancelReason,
+    error: () => state.record.error,
     pid: () => state.record.pid,
+    sameProcesses: processes => sameProcesses(state.known, processes),
     knownProcesses: () =>
       state.known.map(({ pid, parent, group, birth }) => ({ pid, parent, group, birth })),
     rootProcess: () => (state.root === undefined ? undefined : { ...state.root }),

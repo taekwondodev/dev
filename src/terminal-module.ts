@@ -8,7 +8,12 @@ import { INSTALLATION_ROOT } from './installation-root.ts'
 
 export type TerminalModule = Pick<
   typeof PiTui,
-  'ProcessTerminal' | 'getCapabilities' | 'getCellDimensions' | 'allocateImageId'
+  | 'ProcessTerminal'
+  | 'Spacer'
+  | 'getCapabilities'
+  | 'getCellDimensions'
+  | 'allocateImageId'
+  | 'wrapTextWithAnsi'
 >
 
 export const TERMINAL_MODULE_REQUEST = 'dev/terminal-module'

@@ -166,6 +166,7 @@ const attachment: WorkspaceAttachment = {
     selections.push(selection)
     return Effect.fail(refused)
   },
+  isolate: () => Effect.fail(refused),
   reportExecution: () => Effect.succeed({}),
   handoff: () => Effect.void,
   withdrawOrbPresence: () => Effect.fail(refused),

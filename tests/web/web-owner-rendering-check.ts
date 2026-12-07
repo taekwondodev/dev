@@ -62,6 +62,8 @@ const admin = makeBrowserAdmin(profileOptions)
 const queuedRenders = async (): Promise<number> => (await activityOf(admin)).queued
 const { claim, passed } = makeClaims(180_000)
 
+selectOwnerFixture({ ...baseFixture, browserIdleMs: 1500, controlHandshakeTimeoutMs: 600 })
+
 try {
   if (chrome === undefined) {
     await claim(
@@ -216,7 +218,7 @@ try {
           const replies: string[] = []
           let received = Buffer.alloc(0)
           const socket = createConnection({ path: published.socket }, () => {
-            writes.forEach((part, index) => setTimeout(() => socket.write(part), index * 40))
+            writes.forEach((part, index) => setTimeout(() => socket.write(part), index * 15))
           })
           socket.on('data', (chunk: Buffer) => {
             received = Buffer.concat([received, chunk])
@@ -348,7 +350,7 @@ try {
           socket.once('close', () => resolve(Date.now() - started))
           socket.once('error', reject)
         })
-        assert.ok(closedAt >= 9000 && closedAt < 15_000, `dropped after ${closedAt} ms`)
+        assert.ok(closedAt >= 500 && closedAt < 3000, `dropped after ${closedAt} ms`)
         const malformedClosedAt = await new Promise<number>((resolve, reject) => {
           const started = Date.now()
           const socket = createConnection({ path: published.socket }, () => {
@@ -411,6 +413,11 @@ try {
         const busy = await openRenderer(dataHome, newScope(), failures)
         const pending = Effect.runFork(busy.render(`${origin}/slow.html?m=BUSY`, MAX_HTML))
         await renderInFlight(admin)
+        await waitUntil(
+          'Chrome to request the slow page before revoking',
+          () => seen.includes('/slow.html?BUSY'),
+          Boolean
+        )
         const kept = await Effect.runPromise(admin.revoke(Duration.millis(600)))
         assert.equal(kept.kind, 'kept-live')
         assert.ok(existsSync(copyDir), 'the live copy was not deleted')
@@ -528,7 +535,7 @@ try {
         const graceLocator = join(graceHome, 'browser', 'owner.json')
         const graceCopyDir = join(graceHome, 'browser', 'user-data')
         const graceProfile = makeProfileOptions(graceHome)
-        selectOwnerFixture({ ...baseFixture, emptyOwnerGraceMs: 2500 })
+        selectOwnerFixture({ ...baseFixture, emptyOwnerGraceMs: 800 })
         try {
           const first = await openRenderer(graceHome, newScope(), failures)
           const pageOne = await Effect.runPromise(

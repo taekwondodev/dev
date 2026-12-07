@@ -21,14 +21,7 @@ import {
   type WorkspaceBinding,
   type WorkspaceOrigin,
 } from './workspace-domain.ts'
-import { canonicalGitWorkspace, type GitWorkspace } from './workspace-git.ts'
-import {
-  FileIdentitySchema,
-  InodeSchema,
-  VolumeUuidSchema,
-  observePhysicalIdentities,
-  type FileIdentity,
-} from './workspace-identity.ts'
+import { canonicalGitWorkspace, readDirectHeadCommit, type GitWorkspace } from './workspace-git.ts'
 import { canonicalPathSlot } from './workspace-paths.ts'
 import {
   encode,
@@ -55,8 +48,6 @@ const TaskSchema = Schema.Struct({
 export const RepositoryCatalogSchema = Schema.Struct({
   id: WorkspaceId,
   commonPath: Schema.NonEmptyString,
-  volumeUuid: VolumeUuidSchema,
-  inode: InodeSchema,
   objectFormat: Schema.NonEmptyString,
   state: Schema.Literals(['provisioning', 'ready']),
   provisionId: WorkspaceId,
@@ -67,11 +58,8 @@ const WorkspaceSchema = Schema.Struct({
   repositoryId: WorkspaceId,
   path: Schema.NonEmptyString,
   pathKey: Schema.NonEmptyString,
-  physical: FileIdentitySchema,
   gitAdminPath: Schema.NonEmptyString,
-  gitAdmin: FileIdentitySchema,
   commonPath: Schema.NonEmptyString,
-  common: FileIdentitySchema,
   objectFormat: Schema.NonEmptyString,
   origin: WorkspaceOriginSchema,
 
@@ -159,7 +147,11 @@ const TransitionOperationSchema = Schema.Union([
   Schema.Struct({
     ...TransitionOperationFields,
     kind: Schema.Literal('handoff'),
-    reason: Schema.Literals(['isolate-contended-writer', 'explicit-task-resume']),
+    reason: Schema.Literals([
+      'isolate-contended-writer',
+      'explicit-task-resume',
+      'explicit-isolation',
+    ]),
   }),
 ])
 const ReleaseOperationSchema = Schema.Struct({
@@ -196,9 +188,6 @@ export const operationRevision = (operation: OperationRecord): number =>
     : operation.expectedBindingRevision
 const OPEN_PHASES = "('intent','started','unknown','review-required')"
 
-export const sameIdentity = (left: FileIdentity, right: FileIdentity): boolean =>
-  left.volumeUuid === right.volumeUuid && left.inode === right.inode
-
 export const getTask = (db: DatabaseSync, id: string): TaskRecord | undefined => {
   const row = first(db, 'SELECT id, revision, payload FROM tasks WHERE id=?', id)
   if (row === undefined) return undefined
@@ -221,16 +210,12 @@ export const saveTask = (db: DatabaseSync, value: TaskRecord): void => {
   ).run(value.revision, encode(value), value.id, value.revision - 1)
   if (Number(result.changes) !== 1) requireReview(`Task record changed concurrently: ${value.id}`)
 }
-export const getWorkspace = (db: DatabaseSync, id: string): WorkspaceRecord | undefined => {
-  const row = first(
-    db,
-    'SELECT id, path_key, path, origin, status, revision, payload FROM workspaces WHERE id=?',
-    id
-  )
-  if (row === undefined) return undefined
+const WORKSPACE_ROW = 'SELECT id, path_key, path, origin, status, revision, payload FROM workspaces'
+const recordedWorkspace = (row: SqlRow): WorkspaceRecord => {
+  const id = textField(row, 'id')
   const value = parseRecord(WorkspaceSchema, row.payload, `checkout ${id}`)
   if (
-    value.id !== textField(row, 'id') ||
+    value.id !== id ||
     value.path !== textField(row, 'path') ||
     value.pathKey !== textField(row, 'path_key') ||
     value.origin !== textField(row, 'origin') ||
@@ -240,9 +225,13 @@ export const getWorkspace = (db: DatabaseSync, id: string): WorkspaceRecord | un
     requireReview(`Saved checkout data is inconsistent: ${id}`)
   return value
 }
+export const getWorkspace = (db: DatabaseSync, id: string): WorkspaceRecord | undefined => {
+  const row = first(db, `${WORKSPACE_ROW} WHERE id=?`, id)
+  return row === undefined ? undefined : recordedWorkspace(row)
+}
 export const getWorkspaceByPath = (db: DatabaseSync, path: string): WorkspaceRecord | undefined => {
-  const row = first(db, 'SELECT id FROM workspaces WHERE path_key=?', hash(canonicalPathSlot(path)))
-  return row === undefined ? undefined : getWorkspace(db, textField(row, 'id'))
+  const row = first(db, `${WORKSPACE_ROW} WHERE path_key=?`, hash(canonicalPathSlot(path)))
+  return row === undefined ? undefined : recordedWorkspace(row)
 }
 export const putWorkspace = (db: DatabaseSync, value: WorkspaceRecord): void => {
   statement(
@@ -258,23 +247,13 @@ export const putWorkspace = (db: DatabaseSync, value: WorkspaceRecord): void => 
     encode(value)
   )
 }
-export const getReservation = (
-  db: DatabaseSync,
-  workspaceIdValue: string
-): ReservationRecord | undefined => {
-  const row = first(
-    db,
-    'SELECT id,workspace_id,task_id,acquisition_id,revision,payload FROM reservations WHERE workspace_id=?',
-    workspaceIdValue
-  )
-  if (row === undefined) return undefined
-  const value = parseRecord(
-    ReservationSchema,
-    row.payload,
-    `kept-checkout record ${textField(row, 'id')}`
-  )
+const RESERVATION_ROW =
+  'SELECT id,workspace_id,task_id,acquisition_id,revision,payload FROM reservations'
+const recordedReservation = (row: SqlRow): ReservationRecord => {
+  const id = textField(row, 'id')
+  const value = parseRecord(ReservationSchema, row.payload, `kept-checkout record ${id}`)
   if (
-    value.id !== textField(row, 'id') ||
+    value.id !== id ||
     value.workspaceId !== textField(row, 'workspace_id') ||
     value.taskId !== textField(row, 'task_id') ||
     (value.acquisitionId ?? null) !== (row.acquisition_id ?? null) ||
@@ -283,9 +262,16 @@ export const getReservation = (
     requireReview(`Saved checkout hold is inconsistent: ${value.id}`)
   return value
 }
+export const getReservation = (
+  db: DatabaseSync,
+  workspaceIdValue: string
+): ReservationRecord | undefined => {
+  const row = first(db, `${RESERVATION_ROW} WHERE workspace_id=?`, workspaceIdValue)
+  return row === undefined ? undefined : recordedReservation(row)
+}
 export const getReservationById = (db: DatabaseSync, id: string): ReservationRecord | undefined => {
-  const row = first(db, 'SELECT workspace_id FROM reservations WHERE id=?', id)
-  return row === undefined ? undefined : getReservation(db, textField(row, 'workspace_id'))
+  const row = first(db, `${RESERVATION_ROW} WHERE id=?`, id)
+  return row === undefined ? undefined : recordedReservation(row)
 }
 export const putReservation = (db: DatabaseSync, value: ReservationRecord): void => {
   statement(
@@ -446,11 +432,16 @@ export const putUse = (db: DatabaseSync, value: UseRecord): void => {
     encode(value)
   )
 }
-export const saveUse = (db: DatabaseSync, value: UseRecord): void => {
-  const stored = getUse(db, value.id)
+export const saveUse = (
+  db: DatabaseSync,
+  value: UseRecord,
+  knownStored?: UseRecord,
+  dependentsChecked = false
+): void => {
+  const stored = knownStored ?? getUse(db, value.id)
   if (stored?.stage === 'unknown' && value.stage !== 'unknown')
     requireReview(`Dev cannot confirm checkout use ${value.id} ended; recovery needed`)
-  if (value.stage === 'quiescent')
+  if (value.stage === 'quiescent' && !dependentsChecked)
     assertNoActiveDependentUseInDb(
       db,
       value.id,
@@ -649,11 +640,8 @@ export const makeWorkspaceRecord = (
   repositoryId,
   path: git.path,
   pathKey: hash(git.path),
-  physical: git.identity,
   gitAdminPath: git.gitAdminPath,
-  gitAdmin: git.gitAdminIdentity,
   commonPath: git.commonPath,
-  common: git.commonIdentity,
   objectFormat: git.objectFormat,
   origin,
   status: 'ready',
@@ -668,11 +656,8 @@ export const matchesGitWorkspaceIdentity = (
   git: GitWorkspaceIdentity
 ): boolean =>
   record.path === git.path &&
-  sameIdentity(record.physical, git.identity) &&
   record.gitAdminPath === git.gitAdminPath &&
-  sameIdentity(record.gitAdmin, git.gitAdminIdentity) &&
   record.commonPath === git.commonPath &&
-  sameIdentity(record.common, git.commonIdentity) &&
   record.objectFormat === git.objectFormat
 
 export const matchesGitWorkspace = (record: WorkspaceRecord, git: GitWorkspace): boolean =>
@@ -695,53 +680,66 @@ const rememberConfigStamp = (record: WorkspaceRecord): void => {
   verifiedConfigStamps.set(record.commonPath, `${record.objectFormat}\0${configStamp}`)
 }
 
-const fastVerifyWorkspaceIdentity = (record: WorkspaceRecord): GitWorkspaceIdentity | undefined => {
-  const configStamp = native().verifyGitWorkspaceLinks(
-    record.path,
-    record.commonPath,
-    record.gitAdminPath
-  )
-  if (configStamp === null) return undefined
-  if (verifiedConfigStamps.get(record.commonPath) !== `${record.objectFormat}\0${configStamp}`)
-    return undefined
-  let observed
-  try {
-    observed = observePhysicalIdentities([record.path, record.commonPath, record.gitAdminPath])
-  } catch (cause) {
-    return requireReview(`Cannot verify checkout ${record.path}: ${errorText(cause)}`)
-  }
-  const [physical, commonPhysical, adminPhysical] = observed
-  if (physical === undefined || commonPhysical === undefined || adminPhysical === undefined)
-    return requireReview(`Cannot verify checkout ${record.path}`)
-  if (
-    !sameIdentity(record.physical, physical.identity) ||
-    !sameIdentity(record.common, commonPhysical.identity) ||
-    !sameIdentity(record.gitAdmin, adminPhysical.identity)
-  )
-    return requireReview(`Checkout path or Git identity was replaced: ${record.path}`)
+export const hasVerifiedConfigStamp = (commonPath: string, objectFormat: string): boolean => {
+  const known = verifiedConfigStamps.get(commonPath)
+  return known !== undefined && known.startsWith(`${objectFormat}\0`)
+}
+
+export const matchesVerifiedConfigStamp = (
+  path: string,
+  commonPath: string,
+  gitAdminPath: string,
+  objectFormat: string
+): boolean => {
+  const known = verifiedConfigStamps.get(commonPath)
+  if (known === undefined || !known.startsWith(`${objectFormat}\0`)) return false
+  const configStamp = native().verifyGitWorkspaceLinks(path, commonPath, gitAdminPath)
+  return configStamp !== null && known === `${objectFormat}\0${configStamp}`
+}
+
+const fastVerifyWorkspaceIdentity = (
+  record: WorkspaceRecord,
+  verifyLinks?: (record: WorkspaceRecord) => boolean
+): GitWorkspaceIdentity | undefined => {
+  const verified =
+    verifyLinks === undefined
+      ? matchesVerifiedConfigStamp(
+          record.path,
+          record.commonPath,
+          record.gitAdminPath,
+          record.objectFormat
+        )
+      : verifyLinks(record)
+  if (!verified) return undefined
   return {
     path: record.path,
-    identity: physical.identity,
-    identityDevice: physical.device,
     commonPath: record.commonPath,
-    commonIdentity: commonPhysical.identity,
-    commonDevice: commonPhysical.device,
     gitAdminPath: record.gitAdminPath,
-    gitAdminIdentity: adminPhysical.identity,
-    gitAdminDevice: adminPhysical.device,
     objectFormat: record.objectFormat,
   }
 }
 
+const matchesObjectFormatLength = (objectFormat: string, sha: string): boolean =>
+  (objectFormat === 'sha1' && sha.length === 40) || (objectFormat === 'sha256' && sha.length === 64)
+
 export const validateWorkspacePath = (
   record: WorkspaceRecord,
-  observed?: GitWorkspace
+  observed?: GitWorkspace,
+  verifyLinks?: (record: WorkspaceRecord) => boolean
 ): GitWorkspace => {
   if (record.status === 'removed')
     return requireReview(
       `Checkout was removed${record.removalOperationId === undefined ? '' : ` by release ${record.removalOperationId}`} and is not recreated: ${record.path}`
     )
   if (record.status !== 'ready') return requireReview(unfinishedWorktreeCreationText(record.path))
+  if (observed === undefined) {
+    const fast = fastVerifyWorkspaceIdentity(record, verifyLinks)
+    if (fast !== undefined) {
+      const head = readDirectHeadCommit(record.path, record.gitAdminPath, record.commonPath)
+      if (head !== undefined && matchesObjectFormatLength(record.objectFormat, head))
+        return { ...fast, head }
+    }
+  }
   let actual: GitWorkspace
   try {
     actual = observed ?? canonicalGitWorkspace(record.path)

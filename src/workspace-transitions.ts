@@ -1,4 +1,4 @@
-import { currentSource, validateGrant } from './workspace-admission.ts'
+import { currentSourceIdentity, validateGrant } from './workspace-admission.ts'
 import {
   toGrant,
   inDb,
@@ -28,6 +28,7 @@ import {
   type WorkspaceSelection,
 } from './workspace-domain.ts'
 import { acquirePathGates, releaseGates } from './workspace-gates.ts'
+import { checkoutHead } from './workspace-git.ts'
 import {
   assertNoUnresolvedRelease,
   getReservation,
@@ -86,7 +87,8 @@ export const selectWorkspace = (
   assertNoLiveExecution(authority, state, state.binding, 'switched')
   const target = resolveSelection(authority, selection)
   validateWorkspaceIdentity(authority, target.workspace)
-  const source = currentSource(authority, state)
+  const source = currentSourceIdentity(authority, state)
+  const targetHead = checkoutHead(target.workspace.path, target.workspace.gitAdminPath)
   if (
     source.repo === target.repo &&
     source.workspace.id === target.workspace.id &&
@@ -99,6 +101,7 @@ export const selectWorkspace = (
         from: toBinding(state.binding),
         target: current,
         reason: 'This conversation already uses the selected checkout.',
+        ...(targetHead === undefined ? {} : { head: targetHead }),
       }
   }
   const targetUses = inDb(authority, target.repo, db => getActiveUseRows(db, target.workspace.id))
@@ -162,6 +165,7 @@ export const selectWorkspace = (
     from: toBinding(state.binding),
     target: grant,
     reason: 'Using the selected checkout and its files. Nothing is copied',
+    ...(targetHead === undefined ? {} : { head: targetHead }),
   }
   const targetLease: GrantLease = {
     grant,
@@ -481,16 +485,6 @@ const finishConfirmed = (
     if (lease.gates !== undefined) {
       releaseGates(lease.gates)
       lease.gates = undefined
-    }
-  }
-  for (let index = state.extraGates.length - 1; index >= 0; index--) {
-    const held = state.extraGates[index]
-    if (
-      held?.workspaceId === sourceWorkspaceId &&
-      held.repositoryId === pending.sourceRepositoryId
-    ) {
-      releaseGates(held.gates)
-      state.extraGates.splice(index, 1)
     }
   }
   state.binding = confirmedBinding

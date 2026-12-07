@@ -112,7 +112,7 @@ export const makeWorkspaceLifecycle = Effect.fnUntraced(function* (options?: {
     for (const request of pending.values()) Deferred.doneUnsafe(request.result, Exit.fail(cause))
     pending.clear()
     callbacks.clear()
-    void worker.terminate()
+    void worker.terminate().catch(() => undefined)
   }
 
   const sendToWorker = worker.postMessage.bind(worker)
@@ -345,6 +345,14 @@ export const makeWorkspaceLifecycle = Effect.fnUntraced(function* (options?: {
       authorizeWriter: (operation, paused) =>
         open(request({ op: 'authorize-writer', attachmentId, operation, paused })),
       select: selection => open(request({ op: 'select', attachmentId, selection })),
+      isolate: target =>
+        open(
+          request({
+            op: 'isolate',
+            attachmentId,
+            ...(target === undefined ? {} : { target }),
+          })
+        ),
       reportExecution: (grant, fact) =>
         open(request({ op: 'report-execution', attachmentId, grant, fact })),
       handoff: (transition, replace) =>

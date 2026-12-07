@@ -1,14 +1,11 @@
 import { execFile as execFileCallback, execFileSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { realpathSync } from 'node:fs'
-import { basename, dirname, join } from 'node:path'
-import { getSystemErrorName } from 'node:util'
+import { join } from 'node:path'
 import * as DateTime from 'effect/DateTime'
 import * as Option from 'effect/Option'
 import * as Predicate from 'effect/Predicate'
 import * as Result from 'effect/Result'
 import * as Schema from 'effect/Schema'
-import { errorText } from './error-text.ts'
+import { errorText, systemErrorName } from './error-text.ts'
 import { native } from './native.ts'
 import {
   branchName,
@@ -42,15 +39,12 @@ import {
   remoteTip,
   remoteUrl,
   resolveLocalRef,
-  trackedChanges,
-  untrackedPaths,
+  worktreeStatus,
   type TrackedChange,
 } from './workspace-git.ts'
-import { hasErrorCode, regularFileDigest } from './workspace-platform.ts'
-import { observeDevice } from './workspace-identity.ts'
+import { observeDevice, regularFileDigest, sensitiveName } from './workspace-platform.ts'
 
-export const sha256Hex = (bytes: Uint8Array | string): string =>
-  createHash('sha256').update(bytes).digest('hex')
+export { sensitiveName, sha256Hex } from './workspace-platform.ts'
 
 export interface GitHubPullRequest {
   readonly merged: boolean
@@ -332,7 +326,7 @@ const postGraphql = (
       Accept: 'application/vnd.github+json',
       Authorization: `Bearer ${token}`,
       'Content-Type': 'application/json',
-      'User-Agent': 'dev-pi-environment',
+      'User-Agent': 'dev-pi-runtime',
     },
     body: JSON.stringify({
       query: PULL_REQUEST_EVIDENCE_QUERY,
@@ -586,70 +580,15 @@ export interface Inventory {
   readonly ignored: number
 }
 
-const SENSITIVE_NAMES = new Set([
-  '.env',
-  '.netrc',
-  '.npmrc',
-  '.pypirc',
-  '.git-credentials',
-  'auth.json',
-  'credentials',
-  'credentials.json',
-  'secrets.json',
-  'id_rsa',
-  'id_dsa',
-  'id_ecdsa',
-  'id_ed25519',
-])
-const SENSITIVE_SUFFIXES = [
-  '.pem',
-  '.key',
-  '.p12',
-  '.pfx',
-  '.jks',
-  '.keystore',
-  '.keychain',
-  '.keychain-db',
-  '.gpg',
-  '.asc',
-  '.kdbx',
-  '.mobileprovision',
-  '.p8',
-]
-const SENSITIVE_PARTS = [
-  'secret',
-  'password',
-  'passwd',
-  'token',
-  'credential',
-  'private_key',
-  'privatekey',
-]
-
-export const sensitiveName = (relativePath: string): boolean => {
-  const name = basename(relativePath).toLowerCase()
-  if (SENSITIVE_NAMES.has(name) || name.startsWith('.env.') || name.startsWith('id_rsa'))
-    return true
-  if (SENSITIVE_SUFFIXES.some(suffix => name.endsWith(suffix))) return true
-  if (relativePath.split('/').some(part => part === '.ssh' || part === '.aws' || part === '.gnupg'))
-    return true
-  return SENSITIVE_PARTS.some(part => name.includes(part))
-}
-
 const formatErrnoDetail = (errCode: number): string => {
   if (errCode <= 0) return 'unknown'
-  try {
-    return getSystemErrorName(-errCode)
-  } catch {
-    return `errno ${errCode}`
-  }
+  return systemErrorName(errCode) ?? `errno ${errCode}`
 }
 
 const inspectBatchInventoryFiles = (
   checkout: string,
   device: string,
   entries: readonly string[],
-  canonicalParents: Map<string, boolean>,
   ignored = false
 ): InventoryFile[] => {
   if (entries.length === 0) return []
@@ -663,32 +602,11 @@ const inspectBatchInventoryFiles = (
       output[index] = { path: entry.slice(0, -1), kind: 'nested-repository' }
       continue
     }
-    if (!ignored) {
-      const parent = dirname(join(checkout, entry))
-      let canonical = canonicalParents.get(parent)
-      if (canonical === undefined) {
-        try {
-          canonical = realpathSync(parent) === parent
-          canonicalParents.set(parent, canonical)
-        } catch (cause) {
-          output[index] = {
-            path: entry,
-            kind: hasErrorCode(cause, 'ENOENT') ? 'absent' : 'unreadable',
-            detail: errorText(cause),
-          }
-          continue
-        }
-      }
-      if (!canonical) {
-        output[index] = { path: entry, kind: 'other', detail: 'has a symbolic-link ancestor' }
-        continue
-      }
-    }
     toStat.push(entry)
     toStatIndices.push(index)
   }
   if (toStat.length > 0) {
-    const stats = native().inspectWorktreeFiles(checkout, device, toStat, !ignored)
+    const stats = native().inspectWorktreeFiles(checkout, device, toStat, !ignored, !ignored)
     for (let i = 0; i < toStat.length; i += 1) {
       const entry = toStat[i]
       const targetIndex = toStatIndices[i]
@@ -706,6 +624,8 @@ const inspectBatchInventoryFiles = (
         output[targetIndex] = { path: entry, kind: 'other', detail: 'has hard links' }
       else if (kind === 6)
         output[targetIndex] = { path: entry, kind: 'other', detail: 'is not a regular file' }
+      else if (kind === 7)
+        output[targetIndex] = { path: entry, kind: 'other', detail: 'has a symbolic-link ancestor' }
       else
         output[targetIndex] = {
           path: entry,
@@ -717,34 +637,32 @@ const inspectBatchInventoryFiles = (
   return output
 }
 
-export const readInventory = (checkout: string, head: string | undefined): Inventory => {
+export const readInventory = (
+  checkout: string,
+  head: string | undefined,
+  commonPath?: string
+): Inventory => {
   const device = observeDevice(checkout)
   const index = indexPaths(checkout)
-  const canonicalParents = new Map<string, boolean>()
-  const trackedFiles = inspectBatchInventoryFiles(
-    checkout,
-    device,
-    index,
-    canonicalParents
-  ).flatMap(file => {
+  const trackedFiles = inspectBatchInventoryFiles(checkout, device, index).flatMap(file => {
     if (file.kind === 'absent') return []
     if (file.kind !== 'file' && file.kind !== 'symlink')
       return blocked(`Cannot inspect tracked entry ${file.path}: ${file.kind}`)
     return [file]
   })
-  const others = untrackedPaths(checkout)
+  assertUnfilteredIndex(checkout, index, commonPath)
+  const status = worktreeStatus(checkout)
   const files = [
-    ...inspectBatchInventoryFiles(checkout, device, others.untracked, canonicalParents, false),
-    ...inspectBatchInventoryFiles(checkout, device, others.ignored, canonicalParents, true),
+    ...inspectBatchInventoryFiles(checkout, device, status.untracked, false),
+    ...inspectBatchInventoryFiles(checkout, device, status.ignored, true),
   ]
-  assertUnfilteredIndex(checkout, index)
   return {
     head,
-    tracked: trackedChanges(checkout),
+    tracked: status.tracked,
     trackedFiles,
     files,
-    untracked: others.untracked,
-    ignored: others.ignored.length,
+    untracked: status.untracked,
+    ignored: status.ignored.length,
   }
 }
 

@@ -23,28 +23,110 @@ const FUNCTION_OR_CLASS = new Set([
 ])
 const DIRECTIVE = /^\s*(?:oxlint|eslint)-(?:disable|enable)/
 const SELECT_CHANGES = /\bSELECT\s+changes\s*\(\)/i
+const PRAGMA_USER_VERSION = /\bPRAGMA\s+user_version\b/i
+const SCHEMA_VERSION_NAME = /^schema_?version$/i
+const MIGRATION_NAME =
+  /^(?:migrate(?:Schema|State|Db|Database|Storage|Store|Format|Data)|schemaMigration)$/i
+const GLOBAL_VISUAL_EXTENSIONS = /\b(?:dev-footer|dev-header|dev-hush|terminal-status-title)\b/
+const UNLINK_FUNCTIONS = new Set(['unlink', 'unlinkSync', 'rm', 'rmSync'])
+const LOCK_SUFFIX = /\.lock$/
+const REAL_PROFILES_LITERAL = /(?:^|\/)\.\.\/profiles(?:\/|$)/
+const REPO_ROOT_IDENTIFIERS = new Set([
+  'checkout',
+  'devRoot',
+  'repoRoot',
+  'installationRoot',
+  'INSTALLATION_ROOT',
+])
+const PI_SUBPATH_ALLOWLIST = new Set([
+  'src/pi-runtime.ts',
+  'src/background-compaction.ts',
+  'src/launcher-runtime.ts',
+  'src/repository-picker.ts',
+  'src/codemode-output-limit.ts',
+])
+const EFFECT_BOUNDARY_ALLOWLIST = new Map<string, ReadonlySet<string>>([
+  ['node:http', new Set()],
+  ['http', new Set()],
+  ['node:https', new Set()],
+  ['https', new Set()],
+  [
+    'node:worker_threads',
+    new Set([
+      'src/workspace-lifecycle.ts',
+      'src/workspace-worker.ts',
+      'src/web-extract-worker.ts',
+      'src/web-profile-worker.ts',
+    ]),
+  ],
+  [
+    'worker_threads',
+    new Set([
+      'src/workspace-lifecycle.ts',
+      'src/workspace-worker.ts',
+      'src/web-extract-worker.ts',
+      'src/web-profile-worker.ts',
+    ]),
+  ],
+  [
+    'node:sqlite',
+    new Set([
+      'src/workspace-authority.ts',
+      'src/workspace-sqlite.ts',
+      'src/work-store.ts',
+      'src/cleanup-runtime.ts',
+    ]),
+  ],
+  [
+    'sqlite',
+    new Set([
+      'src/workspace-authority.ts',
+      'src/workspace-sqlite.ts',
+      'src/work-store.ts',
+      'src/cleanup-runtime.ts',
+    ]),
+  ],
+  [
+    'node:child_process',
+    new Set([
+      'src/cleanup-launch.ts',
+      'src/native.ts',
+      'src/orb/ssh.ts',
+      'src/pi-child.ts',
+      'src/preferences.ts',
+      'src/update-check.ts',
+      'src/web-browser.ts',
+      'src/work-controller.ts',
+      'src/workspace-evidence.ts',
+      'src/workspace-git.ts',
+      'src/workspace-shell.ts',
+      'src/workspace-tool.ts',
+    ]),
+  ],
+  [
+    'child_process',
+    new Set([
+      'src/cleanup-launch.ts',
+      'src/native.ts',
+      'src/orb/ssh.ts',
+      'src/pi-child.ts',
+      'src/preferences.ts',
+      'src/update-check.ts',
+      'src/web-browser.ts',
+      'src/work-controller.ts',
+      'src/workspace-evidence.ts',
+      'src/workspace-git.ts',
+      'src/workspace-shell.ts',
+      'src/workspace-tool.ts',
+    ]),
+  ],
+])
 const QUERY_LANGUAGE =
   /^\s*(?:SELECT\b[\s\S]*\bFROM\b|INSERT\s+(?:OR\s+\w+\s+)?INTO\b|UPDATE\s+\w+\s+SET\b|DELETE\s+FROM\b|CREATE\s+(?:TABLE|INDEX|UNIQUE\s+INDEX|TRIGGER)\b|PRAGMA\s+\w+|(?:BEGIN(?:\s+(?:EXCLUSIVE|IMMEDIATE))?|COMMIT|ROLLBACK(?:\s+TO\s+SAVEPOINT\s+\w+)?|(?:RELEASE\s+)?SAVEPOINT\s+\w+)\s*$|query\()/
 const PROSE = /\S\s+\S/
 const MESSAGE_LABEL = /^dev\/[a-z0-9-]+$/
 const WORDS = /[A-Za-z]{2}/
 const CONSTANT_SHAPES = new Set(['ObjectExpression', 'TSAsExpression', 'TSSatisfiesExpression'])
-const GIT_DISCOVERY_ENV_VARS = [
-  'GIT_DIR',
-  'GIT_WORK_TREE',
-  'GIT_COMMON_DIR',
-  'GIT_CEILING_DIRECTORIES',
-  'GIT_DISCOVERY_ACROSS_FILESYSTEM',
-  'GIT_OBJECT_DIRECTORY',
-  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
-  'GIT_CONFIG',
-  'GIT_CONFIG_GLOBAL',
-  'GIT_CONFIG_SYSTEM',
-  'GIT_CONFIG_NOSYSTEM',
-  'GIT_CONFIG_PARAMETERS',
-  'GIT_CONFIG_COUNT',
-] as const
-const GIT_DISCOVERY_ENV_SET = new Set<string>(GIT_DISCOVERY_ENV_VARS)
 const FILE_START = { start: { line: 1, column: 0 }, end: { line: 1, column: 0 } }
 
 const importedName = (specifier: Import['specifiers'][number]): string | undefined => {
@@ -264,6 +346,30 @@ const astMemberOf = (callee: unknown): { object: string[]; property: string } | 
   return object && { object, property: callee.property.name }
 }
 
+const propertyKeyName = (key: Node): string | undefined => {
+  if (key.type === 'Identifier') return key.name
+  if (key.type === 'Literal' && typeof key.value === 'string') return key.value
+  return undefined
+}
+
+const hasLockSuffix = (node: unknown): boolean => {
+  let matched = false
+  walkScope(node, current => {
+    if (
+      current.type === 'Literal' &&
+      typeof current.value === 'string' &&
+      LOCK_SUFFIX.test(current.value)
+    )
+      matched = true
+    else if (current.type === 'TemplateLiteral') {
+      const quasis = current.quasis as readonly { readonly value: { readonly cooked?: string } }[]
+      const last = quasis.at(-1)?.value.cooked ?? ''
+      if (LOCK_SUFFIX.test(last)) matched = true
+    }
+  })
+  return matched
+}
+
 const containsStringLiteral = (root: unknown, target: string): boolean => {
   let found = false
   walkScope(root, current => {
@@ -272,22 +378,27 @@ const containsStringLiteral = (root: unknown, target: string): boolean => {
   return found
 }
 
+const isRealpathCallee = (callee: unknown): boolean => {
+  if (!isAstNode(callee)) return false
+  if (callee.type === 'Identifier' && callee.name === 'realpathSync') return true
+  if (
+    callee.type === 'MemberExpression' &&
+    isAstNode(callee.property) &&
+    callee.property.type === 'Identifier'
+  ) {
+    if (callee.property.name === 'realpathSync') return true
+    if (callee.property.name === 'native') return isRealpathCallee(callee.object)
+  }
+  return false
+}
+
 const tryCallsRealpath = (node: unknown): boolean => {
   let current = node
   while (isAstNode(current)) {
     if (current.type === 'TryStatement') {
       let callsRealpath = false
       walkScope(current.block, inner => {
-        if (
-          inner.type === 'CallExpression' &&
-          isAstNode(inner.callee) &&
-          ((inner.callee.type === 'Identifier' && inner.callee.name === 'realpathSync') ||
-            (inner.callee.type === 'MemberExpression' &&
-              isAstNode(inner.callee.property) &&
-              inner.callee.property.type === 'Identifier' &&
-              inner.callee.property.name === 'realpathSync'))
-        )
-          callsRealpath = true
+        if (inner.type === 'CallExpression' && isRealpathCallee(inner.callee)) callsRealpath = true
       })
       return callsRealpath
     }
@@ -295,81 +406,6 @@ const tryCallsRealpath = (node: unknown): boolean => {
   }
   return false
 }
-
-const isProcessArgvOne = (node: unknown): boolean =>
-  isAstNode(node) &&
-  node.type === 'MemberExpression' &&
-  node.computed === true &&
-  isAstNode(node.property) &&
-  node.property.type === 'Literal' &&
-  node.property.value === 1 &&
-  isAstNode(node.object) &&
-  node.object.type === 'MemberExpression' &&
-  node.object.computed === false &&
-  isAstNode(node.object.object) &&
-  node.object.object.type === 'Identifier' &&
-  node.object.object.name === 'process' &&
-  isAstNode(node.object.property) &&
-  node.object.property.type === 'Identifier' &&
-  node.object.property.name === 'argv'
-
-const isInsideTryBlock = (node: unknown): boolean => {
-  let child: unknown = node
-  let current = isAstNode(node) ? node.parent : undefined
-  while (isAstNode(current)) {
-    if (
-      current.type === 'FunctionDeclaration' ||
-      current.type === 'FunctionExpression' ||
-      current.type === 'ArrowFunctionExpression'
-    )
-      return false
-    if (
-      current.type === 'TryStatement' &&
-      current.block === child &&
-      current.handler !== null &&
-      current.handler !== undefined
-    )
-      return true
-    child = current
-    current = current.parent
-  }
-  return false
-}
-
-const HEAVY_LAZY_MODULES = new Set(['node:http', 'node:https', 'linkedom', '@mozilla/readability'])
-
-const isInsideEffectSync = (node: unknown): boolean => {
-  let current = isAstNode(node) ? node.parent : undefined
-  while (isAstNode(current)) {
-    if (
-      current.type === 'CallExpression' &&
-      isAstNode(current.callee) &&
-      current.callee.type === 'MemberExpression' &&
-      current.callee.computed === false &&
-      isAstNode(current.callee.object) &&
-      current.callee.object.type === 'Identifier' &&
-      current.callee.object.name === 'Effect' &&
-      isAstNode(current.callee.property) &&
-      current.callee.property.type === 'Identifier' &&
-      current.callee.property.name === 'sync'
-    )
-      return true
-    current = current.parent
-  }
-  return false
-}
-
-const isJsonStringifyCall = (node: unknown): boolean =>
-  isAstNode(node) &&
-  node.type === 'CallExpression' &&
-  isAstNode(node.callee) &&
-  node.callee.type === 'MemberExpression' &&
-  isAstNode(node.callee.object) &&
-  node.callee.object.type === 'Identifier' &&
-  node.callee.object.name === 'JSON' &&
-  isAstNode(node.callee.property) &&
-  node.callee.property.type === 'Identifier' &&
-  node.callee.property.name === 'stringify'
 
 const plugin = {
   meta: { name: 'dev' },
@@ -661,146 +697,6 @@ const plugin = {
         }
       },
     } satisfies Rule,
-    'no-unpinned-gh-auth-token': {
-      meta: {
-        type: 'problem',
-        schema: [],
-        messages: {
-          pinHostname:
-            "Pass '--hostname' when invoking 'gh auth token' so default enterprise host tokens are never sent to github.com.",
-        },
-      },
-      createOnce(context) {
-        return {
-          CallExpression(node) {
-            const [first, second] = node.arguments
-            if (
-              !isAstNode(first) ||
-              first.type !== 'Literal' ||
-              first.value !== 'gh' ||
-              !isAstNode(second) ||
-              second.type !== 'ArrayExpression'
-            )
-              return
-            const elements = second.elements.flatMap(item =>
-              isAstNode(item) && item.type === 'Literal' && typeof item.value === 'string'
-                ? [item.value]
-                : []
-            )
-            if (
-              elements[0] === 'auth' &&
-              elements[1] === 'token' &&
-              !elements.includes('--hostname') &&
-              !elements.includes('-h')
-            )
-              context.report({ node: second, messageId: 'pinHostname' })
-          },
-        }
-      },
-    } satisfies Rule,
-    'no-json-stringify-equality': {
-      meta: {
-        type: 'problem',
-        schema: [],
-        messages: {
-          avoidStringifyEquality:
-            'Compare fields directly instead of allocating with JSON.stringify(a) === JSON.stringify(b).',
-        },
-      },
-      createOnce(context) {
-        return {
-          BinaryExpression(node) {
-            if (
-              node.operator !== '===' &&
-              node.operator !== '!==' &&
-              node.operator !== '==' &&
-              node.operator !== '!='
-            )
-              return
-            if (isJsonStringifyCall(node.left) && isJsonStringifyCall(node.right))
-              context.report({ node, messageId: 'avoidStringifyEquality' })
-          },
-        }
-      },
-    } satisfies Rule,
-    'no-unguarded-argv-realpath': {
-      meta: {
-        type: 'problem',
-        schema: [],
-        messages: {
-          guardRealpath:
-            'Wrap realpathSync(process.argv[1]) in a try/catch so importing this module with a non-file argv[1] does not throw ENOENT.',
-        },
-      },
-      createOnce(context) {
-        return {
-          CallExpression(node) {
-            const { callee } = node
-            const isRealpath =
-              isAstNode(callee) &&
-              ((callee.type === 'Identifier' && callee.name === 'realpathSync') ||
-                (callee.type === 'MemberExpression' &&
-                  callee.computed === false &&
-                  isAstNode(callee.property) &&
-                  callee.property.type === 'Identifier' &&
-                  callee.property.name === 'realpathSync'))
-            if (!isRealpath) return
-            if (!isProcessArgvOne(node.arguments[0])) return
-            if (!isInsideTryBlock(node)) context.report({ node, messageId: 'guardRealpath' })
-          },
-        }
-      },
-    } satisfies Rule,
-    'no-eager-heavy-import': {
-      meta: {
-        type: 'problem',
-        schema: [],
-        messages: {
-          lazyImport:
-            'Load "{{source}}" lazily (via process.getBuiltinModule or dynamic import) or use `import type` so launcher startup does not pay its load cost.',
-        },
-      },
-      createOnce(context) {
-        return {
-          ImportDeclaration(node) {
-            if (node.importKind === 'type') return
-            const source = typeof node.source.value === 'string' ? node.source.value : ''
-            if (HEAVY_LAZY_MODULES.has(source))
-              context.report({ node, messageId: 'lazyImport', data: { source } })
-          },
-        }
-      },
-    } satisfies Rule,
-    'no-void-worker-terminate': {
-      meta: {
-        type: 'problem',
-        schema: [],
-        messages: {
-          awaitTerminate:
-            'Await worker.terminate() with Effect.promise instead of discarding it with void inside Effect.sync cleanup.',
-        },
-      },
-      createOnce(context) {
-        return {
-          UnaryExpression(node) {
-            if (node.operator !== 'void') return
-            const arg = node.argument
-            if (
-              !isAstNode(arg) ||
-              arg.type !== 'CallExpression' ||
-              !isAstNode(arg.callee) ||
-              arg.callee.type !== 'MemberExpression' ||
-              arg.callee.computed !== false ||
-              !isAstNode(arg.callee.property) ||
-              arg.callee.property.type !== 'Identifier' ||
-              arg.callee.property.name !== 'terminate'
-            )
-              return
-            if (isInsideEffectSync(node)) context.report({ node, messageId: 'awaitTerminate' })
-          },
-        }
-      },
-    } satisfies Rule,
     'no-import-meta-file-url': {
       meta: {
         type: 'problem',
@@ -846,128 +742,344 @@ const plugin = {
         }
       },
     } satisfies Rule,
-    'no-uninterruptible-acquire-interrupt': {
+    'no-schema-migrations': {
       meta: {
         type: 'problem',
         schema: [],
         messages: {
-          deadOnInterrupt:
-            'Effect.acquireUseRelease and Effect.acquireRelease run acquire uninterruptibly; Effect.onInterrupt here is dead code unless wrapped in Effect.uninterruptibleMask(restore => ...) or Effect.interruptible.',
+          noMigration:
+            'Dev is unreleased and keeps one schema with no versions or migrations. Change formats in place and delete obsolete state instead of adding schema versions or migration code.',
         },
       },
       createOnce(context) {
-        const findDeadOnInterrupt = (value: unknown): AstNode | undefined => {
-          if (Array.isArray(value)) {
-            for (const item of value) {
-              const hit = findDeadOnInterrupt(item)
-              if (hit !== undefined) return hit
-            }
-            return undefined
-          }
-          if (!isAstNode(value)) return undefined
-          if (value.type === 'CallExpression') {
-            const call = astMemberOf(value.callee)
-            if (call !== undefined && call.object.length === 1 && call.object[0] === 'Effect') {
-              if (call.property === 'interruptible' || call.property === 'uninterruptibleMask')
-                return undefined
-              if (call.property === 'onInterrupt') return value
-            }
-          }
-          for (const [key, child] of Object.entries(value)) {
-            if (key === 'parent' || key === 'loc' || key === 'range' || key === 'tokens') continue
-            const hit = findDeadOnInterrupt(child)
-            if (hit !== undefined) return hit
-          }
-          return undefined
+        const rel = () => relative(context.cwd, context.filename).replaceAll('\\', '/')
+        const checkName = (node: Node, name: string | undefined) => {
+          if (name === undefined) return
+          if (MIGRATION_NAME.test(name)) context.report({ node, messageId: 'noMigration' })
+          else if (SCHEMA_VERSION_NAME.test(name) && rel() !== 'src/pi-runtime.ts')
+            context.report({ node, messageId: 'noMigration' })
         }
         return {
-          CallExpression(node) {
-            const call = astMemberOf(node.callee)
-            if (
-              call === undefined ||
-              call.object.length !== 1 ||
-              call.object[0] !== 'Effect' ||
-              (call.property !== 'acquireUseRelease' && call.property !== 'acquireRelease')
-            )
-              return
-            const [acquire] = node.arguments
-            if (acquire === undefined) return
-            const hit = findDeadOnInterrupt(acquire)
-            if (hit !== undefined)
-              context.report({ node: hit as unknown as Call, messageId: 'deadOnInterrupt' })
+          Literal(node) {
+            if (typeof node.value === 'string' && PRAGMA_USER_VERSION.test(node.value))
+              context.report({ node, messageId: 'noMigration' })
+          },
+          TemplateLiteral(node) {
+            if (PRAGMA_USER_VERSION.test(written(node)))
+              context.report({ node, messageId: 'noMigration' })
+          },
+          Property(node) {
+            if (!node.computed) checkName(node, propertyKeyName(node.key))
+          },
+          TSPropertySignature(node) {
+            if (!node.computed) checkName(node, propertyKeyName(node.key))
+          },
+          VariableDeclarator(node) {
+            if (node.id.type === 'Identifier') checkName(node, node.id.name)
+          },
+          FunctionDeclaration(node) {
+            if (node.id !== null) checkName(node, node.id.name)
           },
         }
       },
     } satisfies Rule,
-    'no-partial-git-env-check': {
+    'effect-boundary': {
       meta: {
         type: 'problem',
         schema: [],
         messages: {
-          partialGitEnv:
-            'Inspect all Git discovery variables (missing: {{missing}}) or check startsWith("GIT_") instead of a partial GIT_* subset.',
+          disallowedImport:
+            'Direct value import of "{{source}}" is outside the ADR 0009 Effect boundary. Use Effect services (or process.getBuiltinModule for lazy startup modules), or document a deliberate boundary exception in docs/adr/0009-effect-boundary.md and scripts/code-policy.ts.',
         },
       },
       createOnce(context) {
-        const seen = new Map<string, AstNode>()
-        const mark = (name: string, node: AstNode): void => {
-          if (!seen.has(name)) seen.set(name, node)
-        }
         return {
-          Program() {
-            seen.clear()
-          },
-          Literal(node) {
-            if (typeof node.value !== 'string' || !GIT_DISCOVERY_ENV_SET.has(node.value)) return
-            const parent = node.parent as unknown as AstNode | undefined
-            if (parent?.type === 'Property' && parent.key === (node as unknown)) return
-            mark(node.value, node as unknown as AstNode)
-          },
-          MemberExpression(node) {
-            if (node.computed) return
-            const member = astMemberOf(node)
-            if (
-              member === undefined ||
-              member.object.length !== 2 ||
-              member.object[0] !== 'process' ||
-              member.object[1] !== 'env' ||
-              !GIT_DISCOVERY_ENV_SET.has(member.property)
-            )
-              return
-            mark(member.property, node as unknown as AstNode)
-          },
-          'Program:exit'() {
-            if (seen.size === 0) return
-            const missing = GIT_DISCOVERY_ENV_VARS.filter(name => !seen.has(name))
-            if (missing.length === 0) return
-            const first = seen.values().next().value
-            if (first !== undefined)
+          ImportDeclaration(node) {
+            const allowlist = EFFECT_BOUNDARY_ALLOWLIST.get(node.source.value)
+            if (allowlist === undefined) return
+            if (node.importKind === 'type') return
+            const hasValueSpecifier =
+              node.specifiers.length === 0 ||
+              node.specifiers.some(
+                specifier => !('importKind' in specifier) || specifier.importKind !== 'type'
+              )
+            if (!hasValueSpecifier) return
+            const rel = relative(context.cwd, context.filename).replaceAll('\\', '/')
+            if (!allowlist.has(rel))
               context.report({
-                node: first as unknown as Call,
-                messageId: 'partialGitEnv',
-                data: { missing: missing.join(', ') },
+                node,
+                messageId: 'disallowedImport',
+                data: { source: node.source.value },
               })
           },
         }
       },
     } satisfies Rule,
-    'no-multiline-gitdir-regex': {
+    'no-unsafe-workspace-ops': {
       meta: {
         type: 'problem',
         schema: [],
         messages: {
-          multilineGitdir:
-            'Do not use the /m flag when matching a .git file gitdir: header; Git accepts gitdir: only on the first line.',
+          noWorkspaceLink:
+            'Never hard-link authority files in src/workspace-*.ts; publish atomically with native().renameExclusive instead.',
+          noWorktreePrune:
+            'Never invoke git worktree prune automatically in src/workspace-*.ts; only explicit release removes checkouts.',
+          noDoubleForce:
+            'Never pass double --force/-f to git in src/workspace-*.ts; use a single --force so locked worktrees stay protected.',
+          noLockUnlink:
+            'Never unlink .lock files outside src/runtime-coordination.ts; unlinking an active flock splits ownership across inodes.',
+        },
+      },
+      createOnce(context) {
+        const rel = () => relative(context.cwd, context.filename).replaceAll('\\', '/')
+        return {
+          ImportDeclaration(node) {
+            if (!rel().startsWith('src/workspace-') || !FS_MODULES.has(node.source.value)) return
+            for (const specifier of node.specifiers) {
+              const name = importedName(specifier)
+              if (name === 'link' || name === 'linkSync')
+                context.report({ node: specifier, messageId: 'noWorkspaceLink' })
+            }
+          },
+          CallExpression(node) {
+            const file = rel()
+            const member = memberOf(node.callee)
+            const calleeName =
+              node.callee.type === 'Identifier' ? node.callee.name : member?.property
+            if (
+              file.startsWith('src/workspace-') &&
+              (calleeName === 'link' || calleeName === 'linkSync')
+            )
+              context.report({ node, messageId: 'noWorkspaceLink' })
+            if (
+              file !== 'src/runtime-coordination.ts' &&
+              calleeName !== undefined &&
+              UNLINK_FUNCTIONS.has(calleeName) &&
+              hasLockSuffix(node.arguments[0])
+            )
+              context.report({ node, messageId: 'noLockUnlink' })
+          },
+          ArrayExpression(node) {
+            if (!rel().startsWith('src/workspace-')) return
+            const strings = node.elements.flatMap(element =>
+              element?.type === 'Literal' && typeof element.value === 'string'
+                ? [element.value]
+                : []
+            )
+            if (strings.includes('worktree') && strings.includes('prune'))
+              context.report({ node, messageId: 'noWorktreePrune' })
+            let forceCount = 0
+            for (const item of strings) {
+              if (item === '--force' || item === '-f') forceCount += 1
+              else if (/^-[a-z]*f[a-z]*f[a-z]*$/.test(item)) forceCount += 2
+            }
+            if (strings.includes('worktree') && forceCount >= 2)
+              context.report({ node, messageId: 'noDoubleForce' })
+          },
+        }
+      },
+    } satisfies Rule,
+    'pure-modules': {
+      meta: {
+        type: 'problem',
+        schema: [],
+        messages: {
+          pureWaitGuard:
+            'src/work-wait-guard.ts must stay a zero-import pure text classifier (ADR 0007).',
+          pureQuitScene:
+            'src/quit-scene.ts must stay a pure function of scene and elapsed time; do not read clocks or randomness.',
+        },
+      },
+      createOnce(context) {
+        const rel = () => relative(context.cwd, context.filename).replaceAll('\\', '/')
+        return {
+          ImportDeclaration(node) {
+            const file = rel()
+            if (file === 'src/work-wait-guard.ts')
+              context.report({ node, messageId: 'pureWaitGuard' })
+            else if (
+              file === 'src/quit-scene.ts' &&
+              (node.source.value === 'effect/Clock' ||
+                node.source.value === 'effect/DateTime' ||
+                node.source.value === 'effect/Random')
+            )
+              context.report({ node, messageId: 'pureQuitScene' })
+          },
+          CallExpression(node) {
+            if (rel() !== 'src/quit-scene.ts') return
+            const member = memberOf(node.callee)
+            if (member === undefined) return
+            let root: string | undefined
+            if (member.object.length === 2 && member.object[0] === 'globalThis')
+              [, root] = member.object
+            else if (member.object.length === 1) [root] = member.object
+            if (
+              (root === 'Date' && member.property === 'now') ||
+              (root === 'performance' && member.property === 'now') ||
+              (root === 'Math' && member.property === 'random')
+            )
+              context.report({ node, messageId: 'pureQuitScene' })
+          },
+          NewExpression(node) {
+            if (rel() !== 'src/quit-scene.ts') return
+            if (node.callee.type === 'Identifier' && node.callee.name === 'Date')
+              context.report({ node, messageId: 'pureQuitScene' })
+          },
+        }
+      },
+    } satisfies Rule,
+    'no-global-visual-coupling': {
+      meta: {
+        type: 'problem',
+        schema: [],
+        messages: {
+          noVisualCoupling:
+            'Do not couple src/ to global visual extensions ({{name}}); global extensions adapt to dev, never the reverse (ADR 0006).',
+        },
+      },
+      createOnce(context) {
+        const check = (node: NodeOf<'Literal'> | NodeOf<'TemplateLiteral'>, text: string) => {
+          const match = GLOBAL_VISUAL_EXTENSIONS.exec(text)
+          if (match !== null)
+            context.report({ node, messageId: 'noVisualCoupling', data: { name: match[0] } })
+        }
+        return {
+          Literal(node) {
+            if (typeof node.value === 'string') check(node, node.value)
+          },
+          TemplateLiteral(node) {
+            check(node, written(node))
+          },
+        }
+      },
+    } satisfies Rule,
+    'no-real-profiles-in-tests': {
+      meta: {
+        type: 'problem',
+        schema: [],
+        messages: {
+          noRealProfiles:
+            "Tests must use disposable profile fixtures (tests/profile-fixture.ts), never the owner's untracked profiles/ directory.",
         },
       },
       createOnce(context) {
         return {
           Literal(node) {
-            const raw = node as unknown as { regex?: { pattern?: string; flags?: string } }
-            if (raw.regex === undefined) return
-            const { pattern = '', flags = '' } = raw.regex
-            if (flags.includes('m') && /gitdir:/i.test(pattern))
-              context.report({ node, messageId: 'multilineGitdir' })
+            if (typeof node.value === 'string' && REAL_PROFILES_LITERAL.test(node.value))
+              context.report({ node, messageId: 'noRealProfiles' })
+          },
+          TemplateLiteral(node) {
+            if (REAL_PROFILES_LITERAL.test(written(node)))
+              context.report({ node, messageId: 'noRealProfiles' })
+          },
+          CallExpression(node) {
+            const member = memberOf(node.callee)
+            const name = node.callee.type === 'Identifier' ? node.callee.name : member?.property
+            if (name !== 'join' && name !== 'resolve') return
+            const [first, second] = node.arguments
+            if (
+              first?.type === 'Identifier' &&
+              REPO_ROOT_IDENTIFIERS.has(first.name) &&
+              second?.type === 'Literal' &&
+              typeof second.value === 'string' &&
+              (second.value === 'profiles' || second.value.startsWith('profiles/'))
+            )
+              context.report({ node, messageId: 'noRealProfiles' })
+          },
+        }
+      },
+    } satisfies Rule,
+    'no-js-realpath': {
+      meta: {
+        type: 'problem',
+        schema: [],
+        messages: {
+          useNativeRealpath:
+            'Use realpathSync.native(...) instead of realpathSync(...) so macOS APFS paths return canonical on-disk case without per-segment JS stat loops.',
+        },
+      },
+      createOnce(context) {
+        const realpathNames = new Set<string>()
+        const fsNamespaces = new Set<string>()
+        return {
+          before() {
+            realpathNames.clear()
+            fsNamespaces.clear()
+          },
+          ImportDeclaration(node) {
+            if (!FS_MODULES.has(node.source.value)) return
+            for (const specifier of node.specifiers) {
+              const name = importedName(specifier)
+              const local = specifier.local.name
+              if (name === undefined) fsNamespaces.add(local)
+              else if (name === 'realpathSync') realpathNames.add(local)
+            }
+          },
+          CallExpression(node) {
+            if (node.callee.type === 'Identifier' && realpathNames.has(node.callee.name)) {
+              context.report({ node, messageId: 'useNativeRealpath' })
+              return
+            }
+            const member = memberOf(node.callee)
+            if (
+              member !== undefined &&
+              member.property === 'realpathSync' &&
+              member.object.length === 1 &&
+              fsNamespaces.has(member.object[0] ?? '')
+            )
+              context.report({ node, messageId: 'useNativeRealpath' })
+          },
+        }
+      },
+    } satisfies Rule,
+    'pi-subpath-allowlist': {
+      meta: {
+        type: 'problem',
+        schema: [],
+        messages: {
+          disallowedPiSubpath:
+            'Path imports into Pi hold private module copies whose state Pi never updates (ADR 0002). Only stateless allowlisted modules in scripts/code-policy.ts may call importPiModule or dynamically import @earendil-works/*.',
+        },
+      },
+      createOnce(context) {
+        const rel = () => relative(context.cwd, context.filename).replaceAll('\\', '/')
+        return {
+          ImportDeclaration(node) {
+            if (PI_SUBPATH_ALLOWLIST.has(rel()) || node.importKind === 'type') return
+            const hasValueSpecifier =
+              node.specifiers.length === 0 ||
+              node.specifiers.some(
+                specifier => !('importKind' in specifier) || specifier.importKind !== 'type'
+              )
+            if (hasValueSpecifier && /@earendil-works\/[^/]+\/.+/.test(node.source.value)) {
+              context.report({ node, messageId: 'disallowedPiSubpath' })
+              return
+            }
+            for (const specifier of node.specifiers) {
+              if (
+                (!('importKind' in specifier) || specifier.importKind !== 'type') &&
+                importedName(specifier) === 'importPiModule'
+              )
+                context.report({ node: specifier, messageId: 'disallowedPiSubpath' })
+            }
+          },
+          CallExpression(node) {
+            if (PI_SUBPATH_ALLOWLIST.has(rel())) return
+            const member = memberOf(node.callee)
+            if (
+              (node.callee.type === 'Identifier' && node.callee.name === 'importPiModule') ||
+              member?.property === 'importPiModule'
+            )
+              context.report({ node, messageId: 'disallowedPiSubpath' })
+          },
+          ImportExpression(node) {
+            if (PI_SUBPATH_ALLOWLIST.has(rel())) return
+            const { source } = node
+            let text = ''
+            if (source.type === 'Literal' && typeof source.value === 'string') text = source.value
+            else if (source.type === 'TemplateLiteral') text = written(source)
+            if (text.includes('@earendil-works/'))
+              context.report({ node, messageId: 'disallowedPiSubpath' })
           },
         }
       },

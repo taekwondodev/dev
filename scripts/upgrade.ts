@@ -167,8 +167,11 @@ export const claimUpgrade = (authorityRoot: string) =>
     }),
     ({ authority, claim }) =>
       Effect.sync(() => {
-        claim.release()
-        authority.close()
+        try {
+          claim.release()
+        } finally {
+          authority.close()
+        }
       })
   )
 

@@ -14,9 +14,11 @@ import * as Option from 'effect/Option'
 import * as Predicate from 'effect/Predicate'
 import * as Schema from 'effect/Schema'
 import { blocked, invalid, requireReview, unavailable, WorkspaceError } from './workspace-domain.ts'
+import { enterSqlTransaction, exitSqlTransaction } from './workspace-gates.ts'
 import { effectiveUid, fsyncParent, lstatIfExists, privateDirectory } from './workspace-platform.ts'
 import { errorText } from './error-text.ts'
 import { native, type SqliteVerificationResult } from './native.ts'
+import { compareVersion, parseVersion, walResetSafe } from './sqlite-version.ts'
 
 export const sqliteCode = (cause: unknown): number | undefined =>
   Predicate.hasProperty(cause, 'errcode') && Predicate.isNumber(cause.errcode)
@@ -27,7 +29,7 @@ export const sqliteBusy = (cause: unknown): boolean => {
   return code === 5 || code === 6
 }
 
-const BUSY_TIMEOUT_MS = 5000
+export const BUSY_TIMEOUT_MS = 5000
 
 export type SqlRow = Record<string, unknown>
 
@@ -51,24 +53,16 @@ const CATALOG_DDL: readonly SchemaObjectSpec[] = [
     type: 'table',
     name: 'repositories',
     table: 'repositories',
-    columns: 9,
+    columns: 7,
     sql: `CREATE TABLE repositories(
     id TEXT PRIMARY KEY,
     common_path TEXT NOT NULL UNIQUE,
-    volume_uuid TEXT NOT NULL,
-    inode TEXT NOT NULL,
     object_format TEXT NOT NULL,
     state TEXT NOT NULL CHECK(state IN ('provisioning', 'ready')),
     provision_id TEXT NOT NULL,
     revision INTEGER NOT NULL,
     payload TEXT NOT NULL
   ) STRICT`,
-  },
-  {
-    type: 'index',
-    name: 'repositories_by_physical_identity',
-    table: 'repositories',
-    sql: 'CREATE UNIQUE INDEX repositories_by_physical_identity ON repositories(volume_uuid, inode)',
   },
   {
     type: 'table',
@@ -294,39 +288,21 @@ export const parseRecord = <S extends Schema.Constraint & Schema.ConstraintDecod
 const syncNewFile = (path: string): void => {
   let fd: number | undefined
   try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW)
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     const info = fstatSync(fd)
-    if (!info.isFile() || info.uid !== effectiveUid())
+    if (!info.isFile() || info.nlink !== 1 || info.uid !== effectiveUid())
       unavailable(`Unsafe new dev database: ${path}`)
     fchmodSync(fd, 0o600)
     fsyncSync(fd)
   } finally {
-    if (fd !== undefined) closeSync(fd)
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {}
+    }
   }
 }
 
-const parseVersion = (text: string): readonly [number, number, number] | undefined => {
-  const match = /^([0-9]+)\.([0-9]+)\.([0-9]+)$/.exec(text)
-  if (match === null) return undefined
-  const value = [Number(match[1]), Number(match[2]), Number(match[3])] as const
-  return value.every(Number.isSafeInteger) ? value : undefined
-}
-const compareVersion = (left: readonly number[], right: readonly number[]): number =>
-  (left[0] ?? 0) - (right[0] ?? 0) ||
-  (left[1] ?? 0) - (right[1] ?? 0) ||
-  (left[2] ?? 0) - (right[2] ?? 0)
-const walResetSafe = (text: string): boolean => {
-  const version = parseVersion(text)
-  if (version === undefined) return false
-  if (version[0] > 3) return true
-  if (version[0] < 3) return false
-  return (
-    version[1] > 51 ||
-    (version[1] === 51 && version[2] >= 3) ||
-    (version[1] === 50 && version[2] >= 7) ||
-    (version[1] === 44 && version[2] >= 6)
-  )
-}
 export const assertSqliteSafety = (): void => {
   const node = parseVersion(process.versions.node)
   const { sqlite } = process.versions
@@ -431,13 +407,20 @@ const canonicalCatalog = (entries: readonly SchemaObjectSpec[]): string =>
       .toSorted((left, right) => left.name.localeCompare(right.name)),
   })
 
-const expectedCatalogs = new Map<string, string>([
-  [CATALOG_SQL, canonicalCatalog(CATALOG_DDL)],
-  [SHARD_SQL, canonicalCatalog(SHARD_DDL)],
-])
+const expectedCatalogs = new Map<string, string>()
 export const expectedCatalog = (ddl: string): string => {
   const known = expectedCatalogs.get(ddl)
   if (known !== undefined) return known
+  if (ddl === CATALOG_SQL) {
+    const catalog = canonicalCatalog(CATALOG_DDL)
+    expectedCatalogs.set(ddl, catalog)
+    return catalog
+  }
+  if (ddl === SHARD_SQL) {
+    const catalog = canonicalCatalog(SHARD_DDL)
+    expectedCatalogs.set(ddl, catalog)
+    return catalog
+  }
   const db = new DatabaseSync(':memory:')
   try {
     db.exec(ddl)
@@ -499,10 +482,16 @@ export const createPublishedDatabase = (
     try {
       db?.close()
     } catch {}
-    if (fd !== undefined) closeSync(fd)
-    const candidateInfo = lstatIfExists(candidate)
-    if (candidateInfo !== undefined && candidateInfo.isFile() && !candidateInfo.isSymbolicLink())
-      unlinkSync(candidate)
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {}
+    }
+    try {
+      const candidateInfo = lstatIfExists(candidate)
+      if (candidateInfo !== undefined && candidateInfo.isFile() && !candidateInfo.isSymbolicLink())
+        unlinkSync(candidate)
+    } catch {}
   }
 }
 
@@ -533,7 +522,7 @@ const verifyDatabaseIdentity = (path: string, parentDir?: string): string => {
 }
 
 export const databaseFile = (path: string): void => {
-  verifyDatabaseIdentity(path)
+  verifyDatabaseIdentity(path, dirname(path))
 }
 const validatedFiles = new Set<string>()
 const readDataVersion = (db: DatabaseSync): number =>
@@ -550,7 +539,7 @@ const configureRecordDb = (db: DatabaseSync, path: string, kind: 'catalog' | 'sh
   requireWal(db, path)
   const synchronous = numberField(first(db, 'PRAGMA synchronous'), 'synchronous')
   if (synchronous !== 1) unavailable(`Dev's checkout database has unsafe save settings: ${path}`)
-  const identity = verifyDatabaseIdentity(path)
+  const identity = verifyDatabaseIdentity(path, dirname(path))
   if (!validatedFiles.has(identity)) {
     if (schemaCatalog(db) !== expectedCatalog(schemaFor(kind)))
       unavailable(
@@ -581,7 +570,7 @@ export const openRecordConnection = (
       if (initialize === undefined) unavailable(`Dev checkout database is missing: ${path}`)
       createPublishedDatabase(path, kind, initialize)
     }
-    const opening = verifyDatabaseIdentity(path)
+    const opening = verifyDatabaseIdentity(path, dirname(path))
     const db = new DatabaseSync(path, {
       timeout: BUSY_TIMEOUT_MS,
       allowExtension: false,
@@ -594,13 +583,16 @@ export const openRecordConnection = (
         if (mode.toLowerCase() !== 'wal') unavailable(cannotEnableWalText(path))
       }
       const identity = configureRecordDb(db, path, kind)
+      if (identity !== opening) unavailable(`Dev checkout database changed while opening: ${path}`)
       return {
         db,
-        identity: identity === opening ? identity : undefined,
+        identity,
         dataVersion: readDataVersion(db),
       }
     } catch (cause) {
-      db.close()
+      try {
+        db.close()
+      } catch {}
       throw cause
     }
   } catch (cause) {
@@ -620,26 +612,33 @@ export const recordConnectionCurrent = (
   skipFileVerify = false
 ): RecordConnectionStatus => {
   if (connection.identity === undefined) return { current: false, changed: true }
-  if (skipFileVerify) {
-    const sidecarFailure = native().verifySqliteSidecars(path, effectiveUid())
-    if (sidecarFailure !== null) return throwSqliteVerificationFailure(sidecarFailure)
-  } else {
-    const verified = native().verifySqliteFiles(path, effectiveUid(), parentDir)
-    if (!verified.ok) {
-      if (verified.kind === 'missing') return { current: false, changed: true }
-      return throwSqliteVerificationFailure(verified)
+  try {
+    if (skipFileVerify) {
+      const sidecarFailure = native().verifySqliteSidecars(path, effectiveUid())
+      if (sidecarFailure !== null) return throwSqliteVerificationFailure(sidecarFailure)
+    } else {
+      const verified = native().verifySqliteFiles(path, effectiveUid(), parentDir)
+      if (!verified.ok) {
+        if (verified.kind === 'missing') return { current: false, changed: true }
+        return throwSqliteVerificationFailure(verified)
+      }
+      if (`${path}\0${verified.identity}` !== connection.identity)
+        return { current: false, changed: true }
     }
-    if (`${path}\0${verified.identity}` !== connection.identity)
-      return { current: false, changed: true }
+    const version = readDataVersion(connection.db)
+    if (version === connection.dataVersion) return { current: true, changed: false }
+    requireWal(connection.db, path)
+    connection.dataVersion = version
+    return { current: true, changed: true }
+  } catch (cause) {
+    if (cause instanceof WorkspaceError) throw cause
+    if (sqliteBusy(cause)) blocked(`Dev checkout database is busy: ${path}`)
+    return unavailable(`Cannot verify dev checkout database ${path}: ${errorText(cause)}`)
   }
-  const version = readDataVersion(connection.db)
-  if (version === connection.dataVersion) return { current: true, changed: false }
-  requireWal(connection.db, path)
-  connection.dataVersion = version
-  return { current: true, changed: true }
 }
 export const transaction = <A>(db: DatabaseSync, operation: () => A): A => {
   db.exec('BEGIN IMMEDIATE')
+  enterSqlTransaction()
   try {
     const result = operation()
     db.exec('COMMIT')
@@ -649,5 +648,7 @@ export const transaction = <A>(db: DatabaseSync, operation: () => A): A => {
       db.exec('ROLLBACK')
     } catch {}
     throw cause
+  } finally {
+    exitSqlTransaction()
   }
 }

@@ -23,6 +23,7 @@ import {
   drawSweep,
   encodeClip,
   encodeFrame,
+  encodeFrameDelta,
   fadeAway,
   fitsStrip,
   makeCanvas,
@@ -33,7 +34,6 @@ import {
   toRgba,
 } from '../../src/quit-scene.ts'
 import { kittyCommandsSent, makeClaims } from './workspace-check-support.ts'
-import { observed } from '../wait.ts'
 
 const { claim, passed } = makeClaims()
 
@@ -74,8 +74,8 @@ const assertHoldsThenLeaves = (frameTimes: readonly number[]) => {
   const gaps = frameTimes.slice(1).map((time, index) => time - (frameTimes[index] ?? time))
   const longest = Math.max(...gaps)
   const fadeFrames = frameTimes.length - 1 - gaps.indexOf(longest)
-  assert.ok(longest >= 240, `the final frame held for ${longest} ms`)
-  assert.ok(fadeFrames >= 2 && fadeFrames <= 14, `${fadeFrames} frames after the hold`)
+  assert.ok(longest >= 75, `the final frame held for ${longest} ms`)
+  assert.ok(fadeFrames >= 2 && fadeFrames <= 10, `${fadeFrames} frames after the hold`)
 }
 
 const pixel = (scene: Scene, t: number, x: number, y: number) => {
@@ -127,7 +127,7 @@ await claim('a fully merged scene ends with the main line green', () => {
       { kind: 'merged', at: 1700 },
     ],
   })
-  assert.ok(end > 1700 + 420 + 60 + 520)
+  assert.ok(end > 1700 + 240 + 40 + 280)
   const finalFrame = pixel(
     { dots: 2, branches: [100, 900, 1700].map(at => ({ kind: 'merged', at })) },
     end,
@@ -280,6 +280,19 @@ await claim(
         after: '',
       }).includes('a=d')
     )
+    const next = Buffer.from(rgba)
+    const offset = (12 * 100 + 25) * 4
+    next.writeUInt32LE((rgba.readUInt32LE(offset) ^ 0x11223344) >>> 0, offset)
+    const delta = encodeFrameDelta({
+      previous: rgba,
+      rgba: next,
+      widthPx: 100,
+      heightPx: 100,
+      id: 55,
+      after: '<after>',
+    })
+    assert.ok(delta.startsWith('\x1b[?2026h\x1b_Ga=f,f=32,o=z,i=55,r=1,x=25,y=12,s=1,v=1,X=1,q=2'))
+    assert.ok(delta.endsWith('<after>\x1b[?2026l'))
   }
 )
 
@@ -445,39 +458,130 @@ await claim(
   }
 )
 
+const kittyCommands = (text: string): (readonly [string, string])[] =>
+  text
+    .split('\x1b_G')
+    .slice(1)
+    .map(part => {
+      const body = part.slice(0, part.indexOf('\x1b\\'))
+      const separator = body.indexOf(';')
+      return separator === -1 ? [body, ''] : [body.slice(0, separator), body.slice(separator + 1)]
+    })
+const controlKeys = (control: string): Record<string, string> =>
+  Object.fromEntries(control.split(',').map(pair => pair.split('=') as [string, string]))
+
 await claim(
-  'a sweep that lasts sends its scan once as frames and then only names the frame to show, and still leaves nothing behind',
+  'a sweep streams its opening via in-place frame edits, uploads its settled scan once, and leaves nothing behind',
   async () => {
     const out = collector()
-    let settled = ''
-    let named = ''
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
           const indicator = yield* sweepIndicator(live, out.stream, graphics)
-          yield* observed(
-            'the scan sent as frames',
-            () => kittyCommandsSent(out.text(), 'a=f,') >= 40
+          yield* TestClock.adjust(300)
+          assert.equal(placedIds(out.text()).length, 1, 'the scan opening places one image')
+          assert.ok(
+            kittyCommands(out.text())
+              .map(([control]) => controlKeys(control))
+              .filter(keys => keys.a === 'f' && keys.r === '1').length > 1,
+            'subsequent opening frames edit frame 1 in place'
           )
-          settled = out.text()
-          yield* observed(
-            'frames named',
-            () => kittyCommandsSent(out.text().slice(settled.length), 'a=a,') >= 12
+          assert.equal(
+            kittyCommands(out.text())
+              .map(([control]) => controlKeys(control))
+              .filter(keys => keys.a === 'f' && keys.c !== undefined).length,
+            0,
+            'no loop frames during the opening'
           )
-          named = out.text()
-          yield* indicator.sweepDone
-          yield* indicator.settle(found, SUMMARY)
+          yield* TestClock.adjust(550)
+          assert.ok(
+            kittyCommands(out.text())
+              .map(([control]) => controlKeys(control))
+              .some(keys => keys.a === 'f' && keys.c !== undefined),
+            'the settled loop was uploaded'
+          )
+          const settled = out.chunks.length
+          yield* TestClock.adjust(300)
+          const whileSettled = out.chunks.slice(settled).join('')
+          assert.ok(kittyCommandsSent(whileSettled, 'a=a,') > 1, 'dev selects frames')
+          assert.ok(whileSettled.includes('\x1b[?2026h'), 'settled steps are synchronized')
+          assert.equal(kittyCommandsSent(whileSettled, 'a=T,'), 0, 'no image while settled')
+          assert.equal(kittyCommandsSent(whileSettled, 'a=f,'), 0, 'no frame while settled')
+          assert.ok(whileSettled.includes('\x1b[2mCleaning up checkouts… '), 'the time still runs')
+          const finish = yield* Effect.forkChild(indicator.settle(found, SUMMARY))
+          yield* TestClock.adjust(2_000)
+          yield* Fiber.join(finish)
         })
-      )
+      ).pipe(Effect.provide(TestClock.layer()))
     )
-    const whileSettled = named.slice(settled.length)
-    assert.equal(kittyCommandsSent(whileSettled, 'a=T,'), 0, 'no image while settled')
-    assert.equal(kittyCommandsSent(whileSettled, 'a=f,'), 0, 'no frame while settled')
-    assert.ok(whileSettled.includes('\x1b[2mCleaning up checkouts… '), 'the time still runs')
     assertNothingLeft(out.text())
   }
 )
 
+const playClip = (text: string, widthPx: number): Buffer[] => {
+  const frames: Buffer[] = []
+  let open: { readonly keys: Record<string, string>; data: string } | undefined
+  for (const [control, data] of kittyCommands(text)) {
+    const keys = controlKeys(control)
+    if (keys.a === 'd' || keys.a === 'a') continue
+    open = open === undefined ? { keys, data } : { keys: open.keys, data: open.data + data }
+    if (keys.m === '1') continue
+    const pixels = inflateSync(Buffer.from(open.data, 'base64'))
+    if (open.keys.a === 'T') frames.push(pixels)
+    else {
+      assert.equal(open.keys.a, 'f')
+      assert.equal(open.keys.X, '1', 'the changed pixels replace the old ones')
+      const frame = Buffer.from(frames[Number(open.keys.c) - 1] as Buffer)
+      const [x, y, width, height] = ['x', 'y', 's', 'v'].map(key => Number(open?.keys[key]))
+      for (let row = 0; row < (height as number); row += 1)
+        pixels.copy(
+          frame,
+          (((y as number) + row) * widthPx + (x as number)) * 4,
+          row * (width as number) * 4,
+          (row + 1) * (width as number) * 4
+        )
+      frames.push(frame)
+    }
+    open = undefined
+  }
+  return frames
+}
+
+await claim(
+  'a loop is encoded as animation frames that carry only what changed, and a terminal rebuilds every frame from them',
+  () => {
+    const scene: Scene = {
+      dots: 1,
+      branches: [{ kind: 'active', since: 0 }, { kind: 'waiting' }],
+    }
+    const columns = stripColumns(graphics, { dots: 1, branches: 2 })
+    const widthPx = columns * graphics.cellWidth
+    const frames = Array.from({ length: 24 }, (_, index) =>
+      releaseAt(scene, 2000 + (index * 820) / 24)
+    )
+    const text = encodeClip({
+      frames,
+      widthPx,
+      heightPx: H,
+      columns,
+      id: 7,
+      previousId: 6,
+      before: '',
+      after: '',
+    })
+    const rebuilt = playClip(text, widthPx)
+    assert.equal(rebuilt.length, frames.length)
+    for (const [index, frame] of frames.entries())
+      assert.ok(frame.equals(rebuilt[index] as Buffer), `frame ${index + 1}`)
+    const changed = kittyCommands(text)
+      .map(([control]) => controlKeys(control))
+      .filter(keys => keys.a === 'f' && keys.c !== undefined)
+    assert.equal(changed.length, frames.length - 1)
+    for (const keys of changed)
+      assert.ok(Number(keys.s) * Number(keys.v) < (widthPx * H) / 4, JSON.stringify(keys))
+    assert.ok(text.includes('\x1b_Ga=d,d=I,i=6,'), 'the image it replaces is removed')
+  }
+)
 const beside = (columns: number) => `\x1b8\x1b[${ROWS - 1}B\x1b[K\x1b[${columns + 2}C`
 const lastFrame = (text: string) => text.slice(text.lastIndexOf('\x1b[?2026h'))
 
@@ -553,7 +657,7 @@ await claim(
   }
 )
 
-await claim('a sweep summary holds its final frame for 250 ms, then fades out', async () => {
+await claim('a sweep summary holds its final frame briefly, then fades out', async () => {
   assertHoldsThenLeaves((await sweepOutput(live, graphics, found)).frameTimes)
 })
 
@@ -569,7 +673,8 @@ await claim('a slow sweep with nothing to show deletes its strip and keeps no ro
   for (const shape of [empty, { dots: 40, branches: 40 }]) {
     const text = await runSweep(live, graphics, shape)
     assert.ok(text.includes('\x1b[2mCleaning up checkouts… 0.'))
-    assert.ok(placedIds(text).length >= 5)
+    assert.ok(placedIds(text).length >= 1)
+    assert.ok(kittyCommandsSent(text, 'a=f,') >= 5)
     assertNothingLeft(text)
   }
 })
@@ -629,83 +734,6 @@ await claim('release strips show progress and result, then leave nothing', async
   }
 })
 
-const kittyCommands = (text: string): (readonly [string, string])[] =>
-  text
-    .split('\x1b_G')
-    .slice(1)
-    .map(part => {
-      const body = part.slice(0, part.indexOf('\x1b\\'))
-      const separator = body.indexOf(';')
-      return separator === -1 ? [body, ''] : [body.slice(0, separator), body.slice(separator + 1)]
-    })
-const controlKeys = (control: string): Record<string, string> =>
-  Object.fromEntries(control.split(',').map(pair => pair.split('=') as [string, string]))
-
-const playClip = (text: string, widthPx: number): Buffer[] => {
-  const frames: Buffer[] = []
-  let open: { readonly keys: Record<string, string>; data: string } | undefined
-  for (const [control, data] of kittyCommands(text)) {
-    const keys = controlKeys(control)
-    if (keys.a === 'd' || keys.a === 'a') continue
-    open = open === undefined ? { keys, data } : { keys: open.keys, data: open.data + data }
-    if (keys.m === '1') continue
-    const pixels = inflateSync(Buffer.from(open.data, 'base64'))
-    if (open.keys.a === 'T') frames.push(pixels)
-    else {
-      assert.equal(open.keys.a, 'f')
-      assert.equal(open.keys.X, '1', 'the changed pixels replace the old ones')
-      const frame = Buffer.from(frames[Number(open.keys.c) - 1] as Buffer)
-      const [x, y, width, height] = ['x', 'y', 's', 'v'].map(key => Number(open?.keys[key]))
-      for (let row = 0; row < (height as number); row += 1)
-        pixels.copy(
-          frame,
-          (((y as number) + row) * widthPx + (x as number)) * 4,
-          row * (width as number) * 4,
-          (row + 1) * (width as number) * 4
-        )
-      frames.push(frame)
-    }
-    open = undefined
-  }
-  return frames
-}
-
-await claim(
-  'a loop is encoded as animation frames that carry only what changed, and a terminal rebuilds every frame from them',
-  () => {
-    const scene: Scene = {
-      dots: 1,
-      branches: [{ kind: 'active', since: 0 }, { kind: 'waiting' }],
-    }
-    const columns = stripColumns(graphics, { dots: 1, branches: 2 })
-    const widthPx = columns * graphics.cellWidth
-    const frames = Array.from({ length: 24 }, (_, index) =>
-      releaseAt(scene, 2000 + (index * 820) / 24)
-    )
-    const text = encodeClip({
-      frames,
-      widthPx,
-      heightPx: H,
-      columns,
-      id: 7,
-      previousId: 6,
-      before: '',
-      after: '',
-    })
-    const rebuilt = playClip(text, widthPx)
-    assert.equal(rebuilt.length, frames.length)
-    for (const [index, frame] of frames.entries())
-      assert.ok(frame.equals(rebuilt[index] as Buffer), `frame ${index + 1}`)
-    const changed = kittyCommands(text)
-      .map(([control]) => controlKeys(control))
-      .filter(keys => keys.a === 'f' && keys.c !== undefined)
-    assert.equal(changed.length, frames.length - 1)
-    for (const keys of changed)
-      assert.ok(Number(keys.s) * Number(keys.v) < (widthPx * H) / 4, JSON.stringify(keys))
-    assert.ok(text.includes('\x1b_Ga=d,d=I,i=6,'), 'the image it replaces is removed')
-  }
-)
-
 const counted = () => {
   const holds: string[] = []
   const held: QuitGraphics = {
@@ -752,8 +780,20 @@ await claim(
           yield* strip.end(0, true)
           yield* TestClock.adjust(250)
           const landing = since(ended)
-          assert.ok(placedIds(landing).length > 1, 'the landing streams full images')
-          assert.equal(kittyCommandsSent(landing, 'a=f,'), 0, 'no loop while the branch lands')
+          assert.equal(placedIds(landing).length, 1, 'the landing places one image')
+          assert.ok(
+            kittyCommands(landing)
+              .map(([control]) => controlKeys(control))
+              .filter(keys => keys.a === 'f' && keys.r === '1').length > 1,
+            'the landing edits frame 1 in place'
+          )
+          assert.equal(
+            kittyCommands(landing)
+              .map(([control]) => controlKeys(control))
+              .filter(keys => keys.a === 'f' && keys.c !== undefined).length,
+            0,
+            'no loop frames while the branch lands'
+          )
           const finish = yield* Effect.forkChild(strip.finish(RESULT))
           yield* TestClock.adjust(2_000)
           yield* Fiber.join(finish)
@@ -793,13 +833,52 @@ await claim(
       Effect.scoped(
         Effect.gen(function* () {
           yield* sweepIndicator(live, out.stream, held)
-          yield* TestClock.adjust(750)
+          yield* TestClock.adjust(900)
           assert.ok(selectedFrames(out.text()).length > 1, 'the scan is selecting held frames')
         })
       ).pipe(Effect.provide(TestClock.layer()))
     )
     assertNothingLeft(out.text())
     assert.deepEqual(holds, ['begin', 'end'])
+  }
+)
+
+await claim(
+  'every reachable settled release scene has a combined period within 2000 ms and worst-case strip frame memory stays well under 128 MiB',
+  () => {
+    const branchStates: readonly BranchState[] = [
+      { kind: 'waiting' },
+      { kind: 'active', since: 0 },
+      { kind: 'merged', at: 100 },
+      { kind: 'failed', at: 100 },
+    ]
+    for (const first of branchStates) {
+      for (const second of branchStates) {
+        const scene: Scene = { dots: 1, branches: [first, second] }
+        const period = releasePeriod(scene)
+        const hasMovingBranch =
+          first.kind === 'waiting' ||
+          first.kind === 'active' ||
+          second.kind === 'waiting' ||
+          second.kind === 'active'
+        if (hasMovingBranch) {
+          assert.ok(period !== undefined && period <= 2000, `period=${String(period)}`)
+        }
+      }
+    }
+    const wideScene: Scene = {
+      dots: 1,
+      branches: Array.from({ length: 12 }, () => ({ kind: 'active', since: 0 }) as const),
+    }
+    const widePeriod = releasePeriod(wideScene)
+    assert.ok(widePeriod !== undefined && widePeriod <= 2000, `widePeriod=${String(widePeriod)}`)
+    const maxWidthPx = stripColumns(graphics, { dots: 1, branches: 12 }) * graphics.cellWidth
+    const maxFrames = Math.ceil(widePeriod / (1000 / 60))
+    const totalBytes = maxFrames * maxWidthPx * H * 4
+    assert.ok(
+      totalBytes < 64 * 1024 * 1024,
+      `expected < 64 MiB (half of Rex's 128 MiB cap), got ${totalBytes} bytes`
+    )
   }
 )
 

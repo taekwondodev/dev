@@ -69,36 +69,50 @@ const forbiddenHostSuffixes = ['localhost', 'local', 'internal', 'localdomain', 
 
 const normalizedHost = (host: string): string => bracketless(host).toLowerCase().replace(/\.+$/, '')
 
+export type UrlValidationResult =
+  | { readonly ok: true; readonly url: URL }
+  | { readonly ok: false; readonly error: WebNetworkError }
+
+export const validateUrlSync = (input: string): UrlValidationResult => {
+  let url: URL
+  try {
+    url = new URL(input)
+  } catch {
+    return { ok: false, error: refuse('url', `Not an absolute URL: ${input}`) }
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:')
+    return {
+      ok: false,
+      error: refuse('url', `Only http and https destinations are read; refused ${url.protocol}`),
+    }
+  if (url.username !== '' || url.password !== '')
+    return { ok: false, error: refuse('url', 'URLs carrying credentials are refused') }
+  const host = normalizedHost(url.hostname)
+  if (host === '') return { ok: false, error: refuse('url', 'The URL names no host') }
+  const literal = isIP(host) !== 0
+  if (literal && !isPublicAddress(host))
+    return {
+      ok: false,
+      error: refuse('destination', `Non-public address refused before connecting: ${host}`),
+    }
+  const last = host.split('.').at(-1) ?? ''
+  if (
+    !literal &&
+    (forbiddenHostSuffixes.some(suffix => host === suffix || host.endsWith(`.${suffix}`)) ||
+      /^\d+$/.test(last))
+  )
+    return {
+      ok: false,
+      error: refuse('destination', `Non-public host name refused: ${host}`),
+    }
+  url.hash = ''
+  return { ok: true, url }
+}
+
 export const validateUrl = (input: string): Effect.Effect<URL, WebNetworkError> =>
   Effect.suspend(() => {
-    let url: URL
-    try {
-      url = new URL(input)
-    } catch {
-      return Effect.fail(refuse('url', `Not an absolute URL: ${input}`))
-    }
-    if (url.protocol !== 'http:' && url.protocol !== 'https:')
-      return Effect.fail(
-        refuse('url', `Only http and https destinations are read; refused ${url.protocol}`)
-      )
-    if (url.username !== '' || url.password !== '')
-      return Effect.fail(refuse('url', 'URLs carrying credentials are refused'))
-    const host = normalizedHost(url.hostname)
-    if (host === '') return Effect.fail(refuse('url', 'The URL names no host'))
-    const literal = isIP(host) !== 0
-    if (literal && !isPublicAddress(host))
-      return Effect.fail(
-        refuse('destination', `Non-public address refused before connecting: ${host}`)
-      )
-    const last = host.split('.').at(-1) ?? ''
-    if (
-      !literal &&
-      (forbiddenHostSuffixes.some(suffix => host === suffix || host.endsWith(`.${suffix}`)) ||
-        /^\d+$/.test(last))
-    )
-      return Effect.fail(refuse('destination', `Non-public host name refused: ${host}`))
-    url.hash = ''
-    return Effect.succeed(url)
+    const result = validateUrlSync(input)
+    return result.ok ? Effect.succeed(result.url) : Effect.fail(result.error)
   })
 
 const DNS_TIMEOUT = Duration.seconds(10)
@@ -216,6 +230,13 @@ type PinnedRequestOptions = Http.RequestOptions & {
 const MAX_CONTENT_ENCODINGS = 3
 const HAPPY_EYEBALLS_TIMEOUT_MS = 250
 
+const toUint8Array = (chunks: readonly Buffer[], total: number): Uint8Array => {
+  if (total === 0) return new Uint8Array()
+  const [only] = chunks
+  const combined = chunks.length === 1 && only !== undefined ? only : Buffer.concat(chunks, total)
+  return new Uint8Array(combined.buffer, combined.byteOffset, combined.byteLength)
+}
+
 let cachedHttpAgent: Http.Agent | undefined
 let cachedHttpsAgent: Https.Agent | undefined
 
@@ -325,7 +346,15 @@ const singleRequest = (
           ? callback(null, resolved)
           : callback(null, primary.address, primary.family),
     }
-    const request = client.request(options)
+    let request: Http.ClientRequest
+    try {
+      request = client.request(options)
+    } catch (cause) {
+      resume(
+        Effect.fail(refuse('connection', `${url.origin} could not be read: ${errorText(cause)}`))
+      )
+      return Effect.void
+    }
     let activeTransforms: readonly Transform[] = []
     let settled = false
     const destroyTransforms = () => {
@@ -350,15 +379,22 @@ const singleRequest = (
     request.on('response', response => {
       const status = response.statusCode ?? 0
       if (redirectStatuses.has(status) && singleHeader(response.headers.location) !== undefined) {
+        const rawLength = singleHeader(response.headers['content-length'])?.trim()
+        const redirectResult = Effect.succeed({
+          status,
+          headers: response.headers,
+          body: new Uint8Array(),
+          truncated: false,
+        })
+        if (rawLength === '0') {
+          response.on('error', () => finish(redirectResult))
+          response.once('end', () => process.nextTick(() => finish(redirectResult)))
+          response.once('close', () => finish(redirectResult))
+          response.resume()
+          return
+        }
         response.destroy()
-        finish(
-          Effect.succeed({
-            status,
-            headers: response.headers,
-            body: new Uint8Array(),
-            truncated: false,
-          })
-        )
+        finish(redirectResult)
         return
       }
       const built = buildDecompressors(response.headers['content-encoding'])
@@ -372,7 +408,7 @@ const singleRequest = (
         finish(
           Effect.fail(
             refuse(
-              'connection',
+              'limit',
               `${url.origin} returned an unsupported content encoding: ${built.encoding}`
             )
           )
@@ -390,7 +426,7 @@ const singleRequest = (
           Effect.succeed({
             status,
             headers: response.headers,
-            body: new Uint8Array(Buffer.concat(chunks, received)),
+            body: toUint8Array(chunks, received),
             truncated,
           })
         )
@@ -421,6 +457,11 @@ const singleRequest = (
         })
       }
       response.on('error', failBody)
+      response.on('aborted', () => failBody(new Error('response was aborted')))
+      response.on('close', () => {
+        if (!settled && !truncated && !response.complete)
+          failBody(new Error('response closed before completion'))
+      })
       let output: Readable = response
       if (transforms.length > 0) {
         enforceLayerCap(response)

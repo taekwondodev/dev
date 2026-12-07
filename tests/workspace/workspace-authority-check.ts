@@ -1,13 +1,9 @@
 import assert from 'node:assert/strict'
-import { spawn, spawnSync } from 'node:child_process'
 import { DatabaseSync } from 'node:sqlite'
 import {
   chmodSync,
-  cpSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
-  readdirSync,
   realpathSync,
   rmSync,
   renameSync,
@@ -15,9 +11,7 @@ import {
   readFileSync,
   writeFileSync,
 } from 'node:fs'
-import { tmpdir, userInfo } from 'node:os'
-import { isAbsolute, join, relative } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { join } from 'node:path'
 import * as Effect from 'effect/Effect'
 import * as Stream from 'effect/Stream'
 import {
@@ -30,52 +24,38 @@ import {
 import { unsupportedAuthorityStorage, WorkspaceAuthority } from '../../src/workspace-authority.ts'
 import { canonicalGitWorkspace } from '../../src/workspace-git.ts'
 import { authorityPaths } from '../../src/workspace-authority-root.ts'
-import { conversationRecord } from '../../src/workspace-attachment.ts'
-import { acquireConversationPresence } from '../../src/workspace-gates.ts'
+import { acquirePathGates, acquireStructureGate, releaseGates } from '../../src/workspace-gates.ts'
+import { transaction } from '../../src/workspace-sqlite.ts'
 import { native } from '../../src/native.ts'
-import { deferred, equalWith, makeClaims } from './workspace-check-support.ts'
+import { equalWith } from './workspace-check-support.ts'
+import { faultInjector, openLifecycle, type TestAttachment } from './workspace-test-lifecycle.ts'
 import {
-  faultInjector,
-  openLifecycle,
-  type TestAttachment,
-  type TestLifecycle,
-} from './workspace-test-lifecycle.ts'
+  endProcessUse,
+  expectWorkspaceError,
+  findUse,
+  inside,
+  liveProcess,
+  makeAuthorityCheckContext,
+  moduleUrl,
+  processExecution,
+  ready,
+  startProcessUse,
+} from './workspace-authority-check-support.ts'
 
-const inside = (parent: string, path: string) => {
-  const offset = relative(parent, path)
-  return offset === '' || (!offset.startsWith('..') && !isAbsolute(offset))
-}
+const {
+  sandbox,
+  claim,
+  passed,
+  repo,
+  root,
+  git,
+  initRepository,
+  conversation,
+  runChild,
+  initPrimaryRepo,
+  cleanup,
+} = makeAuthorityCheckContext('dev-workspace-authority-check-')
 
-const sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'dev-workspace-authority-check-')))
-const { claim, passed } = makeClaims()
-const repo = join(sandbox, 'repo')
-const root = join(sandbox, 'authority')
-const moduleUrl = new URL('./workspace-test-lifecycle.ts', import.meta.url).href
-const srcSpecifier = (module: string) =>
-  JSON.stringify(new URL(`../../src/${module}`, import.meta.url).href)
-mkdirSync(repo)
-const git = (args: readonly string[], cwd = repo): string => {
-  const result = spawnSync('git', [...args], { cwd, encoding: 'utf8' })
-  if (result.status !== 0) throw new Error(`${args.join(' ')} failed: ${result.stderr}`)
-  return result.stdout.trim()
-}
-const initRepository = (path: string, file: string, content: string): string => {
-  mkdirSync(path)
-  git(['init', '--quiet', '-b', 'main'], path)
-  git(['config', 'user.name', 'Workspace Authority Test'], path)
-  git(['config', 'user.email', 'workspace-authority@example.invalid'], path)
-  writeFileSync(join(path, file), content)
-  git(['add', file], path)
-  git(['commit', '--quiet', '-m', 'fixture'], path)
-  return git(['rev-parse', 'HEAD'], path)
-}
-const conversation = (name: string) => {
-  const dataHome = join(sandbox, `data-${name}`)
-  mkdirSync(dataHome, { recursive: true })
-  const sessionFile = join(dataHome, 'session.jsonl')
-  writeFileSync(sessionFile, '{}\n', { mode: 0o600 })
-  return { sessionId: `session-${name}`, sessionFile, dataHome }
-}
 const initializeSeparateRepository = (path: string, common: string) => {
   mkdirSync(path)
   git(['init', '--quiet', '-b', 'main', '--separate-git-dir', common], path)
@@ -105,159 +85,17 @@ const authorizeRead = async (
     await owner.close()
   }
 }
-const replaceDirectoryAtSamePath = (path: string) => {
+const replaceDirectoryWithSymlink = (path: string) => {
   const backup = `${path}.original`
   renameSync(path, backup)
-  cpSync(backup, path, { recursive: true })
+  symlinkSync(backup, path)
 }
-const expectWorkspaceError = async (
-  promise: Promise<unknown>,
-  outcome: WorkspaceError['outcome']
-) => {
-  await assert.rejects(
-    promise,
-    error => error instanceof WorkspaceError && error.outcome === outcome
-  )
-}
-const switchStage = async (reader: TestLifecycle, operationId: string) =>
-  (await reader.inspect({})).flatMap(view => view.pending).find(item => item.id === operationId)
-    ?.stage
-
-const children = new Set<ReturnType<typeof spawn>>()
-process.on('exit', () => {
-  for (const child of children) child.kill('SIGKILL')
-})
-const runChild = (code: string): Promise<string> =>
-  new Promise((resolveOutput, reject) => {
-    const child = spawn(process.execPath, ['--input-type=module', '-e', code], {
-      cwd: process.cwd(),
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-    children.add(child)
-    child.once('close', () => children.delete(child))
-    let stdout = ''
-    let stderr = ''
-    child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
-      stdout += chunk
-    })
-    child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
-      stderr += chunk
-    })
-    child.once('error', reject)
-    child.once('close', codeValue =>
-      codeValue === 0
-        ? resolveOutput(stdout.trim())
-        : reject(new Error(`Child failed (${codeValue}): ${stderr}`))
-    )
-  })
-const deviceObserver = join(sandbox, 'simulated-device.mjs')
-writeFileSync(
-  deviceObserver,
-  `import fs from 'node:fs'
-import { syncBuiltinESMExports } from 'node:module'
-import { resolve, sep } from 'node:path'
-import { native } from ${srcSpecifier('native.ts')}
-const addon = native()
-const applies = path => {
-  const base = process.env.DEV_IDENTITY_PATH
-  const resolved = resolve(String(path))
-  return base !== undefined && (resolved === base || resolved.startsWith(base + sep))
-}
-const observe = original => (path, options) => {
-  const result = original(path, options)
-  if (result === undefined || result === null) return result
-  if (!applies(path)) return result
-  const device = process.env.DEV_IDENTITY_DEVICE
-  return new Proxy(result, {
-    get(target, property) {
-      if (property === 'dev' && device !== undefined)
-        return typeof target.dev === 'bigint' ? BigInt(device) : Number(device)
-      return Reflect.get(target, property, target)
-    }
-  })
-}
-fs.statSync = observe(fs.statSync)
-fs.lstatSync = observe(fs.lstatSync)
-const behavior = () => {
-  const control = process.env.DEV_IDENTITY_CONTROL
-  if (control !== undefined && fs.existsSync(control)) return fs.readFileSync(control, 'utf8')
-  return process.env.DEV_IDENTITY_BEHAVIOR ?? ''
-}
-const originalObservations = addon.observeDirectories
-addon.observeDirectories = paths => {
-  const observed = originalObservations(paths)
-  if (!Array.isArray(observed)) return observed
-  const result = []
-  for (let index = 0; index < observed.length; index += 1) {
-    const tuple = observed[index]
-    const path = paths[index]
-    if (!applies(path)) {
-      result.push(tuple)
-      continue
-    }
-    if (behavior() === 'fail') throw new Error('fixture volume UUID lookup failure')
-    if (behavior() === 'replace') {
-      const base = process.env.DEV_IDENTITY_PATH
-      fs.renameSync(base, base + '.identity-original')
-      fs.cpSync(base + '.identity-original', base, { recursive: true })
-      const after = fs.lstatSync(path, { bigint: true })
-      if (String(after.ino) !== tuple[1]) return { kind: 'changed', index }
-    }
-    result.push([process.env.DEV_IDENTITY_DEVICE ?? tuple[0], tuple[1], tuple[2]])
-  }
-  return result
-}
-syncBuiltinESMExports()
-`
-)
-const simulatedDevice = (path: string, device: string, behavior = '', control = ''): string => `
-  import { Worker } from 'node:worker_threads'
-  const startWorker = (url, options) => new Worker(url, {
-    ...options,
-    env: { ...process.env, DEV_IDENTITY_PATH: ${JSON.stringify(path)}, DEV_IDENTITY_DEVICE: ${JSON.stringify(device)}, DEV_IDENTITY_BEHAVIOR: ${JSON.stringify(behavior)}, DEV_IDENTITY_CONTROL: ${JSON.stringify(control)} },
-    execArgv: [...(options.execArgv ?? []), '--import', ${JSON.stringify(pathToFileURL(deviceObserver).href)}]
-  })
-`
-const processExecution = (name: string): WorkspaceExecution => ({
-  sessionId: `${name}-session`,
-  taskKey: `${name}-task`,
-  attemptId: `${name}-attempt`,
-  generation: `${name}-generation`,
-})
 const foreignExecution = (attemptId: string): WorkspaceExecution => ({
   sessionId: 'delegated-session',
   taskKey: 'foreign',
   attemptId,
   generation: 'foreign',
 })
-const liveProcess = {
-  pid: process.pid,
-  parent: process.ppid,
-  group: process.pid,
-  birth: 'authority-check',
-}
-const startProcessUse = async (
-  attachment: TestAttachment,
-  grant: WorkspaceGrant,
-  launched: WorkspaceExecution
-) => {
-  await attachment.reportExecution(grant, { kind: 'launch-intent', execution: launched })
-  await attachment.reportExecution(grant, { kind: 'spawned', process: liveProcess })
-  await attachment.reportExecution(grant, { kind: 'started' })
-}
-const endProcessUse = async (attachment: TestAttachment, grant: WorkspaceGrant) => {
-  await attachment.reportExecution(grant, { kind: 'observed', processes: [] })
-  await attachment.reportExecution(grant, {
-    kind: 'quiescent',
-    reason: 'fixture process family observed gone',
-  })
-}
-const findUse = async (lifecycleValue: TestLifecycle, useId: string) =>
-  (await lifecycleValue.inspect({})).flatMap(view => view.uses).find(use => use.id === useId)
-const ready = (result: Awaited<ReturnType<TestAttachment['authorizeWriter']>>) => {
-  if (result.kind !== 'ready') throw new Error(`Expected a ready grant, got ${result.kind}`)
-  return result.grant
-}
 const refusedWithoutCommits = (checkout: string, holder: string | undefined) => ({
   outcome: 'blocked',
   message: `Checkout ${checkout} has no commits to create a worktree from. Another session is writing here or dev cannot confirm it stopped. The call did not run; retry once that session's work is confirmed stopped. ${
@@ -266,184 +104,86 @@ const refusedWithoutCommits = (checkout: string, holder: string | undefined) => 
       : `Once nothing still works in any of the task's checkouts, the user may run dev workspace release ${holder}, which deletes all of that task's managed worktrees and artifacts.`
   }`,
 })
-const resolveDefaultRoot = (
-  installation: URL,
-  cwd: string,
-  env: Readonly<Record<string, string>>
-): string => {
-  const resolver = new URL('src/workspace-authority-root.ts', installation).href
-  const result = spawnSync(
-    process.execPath,
-    [
-      '--input-type=module',
-      '-e',
-      `const { defaultAuthorityRoot } = await import(${JSON.stringify(resolver)})
-      process.stdout.write(JSON.stringify(defaultAuthorityRoot()))`,
-    ],
-    { cwd, env: { ...process.env, ...env }, encoding: 'utf8', timeout: 30000 }
-  )
-  if (result.status !== 0 || result.stdout.length === 0)
-    throw new Error(`The default root was not resolved (${result.status}): ${result.stderr}`)
-  const resolved: unknown = JSON.parse(result.stdout)
-  if (typeof resolved !== 'string') throw new Error('The resolver returned a non-string root')
-  return resolved
-}
 
 try {
-  git(['init', '--quiet', '-b', 'main'])
-  git(['config', 'user.name', 'Workspace Authority Test'])
-  git(['config', 'user.email', 'workspace-authority@example.invalid'])
-  writeFileSync(join(repo, 'tracked.txt'), 'committed fixture\n')
-  writeFileSync(join(repo, '.gitignore'), 'ignored.txt\n')
-  git(['add', 'tracked.txt', '.gitignore'])
-  git(['commit', '--quiet', '-m', 'fixture'])
-  const commit = git(['rev-parse', 'HEAD'])
+  const commit = initPrimaryRepo()
 
   await claim(
-    'a fresh attachment and a resumed conversation recognize the same checkout when its observed device number changes after reopening the authority',
+    'renaming or moving a registered repository directory keeps it usable at the new path while prior reservations report directory-missing',
     async () => {
-      const identityRepo = join(sandbox, 'reboot-identity-repo')
-      const identityRoot = join(sandbox, 'reboot-identity-authority')
-      initRepository(identityRepo, 'tracked.txt', 'reboot identity fixture\n')
-      const resumedConversation = conversation('reboot-identity-resume')
-      const freshConversation = conversation('reboot-identity-fresh')
-      const initial = JSON.parse(
-        await runChild(`
-          ${simulatedDevice(identityRepo, '16777234')}
-          const { openLifecycle } = await import(${JSON.stringify(moduleUrl)})
-          const lifecycle = await openLifecycle({ root: ${JSON.stringify(identityRoot)}, startWorker })
-          let attachment
-          let outcome
-          try {
-            attachment = await lifecycle.attach({ conversation: ${JSON.stringify(resumedConversation)}, cwd: ${JSON.stringify(identityRepo)} })
-            outcome = (await attachment.authorize({ kind: 'read' })).kind
-          } catch (error) {
-            outcome = error.outcome ?? 'error'
-          } finally {
-            if (attachment) await attachment.close()
-            await lifecycle.close()
-          }
-          console.log(JSON.stringify({ outcome }))
-        `)
-      ) as { outcome: string }
-      assert.equal(initial.outcome, 'ready')
-      const reopened = JSON.parse(
-        await runChild(`
-          ${simulatedDevice(identityRepo, '16777232')}
-          const { openLifecycle } = await import(${JSON.stringify(moduleUrl)})
-          const lifecycle = await openLifecycle({ root: ${JSON.stringify(identityRoot)}, startWorker })
-          const attach = async conversation => {
-            let attachment
-            try {
-              attachment = await lifecycle.attach({ conversation, cwd: ${JSON.stringify(identityRepo)} })
-              return { outcome: (await attachment.authorize({ kind: 'read' })).kind }
-            } catch (error) {
-              return { outcome: error.outcome ?? 'error', message: error.message }
-            } finally {
-              if (attachment) await attachment.close()
-            }
-          }
-          const fresh = await attach(${JSON.stringify(freshConversation)})
-          const resumed = await attach(${JSON.stringify(resumedConversation)})
-          await lifecycle.close()
-          console.log(JSON.stringify({ fresh, resumed }))
-        `)
-      ) as {
-        fresh: { outcome: string; message?: string }
-        resumed: { outcome: string; message?: string }
-      }
-      assert.deepEqual(reopened, {
-        fresh: { outcome: 'ready' },
-        resumed: { outcome: 'ready' },
-      })
-    }
-  )
+      const movedAuthority = join(sandbox, 'moved-repo-authority')
+      const originalPath = join(sandbox, 'rs-server')
+      const renamedPath = join(sandbox, 'rs-auth')
+      initRepository(originalPath, 'tracked.txt', 'rename fixture\n')
+      const owner = await openLifecycle({ root: movedAuthority })
+      try {
+        const beforeMove = await owner.attach({
+          conversation: conversation('moved-before'),
+          cwd: originalPath,
+        })
+        const beforeGrant = ready(await beforeMove.authorize({ kind: 'write' }))
+        await beforeMove.close()
 
-  await claim(
-    'native volume UUID lookup failures refuse without fallback and path replacement during lookup is detected',
-    async () => {
-      for (const behavior of ['fail', 'replace'] as const) {
-        const path = join(sandbox, `resolver-${behavior}-repo`)
-        const authorityRoot = join(sandbox, `resolver-${behavior}-authority`)
-        initRepository(path, 'tracked.txt', `resolver ${behavior} fixture\\n`)
-        const outcome = JSON.parse(
-          await runChild(`
-            ${simulatedDevice(path, '16777232', behavior)}
-            const { openLifecycle } = await import(${JSON.stringify(moduleUrl)})
-            const lifecycle = await openLifecycle({ root: ${JSON.stringify(authorityRoot)}, startWorker })
-            let attachment
-            let result
-            let message
-            try {
-              attachment = await lifecycle.attach({ conversation: ${JSON.stringify(conversation(`resolver-${behavior}`))}, cwd: ${JSON.stringify(path)} })
-              result = (await attachment.authorize({ kind: 'read' })).kind
-            } catch (error) {
-              result = error.outcome ?? 'error'
-              message = error.message
-            } finally {
-              if (attachment) await attachment.close()
-              await lifecycle.close()
-            }
-            console.log(JSON.stringify({ outcome: result, message }))
-          `)
-        ) as { outcome: string; message?: string }
-        assert.equal(
-          outcome.outcome,
-          behavior === 'replace' ? 'review-required' : 'unavailable',
-          JSON.stringify(outcome)
-        )
-        if (behavior !== 'replace')
-          assert.match(outcome.message ?? '', /Cannot observe persistent filesystem identity/)
+        renameSync(originalPath, renamedPath)
+
+        const afterMove = await owner.attach({
+          conversation: conversation('moved-after'),
+          cwd: renamedPath,
+        })
+        try {
+          const afterGrant = ready(await afterMove.authorize({ kind: 'write' }))
+          assert.equal(afterGrant.checkout, realpathSync(renamedPath))
+          assert.notEqual(afterGrant.repositoryId, beforeGrant.repositoryId)
+        } finally {
+          await afterMove.close()
+        }
+
+        const views = await owner.inspect({})
+        const prior = views.find(view => view.workspaceId === beforeGrant.workspaceId)
+        assert.ok(prior !== undefined, 'prior reservation remains inspectable for release')
+        assert.equal(prior.directoryMissing, true)
+      } finally {
+        await owner.close()
       }
     }
   )
 
   await claim(
-    'one process looks up volume identity afresh under a non-ASCII path: a failing lookup refuses admission and a recovered lookup admits again',
+    'deleting and re-cloning a repository at the same path remains usable without physical-identity refusal',
     async () => {
-      const path = join(sandbox, 'resolver-fresh-répertoire')
-      const authorityRoot = join(sandbox, 'resolver-fresh-authority')
-      const control = join(sandbox, 'resolver-fresh-control')
-      initRepository(path, 'tracked.txt', 'resolver fresh fixture\n')
-      const outcomes = JSON.parse(
-        await runChild(`
-          ${simulatedDevice(path, '16777232', '', control)}
-          import { writeFileSync } from 'node:fs'
-          const { openLifecycle } = await import(${JSON.stringify(moduleUrl)})
-          const lifecycle = await openLifecycle({ root: ${JSON.stringify(authorityRoot)}, startWorker })
-          const attachment = await lifecycle.attach({ conversation: ${JSON.stringify(conversation('resolver-fresh'))}, cwd: ${JSON.stringify(path)} })
-          const outcomes = []
-          try {
-            for (const behavior of ['', 'fail', '']) {
-              writeFileSync(${JSON.stringify(control)}, behavior)
-              const started = performance.now()
-              try {
-                outcomes.push({ behavior, outcome: (await attachment.authorize({ kind: 'read' })).kind, ms: performance.now() - started })
-              } catch (error) {
-                outcomes.push({ behavior, outcome: error.outcome ?? 'error', ms: performance.now() - started })
-              }
-            }
-          } finally {
-            await attachment.close()
-            await lifecycle.close()
-          }
-          console.log(JSON.stringify(outcomes))
-        `)
-      ) as { behavior: string; outcome: string; ms: number }[]
-      assert.deepEqual(
-        outcomes.map(({ behavior, outcome }) => ({ behavior, outcome })),
-        [
-          { behavior: '', outcome: 'ready' },
-          { behavior: 'fail', outcome: 'review-required' },
-          { behavior: '', outcome: 'ready' },
-        ],
-        JSON.stringify(outcomes)
-      )
+      const reclonedAuthority = join(sandbox, 'recloned-repo-authority')
+      const reclonedPath = join(sandbox, 'recloned-repo')
+      initRepository(reclonedPath, 'tracked.txt', 'first clone\n')
+      const owner = await openLifecycle({ root: reclonedAuthority })
+      try {
+        const initial = await owner.attach({
+          conversation: conversation('recloned-initial'),
+          cwd: reclonedPath,
+        })
+        ready(await initial.authorize({ kind: 'read' }))
+        await initial.close()
+
+        rmSync(reclonedPath, { recursive: true, force: true })
+        initRepository(reclonedPath, 'tracked.txt', 'fresh clone\n')
+
+        const fresh = await owner.attach({
+          conversation: conversation('recloned-fresh'),
+          cwd: reclonedPath,
+        })
+        try {
+          const grant = ready(await fresh.authorize({ kind: 'write' }))
+          assert.equal(grant.checkout, realpathSync(reclonedPath))
+        } finally {
+          await fresh.close()
+        }
+      } finally {
+        await owner.close()
+      }
     }
   )
 
   await claim(
-    'checkout, common-directory and Git-admin replacements at unchanged paths still refuse a resumed workspace',
+    'checkout, common-directory and Git-admin symlink replacements at unchanged paths still refuse a resumed workspace',
     async () => {
       const checkoutPath = join(sandbox, 'replaced-checkout')
       const checkoutGitDir = join(sandbox, 'replaced-checkout-git')
@@ -453,7 +193,7 @@ try {
       assert.deepEqual(await authorizeRead(checkoutAuthority, checkoutPath, checkoutConversation), {
         outcome: 'ready',
       })
-      replaceDirectoryAtSamePath(checkoutPath)
+      replaceDirectoryWithSymlink(checkoutPath)
       const checkoutResult = await authorizeRead(
         checkoutAuthority,
         checkoutPath,
@@ -469,7 +209,7 @@ try {
       assert.deepEqual(await authorizeRead(commonAuthority, commonPath, commonConversation), {
         outcome: 'ready',
       })
-      replaceDirectoryAtSamePath(commonGitDir)
+      replaceDirectoryWithSymlink(commonGitDir)
       const commonResult = await authorizeRead(commonAuthority, commonPath, commonConversation)
       equalWith(commonResult.outcome, 'review-required', commonResult.message)
 
@@ -483,7 +223,7 @@ try {
       assert.deepEqual(await authorizeRead(adminAuthority, adminPath, adminConversation), {
         outcome: 'ready',
       })
-      replaceDirectoryAtSamePath(adminDirectory)
+      replaceDirectoryWithSymlink(adminDirectory)
       const adminResult = await authorizeRead(adminAuthority, adminPath, adminConversation)
       equalWith(adminResult.outcome, 'review-required', adminResult.message)
     }
@@ -1150,14 +890,24 @@ try {
         conversation: conversation('delegated'),
         cwd: repo,
       })
-      const delegatedResult = ready(await delegating.authorize({ kind: 'delegated-write' }))
+      const [delegatedResult, secondDelegated] = (
+        await Promise.all([
+          delegating.authorize({ kind: 'delegated-write' }),
+          delegating.authorize({ kind: 'delegated-write' }),
+        ])
+      ).map(ready)
       assert.equal(delegatedResult.origin, 'managed')
       assert.notEqual(delegatedResult.checkout, firstGrant.checkout)
       assert.equal(git(['rev-parse', 'HEAD'], delegatedResult.checkout), commit)
       assert.notEqual(delegatedResult.workspaceId, firstGrant.workspaceId)
-      const secondDelegated = ready(await delegating.authorize({ kind: 'delegated-write' }))
       assert.notEqual(secondDelegated.workspaceId, delegatedResult.workspaceId)
       assert.equal(git(['rev-parse', 'HEAD'], secondDelegated.checkout), commit)
+      for (const worktree of [delegatedResult, secondDelegated])
+        assert.throws(
+          () => acquirePathGates(authorityPaths(root), worktree.checkout, 'writer'),
+          /Write lock is busy/,
+          'each delegated worktree keeps its writer lock after a sibling worktree is allocated'
+        )
       return {
         readerOne: firstReader,
         readerTwo: secondReader,
@@ -1203,6 +953,10 @@ try {
         'one foreign task per conversation and checkout'
       )
       assert.notEqual(second.workspaceId, elsewhere.workspaceId)
+      assert.doesNotThrow(
+        () => releaseGates(acquirePathGates(authorityPaths(root), foreignRepo, 'removal')),
+        'allocating a foreign worktree releases its temporary lock on the source checkout'
+      )
       const views = await lifecycle.inspect({ cwd: foreignRepo })
       for (const grant of [elsewhere, second])
         assert.ok(
@@ -2463,1087 +2217,251 @@ try {
   await traversalAttachment.close()
   await traversalLifecycle.close()
 
-  const fenceRepo = join(sandbox, 'fence-repo')
-  const fenceLinked = join(sandbox, 'fence-linked')
-  const fenceCommit = initRepository(fenceRepo, 'tracked.txt', 'fence fixture\n')
-  git(['worktree', 'add', '--quiet', '-b', 'fence-linked', fenceLinked, fenceCommit], fenceRepo)
-
   await claim(
-    'a live ordinary write execution isolates a contender from its checkout and fences nothing in a linked worktree, in-process or from another process',
+    'explicit isolation allocates detached, branch, and newBranch worktrees, rejects unsafe or conflicting refs, live executions, and checkout filters, retains existing tasks, and reports already-isolated on managed checkouts',
     async () => {
-      const fenceRoot = join(sandbox, 'fence-authority')
-      const fenceLifecycle = await openLifecycle({ root: fenceRoot })
-      const fencePrimary = await fenceLifecycle.attach({
-        conversation: conversation('fence-primary'),
-        cwd: fenceRepo,
-      })
-      ready(await fencePrimary.authorize({ kind: 'write' }))
-      const fenceAgentExecution = processExecution('fence-agent')
-      const fenceAgent = ready(
-        await fencePrimary.authorize({ kind: 'write', execution: fenceAgentExecution })
+      const isoRoot = join(sandbox, 'isolate-authority')
+      const isoRepo = join(sandbox, 'isolate-repo')
+      mkdirSync(isoRepo, { recursive: true })
+      git(['init', '--quiet', '-b', 'main', isoRepo])
+      git(['config', 'user.email', 'isolate@example.invalid'], isoRepo)
+      git(['config', 'user.name', 'Isolate Check'], isoRepo)
+      writeFileSync(join(isoRepo, 'file.txt'), 'base\n')
+      git(['add', 'file.txt'], isoRepo)
+      git(['commit', '--quiet', '-m', 'base'], isoRepo)
+      const baseCommit = git(['rev-parse', 'HEAD'], isoRepo).trim()
+      git(['switch', '--quiet', '-c', 'feature/existing'], isoRepo)
+      writeFileSync(join(isoRepo, 'file.txt'), 'feature\n')
+      git(['add', 'file.txt'], isoRepo)
+      git(['commit', '--quiet', '-m', 'feature'], isoRepo)
+      const featureCommit = git(['rev-parse', 'HEAD'], isoRepo).trim()
+      git(['branch', 'v1', featureCommit], isoRepo)
+      git(['tag', 'v1', baseCommit], isoRepo)
+      git(['switch', '--quiet', '-c', 'filtered-branch'], isoRepo)
+      writeFileSync(join(isoRepo, '.gitattributes'), '*.txt filter=fixture\n')
+      git(['add', '.gitattributes'], isoRepo)
+      git(['commit', '--quiet', '-m', 'filter'], isoRepo)
+      git(['switch', '--quiet', 'main'], isoRepo)
+      const prunableWorktree = join(sandbox, 'prunable-worktree')
+      git(
+        ['worktree', 'add', '--quiet', '-b', 'prunable-branch', prunableWorktree, 'HEAD'],
+        isoRepo
       )
-      await startProcessUse(fencePrimary, fenceAgent, fenceAgentExecution)
-      const fenceContender = await fenceLifecycle.attach({
-        conversation: conversation('fence-contender'),
-        cwd: fenceRepo,
-      })
-      const fenceContention = await fenceContender.authorize({ kind: 'write' })
-      if (fenceContention.kind !== 'handoff')
-        throw new Error('A live write execution did not isolate a contender')
-      await fenceContender.handoff(fenceContention.handoff, async () => 'cancelled')
-      await fenceContender.close()
-      const fenceSibling = await fenceLifecycle.attach({
-        conversation: conversation('fence-sibling'),
-        cwd: fenceLinked,
-      })
-      const fenceSiblingWrite = ready(await fenceSibling.authorize({ kind: 'write' }))
-      const fenceSiblingShellExecution = processExecution('fence-sibling-shell')
-      const fenceSiblingShell = ready(
-        await fenceSibling.authorize({
-          kind: 'opaque',
-          within: fenceSiblingWrite,
-          execution: fenceSiblingShellExecution,
-        })
-      )
-      await startProcessUse(fenceSibling, fenceSiblingShell, fenceSiblingShellExecution)
-      await endProcessUse(fenceSibling, fenceSiblingShell)
-      await fenceSibling.close()
-      const fenceCrossProcess = await runChild(`
-        import { openLifecycle } from ${JSON.stringify(moduleUrl)}
-        const lifecycle = await openLifecycle({ root: ${JSON.stringify(fenceRoot)} })
-        const attachment = await lifecycle.attach({
-          conversation: ${JSON.stringify(conversation('fence-cross-process'))},
-          cwd: ${JSON.stringify(fenceLinked)},
-          selection: ${JSON.stringify({ taskId: fenceSiblingWrite.taskId, workspaceId: fenceSiblingWrite.workspaceId })},
-        })
-        const write = await attachment.authorize({ kind: 'write' })
-        const shell = await attachment.authorize({
-          kind: 'opaque', within: write.grant,
-          execution: ${JSON.stringify(processExecution('fence-cross-process'))},
-        })
-        await attachment.reportExecution(shell.grant, { kind: 'launch-failed', reason: 'not launched' })
-        await attachment.close()
-        await lifecycle.close()
-        console.log(shell.kind)
-      `)
-      assert.equal(fenceCrossProcess, 'ready')
-      await endProcessUse(fencePrimary, fenceAgent)
-      await fencePrimary.close()
-      await fenceLifecycle.close()
-    }
-  )
+      rmSync(prunableWorktree, { recursive: true, force: true })
+      writeFileSync(join(isoRepo, 'uncommitted.txt'), 'keep untouched\n')
 
-  await claim(
-    'closing with a live dependent records both it and its parent unknown, not quiescent, so the checkout is reported blocked',
-    async () => {
-      const closeRoot = join(sandbox, 'close-nesting-authority')
-      const closeLifecycle = await openLifecycle({ root: closeRoot })
-      const closeAttachment = await closeLifecycle.attach({
-        conversation: conversation('close-nesting'),
-        cwd: fenceRepo,
-      })
-      const closeParent = ready(await closeAttachment.authorize({ kind: 'write' }))
-      const closeDependent = ready(
-        await closeAttachment.authorize({
-          kind: 'native-file-write',
-          within: closeParent,
-          path: 'tracked.txt',
-        })
-      )
-      await closeAttachment.reportExecution(closeDependent, { kind: 'operation-started' })
-      await closeAttachment.close()
-      await closeLifecycle.close()
-      const closeRecovery = await openLifecycle({ root: closeRoot })
-      assert.equal((await findUse(closeRecovery, closeDependent.useId))?.stage, 'unknown')
-      assert.equal((await findUse(closeRecovery, closeParent.useId))?.stage, 'unknown')
-      assert.equal(
-        (await closeRecovery.inspect({})).find(view => view.workspaceId === closeParent.workspaceId)
-          ?.outcome,
-        'blocked'
-      )
-      await closeRecovery.close()
-    }
-  )
-
-  await claim(
-    'a confirmed host transition keeps an unknown dependent and its parent unknown, so the old checkout still isolates contenders while a linked worktree writes',
-    async () => {
-      const launderRoot = join(sandbox, 'launder-authority')
-      const launderLifecycle = await openLifecycle({ root: launderRoot })
-      const launderMain = await launderLifecycle.attach({
-        conversation: conversation('launder-main'),
-        cwd: fenceRepo,
-      })
-      const launderParent = ready(await launderMain.authorize({ kind: 'write' }))
-      const launderAllocator = await launderLifecycle.attach({
-        conversation: conversation('launder-allocator'),
-        cwd: fenceRepo,
-      })
-      const launderTarget = ready(await launderAllocator.authorize({ kind: 'delegated-write' }))
-      await launderAllocator.close()
-      const launderScoped = ready(
-        await launderMain.authorize({
-          kind: 'native-file-write',
-          within: launderParent,
-          path: 'tracked.txt',
-        })
-      )
-      await launderMain.reportExecution(launderScoped, {
-        kind: 'unknown',
-        reason: 'test-native-write-outcome-unknown',
-      })
-      const launderTransition = await launderMain.select({
-        taskId: launderTarget.taskId!,
-        workspaceId: launderTarget.workspaceId,
-      })
-      await launderMain.handoff(launderTransition, async () => 'confirmed')
-      assert.equal(launderMain.binding.workspaceId, launderTarget.workspaceId)
-      const launderedUse = await findUse(launderLifecycle, launderScoped.useId)
-      assert.equal(launderedUse?.stage, 'unknown')
-      assert.equal(launderedUse?.reason, 'test-native-write-outcome-unknown')
-      assert.equal((await findUse(launderLifecycle, launderParent.useId))?.stage, 'unknown')
-      const launderContender = await launderLifecycle.attach({
-        conversation: conversation('launder-contender'),
-        cwd: fenceRepo,
-      })
-      const launderContention = await launderContender.authorize({ kind: 'write' })
-      if (launderContention.kind !== 'handoff')
-        throw new Error('The old checkout admitted a contender beside unknown uses')
-      await launderContender.handoff(launderContention.handoff, async () => 'cancelled')
-      await launderContender.close()
-      const launderLinked = await launderLifecycle.attach({
-        conversation: conversation('launder-linked'),
-        cwd: fenceLinked,
-      })
-      ready(await launderLinked.authorize({ kind: 'write' }))
-      await launderLinked.close()
-      await launderMain.close()
-      await launderLifecycle.close()
-    }
-  )
-
-  await claim(
-    'a conversation whose bound workspace was removed is refused explicitly, without recreating the workspace or touching the conversation file',
-    async () => {
-      const removedRoot = join(sandbox, 'removed-workspace-authority')
-      const removedLifecycle = await openLifecycle({ root: removedRoot })
-      const removedConversation = conversation('removed-workspace')
-      const removedAttachment = await removedLifecycle.attach({
-        conversation: removedConversation,
-        cwd: fenceRepo,
-      })
-      const removedAllocator = await removedLifecycle.attach({
-        conversation: conversation('removed-allocator'),
-        cwd: fenceRepo,
-      })
-      const removedTarget = ready(await removedAllocator.authorize({ kind: 'delegated-write' }))
-      await removedAllocator.close()
-      await removedAttachment.handoff(
-        await removedAttachment.select({
-          taskId: removedTarget.taskId!,
-          workspaceId: removedTarget.workspaceId,
-        }),
-        async () => 'confirmed'
-      )
-      await removedAttachment.close()
-      const sessionBefore = readFileSync(removedConversation.sessionFile, 'utf8')
-      rmSync(removedTarget.checkout, { recursive: true, force: true })
-      await assert.rejects(
-        removedLifecycle.attach({ conversation: removedConversation, cwd: fenceRepo }),
-        error =>
-          error instanceof WorkspaceError &&
-          error.outcome === 'review-required' &&
-          /gone and will not be recreated/.test(error.message)
-      )
-      assert.equal(readFileSync(removedConversation.sessionFile, 'utf8'), sessionBefore)
-      assert.ok(!existsSync(removedTarget.checkout))
-      await removedLifecycle.close()
-    }
-  )
-
-  await claim(
-    'a conversation with a live process cannot start a switch; once the process is observed gone a switch can be withdrawn and later confirmed',
-    async () => {
-      const transitionRoot = join(sandbox, 'transition-authority')
-      const transitionLifecycle = await openLifecycle({ root: transitionRoot })
-      const transitionAttachment = await transitionLifecycle.attach({
-        conversation: conversation('transition'),
-        cwd: fenceRepo,
-      })
-      const transitionParent = ready(await transitionAttachment.authorize({ kind: 'write' }))
-      const transitionAllocator = await transitionLifecycle.attach({
-        conversation: conversation('transition-allocator'),
-        cwd: fenceRepo,
-      })
-      const transitionTarget = ready(
-        await transitionAllocator.authorize({ kind: 'delegated-write' })
-      )
-      await transitionAllocator.close()
-      const transitionExecution = processExecution('transition-process')
-      const transitionProcess = ready(
-        await transitionAttachment.authorize({ kind: 'write', execution: transitionExecution })
-      )
-      await startProcessUse(transitionAttachment, transitionProcess, transitionExecution)
-      const transitionSelection = {
-        taskId: transitionTarget.taskId!,
-        workspaceId: transitionTarget.workspaceId,
-      }
-      await expectWorkspaceError(transitionAttachment.select(transitionSelection), 'blocked')
-      ready(await transitionAttachment.authorize({ kind: 'read' }))
-      assert.equal(
-        (await findUse(transitionLifecycle, transitionParent.useId))?.stage,
-        'authorized'
-      )
-      await endProcessUse(transitionAttachment, transitionProcess)
-      const withdrawn = await transitionAttachment.select(transitionSelection)
-      await transitionAttachment.handoff(withdrawn, async () => 'cancelled')
-      ready(await transitionAttachment.authorize({ kind: 'write' }))
-      const transitionHandoff = await transitionAttachment.select(transitionSelection)
-      await transitionAttachment.handoff(transitionHandoff, async () => 'confirmed')
-      assert.equal(transitionAttachment.binding.workspaceId, transitionTarget.workspaceId)
-      assert.equal((await findUse(transitionLifecycle, transitionParent.useId))?.stage, 'quiescent')
-      await transitionAttachment.close()
-      await transitionLifecycle.close()
-    }
-  )
-
-  await claim(
-    'a live process whose use record vanished from the database requires review before a switch, and the conversation can still close',
-    async () => {
-      const vanishedRoot = join(sandbox, 'vanished-use-authority')
-      const vanishedLifecycle = await openLifecycle({ root: vanishedRoot })
-      const vanishedAttachment = await vanishedLifecycle.attach({
-        conversation: conversation('vanished-use'),
-        cwd: fenceRepo,
-      })
-      const vanishedAllocator = await vanishedLifecycle.attach({
-        conversation: conversation('vanished-use-allocator'),
-        cwd: fenceRepo,
-      })
-      const vanishedTarget = ready(await vanishedAllocator.authorize({ kind: 'delegated-write' }))
-      await vanishedAllocator.close()
-      const vanishedExecution = processExecution('vanished-use-process')
-      const vanishedProcess = ready(
-        await vanishedAttachment.authorize({ kind: 'write', execution: vanishedExecution })
-      )
-      await startProcessUse(vanishedAttachment, vanishedProcess, vanishedExecution)
-      const shard = new DatabaseSync(
-        join(vanishedRoot, 'repos', vanishedProcess.repositoryId, 'records.sqlite')
-      )
+      const isoLifecycle = await openLifecycle({ root: isoRoot })
       try {
-        assert.equal(
-          shard.prepare('DELETE FROM uses WHERE id=?').run(vanishedProcess.useId).changes,
-          1
+        const a1 = await isoLifecycle.attach({ conversation: conversation('iso-1'), cwd: isoRepo })
+        await expectWorkspaceError(
+          a1.isolate({ branch: 'feature/existing', newBranch: 'other' }),
+          'invalid'
         )
+        await expectWorkspaceError(
+          a1.isolate({ branch: 'feature/existing', from: 'main' }),
+          'invalid'
+        )
+        await expectWorkspaceError(a1.isolate({ branch: '-bad' }), 'invalid')
+        await expectWorkspaceError(a1.isolate({ newBranch: 'HEAD' }), 'invalid')
+        await expectWorkspaceError(a1.isolate({ newBranch: '@{-1}' }), 'invalid')
+        await expectWorkspaceError(a1.isolate({ branch: '@{-1}' }), 'invalid')
+        await expectWorkspaceError(a1.isolate({ branch: 'does-not-exist' }), 'invalid')
+        await expectWorkspaceError(a1.isolate({ branch: 'main' }), 'blocked')
+        await expectWorkspaceError(a1.isolate({ branch: 'prunable-branch' }), 'blocked')
+        await expectWorkspaceError(a1.isolate({ newBranch: 'feature/existing' }), 'invalid')
+        await expectWorkspaceError(a1.isolate({ newBranch: 'feature' }), 'invalid')
+        await expectWorkspaceError(a1.isolate({ newBranch: 'feature/existing/child' }), 'invalid')
+        await expectWorkspaceError(a1.isolate({ newBranch: 'v1' }), 'invalid')
+        await expectWorkspaceError(a1.isolate({ newBranch: 'v1/sub' }), 'invalid')
+        await expectWorkspaceError(a1.isolate({ from: 'no-such-ref' }), 'invalid')
+        await expectWorkspaceError(a1.isolate({ branch: 'filtered-branch' }), 'blocked')
+
+        const onExisting = await a1.isolate({ branch: 'feature/existing' })
+        assert.equal(onExisting.kind, 'handoff')
+        if (onExisting.kind !== 'handoff') throw new Error('Expected handoff')
+        assert.deepEqual(onExisting.handoff.head, { kind: 'branch', name: 'feature/existing' })
+        await a1.handoff(onExisting.handoff, async () => 'confirmed')
+        assert.equal(
+          git(['symbolic-ref', '--short', 'HEAD'], a1.binding.cwd).trim(),
+          'feature/existing'
+        )
+        assert.equal(git(['rev-parse', 'HEAD'], a1.binding.cwd).trim(), featureCommit)
+        assert.equal(existsSync(join(a1.binding.cwd, 'uncommitted.txt')), false)
+        assert.equal(readFileSync(join(isoRepo, 'uncommitted.txt'), 'utf8'), 'keep untouched\n')
+
+        await expectWorkspaceError(a1.isolate({ branch: 'a', newBranch: 'b' }), 'invalid')
+        const already = await a1.isolate({ newBranch: 'ignored' })
+        assert.equal(already.kind, 'already-isolated')
+        if (already.kind !== 'already-isolated') throw new Error('Expected already-isolated')
+        assert.equal(already.path, a1.binding.cwd)
+        assert.deepEqual(already.head, { kind: 'branch', name: 'feature/existing' })
+        await a1.close()
+
+        const a2 = await isoLifecycle.attach({ conversation: conversation('iso-2'), cwd: isoRepo })
+        const onNew = await a2.isolate({ newBranch: 'fix/from-feature', from: 'feature/existing' })
+        assert.equal(onNew.kind, 'handoff')
+        if (onNew.kind !== 'handoff') throw new Error('Expected handoff')
+        assert.deepEqual(onNew.handoff.head, { kind: 'branch', name: 'fix/from-feature' })
+        await a2.handoff(onNew.handoff, async () => 'confirmed')
+        assert.equal(
+          git(['symbolic-ref', '--short', 'HEAD'], a2.binding.cwd).trim(),
+          'fix/from-feature'
+        )
+        assert.equal(git(['rev-parse', 'HEAD'], a2.binding.cwd).trim(), featureCommit)
+        await a2.close()
+
+        const a3 = await isoLifecycle.attach({ conversation: conversation('iso-3'), cwd: isoRepo })
+        const detachedDefault = await a3.isolate()
+        assert.equal(detachedDefault.kind, 'handoff')
+        if (detachedDefault.kind !== 'handoff') throw new Error('Expected handoff')
+        assert.deepEqual(detachedDefault.handoff.head, { kind: 'detached', commit: baseCommit })
+        await a3.handoff(detachedDefault.handoff, async () => 'confirmed')
+        assert.equal(git(['rev-parse', 'HEAD'], a3.binding.cwd).trim(), baseCommit)
+        await a3.close()
+
+        const a4 = await isoLifecycle.attach({ conversation: conversation('iso-4'), cwd: isoRepo })
+        const detachedFrom = await a4.isolate({ from: featureCommit })
+        assert.equal(detachedFrom.kind, 'handoff')
+        if (detachedFrom.kind !== 'handoff') throw new Error('Expected handoff')
+        assert.deepEqual(detachedFrom.handoff.head, { kind: 'detached', commit: featureCommit })
+        await a4.handoff(detachedFrom.handoff, async () => 'confirmed')
+        assert.equal(git(['rev-parse', 'HEAD'], a4.binding.cwd).trim(), featureCommit)
+        await a4.close()
+
+        const a4b = await isoLifecycle.attach({
+          conversation: conversation('iso-4b'),
+          cwd: isoRepo,
+        })
+        const ambiguousBranch = await a4b.isolate({ branch: 'v1' })
+        assert.equal(ambiguousBranch.kind, 'handoff')
+        if (ambiguousBranch.kind !== 'handoff') throw new Error('Expected handoff')
+        assert.deepEqual(ambiguousBranch.handoff.head, { kind: 'branch', name: 'v1' })
+        await a4b.handoff(ambiguousBranch.handoff, async () => 'confirmed')
+        assert.equal(git(['symbolic-ref', 'HEAD'], a4b.binding.cwd).trim(), 'refs/heads/v1')
+        assert.equal(git(['rev-parse', 'HEAD'], a4b.binding.cwd).trim(), featureCommit)
+        await a4b.close()
+
+        const primaryViews = (await isoLifecycle.inspect({ cwd: isoRepo })).filter(
+          view => view.origin === 'pre-existing'
+        )
+        assert.equal(primaryViews.length, 1, 'the pre-existing checkout is still listed')
+        assert.ok(
+          primaryViews.every(view => view.reservationId === undefined),
+          'explicit isolation never reserved the pre-existing checkout'
+        )
+
+        const a5 = await isoLifecycle.attach({ conversation: conversation('iso-5'), cwd: isoRepo })
+        const liveExecution = { ...execution, attemptId: 'iso-live' }
+        const liveWrite = ready(await a5.authorize({ kind: 'write', execution: liveExecution }))
+        const existingTaskId = a5.binding.taskId
+        assert.ok(existingTaskId !== undefined)
+        await a5.reportExecution(liveWrite, { kind: 'launch-intent', execution: liveExecution })
+        await a5.reportExecution(liveWrite, { kind: 'started', inProcess: true })
+        await expectWorkspaceError(a5.isolate(), 'blocked')
+        await a5.reportExecution(liveWrite, {
+          kind: 'quiescent',
+          reason: 'finished',
+          observedEmpty: true,
+        })
+        const retainedTask = await a5.isolate()
+        assert.equal(retainedTask.kind, 'handoff')
+        if (retainedTask.kind !== 'handoff') throw new Error('Expected handoff')
+        assert.equal(retainedTask.handoff.target.taskId, existingTaskId)
+        await a5.handoff(retainedTask.handoff, async () => 'confirmed')
+        assert.equal(a5.binding.taskId, existingTaskId)
+        await a5.close()
+
+        const unbornIso = join(sandbox, 'isolate-unborn')
+        mkdirSync(unbornIso, { recursive: true })
+        git(['init', '--quiet', '-b', 'main', unbornIso])
+        const a6 = await isoLifecycle.attach({
+          conversation: conversation('iso-6'),
+          cwd: unbornIso,
+        })
+        await expectWorkspaceError(a6.isolate(), 'blocked')
+        await a6.close()
       } finally {
-        shard.close()
+        await isoLifecycle.close()
       }
-      await assert.rejects(
-        vanishedAttachment.select({
-          taskId: vanishedTarget.taskId!,
-          workspaceId: vanishedTarget.workspaceId,
-        }),
-        error =>
-          error instanceof WorkspaceError &&
-          error.outcome === 'review-required' &&
-          error.message.includes(vanishedProcess.useId)
-      )
-      await vanishedAttachment.close()
-      await vanishedLifecycle.close()
     }
   )
 
   await claim(
-    'a contended write is refused, not isolated, while the same conversation still runs a process in the checkout it would leave, and the conversation stays admitted',
-    async () => {
-      const readerAgentRoot = join(sandbox, 'reader-agent-authority')
-      const readerAgentLifecycle = await openLifecycle({ root: readerAgentRoot })
-      const readerOwner = await readerAgentLifecycle.attach({
-        conversation: conversation('reader-owner'),
-        cwd: fenceRepo,
-      })
-      ready(await readerOwner.authorize({ kind: 'write' }))
-      const readerAgent = await readerAgentLifecycle.attach({
-        conversation: conversation('reader-agent'),
-        cwd: fenceRepo,
-      })
-      const readerAgentExecution = processExecution('reader-agent')
-      const readerAgentUse = ready(
-        await readerAgent.authorize({ kind: 'read', execution: readerAgentExecution })
-      )
-      await startProcessUse(readerAgent, readerAgentUse, readerAgentExecution)
-      await expectWorkspaceError(readerAgent.authorize({ kind: 'write' }), 'blocked')
-      ready(await readerAgent.authorize({ kind: 'read' }))
-      await endProcessUse(readerAgent, readerAgentUse)
-      assert.equal((await readerAgent.authorize({ kind: 'write' })).kind, 'handoff')
-      await readerAgent.close()
-      await readerOwner.close()
-      await readerAgentLifecycle.close()
-    }
-  )
-
-  const spelled = conversation('case-spelling')
-  const respelledHome = join(sandbox, 'DATA-CASE-SPELLING')
-  const respelled = {
-    ...spelled,
-    sessionFile: join(respelledHome, 'SESSION.JSONL'),
-    dataHome: respelledHome,
-  }
-  if (existsSync(respelled.sessionFile))
-    await claim(
-      'on a volume that ignores case, a live conversation named in another case is the same conversation: its attach is refused, and once free it keeps the stored spelling',
-      async () => {
-        const caseRoot = join(sandbox, 'case-spelling-authority')
-        const holder = await openLifecycle({ root: caseRoot })
-        const other = await openLifecycle({ root: caseRoot })
-        try {
-          const holding = await holder.attach({ conversation: spelled, cwd: fenceRepo })
-          const { conversation: stored } = holding.binding
-          await expectWorkspaceError(
-            other.attach({ conversation: respelled, cwd: fenceRepo }),
-            'blocked'
-          )
-          await holding.close()
-          const reopened = await other.attach({ conversation: respelled, cwd: fenceRepo })
-          assert.equal(reopened.binding.conversation.sessionFile, stored.sessionFile)
-          assert.equal(reopened.binding.conversation.dataHome, stored.dataHome)
-          await reopened.close()
-        } finally {
-          await holder.close()
-          await other.close()
-        }
-      }
-    )
-  await claim(
-    "an attach waits out another connection's momentary hold of its conversation, such as cleanup's in-use probe, instead of reporting the conversation open in another dev session",
-    async () => {
-      const briefRoot = join(sandbox, 'brief-hold-authority')
-      const briefConversation = conversation('brief-hold')
-      const briefLifecycle = await openLifecycle({ root: briefRoot })
+    'runtime lock-order assertions forbid waiting on a repository structure gate while holding a path gate and forbid acquiring any gate inside an active SQLite transaction, while allowing non-blocking waitMs=0 structure acquisition',
+    () => {
+      const gateRoot = join(sandbox, 'lock-order-root')
+      const paths = authorityPaths(gateRoot)
+      mkdirSync(paths.gates, { recursive: true, mode: 0o700 })
+      const repoId =
+        '00000000-0000-4000-8000-000000000099' as import('../../src/workspace-domain.ts').WorkspaceId
+      const otherRepoId =
+        '00000000-0000-4000-8000-000000000098' as import('../../src/workspace-domain.ts').WorkspaceId
+      const pathGates = acquirePathGates(paths, repo, 'writer')
       try {
-        await (
-          await briefLifecycle.attach({ conversation: briefConversation, cwd: fenceRepo })
-        ).close()
-        const probe = acquireConversationPresence(
-          authorityPaths(briefRoot),
-          conversationRecord(briefConversation).identity,
+        assert.throws(
+          () => acquireStructureGate(paths, { commonPath: join(repo, '.git') }, repoId, 250),
+          /Lock order violation/
+        )
+        const nonBlocking = acquireStructureGate(
+          paths,
+          { commonPath: join(repo, '.git') },
+          repoId,
           0
         )
-        setTimeout(probe.release, 50)
-        await (
-          await briefLifecycle.attach({ conversation: briefConversation, cwd: fenceRepo })
-        ).close()
+        nonBlocking()
+        const siblingBare = acquireStructureGate(
+          paths,
+          { commonPath: join(sandbox, 'sibling.git') },
+          otherRepoId,
+          250
+        )
+        siblingBare()
       } finally {
-        await briefLifecycle.close()
+        releaseGates(pathGates)
       }
-    }
-  )
-  await claim(
-    'while a conversation is live, an attach from another lifecycle on the same authority is refused, with or without a selection, under another data home, and after its host closed its last attachment with the switch pending, and its switch stays with the live host; once the host is gone, any attach withdraws the switch that never reached it, keeping the last confirmed workspace or binding the selected one, and frees the unused target',
-    async () => {
-      const recoveryRoot = join(sandbox, 'unstarted-recovery-authority')
-      const recoveryConversation = conversation('unstarted-recovery')
-      const recoveryLifecycle = await openLifecycle({ root: recoveryRoot })
-      const recoveryAllocator = await recoveryLifecycle.attach({
-        conversation: conversation('unstarted-recovery-allocator'),
-        cwd: fenceRepo,
-      })
-      const recoveryTarget = ready(await recoveryAllocator.authorize({ kind: 'delegated-write' }))
-      await recoveryAllocator.close()
-      writeFileSync(
-        join(recoveryTarget.checkout, 'unfinished.txt'),
-        'kept by the allocation sweep\n'
-      )
-      const otherAllocator = await recoveryLifecycle.attach({
-        conversation: conversation('unstarted-recovery-other-allocator'),
-        cwd: fenceRepo,
-      })
-      const otherTarget = ready(await otherAllocator.authorize({ kind: 'delegated-write' }))
-      await otherAllocator.close()
-      const recoveryAttachment = await recoveryLifecycle.attach({
-        conversation: recoveryConversation,
-        cwd: fenceRepo,
-      })
-      const pendingSwitch = await recoveryAttachment.select({
-        taskId: recoveryTarget.taskId!,
-        workspaceId: recoveryTarget.workspaceId,
-      })
-      const sourceWorkspaceId = recoveryAttachment.binding.workspaceId
-
-      const otherInstallation = await openLifecycle({ root: recoveryRoot })
-      const otherSelection = { taskId: otherTarget.taskId!, workspaceId: otherTarget.workspaceId }
-      await expectWorkspaceError(
-        otherInstallation.attach({ conversation: recoveryConversation, cwd: fenceRepo }),
-        'blocked'
-      )
-      await expectWorkspaceError(
-        otherInstallation.attach({
-          conversation: recoveryConversation,
-          cwd: otherTarget.cwd,
-          selection: otherSelection,
-        }),
-        'blocked'
-      )
-      assert.equal(
-        await switchStage(otherInstallation, pendingSwitch.operationId),
-        'intent',
-        'an attach refused while the conversation is live elsewhere leaves its switch to that host'
-      )
-      const otherDataHome = join(sandbox, 'other-installation-data')
-      mkdirSync(otherDataHome, { recursive: true })
-      await expectWorkspaceError(
-        otherInstallation.attach({
-          conversation: { ...recoveryConversation, dataHome: otherDataHome },
-          cwd: fenceRepo,
-        }),
-        'blocked'
-      )
-
-      await recoveryAttachment.close()
-      await expectWorkspaceError(
-        otherInstallation.attach({ conversation: recoveryConversation, cwd: fenceRepo }),
-        'blocked'
-      )
-      assert.equal(await switchStage(otherInstallation, pendingSwitch.operationId), 'intent')
-      await otherInstallation.close()
-      await recoveryLifecycle.close()
-      const recoveryReopened = await openLifecycle({ root: recoveryRoot })
-      const resumedAtSource = await recoveryReopened.attach({
-        conversation: recoveryConversation,
-        cwd: fenceRepo,
-      })
-      assert.equal(resumedAtSource.binding.workspaceId, sourceWorkspaceId)
-      assert.equal(
-        await switchStage(recoveryReopened, pendingSwitch.operationId),
-        undefined,
-        'the unstarted switch was withdrawn, so it is no longer pending'
-      )
-      assert.equal(
-        ready(await resumedAtSource.authorize({ kind: 'write' })).workspaceId,
-        sourceWorkspaceId
-      )
-      await resumedAtSource.close()
-      const targetOwner = await recoveryReopened.attach({
-        conversation: conversation('unstarted-recovery-target'),
-        cwd: fenceRepo,
-        selection: { taskId: recoveryTarget.taskId!, workspaceId: recoveryTarget.workspaceId },
-      })
-      assert.equal(
-        ready(await targetOwner.authorize({ kind: 'write' })).workspaceId,
-        recoveryTarget.workspaceId
-      )
-      await targetOwner.close()
-      await recoveryReopened.close()
-
-      const selectingConversation = conversation('unstarted-selection')
-      const selectingLifecycle = await openLifecycle({ root: recoveryRoot })
-      const selecting = await selectingLifecycle.attach({
-        conversation: selectingConversation,
-        cwd: fenceRepo,
-      })
-      const selectingSwitch = await selecting.select({
-        taskId: recoveryTarget.taskId!,
-        workspaceId: recoveryTarget.workspaceId,
-      })
-      await selectingLifecycle.close()
-      const selectingReopened = await openLifecycle({ root: recoveryRoot })
-      const selected = await selectingReopened.attach({
-        conversation: selectingConversation,
-        cwd: otherTarget.cwd,
-        selection: otherSelection,
-      })
-      assert.equal(selected.binding.workspaceId, otherTarget.workspaceId)
-      assert.equal(
-        await switchStage(selectingReopened, selectingSwitch.operationId),
-        undefined,
-        'a selection after the host died withdraws the switch instead of orphaning it'
-      )
-      await selected.close()
-      await selectingReopened.close()
-    }
-  )
-
-  await claim(
-    'inspect names the use of a killed writer as left by an ended session, even while a live reader shares its checkout and after the same conversation is resumed, and a live writer stays active',
-    async () => {
-      const crashRoot = join(sandbox, 'crash-authority')
-      const crashConversation = conversation('crashed-writer')
-      await runChild(`
-        import { openLifecycle } from ${JSON.stringify(moduleUrl)}
-        const lifecycle = await openLifecycle({ root: ${JSON.stringify(crashRoot)} })
-        const attachment = await lifecycle.attach({ conversation: ${JSON.stringify(crashConversation)}, cwd: ${JSON.stringify(failureRepo)} })
-        await attachment.authorize({ kind: 'write' })
-        process.kill(process.pid, 'SIGKILL')
-      `).then(
-        () => assert.fail('the crashing child must not exit cleanly'),
-        () => undefined
-      )
-      const crashLifecycle = await openLifecycle({ root: crashRoot })
-      const liveWriter = await crashLifecycle.attach({
-        conversation: conversation('live-writer'),
-        cwd: scopedRepo,
-      })
-      ready(await liveWriter.authorize({ kind: 'write' }))
-      const coPresentReader = await crashLifecycle.attach({
-        conversation: conversation('co-present-reader'),
-        cwd: failureRepo,
-      })
-      const coPresentRead = ready(await coPresentReader.authorize({ kind: 'read' }))
-      const crashViews = await crashLifecycle.inspect({})
-      const abandoned = crashViews.find(view => view.path === realpathSync(failureRepo))
-      const crashedUse = abandoned?.uses.find(use => use.access === 'write')
-      assert.ok(crashedUse)
-      assert.equal(abandoned?.outcome, 'blocked', 'a live reader does not hide the dead writer')
-      assert.ok(abandoned?.reason?.includes(crashedUse.id))
-      assert.ok(!abandoned?.reason?.includes(coPresentRead.useId))
-      assert.equal(
-        crashViews.find(view => view.path === realpathSync(scopedRepo))?.outcome,
-        'active'
-      )
-      const resumed = await crashLifecycle.attach({
-        conversation: crashConversation,
-        cwd: failureRepo,
-      })
-      const resumedView = (await crashLifecycle.inspect({})).find(
-        view => view.path === realpathSync(failureRepo)
-      )
-      assert.equal(
-        resumedView?.outcome,
-        'blocked',
-        'resuming the conversation does not revive its dead use'
-      )
-      assert.ok(resumedView?.reason?.includes(crashedUse.id))
-      await resumed.close()
-      await coPresentReader.close()
-      await liveWriter.close()
-      await crashLifecycle.close()
-    }
-  )
-
-  await claim(
-    'a managed allocation refused for checkout filters before any Git effect keeps the binding and admission, runs no filter and leaves no pending operation',
-    async () => {
-      const filteredRepo = join(sandbox, 'filtered-repo')
-      mkdirSync(filteredRepo)
-      git(['init', '--quiet', '-b', 'main'], filteredRepo)
-      writeFileSync(join(filteredRepo, 'AGENTS.md'), 'fixture\n')
-      writeFileSync(join(filteredRepo, '.gitattributes'), 'AGENTS.md filter=fixture\n')
-      git(['add', '.'], filteredRepo)
-      git(
-        [
-          '-c',
-          'user.name=Fixture',
-          '-c',
-          'user.email=fixture@example.invalid',
-          'commit',
-          '-qm',
-          'x',
-        ],
-        filteredRepo
-      )
-      const smudged = join(sandbox, 'filtered-smudge-ran')
-      git(['config', 'filter.fixture.smudge', `touch ${smudged}`], filteredRepo)
-      const filteredRoot = join(sandbox, 'filtered-authority')
-      const filteredLifecycle = await openLifecycle({ root: filteredRoot })
-      const filteredOwner = await filteredLifecycle.attach({
-        conversation: conversation('filtered-owner'),
-        cwd: filteredRepo,
-      })
-      ready(await filteredOwner.authorize({ kind: 'write' }))
-      const filteredContender = await filteredLifecycle.attach({
-        conversation: conversation('filtered-contender'),
-        cwd: filteredRepo,
-      })
-      const boundBefore = filteredContender.binding
-      await expectWorkspaceError(filteredContender.authorize({ kind: 'write' }), 'blocked')
-      assert.ok(!existsSync(smudged), 'no checkout filter ran')
-      assert.deepEqual(filteredContender.binding, boundBefore)
-      assert.equal(
-        ready(await filteredContender.authorize({ kind: 'read' })).workspaceId,
-        boundBefore.workspaceId,
-        'the refusal left admission open'
-      )
-      assert.deepEqual(
-        (await filteredLifecycle.inspect({})).flatMap(view => view.pending),
-        [],
-        'the refused allocation leaves no pending operation'
-      )
-      await filteredContender.close()
-      await filteredOwner.close()
-      await filteredLifecycle.close()
-    }
-  )
-
-  await claim(
-    'the default authority root, resolved from this checkout and from a copied second installation, is the same account-derived path regardless of launch directory, DEV_DATA_HOME or HOME',
-    () => {
-      const devRoot = new URL('../..', import.meta.url)
-      const secondInstallation = join(sandbox, 'second-installation')
-      cpSync(new URL('src', devRoot), join(secondInstallation, 'src'), { recursive: true })
-      cpSync(new URL('package.json', devRoot), join(secondInstallation, 'package.json'))
-      const elsewhere = join(sandbox, 'elsewhere')
-      const otherHome = join(sandbox, 'other-home')
-      mkdirSync(elsewhere)
-      mkdirSync(otherHome)
-      const fromFirst = resolveDefaultRoot(devRoot, repo, {
-        DEV_DATA_HOME: join(sandbox, 'data-first-installation'),
-      })
-      const fromSecond = resolveDefaultRoot(pathToFileURL(`${secondInstallation}/`), elsewhere, {
-        DEV_DATA_HOME: join(sandbox, 'data-second-installation'),
-        HOME: otherHome,
-      })
-      const accountRoot = join(
-        userInfo().homedir,
-        'Library',
-        'Application Support',
-        'dev',
-        'workspace-authority'
-      )
-      assert.equal(fromFirst, accountRoot, 'the default root derives from the OS account')
-      assert.equal(fromSecond, fromFirst, 'a second installation resolves the same default root')
-      for (const excluded of [
-        fileURLToPath(devRoot),
-        secondInstallation,
-        repo,
-        elsewhere,
-        otherHome,
-      ])
-        assert.ok(!inside(excluded, fromFirst), `the default root is not under ${excluded}`)
-    }
-  )
-
-  const raceRoot = join(sandbox, 'incarnation-race')
-  const raceToken = join(sandbox, 'incarnation-race-token')
-  const raceDone = join(sandbox, 'incarnation-race-done')
-  await claim(
-    'inspection probing an incarnation from other processes while its owner acquires and releases it writes nothing to the authority and never makes the release fail',
-    async () => {
-      mkdirSync(raceRoot, { mode: 0o700 })
-      await runChild(`
-        import { WorkspaceAuthority } from ${srcSpecifier('workspace-authority.ts')}
-        new WorkspaceAuthority(${JSON.stringify(raceRoot)}).initialize()
-      `)
-      const owner = runChild(`
-        import { renameSync, writeFileSync } from 'node:fs'
-        import { authorityPaths } from ${srcSpecifier('workspace-authority-root.ts')}
-        import { acquireConversationPresence } from ${srcSpecifier('workspace-gates.ts')}
-        const paths = authorityPaths(${JSON.stringify(raceRoot)})
-        const errors = []
-        for (let cycle = 0; cycle < 600; cycle += 1) {
-          try {
-            const presence = acquireConversationPresence(paths, 'race-' + (cycle % 4))
-            writeFileSync(${JSON.stringify(`${raceToken}.next`)}, presence.incarnation)
-            renameSync(${JSON.stringify(`${raceToken}.next`)}, ${JSON.stringify(raceToken)})
-            const until = performance.now() + 1
-            while (performance.now() < until) {}
-            presence.release()
-          } catch (error) {
-            errors.push(String(error.message))
-          }
-        }
-        writeFileSync(${JSON.stringify(raceDone)}, '')
-        console.log(JSON.stringify({ errors: errors.slice(0, 5), failed: errors.length }))
-      `)
-      const inspector = () =>
-        runChild(`
-          import { existsSync, readFileSync } from 'node:fs'
-          import { authorityPaths } from ${srcSpecifier('workspace-authority-root.ts')}
-          import { incarnationHeld } from ${srcSpecifier('workspace-gates.ts')}
-          const paths = authorityPaths(${JSON.stringify(raceRoot)})
-          const errors = []
-          let held = 0
-          while (!existsSync(${JSON.stringify(raceDone)})) {
-            if (!existsSync(${JSON.stringify(raceToken)})) continue
-            try {
-              if (incarnationHeld(paths, readFileSync(${JSON.stringify(raceToken)}, 'utf8'))) held += 1
-            } catch (error) {
-              errors.push(String(error.message))
-            }
-          }
-          console.log(JSON.stringify({ errors: errors.slice(0, 5), failed: errors.length, held }))
-        `)
-      const [ownerResult, ...inspectorResults] = (
-        await Promise.all([owner, inspector(), inspector()])
-      ).map(
-        output =>
-          JSON.parse(output) as {
-            readonly errors: readonly string[]
-            readonly failed: number
-            readonly held?: number
-          }
-      )
-      assert.deepEqual(ownerResult, { errors: [], failed: 0 }, 'every release succeeded')
-      for (const result of inspectorResults) {
-        assert.deepEqual([result.failed, result.errors], [0, []], 'every probe answered')
-        assert.ok((result.held ?? 0) > 0, 'the probes observed a live incarnation')
-      }
-      const incarnations = join(raceRoot, 'gates', 'incarnations')
-      assert.deepEqual(
-        existsSync(incarnations) ? readdirSync(incarnations) : [],
-        [],
-        'no incarnation gate was left or recreated'
-      )
-    }
-  )
-
-  await claim(
-    'an inspection racing a conversation that closes cleanly never reports its settled uses as left by an ended session',
-    async () => {
-      const closingRepo = join(sandbox, 'clean-close-repo')
-      initRepository(closingRepo, 'tracked.txt', 'clean close fixture\n')
-      const closingDone = join(sandbox, 'clean-close-done')
-      const closing = conversation('clean-close')
-      const registering = await openLifecycle({ root })
-      await (await registering.attach({ conversation: closing, cwd: closingRepo })).close()
-      await registering.close()
-      const owner = runChild(`
-        import { writeFileSync } from 'node:fs'
-        import { openLifecycle } from ${JSON.stringify(moduleUrl)}
-        const lifecycle = await openLifecycle({ root: ${JSON.stringify(root)} })
-        const conversation = ${JSON.stringify(closing)}
-        for (let cycle = 0; cycle < 150; cycle += 1) {
-          const attachment = await lifecycle.attach({ conversation, cwd: ${JSON.stringify(closingRepo)} })
-          await attachment.authorize({ kind: 'write' })
-          await attachment.close()
-        }
-        await lifecycle.close()
-        writeFileSync(${JSON.stringify(closingDone)}, '')
-      `)
-      const inspector = () =>
-        runChild(`
-          import { existsSync } from 'node:fs'
-          import { openLifecycle } from ${JSON.stringify(moduleUrl)}
-          const lifecycle = await openLifecycle({ root: ${JSON.stringify(root)} })
-          const abandoned = []
-          let inspections = 0
-          while (!existsSync(${JSON.stringify(closingDone)})) {
-            for (const view of await lifecycle.inspect({ cwd: ${JSON.stringify(closingRepo)} }))
-              if (view.reason.includes('of ended sessions may still be running')) abandoned.push(view.reason)
-            inspections += 1
-          }
-          await lifecycle.close()
-          console.log(JSON.stringify({ abandoned: abandoned.slice(0, 3), inspections }))
-        `)
-      const [, ...inspected] = await Promise.all([owner, inspector(), inspector()])
-      for (const output of inspected) {
-        const result = JSON.parse(output) as {
-          readonly abandoned: readonly string[]
-          readonly inspections: number
-        }
-        assert.deepEqual(result.abandoned, [], 'no settled use was reported as abandoned')
-        assert.ok(result.inspections > 0, 'the inspector raced the closing conversation')
-      }
-    }
-  )
-
-  await claim(
-    'a second handoff of a switch already under way, as a quit would send, is refused for review instead of recording the switch as cancelled, and the switch still completes',
-    async () => {
-      const switchingRepo = join(sandbox, 'double-handoff-repo')
-      initRepository(switchingRepo, 'tracked.txt', 'double handoff fixture\n')
-      const switching = await openLifecycle({ root })
-      const holder = await switching.attach({
-        conversation: conversation('double-handoff-holder'),
-        cwd: switchingRepo,
-      })
-      assert.equal((await holder.authorize({ kind: 'write' })).kind, 'ready')
-      const mover = await switching.attach({
-        conversation: conversation('double-handoff-mover'),
-        cwd: switchingRepo,
-      })
-      const admission = await mover.authorize({ kind: 'write' })
-      if (admission.kind !== 'handoff') throw new Error('The contended writer was not isolated')
-      const { handoff } = admission
-      const stage = async () =>
-        (await switching.inspect({ cwd: switchingRepo }))
-          .flatMap(view => view.pending)
-          .find(item => item.id === handoff.operationId)?.stage
-      const hostReached = deferred<void>()
-      const switchFinished = deferred<'confirmed'>()
-      const firstSwitch = mover.handoff(handoff, () => {
-        hostReached.resolve()
-        return switchFinished.promise
-      })
-      await hostReached.promise
-      await expectWorkspaceError(
-        mover.handoff(handoff, async () => 'cancelled'),
-        'review-required'
-      )
-      assert.equal(await stage(), 'started', 'the switch is still recorded as started')
-      switchFinished.resolve('confirmed')
-      await firstSwitch
-      assert.equal(mover.binding.workspaceId, handoff.target.workspaceId)
-      assert.equal(await stage(), undefined, 'the confirmed switch is no longer pending')
-      await mover.close()
-      await holder.close()
-      await switching.close()
-    }
-  )
-
-  await claim(
-    'a non-canonical store layout is refused with the discard steps, never migrated, and stays byte-identical',
-    async () => {
-      const invalidRoot = join(sandbox, 'non-canonical-authority')
-      const invalidRepo = join(sandbox, 'non-canonical-repo')
-      initRepository(invalidRepo, 'tracked.txt', 'non-canonical schema fixture\n')
-      const creating = await openLifecycle({ root: invalidRoot })
-      const owner = await creating.attach({
-        conversation: conversation('non-canonical-schema'),
-        cwd: invalidRepo,
-      })
-      await owner.close()
-      await creating.close()
-      const catalog = join(invalidRoot, 'catalog.sqlite')
-      const altered = new DatabaseSync(catalog)
-      altered.exec('CREATE TABLE unexpected(value TEXT NOT NULL) STRICT')
-      altered.close()
-      const before = readFileSync(catalog)
-      const refused = openLifecycle({ root: invalidRoot }).then(async reopened => {
-        try {
-          return await reopened.inspect({ cwd: invalidRepo })
-        } finally {
-          await reopened.close()
-        }
-      })
-      await assert.rejects(
-        refused,
-        error =>
-          error instanceof WorkspaceError &&
-          error.outcome === 'unavailable' &&
-          error.message.includes('wrong schema') &&
-          error.message.includes('Quit all dev sessions')
-      )
-      assert.deepEqual(readFileSync(catalog), before)
-    }
-  )
-
-  for (const kind of ['catalog', 'shard'] as const) {
-    await claim(`unknown ${kind} metadata is refused without changing its bytes`, async () => {
-      const invalidRoot = join(sandbox, `unknown-${kind}-authority`)
-      const invalidRepo = join(sandbox, `unknown-${kind}-repo`)
-      initRepository(invalidRepo, 'tracked.txt', 'unknown metadata fixture\n')
-      const creating = await openLifecycle({ root: invalidRoot })
-      const owner = await creating.attach({
-        conversation: conversation(`unknown-${kind}`),
-        cwd: invalidRepo,
-      })
-      const { repositoryId } = ready(await owner.authorize({ kind: 'read' }))
-      await owner.close()
-      await creating.close()
-      const path =
-        kind === 'catalog'
-          ? join(invalidRoot, 'catalog.sqlite')
-          : join(invalidRoot, 'repos', repositoryId, 'records.sqlite')
-      const altered = new DatabaseSync(path)
-      altered.prepare(`INSERT INTO ${kind}_meta(key, value) VALUES(?, ?)`).run('unknown_key', '1')
-      altered.close()
-      const before = readFileSync(path)
-      const refused = openLifecycle({ root: invalidRoot }).then(async reopened => {
-        try {
-          return await reopened.inspect({ cwd: invalidRepo })
-        } finally {
-          await reopened.close()
-        }
-      })
-      await expectWorkspaceError(refused, 'review-required')
-      assert.deepEqual(readFileSync(path), before)
-    })
-  }
-
-  await claim(
-    'a retained authority detects external catalog, repository cache and shard commits via PRAGMA data_version and revalidates',
-    async () => {
-      for (const target of ['catalog-meta', 'catalog-repo', 'shard-meta'] as const) {
-        const dvRoot = join(sandbox, `dv-${target}-authority`)
-        const dvRepo = join(sandbox, `dv-${target}-repo`)
-        initRepository(dvRepo, 'tracked.txt', `dv ${target} fixture\n`)
-        const live = await openLifecycle({ root: dvRoot })
-        const attachment = await live.attach({
-          conversation: conversation(`dv-${target}`),
-          cwd: dvRepo,
-        })
-        try {
-          const { repositoryId } = ready(await attachment.authorize({ kind: 'read' }))
-          assert.equal((await live.inspect({ cwd: dvRepo })).length, 1)
-          const dbPath =
-            target === 'shard-meta'
-              ? join(dvRoot, 'repos', repositoryId, 'records.sqlite')
-              : join(dvRoot, 'catalog.sqlite')
-          const external = new DatabaseSync(dbPath)
-          if (target === 'catalog-meta')
-            external
-              .prepare('INSERT INTO catalog_meta(key, value) VALUES(?, ?)')
-              .run('external_unknown', '1')
-          else if (target === 'catalog-repo')
-            external
-              .prepare('UPDATE repositories SET common_path = ? WHERE id = ?')
-              .run(join(sandbox, 'moved-externally'), repositoryId)
-          else
-            external
-              .prepare('INSERT INTO shard_meta(key, value) VALUES(?, ?)')
-              .run('external_unknown', '1')
-          external.close()
-          await expectWorkspaceError(
-            target === 'catalog-repo'
-              ? attachment.authorize({ kind: 'read' })
-              : live.inspect({ cwd: dvRepo }),
-            'review-required'
-          )
-        } finally {
-          await attachment.close().catch(() => undefined)
-          await live.close()
-        }
-      }
-    }
-  )
-
-  await claim(
-    'missing or superseded catalog lookup rows recover by scanning shards and backfilling the catalog index',
-    async () => {
-      const lagRoot = join(sandbox, 'catalog-lag-authority')
-      const lagRepo = join(sandbox, 'catalog-lag-repo')
-      const otherRepo = join(sandbox, 'catalog-lag-other-repo')
-      initRepository(lagRepo, 'tracked.txt', 'catalog lag fixture\n')
-      initRepository(otherRepo, 'other.txt', 'catalog lag other fixture\n')
-      const session = conversation('catalog-lag')
-      const otherSession = conversation('catalog-lag-other')
-      const initial = await openLifecycle({ root: lagRoot })
-      const attached = await initial.attach({ conversation: session, cwd: lagRepo })
-      const grant = ready(await attached.authorize({ kind: 'write' }))
-      assert.ok(grant.taskId !== undefined)
-      const otherAttached = await initial.attach({ conversation: otherSession, cwd: otherRepo })
-      const otherGrant = ready(await otherAttached.authorize({ kind: 'read' }))
-      await otherAttached.close()
-      await attached.close()
-      await initial.close()
-
-      const catalog = new DatabaseSync(join(lagRoot, 'catalog.sqlite'))
-      const initialBindingRow = catalog
-        .prepare('SELECT conversation_key FROM binding_repos WHERE repository_id = ?')
-        .get(grant.repositoryId) as { conversation_key: string } | undefined
-      assert.ok(initialBindingRow !== undefined)
-      const bindingKey = initialBindingRow.conversation_key
-      catalog.exec(
-        'DELETE FROM binding_repos; DELETE FROM workspace_repos; DELETE FROM task_repos;'
-      )
-      catalog.close()
-
-      const second = await openLifecycle({ root: lagRoot })
-      const locker = new DatabaseSync(join(lagRoot, 'catalog.sqlite'))
+      const managedPath = join(paths.worktrees, repoId, '00000000-0000-4000-8000-000000000077')
+      mkdirSync(managedPath, { recursive: true, mode: 0o700 })
+      const managedGates = acquirePathGates(paths, managedPath, 'writer')
       try {
-        locker.exec('BEGIN IMMEDIATE')
-        try {
-          const underBusy = await second.attach({ conversation: session, cwd: lagRepo })
-          assert.equal(underBusy.binding.workspaceId, grant.workspaceId)
-          assert.equal(underBusy.binding.taskId, grant.taskId)
-          await underBusy.close()
-        } finally {
-          locker.exec('ROLLBACK')
-          locker.close()
-        }
-
-        const resumed = await second.attach({ conversation: session, cwd: lagRepo })
-        assert.equal(resumed.binding.workspaceId, grant.workspaceId)
-        assert.equal(resumed.binding.taskId, grant.taskId)
-        await resumed.close()
-
-        const views = await second.inspect({ taskId: grant.taskId })
-        assert.equal(views.length, 1)
-        assert.equal(views[0]?.workspaceId, grant.workspaceId)
-
-        const verify = new DatabaseSync(join(lagRoot, 'catalog.sqlite'))
-        try {
-          const indexedBinding = verify
-            .prepare('SELECT repository_id FROM binding_repos WHERE conversation_key = ?')
-            .get(bindingKey) as { repository_id: string } | undefined
-          assert.equal(indexedBinding?.repository_id, grant.repositoryId)
-
-          verify
-            .prepare(
-              'INSERT OR REPLACE INTO binding_repos(conversation_key, repository_id) VALUES(?, ?)'
-            )
-            .run(bindingKey, otherGrant.repositoryId)
-        } finally {
-          verify.close()
-        }
-
-        const recovered = await second.attach({ conversation: session, cwd: lagRepo })
-        assert.equal(recovered.binding.workspaceId, grant.workspaceId)
-        assert.equal(recovered.binding.taskId, grant.taskId)
-        await recovered.close()
-
-        const released = await second.release(grant.taskId)
-        assert.equal(released.length, 1)
-        assert.equal(released[0]?.outcome, 'released')
-
-        const rechecked = new DatabaseSync(join(lagRoot, 'catalog.sqlite'))
-        try {
-          const updatedBinding = rechecked
-            .prepare('SELECT repository_id FROM binding_repos WHERE conversation_key = ?')
-            .get(bindingKey) as { repository_id: string } | undefined
-          assert.equal(updatedBinding?.repository_id, grant.repositoryId)
-          const indexedTask = rechecked
-            .prepare('SELECT repository_id FROM task_repos WHERE task_id = ?')
-            .get(grant.taskId) as { repository_id: string } | undefined
-          assert.equal(indexedTask?.repository_id, grant.repositoryId)
-        } finally {
-          rechecked.close()
-        }
+        assert.throws(
+          () => acquireStructureGate(paths, { commonPath: join(repo, '.git') }, repoId, 250),
+          /Lock order violation/
+        )
       } finally {
-        await second.close()
+        releaseGates(managedGates)
       }
-    }
-  )
-
-  await claim(
-    'cached kqueue-watched authority connections detect sidecar chmod, protocol.lock chmod, shard chmod and close during withHandles',
-    async () => {
-      const watchRoot = join(sandbox, 'kqueue-tamper-authority')
-      const authority = new WorkspaceAuthority(watchRoot)
+      const db = new DatabaseSync(':memory:')
       try {
-        const ns = authority.initialize()
-        assert.equal(authority.existingNamespaceId(), ns)
-        const walPath = `${authority.paths.catalog}-wal`
-        assert.ok(existsSync(walPath), 'catalog WAL sidecar exists after initialization')
-        chmodSync(walPath, 0o644)
         assert.throws(
-          () => authority.existingNamespaceId(),
-          error =>
-            error instanceof WorkspaceError && /Unsafe SQLite companion file:/.test(error.message)
+          () =>
+            transaction(db, () => {
+              const gate = acquireStructureGate(
+                paths,
+                { commonPath: join(repo, '.git') },
+                repoId,
+                0
+              )
+              gate()
+            }),
+          /Lock order violation/
         )
-        if (existsSync(walPath)) chmodSync(walPath, 0o600)
-        assert.equal(authority.existingNamespaceId(), ns)
-        chmodSync(authority.paths.protocol, 0o644)
         assert.throws(
-          () => authority.existingNamespaceId(),
-          error =>
-            error instanceof WorkspaceError &&
-            /Dev storage file is not private to this account:/.test(error.message)
+          () =>
+            transaction(db, () => {
+              const gates = acquirePathGates(paths, repo, 'reader')
+              releaseGates(gates)
+            }),
+          /Lock order violation/
         )
-        chmodSync(authority.paths.protocol, 0o600)
-        assert.equal(authority.existingNamespaceId(), ns)
-        const repoId = authority.registerRepository(canonicalGitWorkspace(repo))
-        authority.inShard(repoId, () => undefined)
-        const shardPath = authority.shardPath(repoId)
-        chmodSync(shardPath, 0o644)
-        assert.throws(
-          () => authority.inShard(repoId, () => undefined),
-          error =>
-            error instanceof WorkspaceError &&
-            /Dev storage file is not private to this account:/.test(error.message)
+        const afterRollback = acquireStructureGate(
+          paths,
+          { commonPath: join(repo, '.git') },
+          repoId,
+          0
         )
-        chmodSync(shardPath, 0o600)
-        authority.inShard(repoId, () => undefined)
-        authority.withHandles(() => {
-          authority.close()
-        })
-        assert.throws(
-          () => authority.existingNamespaceId(),
-          error =>
-            error instanceof WorkspaceError && /Dev checkout service is closed/.test(error.message)
-        )
+        afterRollback()
       } finally {
-        authority.close()
+        db.close()
       }
     }
   )
@@ -3556,5 +2474,5 @@ try {
     )
   )
 } finally {
-  rmSync(sandbox, { recursive: true, force: true })
+  cleanup()
 }

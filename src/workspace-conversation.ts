@@ -52,16 +52,7 @@ export interface WorkspaceSource {
 export interface CurrentSource extends WorkspaceSource {
   readonly binding: BindingRecord
 }
-export interface GateIntent {
-  readonly repositoryId: WorkspaceId
-  readonly workspaceId: WorkspaceId
-  readonly path: string
-  readonly writer: boolean
-}
 export type GateWorkspace = Pick<WorkspaceGrant, 'repositoryId' | 'workspaceId'>
-export interface HeldPathGate extends GateIntent {
-  readonly gates: PathGates
-}
 export interface PendingTransition {
   readonly handoff: WorkspaceHandoff
   readonly sourceRepositoryId: WorkspaceId
@@ -78,7 +69,6 @@ export interface ConversationState {
   repositoryId: WorkspaceId
   readonly leases: Map<WorkspaceId, GrantLease>
   readonly leaseAttachments: Map<WorkspaceId, Set<WorkspaceId>>
-  readonly extraGates: HeldPathGate[]
   readonly deferredGateReleases: Map<string, GateWorkspace>
   readonly foreignTasks: Map<WorkspaceId, WorkspaceId>
   refs: number
@@ -102,7 +92,6 @@ export const conversationWorkspaces = (state: ConversationState): ReadonlySet<Wo
     state.binding.workspaceId,
     ...(state.pending === undefined ? [] : [state.pending.targetBinding.workspaceId]),
     ...[...state.leases.values()].map(lease => lease.grant.workspaceId),
-    ...state.extraGates.map(held => held.workspaceId),
   ])
 
 const assertPrunedLeaseSettled = (lease: GrantLease): void => {
@@ -164,11 +153,6 @@ const releaseQuiescentWorkspaceGates = (
   }
   for (const lease of pruned) {
     if (lease.gates === undefined) forgetPrunedLease(state, lease)
-  }
-  for (let index = state.extraGates.length - 1; index >= 0; index--) {
-    const held = state.extraGates[index]
-    if (held !== undefined && matches(held.repositoryId, held.workspaceId) && released(held.gates))
-      state.extraGates.splice(index, 1)
   }
   return failures
 }
@@ -295,7 +279,12 @@ export const settleDependentsFirst = (
                       stage: 'unknown',
                       reason: `${dependentsReason}: ${dependents.map(dependent => dependent.id).join(', ')}`,
                     }
-              saveUse(db, { ...use, ...settled, revision: use.revision + 1, updatedAt: now() })
+              saveUse(
+                db,
+                { ...use, ...settled, revision: use.revision + 1, updatedAt: now() },
+                use,
+                true
+              )
               db.exec('RELEASE SAVEPOINT settle_use')
             } catch (cause) {
               try {

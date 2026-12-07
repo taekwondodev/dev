@@ -1,6 +1,6 @@
 # Orb
 
-`dev --orb` runs a lead session whose tools execute on a fresh [orbit](https://github.com/taekwondodev/orbit) orb, an ephemeral OpenStack machine reached over SSH. Pi, the model and every credential stay on the Mac; the work returns to the local checkout as commits and working-tree changes. Plain `dev` loads no orb code and reads neither [orb file](#configuration). [CONTEXT](../CONTEXT.md#orb) defines the terms; [SECURITY](../SECURITY.md#orb-execution) states the trust boundary.
+`dev --orb` runs a lead session whose tools execute on a fresh [orbit](https://github.com/taekwondodev/orbit) orb, an ephemeral OpenStack machine reached over SSH. Pi, the model and every credential stay on the Mac; the work returns to the local checkout as commits and working-tree changes. Plain `dev` loads no orb code and reads neither [orb file](#configuration). [GLOSSARY](../GLOSSARY.md#orb) defines the terms; [SECURITY](../SECURITY.md#orb-execution) states the trust boundary.
 
 ## Use
 
@@ -37,7 +37,7 @@ Two private, unversioned files in the data home hold the configuration, and `dev
 
 The [configuration schemas](../src/orb/domain.ts) own the accepted fields; [configuration loading](../src/orb/config.ts) owns defaults.
 
-Without either file, or with an excess or missing required field, `dev --orb` refuses to start and names the path and `dev orb setup`. One data home holds one project; another project needs another data home. Obsolete configuration and spare records are not migrated or reset at startup; follow [discard obsolete state](private-state.md#discard-obsolete-state) before restarting on a changed format.
+Without either file, or with an excess or missing required field, `dev --orb` refuses to start and names the path and `dev orb setup`. One data home holds one project; another project needs another data home. Obsolete configuration and spare records are not migrated or reset at startup; follow [discard obsolete state](private-state.md#discarding-obsolete-state) before restarting on a changed format.
 
 `dev orb setup` proposes the stored value of each field, Enter keeps it and `-` clears an optional one. The password is read without echo, and Enter keeps the stored one. dev authenticates with the answers and writes nothing unless Keystone accepts them. For `ssh_allowed_cidr` it proposes the stored value, otherwise the Mac's own address on its route to the Keystone host, as `<address>/32`. Each file is replaced through a temporary file and a rename, with mode `600`.
 
@@ -71,7 +71,7 @@ A failed step refuses the launch without retrying it: orbit's refusal (`401`, `4
 
 #### Start display
 
-The start uses the presentation of the [quit display](#quit-display), on the same two-row strip, when Pi's terminal detection reports Kitty graphics and the terminal answers the cell-size query. That detection reads the environment alone: Pi's `terminal.images` setting, which the quit display follows, does not reach the start ([ADR 0002](adr/0002-session-owned-background-work.md#pi-build)). The orb takes the place where the quit finds it, at the head of a branch above the checkout's line:
+The start uses the presentation of the [quit display](#quit-display), on the same two-row strip, when Pi's terminal detection reports Kitty graphics and the terminal answers the cell-size query. That detection reads the environment alone: Pi's `terminal.images` setting, which the quit display follows, does not reach the start ([ADR 0002](adr/0002-session-owned-background-work.md#rationale-and-rejected-alternatives)). The orb takes the place where the quit finds it, at the head of a branch above the checkout's line:
 
 | Phase                      | Strip                                                                                    |
 | -------------------------- | ---------------------------------------------------------------------------------------- |
@@ -107,13 +107,13 @@ Ctrl-C before the TUI cancels the launch. dev lets an in-flight creation request
 
 - Pi's tool output spill files (`pi-<kind>-<hex>.<ext>` directly in the Mac's temporary directory) are read on the Mac; every other temporary path goes to the orb.
 - Skill files outside the checkout are read on the Mac.
-- The [task artifact directory](workspace-admission.md#task-artifacts) is read and written on the Mac.
+- The task artifact directory is read and written on the Mac.
 
 Tool calls are not admitted one by one: none can change the Mac checkout.
 
 An `orb` section of the system prompt tells the model which tools run on the orb, that the Git state they show is the orb's, and that its work reaches the Mac checkout only through `/orb sync` or quit. Read-only and writing children get their own version of that section.
 
-A delegated agent that can write gets [its own orb](#writing-children). A read-only agent gets none: its `read`, `grep`, `find`, `ls` and `git_inspect` read over SSH, at the same paths, the orb that holds its workspace, so it sees that orb's current files, uncommitted ones included. That is the lead's orb, or a writing coordinator's orb for that coordinator's read-only leaves. The same three Mac-side homes apply, using the child's own skill files. Its tool calls keep their [workspace check](work.md#execution-and-access) on every call.
+A delegated agent that can write gets [its own orb](#writing-children). A read-only agent gets none: its `read`, `grep`, `find`, `ls` and `git_inspect` read over SSH, at the same paths, the orb that holds its workspace, so it sees that orb's current files, uncommitted ones included. That is the lead's orb, or a writing coordinator's orb for that coordinator's read-only leaves. The same three Mac-side homes apply, using the child's own skill files. Its tool calls keep their workspace check on every call.
 
 When the orb cannot be reached, a tool call fails with SSH's error, which reaches the model, and the footer reads `orb <id>: unreachable` until a call reaches the orb again. Git transfers for delegation, upload, return and copying child work also update reachability; after a failed Git transfer, dev probes SSH so a Git error alone does not mark the orb unreachable. `/orb sync` fails with the reason. The session stays usable, and dev never recreates the orb. The Keystone token serves only orbit's API, so a token that can no longer be renewed fails only the deletion at quit, which then keeps the orb as below. Commands with a terminal use a pseudo-terminal on the orb, so `work process` logs merge standard error into standard output. Paging commands print their output without waiting for terminal input; [orb execution](../SECURITY.md#orb-execution) defines the environment controls. Stopping a command ends its SSH client, which hangs up the orb's terminal.
 
@@ -121,9 +121,9 @@ Refused in orb mode: `/new`, `/resume`, `/fork`, conversation import, a workspac
 
 ### Writing children
 
-`work delegate` with `access: write` returns as in plain dev, once the child process exists. Before that, dev fetches the lead orb's committed `HEAD` into the pinned ref `refs/dev/orb/<lead-record-id>/fork/<attempt>` and allocates the child's [managed worktree](work.md#delegation-scope) from that commit; uncommitted files on the lead's orb are not copied. If the lead's orb cannot be reached, the delegation is refused and no attempt is recorded. A writing leaf also starts from the lead orb's commit.
+`work delegate` with `access: write` returns as in plain dev, once the child run is started. Before that, dev fetches the lead orb's committed `HEAD` into the pinned ref `refs/dev/orb/<lead-record-id>/fork/<attempt>` and allocates the child's managed worktree from that commit; uncommitted files on the lead's orb are not copied. If the lead's orb cannot be reached, the delegation is refused and no attempt is recorded. A writing leaf also starts from the lead orb's commit.
 
-The lead then creates the child's orb in the background, or takes the session's [spare](#spare-orb), with its own [orb record](#state), key and owner lock held by the lead's process. Until the orb is ready, the attempt is `provisioning` and the [live work view](work-status.md#live-view) carries orbit's phase. dev uploads the worktree to the same absolute path on the child's orb, on a detached `HEAD` like the worktree, and only then starts the child, giving it the orb's SSH address, the record's key and `known_hosts` paths and the lead's SSH connection to that orb. The child never calls orbit.
+The lead then creates the child's orb in the background, or takes the session's [spare](#spare-orb), with its own [orb record](#state), key and owner lock held by the lead's process. Until the orb is ready, the attempt is `provisioning` and the live work view carries orbit's phase. dev uploads the worktree to the same absolute path on the child's orb, on a detached `HEAD` like the worktree, and only then starts the child, giving it the orb's SSH address, the record's key and `known_hosts` paths and the lead's SSH connection to that orb. The child never calls orbit.
 
 The child's `bash`, `read`, `write`, `edit`, `grep`, `find` and `ls` run on its orb, with the Mac-side homes of the [tools](#tools) and its tool calls' workspace check. How it ends decides where its work goes:
 
@@ -166,7 +166,7 @@ Once the work has returned, dev sends `DELETE` and waits a bounded time for orbi
 
 #### Quit display
 
-The orb step precedes the [workspace sweep](workspace-cleanup.md#quit-and-interruption) and uses its presentation. When Pi reports Kitty graphics support and the terminal has room, a two-row strip shows the orb as a blue node whose branch carries the work toward the checkout's line, with the step and its elapsed time beside it:
+The orb step precedes the workspace sweep and uses its presentation. When Pi reports Kitty graphics support and the terminal has room, a two-row strip shows the orb as a blue node whose branch carries the work toward the checkout's line, with the step and its elapsed time beside it:
 
 | Outcome                 | Strip                                                                  |
 | ----------------------- | ---------------------------------------------------------------------- |

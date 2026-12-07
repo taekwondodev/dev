@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { withRecoveryHint } from '../src/codemode-output-limit.ts'
 import { childBrief, createReviewGitTool } from '../src/pi-child.ts'
 import {
   READ_URL_DESCRIPTION,
@@ -16,8 +17,18 @@ import {
   WorkStatusSchema,
 } from '../src/work-domain.ts'
 import { outwardRecord } from '../src/work-actions.ts'
-import { TRUNCATED_RESULT, workResultText } from '../src/work-model-text.ts'
+import { quietText, TRUNCATED_RESULT, workResultText } from '../src/work-model-text.ts'
+import { sleepRefusal, waitRefusal } from '../src/work-wait-guard.ts'
 import { pendingOperationText, SWEEP_MOMENT_TEXT, verdictLabel } from '../src/workspace-command.ts'
+import {
+  blockedAccess,
+  blockedByMismatch,
+  notDoneWhileBlocked,
+  reportText,
+  SWITCH_REQUESTED,
+  sweepText,
+  switchNotRequested,
+} from '../src/workspace-model-text.ts'
 import { clear, RETAINED } from '../src/workspace-completion.ts'
 import {
   EvidenceVerdictSchema,
@@ -169,15 +180,35 @@ const surfaces: Record<string, readonly string[]> = {
     ...descriptions(readUrlParameters),
     ...descriptions(readUrlOutputSchema),
   ],
-  git_inspect: toolTexts(
-    createReviewGitTool(process.cwd(), (args, env) => ({
-      file: 'git',
-      args,
-      env: { ...process.env, ...env },
-    }))
-  ),
+  git_inspect: toolTexts(createReviewGitTool(process.cwd())),
   'rendered results': [
     workResultText({ kind: 'run', run }),
+    quietText(
+      [
+        {
+          outcome: {
+            ...run,
+            kind: 'process',
+            status: 'running',
+            staleArtifact: 'unknown',
+            logs: [],
+          },
+          since: 0,
+          quietSeconds: 120,
+          runningSeconds: 125,
+          activity: {
+            processCount: 2,
+            processes: ['bash', 'node'],
+            cpuSeconds: 0,
+            readBytes: 0,
+            writeBytes: 0,
+            networkSockets: 0,
+          },
+          outputFiles: [{ path: '/tmp/run.log', sizeBytes: 12, tail: 'hello\n' }],
+        },
+      ],
+      QUIET_GUIDANCE
+    ),
     TRUNCATED_RESULT,
     agentNextText(clear('task-1')),
     ...Object.values(RETAINED)
@@ -186,6 +217,21 @@ const surfaces: Record<string, readonly string[]> = {
     ...checkoutStates,
   ],
   'stored values interpolated into sentences': storedValues,
+  'wait guard and codemode hints': [
+    waitRefusal('task-1 running'),
+    sleepRefusal(),
+    withRecoveryHint(
+      'Warning: truncated output (original token count: 100)\nTotal output lines: 50\n\n0123456789…90 tokens truncated…0123456789\n\n[Full output: /tmp/out.txt (read with offset/limit)]',
+      '/tmp/out.txt'
+    ),
+  ],
+  'workspace model notices': [
+    SWITCH_REQUESTED,
+    blockedAccess('switch', 'the edit did not run'),
+    blockedByMismatch('Checkout changed'),
+    switchNotRequested('busy'),
+    notDoneWhileBlocked('unresolved', 'nothing ran'),
+  ],
   'inspected run record keys': recordKeys(
     outwardRecord(
       Object.fromEntries(
@@ -220,6 +266,117 @@ await claim(
       })
     )
     assert.deepEqual(found, [])
+  }
+)
+
+const INTERNAL_MODEL_KEY =
+  /^(?:timestamp|revision|generation|lease|reservationId|operationId)$|(?:At|Timestamp|Revision|Generation|Lease|ReservationId|OperationId)$/
+
+await claim(
+  'rendered work and workspace model JSON never exposes internal timestamps or record IDs',
+  () => {
+    const sampleView = {
+      repositoryId: OPERATION_ID,
+      taskId: OPERATION_ID,
+      workspaceId: OPERATION_ID,
+      path: '/repo',
+      origin: 'managed' as const,
+      outcome: 'active' as const,
+      reason: 'Active',
+      nextAction: clear('task-1'),
+      directoryMissing: false,
+      uses: [
+        {
+          id: OPERATION_ID,
+          access: 'write' as const,
+          stage: 'started' as const,
+          execution: {
+            sessionId: 'session-1',
+            taskKey: 'task-1',
+            attemptId: 'attempt-1',
+            generation: 'gen-1',
+          },
+        },
+      ],
+      pending: [{ id: OPERATION_ID, kind: 'handoff' as const, stage: 'requested' as const }],
+    }
+    const sampleJson: readonly unknown[] = [
+      JSON.parse(workResultText({ kind: 'run', run })),
+      JSON.parse(
+        workResultText({
+          kind: 'inspection',
+          inspection: { run, logs: [], staleArtifact: false, record: {} },
+        })
+      ),
+      JSON.parse(
+        reportText({
+          kind: 'list',
+          repositoryRoot: '/repo',
+          views: [sampleView],
+        })
+      ),
+      JSON.parse(
+        reportText({
+          kind: 'inspect',
+          taskId: OPERATION_ID,
+          views: [sampleView],
+        })
+      ),
+      JSON.parse(
+        reportText({
+          kind: 'check',
+          taskId: OPERATION_ID,
+          assessments: [
+            {
+              repositoryId: OPERATION_ID,
+              taskId: OPERATION_ID,
+              reservationId: OPERATION_ID,
+              workspaceId: OPERATION_ID,
+              path: '/repo',
+              origin: 'managed',
+              completion: {
+                kind: 'finished',
+                role: 'branch',
+                rule: 'clean-checkout',
+                reason: 'clean',
+              },
+              target: { source: 'override', description: 'main' },
+              reasons: [],
+              residual: [],
+              nextActions: [clear('task-1')],
+            },
+          ],
+        }).replace(/^[^{[]+/, '')
+      ),
+      JSON.parse(
+        (
+          sweepText({
+            moment: 'allocation',
+            rows: [
+              {
+                kind: 'workspace',
+                taskId: OPERATION_ID,
+                workspaceId: OPERATION_ID,
+                path: '/repo',
+                origin: 'managed',
+                verdict: {
+                  kind: 'finished',
+                  role: 'branch',
+                  rule: 'clean-checkout',
+                  reason: 'clean',
+                },
+                outcome: 'released',
+                reason: 'clean',
+              },
+            ],
+          }) ?? ''
+        ).replace(/^[^{[]+/, '')
+      ),
+    ]
+    const leaked = sampleJson
+      .flatMap(value => recordKeys(value))
+      .filter(key => INTERNAL_MODEL_KEY.test(key))
+    assert.deepEqual(leaked, [])
   }
 )
 

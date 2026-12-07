@@ -15,7 +15,6 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { randomUUID } from 'node:crypto'
-import { EventEmitter } from 'node:events'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
@@ -25,6 +24,7 @@ import * as Deferred from 'effect/Deferred'
 import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
 import * as Fiber from 'effect/Fiber'
+import * as Layer from 'effect/Layer'
 import * as Scope from 'effect/Scope'
 import * as Stream from 'effect/Stream'
 import {
@@ -59,11 +59,16 @@ import {
   createOrbReaderExtension,
   createOrbWriterExtension,
   macHomes,
+  orbBashOperations,
 } from '../../src/orb/tools.ts'
 import { openOrbReader } from '../../src/orb/child.ts'
 import { makeChildOrbs, saveChildWork, type ChildOrbsInput } from '../../src/orb/children.ts'
 import { orbToolAccess } from '../../src/integrated-tools.ts'
-import { childWorkspaceExtension, type ControllerChannel } from '../../src/work-child-workspace.ts'
+import {
+  childWorkspaceExtension,
+  type CheckChildWorkspace,
+  type ChildWorkspaceOperation,
+} from '../../src/work-child-workspace.ts'
 import { makeNativeWrites } from '../../src/workspace-native-write.ts'
 import {
   refusals,
@@ -74,7 +79,9 @@ import {
   mirrorWorktree,
   type OrbRepository,
 } from '../../src/orb/transfer.ts'
-import { toolEffect } from '../../src/workspace-host.ts'
+import { RepositoryRoot } from '../../src/preferences.ts'
+import { makeWorkspaceHost, toolEffect } from '../../src/workspace-host.ts'
+import { PublicationDestinations } from '../../src/workspace-tool.ts'
 import { orbQuit } from '../../src/launcher-runtime.ts'
 import { makeSessionEnd } from '../../src/session-end.ts'
 import { loadInstalledPi, makeClaims } from '../workspace/workspace-check-support.ts'
@@ -84,6 +91,7 @@ import type {
   BuildSystemPromptOptions,
   ExtensionAPI,
   NormalizedBuildSystemPromptOptions,
+  ToolDefinition,
 } from '@earendil-works/pi-coding-agent'
 import type * as ChildProcessSpawner from 'effect/process/ChildProcessSpawner'
 import { asAttemptId, type AttemptOrb } from '../../src/work-domain.ts'
@@ -1132,26 +1140,11 @@ await claim(
 await claim(
   'a read-only child gate admits dev:orb readers as reads through its controller and refuses dev:orb writers and same-named readers from any other source without asking it',
   async () => {
-    const asked: string[] = []
-    const channel = Object.assign(new EventEmitter(), {
-      connected: true,
-      send(
-        message: Parameters<NonNullable<ControllerChannel['send']>>[0],
-        callback: (error: Error | null) => void
-      ): boolean {
-        asked.push(message.operation)
-        setImmediate(() => {
-          channel.emit('message', {
-            type: 'workspace-checked',
-            requestId: message.requestId,
-            useId: message.useId,
-            allowed: true,
-          })
-          callback(null)
-        })
-        return true
-      },
-    })
+    const asked: ChildWorkspaceOperation[] = []
+    const checkWorkspace: CheckChildWorkspace = operation =>
+      Effect.sync(() => {
+        asked.push(operation)
+      })
     const checkout = join(sandbox, 'gate-checkout')
     const grant = {
       useId: randomUUID(),
@@ -1171,7 +1164,7 @@ await claim(
       grant,
       join(sandbox, 'gate-authority'),
       makeNativeWrites({ runPromise: Effect.runPromise, onError: () => undefined }),
-      channel
+      checkWorkspace
     )({
       on: (event: string, handler: (event: unknown) => unknown) => handlers.set(event, handler),
       getAllTools: () => tools,
@@ -3109,6 +3102,168 @@ await claim('plain dev loads no orb module, so it reads neither orb file', async
   assert.doesNotMatch(recorded, /^module /m, recorded)
   assert.doesNotMatch(recorded, /^file /m, recorded)
 })
+
+await claim(
+  'orb mode refuses workspace isolate and /workspace resume without allocating a worktree or selecting another task',
+  async () => {
+    const repo = join(sandbox, 'orb-isolate-repo')
+    mkdirSync(repo)
+    git(repo, 'init', '-q', '-b', 'main')
+    writeFileSync(join(repo, 'file.txt'), 'main\n')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-q', '-m', 'initial')
+    const isoData = orbDataHome('orb-isolate-data')
+    const sessionFile = join(isoData, 'session.jsonl')
+    writeFileSync(sessionFile, '', { mode: 0o600 })
+    const attached = await lifecycle.attach({
+      cwd: repo,
+      conversation: { sessionId: `orb-isolate-${randomUUID()}`, sessionFile, dataHome: isoData },
+    })
+    let isolateCalls = 0
+    let selectCalls = 0
+    const wrappedAttachment: WorkspaceAttachment = {
+      ...attached.effect,
+      isolate: target => {
+        isolateCalls += 1
+        return attached.effect.isolate(target)
+      },
+      select: selection => {
+        selectCalls += 1
+        return attached.effect.select(selection)
+      },
+    }
+    const hostServices = Layer.mergeAll(RepositoryRoot.layer, PublicationDestinations.layer).pipe(
+      Layer.provideMerge(NodeServices.layer)
+    )
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const host = yield* makeWorkspaceHost({
+            lifecycle: lifecycle.effect,
+            attachment: wrappedAttachment,
+            dataHome: isoData,
+            openSessionManager: () => {
+              throw new Error('openSessionManager should not be called')
+            },
+            orbMode: true,
+          })
+          yield* Effect.ensuring(
+            Effect.promise(async () => {
+              let workspaceTool: ToolDefinition | undefined
+              let workspaceCommand:
+                | { readonly handler: (args: string, ctx: unknown) => Promise<void> }
+                | undefined
+              const sentMessages: string[] = []
+              host.extensionFactory({
+                on: () => {},
+                registerCommand: (
+                  name: string,
+                  cmd: { readonly handler: (args: string, ctx: unknown) => Promise<void> }
+                ) => {
+                  if (name === 'workspace') workspaceCommand = cmd
+                },
+                registerTool: (registered: ToolDefinition) => {
+                  if (registered.name === 'workspace') workspaceTool = registered
+                },
+                sendMessage: (message: { readonly content?: string }) => {
+                  if (typeof message.content === 'string') sentMessages.push(message.content)
+                },
+              } as unknown as ExtensionAPI)
+              assert.ok(workspaceTool !== undefined, 'workspace tool registered')
+              assert.ok(workspaceCommand !== undefined, 'workspace command registered')
+              await assert.rejects(
+                () =>
+                  workspaceTool!.execute(
+                    'orb-iso-1',
+                    { action: 'isolate', newBranch: 'feature/orb' },
+                    undefined,
+                    undefined,
+                    { cwd: repo, hasUI: false, ui: { notify: () => {} } } as never
+                  ),
+                error => {
+                  const message = errorText(error)
+                  assert.match(
+                    message,
+                    /No checkout switch was requested: under dev --orb this conversation keeps its orb and checkout until quit/
+                  )
+                  return true
+                }
+              )
+              assert.equal(isolateCalls, 0, 'orb mode refuses isolate before allocating a worktree')
+              await workspaceCommand!.handler('resume', {
+                cwd: repo,
+                hasUI: true,
+                isIdle: () => true,
+                ui: { notify: () => {}, select: () => Promise.resolve(undefined) },
+              })
+              assert.equal(selectCalls, 0, 'orb mode refuses /workspace resume before selecting')
+              assert.ok(
+                sentMessages.some(text => /under dev --orb/i.test(text)),
+                `expected orb refusal message, got: ${sentMessages.join(' | ')}`
+              )
+              const views = await lifecycle.inspect({ cwd: repo })
+              assert.equal(
+                views.filter(view => view.origin === 'managed').length,
+                0,
+                'no managed worktree was allocated'
+              )
+            }),
+            host.close.pipe(Effect.orDie)
+          )
+        })
+      ).pipe(Effect.provide(hostServices))
+    )
+  }
+)
+
+await claim(
+  'returnWork refuses without writing when beforeWrite fails, and orbBashOperations honors cancelSignal abort',
+  async () => {
+    const controller = new AbortController()
+    controller.abort()
+    const bash = orbBashOperations(
+      makeOrbSsh({
+        user: 'ubuntu',
+        host: '192.0.2.7',
+        keyPath: '/k',
+        knownHostsPath: '/kh',
+        controlPath: '/c',
+      }),
+      controller.signal
+    )
+    await assert.rejects(
+      () => bash.exec('echo hi', sandbox, { onData: () => {} }),
+      /aborted/,
+      'aborted cancelSignal rejects before spawning ssh'
+    )
+    const { mac, orb } = newCheckout('orb-cancel-return')
+    await startOrb(mac, orb, 'rec-cancel')
+    const initialHead = git(mac, 'rev-parse', 'HEAD')
+    writeFileSync(join(orb, 'notes.md'), 'from orb\n')
+    git(orb, 'add', 'notes.md')
+    git(orb, 'commit', '-q', '-m', 'orb change')
+    writeFileSync(join(orb, 'extra.txt'), 'uncommitted\n')
+    await assert.rejects(
+      () =>
+        run(
+          returnWork({
+            root: mac,
+            branch: 'main',
+            orbPath: orb,
+            repository: repository(orb),
+            baseRef: 'refs/dev/orb/rec-cancel/base',
+            endRef: 'refs/dev/orb/rec-cancel/end',
+            beforeWrite: Effect.fail(orbFailure('workspace revoked')),
+          })
+        ),
+      /workspace revoked/,
+      'failing beforeWrite aborts returnWork before touching the checkout'
+    )
+    assert.equal(git(mac, 'rev-parse', 'HEAD'), initialHead, 'HEAD stays unchanged')
+    assert.equal(readFileSync(join(mac, 'notes.md'), 'utf8'), 'first\nsecond\nthird\n')
+    assert.equal(existsSync(join(mac, 'extra.txt')), false, 'uncommitted orb file was not written')
+  }
+)
 
 await lifecycle.close()
 

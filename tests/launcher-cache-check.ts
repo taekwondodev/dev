@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as Schema from 'effect/Schema'
 import { CLEANUP_STAMP_FILE } from '../src/cleanup-launch.ts'
-import { ensureDistBundle } from '../src/dist-bundle.ts'
+import { distSourceDigest, ensureDistBundle } from '../src/dist-bundle.ts'
 
 const decodeInherited = Schema.decodeUnknownSync(
   Schema.fromJsonString(
@@ -69,6 +69,7 @@ try {
             assert.notEqual(specifier, 'effect', 'launcher startup must use specific Effect modules');
             assert.ok(specifier !== 'linkedom' && specifier !== '@mozilla/readability', 'launcher startup must not load the HTML libraries');
             assert.ok(specifier !== 'node:http' && specifier !== 'node:https', 'launcher startup must not load the HTTP client');
+            assert.ok(specifier !== 'node:readline' && specifier !== 'node:sqlite', 'launcher startup must defer readline and sqlite until needed');
             if (
               specifier === './launcher-runtime.ts' ||
               specifier.endsWith('/launcher-runtime.mjs')
@@ -129,6 +130,19 @@ try {
       recursive: true,
     }).length > 1
   )
+  const digestRoot = join(sandbox, 'digest-root')
+  mkdirSync(join(digestRoot, 'src', 'orb'), { recursive: true })
+  writeFileSync(join(digestRoot, 'package.json'), '{"name":"digest-fixture"}\n')
+  writeFileSync(join(digestRoot, 'src', 'launcher-runtime.ts'), 'export const v = 1\n')
+  writeFileSync(join(digestRoot, 'src', 'orb', 'session.ts'), 'export const orb = 1\n')
+  const beforeOrbEdit = distSourceDigest(digestRoot)
+  writeFileSync(join(digestRoot, 'src', 'orb', 'session.ts'), 'export const orb = 200\n')
+  const afterOrbEdit = distSourceDigest(digestRoot)
+  assert.notEqual(
+    afterOrbEdit,
+    beforeOrbEdit,
+    'distSourceDigest includes nested src/orb/*.ts changes'
+  )
   const builtDist = await ensureDistBundle()
   assert.ok(existsSync(builtDist), 'ensureDistBundle built the launcher runtime bundle')
   const builtStat = statSync(builtDist, { bigint: true })
@@ -153,16 +167,58 @@ try {
     /must be forked with an IPC channel/,
     'bundled web-browser-owner.mjs executes serveBrowserOwner instead of exiting silently'
   )
-  const childBoot = spawnSync(process.execPath, [join(distDir, 'pi-child.mjs')], {
-    encoding: 'utf8',
-    timeout: 15_000,
-  })
-  assert.notEqual(childBoot.status, 0, 'bundled pi-child.mjs runs its main entrypoint')
-  assert.match(
-    childBoot.stderr,
-    /must be forked with an IPC channel/,
-    'bundled pi-child.mjs executes serveChild instead of exiting silently'
-  )
+  for (const [webModule, forbidden] of [
+    [
+      './src/web-reader.ts',
+      [
+        'web-browser-owner',
+        'web-browser.ts',
+        'web-profile.ts',
+        'node:sqlite',
+        '@effect/platform-node',
+      ],
+    ],
+    [
+      './src/web-browser-client.ts',
+      [
+        'web-browser-owner',
+        'web-browser.ts',
+        'web-profile.ts',
+        'node:sqlite',
+        '@effect/platform-node',
+      ],
+    ],
+    ['./src/web-profile-worker.ts', ['effect', '@effect/platform-node']],
+    ['./src/web-extract-worker.ts', ['effect', '@effect/platform-node']],
+    [
+      './src/web-browser-owner.ts',
+      ['@effect/platform-node/NodeServices', 'effect/process/ChildProcessSpawner'],
+    ],
+  ] as const) {
+    const webIsolation = spawnSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '--eval',
+        `import assert from 'node:assert/strict'
+        import { registerHooks } from 'node:module'
+        const forbidden = ${JSON.stringify(forbidden)}
+        registerHooks({
+          resolve(specifier, context, nextResolve) {
+            for (const entry of forbidden)
+              assert.ok(
+                specifier !== entry && !specifier.startsWith(\`\${entry}/\`) && !specifier.includes(entry),
+                \`\${${JSON.stringify(webModule)}} must not eagerly load \${entry} (got \${specifier})\`
+              )
+            return nextResolve(specifier, context)
+          },
+        })
+        await import(${JSON.stringify(webModule)})`,
+      ],
+      { encoding: 'utf8', timeout: 30_000 }
+    )
+    assert.equal(webIsolation.status, 0, webIsolation.stderr)
+  }
   const cleanupHome = join(sandbox, 'cleanup-boot')
   mkdirSync(cleanupHome, { mode: 0o700 })
   const cleanupBoot = spawnSync(
@@ -190,7 +246,7 @@ try {
   const kept = inherit({ ...base, NODE_COMPILE_CACHE: chosen })
   assert.equal(kept.child, kept.parent, 'a cache chosen by the user reaches the child unchanged')
   assert.deepEqual(kept.leaked, [chosen], 'a cache chosen by the user stays in the environment')
-  for (const entry of ['src/pi-child.ts', 'src/cleanup-runtime.ts', 'src/web-browser-owner.ts']) {
+  for (const entry of ['src/cleanup-runtime.ts', 'src/web-browser-owner.ts']) {
     const started = spawnSync(
       process.execPath,
       [

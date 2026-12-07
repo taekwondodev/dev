@@ -49,7 +49,7 @@ export const macHomes = (input: {
 
 const realOrSelf = (path: string): string => {
   try {
-    return realpathSync(path)
+    return realpathSync.native(path)
   } catch {
     return path
   }
@@ -78,10 +78,18 @@ class RemoteFileError extends Error {
   }
 }
 
-const remote = (ssh: OrbSsh, script: string, input?: string | Buffer): Promise<Buffer> =>
-  Effect.runPromise(ssh.checked(script, input === undefined ? {} : { input }))
+const remote = (
+  ssh: OrbSsh,
+  script: string,
+  input?: string | Buffer,
+  signal?: AbortSignal
+): Promise<Buffer> =>
+  Effect.runPromise(
+    ssh.checked(script, input === undefined ? {} : { input }),
+    signal === undefined ? undefined : { signal }
+  )
 
-const probe = async (ssh: OrbSsh, script: string): Promise<number> =>
+const probe = async (ssh: OrbSsh, script: string, signal?: AbortSignal): Promise<number> =>
   Effect.runPromise(
     ssh
       .run(script)
@@ -91,14 +99,20 @@ const probe = async (ssh: OrbSsh, script: string): Promise<number> =>
             ? Effect.fail(orbFailure(`ssh ${ssh.destination} failed: ${reply.stderr.trim()}`))
             : Effect.succeed(reply.code)
         )
-      )
+      ),
+    signal === undefined ? undefined : { signal }
   )
 
 const accessScript = (path: string, writable: boolean): string =>
   `p=${shq(path)}; [ -e "$p" ] || exit 2; [ -r "$p" ] || exit 3${writable ? '; [ -w "$p" ] || exit 3' : ''}`
 
-const remoteAccess = async (ssh: OrbSsh, path: string, writable: boolean): Promise<void> => {
-  const code = await probe(ssh, accessScript(path, writable))
+const remoteAccess = async (
+  ssh: OrbSsh,
+  path: string,
+  writable: boolean,
+  signal?: AbortSignal
+): Promise<void> => {
+  const code = await probe(ssh, accessScript(path, writable), signal)
   if (code === 2) throw new RemoteFileError(`ENOENT: no such file on the orb: ${path}`, 'ENOENT')
   if (code !== 0)
     throw new RemoteFileError(`EACCES: permission denied on the orb: ${path}`, 'EACCES')
@@ -117,61 +131,68 @@ const sniffImage = (head: Buffer): string | undefined => {
   return undefined
 }
 
-const readOperations = (ssh: OrbSsh, homes: MacHomes): ReadOperations => ({
-  readFile: path => (homes.read(path) ? readFile(path) : remote(ssh, `cat -- ${shq(path)}`)),
+const readOperations = (ssh: OrbSsh, homes: MacHomes, signal?: AbortSignal): ReadOperations => ({
+  readFile: path =>
+    homes.read(path) ? readFile(path) : remote(ssh, `cat -- ${shq(path)}`, undefined, signal),
   access: path =>
-    homes.read(path) ? access(path, constants.R_OK) : remoteAccess(ssh, path, false),
+    homes.read(path) ? access(path, constants.R_OK) : remoteAccess(ssh, path, false, signal),
   detectImageMimeType: async path => {
     if (homes.read(path)) {
       const head = (await readFile(path)).subarray(0, 12)
       return sniffImage(head) ?? null
     }
-    return sniffImage(await remote(ssh, `head -c 12 -- ${shq(path)}`)) ?? null
+    return sniffImage(await remote(ssh, `head -c 12 -- ${shq(path)}`, undefined, signal)) ?? null
   },
 })
 
-const writeOperations = (ssh: OrbSsh, homes: MacHomes): WriteOperations => ({
+const writeOperations = (ssh: OrbSsh, homes: MacHomes, signal?: AbortSignal): WriteOperations => ({
   writeFile: (path, content) =>
     homes.write(path)
       ? writeFile(path, content)
-      : remote(ssh, `cat > ${shq(path)}`, content).then(() => undefined),
+      : remote(ssh, `cat > ${shq(path)}`, content, signal).then(() => undefined),
   mkdir: dir =>
     homes.write(dir)
       ? mkdir(dir, { recursive: true }).then(() => undefined)
-      : remote(ssh, `mkdir -p -- ${shq(dir)}`).then(() => undefined),
+      : remote(ssh, `mkdir -p -- ${shq(dir)}`, undefined, signal).then(() => undefined),
 })
 
-const editOperations = (ssh: OrbSsh, homes: MacHomes): EditOperations => {
-  const reads = readOperations(ssh, homes)
-  const writes = writeOperations(ssh, homes)
+const editOperations = (ssh: OrbSsh, homes: MacHomes, signal?: AbortSignal): EditOperations => {
+  const reads = readOperations(ssh, homes, signal)
+  const writes = writeOperations(ssh, homes, signal)
   return {
     readFile: reads.readFile,
     writeFile: writes.writeFile,
     access: path =>
       homes.write(path)
         ? access(path, constants.R_OK | constants.W_OK)
-        : remoteAccess(ssh, path, true),
+        : remoteAccess(ssh, path, true, signal),
   }
 }
 
-const lsOperations = (ssh: OrbSsh): LsOperations => {
+const lsOperations = (ssh: OrbSsh, signal?: AbortSignal): LsOperations => {
   const listed = new Map<string, boolean>()
   return {
-    exists: async path => (await probe(ssh, `[ -e ${shq(path)} ]`)) === 0,
+    exists: async path => (await probe(ssh, `[ -e ${shq(path)} ]`, signal)) === 0,
     stat: async path => {
       const known = listed.get(path)
       if (known !== undefined) {
         listed.delete(path)
         return { isDirectory: () => known }
       }
-      const code = await probe(ssh, `p=${shq(path)}; [ -e "$p" ] || exit 2; [ -d "$p" ] || exit 1`)
+      const code = await probe(
+        ssh,
+        `p=${shq(path)}; [ -e "$p" ] || exit 2; [ -d "$p" ] || exit 1`,
+        signal
+      )
       if (code === 2) throw new RemoteFileError(`ENOENT: ${path}`, 'ENOENT')
       return { isDirectory: () => code === 0 }
     },
     readdir: async path => {
       const output = await remote(
         ssh,
-        `find ${shq(path)} -mindepth 1 -maxdepth 1 -printf '%Y %f\\0'`
+        `find ${shq(path)} -mindepth 1 -maxdepth 1 -printf '%Y %f\\0'`,
+        undefined,
+        signal
       )
       const names: string[] = []
       for (const entry of output.toString('utf8').split('\0')) {
@@ -185,13 +206,15 @@ const lsOperations = (ssh: OrbSsh): LsOperations => {
   }
 }
 
-const findOperations = (ssh: OrbSsh): FindOperations => ({
-  exists: async path => (await probe(ssh, `[ -e ${shq(path)} ]`)) === 0,
+const findOperations = (ssh: OrbSsh, signal?: AbortSignal): FindOperations => ({
+  exists: async path => (await probe(ssh, `[ -e ${shq(path)} ]`, signal)) === 0,
   glob: async (pattern, cwd, { ignore, limit }) => {
     const excluded = ignore.map(glob => `--glob ${shq(`!${glob}`)}`).join(' ')
     const output = await remote(
       ssh,
-      `rg --files --hidden --no-config --no-messages --glob ${shq(pattern)} ${excluded} -- ${shq(cwd)} | head -n ${Math.max(1, Math.floor(limit))}; exit 0`
+      `rg --files --hidden --no-config --no-messages --glob ${shq(pattern)} ${excluded} -- ${shq(cwd)} | head -n ${Math.max(1, Math.floor(limit))}; exit 0`,
+      undefined,
+      signal
     )
     return output
       .toString('utf8')
@@ -203,27 +226,46 @@ const findOperations = (ssh: OrbSsh): FindOperations => ({
 const sshTtyError = (code: number | null, signal: NodeJS.Signals | null): number =>
   code ?? (signal === null ? 1 : 128 + (osConstants.signals[signal] ?? 0))
 
-export const orbBashOperations = (ssh: OrbSsh): BashOperations => ({
+const combinedSignal = (
+  first: AbortSignal | undefined,
+  second: AbortSignal | undefined
+): AbortSignal | undefined => {
+  if (first === undefined) return second
+  if (second === undefined) return first
+  return AbortSignal.any([first, second])
+}
+
+const SSH_KILL_GRACE_MS = 500
+
+export const orbBashOperations = (ssh: OrbSsh, cancelSignal?: AbortSignal): BashOperations => ({
   exec: (command, cwd, { onData, signal, timeout }) =>
     new Promise((resolve, reject) => {
-      if (signal?.aborted === true) {
+      const effectiveSignal = combinedSignal(signal, cancelSignal)
+      if (effectiveSignal?.aborted === true) {
         reject(new Error('aborted'))
         return
       }
       const child = ssh.spawnTty(ttyScript(cwd, command))
       let aborted = false
       let timedOut = false
+      let killTimer: ReturnType<typeof setTimeout> | undefined
       child.stdin.on('error', () => undefined)
       child.stdout.on('data', onData)
       child.stderr.on('data', onData)
       const stop = (): void => {
         child.kill('SIGTERM')
+        if (killTimer === undefined) {
+          killTimer = setTimeout(() => {
+            child.kill('SIGKILL')
+          }, SSH_KILL_GRACE_MS)
+          killTimer.unref()
+        }
       }
       const onAbort = (): void => {
         aborted = true
         stop()
       }
-      signal?.addEventListener('abort', onAbort, { once: true })
+      effectiveSignal?.addEventListener('abort', onAbort, { once: true })
       const timer =
         timeout === undefined || timeout <= 0
           ? undefined
@@ -231,14 +273,17 @@ export const orbBashOperations = (ssh: OrbSsh): BashOperations => ({
               timedOut = true
               stop()
             }, timeout * 1000)
-      child.once('error', cause => {
+      const clearTimers = (): void => {
         if (timer !== undefined) clearTimeout(timer)
-        signal?.removeEventListener('abort', onAbort)
+        if (killTimer !== undefined) clearTimeout(killTimer)
+        effectiveSignal?.removeEventListener('abort', onAbort)
+      }
+      child.once('error', cause => {
+        clearTimers()
         reject(cause)
       })
       child.once('close', (code, exitSignal) => {
-        if (timer !== undefined) clearTimeout(timer)
-        signal?.removeEventListener('abort', onAbort)
+        clearTimers()
         child.stdin.destroy()
         if (aborted) reject(new Error('aborted'))
         else if (timedOut) reject(new Error(`timeout:${timeout}`))
@@ -399,16 +444,23 @@ const runGrep = (
     })
   })
 
-type OrbReadersInput = Pick<OrbToolsInput, 'pi' | 'ssh' | 'cwd' | 'homes'>
+type OrbReadersInput = Pick<OrbToolsInput, 'pi' | 'ssh' | 'cwd' | 'homes'> & {
+  readonly signal?: AbortSignal
+}
 
-const registerReaders = (api: ExtensionAPI, { pi, ssh, cwd, homes }: OrbReadersInput): void => {
-  api.registerTool(pi.createReadToolDefinition(cwd, { operations: readOperations(ssh, homes) }))
+const registerReaders = (
+  api: ExtensionAPI,
+  { pi, ssh, cwd, homes, signal: cancelSignal }: OrbReadersInput
+): void => {
+  api.registerTool(
+    pi.createReadToolDefinition(cwd, { operations: readOperations(ssh, homes, cancelSignal) })
+  )
   api.registerTool({
-    ...pi.createFindToolDefinition(cwd, { operations: findOperations(ssh) }),
+    ...pi.createFindToolDefinition(cwd, { operations: findOperations(ssh, cancelSignal) }),
     defaultActive: false,
   })
   api.registerTool({
-    ...pi.createLsToolDefinition(cwd, { operations: lsOperations(ssh) }),
+    ...pi.createLsToolDefinition(cwd, { operations: lsOperations(ssh, cancelSignal) }),
     defaultActive: false,
   })
   const grep = pi.createGrepToolDefinition(cwd)
@@ -416,11 +468,12 @@ const registerReaders = (api: ExtensionAPI, { pi, ssh, cwd, homes }: OrbReadersI
     ...grep,
     defaultActive: false,
     async execute(_toolCallId, params, signal, _onUpdate, context) {
-      if (signal?.aborted === true) throw new Error('Operation aborted')
+      const effectiveSignal = combinedSignal(signal, cancelSignal)
+      if (effectiveSignal?.aborted === true) throw new Error('Operation aborted')
       const base = context?.cwd ?? cwd
       const target = params.path === undefined || params.path === '' ? '.' : params.path
       const searchPath = target.startsWith('/') ? target : `${base.replace(/\/+$/, '')}/${target}`
-      const result = await runGrep(pi, ssh, params, searchPath, signal)
+      const result = await runGrep(pi, ssh, params, searchPath, effectiveSignal)
       return { content: [{ type: 'text', text: result.text }], details: result.details }
     },
   })
@@ -449,8 +502,8 @@ export const createOrbReaderExtension =
 type OrbWritersInput = OrbReadersInput & Pick<OrbToolsInput, 'commandPrefix'>
 
 const registerWriters = (api: ExtensionAPI, input: OrbWritersInput): BashOperations => {
-  const { pi, ssh, cwd, homes } = input
-  const bash = orbBashOperations(ssh)
+  const { pi, ssh, cwd, homes, signal } = input
+  const bash = orbBashOperations(ssh, signal)
   api.registerTool(
     pi.createBashToolDefinition(cwd, {
       operations: bash,
@@ -458,8 +511,12 @@ const registerWriters = (api: ExtensionAPI, input: OrbWritersInput): BashOperati
     })
   )
   registerReaders(api, input)
-  api.registerTool(pi.createWriteToolDefinition(cwd, { operations: writeOperations(ssh, homes) }))
-  api.registerTool(pi.createEditToolDefinition(cwd, { operations: editOperations(ssh, homes) }))
+  api.registerTool(
+    pi.createWriteToolDefinition(cwd, { operations: writeOperations(ssh, homes, signal) })
+  )
+  api.registerTool(
+    pi.createEditToolDefinition(cwd, { operations: editOperations(ssh, homes, signal) })
+  )
   return bash
 }
 

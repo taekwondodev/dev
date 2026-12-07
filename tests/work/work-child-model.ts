@@ -1,11 +1,12 @@
 import { appendFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import * as Effect from 'effect/Effect'
 import * as Predicate from 'effect/Predicate'
 import * as Schema from 'effect/Schema'
 import { errorText } from '../../src/error-text.ts'
-import { ChildError, type ChildServeOptions } from '../../src/pi-child.ts'
+import { ChildError, type AgentHost } from '../../src/pi-child.ts'
+import { WebNetworkError } from '../../src/web-network.ts'
 import {
   declaredDescriptions,
   emitReply,
@@ -20,14 +21,6 @@ export const CHILD_EFFORT = 'off'
 export const MODEL_CALLS = 'model-calls.log'
 export const SCRIPT_MARKER = 'SCRIPT '
 export const USAGE_MARKER = 'USAGE '
-export const RAW_MARKER = 'RAW '
-export const RAW_ON_CANCEL_MARKER = 'RAW-ON-CANCEL '
-export const RAW_AFTER_REPLY_MARKER = 'RAW-AFTER-REPLY '
-export const RAW_AFTER_READY_MARKER = 'RAW-AFTER-READY '
-export const DROP_FIRST_ACK = 'DROP-FIRST-ACK'
-export const HOLD_CANCEL = 'HOLD-CANCEL'
-export const ipcLog = (dataHome: string, attemptId: string): string =>
-  join(dataHome, `ipc-${attemptId}.jsonl`)
 export const cancelLog = (dataHome: string, attemptId: string): string =>
   join(dataHome, `cancel-${attemptId}.log`)
 
@@ -48,9 +41,8 @@ const Step = Schema.Union([
 ])
 const decodeScript = Schema.decodeUnknownSync(Schema.Array(Step))
 const isContent = (step: typeof Step.Type): step is readonly unknown[] => Array.isArray(step)
-const decodeUsage = Schema.decodeUnknownSync(
-  Schema.Struct({ input: Schema.Finite, output: Schema.Finite })
-)
+const UsageEntry = Schema.Struct({ input: Schema.Finite, output: Schema.Finite })
+const decodeUsage = Schema.decodeUnknownSync(Schema.Union([UsageEntry, Schema.Array(UsageEntry)]))
 
 const textOf = (content: unknown): string => {
   if (typeof content === 'string') return content
@@ -73,11 +65,18 @@ const systemTextOf = (message: unknown): string[] =>
       ]
     : []
 
-const scriptedStream = (calls: string, attemptId: string) => {
+const scriptedStream = (dataHome: string, calls: string, attemptId: string) => {
   let assignment: string | undefined
   let turn = 0
   return (parts: ScriptedStreamParts): StreamSimple =>
     (_model, context, options) => {
+      options?.signal?.addEventListener(
+        'abort',
+        () => {
+          appendFileSync(cancelLog(dataHome, attemptId), 'abort\n')
+        },
+        { once: true }
+      )
       const messages: readonly unknown[] = context.messages
       const byRole = (role: string) =>
         messages.flatMap(message =>
@@ -90,7 +89,11 @@ const scriptedStream = (calls: string, attemptId: string) => {
           : '',
         ...messages.flatMap(systemTextOf),
       ].join('\n')
-      if (system.includes('You are a context summarization assistant.')) {
+      if (
+        system.includes('You are a context summarization assistant.') ||
+        byRole('user').some(text => text.includes('You are a context summarization assistant.'))
+      ) {
+        appendFileSync(calls, `summary:${attemptId}\n`)
         return emitReply(
           parts,
           {
@@ -121,7 +124,11 @@ const scriptedStream = (calls: string, attemptId: string) => {
           : {
               ...parts,
               assistantMessage: (content, stopReason) => {
-                const { input, output } = decodeUsage(usage)
+                const decoded = decodeUsage(usage)
+                const { input, output } =
+                  'input' in decoded
+                    ? decoded
+                    : (decoded[Math.min(turn - 1, decoded.length - 1)] ?? { input: 0, output: 0 })
                 const message = parts.assistantMessage(content, stopReason)
                 return {
                   ...message,
@@ -166,7 +173,7 @@ const scriptedStream = (calls: string, attemptId: string) => {
     }
 }
 
-export const scriptedModelRuntime: NonNullable<ChildServeOptions['modelRuntime']> = (
+export const scriptedModelRuntime: NonNullable<AgentHost['createModelRuntime']> = (
   { api, packageInfo },
   request
 ) =>
@@ -177,9 +184,28 @@ export const scriptedModelRuntime: NonNullable<ChildServeOptions['modelRuntime']
         importFromPi: path => import(pathToFileURL(join(packageInfo.root, path)).href),
         fixture: request.dataHome,
         id: 'work-child',
-        stream: scriptedStream(join(request.dataHome, MODEL_CALLS), request.owner.attemptId),
+        stream: scriptedStream(
+          request.dataHome,
+          join(request.dataHome, MODEL_CALLS),
+          request.owner.attemptId
+        ),
       })
       return modelRuntime
     },
     catch: cause => new ChildError({ message: errorText(cause), cause }),
   })
+
+export const makeScriptedAgentHost = (overrides: Partial<AgentHost> = {}): AgentHost => ({
+  createModelRuntime: scriptedModelRuntime,
+  installationPath: request => dirname(request.authorityRoot),
+  resolveAddress: host =>
+    host.endsWith('.fixture.invalid')
+      ? Effect.succeed('127.0.0.1')
+      : Effect.fail(
+          new WebNetworkError({
+            reason: 'destination',
+            message: `${host} refused by the child fixture resolver`,
+          })
+        ),
+  ...overrides,
+})

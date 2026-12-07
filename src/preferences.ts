@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import {
   constants,
   closeSync,
@@ -10,7 +10,9 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   unlinkSync,
+  writeFileSync,
 } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
@@ -23,6 +25,13 @@ import * as Schema from 'effect/Schema'
 import { INSTALLATION_ROOT } from './installation-root.ts'
 import { errorText } from './error-text.ts'
 import { acquireExclusiveLock } from './runtime-coordination.ts'
+import {
+  GIT_TIMEOUT_MS,
+  gitArguments,
+  gitDiscoveryOverridden,
+  gitEnvironment,
+  gitdirPointer,
+} from './workspace-git-env.ts'
 
 export class PreferencesError extends Schema.TaggedError<
   PreferencesError,
@@ -53,6 +62,7 @@ export interface ResolveSelectionOptions {
   readonly dataHome: string
   readonly defaultProfile: string
   readonly explicit?: string
+  readonly identity?: string
 }
 
 export interface SaveSelectionOptions {
@@ -68,12 +78,31 @@ const toPreferencesError = (error: unknown, operation: string): PreferencesError
     ? error
     : new PreferencesError({ message: `${operation}: ${errorText(error)}`, cause: error })
 
-const runGit = (cwd: string, args: readonly string[]): Effect.Effect<string, unknown> =>
+const runGit = (
+  cwd: string,
+  args: readonly string[],
+  isolated = false
+): Effect.Effect<string, unknown> =>
   Effect.callback(resume => {
-    const child = execFile('git', ['-C', cwd, ...args], { encoding: 'utf8' }, (error, stdout) => {
-      if (error) resume(Effect.fail(error))
-      else resume(Effect.succeed(stdout.toString().trim()))
-    })
+    const argv = isolated
+      ? gitArguments(['-C', cwd, ...args])
+      : ['--no-pager', '-c', 'core.hooksPath=/dev/null', '-C', cwd, ...args]
+    const env = isolated
+      ? gitEnvironment()
+      : {
+          ...process.env,
+          GIT_OPTIONAL_LOCKS: '0',
+          GIT_TERMINAL_PROMPT: '0',
+        }
+    const child = execFile(
+      'git',
+      argv,
+      { encoding: 'utf8', timeout: GIT_TIMEOUT_MS, maxBuffer: 1024 * 1024, env },
+      (error, stdout) => {
+        if (error) resume(Effect.fail(error))
+        else resume(Effect.succeed(stdout.toString().trim()))
+      }
+    )
     return Effect.sync(() => {
       child.kill()
     })
@@ -99,28 +128,9 @@ type GitInspection =
   | { readonly kind: 'repo'; readonly root: string; readonly commonDir: string }
   | { readonly kind: 'none' }
 
-const GIT_DISCOVERY_ENV_VARS = [
-  'GIT_DIR',
-  'GIT_WORK_TREE',
-  'GIT_COMMON_DIR',
-  'GIT_CEILING_DIRECTORIES',
-  'GIT_DISCOVERY_ACROSS_FILESYSTEM',
-  'GIT_OBJECT_DIRECTORY',
-  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
-  'GIT_CONFIG',
-  'GIT_CONFIG_GLOBAL',
-  'GIT_CONFIG_SYSTEM',
-  'GIT_CONFIG_NOSYSTEM',
-  'GIT_CONFIG_PARAMETERS',
-  'GIT_CONFIG_COUNT',
-] as const
-
-const hasGitEnvOverride = (): boolean =>
-  GIT_DISCOVERY_ENV_VARS.some(name => process.env[name] !== undefined)
-
 const canonicalMatches = (path: string): boolean => {
   try {
-    return realpathSync(path) === path
+    return realpathSync.native(path) === path
   } catch {
     return false
   }
@@ -132,7 +142,7 @@ const readErrorCode = (cause: unknown): string | undefined =>
     : undefined
 
 const inspectGitDirectory = (cwd: string): GitInspection | undefined => {
-  if (hasGitEnvOverride()) return undefined
+  if (gitDiscoveryOverridden()) return undefined
   const resolved = resolve(cwd)
   if (!canonicalMatches(resolved)) return undefined
   let current = resolved
@@ -158,8 +168,7 @@ const inspectGitDirectory = (cwd: string): GitInspection | undefined => {
         } catch {
           return undefined
         }
-        const match = /^gitdir:\s*([^\r\n]+)(?:\r?\n)?$/.exec(content)
-        const target = match?.[1]?.trim()
+        const target = gitdirPointer(content)?.trim()
         if (target === undefined || target.length === 0) return undefined
         const gitDir = resolve(current, target)
         if (!canonicalMatches(gitDir) || !existsSync(join(gitDir, 'HEAD'))) return undefined
@@ -187,6 +196,34 @@ const inspectGitDirectory = (cwd: string): GitInspection | undefined => {
   }
 }
 
+export interface GitRootIdentity {
+  readonly root: string | undefined
+  readonly identity: string
+}
+
+export const inspectGitRoot = (cwd: string): Effect.Effect<GitRootIdentity> =>
+  Effect.suspend(() => {
+    const inspected = inspectGitDirectory(cwd)
+    if (inspected !== undefined)
+      return Effect.succeed(
+        inspected.kind === 'repo'
+          ? { root: inspected.root, identity: inspected.commonDir }
+          : { root: undefined, identity: resolve(cwd) }
+      )
+    return Effect.all(
+      {
+        root: runGit(cwd, ['rev-parse', '--show-toplevel']).pipe(
+          Effect.orElseSucceed(() => undefined)
+        ),
+        identity: runGit(cwd, ['rev-parse', '--git-common-dir']).pipe(
+          Effect.map(commonDir => resolve(cwd, commonDir)),
+          Effect.orElseSucceed(() => resolve(cwd))
+        ),
+      },
+      { concurrency: 'unbounded' }
+    )
+  })
+
 export const gitRoot = (cwd: string): Effect.Effect<string | undefined> =>
   Effect.suspend(() => {
     const inspected = inspectGitDirectory(cwd)
@@ -196,7 +233,7 @@ export const gitRoot = (cwd: string): Effect.Effect<string | undefined> =>
   })
 
 export const initRepository = (cwd: string): Effect.Effect<void, PreferencesError> =>
-  runGit(cwd, ['init', '--quiet']).pipe(
+  runGit(cwd, ['init', '--quiet'], true).pipe(
     Effect.asVoid,
     Effect.mapError(error => toPreferencesError(error, 'Cannot initialize a Git repository'))
   )
@@ -227,8 +264,14 @@ const preferencePath = (dataHome: string, identity: string): string => {
 const readPreference = Effect.fnUntraced(
   function* (path: string) {
     const fs = yield* FileSystem.FileSystem
-    if (!(yield* fs.exists(path))) return {}
-    return yield* decodePreference(yield* fs.readFileString(path))
+    const text = yield* fs.readFileString(path).pipe(
+      Effect.catchIf(
+        error => error.reason._tag === 'NotFound',
+        () => Effect.undefined
+      )
+    )
+    if (text === undefined) return {}
+    return yield* decodePreference(text)
   },
   (effect, path) =>
     Effect.mapError(effect, error =>
@@ -240,7 +283,7 @@ export const resolveSelection: (
   options: ResolveSelectionOptions
 ) => Effect.Effect<Selection, PreferencesError, FileSystem.FileSystem> = Effect.fnUntraced(
   function* (options) {
-    const identity = yield* projectIdentity(options.cwd)
+    const identity = options.identity ?? (yield* projectIdentity(options.cwd))
     const path = preferencePath(options.dataHome, identity)
     const saved = (yield* readPreference(path)).profile
     let source: SelectionSource = 'configured default'
@@ -277,15 +320,19 @@ const withPreferencePublication = <A, E, R>(
     release => Effect.sync(release)
   )
 
-const PREFERENCE_TEMP_PATTERN = /^[a-f0-9]{32}\.json\.[1-9][0-9]*\.tmp$/
+const PREFERENCE_TEMP_PATTERN = /^[a-f0-9]{32}\.json\.[1-9][0-9]*\.[0-9a-f-]{36}\.tmp$/
 
 export const cleanPreferenceTemporaries = Effect.fnUntraced(function* (dataHome: string) {
-  const fs = yield* FileSystem.FileSystem
   const directory = join(dataHome, 'preferences')
-  if (!(yield* fs.exists(directory))) return 0
   const hasCandidates = yield* Effect.try({
     try: () => {
-      const info = lstatSync(directory)
+      let info: ReturnType<typeof lstatSync>
+      try {
+        info = lstatSync(directory)
+      } catch (cause) {
+        if (readErrorCode(cause) === 'ENOENT') return false
+        throw cause
+      }
       if (!info.isDirectory() || info.isSymbolicLink()) return true
       return readdirSync(directory).some(name => PREFERENCE_TEMP_PATTERN.test(name))
     },
@@ -300,36 +347,43 @@ export const cleanPreferenceTemporaries = Effect.fnUntraced(function* (dataHome:
         for (const name of readdirSync(directory)) {
           if (!PREFERENCE_TEMP_PATTERN.test(name)) continue
           const path = join(directory, name)
-          const info = lstatSync(path)
-          if (!info.isFile() || info.nlink !== 1) continue
-          const descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW)
           try {
-            const opened = fstatSync(descriptor)
+            const info = lstatSync(path)
+            if (!info.isFile() || info.nlink !== 1) continue
+            const descriptor = openSync(
+              path,
+              constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+            )
+            try {
+              const opened = fstatSync(descriptor)
+              if (
+                !opened.isFile() ||
+                opened.nlink !== 1 ||
+                opened.ino !== info.ino ||
+                opened.dev !== info.dev
+              )
+                continue
+              const decoded = Schema.decodeOption(Schema.fromJsonString(PreferenceSchema))(
+                readFileSync(descriptor, 'utf8')
+              )
+              if (decoded._tag === 'None') continue
+            } finally {
+              closeSync(descriptor)
+            }
+            const current = lstatSync(path)
             if (
-              !opened.isFile() ||
-              opened.nlink !== 1 ||
-              opened.ino !== info.ino ||
-              opened.dev !== info.dev
+              !current.isFile() ||
+              current.nlink !== 1 ||
+              current.ino !== info.ino ||
+              current.dev !== info.dev ||
+              current.mtimeMs !== info.mtimeMs
             )
               continue
-            const decoded = Schema.decodeOption(Schema.fromJsonString(PreferenceSchema))(
-              readFileSync(descriptor, 'utf8')
-            )
-            if (decoded._tag === 'None') continue
-          } finally {
-            closeSync(descriptor)
-          }
-          const current = lstatSync(path)
-          if (
-            !current.isFile() ||
-            current.nlink !== 1 ||
-            current.ino !== info.ino ||
-            current.dev !== info.dev ||
-            current.mtimeMs !== info.mtimeMs
-          )
+            unlinkSync(path)
+            removed += 1
+          } catch {
             continue
-          unlinkSync(path)
-          removed += 1
+          }
         }
         return removed
       },
@@ -348,14 +402,37 @@ export const saveSelection: (
     yield* fs.makeDirectory(dirname(path), { recursive: true, mode: 0o700 })
     yield* withPreferencePublication(
       dirname(path),
-      Effect.gen(function* () {
-        const temporary = `${path}.${process.pid}.tmp`
-        yield* fs.writeFileString(
-          temporary,
-          `${JSON.stringify({ profile: options.profile, project: identity }, null, 2)}\n`,
-          { mode: 0o600 }
-        )
-        yield* fs.rename(temporary, path)
+      Effect.try({
+        try: () => {
+          const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`
+          const payload = `${JSON.stringify({ profile: options.profile, project: identity }, null, 2)}\n`
+          let fd: number | undefined
+          let renamed = false
+          try {
+            fd = openSync(
+              temporary,
+              constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
+              0o600
+            )
+            writeFileSync(fd, payload, 'utf8')
+            closeSync(fd)
+            fd = undefined
+            renameSync(temporary, path)
+            renamed = true
+          } finally {
+            if (fd !== undefined) {
+              try {
+                closeSync(fd)
+              } catch {}
+            }
+            if (!renamed) {
+              try {
+                unlinkSync(temporary)
+              } catch {}
+            }
+          }
+        },
+        catch: cause => toPreferencesError(cause, 'Cannot save profile selection'),
       })
     )
     return path

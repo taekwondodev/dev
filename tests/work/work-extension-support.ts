@@ -1,14 +1,20 @@
+import assert from 'node:assert/strict'
+import { writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import type * as Pi from '@earendil-works/pi-coding-agent'
+import * as Schema from 'effect/Schema'
 import { createWorkExtension } from '../../src/work-extension.ts'
 import { WORK_VIEW_EVENT, type WorkView } from '../../src/work-view.ts'
 import {
   makeOfflineModel,
+  toolCall,
   type loadInstalledPi,
   type ScriptedContent,
   type StreamSimple,
 } from '../workspace/workspace-check-support.ts'
 import { waitFor } from '../wait.ts'
 import type { openWorkFixture } from './work-check-support.ts'
+import { makeScriptedAgentHost } from './work-child-model.ts'
 
 type WorkFixture = Awaited<ReturnType<typeof openWorkFixture>>
 type InstalledPi = Awaited<ReturnType<typeof loadInstalledPi>>
@@ -107,9 +113,7 @@ export const openLead = async (
     ...(options.onReactivationChange === undefined
       ? {}
       : { onReactivationChange: options.onReactivationChange }),
-    ...(options.children === true
-      ? { childEntry: new URL('./work-child-entry.ts', import.meta.url) }
-      : {}),
+    ...(options.children === true ? { host: makeScriptedAgentHost() } : {}),
     ...(options.quietAfterMs === undefined ? {} : { quietAfterMs: options.quietAfterMs }),
     ...(options.now === undefined ? {} : { now: options.now }),
   })
@@ -225,3 +229,112 @@ export const openLead = async (
 }
 
 export type Lead = Awaited<ReturnType<typeof openLead>>
+
+export const OUTCOME = 'dev/work-result'
+
+const ModelAttemptSchema = Schema.Struct({
+  id: Schema.String,
+  taskId: Schema.String,
+  kind: Schema.Literals(['process', 'agent']),
+  status: Schema.String,
+  parent: Schema.optionalKey(Schema.String),
+  coordinator: Schema.optionalKey(Schema.Literal(true)),
+  exitCode: Schema.optionalKey(Schema.Int),
+  error: Schema.optionalKey(Schema.String),
+  worktree: Schema.optionalKey(Schema.Struct({ path: Schema.String, cleanup: Schema.String })),
+})
+
+export const decodeModelAttempt = Schema.decodeUnknownSync(
+  Schema.fromJsonString(ModelAttemptSchema),
+  { onExcessProperty: 'error' }
+)
+
+export const decodeDelivered = Schema.decodeUnknownSync(
+  Schema.Struct({ attempts: Schema.Array(Schema.String) })
+)
+
+export const text = (value: string): ScriptedContent => [{ type: 'text', text: value }]
+
+export const seen = (request: LeadRequest): string =>
+  JSON.stringify(request.context.messages.at(-1))
+
+export const toolResults = (request: LeadRequest): string[] =>
+  request.context.messages.flatMap(message => {
+    if (message.role !== 'toolResult' || typeof message.content === 'string') return []
+    return [message.content.flatMap(part => (part.type === 'text' ? [part.text] : [])).join('\n')]
+  })
+
+export const modelEntries = (content: string): unknown =>
+  JSON.parse(content.slice(content.indexOf('\n') + 1))
+
+export const delivered = (lead: Lead): string[] =>
+  lead.customMessages(OUTCOME).flatMap(entry => decodeDelivered(entry.details).attempts)
+
+export const launch = async (lead: Lead, index: number, commands: readonly string[]) => {
+  const run = lead.session.prompt('start background work')
+  const first = await lead.request(index)
+  first.reply(
+    commands.map((command, position) =>
+      toolCall(`launch-${index}-${position}`, 'work', {
+        action: 'process',
+        taskId: `task-${index}-${position}`,
+        command,
+      })
+    )
+  )
+  const next = await lead.request(index + 1)
+  const started = toolResults(next)
+    .slice(-commands.length)
+    .map(result => decodeModelAttempt(result))
+  return { run, next, started, from: lead.views.length }
+}
+
+export const readOutcomes = async (lead: Lead, from: number, expected: number): Promise<void> => {
+  const settled = () => delivered(lead).length >= expected && lead.session.isIdle
+  for (let index = from; ; index += 1) {
+    const request = await lead.wait(
+      'a continuation or every outcome delivered',
+      () => lead.requests[index] ?? (settled() ? null : undefined)
+    )
+    if (request === null) break
+    request.reply(text('outcome read'))
+  }
+}
+
+export const userTurn = async (lead: Lead, index: number, prompt: string): Promise<void> => {
+  const run = lead.session.prompt(prompt)
+  const request = await lead.request(index)
+  assert.ok(
+    seen(request).includes(prompt),
+    `request ${index} is not the user turn: ${seen(request)}`
+  )
+  request.reply(text('acknowledged'))
+  await run
+  await lead.idle()
+}
+
+export const makeExtensionHelpers = (installed: InstalledPi, fixture: WorkFixture) => {
+  let gates = 0
+  const gate = () => {
+    const path = join(fixture.root, `gate-${++gates}`)
+    return {
+      path,
+      command: `while [ ! -e '${path}' ]; do sleep 0.05; done`,
+      open: () => writeFileSync(path, ''),
+    }
+  }
+  const withLead = async <A>(
+    options: Parameters<typeof openLead>[2],
+    body: (lead: Lead) => Promise<A>
+  ): Promise<A> => {
+    const lead = await openLead(installed, fixture, options)
+    try {
+      const result = await body(lead)
+      assert.deepEqual(lead.handlerErrors, [])
+      return result
+    } finally {
+      await lead.close()
+    }
+  }
+  return { gate, withLead }
+}
