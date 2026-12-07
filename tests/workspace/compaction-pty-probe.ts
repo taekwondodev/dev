@@ -73,7 +73,7 @@ const offline = await makeOfflineModel({
         stream.push({
           type: 'done',
           reason: 'stop',
-          message: { ...message, usage: { ...message.usage, input: 81921, totalTokens: 81921 } },
+          message: { ...message, usage: { ...message.usage, input: 98305, totalTokens: 98305 } },
         })
         stream.end()
       }
