@@ -47,9 +47,133 @@ const trackedFiles = (predicate: (name: string) => boolean): string[] => {
   }
 }
 
+const stripFencedCode = (content: string): string => {
+  const lines = content.split('\n')
+  const kept: string[] = []
+  let fence: { readonly char: string; readonly length: number } | undefined
+  for (const line of lines) {
+    if (fence === undefined) {
+      const open = /^\s*(`{3,}|~{3,})(.*)$/.exec(line)
+      if (open !== null) {
+        const marker = open[1]!
+        const info = open[2]!
+        if (marker[0] === '`' && info.includes('`')) {
+          kept.push(line)
+          continue
+        }
+        fence = { char: marker[0]!, length: marker.length }
+        continue
+      }
+      kept.push(line)
+      continue
+    }
+    const close = /^\s*(`{3,}|~{3,})\s*$/.exec(line)
+    if (close !== null) {
+      const marker = close[1]!
+      if (marker[0] === fence.char && marker.length >= fence.length) fence = undefined
+    }
+  }
+  return kept.join('\n')
+}
+
 const markdownLinks = (content: string): string[] => {
-  const withoutCode = content.replace(/```[\s\S]*?```/g, '').replace(/`[^`]*`/g, 'code')
+  const withoutCode = stripFencedCode(content).replace(/`[^`]*`/g, 'code')
   return Array.from(withoutCode.matchAll(/\[[^\]]+\]\(([^)\s]+)\)/g), match => match[1]!)
+}
+
+const stripEmphasisOutsideCode = (text: string): string => {
+  const codeSpans: string[] = []
+  const masked = text.replace(/`([^`]*)`/g, (_match, inner: string) => {
+    const index = codeSpans.length
+    codeSpans.push(inner)
+    return `\uE000${index}\uE000`
+  })
+  const stripped = masked
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/[*~]/g, '')
+    .replace(/(^|[^\p{L}\p{N}\uE000])_+([\p{L}\p{N}\uE000])/gu, '$1$2')
+    .replace(/([\p{L}\p{N}\uE000])_+(?=$|[^\p{L}\p{N}\uE000])/gu, '$1')
+  return stripped.replace(/\uE000(\d+)\uE000/g, (_match, rawIndex: string) => {
+    return codeSpans[Number(rawIndex)] ?? ''
+  })
+}
+
+const headingSlug = (rawHeading: string): string =>
+  stripEmphasisOutsideCode(rawHeading)
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N} \t_-]/gu, '')
+    .trim()
+    .replace(/[ \t]/g, '-')
+
+const markdownHeadingSlugs = (content: string): Set<string> => {
+  const slugs = new Set<string>()
+  const counts = new Map<string, number>()
+  for (const line of stripFencedCode(content).split('\n')) {
+    const match = /^#{1,6}\s+(.+?)(?:\s+#+)?\s*$/.exec(line)
+    if (match === null) continue
+    const base = headingSlug(match[1]!)
+    if (base.length === 0) continue
+    let suffix = counts.get(base) ?? 0
+    let candidate = suffix === 0 ? base : `${base}-${suffix}`
+    while (slugs.has(candidate)) {
+      suffix += 1
+      candidate = `${base}-${suffix}`
+    }
+    counts.set(base, suffix + 1)
+    slugs.add(candidate)
+  }
+  return slugs
+}
+
+const decodeAnchor = (rawAnchor: string): string => {
+  try {
+    return decodeURIComponent(rawAnchor)
+  } catch {
+    return rawAnchor
+  }
+}
+
+const findBrokenMarkdownLinks = (
+  docs: readonly string[],
+  root: string,
+  fileExists: (target: string) => boolean,
+  readText: (target: string) => string
+): string[] => {
+  const headingCache = new Map<string, Set<string>>()
+  const headingsFor = (target: string): Set<string> => {
+    let cached = headingCache.get(target)
+    if (cached === undefined) {
+      cached = markdownHeadingSlugs(readText(target))
+      headingCache.set(target, cached)
+    }
+    return cached
+  }
+  const broken: string[] = []
+  for (const file of docs) {
+    const content = readText(file)
+    for (const rawTarget of markdownLinks(content)) {
+      if (
+        rawTarget.startsWith('http://') ||
+        rawTarget.startsWith('https://') ||
+        rawTarget.startsWith('mailto:')
+      )
+        continue
+      const hashIndex = rawTarget.indexOf('#')
+      const pathPart = hashIndex === -1 ? rawTarget : rawTarget.slice(0, hashIndex)
+      const rawAnchor = hashIndex === -1 ? undefined : rawTarget.slice(hashIndex + 1)
+      const target = pathPart.length === 0 ? file : resolve(dirname(file), pathPart)
+      if (!fileExists(target)) {
+        broken.push(`${relative(root, file)} -> ${rawTarget}`)
+        continue
+      }
+      if (rawAnchor !== undefined && target.endsWith('.md')) {
+        const anchor = decodeAnchor(rawAnchor)
+        if (anchor.length === 0 || !headingsFor(target).has(anchor))
+          broken.push(`${relative(root, file)} -> ${rawTarget}`)
+      }
+    }
+  }
+  return broken
 }
 
 await claim('.gitignore keeps .dev/ and profiles/ untracked', () => {
@@ -76,27 +200,64 @@ await claim('every ADR file is linked in docs/ARCHITECTURE.md', () => {
   assert.deepEqual(missing, [], `ADRs missing from docs/ARCHITECTURE.md: ${missing.join(', ')}`)
 })
 
-await claim('every relative markdown link across repo docs resolves to an existing file', () => {
-  const docs = trackedFiles(name => name.endsWith('.md'))
-  const broken: string[] = []
-  for (const file of docs) {
-    const content = readFileSync(file, 'utf8')
-    for (const rawTarget of markdownLinks(content)) {
-      if (
-        rawTarget.startsWith('#') ||
-        rawTarget.startsWith('http://') ||
-        rawTarget.startsWith('https://') ||
-        rawTarget.startsWith('mailto:')
-      )
-        continue
-      const [pathPart] = rawTarget.split('#')
-      if (pathPart === undefined || pathPart.length === 0) continue
-      const target = resolve(dirname(file), pathPart)
-      if (!existsSync(target)) broken.push(`${relative(checkout, file)} -> ${rawTarget}`)
-    }
+await claim(
+  'every relative markdown link and #anchor across repo docs resolves to an existing target',
+  () => {
+    const fixtureRoot = '/fixture'
+    const fixtureFiles = new Map<string, string>([
+      [
+        '/fixture/docs/a.md',
+        [
+          '# _Important_ Notes',
+          '## __Bold__ Heading',
+          '## Details',
+          '## Details 1',
+          '### Details',
+          '```md',
+          '```bash',
+          '# ignored heading',
+          '[ignored](missing.md#nope)',
+          '```',
+          '```inline``` [valid inline](#details)',
+          '[same-dup-1](#details-1) [same-dup-2](#details-2)',
+          '[emph](#important-notes) [bold](#bold-heading)',
+          '[cross](b.md#read_url-guide) [encoded](b.md#read_url%2Dguide) [code-link](b.md#linked_code) [amp](b.md#intro--overview) [tab](b.md#foo-bar)',
+          '[code-line](../src/x.ts#L10-L20)',
+          '[bad-same](#missing) [bad-cross](b.md#missing) [empty-same](#) [empty-cross](b.md#) [bad-file](nope.md)',
+        ].join('\n'),
+      ],
+      [
+        '/fixture/docs/b.md',
+        [
+          '# Intro & Overview',
+          '## `read_url` [Guide](a.md)',
+          '## [`linked_code`](a.md)',
+          '## Foo\tBar',
+        ].join('\n'),
+      ],
+      ['/fixture/src/x.ts', 'export const x = 1\n'],
+    ])
+    const fixtureBroken = findBrokenMarkdownLinks(
+      ['/fixture/docs/a.md', '/fixture/docs/b.md'],
+      fixtureRoot,
+      target => fixtureFiles.has(target),
+      target => fixtureFiles.get(target)!
+    )
+    assert.deepEqual(fixtureBroken, [
+      'docs/a.md -> #missing',
+      'docs/a.md -> b.md#missing',
+      'docs/a.md -> #',
+      'docs/a.md -> b.md#',
+      'docs/a.md -> nope.md',
+    ])
+
+    const docs = trackedFiles(name => name.endsWith('.md'))
+    const broken = findBrokenMarkdownLinks(docs, checkout, existsSync, target =>
+      readFileSync(target, 'utf8')
+    )
+    assert.deepEqual(broken, [], `broken relative markdown links or anchors: ${broken.join('; ')}`)
   }
-  assert.deepEqual(broken, [], `broken relative markdown links: ${broken.join('; ')}`)
-})
+)
 
 await claim('no committed JSON file contains private usage report drilldowns', () => {
   const jsonFiles = trackedFiles(name => name.endsWith('.json'))
