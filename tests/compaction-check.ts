@@ -125,7 +125,9 @@ const open = async (
         ? A
         : never
       : never
+    readonly provider?: string
     readonly baseUrl?: string
+    readonly usingOAuth?: boolean
     readonly cacheWarming?: 'off' | 'streaming' | 'idle'
     readonly blockImages?: boolean
     readonly thinkingBudgets?: {
@@ -154,70 +156,75 @@ const open = async (
   let bound: Pi.AgentSession | undefined
   let holdOrdinary = false
   let tokens = options.tokens ?? 98305
+  let capturedStream: StreamSimple | undefined
   const offline = await makeOfflineModel({
     pi,
     importFromPi,
     fixture,
     id: `compaction-${++sequence}`,
-    stream: parts => (_model, context, requestOptions) => {
-      const stream = parts.eventStreams.createAssistantMessageEventStream()
-      const request: HeldRequest = {
-        context,
-        options: requestOptions,
-        finish(input = 10, output = 2, text = 'NATIVE-SUMMARY', error, cost = 0) {
-          const metered = usage(
-            parts.assistantMessage([{ type: 'text', text }], error ? 'error' : 'stop'),
-            input,
-            output
-          )
-          const message = {
-            ...metered,
-            usage: { ...metered.usage, cost: { ...metered.usage.cost, total: cost } },
-          }
-          if (error)
-            stream.push({
-              type: 'error',
-              reason: 'error',
-              error: { ...message, errorMessage: error },
-            })
-          else stream.push({ type: 'done', reason: 'stop', message })
-          stream.end()
-        },
-        finishLength(input = 100000, output = 10, text = 'TRUNCATED-PARTIAL') {
-          const message = usage(
-            parts.assistantMessage([{ type: 'text', text }], 'length'),
-            input,
-            output
-          )
-          stream.push({ type: 'done', reason: 'length', message })
-          stream.end()
-        },
-        callTool(input = 100) {
-          const message = usage(
-            parts.assistantMessage(
-              [
-                {
-                  type: 'toolCall',
-                  id: `probe-${ordinary.length}`,
-                  name: 'probe_tool',
-                  arguments: {},
-                },
-              ],
-              'toolUse'
-            ),
-            input
-          )
-          stream.push({ type: 'done', reason: 'toolUse', message })
-          stream.end()
-        },
+    stream: parts => {
+      const fn: StreamSimple = (_model, context, requestOptions) => {
+        const stream = parts.eventStreams.createAssistantMessageEventStream()
+        const request: HeldRequest = {
+          context,
+          options: requestOptions,
+          finish(input = 10, output = 2, text = 'NATIVE-SUMMARY', error, cost = 0) {
+            const metered = usage(
+              parts.assistantMessage([{ type: 'text', text }], error ? 'error' : 'stop'),
+              input,
+              output
+            )
+            const message = {
+              ...metered,
+              usage: { ...metered.usage, cost: { ...metered.usage.cost, total: cost } },
+            }
+            if (error)
+              stream.push({
+                type: 'error',
+                reason: 'error',
+                error: { ...message, errorMessage: error },
+              })
+            else stream.push({ type: 'done', reason: 'stop', message })
+            stream.end()
+          },
+          finishLength(input = 100000, output = 10, text = 'TRUNCATED-PARTIAL') {
+            const message = usage(
+              parts.assistantMessage([{ type: 'text', text }], 'length'),
+              input,
+              output
+            )
+            stream.push({ type: 'done', reason: 'length', message })
+            stream.end()
+          },
+          callTool(input = 100) {
+            const message = usage(
+              parts.assistantMessage(
+                [
+                  {
+                    type: 'toolCall',
+                    id: `probe-${ordinary.length}`,
+                    name: 'probe_tool',
+                    arguments: {},
+                  },
+                ],
+                'toolUse'
+              ),
+              input
+            )
+            stream.push({ type: 'done', reason: 'toolUse', message })
+            stream.end()
+          },
+        }
+        if (isSummary(context)) summaries.push(request)
+        else {
+          timeline.push('request')
+          ordinary.push(request)
+          if (!holdOrdinary) request.finish(tokens, 0, `ordinary-${ordinary.length}`)
+        }
+        return stream
       }
-      if (isSummary(context)) summaries.push(request)
-      else {
-        timeline.push('request')
-        ordinary.push(request)
-        if (!holdOrdinary) request.finish(tokens, 0, `ordinary-${ordinary.length}`)
-      }
-      return stream
+      capturedStream = fn
+      return fn
     },
   })
   offline.model.contextWindow = options.contextWindow ?? 131072
@@ -227,16 +234,24 @@ const open = async (
     (offline.model as unknown as Record<string, unknown>).thinkingLevelMap =
       options.thinkingLevelMap
   if (options.api) (offline.model as unknown as Record<string, unknown>).api = options.api
+  if (options.provider) offline.model.provider = options.provider
   if (options.baseUrl) offline.model.baseUrl = options.baseUrl
   if (options.promptCache)
     (offline.model as unknown as Record<string, unknown>).promptCache = options.promptCache
   if (options.cost) offline.model.cost = options.cost
-  if (options.api || options.baseUrl || options.promptCache || options.cost) {
+  if (options.api || options.provider || options.baseUrl || options.promptCache || options.cost) {
     offline.modelRuntime.registerProvider(offline.model.provider, {
+      name: offline.model.name,
       api: offline.model.api,
       baseUrl: offline.model.baseUrl,
+      apiKey: 'offline',
+      authHeader: false,
       models: [{ ...offline.model }],
+      ...(capturedStream ? { streamSimple: capturedStream } : {}),
     })
+  }
+  if (options.usingOAuth) {
+    offline.modelRuntime.isUsingOAuth = providerId => providerId === offline.model.provider
   }
   const manager = pi.SessionManager.inMemory(fixture)
   const oldId = manager.appendMessage({
@@ -1494,6 +1509,28 @@ try {
         await offNull.close()
       }
 
+      for (const usingOAuth of [true, false]) {
+        const openai = await open({
+          reasoning: true,
+          thinkingLevel: 'high',
+          api: 'openai-responses',
+          provider: 'openai',
+          baseUrl: 'https://api.openai.com/v1',
+          usingOAuth,
+          compat: { supportsMidConvoEffort: true },
+        })
+        try {
+          await openai.start()
+          const request = await openai.summary()
+          assert.equal(openai.ordinary[0]?.options?.reasoning, 'high')
+          assert.equal(request.options?.reasoning, usingOAuth ? 'high' : 'low')
+          request.finish()
+          await openai.ready()
+        } finally {
+          await openai.close()
+        }
+      }
+
       const disabled = await open({ reasoning: true, thinkingLevel: 'off' })
       try {
         await disabled.start()
@@ -2246,6 +2283,25 @@ try {
         } finally {
           await fb.close()
         }
+      }
+      const bridge = await open({
+        api: 'claude-bridge',
+        provider: 'claude-bridge',
+        baseUrl: 'claude-bridge',
+      })
+      try {
+        await bridge.start()
+        const isolated = await bridge.summary(0)
+        assert.equal(isolated.options?.cacheRetention, 'none')
+        assert.notEqual(isolated.options?.sessionId, bridge.session.sessionId)
+        isolated.finish(10, 2, 'BRIDGE-ISOLATED-SUMMARY')
+        await bridge.ready()
+        bridge.tokens(116000)
+        await bridge.session.prompt('cross threshold on claude-bridge')
+        const compacted = await bridge.applied()
+        assert.ok(compacted.summary.includes('BRIDGE-ISOLATED-SUMMARY'))
+      } finally {
+        await bridge.close()
       }
     }
   )

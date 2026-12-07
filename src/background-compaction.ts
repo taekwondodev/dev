@@ -153,14 +153,36 @@ const supportsMidConvoTools = (model: Model): boolean => {
     (compat.supportsMidConvoToolChanges === true || compat.supportsAdditionalTools === true)
   )
 }
+const FORK_SAFE_APIS = new Set<string>([
+  'openai-completions',
+  'mistral-conversations',
+  'openai-responses',
+  'azure-openai-responses',
+  'openai-codex-responses',
+  'anthropic-messages',
+  'bedrock-converse-stream',
+  'google-generative-ai',
+  'google-vertex',
+  'pi-messages',
+])
+const isOpenAiChatGptSignIn = (model: Model, usingOAuth: boolean): boolean =>
+  usingOAuth &&
+  model.api === 'openai-responses' &&
+  model.provider === 'openai' &&
+  model.baseUrl === 'https://api.openai.com/v1'
 const forkReasoningLevel = (
   model: Model,
-  thinkingLevel: AgentSession['thinkingLevel']
+  thinkingLevel: AgentSession['thinkingLevel'],
+  usingOAuth: boolean
 ): NonNullable<Parameters<Stream>[2]>['reasoning'] => {
   if (!model.reasoning) return undefined
   const offDisabled = model.thinkingLevelMap?.off === null
   if (thinkingLevel === 'off') return offDisabled ? 'low' : undefined
-  if (modelCompat(model)?.supportsMidConvoEffort === true) return 'low'
+  if (
+    modelCompat(model)?.supportsMidConvoEffort === true &&
+    !isOpenAiChatGptSignIn(model, usingOAuth)
+  )
+    return 'low'
   return thinkingLevel
 }
 const isDirectAnthropicWithoutAffinity = (model: Model): boolean =>
@@ -983,6 +1005,7 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
       const native = loadedNative
       if (
         native === undefined ||
+        !FORK_SAFE_APIS.has(route.model.api) ||
         job.messages.length === 0 ||
         job.tokensBefore + FORK_SUMMARY_OVERHEAD_TOKENS >= job.contextWindow
       )
@@ -997,7 +1020,11 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
       if (signal.aborted) return yield* inferenceFailure('Background compaction cancelled')
       const llmMessages = yield* convertMessages(transformed)
       if (!llmMessages.some(message => message.role !== 'system')) return { kind: 'fallback' }
-      const reasoning = forkReasoningLevel(route.model, route.thinkingLevel)
+      const reasoning = forkReasoningLevel(
+        route.model,
+        route.thinkingLevel,
+        active.modelRuntime.isUsingOAuth(route.model.provider)
+      )
       const directAnthropic = isDirectAnthropicWithoutAffinity(route.model)
       const useModelRuntimeDirectly = !job.cacheWarmingOff && !directAnthropic
       const sessionId = directAnthropic && !job.cacheWarmingOff ? undefined : job.sessionId
