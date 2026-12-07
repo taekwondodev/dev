@@ -40,7 +40,11 @@ const review = (title: string) =>
     title,
     'Preserve the review findings and finish with REVIEW-COMPLETE.',
     'Earlier review detail. '.repeat(100),
-    `${USAGE_MARKER}${JSON.stringify({ input: 151000, output: 0 })}`,
+    `${USAGE_MARKER}${JSON.stringify([
+      { input: 170000, output: 0 },
+      { input: 185000, output: 0 },
+      { input: 100000, output: 0 },
+    ])}`,
     script([
       [toolCall('read-1', 'read', { path: 'tracked.txt' })],
       { delayMs: 500, content: [toolCall('read-2', 'read', { path: 'tracked.txt' })] },
@@ -127,7 +131,11 @@ try {
       const childPrompt = review('Leaf long review')
       const prompt = [
         'Coordinate this review. '.repeat(100),
-        `${USAGE_MARKER}${JSON.stringify({ input: 151000, output: 0 })}`,
+        `${USAGE_MARKER}${JSON.stringify([
+          { input: 170000, output: 0 },
+          { input: 185000, output: 0 },
+          { input: 100000, output: 0 },
+        ])}`,
         script([
           [
             toolCall('delegate-review', 'work', {

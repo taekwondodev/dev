@@ -41,9 +41,8 @@ const Step = Schema.Union([
 ])
 const decodeScript = Schema.decodeUnknownSync(Schema.Array(Step))
 const isContent = (step: typeof Step.Type): step is readonly unknown[] => Array.isArray(step)
-const decodeUsage = Schema.decodeUnknownSync(
-  Schema.Struct({ input: Schema.Finite, output: Schema.Finite })
-)
+const UsageEntry = Schema.Struct({ input: Schema.Finite, output: Schema.Finite })
+const decodeUsage = Schema.decodeUnknownSync(Schema.Union([UsageEntry, Schema.Array(UsageEntry)]))
 
 const textOf = (content: unknown): string => {
   if (typeof content === 'string') return content
@@ -90,7 +89,10 @@ const scriptedStream = (dataHome: string, calls: string, attemptId: string) => {
           : '',
         ...messages.flatMap(systemTextOf),
       ].join('\n')
-      if (system.includes('You are a context summarization assistant.')) {
+      if (
+        system.includes('You are a context summarization assistant.') ||
+        byRole('user').some(text => text.includes('You are a context summarization assistant.'))
+      ) {
         appendFileSync(calls, `summary:${attemptId}\n`)
         return emitReply(
           parts,
@@ -122,7 +124,11 @@ const scriptedStream = (dataHome: string, calls: string, attemptId: string) => {
           : {
               ...parts,
               assistantMessage: (content, stopReason) => {
-                const { input, output } = decodeUsage(usage)
+                const decoded = decodeUsage(usage)
+                const { input, output } =
+                  'input' in decoded
+                    ? decoded
+                    : (decoded[Math.min(turn - 1, decoded.length - 1)] ?? { input: 0, output: 0 })
                 const message = parts.assistantMessage(content, stopReason)
                 return {
                   ...message,

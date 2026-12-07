@@ -20,6 +20,8 @@ import type {
 import type { Api, Model as PiModel } from '@earendil-works/pi-ai'
 import type * as Native from '../node_modules/@earendil-works/pi-coding-agent/dist/core/compaction/compaction.js'
 import type * as VirtualModels from '../node_modules/@earendil-works/pi-coding-agent/dist/core/virtual-models.js'
+import type * as PiAiOverflow from '../node_modules/@earendil-works/pi-ai/dist/utils/overflow.js'
+import type * as PiAiTranscript from '../node_modules/@earendil-works/pi-ai/dist/utils/transcript.js'
 import type * as Keys from '../node_modules/@earendil-works/pi-tui/dist/keys.js'
 import { PiError, importPiModule, type PiApi } from './pi-runtime.ts'
 import {
@@ -35,10 +37,54 @@ import {
 
 const VIRTUAL_MODEL_API: typeof VirtualModels.VIRTUAL_MODEL_API = 'pi-virtual'
 const isVirtualModel = (model: { readonly api: string }): boolean => model.api === VIRTUAL_MODEL_API
-const ADVANCE_TOKENS = 49152
+const ADVANCE_TOKENS = 16384
+const BACKGROUND_KEEP_RECENT_FLOOR = 8192
+const FORK_SUMMARY_OVERHEAD_TOKENS = 4096
 const NO_PRIOR_HISTORY = 'No prior history.'
 const advanceWindow = (threshold: number): number =>
   Math.min(ADVANCE_TOKENS, Math.floor(threshold / 2))
+const FORK_SUMMARIZATION_FORMAT = `Use this EXACT format:
+
+## Goal
+[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]
+
+## Constraints & Preferences
+- [Any constraints, preferences, or requirements mentioned by user]
+- [Or "(none)" if none were mentioned]
+
+## Progress
+### Done
+- [x] [Completed tasks/changes]
+
+### In Progress
+- [ ] [Current work]
+
+### Blocked
+- [Issues preventing progress, if any]
+
+## Key Decisions
+- **[Decision]**: [Brief rationale]
+
+## Next Steps
+1. [Ordered list of what should happen next]
+
+## Critical Context
+- [Any data, examples, or references needed to continue]
+- [Or "(none)" if not applicable]
+
+Keep each section concise. Preserve exact file paths, function names, and error messages.`
+const buildForkSummarizationPrompt = (hasPreviousSummary: boolean): string =>
+  hasPreviousSummary
+    ? `You are a context summarization assistant. Do NOT continue the conversation, do NOT call any tools, and do NOT respond to user requests. ONLY output the updated structured checkpoint summary.
+
+Consolidate the previous compaction summary and the new conversation messages above into a single updated checkpoint summary that another turn will use to continue work after earlier messages are compacted. The most recent messages will remain verbatim after this checkpoint. Preserve all still-relevant goals, constraints, decisions, file paths, function names, and error messages; update Progress and Next Steps; and prune completed or obsolete detail so the summary stays concise.
+
+${FORK_SUMMARIZATION_FORMAT}`
+    : `You are a context summarization assistant. Do NOT continue the conversation, do NOT call any tools, and do NOT respond to user requests. ONLY output the structured checkpoint summary.
+
+Summarize the conversation above into a structured context checkpoint summary that another turn will use to continue work after earlier messages are compacted. The most recent messages will remain verbatim after this checkpoint.
+
+${FORK_SUMMARIZATION_FORMAT}`
 const NON_PROJECTED_ENTRY_TYPES = new Set([
   'model_change',
   'thinking_level_change',
@@ -82,6 +128,190 @@ type RequestUpdate = Exclude<
   void
 >
 
+type SystemMessage = Extract<AgentSession['messages'][number], { role: 'system' }>
+interface PiAiHelpers {
+  readonly isContextOverflow: typeof PiAiOverflow.isContextOverflow
+  readonly normalizeContext: typeof PiAiTranscript.normalizeContext
+}
+interface ModelCompat {
+  readonly supportsMidConvoEffort?: boolean
+  readonly supportsMidConvoSystemMessages?: boolean
+  readonly supportsMidConvoToolChanges?: boolean
+  readonly supportsAdditionalTools?: boolean
+  readonly sendSessionAffinityHeaders?: boolean
+}
+const modelCompat = (model: Model): ModelCompat | undefined =>
+  'compat' in model && typeof model.compat === 'object' && model.compat !== null
+    ? (model.compat as ModelCompat)
+    : undefined
+const supportsMidConvoSystem = (model: Model): boolean =>
+  modelCompat(model)?.supportsMidConvoSystemMessages === true
+const supportsMidConvoTools = (model: Model): boolean => {
+  const compat = modelCompat(model)
+  return (
+    compat?.supportsMidConvoSystemMessages === true &&
+    (compat.supportsMidConvoToolChanges === true || compat.supportsAdditionalTools === true)
+  )
+}
+const FORK_SAFE_APIS = new Set<string>([
+  'openai-completions',
+  'mistral-conversations',
+  'openai-responses',
+  'azure-openai-responses',
+  'openai-codex-responses',
+  'anthropic-messages',
+  'bedrock-converse-stream',
+  'google-generative-ai',
+  'google-vertex',
+  'pi-messages',
+])
+const isOpenAiChatGptSignIn = (model: Model, usingOAuth: boolean): boolean =>
+  usingOAuth &&
+  model.api === 'openai-responses' &&
+  model.provider === 'openai' &&
+  model.baseUrl === 'https://api.openai.com/v1'
+const forkReasoningLevel = (
+  model: Model,
+  thinkingLevel: AgentSession['thinkingLevel'],
+  usingOAuth: boolean
+): NonNullable<Parameters<Stream>[2]>['reasoning'] => {
+  if (!model.reasoning) return undefined
+  const offDisabled = model.thinkingLevelMap?.off === null
+  if (thinkingLevel === 'off') return offDisabled ? 'low' : undefined
+  if (
+    modelCompat(model)?.supportsMidConvoEffort === true &&
+    !isOpenAiChatGptSignIn(model, usingOAuth)
+  )
+    return 'low'
+  return thinkingLevel
+}
+const isDirectAnthropicWithoutAffinity = (model: Model): boolean =>
+  model.api === 'anthropic-messages' &&
+  model.baseUrl.includes('api.anthropic.com') &&
+  modelCompat(model)?.sendSessionAffinityHeaders !== true
+const isForkPromptShapeError = (message: string | undefined): boolean =>
+  message !== undefined &&
+  /(?:^|\b)(?:400|invalid_request_error|invalid_parameter_error)\b|messages?\s*:\s*.*(?:role|alternat|consecutive|unexpected)|must alternate|invalid message/i.test(
+    message
+  )
+const fallbackOverflowErrorText = (message: string | undefined): boolean =>
+  message !== undefined &&
+  /context(?:_length_exceeded| length| window)|prompt (?:is )?too long|request_too_large|too many tokens|maximum context|(?:^|\b)413\b/i.test(
+    message
+  )
+const systemText = (content: SystemMessage['content']): string => {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content
+    .flatMap(part =>
+      typeof part === 'object' &&
+      part !== null &&
+      part.type === 'text' &&
+      typeof part.text === 'string'
+        ? [part.text]
+        : []
+    )
+    .join('\n')
+}
+const splitCompactedSystem = (
+  model: Model,
+  messages: readonly AgentSession['messages'][number][],
+  branch: readonly SessionEntry[]
+): AgentSession['messages'][number][] | undefined => {
+  if (!supportsMidConvoSystem(model) || messages.length < 2) return undefined
+  const [head, second] = messages
+  if (head?.role !== 'system' || second?.role !== 'compactionSummary') return undefined
+  let latestCompactionIndex = -1
+  for (let index = branch.length - 1; index >= 0; index--) {
+    if (branch[index]?.type === 'compaction') {
+      latestCompactionIndex = index
+      break
+    }
+  }
+  if (latestCompactionIndex <= 0) return undefined
+  let initial: SystemMessage | undefined
+  for (let index = 0; index < latestCompactionIndex; index++) {
+    const entry = branch[index]
+    if (entry?.type === 'message' && entry.message.role === 'system') {
+      initial = entry.message
+      break
+    }
+  }
+  if (initial === undefined) return undefined
+  const initialContent = systemText(initial.content)
+  const headContent = systemText(head.content)
+  let deltaContent = ''
+  if (headContent !== initialContent) {
+    if (initialContent === '') deltaContent = headContent
+    else if (headContent.startsWith(`${initialContent}\n\n`))
+      deltaContent = headContent.slice(initialContent.length + 2)
+    else return undefined
+  }
+  const initialSections = initial.sections ?? {}
+  const headSections = head.sections ?? {}
+  const deltaSections: Record<string, string | null> = {}
+  let hasDeltaSections = false
+  for (const [key, value] of Object.entries(headSections)) {
+    if (initialSections[key] !== value) {
+      deltaSections[key] = value
+      hasDeltaSections = true
+    }
+  }
+  for (const [key, value] of Object.entries(initialSections)) {
+    if (!(key in headSections) && value !== null) {
+      deltaSections[key] = null
+      hasDeltaSections = true
+    }
+  }
+  const initialTools = initial.toolsAdded ?? []
+  const headTools = head.toolsAdded ?? []
+  const initialToolsByName = new Map(initialTools.map(tool => [tool.name, JSON.stringify(tool)]))
+  const headToolsByName = new Map(headTools.map(tool => [tool.name, JSON.stringify(tool)]))
+  const toolsAdded = headTools.filter(
+    tool => initialToolsByName.get(tool.name) !== JSON.stringify(tool)
+  )
+  const toolsRemoved = initialTools
+    .filter(tool => !headToolsByName.has(tool.name))
+    .map(tool => ({ name: tool.name }))
+  const hasToolChanges = toolsAdded.length > 0 || toolsRemoved.length > 0
+  if (hasToolChanges && (!supportsMidConvoTools(model) || initialTools.length === 0))
+    return undefined
+  if (deltaContent === '' && !hasDeltaSections && !hasToolChanges) return undefined
+  const deltaSystem: SystemMessage = {
+    role: 'system',
+    content: deltaContent,
+    ...(hasDeltaSections ? { sections: deltaSections } : {}),
+    ...(toolsAdded.length > 0 ? { toolsAdded } : {}),
+    ...(toolsRemoved.length > 0 ? { toolsRemoved } : {}),
+    timestamp: head.timestamp,
+  }
+  return [{ ...initial }, second, deltaSystem, ...messages.slice(2)]
+}
+const formatFileOperations = (fileOps: Native.CompactionPreparation['fileOps']) => {
+  const modified = new Set([...fileOps.edited, ...fileOps.written])
+  const readFiles = [...fileOps.read].filter(file => !modified.has(file)).toSorted()
+  const modifiedFiles = [...modified].toSorted()
+  const sections: string[] = []
+  if (readFiles.length > 0) sections.push(`<read-files>\n${readFiles.join('\n')}\n</read-files>`)
+  if (modifiedFiles.length > 0)
+    sections.push(`<modified-files>\n${modifiedFiles.join('\n')}\n</modified-files>`)
+  return {
+    readFiles,
+    modifiedFiles,
+    suffix: sections.length === 0 ? '' : `\n\n${sections.join('\n\n')}`,
+  }
+}
+const extractAssistantText = (
+  content: readonly Extract<
+    AgentSession['messages'][number],
+    { role: 'assistant' }
+  >['content'][number][]
+): string =>
+  content
+    .flatMap(block => (block.type === 'text' ? [block.text] : []))
+    .join('\n')
+    .trim()
+
 interface Preparation {
   readonly id: typeof PreparationId.Type
   readonly startedAt: number
@@ -97,6 +327,12 @@ interface Preparation {
   readonly settled: Deferred.Deferred<Native.CompactionResult | undefined>
   readonly preparation: Native.CompactionPreparation
   readonly model: Model
+  readonly thinkingLevel: AgentSession['thinkingLevel']
+  readonly thinkingBudgets: ReturnType<AgentSession['settingsManager']['getThinkingBudgets']>
+  readonly sessionId: string
+  readonly cacheWarmingOff: boolean
+  readonly tokensBefore: number
+  readonly contextWindow: number
   readonly messages: AgentSession['messages']
   readonly retry: ReturnType<AgentSession['settingsManager']['getRetrySettings']>
   readonly providerOptions: NonNullable<Parameters<Stream>[2]>
@@ -315,6 +551,7 @@ const fastProjectedTokens = (active: AgentSession, api: PiApi): number | undefin
 }
 
 const cachedNative = new Map<string, typeof Native>()
+const cachedPiAi = new Map<string, PiAiHelpers>()
 const cachedKeys = new Map<string, typeof Keys>()
 
 export const createBackgroundCompaction = Effect.fnUntraced(function* (
@@ -324,8 +561,11 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
 ) {
   const interactive = config?.interactive ?? true
   const nativePath = join(packageRoot, 'dist/core/compaction/compaction.js')
+  const piAiOverflowPath = join(packageRoot, '../pi-ai/dist/utils/overflow.js')
+  const piAiTranscriptPath = join(packageRoot, '../pi-ai/dist/utils/transcript.js')
   const keysPath = join(packageRoot, '../pi-tui/dist/keys.js')
   let loadedNative = cachedNative.get(packageRoot)
+  let loadedPiAi = cachedPiAi.get(packageRoot)
   let keys = interactive ? cachedKeys.get(packageRoot) : undefined
   if (loadedNative === undefined && !existsSync(nativePath))
     return yield* new PiError({ message: 'Cannot load native Pi compaction' })
@@ -338,9 +578,35 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
   let nativeLoading = false
   let pendingSchedule = false
   let keysLoading = false
-  const loadNative = Effect.tryPromise({
-    try: () => importPiModule<typeof Native>(nativePath),
-    catch: cause => new PiError({ message: 'Cannot load native Pi compaction', cause }),
+  const loadNative = Effect.gen(function* () {
+    const loaded = yield* Effect.tryPromise({
+      try: () => importPiModule<typeof Native>(nativePath),
+      catch: cause => new PiError({ message: 'Cannot load native Pi compaction', cause }),
+    })
+    if (
+      loadedPiAi === undefined &&
+      existsSync(piAiOverflowPath) &&
+      existsSync(piAiTranscriptPath)
+    ) {
+      const helpers = yield* Effect.tryPromise({
+        try: async (): Promise<PiAiHelpers> => {
+          const [overflow, transcript] = await Promise.all([
+            importPiModule<typeof PiAiOverflow>(piAiOverflowPath),
+            importPiModule<typeof PiAiTranscript>(piAiTranscriptPath),
+          ])
+          return {
+            isContextOverflow: overflow.isContextOverflow,
+            normalizeContext: transcript.normalizeContext,
+          }
+        },
+        catch: cause => new PiError({ message: 'Cannot load Pi compaction helpers', cause }),
+      }).pipe(Effect.option)
+      if (Option.isSome(helpers)) {
+        loadedPiAi = helpers.value
+        cachedPiAi.set(packageRoot, helpers.value)
+      }
+    }
+    return loaded
   })
   const ensureKeys = () => {
     if (!interactive || keys !== undefined || keysLoading || state.phase === 'closed') return
@@ -503,21 +769,27 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
 
   type SessionProjection = ReturnType<AgentSession['sessionManager']['buildSessionProjection']>
 
-  const tokensForApplication = (
+  type ApplicationDecision =
+    | { readonly kind: 'apply'; readonly tokensBefore: number }
+    | { readonly kind: 'wait' }
+    | { readonly kind: 'stale' }
+
+  const evaluateApplication = (
     active: AgentSession,
     result: Native.CompactionResult,
     context?: {
       readonly boundary?: BoundaryState
       readonly branch?: readonly SessionEntry[]
       readonly projection?: SessionProjection
+      readonly requireThreshold?: boolean
     }
-  ): number | undefined => {
+  ): ApplicationDecision => {
     const native = loadedNative
-    if (native === undefined) return undefined
+    if (native === undefined) return { kind: 'stale' }
     const { model } = active
-    if (!model) return undefined
+    if (!model) return { kind: 'stale' }
     const settings = active.settingsManager.getCompactionSettings(model)
-    if (!settings.enabled) return undefined
+    if (!settings.enabled) return { kind: 'stale' }
     const boundary = context?.boundary
     const projection: SessionProjection = boundary
       ? {
@@ -543,18 +815,21 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
       branch = (context?.branch ?? active.sessionManager.getBranch()) as SessionEntry[]
     }
     const stopReason = latestAssistantStopReason(projection.messages)
-    if (stopReason === 'length' || stopReason === 'error') return undefined
+    if (stopReason === 'length' || stopReason === 'error') return { kind: 'stale' }
     const tokensBefore = native.estimateProjectedContextTokens(projection, branch).tokens
     const window = isVirtualModel(model)
       ? (active.getContextUsage()?.contextWindow ?? model.contextWindow)
       : model.contextWindow
-    if (tokensBefore > window) return undefined
-    const threshold = window - settings.reserveTokens
-    if (tokensBefore <= threshold) return tokensBefore
+    if (tokensBefore > window) return { kind: 'stale' }
     const keptIndex = projection.entries.findIndex(
       entry => entry.sourceEntry.id === result.firstKeptEntryId
     )
-    if (keptIndex === -1) return undefined
+    if (keptIndex === -1) return { kind: 'stale' }
+    const threshold = window - settings.reserveTokens
+    if (tokensBefore <= threshold)
+      return context?.requireThreshold === false
+        ? { kind: 'apply', tokensBefore }
+        : { kind: 'wait' }
     const postMessages: AgentSession['messages'][number][] = [
       ...projection.messages.filter(message => message.role === 'system'),
       {
@@ -571,7 +846,7 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
       { ...projection, entries: [], messages: postMessages },
       []
     ).tokens
-    return keptTokens <= threshold ? tokensBefore : undefined
+    return keptTokens <= threshold ? { kind: 'apply', tokensBefore } : { kind: 'stale' }
   }
 
   const applyIdle = (validated?: {
@@ -594,8 +869,9 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
         return
       }
     }
-    const tokensBefore = tokensForApplication(active, ready.result, { branch, projection })
-    if (tokensBefore === undefined) {
+    const decision = evaluateApplication(active, ready.result, { branch, projection })
+    if (decision.kind === 'wait') return
+    if (decision.kind === 'stale') {
       invalidate('dormant', 'stale-context')
       return
     }
@@ -603,7 +879,7 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
     const entryId = active.sessionManager.appendCompaction(
       ready.result.summary,
       ready.result.firstKeptEntryId,
-      tokensBefore,
+      decision.tokensBefore,
       ready.result.details,
       true
     )
@@ -616,25 +892,27 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
   const generate = Effect.fnUntraced(function* (job: Preparation) {
     const active = job.session
     const { signal } = job.controller
-    const route = isVirtualModel(job.model)
-      ? yield* Effect.tryPromise({
-          try: () =>
-            active.modelRuntime.resolveModel(job.model, api.convertToLlm(job.messages), {
-              reason: 'direct',
-              thinkingLevel: 'off',
-              signal,
-            }),
-          catch: inferenceFailure,
-        })
-      : { model: job.model }
-    if (signal.aborted) return
-    const stream: Stream = async (requestModel, context, options) => {
-      if (signal.aborted || generation !== job.generation)
-        throw new Error('Background compaction cancelled')
-      const response = await job.stream(requestModel, context, {
-        ...options,
-        ...job.providerOptions,
+    const convertMessages = (messages: readonly AgentSession['messages'][number][]) =>
+      Effect.tryPromise({
+        try: () => Promise.resolve(active.agent.convertToLlm([...messages])),
+        catch: inferenceFailure,
       })
+    const route = isVirtualModel(job.model)
+      ? yield* Effect.gen(function* () {
+          const llmForRouting = yield* convertMessages(job.messages)
+          return yield* Effect.tryPromise({
+            try: () =>
+              active.modelRuntime.resolveModel(job.model, llmForRouting, {
+                reason: 'direct',
+                thinkingLevel: job.thinkingLevel,
+                signal,
+              }),
+            catch: inferenceFailure,
+          })
+        })
+      : { model: job.model, thinkingLevel: job.thinkingLevel }
+    if (signal.aborted) return
+    const recordUsage = (requestModel: Model, response: Awaited<ReturnType<Stream>>) => {
       runFork(
         Effect.tryPromise({ try: () => response.result(), catch: inferenceFailure }).pipe(
           Effect.flatMap(message =>
@@ -656,6 +934,15 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
           Effect.ignoreCause
         )
       )
+    }
+    const nativeStream: Stream = async (requestModel, context, options) => {
+      if (signal.aborted || generation !== job.generation)
+        throw new Error('Background compaction cancelled')
+      const response = await job.stream(requestModel, context, {
+        ...options,
+        ...job.providerOptions,
+      })
+      recordUsage(requestModel, response)
       return response
     }
     const runCompact = (preparation: Native.CompactionPreparation) =>
@@ -669,47 +956,171 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
             undefined,
             signal,
             'off',
-            stream,
+            nativeStream,
             undefined,
             job.retry
           ),
         catch: inferenceFailure,
       })
-    let result: Native.CompactionResult
-    if (
-      job.preparation.isSplitTurn &&
-      job.preparation.turnPrefixMessages.length > 0 &&
-      job.preparation.messagesToSummarize.length > 0
-    ) {
-      const abortBoth = () =>
-        Effect.sync(() => {
-          job.controller.abort()
-        })
-      const [historyResult, turnResult] = yield* Effect.all(
-        [
-          runCompact({
-            ...job.preparation,
-            isSplitTurn: false,
-            turnPrefixMessages: [],
-            fileOps: { read: new Set(), written: new Set(), edited: new Set() },
-          }).pipe(Effect.tapError(abortBoth)),
-          runCompact({
-            ...job.preparation,
-            messagesToSummarize: [],
-            previousSummary: undefined,
-          }).pipe(Effect.tapError(abortBoth)),
-        ],
-        { concurrency: 2 }
-      )
-      if (!turnResult.summary.startsWith(NO_PRIOR_HISTORY))
-        return yield* inferenceFailure('Unexpected split-turn summary prefix')
-      result = {
-        ...turnResult,
-        summary: `${historyResult.summary}${turnResult.summary.slice(NO_PRIOR_HISTORY.length)}`,
+    const runNativeCompact = Effect.fnUntraced(function* () {
+      if (
+        job.preparation.isSplitTurn &&
+        job.preparation.turnPrefixMessages.length > 0 &&
+        job.preparation.messagesToSummarize.length > 0
+      ) {
+        const abortBoth = () =>
+          Effect.sync(() => {
+            job.controller.abort()
+          })
+        const [historyResult, turnResult] = yield* Effect.all(
+          [
+            runCompact({
+              ...job.preparation,
+              isSplitTurn: false,
+              turnPrefixMessages: [],
+              fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+            }).pipe(Effect.tapError(abortBoth)),
+            runCompact({
+              ...job.preparation,
+              messagesToSummarize: [],
+              previousSummary: undefined,
+            }).pipe(Effect.tapError(abortBoth)),
+          ],
+          { concurrency: 2 }
+        )
+        if (!turnResult.summary.startsWith(NO_PRIOR_HISTORY))
+          return yield* inferenceFailure('Unexpected split-turn summary prefix')
+        return {
+          ...turnResult,
+          summary: `${historyResult.summary}${turnResult.summary.slice(NO_PRIOR_HISTORY.length)}`,
+        }
       }
-    } else {
-      result = yield* runCompact(job.preparation)
-    }
+      return yield* runCompact(job.preparation)
+    })
+    const runForkedCompact = Effect.fnUntraced(function* (): Effect.fn.Return<
+      | { readonly kind: 'ok'; readonly result: Native.CompactionResult }
+      | { readonly kind: 'fallback' },
+      PiError
+    > {
+      const native = loadedNative
+      if (
+        native === undefined ||
+        !FORK_SAFE_APIS.has(route.model.api) ||
+        job.messages.length === 0 ||
+        job.tokensBefore + FORK_SUMMARY_OVERHEAD_TOKENS >= job.contextWindow
+      )
+        return { kind: 'fallback' }
+      const transformed = yield* Effect.tryPromise({
+        try: () =>
+          active.agent.transformContext
+            ? active.agent.transformContext([...job.messages], signal)
+            : Promise.resolve([...job.messages]),
+        catch: inferenceFailure,
+      })
+      if (signal.aborted) return yield* inferenceFailure('Background compaction cancelled')
+      const llmMessages = yield* convertMessages(transformed)
+      if (!llmMessages.some(message => message.role !== 'system')) return { kind: 'fallback' }
+      const reasoning = forkReasoningLevel(
+        route.model,
+        route.thinkingLevel,
+        active.modelRuntime.isUsingOAuth(route.model.provider)
+      )
+      const directAnthropic = isDirectAnthropicWithoutAffinity(route.model)
+      const useModelRuntimeDirectly = !job.cacheWarmingOff && !directAnthropic
+      const sessionId = directAnthropic && !job.cacheWarmingOff ? undefined : job.sessionId
+      const forkedStream: Stream = async (requestModel, context, options) => {
+        if (signal.aborted || generation !== job.generation)
+          throw new Error('Background compaction cancelled')
+        const {
+          cacheRetention: _omitNoCache,
+          sessionId: _omitRandomSession,
+          ...rest
+        } = options ?? {}
+        const forkedOptions: NonNullable<Parameters<Stream>[2]> = {
+          ...rest,
+          ...job.providerOptions,
+          ...(job.thinkingBudgets === undefined ? {} : { thinkingBudgets: job.thinkingBudgets }),
+          ...(sessionId === undefined ? {} : { sessionId }),
+          ...(reasoning === undefined ? {} : { reasoning }),
+          ...(requestModel.api === 'openai-codex-responses' ? { transport: 'sse' as const } : {}),
+          disableContinuation: true,
+        }
+        const response = useModelRuntimeDirectly
+          ? await active.modelRuntime.streamSimple(requestModel, context, forkedOptions)
+          : await job.stream(requestModel, context, forkedOptions)
+        recordUsage(requestModel, response)
+        return response
+      }
+      const promptMessage: Extract<
+        Parameters<typeof native.completeSummarization>[1]['messages'][number],
+        { role: 'user' }
+      > = {
+        role: 'user',
+        content: [
+          {
+            type: 'text',
+            text: buildForkSummarizationPrompt(job.preparation.previousSummary !== undefined),
+          },
+        ],
+        timestamp: Date.now(),
+      }
+      const forkedMessages = [...llmMessages, promptMessage]
+      const forkedContext: Parameters<typeof native.completeSummarization>[1] =
+        loadedPiAi === undefined
+          ? ({ messages: forkedMessages } as Parameters<typeof native.completeSummarization>[1])
+          : loadedPiAi.normalizeContext({ messages: forkedMessages })
+      const isFallbackErrorText = (text: string | undefined): boolean =>
+        fallbackOverflowErrorText(text) || isForkPromptShapeError(text)
+      const response = yield* Effect.tryPromise({
+        try: () =>
+          native.completeSummarization(
+            route.model,
+            forkedContext,
+            { signal, ...(reasoning === undefined ? {} : { reasoning }) },
+            forkedStream,
+            job.retry
+          ),
+        catch: inferenceFailure,
+      }).pipe(
+        Effect.catchIf(
+          error =>
+            !signal.aborted &&
+            isFallbackErrorText(
+              error.cause instanceof Error ? error.cause.message : String(error.cause ?? '')
+            ),
+          () => Effect.undefined
+        )
+      )
+      if (response === undefined) return { kind: 'fallback' }
+      if (signal.aborted || response.stopReason === 'aborted')
+        return yield* inferenceFailure('Background compaction cancelled')
+      if (
+        response.stopReason === 'length' ||
+        (loadedPiAi === undefined
+          ? response.stopReason === 'error' && fallbackOverflowErrorText(response.errorMessage)
+          : loadedPiAi.isContextOverflow(response, job.contextWindow)) ||
+        (response.stopReason === 'error' && isForkPromptShapeError(response.errorMessage))
+      )
+        return { kind: 'fallback' }
+      const failure = native.getSummarizationFailure(response, 'Summarization')
+      if (failure !== undefined) return yield* inferenceFailure(failure)
+      if (response.content.some(block => block.type === 'toolCall')) return { kind: 'fallback' }
+      const text = extractAssistantText(response.content)
+      if (text.length === 0) return { kind: 'fallback' }
+      const files = formatFileOperations(job.preparation.fileOps)
+      return {
+        kind: 'ok',
+        result: {
+          summary: `${text}${files.suffix}`,
+          firstKeptEntryId: job.preparation.firstKeptEntryId,
+          tokensBefore: job.preparation.tokensBefore,
+          usage: response.usage,
+          details: { readFiles: files.readFiles, modifiedFiles: files.modifiedFiles },
+        },
+      }
+    })
+    const forked = yield* runForkedCompact()
+    const result = forked.kind === 'ok' ? forked.result : yield* runNativeCompact()
     if (state.phase !== 'preparing' || state.job !== job) return
     const thresholdCompacting = handoffJob === job || nativeSpan?.reason === 'threshold'
     const branch = active.sessionManager.getBranch()
@@ -799,7 +1210,11 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
       projected,
     }
     if (sameAttempt(lastAttempt, attempt)) return
-    const preparation = native.prepareCompaction(branch, settings)
+    const prepSettings = {
+      ...settings,
+      keepRecentTokens: Math.min(settings.keepRecentTokens, BACKGROUND_KEEP_RECENT_FLOOR),
+    }
+    const preparation = native.prepareCompaction(branch, prepSettings)
     if (!preparation) return
     inheritFiles(preparation, branch)
     lastAttempt = attempt
@@ -822,7 +1237,13 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
       settled: runSync(Deferred.make<Native.CompactionResult | undefined>()),
       preparation: shallowPreparation(preparation),
       model: { ...model },
-      messages: isVirtual ? [...projection.messages] : [],
+      thinkingLevel: active.thinkingLevel,
+      thinkingBudgets: active.settingsManager.getThinkingBudgets(),
+      sessionId: active.sessionId,
+      cacheWarmingOff: active.settingsManager.getCacheWarmingMode() === 'off',
+      tokensBefore: tokens,
+      contextWindow: window,
+      messages: [...projection.messages],
       retry: active.settingsManager.getRetrySettings(),
       stream: active.agent.streamFunction,
       providerOptions: {
@@ -862,10 +1283,13 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
     if (ready.phase !== 'ready') return
     const active = ready.job.session
     const branch = active.sessionManager.getBranch()
-    if (
-      !valid(ready.job, event.context.contextEntries, branch) ||
-      tokensForApplication(active, ready.result, { boundary: event, branch }) === undefined
-    ) {
+    if (!valid(ready.job, event.context.contextEntries, branch)) {
+      invalidate('dormant', 'stale-context')
+      return
+    }
+    const decision = evaluateApplication(active, ready.result, { boundary: event, branch })
+    if (decision.kind === 'wait') return
+    if (decision.kind === 'stale') {
       invalidate('dormant', 'stale-context')
       return
     }
@@ -938,7 +1362,7 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
           const branch = active.sessionManager.getBranch()
           if (
             valid(proposed.job, context.contextEntries, branch) &&
-            tokensForApplication(active, proposed.result, {
+            evaluateApplication(active, proposed.result, {
               boundary: {
                 ...event,
                 entries,
@@ -946,7 +1370,7 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
                 continue: result.continue,
               },
               branch,
-            }) !== undefined
+            }).kind === 'apply'
           )
             return result
           endPreparation(proposed.job, { kind: 'discarded', reason: 'stale-context' })
@@ -958,6 +1382,13 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
   }
 
   const factory: ExtensionFactory = pi => {
+    pi.on('context_with_system', (event, ctx) => {
+      const selected = ctx.model
+      const model = selected && isVirtualModel(selected) ? session?.routedModel?.model : selected
+      if (!model) return undefined
+      const messages = splitCompactedSystem(model, event.messages, ctx.sessionManager.getBranch())
+      return messages === undefined ? undefined : { messages }
+    })
     pi.on('input', () => {
       if (state.phase === 'suspended') state = { phase: 'dormant' }
     })
@@ -1022,10 +1453,11 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
         }
         if (wasReady) {
           if (
-            tokensForApplication(active, result, {
+            evaluateApplication(active, result, {
               branch: initialBranch,
               projection: initialProjection,
-            }) === undefined
+              requireThreshold: false,
+            }).kind !== 'apply'
           ) {
             invalidate('dormant', 'stale-context')
             return
@@ -1035,7 +1467,11 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
           const projection = active.sessionManager.buildSessionProjection()
           if (
             !valid(job, projection.entries, branch, true) ||
-            tokensForApplication(active, result, { branch, projection }) === undefined
+            evaluateApplication(active, result, {
+              branch,
+              projection,
+              requireThreshold: false,
+            }).kind !== 'apply'
           ) {
             invalidate('dormant', 'stale-context')
             return
