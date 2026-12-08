@@ -32,6 +32,7 @@ import {
   type ScriptedContent,
 } from '../workspace/workspace-check-support.ts'
 import { openLifecycle } from '../workspace/workspace-test-lifecycle.ts'
+import type { WorkRemote } from '../../src/work-domain.ts'
 
 const { pi, packageInfo, importFromPi } = await loadInstalledPi()
 const fixture = realpathSync(mkdtempSync(join(tmpdir(), 'dev-web-host-')))
@@ -294,6 +295,83 @@ const parseScriptOutput = (text: string): Record<string, unknown> => {
 let closed = false
 
 try {
+  await claim(
+    'an orb lead loads no dev:web extension, so it registers no read_url tool for itself or its codemode, while the plain lead has it',
+    async () => {
+      assert.ok(opened.runtime.session.getAllTools().some(tool => tool.name === 'read_url'))
+      const orbLead = join(fixture, 'orb-lead')
+      const orbData = join(fixture, 'orb-data')
+      mkdirSync(orbLead)
+      mkdirSync(orbData, { mode: 0o700 })
+      git(['init', '--quiet', '-b', 'main'], orbLead)
+      git(
+        [
+          '-c',
+          'user.name=orb lead',
+          '-c',
+          'user.email=orb-lead@example.invalid',
+          'commit',
+          '--quiet',
+          '--allow-empty',
+          '-m',
+          'orb lead fixture',
+        ],
+        orbLead
+      )
+      const orbManager = pi.SessionManager.create(orbLead, sessionDir)
+      const orbFile = orbManager.getSessionFile()
+      if (orbFile === undefined) throw new Error('Pi did not name the orb session file')
+      const orbAttached = await lifecycle.attach({
+        conversation: {
+          sessionId: orbManager.getSessionId(),
+          sessionFile: orbFile,
+          dataHome: orbData,
+        },
+        cwd: orbLead,
+      })
+      const names: string[] = []
+      const orbOpened = await openHostRuntime({
+        coordination: { installationPath: fixture, namespacePath: join(fixture, 'authority') },
+        pi,
+        packageRoot: packageInfo.root,
+        sessionDir,
+        agentDir,
+        cwd: orbLead,
+        repositoryRoot,
+        attachment: orbAttached.effect,
+        manager: orbManager,
+        offline,
+        lifecycle: lifecycle.effect,
+        dataHome: orbData,
+        webReader,
+        extensions: dev => {
+          names.push(...dev.map(extension => extension.name))
+          return dev
+        },
+        orb: {
+          open: () =>
+            Effect.succeed({
+              extensionFactory: () => undefined,
+              workRemote: {} as WorkRemote,
+              sync: Effect.succeed(''),
+              close: () => Effect.void,
+            }),
+          bindWork: () => undefined,
+        },
+      })
+      try {
+        assert.ok(names.includes('dev:orb'), names.join(','))
+        assert.ok(names.includes('dev:codemode'), names.join(','))
+        assert.ok(!names.includes('dev:web'), names.join(','))
+        const tools = orbOpened.runtime.session.getAllTools().map(tool => tool.name)
+        assert.ok(tools.includes('codemode'), tools.join(','))
+        assert.ok(!tools.includes('read_url'), tools.join(','))
+      } finally {
+        await orbOpened.close()
+        await orbAttached.close()
+      }
+    }
+  )
   await opened.runtime.session.prompt(
     'Read the fixture documentation directly and through codemode.'
   )

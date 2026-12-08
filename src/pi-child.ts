@@ -867,10 +867,10 @@ function assignedSkills(request: ChildRequest, skills: readonly Pi.Skill[]): Pi.
   )
 }
 
-export function childBrief(request: Pick<ChildRequest, 'access' | 'coordinate'>): string {
+export function childBrief(request: Pick<ChildRequest, 'access' | 'coordinate' | 'orb'>): string {
   const inspection = [
     ...READ_ONLY_CHILD_TOOLS,
-    READ_URL_TOOL,
+    ...(request.orb === undefined ? [READ_URL_TOOL] : []),
     CODEMODE_TOOL,
     ...(request.coordinate === true ? ['work'] : []),
   ].join(', ')
@@ -1527,7 +1527,9 @@ const acquireSession = Effect.fn('acquireSession')(function* (
                 checkWorkspace
               ),
             },
-            { name: 'dev:web', factory: createWebExtension(webReader).factory },
+            ...(request.orb === undefined
+              ? [{ name: 'dev:web', factory: createWebExtension(webReader).factory }]
+              : []),
             {
               name: 'dev:codemode',
               factory: applyShowingOutputLimit(
@@ -1610,7 +1612,7 @@ const acquireSession = Effect.fn('acquireSession')(function* (
     request.access === 'read-only'
       ? [
           ...READ_ONLY_CHILD_TOOLS,
-          READ_URL_TOOL,
+          ...(request.orb === undefined ? [READ_URL_TOOL] : []),
           CODEMODE_TOOL,
           ...(coordinator === undefined ? [] : ['work']),
         ]

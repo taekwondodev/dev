@@ -797,7 +797,9 @@ const createRuntime = Effect.fnUntraced(function* (
     { name: 'dev:session-guard', factory: guard.factory },
     { name: 'dev:work', factory: work.factory },
     { name: 'dev:workspace-host', factory: workspaceHost.extensionFactory },
-    { name: 'dev:web', factory: sessionModules.createWebExtension(webReader).factory },
+    ...(orb === undefined
+      ? [{ name: 'dev:web', factory: sessionModules.createWebExtension(webReader).factory }]
+      : []),
     {
       name: 'dev:codemode',
       factory: sessionModules.showingOutputLimit(api.createCodemodeExtension({ mode: 'on' })),

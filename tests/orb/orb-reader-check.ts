@@ -102,7 +102,7 @@ try {
   )
 
   await claim(
-    "a writing child shows provisioning with orbit's phase until its orb is ready, starts from the commit pinned from the lead's orb, runs bash, write and edit from dev:orb on that orb, and the lead ends the orb with the child's failed return",
+    "a writing child shows provisioning with orbit's phase until its orb is ready, starts from the commit pinned from the lead's orb, runs bash, write and edit from dev:orb on that orb without read_url, and the lead ends the orb with the child's failed return",
     async () => {
       const gate = Deferred.makeUnsafe<void>()
       children.provisioning = Deferred.await(gate)
@@ -150,6 +150,7 @@ try {
       const tools = view.resources?.tools ?? []
       for (const name of ['bash', 'read', 'write', 'edit'])
         assert.ok(tools.includes(name), `${name} in ${tools.join(',')}`)
+      assert.ok(!tools.includes('read_url'), `read_url in ${tools.join(',')}`)
       const results = text.slice(text.indexOf('TOOL-RESULTS'))
       assert.match(results, /ssh ubuntu@orb\.invalid/, 'write and bash reached SSH')
       assert.ok(!existsSync(join(worktree, 'child.txt')), 'write did not touch the Mac worktree')
@@ -194,7 +195,7 @@ try {
   )
 
   await claim(
-    "a read-only child in orb mode runs read, grep, find, ls and git_inspect over SSH against the lead's orb, with no shell or edit tool, and never reads the Mac checkout",
+    "a read-only child in orb mode runs read, grep, find, ls and git_inspect over SSH against the lead's orb, with no shell, edit or read_url tool, and never reads the Mac checkout",
     async () => {
       const { view, text } = await owner.run({
         taskId: 'orb-reader',
@@ -208,7 +209,7 @@ try {
       const tools = view.resources?.tools ?? []
       for (const name of ['read', 'grep', 'find', 'ls', 'git_inspect'])
         assert.ok(tools.includes(name), `${name} in ${tools.join(',')}`)
-      for (const name of ['bash', 'write', 'edit'])
+      for (const name of ['bash', 'write', 'edit', 'read_url'])
         assert.ok(!tools.includes(name), `${name} in ${tools.join(',')}`)
       const results = text.slice(text.indexOf('TOOL-RESULTS'))
       assert.match(results, /ssh ubuntu@orb\.invalid failed/, 'read and ls reached SSH')

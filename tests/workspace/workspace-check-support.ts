@@ -260,6 +260,7 @@ export const openHostRuntime = async (input: {
   readonly offline?: Pick<Awaited<ReturnType<typeof makeOfflineModel>>, 'model' | 'modelRuntime'>
   readonly restoreModel?: true
   readonly extensions?: RuntimeParts['extensions']
+  readonly orb?: RuntimeParts['orb']
   readonly webReader?: WebReader
   readonly ending?: SessionEnd
   readonly mode?: 'headless' | 'tui'
@@ -318,6 +319,7 @@ export const openHostRuntime = async (input: {
           terminalModule: makeTerminalModuleSource(),
           programStatus: makeLeadProgramStatus(),
           extensions: input.extensions,
+          ...(input.orb === undefined ? {} : { orb: input.orb }),
           ...(input.offline === undefined
             ? {}
             : {

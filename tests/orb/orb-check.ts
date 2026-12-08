@@ -1251,10 +1251,13 @@ await claim(
     )
     assert.match(lead, /Git state they show are the orb's/)
     assert.match(lead, /only when the user runs \/orb sync, which you cannot run/)
+    const reader = promptOf(createOrbReaderExtension(base))
+    assert.match(reader, /<orb>\nThe read, grep, find, ls and git_inspect tools read orb test/)
     assert.match(
-      promptOf(createOrbReaderExtension(base)),
-      /<orb>\nThe read, grep, find, ls and git_inspect tools read orb test/
+      reader,
+      /read_url is not available in orb mode; when a page must be read, report its URL to the agent that delegated you\./
     )
+    assert.match(lead, /read_url is not available in orb mode, to you or to delegated agents/)
     const writer = promptOf(createOrbWriterExtension(base))
     assert.match(
       writer,
@@ -1266,6 +1269,7 @@ await claim(
         /Network access depends on the deployment; dev does not enforce egress isolation\./
       )
       assert.match(prompt, /The orb has no interactive terminal\./)
+      assert.match(prompt, /to read a public page, fetch it with bash on the orb\./)
       assert.doesNotMatch(prompt, /The orb has no Internet access/)
     }
   }

@@ -111,6 +111,8 @@ Ctrl-C before the TUI cancels the launch. dev lets an in-flight creation request
 
 Tool calls are not admitted one by one: none can change the Mac checkout.
 
+`read_url` is not available in orb mode, to the lead or to any delegated agent, because it would fetch from the Mac's network with your signed-in Chrome profile. Fetch public pages with `bash` on the orb instead; network access there depends on the deployment.
+
 An `orb` section of the system prompt tells the model which tools run on the orb, that the Git state they show is the orb's, and that its work reaches the Mac checkout only through `/orb sync` or quit. Read-only and writing children get their own version of that section.
 
 A delegated agent that can write gets [its own orb](#writing-children). A read-only agent gets none: its `read`, `grep`, `find`, `ls` and `git_inspect` read over SSH, at the same paths, the orb that holds its workspace, so it sees that orb's current files, uncommitted ones included. That is the lead's orb, or a writing coordinator's orb for that coordinator's read-only leaves. The same three Mac-side homes apply, using the child's own skill files. Its tool calls keep their workspace check on every call.

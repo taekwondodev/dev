@@ -216,7 +216,21 @@ try {
         assertWorkGuidance(createCoordinatorWorkTool(unusedLink), 800)
         const readOnly = childBrief({ access: 'read-only' })
         const writer = childBrief({ access: 'write', coordinate: true })
-        assert.match(readOnly, /Read-only.*git_inspect/)
+        assert.match(readOnly, /Read-only.*git_inspect, read_url, codemode/)
+        assert.doesNotMatch(
+          childBrief({
+            access: 'read-only',
+            orb: {
+              label: 'orb',
+              user: 'u',
+              host: 'h',
+              keyPath: '/k',
+              knownHostsPath: '/kh',
+              controlPath: '/c',
+            },
+          }),
+          /read_url/
+        )
         assert.match(readOnly, /Do not delegate/)
         assert.match(writer, /You may edit files/)
         assert.match(writer, /Use work to delegate subtasks/)
