@@ -91,6 +91,32 @@ export const cacheWarm = (branch: readonly BranchEntry[], now: number): boolean 
   return at !== undefined && now - at < CACHE_WINDOW_MS
 }
 
+export const cacheWarmFromSession = (
+  sessions: {
+    readonly getBranch: () => readonly BranchEntry[]
+    readonly getLeafEntry?: () => (BranchEntry & { readonly parentId: string | null }) | undefined
+    readonly getEntry?: (
+      id: string
+    ) => (BranchEntry & { readonly parentId: string | null }) | undefined
+  },
+  now: number
+): boolean => {
+  if (typeof sessions.getLeafEntry !== 'function' || typeof sessions.getEntry !== 'function')
+    return cacheWarm(sessions.getBranch(), now)
+  let entry = sessions.getLeafEntry()
+  while (entry !== undefined) {
+    if (
+      entry.type === 'usage' ||
+      (entry.type === 'message' && entry.message?.role === 'assistant')
+    ) {
+      const at = Date.parse(entry.timestamp)
+      if (!Number.isNaN(at)) return now - at < CACHE_WINDOW_MS
+    }
+    entry = entry.parentId === null ? undefined : sessions.getEntry(entry.parentId)
+  }
+  return false
+}
+
 export const wakesForQuiet = (facts: {
   readonly streaming: boolean
   readonly idle: boolean

@@ -229,6 +229,72 @@ export const getWorkspace = (db: DatabaseSync, id: string): WorkspaceRecord | un
   const row = first(db, `${WORKSPACE_ROW} WHERE id=?`, id)
   return row === undefined ? undefined : recordedWorkspace(row)
 }
+export const getAllWorkspaces = (db: DatabaseSync): WorkspaceRecord[] =>
+  rows(db, `${WORKSPACE_ROW} ORDER BY path`).map(recordedWorkspace)
+export const getTaskWorkspaces = (db: DatabaseSync, taskId: string): WorkspaceRecord[] =>
+  rows(
+    db,
+    `SELECT DISTINCT workspaces.id, workspaces.path_key, workspaces.path, workspaces.origin, workspaces.status, workspaces.revision, workspaces.payload FROM workspaces
+      LEFT JOIN reservations ON reservations.workspace_id=workspaces.id
+      LEFT JOIN tasks ON tasks.id=reservations.task_id
+      WHERE reservations.task_id=? OR tasks.id=? ORDER BY workspaces.path`,
+    taskId,
+    taskId
+  ).map(recordedWorkspace)
+export const getTaskReservedWorkspaces = (
+  db: DatabaseSync,
+  taskId: string
+): { readonly reservation: ReservationRecord; readonly workspace: WorkspaceRecord }[] => {
+  const joined = rows(
+    db,
+    `SELECT
+      reservations.id AS r_id,
+      reservations.workspace_id AS r_workspace_id,
+      reservations.task_id AS r_task_id,
+      reservations.acquisition_id AS r_acquisition_id,
+      reservations.revision AS r_revision,
+      reservations.payload AS r_payload,
+      workspaces.id AS w_id,
+      workspaces.path_key AS w_path_key,
+      workspaces.path AS w_path,
+      workspaces.origin AS w_origin,
+      workspaces.status AS w_status,
+      workspaces.revision AS w_revision,
+      workspaces.payload AS w_payload
+    FROM reservations
+    LEFT JOIN workspaces ON workspaces.id=reservations.workspace_id
+    WHERE reservations.task_id=?
+    ORDER BY reservations.id`,
+    taskId
+  )
+  const result: { readonly reservation: ReservationRecord; readonly workspace: WorkspaceRecord }[] =
+    []
+  for (const row of joined) {
+    const reservation = recordedReservation({
+      id: row.r_id,
+      workspace_id: row.r_workspace_id,
+      task_id: row.r_task_id,
+      acquisition_id: row.r_acquisition_id,
+      revision: row.r_revision,
+      payload: row.r_payload,
+    })
+    if (reservation.taskId !== taskId)
+      requireReview(`Saved checkout disagrees with task: ${taskId}`)
+    if (row.w_id === null || row.w_id === undefined)
+      requireReview(`Checkout kept for task is missing: ${reservation.workspaceId}`)
+    const workspace = recordedWorkspace({
+      id: row.w_id,
+      path_key: row.w_path_key,
+      path: row.w_path,
+      origin: row.w_origin,
+      status: row.w_status,
+      revision: row.w_revision,
+      payload: row.w_payload,
+    })
+    result.push({ reservation, workspace })
+  }
+  return result
+}
 export const getWorkspaceByPath = (db: DatabaseSync, path: string): WorkspaceRecord | undefined => {
   const row = first(db, `${WORKSPACE_ROW} WHERE path_key=?`, hash(canonicalPathSlot(path)))
   return row === undefined ? undefined : recordedWorkspace(row)
@@ -272,6 +338,17 @@ export const getReservation = (
 export const getReservationById = (db: DatabaseSync, id: string): ReservationRecord | undefined => {
   const row = first(db, `${RESERVATION_ROW} WHERE id=?`, id)
   return row === undefined ? undefined : recordedReservation(row)
+}
+export const getAllReservations = (db: DatabaseSync): Map<WorkspaceId, ReservationRecord> => {
+  const byWorkspace = new Map<WorkspaceId, ReservationRecord>()
+  for (const row of rows(
+    db,
+    'SELECT id,workspace_id,task_id,acquisition_id,revision,payload FROM reservations WHERE workspace_id IN (SELECT id FROM workspaces)'
+  )) {
+    const reservation = recordedReservation(row)
+    byWorkspace.set(reservation.workspaceId, reservation)
+  }
+  return byWorkspace
 }
 export const putReservation = (db: DatabaseSync, value: ReservationRecord): void => {
   statement(
@@ -588,6 +665,21 @@ export const putPublication = (db: DatabaseSync, value: PublicationReference): v
 }
 export const getUseRows = (db: DatabaseSync, workspaceIdValue: string): UseRecord[] =>
   rows(db, `${USE_ROW} WHERE workspace_id=? ORDER BY id`, workspaceIdValue).map(recordedUse)
+export const getAllUseRowsForActiveWorkspaces = (
+  db: DatabaseSync
+): Map<WorkspaceId, UseRecord[]> => {
+  const byWorkspace = new Map<WorkspaceId, UseRecord[]>()
+  for (const row of rows(
+    db,
+    "SELECT id,workspace_id,task_id,reservation_id,acquisition_id,access,stage,within_use_id,revision,payload FROM uses WHERE workspace_id IN (SELECT id FROM workspaces WHERE status<>'removed') ORDER BY id"
+  )) {
+    const use = recordedUse(row)
+    const list = byWorkspace.get(use.workspaceId)
+    if (list === undefined) byWorkspace.set(use.workspaceId, [use])
+    else list.push(use)
+  }
+  return byWorkspace
+}
 export const getActiveUseRows = (db: DatabaseSync, workspaceIdValue: string): UseRecord[] =>
   rows(
     db,

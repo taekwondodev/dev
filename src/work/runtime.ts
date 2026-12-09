@@ -26,7 +26,7 @@ import {
 } from './domain.ts'
 import { quotaExhausted } from './dispatch.ts'
 import { quietFacts, quietTextFromFacts, workResultText, type QuietOutcome } from './model-text.ts'
-import { cacheWarm, makeQuietLedger, wakesForQuiet, type QuietNotice } from './quiet.ts'
+import { cacheWarmFromSession, makeQuietLedger, wakesForQuiet, type QuietNotice } from './quiet.ts'
 import type { RestingState } from '../core/program-status.ts'
 import { makeWorkViewPublisher, WORK_VIEW_EVENT, type SnapshotFetchResult } from './view.ts'
 import { waitRefusal } from './wait-guard.ts'
@@ -147,12 +147,28 @@ const decodeQuietDetails = Schema.decodeUnknownResult(
   Schema.Struct({ attempts: Schema.Array(Schema.String) })
 )
 
-const quietReached = (sessions: Pick<Pi.SessionManager, 'getBranch'>, id: AttemptId): boolean =>
-  sessions.getBranch().some(entry => {
+const quietReached = (
+  sessions: Pick<Pi.SessionManager, 'getBranch'> &
+    Partial<Pick<Pi.SessionManager, 'getLeafEntry' | 'getEntry'>>,
+  id: AttemptId
+): boolean => {
+  if (typeof sessions.getLeafEntry === 'function' && typeof sessions.getEntry === 'function') {
+    let entry = sessions.getLeafEntry()
+    while (entry !== undefined) {
+      if (entry.type === 'custom_message' && entry.customType === QUIET_MESSAGE) {
+        const details = decodeQuietDetails(entry.details)
+        if (details._tag === 'Success' && details.success.attempts.includes(id)) return true
+      }
+      entry = entry.parentId === null ? undefined : sessions.getEntry(entry.parentId)
+    }
+    return false
+  }
+  return sessions.getBranch().some(entry => {
     if (entry.type !== 'custom_message' || entry.customType !== QUIET_MESSAGE) return false
     const details = decodeQuietDetails(entry.details)
     return details._tag === 'Success' && details.success.attempts.includes(id)
   })
+}
 
 const quietMessage = (items: readonly QuietItem[]) => {
   const facts = items.map(item => quietFacts(item.quiet))
@@ -733,7 +749,7 @@ export const createWorkRuntime = (
     return wakesForQuiet({
       streaming,
       idle,
-      warm: cacheWarm(scope.session.sessionManager.getBranch(), now()),
+      warm: cacheWarmFromSession(scope.session.sessionManager, now()),
       canReactivate,
     })
   }

@@ -1,7 +1,13 @@
 import type * as WorkerThreads from 'node:worker_threads'
 import * as Effect from 'effect/Effect'
 import { runtimeEntryUrl } from '../core/installation-root.ts'
-import { extractHtml, loadDomPromise, type Dom, type Extracted } from './extract-core.ts'
+import {
+  extractHtml,
+  hasLoadedDom,
+  loadDomPromise,
+  type Dom,
+  type Extracted,
+} from './extract-core.ts'
 
 export {
   BLOCKED_STATUSES,
@@ -132,6 +138,6 @@ const extractHtmlInWorker = (html: string, base: string): Effect.Effect<Extracte
   })
 
 export const extractHtmlAsync = (html: string, base: string): Effect.Effect<Extracted> =>
-  html.length >= WORKER_EXTRACT_THRESHOLD
+  html.length >= WORKER_EXTRACT_THRESHOLD || (extractWorkerState !== undefined && !hasLoadedDom())
     ? extractHtmlInWorker(html, base)
     : Effect.map(loadDom, dom => extractHtml(dom, html, base))

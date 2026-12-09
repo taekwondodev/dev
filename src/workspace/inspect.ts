@@ -2,16 +2,14 @@ import { lstatSync, realpathSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { inDb, validateWorkspaceIdentity, type WorkspaceAuthority } from './authority.ts'
-import {
-  requireReview,
-  type ReleaseDecider,
-  type WorkspaceHead,
-  type WorkspaceId,
-  type WorkspaceView,
-} from './domain.ts'
+import type { ReleaseDecider, WorkspaceHead, WorkspaceId, WorkspaceView } from './domain.ts'
 import { incarnationHeld } from './gates.ts'
 import { canonicalGitWorkspace, resolveGitDirs, worktreeHeads, workspaceHeadsFor } from './git.ts'
 import {
+  getAllReservations,
+  getAllUseRowsForActiveWorkspaces,
+  getAllWorkspaces,
+  getTaskWorkspaces,
   getWorkspace,
   getReservation,
   confirmedReleases,
@@ -20,6 +18,7 @@ import {
   isActiveUse,
   matchesVerifiedConfigStamp,
   openOperations,
+  type OperationRecord,
   type ReleaseOperationRecord,
   type ReservationRecord,
   type UseRecord,
@@ -27,7 +26,6 @@ import {
 } from './records.ts'
 import { errorText } from '../core/error-text.ts'
 import { instruction, pendingStage, releaseNext } from './labels.ts'
-import { rows, textField } from './sqlite.ts'
 import { effectiveUid, hasErrorCode, lstatIfExists } from './platform.ts'
 
 const logAvailability = (path: string): boolean | undefined => {
@@ -201,9 +199,10 @@ export const workspaceStanding = (
   workspace: WorkspaceRecord,
   reserved: boolean,
   uses: readonly UseRecord[],
-  taskId?: string
+  taskId?: string,
+  knownOpenOperations?: readonly OperationRecord[]
 ): WorkspaceStanding => {
-  const pending = openOperations(db, workspace.id).map(value => ({
+  const pending = (knownOpenOperations ?? openOperations(db, workspace.id)).map(value => ({
     id: value.id,
     kind: value.kind,
     stage: value.phase,
@@ -307,18 +306,18 @@ export const inspectWorkspaces = (
   const visibleOperationIds = new Set<string>()
   for (const repository of repositories) {
     inDb(authority, repository.id, db => {
-      const workspaceRows =
-        input.taskId === undefined
-          ? rows(db, 'SELECT id FROM workspaces ORDER BY path')
-          : rows(
-              db,
-              `SELECT DISTINCT workspaces.id FROM workspaces
-            LEFT JOIN reservations ON reservations.workspace_id=workspaces.id
-            LEFT JOIN tasks ON tasks.id=reservations.task_id
-            WHERE reservations.task_id=? OR tasks.id=? ORDER BY workspaces.path`,
-              input.taskId,
-              input.taskId
-            )
+      const bulk = input.taskId === undefined
+      const workspaces = bulk ? getAllWorkspaces(db) : getTaskWorkspaces(db, input.taskId)
+      const allOpen = openOperations(db)
+      const opsByWorkspace = new Map<WorkspaceId, OperationRecord[]>()
+      for (const operation of allOpen) {
+        const list = opsByWorkspace.get(operation.workspaceId)
+        if (list === undefined) opsByWorkspace.set(operation.workspaceId, [operation])
+        else list.push(operation)
+      }
+      const reservations = bulk && workspaces.length > 0 ? getAllReservations(db) : undefined
+      const usesByWorkspace =
+        bulk && workspaces.length > 0 ? getAllUseRowsForActiveWorkspaces(db) : undefined
       const present = new Set<string>()
       const pendingViews: {
         readonly workspace: WorkspaceRecord
@@ -326,23 +325,24 @@ export const inspectWorkspaces = (
         readonly uses: readonly UseRecord[]
         readonly standing: WorkspaceStanding
       }[] = []
-      for (const row of workspaceRows) {
-        const id = textField(row, 'id')
-        const workspace = getWorkspace(db, id)
-        if (workspace === undefined) requireReview(`Checkout record disappeared: ${id}`)
+      for (const workspace of workspaces) {
+        const { id } = workspace
         present.add(id)
-        const reservation = getReservation(db, id)
+        const reservation =
+          reservations === undefined ? getReservation(db, id) : reservations.get(id)
         if (input.taskId !== undefined && reservation?.taskId !== input.taskId) continue
 
         if (workspace.status === 'removed') continue
-        const uses = getUseRows(db, id)
+        const uses =
+          usesByWorkspace === undefined ? getUseRows(db, id) : (usesByWorkspace.get(id) ?? [])
         const standing = workspaceStanding(
           authority,
           db,
           workspace,
           reservation !== undefined,
           uses,
-          reservation?.taskId
+          reservation?.taskId,
+          opsByWorkspace.get(id) ?? []
         )
         for (const operation of standing.pending) visibleOperationIds.add(operation.id)
         pendingViews.push({ workspace, reservation, uses, standing })
@@ -400,7 +400,7 @@ export const inspectWorkspaces = (
           if (workspace === undefined) continue
           views.push(receiptView(repository.id, workspace, operation))
         }
-      const orphanOperations = openOperations(db).filter(
+      const orphanOperations = allOpen.filter(
         operation =>
           !present.has(operation.workspaceId) &&
           !visibleOperationIds.has(operation.id) &&

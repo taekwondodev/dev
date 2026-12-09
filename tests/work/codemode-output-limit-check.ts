@@ -160,6 +160,8 @@ await claim(
       [numbered(300, 30), 100, [6, 295]],
       [numbered(300, 30), 1000, [52, 250]],
       [`…3 tokens truncated… printed\n${numbered(40, 10)}`, 30, [3, 38]],
+      [`prefix…kept\n${numbered(40, 10)}`, 30, [4, 38]],
+      [`……kept\n${numbered(40, 10)}`, 30, [4, 38]],
       ['one single long line '.repeat(200), 100, [1, 1]],
     ]
     for (const [full, tokens, range] of cases) {
@@ -188,6 +190,9 @@ await claim(
     const path = join(directory, 'unchanged.txt')
     const { text } = piCut(full, 30, path)
     assert.match(withRecoveryHint(text, path), HINT)
+    const ellipsisPath = join(directory, 'saved…output.txt')
+    const ellipsisCut = piCut(full, 30, ellipsisPath)
+    assert.match(withRecoveryHint(ellipsisCut.text, ellipsisPath), HINT)
     for (const [candidate, savedPath] of [
       [text, join(directory, 'other.txt')],
       [text.replace('Warning: truncated', 'Note: truncated'), path],

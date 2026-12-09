@@ -139,12 +139,14 @@ const splitCompactedSystem = (
   const initialTools = initial.toolsAdded ?? []
   const headTools = head.toolsAdded ?? []
   const initialToolsByName = new Map(initialTools.map(tool => [tool.name, JSON.stringify(tool)]))
-  const headToolsByName = new Map(headTools.map(tool => [tool.name, JSON.stringify(tool)]))
-  const toolsAdded = headTools.filter(
-    tool => initialToolsByName.get(tool.name) !== JSON.stringify(tool)
-  )
+  const headToolNames = new Set<string>()
+  const toolsAdded: typeof headTools = []
+  for (const tool of headTools) {
+    headToolNames.add(tool.name)
+    if (initialToolsByName.get(tool.name) !== JSON.stringify(tool)) toolsAdded.push(tool)
+  }
   const toolsRemoved = initialTools
-    .filter(tool => !headToolsByName.has(tool.name))
+    .filter(tool => !headToolNames.has(tool.name))
     .map(tool => ({ name: tool.name }))
   const hasToolChanges = toolsAdded.length > 0 || toolsRemoved.length > 0
   if (hasToolChanges && (!supportsMidConvoTools(model) || initialTools.length === 0))
@@ -353,7 +355,9 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
     pi.on('context_with_system', (event, ctx) => {
       const selected = ctx.model
       const model = selected && isVirtualModel(selected) ? session?.routedModel?.model : selected
-      if (!model) return undefined
+      if (!model || !supportsMidConvoSystem(model) || event.messages.length < 2) return undefined
+      const [head, second] = event.messages
+      if (head?.role !== 'system' || second?.role !== 'compactionSummary') return undefined
       const messages = splitCompactedSystem(model, event.messages, ctx.sessionManager.getBranch())
       return messages === undefined ? undefined : { messages }
     })

@@ -881,7 +881,8 @@ const tipAncestry = (
   checkout: string,
   target: TaskTarget,
   commit: string,
-  tip: { readonly sha: string; readonly local: boolean }
+  tip: { readonly sha: string; readonly local: boolean },
+  isShallow: () => boolean
 ): Proof => {
   const described = targetText(target)
   if (tip.local) {
@@ -891,7 +892,7 @@ const tipAncestry = (
         `${short(commit)} is an ancestor of the current ${described} tip ${short(tip.sha)}`
       )
     if (typeof local !== 'string') return unknownProof(`Ancestry could not be read: ${local.error}`)
-    if (isShallowRepository(checkout))
+    if (isShallow())
       return unknownProof(
         `History is shallow, so a negative ancestry result for ${described} proves nothing`
       )
@@ -998,7 +999,8 @@ const sourceContains = (
   label: string,
   mergedHead: string,
   commit: string,
-  commitPresent: CommitPresence
+  commitPresent: CommitPresence,
+  isShallow: () => boolean
 ): Proof => {
   if (commit === mergedHead) return yes(`${label} merged source is ${short(commit)} itself`)
   if (!commitPresent(mergedHead) || !commitPresent(commit))
@@ -1009,7 +1011,7 @@ const sourceContains = (
   if (typeof result !== 'string')
     return unknownProof(`${label} source ancestry could not be read: ${result.error}`)
   if (result === 'ancestor') return yes(`${label} merged source contains ${short(commit)}`)
-  if (isShallowRepository(checkout))
+  if (isShallow())
     return unknownProof(
       `${label} source history is shallow; negative ancestry does not prove exclusion`
     )
@@ -1023,11 +1025,12 @@ const sourceAncestry = (
   tip: string,
   commit: string | undefined,
   what: 'HEAD' | 'base',
-  commitPresent: CommitPresence
+  commitPresent: CommitPresence,
+  isShallow: () => boolean
 ): Proof => {
   const { label, mergedHead, mergeCommit } = bound
   if (commit === undefined) return no(`no saved ${what} commit`)
-  const contained = sourceContains(checkout, label, mergedHead, commit, commitPresent)
+  const contained = sourceContains(checkout, label, mergedHead, commit, commitPresent, isShallow)
   switch (contained.kind) {
     case 'yes':
       return yes(
@@ -1049,7 +1052,8 @@ const baseDescent = (
   tip: string,
   base: string | undefined,
   allocatedAt: number | undefined,
-  commitPresent: CommitPresence
+  commitPresent: CommitPresence,
+  isShallow: () => boolean
 ): Proof => {
   const { label, mergedHead, mergedAt } = bound
   if (base === undefined) return no('this worktree records no base commit')
@@ -1063,7 +1067,7 @@ const baseDescent = (
   if (Option.isNone(merged)) return unknownProof(`${label} reports no readable merge time`)
   if (DateTime.toEpochMillis(merged.value) <= allocatedAt)
     return no(`${label} was merged at ${mergedAt}, before this worktree was created`)
-  return sourceAncestry(checkout, target, bound, tip, base, 'base', commitPresent)
+  return sourceAncestry(checkout, target, bound, tip, base, 'base', commitPresent, isShallow)
 }
 
 export interface Siblings {
@@ -1096,6 +1100,11 @@ export const integrationFacts = (
     knownCommits.set(sha, present)
     return present
   }
+  let cachedShallow: boolean | undefined
+  const isShallow = (): boolean => {
+    cachedShallow ??= isShallowRepository(checkout)
+    return cachedShallow
+  }
   let bundledEvidence:
     | {
         readonly tip: string
@@ -1120,7 +1129,7 @@ export const integrationFacts = (
   const headInTip =
     head === undefined
       ? unknownProof('The worktree has no current commit')
-      : tipAncestry(reader, checkout, target, head, tip)
+      : tipAncestry(reader, checkout, target, head, tip, isShallow)
   if (target.kind !== 'github')
     return { tip: tip.sha, headInTip, pullRequests: [], rejected: [], unknown: [] }
   const found = new Map<number, PullRequestSeed[]>()
@@ -1133,6 +1142,14 @@ export const integrationFacts = (
       siblingSeeds.set(number, [...(siblingSeeds.get(number) ?? []), commit])
   }
   const unknown: string[] = [...input.siblings.unknown]
+  let evaluatedOverride:
+    | {
+        readonly number: number
+        readonly binding: Binding
+        readonly containsHead?: Proof
+        readonly descendsFromBase?: Proof
+      }
+    | undefined
   if (target.pullRequest !== undefined) {
     const preloaded =
       bundledEvidence === undefined
@@ -1155,7 +1172,8 @@ export const integrationFacts = (
         tip.sha,
         head,
         'HEAD',
-        commitPresent
+        commitPresent,
+        isShallow
       )
       const descendsFromBase = baseDescent(
         checkout,
@@ -1164,7 +1182,8 @@ export const integrationFacts = (
         tip.sha,
         base,
         input.allocatedAt,
-        commitPresent
+        commitPresent,
+        isShallow
       )
       if (
         (input.completionRole === 'branch' && containsHead.kind === 'yes') ||
@@ -1179,6 +1198,14 @@ export const integrationFacts = (
           rejected: [],
           unknown,
         }
+      evaluatedOverride = {
+        number: target.pullRequest,
+        binding: bound,
+        containsHead,
+        descendsFromBase,
+      }
+    } else {
+      evaluatedOverride = { number: target.pullRequest, binding: bound }
     }
   }
   const seeds: readonly (readonly [PullRequestSeed, string])[] = [
@@ -1198,19 +1225,10 @@ export const integrationFacts = (
   const pullRequests: PullRequestFact[] = []
   const rejected: string[] = []
   for (const [number, via] of [...found].toSorted(([left], [right]) => left - right)) {
-    const preloaded =
-      bundledEvidence !== undefined && number === target.pullRequest
-        ? { pullRequest: bundledEvidence.pullRequest, lastCommit: bundledEvidence.lastCommit }
-        : undefined
-    const bound = bindPullRequest(
-      reader,
-      checkout,
-      target,
-      number,
-      tip.sha,
-      preloaded,
-      commitPresent
-    )
+    const cached = evaluatedOverride?.number === number ? evaluatedOverride : undefined
+    const bound =
+      cached?.binding ??
+      bindPullRequest(reader, checkout, target, number, tip.sha, undefined, commitPresent)
     if (bound.kind === 'rejected') {
       rejected.push(bound.reason)
       continue
@@ -1221,7 +1239,7 @@ export const integrationFacts = (
     }
     if (via.every(seed => seed === 'sibling')) {
       const containment = (siblingSeeds.get(number) ?? []).map(commit =>
-        sourceContains(checkout, bound.label, bound.mergedHead, commit, commitPresent)
+        sourceContains(checkout, bound.label, bound.mergedHead, commit, commitPresent, isShallow)
       )
       if (!containment.some(proof => proof.kind === 'yes')) {
         const unproven = containment.filter(proof => proof.kind === 'unknown')
@@ -1239,16 +1257,21 @@ export const integrationFacts = (
     pullRequests.push({
       label: bound.label,
       seeds: via,
-      containsHead: sourceAncestry(checkout, target, bound, tip.sha, head, 'HEAD', commitPresent),
-      descendsFromBase: baseDescent(
-        checkout,
-        target,
-        bound,
-        tip.sha,
-        base,
-        input.allocatedAt,
-        commitPresent
-      ),
+      containsHead:
+        cached?.containsHead ??
+        sourceAncestry(checkout, target, bound, tip.sha, head, 'HEAD', commitPresent, isShallow),
+      descendsFromBase:
+        cached?.descendsFromBase ??
+        baseDescent(
+          checkout,
+          target,
+          bound,
+          tip.sha,
+          base,
+          input.allocatedAt,
+          commitPresent,
+          isShallow
+        ),
     })
   }
   if (found.size === 0 && unknown.length === 0)

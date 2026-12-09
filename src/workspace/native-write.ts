@@ -41,6 +41,7 @@ interface NativeWrite extends NativeWriteAdmission {
 export interface NativeWrites {
   readonly writeOperations: WriteOperations
   readonly editOperations: EditOperations
+  has(toolCallId: string): boolean
   admit(input: NativeWriteAdmission): Effect.Effect<void, NativeWriteRefused>
   finish(toolCallId: string): Effect.Effect<void>
   readonly settle: Effect.Effect<void>
@@ -100,7 +101,7 @@ export const makeNativeWrites = (options: {
         try: () => assertDestinationUnchanged(write.scope, write.destination),
         catch: cause => new NativeWriteRefused({ message: errorText(cause) }),
       })
-      const needsRecheck = write.lifecycle.kind === 'local' || write.started === undefined
+      const needsRecheck = write.lifecycle.kind !== 'local' && write.started === undefined
       if (write.lifecycle.kind === 'local') yield* write.lifecycle.validate
       else {
         write.started ??= yield* Effect.cached(
@@ -229,6 +230,7 @@ export const makeNativeWrites = (options: {
         writes.set(input.toolCallId, { ...input, identity })
         return Effect.void
       }),
+    has: toolCallId => writes.has(toolCallId),
     finish: toolCallId =>
       Effect.suspend(() => {
         const write = writes.get(toolCallId)
