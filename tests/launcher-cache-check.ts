@@ -181,6 +181,17 @@ try {
       './src/web/browser-owner.ts',
       ['@effect/platform-node/NodeServices', 'effect/process/ChildProcessSpawner'],
     ],
+    [
+      './src/launcher/session-modules.ts',
+      [
+        'workspace/command.ts',
+        'workspace/tool-execute.ts',
+        'work/runtime.ts',
+        'work/controller.ts',
+        'compaction/engine.ts',
+        'NodeChildProcessSpawner',
+      ],
+    ],
   ] as const) {
     const webIsolation = spawnSync(
       process.execPath,
@@ -192,12 +203,16 @@ try {
         const forbidden = ${JSON.stringify(forbidden)}
         registerHooks({
           resolve(specifier, context, nextResolve) {
+            const resolved = nextResolve(specifier, context)
             for (const entry of forbidden)
               assert.ok(
-                specifier !== entry && !specifier.startsWith(\`\${entry}/\`) && !specifier.includes(entry),
-                \`\${${JSON.stringify(webModule)}} must not eagerly load \${entry} (got \${specifier})\`
+                specifier !== entry &&
+                  !specifier.startsWith(\`\${entry}/\`) &&
+                  !specifier.includes(entry) &&
+                  !resolved.url.includes(entry),
+                \`\${${JSON.stringify(webModule)}} must not eagerly load \${entry} (got \${specifier} -> \${resolved.url})\`
               )
-            return nextResolve(specifier, context)
+            return resolved
           },
         })
         await import(${JSON.stringify(webModule)})`,

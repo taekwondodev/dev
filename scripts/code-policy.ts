@@ -41,6 +41,7 @@ const REPO_ROOT_IDENTIFIERS = new Set([
 const PI_SUBPATH_ALLOWLIST = new Set([
   'src/core/pi-runtime.ts',
   'src/compaction/background.ts',
+  'src/compaction/engine.ts',
   'src/launcher/runtime.ts',
   'src/launcher/repository-picker.ts',
   'src/launcher/codemode-output-limit.ts',
@@ -99,7 +100,7 @@ const EFFECT_BOUNDARY_ALLOWLIST = new Map<string, ReadonlySet<string>>([
       'src/workspace/evidence.ts',
       'src/workspace/git.ts',
       'src/workspace/shell.ts',
-      'src/workspace/tool.ts',
+      'src/workspace/tool-execute.ts',
     ]),
   ],
   [
@@ -115,7 +116,7 @@ const EFFECT_BOUNDARY_ALLOWLIST = new Map<string, ReadonlySet<string>>([
       'src/workspace/evidence.ts',
       'src/workspace/git.ts',
       'src/workspace/shell.ts',
-      'src/workspace/tool.ts',
+      'src/workspace/tool-execute.ts',
     ]),
   ],
 ])

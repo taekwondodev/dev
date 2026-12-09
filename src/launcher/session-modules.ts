@@ -1,4 +1,3 @@
-export { layer as nodeChildProcessSpawnerLayer } from '@effect/platform-node/NodeChildProcessSpawner'
 export {
   BACKGROUND_COMPACTION_EXTENSION,
   createBackgroundCompaction,

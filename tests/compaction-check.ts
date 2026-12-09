@@ -2503,6 +2503,61 @@ try {
     }
   )
 
+  await claim(
+    'mid-boundary lazy hydration never proposes an unvalidated compaction draft outside emitBoundary',
+    async () => {
+      let releaseBefore: (() => void) | undefined
+      let beforeEntered = false
+      const rig = await open({
+        before: api => {
+          api.on('agent_before_settle', async event => {
+            if (beforeEntered) return undefined
+            beforeEntered = true
+            await new Promise<void>(resolve => {
+              releaseBefore = resolve
+            })
+            return {
+              entries: [
+                ...event.entries,
+                {
+                  type: 'custom_message',
+                  customType: 'probe-boundary',
+                  content: 'X'.repeat(5000),
+                  display: false,
+                },
+              ],
+            }
+          })
+        },
+      })
+      try {
+        rig.tokens(114688)
+        const prompt = rig.session.prompt('cross advance window during unwrapped boundary')
+        const summary = await rig.summary()
+        summary.finish(10, 2, 'MID-BOUNDARY-SUMMARY')
+        await rig.ready()
+        assert.ok(releaseBefore !== undefined)
+        releaseBefore()
+        await prompt
+        const applied = await rig.applied()
+        assert.ok(applied.summary.includes('MID-BOUNDARY-SUMMARY'))
+        assert.equal(
+          rig.announcements.some(item => item.entryId === applied.id),
+          true,
+          'applied compaction must be announced through session_compact'
+        )
+        const ended = rig.observations().filter(event => event.kind === 'background-ended')
+        assert.equal(
+          ended.some(event => event.outcome.kind === 'discarded'),
+          false,
+          'committed compaction must never be falsely recorded as discarded'
+        )
+      } finally {
+        await rig.close()
+      }
+    }
+  )
+
   console.log(JSON.stringify({ checks: passed.length, claims: passed }))
 } finally {
   rmSync(fixture, { recursive: true, force: true })

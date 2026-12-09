@@ -1996,7 +1996,6 @@ const run = Effect.fnUntraced(function* (
     fenceRuntimeDisposal,
     keptConversationGuidance,
     makeWorkspaceHost,
-    nodeChildProcessSpawnerLayer,
     PublicationDestinations,
     sameConversation,
   } = sessionModules
@@ -2025,7 +2024,6 @@ const run = Effect.fnUntraced(function* (
   }
   const programStatus = makeLeadProgramStatus()
   const hostServices = PublicationDestinations.layer.pipe(
-    Layer.provideMerge(nodeChildProcessSpawnerLayer),
     Layer.provideMerge(Layer.mergeAll(NodeFileSystem.layer, NodePath.layer))
   )
   const workspaceHost = yield* makeWorkspaceHost({

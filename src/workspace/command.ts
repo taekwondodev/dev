@@ -1,28 +1,47 @@
-import { checkoutUseStage, pendingStage, releaseOnceStopped, terminalNextText } from './labels.ts'
+import {
+  checkoutUseStage,
+  describedHead,
+  headSubject,
+  headText,
+  pendingOperationText,
+  releaseOnceStopped,
+  SWEEP_MOMENT_TEXT,
+  terminalNextText,
+  verdictLabel,
+  type WorkspaceReport,
+} from './labels.ts'
 import { existsSync } from 'node:fs'
 import * as Effect from 'effect/Effect'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
-import { ago, displayPath, withoutControls } from '../core/display-text.ts'
+import { ago, displayPath } from '../core/display-text.ts'
 import { authorityPaths, taskArtifactsPath } from './authority-root.ts'
 import {
   isResumable,
   WorkspaceId,
   type CompletionVerdict,
   type PausedTask,
-  type SweepMoment,
   type SweepReceipt,
   type SweepRow,
   type TaskArtifactsResult,
   type WorkspaceAssessment,
   type WorkspaceConversation,
   type WorkspaceError,
-  type WorkspaceHead,
   type WorkspaceLifecycle,
   type WorkspaceReleaseResult,
   type WorkspaceSelection,
   type WorkspaceView,
 } from './domain.ts'
+
+export {
+  describedHead,
+  headSubject,
+  headText,
+  pendingOperationText,
+  SWEEP_MOMENT_TEXT,
+  verdictLabel,
+  type WorkspaceReport,
+} from './labels.ts'
 
 export type WorkspaceCommand =
   | { readonly kind: 'list' }
@@ -44,26 +63,6 @@ export const releaseRedirect = (command: ReleaseCommand): string =>
   command.kind === 'release'
     ? `Release runs only from a terminal. ${releaseOnceStopped(command.taskId)} Dev also checks the task's checkouts for cleanup at quit.`
     : `Release runs only from a terminal. ${releaseOnceStopped(undefined)}`
-
-export type WorkspaceReport =
-  | {
-      readonly kind: 'list'
-      readonly repositoryRoot: string
-      readonly current?: { readonly workspaceId: WorkspaceId; readonly effectiveCwd: string }
-      readonly artifacts?: string
-      readonly views: readonly WorkspaceView[]
-    }
-  | {
-      readonly kind: 'inspect'
-      readonly taskId: WorkspaceId
-      readonly artifacts?: string
-      readonly views: readonly WorkspaceView[]
-    }
-  | {
-      readonly kind: 'check'
-      readonly taskId: WorkspaceId
-      readonly assessments: readonly WorkspaceAssessment[]
-    }
 
 export interface WorkspaceCommandResult {
   readonly exitCode: 0 | 1 | 2
@@ -156,11 +155,6 @@ const sortedViews = (views: readonly WorkspaceView[]): WorkspaceView[] =>
       left.workspaceId.localeCompare(right.workspaceId)
   )
 
-export const pendingOperationText = ({ kind, stage }: WorkspaceView['pending'][number]): string => {
-  const name = kind === 'handoff' ? 'switch' : kind
-  return `${name === 'allocation' ? 'create' : name} (${pendingStage(stage)})`
-}
-
 const usesText = (view: WorkspaceView): string[] => {
   if (view.uses.length === 0) return ['  uses: none recorded']
   return view.uses.map(({ execution, id, access, stage, logsAvailable }) => {
@@ -175,28 +169,6 @@ const usesText = (view: WorkspaceView): string[] => {
     }
     return `  use ${id}: ${access}, ${checkoutUseStage(stage)}${attempt}${logs}`
   })
-}
-
-const SHORT_COMMIT = 12
-
-export const headText = (head: WorkspaceHead | undefined): string | undefined => {
-  if (head === undefined) return undefined
-  return head.kind === 'branch' ? head.name : `detached ${head.commit.slice(0, SHORT_COMMIT)}`
-}
-
-const SUBJECT_WIDTH = 60
-
-export const headSubject = (head: WorkspaceHead | undefined): string | undefined => {
-  if (head?.kind !== 'detached' || head.subject === undefined) return undefined
-  const characters = [...withoutControls(head.subject)]
-  return characters.length > SUBJECT_WIDTH
-    ? `${characters.slice(0, SUBJECT_WIDTH - 1).join('')}…`
-    : characters.join('')
-}
-
-export const describedHead = (head: WorkspaceHead | undefined): string | undefined => {
-  const subject = headSubject(head)
-  return subject === undefined ? headText(head) : `${headText(head)} (${subject})`
 }
 
 const viewText = (view: WorkspaceView, currentWorkspaceId?: string): string[] => [
@@ -329,11 +301,6 @@ const ROLE_TEXT: Record<CompletionVerdict['role'], string> = {
   agent: 'delegated agent worktree',
   detached: 'detached worktree',
 }
-export const verdictLabel = (verdict: CompletionVerdict): string =>
-  verdict.kind === 'finished'
-    ? `finished (${verdict.rule})`
-    : `retained (${verdict.retained === 'residue-unreadable' ? 'files-unreadable' : verdict.retained})`
-
 const verdictText = (verdict: CompletionVerdict): string =>
   `${verdictLabel(verdict)}: ${verdict.reason}`
 
@@ -486,11 +453,6 @@ export const sweepExitCode = (receipt: SweepReceipt): 0 | 1 =>
   )
     ? 0
     : 1
-
-export const SWEEP_MOMENT_TEXT: Record<SweepMoment, string> = {
-  quit: 'at quit',
-  allocation: 'before creating a worktree',
-}
 
 export const formatSweepReceipt = (receipt: SweepReceipt): string => {
   const moment = SWEEP_MOMENT_TEXT[receipt.moment]

@@ -10,7 +10,6 @@ import * as Schema from 'effect/Schema'
 import type * as Scope from 'effect/Scope'
 import * as Semaphore from 'effect/Semaphore'
 import * as Stream from 'effect/Stream'
-import type * as ChildProcessSpawner from 'effect/process/ChildProcessSpawner'
 import {
   closeSync,
   constants,
@@ -39,21 +38,7 @@ import type {
 import type { ReplacedSessionContext } from '../../node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/types.js'
 import { verbCompletions } from '../core/command-completions.ts'
 import { errorText } from '../core/error-text.ts'
-import {
-  exactId,
-  WorkspaceCommandError,
-  formatSweepReceipt,
-  isReleaseCommand,
-  notResumableText,
-  parseWorkspaceCommand,
-  pausedTaskQuestion,
-  resumableRowText,
-  resumableWorkspaces,
-  releaseRedirect,
-  runReadOnlyWorkspaceCommand,
-  type ResumeCandidate,
-  type WorkspaceCommandResult,
-} from './command.ts'
+import type { ResumeCandidate, WorkspaceCommandError, WorkspaceCommandResult } from './command.ts'
 import {
   HANDOFF_MESSAGE,
   blockedAccess,
@@ -571,11 +556,9 @@ const writeUnwrittenConversation = (
 
 export const makeWorkspaceHost = Effect.fnUntraced(function* (
   options: WorkspaceHostOptions
-): Effect.fn.Return<
-  WorkspaceHost,
-  never,
-  Scope.Scope | RepositoryRoot | PublicationDestinations | ChildProcessSpawner.ChildProcessSpawner
-> {
+): Effect.fn.Return<WorkspaceHost, never, Scope.Scope | RepositoryRoot | PublicationDestinations> {
+  let commandModule: Promise<typeof import('./command.ts')> | undefined
+  const loadCommand = () => Effect.promise(() => (commandModule ??= import('./command.ts')))
   resolveIdentityGit()
   const authority = options.lifecycle
   const repositoryRoot = yield* RepositoryRoot
@@ -781,24 +764,34 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
   const runDeferred = (effect: Effect.Effect<void>) =>
     runInBackground(Effect.yieldNow.pipe(Effect.andThen(effect)))
 
-  const showSweep = (receipt: SweepReceipt): void => {
-    if (currentApi === undefined || !currentContext?.hasUI) {
+  const showSweep = Effect.fnUntraced(function* (receipt: SweepReceipt) {
+    const api = currentApi
+    if (api === undefined || !currentContext?.hasUI) {
+      const { formatSweepReceipt } = yield* loadCommand()
       process.stderr.write(`${formatSweepReceipt(receipt)}\n`)
       return
     }
     const details: SweepDetails = { kind: 'sweep', receipt }
     const content = sweepText(receipt)
-    try {
-      if (content === undefined) currentApi.appendEntry(RECEIPT_ENTRY, details)
-      else
-        currentApi.sendMessage(
-          { customType: WORKSPACE_MESSAGE, content, display: true, details },
-          { triggerTurn: false }
-        )
-    } catch {
+    const sent = yield* Effect.try({
+      try: () => {
+        if (content === undefined) api.appendEntry(RECEIPT_ENTRY, details)
+        else
+          api.sendMessage(
+            { customType: WORKSPACE_MESSAGE, content, display: true, details },
+            { triggerTurn: false }
+          )
+      },
+      catch: () => 'failed' as const,
+    }).pipe(
+      Effect.as(true),
+      Effect.orElseSucceed(() => false)
+    )
+    if (!sent) {
+      const { formatSweepReceipt } = yield* loadCommand()
       process.stderr.write(`${formatSweepReceipt(receipt)}\n`)
     }
-  }
+  })
   const showRefusal = (refusal: RefusalDetails): void => {
     const plain = `Dev could not verify checkout access: ${refusal.reason}. ${refusal.endedTurn ? 'The turn ended' : 'The command did not run'}; ${refusal.next}`
     if (currentApi === undefined || !currentContext?.hasUI) {
@@ -815,9 +808,7 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
   const followSweeps = (attachment: WorkspaceAttachment): void => {
     if (followedSweeps.has(attachment)) return
     followedSweeps.add(attachment)
-    runInBackground(
-      Stream.runForEach(attachment.sweeps, receipt => Effect.sync(() => showSweep(receipt)))
-    )
+    runInBackground(Stream.runForEach(attachment.sweeps, showSweep))
   }
   followSweeps(options.attachment)
 
@@ -1176,6 +1167,7 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     let admitted = yield* attachment.authorizeWriter(operation, { kind: 'ask' })
     while (admitted.kind === 'paused') {
       const { task } = admitted
+      const { pausedTaskQuestion } = yield* loadCommand()
       const question = pausedTaskQuestion(task, yield* Clock.currentTimeMillis)
       const choice = yield* piCall(() =>
         context.ui.select(question.title, [question.continueHere, question.separately])
@@ -1912,6 +1904,7 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     binding: WorkspaceBinding,
     context: ExtensionCommandContext
   ): Effect.fn.Return<ResumeCandidate | string | undefined, WorkspaceError> {
+    const { notResumableText, resumableRowText, resumableWorkspaces } = yield* loadCommand()
     let candidates: readonly ResumeCandidate[]
     if (taskId === undefined) {
       if (!context.hasUI)
@@ -1955,9 +1948,10 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     args: readonly string[],
     context: ExtensionCommandContext
   ): Effect.fn.Return<void, WorkspaceCommandError> {
+    const { exactId, WorkspaceCommandError: CommandError } = yield* loadCommand()
     const say = (text: string): void => display(api, context, { text })
     if (args.length > 1)
-      return yield* new WorkspaceCommandError({
+      return yield* new CommandError({
         message: 'Usage: /workspace resume [task-id]',
         exitCode: 2,
       })
@@ -1997,6 +1991,12 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     function* (api: ExtensionAPI, args: string, context: ExtensionCommandContext) {
       const tokens = args.trim() ? args.trim().split(/\s+/) : []
       if (tokens[0] === 'resume') return yield* resumeCommand(api, tokens.slice(1), context)
+      const {
+        isReleaseCommand,
+        parseWorkspaceCommand,
+        releaseRedirect,
+        runReadOnlyWorkspaceCommand,
+      } = yield* loadCommand()
       const command = yield* parseWorkspaceCommand(tokens)
       if (isReleaseCommand(command)) {
         display(api, context, {

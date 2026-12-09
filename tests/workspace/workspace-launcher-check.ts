@@ -1706,13 +1706,15 @@ try {
         import { registerHooks } from 'node:module';
         registerHooks({
           resolve(specifier, context, nextResolve) {
+            const resolved = nextResolve(specifier, context)
             assert.notEqual(specifier, 'node:sqlite', 'warm runtime lease must not load node:sqlite');
             assert.ok(
               !specifier.endsWith('/workspace/authority.ts') &&
-                specifier !== '../workspace/authority.ts',
-              'warm runtime lease must not load workspace-authority: ' + specifier
+                specifier !== '../workspace/authority.ts' &&
+                !resolved.url.endsWith('/src/workspace/authority.ts'),
+              'warm runtime lease must not load workspace/authority.ts: ' + resolved.url
             );
-            return nextResolve(specifier, context);
+            return resolved;
           },
         });`
       const warmLeaseProbe = spawnSync(

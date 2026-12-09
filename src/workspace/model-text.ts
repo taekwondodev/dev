@@ -1,11 +1,12 @@
-import { agentNextText, checkoutUseStage } from './labels.ts'
 import {
+  agentNextText,
+  checkoutUseStage,
   describedHead,
   pendingOperationText,
   SWEEP_MOMENT_TEXT,
   verdictLabel,
   type WorkspaceReport,
-} from './command.ts'
+} from './labels.ts'
 import type {
   SweepReceipt,
   SweepRow,
