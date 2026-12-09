@@ -7,7 +7,7 @@ import {
   decodeAttemptRecord,
   type WorkSnapshot,
   type WorkViewState,
-} from '../../src/work-domain.ts'
+} from '../../src/work/domain.ts'
 import {
   decodeWorkView,
   emptyWorkView,
@@ -17,7 +17,7 @@ import {
   type SnapshotFetchResult,
   type ViewClock,
   type WorkView,
-} from '../../src/work-view.ts'
+} from '../../src/work/view.ts'
 import { makeClaims } from '../workspace/workspace-check-support.ts'
 
 const { claim, passed } = makeClaims()

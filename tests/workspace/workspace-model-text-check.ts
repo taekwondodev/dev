@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
-import type { WorkspaceReport } from '../../src/workspace-command.ts'
+import type { WorkspaceReport } from '../../src/workspace/command.ts'
 import type {
   SweepReceipt,
   WorkspaceAssessment,
   WorkspaceView,
-} from '../../src/workspace-domain.ts'
-import { reportText, sweepText } from '../../src/workspace-model-text.ts'
+} from '../../src/workspace/domain.ts'
+import { reportText, sweepText } from '../../src/workspace/model-text.ts'
 import { makeClaims } from './workspace-check-support.ts'
 import { fixtureId } from './workspace-host-fixture-shapes.ts'
 

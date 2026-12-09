@@ -10,9 +10,9 @@ import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
 import * as Schema from 'effect/Schema'
 import * as Scope from 'effect/Scope'
-import { makeWebReader } from '../../src/web-reader.ts'
-import { ReadUrlResultSchema } from '../../src/web-extension.ts'
-import { CHROME_EXECUTABLES, findChrome } from '../../src/web-profile.ts'
+import { makeWebReader } from '../../src/web/reader.ts'
+import { ReadUrlResultSchema } from '../../src/web/extension.ts'
+import { CHROME_EXECUTABLES, findChrome } from '../../src/web/profile.ts'
 import {
   assertCopyReleased,
   chromeRunningOn,

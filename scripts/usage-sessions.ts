@@ -5,7 +5,7 @@ import {
   decodeCompactionObservation,
   decodePreparationId,
   type CompactionObservation,
-} from '../src/compaction-observation.ts'
+} from '../src/compaction/observation.ts'
 import * as DateTime from 'effect/DateTime'
 import * as Effect from 'effect/Effect'
 import * as FileSystem from 'effect/FileSystem'
@@ -13,7 +13,7 @@ import * as Option from 'effect/Option'
 import * as Predicate from 'effect/Predicate'
 import * as Schema from 'effect/Schema'
 import * as Stream from 'effect/Stream'
-import { publicUrl } from '../src/work-child-activity.ts'
+import { publicUrl } from '../src/work/child-activity.ts'
 
 const TokenCount = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0))
 

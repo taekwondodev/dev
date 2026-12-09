@@ -4,17 +4,17 @@ import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as NodeServices from '@effect/platform-node/NodeServices'
 import * as Effect from 'effect/Effect'
-import { displayPath } from '../../src/display-text.ts'
-import { findRepositories } from '../../src/repository-picker.ts'
+import { displayPath } from '../../src/core/display-text.ts'
+import { findRepositories } from '../../src/launcher/repository-picker.ts'
 import {
   pausedTaskQuestion,
   resumableRowText,
   resumableWorkspaces,
   resumeCandidates,
-} from '../../src/workspace-command.ts'
-import { assessWorkspace } from '../../src/workspace-inspect.ts'
-import { agentNextText, terminalNextText } from '../../src/workspace-labels.ts'
-import type { WorkspaceView } from '../../src/workspace-domain.ts'
+} from '../../src/workspace/command.ts'
+import { assessWorkspace } from '../../src/workspace/inspect.ts'
+import { agentNextText, terminalNextText } from '../../src/workspace/labels.ts'
+import type { WorkspaceView } from '../../src/workspace/domain.ts'
 import { makeClaims } from './workspace-check-support.ts'
 import { fixtureId } from './workspace-host-fixture-shapes.ts'
 

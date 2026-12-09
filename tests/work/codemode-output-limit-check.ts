@@ -7,7 +7,7 @@ import {
   type ParseCodemodeSource,
   withOutputLimit,
   withRecoveryHint,
-} from '../../src/codemode-output-limit.ts'
+} from '../../src/launcher/codemode-output-limit.ts'
 import { loadInstalledPi, makeClaims } from '../workspace/workspace-check-support.ts'
 
 const { claim, passed } = makeClaims()

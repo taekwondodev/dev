@@ -5,25 +5,25 @@ import { join } from 'node:path'
 import type * as Pi from '@earendil-works/pi-coding-agent'
 import * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
-import { executeWork } from '../../src/work-actions.ts'
+import { executeWork } from '../../src/work/actions.ts'
 import {
   asAttemptId,
   AttemptFactsSchema,
   AttemptOutcomeSchema,
   type AttemptView,
-} from '../../src/work-domain.ts'
-import { classifyWriteDestination } from '../../src/workspace-paths.ts'
+} from '../../src/work/domain.ts'
+import { classifyWriteDestination } from '../../src/workspace/paths.ts'
 import {
   coordinate,
   coordinatorWaitGuard,
   type CoordinatorLink,
-} from '../../src/work-child-coordination.ts'
-import { trackOutcomeAttempts } from '../../src/work-protocol.ts'
-import { WorkspaceError, type WorkspaceAttachment } from '../../src/workspace-domain.ts'
+} from '../../src/work/child-coordination.ts'
+import { trackOutcomeAttempts } from '../../src/work/protocol.ts'
+import { WorkspaceError, type WorkspaceAttachment } from '../../src/workspace/domain.ts'
 import { loadInstalledPi, makeClaims, toolCall } from '../workspace/workspace-check-support.ts'
 import { waitFor } from '../wait.ts'
 import { assertStatus, openWorkFixture, script, settled } from './work-check-support.ts'
-import { CHROME_EXECUTABLES, findChrome } from '../../src/web-profile.ts'
+import { CHROME_EXECUTABLES, findChrome } from '../../src/web/profile.ts'
 import { makeChromeSource, ownerExited, selectOwnerFixture } from '../web/chrome-fixture.ts'
 import { CHILD_EFFORT, CHILD_MODEL, USAGE_MARKER } from './work-child-model.ts'
 

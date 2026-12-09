@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { setImmediate as nextMacrotask } from 'node:timers/promises'
 import type { ProgramStatus } from '../../node_modules/@earendil-works/pi-tui/dist/index.js'
-import { makeLeadProgramStatus, type RestingState } from '../../src/program-status.ts'
+import { makeLeadProgramStatus, type RestingState } from '../../src/core/program-status.ts'
 import { makeClaims } from '../workspace/workspace-check-support.ts'
 
 const { claim, passed } = makeClaims()

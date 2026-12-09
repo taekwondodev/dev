@@ -19,19 +19,19 @@ import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import * as Effect from 'effect/Effect'
 import * as ManagedRuntime from 'effect/ManagedRuntime'
-import { workOwnerLayer } from '../../src/work-controller.ts'
-import { classifyWriteDestination } from '../../src/workspace-paths.ts'
+import { workOwnerLayer } from '../../src/work/controller.ts'
+import { classifyWriteDestination } from '../../src/workspace/paths.ts'
 import { deferred, makeClaims, ownerEffect } from './workspace-check-support.ts'
 import { waitUntil, within } from '../wait.ts'
 import { openLifecycle, openShell } from './workspace-test-lifecycle.ts'
-import { makeNativeWrites } from '../../src/workspace-native-write.ts'
+import { makeNativeWrites } from '../../src/workspace/native-write.ts'
 import {
   WorkspaceError,
   type WorkspaceAttachment,
   type WorkspaceExecutionFact,
   type WorkspaceView,
-} from '../../src/workspace-domain.ts'
-import type { AttemptView } from '../../src/work-domain.ts'
+} from '../../src/workspace/domain.ts'
+import type { AttemptView } from '../../src/work/domain.ts'
 
 const exec = promisify(execFile)
 const median = (samples: readonly number[]) =>

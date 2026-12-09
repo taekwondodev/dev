@@ -27,9 +27,9 @@ import type {
   UserBashEventResult,
 } from '../../node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/types.js'
 import type { AgentSessionRuntime } from '../../node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session-runtime.js'
-import { errorText } from '../../src/error-text.ts'
-import { WorkResultSchema } from '../../src/work-domain.ts'
-import { childWorkspaceExtension } from '../../src/work-child-workspace.ts'
+import { errorText } from '../../src/core/error-text.ts'
+import { WorkResultSchema } from '../../src/work/domain.ts'
+import { childWorkspaceExtension } from '../../src/work/child-workspace.ts'
 import {
   WorkspaceError,
   type WorkspaceAttachment,
@@ -47,9 +47,9 @@ import {
   type WorkspaceOperation,
   type WorkspaceSelection,
   type WorkspaceView,
-} from '../../src/workspace-domain.ts'
-import { canonicalConversationFile, classifyWriteDestination } from '../../src/workspace-paths.ts'
-import { makeNativeWrites } from '../../src/workspace-native-write.ts'
+} from '../../src/workspace/domain.ts'
+import { canonicalConversationFile, classifyWriteDestination } from '../../src/workspace/paths.ts'
+import { makeNativeWrites } from '../../src/workspace/native-write.ts'
 import {
   deferred,
   emitReply,

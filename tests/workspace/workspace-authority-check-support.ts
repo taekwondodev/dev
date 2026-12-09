@@ -7,7 +7,7 @@ import {
   WorkspaceError,
   type WorkspaceExecution,
   type WorkspaceGrant,
-} from '../../src/workspace-domain.ts'
+} from '../../src/workspace/domain.ts'
 import { makeClaims } from './workspace-check-support.ts'
 import type { TestAttachment, TestLifecycle } from './workspace-test-lifecycle.ts'
 
@@ -83,7 +83,7 @@ export const resolveDefaultRoot = (
   cwd: string,
   env: Readonly<Record<string, string>>
 ): string => {
-  const resolver = new URL('src/workspace-authority-root.ts', installation).href
+  const resolver = new URL('src/workspace/authority-root.ts', installation).href
   const result = spawnSync(
     process.execPath,
     [

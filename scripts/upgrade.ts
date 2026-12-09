@@ -8,15 +8,15 @@ import * as Layer from 'effect/Layer'
 import * as Option from 'effect/Option'
 import * as Predicate from 'effect/Predicate'
 import * as Schema from 'effect/Schema'
-import { errorText } from '../src/error-text.ts'
-import { resolvePiPackage } from '../src/pi-runtime.ts'
-import { WorkspaceAuthority } from '../src/workspace-authority.ts'
-import { defaultAuthorityRoot } from '../src/workspace-authority-root.ts'
+import { errorText } from '../src/core/error-text.ts'
+import { resolvePiPackage } from '../src/core/pi-runtime.ts'
+import { WorkspaceAuthority } from '../src/workspace/authority.ts'
+import { defaultAuthorityRoot } from '../src/workspace/authority-root.ts'
 import {
   claimUpgradeWorktree,
   upgradeBranch,
   type UpgradeWorktreeClaim,
-} from '../src/workspace-upgrade.ts'
+} from '../src/workspace/upgrade.ts'
 import { checkout, git, npmInstallFlags, run, streamed, upgradeHome } from './checkout.ts'
 import { type AuditSummary, auditAt, auditRow } from './npm-audit.ts'
 import { PiVersion } from './pi-pin.ts'

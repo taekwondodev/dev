@@ -35,15 +35,15 @@ import {
   ownerPublished,
   selectOwnerFixture,
 } from './chrome-fixture.ts'
-import { CHROME_EXECUTABLES, findChrome, makeBrowserProfileOwner } from '../../src/web-profile.ts'
-import { makeBrowserAdmin, makeRenderSubrequestPolicy } from '../../src/web-browser-owner.ts'
+import { CHROME_EXECUTABLES, findChrome, makeBrowserProfileOwner } from '../../src/web/profile.ts'
+import { makeBrowserAdmin, makeRenderSubrequestPolicy } from '../../src/web/browser-owner.ts'
 import {
   BrowserError,
   launchChrome,
   makeRenderHost,
   type CdpClient,
-} from '../../src/web-browser.ts'
-import { makeWebReader, type ReadOutcome, type WebReader } from '../../src/web-reader.ts'
+} from '../../src/web/browser.ts'
+import { makeWebReader, type ReadOutcome, type WebReader } from '../../src/web/reader.ts'
 import {
   fetchPublic,
   isPublicAddress,
@@ -51,16 +51,16 @@ import {
   validateUrl,
   WebNetworkError,
   type AddressResolver,
-} from '../../src/web-network.ts'
-import { sliceDocument } from '../../src/web-documents.ts'
+} from '../../src/web/network.ts'
+import { sliceDocument } from '../../src/web/documents.ts'
 import {
   extractHtml,
   extractMarkdown,
   extractText,
   loadDom,
   type Extracted,
-} from '../../src/web-extract.ts'
-import { toResult, toText } from '../../src/web-extension.ts'
+} from '../../src/web/extract.ts'
+import { toResult, toText } from '../../src/web/extension.ts'
 
 const fixture = realpathSync(mkdtempSync(join(tmpdir(), 'dev-web-read-')))
 const dataHome = join(fixture, 'data')

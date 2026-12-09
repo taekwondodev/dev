@@ -15,8 +15,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import * as Effect from 'effect/Effect'
-import { native, type DevNative } from '../../src/native.ts'
-import { createReviewGitTool, makeChildProcessTracker } from '../../src/pi-child.ts'
+import { native, type DevNative } from '../../src/core/native.ts'
+import { createReviewGitTool, makeChildProcessTracker } from '../../src/work/pi-child.ts'
 import { makeClaims } from '../workspace/workspace-check-support.ts'
 
 const { claim, passed } = makeClaims()
@@ -292,7 +292,7 @@ try {
       for (const name of readdirSync(join(checkout, 'node_modules')))
         if (name !== '@earendil-works' && !name.startsWith('.'))
           symlinkSync(join(checkout, 'node_modules', name), join(copy, 'node_modules', name))
-      const entry = pathToFileURL(join(copy, 'src', 'pi-child.ts')).href
+      const entry = pathToFileURL(join(copy, 'src', 'work', 'pi-child.ts')).href
       const loaded = spawnSync(
         process.execPath,
         ['--input-type=module', '--eval', `await import(${JSON.stringify(entry)})`],

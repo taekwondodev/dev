@@ -11,27 +11,27 @@ import {
   type SweepReceipt,
   type WorkspaceExecution,
   type WorkspaceId,
-} from '../../src/workspace-domain.ts'
-import { WorkspaceAuthority, inDb } from '../../src/workspace-authority.ts'
-import { sweepExitCode } from '../../src/workspace-command.ts'
-import { makeGitHubReader, type GitHubReader } from '../../src/workspace-evidence.ts'
-import { acquirePathGates, releaseGates } from '../../src/workspace-gates.ts'
+} from '../../src/workspace/domain.ts'
+import { WorkspaceAuthority, inDb } from '../../src/workspace/authority.ts'
+import { sweepExitCode } from '../../src/workspace/command.ts'
+import { makeGitHubReader, type GitHubReader } from '../../src/workspace/evidence.ts'
+import { acquirePathGates, releaseGates } from '../../src/workspace/gates.ts'
 import {
   getReservation,
   getWorkspace,
   putOperation,
   startedRelease,
-} from '../../src/workspace-records.ts'
+} from '../../src/workspace/records.ts'
 import {
   checkTask,
   sweepDeadline,
   sweepRepositoryAtClose,
   type EvidenceReaders,
-} from '../../src/workspace-release.ts'
-import { newId } from '../../src/workspace-platform.ts'
-import { makeNativeWrites } from '../../src/workspace-native-write.ts'
-import { classifyWriteDestination } from '../../src/workspace-paths.ts'
-import { observeFamily, processTable } from '../../src/process-family.ts'
+} from '../../src/workspace/release.ts'
+import { newId } from '../../src/workspace/platform.ts'
+import { makeNativeWrites } from '../../src/workspace/native-write.ts'
+import { classifyWriteDestination } from '../../src/workspace/paths.ts'
+import { observeFamily, processTable } from '../../src/core/process-family.ts'
 import { verdictName } from './workspace-completion-fixtures.ts'
 import { makeClaims } from './workspace-check-support.ts'
 import {

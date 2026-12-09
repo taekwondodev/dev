@@ -10,5 +10,5 @@ const defaultCache =
 enableCompileCache(defaultCache)
 process.env.DEV_CODING_AGENT = 'true'
 
-const { runCli } = await import('./launcher-cli.ts')
+const { runCli } = await import('./launcher/cli.ts')
 await runCli(process.argv.slice(2))
