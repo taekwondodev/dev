@@ -20,13 +20,13 @@ import {
   type WorkspaceExecutionFact,
   type WorkspaceGrant,
   type WorkspaceOperation,
-} from '../../src/workspace-domain.ts'
-import { unsupportedAuthorityStorage, WorkspaceAuthority } from '../../src/workspace-authority.ts'
-import { canonicalGitWorkspace } from '../../src/workspace-git.ts'
-import { authorityPaths } from '../../src/workspace-authority-root.ts'
-import { acquirePathGates, acquireStructureGate, releaseGates } from '../../src/workspace-gates.ts'
-import { transaction } from '../../src/workspace-sqlite.ts'
-import { native } from '../../src/native.ts'
+} from '../../src/workspace/domain.ts'
+import { unsupportedAuthorityStorage, WorkspaceAuthority } from '../../src/workspace/authority.ts'
+import { canonicalGitWorkspace } from '../../src/workspace/git.ts'
+import { authorityPaths } from '../../src/workspace/authority-root.ts'
+import { acquirePathGates, acquireStructureGate, releaseGates } from '../../src/workspace/gates.ts'
+import { transaction } from '../../src/workspace/sqlite.ts'
+import { native } from '../../src/core/native.ts'
 import { equalWith } from './workspace-check-support.ts'
 import { faultInjector, openLifecycle, type TestAttachment } from './workspace-test-lifecycle.ts'
 import {
@@ -2393,9 +2393,9 @@ try {
       const paths = authorityPaths(gateRoot)
       mkdirSync(paths.gates, { recursive: true, mode: 0o700 })
       const repoId =
-        '00000000-0000-4000-8000-000000000099' as import('../../src/workspace-domain.ts').WorkspaceId
+        '00000000-0000-4000-8000-000000000099' as import('../../src/workspace/domain.ts').WorkspaceId
       const otherRepoId =
-        '00000000-0000-4000-8000-000000000098' as import('../../src/workspace-domain.ts').WorkspaceId
+        '00000000-0000-4000-8000-000000000098' as import('../../src/workspace/domain.ts').WorkspaceId
       const pathGates = acquirePathGates(paths, repo, 'writer')
       try {
         assert.throws(

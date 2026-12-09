@@ -9,11 +9,13 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { readPreExistingResidue } from '../../src/workspace/evidence.ts'
 import {
   assertManagedCheckoutSupported,
   assertUnfilteredIndex,
@@ -27,7 +29,7 @@ import {
   symbolicBranch,
   workspaceHeadsFor,
   worktreeStatus,
-} from '../../src/workspace-git.ts'
+} from '../../src/workspace/git.ts'
 import { makeClaims } from './workspace-check-support.ts'
 import { openLifecycle } from './workspace-test-lifecycle.ts'
 import { holdsFor, waitUntil } from '../wait.ts'
@@ -350,16 +352,30 @@ try {
         assert.throws(() => resolveIsolatePlan(branchWs, { newBranch: bad }), /Invalid newBranch/)
       }
 
+      writeFileSync(join(featureRepo, '.gitignore'), 'ignored/\npartial/*\n!partial/keep.txt\n')
+      runSystemGit(featureRepo, 'add', '.gitignore')
+      runSystemGit(featureRepo, 'commit', '--quiet', '-m', 'ignore-rules')
       writeFileSync(join(featureRepo, 'nested', 'dir', 'a.txt'), 'edited\n')
       writeFileSync(join(featureRepo, 'untracked.txt'), 'u\n')
       mkdirSync(join(featureRepo, 'ignored'), { recursive: true })
       writeFileSync(join(featureRepo, 'ignored', 'cache.bin'), 'i\n')
+      mkdirSync(join(featureRepo, 'partial'), { recursive: true })
+      writeFileSync(join(featureRepo, 'partial', 'drop.txt'), 'd\n')
+      writeFileSync(join(featureRepo, 'partial', 'keep.txt'), 'k\n')
       mkdirSync(join(featureRepo, 'subrepo'), { recursive: true })
       runSystemGit(join(featureRepo, 'subrepo'), 'init', '--quiet', '-b', 'main')
       const status = worktreeStatus(featureRepo)
       assert.deepEqual(status.tracked, [{ path: 'nested/dir/a.txt', kind: 'changed' }])
-      assert.deepEqual([...status.untracked].toSorted(), ['subrepo/', 'untracked.txt'])
-      assert.deepEqual(status.ignored, ['ignored/cache.bin'])
+      assert.deepEqual([...status.untracked].toSorted(), [
+        'partial/keep.txt',
+        'subrepo/',
+        'untracked.txt',
+      ])
+      assert.deepEqual([...status.ignored].toSorted(), ['ignored/cache.bin', 'partial/drop.txt'])
+      const withoutIgnored = worktreeStatus(featureRepo, { includeIgnored: false })
+      assert.deepEqual(withoutIgnored.tracked, status.tracked)
+      assert.deepEqual(withoutIgnored.untracked, status.untracked)
+      assert.deepEqual(withoutIgnored.ignored, [])
 
       const fastGitDir = join(sandbox, 'fast-git')
       const fastGitLog = join(sandbox, 'fast-git.log')
@@ -441,6 +457,74 @@ try {
           beforeCleanRecheck,
           'removing external attribute sources restores the fast path'
         )
+
+        const statusLinesBefore = existsSync(fastGitLog)
+          ? readFileSync(fastGitLog, 'utf8')
+              .split('\n')
+              .filter(line => line.includes(' status '))
+          : []
+        const residue = readPreExistingResidue(featureRepo, branchWs.commonPath)
+        assert.deepEqual(residue.tracked, [{ path: 'nested/dir/a.txt', kind: 'changed' }])
+        assert.deepEqual([...residue.untracked].toSorted(), [
+          'partial/keep.txt',
+          'subrepo/',
+          'untracked.txt',
+        ])
+        const statusLinesAfter = readFileSync(fastGitLog, 'utf8')
+          .split('\n')
+          .filter(line => line.includes(' status '))
+        const addedStatusLines = statusLinesAfter.slice(statusLinesBefore.length)
+        assert.equal(addedStatusLines.length, 1, JSON.stringify(addedStatusLines))
+        assert.ok(
+          addedStatusLines[0]?.includes('--ignored=no') === true &&
+            addedStatusLines[0]?.includes('--ignored=traditional') === false,
+          addedStatusLines[0]
+        )
+
+        writeFileSync(nestedAttr, '*.txt filter=tripwire\n')
+        assert.throws(() => readPreExistingResidue(featureRepo, branchWs.commonPath), /filter/)
+        rmSync(nestedAttr)
+
+        const submoduleHead = runSystemGit(featureRepo, 'rev-parse', 'HEAD')
+        runSystemGit(
+          featureRepo,
+          'update-index',
+          '--add',
+          '--cacheinfo',
+          `160000,${submoduleHead},tracked-sub`
+        )
+        assert.throws(
+          () => readPreExistingResidue(featureRepo, branchWs.commonPath),
+          /Cannot inspect tracked entry tracked-sub: nested-repository/
+        )
+        runSystemGit(featureRepo, 'reset', '--quiet', 'HEAD', '--', 'tracked-sub')
+
+        const lockedIgnoredDir = join(featureRepo, 'ignored', 'unreadable-dir')
+        mkdirSync(lockedIgnoredDir)
+        writeFileSync(join(lockedIgnoredDir, 'secret.bin'), 'x\n')
+        chmodSync(lockedIgnoredDir, 0o000)
+        try {
+          const withLockedIgnored = readPreExistingResidue(featureRepo, branchWs.commonPath)
+          assert.deepEqual(withLockedIgnored.tracked, [
+            { path: 'nested/dir/a.txt', kind: 'changed' },
+          ])
+        } finally {
+          chmodSync(lockedIgnoredDir, 0o700)
+          rmSync(lockedIgnoredDir, { recursive: true, force: true })
+        }
+
+        const outsideDir = join(sandbox, 'outside-tracked')
+        mkdirSync(outsideDir)
+        writeFileSync(join(outsideDir, 'a.txt'), 'external\n')
+        rmSync(join(featureRepo, 'nested', 'dir'), { recursive: true })
+        symlinkSync(outsideDir, join(featureRepo, 'nested', 'dir'))
+        assert.throws(
+          () => readPreExistingResidue(featureRepo, branchWs.commonPath),
+          /Cannot inspect tracked entry/
+        )
+        rmSync(join(featureRepo, 'nested', 'dir'))
+        mkdirSync(join(featureRepo, 'nested', 'dir'), { recursive: true })
+        writeFileSync(join(featureRepo, 'nested', 'dir', 'a.txt'), 'edited\n')
       } finally {
         for (const [key, value] of Object.entries(savedEnv)) {
           if (value === undefined) delete process.env[key]

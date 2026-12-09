@@ -10,9 +10,9 @@ import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
 import * as Schema from 'effect/Schema'
 import * as Scope from 'effect/Scope'
-import { makeWebReader } from '../../src/web-reader.ts'
-import { ReadUrlResultSchema } from '../../src/web-extension.ts'
-import { CHROME_EXECUTABLES, findChrome } from '../../src/web-profile.ts'
+import { makeWebReader } from '../../src/web/reader.ts'
+import { ReadUrlResultSchema } from '../../src/web/extension.ts'
+import { CHROME_EXECUTABLES, findChrome } from '../../src/web/profile.ts'
 import {
   assertCopyReleased,
   chromeRunningOn,
@@ -32,7 +32,7 @@ import {
   type ScriptedContent,
 } from '../workspace/workspace-check-support.ts'
 import { openLifecycle } from '../workspace/workspace-test-lifecycle.ts'
-import type { WorkRemote } from '../../src/work-domain.ts'
+import type { WorkRemote } from '../../src/work/domain.ts'
 
 const { pi, packageInfo, importFromPi } = await loadInstalledPi()
 const fixture = realpathSync(mkdtempSync(join(tmpdir(), 'dev-web-host-')))

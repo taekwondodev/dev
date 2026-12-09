@@ -9,9 +9,9 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { createProviderExtensionForwarder } from '../../src/launcher-runtime.ts'
-import { prioritizeSkills } from '../../src/profiles.ts'
-import { INTEGRATED_CHILD_TOOLS, READ_ONLY_CHILD_TOOLS } from '../../src/work-domain.ts'
+import { createProviderExtensionForwarder } from '../../src/launcher/runtime.ts'
+import { prioritizeSkills } from '../../src/launcher/profiles.ts'
+import { INTEGRATED_CHILD_TOOLS, READ_ONLY_CHILD_TOOLS } from '../../src/work/domain.ts'
 import { loadInstalledPi, makeClaims, toolCall } from '../workspace/workspace-check-support.ts'
 import { assertStatus, openWorkFixture, script } from './work-check-support.ts'
 

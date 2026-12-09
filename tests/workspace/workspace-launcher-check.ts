@@ -26,8 +26,8 @@ import type * as Pi from '@earendil-works/pi-coding-agent'
 import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
 import * as Scope from 'effect/Scope'
-import { LAUNCHER_CLI_ITEMS } from '../../src/launcher-cli.ts'
-import { acquireMaintenance, acquireRuntime } from '../../src/runtime-coordination.ts'
+import { LAUNCHER_CLI_ITEMS } from '../../src/launcher/cli.ts'
+import { acquireMaintenance, acquireRuntime } from '../../src/core/runtime-coordination.ts'
 import { loadInstalledPi, makeClaims } from './workspace-check-support.ts'
 import { bundledWorkerUrl, openLifecycle } from './workspace-test-lifecycle.ts'
 
@@ -183,9 +183,9 @@ try {
 
   const workerOverride = bundledWorkerUrl()?.href
   const driverPrelude = `
-    import { launch } from ${JSON.stringify(new URL('../../src/launcher-runtime.ts', import.meta.url).href)}
-    import { WorkspaceError } from ${JSON.stringify(new URL('../../src/workspace-domain.ts', import.meta.url).href)}
-    import { makeWorkspaceLifecycle } from ${JSON.stringify(new URL('../../src/workspace-lifecycle.ts', import.meta.url).href)}
+    import { launch } from ${JSON.stringify(new URL('../../src/launcher/runtime.ts', import.meta.url).href)}
+    import { WorkspaceError } from ${JSON.stringify(new URL('../../src/workspace/domain.ts', import.meta.url).href)}
+    import { makeWorkspaceLifecycle } from ${JSON.stringify(new URL('../../src/workspace/lifecycle.ts', import.meta.url).href)}
     const bundledWorker = ${JSON.stringify(workerOverride ?? null)}
     const stopAfterAttach = lifecycle => ({
       ...lifecycle,
@@ -1435,7 +1435,7 @@ try {
   await claim(
     'dev --help exits 0 with a usage that names every launcher CLI option and command; an undefined option, a stray argument and a value option without its value are refused naming the argument; none of them resolves a data home',
     async () => {
-      const runtimeSource = readFileSync(join(devRoot, 'src', 'launcher-runtime.ts'), 'utf8')
+      const runtimeSource = readFileSync(join(devRoot, 'src', 'launcher', 'runtime.ts'), 'utf8')
       const parsedOptions = [
         ...new Set(
           Array.from(runtimeSource.matchAll(/arg === '(--[a-z-]+|[a-z][a-z-]+)'/g), m => m[1]!)
@@ -1705,12 +1705,15 @@ try {
         import { registerHooks } from 'node:module';
         registerHooks({
           resolve(specifier, context, nextResolve) {
+            const resolved = nextResolve(specifier, context)
             assert.notEqual(specifier, 'node:sqlite', 'warm runtime lease must not load node:sqlite');
             assert.ok(
-              !specifier.endsWith('/workspace-authority.ts') && specifier !== './workspace-authority.ts',
-              'warm runtime lease must not load workspace-authority: ' + specifier
+              !specifier.endsWith('/workspace/authority.ts') &&
+                specifier !== '../workspace/authority.ts' &&
+                !resolved.url.endsWith('/src/workspace/authority.ts'),
+              'warm runtime lease must not load workspace/authority.ts: ' + resolved.url
             );
-            return nextResolve(specifier, context);
+            return resolved;
           },
         });`
       const warmLeaseProbe = spawnSync(
@@ -1724,7 +1727,7 @@ try {
             import * as Effect from 'effect/Effect'
             import * as Exit from 'effect/Exit'
             import * as Scope from 'effect/Scope'
-            import { acquireRuntime } from ${JSON.stringify(new URL('../../src/runtime-coordination.ts', import.meta.url).href)}
+            import { acquireRuntime } from ${JSON.stringify(new URL('../../src/core/runtime-coordination.ts', import.meta.url).href)}
             const scope = Scope.makeUnsafe()
             const lease = await Effect.runPromise(
               Scope.provide(scope)(acquireRuntime(${JSON.stringify(trustDataHome)}, {

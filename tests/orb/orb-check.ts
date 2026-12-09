@@ -41,7 +41,7 @@ import {
   type OrbRecord,
   type OrbView,
 } from '../../src/orb/domain.ts'
-import { errorText } from '../../src/error-text.ts'
+import { errorText } from '../../src/core/error-text.ts'
 import { readOrbConfig, readOrbCredentials } from '../../src/orb/config.ts'
 import { deleteOrbById, isCidr, setupOrb, type Prompt } from '../../src/orb/command.ts'
 import { deleteRecorded, printDeletion } from '../../src/orb/deletion.ts'
@@ -63,13 +63,13 @@ import {
 } from '../../src/orb/tools.ts'
 import { openOrbReader } from '../../src/orb/child.ts'
 import { makeChildOrbs, saveChildWork, type ChildOrbsInput } from '../../src/orb/children.ts'
-import { orbToolAccess } from '../../src/integrated-tools.ts'
+import { orbToolAccess } from '../../src/core/integrated-tools.ts'
 import {
   childWorkspaceExtension,
   type CheckChildWorkspace,
   type ChildWorkspaceOperation,
-} from '../../src/work-child-workspace.ts'
-import { makeNativeWrites } from '../../src/workspace-native-write.ts'
+} from '../../src/work/child-workspace.ts'
+import { makeNativeWrites } from '../../src/workspace/native-write.ts'
 import {
   refusals,
   returnWork,
@@ -79,11 +79,11 @@ import {
   mirrorWorktree,
   type OrbRepository,
 } from '../../src/orb/transfer.ts'
-import { RepositoryRoot } from '../../src/preferences.ts'
-import { makeWorkspaceHost, toolEffect } from '../../src/workspace-host.ts'
-import { PublicationDestinations } from '../../src/workspace-tool.ts'
-import { orbQuit } from '../../src/launcher-runtime.ts'
-import { makeSessionEnd } from '../../src/session-end.ts'
+import { RepositoryRoot } from '../../src/launcher/preferences.ts'
+import { makeWorkspaceHost, toolEffect } from '../../src/workspace/host.ts'
+import { PublicationDestinations } from '../../src/workspace/tool.ts'
+import { orbQuit } from '../../src/launcher/runtime.ts'
+import { makeSessionEnd } from '../../src/launcher/session-end.ts'
 import { loadInstalledPi, makeClaims } from '../workspace/workspace-check-support.ts'
 import { openLifecycle } from '../workspace/workspace-test-lifecycle.ts'
 import { writeProfileFixture } from '../profile-fixture.ts'
@@ -94,13 +94,13 @@ import type {
   ToolDefinition,
 } from '@earendil-works/pi-coding-agent'
 import type * as ChildProcessSpawner from 'effect/process/ChildProcessSpawner'
-import { asAttemptId, type AttemptOrb } from '../../src/work-domain.ts'
-import type { PiApi } from '../../src/pi-runtime.ts'
+import { asAttemptId, type AttemptOrb } from '../../src/work/domain.ts'
+import type { PiApi } from '../../src/core/pi-runtime.ts'
 import {
   WorkspaceError,
   type WorkspaceAttachment,
   type WorkspaceGrant,
-} from '../../src/workspace-domain.ts'
+} from '../../src/workspace/domain.ts'
 
 const sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'dev-orb-check-')))
 process.on('exit', () => rmSync(sandbox, { recursive: true, force: true }))
@@ -3058,8 +3058,8 @@ await claim('plain dev loads no orb module, so it reads neither orb file', async
   const authority = join(sandbox, 'plain-authority')
   const driver = `
       import * as NodeRuntime from '@effect/platform-node/NodeRuntime'
-      import { launch } from ${JSON.stringify(new URL('../../src/launcher-runtime.ts', import.meta.url).href)}
-      import { makeWorkspaceLifecycle } from ${JSON.stringify(new URL('../../src/workspace-lifecycle.ts', import.meta.url).href)}
+      import { launch } from ${JSON.stringify(new URL('../../src/launcher/runtime.ts', import.meta.url).href)}
+      import { makeWorkspaceLifecycle } from ${JSON.stringify(new URL('../../src/workspace/lifecycle.ts', import.meta.url).href)}
       const root = ${JSON.stringify(authority)}
       NodeRuntime.runMain(launch(process.argv.slice(1), {
         workspaceLifecycle: makeWorkspaceLifecycle({ root }),

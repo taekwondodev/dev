@@ -14,15 +14,15 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { WorkspaceAuthority } from '../src/workspace-authority.ts'
-import { RETAINED_CONVERSATIONS } from '../src/conversation-retention.ts'
+import { WorkspaceAuthority } from '../src/workspace/authority.ts'
+import { RETAINED_CONVERSATIONS } from '../src/launcher/conversation-retention.ts'
 import { waitUntil } from './wait.ts'
 import * as Effect from 'effect/Effect'
 import {
   acquireCleanupRuntime,
   acquireMaintenance,
   acquireRuntime,
-} from '../src/runtime-coordination.ts'
+} from '../src/core/runtime-coordination.ts'
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'dev-cleanup-process-')))
 try {
@@ -44,7 +44,7 @@ try {
   const oldest = join(home, 'sessions', '000.jsonl')
   const coordination = { installationPath: installation, namespacePath: namespace }
   const args = [
-    fileURLToPath(new URL('../src/cleanup-runtime.ts', import.meta.url)),
+    fileURLToPath(new URL('../src/launcher/cleanup-runtime.ts', import.meta.url)),
     JSON.stringify({ dataHome: home, trigger: 'startup', coordination }),
   ]
   const run = () => spawnSync(process.execPath, args, { encoding: 'utf8', timeout: 10000 })
@@ -114,7 +114,7 @@ try {
       import { existsSync } from 'node:fs';
       import { setTimeout } from 'node:timers/promises';
       import { Effect } from ${JSON.stringify(import.meta.resolve('effect'))};
-      import { acquireMaintenance } from ${JSON.stringify(new URL('../src/runtime-coordination.ts', import.meta.url).href)};
+      import { acquireMaintenance } from ${JSON.stringify(new URL('../src/core/runtime-coordination.ts', import.meta.url).href)};
       await Effect.runPromise(
         Effect.scoped(
           Effect.andThen(
@@ -146,7 +146,7 @@ try {
       import { existsSync, utimesSync, writeFileSync } from 'node:fs';
       import { syncBuiltinESMExports } from 'node:module';
       import { join } from 'node:path';
-      import { CLEANUP_STAMP_FILE, requestCleanup } from ${JSON.stringify(new URL('../src/cleanup-launch.ts', import.meta.url).href)};
+      import { CLEANUP_STAMP_FILE, requestCleanup } from ${JSON.stringify(new URL('../src/launcher/cleanup-launch.ts', import.meta.url).href)};
       let spawns = 0;
       childProcess.spawn = new Proxy(childProcess.spawn, {
         apply(target, receiver, args) {
@@ -198,7 +198,7 @@ try {
       import childProcess from 'node:child_process';
       import { writeFileSync } from 'node:fs';
       import { syncBuiltinESMExports } from 'node:module';
-      import { requestCleanup } from ${JSON.stringify(new URL('../src/cleanup-launch.ts', import.meta.url).href)};
+      import { requestCleanup } from ${JSON.stringify(new URL('../src/launcher/cleanup-launch.ts', import.meta.url).href)};
       let spawns = 0;
       childProcess.spawn = new Proxy(childProcess.spawn, {
         apply(target, receiver, args) {

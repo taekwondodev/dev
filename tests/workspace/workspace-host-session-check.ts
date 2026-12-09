@@ -23,7 +23,7 @@ import {
   type WorkspaceAuthorization,
   type WorkspaceId,
   type WorkspaceLifecycle,
-} from '../../src/workspace-domain.ts'
+} from '../../src/workspace/domain.ts'
 import {
   loadInstalledPi,
   makeClaims,
@@ -45,10 +45,10 @@ import { INTERNAL } from '../../scripts/model-text-terms.ts'
 import { classifyError, sessionFacts } from '../../scripts/usage-facts.ts'
 import { readSessions } from '../../scripts/usage-sessions.ts'
 import * as NodeServices from '@effect/platform-node/NodeServices'
-import { switchNotRequested } from '../../src/workspace-model-text.ts'
-import { interactiveStartup } from '../../src/launcher-runtime.ts'
-import { authorityPaths } from '../../src/workspace-authority-root.ts'
-import { acquirePathGates, releaseGates } from '../../src/workspace-gates.ts'
+import { switchNotRequested } from '../../src/workspace/model-text.ts'
+import { interactiveStartup } from '../../src/launcher/runtime.ts'
+import { authorityPaths } from '../../src/workspace/authority-root.ts'
+import { acquirePathGates, releaseGates } from '../../src/workspace/gates.ts'
 import { openLifecycle } from './workspace-test-lifecycle.ts'
 
 const { pi, packageInfo, importFromPi } = await loadInstalledPi()

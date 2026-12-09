@@ -1,6 +1,6 @@
 # Read URL security
 
-Part of [SECURITY](../SECURITY.md). Network policy and Chrome flags live in `src/web-network.ts`, `src/web-browser.ts`, and `src/web-profile.ts`.
+Part of [SECURITY](../SECURITY.md). Network policy and Chrome flags live in `src/web/network.ts`, `src/web/browser.ts`, and `src/web/profile.ts`.
 
 ## Authenticated profile copy
 

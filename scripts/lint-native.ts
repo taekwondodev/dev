@@ -14,7 +14,7 @@ import {
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isEntrypoint } from './entrypoint.ts'
-import { nativeLintFlags, nativeSourcePath, nodeIncludeDirectory } from '../src/native.ts'
+import { nativeLintFlags, nativeSourcePath, nodeIncludeDirectory } from '../src/core/native.ts'
 
 interface ClangResult {
   readonly label: string

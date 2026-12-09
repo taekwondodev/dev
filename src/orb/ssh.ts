@@ -4,7 +4,7 @@ import * as Duration from 'effect/Duration'
 import * as Effect from 'effect/Effect'
 import * as Schedule from 'effect/Schedule'
 import type * as Scope from 'effect/Scope'
-import { errorText } from '../error-text.ts'
+import { errorText } from '../core/error-text.ts'
 import { orbFailure, shq, type OrbError } from './domain.ts'
 
 export interface SshTarget {

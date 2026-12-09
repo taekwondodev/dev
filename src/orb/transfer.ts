@@ -5,8 +5,8 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import * as Effect from 'effect/Effect'
 import type * as Scope from 'effect/Scope'
 import type * as ChildProcessSpawner from 'effect/process/ChildProcessSpawner'
-import { runCommand, type CommandResult } from '../command.ts'
-import { isWithin } from '../workspace-paths.ts'
+import { runCommand, type CommandResult } from '../core/command.ts'
+import { isWithin } from '../workspace/paths.ts'
 import { orbFailure, shq, type OrbError } from './domain.ts'
 import type { OrbSsh } from './ssh.ts'
 
@@ -35,6 +35,19 @@ export type ReturnOutcome =
   | { readonly kind: 'diverged'; readonly reason: Divergence; readonly commit: string }
 
 export type Divergence = 'branch-moved' | 'history-rewritten' | 'branch-switched' | 'overlap'
+
+export const divergenceText = (reason: Divergence, branch: string): string => {
+  switch (reason) {
+    case 'branch-moved':
+      return `${branch} moved on the Mac, so the orb's commits cannot fast-forward it.`
+    case 'history-rewritten':
+      return `The orb rewrote the commit it was given (an amend or a rebase), so its commits cannot fast-forward ${branch}.`
+    case 'branch-switched':
+      return `The checkout is no longer on ${branch}.`
+    case 'overlap':
+      return "Local edits overlap the orb's changes."
+  }
+}
 
 export interface Change {
   readonly mode: string

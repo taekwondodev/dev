@@ -4,8 +4,8 @@ import { stripVTControlCharacters } from 'node:util'
 import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
 import * as Scope from 'effect/Scope'
-import type { QuitTerminal } from '../../src/quit-animation.ts'
-import { terminalStyle, type TerminalStyle } from '../../src/quit-display.ts'
+import type { QuitTerminal } from '../../src/launcher/quit-animation.ts'
+import { terminalStyle, type TerminalStyle } from '../../src/launcher/quit-display.ts'
 import {
   ORB_SHAPE,
   ROWS,
@@ -18,10 +18,10 @@ import {
   type OrbScene,
   type QuitGraphics,
   type TerminalHold,
-} from '../../src/quit-scene.ts'
+} from '../../src/launcher/quit-scene.ts'
 import { orbFailure } from '../../src/orb/domain.ts'
 import { returnAtQuit } from '../../src/orb/session.ts'
-import { makeSessionEnd } from '../../src/session-end.ts'
+import { makeSessionEnd } from '../../src/launcher/session-end.ts'
 import {
   formatOrbQuitReceipt,
   openOrbQuitView,

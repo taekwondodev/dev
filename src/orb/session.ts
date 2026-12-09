@@ -6,15 +6,15 @@ import * as Scope from 'effect/Scope'
 import type * as FileSystem from 'effect/FileSystem'
 import type * as ChildProcessSpawner from 'effect/process/ChildProcessSpawner'
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
-import type { PiApi } from '../pi-runtime.ts'
-import { errorText } from '../error-text.ts'
-import type { WorkRemote } from '../work-domain.ts'
+import type { PiApi } from '../core/pi-runtime.ts'
+import { errorText } from '../core/error-text.ts'
+import type { ChildOrbs, WorkRemote } from '../work/domain.ts'
 import type {
   WorkspaceAttachment,
   WorkspaceGrant,
   WorkspaceLifecycle,
-} from '../workspace-domain.ts'
-import { taskArtifactsPath, authorityPaths } from '../workspace-authority-root.ts'
+} from '../workspace/domain.ts'
+import { taskArtifactsPath, authorityPaths } from '../workspace/authority-root.ts'
 import { openCloud, type Keystone, type Orbit } from './cloud.ts'
 import { readOrbConfig, readOrbCredentials } from './config.ts'
 import {
@@ -27,8 +27,7 @@ import {
 } from './domain.ts'
 import { deleteRecorded } from './deletion.ts'
 import { activeOrbs, awaitActive, connect, sshAddress } from './provision.ts'
-import { makeChildOrbs } from './children.ts'
-import { divergenceText, openOrbQuitView, type OrbQuitTerminal } from './quit-view.ts'
+import type { OrbQuitTerminal } from './quit-view.ts'
 import { openOrbStartView, type OrbStartTerminal, type OrbStartView } from './start-view.ts'
 import { recoverOrbs } from './recovery.ts'
 import { createRecord, type OrbRecordHandle } from './registry.ts'
@@ -36,6 +35,7 @@ import { makeSpareSlot, spareAge, takeSpare } from './spare.ts'
 import { makeOrbSsh, sshOptions, ttyScript } from './ssh.ts'
 import { createOrbExtension, macHomes } from './tools.ts'
 import {
+  divergenceText,
   inspectCheckout,
   orbRepository,
   returnWork,
@@ -434,6 +434,7 @@ const startOrbSession = Effect.fnUntraced(function* (
   const close = (quit: OrbQuit) =>
     Effect.gen(function* () {
       const left = yield* spares.leave
+      const { openOrbQuitView } = yield* Effect.promise(() => import('./quit-view.ts'))
       const view = yield* openOrbQuitView(quit.terminal, print, {
         label,
         branch: checkout.branch,
@@ -470,20 +471,42 @@ const startOrbSession = Effect.fnUntraced(function* (
       }
     }).pipe(Effect.scoped, Effect.provideContext(services))
 
-  const children = makeChildOrbs(
-    {
-      dataHome: options.dataHome,
-      keystone: record.current().keystone,
-      token,
-      orbit,
-      config,
-      conversation: input.conversation,
-      lead: { ssh, root: checkout.root, label: "this conversation's orb", record: record.id },
-      spares,
-      lifecycle: input.lifecycle,
-    },
-    services
-  )
+  let loadedChildren: Promise<ChildOrbs> | undefined
+  const loadChildren = (): Effect.Effect<ChildOrbs, OrbError> =>
+    Effect.tryPromise({
+      try: () =>
+        (loadedChildren ??= import('./children.ts')
+          .then(({ makeChildOrbs }) =>
+            makeChildOrbs(
+              {
+                dataHome: options.dataHome,
+                keystone: record.current().keystone,
+                token,
+                orbit,
+                config,
+                conversation: input.conversation,
+                lead: {
+                  ssh,
+                  root: checkout.root,
+                  label: "this conversation's orb",
+                  record: record.id,
+                },
+                spares,
+                lifecycle: input.lifecycle,
+              },
+              services
+            )
+          )
+          .catch((cause: unknown) => {
+            loadedChildren = undefined
+            throw cause
+          })),
+      catch: cause => orbFailure(`Cannot load orb delegation: ${errorText(cause)}`, cause),
+    })
+  const children: ChildOrbs = {
+    fork: attempt => Effect.flatMap(loadChildren(), loaded => loaded.fork(attempt)),
+    provision: child => Effect.flatMap(loadChildren(), loaded => loaded.provision(child)),
+  }
 
   const workRemote: WorkRemote = {
     checkout: checkout.root,

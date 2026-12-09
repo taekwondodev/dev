@@ -8,7 +8,7 @@ import * as Fiber from 'effect/Fiber'
 import type * as Context from 'effect/Context'
 import type * as Scope from 'effect/Scope'
 import type * as ChildProcessSpawner from 'effect/process/ChildProcessSpawner'
-import { errorText } from '../error-text.ts'
+import { errorText } from '../core/error-text.ts'
 import type { Orbit } from './cloud.ts'
 import { deleteRecorded, printDeletion } from './deletion.ts'
 import {

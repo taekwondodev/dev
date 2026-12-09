@@ -3,8 +3,8 @@ import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type * as Pi from '@earendil-works/pi-coding-agent'
 import * as Schema from 'effect/Schema'
-import { createWorkExtension } from '../../src/work-extension.ts'
-import { WORK_VIEW_EVENT, type WorkView } from '../../src/work-view.ts'
+import { createWorkExtension } from '../../src/work/extension.ts'
+import { WORK_VIEW_EVENT, type WorkView } from '../../src/work/view.ts'
 import {
   makeOfflineModel,
   toolCall,

@@ -12,8 +12,8 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as Schema from 'effect/Schema'
-import { CLEANUP_STAMP_FILE } from '../src/cleanup-launch.ts'
-import { distSourceDigest, ensureDistBundle } from '../src/dist-bundle.ts'
+import { CLEANUP_STAMP_FILE } from '../src/launcher/cleanup-launch.ts'
+import { distSourceDigest, ensureDistBundle } from '../src/core/dist-bundle.ts'
 
 const decodeInherited = Schema.decodeUnknownSync(
   Schema.fromJsonString(
@@ -30,11 +30,11 @@ const inherit = (env: NodeJS.ProcessEnv): { parent?: string; child?: string; lea
     import { enableCompileCache, getCompileCacheDir } from 'node:module'
     import { spawnSync } from 'node:child_process'
     enableCompileCache()
-    const { withCompileCache } = await import('./src/compile-cache.ts')
+    const { withCompileCache } = await import('./src/core/compile-cache.ts')
     const child = spawnSync(process.execPath, ['--input-type=module', '--eval', \`
       import { getCompileCacheDir } from 'node:module'
       const child = getCompileCacheDir()
-      const { adoptCompileCache } = await import('./src/compile-cache.ts')
+      const { adoptCompileCache } = await import('./src/core/compile-cache.ts')
       adoptCompileCache()
       console.log(JSON.stringify({
         child,
@@ -71,7 +71,7 @@ try {
             assert.ok(specifier !== 'node:http' && specifier !== 'node:https', 'launcher startup must not load the HTTP client');
             assert.ok(specifier !== 'node:readline' && specifier !== 'node:sqlite', 'launcher startup must defer readline and sqlite until needed');
             if (
-              specifier === './launcher-runtime.ts' ||
+              specifier === './runtime.ts' ||
               specifier.endsWith('/launcher-runtime.mjs')
             ) {
               sawRuntime = true;
@@ -131,16 +131,24 @@ try {
     }).length > 1
   )
   const digestRoot = join(sandbox, 'digest-root')
+  mkdirSync(join(digestRoot, 'src', 'work'), { recursive: true })
   mkdirSync(join(digestRoot, 'src', 'orb'), { recursive: true })
-  writeFileSync(join(digestRoot, 'package.json'), '{"name":"digest-fixture"}\n')
-  writeFileSync(join(digestRoot, 'src', 'launcher-runtime.ts'), 'export const v = 1\n')
+  writeFileSync(join(digestRoot, 'package.json'), '{"name":"dev-digest-check"}\n')
+  writeFileSync(join(digestRoot, 'src', 'launcher.ts'), 'export const a = 1\n')
+  writeFileSync(join(digestRoot, 'src', 'work', 'nested.ts'), 'export const b = 1\n')
   writeFileSync(join(digestRoot, 'src', 'orb', 'session.ts'), 'export const orb = 1\n')
-  const beforeOrbEdit = distSourceDigest(digestRoot)
-  writeFileSync(join(digestRoot, 'src', 'orb', 'session.ts'), 'export const orb = 200\n')
-  const afterOrbEdit = distSourceDigest(digestRoot)
+  const digestBefore = distSourceDigest(digestRoot)
+  writeFileSync(join(digestRoot, 'src', 'work', 'nested.ts'), 'export const b = 222\n')
+  const afterWorkEdit = distSourceDigest(digestRoot)
   assert.notEqual(
-    afterOrbEdit,
-    beforeOrbEdit,
+    afterWorkEdit,
+    digestBefore,
+    'distSourceDigest reflects changes in nested src/ subdirectories'
+  )
+  writeFileSync(join(digestRoot, 'src', 'orb', 'session.ts'), 'export const orb = 200\n')
+  assert.notEqual(
+    distSourceDigest(digestRoot),
+    afterWorkEdit,
     'distSourceDigest includes nested src/orb/*.ts changes'
   )
   const builtDist = await ensureDistBundle()
@@ -169,30 +177,63 @@ try {
   )
   for (const [webModule, forbidden] of [
     [
-      './src/web-reader.ts',
-      [
-        'web-browser-owner',
-        'web-browser.ts',
-        'web-profile.ts',
-        'node:sqlite',
-        '@effect/platform-node',
-      ],
+      './src/web/reader.ts',
+      ['browser-owner', 'browser.ts', 'profile.ts', 'node:sqlite', '@effect/platform-node'],
     ],
     [
-      './src/web-browser-client.ts',
-      [
-        'web-browser-owner',
-        'web-browser.ts',
-        'web-profile.ts',
-        'node:sqlite',
-        '@effect/platform-node',
-      ],
+      './src/web/browser-client.ts',
+      ['browser-owner', 'browser.ts', 'profile.ts', 'node:sqlite', '@effect/platform-node'],
     ],
-    ['./src/web-profile-worker.ts', ['effect', '@effect/platform-node']],
-    ['./src/web-extract-worker.ts', ['effect', '@effect/platform-node']],
+    ['./src/web/profile-worker.ts', ['effect', '@effect/platform-node']],
+    ['./src/web/extract-worker.ts', ['effect', '@effect/platform-node']],
     [
-      './src/web-browser-owner.ts',
+      './src/web/browser-owner.ts',
       ['@effect/platform-node/NodeServices', 'effect/process/ChildProcessSpawner'],
+    ],
+    [
+      './src/launcher/session-modules.ts',
+      [
+        'workspace/command.ts',
+        'workspace/tool-execute.ts',
+        'work/runtime.ts',
+        'work/controller.ts',
+        'compaction/engine.ts',
+        'NodeChildProcessSpawner',
+        'src/orb/',
+      ],
+    ],
+    [
+      './src/orb/index.ts',
+      ['orb/quit-view.ts', 'orb/children.ts', 'node:http', 'node:https', 'node:readline'],
+    ],
+    [
+      './src/orb/session.ts',
+      ['orb/quit-view.ts', 'orb/children.ts', 'node:http', 'node:https', 'node:readline'],
+    ],
+    [
+      './src/orb/child.ts',
+      [
+        'orb/transfer.ts',
+        'orb/session.ts',
+        'orb/cloud.ts',
+        'orb/quit-view.ts',
+        'orb/start-view.ts',
+        'node:http',
+        'node:https',
+        'node:readline',
+      ],
+    ],
+    [
+      './src/orb/command.ts',
+      [
+        'node:http',
+        'node:https',
+        'orb/session.ts',
+        'orb/start-view.ts',
+        'orb/quit-view.ts',
+        'orb/children.ts',
+        'orb/tools.ts',
+      ],
     ],
   ] as const) {
     const webIsolation = spawnSync(
@@ -205,12 +246,16 @@ try {
         const forbidden = ${JSON.stringify(forbidden)}
         registerHooks({
           resolve(specifier, context, nextResolve) {
+            const resolved = nextResolve(specifier, context)
             for (const entry of forbidden)
               assert.ok(
-                specifier !== entry && !specifier.startsWith(\`\${entry}/\`) && !specifier.includes(entry),
-                \`\${${JSON.stringify(webModule)}} must not eagerly load \${entry} (got \${specifier})\`
+                specifier !== entry &&
+                  !specifier.startsWith(\`\${entry}/\`) &&
+                  !specifier.includes(entry) &&
+                  !resolved.url.includes(entry),
+                \`\${${JSON.stringify(webModule)}} must not eagerly load \${entry} (got \${specifier} -> \${resolved.url})\`
               )
-            return nextResolve(specifier, context)
+            return resolved
           },
         })
         await import(${JSON.stringify(webModule)})`,
@@ -246,7 +291,7 @@ try {
   const kept = inherit({ ...base, NODE_COMPILE_CACHE: chosen })
   assert.equal(kept.child, kept.parent, 'a cache chosen by the user reaches the child unchanged')
   assert.deepEqual(kept.leaked, [chosen], 'a cache chosen by the user stays in the environment')
-  for (const entry of ['src/cleanup-runtime.ts', 'src/web-browser-owner.ts']) {
+  for (const entry of ['src/launcher/cleanup-runtime.ts', 'src/web/browser-owner.ts']) {
     const started = spawnSync(
       process.execPath,
       [
@@ -272,26 +317,6 @@ try {
       `${entry} uses the inherited cache and removes it from its environment`
     )
   }
-  const orbPreload = `import assert from 'node:assert/strict';
-    import { registerHooks } from 'node:module';
-    registerHooks({
-      resolve(specifier, context, nextResolve) {
-        assert.ok(specifier !== 'node:http' && specifier !== 'node:https', 'loading orb mode must not load the HTTP client');
-        return nextResolve(specifier, context);
-      },
-    });`
-  const orb = spawnSync(
-    process.execPath,
-    [
-      '--import',
-      `data:text/javascript,${encodeURIComponent(orbPreload)}`,
-      '--input-type=module',
-      '--eval',
-      `await import('./src/orb/session.ts'); await import('./src/orb/command.ts')`,
-    ],
-    { encoding: 'utf8', env: base, timeout: 30_000 }
-  )
-  assert.equal(orb.status, 0, orb.stderr)
   console.log(
     'launcher startup: specific module imports, deferred HTML libraries and HTTP client, also in orb mode, and compile cache modes passed'
   )

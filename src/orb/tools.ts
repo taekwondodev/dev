@@ -1,7 +1,7 @@
 import { realpathSync } from 'node:fs'
 import { access, constants, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { basename, dirname, relative } from 'node:path'
-import { createInterface } from 'node:readline'
+import type * as Readline from 'node:readline'
 import { constants as osConstants, tmpdir } from 'node:os'
 import * as Effect from 'effect/Effect'
 import * as Option from 'effect/Option'
@@ -16,9 +16,9 @@ import type {
   ReadOperations,
   WriteOperations,
 } from '@earendil-works/pi-coding-agent'
-import type { PiApi } from '../pi-runtime.ts'
-import { errorText } from '../error-text.ts'
-import { isWithin } from '../workspace-paths.ts'
+import type { PiApi } from '../core/pi-runtime.ts'
+import { errorText } from '../core/error-text.ts'
+import { isWithin } from '../workspace/paths.ts'
 import { orbFailure, shq } from './domain.ts'
 import { ttyScript, type OrbSsh } from './ssh.ts'
 
@@ -369,7 +369,8 @@ const runGrep = (
       }
       return basename(path)
     }
-    const reader = createInterface({ input: spawned.stdout })
+    const readline = process.getBuiltinModule('node:readline') as typeof Readline
+    const reader = readline.createInterface({ input: spawned.stdout })
     reader.on('line', line => {
       if (kind === undefined) {
         kind = line.trim() === 'D' ? 'D' : 'F'

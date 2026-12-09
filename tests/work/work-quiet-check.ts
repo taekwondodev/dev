@@ -6,8 +6,8 @@ import { join, resolve } from 'node:path'
 import * as Effect from 'effect/Effect'
 import * as Fiber from 'effect/Fiber'
 import * as TestClock from 'effect/testing/TestClock'
-import type { ProcessFamilyInspection } from '../../src/process-family.ts'
-import { asAttemptId } from '../../src/work-domain.ts'
+import type { ProcessFamilyInspection } from '../../src/core/process-family.ts'
+import { asAttemptId } from '../../src/work/domain.ts'
 import {
   cacheWarm,
   extractRedirectTargets,
@@ -18,7 +18,7 @@ import {
   readOutputFileTails,
   wakesForQuiet,
   watchQuiet,
-} from '../../src/work-quiet.ts'
+} from '../../src/work/quiet.ts'
 import { makeClaims } from '../workspace/workspace-check-support.ts'
 
 const { claim, passed } = makeClaims()

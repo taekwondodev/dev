@@ -19,8 +19,8 @@ import { fileURLToPath } from 'node:url'
 import { waitUntil } from '../wait.ts'
 import { awaitCleanupExits, loadInstalledPi, makeClaims } from './workspace-check-support.ts'
 import { openLifecycle } from './workspace-test-lifecycle.ts'
-import { CLEANUP_STAMP_FILE } from '../../src/cleanup-launch.ts'
-import { WorkspaceId } from '../../src/workspace-domain.ts'
+import { CLEANUP_STAMP_FILE } from '../../src/launcher/cleanup-launch.ts'
+import { WorkspaceId } from '../../src/workspace/domain.ts'
 
 const sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'dev-workspace-launcher-tui-')))
 const signal = (marker: string) => process.stdout.write(`\nDEV_LAUNCHER_TUI_${marker}\n`)
@@ -242,9 +242,9 @@ try {
       import('effect/Clock'),
       import('effect/Effect'),
       import('effect/Layer'),
-      import('../../src/work-store.ts'),
-      import('../../src/conversation-retention.ts'),
-      import('../../src/work-domain.ts'),
+      import('../../src/work/store.ts'),
+      import('../../src/launcher/conversation-retention.ts'),
+      import('../../src/work/domain.ts'),
     ])
     mkdirSync(join(dataHome, 'sessions'), { recursive: true })
     for (let index = 0; index <= RETAINED_CONVERSATIONS; index++) {

@@ -1,13 +1,12 @@
 import * as Effect from 'effect/Effect'
 import type * as ChildProcessSpawner from 'effect/process/ChildProcessSpawner'
-import { errorText } from '../error-text.ts'
-import type { GitRunner } from '../pi-child.ts'
-import type { PiApi } from '../pi-runtime.ts'
-import type { OrbReader, OrbReturn } from '../work-domain.ts'
+import { errorText } from '../core/error-text.ts'
+import type { GitRunner } from '../work/pi-child.ts'
+import type { PiApi } from '../core/pi-runtime.ts'
+import type { OrbReader, OrbReturn } from '../work/domain.ts'
 import { orbFailure, shq, type OrbError } from './domain.ts'
 import { makeOrbSsh, sshEnvironment, sshOptions } from './ssh.ts'
 import { createOrbReaderExtension, createOrbWriterExtension, macHomes } from './tools.ts'
-import { orbRepository, returnWork } from './transfer.ts'
 
 export interface OrbReaderOpenInput {
   readonly pi: PiApi
@@ -84,17 +83,25 @@ export const openOrbWriter = (input: OrbWriterOpenInput) => {
       ...(input.signal === undefined ? {} : { signal: input.signal }),
       ...(input.commandPrefix === undefined ? {} : { commandPrefix: input.commandPrefix }),
     }),
-    returnWork: returnWork({
-      root: checkout,
-      orbPath: checkout,
-      repository: orbRepository(ssh, checkout),
-      baseRef: `refs/dev/orb/${input.record}/base`,
-      endRef: `refs/dev/orb/${input.record}/end`,
-      beforeWrite:
-        input.beforeWrite === undefined
-          ? Effect.void
-          : input.beforeWrite.pipe(Effect.mapError(cause => orbFailure(errorText(cause), cause))),
+    returnWork: Effect.tryPromise({
+      try: () => import('./transfer.ts'),
+      catch: cause => orbFailure(`Cannot load orb transfer: ${errorText(cause)}`, cause),
     }).pipe(
+      Effect.flatMap(({ orbRepository, returnWork }) =>
+        returnWork({
+          root: checkout,
+          orbPath: checkout,
+          repository: orbRepository(ssh, checkout),
+          baseRef: `refs/dev/orb/${input.record}/base`,
+          endRef: `refs/dev/orb/${input.record}/end`,
+          beforeWrite:
+            input.beforeWrite === undefined
+              ? Effect.void
+              : input.beforeWrite.pipe(
+                  Effect.mapError(cause => orbFailure(errorText(cause), cause))
+                ),
+        })
+      ),
       Effect.map((outcome): OrbReturn => {
         switch (outcome.kind) {
           case 'unchanged':

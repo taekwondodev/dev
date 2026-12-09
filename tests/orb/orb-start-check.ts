@@ -7,8 +7,8 @@ import { inflateSync } from 'node:zlib'
 import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
 import * as Fiber from 'effect/Fiber'
-import type { QuitTerminal } from '../../src/quit-animation.ts'
-import { terminalStyle, type TerminalStyle } from '../../src/quit-display.ts'
+import type { QuitTerminal } from '../../src/launcher/quit-animation.ts'
+import { terminalStyle, type TerminalStyle } from '../../src/launcher/quit-display.ts'
 import {
   ORB_SHAPE,
   ROWS,
@@ -21,13 +21,13 @@ import {
   toRgba,
   type OrbStartScene,
   type QuitGraphics,
-} from '../../src/quit-scene.ts'
+} from '../../src/launcher/quit-scene.ts'
 import {
   openOrbStartView,
   type OrbStartStage,
   type OrbStartView,
 } from '../../src/orb/start-view.ts'
-import { loadStartupTerminalModule } from '../../src/terminal-module.ts'
+import { loadStartupTerminalModule } from '../../src/core/terminal-module.ts'
 import { kittyCommandsSent, makeClaims } from '../workspace/workspace-check-support.ts'
 import { observed } from '../wait.ts'
 

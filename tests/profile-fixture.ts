@@ -1,6 +1,5 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-
 export const MANIFEST_FILE = 'manifest.json'
 
 export interface ProfileFixture {

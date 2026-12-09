@@ -24,8 +24,8 @@ import {
   asSessionId,
   asTaskId,
   type WorkPersistenceError,
-} from '../../src/work-domain.ts'
-import { isRecordUnavailable, WorkStore } from '../../src/work-store.ts'
+} from '../../src/work/domain.ts'
+import { isRecordUnavailable, WorkStore } from '../../src/work/store.ts'
 import { makeClaims } from '../workspace/workspace-check-support.ts'
 
 const root = mkdtempSync(join(tmpdir(), 'dev-work-store-'))

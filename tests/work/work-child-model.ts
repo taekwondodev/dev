@@ -4,9 +4,9 @@ import { pathToFileURL } from 'node:url'
 import * as Effect from 'effect/Effect'
 import * as Predicate from 'effect/Predicate'
 import * as Schema from 'effect/Schema'
-import { errorText } from '../../src/error-text.ts'
-import { ChildError, type AgentHost } from '../../src/pi-child.ts'
-import { WebNetworkError } from '../../src/web-network.ts'
+import { errorText } from '../../src/core/error-text.ts'
+import { ChildError, type AgentHost } from '../../src/work/pi-child.ts'
+import { WebNetworkError } from '../../src/web/network.ts'
 import {
   declaredDescriptions,
   emitReply,

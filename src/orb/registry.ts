@@ -15,9 +15,9 @@ import * as DateTime from 'effect/DateTime'
 import * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
 import type * as ChildProcessSpawner from 'effect/process/ChildProcessSpawner'
-import { runCommand } from '../command.ts'
-import { errorText } from '../error-text.ts'
-import { acquireExclusiveLock, CoordinationError } from '../runtime-coordination.ts'
+import { runCommand } from '../core/command.ts'
+import { errorText } from '../core/error-text.ts'
+import { acquireExclusiveLock, CoordinationError } from '../core/runtime-coordination.ts'
 import {
   OrbRecordSchema,
   orbFailure,

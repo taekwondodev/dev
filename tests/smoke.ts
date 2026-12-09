@@ -6,7 +6,7 @@ import * as NodeServices from '@effect/platform-node/NodeServices'
 import * as Effect from 'effect/Effect'
 import * as FileSystem from 'effect/FileSystem'
 import * as Schema from 'effect/Schema'
-import { errorText } from '../src/error-text.ts'
+import { errorText } from '../src/core/error-text.ts'
 import { writeProfileFixture } from './profile-fixture.ts'
 
 class SmokeError extends Schema.TaggedError<SmokeError, { readonly brand: unique symbol }>()(
@@ -60,8 +60,8 @@ const program = Effect.scoped(
         '--eval',
         `
         import * as NodeRuntime from '@effect/platform-node/NodeRuntime'
-        import { launch } from ${JSON.stringify(pathToFileURL(join(checkout, 'src/launcher-runtime.ts')).href)}
-        import { makeWorkspaceLifecycle } from ${JSON.stringify(pathToFileURL(join(checkout, 'src/workspace-lifecycle.ts')).href)}
+        import { launch } from ${JSON.stringify(pathToFileURL(join(checkout, 'src/launcher/runtime.ts')).href)}
+        import { makeWorkspaceLifecycle } from ${JSON.stringify(pathToFileURL(join(checkout, 'src/workspace/lifecycle.ts')).href)}
         const root = ${JSON.stringify(join(dataHome, 'authority'))}
         NodeRuntime.runMain(launch(['--diagnostics', '--data-home', ${JSON.stringify(dataHome)}], {
           workspaceLifecycle: makeWorkspaceLifecycle({ root }),

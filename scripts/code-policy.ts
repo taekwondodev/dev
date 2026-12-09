@@ -39,11 +39,12 @@ const REPO_ROOT_IDENTIFIERS = new Set([
   'INSTALLATION_ROOT',
 ])
 const PI_SUBPATH_ALLOWLIST = new Set([
-  'src/pi-runtime.ts',
-  'src/background-compaction.ts',
-  'src/launcher-runtime.ts',
-  'src/repository-picker.ts',
-  'src/codemode-output-limit.ts',
+  'src/core/pi-runtime.ts',
+  'src/compaction/background.ts',
+  'src/compaction/engine.ts',
+  'src/launcher/runtime.ts',
+  'src/launcher/repository-picker.ts',
+  'src/launcher/codemode-output-limit.ts',
 ])
 const EFFECT_BOUNDARY_ALLOWLIST = new Map<string, ReadonlySet<string>>([
   ['node:http', new Set()],
@@ -53,71 +54,71 @@ const EFFECT_BOUNDARY_ALLOWLIST = new Map<string, ReadonlySet<string>>([
   [
     'node:worker_threads',
     new Set([
-      'src/workspace-lifecycle.ts',
-      'src/workspace-worker.ts',
-      'src/web-extract-worker.ts',
-      'src/web-profile-worker.ts',
+      'src/workspace/lifecycle.ts',
+      'src/workspace/worker.ts',
+      'src/web/extract-worker.ts',
+      'src/web/profile-worker.ts',
     ]),
   ],
   [
     'worker_threads',
     new Set([
-      'src/workspace-lifecycle.ts',
-      'src/workspace-worker.ts',
-      'src/web-extract-worker.ts',
-      'src/web-profile-worker.ts',
+      'src/workspace/lifecycle.ts',
+      'src/workspace/worker.ts',
+      'src/web/extract-worker.ts',
+      'src/web/profile-worker.ts',
     ]),
   ],
   [
     'node:sqlite',
     new Set([
-      'src/workspace-authority.ts',
-      'src/workspace-sqlite.ts',
-      'src/work-store.ts',
-      'src/cleanup-runtime.ts',
+      'src/workspace/authority.ts',
+      'src/workspace/sqlite.ts',
+      'src/work/store.ts',
+      'src/launcher/cleanup-runtime.ts',
     ]),
   ],
   [
     'sqlite',
     new Set([
-      'src/workspace-authority.ts',
-      'src/workspace-sqlite.ts',
-      'src/work-store.ts',
-      'src/cleanup-runtime.ts',
+      'src/workspace/authority.ts',
+      'src/workspace/sqlite.ts',
+      'src/work/store.ts',
+      'src/launcher/cleanup-runtime.ts',
     ]),
   ],
   [
     'node:child_process',
     new Set([
-      'src/cleanup-launch.ts',
-      'src/native.ts',
+      'src/launcher/cleanup-launch.ts',
+      'src/core/native.ts',
       'src/orb/ssh.ts',
-      'src/pi-child.ts',
-      'src/preferences.ts',
-      'src/update-check.ts',
-      'src/web-browser.ts',
-      'src/work-controller.ts',
-      'src/workspace-evidence.ts',
-      'src/workspace-git.ts',
-      'src/workspace-shell.ts',
-      'src/workspace-tool.ts',
+      'src/work/pi-child.ts',
+      'src/launcher/preferences.ts',
+      'src/launcher/update-check.ts',
+      'src/web/browser.ts',
+      'src/work/controller.ts',
+      'src/workspace/evidence.ts',
+      'src/workspace/git.ts',
+      'src/workspace/shell.ts',
+      'src/workspace/tool-execute.ts',
     ]),
   ],
   [
     'child_process',
     new Set([
-      'src/cleanup-launch.ts',
-      'src/native.ts',
+      'src/launcher/cleanup-launch.ts',
+      'src/core/native.ts',
       'src/orb/ssh.ts',
-      'src/pi-child.ts',
-      'src/preferences.ts',
-      'src/update-check.ts',
-      'src/web-browser.ts',
-      'src/work-controller.ts',
-      'src/workspace-evidence.ts',
-      'src/workspace-git.ts',
-      'src/workspace-shell.ts',
-      'src/workspace-tool.ts',
+      'src/work/pi-child.ts',
+      'src/launcher/preferences.ts',
+      'src/launcher/update-check.ts',
+      'src/web/browser.ts',
+      'src/work/controller.ts',
+      'src/workspace/evidence.ts',
+      'src/workspace/git.ts',
+      'src/workspace/shell.ts',
+      'src/workspace/tool-execute.ts',
     ]),
   ],
 ])
@@ -710,7 +711,7 @@ const plugin = {
         return {
           CallExpression(node) {
             const rel = relative(context.cwd, context.filename).replaceAll('\\', '/')
-            if (rel === 'src/installation-root.ts') return
+            if (rel === 'src/core/installation-root.ts') return
             const { callee } = node
             const isFileUrlToPath =
               isAstNode(callee) &&
@@ -756,7 +757,7 @@ const plugin = {
         const checkName = (node: Node, name: string | undefined) => {
           if (name === undefined) return
           if (MIGRATION_NAME.test(name)) context.report({ node, messageId: 'noMigration' })
-          else if (SCHEMA_VERSION_NAME.test(name) && rel() !== 'src/pi-runtime.ts')
+          else if (SCHEMA_VERSION_NAME.test(name) && rel() !== 'src/core/pi-runtime.ts')
             context.report({ node, messageId: 'noMigration' })
         }
         return {
@@ -821,20 +822,20 @@ const plugin = {
         schema: [],
         messages: {
           noWorkspaceLink:
-            'Never hard-link authority files in src/workspace-*.ts; publish atomically with native().renameExclusive instead.',
+            'Never hard-link authority files in src/workspace/*.ts; publish atomically with native().renameExclusive instead.',
           noWorktreePrune:
-            'Never invoke git worktree prune automatically in src/workspace-*.ts; only explicit release removes checkouts.',
+            'Never invoke git worktree prune automatically in src/workspace/*.ts; only explicit release removes checkouts.',
           noDoubleForce:
-            'Never pass double --force/-f to git in src/workspace-*.ts; use a single --force so locked worktrees stay protected.',
+            'Never pass double --force/-f to git in src/workspace/*.ts; use a single --force so locked worktrees stay protected.',
           noLockUnlink:
-            'Never unlink .lock files outside src/runtime-coordination.ts; unlinking an active flock splits ownership across inodes.',
+            'Never unlink .lock files outside src/core/runtime-coordination.ts; unlinking an active flock splits ownership across inodes.',
         },
       },
       createOnce(context) {
         const rel = () => relative(context.cwd, context.filename).replaceAll('\\', '/')
         return {
           ImportDeclaration(node) {
-            if (!rel().startsWith('src/workspace-') || !FS_MODULES.has(node.source.value)) return
+            if (!rel().startsWith('src/workspace/') || !FS_MODULES.has(node.source.value)) return
             for (const specifier of node.specifiers) {
               const name = importedName(specifier)
               if (name === 'link' || name === 'linkSync')
@@ -847,12 +848,12 @@ const plugin = {
             const calleeName =
               node.callee.type === 'Identifier' ? node.callee.name : member?.property
             if (
-              file.startsWith('src/workspace-') &&
+              file.startsWith('src/workspace/') &&
               (calleeName === 'link' || calleeName === 'linkSync')
             )
               context.report({ node, messageId: 'noWorkspaceLink' })
             if (
-              file !== 'src/runtime-coordination.ts' &&
+              file !== 'src/core/runtime-coordination.ts' &&
               calleeName !== undefined &&
               UNLINK_FUNCTIONS.has(calleeName) &&
               hasLockSuffix(node.arguments[0])
@@ -860,7 +861,7 @@ const plugin = {
               context.report({ node, messageId: 'noLockUnlink' })
           },
           ArrayExpression(node) {
-            if (!rel().startsWith('src/workspace-')) return
+            if (!rel().startsWith('src/workspace/')) return
             const strings = node.elements.flatMap(element =>
               element?.type === 'Literal' && typeof element.value === 'string'
                 ? [element.value]
@@ -885,9 +886,9 @@ const plugin = {
         schema: [],
         messages: {
           pureWaitGuard:
-            'src/work-wait-guard.ts must stay a zero-import pure text classifier (ADR 0007).',
+            'src/work/wait-guard.ts must stay a zero-import pure text classifier (ADR 0007).',
           pureQuitScene:
-            'src/quit-scene.ts must stay a pure function of scene and elapsed time; do not read clocks or randomness.',
+            'src/launcher/quit-scene.ts must stay a pure function of scene and elapsed time; do not read clocks or randomness.',
         },
       },
       createOnce(context) {
@@ -895,10 +896,10 @@ const plugin = {
         return {
           ImportDeclaration(node) {
             const file = rel()
-            if (file === 'src/work-wait-guard.ts')
+            if (file === 'src/work/wait-guard.ts')
               context.report({ node, messageId: 'pureWaitGuard' })
             else if (
-              file === 'src/quit-scene.ts' &&
+              file === 'src/launcher/quit-scene.ts' &&
               (node.source.value === 'effect/Clock' ||
                 node.source.value === 'effect/DateTime' ||
                 node.source.value === 'effect/Random')
@@ -906,7 +907,7 @@ const plugin = {
               context.report({ node, messageId: 'pureQuitScene' })
           },
           CallExpression(node) {
-            if (rel() !== 'src/quit-scene.ts') return
+            if (rel() !== 'src/launcher/quit-scene.ts') return
             const member = memberOf(node.callee)
             if (member === undefined) return
             let root: string | undefined
@@ -921,7 +922,7 @@ const plugin = {
               context.report({ node, messageId: 'pureQuitScene' })
           },
           NewExpression(node) {
-            if (rel() !== 'src/quit-scene.ts') return
+            if (rel() !== 'src/launcher/quit-scene.ts') return
             if (node.callee.type === 'Identifier' && node.callee.name === 'Date')
               context.report({ node, messageId: 'pureQuitScene' })
           },

@@ -6,8 +6,8 @@ import { parseArgs } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import type { CheckOutcome } from '../scripts/upgrade-checks.ts'
 import { linkPiDeclarationsSync } from '../scripts/resolve-pi.ts'
-import { ensureDistBundle } from '../src/dist-bundle.ts'
-import { ensureNative } from '../src/native.ts'
+import { ensureDistBundle } from '../src/core/dist-bundle.ts'
+import { ensureNative } from '../src/core/native.ts'
 
 interface Job {
   readonly suite: string

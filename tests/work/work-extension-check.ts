@@ -8,7 +8,7 @@ import { loadInstalledPi, makeClaims, toolCall } from '../workspace/workspace-ch
 import {
   createCoordinatorWorkTool,
   type CoordinatorLink,
-} from '../../src/work-child-coordination.ts'
+} from '../../src/work/child-coordination.ts'
 import {
   AttemptFactsSchema,
   AttemptOutcomeSchema,
@@ -16,11 +16,12 @@ import {
   READ_ONLY_CHILD_TOOLS,
   WorkResultSchema,
   type WorkResult,
-} from '../../src/work-domain.ts'
-import { workResultText } from '../../src/work-model-text.ts'
-import { childBrief } from '../../src/pi-child.ts'
-import { emptyWorkView, VIEW_INTERVAL_MS, type WorkView } from '../../src/work-view.ts'
-import { leadingLongSleep, waitOnlyCommand } from '../../src/work-wait-guard.ts'
+} from '../../src/work/domain.ts'
+import { createWorkExtension } from '../../src/work/extension.ts'
+import { workResultText } from '../../src/work/model-text.ts'
+import { childBrief } from '../../src/work/pi-child.ts'
+import { emptyWorkView, VIEW_INTERVAL_MS, type WorkView } from '../../src/work/view.ts'
+import { leadingLongSleep, waitOnlyCommand } from '../../src/work/wait-guard.ts'
 import { sessionFacts } from '../../scripts/usage-facts.ts'
 import { readSessions } from '../../scripts/usage-sessions.ts'
 import * as NodeServices from '@effect/platform-node/NodeServices'
@@ -1227,6 +1228,44 @@ return JSON.stringify({
     assert.deepEqual(lead.views.at(-1), emptyWorkView(sessionId))
     assert.deepEqual(lead.handlerErrors, [])
   })
+
+  await claim(
+    'closing work extension while session_start is hydrating does not resurrect a closed runtime',
+    async () => {
+      let startHandler: ((event: unknown, ctx: unknown) => Promise<void>) | undefined
+      const extension = createWorkExtension({
+        dataHome: '/dev/null',
+        profile: 'general',
+        workspace: {
+          lifecycle: {} as never,
+          attachment: {} as never,
+          requestHandoff: () => 'requested',
+        },
+        isWorkspaceParked: () => false,
+        workspaceBlockedAccess: didNotRun => didNotRun,
+      })
+      await extension.factory({
+        events: { emit: () => undefined },
+        on: (event: string, handler: (event: unknown, ctx: unknown) => Promise<void>) => {
+          if (event === 'session_start') startHandler = handler
+        },
+        registerTool: () => undefined,
+        registerCommand: () => undefined,
+      } as never)
+      assert.ok(startHandler !== undefined)
+      const ctx = {
+        cwd: fixture.root,
+        hasUI: false,
+        sessionManager: { getSessionId: () => 'close-race-session' },
+      }
+      const starting = startHandler({}, ctx)
+      const closing = extension.close('shutdown')
+      await closing
+      await starting
+      assert.equal(extension.willReactivate(), false)
+      assert.deepEqual(extension.restingState(), { state: 'done' })
+    }
+  )
 } finally {
   await fixture.close()
 }

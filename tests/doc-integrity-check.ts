@@ -1,17 +1,17 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
-import { basename, dirname, join, relative, resolve } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as Schema from 'effect/Schema'
 import { PI_CONTRACT_PAGES } from '../scripts/pi-upgrade.ts'
-import { LAUNCHER_ENTRY, STANDALONE_ENTRIES } from '../src/dist-bundle.ts'
-import { globalPiAuthPath } from '../src/preferences.ts'
-import { walResetSafe } from '../src/sqlite-version.ts'
-import { makeTerminalModuleSource } from '../src/terminal-module.ts'
-import { COPIED_PROFILE_DIRECTORIES, COPIED_PROFILE_FILES } from '../src/web-profile.ts'
-import { CoordinatorWorkInputSchema, LeadWorkInputSchema } from '../src/work-protocol.ts'
-import { WorkspaceToolInputSchema } from '../src/workspace-tool.ts'
+import { LAUNCHER_ENTRY, STANDALONE_ENTRIES } from '../src/core/dist-bundle.ts'
+import { globalPiAuthPath } from '../src/launcher/preferences.ts'
+import { walResetSafe } from '../src/core/sqlite-version.ts'
+import { makeTerminalModuleSource } from '../src/core/terminal-module.ts'
+import { COPIED_PROFILE_DIRECTORIES, COPIED_PROFILE_FILES } from '../src/web/profile.ts'
+import { CoordinatorWorkInputSchema, LeadWorkInputSchema } from '../src/work/protocol.ts'
+import { WorkspaceToolInputSchema } from '../src/workspace/tool.ts'
 import { makeClaims } from './workspace/workspace-check-support.ts'
 
 const { claim, passed } = makeClaims()
@@ -296,7 +296,7 @@ await claim(
     assert.ok(existsSync(answeringExtensionPath), `${answeringExtensionPath} exists`)
     const bundled = new Set<string>([LAUNCHER_ENTRY, ...STANDALONE_ENTRIES])
     assert.ok(
-      !bundled.has(basename(answeringExtensionPath)),
+      !bundled.has(relative(join(checkout, 'src'), answeringExtensionPath)),
       'answering extension is never bundled'
     )
   }

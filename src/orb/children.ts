@@ -4,7 +4,7 @@ import * as Exit from 'effect/Exit'
 import * as Scope from 'effect/Scope'
 import type * as Context from 'effect/Context'
 import type * as ChildProcessSpawner from 'effect/process/ChildProcessSpawner'
-import { errorText } from '../error-text.ts'
+import { errorText } from '../core/error-text.ts'
 import type {
   AttemptId,
   AttemptOrb,
@@ -12,8 +12,8 @@ import type {
   ChildOrbs,
   OrbReturn,
   PinnedStart,
-} from '../work-domain.ts'
-import type { WorkspaceLifecycle } from '../workspace-domain.ts'
+} from '../work/domain.ts'
+import type { WorkspaceLifecycle } from '../workspace/domain.ts'
 import type { KeystoneToken, Orbit } from './cloud.ts'
 import { deleteRecorded } from './deletion.ts'
 import {

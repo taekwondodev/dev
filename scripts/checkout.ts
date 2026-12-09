@@ -6,8 +6,8 @@ import * as Schema from 'effect/Schema'
 import * as Stream from 'effect/Stream'
 import * as ChildProcess from 'effect/process/ChildProcess'
 import * as ChildProcessSpawner from 'effect/process/ChildProcessSpawner'
-import { runCommand } from '../src/command.ts'
-import { errorText } from '../src/error-text.ts'
+import { runCommand } from '../src/core/command.ts'
+import { errorText } from '../src/core/error-text.ts'
 
 export class CommandError extends Schema.TaggedError<
   CommandError,

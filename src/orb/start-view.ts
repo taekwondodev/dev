@@ -10,7 +10,7 @@ import {
   stripFits,
   type OrbStartStrip,
   type QuitTerminal,
-} from '../quit-animation.ts'
+} from '../launcher/quit-animation.ts'
 import {
   LABEL_COLUMNS,
   commandStatus,
@@ -21,14 +21,14 @@ import {
   spinner,
   type Spinner,
   type TerminalStyle,
-} from '../quit-display.ts'
+} from '../launcher/quit-display.ts'
 import {
   ORB_SHAPE,
   type OrbArrival,
   type OrbStartScene,
   type QuitGraphics,
   type TerminalHold,
-} from '../quit-scene.ts'
+} from '../launcher/quit-scene.ts'
 import { clock, printDeletion, type DeletionProgress } from './deletion.ts'
 import { deleteCommand, shortId, type OrbSize, type OrbStatus } from './domain.ts'
 

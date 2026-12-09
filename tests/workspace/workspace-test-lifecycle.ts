@@ -6,9 +6,9 @@ import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
 import * as Schema from 'effect/Schema'
 import * as Scope from 'effect/Scope'
-import { distSourceDigest } from '../../src/dist-bundle.ts'
-import { errorText } from '../../src/error-text.ts'
-import { INSTALLATION_ROOT } from '../../src/installation-root.ts'
+import { distSourceDigest } from '../../src/core/dist-bundle.ts'
+import { errorText } from '../../src/core/error-text.ts'
+import { INSTALLATION_ROOT } from '../../src/core/installation-root.ts'
 import {
   WorkspaceError,
   type IsolateResult,
@@ -35,13 +35,13 @@ import {
   type WorkspaceView,
   type WriteOperation,
   type WriterAdmission,
-} from '../../src/workspace-domain.ts'
-import { makeWorkspaceLifecycle, type StartWorkspaceWorker } from '../../src/workspace-lifecycle.ts'
-import type { WorkspaceAdmission } from '../../src/workspace-shell.ts'
+} from '../../src/workspace/domain.ts'
+import { makeWorkspaceLifecycle, type StartWorkspaceWorker } from '../../src/workspace/lifecycle.ts'
+import type { WorkspaceAdmission } from '../../src/workspace/shell.ts'
 import {
   WorkspaceWorkerMessageSchema,
   type WorkspaceRpcOperation,
-} from '../../src/workspace-protocol.ts'
+} from '../../src/workspace/protocol.ts'
 import type { BashOperations } from '../../node_modules/@earendil-works/pi-coding-agent/dist/core/tools/bash.js'
 
 const isWorkerMessage = Schema.is(WorkspaceWorkerMessageSchema)
@@ -217,7 +217,7 @@ export const openShell = async (
 ): Promise<TestShell> => {
   const [NodeServices, { makeWorkspaceShell }] = await Promise.all([
     import('@effect/platform-node/NodeServices'),
-    import('../../src/workspace-shell.ts'),
+    import('../../src/workspace/shell.ts'),
   ])
   const scope = await Effect.runPromise(Scope.make())
   const shell = await Effect.runPromise(

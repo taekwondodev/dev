@@ -4,7 +4,7 @@ import * as FileSystem from 'effect/FileSystem'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
 import { join } from 'node:path'
-import { errorText } from '../error-text.ts'
+import { errorText } from '../core/error-text.ts'
 import {
   OrbConfigSchema,
   OrbCredentialsSchema,

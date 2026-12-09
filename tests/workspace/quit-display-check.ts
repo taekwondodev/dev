@@ -15,7 +15,7 @@ import {
   tasksToConfirm,
   tasksToRelease,
   terminalStyle,
-} from '../../src/quit-display.ts'
+} from '../../src/launcher/quit-display.ts'
 import {
   WorkspaceId,
   type CompletionVerdict,
@@ -23,7 +23,7 @@ import {
   type SweepOutcome,
   type SweepReceipt,
   type SweepRow,
-} from '../../src/workspace-domain.ts'
+} from '../../src/workspace/domain.ts'
 import { makeClaims } from './workspace-check-support.ts'
 
 const { claim, passed } = makeClaims()

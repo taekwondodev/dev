@@ -1,20 +1,20 @@
 import assert from 'node:assert/strict'
 import * as Effect from 'effect/Effect'
-import { createCoordinatorWorkTool } from '../../src/work-child-coordination.ts'
+import { createCoordinatorWorkTool } from '../../src/work/child-coordination.ts'
 import {
   asAttemptId,
   type AttemptOutcome,
   type AttemptSummary,
   type LogView,
   type WorkResult,
-} from '../../src/work-domain.ts'
+} from '../../src/work/domain.ts'
 import {
   outcomeText,
   outputPreview,
   quietFacts,
   quietText,
   workResultText,
-} from '../../src/work-model-text.ts'
+} from '../../src/work/model-text.ts'
 import { makeClaims } from '../workspace/workspace-check-support.ts'
 
 const { claim, passed } = makeClaims()

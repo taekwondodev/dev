@@ -8,7 +8,7 @@ import {
   stripFits,
   type OrbStrip,
   type QuitTerminal,
-} from '../quit-animation.ts'
+} from '../launcher/quit-animation.ts'
 import {
   LABEL_COLUMNS,
   commandStatus,
@@ -18,12 +18,17 @@ import {
   spinner,
   type Spinner,
   type TerminalStyle,
-} from '../quit-display.ts'
-import { ORB_SHAPE, type OrbScene, type QuitGraphics, type TerminalHold } from '../quit-scene.ts'
+} from '../launcher/quit-display.ts'
+import {
+  ORB_SHAPE,
+  type OrbScene,
+  type QuitGraphics,
+  type TerminalHold,
+} from '../launcher/quit-scene.ts'
 import type { DeletionProgress } from './deletion.ts'
 import type { SettledReturn } from './session.ts'
 import type { SpareLeft } from './spare.ts'
-import type { Divergence } from './transfer.ts'
+import { divergenceText } from './transfer.ts'
 
 export interface OrbQuitTerminal {
   readonly style: TerminalStyle
@@ -65,19 +70,6 @@ export type OrbDeletionResult =
 export interface OrbQuitResult {
   readonly work?: OrbWorkResult
   readonly deletion?: OrbDeletionResult
-}
-
-export const divergenceText = (reason: Divergence, branch: string): string => {
-  switch (reason) {
-    case 'branch-moved':
-      return `${branch} moved on the Mac, so the orb's commits cannot fast-forward it.`
-    case 'history-rewritten':
-      return `The orb rewrote the commit it was given (an amend or a rebase), so its commits cannot fast-forward ${branch}.`
-    case 'branch-switched':
-      return `The checkout is no longer on ${branch}.`
-    case 'overlap':
-      return "Local edits overlap the orb's changes."
-  }
 }
 
 const returnedWork = (commits: number, files: number): string =>

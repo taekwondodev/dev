@@ -15,16 +15,16 @@ import {
 import { userInfo } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { native, type DevNative } from '../../src/native.ts'
-import { WorkspaceError } from '../../src/workspace-domain.ts'
-import { WorkspaceAuthority } from '../../src/workspace-authority.ts'
-import { WorkspaceEngine } from '../../src/workspace-engine.ts'
-import { canonicalGitWorkspace } from '../../src/workspace-git.ts'
-import { authorityPaths } from '../../src/workspace-authority-root.ts'
-import { conversationRecord } from '../../src/workspace-attachment.ts'
-import { acquireConversationPresence } from '../../src/workspace-gates.ts'
-import { unsupportedAuthorityStorage } from '../../src/workspace-platform.ts'
-import { claimUpgradeWorktree } from '../../src/workspace-upgrade.ts'
+import { native, type DevNative } from '../../src/core/native.ts'
+import { WorkspaceError } from '../../src/workspace/domain.ts'
+import { WorkspaceAuthority } from '../../src/workspace/authority.ts'
+import { WorkspaceEngine } from '../../src/workspace/engine.ts'
+import { canonicalGitWorkspace } from '../../src/workspace/git.ts'
+import { authorityPaths } from '../../src/workspace/authority-root.ts'
+import { conversationRecord } from '../../src/workspace/attachment.ts'
+import { acquireConversationPresence } from '../../src/workspace/gates.ts'
+import { unsupportedAuthorityStorage } from '../../src/workspace/platform.ts'
+import { claimUpgradeWorktree } from '../../src/workspace/upgrade.ts'
 import { deferred } from './workspace-check-support.ts'
 import { openLifecycle } from './workspace-test-lifecycle.ts'
 import {
@@ -720,13 +720,13 @@ try {
     async () => {
       mkdirSync(raceRoot, { mode: 0o700 })
       await runChild(`
-        import { WorkspaceAuthority } from ${srcSpecifier('workspace-authority.ts')}
+        import { WorkspaceAuthority } from ${srcSpecifier('workspace/authority.ts')}
         new WorkspaceAuthority(${JSON.stringify(raceRoot)}).initialize()
       `)
       const owner = runChild(`
         import { renameSync, writeFileSync } from 'node:fs'
-        import { authorityPaths } from ${srcSpecifier('workspace-authority-root.ts')}
-        import { acquireConversationPresence } from ${srcSpecifier('workspace-gates.ts')}
+        import { authorityPaths } from ${srcSpecifier('workspace/authority-root.ts')}
+        import { acquireConversationPresence } from ${srcSpecifier('workspace/gates.ts')}
         const paths = authorityPaths(${JSON.stringify(raceRoot)})
         const errors = []
         for (let cycle = 0; cycle < 180; cycle += 1) {
@@ -747,8 +747,8 @@ try {
       const inspector = () =>
         runChild(`
           import { existsSync, readFileSync } from 'node:fs'
-          import { authorityPaths } from ${srcSpecifier('workspace-authority-root.ts')}
-          import { incarnationHeld } from ${srcSpecifier('workspace-gates.ts')}
+          import { authorityPaths } from ${srcSpecifier('workspace/authority-root.ts')}
+          import { incarnationHeld } from ${srcSpecifier('workspace/gates.ts')}
           const paths = authorityPaths(${JSON.stringify(raceRoot)})
           const errors = []
           let held = 0

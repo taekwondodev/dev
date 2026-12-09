@@ -27,19 +27,19 @@ import {
   type WorkspaceAssessment,
   type WorkspaceId,
   type WorkspaceReleaseResult,
-} from '../../src/workspace-domain.ts'
-import { decideCompletion } from '../../src/workspace-completion.ts'
-import { WorkspaceAuthority } from '../../src/workspace-authority.ts'
-import { checkTask } from '../../src/workspace-release.ts'
-import { terminalNextText } from '../../src/workspace-labels.ts'
-import { gitResult } from '../../src/workspace-git.ts'
+} from '../../src/workspace/domain.ts'
+import { decideCompletion } from '../../src/workspace/completion.ts'
+import { WorkspaceAuthority } from '../../src/workspace/authority.ts'
+import { checkTask } from '../../src/workspace/release.ts'
+import { terminalNextText } from '../../src/workspace/labels.ts'
+import { gitResult } from '../../src/workspace/git.ts'
 import {
   integrationFacts,
   isUnavailable,
   makeGitHubReader,
   type GitHubPullRequest,
   type GitHubReader,
-} from '../../src/workspace-evidence.ts'
+} from '../../src/workspace/evidence.ts'
 import {
   PublicationDestinations,
   WorkspaceToolError,
@@ -47,9 +47,9 @@ import {
   makeWorkspaceTool,
   workspaceToolParameters,
   type PublicationDestinationReader,
-} from '../../src/workspace-tool.ts'
+} from '../../src/workspace/tool.ts'
 import { type JsonObject, type Tool, validateToolArguments } from '@earendil-works/pi-ai'
-import type { StartWorkspaceWorker } from '../../src/workspace-lifecycle.ts'
+import type { StartWorkspaceWorker } from '../../src/workspace/lifecycle.ts'
 import {
   existingTaskArtifacts,
   formatReleaseResults,
@@ -57,18 +57,18 @@ import {
   releasePlan,
   reservedViews,
   unreservedCheckoutViews,
-} from '../../src/workspace-command.ts'
-import { newId } from '../../src/workspace-platform.ts'
-import { acquireMaintenance, acquireRuntime } from '../../src/runtime-coordination.ts'
-import { authorityPaths } from '../../src/workspace-authority-root.ts'
-import { acquirePathGates, releaseGates } from '../../src/workspace-gates.ts'
+} from '../../src/workspace/command.ts'
+import { newId } from '../../src/workspace/platform.ts'
+import { acquireMaintenance, acquireRuntime } from '../../src/core/runtime-coordination.ts'
+import { authorityPaths } from '../../src/workspace/authority-root.ts'
+import { acquirePathGates, releaseGates } from '../../src/workspace/gates.ts'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 import * as Schema from 'effect/Schema'
 import * as Clock from 'effect/Clock'
 import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
 import * as Scope from 'effect/Scope'
-import { switchNotRequested, type SwitchRequest } from '../../src/workspace-model-text.ts'
+import { switchNotRequested, type SwitchRequest } from '../../src/workspace/model-text.ts'
 import { classifyError } from '../../scripts/usage-facts.ts'
 import { makeClaims } from './workspace-check-support.ts'
 import { managedFacts, verdictName } from './workspace-completion-fixtures.ts'
