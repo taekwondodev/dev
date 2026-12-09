@@ -351,16 +351,6 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
         : engine.emitBoundary(active, emit, event, buildContext)
   }
 
-  let lastSplitCache:
-    | {
-        readonly model: Model
-        readonly head: AgentSession['messages'][number]
-        readonly second: AgentSession['messages'][number]
-        readonly leafId: string | null
-        readonly prefix: readonly AgentSession['messages'][number][] | undefined
-      }
-    | undefined
-
   const factory: ExtensionFactory = pi => {
     pi.on('context_with_system', (event, ctx) => {
       const selected = ctx.model
@@ -368,25 +358,7 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
       if (!model || !supportsMidConvoSystem(model) || event.messages.length < 2) return undefined
       const [head, second] = event.messages
       if (head?.role !== 'system' || second?.role !== 'compactionSummary') return undefined
-      const leafId = ctx.sessionManager.getLeafId()
-      if (
-        lastSplitCache !== undefined &&
-        lastSplitCache.model === model &&
-        lastSplitCache.head === head &&
-        lastSplitCache.second === second &&
-        lastSplitCache.leafId === leafId
-      )
-        return lastSplitCache.prefix === undefined
-          ? undefined
-          : { messages: [...lastSplitCache.prefix, ...event.messages.slice(2)] }
       const messages = splitCompactedSystem(model, event.messages, ctx.sessionManager.getBranch())
-      lastSplitCache = {
-        model,
-        head,
-        second,
-        leafId,
-        prefix: messages?.slice(0, 3),
-      }
       return messages === undefined ? undefined : { messages }
     })
     pi.on('input', () => {

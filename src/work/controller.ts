@@ -1310,7 +1310,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       record.artifactAtCompletion !== undefined &&
       !record.artifactAtCompletion.unavailable &&
       !record.artifactAtCompletion.untracked
-    const current = needsArtifact ? yield* readArtifactStateForStart(record.cwd) : undefined
+    const current = needsArtifact ? yield* artifactState(record.cwd) : undefined
     const staleArtifact = changedArtifact(record.artifactAtCompletion, current)
     const streams: readonly LogRequest['stream'][] =
       record.kind === 'agent' ? ['result', 'stderr'] : ['stdout', 'stderr']
@@ -2862,7 +2862,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
         if (Result.isFailure(observation)) cleanupError = errorText(observation.failure)
 
         const completedAt = yield* Clock.currentTimeMillis
-        const artifactAtCompletion = yield* readArtifactStateForStart(record.cwd)
+        const artifactAtCompletion = yield* artifactState(record.cwd)
         const changedDuringRun = changedArtifact(record.artifactAtStart, artifactAtCompletion)
         const saved = yield* Effect.result(
           commit(job, () =>

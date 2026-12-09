@@ -38,7 +38,7 @@ const httpsAgentFor = (ca: Buffer): Https.Agent => {
   const existing = httpsAgents.get(ca)
   if (existing !== undefined) return existing
   const https = process.getBuiltinModule('node:https') as typeof Https
-  const created = new https.Agent({ ca, keepAlive: true })
+  const created = new https.Agent({ ca, keepAlive: true, timeout: 5_000 })
   httpsAgents.set(ca, created)
   return created
 }

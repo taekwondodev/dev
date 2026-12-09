@@ -106,6 +106,7 @@ export const ensureDistBundle = async (root: string = INSTALLATION_ROOT): Promis
         ...sharedOptions,
         entryPoints: { 'launcher-runtime': join(root, 'src', LAUNCHER_ENTRY) },
         splitting: true,
+        chunkNames: 'lr-[name]-[hash]',
       }),
       ...SPLIT_STANDALONE_ENTRIES.map(([name, prefix]) =>
         esbuild.build({

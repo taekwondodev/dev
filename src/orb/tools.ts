@@ -182,9 +182,12 @@ const lsOperations = (ssh: OrbSsh, signal?: AbortSignal): LsOperations => {
         `p=${shq(path)}; [ -e "$p" ] || exit 2; [ -d "$p" ] || exit 1`,
         signal
       )
-      if (code === 2) return false
-      listed.set(path, code === 0)
-      return true
+      if (code === 0 || code === 1) {
+        listed.set(path, code === 0)
+        return true
+      }
+      listed.delete(path)
+      return false
     },
     stat: async path => {
       const known = listed.get(path)

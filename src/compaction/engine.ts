@@ -439,8 +439,34 @@ export const createCompactionEngine = ({
   let nativeLoading = false
   let pendingSchedule = false
   let lastWaitCheck:
-    | { readonly job: Preparation; readonly leafId: string | null; readonly model: unknown }
+    | {
+        readonly job: Preparation
+        readonly leafId: string | null
+        readonly model: unknown
+        readonly autoCompactionEnabled: boolean
+        readonly enabled: boolean
+        readonly reserveTokens: number
+        readonly window: number
+      }
     | undefined
+
+  const waitCheckState = (active: AgentSession, job: Preparation) => {
+    const { model } = active
+    if (!model) return undefined
+    const settings = active.settingsManager.getCompactionSettings(model)
+    const window = isVirtualModel(model)
+      ? (active.getContextUsage()?.contextWindow ?? model.contextWindow)
+      : model.contextWindow
+    return {
+      job,
+      leafId: active.sessionManager.getLeafId(),
+      model,
+      autoCompactionEnabled: active.autoCompactionEnabled,
+      enabled: settings.enabled,
+      reserveTokens: settings.reserveTokens,
+      window,
+    }
+  }
   const loadNative = Effect.gen(function* () {
     const loaded = yield* Effect.tryPromise({
       try: () => importPiModule<typeof Native>(nativePath),
@@ -686,13 +712,18 @@ export const createCompactionEngine = ({
     const ready = state
     if (loadedNative === undefined || ready.phase !== 'ready' || !ready.job.session.isIdle) return
     const active = ready.job.session
-    const leafId = active.sessionManager.getLeafId()
+    const waitState = waitCheckState(active, ready.job)
     if (
       validated === undefined &&
+      waitState !== undefined &&
       lastWaitCheck !== undefined &&
-      lastWaitCheck.job === ready.job &&
-      lastWaitCheck.leafId === leafId &&
-      lastWaitCheck.model === active.model
+      lastWaitCheck.job === waitState.job &&
+      lastWaitCheck.leafId === waitState.leafId &&
+      lastWaitCheck.model === waitState.model &&
+      lastWaitCheck.autoCompactionEnabled === waitState.autoCompactionEnabled &&
+      lastWaitCheck.enabled === waitState.enabled &&
+      lastWaitCheck.reserveTokens === waitState.reserveTokens &&
+      lastWaitCheck.window === waitState.window
     )
       return
     let branch: readonly SessionEntry[]
@@ -709,7 +740,7 @@ export const createCompactionEngine = ({
     }
     const decision = evaluateApplication(active, ready.result, { branch, projection })
     if (decision.kind === 'wait') {
-      lastWaitCheck = { job: ready.job, leafId, model: active.model }
+      lastWaitCheck = waitState
       return
     }
     lastWaitCheck = undefined
@@ -1133,10 +1164,7 @@ export const createCompactionEngine = ({
     }
     const decision = evaluateApplication(active, ready.result, { boundary: event, branch })
     if (decision.kind === 'wait') {
-      lastWaitCheck =
-        event.entries.length === 0
-          ? { job: ready.job, leafId: active.sessionManager.getLeafId(), model: active.model }
-          : undefined
+      lastWaitCheck = event.entries.length === 0 ? waitCheckState(active, ready.job) : undefined
       return
     }
     lastWaitCheck = undefined

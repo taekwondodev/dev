@@ -314,7 +314,6 @@ export class WorkspaceAuthority {
   private initialized = false
   private storageChecked = false
   private closed = false
-  private vnodesPolledRegion = -1
 
   constructor(root: string) {
     this.root = canonicalRoot(root)
@@ -343,8 +342,6 @@ export class WorkspaceAuthority {
 
   private pollVnodes(): void {
     if (this.watcherId === undefined) return
-    if (this.holdDepth > 0 && this.vnodesPolledRegion === this.region) return
-    if (this.holdDepth > 0) this.vnodesPolledRegion = this.region
     let dirty: Int32Array | null
     try {
       dirty = native().vnodeWatcherPoll(this.watcherId)

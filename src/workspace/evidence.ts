@@ -1226,13 +1226,9 @@ export const integrationFacts = (
   const rejected: string[] = []
   for (const [number, via] of [...found].toSorted(([left], [right]) => left - right)) {
     const cached = evaluatedOverride?.number === number ? evaluatedOverride : undefined
-    const preloaded =
-      bundledEvidence !== undefined && number === target.pullRequest
-        ? { pullRequest: bundledEvidence.pullRequest, lastCommit: bundledEvidence.lastCommit }
-        : undefined
     const bound =
       cached?.binding ??
-      bindPullRequest(reader, checkout, target, number, tip.sha, preloaded, commitPresent)
+      bindPullRequest(reader, checkout, target, number, tip.sha, undefined, commitPresent)
     if (bound.kind === 'rejected') {
       rejected.push(bound.reason)
       continue

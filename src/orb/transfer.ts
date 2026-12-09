@@ -400,6 +400,8 @@ export const fetchWork = Effect.fnUntraced(function* (
       `+refs/dev/end:${input.endRef}`,
     ])
   )
+  if (!input.endRef.startsWith('refs/') || !input.baseRef.startsWith('refs/'))
+    return yield* orbFailure('Orb return refs must start with refs/')
   const parsed = (yield* git.text([
     'rev-parse',
     `${input.endRef}^{commit}`,
@@ -411,6 +413,7 @@ export const fetchWork = Effect.fnUntraced(function* (
     `${input.endRef}^1^{tree}`,
   ])).split('\n')
   const [end, orbHead, base, synced, endTree, baseTree, orbHeadTree] = parsed
+  const HEX_OID = /^[0-9a-f]{40,64}$/
   if (
     parsed.length !== 7 ||
     end === undefined ||
@@ -419,7 +422,8 @@ export const fetchWork = Effect.fnUntraced(function* (
     synced === undefined ||
     endTree === undefined ||
     baseTree === undefined ||
-    orbHeadTree === undefined
+    orbHeadTree === undefined ||
+    !parsed.every(value => HEX_OID.test(value))
   )
     return yield* orbFailure('Git did not return all expected revisions for returned orb work')
   if (orbHead === synced && endTree === baseTree) return { kind: 'unchanged' } as const
