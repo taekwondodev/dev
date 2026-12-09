@@ -438,6 +438,9 @@ export const createCompactionEngine = ({
   const runSync = Effect.runSyncWith(services)
   let nativeLoading = false
   let pendingSchedule = false
+  let lastWaitCheck:
+    | { readonly job: Preparation; readonly leafId: string | null; readonly model: unknown }
+    | undefined
   const loadNative = Effect.gen(function* () {
     const loaded = yield* Effect.tryPromise({
       try: () => importPiModule<typeof Native>(nativePath),
@@ -531,6 +534,7 @@ export const createCompactionEngine = ({
   const invalidate = (phase: 'dormant' | 'suspended' | 'closed', reason: DiscardReason) => {
     if (state.phase === 'closed') return
     pendingSchedule = false
+    lastWaitCheck = undefined
     generation += 1
     const job =
       state.phase === 'preparing' || state.phase === 'ready'
@@ -682,6 +686,15 @@ export const createCompactionEngine = ({
     const ready = state
     if (loadedNative === undefined || ready.phase !== 'ready' || !ready.job.session.isIdle) return
     const active = ready.job.session
+    const leafId = active.sessionManager.getLeafId()
+    if (
+      validated === undefined &&
+      lastWaitCheck !== undefined &&
+      lastWaitCheck.job === ready.job &&
+      lastWaitCheck.leafId === leafId &&
+      lastWaitCheck.model === active.model
+    )
+      return
     let branch: readonly SessionEntry[]
     let projection: SessionProjection
     if (validated !== undefined && validated.job === ready.job) {
@@ -695,7 +708,11 @@ export const createCompactionEngine = ({
       }
     }
     const decision = evaluateApplication(active, ready.result, { branch, projection })
-    if (decision.kind === 'wait') return
+    if (decision.kind === 'wait') {
+      lastWaitCheck = { job: ready.job, leafId, model: active.model }
+      return
+    }
+    lastWaitCheck = undefined
     if (decision.kind === 'stale') {
       invalidate('dormant', 'stale-context')
       return
@@ -1115,7 +1132,14 @@ export const createCompactionEngine = ({
       return
     }
     const decision = evaluateApplication(active, ready.result, { boundary: event, branch })
-    if (decision.kind === 'wait') return
+    if (decision.kind === 'wait') {
+      lastWaitCheck =
+        event.entries.length === 0
+          ? { job: ready.job, leafId: active.sessionManager.getLeafId(), model: active.model }
+          : undefined
+      return
+    }
+    lastWaitCheck = undefined
     if (decision.kind === 'stale') {
       invalidate('dormant', 'stale-context')
       return

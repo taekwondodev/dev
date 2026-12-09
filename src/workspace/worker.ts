@@ -339,13 +339,13 @@ if (port !== null && engine !== undefined) {
         const attachment = requireAttachment(request.attachmentId)
         const { operation } = request
         const sweep: AllocationSweep =
-          operation.kind === 'write'
-            ? allocationSweep(
+          operation.kind === 'read'
+            ? () => undefined
+            : allocationSweep(
                 request.attachmentId,
                 sentAt,
                 releaseBundleLoaded ?? (await loadReleaseBundle())
               )
-            : () => undefined
         const scoped = operation.kind === 'write' ? operation.scoped : undefined
         return replyTo(
           'authorize',

@@ -2099,10 +2099,29 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
           activeManager = context.sessionManager as SessionManager
       })
 
-      api.on('tool_call', (event, context) => runPromise(safeToolCall(api, event, context)))
+      api.on('tool_call', (event, context) => {
+        if (!isBlocked()) {
+          const effect = resolveToolEffect(api, event.toolName)
+          if (
+            effect === 'orb-remote' ||
+            effect === 'work-owner' ||
+            effect === 'web-read' ||
+            effect === 'codemode'
+          )
+            return undefined
+        }
+        return runPromise(safeToolCall(api, event, context))
+      })
 
-      api.on('tool_execution_end', (event, context) =>
-        runPromise(
+      api.on('tool_execution_end', (event, context) => {
+        if (!nativeWrites.has(event.toolCallId) && pendingShellAdmissions.length === 0) {
+          readerWarnings.delete(event.toolCallId)
+          endRunForHandoff(context)
+          endRunForReview(context)
+          endRunForDismissal(context)
+          return undefined
+        }
+        return runPromise(
           nativeWrites.finish(event.toolCallId).pipe(
             Effect.andThen(settleUnconsumedShell(event.toolCallId, context)),
             Effect.ensuring(
@@ -2115,7 +2134,7 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
             )
           )
         )
-      )
+      })
 
       api.on('tool_result', event => {
         const warning = readerWarnings.get(event.toolCallId)

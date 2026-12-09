@@ -77,3 +77,11 @@ export const waitRefusal = (running: string): string =>
 
 export const sleepRefusal = (): string =>
   `Refused: this command starts with a sleep of ${LONG_SLEEP_SECONDS} seconds or more. Run the wait with work (action: "process"), e.g. \`until <check>; do sleep 30; done\`. Do independent work or end your turn; dev sends the result when ready.`
+
+export const quotaExhausted = (message: string | undefined): boolean => {
+  const text = message ?? ''
+  if (/\b(?:edquot|disk|filesystem|inode|memory|heap)\b/i.test(text)) return false
+  return /insufficient_quota|quota.{0,40}(exceed|exhaust)|usage.limit|usage_limit|credit.balance|billing.hard.limit|subscription.{0,40}(limit|exhaust)/i.test(
+    text
+  )
+}

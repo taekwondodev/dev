@@ -239,9 +239,9 @@ const makeLifecycle = (initial: AttemptRecord): AttemptLifecycle => {
     const didChange = mutate()
     if (didChange) {
       state.record.revision = nextRevision(state.record.revision)
-      cachedSnapshot = undefined
+      cachedSnapshot = recordOf(state)
     }
-    return resultOf(state, true, didChange, didChange ? undefined : currentSnapshot())
+    return resultOf(state, true, didChange, currentSnapshot())
   }
   const rejected = (): LifecycleTransition => resultOf(state, false, false, currentSnapshot())
   const put = <K extends keyof AttemptFacts>(key: K, value: AttemptFacts[K]): boolean => {
@@ -480,7 +480,7 @@ const makeLifecycle = (initial: AttemptRecord): AttemptLifecycle => {
 
   return {
     token,
-    snapshot: () => recordOf(state),
+    snapshot: currentSnapshot,
     state: () => phaseOf(state.phase),
     status: () => statusOf(state.phase),
     isActive: () => state.phase._tag === 'active',

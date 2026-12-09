@@ -1370,7 +1370,8 @@ const recordExecutionFact = (
               revision: current.revision + 1,
               updatedAt,
             },
-            current
+            current,
+            current.withinUseId !== undefined
           )
           return true
         }
@@ -1390,7 +1391,8 @@ const recordExecutionFact = (
                 revision: current.revision + 1,
                 updatedAt,
               },
-              current
+              current,
+              current.withinUseId !== undefined
             )
             return true
           }
@@ -1405,7 +1407,8 @@ const recordExecutionFact = (
               revision: current.revision + 1,
               updatedAt,
             },
-            current
+            current,
+            current.withinUseId !== undefined
           )
           return true
         }
@@ -1477,7 +1480,7 @@ const reportScopedOperation = (
           revision: latest.revision + 1,
           updatedAt: now(),
         }
-        saveUse(db, completed, latest)
+        saveUse(db, completed, latest, latest.withinUseId !== undefined)
         return completed
       }
       if (latest.stage !== 'authorized' && latest.stage !== 'operation-started')
