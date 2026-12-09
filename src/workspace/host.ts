@@ -104,7 +104,12 @@ import {
 import { authorityPaths, taskArtifactsPath } from './authority-root.ts'
 import { hasErrorCode, privateDirectory } from './platform.ts'
 import { leadShellExecution, makeWorkspaceShell } from './shell.ts'
-import { isIntegratedCodemode, isIntegratedReader } from '../core/integrated-tools.ts'
+import {
+  isIntegratedCodemode,
+  isIntegratedReader,
+  isIntegratedWork,
+  isIntegratedWorkspace,
+} from '../core/integrated-tools.ts'
 
 export class WorkspaceHostError extends Schema.TaggedError<
   WorkspaceHostError,
@@ -486,10 +491,8 @@ function toolEffect(tool: HostToolInfo | undefined): ToolEffect | undefined {
   if (source === 'builtin' && READ_BUILTIN_TOOLS.has(tool.name)) return 'read'
   if (source === 'sdk' && path === '<sdk:bash>') return 'workspace-shell'
   if (source === 'sdk' && (path === '<sdk:write>' || path === '<sdk:edit>')) return 'native-write'
-  if (source === 'inline' && path === '<inline:dev:work>' && tool.name === 'work')
-    return 'work-owner'
-  if (source === 'inline' && path === '<inline:dev:workspace-host>' && tool.name === 'workspace')
-    return 'workspace-tool'
+  if (isIntegratedWork(tool)) return 'work-owner'
+  if (isIntegratedWorkspace(tool)) return 'workspace-tool'
   if (isIntegratedReader(tool)) return 'web-read'
   if (isIntegratedCodemode(tool)) return 'codemode'
   return undefined

@@ -36,11 +36,14 @@ import { AbsolutePath, WorkspaceGrantSchema } from '../workspace/domain.ts'
 import { childWorkspaceExtension, type CheckChildWorkspace } from './child-workspace.ts'
 import type { AddressResolver } from '../web/network.ts'
 import type { BrowserOwnerError } from '../web/browser-owner.ts'
-import type { WebReader } from '../web/reader.ts'
-import { CODEMODE_TOOL, READ_URL_TOOL } from '../core/integrated-tools.ts'
-import { createBackgroundCompaction, fenceRuntimeDisposal } from '../compaction/background.ts'
+import { CODEMODE_EXTENSION, CODEMODE_TOOL, READ_URL_TOOL } from '../core/integrated-tools.ts'
+import {
+  BACKGROUND_COMPACTION_EXTENSION,
+  createBackgroundCompaction,
+  fenceRuntimeDisposal,
+} from '../compaction/index.ts'
 import { loadCodemodeOutputLimit, showingOutputLimit } from '../launcher/codemode-output-limit.ts'
-import { createWebExtension } from '../web/extension.ts'
+import { createWebExtension, WEB_EXTENSION, type WebReader } from '../web/index.ts'
 import { makeNativeWrites } from '../workspace/native-write.ts'
 import { errorText, redactSecrets } from '../core/error-text.ts'
 import { gitEnvironment as isolatedGitEnvironment } from '../workspace/git-env.ts'
@@ -1414,7 +1417,7 @@ const acquireSession = Effect.fn('acquireSession')(function* (
                 },
               }),
           extensionFactories: [
-            { name: 'dev:background-compaction', factory: compaction.factory },
+            { name: BACKGROUND_COMPACTION_EXTENSION, factory: compaction.factory },
             {
               name: 'dev:child-workspace',
               factory: childWorkspaceExtension(
@@ -1424,9 +1427,9 @@ const acquireSession = Effect.fn('acquireSession')(function* (
                 checkWorkspace
               ),
             },
-            { name: 'dev:web', factory: createWebExtension(webReader).factory },
+            { name: WEB_EXTENSION, factory: createWebExtension(webReader).factory },
             {
-              name: 'dev:codemode',
+              name: CODEMODE_EXTENSION,
               factory: applyShowingOutputLimit(
                 loaded.api.createCodemodeExtension({ mode: 'on', models: false })
               ),

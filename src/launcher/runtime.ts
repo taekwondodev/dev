@@ -67,19 +67,18 @@ import {
 } from '../core/pi-runtime.ts'
 import { displayPath } from '../core/display-text.ts'
 import type * as LauncherSessionModules from './session-modules.ts'
-import type { WebReader } from '../web/reader.ts'
-import type { BrowserOwnerStatus } from '../web/browser-owner.ts'
+import type { BrowserOwnerStatus, WebReader } from '../web/index.ts'
 import { acquireRuntime, type CoordinationOptions } from '../core/runtime-coordination.ts'
 import { createSessionGuard } from './session-guard.ts'
 import { makeWorkspaceLifecycle } from '../workspace/lifecycle.ts'
 import type {
   SweepReceipt,
   WorkspaceError,
+  WorkspaceHost,
   WorkspaceId,
   WorkspaceLifecycle,
   WorkspaceReleaseResult,
-} from '../workspace/domain.ts'
-import type { WorkspaceHost } from '../workspace/host.ts'
+} from '../workspace/index.ts'
 import type * as WorkspaceCommand from '../workspace/command.ts'
 import type { ResumeCandidate } from '../workspace/command.ts'
 import type * as QuitDisplay from './quit-display.ts'
@@ -756,13 +755,16 @@ const createRuntime = Effect.fnUntraced(function* (
     })
   )
   const extensions: readonly NamedExtension[] = [
-    { name: 'dev:background-compaction', factory: compaction.factory },
+    { name: sessionModules.BACKGROUND_COMPACTION_EXTENSION, factory: compaction.factory },
     { name: 'dev:session-guard', factory: guard.factory },
-    { name: 'dev:work', factory: work.factory },
-    { name: 'dev:workspace-host', factory: workspaceHost.extensionFactory },
-    { name: 'dev:web', factory: sessionModules.createWebExtension(webReader).factory },
+    { name: sessionModules.WORK_EXTENSION, factory: work.factory },
+    { name: sessionModules.WORKSPACE_HOST_EXTENSION, factory: workspaceHost.extensionFactory },
     {
-      name: 'dev:codemode',
+      name: sessionModules.WEB_EXTENSION,
+      factory: sessionModules.createWebExtension(webReader).factory,
+    },
+    {
+      name: sessionModules.CODEMODE_EXTENSION,
       factory: sessionModules.showingOutputLimit(api.createCodemodeExtension({ mode: 'on' })),
     },
     { name: 'dev:codemode-output-limit', factory: codemodeOutputLimit },
