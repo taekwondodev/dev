@@ -693,21 +693,7 @@ const stageWorkspace = (
       !uses.inUse &&
       needsIntegration(residue, ownCommits) &&
       !(context.forSweep === true && branchWithoutCommits)
-    let target: TargetView = willDerive
-      ? {
-          source: 'not-assessed',
-          description: 'Dev checks the destination branch once the checkout is idle.',
-        }
-      : (recordedTarget(workspace.path, override, branch) ??
-        (uses.inUse
-          ? {
-              source: 'not-assessed',
-              description: 'Dev checks the destination branch once the checkout is idle.',
-            }
-          : {
-              source: 'not-needed',
-              description: 'No changes or commits to land; no destination needed.',
-            }))
+    let target: TargetView
     let integration: IntegrationFacts = integrationUnknown('Integration is not needed here.')
     if (willDerive) {
       const derived = deriveTarget(readers.github, workspace.path, override, branch)
@@ -726,6 +712,18 @@ const stageWorkspace = (
         } catch (cause) {
           integration = integrationUnknown(`Integration could not be read: ${errorText(cause)}`)
         }
+    } else {
+      target =
+        recordedTarget(workspace.path, override, branch) ??
+        (uses.inUse
+          ? {
+              source: 'not-assessed',
+              description: 'Dev checks the destination branch once the checkout is idle.',
+            }
+          : {
+              source: 'not-needed',
+              description: 'No changes or commits to land; no destination needed.',
+            })
     }
     const completion = decideCompletion({
       ...factsBase,

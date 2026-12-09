@@ -25,14 +25,13 @@ import { MAX_PACKED_REFS_BYTES, readSmallRegularFile } from './git-metadata.ts'
 import { canonicalPath, isWithin } from './paths.ts'
 import {
   RepositoryCatalogSchema,
-  getWorkspace,
   getWorkspaceByPath,
   putWorkspace,
   makeWorkspaceRecord,
   matchesGitWorkspace,
   hasVerifiedConfigStamp,
   matchesVerifiedConfigStamp,
-  getReservationById,
+  getTaskReservedWorkspaces,
   getBinding,
   validateWorkspacePath,
   validateWorkspacePathIdentity,
@@ -1432,20 +1431,11 @@ export const taskWorkspaces = (
   for (const repo of candidates) {
     let found = false
     inDb(authority, repo, db => {
-      for (const row of rows(
-        db,
-        'SELECT id FROM reservations WHERE task_id=? ORDER BY id',
-        taskId
-      )) {
-        found = true
-        const reservation = getReservationById(db, textField(row, 'id'))
-        if (reservation === undefined || reservation.taskId !== taskId)
-          requireReview(`Saved checkout disagrees with task: ${taskId}`)
-        const workspace = getWorkspace(db, reservation.workspaceId)
-        if (workspace === undefined)
-          requireReview(`Checkout kept for task is missing: ${reservation.workspaceId}`)
+      const entries = getTaskReservedWorkspaces(db, taskId)
+      if (entries.length === 0) return
+      found = true
+      for (const { reservation, workspace } of entries)
         result.push({ repo, reservation, workspace })
-      }
     })
     if (found && indexed.length === 0) authority.tryEnsureTaskIndexed(repo, taskId)
   }

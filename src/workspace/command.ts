@@ -476,11 +476,11 @@ export const checkoutInspectionFailedText = (detail: string): string =>
   `Checkout inspection failed: ${detail}`
 
 export const runReadOnlyWorkspaceCommand = Effect.fnUntraced(
-  function* <R, RootR>(
-    openLifecycle: Effect.Effect<WorkspaceLifecycle, never, R>,
+  function* <R, RootR, E extends { readonly message: string } = never>(
+    openLifecycle: Effect.Effect<WorkspaceLifecycle, E, R>,
     command: ReadOnlyWorkspaceCommand,
     scope: WorkspaceListScope<RootR>
-  ): Effect.fn.Return<WorkspaceCommandResult, WorkspaceError, R | RootR> {
+  ): Effect.fn.Return<WorkspaceCommandResult, WorkspaceError | E, R | RootR> {
     if (command.kind === 'check') {
       const lifecycle = yield* openLifecycle
       const assessments = yield* lifecycle.check({

@@ -2,9 +2,11 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import type * as Pi from '@earendil-works/pi-coding-agent'
 import {
   CODEMODE_OUTPUT_TOKENS,
   type ParseCodemodeSource,
+  showingOutputLimit,
   withOutputLimit,
   withRecoveryHint,
 } from '../../src/launcher/codemode-output-limit.ts'
@@ -160,6 +162,8 @@ await claim(
       [numbered(300, 30), 100, [6, 295]],
       [numbered(300, 30), 1000, [52, 250]],
       [`…3 tokens truncated… printed\n${numbered(40, 10)}`, 30, [3, 38]],
+      [`prefix…kept\n${numbered(40, 10)}`, 30, [4, 38]],
+      [`……kept\n${numbered(40, 10)}`, 30, [4, 38]],
       ['one single long line '.repeat(200), 100, [1, 1]],
     ]
     for (const [full, tokens, range] of cases) {
@@ -188,6 +192,9 @@ await claim(
     const path = join(directory, 'unchanged.txt')
     const { text } = piCut(full, 30, path)
     assert.match(withRecoveryHint(text, path), HINT)
+    const ellipsisPath = join(directory, 'saved…output.txt')
+    const ellipsisCut = piCut(full, 30, ellipsisPath)
+    assert.match(withRecoveryHint(ellipsisCut.text, ellipsisPath), HINT)
     for (const [candidate, savedPath] of [
       [text, join(directory, 'other.txt')],
       [text.replace('Warning: truncated', 'Note: truncated'), path],
@@ -203,4 +210,27 @@ await claim(
 )
 
 rmSync(directory, { recursive: true, force: true })
+
+await claim(
+  "showingOutputLimit replaces Pi's default max_output_tokens example on the registered codemode tool description",
+  async () => {
+    const registered: Pi.ToolDefinition[] = []
+    await showingOutputLimit(pi.createCodemodeExtension({ mode: 'on' }))({
+      registerTool: (tool: Pi.ToolDefinition) => {
+        registered.push(tool)
+      },
+      on: () => undefined,
+    } as unknown as Pi.ExtensionAPI)
+    const codemode = registered.find(tool => tool.name === 'codemode')
+    assert.ok(codemode !== undefined, 'codemode tool was not registered')
+    assert.ok(
+      codemode.description.includes(
+        `// @options: {"max_output_tokens": ${CODEMODE_OUTPUT_TOKENS}, "timeout_ms": 60000}`
+      ),
+      codemode.description
+    )
+    assert.doesNotMatch(codemode.description, /"max_output_tokens": 10000/)
+  }
+)
+
 console.log(JSON.stringify({ result: 'passed', checks: passed }, null, 2))

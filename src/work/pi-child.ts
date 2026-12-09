@@ -38,7 +38,7 @@ import {
 import { AbsolutePath, WorkspaceGrantSchema } from '../workspace/domain.ts'
 import { childWorkspaceExtension, type CheckChildWorkspace } from './child-workspace.ts'
 import type { AddressResolver } from '../web/network.ts'
-import type { BrowserOwnerError } from '../web/browser-owner.ts'
+import type { BrowserOwnerError } from '../web/browser-client.ts'
 import {
   CODEMODE_EXTENSION,
   CODEMODE_TOOL,

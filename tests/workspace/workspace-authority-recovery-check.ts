@@ -17,7 +17,7 @@ import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { native, type DevNative } from '../../src/core/native.ts'
 import { WorkspaceError } from '../../src/workspace/domain.ts'
-import { WorkspaceAuthority } from '../../src/workspace/authority.ts'
+import { WorkspaceAuthority, taskWorkspaces } from '../../src/workspace/authority.ts'
 import { WorkspaceEngine } from '../../src/workspace/engine.ts'
 import { canonicalGitWorkspace } from '../../src/workspace/git.ts'
 import { authorityPaths } from '../../src/workspace/authority-root.ts'
@@ -1378,6 +1378,101 @@ try {
       } finally {
         await caseLifecycle.close()
         await secondEngine.close()
+      }
+    }
+  )
+
+  await claim(
+    'bulk inspection skips corrupt uses on removed checkouts while taskWorkspaces flags a reservation whose checkout row is missing',
+    async () => {
+      const bulkRepo = join(sandbox, 'bulk-inspect-repo')
+      initRepository(bulkRepo, 'tracked.txt', 'bulk inspect fixture\n')
+      const bulkRoot = join(sandbox, 'bulk-inspect-authority')
+      const bulkLifecycle = await openLifecycle({ root: bulkRoot })
+      try {
+        const owner = await bulkLifecycle.attach({
+          conversation: conversation('bulk-owner'),
+          cwd: bulkRepo,
+        })
+        const grant = ready(await owner.authorize({ kind: 'write' }))
+        assert.ok(grant.taskId !== undefined)
+        const { taskId } = grant
+        await owner.close()
+        const shardDb = new DatabaseSync(
+          join(authorityPaths(bulkRoot).repos, grant.repositoryId, 'records.sqlite')
+        )
+        try {
+          const removedId = '00000000-0000-4000-8000-000000000001'
+          shardDb
+            .prepare(
+              'INSERT INTO workspaces(id,path_key,path,origin,status,revision,payload) VALUES(?,?,?,?,?,?,?)'
+            )
+            .run(
+              removedId,
+              'removed-key',
+              join(sandbox, 'gone-checkout'),
+              'managed',
+              'removed',
+              1,
+              JSON.stringify({
+                id: removedId,
+                repositoryId: grant.repositoryId,
+                path: join(sandbox, 'gone-checkout'),
+                pathKey: 'removed-key',
+                gitAdminPath: join(sandbox, 'gone-admin'),
+                commonPath: join(bulkRepo, '.git'),
+                objectFormat: 'sha1',
+                origin: 'managed',
+                status: 'removed',
+                revision: 1,
+                createdAt: 1,
+              })
+            )
+          shardDb
+            .prepare(
+              'INSERT INTO uses(id,workspace_id,task_id,reservation_id,acquisition_id,access,stage,within_use_id,revision,payload) VALUES(?,?,?,?,?,?,?,?,?,?)'
+            )
+            .run(
+              'corrupt-use-removed',
+              removedId,
+              null,
+              null,
+              null,
+              'read',
+              'quiescent',
+              null,
+              0,
+              '{corrupt'
+            )
+        } finally {
+          shardDb.close()
+        }
+        const views = await bulkLifecycle.inspect({})
+        assert.equal(views.length, 1, 'bulk inspect skips removed checkout and its corrupt uses')
+        assert.equal(views[0]?.workspaceId, grant.workspaceId)
+        const danglingDb = new DatabaseSync(
+          join(authorityPaths(bulkRoot).repos, grant.repositoryId, 'records.sqlite')
+        )
+        try {
+          danglingDb.exec('PRAGMA foreign_keys = OFF')
+          danglingDb.prepare('DELETE FROM workspaces WHERE id=?').run(grant.workspaceId)
+        } finally {
+          danglingDb.close()
+        }
+        const authority = new WorkspaceAuthority(bulkRoot)
+        try {
+          assert.throws(
+            () => taskWorkspaces(authority, taskId),
+            error =>
+              error instanceof WorkspaceError &&
+              error.outcome === 'review-required' &&
+              /Checkout kept for task is missing/.test(error.message)
+          )
+        } finally {
+          authority.close()
+        }
+      } finally {
+        await bulkLifecycle.close()
       }
     }
   )

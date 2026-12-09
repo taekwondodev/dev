@@ -39,33 +39,32 @@ export const showingOutputLimit =
     codemode({
       ...pi,
       registerTool: tool =>
-        pi.registerTool({
-          ...tool,
-          prepareLoadout: loadout => {
-            const changes = tool.prepareLoadout?.(loadout)
-            const described = changes?.descriptions?.[CODEMODE_TOOL]
-            return changes === undefined || described === undefined
-              ? changes
-              : {
-                  ...changes,
-                  descriptions: {
-                    ...changes.descriptions,
-                    [CODEMODE_TOOL]: withLimitExample(described),
-                  },
-                }
-          },
-        }),
+        pi.registerTool(
+          tool.name === CODEMODE_TOOL
+            ? { ...tool, description: withLimitExample(tool.description) }
+            : tool
+        ),
     })
 
 const CUT_HEADER =
   /^Warning: truncated output \(original token count: (\d+)\)\nTotal output lines: (\d+)\n\n/
-const OMISSION = /…(\d+) tokens truncated…/g
+const OMISSION = /…(\d+) tokens truncated…/y
 const CHARS_PER_TOKEN = 4
 
-const lineBreaks = (text: string): number => text.split('\n').length - 1
+const lineBreaksBetween = (text: string, start: number, end: number): number => {
+  let count = 0
+  let pos = start
+  while (pos < end) {
+    const next = text.indexOf('\n', pos)
+    if (next === -1 || next >= end) break
+    count += 1
+    pos = next + 1
+  }
+  return count
+}
 
-const keptByPi = (kept: string, half: number): boolean =>
-  kept.length === half || kept.length === half - 1
+const keptLengthMatches = (keptLength: number, half: number): boolean =>
+  keptLength === half || keptLength === half - 1
 
 export const withRecoveryHint = (text: string, path: string): string => {
   const cut = CUT_HEADER.exec(text)
@@ -73,21 +72,37 @@ export const withRecoveryHint = (text: string, path: string): string => {
   const [header, tokens, total] = cut
   const noteAt = text.lastIndexOf(`\n\n[Full output: ${path} (read with offset/limit)]`)
   if (noteAt < header.length) return text
-  const shown = text.slice(header.length, noteAt)
-  const kept = [...shown.matchAll(OMISSION)]
-    .map(marker => ({
-      head: shown.slice(0, marker.index),
-      tail: shown.slice(marker.index + marker[0].length),
-      half: ((Number(tokens) - Number(marker[1])) * CHARS_PER_TOKEN) / 2,
-    }))
-    .find(({ head, tail, half }) => keptByPi(head, half) && keptByPi(tail, half))
-  if (kept === undefined) return text
-  const first = lineBreaks(kept.head) + 1
-  const last = Number(total) - lineBreaks(kept.tail)
+  const shownStart = header.length
+  const totalTokens = Number(tokens)
+  let headEnd = -1
+  let tailStart = -1
+  let searchFrom = shownStart
+  while (searchFrom < noteAt) {
+    const at = text.indexOf('…', searchFrom)
+    if (at === -1 || at >= noteAt) break
+    OMISSION.lastIndex = at
+    const match = OMISSION.exec(text)
+    if (match === null) {
+      searchFrom = at + 1
+      continue
+    }
+    const end = at + match[0].length
+    if (end > noteAt) break
+    const half = ((totalTokens - Number(match[1])) * CHARS_PER_TOKEN) / 2
+    if (keptLengthMatches(at - shownStart, half) && keptLengthMatches(noteAt - end, half)) {
+      headEnd = at
+      tailStart = end
+      break
+    }
+    searchFrom = end
+  }
+  if (headEnd === -1) return text
+  const first = lineBreaksBetween(text, shownStart, headEnd) + 1
+  const last = Number(total) - lineBreaksBetween(text, tailStart, noteAt)
   const [where, them] =
     first === last ? [`line ${first}`, 'that line'] : [`lines ${first}-${last}`, 'those lines']
   const hint = `The missing text is in ${where} of ${total}. The full output is saved in ${path}; to see ${them} without running the script again, read that file with offset ${first} and limit ${last - first + 1}.`
-  return `${header.slice(0, -1)}${hint}\n\n${text.slice(header.length)}`
+  return `${header.slice(0, -1)}${hint}\n\n${text.slice(shownStart)}`
 }
 
 const savedOutputPath = (details: unknown): string | undefined =>

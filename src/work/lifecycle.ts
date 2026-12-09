@@ -11,7 +11,7 @@ import {
 import { isDeepStrictEqual } from 'node:util'
 import type { ProcessObservation } from '../core/process-family.ts'
 
-export type { ProcessObservation } from '../core/process-family.ts'
+export { ownedProcesses, type ProcessObservation } from '../core/process-family.ts'
 
 export type AttemptProgressFacts = Partial<
   Pick<AttemptRecord, 'model' | 'effort' | 'sessionFile' | 'resources' | 'context' | 'usage'>
@@ -443,17 +443,16 @@ const makeLifecycle = (initial: AttemptRecord): AttemptLifecycle => {
       )
         terminalStatus = 'cancelled'
       return changed(() => {
-        let didChange = put('artifactAtCompletion', facts.artifactAtCompletion)
-        didChange = put('changedDuringRun', facts.changedDuringRun) || didChange
-        if (facts.cleanupError !== undefined)
-          didChange = put('cleanupError', facts.cleanupError) || didChange
+        put('artifactAtCompletion', facts.artifactAtCompletion)
+        put('changedDuringRun', facts.changedDuringRun)
+        if (facts.cleanupError !== undefined) put('cleanupError', facts.cleanupError)
         if (
           state.record.kind === 'agent' &&
           !state.resultReceived &&
           state.record.cancelRequestedAt === undefined &&
           state.record.error === undefined
         )
-          didChange = put('error', 'Agent exited without a result') || didChange
+          put('error', 'Agent exited without a result')
         state.phase = cleanupBlocked
           ? unknownAttemptState
           : terminalAttemptState(terminalStatus, facts.completedAt)

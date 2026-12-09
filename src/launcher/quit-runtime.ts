@@ -1,20 +1,16 @@
 import { resolve } from 'node:path'
-import type * as Readline from 'node:readline'
-import * as Cause from 'effect/Cause'
 import * as Clock from 'effect/Clock'
 import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
-import type * as Scope from 'effect/Scope'
-import { errorText } from '../core/error-text.ts'
 import type { OrbQuit } from '../orb/index.ts'
 import * as workspaceCommand from '../workspace/command.ts'
 import type {
   SweepReceipt,
-  WorkspaceError,
   WorkspaceId,
   WorkspaceLifecycle,
   WorkspaceReleaseResult,
 } from '../workspace/index.ts'
+import { askConfirmation, writeLine, type Confirmation } from './confirmation.ts'
 import * as quitAnimation from './quit-animation.ts'
 import type { QuitTerminal } from './quit-animation.ts'
 import * as quitDisplay from './quit-display.ts'
@@ -22,25 +18,12 @@ import type { TaskReleasePlan, TerminalStyle } from './quit-display.ts'
 import * as quitScene from './quit-scene.ts'
 import type { BranchState, QuitGraphics, Scene, TerminalHold } from './quit-scene.ts'
 
-export * as quitAnimation from './quit-animation.ts'
+export { askConfirmation } from './confirmation.ts'
 export * as quitDisplay from './quit-display.ts'
-export * as quitScene from './quit-scene.ts'
-export * as workspaceCommand from '../workspace/command.ts'
 
-export type Confirmation = 'confirmed' | 'declined' | 'interrupted'
-type ReleaseExitCode = ReturnType<typeof workspaceCommand.releaseExitCode> | 130
+export type ReleaseExitCode = ReturnType<typeof workspaceCommand.releaseExitCode> | 130
 
-interface QuitExit {
-  readonly code: ReleaseExitCode
-  readonly text: string
-}
-
-const write = (text: string, stream: NodeJS.WriteStream = process.stdout): Effect.Effect<void> =>
-  Effect.sync(() => {
-    stream.write(`${text}\n`)
-  })
-
-const exitText = (code: ReleaseExitCode): string => {
+export const exitText = (code: ReleaseExitCode): string => {
   switch (code) {
     case 0:
       return 'done'
@@ -51,46 +34,15 @@ const exitText = (code: ReleaseExitCode): string => {
   }
 }
 
-const tuiClosedNotice = (detached: boolean): string =>
-  `\nThe TUI is closed and its session disposed; ${detached ? 'its checkout access is closed' : 'closing its checkout access was not confirmed, so automatic cleanup rechecks every use'}.`
-
-export const quitFailureNotice = (detached: boolean, cause: Cause.Cause<unknown>): string =>
-  Cause.hasInterruptsOnly(cause)
-    ? `${tuiClosedNotice(detached)}\nQuitting was interrupted before automatic cleanup started; nothing was released.\nExit 130: ${exitText(130)}.`
-    : `\nClosing the session failed (${errorText(Cause.squash(cause))}), so its checkout uses may still be recorded; nothing was cleaned up or released.\nExit 1.`
+interface QuitExit {
+  readonly code: ReleaseExitCode
+  readonly text: string
+}
 
 const sweepExit = (receipt: SweepReceipt): QuitExit => {
   const code = workspaceCommand.sweepExitCode(receipt)
   return { code, text: exitText(code) }
 }
-
-export const askConfirmation = (prompt: string): Effect.Effect<Confirmation> =>
-  Effect.callback<Confirmation>(resume => {
-    const readline = process.getBuiltinModule('node:readline') as typeof Readline
-    const reader = readline.createInterface({
-      input: process.stdin,
-      output: process.stdout,
-      terminal: true,
-    })
-    let answered = false
-    const answer = (confirmation: Confirmation): void => {
-      if (answered) return
-      answered = true
-      reader.close()
-      resume(Effect.succeed(confirmation))
-    }
-    const cancel = (confirmation: Confirmation) => (): void => {
-      if (answered) return
-      process.stdout.write('(cancelled)\n')
-      answer(confirmation)
-    }
-    reader.on('SIGINT', cancel('interrupted'))
-    reader.on('SIGTSTP', cancel('declined'))
-    reader.on('close', cancel('declined'))
-    reader.question(prompt, line => answer(line.trim() === 'y' ? 'confirmed' : 'declined'))
-    return Effect.sync(() => reader.close())
-  })
-
 const releaseAtQuit = Effect.fnUntraced(function* (
   settledAt: number,
   lifecycle: WorkspaceLifecycle,
@@ -139,7 +91,7 @@ const releaseAtQuit = Effect.fnUntraced(function* (
   )
   const branchTasks = [...plans, ...singles].map(plan => plan.taskId)
   yield* settle(branchTasks.length)
-  yield* write(quitDisplay.formatQuitReceipt(receipt, elapsedMs, style, excluded))
+  yield* writeLine(quitDisplay.formatQuitReceipt(receipt, elapsedMs, style, excluded))
   const released = new Set<WorkspaceId>()
   const outcomes = new Map<WorkspaceId, BranchState>()
   let failed = false
@@ -165,7 +117,7 @@ const releaseAtQuit = Effect.fnUntraced(function* (
         ): Effect.Effect<void> => {
           const unreported = quitDisplay.formatQuitReleaseFailure(taskId, 'unreported', style)
           if (strip === undefined)
-            return write(
+            return writeLine(
               results === 'unreported'
                 ? unreported
                 : quitDisplay.formatQuitReleaseResults(taskId, results, style)
@@ -183,7 +135,7 @@ const releaseAtQuit = Effect.fnUntraced(function* (
           const summary = quitDisplay.formatQuitReleaseSummary(reported, style)
           yield* strip.finish(summary)
           const text = [summary, ...failures].filter(line => line.length > 0).join('\n')
-          if (text.length > 0) yield* write(text)
+          if (text.length > 0) yield* writeLine(text)
         })
         yield* Effect.gen(function* () {
           for (const taskId of taskIds) {
@@ -281,7 +233,7 @@ export const sweepAtQuit = Effect.fnUntraced(function* (
           input.terminal.hold,
           input.terminal.module
         )
-  yield* write(
+  yield* writeLine(
     input.detached
       ? ''
       : '\nClosing checkout access was not confirmed, so automatic cleanup rechecks every use.'
@@ -302,7 +254,7 @@ export const sweepAtQuit = Effect.fnUntraced(function* (
       yield* indicator.sweepDone
       if (Exit.isFailure(swept)) {
         yield* indicator.settle({ dots: 0, branches: 0 }, '')
-        yield* write(
+        yield* writeLine(
           `${quitDisplay.progressDone(style, true)}${quitDisplay.formatQuitSweepFailure(style)}\nExit 1.`
         )
         process.exitCode = 1
@@ -344,12 +296,12 @@ export const sweepAtQuit = Effect.fnUntraced(function* (
           exit = { code: 130, text: INTERRUPTED_AFTER_AUTOMATIC_CLEANUP }
       } else {
         yield* settle(0)
-        yield* write(quitDisplay.formatQuitReceipt(receipt, elapsed, style))
+        yield* writeLine(quitDisplay.formatQuitReceipt(receipt, elapsed, style))
         exit = input.proceed()
           ? sweptExit
           : { code: 130, text: INTERRUPTED_AFTER_AUTOMATIC_CLEANUP }
       }
-      yield* write(
+      yield* writeLine(
         `${quitDisplay.progressDone(style, exit.code !== 0)}${quitDisplay.formatExitLine(style, exit.code, exit.text)}`
       )
       process.exitCode = exit.code
@@ -378,94 +330,3 @@ export const orbQuit = (
         ),
       }
     : cancel
-
-const confirmRelease = Effect.fnUntraced(function* (
-  plan: string,
-  subject: string,
-  inspectCommand: string,
-  release: Effect.Effect<readonly WorkspaceReleaseResult[], WorkspaceError>
-): Effect.fn.Return<ReleaseExitCode> {
-  yield* write(plan)
-  const confirmation = yield* askConfirmation('Type y to release, anything else to cancel: ')
-  if (confirmation !== 'confirmed') {
-    yield* write('Release cancelled; nothing was changed.')
-    return 130
-  }
-  const released = yield* Effect.exit(release.pipe(Effect.uninterruptible))
-  if (Exit.isFailure(released)) {
-    yield* write(
-      `The release did not report back (${errorText(Cause.squash(released.cause))}); run ${inspectCommand} and release again if anything remains.`,
-      process.stderr
-    )
-    return 1
-  }
-  yield* write(workspaceCommand.formatReleaseResults(subject, released.value))
-  return workspaceCommand.releaseExitCode(released.value)
-})
-
-const releaseInspectionFailedText = (detail: string): string =>
-  `Checkout inspection failed; nothing was released: ${detail}`
-
-export const terminalRelease = Effect.fnUntraced(function* (
-  workspaceLifecycle: Effect.Effect<WorkspaceLifecycle, never, Scope.Scope>,
-  taskId: WorkspaceId
-): Effect.fn.Return<ReleaseExitCode, never, Scope.Scope> {
-  const lifecycle = yield* workspaceLifecycle
-  const listed = yield* Effect.exit(lifecycle.inspect({ taskId }))
-  if (Exit.isFailure(listed)) {
-    yield* write(releaseInspectionFailedText(errorText(Cause.squash(listed.cause))), process.stderr)
-    return 1
-  }
-  const views = workspaceCommand.reservedViews(listed.value)
-  if (views.length === 0) {
-    yield* write(`Task ${taskId} keeps no checkout; nothing to release.`, process.stderr)
-    return 1
-  }
-  return yield* confirmRelease(
-    workspaceCommand.releasePlan(
-      taskId,
-      views,
-      workspaceCommand.existingTaskArtifacts(lifecycle.root, taskId)
-    ),
-    `task ${taskId}`,
-    `dev workspace inspect ${taskId}`,
-    lifecycle.release({ taskId })
-  )
-})
-
-export const terminalPreExistingRelease = Effect.fnUntraced(function* (
-  workspaceLifecycle: Effect.Effect<WorkspaceLifecycle, never, Scope.Scope>,
-  repositoryRoot: string | undefined
-): Effect.fn.Return<ReleaseExitCode, never, Scope.Scope> {
-  if (repositoryRoot === undefined) {
-    yield* write(
-      'Releasing pre-existing checkouts requires a Git repository; run dev from a Git checkout or pass --cwd PATH.',
-      process.stderr
-    )
-    return 1
-  }
-  const lifecycle = yield* workspaceLifecycle
-  const listed = yield* Effect.exit(lifecycle.inspect({ cwd: repositoryRoot }))
-  if (Exit.isFailure(listed)) {
-    yield* write(releaseInspectionFailedText(errorText(Cause.squash(listed.cause))), process.stderr)
-    return 1
-  }
-  const views = workspaceCommand.unreservedCheckoutViews(listed.value)
-  const [first] = views
-  if (first === undefined) {
-    yield* write(
-      `No pre-existing checkout of ${repositoryRoot} that no task keeps records a use or is missing; nothing to release.`,
-      process.stderr
-    )
-    return 1
-  }
-  return yield* confirmRelease(
-    workspaceCommand.preExistingReleasePlan(views),
-    `the pre-existing checkouts of ${repositoryRoot}`,
-    `dev --cwd ${repositoryRoot} workspace list`,
-    lifecycle.releasePreExisting({
-      repositoryId: first.repositoryId,
-      workspaceIds: views.map(view => view.workspaceId),
-    })
-  )
-})

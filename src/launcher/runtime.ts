@@ -69,25 +69,12 @@ import type * as LauncherSessionModules from './session-modules.ts'
 import type { WebReader } from '../web/index.ts'
 import { acquireRuntime, type CoordinationOptions } from '../core/runtime-coordination.ts'
 import { createSessionGuard } from './session-guard.ts'
-import { makeWorkspaceLifecycle } from '../workspace/lifecycle.ts'
-import type { WorkspaceHost, WorkspaceId, WorkspaceLifecycle } from '../workspace/index.ts'
-import type * as WorkspaceCommand from '../workspace/command.ts'
+import type { WorkspaceHost, WorkspaceLifecycle } from '../workspace/index.ts'
 import type { ResumeCandidate } from '../workspace/command.ts'
-import { makeSessionEnd, type SessionEnd, type SignalCode } from './session-end.ts'
-import { makeLeadProgramStatus, type LeadProgramStatus } from '../core/program-status.ts'
-import {
-  loadStartupTerminalModule,
-  makeTerminalModuleSource,
-  type TerminalModule,
-  type TerminalModuleSource,
-} from '../core/terminal-module.ts'
-import {
-  formatUpdateNoticeText,
-  inspectUpdateCheck,
-  refreshUpdateCheck,
-  renderUpdateNoticeLines,
-  type PendingUpdate,
-} from './update-check.ts'
+import type { SessionEnd, SignalCode } from './session-end.ts'
+import type { LeadProgramStatus } from '../core/program-status.ts'
+import type { TerminalModule, TerminalModuleSource } from '../core/terminal-module.ts'
+import type { PendingUpdate } from './update-check.ts'
 import type * as PiProjectTrust from '../../node_modules/@earendil-works/pi-coding-agent/dist/core/project-trust.js'
 import type { OrbOpenInput, OrbSession } from '../orb/index.ts'
 
@@ -136,6 +123,11 @@ const toLauncherError = (error: unknown, operation: string): LauncherError =>
   error instanceof LauncherError
     ? error
     : new LauncherError({ message: `${operation}: ${errorText(error)}`, cause: error })
+
+const fromSubcommandError = (error: {
+  readonly message: string
+  readonly cause?: unknown
+}): LauncherError => new LauncherError({ message: error.message, cause: error.cause ?? error })
 
 const fromPromise = <A>(
   operation: string,
@@ -961,7 +953,9 @@ const showUpdateNotice = (
   api: PiApi,
   update: PendingUpdate,
   uiContext: ExtensionUIContext | undefined,
-  tui: TerminalModule | undefined
+  tui: TerminalModule | undefined,
+  formatUpdateNoticeText: typeof LauncherSessionModules.formatUpdateNoticeText,
+  renderUpdateNoticeLines: typeof LauncherSessionModules.renderUpdateNoticeLines
 ): void => {
   if (uiContext === undefined) return
   const host = mode as InteractiveChatHost
@@ -995,6 +989,8 @@ const runInteractive = Effect.fnUntraced(function* (
     readonly update: PendingUpdate
     readonly uiContext: () => ExtensionUIContext | undefined
     readonly tui: TerminalModule | undefined
+    readonly formatUpdateNoticeText: typeof LauncherSessionModules.formatUpdateNoticeText
+    readonly renderUpdateNoticeLines: typeof LauncherSessionModules.renderUpdateNoticeLines
   }
 ): Effect.fn.Return<void, LauncherError> {
   const mode = new api.InteractiveMode(runtime, {
@@ -1006,7 +1002,15 @@ const runInteractive = Effect.fnUntraced(function* (
     fromPromise('Pi interactive mode failed', async () => {
       if (updateNotice !== undefined) {
         await mode.init()
-        showUpdateNotice(mode, api, updateNotice.update, updateNotice.uiContext(), updateNotice.tui)
+        showUpdateNotice(
+          mode,
+          api,
+          updateNotice.update,
+          updateNotice.uiContext(),
+          updateNotice.tui,
+          updateNotice.formatUpdateNoticeText,
+          updateNotice.renderUpdateNoticeLines
+        )
       }
       await mode.run()
     }),
@@ -1022,6 +1026,11 @@ const runInteractive = Effect.fnUntraced(function* (
 const SWEEP_INTERRUPT_NOTICE =
   'Interrupt received: automatic cleanup, or a confirmed release, runs on until each release already started reaches its recorded result; dev exits 130 after the receipt.'
 
+const quitFailureNotice = (detached: boolean, cause: Cause.Cause<unknown>): string =>
+  Cause.hasInterruptsOnly(cause)
+    ? `\nThe TUI is closed and its session disposed; ${detached ? 'its checkout access is closed' : 'closing its checkout access was not confirmed, so automatic cleanup rechecks every use'}.\nQuitting was interrupted before automatic cleanup started; nothing was released.\nExit 130: interrupted; no checkout was attempted after the signal.`
+    : `\nClosing the session failed (${errorText(Cause.squash(cause))}), so its checkout uses may still be recorded; nothing was cleaned up or released.\nExit 1.`
+
 const reported = (effect: Effect.Effect<void>): Effect.Effect<void> =>
   Effect.catchCause(effect, cause =>
     Effect.sync(() => {
@@ -1030,7 +1039,7 @@ const reported = (effect: Effect.Effect<void>): Effect.Effect<void> =>
   )
 
 interface LauncherDependencies {
-  readonly workspaceLifecycle: Effect.Effect<WorkspaceLifecycle, never, Scope.Scope>
+  readonly workspaceLifecycle: Effect.Effect<WorkspaceLifecycle, LauncherError, Scope.Scope>
   readonly coordination?: CoordinationOptions
 }
 
@@ -1070,7 +1079,6 @@ const cancelOnSignal = <A, E, R>(
       return yield* new LauncherError({ message: 'The orb start was cancelled.' })
     return yield* exit
   })
-
 const write = (text: string, stream: NodeJS.WriteStream = process.stdout): Effect.Effect<void> =>
   Effect.sync(() => {
     stream.write(`${text}\n`)
@@ -1153,62 +1161,6 @@ const taskUsageRefusal = (options: LaunchOptions): string | undefined => {
   return undefined
 }
 
-type TaskChoice =
-  | { readonly kind: 'chosen'; readonly candidate: ResumeCandidate }
-  | { readonly kind: 'refused'; readonly reason: string }
-  | { readonly kind: 'cancelled' }
-
-const chooseTask = Effect.fnUntraced(function* (
-  workspaceCommand: typeof WorkspaceCommand,
-  lifecycle: WorkspaceLifecycle,
-  repositoryRoot: string,
-  taskId: WorkspaceId | undefined,
-  packageRoot: string
-): Effect.fn.Return<TaskChoice, LauncherError> {
-  const views = yield* lifecycle
-    .inspect({ cwd: repositoryRoot })
-    .pipe(Effect.mapError(error => toLauncherError(error, 'Checkout inspection failed')))
-  const resumable = workspaceCommand.resumableWorkspaces(views)
-  const candidates =
-    taskId === undefined
-      ? resumable
-      : resumable.filter(candidate => candidate.selection.taskId === taskId)
-  const [only] = candidates
-  if (only === undefined)
-    return {
-      kind: 'refused',
-      reason:
-        taskId === undefined
-          ? workspaceCommand.notResumableText({ repositoryRoot }, views)
-          : workspaceCommand.notResumableText(
-              { repositoryRoot, taskId },
-              views.filter(view => view.taskId === taskId)
-            ),
-    }
-  if (taskId !== undefined && candidates.length === 1) return { kind: 'chosen', candidate: only }
-  if (process.stdin.isTTY !== true || process.stdout.isTTY !== true)
-    return {
-      kind: 'refused',
-      reason: `Task ${taskId} retains several checkouts of ${repositoryRoot}; choosing one needs an interactive terminal.`,
-    }
-  const { chooseWorkspace } = yield* fromPromise(
-    'Cannot load repository picker module',
-    () => import('./repository-picker.ts')
-  )
-  const index = yield* chooseWorkspace(
-    packageRoot,
-    repositoryRoot,
-    candidates.map(({ view }) => ({
-      head: workspaceCommand.headText(view.head),
-      subject: workspaceCommand.headSubject(view.head),
-      path: view.path,
-      lastUsed: view.lastUsedAt,
-    }))
-  ).pipe(Effect.mapError(error => toLauncherError(error, 'Cannot open the list of paused work')))
-  const candidate = index === undefined ? undefined : candidates[index]
-  return candidate === undefined ? { kind: 'cancelled' } : { kind: 'chosen', candidate }
-})
-
 const CANNOT_LOAD_SELECTED_PROFILE = 'Cannot load selected profile'
 
 const diagnosticNodeLine = (): string => {
@@ -1285,14 +1237,15 @@ const run = Effect.fnUntraced(function* (
       })
       return
     }
-    const quitRuntime = yield* fromPromise(
-      'Cannot load release runtime',
-      () => import('./quit-runtime.ts')
+    const { terminalPreExistingRelease, terminalRelease } = yield* fromPromise(
+      'Cannot load release command module',
+      () => import('./subcommands.ts')
     )
     process.exitCode =
       command.kind === 'release'
-        ? yield* quitRuntime.terminalRelease(dependencies.workspaceLifecycle, command.taskId)
-        : yield* quitRuntime.terminalPreExistingRelease(
+        ? yield* terminalRelease(workspaceCommand, dependencies.workspaceLifecycle, command.taskId)
+        : yield* terminalPreExistingRelease(
+            workspaceCommand,
             dependencies.workspaceLifecycle,
             yield* gitRoot(options.cwd)
           )
@@ -1335,7 +1288,7 @@ const run = Effect.fnUntraced(function* (
     process.exitCode = yield* browserCommand(
       options.browserArgs,
       options.dataHome ?? (yield* defaultDataHome)
-    ).pipe(Effect.mapError(cause => toLauncherError(cause, 'Browser command failed')))
+    ).pipe(Effect.mapError(fromSubcommandError))
     return
   }
 
@@ -1365,7 +1318,7 @@ const run = Effect.fnUntraced(function* (
       options.orbArgs,
       options.dataHome ?? (yield* defaultDataHome),
       dependencies.workspaceLifecycle
-    ).pipe(Effect.mapError(cause => toLauncherError(cause, 'Orb command failed')))
+    ).pipe(Effect.mapError(fromSubcommandError))
     return
   }
 
@@ -1526,13 +1479,17 @@ const run = Effect.fnUntraced(function* (
   const guard = createSessionGuard(lease)
   let pausedWork: ResumeCandidate | undefined
   if (options.task !== undefined && taskWorkspaceCommand !== undefined) {
+    const { chooseTask } = yield* fromPromise(
+      'Cannot load task selection module',
+      () => import('./subcommands.ts')
+    )
     const choice = yield* chooseTask(
       taskWorkspaceCommand,
       yield* prepareLifecycle,
       (yield* rootOf(launchCwd)) ?? launchCwd,
       requestedTaskId,
       packageInfo.root
-    )
+    ).pipe(Effect.mapError(fromSubcommandError))
     if (choice.kind === 'cancelled') return
     if (choice.kind === 'refused') {
       yield* Effect.sync(() => {
@@ -1603,9 +1560,17 @@ const run = Effect.fnUntraced(function* (
   )
   const {
     fenceRuntimeDisposal,
+    formatUpdateNoticeText,
+    inspectUpdateCheck,
     keptConversationGuidance,
+    loadStartupTerminalModule,
+    makeLeadProgramStatus,
+    makeSessionEnd,
+    makeTerminalModuleSource,
     makeWorkspaceHost,
     PublicationDestinations,
+    refreshUpdateCheck,
+    renderUpdateNoticeLines,
     sameConversation,
   } = sessionModules
   if (Exit.isFailure(attachment)) {
@@ -1870,7 +1835,13 @@ const run = Effect.fnUntraced(function* (
         tui === undefined ? undefined : programStatus.attach(new tui.ProcessTerminal()),
         pendingUpdate === undefined
           ? undefined
-          : { update: pendingUpdate, uiContext: () => updateUi, tui }
+          : {
+              update: pendingUpdate,
+              uiContext: () => updateUi,
+              tui,
+              formatUpdateNoticeText,
+              renderUpdateNoticeLines,
+            }
       )
       const closing = orbSession
       const step = closing === undefined ? undefined : ending.beginQuitStep(ORB_INTERRUPT_NOTICE)
@@ -1929,8 +1900,8 @@ const run = Effect.fnUntraced(function* (
         return interruption === undefined
           ? Effect.interrupt
           : Effect.promise(() => import('./quit-runtime.ts')).pipe(
-              Effect.flatMap(quitRuntime =>
-                quitRuntime.sweepAtQuit(workspaceLifecycle, {
+              Effect.flatMap(({ sweepAtQuit }) =>
+                sweepAtQuit(workspaceLifecycle, {
                   anchorWorkspaceId: binding.workspaceId,
                   delegatedCwds,
                   occupiedPaths,
@@ -1959,11 +1930,7 @@ const run = Effect.fnUntraced(function* (
               : write(errorText(Cause.squash(exit.cause)), process.stderr)
           ).pipe(Effect.andThen(recordSignalExit(ended.code)))
         case 'quitting':
-          return Effect.promise(() => import('./quit-runtime.ts')).pipe(
-            Effect.flatMap(quitRuntime =>
-              write(quitRuntime.quitFailureNotice(workspaceHost.isDetached(), exit.cause))
-            )
-          )
+          return write(quitFailureNotice(workspaceHost.isDetached(), exit.cause))
       }
     })
   )
@@ -1971,9 +1938,15 @@ const run = Effect.fnUntraced(function* (
 
 const LauncherServices = Layer.mergeAll(RepositoryRoot.layer, NodeFileSystem.layer, NodePath.layer)
 
+const defaultWorkspaceLifecycle: Effect.Effect<WorkspaceLifecycle, LauncherError, Scope.Scope> =
+  Effect.flatMap(
+    fromPromise('Cannot load checkout lifecycle module', () => import('../workspace/lifecycle.ts')),
+    ({ makeWorkspaceLifecycle }) => makeWorkspaceLifecycle()
+  )
+
 export const launch = (
   argv: readonly string[],
-  dependencies: LauncherDependencies = { workspaceLifecycle: makeWorkspaceLifecycle() }
+  dependencies: LauncherDependencies = { workspaceLifecycle: defaultWorkspaceLifecycle }
 ) =>
   Effect.suspend(() => {
     const exitSignal: { code: SignalCode | undefined } = { code: undefined }

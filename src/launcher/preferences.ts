@@ -1,13 +1,11 @@
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import {
-  constants,
   closeSync,
+  constants,
   existsSync,
-  fstatSync,
-  openSync,
   lstatSync,
-  readdirSync,
+  openSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -23,8 +21,13 @@ import * as FileSystem from 'effect/FileSystem'
 import * as Layer from 'effect/Layer'
 import * as Schema from 'effect/Schema'
 import { INSTALLATION_ROOT } from '../core/installation-root.ts'
-import { errorText } from '../core/error-text.ts'
-import { acquireExclusiveLock } from '../core/runtime-coordination.ts'
+import {
+  PreferenceSchema,
+  PreferencesError,
+  readErrorCode,
+  toPreferencesError,
+  withPreferencePublication,
+} from './preference-storage.ts'
 import {
   GIT_TIMEOUT_MS,
   gitArguments,
@@ -33,18 +36,7 @@ import {
   gitdirPointer,
 } from '../workspace/git-env.ts'
 
-export class PreferencesError extends Schema.TaggedError<
-  PreferencesError,
-  { readonly brand: unique symbol }
->()('PreferencesError', {
-  message: Schema.String,
-  cause: Schema.optional(Schema.Defect()),
-}) {}
-
-const PreferenceSchema = Schema.Struct({
-  profile: Schema.optional(Schema.String),
-  project: Schema.optional(Schema.String),
-})
+export { cleanPreferenceTemporaries, PreferencesError } from './preference-storage.ts'
 
 const decodePreference = Schema.decodeEffect(Schema.fromJsonString(PreferenceSchema))
 
@@ -72,11 +64,6 @@ export interface SaveSelectionOptions {
 }
 
 const defaultPath = join(INSTALLATION_ROOT, '.dev')
-
-const toPreferencesError = (error: unknown, operation: string): PreferencesError =>
-  error instanceof PreferencesError
-    ? error
-    : new PreferencesError({ message: `${operation}: ${errorText(error)}`, cause: error })
 
 const runGit = (
   cwd: string,
@@ -135,11 +122,6 @@ const canonicalMatches = (path: string): boolean => {
     return false
   }
 }
-
-const readErrorCode = (cause: unknown): string | undefined =>
-  typeof cause === 'object' && cause !== null && 'code' in cause && typeof cause.code === 'string'
-    ? cause.code
-    : undefined
 
 const inspectGitDirectory = (cwd: string): GitInspection | undefined => {
   if (gitDiscoveryOverridden()) return undefined
@@ -298,98 +280,6 @@ export const resolveSelection: (
   },
   Effect.mapError(error => toPreferencesError(error, CANNOT_RESOLVE_PROFILE_SELECTION))
 )
-
-const withPreferencePublication = <A, E, R>(
-  directory: string,
-  effect: Effect.Effect<A, E, R>
-): Effect.Effect<A, E | PreferencesError, R> =>
-  Effect.acquireUseRelease(
-    Effect.try({
-      try: () => {
-        if (!lstatSync(directory).isDirectory())
-          throw new Error(`Preference directory must not be a symlink: ${directory}`)
-        return acquireExclusiveLock(
-          join(directory, '.publication.lock'),
-          'Preference publication is in progress',
-          2000
-        )
-      },
-      catch: cause => toPreferencesError(cause, 'Cannot acquire preference publication'),
-    }),
-    () => effect,
-    release => Effect.sync(release)
-  )
-
-const PREFERENCE_TEMP_PATTERN = /^[a-f0-9]{32}\.json\.[1-9][0-9]*\.[0-9a-f-]{36}\.tmp$/
-const decodePreferenceJson = Schema.decodeOption(Schema.fromJsonString(PreferenceSchema))
-
-export const cleanPreferenceTemporaries = Effect.fnUntraced(function* (dataHome: string) {
-  const directory = join(dataHome, 'preferences')
-  const hasCandidates = yield* Effect.try({
-    try: () => {
-      let info: ReturnType<typeof lstatSync>
-      try {
-        info = lstatSync(directory)
-      } catch (cause) {
-        if (readErrorCode(cause) === 'ENOENT') return false
-        throw cause
-      }
-      if (!info.isDirectory() || info.isSymbolicLink()) return true
-      return readdirSync(directory).some(name => PREFERENCE_TEMP_PATTERN.test(name))
-    },
-    catch: cause => toPreferencesError(cause, 'Cannot inspect preference temporaries'),
-  })
-  if (!hasCandidates) return 0
-  return yield* withPreferencePublication(
-    directory,
-    Effect.try({
-      try: () => {
-        let removed = 0
-        for (const name of readdirSync(directory)) {
-          if (!PREFERENCE_TEMP_PATTERN.test(name)) continue
-          const path = join(directory, name)
-          try {
-            const info = lstatSync(path)
-            if (!info.isFile() || info.nlink !== 1) continue
-            const descriptor = openSync(
-              path,
-              constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
-            )
-            try {
-              const opened = fstatSync(descriptor)
-              if (
-                !opened.isFile() ||
-                opened.nlink !== 1 ||
-                opened.ino !== info.ino ||
-                opened.dev !== info.dev
-              )
-                continue
-              const decoded = decodePreferenceJson(readFileSync(descriptor, 'utf8'))
-              if (decoded._tag === 'None') continue
-            } finally {
-              closeSync(descriptor)
-            }
-            const current = lstatSync(path)
-            if (
-              !current.isFile() ||
-              current.nlink !== 1 ||
-              current.ino !== info.ino ||
-              current.dev !== info.dev ||
-              current.mtimeMs !== info.mtimeMs
-            )
-              continue
-            unlinkSync(path)
-            removed += 1
-          } catch {
-            continue
-          }
-        }
-        return removed
-      },
-      catch: cause => toPreferencesError(cause, 'Cannot clean preference temporaries'),
-    })
-  )
-})
 
 export const saveSelection: (
   options: SaveSelectionOptions

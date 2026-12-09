@@ -43,22 +43,22 @@
     "format:check": "oxfmt --check ."
   },
   "dependencies": {
-    "@effect/platform-node": "4.2.0",
+    "@effect/platform-node": "4.2.1",
     "@mozilla/readability": "0.6.0",
-    "effect": "4.2.0",
+    "effect": "4.2.1",
     "esbuild": "0.28.2",
     "linkedom": "0.18.15"
   },
   "devDependencies": {
-    "@effect/tsgo": "0.74.3",
+    "@effect/tsgo": "0.76.2",
     "@types/node": "26.6.11",
-    "oxfmt": "^0.81.0",
-    "oxlint": "^1.96.0",
+    "oxfmt": "^0.82.0",
+    "oxlint": "^1.97.0",
     "oxlint-tsgolint": "7.0.2009",
     "typescript": "7.0.2"
   },
   "config": {
-    "pi": "1.8.0"
+    "pi": "1.9.0"
   },
   "engines": {
     "node": ">=26.0.0"

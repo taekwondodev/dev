@@ -41,37 +41,14 @@ import {
   type WorkspaceWorkerMessage,
 } from './protocol.ts'
 import { performHandoff, selectWorkspace } from './transitions.ts'
-import type { EvidenceReaders } from './release.ts'
+import type * as Branch from './branch.ts'
+import type * as Evidence from './evidence.ts'
+import type * as EvidenceRecords from './evidence-records.ts'
+import type * as Release from './release.ts'
 import { canonicalGitWorkspace, resolveIdentityGit } from './git.ts'
 import { getWorkspace } from './records.ts'
 import { errorText } from '../core/error-text.ts'
 import { now } from './platform.ts'
-
-let releaseBundlePromise:
-  | Promise<{
-      readonly release: typeof import('./release.ts')
-      readonly evidence: typeof import('./evidence.ts')
-    }>
-  | undefined
-let releaseBundleLoaded:
-  | {
-      readonly release: typeof import('./release.ts')
-      readonly evidence: typeof import('./evidence.ts')
-    }
-  | undefined
-const loadReleaseBundle = () =>
-  (releaseBundlePromise ??= Promise.all([import('./release.ts'), import('./evidence.ts')]).then(
-    ([release, evidence]) => {
-      releaseBundleLoaded = { release, evidence }
-      return releaseBundleLoaded
-    }
-  ))
-
-let evidenceRecordsPromise: Promise<typeof import('./evidence-records.ts')> | undefined
-const loadEvidenceRecords = () => (evidenceRecordsPromise ??= import('./evidence-records.ts'))
-
-let branchPromise: Promise<typeof import('./branch.ts')> | undefined
-const loadBranch = () => (branchPromise ??= import('./branch.ts'))
 
 const MAX_ATTACHMENTS = 256
 const port = parentPort
@@ -129,12 +106,94 @@ const replyTo = <K extends WorkspaceRpcOperation>(
 
 const engine = port === null ? undefined : startEngine()
 
-const readersUntil = (
-  evidence: typeof import('./evidence.ts'),
-  deadline: number
-): EvidenceReaders => ({
+let loadedBranch: typeof Branch | undefined
+let loadedEvidence: typeof Evidence | undefined
+let loadedEvidenceRecords: typeof EvidenceRecords | undefined
+let loadedRelease: typeof Release | undefined
+let branchModule: Promise<typeof Branch> | undefined
+let evidenceModule: Promise<typeof Evidence> | undefined
+let evidenceRecordsModule: Promise<typeof EvidenceRecords> | undefined
+let releaseModule: Promise<typeof Release> | undefined
+
+const loadBranch = (): Promise<typeof Branch> => {
+  if (loadedBranch !== undefined) return Promise.resolve(loadedBranch)
+  branchModule ??= import('./branch.ts').then(
+    loaded => {
+      loadedBranch = loaded
+      return loaded
+    },
+    (cause: unknown) => {
+      branchModule = undefined
+      throw cause
+    }
+  )
+  return branchModule
+}
+const loadEvidence = (): Promise<typeof Evidence> => {
+  if (loadedEvidence !== undefined) return Promise.resolve(loadedEvidence)
+  evidenceModule ??= import('./evidence.ts').then(
+    loaded => {
+      loadedEvidence = loaded
+      return loaded
+    },
+    (cause: unknown) => {
+      evidenceModule = undefined
+      throw cause
+    }
+  )
+  return evidenceModule
+}
+const loadEvidenceRecords = (): Promise<typeof EvidenceRecords> => {
+  if (loadedEvidenceRecords !== undefined) return Promise.resolve(loadedEvidenceRecords)
+  evidenceRecordsModule ??= import('./evidence-records.ts').then(
+    loaded => {
+      loadedEvidenceRecords = loaded
+      return loaded
+    },
+    (cause: unknown) => {
+      evidenceRecordsModule = undefined
+      throw cause
+    }
+  )
+  return evidenceRecordsModule
+}
+const loadRelease = (): Promise<typeof Release> => {
+  if (loadedRelease !== undefined) return Promise.resolve(loadedRelease)
+  releaseModule ??= import('./release.ts').then(
+    loaded => {
+      loadedRelease = loaded
+      return loaded
+    },
+    (cause: unknown) => {
+      releaseModule = undefined
+      throw cause
+    }
+  )
+  return releaseModule
+}
+
+const readersUntil = (evidence: typeof Evidence, deadline: number): Release.EvidenceReaders => ({
   github: evidence.makeGitHubReader(undefined, Math.max(0, deadline - now())),
 })
+
+const needsReleaseAndEvidence = (request: WorkspaceRpcInput): boolean =>
+  request.op === 'authorize-writer' ||
+  request.op === 'isolate' ||
+  request.op === 'check' ||
+  request.op === 'sweep' ||
+  (request.op === 'authorize' &&
+    (request.operation.kind === 'write' || request.operation.kind === 'delegated-write'))
+
+const needsReleaseOnly = (request: WorkspaceRpcInput): boolean =>
+  request.op === 'release' ||
+  request.op === 'release-pre-existing' ||
+  request.op === 'settle-orb-presence' ||
+  request.op === 'withdraw-orb-presence'
+
+const needsEvidenceRecords = (request: WorkspaceRpcInput): boolean =>
+  request.op === 'record-target' || request.op === 'record-publication'
+
+const needsBranch = (request: WorkspaceRpcInput): boolean => request.op === 'write-branch'
 
 const repositoryOf = (authority: WorkspaceAuthority, workspaceId: WorkspaceId): WorkspaceId => {
   const indexed = authority.repositoryForWorkspace(workspaceId)
@@ -172,12 +231,11 @@ const registeredRepositoryOf = (
 const sweepAtClose = async (
   authority: WorkspaceAuthority,
   request: SweepRequest,
-  deadline: number,
-  bundle: {
-    readonly release: typeof import('./release.ts')
-    readonly evidence: typeof import('./evidence.ts')
-  }
+  sentAt: number,
+  release: typeof Release,
+  evidence: typeof Evidence
 ): Promise<SweepReceipt> => {
+  const deadline = release.sweepDeadline(request.moment, sentAt)
   const repositories = new Set([repositoryOf(authority, request.anchorWorkspaceId)])
   for (const cwd of request.delegatedCwds) {
     const repository = registeredRepositoryOf(authority, cwd)
@@ -186,11 +244,11 @@ const sweepAtClose = async (
   const commonPaths = new Map(
     authority.listRepositories().map(repository => [repository.id, repository.commonPath])
   )
-  const readers = readersUntil(bundle.evidence, deadline)
+  const readers = readersUntil(evidence, deadline)
   const rows: SweepRow[] = []
   for (const repositoryId of repositories) {
     try {
-      const receipt = await bundle.release.sweepRepositoryAtClose(
+      const receipt = await release.sweepRepositoryAtClose(
         authority,
         { repositoryId, moment: request.moment, deadline, occupiedPaths: request.occupiedPaths },
         readers
@@ -262,16 +320,14 @@ if (port !== null && engine !== undefined) {
     (
       attachmentId: number,
       sentAt: number,
-      bundle: {
-        readonly release: typeof import('./release.ts')
-        readonly evidence: typeof import('./evidence.ts')
-      }
+      release: typeof Release,
+      evidence: typeof Evidence
     ): AllocationSweep =>
     (authority, repositoryId, state) => {
-      const deadline = bundle.release.sweepDeadline('allocation', sentAt)
+      const deadline = release.sweepDeadline('allocation', sentAt)
       let receipt: SweepReceipt
       try {
-        receipt = bundle.release.sweepRepositoryForAllocation(
+        receipt = release.sweepRepositoryForAllocation(
           authority,
           {
             repositoryId,
@@ -280,7 +336,7 @@ if (port !== null && engine !== undefined) {
             occupiedPaths: [resolvePath(process.cwd())],
             excluded: conversationWorkspaces(state),
           },
-          readersUntil(bundle.evidence, deadline)
+          readersUntil(evidence, deadline)
         )
       } catch (cause) {
         receipt = {
@@ -320,36 +376,51 @@ if (port !== null && engine !== undefined) {
     }
   }
 
-  const execute = async (request: WorkspaceRpcInput, sentAt: number): Promise<RpcReply> => {
+  const ensureModulesFor = (request: WorkspaceRpcInput): Promise<unknown> | undefined => {
+    if (needsReleaseAndEvidence(request)) {
+      if (loadedRelease !== undefined && loadedEvidence !== undefined) return undefined
+      return Promise.all([loadRelease(), loadEvidence()])
+    }
+    if (needsReleaseOnly(request)) return loadedRelease === undefined ? loadRelease() : undefined
+    if (needsEvidenceRecords(request))
+      return loadedEvidenceRecords === undefined ? loadEvidenceRecords() : undefined
+    if (needsBranch(request)) return loadedBranch === undefined ? loadBranch() : undefined
+    return undefined
+  }
+
+  const execute = (request: WorkspaceRpcInput, sentAt: number): Promise<RpcReply> => {
     switch (request.op) {
       case 'attach': {
         if (attachments.size >= MAX_ATTACHMENTS)
-          throw new WorkspaceError({
-            outcome: 'blocked',
-            message: 'Too many conversations have checkout access',
-          })
-        const attachment = await engine.attach(request)
-        const attachmentId = ++nextAttachmentId
-        attachments.set(attachmentId, attachment)
-        const { binding } = attachment
-        sentBindings.set(attachmentId, binding)
-        return replyTo('attach', { attachmentId, binding })
+          return Promise.reject(
+            new WorkspaceError({
+              outcome: 'blocked',
+              message: 'Too many conversations have checkout access',
+            })
+          )
+        return engine.attach(request).then(attachment => {
+          const attachmentId = ++nextAttachmentId
+          attachments.set(attachmentId, attachment)
+          const { binding } = attachment
+          sentBindings.set(attachmentId, binding)
+          return replyTo('attach', { attachmentId, binding })
+        })
       }
       case 'authorize': {
         const attachment = requireAttachment(request.attachmentId)
         const { operation } = request
         const sweep: AllocationSweep =
-          operation.kind === 'read'
-            ? () => undefined
-            : allocationSweep(
+          operation.kind === 'write' || operation.kind === 'delegated-write'
+            ? allocationSweep(
                 request.attachmentId,
                 sentAt,
-                releaseBundleLoaded ?? (await loadReleaseBundle())
+                loadedRelease as typeof Release,
+                loadedEvidence as typeof Evidence
               )
+            : () => undefined
         const scoped = operation.kind === 'write' ? operation.scoped : undefined
-        return replyTo(
-          'authorize',
-          await engine.run(authority =>
+        return engine
+          .run(authority =>
             attachScoped(
               authority,
               attachment,
@@ -357,7 +428,7 @@ if (port !== null && engine !== undefined) {
               scoped
             )
           )
-        )
+          .then(result => replyTo('authorize', result))
       }
       case 'authorize-writer': {
         const attachment = requireAttachment(request.attachmentId)
@@ -365,11 +436,11 @@ if (port !== null && engine !== undefined) {
         const sweep = allocationSweep(
           request.attachmentId,
           sentAt,
-          releaseBundleLoaded ?? (await loadReleaseBundle())
+          loadedRelease as typeof Release,
+          loadedEvidence as typeof Evidence
         )
-        return replyTo(
-          'authorize-writer',
-          await engine.run(authority =>
+        return engine
+          .run(authority =>
             attachScoped(
               authority,
               attachment,
@@ -377,151 +448,134 @@ if (port !== null && engine !== undefined) {
               operation.scoped
             )
           )
-        )
+          .then(result => replyTo('authorize-writer', result))
       }
       case 'select': {
         const attachment = requireAttachment(request.attachmentId)
-        return replyTo(
-          'select',
-          await engine.run(authority => selectWorkspace(authority, attachment, request.selection))
-        )
+        return engine
+          .run(authority => selectWorkspace(authority, attachment, request.selection))
+          .then(result => replyTo('select', result))
       }
       case 'isolate': {
         const attachment = requireAttachment(request.attachmentId)
         const sweep = allocationSweep(
           request.attachmentId,
           sentAt,
-          releaseBundleLoaded ?? (await loadReleaseBundle())
+          loadedRelease as typeof Release,
+          loadedEvidence as typeof Evidence
         )
-        return replyTo(
-          'isolate',
-          await engine.run(authority =>
-            isolateWorkspace(authority, attachment, request.target, sweep)
-          )
-        )
+        return engine
+          .run(authority => isolateWorkspace(authority, attachment, request.target, sweep))
+          .then(result => replyTo('isolate', result))
       }
       case 'report-execution': {
         const attachment = requireAttachment(request.attachmentId)
-        return replyTo(
-          'report-execution',
-          await engine.run(authority =>
-            reportExecutionFact(authority, attachment, request.grant, request.fact)
-          )
-        )
+        return engine
+          .run(authority => reportExecutionFact(authority, attachment, request.grant, request.fact))
+          .then(result => replyTo('report-execution', result))
       }
       case 'handoff': {
         const attachment = requireAttachment(request.attachmentId)
-        await engine.run(authority =>
-          performHandoff(authority, attachment, request.transition, target =>
-            hostReplace(request.callbackId, request.attachmentId, {
-              ...request.transition,
-              target,
-            })
+        return engine
+          .run(authority =>
+            performHandoff(authority, attachment, request.transition, target =>
+              hostReplace(request.callbackId, request.attachmentId, {
+                ...request.transition,
+                target,
+              })
+            )
           )
-        )
-        return replyTo('handoff', null)
+          .then(() => replyTo('handoff', null))
       }
       case 'withdraw-orb-presence': {
         const attachment = requireAttachment(request.attachmentId)
-        const { release } = releaseBundleLoaded ?? (await loadReleaseBundle())
-        return replyTo(
-          'withdraw-orb-presence',
-          await engine.run(authority =>
-            release.withdrawOrbPresence(authority, attachment, request.grant)
-          )
-        )
+        const release = loadedRelease as typeof Release
+        return engine
+          .run(authority => release.withdrawOrbPresence(authority, attachment, request.grant))
+          .then(result => replyTo('withdraw-orb-presence', result))
       }
       case 'can-continue': {
         const attachment = requireAttachment(request.attachmentId)
-        await engine.run(authority => assertCanContinue(authority, attachment))
-        return replyTo('can-continue', null)
+        return engine
+          .run(authority => assertCanContinue(authority, attachment))
+          .then(() => replyTo('can-continue', null))
       }
       case 'close-attachment': {
         const attachment = attachments.get(request.attachmentId)
-        if (attachment === undefined) return replyTo('close-attachment', null)
+        if (attachment === undefined) return Promise.resolve(replyTo('close-attachment', null))
         attachments.delete(request.attachmentId)
         sentBindings.delete(request.attachmentId)
-        await engine.closeAttachment(attachment)
-        return replyTo('close-attachment', null)
+        return engine.closeAttachment(attachment).then(() => replyTo('close-attachment', null))
       }
       case 'inspect':
-        return replyTo(
-          'inspect',
-          await engine.run(authority => inspectWorkspaces(authority, request))
-        )
+        return engine
+          .run(authority => inspectWorkspaces(authority, request))
+          .then(result => replyTo('inspect', result))
       case 'validate':
-        await engine.run(authority => validateDurableGrant(authority, request.grant))
-        return replyTo('validate', null)
+        return engine
+          .run(authority => validateDurableGrant(authority, request.grant))
+          .then(() => replyTo('validate', null))
       case 'check': {
-        const bundle = releaseBundleLoaded ?? (await loadReleaseBundle())
-        return replyTo(
-          'check',
-          await engine.run(authority =>
-            bundle.release.checkTask(
+        const release = loadedRelease as typeof Release
+        const evidence = loadedEvidence as typeof Evidence
+        return engine
+          .run(authority =>
+            release.checkTask(
               authority,
               request.taskId,
-              readersUntil(bundle.evidence, sentAt + bundle.evidence.PROVIDER_BUDGET_MS),
+              readersUntil(evidence, sentAt + evidence.PROVIDER_BUDGET_MS),
               engine.ownConversation(request.ownConversation)
             )
           )
-        )
+          .then(result => replyTo('check', result))
       }
       case 'release': {
-        const { release } = releaseBundleLoaded ?? (await loadReleaseBundle())
-        return replyTo(
-          'release',
-          await engine.run(authority => release.releaseTask(authority, request.taskId))
-        )
+        const release = loadedRelease as typeof Release
+        return engine
+          .run(authority => release.releaseTask(authority, request.taskId))
+          .then(result => replyTo('release', result))
       }
       case 'release-pre-existing': {
-        const { release } = releaseBundleLoaded ?? (await loadReleaseBundle())
-        return replyTo(
-          'release-pre-existing',
-          await engine.run(authority =>
+        const release = loadedRelease as typeof Release
+        return engine
+          .run(authority =>
             release.releasePreExisting(authority, request.repositoryId, request.workspaceIds)
           )
-        )
+          .then(result => replyTo('release-pre-existing', result))
       }
       case 'sweep': {
-        const bundle = releaseBundleLoaded ?? (await loadReleaseBundle())
-        return replyTo(
-          'sweep',
-          await engine.run(authority =>
-            sweepAtClose(
-              authority,
-              request.request,
-              bundle.release.sweepDeadline(request.request.moment, sentAt),
-              bundle
-            )
-          )
-        )
+        const release = loadedRelease as typeof Release
+        const evidence = loadedEvidence as typeof Evidence
+        return engine
+          .run(authority => sweepAtClose(authority, request.request, sentAt, release, evidence))
+          .then(result => replyTo('sweep', result))
       }
       case 'record-target': {
-        const { recordTarget } = await loadEvidenceRecords()
-        await engine.run(authority => recordTarget(authority, request.taskId, request.target))
-        return replyTo('record-target', null)
+        const evidenceRecords = loadedEvidenceRecords as typeof EvidenceRecords
+        return engine
+          .run(authority => evidenceRecords.recordTarget(authority, request.taskId, request.target))
+          .then(() => replyTo('record-target', null))
       }
       case 'record-publication': {
-        const { recordPublication } = await loadEvidenceRecords()
-        await engine.run(authority => recordPublication(authority, request.reference))
-        return replyTo('record-publication', null)
+        const evidenceRecords = loadedEvidenceRecords as typeof EvidenceRecords
+        return engine
+          .run(authority => evidenceRecords.recordPublication(authority, request.reference))
+          .then(() => replyTo('record-publication', null))
       }
       case 'write-branch': {
-        const { writeDevBranch } = await loadBranch()
-        return replyTo(
-          'write-branch',
-          await engine.run(authority => writeDevBranch(authority, request.request))
-        )
+        const branch = loadedBranch as typeof Branch
+        return engine
+          .run(authority => branch.writeDevBranch(authority, request.request))
+          .then(result => replyTo('write-branch', result))
       }
       case 'settle-orb-presence': {
-        const { release } = releaseBundleLoaded ?? (await loadReleaseBundle())
-        return replyTo(
-          'settle-orb-presence',
-          await engine.run(authority => release.settleOrbPresence(authority, request.request))
-        )
+        const release = loadedRelease as typeof Release
+        return engine
+          .run(authority => release.settleOrbPresence(authority, request.request))
+          .then(result => replyTo('settle-orb-presence', result))
       }
       case 'close': {
-        if (closing) return replyTo('close', null)
+        if (closing) return Promise.resolve(replyTo('close', null))
         closing = true
         for (const waiter of callbacks.values())
           waiter.reject(
@@ -534,53 +588,97 @@ if (port !== null && engine !== undefined) {
         const inFlight = [...activeRequests.entries()]
           .filter(([activeId]) => activeId !== currentCloseId)
           .map(([, promise]) => promise)
-        await Promise.allSettled(inFlight)
-        await engine.close()
-        attachments.clear()
-        return replyTo('close', null)
+        return Promise.allSettled(inFlight)
+          .then(() => engine.close())
+          .then(() => {
+            attachments.clear()
+            return replyTo('close', null)
+          })
       }
       default: {
         const exhaustive: never = request
-        throw new WorkspaceError({
-          outcome: 'invalid',
-          message: `Unsupported checkout RPC: ${exhaustive}`,
-        })
+        return Promise.reject(
+          new WorkspaceError({
+            outcome: 'invalid',
+            message: `Unsupported checkout RPC: ${exhaustive}`,
+          })
+        )
       }
     }
   }
 
   let currentCloseId = -1
-  const handleRpc = async (
-    id: number,
-    request: WorkspaceRpcInput,
-    sentAt: number
-  ): Promise<void> => {
-    let executionSucceeded = false
-    try {
-      if (closing && request.op !== 'close')
-        throw new WorkspaceError({
-          outcome: 'unavailable',
-          message: 'Dev checkout service is closing',
-        })
-      if (request.op === 'close') currentCloseId = id
-      const reply = await execute(request, sentAt)
-      executionSucceeded = true
-      if (MAY_CHANGE_BINDINGS.has(request.op)) refreshBindings()
-      send({ id, ok: true, ...reply })
-      if (request.op === 'close') port.close()
-    } catch (cause) {
-      if (executionSucceeded) {
-        port.close()
-        return
-      }
+  let arrivalTail: Promise<void> | undefined
+  const handleRpc = (id: number, request: WorkspaceRpcInput, sentAt: number): Promise<void> => {
+    const settle = async (execution: Promise<RpcReply>): Promise<void> => {
+      let executionSucceeded = false
       try {
-        failResponse(id, cause)
-      } catch {
-        port.close()
+        const reply = await execution
+        executionSucceeded = true
+        if (MAY_CHANGE_BINDINGS.has(request.op)) refreshBindings()
+        send({ id, ok: true, ...reply })
+        if (request.op === 'close') port.close()
+      } catch (cause) {
+        if (executionSucceeded) {
+          port.close()
+          return
+        }
+        try {
+          failResponse(id, cause)
+        } catch {
+          port.close()
+        }
+      } finally {
+        if (request.op === 'close') currentCloseId = -1
       }
-    } finally {
-      if (request.op === 'close') currentCloseId = -1
     }
+    const start = (): Promise<void> => {
+      let execution: Promise<RpcReply>
+      try {
+        if (closing && request.op !== 'close')
+          throw new WorkspaceError({
+            outcome: 'unavailable',
+            message: 'Dev checkout service is closing',
+          })
+        if (request.op === 'close') currentCloseId = id
+        execution = execute(request, sentAt)
+      } catch (cause) {
+        execution = Promise.reject(cause)
+      }
+      return settle(execution)
+    }
+    const pendingModules = request.op === 'close' ? undefined : ensureModulesFor(request)
+    if (request.op === 'close' || (arrivalTail === undefined && pendingModules === undefined))
+      return start()
+    const previous = arrivalTail ?? Promise.resolve()
+    let releaseArrival!: () => void
+    const currentArrival = new Promise<void>(resolve => {
+      releaseArrival = resolve
+    })
+    const tail = currentArrival
+    arrivalTail = tail
+    const clearArrival = (): void => {
+      if (arrivalTail === tail) arrivalTail = undefined
+      releaseArrival()
+    }
+    return previous.then(async () => {
+      let started: Promise<void>
+      try {
+        await (pendingModules ?? ensureModulesFor(request))
+        started = start()
+      } catch (cause) {
+        try {
+          failResponse(id, cause)
+        } catch {
+          port.close()
+        }
+        clearArrival()
+        return undefined
+      }
+      clearArrival()
+      await started
+      return undefined
+    })
   }
 
   port.on('message', (raw: unknown) => {

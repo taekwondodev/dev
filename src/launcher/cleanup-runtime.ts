@@ -10,7 +10,7 @@ import { CLEANUP_STAMP_FILE } from './cleanup-launch.ts'
 import { isMainEntry } from '../core/installation-root.ts'
 import { acquireCleanupRuntime, purgeConversationLocks } from '../core/runtime-coordination.ts'
 import { cleanConversationsWithProtected } from './conversation-retention.ts'
-import { cleanPreferenceTemporaries } from './preferences.ts'
+import { cleanPreferenceTemporaries } from './preference-storage.ts'
 import { effectiveUid, hasErrorCode } from '../workspace/platform.ts'
 import {
   SessionId,
