@@ -23,7 +23,8 @@ import { makeClaims } from '../workspace/workspace-check-support.ts'
 import { holdsFor, waitFor, waitUntil, within } from '../wait.ts'
 import { processTable } from '../../src/core/process-family.ts'
 import { makeBrowserProfileOwner } from '../../src/web/profile.ts'
-import { makeBrowserAdmin, makeSessionRenderer } from '../../src/web/browser-owner.ts'
+import { makeBrowserAdmin } from '../../src/web/browser-admin.ts'
+import { makeSessionRenderer } from '../../src/web/browser-client.ts'
 import { MAX_CONTROL_FRAME, readFrames, replyLimit } from '../../src/web/browser-protocol.ts'
 import {
   assertCopyReleased,

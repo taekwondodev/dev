@@ -179,7 +179,47 @@ try {
     ['./src/web/extract-worker.ts', ['effect', '@effect/platform-node']],
     [
       './src/web/browser-owner.ts',
-      ['@effect/platform-node/NodeServices', 'effect/process/ChildProcessSpawner'],
+      [
+        '@effect/platform-node/NodeServices',
+        'effect/process/ChildProcessSpawner',
+        'web/browser-admin.ts',
+      ],
+    ],
+    [
+      './src/web/browser-admin.ts',
+      ['web/browser.ts', 'web/browser-owner.ts', 'web/network.ts', 'node:http', 'node:https'],
+    ],
+    [
+      './src/launcher/cleanup-runtime.ts',
+      [
+        '@effect/platform-node/NodeServices',
+        'effect/process/ChildProcessSpawner',
+        'work/controller.ts',
+        'work/runtime.ts',
+        'work/tool-schema.ts',
+        'launcher/preferences.ts',
+        'launcher/profiles.ts',
+        'web/browser-owner.ts',
+      ],
+    ],
+    [
+      './src/launcher/runtime.ts',
+      [
+        'launcher/quit-runtime.ts',
+        'launcher/subcommands.ts',
+        'launcher/update-check.ts',
+        'launcher/session-end.ts',
+        'core/terminal-module.ts',
+        'core/program-status.ts',
+        'workspace/lifecycle.ts',
+        'effect/DateTime',
+        'effect/Duration',
+        'web/browser-owner.ts',
+      ],
+    ],
+    [
+      './src/workspace/worker.ts',
+      ['workspace/release.ts', 'workspace/evidence.ts', 'workspace/evidence-records.ts'],
     ],
     [
       './src/launcher/session-modules.ts',

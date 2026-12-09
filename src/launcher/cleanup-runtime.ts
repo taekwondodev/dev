@@ -4,23 +4,20 @@ import { closeSync, constants, lstatSync, openSync, readdirSync, renameSync, rmS
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import * as NodeRuntime from '@effect/platform-node/NodeRuntime'
-import * as NodeServices from '@effect/platform-node/NodeServices'
 import * as Effect from 'effect/Effect'
-import * as Layer from 'effect/Layer'
 import * as Schema from 'effect/Schema'
 import { CLEANUP_STAMP_FILE } from './cleanup-launch.ts'
 import { isMainEntry } from '../core/installation-root.ts'
 import { acquireCleanupRuntime, purgeConversationLocks } from '../core/runtime-coordination.ts'
-import { cleanConversations, cleanConversationsWithProtected } from './conversation-cleanup.ts'
-import { cleanPreferenceTemporaries } from './preferences.ts'
+import { cleanConversationsWithProtected } from './conversation-retention.ts'
+import { cleanPreferenceTemporaries } from './preference-storage.ts'
 import { effectiveUid, hasErrorCode } from '../workspace/platform.ts'
-import { SessionId } from '../work/domain.ts'
 import {
+  SessionId,
   WORK_RETENTION_COUNT,
   WORK_RETENTION_MS,
-  WorkStore,
   type ProtectedReferences,
-} from '../work/store.ts'
+} from '../work/domain.ts'
 
 const CleanupRequest = Schema.Struct({
   dataHome: Schema.NonEmptyString,
@@ -202,12 +199,10 @@ const cleanup = Effect.fnUntraced(function* (request: CleanupRequest) {
     yield* Effect.sync(() => recordCleanupStamp(request.dataHome))
     return
   }
+  const { WorkStore } = yield* Effect.promise(() => import('../work/store.ts'))
+  const { cleanConversations } = yield* Effect.promise(() => import('./conversation-cleanup.ts'))
   yield* cleanConversations(request.dataHome, request.coordination?.namespacePath).pipe(
-    Effect.provide(
-      WorkStore.layer(request.dataHome, SessionId.make(randomUUID())).pipe(
-        Layer.provide(NodeServices.layer)
-      )
-    )
+    Effect.provide(WorkStore.layer(request.dataHome, SessionId.make(randomUUID())))
   )
   yield* Effect.sync(() => recordCleanupStamp(request.dataHome))
 })
@@ -216,8 +211,7 @@ if (isMainEntry('cleanup-runtime')) {
   NodeRuntime.runMain(
     Schema.decodeEffect(Schema.fromJsonString(CleanupRequest))(process.argv[2]).pipe(
       Effect.flatMap(cleanup),
-      Effect.scoped,
-      Effect.provide(NodeServices.layer)
+      Effect.scoped
     ),
     { disableErrorReporting: true }
   )

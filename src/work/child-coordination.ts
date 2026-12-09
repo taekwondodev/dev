@@ -1,13 +1,14 @@
 import * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
 import type * as Pi from '@earendil-works/pi-coding-agent'
-import { WorkError, workResultOutputSchema, type AttemptId, type WorkResult } from './domain.ts'
+import { WorkError, type AttemptId, type WorkResult } from './domain.ts'
 import {
   CoordinatorWorkInputSchema,
   trackOutcomeAttempts,
   outcomeMessage,
   type OutcomeEntry,
 } from './protocol.ts'
+import { workResultOutputSchema } from './tool-schema.ts'
 import { errorText } from '../core/error-text.ts'
 import { workResultText } from './model-text.ts'
 import { waitOnlyCommand, waitRefusal } from './wait-guard.ts'

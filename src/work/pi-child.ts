@@ -35,7 +35,7 @@ import {
 import { AbsolutePath, WorkspaceGrantSchema } from '../workspace/domain.ts'
 import { childWorkspaceExtension, type CheckChildWorkspace } from './child-workspace.ts'
 import type { AddressResolver } from '../web/network.ts'
-import type { BrowserOwnerError } from '../web/browser-owner.ts'
+import type { BrowserOwnerError } from '../web/browser-client.ts'
 import { CODEMODE_EXTENSION, CODEMODE_TOOL, READ_URL_TOOL } from '../core/integrated-tools.ts'
 import {
   BACKGROUND_COMPACTION_EXTENSION,
@@ -64,9 +64,10 @@ import {
   processTable,
   readOwnedFamily,
   rootIdentityReused,
+  ownedProcesses,
   type ObservedProcess,
+  type ProcessObservation,
 } from '../core/process-family.ts'
-import { ownedProcesses, type ProcessObservation } from './lifecycle.ts'
 
 export class ChildError extends Schema.TaggedError<ChildError, { readonly brand: unique symbol }>()(
   'ChildError',

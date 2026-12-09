@@ -12,11 +12,10 @@ import type {
 } from '../workspace/domain.ts'
 import type { SwitchRequest } from '../workspace/model-text.ts'
 import { hasErrorCode } from '../workspace/platform.ts'
-import { workResultOutputSchema } from './domain.ts'
 import type { AgentHost } from './pi-child.ts'
-import { LeadWorkInputSchema } from './protocol.ts'
 import type { WorkRuntime } from './runtime.ts'
-import { classifyBashWait, sleepRefusal } from './wait-guard.ts'
+import { LeadWorkInputSchema, workResultOutputSchema } from './tool-schema.ts'
+import { classifyBashWait, quotaExhausted, sleepRefusal } from './wait-guard.ts'
 
 export const leadWorkParameters = Schema.toJsonSchemaDocument(LeadWorkInputSchema, {
   onExcessProperty: 'error',
@@ -286,7 +285,8 @@ export const createWorkExtension = (options: WorkExtensionOptions): WorkExtensio
         event.message.role === 'assistant' &&
         'errorMessage' in event.message &&
         typeof event.message.errorMessage === 'string' &&
-        event.message.errorMessage.length > 0
+        event.message.errorMessage.length > 0 &&
+        quotaExhausted(event.message.errorMessage)
       ) {
         const epoch = lifecycleEpoch
         const loaded = await ensureRuntime()

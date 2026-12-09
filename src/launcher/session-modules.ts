@@ -4,7 +4,16 @@ export {
   fenceRuntimeDisposal,
 } from '../compaction/index.ts'
 export { CODEMODE_EXTENSION } from '../core/integrated-tools.ts'
+export { makeLeadProgramStatus } from '../core/program-status.ts'
+export { makeTerminalModuleSource } from '../core/terminal-module.ts'
 export { loadCodemodeOutputLimit, showingOutputLimit } from './codemode-output-limit.ts'
+export { makeSessionEnd } from './session-end.ts'
+export {
+  formatUpdateNoticeText,
+  inspectUpdateCheck,
+  refreshUpdateCheck,
+  renderUpdateNoticeLines,
+} from './update-check.ts'
 export { createWebExtension, WEB_EXTENSION } from '../web/index.ts'
 export { createWorkExtension, WORK_EXTENSION } from '../work/index.ts'
 export {

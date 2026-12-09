@@ -13,7 +13,7 @@ import {
   makeOwnerBootstrap,
   makeSessionRenderer,
   type SessionRenderer,
-} from '../../src/web/browser-owner.ts'
+} from '../../src/web/browser-client.ts'
 
 const CHROME_UTC_2100 = 15_770_000_000_000_000n
 const COOKIE_SCHEMA = [

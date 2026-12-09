@@ -112,7 +112,7 @@ import {
   switchNotRequested,
   type SwitchRequest,
 } from '../workspace/model-text.ts'
-import type { BrowserOwnerError, makeOwnerBootstrap } from '../web/browser-owner.ts'
+import type { BrowserOwnerError, makeOwnerBootstrap } from '../web/browser-client.ts'
 import { errorText } from '../core/error-text.ts'
 import { gitArguments, gitEnvironment } from '../workspace/git-env.ts'
 import { gitExecutable, resolveIdentityGit } from '../workspace/git.ts'
