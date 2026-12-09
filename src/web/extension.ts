@@ -192,7 +192,7 @@ export const toText = (outcome: ReadOutcome, result: ReadUrlResult): string => {
 const decodeInput = Schema.decodeUnknownEffect(InputSchema)
 
 export const READ_URL_DESCRIPTION =
-  'Read a public documentation page and return text with sources. Prefer Markdown from the site, or extract HTML locally. If needed, use Chrome with a separate copy of your signed-in Chrome profile. Pass continuation to read more saved text in this conversation without refetching. Indexes such as llms.txt are suggestions, not substitutes. Public http(s) only; private addresses, URLs with credentials and unsafe redirects are blocked. In codemode, tools.read_url(...) returns the structured result.'
+  'Read a public documentation page and return text with sources. Prefer Markdown from the site, or extract HTML locally. If needed, use Chrome with a separate copy of your signed-in Chrome profile. Pass continuation to read more saved text in this conversation without refetching. Indexes such as llms.txt are suggestions, not substitutes. Public http(s) only; private addresses, URLs with credentials and unsafe redirects are blocked.'
 
 const makeReadUrlTool = (reader: WebReader): ToolDefinition => ({
   name: READ_URL_TOOL,

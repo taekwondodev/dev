@@ -39,22 +39,11 @@ export const showingOutputLimit =
     codemode({
       ...pi,
       registerTool: tool =>
-        pi.registerTool({
-          ...tool,
-          prepareLoadout: loadout => {
-            const changes = tool.prepareLoadout?.(loadout)
-            const described = changes?.descriptions?.[CODEMODE_TOOL]
-            return changes === undefined || described === undefined
-              ? changes
-              : {
-                  ...changes,
-                  descriptions: {
-                    ...changes.descriptions,
-                    [CODEMODE_TOOL]: withLimitExample(described),
-                  },
-                }
-          },
-        }),
+        pi.registerTool(
+          tool.name === CODEMODE_TOOL
+            ? { ...tool, description: withLimitExample(tool.description) }
+            : tool
+        ),
     })
 
 const CUT_HEADER =

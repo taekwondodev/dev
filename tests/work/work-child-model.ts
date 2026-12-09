@@ -111,7 +111,8 @@ const scriptedStream = (dataHome: string, calls: string, attemptId: string) => {
         `catalog:${attemptId}:${[...catalog.matchAll(/<name>(.*?)<\/name>/g)].map(match => match[1]).join(',')}\n`
       )
       const examples = declaredDescriptions(context, 'codemode').flatMap(
-        description => /^- Optional first line: `(.*)`$/m.exec(description)?.[1] ?? []
+        description =>
+          /an optional first line `(\/\/ @options: [^`]+)`/.exec(description)?.[1] ?? []
       )
       appendFileSync(calls, `options:${attemptId}:${examples.join('|')}\n`)
       assignment ??= first
