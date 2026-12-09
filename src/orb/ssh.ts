@@ -205,8 +205,8 @@ export const makeOrbSsh = (
         return Effect.fail(orbFailure('the SSH control connection ended'))
       }).pipe(
         Effect.retry({
-          schedule: Schedule.spaced(Duration.millis(200)),
-          times: 75,
+          schedule: Schedule.spaced(Duration.millis(50)),
+          times: 300,
           while: error => error.message.endsWith('not ready'),
         })
       )

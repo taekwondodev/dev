@@ -6,8 +6,7 @@ import * as Effect from 'effect/Effect'
 import type * as Scope from 'effect/Scope'
 import type * as ChildProcessSpawner from 'effect/process/ChildProcessSpawner'
 import { runCommand, type CommandResult } from '../core/command.ts'
-import { isWithin } from '../workspace/paths.ts'
-import { orbFailure, shq, type OrbError } from './domain.ts'
+import { isWithin, orbFailure, shq, type OrbError } from './domain.ts'
 import type { OrbSsh } from './ssh.ts'
 
 export interface OrbRepository {
@@ -100,10 +99,16 @@ export const hardenedGit = Effect.fnUntraced(function* (
   protocol: OrbRepository['protocol'],
   gitSshCommand?: string
 ): Effect.fn.Return<Git, OrbError, GitServices> {
-  const configured = yield* plainGit(
-    root,
-    ['config', '--name-only', '--get-regexp', String.raw`^(filter|merge)\.`],
-    [0, 1]
+  const { configured, emptyTreeResult } = yield* Effect.all(
+    {
+      configured: plainGit(
+        root,
+        ['config', '--name-only', '--get-regexp', String.raw`^(filter|merge)\.`],
+        [0, 1]
+      ),
+      emptyTreeResult: plainGit(root, ['hash-object', '-t', 'tree', '/dev/null']),
+    },
+    { concurrency: 'unbounded' }
   )
   const driverNames = (section: string): ReadonlySet<string> =>
     new Set(
@@ -114,12 +119,7 @@ export const hardenedGit = Effect.fnUntraced(function* (
     )
   const filters = driverNames('filter')
   const mergers = driverNames('merge')
-  const emptyTree = (yield* plainGit(root, [
-    'hash-object',
-    '-t',
-    'tree',
-    '/dev/null',
-  ])).stdout.trim()
+  const emptyTree = emptyTreeResult.stdout.trim()
   const options = [
     '--no-pager',
     `--attr-source=${emptyTree}`,
@@ -400,14 +400,30 @@ export const fetchWork = Effect.fnUntraced(function* (
       `+refs/dev/end:${input.endRef}`,
     ])
   )
-  const end = yield* git.text(['rev-parse', '--verify', `${input.endRef}^{commit}`])
-  const orbHead = yield* git.text(['rev-parse', '--verify', `${end}^1`])
-  const base = yield* git.text(['rev-parse', '--verify', `${input.baseRef}^{commit}`])
-  const synced = yield* git.text(['rev-parse', '--verify', `${base}^1`])
-  const endTree = yield* git.text(['rev-parse', `${end}^{tree}`])
-  const baseTree = yield* git.text(['rev-parse', `${base}^{tree}`])
+  const parsed = (yield* git.text([
+    'rev-parse',
+    `${input.endRef}^{commit}`,
+    `${input.endRef}^1`,
+    `${input.baseRef}^{commit}`,
+    `${input.baseRef}^1`,
+    `${input.endRef}^{tree}`,
+    `${input.baseRef}^{tree}`,
+    `${input.endRef}^1^{tree}`,
+  ])).split('\n')
+  const [end, orbHead, base, synced, endTree, baseTree, orbHeadTree] = parsed
+  if (
+    parsed.length !== 7 ||
+    end === undefined ||
+    orbHead === undefined ||
+    base === undefined ||
+    synced === undefined ||
+    endTree === undefined ||
+    baseTree === undefined ||
+    orbHeadTree === undefined
+  )
+    return yield* orbFailure('Git did not return all expected revisions for returned orb work')
   if (orbHead === synced && endTree === baseTree) return { kind: 'unchanged' } as const
-  const work = endTree === (yield* git.text(['rev-parse', `${orbHead}^{tree}`])) ? orbHead : end
+  const work = endTree === orbHeadTree ? orbHead : end
   return { kind: 'changed', end, orbHead, base, synced, work } as const
 })
 

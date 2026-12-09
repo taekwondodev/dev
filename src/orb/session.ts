@@ -196,9 +196,14 @@ const startOrbSession = Effect.fnUntraced(function* (
   const services = yield* Effect.context<ChildProcessSpawner.ChildProcessSpawner>()
   const runPromise = Effect.runPromiseWith(services)
 
-  const config = yield* readOrbConfig(options.dataHome)
-  const checkout = yield* inspectCheckout(input.cwd)
-  const credentials = yield* readOrbCredentials(options.dataHome)
+  const { config, checkout, credentials } = yield* Effect.all(
+    {
+      config: readOrbConfig(options.dataHome),
+      checkout: inspectCheckout(input.cwd),
+      credentials: readOrbCredentials(options.dataHome),
+    },
+    { concurrency: 'unbounded' }
+  )
   const { keystone, orbit } =
     options.cloud === undefined ? yield* openCloud(credentials) : options.cloud(credentials)
   yield* startView.show({

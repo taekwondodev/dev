@@ -248,6 +248,7 @@ try {
         'orb/cloud.ts',
         'orb/quit-view.ts',
         'orb/start-view.ts',
+        'workspace/domain.ts',
         'node:http',
         'node:https',
         'node:readline',

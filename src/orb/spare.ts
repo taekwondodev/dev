@@ -179,15 +179,10 @@ export const takeSpare = Effect.fnUntraced(function* (
 ): Effect.fn.Return<Spare | undefined> {
   const directories = yield* Effect.exit(recordDirectories(context.dataHome))
   if (Exit.isFailure(directories)) return undefined
-  let taken: Spare | undefined
   for (const directory of directories.value) {
     const examined = yield* claimSpare(context, directory)
     if (examined.kind !== 'valid') continue
     const { record, view } = examined.spare
-    if (taken !== undefined) {
-      yield* record.release
-      continue
-    }
     const assigned = yield* Effect.exit(record.assign(assignment))
     if (Exit.isFailure(assigned)) {
       yield* record.release
@@ -196,9 +191,9 @@ export const takeSpare = Effect.fnUntraced(function* (
       )
       continue
     }
-    taken = examined.spare
+    return examined.spare
   }
-  return taken
+  return undefined
 })
 
 const holdsSpare = Effect.fnUntraced(function* (context: SpareContext) {

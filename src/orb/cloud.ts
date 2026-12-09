@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import type * as Http from 'node:http'
+import type * as Https from 'node:https'
 import * as Clock from 'effect/Clock'
 import * as DateTime from 'effect/DateTime'
 import * as Effect from 'effect/Effect'
@@ -30,6 +31,17 @@ interface HttpCall {
 
 const REQUEST_TIMEOUT_MS = 30_000
 const RENEW_MARGIN_MS = 5 * 60_000
+
+const httpsAgents = new WeakMap<Buffer, Https.Agent>()
+
+const httpsAgentFor = (ca: Buffer): Https.Agent => {
+  const existing = httpsAgents.get(ca)
+  if (existing !== undefined) return existing
+  const https = process.getBuiltinModule('node:https') as typeof Https
+  const created = new https.Agent({ ca, keepAlive: true })
+  httpsAgents.set(ca, created)
+  return created
+}
 
 export const httpJson = (
   call: HttpCall,
@@ -73,10 +85,12 @@ export const httpJson = (
     }
     const sent =
       target.protocol === 'https:'
-        ? process
-            .getBuiltinModule('node:https')
-            .request(target, { ...options, ...(ca === undefined ? {} : { ca }) }, onReply)
-        : process.getBuiltinModule('node:http').request(target, options, onReply)
+        ? (process.getBuiltinModule('node:https') as typeof Https).request(
+            target,
+            { ...options, ...(ca === undefined ? {} : { agent: httpsAgentFor(ca) }) },
+            onReply
+          )
+        : (process.getBuiltinModule('node:http') as typeof Http).request(target, options, onReply)
     sent.on('timeout', () => sent.destroy(new Error('the request timed out')))
     sent.on('error', failed)
     sent.end(payload)

@@ -1,4 +1,10 @@
+import { isAbsolute, relative, sep } from 'node:path'
 import * as Schema from 'effect/Schema'
+
+export const isWithin = (root: string, path: string): boolean => {
+  const rel = relative(root, path)
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
+}
 
 export class OrbError extends Schema.TaggedError<OrbError, { readonly brand: unique symbol }>()(
   'OrbError',

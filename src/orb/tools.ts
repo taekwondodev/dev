@@ -1,11 +1,9 @@
 import { realpathSync } from 'node:fs'
-import { access, constants, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { access, constants, mkdir, open, readFile, writeFile } from 'node:fs/promises'
 import { basename, dirname, relative } from 'node:path'
 import type * as Readline from 'node:readline'
 import { constants as osConstants, tmpdir } from 'node:os'
 import * as Effect from 'effect/Effect'
-import * as Option from 'effect/Option'
-import * as Schema from 'effect/Schema'
 import type {
   BashOperations,
   EditOperations,
@@ -18,8 +16,7 @@ import type {
 } from '@earendil-works/pi-coding-agent'
 import type { PiApi } from '../core/pi-runtime.ts'
 import { errorText } from '../core/error-text.ts'
-import { isWithin } from '../workspace/paths.ts'
-import { orbFailure, shq } from './domain.ts'
+import { isWithin, orbFailure, shq } from './domain.ts'
 import { ttyScript, type OrbSsh } from './ssh.ts'
 
 export interface MacHomes {
@@ -42,7 +39,8 @@ export const macHomes = (input: {
   return {
     read: path =>
       (temporary.has(dirname(path)) && SPILL_FILE.test(basename(path))) ||
-      insideAny([...skills, ...input.artifacts()], path),
+      insideAny(skills, path) ||
+      insideAny(input.artifacts(), path),
     write: path => insideAny(input.artifacts(), path),
   }
 }
@@ -138,8 +136,14 @@ const readOperations = (ssh: OrbSsh, homes: MacHomes, signal?: AbortSignal): Rea
     homes.read(path) ? access(path, constants.R_OK) : remoteAccess(ssh, path, false, signal),
   detectImageMimeType: async path => {
     if (homes.read(path)) {
-      const head = (await readFile(path)).subarray(0, 12)
-      return sniffImage(head) ?? null
+      const handle = await open(path, 'r')
+      try {
+        const buf = Buffer.allocUnsafe(12)
+        const { bytesRead } = await handle.read(buf, 0, 12, 0)
+        return sniffImage(buf.subarray(0, bytesRead)) ?? null
+      } finally {
+        await handle.close()
+      }
     }
     return sniffImage(await remote(ssh, `head -c 12 -- ${shq(path)}`, undefined, signal)) ?? null
   },
@@ -172,7 +176,16 @@ const editOperations = (ssh: OrbSsh, homes: MacHomes, signal?: AbortSignal): Edi
 const lsOperations = (ssh: OrbSsh, signal?: AbortSignal): LsOperations => {
   const listed = new Map<string, boolean>()
   return {
-    exists: async path => (await probe(ssh, `[ -e ${shq(path)} ]`, signal)) === 0,
+    exists: async path => {
+      const code = await probe(
+        ssh,
+        `p=${shq(path)}; [ -e "$p" ] || exit 2; [ -d "$p" ] || exit 1`,
+        signal
+      )
+      if (code === 2) return false
+      listed.set(path, code === 0)
+      return true
+    },
     stat: async path => {
       const known = listed.get(path)
       if (known !== undefined) {
@@ -292,19 +305,40 @@ export const orbBashOperations = (ssh: OrbSsh, cancelSignal?: AbortSignal): Bash
     }),
 })
 
-const RgEventSchema = Schema.fromJsonString(
-  Schema.Struct({
-    type: Schema.String,
-    data: Schema.optional(
-      Schema.Struct({
-        path: Schema.optional(Schema.Struct({ text: Schema.optional(Schema.String) })),
-        line_number: Schema.optional(Schema.NullOr(Schema.Finite)),
-        lines: Schema.optional(Schema.Struct({ text: Schema.optional(Schema.String) })),
-      })
-    ),
-  })
-)
-const decodeRgEvent = Schema.decodeUnknownOption(RgEventSchema)
+interface ParsedRgEvent {
+  readonly type: 'match' | 'context'
+  readonly path: string
+  readonly lineNumber: number
+  readonly lineText: string
+}
+
+const parseRgEvent = (line: string): ParsedRgEvent | undefined => {
+  if (!line.startsWith('{')) return undefined
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(line)
+  } catch {
+    return undefined
+  }
+  if (typeof parsed !== 'object' || parsed === null) return undefined
+  const record = parsed as {
+    readonly type?: unknown
+    readonly data?: {
+      readonly path?: { readonly text?: unknown }
+      readonly line_number?: unknown
+      readonly lines?: { readonly text?: unknown }
+    }
+  }
+  if (record.type !== 'match' && record.type !== 'context') return undefined
+  const { data } = record
+  if (typeof data !== 'object' || data === null) return undefined
+  const path = data.path?.text
+  const lineNumber = data.line_number
+  if (typeof path !== 'string' || typeof lineNumber !== 'number' || !Number.isFinite(lineNumber))
+    return undefined
+  const lineText = typeof data.lines?.text === 'string' ? data.lines.text : ''
+  return { type: record.type, path, lineNumber, lineText }
+}
 
 interface GrepInput {
   readonly pattern: string
@@ -377,14 +411,10 @@ const runGrep = (
         return
       }
       if (limited) return
-      const event = decodeRgEvent(line)
-      if (Option.isNone(event)) return
-      const { type, data } = event.value
-      if (type !== 'match' && type !== 'context') return
-      const path = data?.path?.text
-      const number = data?.line_number
-      if (path === undefined || typeof number !== 'number') return
-      const raw = (data?.lines?.text ?? '').replace(/\r?\n$/, '').replace(/\r/g, '')
+      const event = parseRgEvent(line)
+      if (event === undefined) return
+      const { type, path, lineNumber: number, lineText } = event
+      const raw = lineText.replace(/\r?\n$/, '').replace(/\r/g, '')
       const { text, wasTruncated } = pi.truncateLine(raw)
       if (wasTruncated) truncatedLines = true
       if (type === 'match') {

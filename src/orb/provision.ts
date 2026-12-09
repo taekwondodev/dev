@@ -16,6 +16,14 @@ export const awaitActive = Effect.fnUntraced(function* (
   label: string,
   changed: (status: OrbStatus) => Effect.Effect<void>
 ): Effect.fn.Return<OrbView, OrbError> {
+  if (
+    created.status === 'ACTIVE' &&
+    created.ssh_host !== null &&
+    created.ssh_host_keys !== null &&
+    created.ssh_host_keys.length > 0 &&
+    created.ssh_user !== null
+  )
+    return created
   let last: OrbStatus = created.status
   const deadline = (yield* Clock.currentTimeMillis) + Duration.toMillis(ACTIVE_LIMIT)
   for (;;) {
