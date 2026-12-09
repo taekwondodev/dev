@@ -1,6 +1,6 @@
 import { realpathSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
 import * as NodeRuntime from '@effect/platform-node/NodeRuntime'
 import * as NodeServices from '@effect/platform-node/NodeServices'
 import * as Arr from 'effect/Array'
@@ -66,52 +66,6 @@ const assertPrivateDataProtected = Effect.fnUntraced(
       : failed('Cannot verify private data protection', error)
   )
 )
-
-const buildNativeScript = `
-delete process.env.DEV_NATIVE_ADDON
-const { ensureNative } = await import(process.argv[1])
-process.stdout.write(ensureNative())
-`
-
-const buildDistScript = `
-import { basename, dirname } from 'node:path'
-const { ensureDistBundle, pruneDistBundles } = await import(process.argv[1])
-const entry = await ensureDistBundle()
-pruneDistBundles(basename(dirname(entry)))
-process.stdout.write(entry)
-`
-
-const buildCheckoutArtifact = Effect.fnUntraced(function* (options: {
-  readonly relativeModule: string
-  readonly script: string
-  readonly failureLabel: string
-  readonly readyLabel: string
-}) {
-  const fs = yield* FileSystem.FileSystem
-  const modulePath = join(checkout, options.relativeModule)
-  if (!(yield* fs.exists(modulePath))) return
-  const { stdout } = yield* run(process.execPath, [
-    '--input-type=module',
-    '--eval',
-    options.script,
-    pathToFileURL(modulePath).href,
-  ]).pipe(Effect.mapError(cause => failed(options.failureLabel, cause)))
-  yield* say(`${options.readyLabel} at ${stdout}\n`)
-})
-
-const buildNative = buildCheckoutArtifact({
-  relativeModule: join('src', 'core', 'native.ts'),
-  script: buildNativeScript,
-  failureLabel: 'Cannot build the native addon',
-  readyLabel: 'native addon ready',
-})
-
-const buildDist = buildCheckoutArtifact({
-  relativeModule: join('src', 'core', 'dist-bundle.ts'),
-  script: buildDistScript,
-  failureLabel: 'Cannot build the bundled entrypoints',
-  readyLabel: 'bundled entrypoints ready',
-})
 
 const buildNativeInProcess = Effect.try({
   try: () => ensureNative(),
@@ -321,55 +275,6 @@ const update = Effect.fnUntraced(
   )
 )
 
-const rollback = Effect.fnUntraced(
-  function* (ref: Option.Option<string>) {
-    yield* acquireMaintenance()
-    if (Option.isNone(ref))
-      return yield* new MaintenanceError({
-        message: 'Rollback requires an explicit --ref and changes only the dev checkout.',
-      })
-    const revision = yield* git([
-      'rev-parse',
-      '--verify',
-      '--end-of-options',
-      `${ref.value}^{commit}`,
-    ])
-    yield* assertPrivateDataProtected(revision)
-    if (!(yield* checkoutIsClean))
-      return yield* new MaintenanceError({
-        message:
-          'Refusing rollback: dev checkout has local changes. Preserve them explicitly before rolling back.',
-      })
-    const previous = yield* git(['rev-parse', 'HEAD'])
-    yield* git(['checkout', '--detach', revision])
-    const lockfile = yield* run(
-      'git',
-      ['diff', '--quiet', previous, 'HEAD', '--', 'package-lock.json'],
-      {
-        exitCodes: [0, 1],
-      }
-    )
-    if (lockfile.exitCode !== 0) {
-      const install = yield* streamed('npm', ['ci', ...npmInstallFlags])
-      if (!install.passed)
-        return yield* new MaintenanceError({
-          message: `Rolled back the checkout, but npm ci failed; rerun npm ci --ignore-scripts && npm run types:pi:\n${lastLines(install.output, 40)}`,
-        })
-      yield* say('reinstalled dependencies from the rolled-back package-lock.json\n')
-    }
-    yield* linkPiDeclarations
-    yield* buildNative
-    yield* buildDist
-    yield* say(
-      `rolled dev checkout back to ${ref.value}; external Pi, workflow, credentials and sessions were not changed\n`
-    )
-  },
-  Effect.scoped,
-  Effect.mapError(error =>
-    error._tag === 'MaintenanceError' ? error : failed('Rollback failed', error)
-  )
-)
-
 interface CommandOptions {
   readonly flags: readonly string[]
   readonly switches: readonly string[]
@@ -388,7 +293,6 @@ const commandOptions = {
     switches: ['--reinstalled'],
     usage: '--reinstalled',
   },
-  rollback: { flags: ['--ref'], switches: [], usage: '--ref REF' },
   profile: {
     flags: ['--data-home', '--period', '--export', '--timeline'],
     switches: ['--conversations'],
@@ -504,10 +408,6 @@ const dispatch = Effect.fnUntraced(function* (command: string, args: readonly st
         reinstalled: Option.isSome(yield* single('--reinstalled', options('--reinstalled'))),
       })
     }
-    case 'rollback': {
-      const options = yield* parseOptions('rollback', args)
-      return yield* rollback(yield* single('--ref', options('--ref')))
-    }
     case 'profile':
       return yield* profile(args)
     case 'pi-update': {
@@ -519,7 +419,7 @@ const dispatch = Effect.fnUntraced(function* (command: string, args: readonly st
     }
     default:
       return yield* new MaintenanceError({
-        message: `Unknown maintenance command "${command}". Use setup, update, rollback, profile, or pi-update.`,
+        message: `Unknown maintenance command "${command}". Use setup, update, profile, or pi-update.`,
       })
   }
 })

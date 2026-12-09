@@ -56,7 +56,6 @@ const maintainSubcommand: Record<string, string> = {
   upgrade: 'update',
   'pi:update': 'pi-update',
   setup: 'setup',
-  rollback: 'rollback',
 }
 const runNpm = (
   command: string,
@@ -655,16 +654,11 @@ registerHooks({
       )
   const distBundlePath = join(revisionCheckout, 'src', 'core', 'dist-bundle.ts')
   const originalDistBundle = readFileSync(distBundlePath, 'utf8')
-  rmSync(distBundlePath)
   git(['init', '--quiet', '-b', 'main'], revisionCheckout)
   git(['config', 'user.name', 'Upgrade Check'], revisionCheckout)
   git(['config', 'user.email', 'upgrade@example.invalid'], revisionCheckout)
   git(['config', 'maintenance.auto', 'false'], revisionCheckout)
   git(['add', '.'], revisionCheckout)
-  git(['commit', '--quiet', '-m', 'pre-dist revision'], revisionCheckout)
-  const preDistCommit = git(['rev-parse', 'HEAD'], revisionCheckout)
-  writeFileSync(distBundlePath, originalDistBundle)
-  git(['add', 'src/core/dist-bundle.ts'], revisionCheckout)
   git(['commit', '--quiet', '-m', 'dist v1'], revisionCheckout)
   const distV1Commit = git(['rev-parse', 'HEAD'], revisionCheckout)
   git(['clone', '--quiet', '--bare', revisionCheckout, join(sandbox, 'revision-origin.git')])
@@ -713,9 +707,6 @@ registerHooks({
     v2Dist,
     'update builds the bundle the merged revision builds'
   )
-  const rolledBack = await update('rollback', ['--ref', preDistCommit], {}, revisionCheckout)
-  assert.match(rolledBack, /rolled dev checkout back to/)
-  assert.doesNotMatch(rolledBack, /bundled entrypoints ready/)
   console.log(
     'upgrade cleanup and maintenance: update alias, Pi preparation rename, pi update after dev update and its failure, candidate cleanup, main cleanup, squash, scope, lock, repeat, path reuse, in-place worktree reuse beside a running session, dist cache cleanup, report rendering, post-checkout artifact builds and the worktree claim passed'
   )
