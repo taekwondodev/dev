@@ -22,9 +22,10 @@ import {
   rootIdentityReused,
   transientRetry,
   type ObservedProcess,
+  ownedProcesses,
+  type ProcessObservation,
   type TrackedFamily,
 } from '../core/process-family.ts'
-import { ownedProcesses, type ProcessObservation } from '../work/lifecycle.ts'
 import {
   scopedGrantOf,
   WorkspaceError,

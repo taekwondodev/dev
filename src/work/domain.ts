@@ -481,7 +481,7 @@ export const WorkSnapshotViewSchema = Schema.Struct({
 })
 export type WorkSnapshotView = typeof WorkSnapshotViewSchema.Type
 
-const WorkResultFields = Schema.Struct({
+export const WorkResultFields = Schema.Struct({
   kind: Schema.Literals(['run', 'runs', 'dispatch', 'inspection', 'log']).annotate({
     description:
       'run: one run (process, delegate, cancel id); runs: list or cancel all; inspection or log: inspect.',
@@ -502,26 +502,13 @@ export const WorkResultSchema = WorkResultFields.check(
 )
 export type WorkResult = typeof WorkResultSchema.Type
 
-export const workResultOutputSchema = Schema.toJsonSchemaDocument(
-  Schema.Struct({
-    ...WorkResultFields.fields,
-    runs: Schema.optionalKey(
-      Schema.Struct({
-        ...WorkSnapshotViewSchema.fields,
-        records: Schema.Array(Schema.JsonObject).annotate({
-          description: 'Each has the same fields as the top-level run.',
-        }),
-      })
-    ),
-    inspection: Schema.optionalKey(
-      Schema.Struct({
-        ...AttemptInspectionSchema.fields,
-        run: Schema.JsonObject.annotate({ description: 'Same fields as the top-level run.' }),
-      })
-    ),
-  }),
-  { onExcessProperty: 'error' }
-).schema
+export const WORK_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
+export const WORK_RETENTION_COUNT = 64
+
+export interface ProtectedReferences {
+  readonly sessionIds: readonly SessionId[]
+  readonly files: readonly string[]
+}
 
 export interface ProcessStartRequest {
   readonly taskId: string

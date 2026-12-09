@@ -13,9 +13,9 @@ import {
   asAttemptId,
   ATTEMPT_RECORD_KEYS,
   WorkKindSchema,
-  workResultOutputSchema,
   WorkStatusSchema,
 } from '../src/work/domain.ts'
+import { workResultOutputSchema } from '../src/work/tool-schema.ts'
 import { outwardRecord } from '../src/work/actions.ts'
 import { quietText, TRUNCATED_RESULT, workResultText } from '../src/work/model-text.ts'
 import { sleepRefusal, waitRefusal } from '../src/work/wait-guard.ts'

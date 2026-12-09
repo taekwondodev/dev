@@ -82,7 +82,7 @@ import {
 import { RepositoryRoot } from '../../src/launcher/preferences.ts'
 import { makeWorkspaceHost, toolEffect } from '../../src/workspace/host.ts'
 import { PublicationDestinations } from '../../src/workspace/tool.ts'
-import { orbQuit } from '../../src/launcher/runtime.ts'
+import { orbQuit } from '../../src/launcher/quit-runtime.ts'
 import { makeSessionEnd } from '../../src/launcher/session-end.ts'
 import { loadInstalledPi, makeClaims } from '../workspace/workspace-check-support.ts'
 import { openLifecycle } from '../workspace/workspace-test-lifecycle.ts'

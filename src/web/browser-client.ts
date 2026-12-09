@@ -35,7 +35,7 @@ import {
   type RenderedPage,
   type RenderFailure,
 } from './browser-protocol.ts'
-import { defaultFetchLimits } from './network.ts'
+import { defaultFetchLimits } from './network-policy.ts'
 import { browserProfilePaths, type BrowserProfilePaths } from './profile-sync.ts'
 
 export { BrowserOwnerError } from './browser-protocol.ts'

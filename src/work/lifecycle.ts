@@ -9,13 +9,9 @@ import {
   unknownAttemptState,
 } from './domain.ts'
 import { isDeepStrictEqual } from 'node:util'
+import type { ProcessObservation } from '../core/process-family.ts'
 
-export interface ProcessObservation {
-  readonly pid: number
-  readonly parent: number
-  readonly group: number
-  readonly birth: string | undefined
-}
+export type { ProcessObservation } from '../core/process-family.ts'
 
 export type AttemptProgressFacts = Partial<
   Pick<AttemptRecord, 'model' | 'effort' | 'sessionFile' | 'resources' | 'context' | 'usage'>
@@ -507,60 +503,3 @@ const makeLifecycle = (initial: AttemptRecord): AttemptLifecycle => {
 
 export const makeAttemptLifecycle = (record: AttemptRecord): AttemptLifecycle =>
   makeLifecycle(record)
-
-export const ownedProcesses = (
-  table: readonly ProcessObservation[],
-  pid: number | undefined,
-  known: readonly ProcessObservation[],
-  rootIdentity?: ProcessObservation
-): readonly ProcessObservation[] => {
-  if (pid === undefined) return []
-  const live = new Map<number, ProcessObservation>()
-  const children = new Map<number, ProcessObservation[]>()
-  for (const item of table) {
-    if (!live.has(item.pid)) live.set(item.pid, item)
-    const siblings = children.get(item.parent)
-    if (siblings === undefined) children.set(item.parent, [item])
-    else siblings.push(item)
-  }
-  const rememberedRoot = rootIdentity ?? known.find(item => item.pid === pid)
-  const currentRoot = live.get(pid)
-  const selected = new Map<number, ProcessObservation>()
-  const blocked = new Set<number>()
-  for (const item of known) {
-    const current = live.get(item.pid)
-    if (current === undefined) continue
-    if (sameIdentity(current, item)) selected.set(item.pid, item)
-    else blocked.add(item.pid)
-  }
-  const rootMatches =
-    currentRoot !== undefined &&
-    (rememberedRoot === undefined
-      ? currentRoot.birth !== undefined
-      : sameIdentity(rememberedRoot, currentRoot) ||
-        (rememberedRoot.birth === undefined && currentRoot.birth !== undefined))
-  let group: number | undefined
-  if (rootMatches) {
-    if (!blocked.has(currentRoot.pid)) selected.set(currentRoot.pid, currentRoot)
-    ;({ group } = currentRoot)
-  } else if (
-    currentRoot === undefined &&
-    rememberedRoot !== undefined &&
-    rememberedRoot.birth !== undefined
-  )
-    ({ group } = rememberedRoot)
-  if (group !== undefined)
-    for (const item of table) {
-      if (item.group === group && !blocked.has(item.pid) && !selected.has(item.pid))
-        selected.set(item.pid, item)
-    }
-  const frontier = [...selected.keys()]
-  for (const parent of frontier) {
-    for (const item of children.get(parent) ?? []) {
-      if (blocked.has(item.pid) || selected.has(item.pid)) continue
-      selected.set(item.pid, item)
-      frontier.push(item.pid)
-    }
-  }
-  return table.filter(item => selected.get(item.pid)?.birth === item.birth)
-}

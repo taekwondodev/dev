@@ -10,7 +10,7 @@ import * as Exit from 'effect/Exit'
 import * as Fiber from 'effect/Fiber'
 import { makeClaims } from '../workspace/workspace-check-support.ts'
 import { waitFor, waitUntil } from '../wait.ts'
-import { makeBrowserAdmin } from '../../src/web/browser-owner.ts'
+import { makeBrowserAdmin } from '../../src/web/browser-admin.ts'
 import { makeBrowserProfileOwner } from '../../src/web/profile.ts'
 import {
   assertCopyReleased,

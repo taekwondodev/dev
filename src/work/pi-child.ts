@@ -72,9 +72,10 @@ import {
   processTable,
   readOwnedFamily,
   rootIdentityReused,
+  ownedProcesses,
   type ObservedProcess,
+  type ProcessObservation,
 } from '../core/process-family.ts'
-import { ownedProcesses, type ProcessObservation } from './lifecycle.ts'
 
 export class ChildError extends Schema.TaggedError<ChildError, { readonly brand: unique symbol }>()(
   'ChildError',

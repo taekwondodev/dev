@@ -8,7 +8,7 @@ import * as Scope from 'effect/Scope'
 import * as Semaphore from 'effect/Semaphore'
 import { errorText } from '../core/error-text.ts'
 import type { BrowserError, RenderedPage } from './browser.ts'
-import type { BrowserOwnerError, SessionRenderer } from './browser-owner.ts'
+import type { BrowserOwnerError, SessionRenderer } from './browser-client.ts'
 import {
   DEFAULT_SLICE_CHARS,
   MAX_SLICE_CHARS,

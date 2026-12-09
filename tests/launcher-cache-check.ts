@@ -188,7 +188,35 @@ try {
     ['./src/web/extract-worker.ts', ['effect', '@effect/platform-node']],
     [
       './src/web/browser-owner.ts',
-      ['@effect/platform-node/NodeServices', 'effect/process/ChildProcessSpawner'],
+      [
+        '@effect/platform-node/NodeServices',
+        'effect/process/ChildProcessSpawner',
+        'web/browser-client.ts',
+        'web/network.ts',
+      ],
+    ],
+    [
+      './src/launcher/cleanup-runtime.ts',
+      ['@effect/platform-node/NodeServices', 'work/store.ts', 'workspace/authority.ts'],
+    ],
+    [
+      './src/workspace/worker.ts',
+      [
+        'workspace/release.ts',
+        'workspace/evidence.ts',
+        'workspace/evidence-records.ts',
+        'workspace/branch.ts',
+      ],
+    ],
+    [
+      './src/launcher/runtime.ts',
+      [
+        'effect/DateTime',
+        'launcher/quit-runtime.ts',
+        'launcher/subcommands.ts',
+        'web/browser-admin.ts',
+        'web/browser-owner.ts',
+      ],
     ],
     [
       './src/launcher/session-modules.ts',
@@ -197,6 +225,8 @@ try {
         'workspace/tool-execute.ts',
         'work/runtime.ts',
         'work/controller.ts',
+        'work/lifecycle.ts',
+        'work/model-text.ts',
         'compaction/engine.ts',
         'NodeChildProcessSpawner',
         'src/orb/',

@@ -6,14 +6,11 @@ import { realpathSync } from 'node:fs'
 import { flushCompileCache } from 'node:module'
 import { homedir } from 'node:os'
 import { join, parse, resolve } from 'node:path'
-import type * as Readline from 'node:readline'
 import { requestCleanup } from './cleanup-launch.ts'
 import { helpText, type PersonalPaths } from './cli.ts'
 import * as Cause from 'effect/Cause'
 import * as Clock from 'effect/Clock'
-import * as DateTime from 'effect/DateTime'
 import * as Deferred from 'effect/Deferred'
-import * as Duration from 'effect/Duration'
 import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
 import * as Fiber from 'effect/Fiber'
@@ -69,23 +66,13 @@ import {
 } from '../core/pi-runtime.ts'
 import { displayPath } from '../core/display-text.ts'
 import type * as LauncherSessionModules from './session-modules.ts'
-import type { BrowserOwnerStatus, WebReader } from '../web/index.ts'
+import type { WebReader } from '../web/index.ts'
 import { acquireRuntime, type CoordinationOptions } from '../core/runtime-coordination.ts'
 import { createSessionGuard } from './session-guard.ts'
 import { makeWorkspaceLifecycle } from '../workspace/lifecycle.ts'
-import type {
-  SweepReceipt,
-  WorkspaceError,
-  WorkspaceHost,
-  WorkspaceId,
-  WorkspaceLifecycle,
-  WorkspaceReleaseResult,
-} from '../workspace/index.ts'
+import type { WorkspaceHost, WorkspaceId, WorkspaceLifecycle } from '../workspace/index.ts'
 import type * as WorkspaceCommand from '../workspace/command.ts'
 import type { ResumeCandidate } from '../workspace/command.ts'
-import type * as QuitDisplay from './quit-display.ts'
-import type { TaskReleasePlan, TerminalStyle } from './quit-display.ts'
-import type { QuitTerminal } from './quit-animation.ts'
 import { makeSessionEnd, type SessionEnd, type SignalCode } from './session-end.ts'
 import { makeLeadProgramStatus, type LeadProgramStatus } from '../core/program-status.ts'
 import {
@@ -101,9 +88,8 @@ import {
   renderUpdateNoticeLines,
   type PendingUpdate,
 } from './update-check.ts'
-import type { BranchState, QuitGraphics, Scene, TerminalHold } from './quit-scene.ts'
 import type * as PiProjectTrust from '../../node_modules/@earendil-works/pi-coding-agent/dist/core/project-trust.js'
-import type { OrbOpenInput, OrbQuit, OrbSession } from '../orb/index.ts'
+import type { OrbOpenInput, OrbSession } from '../orb/index.ts'
 
 export class LauncherError extends Schema.TaggedError<
   LauncherError,
@@ -1033,310 +1019,6 @@ const runInteractive = Effect.fnUntraced(function* (
     })
 })
 
-type ReleaseExitCode = ReturnType<typeof WorkspaceCommand.releaseExitCode> | 130
-
-const exitText = (code: ReleaseExitCode): string => {
-  switch (code) {
-    case 0:
-      return 'done'
-    case 1:
-      return 'at least one checkout release that started did not reach a final result'
-    case 130:
-      return 'interrupted; no checkout was attempted after the signal'
-  }
-}
-
-const tuiClosedNotice = (detached: boolean): string =>
-  `\nThe TUI is closed and its session disposed; ${detached ? 'its checkout access is closed' : 'closing its checkout access was not confirmed, so automatic cleanup rechecks every use'}.`
-
-const quitFailureNotice = (detached: boolean, cause: Cause.Cause<unknown>): string =>
-  Cause.hasInterruptsOnly(cause)
-    ? `${tuiClosedNotice(detached)}\nQuitting was interrupted before automatic cleanup started; nothing was released.\nExit 130: ${exitText(130)}.`
-    : `\nClosing the session failed (${errorText(Cause.squash(cause))}), so its checkout uses may still be recorded; nothing was cleaned up or released.\nExit 1.`
-
-interface QuitExit {
-  readonly code: ReleaseExitCode
-  readonly text: string
-}
-
-const sweepExit = (workspaceCommand: typeof WorkspaceCommand, receipt: SweepReceipt): QuitExit => {
-  const code = workspaceCommand.sweepExitCode(receipt)
-  return { code, text: exitText(code) }
-}
-
-const releaseAtQuit = Effect.fnUntraced(function* (
-  workspaceCommand: typeof WorkspaceCommand,
-  quitDisplay: typeof QuitDisplay,
-  settledAt: number,
-  lifecycle: WorkspaceLifecycle,
-  receipt: SweepReceipt,
-  style: TerminalStyle,
-  proceed: () => boolean,
-  elapsedMs: number,
-  graphics: QuitGraphics | undefined,
-  settle: (branches: number) => Effect.Effect<void>
-): Effect.fn.Return<QuitExit> {
-  const swept = sweepExit(workspaceCommand, receipt)
-  const excluded = new Map<WorkspaceId, string>()
-  const preflight = Effect.fnUntraced(function* (
-    taskIds: readonly WorkspaceId[],
-    exclusion: typeof quitDisplay.quitReleaseExclusion
-  ): Effect.fn.Return<readonly TaskReleasePlan[]> {
-    const inspected = yield* Effect.forEach(
-      taskIds,
-      taskId =>
-        Effect.exit(lifecycle.inspect({ taskId })).pipe(Effect.map(listed => ({ taskId, listed }))),
-      { concurrency: 'unbounded' }
-    )
-    const plans: TaskReleasePlan[] = []
-    for (const { taskId, listed } of inspected) {
-      if (Exit.isFailure(listed)) {
-        excluded.set(taskId, 'The task could not be inspected before confirmation.')
-        continue
-      }
-      const views = workspaceCommand.reservedViews(listed.value)
-      const reason = exclusion(receipt, views)
-      if (reason !== undefined) {
-        excluded.set(taskId, reason)
-        continue
-      }
-      const artifacts = workspaceCommand.existingTaskArtifacts(lifecycle.root, taskId)
-      plans.push({ taskId, views, ...(artifacts === undefined ? {} : { artifacts }) })
-    }
-    return plans
-  })
-  const { plans, singles } = yield* Effect.all(
-    {
-      plans: preflight(quitDisplay.tasksToRelease(receipt), quitDisplay.quitReleaseExclusion),
-      singles: preflight(quitDisplay.tasksToConfirm(receipt), quitDisplay.taskReleaseExclusion),
-    },
-    { concurrency: 'unbounded' }
-  )
-  const branchTasks = [...plans, ...singles].map(plan => plan.taskId)
-  yield* settle(branchTasks.length)
-  yield* write(quitDisplay.formatQuitReceipt(receipt, elapsedMs, style, excluded))
-  const released = new Set<WorkspaceId>()
-  const outcomes = new Map<WorkspaceId, BranchState>()
-  let failed = false
-  const release = Effect.fnUntraced(function* (taskIds: readonly WorkspaceId[]) {
-    const initial: Scene = {
-      dots: quitDisplay.sweptWorktrees(receipt),
-      branches: branchTasks.map(taskId => outcomes.get(taskId) ?? { kind: 'waiting' }),
-    }
-    yield* Effect.scoped(
-      Effect.gen(function* () {
-        const strip = yield* quitDisplay.releaseIndicator(
-          style,
-          process.stdout,
-          graphics,
-          initial,
-          taskIds.length
-        )
-        const reported: WorkspaceReleaseResult[] = []
-        const failures: string[] = []
-        const report = (
-          taskId: WorkspaceId,
-          results: readonly WorkspaceReleaseResult[] | 'unreported'
-        ): Effect.Effect<void> => {
-          const unreported = quitDisplay.formatQuitReleaseFailure(taskId, 'unreported', style)
-          if (strip === undefined)
-            return write(
-              results === 'unreported'
-                ? unreported
-                : quitDisplay.formatQuitReleaseResults(taskId, results, style)
-            )
-          return Effect.sync(() => {
-            if (results === 'unreported') failures.push(unreported)
-            else {
-              reported.push(...results)
-              failures.push(...quitDisplay.formatQuitReleaseFailures(taskId, results, style))
-            }
-          })
-        }
-        const settled = Effect.gen(function* () {
-          if (strip === undefined) return
-          const summary = quitDisplay.formatQuitReleaseSummary(reported, style)
-          yield* strip.finish(summary)
-          const text = [summary, ...failures].filter(line => line.length > 0).join('\n')
-          if (text.length > 0) yield* write(text)
-        })
-        yield* Effect.gen(function* () {
-          for (const taskId of taskIds) {
-            if (!proceed()) return
-            const index = branchTasks.indexOf(taskId)
-            if (strip !== undefined) yield* strip.begin(index)
-            const results = yield* Effect.exit(
-              lifecycle.release({ taskId }).pipe(Effect.uninterruptible)
-            )
-            if (Exit.isFailure(results)) {
-              failed = true
-              outcomes.set(taskId, { kind: 'failed', at: settledAt })
-              if (strip !== undefined) yield* strip.end(index, false)
-              yield* report(taskId, 'unreported')
-              continue
-            }
-            const merged = workspaceCommand.releaseExitCode(results.value) === 0
-            outcomes.set(
-              taskId,
-              merged ? { kind: 'merged', at: settledAt } : { kind: 'failed', at: settledAt }
-            )
-            if (strip !== undefined) yield* strip.end(index, merged)
-            yield* report(taskId, results.value)
-            if (merged) released.add(taskId)
-            else failed = true
-          }
-        }).pipe(Effect.ensuring(settled))
-      })
-    )
-  })
-  const cancelled = (): QuitExit => ({
-    code: 130,
-    text:
-      released.size === 0 && !failed
-        ? 'release cancelled; nothing was released'
-        : 'release cancelled; each confirmed release reached its recorded result and no other was started',
-  })
-  const confirmations: (readonly [string, readonly WorkspaceId[]])[] = [
-    ...(plans.length === 0
-      ? []
-      : [
-          [
-            quitDisplay.formatQuitReleasePlan(plans, style),
-            plans.map(plan => plan.taskId),
-          ] as const,
-        ]),
-    ...singles.map(
-      plan => [quitDisplay.formatQuitTaskReleasePlan(receipt, plan, style), [plan.taskId]] as const
-    ),
-  ]
-  if (confirmations.length === 0 || !proceed()) return swept
-  for (const [question, taskIds] of confirmations) {
-    if (!proceed()) break
-    const confirmation = yield* askConfirmation(
-      `${question} ${quitDisplay.formatQuitReleasePrompt(style)}`
-    )
-    if (confirmation === 'interrupted') return cancelled()
-    if (confirmation === 'confirmed') yield* release(taskIds)
-  }
-  if (!proceed())
-    return {
-      code: 130,
-      text: 'interrupted; each started release reached its recorded result and no other was started',
-    }
-  if (failed) return { code: 1, text: 'at least one release at quit failed or did not report back' }
-  return sweepExit(workspaceCommand, {
-    ...receipt,
-    rows: receipt.rows.filter(row => row.kind !== 'workspace' || !released.has(row.taskId)),
-  })
-})
-
-const INTERRUPTED_AFTER_AUTOMATIC_CLEANUP = 'interrupted after automatic cleanup'
-
-export const sweepAtQuit = Effect.fnUntraced(function* (
-  lifecycle: WorkspaceLifecycle,
-  input: {
-    readonly anchorWorkspaceId: WorkspaceId
-    readonly delegatedCwds: readonly string[]
-    readonly occupiedPaths: readonly string[]
-    readonly detached: boolean
-    readonly proceed: () => boolean
-    readonly terminal?: {
-      readonly hold: TerminalHold
-      readonly module: QuitTerminal | undefined
-    }
-  }
-): Effect.fn.Return<void> {
-  const { workspaceCommand, quitDisplay, quitAnimation, quitScene } = yield* Effect.promise(
-    () => import('./quit-runtime.ts')
-  )
-  const style = quitDisplay.terminalStyle(process.stdout, process.env)
-  const graphics =
-    input.terminal === undefined
-      ? undefined
-      : yield* quitAnimation.loadQuitGraphics(
-          style.live,
-          process.stdout.columns,
-          input.terminal.hold,
-          input.terminal.module
-        )
-  yield* write(
-    input.detached
-      ? ''
-      : '\nClosing checkout access was not confirmed, so automatic cleanup rechecks every use.'
-  )
-  const started = yield* Clock.currentTimeMillis
-  yield* Effect.scoped(
-    Effect.gen(function* () {
-      const indicator = yield* quitDisplay.sweepIndicator(style, process.stdout, graphics)
-      const swept = yield* Effect.exit(
-        lifecycle.sweep({
-          moment: 'quit',
-          anchorWorkspaceId: input.anchorWorkspaceId,
-          delegatedCwds: input.delegatedCwds,
-          occupiedPaths: input.occupiedPaths.map(path => resolve(path)),
-        })
-      )
-      const elapsed = (yield* Clock.currentTimeMillis) - started
-      yield* indicator.sweepDone
-      if (Exit.isFailure(swept)) {
-        yield* indicator.settle({ dots: 0, branches: 0 }, '')
-        yield* write(
-          `${quitDisplay.progressDone(style, true)}${quitDisplay.formatQuitSweepFailure(style)}\nExit 1.`
-        )
-        process.exitCode = 1
-        return
-      }
-      const receipt = swept.value
-      const sweptExit = sweepExit(workspaceCommand, receipt)
-      const settle = (branches: number): Effect.Effect<void> =>
-        indicator
-          .settle(
-            { dots: quitDisplay.sweptWorktrees(receipt), branches },
-            quitDisplay.formatQuitSummary(receipt, elapsed, style)
-          )
-          .pipe(
-            Effect.andThen(
-              Effect.sync(() => {
-                process.stdout.write(
-                  quitDisplay.progressDone(
-                    style,
-                    sweptExit.code !== 0 || quitDisplay.tasksToRelease(receipt).length > 0
-                  )
-                )
-              })
-            )
-          )
-      let exit: QuitExit
-      if (input.proceed() && process.stdin.isTTY === true && process.stdout.isTTY === true) {
-        exit = yield* releaseAtQuit(
-          workspaceCommand,
-          quitDisplay,
-          quitScene.SETTLED_AT,
-          lifecycle,
-          receipt,
-          style,
-          input.proceed,
-          elapsed,
-          graphics,
-          settle
-        )
-        if (!input.proceed() && exit.code !== 130)
-          exit = { code: 130, text: INTERRUPTED_AFTER_AUTOMATIC_CLEANUP }
-      } else {
-        yield* settle(0)
-        yield* write(quitDisplay.formatQuitReceipt(receipt, elapsed, style))
-        exit = input.proceed()
-          ? sweptExit
-          : { code: 130, text: INTERRUPTED_AFTER_AUTOMATIC_CLEANUP }
-      }
-      yield* write(
-        `${quitDisplay.progressDone(style, exit.code !== 0)}${quitDisplay.formatExitLine(style, exit.code, exit.text)}`
-      )
-      process.exitCode = exit.code
-    })
-  )
-}, Effect.uninterruptible)
-
 const SWEEP_INTERRUPT_NOTICE =
   'Interrupt received: automatic cleanup, or a confirmed release, runs on until each release already started reaches its recorded result; dev exits 130 after the receipt.'
 
@@ -1351,62 +1033,6 @@ interface LauncherDependencies {
   readonly workspaceLifecycle: Effect.Effect<WorkspaceLifecycle, never, Scope.Scope>
   readonly coordination?: CoordinationOptions
 }
-
-type Confirmation = 'confirmed' | 'declined' | 'interrupted'
-
-const askConfirmation = (prompt: string): Effect.Effect<Confirmation> =>
-  Effect.callback<Confirmation>(resume => {
-    const readline = process.getBuiltinModule('node:readline') as typeof Readline
-    const reader = readline.createInterface({
-      input: process.stdin,
-      output: process.stdout,
-      terminal: true,
-    })
-    let answered = false
-    const answer = (confirmation: Confirmation): void => {
-      if (answered) return
-      answered = true
-      reader.close()
-      resume(Effect.succeed(confirmation))
-    }
-    const cancel = (confirmation: Confirmation) => (): void => {
-      if (answered) return
-      process.stdout.write('(cancelled)\n')
-      answer(confirmation)
-    }
-    reader.on('SIGINT', cancel('interrupted'))
-    reader.on('SIGTSTP', cancel('declined'))
-    reader.on('close', cancel('declined'))
-    reader.question(prompt, line => answer(line.trim() === 'y' ? 'confirmed' : 'declined'))
-    return Effect.sync(() => reader.close())
-  })
-
-export const orbQuit = (
-  cancel: Pick<OrbQuit, 'proceed' | 'interrupted' | 'terminal'>,
-  terminal: {
-    readonly stdin: { readonly isTTY?: boolean }
-    readonly stdout: { readonly isTTY?: boolean }
-  },
-  ask: (prompt: string) => Effect.Effect<Confirmation> = askConfirmation
-): OrbQuit =>
-  terminal.stdin.isTTY === true && terminal.stdout.isTTY === true
-    ? {
-        ...cancel,
-        askRetry: Effect.raceFirst(
-          Effect.promise(() => import('./quit-display.ts')).pipe(
-            Effect.flatMap(display =>
-              ask(
-                display.formatQuitRetryPrompt(
-                  cancel.terminal?.style ?? { live: true, color: false }
-                )
-              )
-            ),
-            Effect.map(answer => answer === 'confirmed')
-          ),
-          Effect.as(cancel.interrupted, false)
-        ),
-      }
-    : cancel
 
 const ORB_INTERRUPT_NOTICE =
   'Interrupt received: the started orb step finishes, so the checkout is never half-written; an orb whose work has not returned is kept, a returned orb is deleted without waiting for orbit to confirm it, and dev exits 130 afterwards.'
@@ -1449,229 +1075,6 @@ const write = (text: string, stream: NodeJS.WriteStream = process.stdout): Effec
   Effect.sync(() => {
     stream.write(`${text}\n`)
   })
-
-const confirmRelease = Effect.fnUntraced(function* (
-  workspaceCommand: typeof WorkspaceCommand,
-  plan: string,
-  subject: string,
-  inspectCommand: string,
-  release: Effect.Effect<readonly WorkspaceReleaseResult[], WorkspaceError>
-): Effect.fn.Return<ReleaseExitCode> {
-  yield* write(plan)
-  const confirmation = yield* askConfirmation('Type y to release, anything else to cancel: ')
-  if (confirmation !== 'confirmed') {
-    yield* write('Release cancelled; nothing was changed.')
-    return 130
-  }
-  const released = yield* Effect.exit(release.pipe(Effect.uninterruptible))
-  if (Exit.isFailure(released)) {
-    yield* write(
-      `The release did not report back (${errorText(Cause.squash(released.cause))}); run ${inspectCommand} and release again if anything remains.`,
-      process.stderr
-    )
-    return 1
-  }
-  yield* write(workspaceCommand.formatReleaseResults(subject, released.value))
-  return workspaceCommand.releaseExitCode(released.value)
-})
-
-const releaseInspectionFailedText = (detail: string): string =>
-  `Checkout inspection failed; nothing was released: ${detail}`
-
-const terminalRelease = Effect.fnUntraced(function* (
-  workspaceCommand: typeof WorkspaceCommand,
-  dependencies: LauncherDependencies,
-  taskId: WorkspaceId
-): Effect.fn.Return<ReleaseExitCode, never, Scope.Scope> {
-  const lifecycle = yield* dependencies.workspaceLifecycle
-  const listed = yield* Effect.exit(lifecycle.inspect({ taskId }))
-  if (Exit.isFailure(listed)) {
-    yield* write(releaseInspectionFailedText(errorText(Cause.squash(listed.cause))), process.stderr)
-    return 1
-  }
-  const views = workspaceCommand.reservedViews(listed.value)
-  if (views.length === 0) {
-    yield* write(`Task ${taskId} keeps no checkout; nothing to release.`, process.stderr)
-    return 1
-  }
-  return yield* confirmRelease(
-    workspaceCommand,
-    workspaceCommand.releasePlan(
-      taskId,
-      views,
-      workspaceCommand.existingTaskArtifacts(lifecycle.root, taskId)
-    ),
-    `task ${taskId}`,
-    `dev workspace inspect ${taskId}`,
-    lifecycle.release({ taskId })
-  )
-})
-
-const terminalPreExistingRelease = Effect.fnUntraced(function* (
-  workspaceCommand: typeof WorkspaceCommand,
-  dependencies: LauncherDependencies,
-  repositoryRoot: string | undefined
-): Effect.fn.Return<ReleaseExitCode, never, Scope.Scope> {
-  if (repositoryRoot === undefined) {
-    yield* write(
-      'Releasing pre-existing checkouts requires a Git repository; run dev from a Git checkout or pass --cwd PATH.',
-      process.stderr
-    )
-    return 1
-  }
-  const lifecycle = yield* dependencies.workspaceLifecycle
-  const listed = yield* Effect.exit(lifecycle.inspect({ cwd: repositoryRoot }))
-  if (Exit.isFailure(listed)) {
-    yield* write(releaseInspectionFailedText(errorText(Cause.squash(listed.cause))), process.stderr)
-    return 1
-  }
-  const views = workspaceCommand.unreservedCheckoutViews(listed.value)
-  const [first] = views
-  if (first === undefined) {
-    yield* write(
-      `No pre-existing checkout of ${repositoryRoot} that no task keeps records a use or is missing; nothing to release.`,
-      process.stderr
-    )
-    return 1
-  }
-  return yield* confirmRelease(
-    workspaceCommand,
-    workspaceCommand.preExistingReleasePlan(views),
-    `the pre-existing checkouts of ${repositoryRoot}`,
-    `dev --cwd ${repositoryRoot} workspace list`,
-    lifecycle.releasePreExisting({
-      repositoryId: first.repositoryId,
-      workspaceIds: views.map(view => view.workspaceId),
-    })
-  )
-})
-
-const formatOwner = (owner: BrowserOwnerStatus['owner']): string => {
-  switch (owner.kind) {
-    case 'absent':
-      return 'browser service: stopped; the next Chrome read starts it'
-    case 'unavailable':
-      return `browser service: ${owner.message}`
-    case 'live':
-      return `browser service: running with ${owner.activity.clients} connection(s), ${owner.activity.rendering} rendering, ${owner.activity.queued} queued, Chrome ${owner.activity.chrome ? 'live' : 'closed'}${owner.activity.draining ? ', shutting down' : ''}${owner.activity.unobserved === undefined ? '' : `; unverified Chrome shutdown: ${owner.activity.unobserved}`}`
-  }
-}
-
-const formatBrowserStatus = (status: BrowserOwnerStatus): string =>
-  [
-    `chrome: ${status.profile.chrome ?? 'not installed in /Applications or ~/Applications'}`,
-    `source profile: ${status.profile.source}/${status.profile.profileDirectory}`,
-    `authenticated rendering: ${status.profile.enabled ? 'enabled' : 'disabled (dev browser enable)'}`,
-    `dev copy: ${
-      status.profile.copy === undefined
-        ? 'absent'
-        : `${status.profile.copy.complete ? 'complete' : 'incomplete'}, refreshed ${DateTime.formatIso(DateTime.makeUnsafe(status.profile.copy.refreshedAt))} from ${status.profile.copy.source}/${status.profile.copy.profileDirectory}`
-    }`,
-    `in use: ${status.profile.inUse ? 'yes, Chrome uses the copy or is not yet confirmed closed' : 'no'}`,
-    formatOwner(status.owner),
-  ].join('\n')
-
-const BrowserSubcommand = Schema.Literals(['status', 'revoke', 'enable'])
-const REVOKE_SETTLE = Duration.seconds(10)
-
-const browserCommand = Effect.fnUntraced(function* (
-  args: readonly string[],
-  dataHome: string
-): Effect.fn.Return<number, LauncherError> {
-  const [first = 'status', ...rest] = args
-  const command = Schema.decodeUnknownOption(BrowserSubcommand)(first)
-  if (rest.length > 0 || Option.isNone(command)) {
-    yield* write(
-      `Unknown browser command: ${args.join(' ')}. Use: dev browser [status | revoke | enable].`,
-      process.stderr
-    )
-    return 2
-  }
-  const { makeBrowserAdmin } = yield* fromPromise(
-    'Cannot load browser admin module',
-    () => import('../web/browser-owner.ts')
-  )
-  const owner = makeBrowserAdmin({ dataHome })
-  const operations = {
-    status: Effect.map(owner.status, formatBrowserStatus),
-    enable: Effect.as(
-      owner.enable,
-      'Authenticated browser rendering is enabled for this data home.'
-    ),
-    revoke: Effect.map(owner.revoke(REVOKE_SETTLE), revoked => {
-      switch (revoked.kind) {
-        case 'removed':
-          return `Authenticated browser rendering is disabled and dev's profile copy was deleted: ${revoked.path}. Your Chrome profile was not touched.`
-        case 'already-absent':
-          return 'Authenticated browser rendering is disabled; dev held no profile copy. Your Chrome profile was not touched.'
-        case 'kept-live':
-          return `Authenticated browser rendering is disabled: no further launch will use the copy. The copy at ${revoked.path} was kept because reads were still draining or Chrome's shutdown could not be verified; rerun dev browser revoke once they finish. Your Chrome profile was not touched.`
-      }
-    }),
-  }
-  const outcome = yield* Effect.exit(operations[command.value])
-  if (Exit.isFailure(outcome)) {
-    yield* write(errorText(Cause.squash(outcome.cause)), process.stderr)
-    return 1
-  }
-  yield* write(outcome.value)
-  return 0
-})
-
-const ORB_USAGE = 'Use: dev orb setup | dev orb delete <orb-id>.'
-
-const printLine = (line: string): void => {
-  process.stdout.write(`${line}\n`)
-}
-
-const orbCommand = Effect.fnUntraced(function* (
-  args: readonly string[],
-  dataHome: string,
-  dependencies: LauncherDependencies
-): Effect.fn.Return<number, LauncherError, FileSystem.FileSystem | Scope.Scope> {
-  const [command, ...rest] = args
-  const deleting = command === 'delete' && rest.length === 1
-  if (!(command === 'setup' && rest.length === 0) && !deleting) {
-    yield* write(
-      `${args.length === 0 ? 'Missing orb command' : `Unknown orb command: ${args.join(' ')}`}. ${ORB_USAGE}`,
-      process.stderr
-    )
-    return 2
-  }
-  if (!deleting && (process.stdin.isTTY !== true || process.stdout.isTTY !== true)) {
-    yield* write(
-      'dev orb setup asks for the password at an interactive terminal; nothing was written.',
-      process.stderr
-    )
-    return 2
-  }
-  const { orb, spawner } = yield* Effect.all(
-    {
-      orb: fromPromise('Cannot load orb mode', () => import('../orb/command.ts')),
-      spawner: fromPromise(
-        'Cannot load process spawner',
-        () => import('@effect/platform-node/NodeChildProcessSpawner')
-      ),
-    },
-    { concurrency: 'unbounded' }
-  )
-  const spawnerLayer = spawner.layer.pipe(
-    Layer.provide(Layer.mergeAll(NodeFileSystem.layer, NodePath.layer))
-  )
-  return yield* (
-    deleting
-      ? Effect.flatMap(dependencies.workspaceLifecycle, lifecycle =>
-          orb.deleteOrbById({ dataHome, orbId: rest[0] ?? '', lifecycle, print: printLine })
-        )
-      : orb.setupOrb({ dataHome, prompt: orb.terminalPrompt, print: printLine })
-  ).pipe(
-    Effect.provide(spawnerLayer),
-    Effect.as(0),
-    Effect.catch(error =>
-      Effect.as(write(error.message, process.stderr), error.status === 130 ? 130 : 1)
-    )
-  )
-})
 
 const launchDirectory = Effect.fnUntraced(function* (
   options: LaunchOptions,
@@ -1882,12 +1285,15 @@ const run = Effect.fnUntraced(function* (
       })
       return
     }
+    const quitRuntime = yield* fromPromise(
+      'Cannot load release runtime',
+      () => import('./quit-runtime.ts')
+    )
     process.exitCode =
       command.kind === 'release'
-        ? yield* terminalRelease(workspaceCommand, dependencies, command.taskId)
-        : yield* terminalPreExistingRelease(
-            workspaceCommand,
-            dependencies,
+        ? yield* quitRuntime.terminalRelease(dependencies.workspaceLifecycle, command.taskId)
+        : yield* quitRuntime.terminalPreExistingRelease(
+            dependencies.workspaceLifecycle,
             yield* gitRoot(options.cwd)
           )
     return
@@ -1922,10 +1328,14 @@ const run = Effect.fnUntraced(function* (
       })
       return
     }
+    const { browserCommand } = yield* fromPromise(
+      'Cannot load browser command module',
+      () => import('./subcommands.ts')
+    )
     process.exitCode = yield* browserCommand(
       options.browserArgs,
       options.dataHome ?? (yield* defaultDataHome)
-    )
+    ).pipe(Effect.mapError(cause => toLauncherError(cause, 'Browser command failed')))
     return
   }
 
@@ -1947,11 +1357,15 @@ const run = Effect.fnUntraced(function* (
       process.exitCode = 2
       return
     }
+    const { orbCommand } = yield* fromPromise(
+      'Cannot load orb command module',
+      () => import('./subcommands.ts')
+    )
     process.exitCode = yield* orbCommand(
       options.orbArgs,
       options.dataHome ?? (yield* defaultDataHome),
-      dependencies
-    )
+      dependencies.workspaceLifecycle
+    ).pipe(Effect.mapError(cause => toLauncherError(cause, 'Orb command failed')))
     return
   }
 
@@ -2270,7 +1684,7 @@ const run = Effect.fnUntraced(function* (
     ? yield* Effect.all(
         {
           session: fromPromise('Cannot load orb mode', () => import('../orb/index.ts')),
-          display: fromPromise('Cannot load the quit display', () => import('./quit-display.ts')),
+          quit: fromPromise('Cannot load the quit display', () => import('./quit-runtime.ts')),
           spawner: fromPromise(
             'Cannot load process spawner',
             () => import('@effect/platform-node/NodeChildProcessSpawner')
@@ -2308,7 +1722,10 @@ const run = Effect.fnUntraced(function* (
                       },
                       secondInterrupt: Deferred.await(secondInterrupt),
                       terminal: {
-                        style: orbModules.display.terminalStyle(process.stdout, process.env),
+                        style: orbModules.quit.quitDisplay.terminalStyle(
+                          process.stdout,
+                          process.env
+                        ),
                         out: process.stdout,
                         columns: process.stdout.columns,
                         module: startupTerminal,
@@ -2316,7 +1733,10 @@ const run = Effect.fnUntraced(function* (
                       ...(process.stdin.isTTY && process.stdout.isTTY
                         ? {
                             confirm: (prompt: string) =>
-                              Effect.map(askConfirmation(prompt), answer => answer === 'confirmed'),
+                              Effect.map(
+                                orbModules.quit.askConfirmation(prompt),
+                                answer => answer === 'confirmed'
+                              ),
                           }
                         : {}),
                     },
@@ -2458,12 +1878,12 @@ const run = Effect.fnUntraced(function* (
         const stop = stopWork
         if (stop !== undefined)
           yield* Effect.ignore(fromPromise('Cannot stop background work', stop))
-        const quit = orbQuit(
+        const quit = orbModules.quit.orbQuit(
           {
             proceed: step.proceed,
             interrupted: step.interrupted,
             terminal: {
-              style: orbModules.display.terminalStyle(process.stdout, process.env),
+              style: orbModules.quit.quitDisplay.terminalStyle(process.stdout, process.env),
               out: process.stdout,
               columns: process.stdout.columns,
               hold: step.hold,
@@ -2508,14 +1928,18 @@ const run = Effect.fnUntraced(function* (
         ]
         return interruption === undefined
           ? Effect.interrupt
-          : sweepAtQuit(workspaceLifecycle, {
-              anchorWorkspaceId: binding.workspaceId,
-              delegatedCwds,
-              occupiedPaths,
-              detached: workspaceHost.isDetached(),
-              proceed: interruption.proceed,
-              terminal: { hold: interruption.hold, module: terminalModule.current() },
-            })
+          : Effect.promise(() => import('./quit-runtime.ts')).pipe(
+              Effect.flatMap(quitRuntime =>
+                quitRuntime.sweepAtQuit(workspaceLifecycle, {
+                  anchorWorkspaceId: binding.workspaceId,
+                  delegatedCwds,
+                  occupiedPaths,
+                  detached: workspaceHost.isDetached(),
+                  proceed: interruption.proceed,
+                  terminal: { hold: interruption.hold, module: terminalModule.current() },
+                })
+              )
+            )
       })
     )
     requestCleanup(dataHome, 'graceful-exit', dependencies.coordination)
@@ -2535,7 +1959,11 @@ const run = Effect.fnUntraced(function* (
               : write(errorText(Cause.squash(exit.cause)), process.stderr)
           ).pipe(Effect.andThen(recordSignalExit(ended.code)))
         case 'quitting':
-          return write(quitFailureNotice(workspaceHost.isDetached(), exit.cause))
+          return Effect.promise(() => import('./quit-runtime.ts')).pipe(
+            Effect.flatMap(quitRuntime =>
+              write(quitRuntime.quitFailureNotice(workspaceHost.isDetached(), exit.cause))
+            )
+          )
       }
     })
   )

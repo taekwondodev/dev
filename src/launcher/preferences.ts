@@ -321,6 +321,7 @@ const withPreferencePublication = <A, E, R>(
   )
 
 const PREFERENCE_TEMP_PATTERN = /^[a-f0-9]{32}\.json\.[1-9][0-9]*\.[0-9a-f-]{36}\.tmp$/
+const decodePreferenceJson = Schema.decodeOption(Schema.fromJsonString(PreferenceSchema))
 
 export const cleanPreferenceTemporaries = Effect.fnUntraced(function* (dataHome: string) {
   const directory = join(dataHome, 'preferences')
@@ -363,9 +364,7 @@ export const cleanPreferenceTemporaries = Effect.fnUntraced(function* (dataHome:
                 opened.dev !== info.dev
               )
                 continue
-              const decoded = Schema.decodeOption(Schema.fromJsonString(PreferenceSchema))(
-                readFileSync(descriptor, 'utf8')
-              )
+              const decoded = decodePreferenceJson(readFileSync(descriptor, 'utf8'))
               if (decoded._tag === 'None') continue
             } finally {
               closeSync(descriptor)

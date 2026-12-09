@@ -41,24 +41,37 @@ import {
   type WorkspaceWorkerMessage,
 } from './protocol.ts'
 import { performHandoff, selectWorkspace } from './transitions.ts'
-import { makeGitHubReader, PROVIDER_BUDGET_MS } from './evidence.ts'
-import { recordPublication, recordTarget } from './evidence-records.ts'
-import { writeDevBranch } from './branch.ts'
-import {
-  checkTask,
-  releasePreExisting,
-  settleOrbPresence,
-  withdrawOrbPresence,
-  releaseTask,
-  sweepDeadline,
-  sweepRepositoryAtClose,
-  sweepRepositoryForAllocation,
-  type EvidenceReaders,
-} from './release.ts'
+import type { EvidenceReaders } from './release.ts'
 import { canonicalGitWorkspace, resolveIdentityGit } from './git.ts'
 import { getWorkspace } from './records.ts'
 import { errorText } from '../core/error-text.ts'
 import { now } from './platform.ts'
+
+let releaseBundlePromise:
+  | Promise<{
+      readonly release: typeof import('./release.ts')
+      readonly evidence: typeof import('./evidence.ts')
+    }>
+  | undefined
+let releaseBundleLoaded:
+  | {
+      readonly release: typeof import('./release.ts')
+      readonly evidence: typeof import('./evidence.ts')
+    }
+  | undefined
+const loadReleaseBundle = () =>
+  (releaseBundlePromise ??= Promise.all([import('./release.ts'), import('./evidence.ts')]).then(
+    ([release, evidence]) => {
+      releaseBundleLoaded = { release, evidence }
+      return releaseBundleLoaded
+    }
+  ))
+
+let evidenceRecordsPromise: Promise<typeof import('./evidence-records.ts')> | undefined
+const loadEvidenceRecords = () => (evidenceRecordsPromise ??= import('./evidence-records.ts'))
+
+let branchPromise: Promise<typeof import('./branch.ts')> | undefined
+const loadBranch = () => (branchPromise ??= import('./branch.ts'))
 
 const MAX_ATTACHMENTS = 256
 const port = parentPort
@@ -114,10 +127,13 @@ const replyTo = <K extends WorkspaceRpcOperation>(
   value: WorkspaceRpcResults[K]
 ): RpcReply => ({ op, value })
 
-const engine = startEngine()
+const engine = port === null ? undefined : startEngine()
 
-const readersUntil = (deadline: number): EvidenceReaders => ({
-  github: makeGitHubReader(undefined, Math.max(0, deadline - now())),
+const readersUntil = (
+  evidence: typeof import('./evidence.ts'),
+  deadline: number
+): EvidenceReaders => ({
+  github: evidence.makeGitHubReader(undefined, Math.max(0, deadline - now())),
 })
 
 const repositoryOf = (authority: WorkspaceAuthority, workspaceId: WorkspaceId): WorkspaceId => {
@@ -156,7 +172,11 @@ const registeredRepositoryOf = (
 const sweepAtClose = async (
   authority: WorkspaceAuthority,
   request: SweepRequest,
-  deadline: number
+  deadline: number,
+  bundle: {
+    readonly release: typeof import('./release.ts')
+    readonly evidence: typeof import('./evidence.ts')
+  }
 ): Promise<SweepReceipt> => {
   const repositories = new Set([repositoryOf(authority, request.anchorWorkspaceId)])
   for (const cwd of request.delegatedCwds) {
@@ -166,11 +186,11 @@ const sweepAtClose = async (
   const commonPaths = new Map(
     authority.listRepositories().map(repository => [repository.id, repository.commonPath])
   )
-  const readers = readersUntil(deadline)
+  const readers = readersUntil(bundle.evidence, deadline)
   const rows: SweepRow[] = []
   for (const repositoryId of repositories) {
     try {
-      const receipt = await sweepRepositoryAtClose(
+      const receipt = await bundle.release.sweepRepositoryAtClose(
         authority,
         { repositoryId, moment: request.moment, deadline, occupiedPaths: request.occupiedPaths },
         readers
@@ -239,12 +259,19 @@ if (port !== null && engine !== undefined) {
   ])
 
   const allocationSweep =
-    (attachmentId: number, sentAt: number): AllocationSweep =>
+    (
+      attachmentId: number,
+      sentAt: number,
+      bundle: {
+        readonly release: typeof import('./release.ts')
+        readonly evidence: typeof import('./evidence.ts')
+      }
+    ): AllocationSweep =>
     (authority, repositoryId, state) => {
-      const deadline = sweepDeadline('allocation', sentAt)
+      const deadline = bundle.release.sweepDeadline('allocation', sentAt)
       let receipt: SweepReceipt
       try {
-        receipt = sweepRepositoryForAllocation(
+        receipt = bundle.release.sweepRepositoryForAllocation(
           authority,
           {
             repositoryId,
@@ -253,7 +280,7 @@ if (port !== null && engine !== undefined) {
             occupiedPaths: [resolvePath(process.cwd())],
             excluded: conversationWorkspaces(state),
           },
-          readersUntil(deadline)
+          readersUntil(bundle.evidence, deadline)
         )
       } catch (cause) {
         receipt = {
@@ -311,7 +338,14 @@ if (port !== null && engine !== undefined) {
       case 'authorize': {
         const attachment = requireAttachment(request.attachmentId)
         const { operation } = request
-        const sweep = allocationSweep(request.attachmentId, sentAt)
+        const sweep: AllocationSweep =
+          operation.kind === 'write'
+            ? allocationSweep(
+                request.attachmentId,
+                sentAt,
+                releaseBundleLoaded ?? (await loadReleaseBundle())
+              )
+            : () => undefined
         const scoped = operation.kind === 'write' ? operation.scoped : undefined
         return replyTo(
           'authorize',
@@ -328,7 +362,11 @@ if (port !== null && engine !== undefined) {
       case 'authorize-writer': {
         const attachment = requireAttachment(request.attachmentId)
         const { operation, paused } = request
-        const sweep = allocationSweep(request.attachmentId, sentAt)
+        const sweep = allocationSweep(
+          request.attachmentId,
+          sentAt,
+          releaseBundleLoaded ?? (await loadReleaseBundle())
+        )
         return replyTo(
           'authorize-writer',
           await engine.run(authority =>
@@ -350,7 +388,11 @@ if (port !== null && engine !== undefined) {
       }
       case 'isolate': {
         const attachment = requireAttachment(request.attachmentId)
-        const sweep = allocationSweep(request.attachmentId, sentAt)
+        const sweep = allocationSweep(
+          request.attachmentId,
+          sentAt,
+          releaseBundleLoaded ?? (await loadReleaseBundle())
+        )
         return replyTo(
           'isolate',
           await engine.run(authority =>
@@ -381,9 +423,12 @@ if (port !== null && engine !== undefined) {
       }
       case 'withdraw-orb-presence': {
         const attachment = requireAttachment(request.attachmentId)
+        const { release } = releaseBundleLoaded ?? (await loadReleaseBundle())
         return replyTo(
           'withdraw-orb-presence',
-          await engine.run(authority => withdrawOrbPresence(authority, attachment, request.grant))
+          await engine.run(authority =>
+            release.withdrawOrbPresence(authority, attachment, request.grant)
+          )
         )
       }
       case 'can-continue': {
@@ -407,53 +452,74 @@ if (port !== null && engine !== undefined) {
       case 'validate':
         await engine.run(authority => validateDurableGrant(authority, request.grant))
         return replyTo('validate', null)
-      case 'check':
+      case 'check': {
+        const bundle = releaseBundleLoaded ?? (await loadReleaseBundle())
         return replyTo(
           'check',
           await engine.run(authority =>
-            checkTask(
+            bundle.release.checkTask(
               authority,
               request.taskId,
-              readersUntil(sentAt + PROVIDER_BUDGET_MS),
+              readersUntil(bundle.evidence, sentAt + bundle.evidence.PROVIDER_BUDGET_MS),
               engine.ownConversation(request.ownConversation)
             )
           )
         )
-      case 'release':
+      }
+      case 'release': {
+        const { release } = releaseBundleLoaded ?? (await loadReleaseBundle())
         return replyTo(
           'release',
-          await engine.run(authority => releaseTask(authority, request.taskId))
+          await engine.run(authority => release.releaseTask(authority, request.taskId))
         )
-      case 'release-pre-existing':
+      }
+      case 'release-pre-existing': {
+        const { release } = releaseBundleLoaded ?? (await loadReleaseBundle())
         return replyTo(
           'release-pre-existing',
           await engine.run(authority =>
-            releasePreExisting(authority, request.repositoryId, request.workspaceIds)
+            release.releasePreExisting(authority, request.repositoryId, request.workspaceIds)
           )
         )
-      case 'sweep':
+      }
+      case 'sweep': {
+        const bundle = releaseBundleLoaded ?? (await loadReleaseBundle())
         return replyTo(
           'sweep',
           await engine.run(authority =>
-            sweepAtClose(authority, request.request, sweepDeadline(request.request.moment, sentAt))
+            sweepAtClose(
+              authority,
+              request.request,
+              bundle.release.sweepDeadline(request.request.moment, sentAt),
+              bundle
+            )
           )
         )
-      case 'record-target':
+      }
+      case 'record-target': {
+        const { recordTarget } = await loadEvidenceRecords()
         await engine.run(authority => recordTarget(authority, request.taskId, request.target))
         return replyTo('record-target', null)
-      case 'record-publication':
+      }
+      case 'record-publication': {
+        const { recordPublication } = await loadEvidenceRecords()
         await engine.run(authority => recordPublication(authority, request.reference))
         return replyTo('record-publication', null)
-      case 'write-branch':
+      }
+      case 'write-branch': {
+        const { writeDevBranch } = await loadBranch()
         return replyTo(
           'write-branch',
           await engine.run(authority => writeDevBranch(authority, request.request))
         )
-      case 'settle-orb-presence':
+      }
+      case 'settle-orb-presence': {
+        const { release } = releaseBundleLoaded ?? (await loadReleaseBundle())
         return replyTo(
           'settle-orb-presence',
-          await engine.run(authority => settleOrbPresence(authority, request.request))
+          await engine.run(authority => release.settleOrbPresence(authority, request.request))
         )
+      }
       case 'close': {
         if (closing) return replyTo('close', null)
         closing = true

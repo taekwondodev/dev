@@ -36,7 +36,8 @@ import {
   selectOwnerFixture,
 } from './chrome-fixture.ts'
 import { CHROME_EXECUTABLES, findChrome, makeBrowserProfileOwner } from '../../src/web/profile.ts'
-import { makeBrowserAdmin, makeRenderSubrequestPolicy } from '../../src/web/browser-owner.ts'
+import { makeBrowserAdmin } from '../../src/web/browser-admin.ts'
+import { makeRenderSubrequestPolicy } from '../../src/web/browser-owner.ts'
 import {
   BrowserError,
   launchChrome,

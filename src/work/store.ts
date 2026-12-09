@@ -2,7 +2,6 @@ import * as Clock from 'effect/Clock'
 import * as Context from 'effect/Context'
 import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
-import * as FileSystem from 'effect/FileSystem'
 import * as Layer from 'effect/Layer'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
@@ -32,16 +31,13 @@ import {
   type AttemptId,
   type AttemptRecord,
   type OwnerIdentity,
+  type ProtectedReferences,
   type SessionId,
+  WORK_RETENTION_COUNT,
+  WORK_RETENTION_MS,
 } from './domain.ts'
 
-export const WORK_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
-export const WORK_RETENTION_COUNT = 64
-
-export interface ProtectedReferences {
-  readonly sessionIds: readonly SessionId[]
-  readonly files: readonly string[]
-}
+export { WORK_RETENTION_COUNT, WORK_RETENTION_MS, type ProtectedReferences } from './domain.ts'
 
 const LOG_FILES = { stdout: 'stdout.log', stderr: 'stderr.log', result: 'result.txt' } as const
 const BUSY_TIMEOUT_MS = 5000
@@ -781,11 +777,10 @@ export class WorkStore extends Context.Service<
   static readonly layer = (
     dataHome: string,
     sessionId: SessionId
-  ): Layer.Layer<WorkStore, WorkPersistenceError, FileSystem.FileSystem> =>
+  ): Layer.Layer<WorkStore, WorkPersistenceError> =>
     Layer.effect(
       WorkStore,
       Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem
         const paths = yield* Effect.try({
           try: () => preparePersistence(dataHome),
           catch: persistenceError,
@@ -1035,10 +1030,10 @@ export class WorkStore extends Context.Service<
         )
 
         const removeLog = (path: string): Effect.Effect<void, WorkPersistenceError> =>
-          fs.remove(path, { force: true }).pipe(
-            Effect.asVoid,
-            Effect.mapError(() => persistenceError(new StoreFault({ code: 'persistence-failed' })))
-          )
+          Effect.tryPromise({
+            try: () => rm(path, { force: true }),
+            catch: () => persistenceError(new StoreFault({ code: 'persistence-failed' })),
+          })
 
         const create = (
           id: AttemptId,

@@ -4,12 +4,18 @@ import { join } from 'node:path'
 import { INSTALLATION_ROOT, RUNTIME_ENTRIES, type RuntimeEntryName } from './installation-root.ts'
 
 export const LAUNCHER_ENTRY = RUNTIME_ENTRIES['launcher-runtime']
-const STANDALONE_ENTRY_NAMES = [
-  'workspace-worker',
-  'cleanup-runtime',
-  'web-browser-owner',
+const SPLIT_STANDALONE_ENTRIES = [
+  ['workspace-worker', 'ww'],
+  ['cleanup-runtime', 'cr'],
+  ['web-browser-owner', 'bo'],
+] as const satisfies readonly (readonly [RuntimeEntryName, string])[]
+const FLAT_STANDALONE_ENTRY_NAMES = [
   'web-extract-worker',
   'web-profile-worker',
+] as const satisfies readonly RuntimeEntryName[]
+const STANDALONE_ENTRY_NAMES = [
+  ...SPLIT_STANDALONE_ENTRIES.map(([name]) => name),
+  ...FLAT_STANDALONE_ENTRY_NAMES,
 ] as const satisfies readonly RuntimeEntryName[]
 export const STANDALONE_ENTRIES = STANDALONE_ENTRY_NAMES.map(name => RUNTIME_ENTRIES[name])
 
@@ -92,18 +98,26 @@ export const ensureDistBundle = async (root: string = INSTALLATION_ROOT): Promis
       external: ['esbuild', '@earendil-works/*', 'linkedom', '@mozilla/readability'],
       logLevel: 'silent' as const,
     }
-    const standaloneEntryPoints: Record<string, string> = {}
-    for (const name of STANDALONE_ENTRY_NAMES)
-      standaloneEntryPoints[name] = join(root, 'src', RUNTIME_ENTRIES[name])
+    const flatEntryPoints: Record<string, string> = {}
+    for (const name of FLAT_STANDALONE_ENTRY_NAMES)
+      flatEntryPoints[name] = join(root, 'src', RUNTIME_ENTRIES[name])
     await Promise.all([
       esbuild.build({
         ...sharedOptions,
         entryPoints: { 'launcher-runtime': join(root, 'src', LAUNCHER_ENTRY) },
         splitting: true,
       }),
+      ...SPLIT_STANDALONE_ENTRIES.map(([name, prefix]) =>
+        esbuild.build({
+          ...sharedOptions,
+          entryPoints: { [name]: join(root, 'src', RUNTIME_ENTRIES[name]) },
+          splitting: true,
+          chunkNames: `${prefix}-[name]-[hash]`,
+        })
+      ),
       esbuild.build({
         ...sharedOptions,
-        entryPoints: standaloneEntryPoints,
+        entryPoints: flatEntryPoints,
         splitting: false,
       }),
     ])
