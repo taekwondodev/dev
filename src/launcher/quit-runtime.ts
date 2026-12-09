@@ -51,7 +51,7 @@ const releaseAtQuit = Effect.fnUntraced(function* (
   settle: (branches: number) => Effect.Effect<void>
 ): Effect.fn.Return<QuitExit> {
   const swept = sweepExit(receipt)
-  const excluded = new Map<WorkspaceId, string>()
+  const excluded = new Set<WorkspaceId>()
   const preflight = Effect.fnUntraced(function* (
     taskIds: readonly WorkspaceId[],
     exclusion: typeof quitDisplay.quitReleaseExclusion
@@ -65,13 +65,12 @@ const releaseAtQuit = Effect.fnUntraced(function* (
     const plans: TaskReleasePlan[] = []
     for (const { taskId, listed } of inspected) {
       if (Exit.isFailure(listed)) {
-        excluded.set(taskId, 'The task could not be inspected before confirmation.')
+        excluded.add(taskId)
         continue
       }
       const views = workspaceCommand.reservedViews(listed.value)
-      const reason = exclusion(receipt, views)
-      if (reason !== undefined) {
-        excluded.set(taskId, reason)
+      if (exclusion(receipt, views) !== undefined) {
+        excluded.add(taskId)
         continue
       }
       const artifacts = workspaceCommand.existingTaskArtifacts(lifecycle.root, taskId)
@@ -180,7 +179,7 @@ const releaseAtQuit = Effect.fnUntraced(function* (
           ] as const,
         ]),
     ...singles.map(
-      plan => [quitDisplay.formatQuitTaskReleasePlan(receipt, plan, style), [plan.taskId]] as const
+      plan => [quitDisplay.formatQuitTaskReleasePlan(plan, style), [plan.taskId]] as const
     ),
   ]
   if (confirmations.length === 0 || !proceed()) return swept
