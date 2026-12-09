@@ -10,8 +10,8 @@ import type {
   TaskTarget,
   WorkspaceGrant,
   WorkspaceId,
-} from '../../src/workspace-domain.ts'
-import { newId } from '../../src/workspace-platform.ts'
+} from '../../src/workspace/domain.ts'
+import { newId } from '../../src/workspace/platform.ts'
 import {
   openLifecycle,
   type TestAttachment,

@@ -11,15 +11,15 @@ import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
 import * as ChildProcess from 'effect/process/ChildProcess'
 import * as ChildProcessSpawner from 'effect/process/ChildProcessSpawner'
-import { ensureDistBundle, pruneDistBundles } from '../src/dist-bundle.ts'
-import { errorText } from '../src/error-text.ts'
-import { ensureNative } from '../src/native.ts'
-import { defaultDataHome, sessionDir } from '../src/preferences.ts'
-import { acquireMaintenance } from '../src/runtime-coordination.ts'
-import { readMainHead, recordUpToDateUpdateCheck } from '../src/update-check.ts'
-import { defaultAuthorityRoot } from '../src/workspace-authority-root.ts'
-import { cleanupUpgradeWorkspace } from '../src/workspace-upgrade.ts'
-import { linkPiDeclarations, resolvePiPackage } from '../src/pi-runtime.ts'
+import { ensureDistBundle, pruneDistBundles } from '../src/core/dist-bundle.ts'
+import { errorText } from '../src/core/error-text.ts'
+import { ensureNative } from '../src/core/native.ts'
+import { defaultDataHome, sessionDir } from '../src/launcher/preferences.ts'
+import { acquireMaintenance } from '../src/core/runtime-coordination.ts'
+import { readMainHead, recordUpToDateUpdateCheck } from '../src/launcher/update-check.ts'
+import { defaultAuthorityRoot } from '../src/workspace/authority-root.ts'
+import { cleanupUpgradeWorkspace } from '../src/workspace/upgrade.ts'
+import { linkPiDeclarations, resolvePiPackage } from '../src/core/pi-runtime.ts'
 import { checkout, checkoutIsClean, git, npmInstallFlags, run, streamed } from './checkout.ts'
 import { candidateRelease, refuseSelectedRelease } from './pi-upgrade.ts'
 import { lastLines } from './report.ts'
@@ -100,14 +100,14 @@ const buildCheckoutArtifact = Effect.fnUntraced(function* (options: {
 })
 
 const buildNative = buildCheckoutArtifact({
-  relativeModule: join('src', 'native.ts'),
+  relativeModule: join('src', 'core', 'native.ts'),
   script: buildNativeScript,
   failureLabel: 'Cannot build the native addon',
   readyLabel: 'native addon ready',
 })
 
 const buildDist = buildCheckoutArtifact({
-  relativeModule: join('src', 'dist-bundle.ts'),
+  relativeModule: join('src', 'core', 'dist-bundle.ts'),
   script: buildDistScript,
   failureLabel: 'Cannot build the bundled entrypoints',
   readyLabel: 'bundled entrypoints ready',

@@ -6,8 +6,8 @@ import { pathToFileURL } from 'node:url'
 import * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
 import type * as Pi from '@earendil-works/pi-coding-agent'
-import { createBackgroundCompaction, fenceRuntimeDisposal } from '../src/background-compaction.ts'
-import { COMPACTION_OBSERVATION, CompactionObservation } from '../src/compaction-observation.ts'
+import { createBackgroundCompaction, fenceRuntimeDisposal } from '../src/compaction/background.ts'
+import { COMPACTION_OBSERVATION, CompactionObservation } from '../src/compaction/observation.ts'
 
 import {
   loadInstalledPi,

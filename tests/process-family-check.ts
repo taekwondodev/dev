@@ -7,14 +7,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as Effect from 'effect/Effect'
 import * as Result from 'effect/Result'
-import { native } from '../src/native.ts'
+import { native } from '../src/core/native.ts'
 import {
   inspectFamily,
   observeFamily,
   processInfo,
   processTable,
   type ObservedProcess,
-} from '../src/process-family.ts'
+} from '../src/core/process-family.ts'
 import { makeClaims } from './workspace/workspace-check-support.ts'
 import { waitUntil } from './wait.ts'
 

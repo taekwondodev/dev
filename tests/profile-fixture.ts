@@ -1,6 +1,6 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { MANIFEST_FILE } from '../src/profiles.ts'
+import { MANIFEST_FILE } from '../src/launcher/profiles.ts'
 
 export interface ProfileFixture {
   readonly root: string

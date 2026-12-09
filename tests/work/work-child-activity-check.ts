@@ -8,8 +8,8 @@ import {
   makeActivitySender,
   reduceActivity,
   toolTarget,
-} from '../../src/work-child-activity.ts'
-import type { ChildLive } from '../../src/work-domain.ts'
+} from '../../src/work/child-activity.ts'
+import type { ChildLive } from '../../src/work/domain.ts'
 import { makeClaims } from '../workspace/workspace-check-support.ts'
 
 const { claim, passed } = makeClaims()
@@ -61,7 +61,7 @@ await claim(
         update('toolcall_start'),
         update('toolcall_delta'),
         messageEnd,
-        toolStart('t1', 'read', { path: 'src/work-view.ts' }),
+        toolStart('t1', 'read', { path: 'src/work/view.ts' }),
         toolEnd('t1', 'read'),
         turnEnd,
       ]),
@@ -69,7 +69,7 @@ await claim(
         { turns: 0, activity: { kind: 'thinking' } },
         { turns: 0, activity: { kind: 'writing' } },
         { turns: 0 },
-        { turns: 0, activity: { kind: 'tool', name: 'read', target: 'src/work-view.ts' } },
+        { turns: 0, activity: { kind: 'tool', name: 'read', target: 'src/work/view.ts' } },
         { turns: 0 },
         { turns: 1 },
       ]

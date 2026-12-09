@@ -3,9 +3,9 @@ import { join } from 'node:path'
 import * as Duration from 'effect/Duration'
 import * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
-import { native } from '../../src/native.ts'
-import { serveBrowserOwner } from '../../src/web-browser-owner.ts'
-import { WebNetworkError, type AddressResolver } from '../../src/web-network.ts'
+import { native } from '../../src/core/native.ts'
+import { serveBrowserOwner } from '../../src/web/browser-owner.ts'
+import { WebNetworkError, type AddressResolver } from '../../src/web/network.ts'
 import { FIXTURE_VARIABLE } from './chrome-fixture.ts'
 
 const FixtureSchema = Schema.Struct({

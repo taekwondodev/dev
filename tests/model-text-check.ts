@@ -1,25 +1,25 @@
 import assert from 'node:assert/strict'
-import { withRecoveryHint } from '../src/codemode-output-limit.ts'
-import { childBrief, createReviewGitTool } from '../src/pi-child.ts'
+import { withRecoveryHint } from '../src/launcher/codemode-output-limit.ts'
+import { childBrief, createReviewGitTool } from '../src/work/pi-child.ts'
 import {
   READ_URL_DESCRIPTION,
   readUrlOutputSchema,
   readUrlParameters,
-} from '../src/web-extension.ts'
+} from '../src/web/extension.ts'
 import * as Effect from 'effect/Effect'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
-import { createCoordinatorWorkTool, LEAF_OUTCOME_GUIDANCE } from '../src/work-child-coordination.ts'
+import { createCoordinatorWorkTool, LEAF_OUTCOME_GUIDANCE } from '../src/work/child-coordination.ts'
 import {
   asAttemptId,
   ATTEMPT_RECORD_KEYS,
   WorkKindSchema,
   workResultOutputSchema,
   WorkStatusSchema,
-} from '../src/work-domain.ts'
-import { outwardRecord } from '../src/work-actions.ts'
-import { quietText, TRUNCATED_RESULT, workResultText } from '../src/work-model-text.ts'
-import { sleepRefusal, waitRefusal } from '../src/work-wait-guard.ts'
-import { pendingOperationText, SWEEP_MOMENT_TEXT, verdictLabel } from '../src/workspace-command.ts'
+} from '../src/work/domain.ts'
+import { outwardRecord } from '../src/work/actions.ts'
+import { quietText, TRUNCATED_RESULT, workResultText } from '../src/work/model-text.ts'
+import { sleepRefusal, waitRefusal } from '../src/work/wait-guard.ts'
+import { pendingOperationText, SWEEP_MOMENT_TEXT, verdictLabel } from '../src/workspace/command.ts'
 import {
   blockedAccess,
   blockedByMismatch,
@@ -28,8 +28,8 @@ import {
   SWITCH_REQUESTED,
   sweepText,
   switchNotRequested,
-} from '../src/workspace-model-text.ts'
-import { clear, RETAINED } from '../src/workspace-completion.ts'
+} from '../src/workspace/model-text.ts'
+import { clear, RETAINED } from '../src/workspace/completion.ts'
 import {
   EvidenceVerdictSchema,
   FinishedRuleSchema,
@@ -42,17 +42,17 @@ import {
   WorkspaceRoleSchema,
   WorkspaceOriginSchema,
   WorkspaceViewSchema,
-} from '../src/workspace-domain.ts'
-import { assessWorkspace } from '../src/workspace-inspect.ts'
-import { agentNextText, checkoutUseStage } from '../src/workspace-labels.ts'
-import { OperationPhase, type OperationRecord, UseSchema } from '../src/workspace-records.ts'
+} from '../src/workspace/domain.ts'
+import { assessWorkspace } from '../src/workspace/inspect.ts'
+import { agentNextText, checkoutUseStage } from '../src/workspace/labels.ts'
+import { OperationPhase, type OperationRecord, UseSchema } from '../src/workspace/records.ts'
 import {
   LEAD_OUTCOME_GUIDANCE,
   LEAD_TOOL_DESCRIPTION,
   leadWorkParameters,
   QUIET_GUIDANCE,
-} from '../src/work-extension.ts'
-import { WORKSPACE_TOOL_DESCRIPTION, workspaceToolParameters } from '../src/workspace-tool.ts'
+} from '../src/work/extension.ts'
+import { WORKSPACE_TOOL_DESCRIPTION, workspaceToolParameters } from '../src/workspace/tool.ts'
 import { makeClaims } from './workspace/workspace-check-support.ts'
 import { INTERNAL, keyWords } from '../scripts/model-text-terms.ts'
 

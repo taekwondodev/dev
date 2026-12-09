@@ -15,7 +15,7 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { readPreExistingResidue } from '../../src/workspace-evidence.ts'
+import { readPreExistingResidue } from '../../src/workspace/evidence.ts'
 import {
   assertManagedCheckoutSupported,
   assertUnfilteredIndex,
@@ -29,7 +29,7 @@ import {
   symbolicBranch,
   workspaceHeadsFor,
   worktreeStatus,
-} from '../../src/workspace-git.ts'
+} from '../../src/workspace/git.ts'
 import { makeClaims } from './workspace-check-support.ts'
 import { openLifecycle } from './workspace-test-lifecycle.ts'
 import { holdsFor, waitUntil } from '../wait.ts'

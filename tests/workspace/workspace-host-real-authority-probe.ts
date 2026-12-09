@@ -17,14 +17,14 @@ import type {
   ExtensionContext,
   ExtensionFactory,
 } from '../../node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/types.js'
-import { sweepAtQuit } from '../../src/launcher-runtime.ts'
-import { makeSessionEnd } from '../../src/session-end.ts'
+import { sweepAtQuit } from '../../src/launcher/runtime.ts'
+import { makeSessionEnd } from '../../src/launcher/session-end.ts'
 import {
   isReleaseCommand,
   parseWorkspaceCommand,
   runReadOnlyWorkspaceCommand,
-} from '../../src/workspace-command.ts'
-import { WorkspaceError, type WorkspaceView } from '../../src/workspace-domain.ts'
+} from '../../src/workspace/command.ts'
+import { WorkspaceError, type WorkspaceView } from '../../src/workspace/domain.ts'
 import {
   deferred,
   loadInstalledPi,

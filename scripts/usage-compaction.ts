@@ -2,7 +2,7 @@ import {
   BACKGROUND_COMPACTION_USAGE,
   type CompactionObservation,
   type DiscardReason,
-} from '../src/compaction-observation.ts'
+} from '../src/compaction/observation.ts'
 import { type Period, within } from './usage-report.ts'
 import type { Entry, SessionRecord, Tokens } from './usage-sessions.ts'
 

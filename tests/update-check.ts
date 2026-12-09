@@ -14,13 +14,13 @@ import {
   recordUpToDateUpdateCheck,
   refreshUpdateCheck,
   renderUpdateNoticeLines,
-} from '../src/update-check.ts'
+} from '../src/launcher/update-check.ts'
 import {
   gitArguments,
   gitDiscoveryOverridden,
   gitdirPointer,
   gitEnvironment,
-} from '../src/workspace-git-env.ts'
+} from '../src/workspace/git-env.ts'
 
 const sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'dev-update-check-')))
 const git = (args: readonly string[], cwd: string): string => {

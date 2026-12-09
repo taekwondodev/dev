@@ -6,14 +6,14 @@ import { DatabaseSync } from 'node:sqlite'
 import type * as Duration from 'effect/Duration'
 import * as Effect from 'effect/Effect'
 import * as Scope from 'effect/Scope'
-import { makeBrowserProfileOwner, type BrowserProfileOptions } from '../../src/web-profile.ts'
+import { makeBrowserProfileOwner, type BrowserProfileOptions } from '../../src/web/profile.ts'
 import { waitUntil } from '../wait.ts'
 import {
   BrowserOwnerError,
   makeOwnerBootstrap,
   makeSessionRenderer,
   type SessionRenderer,
-} from '../../src/web-browser-owner.ts'
+} from '../../src/web/browser-owner.ts'
 
 const CHROME_UTC_2100 = 15_770_000_000_000_000n
 const COOKIE_SCHEMA = [

@@ -14,14 +14,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type * as Effect from 'effect/Effect'
 import * as ManagedRuntime from 'effect/ManagedRuntime'
-import { workOwnerLayer } from '../../src/work-controller.ts'
+import { workOwnerLayer } from '../../src/work/controller.ts'
 import type {
   AgentStartRequest,
   AttemptView,
   WorkFailure,
   WorkOwnerService,
-} from '../../src/work-domain.ts'
-import type { WorkspaceAttachment } from '../../src/workspace-domain.ts'
+} from '../../src/work/domain.ts'
+import type { WorkspaceAttachment } from '../../src/workspace/domain.ts'
 import { installProfileFixture } from '../profile-fixture.ts'
 import { ownerEffect } from '../workspace/workspace-check-support.ts'
 import { waitFor, within } from '../wait.ts'
@@ -33,7 +33,7 @@ import {
   SCRIPT_MARKER,
   makeScriptedAgentHost,
 } from './work-child-model.ts'
-import type { AgentHost } from '../../src/pi-child.ts'
+import type { AgentHost } from '../../src/work/pi-child.ts'
 
 export const script = (steps: readonly unknown[]): string =>
   `${SCRIPT_MARKER}${JSON.stringify(steps)}`

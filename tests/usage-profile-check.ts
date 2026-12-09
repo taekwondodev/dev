@@ -928,17 +928,17 @@ const edgesHome = join(root, 'edges')
 }
 
 const DEV_TEXTS = [
-  ['src/workspace-host.ts', ['`The call did not run: ', '`'], 'edit', 'blocked'],
-  ['src/workspace-host.ts', ['`', ' did not run: ', '`'], 'write', 'blocked'],
+  ['src/workspace/host.ts', ['`The call did not run: ', '`'], 'edit', 'blocked'],
+  ['src/workspace/host.ts', ['`', ' did not run: ', '`'], 'write', 'blocked'],
   [
-    'src/workspace-host.ts',
+    'src/workspace/host.ts',
     ['`', ' did not run. Dev has not verified what this tool can do to project files.`'],
     'extension_tool',
     'blocked',
   ],
-  ['src/work-child-workspace.ts', ["'This agent has read-only access'"], 'bash', 'blocked'],
+  ['src/work/child-workspace.ts', ["'This agent has read-only access'"], 'bash', 'blocked'],
   [
-    'src/workspace-host.ts',
+    'src/workspace/host.ts',
     [
       "'The question about the paused task in this checkout was dismissed, so the operation was not executed and nothing changed. The next write asks again.'",
     ],
@@ -946,27 +946,27 @@ const DEV_TEXTS = [
     'blocked',
   ],
   [
-    'src/workspace-host.ts',
+    'src/workspace/host.ts',
     ["'Dev must switch checkouts first; the command did not run.'"],
     'bash',
     'blocked',
   ],
-  ['src/workspace-shell.ts', ["'the shell did not start'"], 'bash', 'execution'],
+  ['src/workspace/shell.ts', ["'the shell did not start'"], 'bash', 'execution'],
   [
-    'src/workspace-shell.ts',
+    'src/workspace/shell.ts',
     ["'The shell exited before dev could identify it'"],
     'bash',
     'execution',
   ],
-  ['src/workspace-shell.ts', ["'dev could not identify the new shell'"], 'bash', 'execution'],
+  ['src/workspace/shell.ts', ["'dev could not identify the new shell'"], 'bash', 'execution'],
   [
-    'src/work-controller.ts',
+    'src/work/controller.ts',
     ['`Dev must switch checkouts first: ', '. No work started. '],
     'work',
     'blocked',
   ],
   [
-    'src/workspace-admission.ts',
+    'src/workspace/admission.ts',
     [
       "`The working directory is outside this conversation's checkout: ",
       '. Nothing ran. If this call named the directory, name one inside the checkout; a shell command can change directory itself. Otherwise ask the user to quit and reopen this conversation.`',
@@ -974,32 +974,32 @@ const DEV_TEXTS = [
     'work',
     'blocked',
   ],
-  ['src/work-controller.ts', ['`', ' is required`'], 'work', 'invocation'],
-  ['src/work-controller.ts', ["'prompt is required'"], 'work', 'invocation'],
+  ['src/work/controller.ts', ['`', ' is required`'], 'work', 'invocation'],
+  ['src/work/controller.ts', ["'prompt is required'"], 'work', 'invocation'],
   [
-    'src/workspace-shell.ts',
+    'src/workspace/shell.ts',
     ["'The checkout changed before start. The command did not run.'"],
     'bash',
     'blocked',
   ],
   [
-    'src/workspace-shell.ts',
+    'src/workspace/shell.ts',
     ["'The shell is stopping. The command did not run.'"],
     'bash',
     'blocked',
   ],
-  ['src/workspace-shell.ts', ["'this conversation is stopping its commands'"], 'bash', 'blocked'],
+  ['src/workspace/shell.ts', ["'this conversation is stopping its commands'"], 'bash', 'blocked'],
 ] as const
 
 const DEV_ANCHORS = [
-  ['src/work-protocol.ts', ["const OUTCOME_MESSAGE = 'dev/work-result'"]],
-  ['src/work-model-text.ts', ['`', String.raw`\n`, '`']],
-  ['src/workspace-model-text.ts', ["export const HANDOFF_MESSAGE = 'dev/workspace-switch'"]],
-  ['src/workspace-host.ts', ['text: `[dev workspace] ', '`']],
-  ['src/pi-child.ts', [String.raw`\n\n[git output truncated at `, ' bytes]']],
-  ['src/pi-child.ts', ['`The patch is larger than ', ' KB. ']],
+  ['src/work/protocol.ts', ["const OUTCOME_MESSAGE = 'dev/work-result'"]],
+  ['src/work/model-text.ts', ['`', String.raw`\n`, '`']],
+  ['src/workspace/model-text.ts', ["export const HANDOFF_MESSAGE = 'dev/workspace-switch'"]],
+  ['src/workspace/host.ts', ['text: `[dev workspace] ', '`']],
+  ['src/work/pi-child.ts', [String.raw`\n\n[git output truncated at `, ' bytes]']],
+  ['src/work/pi-child.ts', ['`The patch is larger than ', ' KB. ']],
   [
-    'src/pi-child.ts',
+    'src/work/pi-child.ts',
     [
       `const REVIEW_OPERATIONS = [${GIT_INSPECT_OPERATIONS.map(operation => `'${operation}'`).join(', ')}] as const`,
     ],

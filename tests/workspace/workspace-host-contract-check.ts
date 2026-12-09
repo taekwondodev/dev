@@ -16,14 +16,14 @@ import type * as Cause from 'effect/Cause'
 import * as Effect from 'effect/Effect'
 import * as Queue from 'effect/Queue'
 import * as Stream from 'effect/Stream'
-import { keptConversationGuidance } from '../../src/workspace-host.ts'
+import { keptConversationGuidance } from '../../src/workspace/host.ts'
 import {
   WorkspaceError,
   type SweepReceipt,
   type WorkspaceAttachment,
   type WorkspaceLifecycle,
   type WorkspaceSelection,
-} from '../../src/workspace-domain.ts'
+} from '../../src/workspace/domain.ts'
 import {
   loadInstalledPi,
   makeClaims,

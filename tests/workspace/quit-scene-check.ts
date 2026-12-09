@@ -6,8 +6,8 @@ import * as Clock from 'effect/Clock'
 import * as Effect from 'effect/Effect'
 import * as Fiber from 'effect/Fiber'
 import * as TestClock from 'effect/testing/TestClock'
-import { loadQuitGraphics, type QuitTerminal } from '../../src/quit-animation.ts'
-import { releaseIndicator, sweepIndicator, terminalStyle } from '../../src/quit-display.ts'
+import { loadQuitGraphics, type QuitTerminal } from '../../src/launcher/quit-animation.ts'
+import { releaseIndicator, sweepIndicator, terminalStyle } from '../../src/launcher/quit-display.ts'
 import {
   type BranchState,
   type QuitGraphics,
@@ -32,7 +32,7 @@ import {
   settleDuration,
   stripColumns,
   toRgba,
-} from '../../src/quit-scene.ts'
+} from '../../src/launcher/quit-scene.ts'
 import { makeClaims } from './workspace-check-support.ts'
 
 const { claim, passed } = makeClaims()

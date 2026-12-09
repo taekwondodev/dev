@@ -24,8 +24,8 @@ import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Worker } from 'node:worker_threads'
-import { systemErrorName } from '../src/error-text.ts'
-import type { DevNative } from '../src/native.ts'
+import { systemErrorName } from '../src/core/error-text.ts'
+import type { DevNative } from '../src/core/native.ts'
 import { makeClaims } from './workspace/workspace-check-support.ts'
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'dev-native-check-')))
@@ -43,10 +43,16 @@ const rewriteWithinSameSecond = (path: string, content: string, reference: bigin
 }
 
 const copySources = (checkout: string): string => {
+  mkdirSync(join(checkout, 'src/core'), { recursive: true })
   mkdirSync(join(checkout, 'src/native'), { recursive: true })
-  for (const file of ['native.ts', 'error-text.ts', 'installation-root.ts', 'native/dev-native.c'])
+  for (const file of [
+    'core/native.ts',
+    'core/error-text.ts',
+    'core/installation-root.ts',
+    'native/dev-native.c',
+  ])
     copyFileSync(new URL(`../src/${file}`, import.meta.url), join(checkout, 'src', file))
-  return pathToFileURL(join(checkout, 'src/native.ts')).href
+  return pathToFileURL(join(checkout, 'src/core/native.ts')).href
 }
 
 try {
@@ -64,7 +70,7 @@ try {
     'dev-native.c fails to compile when it calls an unsafe open, chmod, clone, lock, string or libc function directly',
     async () => {
       const { nativeLintFlags, nativeSourcePath, nodeIncludeDirectory } =
-        await import('../src/native.ts')
+        await import('../src/core/native.ts')
       const source = readFileSync(nativeSourcePath, 'utf8')
       const directory = join(root, 'poison')
       mkdirSync(directory)
@@ -199,7 +205,7 @@ try {
   await claim(
     'an exclusive rename publishes with a single link and never replaces an existing destination',
     async () => {
-      const { native } = await import('../src/native.ts')
+      const { native } = await import('../src/core/native.ts')
       const directory = join(root, 'rename')
       mkdirSync(directory)
       const [candidate, published, loser] = ['candidate', 'published', 'loser'].map(name =>
@@ -222,7 +228,7 @@ try {
   await claim(
     'verifySqliteFiles enforces parent privacy, regular single-link files, private sidecars and exact uid validation',
     async () => {
-      const { native } = await import('../src/native.ts')
+      const { native } = await import('../src/core/native.ts')
       const uid = process.getuid?.() ?? 0
       const base = join(root, 'sqlite-verify')
       const privateDir = join(base, 'private')
@@ -395,7 +401,7 @@ try {
   await claim(
     'inspectWorktreeFiles classifies files, symlinks, directories, hardlinks, wrong devices, missing paths, parent symlinks and GCD batches',
     async () => {
-      const { native } = await import('../src/native.ts')
+      const { native } = await import('../src/core/native.ts')
       const wt = join(root, 'worktree-inspect')
       mkdirSync(join(wt, 'plain-dir', 'nested'), { recursive: true })
       writeFileSync(join(wt, 'alpha.txt'), 'hello')
@@ -511,7 +517,7 @@ try {
   await claim(
     'syncFileCoW and syncDirectoryCoW clone files with exact nanosecond reuse, 0600/0700 modes, symlink/skip filtering and stale pruning',
     async () => {
-      const { native } = await import('../src/native.ts')
+      const { native } = await import('../src/core/native.ts')
       const cowRoot = join(root, 'cow-sync')
       const srcFile = join(cowRoot, 'src.txt')
       const dstFile = join(cowRoot, 'dst.txt')
@@ -705,7 +711,7 @@ try {
   await claim(
     'flockAcquire, flockRelease and flockProbe enforce shared/exclusive locking, symlinks, FIFOs, mode/hardlink safety and worker-exit release',
     async () => {
-      const { native } = await import('../src/native.ts')
+      const { native } = await import('../src/core/native.ts')
       const lockDir = join(root, 'flock-tests')
       mkdirSync(lockDir, { recursive: true })
       const lockPath = join(lockDir, 'sample.lock')
@@ -773,7 +779,7 @@ try {
         {
           eval: true,
           workerData: {
-            nativeUrl: new URL('../src/native.ts', import.meta.url).href,
+            nativeUrl: new URL('../src/core/native.ts', import.meta.url).href,
             lockPath: workerLock,
           },
         }
@@ -816,7 +822,7 @@ try {
         {
           eval: true,
           workerData: {
-            nativeUrl: new URL('../src/native.ts', import.meta.url).href,
+            nativeUrl: new URL('../src/core/native.ts', import.meta.url).href,
             lockPath: raceLock,
           },
         }
@@ -863,7 +869,7 @@ try {
   await claim(
     'vnodeWatcher detects file chmod, rename and directory writes via kqueue EVFILT_VNODE and unwatch stops notifications',
     async () => {
-      const { native } = await import('../src/native.ts')
+      const { native } = await import('../src/core/native.ts')
       const dir = join(root, 'vnode-tests')
       mkdirSync(dir, { recursive: true })
       const file = join(dir, 'watched.sqlite')
@@ -897,7 +903,7 @@ try {
   await claim(
     'verifyGitWorkspaceLinks observes main and linked worktrees, detects config edits, and rejects mismatched links, FIFOs and missing Git structure',
     async () => {
-      const { native } = await import('../src/native.ts')
+      const { native } = await import('../src/core/native.ts')
       const repoDir = join(root, 'git-links-repo')
       mkdirSync(join(repoDir, '.git', 'worktrees', 'wt1'), { recursive: true })
       mkdirSync(join(repoDir, '.git', 'objects'), { recursive: true })
@@ -998,7 +1004,7 @@ try {
   await claim(
     'an undefined-behavior-sanitized addon executes all native surfaces without trapping and rejects invalid process birth timestamps',
     async () => {
-      const { nativeSourcePath, nodeIncludeDirectory } = await import('../src/native.ts')
+      const { nativeSourcePath, nodeIncludeDirectory } = await import('../src/core/native.ts')
       const ubsanOut = join(root, 'dev-native-ubsan.node')
       execFileSync(
         'clang',
@@ -1150,7 +1156,7 @@ try {
   await claim(
     'flockProbe verifies expected marker on the open fd and removePathRecursive removes nested and read-only trees without following symlinks',
     async () => {
-      const { native } = await import('../src/native.ts')
+      const { native } = await import('../src/core/native.ts')
       const dir = join(root, 'probe-and-remove')
       mkdirSync(dir, { recursive: true, mode: 0o700 })
       const lockPath = join(dir, 'gate.lock')
@@ -1201,7 +1207,7 @@ try {
   await claim(
     'inspectWorkStoreLayout repairs permissions, validates UUID layout and rejects symlinks, unexpected files, orphan sidecars and inaccessible directories',
     async () => {
-      const { native } = await import('../src/native.ts')
+      const { native } = await import('../src/core/native.ts')
       const home = join(root, 'work-layout')
       const work = join(home, 'work')
       const attempts = join(work, 'attempts')
@@ -1295,7 +1301,7 @@ try {
   await claim(
     'inspectWriteDestination classifies workspace, external, artifact, foreign and refused destinations accurately',
     async () => {
-      const { native } = await import('../src/native.ts')
+      const { native } = await import('../src/core/native.ts')
       const base = join(root, 'write-dest')
       const checkout = join(base, 'repo')
       const authority = join(base, 'authority')
@@ -1428,7 +1434,7 @@ try {
   await claim(
     'scanSessionDirectory and unlinkVerifiedFile enforce uid, symlinks, hardlinks, large headers, and nanosecond mtime identity',
     async () => {
-      const { native } = await import('../src/native.ts')
+      const { native } = await import('../src/core/native.ts')
       const uid = process.getuid?.() ?? 0
       const base = join(root, 'session-scan')
       const dir = join(base, 'sessions')
@@ -1541,7 +1547,7 @@ try {
   await claim(
     'listRegularFilesMtime filters by suffix, skips symlinks and directories, and dense inspectWorktreeFiles preserves all classifications',
     async () => {
-      const { native } = await import('../src/native.ts')
+      const { native } = await import('../src/core/native.ts')
       const base = join(root, 'bulk-helpers')
       const dir = join(base, 'dense')
       mkdirSync(join(dir, 'sub'), { recursive: true, mode: 0o700 })
@@ -1617,7 +1623,7 @@ try {
   await claim(
     'trailing slashes, Unix sockets, dangling symlink ancestors and write-watched vnodes fail closed',
     async () => {
-      const { native } = await import('../src/native.ts')
+      const { native } = await import('../src/core/native.ts')
       const uid = process.getuid?.() ?? 0
       const base = join(root, 'hardening-regressions')
       const realDir = join(base, 'real')

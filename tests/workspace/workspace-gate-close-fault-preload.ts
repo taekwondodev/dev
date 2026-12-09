@@ -1,7 +1,7 @@
 import { existsSync, rmSync } from 'node:fs'
 import { sep } from 'node:path'
 import { isMainThread } from 'node:worker_threads'
-import { native, type DevNative } from '../../src/native.ts'
+import { native, type DevNative } from '../../src/core/native.ts'
 
 const arm = process.env.DEV_GATE_CLOSE_FAULT_ARM
 const gates = process.env.DEV_GATE_CLOSE_FAULT_GATES

@@ -12,8 +12,8 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as Schema from 'effect/Schema'
-import { CLEANUP_STAMP_FILE } from '../src/cleanup-launch.ts'
-import { ensureDistBundle } from '../src/dist-bundle.ts'
+import { CLEANUP_STAMP_FILE } from '../src/launcher/cleanup-launch.ts'
+import { distSourceDigest, ensureDistBundle } from '../src/core/dist-bundle.ts'
 
 const decodeInherited = Schema.decodeUnknownSync(
   Schema.fromJsonString(
@@ -30,11 +30,11 @@ const inherit = (env: NodeJS.ProcessEnv): { parent?: string; child?: string; lea
     import { enableCompileCache, getCompileCacheDir } from 'node:module'
     import { spawnSync } from 'node:child_process'
     enableCompileCache()
-    const { withCompileCache } = await import('./src/compile-cache.ts')
+    const { withCompileCache } = await import('./src/core/compile-cache.ts')
     const child = spawnSync(process.execPath, ['--input-type=module', '--eval', \`
       import { getCompileCacheDir } from 'node:module'
       const child = getCompileCacheDir()
-      const { adoptCompileCache } = await import('./src/compile-cache.ts')
+      const { adoptCompileCache } = await import('./src/core/compile-cache.ts')
       adoptCompileCache()
       console.log(JSON.stringify({
         child,
@@ -71,7 +71,7 @@ try {
             assert.ok(specifier !== 'node:http' && specifier !== 'node:https', 'launcher startup must not load the HTTP client');
             assert.ok(specifier !== 'node:readline' && specifier !== 'node:sqlite', 'launcher startup must defer readline and sqlite until needed');
             if (
-              specifier === './launcher-runtime.ts' ||
+              specifier === './runtime.ts' ||
               specifier.endsWith('/launcher-runtime.mjs')
             ) {
               sawRuntime = true;
@@ -130,6 +130,18 @@ try {
       recursive: true,
     }).length > 1
   )
+  const digestRoot = join(sandbox, 'digest-root')
+  mkdirSync(join(digestRoot, 'src', 'work'), { recursive: true })
+  writeFileSync(join(digestRoot, 'package.json'), '{"name":"dev-digest-check"}\n')
+  writeFileSync(join(digestRoot, 'src', 'launcher.ts'), 'export const a = 1\n')
+  writeFileSync(join(digestRoot, 'src', 'work', 'nested.ts'), 'export const b = 1\n')
+  const digestBefore = distSourceDigest(digestRoot)
+  writeFileSync(join(digestRoot, 'src', 'work', 'nested.ts'), 'export const b = 222\n')
+  assert.notEqual(
+    distSourceDigest(digestRoot),
+    digestBefore,
+    'distSourceDigest reflects changes in nested src/ subdirectories'
+  )
   const builtDist = await ensureDistBundle()
   assert.ok(existsSync(builtDist), 'ensureDistBundle built the launcher runtime bundle')
   const builtStat = statSync(builtDist, { bigint: true })
@@ -156,29 +168,17 @@ try {
   )
   for (const [webModule, forbidden] of [
     [
-      './src/web-reader.ts',
-      [
-        'web-browser-owner',
-        'web-browser.ts',
-        'web-profile.ts',
-        'node:sqlite',
-        '@effect/platform-node',
-      ],
+      './src/web/reader.ts',
+      ['browser-owner', 'browser.ts', 'profile.ts', 'node:sqlite', '@effect/platform-node'],
     ],
     [
-      './src/web-browser-client.ts',
-      [
-        'web-browser-owner',
-        'web-browser.ts',
-        'web-profile.ts',
-        'node:sqlite',
-        '@effect/platform-node',
-      ],
+      './src/web/browser-client.ts',
+      ['browser-owner', 'browser.ts', 'profile.ts', 'node:sqlite', '@effect/platform-node'],
     ],
-    ['./src/web-profile-worker.ts', ['effect', '@effect/platform-node']],
-    ['./src/web-extract-worker.ts', ['effect', '@effect/platform-node']],
+    ['./src/web/profile-worker.ts', ['effect', '@effect/platform-node']],
+    ['./src/web/extract-worker.ts', ['effect', '@effect/platform-node']],
     [
-      './src/web-browser-owner.ts',
+      './src/web/browser-owner.ts',
       ['@effect/platform-node/NodeServices', 'effect/process/ChildProcessSpawner'],
     ],
   ] as const) {
@@ -233,7 +233,7 @@ try {
   const kept = inherit({ ...base, NODE_COMPILE_CACHE: chosen })
   assert.equal(kept.child, kept.parent, 'a cache chosen by the user reaches the child unchanged')
   assert.deepEqual(kept.leaked, [chosen], 'a cache chosen by the user stays in the environment')
-  for (const entry of ['src/cleanup-runtime.ts', 'src/web-browser-owner.ts']) {
+  for (const entry of ['src/launcher/cleanup-runtime.ts', 'src/web/browser-owner.ts']) {
     const started = spawnSync(
       process.execPath,
       [

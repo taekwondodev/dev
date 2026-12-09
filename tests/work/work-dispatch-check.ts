@@ -6,8 +6,8 @@ import { fileURLToPath } from 'node:url'
 import * as NodeFileSystem from '@effect/platform-node/NodeFileSystem'
 import * as Effect from 'effect/Effect'
 import * as FileSystem from 'effect/FileSystem'
-import { readDispatch, resolveDispatch } from '../../src/work-dispatch.ts'
-import type { DispatchInput, DispatchProfile } from '../../src/work-domain.ts'
+import { readDispatch, resolveDispatch } from '../../src/work/dispatch.ts'
+import type { DispatchInput, DispatchProfile } from '../../src/work/domain.ts'
 import { makeClaims } from '../workspace/workspace-check-support.ts'
 
 const { claim, passed } = makeClaims()

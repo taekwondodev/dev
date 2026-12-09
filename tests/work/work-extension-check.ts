@@ -8,7 +8,7 @@ import { loadInstalledPi, makeClaims, toolCall } from '../workspace/workspace-ch
 import {
   createCoordinatorWorkTool,
   type CoordinatorLink,
-} from '../../src/work-child-coordination.ts'
+} from '../../src/work/child-coordination.ts'
 import {
   AttemptFactsSchema,
   AttemptOutcomeSchema,
@@ -16,11 +16,11 @@ import {
   READ_ONLY_CHILD_TOOLS,
   WorkResultSchema,
   type WorkResult,
-} from '../../src/work-domain.ts'
-import { workResultText } from '../../src/work-model-text.ts'
-import { childBrief } from '../../src/pi-child.ts'
-import { emptyWorkView, VIEW_INTERVAL_MS, type WorkView } from '../../src/work-view.ts'
-import { leadingLongSleep, waitOnlyCommand } from '../../src/work-wait-guard.ts'
+} from '../../src/work/domain.ts'
+import { workResultText } from '../../src/work/model-text.ts'
+import { childBrief } from '../../src/work/pi-child.ts'
+import { emptyWorkView, VIEW_INTERVAL_MS, type WorkView } from '../../src/work/view.ts'
+import { leadingLongSleep, waitOnlyCommand } from '../../src/work/wait-guard.ts'
 import { sessionFacts } from '../../scripts/usage-facts.ts'
 import { readSessions } from '../../scripts/usage-sessions.ts'
 import * as NodeServices from '@effect/platform-node/NodeServices'

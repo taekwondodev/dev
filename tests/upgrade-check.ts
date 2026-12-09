@@ -24,11 +24,11 @@ import * as Schema from 'effect/Schema'
 import * as Scope from 'effect/Scope'
 import type * as Upgrade from '../scripts/upgrade.ts'
 import type { PiVersion } from '../scripts/pi-pin.ts'
-import { acquireRuntime } from '../src/runtime-coordination.ts'
-import { WorkspaceAuthority, registerWorkspace } from '../src/workspace-authority.ts'
-import { acquireStructureGate } from '../src/workspace-gates.ts'
-import { canonicalGitWorkspace } from '../src/workspace-git.ts'
-import { inspectWorkspaces } from '../src/workspace-inspect.ts'
+import { acquireRuntime } from '../src/core/runtime-coordination.ts'
+import { WorkspaceAuthority, registerWorkspace } from '../src/workspace/authority.ts'
+import { acquireStructureGate } from '../src/workspace/gates.ts'
+import { canonicalGitWorkspace } from '../src/workspace/git.ts'
+import { inspectWorkspaces } from '../src/workspace/inspect.ts'
 import { openLifecycle } from './workspace/workspace-test-lifecycle.ts'
 
 const source = fileURLToPath(new URL('../', import.meta.url))
@@ -332,7 +332,7 @@ import { registerHooks } from 'node:module'
 registerHooks({
   load(url, context, next) {
     const loaded = next(url, context)
-    if (!url.endsWith('/workspace-authority-root.ts')) return loaded
+    if (!url.endsWith('/workspace/authority-root.ts')) return loaded
     const source = String(loaded.source)
     if (!source.includes('userInfo().homedir')) throw new Error('Cannot isolate the fixture authority')
     return { ...loaded, source: source.replace('userInfo().homedir', ${JSON.stringify(JSON.stringify(home))}) }
@@ -653,8 +653,9 @@ registerHooks({
         join(source, 'node_modules', entry),
         join(revisionCheckout, 'node_modules', entry)
       )
-  const originalDistBundle = readFileSync(join(revisionCheckout, 'src', 'dist-bundle.ts'), 'utf8')
-  rmSync(join(revisionCheckout, 'src', 'dist-bundle.ts'))
+  const distBundlePath = join(revisionCheckout, 'src', 'core', 'dist-bundle.ts')
+  const originalDistBundle = readFileSync(distBundlePath, 'utf8')
+  rmSync(distBundlePath)
   git(['init', '--quiet', '-b', 'main'], revisionCheckout)
   git(['config', 'user.name', 'Upgrade Check'], revisionCheckout)
   git(['config', 'user.email', 'upgrade@example.invalid'], revisionCheckout)
@@ -662,14 +663,14 @@ registerHooks({
   git(['add', '.'], revisionCheckout)
   git(['commit', '--quiet', '-m', 'pre-dist revision'], revisionCheckout)
   const preDistCommit = git(['rev-parse', 'HEAD'], revisionCheckout)
-  writeFileSync(join(revisionCheckout, 'src', 'dist-bundle.ts'), originalDistBundle)
-  git(['add', 'src/dist-bundle.ts'], revisionCheckout)
+  writeFileSync(distBundlePath, originalDistBundle)
+  git(['add', 'src/core/dist-bundle.ts'], revisionCheckout)
   git(['commit', '--quiet', '-m', 'dist v1'], revisionCheckout)
   const distV1Commit = git(['rev-parse', 'HEAD'], revisionCheckout)
   git(['clone', '--quiet', '--bare', revisionCheckout, join(sandbox, 'revision-origin.git')])
   git(['remote', 'add', 'origin', join(sandbox, 'revision-origin.git')], revisionCheckout)
-  const nativeModule = join(revisionCheckout, 'src', 'native.ts')
-  const upgradeModule = join(revisionCheckout, 'src', 'workspace-upgrade.ts')
+  const nativeModule = join(revisionCheckout, 'src', 'core', 'native.ts')
+  const upgradeModule = join(revisionCheckout, 'src', 'workspace', 'upgrade.ts')
   writeFileSync(nativeModule, readFileSync(nativeModule, 'utf8').replace("'-O3'", "'-O2'"))
   writeFileSync(
     upgradeModule,
@@ -679,7 +680,7 @@ registerHooks({
     )
   )
   writeFileSync(
-    join(revisionCheckout, 'src', 'dist-bundle.ts'),
+    distBundlePath,
     originalDistBundle.replace('dev-dist-esm-node26', 'dev-dist-esm-node26-v2')
   )
   git(['commit', '--quiet', '-am', 'dist and native build v2'], revisionCheckout)

@@ -253,7 +253,7 @@ const files: Record<string, string> = {
     'export const bad = fileURLToPath(import.meta.url)',
     '',
   ].join('\n'),
-  'src/installation-root.ts': [
+  'src/core/installation-root.ts': [
     "import { fileURLToPath } from 'node:url'",
     'export const ok = fileURLToPath(import.meta.url)',
     '',
@@ -265,7 +265,7 @@ const files: Record<string, string> = {
     'export interface State { readonly schema_version: number }',
     '',
   ].join('\n'),
-  'src/pi-runtime.ts': [
+  'src/core/pi-runtime.ts': [
     'export const marker = { schemaVersion: 1 }',
     "export const ok = () => import('@earendil-works/pi-coding-agent/dist/core/keys.js')",
     '',
@@ -283,12 +283,12 @@ const files: Record<string, string> = {
     'export type Req = Http.IncomingMessage',
     '',
   ].join('\n'),
-  'src/preferences.ts': [
+  'src/launcher/preferences.ts': [
     "import { execFile } from 'node:child_process'",
     'export const run = execFile',
     '',
   ].join('\n'),
-  'src/workspace-bad.ts': [
+  'src/workspace/bad.ts': [
     "import { linkSync, unlinkSync } from 'node:fs'",
     "export const publish = () => linkSync('a', 'b')",
     "export const prune = ['worktree', 'prune']",
@@ -297,17 +297,17 @@ const files: Record<string, string> = {
     "export const badLock = () => unlinkSync('/tmp/foo.lock')",
     '',
   ].join('\n'),
-  'src/runtime-coordination.ts': [
+  'src/core/runtime-coordination.ts': [
     "import { unlinkSync } from 'node:fs'",
     "export const okLock = () => unlinkSync('/tmp/foo.lock')",
     '',
   ].join('\n'),
-  'src/work-wait-guard.ts': [
+  'src/work/wait-guard.ts': [
     "import { join } from 'node:path'",
     "export const x = join('a', 'b')",
     '',
   ].join('\n'),
-  'src/quit-scene.ts': [
+  'src/launcher/quit-scene.ts': [
     "import * as Clock from 'effect/Clock'",
     'export const t = () => Date.now() + Math.random() + Number(Boolean(Clock))',
     '',
@@ -358,15 +358,15 @@ const expected: Record<string, string[]> = {
     'effect-boundary:3',
     'effect-boundary:4',
   ],
-  'src/workspace-bad.ts': [
+  'src/workspace/bad.ts': [
     'no-unsafe-workspace-ops:1',
     'no-unsafe-workspace-ops:2',
     'no-unsafe-workspace-ops:3',
     'no-unsafe-workspace-ops:4',
     'no-unsafe-workspace-ops:6',
   ],
-  'src/work-wait-guard.ts': ['pure-modules:1'],
-  'src/quit-scene.ts': ['pure-modules:1', 'pure-modules:2', 'pure-modules:2'],
+  'src/work/wait-guard.ts': ['pure-modules:1'],
+  'src/launcher/quit-scene.ts': ['pure-modules:1', 'pure-modules:2', 'pure-modules:2'],
   'src/visual-bad.ts': ['no-global-visual-coupling:1'],
   'src/pi-subpath-bad.ts': [
     'pi-subpath-allowlist:1',
