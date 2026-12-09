@@ -16,6 +16,8 @@ export interface Dom {
 
 let cachedDom: Promise<Dom> | undefined
 
+export const hasLoadedDom = (): boolean => cachedDom !== undefined
+
 export const loadDomPromise = (): Promise<Dom> => {
   if (cachedDom === undefined) {
     cachedDom = Promise.all([import('linkedom'), import('@mozilla/readability')]).then(
@@ -512,17 +514,18 @@ class MarkdownWriter {
           tag === 'span' ||
           tag === 'div'
         ) {
+          const children = node.childNodes
           let hasBlockChildren = tag === 'body' || tag === 'html'
           if (!hasBlockChildren) {
-            for (const child of node.children) {
-              if (BLOCK_OR_HEADING_OR_HR.has(child.tagName.toLowerCase())) {
+            for (const child of children) {
+              if (child.nodeType === 1 && BLOCK_OR_HEADING_OR_HR.has(child.tagName.toLowerCase())) {
                 hasBlockChildren = true
                 break
               }
             }
           }
           if (hasBlockChildren) {
-            for (const child of node.childNodes) this.block(child, listIndent)
+            for (const child of children) this.block(child, listIndent)
             return
           }
           const text = this.inline(node).trim()
@@ -548,7 +551,11 @@ const titleOf = (document: ReturnType<typeof Linkedom.parseHTML>['document']): s
   cleanCandidate(document.querySelector('title')?.textContent) ??
   cleanCandidate(document.querySelector('h1')?.textContent)
 
-const hasMinTrimmedChars = (root: DomNode, minChars: number): boolean => {
+const hasMinTrimmedChars = (
+  root: DomNode,
+  minChars: number,
+  dropped: ReadonlySet<string>
+): boolean => {
   let seenNonWs = false
   let count = 0
   let pendingWs = 0
@@ -570,6 +577,7 @@ const hasMinTrimmedChars = (root: DomNode, minChars: number): boolean => {
       return false
     }
     if (node.nodeType !== 1) return false
+    if (dropped.has(node.tagName.toLowerCase())) return false
     for (const child of node.childNodes) if (walk(child)) return true
     return false
   }
@@ -581,14 +589,21 @@ const MIN_SEMANTIC_CHARS = 200
 export const extractHtml = (dom: Dom, html: string, base: string): Extracted => {
   const { document } = dom.parseHTML(html)
   const title = titleOf(document)
-  const collector = new LinkCollector()
   for (const selector of ['main', '[role="main"]', 'article']) {
     const semantic = document.querySelector(selector) ?? undefined
-    if (semantic !== undefined && hasMinTrimmedChars(asDomNode(semantic), MIN_SEMANTIC_CHARS)) {
-      const text = new MarkdownWriter(base, collector, DROPPED_TAGS).render(asDomNode(semantic))
-      if (text.length >= MIN_SEMANTIC_CHARS) return { title, text, links: collector.shownIn(text) }
+    if (
+      semantic !== undefined &&
+      hasMinTrimmedChars(asDomNode(semantic), MIN_SEMANTIC_CHARS, DROPPED_TAGS)
+    ) {
+      const semanticCollector = new LinkCollector()
+      const text = new MarkdownWriter(base, semanticCollector, DROPPED_TAGS).render(
+        asDomNode(semantic)
+      )
+      if (text.length >= MIN_SEMANTIC_CHARS)
+        return { title, text, links: semanticCollector.shownIn(text) }
     }
   }
+  const collector = new LinkCollector()
   if (document.querySelector('base[href]') === null) {
     const baseElement = document.createElement('base')
     baseElement.setAttribute('href', base)

@@ -683,29 +683,33 @@ const stageWorkspace = (
   }
   const residue = residueOf(evidence.inventory, evidence.unpublished)
   const complete = (): Assessed => {
-    let target: TargetView =
-      recordedTarget(workspace.path, override, branch) ??
-      (uses.inUse
-        ? {
-            source: 'not-assessed',
-            description: 'Dev checks the destination branch once the checkout is idle.',
-          }
-        : {
-            source: 'not-needed',
-            description: 'No changes or commits to land; no destination needed.',
-          })
-    let integration: IntegrationFacts = integrationUnknown('Integration is not needed here.')
     const completionRole = roleOf({
       origin: workspace.origin,
       branch,
       allocation: allocation.reason,
     })
     const branchWithoutCommits = completionRole === 'branch' && ownCommits === false
-    if (
+    const willDerive =
       !uses.inUse &&
       needsIntegration(residue, ownCommits) &&
       !(context.forSweep === true && branchWithoutCommits)
-    ) {
+    let target: TargetView = willDerive
+      ? {
+          source: 'not-assessed',
+          description: 'Dev checks the destination branch once the checkout is idle.',
+        }
+      : (recordedTarget(workspace.path, override, branch) ??
+        (uses.inUse
+          ? {
+              source: 'not-assessed',
+              description: 'Dev checks the destination branch once the checkout is idle.',
+            }
+          : {
+              source: 'not-needed',
+              description: 'No changes or commits to land; no destination needed.',
+            }))
+    let integration: IntegrationFacts = integrationUnknown('Integration is not needed here.')
+    if (willDerive) {
       const derived = deriveTarget(readers.github, workspace.path, override, branch)
       target = describeTarget(derived)
       if (derived.source === 'none') integration = integrationUnknown(derived.reason)
@@ -1390,13 +1394,17 @@ const removeOrphanArtifacts = (
     throw cause
   }
   if (entries.length === 0) return []
+  const taskIds: WorkspaceId[] = []
+  for (const entry of entries.toSorted()) {
+    const taskId = decodeTaskId(entry)
+    if (Option.isSome(taskId)) taskIds.push(taskId.value)
+  }
+  if (taskIds.length === 0) return []
   const reserved = reservedTaskIds(authority)
   const results: TaskArtifactsResult[] = []
-  for (const entry of entries.toSorted()) {
+  for (const taskId of taskIds) {
     if (expired()) break
-    const taskId = decodeTaskId(entry)
-    if (Option.isNone(taskId)) continue
-    const result = reportTaskArtifacts(authority, taskId.value, reserved)
+    const result = reportTaskArtifacts(authority, taskId, reserved)
     if (result !== undefined) results.push(result)
   }
   return results
@@ -1578,14 +1586,16 @@ const clearUnfinishedAllocation = (
 const taskUnfinishedAllocations = (
   authority: WorkspaceAuthority,
   taskId: WorkspaceId
-): { readonly repo: WorkspaceId; readonly operation: AllocationOperationRecord }[] =>
-  authority
-    .listRepositories()
-    .flatMap(repository =>
-      inDb(authority, repository.id, db =>
-        unfinishedAllocations(db, taskId).map(operation => ({ repo: repository.id, operation }))
-      )
+): { readonly repo: WorkspaceId; readonly operation: AllocationOperationRecord }[] => {
+  const indexed = authority.repositoriesForTask(taskId)
+  const repositories =
+    indexed.length > 0 ? indexed : authority.listRepositories().map(repository => repository.id)
+  return repositories.flatMap(repo =>
+    inDb(authority, repo, db =>
+      unfinishedAllocations(db, taskId).map(operation => ({ repo, operation }))
     )
+  )
+}
 
 export const releaseTask = (
   authority: WorkspaceAuthority,
