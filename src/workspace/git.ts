@@ -346,7 +346,36 @@ export interface TrackedChange {
   readonly path: string
   readonly kind: 'changed' | 'renamed' | 'conflict'
 }
-export const indexPaths = (checkout: string): readonly string[] => {
+export interface IndexPathsOptions {
+  readonly gitAdminPath?: string
+  readonly commonPath?: string
+  readonly objectFormat?: string
+}
+
+const inferIndexHashBytes = (commonPath: string, objectFormat?: string): number | undefined => {
+  if (objectFormat === 'sha1') return 20
+  if (objectFormat === 'sha256') return 32
+  if (objectFormat !== undefined) return undefined
+  const config = readSmallRegularFile(join(commonPath, 'config'), MAX_PACKED_REFS_BYTES)
+  if (config.kind !== 'ok') return undefined
+  if (!/objectformat/i.test(config.content)) return 20
+  if (/^\s*objectformat\s*=\s*sha256\s*$/im.test(config.content)) return 32
+  if (/^\s*objectformat\s*=\s*sha1\s*$/im.test(config.content)) return 20
+  return undefined
+}
+
+export const indexPaths = (checkout: string, options?: IndexPathsOptions): readonly string[] => {
+  const dirs =
+    options?.gitAdminPath !== undefined && options?.commonPath !== undefined
+      ? { gitAdminPath: options.gitAdminPath, commonPath: options.commonPath }
+      : resolveGitDirs(checkout)
+  if (dirs !== undefined) {
+    const hashBytes = inferIndexHashBytes(dirs.commonPath, options?.objectFormat)
+    if (hashBytes !== undefined) {
+      const direct = native().readGitIndexPaths(join(dirs.gitAdminPath, 'index'), hashBytes)
+      if (direct !== null) return direct
+    }
+  }
   const entries = git(checkout, ['ls-files', '--stage', '-z'])
     .split('\0')
     .filter(entry => entry.length > 0)

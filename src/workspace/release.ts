@@ -642,7 +642,10 @@ const stageWorkspace = (
     let residueStatus: CheckoutResidue | undefined
     const reasons = [...uses.reasons]
     try {
-      residueStatus = readPreExistingResidue(workspace.path, workspace.commonPath)
+      residueStatus = readPreExistingResidue(workspace.path, workspace.commonPath, {
+        gitAdminPath: workspace.gitAdminPath,
+        objectFormat: workspace.objectFormat,
+      })
     } catch (cause) {
       reasons.push(`Could not read checkout changes: ${errorText(cause)}`)
     }
@@ -697,7 +700,10 @@ const stageWorkspace = (
     evidence = verifyInventory(
       workspace.path,
       publications,
-      readInventory(workspace.path, head, workspace.commonPath)
+      readInventory(workspace.path, head, workspace.commonPath, {
+        gitAdminPath: workspace.gitAdminPath,
+        objectFormat: workspace.objectFormat,
+      })
     )
   } catch (cause) {
     return shape({

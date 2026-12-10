@@ -639,12 +639,22 @@ const inspectBatchInventoryFiles = (
   return output
 }
 
+export interface IndexReadContext {
+  readonly gitAdminPath?: string
+  readonly objectFormat?: string
+}
+
 const inspectTrackedIndex = (
   checkout: string,
   device: string,
-  commonPath?: string
+  commonPath?: string,
+  context?: IndexReadContext
 ): readonly InventoryFile[] => {
-  const index = indexPaths(checkout)
+  const index = indexPaths(checkout, {
+    ...(context?.gitAdminPath === undefined ? {} : { gitAdminPath: context.gitAdminPath }),
+    ...(commonPath === undefined ? {} : { commonPath }),
+    ...(context?.objectFormat === undefined ? {} : { objectFormat: context.objectFormat }),
+  })
   const trackedFiles = inspectBatchInventoryFiles(checkout, device, index).flatMap(file => {
     if (file.kind === 'absent') return []
     if (file.kind !== 'file' && file.kind !== 'symlink')
@@ -655,9 +665,13 @@ const inspectTrackedIndex = (
   return trackedFiles
 }
 
-export const readPreExistingResidue = (checkout: string, commonPath?: string): CheckoutResidue => {
+export const readPreExistingResidue = (
+  checkout: string,
+  commonPath?: string,
+  context?: IndexReadContext
+): CheckoutResidue => {
   const device = observeDevice(checkout)
-  inspectTrackedIndex(checkout, device, commonPath)
+  inspectTrackedIndex(checkout, device, commonPath, context)
   const status = worktreeStatus(checkout, { includeIgnored: false })
   return {
     tracked: status.tracked,
@@ -668,10 +682,11 @@ export const readPreExistingResidue = (checkout: string, commonPath?: string): C
 export const readInventory = (
   checkout: string,
   head: string | undefined,
-  commonPath?: string
+  commonPath?: string,
+  context?: IndexReadContext
 ): Inventory => {
   const device = observeDevice(checkout)
-  const trackedFiles = inspectTrackedIndex(checkout, device, commonPath)
+  const trackedFiles = inspectTrackedIndex(checkout, device, commonPath, context)
   const status = worktreeStatus(checkout)
   const files = [
     ...inspectBatchInventoryFiles(checkout, device, status.untracked, false),
