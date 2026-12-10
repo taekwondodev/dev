@@ -4,6 +4,7 @@ import {
   formatQuitReceipt,
   formatQuitReleaseFailure,
   formatQuitReleasePlan,
+  formatQuitReleasePrompt,
   formatQuitReleaseResults,
   formatQuitReleaseSummary,
   formatQuitSummary,
@@ -66,15 +67,28 @@ const tty = terminalStyle({ isTTY: true }, {})
 const ttyNoColor = terminalStyle({ isTTY: true }, { NO_COLOR: '1' })
 
 await claim(
-  'mixed quit output gives each task one line with a full command and English status, and marks abandoned use as not offered without paths or Git diagnostics',
+  'mixed quit output gives each task one deduplicated release command without status prose, and marks abandoned use as not offered',
   () => {
-    assert.deepEqual(tasksToRelease(receipt), [undelivered.taskId])
+    const secondUndelivered = row(retained('checkout-modified'), 'retained', undelivered.taskId)
+    const duplicateReceipt: SweepReceipt = {
+      moment: 'quit',
+      rows: [undelivered, secondUndelivered, removed, abandoned],
+    }
+    assert.deepEqual(tasksToRelease(duplicateReceipt), [undelivered.taskId])
     assert.equal(
-      formatQuitReceipt(receipt, 12900, plain),
+      formatQuitReceipt(duplicateReceipt, 12900, plain),
       [
         '✓ 1 worktree removed · 12.9s',
-        `dev workspace release ${undelivered.taskId}  Delivery to the destination branch could not be verified.`,
-        `Not offered: dev workspace release ${abandoned.taskId}  A previous session ended without settling its checkout use.`,
+        `dev workspace release ${undelivered.taskId}`,
+        `Not offered: dev workspace release ${abandoned.taskId}`,
+      ].join('\n')
+    )
+    assert.equal(
+      formatQuitReceipt(receipt, 12900, plain, new Set([undelivered.taskId])),
+      [
+        '✓ 1 worktree removed · 12.9s',
+        `Not offered: dev workspace release ${undelivered.taskId}`,
+        `Not offered: dev workspace release ${abandoned.taskId}`,
       ].join('\n')
     )
     assert.equal(formatQuitSummary(receipt, 12900, plain), '✓ 1 worktree removed · 12.9s')
@@ -196,12 +210,18 @@ await claim('TTY styling and progress do not depend on the terminal name', () =>
 })
 
 await claim(
-  'TTY output colors success green, commands yellow and status dim without path links; NO_COLOR preserves the same plain content',
+  'TTY output colors success green, commands yellow and Not offered dim without status prose or path links; NO_COLOR preserves the same plain content',
   () => {
     const text = formatQuitReceipt(receipt, 12900, tty)
     assert.ok(text.includes('\x1b[32m✓ 1 worktree removed\x1b[0m'), text)
     assert.ok(text.includes(`\x1b[33mdev workspace release ${undelivered.taskId}\x1b[0m`), text)
-    assert.ok(text.includes('\x1b[2mDelivery to the destination branch'), text)
+    assert.ok(
+      text.includes(
+        `\x1b[2mNot offered:\x1b[0m \x1b[33mdev workspace release ${abandoned.taskId}\x1b[0m`
+      ),
+      text
+    )
+    assert.ok(!text.includes('Delivery to the destination branch'), text)
     assert.equal(
       formatQuitReceipt(receipt, 12900, ttyNoColor),
       formatQuitReceipt(receipt, 12900, plain)
@@ -213,7 +233,7 @@ await claim(
 )
 
 await claim(
-  'preflight excludes unassessed or active siblings; the confirmation counts the whole task and explains consequences without paths',
+  'preflight excludes unassessed or active siblings; the confirmation counts the whole task concisely on one line without paths or consequence prose',
   () => {
     const view = {
       repositoryId: id('1000'),
@@ -253,16 +273,10 @@ await claim(
     )
     assert.equal(
       formatQuitTaskReleasePlan(
-        receipt,
         { taskId: abandoned.taskId, views: [unsettled], artifacts: '/authority/artifacts/task' },
         plain
       ),
-      [
-        `Release task ${abandoned.taskId} (1 managed worktree, 1 task artifact directory)?`,
-        'A previous session ended without settling its checkout use.',
-        'This deletes the managed worktrees, including uncommitted changes and undelivered commits.',
-        'Task artifact directories are deleted with everything in them.',
-      ].join(' ')
+      `Release task ${abandoned.taskId} (1 managed worktree, 1 task artifact directory)?`
     )
     const plans = [
       {
@@ -281,24 +295,21 @@ await claim(
       },
     ]
     const text = formatQuitReleasePlan(plans, plain)
-    assert.ok(
-      text.includes(
-        'Release 1 task (2 managed worktrees, 1 pre-existing checkout, 1 task artifact directory)?'
-      ),
-      text
+    assert.equal(
+      text,
+      'Release 1 task (2 managed worktrees, 1 pre-existing checkout, 1 task artifact directory)?'
     )
-    assert.ok(text.includes('Task artifact directories are deleted with everything in them.'), text)
-    assert.ok(text.includes('including uncommitted changes and undelivered commits'), text)
-    assert.ok(
-      text.includes(
-        'Pre-existing checkouts keep their files and commits; the task only stops keeping them.'
-      ),
-      text
+    assert.equal(
+      `${formatQuitReleasePlan([{ taskId: undelivered.taskId, views: [view] }], plain)} ${formatQuitReleasePrompt(plain)}`,
+      'Release 1 task (1 managed worktree)? [y = release, Enter = keep] '
     )
     assert.ok(!text.includes('/worktrees/one') && !text.includes('/repo'), text)
     assert.ok(!text.includes('\n'), text)
     const colored = formatQuitReleasePlan(plans, tty)
-    assert.ok(colored.includes('\x1b[31m'), colored)
+    assert.equal(
+      colored,
+      '\x1b[1mRelease 1 task (2 managed worktrees, 1 pre-existing checkout, 1 task artifact directory)?\x1b[0m'
+    )
   }
 )
 

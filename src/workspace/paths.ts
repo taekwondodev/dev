@@ -6,7 +6,8 @@ import { blocked, invalid } from './domain.ts'
 import { lstatIfExists } from './platform.ts'
 import { errorText, systemErrorName } from '../core/error-text.ts'
 import { native } from '../core/native.ts'
-import { gitResult } from './git.ts'
+import { gitResult, resolveGitDirs } from './git.ts'
+import { MAX_PACKED_REFS_BYTES, readDirectHead, readSmallRegularFile } from './git-metadata.ts'
 
 export {
   canonicalConversationFile,
@@ -55,7 +56,27 @@ interface GitCheckoutIdentity {
   readonly toplevel: string
 }
 
+const isTrustedFastGitCheckout = (gitAdminPath: string, commonPath: string): boolean => {
+  if (readDirectHead(gitAdminPath) === undefined) return false
+  if (lstatIfExists(join(commonPath, 'objects'))?.isDirectory() !== true) return false
+  if (lstatIfExists(join(commonPath, 'refs'))?.isDirectory() !== true) return false
+  const config = readSmallRegularFile(join(commonPath, 'config'), MAX_PACKED_REFS_BYTES)
+  if (config.kind !== 'ok') return false
+  return !/bare|worktree|\[include/i.test(config.content)
+}
+
 const gitCheckoutIdentity = (checkout: string): GitCheckoutIdentity => {
+  const dirs = resolveGitDirs(checkout)
+  if (dirs !== undefined && isTrustedFastGitCheckout(dirs.gitAdminPath, dirs.commonPath)) {
+    try {
+      const info = statSync(dirs.commonPath, { bigint: true })
+      return {
+        dev: BigInt.asUintN(32, info.dev),
+        ino: info.ino,
+        toplevel: realpathSync.native(checkout),
+      }
+    } catch {}
+  }
   const git = gitResult(checkout, [
     'rev-parse',
     '--path-format=absolute',

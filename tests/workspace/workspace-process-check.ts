@@ -221,6 +221,15 @@ try {
               message.includes('remove or move that .git entry, or write a path outside it')
             )
           })
+          await mkdir(join(stray, '.git', 'objects'), { recursive: true })
+          await writeFile(join(stray, '.git', 'HEAD'), 'ref: refs/heads/main\n')
+          await assert.rejects(validatePath(join(stray, 'file.txt')), error => {
+            const message = String((error as Error).message)
+            return (
+              message.includes(`unrecognized .git entry (${stray})`) &&
+              message.includes('remove or move that .git entry, or write a path outside it')
+            )
+          })
         }
         const nestedClone = join(cwd, 'nested-clone')
         await exec('git', ['init', '--quiet', nestedClone])

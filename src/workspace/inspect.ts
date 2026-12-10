@@ -18,6 +18,7 @@ import {
   isActiveUse,
   matchesVerifiedConfigStamp,
   openOperations,
+  rememberConfigStamp,
   type OperationRecord,
   type ReleaseOperationRecord,
   type ReservationRecord,
@@ -276,7 +277,9 @@ const resolveRepositoryForCwd = (
       }
     } catch {}
   }
-  return authority.findRepository(canonicalGitWorkspace(cwd))
+  const git = canonicalGitWorkspace(cwd)
+  rememberConfigStamp(git)
+  return authority.findRepository(git)
 }
 
 export const inspectWorkspaces = (

@@ -16,9 +16,11 @@ import {
   readSync,
   realpathSync,
   rmdirSync,
+  type Dirent,
 } from 'node:fs'
 import type { DatabaseSync } from 'node:sqlite'
-import { basename, dirname, join, resolve } from 'node:path'
+import { availableParallelism } from 'node:os'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
 import { native } from '../core/native.ts'
@@ -63,15 +65,19 @@ import {
 } from './domain.ts'
 import { taskArtifactsPath } from './authority-root.ts'
 import {
+  createGitObservationCache,
   deriveTarget,
   describeTarget,
   recordedTarget,
   integrationFacts,
   readInventory,
+  readInventoryAsync,
   readPreExistingResidue,
+  readPreExistingResidueAsync,
   verifyInventory,
   type CheckoutResidue,
   type GitHubReader,
+  type GitObservationCache,
   type Inventory,
   type InventoryVerdict,
   type Siblings,
@@ -88,6 +94,7 @@ import {
 } from './gates.ts'
 import {
   ancestry,
+  ancestryAsync,
   canonicalGitWorkspace,
   registeredWorktrees,
   removeWorktree,
@@ -203,7 +210,44 @@ const inspectAdminLink = (workspace: Worktree): AdminLink => {
     return { unreadable: errorText(cause) }
   }
 }
+const listedDirect = (workspace: Worktree): boolean | undefined => {
+  if (workspace.path === dirname(workspace.commonPath)) return undefined
+  try {
+    if (!lstatSync(workspace.commonPath).isDirectory()) return undefined
+    if (!lstatSync(join(workspace.commonPath, 'HEAD')).isFile()) return undefined
+    if (!lstatSync(join(workspace.commonPath, 'objects')).isDirectory()) return undefined
+  } catch {
+    return undefined
+  }
+  const worktreesDir = join(workspace.commonPath, 'worktrees')
+  let entries: readonly Dirent[]
+  try {
+    if (!lstatSync(worktreesDir).isDirectory()) return undefined
+    entries = readdirSync(worktreesDir, { withFileTypes: true })
+  } catch (cause) {
+    return hasErrorCode(cause, 'ENOENT') ? false : undefined
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) return undefined
+    let gitdir: string
+    try {
+      gitdir = readRegularAdminText(join(worktreesDir, entry.name, 'gitdir')).trim()
+    } catch {
+      return undefined
+    }
+    if (gitdir.length === 0 || !isAbsolute(gitdir) || basename(gitdir) !== '.git') return undefined
+    const candidate = dirname(gitdir)
+    if (candidate === workspace.path) return true
+    try {
+      if (realpathSync.native(candidate) === workspace.path) return true
+    } catch {}
+  }
+  return false
+}
+
 const listed = (workspace: Worktree): boolean | undefined => {
+  const direct = listedDirect(workspace)
+  if (direct !== undefined) return direct
   try {
     return registeredWorktrees(workspace.commonPath).includes(workspace.path)
   } catch {
@@ -425,8 +469,32 @@ interface AssessmentContext {
   readonly sweptSiblings?: Map<WorkspaceId, SiblingsOf>
   readonly validatedWorkspaces?: Map<WorkspaceId, Identity>
   readonly conversationPresence?: Map<string, boolean>
+  readonly gitCache?: GitObservationCache
 }
 const AT_QUIT: AssessmentContext = { moment: 'quit' }
+const READ_CONCURRENCY = Math.max(1, Math.min(6, availableParallelism()))
+
+const mapBounded = async <T, R>(
+  items: readonly T[],
+  limit: number,
+  work: (item: T, index: number) => Promise<R>
+): Promise<readonly R[]> => {
+  if (items.length <= 1) return Promise.all(items.map(work))
+  const results = Array.from<R>({ length: items.length })
+  let next = 0
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      const index = next
+      if (index >= items.length) return
+      next += 1
+      const item = items[index]
+      if (item !== undefined) results[index] = await work(item, index)
+    }
+  }
+  const workers = Array.from({ length: Math.min(limit, items.length) }, worker)
+  await Promise.all(workers)
+  return results
+}
 
 const allocationOf = (
   db: DatabaseSync,
@@ -448,13 +516,34 @@ const allocationOf = (
 }
 
 const ownCommitsOf = (
+  commonPath: string,
   checkout: string,
   head: string | undefined,
-  base: string | undefined
+  base: string | undefined,
+  cache?: GitObservationCache
 ): boolean | undefined => {
   if (head === undefined || base === undefined) return undefined
   if (head === base) return false
-  const result = ancestry(checkout, head, base)
+  const result =
+    cache === undefined
+      ? ancestry(checkout, head, base)
+      : cache.ancestry(commonPath, checkout, head, base)
+  return typeof result === 'string' ? result === 'not-ancestor' : undefined
+}
+
+const ownCommitsOfAsync = async (
+  commonPath: string,
+  checkout: string,
+  head: string | undefined,
+  base: string | undefined,
+  cache?: GitObservationCache
+): Promise<boolean | undefined> => {
+  if (head === undefined || base === undefined) return undefined
+  if (head === base) return false
+  const result =
+    cache === undefined
+      ? await ancestryAsync(checkout, head, base)
+      : await cache.ancestryAsync(commonPath, checkout, head, base)
   return typeof result === 'string' ? result === 'not-ancestor' : undefined
 }
 
@@ -469,7 +558,30 @@ const isStaged = (value: Assessed | Staged): value is Staged => 'integrate' in v
 const transitionName = (operation: { readonly kind: string }): string =>
   operation.kind === 'allocation' ? 'Worktree creation' : 'Checkout switch'
 
-const stageWorkspace = (
+type PreparedStage =
+  | { readonly kind: 'done'; readonly assessed: Assessed }
+  | {
+      readonly kind: 'pre-existing'
+      readonly finish: (residueStatus: CheckoutResidue | undefined, error?: unknown) => Assessed
+    }
+  | {
+      readonly kind: 'managed'
+      readonly head: string | undefined
+      readonly base: string | undefined
+      readonly publications: ReturnType<typeof getPublications>
+      readonly finish: (
+        result:
+          | {
+              readonly ok: true
+              readonly branch: string | undefined
+              readonly ownCommits: boolean | undefined
+              readonly evidence: InventoryVerdict
+            }
+          | { readonly ok: false; readonly cause: unknown }
+      ) => Assessed | Staged
+    }
+
+const prepareWorkspaceStage = (
   authority: WorkspaceAuthority,
   db: DatabaseSync,
   repo: WorkspaceId,
@@ -478,10 +590,11 @@ const stageWorkspace = (
   readers: EvidenceReaders,
   context: AssessmentContext,
   siblings: () => Siblings
-): Assessed | Staged => {
+): PreparedStage => {
   const identity = assessIdentity(authority, workspace, context.validatedWorkspaces)
   const head =
     identity.kind === 'verified' && identity.git.head.length > 0 ? identity.git.head : undefined
+  if (head !== undefined) context.gitCache?.markCommitPresent(workspace.commonPath, head)
   const open = openOperations(db, workspace.id)
   const unresolvedTransitions = open.filter(
     operation => operation.kind !== 'release' && operation.phase !== 'intent'
@@ -574,73 +687,92 @@ const stageWorkspace = (
   )
   const doNotRetry = unfinished.length > 0 ? [DO_NOT_RETRY] : []
   if (identity.kind === 'unverifiable')
-    return shape({
-      reasons: [identity.reason, ...unfinished, ...uses.reasons],
-      nextActions: [...doNotRetry, clear(reservation.taskId)],
-    })
+    return {
+      kind: 'done',
+      assessed: shape({
+        reasons: [identity.reason, ...unfinished, ...uses.reasons],
+        nextActions: [...doNotRetry, clear(reservation.taskId)],
+      }),
+    }
   if (unfinished.length > 0)
-    return shape({
-      reasons: [...unfinished, ...uses.reasons],
-      nextActions: [...doNotRetry, clear(reservation.taskId)],
-    })
+    return {
+      kind: 'done',
+      assessed: shape({
+        reasons: [...unfinished, ...uses.reasons],
+        nextActions: [...doNotRetry, clear(reservation.taskId)],
+      }),
+    }
   if (identity.kind === 'absent')
-    return shape({
-      reasons: [`The managed worktree directory is absent: ${workspace.path}`, ...uses.reasons],
-      nextActions: [clear(reservation.taskId)],
-    })
+    return {
+      kind: 'done',
+      assessed: shape({
+        reasons: [`The managed worktree directory is absent: ${workspace.path}`, ...uses.reasons],
+        nextActions: [clear(reservation.taskId)],
+      }),
+    }
   if (factsBase.excluded)
-    return shape({
-      reasons: [...uses.reasons, 'Excluded from this automatic cleanup.'],
-      nextActions: uses.inUse ? uses.nextActions : [clear(reservation.taskId)],
-    })
+    return {
+      kind: 'done',
+      assessed: shape({
+        reasons: [...uses.reasons, 'Excluded from this automatic cleanup.'],
+        nextActions: uses.inUse ? uses.nextActions : [clear(reservation.taskId)],
+      }),
+    }
   if (workspace.origin === 'pre-existing') {
     if (uses.inUse)
-      return shape({
-        reasons: uses.reasons,
-        nextActions: uses.nextActions,
-      })
+      return {
+        kind: 'done',
+        assessed: shape({
+          reasons: uses.reasons,
+          nextActions: uses.nextActions,
+        }),
+      }
     if (factsBase.releaseReview) {
       const completion = decideCompletion(factsBase)
-      return shape({
-        reasons: [
-          ...uses.reasons,
-          'Releasing a pre-existing checkout keeps its files and commits untouched.',
-          completion.reason,
-        ],
-        nextActions: retainedActions(completion, reservation.taskId),
-        residual: residualOf(undefined, head),
-        completion,
-      })
+      return {
+        kind: 'done',
+        assessed: shape({
+          reasons: [
+            ...uses.reasons,
+            'Releasing a pre-existing checkout keeps its files and commits untouched.',
+            completion.reason,
+          ],
+          nextActions: retainedActions(completion, reservation.taskId),
+          residual: residualOf(undefined, head),
+          completion,
+        }),
+      }
     }
-    let residueStatus: CheckoutResidue | undefined
-    const reasons = [...uses.reasons]
-    try {
-      residueStatus = readPreExistingResidue(workspace.path, workspace.commonPath)
-    } catch (cause) {
-      reasons.push(`Could not read checkout changes: ${errorText(cause)}`)
+    return {
+      kind: 'pre-existing',
+      finish: (residueStatus, cause) => {
+        const reasons = [...uses.reasons]
+        if (cause !== undefined)
+          reasons.push(`Could not read checkout changes: ${errorText(cause)}`)
+        const completion = decideCompletion({
+          ...factsBase,
+          ...(residueStatus === undefined ? {} : { residue: residueOf(residueStatus) }),
+        })
+        const residual = residualOf(residueStatus, head)
+        return shape({
+          reasons: [
+            ...reasons,
+            'Releasing a pre-existing checkout keeps its files and commits untouched.',
+            completion.reason,
+          ],
+          nextActions:
+            completion.kind === 'finished'
+              ? [
+                  instruction(
+                    'At quit, dev frees this checkout for other work; files and commits stay.'
+                  ),
+                ]
+              : retainedActions(completion, reservation.taskId),
+          residual,
+          completion,
+        })
+      },
     }
-    const completion = decideCompletion({
-      ...factsBase,
-      ...(residueStatus === undefined ? {} : { residue: residueOf(residueStatus) }),
-    })
-    const residual = residualOf(residueStatus, head)
-    return shape({
-      reasons: [
-        ...reasons,
-        'Releasing a pre-existing checkout keeps its files and commits untouched.',
-        completion.reason,
-      ],
-      nextActions:
-        completion.kind === 'finished'
-          ? [
-              instruction(
-                'At quit, dev frees this checkout for other work; files and commits stay.'
-              ),
-            ]
-          : retainedActions(completion, reservation.taskId),
-      residual,
-      completion,
-    })
   }
   if (context.forSweep === true && uses.inUse) {
     let branch: string | undefined
@@ -649,134 +781,243 @@ const stageWorkspace = (
     } catch {
       branch = undefined
     }
-    return shape({
-      reasons: uses.reasons,
-      nextActions: uses.nextActions,
-      completion: decideCompletion({ ...factsBase, branch }),
-    })
+    return {
+      kind: 'done',
+      assessed: shape({
+        reasons: uses.reasons,
+        nextActions: uses.nextActions,
+        completion: decideCompletion({ ...factsBase, branch }),
+      }),
+    }
   }
-  let evidence: InventoryVerdict
-  let branch: string | undefined
-  let ownCommits: boolean | undefined
   const publications = getPublications(db, reservation.taskId).filter(
     reference =>
       reference.root === 'workspace' &&
       (reference.workspaceId === undefined || reference.workspaceId === workspace.id)
   )
   const override = getTask(db, reservation.taskId)?.target
-  try {
-    branch = symbolicBranch(workspace.path, workspace.gitAdminPath)
-    ownCommits = ownCommitsOf(workspace.path, head, allocation.base)
-    evidence = verifyInventory(
-      workspace.path,
-      publications,
-      readInventory(workspace.path, head, workspace.commonPath)
-    )
-  } catch (cause) {
-    return shape({
-      reasons: [...uses.reasons, `Evidence could not be read: ${errorText(cause)}`],
-      nextActions: [
-        instruction('Fix the reported read failure and check again.'),
-        clear(reservation.taskId),
-      ],
-    })
-  }
-  const residue = residueOf(evidence.inventory, evidence.unpublished)
-  const complete = (): Assessed => {
-    const completionRole = roleOf({
-      origin: workspace.origin,
-      branch,
-      allocation: allocation.reason,
-    })
-    const branchWithoutCommits = completionRole === 'branch' && ownCommits === false
-    const willDerive =
-      !uses.inUse &&
-      needsIntegration(residue, ownCommits) &&
-      !(context.forSweep === true && branchWithoutCommits)
-    let target: TargetView
-    let integration: IntegrationFacts = integrationUnknown('Integration is not needed here.')
-    if (willDerive) {
-      const derived = deriveTarget(readers.github, workspace.path, override, branch)
-      target = describeTarget(derived)
-      if (derived.source === 'none') integration = integrationUnknown(derived.reason)
-      else if (!branchWithoutCommits)
-        try {
-          integration = integrationFacts(readers.github, workspace.path, {
-            target: derived.target,
-            completionRole,
-            head,
-            base: allocation.base,
-            allocatedAt: allocation.allocatedAt,
-            siblings: derived.target.kind === 'github' ? siblings() : { heads: [], unknown: [] },
-          })
-        } catch (cause) {
-          integration = integrationUnknown(`Integration could not be read: ${errorText(cause)}`)
-        }
-    } else {
-      target =
-        recordedTarget(workspace.path, override, branch) ??
-        (uses.inUse
-          ? {
-              source: 'not-assessed',
-              description: 'Dev checks the destination branch once the checkout is idle.',
-            }
-          : {
-              source: 'not-needed',
-              description: 'No changes or commits to land; no destination needed.',
-            })
-    }
-    const completion = decideCompletion({
-      ...factsBase,
-      branch,
-      residue,
-      ownCommits,
-      integration,
-    })
-    const common = {
-      evidence,
-      residual: residualOf(evidence.inventory, head),
-      completion,
-      target,
-    }
-    if (uses.inUse)
-      return shape({
-        ...common,
-        reasons: uses.reasons,
-        nextActions: uses.nextActions,
-      })
-    if (evidence.verdict !== 'valid')
-      return shape(
-        {
-          ...common,
-          reasons: [...uses.reasons, ...evidence.reasons, completion.reason],
+  return {
+    kind: 'managed',
+    head,
+    base: allocation.base,
+    publications,
+    finish: readResult => {
+      if (!readResult.ok)
+        return shape({
+          reasons: [...uses.reasons, `Evidence could not be read: ${errorText(readResult.cause)}`],
           nextActions: [
-            instruction(
-              evidence.verdict === 'invalid'
-                ? 'Resolve each blocker (publish the selected artifact again, resolve the conflict or remove the nested repository), then check again.'
-                : 'Fix unreadable or unsupported files, then check again. Dev will not delete what it cannot inspect.'
-            ),
+            instruction('Fix the reported read failure and check again.'),
             clear(reservation.taskId),
           ],
-        },
-        evidence.reasons
-      )
-    if (completion.kind === 'finished')
-      return shape({
-        ...common,
-        reasons: [
-          ...uses.reasons,
-          completion.reason,
-          'Eligible for cleanup; nothing removed. Dev checks again before removal.',
-        ],
-        nextActions: [instruction('Dev checks again at quit or before making another worktree.')],
-      })
-    return shape({
-      ...common,
-      reasons: [...uses.reasons, completion.reason],
-      nextActions: retainedActions(completion, reservation.taskId),
-    })
+        })
+      const { branch, ownCommits, evidence } = readResult
+      const residue = residueOf(evidence.inventory, evidence.unpublished)
+      const complete = (): Assessed => {
+        const completionRole = roleOf({
+          origin: workspace.origin,
+          branch,
+          allocation: allocation.reason,
+        })
+        const branchWithoutCommits = completionRole === 'branch' && ownCommits === false
+        const willDerive =
+          !uses.inUse &&
+          needsIntegration(residue, ownCommits) &&
+          !(context.forSweep === true && branchWithoutCommits)
+        let target: TargetView
+        let integration: IntegrationFacts = integrationUnknown('Integration is not needed here.')
+        if (willDerive) {
+          const derived = deriveTarget(
+            readers.github,
+            workspace.path,
+            override,
+            branch,
+            workspace.commonPath,
+            context.gitCache
+          )
+          target = describeTarget(derived)
+          if (derived.source === 'none') integration = integrationUnknown(derived.reason)
+          else if (!branchWithoutCommits)
+            try {
+              integration = integrationFacts(readers.github, workspace.path, {
+                target: derived.target,
+                completionRole,
+                clean: residue.tracked === 0 && residue.untracked === 0,
+                skipUnusedProofs: true,
+                commonPath: workspace.commonPath,
+                cache: context.gitCache,
+                head,
+                base: allocation.base,
+                allocatedAt: allocation.allocatedAt,
+                siblings:
+                  derived.target.kind === 'github' ? siblings() : { heads: [], unknown: [] },
+              })
+            } catch (cause) {
+              integration = integrationUnknown(`Integration could not be read: ${errorText(cause)}`)
+            }
+        } else {
+          target =
+            recordedTarget(workspace.path, override, branch) ??
+            (uses.inUse
+              ? {
+                  source: 'not-assessed',
+                  description: 'Dev checks the destination branch once the checkout is idle.',
+                }
+              : {
+                  source: 'not-needed',
+                  description: 'No changes or commits to land; no destination needed.',
+                })
+        }
+        const completion = decideCompletion({
+          ...factsBase,
+          branch,
+          residue,
+          ownCommits,
+          integration,
+        })
+        const common = {
+          evidence,
+          residual: residualOf(evidence.inventory, head),
+          completion,
+          target,
+        }
+        if (uses.inUse)
+          return shape({
+            ...common,
+            reasons: uses.reasons,
+            nextActions: uses.nextActions,
+          })
+        if (evidence.verdict !== 'valid')
+          return shape(
+            {
+              ...common,
+              reasons: [...uses.reasons, ...evidence.reasons, completion.reason],
+              nextActions: [
+                instruction(
+                  evidence.verdict === 'invalid'
+                    ? 'Resolve each blocker (publish the selected artifact again, resolve the conflict or remove the nested repository), then check again.'
+                    : 'Fix unreadable or unsupported files, then check again. Dev will not delete what it cannot inspect.'
+                ),
+                clear(reservation.taskId),
+              ],
+            },
+            evidence.reasons
+          )
+        if (completion.kind === 'finished')
+          return shape({
+            ...common,
+            reasons: [
+              ...uses.reasons,
+              completion.reason,
+              'Eligible for cleanup; nothing removed. Dev checks again before removal.',
+            ],
+            nextActions: [
+              instruction('Dev checks again at quit or before making another worktree.'),
+            ],
+          })
+        return shape({
+          ...common,
+          reasons: [...uses.reasons, completion.reason],
+          nextActions: retainedActions(completion, reservation.taskId),
+        })
+      }
+      return { integrate: complete }
+    },
   }
-  return { integrate: complete }
+}
+
+const stageWorkspace = (
+  authority: WorkspaceAuthority,
+  db: DatabaseSync,
+  repo: WorkspaceId,
+  reservation: ReservationRecord,
+  workspace: WorkspaceRecord,
+  readers: EvidenceReaders,
+  context: AssessmentContext,
+  siblings: () => Siblings
+): Assessed | Staged => {
+  const prepared = prepareWorkspaceStage(
+    authority,
+    db,
+    repo,
+    reservation,
+    workspace,
+    readers,
+    context,
+    siblings
+  )
+  if (prepared.kind === 'done') return prepared.assessed
+  if (prepared.kind === 'pre-existing') {
+    try {
+      return prepared.finish(
+        readPreExistingResidue(workspace.path, workspace.commonPath, {
+          gitAdminPath: workspace.gitAdminPath,
+          objectFormat: workspace.objectFormat,
+        })
+      )
+    } catch (cause) {
+      return prepared.finish(undefined, cause)
+    }
+  }
+  try {
+    const branch = symbolicBranch(workspace.path, workspace.gitAdminPath)
+    const ownCommits = ownCommitsOf(
+      workspace.commonPath,
+      workspace.path,
+      prepared.head,
+      prepared.base,
+      context.gitCache
+    )
+    const evidence = verifyInventory(
+      workspace.path,
+      prepared.publications,
+      readInventory(workspace.path, prepared.head, workspace.commonPath, {
+        gitAdminPath: workspace.gitAdminPath,
+        objectFormat: workspace.objectFormat,
+      })
+    )
+    return prepared.finish({ ok: true, branch, ownCommits, evidence })
+  } catch (cause) {
+    return prepared.finish({ ok: false, cause })
+  }
+}
+
+const completePreparedStageAsync = async (
+  workspace: WorkspaceRecord,
+  prepared: PreparedStage,
+  context: AssessmentContext
+): Promise<Assessed | Staged> => {
+  if (prepared.kind === 'done') return prepared.assessed
+  if (prepared.kind === 'pre-existing') {
+    try {
+      const residue = await readPreExistingResidueAsync(workspace.path, workspace.commonPath, {
+        gitAdminPath: workspace.gitAdminPath,
+        objectFormat: workspace.objectFormat,
+      })
+      return prepared.finish(residue)
+    } catch (cause) {
+      return prepared.finish(undefined, cause)
+    }
+  }
+  try {
+    const branch = symbolicBranch(workspace.path, workspace.gitAdminPath)
+    const [ownCommits, inventory] = await Promise.all([
+      ownCommitsOfAsync(
+        workspace.commonPath,
+        workspace.path,
+        prepared.head,
+        prepared.base,
+        context.gitCache
+      ),
+      readInventoryAsync(workspace.path, prepared.head, workspace.commonPath, {
+        gitAdminPath: workspace.gitAdminPath,
+        objectFormat: workspace.objectFormat,
+      }),
+    ])
+    const evidence = verifyInventory(workspace.path, prepared.publications, inventory)
+    return prepared.finish({ ok: true, branch, ownCommits, evidence })
+  } catch (cause) {
+    return prepared.finish({ ok: false, cause })
+  }
 }
 
 const assessWorkspace = (...input: Parameters<typeof stageWorkspace>): Assessed => {
@@ -790,8 +1031,19 @@ type Sibling =
   | { readonly kind: 'unknown'; readonly reason: string }
 const NO_SIBLING: Sibling = { kind: 'none' }
 
-const siblingAt = (db: DatabaseSync, workspace: WorkspaceRecord, head: string): Sibling => {
-  const own = ownCommitsOf(workspace.commonPath, head, allocationOf(db, workspace).base)
+const siblingAt = (
+  db: DatabaseSync,
+  workspace: WorkspaceRecord,
+  head: string,
+  gitCache?: GitObservationCache
+): Sibling => {
+  const own = ownCommitsOf(
+    workspace.commonPath,
+    workspace.commonPath,
+    head,
+    allocationOf(db, workspace).base,
+    gitCache
+  )
   if (own === undefined)
     return {
       kind: 'unknown',
@@ -803,13 +1055,16 @@ const liveSibling = (
   authority: WorkspaceAuthority,
   db: DatabaseSync,
   workspace: WorkspaceRecord,
-  cache?: Map<WorkspaceId, Identity>
+  cache?: Map<WorkspaceId, Identity>,
+  gitCache?: GitObservationCache
 ): Sibling => {
   if (workspace.origin !== 'managed') return NO_SIBLING
   const cached = cache?.get(workspace.id)
   if (cached !== undefined) {
     if (cached.kind === 'verified')
-      return cached.git.head.length > 0 ? siblingAt(db, workspace, cached.git.head) : NO_SIBLING
+      return cached.git.head.length > 0
+        ? siblingAt(db, workspace, cached.git.head, gitCache)
+        : NO_SIBLING
     return {
       kind: 'unknown',
       reason: `Could not read HEAD of checkout ${workspace.id}; dev skipped its PRs: ${cached.kind === 'unverifiable' ? cached.reason : `The managed worktree directory is absent: ${workspace.path}`}`,
@@ -826,11 +1081,13 @@ const liveSibling = (
     }
   }
   const { head } = validated
-  return head.length > 0 ? siblingAt(db, workspace, head) : NO_SIBLING
+  if (head.length > 0) gitCache?.markCommitPresent(workspace.commonPath, head)
+  return head.length > 0 ? siblingAt(db, workspace, head, gitCache) : NO_SIBLING
 }
 const removedSiblings = (
   authority: WorkspaceAuthority,
-  taskId: WorkspaceId
+  taskId: WorkspaceId,
+  gitCache?: GitObservationCache
 ): readonly Sibling[] => {
   const indexed = authority.repositoriesForTask(taskId)
   const repositories =
@@ -840,7 +1097,9 @@ const removedSiblings = (
       confirmedReleases(db, taskId).flatMap(operation => {
         if (operation.effect !== 'remove-worktree' || operation.head === undefined) return []
         const workspace = getWorkspace(db, operation.workspaceId)
-        return workspace?.origin === 'managed' ? [siblingAt(db, workspace, operation.head)] : []
+        return workspace?.origin === 'managed'
+          ? [siblingAt(db, workspace, operation.head, gitCache)]
+          : []
       })
     )
   )
@@ -856,7 +1115,13 @@ const taskSiblings = (
   if (swept !== undefined) return swept
   let loaded: SiblingsOf | undefined
   const lazy: SiblingsOf = workspaceId => {
-    loaded ??= readTaskSiblings(authority, taskId, entries(), context.validatedWorkspaces)
+    loaded ??= readTaskSiblings(
+      authority,
+      taskId,
+      entries(),
+      context.validatedWorkspaces,
+      context.gitCache
+    )
     return loaded(workspaceId)
   }
   context.sweptSiblings?.set(taskId, lazy)
@@ -866,7 +1131,8 @@ const readTaskSiblings = (
   authority: WorkspaceAuthority,
   taskId: WorkspaceId,
   entries: ReturnType<typeof taskWorkspaces>,
-  validatedWorkspaces?: Map<WorkspaceId, Identity>
+  validatedWorkspaces?: Map<WorkspaceId, Identity>,
+  gitCache?: GitObservationCache
 ): SiblingsOf => {
   const liveCache = new Map<WorkspaceId, Sibling>()
   let removed: readonly Sibling[] | undefined
@@ -877,13 +1143,13 @@ const readTaskSiblings = (
       let sibling = liveCache.get(workspace.id)
       if (sibling === undefined) {
         sibling = inDb(authority, repo, db =>
-          liveSibling(authority, db, workspace, validatedWorkspaces)
+          liveSibling(authority, db, workspace, validatedWorkspaces, gitCache)
         )
         liveCache.set(workspace.id, sibling)
       }
       siblings.push(sibling)
     }
-    removed ??= removedSiblings(authority, taskId)
+    removed ??= removedSiblings(authority, taskId, gitCache)
     siblings.push(...removed)
     return {
       heads: [
@@ -939,19 +1205,25 @@ const assessTaskAtClose = (
 ): Promise<readonly Assessed[]> => {
   const entries = taskWorkspaces(authority, taskId)
   const siblingsFor = taskSiblings(authority, taskId, () => entries, context)
-  return Promise.all(
-    entries.map(async ({ repo, reservation, workspace }) => {
-      const { evidence, staged } = inDb(authority, repo, db => ({
-        evidence: prefetchEvidence(readers, getTask(db, reservation.taskId)?.target),
-        staged: stageWorkspace(authority, db, repo, reservation, workspace, readers, context, () =>
-          siblingsFor(workspace.id)
-        ),
-      }))
-      if (!isStaged(staged)) return staged
-      await evidence
-      return staged.integrate()
-    })
-  )
+  return mapBounded(entries, READ_CONCURRENCY, async ({ repo, reservation, workspace }) => {
+    const { evidence, prepared } = inDb(authority, repo, db => ({
+      evidence: prefetchEvidence(readers, getTask(db, reservation.taskId)?.target),
+      prepared: prepareWorkspaceStage(
+        authority,
+        db,
+        repo,
+        reservation,
+        workspace,
+        readers,
+        context,
+        () => siblingsFor(workspace.id)
+      ),
+    }))
+    const staged = await completePreparedStageAsync(workspace, prepared, context)
+    if (!isStaged(staged)) return staged
+    await evidence
+    return staged.integrate()
+  })
 }
 
 export const checkTask = (
@@ -964,7 +1236,23 @@ export const checkTask = (
   return assessTask(authority, taskId, readers, {
     ...AT_QUIT,
     ...(own === undefined ? {} : { own }),
+    gitCache: createGitObservationCache(),
   }).map(({ assessment }) => assessment)
+}
+
+export const checkTaskAsync = async (
+  authority: WorkspaceAuthority,
+  taskId: WorkspaceId,
+  readers: EvidenceReaders,
+  own?: OwnConversation
+): Promise<readonly WorkspaceAssessment[]> => {
+  if (authority.existingNamespaceId() === undefined) return []
+  const assessed = await assessTaskAtClose(authority, taskId, readers, {
+    ...AT_QUIT,
+    ...(own === undefined ? {} : { own }),
+    gitCache: createGitObservationCache(),
+  })
+  return assessed.map(({ assessment }) => assessment)
 }
 
 const save = (
@@ -1130,6 +1418,7 @@ const attemptUnderGates = (
     ...(context.own === undefined ? {} : { own: context.own }),
     ...(context.excluded === undefined ? {} : { excluded: context.excluded }),
     ...(context.sweptSiblings === undefined ? {} : { sweptSiblings: context.sweptSiblings }),
+    ...(context.gitCache === undefined ? {} : { gitCache: context.gitCache.withoutRemotes() }),
   }
   const fresh = inDb(authority, repo, db => {
     const workspace = getWorkspace(db, workspaceId)
@@ -1869,6 +2158,7 @@ const startSweep = (
     sweptSiblings: new Map(),
     validatedWorkspaces: new Map(),
     conversationPresence: new Map(),
+    gitCache: createGitObservationCache(),
   }
   const seconds = SWEEP_BUDGET_MS[input.moment] / 1000
   const hasExistingAuthority = authority.existingNamespaceId() !== undefined

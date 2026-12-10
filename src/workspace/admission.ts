@@ -52,8 +52,14 @@ import {
   type WriterAdmission,
 } from './domain.ts'
 import { acquirePathGates, releaseGates, type PathGates } from './gates.ts'
-import { canonicalGitWorkspace, changedFileCount, hasNoCommits, type GitWorkspace } from './git.ts'
-import { lastUsedAt, repositoryHeads, workspaceStanding } from './inspect.ts'
+import {
+  canonicalGitWorkspace,
+  changedFileCount,
+  checkoutHead,
+  hasNoCommits,
+  type GitWorkspace,
+} from './git.ts'
+import { lastUsedAt, workspaceStanding } from './inspect.ts'
 import {
   assertDestinationUnchanged,
   assertNonAdministrativePath,
@@ -79,6 +85,7 @@ import {
   getActiveUseRows,
   hasForeignActiveWriter,
   openOperations,
+  rememberConfigStamp,
   assertWithinLiveInDb,
   type GitWorkspaceIdentity,
   type WorkspaceRecord,
@@ -306,12 +313,20 @@ const changedFilesIn = (checkout: string): number | undefined => {
   }
 }
 
+const checkoutHeadSafe = (checkoutPath: string, gitAdminPath: string) => {
+  try {
+    return checkoutHead(checkoutPath, gitAdminPath)
+  } catch {
+    return undefined
+  }
+}
+
 const describePausedTask = (
   source: CurrentSource,
   holder: ReservationRecord,
   uses: readonly UseRecord[]
 ): PausedTask => {
-  const head = repositoryHeads(source.git.commonPath).get(source.workspace.path)
+  const head = checkoutHeadSafe(source.workspace.path, source.workspace.gitAdminPath)
   const changedFiles = changedFilesIn(source.workspace.path)
   const usedAt = lastUsedAt(holder, uses)
   return {
@@ -694,6 +709,7 @@ const foreignSource = (authority: WorkspaceAuthority, cwd: string): WorkspaceSou
   let git: GitWorkspace
   try {
     git = canonicalGitWorkspace(cwd)
+    rememberConfigStamp(git)
   } catch (cause) {
     return invalid(
       `cwd is outside this checkout and not inside another Git checkout: ${cwd} (${errorText(cause)})`

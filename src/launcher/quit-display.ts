@@ -12,7 +12,6 @@ import type {
   WorkspaceReleaseResult,
   WorkspaceView,
 } from '../workspace/domain.ts'
-import { CHECKOUT_CONTENTS_UNREADABLE } from '../workspace/labels.ts'
 
 export interface TerminalStyle {
   readonly live: boolean
@@ -158,47 +157,21 @@ type WorkspaceRow = Extract<SweepRow, { readonly kind: 'workspace' }>
 type ReleaseOffer = 'together' | 'alone' | 'never'
 const OFFER_RANK: Record<ReleaseOffer, number> = { together: 0, alone: 1, never: 2 }
 
-const EARLIER_REMOVAL_UNFINISHED = 'An earlier removal did not finish.'
-
-const RETAINED_DISPLAY: Record<
-  RetainedReason,
-  { readonly offer: ReleaseOffer; readonly status: string }
-> = {
-  'identity-unverifiable': {
-    offer: 'together',
-    status: 'The checkout identity could not be verified.',
-  },
-  'transition-unresolved': {
-    offer: 'together',
-    status: 'A checkout transition has not finished.',
-  },
-  'release-review': { offer: 'together', status: EARLIER_REMOVAL_UNFINISHED },
-  excluded: {
-    offer: 'never',
-    status: 'The conversation allocating a worktree is working in the checkout.',
-  },
-  'use-unknown': { offer: 'alone', status: 'A checkout use is unresolved.' },
-  'use-abandoned': {
-    offer: 'alone',
-    status: 'A previous session ended without settling its checkout use.',
-  },
-  'use-live': { offer: 'never', status: 'A session or process is still using the checkout.' },
-  'directory-missing': {
-    offer: 'together',
-    status: 'The worktree directory is missing, but the task still keeps it.',
-  },
-  'residue-unreadable': { offer: 'together', status: CHECKOUT_CONTENTS_UNREADABLE },
-  'checkout-modified': { offer: 'together', status: 'The checkout has uncommitted changes.' },
-  skipped: { offer: 'never', status: 'The checkout was excluded from this cleanup.' },
-  'no-commits': { offer: 'together', status: 'The checkout has no commits proving delivery.' },
-  'integration-unknown': {
-    offer: 'together',
-    status: 'Integration could not be assessed with the available evidence.',
-  },
-  'not-integrated': {
-    offer: 'together',
-    status: 'Delivery to the destination branch could not be verified.',
-  },
+const RETAINED_OFFER: Record<RetainedReason, ReleaseOffer> = {
+  'identity-unverifiable': 'together',
+  'transition-unresolved': 'together',
+  'release-review': 'together',
+  excluded: 'never',
+  'use-unknown': 'alone',
+  'use-abandoned': 'alone',
+  'use-live': 'never',
+  'directory-missing': 'together',
+  'residue-unreadable': 'together',
+  'checkout-modified': 'together',
+  skipped: 'never',
+  'no-commits': 'together',
+  'integration-unknown': 'together',
+  'not-integrated': 'together',
 }
 
 const isDone = (row: { readonly outcome: string }): boolean =>
@@ -209,7 +182,7 @@ const workspaceRows = (receipt: SweepReceipt): readonly WorkspaceRow[] =>
 
 const offerOf = (row: WorkspaceRow): ReleaseOffer => {
   if (row.outcome === 'review-required') return 'together'
-  return row.verdict.kind === 'retained' ? RETAINED_DISPLAY[row.verdict.retained].offer : 'never'
+  return row.verdict.kind === 'retained' ? RETAINED_OFFER[row.verdict.retained] : 'never'
 }
 
 const tasksInUse = (receipt: SweepReceipt): ReadonlySet<WorkspaceId> =>
@@ -250,13 +223,6 @@ export const tasksToRelease = (receipt: SweepReceipt): readonly WorkspaceId[] =>
 export const tasksToConfirm = (receipt: SweepReceipt): readonly WorkspaceId[] =>
   tasksOffered(receipt, 'alone')
 
-const statusOf = (row: WorkspaceRow): string => {
-  if (row.verdict.kind === 'retained') return RETAINED_DISPLAY[row.verdict.retained].status
-  return row.outcome === 'review-required'
-    ? EARLIER_REMOVAL_UNFINISHED
-    : 'A cleanup guard blocked removal after completion was verified.'
-}
-
 export const commandStatus = (style: TerminalStyle, command: string, status: string): string =>
   `${paint(style, 'warn', command)}  ${paint(style, 'dim', status)}`
 
@@ -293,23 +259,21 @@ export const formatQuitSummary = (
   return `${summary}${paint(style, 'dim', ` · ${seconds(elapsedMs)}`)}`
 }
 
+const uniqueTaskIds = (rows: readonly WorkspaceRow[]): readonly WorkspaceId[] => [
+  ...new Set(rows.map(row => row.taskId)),
+]
+
 export const formatQuitReceipt = (
   receipt: SweepReceipt,
   elapsedMs: number,
   style: TerminalStyle,
-  excluded: ReadonlyMap<WorkspaceId, string> = new Map()
+  excluded: ReadonlySet<WorkspaceId> = new Set()
 ): string => {
   const offered = new Set(tasksToRelease(receipt).filter(taskId => !excluded.has(taskId)))
   const remaining = remainingRows(receipt)
-  const blocks = (selected: readonly WorkspaceRow[]): readonly string[] =>
-    selected.map(row =>
-      commandStatus(
-        style,
-        `dev workspace release ${row.taskId}`,
-        excluded.get(row.taskId) ?? statusOf(row)
-      )
-    )
-  const unavailable = remaining.filter(row => !offered.has(row.taskId))
+  const releaseCommand = (taskId: WorkspaceId): string =>
+    paint(style, 'warn', `dev workspace release ${taskId}`)
+  const unavailable = uniqueTaskIds(remaining.filter(row => !offered.has(row.taskId)))
   const unassessed = receipt.rows.flatMap(row => {
     switch (row.kind) {
       case 'task-failure':
@@ -346,8 +310,10 @@ export const formatQuitReceipt = (
   })
   return [
     formatQuitSummary(receipt, elapsedMs, style),
-    ...blocks(remaining.filter(row => offered.has(row.taskId))),
-    ...blocks(unavailable).map(line => `${paint(style, 'dim', 'Not offered:')} ${line}`),
+    ...uniqueTaskIds(remaining.filter(row => offered.has(row.taskId))).map(releaseCommand),
+    ...unavailable.map(
+      taskId => `${paint(style, 'dim', 'Not offered:')} ${releaseCommand(taskId)}`
+    ),
     ...unassessed,
   ].join('\n')
 }
@@ -378,12 +344,11 @@ export interface TaskReleasePlan {
   readonly artifacts?: string
 }
 
-const releaseConsequences = (
+const releaseQuestion = (
   title: (scope: string) => string,
   views: readonly WorkspaceView[],
   artifacts: number,
-  style: TerminalStyle,
-  status: readonly string[] = []
+  style: TerminalStyle
 ): string => {
   const managed = views.filter(view => view.origin === 'managed').length
   const existing = views.length - managed
@@ -392,25 +357,7 @@ const releaseConsequences = (
     ...(existing === 0 ? [] : [count(existing, 'pre-existing checkout')]),
     ...(artifacts === 0 ? [] : [count(artifacts, 'task artifact directory')]),
   ].join(', ')
-  return [
-    paint(style, 'bold', title(scope)),
-    ...status.map(text => paint(style, 'dim', text)),
-    ...(managed === 0
-      ? []
-      : [
-          paint(
-            style,
-            'fail',
-            'This deletes the managed worktrees, including uncommitted changes and undelivered commits.'
-          ),
-        ]),
-    ...(existing === 0
-      ? []
-      : ['Pre-existing checkouts keep their files and commits; the task only stops keeping them.']),
-    ...(artifacts === 0
-      ? []
-      : [paint(style, 'fail', 'Task artifact directories are deleted with everything in them.')]),
-  ].join(' ')
+  return paint(style, 'bold', title(scope))
 }
 
 const artifactsOf = (plans: readonly TaskReleasePlan[]): number =>
@@ -420,30 +367,19 @@ export const formatQuitReleasePlan = (
   plans: readonly TaskReleasePlan[],
   style: TerminalStyle
 ): string =>
-  releaseConsequences(
+  releaseQuestion(
     scope => `Release ${count(plans.length, 'task')} (${scope})?`,
     plans.flatMap(plan => plan.views),
     artifactsOf(plans),
     style
   )
 
-export const formatQuitTaskReleasePlan = (
-  receipt: SweepReceipt,
-  plan: TaskReleasePlan,
-  style: TerminalStyle
-): string =>
-  releaseConsequences(
+export const formatQuitTaskReleasePlan = (plan: TaskReleasePlan, style: TerminalStyle): string =>
+  releaseQuestion(
     scope => `Release task ${plan.taskId} (${scope})?`,
     plan.views,
     artifactsOf([plan]),
-    style,
-    [
-      ...new Set(
-        remainingRows(receipt)
-          .filter(row => row.taskId === plan.taskId)
-          .map(statusOf)
-      ),
-    ]
+    style
   )
 
 export const formatQuitReleasePrompt = (style: TerminalStyle): string =>

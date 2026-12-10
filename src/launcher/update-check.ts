@@ -19,7 +19,7 @@ import * as Effect from 'effect/Effect'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
 import { INSTALLATION_ROOT } from '../core/installation-root.ts'
-import { gitArguments, gitdirPointer, gitEnvironment } from '../workspace/git-env.ts'
+import { gitArguments, gitdirPointer, gitEnvironment, gitExecutable } from '../workspace/git-env.ts'
 
 export const UPDATE_CHECK_FILE = 'update-check.json'
 export const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000
@@ -220,7 +220,7 @@ const runGitProbe = (
 ): Effect.Effect<{ readonly exitCode: number; readonly stdout: string }> =>
   Effect.callback(resume => {
     const child = execFile(
-      'git',
+      gitExecutable(),
       gitArguments(args),
       {
         cwd,

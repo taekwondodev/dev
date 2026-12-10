@@ -1,15 +1,7 @@
-import {
-  accessSync,
-  constants,
-  existsSync,
-  lstatSync,
-  realpathSync,
-  statSync,
-  type BigIntStats,
-} from 'node:fs'
+import { existsSync, lstatSync, realpathSync, type BigIntStats } from 'node:fs'
 import { execFile, spawnSync, type SpawnSyncReturns } from 'node:child_process'
 import { homedir } from 'node:os'
-import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
 import { errorText } from '../core/error-text.ts'
@@ -22,7 +14,19 @@ import {
   type IsolateTarget,
   type WorkspaceHead,
 } from './domain.ts'
-import { GIT_TIMEOUT_MS, gitArguments, gitEnvironment } from './git-env.ts'
+import {
+  GIT_TIMEOUT_MS,
+  PATH_GIT,
+  XCRUN_LAUNCHER,
+  gitArguments,
+  gitEnvironment,
+  gitExecutable,
+  resetIdentityGit,
+  resolveDirectIdentityGit,
+  selectedInEveryDirectory,
+  setResolvedIdentityGit,
+  type GitLauncher,
+} from './git-env.ts'
 import {
   BRANCH_PREFIX,
   MAX_PACKED_REFS_BYTES,
@@ -32,7 +36,13 @@ import {
   resolveGitDirs,
 } from './git-metadata.ts'
 
-export { GIT_TIMEOUT_MS, gitArguments, gitEnvironment } from './git-env.ts'
+export {
+  GIT_TIMEOUT_MS,
+  gitArguments,
+  gitEnvironment,
+  gitExecutable,
+  type GitLauncher,
+} from './git-env.ts'
 export {
   readDirectHead,
   readDirectHeadCommit,
@@ -58,15 +68,6 @@ export interface GitResult {
   readonly stdout: string
   readonly stderr: string
 }
-
-const PATH_GIT = 'git'
-
-export interface GitLauncher {
-  readonly git: string
-  readonly finder: string
-}
-
-const XCRUN_LAUNCHER: GitLauncher = { git: '/usr/bin/git', finder: '/usr/bin/xcrun' }
 
 const runGit = (
   executable: string,
@@ -94,43 +95,24 @@ const completed = (cwd: string, result: SpawnSyncReturns<string>): GitResult => 
   return { status: result.status, stdout: result.stdout, stderr: result.stderr }
 }
 
-let identityGit = PATH_GIT
-let identityPath: string | undefined
-let defaultResolutionStarted = false
-let defaultResolutionPath: string | undefined
-
-const resetIdentityGit = (): void => {
-  identityGit = PATH_GIT
-  identityPath = undefined
-}
-
-export const gitResult = (cwd: string, args: readonly string[], input?: string): GitResult => {
-  const executable = gitExecutable()
-  if (executable === PATH_GIT) return completed(cwd, runGit(PATH_GIT, cwd, args, input))
-  const result = runGit(executable, cwd, args, input)
-  if (result.error === undefined || existsSync(executable)) return completed(cwd, result)
-  resetIdentityGit()
-  return completed(cwd, runGit(PATH_GIT, cwd, args, input))
-}
-
-const selectedInEveryDirectory = (name: string): string | undefined => {
-  for (const directory of (process.env.PATH ?? '').split(delimiter)) {
-    if (!isAbsolute(directory)) return undefined
-    const candidate = join(directory, name)
-    try {
-      accessSync(candidate, constants.X_OK)
-      if (statSync(candidate).isFile()) return candidate
-    } catch {}
-  }
-  return undefined
-}
+let fallbackFinderStarted = false
+let fallbackFinderPath: string | undefined
+let fallbackFinderDeveloperDir: string | undefined
 
 export const resolveIdentityGit = (launcher: GitLauncher = XCRUN_LAUNCHER): void => {
   const currentPath = process.env.PATH
+  const currentDeveloperDir = process.env.DEVELOPER_DIR
   if (launcher === XCRUN_LAUNCHER) {
-    if (defaultResolutionStarted && defaultResolutionPath === currentPath) return
-    defaultResolutionStarted = true
-    defaultResolutionPath = currentPath
+    if (resolveDirectIdentityGit()) return
+    if (
+      fallbackFinderStarted &&
+      fallbackFinderPath === currentPath &&
+      fallbackFinderDeveloperDir === currentDeveloperDir
+    )
+      return
+    fallbackFinderStarted = true
+    fallbackFinderPath = currentPath
+    fallbackFinderDeveloperDir = currentDeveloperDir
   }
   if (selectedInEveryDirectory(PATH_GIT) !== launcher.git) return
   execFile(
@@ -143,52 +125,174 @@ export const resolveIdentityGit = (launcher: GitLauncher = XCRUN_LAUNCHER): void
         error === null &&
         isAbsolute(found) &&
         found !== launcher.git &&
-        process.env.PATH === currentPath
+        process.env.PATH === currentPath &&
+        process.env.DEVELOPER_DIR === currentDeveloperDir
       ) {
-        identityGit = found
-        identityPath = currentPath
+        setResolvedIdentityGit(found, currentPath, currentDeveloperDir)
       }
     }
   ).unref()
 }
 
-export const gitExecutable = (): string => {
-  if (identityGit !== PATH_GIT && process.env.PATH === identityPath) {
-    if (existsSync(identityGit)) return identityGit
+export const gitResult = (cwd: string, args: readonly string[], input?: string): GitResult => {
+  const executable = gitExecutable()
+  if (executable === PATH_GIT) return completed(cwd, runGit(PATH_GIT, cwd, args, input))
+  const result = runGit(executable, cwd, args, input)
+  if (result.error === undefined || existsSync(executable)) return completed(cwd, result)
+  resetIdentityGit()
+  return completed(cwd, runGit(PATH_GIT, cwd, args, input))
+}
+
+const runGitAsync = (
+  executable: string,
+  cwd: string,
+  args: readonly string[],
+  input?: string
+): Promise<
+  | { readonly kind: 'ok'; readonly result: GitResult }
+  | { readonly kind: 'error'; readonly error: Error }
+> =>
+  new Promise(resolveRun => {
+    const child = execFile(
+      executable,
+      gitArguments(args),
+      {
+        cwd,
+        encoding: 'utf8',
+        windowsHide: true,
+        maxBuffer: 64 * 1024 * 1024,
+        timeout: GIT_TIMEOUT_MS,
+        env: gitEnvironment(),
+      },
+      (error, stdout, stderr) => {
+        if (error === null) {
+          resolveRun({ kind: 'ok', result: { status: 0, stdout, stderr } })
+          return
+        }
+        if (
+          typeof error.code === 'number' &&
+          !error.killed &&
+          (error.signal === null || error.signal === undefined)
+        ) {
+          resolveRun({ kind: 'ok', result: { status: error.code, stdout, stderr } })
+          return
+        }
+        if (error.signal !== null && error.signal !== undefined && !error.killed) {
+          resolveRun({ kind: 'ok', result: { status: null, stdout, stderr } })
+          return
+        }
+        resolveRun({ kind: 'error', error })
+      }
+    )
+    if (input !== undefined) {
+      child.stdin?.on('error', () => undefined)
+      child.stdin?.end(input)
+    }
+  })
+
+export const gitResultAsync = async (
+  cwd: string,
+  args: readonly string[],
+  input?: string
+): Promise<GitResult> => {
+  const executable = gitExecutable()
+  const first = await runGitAsync(executable, cwd, args, input)
+  if (first.kind === 'ok') return first.result
+  if (executable !== PATH_GIT && !existsSync(executable)) {
     resetIdentityGit()
+    const retry = await runGitAsync(PATH_GIT, cwd, args, input)
+    if (retry.kind === 'ok') return retry.result
+    throw gitBlocked(
+      existsSync(cwd)
+        ? `Cannot run Git: ${retry.error.message}`
+        : `Directory does not exist: ${cwd}`
+    )
   }
-  return PATH_GIT
+  throw gitBlocked(
+    existsSync(cwd) ? `Cannot run Git: ${first.error.message}` : `Directory does not exist: ${cwd}`
+  )
 }
 
-const fileHasAttributeRules = (path: string): boolean => {
+const gitAsync = async (cwd: string, args: readonly string[], input?: string): Promise<string> =>
+  succeeded(args, await gitResultAsync(cwd, args, input))
+
+interface StampedProbeEntry {
+  readonly dev: bigint
+  readonly ino: bigint
+  readonly size: bigint
+  readonly mtimeNs: bigint
+  readonly ctimeNs: bigint
+  readonly result: boolean
+}
+
+const MAX_STAMPED_FILE_PROBES = 128
+const stampedFileProbes = new Map<string, StampedProbeEntry>()
+
+const probeRegularFileStamped = (
+  kind: 'attr' | 'non-diff' | 'config',
+  path: string,
+  inspect: (content: string) => boolean
+): boolean => {
+  let info: BigIntStats
+  try {
+    info = lstatSync(path, { bigint: true })
+  } catch (cause) {
+    if (typeof cause === 'object' && cause !== null && 'code' in cause && cause.code === 'ENOENT')
+      return false
+    return true
+  }
+  if (!info.isFile() || info.isSymbolicLink() || info.size > BigInt(MAX_PACKED_REFS_BYTES))
+    return true
+  const cacheKey = `${kind}\0${path}`
+  const cached = stampedFileProbes.get(cacheKey)
+  if (
+    cached !== undefined &&
+    cached.dev === info.dev &&
+    cached.ino === info.ino &&
+    cached.size === info.size &&
+    cached.mtimeNs === info.mtimeNs &&
+    cached.ctimeNs === info.ctimeNs
+  )
+    return cached.result
   const file = readSmallRegularFile(path, MAX_PACKED_REFS_BYTES)
   if (file.kind === 'missing') return false
   if (file.kind === 'unsafe') return true
-  for (const rawLine of file.content.split('\n')) {
-    const line = rawLine.trim()
-    if (line.length > 0 && !line.startsWith('#')) return true
-  }
-  return false
+  const result = inspect(file.content)
+  if (stampedFileProbes.size >= MAX_STAMPED_FILE_PROBES) stampedFileProbes.clear()
+  stampedFileProbes.set(cacheKey, {
+    dev: info.dev,
+    ino: info.ino,
+    size: info.size,
+    mtimeNs: info.mtimeNs,
+    ctimeNs: info.ctimeNs,
+    result,
+  })
+  return result
 }
 
-const fileHasNonDiffAttributeRules = (path: string): boolean => {
-  const file = readSmallRegularFile(path, MAX_PACKED_REFS_BYTES)
-  if (file.kind === 'missing') return false
-  if (file.kind === 'unsafe') return true
-  for (const rawLine of file.content.split('\n')) {
-    const line = rawLine.trim()
-    if (line.length === 0 || line.startsWith('#')) continue
-    if (!/^\S+(?:\s+diff=\S+)+$/.test(line)) return true
-  }
-  return false
-}
+const fileHasAttributeRules = (path: string): boolean =>
+  probeRegularFileStamped('attr', path, content => {
+    for (const rawLine of content.split('\n')) {
+      const line = rawLine.trim()
+      if (line.length > 0 && !line.startsWith('#')) return true
+    }
+    return false
+  })
 
-const configMayReferenceAttributes = (path: string): boolean => {
-  const file = readSmallRegularFile(path, MAX_PACKED_REFS_BYTES)
-  if (file.kind === 'missing') return false
-  if (file.kind === 'unsafe') return true
-  return /attributesfile|\[include|worktreeconfig/i.test(file.content)
-}
+const fileHasNonDiffAttributeRules = (path: string): boolean =>
+  probeRegularFileStamped('non-diff', path, content => {
+    for (const rawLine of content.split('\n')) {
+      const line = rawLine.trim()
+      if (line.length === 0 || line.startsWith('#')) continue
+      if (!/^\S+(?:\s+diff=\S+)+$/.test(line)) return true
+    }
+    return false
+  })
+
+const configMayReferenceAttributes = (path: string): boolean =>
+  probeRegularFileStamped('config', path, content =>
+    /attributesfile|\[include|worktreeconfig/i.test(content)
+  )
 
 const hasExternalGitAttributes = (commonPath: string): boolean => {
   if (
@@ -344,14 +448,23 @@ export const pinnedCommit = (
   return start.commit
 }
 
+const MAX_CLEAN_COMMIT_TREES = 256
+const cleanCommitTrees = new Set<string>()
+
 export const assertManagedCheckoutSupported = (source: GitWorkspace, commit: string): void => {
+  const treeKey = `${source.commonPath}\0${commit}`
+  if (cleanCommitTrees.has(treeKey) && !hasExternalGitAttributes(source.commonPath)) return
   const trackedPaths = git(source.path, ['ls-tree', '-r', '--name-only', '-z', commit])
   if (trackedPaths.length === 0) return
   const hasTreeAttributes =
     trackedPaths.startsWith('.gitattributes\0') ||
     trackedPaths.includes('\0.gitattributes\0') ||
     trackedPaths.includes('/.gitattributes\0')
-  if (!hasTreeAttributes && !hasExternalGitAttributes(source.commonPath)) return
+  if (!hasTreeAttributes) {
+    if (cleanCommitTrees.size >= MAX_CLEAN_COMMIT_TREES) cleanCommitTrees.clear()
+    cleanCommitTrees.add(treeKey)
+    if (!hasExternalGitAttributes(source.commonPath)) return
+  }
   const attributes = git(
     source.path,
     ['check-attr', `--source=${commit}`, '--stdin', '-z', 'filter'],
@@ -375,7 +488,36 @@ export interface TrackedChange {
   readonly path: string
   readonly kind: 'changed' | 'renamed' | 'conflict'
 }
-export const indexPaths = (checkout: string): readonly string[] => {
+export interface IndexPathsOptions {
+  readonly gitAdminPath?: string
+  readonly commonPath?: string
+  readonly objectFormat?: string
+}
+
+const inferIndexHashBytes = (commonPath: string, objectFormat?: string): number | undefined => {
+  if (objectFormat === 'sha1') return 20
+  if (objectFormat === 'sha256') return 32
+  if (objectFormat !== undefined) return undefined
+  const config = readSmallRegularFile(join(commonPath, 'config'), MAX_PACKED_REFS_BYTES)
+  if (config.kind !== 'ok') return undefined
+  if (!/objectformat/i.test(config.content)) return 20
+  if (/^\s*objectformat\s*=\s*sha256\s*$/im.test(config.content)) return 32
+  if (/^\s*objectformat\s*=\s*sha1\s*$/im.test(config.content)) return 20
+  return undefined
+}
+
+export const indexPaths = (checkout: string, options?: IndexPathsOptions): readonly string[] => {
+  const dirs =
+    options?.gitAdminPath !== undefined && options?.commonPath !== undefined
+      ? { gitAdminPath: options.gitAdminPath, commonPath: options.commonPath }
+      : resolveGitDirs(checkout)
+  if (dirs !== undefined) {
+    const hashBytes = inferIndexHashBytes(dirs.commonPath, options?.objectFormat)
+    if (hashBytes !== undefined) {
+      const direct = native().readGitIndexPaths(join(dirs.gitAdminPath, 'index'), hashBytes)
+      if (direct !== null) return direct
+    }
+  }
   const entries = git(checkout, ['ls-files', '--stage', '-z'])
     .split('\0')
     .filter(entry => entry.length > 0)
@@ -497,20 +639,25 @@ const parsePorcelainV2 = (
   return { tracked, untracked, ignored }
 }
 
+const worktreeStatusArgs = (options?: { readonly includeIgnored?: boolean }): readonly string[] => [
+  'status',
+  '--porcelain=v2',
+  '-z',
+  '--untracked-files=all',
+  options?.includeIgnored === false ? '--ignored=no' : '--ignored=traditional',
+  '--ignore-submodules=none',
+]
+
 export const worktreeStatus = (
   checkout: string,
   options?: { readonly includeIgnored?: boolean }
-): WorktreeStatus =>
-  parsePorcelainV2(
-    git(checkout, [
-      'status',
-      '--porcelain=v2',
-      '-z',
-      '--untracked-files=all',
-      options?.includeIgnored === false ? '--ignored=no' : '--ignored=traditional',
-      '--ignore-submodules=none',
-    ])
-  )
+): WorktreeStatus => parsePorcelainV2(git(checkout, worktreeStatusArgs(options)))
+
+export const worktreeStatusAsync = async (
+  checkout: string,
+  options?: { readonly includeIgnored?: boolean }
+): Promise<WorktreeStatus> =>
+  parsePorcelainV2(await gitAsync(checkout, worktreeStatusArgs(options)))
 
 export const changedFileCount = (checkout: string): number => {
   const { tracked, untracked } = worktreeStatus(checkout, { includeIgnored: false })
@@ -529,18 +676,89 @@ export const symbolicBranch = (checkout: string, gitAdminPath?: string): string 
   throw gitBlocked(`Cannot read the symbolic HEAD: ${failureText(result)}`)
 }
 
-export const remoteUrl = (checkout: string, remote: string): string | undefined => {
+const SECTION_HEADER = /^\[([^\]]+)\]$/
+const REMOTE_SECTION = /^remote\s+"([^"\\]+)"$/i
+
+const readDirectRemoteUrl = (
+  commonPath: string,
+  remote: string
+): { readonly found: true; readonly url: string | undefined } | { readonly found: false } => {
+  if (
+    process.env.GIT_CONFIG !== undefined ||
+    process.env.GIT_CONFIG_GLOBAL !== undefined ||
+    process.env.GIT_CONFIG_SYSTEM !== undefined
+  )
+    return { found: false }
+  const config = readSmallRegularFile(join(commonPath, 'config'), MAX_PACKED_REFS_BYTES)
+  if (config.kind !== 'ok') return { found: false }
+  if (/\[include|worktreeconfig|insteadof/i.test(config.content)) return { found: false }
+  let inTarget = false
+  let value: string | undefined
+  for (const rawLine of config.content.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (line.length === 0 || line.startsWith('#') || line.startsWith(';')) continue
+    if (line.endsWith('\\')) return { found: false }
+    if (line.startsWith('[')) {
+      const section = SECTION_HEADER.exec(line)
+      if (section === null) return { found: false }
+      const header = section[1]?.trim() ?? ''
+      if (/^remote(?:\s|\.)/i.test(header)) {
+        const remoteMatch = REMOTE_SECTION.exec(header)
+        if (remoteMatch === null) return { found: false }
+        inTarget = remoteMatch[1] === remote
+      } else {
+        inTarget = false
+      }
+      continue
+    }
+    if (!inTarget) continue
+    const eq = line.indexOf('=')
+    if (eq === -1) return { found: false }
+    const key = line.slice(0, eq).trim().toLowerCase()
+    if (key !== 'url') continue
+    if (value !== undefined) return { found: false }
+    const rawValue = line.slice(eq + 1).trim()
+    if (
+      rawValue.length === 0 ||
+      rawValue.includes('"') ||
+      rawValue.includes('\\') ||
+      rawValue.includes('#') ||
+      rawValue.includes(';')
+    )
+      return { found: false }
+    value = rawValue
+  }
+  return { found: true, url: value }
+}
+
+export const remoteUrl = (
+  checkout: string,
+  remote: string,
+  commonPath?: string
+): string | undefined => {
+  const common = commonPath ?? resolveGitDirs(checkout)?.commonPath
+  if (common !== undefined) {
+    const direct = readDirectRemoteUrl(common, remote)
+    if (direct.found) return direct.url
+  }
   const result = gitResult(checkout, ['config', '--get', `remote.${remote}.url`])
   if (result.status === 0) return result.stdout.trim()
   if (result.status === 1) return undefined
   throw gitBlocked(`Cannot read remote ${remote}: ${failureText(result)}`)
 }
 
-export const remoteNames = (checkout: string): readonly string[] =>
-  git(checkout, ['remote']).split('\n').filter(Boolean)
-
-export const remotePushUrls = (checkout: string, remote: string): readonly string[] =>
-  git(checkout, ['remote', 'get-url', '--push', '--all', '--', remote]).split('\n').filter(Boolean)
+export const remoteUrls = (checkout: string): readonly string[] => {
+  const urls = new Set<string>()
+  for (const line of git(checkout, ['remote', '-v']).split(/\r?\n/)) {
+    const tab = line.indexOf('\t')
+    if (tab === -1) continue
+    const rest = line.slice(tab + 1)
+    const suffix = rest.lastIndexOf(' (')
+    const url = (suffix === -1 ? rest : rest.slice(0, suffix)).trim()
+    if (url.length > 0) urls.add(url)
+  }
+  return [...urls]
+}
 
 export const branchPushRef = (checkout: string, branch: string): string | undefined => {
   const result = gitResult(checkout, [
@@ -567,10 +785,31 @@ export const remoteHead = (checkout: string, remote: string): RemoteHead => {
   return ref === undefined ? 'missing' : { ref }
 }
 
-export const isShallowRepository = (checkout: string): boolean =>
-  git(checkout, ['rev-parse', '--is-shallow-repository']) === 'true'
+export const isShallowRepository = (checkout: string, commonPath?: string): boolean => {
+  const common = commonPath ?? resolveGitDirs(checkout)?.commonPath
+  if (common !== undefined) {
+    try {
+      lstatSync(join(common, 'shallow'))
+    } catch (cause) {
+      if (typeof cause === 'object' && cause !== null && 'code' in cause && cause.code === 'ENOENT')
+        return false
+    }
+  }
+  return git(checkout, ['rev-parse', '--is-shallow-repository']) === 'true'
+}
 
-export const resolveLocalRef = (checkout: string, ref: string): string | undefined => {
+export const resolveLocalRef = (
+  checkout: string,
+  ref: string,
+  commonPath?: string
+): string | undefined => {
+  if (ref.startsWith(BRANCH_PREFIX)) {
+    const common = commonPath ?? resolveGitDirs(checkout)?.commonPath
+    if (common !== undefined) {
+      const direct = resolveDirectBranchRef(common, ref)
+      if (direct !== undefined) return direct
+    }
+  }
   const result = gitResult(checkout, [
     'rev-parse',
     '--verify',
@@ -585,17 +824,60 @@ export const resolveLocalRef = (checkout: string, ref: string): string | undefin
 export const hasCommit = (checkout: string, sha: string): boolean =>
   gitResult(checkout, ['cat-file', '-e', ...operands(`${sha}^{commit}`)]).status === 0
 
+export const hasCommits = (
+  checkout: string,
+  shas: readonly string[]
+): ReadonlyMap<string, boolean> => {
+  const unique = [...new Set(shas)]
+  const map = new Map<string, boolean>()
+  if (unique.length === 0) return map
+  if (unique.length === 1) {
+    const [only] = unique
+    if (only !== undefined) map.set(only, hasCommit(checkout, only))
+    return map
+  }
+  const result = gitResult(
+    checkout,
+    ['cat-file', '--batch-check=%(objecttype)'],
+    unique.map(sha => `${sha}^{commit}\n`).join('')
+  )
+  if (result.status === 0) {
+    const lines = result.stdout.replace(/\r?\n$/, '').split(/\r?\n/)
+    if (lines.length === unique.length) {
+      for (const [index, sha] of unique.entries()) {
+        map.set(sha, lines[index] === 'commit')
+      }
+      return map
+    }
+  }
+  for (const sha of unique) map.set(sha, hasCommit(checkout, sha))
+  return map
+}
+
 export type Ancestry = 'ancestor' | 'not-ancestor' | { readonly error: string }
-export const ancestry = (checkout: string, ancestor: string, descendant: string): Ancestry => {
-  const result = gitResult(checkout, [
-    'merge-base',
-    '--is-ancestor',
-    ...operands(ancestor, descendant),
-  ])
+const interpretAncestry = (result: GitResult): Ancestry => {
   if (result.status === 0) return 'ancestor'
   if (result.status === 1) return 'not-ancestor'
   return { error: failureText(result) }
 }
+
+export const ancestry = (checkout: string, ancestor: string, descendant: string): Ancestry =>
+  interpretAncestry(
+    gitResult(checkout, ['merge-base', '--is-ancestor', ...operands(ancestor, descendant)])
+  )
+
+export const ancestryAsync = async (
+  checkout: string,
+  ancestor: string,
+  descendant: string
+): Promise<Ancestry> =>
+  interpretAncestry(
+    await gitResultAsync(checkout, [
+      'merge-base',
+      '--is-ancestor',
+      ...operands(ancestor, descendant),
+    ])
+  )
 
 export type RemoteTip = { readonly sha: string } | 'missing' | { readonly error: string }
 export const remoteTip = (checkout: string, remote: string, ref: string): RemoteTip => {

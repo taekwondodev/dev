@@ -203,6 +203,7 @@ export interface DevNative {
     entries: readonly VerifiedUnlinkTuple[]
   ) => number
   readonly listRegularFilesMtime: (directory: string, suffix: string) => RegularFilesMtime
+  readonly readGitIndexPaths: (indexPath: string, hashBytes: number) => readonly string[] | null
 }
 
 export const nativeSourcePath = join(INSTALLATION_ROOT, 'src', 'native', 'dev-native.c')

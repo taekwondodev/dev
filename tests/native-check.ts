@@ -32,6 +32,32 @@ const root = realpathSync(mkdtempSync(join(tmpdir(), 'dev-native-check-')))
 const { claim, passed } = makeClaims()
 const workers: Worker[] = []
 
+const runTestGit = (cwd: string, ...args: string[]): string =>
+  execFileSync('/usr/bin/git', args, {
+    cwd,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_AUTHOR_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    },
+  })
+
+const expectedIndexFromGit = (cwd: string): string[] => {
+  const out = runTestGit(cwd, 'ls-files', '--stage', '-z')
+  const set = new Set<string>()
+  for (const entry of out.split('\0').filter(Boolean)) {
+    const tab = entry.indexOf('\t')
+    const path = entry.slice(tab + 1)
+    set.add(entry.startsWith('160000 ') ? `${path}/` : path)
+  }
+  return [...set]
+}
+
 const rewriteWithinSameSecond = (path: string, content: string, reference: bigint): void => {
   writeFileSync(path, content)
   const seconds = Number(reference / 1_000_000_000n)
@@ -1727,6 +1753,130 @@ try {
           target: join(danglingAuth, 'nested'),
         }
       )
+    }
+  )
+  await claim(
+    'readGitIndexPaths matches git ls-files across v2, v3, v4, sha256, symlinks, gitlinks and conflicts, and returns null on split, sparse, symlinked or corrupt indexes',
+    async () => {
+      const { native } = await import('../src/core/native.ts')
+      const { indexPaths } = await import('../src/workspace/git.ts')
+
+      const repo = join(root, 'git-index-v234')
+      mkdirSync(repo, { recursive: true })
+      runTestGit(repo, 'init', '-b', 'main')
+      const deepPrefix = `deep/${'segment-'.repeat(20)}dir`
+      mkdirSync(join(repo, deepPrefix), { recursive: true })
+      writeFileSync(join(repo, 'a.txt'), 'a\n')
+      writeFileSync(join(repo, 'café-🚀.txt'), 'utf8\n')
+      writeFileSync(join(repo, deepPrefix, 'alpha.txt'), '1\n')
+      writeFileSync(join(repo, deepPrefix, 'beta-longer-name.txt'), '2\n')
+      symlinkSync('a.txt', join(repo, 'link.txt'))
+      runTestGit(repo, 'add', '.')
+      runTestGit(repo, 'commit', '-m', 'init')
+      const head = runTestGit(repo, 'rev-parse', 'HEAD').trim()
+      runTestGit(repo, 'update-index', '--add', '--cacheinfo', `160000,${head},submod`)
+
+      const idxFile = join(repo, '.git', 'index')
+      runTestGit(repo, 'update-index', '--index-version', '2')
+      assert.equal(readFileSync(idxFile).readUInt32BE(4), 2)
+      assert.deepEqual(native().readGitIndexPaths(idxFile, 20), expectedIndexFromGit(repo))
+      assert.deepEqual(indexPaths(repo), expectedIndexFromGit(repo))
+      assert.ok(native().readGitIndexPaths(idxFile, 20)?.includes('submod/'))
+      assert.ok(native().readGitIndexPaths(idxFile, 20)?.includes('link.txt'))
+      assert.ok(native().readGitIndexPaths(idxFile, 20)?.includes('café-🚀.txt'))
+
+      writeFileSync(join(repo, 'intent.txt'), 'ita\n')
+      runTestGit(repo, 'add', '-N', 'intent.txt')
+      assert.equal(readFileSync(idxFile).readUInt32BE(4), 3)
+      assert.deepEqual(native().readGitIndexPaths(idxFile, 20), expectedIndexFromGit(repo))
+
+      runTestGit(repo, 'update-index', '--index-version', '4')
+      const v4Raw = readFileSync(idxFile)
+      assert.equal(v4Raw.readUInt32BE(4), 4)
+      assert.deepEqual(native().readGitIndexPaths(idxFile, 20), expectedIndexFromGit(repo))
+
+      const conflictRepo = join(root, 'git-index-conflict')
+      mkdirSync(conflictRepo, { recursive: true })
+      runTestGit(conflictRepo, 'init', '-b', 'main')
+      writeFileSync(join(conflictRepo, 'c.txt'), 'base\n')
+      runTestGit(conflictRepo, 'add', 'c.txt')
+      runTestGit(conflictRepo, 'commit', '-m', 'base')
+      runTestGit(conflictRepo, 'checkout', '-b', 'side')
+      writeFileSync(join(conflictRepo, 'c.txt'), 'side\n')
+      runTestGit(conflictRepo, 'commit', '-am', 'side')
+      runTestGit(conflictRepo, 'checkout', 'main')
+      writeFileSync(join(conflictRepo, 'c.txt'), 'main\n')
+      runTestGit(conflictRepo, 'commit', '-am', 'main')
+      assert.throws(() => runTestGit(conflictRepo, 'merge', 'side'))
+      const conflictIdx = join(conflictRepo, '.git', 'index')
+      assert.deepEqual(native().readGitIndexPaths(conflictIdx, 20), ['c.txt'])
+
+      const sha256Repo = join(root, 'git-index-sha256')
+      mkdirSync(sha256Repo, { recursive: true })
+      runTestGit(sha256Repo, 'init', '--object-format=sha256', '-b', 'main')
+      writeFileSync(join(sha256Repo, 's.txt'), 'sha256\n')
+      runTestGit(sha256Repo, 'add', 's.txt')
+      runTestGit(sha256Repo, 'commit', '-m', 'init')
+      const sha256Idx = join(sha256Repo, '.git', 'index')
+      assert.deepEqual(native().readGitIndexPaths(sha256Idx, 32), ['s.txt'])
+      assert.equal(native().readGitIndexPaths(sha256Idx, 20), null)
+      assert.deepEqual(indexPaths(sha256Repo), ['s.txt'])
+
+      runTestGit(repo, 'update-index', '--split-index')
+      assert.equal(native().readGitIndexPaths(idxFile, 20), null)
+      assert.deepEqual(indexPaths(repo), expectedIndexFromGit(repo))
+      runTestGit(repo, 'update-index', '--no-split-index')
+
+      const sparseRepo = join(root, 'git-index-sparse')
+      mkdirSync(join(sparseRepo, 'a'), { recursive: true })
+      mkdirSync(join(sparseRepo, 'b'), { recursive: true })
+      runTestGit(sparseRepo, 'init', '-b', 'main')
+      writeFileSync(join(sparseRepo, 'a', '1.txt'), '1\n')
+      writeFileSync(join(sparseRepo, 'b', '2.txt'), '2\n')
+      runTestGit(sparseRepo, 'add', '.')
+      runTestGit(sparseRepo, 'commit', '-m', 'init')
+      runTestGit(sparseRepo, 'sparse-checkout', 'init', '--cone', '--sparse-index')
+      runTestGit(sparseRepo, 'sparse-checkout', 'set', 'a')
+      assert.equal(native().readGitIndexPaths(join(sparseRepo, '.git', 'index'), 20), null)
+      assert.deepEqual(indexPaths(sparseRepo), expectedIndexFromGit(sparseRepo))
+
+      const badDir = join(root, 'git-index-bad')
+      mkdirSync(badDir, { recursive: true })
+      const symIdx = join(badDir, 'sym-index')
+      symlinkSync(idxFile, symIdx)
+      assert.equal(native().readGitIndexPaths(symIdx, 20), null)
+      assert.equal(native().readGitIndexPaths(join(badDir, 'missing'), 20), null)
+      assert.equal(native().readGitIndexPaths(idxFile, 16), null)
+      const truncIdx = join(badDir, 'trunc')
+      writeFileSync(truncIdx, readFileSync(idxFile).subarray(0, 40))
+      assert.equal(native().readGitIndexPaths(truncIdx, 20), null)
+      const badMagic = join(badDir, 'bad-magic')
+      const mutated = Buffer.from(readFileSync(idxFile))
+      mutated[0] = 0x58
+      writeFileSync(badMagic, mutated)
+      assert.equal(native().readGitIndexPaths(badMagic, 20), null)
+
+      const badVersion = join(badDir, 'bad-version')
+      const v5Buf = Buffer.from(v4Raw)
+      v5Buf.writeUInt32BE(5, 4)
+      writeFileSync(badVersion, v5Buf)
+      assert.equal(native().readGitIndexPaths(badVersion, 20), null)
+
+      const badStrip = join(badDir, 'bad-v4-strip')
+      const stripBuf = Buffer.from(v4Raw)
+      stripBuf[12 + 62] = 0x7f
+      writeFileSync(badStrip, stripBuf)
+      assert.equal(native().readGitIndexPaths(badStrip, 20), null)
+
+      const badExt = join(badDir, 'bad-ext-len')
+      const extBuf = Buffer.alloc(12 + 8 + 20)
+      extBuf.write('DIRC', 0, 'ascii')
+      extBuf.writeUInt32BE(2, 4)
+      extBuf.writeUInt32BE(0, 8)
+      extBuf.write('TREE', 12, 'ascii')
+      extBuf.writeUInt32BE(999, 16)
+      writeFileSync(badExt, extBuf)
+      assert.equal(native().readGitIndexPaths(badExt, 20), null)
     }
   )
   console.log(JSON.stringify({ result: 'passed', checks: passed }, null, 2))

@@ -15,15 +15,18 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { readPreExistingResidue } from '../../src/workspace/evidence.ts'
+import { createGitObservationCache, readPreExistingResidue } from '../../src/workspace/evidence.ts'
 import {
   assertManagedCheckoutSupported,
   assertUnfilteredIndex,
   canonicalGitWorkspace,
   checkoutHead,
+  gitExecutable,
   indexPaths,
+  isShallowRepository,
   readDirectHead,
   readDirectHeadCommit,
+  remoteUrl,
   resolveIdentityGit,
   resolveIsolatePlan,
   symbolicBranch,
@@ -531,6 +534,95 @@ try {
           else process.env[key] = value
         }
       }
+    }
+  )
+
+  await claim(
+    'on macOS, gitExecutable resolves directly to Xcode/CLT git synchronously without waiting on xcrun, isShallowRepository skips git on non-shallow repos, and remoteUrl handles unusual config headers and worktreeConfig',
+    () => {
+      if (process.platform === 'darwin' && existsSync('/usr/bin/git')) {
+        const savedPath = process.env.PATH
+        const savedDevDir = process.env.DEVELOPER_DIR
+        process.env.PATH = '/usr/bin:/bin'
+        delete process.env.DEVELOPER_DIR
+        try {
+          const resolved = gitExecutable()
+          assert.notEqual(resolved, 'git', 'resolved directly off /usr/bin/git')
+          assert.notEqual(resolved, '/usr/bin/git', 'does not stay on the xcrun shim')
+          assert.ok(resolved.endsWith('/usr/bin/git'), `unexpected resolved git: ${resolved}`)
+        } finally {
+          process.env.PATH = savedPath
+          if (savedDevDir === undefined) delete process.env.DEVELOPER_DIR
+          else process.env.DEVELOPER_DIR = savedDevDir
+        }
+      }
+
+      const shallowRepo = join(sandbox, 'shallow-check')
+      mkdirSync(shallowRepo, { recursive: true })
+      runSystemGit(shallowRepo, 'init', '-b', 'main')
+      writeFileSync(join(shallowRepo, 'a.txt'), 'one\n')
+      runSystemGit(shallowRepo, 'add', 'a.txt')
+      runSystemGit(shallowRepo, 'commit', '-m', 'first')
+      const headSha = runSystemGit(shallowRepo, 'rev-parse', 'HEAD')
+      const common = join(shallowRepo, '.git')
+
+      const shallowBin = join(sandbox, 'shallow-git-bin')
+      const shallowLog = join(sandbox, 'shallow-git.log')
+      mkdirSync(shallowBin, { recursive: true })
+      recordingGit(join(shallowBin, 'git'), shallowLog)
+      const savedPath = process.env.PATH
+      process.env.PATH = `${shallowBin}:${originalPath}`
+      try {
+        assert.equal(isShallowRepository(shallowRepo, common), false)
+        assert.equal(runs(shallowLog), 0, 'non-shallow repository spawns no git process')
+        writeFileSync(join(common, 'shallow'), `${headSha}\n`)
+        assert.equal(isShallowRepository(shallowRepo, common), true)
+        assert.equal(runs(shallowLog), 1, 'shallow file falls back to git')
+        rmSync(join(common, 'shallow'))
+        assert.equal(isShallowRepository(shallowRepo, common), false)
+        assert.equal(runs(shallowLog), 1, 'removing shallow file returns to zero-spawn fast path')
+      } finally {
+        process.env.PATH = savedPath
+      }
+
+      const configPath = join(common, 'config')
+      const baseConfig = readFileSync(configPath, 'utf8')
+      writeFileSync(
+        configPath,
+        `${baseConfig}\n[remote "origin"] # primary\n\turl = https://github.com/acme/one.git\n`
+      )
+      assert.equal(remoteUrl(shallowRepo, 'origin', common), 'https://github.com/acme/one.git')
+
+      writeFileSync(
+        configPath,
+        `${baseConfig}\n[remote "origin"]\n[submodule "app/[id]"]\n\turl = https://github.com/acme/wrong.git\n`
+      )
+      assert.equal(remoteUrl(shallowRepo, 'origin', common), undefined)
+
+      writeFileSync(
+        configPath,
+        `${baseConfig}\n[remote.origin]\n\turl = https://github.com/acme/dot.git\n`
+      )
+      assert.equal(remoteUrl(shallowRepo, 'origin', common), 'https://github.com/acme/dot.git')
+
+      writeFileSync(configPath, baseConfig)
+      runSystemGit(shallowRepo, 'remote', 'add', 'origin', 'https://github.com/acme/base.git')
+      const wtPath = join(sandbox, 'shallow-wt')
+      runSystemGit(shallowRepo, 'worktree', 'add', '--detach', wtPath, 'HEAD')
+      runSystemGit(shallowRepo, 'config', 'extensions.worktreeConfig', 'true')
+      runSystemGit(
+        wtPath,
+        'config',
+        '--worktree',
+        'remote.origin.url',
+        'https://github.com/acme/wt.git'
+      )
+      const cache = createGitObservationCache()
+      assert.equal(
+        cache.remoteUrl(common, shallowRepo, 'origin'),
+        'https://github.com/acme/base.git'
+      )
+      assert.equal(cache.remoteUrl(common, wtPath, 'origin'), 'https://github.com/acme/wt.git')
     }
   )
 

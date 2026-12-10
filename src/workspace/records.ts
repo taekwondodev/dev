@@ -761,7 +761,7 @@ export const unfinishedWorktreeCreationText = (path: string): string =>
 const MAX_VERIFIED_CONFIG_STAMPS = 256
 const verifiedConfigStamps = new Map<string, string>()
 
-const rememberConfigStamp = (record: WorkspaceRecord): void => {
+export const rememberConfigStamp = (record: GitWorkspaceIdentity): void => {
   const configStamp = native().verifyGitWorkspaceLinks(
     record.path,
     record.commonPath,

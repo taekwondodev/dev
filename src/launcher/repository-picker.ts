@@ -9,6 +9,7 @@ import type * as PiTheme from '../../node_modules/@earendil-works/pi-coding-agen
 import type * as PiTui from '../../node_modules/@earendil-works/pi-tui/dist/index.js'
 import { ago, displayPath, dropControls, printable, withoutControls } from '../core/display-text.ts'
 import { errorText } from '../core/error-text.ts'
+import { native } from '../core/native.ts'
 import { importPiModule } from '../core/pi-runtime.ts'
 import { globalPiAgentDir } from './preferences.ts'
 import { gitdirPointer } from '../workspace/git-env.ts'
@@ -92,7 +93,35 @@ const sessionUse = Effect.fnUntraced(function* (path: string) {
   return Option.map(modified, at => ({ cwd: header.cwd, at: at.getTime() }))
 })
 
+const decodeSessionHeaderSync = Schema.decodeUnknownOption(SessionHeader)
+
+const scanSessionUsesNative = (
+  sessionsPath: string
+): readonly { readonly cwd: string; readonly at: number }[] | undefined => {
+  const uid = process.geteuid?.()
+  if (uid === undefined) return undefined
+  let tuples: ReturnType<ReturnType<typeof native>['scanSessionDirectory']>
+  try {
+    tuples = native().scanSessionDirectory(sessionsPath, uid, 0)
+  } catch (cause) {
+    const message = errorText(cause)
+    if (message.includes('No such file or directory') || message.includes('ENOENT')) return []
+    return undefined
+  }
+  const uses: { readonly cwd: string; readonly at: number }[] = []
+  for (const [, firstLine, , , mtimeNs] of tuples) {
+    const header = decodeSessionHeaderSync(firstLine)
+    if (Option.isNone(header)) continue
+    try {
+      uses.push({ cwd: header.value.cwd, at: Number(BigInt(mtimeNs) / 1_000_000n) })
+    } catch {}
+  }
+  return uses
+}
+
 const sessionUses = Effect.fnUntraced(function* (sessionsPath: string) {
+  const scanned = scanSessionUsesNative(sessionsPath)
+  if (scanned !== undefined) return scanned
   const fs = yield* FileSystem.FileSystem
   const names = yield* fs.readDirectory(sessionsPath).pipe(Effect.orElseSucceed(() => []))
   const uses = yield* Effect.forEach(
@@ -103,24 +132,29 @@ const sessionUses = Effect.fnUntraced(function* (sessionsPath: string) {
   return uses.flatMap(use => Option.toArray(use))
 })
 
-const headFileOf = (fs: FileSystem.FileSystem, path: string) => {
-  const dotGit = join(path, '.git')
-  return fs.stat(dotGit).pipe(
-    Effect.flatMap(info => {
-      if (info.type === 'Directory') return Effect.succeed(join(dotGit, 'HEAD'))
-      return fs.readFileString(dotGit).pipe(
-        Effect.map(content => {
-          const pointer = gitdirPointer(content)?.trim()
-          return pointer === undefined ? join(dotGit, 'HEAD') : join(resolve(path, pointer), 'HEAD')
-        })
-      )
+const headFileOf = (
+  fs: FileSystem.FileSystem,
+  path: string,
+  dotGit: string,
+  dotGitType: FileSystem.File.Type
+) => {
+  if (dotGitType === 'Directory') return Effect.succeed(join(dotGit, 'HEAD'))
+  return fs.readFileString(dotGit).pipe(
+    Effect.map(content => {
+      const pointer = gitdirPointer(content)?.trim()
+      return pointer === undefined ? join(dotGit, 'HEAD') : join(resolve(path, pointer), 'HEAD')
     }),
     Effect.orElseSucceed(() => join(dotGit, 'HEAD'))
   )
 }
 
-const branchOf = (fs: FileSystem.FileSystem, path: string) =>
-  headFileOf(fs, path).pipe(
+const branchOf = (
+  fs: FileSystem.FileSystem,
+  path: string,
+  dotGit: string,
+  dotGitType: FileSystem.File.Type
+) =>
+  headFileOf(fs, path, dotGit, dotGitType).pipe(
     Effect.flatMap(headFile => fs.readFileString(headFile)),
     Effect.map(head => {
       const ref = head.trim()
@@ -137,9 +171,14 @@ const repositoryAt = Effect.fnUntraced(function* (directory: string, name: strin
   if (name.startsWith('.') || !printable(name)) return Option.none()
   const info = yield* fs.stat(path).pipe(Effect.option)
   if (Option.isNone(info) || info.value.type !== 'Directory') return Option.none()
-  if (!(yield* fs.exists(join(path, '.git')).pipe(Effect.orElseSucceed(() => false))))
-    return Option.none()
-  return Option.some({ name, path, branch: yield* branchOf(fs, path) })
+  const dotGit = join(path, '.git')
+  const dotGitInfo = yield* fs.stat(dotGit).pipe(Effect.option)
+  if (Option.isNone(dotGitInfo)) return Option.none()
+  return Option.some({
+    name,
+    path,
+    branch: yield* branchOf(fs, path, dotGit, dotGitInfo.value.type),
+  })
 })
 
 export const findRepositories = Effect.fnUntraced(function* (
