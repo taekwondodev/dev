@@ -213,35 +213,83 @@ export const gitResultAsync = async (
 const gitAsync = async (cwd: string, args: readonly string[], input?: string): Promise<string> =>
   succeeded(args, await gitResultAsync(cwd, args, input))
 
-const fileHasAttributeRules = (path: string): boolean => {
-  const file = readSmallRegularFile(path, MAX_PACKED_REFS_BYTES)
-  if (file.kind === 'missing') return false
-  if (file.kind === 'unsafe') return true
-  for (const rawLine of file.content.split('\n')) {
-    const line = rawLine.trim()
-    if (line.length > 0 && !line.startsWith('#')) return true
-  }
-  return false
+interface StampedProbeEntry {
+  readonly dev: bigint
+  readonly ino: bigint
+  readonly size: bigint
+  readonly mtimeNs: bigint
+  readonly ctimeNs: bigint
+  readonly result: boolean
 }
 
-const fileHasNonDiffAttributeRules = (path: string): boolean => {
+const MAX_STAMPED_FILE_PROBES = 128
+const stampedFileProbes = new Map<string, StampedProbeEntry>()
+
+const probeRegularFileStamped = (
+  kind: 'attr' | 'non-diff' | 'config',
+  path: string,
+  inspect: (content: string) => boolean
+): boolean => {
+  let info: BigIntStats
+  try {
+    info = lstatSync(path, { bigint: true })
+  } catch (cause) {
+    if (typeof cause === 'object' && cause !== null && 'code' in cause && cause.code === 'ENOENT')
+      return false
+    return true
+  }
+  if (!info.isFile() || info.isSymbolicLink() || info.size > BigInt(MAX_PACKED_REFS_BYTES))
+    return true
+  const cacheKey = `${kind}\0${path}`
+  const cached = stampedFileProbes.get(cacheKey)
+  if (
+    cached !== undefined &&
+    cached.dev === info.dev &&
+    cached.ino === info.ino &&
+    cached.size === info.size &&
+    cached.mtimeNs === info.mtimeNs &&
+    cached.ctimeNs === info.ctimeNs
+  )
+    return cached.result
   const file = readSmallRegularFile(path, MAX_PACKED_REFS_BYTES)
   if (file.kind === 'missing') return false
   if (file.kind === 'unsafe') return true
-  for (const rawLine of file.content.split('\n')) {
-    const line = rawLine.trim()
-    if (line.length === 0 || line.startsWith('#')) continue
-    if (!/^\S+(?:\s+diff=\S+)+$/.test(line)) return true
-  }
-  return false
+  const result = inspect(file.content)
+  if (stampedFileProbes.size >= MAX_STAMPED_FILE_PROBES) stampedFileProbes.clear()
+  stampedFileProbes.set(cacheKey, {
+    dev: info.dev,
+    ino: info.ino,
+    size: info.size,
+    mtimeNs: info.mtimeNs,
+    ctimeNs: info.ctimeNs,
+    result,
+  })
+  return result
 }
 
-const configMayReferenceAttributes = (path: string): boolean => {
-  const file = readSmallRegularFile(path, MAX_PACKED_REFS_BYTES)
-  if (file.kind === 'missing') return false
-  if (file.kind === 'unsafe') return true
-  return /attributesfile|\[include|worktreeconfig/i.test(file.content)
-}
+const fileHasAttributeRules = (path: string): boolean =>
+  probeRegularFileStamped('attr', path, content => {
+    for (const rawLine of content.split('\n')) {
+      const line = rawLine.trim()
+      if (line.length > 0 && !line.startsWith('#')) return true
+    }
+    return false
+  })
+
+const fileHasNonDiffAttributeRules = (path: string): boolean =>
+  probeRegularFileStamped('non-diff', path, content => {
+    for (const rawLine of content.split('\n')) {
+      const line = rawLine.trim()
+      if (line.length === 0 || line.startsWith('#')) continue
+      if (!/^\S+(?:\s+diff=\S+)+$/.test(line)) return true
+    }
+    return false
+  })
+
+const configMayReferenceAttributes = (path: string): boolean =>
+  probeRegularFileStamped('config', path, content =>
+    /attributesfile|\[include|worktreeconfig/i.test(content)
+  )
 
 const hasExternalGitAttributes = (commonPath: string): boolean => {
   if (

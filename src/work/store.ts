@@ -304,10 +304,13 @@ const utf8SequenceLength = (first: number): number => {
 
 const makeRecordDirectory = async (root: string, id: AttemptId): Promise<void> => {
   const path = join(root, id)
-  const existing = await optionalLstat(path)
-  if (existing !== undefined) fail('owner-conflict')
   try {
     await mkdir(path, { mode: 0o700 })
+  } catch (cause) {
+    if (codeOf(cause) === 'EEXIST') fail('owner-conflict')
+    throw pathFailure(cause)
+  }
+  try {
     const managed = await openManagedPath(path, true)
     if (managed === undefined) return fail('unsafe-path')
     try {
@@ -326,7 +329,7 @@ const removeDirectory = async (root: string, id: AttemptId): Promise<void> => {
   if (info === undefined) return
   if (info.isSymbolicLink() || !info.isDirectory()) fail('unsafe-path')
   try {
-    await rm(path, { recursive: true, force: true })
+    native().removePathRecursive(path)
   } catch (cause) {
     throw pathFailure(cause)
   }

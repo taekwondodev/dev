@@ -78,7 +78,7 @@ const readMarkerFromFd = (fd: number): string => {
     if (bytes === 0) break
     chunks.push(bytes === buffer.length ? buffer : buffer.subarray(0, bytes))
     position += bytes
-    if (position > 65536) break
+    if (bytes < buffer.length || position > 65536) break
   }
   return Buffer.concat(chunks).toString('utf8')
 }

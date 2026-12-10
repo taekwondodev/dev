@@ -195,8 +195,13 @@ export const loadCatalog: Effect.Effect<ProfileCatalog, ProfileError, FileSystem
     return { manifestPath: path, defaultProfile: manifest.default, names, load }
   })
 
-const canonicalOrResolve = (fs: FileSystem.FileSystem, path: string): Effect.Effect<string> =>
-  fs.realPath(path).pipe(Effect.orElseSucceed(() => resolve(path)))
+const canonicalOrResolve = (path: string): string => {
+  try {
+    return realpathSync.native(path)
+  } catch {
+    return resolve(path)
+  }
+}
 
 const projectSkillPathCandidates = (
   cwd: string,
@@ -215,11 +220,13 @@ const projectSkillPathCandidates = (
   return paths
 }
 
-const resolveRealPath = (
-  fs: FileSystem.FileSystem,
-  path: string
-): Effect.Effect<string | undefined> =>
-  fs.realPath(path).pipe(Effect.orElseSucceed(() => undefined))
+const resolveRealPath = (path: string): string | undefined => {
+  try {
+    return realpathSync.native(path)
+  } catch {
+    return undefined
+  }
+}
 
 export const CANNOT_COMPOSE_PROFILE_RESOURCES = 'Cannot compose profile resources'
 
@@ -227,43 +234,25 @@ export const composeResources: (
   options: ComposeResourcesOptions
 ) => Effect.Effect<ComposedResources, ProfileError, FileSystem.FileSystem> = Effect.fnUntraced(
   function* (options) {
-    const fs = yield* FileSystem.FileSystem
+    yield* FileSystem.FileSystem
     const sharedSkills = resolve(yield* homeDirectory, '.agents/skills')
-    const canonicalCwd = yield* canonicalOrResolve(fs, options.cwd)
+    const canonicalCwd = canonicalOrResolve(options.cwd)
     const canonicalRoot =
-      options.gitRoot === undefined ? undefined : yield* canonicalOrResolve(fs, options.gitRoot)
+      options.gitRoot === undefined ? undefined : canonicalOrResolve(options.gitRoot)
     const projectCandidates = projectSkillPathCandidates(canonicalCwd, canonicalRoot)
-    const [projectResolved, profileResolved, sharedResolved] = yield* Effect.all(
-      [
-        Effect.forEach(
-          projectCandidates,
-          path =>
-            resolveRealPath(fs, path).pipe(
-              Effect.map(resolved =>
-                resolved === undefined
-                  ? undefined
-                  : { path, source: 'project', priority: true, resolved }
-              )
-            ),
-          { concurrency: 'unbounded' }
-        ),
-        Effect.forEach(
-          options.profile.skillPaths,
-          path =>
-            resolveRealPath(fs, path).pipe(
-              Effect.map(resolved => ({
-                path,
-                source: options.profile.name,
-                priority: true,
-                resolved,
-              }))
-            ),
-          { concurrency: 'unbounded' }
-        ),
-        resolveRealPath(fs, sharedSkills),
-      ],
-      { concurrency: 'unbounded' }
-    )
+    const projectResolved = projectCandidates.map(path => {
+      const resolved = resolveRealPath(path)
+      return resolved === undefined
+        ? undefined
+        : { path, source: 'project', priority: true, resolved }
+    })
+    const profileResolved = options.profile.skillPaths.map(path => ({
+      path,
+      source: options.profile.name,
+      priority: true,
+      resolved: resolveRealPath(path),
+    }))
+    const sharedResolved = resolveRealPath(sharedSkills)
     const canonical = [
       ...projectResolved.filter((entry): entry is NonNullable<typeof entry> => entry !== undefined),
       ...profileResolved,

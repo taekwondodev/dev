@@ -14,6 +14,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
@@ -379,9 +380,23 @@ const verifyDatabaseReadable = (source: string): void => {
   }
 }
 
+const unlinkIfExists = (path: string): void => {
+  try {
+    unlinkSync(path)
+  } catch (cause) {
+    const code =
+      typeof cause === 'object' && cause !== null && 'code' in cause ? cause.code : undefined
+    if (code === 'ENOENT') return
+    if (code === 'EISDIR' || code === 'EPERM') {
+      rmSync(path, { recursive: true, force: true })
+      return
+    }
+    throw cause
+  }
+}
+
 const removeDatabase = (destination: string): void => {
-  for (const sidecar of ['', '-journal', '-wal', '-shm'])
-    rmSync(`${destination}${sidecar}`, { force: true })
+  for (const sidecar of ['', '-journal', '-wal', '-shm']) unlinkIfExists(`${destination}${sidecar}`)
 }
 
 const snapshotDatabase = (source: string, destination: string): void => {
@@ -430,8 +445,21 @@ export interface RefreshOutput {
 }
 
 export const readStoredCopyState = (statePath: string): StoredCopyState | undefined => {
-  if (!regularSource(statePath)) return undefined
-  return decodeStoredCopyState(readFileSync(statePath, 'utf8'))
+  let fd: number | undefined
+  try {
+    fd = openSync(statePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    const info = fstatSync(fd)
+    if (!info.isFile()) return undefined
+    return decodeStoredCopyState(readFileSync(fd, 'utf8'))
+  } catch {
+    return undefined
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {}
+    }
+  }
 }
 
 const writeStoredCopyState = (statePath: string, state: StoredCopyState): void => {
@@ -501,7 +529,7 @@ export const refreshProfileCopySync = (input: RefreshInput): RefreshOutput => {
   const destinationProfile = join(paths.userDataDir, profileDirectory)
   privateBrowserDirectory(destinationProfile)
   for (const stale of ['SingletonLock', 'SingletonSocket', 'SingletonCookie', 'DevToolsActivePort'])
-    rmSync(join(paths.userDataDir, stale), { force: true })
+    unlinkIfExists(join(paths.userDataDir, stale))
   syncFileCoW(join(source, 'Local State'), join(paths.userDataDir, 'Local State'), allowReuse)
   const snapshot = join(destinationProfile, 'Cookies')
   const networkDirectory = join(destinationProfile, 'Network')
