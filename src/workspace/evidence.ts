@@ -28,18 +28,21 @@ import {
 } from './domain.ts'
 import {
   ancestry,
+  ancestryAsync,
   assertUnfilteredIndex,
   branchPushRef,
   hasCommit,
+  hasCommits,
   indexPaths,
   isShallowRepository,
   remoteHead,
-  remoteNames,
-  remotePushUrls,
   remoteTip,
   remoteUrl,
+  remoteUrls,
   resolveLocalRef,
   worktreeStatus,
+  worktreeStatusAsync,
+  type Ancestry,
   type TrackedChange,
 } from './git.ts'
 import { observeDevice, regularFileDigest, sensitiveName } from './platform.ts'
@@ -679,6 +682,20 @@ export const readPreExistingResidue = (
   }
 }
 
+export const readPreExistingResidueAsync = async (
+  checkout: string,
+  commonPath?: string,
+  context?: IndexReadContext
+): Promise<CheckoutResidue> => {
+  const device = observeDevice(checkout)
+  inspectTrackedIndex(checkout, device, commonPath, context)
+  const status = await worktreeStatusAsync(checkout, { includeIgnored: false })
+  return {
+    tracked: status.tracked,
+    untracked: status.untracked,
+  }
+}
+
 export const readInventory = (
   checkout: string,
   head: string | undefined,
@@ -699,6 +716,124 @@ export const readInventory = (
     files,
     untracked: status.untracked,
     ignored: status.ignored.length,
+  }
+}
+
+export const readInventoryAsync = async (
+  checkout: string,
+  head: string | undefined,
+  commonPath?: string,
+  context?: IndexReadContext
+): Promise<Inventory> => {
+  const device = observeDevice(checkout)
+  const trackedFiles = inspectTrackedIndex(checkout, device, commonPath, context)
+  const status = await worktreeStatusAsync(checkout)
+  const files = [
+    ...inspectBatchInventoryFiles(checkout, device, status.untracked, false),
+    ...inspectBatchInventoryFiles(checkout, device, status.ignored, true),
+  ]
+  return {
+    head,
+    tracked: status.tracked,
+    trackedFiles,
+    files,
+    untracked: status.untracked,
+    ignored: status.ignored.length,
+  }
+}
+
+export interface GitObservationCache {
+  readonly markCommitPresent: (commonPath: string, sha: string) => void
+  readonly prefetchCommits: (commonPath: string, checkout: string, shas: readonly string[]) => void
+  readonly hasCommit: (commonPath: string, checkout: string, sha: string) => boolean
+  readonly ancestry: (
+    commonPath: string,
+    checkout: string,
+    ancestor: string,
+    descendant: string
+  ) => Ancestry
+  readonly ancestryAsync: (
+    commonPath: string,
+    checkout: string,
+    ancestor: string,
+    descendant: string
+  ) => Promise<Ancestry>
+  readonly isShallow: (commonPath: string, checkout: string) => boolean
+  readonly remoteUrl: (commonPath: string, checkout: string, remote: string) => string | undefined
+}
+
+interface RepoObservationBucket {
+  readonly commits: Map<string, boolean>
+  readonly ancestry: Map<string, Ancestry>
+  readonly remotes: Map<string, string | undefined>
+  shallow: boolean | undefined
+}
+
+export const createGitObservationCache = (): GitObservationCache => {
+  const repos = new Map<string, RepoObservationBucket>()
+  const bucketOf = (commonPath: string): RepoObservationBucket => {
+    let bucket = repos.get(commonPath)
+    if (bucket === undefined) {
+      bucket = {
+        commits: new Map(),
+        ancestry: new Map(),
+        remotes: new Map(),
+        shallow: undefined,
+      }
+      repos.set(commonPath, bucket)
+    }
+    return bucket
+  }
+  return {
+    markCommitPresent: (commonPath, sha) => {
+      if (sha.length > 0) bucketOf(commonPath).commits.set(sha, true)
+    },
+    prefetchCommits: (commonPath, checkout, shas) => {
+      const bucket = bucketOf(commonPath)
+      const missing = shas.filter(sha => sha.length > 0 && !bucket.commits.has(sha))
+      if (missing.length === 0) return
+      for (const [sha, present] of hasCommits(checkout, missing)) bucket.commits.set(sha, present)
+    },
+    hasCommit: (commonPath, checkout, sha) => {
+      const bucket = bucketOf(commonPath)
+      const known = bucket.commits.get(sha)
+      if (known !== undefined) return known
+      const present = hasCommit(checkout, sha)
+      bucket.commits.set(sha, present)
+      return present
+    },
+    ancestry: (commonPath, checkout, ancestor, descendant) => {
+      if (ancestor === descendant) return 'ancestor'
+      const bucket = bucketOf(commonPath)
+      const key = `${ancestor}\0${descendant}`
+      const known = bucket.ancestry.get(key)
+      if (known !== undefined) return known
+      const result = ancestry(checkout, ancestor, descendant)
+      if (typeof result === 'string') bucket.ancestry.set(key, result)
+      return result
+    },
+    ancestryAsync: async (commonPath, checkout, ancestor, descendant) => {
+      if (ancestor === descendant) return 'ancestor'
+      const bucket = bucketOf(commonPath)
+      const key = `${ancestor}\0${descendant}`
+      const known = bucket.ancestry.get(key)
+      if (known !== undefined) return known
+      const result = await ancestryAsync(checkout, ancestor, descendant)
+      if (typeof result === 'string') bucket.ancestry.set(key, result)
+      return result
+    },
+    isShallow: (commonPath, checkout) => {
+      const bucket = bucketOf(commonPath)
+      bucket.shallow ??= isShallowRepository(checkout, commonPath)
+      return bucket.shallow
+    },
+    remoteUrl: (commonPath, checkout, remote) => {
+      const bucket = bucketOf(commonPath)
+      if (bucket.remotes.has(remote)) return bucket.remotes.get(remote)
+      const url = remoteUrl(checkout, remote, commonPath)
+      bucket.remotes.set(remote, url)
+      return url
+    },
   }
 }
 
@@ -733,10 +868,18 @@ const targetText = (target: TaskTarget): string => {
   }
 }
 
-const originTarget = (reader: GitHubReader, checkout: string): DerivedTarget => {
+const originTarget = (
+  reader: GitHubReader,
+  checkout: string,
+  commonPath?: string,
+  cache?: GitObservationCache
+): DerivedTarget => {
   let url: string | undefined
   try {
-    url = remoteUrl(checkout, 'origin')
+    url =
+      cache !== undefined && commonPath !== undefined
+        ? cache.remoteUrl(commonPath, checkout, 'origin')
+        : remoteUrl(checkout, 'origin', commonPath)
   } catch (cause) {
     return none(`The origin remote could not be read: ${errorText(cause)}`)
   }
@@ -777,34 +920,34 @@ const namesOwnBranch = (
 ): boolean => {
   if (branchRef === undefined) return false
   const name = branchName(branchRef)
-  const pushRef = branchPushRef(checkout, name)
-  const push = pushRef === undefined ? undefined : (REMOTE_TRACKING.exec(pushRef) ?? undefined)
   switch (override.kind) {
-    case 'local':
+    case 'local': {
+      if (override.ref === branchRef || REMOTE_TRACKING.exec(override.ref)?.[2] === name)
+        return true
+      const pushRef = branchPushRef(checkout, name)
+      return pushRef !== undefined && override.ref === pushRef
+    }
+    case 'remote': {
+      if (override.ref === branchRef) return true
+      const pushRef = branchPushRef(checkout, name)
+      const push = pushRef === undefined ? undefined : (REMOTE_TRACKING.exec(pushRef) ?? undefined)
       return (
-        override.ref === branchRef ||
-        REMOTE_TRACKING.exec(override.ref)?.[2] === name ||
-        override.ref === pushRef
+        push !== undefined &&
+        override.remote === push[1] &&
+        override.ref === `refs/heads/${push[2]}`
       )
-    case 'remote':
-      return (
-        override.ref === branchRef ||
-        (push !== undefined &&
-          override.remote === push[1] &&
-          override.ref === `refs/heads/${push[2]}`)
-      )
+    }
     case 'github': {
-      const pushBranch = push === undefined ? pushRef : `refs/heads/${push[2]}`
-      if (override.ref !== branchRef && override.ref !== pushBranch) return false
-      return remoteNames(checkout).some(remote => {
-        const url = remoteUrl(checkout, remote)
-        return (
-          (url !== undefined && githubRepositoryOf(url) === override.repository) ||
-          remotePushUrls(checkout, remote).some(
-            pushUrl => githubRepositoryOf(pushUrl) === override.repository
-          )
-        )
-      })
+      let matchesBranch = override.ref === branchRef
+      if (!matchesBranch) {
+        const pushRef = branchPushRef(checkout, name)
+        const push =
+          pushRef === undefined ? undefined : (REMOTE_TRACKING.exec(pushRef) ?? undefined)
+        const pushBranch = push === undefined ? pushRef : `refs/heads/${push[2]}`
+        matchesBranch = override.ref === pushBranch
+      }
+      if (!matchesBranch) return false
+      return remoteUrls(checkout).some(url => githubRepositoryOf(url) === override.repository)
     }
   }
 }
@@ -813,13 +956,15 @@ export const deriveTarget = (
   reader: GitHubReader,
   checkout: string,
   override: TaskTarget | undefined,
-  branchRef: string | undefined
+  branchRef: string | undefined,
+  commonPath?: string,
+  cache?: GitObservationCache
 ): DerivedTarget => {
-  if (override === undefined) return originTarget(reader, checkout)
+  if (override === undefined) return originTarget(reader, checkout, commonPath, cache)
   if (!namesOwnBranch(checkout, override, branchRef))
     return { source: 'override', target: override }
   return {
-    ...originTarget(reader, checkout),
+    ...originTarget(reader, checkout, commonPath, cache),
     ignored: `Ignoring ${targetText(override)}: it names this worktree's own branch.`,
   }
 }
@@ -864,15 +1009,18 @@ export const recordedTarget = (
 
 type Tip = { readonly sha: string; readonly local: boolean } | { readonly unknown: string }
 type CommitPresence = (sha: string) => boolean
+type CommitPrefetch = (shas: readonly string[]) => void
+type AncestryCheck = (ancestor: string, descendant: string) => Ancestry
 
 const resolveTip = (
   reader: GitHubReader,
   checkout: string,
   target: TaskTarget,
-  commitPresent: CommitPresence
+  commitPresent: CommitPresence,
+  commonPath?: string
 ): Tip => {
   if (target.kind === 'local') {
-    const resolved = resolveLocalRef(checkout, target.ref)
+    const resolved = resolveLocalRef(checkout, target.ref, commonPath)
     return resolved === undefined
       ? { unknown: `The configured local ref ${target.ref} does not exist in this repository` }
       : { sha: resolved, local: true }
@@ -893,15 +1041,15 @@ const resolveTip = (
 
 const tipAncestry = (
   reader: GitHubReader,
-  checkout: string,
   target: TaskTarget,
   commit: string,
   tip: { readonly sha: string; readonly local: boolean },
-  isShallow: () => boolean
+  isShallow: () => boolean,
+  checkAncestry: AncestryCheck
 ): Proof => {
   const described = targetText(target)
   if (tip.local) {
-    const local = ancestry(checkout, commit, tip.sha)
+    const local = checkAncestry(commit, tip.sha)
     if (local === 'ancestor')
       return yes(
         `${short(commit)} is an ancestor of the current ${described} tip ${short(tip.sha)}`
@@ -948,7 +1096,6 @@ const unboundable = (reason: string): Binding => ({ kind: 'unknown', reason })
 
 const bindPullRequest = (
   reader: GitHubReader,
-  checkout: string,
   target: Extract<TaskTarget, { readonly kind: 'github' }>,
   number: number,
   tip: string,
@@ -958,7 +1105,10 @@ const bindPullRequest = (
         readonly lastCommit: string | undefined
       }
     | undefined,
-  commitPresent: CommitPresence
+  commitPresent: CommitPresence,
+  prefetchCommits: CommitPrefetch,
+  checkAncestry: AncestryCheck,
+  extraCommitsToPrefetch: readonly (string | undefined)[] = []
 ): Binding => {
   const label = `${target.repository}#${number}`
   const expectedSource = target.sourceRepository ?? target.repository
@@ -991,9 +1141,14 @@ const bindPullRequest = (
     )
   if (pull.mergeCommit === undefined) return unboundable(`${label} reports no merge result commit`)
   const result = pull.mergeCommit
+  const toCheck = [result, tip, mergedHead]
+  for (const extra of extraCommitsToPrefetch) {
+    if (extra !== undefined) toCheck.push(extra)
+  }
+  prefetchCommits(toCheck)
   let reachable: 'ancestor' | 'not-ancestor' | undefined
   if (commitPresent(result) && commitPresent(tip)) {
-    const local = ancestry(checkout, result, tip)
+    const local = checkAncestry(result, tip)
     if (typeof local === 'string') reachable = local
   }
   if (reachable === undefined) {
@@ -1010,19 +1165,19 @@ const bindPullRequest = (
 }
 
 const sourceContains = (
-  checkout: string,
   label: string,
   mergedHead: string,
   commit: string,
   commitPresent: CommitPresence,
-  isShallow: () => boolean
+  isShallow: () => boolean,
+  checkAncestry: AncestryCheck
 ): Proof => {
   if (commit === mergedHead) return yes(`${label} merged source is ${short(commit)} itself`)
   if (!commitPresent(mergedHead) || !commitPresent(commit))
     return unknownProof(
       `${label} source history is not locally readable; dev does not fetch to prove ancestry`
     )
-  const result = ancestry(checkout, commit, mergedHead)
+  const result = checkAncestry(commit, mergedHead)
   if (typeof result !== 'string')
     return unknownProof(`${label} source ancestry could not be read: ${result.error}`)
   if (result === 'ancestor') return yes(`${label} merged source contains ${short(commit)}`)
@@ -1034,18 +1189,25 @@ const sourceContains = (
 }
 
 const sourceAncestry = (
-  checkout: string,
   target: Extract<TaskTarget, { readonly kind: 'github' }>,
   bound: Extract<Binding, { readonly kind: 'bound' }>,
   tip: string,
   commit: string | undefined,
   what: 'HEAD' | 'base',
   commitPresent: CommitPresence,
-  isShallow: () => boolean
+  isShallow: () => boolean,
+  checkAncestry: AncestryCheck
 ): Proof => {
   const { label, mergedHead, mergeCommit } = bound
   if (commit === undefined) return no(`no saved ${what} commit`)
-  const contained = sourceContains(checkout, label, mergedHead, commit, commitPresent, isShallow)
+  const contained = sourceContains(
+    label,
+    mergedHead,
+    commit,
+    commitPresent,
+    isShallow,
+    checkAncestry
+  )
   switch (contained.kind) {
     case 'yes':
       return yes(
@@ -1061,14 +1223,14 @@ const sourceAncestry = (
 }
 
 const baseDescent = (
-  checkout: string,
   target: Extract<TaskTarget, { readonly kind: 'github' }>,
   bound: Extract<Binding, { readonly kind: 'bound' }>,
   tip: string,
   base: string | undefined,
   allocatedAt: number | undefined,
   commitPresent: CommitPresence,
-  isShallow: () => boolean
+  isShallow: () => boolean,
+  checkAncestry: AncestryCheck
 ): Proof => {
   const { label, mergedHead, mergedAt } = bound
   if (base === undefined) return no('this worktree records no base commit')
@@ -1082,7 +1244,7 @@ const baseDescent = (
   if (Option.isNone(merged)) return unknownProof(`${label} reports no readable merge time`)
   if (DateTime.toEpochMillis(merged.value) <= allocatedAt)
     return no(`${label} was merged at ${mergedAt}, before this worktree was created`)
-  return sourceAncestry(checkout, target, bound, tip, base, 'base', commitPresent, isShallow)
+  return sourceAncestry(target, bound, tip, base, 'base', commitPresent, isShallow, checkAncestry)
 }
 
 export interface Siblings {
@@ -1092,6 +1254,10 @@ export interface Siblings {
 export interface IntegrationInput {
   readonly target: TaskTarget
   readonly completionRole?: WorkspaceRole
+  readonly clean?: boolean
+  readonly skipUnusedProofs?: boolean
+  readonly commonPath?: string
+  readonly cache?: GitObservationCache
   readonly head: string | undefined
   readonly base: string | undefined
   readonly allocatedAt: number | undefined
@@ -1101,23 +1267,43 @@ export interface IntegrationResult extends IntegrationFacts {
   readonly tip: string | undefined
 }
 
+const NOT_REQUIRED_BRANCH = no('Not required for branch completion')
+const NOT_REQUIRED_AGENT = no('Not required for agent completion')
+
 export const integrationFacts = (
   reader: GitHubReader,
   checkout: string,
   input: IntegrationInput
 ): IntegrationResult => {
-  const { target, head, base } = input
-  const knownCommits = new Map<string, boolean>()
+  const { target, head, base, completionRole, clean, skipUnusedProofs, commonPath, cache } = input
+  const localCommits = new Map<string, boolean>()
   const commitPresent: CommitPresence = sha => {
-    const known = knownCommits.get(sha)
+    if (cache !== undefined && commonPath !== undefined)
+      return cache.hasCommit(commonPath, checkout, sha)
+    const known = localCommits.get(sha)
     if (known !== undefined) return known
     const present = hasCommit(checkout, sha)
-    knownCommits.set(sha, present)
+    localCommits.set(sha, present)
     return present
   }
+  const prefetchCommits: CommitPrefetch = shas => {
+    if (cache !== undefined && commonPath !== undefined) {
+      cache.prefetchCommits(commonPath, checkout, shas)
+      return
+    }
+    const missing = shas.filter(sha => sha.length > 0 && !localCommits.has(sha))
+    if (missing.length === 0) return
+    for (const [sha, present] of hasCommits(checkout, missing)) localCommits.set(sha, present)
+  }
+  const checkAncestry: AncestryCheck = (ancestor, descendant) =>
+    cache !== undefined && commonPath !== undefined
+      ? cache.ancestry(commonPath, checkout, ancestor, descendant)
+      : ancestry(checkout, ancestor, descendant)
   let cachedShallow: boolean | undefined
   const isShallow = (): boolean => {
-    cachedShallow ??= isShallowRepository(checkout)
+    if (cache !== undefined && commonPath !== undefined)
+      return cache.isShallow(commonPath, checkout)
+    cachedShallow ??= isShallowRepository(checkout, commonPath)
     return cachedShallow
   }
   let bundledEvidence:
@@ -1131,20 +1317,29 @@ export const integrationFacts = (
   if (target.kind === 'github' && target.pullRequest !== undefined && reader.pullRequestEvidence) {
     const evidence = reader.pullRequestEvidence(target.repository, target.ref, target.pullRequest)
     if (!isUnavailable(evidence) && evidence.tip !== 'missing' && !isUnavailable(evidence.tip)) {
-      tip = { sha: evidence.tip, local: commitPresent(evidence.tip) }
-      if (evidence.pullRequest !== 'missing' && !isUnavailable(evidence.pullRequest))
+      const preBatch = [evidence.tip]
+      if (evidence.pullRequest !== 'missing' && !isUnavailable(evidence.pullRequest)) {
         bundledEvidence = {
           tip: evidence.tip,
           pullRequest: evidence.pullRequest,
           lastCommit: evidence.lastCommit,
         }
-    } else tip = resolveTip(reader, checkout, target, commitPresent)
-  } else tip = resolveTip(reader, checkout, target, commitPresent)
+        if (evidence.pullRequest.mergeCommit !== undefined)
+          preBatch.push(evidence.pullRequest.mergeCommit)
+        if (evidence.lastCommit !== undefined) preBatch.push(evidence.lastCommit)
+        if (head !== undefined) preBatch.push(head)
+        if (base !== undefined) preBatch.push(base)
+      }
+      prefetchCommits(preBatch)
+      tip = { sha: evidence.tip, local: commitPresent(evidence.tip) }
+    } else tip = resolveTip(reader, checkout, target, commitPresent, commonPath)
+  } else tip = resolveTip(reader, checkout, target, commitPresent, commonPath)
   if ('unknown' in tip) return { tip: undefined, ...integrationUnknown(tip.unknown) }
-  const headInTip =
-    head === undefined
-      ? unknownProof('The worktree has no current commit')
-      : tipAncestry(reader, checkout, target, head, tip, isShallow)
+  let headInTip: Proof
+  if (skipUnusedProofs === true && completionRole === 'agent' && clean === false)
+    headInTip = NOT_REQUIRED_AGENT
+  else if (head === undefined) headInTip = unknownProof('The worktree has no current commit')
+  else headInTip = tipAncestry(reader, target, head, tip, isShallow, checkAncestry)
   if (target.kind !== 'github')
     return { tip: tip.sha, headInTip, pullRequests: [], rejected: [], unknown: [] }
   const found = new Map<number, PullRequestSeed[]>()
@@ -1157,6 +1352,32 @@ export const integrationFacts = (
       siblingSeeds.set(number, [...(siblingSeeds.get(number) ?? []), commit])
   }
   const unknown: string[] = [...input.siblings.unknown]
+  const evalContainsHead = (bound: Extract<Binding, { readonly kind: 'bound' }>): Proof =>
+    skipUnusedProofs === true && completionRole === 'agent'
+      ? NOT_REQUIRED_AGENT
+      : sourceAncestry(
+          target,
+          bound,
+          tip.sha,
+          head,
+          'HEAD',
+          commitPresent,
+          isShallow,
+          checkAncestry
+        )
+  const evalDescendsFromBase = (bound: Extract<Binding, { readonly kind: 'bound' }>): Proof =>
+    skipUnusedProofs === true && completionRole === 'branch'
+      ? NOT_REQUIRED_BRANCH
+      : baseDescent(
+          target,
+          bound,
+          tip.sha,
+          base,
+          input.allocatedAt,
+          commitPresent,
+          isShallow,
+          checkAncestry
+        )
   let evaluatedOverride:
     | {
         readonly number: number
@@ -1172,37 +1393,21 @@ export const integrationFacts = (
         : { pullRequest: bundledEvidence.pullRequest, lastCommit: bundledEvidence.lastCommit }
     const bound = bindPullRequest(
       reader,
-      checkout,
       target,
       target.pullRequest,
       bundledEvidence?.tip ?? tip.sha,
       preloaded,
-      commitPresent
+      commitPresent,
+      prefetchCommits,
+      checkAncestry,
+      [head, base]
     )
     if (bound.kind === 'bound') {
-      const containsHead = sourceAncestry(
-        checkout,
-        target,
-        bound,
-        tip.sha,
-        head,
-        'HEAD',
-        commitPresent,
-        isShallow
-      )
-      const descendsFromBase = baseDescent(
-        checkout,
-        target,
-        bound,
-        tip.sha,
-        base,
-        input.allocatedAt,
-        commitPresent,
-        isShallow
-      )
+      const containsHead = evalContainsHead(bound)
+      const descendsFromBase = evalDescendsFromBase(bound)
       if (
-        (input.completionRole === 'branch' && containsHead.kind === 'yes') ||
-        (input.completionRole === 'agent' && descendsFromBase.kind === 'yes')
+        (completionRole === 'branch' && containsHead.kind === 'yes') ||
+        (completionRole === 'agent' && descendsFromBase.kind === 'yes')
       )
         return {
           tip: tip.sha,
@@ -1243,7 +1448,17 @@ export const integrationFacts = (
     const cached = evaluatedOverride?.number === number ? evaluatedOverride : undefined
     const bound =
       cached?.binding ??
-      bindPullRequest(reader, checkout, target, number, tip.sha, undefined, commitPresent)
+      bindPullRequest(
+        reader,
+        target,
+        number,
+        tip.sha,
+        undefined,
+        commitPresent,
+        prefetchCommits,
+        checkAncestry,
+        [head, base, ...(siblingSeeds.get(number) ?? [])]
+      )
     if (bound.kind === 'rejected') {
       rejected.push(bound.reason)
       continue
@@ -1254,7 +1469,14 @@ export const integrationFacts = (
     }
     if (via.every(seed => seed === 'sibling')) {
       const containment = (siblingSeeds.get(number) ?? []).map(commit =>
-        sourceContains(checkout, bound.label, bound.mergedHead, commit, commitPresent, isShallow)
+        sourceContains(
+          bound.label,
+          bound.mergedHead,
+          commit,
+          commitPresent,
+          isShallow,
+          checkAncestry
+        )
       )
       if (!containment.some(proof => proof.kind === 'yes')) {
         const unproven = containment.filter(proof => proof.kind === 'unknown')
@@ -1272,21 +1494,8 @@ export const integrationFacts = (
     pullRequests.push({
       label: bound.label,
       seeds: via,
-      containsHead:
-        cached?.containsHead ??
-        sourceAncestry(checkout, target, bound, tip.sha, head, 'HEAD', commitPresent, isShallow),
-      descendsFromBase:
-        cached?.descendsFromBase ??
-        baseDescent(
-          checkout,
-          target,
-          bound,
-          tip.sha,
-          base,
-          input.allocatedAt,
-          commitPresent,
-          isShallow
-        ),
+      containsHead: cached?.containsHead ?? evalContainsHead(bound),
+      descendsFromBase: cached?.descendsFromBase ?? evalDescendsFromBase(bound),
     })
   }
   if (found.size === 0 && unknown.length === 0)

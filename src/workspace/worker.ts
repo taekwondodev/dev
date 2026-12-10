@@ -512,7 +512,7 @@ if (port !== null && engine !== undefined) {
         const evidence = loadedEvidence as typeof Evidence
         return engine
           .run(authority =>
-            release.checkTask(
+            release.checkTaskAsync(
               authority,
               request.taskId,
               readersUntil(evidence, sentAt + evidence.PROVIDER_BUDGET_MS),

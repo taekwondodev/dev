@@ -143,6 +143,76 @@ export const gitResult = (cwd: string, args: readonly string[], input?: string):
   return completed(cwd, runGit(PATH_GIT, cwd, args, input))
 }
 
+const runGitAsync = (
+  executable: string,
+  cwd: string,
+  args: readonly string[],
+  input?: string
+): Promise<
+  | { readonly kind: 'ok'; readonly result: GitResult }
+  | { readonly kind: 'error'; readonly error: Error }
+> =>
+  new Promise(resolveRun => {
+    const child = execFile(
+      executable,
+      gitArguments(args),
+      {
+        cwd,
+        encoding: 'utf8',
+        windowsHide: true,
+        maxBuffer: 64 * 1024 * 1024,
+        timeout: GIT_TIMEOUT_MS,
+        env: gitEnvironment(),
+      },
+      (error, stdout, stderr) => {
+        if (error === null) {
+          resolveRun({ kind: 'ok', result: { status: 0, stdout, stderr } })
+          return
+        }
+        if (
+          typeof error.code === 'number' &&
+          !error.killed &&
+          (error.signal === null || error.signal === undefined)
+        ) {
+          resolveRun({ kind: 'ok', result: { status: error.code, stdout, stderr } })
+          return
+        }
+        if (error.signal !== null && error.signal !== undefined && !error.killed) {
+          resolveRun({ kind: 'ok', result: { status: null, stdout, stderr } })
+          return
+        }
+        resolveRun({ kind: 'error', error })
+      }
+    )
+    if (input !== undefined) child.stdin?.end(input)
+  })
+
+export const gitResultAsync = async (
+  cwd: string,
+  args: readonly string[],
+  input?: string
+): Promise<GitResult> => {
+  const executable = gitExecutable()
+  const first = await runGitAsync(executable, cwd, args, input)
+  if (first.kind === 'ok') return first.result
+  if (executable !== PATH_GIT && !existsSync(executable)) {
+    resetIdentityGit()
+    const retry = await runGitAsync(PATH_GIT, cwd, args, input)
+    if (retry.kind === 'ok') return retry.result
+    throw gitBlocked(
+      existsSync(cwd)
+        ? `Cannot run Git: ${retry.error.message}`
+        : `Directory does not exist: ${cwd}`
+    )
+  }
+  throw gitBlocked(
+    existsSync(cwd) ? `Cannot run Git: ${first.error.message}` : `Directory does not exist: ${cwd}`
+  )
+}
+
+const gitAsync = async (cwd: string, args: readonly string[], input?: string): Promise<string> =>
+  succeeded(args, await gitResultAsync(cwd, args, input))
+
 const fileHasAttributeRules = (path: string): boolean => {
   const file = readSmallRegularFile(path, MAX_PACKED_REFS_BYTES)
   if (file.kind === 'missing') return false
@@ -315,14 +385,23 @@ export const currentCommit = (workspace: GitWorkspace): string => {
   return workspace.head
 }
 
+const MAX_CLEAN_COMMIT_TREES = 256
+const cleanCommitTrees = new Set<string>()
+
 export const assertManagedCheckoutSupported = (source: GitWorkspace, commit: string): void => {
+  const treeKey = `${source.commonPath}\0${commit}`
+  if (cleanCommitTrees.has(treeKey) && !hasExternalGitAttributes(source.commonPath)) return
   const trackedPaths = git(source.path, ['ls-tree', '-r', '--name-only', '-z', commit])
   if (trackedPaths.length === 0) return
   const hasTreeAttributes =
     trackedPaths.startsWith('.gitattributes\0') ||
     trackedPaths.includes('\0.gitattributes\0') ||
     trackedPaths.includes('/.gitattributes\0')
-  if (!hasTreeAttributes && !hasExternalGitAttributes(source.commonPath)) return
+  if (!hasTreeAttributes) {
+    if (cleanCommitTrees.size >= MAX_CLEAN_COMMIT_TREES) cleanCommitTrees.clear()
+    cleanCommitTrees.add(treeKey)
+    if (!hasExternalGitAttributes(source.commonPath)) return
+  }
   const attributes = git(
     source.path,
     ['check-attr', `--source=${commit}`, '--stdin', '-z', 'filter'],
@@ -497,20 +576,25 @@ const parsePorcelainV2 = (
   return { tracked, untracked, ignored }
 }
 
+const worktreeStatusArgs = (options?: { readonly includeIgnored?: boolean }): readonly string[] => [
+  'status',
+  '--porcelain=v2',
+  '-z',
+  '--untracked-files=all',
+  options?.includeIgnored === false ? '--ignored=no' : '--ignored=traditional',
+  '--ignore-submodules=none',
+]
+
 export const worktreeStatus = (
   checkout: string,
   options?: { readonly includeIgnored?: boolean }
-): WorktreeStatus =>
-  parsePorcelainV2(
-    git(checkout, [
-      'status',
-      '--porcelain=v2',
-      '-z',
-      '--untracked-files=all',
-      options?.includeIgnored === false ? '--ignored=no' : '--ignored=traditional',
-      '--ignore-submodules=none',
-    ])
-  )
+): WorktreeStatus => parsePorcelainV2(git(checkout, worktreeStatusArgs(options)))
+
+export const worktreeStatusAsync = async (
+  checkout: string,
+  options?: { readonly includeIgnored?: boolean }
+): Promise<WorktreeStatus> =>
+  parsePorcelainV2(await gitAsync(checkout, worktreeStatusArgs(options)))
 
 export const changedFileCount = (checkout: string): number => {
   const { tracked, untracked } = worktreeStatus(checkout, { includeIgnored: false })
@@ -529,11 +613,82 @@ export const symbolicBranch = (checkout: string, gitAdminPath?: string): string 
   throw gitBlocked(`Cannot read the symbolic HEAD: ${failureText(result)}`)
 }
 
-export const remoteUrl = (checkout: string, remote: string): string | undefined => {
+const SECTION_HEADER = /^\[([^\]]+)\]$/
+const REMOTE_SECTION = /^remote\s+"([^"\\]+)"$/i
+
+const readDirectRemoteUrl = (
+  commonPath: string,
+  remote: string
+): { readonly found: true; readonly url: string | undefined } | { readonly found: false } => {
+  if (
+    process.env.GIT_CONFIG !== undefined ||
+    process.env.GIT_CONFIG_GLOBAL !== undefined ||
+    process.env.GIT_CONFIG_SYSTEM !== undefined
+  )
+    return { found: false }
+  const config = readSmallRegularFile(join(commonPath, 'config'), MAX_PACKED_REFS_BYTES)
+  if (config.kind !== 'ok') return { found: false }
+  if (/\[include|worktreeconfig|insteadof/i.test(config.content)) return { found: false }
+  let inTarget = false
+  let value: string | undefined
+  for (const rawLine of config.content.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (line.length === 0 || line.startsWith('#') || line.startsWith(';')) continue
+    if (line.endsWith('\\')) return { found: false }
+    const section = SECTION_HEADER.exec(line)
+    if (section !== null) {
+      const header = section[1]?.trim() ?? ''
+      const remoteMatch = REMOTE_SECTION.exec(header)
+      inTarget = remoteMatch !== null && remoteMatch[1] === remote
+      continue
+    }
+    if (!inTarget) continue
+    const eq = line.indexOf('=')
+    if (eq === -1) continue
+    const key = line.slice(0, eq).trim().toLowerCase()
+    if (key !== 'url') continue
+    if (value !== undefined) return { found: false }
+    const rawValue = line.slice(eq + 1).trim()
+    if (
+      rawValue.length === 0 ||
+      rawValue.includes('"') ||
+      rawValue.includes('\\') ||
+      rawValue.includes('#') ||
+      rawValue.includes(';')
+    )
+      return { found: false }
+    value = rawValue
+  }
+  return { found: true, url: value }
+}
+
+export const remoteUrl = (
+  checkout: string,
+  remote: string,
+  commonPath?: string
+): string | undefined => {
+  const common = commonPath ?? resolveGitDirs(checkout)?.commonPath
+  if (common !== undefined) {
+    const direct = readDirectRemoteUrl(common, remote)
+    if (direct.found) return direct.url
+  }
   const result = gitResult(checkout, ['config', '--get', `remote.${remote}.url`])
   if (result.status === 0) return result.stdout.trim()
   if (result.status === 1) return undefined
   throw gitBlocked(`Cannot read remote ${remote}: ${failureText(result)}`)
+}
+
+export const remoteUrls = (checkout: string): readonly string[] => {
+  const urls = new Set<string>()
+  for (const line of git(checkout, ['remote', '-v']).split(/\r?\n/)) {
+    const tab = line.indexOf('\t')
+    if (tab === -1) continue
+    const rest = line.slice(tab + 1)
+    const suffix = rest.lastIndexOf(' (')
+    const url = (suffix === -1 ? rest : rest.slice(0, suffix)).trim()
+    if (url.length > 0) urls.add(url)
+  }
+  return [...urls]
 }
 
 export const remoteNames = (checkout: string): readonly string[] =>
@@ -580,7 +735,18 @@ export const isShallowRepository = (checkout: string, commonPath?: string): bool
   return git(checkout, ['rev-parse', '--is-shallow-repository']) === 'true'
 }
 
-export const resolveLocalRef = (checkout: string, ref: string): string | undefined => {
+export const resolveLocalRef = (
+  checkout: string,
+  ref: string,
+  commonPath?: string
+): string | undefined => {
+  if (ref.startsWith(BRANCH_PREFIX)) {
+    const common = commonPath ?? resolveGitDirs(checkout)?.commonPath
+    if (common !== undefined) {
+      const direct = resolveDirectBranchRef(common, ref)
+      if (direct !== undefined) return direct
+    }
+  }
   const result = gitResult(checkout, [
     'rev-parse',
     '--verify',
@@ -595,17 +761,60 @@ export const resolveLocalRef = (checkout: string, ref: string): string | undefin
 export const hasCommit = (checkout: string, sha: string): boolean =>
   gitResult(checkout, ['cat-file', '-e', ...operands(`${sha}^{commit}`)]).status === 0
 
+export const hasCommits = (
+  checkout: string,
+  shas: readonly string[]
+): ReadonlyMap<string, boolean> => {
+  const unique = [...new Set(shas)]
+  const map = new Map<string, boolean>()
+  if (unique.length === 0) return map
+  if (unique.length === 1) {
+    const [only] = unique
+    if (only !== undefined) map.set(only, hasCommit(checkout, only))
+    return map
+  }
+  const result = gitResult(
+    checkout,
+    ['cat-file', '--batch-check=%(objecttype)'],
+    unique.map(sha => `${sha}^{commit}\n`).join('')
+  )
+  if (result.status === 0) {
+    const lines = result.stdout.replace(/\r?\n$/, '').split(/\r?\n/)
+    if (lines.length === unique.length) {
+      for (const [index, sha] of unique.entries()) {
+        map.set(sha, lines[index] === 'commit')
+      }
+      return map
+    }
+  }
+  for (const sha of unique) map.set(sha, hasCommit(checkout, sha))
+  return map
+}
+
 export type Ancestry = 'ancestor' | 'not-ancestor' | { readonly error: string }
-export const ancestry = (checkout: string, ancestor: string, descendant: string): Ancestry => {
-  const result = gitResult(checkout, [
-    'merge-base',
-    '--is-ancestor',
-    ...operands(ancestor, descendant),
-  ])
+const interpretAncestry = (result: GitResult): Ancestry => {
   if (result.status === 0) return 'ancestor'
   if (result.status === 1) return 'not-ancestor'
   return { error: failureText(result) }
 }
+
+export const ancestry = (checkout: string, ancestor: string, descendant: string): Ancestry =>
+  interpretAncestry(
+    gitResult(checkout, ['merge-base', '--is-ancestor', ...operands(ancestor, descendant)])
+  )
+
+export const ancestryAsync = async (
+  checkout: string,
+  ancestor: string,
+  descendant: string
+): Promise<Ancestry> =>
+  interpretAncestry(
+    await gitResultAsync(checkout, [
+      'merge-base',
+      '--is-ancestor',
+      ...operands(ancestor, descendant),
+    ])
+  )
 
 export type RemoteTip = { readonly sha: string } | 'missing' | { readonly error: string }
 export const remoteTip = (checkout: string, remote: string, ref: string): RemoteTip => {
