@@ -16,9 +16,10 @@ import {
   readSync,
   realpathSync,
   rmdirSync,
+  type Dirent,
 } from 'node:fs'
 import type { DatabaseSync } from 'node:sqlite'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
 import { native } from '../core/native.ts'
@@ -194,7 +195,42 @@ const inspectAdminLink = (workspace: Worktree): AdminLink => {
     return { unreadable: errorText(cause) }
   }
 }
+const listedDirect = (workspace: Worktree): boolean | undefined => {
+  if (workspace.path === dirname(workspace.commonPath)) return undefined
+  try {
+    if (!lstatSync(workspace.commonPath).isDirectory()) return undefined
+    if (!lstatSync(join(workspace.commonPath, 'HEAD')).isFile()) return undefined
+  } catch {
+    return undefined
+  }
+  const worktreesDir = join(workspace.commonPath, 'worktrees')
+  let entries: readonly Dirent[]
+  try {
+    entries = readdirSync(worktreesDir, { withFileTypes: true })
+  } catch (cause) {
+    return hasErrorCode(cause, 'ENOENT') ? false : undefined
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) return undefined
+    let gitdir: string
+    try {
+      gitdir = readRegularAdminText(join(worktreesDir, entry.name, 'gitdir')).trim()
+    } catch {
+      return undefined
+    }
+    if (gitdir.length === 0 || !isAbsolute(gitdir) || basename(gitdir) !== '.git') return undefined
+    const candidate = dirname(gitdir)
+    if (candidate === workspace.path) return true
+    try {
+      if (realpathSync.native(candidate) === workspace.path) return true
+    } catch {}
+  }
+  return false
+}
+
 const listed = (workspace: Worktree): boolean | undefined => {
+  const direct = listedDirect(workspace)
+  if (direct !== undefined) return direct
   try {
     return registeredWorktrees(workspace.commonPath).includes(workspace.path)
   } catch {

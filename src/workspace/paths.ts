@@ -1,4 +1,4 @@
-import { realpathSync, statSync } from 'node:fs'
+import { existsSync, realpathSync, statSync } from 'node:fs'
 import { join, relative, resolve, sep } from 'node:path'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
@@ -6,7 +6,7 @@ import { blocked, invalid } from './domain.ts'
 import { lstatIfExists } from './platform.ts'
 import { errorText, systemErrorName } from '../core/error-text.ts'
 import { native } from '../core/native.ts'
-import { gitResult } from './git.ts'
+import { gitResult, resolveGitDirs } from './git.ts'
 
 export {
   canonicalConversationFile,
@@ -56,6 +56,21 @@ interface GitCheckoutIdentity {
 }
 
 const gitCheckoutIdentity = (checkout: string): GitCheckoutIdentity => {
+  const dirs = resolveGitDirs(checkout)
+  if (
+    dirs !== undefined &&
+    existsSync(join(dirs.gitAdminPath, 'HEAD')) &&
+    existsSync(join(dirs.commonPath, 'objects'))
+  ) {
+    try {
+      const info = statSync(dirs.commonPath, { bigint: true })
+      return {
+        dev: BigInt.asUintN(32, info.dev),
+        ino: info.ino,
+        toplevel: realpathSync.native(checkout),
+      }
+    } catch {}
+  }
   const git = gitResult(checkout, [
     'rev-parse',
     '--path-format=absolute',

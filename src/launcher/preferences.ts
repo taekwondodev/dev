@@ -33,6 +33,7 @@ import {
   gitArguments,
   gitDiscoveryOverridden,
   gitEnvironment,
+  gitExecutable,
   gitdirPointer,
 } from '../workspace/git-env.ts'
 
@@ -82,7 +83,7 @@ const runGit = (
           GIT_TERMINAL_PROMPT: '0',
         }
     const child = execFile(
-      'git',
+      gitExecutable(),
       argv,
       { encoding: 'utf8', timeout: GIT_TIMEOUT_MS, maxBuffer: 1024 * 1024, env },
       (error, stdout) => {
@@ -192,17 +193,26 @@ export const inspectGitRoot = (cwd: string): Effect.Effect<GitRootIdentity> =>
           ? { root: inspected.root, identity: inspected.commonDir }
           : { root: undefined, identity: resolve(cwd) }
       )
-    return Effect.all(
-      {
-        root: runGit(cwd, ['rev-parse', '--show-toplevel']).pipe(
-          Effect.orElseSucceed(() => undefined)
-        ),
-        identity: runGit(cwd, ['rev-parse', '--git-common-dir']).pipe(
-          Effect.map(commonDir => resolve(cwd, commonDir)),
-          Effect.orElseSucceed(() => resolve(cwd))
-        ),
-      },
-      { concurrency: 'unbounded' }
+    return runGit(cwd, ['rev-parse', '--show-toplevel', '--git-common-dir']).pipe(
+      Effect.map((output): GitRootIdentity => {
+        const lines = output.split(/\r?\n/)
+        const root = lines[0]?.trim()
+        const commonDir = lines[1]?.trim()
+        if (
+          root !== undefined &&
+          root.length > 0 &&
+          commonDir !== undefined &&
+          commonDir.length > 0
+        )
+          return { root, identity: resolve(cwd, commonDir) }
+        return { root: root || undefined, identity: resolve(cwd) }
+      }),
+      Effect.catch(() =>
+        runGit(cwd, ['rev-parse', '--git-common-dir']).pipe(
+          Effect.map(commonDir => ({ root: undefined, identity: resolve(cwd, commonDir) })),
+          Effect.orElseSucceed(() => ({ root: undefined, identity: resolve(cwd) }))
+        )
+      )
     )
   })
 

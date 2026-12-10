@@ -1,15 +1,7 @@
-import {
-  accessSync,
-  constants,
-  existsSync,
-  lstatSync,
-  realpathSync,
-  statSync,
-  type BigIntStats,
-} from 'node:fs'
+import { existsSync, lstatSync, realpathSync, type BigIntStats } from 'node:fs'
 import { execFile, spawnSync, type SpawnSyncReturns } from 'node:child_process'
 import { homedir } from 'node:os'
-import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
 import { errorText } from '../core/error-text.ts'
@@ -22,7 +14,19 @@ import {
   type IsolateTarget,
   type WorkspaceHead,
 } from './domain.ts'
-import { GIT_TIMEOUT_MS, gitArguments, gitEnvironment } from './git-env.ts'
+import {
+  GIT_TIMEOUT_MS,
+  PATH_GIT,
+  XCRUN_LAUNCHER,
+  gitArguments,
+  gitEnvironment,
+  gitExecutable,
+  resetIdentityGit,
+  resolveDirectIdentityGit,
+  selectedInEveryDirectory,
+  setResolvedIdentityGit,
+  type GitLauncher,
+} from './git-env.ts'
 import {
   BRANCH_PREFIX,
   MAX_PACKED_REFS_BYTES,
@@ -32,7 +36,13 @@ import {
   resolveGitDirs,
 } from './git-metadata.ts'
 
-export { GIT_TIMEOUT_MS, gitArguments, gitEnvironment } from './git-env.ts'
+export {
+  GIT_TIMEOUT_MS,
+  gitArguments,
+  gitEnvironment,
+  gitExecutable,
+  type GitLauncher,
+} from './git-env.ts'
 export {
   readDirectHead,
   readDirectHeadCommit,
@@ -58,15 +68,6 @@ export interface GitResult {
   readonly stdout: string
   readonly stderr: string
 }
-
-const PATH_GIT = 'git'
-
-export interface GitLauncher {
-  readonly git: string
-  readonly finder: string
-}
-
-const XCRUN_LAUNCHER: GitLauncher = { git: '/usr/bin/git', finder: '/usr/bin/xcrun' }
 
 const runGit = (
   executable: string,
@@ -94,43 +95,24 @@ const completed = (cwd: string, result: SpawnSyncReturns<string>): GitResult => 
   return { status: result.status, stdout: result.stdout, stderr: result.stderr }
 }
 
-let identityGit = PATH_GIT
-let identityPath: string | undefined
-let defaultResolutionStarted = false
-let defaultResolutionPath: string | undefined
-
-const resetIdentityGit = (): void => {
-  identityGit = PATH_GIT
-  identityPath = undefined
-}
-
-export const gitResult = (cwd: string, args: readonly string[], input?: string): GitResult => {
-  const executable = gitExecutable()
-  if (executable === PATH_GIT) return completed(cwd, runGit(PATH_GIT, cwd, args, input))
-  const result = runGit(executable, cwd, args, input)
-  if (result.error === undefined || existsSync(executable)) return completed(cwd, result)
-  resetIdentityGit()
-  return completed(cwd, runGit(PATH_GIT, cwd, args, input))
-}
-
-const selectedInEveryDirectory = (name: string): string | undefined => {
-  for (const directory of (process.env.PATH ?? '').split(delimiter)) {
-    if (!isAbsolute(directory)) return undefined
-    const candidate = join(directory, name)
-    try {
-      accessSync(candidate, constants.X_OK)
-      if (statSync(candidate).isFile()) return candidate
-    } catch {}
-  }
-  return undefined
-}
+let fallbackFinderStarted = false
+let fallbackFinderPath: string | undefined
+let fallbackFinderDeveloperDir: string | undefined
 
 export const resolveIdentityGit = (launcher: GitLauncher = XCRUN_LAUNCHER): void => {
   const currentPath = process.env.PATH
+  const currentDeveloperDir = process.env.DEVELOPER_DIR
   if (launcher === XCRUN_LAUNCHER) {
-    if (defaultResolutionStarted && defaultResolutionPath === currentPath) return
-    defaultResolutionStarted = true
-    defaultResolutionPath = currentPath
+    if (resolveDirectIdentityGit()) return
+    if (
+      fallbackFinderStarted &&
+      fallbackFinderPath === currentPath &&
+      fallbackFinderDeveloperDir === currentDeveloperDir
+    )
+      return
+    fallbackFinderStarted = true
+    fallbackFinderPath = currentPath
+    fallbackFinderDeveloperDir = currentDeveloperDir
   }
   if (selectedInEveryDirectory(PATH_GIT) !== launcher.git) return
   execFile(
@@ -143,21 +125,22 @@ export const resolveIdentityGit = (launcher: GitLauncher = XCRUN_LAUNCHER): void
         error === null &&
         isAbsolute(found) &&
         found !== launcher.git &&
-        process.env.PATH === currentPath
+        process.env.PATH === currentPath &&
+        process.env.DEVELOPER_DIR === currentDeveloperDir
       ) {
-        identityGit = found
-        identityPath = currentPath
+        setResolvedIdentityGit(found, currentPath, currentDeveloperDir)
       }
     }
   ).unref()
 }
 
-export const gitExecutable = (): string => {
-  if (identityGit !== PATH_GIT && process.env.PATH === identityPath) {
-    if (existsSync(identityGit)) return identityGit
-    resetIdentityGit()
-  }
-  return PATH_GIT
+export const gitResult = (cwd: string, args: readonly string[], input?: string): GitResult => {
+  const executable = gitExecutable()
+  if (executable === PATH_GIT) return completed(cwd, runGit(PATH_GIT, cwd, args, input))
+  const result = runGit(executable, cwd, args, input)
+  if (result.error === undefined || existsSync(executable)) return completed(cwd, result)
+  resetIdentityGit()
+  return completed(cwd, runGit(PATH_GIT, cwd, args, input))
 }
 
 const fileHasAttributeRules = (path: string): boolean => {
@@ -555,8 +538,18 @@ export const remoteHead = (checkout: string, remote: string): RemoteHead => {
   return ref === undefined ? 'missing' : { ref }
 }
 
-export const isShallowRepository = (checkout: string): boolean =>
-  git(checkout, ['rev-parse', '--is-shallow-repository']) === 'true'
+export const isShallowRepository = (checkout: string, commonPath?: string): boolean => {
+  const common = commonPath ?? resolveGitDirs(checkout)?.commonPath
+  if (common !== undefined) {
+    try {
+      lstatSync(join(common, 'shallow'))
+    } catch (cause) {
+      if (typeof cause === 'object' && cause !== null && 'code' in cause && cause.code === 'ENOENT')
+        return false
+    }
+  }
+  return git(checkout, ['rev-parse', '--is-shallow-repository']) === 'true'
+}
 
 export const resolveLocalRef = (checkout: string, ref: string): string | undefined => {
   const result = gitResult(checkout, [

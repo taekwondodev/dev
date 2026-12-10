@@ -1,5 +1,6 @@
 import '../core/compile-cache-adoption.ts'
-import { resolve as resolvePath } from 'node:path'
+import { realpathSync } from 'node:fs'
+import { isAbsolute, resolve as resolvePath } from 'node:path'
 import { parentPort, workerData } from 'node:worker_threads'
 import * as Option from 'effect/Option'
 import {
@@ -44,8 +45,8 @@ import { performHandoff, selectWorkspace } from './transitions.ts'
 import type * as Evidence from './evidence.ts'
 import type * as EvidenceRecords from './evidence-records.ts'
 import type * as Release from './release.ts'
-import { canonicalGitWorkspace, resolveIdentityGit } from './git.ts'
-import { getWorkspace } from './records.ts'
+import { canonicalGitWorkspace, resolveGitDirs, resolveIdentityGit } from './git.ts'
+import { getWorkspace, matchesVerifiedConfigStamp, rememberConfigStamp } from './records.ts'
 import { errorText } from '../core/error-text.ts'
 import { now } from './platform.ts'
 
@@ -199,8 +200,29 @@ const registeredRepositoryOf = (
   authority: WorkspaceAuthority,
   cwd: string
 ): WorkspaceId | undefined => {
+  if (isAbsolute(cwd)) {
+    try {
+      const resolvedCwd = realpathSync.native(cwd)
+      const dirs = resolveGitDirs(resolvedCwd)
+      if (dirs !== undefined) {
+        const record = authority.findRepositoryByCommonPath(dirs.commonPath)
+        if (
+          record !== undefined &&
+          matchesVerifiedConfigStamp(
+            resolvedCwd,
+            dirs.commonPath,
+            dirs.gitAdminPath,
+            record.objectFormat
+          )
+        )
+          return record.id
+      }
+    } catch {}
+  }
   try {
-    return authority.findRepository(canonicalGitWorkspace(cwd))
+    const git = canonicalGitWorkspace(cwd)
+    rememberConfigStamp(git)
+    return authority.findRepository(git)
   } catch {
     return undefined
   }

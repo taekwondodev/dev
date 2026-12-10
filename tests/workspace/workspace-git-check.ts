@@ -21,7 +21,9 @@ import {
   assertUnfilteredIndex,
   canonicalGitWorkspace,
   checkoutHead,
+  gitExecutable,
   indexPaths,
+  isShallowRepository,
   readDirectHead,
   readDirectHeadCommit,
   resolveIdentityGit,
@@ -531,6 +533,39 @@ try {
           else process.env[key] = value
         }
       }
+    }
+  )
+
+  await claim(
+    'on macOS, gitExecutable resolves directly to Xcode/CLT git synchronously without waiting on xcrun, and isShallowRepository fast-paths non-shallow repos',
+    () => {
+      if (process.platform === 'darwin' && systemGit === '/usr/bin/git') {
+        const savedPath = process.env.PATH
+        process.env.PATH = '/usr/bin:/bin'
+        try {
+          const resolved = gitExecutable()
+          assert.notEqual(resolved, 'git', 'resolved directly off /usr/bin/git')
+          assert.notEqual(resolved, '/usr/bin/git', 'does not stay on the xcrun shim')
+          assert.ok(resolved.endsWith('/usr/bin/git'), `unexpected resolved git: ${resolved}`)
+        } finally {
+          process.env.PATH = savedPath
+        }
+      }
+
+      const shallowRepo = join(sandbox, 'shallow-check')
+      mkdirSync(shallowRepo, { recursive: true })
+      runSystemGit(shallowRepo, 'init', '-b', 'main')
+      writeFileSync(join(shallowRepo, 'a.txt'), 'one\n')
+      runSystemGit(shallowRepo, 'add', 'a.txt')
+      runSystemGit(shallowRepo, 'commit', '-m', 'first')
+      const headSha = runSystemGit(shallowRepo, 'rev-parse', 'HEAD')
+      const common = join(shallowRepo, '.git')
+      assert.equal(isShallowRepository(shallowRepo, common), false)
+
+      writeFileSync(join(common, 'shallow'), `${headSha}\n`)
+      assert.equal(isShallowRepository(shallowRepo, common), true)
+      rmSync(join(common, 'shallow'))
+      assert.equal(isShallowRepository(shallowRepo, common), false)
     }
   )
 
