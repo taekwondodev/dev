@@ -528,20 +528,75 @@ registerHooks({
   const distCache = join(worktree, '.dev', 'dist', '0123456789abcdef', 'launcher-runtime.mjs')
   mkdirSync(join(worktree, '.dev', 'dist', '0123456789abcdef'), { recursive: true })
   writeFileSync(distCache, 'bundle\n')
+  const worktreeRuntime = Scope.makeUnsafe()
+  try {
+    const lease = await Effect.runPromise(
+      Scope.provide(worktreeRuntime)(
+        acquireRuntime(dataHome, { installationPath: worktree, namespacePath: root })
+      )
+    )
+    await Effect.runPromise(lease.protect({ path: sessionFile, sessionId: 'upgrade-worktree' }))
+    assert.ok(existsSync(join(worktree, '.dev', 'coordination', 'installation.lock')))
+    assert.ok(existsSync(join(worktree, '.dev', 'coordination', 'conversations')))
+    await assert.rejects(
+      place('origin/main', { kind: 'created', branch: 'chore/upgrade-2026-10-17' }),
+      /Refusing to reuse .*a dev session or maintenance process is running from it; stop that process and retry/,
+      'a live runtime holding the upgrade worktree installation lock blocks reuse'
+    )
+  } finally {
+    await Effect.runPromise(Scope.close(worktreeRuntime, Exit.void))
+  }
+  const retiredConversationDir = join(
+    worktree,
+    '.dev',
+    'coordination',
+    'conversations.01234567-89ab-4def-8123-456789abcdef.retired'
+  )
+  mkdirSync(retiredConversationDir, { recursive: true })
+  writeFileSync(join(retiredConversationDir, 'old.lock'), 'dev-lock\n')
+  const unexpectedCoordination = join(worktree, '.dev', 'coordination', 'user-note.txt')
+  writeFileSync(unexpectedCoordination, 'keep me\n')
+  await assert.rejects(
+    place('origin/main', { kind: 'created', branch: 'chore/upgrade-2026-10-17' }),
+    /user-note\.txt/,
+    'an unexpected file inside .dev/coordination still blocks reuse'
+  )
+  rmSync(unexpectedCoordination)
   await place('origin/main', { kind: 'created', branch: 'chore/upgrade-2026-10-17' })
   assert.equal(git(['branch', '--show-current'], worktree), 'chore/upgrade-2026-10-17')
   assert.equal(readFileSync(join(worktree, 'tracked.txt'), 'utf8'), 'upgrade\n')
   assert.equal(existsSync(join(worktree, 'node_modules')), false)
   assert.equal(existsSync(join(worktree, '.dev', 'dist')), false, 'dist cache is cleared on reuse')
+  assert.equal(
+    existsSync(join(worktree, '.dev', 'coordination')),
+    false,
+    'idle coordination lock state is cleared on reuse'
+  )
   assert.ok(existsSync(join(piRelease, 'package.json')), 'the linked Pi release is left intact')
   assert.ok(existsSync(nativeCache), 'the native addon cache survives reuse')
+  writeFileSync(
+    join(worktree, 'package.json'),
+    JSON.stringify({ type: 'module', scripts: manifest.scripts, config: { pi: '1.1.0' } })
+  )
+  await Effect.runPromise(
+    Effect.scoped(acquireRuntime(dataHome, { installationPath: worktree, namespacePath: root }))
+  )
+  assert.ok(existsSync(join(worktree, '.dev', 'coordination', 'installation.lock')))
+  await place('origin/main', { kind: 'created', branch: 'chore/upgrade-2026-10-18' })
+  assert.equal(git(['branch', '--show-current'], worktree), 'chore/upgrade-2026-10-18')
+  assert.equal(
+    git(['branch', '--list', 'chore/upgrade-2026-10-17']),
+    '',
+    'an interrupted own attempt with an idle installation lock is reclaimed and its branch removed'
+  )
+  assert.equal(existsSync(join(worktree, '.dev', 'coordination')), false)
   await update()
   assert.equal(existsSync(worktree), false, 'a worktree reused by a later upgrade is cleaned up')
   assert.equal(
     inspectWorkspaces(authority, { cwd: checkout }).some(view => view.path === worktree),
     false
   )
-  assert.equal(git(['branch', '--list', 'chore/upgrade-2026-10-17']), '')
+  assert.equal(git(['branch', '--list', 'chore/upgrade-2026-10-18']), '')
   git(['worktree', 'add', '--quiet', worktree, branch])
   registerWorkspace(authority, repository, canonicalGitWorkspace(worktree))
   writeFileSync(
