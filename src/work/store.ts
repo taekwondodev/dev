@@ -329,7 +329,7 @@ const removeDirectory = async (root: string, id: AttemptId): Promise<void> => {
   if (info === undefined) return
   if (info.isSymbolicLink() || !info.isDirectory()) fail('unsafe-path')
   try {
-    native().removePathRecursive(path)
+    await rm(path, { recursive: true, force: true })
   } catch (cause) {
     throw pathFailure(cause)
   }

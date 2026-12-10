@@ -760,6 +760,7 @@ export interface GitObservationCache {
   ) => Promise<Ancestry>
   readonly isShallow: (commonPath: string, checkout: string) => boolean
   readonly remoteUrl: (commonPath: string, checkout: string, remote: string) => string | undefined
+  readonly withoutRemotes: () => GitObservationCache
 }
 
 interface RepoObservationBucket {
@@ -784,17 +785,17 @@ export const createGitObservationCache = (): GitObservationCache => {
     }
     return bucket
   }
-  return {
-    markCommitPresent: (commonPath, sha) => {
+  const baseCache = {
+    markCommitPresent: (commonPath: string, sha: string) => {
       if (sha.length > 0) bucketOf(commonPath).commits.set(sha, true)
     },
-    prefetchCommits: (commonPath, checkout, shas) => {
+    prefetchCommits: (commonPath: string, checkout: string, shas: readonly string[]) => {
       const bucket = bucketOf(commonPath)
       const missing = shas.filter(sha => sha.length > 0 && !bucket.commits.has(sha))
       if (missing.length === 0) return
       for (const [sha, present] of hasCommits(checkout, missing)) bucket.commits.set(sha, present)
     },
-    hasCommit: (commonPath, checkout, sha) => {
+    hasCommit: (commonPath: string, checkout: string, sha: string) => {
       const bucket = bucketOf(commonPath)
       const known = bucket.commits.get(sha)
       if (known !== undefined) return known
@@ -802,8 +803,8 @@ export const createGitObservationCache = (): GitObservationCache => {
       bucket.commits.set(sha, present)
       return present
     },
-    ancestry: (commonPath, checkout, ancestor, descendant) => {
-      if (ancestor === descendant) return 'ancestor'
+    ancestry: (commonPath: string, checkout: string, ancestor: string, descendant: string) => {
+      if (ancestor === descendant) return 'ancestor' as const
       const bucket = bucketOf(commonPath)
       const key = `${ancestor}\0${descendant}`
       const known = bucket.ancestry.get(key)
@@ -812,8 +813,13 @@ export const createGitObservationCache = (): GitObservationCache => {
       if (typeof result === 'string') bucket.ancestry.set(key, result)
       return result
     },
-    ancestryAsync: async (commonPath, checkout, ancestor, descendant) => {
-      if (ancestor === descendant) return 'ancestor'
+    ancestryAsync: async (
+      commonPath: string,
+      checkout: string,
+      ancestor: string,
+      descendant: string
+    ) => {
+      if (ancestor === descendant) return 'ancestor' as const
       const bucket = bucketOf(commonPath)
       const key = `${ancestor}\0${descendant}`
       const known = bucket.ancestry.get(key)
@@ -822,18 +828,28 @@ export const createGitObservationCache = (): GitObservationCache => {
       if (typeof result === 'string') bucket.ancestry.set(key, result)
       return result
     },
-    isShallow: (commonPath, checkout) => {
+    isShallow: (commonPath: string, checkout: string) => {
       const bucket = bucketOf(commonPath)
       bucket.shallow ??= isShallowRepository(checkout, commonPath)
       return bucket.shallow
     },
+  }
+  const cacheWithoutRemotes: GitObservationCache = {
+    ...baseCache,
+    remoteUrl: (commonPath, checkout, remote) => remoteUrl(checkout, remote, commonPath),
+    withoutRemotes: () => cacheWithoutRemotes,
+  }
+  return {
+    ...baseCache,
     remoteUrl: (commonPath, checkout, remote) => {
       const bucket = bucketOf(commonPath)
-      if (bucket.remotes.has(remote)) return bucket.remotes.get(remote)
+      const key = `${checkout}\0${remote}`
+      if (bucket.remotes.has(key)) return bucket.remotes.get(key)
       const url = remoteUrl(checkout, remote, commonPath)
-      bucket.remotes.set(remote, url)
+      bucket.remotes.set(key, url)
       return url
     },
+    withoutRemotes: () => cacheWithoutRemotes,
   }
 }
 

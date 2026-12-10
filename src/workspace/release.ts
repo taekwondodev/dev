@@ -206,12 +206,14 @@ const listedDirect = (workspace: Worktree): boolean | undefined => {
   try {
     if (!lstatSync(workspace.commonPath).isDirectory()) return undefined
     if (!lstatSync(join(workspace.commonPath, 'HEAD')).isFile()) return undefined
+    if (!lstatSync(join(workspace.commonPath, 'objects')).isDirectory()) return undefined
   } catch {
     return undefined
   }
   const worktreesDir = join(workspace.commonPath, 'worktrees')
   let entries: readonly Dirent[]
   try {
+    if (!lstatSync(worktreesDir).isDirectory()) return undefined
     entries = readdirSync(worktreesDir, { withFileTypes: true })
   } catch (cause) {
     return hasErrorCode(cause, 'ENOENT') ? false : undefined
@@ -1407,7 +1409,7 @@ const attemptUnderGates = (
     ...(context.own === undefined ? {} : { own: context.own }),
     ...(context.excluded === undefined ? {} : { excluded: context.excluded }),
     ...(context.sweptSiblings === undefined ? {} : { sweptSiblings: context.sweptSiblings }),
-    ...(context.gitCache === undefined ? {} : { gitCache: context.gitCache }),
+    ...(context.gitCache === undefined ? {} : { gitCache: context.gitCache.withoutRemotes() }),
   }
   const fresh = inDb(authority, repo, db => {
     const workspace = getWorkspace(db, workspaceId)

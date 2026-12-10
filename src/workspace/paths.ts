@@ -1,4 +1,4 @@
-import { existsSync, realpathSync, statSync } from 'node:fs'
+import { realpathSync, statSync } from 'node:fs'
 import { join, relative, resolve, sep } from 'node:path'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
@@ -7,6 +7,7 @@ import { lstatIfExists } from './platform.ts'
 import { errorText, systemErrorName } from '../core/error-text.ts'
 import { native } from '../core/native.ts'
 import { gitResult, resolveGitDirs } from './git.ts'
+import { MAX_PACKED_REFS_BYTES, readDirectHead, readSmallRegularFile } from './git-metadata.ts'
 
 export {
   canonicalConversationFile,
@@ -55,13 +56,18 @@ interface GitCheckoutIdentity {
   readonly toplevel: string
 }
 
+const isTrustedFastGitCheckout = (gitAdminPath: string, commonPath: string): boolean => {
+  if (readDirectHead(gitAdminPath) === undefined) return false
+  if (lstatIfExists(join(commonPath, 'objects'))?.isDirectory() !== true) return false
+  if (lstatIfExists(join(commonPath, 'refs'))?.isDirectory() !== true) return false
+  const config = readSmallRegularFile(join(commonPath, 'config'), MAX_PACKED_REFS_BYTES)
+  if (config.kind !== 'ok') return false
+  return !/bare|worktree|\[include/i.test(config.content)
+}
+
 const gitCheckoutIdentity = (checkout: string): GitCheckoutIdentity => {
   const dirs = resolveGitDirs(checkout)
-  if (
-    dirs !== undefined &&
-    existsSync(join(dirs.gitAdminPath, 'HEAD')) &&
-    existsSync(join(dirs.commonPath, 'objects'))
-  ) {
+  if (dirs !== undefined && isTrustedFastGitCheckout(dirs.gitAdminPath, dirs.commonPath)) {
     try {
       const info = statSync(dirs.commonPath, { bigint: true })
       return {

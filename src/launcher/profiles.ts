@@ -232,9 +232,8 @@ export const CANNOT_COMPOSE_PROFILE_RESOURCES = 'Cannot compose profile resource
 
 export const composeResources: (
   options: ComposeResourcesOptions
-) => Effect.Effect<ComposedResources, ProfileError, FileSystem.FileSystem> = Effect.fnUntraced(
+) => Effect.Effect<ComposedResources, ProfileError> = Effect.fnUntraced(
   function* (options) {
-    yield* FileSystem.FileSystem
     const sharedSkills = resolve(yield* homeDirectory, '.agents/skills')
     const canonicalCwd = canonicalOrResolve(options.cwd)
     const canonicalRoot =

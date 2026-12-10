@@ -184,7 +184,10 @@ const runGitAsync = (
         resolveRun({ kind: 'error', error })
       }
     )
-    if (input !== undefined) child.stdin?.end(input)
+    if (input !== undefined) {
+      child.stdin?.on('error', () => undefined)
+      child.stdin?.end(input)
+    }
   })
 
 export const gitResultAsync = async (
@@ -683,16 +686,22 @@ const readDirectRemoteUrl = (
     const line = rawLine.trim()
     if (line.length === 0 || line.startsWith('#') || line.startsWith(';')) continue
     if (line.endsWith('\\')) return { found: false }
-    const section = SECTION_HEADER.exec(line)
-    if (section !== null) {
+    if (line.startsWith('[')) {
+      const section = SECTION_HEADER.exec(line)
+      if (section === null) return { found: false }
       const header = section[1]?.trim() ?? ''
-      const remoteMatch = REMOTE_SECTION.exec(header)
-      inTarget = remoteMatch !== null && remoteMatch[1] === remote
+      if (/^remote(?:\s|\.)/i.test(header)) {
+        const remoteMatch = REMOTE_SECTION.exec(header)
+        if (remoteMatch === null) return { found: false }
+        inTarget = remoteMatch[1] === remote
+      } else {
+        inTarget = false
+      }
       continue
     }
     if (!inTarget) continue
     const eq = line.indexOf('=')
-    if (eq === -1) continue
+    if (eq === -1) return { found: false }
     const key = line.slice(0, eq).trim().toLowerCase()
     if (key !== 'url') continue
     if (value !== undefined) return { found: false }
@@ -738,12 +747,6 @@ export const remoteUrls = (checkout: string): readonly string[] => {
   }
   return [...urls]
 }
-
-export const remoteNames = (checkout: string): readonly string[] =>
-  git(checkout, ['remote']).split('\n').filter(Boolean)
-
-export const remotePushUrls = (checkout: string, remote: string): readonly string[] =>
-  git(checkout, ['remote', 'get-url', '--push', '--all', '--', remote]).split('\n').filter(Boolean)
 
 export const branchPushRef = (checkout: string, branch: string): string | undefined => {
   const result = gitResult(checkout, [

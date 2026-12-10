@@ -38,6 +38,8 @@ const runTestGit = (cwd: string, ...args: string[]): string =>
     encoding: 'utf8',
     env: {
       ...process.env,
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_NOSYSTEM: '1',
       GIT_AUTHOR_NAME: 'Test',
       GIT_AUTHOR_EMAIL: 'test@example.com',
       GIT_COMMITTER_NAME: 'Test',
@@ -1776,6 +1778,7 @@ try {
 
       const idxFile = join(repo, '.git', 'index')
       runTestGit(repo, 'update-index', '--index-version', '2')
+      assert.equal(readFileSync(idxFile).readUInt32BE(4), 2)
       assert.deepEqual(native().readGitIndexPaths(idxFile, 20), expectedIndexFromGit(repo))
       assert.deepEqual(indexPaths(repo), expectedIndexFromGit(repo))
       assert.ok(native().readGitIndexPaths(idxFile, 20)?.includes('submod/'))
@@ -1784,9 +1787,12 @@ try {
 
       writeFileSync(join(repo, 'intent.txt'), 'ita\n')
       runTestGit(repo, 'add', '-N', 'intent.txt')
+      assert.equal(readFileSync(idxFile).readUInt32BE(4), 3)
       assert.deepEqual(native().readGitIndexPaths(idxFile, 20), expectedIndexFromGit(repo))
 
       runTestGit(repo, 'update-index', '--index-version', '4')
+      const v4Raw = readFileSync(idxFile)
+      assert.equal(v4Raw.readUInt32BE(4), 4)
       assert.deepEqual(native().readGitIndexPaths(idxFile, 20), expectedIndexFromGit(repo))
 
       const conflictRepo = join(root, 'git-index-conflict')
@@ -1801,9 +1807,7 @@ try {
       runTestGit(conflictRepo, 'checkout', 'main')
       writeFileSync(join(conflictRepo, 'c.txt'), 'main\n')
       runTestGit(conflictRepo, 'commit', '-am', 'main')
-      try {
-        runTestGit(conflictRepo, 'merge', 'side')
-      } catch {}
+      assert.throws(() => runTestGit(conflictRepo, 'merge', 'side'))
       const conflictIdx = join(conflictRepo, '.git', 'index')
       assert.deepEqual(native().readGitIndexPaths(conflictIdx, 20), ['c.txt'])
 
@@ -1851,6 +1855,28 @@ try {
       mutated[0] = 0x58
       writeFileSync(badMagic, mutated)
       assert.equal(native().readGitIndexPaths(badMagic, 20), null)
+
+      const badVersion = join(badDir, 'bad-version')
+      const v5Buf = Buffer.from(v4Raw)
+      v5Buf.writeUInt32BE(5, 4)
+      writeFileSync(badVersion, v5Buf)
+      assert.equal(native().readGitIndexPaths(badVersion, 20), null)
+
+      const badStrip = join(badDir, 'bad-v4-strip')
+      const stripBuf = Buffer.from(v4Raw)
+      stripBuf[12 + 62] = 0x7f
+      writeFileSync(badStrip, stripBuf)
+      assert.equal(native().readGitIndexPaths(badStrip, 20), null)
+
+      const badExt = join(badDir, 'bad-ext-len')
+      const extBuf = Buffer.alloc(12 + 8 + 20)
+      extBuf.write('DIRC', 0, 'ascii')
+      extBuf.writeUInt32BE(2, 4)
+      extBuf.writeUInt32BE(0, 8)
+      extBuf.write('TREE', 12, 'ascii')
+      extBuf.writeUInt32BE(999, 16)
+      writeFileSync(badExt, extBuf)
+      assert.equal(native().readGitIndexPaths(badExt, 20), null)
     }
   )
   console.log(JSON.stringify({ result: 'passed', checks: passed }, null, 2))
