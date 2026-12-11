@@ -103,7 +103,13 @@ export const canDeferWorkStore = (
 export const isFreshSession = (sessionManager: {
   readonly getEntries?: () => readonly unknown[]
 }): boolean =>
-  typeof sessionManager.getEntries === 'function' && sessionManager.getEntries().length === 0
+  typeof sessionManager.getEntries === 'function' &&
+  !sessionManager
+    .getEntries()
+    .some(
+      entry =>
+        typeof entry === 'object' && entry !== null && 'type' in entry && entry.type === 'message'
+    )
 
 export const createWorkExtension = (options: WorkExtensionOptions): WorkExtension => {
   const { dataHome, isWorkspaceParked, onReactivationChange = () => undefined } = options

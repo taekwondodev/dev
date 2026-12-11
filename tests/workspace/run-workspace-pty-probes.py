@@ -121,7 +121,7 @@ PROBES = {
         passed_marker='DEV_LAUNCHER_TUI_PROBE_PASSED ',
         inputs_marker='DEV_LAUNCHER_TUI_INPUTS ',
         timeout=240.0,
-        actions=(Action('quit', 'DEV_LAUNCHER_TUI_CLEANUP_READY_FOR_QUIT', '\x15/quit\r', delay=0.08),),
+        actions=QUIT_ACTIONS,
         expect=('✓ 1 checkout released', '✓ 1 worktree removed', 'Exit 0: done.'),
         env=(('LAUNCHER_TUI_CLEANUP', '1'),),
     ),

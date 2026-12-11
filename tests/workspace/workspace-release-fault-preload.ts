@@ -52,9 +52,9 @@ const arm = (fault: ReleaseFault): void => {
       const stmt = originalPrepare.call(this, sql)
       if (sql.startsWith('UPDATE operations SET kind=?,phase=?')) {
         const originalRun = stmt.run.bind(stmt)
-        stmt.run = ((...args: Parameters<typeof stmt.run>) => {
+        stmt.run = ((...args: readonly unknown[]) => {
           if (args[0] === 'allocation' && args[1] === 'started') crash()
-          return originalRun(...args)
+          return originalRun(...(args as Parameters<typeof stmt.run>))
         }) as typeof stmt.run
       }
       return stmt
