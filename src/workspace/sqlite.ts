@@ -508,24 +508,18 @@ export interface RecordConnectionStatus {
 }
 export const recordConnectionCurrent = (
   connection: RecordConnection,
-  path: string,
-  parentDir?: string,
-  skipFileVerify = false
+  path: string
 ): RecordConnectionStatus => {
   if (connection.identity === undefined) return { current: false, changed: true }
   try {
-    if (skipFileVerify) {
-      const sidecarFailure = native().verifySqliteSidecars(path, effectiveUid())
-      if (sidecarFailure !== null) return throwSqliteVerificationFailure(sidecarFailure)
-    } else {
-      const verified = native().verifySqliteFiles(path, effectiveUid(), parentDir)
-      if (!verified.ok) {
-        if (verified.kind === 'missing') return { current: false, changed: true }
-        return throwSqliteVerificationFailure(verified)
-      }
-      if (`${path}\0${verified.identity}` !== connection.identity)
-        return { current: false, changed: true }
-    }
+    const info = lstatIfExists(path)
+    if (
+      info === undefined ||
+      info.isSymbolicLink() ||
+      !info.isFile() ||
+      `${path}\0${info.dev}:${info.ino}` !== connection.identity
+    )
+      return { current: false, changed: true }
     const version = readDataVersion(connection.db)
     if (version === connection.dataVersion) return { current: true, changed: false }
     requireWal(connection.db, path)

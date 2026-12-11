@@ -15,7 +15,6 @@ NAPI_MODULE_INIT() {
     napi_callback fn;
   } EXPORTS[] = {
       {"verifySqliteFiles", verify_sqlite_files},
-      {"verifySqliteSidecars", verify_sqlite_sidecars},
       {"filesystem", filesystem},
       {"processInfo", process_info},
       {"processTable", process_table},
@@ -26,12 +25,6 @@ NAPI_MODULE_INIT() {
       {"flockAcquire", flock_acquire},
       {"flockRelease", flock_release},
       {"flockProbe", flock_probe},
-      {"vnodeWatcherCreate", vnode_watcher_create},
-      {"vnodeWatcherWatch", vnode_watcher_watch},
-      {"vnodeWatcherUnwatch", vnode_watcher_unwatch},
-      {"vnodeWatcherPoll", vnode_watcher_poll},
-      {"vnodeWatcherClose", vnode_watcher_close},
-      {"verifyGitWorkspaceLinks", verify_git_workspace_links},
       {"syncFileCoW", sync_file_cow},
       {"syncDirectoryCoW", sync_directory_cow},
       {"removePathRecursive", remove_path_recursive_js},

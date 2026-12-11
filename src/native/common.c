@@ -7,8 +7,7 @@ uint64_t dev_to_u64(dev_t dev) {
 
 static int safe_open_flags(int flags) {
   int safe = flags | O_NOFOLLOW | O_CLOEXEC;
-  if ((flags & O_ACCMODE) == O_RDONLY && (flags & (O_DIRECTORY | O_EVTONLY)) == 0)
-    safe |= O_NONBLOCK;
+  if ((flags & O_ACCMODE) == O_RDONLY && (flags & O_DIRECTORY) == 0) safe |= O_NONBLOCK;
   return safe;
 }
 
@@ -131,22 +130,6 @@ int take_fd(int *fd) {
 #undef vsprintf
 #pragma GCC poison strcpy strcat sprintf vsprintf gets strerror strtok gmtime localtime asctime ctime readdir rand srand ttyname getpwnam getpwuid getgrnam getgrgid getlogin getenv setenv unsetenv putenv chmod fchmod creat utime utimes clonefile clonefileat fclonefileat open openat fchmodat utimensat flock
 
-void close_vnode_watcher(VnodeWatcher *watcher) {
-  if (watcher->entries != NULL) {
-    for (size_t i = 0; i < watcher->count; i += 1) {
-      if (watcher->entries[i].fd >= 0) close(watcher->entries[i].fd);
-    }
-    free(watcher->entries);
-    watcher->entries = NULL;
-  }
-  watcher->count = 0;
-  watcher->capacity = 0;
-  if (watcher->kq >= 0) {
-    close(watcher->kq);
-    watcher->kq = -1;
-  }
-}
-
 void finalize_native_state(napi_env env, void *data, void *hint) {
   (void)env;
   (void)hint;
@@ -156,10 +139,6 @@ void finalize_native_state(napi_env env, void *data, void *hint) {
       if (state->flock_fds[i] >= 0) release_flock_fd(state->flock_fds[i]);
     }
     free(state->flock_fds);
-    for (size_t i = 0; i < state->watcher_count; i += 1) {
-      close_vnode_watcher(&state->watchers[i]);
-    }
-    free(state->watchers);
     free(state->procs);
     free(state->bulk_buf);
     free(state->fd_buf);

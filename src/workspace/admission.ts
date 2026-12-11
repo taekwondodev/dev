@@ -85,7 +85,6 @@ import {
   getActiveUseRows,
   hasForeignActiveWriter,
   openOperations,
-  rememberConfigStamp,
   assertWithinLiveInDb,
   type GitWorkspaceIdentity,
   type WorkspaceRecord,
@@ -704,7 +703,6 @@ const foreignSource = (authority: WorkspaceAuthority, cwd: string): WorkspaceSou
   let git: GitWorkspace
   try {
     git = canonicalGitWorkspace(cwd)
-    rememberConfigStamp(git)
   } catch (cause) {
     return invalid(
       `cwd is outside this checkout and not inside another Git checkout: ${cwd} (${errorText(cause)})`

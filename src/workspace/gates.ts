@@ -32,8 +32,6 @@ export const MOMENTARY_HOLD_WAIT_MS = 250
 
 export type GateRelease = () => void
 
-const MAX_VALIDATED_LOCKS = 512
-const validatedLockFiles = new Set<string>()
 const heldPathGates = new Map<string, number>()
 let activeSqlTransactions = 0
 
@@ -60,13 +58,6 @@ const holdsPathInRepository = (
     if (held === repoRoot || held === upgradeWorktree || held.startsWith(managedPrefix)) return true
   }
   return false
-}
-
-const cacheableLockPath = (path: string): boolean => !path.includes('/incarnations/')
-
-const rememberValidatedLock = (identity: string): void => {
-  if (validatedLockFiles.size >= MAX_VALIDATED_LOCKS) validatedLockFiles.clear()
-  validatedLockFiles.add(identity)
 }
 
 const readMarkerFromFd = (fd: number): string => {
@@ -131,13 +122,30 @@ const decodeProtocolMarker = Schema.decodeUnknownSync(
 
 interface LockSpec {
   readonly path: string
-  readonly name: 'Checkout lock' | 'Dev storage lock'
+  readonly name: 'Checkout lock'
   readonly waitMs: number
   readonly exclusive: boolean
-  readonly expectedMarker: string
-  readonly mismatch: string
   readonly busy: string
   readonly releaseFailure: string
+}
+
+const releaseLockedFd = (fd: number, releaseFailure: string): GateRelease => {
+  let released = false
+  return () => {
+    if (released) return
+    try {
+      native().flockRelease(fd)
+      released = true
+    } catch (cause) {
+      const detail = errorText(cause)
+      if (
+        detail.startsWith('close: ') ||
+        detail === 'Lock file descriptor is not held by this runtime'
+      )
+        released = true
+      unavailable(`${releaseFailure}: ${detail}`)
+    }
+  }
 }
 
 const tryHoldLock = (lock: LockSpec): GateRelease | 'missing' => {
@@ -157,31 +165,9 @@ const tryHoldLock = (lock: LockSpec): GateRelease | 'missing' => {
     if (acquired.nlink !== 1) unavailable(`Unsafe ${lock.name.toLowerCase()}: ${lock.path}`)
     if (acquired.uid !== effectiveUid() || (acquired.mode & 0o077) !== 0)
       unavailable(`${lock.name} is not private to this account: ${lock.path}`)
-    const cacheKey = cacheableLockPath(lock.path)
-      ? `${lock.path}\0${acquired.dev}:${acquired.ino}\0${lock.expectedMarker}`
-      : undefined
-    if (cacheKey === undefined || !validatedLockFiles.has(cacheKey)) {
-      if (readMarkerFromFd(fd) !== lock.expectedMarker) requireReview(lock.mismatch)
-      if (cacheKey !== undefined) rememberValidatedLock(cacheKey)
-    }
     const lockedFd = fd
     fd = undefined
-    let released = false
-    return () => {
-      if (released) return
-      try {
-        native().flockRelease(lockedFd)
-        released = true
-      } catch (cause) {
-        const detail = errorText(cause)
-        if (
-          detail.startsWith('close: ') ||
-          detail === 'Lock file descriptor is not held by this runtime'
-        )
-          released = true
-        unavailable(`${lock.releaseFailure}: ${detail}`)
-      }
-    }
+    return releaseLockedFd(lockedFd, lock.releaseFailure)
   } catch (cause) {
     if (fd !== undefined) {
       try {
@@ -229,21 +215,47 @@ export const validateProtocol = (path: string): WorkspaceId => {
   }
 }
 
-export const acquireProtocolGate = (
+export const acquireProtocolGateWithId = (
   path: string,
-  root: string,
-  namespaceId: WorkspaceId
-): GateRelease =>
-  holdLock({
-    path,
-    name: 'Dev storage lock',
-    waitMs: 0,
-    exclusive: false,
-    expectedMarker: protocolMarkerText(namespaceId),
-    mismatch: `Dev storage lock changed at ${path}`,
-    busy: `Dev storage lock is busy: ${root}`,
-    releaseFailure: `Cannot close dev storage lock ${root}`,
-  })
+  root: string
+): { readonly id: WorkspaceId; readonly release: GateRelease } => {
+  if (activeSqlTransactions > 0)
+    unavailable(
+      'Lock order violation: cannot acquire dev storage lock inside an active SQLite transaction'
+    )
+  let fd: number | undefined
+  try {
+    const acquired = native().flockAcquire(path, true, 0, false)
+    if (!acquired.ok) {
+      if (acquired.kind === 'busy') blocked(`Dev storage lock is busy: ${root}`)
+      if (acquired.kind === 'missing')
+        unavailable(`Cannot acquire dev storage lock ${path}: file is missing`)
+      unavailable(`Unsafe dev storage file: ${path}`)
+    }
+    ;({ fd } = acquired)
+    if (acquired.nlink !== 1) unavailable(`Unsafe dev storage file: ${path}`)
+    if (acquired.uid !== effectiveUid() || (acquired.mode & 0o077) !== 0)
+      unavailable(`Dev storage file is not private to this account: ${path}`)
+    const raw = readMarkerFromFd(fd)
+    let id: WorkspaceId
+    try {
+      id = decodeProtocolMarker(raw).namespaceId
+    } catch {
+      return requireReview(`Dev storage lock does not match ${path}`)
+    }
+    const lockedFd = fd
+    fd = undefined
+    return { id, release: releaseLockedFd(lockedFd, `Cannot close dev storage lock ${root}`) }
+  } catch (cause) {
+    if (fd !== undefined) {
+      try {
+        native().flockRelease(fd)
+      } catch {}
+    }
+    if (cause instanceof WorkspaceError) throw cause
+    unavailable(`Cannot acquire dev storage lock ${path}: ${errorText(cause)}`)
+  }
+}
 
 const gateDirectory = (
   paths: AuthorityPaths,
@@ -285,8 +297,6 @@ const acquireGate = (
     name: 'Checkout lock' as const,
     waitMs,
     exclusive,
-    expectedMarker,
-    mismatch: `Lock no longer matches the real path: ${path}`,
     busy: `${LOCK_NAME[identity.kind]} lock is busy: ${identity.path}`,
     releaseFailure: `Cannot close checkout lock ${path}`,
   }

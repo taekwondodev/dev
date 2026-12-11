@@ -1,10 +1,9 @@
 import { lstatSync, realpathSync } from 'node:fs'
-import { isAbsolute } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { inDb, validateWorkspaceIdentity, type WorkspaceAuthority } from './authority.ts'
 import type { ReleaseDecider, WorkspaceHead, WorkspaceId, WorkspaceView } from './domain.ts'
 import { incarnationHeld } from './gates.ts'
-import { canonicalGitWorkspace, resolveGitDirs, worktreeHeads, workspaceHeadsFor } from './git.ts'
+import { canonicalGitWorkspace, worktreeHeads, workspaceHeadsFor } from './git.ts'
 import {
   getAllReservations,
   getAllUseRowsForActiveWorkspaces,
@@ -16,9 +15,7 @@ import {
   getUse,
   getUseRows,
   isActiveUse,
-  matchesVerifiedConfigStamp,
   openOperations,
-  rememberConfigStamp,
   type OperationRecord,
   type ReleaseOperationRecord,
   type ReservationRecord,
@@ -255,30 +252,7 @@ export const repositoryHeads = (commonPath: string): ReadonlyMap<string, Workspa
 const resolveRepositoryForCwd = (
   authority: WorkspaceAuthority,
   cwd: string
-): WorkspaceId | undefined => {
-  if (isAbsolute(cwd)) {
-    try {
-      const resolvedCwd = realpathSync.native(cwd)
-      const dirs = resolveGitDirs(resolvedCwd)
-      if (dirs !== undefined) {
-        const record = authority.findRepositoryByCommonPath(dirs.commonPath)
-        if (
-          record !== undefined &&
-          matchesVerifiedConfigStamp(
-            resolvedCwd,
-            dirs.commonPath,
-            dirs.gitAdminPath,
-            record.objectFormat
-          )
-        )
-          return record.id
-      }
-    } catch {}
-  }
-  const git = canonicalGitWorkspace(cwd)
-  rememberConfigStamp(git)
-  return authority.findRepository(git)
-}
+): WorkspaceId | undefined => authority.findRepository(canonicalGitWorkspace(cwd))
 
 export const inspectWorkspaces = (
   authority: WorkspaceAuthority,

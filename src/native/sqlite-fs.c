@@ -43,24 +43,6 @@ static bool check_sqlite_sidecars(
   return true;
 }
 
-napi_value verify_sqlite_sidecars(napi_env env, napi_callback_info info) {
-  size_t argc = 2;
-  napi_value argv[2];
-  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 2)
-    return reject(env, "A database path and expected uid are required");
-  char path[PATH_MAX];
-  napi_value failure;
-  if (!read_string(env, argv[0], path, &failure)) return failure;
-  uint32_t expected_uid_raw = 0;
-  if (!read_uint32_exact(env, argv[1], &expected_uid_raw, "A valid unsigned integer uid is required"))
-    return NULL;
-  napi_value error_out = NULL;
-  if (!check_sqlite_sidecars(env, path, (uid_t)expected_uid_raw, &error_out)) return error_out;
-  napi_value null_val;
-  REQUIRE(napi_get_null(env, &null_val));
-  return null_val;
-}
-
 napi_value verify_sqlite_files(napi_env env, napi_callback_info info) {
   size_t argc = 3;
   napi_value argv[3];

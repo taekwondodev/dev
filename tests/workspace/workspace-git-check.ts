@@ -272,7 +272,7 @@ try {
   )
 
   await claim(
-    'hot-path write and scoped admissions verify checkout identity in native code without spawning git until git config changes',
+    'hot-path write and scoped admissions verify checkout identity directly without spawning git until non-standard git config requires fallback',
     async () => {
       const counted = join(sandbox, 'counted')
       const log = join(sandbox, 'counted.log')
@@ -312,10 +312,10 @@ try {
         try {
           writeFileSync(configPath, `${originalConfig}\n[include]\n\tpath = /dev/null\n`)
           assert.equal(await reads(() => attachment.authorize({ kind: 'write', scoped })), 1)
-          assert.equal(await reads(() => attachment.authorize({ kind: 'write', scoped })), 0)
         } finally {
           writeFileSync(configPath, originalConfig)
         }
+        assert.equal(await reads(() => attachment.authorize({ kind: 'write', scoped })), 0)
         await attachment.close()
       } finally {
         await lifecycle.close()

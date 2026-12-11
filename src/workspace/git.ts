@@ -1201,8 +1201,6 @@ const verifyCreatedWorktreeFast = (
   const resolvedDest = resolve(destination)
   const dirs = resolveGitDirs(resolvedDest)
   if (dirs === undefined || dirs.commonPath !== source.commonPath) return undefined
-  if (native().verifyGitWorkspaceLinks(resolvedDest, source.commonPath, dirs.gitAdminPath) === null)
-    return undefined
   const directHead = readDirectHead(dirs.gitAdminPath)
   if (directHead === undefined) return undefined
   const gitWorkspace: GitWorkspace = {

@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import {
-  appendFileSync,
   chmodSync,
   copyFileSync,
   existsSync,
@@ -12,7 +11,6 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
-  renameSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -367,14 +365,8 @@ try {
         kind: 'sidecar-unsafe',
         target: walPath,
       })
-      assert.deepEqual(native().verifySqliteSidecars(dbPath, uid), {
-        ok: false,
-        kind: 'sidecar-unsafe',
-        target: walPath,
-      })
       rmSync(walHardlink)
       assert.equal(native().verifySqliteFiles(dbPath, uid, privateDir).ok, true)
-      assert.equal(native().verifySqliteSidecars(dbPath, uid), null)
       chmodSync(walPath, 0o644)
       assert.deepEqual(native().verifySqliteFiles(dbPath, uid, privateDir), {
         ok: false,
@@ -861,141 +853,6 @@ try {
   )
 
   await claim(
-    'vnodeWatcher detects file chmod, rename and directory writes via kqueue EVFILT_VNODE and unwatch stops notifications',
-    async () => {
-      const { native } = await import('../src/core/native.ts')
-      const dir = join(root, 'vnode-tests')
-      mkdirSync(dir, { recursive: true })
-      const file = join(dir, 'watched.sqlite')
-      const renamed = join(dir, 'watched-renamed.sqlite')
-      writeFileSync(file, 'initial', { mode: 0o600 })
-      const watcher = native().vnodeWatcherCreate()
-      try {
-        assert.equal(native().vnodeWatcherWatch(watcher, 10, dir, true), true)
-        assert.equal(native().vnodeWatcherWatch(watcher, 10, file, false), true)
-        assert.equal(native().vnodeWatcherPoll(watcher), null)
-        chmodSync(file, 0o644)
-        const afterChmod = native().vnodeWatcherPoll(watcher)
-        assert.ok(afterChmod !== null && afterChmod.includes(10))
-        assert.equal(native().vnodeWatcherPoll(watcher), null)
-        writeFileSync(join(dir, 'sidecar.wal'), 'wal')
-        const afterDirWrite = native().vnodeWatcherPoll(watcher)
-        assert.ok(afterDirWrite !== null && afterDirWrite.includes(10))
-        assert.equal(native().vnodeWatcherPoll(watcher), null)
-        renameSync(file, renamed)
-        const afterRename = native().vnodeWatcherPoll(watcher)
-        assert.ok(afterRename !== null && afterRename.includes(10))
-        native().vnodeWatcherUnwatch(watcher, 10)
-        chmodSync(renamed, 0o600)
-        assert.equal(native().vnodeWatcherPoll(watcher), null)
-      } finally {
-        native().vnodeWatcherClose(watcher)
-      }
-    }
-  )
-
-  await claim(
-    'verifyGitWorkspaceLinks observes main and linked worktrees, detects config edits, and rejects mismatched links, FIFOs and missing Git structure',
-    async () => {
-      const { native } = await import('../src/core/native.ts')
-      const repoDir = join(root, 'git-links-repo')
-      mkdirSync(join(repoDir, '.git', 'worktrees', 'wt1'), { recursive: true })
-      mkdirSync(join(repoDir, '.git', 'objects'), { recursive: true })
-      writeFileSync(join(repoDir, '.git', 'HEAD'), 'ref: refs/heads/main\n')
-      writeFileSync(join(repoDir, '.git', 'config'), '[core]\n')
-      const mainLinks = native().verifyGitWorkspaceLinks(
-        repoDir,
-        join(repoDir, '.git'),
-        join(repoDir, '.git')
-      )
-      assert.ok(mainLinks !== null && mainLinks.length > 0)
-      const wtDir = join(root, 'git-links-wt')
-      mkdirSync(wtDir, { recursive: true })
-      const adminDir = join(repoDir, '.git', 'worktrees', 'wt1')
-      writeFileSync(join(wtDir, '.git'), `gitdir: ${adminDir}\n`)
-      writeFileSync(join(adminDir, 'HEAD'), 'ref: refs/heads/wt1\n')
-      writeFileSync(join(adminDir, 'commondir'), '../..\n')
-      writeFileSync(join(adminDir, 'gitdir'), `${join(wtDir, '.git')}\n`)
-      const wtLinks = native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir)
-      assert.equal(wtLinks, mainLinks)
-      writeFileSync(join(repoDir, '.git', 'config'), '[core]\n\tbare = false\n')
-      const updatedLinks = native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir)
-      assert.ok(updatedLinks !== null && updatedLinks !== mainLinks)
-      rmSync(join(repoDir, '.git', 'objects'), { recursive: true })
-      assert.equal(native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir), null)
-      mkdirSync(join(repoDir, '.git', 'objects'), { recursive: true })
-      writeFileSync(join(adminDir, 'gitdir'), `${join(repoDir, '.git')}\n`)
-      assert.equal(native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir), null)
-      writeFileSync(join(adminDir, 'gitdir'), `${join(wtDir, '.git')}\n`)
-      rmSync(join(adminDir, 'HEAD'))
-      assert.equal(native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir), null)
-      writeFileSync(join(adminDir, 'HEAD'), 'ref: refs/heads/wt1\n')
-      writeFileSync(join(wtDir, '.git'), 'gitdir: /nonexistent/path\n')
-      assert.equal(native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir), null)
-      writeFileSync(join(wtDir, '.git'), `gitdir: ${adminDir}\n`)
-      assert.equal(
-        native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir),
-        updatedLinks
-      )
-      const linkRepo = join(root, 'git-links-repo-alias')
-      symlinkSync(repoDir, linkRepo)
-      assert.equal(
-        native().verifyGitWorkspaceLinks(linkRepo, join(linkRepo, '.git'), join(linkRepo, '.git')),
-        null
-      )
-      const linkRoot = join(root, 'git-links-root-alias')
-      symlinkSync(root, linkRoot)
-      const viaAncestorLink = join(linkRoot, 'git-links-repo')
-      assert.equal(
-        native().verifyGitWorkspaceLinks(
-          viaAncestorLink,
-          join(viaAncestorLink, '.git'),
-          join(viaAncestorLink, '.git')
-        ),
-        null
-      )
-      assert.equal(
-        native().verifyGitWorkspaceLinks(
-          `${repoDir}/`,
-          join(repoDir, '.git'),
-          join(repoDir, '.git')
-        ),
-        null
-      )
-      const regularFile = join(root, 'git-links-not-dir')
-      writeFileSync(regularFile, 'plain\n')
-      assert.equal(
-        native().verifyGitWorkspaceLinks(regularFile, join(repoDir, '.git'), join(repoDir, '.git')),
-        null
-      )
-      assert.equal(native().verifyGitWorkspaceLinks(wtDir, regularFile, adminDir), null)
-      assert.equal(
-        native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), regularFile),
-        null
-      )
-      const linkCheckout = join(root, 'git-links-checkout-alias')
-      symlinkSync(wtDir, linkCheckout)
-      assert.equal(
-        native().verifyGitWorkspaceLinks(linkCheckout, join(repoDir, '.git'), adminDir),
-        null
-      )
-      assert.equal(
-        native().verifyGitWorkspaceLinks(`${wtDir}/`, join(repoDir, '.git'), adminDir),
-        null
-      )
-      const linkCommon = join(root, 'git-links-common-alias')
-      symlinkSync(join(repoDir, '.git'), linkCommon)
-      assert.equal(native().verifyGitWorkspaceLinks(wtDir, linkCommon, adminDir), null)
-      const linkAdmin = join(root, 'git-links-admin-alias')
-      symlinkSync(adminDir, linkAdmin)
-      assert.equal(native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), linkAdmin), null)
-      rmSync(join(wtDir, '.git'))
-      execFileSync('mkfifo', [join(wtDir, '.git')])
-      assert.equal(native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir), null)
-    }
-  )
-
-  await claim(
     'an undefined-behavior-sanitized addon executes all native surfaces without trapping and rejects invalid process birth timestamps',
     async () => {
       const { nativeSourceDir, nativeSourceFiles, nodeIncludeDirectory } =
@@ -1026,9 +883,7 @@ try {
       mkdirSync(probeDir, { mode: 0o700 })
       const probeDb = join(probeDir, 'db.sqlite')
       writeFileSync(probeDb, '', { mode: 0o600 })
-      assert.equal(ubsan.verifyGitWorkspaceLinks(probeDir, probeDir, probeDir), null)
       assert.equal(ubsan.verifySqliteFiles(probeDb, process.geteuid?.() ?? 0, probeDir).ok, true)
-      assert.equal(ubsan.verifySqliteSidecars(probeDb, process.geteuid?.() ?? 0), null)
       assert.ok(ubsan.processTable().length > 0)
       const selfInfo = ubsan.processInfo(process.pid)
       assert.ok(selfInfo !== null)
@@ -1074,13 +929,6 @@ try {
       writeFileSync(lockFile, 'marker-1', { mode: 0o600 })
       assert.equal(ubsan.flockProbe(lockFile, true, 'marker-1'), 'free')
       assert.equal(ubsan.flockProbe(lockFile, true, 'marker-2'), 'mismatch')
-      const watcher = ubsan.vnodeWatcherCreate()
-      try {
-        assert.equal(ubsan.vnodeWatcherWatch(watcher, 1, probeDir, true), true)
-        assert.equal(ubsan.vnodeWatcherPoll(watcher), null)
-      } finally {
-        ubsan.vnodeWatcherClose(watcher)
-      }
       const ubsanCowSrc = join(probeDir, 'cow-src')
       const ubsanCowDst = join(probeDir, 'cow-dst')
       mkdirSync(join(ubsanCowSrc, 'sub'), { recursive: true })
@@ -1618,7 +1466,7 @@ try {
     }
   )
   await claim(
-    'trailing slashes, Unix sockets, dangling symlink ancestors and write-watched vnodes fail closed',
+    'trailing slashes, Unix sockets and dangling symlink ancestors fail closed',
     async () => {
       const { native } = await import('../src/core/native.ts')
       const uid = process.getuid?.() ?? 0
@@ -1648,23 +1496,6 @@ try {
         () => native().inspectWorktreeFiles(`${linkDir}/`, dev, ['state.sqlite'], true, true),
         /Invalid argument/
       )
-
-      const watcher = native().vnodeWatcherCreate()
-      try {
-        assert.equal(native().vnodeWatcherWatch(watcher, 1, `${linkDir}/`, true), false)
-        assert.equal(native().vnodeWatcherWatch(watcher, 2, dbPath, true), false)
-        const protocolPath = join(realDir, 'protocol')
-        writeFileSync(protocolPath, 'v1', { mode: 0o600 })
-        assert.equal(native().vnodeWatcherWatch(watcher, 3, protocolPath, false, false), true)
-        assert.equal(native().vnodeWatcherWatch(watcher, 4, protocolPath, false, true), true)
-        appendFileSync(protocolPath, '-mutated')
-        const dirty = native().vnodeWatcherPoll(watcher)
-        assert.ok(dirty !== null)
-        assert.equal(dirty.includes(4), true)
-        assert.equal(dirty.includes(3), false)
-      } finally {
-        native().vnodeWatcherClose(watcher)
-      }
 
       const socketDir = realpathSync(mkdtempSync('/tmp/dev-sock-'))
       const socketPath = join(socketDir, 's')

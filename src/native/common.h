@@ -16,7 +16,6 @@
 #include <string.h>
 #include <sys/attr.h>
 #include <sys/clonefile.h>
-#include <sys/event.h>
 #include <sys/file.h>
 #include <sys/mount.h>
 #include <sys/param.h>
@@ -66,26 +65,11 @@ typedef struct {
 } InspectedOutputFile;
 
 typedef struct {
-  int fd;
-  int32_t key;
-} VnodeEntry;
-
-typedef struct {
-  int kq;
-  VnodeEntry *entries;
-  size_t count;
-  size_t capacity;
-} VnodeWatcher;
-
-typedef struct {
   struct kinfo_proc *procs;
   size_t capacity;
   int *flock_fds;
   size_t flock_count;
   size_t flock_capacity;
-  VnodeWatcher *watchers;
-  size_t watcher_count;
-  size_t watcher_capacity;
   mach_timebase_info_data_t timebase;
   bool timebase_ready;
   void *bulk_buf;
@@ -160,7 +144,6 @@ int release_flock_fd(int fd);
 void close_fd_scope(int *fd);
 void unlock_flock_scope(int *fd);
 int take_fd(int *fd);
-void close_vnode_watcher(VnodeWatcher *watcher);
 void finalize_native_state(napi_env env, void *data, void *hint);
 napi_value fail(napi_env env, const char *call, int code);
 napi_value reject(napi_env env, const char *message);
@@ -192,7 +175,6 @@ int read_dir_bulk(
     const char **err_call);
 
 napi_value verify_sqlite_files(napi_env env, napi_callback_info info);
-napi_value verify_sqlite_sidecars(napi_env env, napi_callback_info info);
 napi_value filesystem(napi_env env, napi_callback_info info);
 napi_value process_info(napi_env env, napi_callback_info info);
 napi_value process_table(napi_env env, napi_callback_info info);
@@ -203,12 +185,6 @@ napi_value inspect_worktree_files(napi_env env, napi_callback_info info);
 napi_value flock_acquire(napi_env env, napi_callback_info info);
 napi_value flock_release(napi_env env, napi_callback_info info);
 napi_value flock_probe(napi_env env, napi_callback_info info);
-napi_value vnode_watcher_create(napi_env env, napi_callback_info info);
-napi_value vnode_watcher_watch(napi_env env, napi_callback_info info);
-napi_value vnode_watcher_unwatch(napi_env env, napi_callback_info info);
-napi_value vnode_watcher_poll(napi_env env, napi_callback_info info);
-napi_value vnode_watcher_close(napi_env env, napi_callback_info info);
-napi_value verify_git_workspace_links(napi_env env, napi_callback_info info);
 napi_value sync_file_cow(napi_env env, napi_callback_info info);
 napi_value sync_directory_cow(napi_env env, napi_callback_info info);
 napi_value remove_path_recursive_js(napi_env env, napi_callback_info info);

@@ -103,10 +103,6 @@ export interface DevNative {
     uid: number,
     parentDir?: string
   ) => SqliteVerificationResult
-  readonly verifySqliteSidecars: (
-    path: string,
-    uid: number
-  ) => Extract<SqliteVerificationResult, { readonly ok: false }> | null
   readonly filesystem: (path: string) => readonly [string, boolean, string]
   readonly processInfo: (pid: number) => Float64Array | null
   readonly processTable: () => Float64Array
@@ -138,22 +134,6 @@ export interface DevNative {
   ) => FlockAcquireResult
   readonly flockRelease: (fd: number) => void
   readonly flockProbe: (path: string, shared: boolean, expectedMarker?: string) => FlockProbeResult
-  readonly vnodeWatcherCreate: () => number
-  readonly vnodeWatcherWatch: (
-    watcherId: number,
-    key: number,
-    path: string,
-    isDir: boolean,
-    watchWrite?: boolean
-  ) => boolean
-  readonly vnodeWatcherUnwatch: (watcherId: number, key: number) => void
-  readonly vnodeWatcherPoll: (watcherId: number) => Int32Array | null
-  readonly vnodeWatcherClose: (watcherId: number) => void
-  readonly verifyGitWorkspaceLinks: (
-    checkout: string,
-    common: string,
-    admin: string
-  ) => string | null
   readonly syncFileCoW: (source: string, destination: string, allowReuse: boolean) => void
   readonly syncDirectoryCoW: (
     source: string,
@@ -200,8 +180,6 @@ export const nativeSourceFileNames = [
   'process.c',
   'worktree.c',
   'flock.c',
-  'vnode.c',
-  'git-links.c',
   'cow-bulk.c',
   'work-layout.c',
   'write-dest.c',
