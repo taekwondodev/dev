@@ -10,7 +10,7 @@ import type * as Scope from 'effect/Scope'
 import type * as ChildProcessSpawner from 'effect/process/ChildProcessSpawner'
 import { errorText } from '../core/error-text.ts'
 import type { Orbit } from './cloud.ts'
-import { deleteRecorded, printDeletion } from './deletion.ts'
+import { deleteRecorded, noteDeletion, noteDetail, type OrbNotes } from './deletion.ts'
 import {
   deleteCommand,
   isSpare,
@@ -42,12 +42,11 @@ export interface Spare {
   readonly view: OrbView
 }
 
-export interface SpareContext {
+export interface SpareContext extends OrbNotes {
   readonly dataHome: string
   readonly keystone: OrbRecord['keystone']
   readonly orbit: Orbit
   readonly config: OrbConfig
-  readonly print: (line: string) => void
 }
 
 type Services = ChildProcessSpawner.ChildProcessSpawner
@@ -113,7 +112,10 @@ const examineSpare = Effect.fnUntraced(function* (
   if (Exit.isFailure(observed)) {
     if (notFound(observed.cause)) {
       yield* Effect.ignore(record.remove)
-      print(`orb: the spare orb ${label} no longer exists in orbit; its record was removed`)
+      noteDetail(
+        context,
+        `orb: the spare orb ${label} no longer exists in orbit; its record was removed`
+      )
     } else {
       yield* record.release
       print(
@@ -130,9 +132,9 @@ const examineSpare = Effect.fnUntraced(function* (
     spareShape(context.config)
   )
   if (problem === undefined) return { kind: 'valid', spare: { record, view } }
-  print(`orb: deleting the spare orb ${label}: ${problem}`)
+  noteDetail(context, `orb: deleting the spare orb ${label}: ${problem}`)
   const deleted = yield* Effect.exit(
-    deleteRecorded(orbit, record, orbId, printDeletion(orbId, print))
+    deleteRecorded(orbit, record, orbId, noteDeletion(context, orbId))
   )
   if (Exit.isFailure(deleted)) {
     yield* record.release
@@ -158,7 +160,8 @@ const claimSpare = Effect.fnUntraced(function* (
   const claim = yield* Effect.exit(claimRecord(directory))
   if (Exit.isFailure(claim)) return settled
   if (claim.value.kind === 'owned') {
-    context.print(
+    noteDetail(
+      context,
       `orb: the spare orb ${shortId(read.value.orbId)} is held by another running dev --orb`
     )
     return settled
@@ -213,6 +216,7 @@ const holdsSpare = Effect.fnUntraced(function* (context: SpareContext) {
 type Requested =
   | { readonly kind: 'requested'; readonly spare: Spare }
   | { readonly kind: 'refused'; readonly reason: string }
+  | { readonly kind: 'orphaned'; readonly orbId: string; readonly reason: string }
   | { readonly kind: 'present' }
 
 const requestSpare = Effect.fnUntraced(function* (
@@ -246,10 +250,7 @@ const requestSpare = Effect.fnUntraced(function* (
     const { answer, recorded } = view.value
     if (Exit.isSuccess(recorded)) return { kind: 'requested', spare: { record, view: answer } }
     yield* record.release
-    return {
-      kind: 'refused',
-      reason: `orbit created orb ${answer.id}, but its record could not name it (${failureText(recorded.cause)}); the next dev --orb offers to delete it. Delete it now with: ${deleteCommand(context.dataHome, answer.id)}`,
-    }
+    return { kind: 'orphaned', orbId: answer.id, reason: failureText(recorded.cause) }
   }
   yield* Effect.ignore(record.remove)
   const error = Cause.squash(view.cause)
@@ -278,16 +279,47 @@ export type SpareLeft =
       readonly deleteCommand: string
     }
   | { readonly kind: 'refused'; readonly reason: string }
+  | {
+      readonly kind: 'orphaned'
+      readonly orbId: string
+      readonly reason: string
+      readonly deleteCommand: string
+    }
+
+export type SpareState = SpareLeft | { readonly kind: 'requesting' }
+
+export const orphanText = (spare: Extract<SpareLeft, { kind: 'orphaned' }>): string =>
+  `orbit created the spare orb ${spare.orbId}, but its record could not name it (${spare.reason}); the next dev --orb offers to delete it.`
+
+export const spareStateText = (spare: SpareState | undefined): string | undefined => {
+  switch (spare?.kind) {
+    case undefined:
+      return undefined
+    case 'requesting':
+      return 'Spare orb: being requested for the next dev --orb.'
+    case 'ready':
+      return `Spare orb ${spare.orbId} stays ready for the next dev --orb until ${spare.until}. Delete it with: ${spare.deleteCommand}`
+    case 'refused':
+      return `No spare orb for the next dev --orb: ${spare.reason}`
+    case 'orphaned':
+      return `${orphanText(spare)} Delete it now with: ${spare.deleteCommand}`
+  }
+}
 
 export interface SpareSlot {
   readonly request: Effect.Effect<void>
   readonly take: Effect.Effect<Spare | undefined>
   readonly leave: Effect.Effect<SpareLeft | undefined>
+  readonly peek: () => SpareState | undefined
 }
 
 type SlotState =
   | { readonly kind: 'empty' }
-  | { readonly kind: 'requesting'; readonly fiber: Fiber.Fiber<Requested> }
+  | {
+      readonly kind: 'requesting'
+      readonly fiber: Fiber.Fiber<Requested>
+      readonly answered: { answer: Requested | undefined }
+    }
 
 export const makeSpareSlot = (
   context: SpareContext,
@@ -300,37 +332,60 @@ export const makeSpareSlot = (
     state = { kind: 'empty' }
     return current.kind === 'requesting' ? Fiber.join(current.fiber) : Effect.undefined
   })
+  const left = (requested: Requested | undefined): SpareLeft | undefined => {
+    switch (requested?.kind) {
+      case 'requested': {
+        const { record, view } = requested.spare
+        return {
+          kind: 'ready',
+          orbId: view.id,
+          until: expiry(view, record),
+          deleteCommand: deleteCommand(context.dataHome, view.id),
+        }
+      }
+      case 'refused':
+        return { kind: 'refused', reason: requested.reason }
+      case 'orphaned':
+        return {
+          kind: 'orphaned',
+          orbId: requested.orbId,
+          reason: requested.reason,
+          deleteCommand: deleteCommand(context.dataHome, requested.orbId),
+        }
+      default:
+        return undefined
+    }
+  }
   return {
     request: Effect.suspend(() => {
       if (state.kind !== 'empty') return Effect.void
-      return Effect.forkIn(scope)(requestSpare(context).pipe(Effect.provideContext(services))).pipe(
+      const answered: { answer: Requested | undefined } = { answer: undefined }
+      const requesting = requestSpare(context).pipe(
+        Effect.provideContext(services),
+        Effect.tap(answer =>
+          Effect.sync(() => {
+            answered.answer = answer
+          })
+        )
+      )
+      return Effect.forkIn(scope)(requesting).pipe(
         Effect.map(fiber => {
-          state = { kind: 'requesting', fiber }
+          state = { kind: 'requesting', fiber, answered }
         })
       )
     }),
     take: Effect.map(claim, requested =>
       requested?.kind === 'requested' ? requested.spare : undefined
     ),
-    leave: Effect.flatMap(claim, (requested): Effect.Effect<SpareLeft | undefined> => {
-      switch (requested?.kind) {
-        case 'requested': {
-          const { record, view } = requested.spare
-          return Effect.as(record.release, {
-            kind: 'ready',
-            orbId: view.id,
-            until: expiry(view, record),
-            deleteCommand: deleteCommand(context.dataHome, view.id),
-          } satisfies SpareLeft)
-        }
-        case 'refused':
-          return Effect.succeed({
-            kind: 'refused',
-            reason: requested.reason,
-          } satisfies SpareLeft)
-        default:
-          return Effect.undefined
-      }
-    }),
+    leave: Effect.flatMap(claim, requested =>
+      requested?.kind === 'requested'
+        ? Effect.as(requested.spare.record.release, left(requested))
+        : Effect.succeed(left(requested))
+    ),
+    peek: () => {
+      if (state.kind === 'empty') return undefined
+      const { answer } = state.answered
+      return answer === undefined ? { kind: 'requesting' } : left(answer)
+    },
   }
 }

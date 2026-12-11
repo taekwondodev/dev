@@ -9,7 +9,7 @@ import type * as ChildProcessSpawner from 'effect/process/ChildProcessSpawner'
 import { errorText } from '../core/error-text.ts'
 import { WorkspaceId, type WorkspaceLifecycle } from '../workspace/domain.ts'
 import type { KeystoneToken, Orbit } from './cloud.ts'
-import { deleteOrb, deleteRecorded, printDeletion } from './deletion.ts'
+import { deleteOrb, deleteRecorded, noteDeletion, noteDetail, type OrbNotes } from './deletion.ts'
 import {
   deleteCommand,
   holdsWork,
@@ -26,13 +26,12 @@ import { claimRecord, readRecord, recordDirectories, type OrbRecordHandle } from
 import { makeOrbSsh } from './ssh.ts'
 import { fetchWork, hardenedGit, orbRepository } from './transfer.ts'
 
-export interface RecoveryOptions {
+export interface RecoveryOptions extends OrbNotes {
   readonly dataHome: string
   readonly authUrl: string
   readonly token: KeystoneToken
   readonly orbit: Orbit
   readonly lifecycle: Pick<WorkspaceLifecycle, 'inspect' | 'writeBranch' | 'settleOrbPresence'>
-  readonly print: (line: string) => void
   readonly confirm?: (prompt: string) => Effect.Effect<boolean>
 }
 
@@ -88,7 +87,10 @@ export const recoverOrbs = Effect.fnUntraced(function* (
     }
     if (claim.value.kind === 'owned') continue
     if (claim.value.kind === 'incomplete') {
-      print(`orb: removed the incomplete orb record in ${directory}; it requested no orb`)
+      noteDetail(
+        options,
+        `orb: removed the incomplete orb record in ${directory}; it requested no orb`
+      )
       continue
     }
     const { record } = claim.value
@@ -102,7 +104,8 @@ export const recoverOrbs = Effect.fnUntraced(function* (
       yield* record.release
       continue
     }
-    print(
+    noteDetail(
+      options,
       `orb: recovering the orb record ${shortId(fields.id)} left by an ended session ${spareOrigin(fields)} (${fields.phase})`
     )
     if (
@@ -145,6 +148,7 @@ const recoverOrb = Effect.fnUntraced(function* (
   const { orbit, print } = options
   const fields = record.current()
   const label = shortId(orbId)
+  const left = `orb ${label}, left by an ended session ${spareOrigin(fields)},`
   const command = deleteCommand(options.dataHome, orbId)
   const read = yield* Effect.exit(orbit.get(orbId))
   if (Exit.isFailure(read)) {
@@ -152,11 +156,11 @@ const recoverOrb = Effect.fnUntraced(function* (
     if (error instanceof OrbError && error.status === 404)
       return yield* removeRecord(
         record,
-        print,
+        options,
         `orb ${label} no longer exists in orbit; its record was removed`
       )
     print(
-      `orb: orb ${label} could not be read from orbit (${errorText(error)}); it and its record are kept for the next dev --orb.`
+      `orb: ${left} could not be read from orbit (${errorText(error)}); it and its record are kept for the next dev --orb.`
     )
     return 'kept'
   }
@@ -164,51 +168,52 @@ const recoverOrb = Effect.fnUntraced(function* (
   if (view.status === 'DELETING' || view.status === 'DELETED')
     return yield* removeRecord(
       record,
-      print,
+      options,
       `orb ${label} is ${view.status}; its record was removed`
     )
   if (holdsWork(fields)) {
     if (view.status !== 'ACTIVE') {
       print(
-        `orb: orb ${label} is ${view.status}${view.fault === null ? '' : ` (${view.fault})`}, so its work cannot be returned; the orb is kept and the next dev --orb tries again.\nTo discard its work and delete it instead: ${command}`
+        `orb: ${left} is ${view.status}${view.fault === null ? '' : ` (${view.fault})`}, so its work cannot be returned; the orb is kept and the next dev --orb tries again.\nTo discard its work and delete it instead: ${command}`
       )
       return 'kept'
     }
     const returned = yield* Effect.exit(returnToBranch(options, record, fields, view))
     if (Exit.isFailure(returned)) {
       print(
-        `orb: the work of orb ${label} could not be returned: ${failureText(returned.cause)}\nThe orb is kept and the next dev --orb tries again. To discard its work and delete it instead: ${command}`
+        `orb: the work of ${left} could not be returned: ${failureText(returned.cause)}\nThe orb is kept and the next dev --orb tries again. To discard its work and delete it instead: ${command}`
       )
       return 'kept'
     }
-    print(
-      returned.value === undefined
-        ? `orb: orb ${label} has no work that ${fields.checkout} lacks`
-        : `orb: the work of orb ${label} is on the branch ${returned.value} of ${fields.checkout}; merge it with: git merge ${returned.value}`
-    )
-  } else print(`orb: orb ${label} holds no work (phase ${fields.phase}); deleting it`)
+    if (returned.value === undefined)
+      noteDetail(options, `orb: orb ${label} has no work that ${fields.checkout} lacks`)
+    else
+      print(
+        `orb: the work of ${left} is on the branch ${returned.value} of ${fields.checkout}; merge it with: git merge ${returned.value}`
+      )
+  } else noteDetail(options, `orb: orb ${label} holds no work (phase ${fields.phase}); deleting it`)
   const deleted = yield* Effect.exit(
-    deleteRecorded(orbit, record, orbId, printDeletion(orbId, print))
+    deleteRecorded(orbit, record, orbId, noteDeletion(options, orbId))
   )
   if (Exit.isSuccess(deleted)) return 'removed'
   print(
-    `orb: orb ${label} could not be confirmed deleted: ${failureText(deleted.cause)}\nThe next dev --orb checks it again. Delete it with: ${command}`
+    `orb: ${left} could not be confirmed deleted: ${failureText(deleted.cause)}\nThe next dev --orb checks it again. Delete it with: ${command}`
   )
   return 'kept'
 })
 
 const removeRecord = (
   record: OrbRecordHandle,
-  print: (line: string) => void,
+  notes: OrbNotes,
   done: string
 ): Effect.Effect<Recovered> =>
   Effect.exit(record.remove).pipe(
     Effect.map(removed => {
       if (Exit.isSuccess(removed)) {
-        print(`orb: ${done}`)
+        noteDetail(notes, `orb: ${done}`)
         return 'removed'
       }
-      print(`orb: ${failureText(removed.cause)}`)
+      notes.print(`orb: ${failureText(removed.cause)}`)
       return 'kept'
     })
   )
@@ -265,7 +270,7 @@ const returnToBranch = Effect.fnUntraced(function* (
 })
 
 export const settlePresence = Effect.fnUntraced(function* (
-  options: Pick<RecoveryOptions, 'lifecycle' | 'print'>,
+  options: Pick<RecoveryOptions, 'lifecycle' | 'print' | 'detail'>,
   record: OrbRecord
 ): Effect.fn.Return<void> {
   if (isSpare(record)) return
@@ -283,7 +288,7 @@ export const settlePresence = Effect.fnUntraced(function* (
         ? `dev workspace release ${view.taskId}`
         : 'dev workspace release pre-existing'
     print(
-      `orb: the session of orb record ${shortId(record.id)} ended while returning work into ${record.checkout}, which may be half-written, so its checkout use stays. Check the checkout, then clear the use with: ${release}`
+      `orb: a dev --orb session ended while returning work into ${record.checkout}, which may be half-written, so its checkout use stays. Check the checkout, then clear the use with: ${release}`
     )
     return
   }
@@ -295,7 +300,7 @@ export const settlePresence = Effect.fnUntraced(function* (
       `orb: the checkout use the ended session left on ${record.checkout} stays: ${failureText(settled.cause)}`
     )
   else if (settled.value.outcome === 'settled')
-    print(`orb: ${record.checkout}: ${settled.value.reason}`)
+    noteDetail(options, `orb: ${record.checkout}: ${settled.value.reason}`)
 })
 
 const recoverRequested = Effect.fnUntraced(function* (
@@ -333,7 +338,8 @@ const recoverRequested = Effect.fnUntraced(function* (
     concurrency: 1,
   })
   if (candidates.length === 0) {
-    print(
+    noteDetail(
+      options,
       `orb: ${records.length} session(s) ended while requesting an orb, and the project has no orb created since then that dev does not know; their record(s) were removed`
     )
     return yield* removeAll
@@ -365,7 +371,7 @@ const recoverRequested = Effect.fnUntraced(function* (
       print(`orb: orb ${shortId(view.id)} was kept: a running dev --orb recorded it meanwhile`)
       continue
     }
-    const deleted = yield* Effect.exit(deleteOrb(orbit, view.id, printDeletion(view.id, print)))
+    const deleted = yield* Effect.exit(deleteOrb(orbit, view.id, noteDeletion(options, view.id)))
     if (Exit.isFailure(deleted)) {
       failed = true
       print(

@@ -27,7 +27,7 @@ import {
 } from '../launcher/quit-scene.ts'
 import type { DeletionProgress } from './deletion.ts'
 import type { SettledReturn } from './session.ts'
-import type { SpareLeft } from './spare.ts'
+import { orphanText, type SpareLeft } from './spare.ts'
 import { divergenceText } from './transfer.ts'
 
 export interface OrbQuitTerminal {
@@ -101,7 +101,7 @@ const deletionSummary = (
   style: TerminalStyle
 ): string =>
   deletion.kind === 'deleted'
-    ? paint(style, 'ok', `✓ orb ${closing.label} deleted`)
+    ? paint(style, 'ok', 'orb deleted')
     : paint(style, 'fail', `✗ orb ${closing.label} not confirmed deleted`)
 
 export const formatOrbQuitSummary = (
@@ -141,18 +141,8 @@ const workDetails = (
   ]
 }
 
-const spareDetails = (spare: SpareLeft | undefined, style: TerminalStyle): readonly string[] => {
-  if (spare === undefined) return []
-  if (spare.kind === 'refused')
-    return [paint(style, 'dim', `No spare orb was left for the next dev --orb: ${spare.reason}`)]
-  return [
-    commandStatus(
-      style,
-      spare.deleteCommand,
-      `Spare orb ${spare.orbId} stays ready for the next dev --orb until ${spare.until}.`
-    ),
-  ]
-}
+const spareDetails = (spare: SpareLeft | undefined, style: TerminalStyle): readonly string[] =>
+  spare?.kind === 'orphaned' ? [commandStatus(style, spare.deleteCommand, orphanText(spare))] : []
 
 export const formatOrbQuitReceipt = (
   closing: OrbClosing,

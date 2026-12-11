@@ -172,14 +172,11 @@ const returned = {
 } as const
 
 await claim(
-  "the orb receipt states the return, the deletion and the elapsed time on one line, then each follow-up command with why it's there",
+  "the orb receipt states the return, the deletion and the elapsed time on one line, then only the commands left to run, each with why it's there",
   () => {
     assert.deepEqual(
       formatOrbQuitReceipt(closing, { work: returned, deletion: { kind: 'deleted' } }, 6100, plain),
-      [
-        '✓ 3 commits and 1 changed file returned to main at 1a2b3c4 · ✓ orb abcd1234 deleted · 6.1s',
-        "dev --data-home '/data' orb delete spare-1  Spare orb spare-1 stays ready for the next dev --orb until 18:40.",
-      ]
+      ['✓ 3 commits and 1 changed file returned to main at 1a2b3c4 · orb deleted · 6.1s']
     )
     assert.deepEqual(
       formatOrbQuitReceipt(
@@ -198,7 +195,26 @@ await claim(
         'Work kept on dev/orb-return/r1 · ✗ orb abcd1234 not confirmed deleted · 2.0s',
         "git merge dev/orb-return/r1  main moved on the Mac, so the orb's commits cannot fast-forward it. The checkout, its branch and its index are untouched.",
         "dev --data-home '/data' orb delete abcd1234-full  orb abcd1234 still reads DELETING after 1:00. Its record stays, and the next dev --orb deletes the orb.",
-        'No spare orb was left for the next dev --orb: orbit had no capacity for it',
+      ]
+    )
+    assert.deepEqual(
+      formatOrbQuitReceipt(
+        {
+          ...closing,
+          spare: {
+            kind: 'orphaned',
+            orbId: 'spare-2',
+            reason: 'disk full',
+            deleteCommand: "dev --data-home '/data' orb delete spare-2",
+          },
+        },
+        { work: returned, deletion: { kind: 'deleted' } },
+        900,
+        plain
+      ),
+      [
+        '✓ 3 commits and 1 changed file returned to main at 1a2b3c4 · orb deleted · 0.9s',
+        "dev --data-home '/data' orb delete spare-2  orbit created the spare orb spare-2, but its record could not name it (disk full); the next dev --orb offers to delete it.",
       ]
     )
     const kept = (shown: boolean) =>
@@ -228,7 +244,7 @@ await claim(
         900,
         plain
       ),
-      ['Nothing to return · ✓ orb abcd1234 deleted · 0.9s']
+      ['Nothing to return · orb deleted · 0.9s']
     )
     assert.equal(
       formatOrbQuitReceipt(
@@ -237,7 +253,7 @@ await claim(
         6100,
         live
       )[0],
-      '\x1b[32m✓ 3 commits and 1 changed file returned to main at 1a2b3c4\x1b[0m · \x1b[32m✓ orb abcd1234 deleted\x1b[0m\x1b[2m · 6.1s\x1b[0m'
+      '\x1b[32m✓ 3 commits and 1 changed file returned to main at 1a2b3c4\x1b[0m · \x1b[32morb deleted\x1b[0m\x1b[2m · 6.1s\x1b[0m'
     )
   }
 )
@@ -340,16 +356,15 @@ await claim(
   'without a terminal the quit prints one line per step, then the receipt, and never per-status deletion lines',
   async () => {
     const { printed } = await runView(happy)
-    assert.equal(printed.length, 4, printed.join('\n'))
+    assert.equal(printed.length, 3, printed.join('\n'))
     assert.deepEqual(printed.slice(0, 2), [
       'Returning work from orb abcd1234...',
       'Deleting orb abcd1234...',
     ])
     assert.match(
       printed[2] ?? '',
-      /^✓ 3 commits and 1 changed file returned to main at 1a2b3c4 · ✓ orb abcd1234 deleted · \d+\.\ds$/
+      /^✓ 3 commits and 1 changed file returned to main at 1a2b3c4 · orb deleted · \d+\.\ds$/
     )
-    assert.match(printed[3] ?? '', /Spare orb spare-1 stays ready/)
   }
 )
 
@@ -452,7 +467,11 @@ await claim(
       receipt.startsWith('\x1b[32m✓ 3 commits and 1 changed file returned to main at 1a2b3c4'),
       JSON.stringify(receipt.slice(0, 60))
     )
-    assert.ok(receipt.endsWith('until 18:40.\x1b[0m\n'), JSON.stringify(receipt.slice(-40)))
+    assert.match(
+      stripVTControlCharacters(receipt),
+      /^✓ 3 commits and 1 changed file returned to main at 1a2b3c4 · orb deleted · \d+\.\ds\n$/,
+      'a clean quit leaves one line, even with a spare ready'
+    )
     assert.ok(!receipt.includes('\x1b_G'), 'nothing is drawn after the strip')
     assert.ok(text.includes('\x1b]9;4;3\x07'), 'the terminal shows progress')
   }

@@ -29,6 +29,18 @@ export const printDeletion =
       )
     )
 
+export interface OrbNotes {
+  readonly print: (line: string) => void
+  readonly detail?: (line: string) => void
+  readonly deletion?: (orbId: string) => DeletionReport
+}
+
+export const noteDetail = (notes: OrbNotes, line: string): void =>
+  (notes.detail ?? notes.print)(line)
+
+export const noteDeletion = (notes: OrbNotes, orbId: string): DeletionReport =>
+  notes.deletion?.(orbId) ?? printDeletion(orbId, notes.print)
+
 export const deleteOrb = Effect.fnUntraced(function* (
   orbit: Orbit,
   orbId: string,

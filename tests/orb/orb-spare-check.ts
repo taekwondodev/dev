@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -14,6 +15,7 @@ import * as NodeServices from '@effect/platform-node/NodeServices'
 import * as Deferred from 'effect/Deferred'
 import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
+import * as Fiber from 'effect/Fiber'
 import * as Scope from 'effect/Scope'
 import type * as ChildProcessSpawner from 'effect/process/ChildProcessSpawner'
 import type { Orbit } from '../../src/orb/cloud.ts'
@@ -31,10 +33,12 @@ import { claimRecord, createRecord, readRecord } from '../../src/orb/registry.ts
 import {
   makeSpareSlot,
   spareProblem,
+  spareStateText,
   takeSpare,
   type SpareContext,
   type SpareLeft,
 } from '../../src/orb/spare.ts'
+import { observed } from '../wait.ts'
 import { makeClaims } from '../workspace/workspace-check-support.ts'
 import { openLifecycle } from '../workspace/workspace-test-lifecycle.ts'
 
@@ -229,7 +233,7 @@ await claim(
 )
 
 await claim(
-  'an expired, failed or differently shaped spare is deleted, DELETED awaited and its record removed before the launch goes on without one',
+  'an expired, failed or differently shaped spare is deleted, DELETED awaited and its record removed before the launch goes on without one, reported as routine cleanup',
   async () => {
     const cases = [
       { name: 'expired', orb: view('orb-old', 180), shape: SHAPE, reason: /more than 2 hours/ },
@@ -264,6 +268,26 @@ await claim(
       assert.match(text, item.reason, item.name)
       assert.match(text, /deleted/, item.name)
     }
+    const home = dataHome()
+    await seedSpare(home, 'orb-routine', {})
+    const cloud = fakeOrbit([view('orb-routine', 180)])
+    const printed: string[] = []
+    const details: string[] = []
+    const deletions: string[] = []
+    await run(
+      takeSpare(
+        {
+          ...context(home, cloud.orbit, printed),
+          detail: line => details.push(line),
+          deletion: orbId => progress =>
+            Effect.sync(() => deletions.push(`${orbId} ${progress.kind}`)),
+        },
+        ASSIGNMENT
+      )
+    )
+    assert.deepEqual(printed, [], 'replacing a stale spare needs nothing from the user')
+    assert.match(details.join('\n'), /deleting the spare orb orb-rout: .*more than 2 hours/)
+    assert.deepEqual(deletions.at(-1), 'orb-routine deleted')
   }
 )
 
@@ -376,7 +400,7 @@ const slotScenario = async (
 }
 
 await claim(
-  'the session requests one spare in the background with the current orb.json and a spare record of its own; a child takes it, and once taken the slot is empty',
+  'the session requests one spare in the background with the current orb.json and a spare record of its own; the slot reports it ready with its expiry and delete command, a child takes it, and once taken the slot is empty',
   async () => {
     const home = dataHome()
     const cloud = fakeOrbit([], Effect.succeed(view('orb-new', 0, 'RESERVING')))
@@ -384,7 +408,13 @@ await claim(
       Effect.gen(function* () {
         yield* slot.request
         yield* slot.request
+        yield* observed('the spare answered', () => slot.peek()?.kind === 'ready')
+        assert.match(
+          spareStateText(slot.peek()) ?? '',
+          /^Spare orb orb-new stays ready for the next dev --orb until \d{2}[.:]\d{2}\. Delete it with: dev --data-home '.*' orb delete orb-new$/
+        )
         const spare = yield* slot.take
+        assert.equal(slot.peek(), undefined)
         assert.ok(spare !== undefined)
         assert.equal(spare.view.id, 'orb-new')
         const stored = spare.record.current()
@@ -402,7 +432,7 @@ await claim(
 )
 
 await claim(
-  'no spare is requested while the data home already holds one of the same project, and a refused request leaves no record and is named at quit',
+  'no spare is requested while the data home already holds one of the same project, and a refused request leaves no record and the slot reports why',
   async () => {
     const holding = dataHome()
     await seedSpare(holding, 'orb-existing')
@@ -437,10 +467,16 @@ await claim(
     await slotScenario(full, refusing.orbit, slot =>
       Effect.gen(function* () {
         yield* slot.request
+        yield* observed('the refusal', () => slot.peek()?.kind === 'refused')
+        assert.equal(
+          spareStateText(slot.peek()),
+          'No spare orb for the next dev --orb: orbit had no capacity for it'
+        )
         assert.deepEqual(yield* slot.leave, {
           kind: 'refused',
           reason: 'orbit had no capacity for it',
         })
+        assert.equal(slot.peek(), undefined)
       })
     )
     assert.deepEqual(records(full), [], 'a refused request leaves no record')
@@ -448,7 +484,7 @@ await claim(
 )
 
 await claim(
-  'quit waits for an in-flight spare request, so the record names the orb, then releases the record and prints its id, expiry and delete command without waiting for ACTIVE',
+  'quit waits for an in-flight spare request, so the record names the orb, then releases the record and reports its id, expiry and delete command without waiting for ACTIVE; meanwhile the slot reports the request',
   async () => {
     const home = dataHome()
     const requested = Deferred.makeUnsafe<void>()
@@ -465,6 +501,11 @@ await claim(
       Effect.gen(function* () {
         yield* slot.request
         yield* Deferred.await(requested)
+        assert.deepEqual(slot.peek(), { kind: 'requesting' })
+        assert.equal(
+          spareStateText(slot.peek()),
+          'Spare orb: being requested for the next dev --orb.'
+        )
         yield* Effect.forkChild(Deferred.succeed(answer, undefined).pipe(Effect.delay('20 millis')))
         left = yield* slot.leave
       })
@@ -483,6 +524,81 @@ await claim(
     assert.ok(isSpare(stored))
     assert.equal(stored.orbId, 'orb-quit')
     await run(claimed.record.release)
+  }
+)
+
+await claim(
+  "a spare that a child takes while its request runs is not reported as the next request's spare",
+  async () => {
+    const home = dataHome()
+    const first = Deferred.makeUnsafe<void>()
+    let calls = 0
+    const cloud = fakeOrbit(
+      [],
+      Effect.suspend(() => {
+        calls += 1
+        return calls === 1
+          ? Deferred.await(first).pipe(Effect.as(view('orb-first', 0, 'RESERVING')))
+          : Effect.succeed(view('orb-second', 0, 'RESERVING'))
+      })
+    )
+    await slotScenario(home, cloud.orbit, slot =>
+      Effect.gen(function* () {
+        yield* slot.request
+        yield* observed('the first request reached orbit', () => cloud.created() === 1)
+        const taking = yield* Effect.forkChild(slot.take)
+        yield* observed('the child claimed the request', () => slot.peek() === undefined)
+        yield* slot.request
+        yield* Deferred.succeed(first, undefined)
+        const taken = yield* Fiber.join(taking)
+        assert.equal(taken?.view.id, 'orb-first')
+        yield* observed('the second request answered', () => slot.peek()?.kind !== 'requesting')
+        assert.equal(
+          slot.peek(),
+          undefined,
+          "the child's orb is not the slot's spare; the data home already holds a spare record"
+        )
+        yield* taken.record.release
+      })
+    )
+  }
+)
+
+await claim(
+  'an orb that orbit created for a spare but whose record cannot name it is reported as orphaned with its delete command',
+  async () => {
+    const home = dataHome()
+    let locked: string | undefined
+    const cloud = fakeOrbit(
+      [],
+      Effect.sync(() => {
+        const [directory] = records(home)
+        assert.ok(directory !== undefined)
+        locked = directory
+        chmodSync(directory, 0o500)
+        return view('orb-orphan', 0, 'RESERVING')
+      })
+    )
+    let left: SpareLeft | undefined
+    try {
+      await slotScenario(home, cloud.orbit, slot =>
+        Effect.gen(function* () {
+          yield* slot.request
+          yield* observed('the request answered', () => slot.peek()?.kind === 'orphaned')
+          assert.match(
+            spareStateText(slot.peek()) ?? '',
+            /^orbit created the spare orb orb-orphan, but its record could not name it \(.+\); the next dev --orb offers to delete it\. Delete it now with: dev --data-home '.*' orb delete orb-orphan$/
+          )
+          left = yield* slot.leave
+        })
+      )
+    } finally {
+      if (locked !== undefined) chmodSync(locked, 0o700)
+    }
+    assert.equal(left?.kind, 'orphaned')
+    if (left?.kind !== 'orphaned') return
+    assert.equal(left.orbId, 'orb-orphan')
+    assert.match(left.deleteCommand, /^dev --data-home '.*' orb delete orb-orphan$/)
   }
 )
 

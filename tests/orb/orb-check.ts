@@ -2422,7 +2422,7 @@ await claim(
 )
 
 await claim(
-  "recovery removes the records of orbs orbit no longer has or is deleting, deletes an orb that holds no work, and keeps an orb whose work it cannot return, one it cannot read and another project's",
+  "recovery removes the records of orbs orbit no longer has or is deleting and deletes an orb that holds no work, as routine cleanup, and keeps an orb whose work it cannot return, one it cannot read and another project's, telling the user",
   async () => {
     const dataHome = join(sandbox, 'recover-states')
     mkdirSync(dataHome, { mode: 0o700 })
@@ -2492,6 +2492,8 @@ await claim(
       list: Effect.die('no record is waiting for an orb id'),
     }
     const lines: string[] = []
+    const details: string[] = []
+    const deletions: string[] = []
     await run(
       recoverOrbs({
         dataHome,
@@ -2500,8 +2502,17 @@ await claim(
         orbit,
         lifecycle: lifecycle.effect,
         print: line => lines.push(line),
+        detail: line => details.push(line),
+        deletion: orbId => progress =>
+          Effect.sync(() => deletions.push(`${orbId} ${progress.kind}`)),
       })
     )
+    const routine = details.join('\n')
+    assert.match(routine, /orb orb-gone no longer exists in orbit; its record was removed/)
+    assert.match(routine, /orb orb-dele is DELETING; its record was removed/)
+    assert.match(routine, /orb orb-crea holds no work \(phase created\); deleting it/)
+    assert.equal(deletions.at(-1), 'orb-created deleted')
+    assert.doesNotMatch(routine, /orb-erro|orb-unre|orb-move|orb-base|another/)
     const remaining = new Set(readdirSync(join(dataHome, 'orbs')))
     assert.deepEqual(
       Object.fromEntries(Object.entries(ids).map(([name, id]) => [name, remaining.has(id)])),
@@ -2519,7 +2530,15 @@ await claim(
     assert.deepEqual(removed, ['orb-created'], 'only the orb without work is deleted')
     assert.ok(!read.includes('orb-foreign'), "another project's orb is not read")
     const text = lines.join('\n')
-    assert.match(text, /orb orb-erro is ERROR \(boom\), so its work cannot be returned/)
+    assert.match(
+      text,
+      /orb orb-erro, left by an ended session on .*recover-states-checkout, is ERROR \(boom\), so its work cannot be returned/
+    )
+    assert.doesNotMatch(
+      text,
+      /orb-gone|orb-dele|orb-crea/,
+      'routine cleanup is not shown as a problem'
+    )
     assert.match(text, /the checkout .*recover-states-missing no longer exists/)
     assert.match(text, /lacks refs\/dev\/orb\/[0-9a-f-]+\/base, the upload this orb started from/)
     assert.ok(

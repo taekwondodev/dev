@@ -14,6 +14,7 @@ import {
 import {
   LABEL_COLUMNS,
   commandStatus,
+  count,
   paint,
   progressCleared,
   progressDone,
@@ -29,7 +30,13 @@ import {
   type QuitGraphics,
   type TerminalHold,
 } from '../launcher/quit-scene.ts'
-import { clock, printDeletion, type DeletionProgress } from './deletion.ts'
+import {
+  clock,
+  printDeletion,
+  type DeletionProgress,
+  type DeletionReport,
+  type OrbNotes,
+} from './deletion.ts'
 import { deleteCommand, shortId, type OrbSize, type OrbStatus } from './domain.ts'
 
 export interface OrbStartTerminal {
@@ -64,7 +71,7 @@ export type OrbStartStage =
 
 export interface OrbStartView {
   readonly show: (stage: OrbStartStage) => Effect.Effect<void>
-  readonly print: (line: string) => void
+  readonly notes: Required<OrbNotes>
   readonly pause: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
 }
 
@@ -83,6 +90,7 @@ export interface OrbStartResult {
   readonly spare: boolean
   readonly placement: string | undefined
   readonly deletion: Deletion
+  readonly cleaned: number
 }
 
 const plainText = (stage: OrbStartStage): string | undefined => {
@@ -118,7 +126,7 @@ const outcomeSummary = (result: OrbStartResult, style: TerminalStyle): string =>
       return paint(
         style,
         'ok',
-        `✓ ${result.spare ? 'spare ' : ''}orb ${shortId(outcome.orbId)} ready${result.placement === undefined ? '' : ` · ${result.placement}`}`
+        `✓ orb ready${result.placement === undefined ? '' : ` · ${result.placement}`}`
       )
     case 'cancelled':
       return 'Orb start cancelled'
@@ -133,7 +141,7 @@ const deletionSummary = (deletion: Deletion, style: TerminalStyle): readonly str
     case 'none':
       return []
     case 'deleted':
-      return [paint(style, 'ok', `✓ orb ${shortId(deletion.orbId)} deleted`)]
+      return [paint(style, 'ok', 'orb deleted')]
     case 'undeleted':
       return [paint(style, 'fail', `✗ orb ${shortId(deletion.orbId)} not confirmed deleted`)]
   }
@@ -145,7 +153,11 @@ export const formatOrbStartSummary = (
   style: TerminalStyle
 ): string =>
   [outcomeSummary(result, style), ...deletionSummary(result.deletion, style)].join(' · ') +
-  paint(style, 'dim', ` · ${seconds(elapsedMs)}`)
+  paint(
+    style,
+    'dim',
+    `${result.cleaned === 0 ? '' : ` · ${count(result.cleaned, 'old orb')} cleaned up`} · ${seconds(elapsedMs)}`
+  )
 
 export const formatOrbStartReceipt = (
   result: OrbStartResult,
@@ -228,16 +240,19 @@ export const openOrbStartView = Effect.fnUntraced(function* (
     spare: false,
     placement: undefined,
     deletion: { kind: 'none' },
+    cleaned: 0,
   }
   let stem = 'Contacting orbit…'
-  let destination: string | undefined
+  let cleaning: string | undefined
   let progress: Progress = { kind: 'idle' }
   let shown = false
   let closed = false
 
-  const label = (elapsedMs: number): string => paint(style, 'dim', `${stem} ${seconds(elapsedMs)}`)
+  const label = (elapsedMs: number): string =>
+    paint(style, 'dim', `${cleaning ?? stem} ${seconds(elapsedMs)}`)
 
   const note = (text: string): void => {
+    cleaning = undefined
     if (closed || display.kind === 'plain') {
       print(text)
       return
@@ -328,6 +343,7 @@ export const openOrbStartView = Effect.fnUntraced(function* (
   const live = (stage: OrbStartStage): Effect.Effect<void> =>
     Effect.gen(function* () {
       shown = true
+      cleaning = undefined
       switch (stage.kind) {
         case 'authenticating':
           stem = 'Authenticating with Keystone…'
@@ -351,7 +367,6 @@ export const openOrbStartView = Effect.fnUntraced(function* (
           }))
           break
         case 'connecting':
-          ;({ destination } = stage)
           stem = `Connecting to ${stage.destination}…`
           break
         case 'unshared':
@@ -361,7 +376,7 @@ export const openOrbStartView = Effect.fnUntraced(function* (
           stem = `Uploading ${stage.branch} at ${stage.head.slice(0, 7)}…`
           result = {
             ...result,
-            placement: `${stage.branch} at ${stage.head.slice(0, 7)}${destination === undefined ? '' : ` on ${destination}`}`,
+            placement: `${stage.branch} at ${stage.head.slice(0, 7)}`,
           }
           yield* change((current, t) => ({ ...current, upload: t }))
           break
@@ -428,5 +443,27 @@ export const openOrbStartView = Effect.fnUntraced(function* (
         : Effect.andThen(stop(undefined), effect).pipe(Effect.ensuring(begin))
     )
 
-  return { show, print: note, pause }
+  const animated = (): boolean => display.kind !== 'plain' && !closed
+
+  const detail = (line: string): void => {
+    if (!animated()) print(line)
+  }
+
+  const deletion = (orbId: string): DeletionReport => {
+    const printed = printDeletion(orbId, print)
+    return step =>
+      Effect.suspend(() => {
+        if (!animated()) return printed(step)
+        if (step.kind === 'deleted') {
+          result = { ...result, cleaned: result.cleaned + 1 }
+          cleaning = undefined
+          return Effect.void
+        }
+        shown = true
+        cleaning = `Deleting an old orb · ${step.status}`
+        return begin
+      })
+  }
+
+  return { show, notes: { print: note, detail, deletion }, pause }
 })

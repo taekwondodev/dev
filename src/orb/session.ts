@@ -31,7 +31,7 @@ import type { OrbQuitTerminal } from './quit-view.ts'
 import { openOrbStartView, type OrbStartTerminal, type OrbStartView } from './start-view.ts'
 import { recoverOrbs } from './recovery.ts'
 import { createRecord, type OrbRecordHandle } from './registry.ts'
-import { makeSpareSlot, spareAge, takeSpare } from './spare.ts'
+import { makeSpareSlot, spareAge, spareStateText, takeSpare } from './spare.ts'
 import { makeOrbSsh, sshOptions, ttyScript } from './ssh.ts'
 import { createOrbExtension, macHomes } from './tools.ts'
 import {
@@ -191,7 +191,8 @@ const startOrbSession = Effect.fnUntraced(function* (
   input: OrbOpenInput,
   startView: OrbStartView
 ): Effect.fn.Return<OrbSession, OrbError, Services> {
-  const { print } = startView
+  const { notes } = startView
+  const { print } = notes
   const { confirm } = options
   const services = yield* Effect.context<ChildProcessSpawner.ChildProcessSpawner>()
   const runPromise = Effect.runPromiseWith(services)
@@ -218,7 +219,7 @@ const startOrbSession = Effect.fnUntraced(function* (
     token,
     orbit,
     lifecycle: input.lifecycle,
-    print,
+    ...notes,
     ...(confirm === undefined
       ? {}
       : { confirm: (prompt: string) => startView.pause(confirm(prompt)) }),
@@ -260,7 +261,7 @@ const startOrbSession = Effect.fnUntraced(function* (
     keystone: keystoneFields,
     orbit,
     config,
-    print,
+    ...notes,
   }
   const assignment = {
     checkout: checkout.root,
@@ -543,7 +544,13 @@ const startOrbSession = Effect.fnUntraced(function* (
   }
 
   const describe = () =>
-    `Orb ${orbId} (${state()}) at ${ssh.destination}\nCheckout: ${checkout.root} on ${checkout.branch}, mirrored at the same path on the orb\nRecord: ${record.directory}\nReturn its work with /orb sync; quitting returns it and deletes the orb.`
+    [
+      `Orb ${orbId} (${state()}) at ${ssh.destination}`,
+      `Checkout: ${checkout.root} on ${checkout.branch}, mirrored at the same path on the orb`,
+      `Record: ${record.directory}`,
+      'Return its work with /orb sync; quitting returns it and deletes the orb.',
+      ...[spareStateText(spares.peek())].filter(line => line !== undefined),
+    ].join('\n')
 
   return {
     extensionFactory: createOrbExtension({

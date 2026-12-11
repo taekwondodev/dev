@@ -332,7 +332,8 @@ const play = (view: OrbStartView, steps: readonly Step[]) =>
     steps,
     (step, index) => {
       if (typeof step === 'number') return Effect.void
-      const shown = typeof step === 'string' ? Effect.sync(() => view.print(step)) : view.show(step)
+      const shown =
+        typeof step === 'string' ? Effect.sync(() => view.notes.print(step)) : view.show(step)
       const pause = steps[index - 1]
       return typeof pause === 'number' ? shown.pipe(Effect.delay(pause)) : shown
     },
@@ -340,10 +341,12 @@ const play = (view: OrbStartView, steps: readonly Step[]) =>
   )
 
 const ORB = 'abcd1234-full-id'
+const NOTE =
+  'orb: the work of orb 11112222 is on the branch dev/orb-recovery/r0 of /repo; merge it with: git merge dev/orb-recovery/r0'
 const happy: readonly Step[] = [
   { kind: 'authenticating', user: 'demo', url: 'http://keystone' },
   30,
-  'orb: removed the incomplete orb record in /data/orbs/r0; it requested no orb',
+  NOTE,
   {
     kind: 'requesting',
     size: { vcpus: 2, memory_mb: 2048, disk_gb: 10 },
@@ -391,7 +394,7 @@ await claim(
     )
     assert.deepEqual(printed, [
       'orb: authenticating as demo with Keystone at http://keystone (0:00)',
-      'orb: removed the incomplete orb record in /data/orbs/r0; it requested no orb',
+      NOTE,
       'orb: requesting an orb (2 vCPU, 2048 MB, 10 GB) from http://orbit (0:00)',
       'orb: orb abcd1234 RESERVING (0:00)',
       'Deleting orb abcd1234 after the failed start…',
@@ -399,6 +402,86 @@ await claim(
       'orb abcd1234 deleted',
       `Orb ${ORB} could not be confirmed deleted: orbit timed out\nIts record stays, and the next dev --orb deletes the orb and removes it.\nDelete it now with: dev --data-home '/data' orb delete ${ORB}`,
     ])
+  }
+)
+
+const OLD = 'ffff0000-old-orb'
+const labelShown = (log: readonly string[], from: number, label: string) =>
+  stripVTControlCharacters(log.join('').slice(from)).includes(label)
+const cleanup = (view: OrbStartView, log: readonly string[], end: 'deleted' | 'failed') =>
+  Effect.gen(function* () {
+    view.notes.detail('orb: orb ffff0000 holds no work (phase created); deleting it')
+    const report = view.notes.deletion(OLD)
+    const started = log.join('').length
+    yield* report({ kind: 'status', status: 'DELETING', spentMs: 0 })
+    yield* observed('the cleanup label', () =>
+      labelShown(log, started, 'Deleting an old orb · DELETING ')
+    )
+    const ended = log.join('').length
+    if (end === 'deleted') yield* report({ kind: 'deleted' })
+    else view.notes.print('orb: orb ffff0000 could not be confirmed deleted: orbit timed out')
+    yield* observed('the phase label again', () =>
+      labelShown(log, ended, 'Authenticating with Keystone… ')
+    )
+  })
+
+await claim(
+  'routine cleanup of old orbs prints its lines without a terminal; a live start shows it only beside the strip, returns the label to the phase when it ends, and counts deleted orbs on the receipt',
+  async () => {
+    const plain = await viewRun(view =>
+      Effect.gen(function* () {
+        yield* play(view, happy.slice(0, 2))
+        view.notes.detail('orb: orb ffff0000 holds no work (phase created); deleting it')
+        const report = view.notes.deletion(OLD)
+        yield* report({ kind: 'status', status: 'DELETING', spentMs: 0 })
+        yield* report({ kind: 'deleted' })
+      })
+    )
+    assert.deepEqual(plain.printed.slice(1), [
+      'orb: orb ffff0000 holds no work (phase created); deleting it',
+      'Deleting orb ffff0000 (DELETING 0:00)',
+      'orb ffff0000 deleted',
+    ])
+    for (const module of [kitty, undefined]) {
+      const { text, printed } = await viewRun(
+        (view, log) =>
+          play(view, happy.slice(0, 2)).pipe(
+            Effect.andThen(cleanup(view, log, 'deleted')),
+            Effect.andThen(play(view, happy.slice(3)))
+          ),
+        { style: live, module }
+      )
+      assert.deepEqual(printed, [])
+      const shown = stripVTControlCharacters(text)
+      assert.ok(!shown.includes('holds no work'), 'the detail is not shown')
+      assert.ok(!shown.includes('ffff0000'), 'the old orb is not named')
+      assert.match(shown, /✓ orb ready · main at 1a2b3c4 · 1 old orb cleaned up · \d+\.\ds\n$/)
+      assert.ok(text.includes('\x1b[2m · 1 old orb cleaned up · '), 'the count is dim')
+
+      const failed = await viewRun(
+        (view, log) =>
+          play(view, happy.slice(0, 2)).pipe(
+            Effect.andThen(cleanup(view, log, 'failed')),
+            Effect.andThen(play(view, happy.slice(3)))
+          ),
+        { style: live, module }
+      )
+      const failedText = stripVTControlCharacters(failed.text)
+      assert.ok(failedText.includes('could not be confirmed deleted: orbit timed out'))
+      assert.match(failedText, /✓ orb ready · main at 1a2b3c4 · \d+\.\ds\n$/)
+    }
+    const early = await viewRun(
+      view =>
+        view.notes
+          .deletion(OLD)({ kind: 'status', status: 'DELETING', spentMs: 0 })
+          .pipe(Effect.andThen(Effect.fail('the launch fails during recovery'))),
+      { style: live, module: kitty }
+    )
+    assert.equal(
+      early.text.split(RESTORED).length - 1,
+      1,
+      'a cleanup before the first phase still ends its strip'
+    )
   }
 )
 
@@ -417,7 +500,7 @@ await claim(
     assert.ok(text.includes('\x1b[2mAuthenticating with Keystone… '))
     assert.ok(text.includes('\x1b[2mOrb abcd1234 · BUILDING '))
     assert.ok(text.includes('\x1b[2mUploading main at 1a2b3c4… '))
-    const note = text.indexOf('orb: removed the incomplete orb record')
+    const note = text.indexOf(NOTE)
     assert.ok(note > text.indexOf('\x1b_G'), 'the note comes after the strip opened')
     assert.ok(
       text.slice(0, note).endsWith('\x1b8\r'),
@@ -425,12 +508,9 @@ await claim(
     )
     assert.equal(text.split(RESTORED).length - 1, 1)
     const receipt = text.slice(text.lastIndexOf(RESTORED) + RESTORED.length)
-    assert.match(
-      stripVTControlCharacters(receipt),
-      /^✓ orb abcd1234 ready · main at 1a2b3c4 on ubuntu@192\.0\.2\.7 · \d+\.\ds\n$/
-    )
+    assert.match(stripVTControlCharacters(receipt), /^✓ orb ready · main at 1a2b3c4 · \d+\.\ds\n$/)
     assert.ok(
-      receipt.startsWith('\x1b]9;4;0\x07\x1b[32m✓ orb abcd1234 ready'),
+      receipt.startsWith('\x1b]9;4;0\x07\x1b[32m✓ orb ready'),
       'the terminal progress ends before the TUI opens'
     )
     assert.ok(text.includes('\x1b]9;4;3\x07'), 'the terminal shows progress')
@@ -455,7 +535,7 @@ await claim(
           settled = log.join('')
           yield* observed('frames named', () => kittyCommandsSent(since(settled), 'a=a,') >= 12)
           named = log.join('')
-          view.print('orb: a note')
+          view.notes.print('orb: a note')
           yield* observed('the strip redrawn', () => kittyCommandsSent(since(named), 'a=a,') >= 1)
           noted = log.join('')
           yield* view.show({ kind: 'status', orbId: ORB, status: 'BUILDING' })
@@ -561,7 +641,7 @@ await claim(
     assert.ok(failed.text.includes(`${RESTORED}\x1b]9;4;2;100\x07`), 'the progress ends failed')
     assert.match(
       stripVTControlCharacters(failed.text.slice(failed.text.lastIndexOf(RESTORED))),
-      /✗ The orb did not start · ✓ orb abcd1234 deleted · \d+\.\ds\n$/
+      /✗ The orb did not start · orb deleted · \d+\.\ds\n$/
     )
     const interrupted = await viewRun(
       view =>
@@ -589,10 +669,10 @@ await claim(
     const { text } = await viewRun(view => play(view, happy), { style: live, module: undefined })
     assert.ok(!text.includes('\x1b_G'))
     assert.ok(text.includes('Orb abcd1234 · BUILDING '))
-    assert.ok(text.includes('\r\x1b[2Korb: removed the incomplete orb record'))
+    assert.ok(text.includes(`\r\x1b[2K${NOTE}`))
     assert.match(
       stripVTControlCharacters(text.slice(text.lastIndexOf('\r\x1b[2K'))),
-      /^\r✓ orb abcd1234 ready · main at 1a2b3c4 on ubuntu@192\.0\.2\.7 · \d+\.\ds\n$/
+      /^\r✓ orb ready · main at 1a2b3c4 · \d+\.\ds\n$/
     )
   }
 )
