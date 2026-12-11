@@ -621,60 +621,6 @@ try {
   )
 
   await claim(
-    'a managed allocation refused for checkout filters before any Git effect keeps the binding and admission, runs no filter and leaves no pending operation',
-    async () => {
-      const filteredRepo = join(sandbox, 'filtered-repo')
-      mkdirSync(filteredRepo)
-      git(['init', '--quiet', '-b', 'main'], filteredRepo)
-      writeFileSync(join(filteredRepo, 'AGENTS.md'), 'fixture\n')
-      writeFileSync(join(filteredRepo, '.gitattributes'), 'AGENTS.md filter=fixture\n')
-      git(['add', '.'], filteredRepo)
-      git(
-        [
-          '-c',
-          'user.name=Fixture',
-          '-c',
-          'user.email=fixture@example.invalid',
-          'commit',
-          '-qm',
-          'x',
-        ],
-        filteredRepo
-      )
-      const smudged = join(sandbox, 'filtered-smudge-ran')
-      git(['config', 'filter.fixture.smudge', `touch ${smudged}`], filteredRepo)
-      const filteredRoot = join(sandbox, 'filtered-authority')
-      const filteredLifecycle = await openLifecycle({ root: filteredRoot })
-      const filteredOwner = await filteredLifecycle.attach({
-        conversation: conversation('filtered-owner'),
-        cwd: filteredRepo,
-      })
-      ready(await filteredOwner.authorize({ kind: 'write' }))
-      const filteredContender = await filteredLifecycle.attach({
-        conversation: conversation('filtered-contender'),
-        cwd: filteredRepo,
-      })
-      const boundBefore = filteredContender.binding
-      await expectWorkspaceError(filteredContender.authorize({ kind: 'write' }), 'blocked')
-      assert.ok(!existsSync(smudged), 'no checkout filter ran')
-      assert.deepEqual(filteredContender.binding, boundBefore)
-      assert.equal(
-        ready(await filteredContender.authorize({ kind: 'read' })).workspaceId,
-        boundBefore.workspaceId,
-        'the refusal left admission open'
-      )
-      assert.deepEqual(
-        (await filteredLifecycle.inspect({})).flatMap(view => view.pending),
-        [],
-        'the refused allocation leaves no pending operation'
-      )
-      await filteredContender.close()
-      await filteredOwner.close()
-      await filteredLifecycle.close()
-    }
-  )
-
-  await claim(
     'the default authority root, resolved from this checkout and from a copied second installation, is the same account-derived path regardless of launch directory, DEV_DATA_HOME or HOME',
     () => {
       const devRoot = new URL('../..', import.meta.url)

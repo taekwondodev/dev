@@ -23,7 +23,6 @@ import {
 import { acquirePathGates, acquireStructureGate, releaseGates, type PathGates } from './gates.ts'
 import {
   addManagedWorktree,
-  assertManagedCheckoutSupported,
   checkoutHead,
   currentCommit,
   resolveIsolatePlan,
@@ -212,7 +211,6 @@ const allocateWorktree = <Result>(
         putOperation(db, intent)
       })
     )
-    assertManagedCheckoutSupported(source.git, commit)
     const started: TransitionOperationRecord = { ...intent, phase: 'started' }
     operation = started
     inDb(authority, source.repo, db => transaction(db, () => saveOperation(db, started)))

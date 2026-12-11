@@ -57,14 +57,12 @@ const signal = (marker: string) => process.stdout.write(`\nDEV_REAL_AUTHORITY_${
 mkdir(lead)
 writeFileSync(join(lead, 'AGENTS.md'), 'real-authority probe: lead\n')
 
-writeFileSync(join(lead, '.gitattributes'), 'AGENTS.md filter=probe\n')
 git(['init', '--quiet', '-b', 'main'], lead)
 git(['config', 'user.email', 'real-authority@example.invalid'], lead)
 git(['config', 'user.name', 'real authority probe'], lead)
-git(['add', 'AGENTS.md', '.gitattributes'], lead)
-git(['commit', '--quiet', '-m', 'real-authority filtered fixture'], lead)
-const filterMarker = join(fixture, 'checkout-filter-ran')
-git(['config', 'filter.probe.smudge', `touch ${JSON.stringify(filterMarker)}`], lead)
+git(['add', 'AGENTS.md'], lead)
+git(['commit', '--quiet', '-m', 'real-authority fixture'], lead)
+const leadCommit = git(['rev-parse', 'HEAD'], lead)
 
 for (const path of [sessionDir, agentDir, dataHome]) mkdir(path)
 writeFileSync(join(agentDir, 'settings.json'), JSON.stringify({ radiusIntroShown: true }))
@@ -104,13 +102,6 @@ if (squatterTaskId === undefined) throw new Error('A real write grant carries a 
 
 const lateMarker = 'late.txt'
 const script: readonly ScriptedContent[] = [
-  [
-    toolCall('filtered-write', 'write', {
-      path: 'filtered.txt',
-      content: 'must not reach the contended checkout',
-    }),
-  ],
-  [{ type: 'text', text: 'The allocation was refused.' }],
   [toolCall('contended-read', 'read', { path: 'AGENTS.md' })],
   [
     toolCall('contended-native-write', 'write', {
@@ -145,8 +136,6 @@ const {
     return content
   }, 40),
 })
-const refusalEnded = deferred<void>()
-let refusalTurnCalls: number | undefined
 const finished = deferred<void>()
 const leadStarted = deferred<void>()
 const reloaded = deferred<void>()
@@ -169,10 +158,6 @@ const observer: ExtensionFactory = (api: ExtensionAPI) => {
   })
   api.on('agent_end', event => {
     const last = event.messages.findLast(message => message.role === 'assistant')
-    if (refusalTurnCalls === undefined) {
-      refusalTurnCalls = providerCall
-      refusalEnded.resolve()
-    }
     if (providerCall >= script.length && last?.stopReason === 'stop') finished.resolve()
   })
 }
@@ -272,7 +257,6 @@ const opened = await openHostRuntime({
 })
 const workspaceHost = opened.host
 const { runtime } = opened
-const bindingBeforeRefusal = structuredClone(workspaceHost.attachment.binding)
 
 const mode = new pi.InteractiveMode(runtime, {
   initialMessage: 'Run the real-authority host seam probe.',
@@ -336,39 +320,6 @@ const worktrees = () =>
     .filter(line => line.startsWith('worktree '))
 const SHELL_GONE = 'The shell process group and every tracked descendant were observed gone'
 
-await within(refusalEnded.promise, 30000, 'the turn with the refused allocation to end')
-await claim(
-  'a contended write whose managed allocation is refused by a checkout filter on the target commit is reported as a failed tool call in the TUI, reaches the model in the same turn and changes nothing: the binding is kept, neither the write nor the filter runs, and no worktree or pending operation is left',
-  async () => {
-    assert.equal(
-      refusalTurnCalls,
-      2,
-      'the model is called again with the refusal instead of the turn ending on it'
-    )
-    assert.deepEqual(workspaceHost.attachment.binding, bindingBeforeRefusal, 'the binding is kept')
-    assert.equal(bindingBeforeRefusal.cwd, resolve(lead))
-    assert.equal(workspaceHost.isParked(), false, 'the refusal does not park the host')
-    assert.equal(resolve(runtime.cwd), resolve(lead))
-    assert.ok(!existsSync(join(lead, 'filtered.txt')), 'the contested write never ran')
-    assert.ok(!existsSync(filterMarker), 'no checkout filter ran')
-    assert.deepEqual(worktrees(), [`worktree ${lead}`], 'no managed worktree was created')
-    assert.deepEqual(
-      (await lifecycle.inspect({})).flatMap(view => view.pending),
-      [],
-      'the refused allocation leaves no pending operation'
-    )
-    assert.deepEqual(persistedResult('filtered-write'), {
-      isError: true,
-      text: 'The call did not run: Dev will not create a worktree that would run Git checkout filters',
-    })
-  }
-)
-
-git(['rm', '--quiet', '.gitattributes'], lead)
-git(['commit', '--quiet', '-m', 'real-authority fixture'], lead)
-const leadCommit = git(['rev-parse', 'HEAD'], lead)
-signal('READY_FOR_NEXT_CALL')
-
 await within(finished.promise, 90000, 'scripted turns to finish')
 signal('TURNS_FINISHED')
 
@@ -380,7 +331,7 @@ const managedUses = async () =>
   )?.uses ?? []
 
 await claim(
-  'the tool call after the refused allocation is admitted, and as a read beside a live writer it carries the writer warning in its tool result',
+  'a read beside a live writer is admitted and carries the writer warning in its tool result',
   () => {
     const read = persistedResult('contended-read')
     assert.equal(read.isError, false)

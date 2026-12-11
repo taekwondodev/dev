@@ -2218,7 +2218,7 @@ try {
   await traversalLifecycle.close()
 
   await claim(
-    'explicit isolation allocates detached, branch, and newBranch worktrees, rejects unsafe or conflicting refs, live executions, and checkout filters, retains existing tasks, and reports already-isolated on managed checkouts',
+    'explicit isolation allocates detached, branch, and newBranch worktrees, rejects unsafe or conflicting refs and live executions, retains existing tasks, and reports already-isolated on managed checkouts',
     async () => {
       const isoRoot = join(sandbox, 'isolate-authority')
       const isoRepo = join(sandbox, 'isolate-repo')
@@ -2237,10 +2237,6 @@ try {
       const featureCommit = git(['rev-parse', 'HEAD'], isoRepo).trim()
       git(['branch', 'v1', featureCommit], isoRepo)
       git(['tag', 'v1', baseCommit], isoRepo)
-      git(['switch', '--quiet', '-c', 'filtered-branch'], isoRepo)
-      writeFileSync(join(isoRepo, '.gitattributes'), '*.txt filter=fixture\n')
-      git(['add', '.gitattributes'], isoRepo)
-      git(['commit', '--quiet', '-m', 'filter'], isoRepo)
       git(['switch', '--quiet', 'main'], isoRepo)
       const prunableWorktree = join(sandbox, 'prunable-worktree')
       git(
@@ -2274,7 +2270,6 @@ try {
         await expectWorkspaceError(a1.isolate({ newBranch: 'v1' }), 'invalid')
         await expectWorkspaceError(a1.isolate({ newBranch: 'v1/sub' }), 'invalid')
         await expectWorkspaceError(a1.isolate({ from: 'no-such-ref' }), 'invalid')
-        await expectWorkspaceError(a1.isolate({ branch: 'filtered-branch' }), 'blocked')
 
         const onExisting = await a1.isolate({ branch: 'feature/existing' })
         assert.equal(onExisting.kind, 'handoff')

@@ -17,12 +17,9 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createGitObservationCache, readPreExistingResidue } from '../../src/workspace/evidence.ts'
 import {
-  assertManagedCheckoutSupported,
-  assertUnfilteredIndex,
   canonicalGitWorkspace,
   checkoutHead,
   gitExecutable,
-  indexPaths,
   isShallowRepository,
   readDirectHead,
   readDirectHeadCommit,
@@ -324,7 +321,7 @@ try {
   )
 
   await claim(
-    'direct HEAD readers handle branch, packed-refs, detached, unborn, deleted checkouts and reftable sentinels while filter checks still refuse nested .gitattributes, info/attributes and core.attributesFile',
+    'direct HEAD readers handle branch, packed-refs, detached, unborn, deleted checkouts and reftable sentinels',
     async () => {
       const featureRepo = join(sandbox, 'direct-head-repo')
       mkdirSync(featureRepo)
@@ -427,12 +424,6 @@ try {
       mkdirSync(cleanHome)
       mkdirSync(cleanXdg)
       recordingGit(join(fastGitDir, 'git'), fastGitLog)
-      const checkAttrRuns = (): number =>
-        existsSync(fastGitLog)
-          ? readFileSync(fastGitLog, 'utf8')
-              .split('\n')
-              .filter(line => line.includes('check-attr')).length
-          : 0
       const savedEnv = {
         PATH: process.env.PATH,
         HOME: process.env.HOME,
@@ -448,58 +439,6 @@ try {
       delete process.env.GIT_CONFIG_GLOBAL
       delete process.env.GIT_CONFIG_SYSTEM
       try {
-        const idx = indexPaths(featureRepo)
-        assertUnfilteredIndex(featureRepo, idx, branchWs.commonPath)
-        assertManagedCheckoutSupported(branchWs, branchWs.head)
-        assert.equal(
-          checkAttrRuns(),
-          0,
-          'clean checkout must take the attribute fast path without spawning git check-attr'
-        )
-
-        const nestedAttr = join(featureRepo, 'nested', '.gitattributes')
-        writeFileSync(nestedAttr, '*.txt filter=tripwire\n')
-        assert.throws(() => assertUnfilteredIndex(featureRepo, idx, branchWs.commonPath), /filter/)
-        assert.ok(checkAttrRuns() > 0, 'working-tree .gitattributes triggers git check-attr')
-
-        runSystemGit(featureRepo, 'add', 'nested/.gitattributes')
-        rmSync(nestedAttr)
-        const idxWithTrackedAttr = indexPaths(featureRepo)
-        assert.throws(
-          () => assertUnfilteredIndex(featureRepo, idxWithTrackedAttr, branchWs.commonPath),
-          /filter/
-        )
-        runSystemGit(featureRepo, 'reset', '--quiet', '--', 'nested/.gitattributes')
-
-        const infoAttr = join(branchWs.commonPath, 'info', 'attributes')
-        writeFileSync(infoAttr, '*.txt filter=tripwire\n')
-        assert.throws(() => assertUnfilteredIndex(featureRepo, idx, branchWs.commonPath), /filter/)
-        assert.throws(() => assertManagedCheckoutSupported(branchWs, branchWs.head), /filter/)
-        rmSync(infoAttr)
-
-        const externalAttr = join(sandbox, 'ext.gitattributes')
-        writeFileSync(externalAttr, '*.txt filter=tripwire\n')
-        runSystemGit(featureRepo, 'config', 'core.attributesFile', externalAttr)
-        assert.throws(() => assertUnfilteredIndex(featureRepo, idx, branchWs.commonPath), /filter/)
-        assert.throws(() => assertManagedCheckoutSupported(branchWs, branchWs.head), /filter/)
-        runSystemGit(featureRepo, 'config', '--unset', 'core.attributesFile')
-
-        runSystemGit(featureRepo, 'config', 'extensions.worktreeConfig', 'true')
-        runSystemGit(featureRepo, 'config', '--worktree', 'core.attributesFile', externalAttr)
-        assert.throws(() => assertUnfilteredIndex(featureRepo, idx, branchWs.commonPath), /filter/)
-        assert.throws(() => assertManagedCheckoutSupported(branchWs, branchWs.head), /filter/)
-        runSystemGit(featureRepo, 'config', '--worktree', '--unset', 'core.attributesFile')
-        runSystemGit(featureRepo, 'config', '--unset', 'extensions.worktreeConfig')
-
-        const beforeCleanRecheck = checkAttrRuns()
-        assertUnfilteredIndex(featureRepo, idx, branchWs.commonPath)
-        assertManagedCheckoutSupported(branchWs, branchWs.head)
-        assert.equal(
-          checkAttrRuns(),
-          beforeCleanRecheck,
-          'removing external attribute sources restores the fast path'
-        )
-
         const statusLinesBefore = existsSync(fastGitLog)
           ? readFileSync(fastGitLog, 'utf8')
               .split('\n')
@@ -522,10 +461,6 @@ try {
             addedStatusLines[0]?.includes('--ignored=traditional') === false,
           addedStatusLines[0]
         )
-
-        writeFileSync(nestedAttr, '*.txt filter=tripwire\n')
-        assert.throws(() => readPreExistingResidue(featureRepo, branchWs.commonPath), /filter/)
-        rmSync(nestedAttr)
 
         const submoduleHead = runSystemGit(featureRepo, 'rev-parse', 'HEAD')
         runSystemGit(

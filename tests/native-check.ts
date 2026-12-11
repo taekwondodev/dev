@@ -951,14 +951,6 @@ try {
       assert.equal(ubsanInv[0], 0)
       assert.equal(ubsanInv[3], 7)
       assert.equal(ubsanInv[6], 2)
-      const ubsanWork = join(probeDir, 'work-home')
-      const ubsanLayout = ubsan.inspectWorkStoreLayout(
-        ubsanWork,
-        join(ubsanWork, 'work'),
-        join(ubsanWork, 'work', 'attempts'),
-        join(ubsanWork, 'work', 'attempts.sqlite')
-      )
-      assert.deepEqual(ubsanLayout, { ok: true, databaseExists: false })
       const ubsanDest = ubsan.inspectWriteDestination(
         join(ubsanCowSrc, 'sub', 'item.txt'),
         ubsanCowSrc,
@@ -1046,100 +1038,6 @@ try {
       assert.throws(() => native().removePathRecursive('..'), /dot segment/)
       assert.throws(() => native().removePathRecursive(`${outside}/..`), /dot segment/)
       assert.throws(() => native().removePathRecursive(`${outside}/.`), /dot segment/)
-    }
-  )
-
-  await claim(
-    'inspectWorkStoreLayout repairs permissions, validates UUID layout and rejects symlinks, unexpected files, orphan sidecars and inaccessible directories',
-    async () => {
-      const { native } = await import('../src/core/native.ts')
-      const home = join(root, 'work-layout')
-      const work = join(home, 'work')
-      const attempts = join(work, 'attempts')
-      const dbPath = join(work, 'attempts.sqlite')
-      assert.deepEqual(native().inspectWorkStoreLayout(home, work, attempts, dbPath), {
-        ok: true,
-        databaseExists: false,
-      })
-      const validId = '01234567-89ab-cdef-0123-456789abcdef'
-      const attemptDir = join(attempts, validId)
-      mkdirSync(attemptDir, { mode: 0o755 })
-      chmodSync(attemptDir, 0o755)
-      const logFile = join(attemptDir, 'stdout.log')
-      writeFileSync(logFile, 'hi', { mode: 0o644 })
-      chmodSync(logFile, 0o644)
-      const tempResult = join(attemptDir, `result.txt.${validId}.tmp`)
-      writeFileSync(tempResult, 'staging', { mode: 0o644 })
-      chmodSync(tempResult, 0o644)
-      writeFileSync(dbPath, 'db', { mode: 0o600 })
-      assert.deepEqual(native().inspectWorkStoreLayout(home, work, attempts, dbPath), {
-        ok: true,
-        databaseExists: true,
-      })
-      assert.equal(lstatSync(attemptDir).mode & 0o777, 0o700)
-      assert.equal(lstatSync(logFile).mode & 0o777, 0o600)
-      assert.equal(lstatSync(tempResult).mode & 0o777, 0o600)
-      rmSync(tempResult)
-
-      symlinkSync(logFile, tempResult)
-      assert.deepEqual(native().inspectWorkStoreLayout(home, work, attempts, dbPath), {
-        ok: false,
-        kind: 'unsafe-path',
-      })
-      rmSync(tempResult)
-
-      writeFileSync(join(attemptDir, 'result.txt.tmp'), 'bad')
-      assert.deepEqual(native().inspectWorkStoreLayout(home, work, attempts, dbPath), {
-        ok: false,
-        kind: 'unsupported-format',
-      })
-      rmSync(join(attemptDir, 'result.txt.tmp'))
-
-      writeFileSync(join(attemptDir, 'stray.txt'), 'bad')
-      assert.deepEqual(native().inspectWorkStoreLayout(home, work, attempts, dbPath), {
-        ok: false,
-        kind: 'unsupported-format',
-      })
-      rmSync(join(attemptDir, 'stray.txt'))
-
-      symlinkSync(logFile, join(attemptDir, 'stderr.log'))
-      assert.deepEqual(native().inspectWorkStoreLayout(home, work, attempts, dbPath), {
-        ok: false,
-        kind: 'unsafe-path',
-      })
-      rmSync(join(attemptDir, 'stderr.log'))
-
-      rmSync(dbPath)
-      writeFileSync(`${dbPath}-wal`, 'orphan')
-      assert.deepEqual(native().inspectWorkStoreLayout(home, work, attempts, dbPath), {
-        ok: false,
-        kind: 'unsafe-path',
-      })
-      rmSync(`${dbPath}-wal`)
-
-      const symTarget = join(root, 'work-layout-symlink-target')
-      mkdirSync(symTarget, { mode: 0o700 })
-      const symHome = join(root, 'work-layout-symlink-home')
-      symlinkSync(symTarget, symHome)
-      const symLayout = native().inspectWorkStoreLayout(
-        join(symHome, 'nested'),
-        join(symHome, 'nested', 'work'),
-        join(symHome, 'nested', 'work', 'attempts'),
-        join(symHome, 'nested', 'work', 'attempts.sqlite')
-      )
-      assert.equal(symLayout.ok, false)
-      assert.equal(symLayout.kind, 'unsafe-path')
-      assert.equal(existsSync(join(symTarget, 'nested')), false)
-
-      chmodSync(attempts, 0o000)
-      try {
-        const denied = native().inspectWorkStoreLayout(home, work, attempts, dbPath)
-        assert.equal(denied.ok, false)
-        assert.equal(denied.kind, 'error')
-        assert.ok(typeof denied.err === 'number' && denied.err > 0)
-      } finally {
-        chmodSync(attempts, 0o700)
-      }
     }
   )
 

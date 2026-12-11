@@ -103,8 +103,6 @@ PROBES = {
         passed_marker='DEV_REAL_AUTHORITY_PROBE_PASSED ',
         inputs_marker='DEV_REAL_AUTHORITY_INPUTS ',
         actions=(
-            Action('after-refused-allocation', 'DEV_REAL_AUTHORITY_READY_FOR_NEXT_CALL',
-                   '\x15continue after the refused allocation\r'),
             Action('user-bash', 'DEV_REAL_AUTHORITY_READY_FOR_USER_BASH',
                    '\x15!printf user-bash > user.txt\r'),
             Action('reload', 'DEV_REAL_AUTHORITY_READY_FOR_RELOAD', '\x15/reload\r'),

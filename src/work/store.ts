@@ -7,20 +7,18 @@ import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
 import { randomUUID } from 'node:crypto'
 import {
+  chmodSync,
   closeSync,
   constants,
-  fchmodSync,
-  fstatSync,
   linkSync,
   lstatSync,
+  mkdirSync,
   openSync,
   unlinkSync,
 } from 'node:fs'
 import { lstat, mkdir, open as openNative, rename, rm } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { systemErrorName } from '../core/error-text.ts'
-import { native } from '../core/native.ts'
 import {
   OwnerIdentitySchema,
   WorkPersistenceError,
@@ -97,31 +95,6 @@ const CANONICAL_DDL = [
 ] as const
 
 const CANONICAL_SCHEMA = CANONICAL_DDL.map(entry => `${entry.sql};`).join('\n')
-
-const normalizeSql = (sql: string): string => sql.replace(/\s+/g, ' ').trim()
-
-const compareCodePoint = (left: string, right: string): number => {
-  if (left < right) return -1
-  return left > right ? 1 : 0
-}
-
-const CANONICAL_CATALOG = JSON.stringify({
-  objects: CANONICAL_DDL.map(entry => ({
-    type: entry.type,
-    name: entry.name,
-    table: entry.table,
-    sql: normalizeSql(entry.sql),
-  })).toSorted(
-    (left, right) =>
-      compareCodePoint(left.type, right.type) ||
-      compareCodePoint(left.name, right.name) ||
-      compareCodePoint(left.table, right.table)
-  ),
-  tables: [
-    { schema: 'main', name: 'attempts', type: 'table', columns: 12, withoutRowid: 0, strict: 1 },
-    { schema: 'main', name: 'cleanup', type: 'table', columns: 1, withoutRowid: 0, strict: 1 },
-  ],
-})
 
 type LogStream = keyof typeof LOG_FILES
 type AttemptRecordCreateFields = Pick<AttemptRecord, 'kind' | 'cwd' | 'controllerPid'> &
@@ -268,8 +241,24 @@ const openManagedPath = async (
   }
 }
 
-const errnoCode = (err: number | undefined): string =>
-  (err === undefined ? undefined : systemErrorName(err)) ?? 'persistence-failed'
+const ensureWorkDirectory = (path: string): void => {
+  const openDir = (): void => {
+    const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
+    closeSync(fd)
+  }
+  try {
+    openDir()
+    return
+  } catch (cause) {
+    if (codeOf(cause) !== 'ENOENT') throw pathFailure(cause)
+  }
+  try {
+    mkdirSync(path, { recursive: true, mode: 0o700 })
+    openDir()
+  } catch (cause) {
+    throw pathFailure(cause)
+  }
+}
 
 const preparePersistence = (
   dataHome: string
@@ -283,14 +272,20 @@ const preparePersistence = (
   const home = resolve(dataHome)
   const work = join(home, 'work')
   const root = join(work, 'attempts')
-  const databasePath = join(home, 'work', 'attempts.sqlite')
-  const layout = native().inspectWorkStoreLayout(home, work, root, databasePath)
-  if (!layout.ok) {
-    if (layout.kind === 'unsafe-path') return fail('unsafe-path')
-    if (layout.kind === 'unsupported-format') return fail('unsupported-format')
-    return fail(errnoCode(layout.err))
+  const databasePath = join(work, 'attempts.sqlite')
+  ensureWorkDirectory(home)
+  ensureWorkDirectory(work)
+  ensureWorkDirectory(root)
+  let databaseExists = false
+  try {
+    const info = lstatSync(databasePath)
+    if (info.isSymbolicLink() || !info.isFile()) fail('unsafe-path')
+    databaseExists = true
+  } catch (cause) {
+    if (cause instanceof StoreFault) throw cause
+    if (codeOf(cause) !== 'ENOENT') throw pathFailure(cause)
   }
-  return { home, root, databasePath, work, databaseExists: layout.databaseExists }
+  return { home, root, databasePath, work, databaseExists }
 }
 
 const utf8SequenceLength = (first: number): number => {
@@ -471,68 +466,13 @@ const metadataOf = (record: AttemptRecord, payload: string) => ({
 
 const changed = (value: number | bigint): boolean => Number(value) === 1
 
-const schemaCatalog = (db: DatabaseSync): string => {
-  const objects = db
+const hasCoreSchema = (db: DatabaseSync): boolean => {
+  const row = db
     .prepare(
-      "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
+      "SELECT COUNT(*) AS total FROM sqlite_master WHERE type = 'table' AND name IN ('attempts', 'cleanup')"
     )
-    .all()
-    .map(row => ({
-      type: stringField(row, 'type'),
-      name: stringField(row, 'name'),
-      table: stringField(row, 'tbl_name'),
-      sql: normalizeSql(stringField(row, 'sql')),
-    }))
-  const tables = db
-    .prepare('PRAGMA table_list')
-    .all()
-    .filter(row => {
-      const name = stringField(row, 'name')
-      return name !== 'sqlite_schema' && name !== 'sqlite_temp_schema'
-    })
-    .map(row => ({
-      schema: stringField(row, 'schema'),
-      name: stringField(row, 'name'),
-      type: stringField(row, 'type'),
-      columns: numberField(row, 'ncol'),
-      withoutRowid: numberField(row, 'wr'),
-      strict: numberField(row, 'strict'),
-    }))
-    .toSorted((left, right) => left.name.localeCompare(right.name))
-  return JSON.stringify({ objects, tables })
-}
-
-const integrityIsGood = (db: DatabaseSync): boolean => {
-  const row = db.prepare('PRAGMA quick_check(1)').get()
-  return row !== undefined && row.quick_check === 'ok'
-}
-
-const chmodRegularFile = (path: string): void => {
-  try {
-    const stat = lstatSync(path)
-    if (stat.isSymbolicLink() || !stat.isFile()) fail('unsafe-path')
-    if ((stat.mode & 0o7777) === 0o600) return
-  } catch (cause) {
-    if (cause instanceof StoreFault) throw cause
-    if (codeOf(cause) === 'ENOENT') return
-    throw pathFailure(cause)
-  }
-  let descriptor: number | undefined
-  try {
-    descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-    const info = fstatSync(descriptor)
-    if (!info.isFile()) fail('unsafe-path')
-    if ((info.mode & 0o7777) !== 0o600) fchmodSync(descriptor, 0o600)
-  } catch (cause) {
-    if (cause instanceof StoreFault) throw cause
-    if (codeOf(cause) !== 'ENOENT') throw pathFailure(cause)
-  } finally {
-    if (descriptor !== undefined) {
-      try {
-        closeSync(descriptor)
-      } catch {}
-    }
-  }
+    .get()
+  return typeof row?.total === 'number' && row.total === 2
 }
 
 const removeCandidate = (path: string): void => {
@@ -554,10 +494,9 @@ const publishCandidate = (databasePath: string): boolean => {
   try {
     database = new DatabaseSync(candidate, { enableForeignKeyConstraints: true })
     database.exec(CANONICAL_SCHEMA)
-    if (!integrityIsGood(database)) fail('corrupt-database')
     database.close()
     database = undefined
-    chmodRegularFile(candidate)
+    chmodSync(candidate, 0o600)
     try {
       linkSync(candidate, databasePath)
       return true
@@ -667,10 +606,7 @@ const openLocalDatabase = Effect.fnUntraced(function* (
       const opened = new DatabaseSync(databasePath, { enableForeignKeyConstraints: true })
       try {
         opened.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS};`)
-        if (!justPublished) {
-          if (!integrityIsGood(opened)) fail('corrupt-database')
-          if (schemaCatalog(opened) !== CANONICAL_CATALOG) fail('unsupported-format')
-        }
+        if (!justPublished && !hasCoreSchema(opened)) fail('unsupported-format')
         return opened
       } catch (cause) {
         try {
@@ -688,17 +624,6 @@ const openLocalDatabase = Effect.fnUntraced(function* (
         db.exec(
           'PRAGMA synchronous = NORMAL; PRAGMA fullfsync = OFF; PRAGMA wal_autocheckpoint = 1000; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -8000;'
         )
-        const journalMode = fieldText(db.prepare('PRAGMA journal_mode').get(), 'journal_mode')
-        if (journalMode !== 'wal') fail('unsafe-sqlite')
-        const synchronous = numberField(db.prepare('PRAGMA synchronous').get() ?? {}, 'synchronous')
-        if (synchronous !== 1) fail('unsafe-sqlite')
-        chmodRegularFile(databasePath)
-        for (const sidecar of [
-          `${databasePath}-wal`,
-          `${databasePath}-shm`,
-          `${databasePath}-journal`,
-        ])
-          chmodRegularFile(sidecar)
       },
       catch: cause => persistenceError(toStoreFault(cause)),
     })

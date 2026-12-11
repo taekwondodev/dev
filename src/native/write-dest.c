@@ -206,29 +206,26 @@ static bool extract_attr_path(
   return true;
 }
 
-static bool getattr_canonical_dir(const char *path, char *out_path, dev_t *out_dev) {
+static bool getattr_canonical_dir(const char *path, char *out_path) {
   struct attrlist al;
   memset(&al, 0, sizeof al);
   al.bitmapcount = ATTR_BIT_MAP_COUNT;
-  al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE | ATTR_CMN_FULLPATH;
-  char raw[sizeof(uint32_t) + sizeof(attribute_set_t) + sizeof(dev_t) + sizeof(fsobj_type_t) +
+  al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_OBJTYPE | ATTR_CMN_FULLPATH;
+  char raw[sizeof(uint32_t) + sizeof(attribute_set_t) + sizeof(fsobj_type_t) +
            sizeof(attrreference_t) + PATH_MAX];
   if (getattrlist(path, &al, raw, sizeof raw, FSOPT_REPORT_FULLSIZE) != 0) return false;
   uint32_t total_len = 0;
   memcpy(&total_len, raw, sizeof total_len);
-  size_t header_len = sizeof(uint32_t) + sizeof(attribute_set_t) + sizeof(dev_t) +
-                      sizeof(fsobj_type_t) + sizeof(attrreference_t);
+  size_t header_len = sizeof(uint32_t) + sizeof(attribute_set_t) + sizeof(fsobj_type_t) +
+                      sizeof(attrreference_t);
   if (total_len < header_len || total_len > sizeof raw) return false;
   size_t off = sizeof(uint32_t);
   attribute_set_t ret;
   memcpy(&ret, raw + off, sizeof ret);
   off += sizeof ret;
-  if ((ret.commonattr & (ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE | ATTR_CMN_FULLPATH)) !=
-      (ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE | ATTR_CMN_FULLPATH))
+  if ((ret.commonattr & (ATTR_CMN_OBJTYPE | ATTR_CMN_FULLPATH)) !=
+      (ATTR_CMN_OBJTYPE | ATTR_CMN_FULLPATH))
     return false;
-  dev_t dev = 0;
-  memcpy(&dev, raw + off, sizeof dev);
-  off += sizeof dev;
   fsobj_type_t objtype = VNON;
   memcpy(&objtype, raw + off, sizeof objtype);
   off += sizeof objtype;
@@ -236,19 +233,17 @@ static bool getattr_canonical_dir(const char *path, char *out_path, dev_t *out_d
   size_t ref_offset = off;
   attrreference_t fullpath;
   memcpy(&fullpath, raw + off, sizeof fullpath);
-  if (!extract_attr_path(raw, total_len, ref_offset, fullpath, out_path)) return false;
-  if (out_dev != NULL) *out_dev = dev;
-  return true;
+  return extract_attr_path(raw, total_len, ref_offset, fullpath, out_path);
 }
 
 static bool getattr_existing_regular(
-    const char *path, char *out_path, dev_t *out_dev, uint32_t *out_nlink, int *out_errno) {
+    const char *path, char *out_path, uint32_t *out_nlink, int *out_errno) {
   struct attrlist al;
   memset(&al, 0, sizeof al);
   al.bitmapcount = ATTR_BIT_MAP_COUNT;
-  al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE | ATTR_CMN_FULLPATH;
+  al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_OBJTYPE | ATTR_CMN_FULLPATH;
   al.fileattr = ATTR_FILE_LINKCOUNT;
-  char raw[sizeof(uint32_t) + sizeof(attribute_set_t) + sizeof(dev_t) + sizeof(fsobj_type_t) +
+  char raw[sizeof(uint32_t) + sizeof(attribute_set_t) + sizeof(fsobj_type_t) +
            sizeof(attrreference_t) + sizeof(uint32_t) + PATH_MAX];
   if (getattrlist(path, &al, raw, sizeof raw, FSOPT_NOFOLLOW | FSOPT_REPORT_FULLSIZE) != 0) {
     *out_errno = errno;
@@ -257,20 +252,17 @@ static bool getattr_existing_regular(
   *out_errno = 0;
   uint32_t total_len = 0;
   memcpy(&total_len, raw, sizeof total_len);
-  size_t header_len = sizeof(uint32_t) + sizeof(attribute_set_t) + sizeof(dev_t) +
-                      sizeof(fsobj_type_t) + sizeof(attrreference_t) + sizeof(uint32_t);
+  size_t header_len = sizeof(uint32_t) + sizeof(attribute_set_t) + sizeof(fsobj_type_t) +
+                      sizeof(attrreference_t) + sizeof(uint32_t);
   if (total_len < header_len || total_len > sizeof raw) return false;
   size_t off = sizeof(uint32_t);
   attribute_set_t ret;
   memcpy(&ret, raw + off, sizeof ret);
   off += sizeof ret;
-  if ((ret.commonattr & (ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE | ATTR_CMN_FULLPATH)) !=
-          (ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE | ATTR_CMN_FULLPATH) ||
+  if ((ret.commonattr & (ATTR_CMN_OBJTYPE | ATTR_CMN_FULLPATH)) !=
+          (ATTR_CMN_OBJTYPE | ATTR_CMN_FULLPATH) ||
       (ret.fileattr & ATTR_FILE_LINKCOUNT) == 0)
     return false;
-  dev_t dev = 0;
-  memcpy(&dev, raw + off, sizeof dev);
-  off += sizeof dev;
   fsobj_type_t objtype = VNON;
   memcpy(&objtype, raw + off, sizeof objtype);
   off += sizeof objtype;
@@ -282,7 +274,6 @@ static bool getattr_existing_regular(
   uint32_t nlink = 0;
   memcpy(&nlink, raw + off, sizeof nlink);
   if (!extract_attr_path(raw, total_len, ref_offset, fullpath, out_path)) return false;
-  *out_dev = dev;
   *out_nlink = nlink;
   return true;
 }
@@ -326,17 +317,13 @@ napi_value inspect_write_destination(napi_env env, napi_callback_info info) {
   size_t missing_count = 0;
   struct stat existing_st;
   memset(&existing_st, 0, sizeof existing_st);
-  bool has_anc_dev = false;
-  dev_t anc_dev = 0;
+  bool ancestor_verified_dir = false;
   bool fast_resolved = false;
 
   int existing_err = 0;
-  dev_t existing_dev = 0;
   uint32_t existing_nlink = 0;
-  if (getattr_existing_regular(
-          absolute, canonical_path, &existing_dev, &existing_nlink, &existing_err)) {
+  if (getattr_existing_regular(absolute, canonical_path, &existing_nlink, &existing_err)) {
     existing_st.st_mode = S_IFREG;
-    existing_st.st_dev = existing_dev;
     existing_st.st_nlink = existing_nlink == 1u ? 1 : 2;
     missing_count = 0;
     fast_resolved = true;
@@ -347,7 +334,7 @@ napi_value inspect_write_destination(napi_env env, napi_callback_info info) {
       char parent_buf[PATH_MAX];
       memcpy(parent_buf, absolute, plen);
       parent_buf[plen] = '\0';
-      if (getattr_canonical_dir(parent_buf, canonical_ancestor, &anc_dev)) {
+      if (getattr_canonical_dir(parent_buf, canonical_ancestor)) {
         const char *leaf = absolute + plen;
         while (*leaf == '/') leaf += 1;
         size_t anc_len = strlen(canonical_ancestor);
@@ -357,7 +344,7 @@ napi_value inspect_write_destination(napi_env env, napi_callback_info info) {
             canonical_path[0] = '/';
             memcpy(canonical_path + 1, leaf, leaf_len + 1);
             missing_count = 1;
-            has_anc_dev = true;
+            ancestor_verified_dir = true;
             fast_resolved = true;
           }
         } else if (anc_len + 1 + leaf_len < PATH_MAX) {
@@ -365,7 +352,7 @@ napi_value inspect_write_destination(napi_env env, napi_callback_info info) {
           canonical_path[anc_len] = '/';
           memcpy(canonical_path + anc_len + 1, leaf, leaf_len + 1);
           missing_count = 1;
-          has_anc_dev = true;
+          ancestor_verified_dir = true;
           fast_resolved = true;
         }
       }
@@ -393,14 +380,12 @@ napi_value inspect_write_destination(napi_env env, napi_callback_info info) {
   if (admin_hit == 2) return make_write_dest_refusal(env, "private-storage", NULL);
 
   if (missing_count > 0) {
-    if (!has_anc_dev) {
+    if (!ancestor_verified_dir) {
       struct stat anc_st;
       if (lstat(canonical_ancestor, &anc_st) != 0)
         return make_write_dest_os_error(env, "lstat", errno);
       if (!S_ISDIR(anc_st.st_mode))
         return make_write_dest_refusal(env, "parent-not-dir", canonical_ancestor);
-      anc_dev = anc_st.st_dev;
-      has_anc_dev = true;
     }
   } else {
     if (!S_ISREG(existing_st.st_mode) || existing_st.st_nlink != 1)
@@ -408,14 +393,13 @@ napi_value inspect_write_destination(napi_env env, napi_callback_info info) {
   }
 
   char canonical_checkout[PATH_MAX];
-  dev_t checkout_dev = 0;
-  bool has_checkout_dev = getattr_canonical_dir(checkout_in, canonical_checkout, &checkout_dev);
-  if (!has_checkout_dev && realpath(checkout_in, canonical_checkout) == NULL)
+  if (!getattr_canonical_dir(checkout_in, canonical_checkout) &&
+      realpath(checkout_in, canonical_checkout) == NULL)
     return make_write_dest_os_error(env, "realpath", errno);
   bool workspace = path_is_within(canonical_checkout, canonical_path);
 
   char canonical_authority[PATH_MAX];
-  if (!getattr_canonical_dir(authority_in, canonical_authority, NULL)) {
+  if (!getattr_canonical_dir(authority_in, canonical_authority)) {
     char authority_ancestor[PATH_MAX];
     size_t auth_missing = 0;
     int auth_err = canonicalize_allowing_missing(
@@ -469,17 +453,6 @@ napi_value inspect_write_destination(napi_env env, napi_callback_info info) {
     return object;
   }
 
-  if (workspace) {
-    if (!has_checkout_dev) {
-      struct stat co_st;
-      if (lstat(canonical_checkout, &co_st) != 0)
-        return make_write_dest_os_error(env, "lstat", errno);
-      checkout_dev = co_st.st_dev;
-    }
-    if (missing_count == 0 && existing_st.st_dev != checkout_dev)
-      return make_write_dest_refusal(env, "mount-boundary", absolute);
-  }
-
   char dir[PATH_MAX];
   size_t dir_len = 0;
   if (missing_count > 0) {
@@ -496,22 +469,9 @@ napi_value inspect_write_destination(napi_env env, napi_callback_info info) {
   bool has_foreign = false;
   napi_value git_candidates = NULL;
   uint32_t git_candidate_count = 0;
-  bool first_iter = true;
 
   for (;;) {
     bool is_checkout = dir_len == checkout_len && memcmp(dir, canonical_checkout, dir_len) == 0;
-    if (workspace && !is_checkout) {
-      if (first_iter && missing_count > 0 && has_anc_dev) {
-        if (anc_dev != checkout_dev)
-          return make_write_dest_refusal(env, "mount-boundary", absolute);
-      } else {
-        struct stat dst;
-        if (lstat(dir, &dst) != 0) return make_write_dest_os_error(env, "lstat", errno);
-        if (dst.st_dev != checkout_dev)
-          return make_write_dest_refusal(env, "mount-boundary", absolute);
-      }
-    }
-    first_iter = false;
     bool has_head = false;
     int probe_err = 0;
     if (!lstat_child_exists_buf(dir, dir_len, "HEAD", 4, &has_head, &probe_err))

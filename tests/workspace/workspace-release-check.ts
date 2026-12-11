@@ -612,7 +612,7 @@ try {
     }
   )
   await claim(
-    'Git state inspection does not execute configured diff or textconv commands and refuses checkout filters',
+    'Git state inspection does not execute configured diff or textconv commands',
     async () => {
       const sentinel = join(sandbox, 'git-command-executed')
       const command = `touch "${sentinel}"`
@@ -621,26 +621,16 @@ try {
       git(['config', 'diff.tripwire.textconv', command], m3.checkout)
       writeFileSync(attributes, 'tracked.txt diff=tripwire\n')
       writeFileSync(join(m3.checkout, 'tracked.txt'), 'changed for diff\n')
-      let managed = await assessmentOf(m3.workspaceId, taskC)
+      const managed = await assessmentOf(m3.workspaceId, taskC)
       assert.equal(
         verdictName(managed.completion),
         'retained:not-integrated',
         managed.reasons.join(' ')
       )
       assert.ok(!existsSync(sentinel))
-      git(['config', 'filter.tripwire.clean', command], m3.checkout)
-      writeFileSync(attributes, 'tracked.txt filter=tripwire\n')
-      managed = await assessmentOf(m3.workspaceId, taskC)
-      assert.equal(verdictName(managed.completion), 'retained:residue-unreadable')
-      assert.ok(
-        managed.reasons.some(reason => reason.includes('filter')),
-        managed.reasons.join(' ')
-      )
-      assert.ok(!existsSync(sentinel))
       rmSync(attributes)
       git(['config', '--unset', 'diff.tripwire.command'], m3.checkout)
       git(['config', '--unset', 'diff.tripwire.textconv'], m3.checkout)
-      git(['config', '--unset', 'filter.tripwire.clean'], m3.checkout)
       git(['checkout', '--quiet', '--', 'tracked.txt'], m3.checkout)
     }
   )

@@ -28,7 +28,6 @@ NAPI_MODULE_INIT() {
       {"syncFileCoW", sync_file_cow},
       {"syncDirectoryCoW", sync_directory_cow},
       {"removePathRecursive", remove_path_recursive_js},
-      {"inspectWorkStoreLayout", inspect_work_store_layout},
       {"inspectWriteDestination", inspect_write_destination},
       {"scanSessionDirectory", scan_session_directory},
       {"unlinkVerifiedFile", unlink_verified_file},

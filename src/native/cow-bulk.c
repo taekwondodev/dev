@@ -143,9 +143,6 @@ int read_dir_bulk(
     al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE |
                     ATTR_CMN_MODTIME | ATTR_CMN_ACCESSMASK | ATTR_CMN_FILEID;
     al.fileattr = ATTR_FILE_LINKCOUNT | ATTR_FILE_DATALENGTH;
-  } else if (read_mode == BULK_MODE_ONLY) {
-    al.commonattr =
-        ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE | ATTR_CMN_ACCESSMASK;
   } else {
     al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE;
   }
@@ -315,8 +312,6 @@ int read_dir_bulk(
       if (read_mode == BULK_FULL_META) {
         has_meta = has_dev && has_ino && has_mtime && has_mode &&
                    (objtype != VREG || (has_size && has_nlink));
-      } else if (read_mode == BULK_MODE_ONLY) {
-        has_meta = has_mode;
       }
       if (!bulk_dir_list_append(
               out, name, name_len, objtype, mode & 07777u, dev, ino, nlink, size, mtime,

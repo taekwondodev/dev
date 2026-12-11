@@ -33,14 +33,6 @@ export type FlockAcquireResult =
 
 export type FlockProbeResult = 'held' | 'free' | 'missing' | 'unsafe' | 'mismatch'
 
-export type WorkStoreLayoutResult =
-  | { readonly ok: true; readonly databaseExists: boolean }
-  | {
-      readonly ok: false
-      readonly kind: 'unsafe-path' | 'unsupported-format' | 'error'
-      readonly err?: number
-    }
-
 export type WriteDestinationInspection =
   | {
       readonly kind: 'ok'
@@ -60,7 +52,6 @@ export type WriteDestinationInspection =
         | 'parent-not-dir'
         | 'not-regular-file'
         | 'other-worktree'
-        | 'mount-boundary'
       readonly target?: string
     }
 
@@ -142,12 +133,6 @@ export interface DevNative {
     skipNames: readonly string[]
   ) => void
   readonly removePathRecursive: (path: string) => void
-  readonly inspectWorkStoreLayout: (
-    home: string,
-    work: string,
-    root: string,
-    databasePath: string
-  ) => WorkStoreLayoutResult
   readonly inspectWriteDestination: (
     absolute: string,
     checkout: string,
@@ -181,7 +166,6 @@ export const nativeSourceFileNames = [
   'worktree.c',
   'flock.c',
   'cow-bulk.c',
-  'work-layout.c',
   'write-dest.c',
   'sessions.c',
   'git-index.c',

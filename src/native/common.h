@@ -105,8 +105,7 @@ typedef struct {
 
 typedef enum {
   BULK_NAMES_ONLY = 0,
-  BULK_MODE_ONLY = 1,
-  BULK_FULL_META = 2,
+  BULK_FULL_META = 1,
 } BulkReadMode;
 
 typedef struct {
@@ -188,7 +187,6 @@ napi_value flock_probe(napi_env env, napi_callback_info info);
 napi_value sync_file_cow(napi_env env, napi_callback_info info);
 napi_value sync_directory_cow(napi_env env, napi_callback_info info);
 napi_value remove_path_recursive_js(napi_env env, napi_callback_info info);
-napi_value inspect_work_store_layout(napi_env env, napi_callback_info info);
 napi_value inspect_write_destination(napi_env env, napi_callback_info info);
 napi_value scan_session_directory(napi_env env, napi_callback_info info);
 napi_value unlink_verified_file(napi_env env, napi_callback_info info);
