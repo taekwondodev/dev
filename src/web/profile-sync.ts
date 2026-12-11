@@ -370,16 +370,6 @@ const inspectDestinationDatabase = (
 
 const sqliteModule = (): typeof Sqlite => process.getBuiltinModule('node:sqlite')
 
-const verifyDatabaseReadable = (source: string): void => {
-  const { DatabaseSync } = sqliteModule()
-  const db = new DatabaseSync(source, { readOnly: true, timeout: 2000 })
-  try {
-    db.prepare('SELECT 1 FROM sqlite_master LIMIT 1').get()
-  } finally {
-    db.close()
-  }
-}
-
 const unlinkIfExists = (path: string): void => {
   try {
     unlinkSync(path)
@@ -550,7 +540,6 @@ export const refreshProfileCopySync = (input: RefreshInput): RefreshOutput => {
       rootDestination?.intact === true &&
       networkDestination?.intact === true
     if (canReuseCookies) {
-      verifyDatabaseReadable(cookieDatabase)
       destinationCookiesStamp = currentDestinationStamp
     } else {
       snapshotDatabase(cookieDatabase, snapshot)

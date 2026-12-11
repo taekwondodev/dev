@@ -411,64 +411,6 @@ static bool parse_uint64_decimal(const char *str, uint64_t *out) {
   return true;
 }
 
-napi_value unlink_verified_file(napi_env env, napi_callback_info info) {
-  size_t argc = 5;
-  napi_value argv[5];
-  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 5)
-    return reject(env, "Directory, filename, dev, ino and mtimeNs are required");
-  char directory[PATH_MAX];
-  char name[PATH_MAX];
-  char dev_str[32];
-  char ino_str[32];
-  char mtime_str[32];
-  napi_value failure;
-  if (!read_string(env, argv[0], directory, &failure) ||
-      !read_string(env, argv[1], name, &failure))
-    return failure;
-  if (name[0] == '\0' || strchr(name, '/') != NULL || strcmp(name, ".") == 0 ||
-      strcmp(name, "..") == 0)
-    return reject(env, "A plain filename without path separators is required");
-
-  if (!read_bounded_string(
-          env, argv[2], dev_str, sizeof dev_str, "A numeric device string is required") ||
-      !read_bounded_string(
-          env, argv[3], ino_str, sizeof ino_str, "A numeric inode string is required") ||
-      !read_bounded_string(
-          env, argv[4], mtime_str, sizeof mtime_str, "A numeric mtimeNs string is required"))
-    return NULL;
-
-  uint64_t expected_dev = 0;
-  uint64_t expected_ino = 0;
-  if (!parse_uint64_decimal(dev_str, &expected_dev) ||
-      !parse_uint64_decimal(ino_str, &expected_ino))
-    return reject(env, "Numeric device and inode strings are required");
-
-  napi_value false_val;
-  REQUIRE(napi_get_boolean(env, false, &false_val));
-
-  uid_t euid = geteuid();
-  SCOPED_FD dirfd = open_nofollow(directory, O_RDONLY | O_DIRECTORY);
-  if (dirfd < 0) return false_val;
-  struct stat dir_st;
-  if (fstat(dirfd, &dir_st) != 0 || dir_st.st_uid != euid) return false_val;
-  char resolved[PATH_MAX];
-  if (fcntl(dirfd, F_GETPATH, resolved) != 0 || strcmp(resolved, directory) != 0)
-    return false_val;
-  struct stat st;
-  if (fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) return false_val;
-  char actual_mtime[32];
-  if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_uid != euid ||
-      dev_to_u64(st.st_dev) != expected_dev || (uint64_t)st.st_ino != expected_ino ||
-      !format_timespec_ns(st.st_mtimespec, actual_mtime, sizeof actual_mtime) ||
-      strcmp(actual_mtime, mtime_str) != 0)
-    return false_val;
-  bool unlinked = unlinkat(dirfd, name, 0) == 0;
-  close(take_fd(&dirfd));
-  napi_value result;
-  REQUIRE(napi_get_boolean(env, unlinked, &result));
-  return result;
-}
-
 typedef struct {
   size_t name_offset;
   uint64_t expected_dev;

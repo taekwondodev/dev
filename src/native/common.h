@@ -189,7 +189,6 @@ napi_value sync_directory_cow(napi_env env, napi_callback_info info);
 napi_value remove_path_recursive_js(napi_env env, napi_callback_info info);
 napi_value inspect_write_destination(napi_env env, napi_callback_info info);
 napi_value scan_session_directory(napi_env env, napi_callback_info info);
-napi_value unlink_verified_file(napi_env env, napi_callback_info info);
 napi_value unlink_verified_files(napi_env env, napi_callback_info info);
 napi_value list_regular_files_mtime(napi_env env, napi_callback_info info);
 napi_value read_git_index_paths(napi_env env, napi_callback_info info);

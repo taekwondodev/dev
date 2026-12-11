@@ -1,13 +1,4 @@
-import {
-  closeSync,
-  constants,
-  fstatSync,
-  lstatSync,
-  openSync,
-  readdirSync,
-  readFileSync,
-  unlinkSync,
-} from 'node:fs'
+import { lstatSync, readdirSync, readFileSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
@@ -89,33 +80,7 @@ export const cleanPreferenceTemporaries = Effect.fnUntraced(function* (dataHome:
           try {
             const info = lstatSync(path)
             if (!info.isFile() || info.nlink !== 1) continue
-            const descriptor = openSync(
-              path,
-              constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
-            )
-            try {
-              const opened = fstatSync(descriptor)
-              if (
-                !opened.isFile() ||
-                opened.nlink !== 1 ||
-                opened.ino !== info.ino ||
-                opened.dev !== info.dev
-              )
-                continue
-              const decoded = decodePreferenceJson(readFileSync(descriptor, 'utf8'))
-              if (decoded._tag === 'None') continue
-            } finally {
-              closeSync(descriptor)
-            }
-            const current = lstatSync(path)
-            if (
-              !current.isFile() ||
-              current.nlink !== 1 ||
-              current.ino !== info.ino ||
-              current.dev !== info.dev ||
-              current.mtimeMs !== info.mtimeMs
-            )
-              continue
+            if (decodePreferenceJson(readFileSync(path, 'utf8'))._tag === 'None') continue
             unlinkSync(path)
             removed += 1
           } catch {

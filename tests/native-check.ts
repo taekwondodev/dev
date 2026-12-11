@@ -970,20 +970,11 @@ try {
       const [firstEntry, secondEntry] = ubsanScanned
       assert.ok(firstEntry !== undefined && secondEntry !== undefined)
       assert.equal(
-        ubsan.unlinkVerifiedFile(
-          ubsanSessions,
-          firstEntry[0],
-          firstEntry[2],
-          firstEntry[3],
-          firstEntry[4]
-        ),
-        true
-      )
-      assert.equal(
         ubsan.unlinkVerifiedFiles(ubsanSessions, [
+          [firstEntry[0], firstEntry[2], firstEntry[3], firstEntry[4]],
           [secondEntry[0], secondEntry[2], secondEntry[3], secondEntry[4]],
         ]),
-        1
+        2
       )
       ubsan.removePathRecursive(ubsanCowDst)
       assert.equal(existsSync(ubsanCowDst), false)
@@ -1175,7 +1166,7 @@ try {
   )
 
   await claim(
-    'scanSessionDirectory and unlinkVerifiedFile enforce uid, symlinks, hardlinks, large headers, and nanosecond mtime identity',
+    'scanSessionDirectory and unlinkVerifiedFiles enforce uid, symlinks, hardlinks, large headers, and nanosecond mtime identity',
     async () => {
       const { native } = await import('../src/core/native.ts')
       const uid = process.getuid?.() ?? 0
@@ -1203,8 +1194,8 @@ try {
       assert.ok(smallRow !== undefined)
       rewriteWithinSameSecond(small, '{"id":"small"}\nrest\n', BigInt(smallRow[4]))
       assert.equal(
-        native().unlinkVerifiedFile(dir, smallRow[0], smallRow[2], smallRow[3], smallRow[4]),
-        false,
+        native().unlinkVerifiedFiles(dir, [[smallRow[0], smallRow[2], smallRow[3], smallRow[4]]]),
+        0,
         'nanosecond mtime change prevents unlink'
       )
       assert.equal(existsSync(small), true)
@@ -1216,50 +1207,35 @@ try {
       const freshSmall = rescanned.get('small.jsonl')
       assert.ok(freshSmall !== undefined)
       assert.equal(
-        native().unlinkVerifiedFile(
-          dir,
-          freshSmall[0],
-          freshSmall[2],
-          freshSmall[3],
-          freshSmall[4]
-        ),
-        true
+        native().unlinkVerifiedFiles(dir, [
+          [freshSmall[0], freshSmall[2], freshSmall[3], freshSmall[4]],
+        ]),
+        1
       )
       assert.equal(existsSync(small), false)
       const dirLink = join(base, 'sessions-link')
       symlinkSync(dir, dirLink)
       const wideRow = rescanned.get('wide.jsonl')
       assert.ok(wideRow !== undefined)
-      assert.equal(
-        native().unlinkVerifiedFile(dirLink, wideRow[0], wideRow[2], wideRow[3], wideRow[4]),
-        false,
-        'symlinked directory prevents unlink'
-      )
       assert.throws(
         () =>
-          native().unlinkVerifiedFile(dir, '../outside.jsonl', wideRow[2], wideRow[3], wideRow[4]),
+          native().unlinkVerifiedFiles(dir, [
+            ['../outside.jsonl', wideRow[2], wideRow[3], wideRow[4]],
+          ]),
         /path separators/
       )
       assert.throws(
         () =>
-          native().unlinkVerifiedFile(
-            dir,
-            wideRow[0],
-            wideRow[2],
-            wideRow[3],
-            `${wideRow[4]}\0junk`
-          ),
+          native().unlinkVerifiedFiles(dir, [
+            [wideRow[0], wideRow[2], wideRow[3], `${wideRow[4]}\0junk`],
+          ]),
         /mtimeNs/
       )
       assert.throws(
         () =>
-          native().unlinkVerifiedFile(
-            dir,
-            wideRow[0],
-            `${'0'.repeat(31)}999`,
-            wideRow[3],
-            wideRow[4]
-          ),
+          native().unlinkVerifiedFiles(dir, [
+            [wideRow[0], `${'0'.repeat(31)}999`, wideRow[3], wideRow[4]],
+          ]),
         /device/
       )
       assert.equal(
@@ -1271,13 +1247,6 @@ try {
         native().unlinkVerifiedFiles(dirLink, [[wideRow[0], wideRow[2], wideRow[3], wideRow[4]]]),
         0,
         'batched unlink rejects symlinked directory'
-      )
-      assert.throws(
-        () =>
-          native().unlinkVerifiedFiles(dir, [
-            ['../outside.jsonl', wideRow[2], wideRow[3], wideRow[4]],
-          ]),
-        /path separators/
       )
       assert.equal(
         native().unlinkVerifiedFiles(dir, [[wideRow[0], wideRow[2], wideRow[3], wideRow[4]]]),

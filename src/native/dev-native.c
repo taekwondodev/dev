@@ -30,7 +30,6 @@ NAPI_MODULE_INIT() {
       {"removePathRecursive", remove_path_recursive_js},
       {"inspectWriteDestination", inspect_write_destination},
       {"scanSessionDirectory", scan_session_directory},
-      {"unlinkVerifiedFile", unlink_verified_file},
       {"unlinkVerifiedFiles", unlink_verified_files},
       {"listRegularFilesMtime", list_regular_files_mtime},
       {"readGitIndexPaths", read_git_index_paths},

@@ -144,13 +144,6 @@ export interface DevNative {
     uid: number,
     retained: number
   ) => readonly SessionScanTuple[]
-  readonly unlinkVerifiedFile: (
-    directory: string,
-    name: string,
-    dev: string,
-    ino: string,
-    mtimeNs: string
-  ) => boolean
   readonly unlinkVerifiedFiles: (
     directory: string,
     entries: readonly VerifiedUnlinkTuple[]
