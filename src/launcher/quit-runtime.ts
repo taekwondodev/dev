@@ -90,7 +90,8 @@ const releaseAtQuit = Effect.fnUntraced(function* (
   )
   const branchTasks = [...plans, ...singles].map(plan => plan.taskId)
   yield* settle(branchTasks.length)
-  yield* writeLine(quitDisplay.formatQuitReceipt(receipt, elapsedMs, style, excluded))
+  const receiptText = quitDisplay.formatQuitReceipt(receipt, elapsedMs, style, excluded)
+  if (receiptText.length > 0) yield* writeLine(receiptText)
   const released = new Set<WorkspaceId>()
   const outcomes = new Map<WorkspaceId, BranchState>()
   let failed = false
@@ -232,11 +233,10 @@ export const sweepAtQuit = Effect.fnUntraced(function* (
           input.terminal.hold,
           input.terminal.module
         )
-  yield* writeLine(
-    input.detached
-      ? ''
-      : '\nClosing checkout access was not confirmed, so automatic cleanup rechecks every use.'
-  )
+  if (!input.detached)
+    yield* writeLine(
+      'Closing checkout access was not confirmed, so automatic cleanup rechecks every use.'
+    )
   const started = yield* Clock.currentTimeMillis
   yield* Effect.scoped(
     Effect.gen(function* () {
@@ -295,14 +295,19 @@ export const sweepAtQuit = Effect.fnUntraced(function* (
           exit = { code: 130, text: INTERRUPTED_AFTER_AUTOMATIC_CLEANUP }
       } else {
         yield* settle(0)
-        yield* writeLine(quitDisplay.formatQuitReceipt(receipt, elapsed, style))
+        const receiptText = quitDisplay.formatQuitReceipt(receipt, elapsed, style)
+        if (receiptText.length > 0) yield* writeLine(receiptText)
         exit = input.proceed()
           ? sweptExit
           : { code: 130, text: INTERRUPTED_AFTER_AUTOMATIC_CLEANUP }
       }
-      yield* writeLine(
-        `${quitDisplay.progressDone(style, exit.code !== 0)}${quitDisplay.formatExitLine(style, exit.code, exit.text)}`
-      )
+      const progress = quitDisplay.progressDone(style, exit.code !== 0)
+      const exitLine = quitDisplay.formatExitLine(style, exit.code, exit.text)
+      if (exitLine.length > 0) yield* writeLine(`${progress}${exitLine}`)
+      else if (progress.length > 0)
+        yield* Effect.sync(() => {
+          process.stdout.write(progress)
+        })
       process.exitCode = exit.code
     })
   )
