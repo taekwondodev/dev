@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import * as Effect from 'effect/Effect'
 import {
   formatExitLine,
   formatQuitReceipt,
@@ -17,6 +18,7 @@ import {
   tasksToRelease,
   terminalStyle,
 } from '../../src/launcher/quit-display.ts'
+import { sweepAtQuit } from '../../src/launcher/quit-runtime.ts'
 import {
   WorkspaceId,
   type CompletionVerdict,
@@ -24,6 +26,7 @@ import {
   type SweepOutcome,
   type SweepReceipt,
   type SweepRow,
+  type WorkspaceLifecycle,
 } from '../../src/workspace/domain.ts'
 import { makeClaims } from './workspace-check-support.ts'
 
@@ -186,7 +189,9 @@ await claim('TTY styling and progress do not depend on the terminal name', () =>
     const style = terminalStyle({ isTTY: true }, env)
     assert.deepEqual(style, { live: true, color: true })
     assert.equal(formatQuitReceipt(receipt, 12900, style), formatQuitReceipt(receipt, 12900, tty))
-    assert.equal(formatExitLine(style, 0, 'done'), '\x1b[32mExit 0: done.\x1b[0m')
+    assert.equal(formatExitLine(style, 0, 'done'), '')
+    assert.equal(formatExitLine(style, 1, 'failed'), '\x1b[31mExit 1: failed.\x1b[0m')
+    assert.equal(formatExitLine(style, 130, 'interrupted'), '\x1b[31mExit 130: interrupted.\x1b[0m')
     assert.equal(progressDone(style, false), '\x1b]9;4;1;100\x07')
     assert.deepEqual(terminalStyle({ isTTY: true }, { ...env, NO_COLOR: '1' }), {
       live: true,
@@ -202,11 +207,13 @@ await claim('TTY styling and progress do not depend on the terminal name', () =>
       assert.equal(progressDone(redirected, true), '')
     }
   }
-  assert.equal(
-    formatQuitReceipt({ moment: 'quit', rows: [] }, 120, plain),
-    'No checkouts kept for a task · 0.1s'
-  )
-  assert.equal(formatExitLine(plain, 0, 'done'), 'Exit 0: done.')
+  assert.equal(formatQuitSummary({ moment: 'quit', rows: [] }, 120, plain), '')
+  assert.equal(formatQuitSummary({ moment: 'quit', rows: [] }, 120, tty), '')
+  assert.equal(formatQuitReceipt({ moment: 'quit', rows: [] }, 120, plain), '')
+  assert.equal(formatQuitReceipt({ moment: 'quit', rows: [] }, 120, tty), '')
+  assert.equal(formatExitLine(plain, 0, 'done'), '')
+  assert.equal(formatExitLine(plain, 1, 'failed'), 'Exit 1: failed.')
+  assert.equal(formatExitLine(plain, 130, 'interrupted'), 'Exit 130: interrupted.')
 })
 
 await claim(
@@ -400,6 +407,85 @@ await claim(
       plain
     )
     assert.ok(!sweepFailure.includes('/private/path'), sweepFailure)
+  }
+)
+
+const runSweepAtQuit = async (
+  swept: SweepReceipt,
+  options: { readonly tty: boolean; readonly proceed?: () => boolean }
+) => {
+  const chunks: string[] = []
+  const { write } = process.stdout
+  const stdoutTty = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY')
+  const stdinTty = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY')
+  const previousExitCode = process.exitCode
+  const lifecycle = {
+    sweep: () => Effect.succeed(swept),
+  } as unknown as WorkspaceLifecycle
+  process.exitCode = undefined
+  process.stdout.write = ((chunk: string | Uint8Array) => {
+    chunks.push(String(chunk))
+    return true
+  }) as typeof process.stdout.write
+  Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: options.tty })
+  Object.defineProperty(process.stdin, 'isTTY', { configurable: true, value: options.tty })
+  try {
+    await Effect.runPromise(
+      sweepAtQuit(lifecycle, {
+        anchorWorkspaceId: id('1'),
+        delegatedCwds: [],
+        occupiedPaths: [],
+        detached: true,
+        proceed: options.proceed ?? (() => true),
+      })
+    )
+    return { output: chunks.join(''), exitCode: process.exitCode }
+  } finally {
+    process.stdout.write = write
+    if (stdoutTty === undefined) delete (process.stdout as { isTTY?: boolean }).isTTY
+    else Object.defineProperty(process.stdout, 'isTTY', stdoutTty)
+    if (stdinTty === undefined) delete (process.stdin as { isTTY?: boolean }).isTTY
+    else Object.defineProperty(process.stdin, 'isTTY', stdinTty)
+    process.exitCode = previousExitCode
+  }
+}
+
+await claim(
+  'sweepAtQuit prints nothing for an empty exit-0 sweep, keeps Cleaning up checkouts... without a TTY, and keeps OSC 9;4 and non-zero exit lines',
+  async () => {
+    const emptyTty = await runSweepAtQuit({ moment: 'quit', rows: [] }, { tty: true })
+    assert.equal(emptyTty.exitCode, 0)
+    assert.ok(emptyTty.output.includes('\x1b]9;4;1;100\x07'), emptyTty.output)
+    assert.equal(emptyTty.output.replaceAll('\x1b]9;4;1;100\x07', ''), '')
+
+    const emptyPlain = await runSweepAtQuit({ moment: 'quit', rows: [] }, { tty: false })
+    assert.equal(emptyPlain.exitCode, 0)
+    assert.equal(emptyPlain.output, 'Cleaning up checkouts...\n')
+
+    const removedPlain = await runSweepAtQuit({ moment: 'quit', rows: [removed] }, { tty: false })
+    assert.equal(removedPlain.exitCode, 0)
+    assert.match(
+      removedPlain.output,
+      /^Cleaning up checkouts\.\.\.\n✓ 1 worktree removed · \d+\.\ds\n$/
+    )
+
+    const failedPlain = await runSweepAtQuit(
+      { moment: 'quit', rows: [{ kind: 'task-failure', taskId: id('80'), reason: 'threw' }] },
+      { tty: false }
+    )
+    assert.equal(failedPlain.exitCode, 1)
+    assert.ok(failedPlain.output.includes('No checkouts removed · '), failedPlain.output)
+    assert.ok(failedPlain.output.includes('Exit 1: '), failedPlain.output)
+
+    const interruptedPlain = await runSweepAtQuit(
+      { moment: 'quit', rows: [] },
+      { tty: false, proceed: () => false }
+    )
+    assert.equal(interruptedPlain.exitCode, 130)
+    assert.equal(
+      interruptedPlain.output,
+      'Cleaning up checkouts...\nExit 130: interrupted after automatic cleanup.\n'
+    )
   }
 )
 

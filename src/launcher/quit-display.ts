@@ -233,9 +233,8 @@ export const formatQuitSummary = (
   elapsedMs: number,
   style: TerminalStyle
 ): string => {
-  const summary =
-    successes(receipt.rows, style) ||
-    (receipt.rows.length === 0 ? 'No checkouts kept for a task' : 'No checkouts removed')
+  if (receipt.rows.length === 0) return ''
+  const summary = successes(receipt.rows, style) || 'No checkouts removed'
   return `${summary}${paint(style, 'dim', ` · ${seconds(elapsedMs)}`)}`
 }
 
@@ -295,7 +294,9 @@ export const formatQuitReceipt = (
       taskId => `${paint(style, 'dim', 'Not offered:')} ${releaseCommand(taskId)}`
     ),
     ...unassessed,
-  ].join('\n')
+  ]
+    .filter(line => line.length > 0)
+    .join('\n')
 }
 
 export const taskReleaseExclusion = (
@@ -409,4 +410,4 @@ export const formatQuitReleaseResults = (
     .join('\n')
 
 export const formatExitLine = (style: TerminalStyle, code: number, text: string): string =>
-  paint(style, code === 0 ? 'ok' : 'fail', `Exit ${code}: ${text}.`)
+  code === 0 ? '' : paint(style, 'fail', `Exit ${code}: ${text}.`)
