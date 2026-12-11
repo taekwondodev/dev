@@ -424,6 +424,7 @@ const dispatch = Effect.fnUntraced(function* (command: string, args: readonly st
       return yield* profile(args)
     case 'pi-update': {
       yield* withoutArguments('pi:update', args)
+      yield* ensureNativeReadyForLock
       const FetchHttpClient = yield* Effect.promise(() => import('effect/http/FetchHttpClient'))
       return yield* Effect.mapError(runUpgrade, reported).pipe(
         Effect.provide(FetchHttpClient.layer)
