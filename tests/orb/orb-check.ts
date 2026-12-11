@@ -2422,7 +2422,7 @@ await claim(
 )
 
 await claim(
-  "recovery removes the records of orbs orbit no longer has or is deleting and deletes an orb that holds no work, as routine cleanup, and keeps an orb whose work it cannot return, one it cannot read and another project's, telling the user",
+  'recovery removes the records of orbs orbit no longer has, is deleting or of another project and deletes an orb that holds no work, as routine cleanup, and keeps an orb whose work it cannot return or cannot read, telling the user',
   async () => {
     const dataHome = join(sandbox, 'recover-states')
     mkdirSync(dataHome, { mode: 0o700 })
@@ -2452,8 +2452,15 @@ await claim(
         recordFields(newCheckout('recover-baseless').mac)
       ),
       foreign: await recorded('orb-foreign', 'active', {
-        ...recordFields(checkout),
+        ...recordFields(checkout, '11111111-1111-4111-8111-111111111111'),
         keystone: { ...KEYSTONE, projectId: 'another-project', projectName: 'another' },
+      }),
+      foreignSpare: await recorded('orb-foreign-spare', 'created', {
+        keystone: { ...KEYSTONE, projectId: 'another-project', projectName: 'another' },
+        spare: {
+          size: { vcpus: 2, memory_mb: 2048, disk_gb: 10 },
+          sshAllowedCidr: '192.0.2.0/24',
+        },
       }),
     }
     const statuses = new Map<string, OrbView['status']>([
@@ -2494,13 +2501,24 @@ await claim(
     const lines: string[] = []
     const details: string[] = []
     const deletions: string[] = []
+    const settledUses: string[] = []
     await run(
       recoverOrbs({
         dataHome,
         authUrl: KEYSTONE.authUrl,
         token: TOKEN,
         orbit,
-        lifecycle: lifecycle.effect,
+        lifecycle: {
+          ...lifecycle.effect,
+          settleOrbPresence: input =>
+            Effect.sync(() => {
+              settledUses.push(input.useId)
+              return {
+                outcome: 'settled',
+                reason: 'the ended session no longer writes it',
+              } as const
+            }),
+        },
         print: line => lines.push(line),
         detail: line => details.push(line),
         deletion: orbId => progress =>
@@ -2511,8 +2529,20 @@ await claim(
     assert.match(routine, /orb orb-gone no longer exists in orbit; its record was removed/)
     assert.match(routine, /orb orb-dele is DELETING; its record was removed/)
     assert.match(routine, /orb orb-crea holds no work \(phase created\); deleting it/)
+    assert.ok(
+      routine.includes(
+        `orb: removed the orb record ${ids.foreign.slice(0, 8)} from project another at ${KEYSTONE.authUrl}; it does not belong to the project of the OpenStack credentials`
+      ),
+      routine
+    )
+    assert.ok(
+      routine.includes(
+        `orb: removed the orb record ${ids.foreignSpare.slice(0, 8)} from project another at ${KEYSTONE.authUrl}; it does not belong to the project of the OpenStack credentials`
+      ),
+      routine
+    )
     assert.equal(deletions.at(-1), 'orb-created deleted')
-    assert.doesNotMatch(routine, /orb-erro|orb-unre|orb-move|orb-base|another/)
+    assert.doesNotMatch(routine, /orb-erro|orb-unre|orb-move|orb-base/)
     const remaining = new Set(readdirSync(join(dataHome, 'orbs')))
     assert.deepEqual(
       Object.fromEntries(Object.entries(ids).map(([name, id]) => [name, remaining.has(id)])),
@@ -2524,11 +2554,14 @@ await claim(
         created: false,
         moved: true,
         baseless: true,
-        foreign: true,
+        foreign: false,
+        foreignSpare: false,
       }
     )
+    assert.deepEqual(settledUses, ['11111111-1111-4111-8111-111111111111'])
     assert.deepEqual(removed, ['orb-created'], 'only the orb without work is deleted')
     assert.ok(!read.includes('orb-foreign'), "another project's orb is not read")
+    assert.ok(!read.includes('orb-foreign-spare'), "another project's spare is not read")
     const text = lines.join('\n')
     assert.match(
       text,
@@ -2536,17 +2569,11 @@ await claim(
     )
     assert.doesNotMatch(
       text,
-      /orb-gone|orb-dele|orb-crea/,
+      /orb-gone|orb-dele|orb-crea|another|rm -r/,
       'routine cleanup is not shown as a problem'
     )
     assert.match(text, /the checkout .*recover-states-missing no longer exists/)
     assert.match(text, /lacks refs\/dev\/orb\/[0-9a-f-]+\/base, the upload this orb started from/)
-    assert.ok(
-      text.includes(
-        `belongs to project another at ${KEYSTONE.authUrl}, not to the project of the OpenStack credentials, so it is kept. If that project no longer exists, remove the record with: rm -r '${join(dataHome, 'orbs', ids.foreign)}'`
-      ),
-      text
-    )
     assert.doesNotMatch(text, /openrc|source /)
     assert.ok(
       text.includes(

@@ -17,7 +17,6 @@ import {
   OrbError,
   orbFailure,
   shortId,
-  shq,
   type AssignedRecord,
   type OrbRecord,
   type OrbView,
@@ -112,11 +111,13 @@ export const recoverOrbs = Effect.fnUntraced(function* (
       fields.keystone.authUrl !== options.authUrl ||
       fields.keystone.projectId !== token.project.id
     ) {
-      print(
-        `orb: the orb record ${shortId(fields.id)} belongs to project ${fields.keystone.projectName} at ${fields.keystone.authUrl}, not to the project of the OpenStack credentials, so it is kept. If that project no longer exists, remove the record with: rm -r ${shq(directory)}`
-      )
       yield* settlePresence(options, fields)
-      yield* record.release
+      const outcome = yield* removeRecord(
+        record,
+        options,
+        `removed the orb record ${shortId(fields.id)} from project ${fields.keystone.projectName} at ${fields.keystone.authUrl}; it does not belong to the project of the OpenStack credentials`
+      )
+      if (outcome === 'kept') yield* record.release
       continue
     }
     if (fields.orbId === undefined) {
