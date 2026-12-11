@@ -29,7 +29,6 @@ import {
 import {
   ancestry,
   ancestryAsync,
-  assertUnfilteredIndex,
   branchPushRef,
   hasCommit,
   hasCommits,
@@ -664,7 +663,6 @@ const inspectTrackedIndex = (
       return blocked(`Cannot inspect tracked entry ${file.path}: ${file.kind}`)
     return [file]
   })
-  assertUnfilteredIndex(checkout, index, commonPath)
   return trackedFiles
 }
 

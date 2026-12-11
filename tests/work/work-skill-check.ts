@@ -73,12 +73,7 @@ try {
       "    parameters: { type: 'object', properties: {} },",
       "    execute: async () => ({ content: [{ type: 'text', text: 'provider' }], details: undefined }),",
       '  })',
-      "  const ACTIVE_ASSIGN_KEY = Symbol.for('dev.test.ext-fixture.active-assign')",
-      "  const ACTIVE_DELETE_KEY = Symbol.for('dev.test.ext-fixture.active-delete')",
       "  const CLEANED_SESSIONS_KEY = Symbol.for('dev.test.ext-fixture.cleaned-sessions')",
-      "  const registrationToken = { owner: 'lead-ext-fixture' }",
-      '  globalThis[ACTIVE_ASSIGN_KEY] = registrationToken',
-      '  globalThis[ACTIVE_DELETE_KEY] = registrationToken',
       '  globalThis[CLEANED_SESSIONS_KEY] = new Set()',
       "  let widened = 'not-run'",
       "  pi.on('session_start', () => {",
@@ -89,11 +84,6 @@ try {
       "  pi.on('session_shutdown', async (_event, ctx) => {",
       '    globalThis[CLEANED_SESSIONS_KEY]?.add(ctx.sessionManager.getSessionId())',
       "    pi.unregisterProvider('ext-fixture')",
-      '    globalThis[ACTIVE_ASSIGN_KEY] = undefined',
-      '    delete globalThis[ACTIVE_DELETE_KEY]',
-      '    await Promise.resolve()',
-      '    globalThis[ACTIVE_ASSIGN_KEY] = undefined',
-      '    delete globalThis[ACTIVE_DELETE_KEY]',
       '  })',
       "  pi.registerProvider('ext-fixture', {",
       "    name: 'Extension fixture', api: model.api, baseUrl: 'http://127.0.0.1:9', apiKey: 'offline',",
@@ -103,8 +93,7 @@ try {
       '    streamSimple: (_model, context) => {',
       '      const stream = createAssistantMessageEventStream()',
       "      const tools = context.messages.flatMap(m => m.role === 'system' ? (m.toolsAdded ?? []).map(t => t.name) : []).sort().join(',')",
-      '      const intact = globalThis[ACTIVE_ASSIGN_KEY] === registrationToken && globalThis[ACTIVE_DELETE_KEY] === registrationToken',
-      "      const text = (intact ? 'EXTENSION-MODEL' : 'BROKEN-REGISTRATION') + ' context-tools=' + tools + ' after-widening=' + widened",
+      "      const text = 'EXTENSION-MODEL context-tools=' + tools + ' after-widening=' + widened",
       "      const message = { role: 'assistant', content: [{ type: 'text', text }], ...model,",
       "        stopReason: 'stop', timestamp: Date.now(), usage }",
       "      queueMicrotask(() => { stream.push({ type: 'done', reason: 'stop', message }); stream.end() })",
@@ -317,13 +306,8 @@ try {
           createModelRuntime: undefined,
           providerExtensions: childRuntime => forwarder.forChild(loadedExtensions, childRuntime),
         })
-        const assignKey = Symbol.for('dev.test.ext-fixture.active-assign')
-        const deleteKey = Symbol.for('dev.test.ext-fixture.active-delete')
         const cleanedKey = Symbol.for('dev.test.ext-fixture.cleaned-sessions')
         const globals = globalThis as Record<symbol, unknown>
-        const initialAssign = globals[assignKey]
-        const initialDelete = globals[deleteKey]
-        assert.ok(initialAssign !== undefined && initialAssign === initialDelete)
         try {
           const expectedTools = [...READ_ONLY_CHILD_TOOLS, ...INTEGRATED_CHILD_TOOLS]
             .toSorted()
@@ -353,16 +337,6 @@ try {
             leadUsageBefore,
             'child session_start must not append usage entries to Lead'
           )
-          assert.equal(
-            globals[assignKey],
-            initialAssign,
-            'child session_shutdown must not clear Lead global registration by assignment'
-          )
-          assert.equal(
-            globals[deleteKey],
-            initialDelete,
-            'child session_shutdown must not delete Lead global registration'
-          )
           const cleanedAfterFirst = globals[cleanedKey] as ReadonlySet<string>
           assert.equal(
             cleanedAfterFirst.size,
@@ -384,8 +358,6 @@ try {
             second.text,
             `EXTENSION-MODEL context-tools=${expectedTools} after-widening=${expectedTools}`
           )
-          assert.equal(globals[assignKey], initialAssign)
-          assert.equal(globals[deleteKey], initialDelete)
           assert.equal(
             (globals[cleanedKey] as ReadonlySet<string>).size,
             2,
@@ -405,16 +377,6 @@ try {
             reason: 'quit',
           })
           assert.equal(
-            globals[assignKey],
-            undefined,
-            'Lead own session_shutdown must still be able to clear its global registration'
-          )
-          assert.equal(
-            Object.hasOwn(globalThis, deleteKey),
-            false,
-            'Lead own session_shutdown must still be able to delete its global registration'
-          )
-          assert.equal(
             (globals[cleanedKey] as ReadonlySet<string>).has(
               leadSession.sessionManager.getSessionId()
             ),
@@ -422,128 +384,8 @@ try {
           )
         } finally {
           await providerOwner.close()
-          delete globals[assignKey]
-          delete globals[deleteKey]
           delete globals[cleanedKey]
           leadSession.dispose()
-        }
-      }
-    )
-    await claim(
-      'an async child session_shutdown that deletes a Lead global symbol between awaits never exposes undefined to concurrent Lead reads',
-      async () => {
-        const installed = await loadInstalledPi()
-        const midAwaitKey = Symbol.for('dev.test.provider-forwarder.mid-await-delete')
-        const globals = globalThis as Record<symbol, unknown>
-        const leadRegistration = { owner: 'lead-mid-await' }
-        globals[midAwaitKey] = leadRegistration
-
-        let releaseBeforeDelete: (() => void) | undefined
-        const beforeDelete = new Promise<void>(resolve => {
-          releaseBeforeDelete = resolve
-        })
-        let markDeleted: (() => void) | undefined
-        const deletedBetweenAwaits = new Promise<void>(resolve => {
-          markDeleted = resolve
-        })
-        let releaseAfterDelete: (() => void) | undefined
-        const afterDelete = new Promise<void>(resolve => {
-          releaseAfterDelete = resolve
-        })
-        const cleaned: string[] = []
-
-        const forwarder = createProviderExtensionForwarder()
-        const leadRuntime = installed.pi.createExtensionRuntime()
-        const extensionPath = join(fixture.agentDir, 'extensions', 'async-provider.ts')
-        leadRuntime.pendingProviderRegistrations.push({
-          extensionPath,
-          name: 'async-fixture',
-          config: {
-            api: 'async-fixture-api',
-            baseUrl: 'http://127.0.0.1:9',
-            apiKey: 'offline',
-            models: [],
-          },
-        })
-        const extension = {
-          path: extensionPath,
-          resolvedPath: extensionPath,
-          sourceInfo: {
-            path: extensionPath,
-            source: 'local',
-            scope: 'user' as const,
-            origin: 'top-level' as const,
-          },
-          handlers: new Map([
-            [
-              'session_shutdown',
-              [
-                async (_event: unknown, ctx: unknown) => {
-                  await beforeDelete
-                  delete globals[midAwaitKey]
-                  globals[midAwaitKey] = undefined
-                  cleaned.push(
-                    (
-                      ctx as { readonly sessionManager: { readonly getSessionId: () => string } }
-                    ).sessionManager.getSessionId()
-                  )
-                  markDeleted?.()
-                  await afterDelete
-                },
-              ],
-            ],
-          ]),
-          tools: new Map(),
-          commands: new Map(),
-          shortcuts: new Map(),
-          flags: new Map(),
-          messageRenderers: new Map(),
-          entryRenderers: new Map(),
-          toolRenderers: [],
-        }
-
-        try {
-          forwarder.record({
-            extensions: [extension],
-            errors: [],
-            runtime: leadRuntime,
-          })
-          const [wrapped] = forwarder.forChild([extension], installed.pi.createExtensionRuntime())
-          assert.ok(wrapped !== undefined)
-          const [shutdownHandler] = wrapped.handlers.get('session_shutdown') ?? []
-          assert.ok(shutdownHandler !== undefined)
-
-          const shutdownPromise = shutdownHandler(
-            { type: 'session_shutdown', reason: 'quit' },
-            { sessionManager: { getSessionId: () => 'child-session-1' } }
-          )
-          releaseBeforeDelete?.()
-          await deletedBetweenAwaits
-          assert.equal(
-            globals[midAwaitKey],
-            leadRegistration,
-            'Lead must still observe its global symbol between child shutdown awaits after delete'
-          )
-          assert.equal(
-            ({} as Record<symbol, unknown>)[midAwaitKey],
-            undefined,
-            'prototype fallback must not leak onto Object.prototype'
-          )
-          const updatedLeadRegistration = { owner: 'lead-mid-await-updated' }
-          globals[midAwaitKey] = updatedLeadRegistration
-          assert.equal(globals[midAwaitKey], updatedLeadRegistration)
-          releaseAfterDelete?.()
-          await shutdownPromise
-          assert.equal(Object.hasOwn(globalThis, midAwaitKey), true)
-          assert.equal(globals[midAwaitKey], updatedLeadRegistration)
-          const globalProto: unknown = Object.getPrototypeOf(globalThis)
-          assert.ok(globalProto !== null && typeof globalProto === 'object')
-          assert.equal(Object.hasOwn(globalProto, midAwaitKey), false)
-          assert.deepEqual(cleaned, ['child-session-1'])
-        } finally {
-          releaseBeforeDelete?.()
-          releaseAfterDelete?.()
-          delete globals[midAwaitKey]
         }
       }
     )

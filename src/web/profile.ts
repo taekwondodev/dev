@@ -16,7 +16,7 @@ import * as Effect from 'effect/Effect'
 import * as Schedule from 'effect/Schedule'
 import { runtimeEntryUrl } from '../core/installation-root.ts'
 import { errorText } from '../core/error-text.ts'
-import { native as nativeAddon, withNativeAddon } from '../core/native.ts'
+import { native as nativeAddon } from '../core/native.ts'
 import { acquireExclusiveLock } from '../core/runtime-coordination.ts'
 import {
   activeProfileDirectory,
@@ -191,9 +191,7 @@ const dropProfileWorker = (state: ProfileWorkerState, error: BrowserProfileError
 const getProfileWorker = (): ProfileWorkerState => {
   if (profileWorkerState !== undefined) return profileWorkerState
   const threads: typeof WorkerThreads = process.getBuiltinModule('node:worker_threads')
-  const worker = new threads.Worker(runtimeEntryUrl('web-profile-worker'), {
-    env: withNativeAddon(process.env),
-  })
+  const worker = new threads.Worker(runtimeEntryUrl('web-profile-worker'))
   const state: ProfileWorkerState = { worker, pending: new Map() }
   worker.on('message', (reply: RefreshWorkerReply) => {
     const waiter = state.pending.get(reply.id)

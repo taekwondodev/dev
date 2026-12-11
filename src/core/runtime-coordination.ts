@@ -44,9 +44,8 @@ import {
 import {
   acquireConversationFileGate,
   acquirePathGates,
-  acquireProtocolGate,
+  acquireProtocolGateWithId,
   MOMENTARY_HOLD_WAIT_MS,
-  validateProtocol,
   type GateRelease,
 } from '../workspace/gates.ts'
 import { invalid, unavailable, WorkspaceId } from '../workspace/domain.ts'
@@ -452,8 +451,7 @@ const makeRuntimeLease = Effect.fnUntraced(function* (
     assertPrivateDirectoryInfo(paths.gates, gatesInfo)
     assertPrivateDirectoryInfo(paths.worktrees, worktreesInfo)
     assertPrivateFileInfo(paths.catalog, catalogInfo)
-    const id = validateProtocol(paths.protocol)
-    const release = acquireProtocolGate(paths.protocol, namespaceRoot, id)
+    const { release } = acquireProtocolGateWithId(paths.protocol, namespaceRoot)
     gateAuthority = { paths, release }
     return paths
   }

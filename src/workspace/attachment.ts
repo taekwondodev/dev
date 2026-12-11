@@ -41,7 +41,6 @@ import {
   getOperation,
   saveOperation,
   getActiveUseRows,
-  rememberConfigStamp,
   type BindingRecord,
   type UseRecord,
 } from './records.ts'
@@ -209,7 +208,6 @@ export const attachConversation = (
       repoId = selected.repo
     } else if (previous === undefined) {
       const git = canonicalGitWorkspace(input.cwd)
-      rememberConfigStamp(git)
       repoId = authority.registerRepository(git)
       const workspace = registerWorkspace(authority, repoId, git)
       const actualCwd = realpathSync.native(resolve(input.cwd))

@@ -97,11 +97,16 @@ export const makeNativeWrites = (options: {
         message: `No write permission for ${path}`,
       })
     for (const write of matched) {
-      yield* Effect.try({
-        try: () => assertDestinationUnchanged(write.scope, write.destination),
-        catch: cause => new NativeWriteRefused({ message: errorText(cause) }),
-      })
-      const needsRecheck = write.lifecycle.kind !== 'local' && write.started === undefined
+      if (
+        write.lifecycle.kind === 'local' ||
+        write.started !== undefined ||
+        write.destination.operand !== write.destination.path
+      ) {
+        yield* Effect.try({
+          try: () => assertDestinationUnchanged(write.scope, write.destination),
+          catch: cause => new NativeWriteRefused({ message: errorText(cause) }),
+        })
+      }
       if (write.lifecycle.kind === 'local') yield* write.lifecycle.validate
       else {
         write.started ??= yield* Effect.cached(
@@ -111,11 +116,6 @@ export const makeNativeWrites = (options: {
         )
         yield* write.started
       }
-      if (needsRecheck)
-        yield* Effect.try({
-          try: () => assertDestinationUnchanged(write.scope, write.destination),
-          catch: cause => new NativeWriteRefused({ message: errorText(cause) }),
-        })
     }
   })
 

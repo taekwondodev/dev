@@ -621,60 +621,6 @@ try {
   )
 
   await claim(
-    'a managed allocation refused for checkout filters before any Git effect keeps the binding and admission, runs no filter and leaves no pending operation',
-    async () => {
-      const filteredRepo = join(sandbox, 'filtered-repo')
-      mkdirSync(filteredRepo)
-      git(['init', '--quiet', '-b', 'main'], filteredRepo)
-      writeFileSync(join(filteredRepo, 'AGENTS.md'), 'fixture\n')
-      writeFileSync(join(filteredRepo, '.gitattributes'), 'AGENTS.md filter=fixture\n')
-      git(['add', '.'], filteredRepo)
-      git(
-        [
-          '-c',
-          'user.name=Fixture',
-          '-c',
-          'user.email=fixture@example.invalid',
-          'commit',
-          '-qm',
-          'x',
-        ],
-        filteredRepo
-      )
-      const smudged = join(sandbox, 'filtered-smudge-ran')
-      git(['config', 'filter.fixture.smudge', `touch ${smudged}`], filteredRepo)
-      const filteredRoot = join(sandbox, 'filtered-authority')
-      const filteredLifecycle = await openLifecycle({ root: filteredRoot })
-      const filteredOwner = await filteredLifecycle.attach({
-        conversation: conversation('filtered-owner'),
-        cwd: filteredRepo,
-      })
-      ready(await filteredOwner.authorize({ kind: 'write' }))
-      const filteredContender = await filteredLifecycle.attach({
-        conversation: conversation('filtered-contender'),
-        cwd: filteredRepo,
-      })
-      const boundBefore = filteredContender.binding
-      await expectWorkspaceError(filteredContender.authorize({ kind: 'write' }), 'blocked')
-      assert.ok(!existsSync(smudged), 'no checkout filter ran')
-      assert.deepEqual(filteredContender.binding, boundBefore)
-      assert.equal(
-        ready(await filteredContender.authorize({ kind: 'read' })).workspaceId,
-        boundBefore.workspaceId,
-        'the refusal left admission open'
-      )
-      assert.deepEqual(
-        (await filteredLifecycle.inspect({})).flatMap(view => view.pending),
-        [],
-        'the refused allocation leaves no pending operation'
-      )
-      await filteredContender.close()
-      await filteredOwner.close()
-      await filteredLifecycle.close()
-    }
-  )
-
-  await claim(
     'the default authority root, resolved from this checkout and from a copied second installation, is the same account-derived path regardless of launch directory, DEV_DATA_HOME or HOME',
     () => {
       const devRoot = new URL('../..', import.meta.url)
@@ -895,7 +841,7 @@ try {
       await creating.close()
       const catalog = join(invalidRoot, 'catalog.sqlite')
       const altered = new DatabaseSync(catalog)
-      altered.exec('CREATE TABLE unexpected(value TEXT NOT NULL) STRICT')
+      altered.exec('DROP TABLE catalog_meta')
       altered.close()
       const before = readFileSync(catalog)
       const refused = openLifecycle({ root: invalidRoot }).then(async reopened => {
@@ -974,11 +920,20 @@ try {
             external
               .prepare('INSERT INTO catalog_meta(key, value) VALUES(?, ?)')
               .run('external_unknown', '1')
-          else if (target === 'catalog-repo')
+          else if (target === 'catalog-repo') {
+            const movedCommon = join(sandbox, 'moved-externally')
+            const row = external
+              .prepare('SELECT payload FROM repositories WHERE id = ?')
+              .get(repositoryId) as { readonly payload: string }
+            const parsed = JSON.parse(row.payload) as Record<string, unknown>
             external
-              .prepare('UPDATE repositories SET common_path = ? WHERE id = ?')
-              .run(join(sandbox, 'moved-externally'), repositoryId)
-          else
+              .prepare('UPDATE repositories SET common_path = ?, payload = ? WHERE id = ?')
+              .run(
+                movedCommon,
+                JSON.stringify({ ...parsed, commonPath: movedCommon }),
+                repositoryId
+              )
+          } else
             external
               .prepare('INSERT INTO shard_meta(key, value) VALUES(?, ?)')
               .run('external_unknown', '1')
@@ -1096,22 +1051,12 @@ try {
   )
 
   await claim(
-    'cached kqueue-watched authority connections detect sidecar chmod, protocol.lock chmod, shard chmod and close during withHandles',
+    'cached authority connections detect protocol.lock chmod and close during withHandles',
     async () => {
       const watchRoot = join(sandbox, 'kqueue-tamper-authority')
       const authority = new WorkspaceAuthority(watchRoot)
       try {
         const ns = authority.initialize()
-        assert.equal(authority.existingNamespaceId(), ns)
-        const walPath = `${authority.paths.catalog}-wal`
-        assert.ok(existsSync(walPath), 'catalog WAL sidecar exists after initialization')
-        chmodSync(walPath, 0o644)
-        assert.throws(
-          () => authority.existingNamespaceId(),
-          error =>
-            error instanceof WorkspaceError && /Unsafe SQLite companion file:/.test(error.message)
-        )
-        if (existsSync(walPath)) chmodSync(walPath, 0o600)
         assert.equal(authority.existingNamespaceId(), ns)
         chmodSync(authority.paths.protocol, 0o644)
         assert.throws(
@@ -1123,16 +1068,6 @@ try {
         chmodSync(authority.paths.protocol, 0o600)
         assert.equal(authority.existingNamespaceId(), ns)
         const repoId = authority.registerRepository(canonicalGitWorkspace(repo))
-        authority.inShard(repoId, () => undefined)
-        const shardPath = authority.shardPath(repoId)
-        chmodSync(shardPath, 0o644)
-        assert.throws(
-          () => authority.inShard(repoId, () => undefined),
-          error =>
-            error instanceof WorkspaceError &&
-            /Dev storage file is not private to this account:/.test(error.message)
-        )
-        chmodSync(shardPath, 0o600)
         authority.inShard(repoId, () => undefined)
         authority.withHandles(() => {
           authority.close()
@@ -1199,61 +1134,42 @@ try {
     }
   )
 
-  await claim(
-    'WorkspaceAuthority keeps verifying SQLite privacy after a vnode watcher poll error and on catalog reopen',
-    async () => {
-      const watchRoot = join(sandbox, 'vnode-error-root')
-      const authority = new WorkspaceAuthority(watchRoot)
-      const addon = native() as { vnodeWatcherPoll: DevNative['vnodeWatcherPoll'] }
-      const originalPoll = addon.vnodeWatcherPoll
+  await claim('WorkspaceAuthority verifies SQLite privacy on open and reopen', async () => {
+    const watchRoot = join(sandbox, 'vnode-error-root')
+    const authority = new WorkspaceAuthority(watchRoot)
+    try {
+      authority.initialize()
+      const repoId = authority.registerRepository(canonicalGitWorkspace(repo))
+      authority.inShard(repoId, () => undefined)
+      authority.close()
+      chmodSync(watchRoot, 0o755)
+      const reopened = new WorkspaceAuthority(watchRoot)
       try {
-        authority.initialize()
-        const repoId = authority.registerRepository(canonicalGitWorkspace(repo))
-        authority.inShard(repoId, () => undefined)
-        const shardDir = join(authority.paths.repos, repoId)
-        const shardPath = join(shardDir, 'records.sqlite')
-        const benign = join(shardDir, 'benign.tmp')
-        writeFileSync(benign, 'x', { mode: 0o600 })
-        rmSync(benign)
-        authority.inShard(repoId, () => undefined)
-        chmodSync(shardPath, 0o644)
         assert.throws(
-          () => authority.inShard(repoId, () => undefined),
+          () => reopened.inShard(repoId, () => undefined),
           error => error instanceof WorkspaceError && error.outcome === 'unavailable'
         )
-        chmodSync(shardPath, 0o600)
-        authority.inShard(repoId, () => undefined)
-        let tripped = false
-        addon.vnodeWatcherPoll = id => {
-          if (!tripped) {
-            tripped = true
-            throw new Error('injected vnodeWatcherPoll failure')
-          }
-          return originalPoll(id)
-        }
-        authority.inShard(repoId, () => undefined)
-        assert.equal(tripped, true)
-        authority.inShard(repoId, () => undefined)
-        chmodSync(authority.paths.catalog, 0o644)
-        assert.throws(
-          () => authority.inShard(repoId, () => undefined),
-          error => error instanceof WorkspaceError && error.outcome === 'unavailable'
-        )
-        chmodSync(authority.paths.catalog, 0o600)
-        chmodSync(watchRoot, 0o755)
-        assert.throws(
-          () => authority.inShard(repoId, () => undefined),
-          error => error instanceof WorkspaceError && error.outcome === 'unavailable'
-        )
-        chmodSync(watchRoot, 0o700)
       } finally {
-        addon.vnodeWatcherPoll = originalPoll
-        chmodSync(watchRoot, 0o700)
-        if (existsSync(authority.paths.catalog)) chmodSync(authority.paths.catalog, 0o600)
-        authority.close()
+        reopened.close()
       }
+      chmodSync(watchRoot, 0o700)
+      chmodSync(authority.paths.catalog, 0o644)
+      const reopenedCatalog = new WorkspaceAuthority(watchRoot)
+      try {
+        assert.throws(
+          () => reopenedCatalog.inShard(repoId, () => undefined),
+          error => error instanceof WorkspaceError && error.outcome === 'unavailable'
+        )
+      } finally {
+        reopenedCatalog.close()
+      }
+      chmodSync(authority.paths.catalog, 0o600)
+    } finally {
+      chmodSync(watchRoot, 0o700)
+      if (existsSync(authority.paths.catalog)) chmodSync(authority.paths.catalog, 0o600)
+      authority.close()
     }
-  )
+  })
 
   await claim(
     'APFS case-mismatched paths preserve containment, cloud-folder rejection, symlink upgrade safety and WorkspaceEngine.close cleanup',

@@ -164,6 +164,11 @@ try {
     const lead = await openLead(installed, { ...fixture, dataHome })
     try {
       assert.deepEqual(lead.handlerErrors, [])
+      assert.equal(lead.notices.length, 0)
+      const run = lead.session.prompt('list background work')
+      const request = await lead.request(0)
+      request.reply([toolCall('unavailable-work', 'work', { action: 'list' })])
+      const next = await lead.request(1)
       assert.equal(lead.notices.length, 1)
       const [notice] = lead.notices
       assert.equal(notice?.level, 'error')
@@ -194,10 +199,6 @@ try {
         `${database}-journal`,
         join(workRoot, 'attempts'),
       ])
-      const run = lead.session.prompt('list background work')
-      const request = await lead.request(0)
-      request.reply([toolCall('unavailable-work', 'work', { action: 'list' })])
-      const next = await lead.request(1)
       assert.ok(toolResults(next).some(result => result.includes(message)))
       next.reply(text('work unavailable'))
       await run

@@ -152,7 +152,6 @@ export const classifyWriteDestination = (
 ): WriteDestination => {
   assertLiteralOperand(requested)
   const absolute = resolve(cwd, requested)
-  assertNonAdministrativePath(absolute)
   const inspected = native().inspectWriteDestination(
     absolute,
     resolve(scope.checkout),
@@ -174,8 +173,6 @@ export const classifyWriteDestination = (
       return invalid('Write destination must be a regular file without hard links')
     case 'other-worktree':
       return invalid('Ask the conversation using this checkout to make the change')
-    case 'mount-boundary':
-      return invalid(`Write destination crosses an unsupported mount boundary: ${absolute}`)
     case 'artifact':
       return { kind: 'artifact', operand: absolute, path: inspected.path }
     case 'ok':

@@ -3,7 +3,6 @@ import { randomUUID } from 'node:crypto'
 import {
   closeSync,
   constants,
-  fstatSync,
   lstatSync,
   openSync,
   readFileSync,
@@ -46,20 +45,10 @@ export interface PendingUpdate {
 }
 
 const readTextFile = (path: string): string | undefined => {
-  let fd: number | undefined
   try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-    const info = fstatSync(fd)
-    if (!info.isFile()) return undefined
-    return readFileSync(fd, 'utf8')
+    return readFileSync(path, 'utf8')
   } catch {
     return undefined
-  } finally {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd)
-      } catch {}
-    }
   }
 }
 

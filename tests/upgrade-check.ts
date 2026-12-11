@@ -9,11 +9,12 @@ import {
   realpathSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import * as NodeServices from '@effect/platform-node/NodeServices'
 import * as Effect from 'effect/Effect'
@@ -522,11 +523,11 @@ registerHooks({
   writeFileSync(join(piRelease, 'package.json'), '{}\n')
   mkdirSync(join(worktree, 'node_modules'))
   symlinkSync(piRelease, join(worktree, 'node_modules', '@earendil-works'))
-  const nativeCache = join(worktree, '.dev', 'native', 'dev-native-0123456789abcdef.node')
+  const nativeCache = join(worktree, '.dev', 'native', 'dev-native.node')
   mkdirSync(join(worktree, '.dev', 'native'), { recursive: true })
   writeFileSync(nativeCache, 'addon\n')
-  const distCache = join(worktree, '.dev', 'dist', '0123456789abcdef', 'launcher-runtime.mjs')
-  mkdirSync(join(worktree, '.dev', 'dist', '0123456789abcdef'), { recursive: true })
+  const distCache = join(worktree, '.dev', 'dist', 'launcher-runtime.mjs')
+  mkdirSync(join(worktree, '.dev', 'dist'), { recursive: true })
   writeFileSync(distCache, 'bundle\n')
   const worktreeRuntime = Scope.makeUnsafe()
   try {
@@ -707,8 +708,7 @@ registerHooks({
         join(source, 'node_modules', entry),
         join(revisionCheckout, 'node_modules', entry)
       )
-  const distBundlePath = join(revisionCheckout, 'src', 'core', 'dist-bundle.ts')
-  const originalDistBundle = readFileSync(distBundlePath, 'utf8')
+  const runtimeModule = join(revisionCheckout, 'src', 'launcher', 'runtime.ts')
   git(['init', '--quiet', '-b', 'main'], revisionCheckout)
   git(['config', 'user.name', 'Upgrade Check'], revisionCheckout)
   git(['config', 'user.email', 'upgrade@example.invalid'], revisionCheckout)
@@ -729,8 +729,8 @@ registerHooks({
     )
   )
   writeFileSync(
-    distBundlePath,
-    originalDistBundle.replace('dev-dist-esm-node26', 'dev-dist-esm-node26-v2')
+    runtimeModule,
+    `${readFileSync(runtimeModule, 'utf8')}\nexport const UPGRADE_CHECK_SENTINEL = 'dist-v2-sentinel'\n`
   )
   git(['commit', '--quiet', '-am', 'dist and native build v2'], revisionCheckout)
   git(['push', '--quiet', 'origin', 'main'], revisionCheckout)
@@ -738,11 +738,28 @@ registerHooks({
   const setupV1 = await update('setup', ['--data-home', revisionData], {}, revisionCheckout)
   const v1Native = readyPath(setupV1, 'native addon ready')
   const v1Dist = readyPath(setupV1, 'bundled entrypoints ready')
+  const v1NativeIno = statSync(v1Native, { bigint: true }).ino
+  const v1DistIno = statSync(v1Dist, { bigint: true }).ino
   const updateV2 = await update('update', [], {}, revisionCheckout)
   const v2Native = readyPath(updateV2, 'native addon ready')
   const v2Dist = readyPath(updateV2, 'bundled entrypoints ready')
-  assert.notEqual(v2Native, v1Native, 'update builds the native addon with the merged native.ts')
-  assert.notEqual(v2Dist, v1Dist, 'the merged revision changes the bundle digest')
+  assert.equal(v2Native, v1Native, 'update publishes to the fixed native addon path')
+  assert.equal(v2Dist, v1Dist, 'update publishes to the fixed dist bundle path')
+  assert.notEqual(
+    statSync(v2Native, { bigint: true }).ino,
+    v1NativeIno,
+    'update rebuilds the native addon with the merged native.ts'
+  )
+  assert.notEqual(
+    statSync(v2Dist, { bigint: true }).ino,
+    v1DistIno,
+    'update rebuilds the dist bundle with the merged revision'
+  )
+  assert.match(
+    readFileSync(v2Dist, 'utf8'),
+    /dist-v2-sentinel/,
+    'the rebuilt dist bundle contains the merged revision code'
+  )
   assert.match(
     updateV2,
     /post-merge v2 cleanup/,
@@ -750,7 +767,10 @@ registerHooks({
   )
   assert.ok(existsSync(v2Native))
   assert.ok(existsSync(v2Dist))
-  assert.deepEqual(readdirSync(join(revisionCheckout, '.dev', 'dist')), [basename(dirname(v2Dist))])
+  assert.equal(
+    readdirSync(join(revisionCheckout, '.dev')).filter(entry => entry.startsWith('.dist-')).length,
+    0
+  )
   const setupV2 = await update('setup', ['--data-home', revisionData], {}, revisionCheckout)
   assert.equal(
     readyPath(setupV2, 'native addon ready'),

@@ -1155,32 +1155,7 @@ try {
         }
 
         rmSync(join(preRepo, 'untracked.txt'))
-        const sentinel = join(sandbox, 'pre-existing-filter-sentinel')
         process.env.PATH = savedPath
-        git(['config', 'filter.tripwire.clean', `touch "${sentinel}"`], preRepo)
-        writeFileSync(join(preRepo, '.gitattributes'), 'tracked.txt filter=tripwire\n')
-        process.env.PATH = `${gitShimDir}:${savedPath}`
-        clearGitLog()
-        const filterReceipt = await sweepRepositoryAtClose(
-          authority,
-          {
-            repositoryId: dirtyPreOwner.write.repositoryId,
-            moment: 'quit',
-            deadline: sweepDeadline('quit', Date.now()),
-            occupiedPaths: [],
-          },
-          readers
-        )
-        const filterRow = rowOf(filterReceipt, dirtyPreOwner.write.workspaceId)
-        assert.deepEqual(
-          [filterRow.outcome, verdictName(filterRow.verdict)],
-          ['retained', 'retained:residue-unreadable']
-        )
-        assert.equal(existsSync(sentinel), false, 'checkout filter must not execute')
-        assert.equal(statusCalls().length, 0, 'filter rejection happens before git status')
-        rmSync(join(preRepo, '.gitattributes'))
-        process.env.PATH = savedPath
-        git(['config', '--unset', 'filter.tripwire.clean'], preRepo)
         await lifecycle.release(dirtyPreOwner.taskId)
 
         const livePreOwner = await reserve(preRepo)

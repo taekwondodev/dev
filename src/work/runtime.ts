@@ -41,6 +41,7 @@ import {
 import { errorText } from '../core/error-text.ts'
 import {
   canDeferWorkStore,
+  isFreshSession,
   LEAD_OUTCOME_GUIDANCE,
   QUIET_GUIDANCE,
   type WorkExtensionOptions,
@@ -1004,7 +1005,11 @@ export const createWorkRuntime = (
     if (sessionOwner?._tag === 'unavailable') return
     if (
       sessionOwner === undefined &&
-      canDeferWorkStore(dataHome, ctx.sessionManager.getSessionId())
+      canDeferWorkStore(
+        dataHome,
+        ctx.sessionManager.getSessionId(),
+        isFreshSession(ctx.sessionManager)
+      )
     ) {
       context = ctx
       viewPublisher.setBatchStart(Date.now())

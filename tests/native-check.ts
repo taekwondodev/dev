@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import {
-  appendFileSync,
   chmodSync,
   copyFileSync,
   existsSync,
@@ -12,7 +11,6 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
-  renameSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -68,17 +66,26 @@ const rewriteWithinSameSecond = (path: string, content: string, reference: bigin
   assert.notEqual(rewritten, reference)
 }
 
-const copySources = (checkout: string): string => {
+const copySources = async (
+  checkout: string
+): Promise<{ readonly nativeEntry: string; readonly buildEntry: string }> => {
+  const { nativeHeaderFileNames, nativeSourceFileNames } = await import('../src/core/native.ts')
   mkdirSync(join(checkout, 'src/core'), { recursive: true })
   mkdirSync(join(checkout, 'src/native'), { recursive: true })
+  mkdirSync(join(checkout, 'scripts'), { recursive: true })
   for (const file of [
-    'core/native.ts',
-    'core/error-text.ts',
-    'core/installation-root.ts',
-    'native/dev-native.c',
+    'src/core/native.ts',
+    'src/core/error-text.ts',
+    'src/core/installation-root.ts',
+    'scripts/build-addon.ts',
+    'scripts/entrypoint.ts',
+    ...[...nativeHeaderFileNames, ...nativeSourceFileNames].map(name => `src/native/${name}`),
   ])
-    copyFileSync(new URL(`../src/${file}`, import.meta.url), join(checkout, 'src', file))
-  return pathToFileURL(join(checkout, 'src/core/native.ts')).href
+    copyFileSync(new URL(`../${file}`, import.meta.url), join(checkout, file))
+  return {
+    nativeEntry: pathToFileURL(join(checkout, 'src/core/native.ts')).href,
+    buildEntry: pathToFileURL(join(checkout, 'scripts/build-addon.ts')).href,
+  }
 }
 
 try {
@@ -93,11 +100,10 @@ try {
     }
   )
   await claim(
-    'dev-native.c fails to compile when it calls an unsafe open, chmod, clone, lock, string or libc function directly',
+    'native C modules fail to compile when they call an unsafe open, chmod, clone, lock, string or libc function directly',
     async () => {
-      const { nativeLintFlags, nativeSourcePath, nodeIncludeDirectory } =
+      const { nativeLintFlags, nativeSourceDir, nodeIncludeDirectory } =
         await import('../src/core/native.ts')
-      const source = readFileSync(nativeSourcePath, 'utf8')
       const directory = join(root, 'poison')
       mkdirSync(directory)
       const calls = [
@@ -118,55 +124,70 @@ try {
             `int dev_poison_probe_${index}(void);\nint dev_poison_probe_${index}(void) { return ${call}; }`
         )
         .join('\n')
-      const file = join(directory, 'probe.c')
-      const content = `${source}\n${probes}\n`
-      writeFileSync(file, content)
-      const outcome = await new Promise<{
-        readonly status: number | null
-        readonly stderr: string
-      }>((resolve, reject) => {
-        const child = spawn(
-          'clang',
-          [
-            '-fsyntax-only',
-            '-ferror-limit=0',
-            ...nativeLintFlags,
-            `-I${nodeIncludeDirectory()}`,
-            file,
-          ],
-          { stdio: ['ignore', 'ignore', 'pipe'] }
-        )
-        let stderr = ''
-        child.stderr.setEncoding('utf8')
-        child.stderr.on('data', (chunk: string) => {
-          stderr += chunk
+      const targets = [
+        { name: 'module-probe.c', content: `#include "common.h"\n${probes}\n` },
+        {
+          name: 'common-probe.c',
+          content: `${readFileSync(join(nativeSourceDir, 'common.c'), 'utf8')}\n${probes}\n`,
+        },
+      ]
+      for (const target of targets) {
+        const file = join(directory, target.name)
+        writeFileSync(file, target.content)
+        const outcome = await new Promise<{
+          readonly status: number | null
+          readonly stderr: string
+        }>((resolve, reject) => {
+          const child = spawn(
+            'clang',
+            [
+              '-fsyntax-only',
+              '-ferror-limit=0',
+              ...nativeLintFlags,
+              `-I${nativeSourceDir}`,
+              `-I${nodeIncludeDirectory()}`,
+              file,
+            ],
+            { stdio: ['ignore', 'ignore', 'pipe'] }
+          )
+          let stderr = ''
+          child.stderr.setEncoding('utf8')
+          child.stderr.on('data', (chunk: string) => {
+            stderr += chunk
+          })
+          child.once('error', reject)
+          child.once('close', status => resolve({ status, stderr }))
         })
-        child.once('error', reject)
-        child.once('close', status => resolve({ status, stderr }))
-      })
-      assert.notEqual(outcome.status, 0)
-      const lines = content.split('\n')
-      const poisonedProbes = [
-        ...outcome.stderr.matchAll(
-          /probe\.c:(\d+):\d+: error: attempt to use a poisoned identifier/g
-        ),
-      ].map(([, line]) =>
-        Number(/dev_poison_probe_(\d+)\(void\) \{/.exec(lines[Number(line) - 1] ?? '')?.[1])
-      )
-      assert.deepEqual(
-        poisonedProbes.toSorted((left, right) => left - right),
-        calls.map((_, index) => index),
-        outcome.stderr
-      )
+        assert.notEqual(outcome.status, 0)
+        const lines = target.content.split('\n')
+        const pattern = new RegExp(
+          String.raw`${target.name.replace('.', String.raw`\.`)}:(\d+):\d+: error: attempt to use a poisoned identifier`,
+          'g'
+        )
+        const poisonedProbes = [...outcome.stderr.matchAll(pattern)].map(([, line]) =>
+          Number(/dev_poison_probe_(\d+)\(void\) \{/.exec(lines[Number(line) - 1] ?? '')?.[1])
+        )
+        assert.deepEqual(
+          poisonedProbes.toSorted((left, right) => left - right),
+          calls.map((_, index) => index),
+          outcome.stderr
+        )
+      }
     }
   )
-  await claim('same-process workers publish independent native builds', async () => {
-    const entry = copySources(join(root, 'race'))
-    const barrier = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)
-    const run = (): Promise<string> =>
-      new Promise((resolve, reject) => {
-        const worker = new Worker(
-          `
+  await claim(
+    'same-process workers publish independent native builds atomically and prune legacy hashed artifacts',
+    async () => {
+      const checkout = join(root, 'race')
+      const { buildEntry } = await copySources(checkout)
+      const legacy = join(checkout, '.dev/native/dev-native-0123456789abcdef.node')
+      mkdirSync(join(checkout, '.dev/native'), { recursive: true })
+      writeFileSync(legacy, 'stale')
+      const barrier = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)
+      const run = (): Promise<string> =>
+        new Promise((resolve, reject) => {
+          const worker = new Worker(
+            `
         const { parentPort, workerData } = require('node:worker_threads')
         const fs = require('node:fs')
         const { syncBuiltinESMExports } = require('node:module')
@@ -182,50 +203,64 @@ try {
           return rename(from, to)
         }
         syncBuiltinESMExports()
-        import(workerData.entry).then(({ ensureNative }) => {
-          parentPort.postMessage(ensureNative())
+        import(workerData.entry).then(async ({ buildNativeAddon }) => {
+          parentPort.postMessage(await buildNativeAddon(workerData.checkout))
         })
       `,
-          { eval: true, workerData: { barrier, entry } }
-        )
-        workers.push(worker)
-        worker.once('message', resolve)
-        worker.once('error', reject)
-        worker.once('exit', code => {
-          if (code !== 0) reject(new Error(`Native build worker exited ${code}`))
+            { eval: true, workerData: { barrier, entry: buildEntry, checkout } }
+          )
+          workers.push(worker)
+          worker.once('message', resolve)
+          worker.once('error', reject)
+          worker.once('exit', code => {
+            if (code !== 0) reject(new Error(`Native build worker exited ${code}`))
+          })
         })
-      })
-    const [artifact, other] = await Promise.all([run(), run()])
-    assert.ok(artifact)
-    assert.equal(artifact, other)
-    assert.deepEqual(readdirSync(join(root, 'race/.dev/native')), [basename(artifact)])
-  })
+      const [artifact, other] = await Promise.all([run(), run()])
+      assert.ok(artifact)
+      assert.equal(artifact, other)
+      assert.equal(basename(artifact), 'dev-native.node')
+      assert.deepEqual(readdirSync(join(checkout, '.dev/native')), ['dev-native.node'])
+    }
+  )
 
   await claim(
-    'a missing compiler names the Xcode Command Line Tools and its spawn cause, and the process keeps that failure',
-    () => {
+    'buildNativeAddon names Xcode Command Line Tools on missing compiler, and native() reports npm run build-addon and caches load failures when unbuilt',
+    async () => {
       const checkout = join(root, 'no-compiler')
-      const entry = copySources(checkout)
-      const script = `
-        const { native } = await import(${JSON.stringify(entry)})
-        const attempt = () => { try { native(); return 'loaded' } catch (failure) { return failure.message } }
-        const first = attempt()
-        process.env.PATH = ${JSON.stringify(process.env.PATH ?? '')}
-        console.log(JSON.stringify({ first, second: attempt() }))
+      const { nativeEntry, buildEntry } = await copySources(checkout)
+      const buildScript = `
+        const { buildNativeAddon } = await import(${JSON.stringify(buildEntry)})
+        try {
+          await buildNativeAddon(${JSON.stringify(checkout)})
+          console.log(JSON.stringify({ message: 'built' }))
+        } catch (failure) {
+          console.log(JSON.stringify({ message: failure.message }))
+        }
       `
-      const output = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
-        env: { PATH: join(checkout, 'no-bin') },
-        encoding: 'utf8',
-      })
-      const { first, second } = JSON.parse(output) as {
-        first: string
-        second: string
-      }
-      assert.match(first, /xcode-select --install: .*ENOENT/)
-      assert.doesNotMatch(first, /undefined/)
-      assert.equal(second, first)
+      const buildOutput = JSON.parse(
+        execFileSync(process.execPath, ['--input-type=module', '-e', buildScript], {
+          env: { PATH: join(checkout, 'no-bin') },
+          encoding: 'utf8',
+        })
+      ) as { message: string }
+      assert.match(buildOutput.message, /xcode-select --install: .*ENOENT/)
+      assert.doesNotMatch(buildOutput.message, /undefined/)
       assert.equal(existsSync(join(checkout, '.dev/native')), true)
       assert.deepEqual(readdirSync(join(checkout, '.dev/native')), [])
+
+      const loadScript = `
+        const { native } = await import(${JSON.stringify(nativeEntry)})
+        const attempt = () => { try { native(); return 'loaded' } catch (failure) { return failure.message } }
+        console.log(JSON.stringify({ first: attempt(), second: attempt() }))
+      `
+      const loadOutput = JSON.parse(
+        execFileSync(process.execPath, ['--input-type=module', '-e', loadScript], {
+          encoding: 'utf8',
+        })
+      ) as { first: string; second: string }
+      assert.match(loadOutput.first, /npm run build-addon/)
+      assert.equal(loadOutput.second, loadOutput.first)
     }
   )
   await claim(
@@ -330,14 +365,8 @@ try {
         kind: 'sidecar-unsafe',
         target: walPath,
       })
-      assert.deepEqual(native().verifySqliteSidecars(dbPath, uid), {
-        ok: false,
-        kind: 'sidecar-unsafe',
-        target: walPath,
-      })
       rmSync(walHardlink)
       assert.equal(native().verifySqliteFiles(dbPath, uid, privateDir).ok, true)
-      assert.equal(native().verifySqliteSidecars(dbPath, uid), null)
       chmodSync(walPath, 0o644)
       assert.deepEqual(native().verifySqliteFiles(dbPath, uid, privateDir), {
         ok: false,
@@ -352,75 +381,6 @@ try {
         kind: 'sidecar-unsafe',
         target: shmPath,
       })
-    }
-  )
-
-  await claim(
-    'withNativeAddon propagates a validated token on cold boot, clears DEV_NATIVE_ADDON on adoption, and rejects stale or mismatched tokens',
-    () => {
-      const checkout = join(root, 'addon-env')
-      const entry = copySources(checkout)
-      const parentScript = `
-        const { withNativeAddon, ensureNative } = await import(${JSON.stringify(entry)})
-        const env = withNativeAddon({})
-        console.log(JSON.stringify({ token: env.DEV_NATIVE_ADDON, artifact: ensureNative() }))
-      `
-      const parentOut = JSON.parse(
-        execFileSync(process.execPath, ['--input-type=module', '-e', parentScript], {
-          encoding: 'utf8',
-        })
-      ) as { token: string; artifact: string }
-      assert.ok(parentOut.token.length > 0)
-      const parsed = JSON.parse(parentOut.token) as { path: string; node: string; flags: string }
-      assert.equal(parsed.path, parentOut.artifact)
-      const childScript = `
-        const { ensureNative } = await import(${JSON.stringify(entry)})
-        console.log(JSON.stringify({ remaining: process.env.DEV_NATIVE_ADDON ?? null, artifact: ensureNative() }))
-      `
-      const adoptedArtifact = join(checkout, '.dev/native/dev-native-a000000000000001.node')
-      copyFileSync(parentOut.artifact, adoptedArtifact)
-      chmodSync(adoptedArtifact, 0o700)
-      const adoptedToken = JSON.stringify({ ...parsed, path: adoptedArtifact })
-      const childOut = JSON.parse(
-        execFileSync(process.execPath, ['--input-type=module', '-e', childScript], {
-          env: { ...process.env, DEV_NATIVE_ADDON: adoptedToken },
-          encoding: 'utf8',
-        })
-      ) as { remaining: string | null; artifact: string }
-      assert.equal(childOut.remaining, null)
-      assert.equal(childOut.artifact, adoptedArtifact)
-
-      chmodSync(adoptedArtifact, 0o777)
-      const writableOut = JSON.parse(
-        execFileSync(process.execPath, ['--input-type=module', '-e', childScript], {
-          env: { ...process.env, DEV_NATIVE_ADDON: adoptedToken },
-          encoding: 'utf8',
-        })
-      ) as { remaining: string | null; artifact: string }
-      assert.equal(writableOut.remaining, null)
-      assert.equal(writableOut.artifact, parentOut.artifact)
-      chmodSync(adoptedArtifact, 0o700)
-
-      const staleArtifact = join(checkout, '.dev/native/dev-native-0000000000000000.node')
-      writeFileSync(staleArtifact, 'stale')
-      const staleToken = JSON.stringify({ ...parsed, path: staleArtifact, node: '0.0.0' })
-      const staleOut = JSON.parse(
-        execFileSync(process.execPath, ['--input-type=module', '-e', childScript], {
-          env: { ...process.env, DEV_NATIVE_ADDON: staleToken },
-          encoding: 'utf8',
-        })
-      ) as { remaining: string | null; artifact: string }
-      assert.equal(staleOut.remaining, null)
-      assert.equal(staleOut.artifact, parentOut.artifact)
-
-      const rawPathOut = JSON.parse(
-        execFileSync(process.execPath, ['--input-type=module', '-e', childScript], {
-          env: { ...process.env, DEV_NATIVE_ADDON: staleArtifact },
-          encoding: 'utf8',
-        })
-      ) as { remaining: string | null; artifact: string }
-      assert.equal(rawPathOut.remaining, null)
-      assert.equal(rawPathOut.artifact, parentOut.artifact)
     }
   )
 
@@ -893,144 +853,10 @@ try {
   )
 
   await claim(
-    'vnodeWatcher detects file chmod, rename and directory writes via kqueue EVFILT_VNODE and unwatch stops notifications',
-    async () => {
-      const { native } = await import('../src/core/native.ts')
-      const dir = join(root, 'vnode-tests')
-      mkdirSync(dir, { recursive: true })
-      const file = join(dir, 'watched.sqlite')
-      const renamed = join(dir, 'watched-renamed.sqlite')
-      writeFileSync(file, 'initial', { mode: 0o600 })
-      const watcher = native().vnodeWatcherCreate()
-      try {
-        assert.equal(native().vnodeWatcherWatch(watcher, 10, dir, true), true)
-        assert.equal(native().vnodeWatcherWatch(watcher, 10, file, false), true)
-        assert.equal(native().vnodeWatcherPoll(watcher), null)
-        chmodSync(file, 0o644)
-        const afterChmod = native().vnodeWatcherPoll(watcher)
-        assert.ok(afterChmod !== null && afterChmod.includes(10))
-        assert.equal(native().vnodeWatcherPoll(watcher), null)
-        writeFileSync(join(dir, 'sidecar.wal'), 'wal')
-        const afterDirWrite = native().vnodeWatcherPoll(watcher)
-        assert.ok(afterDirWrite !== null && afterDirWrite.includes(10))
-        assert.equal(native().vnodeWatcherPoll(watcher), null)
-        renameSync(file, renamed)
-        const afterRename = native().vnodeWatcherPoll(watcher)
-        assert.ok(afterRename !== null && afterRename.includes(10))
-        native().vnodeWatcherUnwatch(watcher, 10)
-        chmodSync(renamed, 0o600)
-        assert.equal(native().vnodeWatcherPoll(watcher), null)
-      } finally {
-        native().vnodeWatcherClose(watcher)
-      }
-    }
-  )
-
-  await claim(
-    'verifyGitWorkspaceLinks observes main and linked worktrees, detects config edits, and rejects mismatched links, FIFOs and missing Git structure',
-    async () => {
-      const { native } = await import('../src/core/native.ts')
-      const repoDir = join(root, 'git-links-repo')
-      mkdirSync(join(repoDir, '.git', 'worktrees', 'wt1'), { recursive: true })
-      mkdirSync(join(repoDir, '.git', 'objects'), { recursive: true })
-      writeFileSync(join(repoDir, '.git', 'HEAD'), 'ref: refs/heads/main\n')
-      writeFileSync(join(repoDir, '.git', 'config'), '[core]\n')
-      const mainLinks = native().verifyGitWorkspaceLinks(
-        repoDir,
-        join(repoDir, '.git'),
-        join(repoDir, '.git')
-      )
-      assert.ok(mainLinks !== null && mainLinks.length > 0)
-      const wtDir = join(root, 'git-links-wt')
-      mkdirSync(wtDir, { recursive: true })
-      const adminDir = join(repoDir, '.git', 'worktrees', 'wt1')
-      writeFileSync(join(wtDir, '.git'), `gitdir: ${adminDir}\n`)
-      writeFileSync(join(adminDir, 'HEAD'), 'ref: refs/heads/wt1\n')
-      writeFileSync(join(adminDir, 'commondir'), '../..\n')
-      writeFileSync(join(adminDir, 'gitdir'), `${join(wtDir, '.git')}\n`)
-      const wtLinks = native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir)
-      assert.equal(wtLinks, mainLinks)
-      writeFileSync(join(repoDir, '.git', 'config'), '[core]\n\tbare = false\n')
-      const updatedLinks = native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir)
-      assert.ok(updatedLinks !== null && updatedLinks !== mainLinks)
-      rmSync(join(repoDir, '.git', 'objects'), { recursive: true })
-      assert.equal(native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir), null)
-      mkdirSync(join(repoDir, '.git', 'objects'), { recursive: true })
-      writeFileSync(join(adminDir, 'gitdir'), `${join(repoDir, '.git')}\n`)
-      assert.equal(native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir), null)
-      writeFileSync(join(adminDir, 'gitdir'), `${join(wtDir, '.git')}\n`)
-      rmSync(join(adminDir, 'HEAD'))
-      assert.equal(native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir), null)
-      writeFileSync(join(adminDir, 'HEAD'), 'ref: refs/heads/wt1\n')
-      writeFileSync(join(wtDir, '.git'), 'gitdir: /nonexistent/path\n')
-      assert.equal(native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir), null)
-      writeFileSync(join(wtDir, '.git'), `gitdir: ${adminDir}\n`)
-      assert.equal(
-        native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir),
-        updatedLinks
-      )
-      const linkRepo = join(root, 'git-links-repo-alias')
-      symlinkSync(repoDir, linkRepo)
-      assert.equal(
-        native().verifyGitWorkspaceLinks(linkRepo, join(linkRepo, '.git'), join(linkRepo, '.git')),
-        null
-      )
-      const linkRoot = join(root, 'git-links-root-alias')
-      symlinkSync(root, linkRoot)
-      const viaAncestorLink = join(linkRoot, 'git-links-repo')
-      assert.equal(
-        native().verifyGitWorkspaceLinks(
-          viaAncestorLink,
-          join(viaAncestorLink, '.git'),
-          join(viaAncestorLink, '.git')
-        ),
-        null
-      )
-      assert.equal(
-        native().verifyGitWorkspaceLinks(
-          `${repoDir}/`,
-          join(repoDir, '.git'),
-          join(repoDir, '.git')
-        ),
-        null
-      )
-      const regularFile = join(root, 'git-links-not-dir')
-      writeFileSync(regularFile, 'plain\n')
-      assert.equal(
-        native().verifyGitWorkspaceLinks(regularFile, join(repoDir, '.git'), join(repoDir, '.git')),
-        null
-      )
-      assert.equal(native().verifyGitWorkspaceLinks(wtDir, regularFile, adminDir), null)
-      assert.equal(
-        native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), regularFile),
-        null
-      )
-      const linkCheckout = join(root, 'git-links-checkout-alias')
-      symlinkSync(wtDir, linkCheckout)
-      assert.equal(
-        native().verifyGitWorkspaceLinks(linkCheckout, join(repoDir, '.git'), adminDir),
-        null
-      )
-      assert.equal(
-        native().verifyGitWorkspaceLinks(`${wtDir}/`, join(repoDir, '.git'), adminDir),
-        null
-      )
-      const linkCommon = join(root, 'git-links-common-alias')
-      symlinkSync(join(repoDir, '.git'), linkCommon)
-      assert.equal(native().verifyGitWorkspaceLinks(wtDir, linkCommon, adminDir), null)
-      const linkAdmin = join(root, 'git-links-admin-alias')
-      symlinkSync(adminDir, linkAdmin)
-      assert.equal(native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), linkAdmin), null)
-      rmSync(join(wtDir, '.git'))
-      execFileSync('mkfifo', [join(wtDir, '.git')])
-      assert.equal(native().verifyGitWorkspaceLinks(wtDir, join(repoDir, '.git'), adminDir), null)
-    }
-  )
-
-  await claim(
     'an undefined-behavior-sanitized addon executes all native surfaces without trapping and rejects invalid process birth timestamps',
     async () => {
-      const { nativeSourcePath, nodeIncludeDirectory } = await import('../src/core/native.ts')
+      const { nativeSourceDir, nativeSourceFiles, nodeIncludeDirectory } =
+        await import('../src/core/native.ts')
       const ubsanOut = join(root, 'dev-native-ubsan.node')
       execFileSync(
         'clang',
@@ -1038,15 +864,17 @@ try {
           '-std=c17',
           '-O1',
           '-g',
+          '-fvisibility=hidden',
           '-fsanitize=undefined,integer,nullability',
           '-fsanitize-trap=all',
           '-bundle',
           '-undefined',
           'dynamic_lookup',
+          `-I${nativeSourceDir}`,
           `-I${nodeIncludeDirectory()}`,
           '-o',
           ubsanOut,
-          nativeSourcePath,
+          ...nativeSourceFiles,
         ],
         { stdio: 'pipe' }
       )
@@ -1055,9 +883,7 @@ try {
       mkdirSync(probeDir, { mode: 0o700 })
       const probeDb = join(probeDir, 'db.sqlite')
       writeFileSync(probeDb, '', { mode: 0o600 })
-      assert.equal(ubsan.verifyGitWorkspaceLinks(probeDir, probeDir, probeDir), null)
       assert.equal(ubsan.verifySqliteFiles(probeDb, process.geteuid?.() ?? 0, probeDir).ok, true)
-      assert.equal(ubsan.verifySqliteSidecars(probeDb, process.geteuid?.() ?? 0), null)
       assert.ok(ubsan.processTable().length > 0)
       const selfInfo = ubsan.processInfo(process.pid)
       assert.ok(selfInfo !== null)
@@ -1103,13 +929,6 @@ try {
       writeFileSync(lockFile, 'marker-1', { mode: 0o600 })
       assert.equal(ubsan.flockProbe(lockFile, true, 'marker-1'), 'free')
       assert.equal(ubsan.flockProbe(lockFile, true, 'marker-2'), 'mismatch')
-      const watcher = ubsan.vnodeWatcherCreate()
-      try {
-        assert.equal(ubsan.vnodeWatcherWatch(watcher, 1, probeDir, true), true)
-        assert.equal(ubsan.vnodeWatcherPoll(watcher), null)
-      } finally {
-        ubsan.vnodeWatcherClose(watcher)
-      }
       const ubsanCowSrc = join(probeDir, 'cow-src')
       const ubsanCowDst = join(probeDir, 'cow-dst')
       mkdirSync(join(ubsanCowSrc, 'sub'), { recursive: true })
@@ -1132,14 +951,6 @@ try {
       assert.equal(ubsanInv[0], 0)
       assert.equal(ubsanInv[3], 7)
       assert.equal(ubsanInv[6], 2)
-      const ubsanWork = join(probeDir, 'work-home')
-      const ubsanLayout = ubsan.inspectWorkStoreLayout(
-        ubsanWork,
-        join(ubsanWork, 'work'),
-        join(ubsanWork, 'work', 'attempts'),
-        join(ubsanWork, 'work', 'attempts.sqlite')
-      )
-      assert.deepEqual(ubsanLayout, { ok: true, databaseExists: false })
       const ubsanDest = ubsan.inspectWriteDestination(
         join(ubsanCowSrc, 'sub', 'item.txt'),
         ubsanCowSrc,
@@ -1159,20 +970,11 @@ try {
       const [firstEntry, secondEntry] = ubsanScanned
       assert.ok(firstEntry !== undefined && secondEntry !== undefined)
       assert.equal(
-        ubsan.unlinkVerifiedFile(
-          ubsanSessions,
-          firstEntry[0],
-          firstEntry[2],
-          firstEntry[3],
-          firstEntry[4]
-        ),
-        true
-      )
-      assert.equal(
         ubsan.unlinkVerifiedFiles(ubsanSessions, [
+          [firstEntry[0], firstEntry[2], firstEntry[3], firstEntry[4]],
           [secondEntry[0], secondEntry[2], secondEntry[3], secondEntry[4]],
         ]),
-        1
+        2
       )
       ubsan.removePathRecursive(ubsanCowDst)
       assert.equal(existsSync(ubsanCowDst), false)
@@ -1227,100 +1029,6 @@ try {
       assert.throws(() => native().removePathRecursive('..'), /dot segment/)
       assert.throws(() => native().removePathRecursive(`${outside}/..`), /dot segment/)
       assert.throws(() => native().removePathRecursive(`${outside}/.`), /dot segment/)
-    }
-  )
-
-  await claim(
-    'inspectWorkStoreLayout repairs permissions, validates UUID layout and rejects symlinks, unexpected files, orphan sidecars and inaccessible directories',
-    async () => {
-      const { native } = await import('../src/core/native.ts')
-      const home = join(root, 'work-layout')
-      const work = join(home, 'work')
-      const attempts = join(work, 'attempts')
-      const dbPath = join(work, 'attempts.sqlite')
-      assert.deepEqual(native().inspectWorkStoreLayout(home, work, attempts, dbPath), {
-        ok: true,
-        databaseExists: false,
-      })
-      const validId = '01234567-89ab-cdef-0123-456789abcdef'
-      const attemptDir = join(attempts, validId)
-      mkdirSync(attemptDir, { mode: 0o755 })
-      chmodSync(attemptDir, 0o755)
-      const logFile = join(attemptDir, 'stdout.log')
-      writeFileSync(logFile, 'hi', { mode: 0o644 })
-      chmodSync(logFile, 0o644)
-      const tempResult = join(attemptDir, `result.txt.${validId}.tmp`)
-      writeFileSync(tempResult, 'staging', { mode: 0o644 })
-      chmodSync(tempResult, 0o644)
-      writeFileSync(dbPath, 'db', { mode: 0o600 })
-      assert.deepEqual(native().inspectWorkStoreLayout(home, work, attempts, dbPath), {
-        ok: true,
-        databaseExists: true,
-      })
-      assert.equal(lstatSync(attemptDir).mode & 0o777, 0o700)
-      assert.equal(lstatSync(logFile).mode & 0o777, 0o600)
-      assert.equal(lstatSync(tempResult).mode & 0o777, 0o600)
-      rmSync(tempResult)
-
-      symlinkSync(logFile, tempResult)
-      assert.deepEqual(native().inspectWorkStoreLayout(home, work, attempts, dbPath), {
-        ok: false,
-        kind: 'unsafe-path',
-      })
-      rmSync(tempResult)
-
-      writeFileSync(join(attemptDir, 'result.txt.tmp'), 'bad')
-      assert.deepEqual(native().inspectWorkStoreLayout(home, work, attempts, dbPath), {
-        ok: false,
-        kind: 'unsupported-format',
-      })
-      rmSync(join(attemptDir, 'result.txt.tmp'))
-
-      writeFileSync(join(attemptDir, 'stray.txt'), 'bad')
-      assert.deepEqual(native().inspectWorkStoreLayout(home, work, attempts, dbPath), {
-        ok: false,
-        kind: 'unsupported-format',
-      })
-      rmSync(join(attemptDir, 'stray.txt'))
-
-      symlinkSync(logFile, join(attemptDir, 'stderr.log'))
-      assert.deepEqual(native().inspectWorkStoreLayout(home, work, attempts, dbPath), {
-        ok: false,
-        kind: 'unsafe-path',
-      })
-      rmSync(join(attemptDir, 'stderr.log'))
-
-      rmSync(dbPath)
-      writeFileSync(`${dbPath}-wal`, 'orphan')
-      assert.deepEqual(native().inspectWorkStoreLayout(home, work, attempts, dbPath), {
-        ok: false,
-        kind: 'unsafe-path',
-      })
-      rmSync(`${dbPath}-wal`)
-
-      const symTarget = join(root, 'work-layout-symlink-target')
-      mkdirSync(symTarget, { mode: 0o700 })
-      const symHome = join(root, 'work-layout-symlink-home')
-      symlinkSync(symTarget, symHome)
-      const symLayout = native().inspectWorkStoreLayout(
-        join(symHome, 'nested'),
-        join(symHome, 'nested', 'work'),
-        join(symHome, 'nested', 'work', 'attempts'),
-        join(symHome, 'nested', 'work', 'attempts.sqlite')
-      )
-      assert.equal(symLayout.ok, false)
-      assert.equal(symLayout.kind, 'unsafe-path')
-      assert.equal(existsSync(join(symTarget, 'nested')), false)
-
-      chmodSync(attempts, 0o000)
-      try {
-        const denied = native().inspectWorkStoreLayout(home, work, attempts, dbPath)
-        assert.equal(denied.ok, false)
-        assert.equal(denied.kind, 'error')
-        assert.ok(typeof denied.err === 'number' && denied.err > 0)
-      } finally {
-        chmodSync(attempts, 0o700)
-      }
     }
   )
 
@@ -1458,7 +1166,7 @@ try {
   )
 
   await claim(
-    'scanSessionDirectory and unlinkVerifiedFile enforce uid, symlinks, hardlinks, large headers, and nanosecond mtime identity',
+    'scanSessionDirectory and unlinkVerifiedFiles enforce uid, symlinks, hardlinks, large headers, and nanosecond mtime identity',
     async () => {
       const { native } = await import('../src/core/native.ts')
       const uid = process.getuid?.() ?? 0
@@ -1486,8 +1194,8 @@ try {
       assert.ok(smallRow !== undefined)
       rewriteWithinSameSecond(small, '{"id":"small"}\nrest\n', BigInt(smallRow[4]))
       assert.equal(
-        native().unlinkVerifiedFile(dir, smallRow[0], smallRow[2], smallRow[3], smallRow[4]),
-        false,
+        native().unlinkVerifiedFiles(dir, [[smallRow[0], smallRow[2], smallRow[3], smallRow[4]]]),
+        0,
         'nanosecond mtime change prevents unlink'
       )
       assert.equal(existsSync(small), true)
@@ -1499,50 +1207,35 @@ try {
       const freshSmall = rescanned.get('small.jsonl')
       assert.ok(freshSmall !== undefined)
       assert.equal(
-        native().unlinkVerifiedFile(
-          dir,
-          freshSmall[0],
-          freshSmall[2],
-          freshSmall[3],
-          freshSmall[4]
-        ),
-        true
+        native().unlinkVerifiedFiles(dir, [
+          [freshSmall[0], freshSmall[2], freshSmall[3], freshSmall[4]],
+        ]),
+        1
       )
       assert.equal(existsSync(small), false)
       const dirLink = join(base, 'sessions-link')
       symlinkSync(dir, dirLink)
       const wideRow = rescanned.get('wide.jsonl')
       assert.ok(wideRow !== undefined)
-      assert.equal(
-        native().unlinkVerifiedFile(dirLink, wideRow[0], wideRow[2], wideRow[3], wideRow[4]),
-        false,
-        'symlinked directory prevents unlink'
-      )
       assert.throws(
         () =>
-          native().unlinkVerifiedFile(dir, '../outside.jsonl', wideRow[2], wideRow[3], wideRow[4]),
+          native().unlinkVerifiedFiles(dir, [
+            ['../outside.jsonl', wideRow[2], wideRow[3], wideRow[4]],
+          ]),
         /path separators/
       )
       assert.throws(
         () =>
-          native().unlinkVerifiedFile(
-            dir,
-            wideRow[0],
-            wideRow[2],
-            wideRow[3],
-            `${wideRow[4]}\0junk`
-          ),
+          native().unlinkVerifiedFiles(dir, [
+            [wideRow[0], wideRow[2], wideRow[3], `${wideRow[4]}\0junk`],
+          ]),
         /mtimeNs/
       )
       assert.throws(
         () =>
-          native().unlinkVerifiedFile(
-            dir,
-            wideRow[0],
-            `${'0'.repeat(31)}999`,
-            wideRow[3],
-            wideRow[4]
-          ),
+          native().unlinkVerifiedFiles(dir, [
+            [wideRow[0], `${'0'.repeat(31)}999`, wideRow[3], wideRow[4]],
+          ]),
         /device/
       )
       assert.equal(
@@ -1554,13 +1247,6 @@ try {
         native().unlinkVerifiedFiles(dirLink, [[wideRow[0], wideRow[2], wideRow[3], wideRow[4]]]),
         0,
         'batched unlink rejects symlinked directory'
-      )
-      assert.throws(
-        () =>
-          native().unlinkVerifiedFiles(dir, [
-            ['../outside.jsonl', wideRow[2], wideRow[3], wideRow[4]],
-          ]),
-        /path separators/
       )
       assert.equal(
         native().unlinkVerifiedFiles(dir, [[wideRow[0], wideRow[2], wideRow[3], wideRow[4]]]),
@@ -1647,7 +1333,7 @@ try {
     }
   )
   await claim(
-    'trailing slashes, Unix sockets, dangling symlink ancestors and write-watched vnodes fail closed',
+    'trailing slashes, Unix sockets and dangling symlink ancestors fail closed',
     async () => {
       const { native } = await import('../src/core/native.ts')
       const uid = process.getuid?.() ?? 0
@@ -1677,23 +1363,6 @@ try {
         () => native().inspectWorktreeFiles(`${linkDir}/`, dev, ['state.sqlite'], true, true),
         /Invalid argument/
       )
-
-      const watcher = native().vnodeWatcherCreate()
-      try {
-        assert.equal(native().vnodeWatcherWatch(watcher, 1, `${linkDir}/`, true), false)
-        assert.equal(native().vnodeWatcherWatch(watcher, 2, dbPath, true), false)
-        const protocolPath = join(realDir, 'protocol')
-        writeFileSync(protocolPath, 'v1', { mode: 0o600 })
-        assert.equal(native().vnodeWatcherWatch(watcher, 3, protocolPath, false, false), true)
-        assert.equal(native().vnodeWatcherWatch(watcher, 4, protocolPath, false, true), true)
-        appendFileSync(protocolPath, '-mutated')
-        const dirty = native().vnodeWatcherPoll(watcher)
-        assert.ok(dirty !== null)
-        assert.equal(dirty.includes(4), true)
-        assert.equal(dirty.includes(3), false)
-      } finally {
-        native().vnodeWatcherClose(watcher)
-      }
 
       const socketDir = realpathSync(mkdtempSync('/tmp/dev-sock-'))
       const socketPath = join(socketDir, 's')

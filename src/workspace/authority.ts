@@ -11,7 +11,7 @@ import {
   type WorkspaceGrant,
 } from './domain.ts'
 import {
-  acquireProtocolGate,
+  acquireProtocolGateWithId,
   acquireStructureGate,
   createProtocolLock,
   MOMENTARY_HOLD_WAIT_MS,
@@ -20,8 +20,6 @@ import {
 } from './gates.ts'
 import { authorityPaths, type AuthorityPaths } from './authority-root.ts'
 import type { GitWorkspace } from './git.ts'
-import { gitdirPointer } from './git-env.ts'
-import { MAX_PACKED_REFS_BYTES, readSmallRegularFile } from './git-metadata.ts'
 import { canonicalPath, isWithin } from './paths.ts'
 import {
   RepositoryCatalogSchema,
@@ -29,8 +27,6 @@ import {
   putWorkspace,
   makeWorkspaceRecord,
   matchesGitWorkspace,
-  hasVerifiedConfigStamp,
-  matchesVerifiedConfigStamp,
   getTaskReservedWorkspaces,
   getBinding,
   validateWorkspacePath,
@@ -47,13 +43,11 @@ import {
   BUSY_TIMEOUT_MS,
   encode,
   parseRecord,
-  assertSqliteSafety,
   sqliteBusy,
   rows,
   first,
   statement,
   textField,
-  numberField,
   createPublishedDatabase,
   databaseFile,
   openRecordConnection,
@@ -65,7 +59,6 @@ import {
   cannotEnableWalText,
 } from './sqlite.ts'
 import { errorText } from '../core/error-text.ts'
-import { native } from '../core/native.ts'
 import {
   assertSupportedStorage,
   effectiveUid,
@@ -148,28 +141,12 @@ const createCatalogDatabase = (path: string, namespaceId: WorkspaceId): void => 
   }
 }
 
-const REPOSITORY_ROW =
-  'SELECT id, common_path, object_format, state, provision_id, revision, payload FROM repositories'
+const REPOSITORY_ROW = 'SELECT id, payload FROM repositories'
 const repositoryRow = (db: DatabaseSync, where: string, ...params: string[]): SqlRow | undefined =>
   first(db, `${REPOSITORY_ROW} WHERE ${where}`, ...params)
 
-const parseRepositoryCatalogRow = (row: SqlRow): RepositoryCatalogRecord => {
-  const value = parseRecord(
-    RepositoryCatalogSchema,
-    row.payload,
-    `saved repository ${textField(row, 'id')}`
-  )
-  if (
-    value.id !== textField(row, 'id') ||
-    value.commonPath !== textField(row, 'common_path') ||
-    value.objectFormat !== textField(row, 'object_format') ||
-    value.state !== textField(row, 'state') ||
-    value.provisionId !== textField(row, 'provision_id') ||
-    value.revision !== numberField(row, 'revision')
-  )
-    requireReview(`Saved repository data is inconsistent: ${value.id}`)
-  return value
-}
+const parseRepositoryCatalogRow = (row: SqlRow): RepositoryCatalogRecord =>
+  parseRecord(RepositoryCatalogSchema, row.payload, `saved repository ${String(row.id ?? '')}`)
 const matchesRepository = (record: RepositoryCatalogRecord, repository: GitWorkspace): boolean =>
   record.commonPath === repository.commonPath && record.objectFormat === repository.objectFormat
 const validateRepositoryRecord = (
@@ -183,19 +160,6 @@ const validateRepositoryRecord = (
 }
 
 const RETAINED_SHARDS = 64
-const PROTOCOL_WATCH_KEY = 1
-const CATALOG_WATCH_KEY = 2
-
-const parentDirDevIno = (dir: string): string | undefined => {
-  try {
-    const stat = lstatIfExists(dir)
-    return stat !== undefined && stat.isDirectory() && !stat.isSymbolicLink()
-      ? `${stat.dev}:${stat.ino}`
-      : undefined
-  } catch {
-    return undefined
-  }
-}
 
 const protocolStamp = (path: string): string | undefined => {
   try {
@@ -215,28 +179,16 @@ const protocolStamp = (path: string): string | undefined => {
   }
 }
 
-interface SqliteWatch {
-  readonly watched: boolean
-  readonly parentDevIno: string | undefined
-}
-
 interface ShardConnection extends RecordConnection {
   readonly record: RepositoryCatalogRecord
 }
 interface HeldCatalog extends RecordConnection {
   region: number
-  vnodeWatched: boolean
-  vnodeClean: boolean
-  parentDevIno: string | undefined
   readonly repositories: Map<WorkspaceId, RepositoryCatalogRecord>
 }
 interface HeldShard extends RecordConnection {
   record: RepositoryCatalogRecord
   region: number
-  watchKey: number
-  vnodeWatched: boolean
-  vnodeClean: boolean
-  parentDevIno: string | undefined
 }
 interface HeldHandles {
   catalog: HeldCatalog | undefined
@@ -254,38 +206,6 @@ const repositoryNotRecordedText = (repositoryId: WorkspaceId): string =>
 const savedRepositoryMismatchText = (repositoryId: WorkspaceId): string =>
   `Saved repository does not match Git: ${repositoryId}`
 
-const isCoveredLinkTarget = (
-  rawTarget: string,
-  baseDir: string,
-  expectedCanonical: string
-): boolean => {
-  if (rawTarget === expectedCanonical) return true
-  if (rawTarget.length === 0 || isAbsolute(rawTarget)) return false
-  let sawNormal = false
-  for (const segment of rawTarget.split('/')) {
-    if (segment === '' || segment === '.') return false
-    if (segment === '..') {
-      if (sawNormal) return false
-      continue
-    }
-    sawNormal = true
-  }
-  return resolve(baseDir, rawTarget) === expectedCanonical
-}
-
-const linkFileCoveredByAncestors = (
-  filePath: string,
-  baseDir: string,
-  expectedCanonical: string,
-  isGitFile: boolean
-): boolean => {
-  const file = readSmallRegularFile(filePath, MAX_PACKED_REFS_BYTES)
-  if (file.kind !== 'ok') return false
-  const raw = isGitFile ? gitdirPointer(file.content)?.trim() : file.content.trim()
-  if (raw === undefined) return false
-  return isCoveredLinkTarget(raw, baseDir, expectedCanonical)
-}
-
 const repositoryDatabaseMissingText = (path: string): string =>
   `Repository database is missing: ${path}`
 
@@ -300,16 +220,7 @@ export class WorkspaceAuthority {
   private region = 0
   private namespaceId: WorkspaceId | undefined
   private protocolIdentity: string | undefined
-  private protocolClean = false
   private protocolRelease: GateRelease | undefined
-  private watcherId: number | undefined
-  private nextWatchKey = 3
-  private readonly watchKeyToRepo = new Map<number, WorkspaceId>()
-  private readonly workspaceLinkWatches = new Map<
-    string,
-    { readonly watchKey: number; clean: boolean }
-  >()
-  private readonly watchKeyToWorkspace = new Map<number, string>()
   private initialized = false
   private storageChecked = false
   private closed = false
@@ -317,265 +228,6 @@ export class WorkspaceAuthority {
   constructor(root: string) {
     this.root = canonicalRoot(root)
     this.paths = authorityPaths(this.root)
-  }
-
-  private ensureWatcher(): number | undefined {
-    if (this.watcherId !== undefined) return this.watcherId
-    try {
-      this.watcherId = native().vnodeWatcherCreate()
-      return this.watcherId
-    } catch {
-      return undefined
-    }
-  }
-
-  private unwatchKey(key: number): void {
-    if (this.watcherId !== undefined) {
-      try {
-        native().vnodeWatcherUnwatch(this.watcherId, key)
-      } catch {}
-    }
-    this.watchKeyToRepo.delete(key)
-    this.watchKeyToWorkspace.delete(key)
-  }
-
-  private pollVnodes(): void {
-    if (this.watcherId === undefined) return
-    let dirty: Int32Array | null
-    try {
-      dirty = native().vnodeWatcherPoll(this.watcherId)
-    } catch {
-      this.protocolClean = false
-      if (this.retained.catalog !== undefined) this.retained.catalog.vnodeClean = false
-      for (const shard of this.retained.shards.values()) shard.vnodeClean = false
-      for (const entry of this.workspaceLinkWatches.values()) entry.clean = false
-      this.closeWatcher()
-      return
-    }
-    if (dirty === null) return
-    for (const key of dirty) {
-      if (key === PROTOCOL_WATCH_KEY) this.protocolClean = false
-      else if (key === CATALOG_WATCH_KEY) {
-        if (this.retained.catalog !== undefined) this.retained.catalog.vnodeClean = false
-      } else {
-        const repoId = this.watchKeyToRepo.get(key)
-        if (repoId === undefined) {
-          const wsKey = this.watchKeyToWorkspace.get(key)
-          if (wsKey !== undefined) {
-            const entry = this.workspaceLinkWatches.get(wsKey)
-            if (entry !== undefined) entry.clean = false
-          }
-        } else {
-          const shard = this.retained.shards.get(repoId)
-          if (shard !== undefined) shard.vnodeClean = false
-        }
-      }
-    }
-  }
-
-  private closeWatcher(): void {
-    const watcher = this.watcherId
-    this.watcherId = undefined
-    this.protocolClean = false
-    if (this.retained.catalog !== undefined) {
-      this.retained.catalog.vnodeWatched = false
-      this.retained.catalog.vnodeClean = false
-    }
-    for (const shard of this.retained.shards.values()) {
-      shard.vnodeWatched = false
-      shard.vnodeClean = false
-    }
-    this.watchKeyToRepo.clear()
-    this.workspaceLinkWatches.clear()
-    this.watchKeyToWorkspace.clear()
-    if (watcher !== undefined) {
-      try {
-        native().vnodeWatcherClose(watcher)
-      } catch {}
-    }
-  }
-
-  verifyWorkspaceLinks(record: WorkspaceRecord): boolean {
-    if (this.closed) return false
-    if (!hasVerifiedConfigStamp(record.commonPath, record.objectFormat)) return false
-    this.pollVnodes()
-    const cacheKey = `${record.path}\0${record.commonPath}\0${record.gitAdminPath}\0${record.objectFormat}`
-    const existing = this.workspaceLinkWatches.get(cacheKey)
-    if (existing !== undefined && existing.clean) return true
-
-    const watcher = this.ensureWatcher()
-    if (watcher === undefined) {
-      return matchesVerifiedConfigStamp(
-        record.path,
-        record.commonPath,
-        record.gitAdminPath,
-        record.objectFormat
-      )
-    }
-    let watchKey: number
-    if (existing === undefined) {
-      if (this.workspaceLinkWatches.size >= 16) {
-        const oldest = this.workspaceLinkWatches.entries().next().value
-        if (oldest !== undefined) {
-          this.workspaceLinkWatches.delete(oldest[0])
-          this.unwatchKey(oldest[1].watchKey)
-        }
-      }
-      watchKey = this.nextWatchKey
-      this.nextWatchKey += 1
-    } else {
-      ;({ watchKey } = existing)
-      this.unwatchKey(watchKey)
-    }
-
-    const dotgit = join(record.path, '.git')
-    const sameDotgitAdmin = dotgit === record.gitAdminPath
-    const sameAdminCommon = record.gitAdminPath === record.commonPath
-    const watchTargets: (readonly [string, boolean, boolean])[] = []
-    const seen = new Set<string>()
-    const addTarget = (path: string, isDir: boolean, watchWrite: boolean): void => {
-      if (seen.has(path)) return
-      seen.add(path)
-      watchTargets.push([path, isDir, watchWrite])
-    }
-    const addAncestors = (path: string): void => {
-      let current = path
-      for (;;) {
-        const parent = dirname(current)
-        if (parent === current) break
-        addTarget(current, false, false)
-        current = parent
-      }
-    }
-    addTarget(dotgit, sameAdminCommon && sameDotgitAdmin, !sameDotgitAdmin)
-    if (sameAdminCommon && !sameDotgitAdmin) addTarget(record.gitAdminPath, true, false)
-    addTarget(join(record.gitAdminPath, 'HEAD'), false, false)
-    if (!sameAdminCommon) {
-      addTarget(join(record.gitAdminPath, 'commondir'), false, true)
-      addTarget(join(record.gitAdminPath, 'gitdir'), false, true)
-    }
-    addTarget(join(record.commonPath, 'objects'), false, false)
-    addTarget(join(record.commonPath, 'config'), false, true)
-    addAncestors(record.path)
-    addAncestors(record.gitAdminPath)
-    addAncestors(record.commonPath)
-
-    let allWatched = true
-    try {
-      for (const [targetPath, isDir, watchWrite] of watchTargets) {
-        if (!native().vnodeWatcherWatch(watcher, watchKey, targetPath, isDir, watchWrite)) {
-          allWatched = false
-          break
-        }
-      }
-    } catch {
-      allWatched = false
-    }
-    if (allWatched) {
-      const linksCovered =
-        (sameDotgitAdmin ||
-          linkFileCoveredByAncestors(dotgit, record.path, record.gitAdminPath, true)) &&
-        (sameAdminCommon ||
-          (linkFileCoveredByAncestors(
-            join(record.gitAdminPath, 'commondir'),
-            record.gitAdminPath,
-            record.commonPath,
-            false
-          ) &&
-            linkFileCoveredByAncestors(
-              join(record.gitAdminPath, 'gitdir'),
-              record.gitAdminPath,
-              dotgit,
-              false
-            )))
-      if (!linksCovered) allWatched = false
-    }
-    if (!allWatched) this.unwatchKey(watchKey)
-
-    let valid: boolean
-    try {
-      valid = matchesVerifiedConfigStamp(
-        record.path,
-        record.commonPath,
-        record.gitAdminPath,
-        record.objectFormat
-      )
-    } catch (cause) {
-      if (allWatched) this.unwatchKey(watchKey)
-      this.workspaceLinkWatches.delete(cacheKey)
-      throw cause
-    }
-    if (!valid) {
-      if (allWatched) this.unwatchKey(watchKey)
-      this.workspaceLinkWatches.delete(cacheKey)
-      return false
-    }
-    if (allWatched) {
-      this.watchKeyToWorkspace.set(watchKey, cacheKey)
-      this.workspaceLinkWatches.set(cacheKey, { watchKey, clean: true })
-    } else {
-      this.workspaceLinkWatches.delete(cacheKey)
-    }
-    return true
-  }
-
-  private watchSqliteTarget(key: number, path: string, parentDir: string): SqliteWatch {
-    if (/-(?:wal|shm|journal)$/.test(path))
-      throw new Error(`Refusing to watch SQLite sidecar file: ${path}`)
-    const parentDevIno = parentDirDevIno(parentDir)
-    if (parentDevIno === undefined) return { watched: false, parentDevIno: undefined }
-    const watcher = this.ensureWatcher()
-    if (watcher === undefined) return { watched: false, parentDevIno: undefined }
-    try {
-      const dirWatched = native().vnodeWatcherWatch(watcher, key, parentDir, true)
-      const fileWatched = native().vnodeWatcherWatch(watcher, key, path, false)
-      if (!dirWatched || !fileWatched) {
-        this.unwatchKey(key)
-        return { watched: false, parentDevIno: undefined }
-      }
-      return { watched: true, parentDevIno }
-    } catch {
-      this.unwatchKey(key)
-      return { watched: false, parentDevIno: undefined }
-    }
-  }
-
-  private watchProtocol(): void {
-    if (this.protocolIdentity === undefined) {
-      this.protocolClean = false
-      return
-    }
-    const watcher = this.ensureWatcher()
-    if (watcher === undefined) {
-      this.protocolClean = false
-      return
-    }
-    try {
-      native().vnodeWatcherUnwatch(watcher, PROTOCOL_WATCH_KEY)
-      const dirWatched = native().vnodeWatcherWatch(watcher, PROTOCOL_WATCH_KEY, this.root, true)
-      const fileWatched = native().vnodeWatcherWatch(
-        watcher,
-        PROTOCOL_WATCH_KEY,
-        this.paths.protocol,
-        false,
-        true
-      )
-      if (!dirWatched || !fileWatched) {
-        this.unwatchKey(PROTOCOL_WATCH_KEY)
-        this.protocolClean = false
-        return
-      }
-      privateDirectory(this.root, false)
-      if (protocolStamp(this.paths.protocol) !== this.protocolIdentity) {
-        this.unwatchKey(PROTOCOL_WATCH_KEY)
-        this.protocolClean = false
-        return
-      }
-      this.protocolClean = true
-    } catch {
-      this.unwatchKey(PROTOCOL_WATCH_KEY)
-      this.protocolClean = false
-    }
   }
 
   private checkStorage(): void {
@@ -588,23 +240,15 @@ export class WorkspaceAuthority {
     readonly id: WorkspaceId
     readonly release: GateRelease
   } {
-    const id = validateProtocol(this.paths.protocol)
-    const release = acquireProtocolGate(this.paths.protocol, this.root, id)
+    const { id, release } = acquireProtocolGateWithId(this.paths.protocol, this.root)
     try {
       if (retain) {
         this.holding(held => {
-          const catalog = this.currentCatalog(held, id)
-          if (catalogNamespace(catalog) !== id)
-            requireReview(`Checkout data does not match dev storage at ${this.root}`)
+          this.currentCatalog(held, id)
         })
       } else {
         const catalog = this.openCatalog(id)
-        try {
-          if (catalogNamespace(catalog) !== id)
-            requireReview(`Checkout data does not match dev storage at ${this.root}`)
-        } finally {
-          catalog.close()
-        }
+        catalog.close()
       }
     } catch (cause) {
       release()
@@ -617,7 +261,6 @@ export class WorkspaceAuthority {
     if (this.closed) unavailable(CHECKOUT_SERVICE_CLOSED)
     if (this.initialized) return this.namespaceId ?? requireReview('Dev storage ID is missing')
     this.checkStorage()
-    assertSqliteSafety()
     const rootInfo = lstatIfExists(this.root)
     if (rootInfo === undefined) {
       ensureDirectoryPath(dirname(this.root))
@@ -658,34 +301,21 @@ export class WorkspaceAuthority {
     this.namespaceId = id
     this.protocolRelease = release
     this.initialized = true
-    this.watchProtocol()
     return id
   }
 
   existingNamespaceId(): WorkspaceId | undefined {
     if (this.closed) unavailable(CHECKOUT_SERVICE_CLOSED)
-    this.pollVnodes()
-    if (this.initialized && this.namespaceId !== undefined && this.protocolIdentity !== undefined) {
-      if (this.protocolClean) {
-        this.holding(held => {
-          this.currentCatalog(held)
-        })
-        return this.namespaceId
-      }
-      this.watchProtocol()
-      if (this.protocolClean) {
-        this.holding(held => {
-          this.currentCatalog(held)
-        })
-        return this.namespaceId
-      }
-      if (protocolStamp(this.paths.protocol) === this.protocolIdentity) {
-        privateDirectory(this.root, false)
-        this.holding(held => {
-          this.currentCatalog(held)
-        })
-        return this.namespaceId
-      }
+    if (
+      this.initialized &&
+      this.namespaceId !== undefined &&
+      this.protocolIdentity !== undefined &&
+      protocolStamp(this.paths.protocol) === this.protocolIdentity
+    ) {
+      this.holding(held => {
+        this.currentCatalog(held)
+      })
+      return this.namespaceId
     }
     return this.inspectExisting()
   }
@@ -734,7 +364,6 @@ export class WorkspaceAuthority {
     if (this.holdDepth === 0) {
       this.held = held
       this.region += 1
-      this.pollVnodes()
     }
     this.holdDepth += 1
     const release = (ok: boolean): void => {
@@ -742,7 +371,6 @@ export class WorkspaceAuthority {
       if (this.holdDepth === 0) {
         this.held = undefined
         this.releaseHandles(held, !ok || this.closed)
-        if (this.closed) this.closeWatcher()
       }
     }
     let result: A
@@ -775,7 +403,6 @@ export class WorkspaceAuthority {
         try {
           shard.db.close()
         } catch {}
-        this.unwatchKey(shard.watchKey)
       }
     if (held.shards.size > RETAINED_SHARDS) {
       const leastRecent = [...held.shards]
@@ -786,7 +413,6 @@ export class WorkspaceAuthority {
         try {
           shard.db.close()
         } catch {}
-        this.unwatchKey(shard.watchKey)
       }
     }
     if (held.catalog !== undefined && (all || held.catalog.db.isTransaction)) {
@@ -795,7 +421,6 @@ export class WorkspaceAuthority {
       try {
         db.close()
       } catch {}
-      this.unwatchKey(CATALOG_WATCH_KEY)
     }
   }
 
@@ -810,55 +435,20 @@ export class WorkspaceAuthority {
       try {
         known.db.close()
       } catch {}
-      this.unwatchKey(CATALOG_WATCH_KEY)
     }
-    const watch = this.watchSqliteTarget(CATALOG_WATCH_KEY, this.paths.catalog, this.root)
-    let opened: RecordConnection
-    try {
-      opened = this.openCatalogConnection(expectedId)
-    } catch (cause) {
-      if (watch.watched) this.unwatchKey(CATALOG_WATCH_KEY)
-      throw cause
-    }
-    const watchValid = watch.watched && opened.identity !== undefined
+    const opened = this.openCatalogConnection(expectedId)
     held.catalog = {
       ...opened,
       region: this.region,
-      vnodeWatched: watchValid,
-      vnodeClean: watchValid,
-      parentDevIno: watch.parentDevIno,
       repositories: new Map(),
     }
     return opened.db
   }
 
   private catalogCurrent(known: HeldCatalog): boolean {
-    const wasClean = known.vnodeClean
-    let changed: boolean
-    if (!wasClean && known.vnodeWatched && this.watcherId !== undefined) {
-      this.unwatchKey(CATALOG_WATCH_KEY)
-      const watch = this.watchSqliteTarget(CATALOG_WATCH_KEY, this.paths.catalog, this.root)
-      if (!watch.watched || watch.parentDevIno !== known.parentDevIno) {
-        if (watch.watched) this.unwatchKey(CATALOG_WATCH_KEY)
-        known.vnodeWatched = false
-        known.vnodeClean = false
-        return false
-      }
-      const status = recordConnectionCurrent(known, this.paths.catalog, this.root, false)
-      if (!status.current) {
-        this.unwatchKey(CATALOG_WATCH_KEY)
-        known.vnodeWatched = false
-        known.vnodeClean = false
-        return false
-      }
-      ;({ changed } = status)
-      known.vnodeClean = true
-    } else {
-      const status = recordConnectionCurrent(known, this.paths.catalog, this.root, wasClean)
-      if (!status.current) return false
-      ;({ changed } = status)
-    }
-    if (changed) {
+    const status = recordConnectionCurrent(known, this.paths.catalog)
+    if (!status.current) return false
+    if (status.changed) {
       if (catalogNamespace(known.db) !== this.expectedNamespace())
         requireReview(checkoutRecordsMovedText(this.paths.catalog))
       known.repositories.clear()
@@ -875,7 +465,6 @@ export class WorkspaceAuthority {
     }
     held.shards.delete(repositoryId)
     known.db.close()
-    this.unwatchKey(known.watchKey)
     return undefined
   }
 
@@ -884,33 +473,9 @@ export class WorkspaceAuthority {
     const record = this.readRepository(repositoryId)
     if (record === undefined) return unavailable(repositoryNotRecordedText(repositoryId))
     if (record.state !== 'ready') return false
-    const wasClean = known.vnodeClean
-    let changed: boolean
-    if (!wasClean && known.vnodeWatched && this.watcherId !== undefined) {
-      this.unwatchKey(known.watchKey)
-      const watch = this.watchSqliteTarget(known.watchKey, path, dirname(path))
-      if (!watch.watched || watch.parentDevIno !== known.parentDevIno) {
-        if (watch.watched) this.unwatchKey(known.watchKey)
-        known.vnodeWatched = false
-        known.vnodeClean = false
-        return false
-      }
-      this.watchKeyToRepo.set(known.watchKey, repositoryId)
-      const status = recordConnectionCurrent(known, path, dirname(path), false)
-      if (!status.current) {
-        this.unwatchKey(known.watchKey)
-        known.vnodeWatched = false
-        known.vnodeClean = false
-        return false
-      }
-      ;({ changed } = status)
-      known.vnodeClean = true
-    } else {
-      const status = recordConnectionCurrent(known, path, dirname(path), wasClean)
-      if (!status.current) return false
-      ;({ changed } = status)
-    }
-    if (changed || known.record !== record) {
+    const status = recordConnectionCurrent(known, path)
+    if (!status.current) return false
+    if (status.changed || known.record !== record) {
       this.validateShardMeta(known.db, record)
       known.record = record
     }
@@ -944,35 +509,17 @@ export class WorkspaceAuthority {
         return work(shared.db)
       }
       if (shared === undefined) {
-        const watchKey = this.nextWatchKey
-        this.nextWatchKey += 1
-        const path = this.shardPath(repositoryId)
-        const watch = this.watchSqliteTarget(watchKey, path, dirname(path))
-        let opened: ShardConnection
-        try {
-          opened = this.openShardRecord(repositoryId, create, repository)
-        } catch (cause) {
-          if (watch.watched) this.unwatchKey(watchKey)
-          throw cause
-        }
-        const watchValid =
-          watch.watched && opened.identity !== undefined && opened.record.state === 'ready'
-        if (!watchValid) {
+        const opened = this.openShardRecord(repositoryId, create, repository)
+        if (opened.identity === undefined || opened.record.state !== 'ready') {
           try {
             return work(opened.db)
           } finally {
             opened.db.close()
-            if (watch.watched) this.unwatchKey(watchKey)
           }
         }
-        this.watchKeyToRepo.set(watchKey, repositoryId)
         held.shards.set(repositoryId, {
           ...opened,
           region: this.region,
-          watchKey,
-          vnodeWatched: true,
-          vnodeClean: true,
-          parentDevIno: watch.parentDevIno,
         })
         return work(opened.db)
       }
@@ -1201,13 +748,6 @@ export class WorkspaceAuthority {
     })
   }
 
-  findRepositoryByCommonPath(commonPath: string): RepositoryCatalogRecord | undefined {
-    return this.inCatalog(catalog => {
-      const row = repositoryRow(catalog, 'common_path=?', commonPath)
-      return row === undefined ? undefined : parseRepositoryCatalogRow(row)
-    })
-  }
-
   listRepositories(): readonly {
     readonly id: WorkspaceId
     readonly commonPath: string
@@ -1337,13 +877,7 @@ export class WorkspaceAuthority {
     this.protocolRelease = undefined
     this.closed = true
     try {
-      if (this.held === undefined) {
-        try {
-          this.releaseHandles(this.retained, true)
-        } finally {
-          this.closeWatcher()
-        }
-      }
+      if (this.held === undefined) this.releaseHandles(this.retained, true)
     } finally {
       releaseProtocol?.()
     }
@@ -1467,9 +1001,7 @@ export const validateWorkspace = (
   workspace: WorkspaceRecord,
   observed?: GitWorkspace
 ): GitWorkspace => {
-  const actual = validateWorkspacePath(workspace, observed, record =>
-    authority.verifyWorkspaceLinks(record)
-  )
+  const actual = validateWorkspacePath(workspace, observed)
   if (workspace.origin === 'managed') {
     const base = resolve(authority.paths.worktrees, workspace.repositoryId)
     if (!isWithin(base, workspace.path) || workspace.path === base)
@@ -1483,19 +1015,7 @@ export const validateWorkspaceIdentity = (
   workspace: WorkspaceRecord,
   observed?: GitWorkspaceIdentity
 ): GitWorkspaceIdentity => {
-  let actual: GitWorkspaceIdentity
-  if (observed === undefined && workspace.status === 'ready') {
-    actual = authority.verifyWorkspaceLinks(workspace)
-      ? {
-          path: workspace.path,
-          commonPath: workspace.commonPath,
-          gitAdminPath: workspace.gitAdminPath,
-          objectFormat: workspace.objectFormat,
-        }
-      : validateWorkspacePath(workspace, undefined, () => false)
-  } else {
-    actual = validateWorkspacePathIdentity(workspace, observed)
-  }
+  const actual = validateWorkspacePathIdentity(workspace, observed)
   if (workspace.origin === 'managed') {
     const base = resolve(authority.paths.worktrees, workspace.repositoryId)
     if (!isWithin(base, workspace.path) || workspace.path === base)

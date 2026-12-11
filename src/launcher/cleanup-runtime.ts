@@ -39,29 +39,11 @@ const ActivePayload = Schema.fromJsonString(
 )
 const decodeActivePayload = Schema.decodeUnknownSync(ActivePayload)
 
-const isRegularFileOrMissing = (path: string): boolean => {
-  try {
-    const info = lstatSync(path)
-    return !info.isSymbolicLink() && info.isFile()
-  } catch (cause) {
-    return hasErrorCode(cause, 'ENOENT')
-  }
-}
-
 const readProtectedIfMaintenanceIdle = (dataHome: string): ProtectedReferences | undefined => {
-  const uid = effectiveUid()
-  try {
-    const homeInfo = lstatSync(dataHome)
-    if (homeInfo.isSymbolicLink() || !homeInfo.isDirectory() || homeInfo.uid !== uid)
-      return undefined
-  } catch (cause) {
-    return hasErrorCode(cause, 'ENOENT') ? { sessionIds: [], files: [] } : undefined
-  }
   const workDir = join(dataHome, 'work')
   try {
     const workInfo = lstatSync(workDir)
-    if (workInfo.isSymbolicLink() || !workInfo.isDirectory() || workInfo.uid !== uid)
-      return undefined
+    if (workInfo.isSymbolicLink() || !workInfo.isDirectory()) return undefined
   } catch (cause) {
     return hasErrorCode(cause, 'ENOENT') ? { sessionIds: [], files: [] } : undefined
   }
@@ -72,14 +54,6 @@ const readProtectedIfMaintenanceIdle = (dataHome: string): ProtectedReferences |
     info = lstatSync(dbPath)
   } catch (cause) {
     if (!hasErrorCode(cause, 'ENOENT')) return undefined
-    for (const sidecar of [`${dbPath}-wal`, `${dbPath}-shm`, `${dbPath}-journal`]) {
-      try {
-        lstatSync(sidecar)
-        return undefined
-      } catch (sidecarCause) {
-        if (!hasErrorCode(sidecarCause, 'ENOENT')) return undefined
-      }
-    }
     try {
       const dirInfo = lstatSync(attemptsDir)
       if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory() || readdirSync(attemptsDir).length > 0)
@@ -89,10 +63,7 @@ const readProtectedIfMaintenanceIdle = (dataHome: string): ProtectedReferences |
     }
     return { sessionIds: [], files: [] }
   }
-  if (!info.isFile() || info.isSymbolicLink() || info.uid !== uid) return undefined
-  for (const sidecar of [`${dbPath}-wal`, `${dbPath}-shm`, `${dbPath}-journal`]) {
-    if (!isRegularFileOrMissing(sidecar)) return undefined
-  }
+  if (!info.isFile() || info.isSymbolicLink()) return undefined
   let db: DatabaseSync | undefined
   try {
     db = new DatabaseSync(dbPath, { readOnly: true, timeout: 0, allowExtension: false })

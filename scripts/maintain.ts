@@ -1,5 +1,5 @@
-import { realpathSync } from 'node:fs'
-import { basename, dirname, join, resolve } from 'node:path'
+import { existsSync, realpathSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as NodeRuntime from '@effect/platform-node/NodeRuntime'
 import * as NodeServices from '@effect/platform-node/NodeServices'
@@ -11,9 +11,9 @@ import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
 import * as ChildProcess from 'effect/process/ChildProcess'
 import * as ChildProcessSpawner from 'effect/process/ChildProcessSpawner'
-import { ensureDistBundle, pruneDistBundles } from '../src/core/dist-bundle.ts'
+import { buildDistBundle } from '../src/core/dist-bundle.ts'
 import { errorText } from '../src/core/error-text.ts'
-import { ensureNative } from '../src/core/native.ts'
+import { buildNativeAddon } from './build-addon.ts'
 import { defaultDataHome, sessionDir } from '../src/launcher/preferences.ts'
 import { acquireMaintenance } from '../src/core/runtime-coordination.ts'
 import { readMainHead, recordUpToDateUpdateCheck } from '../src/launcher/update-check.ts'
@@ -67,18 +67,18 @@ const assertPrivateDataProtected = Effect.fnUntraced(
   )
 )
 
-const buildNativeInProcess = Effect.try({
-  try: () => ensureNative(),
+const buildNativeInProcess = Effect.tryPromise({
+  try: () => buildNativeAddon(checkout),
   catch: cause => failed('Cannot build the native addon', cause),
 })
 
 const buildDistInProcess = Effect.tryPromise({
-  try: async () => {
-    const entry = await ensureDistBundle()
-    pruneDistBundles(basename(dirname(entry)))
-    return entry
-  },
+  try: () => buildDistBundle(checkout),
   catch: cause => failed('Cannot build the bundled entrypoints', cause),
+})
+
+const ensureNativeReadyForLock = Effect.gen(function* () {
+  if (!existsSync(join(checkout, '.dev', 'native', 'dev-native.node'))) yield* buildNativeInProcess
 })
 
 const buildArtifactsInProcess = Effect.gen(function* () {
@@ -104,10 +104,18 @@ const setup = Effect.fnUntraced(
     const dataHome = Option.isSome(requestedDataHome)
       ? requestedDataHome.value
       : yield* defaultDataHome
+    const hadNative = existsSync(join(checkout, '.dev', 'native', 'dev-native.node'))
+    const bootstrapNative = hadNative ? undefined : yield* buildNativeInProcess
     yield* acquireMaintenance()
     const pi = yield* resolvePiPackage
     yield* linkPiDeclarations
-    yield* buildArtifactsInProcess
+    if (bootstrapNative === undefined) {
+      yield* buildArtifactsInProcess
+    } else {
+      const distEntry = yield* buildDistInProcess
+      yield* say(`native addon ready at ${bootstrapNative}\n`)
+      yield* say(`bundled entrypoints ready at ${distEntry}\n`)
+    }
     yield* fs.makeDirectory(dataHome, { recursive: true, mode: 0o700 })
     yield* sessionDir(dataHome)
     const observation = {
@@ -140,7 +148,7 @@ const runPostMergeUpdate = Effect.fnUntraced(
     const handle = yield* spawner.spawn(
       ChildProcess.make(process.execPath, args, {
         cwd: checkout,
-        env: { DEV_NATIVE_ADDON: undefined, [UPDATE_HANDOFF_ENV]: '1' },
+        env: { [UPDATE_HANDOFF_ENV]: '1' },
         extendEnv: true,
         stdin: 'ignore',
         stdout: 'inherit',
@@ -157,7 +165,10 @@ const completeUpdate = Effect.fnUntraced(function* (options: {
   readonly reinstalled: boolean
   readonly maintenanceHeld: boolean
 }) {
-  if (!options.maintenanceHeld) yield* acquireMaintenance()
+  if (!options.maintenanceHeld) {
+    yield* ensureNativeReadyForLock
+    yield* acquireMaintenance()
+  }
   if (options.reinstalled) {
     yield* linkPiDeclarations
     yield* say('reinstalled dependencies from the updated package-lock.json\n')
@@ -209,6 +220,7 @@ const finishUpdate = Effect.fnUntraced(
 const update = Effect.fnUntraced(
   function* (options: { readonly remote: string; readonly branch: Option.Option<string> }) {
     const { remote } = options
+    yield* ensureNativeReadyForLock
     yield* acquireMaintenance()
     yield* Effect.mapError(refuseSelectedRelease('update'), reported)
     const { moved, reinstalled } = yield* Effect.scoped(
@@ -412,6 +424,7 @@ const dispatch = Effect.fnUntraced(function* (command: string, args: readonly st
       return yield* profile(args)
     case 'pi-update': {
       yield* withoutArguments('pi:update', args)
+      yield* ensureNativeReadyForLock
       const FetchHttpClient = yield* Effect.promise(() => import('effect/http/FetchHttpClient'))
       return yield* Effect.mapError(runUpgrade, reported).pipe(
         Effect.provide(FetchHttpClient.layer)

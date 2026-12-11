@@ -9,7 +9,6 @@ import * as Semaphore from 'effect/Semaphore'
 import { withCompileCache } from '../core/compile-cache.ts'
 import { errorText } from '../core/error-text.ts'
 import { runtimeEntryUrl } from '../core/installation-root.ts'
-import { withNativeAddon } from '../core/native.ts'
 import {
   asRequestId,
   BOOTSTRAP_BUDGET,
@@ -332,7 +331,7 @@ export const makeOwnerBootstrap = (options: {
         detached: true,
         execArgv: [],
         stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
-        env: withNativeAddon(withCompileCache({ ...process.env, DEV_DATA_HOME: options.dataHome })),
+        env: withCompileCache({ ...process.env, DEV_DATA_HOME: options.dataHome }),
       })
     } catch (cause) {
       resume(Effect.fail(ownerFailure('bootstrap', errorText(cause))))

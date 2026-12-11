@@ -1,5 +1,6 @@
 import childProcess from 'node:child_process'
 import { syncBuiltinESMExports } from 'node:module'
+import sqlite from 'node:sqlite'
 import { isMainThread } from 'node:worker_threads'
 
 const RELEASE_FAULTS = [
@@ -32,11 +33,6 @@ const removesWorktree = (args: readonly string[] | undefined): boolean =>
 const addsWorktree = (args: readonly string[] | undefined): boolean =>
   args !== undefined && args.includes('worktree') && args.includes('add')
 
-const checksAllocationSource = (args: readonly string[] | undefined): boolean =>
-  args !== undefined &&
-  ((args.includes('ls-tree') && args.includes('--name-only')) ||
-    (args.includes('check-attr') && args.some(arg => arg.startsWith('--source='))))
-
 const arm = (fault: ReleaseFault): void => {
   const spawn = childProcess.spawnSync
   if (fault === 'after-git-add') {
@@ -48,10 +44,21 @@ const arm = (fault: ReleaseFault): void => {
     return
   }
   if (fault === 'before-allocation-start') {
-    childProcess.spawnSync = ((command: string, args?: readonly string[], options?: object) =>
-      checksAllocationSource(args)
-        ? crash()
-        : spawn(command, args, options)) as typeof childProcess.spawnSync
+    const originalPrepare = sqlite.DatabaseSync.prototype.prepare
+    sqlite.DatabaseSync.prototype.prepare = function (
+      this: InstanceType<typeof sqlite.DatabaseSync>,
+      sql: string
+    ) {
+      const stmt = originalPrepare.call(this, sql)
+      if (sql.startsWith('UPDATE operations SET kind=?,phase=?')) {
+        const originalRun = stmt.run.bind(stmt)
+        stmt.run = ((...args: readonly unknown[]) => {
+          if (args[0] === 'allocation' && args[1] === 'started') crash()
+          return originalRun(...(args as Parameters<typeof stmt.run>))
+        }) as typeof stmt.run
+      }
+      return stmt
+    }
     return
   }
   if (fault === 'clock-after-git-remove') {

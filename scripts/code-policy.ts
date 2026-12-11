@@ -91,7 +91,6 @@ const EFFECT_BOUNDARY_ALLOWLIST = new Map<string, ReadonlySet<string>>([
     'node:child_process',
     new Set([
       'src/launcher/cleanup-launch.ts',
-      'src/core/native.ts',
       'src/orb/ssh.ts',
       'src/work/pi-child.ts',
       'src/launcher/preferences.ts',
@@ -108,7 +107,6 @@ const EFFECT_BOUNDARY_ALLOWLIST = new Map<string, ReadonlySet<string>>([
     'child_process',
     new Set([
       'src/launcher/cleanup-launch.ts',
-      'src/core/native.ts',
       'src/orb/ssh.ts',
       'src/work/pi-child.ts',
       'src/launcher/preferences.ts',

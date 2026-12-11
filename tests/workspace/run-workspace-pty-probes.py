@@ -103,8 +103,6 @@ PROBES = {
         passed_marker='DEV_REAL_AUTHORITY_PROBE_PASSED ',
         inputs_marker='DEV_REAL_AUTHORITY_INPUTS ',
         actions=(
-            Action('after-refused-allocation', 'DEV_REAL_AUTHORITY_READY_FOR_NEXT_CALL',
-                   '\x15continue after the refused allocation\r'),
             Action('user-bash', 'DEV_REAL_AUTHORITY_READY_FOR_USER_BASH',
                    '\x15!printf user-bash > user.txt\r'),
             Action('reload', 'DEV_REAL_AUTHORITY_READY_FOR_RELOAD', '\x15/reload\r'),
@@ -123,7 +121,7 @@ PROBES = {
         passed_marker='DEV_LAUNCHER_TUI_PROBE_PASSED ',
         inputs_marker='DEV_LAUNCHER_TUI_INPUTS ',
         timeout=240.0,
-        actions=(Action('quit', 'DEV_LAUNCHER_TUI_CLEANUP_READY_FOR_QUIT', '\x15/quit\r', delay=0.08),),
+        actions=QUIT_ACTIONS,
         expect=('✓ 1 checkout released', '✓ 1 worktree removed', 'Exit 0: done.'),
         env=(('LAUNCHER_TUI_CLEANUP', '1'),),
     ),

@@ -1,4 +1,3 @@
-import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import * as Effect from 'effect/Effect'
 import * as Predicate from 'effect/Predicate'
@@ -132,10 +131,10 @@ const loadCodemodeParser = (sourcePath: string): Promise<ParseCodemodeSource> =>
   return pending
 }
 
-export const loadCodemodeOutputLimit = Effect.fnUntraced(function* (packageRoot: string) {
+export const loadCodemodeOutputLimit = (
+  packageRoot: string
+): Effect.Effect<Pi.ExtensionFactory, PiError> => {
   const sourcePath = join(packageRoot, '../pi-codemode/dist/source.js')
-  if (!existsSync(sourcePath))
-    return yield* new PiError({ message: 'Cannot load Pi codemode source parsing' })
   let loadedParser: ParseCodemodeSource | undefined
   const factory: Pi.ExtensionFactory = pi => {
     pi.on('tool_call', event => {
@@ -172,5 +171,5 @@ export const loadCodemodeOutputLimit = Effect.fnUntraced(function* (packageRoot:
         : { content, structuredContent: event.structuredContent }
     })
   }
-  return factory
-})
+  return Effect.succeed(factory)
+}

@@ -1,7 +1,7 @@
 import type { ChildProcess } from 'node:child_process'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { ensureDistBundle } from '../core/dist-bundle.ts'
+import { distEntryPath } from '../core/dist-bundle.ts'
 import { INSTALLATION_ROOT } from '../core/installation-root.ts'
 
 export interface PersonalPaths {
@@ -109,14 +109,19 @@ export const runCli = async (argv: readonly string[]): Promise<void> => {
     await runUpdate(argv.slice(1))
     return
   }
-  let runtimeUrl = './runtime.ts'
+  let runtime: { readonly main: () => void } | undefined
   if (process.env.DEV_NO_DIST !== '1') {
+    const bundledUrl = pathToFileURL(distEntryPath('launcher-runtime', installationRoot)).href
     try {
-      runtimeUrl = pathToFileURL(await ensureDistBundle(installationRoot)).href
-    } catch {
-      runtimeUrl = './runtime.ts'
+      runtime = (await import(bundledUrl)) as { readonly main: () => void }
+    } catch (cause) {
+      const code =
+        typeof cause === 'object' && cause !== null && 'code' in cause ? cause.code : undefined
+      const url =
+        typeof cause === 'object' && cause !== null && 'url' in cause ? cause.url : undefined
+      if (code !== 'ERR_MODULE_NOT_FOUND' || url !== bundledUrl) throw cause
     }
   }
-  const { main } = (await import(runtimeUrl)) as { readonly main: () => void }
-  main()
+  runtime ??= (await import('./runtime.ts')) as { readonly main: () => void }
+  runtime.main()
 }

@@ -1,4 +1,4 @@
-import { lstatSync, readdirSync } from 'node:fs'
+import { lstatSync } from 'node:fs'
 import { join, resolve as resolvePath } from 'node:path'
 import type * as Sqlite from 'node:sqlite'
 import * as Schema from 'effect/Schema'
@@ -72,71 +72,17 @@ export interface WorkExtension {
   readonly close: (reason?: string) => Promise<void>
 }
 
-const isPrivateDir = (path: string, allowMissing: boolean): boolean => {
+export const canDeferWorkStore = (
+  dataHome: string,
+  sessionId: string,
+  freshSession = false
+): boolean => {
+  if (freshSession) return true
+  const dbPath = join(resolvePath(dataHome), 'work', 'attempts.sqlite')
   try {
-    const info = lstatSync(path)
-    return !info.isSymbolicLink() && info.isDirectory() && (info.mode & 0o7777) === 0o700
-  } catch (cause) {
-    return allowMissing && hasErrorCode(cause, 'ENOENT')
-  }
-}
-
-const isSafeSidecarOrMissing = (path: string): boolean => {
-  try {
-    const info = lstatSync(path)
-    return !info.isSymbolicLink() && info.isFile() && (info.mode & 0o7777) === 0o600
+    lstatSync(dbPath)
   } catch (cause) {
     return hasErrorCode(cause, 'ENOENT')
-  }
-}
-
-export const canDeferWorkStore = (dataHome: string, sessionId: string): boolean => {
-  const resolvedHome = resolvePath(dataHome)
-  try {
-    const homeInfo = lstatSync(resolvedHome)
-    if (homeInfo.isSymbolicLink() || !homeInfo.isDirectory()) return false
-  } catch (cause) {
-    return hasErrorCode(cause, 'ENOENT')
-  }
-  const workDir = join(resolvedHome, 'work')
-  try {
-    const workInfo = lstatSync(workDir)
-    if (workInfo.isSymbolicLink() || !workInfo.isDirectory() || (workInfo.mode & 0o7777) !== 0o700)
-      return false
-  } catch (cause) {
-    return hasErrorCode(cause, 'ENOENT')
-  }
-  const dbPath = join(workDir, 'attempts.sqlite')
-  const attemptsDir = join(workDir, 'attempts')
-  let dbInfo
-  try {
-    dbInfo = lstatSync(dbPath)
-  } catch (cause) {
-    if (!hasErrorCode(cause, 'ENOENT')) return false
-    for (const sidecar of [`${dbPath}-wal`, `${dbPath}-shm`, `${dbPath}-journal`]) {
-      try {
-        lstatSync(sidecar)
-        return false
-      } catch (sidecarCause) {
-        if (!hasErrorCode(sidecarCause, 'ENOENT')) return false
-      }
-    }
-    try {
-      const dirInfo = lstatSync(attemptsDir)
-      return (
-        !dirInfo.isSymbolicLink() &&
-        dirInfo.isDirectory() &&
-        (dirInfo.mode & 0o7777) === 0o700 &&
-        readdirSync(attemptsDir).length === 0
-      )
-    } catch (dirCause) {
-      return hasErrorCode(dirCause, 'ENOENT')
-    }
-  }
-  if (dbInfo.isSymbolicLink() || !dbInfo.isFile() || (dbInfo.mode & 0o7777) !== 0o600) return false
-  if (!isPrivateDir(attemptsDir, true)) return false
-  for (const sidecar of [`${dbPath}-wal`, `${dbPath}-shm`, `${dbPath}-journal`]) {
-    if (!isSafeSidecarOrMissing(sidecar)) return false
   }
   let db: Sqlite.DatabaseSync | undefined
   try {
@@ -146,11 +92,7 @@ export const canDeferWorkStore = (dataHome: string, sessionId: string): boolean 
     const row = db
       .prepare('SELECT 1 AS found FROM attempts WHERE session_id = ? LIMIT 1')
       .get(sessionId)
-    if (row !== undefined) return false
-    const integrity = db.prepare('PRAGMA quick_check(1)').get() as
-      | { readonly quick_check?: unknown }
-      | undefined
-    return integrity?.quick_check === 'ok'
+    return row === undefined
   } catch {
     return false
   } finally {
@@ -159,6 +101,17 @@ export const canDeferWorkStore = (dataHome: string, sessionId: string): boolean 
     } catch {}
   }
 }
+
+export const isFreshSession = (sessionManager: {
+  readonly getEntries?: () => readonly unknown[]
+}): boolean =>
+  typeof sessionManager.getEntries === 'function' &&
+  !sessionManager
+    .getEntries()
+    .some(
+      entry =>
+        typeof entry === 'object' && entry !== null && 'type' in entry && entry.type === 'message'
+    )
 
 export const createWorkExtension = (options: WorkExtensionOptions): WorkExtension => {
   const { dataHome, isWorkspaceParked, onReactivationChange = () => undefined } = options
@@ -232,7 +185,13 @@ export const createWorkExtension = (options: WorkExtensionOptions): WorkExtensio
         await loaded.onSessionStart(ctx)
         return
       }
-      if (canDeferWorkStore(dataHome, ctx.sessionManager.getSessionId())) {
+      if (
+        canDeferWorkStore(
+          dataHome,
+          ctx.sessionManager.getSessionId(),
+          isFreshSession(ctx.sessionManager)
+        )
+      ) {
         context = ctx
         batchStart = Date.now()
         return

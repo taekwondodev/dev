@@ -166,6 +166,11 @@ try {
     const installation = ['src', 'tests', 'package.json', '.gitignore']
     for (const path of installation)
       cpSync(join(source, path), join(worktree, path), { recursive: true })
+    mkdirSync(join(worktree, '.dev', 'native'), { recursive: true, mode: 0o700 })
+    cpSync(
+      join(source, '.dev', 'native', 'dev-native.node'),
+      join(worktree, '.dev', 'native', 'dev-native.node')
+    )
     symlinkSync(join(source, 'node_modules'), join(worktree, 'node_modules'))
     const exclude = git(['rev-parse', '--git-path', 'info/exclude'], worktree)
     mkdirSync(dirname(resolve(worktree, exclude)), { recursive: true })
@@ -177,7 +182,7 @@ try {
     git(['merge', '--quiet', '--ff-only', 'delivered-installation'], repo)
     if (containedHistory) {
       dataHome = join(worktree, '.dev')
-      mkdirSync(dataHome, { mode: 0o700 })
+      mkdirSync(dataHome, { recursive: true, mode: 0o700 })
     }
   }
   if (process.env.LAUNCHER_TUI_CLEANUP !== '1')
@@ -303,6 +308,11 @@ try {
       )
     )
     writeFileSync(expiredLog, 'expired output\n')
+    writeFileSync(
+      exitExpired,
+      `${JSON.stringify({ type: 'session', id: 'cleanup-exit', timestamp: '2026-01-01T00:00:00Z', cwd: repo })}\n`
+    )
+    utimesSync(exitExpired, 1, 1)
   }
 
   const driverPath = removeInstallation
@@ -347,30 +357,12 @@ try {
   let exitCleaner: number | undefined
   if (expiredLog !== undefined) {
     await waitFor(
-      () => existsSync(join(cleanupMarkers, 'startup.json')),
-      'launcher did not request startup cleanup'
-    )
-    const pid = JSON.parse(readFileSync(join(cleanupMarkers, 'startup.json'), 'utf8')) as number
-    stoppedCleaners.add(pid)
-    await waitFor(
       () => existsSync(join(cleanupMarkers, 'interactive-ready')),
-      'launcher startup waited for the stopped cleanup process'
+      'launcher did not reach interactive ready'
     )
-    process.kill(pid, 0)
+    assert.equal(existsSync(join(cleanupMarkers, 'startup.json')), false)
     assert.ok(existsSync(startupExpired))
     assert.ok(existsSync(expiredLog))
-    process.kill(pid, 'SIGCONT')
-    stoppedCleaners.delete(pid)
-    await waitFor(
-      () => !existsSync(startupExpired) && !existsSync(expiredLog),
-      'startup cleanup did not delete expired history and owner-authorized attempt logs'
-    )
-    writeFileSync(
-      exitExpired,
-      `${JSON.stringify({ type: 'session', id: 'cleanup-exit', timestamp: '2026-01-01T00:00:00Z', cwd: repo })}\n`
-    )
-    utimesSync(exitExpired, 1, 1)
-    signal('CLEANUP_READY_FOR_QUIT')
     await waitFor(
       () => existsSync(join(cleanupMarkers, 'graceful-exit.json')),
       'launcher did not request graceful-exit cleanup'
@@ -385,17 +377,18 @@ try {
     )
   }
   const exit = await exited
-  if (exitCleaner !== undefined) {
+  if (exitCleaner !== undefined && expiredLog !== undefined) {
+    const expiredLogPath = expiredLog
     process.kill(exitCleaner, 0)
     assert.ok(existsSync(exitExpired), 'cleanup was still unfinished when the launcher exited')
     process.kill(exitCleaner, 'SIGCONT')
     stoppedCleaners.delete(exitCleaner)
     await waitFor(
-      () => !existsSync(exitExpired),
-      'graceful-exit cleanup did not survive the launcher'
+      () => !existsSync(startupExpired) && !existsSync(exitExpired) && !existsSync(expiredLogPath),
+      'graceful-exit cleanup did not delete expired history and owner-authorized attempt logs after launcher exit'
     )
     await claim(
-      'real launcher startup and graceful exit do not wait for cleanup, which maintains attempt logs and survives exit',
+      'real launcher skips startup cleanup and graceful exit does not wait for cleanup, which maintains attempt logs and survives exit',
       () => {
         assert.equal(exit.signal, null)
         assert.equal(exit.code, 0)

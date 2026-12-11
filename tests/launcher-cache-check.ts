@@ -1,19 +1,22 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import * as Schema from 'effect/Schema'
 import { CLEANUP_STAMP_FILE } from '../src/launcher/cleanup-launch.ts'
-import { distSourceDigest, ensureDistBundle } from '../src/core/dist-bundle.ts'
+import { buildDistBundle, distEntryPath } from '../src/core/dist-bundle.ts'
 
 const decodeInherited = Schema.decodeUnknownSync(
   Schema.fromJsonString(
@@ -130,39 +133,32 @@ try {
       recursive: true,
     }).length > 1
   )
-  const digestRoot = join(sandbox, 'digest-root')
-  mkdirSync(join(digestRoot, 'src', 'work'), { recursive: true })
-  mkdirSync(join(digestRoot, 'src', 'orb'), { recursive: true })
-  writeFileSync(join(digestRoot, 'package.json'), '{"name":"dev-digest-check"}\n')
-  writeFileSync(join(digestRoot, 'src', 'launcher.ts'), 'export const a = 1\n')
-  writeFileSync(join(digestRoot, 'src', 'work', 'nested.ts'), 'export const b = 1\n')
-  writeFileSync(join(digestRoot, 'src', 'orb', 'session.ts'), 'export const orb = 1\n')
-  const digestBefore = distSourceDigest(digestRoot)
-  writeFileSync(join(digestRoot, 'src', 'work', 'nested.ts'), 'export const b = 222\n')
-  const afterWorkEdit = distSourceDigest(digestRoot)
-  assert.notEqual(
-    afterWorkEdit,
-    digestBefore,
-    'distSourceDigest reflects changes in nested src/ subdirectories'
-  )
-  writeFileSync(join(digestRoot, 'src', 'orb', 'session.ts'), 'export const orb = 200\n')
-  assert.notEqual(
-    distSourceDigest(digestRoot),
-    afterWorkEdit,
-    'distSourceDigest includes nested src/orb/*.ts changes'
-  )
-  const builtDist = await ensureDistBundle()
-  assert.ok(existsSync(builtDist), 'ensureDistBundle built the launcher runtime bundle')
+  const repoRoot = fileURLToPath(new URL('..', import.meta.url))
+  const isolatedRoot = join(sandbox, 'dist-fixture')
+  mkdirSync(join(isolatedRoot, '.dev'), { recursive: true })
+  symlinkSync(join(repoRoot, 'src'), join(isolatedRoot, 'src'))
+  symlinkSync(join(repoRoot, 'package.json'), join(isolatedRoot, 'package.json'))
+  symlinkSync(join(repoRoot, 'node_modules'), join(isolatedRoot, 'node_modules'))
+  symlinkSync(join(repoRoot, '.dev', 'native'), join(isolatedRoot, '.dev', 'native'))
+  const builtDist = await buildDistBundle(isolatedRoot)
+  assert.equal(builtDist, distEntryPath('launcher-runtime', isolatedRoot))
+  assert.ok(existsSync(builtDist), 'buildDistBundle built the launcher runtime bundle')
   const builtStat = statSync(builtDist, { bigint: true })
-  assert.equal(
-    await ensureDistBundle(),
-    builtDist,
-    'ensureDistBundle reuses the cached bundle when sources are unchanged'
-  )
-  assert.equal(
+  const [rebuiltA, rebuiltB] = await Promise.all([
+    buildDistBundle(isolatedRoot),
+    buildDistBundle(isolatedRoot),
+  ])
+  assert.equal(rebuiltA, builtDist, 'buildDistBundle publishes to the fixed .dev/dist path')
+  assert.equal(rebuiltB, builtDist, 'concurrent buildDistBundle calls converge on the fixed path')
+  assert.notEqual(
     statSync(builtDist, { bigint: true }).ino,
     builtStat.ino,
-    'second ensureDistBundle call did not rebuild or replace the cached bundle'
+    'buildDistBundle replaces the fixed .dev/dist bundle on rebuild'
+  )
+  assert.equal(
+    readdirSync(join(isolatedRoot, '.dev')).filter(entry => entry.startsWith('.dist-')).length,
+    0,
+    'buildDistBundle leaves no temporary staging directories behind'
   )
   const distDir = join(builtDist, '..')
   const ownerBoot = spawnSync(process.execPath, [join(distDir, 'web-browser-owner.mjs')], {
@@ -175,6 +171,74 @@ try {
     /must be forked with an IPC channel/,
     'bundled web-browser-owner.mjs executes serveBrowserOwner instead of exiting silently'
   )
+
+  const cliFixture = join(sandbox, 'cli-fallback')
+  mkdirSync(join(cliFixture, 'src', 'launcher'), { recursive: true })
+  mkdirSync(join(cliFixture, 'src', 'core'), { recursive: true })
+  cpSync(join(repoRoot, 'src', 'launcher', 'cli.ts'), join(cliFixture, 'src', 'launcher', 'cli.ts'))
+  cpSync(
+    join(repoRoot, 'src', 'core', 'dist-bundle.ts'),
+    join(cliFixture, 'src', 'core', 'dist-bundle.ts')
+  )
+  cpSync(
+    join(repoRoot, 'src', 'core', 'installation-root.ts'),
+    join(cliFixture, 'src', 'core', 'installation-root.ts')
+  )
+  writeFileSync(
+    join(cliFixture, 'src', 'launcher', 'runtime.ts'),
+    "export const main = (): void => { process.stdout.write('SOURCE_RUNTIME\\n') }\n"
+  )
+  const runCliFixture = (env: NodeJS.ProcessEnv = {}) =>
+    spawnSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `const { runCli } = await import(${JSON.stringify(join(cliFixture, 'src', 'launcher', 'cli.ts'))}); await runCli(['--cwd', '.'])`,
+      ],
+      { encoding: 'utf8', env: { ...process.env, DEV_NO_DIST: undefined, ...env }, timeout: 15_000 }
+    )
+
+  const missingBundleRun = runCliFixture()
+  assert.equal(missingBundleRun.status, 0, missingBundleRun.stderr)
+  assert.equal(
+    missingBundleRun.stdout.trim(),
+    'SOURCE_RUNTIME',
+    'missing .dev/dist/launcher-runtime.mjs falls back to ./runtime.ts'
+  )
+
+  mkdirSync(join(cliFixture, '.dev', 'dist'), { recursive: true })
+  writeFileSync(
+    join(cliFixture, '.dev', 'dist', 'launcher-runtime.mjs'),
+    "export const main = () => { process.stdout.write('BUNDLED_RUNTIME\\n') }\n"
+  )
+  const bundledRun = runCliFixture()
+  assert.equal(bundledRun.status, 0, bundledRun.stderr)
+  assert.equal(
+    bundledRun.stdout.trim(),
+    'BUNDLED_RUNTIME',
+    'normal launch loads fixed .dev/dist/launcher-runtime.mjs'
+  )
+
+  const noDistRun = runCliFixture({ DEV_NO_DIST: '1' })
+  assert.equal(noDistRun.status, 0, noDistRun.stderr)
+  assert.equal(
+    noDistRun.stdout.trim(),
+    'SOURCE_RUNTIME',
+    'DEV_NO_DIST=1 bypasses .dev/dist and loads ./runtime.ts'
+  )
+
+  writeFileSync(
+    join(cliFixture, '.dev', 'dist', 'launcher-runtime.mjs'),
+    "import './missing-chunk.mjs'\nexport const main = () => {}\n"
+  )
+  const brokenChunkRun = runCliFixture()
+  assert.notEqual(
+    brokenChunkRun.status,
+    0,
+    'broken .dev/dist/launcher-runtime.mjs with missing chunk fails instead of falling back'
+  )
+  assert.match(brokenChunkRun.stderr, /missing-chunk\.mjs/)
   for (const [webModule, forbidden] of [
     [
       './src/web/reader.ts',

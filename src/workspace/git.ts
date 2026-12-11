@@ -1,6 +1,5 @@
 import { existsSync, lstatSync, realpathSync, type BigIntStats } from 'node:fs'
 import { execFile, spawnSync, type SpawnSyncReturns } from 'node:child_process'
-import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
@@ -31,6 +30,7 @@ import {
   BRANCH_PREFIX,
   MAX_PACKED_REFS_BYTES,
   readDirectHead,
+  readDirectHeadCommit,
   readSmallRegularFile,
   resolveDirectBranchRef,
   resolveGitDirs,
@@ -216,124 +216,6 @@ export const gitResultAsync = async (
 const gitAsync = async (cwd: string, args: readonly string[], input?: string): Promise<string> =>
   succeeded(args, await gitResultAsync(cwd, args, input))
 
-interface StampedProbeEntry {
-  readonly dev: bigint
-  readonly ino: bigint
-  readonly size: bigint
-  readonly mtimeNs: bigint
-  readonly ctimeNs: bigint
-  readonly result: boolean
-}
-
-const MAX_STAMPED_FILE_PROBES = 128
-const stampedFileProbes = new Map<string, StampedProbeEntry>()
-
-const probeRegularFileStamped = (
-  kind: 'attr' | 'non-diff' | 'config',
-  path: string,
-  inspect: (content: string) => boolean
-): boolean => {
-  let info: BigIntStats
-  try {
-    info = lstatSync(path, { bigint: true })
-  } catch (cause) {
-    if (typeof cause === 'object' && cause !== null && 'code' in cause && cause.code === 'ENOENT')
-      return false
-    return true
-  }
-  if (!info.isFile() || info.isSymbolicLink() || info.size > BigInt(MAX_PACKED_REFS_BYTES))
-    return true
-  const cacheKey = `${kind}\0${path}`
-  const cached = stampedFileProbes.get(cacheKey)
-  if (
-    cached !== undefined &&
-    cached.dev === info.dev &&
-    cached.ino === info.ino &&
-    cached.size === info.size &&
-    cached.mtimeNs === info.mtimeNs &&
-    cached.ctimeNs === info.ctimeNs
-  )
-    return cached.result
-  const file = readSmallRegularFile(path, MAX_PACKED_REFS_BYTES)
-  if (file.kind === 'missing') return false
-  if (file.kind === 'unsafe') return true
-  const result = inspect(file.content)
-  if (stampedFileProbes.size >= MAX_STAMPED_FILE_PROBES) stampedFileProbes.clear()
-  stampedFileProbes.set(cacheKey, {
-    dev: info.dev,
-    ino: info.ino,
-    size: info.size,
-    mtimeNs: info.mtimeNs,
-    ctimeNs: info.ctimeNs,
-    result,
-  })
-  return result
-}
-
-const fileHasAttributeRules = (path: string): boolean =>
-  probeRegularFileStamped('attr', path, content => {
-    for (const rawLine of content.split('\n')) {
-      const line = rawLine.trim()
-      if (line.length > 0 && !line.startsWith('#')) return true
-    }
-    return false
-  })
-
-const fileHasNonDiffAttributeRules = (path: string): boolean =>
-  probeRegularFileStamped('non-diff', path, content => {
-    for (const rawLine of content.split('\n')) {
-      const line = rawLine.trim()
-      if (line.length === 0 || line.startsWith('#')) continue
-      if (!/^\S+(?:\s+diff=\S+)+$/.test(line)) return true
-    }
-    return false
-  })
-
-const configMayReferenceAttributes = (path: string): boolean =>
-  probeRegularFileStamped('config', path, content =>
-    /attributesfile|\[include|worktreeconfig/i.test(content)
-  )
-
-const hasExternalGitAttributes = (commonPath: string): boolean => {
-  if (
-    process.env.GIT_CONFIG !== undefined ||
-    process.env.GIT_CONFIG_GLOBAL !== undefined ||
-    process.env.GIT_CONFIG_SYSTEM !== undefined
-  )
-    return true
-  if (fileHasAttributeRules(join(commonPath, 'info', 'attributes'))) return true
-  if (configMayReferenceAttributes(join(commonPath, 'config'))) return true
-  const executable = gitExecutable()
-  const resolvedBin = executable === PATH_GIT ? selectedInEveryDirectory(PATH_GIT) : executable
-  if (resolvedBin === undefined || resolvedBin === XCRUN_LAUNCHER.git) return true
-  const prefixDir = resolve(dirname(resolvedBin), '..')
-  const prefixEtc = join(prefixDir, 'etc')
-  const prefixShare = join(prefixDir, 'share', 'git-core')
-  const home = process.env.HOME || homedir()
-  const rawXdg = process.env.XDG_CONFIG_HOME
-  const xdgConfig = rawXdg !== undefined && isAbsolute(rawXdg) ? rawXdg : join(home, '.config')
-  const attributeFiles = [
-    join(xdgConfig, 'git', 'attributes'),
-    '/etc/gitattributes',
-    join(prefixEtc, 'gitattributes'),
-  ]
-  for (const path of attributeFiles) {
-    if (fileHasAttributeRules(path)) return true
-  }
-  if (fileHasNonDiffAttributeRules(join(prefixShare, 'gitattributes'))) return true
-  const configFiles = [
-    join(home, '.gitconfig'),
-    join(xdgConfig, 'git', 'config'),
-    '/etc/gitconfig',
-    join(prefixEtc, 'gitconfig'),
-    join(prefixShare, 'gitconfig'),
-  ]
-  for (const path of configFiles) {
-    if (configMayReferenceAttributes(path)) return true
-  }
-  return false
-}
-
 const identityResult = (cwd: string, args: readonly string[]): GitResult => gitResult(cwd, args)
 
 const gitSubcommand = (args: readonly string[]): string => {
@@ -390,8 +272,53 @@ const assertRealDirectory = (path: string): void => {
     requireReview(`Checkout path is not a real directory: ${path}`)
 }
 
+const NON_STANDARD_GIT_CONFIG =
+  /\b(?:include|includeif|objectformat|refstorage|worktree|worktreeconfig)\b|\bbare\b(?!\s*=\s*false\b)/i
+
+const tryDescribeCheckoutDirect = (cwd: string): GitWorkspace | undefined => {
+  let current: string
+  try {
+    current = realpathSync.native(cwd)
+    if (!lstatSync(current).isDirectory()) return undefined
+  } catch {
+    return undefined
+  }
+  const segments = current.split('/')
+  if (segments.includes('.git')) return undefined
+
+  let dir = current
+  for (;;) {
+    const dotGit = join(dir, '.git')
+    if (existsSync(dotGit)) {
+      const dirs = resolveGitDirs(dir)
+      if (dirs === undefined) return undefined
+      const configFile = readSmallRegularFile(join(dirs.commonPath, 'config'))
+      if (configFile.kind !== 'ok' || NON_STANDARD_GIT_CONFIG.test(configFile.content))
+        return undefined
+      const head = readDirectHeadCommit(dir, dirs.gitAdminPath, dirs.commonPath)
+      if (head === undefined || head.length !== 40) return undefined
+      if (dir.includes('\n') || dirs.commonPath.includes('\n') || dirs.gitAdminPath.includes('\n'))
+        return undefined
+      const workspace = decodeGitWorkspace({
+        path: dir,
+        commonPath: dirs.commonPath,
+        gitAdminPath: dirs.gitAdminPath,
+        objectFormat: 'sha1',
+        head,
+      })
+      return Option.isSome(workspace) ? workspace.value : undefined
+    }
+    if (existsSync(join(dir, 'HEAD')) && existsSync(join(dir, 'objects'))) return undefined
+    const parent = dirname(dir)
+    if (parent === dir) return undefined
+    dir = parent
+  }
+}
+
 export const canonicalGitWorkspace = (cwd: string): GitWorkspace => {
   if (!isAbsolute(cwd)) throw gitBlocked(`Checkout cwd must be absolute: ${cwd}`)
+  const direct = tryDescribeCheckoutDirect(cwd)
+  if (direct !== undefined) return direct
   const { lines: described, head } = describeCheckout(cwd)
   const [toplevel, commonValue, adminValue, objectFormat] = described
   if (
@@ -448,37 +375,6 @@ export const pinnedCommit = (
   return start.commit
 }
 
-const MAX_CLEAN_COMMIT_TREES = 256
-const cleanCommitTrees = new Set<string>()
-
-export const assertManagedCheckoutSupported = (source: GitWorkspace, commit: string): void => {
-  const treeKey = `${source.commonPath}\0${commit}`
-  if (cleanCommitTrees.has(treeKey) && !hasExternalGitAttributes(source.commonPath)) return
-  const trackedPaths = git(source.path, ['ls-tree', '-r', '--name-only', '-z', commit])
-  if (trackedPaths.length === 0) return
-  const hasTreeAttributes =
-    trackedPaths.startsWith('.gitattributes\0') ||
-    trackedPaths.includes('\0.gitattributes\0') ||
-    trackedPaths.includes('/.gitattributes\0')
-  if (!hasTreeAttributes) {
-    if (cleanCommitTrees.size >= MAX_CLEAN_COMMIT_TREES) cleanCommitTrees.clear()
-    cleanCommitTrees.add(treeKey)
-    if (!hasExternalGitAttributes(source.commonPath)) return
-  }
-  const attributes = git(
-    source.path,
-    ['check-attr', `--source=${commit}`, '--stdin', '-z', 'filter'],
-    trackedPaths
-  ).split('\0')
-  attributes.pop()
-  if (
-    attributes.some(
-      (value, index) => index % 3 === 2 && value !== 'unspecified' && value !== 'unset'
-    )
-  )
-    throw gitBlocked('Dev will not create a worktree that would run Git checkout filters')
-}
-
 const failureText = (result: Pick<GitResult, 'stderr' | 'status'>): string =>
   result.stderr.trim() || `exit ${result.status ?? 'signal'}`
 
@@ -529,80 +425,6 @@ export const indexPaths = (checkout: string, options?: IndexPathsOptions): reado
     paths.add(entry.startsWith('160000 ') ? `${path}/` : path)
   }
   return [...paths]
-}
-
-const uniqueAncestorDirectories = (
-  paths: readonly string[],
-  limit: number
-): readonly string[] | undefined => {
-  const dirs = new Set<string>([''])
-  for (const rawPath of paths) {
-    const path = rawPath.endsWith('/') ? rawPath.slice(0, -1) : rawPath
-    let slash = path.lastIndexOf('/')
-    while (slash !== -1) {
-      const dir = path.slice(0, slash)
-      if (dirs.has(dir)) break
-      dirs.add(dir)
-      if (dirs.size > limit) return undefined
-      slash = dir.lastIndexOf('/')
-    }
-  }
-  return [...dirs]
-}
-
-const MAX_FAST_ATTR_DIRS = 256
-
-export const assertUnfilteredIndex = (
-  checkout: string,
-  paths: readonly string[],
-  commonPath?: string
-): void => {
-  if (paths.length === 0) return
-  const hasIndexedAttributes = paths.some(
-    path => path === '.gitattributes' || path.endsWith('/.gitattributes')
-  )
-  const resolvedCommon = hasIndexedAttributes
-    ? undefined
-    : (commonPath ?? resolveGitDirs(checkout)?.commonPath)
-  if (resolvedCommon !== undefined && !hasExternalGitAttributes(resolvedCommon)) {
-    const dirs = uniqueAncestorDirectories(paths, MAX_FAST_ATTR_DIRS)
-    if (dirs !== undefined) {
-      let foundAttributesFile = false
-      for (const dir of dirs) {
-        const candidate =
-          dir.length === 0
-            ? join(checkout, '.gitattributes')
-            : join(checkout, dir, '.gitattributes')
-        try {
-          lstatSync(candidate)
-          foundAttributesFile = true
-          break
-        } catch (cause) {
-          if (!(
-            typeof cause === 'object' &&
-            cause !== null &&
-            'code' in cause &&
-            cause.code === 'ENOENT'
-          )) {
-            foundAttributesFile = true
-            break
-          }
-        }
-      }
-      if (!foundAttributesFile) return
-    }
-  }
-  const attributes = git(
-    checkout,
-    ['check-attr', '--stdin', '-z', 'filter'],
-    paths.map(path => `${path}\0`).join('')
-  ).split('\0')
-  if (
-    attributes.some(
-      (value, index) => index % 3 === 2 && value !== 'unspecified' && value !== 'unset'
-    )
-  )
-    throw gitBlocked('Tracked files use Git checkout filters, which dev does not run')
 }
 
 export interface WorktreeStatus {
@@ -1167,8 +989,6 @@ const verifyCreatedWorktreeFast = (
   const resolvedDest = resolve(destination)
   const dirs = resolveGitDirs(resolvedDest)
   if (dirs === undefined || dirs.commonPath !== source.commonPath) return undefined
-  if (native().verifyGitWorkspaceLinks(resolvedDest, source.commonPath, dirs.gitAdminPath) === null)
-    return undefined
   const directHead = readDirectHead(dirs.gitAdminPath)
   if (directHead === undefined) return undefined
   const gitWorkspace: GitWorkspace = {
