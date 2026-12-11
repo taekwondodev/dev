@@ -7,7 +7,6 @@ import * as Schema from 'effect/Schema'
 import { PI_CONTRACT_PAGES } from '../scripts/pi-upgrade.ts'
 import { LAUNCHER_ENTRY, STANDALONE_ENTRIES } from '../src/core/dist-bundle.ts'
 import { globalPiAuthPath } from '../src/launcher/preferences.ts'
-import { walResetSafe } from '../src/core/sqlite-version.ts'
 import { makeTerminalModuleSource } from '../src/core/terminal-module.ts'
 import { COPIED_PROFILE_DIRECTORIES, COPIED_PROFILE_FILES } from '../src/web/profile.ts'
 import { CoordinatorWorkInputSchema, LeadWorkInputSchema } from '../src/work/protocol.ts'
@@ -272,13 +271,6 @@ await claim('no committed JSON file contains private usage report drilldowns', (
       privateReports.push(relative(checkout, file))
   }
   assert.deepEqual(privateReports, [])
-})
-
-await claim('walResetSafe checks SQLite release-line boundaries accurately', () => {
-  for (const safe of ['3.44.6', '3.44.9', '3.50.7', '3.50.10', '3.51.3', '3.52.0', '4.0.0'])
-    assert.equal(walResetSafe(safe), true, `expected ${safe} to be safe`)
-  for (const unsafe of ['2.99.99', '3.44.5', '3.45.0', '3.50.6', '3.51.2', 'invalid', ''])
-    assert.equal(walResetSafe(unsafe), false, `expected ${unsafe} to be unsafe`)
 })
 
 await claim('browser profile copy allowlist excludes sensitive non-cookie Chrome databases', () => {

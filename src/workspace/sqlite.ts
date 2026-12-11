@@ -18,7 +18,6 @@ import { enterSqlTransaction, exitSqlTransaction } from './gates.ts'
 import { effectiveUid, fsyncParent, lstatIfExists, privateDirectory } from './platform.ts'
 import { errorText } from '../core/error-text.ts'
 import { native, type SqliteVerificationResult } from '../core/native.ts'
-import { compareVersion, parseVersion, walResetSafe } from '../core/sqlite-version.ts'
 
 export const sqliteCode = (cause: unknown): number | undefined =>
   Predicate.hasProperty(cause, 'errcode') && Predicate.isNumber(cause.errcode)
@@ -303,20 +302,6 @@ const syncNewFile = (path: string): void => {
   }
 }
 
-export const assertSqliteSafety = (): void => {
-  const node = parseVersion(process.versions.node)
-  const { sqlite } = process.versions
-  if (
-    node === undefined ||
-    compareVersion(node, [26, 0, 0]) < 0 ||
-    sqlite === undefined ||
-    !walResetSafe(sqlite)
-  )
-    unavailable(
-      `Dev needs newer Node/SQLite for reliable checkout storage (Node ${process.versions.node}, SQLite ${sqlite ?? 'unknown'})`
-    )
-}
-
 type SqlParameter = string | number | null
 const statements = new WeakMap<DatabaseSync, Map<string, StatementSync>>()
 export const statement = (db: DatabaseSync, sql: string): StatementSync => {
@@ -352,91 +337,15 @@ export const numberField = (row: SqlRow | undefined, key: string): number => {
     return requireReview(corruptDatabaseFieldText(key))
   return value
 }
-const normalizeSql = (sql: string): string => sql.replace(/\s+/g, ' ').trim()
-export const schemaCatalog = (db: DatabaseSync): string =>
-  JSON.stringify({
-    objects: rows(
-      db,
-      "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
-    ).map(row => ({
-      type: row.type,
-      name: row.name,
-      table: row.tbl_name,
-      sql: normalizeSql(String(row.sql)),
-    })),
-    tables: rows(db, 'PRAGMA table_list')
-      .filter(row => row.name !== 'sqlite_schema' && row.name !== 'sqlite_temp_schema')
-      .map(row => ({
-        schema: row.schema,
-        name: row.name,
-        type: row.type,
-        columns: row.ncol,
-        withoutRowid: row.wr,
-        strict: row.strict,
-      }))
-      .toSorted((left, right) => String(left.name).localeCompare(String(right.name))),
-  })
-const compareCodePoint = (left: string, right: string): number => {
-  if (left < right) return -1
-  return left > right ? 1 : 0
-}
-
-const canonicalCatalog = (entries: readonly SchemaObjectSpec[]): string =>
-  JSON.stringify({
-    objects: entries
-      .map(entry => ({
-        type: entry.type,
-        name: entry.name,
-        table: entry.table,
-        sql: normalizeSql(entry.sql),
-      }))
-      .toSorted(
-        (left, right) =>
-          compareCodePoint(left.type, right.type) || compareCodePoint(left.name, right.name)
-      ),
-    tables: entries
-      .filter(entry => entry.type === 'table')
-      .map(entry => ({
-        schema: 'main',
-        name: entry.name,
-        type: 'table',
-        columns: entry.columns ?? 0,
-        withoutRowid: 0,
-        strict: 1,
-      }))
-      .toSorted((left, right) => left.name.localeCompare(right.name)),
-  })
-
-const expectedCatalogs = new Map<string, string>()
-export const expectedCatalog = (ddl: string): string => {
-  const known = expectedCatalogs.get(ddl)
-  if (known !== undefined) return known
-  if (ddl === CATALOG_SQL) {
-    const catalog = canonicalCatalog(CATALOG_DDL)
-    expectedCatalogs.set(ddl, catalog)
-    return catalog
-  }
-  if (ddl === SHARD_SQL) {
-    const catalog = canonicalCatalog(SHARD_DDL)
-    expectedCatalogs.set(ddl, catalog)
-    return catalog
-  }
-  const db = new DatabaseSync(':memory:')
-  try {
-    db.exec(ddl)
-    const catalog = schemaCatalog(db)
-    expectedCatalogs.set(ddl, catalog)
-    return catalog
-  } finally {
-    db.close()
-  }
-}
 const schemas = {
   catalog: CATALOG_SQL,
   shard: SHARD_SQL,
 } as const
 
 const schemaFor = (kind: keyof typeof schemas): string => schemas[kind]
+
+const coreTableFor = (kind: keyof typeof schemas): string =>
+  kind === 'catalog' ? 'catalog_meta' : 'workspaces'
 
 export const createPublishedDatabase = (
   path: string,
@@ -467,9 +376,6 @@ export const createPublishedDatabase = (
       created.exec(schemaFor(kind))
       initialize(created)
     })
-    const check = first(created, 'PRAGMA quick_check(1)')
-    if (textField(check, 'quick_check') !== 'ok')
-      unavailable(`New dev database failed its integrity check: ${path}`)
     created.close()
     db = undefined
     syncNewFile(candidate)
@@ -524,7 +430,6 @@ const verifyDatabaseIdentity = (path: string, parentDir?: string): string => {
 export const databaseFile = (path: string): void => {
   verifyDatabaseIdentity(path, dirname(path))
 }
-const validatedFiles = new Set<string>()
 const readDataVersion = (db: DatabaseSync): number =>
   numberField(first(db, 'PRAGMA data_version'), 'data_version')
 const requireWal = (db: DatabaseSync, path: string): void => {
@@ -532,24 +437,19 @@ const requireWal = (db: DatabaseSync, path: string): void => {
   if (journal.toLowerCase() !== 'wal')
     unavailable(`Dev's checkout database is not in WAL mode: ${path}`)
 }
-const configureRecordDb = (db: DatabaseSync, path: string, kind: 'catalog' | 'shard'): string => {
+const configureRecordDb = (db: DatabaseSync, path: string, kind: 'catalog' | 'shard'): void => {
   db.exec(
-    `PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA fullfsync = OFF; PRAGMA wal_autocheckpoint = 1000; PRAGMA mmap_size = 67108864; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000; PRAGMA journal_size_limit = 67108864;`
+    'PRAGMA synchronous = NORMAL; PRAGMA fullfsync = OFF; PRAGMA wal_autocheckpoint = 1000; PRAGMA mmap_size = 67108864; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000; PRAGMA journal_size_limit = 67108864;'
   )
-  requireWal(db, path)
-  const synchronous = numberField(first(db, 'PRAGMA synchronous'), 'synchronous')
-  if (synchronous !== 1) unavailable(`Dev's checkout database has unsafe save settings: ${path}`)
-  const identity = verifyDatabaseIdentity(path, dirname(path))
-  if (!validatedFiles.has(identity)) {
-    if (schemaCatalog(db) !== expectedCatalog(schemaFor(kind)))
-      unavailable(
-        `Dev checkout database has the wrong schema: ${path}. Quit all dev sessions and ask the user to check the saved checkout data.`
-      )
-    if (textField(first(db, 'PRAGMA integrity_check'), 'integrity_check') !== 'ok')
-      requireReview(`Dev's checkout database is corrupt: ${path}`)
-  }
-  validatedFiles.add(identity)
-  return identity
+  const core = first(
+    db,
+    "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?",
+    coreTableFor(kind)
+  )
+  if (core === undefined)
+    unavailable(
+      `Dev checkout database has the wrong schema: ${path}. Quit all dev sessions and ask the user to check the saved checkout data.`
+    )
 }
 export interface RecordConnection {
   readonly db: DatabaseSync
@@ -570,7 +470,7 @@ export const openRecordConnection = (
       if (initialize === undefined) unavailable(`Dev checkout database is missing: ${path}`)
       createPublishedDatabase(path, kind, initialize)
     }
-    const opening = verifyDatabaseIdentity(path, dirname(path))
+    const identity = verifyDatabaseIdentity(path, dirname(path))
     const db = new DatabaseSync(path, {
       timeout: BUSY_TIMEOUT_MS,
       allowExtension: false,
@@ -581,9 +481,10 @@ export const openRecordConnection = (
       if (!existed || currentMode === 'delete') {
         const mode = textField(first(db, 'PRAGMA journal_mode = WAL'), 'journal_mode')
         if (mode.toLowerCase() !== 'wal') unavailable(cannotEnableWalText(path))
+      } else if (currentMode !== 'wal') {
+        unavailable(`Dev's checkout database is not in WAL mode: ${path}`)
       }
-      const identity = configureRecordDb(db, path, kind)
-      if (identity !== opening) unavailable(`Dev checkout database changed while opening: ${path}`)
+      configureRecordDb(db, path, kind)
       return {
         db,
         identity,

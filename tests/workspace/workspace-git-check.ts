@@ -110,7 +110,7 @@ try {
       'identity reads never move to the binary the launcher resolves to',
       500,
       () => {
-        canonicalGitWorkspace(committed)
+        canonicalGitWorkspace(unborn)
         reads += 1
         return runs(directLog) === 0
       },
@@ -120,12 +120,42 @@ try {
   }
 
   await claim(
+    'a committed checkout resolves via the direct filesystem fast path without spawning git and falls back on non-standard inputs',
+    () => {
+      const log = join(sandbox, 'direct-fs.log')
+      const dir = join(sandbox, 'direct-fs-bin')
+      mkdirSync(dir, { recursive: true })
+      recordingGit(join(dir, 'git'), log)
+      const regularFile = join(committed, 'regular-probe.txt')
+      writeFileSync(regularFile, 'probe\n')
+      process.env.PATH = `${dir}:${originalPath}`
+      try {
+        assert.deepEqual(canonicalGitWorkspace(committed), described[0])
+        assert.equal(runs(log), 0, 'committed checkout spawned no git process')
+        assert.throws(
+          () => canonicalGitWorkspace(regularFile),
+          error => error instanceof Error,
+          'file cwd falls back to git rev-parse and is rejected'
+        )
+        assert.throws(
+          () => canonicalGitWorkspace(join(committed, '.git')),
+          error => error instanceof Error,
+          '.git directory cwd falls back to git rev-parse and is rejected'
+        )
+      } finally {
+        process.env.PATH = originalPath
+        rmSync(regularFile, { force: true })
+      }
+    }
+  )
+
+  await claim(
     'a git that PATH selects before the launcher keeps every identity read, whether its directory is absolute, relative to the checkout or the empty entry',
     async () => {
       const cases = [
         { name: 'absolute', entry: join(sandbox, 'selected'), wrapper: join(sandbox, 'selected') },
-        { name: 'relative', entry: 'bin', wrapper: join(committed, 'bin') },
-        { name: 'empty', entry: '', wrapper: committed },
+        { name: 'relative', entry: 'bin', wrapper: join(unborn, 'bin') },
+        { name: 'empty', entry: '', wrapper: unborn },
       ]
       for (const { name, entry, wrapper } of cases) {
         const log = join(sandbox, `${name}.log`)
@@ -154,7 +184,7 @@ try {
         await waitUntil(
           'the resolved binary to run an identity read',
           () => {
-            canonicalGitWorkspace(committed)
+            canonicalGitWorkspace(unborn)
             return runs(directLog)
           },
           directRuns => directRuns > 0,
@@ -163,11 +193,15 @@ try {
         const [launcherBefore, directBefore] = [runs(launcherLog), runs(directLog)]
         assert.deepEqual(describe(), described)
         assert.equal(runs(launcherLog), launcherBefore, 'the launcher ran no further identity read')
-        assert.equal(runs(directLog), directBefore + 3, 'one read per commit, two for no commit')
+        assert.equal(
+          runs(directLog),
+          directBefore + 2,
+          'zero git spawns for committed fast path, two for no commit'
+        )
         rmSync(join(directDirectory, 'git'))
         assert.deepEqual(describe(), described)
         assert.deepEqual(describe(), described)
-        assert.equal(runs(launcherLog), launcherBefore + 6, 'the launcher took the reads back')
+        assert.equal(runs(launcherLog), launcherBefore + 4, 'the launcher took the reads back')
       } finally {
         process.env.PATH = originalPath
       }
@@ -209,7 +243,7 @@ try {
         )
         const result = spawnSync(
           process.execPath,
-          ['--input-type=module', '--eval', driver, '--', join(directory, 'root'), committed],
+          ['--input-type=module', '--eval', driver, '--', join(directory, 'root'), unborn],
           {
             cwd: fileURLToPath(new URL('../..', import.meta.url)),
             encoding: 'utf8',
@@ -274,9 +308,14 @@ try {
           0
         )
         const configPath = join(committed, '.git', 'config')
-        writeFileSync(configPath, `${readFileSync(configPath, 'utf8')}\n`)
-        assert.equal(await reads(() => attachment.authorize({ kind: 'write', scoped })), 1)
-        assert.equal(await reads(() => attachment.authorize({ kind: 'write', scoped })), 0)
+        const originalConfig = readFileSync(configPath, 'utf8')
+        try {
+          writeFileSync(configPath, `${originalConfig}\n[include]\n\tpath = /dev/null\n`)
+          assert.equal(await reads(() => attachment.authorize({ kind: 'write', scoped })), 1)
+          assert.equal(await reads(() => attachment.authorize({ kind: 'write', scoped })), 0)
+        } finally {
+          writeFileSync(configPath, originalConfig)
+        }
         await attachment.close()
       } finally {
         await lifecycle.close()

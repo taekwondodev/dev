@@ -31,6 +31,7 @@ import {
   BRANCH_PREFIX,
   MAX_PACKED_REFS_BYTES,
   readDirectHead,
+  readDirectHeadCommit,
   readSmallRegularFile,
   resolveDirectBranchRef,
   resolveGitDirs,
@@ -390,8 +391,53 @@ const assertRealDirectory = (path: string): void => {
     requireReview(`Checkout path is not a real directory: ${path}`)
 }
 
+const NON_STANDARD_GIT_CONFIG =
+  /\b(?:include|includeif|objectformat|refstorage|worktree|worktreeconfig)\b|\bbare\b(?!\s*=\s*false\b)/i
+
+const tryDescribeCheckoutDirect = (cwd: string): GitWorkspace | undefined => {
+  let current: string
+  try {
+    current = realpathSync.native(cwd)
+    if (!lstatSync(current).isDirectory()) return undefined
+  } catch {
+    return undefined
+  }
+  const segments = current.split('/')
+  if (segments.includes('.git')) return undefined
+
+  let dir = current
+  for (;;) {
+    const dotGit = join(dir, '.git')
+    if (existsSync(dotGit)) {
+      const dirs = resolveGitDirs(dir)
+      if (dirs === undefined) return undefined
+      const configFile = readSmallRegularFile(join(dirs.commonPath, 'config'))
+      if (configFile.kind !== 'ok' || NON_STANDARD_GIT_CONFIG.test(configFile.content))
+        return undefined
+      const head = readDirectHeadCommit(dir, dirs.gitAdminPath, dirs.commonPath)
+      if (head === undefined || head.length !== 40) return undefined
+      if (dir.includes('\n') || dirs.commonPath.includes('\n') || dirs.gitAdminPath.includes('\n'))
+        return undefined
+      const workspace = decodeGitWorkspace({
+        path: dir,
+        commonPath: dirs.commonPath,
+        gitAdminPath: dirs.gitAdminPath,
+        objectFormat: 'sha1',
+        head,
+      })
+      return Option.isSome(workspace) ? workspace.value : undefined
+    }
+    if (existsSync(join(dir, 'HEAD')) && existsSync(join(dir, 'objects'))) return undefined
+    const parent = dirname(dir)
+    if (parent === dir) return undefined
+    dir = parent
+  }
+}
+
 export const canonicalGitWorkspace = (cwd: string): GitWorkspace => {
   if (!isAbsolute(cwd)) throw gitBlocked(`Checkout cwd must be absolute: ${cwd}`)
+  const direct = tryDescribeCheckoutDirect(cwd)
+  if (direct !== undefined) return direct
   const { lines: described, head } = describeCheckout(cwd)
   const [toplevel, commonValue, adminValue, objectFormat] = described
   if (

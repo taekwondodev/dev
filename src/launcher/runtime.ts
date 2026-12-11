@@ -1611,7 +1611,6 @@ const run = Effect.fnUntraced(function* (
         })
         return
       }
-      requestCleanup(dataHome, 'startup', dependencies.coordination)
       if ((process.env.PI_OFFLINE ?? '') === '' && updateCheck.due)
         yield* Effect.forkScoped(
           refreshUpdateCheck({

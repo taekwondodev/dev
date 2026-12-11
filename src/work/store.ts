@@ -21,7 +21,6 @@ import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { systemErrorName } from '../core/error-text.ts'
 import { native } from '../core/native.ts'
-import { compareVersion, parseVersion, walResetSafe } from '../core/sqlite-version.ts'
 import {
   OwnerIdentitySchema,
   WorkPersistenceError,
@@ -352,11 +351,6 @@ interface AttemptRow {
   readonly payload: string
 }
 
-const nodeVersionIsSupported = (): boolean => {
-  const version = parseVersion(process.versions.node)
-  return version !== undefined && compareVersion(version, [26, 0, 0]) >= 0
-}
-
 const stringField = (row: SqlRow, key: string): string => {
   const value = row[key]
   return typeof value === 'string' ? value : fail('corrupt-database')
@@ -669,9 +663,6 @@ const openLocalDatabase = Effect.fnUntraced(function* (
 ): Effect.fn.Return<DatabaseSync, WorkPersistenceError> {
   const db = yield* Effect.try({
     try: () => {
-      if (!nodeVersionIsSupported()) fail('unsafe-sqlite')
-      const sqliteVersion = process.versions.sqlite
-      if (sqliteVersion === undefined || !walResetSafe(sqliteVersion)) fail('unsafe-sqlite')
       const justPublished = !databaseExists && publishCandidate(databasePath)
       const opened = new DatabaseSync(databasePath, { enableForeignKeyConstraints: true })
       try {

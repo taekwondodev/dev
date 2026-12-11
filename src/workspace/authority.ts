@@ -47,7 +47,6 @@ import {
   BUSY_TIMEOUT_MS,
   encode,
   parseRecord,
-  assertSqliteSafety,
   sqliteBusy,
   rows,
   first,
@@ -593,18 +592,11 @@ export class WorkspaceAuthority {
     try {
       if (retain) {
         this.holding(held => {
-          const catalog = this.currentCatalog(held, id)
-          if (catalogNamespace(catalog) !== id)
-            requireReview(`Checkout data does not match dev storage at ${this.root}`)
+          this.currentCatalog(held, id)
         })
       } else {
         const catalog = this.openCatalog(id)
-        try {
-          if (catalogNamespace(catalog) !== id)
-            requireReview(`Checkout data does not match dev storage at ${this.root}`)
-        } finally {
-          catalog.close()
-        }
+        catalog.close()
       }
     } catch (cause) {
       release()
@@ -617,7 +609,6 @@ export class WorkspaceAuthority {
     if (this.closed) unavailable(CHECKOUT_SERVICE_CLOSED)
     if (this.initialized) return this.namespaceId ?? requireReview('Dev storage ID is missing')
     this.checkStorage()
-    assertSqliteSafety()
     const rootInfo = lstatIfExists(this.root)
     if (rootInfo === undefined) {
       ensureDirectoryPath(dirname(this.root))

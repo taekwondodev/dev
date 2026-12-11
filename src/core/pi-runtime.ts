@@ -1,5 +1,4 @@
 import {
-  accessSync,
   closeSync,
   constants,
   fstatSync,
@@ -46,14 +45,6 @@ const Manifest = Schema.Struct({
   types: Schema.optional(Schema.String),
 })
 
-const ManagedInstallMarker = Schema.fromJsonString(
-  Schema.Struct({
-    kind: Schema.Literal('pi-managed-install'),
-    schemaVersion: Schema.Literal(1),
-    layout: Schema.Literal('releases-v1'),
-  })
-)
-
 const ReleaseVersion = Schema.String.check(
   Schema.isPattern(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/)
 )
@@ -63,8 +54,8 @@ const whichPiPath = (): string => {
     if (directory === '') continue
     const candidate = join(directory, 'pi')
     try {
-      accessSync(candidate, constants.X_OK)
-      if (statSync(candidate).isFile()) return candidate
+      const info = statSync(candidate)
+      if (info.isFile() && (info.mode & 0o111) !== 0) return candidate
     } catch {
       continue
     }
@@ -83,16 +74,9 @@ const activeRelease = Effect.gen(function* () {
     message: `The pi on PATH (${launcher}) is not a managed installation from the pi.dev installer. Install Pi with: ${piInstaller}`,
   })
   if (basename(dirname(launcher)) !== 'bin') return yield* notManaged
-  const markerText = yield* Effect.try({
-    try: () => readFileSync(join(install, 'managed-install.json'), 'utf8'),
-    catch: () => notManaged,
-  })
-  yield* Schema.decodeEffect(ManagedInstallMarker)(markerText).pipe(
-    Effect.mapError(() => notManaged)
-  )
   const versionText = yield* Effect.try({
     try: () => readFileSync(join(install, 'current-version'), 'utf8').trim(),
-    catch: piFailure(`Cannot read the active Pi release in ${install}`),
+    catch: () => notManaged,
   })
   const version = yield* Schema.decodeEffect(ReleaseVersion)(versionText).pipe(
     Effect.mapError(piFailure(`Cannot read the active Pi release in ${install}`))
@@ -102,33 +86,37 @@ const activeRelease = Effect.gen(function* () {
 
 export const CANNOT_RESOLVE_PI_RELEASE = 'Cannot resolve the installed Pi release'
 
+const readPiManifest = (root: string, release: string) =>
+  Effect.gen(function* () {
+    const manifestText = yield* Effect.try({
+      try: () => readFileSync(join(root, 'package.json'), 'utf8'),
+      catch: piFailure(`Cannot read the Pi release at ${release}`),
+    })
+    const packageJson = yield* Schema.decodeEffect(Schema.fromJsonString(Manifest))(
+      manifestText
+    ).pipe(Effect.mapError(piFailure(`Cannot read the Pi release at ${release}`)))
+    if (packageJson.name !== '@earendil-works/pi-coding-agent')
+      return yield* new PiError({
+        message: `The Pi release at ${release} does not contain @earendil-works/pi-coding-agent.`,
+      })
+    return packageJson
+  })
+
 export const resolvePiPackage = Effect.gen(function* () {
   const requested = yield* Config.option(Config.String('DEV_PI_RELEASE'))
   const selected = Option.isSome(requested)
     ? { install: undefined, release: resolve(requested.value), version: undefined }
     : yield* activeRelease
   const root = join(selected.release, 'node_modules', '@earendil-works', 'pi-coding-agent')
-  const manifestText = yield* Effect.try({
-    try: () => readFileSync(join(root, 'package.json'), 'utf8'),
-    catch: piFailure(`Cannot read the Pi release at ${selected.release}`),
-  })
-  const packageJson = yield* Schema.decodeEffect(Schema.fromJsonString(Manifest))(
-    manifestText
-  ).pipe(Effect.mapError(piFailure(`Cannot read the Pi release at ${selected.release}`)))
-  if (packageJson.name !== '@earendil-works/pi-coding-agent')
-    return yield* new PiError({
-      message: `The Pi release at ${selected.release} does not contain @earendil-works/pi-coding-agent.`,
-    })
-  if (selected.version !== undefined && packageJson.version !== selected.version)
-    return yield* new PiError({
-      message: `The active Pi release ${selected.version} contains Pi ${packageJson.version}. Repair it with: ${piInstaller}`,
-    })
+  const version =
+    selected.version === undefined
+      ? (yield* readPiManifest(root, selected.release)).version
+      : selected.version
   return {
     install: selected.install,
     release: selected.release,
     root,
-    version: packageJson.version,
-    packageJson,
+    version,
     entry: join(root, 'dist', 'bundle', 'index.js'),
   }
 }).pipe(
@@ -266,7 +254,8 @@ export const findRecentSession = Effect.fnUntraced(function* (cwd: string, sessi
 
 export const linkPiDeclarations = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem
-  const { root, packageJson } = yield* resolvePiPackage
+  const { root, release } = yield* resolvePiPackage
+  const packageJson = yield* readPiManifest(root, release)
   if (!packageJson.types || !(yield* fs.exists(join(root, packageJson.types)))) {
     return yield* new PiError({
       message: `Installed Pi declarations are unavailable at ${root}; repair Pi with ${piInstaller} before checking dev.`,

@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import * as Effect from 'effect/Effect'
 import * as Option from 'effect/Option'
@@ -248,13 +247,8 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
   config?: { readonly interactive?: boolean }
 ) {
   const interactive = config?.interactive ?? true
-  const nativePath = join(packageRoot, 'dist/core/compaction/compaction.js')
   const keysPath = join(packageRoot, '../pi-tui/dist/keys.js')
   let keys = interactive ? cachedKeys.get(packageRoot) : undefined
-  if (!existsSync(nativePath))
-    return yield* new PiError({ message: 'Cannot load native Pi compaction' })
-  if (interactive && keys === undefined && !existsSync(keysPath))
-    return yield* new PiError({ message: 'Cannot load Pi terminal key parsing' })
   const services = yield* Effect.context<never>()
   const runFork = Effect.runForkWith(services)
   const runSync = Effect.runSyncWith(services)

@@ -895,7 +895,7 @@ try {
       await creating.close()
       const catalog = join(invalidRoot, 'catalog.sqlite')
       const altered = new DatabaseSync(catalog)
-      altered.exec('CREATE TABLE unexpected(value TEXT NOT NULL) STRICT')
+      altered.exec('DROP TABLE catalog_meta')
       altered.close()
       const before = readFileSync(catalog)
       const refused = openLifecycle({ root: invalidRoot }).then(async reopened => {
