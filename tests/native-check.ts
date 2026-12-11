@@ -68,17 +68,26 @@ const rewriteWithinSameSecond = (path: string, content: string, reference: bigin
   assert.notEqual(rewritten, reference)
 }
 
-const copySources = (checkout: string): string => {
+const copySources = async (
+  checkout: string
+): Promise<{ readonly nativeEntry: string; readonly buildEntry: string }> => {
+  const { nativeHeaderFileNames, nativeSourceFileNames } = await import('../src/core/native.ts')
   mkdirSync(join(checkout, 'src/core'), { recursive: true })
   mkdirSync(join(checkout, 'src/native'), { recursive: true })
+  mkdirSync(join(checkout, 'scripts'), { recursive: true })
   for (const file of [
-    'core/native.ts',
-    'core/error-text.ts',
-    'core/installation-root.ts',
-    'native/dev-native.c',
+    'src/core/native.ts',
+    'src/core/error-text.ts',
+    'src/core/installation-root.ts',
+    'scripts/build-addon.ts',
+    'scripts/entrypoint.ts',
+    ...[...nativeHeaderFileNames, ...nativeSourceFileNames].map(name => `src/native/${name}`),
   ])
-    copyFileSync(new URL(`../src/${file}`, import.meta.url), join(checkout, 'src', file))
-  return pathToFileURL(join(checkout, 'src/core/native.ts')).href
+    copyFileSync(new URL(`../${file}`, import.meta.url), join(checkout, file))
+  return {
+    nativeEntry: pathToFileURL(join(checkout, 'src/core/native.ts')).href,
+    buildEntry: pathToFileURL(join(checkout, 'scripts/build-addon.ts')).href,
+  }
 }
 
 try {
@@ -93,11 +102,10 @@ try {
     }
   )
   await claim(
-    'dev-native.c fails to compile when it calls an unsafe open, chmod, clone, lock, string or libc function directly',
+    'native C modules fail to compile when they call an unsafe open, chmod, clone, lock, string or libc function directly',
     async () => {
-      const { nativeLintFlags, nativeSourcePath, nodeIncludeDirectory } =
+      const { nativeLintFlags, nativeSourceDir, nodeIncludeDirectory } =
         await import('../src/core/native.ts')
-      const source = readFileSync(nativeSourcePath, 'utf8')
       const directory = join(root, 'poison')
       mkdirSync(directory)
       const calls = [
@@ -118,55 +126,70 @@ try {
             `int dev_poison_probe_${index}(void);\nint dev_poison_probe_${index}(void) { return ${call}; }`
         )
         .join('\n')
-      const file = join(directory, 'probe.c')
-      const content = `${source}\n${probes}\n`
-      writeFileSync(file, content)
-      const outcome = await new Promise<{
-        readonly status: number | null
-        readonly stderr: string
-      }>((resolve, reject) => {
-        const child = spawn(
-          'clang',
-          [
-            '-fsyntax-only',
-            '-ferror-limit=0',
-            ...nativeLintFlags,
-            `-I${nodeIncludeDirectory()}`,
-            file,
-          ],
-          { stdio: ['ignore', 'ignore', 'pipe'] }
-        )
-        let stderr = ''
-        child.stderr.setEncoding('utf8')
-        child.stderr.on('data', (chunk: string) => {
-          stderr += chunk
+      const targets = [
+        { name: 'module-probe.c', content: `#include "common.h"\n${probes}\n` },
+        {
+          name: 'common-probe.c',
+          content: `${readFileSync(join(nativeSourceDir, 'common.c'), 'utf8')}\n${probes}\n`,
+        },
+      ]
+      for (const target of targets) {
+        const file = join(directory, target.name)
+        writeFileSync(file, target.content)
+        const outcome = await new Promise<{
+          readonly status: number | null
+          readonly stderr: string
+        }>((resolve, reject) => {
+          const child = spawn(
+            'clang',
+            [
+              '-fsyntax-only',
+              '-ferror-limit=0',
+              ...nativeLintFlags,
+              `-I${nativeSourceDir}`,
+              `-I${nodeIncludeDirectory()}`,
+              file,
+            ],
+            { stdio: ['ignore', 'ignore', 'pipe'] }
+          )
+          let stderr = ''
+          child.stderr.setEncoding('utf8')
+          child.stderr.on('data', (chunk: string) => {
+            stderr += chunk
+          })
+          child.once('error', reject)
+          child.once('close', status => resolve({ status, stderr }))
         })
-        child.once('error', reject)
-        child.once('close', status => resolve({ status, stderr }))
-      })
-      assert.notEqual(outcome.status, 0)
-      const lines = content.split('\n')
-      const poisonedProbes = [
-        ...outcome.stderr.matchAll(
-          /probe\.c:(\d+):\d+: error: attempt to use a poisoned identifier/g
-        ),
-      ].map(([, line]) =>
-        Number(/dev_poison_probe_(\d+)\(void\) \{/.exec(lines[Number(line) - 1] ?? '')?.[1])
-      )
-      assert.deepEqual(
-        poisonedProbes.toSorted((left, right) => left - right),
-        calls.map((_, index) => index),
-        outcome.stderr
-      )
+        assert.notEqual(outcome.status, 0)
+        const lines = target.content.split('\n')
+        const pattern = new RegExp(
+          String.raw`${target.name.replace('.', String.raw`\.`)}:(\d+):\d+: error: attempt to use a poisoned identifier`,
+          'g'
+        )
+        const poisonedProbes = [...outcome.stderr.matchAll(pattern)].map(([, line]) =>
+          Number(/dev_poison_probe_(\d+)\(void\) \{/.exec(lines[Number(line) - 1] ?? '')?.[1])
+        )
+        assert.deepEqual(
+          poisonedProbes.toSorted((left, right) => left - right),
+          calls.map((_, index) => index),
+          outcome.stderr
+        )
+      }
     }
   )
-  await claim('same-process workers publish independent native builds', async () => {
-    const entry = copySources(join(root, 'race'))
-    const barrier = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)
-    const run = (): Promise<string> =>
-      new Promise((resolve, reject) => {
-        const worker = new Worker(
-          `
+  await claim(
+    'same-process workers publish independent native builds atomically and prune legacy hashed artifacts',
+    async () => {
+      const checkout = join(root, 'race')
+      const { buildEntry } = await copySources(checkout)
+      const legacy = join(checkout, '.dev/native/dev-native-0123456789abcdef.node')
+      mkdirSync(join(checkout, '.dev/native'), { recursive: true })
+      writeFileSync(legacy, 'stale')
+      const barrier = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)
+      const run = (): Promise<string> =>
+        new Promise((resolve, reject) => {
+          const worker = new Worker(
+            `
         const { parentPort, workerData } = require('node:worker_threads')
         const fs = require('node:fs')
         const { syncBuiltinESMExports } = require('node:module')
@@ -182,50 +205,64 @@ try {
           return rename(from, to)
         }
         syncBuiltinESMExports()
-        import(workerData.entry).then(({ ensureNative }) => {
-          parentPort.postMessage(ensureNative())
+        import(workerData.entry).then(async ({ buildNativeAddon }) => {
+          parentPort.postMessage(await buildNativeAddon(workerData.checkout))
         })
       `,
-          { eval: true, workerData: { barrier, entry } }
-        )
-        workers.push(worker)
-        worker.once('message', resolve)
-        worker.once('error', reject)
-        worker.once('exit', code => {
-          if (code !== 0) reject(new Error(`Native build worker exited ${code}`))
+            { eval: true, workerData: { barrier, entry: buildEntry, checkout } }
+          )
+          workers.push(worker)
+          worker.once('message', resolve)
+          worker.once('error', reject)
+          worker.once('exit', code => {
+            if (code !== 0) reject(new Error(`Native build worker exited ${code}`))
+          })
         })
-      })
-    const [artifact, other] = await Promise.all([run(), run()])
-    assert.ok(artifact)
-    assert.equal(artifact, other)
-    assert.deepEqual(readdirSync(join(root, 'race/.dev/native')), [basename(artifact)])
-  })
+      const [artifact, other] = await Promise.all([run(), run()])
+      assert.ok(artifact)
+      assert.equal(artifact, other)
+      assert.equal(basename(artifact), 'dev-native.node')
+      assert.deepEqual(readdirSync(join(checkout, '.dev/native')), ['dev-native.node'])
+    }
+  )
 
   await claim(
-    'a missing compiler names the Xcode Command Line Tools and its spawn cause, and the process keeps that failure',
-    () => {
+    'buildNativeAddon names Xcode Command Line Tools on missing compiler, and native() reports npm run build-addon and caches load failures when unbuilt',
+    async () => {
       const checkout = join(root, 'no-compiler')
-      const entry = copySources(checkout)
-      const script = `
-        const { native } = await import(${JSON.stringify(entry)})
-        const attempt = () => { try { native(); return 'loaded' } catch (failure) { return failure.message } }
-        const first = attempt()
-        process.env.PATH = ${JSON.stringify(process.env.PATH ?? '')}
-        console.log(JSON.stringify({ first, second: attempt() }))
+      const { nativeEntry, buildEntry } = await copySources(checkout)
+      const buildScript = `
+        const { buildNativeAddon } = await import(${JSON.stringify(buildEntry)})
+        try {
+          await buildNativeAddon(${JSON.stringify(checkout)})
+          console.log(JSON.stringify({ message: 'built' }))
+        } catch (failure) {
+          console.log(JSON.stringify({ message: failure.message }))
+        }
       `
-      const output = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
-        env: { PATH: join(checkout, 'no-bin') },
-        encoding: 'utf8',
-      })
-      const { first, second } = JSON.parse(output) as {
-        first: string
-        second: string
-      }
-      assert.match(first, /xcode-select --install: .*ENOENT/)
-      assert.doesNotMatch(first, /undefined/)
-      assert.equal(second, first)
+      const buildOutput = JSON.parse(
+        execFileSync(process.execPath, ['--input-type=module', '-e', buildScript], {
+          env: { PATH: join(checkout, 'no-bin') },
+          encoding: 'utf8',
+        })
+      ) as { message: string }
+      assert.match(buildOutput.message, /xcode-select --install: .*ENOENT/)
+      assert.doesNotMatch(buildOutput.message, /undefined/)
       assert.equal(existsSync(join(checkout, '.dev/native')), true)
       assert.deepEqual(readdirSync(join(checkout, '.dev/native')), [])
+
+      const loadScript = `
+        const { native } = await import(${JSON.stringify(nativeEntry)})
+        const attempt = () => { try { native(); return 'loaded' } catch (failure) { return failure.message } }
+        console.log(JSON.stringify({ first: attempt(), second: attempt() }))
+      `
+      const loadOutput = JSON.parse(
+        execFileSync(process.execPath, ['--input-type=module', '-e', loadScript], {
+          encoding: 'utf8',
+        })
+      ) as { first: string; second: string }
+      assert.match(loadOutput.first, /npm run build-addon/)
+      assert.equal(loadOutput.second, loadOutput.first)
     }
   )
   await claim(
@@ -352,75 +389,6 @@ try {
         kind: 'sidecar-unsafe',
         target: shmPath,
       })
-    }
-  )
-
-  await claim(
-    'withNativeAddon propagates a validated token on cold boot, clears DEV_NATIVE_ADDON on adoption, and rejects stale or mismatched tokens',
-    () => {
-      const checkout = join(root, 'addon-env')
-      const entry = copySources(checkout)
-      const parentScript = `
-        const { withNativeAddon, ensureNative } = await import(${JSON.stringify(entry)})
-        const env = withNativeAddon({})
-        console.log(JSON.stringify({ token: env.DEV_NATIVE_ADDON, artifact: ensureNative() }))
-      `
-      const parentOut = JSON.parse(
-        execFileSync(process.execPath, ['--input-type=module', '-e', parentScript], {
-          encoding: 'utf8',
-        })
-      ) as { token: string; artifact: string }
-      assert.ok(parentOut.token.length > 0)
-      const parsed = JSON.parse(parentOut.token) as { path: string; node: string; flags: string }
-      assert.equal(parsed.path, parentOut.artifact)
-      const childScript = `
-        const { ensureNative } = await import(${JSON.stringify(entry)})
-        console.log(JSON.stringify({ remaining: process.env.DEV_NATIVE_ADDON ?? null, artifact: ensureNative() }))
-      `
-      const adoptedArtifact = join(checkout, '.dev/native/dev-native-a000000000000001.node')
-      copyFileSync(parentOut.artifact, adoptedArtifact)
-      chmodSync(adoptedArtifact, 0o700)
-      const adoptedToken = JSON.stringify({ ...parsed, path: adoptedArtifact })
-      const childOut = JSON.parse(
-        execFileSync(process.execPath, ['--input-type=module', '-e', childScript], {
-          env: { ...process.env, DEV_NATIVE_ADDON: adoptedToken },
-          encoding: 'utf8',
-        })
-      ) as { remaining: string | null; artifact: string }
-      assert.equal(childOut.remaining, null)
-      assert.equal(childOut.artifact, adoptedArtifact)
-
-      chmodSync(adoptedArtifact, 0o777)
-      const writableOut = JSON.parse(
-        execFileSync(process.execPath, ['--input-type=module', '-e', childScript], {
-          env: { ...process.env, DEV_NATIVE_ADDON: adoptedToken },
-          encoding: 'utf8',
-        })
-      ) as { remaining: string | null; artifact: string }
-      assert.equal(writableOut.remaining, null)
-      assert.equal(writableOut.artifact, parentOut.artifact)
-      chmodSync(adoptedArtifact, 0o700)
-
-      const staleArtifact = join(checkout, '.dev/native/dev-native-0000000000000000.node')
-      writeFileSync(staleArtifact, 'stale')
-      const staleToken = JSON.stringify({ ...parsed, path: staleArtifact, node: '0.0.0' })
-      const staleOut = JSON.parse(
-        execFileSync(process.execPath, ['--input-type=module', '-e', childScript], {
-          env: { ...process.env, DEV_NATIVE_ADDON: staleToken },
-          encoding: 'utf8',
-        })
-      ) as { remaining: string | null; artifact: string }
-      assert.equal(staleOut.remaining, null)
-      assert.equal(staleOut.artifact, parentOut.artifact)
-
-      const rawPathOut = JSON.parse(
-        execFileSync(process.execPath, ['--input-type=module', '-e', childScript], {
-          env: { ...process.env, DEV_NATIVE_ADDON: staleArtifact },
-          encoding: 'utf8',
-        })
-      ) as { remaining: string | null; artifact: string }
-      assert.equal(rawPathOut.remaining, null)
-      assert.equal(rawPathOut.artifact, parentOut.artifact)
     }
   )
 
@@ -1030,7 +998,8 @@ try {
   await claim(
     'an undefined-behavior-sanitized addon executes all native surfaces without trapping and rejects invalid process birth timestamps',
     async () => {
-      const { nativeSourcePath, nodeIncludeDirectory } = await import('../src/core/native.ts')
+      const { nativeSourceDir, nativeSourceFiles, nodeIncludeDirectory } =
+        await import('../src/core/native.ts')
       const ubsanOut = join(root, 'dev-native-ubsan.node')
       execFileSync(
         'clang',
@@ -1038,15 +1007,17 @@ try {
           '-std=c17',
           '-O1',
           '-g',
+          '-fvisibility=hidden',
           '-fsanitize=undefined,integer,nullability',
           '-fsanitize-trap=all',
           '-bundle',
           '-undefined',
           'dynamic_lookup',
+          `-I${nativeSourceDir}`,
           `-I${nodeIncludeDirectory()}`,
           '-o',
           ubsanOut,
-          nativeSourcePath,
+          ...nativeSourceFiles,
         ],
         { stdio: 'pipe' }
       )

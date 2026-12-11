@@ -11,10 +11,17 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs'
+import { availableParallelism } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import {
+  nativeHeaderFileNames,
+  nativeLintFlags,
+  nativeSourceDir,
+  nativeSourceFileNames,
+  nodeIncludeDirectory,
+} from '../src/core/native.ts'
 import { isEntrypoint } from './entrypoint.ts'
-import { nativeLintFlags, nativeSourcePath, nodeIncludeDirectory } from '../src/core/native.ts'
 
 interface ClangResult {
   readonly label: string
@@ -37,10 +44,22 @@ const runClangAsync = (
       active.delete(child)
       resolve(result)
     }
-    const child = spawn('clang', args, { stdio: ['ignore', 'pipe', 'pipe'] })
+    let child: ChildProcess
+    try {
+      child = spawn('clang', args, { stdio: ['ignore', 'pipe', 'pipe'] })
+    } catch (error) {
+      settled = true
+      resolve({
+        label,
+        status: null,
+        output: '',
+        error: error instanceof Error ? error : new Error(String(error)),
+      })
+      return
+    }
     active.add(child)
-    child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk))
-    child.stderr.on('data', (chunk: Buffer) => chunks.push(chunk))
+    child.stdout?.on('data', (chunk: Buffer) => chunks.push(chunk))
+    child.stderr?.on('data', (chunk: Buffer) => chunks.push(chunk))
     child.once('error', error => {
       finish({ label, status: null, output: '', error })
     })
@@ -53,6 +72,24 @@ const runClangAsync = (
       })
     })
   })
+
+const runBounded = async <T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<R>
+): Promise<R[]> => {
+  const results: R[] = Array.from({ length: items.length })
+  let next = 0
+  const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (next < items.length) {
+      const index = next
+      next += 1
+      results[index] = await worker(items[index]!)
+    }
+  })
+  await Promise.all(runners)
+  return results
+}
 
 const readClangVersion = (): string | undefined => {
   const result = spawnSync('clang', ['--version'], {
@@ -159,8 +196,13 @@ export const runWithNativeLintCache = async (options: {
 const checkout = fileURLToPath(new URL('..', import.meta.url))
 const defaultStampPath = join(checkout, 'node_modules', '.cache', 'dev-lint-native', 'stamp.json')
 
+const readAllNativeSources = (): string =>
+  [...nativeHeaderFileNames, ...nativeSourceFileNames]
+    .map(name => `${name}\0${readFileSync(join(nativeSourceDir, name), 'utf8')}`)
+    .join('\0')
+
 if (isEntrypoint(import.meta.url)) {
-  const rawSource = readFileSync(nativeSourcePath, 'utf8')
+  const rawSource = readAllNativeSources()
   const include = nodeIncludeDirectory()
   if (!existsSync(join(include, 'node_api.h'))) {
     process.stderr.write(`Missing Node headers at ${join(include, 'node_api.h')}\n`)
@@ -191,39 +233,53 @@ if (isEntrypoint(import.meta.url)) {
       const onSigterm = () => terminate('SIGTERM')
       process.on('SIGINT', onSigint)
       process.on('SIGTERM', onSigterm)
-      const results = await Promise.all([
-        runClangAsync(
-          'clang syntax check',
-          ['-fsyntax-only', ...nativeLintFlags, `-I${include}`, nativeSourcePath],
-          active
-        ),
-        runClangAsync(
-          'clang static analyzer',
-          [
-            '--analyze',
-            ...nativeLintFlags,
-            `-I${include}`,
-            '-Xanalyzer',
-            '-analyzer-checker=security.insecureAPI.strcpy',
-            '-Xanalyzer',
-            '-analyzer-checker=optin.portability.UnixAPI',
-            '-Xanalyzer',
-            '-analyzer-checker=optin.performance.GCDAntipattern',
-            '-Xanalyzer',
-            '-analyzer-checker=optin.taint.TaintedAlloc',
-            '-Xanalyzer',
-            '-analyzer-config',
-            '-Xanalyzer',
-            'unix.StdCLibraryFunctions:ModelPOSIX=true',
-            '-Xanalyzer',
-            '-analyzer-output=text',
-            '-o',
-            '/dev/null',
-            nativeSourcePath,
-          ],
-          active
-        ),
-      ]).finally(() => {
+      const tasks = nativeSourceFileNames.flatMap(fileName => {
+        const filePath = join(nativeSourceDir, fileName)
+        return [
+          {
+            label: `clang syntax check (${fileName})`,
+            args: [
+              '-fsyntax-only',
+              ...nativeLintFlags,
+              `-I${nativeSourceDir}`,
+              `-I${include}`,
+              filePath,
+            ],
+          },
+          {
+            label: `clang static analyzer (${fileName})`,
+            args: [
+              '--analyze',
+              ...nativeLintFlags,
+              `-I${nativeSourceDir}`,
+              `-I${include}`,
+              '-Xanalyzer',
+              '-analyzer-checker=security.insecureAPI.strcpy',
+              '-Xanalyzer',
+              '-analyzer-checker=optin.portability.UnixAPI',
+              '-Xanalyzer',
+              '-analyzer-checker=optin.performance.GCDAntipattern',
+              '-Xanalyzer',
+              '-analyzer-checker=optin.taint.TaintedAlloc',
+              '-Xanalyzer',
+              '-analyzer-config',
+              '-Xanalyzer',
+              'unix.StdCLibraryFunctions:ModelPOSIX=true',
+              '-Xanalyzer',
+              '-analyzer-output=text',
+              '-o',
+              '/dev/null',
+              filePath,
+            ],
+          },
+        ]
+      })
+      const concurrency = Math.max(1, availableParallelism())
+      const results = await runBounded(tasks, concurrency, task =>
+        receivedSignal === undefined
+          ? runClangAsync(task.label, task.args, active)
+          : Promise.resolve({ label: task.label, status: null, output: '', error: undefined })
+      ).finally(() => {
         process.off('SIGINT', onSigint)
         process.off('SIGTERM', onSigterm)
       })

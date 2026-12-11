@@ -1,14 +1,13 @@
 import { existsSync } from 'node:fs'
-import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Worker } from 'node:worker_threads'
 import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
 import * as Schema from 'effect/Schema'
 import * as Scope from 'effect/Scope'
-import { distSourceDigest } from '../../src/core/dist-bundle.ts'
+import { distEntryPath } from '../../src/core/dist-bundle.ts'
 import { errorText } from '../../src/core/error-text.ts'
-import { INSTALLATION_ROOT } from '../../src/core/installation-root.ts'
+import type { RuntimeEntryName } from '../../src/core/installation-root.ts'
 import {
   WorkspaceError,
   type IsolateResult,
@@ -48,10 +47,10 @@ const isWorkerMessage = Schema.is(WorkspaceWorkerMessageSchema)
 
 const resolvedEntryPaths = new Map<string, string | null>()
 
-export const bundledEntryPath = (name: string): string | undefined => {
+export const bundledEntryPath = (name: RuntimeEntryName): string | undefined => {
   let resolved = resolvedEntryPaths.get(name)
   if (resolved === undefined) {
-    const path = join(INSTALLATION_ROOT, '.dev', 'dist', distSourceDigest(), `${name}.mjs`)
+    const path = distEntryPath(name)
     resolved = existsSync(path) ? path : null
     resolvedEntryPaths.set(name, resolved)
   }

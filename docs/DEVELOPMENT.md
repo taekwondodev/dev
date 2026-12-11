@@ -8,12 +8,13 @@ Dev source and npm dependencies belong in the installation checkout, not in proj
 brew install shellcheck
 cd ~/Developer/dev
 npm ci
+npm run build
 npm run lint
 npm start
 ```
 
 - On macOS, prefer the official statically linked nodejs.org binary over Homebrew's dynamically linked formula for faster launch times.
-- Native addon requires Xcode Command Line Tools (`xcode-select --install`) and Node headers (`include/node/node_api.h`). After fixing a native compilation failure, restart dev (a running process caches its first build failure).
+- Native addon requires Xcode Command Line Tools (`xcode-select --install`) and Node headers (`include/node/node_api.h`). Run `npm run build-addon` after editing `src/native/*`, `npm run build-dist` after editing `src/**/*.ts`, or `npm run build` for both (`npm run setup`, `npm run update`, and `npm run check` run both automatically).
 - Before `npm install` or `npm uninstall`, remove `node_modules/@earendil-works` if present so npm cannot prune the linked Pi packages.
 - Known Pi limit: forking before the first user message can fail after a workspace handoff ([#98](https://github.com/taekwondodev/dev/issues/98)).
 

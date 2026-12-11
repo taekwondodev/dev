@@ -1,5 +1,5 @@
-import { createHash, randomUUID } from 'node:crypto'
-import { lstatSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { mkdirSync, renameSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { INSTALLATION_ROOT, RUNTIME_ENTRIES, type RuntimeEntryName } from './installation-root.ts'
 
@@ -19,71 +19,31 @@ const STANDALONE_ENTRY_NAMES = [
 ] as const satisfies readonly RuntimeEntryName[]
 export const STANDALONE_ENTRIES = STANDALONE_ENTRY_NAMES.map(name => RUNTIME_ENTRIES[name])
 
-const BUNDLE_FORMAT_TAG = 'dev-dist-esm-node26'
-const DIST_HASH_NAME = /^[0-9a-f]{16}$/
-const BUILD_STAGING_GRACE_MS = 60_000
+export const distDirectory = (root: string = INSTALLATION_ROOT): string =>
+  join(root, '.dev', 'dist')
 
-const hashFileStamp = (hash: ReturnType<typeof createHash>, label: string, path: string): void => {
-  const info = statSync(path, { bigint: true })
-  hash
-    .update('\0')
-    .update(label)
-    .update('\0')
-    .update(String(info.size))
-    .update(':')
-    .update(String(info.mtimeNs))
+export const distEntryPath = (name: RuntimeEntryName, root: string = INSTALLATION_ROOT): string =>
+  join(distDirectory(root), `${name}.mjs`)
+
+const errorCode = (cause: unknown): string | undefined =>
+  typeof cause === 'object' && cause !== null && 'code' in cause && typeof cause.code === 'string'
+    ? cause.code
+    : undefined
+
+const isDirectoryOccupied = (cause: unknown): boolean => {
+  const code = errorCode(cause)
+  return code === 'ENOTEMPTY' || code === 'EEXIST'
 }
 
-const collectTypeScriptFiles = (dir: string, prefix: string, out: string[]): void => {
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const rel = prefix === '' ? entry.name : `${prefix}/${entry.name}`
-    if (entry.isDirectory()) collectTypeScriptFiles(join(dir, entry.name), rel, out)
-    else if (entry.name.endsWith('.ts')) out.push(rel)
-  }
-}
+const SWAP_ATTEMPTS = 8
 
-export const distSourceDigest = (root: string = INSTALLATION_ROOT): string => {
-  const hash = createHash('sha256')
-  hash
-    .update(BUNDLE_FORMAT_TAG)
-    .update('\0')
-    .update(process.versions.node)
-    .update('\0')
-    .update(process.arch)
-  hashFileStamp(hash, 'package.json', join(root, 'package.json'))
-  const lockPath = join(root, 'package-lock.json')
-  try {
-    hashFileStamp(hash, 'package-lock.json', lockPath)
-  } catch (cause) {
-    if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') throw cause
-  }
-  const srcDir = join(root, 'src')
-  const files: string[] = []
-  collectTypeScriptFiles(srcDir, '', files)
-  files.sort()
-  for (const file of files) hashFileStamp(hash, file, join(srcDir, file))
-  return hash.digest('hex').slice(0, 16)
-}
+export const buildDistBundle = async (root: string = INSTALLATION_ROOT): Promise<string> => {
+  const devRoot = join(root, '.dev')
+  const distRoot = distDirectory(root)
+  mkdirSync(devRoot, { recursive: true, mode: 0o700 })
 
-const isRegularNonSymlink = (path: string): boolean => {
-  try {
-    const info = lstatSync(path)
-    return !info.isSymbolicLink() && info.isFile()
-  } catch {
-    return false
-  }
-}
-
-export const ensureDistBundle = async (root: string = INSTALLATION_ROOT): Promise<string> => {
-  const digest = distSourceDigest(root)
-  const distRoot = join(root, '.dev', 'dist')
-  const targetDir = join(distRoot, digest)
-  const launcherEntry = join(targetDir, 'launcher-runtime.mjs')
-  if (isRegularNonSymlink(launcherEntry)) return launcherEntry
-
-  mkdirSync(distRoot, { recursive: true, mode: 0o700 })
-  const staging = join(distRoot, `.build-${randomUUID()}`)
-  let renamed = false
+  const staging = join(devRoot, `.dist-build-${randomUUID()}`)
+  let promoted = false
   try {
     const esbuild = await import('esbuild')
     const sharedOptions = {
@@ -122,41 +82,47 @@ export const ensureDistBundle = async (root: string = INSTALLATION_ROOT): Promis
         splitting: false,
       }),
     ])
-    try {
-      renameSync(staging, targetDir)
-      renamed = true
-    } catch (cause) {
-      if (!isRegularNonSymlink(launcherEntry)) throw cause
-    }
-  } finally {
-    if (!renamed) rmSync(staging, { recursive: true, force: true })
-  }
-  return launcherEntry
-}
-
-export const pruneDistBundles = (keepDigest: string, root: string = INSTALLATION_ROOT): void => {
-  const distRoot = join(root, '.dev', 'dist')
-  let entries: string[]
-  try {
-    entries = readdirSync(distRoot)
-  } catch (cause) {
-    if ((cause as NodeJS.ErrnoException).code === 'ENOENT') return
-    throw cause
-  }
-  const cutoff = Date.now() - BUILD_STAGING_GRACE_MS
-  for (const entry of entries) {
-    if (entry === keepDigest) continue
-    const target = join(distRoot, entry)
-    if (DIST_HASH_NAME.test(entry)) {
-      rmSync(target, { recursive: true, force: true })
-      continue
-    }
-    if (entry.startsWith('.build-')) {
+    for (let attempt = 0; attempt < SWAP_ATTEMPTS; attempt += 1) {
+      const backup = join(devRoot, `.dist-old-${randomUUID()}`)
+      let movedExisting = false
       try {
-        if (lstatSync(target).mtimeMs < cutoff) rmSync(target, { recursive: true, force: true })
+        renameSync(distRoot, backup)
+        movedExisting = true
       } catch (cause) {
-        if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') throw cause
+        if (errorCode(cause) !== 'ENOENT') throw cause
+      }
+      try {
+        renameSync(staging, distRoot)
+        promoted = true
+        if (movedExisting) {
+          try {
+            rmSync(backup, { recursive: true, force: true })
+          } catch {}
+        }
+        break
+      } catch (cause) {
+        if (movedExisting) {
+          let restored = false
+          try {
+            renameSync(backup, distRoot)
+            restored = true
+          } catch {}
+          if (!restored) {
+            try {
+              rmSync(backup, { recursive: true, force: true })
+            } catch {}
+          }
+        }
+        if (isDirectoryOccupied(cause) && attempt + 1 < SWAP_ATTEMPTS) continue
+        throw cause
       }
     }
+  } finally {
+    if (!promoted) {
+      try {
+        rmSync(staging, { recursive: true, force: true })
+      } catch {}
+    }
   }
+  return distEntryPath('launcher-runtime', root)
 }

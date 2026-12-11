@@ -4,7 +4,6 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { withCompileCache } from '../core/compile-cache.ts'
 import { runtimeEntryUrl } from '../core/installation-root.ts'
-import { withNativeAddon } from '../core/native.ts'
 import type { CoordinationOptions } from '../core/runtime-coordination.ts'
 
 const entry = fileURLToPath(runtimeEntryUrl('cleanup-runtime'))
@@ -37,7 +36,7 @@ export const requestCleanup = (
         detached: true,
         stdio: 'ignore',
         cwd: '/',
-        env: withNativeAddon(withCompileCache(process.env)),
+        env: withCompileCache(process.env),
       }
     )
     child.on('error', () => {})

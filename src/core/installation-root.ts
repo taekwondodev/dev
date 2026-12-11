@@ -2,17 +2,13 @@ import { realpathSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
-const DIST_HASH = /^[0-9a-f]{16}$/
 const currentDir = dirname(fileURLToPath(import.meta.url))
 const parentDir = dirname(currentDir)
 const grandParentDir = dirname(parentDir)
 
-export const runningFromDist =
-  DIST_HASH.test(basename(currentDir)) &&
-  basename(parentDir) === 'dist' &&
-  basename(grandParentDir) === '.dev'
+export const runningFromDist = basename(currentDir) === 'dist' && basename(parentDir) === '.dev'
 
-export const INSTALLATION_ROOT = runningFromDist ? dirname(grandParentDir) : grandParentDir
+export const INSTALLATION_ROOT = grandParentDir
 
 export const RUNTIME_ENTRIES = {
   'launcher-runtime': 'launcher/runtime.ts',

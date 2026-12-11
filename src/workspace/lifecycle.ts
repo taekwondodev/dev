@@ -30,7 +30,6 @@ import {
 } from './protocol.ts'
 import { withCompileCache } from '../core/compile-cache.ts'
 import { runtimeEntryUrl } from '../core/installation-root.ts'
-import { withNativeAddon } from '../core/native.ts'
 import { errorText } from '../core/error-text.ts'
 import { defaultAuthorityRoot } from './authority-root.ts'
 
@@ -97,7 +96,7 @@ export const makeWorkspaceLifecycle = Effect.fnUntraced(function* (options?: {
     Effect.sync(() =>
       startWorker(runtimeEntryUrl('workspace-worker'), {
         workerData: options?.root === undefined ? {} : { root: options.root },
-        env: withNativeAddon(withCompileCache(process.env)),
+        env: withCompileCache(process.env),
         execArgv: process.execArgv.filter(argument => !argument.startsWith('--input-type')),
       })
     ),

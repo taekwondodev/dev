@@ -6,8 +6,8 @@ import { parseArgs } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import type { CheckOutcome } from '../scripts/upgrade-checks.ts'
 import { linkPiDeclarationsSync } from '../scripts/resolve-pi.ts'
-import { ensureDistBundle } from '../src/core/dist-bundle.ts'
-import { ensureNative } from '../src/core/native.ts'
+import { buildNativeAddon } from '../scripts/build-addon.ts'
+import { buildDistBundle } from '../src/core/dist-bundle.ts'
 
 interface Job {
   readonly suite: string
@@ -247,8 +247,7 @@ const chosen = selected.length > 0 ? selected : everySuite
 linkPiDeclarationsSync()
 const runtimeFreeSuites = new Set(['lint', 'format:check'])
 if (chosen.some(suite => !runtimeFreeSuites.has(suite))) {
-  ensureNative()
-  await ensureDistBundle()
+  await Promise.all([buildNativeAddon(), buildDistBundle()])
 }
 const durations = readDurations()
 const jobs = chosen.flatMap(suite =>
