@@ -125,6 +125,11 @@ try {
   mkdirSync(repo)
   mkdirSync(dataHome)
   mkdirSync(join(home, '.agents', 'skills'), { recursive: true })
+  mkdirSync(join(home, '.pi', 'agent'), { recursive: true })
+  writeFileSync(
+    join(home, '.pi', 'agent', 'settings.json'),
+    JSON.stringify({ radiusIntroShown: true })
+  )
   const profiles = installProfileFixture(join(sandbox, 'profiles'))
   git(['init', '--quiet', '-b', 'main'], repo)
   writeFileSync(join(repo, 'AGENTS.md'), 'launcher tui probe\n')
@@ -323,6 +328,7 @@ try {
       env: {
         ...process.env,
         HOME: home,
+        PI_CODING_AGENT_DIR: undefined,
         ...(containedHistory ? { DEV_DATA_HOME: undefined } : {}),
         PI_OFFLINE: '1',
         PI_TELEMETRY_DISABLED: '1',

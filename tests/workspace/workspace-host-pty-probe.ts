@@ -90,6 +90,7 @@ const mkdir = (path: string): void => {
 }
 for (const path of [sessionDir, agentDir, dataHome, join(fixture, 'home', '.agents', 'skills')])
   mkdir(path)
+writeFileSync(join(agentDir, 'settings.json'), JSON.stringify({ radiusIntroShown: true }))
 process.env.HOME = join(fixture, 'home')
 installProfileFixture(join(fixture, 'profiles'))
 process.env.PI_CODING_AGENT_DIR = agentDir

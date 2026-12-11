@@ -10,6 +10,7 @@ import * as Predicate from 'effect/Predicate'
 import * as Schema from 'effect/Schema'
 import { errorText } from '../src/core/error-text.ts'
 import { resolvePiPackage } from '../src/core/pi-runtime.ts'
+import { holdExistingInstallationForRemoval } from '../src/core/runtime-coordination.ts'
 import { WorkspaceAuthority } from '../src/workspace/authority.ts'
 import { defaultAuthorityRoot } from '../src/workspace/authority-root.ts'
 import {
@@ -436,6 +437,11 @@ const hasMergedPullRequest = Effect.fnUntraced(function* (branch: string, head: 
   return false
 })
 
+const isCoordinationArtifact = (path: string): boolean =>
+  path === '.dev/coordination/installation.lock' ||
+  path.startsWith('.dev/coordination/conversations/') ||
+  /^\.dev\/coordination\/conversations\.[0-9a-f-]{36}\.retired\//.test(path)
+
 const reclaimWorktree = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem
   if (!(yield* fs.exists(worktree))) {
@@ -446,40 +452,59 @@ const reclaimWorktree = Effect.gen(function* () {
     new UpgradeError({ message: `Refusing to reuse ${worktree}: ${reason}.` })
   if ((yield* inWorktree(['rev-parse', '--show-toplevel'])) !== (yield* fs.realPath(worktree)))
     return yield* refuse('it is not a Git worktree; remove the directory first')
-  const leftovers = (yield* worktreePaths(['--ignored'])).filter(
-    path =>
-      !path.startsWith('node_modules/') &&
-      !path.startsWith('.dev/native/') &&
-      !path.startsWith('.dev/dist/') &&
-      basename(path) !== '.DS_Store'
-  )
-  const branch = yield* inWorktree(['branch', '--show-current'])
-  const unmerged = yield* inWorktree(['rev-list', 'HEAD', '--not', 'origin/main'])
-  const ownAttempt = unmerged === '' && leftovers.every(path => manifestFiles.includes(path))
-  if (!ownAttempt && leftovers.length > 0)
-    return yield* refuse(
-      `it has uncommitted or ignored files (${listed(leftovers)}); commit and push them, or remove them`
-    )
-  if (
-    (yield* inWorktree(['rev-list', 'HEAD', '--not', '--remotes'])) !== '' &&
-    !(yield* hasMergedPullRequest(branch, yield* inWorktree(['rev-parse', 'HEAD'])))
-  )
-    return yield* refuse(
-      `it has commits that are not on origin; push them with git -C ${worktree} push origin HEAD:${branch === '' ? '<branch>' : branch}`
-    )
-  if (ownAttempt) {
-    yield* inWorktree(['reset', '--quiet', '--hard'])
-    if (branch.startsWith(branchPrefix))
-      yield* structural(
-        Effect.andThen(
-          inWorktree(['switch', '--quiet', '--detach']),
-          git(['branch', '--delete', '--force', branch])
+  return yield* Effect.acquireUseRelease(
+    Effect.try({
+      try: () => holdExistingInstallationForRemoval(worktree),
+      catch: cause => {
+        const detail = withoutFinalPeriod(errorText(cause))
+        return refuse(
+          detail.startsWith('Target installation is still in use:')
+            ? 'a dev session or maintenance process is running from it; stop that process and retry'
+            : `${detail}; inspect or remove ${join(worktree, '.dev', 'coordination')} and retry`
         )
-      )
-  }
-  yield* fs.remove(join(worktree, 'node_modules'), { recursive: true, force: true })
-  yield* fs.remove(join(worktree, '.dev', 'dist'), { recursive: true, force: true })
-  return true
+      },
+    }),
+    () =>
+      Effect.gen(function* () {
+        const leftovers = (yield* worktreePaths(['--ignored'])).filter(
+          path =>
+            !path.startsWith('node_modules/') &&
+            !path.startsWith('.dev/native/') &&
+            !path.startsWith('.dev/dist/') &&
+            !isCoordinationArtifact(path) &&
+            basename(path) !== '.DS_Store'
+        )
+        const branch = yield* inWorktree(['branch', '--show-current'])
+        const unmerged = yield* inWorktree(['rev-list', 'HEAD', '--not', 'origin/main'])
+        const ownAttempt = unmerged === '' && leftovers.every(path => manifestFiles.includes(path))
+        if (!ownAttempt && leftovers.length > 0)
+          return yield* refuse(
+            `it has uncommitted or ignored files (${listed(leftovers)}); commit and push them, or remove them`
+          )
+        if (
+          (yield* inWorktree(['rev-list', 'HEAD', '--not', '--remotes'])) !== '' &&
+          !(yield* hasMergedPullRequest(branch, yield* inWorktree(['rev-parse', 'HEAD'])))
+        )
+          return yield* refuse(
+            `it has commits that are not on origin; push them with git -C ${worktree} push origin HEAD:${branch === '' ? '<branch>' : branch}`
+          )
+        if (ownAttempt) {
+          yield* inWorktree(['reset', '--quiet', '--hard'])
+          if (branch.startsWith(branchPrefix))
+            yield* structural(
+              Effect.andThen(
+                inWorktree(['switch', '--quiet', '--detach']),
+                git(['branch', '--delete', '--force', branch])
+              )
+            )
+        }
+        yield* fs.remove(join(worktree, 'node_modules'), { recursive: true, force: true })
+        yield* fs.remove(join(worktree, '.dev', 'dist'), { recursive: true, force: true })
+        yield* fs.remove(join(worktree, '.dev', 'coordination'), { recursive: true, force: true })
+        return true
+      }),
+    release => Effect.sync(release)
+  )
 })
 
 export type WorktreeHead =

@@ -67,6 +67,7 @@ const filterMarker = join(fixture, 'checkout-filter-ran')
 git(['config', 'filter.probe.smudge', `touch ${JSON.stringify(filterMarker)}`], lead)
 
 for (const path of [sessionDir, agentDir, dataHome]) mkdir(path)
+writeFileSync(join(agentDir, 'settings.json'), JSON.stringify({ radiusIntroShown: true }))
 const trustStore = new pi.ProjectTrustStore(agentDir)
 trustStore.set(fixture, false)
 process.env.HOME = join(fixture, 'home')

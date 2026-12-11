@@ -318,12 +318,22 @@ try {
     assert.equal(webIsolation.status, 0, webIsolation.stderr)
   }
   const cleanupHome = join(sandbox, 'cleanup-boot')
+  const cleanupInstallation = join(sandbox, 'cleanup-installation')
+  const cleanupAuthority = join(sandbox, 'cleanup-authority')
   mkdirSync(cleanupHome, { mode: 0o700 })
+  mkdirSync(cleanupInstallation, { mode: 0o700 })
   const cleanupBoot = spawnSync(
     process.execPath,
     [
       join(distDir, 'cleanup-runtime.mjs'),
-      JSON.stringify({ dataHome: cleanupHome, trigger: 'graceful-exit' }),
+      JSON.stringify({
+        dataHome: cleanupHome,
+        trigger: 'graceful-exit',
+        coordination: {
+          installationPath: cleanupInstallation,
+          namespacePath: cleanupAuthority,
+        },
+      }),
     ],
     {
       encoding: 'utf8',
@@ -334,6 +344,10 @@ try {
   assert.ok(
     existsSync(join(cleanupHome, CLEANUP_STAMP_FILE)),
     'bundled cleanup-runtime.mjs executed cleanup and wrote its completion stamp'
+  )
+  assert.ok(
+    existsSync(join(cleanupInstallation, '.dev', 'coordination', 'installation.lock')),
+    'bundled cleanup-runtime.mjs kept coordination locks inside its isolated installation path'
   )
   const base = { ...process.env, TMPDIR: join(sandbox, 'inherit'), NODE_COMPILE_CACHE: undefined }
   const inherited = inherit(base)
