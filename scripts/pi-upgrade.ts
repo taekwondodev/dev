@@ -11,6 +11,7 @@ import * as HttpClient from 'effect/http/HttpClient'
 import * as HttpClientResponse from 'effect/http/HttpClientResponse'
 import { errorText } from '../src/core/error-text.ts'
 import { resolvePiPackage } from '../src/core/pi-runtime.ts'
+import { lstatIfExists } from '../src/workspace/platform.ts'
 import { checkout, run, streamed, upgradeHome } from './checkout.ts'
 import { type AuditDelta, type AuditSummary, auditAt, diffAudit } from './npm-audit.ts'
 import { PiVersion } from './pi-pin.ts'
@@ -318,8 +319,17 @@ const resolveCandidateAt = (releasePath: string) =>
     )
   )
 
+const assertRealDirectory = Effect.fnUntraced(function* (path: string, label: string) {
+  const info = yield* Effect.sync(() => lstatIfExists(path))
+  if (info !== undefined && (info.isSymbolicLink() || !info.isDirectory()))
+    return yield* new PiUpgradeError({
+      message: `Refusing upgrade: ${label} is not a real directory (${path}).`,
+    })
+})
+
 const pruneCandidateCache = Effect.fnUntraced(function* (keepEntry: string) {
   const fs = yield* FileSystem.FileSystem
+  yield* assertRealDirectory(candidateRelease, 'Pi candidate cache')
   if (!(yield* fs.exists(candidateRelease))) return
   const entries = yield* fs.readDirectory(candidateRelease)
   yield* Effect.forEach(
@@ -329,11 +339,15 @@ const pruneCandidateCache = Effect.fnUntraced(function* (keepEntry: string) {
   )
 })
 
-const ensureCandidate = Effect.fnUntraced(function* (version: PiVersion) {
+export const ensureCandidate = Effect.fnUntraced(function* (version: PiVersion) {
   const fs = yield* FileSystem.FileSystem
   const targetDir = candidatePathForVersion(version)
+  yield* assertRealDirectory(upgradeHome, 'Upgrade staging directory')
+  yield* assertRealDirectory(candidateRelease, 'Pi candidate cache')
+  yield* assertRealDirectory(targetDir, `Pi ${version} cache entry`)
   yield* fs.makeDirectory(upgradeHome, { recursive: true, mode: 0o700 })
   yield* fs.makeDirectory(candidateRelease, { recursive: true, mode: 0o700 })
+  yield* assertRealDirectory(candidateRelease, 'Pi candidate cache')
 
   const cached = yield* resolveCandidateAt(targetDir).pipe(
     Effect.filterOrFail(
@@ -348,6 +362,7 @@ const ensureCandidate = Effect.fnUntraced(function* (version: PiVersion) {
   }
 
   const stagingDir = join(candidateRelease, `.${version}.staging`)
+  yield* assertRealDirectory(stagingDir, `Pi ${version} staging directory`)
   yield* fs.remove(stagingDir, { recursive: true, force: true })
   yield* fs.makeDirectory(stagingDir, { mode: 0o700 })
   yield* Effect.forEach(

@@ -1,6 +1,10 @@
 import { mkdirSync, readdirSync, realpathSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
-import { acquireExclusiveLock, CoordinationError } from '../core/runtime-coordination.ts'
+import { basename, dirname, join } from 'node:path'
+import {
+  acquireExclusiveLock,
+  CoordinationError,
+  holdExistingInstallationForRemoval,
+} from '../core/runtime-coordination.ts'
 import type { WorkspaceAuthority } from './authority.ts'
 import { blocked, requireReview, WorkspaceError, type WorkspaceId } from './domain.ts'
 import { acquireStructureGate, type GateRelease } from './gates.ts'
@@ -10,6 +14,10 @@ import { lstatIfExists } from './platform.ts'
 
 export const upgradeBranch = /^chore\/upgrade-\d{4}-\d{2}-\d{2}(?:-\d+)?$/
 export const UPGRADE_LOCK_NAME = 'upgrade.lock'
+
+export const isUpgradeStagingWorktree = (git: Pick<GitWorkspace, 'path' | 'commonPath'>): boolean =>
+  basename(git.commonPath) === '.git' &&
+  git.path === join(dirname(git.commonPath), '.dev', 'upgrade', 'worktree')
 
 const git = (checkout: string, args: readonly string[]): string => {
   const result = gitResult(checkout, args)
@@ -127,42 +135,51 @@ const removeUpgradeWorktree = ({
   path,
   structure: acquireStructure,
 }: UpgradeWorktreeClaim): string => {
-  const structure = acquireStructure()
+  const releaseInstallation = whenBusy(
+    () => holdExistingInstallationForRemoval(path),
+    `The upgrade worktree ${path} is in use by a dev session or maintenance process. Stop that process, then retry.`
+  )
   try {
-    const entry = git(source.path, ['worktree', 'list', '--porcelain', '-z'])
-      .split('\0\0')
-      .map(value => value.split('\0'))
-      .find(fields =>
-        fields.some(field => {
-          if (!field.startsWith('worktree ')) return false
-          const listed = field.slice('worktree '.length)
-          if (listed === path) return true
-          try {
-            return realpathSync.native(listed) === path
-          } catch {
-            return false
-          }
-        })
-      )
-    const branch = entry
-      ?.find(field => field.startsWith('branch refs/heads/'))
-      ?.slice('branch refs/heads/'.length)
-    if (branch !== undefined && !upgradeBranch.test(branch))
-      requireReview(`Upgrade worktree has an unexpected branch: ${branch}`)
-    if (lstatIfExists(path) !== undefined) {
-      const actual = canonicalGitWorkspace(path)
-      if (actual.path !== path || actual.commonPath !== source.commonPath)
-        requireReview(`Upgrade worktree identity changed: ${path}`)
-      if (entry === undefined) requireReview(`Upgrade worktree is not registered with Git: ${path}`)
+    const structure = acquireStructure()
+    try {
+      const entry = git(source.path, ['worktree', 'list', '--porcelain', '-z'])
+        .split('\0\0')
+        .map(value => value.split('\0'))
+        .find(fields =>
+          fields.some(field => {
+            if (!field.startsWith('worktree ')) return false
+            const listed = field.slice('worktree '.length)
+            if (listed === path) return true
+            try {
+              return realpathSync.native(listed) === path
+            } catch {
+              return false
+            }
+          })
+        )
+      const branch = entry
+        ?.find(field => field.startsWith('branch refs/heads/'))
+        ?.slice('branch refs/heads/'.length)
+      if (branch !== undefined && !upgradeBranch.test(branch))
+        requireReview(`Upgrade worktree has an unexpected branch: ${branch}`)
+      if (lstatIfExists(path) !== undefined) {
+        const actual = canonicalGitWorkspace(path)
+        if (actual.path !== path || actual.commonPath !== source.commonPath)
+          requireReview(`Upgrade worktree identity changed: ${path}`)
+        if (entry === undefined)
+          requireReview(`Upgrade worktree is not registered with Git: ${path}`)
+      }
+      if (entry !== undefined) git(source.path, ['worktree', 'remove', '--force', '--', path])
+      if (lstatIfExists(path) !== undefined)
+        requireReview(`Upgrade worktree remains after removal: ${path}`)
+      if (branch !== undefined) git(source.path, ['branch', '--delete', '--force', '--', branch])
+      return entry === undefined
+        ? ''
+        : `Removed upgrade worktree${branch === undefined ? '' : ` and local branch ${branch}`}.\n`
+    } finally {
+      structure()
     }
-    if (entry !== undefined) git(source.path, ['worktree', 'remove', '--force', '--', path])
-    if (lstatIfExists(path) !== undefined)
-      requireReview(`Upgrade worktree remains after removal: ${path}`)
-    if (branch !== undefined) git(source.path, ['branch', '--delete', '--force', '--', branch])
-    return entry === undefined
-      ? ''
-      : `Removed upgrade worktree${branch === undefined ? '' : ` and local branch ${branch}`}.\n`
   } finally {
-    structure()
+    releaseInstallation()
   }
 }

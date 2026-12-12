@@ -10,6 +10,7 @@ import * as Predicate from 'effect/Predicate'
 import * as Schema from 'effect/Schema'
 import { errorText } from '../src/core/error-text.ts'
 import { resolvePiPackage } from '../src/core/pi-runtime.ts'
+import { holdExistingInstallationForRemoval } from '../src/core/runtime-coordination.ts'
 import { WorkspaceAuthority } from '../src/workspace/authority.ts'
 import { defaultAuthorityRoot } from '../src/workspace/authority-root.ts'
 import { claimUpgradeWorktree, type UpgradeWorktreeClaim } from '../src/workspace/upgrade.ts'
@@ -372,7 +373,7 @@ const changedVersions = (
       base[name] === head[name] ? [] : [{ name, section, from: base[name], to: head[name] }]
     )
 
-const dependencyChanges = (base: Manifest, head: Manifest): readonly Change[] => [
+export const dependencyChanges = (base: Manifest, head: Manifest): readonly Change[] => [
   ...changedVersions('dependencies', base.dependencies, head.dependencies),
   ...changedVersions('devDependencies', base.devDependencies, head.devDependencies),
   ...changedVersions('overrides', stringOverrides(base.overrides), stringOverrides(head.overrides)),
@@ -400,6 +401,11 @@ const worktreePaths = Effect.fnUntraced(function* (flags: readonly string[]) {
   return paths
 })
 
+const isCoordinationArtifact = (path: string): boolean =>
+  path === '.dev/coordination/installation.lock' ||
+  path.startsWith('.dev/coordination/conversations/') ||
+  /^\.dev\/coordination\/conversations\.[0-9a-f-]{36}\.retired\//.test(path)
+
 const reclaimWorktree = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem
   if (!(yield* fs.exists(worktree))) {
@@ -410,27 +416,53 @@ const reclaimWorktree = Effect.gen(function* () {
     new UpgradeError({ message: `Refusing to reuse ${worktree}: ${reason}.` })
   if ((yield* inWorktree(['rev-parse', '--show-toplevel'])) !== (yield* fs.realPath(worktree)))
     return yield* refuse('it is not a Git worktree; remove the directory first')
-  const leftovers = (yield* worktreePaths(['--ignored'])).filter(
-    path =>
-      !path.startsWith('node_modules/') &&
-      !path.startsWith('.dev/native/') &&
-      !path.startsWith('.dev/dist/') &&
-      basename(path) !== '.DS_Store'
+  return yield* Effect.acquireUseRelease(
+    Effect.try({
+      try: () => holdExistingInstallationForRemoval(worktree),
+      catch: cause => {
+        const detail = errorText(cause).trim().replace(/\.+$/, '')
+        return refuse(
+          detail.startsWith('Target installation is still in use:')
+            ? 'a dev session or maintenance process is running from it; stop that process and retry'
+            : `${detail}; inspect or remove ${join(worktree, '.dev', 'coordination')} and retry`
+        )
+      },
+    }),
+    () =>
+      Effect.gen(function* () {
+        const leftovers = (yield* worktreePaths(['--ignored'])).filter(
+          path =>
+            !path.startsWith('node_modules/') &&
+            !path.startsWith('.dev/native/') &&
+            !path.startsWith('.dev/dist/') &&
+            !isCoordinationArtifact(path) &&
+            basename(path) !== '.DS_Store'
+        )
+        const unreferenced = yield* inWorktree([
+          'rev-list',
+          'HEAD',
+          '--not',
+          '--branches',
+          '--remotes',
+        ])
+        const ownAttempt =
+          unreferenced === '' && leftovers.every(path => manifestFiles.includes(path))
+        if (!ownAttempt && leftovers.length > 0)
+          return yield* refuse(
+            `it has uncommitted or ignored files (${listed(leftovers)}); commit or remove them`
+          )
+        if (unreferenced !== '')
+          return yield* refuse(
+            `it has detached commits not on any branch; inspect ${worktree} or save them to a branch first`
+          )
+        if (leftovers.length > 0) yield* inWorktree(['reset', '--quiet', '--hard'])
+        yield* fs.remove(join(worktree, 'node_modules'), { recursive: true, force: true })
+        yield* fs.remove(join(worktree, '.dev', 'dist'), { recursive: true, force: true })
+        yield* fs.remove(join(worktree, '.dev', 'coordination'), { recursive: true, force: true })
+        return true
+      }),
+    release => Effect.sync(release)
   )
-  const unreferenced = yield* inWorktree(['rev-list', 'HEAD', '--not', '--branches', '--remotes'])
-  const ownAttempt = unreferenced === '' && leftovers.every(path => manifestFiles.includes(path))
-  if (!ownAttempt && leftovers.length > 0)
-    return yield* refuse(
-      `it has uncommitted or ignored files (${listed(leftovers)}); commit or remove them`
-    )
-  if (unreferenced !== '')
-    return yield* refuse(
-      `it has detached commits not on any branch; inspect ${worktree} or save them to a branch first`
-    )
-  if (leftovers.length > 0) yield* inWorktree(['reset', '--quiet', '--hard'])
-  yield* fs.remove(join(worktree, 'node_modules'), { recursive: true, force: true })
-  yield* fs.remove(join(worktree, '.dev', 'dist'), { recursive: true, force: true })
-  return true
 })
 
 export const placeWorktree = Effect.fnUntraced(function* (start: string) {
@@ -511,7 +543,7 @@ const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/
 
 const matchesVersionHeading = (section: string, version: string): boolean => {
   const firstLine = section.split('\n', 1)[0] ?? ''
-  return new RegExp(`^##\\s+\\[?v?${escapeRegExp(version)}(?:\\]|\\b)`).test(firstLine)
+  return new RegExp(`^##\\s+\\[?v?${escapeRegExp(version)}(?:\\]|\\s|$)`).test(firstLine)
 }
 
 const stripRangePrefix = (spec: string | undefined): string | undefined =>
@@ -533,16 +565,22 @@ export const extractNpmChangelogExcerpt = (
   return content.split('\n').slice(0, NPM_CHANGELOG_MAX_LINES).join('\n').trim()
 }
 
-const collectDependencyEvidence = Effect.fnUntraced(function* (changes: readonly Change[]) {
+export const collectDependencyEvidence = Effect.fnUntraced(function* (
+  changes: readonly Change[],
+  root: string = worktree,
+  changelogsDir: string = npmChangelogsDir
+) {
   const fs = yield* FileSystem.FileSystem
-  yield* fs.remove(npmChangelogsDir, { recursive: true, force: true })
+  yield* fs.remove(changelogsDir, { recursive: true, force: true })
   if (changes.length === 0) return [] as readonly DependencyEvidence[]
-  yield* fs.makeDirectory(npmChangelogsDir, { recursive: true, mode: 0o700 })
-  return yield* Effect.forEach(
-    changes,
+  yield* fs.makeDirectory(changelogsDir, { recursive: true, mode: 0o700 })
+  const byPackage = new Map<string, Change>()
+  for (const change of changes) if (!byPackage.has(change.name)) byPackage.set(change.name, change)
+  const fetched = yield* Effect.forEach(
+    [...byPackage.values()],
     change =>
       Effect.gen(function* () {
-        const pkgDir = join(worktree, 'node_modules', ...change.name.split('/'))
+        const pkgDir = join(root, 'node_modules', ...change.name.split('/'))
         const pkgJsonPath = join(pkgDir, 'package.json')
         const metadata = (yield* fs.exists(pkgJsonPath))
           ? yield* fs
@@ -567,22 +605,27 @@ const collectDependencyEvidence = Effect.fnUntraced(function* (changes: readonly
           if (Option.isNone(raw)) continue
           const excerpt = extractNpmChangelogExcerpt(raw.value, change.from, change.to)
           if (excerpt.length === 0) continue
-          const destination = join(npmChangelogsDir, sanitizePackageFile(change.name))
+          const destination = join(changelogsDir, sanitizePackageFile(change.name))
           yield* fs.writeFileString(destination, `${excerpt}\n`)
           changelogPath = relative(checkout, destination)
           break
         }
-        return {
-          ...change,
-          breaking: isBreaking(change),
-          installedVersion,
-          repository,
-          homepage,
-          changelogPath,
-        } satisfies DependencyEvidence
+        return [change.name, { installedVersion, repository, homepage, changelogPath }] as const
       }),
     { concurrency: 8 }
   )
+  const evidenceByPackage = new Map(fetched)
+  return changes.map(change => {
+    const info = evidenceByPackage.get(change.name)
+    return {
+      ...change,
+      breaking: isBreaking(change),
+      installedVersion: info?.installedVersion,
+      repository: info?.repository,
+      homepage: info?.homepage,
+      changelogPath: info?.changelogPath,
+    } satisfies DependencyEvidence
+  })
 })
 
 const verify = Effect.fnUntraced(function* (
@@ -673,9 +716,10 @@ const dependencyCount = (count: number): string =>
   `${count} ${count === 1 ? 'dependency' : 'dependencies'}`
 
 const commitSubject = (upgrade: Pick<Upgrade, 'pins' | 'changes'>): string => {
+  const uniqueDeps = Arr.dedupe(upgrade.changes.map(change => change.name)).length
   const subjects = [
     ...(upgrade.pins.from === upgrade.pins.to ? [] : [`Pi ${upgrade.pins.to}`]),
-    ...(upgrade.changes.length === 0 ? [] : [dependencyCount(upgrade.changes.length)]),
+    ...(uniqueDeps === 0 ? [] : [dependencyCount(uniqueDeps)]),
   ]
   return `chore: upgrade ${subjects.join(' and ')}`
 }
@@ -710,6 +754,28 @@ const installScriptsLine = (scripts: Option.Option<InstallScriptsDelta>): string
     },
   })
 
+const formatAuditSummary = (audit: AuditSummary, delta: AuditDelta | undefined): string => {
+  const current = auditRow(audit)
+  if (delta === undefined) return current
+  if (
+    delta.kind === 'delta' &&
+    delta.added.length === 0 &&
+    delta.worsened.length === 0 &&
+    delta.resolved.length === 0 &&
+    delta.unchangedCount === 0
+  )
+    return current
+  return `${current}; ${auditDeltaRow(delta)}`
+}
+
+const formatPiAuditSummary = (audit: AuditSummary, delta: AuditDelta): string =>
+  delta.kind === 'unavailable'
+    ? `${auditRow(audit)}; delta ${auditDeltaRow(delta)}`
+    : auditDeltaRow(delta)
+
+const shellWord = (argument: string): string =>
+  /^[\w./:@=-]+$/.test(argument) ? argument : `'${argument.replaceAll("'", String.raw`'\''`)}'`
+
 const piCandidateLabel = (pi: PiComparison | undefined): string => {
   if (pi === undefined) return ''
   return pi.cached ? ' (cached candidate)' : ' (fresh candidate)'
@@ -731,7 +797,7 @@ export const renderSummary = (upgrade: Upgrade, date: string): string => {
     `## Upgrade ${failed.length === 0 ? 'green' : `red (${counted(failed.length, 'failure')})`}`,
     [
       upgrade.branch === undefined
-        ? `Branch: not created (install failed); base \`${upgrade.baseCommit.slice(0, 12)}\`.`
+        ? `Branch: not created${verification.install.passed ? '' : ' (install failed)'}; base \`${upgrade.baseCommit.slice(0, 12)}\`.`
         : `Branch: \`${upgrade.branch}\` at \`${(upgrade.headCommit ?? '').slice(0, 12)}\` (base \`${upgrade.baseCommit.slice(0, 12)}\`, worktree detached).`,
       upgrade.pins.from === upgrade.pins.to
         ? `Pi: ${upgrade.pins.to} (unchanged).`
@@ -751,10 +817,7 @@ export const renderSummary = (upgrade: Upgrade, date: string): string => {
         Option.match(verification.audit, {
           onNone: () => 'not checked (install failed)',
           onSome: audit =>
-            Option.match(verification.auditDelta, {
-              onNone: () => auditRow(audit),
-              onSome: delta => `${auditRow(audit)} (${auditDeltaRow(delta)})`,
-            }),
+            formatAuditSummary(audit, Option.getOrUndefined(verification.auditDelta)),
         })
       )} |`,
       ...(pi === undefined
@@ -764,7 +827,7 @@ export const renderSummary = (upgrade: Upgrade, date: string): string => {
             `| Pi docs changed | ${cell(
               pi.docs.length === 0 ? 'none' : listed(pi.docs.map(doc => doc.page))
             )} |`,
-            `| Pi audit delta | ${cell(auditDeltaRow(pi.auditDelta))} |`,
+            `| Pi audit delta | ${cell(formatPiAuditSummary(pi.audit, pi.auditDelta))} |`,
           ]),
     ].join('\n'),
   ]
@@ -786,7 +849,7 @@ export const renderSummary = (upgrade: Upgrade, date: string): string => {
   }
 
   if (failed.length > 0) {
-    const piPrefix = pi === undefined ? '' : `DEV_PI_RELEASE=${pi.candidateReleasePath} `
+    const piPrefix = pi === undefined ? '' : `DEV_PI_RELEASE=${shellWord(pi.candidateReleasePath)} `
     sections.push(
       [
         '### Failures',
@@ -819,13 +882,17 @@ export const renderSummary = (upgrade: Upgrade, date: string): string => {
   return `${sections.join('\n\n')}\n`
 }
 
-const writeDossier = Effect.fnUntraced(function* (upgrade: Upgrade, date: string) {
+export const writeDossier = Effect.fnUntraced(function* (upgrade: Upgrade, date: string) {
   const fs = yield* FileSystem.FileSystem
   yield* fs.makeDirectory(upgradeHome, { recursive: true, mode: 0o700 })
   const pi = Option.getOrUndefined(upgrade.verification.pi)
 
   yield* fs.remove(piChangelogPath, { force: true })
   yield* fs.remove(piDocsDiffPath, { force: true })
+  if (!upgrade.verification.install.passed) {
+    yield* fs.remove(npmChangelogsDir, { recursive: true, force: true })
+    yield* fs.remove(checkReportPath, { force: true })
+  }
 
   let writtenChangelogPath: string | undefined
   if (pi !== undefined && pi.changelog.kind === 'range') {
@@ -910,21 +977,28 @@ const writeDossier = Effect.fnUntraced(function* (upgrade: Upgrade, date: string
   yield* say(summary)
 })
 
-const commitLocalBranch = Effect.fnUntraced(function* (
+export const commitLocalBranch = Effect.fnUntraced(function* (
+  baseCommit: string,
   pins: { readonly from: PiVersion; readonly to: PiVersion },
   changes: readonly Change[],
-  branch: string
+  date: string
 ) {
   const others = (yield* worktreePaths([])).filter(path => !manifestFiles.includes(path))
   if (others.length > 0)
     return yield* new UpgradeError({
       message: `Not committing upgrade branch: the checks changed ${listed(others)} in ${worktree}.`,
     })
+  const branch = yield* freeBranch(date)
   const subject = commitSubject({ pins, changes })
   yield* inWorktree(['commit', '--message', subject, '--', ...manifestFiles])
   const headCommit = yield* inWorktree(['rev-parse', 'HEAD'])
-  yield* git(['branch', branch, headCommit])
-  return headCommit
+  yield* git(['branch', branch, headCommit]).pipe(
+    Effect.tapError(() =>
+      inWorktree(['reset', '--quiet', '--hard', baseCommit]).pipe(Effect.ignore)
+    )
+  )
+  yield* inWorktree(['reset', '--quiet', '--hard', baseCommit])
+  return { branch, headCommit }
 })
 
 const runLocalUpgrade = Effect.gen(function* () {
@@ -942,7 +1016,6 @@ const runLocalUpgrade = Effect.gen(function* () {
     return yield* say(
       `Nothing to upgrade: main pins the latest Pi ${pi} and every dependency is at its target.\n`
     )
-  const branch = yield* freeBranch(date)
   yield* placeWorktree(baseCommit)
   yield* fs.writeFileString(join(worktree, 'package.json'), upgradedText)
   const verification = yield* verify(baseCommit, base.manifest, head.manifest, changes)
@@ -965,11 +1038,25 @@ const runLocalUpgrade = Effect.gen(function* () {
     })
   }
 
-  const headCommit = yield* commitLocalBranch(pins, changes, branch)
+  const committed = yield* commitLocalBranch(baseCommit, pins, changes, date).pipe(
+    Effect.tapError(() =>
+      writeDossier(
+        {
+          branch: undefined,
+          baseCommit,
+          headCommit: undefined,
+          pins,
+          changes,
+          verification,
+        },
+        date
+      ).pipe(Effect.ignore)
+    )
+  )
   const upgrade: Upgrade = {
-    branch,
+    branch: committed.branch,
     baseCommit,
-    headCommit,
+    headCommit: committed.headCommit,
     pins,
     changes,
     verification,
@@ -977,8 +1064,8 @@ const runLocalUpgrade = Effect.gen(function* () {
   yield* writeDossier(upgrade, date)
   yield* say(
     isGreen(upgrade)
-      ? `Prepared local branch ${branch} (green). Run the upgrade skill to review impact/opportunities and open the PR.\n`
-      : `Prepared local branch ${branch} (red). Inspect ${relative(checkout, dossierPath)}, fix on ${branch} in another worktree, then open the PR once green.\n`
+      ? `Prepared local branch ${committed.branch} (green). Run the upgrade skill to review impact/opportunities and open the PR.\n`
+      : `Prepared local branch ${committed.branch} (red). Inspect ${relative(checkout, dossierPath)}, fix on ${committed.branch} in another worktree, then open the PR once green.\n`
   )
 })
 

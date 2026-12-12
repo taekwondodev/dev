@@ -20,6 +20,7 @@ import {
 } from './gates.ts'
 import { authorityPaths, type AuthorityPaths } from './authority-root.ts'
 import type { GitWorkspace } from './git.ts'
+import { isUpgradeStagingWorktree } from './upgrade.ts'
 import { canonicalPath, isWithin } from './paths.ts'
 import {
   RepositoryCatalogSchema,
@@ -927,6 +928,10 @@ export const registerWorkspace = (
   repo: WorkspaceId,
   git: GitWorkspace
 ): WorkspaceRecord => {
+  if (isUpgradeStagingWorktree(git))
+    blocked(
+      `Cannot use the upgrade staging worktree ${git.path} in a dev session. Check out the upgrade branch in a separate worktree instead.`
+    )
   const { record } = inDb(
     authority,
     repo,

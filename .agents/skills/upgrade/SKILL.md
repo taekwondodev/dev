@@ -41,8 +41,8 @@ Classify every evaluated change into four buckets. Every entry in buckets 1 thro
 
 Present the 4-bucket triage with actionable deltas only (newly added install scripts, `dev` audit findings, or new/worsened Pi audit findings) and wait for user confirmation before applying opportunistic changes or publishing.
 
-- **Apply fixes or approved simplifications:** Check out the upgrade branch from `dossier.json` in a separate worktree (leave `.dev/upgrade/worktree` untouched). Apply changes and run `npm run check` (passing `DEV_PI_RELEASE` from `dossier.json` whenever Pi changed).
-- **Publish PR (only when checks are green and approved):** Load `pr` to push the upgrade branch and open a concise PR (~15 to 25 lines) against `main`, using the bump commit subject as title (updated if adaptations were added) and containing only:
+- **Apply fixes or approved simplifications:** Check out the upgrade branch from `dossier.json` in a separate worktree (leave `.dev/upgrade/worktree` untouched). Apply changes and run `npm run check` (setting `DEV_PI_RELEASE` to `pi.candidateReleasePath` from `dossier.json` whenever Pi changed).
+- **Publish PR (only when checks are green and approved):** Use the `pr` workflow (or `github-cli` directly) to push the upgrade branch and open a concise PR (~15 to 25 lines) against `main`, using the bump commit subject as title (updated if adaptations were added) and containing only:
   - Pi version change with changelog link (plus changed exports/native tools only when non-empty).
   - Compact dependency/override table when non-empty.
   - One-line verification summary (`<passed>/<total> checks passed`, Node version).
