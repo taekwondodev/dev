@@ -50,12 +50,8 @@ try {
   const dataHome = join(sandbox, 'data')
   const home = join(sandbox, 'home')
   const sessions = join(dataHome, 'sessions')
-  for (const path of [area, sessions, join(home, '.agents', 'skills'), join(home, '.pi', 'agent')])
+  for (const path of [area, sessions, join(home, '.agents', 'skills')])
     mkdirSync(path, { recursive: true })
-  writeFileSync(
-    join(home, '.pi', 'agent', 'settings.json'),
-    JSON.stringify({ radiusIntroShown: true })
-  )
   mkdirSync(root, { mode: 0o700 })
   const profiles = installProfileFixture(join(sandbox, 'profiles'))
   for (const name of empty ? [] : ['alpha', 'beta']) {

@@ -79,9 +79,9 @@ import {
   mirrorWorktree,
   type OrbRepository,
 } from '../../src/orb/transfer.ts'
-import { RepositoryRoot } from '../../src/launcher/preferences.ts'
+import { repositoryRootLayer } from '../../src/launcher/preferences.ts'
 import { makeWorkspaceHost, toolEffect } from '../../src/workspace/host.ts'
-import { PublicationDestinations } from '../../src/workspace/tool.ts'
+import { publicationDestinationsLayer } from '../../src/workspace/tool.ts'
 import { orbQuit } from '../../src/launcher/quit-runtime.ts'
 import { makeSessionEnd } from '../../src/launcher/session-end.ts'
 import { loadInstalledPi, makeClaims } from '../workspace/workspace-check-support.ts'
@@ -3182,7 +3182,7 @@ await claim(
         return attached.effect.select(selection)
       },
     }
-    const hostServices = Layer.mergeAll(RepositoryRoot.layer, PublicationDestinations.layer).pipe(
+    const hostServices = Layer.mergeAll(repositoryRootLayer, publicationDestinationsLayer).pipe(
       Layer.provideMerge(NodeServices.layer)
     )
     await Effect.runPromise(

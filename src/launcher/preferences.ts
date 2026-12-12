@@ -233,9 +233,12 @@ export const initRepository = (cwd: string): Effect.Effect<void, PreferencesErro
 export class RepositoryRoot extends Context.Service<
   RepositoryRoot,
   { readonly resolve: (cwd: string) => Effect.Effect<string | undefined> }
->()('dev/preferences/RepositoryRoot') {
-  static readonly layer = Layer.succeed(RepositoryRoot, RepositoryRoot.of({ resolve: gitRoot }))
-}
+>()('dev/preferences/RepositoryRoot') {}
+
+export const repositoryRootLayer = Layer.succeed(
+  RepositoryRoot,
+  RepositoryRoot.of({ resolve: gitRoot })
+)
 
 const projectIdentity = (cwd: string): Effect.Effect<string> =>
   Effect.suspend(() => {

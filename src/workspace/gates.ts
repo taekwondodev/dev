@@ -50,12 +50,10 @@ const holdsPathInRepository = (
 ): boolean => {
   const canonicalCommon = canonicalPathSlot(commonPath)
   const repoRoot = basename(canonicalCommon) === '.git' ? dirname(canonicalCommon) : undefined
-  const upgradeWorktree =
-    repoRoot === undefined ? undefined : join(repoRoot, '.dev', 'upgrade', 'worktree')
   const managedPrefix = `${join(canonicalPathSlot(paths.worktrees), repositoryId)}/`
   for (const [held, count] of heldPathGates) {
     if (count <= 0) continue
-    if (held === repoRoot || held === upgradeWorktree || held.startsWith(managedPrefix)) return true
+    if (held === repoRoot || held.startsWith(managedPrefix)) return true
   }
   return false
 }

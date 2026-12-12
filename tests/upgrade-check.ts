@@ -19,10 +19,13 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import * as NodeServices from '@effect/platform-node/NodeServices'
 import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
+import * as FetchHttpClient from 'effect/http/FetchHttpClient'
 import * as Layer from 'effect/Layer'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
 import * as Scope from 'effect/Scope'
+import type * as NpmAudit from '../scripts/npm-audit.ts'
+import type * as PiUpgrade from '../scripts/pi-upgrade.ts'
 import type * as Upgrade from '../scripts/upgrade.ts'
 import type { PiVersion } from '../scripts/pi-pin.ts'
 import { acquireRuntime } from '../src/core/runtime-coordination.ts'
@@ -305,6 +308,7 @@ try {
     join(checkout, 'package.json'),
     JSON.stringify({ type: 'module', scripts: manifest.scripts, config: { pi: '1.0.0' } })
   )
+  writeFileSync(join(checkout, 'package-lock.json'), '{"packages":{}}\n')
   git(['init', '--quiet', '-b', 'main'])
   git(['config', 'user.name', 'Upgrade Check'])
   git(['config', 'user.email', 'upgrade@example.invalid'])
@@ -338,6 +342,17 @@ registerHooks({
     return { ...loaded, source: source.replace('userInfo().homedir', ${JSON.stringify(JSON.stringify(home))}) }
   }
 })
+const originalFetch = globalThis.fetch
+globalThis.fetch = async (input, init) => {
+  const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+  if (url === 'https://pi.dev/api/latest-version') {
+    return new Response(JSON.stringify({ version: '1.0.0' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })
+  }
+  return originalFetch(input, init)
+}
 `
   )
   git(['worktree', 'add', '--quiet', '-b', branch, worktree])
@@ -352,6 +367,8 @@ registerHooks({
   const candidate = join(checkout, '.dev', 'upgrade', 'pi')
   mkdirSync(candidate)
   writeFileSync(join(candidate, 'keep'), 'Pi candidate\n')
+  const staleDossier = join(checkout, '.dev', 'upgrade', 'summary.md')
+  writeFileSync(staleDossier, 'stale summary\n')
   const unrelated = join(sandbox, 'unrelated')
   git(['worktree', 'add', '--quiet', '-b', 'chore/upgrade-2026-10-14', unrelated])
   const repository = authority.registerRepository(canonicalGitWorkspace(checkout))
@@ -359,15 +376,6 @@ registerHooks({
   mkdirSync(dataHome)
   const sessionFile = join(dataHome, 'session.jsonl')
   writeFileSync(sessionFile, '{}\n')
-  const conversation = { sessionId: 'upgrade-reader', sessionFile, dataHome }
-  const reader = await openLifecycle({ root })
-  try {
-    const attachment = await reader.attach({ cwd: worktree, conversation })
-    await attachment.authorize({ kind: 'read' })
-    await attachment.close()
-  } finally {
-    await reader.close()
-  }
 
   git(['switch', '--quiet', '-c', 'other'])
   git(['push', '--quiet', 'origin', 'other'])
@@ -379,11 +387,12 @@ registerHooks({
   assert.notEqual(git(['rev-parse', 'HEAD']), initial)
   assert.equal(existsSync(worktree), false, 'successful main update removes the upgrade worktree')
   assert.equal(git(['branch', '--list', branch]), '')
-  assert.equal(
-    inspectWorkspaces(authority, { cwd: checkout }).some(view => view.path === worktree),
-    false
-  )
   assert.equal(existsSync(candidate), false, 'a main update removes the pi:update candidate')
+  assert.equal(existsSync(staleDossier), false, 'a main update removes upgrade dossier files')
+  assert.ok(
+    existsSync(join(checkout, '.dev', 'upgrade', 'upgrade.lock')),
+    'upgrade lock stays on disk'
+  )
   assert.ok(existsSync(unrelated))
   assert.notEqual(git(['branch', '--list', 'chore/upgrade-2026-10-14']), '')
   assert.match(
@@ -399,39 +408,39 @@ registerHooks({
   assert.equal(git(['rev-parse', 'HEAD']), beforeRefusal)
 
   git(['worktree', 'add', '--quiet', '-b', branch, worktree])
-  registerWorkspace(authority, repository, canonicalGitWorkspace(worktree))
-  const resuming = await openLifecycle({ root })
-  try {
-    await assert.rejects(resuming.attach({ cwd: worktree, conversation }), /was removed/)
-  } finally {
-    await resuming.close()
-  }
   git(['worktree', 'lock', worktree])
   await assert.rejects(update, /locked/)
   assert.ok(existsSync(worktree))
-  assert.ok(inspectWorkspaces(authority, { cwd: checkout }).some(view => view.path === worktree))
   git(['worktree', 'unlock', worktree])
   git(['worktree', 'remove', worktree])
   await update()
-  assert.equal(
-    inspectWorkspaces(authority, { cwd: checkout }).some(view => view.path === worktree),
-    false
-  )
   assert.notEqual(
     git(['branch', '--list', branch]),
     '',
     'an absent worktree does not authorize guessing a branch'
   )
-  const { claimUpgrade, placeWorktree, renderReport, UpgradeWorktree } = (await import(
-    pathToFileURL(join(checkout, 'scripts', 'upgrade.ts')).href
-  )) as typeof Upgrade
-  const place = (start: string, head: Upgrade.WorktreeHead) =>
+  const {
+    claimUpgrade,
+    collectDependencyEvidence,
+    commitLocalBranch,
+    extractNpmChangelogExcerpt,
+    placeWorktree,
+    renderSummary,
+    upgradeWorktreeLayer,
+    writeDossier,
+  } = (await import(pathToFileURL(join(checkout, 'scripts', 'upgrade.ts')).href)) as typeof Upgrade
+  const { auditDeltaRow, diffAudit } = (await import(
+    pathToFileURL(join(checkout, 'scripts', 'npm-audit.ts')).href
+  )) as typeof NpmAudit
+  const { ensureCandidate } = (await import(
+    pathToFileURL(join(checkout, 'scripts', 'pi-upgrade.ts')).href
+  )) as typeof PiUpgrade
+  const place = (start: string) =>
     Effect.runPromise(
-      placeWorktree(start, Effect.succeed(head)).pipe(
-        Effect.provide(Layer.merge(UpgradeWorktree.layer(root), NodeServices.layer))
+      placeWorktree(start).pipe(
+        Effect.provide(Layer.merge(upgradeWorktreeLayer(root), NodeServices.layer))
       )
     )
-  const pushed = 'chore/upgrade-2026-10-16'
   const running = Scope.makeUnsafe()
   try {
     await Effect.runPromise(
@@ -439,31 +448,16 @@ registerHooks({
         acquireRuntime(dataHome, { installationPath: checkout, namespacePath: root })
       )
     )
-    await place('origin/main', { kind: 'created', branch: pushed })
-    await assert.rejects(
-      () => update('pi:update'),
-      /Cannot list open upgrade pull requests: .*gh is offline/s,
-      'pi:update proceeds while a session runs from the installation'
+    await place('origin/main')
+    assert.equal(git(['branch', '--show-current'], worktree), '', 'upgrade worktree stays detached')
+    const upToDate = await update('pi:update')
+    assert.match(
+      upToDate,
+      /Nothing to upgrade: main pins the latest Pi 1\.0\.0/,
+      'pi:update proceeds while a session runs from the installation without calling gh'
     )
   } finally {
     await Effect.runPromise(Scope.close(running, Exit.void))
-  }
-  const occupantFile = join(dataHome, 'occupant.jsonl')
-  writeFileSync(occupantFile, '{}\n')
-  const occupant = await openLifecycle({ root })
-  try {
-    const attachment = await occupant.attach({
-      cwd: worktree,
-      conversation: { sessionId: 'upgrade-occupant', sessionFile: occupantFile, dataHome },
-    })
-    await attachment.authorize({ kind: 'read' })
-    await assert.rejects(
-      place('origin/main', { kind: 'reset', branch: pushed }),
-      /upgrade worktree .* is in use by a dev session/
-    )
-    await attachment.close()
-  } finally {
-    await occupant.close()
   }
   const structure = acquireStructureGate(
     authority.paths,
@@ -472,7 +466,7 @@ registerHooks({
   )
   try {
     await assert.rejects(
-      place('origin/main', { kind: 'reset', branch: pushed }),
+      place('origin/main'),
       /Another dev operation is creating or removing a worktree/,
       'a held structure gate refuses the worktree change instead of waiting'
     )
@@ -509,15 +503,82 @@ registerHooks({
   }
   await update()
   assert.equal(git(['rev-parse', 'HEAD']), released, 'update merges once the claim is released')
-  await place('origin/main', { kind: 'created', branch: pushed })
-  writeFileSync(join(worktree, 'tracked.txt'), 'fixed upgrade\n')
-  git(['commit', '--quiet', '-am', 'fixed upgrade'], worktree)
-  git(['push', '--quiet', 'origin', pushed], worktree)
-  git(['fetch', '--quiet', 'origin'])
-  registerWorkspace(authority, repository, canonicalGitWorkspace(worktree))
-  await place(`origin/${pushed}`, { kind: 'reset', branch: pushed })
-  assert.equal(git(['branch', '--show-current'], worktree), pushed)
-  assert.equal(readFileSync(join(worktree, 'tracked.txt'), 'utf8'), 'fixed upgrade\n')
+  await place('origin/main')
+  const blockedAttach = await openLifecycle({ root })
+  try {
+    await assert.rejects(
+      blockedAttach.attach({
+        cwd: worktree,
+        conversation: { sessionId: 'upgrade-attach-refused', sessionFile, dataHome },
+      }),
+      /Cannot use the upgrade staging worktree/,
+      'WorkspaceAuthority refuses attaching dev sessions to .dev/upgrade/worktree'
+    )
+    const foreignAttachment = await blockedAttach.attach({
+      cwd: unrelated,
+      conversation: { sessionId: 'upgrade-foreign-read-refused', sessionFile, dataHome },
+    })
+    try {
+      await assert.rejects(
+        foreignAttachment.authorize({
+          kind: 'read',
+          cwd: worktree,
+          execution: {
+            sessionId: 'upgrade-foreign-read-refused',
+            taskKey: 'task-1',
+            attemptId: 'attempt-1',
+            generation: 'gen-1',
+          },
+        }),
+        /Cannot use the upgrade staging worktree/,
+        'WorkspaceAuthority refuses foreign read admission targeting .dev/upgrade/worktree'
+      )
+    } finally {
+      await foreignAttachment.close()
+    }
+  } finally {
+    await blockedAttach.close()
+  }
+  assert.throws(
+    () => registerWorkspace(authority, repository, canonicalGitWorkspace(worktree)),
+    /Cannot use the upgrade staging worktree/,
+    'registerWorkspace refuses registering .dev/upgrade/worktree directly'
+  )
+  assert.equal(
+    inspectWorkspaces(authority, { cwd: checkout }).some(view => view.path === worktree),
+    false,
+    'refused attach and foreign admission leave no WorkspaceAuthority record for .dev/upgrade/worktree'
+  )
+  const worktreeRuntime = Scope.makeUnsafe()
+  try {
+    const lease = await Effect.runPromise(
+      Scope.provide(worktreeRuntime)(
+        acquireRuntime(dataHome, { installationPath: worktree, namespacePath: root })
+      )
+    )
+    await Effect.runPromise(lease.protect({ path: sessionFile, sessionId: 'upgrade-worktree' }))
+    await assert.rejects(
+      place('origin/main'),
+      /Refusing to reuse .*a dev session or maintenance process is running from it/,
+      'a live runtime running from .dev/upgrade/worktree blocks reuse'
+    )
+    await assert.rejects(
+      update,
+      /is in use by a dev session or maintenance process/,
+      'a live runtime running from .dev/upgrade/worktree blocks update cleanup'
+    )
+  } finally {
+    await Effect.runPromise(Scope.close(worktreeRuntime, Exit.void))
+  }
+  writeFileSync(join(worktree, 'tracked.txt'), 'detached commit\n')
+  git(['commit', '--quiet', '-am', 'detached commit'], worktree)
+  await assert.rejects(
+    place('origin/main'),
+    /it has detached commits not on any branch/,
+    'an unreferenced detached commit blocks reuse'
+  )
+  const savedCommit = git(['rev-parse', 'HEAD'], worktree)
+  git(['branch', 'chore/upgrade-2026-10-16', savedCommit])
   const piRelease = join(sandbox, 'pi-release')
   mkdirSync(piRelease)
   writeFileSync(join(piRelease, 'package.json'), '{}\n')
@@ -529,77 +590,39 @@ registerHooks({
   const distCache = join(worktree, '.dev', 'dist', 'launcher-runtime.mjs')
   mkdirSync(join(worktree, '.dev', 'dist'), { recursive: true })
   writeFileSync(distCache, 'bundle\n')
-  const worktreeRuntime = Scope.makeUnsafe()
-  try {
-    const lease = await Effect.runPromise(
-      Scope.provide(worktreeRuntime)(
-        acquireRuntime(dataHome, { installationPath: worktree, namespacePath: root })
-      )
-    )
-    await Effect.runPromise(lease.protect({ path: sessionFile, sessionId: 'upgrade-worktree' }))
-    assert.ok(existsSync(join(worktree, '.dev', 'coordination', 'installation.lock')))
-    assert.ok(existsSync(join(worktree, '.dev', 'coordination', 'conversations')))
-    await assert.rejects(
-      place('origin/main', { kind: 'created', branch: 'chore/upgrade-2026-10-17' }),
-      /Refusing to reuse .*a dev session or maintenance process is running from it; stop that process and retry/,
-      'a live runtime holding the upgrade worktree installation lock blocks reuse'
-    )
-  } finally {
-    await Effect.runPromise(Scope.close(worktreeRuntime, Exit.void))
-  }
-  const retiredConversationDir = join(
-    worktree,
-    '.dev',
-    'coordination',
-    'conversations.01234567-89ab-4def-8123-456789abcdef.retired'
-  )
-  mkdirSync(retiredConversationDir, { recursive: true })
-  writeFileSync(join(retiredConversationDir, 'old.lock'), 'dev-lock\n')
-  const unexpectedCoordination = join(worktree, '.dev', 'coordination', 'user-note.txt')
-  writeFileSync(unexpectedCoordination, 'keep me\n')
+  const unexpectedNote = join(worktree, 'user-note.txt')
+  writeFileSync(unexpectedNote, 'keep me\n')
   await assert.rejects(
-    place('origin/main', { kind: 'created', branch: 'chore/upgrade-2026-10-17' }),
+    place('origin/main'),
     /user-note\.txt/,
-    'an unexpected file inside .dev/coordination still blocks reuse'
+    'an unexpected untracked file blocks reuse'
   )
-  rmSync(unexpectedCoordination)
-  await place('origin/main', { kind: 'created', branch: 'chore/upgrade-2026-10-17' })
-  assert.equal(git(['branch', '--show-current'], worktree), 'chore/upgrade-2026-10-17')
+  rmSync(unexpectedNote)
+  await place('origin/main')
+  assert.equal(git(['branch', '--show-current'], worktree), '')
   assert.equal(readFileSync(join(worktree, 'tracked.txt'), 'utf8'), 'upgrade\n')
   assert.equal(existsSync(join(worktree, 'node_modules')), false)
   assert.equal(existsSync(join(worktree, '.dev', 'dist')), false, 'dist cache is cleared on reuse')
-  assert.equal(
-    existsSync(join(worktree, '.dev', 'coordination')),
-    false,
-    'idle coordination lock state is cleared on reuse'
-  )
   assert.ok(existsSync(join(piRelease, 'package.json')), 'the linked Pi release is left intact')
   assert.ok(existsSync(nativeCache), 'the native addon cache survives reuse')
   writeFileSync(
     join(worktree, 'package.json'),
     JSON.stringify({ type: 'module', scripts: manifest.scripts, config: { pi: '1.1.0' } })
   )
-  await Effect.runPromise(
-    Effect.scoped(acquireRuntime(dataHome, { installationPath: worktree, namespacePath: root }))
-  )
-  assert.ok(existsSync(join(worktree, '.dev', 'coordination', 'installation.lock')))
-  await place('origin/main', { kind: 'created', branch: 'chore/upgrade-2026-10-18' })
-  assert.equal(git(['branch', '--show-current'], worktree), 'chore/upgrade-2026-10-18')
+  await place('origin/main')
   assert.equal(
-    git(['branch', '--list', 'chore/upgrade-2026-10-17']),
+    git(['status', '--porcelain'], worktree),
     '',
-    'an interrupted own attempt with an idle installation lock is reclaimed and its branch removed'
+    'an interrupted manifest-only attempt is cleanly reset on reuse'
   )
-  assert.equal(existsSync(join(worktree, '.dev', 'coordination')), false)
   await update()
   assert.equal(existsSync(worktree), false, 'a worktree reused by a later upgrade is cleaned up')
-  assert.equal(
-    inspectWorkspaces(authority, { cwd: checkout }).some(view => view.path === worktree),
-    false
+  assert.notEqual(
+    git(['branch', '--list', 'chore/upgrade-2026-10-16']),
+    '',
+    'cleanup does not delete detached local branches'
   )
-  assert.equal(git(['branch', '--list', 'chore/upgrade-2026-10-18']), '')
   git(['worktree', 'add', '--quiet', worktree, branch])
-  registerWorkspace(authority, repository, canonicalGitWorkspace(worktree))
   writeFileSync(
     join(checkout, 'package.json'),
     JSON.stringify({ type: 'module', scripts: manifest.scripts, config: { pi: '2.0.0' } })
@@ -655,41 +678,240 @@ registerHooks({
     '1.0.0\n',
     'dev itself never switches the active Pi'
   )
-  const report = (checkPassed: boolean) =>
-    renderReport(
+  const auditDelta = diffAudit(
+    { kind: 'report', bySeverity: [{ severity: 'low', packages: ['ws'] }] },
+    {
+      kind: 'report',
+      bySeverity: [
+        { severity: 'high', packages: ['ws'] },
+        { severity: 'moderate', packages: ['foo'] },
+      ],
+    }
+  )
+  assert.equal(auditDeltaRow(auditDelta), 'new: foo (moderate); worsened: ws (low->high)')
+  assert.equal(
+    auditDeltaRow(
+      diffAudit(
+        { kind: 'report', bySeverity: [{ severity: 'low', packages: ['ws'] }] },
+        { kind: 'report', bySeverity: [{ severity: 'low', packages: ['ws'] }] }
+      )
+    ),
+    'no new vulnerabilities (1 unchanged)'
+  )
+  assert.equal(
+    extractNpmChangelogExcerpt(
+      '# Changelog\n\n## [2.0.0]\n- breaking\n\n## 1.2.0-beta.1\n- beta\n\n## [1.1.0]\n- feature\n\n## [1.0.0]\n- init\n',
+      '^1.0.0',
+      '^2.0.0'
+    ),
+    '## [2.0.0]\n- breaking\n\n## 1.2.0-beta.1\n- beta\n\n## [1.1.0]\n- feature'
+  )
+  assert.equal(
+    extractNpmChangelogExcerpt(
+      '# Changelog\n\n## 1.2.0-beta.1\n- beta\n\n## 1.2.0\n- stable\n\n## 1.1.0\n- prev\n',
+      '1.1.0',
+      '1.2.0'
+    ),
+    '## 1.2.0\n- stable',
+    'version heading match ignores prerelease headings with the same base prefix'
+  )
+  const symlinkPiTarget = join(sandbox, 'pi-symlink-target')
+  mkdirSync(symlinkPiTarget, { recursive: true })
+  writeFileSync(join(symlinkPiTarget, 'precious.txt'), 'do not delete\n')
+  rmSync(candidate, { recursive: true, force: true })
+  symlinkSync(symlinkPiTarget, candidate)
+  await assert.rejects(
+    Effect.runPromise(
+      ensureCandidate('1.0.0' as PiVersion).pipe(
+        Effect.provide(Layer.merge(NodeServices.layer, FetchHttpClient.layer))
+      )
+    ),
+    /Pi candidate cache is not a real directory/,
+    'a symlinked .dev/upgrade/pi is refused before touching its target'
+  )
+  assert.ok(
+    existsSync(join(symlinkPiTarget, 'precious.txt')),
+    'symlink target contents survive refused Pi candidate cache'
+  )
+  rmSync(candidate, { force: true })
+  const cachedPiVersionDir = join(
+    candidate,
+    '1.0.0',
+    'node_modules',
+    '@earendil-works',
+    'pi-coding-agent'
+  )
+  mkdirSync(join(cachedPiVersionDir, 'dist'), { recursive: true })
+  writeFileSync(
+    join(cachedPiVersionDir, 'package.json'),
+    JSON.stringify({
+      name: '@earendil-works/pi-coding-agent',
+      version: '1.0.0',
+      types: 'dist/index.d.ts',
+    })
+  )
+  mkdirSync(join(candidate, '0.9.0'), { recursive: true })
+  writeFileSync(join(candidate, '0.9.0', 'stale'), 'old\n')
+  const cachedPi = await Effect.runPromise(
+    ensureCandidate('1.0.0' as PiVersion).pipe(
+      Effect.provide(Layer.merge(NodeServices.layer, FetchHttpClient.layer))
+    )
+  )
+  assert.equal(cachedPi.cached, true, 'existing version cache entry is reused without downloading')
+  assert.equal(
+    existsSync(join(candidate, '0.9.0')),
+    false,
+    'stale Pi cache versions are pruned when reusing current version'
+  )
+  const depFixture = join(sandbox, 'dep-fixture')
+  const dupPkgDir = join(depFixture, 'node_modules', 'dup-pkg')
+  mkdirSync(dupPkgDir, { recursive: true })
+  writeFileSync(
+    join(dupPkgDir, 'package.json'),
+    JSON.stringify({
+      version: '2.0.0',
+      repository: { url: 'git+https://github.com/example/dup-pkg.git' },
+    })
+  )
+  writeFileSync(join(dupPkgDir, 'CHANGELOG.md'), '## 2.0.0\n- change\n\n## 1.0.0\n- old\n')
+  const depChangelogs = join(checkout, '.dev', 'upgrade', 'npm-changelogs')
+  const depEvidence = await Effect.runPromise(
+    collectDependencyEvidence(
+      [
+        { name: 'dup-pkg', section: 'dependencies', from: '1.0.0', to: '2.0.0' },
+        { name: 'dup-pkg', section: 'overrides', from: '1.0.0', to: '2.0.0' },
+      ],
+      depFixture,
+      depChangelogs
+    ).pipe(Effect.provide(NodeServices.layer))
+  )
+  assert.equal(depEvidence.length, 2)
+  assert.equal(depEvidence[0].repository, 'https://github.com/example/dup-pkg')
+  assert.equal(depEvidence[0].changelogPath, depEvidence[1].changelogPath)
+  assert.ok(depEvidence[0].changelogPath !== undefined)
+
+  await place('origin/main')
+  const baseSha = git(['rev-parse', 'origin/main'])
+  writeFileSync(
+    join(worktree, 'package.json'),
+    JSON.stringify({ type: 'module', scripts: manifest.scripts, config: { pi: '1.1.0' } })
+  )
+  writeFileSync(join(worktree, 'package-lock.json'), '{"packages":{}}\n')
+  const committed = await Effect.runPromise(
+    commitLocalBranch(
+      baseSha,
+      { from: '1.0.0' as PiVersion, to: '1.1.0' as PiVersion },
+      [{ name: 'dup-pkg', section: 'dependencies', from: '1.0.0', to: '2.0.0' }],
+      '2026-10-19'
+    ).pipe(Effect.provide(Layer.merge(upgradeWorktreeLayer(root), NodeServices.layer)))
+  )
+  assert.equal(committed.branch, 'chore/upgrade-2026-10-19')
+  assert.equal(
+    git(['rev-parse', 'HEAD'], worktree),
+    baseSha,
+    'commitLocalBranch resets .dev/upgrade/worktree back to baseCommit'
+  )
+  git(['branch', '--delete', '--force', committed.branch])
+  await place('origin/main')
+
+  writeFileSync(join(checkout, '.dev', 'upgrade', 'checks.json'), '[]\n')
+  await Effect.runPromise(
+    writeDossier(
       {
-        branch: { name: branch, detached: false },
-        verified: { commit: '0123456789abcdef0123456789abcdef01234567', upgraded: true },
+        branch: undefined,
+        baseCommit: baseSha,
+        headCommit: undefined,
         pins: { from: '1.0.0' as PiVersion, to: '1.0.0' as PiVersion },
         changes: [],
-        engine: undefined,
         verification: {
-          install: { step: 'install', command: 'npm update', passed: true, ms: 1, output: '' },
+          install: {
+            step: 'install',
+            command: 'npm update',
+            passed: false,
+            ms: 500,
+            output: 'err',
+          },
+          checks: Option.none(),
+          pi: Option.none(),
+          audit: Option.none(),
+          auditDelta: Option.none(),
+          installScripts: Option.none(),
+          dependencies: [],
+        },
+      },
+      '2026-10-19'
+    ).pipe(Effect.provide(NodeServices.layer))
+  )
+  assert.equal(
+    existsSync(join(checkout, '.dev', 'upgrade', 'checks.json')),
+    false,
+    'install failure clears stale checks.json'
+  )
+  assert.equal(
+    existsSync(depChangelogs),
+    false,
+    'install failure clears stale npm-changelogs directory'
+  )
+  await update()
+
+  const summary = (checkPassed: boolean, addedInstallScripts: readonly string[] = []) =>
+    renderSummary(
+      {
+        branch,
+        baseCommit: '0123456789abcdef0123456789abcdef01234567',
+        headCommit: 'fedcba9876543210fedcba9876543210fedcba98',
+        pins: { from: '1.0.0' as PiVersion, to: '1.0.0' as PiVersion },
+        changes: [{ name: 'esbuild', section: 'overrides', from: '0.28.1', to: '0.28.2' }],
+        verification: {
+          install: { step: 'install', command: 'npm update', passed: true, ms: 1000, output: '' },
           checks: Option.some({
-            ms: 1,
+            ms: 2000,
             output: '',
             outcomes: Option.some([
               {
                 suite: 'smoke',
                 command: 'node tests/smoke.ts',
                 passed: checkPassed,
-                ms: 1,
-                output: '',
+                ms: 1000,
+                output: checkPassed ? '' : 'boom\n',
               },
             ]),
           }),
           pi: Option.none(),
-          audit: Option.none(),
-          installScripts: Option.some(['esbuild']),
+          audit: Option.some({ kind: 'report', bySeverity: [] }),
+          auditDelta: Option.some({
+            kind: 'delta',
+            added: [],
+            worsened: [],
+            resolved: [],
+            unchangedCount: 0,
+          }),
+          installScripts: Option.some({
+            added: addedInstallScripts,
+            removed: [],
+            unchanged: ['esbuild'],
+          }),
+          dependencies: [],
         },
       },
-      { docs: true, tail: 20 },
       '2026-10-15'
     )
-  assert.match(report(false), /### Before merging\n\nFix `chore\/upgrade-2026-10-15`/)
-  const green = report(true)
-  assert.match(green, /### Before merging\n\n#### Install scripts not run/)
-  assert.doesNotMatch(green, /Fix `chore\/upgrade-/, 'a green report has no fix instructions')
+  assert.match(summary(false), /### Failures\n\n#### `smoke`/)
+  const green = summary(true)
+  assert.match(green, /\| Install scripts \| no new install scripts \(1 unchanged\) \|/)
+  assert.doesNotMatch(
+    green,
+    /\| Install scripts \|.*new:/,
+    'unchanged install scripts produce no new-script alarm'
+  )
+  assert.match(
+    summary(true, ['new-helper']),
+    /\| Install scripts \| new: `new-helper`; 1 unchanged \|/,
+    'newly added install scripts are surfaced explicitly'
+  )
+  assert.match(green, /\| Dev audit \| no known vulnerabilities \|/)
+  assert.match(green, /\| `esbuild` \| overrides \| 0\.28\.1 \| 0\.28\.2 \|/)
+  assert.doesNotMatch(green, /### Failures/, 'a green summary has no failure section')
 
   const revisionCheckout = join(sandbox, 'revision-dev')
   const revisionData = join(sandbox, 'revision-data')
@@ -724,8 +946,8 @@ registerHooks({
   writeFileSync(
     upgradeModule,
     readFileSync(upgradeModule, 'utf8').replace(
-      'return removeUpgradeWorktree(authority, claim) + removeCandidate(piCandidate)',
-      String.raw`return removeUpgradeWorktree(authority, claim) + removeCandidate(piCandidate) + 'post-merge v2 cleanup\n'`
+      'return removedWorktree + removedCandidate',
+      String.raw`return removedWorktree + removedCandidate + 'post-merge v2 cleanup\n'`
     )
   )
   writeFileSync(

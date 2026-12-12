@@ -11,10 +11,11 @@ import * as HttpClient from 'effect/http/HttpClient'
 import * as HttpClientResponse from 'effect/http/HttpClientResponse'
 import { errorText } from '../src/core/error-text.ts'
 import { resolvePiPackage } from '../src/core/pi-runtime.ts'
+import { lstatIfExists } from '../src/workspace/platform.ts'
 import { checkout, run, streamed, upgradeHome } from './checkout.ts'
-import { type AuditSummary, auditAt, auditRow } from './npm-audit.ts'
+import { type AuditDelta, type AuditSummary, auditAt, diffAudit } from './npm-audit.ts'
 import { PiVersion } from './pi-pin.ts'
-import { cell, collapsed, counted, fence, lastLines, listed } from './report.ts'
+import { lastLines, listed } from './report.ts'
 
 export class PiUpgradeError extends Schema.TaggedError<
   PiUpgradeError,
@@ -26,6 +27,8 @@ export class PiUpgradeError extends Schema.TaggedError<
 
 const latestVersionUrl = 'https://pi.dev/api/latest-version'
 const installerReleases = 'https://pi.dev/api/installer/releases'
+export const PI_CHANGELOG_URL =
+  'https://github.com/earendil-works/pi/blob/main/packages/coding-agent/CHANGELOG.md'
 export const candidateRelease = join(upgradeHome, 'pi')
 const managedNpmCi = [
   'ci',
@@ -38,58 +41,7 @@ const managedNpmCi = [
   '--loglevel=error',
   '--progress=false',
 ] as const
-const piSources = 'https://github.com/earendil-works/pi/blob/main/packages/coding-agent/'
 const failureTailLines = 80
-
-const piSdkApi =
-  /createAgentSession|\bAgentSession|InteractiveMode|ModelRuntime|ProjectTrust|defineTool|ToolDefinition/
-const sdkWord =
-  /(?<!(?:Anthropic|OpenAI|AWS|Azure|Google|GenAI|Gemini|Vercel AI|Cloudflare|Mistral|Bedrock) )\bSDK\b/
-const providerContext = /\bproviders?\b|SDK-backed/i
-
-const matching = (pattern: RegExp) => (prose: string) => pattern.test(prose)
-
-const integrationSurfaces = [
-  {
-    label: 'SDK',
-    matches: (prose: string) =>
-      piSdkApi.test(prose) || (sdkWord.test(prose) && !providerContext.test(prose)),
-  },
-  {
-    label: 'sessions',
-    matches: matching(
-      /session ?manager|findMostRecentSession|resolvePath|path resolution|switchSession|newSession|importFromJsonl|\bfork/i
-    ),
-  },
-  {
-    label: 'session format',
-    matches: matching(/session (?:file|format|header|entr)|\bJSONL\b|parentSession/i),
-  },
-  {
-    label: 'extensions',
-    matches: matching(
-      /\bextensions?\b|\btool_(?:call|result)\b|\bterminate\b|\buser_bash\b|`(?:bash|edit|write)`|register(?:Tool|Command)|send(?:Custom)?Message|getCommand/i
-    ),
-  },
-  { label: 'skills', matches: matching(/\bskills?\b|expandPromptTemplates|prompt templates?/i) },
-  { label: 'RPC', matches: matching(/\bRPC\b|RpcClient/) },
-  { label: 'compaction', matches: matching(/\bcompact(?:ion|ed|ing|s)?\b/i) },
-  { label: 'settings', matches: matching(/\bsettings?\b|SettingsManager/i) },
-  {
-    label: 'resource loader',
-    matches: matching(/resource ?loader|AGENTS\.md|SYSTEM\.md|system prompt/i),
-  },
-  {
-    label: 'codemode',
-    matches: matching(/codemode|structuredContent|outputSchema|nested tool/i),
-  },
-] as const
-
-type SurfaceLabel = (typeof integrationSurfaces)[number]['label']
-
-const unusedSurfaces = /\bMCP\b|\btool[ _]search\b/i
-
-const repeatedSection = /^### New Features\s*$/
 
 const LatestRelease = Schema.Struct({ version: Schema.String })
 
@@ -113,96 +65,60 @@ process.stdout.write(JSON.stringify({ exports: Object.keys(api).sort(), tools })
 
 type PiInstallation = Effect.Success<typeof resolvePiPackage>
 
-interface PiPins {
+export interface PiPins {
   readonly pin: PiVersion
   readonly candidate: PiVersion
 }
 
-interface LineToRead {
-  readonly surfaces: readonly SurfaceLabel[]
-  readonly text: string
-}
+export type PiChangelog =
+  | { readonly kind: 'same-release'; readonly markdown: '' }
+  | { readonly kind: 'not-compared'; readonly markdown: '' }
+  | { readonly kind: 'range'; readonly markdown: string }
 
-type Changelog =
-  | { readonly kind: 'same release' }
-  | { readonly kind: 'not compared' }
-  | {
-      readonly kind: 'range'
-      readonly lines: readonly LineToRead[]
-      readonly leftOut: readonly LineToRead[]
-    }
-
-interface Delta {
+export interface Delta {
   readonly added: readonly string[]
   readonly removed: readonly string[]
   readonly changed: readonly string[]
 }
 
-interface Surfaces {
+export interface Surfaces {
   readonly exports: Delta
   readonly declarations: Delta
   readonly tools: Delta
 }
 
-interface DocChange {
+export interface DocChange {
   readonly page: string
-  readonly change: string
+  readonly diff: string
 }
 
 export interface PiComparison {
   readonly pins: PiPins
+  readonly baselineVersion: string
+  readonly candidateReleasePath: string
+  readonly cached: boolean
   readonly drifted: boolean
-  readonly summary: string
-  readonly changelog: Changelog
+  readonly changelog: PiChangelog
   readonly surfaces: Surfaces
   readonly pages: readonly string[]
   readonly docs: readonly DocChange[]
   readonly audit: AuditSummary
+  readonly auditDelta: AuditDelta
 }
 
-const withoutReferences = (line: string): string =>
-  line.replace(/\s*\((?:\[[^\]]+\]\([^)]+\)(?:,\s*|\s+by\s+)?)+\)(\.?)$/, '$1')
-
-const linkedForPullRequest = (line: string): string =>
-  line
-    .split(/(`+[^`]*`+)/)
-    .map((part, index) =>
-      index % 2 === 1
-        ? part
-        : part
-            .replace(/\]\((?![a-z]+:|#)/g, `](${piSources}`)
-            .replace(/(^|[^\w/])@([A-Za-z\d][\w-]*)/g, '$1`@$2`')
-    )
-    .join('')
-
-const withoutLinkTargets = (line: string): string => line.replace(/\]\([^)]*\)/g, ']')
-
-const readChangelog = (sections: readonly string[]): Changelog => {
-  const lines: LineToRead[] = []
-  const leftOut: LineToRead[] = []
-  let bullets = 0
-  let content = 0
-  let inFence = false
-  let skipped = false
-  for (const line of sections.join('').split(/\r?\n/)) {
-    if (line.trimStart().startsWith('```')) inFence = !inFence
-    if (inFence) continue
-    if (line.startsWith('### ')) skipped = repeatedSection.test(line)
-    if (line.trim() !== '' && !line.startsWith('#')) content += 1
-    const bullet = /^\s*[-*] (.*)$/.exec(line)
-    if (bullet === null) continue
-    bullets += 1
-    const prose = withoutLinkTargets(line)
-    const surfaces = integrationSurfaces
-      .filter(surface => surface.matches(prose))
-      .map(surface => surface.label)
-    if (skipped || surfaces.length === 0) continue
-    const read = { surfaces, text: linkedForPullRequest(withoutReferences(bullet[1])) }
-    if (unusedSurfaces.test(prose)) leftOut.push(read)
-    else lines.push(read)
-  }
-  return content > 0 && bullets === 0 ? { kind: 'not compared' } : { kind: 'range', lines, leftOut }
-}
+export const PI_CONTRACT_PAGES = [
+  'README.md',
+  'docs/packages.md',
+  'docs/skills.md',
+  'docs/settings.md',
+  'docs/extensions.md',
+  'docs/sdk.md',
+  'docs/rpc.md',
+  'docs/session-format.md',
+  'docs/compaction.md',
+  'docs/codemode.md',
+  'docs/security.md',
+] as const
 
 const differenceCount = (delta: Delta): number =>
   delta.added.length + delta.removed.length + delta.changed.length
@@ -221,13 +137,13 @@ const describeDelta = (delta: Delta): string =>
     .map(([kind, names]) => `${names.length} ${kind} (${listed(names)})`)
     .join(', ')
 
-const apisDevUses = (surfaces: Surfaces): string => {
+export const describePiSurfaces = (surfaces: Surfaces): string => {
   const apis = [
     ['SDK exports', surfaces.exports],
     ['native tools', surfaces.tools],
   ] as const
   if (apis.every(([, delta]) => differenceCount(delta) === 0))
-    return `unchanged: ${apis.map(([label]) => label).join(', ')}`
+    return 'unchanged (SDK exports, native tools)'
   return apis
     .map(([label, delta]) =>
       differenceCount(delta) === 0 ? `${label} unchanged` : `${label}: ${describeDelta(delta)}`
@@ -235,99 +151,8 @@ const apisDevUses = (surfaces: Surfaces): string => {
     .join('; ')
 }
 
-const leftOutNote = (count: number): string =>
-  `${count === 1 ? 'mentions' : 'mention'} MCP or tool search`
-
-const changelogReading = ({
-  changelog,
-  pins,
-  drifted,
-}: PiComparison): {
-  readonly row: string
-  readonly lines: readonly LineToRead[]
-  readonly leftOut: readonly LineToRead[]
-} => {
-  switch (changelog.kind) {
-    case 'same release':
-      return { row: 'none, same release', lines: [], leftOut: [] }
-    case 'not compared':
-      return {
-        row: "not compared: read Pi's changelog in full",
-        lines: [],
-        leftOut: [],
-      }
-    case 'range': {
-      const { lines, leftOut } = changelog
-      const since = drifted ? ` since the pinned ${pins.pin}` : ''
-      const leftOutSuffix =
-        leftOut.length === 0 ? '' : `; ${leftOut.length} more ${leftOutNote(leftOut.length)}`
-      return {
-        row: `${lines.length === 0 ? 'none' : counted(lines.length, 'line')}${since}${leftOutSuffix}`,
-        lines,
-        leftOut,
-      }
-    }
-  }
-}
-
-const renderLines = (lines: readonly LineToRead[]): string =>
-  lines.map(line => `- [${line.surfaces.join(', ')}] ${line.text}`).join('\n')
-
-const renderDocs = (pages: readonly string[], changes: readonly DocChange[]): string => {
-  const unchanged = pages.filter(page => !changes.some(change => change.page === page))
-  return collapsed(
-    `Changed docs: ${changes.length === 0 ? 'none' : counted(changes.length, 'page')}`,
-    [
-      ...changes.map(change => `#### ${change.page}\n\n${change.change}`),
-      ...(unchanged.length > 0 ? [`Unchanged: ${listed(unchanged)}.`] : []),
-    ].join('\n\n')
-  )
-}
-
-const renderDeclarations = (declarations: Delta): string => {
-  const count = differenceCount(declarations)
-  return collapsed(
-    `Changed declaration files: ${count === 0 ? 'none' : count}`,
-    count === 0
-      ? 'No declaration file differs.'
-      : deltaParts(declarations)
-          .map(
-            ([kind, names]) =>
-              `${kind[0].toUpperCase()}${kind.slice(1)}:\n\n${names.map(name => `- \`${name}\``).join('\n')}`
-          )
-          .join('\n\n')
-  )
-}
-
-export const piRows = (comparison: PiComparison): readonly string[] => [
-  `| Pi APIs dev uses | ${cell(apisDevUses(comparison.surfaces))} |`,
-  `| Pi changelog to read | ${cell(changelogReading(comparison).row)} |`,
-  `| Pi audit | ${cell(auditRow(comparison.audit))} |`,
-]
-
-export const piSections = (
-  comparison: PiComparison,
-  { docs }: { readonly docs: boolean }
-): readonly string[] => {
-  const reading = changelogReading(comparison)
-  return [
-    ...(reading.lines.length > 0
-      ? [`### Pi changelog to read\n\n${renderLines(reading.lines)}`]
-      : []),
-    ...(reading.leftOut.length > 0
-      ? [
-          collapsed(
-            `Left out: ${counted(reading.leftOut.length, 'line')} that ${leftOutNote(reading.leftOut.length)}`,
-            renderLines(reading.leftOut)
-          ),
-        ]
-      : []),
-    docs
-      ? renderDocs(comparison.pages, comparison.docs)
-      : `Changed Pi docs: ${comparison.docs.length === 0 ? 'none' : `${counted(comparison.docs.length, 'page')}, diffs in the saved report`}.`,
-    renderDeclarations(comparison.surfaces.declarations),
-  ]
-}
+export const candidatePathForVersion = (version: PiVersion): string =>
+  join(candidateRelease, version)
 
 const failure = (what: string) => (cause: unknown) =>
   new PiUpgradeError({ message: `${what}: ${errorText(cause)}`, cause })
@@ -436,20 +261,6 @@ const compareSurfaces = Effect.fnUntraced(function* (
   } satisfies Surfaces
 })
 
-export const PI_CONTRACT_PAGES = [
-  'README.md',
-  'docs/packages.md',
-  'docs/skills.md',
-  'docs/settings.md',
-  'docs/extensions.md',
-  'docs/sdk.md',
-  'docs/rpc.md',
-  'docs/session-format.md',
-  'docs/compaction.md',
-  'docs/codemode.md',
-  'docs/security.md',
-] as const
-
 const compareDocs = Effect.fnUntraced(function* (
   pages: readonly string[],
   baseline: PiInstallation,
@@ -464,16 +275,15 @@ const compareDocs = Effect.fnUntraced(function* (
         const after = join(candidate.root, page)
         const inBaseline = yield* fs.exists(before)
         const inCandidate = yield* fs.exists(after)
-        if (!inBaseline && !inCandidate) return Option.some({ page, change: 'Missing from both.' })
-        if (!inCandidate) return Option.some({ page, change: 'Removed from the candidate.' })
-        if (!inBaseline) return Option.some({ page, change: 'Added in the candidate.' })
+        if (!inBaseline && !inCandidate) return Option.some({ page, diff: 'Missing from both.' })
+        if (!inCandidate) return Option.some({ page, diff: 'Removed from the candidate.' })
+        if (!inBaseline) return Option.some({ page, diff: 'Added in the candidate.' })
         const stdout = yield* diffNoIndex(before, after, ['--no-color'])
         if (stdout === '') return Option.none<DocChange>()
         const hunks = stdout.indexOf('\n@@')
         return Option.some({
           page,
-          change:
-            hunks === -1 ? 'Changed outside its text.' : fence('diff', stdout.slice(hunks + 1)),
+          diff: hunks === -1 ? 'Changed outside its text.' : stdout.slice(hunks + 1).trimEnd(),
         })
       }),
     { concurrency: 8 }
@@ -481,54 +291,107 @@ const compareDocs = Effect.fnUntraced(function* (
   return Arr.getSomes(changes)
 })
 
-const changelogSections = Effect.fnUntraced(function* (
+const extractChangelog = Effect.fnUntraced(function* (
   pins: PiPins,
   newRelease: boolean,
   candidate: PiInstallation
 ) {
-  if (!newRelease) return { kind: 'same release' } satisfies Changelog
+  if (!newRelease) return { kind: 'same-release', markdown: '' } satisfies PiChangelog
   const fs = yield* FileSystem.FileSystem
   const sections = (yield* fs.readFileString(join(candidate.root, 'CHANGELOG.md'))).split(
     /^(?=## )/m
   )
   const start = sections.findIndex(section => section.startsWith(`## [${pins.candidate}]`))
   const end = sections.findIndex(section => section.startsWith(`## [${pins.pin}]`))
-  return start === -1 || end === -1 || start > end
-    ? ({ kind: 'not compared' } satisfies Changelog)
-    : readChangelog(sections.slice(start, end))
+  return start === -1 || end === -1 || start >= end
+    ? ({ kind: 'not-compared', markdown: '' } satisfies PiChangelog)
+    : ({
+        kind: 'range',
+        markdown: sections.slice(start, end).join('').trim(),
+      } satisfies PiChangelog)
 })
 
-const resolveCandidate = resolvePiPackage.pipe(
-  Effect.provideService(
-    ConfigProvider.ConfigProvider,
-    ConfigProvider.fromEnv({ env: { DEV_PI_RELEASE: candidateRelease } })
+const resolveCandidateAt = (releasePath: string) =>
+  resolvePiPackage.pipe(
+    Effect.provideService(
+      ConfigProvider.ConfigProvider,
+      ConfigProvider.fromEnv({ env: { DEV_PI_RELEASE: releasePath } })
+    )
   )
-)
 
-const installCandidate = Effect.fnUntraced(function* (version: PiVersion) {
+const assertRealDirectory = Effect.fnUntraced(function* (path: string, label: string) {
+  const info = yield* Effect.sync(() => lstatIfExists(path))
+  if (info !== undefined && (info.isSymbolicLink() || !info.isDirectory()))
+    return yield* new PiUpgradeError({
+      message: `Refusing upgrade: ${label} is not a real directory (${path}).`,
+    })
+})
+
+const pruneCandidateCache = Effect.fnUntraced(function* (keepEntry: string) {
   const fs = yield* FileSystem.FileSystem
+  yield* assertRealDirectory(candidateRelease, 'Pi candidate cache')
+  if (!(yield* fs.exists(candidateRelease))) return
+  const entries = yield* fs.readDirectory(candidateRelease)
+  yield* Effect.forEach(
+    entries.filter(entry => entry !== keepEntry),
+    entry => fs.remove(join(candidateRelease, entry), { recursive: true, force: true }),
+    { concurrency: 4 }
+  )
+})
+
+export const ensureCandidate = Effect.fnUntraced(function* (version: PiVersion) {
+  const fs = yield* FileSystem.FileSystem
+  const targetDir = candidatePathForVersion(version)
+  yield* assertRealDirectory(upgradeHome, 'Upgrade staging directory')
+  yield* assertRealDirectory(candidateRelease, 'Pi candidate cache')
+  yield* assertRealDirectory(targetDir, `Pi ${version} cache entry`)
   yield* fs.makeDirectory(upgradeHome, { recursive: true, mode: 0o700 })
-  yield* fs.remove(candidateRelease, { recursive: true, force: true })
-  yield* fs.makeDirectory(candidateRelease, { mode: 0o700 })
+  yield* fs.makeDirectory(candidateRelease, { recursive: true, mode: 0o700 })
+  yield* assertRealDirectory(candidateRelease, 'Pi candidate cache')
+
+  const cached = yield* resolveCandidateAt(targetDir).pipe(
+    Effect.filterOrFail(
+      installed => installed.version === version,
+      () => new PiUpgradeError({ message: 'Cached Pi candidate version mismatch' })
+    ),
+    Effect.option
+  )
+  if (Option.isSome(cached)) {
+    yield* pruneCandidateCache(version)
+    return { candidate: cached.value, cached: true }
+  }
+
+  const stagingDir = join(candidateRelease, `.${version}.staging`)
+  yield* assertRealDirectory(stagingDir, `Pi ${version} staging directory`)
+  yield* fs.remove(stagingDir, { recursive: true, force: true })
+  yield* fs.makeDirectory(stagingDir, { mode: 0o700 })
   yield* Effect.forEach(
     ['package.json', 'package-lock.json'],
     file =>
       download(`${installerReleases}/${version}/${file}`).pipe(
-        Effect.flatMap(content => fs.writeFileString(join(candidateRelease, file), content))
+        Effect.flatMap(content => fs.writeFileString(join(stagingDir, file), content))
       ),
     { concurrency: 'unbounded' }
   )
-  const install = yield* streamed('npm', managedNpmCi, {}, candidateRelease)
-  if (!install.passed)
+  const install = yield* streamed('npm', managedNpmCi, {}, stagingDir)
+  if (!install.passed) {
+    yield* fs.remove(stagingDir, { recursive: true, force: true }).pipe(Effect.ignore)
     return yield* new PiUpgradeError({
-      message: `Cannot build the managed Pi ${version} release in ${candidateRelease}:\n${lastLines(install.output, failureTailLines)}`,
+      message: `Cannot build the managed Pi ${version} release in ${stagingDir}:\n${lastLines(install.output, failureTailLines)}`,
     })
-  const candidate = yield* resolveCandidate
-  if (candidate.version !== version)
+  }
+  const staged = yield* resolveCandidateAt(stagingDir)
+  if (staged.version !== version) {
+    yield* fs.remove(stagingDir, { recursive: true, force: true }).pipe(Effect.ignore)
     return yield* new PiUpgradeError({
-      message: `The managed Pi ${version} release in ${candidateRelease} contains Pi ${candidate.version}.`,
+      message: `The managed Pi ${version} release in ${stagingDir} contains Pi ${staged.version}.`,
     })
-  return candidate
+  }
+  yield* fs.remove(targetDir, { recursive: true, force: true })
+  yield* fs.rename(stagingDir, targetDir)
+  yield* pruneCandidateCache(version)
+  const candidate = yield* resolveCandidateAt(targetDir)
+  return { candidate, cached: false }
 })
 
 export const comparePi = Effect.fnUntraced(function* (pin: PiVersion, version: PiVersion) {
@@ -536,26 +399,30 @@ export const comparePi = Effect.fnUntraced(function* (pin: PiVersion, version: P
   const baseline = yield* resolvePiPackage
   const newRelease = pins.pin !== pins.candidate
   const drifted = baseline.version !== pins.pin
-  const candidate = yield* installCandidate(pins.candidate)
+  const { candidate, cached } = yield* ensureCandidate(pins.candidate)
   const pages = PI_CONTRACT_PAGES
-  const [changelog, surfaces, docs, audit] = yield* Effect.all(
+  const [changelog, surfaces, docs, baselineAudit, candidateAudit] = yield* Effect.all(
     [
-      changelogSections(pins, newRelease, candidate),
+      extractChangelog(pins, newRelease, candidate),
       compareSurfaces(baseline, candidate),
       compareDocs(pages, baseline, candidate),
+      auditAt(baseline.release, 'production'),
       auditAt(candidate.release, 'production'),
     ],
     { concurrency: 'unbounded' }
   )
   return {
     pins,
+    baselineVersion: baseline.version,
+    candidateReleasePath: candidate.release,
+    cached,
     drifted,
-    summary: `Pi ${pins.candidate} from the pi.dev installer lockfile; baseline ${baseline.version}, the Pi dev runs today.${drifted ? ` The base pins ${pins.pin}, not the baseline.` : ''}`,
     changelog,
     surfaces,
     pages,
     docs,
-    audit,
+    audit: candidateAudit,
+    auditDelta: diffAudit(baselineAudit, candidateAudit),
   } satisfies PiComparison
 })
 

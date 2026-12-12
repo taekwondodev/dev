@@ -27,7 +27,7 @@ import type { SessionEnd } from '../../src/launcher/session-end.ts'
 import { createSessionGuard } from '../../src/launcher/session-guard.ts'
 import type { WorkspaceAttachment, WorkspaceLifecycle } from '../../src/workspace/domain.ts'
 import { makeWorkspaceHost } from '../../src/workspace/host.ts'
-import { PublicationDestinations } from '../../src/workspace/tool.ts'
+import { publicationDestinationsLayer } from '../../src/workspace/tool.ts'
 import { makeWebReader, type WebReader } from '../../src/web/reader.ts'
 import { staticOnlyRenderer } from '../web/chrome-fixture.ts'
 import { RepositoryRoot } from '../../src/launcher/preferences.ts'
@@ -287,7 +287,7 @@ export const openHostRuntime = async (input: {
           Effect.provide(
             Layer.mergeAll(
               Layer.succeed(RepositoryRoot, { resolve: input.repositoryRoot }),
-              PublicationDestinations.layer
+              publicationDestinationsLayer
             ).pipe(Layer.provideMerge(nodeServicesWithCurrentEnvironment()))
           )
         )

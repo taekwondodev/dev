@@ -29,7 +29,8 @@
           "onExitFailureToOnError": "error",
           "flatMapMapToZipWith": "error",
           "flatMapProvideServiceToProvideServiceEffect": "error",
-          "forLoopPushToForEach": "error"
+          "forLoopPushToForEach": "error",
+          "noStaticLayerOnService": "error"
         },
         "namespaceImportPackages": ["effect", "@effect/platform-node"],
         "allowedUnstableApis": [

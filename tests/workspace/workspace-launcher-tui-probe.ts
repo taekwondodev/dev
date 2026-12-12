@@ -125,11 +125,6 @@ try {
   mkdirSync(repo)
   mkdirSync(dataHome)
   mkdirSync(join(home, '.agents', 'skills'), { recursive: true })
-  mkdirSync(join(home, '.pi', 'agent'), { recursive: true })
-  writeFileSync(
-    join(home, '.pi', 'agent', 'settings.json'),
-    JSON.stringify({ radiusIntroShown: true })
-  )
   const profiles = installProfileFixture(join(sandbox, 'profiles'))
   git(['init', '--quiet', '-b', 'main'], repo)
   writeFileSync(join(repo, 'AGENTS.md'), 'launcher tui probe\n')
@@ -244,7 +239,7 @@ try {
       Clock,
       Effect,
       Layer,
-      { WorkStore },
+      { WorkStore, workStoreLayer },
       { RETAINED_CONVERSATIONS },
       { AttemptId, GenerationId, SessionId, TaskId },
     ] = await Promise.all([
@@ -301,7 +296,7 @@ try {
       }).pipe(
         Effect.scoped,
         Effect.provide(
-          WorkStore.layer(dataHome, SessionId.make('cleanup-maintenance')).pipe(
+          workStoreLayer(dataHome, SessionId.make('cleanup-maintenance')).pipe(
             Layer.provide(NodeServices.layer)
           )
         )

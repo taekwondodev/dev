@@ -176,12 +176,11 @@ const completeUpdate = Effect.fnUntraced(function* (options: {
   yield* buildArtifactsInProcess
   const cleanup = yield* Effect.scoped(
     Effect.gen(function* () {
-      const { authority, claim } = yield* Effect.mapError(
-        claimUpgrade(defaultAuthorityRoot()),
-        cause => failed('Dev updated, but upgrade cleanup failed', cause)
+      const { claim } = yield* Effect.mapError(claimUpgrade(defaultAuthorityRoot()), cause =>
+        failed('Dev updated, but upgrade cleanup failed', cause)
       )
       return yield* Effect.try({
-        try: () => cleanupUpgradeWorkspace(authority, claim, candidateRelease),
+        try: () => cleanupUpgradeWorkspace(claim, candidateRelease),
         catch: cause => failed('Dev updated, but upgrade cleanup failed', cause),
       })
     })

@@ -39,7 +39,7 @@ import {
   gitRoot,
   initRepository,
   inspectGitRoot,
-  RepositoryRoot,
+  repositoryRootLayer,
   resolveSelection,
   saveSelection,
   sessionDir,
@@ -314,32 +314,107 @@ const guardRuntimeProperty = <K extends keyof PiExtensionRuntime>(
   })
 }
 
+const readOnlyPendingNamespaces = (
+  target: PiExtensionRuntime['pendingNamespaces']
+): PiExtensionRuntime['pendingNamespaces'] => {
+  const view: PiExtensionRuntime['pendingNamespaces'] = {
+    get size() {
+      return target.size
+    },
+    [Symbol.toStringTag]: 'Map',
+    [Symbol.iterator]: () => target[Symbol.iterator](),
+    entries: () => target.entries(),
+    forEach: (callback, thisArg) => {
+      for (const [key, value] of target) callback.call(thisArg, value, key, view)
+    },
+    get: key => target.get(key),
+    has: key => target.has(key),
+    keys: () => target.keys(),
+    values: () => target.values(),
+    set: () => view,
+    delete: () => false,
+    clear: () => undefined,
+  }
+  return view
+}
+
+const readOnlyMcpServers = (
+  target: PiExtensionRuntime['mcpServers']
+): PiExtensionRuntime['mcpServers'] =>
+  new Proxy(target, {
+    get(registry, prop): unknown {
+      switch (prop) {
+        case 'register':
+        case 'unregister':
+        case 'setChangeListener':
+          return () => undefined
+        case 'get':
+          return (name: string) => registry.get(name)
+        case 'list':
+          return () => registry.list()
+        default:
+          return Reflect.get(registry, prop, registry)
+      }
+    },
+  })
+
+const guardKey =
+  <K extends keyof PiExtensionRuntime>(
+    key: K,
+    onChild: (child: PiExtensionRuntime) => PiExtensionRuntime[K]
+  ) =>
+  (runtime: PiExtensionRuntime, scope: AsyncLocalStorage<PiExtensionRuntime>): void =>
+    guardRuntimeProperty(runtime, key, onChild, scope)
+
+const leaveUnguarded = (): void => undefined
+
+const LEAD_RUNTIME_GUARDS: {
+  readonly [K in keyof PiExtensionRuntime]: (
+    runtime: PiExtensionRuntime,
+    scope: AsyncLocalStorage<PiExtensionRuntime>
+  ) => void
+} = {
+  assertActive: guardKey('assertActive', child => () => child.assertActive()),
+  getActiveTools: guardKey('getActiveTools', child => () => child.getActiveTools()),
+  getAllTools: guardKey('getAllTools', child => () => child.getAllTools()),
+  getSettings: guardKey('getSettings', child => () => child.getSettings()),
+  getThinkingLevel: guardKey('getThinkingLevel', child => () => child.getThinkingLevel()),
+  getSessionName: guardKey('getSessionName', child => () => child.getSessionName()),
+  getCommands: guardKey('getCommands', child => () => child.getCommands()),
+  pendingNamespaces: guardKey('pendingNamespaces', child =>
+    readOnlyPendingNamespaces(child.pendingNamespaces)
+  ),
+  mcpServers: guardKey('mcpServers', child => readOnlyMcpServers(child.mcpServers)),
+  setActiveTools: guardKey('setActiveTools', () => () => undefined),
+  sendMessage: guardKey('sendMessage', () => () => undefined),
+  sendUserMessage: guardKey('sendUserMessage', () => () => undefined),
+  appendEntry: guardKey('appendEntry', () => () => undefined),
+  appendUsage: guardKey('appendUsage', () => () => undefined),
+  setSessionName: guardKey('setSessionName', () => () => undefined),
+  setLabel: guardKey('setLabel', () => () => undefined),
+  setModel: guardKey('setModel', () => () => Promise.resolve(false)),
+  setThinkingLevel: guardKey('setThinkingLevel', () => () => undefined),
+  refreshTools: guardKey('refreshTools', () => () => undefined),
+  registerProvider: guardKey('registerProvider', () => () => undefined),
+  unregisterProvider: guardKey('unregisterProvider', () => () => undefined),
+  registerNativeProvider: guardKey('registerNativeProvider', () => () => undefined),
+  registerVirtualModel: guardKey('registerVirtualModel', () => () => undefined),
+  unregisterVirtualModel: guardKey('unregisterVirtualModel', () => () => undefined),
+  flagValues: leaveUnguarded,
+  pendingProviderRegistrations: leaveUnguarded,
+  pendingNativeProviderRegistrations: leaveUnguarded,
+  pendingVirtualModelRegistrations: leaveUnguarded,
+  createContext: leaveUnguarded,
+  invalidate: leaveUnguarded,
+  trackEventBusSubscription: leaveUnguarded,
+  reportError: leaveUnguarded,
+}
+
 const guardLeadRuntime = (
   runtime: PiExtensionRuntime,
   scope: AsyncLocalStorage<PiExtensionRuntime>
 ): void => {
-  guardRuntimeProperty(runtime, 'assertActive', child => () => child.assertActive(), scope)
-  guardRuntimeProperty(runtime, 'getActiveTools', child => () => child.getActiveTools(), scope)
-  guardRuntimeProperty(runtime, 'getAllTools', child => () => child.getAllTools(), scope)
-  guardRuntimeProperty(runtime, 'getSettings', child => () => child.getSettings(), scope)
-  guardRuntimeProperty(runtime, 'getThinkingLevel', child => () => child.getThinkingLevel(), scope)
-  guardRuntimeProperty(runtime, 'getSessionName', child => () => child.getSessionName(), scope)
-  guardRuntimeProperty(runtime, 'getCommands', child => () => child.getCommands(), scope)
-  guardRuntimeProperty(runtime, 'setActiveTools', () => () => undefined, scope)
-  guardRuntimeProperty(runtime, 'sendMessage', () => () => undefined, scope)
-  guardRuntimeProperty(runtime, 'sendUserMessage', () => () => undefined, scope)
-  guardRuntimeProperty(runtime, 'appendEntry', () => () => undefined, scope)
-  guardRuntimeProperty(runtime, 'appendUsage', () => () => undefined, scope)
-  guardRuntimeProperty(runtime, 'setSessionName', () => () => undefined, scope)
-  guardRuntimeProperty(runtime, 'setLabel', () => () => undefined, scope)
-  guardRuntimeProperty(runtime, 'setModel', () => () => Promise.resolve(false), scope)
-  guardRuntimeProperty(runtime, 'setThinkingLevel', () => () => undefined, scope)
-  guardRuntimeProperty(runtime, 'refreshTools', () => () => undefined, scope)
-  guardRuntimeProperty(runtime, 'registerProvider', () => () => undefined, scope)
-  guardRuntimeProperty(runtime, 'unregisterProvider', () => () => undefined, scope)
-  guardRuntimeProperty(runtime, 'registerNativeProvider', () => () => undefined, scope)
-  guardRuntimeProperty(runtime, 'registerVirtualModel', () => () => undefined, scope)
-  guardRuntimeProperty(runtime, 'unregisterVirtualModel', () => () => undefined, scope)
+  for (const apply of Object.values(LEAD_RUNTIME_GUARDS)) apply(runtime, scope)
 }
 
 const isUserProviderExtension = (extension: PiExtension, paths: ReadonlySet<string>): boolean =>
@@ -1429,7 +1504,7 @@ const run = Effect.fnUntraced(function* (
     makeSessionEnd,
     makeTerminalModuleSource,
     makeWorkspaceHost,
-    PublicationDestinations,
+    publicationDestinationsLayer,
     refreshUpdateCheck,
     renderUpdateNoticeLines,
     sameConversation,
@@ -1458,7 +1533,7 @@ const run = Effect.fnUntraced(function* (
       })
   }
   const programStatus = makeLeadProgramStatus()
-  const hostServices = PublicationDestinations.layer.pipe(
+  const hostServices = publicationDestinationsLayer.pipe(
     Layer.provideMerge(Layer.mergeAll(NodeFileSystem.layer, NodePath.layer))
   )
   const workspaceHost = yield* makeWorkspaceHost({
@@ -1796,7 +1871,7 @@ const run = Effect.fnUntraced(function* (
   )
 }, Effect.scoped)
 
-const LauncherServices = Layer.mergeAll(RepositoryRoot.layer, NodeFileSystem.layer, NodePath.layer)
+const LauncherServices = Layer.mergeAll(repositoryRootLayer, NodeFileSystem.layer, NodePath.layer)
 
 const defaultWorkspaceLifecycle: Effect.Effect<WorkspaceLifecycle, LauncherError, Scope.Scope> =
   Effect.flatMap(
