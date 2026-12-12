@@ -26,11 +26,9 @@ import * as Scope from 'effect/Scope'
 import type * as Upgrade from '../scripts/upgrade.ts'
 import type { PiVersion } from '../scripts/pi-pin.ts'
 import { acquireRuntime } from '../src/core/runtime-coordination.ts'
-import { WorkspaceAuthority, registerWorkspace } from '../src/workspace/authority.ts'
+import { WorkspaceAuthority } from '../src/workspace/authority.ts'
 import { acquireStructureGate } from '../src/workspace/gates.ts'
 import { canonicalGitWorkspace } from '../src/workspace/git.ts'
-import { inspectWorkspaces } from '../src/workspace/inspect.ts'
-import { openLifecycle } from './workspace/workspace-test-lifecycle.ts'
 
 const source = fileURLToPath(new URL('../', import.meta.url))
 const sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'dev-upgrade-check-')))
@@ -352,6 +350,8 @@ registerHooks({
   const candidate = join(checkout, '.dev', 'upgrade', 'pi')
   mkdirSync(candidate)
   writeFileSync(join(candidate, 'keep'), 'Pi candidate\n')
+  const staleDossier = join(checkout, '.dev', 'upgrade', 'summary.md')
+  writeFileSync(staleDossier, 'stale summary\n')
   const unrelated = join(sandbox, 'unrelated')
   git(['worktree', 'add', '--quiet', '-b', 'chore/upgrade-2026-10-14', unrelated])
   const repository = authority.registerRepository(canonicalGitWorkspace(checkout))
@@ -359,15 +359,6 @@ registerHooks({
   mkdirSync(dataHome)
   const sessionFile = join(dataHome, 'session.jsonl')
   writeFileSync(sessionFile, '{}\n')
-  const conversation = { sessionId: 'upgrade-reader', sessionFile, dataHome }
-  const reader = await openLifecycle({ root })
-  try {
-    const attachment = await reader.attach({ cwd: worktree, conversation })
-    await attachment.authorize({ kind: 'read' })
-    await attachment.close()
-  } finally {
-    await reader.close()
-  }
 
   git(['switch', '--quiet', '-c', 'other'])
   git(['push', '--quiet', 'origin', 'other'])
@@ -379,11 +370,12 @@ registerHooks({
   assert.notEqual(git(['rev-parse', 'HEAD']), initial)
   assert.equal(existsSync(worktree), false, 'successful main update removes the upgrade worktree')
   assert.equal(git(['branch', '--list', branch]), '')
-  assert.equal(
-    inspectWorkspaces(authority, { cwd: checkout }).some(view => view.path === worktree),
-    false
-  )
   assert.equal(existsSync(candidate), false, 'a main update removes the pi:update candidate')
+  assert.equal(existsSync(staleDossier), false, 'a main update removes upgrade dossier files')
+  assert.ok(
+    existsSync(join(checkout, '.dev', 'upgrade', 'upgrade.lock')),
+    'upgrade lock stays on disk'
+  )
   assert.ok(existsSync(unrelated))
   assert.notEqual(git(['branch', '--list', 'chore/upgrade-2026-10-14']), '')
   assert.match(
@@ -399,24 +391,12 @@ registerHooks({
   assert.equal(git(['rev-parse', 'HEAD']), beforeRefusal)
 
   git(['worktree', 'add', '--quiet', '-b', branch, worktree])
-  registerWorkspace(authority, repository, canonicalGitWorkspace(worktree))
-  const resuming = await openLifecycle({ root })
-  try {
-    await assert.rejects(resuming.attach({ cwd: worktree, conversation }), /was removed/)
-  } finally {
-    await resuming.close()
-  }
   git(['worktree', 'lock', worktree])
   await assert.rejects(update, /locked/)
   assert.ok(existsSync(worktree))
-  assert.ok(inspectWorkspaces(authority, { cwd: checkout }).some(view => view.path === worktree))
   git(['worktree', 'unlock', worktree])
   git(['worktree', 'remove', worktree])
   await update()
-  assert.equal(
-    inspectWorkspaces(authority, { cwd: checkout }).some(view => view.path === worktree),
-    false
-  )
   assert.notEqual(
     git(['branch', '--list', branch]),
     '',
@@ -447,23 +427,6 @@ registerHooks({
     )
   } finally {
     await Effect.runPromise(Scope.close(running, Exit.void))
-  }
-  const occupantFile = join(dataHome, 'occupant.jsonl')
-  writeFileSync(occupantFile, '{}\n')
-  const occupant = await openLifecycle({ root })
-  try {
-    const attachment = await occupant.attach({
-      cwd: worktree,
-      conversation: { sessionId: 'upgrade-occupant', sessionFile: occupantFile, dataHome },
-    })
-    await attachment.authorize({ kind: 'read' })
-    await assert.rejects(
-      place('origin/main', { kind: 'reset', branch: pushed }),
-      /upgrade worktree .* is in use by a dev session/
-    )
-    await attachment.close()
-  } finally {
-    await occupant.close()
   }
   const structure = acquireStructureGate(
     authority.paths,
@@ -514,7 +477,6 @@ registerHooks({
   git(['commit', '--quiet', '-am', 'fixed upgrade'], worktree)
   git(['push', '--quiet', 'origin', pushed], worktree)
   git(['fetch', '--quiet', 'origin'])
-  registerWorkspace(authority, repository, canonicalGitWorkspace(worktree))
   await place(`origin/${pushed}`, { kind: 'reset', branch: pushed })
   assert.equal(git(['branch', '--show-current'], worktree), pushed)
   assert.equal(readFileSync(join(worktree, 'tracked.txt'), 'utf8'), 'fixed upgrade\n')
@@ -593,13 +555,8 @@ registerHooks({
   assert.equal(existsSync(join(worktree, '.dev', 'coordination')), false)
   await update()
   assert.equal(existsSync(worktree), false, 'a worktree reused by a later upgrade is cleaned up')
-  assert.equal(
-    inspectWorkspaces(authority, { cwd: checkout }).some(view => view.path === worktree),
-    false
-  )
   assert.equal(git(['branch', '--list', 'chore/upgrade-2026-10-18']), '')
   git(['worktree', 'add', '--quiet', worktree, branch])
-  registerWorkspace(authority, repository, canonicalGitWorkspace(worktree))
   writeFileSync(
     join(checkout, 'package.json'),
     JSON.stringify({ type: 'module', scripts: manifest.scripts, config: { pi: '2.0.0' } })
@@ -724,8 +681,8 @@ registerHooks({
   writeFileSync(
     upgradeModule,
     readFileSync(upgradeModule, 'utf8').replace(
-      'return removeUpgradeWorktree(authority, claim) + removeCandidate(piCandidate)',
-      String.raw`return removeUpgradeWorktree(authority, claim) + removeCandidate(piCandidate) + 'post-merge v2 cleanup\n'`
+      'return removedWorktree + removedCandidate',
+      String.raw`return removedWorktree + removedCandidate + 'post-merge v2 cleanup\n'`
     )
   )
   writeFileSync(

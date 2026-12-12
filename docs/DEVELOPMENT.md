@@ -30,6 +30,5 @@ npm start
 
 ## Upgrade invariants
 
-- Switch `.dev/upgrade/worktree` in place rather than removing and recreating it so recorded workspace identity stays intact.
 - Keep `scripts/maintain.ts finish-update` and its `--reinstalled` flag compatible: older pre-merge revisions invoke them in a fresh Node process after merging `main`.
 - When a Pi API changes, verify session replacement (`workspace:check`), delegation (`work:check`), compaction (`work:check`), and profiler decoding (`profile:check` plus a live session).

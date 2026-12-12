@@ -1,33 +1,15 @@
-import { mkdirSync, realpathSync, rmSync } from 'node:fs'
-import type { DatabaseSync } from 'node:sqlite'
+import { mkdirSync, readdirSync, realpathSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
-import { inDb, type WorkspaceAuthority } from './authority.ts'
+import { acquireExclusiveLock, CoordinationError } from '../core/runtime-coordination.ts'
+import type { WorkspaceAuthority } from './authority.ts'
 import { blocked, requireReview, WorkspaceError, type WorkspaceId } from './domain.ts'
-import {
-  acquirePathGates,
-  acquireStructureGate,
-  conversationIdentity,
-  conversationPresent,
-  type GateRelease,
-  type PathGates,
-  releaseGates,
-} from './gates.ts'
+import { acquireStructureGate, type GateRelease } from './gates.ts'
 import { canonicalGitWorkspace, gitResult, symbolicBranch, type GitWorkspace } from './git.ts'
-import {
-  getBindingRows,
-  getReservation,
-  getUseRows,
-  getWorkspaceByPath,
-  isActiveUse,
-  matchesGitWorkspace,
-  openOperations,
-  saveWorkspace,
-} from './records.ts'
-import { hash, lstatIfExists } from './platform.ts'
 import { canonicalPathSlot } from './paths.ts'
-import { transaction } from './sqlite.ts'
+import { lstatIfExists } from './platform.ts'
 
 export const upgradeBranch = /^chore\/upgrade-\d{4}-\d{2}-\d{2}(?:-\d+)?$/
+export const UPGRADE_LOCK_NAME = 'upgrade.lock'
 
 const git = (checkout: string, args: readonly string[]): string => {
   const result = gitResult(checkout, args)
@@ -36,27 +18,33 @@ const git = (checkout: string, args: readonly string[]): string => {
   return result.stdout.trimEnd()
 }
 
-const removeCandidate = (candidate: string): string => {
-  const info = lstatIfExists(candidate)
-  if (info === undefined) return ''
-  if (info.isSymbolicLink()) requireReview(`Prepared Pi path is a symbolic link: ${candidate}`)
-  rmSync(candidate, { recursive: true, force: true })
-  return 'Removed the Pi release prepared by npm run pi:update.\n'
+const removeStagingEntry = (path: string, label: string): boolean => {
+  const info = lstatIfExists(path)
+  if (info === undefined) return false
+  if (info.isSymbolicLink()) requireReview(`${label} is a symbolic link: ${path}`)
+  rmSync(path, { recursive: true, force: true })
+  return true
 }
 
-const occupied = (authority: WorkspaceAuthority, db: DatabaseSync, id: WorkspaceId): boolean =>
-  getUseRows(db, id).some(isActiveUse) ||
-  openOperations(db, id).length > 0 ||
-  getBindingRows(db, id).some(
-    binding =>
-      binding.superseded !== true &&
-      conversationPresent(authority.paths, conversationIdentity(binding.conversation))
-  )
+const removeCandidate = (candidate: string): string =>
+  removeStagingEntry(candidate, 'Prepared Pi path')
+    ? 'Removed the Pi release prepared by npm run pi:update.\n'
+    : ''
+
+const removeDossierFiles = (upgradeDir: string): void => {
+  const info = lstatIfExists(upgradeDir)
+  if (info === undefined || !info.isDirectory() || info.isSymbolicLink()) return
+  for (const entry of readdirSync(upgradeDir)) {
+    if (entry === UPGRADE_LOCK_NAME || entry === 'worktree') continue
+    removeStagingEntry(join(upgradeDir, entry), 'Upgrade staging path')
+  }
+}
 
 export interface UpgradeWorktreeClaim {
   readonly installation: string
   readonly source: GitWorkspace
   readonly repo: WorkspaceId
+  readonly upgradeDir: string
   readonly path: string
   readonly structure: () => GateRelease
   readonly release: GateRelease
@@ -66,7 +54,11 @@ const whenBusy = <A>(acquire: () => A, message: string): A => {
   try {
     return acquire()
   } catch (cause) {
-    if (cause instanceof WorkspaceError && cause.outcome === 'blocked') blocked(message)
+    if (
+      (cause instanceof WorkspaceError && cause.outcome === 'blocked') ||
+      cause instanceof CoordinationError
+    )
+      blocked(message)
     throw cause
   }
 }
@@ -89,38 +81,31 @@ export const claimUpgradeWorktree = (
     requireReview(`Upgrade worktree path is not canonical: ${path}`)
   const source = canonicalGitWorkspace(root)
   const repo = authority.registerRepository(source)
-  const gates: PathGates = whenBusy(
-    () => acquirePathGates(authority.paths, path, 'removal'),
-    `The upgrade worktree ${path} is in use by a dev session, npm run pi:update or npm run update. Quit that session or let the command finish, then retry.`
+  const lockPath = join(upgradeDir, UPGRADE_LOCK_NAME)
+  const release = whenBusy(
+    () =>
+      acquireExclusiveLock(
+        lockPath,
+        `The upgrade worktree ${path} is in use by npm run pi:update or npm run update. Let that command finish, then retry.`
+      ),
+    `The upgrade worktree ${path} is in use by npm run pi:update or npm run update. Let that command finish, then retry.`
   )
-  try {
-    inDb(authority, repo, db => {
-      const record = getWorkspaceByPath(db, path)
-      if (record !== undefined && occupied(authority, db, record.id))
-        blocked(
-          `The upgrade worktree ${path} is kept by an open dev session, a pending operation or work an ended session left unsettled. Run dev --cwd ${root} workspace list to see which and its next step, then retry.`
-        )
-    })
-  } catch (cause) {
-    releaseGates(gates)
-    throw cause
-  }
   return {
     installation: root,
     source,
     repo,
+    upgradeDir,
     path,
     structure: () =>
       whenBusy(
         () => acquireStructureGate(authority.paths, source, repo),
         `Another dev operation is creating or removing a worktree of ${source.commonPath}. Retry in a moment.`
       ),
-    release: () => releaseGates(gates),
+    release,
   }
 }
 
 export const cleanupUpgradeWorkspace = (
-  authority: WorkspaceAuthority,
   claim: UpgradeWorktreeClaim,
   piCandidate: string
 ): string => {
@@ -131,26 +116,19 @@ export const cleanupUpgradeWorkspace = (
     symbolicBranch(source.path) !== 'refs/heads/main'
   )
     return 'Upgrade cleanup skipped: run npm run update from the main installation checkout on main.\n'
-  return removeUpgradeWorktree(authority, claim) + removeCandidate(piCandidate)
+  const removedWorktree = removeUpgradeWorktree(claim)
+  const removedCandidate = removeCandidate(piCandidate)
+  removeDossierFiles(claim.upgradeDir)
+  return removedWorktree + removedCandidate
 }
 
-const removeUpgradeWorktree = (
-  authority: WorkspaceAuthority,
-  { source, repo, path, structure: acquireStructure }: UpgradeWorktreeClaim
-): string => {
+const removeUpgradeWorktree = ({
+  source,
+  path,
+  structure: acquireStructure,
+}: UpgradeWorktreeClaim): string => {
   const structure = acquireStructure()
   try {
-    const workspace = inDb(authority, repo, db => {
-      const record = getWorkspaceByPath(db, path)
-      if (record === undefined) return undefined
-      if (record.origin !== 'pre-existing' || record.status !== 'ready')
-        requireReview(`Upgrade checkout is not ready or not pre-existing: ${path}`)
-      if (getReservation(db, record.id) !== undefined || occupied(authority, db, record.id))
-        blocked(
-          `Upgrade checkout is still kept for a task, in use or has a pending operation: ${path}`
-        )
-      return record
-    })
     const entry = git(source.path, ['worktree', 'list', '--porcelain', '-z'])
       .split('\0\0')
       .map(value => value.split('\0'))
@@ -173,38 +151,17 @@ const removeUpgradeWorktree = (
       requireReview(`Upgrade worktree has an unexpected branch: ${branch}`)
     if (lstatIfExists(path) !== undefined) {
       const actual = canonicalGitWorkspace(path)
-      if (
-        actual.path !== path ||
-        actual.commonPath !== source.commonPath ||
-        (workspace !== undefined && !matchesGitWorkspace(workspace, actual))
-      )
+      if (actual.path !== path || actual.commonPath !== source.commonPath)
         requireReview(`Upgrade worktree identity changed: ${path}`)
       if (entry === undefined) requireReview(`Upgrade worktree is not registered with Git: ${path}`)
-    } else if (
-      entry === undefined &&
-      workspace !== undefined &&
-      lstatIfExists(workspace.gitAdminPath) !== undefined
-    ) {
-      requireReview(`Upgrade Git administration still exists at ${workspace.gitAdminPath}`)
     }
     if (entry !== undefined) git(source.path, ['worktree', 'remove', '--force', '--', path])
     if (lstatIfExists(path) !== undefined)
       requireReview(`Upgrade worktree remains after removal: ${path}`)
-    if (workspace !== undefined)
-      inDb(authority, repo, db =>
-        transaction(db, () =>
-          saveWorkspace(db, {
-            ...workspace,
-            status: 'removed',
-            pathKey: hash(workspace.id),
-            revision: workspace.revision + 1,
-          })
-        )
-      )
     if (branch !== undefined) git(source.path, ['branch', '--delete', '--force', '--', branch])
-    return entry === undefined && workspace === undefined
+    return entry === undefined
       ? ''
-      : `Removed upgrade worktree${branch === undefined ? '' : ` and local branch ${branch}`}; checkout inventory reconciled.\n`
+      : `Removed upgrade worktree${branch === undefined ? '' : ` and local branch ${branch}`}.\n`
   } finally {
     structure()
   }
