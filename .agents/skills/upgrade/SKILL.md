@@ -26,7 +26,7 @@ For runtime frameworks, type-checkers, linters, and formatters on a major, minor
 Evaluate every substantive upstream change from two angles against live `dev` code:
 
 1. **Behavior and contract impact:** Checks failing or behavior, defaults, or types changing on code `dev` exercises, including edge cases tests may not cover.
-2. **Workaround removal and better alternatives:** Upstream fixes, APIs, or lint rules that replace custom code, a recorded limit in [DEVELOPMENT.md](../../../docs/DEVELOPMENT.md), or a lint suppression in `dev`. Search by problem and concept across `src/` and root lint/format configs, not only by the new upstream symbol name.
+2. **Workaround removal and better alternatives:** Upstream fixes, APIs, or lint rules that replace custom code, a recorded limit in [DEVELOPMENT.md](../../../docs/DEVELOPMENT.md), or a lint suppression in `dev`. Search by problem and concept across `src/`, `scripts/`, and root lint/format configs, not only by the new upstream symbol name.
 
 Before proposing any adoption or refactor, check the relevant decision in [ARCHITECTURE.md](../../../docs/ARCHITECTURE.md#decision-records). If an ADR intentionally excludes that direction, classify it under `No action` and cite the ADR.
 
