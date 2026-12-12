@@ -16,6 +16,3 @@ export const listed = (names: readonly string[]): string =>
   names.map(name => `\`${name}\``).join(', ')
 
 export const cell = (text: string): string => text.replaceAll('|', String.raw`\|`)
-
-export const collapsed = (summary: string, body: string): string =>
-  `<details>\n<summary>${summary}</summary>\n\n${body}\n\n</details>`
