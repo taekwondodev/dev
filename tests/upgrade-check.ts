@@ -422,13 +422,13 @@ registerHooks({
     '',
     'an absent worktree does not authorize guessing a branch'
   )
-  const { claimUpgrade, placeWorktree, renderReport, UpgradeWorktree } = (await import(
+  const { claimUpgrade, placeWorktree, renderReport, upgradeWorktreeLayer } = (await import(
     pathToFileURL(join(checkout, 'scripts', 'upgrade.ts')).href
   )) as typeof Upgrade
   const place = (start: string, head: Upgrade.WorktreeHead) =>
     Effect.runPromise(
       placeWorktree(start, Effect.succeed(head)).pipe(
-        Effect.provide(Layer.merge(UpgradeWorktree.layer(root), NodeServices.layer))
+        Effect.provide(Layer.merge(upgradeWorktreeLayer(root), NodeServices.layer))
       )
     )
   const pushed = 'chore/upgrade-2026-10-16'

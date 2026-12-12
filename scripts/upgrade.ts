@@ -178,13 +178,13 @@ export const claimUpgrade = (authorityRoot: string) =>
 
 export class UpgradeWorktree extends Context.Service<UpgradeWorktree, UpgradeWorktreeClaim>()(
   'dev/scripts/upgrade/UpgradeWorktree'
-) {
-  static readonly layer = (authorityRoot: string) =>
-    Layer.effect(
-      UpgradeWorktree,
-      Effect.map(claimUpgrade(authorityRoot), ({ claim }) => claim)
-    )
-}
+) {}
+
+export const upgradeWorktreeLayer = (authorityRoot: string) =>
+  Layer.effect(
+    UpgradeWorktree,
+    Effect.map(claimUpgrade(authorityRoot), ({ claim }) => claim)
+  )
 
 const structural = Effect.fnUntraced(function* <A, E, R>(effect: Effect.Effect<A, E, R>) {
   const claim = yield* UpgradeWorktree
@@ -1026,7 +1026,7 @@ const upgradeOnce = Effect.gen(function* () {
 export const runUpgrade = Effect.gen(function* () {
   yield* refuseSelectedRelease('upgrade')
   yield* refuseLinkedWorktree
-  return yield* upgradeOnce.pipe(Effect.provide(UpgradeWorktree.layer(defaultAuthorityRoot())))
+  return yield* upgradeOnce.pipe(Effect.provide(upgradeWorktreeLayer(defaultAuthorityRoot())))
 }).pipe(
   Effect.mapError(error => {
     switch (error._tag) {

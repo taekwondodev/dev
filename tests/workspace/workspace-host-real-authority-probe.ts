@@ -65,7 +65,6 @@ git(['commit', '--quiet', '-m', 'real-authority fixture'], lead)
 const leadCommit = git(['rev-parse', 'HEAD'], lead)
 
 for (const path of [sessionDir, agentDir, dataHome]) mkdir(path)
-writeFileSync(join(agentDir, 'settings.json'), JSON.stringify({ radiusIntroShown: true }))
 const trustStore = new pi.ProjectTrustStore(agentDir)
 trustStore.set(fixture, false)
 process.env.HOME = join(fixture, 'home')

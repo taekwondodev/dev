@@ -143,19 +143,19 @@ const loadToolExecute = () => (toolExecuteModule ??= import('./tool-execute.ts')
 export class PublicationDestinations extends Context.Service<
   PublicationDestinations,
   PublicationDestinationReader
->()('dev/workspace-tool/PublicationDestinations') {
-  static readonly layer = Layer.succeed(
-    PublicationDestinations,
-    PublicationDestinations.of({
-      body: (repository, number, commentId) =>
-        Effect.promise(loadToolExecute).pipe(
-          Effect.flatMap(mod => mod.readDestinationBody(repository, number, commentId))
-        ),
-      attachment: url =>
-        Effect.promise(loadToolExecute).pipe(Effect.flatMap(mod => mod.readAttachment(url))),
-    })
-  )
-}
+>()('dev/workspace-tool/PublicationDestinations') {}
+
+export const publicationDestinationsLayer = Layer.succeed(
+  PublicationDestinations,
+  PublicationDestinations.of({
+    body: (repository, number, commentId) =>
+      Effect.promise(loadToolExecute).pipe(
+        Effect.flatMap(mod => mod.readDestinationBody(repository, number, commentId))
+      ),
+    attachment: url =>
+      Effect.promise(loadToolExecute).pipe(Effect.flatMap(mod => mod.readAttachment(url))),
+  })
+)
 
 export type ToolSwitchOrigin = 'tool-resume' | 'tool-isolate' | 'tool-artifacts'
 
