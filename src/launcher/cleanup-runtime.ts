@@ -170,10 +170,10 @@ const cleanup = Effect.fnUntraced(function* (request: CleanupRequest) {
     yield* Effect.sync(() => recordCleanupStamp(request.dataHome))
     return
   }
-  const { WorkStore } = yield* Effect.promise(() => import('../work/store.ts'))
+  const { workStoreLayer } = yield* Effect.promise(() => import('../work/store.ts'))
   const { cleanConversations } = yield* Effect.promise(() => import('./conversation-cleanup.ts'))
   yield* cleanConversations(request.dataHome, request.coordination?.namespacePath).pipe(
-    Effect.provide(WorkStore.layer(request.dataHome, SessionId.make(randomUUID())))
+    Effect.provide(workStoreLayer(request.dataHome, SessionId.make(randomUUID())))
   )
   yield* Effect.sync(() => recordCleanupStamp(request.dataHome))
 })

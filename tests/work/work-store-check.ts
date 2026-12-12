@@ -25,7 +25,7 @@ import {
   asTaskId,
   type WorkPersistenceError,
 } from '../../src/work/domain.ts'
-import { isRecordUnavailable, WorkStore } from '../../src/work/store.ts'
+import { isRecordUnavailable, WorkStore, workStoreLayer } from '../../src/work/store.ts'
 import { makeClaims } from '../workspace/workspace-check-support.ts'
 
 const root = mkdtempSync(join(tmpdir(), 'dev-work-store-'))
@@ -97,7 +97,7 @@ try {
         }).pipe(
           Effect.scoped,
           Effect.provide(
-            WorkStore.layer(root, asSessionId('schema-check')).pipe(
+            workStoreLayer(root, asSessionId('schema-check')).pipe(
               Layer.provide(NodeFileSystem.layer)
             )
           )
@@ -187,7 +187,7 @@ try {
             return recovery.id
           }).pipe(
             Effect.provide(
-              WorkStore.layer(home, asSessionId('recovery-check')).pipe(
+              workStoreLayer(home, asSessionId('recovery-check')).pipe(
                 Layer.provide(NodeFileSystem.layer)
               )
             )
@@ -219,7 +219,7 @@ try {
         }).pipe(
           Effect.scoped,
           Effect.provide(
-            WorkStore.layer(join(root, 'retention'), asSessionId('retention-check')).pipe(
+            workStoreLayer(join(root, 'retention'), asSessionId('retention-check')).pipe(
               Layer.provide(NodeFileSystem.layer)
             )
           )
@@ -262,7 +262,7 @@ try {
         }).pipe(
           Effect.scoped,
           Effect.provide(
-            WorkStore.layer(join(root, 'paging'), asSessionId('paging-check')).pipe(
+            workStoreLayer(join(root, 'paging'), asSessionId('paging-check')).pipe(
               Layer.provide(NodeFileSystem.layer)
             )
           )
@@ -278,7 +278,7 @@ try {
         mkdirSync(dirname(databasePath), { recursive: true })
         writeFileSync(databasePath, garbage)
         const refusal = yield* Effect.flip(
-          Layer.build(WorkStore.layer(home, asSessionId('corrupt-check')))
+          Layer.build(workStoreLayer(home, asSessionId('corrupt-check')))
         )
         assert.equal(refusal.message, 'Saved runs database is corrupt')
         assert.deepEqual(readFileSync(databasePath), garbage)
@@ -298,7 +298,7 @@ try {
           let deniedFailure: WorkPersistenceError
           try {
             deniedFailure = yield* Effect.flip(
-              Layer.build(WorkStore.layer(deniedHome, asSessionId('denied-check')))
+              Layer.build(workStoreLayer(deniedHome, asSessionId('denied-check')))
             )
           } finally {
             chmodSync(attemptsDir, mode)
@@ -312,7 +312,7 @@ try {
           mkdirSync(targetDir, { recursive: true })
           symlinkSync(targetDir, join(linkedHome, 'work', 'attempts'))
           const linkedFailure = yield* Effect.flip(
-            Layer.build(WorkStore.layer(linkedHome, asSessionId('linked-check')))
+            Layer.build(workStoreLayer(linkedHome, asSessionId('linked-check')))
           )
           assert.equal(linkedFailure.code, 'unsafe-path')
           assert.equal(linkedFailure.message, 'Unsafe path for saved runs')

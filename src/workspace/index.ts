@@ -13,4 +13,4 @@ export {
   type WorkspaceHost,
   type WorkspaceHostOptions,
 } from './host.ts'
-export { PublicationDestinations } from './tool.ts'
+export { PublicationDestinations, publicationDestinationsLayer } from './tool.ts'

@@ -66,7 +66,7 @@ import {
   RUN_REVISION_LIMIT_REACHED,
 } from './lifecycle.ts'
 import { quotaExhausted, readDispatch, resolveDispatch } from './dispatch.ts'
-import { compactText, isRecordUnavailable, WorkStore } from './store.ts'
+import { compactText, isRecordUnavailable, WorkStore, workStoreLayer } from './store.ts'
 import {
   executeWork,
   factsOf,
@@ -765,7 +765,7 @@ export const workOwnerLayer = (options: WorkOwnerOptions): Layer.Layer<WorkOwner
     Layer.provide(
       Layer.unwrap(
         Effect.sync(() =>
-          WorkStore.layer(
+          workStoreLayer(
             options.dataHome,
             asSessionId(requiredString(options.sessionId, 'Session identity'))
           )

@@ -19,7 +19,7 @@ import * as NodeServices from '@effect/platform-node/NodeServices'
 import * as Effect from 'effect/Effect'
 import * as Layer from 'effect/Layer'
 import { cleanConversations } from '../src/launcher/conversation-cleanup.ts'
-import { WorkStore } from '../src/work/store.ts'
+import { WorkStore, workStoreLayer } from '../src/work/store.ts'
 import { AttemptId, GenerationId, SessionId, TaskId } from '../src/work/domain.ts'
 import { acquireRuntime } from '../src/core/runtime-coordination.ts'
 import { WorkspaceAuthority } from '../src/workspace/authority.ts'
@@ -108,7 +108,7 @@ const outside = join(root, 'outside.jsonl')
 writeFileSync(outside, '{"type":"session","id":"outside","timestamp":"now","cwd":"/"}\n')
 symlinkSync(outside, join(leads, 'linked.jsonl'))
 linkSync(outside, join(leads, 'hardlinked.jsonl'))
-const services = WorkStore.layer(home, SessionId.make('cleanup-fixture')).pipe(
+const services = workStoreLayer(home, SessionId.make('cleanup-fixture')).pipe(
   Layer.provideMerge(NodeServices.layer)
 )
 try {
@@ -163,7 +163,7 @@ try {
       assert.equal(
         yield* cleanConversations(otherHome, namespace, RETAINED).pipe(
           Effect.provide(
-            WorkStore.layer(otherHome, SessionId.make('other-home')).pipe(
+            workStoreLayer(otherHome, SessionId.make('other-home')).pipe(
               Layer.provide(NodeServices.layer)
             )
           )
@@ -279,7 +279,7 @@ try {
       cleanConversations(quotaHome, namespace).pipe(
         Effect.scoped,
         Effect.provide(
-          WorkStore.layer(quotaHome, SessionId.make('quota-home')).pipe(
+          workStoreLayer(quotaHome, SessionId.make('quota-home')).pipe(
             Layer.provide(NodeServices.layer)
           )
         )

@@ -19,7 +19,7 @@ export { createWorkExtension, WORK_EXTENSION } from '../work/index.ts'
 export {
   keptConversationGuidance,
   makeWorkspaceHost,
-  PublicationDestinations,
+  publicationDestinationsLayer,
   sameConversation,
   WORKSPACE_HOST_EXTENSION,
 } from '../workspace/index.ts'

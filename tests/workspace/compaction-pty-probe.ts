@@ -21,7 +21,6 @@ writeFileSync(
     cacheWarming: 'off',
     quietStartup: true,
     doubleEscapeAction: 'none',
-    radiusIntroShown: true,
   })
 )
 const held: { readonly signal?: AbortSignal; finish(): void }[] = []

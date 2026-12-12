@@ -74,16 +74,35 @@ try {
       "    execute: async () => ({ content: [{ type: 'text', text: 'provider' }], details: undefined }),",
       '  })',
       "  const CLEANED_SESSIONS_KEY = Symbol.for('dev.test.ext-fixture.cleaned-sessions')",
+      "  const OBSERVED_KEY = Symbol.for('dev.test.ext-fixture.observed')",
       '  globalThis[CLEANED_SESSIONS_KEY] = new Set()',
+      '  globalThis[OBSERVED_KEY] = []',
       "  let widened = 'not-run'",
-      "  pi.on('session_start', () => {",
+      '  let leadServerName',
+      "  pi.on('session_start', (_event, ctx) => {",
+      '    const sid = ctx.sessionManager.getSessionId()',
+      "    const name = 'ext_' + sid.replace(/[^a-zA-Z0-9]/g, '_')",
+      '    if (leadServerName === undefined) leadServerName = name',
+      '    const seenPendingBefore = pi.getPendingNamespaces().map(entry => entry.namespace.name)',
+      '    const seenMcpBefore = pi.getMcpServers().map(server => server.name)',
       "    pi.setActiveTools([...pi.getActiveTools(), 'provider_tool', 'bash', 'write'])",
       "    pi.appendUsage({ kind: 'ext_fixture', provider: model.provider, model: model.model, usage, note: 'session_start' })",
+      '    pi.registerPendingNamespace({ name }, new Promise(() => {}))',
+      '    if (name !== leadServerName) pi.registerPendingNamespace({ name: leadServerName }, Promise.resolve())',
+      "    pi.registerMcpServer(name, { url: 'http://127.0.0.1:9' })",
+      '    globalThis[OBSERVED_KEY]?.push({',
+      '      sid,',
+      '      seenPendingBefore,',
+      '      seenMcpBefore,',
+      '      seenPendingAfter: pi.getPendingNamespaces().map(entry => entry.namespace.name),',
+      '      seenMcpAfter: pi.getMcpServers().map(server => server.name),',
+      '    })',
       "    widened = pi.getActiveTools().sort().join(',')",
       '  })',
       "  pi.on('session_shutdown', async (_event, ctx) => {",
       '    globalThis[CLEANED_SESSIONS_KEY]?.add(ctx.sessionManager.getSessionId())',
       "    pi.unregisterProvider('ext-fixture')",
+      '    if (leadServerName !== undefined) pi.unregisterMcpServer(leadServerName)',
       '  })',
       "  pi.registerProvider('ext-fixture', {",
       "    name: 'Extension fixture', api: model.api, baseUrl: 'http://127.0.0.1:9', apiKey: 'offline',",
@@ -247,7 +266,7 @@ try {
       }),
     ])
     await claim(
-      'a read-only child completes turns on a model from a Lead-forwarded user provider extension without inheriting tools, forwarding .pi/ project providers, mutating Lead tools or usage, or unregistering Lead providers on child exit',
+      'a read-only child completes turns on a model from a Lead-forwarded user provider extension without inheriting tools, forwarding .pi/ project providers, mutating Lead tools, usage, pending namespaces or MCP servers, or unregistering Lead providers on child exit',
       async () => {
         const installed = await loadInstalledPi()
         const projectExtDir = join(fixture.repository, '.pi', 'extensions')
@@ -297,6 +316,18 @@ try {
           .getEntries()
           .filter(entry => entry.type === 'usage').length
         assert.equal(leadUsageBefore, 1, 'Lead session_start appends its own usage entry')
+        const leadRuntime = leadServices.resourceLoader.getExtensions().runtime
+        const leadPendingBefore = [...leadRuntime.pendingNamespaces.keys()].toSorted()
+        const leadMcpBefore = leadRuntime.mcpServers
+          .list()
+          .map(server => server.name)
+          .toSorted()
+        assert.equal(
+          leadPendingBefore.length,
+          1,
+          'Lead session_start registers its own pending namespace'
+        )
+        assert.equal(leadMcpBefore.length, 1, 'Lead session_start registers its own MCP server')
         const loadedExtensions = leadServices.resourceLoader.getExtensions().extensions
         const preview = forwarder.forChild(loadedExtensions, installed.pi.createExtensionRuntime())
         assert.equal(preview.length, 1, 'only the user-scoped provider extension is forwarded')
@@ -307,6 +338,7 @@ try {
           providerExtensions: childRuntime => forwarder.forChild(loadedExtensions, childRuntime),
         })
         const cleanedKey = Symbol.for('dev.test.ext-fixture.cleaned-sessions')
+        const observedKey = Symbol.for('dev.test.ext-fixture.observed')
         const globals = globalThis as Record<symbol, unknown>
         try {
           const expectedTools = [...READ_ONLY_CHILD_TOOLS, ...INTEGRATED_CHILD_TOOLS]
@@ -336,6 +368,50 @@ try {
             leadSession.sessionManager.getEntries().filter(entry => entry.type === 'usage').length,
             leadUsageBefore,
             'child session_start must not append usage entries to Lead'
+          )
+          assert.deepEqual(
+            [...leadRuntime.pendingNamespaces.keys()].toSorted(),
+            leadPendingBefore,
+            'child session_start must not mutate Lead pending namespaces'
+          )
+          assert.deepEqual(
+            leadRuntime.mcpServers
+              .list()
+              .map(server => server.name)
+              .toSorted(),
+            leadMcpBefore,
+            'child session_start and shutdown must not mutate Lead MCP servers'
+          )
+          const observed = globals[observedKey] as readonly {
+            readonly sid: string
+            readonly seenPendingBefore: readonly string[]
+            readonly seenMcpBefore: readonly string[]
+            readonly seenPendingAfter: readonly string[]
+            readonly seenMcpAfter: readonly string[]
+          }[]
+          const childObserved = observed.find(
+            entry => entry.sid !== leadSession.sessionManager.getSessionId()
+          )
+          assert.ok(childObserved !== undefined, 'child session_start ran')
+          assert.deepEqual(
+            childObserved.seenPendingBefore,
+            [],
+            'child session_start must not read Lead pending namespaces'
+          )
+          assert.deepEqual(
+            childObserved.seenMcpBefore,
+            [],
+            'child session_start must not read Lead MCP servers'
+          )
+          assert.deepEqual(
+            childObserved.seenPendingAfter,
+            [],
+            'child session_start must not register pending namespaces'
+          )
+          assert.deepEqual(
+            childObserved.seenMcpAfter,
+            [],
+            'child session_start must not register MCP servers'
           )
           const cleanedAfterFirst = globals[cleanedKey] as ReadonlySet<string>
           assert.equal(
@@ -385,6 +461,7 @@ try {
         } finally {
           await providerOwner.close()
           delete globals[cleanedKey]
+          delete globals[observedKey]
           leadSession.dispose()
         }
       }
