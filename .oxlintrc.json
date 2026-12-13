@@ -162,6 +162,7 @@
     {
       "files": ["src/**"],
       "rules": {
+        "dev/domain-boundaries": "error",
         "dev/effect-boundary": "error",
         "dev/no-blind-fs-catch": "error",
         "dev/no-enotdir-as-missing": "error",

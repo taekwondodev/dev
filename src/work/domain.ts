@@ -617,6 +617,17 @@ export interface ChildOrbs {
   }): Effect.Effect<ChildOrb, Error>
 }
 
+export interface GitCommand {
+  readonly file: string
+  readonly args: readonly string[]
+  readonly env: NodeJS.ProcessEnv
+}
+
+export type GitRunner = (
+  args: readonly string[],
+  env: Readonly<Record<string, string>>
+) => GitCommand
+
 export interface WorkRemote {
   readonly checkout: string
   readonly reader: OrbReader

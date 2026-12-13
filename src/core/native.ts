@@ -1,5 +1,6 @@
 import { realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import type * as Os from 'node:os'
 import { dirname, join } from 'node:path'
 import { errorText } from './error-text.ts'
 import { INSTALLATION_ROOT } from './installation-root.ts'
@@ -190,6 +191,13 @@ export const nativeLintFlags = [
   '-Wno-c++-keyword',
   '-Wno-poison-system-directories',
 ] as const
+
+export const effectiveUid = (): number => {
+  const uid = process.geteuid?.() ?? process.getuid?.()
+  if (uid !== undefined) return uid
+  const os: typeof Os = process.getBuiltinModule('node:os')
+  return os.userInfo().uid
+}
 
 export const nodeIncludeDirectory = (): string =>
   join(dirname(dirname(realpathSync.native(process.execPath))), 'include', 'node')

@@ -20,7 +20,7 @@ import {
   gitDiscoveryOverridden,
   gitdirPointer,
   gitEnvironment,
-} from '../src/workspace/git-env.ts'
+} from '../src/core/git-env.ts'
 
 const sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'dev-update-check-')))
 const git = (args: readonly string[], cwd: string): string => {

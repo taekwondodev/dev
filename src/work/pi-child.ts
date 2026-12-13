@@ -22,6 +22,7 @@ import {
   SessionId,
   TaskId,
   WorkError,
+  type GitRunner,
   type OrbReturn,
 } from './domain.ts'
 import { globalPiAgentDir, globalPiAuthPath } from '../launcher/preferences.ts'
@@ -37,7 +38,6 @@ import {
 } from '../launcher/profiles.ts'
 import { AbsolutePath, WorkspaceGrantSchema } from '../workspace/domain.ts'
 import { childWorkspaceExtension, type CheckChildWorkspace } from './child-workspace.ts'
-import type { AddressResolver } from '../web/network.ts'
 import type { BrowserOwnerError } from '../web/browser-client.ts'
 import {
   CODEMODE_EXTENSION,
@@ -51,11 +51,19 @@ import {
   fenceRuntimeDisposal,
 } from '../compaction/index.ts'
 import { loadCodemodeOutputLimit, showingOutputLimit } from '../launcher/codemode-output-limit.ts'
-import { createWebExtension, WEB_EXTENSION, type WebReader } from '../web/index.ts'
+import {
+  createWebExtension,
+  WEB_EXTENSION,
+  type AddressResolver,
+  type WebReader,
+} from '../web/index.ts'
 import { makeNativeWrites } from '../workspace/native-write.ts'
 import { errorText, redactSecrets } from '../core/error-text.ts'
-import { gitEnvironment as isolatedGitEnvironment } from '../workspace/git-env.ts'
-import { gitExecutable, resolveIdentityGit } from '../workspace/git.ts'
+import {
+  gitEnvironment as isolatedGitEnvironment,
+  gitExecutable,
+  resolveIdentityGit,
+} from '../core/git-env.ts'
 import { initialActivity, liveLevel, makeActivitySender, reduceActivity } from './child-activity.ts'
 import {
   coordinate,
@@ -290,17 +298,6 @@ interface GitCapture {
   bytes: number
   truncated: boolean
 }
-
-export interface GitCommand {
-  readonly file: string
-  readonly args: readonly string[]
-  readonly env: NodeJS.ProcessEnv
-}
-
-export type GitRunner = (
-  args: readonly string[],
-  env: Readonly<Record<string, string>>
-) => GitCommand
 
 interface GitRequest {
   readonly args: readonly string[]

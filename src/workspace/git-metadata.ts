@@ -8,7 +8,7 @@ import {
   realpathSync,
 } from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
-import { gitdirPointer } from './git-env.ts'
+import { gitdirPointer } from '../core/git-env.ts'
 
 export const BRANCH_PREFIX = 'refs/heads/'
 export const MAX_PACKED_REFS_BYTES = 4 * 1024 * 1024

@@ -7,11 +7,12 @@ import * as NodeRuntime from '@effect/platform-node/NodeRuntime'
 import * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
 import { CLEANUP_STAMP_FILE } from './cleanup-launch.ts'
+import { hasErrorCode } from '../core/error-text.ts'
+import { effectiveUid } from '../core/native.ts'
 import { isMainEntry } from '../core/installation-root.ts'
 import { acquireCleanupRuntime, purgeConversationLocks } from '../core/runtime-coordination.ts'
 import { cleanConversationsWithProtected } from './conversation-retention.ts'
 import { cleanPreferenceTemporaries } from './preference-storage.ts'
-import { effectiveUid, hasErrorCode } from '../workspace/platform.ts'
 import {
   SessionId,
   WORK_RETENTION_COUNT,

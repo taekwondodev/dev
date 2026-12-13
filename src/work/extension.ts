@@ -4,6 +4,7 @@ import type * as Sqlite from 'node:sqlite'
 import * as Schema from 'effect/Schema'
 import type * as Pi from '@earendil-works/pi-coding-agent'
 import { verbCompletions } from '../core/command-completions.ts'
+import { hasErrorCode } from '../core/error-text.ts'
 import type { RestingState } from '../core/program-status.ts'
 import type {
   WorkspaceAttachment,
@@ -11,7 +12,6 @@ import type {
   WorkspaceLifecycle,
 } from '../workspace/domain.ts'
 import type { SwitchRequest } from '../workspace/model-text.ts'
-import { hasErrorCode } from '../workspace/platform.ts'
 import type { WorkRemote } from './domain.ts'
 import type { AgentHost } from './pi-child.ts'
 import type { WorkRuntime } from './runtime.ts'

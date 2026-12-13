@@ -12,6 +12,10 @@ import { getAllBindings, openOperations } from './records.ts'
 import { rows, textField } from './sqlite.ts'
 import { holdConversationInventory } from '../core/runtime-coordination.ts'
 
+export { WorkspaceAuthority } from './authority.ts'
+export { conversationRecordFromCanonical } from './attachment.ts'
+export { canonicalPath } from './paths.ts'
+
 export type ConversationIdentity = ReturnType<typeof conversationRecord>
 
 export interface RetentionFacts {

@@ -3009,6 +3009,183 @@ try {
     }
   )
   await claim(
+    'workspace handoff into a managed worktree inherits persisted project trust without prompting and loads project-local skills and extensions, including when a project_trust handler returns undecided',
+    async () => {
+      const trustAuthorityRoot = join(fixture, 'trust-handoff-authority')
+      const trustRepo = join(fixture, 'trust-handoff-repo')
+      const trustAgentDir = join(fixture, 'trust-handoff-agent')
+      const trustExtensionMarker = join(fixture, 'trust-handoff-extension-loaded.txt')
+      mkdirSync(join(trustRepo, '.pi', 'extensions'), { recursive: true })
+      mkdirSync(join(trustRepo, '.agents', 'skills', 'handoff-local-skill'), { recursive: true })
+      mkdirSync(trustAgentDir, { recursive: true })
+      writeFileSync(join(trustRepo, 'AGENTS.md'), 'trust handoff fixture\n')
+      writeFileSync(join(trustRepo, '.pi', 'settings.json'), '{}\n')
+      writeFileSync(
+        join(trustRepo, '.pi', 'extensions', 'handoff-probe.js'),
+        `import { appendFileSync } from 'node:fs'\nexport default (pi) => pi.on('session_start', (_event, ctx) => appendFileSync(${JSON.stringify(trustExtensionMarker)}, ctx.cwd + '\\n'))\n`
+      )
+      writeFileSync(
+        join(trustRepo, '.agents', 'skills', 'handoff-local-skill', 'SKILL.md'),
+        [
+          '---',
+          'name: handoff-local-skill',
+          'description: handoff local skill',
+          '---',
+          'skill',
+        ].join('\n')
+      )
+      git(['init', '--quiet', '-b', 'main'], trustRepo)
+      git(['config', 'user.email', 'host-session@example.invalid'], trustRepo)
+      git(['config', 'user.name', 'host session check'], trustRepo)
+      git(['add', 'AGENTS.md', '.pi', '.agents'], trustRepo)
+      git(['commit', '--quiet', '-m', 'trust handoff fixture'], trustRepo)
+
+      const trustStore = new pi.ProjectTrustStore(trustAgentDir)
+      const trustLifecycle = await openLifecycle({ root: trustAuthorityRoot })
+      try {
+        const untrustedPrompts: string[] = []
+        const untrustedManager = pi.SessionManager.create(trustRepo, sessionDir)
+        const untrustedAttached = await trustLifecycle.attach({
+          conversation: conversationAt(untrustedManager),
+          cwd: trustRepo,
+        })
+        const { offline: untrustedOffline, script: untrustedScript } = await offlineScript(
+          'host-trust-handoff-untrusted',
+          [[toolCall('iso-untrusted', 'workspace', { action: 'isolate' })]]
+        )
+        const untrustedOpened = await openHostRuntime({
+          coordination: { installationPath: fixture, namespacePath: trustAuthorityRoot },
+          pi,
+          packageRoot: packageInfo.root,
+          sessionDir,
+          agentDir: trustAgentDir,
+          cwd: trustRepo,
+          repositoryRoot,
+          attachment: untrustedAttached.effect,
+          manager: untrustedManager,
+          offline: untrustedOffline,
+          lifecycle: trustLifecycle.effect,
+          dataHome,
+          ui: {
+            select: async title => {
+              untrustedPrompts.push(title)
+              return undefined
+            },
+          },
+        })
+        try {
+          await untrustedOpened.runtime.session.prompt('Isolate while repo is untrusted.')
+          await waitFor(
+            'untrusted managed worktree handoff continuation',
+            () => (untrustedScript.calls() >= 2 ? true : undefined),
+            IN_MEMORY_POLL
+          )
+          await untrustedOpened.runtime.session.waitForIdle()
+          assert.equal(
+            untrustedPrompts.length,
+            1,
+            'untrusted repository prompts for trust on managed worktree handoff'
+          )
+          assert.equal(untrustedOpened.runtime.services.settingsManager.isProjectTrusted(), false)
+        } finally {
+          await untrustedOpened.close()
+        }
+
+        trustStore.set(trustRepo, true)
+        for (const withUndecidedHook of [false, true]) {
+          const selectPrompts: string[] = []
+          const seenHookCwds: string[] = []
+          const trustManager = pi.SessionManager.create(trustRepo, sessionDir)
+          const trustAttached = await trustLifecycle.attach({
+            conversation: conversationAt(trustManager),
+            cwd: trustRepo,
+          })
+          const { offline: trustOffline, script: trustScript } = await offlineScript(
+            withUndecidedHook ? 'host-trust-handoff-hook' : 'host-trust-handoff',
+            [[toolCall('iso-trust', 'workspace', { action: 'isolate' })]]
+          )
+          const trustOpened = await openHostRuntime({
+            coordination: { installationPath: fixture, namespacePath: trustAuthorityRoot },
+            pi,
+            packageRoot: packageInfo.root,
+            sessionDir,
+            agentDir: trustAgentDir,
+            cwd: trustRepo,
+            repositoryRoot,
+            attachment: trustAttached.effect,
+            manager: trustManager,
+            offline: trustOffline,
+            lifecycle: trustLifecycle.effect,
+            dataHome,
+            ui: {
+              select: async title => {
+                selectPrompts.push(title)
+                return undefined
+              },
+            },
+            ...(withUndecidedHook
+              ? {
+                  extensions: dev => [
+                    ...dev,
+                    {
+                      name: 'test:undecided-project-trust',
+                      factory: api => {
+                        api.on('project_trust', event => {
+                          seenHookCwds.push(event.cwd)
+                          return { trusted: 'undecided' }
+                        })
+                      },
+                    },
+                  ],
+                }
+              : {}),
+          })
+          try {
+            await trustOpened.runtime.session.prompt('Isolate into a managed worktree.')
+            await waitFor(
+              'managed worktree handoff continuation',
+              () => (trustScript.calls() >= 2 ? true : undefined),
+              IN_MEMORY_POLL
+            )
+            await trustOpened.runtime.session.waitForIdle()
+            const worktreeCwd = resolve(trustOpened.runtime.cwd)
+            assert.notEqual(worktreeCwd, resolve(trustRepo))
+            assert.deepEqual(
+              selectPrompts,
+              [],
+              'managed worktree handoff did not show a project trust prompt'
+            )
+            assert.equal(
+              trustOpened.runtime.services.settingsManager.isProjectTrusted(),
+              true,
+              'managed worktree inherited project trust'
+            )
+            assert.ok(
+              trustOpened.runtime.session.resourceLoader
+                .getSkills()
+                .skills.some(skill => skill.name === 'handoff-local-skill'),
+              'managed worktree loaded project-local skill'
+            )
+            const loadedCwds = readFileSync(trustExtensionMarker, 'utf8').trim().split('\n')
+            assert.ok(
+              loadedCwds.some(entry => resolve(entry) === worktreeCwd),
+              `managed worktree executed project extension: ${JSON.stringify({ worktreeCwd, loadedCwds })}`
+            )
+            if (withUndecidedHook)
+              assert.ok(
+                seenHookCwds.some(entry => resolve(entry) === worktreeCwd),
+                'project_trust handler still ran on handoff before falling back to inherited trust'
+              )
+          } finally {
+            await trustOpened.close()
+          }
+        }
+      } finally {
+        await trustLifecycle.close()
+      }
+    }
+  )
+  await claim(
     'the usage profiler, reading the conversations these probes saved, classifies every tool error dev returned in them',
     async () => {
       const saved = await Effect.runPromise(

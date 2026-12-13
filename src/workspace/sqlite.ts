@@ -15,9 +15,9 @@ import * as Predicate from 'effect/Predicate'
 import * as Schema from 'effect/Schema'
 import { blocked, invalid, requireReview, unavailable, WorkspaceError } from './domain.ts'
 import { enterSqlTransaction, exitSqlTransaction } from './gates.ts'
-import { effectiveUid, fsyncParent, lstatIfExists, privateDirectory } from './platform.ts'
+import { fsyncParent, lstatIfExists, privateDirectory } from './platform.ts'
 import { errorText } from '../core/error-text.ts'
-import { native, type SqliteVerificationResult } from '../core/native.ts'
+import { effectiveUid, native, type SqliteVerificationResult } from '../core/native.ts'
 
 export const sqliteCode = (cause: unknown): number | undefined =>
   Predicate.hasProperty(cause, 'errcode') && Predicate.isNumber(cause.errcode)

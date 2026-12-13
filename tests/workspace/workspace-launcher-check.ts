@@ -27,6 +27,7 @@ import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
 import * as Scope from 'effect/Scope'
 import { LAUNCHER_CLI_ITEMS } from '../../src/launcher/cli.ts'
+import { resolveRepositoryTrust } from '../../src/launcher/project-trust.ts'
 import { acquireMaintenance, acquireRuntime } from '../../src/core/runtime-coordination.ts'
 import { loadInstalledPi, makeClaims } from './workspace-check-support.ts'
 import { bundledWorkerUrl, openLifecycle } from './workspace-test-lifecycle.ts'
@@ -1699,6 +1700,337 @@ try {
       assert.ok(
         handlerDelegated.stdout.includes('TRUST_PROBE_EXTENSION_LOADED'),
         'project_trust extension handler delegates to project-trust.js and overrides stored untrusted decision'
+      )
+
+      const worktreeSuiteRoot = join(sandbox, 'worktree-trust-suite')
+      const trustedParent = join(worktreeSuiteRoot, 'trusted-parent')
+      const mainRepo = join(trustedParent, 'main-repo')
+      const linkedWorktree = join(worktreeSuiteRoot, 'outside-worktree')
+      const linkedSubdir = join(linkedWorktree, 'packages', 'sub')
+      const siblingUnderParent = join(trustedParent, 'sibling-worktree')
+      mkdirSync(mainRepo, { recursive: true })
+      initRepository(mainRepo)
+      mkdirSync(join(mainRepo, '.pi', 'extensions'), { recursive: true })
+      writeFileSync(join(mainRepo, '.pi', 'settings.json'), '{}\n')
+      writeFileSync(
+        join(mainRepo, '.pi', 'extensions', 'trust-probe.js'),
+        "export default function () { process.stdout.write('WORKTREE_TRUST_PROBE_LOADED\\n') }\n"
+      )
+      writeNamedSkill(join(mainRepo, '.agents', 'skills'), 'worktree-local-skill')
+      mkdirSync(join(mainRepo, 'packages', 'sub', '.pi', 'extensions'), { recursive: true })
+      writeFileSync(join(mainRepo, 'packages', 'sub', '.pi', 'settings.json'), '{}\n')
+      writeFileSync(
+        join(mainRepo, 'packages', 'sub', '.pi', 'extensions', 'subdir-trust-probe.js'),
+        "export default function () { process.stdout.write('SUBDIR_TRUST_PROBE_LOADED\\n') }\n"
+      )
+      writeFileSync(join(mainRepo, 'packages', 'sub', 'readme.txt'), 'sub\n')
+      execFileSync('git', ['add', '.pi', '.agents', 'packages'], { cwd: mainRepo })
+      execFileSync(
+        'git',
+        [
+          '-c',
+          'user.name=Launcher Fixture',
+          '-c',
+          'user.email=launcher@example.invalid',
+          'commit',
+          '--quiet',
+          '-m',
+          'add trust resources',
+        ],
+        { cwd: mainRepo }
+      )
+      execFileSync('git', ['worktree', 'add', '--quiet', '--detach', linkedWorktree], {
+        cwd: mainRepo,
+      })
+      execFileSync('git', ['worktree', 'add', '--quiet', '--detach', siblingUnderParent], {
+        cwd: mainRepo,
+      })
+
+      const wtAgentHome = join(worktreeSuiteRoot, 'home')
+      const wtAgentDir = join(wtAgentHome, '.pi', 'agent')
+      mkdirSync(wtAgentDir, { recursive: true })
+      const wtDataHome = join(worktreeSuiteRoot, 'data')
+      mkdirSync(wtDataHome, { mode: 0o700 })
+      const wtTrustStore = new pi.ProjectTrustStore(wtAgentDir)
+      const runWorktreeProbe = (targetCwd: string, withPreload = true) =>
+        spawnSync(
+          process.execPath,
+          [
+            ...(withPreload
+              ? ['--import', `data:text/javascript,${encodeURIComponent(trustPreload)}`]
+              : []),
+            '--input-type=module',
+            '--eval',
+            driver,
+            '--',
+            '--probe-runtime',
+            '--cwd',
+            targetCwd,
+            '--data-home',
+            wtDataHome,
+            '--profile',
+            profiles.defaultProfile,
+          ],
+          {
+            cwd: devRoot,
+            encoding: 'utf8',
+            env: {
+              ...process.env,
+              HOME: wtAgentHome,
+              DEV_PROFILES: profiles.root,
+              LAUNCHER_CHECK_ROOT: authorityRoot,
+              PI_OFFLINE: '1',
+              PI_TELEMETRY_DISABLED: '1',
+            },
+            timeout: 60_000,
+          }
+        )
+
+      wtTrustStore.set(mainRepo, true)
+      const worktreeInherited = runWorktreeProbe(linkedWorktree)
+      assert.equal(worktreeInherited.status, 0, worktreeInherited.stderr)
+      assert.ok(
+        worktreeInherited.stdout.includes('WORKTREE_TRUST_PROBE_LOADED'),
+        'worktree inherits persisted Trust from main checkout without importing project-trust.js'
+      )
+      assert.ok(
+        worktreeInherited.stdout.includes('worktree-local-skill'),
+        'worktree loads project-local .agents/skills when inheriting persisted trust'
+      )
+
+      const subdirInherited = runWorktreeProbe(linkedSubdir)
+      assert.equal(subdirInherited.status, 0, subdirInherited.stderr)
+      assert.ok(
+        subdirInherited.stdout.includes('SUBDIR_TRUST_PROBE_LOADED'),
+        'subdirectory inside a verified worktree inherits persisted trust and executes project extension without importing project-trust.js'
+      )
+
+      rmSync(join(wtAgentDir, 'trust.json'), { force: true })
+      wtTrustStore.set(mainRepo, false)
+      const subdirRefused = runWorktreeProbe(linkedSubdir)
+      assert.equal(subdirRefused.status, 0, subdirRefused.stderr)
+      assert.ok(
+        !subdirRefused.stdout.includes('SUBDIR_TRUST_PROBE_LOADED'),
+        'subdirectory inside a verified worktree stays untrusted when main checkout is explicitly untrusted'
+      )
+
+      rmSync(join(wtAgentDir, 'trust.json'), { force: true })
+      wtTrustStore.set(trustedParent, true)
+      const parentInherited = runWorktreeProbe(linkedWorktree)
+      assert.equal(parentInherited.status, 0, parentInherited.stderr)
+      assert.ok(
+        parentInherited.stdout.includes('WORKTREE_TRUST_PROBE_LOADED'),
+        'worktree outside trusted parent inherits Trust parent folder from main checkout'
+      )
+
+      wtTrustStore.set(mainRepo, false)
+      const siblingRefusedUnderTrustedParent = runWorktreeProbe(siblingUnderParent)
+      assert.equal(
+        siblingRefusedUnderTrustedParent.status,
+        0,
+        siblingRefusedUnderTrustedParent.stderr
+      )
+      assert.ok(
+        !siblingRefusedUnderTrustedParent.stdout.includes('WORKTREE_TRUST_PROBE_LOADED'),
+        'explicit Do not trust on main checkout overrides trusted parent folder for sibling worktree'
+      )
+
+      wtTrustStore.set(siblingUnderParent, true)
+      const localOverrideWins = runWorktreeProbe(siblingUnderParent)
+      assert.equal(localOverrideWins.status, 0, localOverrideWins.stderr)
+      assert.ok(
+        localOverrideWins.stdout.includes('WORKTREE_TRUST_PROBE_LOADED'),
+        'explicit Trust on cwd itself overrides sibling Do not trust'
+      )
+      const siblingSubdir = join(siblingUnderParent, 'packages', 'sub')
+      assert.equal(
+        resolveRepositoryTrust(siblingSubdir, wtTrustStore),
+        true,
+        'in-checkout trust entry at worktree root overrides sibling Do not trust for a subdirectory cwd'
+      )
+      const doubleDotDir = join(siblingUnderParent, '..dots')
+      const doubleDotChild = join(doubleDotDir, 'nested')
+      mkdirSync(doubleDotChild, { recursive: true })
+      wtTrustStore.set(siblingUnderParent, null)
+      wtTrustStore.set(doubleDotDir, true)
+      assert.equal(
+        resolveRepositoryTrust(doubleDotChild, wtTrustStore),
+        true,
+        'in-checkout directory starting with two dots is recognized as inside the checkout'
+      )
+
+      rmSync(join(wtAgentDir, 'trust.json'), { force: true })
+      wtTrustStore.set(mainRepo, true)
+      const forwardSpoof = join(worktreeSuiteRoot, 'forward-spoof')
+      mkdirSync(join(forwardSpoof, '.pi', 'extensions'), { recursive: true })
+      writeFileSync(join(forwardSpoof, '.git'), `gitdir: ${join(mainRepo, '.git')}\n`)
+      assert.equal(
+        resolveRepositoryTrust(forwardSpoof, wtTrustStore),
+        null,
+        'forged .git file pointing at trusted repository never inherits trust'
+      )
+
+      const linkedAdminNames = readdirSync(join(mainRepo, '.git', 'worktrees'))
+      assert.ok(linkedAdminNames.length > 0, 'mainRepo has linked worktree admin entries')
+      const forwardLinkedSpoof = join(worktreeSuiteRoot, 'forward-linked-spoof')
+      mkdirSync(forwardLinkedSpoof, { recursive: true })
+      writeFileSync(
+        join(forwardLinkedSpoof, '.git'),
+        `gitdir: ${join(mainRepo, '.git', 'worktrees', linkedAdminNames[0]!)}\n`
+      )
+      assert.equal(
+        resolveRepositoryTrust(forwardLinkedSpoof, wtTrustStore),
+        null,
+        'forged .git file pointing at a trusted linked worktree admin dir never inherits trust'
+      )
+
+      const symlinkSpoof = join(worktreeSuiteRoot, 'symlink-spoof')
+      mkdirSync(symlinkSpoof, { recursive: true })
+      symlinkSync(join(mainRepo, '.git'), join(symlinkSpoof, '.git'))
+      assert.equal(
+        resolveRepositoryTrust(symlinkSpoof, wtTrustStore),
+        null,
+        'symlinked .git pointing at trusted repository never inherits trust'
+      )
+
+      const reverseSpoof = join(worktreeSuiteRoot, 'reverse-spoof')
+      mkdirSync(reverseSpoof, { recursive: true })
+      initRepository(reverseSpoof)
+      const evilHead = execFileSync('git', ['rev-parse', 'HEAD'], {
+        cwd: reverseSpoof,
+        encoding: 'utf8',
+      }).trim()
+      const fakeAdmin = join(reverseSpoof, '.git', 'worktrees', 'fake-trusted')
+      mkdirSync(fakeAdmin, { recursive: true })
+      writeFileSync(join(fakeAdmin, 'gitdir'), `${join(mainRepo, '.git')}\n`)
+      writeFileSync(join(fakeAdmin, 'commondir'), '../..\n')
+      writeFileSync(join(fakeAdmin, 'HEAD'), `${evilHead}\n`)
+      assert.equal(
+        resolveRepositoryTrust(reverseSpoof, wtTrustStore),
+        null,
+        'forged .git/worktrees/gitdir pointing at trusted repository never inherits trust'
+      )
+
+      const trustedDecoyDir = join(trustedParent, 'decoy')
+      mkdirSync(trustedDecoyDir, { recursive: true })
+      const fakeParentAdmin = join(reverseSpoof, '.git', 'worktrees', 'fake-parent')
+      mkdirSync(fakeParentAdmin, { recursive: true })
+      writeFileSync(join(fakeParentAdmin, 'gitdir'), `${join(trustedDecoyDir, '.git')}\n`)
+      writeFileSync(join(fakeParentAdmin, 'commondir'), '../..\n')
+      writeFileSync(join(fakeParentAdmin, 'HEAD'), `${evilHead}\n`)
+      wtTrustStore.set(trustedParent, true)
+      assert.equal(
+        resolveRepositoryTrust(reverseSpoof, wtTrustStore),
+        null,
+        'forged .git/worktrees/gitdir ending in .git inside a trusted parent folder never inherits trust'
+      )
+
+      writeFileSync(
+        join(reverseSpoof, '.git', 'config'),
+        `${readFileSync(join(reverseSpoof, '.git', 'config'), 'utf8')}\n[include]\n\tpath = /dev/null\n`
+      )
+      assert.equal(
+        resolveRepositoryTrust(reverseSpoof, wtTrustStore),
+        null,
+        'reverse spoof through git worktree list fallback never inherits trust'
+      )
+
+      const bareProject = join(worktreeSuiteRoot, 'bare-project')
+      const bareGit = join(bareProject, '.git')
+      const bareMain = join(worktreeSuiteRoot, 'bare-main')
+      const bareOutside = join(worktreeSuiteRoot, 'bare-outside')
+      const barePrunable = join(worktreeSuiteRoot, 'bare-prunable')
+      mkdirSync(bareProject, { recursive: true })
+      execFileSync('git', ['clone', '--bare', '--quiet', mainRepo, bareGit])
+      execFileSync('git', [
+        '--git-dir',
+        bareGit,
+        'worktree',
+        'add',
+        '--quiet',
+        '--detach',
+        bareMain,
+      ])
+      execFileSync('git', [
+        '--git-dir',
+        bareGit,
+        'worktree',
+        'add',
+        '--quiet',
+        '--detach',
+        bareOutside,
+      ])
+      execFileSync('git', [
+        '--git-dir',
+        bareGit,
+        'worktree',
+        'add',
+        '--quiet',
+        '--detach',
+        barePrunable,
+      ])
+      rmSync(barePrunable, { recursive: true, force: true })
+
+      wtTrustStore.set(bareProject, true)
+      wtTrustStore.set(bareGit, true)
+      wtTrustStore.set(barePrunable, true)
+      assert.equal(
+        resolveRepositoryTrust(bareOutside, wtTrustStore),
+        null,
+        'bare container, bare git dir, and prunable worktree entries never grant trust to linked worktrees'
+      )
+      wtTrustStore.set(bareProject, false)
+      wtTrustStore.set(barePrunable, false)
+      wtTrustStore.set(bareMain, true)
+      assert.equal(
+        resolveRepositoryTrust(bareOutside, wtTrustStore),
+        true,
+        'bare repository linked worktree inherits trust from bareMain while ignoring bare and prunable false entries'
+      )
+      wtTrustStore.set(bareProject, null)
+      assert.equal(
+        resolveRepositoryTrust(bareProject, wtTrustStore),
+        null,
+        'bare container directory itself does not inherit trust from linked worktrees'
+      )
+
+      const lookedUpSiblings: string[] = []
+      const countingStore = {
+        get: (path: string) => {
+          lookedUpSiblings.push(path)
+          return wtTrustStore.get(path)
+        },
+        getEntry: (path: string) => wtTrustStore.getEntry(path),
+      }
+      assert.equal(resolveRepositoryTrust(mainRepo, countingStore), true)
+      assert.equal(resolveRepositoryTrust(join(mainRepo, 'packages', 'sub'), countingStore), true)
+      assert.deepEqual(
+        lookedUpSiblings,
+        [],
+        'direct and in-checkout trust entries short-circuit without inspecting sibling worktrees'
+      )
+
+      mkdirSync(join(wtAgentDir, 'extensions'), { recursive: true })
+      writeFileSync(
+        join(wtAgentDir, 'extensions', 'undecided-trust.js'),
+        "export default function (pi) { pi.on('project_trust', () => ({ trusted: 'undecided' })) }\n"
+      )
+      const undecidedFallback = runWorktreeProbe(linkedWorktree, false)
+      assert.equal(undecidedFallback.status, 0, undecidedFallback.stderr)
+      assert.ok(
+        undecidedFallback.stdout.includes('WORKTREE_TRUST_PROBE_LOADED'),
+        'undecided project_trust extension handler falls back to repository-inherited trust on a worktree'
+      )
+
+      writeFileSync(
+        join(wtAgentDir, 'extensions', 'undecided-trust.js'),
+        "export default function (pi) { pi.on('project_trust', () => ({ trusted: 'no' })) }\n"
+      )
+      const extensionOverrideDeny = runWorktreeProbe(linkedWorktree, false)
+      assert.equal(extensionOverrideDeny.status, 0, extensionOverrideDeny.stderr)
+      assert.ok(
+        !extensionOverrideDeny.stdout.includes('WORKTREE_TRUST_PROBE_LOADED'),
+        'project_trust extension handler returning no overrides repository-inherited trust'
       )
 
       const warmLeasePreload = `import assert from 'node:assert/strict';

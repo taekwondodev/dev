@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import {
+  appendFileSync,
   cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   readdirSync,
   rmSync,
   statSync,
@@ -13,10 +15,12 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import * as Schema from 'effect/Schema'
 import { CLEANUP_STAMP_FILE } from '../src/launcher/cleanup-launch.ts'
 import { buildDistBundle, distEntryPath } from '../src/core/dist-bundle.ts'
+import { native } from '../src/core/native.ts'
+import { IN_MEMORY_POLL, waitUntil } from './wait.ts'
 
 const decodeInherited = Schema.decodeUnknownSync(
   Schema.fromJsonString(
@@ -136,7 +140,7 @@ try {
   const repoRoot = fileURLToPath(new URL('..', import.meta.url))
   const isolatedRoot = join(sandbox, 'dist-fixture')
   mkdirSync(join(isolatedRoot, '.dev'), { recursive: true })
-  symlinkSync(join(repoRoot, 'src'), join(isolatedRoot, 'src'))
+  cpSync(join(repoRoot, 'src'), join(isolatedRoot, 'src'), { recursive: true })
   symlinkSync(join(repoRoot, 'package.json'), join(isolatedRoot, 'package.json'))
   symlinkSync(join(repoRoot, 'node_modules'), join(isolatedRoot, 'node_modules'))
   symlinkSync(join(repoRoot, '.dev', 'native'), join(isolatedRoot, '.dev', 'native'))
@@ -161,6 +165,198 @@ try {
     'buildDistBundle leaves no temporary staging directories behind'
   )
   const distDir = join(builtDist, '..')
+  const publishLockPath = join(distDir, '.publish.lock')
+  const findRuntimeChunks = () =>
+    readdirSync(distDir)
+      .filter(entry => /^lr-runtime-[A-Z0-9]+\.mjs$/.test(entry))
+      .toSorted()
+  const assertCurrentLauncherGraphLoads = (label: string) => {
+    const visited = new Set<string>(['launcher-runtime.mjs'])
+    const queue = ['launcher-runtime.mjs']
+    let reachableRuntimeChunk: string | undefined
+    while (queue.length > 0) {
+      const current = queue.shift()
+      if (current === undefined) break
+      const currentPath = join(distDir, current)
+      assert.ok(existsSync(currentPath), `${label}: reachable chunk ${current} exists`)
+      if (/^lr-runtime-[A-Z0-9]+\.mjs$/.test(current)) reachableRuntimeChunk = current
+      const text = readFileSync(currentPath, 'utf8')
+      for (const match of text.matchAll(/\.\/(lr-[A-Za-z0-9_-]+\.mjs)/g)) {
+        const ref = match[1]
+        if (ref !== undefined && !visited.has(ref)) {
+          visited.add(ref)
+          queue.push(ref)
+        }
+      }
+    }
+    assert.ok(
+      reachableRuntimeChunk !== undefined,
+      `${label}: launcher-runtime graph reaches a work runtime chunk`
+    )
+    const runtimeChunkPath = join(distDir, reachableRuntimeChunk)
+    const loadCheck = spawnSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `const launcher = await import(${JSON.stringify(pathToFileURL(builtDist).href)}); const work = await import(${JSON.stringify(pathToFileURL(runtimeChunkPath).href)}); if (typeof launcher.main !== 'function' || typeof work.createWorkRuntime !== 'function') process.exit(1)`,
+      ],
+      { encoding: 'utf8', timeout: 15_000 }
+    )
+    assert.equal(loadCheck.status, 0, `${label}: ${loadCheck.stderr}`)
+  }
+  const spawnBuilderProcess = (exclusiveInstallationLockHeld: boolean) => {
+    const distBundleUrl = pathToFileURL(join(repoRoot, 'src', 'core', 'dist-bundle.ts')).href
+    const script = `const { buildDistBundle } = await import(${JSON.stringify(distBundleUrl)}); await buildDistBundle(${JSON.stringify(isolatedRoot)}, ${JSON.stringify({ exclusiveInstallationLockHeld })})`
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    const stderrChunks: Buffer[] = []
+    child.stderr.on('data', (chunk: Buffer) => stderrChunks.push(chunk))
+    const done = new Promise<{ readonly code: number | null; readonly stderr: string }>(
+      (resolveExit, rejectExit) => {
+        child.once('error', rejectExit)
+        child.once('close', code => {
+          resolveExit({ code, stderr: Buffer.concat(stderrChunks).toString('utf8') })
+        })
+      }
+    )
+    return { child, done }
+  }
+  const stagedReadyCount = () =>
+    readdirSync(join(isolatedRoot, '.dev')).filter(
+      entry =>
+        entry.startsWith('.dist-build-') &&
+        existsSync(join(isolatedRoot, '.dev', entry, 'launcher-runtime.mjs'))
+    ).length
+  const workRuntimeSource = join(isolatedRoot, 'src', 'work', 'runtime.ts')
+  const addon = native()
+  const runDifferingHashRace = async (
+    firstExclusive: boolean,
+    secondExclusive: boolean,
+    markerBase: string
+  ) => {
+    const barrier = addon.flockAcquire(publishLockPath, false, 0, true)
+    assert.equal(barrier.ok, true, 'test acquires dist publish lock barrier')
+    let first: ReturnType<typeof spawnBuilderProcess> | undefined
+    let second: ReturnType<typeof spawnBuilderProcess> | undefined
+    try {
+      appendFileSync(workRuntimeSource, `\nexport const ${markerBase}A = 1\n`)
+      first = spawnBuilderProcess(firstExclusive)
+      await waitUntil(
+        `${markerBase}: first builder stages launcher-runtime`,
+        stagedReadyCount,
+        count => count >= 1,
+        IN_MEMORY_POLL
+      )
+      appendFileSync(workRuntimeSource, `\nexport const ${markerBase}B = 2\n`)
+      second = spawnBuilderProcess(secondExclusive)
+      await waitUntil(
+        `${markerBase}: second builder stages launcher-runtime`,
+        stagedReadyCount,
+        count => count >= 2,
+        IN_MEMORY_POLL
+      )
+    } finally {
+      if (barrier.ok) addon.flockRelease(barrier.fd)
+    }
+    const [firstResult, secondResult] = await Promise.all([first.done, second.done])
+    assert.equal(firstResult.code, 0, `${markerBase} first builder failed: ${firstResult.stderr}`)
+    assert.equal(
+      secondResult.code,
+      0,
+      `${markerBase} second builder failed: ${secondResult.stderr}`
+    )
+    assert.equal(
+      readdirSync(join(isolatedRoot, '.dev')).filter(entry => entry.startsWith('.dist-')).length,
+      0,
+      `${markerBase}: concurrent builders leave no temporary staging directories behind`
+    )
+  }
+  await runDifferingHashRace(false, false, 'crossProcNoLock')
+  assert.equal(
+    findRuntimeChunks().length,
+    1,
+    'cross-process differing-hash rebuild without installation.lock converges to one runtime chunk'
+  )
+  assertCurrentLauncherGraphLoads('cross-process differing-hash without installation.lock')
+  const initialRuntimeChunks = findRuntimeChunks()
+  assert.equal(initialRuntimeChunks.length, 1, 'initial build emits one hashed work runtime chunk')
+  const [initialRuntimeChunk] = initialRuntimeChunks
+  assert.ok(initialRuntimeChunk !== undefined)
+  const coordinationDir = join(isolatedRoot, '.dev', 'coordination')
+  mkdirSync(coordinationDir, { recursive: true, mode: 0o700 })
+  const installationLockPath = join(coordinationDir, 'installation.lock')
+  writeFileSync(installationLockPath, 'dev-lock\n', { mode: 0o600 })
+  const sharedHold = addon.flockAcquire(installationLockPath, true, 0, false)
+  assert.equal(sharedHold.ok, true, 'test acquires shared installation lock')
+  let activeRuntimeChunk = initialRuntimeChunk
+  try {
+    appendFileSync(workRuntimeSource, '\nexport const liveRebuildProbe = 1\n')
+    const statBeforeLiveRebuild = statSync(builtDist, { bigint: true })
+    await buildDistBundle(isolatedRoot)
+    assert.notEqual(
+      statSync(builtDist, { bigint: true }).ino,
+      statBeforeLiveRebuild.ino,
+      'buildDistBundle atomically replaces launcher-runtime.mjs while a session is active'
+    )
+    const runtimeChunksDuringSession = findRuntimeChunks()
+    assert.equal(
+      runtimeChunksDuringSession.length,
+      2,
+      'buildDistBundle preserves prior hashed chunks while a live session holds installation.lock'
+    )
+    const newerRuntimeChunk = runtimeChunksDuringSession.find(
+      entry => entry !== initialRuntimeChunk
+    )
+    assert.ok(
+      newerRuntimeChunk !== undefined,
+      'rebuild emits a new hashed work runtime chunk alongside the prior one'
+    )
+    activeRuntimeChunk = newerRuntimeChunk
+    const priorModule = (await import(pathToFileURL(join(distDir, initialRuntimeChunk)).href)) as {
+      readonly createWorkRuntime?: unknown
+    }
+    assert.equal(
+      typeof priorModule.createWorkRuntime,
+      'function',
+      'prior hashed work runtime chunk and its transitive chunks remain importable after rebuild'
+    )
+    assert.equal(
+      readdirSync(join(isolatedRoot, '.dev')).filter(entry => entry.startsWith('.dist-')).length,
+      0,
+      'live-session rebuild leaves no temporary staging directories behind'
+    )
+  } finally {
+    if (sharedHold.ok) addon.flockRelease(sharedHold.fd)
+  }
+  await buildDistBundle(isolatedRoot)
+  assert.deepEqual(
+    findRuntimeChunks(),
+    [activeRuntimeChunk],
+    'idle rebuild prunes stale hashed chunks once no session holds installation.lock'
+  )
+  const exclusiveHold = addon.flockAcquire(installationLockPath, false, 0, false)
+  assert.equal(exclusiveHold.ok, true, 'test acquires exclusive maintenance lock')
+  try {
+    appendFileSync(workRuntimeSource, '\nexport const maintenanceRebuildProbe = 2\n')
+    await buildDistBundle(isolatedRoot, { exclusiveInstallationLockHeld: true })
+    const chunksAfterMaintenance = findRuntimeChunks()
+    assert.equal(
+      chunksAfterMaintenance.length,
+      1,
+      'maintenance rebuild with exclusiveInstallationLockHeld prunes stale chunks'
+    )
+    assert.notEqual(
+      chunksAfterMaintenance[0],
+      activeRuntimeChunk,
+      'maintenance rebuild leaves only the new hashed chunk'
+    )
+    await runDifferingHashRace(true, false, 'crossProcMaintenanceRace')
+    assertCurrentLauncherGraphLoads('cross-process differing-hash racing exclusive maintenance')
+  } finally {
+    if (exclusiveHold.ok) addon.flockRelease(exclusiveHold.fd)
+  }
   const ownerBoot = spawnSync(process.execPath, [join(distDir, 'web-browser-owner.mjs')], {
     encoding: 'utf8',
     timeout: 15_000,

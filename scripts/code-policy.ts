@@ -1,4 +1,4 @@
-import { relative } from 'node:path'
+import { posix, relative } from 'node:path'
 import type { RuleTester } from 'oxlint/plugins-dev'
 import { type InternalTerm, internalTerm } from './model-text-terms.ts'
 
@@ -120,6 +120,89 @@ const EFFECT_BOUNDARY_ALLOWLIST = new Map<string, ReadonlySet<string>>([
     ]),
   ],
 ])
+const DOMAIN_DEPENDENCIES = new Map<string, ReadonlySet<string>>([
+  ['(root)', new Set(['core', 'launcher'])],
+  ['core', new Set(['core'])],
+  ['compaction', new Set(['core'])],
+  ['web', new Set(['core'])],
+  ['workspace', new Set(['core'])],
+  ['orb', new Set(['core', 'workspace', 'work', 'launcher'])],
+  ['work', new Set(['core', 'compaction', 'web', 'workspace', 'launcher', 'orb'])],
+  ['launcher', new Set(['core', 'compaction', 'web', 'work', 'workspace', 'orb'])],
+])
+const DOMAIN_PUBLIC_SURFACES = new Map<string, ReadonlySet<string>>([
+  ['compaction', new Set(['src/compaction/index.ts'])],
+  ['orb', new Set(['src/orb/index.ts', 'src/orb/command.ts', 'src/orb/child.ts'])],
+  [
+    'web',
+    new Set([
+      'src/web/index.ts',
+      'src/web/reader.ts',
+      'src/web/browser-client.ts',
+      'src/web/browser-admin.ts',
+    ]),
+  ],
+  [
+    'work',
+    new Set([
+      'src/work/index.ts',
+      'src/work/domain.ts',
+      'src/work/dispatch.ts',
+      'src/work/store.ts',
+    ]),
+  ],
+  [
+    'launcher',
+    new Set([
+      'src/launcher/preferences.ts',
+      'src/launcher/profiles.ts',
+      'src/launcher/codemode-output-limit.ts',
+      'src/launcher/quit-animation.ts',
+      'src/launcher/quit-display.ts',
+      'src/launcher/quit-scene.ts',
+    ]),
+  ],
+  [
+    'workspace',
+    new Set([
+      'src/workspace/index.ts',
+      'src/workspace/domain.ts',
+      'src/workspace/command.ts',
+      'src/workspace/lifecycle.ts',
+      'src/workspace/authority-root.ts',
+      'src/workspace/retention.ts',
+      'src/workspace/paths.ts',
+      'src/workspace/native-write.ts',
+      'src/workspace/model-text.ts',
+    ]),
+  ],
+])
+const DOMAIN_BOUNDARY_EXCEPTIONS = new Map<string, ReadonlySet<string>>([
+  ['src/launcher.ts', new Set(['src/launcher/cli.ts'])],
+  [
+    'src/core/runtime-coordination.ts',
+    new Set([
+      'src/workspace/authority.ts',
+      'src/workspace/authority-root.ts',
+      'src/workspace/domain.ts',
+      'src/workspace/gates.ts',
+      'src/workspace/platform.ts',
+    ]),
+  ],
+])
+const DOMAIN_BOUNDARY_TYPE_EXCEPTIONS = new Map<string, ReadonlySet<string>>([
+  ['src/core/process-family.ts', new Set(['src/workspace/domain.ts'])],
+])
+const srcDomain = (rel: string): string | undefined => {
+  if (!rel.startsWith('src/')) return undefined
+  const segments = rel.slice('src/'.length).split('/')
+  return segments.length === 1 ? '(root)' : segments[0]
+}
+const resolveSrcImport = (file: string, specifier: string): string | undefined => {
+  if (!specifier.startsWith('.')) return undefined
+  const resolved = posix.normalize(posix.join(posix.dirname(file), specifier))
+  return resolved.startsWith('src/') ? resolved : undefined
+}
 const QUERY_LANGUAGE =
   /^\s*(?:SELECT\b[\s\S]*\bFROM\b|INSERT\s+(?:OR\s+\w+\s+)?INTO\b|UPDATE\s+\w+\s+SET\b|DELETE\s+FROM\b|CREATE\s+(?:TABLE|INDEX|UNIQUE\s+INDEX|TRIGGER)\b|PRAGMA\s+\w+|(?:BEGIN(?:\s+(?:EXCLUSIVE|IMMEDIATE))?|COMMIT|ROLLBACK(?:\s+TO\s+SAVEPOINT\s+\w+)?|(?:RELEASE\s+)?SAVEPOINT\s+\w+)\s*$|query\()/
 const PROSE = /\S\s+\S/
@@ -1079,6 +1162,111 @@ const plugin = {
             else if (source.type === 'TemplateLiteral') text = written(source)
             if (text.includes('@earendil-works/'))
               context.report({ node, messageId: 'disallowedPiSubpath' })
+          },
+        }
+      },
+    } satisfies Rule,
+    'domain-boundaries': {
+      meta: {
+        type: 'problem',
+        schema: [],
+        messages: {
+          unknownDomain:
+            '{{from}} references unregistered domain "{{domain}}" (via {{target}}). Register {{domain}} in DOMAIN_DEPENDENCIES and DOMAIN_PUBLIC_SURFACES in scripts/code-policy.ts.',
+          disallowedDirection:
+            '{{from}} cannot import across domains from {{target}} ({{fromDomain}} may only import from: {{allowed}}). Update scripts/code-policy.ts only for a deliberate boundary change.',
+          internalModule:
+            '{{from}} imports internal module {{target}} directly. Import from {{toDomain}} public surfaces instead ({{surfaces}}), or register a deliberate cold-path surface in scripts/code-policy.ts.',
+        },
+      },
+      createOnce(context) {
+        const rel = () => relative(context.cwd, context.filename).replaceAll('\\', '/')
+        const checkSpecifier = (node: unknown, specifier: string, typeOnly: boolean): void => {
+          const from = rel()
+          const fromDomain = srcDomain(from)
+          if (fromDomain === undefined) return
+          const target = resolveSrcImport(from, specifier)
+          if (target === undefined) return
+          const toDomain = srcDomain(target)
+          if (toDomain === undefined || fromDomain === toDomain) return
+          if (DOMAIN_BOUNDARY_EXCEPTIONS.get(from)?.has(target)) return
+          if (typeOnly && DOMAIN_BOUNDARY_TYPE_EXCEPTIONS.get(from)?.has(target)) return
+          const allowedDomains = DOMAIN_DEPENDENCIES.get(fromDomain)
+          if (allowedDomains === undefined) {
+            context.report({
+              node: node as Node,
+              messageId: 'unknownDomain',
+              data: { from, target, domain: fromDomain },
+            })
+            return
+          }
+          if (!DOMAIN_DEPENDENCIES.has(toDomain)) {
+            context.report({
+              node: node as Node,
+              messageId: 'unknownDomain',
+              data: { from, target, domain: toDomain },
+            })
+            return
+          }
+          if (!allowedDomains.has(toDomain)) {
+            context.report({
+              node: node as Node,
+              messageId: 'disallowedDirection',
+              data: {
+                from,
+                target,
+                fromDomain,
+                allowed: [...allowedDomains].join(', '),
+              },
+            })
+            return
+          }
+          const publicSurfaces = DOMAIN_PUBLIC_SURFACES.get(toDomain)
+          if (publicSurfaces !== undefined && !publicSurfaces.has(target)) {
+            context.report({
+              node: node as Node,
+              messageId: 'internalModule',
+              data: {
+                from,
+                target,
+                toDomain,
+                surfaces: [...publicSurfaces].join(', '),
+              },
+            })
+          }
+        }
+        return {
+          ImportDeclaration(node) {
+            const typeOnly =
+              node.importKind === 'type' ||
+              (node.specifiers.length > 0 &&
+                node.specifiers.every(
+                  specifier => 'importKind' in specifier && specifier.importKind === 'type'
+                ))
+            checkSpecifier(node, node.source.value, typeOnly)
+          },
+          ExportNamedDeclaration(node) {
+            if (node.source === null || node.source === undefined) return
+            const typeOnly =
+              node.exportKind === 'type' ||
+              (node.specifiers.length > 0 &&
+                node.specifiers.every(
+                  specifier => 'exportKind' in specifier && specifier.exportKind === 'type'
+                ))
+            checkSpecifier(node, node.source.value, typeOnly)
+          },
+          ExportAllDeclaration(node) {
+            checkSpecifier(node, node.source.value, node.exportKind === 'type')
+          },
+          ImportExpression(node) {
+            const { source } = node
+            if (source.type === 'Literal' && typeof source.value === 'string')
+              checkSpecifier(node, source.value, false)
+            else if (source.type === 'TemplateLiteral' && source.expressions.length === 0)
+              checkSpecifier(node, written(source), false)
+          },
+          TSImportType(node) {
+            checkSpecifier(node, node.source.value, true)
           },
         }
       },
