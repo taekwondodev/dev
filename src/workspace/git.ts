@@ -16,16 +16,11 @@ import {
 import {
   GIT_TIMEOUT_MS,
   PATH_GIT,
-  XCRUN_LAUNCHER,
   gitArguments,
   gitEnvironment,
   gitExecutable,
   resetIdentityGit,
-  resolveDirectIdentityGit,
-  selectedInEveryDirectory,
-  setResolvedIdentityGit,
-  type GitLauncher,
-} from './git-env.ts'
+} from '../core/git-env.ts'
 import {
   BRANCH_PREFIX,
   MAX_PACKED_REFS_BYTES,
@@ -41,8 +36,9 @@ export {
   gitArguments,
   gitEnvironment,
   gitExecutable,
+  resolveIdentityGit,
   type GitLauncher,
-} from './git-env.ts'
+} from '../core/git-env.ts'
 export {
   readDirectHead,
   readDirectHeadCommit,
@@ -93,45 +89,6 @@ const completed = (cwd: string, result: SpawnSyncReturns<string>): GitResult => 
         : `Directory does not exist: ${cwd}`
     )
   return { status: result.status, stdout: result.stdout, stderr: result.stderr }
-}
-
-let fallbackFinderStarted = false
-let fallbackFinderPath: string | undefined
-let fallbackFinderDeveloperDir: string | undefined
-
-export const resolveIdentityGit = (launcher: GitLauncher = XCRUN_LAUNCHER): void => {
-  const currentPath = process.env.PATH
-  const currentDeveloperDir = process.env.DEVELOPER_DIR
-  if (launcher === XCRUN_LAUNCHER) {
-    if (resolveDirectIdentityGit()) return
-    if (
-      fallbackFinderStarted &&
-      fallbackFinderPath === currentPath &&
-      fallbackFinderDeveloperDir === currentDeveloperDir
-    )
-      return
-    fallbackFinderStarted = true
-    fallbackFinderPath = currentPath
-    fallbackFinderDeveloperDir = currentDeveloperDir
-  }
-  if (selectedInEveryDirectory(PATH_GIT) !== launcher.git) return
-  execFile(
-    launcher.finder,
-    ['--find', PATH_GIT],
-    { encoding: 'utf8', timeout: GIT_TIMEOUT_MS },
-    (error, stdout) => {
-      const found = stdout.trim()
-      if (
-        error === null &&
-        isAbsolute(found) &&
-        found !== launcher.git &&
-        process.env.PATH === currentPath &&
-        process.env.DEVELOPER_DIR === currentDeveloperDir
-      ) {
-        setResolvedIdentityGit(found, currentPath, currentDeveloperDir)
-      }
-    }
-  ).unref()
 }
 
 export const gitResult = (cwd: string, args: readonly string[], input?: string): GitResult => {

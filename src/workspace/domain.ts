@@ -1,7 +1,13 @@
 import { isAbsolute } from 'node:path'
+import * as Context from 'effect/Context'
 import type * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
 import type * as Stream from 'effect/Stream'
+
+export class RepositoryRoot extends Context.Service<
+  RepositoryRoot,
+  { readonly resolve: (cwd: string) => Effect.Effect<string | undefined> }
+>()('dev/preferences/RepositoryRoot') {}
 
 export const WorkspaceId = Schema.String.check(
   Schema.isPattern(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/)

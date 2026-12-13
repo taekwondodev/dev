@@ -24,7 +24,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
 import { native } from '../core/native.ts'
-import { gitdirPointer } from './git-env.ts'
+import { gitdirPointer } from '../core/git-env.ts'
 import { inDb, taskWorkspaces, validateWorkspace, type WorkspaceAuthority } from './authority.ts'
 import {
   decideCompletion,
@@ -124,10 +124,10 @@ import {
   type UseRecord,
   type WorkspaceRecord,
 } from './records.ts'
-import { errorText } from '../core/error-text.ts'
+import { errorText, hasErrorCode } from '../core/error-text.ts'
 import { holdExistingInstallationForRemoval } from '../core/runtime-coordination.ts'
 import { rows, textField, transaction } from './sqlite.ts'
-import { hash, hasErrorCode, lstatIfExists, now } from './platform.ts'
+import { hash, lstatIfExists, now } from './platform.ts'
 
 export interface EvidenceReaders {
   readonly github: GitHubReader

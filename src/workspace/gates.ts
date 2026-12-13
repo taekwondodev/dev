@@ -16,11 +16,10 @@ import type { AuthorityPaths } from './authority-root.ts'
 import { blocked, requireReview, unavailable, WorkspaceError, WorkspaceId } from './domain.ts'
 import type { GitWorkspace } from './git.ts'
 import { errorText } from '../core/error-text.ts'
-import { native } from '../core/native.ts'
+import { effectiveUid, native } from '../core/native.ts'
 import {
   canonicalPathSlot,
   conversationFileSlot,
-  effectiveUid,
   fsyncParent,
   hash,
   lstatIfExists,

@@ -31,7 +31,6 @@ import {
   canonicalConversationFile,
   canonicalPath,
   conversationFileSlot,
-  hasErrorCode,
   isWithin,
   lstatIfExists,
 } from '../workspace/platform.ts'
@@ -49,7 +48,9 @@ import {
   type GateRelease,
 } from '../workspace/gates.ts'
 import { invalid, unavailable, WorkspaceId } from '../workspace/domain.ts'
-import { errorText } from './error-text.ts'
+import { errorText, hasErrorCode } from './error-text.ts'
+
+export type { GateRelease } from '../workspace/gates.ts'
 
 export class CoordinationError extends Schema.TaggedError<
   CoordinationError,

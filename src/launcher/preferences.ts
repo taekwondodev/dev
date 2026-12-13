@@ -15,7 +15,6 @@ import {
 import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import * as Config from 'effect/Config'
-import * as Context from 'effect/Context'
 import * as Effect from 'effect/Effect'
 import * as FileSystem from 'effect/FileSystem'
 import * as Layer from 'effect/Layer'
@@ -35,7 +34,8 @@ import {
   gitEnvironment,
   gitExecutable,
   gitdirPointer,
-} from '../workspace/git-env.ts'
+} from '../core/git-env.ts'
+import { RepositoryRoot } from '../workspace/domain.ts'
 
 export { cleanPreferenceTemporaries, PreferencesError } from './preference-storage.ts'
 
@@ -229,11 +229,6 @@ export const initRepository = (cwd: string): Effect.Effect<void, PreferencesErro
     Effect.asVoid,
     Effect.mapError(error => toPreferencesError(error, 'Cannot initialize a Git repository'))
   )
-
-export class RepositoryRoot extends Context.Service<
-  RepositoryRoot,
-  { readonly resolve: (cwd: string) => Effect.Effect<string | undefined> }
->()('dev/preferences/RepositoryRoot') {}
 
 export const repositoryRootLayer = Layer.succeed(
   RepositoryRoot,

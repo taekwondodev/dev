@@ -59,14 +59,13 @@ import {
   type SqlRow,
   cannotEnableWalText,
 } from './sqlite.ts'
-import { errorText } from '../core/error-text.ts'
+import { errorText, hasErrorCode } from '../core/error-text.ts'
+import { effectiveUid } from '../core/native.ts'
 import {
   assertSupportedStorage,
-  effectiveUid,
   newId,
   fsyncPath,
   fsyncParent,
-  hasErrorCode,
   lstatIfExists,
   privateDirectory,
   ensureDirectoryPath,

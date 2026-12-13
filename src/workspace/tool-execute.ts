@@ -15,7 +15,7 @@ import * as Result from 'effect/Result'
 import * as Schema from 'effect/Schema'
 import * as Semaphore from 'effect/Semaphore'
 import { commandRunner, type RunCommand } from '../core/command.ts'
-import { errorText } from '../core/error-text.ts'
+import { errorText, hasErrorCode } from '../core/error-text.ts'
 import { resumeCandidates, checkoutInspectionFailedText } from './command.ts'
 import { authorityPaths, taskArtifactsPath } from './authority-root.ts'
 import type {
@@ -26,17 +26,9 @@ import type {
 } from './domain.ts'
 import { SWITCH_REQUESTED, switchNotRequested } from './model-text.ts'
 import { agentNextText } from './labels.ts'
-import { GIT_TIMEOUT_MS, gitArguments, gitEnvironment } from './git-env.ts'
+import { GIT_TIMEOUT_MS, gitArguments, gitEnvironment, gitExecutable } from '../core/git-env.ts'
 import { readDirectHeadCommit } from './git-metadata.ts'
-import { gitExecutable } from './git.ts'
-import {
-  hasErrorCode,
-  isWithin,
-  newId,
-  privateDirectory,
-  sensitiveName,
-  sha256Hex,
-} from './platform.ts'
+import { isWithin, newId, privateDirectory, sensitiveName, sha256Hex } from './platform.ts'
 import {
   PublicationDestinations,
   WorkspaceToolError,
