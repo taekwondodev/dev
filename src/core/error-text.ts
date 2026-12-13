@@ -1,5 +1,8 @@
 import { getSystemErrorName } from 'node:util'
 
+export const hasErrorCode = (cause: unknown, code: string): boolean =>
+  typeof cause === 'object' && cause !== null && 'code' in cause && cause.code === code
+
 export const errorText = (cause: unknown): string =>
   cause instanceof Error ? cause.message : String(cause)
 

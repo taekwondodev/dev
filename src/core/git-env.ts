@@ -1,3 +1,4 @@
+import type * as ChildProcess from 'node:child_process'
 import { accessSync, constants, existsSync, realpathSync, statSync } from 'node:fs'
 import { delimiter, isAbsolute, join } from 'node:path'
 
@@ -58,7 +59,7 @@ export interface GitLauncher {
   readonly finder: string
 }
 
-export const XCRUN_LAUNCHER: GitLauncher = { git: '/usr/bin/git', finder: '/usr/bin/xcrun' }
+const XCRUN_LAUNCHER: GitLauncher = { git: '/usr/bin/git', finder: '/usr/bin/xcrun' }
 
 let identityGit = PATH_GIT
 let identityPath: string | undefined
@@ -82,7 +83,7 @@ const isExecutableRegularFile = (candidate: string): boolean => {
   }
 }
 
-export const selectedInEveryDirectory = (name: string): string | undefined => {
+const selectedInEveryDirectory = (name: string): string | undefined => {
   for (const directory of (process.env.PATH ?? '').split(delimiter)) {
     if (!isAbsolute(directory)) return undefined
     const candidate = join(directory, name)
@@ -112,7 +113,7 @@ const resolveDirectMacosGit = (developerDir: string | undefined): string | undef
   return undefined
 }
 
-export const setResolvedIdentityGit = (
+const setResolvedIdentityGit = (
   executable: string,
   pathEnv: string | undefined,
   developerDir: string | undefined
@@ -122,7 +123,7 @@ export const setResolvedIdentityGit = (
   identityDeveloperDir = developerDir
 }
 
-export const resolveDirectIdentityGit = (): boolean => {
+const resolveDirectIdentityGit = (): boolean => {
   const currentPath = process.env.PATH
   const currentDeveloperDir = process.env.DEVELOPER_DIR
   if (
@@ -143,6 +144,48 @@ export const resolveDirectIdentityGit = (): boolean => {
   if (direct === undefined) return false
   setResolvedIdentityGit(direct, currentPath, currentDeveloperDir)
   return true
+}
+
+let fallbackFinderStarted = false
+let fallbackFinderPath: string | undefined
+let fallbackFinderDeveloperDir: string | undefined
+
+export const resolveIdentityGit = (launcher: GitLauncher = XCRUN_LAUNCHER): void => {
+  const currentPath = process.env.PATH
+  const currentDeveloperDir = process.env.DEVELOPER_DIR
+  if (launcher === XCRUN_LAUNCHER) {
+    if (resolveDirectIdentityGit()) return
+    if (
+      fallbackFinderStarted &&
+      fallbackFinderPath === currentPath &&
+      fallbackFinderDeveloperDir === currentDeveloperDir
+    )
+      return
+    fallbackFinderStarted = true
+    fallbackFinderPath = currentPath
+    fallbackFinderDeveloperDir = currentDeveloperDir
+  }
+  if (selectedInEveryDirectory(PATH_GIT) !== launcher.git) return
+  const childProcess: typeof ChildProcess = process.getBuiltinModule('node:child_process')
+  childProcess
+    .execFile(
+      launcher.finder,
+      ['--find', PATH_GIT],
+      { encoding: 'utf8', timeout: GIT_TIMEOUT_MS },
+      (error, stdout) => {
+        const found = stdout.trim()
+        if (
+          error === null &&
+          isAbsolute(found) &&
+          found !== launcher.git &&
+          process.env.PATH === currentPath &&
+          process.env.DEVELOPER_DIR === currentDeveloperDir
+        ) {
+          setResolvedIdentityGit(found, currentPath, currentDeveloperDir)
+        }
+      }
+    )
+    .unref()
 }
 
 export const gitExecutable = (): string => {

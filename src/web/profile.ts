@@ -17,7 +17,7 @@ import * as Schedule from 'effect/Schedule'
 import { runtimeEntryUrl } from '../core/installation-root.ts'
 import { errorText } from '../core/error-text.ts'
 import { native as nativeAddon } from '../core/native.ts'
-import { acquireExclusiveLock } from '../core/runtime-coordination.ts'
+import { acquireExclusiveLock, type GateRelease } from '../core/runtime-coordination.ts'
 import {
   activeProfileDirectory,
   browserProfilePaths,
@@ -35,7 +35,6 @@ import {
   type RefreshOutput,
 } from './profile-sync.ts'
 import { BrowserProfileError, type RevocationOutcome } from './browser-protocol.ts'
-import type { GateRelease } from '../workspace/gates.ts'
 
 export {
   browserProfilePaths,

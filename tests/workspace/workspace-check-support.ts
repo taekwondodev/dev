@@ -25,12 +25,15 @@ import { makeLeadProgramStatus } from '../../src/core/program-status.ts'
 import { makeTerminalModuleSource } from '../../src/core/terminal-module.ts'
 import type { SessionEnd } from '../../src/launcher/session-end.ts'
 import { createSessionGuard } from '../../src/launcher/session-guard.ts'
-import type { WorkspaceAttachment, WorkspaceLifecycle } from '../../src/workspace/domain.ts'
+import {
+  RepositoryRoot,
+  type WorkspaceAttachment,
+  type WorkspaceLifecycle,
+} from '../../src/workspace/domain.ts'
 import { makeWorkspaceHost } from '../../src/workspace/host.ts'
 import { publicationDestinationsLayer } from '../../src/workspace/tool.ts'
 import { makeWebReader, type WebReader } from '../../src/web/reader.ts'
 import { staticOnlyRenderer } from '../web/chrome-fixture.ts'
-import { RepositoryRoot } from '../../src/launcher/preferences.ts'
 import { TimedOut, waitFor, within } from '../wait.ts'
 
 const nodeServicesWithCurrentEnvironment = () =>

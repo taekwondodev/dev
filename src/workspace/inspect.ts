@@ -22,9 +22,10 @@ import {
   type UseRecord,
   type WorkspaceRecord,
 } from './records.ts'
-import { errorText } from '../core/error-text.ts'
+import { errorText, hasErrorCode } from '../core/error-text.ts'
+import { effectiveUid } from '../core/native.ts'
 import { instruction, pendingStage, releaseNext } from './labels.ts'
-import { effectiveUid, hasErrorCode, lstatIfExists } from './platform.ts'
+import { lstatIfExists } from './platform.ts'
 
 const logAvailability = (path: string): boolean | undefined => {
   try {

@@ -37,7 +37,7 @@ import type {
 } from '@earendil-works/pi-coding-agent'
 import type { ReplacedSessionContext } from '../../node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/types.js'
 import { verbCompletions } from '../core/command-completions.ts'
-import { errorText } from '../core/error-text.ts'
+import { errorText, hasErrorCode } from '../core/error-text.ts'
 import type { ResumeCandidate, WorkspaceCommandError, WorkspaceCommandResult } from './command.ts'
 import {
   HANDOFF_MESSAGE,
@@ -58,6 +58,7 @@ import {
   type SwitchRequest,
 } from './model-text.ts'
 import {
+  RepositoryRoot,
   scopedGrantOf,
   WorkspaceError,
   type WorkspaceId,
@@ -77,8 +78,7 @@ import {
   type WriteOperation,
 } from './domain.ts'
 import { makeWorkspaceTool, type PublicationDestinations } from './tool.ts'
-import { resolveIdentityGit } from './git.ts'
-import { RepositoryRoot } from '../launcher/preferences.ts'
+import { resolveIdentityGit } from '../core/git-env.ts'
 import { makeNativeWrites } from './native-write.ts'
 import {
   canonicalConversationFile,
@@ -87,7 +87,7 @@ import {
   isWithin,
 } from './paths.ts'
 import { authorityPaths, taskArtifactsPath } from './authority-root.ts'
-import { hasErrorCode, privateDirectory } from './platform.ts'
+import { privateDirectory } from './platform.ts'
 import { leadShellExecution, makeWorkspaceShell } from './shell.ts'
 import {
   isIntegratedCodemode,

@@ -3,10 +3,9 @@ import { join } from 'node:path'
 import * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
 import { errorText } from '../core/error-text.ts'
-import { native, type VerifiedUnlinkTuple } from '../core/native.ts'
+import { effectiveUid, native, type VerifiedUnlinkTuple } from '../core/native.ts'
 import type { ProtectedReferences } from '../work/domain.ts'
 import { defaultAuthorityRoot } from '../workspace/authority-root.ts'
-import { effectiveUid } from '../workspace/platform.ts'
 import type { ConversationIdentity } from '../workspace/retention.ts'
 
 export const RETAINED_CONVERSATIONS = 500
@@ -114,21 +113,17 @@ export const cleanConversationsWithProtected = Effect.fnUntraced(function* (
   })
   const scannedCategories = scanExcessCategories(home, retained)
   if (scannedCategories.length === 0) return 0
-  const [authorityModule, attachmentModule, retentionModule, pathsModule] =
-    yield* Effect.tryPromise({
-      try: () =>
-        Promise.all([
-          import('../workspace/authority.ts'),
-          import('../workspace/attachment.ts'),
-          import('../workspace/retention.ts'),
-          import('../workspace/paths.ts'),
-        ]),
-      catch: cleanupError,
-    })
-  const { WorkspaceAuthority } = authorityModule
-  const { conversationRecordFromCanonical } = attachmentModule
-  const { conversationInUse, retentionFacts, withBatchedDisposableConversations } = retentionModule
-  const { canonicalPath } = pathsModule
+  const {
+    WorkspaceAuthority,
+    canonicalPath,
+    conversationInUse,
+    conversationRecordFromCanonical,
+    retentionFacts,
+    withBatchedDisposableConversations,
+  } = yield* Effect.tryPromise({
+    try: () => import('../workspace/retention.ts'),
+    catch: cleanupError,
+  })
   const sessions = new Set<string>(protectedData.sessionIds)
   const files = new Set(
     yield* Effect.try({

@@ -114,8 +114,7 @@ import {
 } from '../workspace/model-text.ts'
 import type { BrowserOwnerError, makeOwnerBootstrap } from '../web/browser-client.ts'
 import { errorText } from '../core/error-text.ts'
-import { gitArguments, gitEnvironment } from '../workspace/git-env.ts'
-import { gitExecutable, resolveIdentityGit } from '../workspace/git.ts'
+import { gitArguments, gitEnvironment, gitExecutable, resolveIdentityGit } from '../core/git-env.ts'
 import { RUN_CANCELLED } from './model-text.ts'
 import {
   extractRedirectTargets,

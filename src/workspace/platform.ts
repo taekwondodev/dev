@@ -14,13 +14,9 @@ import {
 } from 'node:fs'
 import { userInfo } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import * as Predicate from 'effect/Predicate'
-import { errorText } from '../core/error-text.ts'
-import { native } from '../core/native.ts'
+import { errorText, hasErrorCode } from '../core/error-text.ts'
+import { effectiveUid, native } from '../core/native.ts'
 import { invalid, requireReview, unavailable, WorkspaceError, WorkspaceId } from './domain.ts'
-
-export const hasErrorCode = (cause: unknown, code: string): boolean =>
-  Predicate.hasProperty(cause, 'code') && cause.code === code
 
 export const lstatIfExists = (path: string) => {
   try {
@@ -189,8 +185,6 @@ export const fsyncPath = (path: string, directory = false): void => {
   }
 }
 export const fsyncParent = (path: string): void => fsyncPath(dirname(path), true)
-export const effectiveUid = (): number =>
-  process.geteuid?.() ?? process.getuid?.() ?? userInfo().uid
 
 export const assertPrivateDirectoryInfo = (path: string, info: Stats): void => {
   if (!info.isDirectory() || info.isSymbolicLink())

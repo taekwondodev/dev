@@ -12,7 +12,7 @@ import { errorText } from '../core/error-text.ts'
 import { native } from '../core/native.ts'
 import { importPiModule } from '../core/pi-runtime.ts'
 import { globalPiAgentDir } from './preferences.ts'
-import { gitdirPointer } from '../workspace/git-env.ts'
+import { gitdirPointer } from '../core/git-env.ts'
 
 export class RepositoryPickerError extends Schema.TaggedError<
   RepositoryPickerError,
