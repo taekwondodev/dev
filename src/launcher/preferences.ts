@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process'
+import { execFile, spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import {
   closeSync,
@@ -29,11 +29,13 @@ import {
 } from './preference-storage.ts'
 import {
   GIT_TIMEOUT_MS,
+  PATH_GIT,
   gitArguments,
   gitDiscoveryOverridden,
   gitEnvironment,
   gitExecutable,
   gitdirPointer,
+  resetIdentityGit,
 } from '../core/git-env.ts'
 import { RepositoryRoot } from '../workspace/domain.ts'
 
@@ -95,6 +97,33 @@ const runGit = (
       child.kill()
     })
   })
+
+export const listGitWorktreesSync = (commonPath: string): string | undefined => {
+  const args = gitArguments([
+    '-c',
+    'core.fsmonitor=false',
+    '--git-dir',
+    commonPath,
+    'worktree',
+    'list',
+    '--porcelain',
+    '-z',
+  ])
+  const options = {
+    encoding: 'utf8' as const,
+    windowsHide: true,
+    maxBuffer: 16 * 1024 * 1024,
+    timeout: GIT_TIMEOUT_MS,
+    env: gitEnvironment(),
+  }
+  const executable = gitExecutable()
+  const first = spawnSync(executable, args, options)
+  if (first.error === undefined) return first.status === 0 ? first.stdout : undefined
+  if (executable === PATH_GIT || existsSync(executable)) return undefined
+  resetIdentityGit()
+  const retry = spawnSync(PATH_GIT, args, options)
+  return retry.error === undefined && retry.status === 0 ? retry.stdout : undefined
+}
 
 export const CANNOT_RESOLVE_DATA_HOME = 'Cannot resolve dev data home'
 export const CANNOT_RESOLVE_PROFILE_SELECTION = 'Cannot resolve profile selection'

@@ -67,6 +67,7 @@ import type * as LauncherSessionModules from './session-modules.ts'
 import type { WebReader } from '../web/index.ts'
 import { acquireRuntime, type CoordinationOptions } from '../core/runtime-coordination.ts'
 import { createSessionGuard } from './session-guard.ts'
+import { resolveRepositoryTrust, withRepositoryTrust } from './project-trust.ts'
 import type { WorkspaceHost, WorkspaceLifecycle } from '../workspace/index.ts'
 import type { ResumeCandidate } from '../workspace/command.ts'
 import type { SessionEnd, SignalCode } from './session-end.ts'
@@ -723,8 +724,9 @@ const createRuntime = Effect.fnUntraced(function* (
         resolveProjectTrust: async ({ extensionsResult }) => {
           if (!api.hasTrustRequiringProjectResources(cwd)) return trustStore.get(cwd) ?? true
           const defaultProjectTrust = settingsManager.getDefaultProjectTrust()
-          if (!hasProjectTrustHandlers(extensionsResult)) {
-            const decision = trustStore.get(cwd)
+          const hasHandlers = hasProjectTrustHandlers(extensionsResult)
+          if (!hasHandlers) {
+            const decision = resolveRepositoryTrust(cwd, trustStore)
             if (decision !== null) return decision
             if (defaultProjectTrust === 'always') return true
             if (defaultProjectTrust === 'never' || !projectTrustContext.hasUI) return false
@@ -734,7 +736,7 @@ const createRuntime = Effect.fnUntraced(function* (
           )
           return trustResolver.resolveProjectTrusted({
             cwd,
-            trustStore,
+            trustStore: hasHandlers ? withRepositoryTrust(trustStore) : trustStore,
             defaultProjectTrust,
             extensionsResult,
             projectTrustContext,
