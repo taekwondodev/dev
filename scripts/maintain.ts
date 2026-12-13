@@ -73,7 +73,7 @@ const buildNativeInProcess = Effect.tryPromise({
 })
 
 const buildDistInProcess = Effect.tryPromise({
-  try: () => buildDistBundle(checkout),
+  try: () => buildDistBundle(checkout, { exclusiveInstallationLockHeld: true }),
   catch: cause => failed('Cannot build the bundled entrypoints', cause),
 })
 
