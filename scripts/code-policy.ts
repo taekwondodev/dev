@@ -1164,8 +1164,10 @@ const plugin = {
         type: 'problem',
         schema: [],
         messages: {
+          unknownDomain:
+            '{{from}} references unregistered domain "{{domain}}" (via {{target}}). Register {{domain}} in DOMAIN_DEPENDENCIES and DOMAIN_PUBLIC_SURFACES in scripts/code-policy.ts.',
           disallowedDirection:
-            '{{from}} cannot import across domains from {{target}} ({{fromDomain}} may only import from: {{allowed}}). Keep domain dependencies acyclic and update scripts/code-policy.ts only for a deliberate boundary change.',
+            '{{from}} cannot import across domains from {{target}} ({{fromDomain}} may only import from: {{allowed}}). Update scripts/code-policy.ts only for a deliberate boundary change.',
           internalModule:
             '{{from}} imports internal module {{target}} directly. Import from {{toDomain}} public surfaces instead ({{surfaces}}), or register a deliberate cold-path surface in scripts/code-policy.ts.',
         },
@@ -1183,7 +1185,23 @@ const plugin = {
           if (DOMAIN_BOUNDARY_EXCEPTIONS.get(from)?.has(target)) return
           if (typeOnly && DOMAIN_BOUNDARY_TYPE_EXCEPTIONS.get(from)?.has(target)) return
           const allowedDomains = DOMAIN_DEPENDENCIES.get(fromDomain)
-          if (allowedDomains !== undefined && !allowedDomains.has(toDomain)) {
+          if (allowedDomains === undefined) {
+            context.report({
+              node: node as Node,
+              messageId: 'unknownDomain',
+              data: { from, target, domain: fromDomain },
+            })
+            return
+          }
+          if (!DOMAIN_DEPENDENCIES.has(toDomain)) {
+            context.report({
+              node: node as Node,
+              messageId: 'unknownDomain',
+              data: { from, target, domain: toDomain },
+            })
+            return
+          }
+          if (!allowedDomains.has(toDomain)) {
             context.report({
               node: node as Node,
               messageId: 'disallowedDirection',
@@ -1239,6 +1257,9 @@ const plugin = {
               checkSpecifier(node, source.value, false)
             else if (source.type === 'TemplateLiteral' && source.expressions.length === 0)
               checkSpecifier(node, written(source), false)
+          },
+          TSImportType(node) {
+            checkSpecifier(node, node.source.value, true)
           },
         }
       },

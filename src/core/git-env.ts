@@ -59,7 +59,7 @@ export interface GitLauncher {
   readonly finder: string
 }
 
-export const XCRUN_LAUNCHER: GitLauncher = { git: '/usr/bin/git', finder: '/usr/bin/xcrun' }
+const XCRUN_LAUNCHER: GitLauncher = { git: '/usr/bin/git', finder: '/usr/bin/xcrun' }
 
 let identityGit = PATH_GIT
 let identityPath: string | undefined
@@ -83,7 +83,7 @@ const isExecutableRegularFile = (candidate: string): boolean => {
   }
 }
 
-export const selectedInEveryDirectory = (name: string): string | undefined => {
+const selectedInEveryDirectory = (name: string): string | undefined => {
   for (const directory of (process.env.PATH ?? '').split(delimiter)) {
     if (!isAbsolute(directory)) return undefined
     const candidate = join(directory, name)
@@ -113,7 +113,7 @@ const resolveDirectMacosGit = (developerDir: string | undefined): string | undef
   return undefined
 }
 
-export const setResolvedIdentityGit = (
+const setResolvedIdentityGit = (
   executable: string,
   pathEnv: string | undefined,
   developerDir: string | undefined
@@ -123,7 +123,7 @@ export const setResolvedIdentityGit = (
   identityDeveloperDir = developerDir
 }
 
-export const resolveDirectIdentityGit = (): boolean => {
+const resolveDirectIdentityGit = (): boolean => {
   const currentPath = process.env.PATH
   const currentDeveloperDir = process.env.DEVELOPER_DIR
   if (
