@@ -6,6 +6,9 @@
 
 <p align="center">A local agent runtime for <a href="https://github.com/earendil-works/pi">Pi</a> — concurrent Git workspaces, in-process delegation, background work, and shared host capabilities.</p>
 
+> [!WARNING]
+> **The `orbit` branch is no longer maintained.** It is kept for reference only and no longer receives fixes or merges from `main` (last merge: `59e00f7`). Use [`main`](https://github.com/taekwondodev/dev/tree/main) instead.
+
 ## Why I made this
 
 I wanted a terminal-first runtime built on Pi, which already owns inference, sessions, and the TUI, keeping only the parts Pi does not have:
