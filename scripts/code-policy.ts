@@ -38,6 +38,7 @@ const REPO_ROOT_IDENTIFIERS = new Set([
   'installationRoot',
   'INSTALLATION_ROOT',
 ])
+const MAX_MODULE_LINES = 1000
 const PI_SUBPATH_ALLOWLIST = new Set(['src/core/pi-runtime.ts', 'src/core/pi-internals.ts'])
 const isPrivatePiPath = (source: string): boolean =>
   /(?:^|\/)node_modules\/@earendil-works\//.test(source) ||
@@ -495,6 +496,31 @@ const plugin = {
         }
       },
     } satisfies Rule,
+    'max-module-lines': {
+      meta: {
+        type: 'problem',
+        schema: [],
+        messages: {
+          tooLong:
+            'Module exceeds the {{max}}-line ceiling ({{lines}} lines). Decompose large subsystems into a thin facade (src/<domain>/<subsystem>.ts) plus acyclic internal submodules (src/<domain>/<subsystem>/*.ts) with explicit typed state interfaces.',
+        },
+      },
+      createOnce(context) {
+        return {
+          Program() {
+            const { lines } = context.sourceCode
+            const lineCount =
+              lines.length > 0 && lines.at(-1) === '' ? lines.length - 1 : lines.length
+            if (lineCount > MAX_MODULE_LINES)
+              context.report({
+                loc: FILE_START,
+                messageId: 'tooLong',
+                data: { max: String(MAX_MODULE_LINES), lines: String(lineCount) },
+              })
+          },
+        }
+      },
+    } satisfies Rule,
     'no-internal-terms': {
       meta: {
         type: 'problem',
@@ -946,7 +972,7 @@ const plugin = {
         schema: [],
         messages: {
           pureWaitGuard:
-            'src/work/wait-guard.ts must stay a zero-import pure text classifier (ADR 0007).',
+            'src/work/wait-guard.ts must stay a zero-import, environment-free pure text classifier (ADR 0007).',
         },
       },
       createOnce(context) {
@@ -955,6 +981,14 @@ const plugin = {
           ImportDeclaration(node) {
             if (rel() === 'src/work/wait-guard.ts')
               context.report({ node, messageId: 'pureWaitGuard' })
+          },
+          Identifier(node) {
+            if (rel() !== 'src/work/wait-guard.ts') return
+            if (node.name !== 'process' && node.name !== 'globalThis') return
+            const parent = parentOf(node)
+            if (parent?.type === 'MemberExpression' && parent.property === node && !parent.computed)
+              return
+            context.report({ node, messageId: 'pureWaitGuard' })
           },
         }
       },

@@ -164,6 +164,7 @@
       "rules": {
         "dev/domain-boundaries": "error",
         "dev/effect-boundary": "error",
+        "dev/max-module-lines": "error",
         "dev/no-blind-fs-catch": "error",
         "dev/no-enotdir-as-missing": "error",
         "dev/no-global-visual-coupling": "error",

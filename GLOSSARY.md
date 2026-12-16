@@ -1,6 +1,6 @@
 # Dev Glossary
 
-Canonical internal domain terms for code, specs, ADRs, and issues. Outward model-visible and user-facing strings use [model-text-terms.ts](scripts/model-text-terms.ts). Self-evident code types (`Pi`, `Attempt`, `Child`, `Reader`, `Browser owner`, `Render`, `Gate`, `Target`) live in `src/`.
+Canonical internal domain terms for code, specs, ADRs, and issues. Outward model-visible and user-facing strings use [model-text-terms.ts](scripts/model-text-terms.ts). Self-evident code types (`Pi`, `Attempt`, `Child`, `Reader`, `Render`, `Gate`, `Target`) live in `src/`.
 
 ## Non-obvious distinctions
 

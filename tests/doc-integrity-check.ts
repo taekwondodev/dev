@@ -3,14 +3,18 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import * as Effect from 'effect/Effect'
+import * as Exit from 'effect/Exit'
 import * as Schema from 'effect/Schema'
 import { EFFECT_BOUNDARY_ALLOWLIST } from '../scripts/code-policy.ts'
+import { commandOptions } from '../scripts/maintain.ts'
 import { PI_CONTRACT_PAGES } from '../scripts/pi-upgrade.ts'
 import { LAUNCHER_ENTRY, STANDALONE_ENTRIES } from '../src/core/dist-bundle.ts'
 import { globalPiAuthPath } from '../src/launcher/preferences.ts'
 import { makeTerminalModuleSource } from '../src/core/terminal-module.ts'
 import { COPIED_PROFILE_DIRECTORIES, COPIED_PROFILE_FILES } from '../src/web/profile.ts'
 import { LeadWorkInputSchema } from '../src/work/protocol.ts'
+import { parseWorkspaceCommand } from '../src/workspace/command.ts'
 import { WorkspaceToolInputSchema } from '../src/workspace/tool.ts'
 import { makeClaims } from './workspace/workspace-check-support.ts'
 
@@ -296,8 +300,19 @@ await claim(
 )
 
 await claim(
-  'agent workspace tool exposes no release action and work tool exposes no artifacts field',
+  'external surface stays limited to 3 tools with no release/publication/nested-delegation drift',
   () => {
+    const toolRegistrations = trackedFiles(name => name.endsWith('.ts'))
+      .filter(file => relative(checkout, file).startsWith('src/'))
+      .filter(file => readFileSync(file, 'utf8').includes('.registerTool('))
+      .map(file => relative(checkout, file))
+      .toSorted()
+    assert.deepEqual(toolRegistrations, [
+      'src/launcher/codemode-output-limit.ts',
+      'src/web/extension.ts',
+      'src/work/extension.ts',
+      'src/workspace/host.ts',
+    ])
     const workspaceActions = WorkspaceToolInputSchema.members.map(
       member => member.fields.action.literal
     )
@@ -305,10 +320,89 @@ await claim(
       !workspaceActions.includes('release' as never),
       'workspace tool has no release action'
     )
+    assert.ok(
+      !workspaceActions.includes('record-publication' as never),
+      'workspace tool has no record-publication action'
+    )
     const serialized = JSON.stringify(Schema.toJsonSchemaDocument(LeadWorkInputSchema).schema)
     assert.ok(!serialized.includes('"artifacts"'), 'work tool exposes no artifacts field')
+    assert.ok(
+      !serialized.includes('"coordinator"') && !serialized.includes('"role"'),
+      'work tool exposes no nested delegation fields'
+    )
+    for (const unattended of [
+      ['release', 'task-1', '--yes'],
+      ['release', 'task-1', '-y'],
+    ])
+      assert.ok(
+        Exit.isFailure(Effect.runSyncExit(parseWorkspaceCommand(unattended))),
+        `workspace CLI rejects unattended release flag: ${unattended.join(' ')}`
+      )
   }
 )
+
+await claim('scripts/maintain.ts keeps finish-update --reinstalled compatible', () => {
+  assert.ok(
+    commandOptions['finish-update'].switches.includes('--reinstalled'),
+    'finish-update accepts --reinstalled for pre-merge upgrade callers'
+  )
+})
+
+await claim(
+  'backticked repo paths in tracked markdown docs resolve and prose has no em-dashes',
+  () => {
+    const docs = trackedFiles(name => name.endsWith('.md'))
+    const missingPaths: string[] = []
+    const emDashes: string[] = []
+    for (const file of docs) {
+      const stripped = stripFencedCode(readFileSync(file, 'utf8'))
+      const rel = relative(checkout, file)
+      if (stripped.includes('\u2014')) emDashes.push(rel)
+      for (const match of stripped.matchAll(
+        /`((?:src|scripts|tests|docs|config)\/[A-Za-z0-9._/-]+)`/g
+      )) {
+        const target = match[1]!
+        if (target.includes('*') || target.includes('<') || target.endsWith('/')) continue
+        if (!existsSync(join(checkout, target))) missingPaths.push(`${rel} -> ${target}`)
+      }
+    }
+    assert.deepEqual(missingPaths, [], `stale backticked repo paths: ${missingPaths.join('; ')}`)
+    assert.deepEqual(
+      emDashes,
+      [],
+      `em-dashes found in tracked markdown docs: ${emDashes.join(', ')}`
+    )
+  }
+)
+
+await claim('active overview docs stay free of retired concepts', () => {
+  for (const doc of ['AGENTS.md', 'GLOSSARY.md', 'docs/ARCHITECTURE.md']) {
+    const text = readFileSync(join(checkout, doc), 'utf8')
+    assert.equal(
+      /\b(?:browser[\s-]owner|record-publication|ADR\s*0008)\b/i.exec(text),
+      null,
+      `${doc} references a retired concept`
+    )
+  }
+})
+
+await claim('AGENTS.md stays compact (<= 1600 bytes) and links only domain docs', () => {
+  const agents = readFileSync(join(checkout, 'AGENTS.md'), 'utf8')
+  const bytes = Buffer.byteLength(agents, 'utf8')
+  assert.ok(bytes <= 1600, `AGENTS.md is ${bytes} bytes (ceiling: 1600)`)
+  const allowedLinks = new Set([
+    'SECURITY.md',
+    'GLOSSARY.md',
+    'docs/ARCHITECTURE.md',
+    'docs/web-read-security.md',
+  ])
+  const extra = markdownLinks(agents).filter(target => !allowedLinks.has(target))
+  assert.deepEqual(
+    extra,
+    [],
+    `AGENTS.md must link only domain docs (proven by #470 ablation): ${extra.join(', ')}`
+  )
+})
 
 await claim('globalPiAuthPath is invariant to DEV_DATA_HOME', () => {
   const previous = process.env.DEV_DATA_HOME

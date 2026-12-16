@@ -4,7 +4,7 @@
 
 <h1 align="center">dev</h1>
 
-<p align="center">A local agent runtime for <a href="https://github.com/earendil-works/pi">Pi</a> — concurrent Git workspaces, in-process delegation, background work, and shared host capabilities.</p>
+<p align="center">A local agent runtime for <a href="https://github.com/earendil-works/pi">Pi</a>: concurrent Git workspaces, in-process delegation, background work, and shared host capabilities.</p>
 
 ## Why I made this
 

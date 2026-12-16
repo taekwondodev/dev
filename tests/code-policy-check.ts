@@ -311,6 +311,7 @@ const files: Record<string, string> = {
   'src/work/wait-guard.ts': [
     "import { join } from 'node:path'",
     "export const x = join('a', 'b')",
+    "export const bypass = process.env.DEV_DISABLE_WAIT_GUARD === '1'",
     '',
   ].join('\n'),
   'src/visual-bad.ts': ["export const ext = 'dev-footer'", ''].join('\n'),
@@ -394,6 +395,9 @@ const files: Record<string, string> = {
     "export const okFixture = join(sandbox, 'profiles')",
     '',
   ].join('\n'),
+  'src/module-too-long.ts': `${Array.from({ length: 1001 }, (_, index) => `export const v${index} = ${index}`).join('\n')}\n`,
+  'src/module-at-limit.ts': `${Array.from({ length: 1000 }, (_, index) => `export const v${index} = ${index}`).join('\n')}\n`,
+  'tests/module-too-long.ts': `${Array.from({ length: 1001 }, (_, index) => `export const v${index} = ${index}`).join('\n')}\n`,
 }
 
 const expected: Record<string, string[]> = {
@@ -426,7 +430,7 @@ const expected: Record<string, string[]> = {
     'no-unsafe-workspace-ops:4',
     'no-unsafe-workspace-ops:6',
   ],
-  'src/work/wait-guard.ts': ['pure-modules:1'],
+  'src/work/wait-guard.ts': ['pure-modules:1', 'pure-modules:3'],
   'src/visual-bad.ts': ['no-global-visual-coupling:1'],
   'src/pi-subpath-bad.ts': [
     'pi-subpath-allowlist:1',
@@ -462,6 +466,7 @@ const expected: Record<string, string[]> = {
   'src/unregistered/bad.ts': ['domain-boundaries:1'],
   'src/launcher/unregistered-bad.ts': ['domain-boundaries:1'],
   'tests/bad-profiles.ts': ['no-real-profiles-in-tests:4', 'no-real-profiles-in-tests:5'],
+  'src/module-too-long.ts': ['max-module-lines:1'],
   'tests/disabled-line.ts': ['no-source-comments:1'],
   'tests/disabled-file.ts': ['no-source-comments:1'],
   'tests/disabled-later.ts': ['no-source-comments:1'],
