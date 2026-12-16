@@ -53,7 +53,6 @@ import {
   type WorkDeliveryStatus,
   type WorkKind,
   type WorkOwnerService,
-  type WorkResult,
   type WorkSnapshot,
   type WorkViewState,
 } from './domain.ts'
@@ -67,14 +66,8 @@ import {
 } from './lifecycle.ts'
 import { quotaExhausted, readDispatch, resolveDispatch } from './dispatch.ts'
 import { compactText, isRecordUnavailable, WorkStore, workStoreLayer } from './store.ts'
-import {
-  executeWork,
-  factsOf,
-  outcomeView,
-  unavailableAttempt,
-  type WorkActions,
-} from './actions.ts'
-import { CoordinatorWorkInputSchema, decodeWorkInput, type ChildMessage } from './protocol.ts'
+import { unavailableAttempt } from './actions.ts'
+import type { ChildMessage } from './protocol.ts'
 import {
   makeChildProcessTracker,
   runPiChild,
@@ -83,7 +76,6 @@ import {
   type ChildProcessTracker,
 } from './pi-child.ts'
 import type { ChildWorkspaceOperation } from './child-workspace.ts'
-import type { CoordinatorLink } from './child-coordination.ts'
 import {
   inspectFamily,
   processGate,
@@ -117,7 +109,6 @@ import {
 import type { BrowserOwnerError, makeOwnerBootstrap } from '../web/browser-client.ts'
 import { errorText } from '../core/error-text.ts'
 import { gitArguments, gitEnvironment, gitExecutable, resolveIdentityGit } from '../core/git-env.ts'
-import { RUN_CANCELLED } from './model-text.ts'
 import {
   extractRedirectTargets,
   makeActivityTracker,
@@ -141,7 +132,6 @@ type ProcessEvent =
 interface InProcessAgent {
   readonly abort: Effect.Effect<void>
   readonly tracker: ChildProcessTracker
-  readonly wake?: Queue.Queue<void, WorkError>
   readonly closeLogs: Effect.Effect<void>
 }
 
@@ -149,10 +139,8 @@ interface Job {
   readonly lifecycle: AttemptLifecycle
   readonly kind: WorkKind
   readonly cwd: string
-  readonly task: TaskScope
-  readonly scopeKey: string
+  readonly task: TaskId
   readonly access: WorkAccess | undefined
-  readonly coordinator: boolean
   readonly prepared: Deferred.Deferred<void>
   readonly settled: Deferred.Deferred<AttemptView>
   readonly events: Queue.Queue<ProcessEvent>
@@ -165,43 +153,21 @@ interface Job {
   readonly workspace: WorkspaceGrant | undefined
   observedProcesses?: string
   workspaceLaunch: 'identity-unrecorded' | 'identity-recorded' | 'settled'
-  readonly parent?: Job
-  pendingRequests: number
-  readonly undelivered: Map<AttemptId, AttemptView>
-  readonly leaves: Set<Job>
   live?: ChildLive
   quietSince?: number
   quietSnapshot?: () => Effect.Effect<QuietSnapshot | undefined>
   finishing?: Deferred.Deferred<void, WorkFailure>
 }
 
-interface TaskScope {
-  readonly parent: AttemptId | undefined
-  readonly taskId: TaskId
-}
-
 const admissionOf = (
   request: StartRequest,
-  parent: Job | undefined,
   cwd: string | undefined,
   execution: WorkspaceExecution
 ): WorkspaceOperation => {
   if (request.kind === 'process')
     return { kind: 'write', cwd, scoped: { kind: 'opaque', execution } }
-  if (parent !== undefined && parent.workspace !== undefined)
-    return request.access === 'read-only'
-      ? { kind: 'leaf-read', coordinator: parent.workspace, execution }
-      : { kind: 'delegated-write', coordinator: parent.workspace, execution }
   return { kind: request.access === 'read-only' ? 'read' : 'delegated-write', cwd, execution }
 }
-
-const workspaceTaskKey = (parent: Job | undefined, taskId: TaskId): string =>
-  parent === undefined ? taskId : `${parent.task.taskId}/${taskId}`
-const scopeKey = (scope: TaskScope): string => `${scope.parent ?? 'lead'}\n${scope.taskId}`
-const scopeOf = (record: AttemptRecord): TaskScope => ({
-  parent: record.owner.parent,
-  taskId: record.owner.taskId,
-})
 
 const attachChildListeners = (job: Job, spawned: ChildProcess): void => {
   spawned.once('exit', (code, signal) => {
@@ -443,7 +409,6 @@ const PROGRESS_PERSIST_INTERVAL_MS = 10_000
 const MAX_CACHED_DIRTY_PATHS = 128
 const MAX_ARTIFACT_CACHE_ENTRIES = 16
 
-const decodeCoordinatorWorkInput = decodeWorkInput(CoordinatorWorkInputSchema)
 const decodeWorkspaceProcess = Schema.decodeEffect(WorkspaceProcessSchema)
 const decodeUnknownWorkspaceProcess = Schema.decodeUnknownEffect(WorkspaceProcessSchema)
 
@@ -816,8 +781,6 @@ const launchCancelledReason = (cause: unknown): string | undefined => {
 
 const TASK_ID_ALREADY_ACTIVE = 'A run with this taskId is already active'
 
-const STOPPED_BY_STARTING_AGENT = 'stopped by the agent that started it'
-
 const pidReuseDuringCleanupText = (detail: string): string =>
   `${detail}: PID reused; cleanup not confirmed`
 
@@ -875,7 +838,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       )
     )
   const active = new Map<AttemptId, Job>()
-  const activeByScope = new Map<string, Set<AttemptId>>()
+  const activeByTask = new Map<TaskId, Set<AttemptId>>()
   let liveVersion = 0
   let liveCacheVersion = -1
   let liveCache: ReadonlyMap<AttemptId, ChildLive> = new Map()
@@ -896,10 +859,10 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
   }
   const addActive = (id: AttemptId, job: Job): void => {
     active.set(id, job)
-    let bucket = activeByScope.get(job.scopeKey)
+    let bucket = activeByTask.get(job.task)
     if (bucket === undefined) {
       bucket = new Set()
-      activeByScope.set(job.scopeKey, bucket)
+      activeByTask.set(job.task, bucket)
     }
     bucket.add(id)
   }
@@ -909,14 +872,14 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
     active.delete(id)
     if (job.live !== undefined) bumpLive()
     if (job.quietSince !== undefined) bumpQuiet()
-    const bucket = activeByScope.get(job.scopeKey)
+    const bucket = activeByTask.get(job.task)
     if (bucket !== undefined) {
       bucket.delete(id)
-      if (bucket.size === 0) activeByScope.delete(job.scopeKey)
+      if (bucket.size === 0) activeByTask.delete(job.task)
     }
   }
-  const latest = new Map<string, AttemptId>()
-  const reservations = new Set<string>()
+  const latest = new Map<TaskId, AttemptId>()
+  const reservations = new Set<TaskId>()
   const quotaReporters = new Set<AttemptId>()
   const state = {
     generation: asGenerationId(randomUUID()),
@@ -1030,13 +993,9 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
     return cached
   })
 
-  const projectRecords = (
-    source: Iterable<AttemptView>,
-    parentFilter?: AttemptId
-  ): AttemptView[] => {
+  const projectRecords = (source: Iterable<AttemptView>): AttemptView[] => {
     const records: AttemptView[] = []
     for (const view of source) {
-      if (parentFilter !== undefined && view.owner.parent !== parentFilter) continue
       const job = active.get(view.id)
       records.push(job ? toView(job.lifecycle.snapshot()) : view)
     }
@@ -1056,16 +1015,6 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
     })),
     Effect.mapError(toFailure)
   )
-
-  const snapshotForParent = (parent: AttemptId): Effect.Effect<WorkSnapshot, WorkFailure> =>
-    loadSessionRecords.pipe(
-      Effect.map(cached => ({
-        records: projectRecords(cached.views.values(), parent),
-        unavailable: [],
-        agentsBlocked: state.exhausted,
-      })),
-      Effect.mapError(toFailure)
-    )
 
   const hasActive: Effect.Effect<boolean> = Effect.sync(() => {
     for (const job of active.values()) {
@@ -1158,7 +1107,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
     }
   ): Effect.Effect<void> => {
     const { attemptId: id } = job.lifecycle.token
-    const { taskId } = job.task
+    const taskId = job.task
     const activityTracker = makeActivityTracker()
     const fileTracker = makeOutputFileTracker(prep)
     let known: readonly ProcessObservation[] = job.lifecycle.knownProcesses()
@@ -1277,35 +1226,21 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
   const startProcess = (request: ProcessStartRequest): Effect.Effect<AttemptView, WorkFailure> => {
     if (!request.command.trim())
       return Effect.fail(new WorkError({ message: 'command is required' }))
-    return start({ kind: 'process', ...request }, undefined).pipe(Effect.mapError(toFailure))
+    return start({ kind: 'process', ...request }).pipe(Effect.mapError(toFailure))
   }
 
-  const startAgent = (request: AgentStartRequest): Effect.Effect<AttemptView, WorkFailure> =>
-    delegate(request, undefined)
-
-  const delegate = Effect.fnUntraced(function* (
-    request: AgentStartRequest,
-    parent: Job | undefined
+  const startAgent = Effect.fnUntraced(function* (
+    request: AgentStartRequest
   ): Effect.fn.Return<AttemptView, WorkFailure> {
     if (request.skill !== undefined && !request.skill.trim())
       return yield* new WorkError({ message: 'skill needs a skill name' })
     if (request.skill === undefined && !request.prompt.trim())
       return yield* new WorkError({ message: 'prompt is required' })
-    if (parent !== undefined) {
-      if (request.coordinate === true || request.cwd !== undefined)
-        return yield* new WorkError({
-          message: 'You cannot set cwd or coordinate for these agents',
-        })
-      if (parent.access !== 'write' && request.access === 'write')
-        return yield* new WorkError({
-          message: 'Read-only agents can delegate only read-only work',
-        })
-    }
     const selection = yield* resolveDispatch(request).pipe(
       Effect.provideService(FileSystem.FileSystem, fs),
       Effect.mapError(toFailure)
     )
-    return yield* start({ kind: 'agent', ...request, selection }, parent)
+    return yield* start({ kind: 'agent', ...request, selection })
   }, Effect.mapError(toFailure))
 
   const cancel = Effect.fnUntraced(
@@ -1382,9 +1317,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
     Effect.sync(() => ({
       eligible: attempts.filter(attempt => canDeliverUnsafe(attempt)).map(attempt => attempt.id),
       agentsBlocked: state.exhausted,
-      outstanding: [...active.values()].some(
-        job => job.parent === undefined && !Deferred.isDoneUnsafe(job.settled)
-      ),
+      outstanding: [...active.values()].some(job => !Deferred.isDoneUnsafe(job.settled)),
     }))
 
   const recordDeliveryFailure = Effect.fnUntraced(function* (
@@ -1479,19 +1412,18 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
 
   const start = Effect.fnUntraced(
     function* (
-      request: StartRequest & { readonly selection?: DispatchProfile },
-      parent: Job | undefined
+      request: StartRequest & { readonly selection?: DispatchProfile }
     ): Effect.fn.Return<AttemptView, WorkFailure> {
-      const reservation = yield* reserve(request.taskId, request.kind, parent)
+      const reservation = yield* reserve(request.taskId, request.kind)
       let grant: WorkspaceGrant | undefined
       let createdRecord: AttemptRecord | undefined
       let installed = false
       const result = yield* Effect.gen(function* () {
-        const requestedCwd = parent === undefined ? yield* resolveCwd(request.cwd) : undefined
+        const requestedCwd = yield* resolveCwd(request.cwd)
         const id = asAttemptId(randomUUID())
         const execution = {
           sessionId: reservation.sessionId,
-          taskKey: workspaceTaskKey(parent, reservation.task.taskId),
+          taskKey: reservation.task,
           attemptId: id,
           generation: reservation.generation,
           logs: store.plannedLogPath(id, 'stdout'),
@@ -1504,13 +1436,12 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
               message:
                 'Delegated write agents require a Git repository. Open dev inside that repository instead.',
             })
-          const candidate =
-            parent === undefined ? (requestedCwd ?? ownerCwd) : parent.lifecycle.snapshot().cwd
+          const candidate = requestedCwd ?? ownerCwd
           cwd = yield* assertUnboundCwd(candidate)
         } else {
           const admission = yield* Effect.gen(function* () {
             const allocated = yield* boundWorkspace.attachment.authorize(
-              admissionOf(request, parent, requestedCwd, execution)
+              admissionOf(request, requestedCwd, execution)
             )
             if (allocated.kind !== 'ready' || request.kind !== 'process') return allocated
             const scoped = scopedGrantOf(allocated.scoped)
@@ -1560,15 +1491,13 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
               }),
           owner: {
             sessionId: reservation.sessionId,
-            taskId: reservation.task.taskId,
+            taskId: reservation.task,
             generation: reservation.generation,
-            ...(parent === undefined ? {} : { parent: parent.lifecycle.token.attemptId }),
           },
           ...(request.kind === 'agent'
             ? {
                 access: request.access,
                 selection: request.selection,
-                ...(request.coordinate === true ? { coordinator: true } : {}),
               }
             : {}),
           ...(artifactAtStart === undefined ? {} : { artifactAtStart }),
@@ -1589,9 +1518,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
           kind: request.kind,
           cwd,
           task: reservation.task,
-          scopeKey: scopeKey(reservation.task),
           access: record.access,
-          coordinator: record.coordinator === true,
           prepared,
           settled,
           events,
@@ -1600,10 +1527,6 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
           executionReleased: false,
           workspace: grant,
           workspaceLaunch: 'identity-unrecorded',
-          ...(parent === undefined ? {} : { parent }),
-          pendingRequests: 0,
-          undelivered: new Map(),
-          leaves: new Set(),
         }
         yield* admissionLock.withPermit(
           Effect.try({
@@ -1615,9 +1538,8 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
                 request.kind
               )
               addActive(record.id, job)
-              parent?.leaves.add(job)
               installed = true
-              latest.set(scopeKey(reservation.task), record.id)
+              latest.set(reservation.task, record.id)
             },
             catch: cause => new WorkError({ message: errorText(cause), cause }),
           })
@@ -1665,7 +1587,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
               : Effect.void
           return settleRecord.pipe(Effect.andThen(reportFailed))
         }),
-        Effect.ensuring(Effect.sync(() => reservations.delete(scopeKey(reservation.task))))
+        Effect.ensuring(Effect.sync(() => reservations.delete(reservation.task)))
       )
       return result
     },
@@ -1675,10 +1597,9 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
 
   const reserve = (
     taskId: string,
-    kind: WorkKind,
-    parent: Job | undefined
+    kind: WorkKind
   ): Effect.Effect<
-    { readonly generation: GenerationId; readonly sessionId: SessionId; readonly task: TaskScope },
+    { readonly generation: GenerationId; readonly sessionId: SessionId; readonly task: TaskId },
     WorkFailure
   > =>
     admissionLock.withPermit(
@@ -1691,14 +1612,10 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
           if (state.closed) throw new Error(BACKGROUND_WORK_CLOSED)
           if (kind === 'agent' && state.exhausted)
             throw new Error('Subscription exhausted; no new agents may start in this session')
-          const task: TaskScope = {
-            parent: parent?.lifecycle.token.attemptId,
-            taskId: asTaskId(requiredString(taskId, 'taskId')),
-          }
-          if (parent !== undefined) assertCoordinatingUnsafe(parent)
-          if (reservations.has(scopeKey(task)) || hasActiveTaskUnsafe(task))
+          const task = asTaskId(requiredString(taskId, 'taskId'))
+          if (reservations.has(task) || hasActiveTaskUnsafe(task))
             throw new Error(TASK_ID_ALREADY_ACTIVE)
-          reservations.add(scopeKey(task))
+          reservations.add(task)
           return { generation: state.generation, sessionId: ownerSessionId, task }
         },
         catch: cause => new WorkError({ message: errorText(cause), cause }),
@@ -1708,7 +1625,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
   const assertPrepared = (
     sessionId: SessionId,
     generation: GenerationId,
-    task: TaskScope,
+    task: TaskId,
     kind: WorkKind,
     except?: AttemptId
   ): Effect.Effect<void, WorkFailure> =>
@@ -1719,177 +1636,11 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       })
     )
 
-  const hasActiveTaskUnsafe = (task: TaskScope, except?: AttemptId): boolean => {
-    const bucket = activeByScope.get(scopeKey(task))
+  const hasActiveTaskUnsafe = (task: TaskId, except?: AttemptId): boolean => {
+    const bucket = activeByTask.get(task)
     if (bucket === undefined || bucket.size === 0) return false
     if (except === undefined) return true
     return bucket.size > 1 || !bucket.has(except)
-  }
-
-  const isCoordinatingUnsafe = (job: Job): boolean => {
-    const { token } = job.lifecycle
-    return (
-      job.coordinator &&
-      !state.closed &&
-      active.get(token.attemptId) === job &&
-      job.lifecycle.isActive() &&
-      !job.lifecycle.hasExited() &&
-      !job.lifecycle.hasResult() &&
-      !job.lifecycle.cancelRequested() &&
-      token.generation === state.generation
-    )
-  }
-
-  const assertCoordinatingUnsafe = (job: Job): void => {
-    if (!isCoordinatingUnsafe(job))
-      throw new Error('This run cannot delegate or is no longer active')
-  }
-
-  const routeLeaf = (job: Job): void => {
-    const { parent } = job
-    if (parent === undefined || !parent.leaves.delete(job)) return
-    if (!isCoordinatingUnsafe(parent)) return
-    const view = toView(job.lifecycle.snapshot())
-    parent.undelivered.set(view.id, view)
-    const wake = parent.agent?.wake
-    if (wake !== undefined) Queue.offerUnsafe(wake, undefined)
-  }
-
-  const cancelLeaves = (job: Job, reason: string): Effect.Effect<void, never> =>
-    Effect.suspend(() =>
-      cancelMany(
-        [...job.leaves]
-          .map(leaf => leaf.lifecycle.token.attemptId)
-          .filter(id => !quotaReporters.has(id)),
-        reason
-      )
-    ).pipe(Effect.ignore)
-
-  const scoped = (job: Job): WorkActions => {
-    const coordinator = job.lifecycle.token.attemptId
-    const refused = new WorkError({ message: 'You did not start that run' })
-    const owned = <A>(
-      id: AttemptId,
-      use: (record: AttemptRecord) => Effect.Effect<A, WorkFailure>,
-      refusal = refused
-    ) =>
-      recordFor(id).pipe(
-        Effect.mapError(() => refusal),
-        Effect.flatMap(record =>
-          record.owner.parent === coordinator ? use(record) : Effect.fail(refusal)
-        )
-      )
-    return {
-      snapshot: snapshotForParent(coordinator),
-      dispatch,
-      startAgent: request => delegate(request, job),
-      cancel: id => owned(id, () => cancel(id, STOPPED_BY_STARTING_AGENT)),
-      inspect: id => owned(id, record => inspectRecord(record), unavailableAttempt()),
-      readLog: request =>
-        owned(
-          request.id,
-          () =>
-            store
-              .readLog(request.id, request.stream, request.offset, request.limit)
-              .pipe(Effect.mapError(toFailure)),
-          unavailableAttempt()
-        ),
-      interrupt: reason => cancelLeaves(job, reason ?? STOPPED_BY_STARTING_AGENT),
-    }
-  }
-
-  const makeCoordinatorLink = (
-    job: Job,
-    wake: Queue.Queue<void, WorkError>,
-    signal: AbortSignal
-  ): CoordinatorLink => {
-    const onAbort = () => {
-      Queue.failCauseUnsafe(wake, Cause.fail(new WorkError({ message: RUN_CANCELLED })))
-    }
-    signal.addEventListener('abort', onAbort, { once: true })
-    if (signal.aborted) onAbort()
-    const pendingFor = (delivered?: ReadonlySet<AttemptId>) =>
-      Effect.gen(function* () {
-        const live = job.leaves.size + job.pendingRequests
-        const alreadyDelivered: AttemptId[] = []
-        const toInspect: AttemptView[] = []
-        for (const view of job.undelivered.values()) {
-          if (delivered !== undefined && delivered.has(view.id)) alreadyDelivered.push(view.id)
-          else toInspect.push(view)
-        }
-        const outcomes = yield* Effect.forEach(
-          toInspect,
-          view =>
-            inspect(view.id).pipe(
-              Effect.map(description => ({
-                outcome: outcomeView(description),
-                facts: factsOf(description),
-              })),
-              Effect.orElseSucceed(() => ({ outcome: outcomeView(view), facts: factsOf(view) }))
-            ),
-          { concurrency: 'unbounded' }
-        )
-        return {
-          live,
-          outcomes,
-          ...(alreadyDelivered.length === 0 ? {} : { alreadyDelivered }),
-        }
-      })
-    return {
-      request: input =>
-        Effect.gen(function* () {
-          const reply = yield* Deferred.make<WorkResult, WorkError>()
-          yield* Effect.uninterruptible(
-            Effect.gen(function* () {
-              if (state.closed) return yield* new WorkError({ message: BACKGROUND_WORK_CLOSED })
-              job.pendingRequests += 1
-              yield* Effect.forkIn(scope)(
-                Effect.exit(
-                  Effect.gen(function* () {
-                    yield* Effect.try({
-                      try: () => assertCoordinatingUnsafe(job),
-                      catch: toFailure,
-                    })
-                    const decoded = yield* decodeCoordinatorWorkInput(input)
-                    return yield* executeWork(scoped(job), decoded)
-                  }).pipe(
-                    Effect.mapError(cause =>
-                      cause instanceof WorkError
-                        ? cause
-                        : new WorkError({ message: errorText(cause) })
-                    )
-                  )
-                ).pipe(
-                  Effect.ensuring(
-                    Effect.sync(() => {
-                      job.pendingRequests -= 1
-                      if (
-                        job.pendingRequests === 0 &&
-                        job.leaves.size === 0 &&
-                        isCoordinatingUnsafe(job)
-                      )
-                        Queue.offerUnsafe(wake, undefined)
-                    })
-                  ),
-                  Effect.flatMap(exit => Deferred.done(reply, exit))
-                )
-              )
-            })
-          )
-          return yield* Deferred.await(reply)
-        }),
-      pending: pendingFor(),
-      pendingFor,
-      pendingStatus: Effect.sync(() => ({
-        live: job.leaves.size + job.pendingRequests,
-        undelivered: job.undelivered.size,
-      })),
-      acknowledge: attempts =>
-        Effect.sync(() => {
-          for (const id of attempts) job.undelivered.delete(id)
-        }),
-      wake: Queue.take(wake),
-    }
   }
 
   const checkJobWorkspace =
@@ -1967,32 +1718,17 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
     })
   }
 
-  const launchStopReasonUnsafe = (
-    generation: GenerationId,
-    task: TaskScope,
-    kind: WorkKind
-  ): string | undefined => {
+  const launchStopReasonUnsafe = (generation: GenerationId, kind: WorkKind): string | undefined => {
     if (state.closed) return state.stopReason ?? 'session ended'
     if (generation !== state.generation) return state.stopReason ?? 'interrupted'
     if (kind === 'agent' && state.exhausted) return 'subscription exhausted'
-    if (task.parent !== undefined) {
-      const parent = active.get(task.parent)
-      if (parent === undefined) return 'delegating agent stopped'
-      if (!isCoordinatingUnsafe(parent)) {
-        const parentReason = parent.lifecycle.cancelReason()
-        if (parentReason !== undefined) return `delegating agent stopped: ${parentReason}`
-        if (parent.lifecycle.hasExited()) return 'delegating agent exited'
-        if (parent.lifecycle.error() !== undefined) return 'delegating agent failed'
-        return 'delegating agent stopped'
-      }
-    }
     return undefined
   }
 
   const assertPreparedUnsafe = (
     sessionId: SessionId,
     generation: GenerationId,
-    task: TaskScope,
+    task: TaskId,
     kind: WorkKind,
     except?: AttemptId
   ): void => {
@@ -2003,31 +1739,18 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       (kind === 'agent' && state.exhausted)
     ) {
       const stopReason =
-        sessionId === ownerSessionId ? launchStopReasonUnsafe(generation, task, kind) : undefined
+        sessionId === ownerSessionId ? launchStopReasonUnsafe(generation, kind) : undefined
       if (stopReason !== undefined)
         throw new LaunchCancelledError('Launch no longer allowed; no work started', stopReason)
       throw new Error('Launch no longer allowed; no work started')
     }
     if (hasActiveTaskUnsafe(task, except)) throw new Error(TASK_ID_ALREADY_ACTIVE)
-    if (task.parent !== undefined) {
-      const parent = active.get(task.parent)
-      if (parent === undefined)
-        throw new LaunchCancelledError(
-          'The agent that requested this run has stopped',
-          'delegating agent stopped'
-        )
-      if (!isCoordinatingUnsafe(parent))
-        throw new LaunchCancelledError(
-          'This run cannot delegate or is no longer active',
-          launchStopReasonUnsafe(generation, task, kind) ?? 'delegating agent stopped'
-        )
-    }
   }
 
   const withPreparedPermit = <A, R = never>(
     sessionId: SessionId,
     generation: GenerationId,
-    task: TaskScope,
+    task: TaskId,
     kind: WorkKind,
     except: AttemptId,
     effect: Effect.Effect<A, WorkFailure, R>
@@ -2139,11 +1862,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
   })
 
   const settle = (job: Job): Effect.Effect<void, never> =>
-    Effect.suspend(() => {
-      routeLeaf(job)
-      return Deferred.succeed(job.settled, toView(job.lifecycle.snapshot()))
-    }).pipe(
-      Effect.andThen(job.agent?.wake === undefined ? Effect.void : Queue.shutdown(job.agent.wake)),
+    Effect.suspend(() => Deferred.succeed(job.settled, toView(job.lifecycle.snapshot()))).pipe(
       Effect.ignore,
       Effect.andThen(Effect.sync(onChange))
     )
@@ -2185,7 +1904,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       kind: 'launch-intent',
       execution: {
         sessionId: record.owner.sessionId,
-        taskKey: workspaceTaskKey(job.parent, record.owner.taskId),
+        taskKey: record.owner.taskId,
         attemptId: record.id,
         generation: record.owner.generation,
         logs: store.logPath(record.id, 'stdout'),
@@ -2200,13 +1919,12 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
     const signal = yield* Effect.abortSignal.pipe(Scope.provide(abortScope))
     const abort = Scope.close(abortScope, Exit.void)
     const tracker = makeChildProcessTracker()
-    const wake = record.coordinator === true ? yield* Queue.sliding<void, WorkError>(1) : undefined
-    job.agent = { abort, tracker, wake, closeLogs: openedLogs.close }
+    job.agent = { abort, tracker, closeLogs: openedLogs.close }
     yield* commit(job, () => job.lifecycle.transition.start(token))
     yield* withPreparedPermit(
       token.sessionId,
       generation,
-      scopeOf(record),
+      record.owner.taskId,
       request.kind,
       record.id,
       Effect.void
@@ -2216,12 +1934,11 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
     yield* withPreparedPermit(
       token.sessionId,
       generation,
-      scopeOf(record),
+      record.owner.taskId,
       request.kind,
       record.id,
       Effect.gen(function* () {
         job.executionReleased = true
-        const coordinator = wake === undefined ? undefined : makeCoordinatorLink(job, wake, signal)
         const agentRequest = {
           dataHome,
           cwd,
@@ -2230,7 +1947,6 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
           access: request.access,
           prompt: request.prompt,
           ...(request.skill === undefined ? {} : { skill: request.skill }),
-          ...(record.coordinator === true ? { coordinate: true } : {}),
           owner: record.owner,
           ...(job.workspace === undefined ? {} : { workspace: job.workspace }),
           authorityRoot,
@@ -2246,7 +1962,6 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
             signal,
             checkWorkspace: checkJobWorkspace(job),
             ensureBrowserOwner: ensureJobBrowser(job),
-            coordinator,
             logs: openedLogs.sink,
             processes: tracker,
           }).pipe(
@@ -2286,7 +2001,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
         kind: 'launch-intent',
         execution: {
           sessionId: record.owner.sessionId,
-          taskKey: workspaceTaskKey(job.parent, record.owner.taskId),
+          taskKey: record.owner.taskId,
           attemptId: record.id,
           generation: record.owner.generation,
           logs: store.logPath(record.id, 'stdout'),
@@ -2295,7 +2010,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       const child = yield* withPreparedPermit(
         token.sessionId,
         generation,
-        scopeOf(record),
+        record.owner.taskId,
         request.kind,
         record.id,
         Effect.gen(function* () {
@@ -2346,7 +2061,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       yield* withPreparedPermit(
         token.sessionId,
         generation,
-        scopeOf(record),
+        record.owner.taskId,
         request.kind,
         record.id,
         Effect.void
@@ -2367,7 +2082,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
         yield* withPreparedPermit(
           token.sessionId,
           generation,
-          scopeOf(record),
+          record.owner.taskId,
           request.kind,
           record.id,
           Effect.gen(function* () {
@@ -2385,7 +2100,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       yield* withPreparedPermit(
         token.sessionId,
         generation,
-        scopeOf(record),
+        record.owner.taskId,
         request.kind,
         record.id,
         Effect.gen(function* () {
@@ -2528,8 +2243,6 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
           })
         )
         if (outcome === undefined) return
-        if (message.error !== undefined)
-          yield* Effect.forkIn(scope)(cancelLeaves(job, 'delegating agent failed'))
         if (outcome.accepted && (outcome.quotaExhausted || quotaExhausted(message.error))) {
           quotaReporters.add(token.attemptId)
           yield* Effect.forkIn(scope)(Effect.ignore(exhaust(token.attemptId)))
@@ -2573,8 +2286,6 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
               )
             else if (event.type === 'agent-done')
               yield* commitBestEffort(job, () => job.lifecycle.transition.finishRun(token))
-            if (job.lifecycle.hasExited())
-              yield* Effect.forkIn(scope)(cancelLeaves(job, 'delegating agent exited'))
             return
           }
           const pending = yield* Queue.poll(job.events)
@@ -2808,10 +2519,9 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
         }
         yield* Queue.shutdown(job.events).pipe(Effect.ignore)
         yield* Effect.sync(() => {
-          routeLeaf(job)
           removeActive(saved.success.snapshot.id)
           const completed = toView(job.lifecycle.snapshot())
-          if (job.parent === undefined && canDeliverUnsafe(completed)) onOutcome(completed)
+          if (canDeliverUnsafe(completed)) onOutcome(completed)
         }).pipe(Effect.ensuring(settle(job)))
       })
     )
@@ -2824,22 +2534,13 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
     attempt.owner.sessionId === ownerSessionId &&
     attempt.completedAt !== undefined &&
     attempt.owner.generation === state.generation &&
-    latest.get(scopeKey(scopeOf(attempt))) === attempt.id
+    latest.get(attempt.owner.taskId) === attempt.id
 
   const cancelJob = (
     job: Job,
     reason: string,
     afterCancelRecorded?: Effect.Effect<void>
-  ): Effect.Effect<AttemptView, WorkFailure> =>
-    Effect.all(
-      [
-        terminate(job, reason, afterCancelRecorded),
-        cancelLeaves(job, `delegating agent stopped: ${reason}`),
-      ],
-      {
-        concurrency: 'unbounded',
-      }
-    ).pipe(Effect.map(([view]) => view))
+  ): Effect.Effect<AttemptView, WorkFailure> => terminate(job, reason, afterCancelRecorded)
 
   const terminateAgent = Effect.fnUntraced(function* (
     job: Job,

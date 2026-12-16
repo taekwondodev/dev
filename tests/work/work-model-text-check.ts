@@ -1,6 +1,4 @@
 import assert from 'node:assert/strict'
-import * as Effect from 'effect/Effect'
-import { createCoordinatorWorkTool } from '../../src/work/child-coordination.ts'
 import {
   asAttemptId,
   type AttemptOutcome,
@@ -20,7 +18,6 @@ import { makeClaims } from '../workspace/workspace-check-support.ts'
 const { claim, passed } = makeClaims()
 
 const ID = asAttemptId('00000000-0000-0000-0000-000000000001')
-const PARENT = asAttemptId('00000000-0000-0000-0000-000000000002')
 const WORKTREE = '/Users/owner/Library/Application Support/dev/worktrees/task/workspace'
 
 const summary = (fields: Partial<AttemptSummary> = {}): AttemptSummary => ({
@@ -97,59 +94,47 @@ await claim(
   }
 )
 
-await claim(
-  'every status, parentage, a true coordinator, every warning and a worktree reminder survive',
-  () => {
-    for (const status of [
-      'running',
-      'waiting',
-      'completed',
-      'failed',
-      'cancelled',
-      'unknown',
-    ] as const)
-      assert.equal(
-        (
-          parse(workResultText({ kind: 'run', run: summary({ status }) })) as {
-            status: string
-          }
-        ).status,
-        status
-      )
-    const warned = summary({
-      status: 'failed',
-      parent: PARENT,
-      coordinate: true,
-      error: 'provider failed',
-      deliveryError: 'delivery failed',
-      cleanupError: 'cleanup failed',
-      lockWarning: 'Lock close deferred',
-      processObservation: 'PID unavailable',
-      recovery: 'Saved record only',
-      worktree: { path: WORKTREE, cleanup: 'review-required' },
-    })
-    assert.deepEqual(parse(workResultText({ kind: 'run', run: warned })), {
-      id: ID,
-      taskId: 'review',
-      kind: 'agent',
-      status: 'failed',
-      parent: PARENT,
-      coordinate: true,
-      error: 'provider failed',
-      deliveryError: 'delivery failed',
-      cleanupError: 'cleanup failed',
-      lockWarning: 'Lock close deferred',
-      processObservation: 'PID unavailable',
-      recovery: 'Saved record only',
-      worktree: { path: WORKTREE, cleanup: 'review-required' },
-    })
+await claim('every status, every warning and a worktree reminder survive', () => {
+  for (const status of [
+    'running',
+    'waiting',
+    'completed',
+    'failed',
+    'cancelled',
+    'unknown',
+  ] as const)
     assert.equal(
-      'coordinate' in
-        (parse(workResultText({ kind: 'run', run: summary({ coordinate: false }) })) as object),
-      false
+      (
+        parse(workResultText({ kind: 'run', run: summary({ status }) })) as {
+          status: string
+        }
+      ).status,
+      status
     )
-  }
-)
+  const warned = summary({
+    status: 'failed',
+    error: 'provider failed',
+    deliveryError: 'delivery failed',
+    cleanupError: 'cleanup failed',
+    lockWarning: 'Lock close deferred',
+    processObservation: 'PID unavailable',
+    recovery: 'Saved record only',
+    worktree: { path: WORKTREE, cleanup: 'review-required' },
+  })
+  assert.deepEqual(parse(workResultText({ kind: 'run', run: warned })), {
+    id: ID,
+    taskId: 'review',
+    kind: 'agent',
+    status: 'failed',
+    error: 'provider failed',
+    deliveryError: 'delivery failed',
+    cleanupError: 'cleanup failed',
+    lockWarning: 'Lock close deferred',
+    processObservation: 'PID unavailable',
+    recovery: 'Saved record only',
+    worktree: { path: WORKTREE, cleanup: 'review-required' },
+  })
+})
 
 await claim(
   'list and cancel-all keep records and paging, and show unavailable, blocked and cancellation only when present',
@@ -502,28 +487,6 @@ await claim(
     const [minimal] = entries(emptyFilesText) as Record<string, unknown>[]
     assert.equal('activity' in (minimal ?? {}), false)
     assert.equal('outputFiles' in (minimal ?? {}), false)
-  }
-)
-
-await claim(
-  'the coordinator work tool sends the same model text as the projection, with the full result in details',
-  async () => {
-    const result: WorkResult = { kind: 'run', run: summary() }
-    const tool = createCoordinatorWorkTool({
-      request: () => Effect.succeed(result),
-      pending: Effect.die('unused'),
-      acknowledge: () => Effect.die('unused'),
-      wake: Effect.die('unused'),
-    })
-    const executed = await tool.execute(
-      'call',
-      { action: 'list' },
-      undefined,
-      undefined,
-      undefined as never
-    )
-    assert.deepEqual(executed.content, [{ type: 'text', text: workResultText(result) }])
-    assert.deepEqual(executed.details, result)
   }
 )
 

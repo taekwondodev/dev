@@ -6,9 +6,7 @@ import {
   readUrlOutputSchema,
   readUrlParameters,
 } from '../src/web/extension.ts'
-import * as Effect from 'effect/Effect'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
-import { createCoordinatorWorkTool, LEAF_OUTCOME_GUIDANCE } from '../src/work/child-coordination.ts'
 import {
   asAttemptId,
   ATTEMPT_RECORD_KEYS,
@@ -79,13 +77,6 @@ const toolTexts = (
   ...descriptions(tool.outputSchema),
 ]
 
-const coordinatorTool = createCoordinatorWorkTool({
-  request: () => Effect.die('unused'),
-  pending: Effect.die('unused'),
-  acknowledge: () => Effect.die('unused'),
-  wake: Effect.die('unused'),
-})
-
 const checkoutStates = [false, true].flatMap(reserved =>
   [
     { missing: true },
@@ -121,7 +112,6 @@ const run = {
   exitCode: 0,
   completedAt: 10,
   access: 'write',
-  coordinate: true,
   lockWarning: 'Dev could not release a lock on the checkout.',
 } as const
 
@@ -167,13 +157,9 @@ const storedValues: readonly string[] = [
 
 const surfaces: Record<string, readonly string[]> = {
   'work tool': [LEAD_TOOL_DESCRIPTION, ...descriptions(leadWorkParameters)],
-  'delegated work tool': toolTexts(coordinatorTool),
   'work results': descriptions(workResultOutputSchema),
-  'result guidance': [LEAD_OUTCOME_GUIDANCE, LEAF_OUTCOME_GUIDANCE, QUIET_GUIDANCE],
-  'delegated agent prompt': [
-    childBrief({ access: 'read-only', coordinate: false }),
-    childBrief({ access: 'write', coordinate: true }),
-  ],
+  'result guidance': [LEAD_OUTCOME_GUIDANCE, QUIET_GUIDANCE],
+  'delegated agent prompt': [childBrief({ access: 'read-only' }), childBrief({ access: 'write' })],
   'workspace tool': [WORKSPACE_TOOL_DESCRIPTION, ...descriptions(workspaceToolParameters)],
   read_url: [
     READ_URL_DESCRIPTION,
@@ -237,9 +223,7 @@ const surfaces: Record<string, readonly string[]> = {
       Object.fromEntries(
         ATTEMPT_RECORD_KEYS.map(key => [
           key,
-          key === 'owner'
-            ? { sessionId: 's', taskId: 't', attemptId: 'a', generation: 'g', parent: 'p' }
-            : true,
+          key === 'owner' ? { sessionId: 's', taskId: 't', attemptId: 'a', generation: 'g' } : true,
         ])
       )
     )
@@ -249,11 +233,6 @@ const surfaces: Record<string, readonly string[]> = {
 await claim(
   'tool declarations, result guidance, stored values that sentences interpolate and sampled results use no dev-internal terms',
   () => {
-    assert.notEqual(
-      coordinatorTool.promptSnippet,
-      undefined,
-      'the delegated work tool has a snippet'
-    )
     for (const [surface, texts] of Object.entries(surfaces))
       assert.ok(
         texts.length > 0 && texts.every(text => text.length > 0),

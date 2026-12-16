@@ -28,9 +28,15 @@ import { errorText } from '../core/error-text.ts'
 
 export type WorkActions = Pick<
   WorkOwnerService,
-  'snapshot' | 'startAgent' | 'cancel' | 'inspect' | 'readLog' | 'dispatch' | 'interrupt'
-> &
-  Partial<Pick<WorkOwnerService, 'startProcess'>>
+  | 'snapshot'
+  | 'startProcess'
+  | 'startAgent'
+  | 'cancel'
+  | 'inspect'
+  | 'readLog'
+  | 'dispatch'
+  | 'interrupt'
+>
 
 const defined = <T extends object>(value: { readonly [K in keyof T]: T[K] | undefined }): T => {
   const result: Record<string, unknown> = {}
@@ -44,8 +50,6 @@ export const summarize = (record: AttemptView): AttemptSummary =>
   defined<AttemptSummary>({
     id: record.id,
     taskId: record.owner.taskId,
-    parent: record.owner.parent,
-    coordinate: record.coordinator,
     workflowTaskId: record.workflowTaskId,
     workspaceId: record.workspaceId,
     cwd: record.cwd,
@@ -90,8 +94,6 @@ export const factsOf = (record: AttemptView): AttemptFacts =>
   defined<AttemptFacts>({
     id: record.id,
     kind: record.kind,
-    parent: record.owner.parent,
-    coordinate: record.coordinator,
     sessionFile: record.sessionFile,
     effort: record.effort,
     turns: settledTurns(record),
@@ -118,7 +120,6 @@ export const outcomeView = (attempt: AttemptView | AttemptDescription): AttemptO
 
 const OUTWARD_RECORD_KEYS: Readonly<Record<string, string>> = {
   attemptId: 'runId',
-  coordinator: 'coordinate',
   controllerPid: 'devPid',
   owner: 'startedBy',
   gateReleaseWarning: 'lockWarning',
@@ -205,8 +206,6 @@ const startProcess = (
   actions: WorkActions,
   input: WorkInput
 ): Effect.Effect<WorkResult, WorkFailure> => {
-  if (actions.startProcess === undefined)
-    return Effect.fail(new WorkError({ message: 'This agent cannot run commands' }))
   const request: ProcessStartRequest = {
     taskId: input.taskId ?? '',
     command: input.command ?? '',
@@ -232,7 +231,6 @@ const startAgent = (
     taskId: input.taskId ?? '',
     ...assignment(input),
     access: input.access ?? 'read-only',
-    ...(input.coordinate === undefined ? {} : { coordinate: input.coordinate }),
     ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
     ...(input.model === undefined ? {} : { model: input.model }),
     ...(input.effort === undefined ? {} : { effort: input.effort }),

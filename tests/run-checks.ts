@@ -99,7 +99,7 @@ const suites: Record<string, () => readonly Omit<Job, 'suite'>[]> = {
     'tests/work/codemode-output-limit-check.ts',
     'tests/work/work-store-check.ts',
     'tests/work/work-skill-check.ts',
-    'tests/work/work-nested-check.ts',
+    'tests/work/work-child-check.ts',
     'tests/work/work-cancel-check.ts',
     'tests/work/work-compaction-check.ts',
     'tests/work/work-extension-check.ts',

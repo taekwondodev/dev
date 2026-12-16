@@ -32,9 +32,7 @@ interface Facts {
   readonly status?: AttemptView['status']
   readonly startedAt?: number
   readonly completedAt?: number
-  readonly parent?: number
   readonly skill?: string
-  readonly coordinator?: boolean
   readonly assistantMessages?: number
   readonly error?: string
 }
@@ -52,10 +50,8 @@ const record = (facts: Facts): AttemptView =>
       taskId: facts.taskId ?? `task-${facts.index}`,
       attemptId: attemptId(facts.index),
       generation: 'generation',
-      ...(facts.parent === undefined ? {} : { parent: attemptId(facts.parent) }),
     },
     ...(facts.kind === 'process' ? {} : { access: 'read-only' }),
-    ...(facts.coordinator === true ? { coordinator: true } : {}),
     status: facts.status ?? 'running',
     ...(facts.completedAt === undefined ? {} : { completedAt: facts.completedAt }),
     ...(facts.error === undefined ? {} : { error: facts.error }),
@@ -149,35 +145,6 @@ await claim('children are ordered by start time, then id, whatever the snapshot 
   assert.deepEqual(ids(view(records)), ['task-2', 'task-1', 'task-3'])
   assert.deepEqual(view(records), view(records.toReversed()))
 })
-
-await claim(
-  'every parent in the view is itself in the view: a finished coordinator stays with its running leaf, and a missing parent is dropped',
-  () => {
-    const coordinator = record({
-      index: 1,
-      taskId: 'plan',
-      coordinator: true,
-      status: 'completed',
-      completedAt: 5,
-    })
-    const leaf = record({ index: 2, taskId: 'leaf', parent: 1, startedAt: 6 })
-    const orphan = record({ index: 3, taskId: 'orphan', parent: 9, startedAt: 7 })
-    const built = view([coordinator, leaf, orphan], { batchStart: 100 })
-    assert.deepEqual(
-      built.children.map(child => [child.taskId, child.parent]),
-      [
-        ['plan', undefined],
-        ['leaf', coordinator.id],
-        ['orphan', undefined],
-      ]
-    )
-    const present = new Set(built.children.map(child => child.id))
-    for (const child of built.children)
-      assert.ok(child.parent === undefined || present.has(child.parent))
-    assert.equal(built.children[0]?.coordinator, true)
-    assert.equal(built.children[1]?.coordinator, false)
-  }
-)
 
 await claim(
   'turns come from live state while running and from the recorded assistant messages once settled; activity only while running',

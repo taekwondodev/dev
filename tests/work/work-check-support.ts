@@ -164,12 +164,6 @@ export const openWorkFixture = async (name: string) => {
         },
         TIMING
       )
-    const leaf = (parent: string, taskId: string, done?: (record: AttemptView) => boolean) =>
-      attempt(
-        `leaf ${taskId} of ${parent}`,
-        record => record.owner.parent === parent && record.owner.taskId === taskId,
-        done
-      )
     const outcome = (id: string): Promise<AttemptView> => {
       const delivered = outcomes.get(id)
       if (delivered !== undefined) return Promise.resolve(delivered)
@@ -201,7 +195,6 @@ export const openWorkFixture = async (name: string) => {
       call,
       records,
       attempt,
-      leaf,
       delegate,
       outcome,
       result,
