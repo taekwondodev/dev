@@ -105,12 +105,7 @@ const suites: Record<string, () => readonly Omit<Job, 'suite'>[]> = {
     'tests/work/work-extension-check.ts',
     'tests/work/work-extension-quiet-check.ts'
   ),
-  'web:check': files(
-    'tests/web/web-read-check.ts',
-    'tests/web/web-owner-rendering-check.ts',
-    'tests/web/web-owner-recovery-check.ts',
-    'tests/web/web-host-check.ts'
-  ),
+  'web:check': files('tests/web/web-read-check.ts', 'tests/web/web-host-check.ts'),
   'workspace:github': files('tests/workspace/workspace-github-reader-check.ts'),
 }
 

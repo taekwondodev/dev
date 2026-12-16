@@ -1,19 +1,15 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import type * as Duration from 'effect/Duration'
 import * as Effect from 'effect/Effect'
-import * as Scope from 'effect/Scope'
-import { makeBrowserProfileOwner, type BrowserProfileOptions } from '../../src/web/profile.ts'
-import { waitUntil } from '../wait.ts'
 import {
-  BrowserOwnerError,
-  makeOwnerBootstrap,
-  makeSessionRenderer,
-  type SessionRenderer,
-} from '../../src/web/browser-client.ts'
+  BrowserProfileError,
+  makeBrowserProfileOwner,
+  type BrowserProfileOptions,
+} from '../../src/web/profile.ts'
+import type { SessionRenderer } from '../../src/web/session-renderer.ts'
 
 const CHROME_UTC_2100 = 15_770_000_000_000_000n
 const COOKIE_SCHEMA = [
@@ -74,89 +70,25 @@ export const makeChromeSource = (
   }
   return { userData, cookiesPath, downloads, writeCookies }
 }
+
 export const chromeProcessesOn = (userDataDir: string): string[] =>
   execFileSync('ps', ['-axo', 'pid=,stat=,etime=,command='], { encoding: 'utf8' })
     .split('\n')
     .filter(line => line.includes(`--user-data-dir=${userDataDir}`))
+
 export const chromeRunningOn = (userDataDir: string): number =>
   chromeProcessesOn(userDataDir).length
-
-export const OWNER_ENTRY = new URL('./browser-owner-entry.ts', import.meta.url)
-export const FIXTURE_VARIABLE = 'DEV_WEB_FIXTURE'
-
-export interface OwnerFixture {
-  readonly sourceUserData?: string
-  readonly chromeExecutables?: readonly string[]
-  readonly chromeArguments?: readonly string[]
-  readonly browserIdleMs?: number
-  readonly firstClientGraceMs?: number
-  readonly emptyOwnerGraceMs?: number
-  readonly controlHandshakeTimeoutMs?: number
-  readonly shutdownGraceMs?: number
-  readonly descendantSettleMs?: number
-  readonly installationPath: string
-  readonly namespacePath: string
-  readonly allowSuffix: string
-  readonly blockedHosts: readonly string[]
-  readonly slowHosts: Readonly<Record<string, number>>
-  readonly hang?: boolean
-  readonly pidDirectory?: string
-  readonly processObservationBlock?: string
-}
-
-export const selectOwnerFixture = (fixture: OwnerFixture): void => {
-  process.env[FIXTURE_VARIABLE] = JSON.stringify(fixture)
-}
-
-export const ownerBootstrap = (
-  dataHome: string,
-  failures: string[] = [],
-  bootstrapBudget?: Duration.Duration
-) =>
-  makeOwnerBootstrap({
-    dataHome,
-    entry: OWNER_ENTRY,
-    onFailure: message => failures.push(message),
-    ...(bootstrapBudget === undefined ? {} : { bootstrapBudget }),
-  })
-
-export const openRenderer = (
-  dataHome: string,
-  scope: Scope.Closeable,
-  failures: string[] = [],
-  renderBudget?: Duration.Duration
-): Promise<SessionRenderer> =>
-  Effect.runPromise(
-    Scope.provide(scope)(
-      makeSessionRenderer({
-        dataHome,
-        ensureOwner: ownerBootstrap(dataHome, failures).ensure,
-        ...(renderBudget === undefined ? {} : { renderBudget }),
-      })
-    )
-  )
 
 export const staticOnlyRenderer: SessionRenderer = {
   render: () =>
     Effect.fail(
-      new BrowserOwnerError({
-        reason: 'unavailable',
-        message: 'This check composes no browser owner; rendering is unavailable.',
+      new BrowserProfileError({
+        reason: 'chrome-missing',
+        message: 'This check composes no browser renderer; rendering is unavailable.',
       })
     ),
   endSession: Effect.void,
 }
-
-export const ownerPublished = (dataHome: string): boolean =>
-  existsSync(join(dataHome, 'browser', 'owner.json'))
-
-export const ownerExited = (dataHome: string): Promise<boolean> =>
-  waitUntil(
-    `the browser owner of ${dataHome} to remove its locator and exit`,
-    () => ownerPublished(dataHome),
-    published => !published,
-    { attempts: 100, intervalMs: 100 }
-  )
 
 export const assertCopyReleased = async (
   profile: BrowserProfileOptions,

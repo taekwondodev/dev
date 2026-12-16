@@ -357,17 +357,6 @@ try {
   } finally {
     if (exclusiveHold.ok) addon.flockRelease(exclusiveHold.fd)
   }
-  const ownerBoot = spawnSync(process.execPath, [join(distDir, 'web-browser-owner.mjs')], {
-    encoding: 'utf8',
-    timeout: 15_000,
-  })
-  assert.notEqual(ownerBoot.status, 0, 'bundled web-browser-owner.mjs runs its main entrypoint')
-  assert.match(
-    ownerBoot.stderr,
-    /must be forked with an IPC channel/,
-    'bundled web-browser-owner.mjs executes serveBrowserOwner instead of exiting silently'
-  )
-
   const cliFixture = join(sandbox, 'cli-fallback')
   mkdirSync(join(cliFixture, 'src', 'launcher'), { recursive: true })
   mkdirSync(join(cliFixture, 'src', 'core'), { recursive: true })
@@ -438,26 +427,11 @@ try {
   for (const [webModule, forbidden] of [
     [
       './src/web/reader.ts',
-      ['browser-owner', 'browser.ts', 'profile.ts', 'node:sqlite', '@effect/platform-node'],
-    ],
-    [
-      './src/web/browser-client.ts',
-      ['browser-owner', 'browser.ts', 'profile.ts', 'node:sqlite', '@effect/platform-node'],
+      ['session-renderer', 'browser.ts', 'profile.ts', 'node:sqlite', '@effect/platform-node'],
     ],
     ['./src/web/profile-worker.ts', ['effect', '@effect/platform-node']],
     ['./src/web/extract-worker.ts', ['effect', '@effect/platform-node']],
-    [
-      './src/web/browser-owner.ts',
-      [
-        '@effect/platform-node/NodeServices',
-        'effect/process/ChildProcessSpawner',
-        'web/browser-admin.ts',
-      ],
-    ],
-    [
-      './src/web/browser-admin.ts',
-      ['web/browser.ts', 'web/browser-owner.ts', 'web/network.ts', 'node:http', 'node:https'],
-    ],
+    ['./src/web/profile.ts', ['web/browser.ts', 'web/network.ts', 'node:http', 'node:https']],
     [
       './src/launcher/cleanup-runtime.ts',
       [
@@ -468,7 +442,7 @@ try {
         'work/tool-schema.ts',
         'launcher/preferences.ts',
         'launcher/profiles.ts',
-        'web/browser-owner.ts',
+        'web/session-renderer.ts',
       ],
     ],
     [
@@ -483,7 +457,7 @@ try {
         'workspace/lifecycle.ts',
         'effect/DateTime',
         'effect/Duration',
-        'web/browser-owner.ts',
+        'web/session-renderer.ts',
       ],
     ],
     [
@@ -571,7 +545,7 @@ try {
   const kept = inherit({ ...base, NODE_COMPILE_CACHE: chosen })
   assert.equal(kept.child, kept.parent, 'a cache chosen by the user reaches the child unchanged')
   assert.deepEqual(kept.leaked, [chosen], 'a cache chosen by the user stays in the environment')
-  for (const entry of ['src/launcher/cleanup-runtime.ts', 'src/web/browser-owner.ts']) {
+  for (const entry of ['src/launcher/cleanup-runtime.ts']) {
     const started = spawnSync(
       process.execPath,
       [

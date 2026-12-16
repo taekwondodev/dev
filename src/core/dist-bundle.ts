@@ -7,7 +7,6 @@ export const LAUNCHER_ENTRY = RUNTIME_ENTRIES['launcher-runtime']
 const SPLIT_STANDALONE_ENTRIES = [
   ['workspace-worker', 'ww'],
   ['cleanup-runtime', 'cr'],
-  ['web-browser-owner', 'bo'],
 ] as const satisfies readonly (readonly [RuntimeEntryName, string])[]
 const FLAT_STANDALONE_ENTRY_NAMES = [
   'web-extract-worker',
