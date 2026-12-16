@@ -2,7 +2,6 @@ import { isAbsolute } from 'node:path'
 import * as Context from 'effect/Context'
 import type * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
-import type * as Stream from 'effect/Stream'
 
 export class RepositoryRoot extends Context.Service<
   RepositoryRoot,
@@ -434,7 +433,7 @@ export const AllocationReasonSchema = Schema.Literals([
 ])
 export type AllocationReason = typeof AllocationReasonSchema.Type
 
-export const SweepMomentSchema = Schema.Literals(['quit', 'allocation'])
+export const SweepMomentSchema = Schema.Literals(['quit'])
 export type SweepMoment = typeof SweepMomentSchema.Type
 
 export const WorkspaceRoleSchema = Schema.Literals(['pre-existing', 'branch', 'agent', 'detached'])
@@ -453,14 +452,12 @@ export const RetainedReasonSchema = Schema.Literals([
   'identity-unverifiable',
   'transition-unresolved',
   'release-review',
-  'excluded',
   'use-unknown',
   'use-abandoned',
   'use-live',
   'directory-missing',
   'residue-unreadable',
   'checkout-modified',
-  'skipped',
   'no-commits',
   'integration-unknown',
   'not-integrated',
@@ -497,7 +494,7 @@ export const TargetViewSchema = Schema.Struct({
 })
 export type TargetView = typeof TargetViewSchema.Type
 
-export const ReleaseDeciderSchema = Schema.Literals(['user', 'quit', 'allocation', 'admission'])
+export const ReleaseDeciderSchema = Schema.Literals(['user', 'quit', 'admission'])
 export type ReleaseDecider = typeof ReleaseDeciderSchema.Type
 
 export const WorkspaceAssessmentSchema = Schema.Struct({
@@ -557,7 +554,6 @@ export const SweepOutcomeSchema = Schema.Literals([
   'released',
   'retained',
   'review-required',
-  'skipped',
 ])
 export type SweepOutcome = typeof SweepOutcomeSchema.Type
 export const SweepRowSchema = Schema.Union([
@@ -623,7 +619,6 @@ export interface WorkspaceAttachment {
 
   handoff(transition: WorkspaceHandoff, replace: HostReplace): Effect.Effect<void, WorkspaceError>
   readonly canContinue: Effect.Effect<void, WorkspaceError>
-  readonly sweeps: Stream.Stream<SweepReceipt>
   readonly close: Effect.Effect<void, WorkspaceError>
 }
 

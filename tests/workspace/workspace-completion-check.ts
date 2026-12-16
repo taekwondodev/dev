@@ -183,12 +183,6 @@ const rows: readonly Row[] = [
     role: 'pre-existing',
   },
   {
-    name: 'the clean main checkout at allocation',
-    facts: checkout({ moment: 'allocation' }),
-    expected: 'retained:skipped',
-    role: 'pre-existing',
-  },
-  {
     name: 'a branch worktree at its base with dirty edits',
     facts: managed({
       allocation: 'checkout-contention',
@@ -372,17 +366,11 @@ const precedence: readonly Row[] = [
   },
   {
     name: 'an engine-recorded unknown or review-required release',
-    facts: managed({ releaseReview: true, excluded: true }),
-    expected: 'retained:release-review',
-    role: 'agent',
-  },
-  {
-    name: "the allocating conversation's own workspace",
     facts: managed({
-      excluded: true,
+      releaseReview: true,
       uses: { unknown: 0, abandoned: 0, live: 1, conversations: 0 },
     }),
-    expected: 'retained:excluded',
+    expected: 'retained:release-review',
     role: 'agent',
   },
   {
@@ -444,7 +432,7 @@ await claim(
   }
 )
 await claim(
-  'the first matching rule wins: identity, transition, engine-recorded release, exclusion and uses retain before any finished rule',
+  'the first matching rule wins: identity, transition, engine-recorded release and uses retain before any finished rule',
   () => {
     for (const row of precedence) {
       const verdict = decideCompletion(row.facts)

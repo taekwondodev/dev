@@ -740,7 +740,7 @@ try {
       const authority = new WorkspaceAuthority(root)
       git(['worktree', 'lock', child.checkout], siblingRepo)
       try {
-        checkTask(authority, taskId, { github: reader })
+        await checkTask(authority, taskId, { github: reader })
         assert.ok(searched.includes(head), 'the live sibling supplies its own HEAD')
         const faulty = await openLifecycle({
           root,
@@ -756,7 +756,7 @@ try {
         assert.equal(resultOf(results, sibling.workspaceId).outcome, 'removed')
         assert.equal(resultOf(results, child.workspaceId).outcome, 'failed')
         searched.length = 0
-        checkTask(authority, taskId, { github: reader })
+        await checkTask(authority, taskId, { github: reader })
         assert.ok(
           searched.includes(head),
           'the confirmed removal still supplies the sibling HEAD to the PR search'

@@ -477,7 +477,6 @@ const makeAttachment = (
         rules.handoff(transition, target => Effect.runPromise(Effect.orDie(replace(target))))
       ),
     canContinue: Effect.void,
-    sweeps: Stream.empty,
     close: Effect.sync(() => {
       timeline.push({ kind: 'attachment-closed', workspaceId: attached.workspaceId })
     }),

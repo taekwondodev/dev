@@ -129,5 +129,4 @@ export const verdictLabel = (verdict: CompletionVerdict): string =>
 
 export const SWEEP_MOMENT_TEXT: Record<SweepMoment, string> = {
   quit: 'at quit',
-  allocation: 'before creating a worktree',
 }

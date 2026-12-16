@@ -15,7 +15,10 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { createGitObservationCache, readPreExistingResidue } from '../../src/workspace/evidence.ts'
+import {
+  createGitObservationCache,
+  readPreExistingResidueAsync,
+} from '../../src/workspace/evidence.ts'
 import {
   canonicalGitWorkspace,
   checkoutHead,
@@ -444,7 +447,7 @@ try {
               .split('\n')
               .filter(line => line.includes(' status '))
           : []
-        const residue = readPreExistingResidue(featureRepo, branchWs.commonPath)
+        const residue = await readPreExistingResidueAsync(featureRepo, branchWs.commonPath)
         assert.deepEqual(residue.tracked, [{ path: 'nested/dir/a.txt', kind: 'changed' }])
         assert.deepEqual([...residue.untracked].toSorted(), [
           'partial/keep.txt',
@@ -470,8 +473,8 @@ try {
           '--cacheinfo',
           `160000,${submoduleHead},tracked-sub`
         )
-        assert.throws(
-          () => readPreExistingResidue(featureRepo, branchWs.commonPath),
+        await assert.rejects(
+          () => readPreExistingResidueAsync(featureRepo, branchWs.commonPath),
           /Cannot inspect tracked entry tracked-sub: nested-repository/
         )
         runSystemGit(featureRepo, 'reset', '--quiet', 'HEAD', '--', 'tracked-sub')
@@ -481,7 +484,10 @@ try {
         writeFileSync(join(lockedIgnoredDir, 'secret.bin'), 'x\n')
         chmodSync(lockedIgnoredDir, 0o000)
         try {
-          const withLockedIgnored = readPreExistingResidue(featureRepo, branchWs.commonPath)
+          const withLockedIgnored = await readPreExistingResidueAsync(
+            featureRepo,
+            branchWs.commonPath
+          )
           assert.deepEqual(withLockedIgnored.tracked, [
             { path: 'nested/dir/a.txt', kind: 'changed' },
           ])
@@ -495,8 +501,8 @@ try {
         writeFileSync(join(outsideDir, 'a.txt'), 'external\n')
         rmSync(join(featureRepo, 'nested', 'dir'), { recursive: true })
         symlinkSync(outsideDir, join(featureRepo, 'nested', 'dir'))
-        assert.throws(
-          () => readPreExistingResidue(featureRepo, branchWs.commonPath),
+        await assert.rejects(
+          () => readPreExistingResidueAsync(featureRepo, branchWs.commonPath),
           /Cannot inspect tracked entry/
         )
         rmSync(join(featureRepo, 'nested', 'dir'))

@@ -52,7 +52,6 @@ export const RETAINED: Record<
     actions: taskId => [DO_NOT_RETRY, clear(taskId)],
   },
   'release-review': { sweep: 'review-required', actions: taskId => [clear(taskId)] },
-  excluded: { sweep: 'skipped', actions: () => [] },
   'use-unknown': { sweep: 'retained', actions: () => [] },
   'use-abandoned': { sweep: 'retained', actions: () => [] },
   'use-live': { sweep: 'retained', actions: () => [] },
@@ -69,7 +68,6 @@ export const RETAINED: Record<
       ),
     ],
   },
-  skipped: { sweep: 'skipped', actions: () => [] },
   'no-commits': { sweep: 'retained', actions: () => DELIVER },
   'integration-unknown': {
     sweep: 'retained',
@@ -102,7 +100,6 @@ export interface CompletionFacts {
   readonly identity: 'verified' | 'absent' | 'unverifiable'
   readonly transitionUnresolved: boolean
   readonly releaseReview: boolean
-  readonly excluded: boolean
   readonly uses: {
     readonly unknown: number
     readonly abandoned: number
@@ -211,8 +208,6 @@ export const decideCompletion = (facts: CompletionFacts): CompletionVerdict => {
       'release-review',
       'An earlier release did not finish; dev workspace release completes it.'
     )
-  if (facts.excluded)
-    return retain('excluded', 'The conversation creating a worktree uses this checkout.')
   if (facts.uses.unknown > 0)
     return retain('use-unknown', `Dev cannot confirm ${facts.uses.unknown} operations stopped.`)
   if (facts.uses.abandoned > 0)
@@ -235,8 +230,6 @@ export const decideCompletion = (facts: CompletionFacts): CompletionVerdict => {
         'checkout-modified',
         `The checkout has ${facts.residue.tracked} tracked change(s) and ${facts.residue.untracked} untracked file(s). Dev only frees clean checkouts automatically.`
       )
-    if (facts.moment === 'allocation')
-      return retain('skipped', 'Dev frees clean pre-existing checkouts at quit.')
     return finish('clean-checkout', 'Clean checkout; free for other work. Files and commits stay.')
   }
 

@@ -245,11 +245,6 @@ const BindingsMessageSchema = Schema.Struct({
   type: Schema.Literal('bindings'),
   updates: Schema.Array(BindingUpdateSchema),
 })
-const SweepReceiptMessageSchema = Schema.Struct({
-  type: Schema.Literal('sweep-receipt'),
-  attachmentId: AttachmentId,
-  receipt: SweepReceiptSchema,
-})
 const CallbackResultSchema = Schema.Struct({
   type: Schema.Literal('callback-result'),
   id: CallbackId,
@@ -263,7 +258,6 @@ export const WorkspaceWorkerMessageSchema = Schema.Union([
   StartupFailureSchema,
   HostCallbackSchema,
   BindingsMessageSchema,
-  SweepReceiptMessageSchema,
   WorkspaceRpcResponseSchema,
 ])
 const WorkspaceWorkerDataSchema = Schema.Struct({

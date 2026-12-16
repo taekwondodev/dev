@@ -680,21 +680,21 @@ try {
         compare: () => offline('compare'),
       }
       const authority = new WorkspaceAuthority(root)
-      const targetOf = () =>
-        checkTask(authority, taskOf(write), { github: counting }).find(
+      const targetOf = async () =>
+        (await checkTask(authority, taskOf(write), { github: counting })).find(
           item => item.workspaceId === lazy.workspaceId
         )?.target.source
       try {
-        assert.equal(targetOf(), 'not-assessed', 'a worktree in use is not assessed')
+        assert.equal(await targetOf(), 'not-assessed', 'a worktree in use is not assessed')
         await owner.close()
-        assert.equal(targetOf(), 'not-needed', 'a clean worktree at its base needs no target')
+        assert.equal(await targetOf(), 'not-needed', 'a clean worktree at its base needs no target')
         assert.equal(
           calls.length,
           0,
           `neither state asked the provider anything: ${calls.join(', ')}`
         )
         writeFileSync(join(lazy.checkout, 'tracked.txt'), 'undelivered edit\n')
-        assert.equal(targetOf(), 'origin-github')
+        assert.equal(await targetOf(), 'origin-github')
         assert.ok(calls.includes('defaultBranch owner/lazy'), JSON.stringify(calls))
       } finally {
         authority.close()
@@ -727,19 +727,21 @@ try {
         }),
       }
       const authority = new WorkspaceAuthority(root)
-      const assessment = () => {
-        const view = checkTask(authority, owner.taskId, {
-          github: reader,
-        }).find(item => item.workspaceId === child.workspaceId)
+      const assessment = async () => {
+        const view = (
+          await checkTask(authority, owner.taskId, {
+            github: reader,
+          })
+        ).find(item => item.workspaceId === child.workspaceId)
         assert.ok(view !== undefined)
         return view
       }
       try {
-        const before = assessment().completion
+        const before = (await assessment()).completion
         assert.ok(before.kind === 'retained')
         assert.equal(before.retained, 'not-integrated')
         rmSync(sibling.checkout, { recursive: true, force: true })
-        const view = assessment()
+        const view = await assessment()
         assert.ok(view.completion.kind === 'retained')
         assert.equal(view.completion.retained, 'integration-unknown')
         assert.ok(view.completion.reason.includes(sibling.workspaceId), view.completion.reason)
@@ -940,7 +942,7 @@ try {
   )
 
   await claim(
-    "before a managed allocation the sweep skips clean pre-existing checkouts and the caller's own workspace, removes another finished worktree, and delivers one receipt to the allocating attachment",
+    'allocating a managed worktree runs no sweep on the allocation path; finished worktrees wait for quit sweep',
     async () => {
       const exclusionCheckout = userCheckout('exclusion')
       const exclusionOwner = await reserve(exclusionCheckout)
@@ -964,35 +966,23 @@ try {
         },
       })
       const allocated = ready(await caller.authorize({ kind: 'delegated-write' }))
-      const closing = caller.close()
-      const receipts = await Effect.runPromise(Stream.runCollect(caller.effect.sweeps))
-      await closing
-      assert.equal(receipts.length, 1, 'one receipt reached the allocating attachment')
-      const [receipt] = receipts
-      assert.ok(receipt !== undefined)
-      assert.equal(receipt.moment, 'allocation')
-      const skipped = rowOf(receipt, own.workspaceId)
-      assert.deepEqual(
-        [skipped.outcome, verdictName(skipped.verdict)],
-        ['skipped', 'retained:excluded']
-      )
+      await caller.close()
       assert.ok(existsSync(own.checkout))
-      const clean = rowOf(receipt, exclusionOwner.write.workspaceId)
-      assert.deepEqual([clean.outcome, verdictName(clean.verdict)], ['skipped', 'retained:skipped'])
+      assert.ok(existsSync(other.checkout), 'allocation does not sweep finished worktrees')
       assert.ok((await reservedTasks()).includes(exclusionOwner.taskId))
-      const removed = rowOf(receipt, other.workspaceId)
-      assert.deepEqual([removed.outcome, verdictName(removed.verdict)], ['removed', 'nothing-left'])
-      assert.equal(existsSync(other.checkout), false)
       assert.ok(existsSync(allocated.checkout), 'the allocation itself succeeded')
       git(['checkout', '--quiet', '--', 'tracked.txt'], own.checkout)
 
       const quit = await sweepAtQuit(own.workspaceId)
       assert.deepEqual(
-        [own.workspaceId, allocated.workspaceId, exclusionOwner.write.workspaceId].map(
-          workspaceId => rowOf(quit, workspaceId).outcome
-        ),
-        ['removed', 'removed', 'released'],
-        'once the caller has quit, its workspaces are finished and swept'
+        [
+          own.workspaceId,
+          allocated.workspaceId,
+          other.workspaceId,
+          exclusionOwner.write.workspaceId,
+        ].map(workspaceId => rowOf(quit, workspaceId).outcome),
+        ['removed', 'removed', 'removed', 'released'],
+        'quit sweep removes every finished worktree and releases clean checkouts'
       )
     }
   )
@@ -1040,7 +1030,7 @@ try {
         process.env.PATH = `${gitShimDir}:${savedPath}`
 
         clearGitLog()
-        const [cleanView] = checkTask(authority, cleanOwner.taskId, readers)
+        const [cleanView] = await checkTask(authority, cleanOwner.taskId, readers)
         assert.ok(cleanView !== undefined)
         assert.equal(verdictName(cleanView.completion), 'clean-checkout')
         assert.ok(
@@ -1090,7 +1080,7 @@ try {
         writeFileSync(join(preRepo, 'untracked.txt'), 'dirty\n')
         process.env.PATH = `${gitShimDir}:${savedPath}`
 
-        const [dirtyView] = checkTask(authority, dirtyPreOwner.taskId, readers)
+        const [dirtyView] = await checkTask(authority, dirtyPreOwner.taskId, readers)
         assert.ok(dirtyView !== undefined)
         assert.equal(verdictName(dirtyView.completion), 'retained:checkout-modified')
         assert.ok(
@@ -1168,7 +1158,7 @@ try {
         })
         process.env.PATH = `${gitShimDir}:${savedPath}`
         clearGitLog()
-        const [reviewView] = checkTask(authority, livePreOwner.taskId, readers)
+        const [reviewView] = await checkTask(authority, livePreOwner.taskId, readers)
         assert.ok(reviewView !== undefined)
         assert.equal(verdictName(reviewView.completion), 'retained:release-review')
         assert.equal(statusCalls().length, 0, 'release-review check skips git status')

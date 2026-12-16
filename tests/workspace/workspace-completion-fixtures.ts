@@ -8,7 +8,6 @@ export const managedFacts = (overrides: Partial<CompletionFacts> = {}): Completi
   identity: 'verified',
   transitionUnresolved: false,
   releaseReview: false,
-  excluded: false,
   uses: { unknown: 0, abandoned: 0, live: 0, conversations: 0 },
   attemptsQuiescent: true,
   branch: undefined,

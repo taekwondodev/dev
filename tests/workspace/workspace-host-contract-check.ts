@@ -126,47 +126,9 @@ const refused = new WorkspaceError({
   message: 'not used by this check',
 })
 let admissionFailure = refused
-const receipt: SweepReceipt = makeFixtureReceipt({
-  moment: 'allocation',
-  rows: [
-    {
-      descriptor: swept,
-      outcome: 'removed',
-      verdict: {
-        kind: 'finished',
-        role: 'agent',
-        rule: 'agent-delivered',
-        reason: 'fixture pull request descends from the base',
-      },
-      reason:
-        'The managed worktree, its Git registration and its reservation were verified removed.',
-    },
-  ],
-})
-const unchanged: SweepReceipt = makeFixtureReceipt({
-  moment: 'allocation',
-  rows: [
-    {
-      descriptor: current,
-      outcome: 'skipped',
-      verdict: {
-        kind: 'retained',
-        role: 'pre-existing',
-        retained: 'excluded',
-        reason: 'The conversation allocating a worktree is working in it.',
-      },
-      reason: 'The conversation allocating a worktree is working in it.',
-    },
-  ],
-})
-const receipts = await Effect.runPromise(Queue.make<SweepReceipt, Cause.Done>())
 const authorized: string[] = []
 const refuseAdmission: WorkspaceAttachment['authorize'] = operation => {
   authorized.push(operation.kind)
-  if (operation.kind === 'write') {
-    Queue.offerUnsafe(receipts, receipt)
-    Queue.offerUnsafe(receipts, unchanged)
-  }
   return Effect.fail(admissionFailure)
 }
 const attachment: WorkspaceAttachment = {
@@ -182,7 +144,6 @@ const attachment: WorkspaceAttachment = {
   reportExecution: () => Effect.succeed({}),
   handoff: () => Effect.void,
   canContinue: Effect.void,
-  sweeps: Stream.fromQueue(receipts),
   close: Effect.void,
 }
 const lifecycle: WorkspaceLifecycle = {
@@ -321,54 +282,6 @@ try {
       assert.deepEqual(displayed().slice(before), [
         "Release runs only from a terminal. Once nothing that ended sessions started still works in this repository's pre-existing checkouts, the user may run dev workspace release pre-existing in this repository, which clears the records of ended sessions in all its pre-existing checkouts that no task keeps and keeps their files.",
       ])
-    }
-  )
-  await claim(
-    'sweep receipts the authority delivers while a work tool admission allocates reach the model only when they change something, and the TUI receives every receipt with its facts',
-    async () => {
-      const before = displayed().length
-      await runtime.session.prompt('start the fixture work')
-      const shown = displayed().slice(before)
-      assert.deepEqual(
-        shown,
-        [
-          `Automatic cleanup before creating a worktree: ${JSON.stringify([
-            {
-              taskId: swept.taskId,
-              workspaceId: swept.workspaceId,
-              path: swept.path,
-              result: 'removed',
-            },
-          ])}`,
-        ],
-        'the model reads the removed workspace without the verdict or the skipped row'
-      )
-      const entries = runtime.session.sessionManager.getEntries()
-      assert.deepEqual(
-        entries.flatMap(entry =>
-          entry.type === 'custom_message' &&
-          entry.customType === 'dev/workspace' &&
-          entry.details !== undefined
-            ? [entry.details]
-            : []
-        ),
-        [{ kind: 'sweep', receipt }]
-      )
-      assert.deepEqual(
-        entries.flatMap(entry =>
-          entry.type === 'custom' && entry.customType === 'dev/workspace-receipt'
-            ? [entry.data]
-            : []
-        ),
-        [{ kind: 'sweep', receipt: unchanged }],
-        'a receipt that changes nothing is a session entry outside the model context'
-      )
-      const context = JSON.stringify(runtime.session.sessionManager.buildSessionContext().messages)
-      assert.ok(context.includes(swept.workspaceId), 'the changed receipt is in the model context')
-      assert.ok(
-        !context.includes('The conversation allocating a worktree is working in it.'),
-        'the unchanged receipt is not'
-      )
     }
   )
   await claim(

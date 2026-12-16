@@ -37,7 +37,6 @@ import {
   remoteUrl,
   remoteUrls,
   resolveLocalRef,
-  worktreeStatus,
   worktreeStatusAsync,
   type Ancestry,
   type TrackedChange,
@@ -662,20 +661,6 @@ const inspectTrackedIndex = (
   return trackedFiles
 }
 
-export const readPreExistingResidue = (
-  checkout: string,
-  commonPath?: string,
-  context?: IndexReadContext
-): CheckoutResidue => {
-  const device = observeDevice(checkout)
-  inspectTrackedIndex(checkout, device, commonPath, context)
-  const status = worktreeStatus(checkout, { includeIgnored: false })
-  return {
-    tracked: status.tracked,
-    untracked: status.untracked,
-  }
-}
-
 export const readPreExistingResidueAsync = async (
   checkout: string,
   commonPath?: string,
@@ -687,29 +672,6 @@ export const readPreExistingResidueAsync = async (
   return {
     tracked: status.tracked,
     untracked: status.untracked,
-  }
-}
-
-export const readInventory = (
-  checkout: string,
-  head: string | undefined,
-  commonPath?: string,
-  context?: IndexReadContext
-): Inventory => {
-  const device = observeDevice(checkout)
-  const trackedFiles = inspectTrackedIndex(checkout, device, commonPath, context)
-  const status = worktreeStatus(checkout)
-  const files = [
-    ...inspectBatchInventoryFiles(checkout, device, status.untracked, false),
-    ...inspectBatchInventoryFiles(checkout, device, status.ignored, true),
-  ]
-  return {
-    head,
-    tracked: status.tracked,
-    trackedFiles,
-    files,
-    untracked: status.untracked,
-    ignored: status.ignored.length,
   }
 }
 
@@ -1361,7 +1323,7 @@ export const integrationFacts = (
     if (seed === 'sibling' && commit !== undefined)
       siblingSeeds.set(number, [...(siblingSeeds.get(number) ?? []), commit])
   }
-  const unknown: string[] = [...input.siblings.unknown]
+  const unknown: string[] = completionRole === 'branch' ? [] : [...input.siblings.unknown]
   const evalContainsHead = (bound: Extract<Binding, { readonly kind: 'bound' }>): Proof =>
     skipUnusedProofs === true && completionRole === 'agent'
       ? NOT_REQUIRED_AGENT
@@ -1438,11 +1400,16 @@ export const integrationFacts = (
       evaluatedOverride = { number: target.pullRequest, binding: bound }
     }
   }
-  const seeds: readonly (readonly [PullRequestSeed, string])[] = [
-    ...(head === undefined ? [] : [['head', head] as const]),
-    ...(base === undefined ? [] : [['base', base] as const]),
-    ...input.siblings.heads.map(sibling => ['sibling', sibling] as const),
-  ]
+  const seeds: readonly (readonly [PullRequestSeed, string])[] =
+    completionRole === 'branch'
+      ? head === undefined
+        ? []
+        : [['head', head] as const]
+      : [
+          ...(head === undefined ? [] : [['head', head] as const]),
+          ...(base === undefined ? [] : [['base', base] as const]),
+          ...input.siblings.heads.map(sibling => ['sibling', sibling] as const),
+        ]
   for (const [seed, commit] of seeds) {
     const numbers = reader.mergedPullRequestsForCommit(target.repository, commit)
     if (isUnavailable(numbers)) {

@@ -26,7 +26,6 @@ import {
   notDoneWhileBlocked,
   reportText,
   SWITCH_REQUESTED,
-  sweepText,
   switchNotRequested,
 } from '../src/workspace/model-text.ts'
 import { clear, RETAINED } from '../src/workspace/completion.ts'
@@ -347,30 +346,6 @@ await claim(
             },
           ],
         }).replace(/^[^{[]+/, '')
-      ),
-      JSON.parse(
-        (
-          sweepText({
-            moment: 'allocation',
-            rows: [
-              {
-                kind: 'workspace',
-                taskId: OPERATION_ID,
-                workspaceId: OPERATION_ID,
-                path: '/repo',
-                origin: 'managed',
-                verdict: {
-                  kind: 'finished',
-                  role: 'branch',
-                  rule: 'clean-checkout',
-                  reason: 'clean',
-                },
-                outcome: 'released',
-                reason: 'clean',
-              },
-            ],
-          }) ?? ''
-        ).replace(/^[^{[]+/, '')
       ),
     ]
     const leaked = sampleJson

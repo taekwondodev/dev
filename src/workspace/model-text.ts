@@ -3,13 +3,10 @@ import {
   checkoutUseStage,
   describedHead,
   pendingOperationText,
-  SWEEP_MOMENT_TEXT,
   verdictLabel,
   type WorkspaceReport,
 } from './labels.ts'
 import type {
-  SweepReceipt,
-  SweepRow,
   WorkspaceAssessment,
   WorkspaceHead,
   WorkspaceId,
@@ -18,7 +15,6 @@ import type {
 
 export const WORKSPACE_MESSAGE = 'dev/workspace'
 export const HANDOFF_MESSAGE = 'dev/workspace-switch'
-export const RECEIPT_ENTRY = 'dev/workspace-receipt'
 export const REFUSAL_ENTRY = 'dev/workspace-refusal'
 
 export type SwitchRequest = 'requested' | 'closing' | 'mismatch' | 'unresolved' | 'changed' | 'busy'
@@ -94,11 +90,6 @@ export const notDoneWhileBlocked = (state: BlockedConversation, notDone: string)
 
 export const SWITCH_REQUESTED =
   'Dev requested a checkout switch and reports where this conversation works if it completes.'
-
-export interface SweepDetails {
-  readonly kind: 'sweep'
-  readonly receipt: SweepReceipt
-}
 
 export interface RefusalDetails {
   readonly kind: 'refusal'
@@ -200,53 +191,4 @@ export const reportText = (report: WorkspaceReport): string => {
         checkouts: report.assessments.map(assessmentObject),
       })}`
   }
-}
-
-const changesSomething = (row: SweepRow): boolean => {
-  switch (row.kind) {
-    case 'workspace':
-      return row.outcome !== 'retained' && row.outcome !== 'skipped'
-    case 'task-deferred':
-      return false
-    case 'task-artifacts':
-    case 'task-failure':
-    case 'sweep-failure':
-      return true
-  }
-}
-
-const sweepRowObject = (row: SweepRow): ModelObject => {
-  switch (row.kind) {
-    case 'workspace':
-      return present([
-        ['taskId', row.taskId],
-        ['workspaceId', row.workspaceId],
-        ['path', row.path],
-        ['result', row.outcome],
-        ['reason', row.outcome === 'review-required' ? row.reason : undefined],
-      ])
-    case 'task-artifacts':
-      return present([
-        ['taskId', row.taskId],
-        ['artifacts', row.path],
-        ['result', row.outcome],
-        ['reason', row.outcome === 'review-required' ? row.reason : undefined],
-      ])
-    case 'task-failure':
-      return {
-        taskId: row.taskId,
-        result: 'review-required',
-        reason: row.reason,
-      }
-    case 'task-deferred':
-      return { taskId: row.taskId, result: 'deferred' }
-    case 'sweep-failure':
-      return { result: 'review-required', reason: row.reason }
-  }
-}
-
-export const sweepText = (receipt: SweepReceipt): string | undefined => {
-  const rows = receipt.rows.filter(changesSomething)
-  if (rows.length === 0) return undefined
-  return `Automatic cleanup ${SWEEP_MOMENT_TEXT[receipt.moment]}: ${JSON.stringify(rows.map(sweepRowObject))}`
 }

@@ -5,7 +5,6 @@ import {
   allocateDelegatedWorkspace,
   isolateContendedWriter,
   isolateLeadWorkspace,
-  type AllocationSweep,
 } from './allocation.ts'
 import {
   toGrant,
@@ -274,10 +273,9 @@ const authorizeHeld = <Reply extends PausedAuthorization>(
   authority: WorkspaceAuthority,
   attachment: AttachmentHandle,
   operation: WorkspaceOperation,
-  sweep: AllocationSweep,
   onHeld: OnHeldCheckout<Reply>
 ): AdmittedOperation<WorkspaceAuthorization | Reply> => {
-  const admitted = admit(authority, attachment, operation, sweep, onHeld)
+  const admitted = admit(authority, attachment, operation, onHeld)
   const { authorization } = admitted
   if (authorization.kind !== 'ready') return { authorization }
   claimGrant(attachment, authorization.grant)
@@ -289,9 +287,8 @@ const authorizeHeld = <Reply extends PausedAuthorization>(
 export const authorizeOperation = (
   authority: WorkspaceAuthority,
   attachment: AttachmentHandle,
-  operation: WorkspaceOperation,
-  sweep: AllocationSweep
-): AdmittedOperation => authorizeHeld(authority, attachment, operation, sweep, isolateFromHolder)
+  operation: WorkspaceOperation
+): AdmittedOperation => authorizeHeld(authority, attachment, operation, isolateFromHolder)
 
 const resumableHolderUses = (
   authority: WorkspaceAuthority,
@@ -350,10 +347,9 @@ export const authorizeWriter = (
   authority: WorkspaceAuthority,
   attachment: AttachmentHandle,
   operation: WriteOperation,
-  decision: PausedTaskDecision,
-  sweep: AllocationSweep
+  decision: PausedTaskDecision
 ): AdmittedOperation<WriterAdmission> =>
-  authorizeHeld(authority, attachment, operation, sweep, (source, holder) => {
+  authorizeHeld(authority, attachment, operation, (source, holder) => {
     const uses = resumableHolderUses(authority, attachment.state, source)
     if (uses === undefined) return { kind: 'isolate' }
     if (joins(decision, holder)) return { kind: 'join' }
@@ -366,8 +362,7 @@ export const authorizeWriter = (
 export const isolateWorkspace = (
   authority: WorkspaceAuthority,
   attachment: AttachmentHandle,
-  target: IsolateTarget | undefined,
-  sweep: AllocationSweep
+  target: IsolateTarget | undefined
 ): IsolateResult => {
   assertAdmitting(authority, attachment)
   const identity = currentSourceIdentity(authority, attachment.state)
@@ -383,8 +378,7 @@ export const isolateWorkspace = (
     attachment.state,
     { ...identity, git },
     identity.binding.taskId ?? newId(),
-    target,
-    sweep
+    target
   )
 }
 
@@ -430,7 +424,6 @@ const admit = <Reply>(
   authority: WorkspaceAuthority,
   attachment: AttachmentHandle,
   operation: WorkspaceOperation,
-  sweep: AllocationSweep,
   onHeld: OnHeldCheckout<Reply>
 ): {
   readonly authorization: WorkspaceAuthorization | Reply
@@ -494,7 +487,7 @@ const admit = <Reply>(
   }
   const source = currentSource(authority, attachment.state)
   return {
-    authorization: admitFrom(authority, attachment, operation, source, sweep, onHeld),
+    authorization: admitFrom(authority, attachment, operation, source, onHeld),
     source,
   }
 }
@@ -504,7 +497,6 @@ const admitFrom = <Reply>(
   attachment: AttachmentHandle,
   operation: OrdinaryOperation,
   source: CurrentSource,
-  sweep: AllocationSweep,
   onHeld: OnHeldCheckout<Reply>
 ): WorkspaceAuthorization | Reply => {
   const { state } = attachment
@@ -519,15 +511,14 @@ const admitFrom = <Reply>(
     return reserveForeignWriter(authority, state, foreign, cwd)
   }
   if (!isWithin(source.workspace.path, cwd))
-    return authorizeForeign(authority, state, operation, source.binding.revision, cwd, sweep)
+    return authorizeForeign(authority, state, operation, source.binding.revision, cwd)
   if (operation.kind === 'delegated-write')
     return allocateDelegatedWorkspace(
       authority,
       state,
       source,
       source.binding.taskId ?? newId(),
-      operation.execution,
-      sweep
+      operation.execution
     )
   const reservation = inDb(authority, source.repo, db => getReservation(db, source.workspace.id))
   const writers = foreignWriters(state, source.workspace.id)
@@ -550,7 +541,7 @@ const admitFrom = <Reply>(
   const isolate = (taskId: WorkspaceId): WorkspaceAuthorization =>
     unborn
       ? refuseWithoutCommits(source.workspace.path, reservation?.taskId)
-      : isolateContendedWriter(authority, state, source, taskId, sweep)
+      : isolateContendedWriter(authority, state, source, taskId)
   if (takeover !== undefined && !unborn) return isolate(boundTaskId ?? newId())
   if (inDb(authority, source.repo, writers)) {
     if (ownTaskContended)
@@ -802,8 +793,7 @@ const authorizeForeign = (
   state: ConversationState,
   operation: Extract<WorkspaceOperation, { readonly kind: 'read' | 'write' | 'delegated-write' }>,
   bindingRevision: number,
-  cwd: string,
-  sweep: AllocationSweep
+  cwd: string
 ): WorkspaceAuthorization => {
   if (
     operation.kind === 'write' ||
@@ -825,8 +815,7 @@ const authorizeForeign = (
     state,
     source,
     taskId ?? newId(),
-    operation.execution,
-    sweep
+    operation.execution
   )
   if (allocated.kind === 'ready' && allocated.grant.taskId !== undefined)
     state.foreignTasks.set(source.workspace.id, allocated.grant.taskId)

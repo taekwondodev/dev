@@ -53,7 +53,6 @@ const withReport = (
   isolate: target => base.isolate(target),
   handoff: (transition, replace) => base.handoff(transition, replace),
   canContinue: base.canContinue,
-  sweeps: base.sweeps,
   close: base.close,
   reportExecution,
 })

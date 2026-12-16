@@ -9,7 +9,6 @@ import * as Predicate from 'effect/Predicate'
 import * as Schema from 'effect/Schema'
 import type * as Scope from 'effect/Scope'
 import * as Semaphore from 'effect/Semaphore'
-import * as Stream from 'effect/Stream'
 import {
   closeSync,
   constants,
@@ -45,13 +44,10 @@ import {
   blockedByMismatch,
   type BlockedConversation,
   notDoneWhileBlocked,
-  RECEIPT_ENTRY,
   REFUSAL_ENTRY,
   reportText,
-  sweepText,
   WORKSPACE_MESSAGE,
   type RefusalDetails,
-  type SweepDetails,
   type SwitchDetails,
   SWITCH_REQUESTED,
   switchNotRequested,
@@ -64,7 +60,6 @@ import {
   type WorkspaceId,
   type ScopedContinuation,
   type ScopedOutcome,
-  type SweepReceipt,
   type WorkspaceAttachment,
   type WorkspaceBinding,
   type BoundConversation,
@@ -764,34 +759,6 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
   const runDeferred = (effect: Effect.Effect<void>) =>
     runInBackground(Effect.yieldNow.pipe(Effect.andThen(effect)))
 
-  const showSweep = Effect.fnUntraced(function* (receipt: SweepReceipt) {
-    const api = currentApi
-    if (api === undefined || !currentContext?.hasUI) {
-      const { formatSweepReceipt } = yield* loadCommand()
-      process.stderr.write(`${formatSweepReceipt(receipt)}\n`)
-      return
-    }
-    const details: SweepDetails = { kind: 'sweep', receipt }
-    const content = sweepText(receipt)
-    const sent = yield* Effect.try({
-      try: () => {
-        if (content === undefined) api.appendEntry(RECEIPT_ENTRY, details)
-        else
-          api.sendMessage(
-            { customType: WORKSPACE_MESSAGE, content, display: true, details },
-            { triggerTurn: false }
-          )
-      },
-      catch: () => 'failed' as const,
-    }).pipe(
-      Effect.as(true),
-      Effect.orElseSucceed(() => false)
-    )
-    if (!sent) {
-      const { formatSweepReceipt } = yield* loadCommand()
-      process.stderr.write(`${formatSweepReceipt(receipt)}\n`)
-    }
-  })
   const showRefusal = (refusal: RefusalDetails): void => {
     const plain = `Dev could not verify checkout access: ${refusal.reason}. ${refusal.endedTurn ? 'The turn ended' : 'The command did not run'}; ${refusal.next}`
     if (currentApi === undefined || !currentContext?.hasUI) {
@@ -804,13 +771,6 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
       process.stderr.write(`${plain}\n`)
     }
   }
-  const followedSweeps = new WeakSet<WorkspaceAttachment>()
-  const followSweeps = (attachment: WorkspaceAttachment): void => {
-    if (followedSweeps.has(attachment)) return
-    followedSweeps.add(attachment)
-    runInBackground(Stream.runForEach(attachment.sweeps, showSweep))
-  }
-  followSweeps(options.attachment)
 
   const closeAttachmentOnce = (attachment: WorkspaceAttachment) =>
     Effect.suspend(() => {
@@ -1599,7 +1559,6 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
         ...(selection === undefined ? {} : { selection }),
       }))
     if (attachment !== activeAttachment) preparedAttachments.add(attachment)
-    followSweeps(attachment)
     const effectiveCwd = attachment.binding.cwd
     let reopened = manager
     if (
