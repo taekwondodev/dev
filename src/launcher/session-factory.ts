@@ -1,0 +1,648 @@
+import * as Effect from 'effect/Effect'
+import * as FileSystem from 'effect/FileSystem'
+import * as Option from 'effect/Option'
+import * as Schema from 'effect/Schema'
+import * as Scope from 'effect/Scope'
+import type {
+  AgentSessionServices,
+  ExtensionAPI,
+  ExtensionUIContext,
+  InlineExtension,
+  LoadExtensionsResult,
+  ProjectTrustContext,
+} from '@earendil-works/pi-coding-agent'
+import { loadPiProjectTrustResolver } from '../core/pi-internals.ts'
+import type { PiApi } from '../core/pi-runtime.ts'
+import type { LeadProgramStatus } from '../core/program-status.ts'
+import type { TerminalModuleSource } from '../core/terminal-module.ts'
+import type { WebReader } from '../web/index.ts'
+import type { WorkspaceAttachment } from '../workspace/domain.ts'
+import type { UnboundHost, WorkspaceHost, WorkspaceLifecycle } from '../workspace/index.ts'
+import { fromPromise, fromSync, LauncherError, toLauncherError } from './launch-cli.ts'
+import { globalPiAuthPath, gitRoot } from './preferences.ts'
+import {
+  composeResources,
+  prioritizeSkills,
+  resourceSummary,
+  type ComposedResources,
+  type Profile,
+} from './profiles.ts'
+import { resolveRepositoryTrust, withRepositoryTrust } from './project-trust.ts'
+import { createProviderExtensionForwarder } from './provider-forwarder.ts'
+import type { createSessionGuard } from './session-guard.ts'
+import type * as LauncherSessionModules from './session-modules.ts'
+
+export type RuntimeFactory = Parameters<PiApi['createAgentSessionRuntime']>[0]
+export type RuntimeFactoryOptions = Parameters<RuntimeFactory>[0]
+export type RuntimeFactoryResult = Awaited<ReturnType<RuntimeFactory>>
+export type AgentRuntime = Awaited<ReturnType<PiApi['createAgentSessionRuntime']>>
+type ModelRuntime = Awaited<ReturnType<PiApi['ModelRuntime']['create']>>
+type SessionModel = Parameters<PiApi['createAgentSessionFromServices']>[0]['model']
+export type SessionGuard = ReturnType<typeof createSessionGuard>
+type NamedExtension = Extract<InlineExtension, { readonly factory: unknown }>
+export type SessionManager = RuntimeFactoryOptions['sessionManager']
+type SessionEntry = ReturnType<SessionManager['getEntries']>[number]
+type CustomSessionEntry = Extract<SessionEntry, { type: 'custom' }>
+type RuntimeFactoryServices = FileSystem.FileSystem
+
+const SessionProfileSchema = Schema.Struct({
+  profile: Schema.String,
+})
+
+const SessionModeSchema = Schema.Struct({
+  mode: Schema.Literal('non-git'),
+})
+
+const SessionFileHeaderSchema = Schema.fromJsonString(
+  Schema.Struct({
+    type: Schema.Literal('session'),
+    cwd: Schema.NonEmptyString,
+  })
+)
+
+const SessionCustomEntrySchema = Schema.fromJsonString(
+  Schema.Struct({
+    type: Schema.Literal('custom'),
+    customType: Schema.String,
+    data: Schema.Unknown,
+  })
+)
+
+const decodeSessionHeader = Schema.decodeOption(SessionFileHeaderSchema)
+const decodeSessionCustomEntry = Schema.decodeOption(SessionCustomEntrySchema)
+const decodeSessionProfile = Schema.decodeUnknownOption(SessionProfileSchema)
+const decodeSessionMode = Schema.decodeUnknownOption(SessionModeSchema)
+
+const RESUME_HEADER_INITIAL_BYTES = 4 * 1024
+const RESUME_READ_CHUNK_BYTES = 256 * 1024
+const CANNOT_INSPECT_SESSION = 'Cannot inspect that conversation before switching; nothing changed.'
+const NON_GIT_SWITCH_REFUSAL =
+  'Quit and reopen dev inside that repository to resume a Git-repository conversation.'
+
+export type RuntimeParts = {
+  readonly api: PiApi
+  readonly packageRoot: string
+  readonly packageVersion?: string
+  readonly dataHome: string
+  readonly profile: Profile
+  readonly guard: SessionGuard
+  readonly webReader: WebReader
+  readonly terminalModule: TerminalModuleSource
+  readonly programStatus: LeadProgramStatus
+  readonly onUpdateUi?: (ui: ExtensionUIContext) => void
+  readonly modelRuntime?: Effect.Effect<ModelRuntime, LauncherError>
+  readonly model?: SessionModel
+  readonly extensions?: (dev: readonly NamedExtension[], cwd: string) => readonly InlineExtension[]
+} & (
+  | {
+      readonly workspaceHost: WorkspaceHost
+      readonly lifecycle: WorkspaceLifecycle
+      readonly unboundHost?: undefined
+      readonly authorityRoot?: undefined
+    }
+  | {
+      readonly unboundHost: UnboundHost
+      readonly authorityRoot?: string
+      readonly workspaceHost?: undefined
+      readonly lifecycle?: undefined
+    }
+)
+
+export interface LaunchResources {
+  readonly cwd: string
+  readonly resources: ComposedResources
+  readonly modelRuntime?: ModelRuntime
+  readonly sessionModules?: typeof LauncherSessionModules
+  readonly verifiedNonGitCwd?: string
+}
+
+export const profileFromSession = (sessions: SessionManager): string | undefined => {
+  const entry = sessions
+    .getEntries()
+    .findLast(
+      (candidate): candidate is CustomSessionEntry =>
+        candidate.type === 'custom' && candidate.customType === 'dev/profile'
+    )
+  if (entry === undefined) return undefined
+  return Option.getOrUndefined(Schema.decodeUnknownOption(SessionProfileSchema)(entry.data))
+    ?.profile
+}
+
+export const modeFromSession = (sessions: SessionManager): 'non-git' | undefined => {
+  const entry = sessions
+    .getEntries()
+    .findLast(
+      (candidate): candidate is CustomSessionEntry =>
+        candidate.type === 'custom' && candidate.customType === 'dev/mode'
+    )
+  if (entry === undefined) return undefined
+  return Option.getOrUndefined(Schema.decodeUnknownOption(SessionModeSchema)(entry.data))?.mode
+}
+
+const decodeUtf8Chunks = (chunks: readonly Uint8Array[]): string => {
+  const [first] = chunks
+  if (first === undefined) return ''
+  if (chunks.length === 1)
+    return Buffer.from(first.buffer, first.byteOffset, first.byteLength).toString('utf8')
+  return Buffer.concat(chunks).toString('utf8')
+}
+
+const stripTrailingCarriageReturn = (line: string): string =>
+  line.endsWith('\r') ? line.slice(0, -1) : line
+
+export const checkNonGitResumeTarget = Effect.fnUntraced(function* (
+  targetSessionFile: string,
+  rootOf: (cwd: string) => Effect.Effect<string | undefined>
+): Effect.fn.Return<string | undefined, never, FileSystem.FileSystem> {
+  const fs = yield* FileSystem.FileSystem
+  const outcome = yield* Effect.scoped(
+    Effect.gen(function* () {
+      const opened = yield* fs.open(targetSessionFile).pipe(Effect.option)
+      if (Option.isNone(opened)) return { kind: 'refuse' as const, reason: CANNOT_INSPECT_SESSION }
+      const file = opened.value
+      const headerChunks: Uint8Array[] = []
+      const tailChunks: Uint8Array[] = []
+      let reachedEof = false
+      let chunkSize = RESUME_HEADER_INITIAL_BYTES
+      for (;;) {
+        const read = yield* file.readAlloc(chunkSize).pipe(Effect.option)
+        if (Option.isNone(read)) return { kind: 'refuse' as const, reason: CANNOT_INSPECT_SESSION }
+        if (Option.isNone(read.value)) {
+          reachedEof = true
+          break
+        }
+        const chunk = read.value.value
+        const newline = chunk.indexOf(10)
+        if (newline !== -1) {
+          if (newline > 0) headerChunks.push(chunk.subarray(0, newline))
+          if (newline + 1 < chunk.byteLength) tailChunks.push(chunk.subarray(newline + 1))
+          break
+        }
+        headerChunks.push(chunk)
+        chunkSize = RESUME_READ_CHUNK_BYTES
+      }
+      const firstLine = stripTrailingCarriageReturn(decodeUtf8Chunks(headerChunks))
+      const header = decodeSessionHeader(firstLine)
+      if (Option.isNone(header)) return { kind: 'refuse' as const, reason: CANNOT_INSPECT_SESSION }
+      const headerCwd = header.value.cwd
+      if ((yield* rootOf(headerCwd)) !== undefined)
+        return { kind: 'refuse' as const, reason: NON_GIT_SWITCH_REFUSAL }
+      if (!reachedEof) {
+        for (;;) {
+          const read = yield* file.readAlloc(RESUME_READ_CHUNK_BYTES).pipe(Effect.option)
+          if (Option.isNone(read))
+            return { kind: 'refuse' as const, reason: CANNOT_INSPECT_SESSION }
+          if (Option.isNone(read.value)) break
+          tailChunks.push(read.value.value)
+        }
+      }
+      const body = decodeUtf8Chunks(tailChunks)
+      let hasProfile = false
+      let nonGitMode = false
+      let searchFrom = 0
+      while (searchFrom < body.length) {
+        const hit = body.indexOf('customType', searchFrom)
+        if (hit === -1) break
+        const lineStart = body.lastIndexOf('\n', hit) + 1
+        const lineEndIndex = body.indexOf('\n', hit)
+        const lineEnd = lineEndIndex === -1 ? body.length : lineEndIndex
+        searchFrom = lineEndIndex === -1 ? body.length : lineEndIndex + 1
+        const trimmedEnd =
+          lineEnd > lineStart && body.charCodeAt(lineEnd - 1) === 13 ? lineEnd - 1 : lineEnd
+        if (trimmedEnd <= lineStart) continue
+        const entry = decodeSessionCustomEntry(body.slice(lineStart, trimmedEnd))
+        if (Option.isNone(entry)) continue
+        if (entry.value.customType === 'dev/profile') {
+          if (Option.isSome(decodeSessionProfile(entry.value.data))) hasProfile = true
+        } else if (entry.value.customType === 'dev/mode') {
+          nonGitMode = Option.isSome(decodeSessionMode(entry.value.data))
+        }
+      }
+      if (hasProfile && !nonGitMode)
+        return { kind: 'refuse' as const, reason: NON_GIT_SWITCH_REFUSAL }
+      return { kind: 'check-dir' as const, headerCwd, hasProfile }
+    })
+  )
+  if (outcome.kind === 'refuse') return outcome.reason
+  if (!outcome.hasProfile) {
+    const isDir = yield* fs.stat(outcome.headerCwd).pipe(
+      Effect.map(info => info.type === 'Directory'),
+      Effect.orElseSucceed(() => false)
+    )
+    if (!isDir) return NON_GIT_SWITCH_REFUSAL
+  }
+  return undefined
+})
+
+export const validateDiagnostics = (
+  services: AgentSessionServices,
+  profile: Profile,
+  resources: ComposedResources,
+  verbose: boolean
+): void => {
+  const skillDiagnostics = services.resourceLoader.getSkills().diagnostics
+  const extensionErrors = services.resourceLoader.getExtensions().errors
+  const errors = [
+    ...services.diagnostics.filter(({ type }) => type === 'error').map(({ message }) => message),
+    ...skillDiagnostics.filter(({ type }) => type === 'error').map(({ message }) => message),
+    ...extensionErrors.map(({ error, path }) => `${path}: ${error}`),
+  ]
+  if (errors.length > 0)
+    throw new Error(
+      `Pi startup cannot continue for profile "${profile.name}":\n${errors.join('\n')}`
+    )
+  if (verbose) {
+    const { skills } = services.resourceLoader.getSkills()
+    process.stdout.write(`profile: ${profile.name}\nskills loaded: ${skills.length}\n`)
+    process.stdout.write(
+      `resources:\n${resourceSummary(resources)}\nskill provenance:\n${skills
+        .map(
+          ({ name, filePath, disableModelInvocation }) =>
+            `${name} -> ${filePath}${disableModelInvocation ? ' [hidden]' : ''}`
+        )
+        .join('\n')}\n`
+    )
+  }
+}
+
+const hasProjectTrustHandlers = (extensionsResult: LoadExtensionsResult): boolean =>
+  extensionsResult.extensions.some(
+    extension => (extension.handlers.get('project_trust')?.length ?? 0) > 0
+  )
+
+const fallbackNoUiTrustContext = (cwd: string): ProjectTrustContext => ({
+  cwd,
+  mode: 'tui',
+  hasUI: false,
+  ui: {
+    select: async () => undefined,
+    confirm: async () => false,
+    input: async () => undefined,
+    notify: () => undefined,
+  },
+})
+
+export const makeLazyWebReader = Effect.fnUntraced(function* (
+  dataHome: string,
+  readerScope: Scope.Scope
+): Effect.fn.Return<WebReader> {
+  let readerLoaded = false
+  let browserLoaded = false
+  const browserRenderer = yield* Effect.cached(
+    Effect.gen(function* () {
+      const { makeSessionRenderer } = yield* Effect.promise(
+        () => import('../web/session-renderer.ts')
+      )
+      return yield* Scope.provide(readerScope)(makeSessionRenderer({ dataHome }))
+    })
+  )
+  const reader = yield* Effect.cached(
+    Effect.gen(function* () {
+      const { makeWebReader } = yield* Effect.promise(() => import('../web/reader.ts'))
+      return yield* Scope.provide(readerScope)(
+        makeWebReader({
+          renderer: {
+            render: (url, maxHtmlChars) =>
+              Effect.suspend(() => {
+                browserLoaded = true
+                return Effect.flatMap(browserRenderer, active => active.render(url, maxHtmlChars))
+              }),
+            endSession: Effect.suspend(() =>
+              browserLoaded
+                ? Effect.flatMap(browserRenderer, active => active.endSession)
+                : Effect.void
+            ),
+          },
+        })
+      )
+    })
+  )
+  return {
+    read: (input, signal) =>
+      Effect.suspend(() => {
+        readerLoaded = true
+        return Effect.flatMap(reader, active => active.read(input, signal))
+      }),
+    endSession: reason =>
+      Effect.suspend(() =>
+        readerLoaded ? Effect.flatMap(reader, active => active.endSession(reason)) : Effect.void
+      ),
+  }
+})
+
+const createRuntime = Effect.fnUntraced(function* (
+  parts: RuntimeParts,
+  runtimeOptions: RuntimeFactoryOptions,
+  launched: LaunchResources | undefined
+): Effect.fn.Return<RuntimeFactoryResult, LauncherError, RuntimeFactoryServices> {
+  const { api, packageRoot, dataHome, profile, guard, webReader } = parts
+  const host =
+    parts.workspaceHost === undefined
+      ? { kind: 'unbound' as const, unboundHost: parts.unboundHost }
+      : { kind: 'bound' as const, workspaceHost: parts.workspaceHost, lifecycle: parts.lifecycle }
+  const bound = host.kind === 'bound' ? host : undefined
+  let attachment: WorkspaceAttachment | undefined
+  let cwd: string
+  let sessionManager: SessionManager
+  if (host.kind === 'unbound') {
+    ;({ sessionManager } = runtimeOptions)
+    cwd = sessionManager.getCwd() || runtimeOptions.cwd
+    const headerCwd = sessionManager.getHeader()?.cwd
+    const skipInitialGitCheck =
+      launched?.verifiedNonGitCwd !== undefined &&
+      cwd === launched.verifiedNonGitCwd &&
+      (headerCwd === undefined || headerCwd === cwd)
+    const gitTarget =
+      (!skipInitialGitCheck &&
+        ((yield* gitRoot(cwd)) !== undefined ||
+          (headerCwd !== undefined &&
+            headerCwd !== cwd &&
+            (yield* gitRoot(headerCwd)) !== undefined))) ||
+      (profileFromSession(sessionManager) !== undefined &&
+        modeFromSession(sessionManager) !== 'non-git')
+    if (gitTarget)
+      return yield* new LauncherError({
+        message: NON_GIT_SWITCH_REFUSAL,
+      })
+  } else {
+    const prepared = yield* host.workspaceHost
+      .prepareRuntime({ sessionManager: runtimeOptions.sessionManager, cwd: runtimeOptions.cwd })
+      .pipe(
+        Effect.mapError(error =>
+          toLauncherError(
+            error,
+            'Cannot resolve the checkout for this conversation before Pi startup'
+          )
+        )
+      )
+    ;({ attachment, cwd, sessionManager } = prepared)
+  }
+  yield* guard
+    .protect(sessionManager)
+    .pipe(Effect.mapError(error => toLauncherError(error, 'Cannot claim Pi conversation')))
+  const resources =
+    launched?.cwd === cwd
+      ? launched.resources
+      : yield* composeResources({
+          cwd,
+          gitRoot: bound === undefined ? undefined : yield* gitRoot(cwd),
+          profile,
+        }).pipe(
+          Effect.mapError(error => toLauncherError(error, 'Cannot compose runtime resources'))
+        )
+  if (profileFromSession(sessionManager) === undefined)
+    yield* Effect.sync(() => {
+      sessionManager.appendCustomEntry('dev/profile', {
+        profile: profile.name,
+        source: 'session',
+      })
+    })
+  if (bound === undefined && modeFromSession(sessionManager) === undefined)
+    yield* Effect.sync(() => {
+      sessionManager.appendCustomEntry('dev/mode', {
+        mode: 'non-git',
+      })
+    })
+  const settingsManager = yield* fromSync('Cannot create trust-gated Pi settings', () =>
+    api.SettingsManager.create(cwd, runtimeOptions.agentDir, { projectTrusted: false })
+  )
+  const trustStore = new api.ProjectTrustStore(runtimeOptions.agentDir)
+  const projectTrustContext =
+    runtimeOptions.projectTrustContext?.cwd === cwd
+      ? runtimeOptions.projectTrustContext
+      : fallbackNoUiTrustContext(cwd)
+  const { modelRuntime, sessionModules } = yield* Effect.all(
+    {
+      modelRuntime:
+        parts.modelRuntime ??
+        (launched?.modelRuntime === undefined
+          ? fromPromise('Cannot create Pi model runtime', () =>
+              api.ModelRuntime.create({ authPath: globalPiAuthPath() })
+            )
+          : Effect.succeed(launched.modelRuntime)),
+      sessionModules:
+        launched?.sessionModules === undefined
+          ? fromPromise('Cannot load session runtime modules', () => import('./session-modules.ts'))
+          : Effect.succeed(launched.sessionModules),
+    },
+    { concurrency: 'unbounded' }
+  )
+  const { compaction, codemodeOutputLimit } = yield* Effect.all(
+    {
+      compaction: sessionModules
+        .createBackgroundCompaction(api, packageRoot, {
+          terminalModule: parts.terminalModule.current,
+        })
+        .pipe(
+          Effect.mapError(error => toLauncherError(error, 'Cannot load background compaction'))
+        ),
+      codemodeOutputLimit: sessionModules
+        .loadCodemodeOutputLimit(packageRoot)
+        .pipe(
+          Effect.mapError(error => toLauncherError(error, 'Cannot load the codemode output limit'))
+        ),
+    },
+    { concurrency: 'unbounded' }
+  )
+  const providerForwarder = createProviderExtensionForwarder()
+  let sessionServices: AgentSessionServices | undefined
+  const work = yield* fromSync('Cannot create background-work extension', () =>
+    sessionModules.createWorkExtension({
+      dataHome,
+      profile: profile.name,
+      host: {
+        pi: {
+          api,
+          packageInfo: { root: packageRoot, version: parts.packageVersion ?? api.VERSION },
+        },
+        modelRuntime,
+        profile,
+        codemode: {
+          showingOutputLimit: sessionModules.showingOutputLimit,
+          codemodeOutputLimit,
+        },
+        providerExtensions: childRuntime =>
+          sessionServices === undefined
+            ? []
+            : providerForwarder.forChild(
+                sessionServices.resourceLoader.getExtensions().extensions,
+                childRuntime
+              ),
+      },
+      workspace:
+        bound !== undefined && attachment !== undefined
+          ? {
+              lifecycle: bound.lifecycle,
+              attachment,
+              requestHandoff: bound.workspaceHost.requestHandoff,
+            }
+          : {
+              kind: 'unbound',
+              ...(parts.authorityRoot === undefined ? {} : { authorityRoot: parts.authorityRoot }),
+            },
+      isWorkspaceParked: bound === undefined ? () => false : bound.workspaceHost.isParked,
+      workspaceBlockedAccess:
+        bound === undefined ? didNotRun => didNotRun : bound.workspaceHost.blockedAccess,
+      onReactivationChange: parts.programStatus.changed,
+    })
+  )
+  const hostExtension: NamedExtension =
+    host.kind === 'unbound'
+      ? { name: 'dev:non-git-host', factory: host.unboundHost.extensionFactory }
+      : {
+          name: sessionModules.WORKSPACE_HOST_EXTENSION,
+          factory: host.workspaceHost.extensionFactory,
+        }
+  const extensions: readonly NamedExtension[] = [
+    { name: sessionModules.BACKGROUND_COMPACTION_EXTENSION, factory: compaction.factory },
+    { name: 'dev:session-guard', factory: guard.factory },
+    { name: sessionModules.WORK_EXTENSION, factory: work.factory },
+    hostExtension,
+    {
+      name: sessionModules.WEB_EXTENSION,
+      factory: sessionModules.createWebExtension(webReader).factory,
+    },
+    {
+      name: sessionModules.CODEMODE_EXTENSION,
+      factory: sessionModules.showingOutputLimit(api.createCodemodeExtension({ mode: 'on' })),
+    },
+    { name: 'dev:codemode-output-limit', factory: codemodeOutputLimit },
+    { name: 'dev:terminal-module', factory: parts.terminalModule.askingExtension },
+    ...(parts.onUpdateUi === undefined
+      ? []
+      : [
+          {
+            name: 'dev:update-notice',
+            factory: (pi: ExtensionAPI) => {
+              pi.on('session_start', (_event, ctx) => {
+                if (ctx.mode === 'tui') parts.onUpdateUi?.(ctx.ui)
+              })
+            },
+          },
+        ]),
+  ]
+  const appendSystemPrompt =
+    bound === undefined
+      ? [profile.guidance, sessionModules.NON_GIT_SESSION_GUIDANCE]
+      : [profile.guidance]
+  const services = yield* fromPromise('Cannot create Pi session services', () =>
+    api.createAgentSessionServices({
+      cwd,
+      agentDir: runtimeOptions.agentDir,
+      settingsManager,
+      modelRuntime,
+      resourceLoaderOptions: {
+        additionalExtensionPaths: [parts.terminalModule.answeringExtensionPath],
+        appendSystemPrompt,
+        extensionsOverride: providerForwarder.record,
+        skillsOverride: base =>
+          prioritizeSkills(
+            {
+              loadSkills: api.loadSkills,
+              cwd,
+              agentDir: runtimeOptions.agentDir,
+              skillPaths: resources.prioritySkillPaths,
+            },
+            base
+          ),
+        extensionFactories: [...(parts.extensions?.(extensions, cwd) ?? extensions)],
+      },
+      resourceLoaderReloadOptions: {
+        resolveProjectTrust: async ({ extensionsResult }) => {
+          if (!api.hasTrustRequiringProjectResources(cwd)) return trustStore.get(cwd) ?? true
+          const defaultProjectTrust = settingsManager.getDefaultProjectTrust()
+          const hasHandlers = hasProjectTrustHandlers(extensionsResult)
+          if (!hasHandlers) {
+            const decision = resolveRepositoryTrust(cwd, trustStore)
+            if (decision !== null) return decision
+            if (defaultProjectTrust === 'always') return true
+            if (defaultProjectTrust === 'never' || !projectTrustContext.hasUI) return false
+          }
+          const resolveProjectTrusted = await loadPiProjectTrustResolver(packageRoot)
+          return resolveProjectTrusted({
+            cwd,
+            trustStore: hasHandlers ? withRepositoryTrust(trustStore) : trustStore,
+            defaultProjectTrust,
+            extensionsResult,
+            projectTrustContext,
+          })
+        },
+      },
+    })
+  )
+  sessionServices = services
+  const result = yield* fromPromise('Cannot create Pi session', () =>
+    api.createAgentSessionFromServices({
+      services,
+      sessionManager,
+      sessionStartEvent: runtimeOptions.sessionStartEvent,
+      ...(parts.model === undefined ? {} : { model: parts.model }),
+      tools: ['+codemode'],
+      customTools: [
+        api.defineTool(
+          api.createBashToolDefinition(cwd, {
+            ...(host.kind === 'bound' ? { operations: host.workspaceHost.shellOperations } : {}),
+            commandPrefix: settingsManager.getShellCommandPrefix(),
+          })
+        ),
+        api.defineTool(
+          api.createWriteToolDefinition(cwd, {
+            operations:
+              host.kind === 'unbound'
+                ? host.unboundHost.writeOperations
+                : host.workspaceHost.writeOperations,
+          })
+        ),
+        api.defineTool(
+          api.createEditToolDefinition(cwd, {
+            operations:
+              host.kind === 'unbound'
+                ? host.unboundHost.editOperations
+                : host.workspaceHost.editOperations,
+          })
+        ),
+      ],
+    })
+  )
+  if (bound !== undefined && attachment !== undefined)
+    yield* bound.workspaceHost
+      .commitRuntime(attachment)
+      .pipe(
+        Effect.mapError(error =>
+          toLauncherError(error, 'Cannot record the checkout this conversation uses')
+        )
+      )
+  yield* Effect.sync(() => {
+    compaction.bindSession(result.session)
+    work.bindSession(result.session)
+    parts.programStatus.observe(work.restingState)
+  })
+  const { modelFallbackMessage } = result
+  const switchedModelWarning =
+    modelFallbackMessage !== undefined && result.session.model !== undefined
+      ? [{ type: 'warning' as const, message: modelFallbackMessage }]
+      : []
+  return { ...result, services, diagnostics: [...services.diagnostics, ...switchedModelWarning] }
+})
+
+export const interactiveStartup = (runtime: AgentRuntime) => {
+  const { modelFallbackMessage } = runtime
+  const loginGuidance =
+    runtime.session.model === undefined && modelFallbackMessage !== undefined
+      ? { modelFallbackMessage }
+      : {}
+  return { startupDiagnostics: runtime.takeUnreportedDiagnostics(), ...loginGuidance }
+}
+
+export const makeRuntimeFactory = (
+  parts: RuntimeParts,
+  launched?: LaunchResources
+): Effect.Effect<RuntimeFactory, never, RuntimeFactoryServices> =>
+  Effect.map(Effect.context<RuntimeFactoryServices>(), context => {
+    let pendingInitialLaunch = launched
+    return runtimeOptions => {
+      const first = pendingInitialLaunch
+      pendingInitialLaunch = undefined
+      return Effect.runPromiseWith(context)(createRuntime(parts, runtimeOptions, first))
+    }
+  })

@@ -1545,7 +1545,7 @@ try {
   await claim(
     'dev --help exits 0 with a usage that names every launcher CLI option and command; an undefined option, a stray argument and a value option without its value are refused naming the argument; none of them resolves a data home',
     async () => {
-      const runtimeSource = readFileSync(join(devRoot, 'src', 'launcher', 'runtime.ts'), 'utf8')
+      const runtimeSource = readFileSync(join(devRoot, 'src', 'launcher', 'launch-cli.ts'), 'utf8')
       const parsedOptions = [
         ...new Set(
           Array.from(runtimeSource.matchAll(/arg === '(--[a-z-]+|[a-z][a-z-]+)'/g), m => m[1]!)
