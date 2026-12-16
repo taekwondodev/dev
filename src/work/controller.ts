@@ -95,6 +95,7 @@ import {
   type ObservedProcess,
   type ProcessFamilyInspection,
 } from '../core/process-family.ts'
+import { defaultAuthorityRoot } from '../workspace/authority-root.ts'
 import {
   scopedGrantOf,
   WorkspaceError,
@@ -107,6 +108,7 @@ import {
   type WorkspaceLifecycle,
   type WorkspaceOperation,
 } from '../workspace/domain.ts'
+import { assertNonAdministrativePath, isWithin } from '../workspace/paths.ts'
 import {
   SWITCH_REQUESTED,
   switchNotRequested,
@@ -160,7 +162,7 @@ interface Job {
   agent?: InProcessAgent
   gate?: Writable
   executionReleased: boolean
-  readonly workspace: WorkspaceGrant
+  readonly workspace: WorkspaceGrant | undefined
   observedProcesses?: string
   workspaceLaunch: 'identity-unrecorded' | 'identity-recorded' | 'settled'
   readonly parent?: Job
@@ -186,7 +188,7 @@ const admissionOf = (
 ): WorkspaceOperation => {
   if (request.kind === 'process')
     return { kind: 'write', cwd, scoped: { kind: 'opaque', execution } }
-  if (parent !== undefined)
+  if (parent !== undefined && parent.workspace !== undefined)
     return request.access === 'read-only'
       ? { kind: 'leaf-read', coordinator: parent.workspace, execution }
       : { kind: 'delegated-write', coordinator: parent.workspace, execution }
@@ -213,16 +215,27 @@ const attachChildListeners = (job: Job, spawned: ChildProcess): void => {
   })
 }
 
+export type WorkWorkspace =
+  | {
+      readonly lifecycle: WorkspaceLifecycle
+      readonly attachment: WorkspaceAttachment
+      readonly requestHandoff: (handoff: WorkspaceHandoff) => SwitchRequest
+    }
+  | {
+      readonly kind: 'unbound'
+      readonly authorityRoot?: string
+    }
+
+export const isBoundWorkspace = (
+  workspace: WorkWorkspace
+): workspace is Exclude<WorkWorkspace, { readonly kind: 'unbound' }> => !('kind' in workspace)
+
 export interface WorkOwnerOptions {
   readonly dataHome: string
   readonly cwd: string
   readonly sessionId: string
   readonly profile: string
-  readonly workspace: {
-    readonly lifecycle: WorkspaceLifecycle
-    readonly attachment: WorkspaceAttachment
-    readonly requestHandoff: (handoff: WorkspaceHandoff) => SwitchRequest
-  }
+  readonly workspace: WorkWorkspace
   readonly onChange?: () => void
   readonly onLive?: () => void
   readonly onOutcome?: (attempt: AttemptView) => void
@@ -917,6 +930,40 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
   const ownerCwd = resolve(options.cwd)
   const dataHome = resolve(options.dataHome)
   const { profile, workspace } = options
+  const boundWorkspace = isBoundWorkspace(workspace) ? workspace : undefined
+  const authorityRoot = resolve(
+    boundWorkspace?.lifecycle.root ??
+      (isBoundWorkspace(workspace)
+        ? defaultAuthorityRoot()
+        : (workspace.authorityRoot ?? defaultAuthorityRoot()))
+  )
+  const assertUnboundCwd = Effect.fnUntraced(function* (
+    candidate: string
+  ): Effect.fn.Return<string, WorkFailure> {
+    const resolved = yield* fs
+      .realPath(candidate)
+      .pipe(Effect.mapError(cause => new WorkError({ message: errorText(cause), cause })))
+    const info = yield* fs
+      .stat(resolved)
+      .pipe(Effect.mapError(cause => new WorkError({ message: errorText(cause), cause })))
+    if (info.type !== 'Directory')
+      return yield* new WorkError({ message: `Working directory is not a directory: ${resolved}` })
+    yield* Effect.try({
+      try: () => assertNonAdministrativePath(resolved),
+      catch: cause => new WorkError({ message: errorText(cause), cause }),
+    })
+    const canonicalAuthority = yield* fs
+      .realPath(authorityRoot)
+      .pipe(Effect.orElseSucceed(() => authorityRoot))
+    const canonicalDataHome = yield* fs
+      .realPath(dataHome)
+      .pipe(Effect.orElseSucceed(() => dataHome))
+    if (isWithin(canonicalAuthority, resolved) || isWithin(canonicalDataHome, resolved))
+      return yield* new WorkError({
+        message: `Cannot run background work in dev private storage: ${resolved}. Choose a directory outside it.`,
+      })
+    return resolved
+  })
   const onChange = options.onChange ?? (() => undefined)
   const onLive = options.onLive ?? (() => undefined)
   const onOutcome = options.onOutcome ?? (() => undefined)
@@ -1415,34 +1462,49 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
           generation: reservation.generation,
           logs: store.plannedLogPath(id, 'stdout'),
         }
-        const admission = yield* Effect.gen(function* () {
-          const allocated = yield* workspace.attachment.authorize(
-            admissionOf(request, parent, requestedCwd, execution)
-          )
-          if (allocated.kind !== 'ready' || request.kind !== 'process') return allocated
-          const scoped = scopedGrantOf(allocated.scoped)
-          if (scoped === undefined)
-            return yield* new WorkspaceError({
-              outcome: 'unavailable',
-              message: 'Checkout permissions changed; no process started',
+        let cwd: string
+        let selected: WorkspaceGrant | undefined
+        if (boundWorkspace === undefined) {
+          if (request.kind === 'agent' && request.access === 'write')
+            return yield* new WorkError({
+              message:
+                'Delegated write agents require a Git repository. Open dev inside that repository instead.',
             })
-          if (scoped instanceof WorkspaceError) return yield* scoped
-          return { kind: 'ready' as const, grant: scoped }
-        }).pipe(Effect.mapError(toFailure))
-        if (admission.kind === 'handoff') {
-          const switchRequest = workspace.requestHandoff(admission.handoff)
-          return yield* new WorkHandoffRequired({
-            message: `Dev must switch checkouts first: ${admission.handoff.reason}. No work started. ${
-              switchRequest === 'requested'
-                ? `${SWITCH_REQUESTED} Then check the request still applies there before retrying.`
-                : switchNotRequested(switchRequest)
-            }`,
-          })
+          const candidate =
+            parent === undefined ? (requestedCwd ?? ownerCwd) : parent.lifecycle.snapshot().cwd
+          cwd = yield* assertUnboundCwd(candidate)
+        } else {
+          const admission = yield* Effect.gen(function* () {
+            const allocated = yield* boundWorkspace.attachment.authorize(
+              admissionOf(request, parent, requestedCwd, execution)
+            )
+            if (allocated.kind !== 'ready' || request.kind !== 'process') return allocated
+            const scoped = scopedGrantOf(allocated.scoped)
+            if (scoped === undefined)
+              return yield* new WorkspaceError({
+                outcome: 'unavailable',
+                message: 'Checkout permissions changed; no process started',
+              })
+            if (scoped instanceof WorkspaceError) return yield* scoped
+            return { kind: 'ready' as const, grant: scoped }
+          }).pipe(Effect.mapError(toFailure))
+          if (admission.kind === 'handoff') {
+            const switchRequest = boundWorkspace.requestHandoff(admission.handoff)
+            return yield* new WorkHandoffRequired({
+              message: `Dev must switch checkouts first: ${admission.handoff.reason}. No work started. ${
+                switchRequest === 'requested'
+                  ? `${SWITCH_REQUESTED} Then check the request still applies there before retrying.`
+                  : switchNotRequested(switchRequest)
+              }`,
+            })
+          }
+          const { grant: admittedGrant } = admission
+          selected = admittedGrant
+          grant = selected
+          ;({ cwd } = selected)
         }
-        const { grant: selected } = admission
-        grant = selected
-        const { cwd } = selected
-        const artifactAtStart = yield* readArtifactStateForStart(cwd)
+        const artifactAtStart =
+          selected === undefined ? undefined : yield* readArtifactStateForStart(cwd)
         yield* assertPrepared(
           reservation.sessionId,
           reservation.generation,
@@ -1453,11 +1515,15 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
           kind: request.kind,
           cwd,
           controllerPid: process.pid,
-          workflowTaskId: grant.taskId,
-          workspaceId: grant.workspaceId,
-          workspaceUseId: grant.useId,
-          workspaceAcquisitionId: grant.acquisitionId,
-          ...(grant.origin === 'managed' ? { worktreePath: grant.checkout } : {}),
+          ...(selected === undefined
+            ? {}
+            : {
+                workflowTaskId: selected.taskId,
+                workspaceId: selected.workspaceId,
+                workspaceUseId: selected.useId,
+                workspaceAcquisitionId: selected.acquisitionId,
+                ...(selected.origin === 'managed' ? { worktreePath: selected.checkout } : {}),
+              }),
           owner: {
             sessionId: reservation.sessionId,
             taskId: reservation.task.taskId,
@@ -1471,7 +1537,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
                 ...(request.coordinate === true ? { coordinator: true } : {}),
               }
             : {}),
-          artifactAtStart,
+          ...(artifactAtStart === undefined ? {} : { artifactAtStart }),
         })
         createdRecord = record
         rememberRecord(record)
@@ -1555,8 +1621,8 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
                 )
               : Effect.void
           const reportFailed =
-            !installed && selected !== undefined
-              ? workspace.attachment
+            !installed && selected !== undefined && boundWorkspace !== undefined
+              ? boundWorkspace.attachment
                   .reportExecution(selected, {
                     kind: 'launch-failed',
                     reason: 'Permission ended before a process started',
@@ -1797,12 +1863,14 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
     (operation: ChildWorkspaceOperation): Effect.Effect<void, WorkspaceError> => {
       const { token } = job.lifecycle
       return Effect.gen(function* () {
-        if (operation !== 'read' && job.workspace.access !== 'write')
+        const jobWorkspace = job.workspace
+        if (operation !== 'read' && (jobWorkspace === undefined || jobWorkspace.access !== 'write'))
           return yield* new WorkspaceError({
             outcome: 'blocked',
             message: 'Checkout permissions do not allow that operation',
           })
-        yield* workspace.lifecycle.validate(job.workspace)
+        if (jobWorkspace !== undefined && boundWorkspace !== undefined)
+          yield* boundWorkspace.lifecycle.validate(jobWorkspace)
         yield* Effect.try({
           try: () =>
             assertPreparedUnsafe(
@@ -1815,10 +1883,15 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
           catch: cause => new WorkspaceError({ outcome: 'blocked', message: errorText(cause) }),
         })
         if (typeof operation !== 'string') {
-          const reserved = yield* workspace.attachment.authorize({
+          if (jobWorkspace === undefined || boundWorkspace === undefined)
+            return yield* new WorkspaceError({
+              outcome: 'blocked',
+              message: 'No permission to write in the other checkout',
+            })
+          const reserved = yield* boundWorkspace.attachment.authorize({
             kind: 'foreign-write',
             cwd: operation.checkout,
-            caller: job.workspace,
+            caller: jobWorkspace,
           })
           if (reserved.kind !== 'ready')
             return yield* new WorkspaceError({
@@ -1840,7 +1913,10 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
               reason: 'bootstrap',
               message: errorText(cause),
             })
-      yield* workspace.lifecycle.validate(job.workspace).pipe(Effect.mapError(toBrowserError))
+      if (job.workspace !== undefined && boundWorkspace !== undefined)
+        yield* boundWorkspace.lifecycle
+          .validate(job.workspace)
+          .pipe(Effect.mapError(toBrowserError))
       yield* withPreparedPermit(
         token.sessionId,
         token.generation,
@@ -2122,8 +2198,8 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
           ...(request.skill === undefined ? {} : { skill: request.skill }),
           ...(record.coordinator === true ? { coordinate: true } : {}),
           owner: record.owner,
-          workspace: job.workspace,
-          authorityRoot: workspace.lifecycle.root,
+          ...(job.workspace === undefined ? {} : { workspace: job.workspace }),
+          authorityRoot,
           model: request.selection?.model,
           effort: request.selection?.effort,
         }
@@ -2672,13 +2748,17 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
         if (Result.isFailure(observation)) cleanupError = errorText(observation.failure)
 
         const completedAt = yield* Clock.currentTimeMillis
-        const artifactAtCompletion = yield* readArtifactStateUncached(record.cwd)
-        const changedDuringRun = changedArtifact(record.artifactAtStart, artifactAtCompletion)
+        const artifactAtCompletion =
+          job.workspace === undefined ? undefined : yield* readArtifactStateUncached(record.cwd)
+        const changedDuringRun =
+          job.workspace === undefined
+            ? undefined
+            : changedArtifact(record.artifactAtStart, artifactAtCompletion)
         const saved = yield* Effect.result(
           commit(job, () =>
             job.lifecycle.transition.complete(token, {
-              artifactAtCompletion,
-              changedDuringRun,
+              ...(artifactAtCompletion === undefined ? {} : { artifactAtCompletion }),
+              ...(changedDuringRun === undefined ? {} : { changedDuringRun }),
               completedAt,
               ...(cleanupError === undefined ? {} : { cleanupError }),
             })
@@ -2934,8 +3014,13 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
     job: Job,
     fact: WorkspaceExecutionFact
   ): Effect.Effect<void, WorkFailure> => {
-    if (job.workspaceLaunch === 'settled') return Effect.void
-    return workspace.attachment.reportExecution(job.workspace, fact).pipe(
+    if (
+      job.workspaceLaunch === 'settled' ||
+      job.workspace === undefined ||
+      boundWorkspace === undefined
+    )
+      return Effect.void
+    return boundWorkspace.attachment.reportExecution(job.workspace, fact).pipe(
       Effect.mapError(toFailure),
       Effect.flatMap(({ warning }) =>
         warning === undefined

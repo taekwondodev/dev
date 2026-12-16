@@ -18,7 +18,9 @@ export { createWebExtension, WEB_EXTENSION } from '../web/index.ts'
 export { createWorkExtension, WORK_EXTENSION } from '../work/index.ts'
 export {
   keptConversationGuidance,
+  makeUnboundHost,
   makeWorkspaceHost,
+  NON_GIT_SESSION_GUIDANCE,
   publicationDestinationsLayer,
   sameConversation,
   WORKSPACE_HOST_EXTENSION,

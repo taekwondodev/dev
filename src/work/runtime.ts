@@ -298,12 +298,15 @@ export const createWorkRuntime = (
               profile,
               cwd: ctx.cwd,
               sessionId,
-              workspace: {
-                lifecycle: workspace.lifecycle,
-                attachment: workspace.attachment,
-                requestHandoff: handoff =>
-                  workspace.requestHandoff(handoff, workspace.attachment, context ?? ctx),
-              },
+              workspace:
+                'kind' in workspace
+                  ? workspace
+                  : {
+                      lifecycle: workspace.lifecycle,
+                      attachment: workspace.attachment,
+                      requestHandoff: handoff =>
+                        workspace.requestHandoff(handoff, workspace.attachment, context ?? ctx),
+                    },
               ...(host === undefined ? {} : { host }),
               ...(quietAfterMs === undefined ? {} : { quietAfterMs }),
               onQuiet: change => {

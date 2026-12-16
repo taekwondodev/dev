@@ -16,7 +16,7 @@ import * as Layer from 'effect/Layer'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
 import * as Scope from 'effect/Scope'
-import type * as FileSystem from 'effect/FileSystem'
+import * as FileSystem from 'effect/FileSystem'
 import type {
   AgentSessionServices,
   Extension as PiExtension,
@@ -68,7 +68,8 @@ import type { WebReader } from '../web/index.ts'
 import { acquireRuntime, type CoordinationOptions } from '../core/runtime-coordination.ts'
 import { createSessionGuard } from './session-guard.ts'
 import { resolveRepositoryTrust, withRepositoryTrust } from './project-trust.ts'
-import type { WorkspaceHost, WorkspaceLifecycle } from '../workspace/index.ts'
+import type { WorkspaceAttachment } from '../workspace/domain.ts'
+import type { UnboundHost, WorkspaceHost, WorkspaceLifecycle } from '../workspace/index.ts'
 import type { ResumeCandidate } from '../workspace/command.ts'
 import type { SessionEnd, SignalCode } from './session-end.ts'
 import type { LeadProgramStatus } from '../core/program-status.ts'
@@ -113,6 +114,10 @@ type CustomSessionEntry = Extract<SessionEntry, { type: 'custom' }>
 
 const SessionProfileSchema = Schema.Struct({
   profile: Schema.String,
+})
+
+const SessionModeSchema = Schema.Struct({
+  mode: Schema.Literal('non-git'),
 })
 
 const toLauncherError = (error: unknown, operation: string): LauncherError =>
@@ -226,6 +231,17 @@ const profileFromSession = (sessions: SessionManager): string | undefined => {
     ?.profile
 }
 
+const modeFromSession = (sessions: SessionManager): 'non-git' | undefined => {
+  const entry = sessions
+    .getEntries()
+    .findLast(
+      (candidate): candidate is CustomSessionEntry =>
+        candidate.type === 'custom' && candidate.customType === 'dev/mode'
+    )
+  if (entry === undefined) return undefined
+  return Option.getOrUndefined(Schema.decodeUnknownOption(SessionModeSchema)(entry.data))?.mode
+}
+
 const validateDiagnostics = (
   services: AgentSessionServices,
   profile: Profile,
@@ -257,15 +273,13 @@ const validateDiagnostics = (
   }
 }
 
-export interface RuntimeParts {
+export type RuntimeParts = {
   readonly api: PiApi
   readonly packageRoot: string
   readonly packageVersion?: string
   readonly dataHome: string
   readonly profile: Profile
   readonly guard: SessionGuard
-  readonly workspaceHost: WorkspaceHost
-  readonly lifecycle: WorkspaceLifecycle
   readonly webReader: WebReader
   readonly terminalModule: TerminalModuleSource
   readonly programStatus: LeadProgramStatus
@@ -273,7 +287,18 @@ export interface RuntimeParts {
   readonly modelRuntime?: Effect.Effect<ModelRuntime, LauncherError>
   readonly model?: SessionModel
   readonly extensions?: (dev: readonly NamedExtension[], cwd: string) => readonly InlineExtension[]
-}
+} & (
+  | {
+      readonly workspaceHost: WorkspaceHost
+      readonly lifecycle: WorkspaceLifecycle
+      readonly unboundHost?: undefined
+    }
+  | {
+      readonly unboundHost: UnboundHost
+      readonly workspaceHost?: undefined
+      readonly lifecycle?: undefined
+    }
+)
 
 const OMITTED_CHILD_EVENTS = new Set(['input', 'user_bash', 'resources_discover'])
 
@@ -569,17 +594,36 @@ const createRuntime = Effect.fnUntraced(function* (
   runtimeOptions: RuntimeFactoryOptions,
   launched: LaunchResources | undefined
 ): Effect.fn.Return<RuntimeFactoryResult, LauncherError, RuntimeFactoryServices> {
-  const { api, packageRoot, dataHome, profile, guard, workspaceHost, lifecycle, webReader } = parts
-  const { attachment, cwd, sessionManager } = yield* workspaceHost
-    .prepareRuntime({ sessionManager: runtimeOptions.sessionManager, cwd: runtimeOptions.cwd })
-    .pipe(
-      Effect.mapError(error =>
-        toLauncherError(
-          error,
-          'Cannot resolve the checkout for this conversation before Pi startup'
+  const { api, packageRoot, dataHome, profile, guard, webReader } = parts
+  const host =
+    parts.workspaceHost === undefined
+      ? { kind: 'unbound' as const, unboundHost: parts.unboundHost }
+      : { kind: 'bound' as const, workspaceHost: parts.workspaceHost, lifecycle: parts.lifecycle }
+  const bound = host.kind === 'bound' ? host : undefined
+  let attachment: WorkspaceAttachment | undefined
+  let cwd: string
+  let sessionManager: SessionManager
+  if (host.kind === 'unbound') {
+    ;({ sessionManager } = runtimeOptions)
+    cwd = sessionManager.getCwd() || runtimeOptions.cwd
+    if ((yield* gitRoot(cwd)) !== undefined)
+      return yield* new LauncherError({
+        message:
+          'Quit and reopen dev inside that repository to resume a Git-repository conversation.',
+      })
+  } else {
+    const prepared = yield* host.workspaceHost
+      .prepareRuntime({ sessionManager: runtimeOptions.sessionManager, cwd: runtimeOptions.cwd })
+      .pipe(
+        Effect.mapError(error =>
+          toLauncherError(
+            error,
+            'Cannot resolve the checkout for this conversation before Pi startup'
+          )
         )
       )
-    )
+    ;({ attachment, cwd, sessionManager } = prepared)
+  }
   yield* guard
     .protect(sessionManager)
     .pipe(Effect.mapError(error => toLauncherError(error, 'Cannot claim Pi conversation')))
@@ -588,7 +632,7 @@ const createRuntime = Effect.fnUntraced(function* (
       ? launched.resources
       : yield* composeResources({
           cwd,
-          gitRoot: yield* gitRoot(cwd),
+          gitRoot: bound === undefined ? undefined : yield* gitRoot(cwd),
           profile,
         }).pipe(
           Effect.mapError(error => toLauncherError(error, 'Cannot compose runtime resources'))
@@ -598,6 +642,12 @@ const createRuntime = Effect.fnUntraced(function* (
       sessionManager.appendCustomEntry('dev/profile', {
         profile: profile.name,
         source: 'session',
+      })
+    })
+  if (bound === undefined && modeFromSession(sessionManager) === undefined)
+    yield* Effect.sync(() => {
+      sessionManager.appendCustomEntry('dev/mode', {
+        mode: 'non-git',
       })
     })
   const settingsManager = yield* fromSync('Cannot create trust-gated Pi settings', () =>
@@ -664,17 +714,32 @@ const createRuntime = Effect.fnUntraced(function* (
                 childRuntime
               ),
       },
-      workspace: { lifecycle, attachment, requestHandoff: workspaceHost.requestHandoff },
-      isWorkspaceParked: workspaceHost.isParked,
-      workspaceBlockedAccess: workspaceHost.blockedAccess,
+      workspace:
+        bound !== undefined && attachment !== undefined
+          ? {
+              lifecycle: bound.lifecycle,
+              attachment,
+              requestHandoff: bound.workspaceHost.requestHandoff,
+            }
+          : { kind: 'unbound' },
+      isWorkspaceParked: bound === undefined ? () => false : bound.workspaceHost.isParked,
+      workspaceBlockedAccess:
+        bound === undefined ? didNotRun => didNotRun : bound.workspaceHost.blockedAccess,
       onReactivationChange: parts.programStatus.changed,
     })
   )
+  const hostExtension: NamedExtension =
+    host.kind === 'unbound'
+      ? { name: 'dev:non-git-host', factory: host.unboundHost.extensionFactory }
+      : {
+          name: sessionModules.WORKSPACE_HOST_EXTENSION,
+          factory: host.workspaceHost.extensionFactory,
+        }
   const extensions: readonly NamedExtension[] = [
     { name: sessionModules.BACKGROUND_COMPACTION_EXTENSION, factory: compaction.factory },
     { name: 'dev:session-guard', factory: guard.factory },
     { name: sessionModules.WORK_EXTENSION, factory: work.factory },
-    { name: sessionModules.WORKSPACE_HOST_EXTENSION, factory: workspaceHost.extensionFactory },
+    hostExtension,
     {
       name: sessionModules.WEB_EXTENSION,
       factory: sessionModules.createWebExtension(webReader).factory,
@@ -698,6 +763,10 @@ const createRuntime = Effect.fnUntraced(function* (
           },
         ]),
   ]
+  const appendSystemPrompt =
+    bound === undefined
+      ? [profile.guidance, sessionModules.NON_GIT_SESSION_GUIDANCE]
+      : [profile.guidance]
   const services = yield* fromPromise('Cannot create Pi session services', () =>
     api.createAgentSessionServices({
       cwd,
@@ -706,7 +775,7 @@ const createRuntime = Effect.fnUntraced(function* (
       modelRuntime,
       resourceLoaderOptions: {
         additionalExtensionPaths: [parts.terminalModule.answeringExtensionPath],
-        appendSystemPrompt: [profile.guidance],
+        appendSystemPrompt,
         extensionsOverride: providerForwarder.record,
         skillsOverride: base =>
           prioritizeSkills(
@@ -756,26 +825,37 @@ const createRuntime = Effect.fnUntraced(function* (
       customTools: [
         api.defineTool(
           api.createBashToolDefinition(cwd, {
-            operations: workspaceHost.shellOperations,
+            ...(host.kind === 'bound' ? { operations: host.workspaceHost.shellOperations } : {}),
             commandPrefix: settingsManager.getShellCommandPrefix(),
           })
         ),
         api.defineTool(
-          api.createWriteToolDefinition(cwd, { operations: workspaceHost.writeOperations })
+          api.createWriteToolDefinition(cwd, {
+            operations:
+              host.kind === 'unbound'
+                ? host.unboundHost.writeOperations
+                : host.workspaceHost.writeOperations,
+          })
         ),
         api.defineTool(
-          api.createEditToolDefinition(cwd, { operations: workspaceHost.editOperations })
+          api.createEditToolDefinition(cwd, {
+            operations:
+              host.kind === 'unbound'
+                ? host.unboundHost.editOperations
+                : host.workspaceHost.editOperations,
+          })
         ),
       ],
     })
   )
-  yield* workspaceHost
-    .commitRuntime(attachment)
-    .pipe(
-      Effect.mapError(error =>
-        toLauncherError(error, 'Cannot record the checkout this conversation uses')
+  if (bound !== undefined && attachment !== undefined)
+    yield* bound.workspaceHost
+      .commitRuntime(attachment)
+      .pipe(
+        Effect.mapError(error =>
+          toLauncherError(error, 'Cannot record the checkout this conversation uses')
+        )
       )
-    )
   yield* Effect.sync(() => {
     compaction.bindSession(result.session)
     work.bindSession(result.session)
@@ -927,6 +1007,11 @@ const quitFailureNotice = (detached: boolean, cause: Cause.Cause<unknown>): stri
     ? `\nThe TUI is closed and its session disposed; ${detached ? 'its checkout access is closed' : 'closing its checkout access was not confirmed, so automatic cleanup rechecks every use'}.\nQuitting was interrupted before automatic cleanup started; nothing was released.\nExit 130: interrupted; no checkout was attempted after the signal.`
     : `\nClosing the session failed (${errorText(Cause.squash(cause))}), so its checkout uses may still be recorded; nothing was cleaned up or released.\nExit 1.`
 
+const unboundQuitFailureNotice = (cause: Cause.Cause<unknown>): string =>
+  Cause.hasInterruptsOnly(cause)
+    ? '\nQuitting was interrupted.\nExit 130.'
+    : `\nClosing the session failed (${errorText(Cause.squash(cause))}).\nExit 1.`
+
 const reported = (effect: Effect.Effect<void>): Effect.Effect<void> =>
   Effect.catchCause(effect, cause =>
     Effect.sync(() => {
@@ -957,6 +1042,8 @@ const launchDirectory = Effect.fnUntraced(function* (
     (yield* rootOf(options.cwd)) !== undefined
   )
     return options.cwd
+  const interactive = process.stdin.isTTY === true && process.stdout.isTTY === true
+  if (!interactive && options.task === undefined) return options.cwd
   const dataHome = yield* (
     options.dataHome === undefined ? defaultDataHome : Effect.succeed(options.dataHome)
   ).pipe(Effect.mapError(error => toLauncherError(error, CANNOT_RESOLVE_DATA_HOME)))
@@ -1196,6 +1283,9 @@ const run = Effect.fnUntraced(function* (
       return
   }
   const prepareLifecycle = yield* Effect.cached(dependencies.workspaceLifecycle)
+  const launchGit = yield* inspectCwd(launchCwd)
+  const shouldPrefetchLifecycle =
+    !options.diagnostics && (options.task !== undefined || launchGit.root !== undefined)
   const canPrefetchFreshLaunch =
     !options.diagnostics &&
     options.task === undefined &&
@@ -1209,10 +1299,9 @@ const run = Effect.fnUntraced(function* (
     sessionsPath,
   } = yield* Effect.all(
     {
-      lifecycle: options.diagnostics ? Effect.void : Effect.asVoid(prepareLifecycle),
+      lifecycle: shouldPrefetchLifecycle ? Effect.asVoid(prepareLifecycle) : Effect.void,
       leasePrepare: options.diagnostics ? Effect.void : Effect.ignore(lease.prepare),
       profileState: Effect.gen(function* () {
-        const launchGit = yield* inspectCwd(launchCwd)
         const resolvedSelection = yield* resolveSelection({
           cwd: launchCwd,
           dataHome,
@@ -1349,9 +1438,23 @@ const run = Effect.fnUntraced(function* (
     yield* printDiagnostics(recorded)
     return
   }
-  const workspaceLifecycle = yield* prepareLifecycle
   const sessionFile = sessions.getSessionFile()
-  if (!sessionFile)
+  const sessionCwd = sessions.getCwd()
+  const sessionGitRoot = yield* rootOf(sessionCwd)
+  const recordedMode = resumedPath === undefined ? undefined : modeFromSession(sessions)
+  const fs = yield* FileSystem.FileSystem
+  const sessionCwdIsDirectory =
+    resumedPath !== undefined && recorded === undefined && sessionGitRoot === undefined
+      ? yield* fs.stat(sessionCwd).pipe(
+          Effect.map(info => info.type === 'Directory'),
+          Effect.orElseSucceed(() => false)
+        )
+      : false
+  const isNonGitSession =
+    options.task === undefined &&
+    sessionGitRoot === undefined &&
+    (resumedPath === undefined || recordedMode === 'non-git' || sessionCwdIsDirectory)
+  if (!isNonGitSession && !sessionFile)
     return yield* new LauncherError({
       message: 'A conversation that uses a checkout needs a saved session file',
     })
@@ -1360,15 +1463,19 @@ const run = Effect.fnUntraced(function* (
     Scope.close(scope, Exit.void)
   )
   const webReader = yield* makeLazyWebReader(dataHome, readerScope)
+  const workspaceLifecycle = isNonGitSession ? undefined : yield* prepareLifecycle
   const { attachment, prefetchedModelRuntime, sessionModules } = yield* Effect.all(
     {
-      attachment: Effect.exit(
-        workspaceLifecycle.attach({
-          conversation: { sessionId, sessionFile, dataHome },
-          cwd: sessions.getCwd(),
-          ...(pausedWork === undefined ? {} : { selection: pausedWork.selection }),
-        })
-      ),
+      attachment:
+        workspaceLifecycle === undefined || sessionFile === undefined
+          ? Effect.undefined
+          : Effect.exit(
+              workspaceLifecycle.attach({
+                conversation: { sessionId, sessionFile, dataHome },
+                cwd: sessionCwd,
+                ...(pausedWork === undefined ? {} : { selection: pausedWork.selection }),
+              })
+            ),
       prefetchedModelRuntime: Effect.exit(
         fromPromise('Cannot create Pi model runtime', () =>
           api.ModelRuntime.create({ authPath: globalPiAuthPath() })
@@ -1389,47 +1496,55 @@ const run = Effect.fnUntraced(function* (
     makeLeadProgramStatus,
     makeSessionEnd,
     makeTerminalModuleSource,
+    makeUnboundHost,
     makeWorkspaceHost,
     publicationDestinationsLayer,
     refreshUpdateCheck,
     renderUpdateNoticeLines,
     sameConversation,
   } = sessionModules
-  if (Exit.isFailure(attachment)) {
-    const cause = Cause.squash(attachment.cause)
-    return yield* new LauncherError({
-      message: `Cannot attach this conversation to a checkout: ${errorText(cause)}\n${keptConversationGuidance(sessionFile)}`,
-      cause,
-    })
-  }
-  const attached = attachment.value
-  const effectiveCwd = attached.binding.cwd
-  if (resolve(sessions.getCwd()) !== resolve(effectiveCwd)) {
-    sessions = yield* fromSync('Cannot reopen Pi session at its authorized checkout cwd', () =>
-      api.SessionManager.open(sessionFile, sessionsPath, effectiveCwd)
-    )
-    if (
-      !sameConversation(
-        { sessionId: sessions.getSessionId(), sessionFile: sessions.getSessionFile() },
-        { sessionId, sessionFile }
-      )
-    )
-      return yield* new LauncherError({
-        message: 'Reopened Pi session changed conversation identity',
-      })
-  }
+  let effectiveCwd = sessionCwd
+  let workspaceHost: WorkspaceHost | undefined
+  let unboundHost: UnboundHost | undefined
   const programStatus = makeLeadProgramStatus()
-  const hostServices = publicationDestinationsLayer.pipe(
-    Layer.provideMerge(Layer.mergeAll(NodeFileSystem.layer, NodePath.layer))
-  )
-  const workspaceHost = yield* makeWorkspaceHost({
-    lifecycle: workspaceLifecycle,
-    attachment: attached,
-    dataHome,
-    openSessionManager: (file, cwdOverride) =>
-      api.SessionManager.open(file, sessionsPath, cwdOverride),
-    onParkingChange: programStatus.changed,
-  }).pipe(Effect.provide(hostServices))
+  if (attachment !== undefined && workspaceLifecycle !== undefined && sessionFile !== undefined) {
+    if (Exit.isFailure(attachment)) {
+      const cause = Cause.squash(attachment.cause)
+      return yield* new LauncherError({
+        message: `Cannot attach this conversation to a checkout: ${errorText(cause)}\n${keptConversationGuidance(sessionFile)}`,
+        cause,
+      })
+    }
+    const attached = attachment.value
+    effectiveCwd = attached.binding.cwd
+    if (resolve(sessions.getCwd()) !== resolve(effectiveCwd)) {
+      sessions = yield* fromSync('Cannot reopen Pi session at its authorized checkout cwd', () =>
+        api.SessionManager.open(sessionFile, sessionsPath, effectiveCwd)
+      )
+      if (
+        !sameConversation(
+          { sessionId: sessions.getSessionId(), sessionFile: sessions.getSessionFile() },
+          { sessionId, sessionFile }
+        )
+      )
+        return yield* new LauncherError({
+          message: 'Reopened Pi session changed conversation identity',
+        })
+    }
+    const hostServices = publicationDestinationsLayer.pipe(
+      Layer.provideMerge(Layer.mergeAll(NodeFileSystem.layer, NodePath.layer))
+    )
+    workspaceHost = yield* makeWorkspaceHost({
+      lifecycle: workspaceLifecycle,
+      attachment: attached,
+      dataHome,
+      openSessionManager: (file, cwdOverride) =>
+        api.SessionManager.open(file, sessionsPath, cwdOverride),
+      onParkingChange: programStatus.changed,
+    }).pipe(Effect.provide(hostServices))
+  } else {
+    unboundHost = makeUnboundHost()
+  }
   const sameLaunchCwd = resolve(effectiveCwd) === resolve(launchCwd)
   const effectiveSelection = sameLaunchCwd
     ? selection
@@ -1466,6 +1581,12 @@ const run = Effect.fnUntraced(function* (
         source: effectiveSelection.source,
       })
     })
+  if (unboundHost !== undefined && recordedMode === undefined)
+    yield* Effect.sync(() => {
+      sessions.appendCustomEntry('dev/mode', {
+        mode: 'non-git',
+      })
+    })
   const terminalModule = makeTerminalModuleSource()
   const installationRoot = dependencies.coordination?.installationPath
   const updateCheck = options.probeRuntime
@@ -1473,6 +1594,10 @@ const run = Effect.fnUntraced(function* (
     : inspectUpdateCheck(dataHome, yield* Clock.currentTimeMillis, installationRoot)
   const pendingUpdate = updateCheck.pending
   let updateUi: ExtensionUIContext | undefined
+  const hostParts =
+    workspaceHost !== undefined && workspaceLifecycle !== undefined
+      ? { workspaceHost, lifecycle: workspaceLifecycle }
+      : { unboundHost: unboundHost ?? makeUnboundHost() }
   const createRuntimeFactory = yield* makeRuntimeFactory(
     {
       api,
@@ -1481,8 +1606,7 @@ const run = Effect.fnUntraced(function* (
       dataHome,
       profile,
       guard,
-      workspaceHost,
-      lifecycle: workspaceLifecycle,
+      ...hostParts,
       webReader,
       terminalModule,
       programStatus,
@@ -1516,11 +1640,10 @@ const run = Effect.fnUntraced(function* (
       )
     )
 
+  const activeClose = workspaceHost?.close ?? hostParts.unboundHost?.close ?? Effect.void
   const sessionProgram = Effect.scoped(
     Effect.gen(function* () {
-      yield* Effect.acquireRelease(Effect.succeed(workspaceHost), host =>
-        host.close.pipe(Effect.orDie)
-      )
+      yield* Effect.acquireRelease(Effect.void, () => activeClose.pipe(Effect.orDie))
       const { runtime } = yield* Effect.acquireRelease(
         fromPromise('Cannot create Pi runtime', () =>
           api.createAgentSessionRuntime(createRuntimeFactory, {
@@ -1532,7 +1655,7 @@ const run = Effect.fnUntraced(function* (
           Effect.map(created => {
             fenceRuntimeDisposal(created)
             const dispose = ending.parkPiDispose(created)
-            workspaceHost.bindRuntime(created)
+            workspaceHost?.bindRuntime(created)
             guard.bind(created)
             return { runtime: created, dispose }
           })
@@ -1585,41 +1708,45 @@ const run = Effect.fnUntraced(function* (
     }
     if (ended.phase !== 'quitting') return false
     yield* lease.release
-    const { binding } = workspaceHost.attachment
-    const { delegatedCwds } = workspaceHost
     yield* Effect.sync(() => {
       try {
         process.chdir(returnCwd)
       } catch {}
     })
-    yield* Effect.uninterruptible(
-      Effect.suspend(() => {
-        const interruption = ending.beginSweep(SWEEP_INTERRUPT_NOTICE)
-        let currentCwd: string | undefined
-        try {
-          currentCwd = process.cwd()
-        } catch {}
-        const occupiedPaths = [
-          returnCwd,
-          ...(currentCwd === undefined ? [] : [currentCwd]),
-          binding.conversation.sessionFile,
-        ]
-        return interruption === undefined
-          ? Effect.interrupt
-          : Effect.promise(() => import('./quit-runtime.ts')).pipe(
-              Effect.flatMap(({ sweepAtQuit }) =>
-                sweepAtQuit(workspaceLifecycle, {
-                  anchorWorkspaceId: binding.workspaceId,
-                  delegatedCwds,
-                  occupiedPaths,
-                  detached: workspaceHost.isDetached(),
-                  proceed: interruption.proceed,
-                  terminal: { hold: interruption.hold, module: terminalModule.current() },
-                })
+    if (workspaceHost !== undefined && workspaceLifecycle !== undefined) {
+      const { binding } = workspaceHost.attachment
+      const { delegatedCwds } = workspaceHost
+      const activeHost = workspaceHost
+      const activeLifecycle = workspaceLifecycle
+      yield* Effect.uninterruptible(
+        Effect.suspend(() => {
+          const interruption = ending.beginSweep(SWEEP_INTERRUPT_NOTICE)
+          let currentCwd: string | undefined
+          try {
+            currentCwd = process.cwd()
+          } catch {}
+          const occupiedPaths = [
+            returnCwd,
+            ...(currentCwd === undefined ? [] : [currentCwd]),
+            binding.conversation.sessionFile,
+          ]
+          return interruption === undefined
+            ? Effect.interrupt
+            : Effect.promise(() => import('./quit-runtime.ts')).pipe(
+                Effect.flatMap(({ sweepAtQuit }) =>
+                  sweepAtQuit(activeLifecycle, {
+                    anchorWorkspaceId: binding.workspaceId,
+                    delegatedCwds,
+                    occupiedPaths,
+                    detached: activeHost.isDetached(),
+                    proceed: interruption.proceed,
+                    terminal: { hold: interruption.hold, module: terminalModule.current() },
+                  })
+                )
               )
-            )
-      })
-    )
+        })
+      )
+    }
     requestCleanup(dataHome, 'graceful-exit', dependencies.coordination)
     return true
   }).pipe(
@@ -1637,7 +1764,11 @@ const run = Effect.fnUntraced(function* (
               : write(errorText(Cause.squash(exit.cause)), process.stderr)
           ).pipe(Effect.andThen(recordSignalExit(ended.code)))
         case 'quitting':
-          return write(quitFailureNotice(workspaceHost.isDetached(), exit.cause))
+          return write(
+            workspaceHost === undefined
+              ? unboundQuitFailureNotice(exit.cause)
+              : quitFailureNotice(workspaceHost.isDetached(), exit.cause)
+          )
       }
     })
   )

@@ -14,10 +14,14 @@ import {
   AttemptOutcomeSchema,
   INTEGRATED_CHILD_TOOLS,
   READ_ONLY_CHILD_TOOLS,
+  WorkOwner,
   WorkResultSchema,
   type WorkResult,
 } from '../../src/work/domain.ts'
-import { createWorkExtension } from '../../src/work/extension.ts'
+import { createWorkExtension, LEAD_UNBOUND_TOOL_DESCRIPTION } from '../../src/work/extension.ts'
+import { workOwnerLayer } from '../../src/work/controller.ts'
+import * as ManagedRuntime from 'effect/ManagedRuntime'
+import { waitFor } from '../wait.ts'
 import { workResultText } from '../../src/work/model-text.ts'
 import { childBrief } from '../../src/work/pi-child.ts'
 import { emptyWorkView, VIEW_INTERVAL_MS, type WorkView } from '../../src/work/view.ts'
@@ -26,7 +30,12 @@ import { sessionFacts } from '../../scripts/usage-facts.ts'
 import { readSessions } from '../../scripts/usage-sessions.ts'
 import * as NodeServices from '@effect/platform-node/NodeServices'
 import { openWorkFixture, script } from './work-check-support.ts'
-import { CHILD_EFFORT, CHILD_MODEL, USAGE_MARKER } from './work-child-model.ts'
+import {
+  CHILD_EFFORT,
+  CHILD_MODEL,
+  makeScriptedAgentHost,
+  USAGE_MARKER,
+} from './work-child-model.ts'
 import {
   decodeModelAttempt,
   delivered,
@@ -1251,6 +1260,125 @@ return JSON.stringify({
       await starting
       assert.equal(extension.willReactivate(), false)
       assert.deepEqual(extension.restingState(), { state: 'done' })
+    }
+  )
+
+  await claim(
+    'unbound work mode runs background processes and read-only delegated agents outside Git, refuses delegated write agents and dev private storage, and uses the non-Git tool description',
+    async () => {
+      const nonGitDir = join(fixture.root, 'unbound-work')
+      const unboundDataHome = join(fixture.root, 'unbound-work-data')
+      const unboundAuthority = join(fixture.root, 'unbound-work-authority')
+      mkdirSync(nonGitDir, { recursive: true })
+      mkdirSync(unboundDataHome, { recursive: true, mode: 0o700 })
+      mkdirSync(unboundAuthority, { recursive: true, mode: 0o700 })
+      writeFileSync(join(nonGitDir, 'memo.txt'), 'outside git\n')
+
+      let toolDescription: string | undefined
+      const unboundExt = createWorkExtension({
+        dataHome: unboundDataHome,
+        profile: fixture.profiles.defaultProfile,
+        workspace: { kind: 'unbound', authorityRoot: unboundAuthority },
+        isWorkspaceParked: () => false,
+        workspaceBlockedAccess: didNotRun => didNotRun,
+      })
+      await unboundExt.factory({
+        events: { emit: () => undefined },
+        on: () => undefined,
+        registerTool: (tool: { readonly description: string }) => {
+          toolDescription = tool.description
+        },
+        registerCommand: () => undefined,
+      } as never)
+      assert.equal(toolDescription, LEAD_UNBOUND_TOOL_DESCRIPTION)
+
+      const layer = workOwnerLayer({
+        dataHome: unboundDataHome,
+        cwd: nonGitDir,
+        sessionId: 'unbound-work-session',
+        profile: fixture.profiles.defaultProfile,
+        workspace: { kind: 'unbound', authorityRoot: unboundAuthority },
+        host: makeScriptedAgentHost(),
+      })
+      const ownerRuntime = ManagedRuntime.make(layer)
+      const waitOpts = { attempts: 600, intervalMs: 50 }
+      try {
+        const proc = await ownerRuntime.runPromise(
+          Effect.flatMap(WorkOwner, owner =>
+            owner.startProcess({ taskId: 'unbound-proc', command: 'cat memo.txt' })
+          )
+        )
+        const procDone = await waitFor(
+          'unbound process completion',
+          async () => {
+            const view = await ownerRuntime.runPromise(
+              Effect.flatMap(WorkOwner, owner => owner.inspect(proc.id))
+            )
+            return view.status === 'completed' ? view : undefined
+          },
+          waitOpts
+        )
+        assert.equal(procDone.status, 'completed')
+        assert.match(procDone.logs.find(log => log.stream === 'stdout')?.text ?? '', /outside git/)
+
+        const roAgent = await ownerRuntime.runPromise(
+          Effect.flatMap(WorkOwner, owner =>
+            owner.startAgent({
+              taskId: 'unbound-ro',
+              access: 'read-only',
+              prompt: script([
+                { content: [toolCall('ro-read', 'read', { path: 'memo.txt' })] },
+                { content: [{ type: 'text', text: 'read memo outside git' }] },
+              ]),
+            })
+          )
+        )
+        const roDone = await waitFor(
+          'unbound read-only agent completion',
+          async () => {
+            const view = await ownerRuntime.runPromise(
+              Effect.flatMap(WorkOwner, owner => owner.inspect(roAgent.id))
+            )
+            return view.status === 'completed' || view.status === 'failed' ? view : undefined
+          },
+          waitOpts
+        )
+        assert.equal(roDone.status, 'completed', roDone.error)
+        assert.match(
+          roDone.logs.find(log => log.stream === 'result')?.text ?? '',
+          /read memo outside git/
+        )
+
+        await assert.rejects(
+          () =>
+            ownerRuntime.runPromise(
+              Effect.flatMap(WorkOwner, owner =>
+                owner.startAgent({
+                  taskId: 'unbound-write',
+                  access: 'write',
+                  prompt: 'try write',
+                })
+              )
+            ),
+          /Delegated write agents require a Git repository/
+        )
+
+        await assert.rejects(
+          () =>
+            ownerRuntime.runPromise(
+              Effect.flatMap(WorkOwner, owner =>
+                owner.startProcess({
+                  taskId: 'unbound-private',
+                  cwd: unboundDataHome,
+                  command: 'pwd',
+                })
+              )
+            ),
+          /dev private storage/
+        )
+      } finally {
+        await ownerRuntime.dispose()
+      }
     }
   )
 } finally {

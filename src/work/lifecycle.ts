@@ -23,8 +23,8 @@ export interface AttemptResultFacts extends AttemptProgressFacts {
 }
 
 export interface AttemptCompletionFacts {
-  readonly artifactAtCompletion: ArtifactState
-  readonly changedDuringRun: boolean | 'unknown'
+  readonly artifactAtCompletion?: ArtifactState
+  readonly changedDuringRun?: boolean | 'unknown'
   readonly completedAt: number
   readonly cleanupError?: string
 }
@@ -419,8 +419,9 @@ const makeLifecycle = (initial: AttemptRecord): AttemptLifecycle => {
       )
         terminalStatus = 'cancelled'
       return changed(() => {
-        put('artifactAtCompletion', facts.artifactAtCompletion)
-        put('changedDuringRun', facts.changedDuringRun)
+        if (facts.artifactAtCompletion !== undefined)
+          put('artifactAtCompletion', facts.artifactAtCompletion)
+        if (facts.changedDuringRun !== undefined) put('changedDuringRun', facts.changedDuringRun)
         if (facts.cleanupError !== undefined) put('cleanupError', facts.cleanupError)
         if (
           state.record.kind === 'agent' &&
