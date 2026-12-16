@@ -12,7 +12,7 @@ import {
 import { userInfo } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { errorText, hasErrorCode } from '../core/error-text.ts'
-import { effectiveUid, native } from '../core/native.ts'
+import { native } from '../core/native.ts'
 import { invalid, requireReview, unavailable, WorkspaceError, WorkspaceId } from './domain.ts'
 
 export const lstatIfExists = (path: string) => {
@@ -105,8 +105,6 @@ export const fsyncParent = (path: string): void => fsyncPath(dirname(path), true
 export const assertPrivateDirectoryInfo = (path: string, info: Stats): void => {
   if (!info.isDirectory() || info.isSymbolicLink())
     return unavailable(`Unsafe dev storage directory: ${path}`)
-  if (info.uid !== effectiveUid() || (info.mode & 0o077) !== 0)
-    return unavailable(`Dev storage directory is not private to this account: ${path}`)
 }
 
 export const privateDirectory = (path: string, create: boolean, durable = true): void => {
@@ -166,22 +164,8 @@ export const ensureDirectoryPath = (path: string): void => {
 }
 
 export const assertPrivateFileInfo = (path: string, info: Stats): void => {
-  if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1)
+  if (!info.isFile() || info.isSymbolicLink())
     return unavailable(`Unsafe dev storage file: ${path}`)
-  if (info.uid !== effectiveUid() || (info.mode & 0o077) !== 0)
-    return unavailable(`Dev storage file is not private to this account: ${path}`)
-}
-
-export const privateFile = (path: string): void => {
-  let info: Stats | undefined
-  try {
-    info = lstatIfExists(path)
-  } catch (cause) {
-    if (cause instanceof WorkspaceError) throw cause
-    return unavailable(`Cannot verify dev storage file ${path}: ${errorText(cause)}`)
-  }
-  if (info === undefined) return unavailable(`Unsafe dev storage file: ${path}`)
-  assertPrivateFileInfo(path, info)
 }
 
 const SUPPORTED_FILESYSTEMS = new Set(['apfs', 'hfs'])

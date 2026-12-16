@@ -1,4 +1,4 @@
-import { lstatSync, realpathSync } from 'node:fs'
+import { lstatSync } from 'node:fs'
 import type { DatabaseSync } from 'node:sqlite'
 import { inDb, validateWorkspaceIdentity, type WorkspaceAuthority } from './authority.ts'
 import type { ReleaseDecider, WorkspaceHead, WorkspaceId, WorkspaceView } from './domain.ts'
@@ -23,21 +23,13 @@ import {
   type WorkspaceRecord,
 } from './records.ts'
 import { errorText, hasErrorCode } from '../core/error-text.ts'
-import { effectiveUid } from '../core/native.ts'
 import { instruction, pendingStage, releaseNext } from './labels.ts'
 import { lstatIfExists } from './platform.ts'
 
 const logAvailability = (path: string): boolean | undefined => {
   try {
     const info = lstatSync(path)
-    return (
-      info.isFile() &&
-      !info.isSymbolicLink() &&
-      info.nlink === 1 &&
-      info.uid === effectiveUid() &&
-      (info.mode & 0o400) !== 0 &&
-      realpathSync.native(path) === path
-    )
+    return info.isFile() && !info.isSymbolicLink() && (info.mode & 0o400) !== 0
   } catch (cause) {
     return hasErrorCode(cause, 'ENOENT') ? false : undefined
   }

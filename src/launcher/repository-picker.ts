@@ -113,11 +113,9 @@ const sessionUse = Effect.fnUntraced(function* (path: string) {
 const scanSessionUsesNative = (
   sessionsPath: string
 ): readonly { readonly cwd: string; readonly at: number }[] | undefined => {
-  const uid = process.geteuid?.()
-  if (uid === undefined) return undefined
   let tuples: ReturnType<ReturnType<typeof native>['scanSessionDirectory']>
   try {
-    tuples = native().scanSessionDirectory(sessionsPath, uid, 0)
+    tuples = native().scanSessionDirectory(sessionsPath, 0)
   } catch (cause) {
     const message = errorText(cause)
     if (message.includes('No such file or directory') || message.includes('ENOENT')) return []

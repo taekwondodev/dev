@@ -260,103 +260,6 @@ try {
       )
     }
   )
-  await claim(
-    'verifySqliteFiles enforces parent privacy, regular single-link files, private sidecars and exact uid validation',
-    async () => {
-      const { native } = await import('../src/core/native.ts')
-      const uid = process.getuid?.() ?? 0
-      const base = join(root, 'sqlite-verify')
-      const privateDir = join(base, 'private')
-      mkdirSync(privateDir, { recursive: true, mode: 0o700 })
-      chmodSync(privateDir, 0o700)
-      const dbPath = join(privateDir, 'records.sqlite')
-      writeFileSync(dbPath, 'fixture', { mode: 0o600 })
-      chmodSync(dbPath, 0o600)
-      const stat = lstatSync(dbPath, { bigint: true })
-      assert.deepEqual(native().verifySqliteFiles(dbPath, uid, privateDir), {
-        ok: true,
-        identity: `${stat.dev}:${stat.ino}`,
-      })
-      assert.throws(() => native().verifySqliteFiles(dbPath, Number.NaN, privateDir))
-      assert.throws(() => native().verifySqliteFiles(dbPath, -1, privateDir))
-      assert.deepEqual(native().verifySqliteFiles(dbPath, uid, join(base, 'no-such-dir')), {
-        ok: false,
-        kind: 'dir-missing',
-        target: join(base, 'no-such-dir'),
-      })
-      const parentLink = join(base, 'dir-link')
-      symlinkSync(privateDir, parentLink)
-      assert.deepEqual(native().verifySqliteFiles(dbPath, uid, parentLink), {
-        ok: false,
-        kind: 'dir-unsafe',
-        target: parentLink,
-      })
-      const publicDir = join(base, 'public')
-      mkdirSync(publicDir, { mode: 0o755 })
-      chmodSync(publicDir, 0o755)
-      assert.deepEqual(native().verifySqliteFiles(dbPath, uid, publicDir), {
-        ok: false,
-        kind: 'dir-not-private',
-        target: publicDir,
-      })
-      const missingDb = join(privateDir, 'missing.sqlite')
-      assert.deepEqual(native().verifySqliteFiles(missingDb, uid, privateDir), {
-        ok: false,
-        kind: 'missing',
-        target: missingDb,
-      })
-      const dbLink = join(privateDir, 'link.sqlite')
-      symlinkSync(dbPath, dbLink)
-      assert.deepEqual(native().verifySqliteFiles(dbLink, uid, privateDir), {
-        ok: false,
-        kind: 'file-unsafe',
-        target: dbLink,
-      })
-      const hardlinked = join(privateDir, 'hardlinked.sqlite')
-      writeFileSync(hardlinked, 'fixture', { mode: 0o600 })
-      chmodSync(hardlinked, 0o600)
-      linkSync(hardlinked, join(privateDir, 'hardlinked-alias.sqlite'))
-      assert.deepEqual(native().verifySqliteFiles(hardlinked, uid, privateDir), {
-        ok: false,
-        kind: 'file-unsafe',
-        target: hardlinked,
-      })
-      const publicDb = join(privateDir, 'public.sqlite')
-      writeFileSync(publicDb, 'fixture', { mode: 0o644 })
-      chmodSync(publicDb, 0o644)
-      assert.deepEqual(native().verifySqliteFiles(publicDb, uid, privateDir), {
-        ok: false,
-        kind: 'file-not-private',
-        target: publicDb,
-      })
-      const walPath = `${dbPath}-wal`
-      writeFileSync(walPath, 'wal', { mode: 0o600 })
-      chmodSync(walPath, 0o600)
-      const walHardlink = join(privateDir, 'wal-alias')
-      linkSync(walPath, walHardlink)
-      assert.deepEqual(native().verifySqliteFiles(dbPath, uid, privateDir), {
-        ok: false,
-        kind: 'sidecar-unsafe',
-        target: walPath,
-      })
-      rmSync(walHardlink)
-      assert.equal(native().verifySqliteFiles(dbPath, uid, privateDir).ok, true)
-      chmodSync(walPath, 0o644)
-      assert.deepEqual(native().verifySqliteFiles(dbPath, uid, privateDir), {
-        ok: false,
-        kind: 'sidecar-unsafe',
-        target: walPath,
-      })
-      rmSync(walPath)
-      const shmPath = `${dbPath}-shm`
-      symlinkSync(dbPath, shmPath)
-      assert.deepEqual(native().verifySqliteFiles(dbPath, uid, privateDir), {
-        ok: false,
-        kind: 'sidecar-unsafe',
-        target: shmPath,
-      })
-    }
-  )
 
   await claim(
     'syncFileCoW and syncDirectoryCoW clone files with exact nanosecond reuse, 0600/0700 modes, symlink/skip filtering and stale pruning',
@@ -509,28 +412,16 @@ try {
       const hlDirAlias = join(cowRoot, 'hl-dir-alias.txt')
       const clonedDirIno = lstatSync(hlDstFile).ino
       linkSync(hlDstFile, hlDirAlias)
-      assert.equal(
-        lstatSync(hlDstFile, { bigint: true }).mtimeNs,
-        lstatSync(hlSrcFile, { bigint: true }).mtimeNs
-      )
-      assert.equal(lstatSync(hlDstFile).nlink, 2)
       native().syncDirectoryCoW(hardlinkSrcDir, hardlinkDstDir, true, [])
-      assert.equal(lstatSync(hlDstFile).nlink, 1)
-      assert.notEqual(lstatSync(hlDstFile).ino, clonedDirIno)
+      assert.equal(lstatSync(hlDstFile).ino, clonedDirIno)
 
       const hlExtra = join(cowRoot, 'hl-extra.txt')
       const hlSingleDst = join(cowRoot, 'hl-single-dst.txt')
       native().syncFileCoW(hlSrcFile, hlSingleDst, false)
       const clonedSingleIno = lstatSync(hlSingleDst).ino
       linkSync(hlSingleDst, hlExtra)
-      assert.equal(
-        lstatSync(hlSingleDst, { bigint: true }).mtimeNs,
-        lstatSync(hlSrcFile, { bigint: true }).mtimeNs
-      )
-      assert.equal(lstatSync(hlSingleDst).nlink, 2)
       native().syncFileCoW(hlSrcFile, hlSingleDst, true)
-      assert.equal(lstatSync(hlSingleDst).nlink, 1)
-      assert.notEqual(lstatSync(hlSingleDst).ino, clonedSingleIno)
+      assert.equal(lstatSync(hlSingleDst).ino, clonedSingleIno)
 
       const dirOverFile = join(cowRoot, 'dir-over-file')
       mkdirSync(join(dirOverFile, 'inner'), { recursive: true })
@@ -553,7 +444,7 @@ try {
   )
 
   await claim(
-    'flockAcquire, flockRelease and flockProbe enforce shared/exclusive locking, symlinks, FIFOs, mode/hardlink safety and worker-exit release',
+    'flockAcquire, flockRelease and flockProbe enforce shared/exclusive locking, symlinks, FIFOs and worker-exit release',
     async () => {
       const { native } = await import('../src/core/native.ts')
       const lockDir = join(root, 'flock-tests')
@@ -602,13 +493,6 @@ try {
       })
       const held = native().flockAcquire(lockPath, false, 0, false)
       assert.equal(held.ok, true)
-      chmodSync(lockPath, 0o644)
-      assert.equal(native().flockProbe(lockPath, true), 'unsafe')
-      chmodSync(lockPath, 0o600)
-      const hardlinkPath = join(lockDir, 'hardlink.lock')
-      linkSync(lockPath, hardlinkPath)
-      assert.equal(native().flockProbe(lockPath, true), 'unsafe')
-      rmSync(hardlinkPath)
       assert.equal(native().flockProbe(lockPath, true), 'held')
       native().flockRelease(held.fd)
       const workerLock = join(lockDir, 'worker-exit.lock')
@@ -739,9 +623,6 @@ try {
       const ubsan = createRequire(import.meta.url)(ubsanOut) as DevNative
       const probeDir = join(root, 'ubsan-probe')
       mkdirSync(probeDir, { mode: 0o700 })
-      const probeDb = join(probeDir, 'db.sqlite')
-      writeFileSync(probeDb, '', { mode: 0o600 })
-      assert.equal(ubsan.verifySqliteFiles(probeDb, process.geteuid?.() ?? 0, probeDir).ok, true)
       assert.ok(ubsan.processTable().length > 0)
       const selfInfo = ubsan.processInfo(process.pid)
       assert.ok(selfInfo !== null)
@@ -808,7 +689,7 @@ try {
       mkdirSync(ubsanSessions, { mode: 0o700 })
       writeFileSync(join(ubsanSessions, 'a.jsonl'), '{"id":"a"}\n', { mode: 0o600 })
       writeFileSync(join(ubsanSessions, 'b.jsonl'), '{"id":"b"}\n', { mode: 0o600 })
-      const ubsanScanned = ubsan.scanSessionDirectory(ubsanSessions, process.getuid?.() ?? 0, 1)
+      const ubsanScanned = ubsan.scanSessionDirectory(ubsanSessions, 1)
       assert.equal(ubsanScanned.length, 2)
       const ubsanListed = ubsan.listRegularFilesMtime(ubsanSessions, '.jsonl')
       assert.equal(ubsanListed.names.length, 2)
@@ -945,7 +826,10 @@ try {
       const hardlink = join(checkout, 'src', 'hard.ts')
       linkSync(file, hardlink)
       assert.deepEqual(native().inspectWriteDestination(hardlink, checkout, authority, null), {
-        kind: 'not-regular-file',
+        kind: 'ok',
+        path: hardlink,
+        checkout,
+        workspace: true,
       })
       rmSync(hardlink)
       const notDir = native().inspectWriteDestination(
@@ -1043,17 +927,19 @@ try {
       const plainHardlink = join(base, 'plain-hardlink.txt')
       linkSync(plainOutside, plainHardlink)
       assert.deepEqual(native().inspectWriteDestination(plainHardlink, null, authority, null), {
-        kind: 'not-regular-file',
+        kind: 'ok',
+        path: plainHardlink,
+        checkout: null,
+        workspace: false,
       })
       rmSync(plainHardlink)
     }
   )
 
   await claim(
-    'scanSessionDirectory and unlinkVerifiedFiles enforce uid, symlinks, hardlinks, large headers, and nanosecond mtime identity',
+    'scanSessionDirectory and unlinkVerifiedFiles skip symlinks, preserve large headers, and enforce nanosecond mtime identity',
     async () => {
       const { native } = await import('../src/core/native.ts')
-      const uid = process.getuid?.() ?? 0
       const base = join(root, 'session-scan')
       const dir = join(base, 'sessions')
       mkdirSync(dir, { recursive: true, mode: 0o700 })
@@ -1068,10 +954,10 @@ try {
       writeFileSync(outside, '{"id":"out"}\n', { mode: 0o600 })
       symlinkSync(outside, join(dir, 'link.jsonl'))
       linkSync(outside, join(dir, 'hard.jsonl'))
-      assert.deepEqual(native().scanSessionDirectory(dir, uid, 10), [])
-      const scanned = native().scanSessionDirectory(dir, uid, 1)
+      assert.deepEqual(native().scanSessionDirectory(dir, 10), [])
+      const scanned = native().scanSessionDirectory(dir, 1)
       const byName = new Map(scanned.map(row => [row[0], row]))
-      assert.deepEqual([...byName.keys()].toSorted(), ['small.jsonl', 'wide.jsonl'])
+      assert.deepEqual([...byName.keys()].toSorted(), ['hard.jsonl', 'small.jsonl', 'wide.jsonl'])
       assert.equal(byName.get('small.jsonl')?.[1], '{"id":"small"}')
       assert.equal(byName.get('wide.jsonl')?.[1], wideHeader)
       const smallRow = byName.get('small.jsonl')
@@ -1085,7 +971,7 @@ try {
       assert.equal(existsSync(small), true)
       const rescanned = new Map(
         native()
-          .scanSessionDirectory(dir, uid, 1)
+          .scanSessionDirectory(dir, 1)
           .map(row => [row[0], row])
       )
       const freshSmall = rescanned.get('small.jsonl')
@@ -1199,7 +1085,6 @@ try {
     'trailing slashes, Unix sockets and dangling symlink ancestors fail closed',
     async () => {
       const { native } = await import('../src/core/native.ts')
-      const uid = process.getuid?.() ?? 0
       const base = join(root, 'hardening-regressions')
       const realDir = join(base, 'real')
       const linkDir = join(base, 'link')
@@ -1210,16 +1095,6 @@ try {
       const dbPath = join(realDir, 'state.sqlite')
       writeFileSync(dbPath, 'db', { mode: 0o600 })
       chmodSync(dbPath, 0o600)
-      assert.deepEqual(native().verifySqliteFiles(dbPath, uid, `${linkDir}/`), {
-        ok: false,
-        kind: 'dir-unsafe',
-        target: `${linkDir}/`,
-      })
-      assert.deepEqual(native().verifySqliteFiles(`${dbPath}/`, uid, realDir), {
-        ok: false,
-        kind: 'file-unsafe',
-        target: `${dbPath}/`,
-      })
 
       const socketDir = realpathSync(mkdtempSync('/tmp/dev-sock-'))
       const socketPath = join(socketDir, 's')

@@ -106,7 +106,7 @@ try {
     const checkoutScope = { checkout: cwd, authorityRoot: authority.effect.root }
     const validatePath = async (path: string) => classifyWriteDestination(checkoutScope, cwd, path)
     await claim(
-      'native writes classify external aliases and other repositories, redirect other worktrees of the bound repository, and refuse traversal, metadata and hard links',
+      'native writes classify external aliases and other repositories, redirect other worktrees of the bound repository, and refuse traversal and metadata paths',
       async () => {
         await validatePath('new/directory/file.txt')
         await assert.rejects(validatePath('../escape.txt'), /traverse/)
@@ -237,7 +237,11 @@ try {
           path: join(nestedClone, 'file.txt'),
           checkout: nestedClone,
         })
-        await assert.rejects(validatePath('hardlink.txt'), /hard links/)
+        assert.deepEqual(await validatePath('hardlink.txt'), {
+          kind: 'workspace',
+          operand: join(cwd, 'hardlink.txt'),
+          path: join(cwd, 'hardlink.txt'),
+        })
       }
     )
     const delegatedGrant = await claim(
@@ -775,7 +779,7 @@ try {
         await admit(sentinel)
         await assert.rejects(admit(sentinel), /has not finished/)
         await Effect.runPromise(nativeWrites.finish(sentinel))
-        for (const kind of ['ancestor', 'checkout', 'final-link', 'hard-link']) {
+        for (const kind of ['ancestor', 'checkout', 'final-link']) {
           const directory = join(external, kind)
           const file = join(directory, 'file')
           await mkdir(directory)
@@ -787,8 +791,7 @@ try {
           } else if (kind === 'checkout') await exec('git', ['init', '--quiet', directory])
           else {
             await rm(file)
-            if (kind === 'final-link') await symlink(sentinel, file)
-            else await link(sentinel, file)
+            await symlink(sentinel, file)
           }
           await assert.rejects(
             nativeWrites.writeOperations.writeFile(file, 'forbidden'),
@@ -796,7 +799,6 @@ try {
           )
           await Effect.runPromise(nativeWrites.finish(file))
           assert.equal(await readFile(sentinel, 'utf8'), 'two')
-          if (kind === 'hard-link') await rm(file)
           assert.ok(!existsSync(join(external, 'file')))
         }
         const original = join(external, 'original')

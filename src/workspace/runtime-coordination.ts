@@ -146,16 +146,16 @@ const canonicalConversation = (path: string): string => {
   const absolute = resolve(path)
   const direct = lstatIfExists(absolute)
   if (direct === undefined) return conversationFileSlot(absolute, undefined)
-  if (direct.isSymbolicLink() || !direct.isFile() || direct.nlink !== 1)
+  if (direct.isSymbolicLink() || !direct.isFile())
     throw new Error(
-      `Conversation file is not a regular, uniquely linked file: ${path}. The session path is not a regular conversation file; its filesystem entry was not modified.`
+      `Conversation file is not a regular file: ${path}. The session path is not a regular conversation file; its filesystem entry was not modified.`
     )
   const canonical = canonicalConversationFile(absolute)
   if (canonical !== absolute) {
     const info = lstatSync(canonical)
-    if (info.isSymbolicLink() || !info.isFile() || info.nlink !== 1)
+    if (info.isSymbolicLink() || !info.isFile())
       throw new Error(
-        `Conversation file is not a regular, uniquely linked file: ${path}. The session path is not a regular conversation file; its filesystem entry was not modified.`
+        `Conversation file is not a regular file: ${path}. The session path is not a regular conversation file; its filesystem entry was not modified.`
       )
   }
   return canonical

@@ -236,15 +236,13 @@ static bool getattr_canonical_dir(const char *path, char *out_path) {
   return extract_attr_path(raw, total_len, ref_offset, fullpath, out_path);
 }
 
-static bool getattr_existing_regular(
-    const char *path, char *out_path, uint32_t *out_nlink, int *out_errno) {
+static bool getattr_existing_regular(const char *path, char *out_path, int *out_errno) {
   struct attrlist al;
   memset(&al, 0, sizeof al);
   al.bitmapcount = ATTR_BIT_MAP_COUNT;
   al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_OBJTYPE | ATTR_CMN_FULLPATH;
-  al.fileattr = ATTR_FILE_LINKCOUNT;
   char raw[sizeof(uint32_t) + sizeof(attribute_set_t) + sizeof(fsobj_type_t) +
-           sizeof(attrreference_t) + sizeof(uint32_t) + PATH_MAX];
+           sizeof(attrreference_t) + PATH_MAX];
   if (getattrlist(path, &al, raw, sizeof raw, FSOPT_NOFOLLOW | FSOPT_REPORT_FULLSIZE) != 0) {
     *out_errno = errno;
     return false;
@@ -252,16 +250,15 @@ static bool getattr_existing_regular(
   *out_errno = 0;
   uint32_t total_len = 0;
   memcpy(&total_len, raw, sizeof total_len);
-  size_t header_len = sizeof(uint32_t) + sizeof(attribute_set_t) + sizeof(fsobj_type_t) +
-                      sizeof(attrreference_t) + sizeof(uint32_t);
+  size_t header_len =
+      sizeof(uint32_t) + sizeof(attribute_set_t) + sizeof(fsobj_type_t) + sizeof(attrreference_t);
   if (total_len < header_len || total_len > sizeof raw) return false;
   size_t off = sizeof(uint32_t);
   attribute_set_t ret;
   memcpy(&ret, raw + off, sizeof ret);
   off += sizeof ret;
   if ((ret.commonattr & (ATTR_CMN_OBJTYPE | ATTR_CMN_FULLPATH)) !=
-          (ATTR_CMN_OBJTYPE | ATTR_CMN_FULLPATH) ||
-      (ret.fileattr & ATTR_FILE_LINKCOUNT) == 0)
+      (ATTR_CMN_OBJTYPE | ATTR_CMN_FULLPATH))
     return false;
   fsobj_type_t objtype = VNON;
   memcpy(&objtype, raw + off, sizeof objtype);
@@ -270,12 +267,7 @@ static bool getattr_existing_regular(
   size_t ref_offset = off;
   attrreference_t fullpath;
   memcpy(&fullpath, raw + off, sizeof fullpath);
-  off += sizeof fullpath;
-  uint32_t nlink = 0;
-  memcpy(&nlink, raw + off, sizeof nlink);
-  if (!extract_attr_path(raw, total_len, ref_offset, fullpath, out_path)) return false;
-  *out_nlink = nlink;
-  return true;
+  return extract_attr_path(raw, total_len, ref_offset, fullpath, out_path);
 }
 
 napi_value inspect_write_destination(napi_env env, napi_callback_info info) {
@@ -326,10 +318,8 @@ napi_value inspect_write_destination(napi_env env, napi_callback_info info) {
   bool fast_resolved = false;
 
   int existing_err = 0;
-  uint32_t existing_nlink = 0;
-  if (getattr_existing_regular(absolute, canonical_path, &existing_nlink, &existing_err)) {
+  if (getattr_existing_regular(absolute, canonical_path, &existing_err)) {
     existing_st.st_mode = S_IFREG;
-    existing_st.st_nlink = existing_nlink == 1u ? 1 : 2;
     missing_count = 0;
     fast_resolved = true;
   } else if (existing_err == ENOENT) {
@@ -393,7 +383,7 @@ napi_value inspect_write_destination(napi_env env, napi_callback_info info) {
         return make_write_dest_refusal(env, "parent-not-dir", canonical_ancestor);
     }
   } else {
-    if (!S_ISREG(existing_st.st_mode) || existing_st.st_nlink != 1)
+    if (!S_ISREG(existing_st.st_mode))
       return make_write_dest_refusal(env, "not-regular-file", NULL);
   }
 

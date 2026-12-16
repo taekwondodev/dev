@@ -17,7 +17,7 @@ import { blocked, requireReview, unavailable, WorkspaceError, WorkspaceId } from
 import type { GitWorkspace } from './git.ts'
 import { errorText } from '../core/error-text.ts'
 import type { GateRelease } from '../core/lock-file.ts'
-import { effectiveUid, native } from '../core/native.ts'
+import { native } from '../core/native.ts'
 import {
   canonicalPathSlot,
   conversationFileSlot,
@@ -160,9 +160,6 @@ const tryHoldLock = (lock: LockSpec): GateRelease | 'missing' => {
       unavailable(`Unsafe ${lock.name.toLowerCase()}: ${lock.path}`)
     }
     ;({ fd } = acquired)
-    if (acquired.nlink !== 1) unavailable(`Unsafe ${lock.name.toLowerCase()}: ${lock.path}`)
-    if (acquired.uid !== effectiveUid() || (acquired.mode & 0o077) !== 0)
-      unavailable(`${lock.name} is not private to this account: ${lock.path}`)
     const lockedFd = fd
     fd = undefined
     return releaseLockedFd(lockedFd, lock.releaseFailure)
@@ -192,9 +189,7 @@ export const validateProtocol = (path: string): WorkspaceId => {
   try {
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     const info = fstatSync(fd)
-    if (!info.isFile() || info.nlink !== 1) return unavailable(`Unsafe dev storage file: ${path}`)
-    if (info.uid !== effectiveUid() || (info.mode & 0o077) !== 0)
-      return unavailable(`Dev storage file is not private to this account: ${path}`)
+    if (!info.isFile()) return unavailable(`Unsafe dev storage file: ${path}`)
     const raw = readMarkerFromFd(fd)
     try {
       return decodeProtocolMarker(raw).namespaceId
@@ -231,9 +226,6 @@ export const acquireProtocolGateWithId = (
       unavailable(`Unsafe dev storage file: ${path}`)
     }
     ;({ fd } = acquired)
-    if (acquired.nlink !== 1) unavailable(`Unsafe dev storage file: ${path}`)
-    if (acquired.uid !== effectiveUid() || (acquired.mode & 0o077) !== 0)
-      unavailable(`Dev storage file is not private to this account: ${path}`)
     const raw = readMarkerFromFd(fd)
     let id: WorkspaceId
     try {

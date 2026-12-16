@@ -151,9 +151,9 @@ export const makeNativeWrites = (options: {
       const handle = await open(path, NO_FOLLOW_WRITE)
       try {
         const info = await handle.stat()
-        if (!info.isFile() || info.nlink !== 1)
+        if (!info.isFile())
           throw new NativeWriteRefused({
-            message: 'Write destination must be a regular file without hard links',
+            message: 'Write destination must be a regular file',
           })
         await handle.truncate(0)
         await handle.writeFile(content, { encoding: 'utf-8' })
@@ -178,9 +178,9 @@ export const makeNativeWrites = (options: {
           const handle = await open(path, NO_FOLLOW_ACCESS)
           try {
             const info = await handle.stat()
-            if (!info.isFile() || info.nlink !== 1)
+            if (!info.isFile())
               throw new NativeWriteRefused({
-                message: 'Write destination must be a regular file without hard links',
+                message: 'Write destination must be a regular file',
               })
           } finally {
             try {
@@ -193,9 +193,9 @@ export const makeNativeWrites = (options: {
           const handle = await open(path, NO_FOLLOW_READ)
           try {
             const info = await handle.stat()
-            if (!info.isFile() || info.nlink !== 1)
+            if (!info.isFile())
               throw new NativeWriteRefused({
-                message: 'Write destination must be a regular file without hard links',
+                message: 'Write destination must be a regular file',
               })
             return await handle.readFile()
           } finally {

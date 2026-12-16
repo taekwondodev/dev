@@ -14,7 +14,6 @@ NAPI_MODULE_INIT() {
     const char *name;
     napi_callback fn;
   } EXPORTS[] = {
-      {"verifySqliteFiles", verify_sqlite_files},
       {"filesystem", filesystem},
       {"processInfo", process_info},
       {"processTable", process_table},

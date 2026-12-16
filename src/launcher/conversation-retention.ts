@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
 import { errorText } from '../core/error-text.ts'
-import { effectiveUid, native, type VerifiedUnlinkTuple } from '../core/native.ts'
+import { native, type VerifiedUnlinkTuple } from '../core/native.ts'
 import type { ProtectedReferences } from '../work/domain.ts'
 import { defaultAuthorityRoot } from '../workspace/authority-root.ts'
 import type { ConversationIdentity } from '../workspace/retention.ts'
@@ -52,8 +52,7 @@ interface Candidate {
 }
 
 const inventory = (directory: string, retained: number): readonly Candidate[] => {
-  const uid = effectiveUid()
-  const entries = native().scanSessionDirectory(directory, uid, retained)
+  const entries = native().scanSessionDirectory(directory, retained)
   const candidates: Candidate[] = []
   for (const [name, line, dev, ino, mtimeNs] of entries) {
     try {
@@ -104,9 +103,8 @@ export const cleanConversationsWithProtected = Effect.fnUntraced(function* (
     try: () => {
       const resolved = realpathSync.native(dataHome)
       const directInfo = lstatSync(dataHome)
-      const resolvedInfo = resolved === dataHome ? directInfo : lstatSync(resolved)
-      if (!directInfo.isDirectory() || resolvedInfo.uid !== effectiveUid())
-        throw new Error('Cleanup requires a data home of the current user, without a symlink')
+      if (!directInfo.isDirectory())
+        throw new Error('Cleanup requires a data home directory without a symlink')
       return resolved
     },
     catch: cleanupError,
