@@ -1357,7 +1357,9 @@ export const integrationFacts = (
   }
   if (found.size === 0 && unknown.length === 0)
     rejected.push(
-      `GitHub lists no merged pull request for this worktree's HEAD, starting commit or other task checkouts in ${target.repository}`
+      completionRole === 'branch'
+        ? `GitHub lists no merged pull request for this worktree's HEAD in ${target.repository}`
+        : `GitHub lists no merged pull request for this worktree's HEAD, starting commit or other task checkouts in ${target.repository}`
     )
   return { tip: tip.sha, headInTip, pullRequests, rejected, unknown }
 }

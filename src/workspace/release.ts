@@ -857,9 +857,7 @@ const prepareWorkspaceStage = (
               reasons: [...uses.reasons, ...evidence.reasons, completion.reason],
               nextActions: [
                 instruction(
-                  evidence.verdict === 'invalid'
-                    ? 'Resolve each blocker (resolve the conflict or remove the nested repository), then check again.'
-                    : 'Fix unreadable or unsupported files, then check again. Dev will not delete what it cannot inspect.'
+                  'Resolve each blocker (resolve the conflict or remove the nested repository), then check again.'
                 ),
                 clear(reservation.taskId),
               ],

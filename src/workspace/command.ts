@@ -468,7 +468,7 @@ export const formatSweepReceipt = (receipt: SweepReceipt): string => {
   return [
     `Automatic cleanup ${moment}:`,
     ...receipt.rows.flatMap(sweepRowText),
-    `Summary: ${terminal}/${attempted.length} eligible checkout(s) removed or freed; ${retained} retained or skipped${failures === 0 ? '' : `; ${failures} failure(s) needing review`}${deferred === 0 ? '' : `; ${deferred} task(s) deferred to the next cleanup`}${artifacts === 0 ? '' : `; ${artifacts} task artifact director${artifacts === 1 ? 'y' : 'ies'} reported`}.`,
+    `Summary: ${terminal}/${attempted.length} eligible checkout(s) removed or freed; ${retained} retained${failures === 0 ? '' : `; ${failures} failure(s) needing review`}${deferred === 0 ? '' : `; ${deferred} task(s) deferred to the next cleanup`}${artifacts === 0 ? '' : `; ${artifacts} task artifact director${artifacts === 1 ? 'y' : 'ies'} reported`}.`,
   ].join('\n')
 }
 

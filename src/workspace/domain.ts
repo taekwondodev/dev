@@ -423,7 +423,7 @@ export const TaskTargetSchema = Schema.Union([
 ])
 export type TaskTarget = typeof TaskTargetSchema.Type
 
-export const EvidenceVerdictSchema = Schema.Literals(['valid', 'invalid', 'unknown'])
+export const EvidenceVerdictSchema = Schema.Literals(['valid', 'invalid'])
 export type EvidenceVerdict = typeof EvidenceVerdictSchema.Type
 
 export const AllocationReasonSchema = Schema.Literals([

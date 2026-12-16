@@ -722,7 +722,7 @@ try {
         repository: 'owner/project',
         ref: 'refs/heads/main',
       }
-      integrationFacts(github, path, {
+      const branchFacts = integrationFacts(github, path, {
         target,
         completionRole: 'branch',
         head,
@@ -731,6 +731,13 @@ try {
         siblings: { heads: [sibling], unknown: ['ignored for branch'] },
       })
       assert.deepEqual(queried, [head])
+      assert.deepEqual(branchFacts.unknown, [])
+      assert.ok(
+        branchFacts.rejected.every(
+          reason => !reason.includes('starting commit') && !reason.includes('other task checkouts')
+        ),
+        branchFacts.rejected.join(' | ')
+      )
       queried.length = 0
       integrationFacts(github, path, {
         target,

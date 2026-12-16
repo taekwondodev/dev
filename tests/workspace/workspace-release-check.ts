@@ -438,7 +438,7 @@ try {
   const assessmentOf = async (workspaceId: WorkspaceId, taskId: WorkspaceId) =>
     only(await lifecycle.check(taskId), workspaceId)
   await claim(
-    'on a branch whose commits are in the target, dirty tracked residue, an unpublished report or an unintegrated local commit retains it as not integrated',
+    'on a branch whose commits are in the target, dirty tracked residue, an untracked file or an unintegrated local commit retains it as not integrated',
     async () => {
       let managed = await assessmentOf(m3.workspaceId, taskC)
       assert.equal(verdictName(managed.completion), 'branch-in-target', managed.reasons.join(' | '))
@@ -503,6 +503,7 @@ try {
     }
   )
   await claim('tracked submodules make the evidence invalid and block cleanup', async () => {
+    const beforeSubmoduleCommit = git(['rev-parse', 'HEAD'], m3.checkout)
     git(['update-index', '--add', '--cacheinfo', `160000,${mainCommit},module`], m3.checkout)
     let managed = await assessmentOf(m3.workspaceId, taskC)
     assert.equal(managed.evidence?.verdict, 'invalid')
@@ -510,16 +511,49 @@ try {
       managed.reasons.some(reason => reason.includes('module/')),
       managed.reasons.join(' ')
     )
-    const beforeSubmoduleCommit = git(['rev-parse', 'HEAD'], m3.checkout)
+    const modulePath = join(m3.checkout, 'module')
+    mkdirSync(modulePath)
+    git(['init', '--quiet', '-b', 'main'], modulePath)
+    git(['config', 'user.name', 'Release Check'], modulePath)
+    git(['config', 'user.email', 'release-check@example.invalid'], modulePath)
+    writeFileSync(join(modulePath, 'sub.txt'), 'sub\n')
+    git(['add', 'sub.txt'], modulePath)
+    git(['commit', '--quiet', '-m', 'sub'], modulePath)
+    const subCommit = git(['rev-parse', 'HEAD'], modulePath)
+    git(['update-index', '--add', '--cacheinfo', `160000,${subCommit},module`], m3.checkout)
+    git(['commit', '--quiet', '-m', 'add bare gitlink'], m3.checkout)
+    managed = await assessmentOf(m3.workspaceId, taskC)
+    assert.equal(
+      managed.inventory?.trackedChanges,
+      0,
+      'clean committed bare gitlink produces no git status change'
+    )
+    assert.equal(managed.evidence?.verdict, 'invalid')
+    assert.ok(
+      managed.reasons.some(reason => reason.includes('module/')),
+      managed.reasons.join(' ')
+    )
+
     writeFileSync(join(m3.checkout, '.gitmodules'), '[submodule "module"]\n\tpath = module\n')
     git(['add', '.gitmodules'], m3.checkout)
-    git(['commit', '--quiet', '-m', 'add submodule'], m3.checkout)
+    git(['commit', '--quiet', '-m', 'add gitmodules'], m3.checkout)
+    managed = await assessmentOf(m3.workspaceId, taskC)
+    assert.equal(managed.inventory?.trackedChanges, 0)
+    assert.equal(managed.evidence?.verdict, 'invalid')
+    assert.ok(
+      managed.reasons.some(reason => reason.includes('module/')),
+      managed.reasons.join(' ')
+    )
+
+    rmSync(join(m3.checkout, '.gitmodules'))
     managed = await assessmentOf(m3.workspaceId, taskC)
     assert.equal(managed.evidence?.verdict, 'invalid')
     assert.ok(
       managed.reasons.some(reason => reason.includes('module/')),
       managed.reasons.join(' ')
     )
+
+    rmSync(modulePath, { recursive: true, force: true })
     git(['reset', '--quiet', '--hard', beforeSubmoduleCommit], m3.checkout)
   })
   await claim(

@@ -2,15 +2,11 @@ import assert from 'node:assert/strict'
 import * as Schema from 'effect/Schema'
 import {
   CanonicalSessionFile,
-  SweepReceiptSchema,
   WorkspaceBindingSchema,
   WorkspaceGrantSchema,
   WorkspaceHandoffSchema,
   WorkspaceId,
   WorkspaceViewSchema,
-  type CompletionVerdict,
-  type SweepReceipt,
-  type SweepRow,
   type WorkspaceBinding,
   type WorkspaceConversation,
   type WorkspaceGrant,
@@ -117,26 +113,3 @@ export const makeFixtureHandoff = (input: {
     target: input.target,
     reason: input.reason,
   } satisfies WorkspaceHandoff)
-
-export const makeFixtureReceipt = (input: {
-  readonly moment: SweepReceipt['moment']
-  readonly rows: readonly {
-    readonly descriptor: FixtureDescriptor
-    readonly outcome: Extract<SweepRow, { readonly kind: 'workspace' }>['outcome']
-    readonly verdict: CompletionVerdict
-    readonly reason: string
-  }[]
-}) =>
-  conforming(SweepReceiptSchema)({
-    moment: input.moment,
-    rows: input.rows.map(row => ({
-      kind: 'workspace' as const,
-      taskId: row.descriptor.taskId,
-      workspaceId: row.descriptor.workspaceId,
-      path: row.descriptor.path,
-      origin: row.descriptor.origin,
-      verdict: row.verdict,
-      outcome: row.outcome,
-      reason: row.reason,
-    })),
-  } satisfies SweepReceipt)

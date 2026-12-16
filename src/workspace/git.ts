@@ -380,7 +380,6 @@ export const worktreeStatusAsync = async (checkout: string): Promise<WorktreeSta
   parsePorcelainV2(await gitAsync(checkout, WORKTREE_STATUS_ARGS))
 
 export const submodulePathsAsync = async (checkout: string): Promise<readonly string[]> => {
-  if (!existsSync(join(checkout, '.gitmodules'))) return []
   const entries = (await gitAsync(checkout, ['ls-files', '--stage', '-z']))
     .split('\0')
     .filter(entry => entry.length > 0)
