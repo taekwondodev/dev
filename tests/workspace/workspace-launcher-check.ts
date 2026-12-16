@@ -413,22 +413,116 @@ try {
     }
   )
   await claim(
-    'a new conversation without a terminal outside any Git repository, with none inside, exits 1 naming the directory before opening the authority or touching the data home',
+    'a new conversation without a terminal outside any Git repository runs in non-Git mode without opening the authority, and --continue/--resume stay outside the authority',
     async () => {
       const outside = join(sandbox, 'outside-git')
       mkdirSync(join(outside, 'plain'), { recursive: true })
-      const unusedData = join(sandbox, 'outside-git-data')
-      const result = await runLauncher(
-        ['--cwd', outside, '--data-home', unusedData, '--profile', profiles.defaultProfile],
+      const nonGitData = join(sandbox, 'outside-git-data')
+      const probe = await runLauncher(
+        [
+          '--probe-runtime',
+          '--cwd',
+          outside,
+          '--data-home',
+          nonGitData,
+          '--profile',
+          profiles.defaultProfile,
+        ],
         { REPORT_OPEN: '1' }
       )
-      assert.equal(result.code, 1, result.stderr)
-      assert.equal(
-        result.stderr.trim(),
-        `${outside} is not a Git repository and contains none. Run dev inside a repository or pass --cwd PATH.`
-      )
+      assert.equal(probe.code, 0, probe.stderr)
+      assert.ok(probe.stdout.includes('runtime probe: ok'), probe.stdout)
+      assert.ok(!probe.stderr.includes('authority opened'), probe.stderr)
       assert.ok(!existsSync(join(outside, '.git')), 'no repository was created')
-      assert.ok(!existsSync(unusedData), 'the data home was not created')
+
+      const savedNonGitSession = join(nonGitData, 'sessions', 'saved-non-git.jsonl')
+      mkdirSync(join(nonGitData, 'sessions'), { recursive: true, mode: 0o700 })
+      writeFileSync(
+        savedNonGitSession,
+        `${[
+          JSON.stringify({
+            type: 'session',
+            version: 3,
+            id: 'saved-non-git-session',
+            timestamp: '2026-01-01T00:00:00Z',
+            cwd: outside,
+          }),
+          JSON.stringify({
+            type: 'custom',
+            id: 'p1',
+            parentId: null,
+            timestamp: '2026-01-01T00:00:01Z',
+            customType: 'dev/profile',
+            data: { profile: profiles.defaultProfile, source: 'configured default' },
+          }),
+          JSON.stringify({
+            type: 'custom',
+            id: 'm1',
+            parentId: 'p1',
+            timestamp: '2026-01-01T00:00:02Z',
+            customType: 'dev/mode',
+            data: { mode: 'non-git' },
+          }),
+        ].join('\n')}\n`,
+        { mode: 0o600 }
+      )
+
+      const continued = await runLauncher(
+        ['--probe-runtime', '--continue', '--cwd', outside, '--data-home', nonGitData],
+        { REPORT_OPEN: '1' }
+      )
+      assert.equal(continued.code, 0, continued.stderr)
+      assert.ok(continued.stdout.includes('runtime probe: ok'), continued.stdout)
+      assert.ok(!continued.stderr.includes('authority opened'), continued.stderr)
+
+      const resumed = await runLauncher(
+        [
+          '--probe-runtime',
+          '--cwd',
+          repo,
+          '--resume',
+          savedNonGitSession,
+          '--data-home',
+          nonGitData,
+        ],
+        { REPORT_OPEN: '1' }
+      )
+      assert.equal(resumed.code, 0, resumed.stderr)
+      assert.ok(resumed.stdout.includes('runtime probe: ok'), resumed.stdout)
+      assert.ok(!resumed.stderr.includes('authority opened'), resumed.stderr)
+
+      const unusedTaskData = join(sandbox, 'outside-git-task-data')
+      const taskOutside = await runLauncher(
+        [
+          '--task',
+          '00000000-0000-4000-8000-000000000001',
+          '--cwd',
+          outside,
+          '--data-home',
+          unusedTaskData,
+        ],
+        { REPORT_OPEN: '1' }
+      )
+      assert.equal(taskOutside.code, 1, taskOutside.stderr)
+      assert.match(taskOutside.stderr, /is not a Git repository and contains none/)
+      assert.ok(!taskOutside.stderr.includes('authority opened'), taskOutside.stderr)
+      assert.ok(!existsSync(unusedTaskData), 'the data home was not created')
+
+      const taskParentOfRepos = await runLauncher(
+        [
+          '--task',
+          '00000000-0000-4000-8000-000000000001',
+          '--cwd',
+          sandbox,
+          '--data-home',
+          unusedTaskData,
+        ],
+        { REPORT_OPEN: '1' }
+      )
+      assert.equal(taskParentOfRepos.code, 1, taskParentOfRepos.stderr)
+      assert.match(taskParentOfRepos.stderr, /is not a Git repository\. Run dev inside/)
+      assert.ok(!taskParentOfRepos.stderr.includes('contains none'), taskParentOfRepos.stderr)
+      assert.ok(!taskParentOfRepos.stderr.includes('authority opened'), taskParentOfRepos.stderr)
     }
   )
   await claim(

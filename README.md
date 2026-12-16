@@ -24,7 +24,7 @@ Read [SECURITY](SECURITY.md) before installing.
 curl -fsSL https://raw.githubusercontent.com/taekwondodev/dev/main/scripts/install.sh | sh
 ```
 
-From any Git project, run `dev` (see `dev --help` for all options, subcommands, and personal `profiles/manifest.json` / `profiles/crew-dispatch.json` shapes; never edit the defaults under `config/`).
+Run `dev` from any directory. See `dev --help` for all options; never edit the defaults under `config/`.
 
 ## Documentation
 

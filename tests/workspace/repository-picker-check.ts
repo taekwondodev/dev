@@ -1,11 +1,23 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as NodeServices from '@effect/platform-node/NodeServices'
 import * as Effect from 'effect/Effect'
 import { displayPath } from '../../src/core/display-text.ts'
-import { findRepositories } from '../../src/launcher/repository-picker.ts'
+import {
+  findRecentRepositories,
+  findRepositories,
+  readGlobalTheme,
+} from '../../src/launcher/repository-picker.ts'
 import {
   pausedTaskQuestion,
   resumableRowText,
@@ -22,7 +34,17 @@ const { claim, passed } = makeClaims()
 const sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'dev-repository-picker-')))
 const find = (directory: string, sessions: string) =>
   Effect.runPromise(findRepositories(directory, sessions).pipe(Effect.provide(NodeServices.layer)))
+const findRecent = (directory: string, sessions: string, authorityRoot: string) =>
+  Effect.runPromise(
+    findRecentRepositories(directory, sessions, authorityRoot).pipe(
+      Effect.provide(NodeServices.layer)
+    )
+  )
 
+const initValidRepo = (repoPath: string, head: string) => {
+  mkdirSync(join(repoPath, '.git', 'objects'), { recursive: true })
+  writeFileSync(join(repoPath, '.git', 'HEAD'), `${head}\n`)
+}
 const repository = (path: string, head: string) => {
   mkdirSync(join(path, '.git'), { recursive: true })
   writeFileSync(join(path, '.git', 'HEAD'), `${head}\n`)
@@ -310,6 +332,100 @@ try {
         pausedTaskQuestion({ ...task, changedFiles: 0 }, now).title,
         'This checkout holds a paused task on no branch (0 changed files). Continue it, or work separately?'
       )
+    }
+  )
+
+  await claim(
+    'recent repositories discover Git repos from session history across folders, map managed worktrees back to their main repo, deduplicate with direct children, and skip missing or non-Git entries',
+    async () => {
+      const homeArea = join(sandbox, 'recent-home')
+      const devFolder = join(homeArea, 'Developer')
+      const workFolder = join(homeArea, 'Work')
+      const recentAuthority = join(sandbox, 'recent-authority')
+      const recentSessions = join(sandbox, 'recent-sessions')
+      mkdirSync(devFolder, { recursive: true })
+      mkdirSync(workFolder, { recursive: true })
+      mkdirSync(recentSessions, { recursive: true })
+
+      const directRepo = join(homeArea, 'direct')
+      const appRepo = join(devFolder, 'app')
+      const apiRepo = join(workFolder, 'api')
+      const worktreeRepo = join(devFolder, 'wt-main')
+      const managedWt = join(recentAuthority, 'worktrees', 'repo-1', 'wt-1')
+      const plainDir = join(homeArea, 'Desktop')
+      initValidRepo(directRepo, 'ref: refs/heads/main')
+      initValidRepo(appRepo, 'ref: refs/heads/feat/ui')
+      initValidRepo(apiRepo, 'ref: refs/heads/main')
+      initValidRepo(worktreeRepo, 'ref: refs/heads/develop')
+      mkdirSync(join(appRepo, 'packages', 'web'), { recursive: true })
+      mkdirSync(join(worktreeRepo, '.git', 'worktrees', 'wt-1'), { recursive: true })
+      writeFileSync(
+        join(worktreeRepo, '.git', 'worktrees', 'wt-1', 'HEAD'),
+        'ref: refs/heads/topic\n'
+      )
+      writeFileSync(join(worktreeRepo, '.git', 'worktrees', 'wt-1', 'commondir'), '../..\n')
+      mkdirSync(managedWt, { recursive: true })
+      writeFileSync(
+        join(managedWt, '.git'),
+        `gitdir: ${join(worktreeRepo, '.git', 'worktrees', 'wt-1')}\n`
+      )
+      mkdirSync(plainDir, { recursive: true })
+
+      session(recentSessions, 'app-sub', header(join(appRepo, 'packages', 'web')), 10_000)
+      session(recentSessions, 'app-old', header(appRepo), 500_000)
+      session(recentSessions, 'wt-session', header(managedWt), 60_000)
+      session(recentSessions, 'api-session', header(apiRepo), 120_000)
+      session(recentSessions, 'direct-session', header(directRepo), 240_000)
+      session(recentSessions, 'plain-session', header(plainDir), 5_000)
+      session(recentSessions, 'missing-session', header(join(devFolder, 'deleted-repo')), 1_000)
+
+      const found = await findRecent(homeArea, recentSessions, recentAuthority)
+      assert.deepEqual(
+        found.map(entry => [entry.name, entry.path, entry.branch]),
+        [
+          ['app', appRepo, 'feat/ui'],
+          ['wt-main', worktreeRepo, 'develop'],
+          ['api', apiRepo, 'main'],
+          ['direct', directRepo, 'main'],
+        ]
+      )
+      assert.ok(near(found[0]?.lastUsed, 10_000))
+      assert.ok(near(found[1]?.lastUsed, 60_000))
+
+      const symlinkSub = join(homeArea, 'app-link')
+      symlinkSync(join(appRepo, 'packages', 'web'), symlinkSub)
+      const nonGitSibling = join(devFolder, 'notes', 'nested')
+      mkdirSync(nonGitSibling, { recursive: true })
+      session(recentSessions, 'symlink-sub', header(symlinkSub), 2_000)
+      session(recentSessions, 'non-git-sibling', header(nonGitSibling), 1_000)
+      const withSymlink = await findRecent(homeArea, recentSessions, recentAuthority)
+      assert.deepEqual(
+        withSymlink.map(entry => [entry.name, entry.path]),
+        [
+          ['app', appRepo],
+          ['wt-main', worktreeRepo],
+          ['api', apiRepo],
+          ['direct', directRepo],
+        ]
+      )
+      assert.ok(near(withSymlink[0]?.lastUsed, 2_000))
+    }
+  )
+
+  await claim(
+    'global picker theme reads valid settings, strips BOM, rejects path-like values, and falls back on missing or invalid JSON',
+    () => {
+      const themeDir = join(sandbox, 'theme-settings')
+      mkdirSync(themeDir, { recursive: true })
+      assert.equal(readGlobalTheme(themeDir), undefined)
+      writeFileSync(join(themeDir, 'settings.json'), JSON.stringify({ theme: 'dark' }))
+      assert.equal(readGlobalTheme(themeDir), 'dark')
+      writeFileSync(join(themeDir, 'settings.json'), `\uFEFF${JSON.stringify({ theme: 'light' })}`)
+      assert.equal(readGlobalTheme(themeDir), 'light')
+      writeFileSync(join(themeDir, 'settings.json'), JSON.stringify({ theme: '../escape' }))
+      assert.equal(readGlobalTheme(themeDir), undefined)
+      writeFileSync(join(themeDir, 'settings.json'), '{ invalid json')
+      assert.equal(readGlobalTheme(themeDir), undefined)
     }
   )
 

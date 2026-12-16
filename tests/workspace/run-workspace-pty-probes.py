@@ -203,7 +203,8 @@ PROBES = {
             *QUIT_ACTIONS,
         ),
         expect=('{ALPHA}',),
-        expect_raw_order=('Open dev in:', 'beta', 'alpha', '\x1b[J', 'Press ctrl+o'),
+        expect_raw_order=('Open dev in:', 'beta', 'alpha', 'Open here without Git', '\x1b[J',
+                          'Press ctrl+o'),
         reject_raw_after=('Open dev in:', ('\x1b[3J', 'No checkouts kept for a task', 'Exit 0')),
     ),
 
@@ -226,14 +227,33 @@ PROBES = {
         inputs_marker='DEV_PICKER_INPUTS ',
         actions=(
             Action('ignored', 'Initialize a repository here', 'x', delay=0.08),
+            Action('select-init', 'Initialize a repository here', '\x1b[B', delay=0.08),
             Action('initialize', 'Initialize a repository here', '\r', delay=0.08),
             *QUIT_ACTIONS,
         ),
-        expect_raw_order=('is not a Git repository.', 'Initialize a repository here', 'git init',
-                          'enter', 'initialize', '\x1b[J', 'Press ctrl+o'),
+        expect_raw_order=('is not a Git repository.', 'Open here without Git',
+                          'Initialize a repository here', 'git init',
+                          'enter', 'open', '\x1b[J', 'Press ctrl+o'),
         reject_raw_after=('Initialize a repository here',
                           ('\x1b[3J', 'No checkouts kept for a task', 'Exit 0')),
         env=(('LAUNCHER_PICKER', 'init'),),
+    ),
+
+    'non-git-empty': Probe(
+        script='tests/workspace/workspace-launcher-picker-probe.ts',
+        passed_marker='DEV_PICKER_PROBE_PASSED ',
+        inputs_marker='DEV_PICKER_INPUTS ',
+        actions=(
+            Action('open-non-git', 'Open here without Git', '\r', delay=0.08),
+            *QUIT_ACTIONS,
+        ),
+        expect_raw_order=('is not a Git repository.', 'Open here without Git',
+                          'Initialize a repository here', '\x1b[J', 'Press ctrl+o',
+                          '<inline:dev:non-git-host>'),
+        reject_raw_after=('Open here without Git',
+                          ('\x1b[3J', '<inline:dev:workspace-host>', 'Cleaning up checkouts',
+                           'No checkouts kept for a task', 'Exit 0')),
+        env=(('LAUNCHER_PICKER', 'non-git-empty'),),
     ),
 
     'repo-init-cancel': Probe(
@@ -251,10 +271,34 @@ PROBES = {
         script='tests/workspace/workspace-launcher-picker-probe.ts',
         passed_marker='DEV_PICKER_PROBE_PASSED ',
         inputs_marker='DEV_PICKER_INPUTS ',
-        actions=(),
-        expect=('~ is not a Git repository and contains none.',),
-        reject_raw_after=('DEV_PICKER_INPUTS ', ('Initialize a repository here',)),
+        actions=(
+            Action('open-non-git', 'Open here without Git', '\r', delay=0.08),
+            *QUIT_ACTIONS,
+        ),
+        expect_raw_order=('~', 'is not a Git repository.', 'Open here without Git',
+                          'no Git repository', '\x1b[J', 'Press ctrl+o',
+                          '<inline:dev:non-git-host>'),
+        reject_raw_after=('DEV_PICKER_INPUTS ', ('Initialize a repository here',
+                                                 '<inline:dev:workspace-host>',
+                                                 'Cleaning up checkouts', 'Exit 0')),
         env=(('LAUNCHER_PICKER', 'init-home'),),
+    ),
+
+    'home-recent-repo': Probe(
+        script='tests/workspace/workspace-launcher-picker-probe.ts',
+        passed_marker='DEV_PICKER_PROBE_PASSED ',
+        inputs_marker='DEV_PICKER_INPUTS ',
+        actions=(
+            Action('filter', 'Open dev in:', 'be', delay=0.08),
+            Action('open', 'filter', '\r', delay=0.08),
+            *QUIT_ACTIONS,
+        ),
+        expect=('{BETA}',),
+        expect_raw_order=('~', 'Open dev in:', 'Open here without Git', 'beta', '~/Developer/beta',
+                          '\x1b[J', 'Press ctrl+o'),
+        reject_raw_after=('DEV_PICKER_INPUTS ', ('Initialize a repository here', '\x1b[3J',
+                                                 'No checkouts kept for a task', 'Exit 0')),
+        env=(('LAUNCHER_PICKER', 'home-recent'),),
     ),
 
     'task-picker': Probe(

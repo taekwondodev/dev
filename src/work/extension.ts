@@ -42,18 +42,28 @@ export const QUIET_GUIDANCE =
 export const LEAD_TOOL_DESCRIPTION =
   "Run a shell command (process) or start a delegated agent (delegate) in the background. Give agents focused, self-contained prompts. list, inspect and cancel cover runs from this conversation; omit id to stop them all. Results include command output tails or the agent's answer if it fits. inspect without stream shows details only. Do independent work or end your turn to receive results. Do not sleep, loop or poll for them. Verify the work and keep user approval steps. Report remaining checkouts; this tool does not free or remove them."
 
+export const LEAD_UNBOUND_TOOL_DESCRIPTION =
+  "Run a shell command (process) or start a read-only delegated agent (delegate) in the background. Give agents focused, self-contained prompts. list, inspect and cancel cover runs from this conversation; omit id to stop them all. Results include command output tails or the agent's answer if it fits. inspect without stream shows details only. Do independent work or end your turn to receive results. Do not sleep, loop or poll for them. Verify the work and keep user approval steps. Delegated write agents require a Git repository; open dev inside that repository instead."
+
+export type WorkExtensionWorkspace =
+  | {
+      readonly lifecycle: WorkspaceLifecycle
+      readonly attachment: WorkspaceAttachment
+      readonly requestHandoff: (
+        handoff: WorkspaceHandoff,
+        source: WorkspaceAttachment,
+        context: Pi.ExtensionContext
+      ) => SwitchRequest
+    }
+  | {
+      readonly kind: 'unbound'
+      readonly authorityRoot?: string
+    }
+
 export interface WorkExtensionOptions {
   readonly dataHome: string
   readonly profile: string
-  readonly workspace: {
-    readonly lifecycle: WorkspaceLifecycle
-    readonly attachment: WorkspaceAttachment
-    readonly requestHandoff: (
-      handoff: WorkspaceHandoff,
-      source: WorkspaceAttachment,
-      context: Pi.ExtensionContext
-    ) => SwitchRequest
-  }
+  readonly workspace: WorkExtensionWorkspace
   readonly isWorkspaceParked: () => boolean
   readonly workspaceBlockedAccess: (didNotRun: string) => string
   readonly onReactivationChange?: () => void
@@ -262,7 +272,8 @@ export const createWorkExtension = (options: WorkExtensionOptions): WorkExtensio
     pi.registerTool({
       name: 'work',
       label: 'Background work',
-      description: LEAD_TOOL_DESCRIPTION,
+      description:
+        'kind' in options.workspace ? LEAD_UNBOUND_TOOL_DESCRIPTION : LEAD_TOOL_DESCRIPTION,
       parameters: leadWorkParameters,
       outputSchema: workResultOutputSchema,
       execute: async (toolCallId, input, _signal, _onUpdate, ctx) => {

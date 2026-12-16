@@ -17,19 +17,32 @@ export type CheckChildWorkspace = (
   operation: ChildWorkspaceOperation
 ) => Effect.Effect<void, WorkspaceError>
 
+export type ChildWorkspaceTarget =
+  | { readonly kind: 'bound'; readonly grant: WorkspaceGrant }
+  | { readonly kind: 'unbound'; readonly hasGit: boolean }
+
 export const childWorkspaceExtension =
   (
-    grant: WorkspaceGrant,
+    target: WorkspaceGrant | ChildWorkspaceTarget,
     authorityRoot: string,
     nativeWrites: NativeWrites,
     checkWorkspace: CheckChildWorkspace
   ): Pi.ExtensionFactory =>
   pi => {
-    const scope = {
-      checkout: grant.checkout,
-      authorityRoot,
-      ...(grant.taskId === undefined ? {} : { taskId: grant.taskId }),
-    }
+    let grant: WorkspaceGrant | undefined
+    if ('kind' in target) grant = target.kind === 'bound' ? target.grant : undefined
+    else grant = target
+    const access = grant === undefined ? 'read' : grant.access
+    const hasGit =
+      grant !== undefined || ('kind' in target && target.kind === 'unbound' && target.hasGit)
+    const scope =
+      grant === undefined
+        ? undefined
+        : {
+            checkout: grant.checkout,
+            authorityRoot,
+            ...(grant.taskId === undefined ? {} : { taskId: grant.taskId }),
+          }
     const findTool = (name: string) => {
       for (const candidate of pi.getAllTools()) {
         if (candidate.name === name) return candidate
@@ -56,18 +69,19 @@ export const childWorkspaceExtension =
               (tool?.sourceInfo.source === 'sdk' &&
                 tool.sourceInfo.path === `<sdk:${event.toolName}>`))
           const reviewGit =
-            grant.access === 'read' &&
+            access === 'read' &&
+            hasGit &&
             event.toolName === 'git_inspect' &&
             tool?.sourceInfo.source === 'sdk'
           const coordination = event.toolName === 'work' && tool?.sourceInfo.source === 'sdk'
           if (isIntegratedReader(tool) || isIntegratedCodemode(tool)) return undefined
           const read = (builtin && readTools.has(event.toolName)) || reviewGit || coordination
-          if (!read && grant.access !== 'write')
+          if (!read && access !== 'write')
             return yield* new WorkspaceError({
               outcome: 'blocked',
               message: 'This agent has read-only access',
             })
-          if (nativeWrite) {
+          if (nativeWrite && grant !== undefined && scope !== undefined) {
             const destination = yield* Effect.try({
               try: () =>
                 classifyWriteDestination(scope, grant.cwd, decodeWriteOperand(event.input)),

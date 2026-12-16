@@ -22,7 +22,7 @@ import {
   TaskId,
   WorkError,
 } from './domain.ts'
-import { globalPiAgentDir, globalPiAuthPath } from '../launcher/preferences.ts'
+import { gitRoot, globalPiAgentDir, globalPiAuthPath } from '../launcher/preferences.ts'
 import { loadPi, type PiApi } from '../core/pi-runtime.ts'
 import { acquireRuntime } from '../core/runtime-coordination.ts'
 import type { ChildMessage, ChildResultMessage } from './protocol.ts'
@@ -144,7 +144,7 @@ export const ChildRequestEnvelope = Schema.Struct({
   profile: Schema.NonEmptyString,
   sessionDir: AbsolutePath,
   access: Schema.Literals(ACCESS_MODES),
-  workspace: WorkspaceGrantSchema,
+  workspace: Schema.optional(WorkspaceGrantSchema),
   authorityRoot: AbsolutePath,
   prompt: Schema.String,
   skill: Schema.optional(Schema.NonEmptyString),
@@ -768,7 +768,12 @@ const validateRequest = Effect.fn('validateRequest')(function* (
   )
   const fs = yield* FileSystem.FileSystem
   const cwdExists = yield* fs.exists(request.cwd).pipe(Effect.mapError(toChildError))
-  if (
+  if (request.workspace === undefined) {
+    if (request.access !== 'read-only')
+      return yield* new ChildError({
+        message: 'Delegated write agents require a Git repository',
+      })
+  } else if (
     request.workspace.cwd !== request.cwd ||
     request.workspace.access !== (request.access === 'write' ? 'write' : 'read')
   )
@@ -854,9 +859,15 @@ function assignedSkills(request: ChildRequest, skills: readonly Pi.Skill[]): Pi.
   )
 }
 
-export function childBrief(request: Pick<ChildRequest, 'access' | 'coordinate'>): string {
+export function childBrief(
+  request: Pick<ChildRequest, 'access' | 'coordinate'>,
+  includeGitInspect = true
+): string {
+  const readTools = includeGitInspect
+    ? READ_ONLY_CHILD_TOOLS
+    : READ_ONLY_CHILD_TOOLS.filter(name => name !== 'git_inspect')
   const inspection = [
-    ...READ_ONLY_CHILD_TOOLS,
+    ...readTools,
     READ_URL_TOOL,
     CODEMODE_TOOL,
     ...(request.coordinate === true ? ['work'] : []),
@@ -1333,7 +1344,8 @@ const acquireSession = Effect.fn('acquireSession')(function* (
     { concurrency: 'unbounded' }
   )
   const readerScope = yield* Effect.scope
-  const projectGitRoot = request.workspace.checkout
+  const projectGitRoot =
+    request.workspace === undefined ? yield* gitRoot(request.cwd) : request.workspace.checkout
   const settingsManager = yield* Effect.try({
     try: () =>
       loaded.api.SettingsManager.create(request.cwd, globalPiAgentDir(), {
@@ -1390,6 +1402,7 @@ const acquireSession = Effect.fn('acquireSession')(function* (
   const applyShowingOutputLimit = host?.codemode?.showingOutputLimit ?? showingOutputLimit
   if (signal?.aborted) return yield* new ChildError({ message: RUN_CANCELLED })
   const providerExtensionsFor = host?.providerExtensions
+  const includeGitInspect = request.access === 'read-only' && projectGitRoot !== undefined
   const services = yield* Effect.tryPromise({
     try: () =>
       loaded.api.createAgentSessionServices({
@@ -1401,7 +1414,9 @@ const acquireSession = Effect.fn('acquireSession')(function* (
           noExtensions: true,
           noThemes: true,
           noPromptTemplates: true,
-          appendSystemPrompt: [resources.guidance, childBrief(request)].filter(Boolean),
+          appendSystemPrompt: [resources.guidance, childBrief(request, includeGitInspect)].filter(
+            Boolean
+          ),
           skillsOverride: base => {
             const prioritized = prioritizeSkills(
               {
@@ -1429,7 +1444,9 @@ const acquireSession = Effect.fn('acquireSession')(function* (
             {
               name: 'dev:child-workspace',
               factory: childWorkspaceExtension(
-                request.workspace,
+                request.workspace === undefined
+                  ? { kind: 'unbound', hasGit: projectGitRoot !== undefined }
+                  : { kind: 'bound', grant: request.workspace },
                 request.authorityRoot,
                 nativeWrites,
                 checkWorkspace
@@ -1486,33 +1503,39 @@ const acquireSession = Effect.fn('acquireSession')(function* (
     )
     .pipe(Effect.mapError(toChildError))
   const tracker = processes ?? makeChildProcessTracker()
+  let accessTools: ReturnType<typeof loaded.api.defineTool>[]
+  if (includeGitInspect) accessTools = [createReviewGitTool(request.cwd, logs, tracker)]
+  else if (request.access === 'read-only') accessTools = []
+  else
+    accessTools = [
+      loaded.api.defineTool(
+        loaded.api.createBashToolDefinition(request.cwd, {
+          operations: tracker.operations,
+          commandPrefix: settingsManager.getShellCommandPrefix(),
+        })
+      ),
+      loaded.api.defineTool(
+        loaded.api.createWriteToolDefinition(request.cwd, {
+          operations: nativeWrites.writeOperations,
+        })
+      ),
+      loaded.api.defineTool(
+        loaded.api.createEditToolDefinition(request.cwd, {
+          operations: nativeWrites.editOperations,
+        })
+      ),
+    ]
   const customTools = [
-    ...(request.access === 'read-only'
-      ? [createReviewGitTool(request.cwd, logs, tracker)]
-      : [
-          loaded.api.defineTool(
-            loaded.api.createBashToolDefinition(request.cwd, {
-              operations: tracker.operations,
-              commandPrefix: settingsManager.getShellCommandPrefix(),
-            })
-          ),
-          loaded.api.defineTool(
-            loaded.api.createWriteToolDefinition(request.cwd, {
-              operations: nativeWrites.writeOperations,
-            })
-          ),
-          loaded.api.defineTool(
-            loaded.api.createEditToolDefinition(request.cwd, {
-              operations: nativeWrites.editOperations,
-            })
-          ),
-        ]),
+    ...accessTools,
     ...(coordinator === undefined ? [] : [createCoordinatorWorkTool(coordinator)]),
   ]
+  const readOnlyTools = includeGitInspect
+    ? READ_ONLY_CHILD_TOOLS
+    : READ_ONLY_CHILD_TOOLS.filter(name => name !== 'git_inspect')
   const tools =
     request.access === 'read-only'
       ? [
-          ...READ_ONLY_CHILD_TOOLS,
+          ...readOnlyTools,
           READ_URL_TOOL,
           CODEMODE_TOOL,
           ...(coordinator === undefined ? [] : ['work']),

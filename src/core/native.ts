@@ -38,7 +38,7 @@ export type WriteDestinationInspection =
   | {
       readonly kind: 'ok'
       readonly path: string
-      readonly checkout: string
+      readonly checkout: string | null
       readonly workspace: boolean
       readonly foreignCheckout?: string
       readonly gitDirCandidates?: readonly string[]
@@ -136,7 +136,7 @@ export interface DevNative {
   readonly removePathRecursive: (path: string) => void
   readonly inspectWriteDestination: (
     absolute: string,
-    checkout: string,
+    checkout: string | null,
     authorityRoot: string,
     taskId?: string | null
   ) => WriteDestinationInspection

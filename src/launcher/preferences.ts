@@ -141,9 +141,14 @@ export const globalPiAgentDir = (): string => join(homedir(), '.pi', 'agent')
 
 export const globalPiAuthPath = (): string => join(globalPiAgentDir(), 'auth.json')
 
-type GitInspection =
+export type GitInspection =
   | { readonly kind: 'repo'; readonly root: string; readonly commonDir: string }
   | { readonly kind: 'none' }
+
+export interface InspectGitDirectoryOptions {
+  readonly canonical?: boolean
+  readonly cache?: Map<string, GitInspection | undefined>
+}
 
 const canonicalMatches = (path: string): boolean => {
   try {
@@ -153,37 +158,51 @@ const canonicalMatches = (path: string): boolean => {
   }
 }
 
-const inspectGitDirectory = (cwd: string): GitInspection | undefined => {
+export const inspectGitDirectory = (
+  cwd: string,
+  options?: InspectGitDirectoryOptions
+): GitInspection | undefined => {
   if (gitDiscoveryOverridden()) return undefined
-  const resolved = resolve(cwd)
-  if (!canonicalMatches(resolved)) return undefined
+  const resolved = options?.canonical ? cwd : resolve(cwd)
+  if (!options?.canonical && !canonicalMatches(resolved)) return undefined
+  const cache = options?.cache
+  const visited: string[] | undefined = cache === undefined ? undefined : []
+  const finish = (result: GitInspection | undefined): GitInspection | undefined => {
+    if (cache !== undefined && visited !== undefined) {
+      for (const dir of visited) cache.set(dir, result)
+    }
+    return result
+  }
   let current = resolved
   for (;;) {
-    if (existsSync(join(current, 'HEAD')) && existsSync(join(current, 'objects'))) return undefined
+    if (cache !== undefined && cache.has(current)) return finish(cache.get(current))
+    visited?.push(current)
+    if (existsSync(join(current, 'HEAD')) && existsSync(join(current, 'objects')))
+      return finish(undefined)
     const dotGit = join(current, '.git')
     let info: ReturnType<typeof lstatSync> | undefined
     try {
       info = lstatSync(dotGit)
     } catch (cause) {
-      if (readErrorCode(cause) !== 'ENOENT') return undefined
+      if (readErrorCode(cause) !== 'ENOENT') return finish(undefined)
     }
     if (info !== undefined) {
       if (info.isDirectory()) {
         if (!existsSync(join(dotGit, 'HEAD')) || !existsSync(join(dotGit, 'objects')))
-          return undefined
-        return { kind: 'repo', root: current, commonDir: dotGit }
+          return finish(undefined)
+        return finish({ kind: 'repo', root: current, commonDir: dotGit })
       }
       if (info.isFile()) {
         let content: string
         try {
           content = readFileSync(dotGit, 'utf8')
         } catch {
-          return undefined
+          return finish(undefined)
         }
         const target = gitdirPointer(content)?.trim()
-        if (target === undefined || target.length === 0) return undefined
+        if (target === undefined || target.length === 0) return finish(undefined)
         const gitDir = resolve(current, target)
-        if (!canonicalMatches(gitDir) || !existsSync(join(gitDir, 'HEAD'))) return undefined
+        if (!canonicalMatches(gitDir) || !existsSync(join(gitDir, 'HEAD'))) return finish(undefined)
         const commonFile = join(gitDir, 'commondir')
         let commonDir = gitDir
         if (existsSync(commonFile)) {
@@ -191,19 +210,19 @@ const inspectGitDirectory = (cwd: string): GitInspection | undefined => {
           try {
             commonText = readFileSync(commonFile, 'utf8').trim()
           } catch {
-            return undefined
+            return finish(undefined)
           }
-          if (commonText.length === 0) return undefined
+          if (commonText.length === 0) return finish(undefined)
           commonDir = resolve(gitDir, commonText)
-          if (!canonicalMatches(commonDir)) return undefined
+          if (!canonicalMatches(commonDir)) return finish(undefined)
         }
-        if (!existsSync(join(commonDir, 'objects'))) return undefined
-        return { kind: 'repo', root: current, commonDir }
+        if (!existsSync(join(commonDir, 'objects'))) return finish(undefined)
+        return finish({ kind: 'repo', root: current, commonDir })
       }
-      return undefined
+      return finish(undefined)
     }
     const parent = dirname(current)
-    if (parent === current) return { kind: 'none' }
+    if (parent === current) return finish({ kind: 'none' })
     current = parent
   }
 }

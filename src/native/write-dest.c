@@ -286,15 +286,20 @@ napi_value inspect_write_destination(napi_env env, napi_callback_info info) {
   AbsolutePath absolute_path;
   AbsolutePath checkout_path;
   AbsolutePath authority_path;
+  bool has_checkout = false;
   char task_id[PATH_MAX];
   bool has_task_id = false;
   napi_value failure;
-  if (!read_absolute_normalized_path(env, argv[0], &absolute_path, &failure) ||
-      !read_absolute_normalized_path(env, argv[1], &checkout_path, &failure) ||
-      !read_absolute_normalized_path(env, argv[2], &authority_path, &failure))
-    return failure;
+  if (!read_absolute_normalized_path(env, argv[0], &absolute_path, &failure)) return failure;
+  napi_valuetype checkout_type = napi_undefined;
+  REQUIRE(napi_typeof(env, argv[1], &checkout_type));
+  if (checkout_type != napi_undefined && checkout_type != napi_null) {
+    if (!read_absolute_normalized_path(env, argv[1], &checkout_path, &failure)) return failure;
+    has_checkout = true;
+  }
+  if (!read_absolute_normalized_path(env, argv[2], &authority_path, &failure)) return failure;
   const char *absolute = absolute_path.text;
-  const char *checkout_in = checkout_path.text;
+  const char *checkout_in = has_checkout ? checkout_path.text : NULL;
   const char *authority_in = authority_path.text;
   if (argc >= 4) {
     napi_valuetype task_type = napi_undefined;
@@ -393,10 +398,14 @@ napi_value inspect_write_destination(napi_env env, napi_callback_info info) {
   }
 
   char canonical_checkout[PATH_MAX];
-  if (!getattr_canonical_dir(checkout_in, canonical_checkout) &&
-      realpath(checkout_in, canonical_checkout) == NULL)
-    return make_write_dest_os_error(env, "realpath", errno);
-  bool workspace = path_is_within(canonical_checkout, canonical_path);
+  canonical_checkout[0] = '\0';
+  bool workspace = false;
+  if (has_checkout) {
+    if (!getattr_canonical_dir(checkout_in, canonical_checkout) &&
+        realpath(checkout_in, canonical_checkout) == NULL)
+      return make_write_dest_os_error(env, "realpath", errno);
+    workspace = path_is_within(canonical_checkout, canonical_path);
+  }
 
   char canonical_authority[PATH_MAX];
   if (!getattr_canonical_dir(authority_in, canonical_authority)) {
@@ -420,7 +429,7 @@ napi_value inspect_write_destination(napi_env env, napi_callback_info info) {
     return make_write_dest_os_error(env, "path", ENAMETOOLONG);
 
   bool artifact = false;
-  if (has_task_id) {
+  if (has_checkout && has_task_id) {
     char artifacts_dir[PATH_MAX];
     int art_len =
         (canonical_authority[0] == '/' && canonical_authority[1] == '\0')
@@ -435,7 +444,7 @@ napi_value inspect_write_destination(napi_env env, napi_callback_info info) {
   }
 
   if (path_is_within_ci(canonical_authority, canonical_path) && !artifact &&
-      !(workspace && path_is_within_ci(worktrees_dir, canonical_checkout))) {
+      !(has_checkout && workspace && path_is_within_ci(worktrees_dir, canonical_checkout))) {
     if (path_is_within_ci(worktrees_dir, canonical_path))
       return make_write_dest_refusal(env, "other-worktree", NULL);
     return make_write_dest_refusal(env, "private-storage", NULL);
@@ -463,7 +472,7 @@ napi_value inspect_write_destination(napi_env env, napi_callback_info info) {
     memcpy(dir, canonical_path, dir_len);
     dir[dir_len] = '\0';
   }
-  size_t checkout_len = strlen(canonical_checkout);
+  size_t checkout_len = has_checkout ? strlen(canonical_checkout) : 0;
 
   char foreign_checkout[PATH_MAX];
   bool has_foreign = false;
@@ -471,7 +480,8 @@ napi_value inspect_write_destination(napi_env env, napi_callback_info info) {
   uint32_t git_candidate_count = 0;
 
   for (;;) {
-    bool is_checkout = dir_len == checkout_len && memcmp(dir, canonical_checkout, dir_len) == 0;
+    bool is_checkout =
+        has_checkout && dir_len == checkout_len && memcmp(dir, canonical_checkout, dir_len) == 0;
     bool has_head = false;
     int probe_err = 0;
     if (!lstat_child_exists_buf(dir, dir_len, "HEAD", 4, &has_head, &probe_err))
@@ -515,8 +525,13 @@ napi_value inspect_write_destination(napi_env env, napi_callback_info info) {
   if (kind_val == NULL) return NULL;
   napi_value path_val = text(env, canonical_path);
   if (path_val == NULL) return NULL;
-  napi_value checkout_val = text(env, canonical_checkout);
-  if (checkout_val == NULL) return NULL;
+  napi_value checkout_val;
+  if (has_checkout) {
+    checkout_val = text(env, canonical_checkout);
+    if (checkout_val == NULL) return NULL;
+  } else {
+    REQUIRE(napi_get_null(env, &checkout_val));
+  }
   napi_value workspace_val;
   REQUIRE(napi_get_boolean(env, workspace, &workspace_val));
   REQUIRE(napi_create_object(env, &object));

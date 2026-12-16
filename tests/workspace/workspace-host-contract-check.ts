@@ -2,10 +2,12 @@ import { installProfileFixture } from '../profile-fixture.ts'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import {
+  linkSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   existsSync,
   readFileSync,
   writeFileSync,
@@ -14,9 +16,19 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type * as Cause from 'effect/Cause'
 import * as Effect from 'effect/Effect'
+import * as FileSystem from 'effect/FileSystem'
+import * as Option from 'effect/Option'
 import * as Queue from 'effect/Queue'
 import * as Stream from 'effect/Stream'
 import { keptConversationGuidance } from '../../src/workspace/host.ts'
+import { makeUnboundHost } from '../../src/workspace/unbound-host.ts'
+import { checkNonGitResumeTarget, makeRuntimeFactory } from '../../src/launcher/runtime.ts'
+import { createSessionGuard } from '../../src/launcher/session-guard.ts'
+import { gitRoot } from '../../src/launcher/preferences.ts'
+import { makeLeadProgramStatus } from '../../src/core/program-status.ts'
+import { makeTerminalModuleSource } from '../../src/core/terminal-module.ts'
+import * as NodeFileSystem from '@effect/platform-node/NodeFileSystem'
+import type { ExtensionAPI, ToolCallEventResult } from '@earendil-works/pi-coding-agent'
 import {
   WorkspaceError,
   type SweepReceipt,
@@ -460,6 +472,477 @@ try {
       await runtime.session.prompt('write while another session holds the checkout')
       assert.equal(calls - beforeBlocked, 2, 'the model answers the refusal in the same turn')
       assert.equal(refusals().length, 1, 'a blocked admission adds no refusal entry')
+    }
+  )
+
+  await claim(
+    'unbound host permits non-Git writes and edits, refuses Git repository writes, and preserves symlink/hardlink/private-storage/recheck guards',
+    async () => {
+      const unboundRoot = join(fixture, 'unbound-area')
+      const authorityRoot = join(fixture, 'unbound-authority')
+      const unboundDataHome = join(fixture, 'unbound-data')
+      const notesDir = join(unboundRoot, 'notes')
+      const repoDir = join(unboundRoot, 'project')
+      mkdirSync(notesDir, { recursive: true })
+      mkdirSync(join(repoDir, '.git'), { recursive: true })
+      mkdirSync(join(authorityRoot, 'worktrees', 'r', 'w'), { recursive: true })
+      mkdirSync(unboundDataHome, { recursive: true, mode: 0o700 })
+      const repoExisting = join(repoDir, 'existing.ts')
+      writeFileSync(repoExisting, 'before\n')
+
+      const unboundHost = makeUnboundHost({ authorityRoot, dataHome: unboundDataHome })
+      type ToolCallHandler = (
+        event: { readonly toolName: string; readonly toolCallId: string; readonly input: unknown },
+        context: { readonly cwd: string }
+      ) => Promise<ToolCallEventResult | undefined> | ToolCallEventResult | undefined
+      type ToolEndHandler = (event: { readonly toolCallId: string }) => Promise<void> | void
+      type ShutdownHandler = () => Promise<void> | void
+      let onToolCall: ToolCallHandler | undefined
+      let onToolEnd: ToolEndHandler | undefined
+      let onShutdown: ShutdownHandler | undefined
+      unboundHost.extensionFactory({
+        on(event: string, handler: unknown) {
+          if (event === 'tool_call') onToolCall = handler as ToolCallHandler
+          if (event === 'tool_execution_end') onToolEnd = handler as ToolEndHandler
+          if (event === 'session_shutdown') onShutdown = handler as ShutdownHandler
+        },
+      } as unknown as ExtensionAPI)
+      assert.ok(onToolCall !== undefined && onToolEnd !== undefined && onShutdown !== undefined)
+
+      const notePath = join(notesDir, 'todo.txt')
+      const allowed = await onToolCall(
+        { toolName: 'write', toolCallId: 'u-write', input: { path: notePath } },
+        { cwd: unboundRoot }
+      )
+      assert.equal(allowed, undefined)
+      await unboundHost.writeOperations.writeFile(notePath, 'hello\n')
+      await onToolEnd({ toolCallId: 'u-write' })
+      assert.equal(readFileSync(notePath, 'utf8'), 'hello\n')
+
+      const allowedEdit = await onToolCall(
+        { toolName: 'edit', toolCallId: 'u-edit', input: { path: notePath } },
+        { cwd: unboundRoot }
+      )
+      assert.equal(allowedEdit, undefined)
+      await unboundHost.editOperations.writeFile(notePath, 'edited\n')
+      await onToolEnd({ toolCallId: 'u-edit' })
+      assert.equal(readFileSync(notePath, 'utf8'), 'edited\n')
+
+      const repoRefused = await onToolCall(
+        { toolName: 'write', toolCallId: 'u-repo', input: { path: join(repoDir, 'new.ts') } },
+        { cwd: unboundRoot }
+      )
+      assert.equal(repoRefused?.block, true)
+      assert.ok(
+        (repoRefused?.reason ?? '').includes(`Git repository ${repoDir}`),
+        repoRefused?.reason
+      )
+      assert.match(repoRefused?.reason ?? '', /dev --cwd/)
+      assert.equal(existsSync(join(repoDir, 'new.ts')), false)
+
+      const repoEditRefused = await onToolCall(
+        { toolName: 'edit', toolCallId: 'u-repo-edit', input: { path: repoExisting } },
+        { cwd: unboundRoot }
+      )
+      assert.equal(repoEditRefused?.block, true)
+      assert.equal(readFileSync(repoExisting, 'utf8'), 'before\n')
+
+      const privateRefused = await onToolCall(
+        { toolName: 'write', toolCallId: 'u-priv', input: { path: join(authorityRoot, 'x.db') } },
+        { cwd: unboundRoot }
+      )
+      assert.equal(privateRefused?.block, true)
+
+      const worktreeRefused = await onToolCall(
+        {
+          toolName: 'write',
+          toolCallId: 'u-wt',
+          input: { path: join(authorityRoot, 'worktrees', 'r', 'w', 'a.ts') },
+        },
+        { cwd: unboundRoot }
+      )
+      assert.equal(worktreeRefused?.block, true)
+
+      const linkPath = join(notesDir, 'link.txt')
+      symlinkSync(notePath, linkPath)
+      const linkRefused = await onToolCall(
+        { toolName: 'write', toolCallId: 'u-link', input: { path: linkPath } },
+        { cwd: unboundRoot }
+      )
+      assert.equal(linkRefused?.block, true)
+
+      const hardPath = join(notesDir, 'hard.txt')
+      linkSync(notePath, hardPath)
+      const hardRefused = await onToolCall(
+        { toolName: 'write', toolCallId: 'u-hard', input: { path: hardPath } },
+        { cwd: unboundRoot }
+      )
+      assert.equal(hardRefused?.block, true)
+
+      const lateRepoDir = join(unboundRoot, 'late-repo')
+      mkdirSync(lateRepoDir, { recursive: true })
+      const lateFile = join(lateRepoDir, 'note.txt')
+      const beforeInit = await onToolCall(
+        { toolName: 'write', toolCallId: 'u-late', input: { path: lateFile } },
+        { cwd: unboundRoot }
+      )
+      assert.equal(beforeInit, undefined)
+      mkdirSync(join(lateRepoDir, '.git'), { recursive: true })
+      await assert.rejects(
+        () => unboundHost.writeOperations.writeFile(lateFile, 'blocked\n'),
+        /Write destination now resolves elsewhere/
+      )
+      await onToolEnd({ toolCallId: 'u-late' })
+      assert.equal(existsSync(lateFile), false)
+
+      const dataHomeRefused = await onToolCall(
+        {
+          toolName: 'write',
+          toolCallId: 'u-data',
+          input: { path: join(unboundDataHome, 'sessions', 'x.jsonl') },
+        },
+        { cwd: unboundRoot }
+      )
+      assert.equal(dataHomeRefused?.block, true)
+      assert.match(dataHomeRefused?.reason ?? '', /Dev private storage is not writable/)
+
+      const orphanPath = join(notesDir, 'orphan.txt')
+      const orphanAdmitted = await onToolCall(
+        { toolName: 'write', toolCallId: 'u-orphan', input: { path: orphanPath } },
+        { cwd: unboundRoot }
+      )
+      assert.equal(orphanAdmitted, undefined)
+      await onShutdown()
+      const afterShutdown = await onToolCall(
+        { toolName: 'write', toolCallId: 'u-after-shutdown', input: { path: orphanPath } },
+        { cwd: unboundRoot }
+      )
+      assert.equal(afterShutdown, undefined)
+      await unboundHost.writeOperations.writeFile(orphanPath, 'settled\n')
+      await onToolEnd({ toolCallId: 'u-after-shutdown' })
+      assert.equal(readFileSync(orphanPath, 'utf8'), 'settled\n')
+
+      await Effect.runPromise(unboundHost.close)
+      const afterClose = await onToolCall(
+        { toolName: 'write', toolCallId: 'u-closed', input: { path: join(notesDir, 'after.txt') } },
+        { cwd: unboundRoot }
+      )
+      assert.equal(afterClose?.block, true)
+    }
+  )
+
+  await claim(
+    'non-Git Pi runtime omits workspace tool, supports /new and /fork, and cancels /resume into live or deleted-checkout Git conversations without tearing down the active session or mutating the target file',
+    async () => {
+      const nonGitArea = join(fixture, 'non-git-runtime-area')
+      const nonGitData = join(fixture, 'non-git-runtime-data')
+      const nonGitSessions = join(nonGitData, 'sessions')
+      const nonGitAuthority = join(fixture, 'non-git-runtime-authority')
+      mkdirSync(nonGitArea, { recursive: true })
+      mkdirSync(nonGitSessions, { recursive: true, mode: 0o700 })
+      mkdirSync(nonGitAuthority, { recursive: true, mode: 0o700 })
+
+      const liveGitSession = join(nonGitSessions, 'live-git.jsonl')
+      const liveGitBefore = `${[
+        JSON.stringify({
+          type: 'session',
+          version: 3,
+          id: 'live-git-id',
+          timestamp: '2026-01-01T00:00:00Z',
+          cwd: current.path,
+        }),
+        JSON.stringify({
+          type: 'custom',
+          id: 'lg1',
+          parentId: null,
+          timestamp: '2026-01-01T00:00:01Z',
+          customType: 'dev/profile',
+          data: { profile: 'general', source: 'configured default' },
+        }),
+      ].join('\n')}\n`
+      writeFileSync(liveGitSession, liveGitBefore, { mode: 0o600 })
+
+      const deletedGitSession = join(nonGitSessions, 'deleted-git.jsonl')
+      const deletedGitBefore = `${[
+        JSON.stringify({
+          type: 'session',
+          version: 3,
+          id: 'deleted-git-id',
+          timestamp: '2026-01-01T00:00:00Z',
+          cwd: join(fixture, 'removed-checkout'),
+        }),
+        JSON.stringify({
+          type: 'custom',
+          id: 'dg1',
+          parentId: null,
+          timestamp: '2026-01-01T00:00:01Z',
+          customType: 'dev/profile',
+          data: { profile: 'general', source: 'configured default' },
+        }),
+      ].join('\n')}\n`
+      writeFileSync(deletedGitSession, deletedGitBefore, { mode: 0o600 })
+
+      const unboundHost = makeUnboundHost({
+        authorityRoot: nonGitAuthority,
+        dataHome: nonGitData,
+        canResumeSession: target =>
+          checkNonGitResumeTarget(target, gitRoot).pipe(Effect.provide(NodeFileSystem.layer)),
+      })
+      const noopLease = {
+        prepare: Effect.void,
+        creating: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect,
+        navigate: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect,
+        protect: () => Effect.void,
+        release: Effect.void,
+      }
+      const guard = createSessionGuard(noopLease)
+      const sessionManager = pi.SessionManager.create(nonGitArea, nonGitSessions)
+      const nonGitOffline = await makeOfflineModel({
+        pi,
+        importFromPi,
+        fixture,
+        id: 'non-git-contract',
+        stream: replay(() => [{ type: 'text', text: 'non-git reply' }]),
+      })
+      const factory = await Effect.runPromise(
+        makeRuntimeFactory({
+          api: pi,
+          packageRoot: packageInfo.root,
+          packageVersion: packageInfo.version,
+          dataHome: nonGitData,
+          profile: {
+            name: 'general',
+            skillPaths: [],
+            soulPath: join(fixture, 'SOUL.md'),
+            guidance: '',
+          },
+          guard,
+          unboundHost,
+          authorityRoot: nonGitAuthority,
+          webReader: {
+            read: () => Effect.die('unused'),
+            endSession: () => Effect.void,
+          },
+          terminalModule: makeTerminalModuleSource(),
+          programStatus: makeLeadProgramStatus(),
+          modelRuntime: Effect.succeed(nonGitOffline.modelRuntime),
+          model: nonGitOffline.model,
+        }).pipe(Effect.provide(NodeFileSystem.layer))
+      )
+      const nonGitRuntime = await pi.createAgentSessionRuntime(factory, {
+        cwd: nonGitArea,
+        agentDir: join(fixture, 'non-git-agent'),
+        sessionManager,
+      })
+      try {
+        guard.bind(nonGitRuntime)
+        const toolNames = nonGitRuntime.session.getAllTools().map(tool => tool.name)
+        assert.ok(
+          !toolNames.includes('workspace'),
+          `unexpected workspace tool: ${toolNames.join(',')}`
+        )
+        assert.ok(toolNames.includes('work'))
+        assert.ok(toolNames.includes('read_url'))
+
+        const activeIdBeforeSwitch = nonGitRuntime.session.sessionManager.getSessionId()
+        const switchLive = await nonGitRuntime.switchSession(liveGitSession)
+        assert.equal(switchLive.cancelled, true)
+        assert.equal(nonGitRuntime.session.sessionManager.getSessionId(), activeIdBeforeSwitch)
+
+        const switchDeleted = await nonGitRuntime.switchSession(deletedGitSession)
+        assert.equal(switchDeleted.cancelled, true)
+        assert.equal(nonGitRuntime.session.sessionManager.getSessionId(), activeIdBeforeSwitch)
+        assert.equal(
+          readFileSync(deletedGitSession, 'utf8'),
+          deletedGitBefore,
+          'deleted-checkout Git session file was not mutated'
+        )
+
+        const renewed = await nonGitRuntime.newSession()
+        assert.equal(renewed.cancelled, false)
+        assert.notEqual(nonGitRuntime.session.sessionManager.getSessionId(), activeIdBeforeSwitch)
+
+        await nonGitRuntime.session.prompt('hello outside git')
+        const userEntry = nonGitRuntime.session.sessionManager
+          .getEntries()
+          .find(entry => entry.type === 'message' && entry.message.role === 'user')
+        assert.ok(userEntry !== undefined)
+        const forked = await nonGitRuntime.fork(userEntry.id)
+        assert.equal(forked.cancelled, false)
+        assert.ok(
+          !nonGitRuntime.session
+            .getAllTools()
+            .map(tool => tool.name)
+            .includes('workspace')
+        )
+      } finally {
+        await nonGitRuntime.dispose()
+        await Effect.runPromise(unboundHost.close)
+      }
+
+      const crlfNonGit = join(nonGitSessions, 'crlf-non-git.jsonl')
+      writeFileSync(
+        crlfNonGit,
+        `${[
+          JSON.stringify({
+            type: 'session',
+            version: 3,
+            id: 'crlf',
+            timestamp: '2026-01-01T00:00:00Z',
+            cwd: nonGitArea,
+            padding: 'p'.repeat(5000),
+          }),
+          JSON.stringify({
+            type: 'message',
+            message: { role: 'user', content: 'mentions customType in noise' },
+          }),
+          JSON.stringify({
+            type: 'custom',
+            customType: 'dev/profile',
+            data: { profile: 'general' },
+          }),
+          JSON.stringify({ type: 'custom', customType: 'dev/mode', data: { mode: 'non-git' } }),
+        ].join('\r\n')}\r\n`
+      )
+      assert.equal(
+        await Effect.runPromise(
+          checkNonGitResumeTarget(crlfNonGit, gitRoot).pipe(Effect.provide(NodeFileSystem.layer))
+        ),
+        undefined
+      )
+
+      const revokedMode = join(nonGitSessions, 'revoked-mode.jsonl')
+      writeFileSync(
+        revokedMode,
+        `${[
+          JSON.stringify({
+            type: 'session',
+            version: 3,
+            id: 'revoked',
+            timestamp: '2026-01-01T00:00:00Z',
+            cwd: nonGitArea,
+          }),
+          JSON.stringify({
+            type: 'custom',
+            customType: 'dev/profile',
+            data: { profile: 'general' },
+          }),
+          JSON.stringify({ type: 'custom', customType: 'dev/mode', data: { mode: 'non-git' } }),
+          JSON.stringify({ type: 'custom', customType: 'dev/mode', data: { mode: 'git' } }),
+        ].join('\n')}\n`
+      )
+      assert.ok(
+        (
+          await Effect.runPromise(
+            checkNonGitResumeTarget(revokedMode, gitRoot).pipe(Effect.provide(NodeFileSystem.layer))
+          )
+        )?.includes('Git-repository conversation')
+      )
+
+      const legacyValid = join(nonGitSessions, 'legacy-valid.jsonl')
+      writeFileSync(
+        legacyValid,
+        `${JSON.stringify({ type: 'session', version: 3, id: 'leg', cwd: nonGitArea })}\n`
+      )
+      assert.equal(
+        await Effect.runPromise(
+          checkNonGitResumeTarget(legacyValid, gitRoot).pipe(Effect.provide(NodeFileSystem.layer))
+        ),
+        undefined
+      )
+
+      const legacyMissing = join(nonGitSessions, 'legacy-missing.jsonl')
+      writeFileSync(
+        legacyMissing,
+        `${JSON.stringify({ type: 'session', version: 3, id: 'leg-miss', cwd: join(fixture, 'gone-dir') })}\n`
+      )
+      assert.ok(
+        (
+          await Effect.runPromise(
+            checkNonGitResumeTarget(legacyMissing, gitRoot).pipe(
+              Effect.provide(NodeFileSystem.layer)
+            )
+          )
+        )?.includes('Git-repository conversation')
+      )
+
+      assert.ok(
+        (
+          await Effect.runPromise(
+            checkNonGitResumeTarget(join(nonGitSessions, 'does-not-exist.jsonl'), gitRoot).pipe(
+              Effect.provide(NodeFileSystem.layer)
+            )
+          )
+        )?.includes('Cannot inspect')
+      )
+
+      const corruptHeader = join(nonGitSessions, 'corrupt-header.jsonl')
+      writeFileSync(corruptHeader, '{ not valid json\n')
+      assert.ok(
+        (
+          await Effect.runPromise(
+            checkNonGitResumeTarget(corruptHeader, gitRoot).pipe(
+              Effect.provide(NodeFileSystem.layer)
+            )
+          )
+        )?.includes('Cannot inspect')
+      )
+
+      const emptySession = join(nonGitSessions, 'empty.jsonl')
+      writeFileSync(emptySession, '')
+      assert.ok(
+        (
+          await Effect.runPromise(
+            checkNonGitResumeTarget(emptySession, gitRoot).pipe(
+              Effect.provide(NodeFileSystem.layer)
+            )
+          )
+        )?.includes('Cannot inspect')
+      )
+
+      const shortReadPayload = Buffer.from(
+        `${[
+          JSON.stringify({
+            type: 'session',
+            version: 3,
+            id: 'short-read',
+            timestamp: '2026-01-01T00:00:00Z',
+            cwd: nonGitArea,
+          }),
+          JSON.stringify({
+            type: 'custom',
+            customType: 'dev/profile',
+            data: { profile: 'general' },
+          }),
+          JSON.stringify({ type: 'custom', customType: 'dev/mode', data: { mode: 'non-git' } }),
+          JSON.stringify({ type: 'custom', customType: 'dev/mode', data: { mode: 'git' } }),
+        ].join('\n')}\n`,
+        'utf8'
+      )
+      const shortReadFs = FileSystem.makeNoop({
+        open: () => {
+          let offset = 0
+          return Effect.succeed({
+            readAlloc: (size: Parameters<FileSystem.File['readAlloc']>[0]) =>
+              Effect.sync(() => {
+                if (offset >= shortReadPayload.byteLength) return Option.none()
+                const step = Math.min(17, Number(size), shortReadPayload.byteLength - offset)
+                const slice = shortReadPayload.subarray(offset, offset + step)
+                offset += step
+                return Option.some(slice)
+              }),
+          } as unknown as FileSystem.File)
+        },
+      })
+      assert.ok(
+        (
+          await Effect.runPromise(
+            checkNonGitResumeTarget('/virtual/short-read.jsonl', gitRoot).pipe(
+              Effect.provideService(FileSystem.FileSystem, shortReadFs)
+            )
+          )
+        )?.includes('Git-repository conversation')
+      )
     }
   )
 } finally {

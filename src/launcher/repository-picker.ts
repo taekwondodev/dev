@@ -1,18 +1,20 @@
-import { join, resolve, sep } from 'node:path'
+import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { basename, dirname, join, resolve, sep } from 'node:path'
 import * as Clock from 'effect/Clock'
 import * as Effect from 'effect/Effect'
 import * as FileSystem from 'effect/FileSystem'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
-import type * as PiSettings from '../../node_modules/@earendil-works/pi-coding-agent/dist/core/settings-manager.js'
 import type * as PiTheme from '../../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js'
 import type * as PiTui from '../../node_modules/@earendil-works/pi-tui/dist/index.js'
 import { ago, displayPath, dropControls, printable, withoutControls } from '../core/display-text.ts'
 import { errorText } from '../core/error-text.ts'
 import { native } from '../core/native.ts'
 import { importPiModule } from '../core/pi-runtime.ts'
-import { globalPiAgentDir } from './preferences.ts'
+import { globalPiAgentDir, inspectGitDirectory, type GitInspection } from './preferences.ts'
 import { gitdirPointer } from '../core/git-env.ts'
+import { defaultAuthorityRoot } from '../workspace/authority-root.ts'
+import { isWithin } from '../workspace/paths.ts'
 
 export class RepositoryPickerError extends Schema.TaggedError<
   RepositoryPickerError,
@@ -29,9 +31,6 @@ export interface Repository {
   readonly lastUsed: number | undefined
 }
 
-const SessionHeader = Schema.fromJsonString(
-  Schema.Struct({ type: Schema.Literal('session'), cwd: Schema.String })
-)
 const HEADER_INITIAL_BYTES = 4 * 1024
 const HEADER_BYTES = 64 * 1024
 const UTF8_DECODER = new TextDecoder()
@@ -52,7 +51,25 @@ const ICON = { folder: '\u{f07b}', branch: '\u{f418}' }
 const NOT_A_REPOSITORY = ' is not a Git repository.'
 const PAUSED_WORK = ' holds paused work.'
 const NO_BRANCH = 'no branch'
+const NON_GIT_CHOICE = 'non-git'
 const INITIALIZE = 'initialize'
+const REPO_CHOICE_PREFIX = 'repo:'
+
+const parseSessionHeaderCwd = (line: string): string | undefined => {
+  try {
+    const parsed: unknown = JSON.parse(line)
+    if (
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      'type' in parsed &&
+      parsed.type === 'session' &&
+      'cwd' in parsed &&
+      typeof parsed.cwd === 'string'
+    )
+      return parsed.cwd
+  } catch {}
+  return undefined
+}
 
 const sessionUse = Effect.fnUntraced(function* (path: string) {
   const fs = yield* FileSystem.FileSystem
@@ -89,11 +106,10 @@ const sessionUse = Effect.fnUntraced(function* (path: string) {
       )
     )
   )
-  const header = yield* Schema.decodeEffect(SessionHeader)(line)
-  return Option.map(modified, at => ({ cwd: header.cwd, at: at.getTime() }))
+  const cwd = parseSessionHeaderCwd(line)
+  if (cwd === undefined) return Option.none()
+  return Option.map(modified, at => ({ cwd, at: at.getTime() }))
 })
-
-const decodeSessionHeaderSync = Schema.decodeUnknownOption(SessionHeader)
 
 const scanSessionUsesNative = (
   sessionsPath: string
@@ -110,10 +126,10 @@ const scanSessionUsesNative = (
   }
   const uses: { readonly cwd: string; readonly at: number }[] = []
   for (const [, firstLine, , , mtimeNs] of tuples) {
-    const header = decodeSessionHeaderSync(firstLine)
-    if (Option.isNone(header)) continue
+    const cwd = parseSessionHeaderCwd(firstLine)
+    if (cwd === undefined) continue
     try {
-      uses.push({ cwd: header.value.cwd, at: Number(BigInt(mtimeNs) / 1_000_000n) })
+      uses.push({ cwd, at: Number(BigInt(mtimeNs) / 1_000_000n) })
     } catch {}
   }
   return uses
@@ -132,82 +148,202 @@ const sessionUses = Effect.fnUntraced(function* (sessionsPath: string) {
   return uses.flatMap(use => Option.toArray(use))
 })
 
-const headFileOf = (
-  fs: FileSystem.FileSystem,
+const readBranchSync = (
   path: string,
   dotGit: string,
-  dotGitType: FileSystem.File.Type
-) => {
-  if (dotGitType === 'Directory') return Effect.succeed(join(dotGit, 'HEAD'))
-  return fs.readFileString(dotGit).pipe(
-    Effect.map(content => {
-      const pointer = gitdirPointer(content)?.trim()
-      return pointer === undefined ? join(dotGit, 'HEAD') : join(resolve(path, pointer), 'HEAD')
-    }),
-    Effect.orElseSucceed(() => join(dotGit, 'HEAD'))
-  )
+  dotGitIsDirectory: boolean
+): string | undefined => {
+  let headFile: string
+  if (dotGitIsDirectory) {
+    headFile = join(dotGit, 'HEAD')
+  } else {
+    try {
+      const pointer = gitdirPointer(readFileSync(dotGit, 'utf8'))?.trim()
+      headFile = pointer === undefined ? join(dotGit, 'HEAD') : join(resolve(path, pointer), 'HEAD')
+    } catch {
+      headFile = join(dotGit, 'HEAD')
+    }
+  }
+  let head: string
+  try {
+    head = readFileSync(headFile, 'utf8')
+  } catch {
+    return undefined
+  }
+  const ref = head.trim()
+  if (!ref.startsWith(BRANCH_REF)) return 'detached'
+  const branch = ref.slice(BRANCH_REF.length)
+  return printable(branch) ? branch : undefined
 }
 
-const branchOf = (
-  fs: FileSystem.FileSystem,
-  path: string,
-  dotGit: string,
-  dotGitType: FileSystem.File.Type
-) =>
-  headFileOf(fs, path, dotGit, dotGitType).pipe(
-    Effect.flatMap(headFile => fs.readFileString(headFile)),
-    Effect.map(head => {
-      const ref = head.trim()
-      if (!ref.startsWith(BRANCH_REF)) return 'detached'
-      const branch = ref.slice(BRANCH_REF.length)
-      return printable(branch) ? branch : undefined
-    }),
-    Effect.orElseSucceed(() => undefined)
-  )
+interface ScannedDirectRepository {
+  readonly name: string
+  readonly path: string
+  readonly branch: string | undefined
+}
 
-const repositoryAt = Effect.fnUntraced(function* (directory: string, name: string) {
-  const fs = yield* FileSystem.FileSystem
-  const path = join(directory, name)
-  if (name.startsWith('.') || !printable(name)) return Option.none()
-  const info = yield* fs.stat(path).pipe(Effect.option)
-  if (Option.isNone(info) || info.value.type !== 'Directory') return Option.none()
-  const dotGit = join(path, '.git')
-  const dotGitInfo = yield* fs.stat(dotGit).pipe(Effect.option)
-  if (Option.isNone(dotGitInfo)) return Option.none()
-  return Option.some({
-    name,
-    path,
-    branch: yield* branchOf(fs, path, dotGit, dotGitInfo.value.type),
-  })
-})
+const scanDirectRepositoriesSync = (directory: string): readonly ScannedDirectRepository[] => {
+  try {
+    const entries = readdirSync(directory, { withFileTypes: true })
+    const found: ScannedDirectRepository[] = []
+    for (const entry of entries) {
+      if (entry.isFile()) continue
+      const { name } = entry
+      if (name.startsWith('.') || !printable(name)) continue
+      const path = join(directory, name)
+      const dotGit = join(path, '.git')
+      let dotGitInfo: ReturnType<typeof statSync>
+      try {
+        dotGitInfo = statSync(dotGit)
+      } catch {
+        continue
+      }
+      found.push({
+        name,
+        path,
+        branch: readBranchSync(path, dotGit, dotGitInfo.isDirectory()),
+      })
+    }
+    return found
+  } catch {
+    return []
+  }
+}
+
+const attachSessionUses = (
+  found: readonly ScannedDirectRepository[],
+  uses: readonly { readonly cwd: string; readonly at: number }[]
+): readonly Repository[] =>
+  found
+    .map(repository => {
+      const prefix = repository.path + sep
+      let lastUsed: number | undefined
+      for (const use of uses) {
+        if (
+          (use.cwd === repository.path || use.cwd.startsWith(prefix)) &&
+          (lastUsed === undefined || use.at > lastUsed)
+        )
+          lastUsed = use.at
+      }
+      return {
+        name: repository.name,
+        path: repository.path,
+        branch: repository.branch,
+        lastUsed,
+      }
+    })
+    .toSorted((a, b) => (b.lastUsed ?? 0) - (a.lastUsed ?? 0) || a.name.localeCompare(b.name))
 
 export const findRepositories = Effect.fnUntraced(function* (
   directory: string,
   sessionsPath: string
 ): Effect.fn.Return<readonly Repository[], never, FileSystem.FileSystem> {
-  const fs = yield* FileSystem.FileSystem
-  const names = yield* fs.readDirectory(directory).pipe(Effect.orElseSucceed(() => []))
   const [found, uses] = yield* Effect.all(
-    [
-      Effect.forEach(names, name => repositoryAt(directory, name), { concurrency: 'unbounded' }),
-      sessionUses(sessionsPath),
-    ],
+    [Effect.sync(() => scanDirectRepositoriesSync(directory)), sessionUses(sessionsPath)],
     { concurrency: 2 }
   )
-  return found
-    .flatMap(repository => Option.toArray(repository))
-    .map(repository => {
-      const times = uses
-        .filter(use => use.cwd === repository.path || use.cwd.startsWith(repository.path + sep))
-        .map(use => use.at)
-      return {
-        name: repository.name,
-        path: repository.path,
-        branch: repository.branch,
-        lastUsed: times.length === 0 ? undefined : Math.max(...times),
-      }
+  return attachSessionUses(found, uses)
+})
+
+const recentRepositoryRoot = (
+  canonicalCwd: string,
+  worktreesDir: string,
+  cache: Map<string, GitInspection | undefined>
+): { readonly root: string; readonly dotGitIsDirectory: boolean } | undefined => {
+  const inspected = inspectGitDirectory(canonicalCwd, { canonical: true, cache })
+  if (inspected?.kind !== 'repo') return undefined
+  if (!isWithin(worktreesDir, inspected.root))
+    return {
+      root: inspected.root,
+      dotGitIsDirectory: inspected.commonDir === join(inspected.root, '.git'),
+    }
+  if (basename(inspected.commonDir) !== '.git') return undefined
+  const mainRepo = dirname(inspected.commonDir)
+  if (isWithin(worktreesDir, mainRepo)) return undefined
+  return { root: mainRepo, dotGitIsDirectory: true }
+}
+
+const realpathOrFallback = (path: string, fallback: string): string => {
+  try {
+    return realpathSync.native(path)
+  } catch {
+    return fallback
+  }
+}
+
+const resolveRecentRootsSync = (
+  uses: readonly { readonly cwd: string; readonly at: number }[],
+  worktreesDir: string
+): Map<string, { at: number; dotGitIsDirectory: boolean }> => {
+  const uniqueCwds = new Map<string, number>()
+  for (const use of uses) {
+    const existing = uniqueCwds.get(use.cwd)
+    if (existing === undefined || use.at > existing) uniqueCwds.set(use.cwd, use.at)
+  }
+  const gitCache = new Map<string, GitInspection | undefined>()
+  const lastUsedByRoot = new Map<string, { at: number; dotGitIsDirectory: boolean }>()
+  for (const [cwd, at] of uniqueCwds) {
+    let canonical: string
+    try {
+      canonical = realpathSync.native(cwd)
+    } catch {
+      continue
+    }
+    const resolved = recentRepositoryRoot(canonical, worktreesDir, gitCache)
+    if (resolved === undefined) continue
+    const existing = lastUsedByRoot.get(resolved.root)
+    if (existing === undefined) {
+      lastUsedByRoot.set(resolved.root, { at, dotGitIsDirectory: resolved.dotGitIsDirectory })
+    } else if (at > existing.at) {
+      existing.at = at
+    }
+  }
+  return lastUsedByRoot
+}
+
+export const findRecentRepositories = Effect.fnUntraced(function* (
+  directory: string,
+  sessionsPath: string,
+  authorityRoot: string = defaultAuthorityRoot()
+): Effect.fn.Return<readonly Repository[], never, FileSystem.FileSystem> {
+  const [foundDirect, uses] = yield* Effect.all(
+    [Effect.sync(() => scanDirectRepositoriesSync(directory)), sessionUses(sessionsPath)],
+    { concurrency: 2 }
+  )
+  const direct = attachSessionUses(foundDirect, uses)
+  const canonicalAuthority = realpathOrFallback(authorityRoot, resolve(authorityRoot))
+  const worktreesDir = join(canonicalAuthority, 'worktrees')
+  const lastUsedByRoot = resolveRecentRootsSync(uses, worktreesDir)
+
+  const byPath = new Map<string, Repository>()
+  for (const repository of direct) {
+    const canonical = realpathOrFallback(repository.path, repository.path)
+    const sessionInfo = lastUsedByRoot.get(canonical)
+    const lastUsed =
+      sessionInfo === undefined
+        ? repository.lastUsed
+        : Math.max(repository.lastUsed ?? 0, sessionInfo.at)
+    byPath.set(canonical, { ...repository, path: canonical, lastUsed })
+  }
+
+  for (const [repoRoot, info] of lastUsedByRoot) {
+    if (byPath.has(repoRoot)) continue
+    const name = basename(repoRoot)
+    if (name.length === 0 || name.startsWith('.') || !printable(name)) continue
+    byPath.set(repoRoot, {
+      name,
+      path: repoRoot,
+      branch: readBranchSync(repoRoot, join(repoRoot, '.git'), info.dotGitIsDirectory),
+      lastUsed: info.at,
     })
-    .toSorted((a, b) => (b.lastUsed ?? 0) - (a.lastUsed ?? 0) || a.name.localeCompare(b.name))
+  }
+
+  return [...byPath.values()].toSorted(
+    (a, b) =>
+      (b.lastUsed ?? 0) - (a.lastUsed ?? 0) ||
+      a.name.localeCompare(b.name) ||
+      a.path.localeCompare(b.path)
+  )
 })
 
 const tailToWidth = (text: string, budget: number, width: (text: string) => number): string => {
@@ -222,21 +358,19 @@ const tailToWidth = (text: string, budget: number, width: (text: string) => numb
   return `…${kept.join('')}`
 }
 
-interface PickerModules {
+export interface PickerModules {
   readonly tui: typeof PiTui
   readonly theme: typeof PiTheme
-  readonly settings: typeof PiSettings
 }
 
 const loadModules = (packageRoot: string): Effect.Effect<PickerModules, RepositoryPickerError> =>
   Effect.tryPromise({
     try: async (): Promise<PickerModules> => {
-      const [tui, theme, settings] = await Promise.all([
+      const [tui, theme] = await Promise.all([
         importPiModule<typeof PiTui>(join(packageRoot, '../pi-tui/dist/index.js')),
         importPiModule<typeof PiTheme>(join(packageRoot, 'dist/modes/interactive/theme/theme.js')),
-        importPiModule<typeof PiSettings>(join(packageRoot, 'dist/core/settings-manager.js')),
       ])
-      return { tui, theme, settings }
+      return { tui, theme }
     },
     catch: cause =>
       new RepositoryPickerError({
@@ -244,6 +378,19 @@ const loadModules = (packageRoot: string): Effect.Effect<PickerModules, Reposito
         cause,
       }),
   })
+
+export const readGlobalTheme = (agentDir: string = globalPiAgentDir()): string | undefined => {
+  try {
+    const raw = readFileSync(join(agentDir, 'settings.json'), 'utf8')
+    const content = raw.startsWith('\uFEFF') ? raw.slice(1) : raw
+    const parsed: unknown = JSON.parse(content)
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined
+    const theme = 'theme' in parsed ? parsed.theme : undefined
+    return typeof theme === 'string' && !theme.includes('/') ? theme : undefined
+  } catch {
+    return undefined
+  }
+}
 
 interface Menu {
   readonly heading: string
@@ -359,58 +506,120 @@ const present = (
     })
   })
 
-const prepare = Effect.fnUntraced(function* (
-  packageRoot: string,
-  directory: string
+export const preparePicker = Effect.fnUntraced(function* (
+  packageRoot: string
 ): Effect.fn.Return<PickerModules, RepositoryPickerError> {
   const modules = yield* loadModules(packageRoot)
-  const name = yield* Effect.try({
-    try: () =>
-      modules.settings.SettingsManager.create(directory, globalPiAgentDir(), {
-        projectTrusted: false,
-      }).getTheme(),
-    catch: cause =>
-      new RepositoryPickerError({
-        message: `Cannot read the Pi theme setting: ${errorText(cause)}`,
-        cause,
-      }),
-  })
-  modules.theme.initTheme(name)
+  modules.theme.initTheme(readGlobalTheme())
   return modules
 })
 
-export const chooseRepository = Effect.fnUntraced(function* (
+export type OutsideGitChoice =
+  | { readonly kind: 'repository'; readonly path: string }
+  | { readonly kind: 'non-git' }
+  | { readonly kind: 'initialize' }
+  | { readonly kind: 'cancelled' }
+
+export interface OutsideGitPickerOptions {
+  readonly repositories: readonly Repository[]
+  readonly allowNonGit: boolean
+  readonly nonGitFirst: boolean
+  readonly allowInitialize: boolean
+  readonly showPaths: boolean
+  readonly prepared?: PickerModules
+}
+
+export const chooseOutsideGit = Effect.fnUntraced(function* (
   packageRoot: string,
   directory: string,
-  repositories: readonly Repository[]
-): Effect.fn.Return<string | undefined, RepositoryPickerError> {
-  const modules = yield* prepare(packageRoot, directory)
+  options: OutsideGitPickerOptions
+): Effect.fn.Return<OutsideGitChoice, RepositoryPickerError> {
+  const modules = options.prepared ?? (yield* preparePicker(packageRoot))
   const { theme } = modules.theme
   const muted = (text: string) => theme.fg('muted', text)
   const now = yield* Clock.currentTimeMillis
-  const name = yield* present(modules, directory, {
-    heading: `${NOT_A_REPOSITORY} Open dev in:`,
-    items: repositories.map(repository => ({
-      value: repository.name,
-      label: repository.name,
-      description: [
-        repository.branch === undefined
-          ? undefined
-          : theme.fg('success', `${theme.bold(ICON.branch)} ${repository.branch}`),
-        repository.lastUsed === undefined ? undefined : muted(ago(now, repository.lastUsed)),
-      ]
-        .filter(part => part !== undefined)
-        .join(theme.fg('dim', ' • ')),
-    })),
-    filter: { text: item => item.value, noMatch: 'No matching repositories' },
-    hints: [
-      ['↑↓', 'select'],
-      ['type', 'filter'],
-      ['enter', 'open'],
-      ['esc', 'quit'],
-    ],
-  })
-  return name === undefined ? undefined : join(directory, name)
+  const nonGitItem: PiTui.SelectItem = {
+    value: NON_GIT_CHOICE,
+    label: 'Open here without Git',
+    description: muted('no Git repository'),
+  }
+  const initItem: PiTui.SelectItem = {
+    value: INITIALIZE,
+    label: 'Initialize a repository here',
+    description: muted('git init'),
+  }
+  let choice: string | undefined
+  if (options.repositories.length > 0) {
+    const filterTexts: string[] = []
+    const repoItems: PiTui.SelectItem[] = options.repositories.map((repository, index) => {
+      const formattedPath = options.showPaths ? displayPath(repository.path) : undefined
+      const showLocation = formattedPath !== undefined && dirname(repository.path) !== directory
+      filterTexts.push(
+        formattedPath === undefined ? repository.name : `${repository.name} ${formattedPath}`
+      )
+      return {
+        value: `${REPO_CHOICE_PREFIX}${index}`,
+        label: repository.name,
+        description: [
+          repository.branch === undefined
+            ? undefined
+            : theme.fg('success', `${theme.bold(ICON.branch)} ${repository.branch}`),
+          repository.lastUsed === undefined ? undefined : muted(ago(now, repository.lastUsed)),
+          showLocation ? muted(formattedPath) : undefined,
+        ]
+          .filter(part => part !== undefined)
+          .join(theme.fg('dim', ' • ')),
+      }
+    })
+    const items = options.nonGitFirst
+      ? [...(options.allowNonGit ? [nonGitItem] : []), ...repoItems]
+      : [...repoItems, ...(options.allowNonGit ? [nonGitItem] : [])]
+    choice = yield* present(modules, directory, {
+      heading: `${NOT_A_REPOSITORY} Open dev in:`,
+      items,
+      filter: {
+        text: item => {
+          if (!item.value.startsWith(REPO_CHOICE_PREFIX)) return `${item.label} no git`
+          return filterTexts[Number(item.value.slice(REPO_CHOICE_PREFIX.length))] ?? item.label
+        },
+        noMatch: 'No matching repositories',
+      },
+      hints: [
+        ['↑↓', 'select'],
+        ['type', 'filter'],
+        ['enter', 'open'],
+        ['esc', 'quit'],
+      ],
+    })
+  } else {
+    const items = [
+      ...(options.allowNonGit ? [nonGitItem] : []),
+      ...(options.allowInitialize ? [initItem] : []),
+    ]
+    choice = yield* present(modules, directory, {
+      heading: NOT_A_REPOSITORY,
+      items,
+      hints:
+        items.length > 1
+          ? [
+              ['↑↓', 'select'],
+              ['enter', 'open'],
+              ['esc', 'quit'],
+            ]
+          : [
+              ['enter', options.allowNonGit ? 'open' : 'initialize'],
+              ['esc', 'quit'],
+            ],
+    })
+  }
+  if (choice === undefined) return { kind: 'cancelled' }
+  if (choice === NON_GIT_CHOICE) return { kind: 'non-git' }
+  if (choice === INITIALIZE) return { kind: 'initialize' }
+  const index = Number(choice.slice(REPO_CHOICE_PREFIX.length))
+  const selected = options.repositories[index]
+  return selected === undefined
+    ? { kind: 'cancelled' }
+    : { kind: 'repository', path: selected.path }
 })
 
 export interface ResumableRow {
@@ -425,7 +634,7 @@ export const chooseWorkspace = Effect.fnUntraced(function* (
   directory: string,
   rows: readonly ResumableRow[]
 ): Effect.fn.Return<number | undefined, RepositoryPickerError> {
-  const modules = yield* prepare(packageRoot, directory)
+  const modules = yield* preparePicker(packageRoot)
   const { theme } = modules.theme
   const muted = (text: string) => theme.fg('muted', text)
   const now = yield* Clock.currentTimeMillis
@@ -460,26 +669,4 @@ export const chooseWorkspace = Effect.fnUntraced(function* (
     ],
   })
   return chosen === undefined ? undefined : Number(chosen)
-})
-
-export const confirmInitialization = Effect.fnUntraced(function* (
-  packageRoot: string,
-  directory: string
-): Effect.fn.Return<boolean, RepositoryPickerError> {
-  const modules = yield* prepare(packageRoot, directory)
-  const choice = yield* present(modules, directory, {
-    heading: NOT_A_REPOSITORY,
-    items: [
-      {
-        value: INITIALIZE,
-        label: 'Initialize a repository here',
-        description: modules.theme.theme.fg('muted', 'git init'),
-      },
-    ],
-    hints: [
-      ['enter', 'initialize'],
-      ['esc', 'quit'],
-    ],
-  })
-  return choice === INITIALIZE
 })
