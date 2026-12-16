@@ -1,4 +1,4 @@
-import type * as PiTui from '../../node_modules/@earendil-works/pi-tui/dist/index.js'
+import type * as PiTui from '@earendil-works/pi-tui'
 
 type ProgramStatus = PiTui.ProgramStatus
 type StatusTerminal = Pick<PiTui.Terminal, 'setProgramStatus'>

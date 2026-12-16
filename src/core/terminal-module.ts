@@ -1,15 +1,17 @@
 import { join } from 'node:path'
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
-import type * as PiTui from '../../node_modules/@earendil-works/pi-tui/dist/index.js'
+import type * as PiTui from '@earendil-works/pi-tui'
 import { INSTALLATION_ROOT } from './installation-root.ts'
 
 export type TerminalModule = Pick<
   typeof PiTui,
+  | 'Key'
   | 'ProcessTerminal'
   | 'Spacer'
   | 'getCapabilities'
   | 'getCellDimensions'
   | 'allocateImageId'
+  | 'matchesKey'
   | 'wrapTextWithAnsi'
 >
 

@@ -38,14 +38,10 @@ const REPO_ROOT_IDENTIFIERS = new Set([
   'installationRoot',
   'INSTALLATION_ROOT',
 ])
-const PI_SUBPATH_ALLOWLIST = new Set([
-  'src/core/pi-runtime.ts',
-  'src/compaction/background.ts',
-  'src/compaction/engine.ts',
-  'src/launcher/runtime.ts',
-  'src/launcher/repository-picker.ts',
-  'src/launcher/codemode-output-limit.ts',
-])
+const PI_SUBPATH_ALLOWLIST = new Set(['src/core/pi-runtime.ts', 'src/core/pi-internals.ts'])
+const isPrivatePiPath = (source: string): boolean =>
+  /(?:^|\/)node_modules\/@earendil-works\//.test(source) ||
+  /@earendil-works\/[^/]+\/dist\//.test(source)
 const EFFECT_BOUNDARY_ALLOWLIST = new Map<string, ReadonlySet<string>>([
   ['node:http', new Set()],
   ['http', new Set()],
@@ -1113,14 +1109,19 @@ const plugin = {
         schema: [],
         messages: {
           disallowedPiSubpath:
-            'Path imports into Pi hold private module copies whose state Pi never updates (ADR 0002). Only stateless allowlisted modules in scripts/code-policy.ts may call importPiModule or dynamically import @earendil-works/*.',
+            'Path imports into Pi internals hold private module copies or couple directly to Pi dist/ layout (ADR 0002). Route non-root Pi module access through src/core/pi-runtime.ts or src/core/pi-internals.ts.',
         },
       },
       createOnce(context) {
         const rel = () => relative(context.cwd, context.filename).replaceAll('\\', '/')
         return {
           ImportDeclaration(node) {
-            if (PI_SUBPATH_ALLOWLIST.has(rel()) || node.importKind === 'type') return
+            if (PI_SUBPATH_ALLOWLIST.has(rel())) return
+            if (isPrivatePiPath(node.source.value)) {
+              context.report({ node, messageId: 'disallowedPiSubpath' })
+              return
+            }
+            if (node.importKind === 'type') return
             const hasValueSpecifier =
               node.specifiers.length === 0 ||
               node.specifiers.some(
@@ -1137,6 +1138,48 @@ const plugin = {
               )
                 context.report({ node: specifier, messageId: 'disallowedPiSubpath' })
             }
+          },
+          TSImportType(node) {
+            if (PI_SUBPATH_ALLOWLIST.has(rel())) return
+            if (isPrivatePiPath(node.source.value))
+              context.report({ node, messageId: 'disallowedPiSubpath' })
+          },
+          ExportNamedDeclaration(node) {
+            if (PI_SUBPATH_ALLOWLIST.has(rel())) return
+            if (node.source === null || node.source === undefined) return
+            if (isPrivatePiPath(node.source.value)) {
+              context.report({ node, messageId: 'disallowedPiSubpath' })
+              return
+            }
+            if (node.exportKind === 'type') return
+            const hasValueSpecifier =
+              node.specifiers.length === 0 ||
+              node.specifiers.some(
+                specifier => !('exportKind' in specifier) || specifier.exportKind !== 'type'
+              )
+            if (hasValueSpecifier && /@earendil-works\/[^/]+\/.+/.test(node.source.value)) {
+              context.report({ node, messageId: 'disallowedPiSubpath' })
+              return
+            }
+            for (const specifier of node.specifiers) {
+              if (
+                (!('exportKind' in specifier) || specifier.exportKind !== 'type') &&
+                ((specifier.local.type === 'Identifier' &&
+                  specifier.local.name === 'importPiModule') ||
+                  (specifier.local.type === 'Literal' &&
+                    specifier.local.value === 'importPiModule'))
+              )
+                context.report({ node: specifier, messageId: 'disallowedPiSubpath' })
+            }
+          },
+          ExportAllDeclaration(node) {
+            if (PI_SUBPATH_ALLOWLIST.has(rel())) return
+            if (isPrivatePiPath(node.source.value)) {
+              context.report({ node, messageId: 'disallowedPiSubpath' })
+              return
+            }
+            if (node.exportKind !== 'type' && /@earendil-works\/[^/]+\/.+/.test(node.source.value))
+              context.report({ node, messageId: 'disallowedPiSubpath' })
           },
           CallExpression(node) {
             if (PI_SUBPATH_ALLOWLIST.has(rel())) return

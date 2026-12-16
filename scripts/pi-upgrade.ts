@@ -10,6 +10,7 @@ import * as Schema from 'effect/Schema'
 import * as HttpClient from 'effect/http/HttpClient'
 import * as HttpClientResponse from 'effect/http/HttpClientResponse'
 import { errorText } from '../src/core/error-text.ts'
+import { PI_INTERNAL_CONTRACTS } from '../src/core/pi-internals.ts'
 import { resolvePiPackage } from '../src/core/pi-runtime.ts'
 import { lstatIfExists } from '../src/workspace/platform.ts'
 import { checkout, run, streamed, upgradeHome } from './checkout.ts'
@@ -49,18 +50,30 @@ const SurfaceProbe = Schema.fromJsonString(
   Schema.Struct({
     exports: Schema.Array(Schema.String),
     tools: Schema.Record(Schema.String, Schema.String),
+    internals: Schema.Array(Schema.String),
   })
 )
 
 const surfaceProbe = `
-const [entry, cwd] = process.argv.slice(1)
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+const [entry, packageRoot, cwd, contractsJson] = process.argv.slice(1)
 const api = await import(entry)
 const tools = {}
 for (const name of Object.keys(api).filter(name => /^create\\w+ToolDefinition$/.test(name))) {
   const definition = api[name](cwd)
   tools[definition.name] = JSON.stringify(definition, (key, value) => typeof value === 'function' ? undefined : value)
 }
-process.stdout.write(JSON.stringify({ exports: Object.keys(api).sort(), tools }))
+const internals = []
+for (const contract of JSON.parse(contractsJson)) {
+  try {
+    const loaded = await import(pathToFileURL(join(packageRoot, contract.relativePath)).href)
+    for (const name of contract.requiredExports) {
+      if (loaded[name] !== undefined) internals.push(\`\${contract.id}:\${name}\`)
+    }
+  } catch {}
+}
+process.stdout.write(JSON.stringify({ exports: Object.keys(api).sort(), tools, internals: internals.sort() }))
 `
 
 type PiInstallation = Effect.Success<typeof resolvePiPackage>
@@ -85,6 +98,7 @@ export interface Surfaces {
   readonly exports: Delta
   readonly declarations: Delta
   readonly tools: Delta
+  readonly internals: Delta
 }
 
 export interface DocChange {
@@ -141,9 +155,10 @@ export const describePiSurfaces = (surfaces: Surfaces): string => {
   const apis = [
     ['SDK exports', surfaces.exports],
     ['native tools', surfaces.tools],
+    ['internal contracts', surfaces.internals],
   ] as const
   if (apis.every(([, delta]) => differenceCount(delta) === 0))
-    return 'unchanged (SDK exports, native tools)'
+    return 'unchanged (SDK exports, native tools, internal contracts)'
   return apis
     .map(([label, delta]) =>
       differenceCount(delta) === 0 ? `${label} unchanged` : `${label}: ${describeDelta(delta)}`
@@ -216,13 +231,15 @@ const nameDelta = (baseline: readonly string[], candidate: readonly string[]): D
   changed: [],
 })
 
-const probeSurfaces = Effect.fnUntraced(function* (entry: string) {
+const probeSurfaces = Effect.fnUntraced(function* (entry: string, packageRoot: string) {
   const { stdout } = yield* run(process.execPath, [
     '--input-type=module',
     '--eval',
     surfaceProbe,
     pathToFileURL(entry).href,
+    packageRoot,
     checkout,
+    JSON.stringify(PI_INTERNAL_CONTRACTS),
   ])
   return yield* Schema.decodeEffect(SurfaceProbe)(stdout).pipe(
     Effect.mapError(failure(`Cannot read the Pi surfaces of ${entry}`))
@@ -235,8 +252,8 @@ const compareSurfaces = Effect.fnUntraced(function* (
 ) {
   const [before, after, dist] = yield* Effect.all(
     [
-      probeSurfaces(baseline.entry),
-      probeSurfaces(candidate.entry),
+      probeSurfaces(baseline.entry, baseline.root),
+      probeSurfaces(candidate.entry, candidate.root),
       changedPaths(join(baseline.root, 'dist'), join(candidate.root, 'dist')),
     ],
     { concurrency: 'unbounded' }
@@ -258,6 +275,7 @@ const compareSurfaces = Effect.fnUntraced(function* (
         name => name in before.tools && before.tools[name] !== after.tools[name]
       ),
     },
+    internals: nameDelta(before.internals, after.internals),
   } satisfies Surfaces
 })
 

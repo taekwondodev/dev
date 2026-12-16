@@ -28,7 +28,21 @@ import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
 import * as Scope from 'effect/Scope'
 import { LAUNCHER_CLI_ITEMS } from '../../src/launcher/cli.ts'
+import {
+  bindPiRuntimeLifecycle,
+  showUpdateNotice,
+  silenceToolExpansionStatus,
+} from '../../src/launcher/pi-hooks.ts'
 import { resolveRepositoryTrust } from '../../src/launcher/project-trust.ts'
+import {
+  PI_INTERNAL_CONTRACTS,
+  loadPiAiCompactionHelpers,
+  loadPiCodemodeParser,
+  loadPiCompactionInternals,
+  loadPiPickerModules,
+  loadPiProjectTrustResolver,
+} from '../../src/core/pi-internals.ts'
+import { PiError } from '../../src/core/pi-runtime.ts'
 import { acquireMaintenance, acquireRuntime } from '../../src/core/runtime-coordination.ts'
 import { loadInstalledPi, makeClaims } from './workspace-check-support.ts'
 import { bundledWorkerUrl, openLifecycle } from './workspace-test-lifecycle.ts'
@@ -36,7 +50,7 @@ import { bundledWorkerUrl, openLifecycle } from './workspace-test-lifecycle.ts'
 type SessionMessage = Parameters<Pi.SessionManager['appendMessage']>[0]
 
 const devRoot = fileURLToPath(new URL('../..', import.meta.url))
-const { pi, importFromPi } = await loadInstalledPi()
+const { pi, packageInfo, importFromPi } = await loadInstalledPi()
 let repoTemplate: string | undefined
 const initRepository = (cwd: string) => {
   if (repoTemplate === undefined) {
@@ -2248,6 +2262,142 @@ try {
       const fileAsRoot = join(sandbox, 'warm-file-as-root')
       writeFileSync(fileAsRoot, '', { mode: 0o600 })
       await assertWarmRefused(fileAsRoot, /Unsafe dev storage directory/)
+    }
+  )
+  await claim(
+    'Pi internal contracts load cleanly from installed Pi and reject missing exports with PiError',
+    async () => {
+      assert.ok(PI_INTERNAL_CONTRACTS.length >= 7)
+      const [compaction, aiHelpers, codemodeParser, trustResolver, pickerModules] =
+        await Promise.all([
+          loadPiCompactionInternals(packageInfo.root),
+          loadPiAiCompactionHelpers(packageInfo.root),
+          loadPiCodemodeParser(packageInfo.root),
+          loadPiProjectTrustResolver(packageInfo.root),
+          loadPiPickerModules(packageInfo.root),
+        ])
+      assert.equal(typeof compaction.prepareCompaction, 'function')
+      assert.equal(typeof compaction.estimateProjectedContextTokens, 'function')
+      assert.equal(typeof compaction.completeSummarization, 'function')
+      assert.equal(typeof compaction.getSummarizationFailure, 'function')
+      assert.ok(aiHelpers !== undefined)
+      assert.equal(typeof aiHelpers.isContextOverflow, 'function')
+      assert.equal(typeof aiHelpers.normalizeContext, 'function')
+      assert.equal(typeof codemodeParser, 'function')
+      assert.equal(typeof trustResolver, 'function')
+      assert.equal(typeof pickerModules.tui.SelectList, 'function')
+      assert.equal(typeof pickerModules.theme.initTheme, 'function')
+      assert.ok(pickerModules.theme.theme !== undefined)
+
+      const brokenBase = join(sandbox, 'broken-pi-internals')
+      const brokenRoot = join(brokenBase, 'pi-coding-agent')
+      mkdirSync(join(brokenRoot, 'dist', 'core', 'compaction'), { recursive: true })
+      mkdirSync(join(brokenRoot, 'dist', 'modes', 'interactive', 'theme'), { recursive: true })
+      mkdirSync(join(brokenBase, 'pi-codemode', 'dist'), { recursive: true })
+      mkdirSync(join(brokenBase, 'pi-tui', 'dist'), { recursive: true })
+      writeFileSync(join(brokenRoot, 'dist', 'core', 'compaction', 'compaction.js'), 'export {}\n')
+      writeFileSync(join(brokenRoot, 'dist', 'core', 'project-trust.js'), 'export {}\n')
+      writeFileSync(
+        join(brokenRoot, 'dist', 'modes', 'interactive', 'theme', 'theme.js'),
+        'export {}\n'
+      )
+      writeFileSync(join(brokenBase, 'pi-codemode', 'dist', 'source.js'), 'export {}\n')
+      writeFileSync(join(brokenBase, 'pi-tui', 'dist', 'index.js'), 'export {}\n')
+
+      await assert.rejects(
+        () => loadPiCompactionInternals(brokenRoot),
+        cause =>
+          cause instanceof PiError && /prepareCompaction|completeSummarization/.test(cause.message)
+      )
+      await assert.rejects(
+        () => loadPiCodemodeParser(brokenRoot),
+        cause => cause instanceof PiError && /codemode source parsing/.test(cause.message)
+      )
+      await assert.rejects(
+        () => loadPiProjectTrustResolver(brokenRoot),
+        cause => cause instanceof PiError && /project trust resolution/.test(cause.message)
+      )
+      await assert.rejects(
+        () => loadPiPickerModules(brokenRoot),
+        cause => cause instanceof PiError && /Pi terminal interface/.test(cause.message)
+      )
+      assert.equal(await loadPiAiCompactionHelpers(brokenRoot), undefined)
+
+      const brokenAiBase = join(sandbox, 'broken-pi-ai-helpers')
+      const brokenAiRoot = join(brokenAiBase, 'pi-coding-agent')
+      mkdirSync(brokenAiRoot, { recursive: true })
+      mkdirSync(join(brokenAiBase, 'pi-ai', 'dist', 'utils'), { recursive: true })
+      writeFileSync(join(brokenAiBase, 'pi-ai', 'dist', 'utils', 'overflow.js'), 'export {}\n')
+      writeFileSync(join(brokenAiBase, 'pi-ai', 'dist', 'utils', 'transcript.js'), 'export {}\n')
+      await assert.rejects(
+        () => loadPiAiCompactionHelpers(brokenAiRoot),
+        cause => cause instanceof PiError && /isContextOverflow/.test(cause.message)
+      )
+    }
+  )
+  await claim(
+    'bindPiRuntimeLifecycle composes runtime hooks in required order and UI hooks fail soft',
+    async () => {
+      const order: string[] = []
+      const fakeRuntime = {} as Pi.AgentSessionRuntime
+      const disposeForDev = async () => {
+        order.push('disposed')
+      }
+      const lifecycleBound = bindPiRuntimeLifecycle(fakeRuntime, {
+        fenceCompactionDisposal: target => {
+          assert.equal(target, fakeRuntime)
+          order.push('compaction')
+        },
+        parkSessionEnd: target => {
+          assert.equal(target, fakeRuntime)
+          order.push('session-end')
+          return disposeForDev
+        },
+        bindWorkspaceHost: target => {
+          assert.equal(target, fakeRuntime)
+          order.push('workspace-host')
+        },
+        bindSessionGuard: target => {
+          assert.equal(target, fakeRuntime)
+          order.push('session-guard')
+        },
+      })
+      assert.equal(lifecycleBound.runtime, fakeRuntime)
+      assert.equal(lifecycleBound.dispose, disposeForDev)
+      assert.deepEqual(order, ['compaction', 'session-end', 'workspace-host', 'session-guard'])
+
+      const shown: string[] = []
+      const mode = {
+        showStatus(message: string) {
+          shown.push(message)
+        },
+      }
+      silenceToolExpansionStatus({})
+      silenceToolExpansionStatus(mode)
+      mode.showStatus('Tool output: expanded')
+      mode.showStatus('Tool output: collapsed')
+      mode.showStatus('Saved checkpoint')
+      assert.deepEqual(shown, ['Saved checkpoint'])
+
+      const notifications: { readonly message: string; readonly level: string }[] = []
+      showUpdateNotice(
+        {},
+        pi,
+        {
+          localSha: '1111111111111111111111111111111111111111',
+          remoteSha: '2222222222222222222222222222222222222222',
+        },
+        {
+          notify: (message: string, level?: string) => {
+            notifications.push({ message, level: level ?? 'info' })
+          },
+          theme: { fg: (_color: string, text: string) => text },
+        } as unknown as Pi.ExtensionUIContext,
+        undefined,
+        update => `Update available: ${update.remoteSha.slice(0, 7)}`,
+        () => []
+      )
+      assert.deepEqual(notifications, [{ message: 'Update available: 2222222', level: 'info' }])
     }
   )
   console.log(

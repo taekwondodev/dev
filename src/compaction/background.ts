@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto'
-import { join } from 'node:path'
 import * as Effect from 'effect/Effect'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
@@ -10,9 +9,9 @@ import type {
   SessionEntry,
 } from '@earendil-works/pi-coding-agent'
 import type { Api, Model as PiModel } from '@earendil-works/pi-ai'
-import type * as VirtualModels from '../../node_modules/@earendil-works/pi-coding-agent/dist/core/virtual-models.js'
-import type * as Keys from '../../node_modules/@earendil-works/pi-tui/dist/keys.js'
-import { PiError, importPiModule, type PiApi } from '../core/pi-runtime.ts'
+import { PI_VIRTUAL_MODEL_API } from '../core/pi-internals.ts'
+import type { PiApi } from '../core/pi-runtime.ts'
+import type { TerminalModule } from '../core/terminal-module.ts'
 import type { CompactionEngine } from './engine.ts'
 import {
   COMPACTION_OBSERVATION,
@@ -23,9 +22,8 @@ import {
   type DiscardReason,
 } from './observation.ts'
 
-const VIRTUAL_MODEL_API: typeof VirtualModels.VIRTUAL_MODEL_API = 'pi-virtual'
 export const isVirtualModel = (model: { readonly api: string }): boolean =>
-  model.api === VIRTUAL_MODEL_API
+  model.api === PI_VIRTUAL_MODEL_API
 const ADVANCE_TOKENS = 16384
 export const advanceWindow = (threshold: number): number =>
   Math.min(ADVANCE_TOKENS, Math.floor(threshold / 2))
@@ -222,8 +220,6 @@ export interface NativeSpanState {
   readonly reason: Extract<CompactionObservation, { kind: 'native-started' }>['reason']
 }
 
-const cachedKeys = new Map<string, typeof Keys>()
-
 const shouldSchedule = (active: AgentSession, api: PiApi, phase: DormantPhase): boolean => {
   if (phase !== 'dormant' || active.isCompacting) return false
   const { model } = active
@@ -244,16 +240,17 @@ const shouldSchedule = (active: AgentSession, api: PiApi, phase: DormantPhase): 
 export const createBackgroundCompaction = Effect.fnUntraced(function* (
   api: PiApi,
   packageRoot: string,
-  config?: { readonly interactive?: boolean }
+  config?: {
+    readonly interactive?: boolean
+    readonly terminalModule?: () => Pick<TerminalModule, 'Key' | 'matchesKey'> | undefined
+  }
 ) {
   const interactive = config?.interactive ?? true
-  const keysPath = join(packageRoot, '../pi-tui/dist/keys.js')
-  let keys = interactive ? cachedKeys.get(packageRoot) : undefined
+  const terminalModule = config?.terminalModule
   const services = yield* Effect.context<never>()
   const runFork = Effect.runForkWith(services)
   const runSync = Effect.runSyncWith(services)
   const runId = yield* Schema.decodeEffect(CompactionRunId)(randomUUID()).pipe(Effect.orDie)
-  let keysLoading = false
   let phase: DormantPhase = 'dormant'
   let session: AgentSession | undefined
   let nativeSpan: NativeSpanState | undefined
@@ -301,30 +298,6 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
     }
   }
 
-  const ensureKeys = () => {
-    if (!interactive || keys !== undefined || keysLoading || phase === 'closed') return
-    keysLoading = true
-    runFork(
-      Effect.tryPromise({
-        try: () => importPiModule<typeof Keys>(keysPath),
-        catch: cause => new PiError({ message: 'Cannot load Pi terminal key parsing', cause }),
-      }).pipe(
-        Effect.tap(loaded =>
-          Effect.sync(() => {
-            keys = loaded
-            cachedKeys.set(packageRoot, loaded)
-          })
-        ),
-        Effect.ensuring(
-          Effect.sync(() => {
-            keysLoading = false
-          })
-        ),
-        Effect.ignoreCause
-      )
-    )
-  }
-
   const fenceBoundary = (active: AgentSession) => {
     const runner = active.extensionRunner
     if (fencedRunners.has(runner)) return
@@ -363,8 +336,8 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
       if (session) fenceBoundary(session)
       removeInput?.()
       if (interactive) {
-        ensureKeys()
         removeInput = context.ui.onTerminalInput(data => {
+          const keys = terminalModule?.()
           if (data === '\u001b' || (keys !== undefined && keys.matchesKey(data, keys.Key.escape)))
             invalidate('suspended', 'escape')
         })

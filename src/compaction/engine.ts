@@ -1,6 +1,4 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
-import { join } from 'node:path'
 import type * as Context from 'effect/Context'
 import * as Deferred from 'effect/Deferred'
 import * as Effect from 'effect/Effect'
@@ -19,10 +17,17 @@ import type {
   SessionEntry,
 } from '@earendil-works/pi-coding-agent'
 import type { Api, Model as PiModel } from '@earendil-works/pi-ai'
-import type * as Native from '../../node_modules/@earendil-works/pi-coding-agent/dist/core/compaction/compaction.js'
-import type * as PiAiOverflow from '../../node_modules/@earendil-works/pi-ai/dist/utils/overflow.js'
-import type * as PiAiTranscript from '../../node_modules/@earendil-works/pi-ai/dist/utils/transcript.js'
-import { PiError, importPiModule, type PiApi } from '../core/pi-runtime.ts'
+import {
+  getCachedPiAiCompactionHelpers,
+  getCachedPiCompactionInternals,
+  loadPiAiCompactionHelpers,
+  loadPiCompactionInternals,
+  type PiAiCompactionHelpers,
+  type PiCompactionInternals,
+  type PiCompactionPreparation,
+  type PiCompactionResult,
+} from '../core/pi-internals.ts'
+import { PiError, type PiApi } from '../core/pi-runtime.ts'
 import {
   BACKGROUND_COMPACTION_USAGE,
   CompactionRunId,
@@ -93,9 +98,7 @@ const entryDigests = new WeakMap<
     readonly digest: string
   }
 >()
-const shallowPreparation = (
-  preparation: Native.CompactionPreparation
-): Native.CompactionPreparation => ({
+const shallowPreparation = (preparation: PiCompactionPreparation): PiCompactionPreparation => ({
   ...preparation,
   messagesToSummarize: [...preparation.messagesToSummarize],
   turnPrefixMessages: [...preparation.turnPrefixMessages],
@@ -115,10 +118,6 @@ const FileLists = Schema.Struct({
 const decodeFileLists = Schema.decodeUnknownOption(FileLists)
 type Stream = AgentSession['agent']['streamFunction']
 type Model = PiModel<Api>
-interface PiAiHelpers {
-  readonly isContextOverflow: typeof PiAiOverflow.isContextOverflow
-  readonly normalizeContext: typeof PiAiTranscript.normalizeContext
-}
 const FORK_SAFE_APIS = new Set<string>([
   'openai-completions',
   'mistral-conversations',
@@ -165,7 +164,7 @@ const fallbackOverflowErrorText = (message: string | undefined): boolean =>
   /context(?:_length_exceeded| length| window)|prompt (?:is )?too long|request_too_large|too many tokens|maximum context|(?:^|\b)413\b/i.test(
     message
   )
-const formatFileOperations = (fileOps: Native.CompactionPreparation['fileOps']) => {
+const formatFileOperations = (fileOps: PiCompactionPreparation['fileOps']) => {
   const modified = new Set([...fileOps.edited, ...fileOps.written])
   const readFiles = [...fileOps.read].filter(file => !modified.has(file)).toSorted()
   const modifiedFiles = [...modified].toSorted()
@@ -202,8 +201,8 @@ interface Preparation {
   readonly branchIds: readonly string[]
   readonly projection: readonly string[]
   readonly controller: AbortController
-  readonly settled: Deferred.Deferred<Native.CompactionResult | undefined>
-  readonly preparation: Native.CompactionPreparation
+  readonly settled: Deferred.Deferred<PiCompactionResult | undefined>
+  readonly preparation: PiCompactionPreparation
   readonly model: Model
   readonly thinkingLevel: AgentSession['thinkingLevel']
   readonly thinkingBudgets: ReturnType<AgentSession['settingsManager']['getThinkingBudgets']>
@@ -220,7 +219,7 @@ interface Preparation {
 type State =
   | { readonly phase: 'dormant' | 'suspended' | 'closed' }
   | { readonly phase: 'preparing'; readonly job: Preparation }
-  | { readonly phase: 'ready'; readonly job: Preparation; readonly result: Native.CompactionResult }
+  | { readonly phase: 'ready'; readonly job: Preparation; readonly result: PiCompactionResult }
 
 interface AttemptSignature {
   readonly provider: string
@@ -337,7 +336,7 @@ const fingerprint = (
 }
 
 const inheritFiles = (
-  preparation: Native.CompactionPreparation,
+  preparation: PiCompactionPreparation,
   branch: readonly SessionEntry[]
 ): void => {
   const previous = branch.findLast(entry => entry.type === 'compaction')
@@ -375,9 +374,6 @@ const latestAssistantStopReason = (
   }
   return undefined
 }
-
-const cachedNative = new Map<string, typeof Native>()
-const cachedPiAi = new Map<string, PiAiHelpers>()
 
 export interface CompactionEngineDeps {
   readonly api: PiApi
@@ -429,11 +425,8 @@ export const createCompactionEngine = ({
   initialPhase,
   initialNativeSpan,
 }: CompactionEngineDeps): CompactionEngine => {
-  const nativePath = join(packageRoot, 'dist/core/compaction/compaction.js')
-  const piAiOverflowPath = join(packageRoot, '../pi-ai/dist/utils/overflow.js')
-  const piAiTranscriptPath = join(packageRoot, '../pi-ai/dist/utils/transcript.js')
-  let loadedNative = cachedNative.get(packageRoot)
-  let loadedPiAi = cachedPiAi.get(packageRoot)
+  let loadedNative: PiCompactionInternals | undefined = getCachedPiCompactionInternals(packageRoot)
+  let loadedPiAi: PiAiCompactionHelpers | undefined = getCachedPiAiCompactionHelpers(packageRoot)
   const runFork = Effect.runForkWith(services)
   const runSync = Effect.runSyncWith(services)
   let nativeLoading = false
@@ -469,31 +462,21 @@ export const createCompactionEngine = ({
   }
   const loadNative = Effect.gen(function* () {
     const loaded = yield* Effect.tryPromise({
-      try: () => importPiModule<typeof Native>(nativePath),
-      catch: cause => new PiError({ message: 'Cannot load native Pi compaction', cause }),
+      try: () => loadPiCompactionInternals(packageRoot),
+      catch: cause =>
+        cause instanceof PiError
+          ? cause
+          : new PiError({ message: 'Cannot load native Pi compaction', cause }),
     })
-    if (
-      loadedPiAi === undefined &&
-      existsSync(piAiOverflowPath) &&
-      existsSync(piAiTranscriptPath)
-    ) {
+    if (loadedPiAi === undefined) {
       const helpers = yield* Effect.tryPromise({
-        try: async (): Promise<PiAiHelpers> => {
-          const [overflow, transcript] = await Promise.all([
-            importPiModule<typeof PiAiOverflow>(piAiOverflowPath),
-            importPiModule<typeof PiAiTranscript>(piAiTranscriptPath),
-          ])
-          return {
-            isContextOverflow: overflow.isContextOverflow,
-            normalizeContext: transcript.normalizeContext,
-          }
-        },
-        catch: cause => new PiError({ message: 'Cannot load Pi compaction helpers', cause }),
+        try: () => loadPiAiCompactionHelpers(packageRoot),
+        catch: cause =>
+          cause instanceof PiError
+            ? cause
+            : new PiError({ message: 'Cannot load Pi compaction helpers', cause }),
       }).pipe(Effect.option)
-      if (Option.isSome(helpers)) {
-        loadedPiAi = helpers.value
-        cachedPiAi.set(packageRoot, helpers.value)
-      }
+      if (Option.isSome(helpers) && helpers.value !== undefined) loadedPiAi = helpers.value
     }
     return loaded
   })
@@ -502,9 +485,7 @@ export const createCompactionEngine = ({
     | { readonly entry: CompactionEntryDraft; readonly job: Preparation; remaining: number }
     | undefined
   let handoffJob: Preparation | undefined
-  let pendingHandoff:
-    | { readonly job: Preparation; readonly result: Native.CompactionResult }
-    | undefined
+  let pendingHandoff: { readonly job: Preparation; readonly result: PiCompactionResult } | undefined
   let generation = 0
   let state: State = { phase: initialPhase }
   let lastAttempt: AttemptSignature | undefined
@@ -512,7 +493,7 @@ export const createCompactionEngine = ({
     | {
         readonly entry: CompactionEntryDraft
         readonly job: Preparation
-        readonly result: Native.CompactionResult
+        readonly result: PiCompactionResult
         readonly validatedLeafId: string | null
         readonly validatedEntries: BoundaryState['entries']
       }
@@ -631,7 +612,7 @@ export const createCompactionEngine = ({
 
   const evaluateApplication = (
     active: AgentSession,
-    result: Native.CompactionResult,
+    result: PiCompactionResult,
     context?: {
       readonly boundary?: BoundaryState
       readonly branch?: readonly SessionEntry[]
@@ -818,7 +799,7 @@ export const createCompactionEngine = ({
       recordUsage(requestModel, response)
       return response
     }
-    const runCompact = (preparation: Native.CompactionPreparation) =>
+    const runCompact = (preparation: PiCompactionPreparation) =>
       Effect.tryPromise({
         try: () =>
           api.compact(
@@ -871,8 +852,7 @@ export const createCompactionEngine = ({
       return yield* runCompact(job.preparation)
     })
     const runForkedCompact = Effect.fnUntraced(function* (): Effect.fn.Return<
-      | { readonly kind: 'ok'; readonly result: Native.CompactionResult }
-      | { readonly kind: 'fallback' },
+      { readonly kind: 'ok'; readonly result: PiCompactionResult } | { readonly kind: 'fallback' },
       PiError
     > {
       const native = loadedNative
@@ -1028,7 +1008,6 @@ export const createCompactionEngine = ({
         Effect.tap(loaded =>
           Effect.sync(() => {
             loadedNative = loaded
-            cachedNative.set(packageRoot, loaded)
             if (pendingSchedule && state.phase === 'dormant') {
               pendingSchedule = false
               observe(schedule)
@@ -1107,7 +1086,7 @@ export const createCompactionEngine = ({
       branchIds: branch.map(entry => entry.id),
       projection: projected,
       controller: new AbortController(),
-      settled: runSync(Deferred.make<Native.CompactionResult | undefined>()),
+      settled: runSync(Deferred.make<PiCompactionResult | undefined>()),
       preparation: shallowPreparation(preparation),
       model: { ...model },
       thinkingLevel: active.thinkingLevel,

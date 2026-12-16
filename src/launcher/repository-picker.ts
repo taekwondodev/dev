@@ -5,12 +5,11 @@ import * as Effect from 'effect/Effect'
 import * as FileSystem from 'effect/FileSystem'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
-import type * as PiTheme from '../../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js'
-import type * as PiTui from '../../node_modules/@earendil-works/pi-tui/dist/index.js'
+import type * as PiTui from '@earendil-works/pi-tui'
 import { ago, displayPath, dropControls, printable, withoutControls } from '../core/display-text.ts'
 import { errorText } from '../core/error-text.ts'
 import { native } from '../core/native.ts'
-import { importPiModule } from '../core/pi-runtime.ts'
+import { loadPiPickerModules, type PiPickerModules } from '../core/pi-internals.ts'
 import { globalPiAgentDir, inspectGitDirectory, type GitInspection } from './preferences.ts'
 import { gitdirPointer } from '../core/git-env.ts'
 import { defaultAuthorityRoot } from '../workspace/authority-root.ts'
@@ -358,20 +357,11 @@ const tailToWidth = (text: string, budget: number, width: (text: string) => numb
   return `…${kept.join('')}`
 }
 
-export interface PickerModules {
-  readonly tui: typeof PiTui
-  readonly theme: typeof PiTheme
-}
+export type PickerModules = PiPickerModules
 
 const loadModules = (packageRoot: string): Effect.Effect<PickerModules, RepositoryPickerError> =>
   Effect.tryPromise({
-    try: async (): Promise<PickerModules> => {
-      const [tui, theme] = await Promise.all([
-        importPiModule<typeof PiTui>(join(packageRoot, '../pi-tui/dist/index.js')),
-        importPiModule<typeof PiTheme>(join(packageRoot, 'dist/modes/interactive/theme/theme.js')),
-      ])
-      return { tui, theme }
-    },
+    try: () => loadPiPickerModules(packageRoot),
     catch: cause =>
       new RepositoryPickerError({
         message: `Cannot load Pi's terminal interface: ${errorText(cause)}`,
