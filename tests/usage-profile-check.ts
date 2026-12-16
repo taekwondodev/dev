@@ -966,7 +966,7 @@ const DEV_TEXTS = [
     'blocked',
   ],
   [
-    'src/workspace/admission.ts',
+    'src/workspace/admission/authorize.ts',
     [
       "`The working directory is outside this conversation's checkout: ",
       '. Nothing ran. If this call named the directory, name one inside the checkout; a shell command can change directory itself. Otherwise ask the user to quit and reopen this conversation.`',
@@ -996,10 +996,10 @@ const DEV_ANCHORS = [
   ['src/work/model-text.ts', ['`', String.raw`\n`, '`']],
   ['src/workspace/model-text.ts', ["export const HANDOFF_MESSAGE = 'dev/workspace-switch'"]],
   ['src/workspace/host.ts', ['text: `[dev workspace] ', '`']],
-  ['src/work/pi-child.ts', [String.raw`\n\n[git output truncated at `, ' bytes]']],
-  ['src/work/pi-child.ts', ['`The patch is larger than ', ' KB. ']],
+  ['src/work/pi-child/git-inspect.ts', [String.raw`\n\n[git output truncated at `, ' bytes]']],
+  ['src/work/pi-child/git-inspect.ts', ['`The patch is larger than ', ' KB. ']],
   [
-    'src/work/pi-child.ts',
+    'src/work/pi-child/git-inspect.ts',
     [
       `const REVIEW_OPERATIONS = [${GIT_INSPECT_OPERATIONS.map(operation => `'${operation}'`).join(', ')}] as const`,
     ],
