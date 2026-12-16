@@ -3,7 +3,7 @@
 ## Objectives and anti-drift
 
 - **Primary measure & critical path:** Optimize human time to an accepted result and maximize critical-path speed (cold startup, concurrent Git checkouts/worktrees, lead turn latency, prompt-cache hit rate).
-- **Complexity budget:** Justify high internal complexity only on the critical path or with observed real-session usage or failures (`docs/performance/usage-baseline.json`). Never add speculative commands, daemons, fallbacks, same-account local-attacker checks, nested delegation, or Pi forks.
+- **Complexity budget:** Justify high internal complexity only on the critical path or with observed real-session usage or failures (`docs/performance/usage-baseline.json`). Never add speculative features, unmeasured fallbacks, detached daemons, or Pi forks.
 - **Scope:** Single macOS user, cooperative trust with no OS sandbox ([Security](SECURITY.md)), 3-tool surface (`workspace`, `work`, `read_url`).
 
 ## Boundaries

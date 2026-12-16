@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Architecture, objectives, and non-goals
+    url: https://github.com/taekwondodev/dev/blob/main/docs/ARCHITECTURE.md
+    about: Read dev's objectives, ownership boundaries, and non-goals before filing an issue.

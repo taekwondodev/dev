@@ -1,0 +1,78 @@
+name: Bug report
+description: Report an observed failure or regression in a real dev session
+title: 'fix(<area>): '
+labels: ['bug', 'needs-grilling', 'parked']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Report observed failures and verified facts only. **Do not include a proposed fix or implementation** so the investigating agent forms an independent diagnosis. Dev targets one macOS user under cooperative trust without an OS sandbox (see `SECURITY.md` and `docs/ARCHITECTURE.md`).
+
+  - type: dropdown
+    id: ownership-area
+    attributes:
+      label: Affected ownership area
+      description: Select the area in `docs/ARCHITECTURE.md#ownership` where the failure occurs.
+      options:
+        - Dev launcher (profiles, Pi resolution, startup, private data paths)
+        - Work controller (background commands, delegated agents, usage, delivery)
+        - Workspace authority (concurrent Git checkouts, worktree isolation, release)
+        - URL reader (retrieval, extraction, snapshots, in-process Chrome rendering)
+        - Background compaction or usage profiling
+        - Policy, lints, or repository governance
+    validations:
+      required: true
+
+  - type: dropdown
+    id: impact
+    attributes:
+      label: Primary impact
+      options:
+        - Human time / blocked workflow
+        - Critical-path speed (cold startup, Git checkout/worktree, turn latency/cache)
+        - Cooperative integrity or data safety
+        - Model or user-facing text clarity
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: verified-reproduction
+    attributes:
+      label: Verified reproduction and full observed data
+      description: Provide complete verified facts (exact command or action, initial state, full error text, and relevant logs/traces; never paste secrets or private `usage/` drilldowns). When complete, the agent working this issue trusts these facts as the baseline and does not repeat manual reproduction.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected-behavior
+    attributes:
+      label: Expected behavior
+      description: Describe only what should have happened instead (no proposed fix or implementation).
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: macOS version, Node version, Pi version, and terminal (if relevant).
+      placeholder: |
+        - macOS:
+        - Node:
+        - Pi:
+        - Terminal:
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: boundaries
+    attributes:
+      label: Scope and independence check
+      options:
+        - label: This report states observed facts and complete reproduction data only, with no proposed fix or implementation.
+          required: true
+        - label: This failure was observed in a real session or test (not a hypothetical bypass without evidence).
+          required: true
+        - label: This stays within single macOS user, cooperative trust (no OS sandbox), and Pi's existing boundaries (no Pi fork).
+          required: true

@@ -3,7 +3,8 @@
 Issues, specs, and implementation tickets live in `taekwondodev/dev` on GitHub.
 
 - Update an existing quick capture in place (preserving its number and comments) when expanding it into a full spec. Apply labels from [triage-labels.md](triage-labels.md).
-- Tickets name the affected ownership area in [ARCHITECTURE.md](../ARCHITECTURE.md#ownership) and the behavior to build.
+- Tickets name the affected ownership area in [ARCHITECTURE.md](../ARCHITECTURE.md#ownership) and the desired outcome, without prescribing an implementation so agents form an independent diagnosis.
+- When a bug report provides complete verified reproduction steps and observed outputs, trust them as the baseline instead of repeating manual reproduction.
 
 ## Relationships
 

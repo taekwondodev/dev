@@ -4,13 +4,13 @@ Dev is a local agent runtime for Pi connecting Pi, the shared workflow library, 
 
 ## Use cases
 
-Dev serves one person on one macOS account working on code, UI prototypes, technical docs, and occasional research (pairing, bounded flat delegation, long-running commands, concurrent sessions on one repo, resuming paused work). Human time to an accepted result is the primary measure; agent time and tokens are supporting measures.
+Dev serves one person on one macOS account working on code, UI prototypes, technical docs, and occasional research (pairing, bounded delegation, long-running commands, concurrent sessions on one repo, resuming paused work). Human time to an accepted result is the primary measure; agent time and tokens are supporting measures.
 
 ## Objectives, critical path, and non-goals
 
 - **Critical-path performance:** Actively maximize speed on cold startup (bundled `.dev/dist/`, compile cache, lazy builtins verified in `tests/launcher-cache-check.ts`), concurrent Git checkout and worktree operations (direct Git plumbing, `flock(2)` gates, APFS CoW), and lead turn continuity and prompt-cache hit rate (in-process children, background compaction, quiet watcher).
 - **Asymmetric complexity budget (evidence-first):** High internal complexity is justified only on the critical path or when backed by observed real-session usage or failures (`docs/performance/usage-baseline.json`). Reject speculative recovery commands, detached daemons, unmeasured fallbacks, and low-ROI abstractions.
-- **Non-goals:** Cross-platform or multi-machine sync; OS sandboxing or same-account local-attacker hardening; forking Pi's inference, TUI, session persistence, or skill expansion; nested delegation; or expanding beyond the 3 agent tools (`workspace`, `work`, `read_url`).
+- **Non-goals:** Cross-platform or multi-machine sync; OS sandboxing or same-account adversarial hardening ([SECURITY](../SECURITY.md)); forking Pi's inference, TUI, session persistence, or skill expansion; or expanding beyond the 3 agent tools (`workspace`, `work`, `read_url`).
 - **Mechanical anti-drift enforcement:** `scripts/code-policy.ts` enforces domain boundaries, `dev/effect-boundary`, `dev/pi-subpath-allowlist`, `dev/max-module-lines` (1,000-line ceiling on `src/` TS modules via thin facade + acyclic subdirectories), `dev/no-source-comments`, `dev/no-internal-terms`, `dev/no-schema-migrations`, and `dev/no-unsafe-workspace-ops`; `tests/doc-integrity-check.ts` and `tests/launcher-cache-check.ts` enforce tool surface, doc parity, and startup laziness.
 
 ## Ownership
