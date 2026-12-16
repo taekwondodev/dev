@@ -406,7 +406,7 @@ const assertAdmitting = (authority: WorkspaceAuthority, attachment: AttachmentHa
 
 type OrdinaryOperation = Exclude<
   WorkspaceOperation,
-  { readonly kind: 'native-file-write' | 'opaque' | 'leaf-read' }
+  { readonly kind: 'native-file-write' | 'opaque' }
 >
 
 const resolveOperationCwd = (
@@ -432,17 +432,6 @@ const admit = <Reply>(
   assertAdmitting(authority, attachment)
   if (operation.kind === 'native-file-write' || operation.kind === 'opaque')
     return { authorization: authorizeScoped(authority, attachment, operation, undefined) }
-  if (operation.kind === 'leaf-read')
-    return {
-      authorization: authorizeLeafRead(
-        authority,
-        attachment,
-        operation.coordinator,
-        operation.execution
-      ),
-    }
-  if (operation.kind === 'delegated-write' && operation.coordinator !== undefined)
-    assertLocalCoordinator(attachment, operation.coordinator)
   if (
     operation.kind === 'read' ||
     (operation.kind === 'write' && attachment.state.writeGrant !== undefined)
@@ -640,20 +629,6 @@ const admitFrom = <Reply>(
     releaseGates(gates)
     throw cause
   }
-}
-
-const AGENT_NOT_AUTHORIZED = 'This conversation did not authorize that delegated agent'
-
-const assertLocalCoordinator = (
-  attachment: AttachmentHandle,
-  coordinator: WorkspaceGrant
-): void => {
-  const owners = attachment.state.leaseAttachments.get(coordinator.useId)
-  if (owners === undefined || !owners.has(attachment.token)) requireReview(AGENT_NOT_AUTHORIZED)
-  if (coordinator.repositoryId !== attachment.state.repositoryId)
-    invalid(
-      'An agent sent to another checkout must write there itself; it can delegate only read-only work'
-    )
 }
 
 const assertForeignWriteScope = (
@@ -1034,62 +1009,6 @@ const executionUse = (
     released: false,
   }
   state.leases.set(use.id, lease)
-  return { kind: 'ready', grant }
-}
-
-const authorizeLeafRead = (
-  authority: WorkspaceAuthority,
-  attachment: AttachmentHandle,
-  coordinator: WorkspaceGrant,
-  execution: WorkspaceExecution
-): WorkspaceAuthorization => {
-  const { state } = attachment
-  const owners = state.leaseAttachments.get(coordinator.useId)
-  if (owners === undefined || !owners.has(attachment.token)) requireReview(AGENT_NOT_AUTHORIZED)
-  const lease = validateGrant(authority, state, coordinator)
-  if (lease.kind !== 'execution')
-    invalid('A delegated reader uses the checkout of the agent that started it')
-  const use = inDb(authority, coordinator.repositoryId, db =>
-    transaction(db, () => {
-      const running = fencedUse(db, coordinator, 'Delegating agent no longer has checkout access')
-      if (running.use.stage !== 'started')
-        blocked(`The delegating agent is not running in this checkout`)
-      const reservation = getReservation(db, running.workspace.id)
-      const leaf = {
-        id: newId(),
-        workspaceId: running.workspace.id,
-        taskId: running.use.taskId,
-        ...(reservation === undefined ? {} : { reservationId: reservation.id }),
-        access: 'read',
-        stage: 'authorized',
-        execution,
-        processes: [],
-        incarnation: state.incarnation,
-        bindingRevision: running.use.bindingRevision,
-        revision: 0,
-        createdAt: now(),
-        updatedAt: now(),
-      } satisfies UseRecord
-      putUse(db, leaf)
-      return { leaf, workspace: running.workspace }
-    })
-  )
-  const grant = toGrant(
-    authority,
-    coordinator.repositoryId,
-    use.workspace,
-    use.leaf,
-    coordinator.cwd,
-    'read'
-  )
-  state.leases.set(use.leaf.id, {
-    kind: 'execution',
-    execution,
-    grant,
-    repositoryId: coordinator.repositoryId,
-    useId: use.leaf.id,
-    released: false,
-  })
   return { kind: 'ready', grant }
 }
 

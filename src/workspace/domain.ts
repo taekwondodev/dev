@@ -273,7 +273,6 @@ export const WorkspaceOperationSchema = Schema.Union([
     kind: Schema.Literal('delegated-write'),
     cwd: Schema.optional(AbsolutePath),
     execution: Schema.optional(WorkspaceExecutionSchema),
-    coordinator: Schema.optional(WorkspaceGrantSchema),
   }),
   Schema.Struct({
     kind: Schema.Literal('foreign-write'),
@@ -291,11 +290,6 @@ export const WorkspaceOperationSchema = Schema.Union([
     within: WorkspaceGrantSchema,
     execution: WorkspaceExecutionSchema,
     cwd: Schema.optional(AbsolutePath),
-  }),
-  Schema.Struct({
-    kind: Schema.Literal('leaf-read'),
-    coordinator: WorkspaceGrantSchema,
-    execution: WorkspaceExecutionSchema,
   }),
 ])
 export type WorkspaceOperation = typeof WorkspaceOperationSchema.Type

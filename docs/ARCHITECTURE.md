@@ -15,12 +15,11 @@ Dev serves one person on one macOS account working on code, UI prototypes, techn
 | Dev launcher            | Profile composition, installed Pi resolution, runtime lifecycle, and private data paths              |
 | Work controller         | Attempt admission, process observation, cancellation, usage, and outcome delivery                    |
 | Workspace authority     | Durable reservations, workspace uses, write admission, isolation, and release                        |
-| URL reader              | Session-local retrieval, extraction, and document snapshots                                          |
-| Browser owner           | Shared Chrome, authenticated profile copy, and render isolation for one data home                    |
+| URL reader              | Session-local retrieval, extraction, document snapshots, and in-process Chrome rendering             |
 
 A workflow verifies the artifact; the work controller observes execution; the workspace authority decides admission and release from recorded and observed facts. These responsibilities do not substitute for one another.
 
-Only rendering crosses from a URL reader to the shared browser owner. The owner is an independent runtime with its own installation claim, not a delegated attempt or workspace user; the lead's work controller starts it on a child's behalf so its lifetime is independent of that attempt.
+Each reader launches headless Chrome in-process on demand using an APFS CoW copy of the signed-in Chrome profile (`<data-home>/browser/user-data`, falling back to an ephemeral CoW copy when another session holds `profile.lock`).
 
 ## Decision records
 
@@ -35,7 +34,6 @@ Read the relevant record before changing the boundary it governs.
 | Admission, identity, extension trust, or process coordination  | [ADR 0005](adr/0005-scoped-runtime-coordination.md)                                                                                                            |
 | Visual layer, live work view, program status, or fonts         | [ADR 0006](adr/0006-global-visual-layer.md)                                                                                                                    |
 | Shell wait guard rules, threshold, or scope                    | [ADR 0007](adr/0007-observed-usage-wait-guard.md)                                                                                                              |
-| Strip animations, their periods, or their Kitty frames         | [ADR 0008](adr/0008-terminal-held-animation-loops.md)                                                                                                          |
 | Effect/Promise boundary                                        | [ADR 0009](adr/0009-effect-boundary.md)                                                                                                                        |
 | Conversation switches, session replacement, or history cleanup | [ADR 0010](adr/0010-conversation-lifecycle.md)                                                                                                                 |
 | Native file destinations or task artifact directory            | [ADR 0011](adr/0011-native-file-destinations.md)                                                                                                               |

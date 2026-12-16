@@ -5,7 +5,7 @@ import {
   CoordinationError,
   type ConversationClaim,
   type RuntimeLease,
-} from '../core/runtime-coordination.ts'
+} from '../workspace/runtime-coordination.ts'
 import { errorText } from '../core/error-text.ts'
 
 type SessionManager = Pick<Pi.SessionManager, 'getSessionFile' | 'getSessionId'>

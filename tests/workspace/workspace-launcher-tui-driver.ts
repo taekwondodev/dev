@@ -59,19 +59,6 @@ const interruptedDuringSweep = Effect.gen(function* () {
   return lifecycle
 })
 
-const interruptedDuringStrip = Effect.gen(function* () {
-  const real = yield* openDriverLifecycle()
-  const lifecycle: WorkspaceLifecycle = {
-    ...real,
-    sweep: input =>
-      deliverSigint.pipe(
-        Effect.delay(300),
-        Effect.andThen(real.sweep(input).pipe(Effect.delay(200)))
-      ),
-  }
-  return lifecycle
-})
-
 const slowSweep = Effect.gen(function* () {
   const real = yield* openDriverLifecycle()
   const lifecycle: WorkspaceLifecycle = {
@@ -87,8 +74,6 @@ const lifecycleFor = (fault: string | undefined) => {
       return interruptedAfterQuit
     case 'sigint-during-sweep':
       return interruptedDuringSweep
-    case 'sigint-during-strip':
-      return interruptedDuringStrip
     case 'slow-sweep':
       return slowSweep
     default:

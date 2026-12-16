@@ -8,8 +8,8 @@ import * as NodeFileSystem from '@effect/platform-node/NodeFileSystem'
 import { ALL_TIME, profileUsage } from '../../scripts/usage-profile.ts'
 import { COMPACTION_OBSERVATION, CompactionObservation } from '../../src/compaction/observation.ts'
 import { loadInstalledPi, makeClaims, toolCall } from '../workspace/workspace-check-support.ts'
-import { assertStatus, openWorkFixture, script, settled } from './work-check-support.ts'
-import { CHILD_EFFORT, CHILD_MODEL, USAGE_MARKER } from './work-child-model.ts'
+import { assertStatus, openWorkFixture, script } from './work-check-support.ts'
+import { USAGE_MARKER } from './work-child-model.ts'
 
 const { pi } = await loadInstalledPi()
 const { claim, passed } = makeClaims()
@@ -126,52 +126,6 @@ try {
   )
 
   await claim(
-    'a coordinator and its read-only leaf compact independently and still deliver one leaf outcome to the coordinator',
-    async () => {
-      const childPrompt = review('Leaf long review')
-      const prompt = [
-        'Coordinate this review. '.repeat(100),
-        `${USAGE_MARKER}${JSON.stringify([
-          { input: 170000, output: 0 },
-          { input: 185000, output: 0 },
-          { input: 100000, output: 0 },
-        ])}`,
-        script([
-          [
-            toolCall('delegate-review', 'work', {
-              action: 'delegate',
-              taskId: 'compacting-leaf',
-              prompt: childPrompt,
-              model: CHILD_MODEL,
-              effort: CHILD_EFFORT,
-              access: 'read-only',
-            }),
-          ],
-          { delayMs: 500, content: [toolCall('review-read', 'read', { path: 'tracked.txt' })] },
-          [{ type: 'text', text: 'waiting for review' }],
-        ]),
-      ].join('\n')
-      const result = await owner.run({ taskId: 'compacting-coordinator', coordinate: true, prompt })
-      assertStatus(result.view, 'completed')
-      const leaf = await owner.leaf(result.view.id, 'compacting-leaf', settled)
-      assertStatus(leaf, 'completed')
-      assert.ok(entries(result.view.sessionFile).some(entry => entry.type === 'compaction'))
-      assert.ok(entries(leaf.sessionFile).some(entry => entry.type === 'compaction'))
-      assert.notEqual(observedRun(result.view.sessionFile), observedRun(leaf.sessionFile))
-      const outcomes = entries(result.view.sessionFile).filter(
-        entry => entry.type === 'custom_message' && entry.customType === 'dev/work-result'
-      )
-      assert.equal(outcomes.length, 1)
-      assert.equal(result.text.split('Delegated results:').length - 1, 1)
-      assert.ok(
-        leaf.resources?.tools.every(name => !['write', 'edit', 'bash', 'work'].includes(name))
-      )
-      assert.ok(owner.delivered().includes(result.view.id))
-      assert.ok(!owner.delivered().includes(leaf.id))
-    }
-  )
-
-  await claim(
     'the private profiler reads actual child observations and reports their committed applications without invented summary usage',
     async () => {
       const output = await Effect.runPromise(
@@ -198,8 +152,8 @@ try {
       )(JSON.parse(readFileSync(join(fixture.dataHome, 'usage', 'all.json'), 'utf8')))
       const [period] = profile.periods
       assert.ok(period)
-      assert.ok(period.compaction.appliedIdle + period.compaction.appliedBoundary >= 4)
-      assert.ok(period.compaction.preparationsWithoutUsage >= 4)
+      assert.ok(period.compaction.appliedIdle + period.compaction.appliedBoundary >= 2)
+      assert.ok(period.compaction.preparationsWithoutUsage >= 2)
       assert.ok(output.includes('Private compaction observations: available'))
       assert.ok(output.includes('preparations without recorded usage'))
     }

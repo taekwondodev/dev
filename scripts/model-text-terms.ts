@@ -24,10 +24,7 @@ const reword = (pattern: string, wording: string): TermGroup => ({
 
 export const TERM_GROUPS: readonly TermGroup[] = [
   reword('lead', 'this conversation'),
-  reword(
-    String.raw`leaf|leaves|child|children|coordinat(?!e\b)\w*`,
-    'delegated agent; one that may or may not delegate further'
-  ),
+  reword(String.raw`leaf|leaves|child|children|coordinat\w*`, 'delegated agent'),
   reword('attempts?', 'run'),
   reword('outcomes?', 'result'),
   reword(

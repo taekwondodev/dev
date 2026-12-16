@@ -54,7 +54,7 @@ import {
   unreservedCheckoutViews,
 } from '../../src/workspace/command.ts'
 import { newId } from '../../src/workspace/platform.ts'
-import { acquireMaintenance, acquireRuntime } from '../../src/core/runtime-coordination.ts'
+import { acquireMaintenance, acquireRuntime } from '../../src/workspace/runtime-coordination.ts'
 import { authorityPaths } from '../../src/workspace/authority-root.ts'
 import { acquirePathGates, releaseGates } from '../../src/workspace/gates.ts'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'

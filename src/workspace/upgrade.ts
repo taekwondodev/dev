@@ -4,7 +4,7 @@ import {
   acquireExclusiveLock,
   CoordinationError,
   holdExistingInstallationForRemoval,
-} from '../core/runtime-coordination.ts'
+} from '../core/lock-file.ts'
 import type { WorkspaceAuthority } from './authority.ts'
 import { blocked, requireReview, WorkspaceError, type WorkspaceId } from './domain.ts'
 import { acquireStructureGate, type GateRelease } from './gates.ts'

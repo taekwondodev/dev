@@ -8,6 +8,7 @@ import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
 import * as Fiber from 'effect/Fiber'
 import * as Schedule from 'effect/Schedule'
+import * as Schema from 'effect/Schema'
 import * as Scope from 'effect/Scope'
 import * as Semaphore from 'effect/Semaphore'
 import { errorText } from '../core/error-text.ts'
@@ -17,10 +18,24 @@ import {
   processTable,
   type ObservedProcess,
 } from '../core/process-family.ts'
-import { BrowserError, type RenderedPage } from './browser-protocol.ts'
 import type { WebNetworkError } from './network.ts'
 
-export { BrowserError, type RenderedPage } from './browser-protocol.ts'
+export class BrowserError extends Schema.TaggedError<
+  BrowserError,
+  { readonly brand: unique symbol }
+>()('BrowserError', {
+  reason: Schema.Literals(['launch', 'protocol', 'navigation', 'timeout', 'shutdown']),
+  message: Schema.String,
+}) {}
+
+export interface RenderedPage {
+  readonly finalUrl: string
+  readonly title: string
+  readonly html: string
+  readonly htmlTruncated: boolean
+  readonly status: number | undefined
+  readonly blockedRequests: number
+}
 
 const fail = (reason: BrowserError['reason'], message: string) =>
   new BrowserError({ reason, message })

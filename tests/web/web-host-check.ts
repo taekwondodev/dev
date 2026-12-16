@@ -11,16 +11,10 @@ import * as Exit from 'effect/Exit'
 import * as Schema from 'effect/Schema'
 import * as Scope from 'effect/Scope'
 import { makeWebReader } from '../../src/web/reader.ts'
+import { makeSessionRenderer } from '../../src/web/session-renderer.ts'
 import { ReadUrlResultSchema } from '../../src/web/extension.ts'
 import { CHROME_EXECUTABLES, findChrome } from '../../src/web/profile.ts'
-import {
-  assertCopyReleased,
-  chromeRunningOn,
-  makeChromeSource,
-  openRenderer,
-  ownerExited,
-  selectOwnerFixture,
-} from './chrome-fixture.ts'
+import { assertCopyReleased, chromeRunningOn, makeChromeSource } from './chrome-fixture.ts'
 import {
   loadInstalledPi,
   makeClaims,
@@ -115,25 +109,18 @@ const profile =
     : { dataHome, sourceUserData: source.userData, chromeExecutables: CHROME_EXECUTABLES }
 const copyDir = join(dataHome, 'browser', 'user-data')
 mkdirSync(join(fixture, 'authority'), { recursive: true, mode: 0o700 })
-selectOwnerFixture({
-  ...(chrome === undefined
-    ? { chromeExecutables: [join(fixture, 'no-chrome')] }
-    : { sourceUserData: source.userData, chromeExecutables: CHROME_EXECUTABLES }),
-  chromeArguments: ['--host-resolver-rules=MAP *.fixture.invalid 127.0.0.1'],
-  firstClientGraceMs: 60_000,
-  emptyOwnerGraceMs: 0,
-  installationPath: fixture,
-  namespacePath: join(fixture, 'authority'),
-  allowSuffix: '.fixture.invalid',
-  blockedHosts: [],
-  slowHosts: {},
-})
 const readerScope = Scope.makeUnsafe()
+const resolveFixture = () => Effect.succeed('127.0.0.1')
 const webReader = await Effect.runPromise(
   Scope.provide(readerScope)(
     Effect.flatMap(
-      Effect.promise(() => openRenderer(dataHome, readerScope)),
-      renderer => makeWebReader({ renderer, resolveAddress: () => Effect.succeed('127.0.0.1') })
+      makeSessionRenderer({
+        dataHome,
+        profile,
+        resolveAddress: resolveFixture,
+        chromeArguments: ['--host-resolver-rules=MAP *.fixture.invalid 127.0.0.1'],
+      }),
+      renderer => makeWebReader({ renderer, resolveAddress: resolveFixture })
     )
   )
 )
@@ -417,8 +404,7 @@ try {
         closed = true
         await opened.close()
         await Effect.runPromise(Scope.close(readerScope, Exit.void))
-        await ownerExited(dataHome)
-        await assertCopyReleased(profile, 'after the last client disconnected')
+        await assertCopyReleased(profile, 'after the runtime closed')
       }
     )
   }

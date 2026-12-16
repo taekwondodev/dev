@@ -18,10 +18,8 @@ export const VIEW_INTERVAL_MS = 100
 export const WorkChildViewSchema = Schema.Struct({
   id: AttemptId,
   taskId: Schema.String,
-  parent: Schema.optionalKey(AttemptId),
   status: WorkStatusSchema,
   skill: Schema.optionalKey(Schema.String),
-  coordinator: Schema.Boolean,
   access: Schema.optionalKey(WorkAccessSchema),
   model: Schema.optionalKey(Schema.String),
   effort: Schema.optionalKey(Schema.String),
@@ -72,21 +70,15 @@ const isActive = (record: AttemptView): boolean =>
 const inBatch = (record: AttemptView, batchStart: number): boolean =>
   isActive(record) || (record.completedAt ?? record.startedAt) >= batchStart
 
-const childView = (
-  record: AttemptView,
-  live: ChildLive | undefined,
-  parent: AttemptId | undefined
-): WorkChildView => {
+const childView = (record: AttemptView, live: ChildLive | undefined): WorkChildView => {
   const skill = record.resources?.invokedSkill?.name
   const error = attemptError(record)
   const activity = record.status === 'running' ? live?.activity : undefined
   return {
     id: record.id,
     taskId: record.owner.taskId,
-    ...(parent === undefined ? {} : { parent }),
     status: record.status,
     ...(skill === undefined ? {} : { skill }),
-    coordinator: record.coordinator === true,
     ...(record.access === undefined ? {} : { access: record.access }),
     ...(record.model === undefined ? {} : { model: record.model }),
     ...(record.effort === undefined ? {} : { effort: record.effort }),
@@ -110,26 +102,10 @@ export const workView = ({
   batchStart,
   reactivationSuspended,
 }: WorkViewInput): WorkView => {
-  const agents = snapshot.records.filter(record => record.kind === 'agent')
-  const byId = new Map(agents.map(record => [record.id, record]))
-  const visible = new Set(
-    agents.filter(record => inBatch(record, batchStart)).map(record => record.id)
-  )
-  for (const id of visible) {
-    const parent = byId.get(id)?.owner.parent
-    if (parent !== undefined && byId.has(parent)) visible.add(parent)
-  }
-  const children = agents
-    .filter(record => visible.has(record.id))
+  const children = snapshot.records
+    .filter(record => record.kind === 'agent' && inBatch(record, batchStart))
     .toSorted(byStart)
-    .map(record => {
-      const { parent } = record.owner
-      return childView(
-        record,
-        live.get(record.id),
-        parent !== undefined && visible.has(parent) ? parent : undefined
-      )
-    })
+    .map(record => childView(record, live.get(record.id)))
   const commands = snapshot.records.filter(record => record.kind === 'process' && isActive(record))
   return {
     sessionId,

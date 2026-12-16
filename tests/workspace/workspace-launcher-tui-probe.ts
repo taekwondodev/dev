@@ -49,9 +49,7 @@ const waitFor = (ready: () => boolean, message: string) =>
   waitUntil(message, ready, Boolean, { attempts: 800, intervalMs: 25 })
 
 const interruptedAfterQuit = process.env.LAUNCHER_TUI_FAULT === 'sigint-after-quit'
-const interruptedDuringSweep = ['sigint-during-sweep', 'sigint-during-strip'].includes(
-  process.env.LAUNCHER_TUI_FAULT ?? ''
-)
+const interruptedDuringSweep = process.env.LAUNCHER_TUI_FAULT === 'sigint-during-sweep'
 const failedAfterQuit = process.env.LAUNCHER_TUI_FAULT === 'shutdown-after-quit'
 const failedInteractive = process.env.LAUNCHER_TUI_FAULT === 'interactive-failure'
 const idleSignal = /^signal-idle:(SIG[A-Z]+)$/.exec(process.env.LAUNCHER_TUI_FAULT ?? '')?.[1]
