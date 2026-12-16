@@ -1,0 +1,626 @@
+import * as Cause from 'effect/Cause'
+import * as Clock from 'effect/Clock'
+import * as Deferred from 'effect/Deferred'
+import * as Duration from 'effect/Duration'
+import * as Effect from 'effect/Effect'
+import * as Exit from 'effect/Exit'
+import * as FileSystem from 'effect/FileSystem'
+import * as Queue from 'effect/Queue'
+import * as Schema from 'effect/Schema'
+import * as Scope from 'effect/Scope'
+import { spawn, type ChildProcess } from 'node:child_process'
+import { closeSync, createWriteStream, openSync, type WriteStream } from 'node:fs'
+import { join } from 'node:path'
+import type { Writable } from 'node:stream'
+import { errorText } from '../core/error-text.ts'
+import {
+  inspectFamily,
+  processGate,
+  processGateScript,
+  processInfo,
+  type ObservedProcess,
+  type ProcessFamilyInspection,
+} from '../core/process-family.ts'
+import { WorkspaceProcessSchema } from '../workspace/domain.ts'
+import {
+  WorkError,
+  type AttemptId,
+  type DispatchProfile,
+  type GenerationId,
+  type StartRequest,
+  type WorkFailure,
+} from './domain.ts'
+import type { JobSettlement } from './job-settlement.ts'
+import {
+  hasProcessExitEvidence,
+  launchCancelledReason,
+  toFailure,
+  type ControllerContext,
+  type Job,
+} from './job-state.ts'
+import type { ProcessObservation } from './lifecycle.ts'
+import { makeChildProcessTracker, runPiChild, type ChildLogSink } from './pi-child.ts'
+import type { ChildMessage } from './protocol.ts'
+import {
+  extractRedirectTargets,
+  makeActivityTracker,
+  makeOutputFileTracker,
+  readOutputFileTails,
+  statRegularFile,
+  watchQuiet,
+  type QuietSnapshot,
+  type StaticCandidate,
+} from './quiet.ts'
+
+const decodeWorkspaceProcess = Schema.decodeEffect(WorkspaceProcessSchema)
+
+const attachChildListeners = (job: Job, spawned: ChildProcess): void => {
+  spawned.once('exit', (code, signal) => {
+    Queue.offerUnsafe(job.events, { type: 'exit', code, signal })
+  })
+  spawned.once('error', cause => {
+    Queue.offerUnsafe(job.events, { type: 'error', message: cause.message })
+  })
+  spawned.once('close', (code, signal) => {
+    Queue.offerUnsafe(job.events, { type: 'close', code, signal })
+  })
+}
+
+const closeWriteStream = (stream: WriteStream): Effect.Effect<void> =>
+  Effect.callback<void>(resume => {
+    if (stream.closed || stream.destroyed) {
+      resume(Effect.void)
+      return
+    }
+    const done = () => {
+      stream.off('close', done)
+      stream.off('error', done)
+      resume(Effect.void)
+    }
+    stream.once('close', done)
+    stream.once('error', done)
+    if (!stream.writableEnded && !stream.destroyed) stream.end()
+    return Effect.sync(() => {
+      stream.off('close', done)
+      stream.off('error', done)
+    })
+  })
+
+const openAgentLogStreams = (
+  stdoutPath: string,
+  stderrPath: string
+): { readonly sink: ChildLogSink; readonly close: Effect.Effect<void> } => {
+  let outFd: number | undefined
+  let errFd: number | undefined
+  let outStream: WriteStream | undefined
+  let errStream: WriteStream | undefined
+  try {
+    outFd = openSync(stdoutPath, 'wx', 0o600)
+    errFd = openSync(stderrPath, 'wx', 0o600)
+    outStream = createWriteStream(stdoutPath, { fd: outFd, autoClose: true })
+    outFd = undefined
+    errStream = createWriteStream(stderrPath, { fd: errFd, autoClose: true })
+    errFd = undefined
+    outStream.on('error', () => {})
+    errStream.on('error', () => {})
+  } catch (cause) {
+    if (outFd !== undefined) closeSync(outFd)
+    if (errFd !== undefined) closeSync(errFd)
+    outStream?.destroy()
+    errStream?.destroy()
+    throw cause
+  }
+  const stdout = outStream
+  const stderr = errStream
+  let closing: Deferred.Deferred<void> | undefined
+  return {
+    sink: {
+      writeStdout: chunk => {
+        if (!stdout.writableEnded && !stdout.destroyed) stdout.write(chunk)
+      },
+      writeStderr: chunk => {
+        if (!stderr.writableEnded && !stderr.destroyed) stderr.write(chunk)
+      },
+    },
+    close: Effect.suspend(() => {
+      if (closing !== undefined) return Deferred.await(closing)
+      const done = Deferred.makeUnsafe<void>()
+      closing = done
+      return Effect.all([closeWriteStream(stdout), closeWriteStream(stderr)], {
+        concurrency: 'unbounded',
+        discard: true,
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            Deferred.doneUnsafe(done, Exit.void)
+          })
+        )
+      )
+    }),
+  }
+}
+
+const openLog = (path: () => string): Effect.Effect<number, WorkError, Scope.Scope> =>
+  Effect.acquireRelease(
+    Effect.try({
+      try: () => openSync(path(), 'wx', 0o600),
+      catch: cause => new WorkError({ message: errorText(cause), cause }),
+    }),
+    descriptor => Effect.sync(() => closeSync(descriptor))
+  )
+
+const abortChild = (child: ChildProcess | undefined, gate: Writable | undefined): void => {
+  try {
+    gate?.destroy()
+  } catch {}
+  if (child === undefined) return
+  if (child.pid === undefined) return
+  try {
+    child.kill('SIGKILL')
+  } catch {}
+}
+
+export interface JobLauncher {
+  readonly launch: (
+    job: Job,
+    request: StartRequest & { readonly selection?: DispatchProfile },
+    cwd: string,
+    generation: GenerationId
+  ) => Effect.Effect<void, WorkFailure>
+}
+
+export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlement): JobLauncher => {
+  const prepareQuietObservation = Effect.fnUntraced(function* (
+    id: AttemptId,
+    command: string,
+    cwd: string
+  ) {
+    const [stdoutStamp, stderrStamp] = yield* Effect.all(
+      [
+        statRegularFile(ctx.store.logPath(id, 'stdout')),
+        statRegularFile(ctx.store.logPath(id, 'stderr')),
+      ],
+      { concurrency: 'unbounded' }
+    )
+    const excludedKeys = new Set<string>()
+    if (stdoutStamp !== undefined) excludedKeys.add(`${stdoutStamp.dev}:${stdoutStamp.ino}`)
+    if (stderrStamp !== undefined) excludedKeys.add(`${stderrStamp.dev}:${stderrStamp.ino}`)
+    const targets = extractRedirectTargets(command, cwd)
+    const candidates: readonly StaticCandidate[] = yield* Effect.forEach(
+      targets,
+      path => statRegularFile(path).pipe(Effect.map(initial => ({ path, initial }))),
+      { concurrency: 4 }
+    )
+    return { excludedKeys, candidates }
+  })
+
+  const logSize = (id: AttemptId): Effect.Effect<number> =>
+    Effect.forEach(
+      ['stdout', 'stderr'] as const,
+      stream =>
+        ctx.fs.stat(ctx.store.logPath(id, stream)).pipe(
+          Effect.map(info => Number(info.size)),
+          Effect.orElseSucceed(() => 0)
+        ),
+      { concurrency: 'unbounded' }
+    ).pipe(Effect.map(([stdout = 0, stderr = 0]) => stdout + stderr))
+
+  const watchJobQuiet = (
+    job: Job,
+    prep: {
+      readonly excludedKeys: ReadonlySet<string>
+      readonly candidates: readonly StaticCandidate[]
+    }
+  ): Effect.Effect<void> => {
+    const { attemptId: id } = job.lifecycle.token
+    const taskId = job.task
+    const activityTracker = makeActivityTracker()
+    const fileTracker = makeOutputFileTracker(prep)
+    let known: readonly ProcessObservation[] = job.lifecycle.knownProcesses()
+    let lastStdSize = 0
+    const sampleFamily = (): Effect.Effect<ProcessFamilyInspection | undefined> =>
+      inspectFamily(
+        {
+          pid: job.lifecycle.pid(),
+          root: job.lifecycle.rootProcess(),
+          known: known.length > 0 ? known : job.lifecycle.knownProcesses(),
+        },
+        { rootExited: hasProcessExitEvidence(job) }
+      ).pipe(
+        Effect.tap(inspection =>
+          Effect.sync(() => {
+            if (inspection.processes.length > 0)
+              known = inspection.processes.map(({ pid, parent, group, birth }) => ({
+                pid,
+                parent,
+                group,
+                birth,
+              }))
+          })
+        ),
+        Effect.orElseSucceed(() => undefined)
+      )
+    job.quietSnapshot = () =>
+      Effect.gen(function* () {
+        if (!job.lifecycle.isActive()) return undefined
+        const activity = activityTracker.snapshot()
+        const outputFiles = yield* readOutputFileTails(fileTracker.recentFiles())
+        if (activity === undefined && outputFiles.length === 0) return undefined
+        return {
+          ...(activity === undefined ? {} : { activity }),
+          ...(outputFiles.length === 0 ? {} : { outputFiles }),
+        } satisfies QuietSnapshot
+      })
+    return watchQuiet({
+      poll: (baseline, now) =>
+        Effect.gen(function* () {
+          const stdSize = yield* logSize(id)
+          const stdChanged = !baseline && stdSize !== lastStdSize
+          lastStdSize = stdSize
+          if (stdChanged) {
+            return { outputChanged: true }
+          }
+          const family = yield* sampleFamily()
+          const liveFiles = family?.outputFiles ?? []
+          const livePaths =
+            liveFiles.length > 0 ? new Set(liveFiles.map(file => file.path)) : undefined
+          const { candidates: candidatePaths, tracked: trackedPaths } = fileTracker.pathsToStat()
+          const filteredCandidates =
+            livePaths === undefined
+              ? candidatePaths
+              : candidatePaths.filter(path => !livePaths.has(path))
+          const filteredTracked =
+            livePaths === undefined
+              ? trackedPaths
+              : trackedPaths.filter(path => !livePaths.has(path))
+          const [stattedCandidates, stattedTracked] = yield* Effect.all(
+            [
+              filteredCandidates.length === 0
+                ? Effect.succeed([])
+                : Effect.forEach(
+                    filteredCandidates,
+                    path => statRegularFile(path).pipe(Effect.map(stamp => ({ path, stamp }))),
+                    { concurrency: 4 }
+                  ),
+              filteredTracked.length === 0
+                ? Effect.succeed([])
+                : Effect.forEach(
+                    filteredTracked,
+                    path => statRegularFile(path).pipe(Effect.map(stamp => ({ path, stamp }))),
+                    { concurrency: 4 }
+                  ),
+            ],
+            { concurrency: 'unbounded' }
+          )
+          const filesChanged = fileTracker.update({
+            liveFiles,
+            stattedCandidates,
+            stattedTracked,
+            now,
+            baseline,
+          })
+          return {
+            outputChanged: filesChanged,
+            ...(family === undefined ? {} : { family }),
+          }
+        }),
+      active: () => job.lifecycle.isActive(),
+      quietAfterMs: ctx.quietAfterMs,
+      activity: activityTracker,
+      onQuiet: since => {
+        if (job.quietSince !== since) {
+          job.quietSince = since
+          ctx.bumpQuiet()
+        }
+        ctx.onQuiet({ kind: 'quiet', id, taskId, since })
+      },
+      onResumed: () => {
+        if (job.quietSince !== undefined) {
+          job.quietSince = undefined
+          ctx.bumpQuiet()
+        }
+        ctx.onQuiet({ kind: 'resumed', id })
+      },
+    })
+  }
+
+  const failLaunch = Effect.fnUntraced(function* (
+    job: Job,
+    cause: unknown
+  ): Effect.fn.Return<never, WorkFailure> {
+    const { token } = job.lifecycle
+    if (!job.executionReleased) {
+      const { gate } = job
+      job.gate = undefined
+      yield* Effect.sync(() => abortChild(job.child, gate))
+      if (job.agent !== undefined) {
+        job.agent.tracker.stopNew()
+        yield* job.agent.abort
+        yield* job.agent.closeLogs.pipe(Effect.timeoutOption(Duration.millis(500)))
+      }
+      yield* Effect.ignore(
+        ctx.settleUnrecordedLaunch(
+          job,
+          `The launch failed before user code was released: ${errorText(cause)}`
+        )
+      )
+    }
+
+    const stopReason = launchCancelledReason(cause)
+    if (stopReason === undefined)
+      yield* ctx.commitBestEffort(job, () =>
+        job.lifecycle.transition.processError(token, errorText(cause))
+      )
+    if (job.lifecycle.isActive()) {
+      if (job.kind === 'agent') {
+        if (job.executionReleased) {
+          yield* settlement
+            .cancelJob(job, stopReason ?? 'launch failed')
+            .pipe(Effect.catch(error => settlement.failObservation(job, error)))
+        } else {
+          if (stopReason !== undefined) {
+            const requestedAt = yield* Clock.currentTimeMillis
+            yield* ctx.commitBestEffort(job, () =>
+              job.lifecycle.transition.cancel(token, requestedAt, stopReason)
+            )
+          }
+          yield* ctx.commitBestEffort(job, () => job.lifecycle.transition.finishRun(token))
+          yield* settlement
+            .finish(job)
+            .pipe(Effect.catch(error => settlement.failObservation(job, error)))
+        }
+      } else if (job.child === undefined || job.child.pid === undefined) {
+        if (stopReason !== undefined) {
+          const requestedAt = yield* Clock.currentTimeMillis
+          yield* ctx.commitBestEffort(job, () =>
+            job.lifecycle.transition.cancel(token, requestedAt, stopReason)
+          )
+        }
+        yield* ctx.commitBestEffort(job, () => job.lifecycle.transition.exit(token, null, null))
+        yield* settlement
+          .finish(job)
+          .pipe(Effect.catch(error => settlement.failObservation(job, error)))
+      } else {
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const observationScope = yield* Effect.scope
+            yield* settlement.cancelJob(
+              job,
+              stopReason ?? 'launch failed',
+              Effect.forkIn(observationScope)(settlement.waitForOwnedExit(job)).pipe(Effect.asVoid)
+            )
+          })
+        ).pipe(Effect.catch(error => settlement.failObservation(job, error)))
+      }
+    }
+    return yield* new WorkError({ message: errorText(cause), cause })
+  })
+
+  const launchAgent = Effect.fnUntraced(function* (
+    job: Job,
+    request: Extract<StartRequest, { readonly kind: 'agent' }> & {
+      readonly selection?: DispatchProfile
+    },
+    cwd: string,
+    generation: GenerationId
+  ): Effect.fn.Return<void, WorkFailure> {
+    const { token } = job.lifecycle
+    const record = job.lifecycle.snapshot()
+    yield* ctx.reportWorkspace(job, {
+      kind: 'launch-intent',
+      execution: {
+        sessionId: record.owner.sessionId,
+        taskKey: record.owner.taskId,
+        attemptId: record.id,
+        generation: record.owner.generation,
+        logs: ctx.store.logPath(record.id, 'stdout'),
+      },
+    })
+    const openedLogs = yield* Effect.try({
+      try: () =>
+        openAgentLogStreams(
+          ctx.store.logPath(record.id, 'stdout'),
+          ctx.store.logPath(record.id, 'stderr')
+        ),
+      catch: cause => new WorkError({ message: errorText(cause), cause }),
+    })
+    const abortScope = yield* Scope.make()
+    const signal = yield* Effect.abortSignal.pipe(Scope.provide(abortScope))
+    const abort = Scope.close(abortScope, Exit.void)
+    const tracker = makeChildProcessTracker()
+    job.agent = { abort, tracker, closeLogs: openedLogs.close }
+    yield* ctx.commit(job, () => job.lifecycle.transition.start(token))
+    yield* ctx.withPreparedPermit(
+      token.sessionId,
+      generation,
+      record.owner.taskId,
+      request.kind,
+      record.id,
+      Effect.void
+    )
+    yield* ctx.reportWorkspace(job, { kind: 'started', inProcess: true })
+    job.workspaceLaunch = 'identity-recorded'
+    yield* ctx.withPreparedPermit(
+      token.sessionId,
+      generation,
+      record.owner.taskId,
+      request.kind,
+      record.id,
+      Effect.gen(function* () {
+        job.executionReleased = true
+        const agentRequest = {
+          dataHome: ctx.dataHome,
+          cwd,
+          profile: ctx.profile,
+          sessionDir: join(ctx.dataHome, 'child-sessions'),
+          access: request.access,
+          prompt: request.prompt,
+          ...(request.skill === undefined ? {} : { skill: request.skill }),
+          owner: record.owner,
+          ...(job.workspace === undefined ? {} : { workspace: job.workspace }),
+          authorityRoot: ctx.authorityRoot,
+          model: request.selection?.model,
+          effort: request.selection?.effort,
+        }
+        const emit = (message: ChildMessage): void => {
+          Queue.offerUnsafe(job.events, { type: 'message', message })
+        }
+        yield* Effect.forkIn(ctx.scope)(
+          runPiChild(agentRequest, emit, {
+            host: ctx.host,
+            signal,
+            checkWorkspace: ctx.checkJobWorkspace(job),
+            logs: openedLogs.sink,
+            processes: tracker,
+          }).pipe(
+            Effect.provideService(FileSystem.FileSystem, ctx.fs),
+            Effect.catchCause(cause =>
+              Effect.sync(() => {
+                Queue.offerUnsafe(job.events, {
+                  type: 'error',
+                  message: errorText(Cause.squash(cause)),
+                })
+              })
+            ),
+            Effect.ensuring(
+              Effect.sync(() => {
+                Queue.offerUnsafe(job.events, { type: 'agent-done' })
+              })
+            )
+          )
+        )
+        yield* Effect.forkIn(ctx.scope)(settlement.waitForOwnedExit(job))
+      })
+    )
+    ctx.onChange()
+  })
+
+  const launch: JobLauncher['launch'] = Effect.fnUntraced(
+    function* (
+      job: Job,
+      request: StartRequest & { readonly selection?: DispatchProfile },
+      cwd: string,
+      generation: GenerationId
+    ): Effect.fn.Return<void, WorkFailure, Scope.Scope> {
+      if (request.kind === 'agent') return yield* launchAgent(job, request, cwd, generation)
+      const { token } = job.lifecycle
+      const record = job.lifecycle.snapshot()
+      yield* ctx.reportWorkspace(job, {
+        kind: 'launch-intent',
+        execution: {
+          sessionId: record.owner.sessionId,
+          taskKey: record.owner.taskId,
+          attemptId: record.id,
+          generation: record.owner.generation,
+          logs: ctx.store.logPath(record.id, 'stdout'),
+        },
+      })
+      const child = yield* ctx.withPreparedPermit(
+        token.sessionId,
+        generation,
+        record.owner.taskId,
+        request.kind,
+        record.id,
+        Effect.gen(function* () {
+          const [stdout, stderr] = yield* Effect.all(
+            [
+              openLog(() => ctx.store.logPath(record.id, 'stdout')),
+              openLog(() => ctx.store.logPath(record.id, 'stderr')),
+            ],
+            { concurrency: 1 }
+          )
+          return yield* Effect.try({
+            try: () => {
+              const spawned = spawn(
+                '/bin/bash',
+                ['-c', processGateScript, 'dev-work-process', request.command],
+                {
+                  cwd,
+                  detached: true,
+                  env: {
+                    ...process.env,
+                    DEV_DATA_HOME: ctx.dataHome,
+                  },
+                  stdio: ['ignore', stdout, stderr, 'pipe'],
+                }
+              )
+              job.child = spawned
+              job.gate = processGate(spawned)
+              attachChildListeners(job, spawned)
+              return spawned
+            },
+            catch: cause => new WorkError({ message: errorText(cause), cause }),
+          })
+        })
+      )
+      const { pid: childPid } = child
+      if (childPid === undefined) {
+        const event = yield* Queue.take(job.events)
+        let message: string
+        if (event.type === 'error') {
+          const { message: reported } = event
+          message = reported
+        } else if (event.type === 'close')
+          message = `Process closed before dev got its PID: ${event.code ?? 'unknown'}`
+        else message = 'Process exited before dev got its PID'
+        return yield* new WorkError({ message })
+      }
+      yield* ctx.commit(job, () => job.lifecycle.transition.spawn(token, childPid))
+      yield* ctx.withPreparedPermit(
+        token.sessionId,
+        generation,
+        record.owner.taskId,
+        request.kind,
+        record.id,
+        Effect.void
+      )
+      const root = yield* processInfo(childPid).pipe(Effect.mapError(toFailure))
+      if (root === undefined)
+        return yield* new WorkError({
+          message: 'Dev could not verify the new process; no work ran',
+        })
+      const known: readonly ObservedProcess[] = [root]
+      yield* ctx.commit(job, () => job.lifecycle.transition.processes(token, known))
+      const processIdentity = yield* decodeWorkspaceProcess(root).pipe(Effect.mapError(toFailure))
+      yield* ctx.reportWorkspace(job, { kind: 'spawned', process: processIdentity })
+      job.workspaceLaunch = 'identity-recorded'
+      yield* ctx.reportWorkspace(job, { kind: 'started' })
+      const quietPrep = yield* prepareQuietObservation(record.id, request.command, cwd)
+      if (job.gate !== undefined) {
+        yield* ctx.withPreparedPermit(
+          token.sessionId,
+          generation,
+          record.owner.taskId,
+          request.kind,
+          record.id,
+          Effect.gen(function* () {
+            const { gate } = job
+            if (gate === undefined) return
+            job.executionReleased = true
+            yield* Effect.try({
+              try: () => gate.end('\n'),
+              catch: cause => new WorkError({ message: errorText(cause), cause }),
+            })
+            job.gate = undefined
+          })
+        )
+      }
+      yield* ctx.withPreparedPermit(
+        token.sessionId,
+        generation,
+        record.owner.taskId,
+        request.kind,
+        record.id,
+        Effect.gen(function* () {
+          yield* Effect.forkIn(ctx.scope)(settlement.waitForOwnedExit(job))
+          yield* Effect.forkIn(ctx.scope)(watchJobQuiet(job, quietPrep))
+        })
+      )
+      ctx.onChange()
+    },
+    (effect, job) => effect.pipe(Effect.catch(error => failLaunch(job, error))),
+    Effect.scoped
+  )
+
+  return { launch }
+}
