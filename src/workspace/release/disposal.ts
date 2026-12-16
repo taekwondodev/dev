@@ -39,7 +39,7 @@ export type Worktree = Pick<WorkspaceRecord, 'path' | 'commonPath' | 'repository
   readonly gitAdminPath: string | undefined
 }
 
-export type AdminLink = 'free' | 'other-worktree' | { readonly unreadable: string }
+type AdminLink = 'free' | 'other-worktree' | { readonly unreadable: string }
 
 export interface RemovalObservation {
   readonly complete: boolean
@@ -157,7 +157,7 @@ const listedDirect = (workspace: Worktree): boolean | undefined => {
   return false
 }
 
-export const listed = (workspace: Worktree): boolean | undefined => {
+const listed = (workspace: Worktree): boolean | undefined => {
   const direct = listedDirect(workspace)
   if (direct !== undefined) return direct
   try {

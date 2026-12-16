@@ -33,8 +33,8 @@ import type { createSessionGuard } from '../session-guard.ts'
 import type * as LauncherSessionModules from '../session-modules.ts'
 
 export type RuntimeFactory = Parameters<PiApi['createAgentSessionRuntime']>[0]
-export type RuntimeFactoryOptions = Parameters<RuntimeFactory>[0]
-export type RuntimeFactoryResult = Awaited<ReturnType<RuntimeFactory>>
+type RuntimeFactoryOptions = Parameters<RuntimeFactory>[0]
+type RuntimeFactoryResult = Awaited<ReturnType<RuntimeFactory>>
 export type AgentRuntime = Awaited<ReturnType<PiApi['createAgentSessionRuntime']>>
 type ModelRuntime = Awaited<ReturnType<PiApi['ModelRuntime']['create']>>
 type SessionModel = Parameters<PiApi['createAgentSessionFromServices']>[0]['model']

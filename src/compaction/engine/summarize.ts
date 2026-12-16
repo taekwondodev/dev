@@ -54,7 +54,7 @@ const buildForkSummarizationPrompt = (hasPreviousSummary: boolean): string =>
 Consolidate the previous compaction summary and the new conversation messages above into a single updated checkpoint summary that another turn will use to continue work after earlier messages are compacted. The most recent messages will remain verbatim after this checkpoint. Preserve all still-relevant goals, constraints, decisions, file paths, function names, and error messages; update Progress and Next Steps; and prune completed or obsolete detail so the summary stays concise.
 
 ${FORK_SUMMARIZATION_FORMAT}`
-    : `You are a context summarization assistant. Do NOT continue the conversation, do NOT call any tools, and do NOT respond to user requests. ONLY output the updated structured checkpoint summary.
+    : `You are a context summarization assistant. Do NOT continue the conversation, do NOT call any tools, and do NOT respond to user requests. ONLY output the structured checkpoint summary.
 
 Summarize the conversation above into a structured context checkpoint summary that another turn will use to continue work after earlier messages are compacted. The most recent messages will remain verbatim after this checkpoint.
 
