@@ -7,6 +7,7 @@ import * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
 import type * as Pi from '@earendil-works/pi-coding-agent'
 import { createBackgroundCompaction, fenceRuntimeDisposal } from '../src/compaction/background.ts'
+import type { TerminalModule } from '../src/core/terminal-module.ts'
 import { COMPACTION_OBSERVATION, CompactionObservation } from '../src/compaction/observation.ts'
 
 import {
@@ -147,6 +148,7 @@ const open = async (
     readonly packageRoot?: string
     readonly interactive?: boolean
     readonly captureTerminal?: boolean
+    readonly terminalModule?: () => Pick<TerminalModule, 'Key' | 'matchesKey'> | undefined
   } = {}
 ) => {
   const summaries: HeldRequest[] = []
@@ -299,6 +301,7 @@ const open = async (
   const background = await Effect.runPromise(
     createBackgroundCompaction(pi, options.packageRoot ?? packageInfo.root, {
       interactive: options.interactive ?? true,
+      ...(options.terminalModule === undefined ? {} : { terminalModule: options.terminalModule }),
     })
   )
   const reasons: string[] = []
@@ -2054,11 +2057,12 @@ try {
   )
 
   await claim(
-    'raw Escape cancels and suspends immediately before keys.js finishes loading',
+    'raw Escape cancels without importing pi-tui/dist/keys.js and Kitty Escape uses shared TerminalModule',
     async () => {
       const isolatedBase = join(fixture, 'isolated-escape')
       const isolatedRoot = join(isolatedBase, 'pi-coding-agent')
       const isolatedTui = join(isolatedBase, 'pi-tui', 'dist')
+      const keysMarker = join(isolatedBase, 'keys-imported')
       mkdirSync(join(isolatedRoot, 'dist', 'core', 'compaction'), { recursive: true })
       mkdirSync(isolatedTui, { recursive: true })
       const realCompactionUrl = pathToFileURL(
@@ -2068,39 +2072,50 @@ try {
         join(isolatedRoot, 'dist', 'core', 'compaction', 'compaction.js'),
         `export * from ${JSON.stringify(realCompactionUrl)}\n`
       )
-      const gatePath = join(isolatedTui, 'gate.mjs')
-      writeFileSync(
-        gatePath,
-        `export let loaded = false\nexport let release = () => {}\nexport const ready = new Promise(resolve => { release = resolve })\nexport const markLoaded = () => { loaded = true }\n`
-      )
       writeFileSync(
         join(isolatedTui, 'keys.js'),
-        `import { markLoaded, ready } from './gate.mjs'\nawait ready\nmarkLoaded()\nexport const Key = { escape: 'escape' }\nexport const matchesKey = () => false\n`
+        `import { writeFileSync } from 'node:fs'\nwriteFileSync(${JSON.stringify(keysMarker)}, 'imported')\nthrow new Error('pi-tui/dist/keys.js must not be imported')\n`
       )
-      const gate = (await import(pathToFileURL(gatePath).href)) as {
-        readonly loaded: boolean
-        readonly release: () => void
-      }
-      const rig = await open({
+      const rawRig = await open({
         packageRoot: isolatedRoot,
         interactive: true,
         captureTerminal: true,
       })
       try {
-        await rig.start()
-        const request = await rig.summary()
-        assert.equal(gate.loaded, false)
-        rig.sendTerminalInput('\u001b')
+        await rawRig.start()
+        const request = await rawRig.summary()
+        rawRig.sendTerminalInput('\u001b')
         assert.equal(request.options?.signal?.aborted, true)
-        assert.equal(gate.loaded, false)
-        request.finish(3, 1, 'ESCAPED-BEFORE-KEYS')
-        const outcome = await rig.ended()
+        assert.equal(existsSync(keysMarker), false)
+        request.finish(3, 1, 'ESCAPED-RAW')
+        const outcome = await rawRig.ended()
         assert.deepEqual(outcome.outcome, { kind: 'discarded', reason: 'escape' })
-        assert.equal(rig.compactions().length, 0)
-        assert.deepEqual(rig.announcements, [])
+        assert.equal(rawRig.compactions().length, 0)
+        assert.deepEqual(rawRig.announcements, [])
       } finally {
-        gate.release()
-        await rig.close()
+        await rawRig.close()
+      }
+
+      const realTui =
+        await importFromPi<Pick<TerminalModule, 'Key' | 'matchesKey'>>('../pi-tui/dist/index.js')
+      const kittyRig = await open({
+        packageRoot: isolatedRoot,
+        interactive: true,
+        captureTerminal: true,
+        terminalModule: () => realTui,
+      })
+      try {
+        await kittyRig.start()
+        const request = await kittyRig.summary()
+        kittyRig.sendTerminalInput('\x1b[27u')
+        assert.equal(request.options?.signal?.aborted, true)
+        assert.equal(existsSync(keysMarker), false)
+        request.finish(3, 1, 'ESCAPED-KITTY')
+        const outcome = await kittyRig.ended()
+        assert.deepEqual(outcome.outcome, { kind: 'discarded', reason: 'escape' })
+        assert.equal(kittyRig.compactions().length, 0)
+      } finally {
+        await kittyRig.close()
       }
     }
   )

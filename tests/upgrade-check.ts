@@ -432,7 +432,7 @@ globalThis.fetch = async (input, init) => {
   const { auditDeltaRow, diffAudit } = (await import(
     pathToFileURL(join(checkout, 'scripts', 'npm-audit.ts')).href
   )) as typeof NpmAudit
-  const { ensureCandidate } = (await import(
+  const { describePiSurfaces, ensureCandidate } = (await import(
     pathToFileURL(join(checkout, 'scripts', 'pi-upgrade.ts')).href
   )) as typeof PiUpgrade
   const place = (start: string) =>
@@ -912,6 +912,25 @@ globalThis.fetch = async (input, init) => {
   assert.match(green, /\| Dev audit \| no known vulnerabilities \|/)
   assert.match(green, /\| `esbuild` \| overrides \| 0\.28\.1 \| 0\.28\.2 \|/)
   assert.doesNotMatch(green, /### Failures/, 'a green summary has no failure section')
+  const emptyDelta = { added: [], removed: [], changed: [] }
+  assert.equal(
+    describePiSurfaces({
+      exports: emptyDelta,
+      declarations: emptyDelta,
+      tools: emptyDelta,
+      internals: emptyDelta,
+    }),
+    'unchanged (SDK exports, native tools, internal contracts)'
+  )
+  assert.match(
+    describePiSurfaces({
+      exports: emptyDelta,
+      declarations: emptyDelta,
+      tools: emptyDelta,
+      internals: { added: [], removed: ['compaction:prepareCompaction'], changed: [] },
+    }),
+    /internal contracts: 1 removed \(`compaction:prepareCompaction`\)/
+  )
 
   const revisionCheckout = join(sandbox, 'revision-dev')
   const revisionData = join(sandbox, 'revision-data')
