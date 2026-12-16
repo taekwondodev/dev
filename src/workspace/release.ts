@@ -411,12 +411,7 @@ const residualOf = (
         inventory.tracked.map(change => change.path)
       )}`
     )
-  if ('ignored' in inventory) {
-    if (inventory.files.length > 0)
-      residual.push(
-        `${inventory.untracked.length} untracked and ${inventory.ignored} ignored path(s) remain in place`
-      )
-  } else if (inventory.untracked.length > 0)
+  if (inventory.untracked.length > 0)
     residual.push(`${inventory.untracked.length} untracked path(s) remain in place`)
   return residual
 }
@@ -900,10 +895,7 @@ const completePreparedStageAsync = async (
   if (prepared.kind === 'done') return prepared.assessed
   if (prepared.kind === 'pre-existing') {
     try {
-      const residue = await readPreExistingResidueAsync(workspace.path, workspace.commonPath, {
-        gitAdminPath: workspace.gitAdminPath,
-        objectFormat: workspace.objectFormat,
-      })
+      const residue = await readPreExistingResidueAsync(workspace.path)
       return prepared.finish(residue)
     } catch (cause) {
       return prepared.finish(undefined, cause)
@@ -919,10 +911,7 @@ const completePreparedStageAsync = async (
         prepared.base,
         context.gitCache
       ),
-      readInventoryAsync(workspace.path, prepared.head, workspace.commonPath, {
-        gitAdminPath: workspace.gitAdminPath,
-        objectFormat: workspace.objectFormat,
-      }),
+      readInventoryAsync(workspace.path, prepared.head),
     ])
     const evidence = verifyInventory(inventory)
     return prepared.finish({ ok: true, branch, ownCommits, evidence })

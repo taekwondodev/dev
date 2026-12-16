@@ -4,8 +4,7 @@ import * as Option from 'effect/Option'
 import * as Predicate from 'effect/Predicate'
 import * as Result from 'effect/Result'
 import * as Schema from 'effect/Schema'
-import { errorText, systemErrorName } from '../core/error-text.ts'
-import { native } from '../core/native.ts'
+import { errorText } from '../core/error-text.ts'
 import {
   branchName,
   integrationUnknown,
@@ -17,7 +16,6 @@ import {
 import {
   CommitSha,
   TaskTargetSchema,
-  blocked,
   type EvidenceVerdict,
   type TargetView,
   type TaskTarget,
@@ -30,18 +28,17 @@ import {
   branchPushRef,
   hasCommit,
   hasCommits,
-  indexPaths,
   isShallowRepository,
   remoteHead,
   remoteTip,
   remoteUrl,
   remoteUrls,
   resolveLocalRef,
+  submodulePathsAsync,
   worktreeStatusAsync,
   type Ancestry,
   type TrackedChange,
 } from './git.ts'
-import { observeDevice } from './platform.ts'
 
 export interface GitHubPullRequest {
   readonly merged: boolean
@@ -557,144 +554,31 @@ export const makeGitHubReader = (
   }
 }
 
-export type InventoryFile =
-  | {
-      readonly kind: 'file' | 'symlink'
-      readonly path: string
-      readonly size: number
-    }
-  | {
-      readonly kind: 'nested-repository' | 'other' | 'unreadable' | 'absent'
-      readonly path: string
-      readonly detail?: string
-    }
 export interface CheckoutResidue {
   readonly tracked: readonly TrackedChange[]
   readonly untracked: readonly string[]
 }
 export interface Inventory extends CheckoutResidue {
   readonly head: string | undefined
-  readonly trackedFiles: readonly InventoryFile[]
-  readonly files: readonly InventoryFile[]
-  readonly ignored: number
+  readonly submodules: readonly string[]
 }
 
-const formatErrnoDetail = (errCode: number): string => {
-  if (errCode <= 0) return 'unknown'
-  return systemErrorName(errCode) ?? `errno ${errCode}`
-}
-
-const inspectBatchInventoryFiles = (
-  checkout: string,
-  device: string,
-  entries: readonly string[],
-  ignored = false
-): InventoryFile[] => {
-  if (entries.length === 0) return []
-  const output: InventoryFile[] = Array.from<InventoryFile>({ length: entries.length })
-  const toStat: string[] = []
-  const toStatIndices: number[] = []
-  for (let index = 0; index < entries.length; index += 1) {
-    const entry = entries[index]
-    if (entry === undefined) continue
-    if (entry.endsWith('/')) {
-      output[index] = { path: entry.slice(0, -1), kind: 'nested-repository' }
-      continue
-    }
-    toStat.push(entry)
-    toStatIndices.push(index)
-  }
-  if (toStat.length > 0) {
-    const stats = native().inspectWorktreeFiles(checkout, device, toStat, !ignored, !ignored)
-    for (let i = 0; i < toStat.length; i += 1) {
-      const entry = toStat[i]
-      const targetIndex = toStatIndices[i]
-      if (entry === undefined || targetIndex === undefined) continue
-      const kind = stats[i * 3] ?? 3
-      const size = stats[i * 3 + 1] ?? 0
-      const errCode = stats[i * 3 + 2] ?? 0
-      if (kind === 0) output[targetIndex] = { path: entry, kind: 'file', size }
-      else if (kind === 1) output[targetIndex] = { path: entry, kind: 'symlink', size }
-      else if (kind === 2)
-        output[targetIndex] = { path: entry, kind: 'absent', detail: formatErrnoDetail(errCode) }
-      else if (kind === 4)
-        output[targetIndex] = { path: entry, kind: 'other', detail: 'crosses a mount boundary' }
-      else if (kind === 5)
-        output[targetIndex] = { path: entry, kind: 'other', detail: 'has hard links' }
-      else if (kind === 6)
-        output[targetIndex] = { path: entry, kind: 'other', detail: 'is not a regular file' }
-      else if (kind === 7)
-        output[targetIndex] = { path: entry, kind: 'other', detail: 'has a symbolic-link ancestor' }
-      else
-        output[targetIndex] = {
-          path: entry,
-          kind: 'unreadable',
-          detail: formatErrnoDetail(errCode),
-        }
-    }
-  }
-  return output
-}
-
-export interface IndexReadContext {
-  readonly gitAdminPath?: string
-  readonly objectFormat?: string
-}
-
-const inspectTrackedIndex = (
-  checkout: string,
-  device: string,
-  commonPath?: string,
-  context?: IndexReadContext
-): readonly InventoryFile[] => {
-  const index = indexPaths(checkout, {
-    ...(context?.gitAdminPath === undefined ? {} : { gitAdminPath: context.gitAdminPath }),
-    ...(commonPath === undefined ? {} : { commonPath }),
-    ...(context?.objectFormat === undefined ? {} : { objectFormat: context.objectFormat }),
-  })
-  const trackedFiles = inspectBatchInventoryFiles(checkout, device, index).flatMap(file => {
-    if (file.kind === 'absent') return []
-    if (file.kind !== 'file' && file.kind !== 'symlink')
-      return blocked(`Cannot inspect tracked entry ${file.path}: ${file.kind}`)
-    return [file]
-  })
-  return trackedFiles
-}
-
-export const readPreExistingResidueAsync = async (
-  checkout: string,
-  commonPath?: string,
-  context?: IndexReadContext
-): Promise<CheckoutResidue> => {
-  const device = observeDevice(checkout)
-  inspectTrackedIndex(checkout, device, commonPath, context)
-  const status = await worktreeStatusAsync(checkout, { includeIgnored: false })
-  return {
-    tracked: status.tracked,
-    untracked: status.untracked,
-  }
-}
+export const readPreExistingResidueAsync = (checkout: string): Promise<CheckoutResidue> =>
+  worktreeStatusAsync(checkout)
 
 export const readInventoryAsync = async (
   checkout: string,
-  head: string | undefined,
-  commonPath?: string,
-  context?: IndexReadContext
+  head: string | undefined
 ): Promise<Inventory> => {
-  const device = observeDevice(checkout)
-  const trackedFiles = inspectTrackedIndex(checkout, device, commonPath, context)
-  const status = await worktreeStatusAsync(checkout)
-  const files = [
-    ...inspectBatchInventoryFiles(checkout, device, status.untracked, false),
-    ...inspectBatchInventoryFiles(checkout, device, status.ignored, true),
-  ]
+  const [status, submodules] = await Promise.all([
+    worktreeStatusAsync(checkout),
+    submodulePathsAsync(checkout),
+  ])
   return {
     head,
     tracked: status.tracked,
-    trackedFiles,
-    files,
     untracked: status.untracked,
-    ignored: status.ignored.length,
+    submodules,
   }
 }
 
@@ -1400,16 +1284,12 @@ export const integrationFacts = (
       evaluatedOverride = { number: target.pullRequest, binding: bound }
     }
   }
-  const seeds: readonly (readonly [PullRequestSeed, string])[] =
-    completionRole === 'branch'
-      ? head === undefined
-        ? []
-        : [['head', head] as const]
-      : [
-          ...(head === undefined ? [] : [['head', head] as const]),
-          ...(base === undefined ? [] : [['base', base] as const]),
-          ...input.siblings.heads.map(sibling => ['sibling', sibling] as const),
-        ]
+  const seeds: (readonly [PullRequestSeed, string])[] = []
+  if (head !== undefined) seeds.push(['head', head])
+  if (completionRole !== 'branch') {
+    if (base !== undefined) seeds.push(['base', base])
+    for (const sibling of input.siblings.heads) seeds.push(['sibling', sibling])
+  }
   for (const [seed, commit] of seeds) {
     const numbers = reader.mergedPullRequestsForCommit(target.repository, commit)
     if (isUnavailable(numbers)) {
@@ -1496,42 +1376,39 @@ export interface InventoryVerdict {
 
 export const verifyInventory = (inventory: Inventory): InventoryVerdict => {
   const invalid: string[] = []
-  const unknown: string[] = []
-  for (const change of inventory.tracked)
-    if (change.kind === 'conflict') invalid.push(`Unresolved conflict: ${change.path}`)
-
-  let disposable = 0
   let blocking = 0
-  const untracked = new Set(inventory.files.map(file => file.path))
-  for (const file of [...inventory.trackedFiles, ...inventory.files]) {
-    if (file.kind === 'nested-repository') {
+  const reportedSubmodules = new Set<string>()
+  for (const change of inventory.tracked) {
+    if (change.kind === 'conflict') {
       blocking += 1
-      invalid.push(`Nested Git repository blocks cleanup: ${file.path}/`)
-      continue
-    }
-    if (file.kind === 'unreadable' || file.kind === 'absent') {
+      invalid.push(`Unresolved conflict: ${change.path}`)
+    } else if (change.kind === 'submodule') {
+      reportedSubmodules.add(change.path)
       blocking += 1
-      unknown.push(`Could not inspect: ${file.path} (${file.detail ?? 'unknown'})`)
-      continue
+      invalid.push(`Nested Git repository blocks cleanup: ${change.path}/`)
     }
-    if (file.kind === 'other') {
-      blocking += 1
-      unknown.push(`Unsupported file: ${file.path} ${file.detail ?? ''}`.trim())
-      continue
-    }
-    if (file.kind !== 'file' && file.kind !== 'symlink') continue
-    if (untracked.has(file.path)) disposable += 1
   }
-  let verdict: EvidenceVerdict = 'valid'
-  if (invalid.length > 0) verdict = 'invalid'
-  else if (unknown.length > 0) verdict = 'unknown'
+  for (const submodule of inventory.submodules) {
+    if (reportedSubmodules.has(submodule)) continue
+    blocking += 1
+    invalid.push(`Nested Git repository blocks cleanup: ${submodule}/`)
+  }
+  let disposable = 0
+  for (const entry of inventory.untracked) {
+    if (entry.endsWith('/')) {
+      blocking += 1
+      invalid.push(`Nested Git repository blocks cleanup: ${entry}`)
+      continue
+    }
+    disposable += 1
+  }
   return {
-    verdict,
-    reasons: [...invalid, ...unknown],
+    verdict: invalid.length > 0 ? 'invalid' : 'valid',
+    reasons: invalid,
     inventory,
     counts: {
       trackedChanges: inventory.tracked.length,
-      files: inventory.files.length,
+      files: inventory.untracked.length,
       disposable,
       blocking,
     },

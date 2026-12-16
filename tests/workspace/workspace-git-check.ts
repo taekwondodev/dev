@@ -9,7 +9,6 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
-  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -413,11 +412,6 @@ try {
         'subrepo/',
         'untracked.txt',
       ])
-      assert.deepEqual([...status.ignored].toSorted(), ['ignored/cache.bin', 'partial/drop.txt'])
-      const withoutIgnored = worktreeStatus(featureRepo, { includeIgnored: false })
-      assert.deepEqual(withoutIgnored.tracked, status.tracked)
-      assert.deepEqual(withoutIgnored.untracked, status.untracked)
-      assert.deepEqual(withoutIgnored.ignored, [])
 
       const fastGitDir = join(sandbox, 'fast-git')
       const fastGitLog = join(sandbox, 'fast-git.log')
@@ -447,7 +441,7 @@ try {
               .split('\n')
               .filter(line => line.includes(' status '))
           : []
-        const residue = await readPreExistingResidueAsync(featureRepo, branchWs.commonPath)
+        const residue = await readPreExistingResidueAsync(featureRepo)
         assert.deepEqual(residue.tracked, [{ path: 'nested/dir/a.txt', kind: 'changed' }])
         assert.deepEqual([...residue.untracked].toSorted(), [
           'partial/keep.txt',
@@ -465,29 +459,12 @@ try {
           addedStatusLines[0]
         )
 
-        const submoduleHead = runSystemGit(featureRepo, 'rev-parse', 'HEAD')
-        runSystemGit(
-          featureRepo,
-          'update-index',
-          '--add',
-          '--cacheinfo',
-          `160000,${submoduleHead},tracked-sub`
-        )
-        await assert.rejects(
-          () => readPreExistingResidueAsync(featureRepo, branchWs.commonPath),
-          /Cannot inspect tracked entry tracked-sub: nested-repository/
-        )
-        runSystemGit(featureRepo, 'reset', '--quiet', 'HEAD', '--', 'tracked-sub')
-
         const lockedIgnoredDir = join(featureRepo, 'ignored', 'unreadable-dir')
         mkdirSync(lockedIgnoredDir)
         writeFileSync(join(lockedIgnoredDir, 'secret.bin'), 'x\n')
         chmodSync(lockedIgnoredDir, 0o000)
         try {
-          const withLockedIgnored = await readPreExistingResidueAsync(
-            featureRepo,
-            branchWs.commonPath
-          )
+          const withLockedIgnored = await readPreExistingResidueAsync(featureRepo)
           assert.deepEqual(withLockedIgnored.tracked, [
             { path: 'nested/dir/a.txt', kind: 'changed' },
           ])
@@ -495,19 +472,6 @@ try {
           chmodSync(lockedIgnoredDir, 0o700)
           rmSync(lockedIgnoredDir, { recursive: true, force: true })
         }
-
-        const outsideDir = join(sandbox, 'outside-tracked')
-        mkdirSync(outsideDir)
-        writeFileSync(join(outsideDir, 'a.txt'), 'external\n')
-        rmSync(join(featureRepo, 'nested', 'dir'), { recursive: true })
-        symlinkSync(outsideDir, join(featureRepo, 'nested', 'dir'))
-        await assert.rejects(
-          () => readPreExistingResidueAsync(featureRepo, branchWs.commonPath),
-          /Cannot inspect tracked entry/
-        )
-        rmSync(join(featureRepo, 'nested', 'dir'))
-        mkdirSync(join(featureRepo, 'nested', 'dir'), { recursive: true })
-        writeFileSync(join(featureRepo, 'nested', 'dir', 'a.txt'), 'edited\n')
       } finally {
         for (const [key, value] of Object.entries(savedEnv)) {
           if (value === undefined) delete process.env[key]

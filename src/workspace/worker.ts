@@ -162,8 +162,7 @@ const needsReleaseAndEvidence = (request: WorkspaceRpcInput): boolean =>
 const needsReleaseOnly = (request: WorkspaceRpcInput): boolean =>
   request.op === 'release' || request.op === 'release-pre-existing'
 
-const needsEvidenceRecords = (request: WorkspaceRpcInput): boolean =>
-  request.op === 'record-target'
+const needsEvidenceRecords = (request: WorkspaceRpcInput): boolean => request.op === 'record-target'
 
 const repositoryOf = (authority: WorkspaceAuthority, workspaceId: WorkspaceId): WorkspaceId => {
   const indexed = authority.repositoryForWorkspace(workspaceId)

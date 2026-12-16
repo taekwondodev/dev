@@ -7,7 +7,6 @@ import {
   mkdirSync,
   openSync,
   realpathSync,
-  type BigIntStats,
   type Stats,
 } from 'node:fs'
 import { userInfo } from 'node:os'
@@ -71,10 +70,10 @@ export const canonicalPath = (
   return { path: resolve(canonicalAncestor, ...missing), ancestor: canonicalAncestor, missing }
 }
 
-const canonicalDirectoryStat = (path: string): BigIntStats => {
-  let stat: BigIntStats
+export const assertCanonicalDirectory = (path: string): void => {
+  let stat: Stats
   try {
-    stat = lstatSync(path, { bigint: true })
+    stat = lstatSync(path)
   } catch (cause) {
     return unavailable(`Cannot inspect directory ${path}: ${errorText(cause)}`)
   }
@@ -87,15 +86,7 @@ const canonicalDirectoryStat = (path: string): BigIntStats => {
     return unavailable(`Cannot resolve directory ${path}: ${errorText(cause)}`)
   }
   if (resolved !== path) requireReview(`Checkout path is no longer canonical: ${path}`)
-  return stat
 }
-
-export const assertCanonicalDirectory = (path: string): void => {
-  canonicalDirectoryStat(path)
-}
-
-export const observeDevice = (path: string): string =>
-  String(BigInt.asUintN(32, canonicalDirectoryStat(path).dev))
 
 export const fsyncPath = (path: string, directory = false): void => {
   const flags =

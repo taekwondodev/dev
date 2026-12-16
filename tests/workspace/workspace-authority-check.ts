@@ -12,8 +12,6 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
-import * as Effect from 'effect/Effect'
-import * as Stream from 'effect/Stream'
 import {
   WorkspaceError,
   type WorkspaceExecution,

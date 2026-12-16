@@ -697,6 +697,52 @@ try {
       assert.ok(deriveTarget(github, path, rewritten, 'refs/heads/feature').ignored)
     }
   )
+  await claim(
+    'branch PR lookup queries only HEAD while agent PR lookup still queries HEAD, base, and siblings',
+    () => {
+      const path = repository('pr-seeds')
+      const base = git(['rev-parse', 'HEAD'], path)
+      git(['switch', '--quiet', '-c', 'feature'], path)
+      writeFileSync(join(path, 'work.txt'), 'work\n')
+      git(['add', 'work.txt'], path)
+      git(['commit', '--quiet', '-m', 'work'], path)
+      const head = git(['rev-parse', 'HEAD'], path)
+      const sibling = 'a'.repeat(40)
+      const queried: string[] = []
+      const github: GitHubReader = {
+        ...reader('main'),
+        refTip: () => base,
+        mergedPullRequestsForCommit: (_repository, sha) => {
+          queried.push(sha)
+          return []
+        },
+      }
+      const target: TaskTarget = {
+        kind: 'github',
+        repository: 'owner/project',
+        ref: 'refs/heads/main',
+      }
+      integrationFacts(github, path, {
+        target,
+        completionRole: 'branch',
+        head,
+        base,
+        allocatedAt: 1,
+        siblings: { heads: [sibling], unknown: ['ignored for branch'] },
+      })
+      assert.deepEqual(queried, [head])
+      queried.length = 0
+      integrationFacts(github, path, {
+        target,
+        completionRole: 'agent',
+        head,
+        base,
+        allocatedAt: 1,
+        siblings: { heads: [sibling], unknown: [] },
+      })
+      assert.deepEqual(queried, [head, base, sibling])
+    }
+  )
   await claim('GitHub origin URLs in their usual forms name the repository slug', () => {
     const forms = repository('forms')
     git(['config', 'protocol.allow', 'never'], forms)

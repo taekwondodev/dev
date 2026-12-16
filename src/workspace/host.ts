@@ -720,7 +720,7 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     )
   })
 
-  const runPromise = Effect.runPromise
+  const runPromise = Effect.runPromiseWith(yield* Effect.context<never>())
   const nativeWrites = makeNativeWrites({
     runPromise,
     onError: message => notify(currentContext, message, 'error'),

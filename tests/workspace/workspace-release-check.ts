@@ -476,7 +476,7 @@ try {
     }
   )
   await claim(
-    'unselected ignored and sensitive-looking files are disposable, while nested repositories make the evidence invalid',
+    'ignored files are disposable without scanning, while untracked nested repositories make the evidence invalid',
     async () => {
       mkdirSync(join(m3.checkout, 'build', 'sub'), { recursive: true })
       writeFileSync(join(m3.checkout, 'build', 'a.o'), 'object a')
@@ -484,13 +484,13 @@ try {
       writeFileSync(join(m3.checkout, 'build', 'credentials-provider.js'), 'local dependency')
       let managed = await assessmentOf(m3.workspaceId, taskC)
       assert.equal(managed.evidence?.verdict, 'valid', managed.reasons.join(' '))
-      assert.equal(managed.inventory?.disposable, 3)
+      assert.equal(managed.inventory?.files, 0)
 
       writeFileSync(join(sandbox, 'outside.txt'), 'outside the worktree\n')
       symlinkSync(join(sandbox, 'outside.txt'), join(m3.checkout, 'build', 'link'))
       managed = await assessmentOf(m3.workspaceId, taskC)
       assert.equal(managed.evidence?.verdict, 'valid', managed.reasons.join(' '))
-      assert.equal(managed.inventory?.disposable, 4)
+      assert.equal(managed.inventory?.files, 0)
 
       mkdirSync(join(m3.checkout, 'vendor'))
       git(['init', '--quiet'], join(m3.checkout, 'vendor'))
@@ -502,36 +502,26 @@ try {
       rmSync(join(m3.checkout, 'vendor'), { recursive: true, force: true })
     }
   )
-  await claim(
-    'tracked submodules and replaced tracked ancestors leave the residue unreadable without reading or changing external content',
-    async () => {
-      git(['update-index', '--add', '--cacheinfo', `160000,${mainCommit},module`], m3.checkout)
-      let managed = await assessmentOf(m3.workspaceId, taskC)
-      assert.equal(verdictName(managed.completion), 'retained:residue-unreadable')
-      assert.ok(
-        managed.reasons.some(reason => reason.includes('module')),
-        managed.reasons.join(' ')
-      )
-      git(['reset', '--quiet', 'HEAD', '--', 'module'], m3.checkout)
-      mkdirSync(join(m3.checkout, 'tracked-parent'))
-      writeFileSync(join(m3.checkout, 'tracked-parent', 'file.txt'), 'tracked fixture\n')
-      git(['add', 'tracked-parent/file.txt'], m3.checkout)
-      rmSync(join(m3.checkout, 'tracked-parent'), { recursive: true })
-      const outside = join(sandbox, 'tracked-outside')
-      mkdirSync(outside)
-      writeFileSync(join(outside, 'file.txt'), 'external sentinel\n')
-      symlinkSync(outside, join(m3.checkout, 'tracked-parent'))
-      managed = await assessmentOf(m3.workspaceId, taskC)
-      assert.equal(verdictName(managed.completion), 'retained:residue-unreadable')
-      assert.ok(
-        managed.reasons.some(reason => reason.includes('tracked-parent')),
-        managed.reasons.join(' ')
-      )
-      assert.equal(readFileSync(join(outside, 'file.txt'), 'utf8'), 'external sentinel\n')
-      rmSync(join(m3.checkout, 'tracked-parent'))
-      git(['reset', '--quiet', 'HEAD', '--', 'tracked-parent/file.txt'], m3.checkout)
-    }
-  )
+  await claim('tracked submodules make the evidence invalid and block cleanup', async () => {
+    git(['update-index', '--add', '--cacheinfo', `160000,${mainCommit},module`], m3.checkout)
+    let managed = await assessmentOf(m3.workspaceId, taskC)
+    assert.equal(managed.evidence?.verdict, 'invalid')
+    assert.ok(
+      managed.reasons.some(reason => reason.includes('module/')),
+      managed.reasons.join(' ')
+    )
+    const beforeSubmoduleCommit = git(['rev-parse', 'HEAD'], m3.checkout)
+    writeFileSync(join(m3.checkout, '.gitmodules'), '[submodule "module"]\n\tpath = module\n')
+    git(['add', '.gitmodules'], m3.checkout)
+    git(['commit', '--quiet', '-m', 'add submodule'], m3.checkout)
+    managed = await assessmentOf(m3.workspaceId, taskC)
+    assert.equal(managed.evidence?.verdict, 'invalid')
+    assert.ok(
+      managed.reasons.some(reason => reason.includes('module/')),
+      managed.reasons.join(' ')
+    )
+    git(['reset', '--quiet', '--hard', beforeSubmoduleCommit], m3.checkout)
+  })
   await claim(
     'Git state inspection does not execute configured diff or textconv commands',
     async () => {

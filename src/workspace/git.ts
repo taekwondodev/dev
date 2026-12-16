@@ -4,7 +4,6 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
 import { errorText } from '../core/error-text.ts'
-import { native } from '../core/native.ts'
 import {
   invalid,
   requireReview,
@@ -327,107 +326,76 @@ const operands = (...values: readonly string[]): readonly string[] => ['--', ...
 
 export interface TrackedChange {
   readonly path: string
-  readonly kind: 'changed' | 'renamed' | 'conflict'
-}
-export interface IndexPathsOptions {
-  readonly gitAdminPath?: string
-  readonly commonPath?: string
-  readonly objectFormat?: string
-}
-
-const inferIndexHashBytes = (commonPath: string, objectFormat?: string): number | undefined => {
-  if (objectFormat === 'sha1') return 20
-  if (objectFormat === 'sha256') return 32
-  if (objectFormat !== undefined) return undefined
-  const config = readSmallRegularFile(join(commonPath, 'config'), MAX_PACKED_REFS_BYTES)
-  if (config.kind !== 'ok') return undefined
-  if (!/objectformat/i.test(config.content)) return 20
-  if (/^\s*objectformat\s*=\s*sha256\s*$/im.test(config.content)) return 32
-  if (/^\s*objectformat\s*=\s*sha1\s*$/im.test(config.content)) return 20
-  return undefined
-}
-
-export const indexPaths = (checkout: string, options?: IndexPathsOptions): readonly string[] => {
-  const dirs =
-    options?.gitAdminPath !== undefined && options?.commonPath !== undefined
-      ? { gitAdminPath: options.gitAdminPath, commonPath: options.commonPath }
-      : resolveGitDirs(checkout)
-  if (dirs !== undefined) {
-    const hashBytes = inferIndexHashBytes(dirs.commonPath, options?.objectFormat)
-    if (hashBytes !== undefined) {
-      const direct = native().readGitIndexPaths(join(dirs.gitAdminPath, 'index'), hashBytes)
-      if (direct !== null) return direct
-    }
-  }
-  const entries = git(checkout, ['ls-files', '--stage', '-z'])
-    .split('\0')
-    .filter(entry => entry.length > 0)
-  const paths = new Set<string>()
-  for (const entry of entries) {
-    const separator = entry.indexOf('\t')
-    if (separator === -1) throw gitBlocked('Git returned an invalid index entry')
-    const path = entry.slice(separator + 1)
-    paths.add(entry.startsWith('160000 ') ? `${path}/` : path)
-  }
-  return [...paths]
+  readonly kind: 'changed' | 'renamed' | 'conflict' | 'submodule'
 }
 
 export interface WorktreeStatus {
   readonly tracked: readonly TrackedChange[]
   readonly untracked: readonly string[]
-  readonly ignored: readonly string[]
 }
 
-const parsePorcelainV2 = (
-  output: string
-): {
-  readonly tracked: readonly TrackedChange[]
-  readonly untracked: readonly string[]
-  readonly ignored: readonly string[]
-} => {
+const parsePorcelainV2 = (output: string): WorktreeStatus => {
   const fields = output.split('\0')
   const tracked: TrackedChange[] = []
   const untracked: string[] = []
-  const ignored: string[] = []
   for (let index = 0; index < fields.length; index += 1) {
     const line = fields[index] ?? ''
     if (line.length === 0) continue
     const [kind] = line
-    if (kind === '1') tracked.push({ path: line.split(' ').slice(8).join(' '), kind: 'changed' })
-    else if (kind === '2') {
-      tracked.push({ path: line.split(' ').slice(9).join(' '), kind: 'renamed' })
+    if (kind === '1') {
+      const parts = line.split(' ')
+      tracked.push({
+        path: parts.slice(8).join(' '),
+        kind: parts[2]?.startsWith('S') ? 'submodule' : 'changed',
+      })
+    } else if (kind === '2') {
+      const parts = line.split(' ')
+      tracked.push({
+        path: parts.slice(9).join(' '),
+        kind: parts[2]?.startsWith('S') ? 'submodule' : 'renamed',
+      })
       index += 1
     } else if (kind === 'u')
       tracked.push({ path: line.split(' ').slice(10).join(' '), kind: 'conflict' })
     else if (kind === '?') untracked.push(line.slice(2))
-    else if (kind === '!') ignored.push(line.slice(2))
-    else if (kind !== '#') throw gitBlocked(`Unrecognized Git status entry: ${line}`)
+    else if (kind !== '#' && kind !== '!')
+      throw gitBlocked(`Unrecognized Git status entry: ${line}`)
   }
-  return { tracked, untracked, ignored }
+  return { tracked, untracked }
 }
 
-const worktreeStatusArgs = (options?: { readonly includeIgnored?: boolean }): readonly string[] => [
+const WORKTREE_STATUS_ARGS: readonly string[] = [
   'status',
   '--porcelain=v2',
   '-z',
   '--untracked-files=all',
-  options?.includeIgnored === false ? '--ignored=no' : '--ignored=traditional',
+  '--ignored=no',
   '--ignore-submodules=none',
 ]
 
-export const worktreeStatus = (
-  checkout: string,
-  options?: { readonly includeIgnored?: boolean }
-): WorktreeStatus => parsePorcelainV2(git(checkout, worktreeStatusArgs(options)))
+export const worktreeStatus = (checkout: string): WorktreeStatus =>
+  parsePorcelainV2(git(checkout, WORKTREE_STATUS_ARGS))
 
-export const worktreeStatusAsync = async (
-  checkout: string,
-  options?: { readonly includeIgnored?: boolean }
-): Promise<WorktreeStatus> =>
-  parsePorcelainV2(await gitAsync(checkout, worktreeStatusArgs(options)))
+export const worktreeStatusAsync = async (checkout: string): Promise<WorktreeStatus> =>
+  parsePorcelainV2(await gitAsync(checkout, WORKTREE_STATUS_ARGS))
+
+export const submodulePathsAsync = async (checkout: string): Promise<readonly string[]> => {
+  if (!existsSync(join(checkout, '.gitmodules'))) return []
+  const entries = (await gitAsync(checkout, ['ls-files', '--stage', '-z']))
+    .split('\0')
+    .filter(entry => entry.length > 0)
+  const paths = new Set<string>()
+  for (const entry of entries) {
+    if (!entry.startsWith('160000 ')) continue
+    const separator = entry.indexOf('\t')
+    if (separator === -1) throw gitBlocked('Git returned an invalid index entry')
+    paths.add(entry.slice(separator + 1))
+  }
+  return [...paths]
+}
 
 export const changedFileCount = (checkout: string): number => {
-  const { tracked, untracked } = worktreeStatus(checkout, { includeIgnored: false })
+  const { tracked, untracked } = worktreeStatus(checkout)
   return tracked.length + untracked.length
 }
 

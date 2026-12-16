@@ -14,12 +14,9 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type * as Cause from 'effect/Cause'
 import * as Effect from 'effect/Effect'
 import * as FileSystem from 'effect/FileSystem'
 import * as Option from 'effect/Option'
-import * as Queue from 'effect/Queue'
-import * as Stream from 'effect/Stream'
 import { keptConversationGuidance } from '../../src/workspace/host.ts'
 import { makeUnboundHost } from '../../src/workspace/unbound-host.ts'
 import { checkNonGitResumeTarget, makeRuntimeFactory } from '../../src/launcher/runtime.ts'
@@ -31,7 +28,6 @@ import * as NodeFileSystem from '@effect/platform-node/NodeFileSystem'
 import type { ExtensionAPI, ToolCallEventResult } from '@earendil-works/pi-coding-agent'
 import {
   WorkspaceError,
-  type SweepReceipt,
   type WorkspaceAttachment,
   type WorkspaceLifecycle,
   type WorkspaceSelection,
@@ -48,7 +44,6 @@ import {
 import {
   fixtureId,
   makeFixtureBinding,
-  makeFixtureReceipt,
   type FixtureDescriptor,
 } from './workspace-host-fixture-shapes.ts'
 
@@ -70,7 +65,6 @@ const descriptor = (
   label: 'contract-check',
 })
 const current = descriptor('pre-existing', 1, 11)
-const swept = descriptor('managed', 3, 13)
 for (const path of [sessionDir, agentDir, current.path, join(fixture, 'home', '.agents', 'skills')])
   mkdirSync(path, { recursive: true })
 mkdirSync(dataHome, { mode: 0o700 })
@@ -185,13 +179,6 @@ execFileSync('git', [
 writeFileSync(join(current.path, 'lead-edit.txt'), 'bound copy\n')
 const foreignFile = join(foreignCheckout, 'lead-edit.txt')
 const steps: readonly ScriptedContent[] = [
-  [
-    toolCall('work-allocation', 'work', {
-      action: 'process',
-      taskId: 'tests',
-      command: 'true',
-    }),
-  ],
   [
     toolCall('foreign-write', 'write', {
       path: foreignFile,

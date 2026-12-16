@@ -6,12 +6,7 @@ import {
   verdictLabel,
   type WorkspaceReport,
 } from './labels.ts'
-import type {
-  WorkspaceAssessment,
-  WorkspaceHead,
-  WorkspaceId,
-  WorkspaceView,
-} from './domain.ts'
+import type { WorkspaceAssessment, WorkspaceHead, WorkspaceId, WorkspaceView } from './domain.ts'
 
 export const WORKSPACE_MESSAGE = 'dev/workspace'
 export const HANDOFF_MESSAGE = 'dev/workspace-switch'

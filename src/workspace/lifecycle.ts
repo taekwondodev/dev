@@ -298,10 +298,7 @@ export const makeWorkspaceLifecycle = Effect.fnUntraced(function* (options?: {
   ): Effect.Effect<WorkspaceRpcResults[K], WorkspaceError> =>
     Deferred.await(ready).pipe(Effect.andThen(send<K>(input, hostReplace, false)))
 
-  const makeAttachment = (
-    attachmentId: number,
-    binding: WorkspaceBinding
-  ): RemoteAttachment => {
+  const makeAttachment = (attachmentId: number, binding: WorkspaceBinding): RemoteAttachment => {
     let current = binding
     let done = false
     const delegated = new Set<string>()

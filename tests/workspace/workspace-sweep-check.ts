@@ -5,7 +5,6 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync }
 import { dirname, join } from 'node:path'
 import { Worker } from 'node:worker_threads'
 import * as Effect from 'effect/Effect'
-import * as Stream from 'effect/Stream'
 import {
   WorkspaceError,
   type SweepReceipt,
@@ -592,7 +591,7 @@ try {
         item => item.workspaceId === detached.workspaceId
       )
       assert.equal(view?.completion.role, 'detached')
-      assert.equal(view?.inventory?.files, 1, 'ignored files still undergo inventory checks')
+      assert.equal(view?.inventory?.files, 0, 'ignored files are disposable without scanning')
       const removed = rowOf(await sweepAtQuit(detached.workspaceId), detached.workspaceId)
       assert.deepEqual([removed.outcome, verdictName(removed.verdict)], ['removed', 'nothing-left'])
       assert.equal(existsSync(detached.checkout), false)

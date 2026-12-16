@@ -30,32 +30,6 @@ const root = realpathSync(mkdtempSync(join(tmpdir(), 'dev-native-check-')))
 const { claim, passed } = makeClaims()
 const workers: Worker[] = []
 
-const runTestGit = (cwd: string, ...args: string[]): string =>
-  execFileSync('/usr/bin/git', args, {
-    cwd,
-    encoding: 'utf8',
-    env: {
-      ...process.env,
-      GIT_CONFIG_GLOBAL: '/dev/null',
-      GIT_CONFIG_NOSYSTEM: '1',
-      GIT_AUTHOR_NAME: 'Test',
-      GIT_AUTHOR_EMAIL: 'test@example.com',
-      GIT_COMMITTER_NAME: 'Test',
-      GIT_COMMITTER_EMAIL: 'test@example.com',
-    },
-  })
-
-const expectedIndexFromGit = (cwd: string): string[] => {
-  const out = runTestGit(cwd, 'ls-files', '--stage', '-z')
-  const set = new Set<string>()
-  for (const entry of out.split('\0').filter(Boolean)) {
-    const tab = entry.indexOf('\t')
-    const path = entry.slice(tab + 1)
-    set.add(entry.startsWith('160000 ') ? `${path}/` : path)
-  }
-  return [...set]
-}
-
 const rewriteWithinSameSecond = (path: string, content: string, reference: bigint): void => {
   writeFileSync(path, content)
   const seconds = Number(reference / 1_000_000_000n)
@@ -381,122 +355,6 @@ try {
         kind: 'sidecar-unsafe',
         target: shmPath,
       })
-    }
-  )
-
-  await claim(
-    'inspectWorktreeFiles classifies files, symlinks, directories, hardlinks, wrong devices, missing paths, parent symlinks and GCD batches',
-    async () => {
-      const { native } = await import('../src/core/native.ts')
-      const wt = join(root, 'worktree-inspect')
-      mkdirSync(join(wt, 'plain-dir', 'nested'), { recursive: true })
-      writeFileSync(join(wt, 'alpha.txt'), 'hello')
-      writeFileSync(join(wt, 'plain-dir', 'nested', 'deep.txt'), 'deep')
-      symlinkSync('alpha.txt', join(wt, 'link.txt'))
-      symlinkSync(join(wt, 'plain-dir'), join(wt, 'dir-link'))
-      linkSync(join(wt, 'alpha.txt'), join(wt, 'hardlink.txt'))
-      const bulkPaths: string[] = []
-      for (let i = 0; i < 70; i += 1) {
-        const rel = `plain-dir/nested/bulk-${i}.txt`
-        writeFileSync(join(wt, rel), `data-${i}`)
-        bulkPaths.push(rel)
-      }
-      const dev = String(lstatSync(wt, { bigint: true }).dev)
-      const paths = [
-        'alpha.txt',
-        'link.txt',
-        'plain-dir',
-        'missing.txt',
-        'dir-link/nested/deep.txt',
-        'no-such-dir/child.txt',
-        'alpha.txt/child.txt',
-        ...bulkPaths,
-      ]
-      const results = native().inspectWorktreeFiles(wt, dev, paths, true, true)
-      assert.equal(results.length, paths.length * 3)
-      assert.equal(results[0], 5)
-      assert.equal(results[3], 1)
-      assert.equal(results[6], 6)
-      assert.equal(results[9], 2)
-      assert.equal(results[12], 7)
-      assert.equal(results[15], 2)
-      assert.equal(results[18], 3)
-      assert.ok((results[20] ?? 0) > 0)
-      assert.equal(results[21], 0)
-      assert.equal(results[22], 6)
-      assert.equal(results[76 * 3], 0)
-      assert.equal(results[76 * 3 + 1], 7)
-      const ignoredParent = native().inspectWorktreeFiles(
-        wt,
-        dev,
-        ['dir-link/nested/deep.txt'],
-        false,
-        false
-      )
-      assert.deepEqual([...ignoredParent], [0, 4, 0])
-      symlinkSync(join(wt, 'gone'), join(wt, 'broken-link'))
-      const brokenAncestor = native().inspectWorktreeFiles(
-        wt,
-        dev,
-        ['broken-link/child.txt'],
-        true,
-        true
-      )
-      assert.equal(brokenAncestor[0], 7, 'a dangling symlink ancestor is refused, not absent')
-      const noHardlink = native().inspectWorktreeFiles(wt, dev, ['alpha.txt'], false, true)
-      assert.deepEqual([...noHardlink], [0, 5, 0])
-      const wrongDev = native().inspectWorktreeFiles(wt, '999999999', ['alpha.txt'], false, true)
-      assert.equal(wrongDev[0], 4)
-      const empty = native().inspectWorktreeFiles(wt, dev, [], true, true)
-      assert.equal(empty.length, 0)
-      const restrictedDir = join(wt, 'restricted')
-      mkdirSync(join(restrictedDir, 'sub'), { recursive: true, mode: 0o700 })
-      writeFileSync(join(restrictedDir, 'secret.txt'), 'x')
-      writeFileSync(join(restrictedDir, 'sub', 'deep.txt'), 'y')
-      chmodSync(restrictedDir, 0o000)
-      try {
-        const unreadable = native().inspectWorktreeFiles(
-          wt,
-          dev,
-          ['restricted/secret.txt', 'restricted/sub/deep.txt'],
-          false,
-          true
-        )
-        assert.equal(unreadable[0], 3)
-        assert.ok((unreadable[2] ?? 0) > 0)
-        assert.equal(unreadable[3], 3)
-        assert.ok((unreadable[5] ?? 0) > 0)
-      } finally {
-        chmodSync(restrictedDir, 0o700)
-      }
-      assert.throws(() => native().inspectWorktreeFiles(wt, dev, ['/etc/passwd'], true, true))
-      assert.throws(() => native().inspectWorktreeFiles(wt, dev, ['../escape'], true, true))
-      assert.throws(() =>
-        native().inspectWorktreeFiles(wt, dev, ['plain-dir/../alpha.txt'], true, true)
-      )
-      assert.throws(() => native().inspectWorktreeFiles(wt, dev, [''], true, true))
-      for (const unnormalized of ['alpha.txt/', './alpha.txt', 'plain-dir//alpha.txt'])
-        assert.throws(
-          () => native().inspectWorktreeFiles(wt, dev, [unnormalized], true, true),
-          /valid relative path/
-        )
-      assert.throws(() => native().inspectWorktreeFiles(wt, dev, ['alpha\0.txt'], true, true))
-      assert.throws(() => native().inspectWorktreeFiles(wt, '-1', ['alpha.txt'], true, true))
-      assert.throws(() =>
-        native().inspectWorktreeFiles(
-          wt,
-          '9999999999999999999999999999999999',
-          ['alpha.txt'],
-          true,
-          true
-        )
-      )
-      const wrappedDev = String(BigInt(dev) + (1n << 32n))
-      const wrapped = native().inspectWorktreeFiles(wt, wrappedDev, ['alpha.txt'], false, true)
-      assert.equal(wrapped[0], 4)
-      const wtLink = join(root, 'worktree-link')
-      symlinkSync(wt, wtLink)
-      assert.throws(() => native().inspectWorktreeFiles(wtLink, dev, ['alpha.txt'], true, true))
     }
   )
 
@@ -939,18 +797,6 @@ try {
       ubsan.syncDirectoryCoW(ubsanCowSrc, ubsanCowDst, false, ['LOCK'])
       writeFileSync(join(ubsanCowDst, 'stale.txt'), 'stale')
       ubsan.syncDirectoryCoW(ubsanCowSrc, ubsanCowDst, true, ['LOCK'])
-      symlinkSync(join(ubsanCowSrc, 'sub'), join(probeDir, 'cow-link'))
-      const ubsanDev = String(lstatSync(probeDir, { bigint: true }).dev)
-      const ubsanInv = ubsan.inspectWorktreeFiles(
-        probeDir,
-        ubsanDev,
-        ['cow-src/sub/item.txt', 'cow-link/item.txt', 'missing-parent/item.txt'],
-        true,
-        true
-      )
-      assert.equal(ubsanInv[0], 0)
-      assert.equal(ubsanInv[3], 7)
-      assert.equal(ubsanInv[6], 2)
       const ubsanDest = ubsan.inspectWriteDestination(
         join(ubsanCowSrc, 'sub', 'item.txt'),
         ubsanCowSrc,
@@ -1295,7 +1141,7 @@ try {
   )
 
   await claim(
-    'listRegularFilesMtime filters by suffix, skips symlinks and directories, and dense inspectWorktreeFiles preserves all classifications',
+    'listRegularFilesMtime filters by suffix, skips symlinks and directories',
     async () => {
       const { native } = await import('../src/core/native.ts')
       const base = join(root, 'bulk-helpers')
@@ -1347,27 +1193,6 @@ try {
       )
       assert.equal(existsSync(batchOne), false)
       assert.equal(existsSync(batchTwo), false)
-
-      const hardTarget = join(dir, 'hard-link.jsonl')
-      linkSync(outside, hardTarget)
-      const wtPaths = [
-        ...expectedFiles.map(name => `dense/${name}`),
-        'dense/sym.jsonl',
-        'dense/hard-link.jsonl',
-        'dense/sub',
-        'dense/missing.jsonl',
-      ]
-      const dev = String(lstatSync(base, { bigint: true }).dev)
-      const inspected = native().inspectWorktreeFiles(base, dev, wtPaths, true, true)
-      assert.equal(inspected.length, wtPaths.length * 3)
-      for (let i = 0; i < expectedFiles.length; i += 1) {
-        assert.equal(inspected[i * 3], 0)
-        assert.equal(inspected[i * 3 + 1], `content-${i}`.length)
-      }
-      assert.equal(inspected[expectedFiles.length * 3], 1, 'symlink classification')
-      assert.equal(inspected[(expectedFiles.length + 1) * 3], 5, 'hardlink classification')
-      assert.equal(inspected[(expectedFiles.length + 2) * 3], 6, 'directory classification')
-      assert.equal(inspected[(expectedFiles.length + 3) * 3], 2, 'missing classification')
     }
   )
   await claim(
@@ -1395,12 +1220,6 @@ try {
         kind: 'file-unsafe',
         target: `${dbPath}/`,
       })
-
-      const dev = String(lstatSync(realDir, { bigint: true }).dev)
-      assert.throws(
-        () => native().inspectWorktreeFiles(`${linkDir}/`, dev, ['state.sqlite'], true, true),
-        /Invalid argument/
-      )
 
       const socketDir = realpathSync(mkdtempSync('/tmp/dev-sock-'))
       const socketPath = join(socketDir, 's')
@@ -1460,130 +1279,6 @@ try {
           target: join(danglingAuth, 'nested'),
         }
       )
-    }
-  )
-  await claim(
-    'readGitIndexPaths matches git ls-files across v2, v3, v4, sha256, symlinks, gitlinks and conflicts, and returns null on split, sparse, symlinked or corrupt indexes',
-    async () => {
-      const { native } = await import('../src/core/native.ts')
-      const { indexPaths } = await import('../src/workspace/git.ts')
-
-      const repo = join(root, 'git-index-v234')
-      mkdirSync(repo, { recursive: true })
-      runTestGit(repo, 'init', '-b', 'main')
-      const deepPrefix = `deep/${'segment-'.repeat(20)}dir`
-      mkdirSync(join(repo, deepPrefix), { recursive: true })
-      writeFileSync(join(repo, 'a.txt'), 'a\n')
-      writeFileSync(join(repo, 'café-🚀.txt'), 'utf8\n')
-      writeFileSync(join(repo, deepPrefix, 'alpha.txt'), '1\n')
-      writeFileSync(join(repo, deepPrefix, 'beta-longer-name.txt'), '2\n')
-      symlinkSync('a.txt', join(repo, 'link.txt'))
-      runTestGit(repo, 'add', '.')
-      runTestGit(repo, 'commit', '-m', 'init')
-      const head = runTestGit(repo, 'rev-parse', 'HEAD').trim()
-      runTestGit(repo, 'update-index', '--add', '--cacheinfo', `160000,${head},submod`)
-
-      const idxFile = join(repo, '.git', 'index')
-      runTestGit(repo, 'update-index', '--index-version', '2')
-      assert.equal(readFileSync(idxFile).readUInt32BE(4), 2)
-      assert.deepEqual(native().readGitIndexPaths(idxFile, 20), expectedIndexFromGit(repo))
-      assert.deepEqual(indexPaths(repo), expectedIndexFromGit(repo))
-      assert.ok(native().readGitIndexPaths(idxFile, 20)?.includes('submod/'))
-      assert.ok(native().readGitIndexPaths(idxFile, 20)?.includes('link.txt'))
-      assert.ok(native().readGitIndexPaths(idxFile, 20)?.includes('café-🚀.txt'))
-
-      writeFileSync(join(repo, 'intent.txt'), 'ita\n')
-      runTestGit(repo, 'add', '-N', 'intent.txt')
-      assert.equal(readFileSync(idxFile).readUInt32BE(4), 3)
-      assert.deepEqual(native().readGitIndexPaths(idxFile, 20), expectedIndexFromGit(repo))
-
-      runTestGit(repo, 'update-index', '--index-version', '4')
-      const v4Raw = readFileSync(idxFile)
-      assert.equal(v4Raw.readUInt32BE(4), 4)
-      assert.deepEqual(native().readGitIndexPaths(idxFile, 20), expectedIndexFromGit(repo))
-
-      const conflictRepo = join(root, 'git-index-conflict')
-      mkdirSync(conflictRepo, { recursive: true })
-      runTestGit(conflictRepo, 'init', '-b', 'main')
-      writeFileSync(join(conflictRepo, 'c.txt'), 'base\n')
-      runTestGit(conflictRepo, 'add', 'c.txt')
-      runTestGit(conflictRepo, 'commit', '-m', 'base')
-      runTestGit(conflictRepo, 'checkout', '-b', 'side')
-      writeFileSync(join(conflictRepo, 'c.txt'), 'side\n')
-      runTestGit(conflictRepo, 'commit', '-am', 'side')
-      runTestGit(conflictRepo, 'checkout', 'main')
-      writeFileSync(join(conflictRepo, 'c.txt'), 'main\n')
-      runTestGit(conflictRepo, 'commit', '-am', 'main')
-      assert.throws(() => runTestGit(conflictRepo, 'merge', 'side'))
-      const conflictIdx = join(conflictRepo, '.git', 'index')
-      assert.deepEqual(native().readGitIndexPaths(conflictIdx, 20), ['c.txt'])
-
-      const sha256Repo = join(root, 'git-index-sha256')
-      mkdirSync(sha256Repo, { recursive: true })
-      runTestGit(sha256Repo, 'init', '--object-format=sha256', '-b', 'main')
-      writeFileSync(join(sha256Repo, 's.txt'), 'sha256\n')
-      runTestGit(sha256Repo, 'add', 's.txt')
-      runTestGit(sha256Repo, 'commit', '-m', 'init')
-      const sha256Idx = join(sha256Repo, '.git', 'index')
-      assert.deepEqual(native().readGitIndexPaths(sha256Idx, 32), ['s.txt'])
-      assert.equal(native().readGitIndexPaths(sha256Idx, 20), null)
-      assert.deepEqual(indexPaths(sha256Repo), ['s.txt'])
-
-      runTestGit(repo, 'update-index', '--split-index')
-      assert.equal(native().readGitIndexPaths(idxFile, 20), null)
-      assert.deepEqual(indexPaths(repo), expectedIndexFromGit(repo))
-      runTestGit(repo, 'update-index', '--no-split-index')
-
-      const sparseRepo = join(root, 'git-index-sparse')
-      mkdirSync(join(sparseRepo, 'a'), { recursive: true })
-      mkdirSync(join(sparseRepo, 'b'), { recursive: true })
-      runTestGit(sparseRepo, 'init', '-b', 'main')
-      writeFileSync(join(sparseRepo, 'a', '1.txt'), '1\n')
-      writeFileSync(join(sparseRepo, 'b', '2.txt'), '2\n')
-      runTestGit(sparseRepo, 'add', '.')
-      runTestGit(sparseRepo, 'commit', '-m', 'init')
-      runTestGit(sparseRepo, 'sparse-checkout', 'init', '--cone', '--sparse-index')
-      runTestGit(sparseRepo, 'sparse-checkout', 'set', 'a')
-      assert.equal(native().readGitIndexPaths(join(sparseRepo, '.git', 'index'), 20), null)
-      assert.deepEqual(indexPaths(sparseRepo), expectedIndexFromGit(sparseRepo))
-
-      const badDir = join(root, 'git-index-bad')
-      mkdirSync(badDir, { recursive: true })
-      const symIdx = join(badDir, 'sym-index')
-      symlinkSync(idxFile, symIdx)
-      assert.equal(native().readGitIndexPaths(symIdx, 20), null)
-      assert.equal(native().readGitIndexPaths(join(badDir, 'missing'), 20), null)
-      assert.equal(native().readGitIndexPaths(idxFile, 16), null)
-      const truncIdx = join(badDir, 'trunc')
-      writeFileSync(truncIdx, readFileSync(idxFile).subarray(0, 40))
-      assert.equal(native().readGitIndexPaths(truncIdx, 20), null)
-      const badMagic = join(badDir, 'bad-magic')
-      const mutated = Buffer.from(readFileSync(idxFile))
-      mutated[0] = 0x58
-      writeFileSync(badMagic, mutated)
-      assert.equal(native().readGitIndexPaths(badMagic, 20), null)
-
-      const badVersion = join(badDir, 'bad-version')
-      const v5Buf = Buffer.from(v4Raw)
-      v5Buf.writeUInt32BE(5, 4)
-      writeFileSync(badVersion, v5Buf)
-      assert.equal(native().readGitIndexPaths(badVersion, 20), null)
-
-      const badStrip = join(badDir, 'bad-v4-strip')
-      const stripBuf = Buffer.from(v4Raw)
-      stripBuf[12 + 62] = 0x7f
-      writeFileSync(badStrip, stripBuf)
-      assert.equal(native().readGitIndexPaths(badStrip, 20), null)
-
-      const badExt = join(badDir, 'bad-ext-len')
-      const extBuf = Buffer.alloc(12 + 8 + 20)
-      extBuf.write('DIRC', 0, 'ascii')
-      extBuf.writeUInt32BE(2, 4)
-      extBuf.writeUInt32BE(0, 8)
-      extBuf.write('TREE', 12, 'ascii')
-      extBuf.writeUInt32BE(999, 16)
-      writeFileSync(badExt, extBuf)
-      assert.equal(native().readGitIndexPaths(badExt, 20), null)
     }
   )
   console.log(JSON.stringify({ result: 'passed', checks: passed }, null, 2))

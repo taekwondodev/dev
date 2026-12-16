@@ -180,7 +180,6 @@ napi_value process_table(napi_env env, napi_callback_info info);
 napi_value owned_process_family(napi_env env, napi_callback_info info);
 napi_value inspect_process_family(napi_env env, napi_callback_info info);
 napi_value rename_exclusive(napi_env env, napi_callback_info info);
-napi_value inspect_worktree_files(napi_env env, napi_callback_info info);
 napi_value flock_acquire(napi_env env, napi_callback_info info);
 napi_value flock_release(napi_env env, napi_callback_info info);
 napi_value flock_probe(napi_env env, napi_callback_info info);
@@ -191,7 +190,6 @@ napi_value inspect_write_destination(napi_env env, napi_callback_info info);
 napi_value scan_session_directory(napi_env env, napi_callback_info info);
 napi_value unlink_verified_files(napi_env env, napi_callback_info info);
 napi_value list_regular_files_mtime(napi_env env, napi_callback_info info);
-napi_value read_git_index_paths(napi_env env, napi_callback_info info);
 
 #define SCOPED_FD __attribute__((cleanup(close_fd_scope))) int
 #define SCOPED_FLOCK __attribute__((cleanup(unlock_flock_scope))) int
