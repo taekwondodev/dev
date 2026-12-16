@@ -2,6 +2,12 @@
 
 Use `dev-cycle` from the shared workflow library for development work.
 
+## Objectives and anti-drift
+
+- **Primary measure & critical path:** Optimize human time to an accepted result and actively maximize performance on the critical path (cold startup, concurrent Git checkouts/worktrees, lead turn latency, and prompt-cache hit rate).
+- **Asymmetric complexity budget:** Justify high internal complexity only on the critical path or with observed real-session usage or failures (`docs/performance/usage-baseline.json`). Do not add speculative commands, background daemons, fallbacks, same-account local-attacker checks, nested delegation, or Pi forks.
+- **Scope:** Single macOS user, cooperative trust without an OS sandbox ([Security](SECURITY.md)), 3-tool model surface (`workspace`, `work`, `read_url`), and cohesive `src/` TypeScript modules under 1,000 lines with zero source comments (`scripts/code-policy.ts`).
+
 ## Boundaries
 
 - Leave credentials, other agent environments, the owner's untracked `profiles/`, and the Pi installation unchanged unless explicitly authorized.

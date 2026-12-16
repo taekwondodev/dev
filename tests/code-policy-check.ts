@@ -394,6 +394,9 @@ const files: Record<string, string> = {
     "export const okFixture = join(sandbox, 'profiles')",
     '',
   ].join('\n'),
+  'src/module-too-long.ts': `${Array.from({ length: 1001 }, (_, index) => `export const v${index} = ${index}`).join('\n')}\n`,
+  'src/module-at-limit.ts': `${Array.from({ length: 1000 }, (_, index) => `export const v${index} = ${index}`).join('\n')}\n`,
+  'tests/module-too-long.ts': `${Array.from({ length: 1001 }, (_, index) => `export const v${index} = ${index}`).join('\n')}\n`,
 }
 
 const expected: Record<string, string[]> = {
@@ -462,6 +465,7 @@ const expected: Record<string, string[]> = {
   'src/unregistered/bad.ts': ['domain-boundaries:1'],
   'src/launcher/unregistered-bad.ts': ['domain-boundaries:1'],
   'tests/bad-profiles.ts': ['no-real-profiles-in-tests:4', 'no-real-profiles-in-tests:5'],
+  'src/module-too-long.ts': ['max-module-lines:1'],
   'tests/disabled-line.ts': ['no-source-comments:1'],
   'tests/disabled-file.ts': ['no-source-comments:1'],
   'tests/disabled-later.ts': ['no-source-comments:1'],

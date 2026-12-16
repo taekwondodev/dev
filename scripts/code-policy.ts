@@ -38,6 +38,7 @@ const REPO_ROOT_IDENTIFIERS = new Set([
   'installationRoot',
   'INSTALLATION_ROOT',
 ])
+const MAX_MODULE_LINES = 1000
 const PI_SUBPATH_ALLOWLIST = new Set(['src/core/pi-runtime.ts', 'src/core/pi-internals.ts'])
 const isPrivatePiPath = (source: string): boolean =>
   /(?:^|\/)node_modules\/@earendil-works\//.test(source) ||
@@ -491,6 +492,31 @@ const plugin = {
                 context.report({ loc: FILE_START, messageId: 'directive' })
               else context.report({ loc: comment.loc, messageId: 'clarify' })
             }
+          },
+        }
+      },
+    } satisfies Rule,
+    'max-module-lines': {
+      meta: {
+        type: 'problem',
+        schema: [],
+        messages: {
+          tooLong:
+            'Module exceeds the {{max}}-line ceiling ({{lines}} lines). Decompose large subsystems into a thin facade (src/<domain>/<subsystem>.ts) plus acyclic internal submodules (src/<domain>/<subsystem>/*.ts) with explicit typed state interfaces.',
+        },
+      },
+      createOnce(context) {
+        return {
+          Program() {
+            const { lines } = context.sourceCode
+            const lineCount =
+              lines.length > 0 && lines.at(-1) === '' ? lines.length - 1 : lines.length
+            if (lineCount > MAX_MODULE_LINES)
+              context.report({
+                loc: FILE_START,
+                messageId: 'tooLong',
+                data: { max: String(MAX_MODULE_LINES), lines: String(lineCount) },
+              })
           },
         }
       },

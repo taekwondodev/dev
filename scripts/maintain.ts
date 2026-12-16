@@ -292,7 +292,7 @@ interface CommandOptions {
   readonly usage: string
 }
 
-const commandOptions = {
+export const commandOptions = {
   setup: { flags: ['--data-home'], switches: [], usage: '--data-home PATH' },
   update: {
     flags: ['--remote', '--branch'],

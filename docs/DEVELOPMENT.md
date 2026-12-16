@@ -14,7 +14,7 @@ npm start
 ```
 
 - On macOS, prefer the official statically linked nodejs.org binary over Homebrew's dynamically linked formula for faster launch times.
-- Native addon requires Xcode Command Line Tools (`xcode-select --install`) and Node headers (`include/node/node_api.h`). Run `npm run build-addon` after editing `src/native/*`, `npm run build-dist` after editing `src/**/*.ts`, or `npm run build` for both (`npm run setup`, `npm run update`, and `npm run check` run both automatically).
+- Native addon requires Xcode Command Line Tools (`xcode-select --install`) and Node headers (`include/node/node_api.h`). Rebuild with `npm run build-addon` after editing `src/native/*` and `npm run build-dist` after editing `src/**/*.ts`.
 - Before `npm install` or `npm uninstall`, remove `node_modules/@earendil-works` if present so npm cannot prune the linked Pi packages.
 - Known Pi limit: forking before the first user message can fail after a workspace handoff ([#98](https://github.com/taekwondodev/dev/issues/98)).
 
@@ -26,9 +26,9 @@ npm start
 - `web:check` skips browser claims if Chrome is absent; a skipped run is not browser proof.
 - Run a single PTY probe with `python3 tests/workspace/run-workspace-pty-probes.py <name>` (`--list` shows names).
 - Keep scripted models, injected resolvers, and fault controls in test composition roots, never in production code.
-- Explicit `void` only opts out of floating-promise lint for intentional detachment, not rejection handling. Preserve [ADR 0009](adr/0009-effect-boundary.md) when resolving lint diagnostics.
+- Explicit `void` only opts out of floating-promise lint for intentional detachment, not rejection handling.
 
 ## Upgrade invariants
 
-- Keep `scripts/maintain.ts finish-update` and its `--reinstalled` flag compatible: older pre-merge revisions invoke them in a fresh Node process after merging `main`.
+- Older pre-merge revisions invoke `scripts/maintain.ts finish-update --reinstalled` in a fresh Node process after merging `main` (enforced by `tests/doc-integrity-check.ts`).
 - When a Pi API changes, verify session replacement (`workspace:check`), delegation (`work:check`), compaction (`work:check`), and profiler decoding (`profile:check` plus a live session).
