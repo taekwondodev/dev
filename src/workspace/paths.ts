@@ -32,7 +32,7 @@ const assertLiteralOperand = (requested: string): void => {
 }
 
 export interface WriteScope {
-  readonly checkout: string
+  readonly checkout: string | undefined
   readonly authorityRoot: string
   readonly taskId?: string
 }
@@ -154,9 +154,9 @@ export const classifyWriteDestination = (
   const absolute = resolve(cwd, requested)
   const inspected = native().inspectWriteDestination(
     absolute,
-    resolve(scope.checkout),
+    scope.checkout === undefined ? null : resolve(scope.checkout),
     resolve(scope.authorityRoot),
-    scope.taskId ?? null
+    scope.checkout === undefined ? null : (scope.taskId ?? null)
   )
   switch (inspected.kind) {
     case 'os-error':
@@ -186,15 +186,17 @@ export const classifyWriteDestination = (
     }
   }
   if (inspected.foreignCheckout !== undefined) {
-    const bound = gitCheckoutIdentity(inspected.checkout)
-    const foreign = gitCheckoutIdentity(inspected.foreignCheckout)
-    if (bound.dev === foreign.dev && bound.ino === foreign.ino)
-      refuseSameRepository(
-        inspected.checkout,
-        inspected.foreignCheckout,
-        foreign.toplevel,
-        inspected.path
-      )
+    if (inspected.checkout !== null) {
+      const bound = gitCheckoutIdentity(inspected.checkout)
+      const foreign = gitCheckoutIdentity(inspected.foreignCheckout)
+      if (bound.dev === foreign.dev && bound.ino === foreign.ino)
+        refuseSameRepository(
+          inspected.checkout,
+          inspected.foreignCheckout,
+          foreign.toplevel,
+          inspected.path
+        )
+    }
     return {
       kind: 'foreign',
       operand: absolute,
@@ -212,7 +214,7 @@ export const classifyWriteDestination = (
 export const assertDestinationUnchanged = (scope: WriteScope, recorded: WriteDestination): void => {
   let actual: WriteDestination
   try {
-    actual = classifyWriteDestination(scope, scope.checkout, recorded.operand)
+    actual = classifyWriteDestination(scope, scope.checkout ?? '/', recorded.operand)
   } catch (cause) {
     return blocked(`Write destination changed after authorization: ${errorText(cause)}`)
   }

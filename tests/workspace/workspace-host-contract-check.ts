@@ -2,10 +2,12 @@ import { installProfileFixture } from '../profile-fixture.ts'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import {
+  linkSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   existsSync,
   readFileSync,
   writeFileSync,
@@ -17,6 +19,8 @@ import * as Effect from 'effect/Effect'
 import * as Queue from 'effect/Queue'
 import * as Stream from 'effect/Stream'
 import { keptConversationGuidance } from '../../src/workspace/host.ts'
+import { makeUnboundHost } from '../../src/workspace/unbound-host.ts'
+import type { ExtensionAPI, ToolCallEventResult } from '@earendil-works/pi-coding-agent'
 import {
   WorkspaceError,
   type SweepReceipt,
@@ -460,6 +464,130 @@ try {
       await runtime.session.prompt('write while another session holds the checkout')
       assert.equal(calls - beforeBlocked, 2, 'the model answers the refusal in the same turn')
       assert.equal(refusals().length, 1, 'a blocked admission adds no refusal entry')
+    }
+  )
+
+  await claim(
+    'unbound host permits non-Git writes and edits, refuses Git repository writes, and preserves symlink/hardlink/private-storage/recheck guards',
+    async () => {
+      const unboundRoot = join(fixture, 'unbound-area')
+      const authorityRoot = join(fixture, 'unbound-authority')
+      const notesDir = join(unboundRoot, 'notes')
+      const repoDir = join(unboundRoot, 'project')
+      mkdirSync(notesDir, { recursive: true })
+      mkdirSync(join(repoDir, '.git'), { recursive: true })
+      mkdirSync(join(authorityRoot, 'worktrees', 'r', 'w'), { recursive: true })
+      const repoExisting = join(repoDir, 'existing.ts')
+      writeFileSync(repoExisting, 'before\n')
+
+      const unboundHost = makeUnboundHost({ authorityRoot })
+      type ToolCallHandler = (
+        event: { readonly toolName: string; readonly toolCallId: string; readonly input: unknown },
+        context: { readonly cwd: string }
+      ) => Promise<ToolCallEventResult | undefined> | ToolCallEventResult | undefined
+      type ToolEndHandler = (event: { readonly toolCallId: string }) => Promise<void> | void
+      let onToolCall: ToolCallHandler | undefined
+      let onToolEnd: ToolEndHandler | undefined
+      unboundHost.extensionFactory({
+        on(event: string, handler: unknown) {
+          if (event === 'tool_call') onToolCall = handler as ToolCallHandler
+          if (event === 'tool_execution_end') onToolEnd = handler as ToolEndHandler
+        },
+      } as unknown as ExtensionAPI)
+      assert.ok(onToolCall !== undefined && onToolEnd !== undefined)
+
+      const notePath = join(notesDir, 'todo.txt')
+      const allowed = await onToolCall(
+        { toolName: 'write', toolCallId: 'u-write', input: { path: notePath } },
+        { cwd: unboundRoot }
+      )
+      assert.equal(allowed, undefined)
+      await unboundHost.writeOperations.writeFile(notePath, 'hello\n')
+      await onToolEnd({ toolCallId: 'u-write' })
+      assert.equal(readFileSync(notePath, 'utf8'), 'hello\n')
+
+      const allowedEdit = await onToolCall(
+        { toolName: 'edit', toolCallId: 'u-edit', input: { path: notePath } },
+        { cwd: unboundRoot }
+      )
+      assert.equal(allowedEdit, undefined)
+      await unboundHost.editOperations.writeFile(notePath, 'edited\n')
+      await onToolEnd({ toolCallId: 'u-edit' })
+      assert.equal(readFileSync(notePath, 'utf8'), 'edited\n')
+
+      const repoRefused = await onToolCall(
+        { toolName: 'write', toolCallId: 'u-repo', input: { path: join(repoDir, 'new.ts') } },
+        { cwd: unboundRoot }
+      )
+      assert.equal(repoRefused?.block, true)
+      assert.ok(
+        (repoRefused?.reason ?? '').includes(`Git repository ${repoDir}`),
+        repoRefused?.reason
+      )
+      assert.match(repoRefused?.reason ?? '', /dev --cwd/)
+      assert.equal(existsSync(join(repoDir, 'new.ts')), false)
+
+      const repoEditRefused = await onToolCall(
+        { toolName: 'edit', toolCallId: 'u-repo-edit', input: { path: repoExisting } },
+        { cwd: unboundRoot }
+      )
+      assert.equal(repoEditRefused?.block, true)
+      assert.equal(readFileSync(repoExisting, 'utf8'), 'before\n')
+
+      const privateRefused = await onToolCall(
+        { toolName: 'write', toolCallId: 'u-priv', input: { path: join(authorityRoot, 'x.db') } },
+        { cwd: unboundRoot }
+      )
+      assert.equal(privateRefused?.block, true)
+
+      const worktreeRefused = await onToolCall(
+        {
+          toolName: 'write',
+          toolCallId: 'u-wt',
+          input: { path: join(authorityRoot, 'worktrees', 'r', 'w', 'a.ts') },
+        },
+        { cwd: unboundRoot }
+      )
+      assert.equal(worktreeRefused?.block, true)
+
+      const linkPath = join(notesDir, 'link.txt')
+      symlinkSync(notePath, linkPath)
+      const linkRefused = await onToolCall(
+        { toolName: 'write', toolCallId: 'u-link', input: { path: linkPath } },
+        { cwd: unboundRoot }
+      )
+      assert.equal(linkRefused?.block, true)
+
+      const hardPath = join(notesDir, 'hard.txt')
+      linkSync(notePath, hardPath)
+      const hardRefused = await onToolCall(
+        { toolName: 'write', toolCallId: 'u-hard', input: { path: hardPath } },
+        { cwd: unboundRoot }
+      )
+      assert.equal(hardRefused?.block, true)
+
+      const lateRepoDir = join(unboundRoot, 'late-repo')
+      mkdirSync(lateRepoDir, { recursive: true })
+      const lateFile = join(lateRepoDir, 'note.txt')
+      const beforeInit = await onToolCall(
+        { toolName: 'write', toolCallId: 'u-late', input: { path: lateFile } },
+        { cwd: unboundRoot }
+      )
+      assert.equal(beforeInit, undefined)
+      mkdirSync(join(lateRepoDir, '.git'), { recursive: true })
+      await assert.rejects(
+        () => unboundHost.writeOperations.writeFile(lateFile, 'blocked\n'),
+        /Write destination now resolves elsewhere/
+      )
+      await onToolEnd({ toolCallId: 'u-late' })
+      assert.equal(existsSync(lateFile), false)
+
+      await Effect.runPromise(unboundHost.close)
+      const afterClose = await onToolCall(
+        { toolName: 'write', toolCallId: 'u-closed', input: { path: join(notesDir, 'after.txt') } },
+        { cwd: unboundRoot }
+      )
+      assert.equal(afterClose?.block, true)
     }
   )
 } finally {

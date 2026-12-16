@@ -1162,6 +1162,44 @@ try {
         workspace: false,
         foreignCheckout: foreign,
       })
+      const plainOutside = join(base, 'plain-outside.txt')
+      writeFileSync(plainOutside, 'ok')
+      assert.deepEqual(native().inspectWriteDestination(plainOutside, null, authority, null), {
+        kind: 'ok',
+        path: plainOutside,
+        checkout: null,
+        workspace: false,
+      })
+      assert.deepEqual(native().inspectWriteDestination(foreignFile, null, authority, null), {
+        kind: 'ok',
+        path: foreignFile,
+        checkout: null,
+        workspace: false,
+        foreignCheckout: foreign,
+      })
+      assert.deepEqual(
+        native().inspectWriteDestination(join(foreign, '.git', 'HEAD'), null, authority, null),
+        { kind: 'git-admin' }
+      )
+      assert.deepEqual(
+        native().inspectWriteDestination(join(authority, 'db.sqlite'), null, authority, null),
+        { kind: 'private-storage' }
+      )
+      assert.deepEqual(
+        native().inspectWriteDestination(
+          join(authority, 'worktrees', 'repo', 'wt', 'a.ts'),
+          null,
+          authority,
+          null
+        ),
+        { kind: 'other-worktree' }
+      )
+      const plainHardlink = join(base, 'plain-hardlink.txt')
+      linkSync(plainOutside, plainHardlink)
+      assert.deepEqual(native().inspectWriteDestination(plainHardlink, null, authority, null), {
+        kind: 'not-regular-file',
+      })
+      rmSync(plainHardlink)
     }
   )
 
