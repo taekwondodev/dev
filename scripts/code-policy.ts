@@ -961,44 +961,14 @@ const plugin = {
         messages: {
           pureWaitGuard:
             'src/work/wait-guard.ts must stay a zero-import pure text classifier (ADR 0007).',
-          pureQuitScene:
-            'src/launcher/quit-scene.ts must stay a pure function of scene and elapsed time; do not read clocks or randomness.',
         },
       },
       createOnce(context) {
         const rel = () => relative(context.cwd, context.filename).replaceAll('\\', '/')
         return {
           ImportDeclaration(node) {
-            const file = rel()
-            if (file === 'src/work/wait-guard.ts')
+            if (rel() === 'src/work/wait-guard.ts')
               context.report({ node, messageId: 'pureWaitGuard' })
-            else if (
-              file === 'src/launcher/quit-scene.ts' &&
-              (node.source.value === 'effect/Clock' ||
-                node.source.value === 'effect/DateTime' ||
-                node.source.value === 'effect/Random')
-            )
-              context.report({ node, messageId: 'pureQuitScene' })
-          },
-          CallExpression(node) {
-            if (rel() !== 'src/launcher/quit-scene.ts') return
-            const member = memberOf(node.callee)
-            if (member === undefined) return
-            let root: string | undefined
-            if (member.object.length === 2 && member.object[0] === 'globalThis')
-              [, root] = member.object
-            else if (member.object.length === 1) [root] = member.object
-            if (
-              (root === 'Date' && member.property === 'now') ||
-              (root === 'performance' && member.property === 'now') ||
-              (root === 'Math' && member.property === 'random')
-            )
-              context.report({ node, messageId: 'pureQuitScene' })
-          },
-          NewExpression(node) {
-            if (rel() !== 'src/launcher/quit-scene.ts') return
-            if (node.callee.type === 'Identifier' && node.callee.name === 'Date')
-              context.report({ node, messageId: 'pureQuitScene' })
           },
         }
       },

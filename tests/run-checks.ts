@@ -67,7 +67,6 @@ const suites: Record<string, () => readonly Omit<Job, 'suite'>[]> = {
     'tests/workspace/workspace-completion-check.ts',
     'tests/workspace/workspace-git-check.ts',
     'tests/workspace/quit-display-check.ts',
-    'tests/workspace/quit-scene-check.ts',
     'tests/workspace/workspace-authority-check.ts',
     'tests/workspace/workspace-authority-recovery-check.ts',
     'tests/workspace/workspace-release-check.ts',

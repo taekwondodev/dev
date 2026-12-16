@@ -307,11 +307,6 @@ const files: Record<string, string> = {
     "export const x = join('a', 'b')",
     '',
   ].join('\n'),
-  'src/launcher/quit-scene.ts': [
-    "import * as Clock from 'effect/Clock'",
-    'export const t = () => Date.now() + Math.random() + Number(Boolean(Clock))',
-    '',
-  ].join('\n'),
   'src/visual-bad.ts': ["export const ext = 'dev-footer'", ''].join('\n'),
   'src/pi-subpath-bad.ts': [
     "import { importPiModule } from './pi-runtime.ts'",
@@ -412,7 +407,6 @@ const expected: Record<string, string[]> = {
     'no-unsafe-workspace-ops:6',
   ],
   'src/work/wait-guard.ts': ['pure-modules:1'],
-  'src/launcher/quit-scene.ts': ['pure-modules:1', 'pure-modules:2', 'pure-modules:2'],
   'src/visual-bad.ts': ['no-global-visual-coupling:1'],
   'src/pi-subpath-bad.ts': [
     'pi-subpath-allowlist:1',

@@ -150,27 +150,6 @@ PROBES = {
         env=(('LAUNCHER_TUI_MISSING_WORKTREE', 'release'),),
     ),
 
-    'quit-release-graphics': Probe(
-        script='tests/workspace/workspace-launcher-tui-probe.ts',
-        passed_marker='DEV_LAUNCHER_TUI_PROBE_PASSED ',
-        inputs_marker='DEV_LAUNCHER_TUI_INPUTS ',
-        timeout=240.0,
-        actions=(*QUIT_ACTIONS, Action('confirm', '[y = release, Enter = keep]', 'y\r', delay=0.06)),
-        expect=('dev workspace release {TASK}',),
-        expect_raw_order=('\x1b_Ga=T,f=32,o=z', '\x1b8\x1b[1B\x1b[K\x1b[', 'Cleaning up checkouts…',
-                          '\x1b_Ga=f,f=32,o=z', '✓ 1 checkout released', '\x1b8\x1b[2K\x1b[1B\x1b[2K\x1b8\r\x1b[?25h',
-                          '\x1b]9;4;2;100\x07\x1b[32m✓ 1 checkout released',
-                          'dev workspace release {TASK}',
-                          'Release 1 task (1 managed worktree)?',
-                          '[y = release, Enter = keep]', '\x1b[?2026h', '\x1b_Ga=T,f=32,o=z',
-                          '\x1b8\x1b[1B\x1b[K\x1b[', 'Releasing 1 task…', '✓ 1 worktree removed',
-                          '\x1b_Ga=d,d=I,i=', '\x1b8\x1b[2K\x1b[1B\x1b[2K\x1b8\r\x1b[?25h', '✓ 1 worktree removed',
-                          '\x1b]9;4;1;100\x07'),
-        reject_raw_after=(TUI_STOPPED, ('\x1b[2B', 'Exit 0')),
-        env=(('LAUNCHER_TUI_MISSING_WORKTREE', 'release'), ('TERM_PROGRAM', 'rex'),
-             ('PI_IMAGE_PROTOCOL', 'kitty'), ('LAUNCHER_TUI_FAULT', 'slow-sweep')),
-    ),
-
     'quit-empty': Probe(
         script='tests/workspace/workspace-launcher-empty-quit-probe.ts',
         passed_marker='DEV_EMPTY_QUIT_PROBE_PASSED ',
@@ -181,14 +160,13 @@ PROBES = {
         env=(('TERM_PROGRAM', 'rex'), ('PI_IMAGE_PROTOCOL', 'kitty')),
     ),
 
-    'quit-empty-slow-graphics': Probe(
+    'quit-empty-slow': Probe(
         script='tests/workspace/workspace-launcher-empty-quit-probe.ts',
         passed_marker='DEV_EMPTY_QUIT_PROBE_PASSED ',
-        actions=(Action('cell-size', '\x1b[16t', '\x1b[6;40;20t'),) + QUIT_ACTIONS,
-        expect_raw=('\x1b_Ga=T,f=32,o=z,s=400,v=80,',),
-        expect_raw_order=(TUI_STOPPED, 'Cleaning up checkouts…', '\x1b_Ga=d,d=I,i=',
-                          '\x1b8\x1b[2K\x1b[1B\x1b[2K\x1b8\r\x1b[?25h', '\x1b]9;4;1;100\x07'),
-        reject_raw_after=(TUI_STOPPED, ('\x1b[2B', 'No checkouts kept for a task', 'Exit 0')),
+        actions=QUIT_ACTIONS,
+        expect_raw_order=(TUI_STOPPED, '\x1b]9;4;3\x07', 'Cleaning up checkouts…',
+                          '\r\x1b[2K', '\x1b]9;4;1;100\x07'),
+        reject_raw_after=(TUI_STOPPED, ('\x1b_G', 'No checkouts kept for a task', 'Exit 0')),
         env=(('TERM_PROGRAM', 'rex'), ('PI_IMAGE_PROTOCOL', 'kitty'),
              ('LAUNCHER_TUI_FAULT', 'slow-sweep')),
     ),
@@ -442,19 +420,6 @@ PROBES = {
                 '✓ 1 worktree removed',
                 'Exit 130: interrupted after automatic cleanup'),
         env=(('LAUNCHER_TUI_FAULT', 'sigint-during-sweep'),),
-    ),
-
-    'quit-interrupt-during-strip': Probe(
-        script='tests/workspace/workspace-launcher-tui-probe.ts',
-        passed_marker='DEV_LAUNCHER_TUI_PROBE_PASSED ',
-        inputs_marker='DEV_LAUNCHER_TUI_INPUTS ',
-        timeout=240.0,
-        actions=QUIT_ACTIONS,
-        expect_raw_order=('\x1b_Ga=T,f=32,o=z', '\x1b8\x1b[2K\x1b[1B\x1b[2K\x1b8\r\x1b[?25h',
-                          'Interrupt received: automatic cleanup, or a confirmed release, runs on',
-                          '✓ 1 worktree removed', 'Exit 130: interrupted after automatic cleanup'),
-        env=(('LAUNCHER_TUI_FAULT', 'sigint-during-strip'), ('TERM_PROGRAM', 'rex'),
-             ('PI_IMAGE_PROTOCOL', 'kitty')),
     ),
 
     'interactive-failure': Probe(

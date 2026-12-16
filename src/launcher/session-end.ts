@@ -1,7 +1,6 @@
 import * as Deferred from 'effect/Deferred'
 import * as Effect from 'effect/Effect'
 import type * as Scope from 'effect/Scope'
-import type { TerminalHold } from './quit-scene.ts'
 
 export type SignalCode = 1 | 130
 
@@ -18,13 +17,10 @@ type Phase =
       readonly phase: 'sweeping'
       readonly notice: string
       interrupted: boolean
-      held: boolean
-      deferred: boolean
     }
 
 export interface SweepInterruption {
   readonly proceed: () => boolean
-  readonly hold: TerminalHold
 }
 
 export type DisposeForDev = () => Promise<void>
@@ -63,8 +59,7 @@ export const makeSessionEnd = (): SessionEnd => {
         return
       case 'sweeping':
         ending.interrupted = true
-        if (ending.held) ending.deferred = true
-        else writeNotice(`\n${ending.notice}\n`)
+        writeNotice(`\n${ending.notice}\n`)
     }
   }
   const onInterrupt = onSignal(130)
@@ -118,22 +113,10 @@ export const makeSessionEnd = (): SessionEnd => {
         phase: 'sweeping',
         notice: interruptNotice,
         interrupted: false,
-        held: false,
-        deferred: false,
       }
       ending = sweeping
       return {
         proceed: () => !sweeping.interrupted,
-        hold: {
-          begin: () => {
-            sweeping.held = true
-          },
-          end: () => {
-            sweeping.held = false
-            if (sweeping.deferred) writeNotice(`${interruptNotice}\n`)
-            sweeping.deferred = false
-          },
-        },
       }
     },
   }
