@@ -435,22 +435,53 @@ try {
       assert.ok(!probe.stderr.includes('authority opened'), probe.stderr)
       assert.ok(!existsSync(join(outside, '.git')), 'no repository was created')
 
+      const savedNonGitSession = join(nonGitData, 'sessions', 'saved-non-git.jsonl')
+      mkdirSync(join(nonGitData, 'sessions'), { recursive: true, mode: 0o700 })
+      writeFileSync(
+        savedNonGitSession,
+        `${[
+          JSON.stringify({
+            type: 'session',
+            version: 3,
+            id: 'saved-non-git-session',
+            timestamp: '2026-01-01T00:00:00Z',
+            cwd: outside,
+          }),
+          JSON.stringify({
+            type: 'custom',
+            id: 'p1',
+            parentId: null,
+            timestamp: '2026-01-01T00:00:01Z',
+            customType: 'dev/profile',
+            data: { profile: profiles.defaultProfile, source: 'configured default' },
+          }),
+          JSON.stringify({
+            type: 'custom',
+            id: 'm1',
+            parentId: 'p1',
+            timestamp: '2026-01-01T00:00:02Z',
+            customType: 'dev/mode',
+            data: { mode: 'non-git' },
+          }),
+        ].join('\n')}\n`,
+        { mode: 0o600 }
+      )
+
       const continued = await runLauncher(
-        [
-          '--probe-runtime',
-          '--continue',
-          '--cwd',
-          outside,
-          '--data-home',
-          nonGitData,
-          '--profile',
-          profiles.defaultProfile,
-        ],
+        ['--probe-runtime', '--continue', '--cwd', outside, '--data-home', nonGitData],
         { REPORT_OPEN: '1' }
       )
       assert.equal(continued.code, 0, continued.stderr)
       assert.ok(continued.stdout.includes('runtime probe: ok'), continued.stdout)
       assert.ok(!continued.stderr.includes('authority opened'), continued.stderr)
+
+      const resumed = await runLauncher(
+        ['--probe-runtime', '--resume', savedNonGitSession, '--data-home', nonGitData],
+        { REPORT_OPEN: '1' }
+      )
+      assert.equal(resumed.code, 0, resumed.stderr)
+      assert.ok(resumed.stdout.includes('runtime probe: ok'), resumed.stdout)
+      assert.ok(!resumed.stderr.includes('authority opened'), resumed.stderr)
 
       const unusedTaskData = join(sandbox, 'outside-git-task-data')
       const taskOutside = await runLauncher(

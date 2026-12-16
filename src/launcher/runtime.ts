@@ -1051,33 +1051,49 @@ const launchDirectory = Effect.fnUntraced(function* (
     'Cannot load repository picker module',
     () => import('./repository-picker.ts')
   )
-  const repositories = yield* picker.findRepositories(options.cwd, join(dataHome, 'sessions'))
-  const initializable =
-    process.stdin.isTTY &&
-    process.stdout.isTTY &&
-    options.cwd !== homedir() &&
-    options.cwd !== parse(options.cwd).root
-  if (repositories.length === 0 && !initializable)
+  const fs = yield* FileSystem.FileSystem
+  const canonicalHome = yield* fs
+    .realPath(homedir())
+    .pipe(Effect.orElseSucceed(() => resolve(homedir())))
+  const isHome = options.cwd === canonicalHome
+  const isRoot = options.cwd === parse(options.cwd).root
+  const allowNonGit = options.task === undefined
+  const allowInitialize = interactive && !isHome && !isRoot
+  const sessionsPath = join(dataHome, 'sessions')
+  const repositories = isHome
+    ? yield* picker.findRecentRepositories(options.cwd, sessionsPath)
+    : yield* picker.findRepositories(options.cwd, sessionsPath)
+  if (!interactive || (repositories.length === 0 && !allowNonGit && !allowInitialize))
     return yield* new LauncherError({
       message: `${displayPath(options.cwd)} is not a Git repository and contains none. Run dev inside a repository or pass --cwd PATH.`,
     })
   const { root } = yield* resolvePiPackage.pipe(
     Effect.mapError(error => toLauncherError(error, CANNOT_RESOLVE_PI_RELEASE))
   )
-  if (repositories.length > 0)
-    return yield* picker
-      .chooseRepository(root, options.cwd, repositories)
-      .pipe(Effect.mapError(error => toLauncherError(error, 'Cannot open the repository picker')))
-  const confirmed = yield* picker
-    .confirmInitialization(root, options.cwd)
-    .pipe(Effect.mapError(error => toLauncherError(error, 'Cannot open the initialization prompt')))
-  if (!confirmed) return undefined
-  yield* initRepository(options.cwd).pipe(
-    Effect.mapError(error =>
-      toLauncherError(error, `Cannot open dev in ${displayPath(options.cwd)}`)
-    )
-  )
-  return options.cwd
+  const choice = yield* picker
+    .chooseOutsideGit(root, options.cwd, {
+      repositories,
+      allowNonGit,
+      nonGitFirst: isHome || repositories.length === 0,
+      allowInitialize: repositories.length === 0 && allowInitialize,
+      showPaths: isHome,
+    })
+    .pipe(Effect.mapError(error => toLauncherError(error, 'Cannot open the repository picker')))
+  switch (choice.kind) {
+    case 'cancelled':
+      return undefined
+    case 'non-git':
+      return options.cwd
+    case 'repository':
+      return choice.path
+    case 'initialize':
+      yield* initRepository(options.cwd).pipe(
+        Effect.mapError(error =>
+          toLauncherError(error, `Cannot open dev in ${displayPath(options.cwd)}`)
+        )
+      )
+      return options.cwd
+  }
 })
 
 const usageError = (message: string): Effect.Effect<void> =>
@@ -1285,7 +1301,9 @@ const run = Effect.fnUntraced(function* (
   const prepareLifecycle = yield* Effect.cached(dependencies.workspaceLifecycle)
   const launchGit = yield* inspectCwd(launchCwd)
   const shouldPrefetchLifecycle =
-    !options.diagnostics && (options.task !== undefined || launchGit.root !== undefined)
+    !options.diagnostics &&
+    options.resume === undefined &&
+    (options.task !== undefined || launchGit.root !== undefined)
   const canPrefetchFreshLaunch =
     !options.diagnostics &&
     options.task === undefined &&
@@ -1439,7 +1457,8 @@ const run = Effect.fnUntraced(function* (
     return
   }
   const sessionFile = sessions.getSessionFile()
-  const sessionCwd = sessions.getCwd()
+  const sessionCwd =
+    (resumedPath === undefined ? undefined : sessions.getHeader()?.cwd) ?? sessions.getCwd()
   const sessionGitRoot = yield* rootOf(sessionCwd)
   const recordedMode = resumedPath === undefined ? undefined : modeFromSession(sessions)
   const fs = yield* FileSystem.FileSystem
@@ -1543,6 +1562,20 @@ const run = Effect.fnUntraced(function* (
       onParkingChange: programStatus.changed,
     }).pipe(Effect.provide(hostServices))
   } else {
+    if (sessionFile !== undefined && resolve(sessions.getCwd()) !== resolve(effectiveCwd)) {
+      sessions = yield* fromSync('Cannot reopen Pi session at its conversation cwd', () =>
+        api.SessionManager.open(sessionFile, sessionsPath, effectiveCwd)
+      )
+      if (
+        !sameConversation(
+          { sessionId: sessions.getSessionId(), sessionFile: sessions.getSessionFile() },
+          { sessionId, sessionFile }
+        )
+      )
+        return yield* new LauncherError({
+          message: 'Reopened Pi session changed conversation identity',
+        })
+    }
     unboundHost = makeUnboundHost()
   }
   const sameLaunchCwd = resolve(effectiveCwd) === resolve(launchCwd)

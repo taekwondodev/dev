@@ -1,4 +1,4 @@
-import { join, resolve, sep } from 'node:path'
+import { basename, dirname, join, resolve, sep } from 'node:path'
 import * as Clock from 'effect/Clock'
 import * as Effect from 'effect/Effect'
 import * as FileSystem from 'effect/FileSystem'
@@ -11,8 +11,10 @@ import { ago, displayPath, dropControls, printable, withoutControls } from '../c
 import { errorText } from '../core/error-text.ts'
 import { native } from '../core/native.ts'
 import { importPiModule } from '../core/pi-runtime.ts'
-import { globalPiAgentDir } from './preferences.ts'
+import { globalPiAgentDir, inspectGitDirectory } from './preferences.ts'
 import { gitdirPointer } from '../core/git-env.ts'
+import { defaultAuthorityRoot } from '../workspace/authority-root.ts'
+import { isWithin } from '../workspace/paths.ts'
 
 export class RepositoryPickerError extends Schema.TaggedError<
   RepositoryPickerError,
@@ -52,7 +54,9 @@ const ICON = { folder: '\u{f07b}', branch: '\u{f418}' }
 const NOT_A_REPOSITORY = ' is not a Git repository.'
 const PAUSED_WORK = ' holds paused work.'
 const NO_BRANCH = 'no branch'
+const NON_GIT_CHOICE = 'non-git'
 const INITIALIZE = 'initialize'
+const REPO_CHOICE_PREFIX = 'repo:'
 
 const sessionUse = Effect.fnUntraced(function* (path: string) {
   const fs = yield* FileSystem.FileSystem
@@ -208,6 +212,101 @@ export const findRepositories = Effect.fnUntraced(function* (
       }
     })
     .toSorted((a, b) => (b.lastUsed ?? 0) - (a.lastUsed ?? 0) || a.name.localeCompare(b.name))
+})
+
+const recentRepositoryRoot = (canonicalCwd: string, worktreesDir: string): string | undefined => {
+  const inspected = inspectGitDirectory(canonicalCwd)
+  if (inspected?.kind !== 'repo') return undefined
+  if (!isWithin(worktreesDir, inspected.root)) return inspected.root
+  if (basename(inspected.commonDir) !== '.git') return undefined
+  const mainRepo = dirname(inspected.commonDir)
+  if (isWithin(worktreesDir, mainRepo)) return undefined
+  return mainRepo
+}
+
+export const findRecentRepositories = Effect.fnUntraced(function* (
+  directory: string,
+  sessionsPath: string,
+  authorityRoot: string = defaultAuthorityRoot()
+): Effect.fn.Return<readonly Repository[], never, FileSystem.FileSystem> {
+  const fs = yield* FileSystem.FileSystem
+  const [direct, uses, canonicalAuthority] = yield* Effect.all(
+    [
+      findRepositories(directory, sessionsPath),
+      sessionUses(sessionsPath),
+      fs.realPath(authorityRoot).pipe(Effect.orElseSucceed(() => resolve(authorityRoot))),
+    ],
+    { concurrency: 'unbounded' }
+  )
+  const worktreesDir = join(canonicalAuthority, 'worktrees')
+  const lastUsedByRoot = new Map<string, number>()
+  const uniqueCwds = new Map<string, number>()
+  for (const use of uses) {
+    const existing = uniqueCwds.get(use.cwd)
+    if (existing === undefined || use.at > existing) uniqueCwds.set(use.cwd, use.at)
+  }
+  const resolvedUses = yield* Effect.forEach(
+    [...uniqueCwds.entries()],
+    ([cwd, at]) =>
+      fs.realPath(cwd).pipe(
+        Effect.map(canonical => ({ canonical, at })),
+        Effect.option
+      ),
+    { concurrency: SESSION_READS }
+  )
+  for (const entry of resolvedUses) {
+    if (Option.isNone(entry)) continue
+    const repoRoot = recentRepositoryRoot(entry.value.canonical, worktreesDir)
+    if (repoRoot === undefined) continue
+    const existing = lastUsedByRoot.get(repoRoot)
+    if (existing === undefined || entry.value.at > existing)
+      lastUsedByRoot.set(repoRoot, entry.value.at)
+  }
+
+  const byPath = new Map<string, Repository>()
+  for (const repository of direct) {
+    const canonical = yield* fs
+      .realPath(repository.path)
+      .pipe(Effect.orElseSucceed(() => repository.path))
+    const sessionTime = lastUsedByRoot.get(canonical)
+    const lastUsed =
+      sessionTime === undefined
+        ? repository.lastUsed
+        : Math.max(repository.lastUsed ?? 0, sessionTime)
+    byPath.set(canonical, { ...repository, path: canonical, lastUsed })
+  }
+
+  const missingRoots = [...lastUsedByRoot.entries()].filter(([repoRoot]) => !byPath.has(repoRoot))
+  const discovered = yield* Effect.forEach(
+    missingRoots,
+    ([repoRoot, lastUsed]) =>
+      Effect.gen(function* () {
+        const name = basename(repoRoot)
+        if (name.length === 0 || name.startsWith('.') || !printable(name)) return Option.none()
+        const info = yield* fs.stat(repoRoot).pipe(Effect.option)
+        if (Option.isNone(info) || info.value.type !== 'Directory') return Option.none()
+        const dotGit = join(repoRoot, '.git')
+        const dotGitInfo = yield* fs.stat(dotGit).pipe(Effect.option)
+        if (Option.isNone(dotGitInfo)) return Option.none()
+        return Option.some<Repository>({
+          name,
+          path: repoRoot,
+          branch: yield* branchOf(fs, repoRoot, dotGit, dotGitInfo.value.type),
+          lastUsed,
+        })
+      }),
+    { concurrency: SESSION_READS }
+  )
+  for (const repository of discovered) {
+    if (Option.isSome(repository)) byPath.set(repository.value.path, repository.value)
+  }
+
+  return [...byPath.values()].toSorted(
+    (a, b) =>
+      (b.lastUsed ?? 0) - (a.lastUsed ?? 0) ||
+      a.name.localeCompare(b.name) ||
+      a.path.localeCompare(b.path)
+  )
 })
 
 const tailToWidth = (text: string, budget: number, width: (text: string) => number): string => {
@@ -379,38 +478,111 @@ const prepare = Effect.fnUntraced(function* (
   return modules
 })
 
-export const chooseRepository = Effect.fnUntraced(function* (
+export type OutsideGitChoice =
+  | { readonly kind: 'repository'; readonly path: string }
+  | { readonly kind: 'non-git' }
+  | { readonly kind: 'initialize' }
+  | { readonly kind: 'cancelled' }
+
+export interface OutsideGitPickerOptions {
+  readonly repositories: readonly Repository[]
+  readonly allowNonGit: boolean
+  readonly nonGitFirst: boolean
+  readonly allowInitialize: boolean
+  readonly showPaths: boolean
+}
+
+export const chooseOutsideGit = Effect.fnUntraced(function* (
   packageRoot: string,
   directory: string,
-  repositories: readonly Repository[]
-): Effect.fn.Return<string | undefined, RepositoryPickerError> {
+  options: OutsideGitPickerOptions
+): Effect.fn.Return<OutsideGitChoice, RepositoryPickerError> {
   const modules = yield* prepare(packageRoot, directory)
   const { theme } = modules.theme
   const muted = (text: string) => theme.fg('muted', text)
   const now = yield* Clock.currentTimeMillis
-  const name = yield* present(modules, directory, {
-    heading: `${NOT_A_REPOSITORY} Open dev in:`,
-    items: repositories.map(repository => ({
-      value: repository.name,
-      label: repository.name,
-      description: [
-        repository.branch === undefined
-          ? undefined
-          : theme.fg('success', `${theme.bold(ICON.branch)} ${repository.branch}`),
-        repository.lastUsed === undefined ? undefined : muted(ago(now, repository.lastUsed)),
-      ]
-        .filter(part => part !== undefined)
-        .join(theme.fg('dim', ' • ')),
-    })),
-    filter: { text: item => item.value, noMatch: 'No matching repositories' },
-    hints: [
-      ['↑↓', 'select'],
-      ['type', 'filter'],
-      ['enter', 'open'],
-      ['esc', 'quit'],
-    ],
-  })
-  return name === undefined ? undefined : join(directory, name)
+  const nonGitItem: PiTui.SelectItem = {
+    value: NON_GIT_CHOICE,
+    label: 'Open here without Git',
+    description: muted('no Git repository'),
+  }
+  const initItem: PiTui.SelectItem = {
+    value: INITIALIZE,
+    label: 'Initialize a repository here',
+    description: muted('git init'),
+  }
+  let choice: string | undefined
+  if (options.repositories.length > 0) {
+    const repoItems: PiTui.SelectItem[] = options.repositories.map((repository, index) => {
+      const showLocation = options.showPaths && dirname(repository.path) !== directory
+      return {
+        value: `${REPO_CHOICE_PREFIX}${index}`,
+        label: repository.name,
+        description: [
+          repository.branch === undefined
+            ? undefined
+            : theme.fg('success', `${theme.bold(ICON.branch)} ${repository.branch}`),
+          repository.lastUsed === undefined ? undefined : muted(ago(now, repository.lastUsed)),
+          showLocation ? muted(displayPath(repository.path)) : undefined,
+        ]
+          .filter(part => part !== undefined)
+          .join(theme.fg('dim', ' • ')),
+      }
+    })
+    const items = options.nonGitFirst
+      ? [...(options.allowNonGit ? [nonGitItem] : []), ...repoItems]
+      : [...repoItems, ...(options.allowNonGit ? [nonGitItem] : [])]
+    choice = yield* present(modules, directory, {
+      heading: `${NOT_A_REPOSITORY} Open dev in:`,
+      items,
+      filter: {
+        text: item => {
+          if (!item.value.startsWith(REPO_CHOICE_PREFIX)) return `${item.label} no git`
+          const repository =
+            options.repositories[Number(item.value.slice(REPO_CHOICE_PREFIX.length))]
+          if (repository === undefined) return item.label
+          return options.showPaths
+            ? `${repository.name} ${displayPath(repository.path)}`
+            : repository.name
+        },
+        noMatch: 'No matching repositories',
+      },
+      hints: [
+        ['↑↓', 'select'],
+        ['type', 'filter'],
+        ['enter', 'open'],
+        ['esc', 'quit'],
+      ],
+    })
+  } else {
+    const items = [
+      ...(options.allowNonGit ? [nonGitItem] : []),
+      ...(options.allowInitialize ? [initItem] : []),
+    ]
+    choice = yield* present(modules, directory, {
+      heading: NOT_A_REPOSITORY,
+      items,
+      hints:
+        items.length > 1
+          ? [
+              ['↑↓', 'select'],
+              ['enter', 'open'],
+              ['esc', 'quit'],
+            ]
+          : [
+              ['enter', options.allowNonGit ? 'open' : 'initialize'],
+              ['esc', 'quit'],
+            ],
+    })
+  }
+  if (choice === undefined) return { kind: 'cancelled' }
+  if (choice === NON_GIT_CHOICE) return { kind: 'non-git' }
+  if (choice === INITIALIZE) return { kind: 'initialize' }
+  const index = Number(choice.slice(REPO_CHOICE_PREFIX.length))
+  const selected = options.repositories[index]
+  return selected === undefined
+    ? { kind: 'cancelled' }
+    : { kind: 'repository', path: selected.path }
 })
 
 export interface ResumableRow {
@@ -460,26 +632,4 @@ export const chooseWorkspace = Effect.fnUntraced(function* (
     ],
   })
   return chosen === undefined ? undefined : Number(chosen)
-})
-
-export const confirmInitialization = Effect.fnUntraced(function* (
-  packageRoot: string,
-  directory: string
-): Effect.fn.Return<boolean, RepositoryPickerError> {
-  const modules = yield* prepare(packageRoot, directory)
-  const choice = yield* present(modules, directory, {
-    heading: NOT_A_REPOSITORY,
-    items: [
-      {
-        value: INITIALIZE,
-        label: 'Initialize a repository here',
-        description: modules.theme.theme.fg('muted', 'git init'),
-      },
-    ],
-    hints: [
-      ['enter', 'initialize'],
-      ['esc', 'quit'],
-    ],
-  })
-  return choice === INITIALIZE
 })

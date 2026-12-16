@@ -153,7 +153,7 @@ const canonicalMatches = (path: string): boolean => {
   }
 }
 
-const inspectGitDirectory = (cwd: string): GitInspection | undefined => {
+export const inspectGitDirectory = (cwd: string): GitInspection | undefined => {
   if (gitDiscoveryOverridden()) return undefined
   const resolved = resolve(cwd)
   if (!canonicalMatches(resolved)) return undefined
