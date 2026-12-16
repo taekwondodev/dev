@@ -1,11 +1,23 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as NodeServices from '@effect/platform-node/NodeServices'
 import * as Effect from 'effect/Effect'
 import { displayPath } from '../../src/core/display-text.ts'
-import { findRecentRepositories, findRepositories } from '../../src/launcher/repository-picker.ts'
+import {
+  findRecentRepositories,
+  findRepositories,
+  readGlobalTheme,
+} from '../../src/launcher/repository-picker.ts'
 import {
   pausedTaskQuestion,
   resumableRowText,
@@ -379,6 +391,41 @@ try {
       )
       assert.ok(near(found[0]?.lastUsed, 10_000))
       assert.ok(near(found[1]?.lastUsed, 60_000))
+
+      const symlinkSub = join(homeArea, 'app-link')
+      symlinkSync(join(appRepo, 'packages', 'web'), symlinkSub)
+      const nonGitSibling = join(devFolder, 'notes', 'nested')
+      mkdirSync(nonGitSibling, { recursive: true })
+      session(recentSessions, 'symlink-sub', header(symlinkSub), 2_000)
+      session(recentSessions, 'non-git-sibling', header(nonGitSibling), 1_000)
+      const withSymlink = await findRecent(homeArea, recentSessions, recentAuthority)
+      assert.deepEqual(
+        withSymlink.map(entry => [entry.name, entry.path]),
+        [
+          ['app', appRepo],
+          ['wt-main', worktreeRepo],
+          ['api', apiRepo],
+          ['direct', directRepo],
+        ]
+      )
+      assert.ok(near(withSymlink[0]?.lastUsed, 2_000))
+    }
+  )
+
+  await claim(
+    'global picker theme reads valid settings, strips BOM, rejects path-like values, and falls back on missing or invalid JSON',
+    () => {
+      const themeDir = join(sandbox, 'theme-settings')
+      mkdirSync(themeDir, { recursive: true })
+      assert.equal(readGlobalTheme(themeDir), undefined)
+      writeFileSync(join(themeDir, 'settings.json'), JSON.stringify({ theme: 'dark' }))
+      assert.equal(readGlobalTheme(themeDir), 'dark')
+      writeFileSync(join(themeDir, 'settings.json'), `\uFEFF${JSON.stringify({ theme: 'light' })}`)
+      assert.equal(readGlobalTheme(themeDir), 'light')
+      writeFileSync(join(themeDir, 'settings.json'), JSON.stringify({ theme: '../escape' }))
+      assert.equal(readGlobalTheme(themeDir), undefined)
+      writeFileSync(join(themeDir, 'settings.json'), '{ invalid json')
+      assert.equal(readGlobalTheme(themeDir), undefined)
     }
   )
 

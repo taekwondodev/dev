@@ -936,6 +936,25 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       ? workspace.lifecycle.root
       : (workspace.authorityRoot ?? defaultAuthorityRoot())
   )
+  let cachedAuthority: string | undefined
+  let cachedDataHome: string | undefined
+  const resolveProtectedRoot = (
+    target: string,
+    getCached: () => string | undefined,
+    setCached: (resolved: string) => void
+  ): Effect.Effect<string> =>
+    Effect.suspend(() => {
+      const cached = getCached()
+      if (cached !== undefined) return Effect.succeed(cached)
+      return fs.realPath(target).pipe(
+        Effect.tap(resolved =>
+          Effect.sync(() => {
+            setCached(resolved)
+          })
+        ),
+        Effect.orElseSucceed(() => target)
+      )
+    })
   const assertUnboundCwd = Effect.fnUntraced(function* (
     candidate: string
   ): Effect.fn.Return<string, WorkFailure> {
@@ -951,12 +970,25 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       try: () => assertNonAdministrativePath(resolved),
       catch: cause => new WorkError({ message: errorText(cause), cause }),
     })
-    const canonicalAuthority = yield* fs
-      .realPath(authorityRoot)
-      .pipe(Effect.orElseSucceed(() => authorityRoot))
-    const canonicalDataHome = yield* fs
-      .realPath(dataHome)
-      .pipe(Effect.orElseSucceed(() => dataHome))
+    const [canonicalAuthority, canonicalDataHome] = yield* Effect.all(
+      [
+        resolveProtectedRoot(
+          authorityRoot,
+          () => cachedAuthority,
+          value => {
+            cachedAuthority = value
+          }
+        ),
+        resolveProtectedRoot(
+          dataHome,
+          () => cachedDataHome,
+          value => {
+            cachedDataHome = value
+          }
+        ),
+      ],
+      { concurrency: 'unbounded' }
+    )
     if (isWithin(canonicalAuthority, resolved) || isWithin(canonicalDataHome, resolved))
       return yield* new WorkError({
         message: `Cannot run background work in dev private storage: ${resolved}. Choose a directory outside it.`,

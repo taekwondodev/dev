@@ -16,6 +16,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type * as Cause from 'effect/Cause'
 import * as Effect from 'effect/Effect'
+import * as FileSystem from 'effect/FileSystem'
+import * as Option from 'effect/Option'
 import * as Queue from 'effect/Queue'
 import * as Stream from 'effect/Stream'
 import { keptConversationGuidance } from '../../src/workspace/host.ts'
@@ -777,6 +779,170 @@ try {
         await nonGitRuntime.dispose()
         await Effect.runPromise(unboundHost.close)
       }
+
+      const crlfNonGit = join(nonGitSessions, 'crlf-non-git.jsonl')
+      writeFileSync(
+        crlfNonGit,
+        `${[
+          JSON.stringify({
+            type: 'session',
+            version: 3,
+            id: 'crlf',
+            timestamp: '2026-01-01T00:00:00Z',
+            cwd: nonGitArea,
+            padding: 'p'.repeat(5000),
+          }),
+          JSON.stringify({
+            type: 'message',
+            message: { role: 'user', content: 'mentions customType in noise' },
+          }),
+          JSON.stringify({
+            type: 'custom',
+            customType: 'dev/profile',
+            data: { profile: 'general' },
+          }),
+          JSON.stringify({ type: 'custom', customType: 'dev/mode', data: { mode: 'non-git' } }),
+        ].join('\r\n')}\r\n`
+      )
+      assert.equal(
+        await Effect.runPromise(
+          checkNonGitResumeTarget(crlfNonGit, gitRoot).pipe(Effect.provide(NodeFileSystem.layer))
+        ),
+        undefined
+      )
+
+      const revokedMode = join(nonGitSessions, 'revoked-mode.jsonl')
+      writeFileSync(
+        revokedMode,
+        `${[
+          JSON.stringify({
+            type: 'session',
+            version: 3,
+            id: 'revoked',
+            timestamp: '2026-01-01T00:00:00Z',
+            cwd: nonGitArea,
+          }),
+          JSON.stringify({
+            type: 'custom',
+            customType: 'dev/profile',
+            data: { profile: 'general' },
+          }),
+          JSON.stringify({ type: 'custom', customType: 'dev/mode', data: { mode: 'non-git' } }),
+          JSON.stringify({ type: 'custom', customType: 'dev/mode', data: { mode: 'git' } }),
+        ].join('\n')}\n`
+      )
+      assert.ok(
+        (
+          await Effect.runPromise(
+            checkNonGitResumeTarget(revokedMode, gitRoot).pipe(Effect.provide(NodeFileSystem.layer))
+          )
+        )?.includes('Git-repository conversation')
+      )
+
+      const legacyValid = join(nonGitSessions, 'legacy-valid.jsonl')
+      writeFileSync(
+        legacyValid,
+        `${JSON.stringify({ type: 'session', version: 3, id: 'leg', cwd: nonGitArea })}\n`
+      )
+      assert.equal(
+        await Effect.runPromise(
+          checkNonGitResumeTarget(legacyValid, gitRoot).pipe(Effect.provide(NodeFileSystem.layer))
+        ),
+        undefined
+      )
+
+      const legacyMissing = join(nonGitSessions, 'legacy-missing.jsonl')
+      writeFileSync(
+        legacyMissing,
+        `${JSON.stringify({ type: 'session', version: 3, id: 'leg-miss', cwd: join(fixture, 'gone-dir') })}\n`
+      )
+      assert.ok(
+        (
+          await Effect.runPromise(
+            checkNonGitResumeTarget(legacyMissing, gitRoot).pipe(
+              Effect.provide(NodeFileSystem.layer)
+            )
+          )
+        )?.includes('Git-repository conversation')
+      )
+
+      assert.ok(
+        (
+          await Effect.runPromise(
+            checkNonGitResumeTarget(join(nonGitSessions, 'does-not-exist.jsonl'), gitRoot).pipe(
+              Effect.provide(NodeFileSystem.layer)
+            )
+          )
+        )?.includes('Cannot inspect')
+      )
+
+      const corruptHeader = join(nonGitSessions, 'corrupt-header.jsonl')
+      writeFileSync(corruptHeader, '{ not valid json\n')
+      assert.ok(
+        (
+          await Effect.runPromise(
+            checkNonGitResumeTarget(corruptHeader, gitRoot).pipe(
+              Effect.provide(NodeFileSystem.layer)
+            )
+          )
+        )?.includes('Cannot inspect')
+      )
+
+      const emptySession = join(nonGitSessions, 'empty.jsonl')
+      writeFileSync(emptySession, '')
+      assert.ok(
+        (
+          await Effect.runPromise(
+            checkNonGitResumeTarget(emptySession, gitRoot).pipe(
+              Effect.provide(NodeFileSystem.layer)
+            )
+          )
+        )?.includes('Cannot inspect')
+      )
+
+      const shortReadPayload = Buffer.from(
+        `${[
+          JSON.stringify({
+            type: 'session',
+            version: 3,
+            id: 'short-read',
+            timestamp: '2026-01-01T00:00:00Z',
+            cwd: nonGitArea,
+          }),
+          JSON.stringify({
+            type: 'custom',
+            customType: 'dev/profile',
+            data: { profile: 'general' },
+          }),
+          JSON.stringify({ type: 'custom', customType: 'dev/mode', data: { mode: 'non-git' } }),
+          JSON.stringify({ type: 'custom', customType: 'dev/mode', data: { mode: 'git' } }),
+        ].join('\n')}\n`,
+        'utf8'
+      )
+      const shortReadFs = FileSystem.makeNoop({
+        open: () => {
+          let offset = 0
+          return Effect.succeed({
+            readAlloc: (size: Parameters<FileSystem.File['readAlloc']>[0]) =>
+              Effect.sync(() => {
+                if (offset >= shortReadPayload.byteLength) return Option.none()
+                const step = Math.min(17, Number(size), shortReadPayload.byteLength - offset)
+                const slice = shortReadPayload.subarray(offset, offset + step)
+                offset += step
+                return Option.some(slice)
+              }),
+          } as unknown as FileSystem.File)
+        },
+      })
+      assert.ok(
+        (
+          await Effect.runPromise(
+            checkNonGitResumeTarget('/virtual/short-read.jsonl', gitRoot).pipe(
+              Effect.provideService(FileSystem.FileSystem, shortReadFs)
+            )
+          )
+        )?.includes('Git-repository conversation')
+      )
     }
   )
 } finally {

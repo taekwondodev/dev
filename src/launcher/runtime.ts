@@ -135,6 +135,15 @@ const SessionCustomEntrySchema = Schema.fromJsonString(
   })
 )
 
+const decodeSessionHeader = Schema.decodeOption(SessionFileHeaderSchema)
+const decodeSessionCustomEntry = Schema.decodeOption(SessionCustomEntrySchema)
+const decodeSessionProfile = Schema.decodeUnknownOption(SessionProfileSchema)
+const decodeSessionMode = Schema.decodeUnknownOption(SessionModeSchema)
+
+const RESUME_HEADER_INITIAL_BYTES = 4 * 1024
+const RESUME_READ_CHUNK_BYTES = 256 * 1024
+const CANNOT_INSPECT_SESSION = 'Cannot inspect that conversation before switching; nothing changed.'
+
 const NON_GIT_SWITCH_REFUSAL =
   'Quit and reopen dev inside that repository to resume a Git-repository conversation.'
 
@@ -260,38 +269,93 @@ const modeFromSession = (sessions: SessionManager): 'non-git' | undefined => {
   return Option.getOrUndefined(Schema.decodeUnknownOption(SessionModeSchema)(entry.data))?.mode
 }
 
+const decodeUtf8Chunks = (chunks: readonly Uint8Array[]): string => {
+  const [first] = chunks
+  if (first === undefined) return ''
+  if (chunks.length === 1)
+    return Buffer.from(first.buffer, first.byteOffset, first.byteLength).toString('utf8')
+  return Buffer.concat(chunks).toString('utf8')
+}
+
+const stripTrailingCarriageReturn = (line: string): string =>
+  line.endsWith('\r') ? line.slice(0, -1) : line
+
 export const checkNonGitResumeTarget = Effect.fnUntraced(function* (
   targetSessionFile: string,
   rootOf: (cwd: string) => Effect.Effect<string | undefined>
 ): Effect.fn.Return<string | undefined, never, FileSystem.FileSystem> {
   const fs = yield* FileSystem.FileSystem
-  const text = yield* fs.readFileString(targetSessionFile).pipe(Effect.option)
-  if (Option.isNone(text))
-    return 'Cannot inspect that conversation before switching; nothing changed.'
-  const lines = text.value.split(/\r?\n/)
-  const firstLine = lines[0] ?? ''
-  const header = Schema.decodeOption(SessionFileHeaderSchema)(firstLine)
-  if (Option.isNone(header))
-    return 'Cannot inspect that conversation before switching; nothing changed.'
-  const headerCwd = header.value.cwd
-  if ((yield* rootOf(headerCwd)) !== undefined) return NON_GIT_SWITCH_REFUSAL
-  let hasProfile = false
-  let nonGitMode = false
-  for (let index = 1; index < lines.length; index += 1) {
-    const line = lines[index]
-    if (line === undefined || line.length === 0) continue
-    const entry = Schema.decodeOption(SessionCustomEntrySchema)(line)
-    if (Option.isNone(entry)) continue
-    if (entry.value.customType === 'dev/profile') {
-      if (Option.isSome(Schema.decodeUnknownOption(SessionProfileSchema)(entry.value.data)))
-        hasProfile = true
-    } else if (entry.value.customType === 'dev/mode') {
-      nonGitMode = Option.isSome(Schema.decodeUnknownOption(SessionModeSchema)(entry.value.data))
-    }
-  }
-  if (hasProfile && !nonGitMode) return NON_GIT_SWITCH_REFUSAL
-  if (!hasProfile) {
-    const isDir = yield* fs.stat(headerCwd).pipe(
+  const outcome = yield* Effect.scoped(
+    Effect.gen(function* () {
+      const opened = yield* fs.open(targetSessionFile).pipe(Effect.option)
+      if (Option.isNone(opened)) return { kind: 'refuse' as const, reason: CANNOT_INSPECT_SESSION }
+      const file = opened.value
+      const headerChunks: Uint8Array[] = []
+      const tailChunks: Uint8Array[] = []
+      let reachedEof = false
+      let chunkSize = RESUME_HEADER_INITIAL_BYTES
+      for (;;) {
+        const read = yield* file.readAlloc(chunkSize).pipe(Effect.option)
+        if (Option.isNone(read)) return { kind: 'refuse' as const, reason: CANNOT_INSPECT_SESSION }
+        if (Option.isNone(read.value)) {
+          reachedEof = true
+          break
+        }
+        const chunk = read.value.value
+        const newline = chunk.indexOf(10)
+        if (newline !== -1) {
+          if (newline > 0) headerChunks.push(chunk.subarray(0, newline))
+          if (newline + 1 < chunk.byteLength) tailChunks.push(chunk.subarray(newline + 1))
+          break
+        }
+        headerChunks.push(chunk)
+        chunkSize = RESUME_READ_CHUNK_BYTES
+      }
+      const firstLine = stripTrailingCarriageReturn(decodeUtf8Chunks(headerChunks))
+      const header = decodeSessionHeader(firstLine)
+      if (Option.isNone(header)) return { kind: 'refuse' as const, reason: CANNOT_INSPECT_SESSION }
+      const headerCwd = header.value.cwd
+      if ((yield* rootOf(headerCwd)) !== undefined)
+        return { kind: 'refuse' as const, reason: NON_GIT_SWITCH_REFUSAL }
+      if (!reachedEof) {
+        for (;;) {
+          const read = yield* file.readAlloc(RESUME_READ_CHUNK_BYTES).pipe(Effect.option)
+          if (Option.isNone(read))
+            return { kind: 'refuse' as const, reason: CANNOT_INSPECT_SESSION }
+          if (Option.isNone(read.value)) break
+          tailChunks.push(read.value.value)
+        }
+      }
+      const body = decodeUtf8Chunks(tailChunks)
+      let hasProfile = false
+      let nonGitMode = false
+      let searchFrom = 0
+      while (searchFrom < body.length) {
+        const hit = body.indexOf('customType', searchFrom)
+        if (hit === -1) break
+        const lineStart = body.lastIndexOf('\n', hit) + 1
+        const lineEndIndex = body.indexOf('\n', hit)
+        const lineEnd = lineEndIndex === -1 ? body.length : lineEndIndex
+        searchFrom = lineEndIndex === -1 ? body.length : lineEndIndex + 1
+        const trimmedEnd =
+          lineEnd > lineStart && body.charCodeAt(lineEnd - 1) === 13 ? lineEnd - 1 : lineEnd
+        if (trimmedEnd <= lineStart) continue
+        const entry = decodeSessionCustomEntry(body.slice(lineStart, trimmedEnd))
+        if (Option.isNone(entry)) continue
+        if (entry.value.customType === 'dev/profile') {
+          if (Option.isSome(decodeSessionProfile(entry.value.data))) hasProfile = true
+        } else if (entry.value.customType === 'dev/mode') {
+          nonGitMode = Option.isSome(decodeSessionMode(entry.value.data))
+        }
+      }
+      if (hasProfile && !nonGitMode)
+        return { kind: 'refuse' as const, reason: NON_GIT_SWITCH_REFUSAL }
+      return { kind: 'check-dir' as const, headerCwd, hasProfile }
+    })
+  )
+  if (outcome.kind === 'refuse') return outcome.reason
+  if (!outcome.hasProfile) {
+    const isDir = yield* fs.stat(outcome.headerCwd).pipe(
       Effect.map(info => info.type === 'Directory'),
       Effect.orElseSucceed(() => false)
     )
@@ -572,6 +636,7 @@ export interface LaunchResources {
   readonly resources: ComposedResources
   readonly modelRuntime?: ModelRuntime
   readonly sessionModules?: typeof LauncherSessionModules
+  readonly verifiedNonGitCwd?: string
 }
 
 const hasProjectTrustHandlers = (extensionsResult: LoadExtensionsResult): boolean =>
@@ -667,9 +732,16 @@ const createRuntime = Effect.fnUntraced(function* (
     ;({ sessionManager } = runtimeOptions)
     cwd = sessionManager.getCwd() || runtimeOptions.cwd
     const headerCwd = sessionManager.getHeader()?.cwd
+    const skipInitialGitCheck =
+      launched?.verifiedNonGitCwd !== undefined &&
+      cwd === launched.verifiedNonGitCwd &&
+      (headerCwd === undefined || headerCwd === cwd)
     const gitTarget =
-      (yield* gitRoot(cwd)) !== undefined ||
-      (headerCwd !== undefined && (yield* gitRoot(headerCwd)) !== undefined) ||
+      (!skipInitialGitCheck &&
+        ((yield* gitRoot(cwd)) !== undefined ||
+          (headerCwd !== undefined &&
+            headerCwd !== cwd &&
+            (yield* gitRoot(headerCwd)) !== undefined))) ||
       (profileFromSession(sessionManager) !== undefined &&
         modeFromSession(sessionManager) !== 'non-git')
     if (gitTarget)
@@ -1097,10 +1169,20 @@ const write = (text: string, stream: NodeJS.WriteStream = process.stdout): Effec
     stream.write(`${text}\n`)
   })
 
+const canonicalHomePath = (): string => {
+  const home = homedir()
+  try {
+    return realpathSync.native(home)
+  } catch {
+    return resolve(home)
+  }
+}
+
 const launchDirectory = Effect.fnUntraced(function* (
   options: LaunchOptions,
   rootOf: (cwd: string) => Effect.Effect<string | undefined>,
-  authorityRoot?: string
+  authorityRoot?: string,
+  onInitialize?: (cwd: string) => void
 ) {
   if (
     options.resume !== undefined ||
@@ -1116,22 +1198,43 @@ const launchDirectory = Effect.fnUntraced(function* (
   const dataHome = yield* (
     options.dataHome === undefined ? defaultDataHome : Effect.succeed(options.dataHome)
   ).pipe(Effect.mapError(error => toLauncherError(error, CANNOT_RESOLVE_DATA_HOME)))
-  const picker = yield* fromPromise(
-    'Cannot load repository picker module',
-    () => import('./repository-picker.ts')
-  )
-  const fs = yield* FileSystem.FileSystem
-  const canonicalHome = yield* fs
-    .realPath(homedir())
-    .pipe(Effect.orElseSucceed(() => resolve(homedir())))
-  const isHome = options.cwd === canonicalHome
+  const isHome = options.cwd === canonicalHomePath()
   const isRoot = options.cwd === parse(options.cwd).root
   const allowNonGit = options.task === undefined
   const allowInitialize = interactive && !isHome && !isRoot
   const sessionsPath = join(dataHome, 'sessions')
-  const repositories = isHome
-    ? yield* picker.findRecentRepositories(options.cwd, sessionsPath, authorityRoot)
-    : yield* picker.findRepositories(options.cwd, sessionsPath)
+  const willOpenPicker = interactive && (allowNonGit || allowInitialize)
+  const [picker, preloadedRoot] = yield* Effect.all(
+    [
+      fromPromise('Cannot load repository picker module', () => import('./repository-picker.ts')),
+      willOpenPicker
+        ? resolvePiPackage.pipe(
+            Effect.map(info => info.root),
+            Effect.mapError(error => toLauncherError(error, CANNOT_RESOLVE_PI_RELEASE))
+          )
+        : Effect.undefined,
+    ],
+    { concurrency: 'unbounded' }
+  )
+  const discover = isHome
+    ? picker.findRecentRepositories(options.cwd, sessionsPath, authorityRoot)
+    : picker.findRepositories(options.cwd, sessionsPath)
+  const [repositories, prepared] =
+    preloadedRoot === undefined
+      ? [yield* discover, undefined]
+      : yield* Effect.all(
+          [
+            discover,
+            picker
+              .preparePicker(preloadedRoot)
+              .pipe(
+                Effect.mapError(error =>
+                  toLauncherError(error, 'Cannot open the repository picker')
+                )
+              ),
+          ],
+          { concurrency: 'unbounded' }
+        )
   if (!interactive)
     return yield* new LauncherError({
       message:
@@ -1143,9 +1246,12 @@ const launchDirectory = Effect.fnUntraced(function* (
     return yield* new LauncherError({
       message: `${displayPath(options.cwd)} is not a Git repository and contains none. Run dev inside a repository or pass --cwd PATH.`,
     })
-  const { root } = yield* resolvePiPackage.pipe(
-    Effect.mapError(error => toLauncherError(error, CANNOT_RESOLVE_PI_RELEASE))
-  )
+  const root =
+    preloadedRoot ??
+    (yield* resolvePiPackage.pipe(
+      Effect.map(info => info.root),
+      Effect.mapError(error => toLauncherError(error, CANNOT_RESOLVE_PI_RELEASE))
+    ))
   const choice = yield* picker
     .chooseOutsideGit(root, options.cwd, {
       repositories,
@@ -1153,6 +1259,7 @@ const launchDirectory = Effect.fnUntraced(function* (
       nonGitFirst: isHome || repositories.length === 0,
       allowInitialize: repositories.length === 0 && allowInitialize,
       showPaths: isHome,
+      ...(prepared === undefined ? {} : { prepared }),
     })
     .pipe(Effect.mapError(error => toLauncherError(error, 'Cannot open the repository picker')))
   switch (choice.kind) {
@@ -1168,6 +1275,7 @@ const launchDirectory = Effect.fnUntraced(function* (
           toLauncherError(error, `Cannot open dev in ${displayPath(options.cwd)}`)
         )
       )
+      onInitialize?.(options.cwd)
       return options.cwd
   }
 })
@@ -1334,7 +1442,7 @@ const run = Effect.fnUntraced(function* (
     return known === undefined
       ? Effect.tap(inspectGitRoot(cwd), info =>
           Effect.sync(() => {
-            if (info.root !== undefined) knownGit.set(cwd, info)
+            knownGit.set(cwd, info)
           })
         )
       : Effect.succeed(known)
@@ -1342,7 +1450,9 @@ const run = Effect.fnUntraced(function* (
   const rootOf = (cwd: string): Effect.Effect<string | undefined> =>
     inspectCwd(cwd).pipe(Effect.map(info => info.root))
   const authorityRoot = dependencies.coordination?.namespacePath
-  const launchCwd = yield* launchDirectory(options, rootOf, authorityRoot)
+  const launchCwd = yield* launchDirectory(options, rootOf, authorityRoot, initializedCwd => {
+    knownGit.delete(initializedCwd)
+  })
   if (launchCwd === undefined) return
   const dataHome = options.dataHome ?? (yield* defaultDataHome)
   const { catalog, lease } = yield* Effect.all(
@@ -1412,10 +1522,9 @@ const run = Effect.fnUntraced(function* (
                   .pipe(
                     Effect.mapError(error => toLauncherError(error, CANNOT_LOAD_SELECTED_PROFILE))
                   )
-                const prefetchedRoot = yield* rootOf(launchCwd)
                 const prefetchedResources = yield* composeResources({
                   cwd: launchCwd,
-                  gitRoot: prefetchedRoot,
+                  gitRoot: launchGit.root,
                   profile: prefetchedProfile,
                 }).pipe(
                   Effect.mapError(error => toLauncherError(error, CANNOT_COMPOSE_PROFILE_RESOURCES))
@@ -1657,7 +1766,7 @@ const run = Effect.fnUntraced(function* (
       ...(authorityRoot === undefined ? {} : { authorityRoot }),
       dataHome,
       canResumeSession: targetSessionFile =>
-        checkNonGitResumeTarget(targetSessionFile, rootOf).pipe(
+        checkNonGitResumeTarget(targetSessionFile, gitRoot).pipe(
           Effect.provideService(FileSystem.FileSystem, fs)
         ),
     })
@@ -1721,7 +1830,7 @@ const run = Effect.fnUntraced(function* (
               ...(authorityRoot === undefined ? {} : { authorityRoot }),
               dataHome,
               canResumeSession: targetSessionFile =>
-                checkNonGitResumeTarget(targetSessionFile, rootOf).pipe(
+                checkNonGitResumeTarget(targetSessionFile, gitRoot).pipe(
                   Effect.provideService(FileSystem.FileSystem, fs)
                 ),
             }),
@@ -1750,6 +1859,7 @@ const run = Effect.fnUntraced(function* (
     {
       cwd: effectiveCwd,
       resources,
+      ...(workspaceHost === undefined ? { verifiedNonGitCwd: effectiveCwd } : {}),
       ...(Exit.isSuccess(prefetchedModelRuntime)
         ? { modelRuntime: prefetchedModelRuntime.value }
         : {}),

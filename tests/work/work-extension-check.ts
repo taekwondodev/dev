@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
@@ -1406,6 +1406,58 @@ return JSON.stringify({
         )
       } finally {
         await ownerRuntime.dispose()
+      }
+
+      const realParent = join(fixture.root, 'deferred-authority-real')
+      const symlinkParent = join(fixture.root, 'deferred-authority-link')
+      mkdirSync(realParent, { recursive: true })
+      symlinkSync(realParent, symlinkParent)
+      const deferredAuthority = join(symlinkParent, 'authority')
+      const deferredDataHome = join(fixture.root, 'deferred-data')
+      mkdirSync(deferredDataHome, { recursive: true, mode: 0o700 })
+      const deferredLayer = workOwnerLayer({
+        dataHome: deferredDataHome,
+        cwd: nonGitDir,
+        sessionId: 'deferred-authority-session',
+        profile: fixture.profiles.defaultProfile,
+        workspace: { kind: 'unbound', authorityRoot: deferredAuthority },
+      })
+      const deferredRuntime = ManagedRuntime.make(deferredLayer)
+      try {
+        const first = await deferredRuntime.runPromise(
+          Effect.flatMap(WorkOwner, owner =>
+            owner.startProcess({
+              taskId: 'unbound-before-authority-exists',
+              command: 'printf ok',
+            })
+          )
+        )
+        await waitFor(
+          'deferred authority first process',
+          async () => {
+            const view = await deferredRuntime.runPromise(
+              Effect.flatMap(WorkOwner, owner => owner.inspect(first.id))
+            )
+            return view.status === 'completed' ? view : undefined
+          },
+          waitOpts
+        )
+        mkdirSync(join(realParent, 'authority', 'worktrees'), { recursive: true, mode: 0o700 })
+        await assert.rejects(
+          () =>
+            deferredRuntime.runPromise(
+              Effect.flatMap(WorkOwner, owner =>
+                owner.startProcess({
+                  taskId: 'unbound-after-authority-created',
+                  cwd: join(realParent, 'authority', 'worktrees'),
+                  command: 'pwd',
+                })
+              )
+            ),
+          /dev private storage/
+        )
+      } finally {
+        await deferredRuntime.dispose()
       }
     }
   )
