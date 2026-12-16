@@ -5,9 +5,9 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { lstatSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
-import { errorText } from '../core/error-text.ts'
-import { gitArguments, gitEnvironment, gitExecutable } from '../core/git-env.ts'
-import { WorkError, type ArtifactState } from './domain.ts'
+import { errorText } from '../../core/error-text.ts'
+import { gitArguments, gitEnvironment, gitExecutable } from '../../core/git-env.ts'
+import { WorkError, type ArtifactState } from '../domain.ts'
 
 const GIT_ARTIFACT_MAX_BYTES = 8 * 1024 * 1024
 const GIT_ARTIFACT_TIMEOUT_MS = 15000

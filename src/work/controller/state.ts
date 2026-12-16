@@ -10,8 +10,8 @@ import type { ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 import type { Writable } from 'node:stream'
-import { errorText } from '../core/error-text.ts'
-import { defaultAuthorityRoot } from '../workspace/authority-root.ts'
+import { errorText } from '../../core/error-text.ts'
+import { defaultAuthorityRoot } from '../../workspace/authority-root.ts'
 import {
   WorkspaceError,
   type WorkspaceAttachment,
@@ -19,10 +19,10 @@ import {
   type WorkspaceGrant,
   type WorkspaceHandoff,
   type WorkspaceLifecycle,
-} from '../workspace/domain.ts'
-import type { SwitchRequest } from '../workspace/model-text.ts'
-import { unavailableAttempt } from './actions.ts'
-import type { ChildWorkspaceOperation } from './child-workspace.ts'
+} from '../../workspace/domain.ts'
+import type { SwitchRequest } from '../../workspace/model-text.ts'
+import { unavailableAttempt } from '../actions.ts'
+import type { ChildWorkspaceOperation } from '../child-workspace.ts'
 import {
   asGenerationId,
   BACKGROUND_WORK_CLOSED,
@@ -42,12 +42,12 @@ import {
   type WorkFailure,
   type WorkKind,
   type WorkViewState,
-} from './domain.ts'
-import type { AttemptLifecycle, LifecycleTransition, ProcessObservation } from './lifecycle.ts'
-import type { AgentHost, ChildProcessTracker } from './pi-child.ts'
-import type { ChildMessage } from './protocol.ts'
-import { QUIET_AFTER_MS, type QuietChange, type QuietSnapshot } from './quiet.ts'
-import { isRecordUnavailable, type WorkStore } from './store.ts'
+} from '../domain.ts'
+import type { AttemptLifecycle, LifecycleTransition, ProcessObservation } from '../lifecycle.ts'
+import type { AgentHost, ChildProcessTracker } from '../pi-child.ts'
+import type { ChildMessage } from '../protocol.ts'
+import { QUIET_AFTER_MS, type QuietChange, type QuietSnapshot } from '../quiet.ts'
+import { isRecordUnavailable, type WorkStore } from '../store.ts'
 
 export type ProcessEvent =
   | { readonly type: 'message'; readonly message: ChildMessage }

@@ -4,18 +4,22 @@ import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
 import * as Scope from 'effect/Scope'
 import type { ExtensionUIContext } from '@earendil-works/pi-coding-agent'
-import { errorText } from '../core/error-text.ts'
-import type { PiApi } from '../core/pi-runtime.ts'
-import type { LeadProgramStatus } from '../core/program-status.ts'
-import type { TerminalModule, TerminalModuleSource } from '../core/terminal-module.ts'
-import type { WorkspaceHost, WorkspaceLifecycle } from '../workspace/index.ts'
-import type { CoordinationOptions } from '../workspace/runtime-coordination.ts'
-import { requestCleanup } from './cleanup-launch.ts'
-import { fromPromise, fromSync, type LauncherError } from './launch-cli.ts'
-import { bindPiRuntimeLifecycle, showUpdateNotice, silenceToolExpansionStatus } from './pi-hooks.ts'
-import { globalPiAgentDir } from './preferences.ts'
-import type { ComposedResources, Profile } from './profiles.ts'
-import type { SessionEnd, SignalCode } from './session-end.ts'
+import { errorText } from '../../core/error-text.ts'
+import type { PiApi } from '../../core/pi-runtime.ts'
+import type { LeadProgramStatus } from '../../core/program-status.ts'
+import type { TerminalModule, TerminalModuleSource } from '../../core/terminal-module.ts'
+import type { WorkspaceHost, WorkspaceLifecycle } from '../../workspace/index.ts'
+import type { CoordinationOptions } from '../../workspace/runtime-coordination.ts'
+import { requestCleanup } from '../cleanup-launch.ts'
+import { fromPromise, fromSync, type LauncherError } from './cli.ts'
+import {
+  bindPiRuntimeLifecycle,
+  showUpdateNotice,
+  silenceToolExpansionStatus,
+} from '../pi-hooks.ts'
+import { globalPiAgentDir } from '../preferences.ts'
+import type { ComposedResources, Profile } from '../profiles.ts'
+import type { SessionEnd, SignalCode } from '../session-end.ts'
 import {
   interactiveStartup,
   validateDiagnostics,
@@ -24,8 +28,8 @@ import {
   type SessionGuard,
   type SessionManager,
 } from './session-factory.ts'
-import type * as LauncherSessionModules from './session-modules.ts'
-import type { PendingUpdate } from './update-check.ts'
+import type * as LauncherSessionModules from '../session-modules.ts'
+import type { PendingUpdate } from '../update-check.ts'
 
 type InteractiveTerminal = NonNullable<
   NonNullable<ConstructorParameters<PiApi['InteractiveMode']>[1]>['terminal']
@@ -267,7 +271,7 @@ export const runSessionLifecycle = Effect.fnUntraced(function* <LeaseError>(
           ]
           return interruption === undefined
             ? Effect.interrupt
-            : Effect.promise(() => import('./quit-runtime.ts')).pipe(
+            : Effect.promise(() => import('../quit-runtime.ts')).pipe(
                 Effect.flatMap(({ sweepAtQuit }) =>
                   sweepAtQuit(activeLifecycle, {
                     anchorWorkspaceId: binding.workspaceId,

@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { errorText } from '../core/error-text.ts'
-import { inDb, taskWorkspaces, validateWorkspace, type WorkspaceAuthority } from './authority.ts'
-import { WorkspaceError, type WorkspaceId, type WorkspaceReleaseResult } from './domain.ts'
+import { errorText } from '../../core/error-text.ts'
+import { inDb, taskWorkspaces, validateWorkspace, type WorkspaceAuthority } from '../authority.ts'
+import { WorkspaceError, type WorkspaceId, type WorkspaceReleaseResult } from '../domain.ts'
 import {
   acquirePathGates,
   acquireStructureGate,
@@ -11,9 +11,9 @@ import {
   releaseGates,
   type GateRelease,
   type PathGates,
-} from './gates.ts'
-import { checkoutMissing } from './inspect.ts'
-import { hash } from './platform.ts'
+} from '../gates.ts'
+import { checkoutMissing } from '../inspect.ts'
+import { hash } from '../platform.ts'
 import {
   deleteUses,
   forgetReservation,
@@ -33,8 +33,8 @@ import {
   type AllocationOperationRecord,
   type ReservationRecord,
   type WorkspaceRecord,
-} from './records.ts'
-import { transaction } from './sqlite.ts'
+} from '../records.ts'
+import { transaction } from '../sqlite.ts'
 import {
   CHECKOUT_FREED_WITHOUT_CHANGES,
   disposeWorktree,
@@ -49,7 +49,7 @@ import {
   WORKTREE_AND_GIT_REGISTRATION_REMOVED,
   worktreeRemovedText,
   type Worktree,
-} from './worktree-disposal.ts'
+} from './disposal.ts'
 
 const closeUnfinishedReleases = (db: DatabaseSync, workspaceId: WorkspaceId): void => {
   for (const operation of unresolvedReleases(db, workspaceId))

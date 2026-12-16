@@ -1,8 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { errorText } from '../core/error-text.ts'
-import { holdExistingInstallationForRemoval } from '../core/lock-file.ts'
-import { inDb, taskWorkspaces, type WorkspaceAuthority } from './authority.ts'
-import { RETAINED, roleOf } from './completion.ts'
+import { errorText } from '../../core/error-text.ts'
+import { holdExistingInstallationForRemoval } from '../../core/lock-file.ts'
+import { inDb, taskWorkspaces, type WorkspaceAuthority } from '../authority.ts'
+import { RETAINED, roleOf } from '../completion.ts'
 import {
   requireReview,
   WORKER_REQUEST_TIMEOUT_MS,
@@ -12,19 +12,19 @@ import {
   type SweepOutcome,
   type SweepReceipt,
   type SweepRow,
-} from './domain.ts'
-import { createGitObservationCache, type Siblings } from './evidence.ts'
+} from '../domain.ts'
+import { createGitObservationCache, type Siblings } from '../evidence.ts'
 import {
   acquirePathGates,
   acquireStructureGate,
   releaseGates,
   type GateRelease,
   type PathGates,
-} from './gates.ts'
-import { removeWorktree } from './git.ts'
-import { releaseOnceStopped } from './labels.ts'
-import { isWithin } from './paths.ts'
-import { now } from './platform.ts'
+} from '../gates.ts'
+import { removeWorktree } from '../git.ts'
+import { releaseOnceStopped } from '../labels.ts'
+import { isWithin } from '../paths.ts'
+import { now } from '../platform.ts'
 import {
   deleteReservation,
   getReservation,
@@ -34,7 +34,7 @@ import {
   unfinishedAllocations,
   type ReleaseOperationRecord,
   type ReservationRecord,
-} from './records.ts'
+} from '../records.ts'
 import {
   assessTaskAtClose,
   assessWorkspaceAsync,
@@ -43,8 +43,8 @@ import {
   type Assessed,
   type AssessmentContext,
   type EvidenceReaders,
-} from './release-assessment.ts'
-import { rows, textField, transaction } from './sqlite.ts'
+} from './assessment.ts'
+import { rows, textField, transaction } from '../sqlite.ts'
 import {
   CHECKOUT_FREED_WITHOUT_CHANGES,
   gitWorktreeRemovalText,
@@ -57,7 +57,7 @@ import {
   saveOperationTx,
   WORKTREE_AND_GIT_REGISTRATION_REMOVED,
   worktreeRemovedText,
-} from './worktree-disposal.ts'
+} from './disposal.ts'
 
 export interface SweepInput {
   readonly repositoryId: WorkspaceId

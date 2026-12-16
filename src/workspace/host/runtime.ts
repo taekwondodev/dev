@@ -5,8 +5,8 @@ import * as Exit from 'effect/Exit'
 import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import type { AgentSessionRuntime, SessionManager } from '@earendil-works/pi-coding-agent'
-import { errorText } from '../core/error-text.ts'
-import type { WorkspaceAttachment, WorkspaceError, WorkspaceSelection } from './domain.ts'
+import { errorText } from '../../core/error-text.ts'
+import type { WorkspaceAttachment, WorkspaceError, WorkspaceSelection } from '../domain.ts'
 import {
   changeOutcome,
   conversationFile,
@@ -31,8 +31,8 @@ import {
   type ReplacementIntent,
   type RuntimeWorkspace,
   type WorkspaceHostError,
-} from './host-state.ts'
-import { notDoneWhileBlocked } from './model-text.ts'
+} from './state.ts'
+import { notDoneWhileBlocked } from '../model-text.ts'
 
 export interface HostRuntimeDeps {
   readonly settleNativeWrites: Effect.Effect<void>

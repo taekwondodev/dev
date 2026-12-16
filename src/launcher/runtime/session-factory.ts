@@ -11,26 +11,26 @@ import type {
   LoadExtensionsResult,
   ProjectTrustContext,
 } from '@earendil-works/pi-coding-agent'
-import { loadPiProjectTrustResolver } from '../core/pi-internals.ts'
-import type { PiApi } from '../core/pi-runtime.ts'
-import type { LeadProgramStatus } from '../core/program-status.ts'
-import type { TerminalModuleSource } from '../core/terminal-module.ts'
-import type { WebReader } from '../web/index.ts'
-import type { WorkspaceAttachment } from '../workspace/domain.ts'
-import type { UnboundHost, WorkspaceHost, WorkspaceLifecycle } from '../workspace/index.ts'
-import { fromPromise, fromSync, LauncherError, toLauncherError } from './launch-cli.ts'
-import { globalPiAuthPath, gitRoot } from './preferences.ts'
+import { loadPiProjectTrustResolver } from '../../core/pi-internals.ts'
+import type { PiApi } from '../../core/pi-runtime.ts'
+import type { LeadProgramStatus } from '../../core/program-status.ts'
+import type { TerminalModuleSource } from '../../core/terminal-module.ts'
+import type { WebReader } from '../../web/index.ts'
+import type { WorkspaceAttachment } from '../../workspace/domain.ts'
+import type { UnboundHost, WorkspaceHost, WorkspaceLifecycle } from '../../workspace/index.ts'
+import { fromPromise, fromSync, LauncherError, toLauncherError } from './cli.ts'
+import { globalPiAuthPath, gitRoot } from '../preferences.ts'
 import {
   composeResources,
   prioritizeSkills,
   resourceSummary,
   type ComposedResources,
   type Profile,
-} from './profiles.ts'
-import { resolveRepositoryTrust, withRepositoryTrust } from './project-trust.ts'
+} from '../profiles.ts'
+import { resolveRepositoryTrust, withRepositoryTrust } from '../project-trust.ts'
 import { createProviderExtensionForwarder } from './provider-forwarder.ts'
-import type { createSessionGuard } from './session-guard.ts'
-import type * as LauncherSessionModules from './session-modules.ts'
+import type { createSessionGuard } from '../session-guard.ts'
+import type * as LauncherSessionModules from '../session-modules.ts'
 
 export type RuntimeFactory = Parameters<PiApi['createAgentSessionRuntime']>[0]
 export type RuntimeFactoryOptions = Parameters<RuntimeFactory>[0]
@@ -291,14 +291,14 @@ export const makeLazyWebReader = Effect.fnUntraced(function* (
   const browserRenderer = yield* Effect.cached(
     Effect.gen(function* () {
       const { makeSessionRenderer } = yield* Effect.promise(
-        () => import('../web/session-renderer.ts')
+        () => import('../../web/session-renderer.ts')
       )
       return yield* Scope.provide(readerScope)(makeSessionRenderer({ dataHome }))
     })
   )
   const reader = yield* Effect.cached(
     Effect.gen(function* () {
-      const { makeWebReader } = yield* Effect.promise(() => import('../web/reader.ts'))
+      const { makeWebReader } = yield* Effect.promise(() => import('../../web/reader.ts'))
       return yield* Scope.provide(readerScope)(
         makeWebReader({
           renderer: {
@@ -422,7 +422,10 @@ const createRuntime = Effect.fnUntraced(function* (
           : Effect.succeed(launched.modelRuntime)),
       sessionModules:
         launched?.sessionModules === undefined
-          ? fromPromise('Cannot load session runtime modules', () => import('./session-modules.ts'))
+          ? fromPromise(
+              'Cannot load session runtime modules',
+              () => import('../session-modules.ts')
+            )
           : Effect.succeed(launched.sessionModules),
     },
     { concurrency: 'unbounded' }

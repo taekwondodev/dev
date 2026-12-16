@@ -24,8 +24,8 @@ import type {
   SessionManager,
   WriteOperations,
 } from '@earendil-works/pi-coding-agent'
-import { errorText, hasErrorCode } from '../core/error-text.ts'
-import type { WorkspaceCommandResult } from './command.ts'
+import { errorText, hasErrorCode } from '../../core/error-text.ts'
+import type { WorkspaceCommandResult } from '../command.ts'
 import {
   RepositoryRoot,
   WorkspaceError,
@@ -37,7 +37,7 @@ import {
   type WorkspaceHandoff,
   type WorkspaceLifecycle,
   type WorkspaceSelection,
-} from './domain.ts'
+} from '../domain.ts'
 import {
   blockedAccess,
   notDoneWhileBlocked,
@@ -47,8 +47,8 @@ import {
   type BlockedConversation,
   type RefusalDetails,
   type SwitchRequest,
-} from './model-text.ts'
-import { canonicalConversationFile } from './paths.ts'
+} from '../model-text.ts'
+import { canonicalConversationFile } from '../paths.ts'
 
 export type ReplacedSessionContext = Parameters<
   NonNullable<NonNullable<Parameters<AgentSessionRuntime['switchSession']>[1]>['withSession']>
@@ -414,7 +414,7 @@ export interface HostState {
   readonly openSessionManager: WorkspaceHostOptions['openSessionManager']
   readonly runPromise: <A, E>(effect: Effect.Effect<A, E>) => Promise<A>
   readonly runDeferred: (effect: Effect.Effect<void>) => Fiber.Fiber<void>
-  readonly loadCommand: Effect.Effect<typeof import('./command.ts')>
+  readonly loadCommand: Effect.Effect<typeof import('../command.ts')>
   activeAttachment: WorkspaceAttachment
   activeConversation: BoundConversation
   activeManager: SessionManager | undefined
@@ -461,8 +461,8 @@ export interface HostState {
 export const makeHostState = Effect.fnUntraced(function* (
   options: WorkspaceHostOptions
 ): Effect.fn.Return<HostState, never, Scope.Scope | RepositoryRoot> {
-  let commandModule: Promise<typeof import('./command.ts')> | undefined
-  const loadCommand = Effect.promise(() => (commandModule ??= import('./command.ts')))
+  let commandModule: Promise<typeof import('../command.ts')> | undefined
+  const loadCommand = Effect.promise(() => (commandModule ??= import('../command.ts')))
   const authority = options.lifecycle
   const repositoryRoot = yield* RepositoryRoot
   const runPromise = Effect.runPromiseWith(yield* Effect.context<never>())

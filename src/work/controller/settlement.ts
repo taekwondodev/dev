@@ -6,12 +6,12 @@ import * as Option from 'effect/Option'
 import * as Queue from 'effect/Queue'
 import * as Result from 'effect/Result'
 import * as Schema from 'effect/Schema'
-import { errorText } from '../core/error-text.ts'
-import { observeFamily, readOwnedFamily, transientRetry } from '../core/process-family.ts'
-import { WorkspaceProcessSchema } from '../workspace/domain.ts'
+import { errorText } from '../../core/error-text.ts'
+import { observeFamily, readOwnedFamily, transientRetry } from '../../core/process-family.ts'
+import { WorkspaceProcessSchema } from '../../workspace/domain.ts'
 import { changedArtifact, readArtifactStateUncached } from './artifacts.ts'
-import { sameLive } from './child-activity.ts'
-import { quotaExhausted } from './dispatch.ts'
+import { sameLive } from '../child-activity.ts'
+import { quotaExhausted } from '../dispatch.ts'
 import {
   WorkError,
   WorkPersistenceError,
@@ -19,7 +19,7 @@ import {
   type AttemptView,
   type ChildLive,
   type WorkFailure,
-} from './domain.ts'
+} from '../domain.ts'
 import {
   agentProcessSignature,
   finalWorkspaceFact,
@@ -29,9 +29,9 @@ import {
   toView,
   type ControllerContext,
   type Job,
-} from './job-state.ts'
-import type { ProcessObservation } from './lifecycle.ts'
-import type { ChildMessage } from './protocol.ts'
+} from './state.ts'
+import type { ProcessObservation } from '../lifecycle.ts'
+import type { ChildMessage } from '../protocol.ts'
 
 const PROGRESS_PERSIST_INTERVAL_MS = 10_000
 const EXIT_POLL_STEPS_MS = [15, 25, 50, 100, 200, 500] as const

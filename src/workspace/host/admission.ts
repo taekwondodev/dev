@@ -10,13 +10,13 @@ import type {
   ToolCallEventResult,
   UserBashEventResult,
 } from '@earendil-works/pi-coding-agent'
-import { errorText, hasErrorCode } from '../core/error-text.ts'
+import { errorText, hasErrorCode } from '../../core/error-text.ts'
 import {
   isIntegratedCodemode,
   isIntegratedReader,
   isIntegratedWork,
   isIntegratedWorkspace,
-} from '../core/integrated-tools.ts'
+} from '../../core/integrated-tools.ts'
 import {
   scopedGrantOf,
   WorkspaceError,
@@ -28,7 +28,7 @@ import {
   type WorkspaceGrant,
   type WorkspaceHandoff,
   type WriteOperation,
-} from './domain.ts'
+} from '../domain.ts'
 import {
   hostFailure,
   notify,
@@ -40,17 +40,17 @@ import {
   type HostToolInfo,
   type PendingTransition,
   type RefusedAdmission,
-} from './host-state.ts'
+} from './state.ts'
 import {
   blockedByMismatch,
   SWITCH_REQUESTED,
   switchNotRequested,
   type RefusalDetails,
   type SwitchRequest,
-} from './model-text.ts'
-import type { NativeWrites } from './native-write.ts'
-import { classifyWriteDestination, decodeWriteOperand, isWithin } from './paths.ts'
-import { leadShellExecution, type makeWorkspaceShell, type WorkspaceShell } from './shell.ts'
+} from '../model-text.ts'
+import type { NativeWrites } from '../native-write.ts'
+import { classifyWriteDestination, decodeWriteOperand, isWithin } from '../paths.ts'
+import { leadShellExecution, type makeWorkspaceShell, type WorkspaceShell } from '../shell.ts'
 
 export type ToolEffect =
   | 'read'

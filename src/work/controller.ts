@@ -22,7 +22,11 @@ import {
 } from '../workspace/domain.ts'
 import { SWITCH_REQUESTED, switchNotRequested } from '../workspace/model-text.ts'
 import { assertNonAdministrativePath, isWithin } from '../workspace/paths.ts'
-import { changedArtifact, makeStartArtifactReader, readArtifactStateUncached } from './artifacts.ts'
+import {
+  changedArtifact,
+  makeStartArtifactReader,
+  readArtifactStateUncached,
+} from './controller/artifacts.ts'
 import { readDispatch, resolveDispatch } from './dispatch.ts'
 import {
   asAttemptId,
@@ -49,8 +53,8 @@ import {
   type WorkOwnerService,
   type WorkSnapshot,
 } from './domain.ts'
-import { makeJobLauncher } from './job-launch.ts'
-import { makeJobSettlement } from './job-settlement.ts'
+import { makeJobLauncher } from './controller/launch.ts'
+import { makeJobSettlement } from './controller/settlement.ts'
 import {
   launchCancelledReason,
   makeControllerState,
@@ -59,13 +63,13 @@ import {
   type Job,
   type ProcessEvent,
   type WorkOwnerOptions,
-} from './job-state.ts'
+} from './controller/state.ts'
 import { makeAttemptLifecycle, RUN_REVISION_LIMIT_REACHED } from './lifecycle.ts'
 import type { QuietSnapshot } from './quiet.ts'
 import { compactText, WorkStore, workStoreLayer } from './store.ts'
 
 export { BACKGROUND_WORK_CLOSED, WorkOwner } from './domain.ts'
-export { isBoundWorkspace, type WorkOwnerOptions, type WorkWorkspace } from './job-state.ts'
+export { isBoundWorkspace, type WorkOwnerOptions, type WorkWorkspace } from './controller/state.ts'
 
 const requiredString = (value: string, name: string): string => {
   if (!value.trim()) throw new Error(`${name} is required`)

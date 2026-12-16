@@ -87,8 +87,8 @@ export const EFFECT_BOUNDARY_ALLOWLIST = new Map<string, ReadonlySet<string>>([
     'node:child_process',
     new Set([
       'src/launcher/cleanup-launch.ts',
-      'src/work/artifacts.ts',
-      'src/work/job-launch.ts',
+      'src/work/controller/artifacts.ts',
+      'src/work/controller/launch.ts',
       'src/work/pi-child.ts',
       'src/launcher/preferences.ts',
       'src/launcher/update-check.ts',
@@ -103,8 +103,8 @@ export const EFFECT_BOUNDARY_ALLOWLIST = new Map<string, ReadonlySet<string>>([
     'child_process',
     new Set([
       'src/launcher/cleanup-launch.ts',
-      'src/work/artifacts.ts',
-      'src/work/job-launch.ts',
+      'src/work/controller/artifacts.ts',
+      'src/work/controller/launch.ts',
       'src/work/pi-child.ts',
       'src/launcher/preferences.ts',
       'src/launcher/update-check.ts',

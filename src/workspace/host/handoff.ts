@@ -6,14 +6,14 @@ import * as Predicate from 'effect/Predicate'
 import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent'
-import { errorText } from '../core/error-text.ts'
-import { authorityPaths, taskArtifactsPath } from './authority-root.ts'
+import { errorText } from '../../core/error-text.ts'
+import { authorityPaths, taskArtifactsPath } from '../authority-root.ts'
 import type {
   WorkspaceAttachment,
   WorkspaceBinding,
   WorkspaceGrant,
   WorkspaceHandoff,
-} from './domain.ts'
+} from '../domain.ts'
 import {
   fromPi,
   hostFailure,
@@ -30,9 +30,9 @@ import {
   type HostState,
   type PendingTransition,
   type ReplacedSessionContext,
-} from './host-state.ts'
-import { HANDOFF_MESSAGE, type SwitchDetails, type SwitchRequest } from './model-text.ts'
-import { privateDirectory } from './platform.ts'
+} from './state.ts'
+import { HANDOFF_MESSAGE, type SwitchDetails, type SwitchRequest } from '../model-text.ts'
+import { privateDirectory } from '../platform.ts'
 
 const cancelledSiblingsNotice =
   'Other calls of that batch reporting "Operation aborted" or "No result provided" were cancelled before running and may be issued again if still needed.'

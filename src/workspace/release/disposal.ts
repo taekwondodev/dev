@@ -14,15 +14,15 @@ import type { DatabaseSync } from 'node:sqlite'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
-import { errorText, hasErrorCode } from '../core/error-text.ts'
-import { gitdirPointer } from '../core/git-env.ts'
-import { native } from '../core/native.ts'
-import { inDb, taskWorkspaces, type WorkspaceAuthority } from './authority.ts'
-import { taskArtifactsPath } from './authority-root.ts'
-import { requireReview, WorkspaceId, type TaskArtifactsResult } from './domain.ts'
-import { registeredWorktrees, removeWorktree, type GitResult } from './git.ts'
-import { isWithin } from './paths.ts'
-import { lstatIfExists } from './platform.ts'
+import { errorText, hasErrorCode } from '../../core/error-text.ts'
+import { gitdirPointer } from '../../core/git-env.ts'
+import { native } from '../../core/native.ts'
+import { inDb, taskWorkspaces, type WorkspaceAuthority } from '../authority.ts'
+import { taskArtifactsPath } from '../authority-root.ts'
+import { requireReview, WorkspaceId, type TaskArtifactsResult } from '../domain.ts'
+import { registeredWorktrees, removeWorktree, type GitResult } from '../git.ts'
+import { isWithin } from '../paths.ts'
+import { lstatIfExists } from '../platform.ts'
 import {
   getWorkspace,
   saveOperation,
@@ -30,8 +30,8 @@ import {
   type AllocationOperationRecord,
   type ReleaseOperationRecord,
   type WorkspaceRecord,
-} from './records.ts'
-import { rows, textField, transaction } from './sqlite.ts'
+} from '../records.ts'
+import { rows, textField, transaction } from '../sqlite.ts'
 
 export type Absence = 'present' | 'absent' | { readonly inaccessible: string }
 

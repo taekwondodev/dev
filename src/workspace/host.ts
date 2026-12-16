@@ -22,9 +22,9 @@ import {
   makePendingShellQueue,
   makeShellAuthorizer,
   resolveToolEffect,
-} from './host-admission.ts'
-import { makeHostHandoff } from './host-handoff.ts'
-import { makeHostRuntime } from './host-runtime.ts'
+} from './host/admission.ts'
+import { makeHostHandoff } from './host/handoff.ts'
+import { makeHostRuntime } from './host/runtime.ts'
 import {
   CONVERSATION_NOT_SWITCHED,
   display,
@@ -33,7 +33,7 @@ import {
   piCall,
   type WorkspaceHost,
   type WorkspaceHostOptions,
-} from './host-state.ts'
+} from './host/state.ts'
 import { notDoneWhileBlocked } from './model-text.ts'
 import { makeNativeWrites } from './native-write.ts'
 import { makeWorkspaceShell } from './shell.ts'
@@ -47,7 +47,7 @@ export {
   type RuntimeWorkspace,
   type WorkspaceHost,
   type WorkspaceHostOptions,
-} from './host-state.ts'
+} from './host/state.ts'
 
 const alreadyWorksFor = (taskId: WorkspaceId, binding: WorkspaceBinding): string =>
   `This conversation already works for task ${taskId} in ${binding.cwd}.`

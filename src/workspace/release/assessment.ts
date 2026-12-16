@@ -1,7 +1,7 @@
 import { availableParallelism } from 'node:os'
 import type { DatabaseSync } from 'node:sqlite'
-import { errorText } from '../core/error-text.ts'
-import { inDb, taskWorkspaces, validateWorkspace, type WorkspaceAuthority } from './authority.ts'
+import { errorText } from '../../core/error-text.ts'
+import { inDb, taskWorkspaces, validateWorkspace, type WorkspaceAuthority } from '../authority.ts'
 import {
   clear,
   decideCompletion,
@@ -13,7 +13,7 @@ import {
   type CompletionFacts,
   type IntegrationFacts,
   type Residue,
-} from './completion.ts'
+} from '../completion.ts'
 import type {
   AllocationReason,
   CompletionVerdict,
@@ -23,7 +23,7 @@ import type {
   TaskTarget,
   WorkspaceAssessment,
   WorkspaceId,
-} from './domain.ts'
+} from '../domain.ts'
 import {
   createGitObservationCache,
   deriveTarget,
@@ -39,17 +39,17 @@ import {
   type Inventory,
   type InventoryVerdict,
   type Siblings,
-} from './evidence.ts'
-import { conversationIdentity, conversationPresent } from './gates.ts'
-import { ancestry, ancestryAsync, symbolicBranch, type GitWorkspace } from './git.ts'
-import { abandonedUseIds, sampledPaths } from './inspect.ts'
+} from '../evidence.ts'
+import { conversationIdentity, conversationPresent } from '../gates.ts'
+import { ancestry, ancestryAsync, symbolicBranch, type GitWorkspace } from '../git.ts'
+import { abandonedUseIds, sampledPaths } from '../inspect.ts'
 import {
   checkoutUseStage,
   executionLabel,
   instruction,
   pendingStage,
   releaseNext,
-} from './labels.ts'
+} from '../labels.ts'
 import {
   confirmedReleases,
   getBindingRows,
@@ -64,8 +64,8 @@ import {
   type ReservationRecord,
   type UseRecord,
   type WorkspaceRecord,
-} from './records.ts'
-import { observeAbsence } from './worktree-disposal.ts'
+} from '../records.ts'
+import { observeAbsence } from './disposal.ts'
 
 export interface EvidenceReaders {
   readonly github: GitHubReader

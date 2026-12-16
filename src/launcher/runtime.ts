@@ -38,7 +38,7 @@ import {
   toLauncherError,
   usageError,
   type LauncherDependencies,
-} from './launch-cli.ts'
+} from './runtime/cli.ts'
 import {
   CANNOT_PREPARE_SESSION_DIRECTORY,
   CANNOT_RESOLVE_PROFILE_SELECTION,
@@ -64,22 +64,22 @@ import {
   makeRuntimeFactory,
   modeFromSession,
   profileFromSession,
-} from './session-factory.ts'
+} from './runtime/session-factory.ts'
 import { createSessionGuard } from './session-guard.ts'
-import { runSessionLifecycle } from './session-lifecycle.ts'
+import { runSessionLifecycle } from './runtime/session-lifecycle.ts'
 
-export { LauncherError } from './launch-cli.ts'
+export { LauncherError } from './runtime/cli.ts'
 export {
   createProviderExtensionForwarder,
   type ProviderExtensionForwarder,
-} from './provider-forwarder.ts'
+} from './runtime/provider-forwarder.ts'
 export {
   checkNonGitResumeTarget,
   interactiveStartup,
   makeRuntimeFactory,
   type LaunchResources,
   type RuntimeParts,
-} from './session-factory.ts'
+} from './runtime/session-factory.ts'
 
 const run = Effect.fnUntraced(function* (
   argv: readonly string[],

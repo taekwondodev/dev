@@ -12,7 +12,7 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { closeSync, createWriteStream, openSync, type WriteStream } from 'node:fs'
 import { join } from 'node:path'
 import type { Writable } from 'node:stream'
-import { errorText } from '../core/error-text.ts'
+import { errorText } from '../../core/error-text.ts'
 import {
   inspectFamily,
   processGate,
@@ -20,8 +20,8 @@ import {
   processInfo,
   type ObservedProcess,
   type ProcessFamilyInspection,
-} from '../core/process-family.ts'
-import { WorkspaceProcessSchema } from '../workspace/domain.ts'
+} from '../../core/process-family.ts'
+import { WorkspaceProcessSchema } from '../../workspace/domain.ts'
 import {
   WorkError,
   type AttemptId,
@@ -29,18 +29,18 @@ import {
   type GenerationId,
   type StartRequest,
   type WorkFailure,
-} from './domain.ts'
-import type { JobSettlement } from './job-settlement.ts'
+} from '../domain.ts'
+import type { JobSettlement } from './settlement.ts'
 import {
   hasProcessExitEvidence,
   launchCancelledReason,
   toFailure,
   type ControllerContext,
   type Job,
-} from './job-state.ts'
-import type { ProcessObservation } from './lifecycle.ts'
-import { makeChildProcessTracker, runPiChild, type ChildLogSink } from './pi-child.ts'
-import type { ChildMessage } from './protocol.ts'
+} from './state.ts'
+import type { ProcessObservation } from '../lifecycle.ts'
+import { makeChildProcessTracker, runPiChild, type ChildLogSink } from '../pi-child.ts'
+import type { ChildMessage } from '../protocol.ts'
 import {
   extractRedirectTargets,
   makeActivityTracker,
@@ -50,7 +50,7 @@ import {
   watchQuiet,
   type QuietSnapshot,
   type StaticCandidate,
-} from './quiet.ts'
+} from '../quiet.ts'
 
 const decodeWorkspaceProcess = Schema.decodeEffect(WorkspaceProcessSchema)
 

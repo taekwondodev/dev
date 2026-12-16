@@ -4,12 +4,12 @@ import { join, parse, resolve } from 'node:path'
 import * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
 import type * as Scope from 'effect/Scope'
-import { displayPath } from '../core/display-text.ts'
-import { errorText } from '../core/error-text.ts'
-import { CANNOT_RESOLVE_PI_RELEASE, resolvePiPackage } from '../core/pi-runtime.ts'
-import type { WorkspaceLifecycle } from '../workspace/index.ts'
-import type { CoordinationOptions } from '../workspace/runtime-coordination.ts'
-import { helpText, type PersonalPaths } from './cli.ts'
+import { displayPath } from '../../core/display-text.ts'
+import { errorText } from '../../core/error-text.ts'
+import { CANNOT_RESOLVE_PI_RELEASE, resolvePiPackage } from '../../core/pi-runtime.ts'
+import type { WorkspaceLifecycle } from '../../workspace/index.ts'
+import type { CoordinationOptions } from '../../workspace/runtime-coordination.ts'
+import { helpText, type PersonalPaths } from '../cli.ts'
 import {
   CANNOT_RESOLVE_DATA_HOME,
   defaultDataHome,
@@ -18,13 +18,13 @@ import {
   inspectGitRoot,
   saveSelection,
   type GitRootIdentity,
-} from './preferences.ts'
+} from '../preferences.ts'
 import {
   CANNOT_COMPOSE_PROFILE_RESOURCES,
   composeResources,
   resourceSummary,
   type ProfileCatalog,
-} from './profiles.ts'
+} from '../profiles.ts'
 
 export class LauncherError extends Schema.TaggedError<
   LauncherError,
@@ -243,7 +243,7 @@ export const launchDirectory = Effect.fnUntraced(function* (
   const willOpenPicker = interactive && (allowNonGit || allowInitialize)
   const [picker, preloadedRoot] = yield* Effect.all(
     [
-      fromPromise('Cannot load repository picker module', () => import('./repository-picker.ts')),
+      fromPromise('Cannot load repository picker module', () => import('../repository-picker.ts')),
       willOpenPicker
         ? resolvePiPackage.pipe(
             Effect.map(info => info.root),
@@ -323,7 +323,7 @@ export const runWorkspaceSubcommand = Effect.fnUntraced(function* (
 ) {
   const workspaceCommand = yield* fromPromise(
     'Cannot load checkout command module',
-    () => import('../workspace/command.ts')
+    () => import('../../workspace/command.ts')
   )
   const command = yield* workspaceCommand.parseWorkspaceCommand(options.workspaceArgs)
   if (
@@ -366,7 +366,7 @@ export const runWorkspaceSubcommand = Effect.fnUntraced(function* (
   }
   const { terminalPreExistingRelease, terminalRelease } = yield* fromPromise(
     'Cannot load release command module',
-    () => import('./subcommands.ts')
+    () => import('../subcommands.ts')
   )
   process.exitCode =
     command.kind === 'release'
@@ -400,7 +400,7 @@ export const runBrowserSubcommand = Effect.fnUntraced(function* (
   }
   const { browserCommand } = yield* fromPromise(
     'Cannot load browser command module',
-    () => import('./subcommands.ts')
+    () => import('../subcommands.ts')
   )
   process.exitCode = yield* browserCommand(
     options.browserArgs,
@@ -470,7 +470,7 @@ export const printDiagnostics = Effect.fnUntraced(function* (input: {
       ),
       dispatch: fromPromise(
         'Cannot load dispatch configuration module',
-        () => import('../work/dispatch.ts')
+        () => import('../../work/dispatch.ts')
       ).pipe(
         Effect.flatMap(({ readDispatch }) =>
           readDispatch.pipe(
