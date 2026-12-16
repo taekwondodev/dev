@@ -120,6 +120,24 @@ const SessionModeSchema = Schema.Struct({
   mode: Schema.Literal('non-git'),
 })
 
+const SessionFileHeaderSchema = Schema.fromJsonString(
+  Schema.Struct({
+    type: Schema.Literal('session'),
+    cwd: Schema.NonEmptyString,
+  })
+)
+
+const SessionCustomEntrySchema = Schema.fromJsonString(
+  Schema.Struct({
+    type: Schema.Literal('custom'),
+    customType: Schema.String,
+    data: Schema.Unknown,
+  })
+)
+
+const NON_GIT_SWITCH_REFUSAL =
+  'Quit and reopen dev inside that repository to resume a Git-repository conversation.'
+
 const toLauncherError = (error: unknown, operation: string): LauncherError =>
   error instanceof LauncherError
     ? error
@@ -242,6 +260,46 @@ const modeFromSession = (sessions: SessionManager): 'non-git' | undefined => {
   return Option.getOrUndefined(Schema.decodeUnknownOption(SessionModeSchema)(entry.data))?.mode
 }
 
+export const checkNonGitResumeTarget = Effect.fnUntraced(function* (
+  targetSessionFile: string,
+  rootOf: (cwd: string) => Effect.Effect<string | undefined>
+): Effect.fn.Return<string | undefined, never, FileSystem.FileSystem> {
+  const fs = yield* FileSystem.FileSystem
+  const text = yield* fs.readFileString(targetSessionFile).pipe(Effect.option)
+  if (Option.isNone(text))
+    return 'Cannot inspect that conversation before switching; nothing changed.'
+  const lines = text.value.split(/\r?\n/)
+  const firstLine = lines[0] ?? ''
+  const header = Schema.decodeOption(SessionFileHeaderSchema)(firstLine)
+  if (Option.isNone(header))
+    return 'Cannot inspect that conversation before switching; nothing changed.'
+  const headerCwd = header.value.cwd
+  if ((yield* rootOf(headerCwd)) !== undefined) return NON_GIT_SWITCH_REFUSAL
+  let hasProfile = false
+  let nonGitMode = false
+  for (let index = 1; index < lines.length; index += 1) {
+    const line = lines[index]
+    if (line === undefined || line.length === 0) continue
+    const entry = Schema.decodeOption(SessionCustomEntrySchema)(line)
+    if (Option.isNone(entry)) continue
+    if (entry.value.customType === 'dev/profile') {
+      if (Option.isSome(Schema.decodeUnknownOption(SessionProfileSchema)(entry.value.data)))
+        hasProfile = true
+    } else if (entry.value.customType === 'dev/mode') {
+      nonGitMode = Option.isSome(Schema.decodeUnknownOption(SessionModeSchema)(entry.value.data))
+    }
+  }
+  if (hasProfile && !nonGitMode) return NON_GIT_SWITCH_REFUSAL
+  if (!hasProfile) {
+    const isDir = yield* fs.stat(headerCwd).pipe(
+      Effect.map(info => info.type === 'Directory'),
+      Effect.orElseSucceed(() => false)
+    )
+    if (!isDir) return NON_GIT_SWITCH_REFUSAL
+  }
+  return undefined
+})
+
 const validateDiagnostics = (
   services: AgentSessionServices,
   profile: Profile,
@@ -292,9 +350,11 @@ export type RuntimeParts = {
       readonly workspaceHost: WorkspaceHost
       readonly lifecycle: WorkspaceLifecycle
       readonly unboundHost?: undefined
+      readonly authorityRoot?: undefined
     }
   | {
       readonly unboundHost: UnboundHost
+      readonly authorityRoot?: string
       readonly workspaceHost?: undefined
       readonly lifecycle?: undefined
     }
@@ -606,10 +666,15 @@ const createRuntime = Effect.fnUntraced(function* (
   if (host.kind === 'unbound') {
     ;({ sessionManager } = runtimeOptions)
     cwd = sessionManager.getCwd() || runtimeOptions.cwd
-    if ((yield* gitRoot(cwd)) !== undefined)
+    const headerCwd = sessionManager.getHeader()?.cwd
+    const gitTarget =
+      (yield* gitRoot(cwd)) !== undefined ||
+      (headerCwd !== undefined && (yield* gitRoot(headerCwd)) !== undefined) ||
+      (profileFromSession(sessionManager) !== undefined &&
+        modeFromSession(sessionManager) !== 'non-git')
+    if (gitTarget)
       return yield* new LauncherError({
-        message:
-          'Quit and reopen dev inside that repository to resume a Git-repository conversation.',
+        message: NON_GIT_SWITCH_REFUSAL,
       })
   } else {
     const prepared = yield* host.workspaceHost
@@ -721,7 +786,10 @@ const createRuntime = Effect.fnUntraced(function* (
               attachment,
               requestHandoff: bound.workspaceHost.requestHandoff,
             }
-          : { kind: 'unbound' },
+          : {
+              kind: 'unbound',
+              ...(parts.authorityRoot === undefined ? {} : { authorityRoot: parts.authorityRoot }),
+            },
       isWorkspaceParked: bound === undefined ? () => false : bound.workspaceHost.isParked,
       workspaceBlockedAccess:
         bound === undefined ? didNotRun => didNotRun : bound.workspaceHost.blockedAccess,
@@ -1031,7 +1099,8 @@ const write = (text: string, stream: NodeJS.WriteStream = process.stdout): Effec
 
 const launchDirectory = Effect.fnUntraced(function* (
   options: LaunchOptions,
-  rootOf: (cwd: string) => Effect.Effect<string | undefined>
+  rootOf: (cwd: string) => Effect.Effect<string | undefined>,
+  authorityRoot?: string
 ) {
   if (
     options.resume !== undefined ||
@@ -1061,9 +1130,16 @@ const launchDirectory = Effect.fnUntraced(function* (
   const allowInitialize = interactive && !isHome && !isRoot
   const sessionsPath = join(dataHome, 'sessions')
   const repositories = isHome
-    ? yield* picker.findRecentRepositories(options.cwd, sessionsPath)
+    ? yield* picker.findRecentRepositories(options.cwd, sessionsPath, authorityRoot)
     : yield* picker.findRepositories(options.cwd, sessionsPath)
-  if (!interactive || (repositories.length === 0 && !allowNonGit && !allowInitialize))
+  if (!interactive)
+    return yield* new LauncherError({
+      message:
+        repositories.length === 0
+          ? `${displayPath(options.cwd)} is not a Git repository and contains none. Run dev inside a repository or pass --cwd PATH.`
+          : `${displayPath(options.cwd)} is not a Git repository. Run dev inside a repository or pass --cwd PATH.`,
+    })
+  if (repositories.length === 0 && !allowNonGit && !allowInitialize)
     return yield* new LauncherError({
       message: `${displayPath(options.cwd)} is not a Git repository and contains none. Run dev inside a repository or pass --cwd PATH.`,
     })
@@ -1265,7 +1341,8 @@ const run = Effect.fnUntraced(function* (
   }
   const rootOf = (cwd: string): Effect.Effect<string | undefined> =>
     inspectCwd(cwd).pipe(Effect.map(info => info.root))
-  const launchCwd = yield* launchDirectory(options, rootOf)
+  const authorityRoot = dependencies.coordination?.namespacePath
+  const launchCwd = yield* launchDirectory(options, rootOf, authorityRoot)
   if (launchCwd === undefined) return
   const dataHome = options.dataHome ?? (yield* defaultDataHome)
   const { catalog, lease } = yield* Effect.all(
@@ -1576,7 +1653,14 @@ const run = Effect.fnUntraced(function* (
           message: 'Reopened Pi session changed conversation identity',
         })
     }
-    unboundHost = makeUnboundHost()
+    unboundHost = makeUnboundHost({
+      ...(authorityRoot === undefined ? {} : { authorityRoot }),
+      dataHome,
+      canResumeSession: targetSessionFile =>
+        checkNonGitResumeTarget(targetSessionFile, rootOf).pipe(
+          Effect.provideService(FileSystem.FileSystem, fs)
+        ),
+    })
   }
   const sameLaunchCwd = resolve(effectiveCwd) === resolve(launchCwd)
   const effectiveSelection = sameLaunchCwd
@@ -1630,7 +1714,19 @@ const run = Effect.fnUntraced(function* (
   const hostParts =
     workspaceHost !== undefined && workspaceLifecycle !== undefined
       ? { workspaceHost, lifecycle: workspaceLifecycle }
-      : { unboundHost: unboundHost ?? makeUnboundHost() }
+      : {
+          unboundHost:
+            unboundHost ??
+            makeUnboundHost({
+              ...(authorityRoot === undefined ? {} : { authorityRoot }),
+              dataHome,
+              canResumeSession: targetSessionFile =>
+                checkNonGitResumeTarget(targetSessionFile, rootOf).pipe(
+                  Effect.provideService(FileSystem.FileSystem, fs)
+                ),
+            }),
+          ...(authorityRoot === undefined ? {} : { authorityRoot }),
+        }
   const createRuntimeFactory = yield* makeRuntimeFactory(
     {
       api,
@@ -1673,7 +1769,10 @@ const run = Effect.fnUntraced(function* (
       )
     )
 
-  const activeClose = workspaceHost?.close ?? hostParts.unboundHost?.close ?? Effect.void
+  const activeClose =
+    hostParts.workspaceHost === undefined
+      ? hostParts.unboundHost.close
+      : hostParts.workspaceHost.close
   const sessionProgram = Effect.scoped(
     Effect.gen(function* () {
       yield* Effect.acquireRelease(Effect.void, () => activeClose.pipe(Effect.orDie))

@@ -19,7 +19,7 @@ export type CheckChildWorkspace = (
 
 export type ChildWorkspaceTarget =
   | { readonly kind: 'bound'; readonly grant: WorkspaceGrant }
-  | { readonly kind: 'unbound'; readonly cwd: string; readonly hasGit: boolean }
+  | { readonly kind: 'unbound'; readonly hasGit: boolean }
 
 export const childWorkspaceExtension =
   (

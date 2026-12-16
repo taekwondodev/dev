@@ -932,10 +932,9 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
   const { profile, workspace } = options
   const boundWorkspace = isBoundWorkspace(workspace) ? workspace : undefined
   const authorityRoot = resolve(
-    boundWorkspace?.lifecycle.root ??
-      (isBoundWorkspace(workspace)
-        ? defaultAuthorityRoot()
-        : (workspace.authorityRoot ?? defaultAuthorityRoot()))
+    isBoundWorkspace(workspace)
+      ? workspace.lifecycle.root
+      : (workspace.authorityRoot ?? defaultAuthorityRoot())
   )
   const assertUnboundCwd = Effect.fnUntraced(function* (
     candidate: string
@@ -1301,7 +1300,10 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       !record.artifactAtCompletion.unavailable &&
       !record.artifactAtCompletion.untracked
     const current = needsArtifact ? yield* readArtifactStateUncached(record.cwd) : undefined
-    const staleArtifact = changedArtifact(record.artifactAtCompletion, current)
+    const staleArtifact =
+      record.workspaceId === undefined && record.artifactAtCompletion === undefined
+        ? false
+        : changedArtifact(record.artifactAtCompletion, current)
     const streams: readonly LogRequest['stream'][] =
       record.kind === 'agent' ? ['result', 'stderr'] : ['stdout', 'stderr']
     const rawLogs = yield* store.readLogs(

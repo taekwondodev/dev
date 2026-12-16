@@ -1,3 +1,5 @@
+import { realpathSync } from 'node:fs'
+import { resolve } from 'node:path'
 import * as Effect from 'effect/Effect'
 import type {
   EditOperations,
@@ -9,13 +11,15 @@ import { errorText } from '../core/error-text.ts'
 import { defaultAuthorityRoot } from './authority-root.ts'
 import { WorkspaceError } from './domain.ts'
 import { makeNativeWrites } from './native-write.ts'
-import { classifyWriteDestination, decodeWriteOperand, type WriteScope } from './paths.ts'
+import { classifyWriteDestination, decodeWriteOperand, isWithin, type WriteScope } from './paths.ts'
 
 export const NON_GIT_SESSION_GUIDANCE =
   'This conversation started outside a Git repository. You can read files anywhere, edit non-Git files, read web pages, and run background commands or read-only delegated agents. Write and edit calls cannot modify files inside a Git repository; ask the user to open dev inside that repository when they want to change a repository.'
 
 export interface UnboundHostOptions {
   readonly authorityRoot?: string
+  readonly dataHome?: string
+  readonly canResumeSession?: (targetSessionFile: string) => Effect.Effect<string | undefined>
 }
 
 export interface UnboundHost {
@@ -27,11 +31,23 @@ export interface UnboundHost {
 
 const isNativeWriteTool = (toolName: string): boolean => toolName === 'write' || toolName === 'edit'
 
+const canonicalDirOrResolved = (path: string): string => {
+  const resolved = resolve(path)
+  try {
+    return realpathSync.native(resolved)
+  } catch {
+    return resolved
+  }
+}
+
 export const makeUnboundHost = (options: UnboundHostOptions = {}): UnboundHost => {
   const scope: WriteScope = {
     checkout: undefined,
     authorityRoot: options.authorityRoot ?? defaultAuthorityRoot(),
   }
+  const protectedDataHome =
+    options.dataHome === undefined ? undefined : canonicalDirOrResolved(options.dataHome)
+  const { canResumeSession } = options
   let closed = false
   const nativeWrites = makeNativeWrites({
     runPromise: Effect.runPromise,
@@ -77,6 +93,11 @@ export const makeUnboundHost = (options: UnboundHostOptions = {}): UnboundHost =
           block: true,
           reason: `Cannot write ${path}: only regular files outside Git repositories can be modified in this conversation. Nothing changed.`,
         }
+      if (protectedDataHome !== undefined && isWithin(protectedDataHome, destination.path))
+        return {
+          block: true,
+          reason: 'Dev private storage is not writable. Choose a file outside it. Nothing changed.',
+        }
       yield* nativeWrites
         .admit({
           toolCallId,
@@ -111,6 +132,19 @@ export const makeUnboundHost = (options: UnboundHostOptions = {}): UnboundHost =
         if (!nativeWrites.has(event.toolCallId)) return undefined
         return Effect.runPromise(nativeWrites.finish(event.toolCallId))
       })
+      api.on('session_before_switch', async (event, context) => {
+        if (
+          event.reason !== 'resume' ||
+          event.targetSessionFile === undefined ||
+          canResumeSession === undefined
+        )
+          return undefined
+        const refusal = await Effect.runPromise(canResumeSession(event.targetSessionFile))
+        if (refusal === undefined) return undefined
+        if (context.hasUI) context.ui.notify(refusal, 'warning')
+        return { cancel: true }
+      })
+      api.on('session_shutdown', () => Effect.runPromise(nativeWrites.settle))
     },
   }
 }

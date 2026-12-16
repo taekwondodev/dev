@@ -476,7 +476,15 @@ try {
       assert.ok(!continued.stderr.includes('authority opened'), continued.stderr)
 
       const resumed = await runLauncher(
-        ['--probe-runtime', '--resume', savedNonGitSession, '--data-home', nonGitData],
+        [
+          '--probe-runtime',
+          '--cwd',
+          repo,
+          '--resume',
+          savedNonGitSession,
+          '--data-home',
+          nonGitData,
+        ],
         { REPORT_OPEN: '1' }
       )
       assert.equal(resumed.code, 0, resumed.stderr)
@@ -496,9 +504,25 @@ try {
         { REPORT_OPEN: '1' }
       )
       assert.equal(taskOutside.code, 1, taskOutside.stderr)
-      assert.match(taskOutside.stderr, /is not a Git repository/)
+      assert.match(taskOutside.stderr, /is not a Git repository and contains none/)
       assert.ok(!taskOutside.stderr.includes('authority opened'), taskOutside.stderr)
       assert.ok(!existsSync(unusedTaskData), 'the data home was not created')
+
+      const taskParentOfRepos = await runLauncher(
+        [
+          '--task',
+          '00000000-0000-4000-8000-000000000001',
+          '--cwd',
+          sandbox,
+          '--data-home',
+          unusedTaskData,
+        ],
+        { REPORT_OPEN: '1' }
+      )
+      assert.equal(taskParentOfRepos.code, 1, taskParentOfRepos.stderr)
+      assert.match(taskParentOfRepos.stderr, /is not a Git repository\. Run dev inside/)
+      assert.ok(!taskParentOfRepos.stderr.includes('contains none'), taskParentOfRepos.stderr)
+      assert.ok(!taskParentOfRepos.stderr.includes('authority opened'), taskParentOfRepos.stderr)
     }
   )
   await claim(

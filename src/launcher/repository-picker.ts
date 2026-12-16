@@ -185,20 +185,15 @@ const repositoryAt = Effect.fnUntraced(function* (directory: string, name: strin
   })
 })
 
-export const findRepositories = Effect.fnUntraced(function* (
-  directory: string,
-  sessionsPath: string
-): Effect.fn.Return<readonly Repository[], never, FileSystem.FileSystem> {
-  const fs = yield* FileSystem.FileSystem
-  const names = yield* fs.readDirectory(directory).pipe(Effect.orElseSucceed(() => []))
-  const [found, uses] = yield* Effect.all(
-    [
-      Effect.forEach(names, name => repositoryAt(directory, name), { concurrency: 'unbounded' }),
-      sessionUses(sessionsPath),
-    ],
-    { concurrency: 2 }
-  )
-  return found
+const attachSessionUses = (
+  found: readonly Option.Option<{
+    readonly name: string
+    readonly path: string
+    readonly branch: string | undefined
+  }>[],
+  uses: readonly { readonly cwd: string; readonly at: number }[]
+): readonly Repository[] =>
+  found
     .flatMap(repository => Option.toArray(repository))
     .map(repository => {
       const times = uses
@@ -212,6 +207,24 @@ export const findRepositories = Effect.fnUntraced(function* (
       }
     })
     .toSorted((a, b) => (b.lastUsed ?? 0) - (a.lastUsed ?? 0) || a.name.localeCompare(b.name))
+
+const scanDirectRepositories = Effect.fnUntraced(function* (directory: string) {
+  const fs = yield* FileSystem.FileSystem
+  const names = yield* fs.readDirectory(directory).pipe(Effect.orElseSucceed(() => []))
+  return yield* Effect.forEach(names, name => repositoryAt(directory, name), {
+    concurrency: 'unbounded',
+  })
+})
+
+export const findRepositories = Effect.fnUntraced(function* (
+  directory: string,
+  sessionsPath: string
+): Effect.fn.Return<readonly Repository[], never, FileSystem.FileSystem> {
+  const [found, uses] = yield* Effect.all(
+    [scanDirectRepositories(directory), sessionUses(sessionsPath)],
+    { concurrency: 2 }
+  )
+  return attachSessionUses(found, uses)
 })
 
 const recentRepositoryRoot = (canonicalCwd: string, worktreesDir: string): string | undefined => {
@@ -230,14 +243,15 @@ export const findRecentRepositories = Effect.fnUntraced(function* (
   authorityRoot: string = defaultAuthorityRoot()
 ): Effect.fn.Return<readonly Repository[], never, FileSystem.FileSystem> {
   const fs = yield* FileSystem.FileSystem
-  const [direct, uses, canonicalAuthority] = yield* Effect.all(
+  const [foundDirect, uses, canonicalAuthority] = yield* Effect.all(
     [
-      findRepositories(directory, sessionsPath),
+      scanDirectRepositories(directory),
       sessionUses(sessionsPath),
       fs.realPath(authorityRoot).pipe(Effect.orElseSucceed(() => resolve(authorityRoot))),
     ],
     { concurrency: 'unbounded' }
   )
+  const direct = attachSessionUses(foundDirect, uses)
   const worktreesDir = join(canonicalAuthority, 'worktrees')
   const lastUsedByRoot = new Map<string, number>()
   const uniqueCwds = new Map<string, number>()

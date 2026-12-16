@@ -1344,6 +1344,20 @@ return JSON.stringify({
           waitOpts
         )
         assert.equal(roDone.status, 'completed', roDone.error)
+        assert.equal(roDone.staleArtifact, false)
+        assert.equal(procDone.staleArtifact, false)
+        assert.ok(
+          !roDone.resources?.tools.includes('git_inspect'),
+          `expected git_inspect omitted outside Git: ${JSON.stringify(roDone.resources?.tools)}`
+        )
+        assert.ok(
+          !childBrief({ access: 'read-only' }, false).includes('git_inspect'),
+          'childBrief omits git_inspect when outside Git'
+        )
+        assert.ok(
+          childBrief({ access: 'read-only' }, true).includes('git_inspect'),
+          'childBrief keeps git_inspect inside Git'
+        )
         assert.match(
           roDone.logs.find(log => log.stream === 'result')?.text ?? '',
           /read memo outside git/
@@ -1370,6 +1384,20 @@ return JSON.stringify({
                 owner.startProcess({
                   taskId: 'unbound-private',
                   cwd: unboundDataHome,
+                  command: 'pwd',
+                })
+              )
+            ),
+          /dev private storage/
+        )
+
+        await assert.rejects(
+          () =>
+            ownerRuntime.runPromise(
+              Effect.flatMap(WorkOwner, owner =>
+                owner.startProcess({
+                  taskId: 'unbound-authority',
+                  cwd: unboundAuthority,
                   command: 'pwd',
                 })
               )

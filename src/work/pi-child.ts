@@ -859,9 +859,15 @@ function assignedSkills(request: ChildRequest, skills: readonly Pi.Skill[]): Pi.
   )
 }
 
-export function childBrief(request: Pick<ChildRequest, 'access' | 'coordinate'>): string {
+export function childBrief(
+  request: Pick<ChildRequest, 'access' | 'coordinate'>,
+  includeGitInspect = true
+): string {
+  const readTools = includeGitInspect
+    ? READ_ONLY_CHILD_TOOLS
+    : READ_ONLY_CHILD_TOOLS.filter(name => name !== 'git_inspect')
   const inspection = [
-    ...READ_ONLY_CHILD_TOOLS,
+    ...readTools,
     READ_URL_TOOL,
     CODEMODE_TOOL,
     ...(request.coordinate === true ? ['work'] : []),
@@ -1396,6 +1402,7 @@ const acquireSession = Effect.fn('acquireSession')(function* (
   const applyShowingOutputLimit = host?.codemode?.showingOutputLimit ?? showingOutputLimit
   if (signal?.aborted) return yield* new ChildError({ message: RUN_CANCELLED })
   const providerExtensionsFor = host?.providerExtensions
+  const includeGitInspect = request.access === 'read-only' && projectGitRoot !== undefined
   const services = yield* Effect.tryPromise({
     try: () =>
       loaded.api.createAgentSessionServices({
@@ -1407,7 +1414,9 @@ const acquireSession = Effect.fn('acquireSession')(function* (
           noExtensions: true,
           noThemes: true,
           noPromptTemplates: true,
-          appendSystemPrompt: [resources.guidance, childBrief(request)].filter(Boolean),
+          appendSystemPrompt: [resources.guidance, childBrief(request, includeGitInspect)].filter(
+            Boolean
+          ),
           skillsOverride: base => {
             const prioritized = prioritizeSkills(
               {
@@ -1436,7 +1445,7 @@ const acquireSession = Effect.fn('acquireSession')(function* (
               name: 'dev:child-workspace',
               factory: childWorkspaceExtension(
                 request.workspace === undefined
-                  ? { kind: 'unbound', cwd: request.cwd, hasGit: projectGitRoot !== undefined }
+                  ? { kind: 'unbound', hasGit: projectGitRoot !== undefined }
                   : { kind: 'bound', grant: request.workspace },
                 request.authorityRoot,
                 nativeWrites,
@@ -1494,7 +1503,6 @@ const acquireSession = Effect.fn('acquireSession')(function* (
     )
     .pipe(Effect.mapError(toChildError))
   const tracker = processes ?? makeChildProcessTracker()
-  const includeGitInspect = request.access === 'read-only' && projectGitRoot !== undefined
   let accessTools: ReturnType<typeof loaded.api.defineTool>[]
   if (includeGitInspect) accessTools = [createReviewGitTool(request.cwd, logs, tracker)]
   else if (request.access === 'read-only') accessTools = []
