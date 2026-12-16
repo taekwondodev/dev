@@ -189,30 +189,6 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       .realPath(resolve(ctx.ownerCwd, cwd ?? ctx.ownerCwd))
       .pipe(Effect.mapError(cause => new WorkError({ message: errorText(cause), cause })))
 
-  let cancelManyRef: (ids: readonly AttemptId[], reason: string) => Effect.Effect<void, WorkFailure>
-
-  const exhaust: WorkOwnerService['exhaust'] = Effect.fnUntraced(function* (
-    except?: AttemptId
-  ): Effect.fn.Return<void, WorkFailure> {
-    const targets = yield* ctx.admissionLock.withPermit(
-      Effect.sync(() => {
-        ctx.state.exhausted = true
-        ctx.state.exhaustions += 1
-        if (except !== undefined) ctx.quotaReporters.add(except)
-        return [...ctx.active.values()]
-          .filter(
-            job =>
-              job.kind === 'agent' &&
-              job.lifecycle.token.attemptId !== except &&
-              !ctx.quotaReporters.has(job.lifecycle.token.attemptId)
-          )
-          .map(job => job.lifecycle.token.attemptId)
-      })
-    )
-    ctx.onExhaust()
-    yield* cancelManyRef(targets, 'subscription exhausted')
-  }, Effect.mapError(toFailure))
-
   const settlement = makeJobSettlement(ctx, {
     onQuotaExhausted: reporter => Effect.ignore(exhaust(reporter)),
   })
@@ -243,7 +219,28 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
     const failure = outcomes.find(Result.isFailure)
     if (failure !== undefined) return yield* failure.failure
   })
-  cancelManyRef = cancelMany
+
+  const exhaust: WorkOwnerService['exhaust'] = Effect.fnUntraced(function* (
+    except?: AttemptId
+  ): Effect.fn.Return<void, WorkFailure> {
+    const targets = yield* ctx.admissionLock.withPermit(
+      Effect.sync(() => {
+        ctx.state.exhausted = true
+        ctx.state.exhaustions += 1
+        if (except !== undefined) ctx.quotaReporters.add(except)
+        return [...ctx.active.values()]
+          .filter(
+            job =>
+              job.kind === 'agent' &&
+              job.lifecycle.token.attemptId !== except &&
+              !ctx.quotaReporters.has(job.lifecycle.token.attemptId)
+          )
+          .map(job => job.lifecycle.token.attemptId)
+      })
+    )
+    ctx.onExhaust()
+    yield* cancelMany(targets, 'subscription exhausted')
+  }, Effect.mapError(toFailure))
 
   const snapshot: Effect.Effect<WorkSnapshot, WorkFailure> = ctx.loadSessionRecords.pipe(
     Effect.map(cached => ({

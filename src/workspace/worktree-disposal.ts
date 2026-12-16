@@ -83,7 +83,7 @@ export const observeAbsence = (path: string, anchor: string = dirname(path)): Ab
   }
 }
 
-export const absenceText = (what: string, absence: Absence): string => {
+const absenceText = (what: string, absence: Absence): string => {
   if (absence === 'present') return `${what} present`
   if (absence === 'absent') return `${what} absent`
   return `${what} inaccessible (${absence.inaccessible})`
@@ -111,7 +111,7 @@ const readBoundedRegularFileNoFollow = (path: string): string => {
   }
 }
 
-export const inspectAdminLink = (workspace: Worktree): AdminLink => {
+const inspectAdminLink = (workspace: Worktree): AdminLink => {
   if (workspace.gitAdminPath === undefined) return 'free'
   try {
     const gitdir = readBoundedRegularFileNoFollow(join(workspace.gitAdminPath, 'gitdir')).trim()

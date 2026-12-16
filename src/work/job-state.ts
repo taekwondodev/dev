@@ -116,7 +116,7 @@ export interface WorkOwnerOptions {
   readonly host?: AgentHost
 }
 
-export class LaunchCancelledError extends Error {
+class LaunchCancelledError extends Error {
   readonly reason: string
 
   constructor(message: string, reason: string) {
@@ -132,7 +132,7 @@ export const launchCancelledReason = (cause: unknown): string | undefined => {
   return undefined
 }
 
-export const TASK_ID_ALREADY_ACTIVE = 'A run with this taskId is already active'
+const TASK_ID_ALREADY_ACTIVE = 'A run with this taskId is already active'
 
 export const pidReuseDuringCleanupText = (detail: string): string =>
   `${detail}: PID reused; cleanup not confirmed`

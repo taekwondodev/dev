@@ -290,7 +290,7 @@ export const display = (
   }
 }
 
-export const handoffTurnEndNotice = (handoff: WorkspaceHandoff): string =>
+const handoffTurnEndNotice = (handoff: WorkspaceHandoff): string =>
   `Ending the turn to switch checkouts: ${handoff.reason}.`
 
 export const keptConversationGuidance = (sessionFile: string): string => {
@@ -336,7 +336,7 @@ export const settleRefusedOperation = (
       )
     )
 
-export const endRun = (context: ExtensionContext, purpose: string): void => {
+const endRun = (context: ExtensionContext, purpose: string): void => {
   try {
     context.abort()
   } catch (error) {
