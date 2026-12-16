@@ -38,15 +38,11 @@ const REPO_ROOT_IDENTIFIERS = new Set([
   'installationRoot',
   'INSTALLATION_ROOT',
 ])
-const PI_SUBPATH_ALLOWLIST = new Set([
-  'src/core/pi-runtime.ts',
-  'src/compaction/background.ts',
-  'src/compaction/engine.ts',
-  'src/launcher/runtime.ts',
-  'src/launcher/repository-picker.ts',
-  'src/launcher/codemode-output-limit.ts',
-])
-const EFFECT_BOUNDARY_ALLOWLIST = new Map<string, ReadonlySet<string>>([
+const PI_SUBPATH_ALLOWLIST = new Set(['src/core/pi-runtime.ts', 'src/core/pi-internals.ts'])
+const isPrivatePiPath = (source: string): boolean =>
+  /(?:^|\/)node_modules\/@earendil-works\//.test(source) ||
+  /@earendil-works\/[^/]+\/dist\//.test(source)
+export const EFFECT_BOUNDARY_ALLOWLIST = new Map<string, ReadonlySet<string>>([
   ['node:http', new Set()],
   ['http', new Set()],
   ['node:https', new Set()],
@@ -134,8 +130,8 @@ const DOMAIN_PUBLIC_SURFACES = new Map<string, ReadonlySet<string>>([
     new Set([
       'src/web/index.ts',
       'src/web/reader.ts',
-      'src/web/browser-client.ts',
-      'src/web/browser-admin.ts',
+      'src/web/session-renderer.ts',
+      'src/web/profile.ts',
     ]),
   ],
   [
@@ -167,24 +163,12 @@ const DOMAIN_PUBLIC_SURFACES = new Map<string, ReadonlySet<string>>([
       'src/workspace/paths.ts',
       'src/workspace/native-write.ts',
       'src/workspace/model-text.ts',
+      'src/workspace/runtime-coordination.ts',
     ]),
   ],
 ])
 const DOMAIN_BOUNDARY_EXCEPTIONS = new Map<string, ReadonlySet<string>>([
   ['src/launcher.ts', new Set(['src/launcher/cli.ts'])],
-  [
-    'src/core/runtime-coordination.ts',
-    new Set([
-      'src/workspace/authority.ts',
-      'src/workspace/authority-root.ts',
-      'src/workspace/domain.ts',
-      'src/workspace/gates.ts',
-      'src/workspace/platform.ts',
-    ]),
-  ],
-])
-const DOMAIN_BOUNDARY_TYPE_EXCEPTIONS = new Map<string, ReadonlySet<string>>([
-  ['src/core/process-family.ts', new Set(['src/workspace/domain.ts'])],
 ])
 const srcDomain = (rel: string): string | undefined => {
   if (!rel.startsWith('src/')) return undefined
@@ -902,7 +886,7 @@ const plugin = {
           noDoubleForce:
             'Never pass double --force/-f to git in src/workspace/*.ts; use a single --force so locked worktrees stay protected.',
           noLockUnlink:
-            'Never unlink .lock files outside src/core/runtime-coordination.ts; unlinking an active flock splits ownership across inodes.',
+            'Never unlink .lock files outside src/workspace/runtime-coordination.ts; unlinking an active flock splits ownership across inodes.',
         },
       },
       createOnce(context) {
@@ -927,7 +911,7 @@ const plugin = {
             )
               context.report({ node, messageId: 'noWorkspaceLink' })
             if (
-              file !== 'src/core/runtime-coordination.ts' &&
+              file !== 'src/workspace/runtime-coordination.ts' &&
               calleeName !== undefined &&
               UNLINK_FUNCTIONS.has(calleeName) &&
               hasLockSuffix(node.arguments[0])
@@ -961,44 +945,14 @@ const plugin = {
         messages: {
           pureWaitGuard:
             'src/work/wait-guard.ts must stay a zero-import pure text classifier (ADR 0007).',
-          pureQuitScene:
-            'src/launcher/quit-scene.ts must stay a pure function of scene and elapsed time; do not read clocks or randomness.',
         },
       },
       createOnce(context) {
         const rel = () => relative(context.cwd, context.filename).replaceAll('\\', '/')
         return {
           ImportDeclaration(node) {
-            const file = rel()
-            if (file === 'src/work/wait-guard.ts')
+            if (rel() === 'src/work/wait-guard.ts')
               context.report({ node, messageId: 'pureWaitGuard' })
-            else if (
-              file === 'src/launcher/quit-scene.ts' &&
-              (node.source.value === 'effect/Clock' ||
-                node.source.value === 'effect/DateTime' ||
-                node.source.value === 'effect/Random')
-            )
-              context.report({ node, messageId: 'pureQuitScene' })
-          },
-          CallExpression(node) {
-            if (rel() !== 'src/launcher/quit-scene.ts') return
-            const member = memberOf(node.callee)
-            if (member === undefined) return
-            let root: string | undefined
-            if (member.object.length === 2 && member.object[0] === 'globalThis')
-              [, root] = member.object
-            else if (member.object.length === 1) [root] = member.object
-            if (
-              (root === 'Date' && member.property === 'now') ||
-              (root === 'performance' && member.property === 'now') ||
-              (root === 'Math' && member.property === 'random')
-            )
-              context.report({ node, messageId: 'pureQuitScene' })
-          },
-          NewExpression(node) {
-            if (rel() !== 'src/launcher/quit-scene.ts') return
-            if (node.callee.type === 'Identifier' && node.callee.name === 'Date')
-              context.report({ node, messageId: 'pureQuitScene' })
           },
         }
       },
@@ -1113,14 +1067,19 @@ const plugin = {
         schema: [],
         messages: {
           disallowedPiSubpath:
-            'Path imports into Pi hold private module copies whose state Pi never updates (ADR 0002). Only stateless allowlisted modules in scripts/code-policy.ts may call importPiModule or dynamically import @earendil-works/*.',
+            'Path imports into Pi internals hold private module copies or couple directly to Pi dist/ layout (ADR 0002). Route non-root Pi module access through src/core/pi-runtime.ts or src/core/pi-internals.ts.',
         },
       },
       createOnce(context) {
         const rel = () => relative(context.cwd, context.filename).replaceAll('\\', '/')
         return {
           ImportDeclaration(node) {
-            if (PI_SUBPATH_ALLOWLIST.has(rel()) || node.importKind === 'type') return
+            if (PI_SUBPATH_ALLOWLIST.has(rel())) return
+            if (isPrivatePiPath(node.source.value)) {
+              context.report({ node, messageId: 'disallowedPiSubpath' })
+              return
+            }
+            if (node.importKind === 'type') return
             const hasValueSpecifier =
               node.specifiers.length === 0 ||
               node.specifiers.some(
@@ -1137,6 +1096,48 @@ const plugin = {
               )
                 context.report({ node: specifier, messageId: 'disallowedPiSubpath' })
             }
+          },
+          TSImportType(node) {
+            if (PI_SUBPATH_ALLOWLIST.has(rel())) return
+            if (isPrivatePiPath(node.source.value))
+              context.report({ node, messageId: 'disallowedPiSubpath' })
+          },
+          ExportNamedDeclaration(node) {
+            if (PI_SUBPATH_ALLOWLIST.has(rel())) return
+            if (node.source === null || node.source === undefined) return
+            if (isPrivatePiPath(node.source.value)) {
+              context.report({ node, messageId: 'disallowedPiSubpath' })
+              return
+            }
+            if (node.exportKind === 'type') return
+            const hasValueSpecifier =
+              node.specifiers.length === 0 ||
+              node.specifiers.some(
+                specifier => !('exportKind' in specifier) || specifier.exportKind !== 'type'
+              )
+            if (hasValueSpecifier && /@earendil-works\/[^/]+\/.+/.test(node.source.value)) {
+              context.report({ node, messageId: 'disallowedPiSubpath' })
+              return
+            }
+            for (const specifier of node.specifiers) {
+              if (
+                (!('exportKind' in specifier) || specifier.exportKind !== 'type') &&
+                ((specifier.local.type === 'Identifier' &&
+                  specifier.local.name === 'importPiModule') ||
+                  (specifier.local.type === 'Literal' &&
+                    specifier.local.value === 'importPiModule'))
+              )
+                context.report({ node: specifier, messageId: 'disallowedPiSubpath' })
+            }
+          },
+          ExportAllDeclaration(node) {
+            if (PI_SUBPATH_ALLOWLIST.has(rel())) return
+            if (isPrivatePiPath(node.source.value)) {
+              context.report({ node, messageId: 'disallowedPiSubpath' })
+              return
+            }
+            if (node.exportKind !== 'type' && /@earendil-works\/[^/]+\/.+/.test(node.source.value))
+              context.report({ node, messageId: 'disallowedPiSubpath' })
           },
           CallExpression(node) {
             if (PI_SUBPATH_ALLOWLIST.has(rel())) return
@@ -1174,7 +1175,7 @@ const plugin = {
       },
       createOnce(context) {
         const rel = () => relative(context.cwd, context.filename).replaceAll('\\', '/')
-        const checkSpecifier = (node: unknown, specifier: string, typeOnly: boolean): void => {
+        const checkSpecifier = (node: unknown, specifier: string): void => {
           const from = rel()
           const fromDomain = srcDomain(from)
           if (fromDomain === undefined) return
@@ -1183,7 +1184,6 @@ const plugin = {
           const toDomain = srcDomain(target)
           if (toDomain === undefined || fromDomain === toDomain) return
           if (DOMAIN_BOUNDARY_EXCEPTIONS.get(from)?.has(target)) return
-          if (typeOnly && DOMAIN_BOUNDARY_TYPE_EXCEPTIONS.get(from)?.has(target)) return
           const allowedDomains = DOMAIN_DEPENDENCIES.get(fromDomain)
           if (allowedDomains === undefined) {
             context.report({
@@ -1230,36 +1230,24 @@ const plugin = {
         }
         return {
           ImportDeclaration(node) {
-            const typeOnly =
-              node.importKind === 'type' ||
-              (node.specifiers.length > 0 &&
-                node.specifiers.every(
-                  specifier => 'importKind' in specifier && specifier.importKind === 'type'
-                ))
-            checkSpecifier(node, node.source.value, typeOnly)
+            checkSpecifier(node, node.source.value)
           },
           ExportNamedDeclaration(node) {
             if (node.source === null || node.source === undefined) return
-            const typeOnly =
-              node.exportKind === 'type' ||
-              (node.specifiers.length > 0 &&
-                node.specifiers.every(
-                  specifier => 'exportKind' in specifier && specifier.exportKind === 'type'
-                ))
-            checkSpecifier(node, node.source.value, typeOnly)
+            checkSpecifier(node, node.source.value)
           },
           ExportAllDeclaration(node) {
-            checkSpecifier(node, node.source.value, node.exportKind === 'type')
+            checkSpecifier(node, node.source.value)
           },
           ImportExpression(node) {
             const { source } = node
             if (source.type === 'Literal' && typeof source.value === 'string')
-              checkSpecifier(node, source.value, false)
+              checkSpecifier(node, source.value)
             else if (source.type === 'TemplateLiteral' && source.expressions.length === 0)
-              checkSpecifier(node, written(source), false)
+              checkSpecifier(node, written(source))
           },
           TSImportType(node) {
-            checkSpecifier(node, node.source.value, true)
+            checkSpecifier(node, node.source.value)
           },
         }
       },

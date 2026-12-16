@@ -13,7 +13,6 @@ import {
   type IsolateResult,
   type IsolateTarget,
   type PausedTaskDecision,
-  type PublicationReference,
   type SweepReceipt,
   type SweepRequest,
   type TaskTarget,
@@ -149,7 +148,6 @@ export interface TestLifecycle {
   ): Promise<readonly WorkspaceReleaseResult[]>
   sweep(request: SweepRequest): Promise<SweepReceipt>
   recordTarget(taskId: WorkspaceId, target: TaskTarget): Promise<void>
-  recordPublication(reference: PublicationReference): Promise<void>
   close(): Promise<void>
 }
 
@@ -195,7 +193,6 @@ export const openLifecycle = async (options: {
       Effect.runPromise(lifecycle.releasePreExisting({ repositoryId, workspaceIds })),
     sweep: request => Effect.runPromise(lifecycle.sweep(request)),
     recordTarget: (taskId, target) => Effect.runPromise(lifecycle.recordTarget({ taskId, target })),
-    recordPublication: reference => Effect.runPromise(lifecycle.recordPublication({ reference })),
     close: () => Effect.runPromise(Scope.close(scope, Exit.void)),
   }
 }

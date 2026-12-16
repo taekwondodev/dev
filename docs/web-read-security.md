@@ -6,7 +6,7 @@ Part of [SECURITY](../SECURITY.md). Network policy and Chrome flags live in `src
 
 - `read_url` deliberately gives the lead and every child your signed-in Chrome sessions. Authenticated visits can trigger site-side effects; separate pages isolate results and teardown, not cookies or site storage. The copy protects your running Chrome, not your anonymity.
 - Chrome receives the real account home from `userInfo().homedir` (ignoring inherited `HOME`) because macOS locates the login Keychain there to decrypt copied cookies.
-- A live owner's `profile.lock` blocks refresh or deletion until Chrome and observed helpers are verified gone. Owner death releases that lock even if helpers survive; follow [browser recovery](private-state.md#browser-recovery-after-owner-death).
+- A live session's `profile.lock` blocks refresh or deletion until Chrome and observed helpers are verified gone; concurrent readers fall back to a disposable APFS CoW copy removed on exit. Use `dev browser status` and `dev browser revoke` to inspect or remove copies.
 
 ## Accepted threat-model limits
 

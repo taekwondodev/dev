@@ -9,7 +9,7 @@ import * as Schema from 'effect/Schema'
 import { CLEANUP_STAMP_FILE } from './cleanup-launch.ts'
 import { hasErrorCode } from '../core/error-text.ts'
 import { isMainEntry } from '../core/installation-root.ts'
-import { acquireCleanupRuntime, purgeConversationLocks } from '../core/runtime-coordination.ts'
+import { acquireCleanupRuntime, purgeConversationLocks } from '../workspace/runtime-coordination.ts'
 import { cleanConversationsWithProtected } from './conversation-retention.ts'
 import { cleanPreferenceTemporaries } from './preference-storage.ts'
 import {

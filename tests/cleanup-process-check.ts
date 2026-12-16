@@ -22,7 +22,7 @@ import {
   acquireCleanupRuntime,
   acquireMaintenance,
   acquireRuntime,
-} from '../src/core/runtime-coordination.ts'
+} from '../src/workspace/runtime-coordination.ts'
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'dev-cleanup-process-')))
 try {
@@ -114,7 +114,7 @@ try {
       import { existsSync } from 'node:fs';
       import { setTimeout } from 'node:timers/promises';
       import { Effect } from ${JSON.stringify(import.meta.resolve('effect'))};
-      import { acquireMaintenance } from ${JSON.stringify(new URL('../src/core/runtime-coordination.ts', import.meta.url).href)};
+      import { acquireMaintenance } from ${JSON.stringify(new URL('../src/workspace/runtime-coordination.ts', import.meta.url).href)};
       await Effect.runPromise(
         Effect.scoped(
           Effect.andThen(

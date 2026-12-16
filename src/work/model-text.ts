@@ -28,8 +28,6 @@ const attemptObject = (attempt: AttemptSummary): ModelObject =>
     ['taskId', attempt.taskId],
     ['kind', attempt.kind],
     ['status', attempt.status],
-    ['parent', attempt.parent],
-    ['coordinate', attempt.coordinate === true ? true : undefined],
     ['exitCode', typeof attempt.exitCode === 'number' ? attempt.exitCode : undefined],
     ['error', attempt.error],
     ['deliveryError', attempt.deliveryError],

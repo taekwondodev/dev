@@ -1,11 +1,7 @@
 import assert from 'node:assert/strict'
 import type { WorkspaceReport } from '../../src/workspace/command.ts'
-import type {
-  SweepReceipt,
-  WorkspaceAssessment,
-  WorkspaceView,
-} from '../../src/workspace/domain.ts'
-import { reportText, sweepText } from '../../src/workspace/model-text.ts'
+import type { WorkspaceAssessment, WorkspaceView } from '../../src/workspace/domain.ts'
+import { reportText } from '../../src/workspace/model-text.ts'
 import { makeClaims } from './workspace-check-support.ts'
 import { fixtureId } from './workspace-host-fixture-shapes.ts'
 
@@ -31,101 +27,7 @@ const view = (fields: Partial<WorkspaceView> = {}): WorkspaceView => ({
   ...fields,
 })
 
-const removed = {
-  kind: 'workspace',
-  taskId: TASK,
-  workspaceId: WORKSPACE,
-  path: PATH,
-  origin: 'managed',
-  verdict: {
-    kind: 'finished',
-    role: 'agent',
-    rule: 'agent-delivered',
-    reason: 'delivered',
-  },
-  outcome: 'removed',
-  reason: 'The managed worktree was verified removed.',
-} as const satisfies SweepReceipt['rows'][number]
-
-const retained = {
-  kind: 'workspace',
-  taskId: TASK,
-  workspaceId: OTHER,
-  path: '/repo',
-  origin: 'pre-existing',
-  verdict: {
-    kind: 'retained',
-    role: 'pre-existing',
-    retained: 'checkout-modified',
-    reason: 'The checkout has 1 untracked file(s).',
-  },
-  outcome: 'retained',
-  reason: 'The checkout has 1 untracked file(s).',
-} as const satisfies SweepReceipt['rows'][number]
-
 const parse = (text: string): unknown => JSON.parse(text)
-
-await claim(
-  'a sweep whose rows are only retained, skipped or deferred gives the model nothing',
-  () => {
-    assert.equal(
-      sweepText({
-        moment: 'allocation',
-        rows: [
-          retained,
-          { ...retained, outcome: 'skipped' },
-          { kind: 'task-deferred', taskId: TASK, reason: 'busy' },
-        ],
-      }),
-      undefined
-    )
-  }
-)
-
-await claim(
-  'a sweep that changes something lists only those rows, with a reason only where review is required',
-  () => {
-    const text = sweepText({
-      moment: 'allocation',
-      rows: [
-        removed,
-        retained,
-        {
-          ...removed,
-          workspaceId: OTHER,
-          outcome: 'review-required',
-          reason: 'Git refused.',
-        },
-        {
-          kind: 'task-artifacts',
-          taskId: TASK,
-          path: '/authority/artifacts/task',
-          outcome: 'removed',
-          reason: 'removed',
-        },
-        { kind: 'sweep-failure', reason: 'Dev storage is unavailable.' },
-      ],
-    })
-    const prefix = 'Automatic cleanup before creating a worktree: '
-    assert.ok(text !== undefined && text.startsWith(prefix), String(text))
-    assert.deepEqual(parse(text.slice(prefix.length)), [
-      { taskId: TASK, workspaceId: WORKSPACE, path: PATH, result: 'removed' },
-      {
-        taskId: TASK,
-        workspaceId: OTHER,
-        path: PATH,
-        result: 'review-required',
-        reason: 'Git refused.',
-      },
-      {
-        taskId: TASK,
-        artifacts: '/authority/artifacts/task',
-        result: 'removed',
-      },
-      { result: 'review-required', reason: 'Dev storage is unavailable.' },
-    ])
-  }
-)
 
 await claim(
   'a list is minified JSON without repository, reservation or use identities and without empty fields',

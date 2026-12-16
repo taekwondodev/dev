@@ -12,8 +12,6 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
-import * as Effect from 'effect/Effect'
-import * as Stream from 'effect/Stream'
 import {
   WorkspaceError,
   type WorkspaceExecution,
@@ -711,13 +709,7 @@ try {
         message: `Checkout ${unbornRepo} has no commits yet, so no worktree can start from it. Make a first commit there, then retry.`,
       })
       ready(await arriving.authorize({ kind: 'write' }))
-      const closing = arriving.close()
-      assert.deepEqual(
-        await Effect.runPromise(Stream.runCollect(arriving.effect.sweeps)),
-        [],
-        'no allocation was attempted, so no sweep ran'
-      )
-      await closing
+      await arriving.close()
 
       const returning = await lifecycle.attach({
         conversation: conversation('unborn-leaving'),

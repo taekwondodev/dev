@@ -47,8 +47,6 @@ export interface BrowserProfilePaths {
   readonly root: string
   readonly userDataDir: string
   readonly lock: string
-  readonly gate: string
-  readonly locator: string
   readonly disabled: string
   readonly state: string
 }
@@ -59,8 +57,6 @@ export const browserProfilePaths = (dataHome: string): BrowserProfilePaths => {
     root,
     userDataDir: join(root, 'user-data'),
     lock: join(root, 'profile.lock'),
-    gate: join(root, 'owner.lock'),
-    locator: join(root, 'owner.json'),
     disabled: join(root, 'disabled'),
     state: join(root, 'copy-state.json'),
   }

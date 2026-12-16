@@ -7,7 +7,7 @@ export interface TermGroup {
   readonly replacement: Replacement
 }
 
-const SUBCOMMAND = String.raw`(?:\[list\]|list|inspect|check|release|resume|set-target|record-publication|artifacts)`
+const SUBCOMMAND = String.raw`(?:\[list\]|list|inspect|check|release|resume|set-target|artifacts)`
 const BEFORE_ARGUMENTS = String.raw`(?:$|\n| [<[|…]| {2}| pre-existing\b)`
 const AFTER_DEV = String.raw`(?<=(?-i:\bdev (?:\[options\] |--cwd \S+ )?))`
 const WORKSPACE_AS_NAME = [
@@ -24,10 +24,7 @@ const reword = (pattern: string, wording: string): TermGroup => ({
 
 export const TERM_GROUPS: readonly TermGroup[] = [
   reword('lead', 'this conversation'),
-  reword(
-    String.raw`leaf|leaves|child|children|coordinat(?!e\b)\w*`,
-    'delegated agent; one that may or may not delegate further'
-  ),
+  reword(String.raw`leaf|leaves|child|children|coordinat\w*`, 'delegated agent'),
   reword('attempts?', 'run'),
   reword('outcomes?', 'result'),
   reword(

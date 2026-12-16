@@ -2,7 +2,6 @@ import { isAbsolute } from 'node:path'
 import * as Context from 'effect/Context'
 import type * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
-import type * as Stream from 'effect/Stream'
 
 export class RepositoryRoot extends Context.Service<
   RepositoryRoot,
@@ -274,7 +273,6 @@ export const WorkspaceOperationSchema = Schema.Union([
     kind: Schema.Literal('delegated-write'),
     cwd: Schema.optional(AbsolutePath),
     execution: Schema.optional(WorkspaceExecutionSchema),
-    coordinator: Schema.optional(WorkspaceGrantSchema),
   }),
   Schema.Struct({
     kind: Schema.Literal('foreign-write'),
@@ -292,11 +290,6 @@ export const WorkspaceOperationSchema = Schema.Union([
     within: WorkspaceGrantSchema,
     execution: WorkspaceExecutionSchema,
     cwd: Schema.optional(AbsolutePath),
-  }),
-  Schema.Struct({
-    kind: Schema.Literal('leaf-read'),
-    coordinator: WorkspaceGrantSchema,
-    execution: WorkspaceExecutionSchema,
   }),
 ])
 export type WorkspaceOperation = typeof WorkspaceOperationSchema.Type
@@ -424,42 +417,7 @@ export const TaskTargetSchema = Schema.Union([
 ])
 export type TaskTarget = typeof TaskTargetSchema.Type
 
-export const Sha256Hex = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/))
-export const RelativeFilePath = Schema.NonEmptyString.check(
-  Schema.makeFilter(value =>
-    !isAbsolute(value) &&
-    !value.includes('\0') &&
-    !value.split('/').some(part => part === '' || part === '.' || part === '..')
-      ? undefined
-      : 'must be a normalized relative path inside the checkout'
-  )
-)
-
-export const PublicationDestinationSchema = Schema.Struct({
-  repository: GitHubRepositorySchema,
-  number: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
-  commentId: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
-  readBack: Schema.Literals(['text-in-body', 'attachment-sha256']),
-  url: Schema.NonEmptyString,
-})
-export const PublicationRootSchema = Schema.Literals(['workspace', 'artifacts'])
-export type PublicationRoot = typeof PublicationRootSchema.Type
-export const PublicationReferenceSchema = Schema.Struct({
-  id: WorkspaceId,
-  taskId: WorkspaceId,
-  workspaceId: Schema.optional(WorkspaceId),
-
-  commit: Schema.optional(CommitSha),
-  root: PublicationRootSchema,
-  relativePath: RelativeFilePath,
-  byteLength: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
-  sha256: Sha256Hex,
-  destination: PublicationDestinationSchema,
-  verifiedAt: Schema.Finite,
-})
-export type PublicationReference = typeof PublicationReferenceSchema.Type
-
-export const EvidenceVerdictSchema = Schema.Literals(['valid', 'invalid', 'unknown'])
+export const EvidenceVerdictSchema = Schema.Literals(['valid', 'invalid'])
 export type EvidenceVerdict = typeof EvidenceVerdictSchema.Type
 
 export const AllocationReasonSchema = Schema.Literals([
@@ -469,7 +427,7 @@ export const AllocationReasonSchema = Schema.Literals([
 ])
 export type AllocationReason = typeof AllocationReasonSchema.Type
 
-export const SweepMomentSchema = Schema.Literals(['quit', 'allocation'])
+export const SweepMomentSchema = Schema.Literals(['quit'])
 export type SweepMoment = typeof SweepMomentSchema.Type
 
 export const WorkspaceRoleSchema = Schema.Literals(['pre-existing', 'branch', 'agent', 'detached'])
@@ -488,14 +446,12 @@ export const RetainedReasonSchema = Schema.Literals([
   'identity-unverifiable',
   'transition-unresolved',
   'release-review',
-  'excluded',
   'use-unknown',
   'use-abandoned',
   'use-live',
   'directory-missing',
   'residue-unreadable',
   'checkout-modified',
-  'skipped',
   'no-commits',
   'integration-unknown',
   'not-integrated',
@@ -532,7 +488,7 @@ export const TargetViewSchema = Schema.Struct({
 })
 export type TargetView = typeof TargetViewSchema.Type
 
-export const ReleaseDeciderSchema = Schema.Literals(['user', 'quit', 'allocation', 'admission'])
+export const ReleaseDeciderSchema = Schema.Literals(['user', 'quit', 'admission'])
 export type ReleaseDecider = typeof ReleaseDeciderSchema.Type
 
 export const WorkspaceAssessmentSchema = Schema.Struct({
@@ -551,7 +507,6 @@ export const WorkspaceAssessmentSchema = Schema.Struct({
     Schema.Struct({
       trackedChanges: Schema.Int,
       files: Schema.Int,
-      published: Schema.Int,
       disposable: Schema.Int,
       blocking: Schema.Int,
     })
@@ -593,7 +548,6 @@ export const SweepOutcomeSchema = Schema.Literals([
   'released',
   'retained',
   'review-required',
-  'skipped',
 ])
 export type SweepOutcome = typeof SweepOutcomeSchema.Type
 export const SweepRowSchema = Schema.Union([
@@ -659,7 +613,6 @@ export interface WorkspaceAttachment {
 
   handoff(transition: WorkspaceHandoff, replace: HostReplace): Effect.Effect<void, WorkspaceError>
   readonly canContinue: Effect.Effect<void, WorkspaceError>
-  readonly sweeps: Stream.Stream<SweepReceipt>
   readonly close: Effect.Effect<void, WorkspaceError>
 }
 
@@ -693,8 +646,5 @@ export interface WorkspaceLifecycle {
   recordTarget(input: {
     readonly taskId: WorkspaceId
     readonly target: TaskTarget
-  }): Effect.Effect<void, WorkspaceError>
-  recordPublication(input: {
-    readonly reference: PublicationReference
   }): Effect.Effect<void, WorkspaceError>
 }

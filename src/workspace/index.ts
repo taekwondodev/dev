@@ -13,7 +13,6 @@ export {
   type WorkspaceHost,
   type WorkspaceHostOptions,
 } from './host.ts'
-export { PublicationDestinations, publicationDestinationsLayer } from './tool.ts'
 export {
   makeUnboundHost,
   NON_GIT_SESSION_GUIDANCE,

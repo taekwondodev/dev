@@ -9,7 +9,6 @@ import * as Predicate from 'effect/Predicate'
 import * as Schema from 'effect/Schema'
 import type * as Scope from 'effect/Scope'
 import * as Semaphore from 'effect/Semaphore'
-import * as Stream from 'effect/Stream'
 import {
   closeSync,
   constants,
@@ -35,7 +34,6 @@ import type {
   UserBashEventResult,
   WriteOperations,
 } from '@earendil-works/pi-coding-agent'
-import type { ReplacedSessionContext } from '../../node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/types.js'
 import { verbCompletions } from '../core/command-completions.ts'
 import { errorText, hasErrorCode } from '../core/error-text.ts'
 import type { ResumeCandidate, WorkspaceCommandError, WorkspaceCommandResult } from './command.ts'
@@ -45,13 +43,10 @@ import {
   blockedByMismatch,
   type BlockedConversation,
   notDoneWhileBlocked,
-  RECEIPT_ENTRY,
   REFUSAL_ENTRY,
   reportText,
-  sweepText,
   WORKSPACE_MESSAGE,
   type RefusalDetails,
-  type SweepDetails,
   type SwitchDetails,
   SWITCH_REQUESTED,
   switchNotRequested,
@@ -64,7 +59,6 @@ import {
   type WorkspaceId,
   type ScopedContinuation,
   type ScopedOutcome,
-  type SweepReceipt,
   type WorkspaceAttachment,
   type WorkspaceBinding,
   type BoundConversation,
@@ -77,7 +71,7 @@ import {
   type WorkspaceSelection,
   type WriteOperation,
 } from './domain.ts'
-import { makeWorkspaceTool, type PublicationDestinations } from './tool.ts'
+import { makeWorkspaceTool } from './tool.ts'
 import { resolveIdentityGit } from '../core/git-env.ts'
 import { makeNativeWrites } from './native-write.ts'
 import {
@@ -95,6 +89,10 @@ import {
   isIntegratedWork,
   isIntegratedWorkspace,
 } from '../core/integrated-tools.ts'
+
+type ReplacedSessionContext = Parameters<
+  NonNullable<NonNullable<Parameters<AgentSessionRuntime['switchSession']>[1]>['withSession']>
+>[0]
 
 export class WorkspaceHostError extends Schema.TaggedError<
   WorkspaceHostError,
@@ -556,7 +554,7 @@ const writeUnwrittenConversation = (
 
 export const makeWorkspaceHost = Effect.fnUntraced(function* (
   options: WorkspaceHostOptions
-): Effect.fn.Return<WorkspaceHost, never, Scope.Scope | RepositoryRoot | PublicationDestinations> {
+): Effect.fn.Return<WorkspaceHost, never, Scope.Scope | RepositoryRoot> {
   let commandModule: Promise<typeof import('./command.ts')> | undefined
   const loadCommand = () => Effect.promise(() => (commandModule ??= import('./command.ts')))
   resolveIdentityGit()
@@ -725,7 +723,7 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     )
   })
 
-  const runPromise = Effect.runPromiseWith(yield* Effect.context<PublicationDestinations>())
+  const runPromise = Effect.runPromiseWith(yield* Effect.context<never>())
   const nativeWrites = makeNativeWrites({
     runPromise,
     onError: message => notify(currentContext, message, 'error'),
@@ -764,34 +762,6 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
   const runDeferred = (effect: Effect.Effect<void>) =>
     runInBackground(Effect.yieldNow.pipe(Effect.andThen(effect)))
 
-  const showSweep = Effect.fnUntraced(function* (receipt: SweepReceipt) {
-    const api = currentApi
-    if (api === undefined || !currentContext?.hasUI) {
-      const { formatSweepReceipt } = yield* loadCommand()
-      process.stderr.write(`${formatSweepReceipt(receipt)}\n`)
-      return
-    }
-    const details: SweepDetails = { kind: 'sweep', receipt }
-    const content = sweepText(receipt)
-    const sent = yield* Effect.try({
-      try: () => {
-        if (content === undefined) api.appendEntry(RECEIPT_ENTRY, details)
-        else
-          api.sendMessage(
-            { customType: WORKSPACE_MESSAGE, content, display: true, details },
-            { triggerTurn: false }
-          )
-      },
-      catch: () => 'failed' as const,
-    }).pipe(
-      Effect.as(true),
-      Effect.orElseSucceed(() => false)
-    )
-    if (!sent) {
-      const { formatSweepReceipt } = yield* loadCommand()
-      process.stderr.write(`${formatSweepReceipt(receipt)}\n`)
-    }
-  })
   const showRefusal = (refusal: RefusalDetails): void => {
     const plain = `Dev could not verify checkout access: ${refusal.reason}. ${refusal.endedTurn ? 'The turn ended' : 'The command did not run'}; ${refusal.next}`
     if (currentApi === undefined || !currentContext?.hasUI) {
@@ -804,13 +774,6 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
       process.stderr.write(`${plain}\n`)
     }
   }
-  const followedSweeps = new WeakSet<WorkspaceAttachment>()
-  const followSweeps = (attachment: WorkspaceAttachment): void => {
-    if (followedSweeps.has(attachment)) return
-    followedSweeps.add(attachment)
-    runInBackground(Stream.runForEach(attachment.sweeps, showSweep))
-  }
-  followSweeps(options.attachment)
 
   const closeAttachmentOnce = (attachment: WorkspaceAttachment) =>
     Effect.suspend(() => {
@@ -1599,7 +1562,6 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
         ...(selection === undefined ? {} : { selection }),
       }))
     if (attachment !== activeAttachment) preparedAttachments.add(attachment)
-    followSweeps(attachment)
     const effectiveCwd = attachment.binding.cwd
     let reopened = manager
     if (

@@ -5,7 +5,6 @@ import {
   allocateDelegatedWorkspace,
   isolateContendedWriter,
   isolateLeadWorkspace,
-  type AllocationSweep,
 } from './allocation.ts'
 import {
   toGrant,
@@ -274,10 +273,9 @@ const authorizeHeld = <Reply extends PausedAuthorization>(
   authority: WorkspaceAuthority,
   attachment: AttachmentHandle,
   operation: WorkspaceOperation,
-  sweep: AllocationSweep,
   onHeld: OnHeldCheckout<Reply>
 ): AdmittedOperation<WorkspaceAuthorization | Reply> => {
-  const admitted = admit(authority, attachment, operation, sweep, onHeld)
+  const admitted = admit(authority, attachment, operation, onHeld)
   const { authorization } = admitted
   if (authorization.kind !== 'ready') return { authorization }
   claimGrant(attachment, authorization.grant)
@@ -289,9 +287,8 @@ const authorizeHeld = <Reply extends PausedAuthorization>(
 export const authorizeOperation = (
   authority: WorkspaceAuthority,
   attachment: AttachmentHandle,
-  operation: WorkspaceOperation,
-  sweep: AllocationSweep
-): AdmittedOperation => authorizeHeld(authority, attachment, operation, sweep, isolateFromHolder)
+  operation: WorkspaceOperation
+): AdmittedOperation => authorizeHeld(authority, attachment, operation, isolateFromHolder)
 
 const resumableHolderUses = (
   authority: WorkspaceAuthority,
@@ -350,10 +347,9 @@ export const authorizeWriter = (
   authority: WorkspaceAuthority,
   attachment: AttachmentHandle,
   operation: WriteOperation,
-  decision: PausedTaskDecision,
-  sweep: AllocationSweep
+  decision: PausedTaskDecision
 ): AdmittedOperation<WriterAdmission> =>
-  authorizeHeld(authority, attachment, operation, sweep, (source, holder) => {
+  authorizeHeld(authority, attachment, operation, (source, holder) => {
     const uses = resumableHolderUses(authority, attachment.state, source)
     if (uses === undefined) return { kind: 'isolate' }
     if (joins(decision, holder)) return { kind: 'join' }
@@ -366,8 +362,7 @@ export const authorizeWriter = (
 export const isolateWorkspace = (
   authority: WorkspaceAuthority,
   attachment: AttachmentHandle,
-  target: IsolateTarget | undefined,
-  sweep: AllocationSweep
+  target: IsolateTarget | undefined
 ): IsolateResult => {
   assertAdmitting(authority, attachment)
   const identity = currentSourceIdentity(authority, attachment.state)
@@ -383,8 +378,7 @@ export const isolateWorkspace = (
     attachment.state,
     { ...identity, git },
     identity.binding.taskId ?? newId(),
-    target,
-    sweep
+    target
   )
 }
 
@@ -412,7 +406,7 @@ const assertAdmitting = (authority: WorkspaceAuthority, attachment: AttachmentHa
 
 type OrdinaryOperation = Exclude<
   WorkspaceOperation,
-  { readonly kind: 'native-file-write' | 'opaque' | 'leaf-read' }
+  { readonly kind: 'native-file-write' | 'opaque' }
 >
 
 const resolveOperationCwd = (
@@ -430,7 +424,6 @@ const admit = <Reply>(
   authority: WorkspaceAuthority,
   attachment: AttachmentHandle,
   operation: WorkspaceOperation,
-  sweep: AllocationSweep,
   onHeld: OnHeldCheckout<Reply>
 ): {
   readonly authorization: WorkspaceAuthorization | Reply
@@ -439,17 +432,6 @@ const admit = <Reply>(
   assertAdmitting(authority, attachment)
   if (operation.kind === 'native-file-write' || operation.kind === 'opaque')
     return { authorization: authorizeScoped(authority, attachment, operation, undefined) }
-  if (operation.kind === 'leaf-read')
-    return {
-      authorization: authorizeLeafRead(
-        authority,
-        attachment,
-        operation.coordinator,
-        operation.execution
-      ),
-    }
-  if (operation.kind === 'delegated-write' && operation.coordinator !== undefined)
-    assertLocalCoordinator(attachment, operation.coordinator)
   if (
     operation.kind === 'read' ||
     (operation.kind === 'write' && attachment.state.writeGrant !== undefined)
@@ -494,7 +476,7 @@ const admit = <Reply>(
   }
   const source = currentSource(authority, attachment.state)
   return {
-    authorization: admitFrom(authority, attachment, operation, source, sweep, onHeld),
+    authorization: admitFrom(authority, attachment, operation, source, onHeld),
     source,
   }
 }
@@ -504,7 +486,6 @@ const admitFrom = <Reply>(
   attachment: AttachmentHandle,
   operation: OrdinaryOperation,
   source: CurrentSource,
-  sweep: AllocationSweep,
   onHeld: OnHeldCheckout<Reply>
 ): WorkspaceAuthorization | Reply => {
   const { state } = attachment
@@ -519,15 +500,14 @@ const admitFrom = <Reply>(
     return reserveForeignWriter(authority, state, foreign, cwd)
   }
   if (!isWithin(source.workspace.path, cwd))
-    return authorizeForeign(authority, state, operation, source.binding.revision, cwd, sweep)
+    return authorizeForeign(authority, state, operation, source.binding.revision, cwd)
   if (operation.kind === 'delegated-write')
     return allocateDelegatedWorkspace(
       authority,
       state,
       source,
       source.binding.taskId ?? newId(),
-      operation.execution,
-      sweep
+      operation.execution
     )
   const reservation = inDb(authority, source.repo, db => getReservation(db, source.workspace.id))
   const writers = foreignWriters(state, source.workspace.id)
@@ -550,7 +530,7 @@ const admitFrom = <Reply>(
   const isolate = (taskId: WorkspaceId): WorkspaceAuthorization =>
     unborn
       ? refuseWithoutCommits(source.workspace.path, reservation?.taskId)
-      : isolateContendedWriter(authority, state, source, taskId, sweep)
+      : isolateContendedWriter(authority, state, source, taskId)
   if (takeover !== undefined && !unborn) return isolate(boundTaskId ?? newId())
   if (inDb(authority, source.repo, writers)) {
     if (ownTaskContended)
@@ -649,20 +629,6 @@ const admitFrom = <Reply>(
     releaseGates(gates)
     throw cause
   }
-}
-
-const AGENT_NOT_AUTHORIZED = 'This conversation did not authorize that delegated agent'
-
-const assertLocalCoordinator = (
-  attachment: AttachmentHandle,
-  coordinator: WorkspaceGrant
-): void => {
-  const owners = attachment.state.leaseAttachments.get(coordinator.useId)
-  if (owners === undefined || !owners.has(attachment.token)) requireReview(AGENT_NOT_AUTHORIZED)
-  if (coordinator.repositoryId !== attachment.state.repositoryId)
-    invalid(
-      'An agent sent to another checkout must write there itself; it can delegate only read-only work'
-    )
 }
 
 const assertForeignWriteScope = (
@@ -802,8 +768,7 @@ const authorizeForeign = (
   state: ConversationState,
   operation: Extract<WorkspaceOperation, { readonly kind: 'read' | 'write' | 'delegated-write' }>,
   bindingRevision: number,
-  cwd: string,
-  sweep: AllocationSweep
+  cwd: string
 ): WorkspaceAuthorization => {
   if (
     operation.kind === 'write' ||
@@ -825,8 +790,7 @@ const authorizeForeign = (
     state,
     source,
     taskId ?? newId(),
-    operation.execution,
-    sweep
+    operation.execution
   )
   if (allocated.kind === 'ready' && allocated.grant.taskId !== undefined)
     state.foreignTasks.set(source.workspace.id, allocated.grant.taskId)
@@ -1045,62 +1009,6 @@ const executionUse = (
     released: false,
   }
   state.leases.set(use.id, lease)
-  return { kind: 'ready', grant }
-}
-
-const authorizeLeafRead = (
-  authority: WorkspaceAuthority,
-  attachment: AttachmentHandle,
-  coordinator: WorkspaceGrant,
-  execution: WorkspaceExecution
-): WorkspaceAuthorization => {
-  const { state } = attachment
-  const owners = state.leaseAttachments.get(coordinator.useId)
-  if (owners === undefined || !owners.has(attachment.token)) requireReview(AGENT_NOT_AUTHORIZED)
-  const lease = validateGrant(authority, state, coordinator)
-  if (lease.kind !== 'execution')
-    invalid('A delegated reader uses the checkout of the agent that started it')
-  const use = inDb(authority, coordinator.repositoryId, db =>
-    transaction(db, () => {
-      const running = fencedUse(db, coordinator, 'Delegating agent no longer has checkout access')
-      if (running.use.stage !== 'started')
-        blocked(`The delegating agent is not running in this checkout`)
-      const reservation = getReservation(db, running.workspace.id)
-      const leaf = {
-        id: newId(),
-        workspaceId: running.workspace.id,
-        taskId: running.use.taskId,
-        ...(reservation === undefined ? {} : { reservationId: reservation.id }),
-        access: 'read',
-        stage: 'authorized',
-        execution,
-        processes: [],
-        incarnation: state.incarnation,
-        bindingRevision: running.use.bindingRevision,
-        revision: 0,
-        createdAt: now(),
-        updatedAt: now(),
-      } satisfies UseRecord
-      putUse(db, leaf)
-      return { leaf, workspace: running.workspace }
-    })
-  )
-  const grant = toGrant(
-    authority,
-    coordinator.repositoryId,
-    use.workspace,
-    use.leaf,
-    coordinator.cwd,
-    'read'
-  )
-  state.leases.set(use.leaf.id, {
-    kind: 'execution',
-    execution,
-    grant,
-    repositoryId: coordinator.repositoryId,
-    useId: use.leaf.id,
-    released: false,
-  })
   return { kind: 'ready', grant }
 }
 

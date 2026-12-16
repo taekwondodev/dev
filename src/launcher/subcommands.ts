@@ -7,7 +7,7 @@ import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
 import type * as Scope from 'effect/Scope'
 import { errorText } from '../core/error-text.ts'
-import type { BrowserOwnerStatus } from '../web/index.ts'
+import type { BrowserProfileStatus } from '../web/index.ts'
 import type * as WorkspaceCommand from '../workspace/command.ts'
 import type { ResumeCandidate } from '../workspace/command.ts'
 import type {
@@ -136,29 +136,17 @@ export const terminalPreExistingRelease = Effect.fnUntraced(function* (
   )
 })
 
-const formatOwner = (owner: BrowserOwnerStatus['owner']): string => {
-  switch (owner.kind) {
-    case 'absent':
-      return 'browser service: stopped; the next Chrome read starts it'
-    case 'unavailable':
-      return `browser service: ${owner.message}`
-    case 'live':
-      return `browser service: running with ${owner.activity.clients} connection(s), ${owner.activity.rendering} rendering, ${owner.activity.queued} queued, Chrome ${owner.activity.chrome ? 'live' : 'closed'}${owner.activity.draining ? ', shutting down' : ''}${owner.activity.unobserved === undefined ? '' : `; unverified Chrome shutdown: ${owner.activity.unobserved}`}`
-  }
-}
-
-const formatBrowserStatus = (status: BrowserOwnerStatus): string =>
+const formatBrowserStatus = (status: BrowserProfileStatus): string =>
   [
-    `chrome: ${status.profile.chrome ?? 'not installed in /Applications or ~/Applications'}`,
-    `source profile: ${status.profile.source}/${status.profile.profileDirectory}`,
-    `authenticated rendering: ${status.profile.enabled ? 'enabled' : 'disabled (dev browser enable)'}`,
+    `chrome: ${status.chrome ?? 'not installed in /Applications or ~/Applications'}`,
+    `source profile: ${status.source}/${status.profileDirectory}`,
+    `authenticated rendering: ${status.enabled ? 'enabled' : 'disabled (dev browser enable)'}`,
     `dev copy: ${
-      status.profile.copy === undefined
+      status.copy === undefined
         ? 'absent'
-        : `${status.profile.copy.complete ? 'complete' : 'incomplete'}, refreshed ${DateTime.formatIso(DateTime.makeUnsafe(status.profile.copy.refreshedAt))} from ${status.profile.copy.source}/${status.profile.copy.profileDirectory}`
+        : `${status.copy.complete ? 'complete' : 'incomplete'}, refreshed ${DateTime.formatIso(DateTime.makeUnsafe(status.copy.refreshedAt))} from ${status.copy.source}/${status.copy.profileDirectory}`
     }`,
-    `in use: ${status.profile.inUse ? 'yes, Chrome uses the copy or is not yet confirmed closed' : 'no'}`,
-    formatOwner(status.owner),
+    `in use: ${status.inUse ? 'yes, Chrome uses the copy or is not yet confirmed closed' : 'no'}`,
   ].join('\n')
 
 const BrowserSubcommand = Schema.Literals(['status', 'revoke', 'enable'])
@@ -185,15 +173,15 @@ export const browserCommand = Effect.fnUntraced(function* (
     )
     return 2
   }
-  const { makeBrowserAdmin } = yield* Effect.tryPromise({
-    try: () => import('../web/browser-admin.ts'),
+  const { makeBrowserProfileOwner } = yield* Effect.tryPromise({
+    try: () => import('../web/profile.ts'),
     catch: cause =>
       new SubcommandError({
-        message: `Cannot load browser admin module: ${errorText(cause)}`,
+        message: `Cannot load browser profile module: ${errorText(cause)}`,
         cause,
       }),
   })
-  const owner = makeBrowserAdmin({ dataHome })
+  const owner = makeBrowserProfileOwner({ dataHome })
   const operations = {
     status: Effect.map(owner.status, formatBrowserStatus),
     enable: Effect.as(

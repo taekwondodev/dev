@@ -22,7 +22,8 @@ import {
   resolveSelection,
   saveSelection,
 } from '../src/launcher/preferences.ts'
-import { acquireExclusiveLock, acquireRuntime } from '../src/core/runtime-coordination.ts'
+import { acquireExclusiveLock } from '../src/core/lock-file.ts'
+import { acquireRuntime } from '../src/workspace/runtime-coordination.ts'
 
 const git = (cwd: string, args: readonly string[]) =>
   execFileSync('git', [...args], {

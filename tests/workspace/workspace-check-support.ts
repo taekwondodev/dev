@@ -20,7 +20,10 @@ import { WorkOwner } from '../../src/work/controller.ts'
 import type { WorkFailure, WorkOwnerService } from '../../src/work/domain.ts'
 import { loadPi, type PiApi } from '../../src/core/pi-runtime.ts'
 import { loadCatalog } from '../../src/launcher/profiles.ts'
-import { acquireRuntime, type CoordinationOptions } from '../../src/core/runtime-coordination.ts'
+import {
+  acquireRuntime,
+  type CoordinationOptions,
+} from '../../src/workspace/runtime-coordination.ts'
 import { makeLeadProgramStatus } from '../../src/core/program-status.ts'
 import { makeTerminalModuleSource } from '../../src/core/terminal-module.ts'
 import type { SessionEnd } from '../../src/launcher/session-end.ts'
@@ -31,7 +34,6 @@ import {
   type WorkspaceLifecycle,
 } from '../../src/workspace/domain.ts'
 import { makeWorkspaceHost } from '../../src/workspace/host.ts'
-import { publicationDestinationsLayer } from '../../src/workspace/tool.ts'
 import { makeWebReader, type WebReader } from '../../src/web/reader.ts'
 import { staticOnlyRenderer } from '../web/chrome-fixture.ts'
 import { TimedOut, waitFor, within } from '../wait.ts'
@@ -287,10 +289,9 @@ export const openHostRuntime = async (input: {
             : { onParkingChange: input.onParkingChange }),
         }).pipe(
           Effect.provide(
-            Layer.mergeAll(
-              Layer.succeed(RepositoryRoot, { resolve: input.repositoryRoot }),
-              publicationDestinationsLayer
-            ).pipe(Layer.provideMerge(nodeServicesWithCurrentEnvironment()))
+            Layer.succeed(RepositoryRoot, { resolve: input.repositoryRoot }).pipe(
+              Layer.provideMerge(nodeServicesWithCurrentEnvironment())
+            )
           )
         )
       )

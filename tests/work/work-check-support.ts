@@ -140,7 +140,6 @@ export const openWorkFixture = async (name: string) => {
           },
         },
         host: makeScriptedAgentHost(hostOverrides),
-        browserOwnerEntry: new URL('../web/browser-owner-entry.ts', import.meta.url),
         onOutcome: attempt => {
           outcomes.set(attempt.id, attempt)
           for (const deliver of awaited.get(attempt.id) ?? []) deliver(attempt)
@@ -163,12 +162,6 @@ export const openWorkFixture = async (name: string) => {
           return found !== undefined && done(found) ? found : undefined
         },
         TIMING
-      )
-    const leaf = (parent: string, taskId: string, done?: (record: AttemptView) => boolean) =>
-      attempt(
-        `leaf ${taskId} of ${parent}`,
-        record => record.owner.parent === parent && record.owner.taskId === taskId,
-        done
       )
     const outcome = (id: string): Promise<AttemptView> => {
       const delivered = outcomes.get(id)
@@ -201,7 +194,6 @@ export const openWorkFixture = async (name: string) => {
       call,
       records,
       attempt,
-      leaf,
       delegate,
       outcome,
       result,

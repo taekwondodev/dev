@@ -104,7 +104,6 @@ type AttemptRecordCreateFields = Pick<AttemptRecord, 'kind' | 'cwd' | 'controlle
       | 'completedAt'
       | 'pid'
       | 'access'
-      | 'coordinator'
       | 'selection'
       | 'worktreePath'
       | 'workflowTaskId'

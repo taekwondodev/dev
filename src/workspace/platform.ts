@@ -2,14 +2,11 @@ import { createHash, randomUUID } from 'node:crypto'
 import {
   closeSync,
   constants,
-  fstatSync,
   fsyncSync,
   lstatSync,
   mkdirSync,
   openSync,
-  readSync,
   realpathSync,
-  type BigIntStats,
   type Stats,
 } from 'node:fs'
 import { userInfo } from 'node:os'
@@ -30,8 +27,6 @@ export const lstatIfExists = (path: string) => {
 export const newId = (): WorkspaceId => WorkspaceId.make(randomUUID())
 export const now = (): number => Date.now()
 export const hash = (text: string): string => createHash('sha256').update(text).digest('hex')
-export const sha256Hex = (bytes: Uint8Array | string): string =>
-  createHash('sha256').update(bytes).digest('hex')
 
 export const isWithin = (root: string, path: string): boolean => {
   const rel = relative(root, path)
@@ -75,10 +70,10 @@ export const canonicalPath = (
   return { path: resolve(canonicalAncestor, ...missing), ancestor: canonicalAncestor, missing }
 }
 
-const canonicalDirectoryStat = (path: string): BigIntStats => {
-  let stat: BigIntStats
+export const assertCanonicalDirectory = (path: string): void => {
+  let stat: Stats
   try {
-    stat = lstatSync(path, { bigint: true })
+    stat = lstatSync(path)
   } catch (cause) {
     return unavailable(`Cannot inspect directory ${path}: ${errorText(cause)}`)
   }
@@ -91,85 +86,6 @@ const canonicalDirectoryStat = (path: string): BigIntStats => {
     return unavailable(`Cannot resolve directory ${path}: ${errorText(cause)}`)
   }
   if (resolved !== path) requireReview(`Checkout path is no longer canonical: ${path}`)
-  return stat
-}
-
-export const assertCanonicalDirectory = (path: string): void => {
-  canonicalDirectoryStat(path)
-}
-
-export const observeDevice = (path: string): string =>
-  String(BigInt.asUintN(32, canonicalDirectoryStat(path).dev))
-
-const SENSITIVE_NAMES = new Set([
-  '.env',
-  '.netrc',
-  '.npmrc',
-  '.pypirc',
-  '.git-credentials',
-  'auth.json',
-  'credentials',
-  'credentials.json',
-  'secrets.json',
-  'id_rsa',
-  'id_dsa',
-  'id_ecdsa',
-  'id_ed25519',
-])
-const SENSITIVE_SUFFIXES = [
-  '.pem',
-  '.key',
-  '.p12',
-  '.pfx',
-  '.jks',
-  '.keystore',
-  '.keychain',
-  '.keychain-db',
-  '.gpg',
-  '.asc',
-  '.kdbx',
-  '.mobileprovision',
-  '.p8',
-]
-const SENSITIVE_PARTS = [
-  'secret',
-  'password',
-  'passwd',
-  'token',
-  'credential',
-  'private_key',
-  'privatekey',
-]
-
-export const sensitiveName = (relativePath: string): boolean => {
-  const name = basename(relativePath).toLowerCase()
-  if (SENSITIVE_NAMES.has(name) || name.startsWith('.env.') || name.startsWith('id_rsa'))
-    return true
-  if (SENSITIVE_SUFFIXES.some(suffix => name.endsWith(suffix))) return true
-  if (relativePath.split('/').some(part => part === '.ssh' || part === '.aws' || part === '.gnupg'))
-    return true
-  return SENSITIVE_PARTS.some(part => name.includes(part))
-}
-
-export const regularFileDigest = (path: string): string => {
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-  try {
-    const info = fstatSync(fd)
-    if (!info.isFile()) return unavailable(`Not a regular file: ${path}`)
-    const digest = createHash('sha256')
-    const bytes = Buffer.allocUnsafe(64 * 1024)
-    let position = 0
-    for (;;) {
-      const count = readSync(fd, bytes, 0, bytes.length, position)
-      if (count === 0) break
-      digest.update(bytes.subarray(0, count))
-      position += count
-    }
-    if (position < info.size) return unavailable(`File was truncated while reading: ${path}`)
-    return digest.digest('hex')
-  } finally {
-    closeSync(fd)
-  }
 }
 
 export const fsyncPath = (path: string, directory = false): void => {

@@ -27,7 +27,6 @@ import {
   localMain,
   openSweepFixture,
   ready,
-  receiptsOf,
   rowOf,
   sweepSandbox,
   sweepWith,
@@ -222,48 +221,6 @@ try {
       assert.equal(existsSync(kept.managed.checkout), false)
       assert.equal(artifactsRowOf(next, orphanTask)?.outcome, 'removed')
       assert.equal(existsSync(orphan), false, 'a later closing sweep removes the orphan')
-    }
-  )
-
-  await claim(
-    'a sweep budget runs from when the host sent the request: of two allocations sent together, the one queued behind a sweep that used the budget defers every task instead of sweeping again, and both allocations succeed',
-    async () => {
-      const finishedOne = await finishedWorktree('queued-finished')
-      const late = await openLifecycle({
-        root,
-        startWorker: faultyWorker('clock-after-git-remove', finishedOne.managed.checkout),
-      })
-      try {
-        const writer = async (name: string) => {
-          const attachment = await late.attach({
-            conversation: conversation(),
-            cwd: userCheckout(name),
-          })
-          ready(await attachment.authorize({ kind: 'write' }))
-          return attachment
-        }
-        const first = await writer('queued-a')
-        const second = await writer('queued-b')
-        const allocated = await Promise.all([
-          first.authorize({ kind: 'delegated-write' }),
-          second.authorize({ kind: 'delegated-write' }),
-        ])
-        for (const result of allocated) ready(result)
-        const receipts = [...(await receiptsOf(first)), ...(await receiptsOf(second))]
-        assert.equal(receipts.length, 2, JSON.stringify(receipts))
-        const sweeping = receipts.filter(receipt =>
-          receipt.rows.some(row => row.kind === 'workspace' && row.outcome === 'removed')
-        )
-        const deferred = receipts.filter(
-          receipt =>
-            receipt.rows.length > 0 && receipt.rows.every(row => row.kind === 'task-deferred')
-        )
-        assert.equal(sweeping.length, 1, JSON.stringify(receipts))
-        assert.equal(deferred.length, 1, JSON.stringify(receipts))
-        assert.equal(existsSync(finishedOne.managed.checkout), false)
-      } finally {
-        await late.close()
-      }
     }
   )
 

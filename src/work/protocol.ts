@@ -14,7 +14,7 @@ import {
 import { outcomeText } from './model-text.ts'
 import type { WorkInput } from './tool-schema.ts'
 
-export { CoordinatorWorkInputSchema, LeadWorkInputSchema, type WorkInput } from './tool-schema.ts'
+export { LeadWorkInputSchema, type WorkInput } from './tool-schema.ts'
 
 export interface ChildTelemetryMessage {
   readonly model?: string
@@ -64,11 +64,11 @@ export const decodeWorkInput = <Input extends WorkInput>(
     )
 }
 
-const LeafOutcomeSchema = Schema.Struct({
+const OutcomeEntrySchema = Schema.Struct({
   outcome: AttemptOutcomeSchema,
   facts: AttemptFactsSchema,
 })
-export type OutcomeEntry = typeof LeafOutcomeSchema.Type
+export type OutcomeEntry = typeof OutcomeEntrySchema.Type
 
 const OUTCOME_MESSAGE = 'dev/work-result'
 

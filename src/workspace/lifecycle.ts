@@ -1,5 +1,4 @@
 import { Worker, type Transferable, type WorkerOptions } from 'node:worker_threads'
-import type * as Cause from 'effect/Cause'
 import * as Clock from 'effect/Clock'
 import * as Deferred from 'effect/Deferred'
 import * as Duration from 'effect/Duration'
@@ -7,14 +6,11 @@ import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
 import * as FiberSet from 'effect/FiberSet'
 import * as Option from 'effect/Option'
-import * as Queue from 'effect/Queue'
 import type * as Scope from 'effect/Scope'
-import * as Stream from 'effect/Stream'
 import {
   attachmentClosed,
   WorkspaceError,
   type HostReplace,
-  type SweepReceipt,
   type WorkspaceAttachment,
   type WorkspaceBinding,
   type WorkspaceLifecycle,
@@ -54,7 +50,6 @@ interface HostCallback {
 
 interface RemoteAttachment extends WorkspaceAttachment {
   refreshBinding(binding: WorkspaceBinding): void
-  deliverSweep(receipt: SweepReceipt): void
 }
 
 const unavailableError = (message: string): WorkspaceError =>
@@ -190,9 +185,6 @@ export const makeWorkspaceLifecycle = Effect.fnUntraced(function* (options?: {
         case 'host-callback':
           runHostCallback(message)
           return
-        case 'sweep-receipt':
-          attachments.get(message.attachmentId)?.deliverSweep(message.receipt)
-          return
         default: {
           const exhaustive: never = message
           fail(unavailableError(`Unexpected checkout response: ${String(exhaustive)}`))
@@ -306,11 +298,7 @@ export const makeWorkspaceLifecycle = Effect.fnUntraced(function* (options?: {
   ): Effect.Effect<WorkspaceRpcResults[K], WorkspaceError> =>
     Deferred.await(ready).pipe(Effect.andThen(send<K>(input, hostReplace, false)))
 
-  const makeAttachment = (
-    attachmentId: number,
-    binding: WorkspaceBinding,
-    receipts: Queue.Queue<SweepReceipt, Cause.Done>
-  ): RemoteAttachment => {
+  const makeAttachment = (attachmentId: number, binding: WorkspaceBinding): RemoteAttachment => {
     let current = binding
     let done = false
     const delegated = new Set<string>()
@@ -326,10 +314,6 @@ export const makeWorkspaceLifecycle = Effect.fnUntraced(function* (options?: {
       refreshBinding(next) {
         if (!done) current = next
       },
-      deliverSweep(receipt) {
-        if (!done) Queue.offerUnsafe(receipts, receipt)
-      },
-      sweeps: Stream.fromQueue(receipts),
       authorize: operation =>
         open(
           Effect.suspend(() => {
@@ -373,7 +357,6 @@ export const makeWorkspaceLifecycle = Effect.fnUntraced(function* (options?: {
       close: Effect.suspend(() => {
         if (done) return Effect.void
         done = true
-        Queue.endUnsafe(receipts)
         attachments.delete(attachmentId)
         return request({ op: 'close-attachment', attachmentId }).pipe(Effect.asVoid)
       }),
@@ -414,8 +397,7 @@ export const makeWorkspaceLifecycle = Effect.fnUntraced(function* (options?: {
         fail(cause)
         return yield* cause
       }
-      const receipts = yield* Queue.make<SweepReceipt, Cause.Done>()
-      const attachment = makeAttachment(opened.attachmentId, opened.binding, receipts)
+      const attachment = makeAttachment(opened.attachmentId, opened.binding)
       attachments.set(opened.attachmentId, attachment)
       return attachment satisfies WorkspaceAttachment
     }),
@@ -439,7 +421,5 @@ export const makeWorkspaceLifecycle = Effect.fnUntraced(function* (options?: {
       request({ op: 'record-target', taskId: input.taskId, target: input.target }).pipe(
         Effect.asVoid
       ),
-    recordPublication: input =>
-      request({ op: 'record-publication', reference: input.reference }).pipe(Effect.asVoid),
   }
 })

@@ -27,17 +27,9 @@ import * as Exit from 'effect/Exit'
 import * as Scope from 'effect/Scope'
 import { makeClaims } from '../workspace/workspace-check-support.ts'
 import { holdsFor, waitUntil } from '../wait.ts'
-import {
-  assertCopyReleased,
-  makeChromeSource,
-  openRenderer,
-  ownerExited,
-  ownerPublished,
-  selectOwnerFixture,
-} from './chrome-fixture.ts'
+import { assertCopyReleased, makeChromeSource } from './chrome-fixture.ts'
 import { CHROME_EXECUTABLES, findChrome, makeBrowserProfileOwner } from '../../src/web/profile.ts'
-import { makeBrowserAdmin } from '../../src/web/browser-admin.ts'
-import { makeRenderSubrequestPolicy } from '../../src/web/browser-owner.ts'
+import { makeRenderSubrequestPolicy, makeSessionRenderer } from '../../src/web/session-renderer.ts'
 import {
   BrowserError,
   launchChrome,
@@ -380,21 +372,16 @@ const profileOptions = {
   sourceUserData,
   chromeExecutables: CHROME_EXECUTABLES,
 }
-mkdirSync(join(fixture, 'authority'), { recursive: true, mode: 0o700 })
-selectOwnerFixture({
-  sourceUserData,
-  chromeExecutables: CHROME_EXECUTABLES,
-  chromeArguments: ['--host-resolver-rules=MAP *.fixture.invalid 127.0.0.1'],
-  browserIdleMs: 30_000,
-  firstClientGraceMs: 120_000,
-  emptyOwnerGraceMs: 0,
-  installationPath: fixture,
-  namespacePath: join(fixture, 'authority'),
-  allowSuffix: '.fixture.invalid',
-  blockedHosts: [BLOCKED_HOST],
-  slowHosts: { 'slow.fixture.invalid': 3000 },
-})
-const admin = makeBrowserAdmin(profileOptions)
+const profileOwner = makeBrowserProfileOwner(profileOptions)
+const renderResolver: AddressResolver = host => {
+  if (host === BLOCKED_HOST)
+    return Effect.fail(new WebNetworkError({ reason: 'destination', message: `refused ${host}` }))
+  if (host === 'slow.fixture.invalid')
+    return Effect.succeed('127.0.0.1').pipe(Effect.delay(Duration.millis(3000)))
+  return host.endsWith('.fixture.invalid')
+    ? Effect.succeed('127.0.0.1')
+    : Effect.fail(new WebNetworkError({ reason: 'destination', message: `refused ${host}` }))
+}
 const readerScope = Scope.makeUnsafe()
 const openReader = (
   overrides: Partial<Parameters<typeof makeWebReader>[0]> = {},
@@ -403,7 +390,13 @@ const openReader = (
   Effect.runPromise(
     Scope.provide(scope)(
       Effect.flatMap(
-        Effect.promise(() => openRenderer(dataHome, scope)),
+        makeSessionRenderer({
+          dataHome,
+          profile: profileOptions,
+          resolveAddress: renderResolver,
+          chromeArguments: ['--host-resolver-rules=MAP *.fixture.invalid 127.0.0.1'],
+          browserIdle: Duration.seconds(30),
+        }),
         renderer =>
           makeWebReader({
             renderer,
@@ -1688,10 +1681,14 @@ try {
       }
     )
     await claim(
-      'a fresh browser launch refreshes authentication data from the source, and the copy is released once the shared browser settles',
+      'a fresh browser launch refreshes authentication data from the source, and the copy is released once the browser settles',
       async () => {
-        assert.equal((await Effect.runPromise(admin.revoke(Duration.seconds(10)))).kind, 'removed')
-        await Effect.runPromise(admin.enable)
+        await Effect.runPromise(reader.endSession('refresh test'))
+        assert.equal(
+          (await Effect.runPromise(profileOwner.revoke(Duration.seconds(10)))).kind,
+          'removed'
+        )
+        await Effect.runPromise(profileOwner.enable)
         await assertCopyReleased(profileOptions, 'after the revocation settled the browser')
         writeCookies(ROTATED)
         rotatedBefore = sha(cookiesPath)
@@ -1702,8 +1699,12 @@ try {
     await claim(
       'a cookie database locked exclusively by Chrome fails the coherent snapshot with an actionable limitation on the static text, without launching',
       async () => {
-        assert.equal((await Effect.runPromise(admin.revoke(Duration.seconds(10)))).kind, 'removed')
-        await Effect.runPromise(admin.enable)
+        await Effect.runPromise(reader.endSession('locked cookie test'))
+        assert.equal(
+          (await Effect.runPromise(profileOwner.revoke(Duration.seconds(10)))).kind,
+          'removed'
+        )
+        await Effect.runPromise(profileOwner.enable)
         const holder = new DatabaseSync(cookiesPath)
         holder.exec('BEGIN EXCLUSIVE')
         try {
@@ -1729,7 +1730,8 @@ try {
     await claim(
       'revocation disables further authenticated launches and removes only the dev-owned copy; enable restores it',
       async () => {
-        const revoked = await Effect.runPromise(admin.revoke(Duration.seconds(10)))
+        await Effect.runPromise(reader.endSession('revoke test'))
+        const revoked = await Effect.runPromise(profileOwner.revoke(Duration.seconds(10)))
         assert.equal(revoked.kind, 'removed')
         assert.ok(!existsSync(join(dataHome, 'browser', 'user-data')))
         assert.ok(existsSync(cookiesPath), 'the source profile is untouched')
@@ -1745,11 +1747,11 @@ try {
           disabled.document.limitations.join('\n'),
           /Chrome unavailable: Chrome reads are disabled\. Run `dev browser enable`/
         )
-        const status = await Effect.runPromise(admin.status)
-        assert.equal(status.profile.enabled, false)
-        assert.equal(status.profile.copy, undefined)
-        await Effect.runPromise(admin.enable)
-        assert.equal((await Effect.runPromise(admin.status)).profile.enabled, true)
+        const status = await Effect.runPromise(profileOwner.status)
+        assert.equal(status.enabled, false)
+        assert.equal(status.copy, undefined)
+        await Effect.runPromise(profileOwner.enable)
+        assert.equal((await Effect.runPromise(profileOwner.status)).enabled, true)
       }
     )
     await claim(
@@ -1860,16 +1862,17 @@ try {
         assert.equal(kept.kind, 'kept-live')
         assert.ok(existsSync(join(dataHome, 'browser', 'user-data', 'Default', 'Cookies')))
         assert.equal((await Effect.runPromise(owner.status)).enabled, false)
-        documentOf(await read(reader, { url: `${origin}/account` }))
-        await Effect.runPromise(reader.endSession('revoke test'))
         assert.match(
           documentOf(await read(reader, { url: `${origin}/account` })).document.limitations.join(
             '\n'
           ),
           /Chrome unavailable: Chrome reads are disabled/
         )
-        assert.equal((await Effect.runPromise(admin.revoke(Duration.seconds(10)))).kind, 'removed')
-        await Effect.runPromise(admin.enable)
+        assert.equal(
+          (await Effect.runPromise(profileOwner.revoke(Duration.seconds(10)))).kind,
+          'removed'
+        )
+        await Effect.runPromise(profileOwner.enable)
       }
     )
     await claim(
@@ -1899,7 +1902,7 @@ try {
       }
     )
     await claim(
-      'ending the session while a render is in progress interrupts that read instead of waiting for it, and leaves the shared browser serving other clients',
+      'concurrent readers use an ephemeral APFS CoW copy when the primary lock is held, interrupt cleanly on endSession, and remove ephemeral copies on exit',
       async () => {
         const ending = await openReader()
         const peer = await openReader()
@@ -1910,6 +1913,8 @@ try {
           requests => requests > 0,
           { attempts: 200, intervalMs: 50 }
         )
+        const peerSlice = renderedOf(await read(peer, { url: `${origin}/account` }))
+        assert.match(peerSlice.text, /ACCOUNT MARKER ROTATED/)
         const started = Date.now()
         await Effect.runPromise(ending.endSession('shutdown test'))
         assert.ok(
@@ -1918,12 +1923,16 @@ try {
         )
         assert.match(failureOf(await pending), /conversation ended/)
         for (const response of hanging.splice(0)) response.end('')
-        assert.ok(ownerPublished(dataHome), 'the shared owner outlived the ended reader session')
         assert.match(
           documentOf(await read(peer, { url: `${origin}/js.html` })).text,
           /Rendered Heading/
         )
         await Effect.runPromise(peer.endSession('peer done'))
+        assert.deepEqual(
+          readdirSync(join(dataHome, 'browser')).filter(name => name.startsWith('ephemeral-')),
+          [],
+          'ephemeral profile copies were removed on session end'
+        )
       }
     )
     await claim(
@@ -2131,7 +2140,6 @@ worker.onerror = error => { lines.push("worker error: " + error.message); finish
   )
 } finally {
   await Effect.runPromise(Scope.close(readerScope, Exit.void))
-  await ownerExited(dataHome).catch(() => false)
   server.close()
   rmSync(fixture, { recursive: true, force: true })
 }
