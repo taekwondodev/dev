@@ -24,7 +24,7 @@ import {
 } from './domain.ts'
 import { gitRoot, globalPiAgentDir, globalPiAuthPath } from '../launcher/preferences.ts'
 import { loadPi, type PiApi } from '../core/pi-runtime.ts'
-import { acquireRuntime } from '../core/runtime-coordination.ts'
+import { acquireRuntime } from '../workspace/runtime-coordination.ts'
 import type { ChildMessage, ChildResultMessage } from './protocol.ts'
 import {
   composeResources,
@@ -34,7 +34,6 @@ import {
 } from '../launcher/profiles.ts'
 import { AbsolutePath, WorkspaceGrantSchema } from '../workspace/domain.ts'
 import { childWorkspaceExtension, type CheckChildWorkspace } from './child-workspace.ts'
-import type { BrowserOwnerError } from '../web/browser-client.ts'
 import { CODEMODE_EXTENSION, CODEMODE_TOOL, READ_URL_TOOL } from '../core/integrated-tools.ts'
 import {
   BACKGROUND_COMPACTION_EXTENSION,
@@ -46,6 +45,7 @@ import {
   createWebExtension,
   WEB_EXTENSION,
   type AddressResolver,
+  type SessionRendererOptions,
   type WebReader,
 } from '../web/index.ts'
 import { makeNativeWrites } from '../workspace/native-write.ts'
@@ -179,6 +179,7 @@ export interface AgentHost {
     readonly codemodeOutputLimit: Pi.ExtensionFactory
   }
   readonly resolveAddress?: AddressResolver
+  readonly browserOptions?: Omit<SessionRendererOptions, 'dataHome'>
   readonly createModelRuntime?: (
     pi: LoadedPiInfo,
     request: ChildRequest
@@ -214,7 +215,6 @@ export interface ChildRunOptions {
   readonly host?: AgentHost
   readonly signal?: AbortSignal
   readonly checkWorkspace: CheckChildWorkspace
-  readonly ensureBrowserOwner: Effect.Effect<void, BrowserOwnerError>
   readonly coordinator?: CoordinatorLink
   readonly logs?: ChildLogSink
   readonly processes?: ChildProcessTracker
@@ -1259,7 +1259,7 @@ const loadPiOnce = (
 
 const makeLazyChildWebReader = Effect.fnUntraced(function* (options: {
   readonly dataHome: string
-  readonly ensureOwner: Effect.Effect<void, BrowserOwnerError>
+  readonly browserOptions?: Omit<SessionRendererOptions, 'dataHome'>
   readonly resolveAddress?: AddressResolver
   readonly readerScope: Scope.Scope
 }): Effect.fn.Return<WebReader> {
@@ -1268,12 +1268,15 @@ const makeLazyChildWebReader = Effect.fnUntraced(function* (options: {
   const browserRenderer = yield* Effect.cached(
     Effect.gen(function* () {
       const { makeSessionRenderer } = yield* Effect.promise(
-        () => import('../web/browser-client.ts')
+        () => import('../web/session-renderer.ts')
       )
       return yield* Scope.provide(options.readerScope)(
         makeSessionRenderer({
+          ...options.browserOptions,
           dataHome: options.dataHome,
-          ensureOwner: options.ensureOwner,
+          ...(options.resolveAddress === undefined
+            ? {}
+            : { resolveAddress: options.resolveAddress }),
         })
       )
     })
@@ -1322,7 +1325,7 @@ const acquireSession = Effect.fn('acquireSession')(function* (
   request: ChildRequest,
   options: ChildRunOptions
 ) {
-  const { host, signal, checkWorkspace, ensureBrowserOwner, coordinator, logs, processes } = options
+  const { host, signal, checkWorkspace, coordinator, logs, processes } = options
   if (signal?.aborted) return yield* new ChildError({ message: RUN_CANCELLED })
   const { lease, loaded, profile } = yield* Effect.all(
     {
@@ -1392,7 +1395,7 @@ const acquireSession = Effect.fn('acquireSession')(function* (
       codemodeOutputLimit: resolveCodemodeOutputLimit(),
       webReader: makeLazyChildWebReader({
         dataHome: request.dataHome,
-        ensureOwner: ensureBrowserOwner,
+        ...(host?.browserOptions === undefined ? {} : { browserOptions: host.browserOptions }),
         ...(host?.resolveAddress === undefined ? {} : { resolveAddress: host.resolveAddress }),
         readerScope,
       }),

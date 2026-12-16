@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import {
   closeSync,
   constants,
@@ -6,6 +7,7 @@ import {
   fstatSync,
   lstatSync,
   openSync,
+  readdirSync,
   realpathSync,
   rmSync,
 } from 'node:fs'
@@ -14,10 +16,11 @@ import type * as WorkerThreads from 'node:worker_threads'
 import * as Duration from 'effect/Duration'
 import * as Effect from 'effect/Effect'
 import * as Schedule from 'effect/Schedule'
+import * as Schema from 'effect/Schema'
 import { runtimeEntryUrl } from '../core/installation-root.ts'
 import { errorText } from '../core/error-text.ts'
 import { native as nativeAddon } from '../core/native.ts'
-import { acquireExclusiveLock, type GateRelease } from '../core/runtime-coordination.ts'
+import { acquireExclusiveLock, type GateRelease } from '../core/lock-file.ts'
 import {
   activeProfileDirectory,
   browserProfilePaths,
@@ -34,7 +37,6 @@ import {
   type RefreshInput,
   type RefreshOutput,
 } from './profile-sync.ts'
-import { BrowserProfileError, type RevocationOutcome } from './browser-protocol.ts'
 
 export {
   browserProfilePaths,
@@ -45,15 +47,24 @@ export {
   findChrome,
   privateBrowserDirectory,
   type BrowserProfilePaths,
+  type CopyState,
   type ProfileCopy,
   type RefreshInput,
   type RefreshOutput,
 } from './profile-sync.ts'
-export {
+
+export class BrowserProfileError extends Schema.TaggedError<
   BrowserProfileError,
-  RevocationOutcomeSchema,
-  type RevocationOutcome,
-} from './browser-protocol.ts'
+  { readonly brand: unique symbol }
+>()('BrowserProfileError', {
+  reason: Schema.Literals(['chrome-missing', 'disabled', 'source', 'copy', 'in-use', 'storage']),
+  message: Schema.String,
+}) {}
+
+export type RevocationOutcome =
+  | { readonly kind: 'removed'; readonly path: string }
+  | { readonly kind: 'already-absent' }
+  | { readonly kind: 'kept-live'; readonly path: string }
 
 const fail = (reason: BrowserProfileError['reason'], message: string) =>
   new BrowserProfileError({ reason, message })
@@ -73,13 +84,19 @@ export interface AcquiredProfile {
   readonly release: () => void
 }
 
+export interface AcquireProfileOptions {
+  readonly allowEphemeral?: boolean
+}
+
 export interface BrowserProfileOwner {
   readonly paths: BrowserProfilePaths
   readonly status: Effect.Effect<BrowserProfileStatus, BrowserProfileError>
   readonly disabled: Effect.Effect<boolean, BrowserProfileError>
-  readonly acquire: (now: number) => Effect.Effect<AcquiredProfile, BrowserProfileError>
+  readonly acquire: (
+    now: number,
+    options?: AcquireProfileOptions
+  ) => Effect.Effect<AcquiredProfile, BrowserProfileError>
   readonly disable: Effect.Effect<void, BrowserProfileError>
-  readonly removeHeldCopy: Effect.Effect<RevocationOutcome, BrowserProfileError>
   readonly revoke: (
     settleWithin: Duration.Duration
   ) => Effect.Effect<RevocationOutcome, BrowserProfileError>
@@ -103,6 +120,7 @@ export interface BrowserProfileOptions {
 
 const lockConflict = 'Dev still has the Chrome profile copy locked.'
 const LOCK_RETRY_INTERVAL = Duration.millis(250)
+const EPHEMERAL_PREFIX = 'ephemeral-'
 
 const withLock = <A>(paths: BrowserProfilePaths, run: (release: GateRelease) => A): A => {
   privateBrowserDirectory(paths.root)
@@ -253,6 +271,53 @@ const refreshProfileCopyAsync = (
     })
   })
 
+const removeDirectoryBelow = (root: string, target: string): boolean => {
+  const info = lstatSync(target, { throwIfNoEntry: false })
+  if (info === undefined) return false
+  if (info.isSymbolicLink()) {
+    rmSync(target, { force: true })
+    return true
+  }
+  const realRoot = realpathSync.native(root)
+  const realTarget = realpathSync.native(target)
+  if (realTarget !== realRoot && realTarget.startsWith(`${realRoot}/`)) {
+    nativeAddon().removePathRecursive(realTarget)
+    return true
+  }
+  return false
+}
+
+const sweepIdleEphemeralCopies = (
+  root: string
+): { readonly removed: boolean; readonly live: boolean } => {
+  if (!existsSync(root)) return { removed: false, live: false }
+  let removed = false
+  let live = false
+  for (const name of readdirSync(root)) {
+    if (!name.startsWith(EPHEMERAL_PREFIX)) continue
+    const dir = join(root, name)
+    const lockPath = join(dir, 'profile.lock')
+    let release: GateRelease | undefined
+    try {
+      const info = lstatSync(dir, { throwIfNoEntry: false })
+      if (info === undefined) continue
+      if (info.isSymbolicLink() || !info.isDirectory()) {
+        rmSync(dir, { force: true })
+        removed = true
+        continue
+      }
+      if (existsSync(lockPath)) release = acquireExclusiveLock(lockPath, lockConflict)
+      if (removeDirectoryBelow(root, dir)) removed = true
+    } catch (cause) {
+      const message = errorText(cause)
+      if (message.includes(lockConflict)) live = true
+    } finally {
+      release?.()
+    }
+  }
+  return { removed, live }
+}
+
 export const makeBrowserProfileOwner = (options: BrowserProfileOptions): BrowserProfileOwner => {
   const paths = browserProfilePaths(options.dataHome)
   const source = options.sourceUserData ?? chromeUserData()
@@ -267,23 +332,13 @@ export const makeBrowserProfileOwner = (options: BrowserProfileOptions): Browser
     }
   }
   const removeCopy = (): RevocationOutcome => {
-    const info = lstatSync(paths.userDataDir, { throwIfNoEntry: false })
-    let removed = false
-    if (info !== undefined) {
-      if (info.isSymbolicLink()) {
-        rmSync(paths.userDataDir, { force: true })
-        removed = true
-      } else {
-        const root = realpathSync.native(paths.root)
-        const real = realpathSync.native(paths.userDataDir)
-        if (real !== root && real.startsWith(`${root}/`)) {
-          nativeAddon().removePathRecursive(real)
-          removed = true
-        }
-      }
-    }
+    const ephemeral = sweepIdleEphemeralCopies(paths.root)
+    const removedPrimary = removeDirectoryBelow(paths.root, paths.userDataDir)
     rmSync(paths.state, { force: true })
-    return removed ? { kind: 'removed', path: paths.userDataDir } : { kind: 'already-absent' }
+    if (ephemeral.live) return { kind: 'kept-live', path: paths.root }
+    return removedPrimary || ephemeral.removed
+      ? { kind: 'removed', path: paths.userDataDir }
+      : { kind: 'already-absent' }
   }
   const writeDisabled = (): void => {
     privateBrowserDirectory(paths.root)
@@ -311,7 +366,6 @@ export const makeBrowserProfileOwner = (options: BrowserProfileOptions): Browser
     paths,
     disabled: native(() => regularSource(paths.disabled)),
     disable: native(writeDisabled),
-    removeHeldCopy: native(removeCopy),
     status: native(() => {
       let inUse = false
       try {
@@ -331,20 +385,58 @@ export const makeBrowserProfileOwner = (options: BrowserProfileOptions): Browser
         inUse,
       }
     }),
-    acquire: now =>
+    acquire: (now, acquireOptions) =>
       Effect.uninterruptibleMask(restore =>
         Effect.gen(function* () {
-          const release = yield* native(() => {
-            privateBrowserDirectory(paths.root)
-            try {
-              return acquireExclusiveLock(paths.lock, lockConflict)
-            } catch (cause) {
-              throw fail('in-use', errorText(cause))
+          const lockAttempt = yield* Effect.exit(
+            native(() => {
+              privateBrowserDirectory(paths.root)
+              try {
+                return acquireExclusiveLock(paths.lock, lockConflict)
+              } catch (cause) {
+                throw fail('in-use', errorText(cause))
+              }
+            })
+          )
+          let targetPaths: BrowserProfilePaths = paths
+          let release: () => void
+          if (lockAttempt._tag === 'Success') {
+            release = lockAttempt.value
+          } else {
+            const error = lockAttempt.cause.reasons[0]
+            const isInUse =
+              error?._tag === 'Fail' &&
+              error.error instanceof BrowserProfileError &&
+              error.error.reason === 'in-use'
+            if (!isInUse || acquireOptions?.allowEphemeral !== true)
+              return yield* Effect.failCause(lockAttempt.cause)
+            const ephemeralRoot = join(paths.root, `${EPHEMERAL_PREFIX}${randomUUID()}`)
+            const ephemeralLock = join(ephemeralRoot, 'profile.lock')
+            const unlockEphemeral = yield* native(() => {
+              privateBrowserDirectory(ephemeralRoot)
+              return acquireExclusiveLock(ephemeralLock, lockConflict)
+            })
+            targetPaths = {
+              root: ephemeralRoot,
+              userDataDir: join(ephemeralRoot, 'user-data'),
+              lock: ephemeralLock,
+              disabled: paths.disabled,
+              state: join(ephemeralRoot, 'copy-state.json'),
             }
-          })
+            let cleaned = false
+            release = () => {
+              if (cleaned) return
+              cleaned = true
+              try {
+                removeDirectoryBelow(paths.root, ephemeralRoot)
+              } finally {
+                unlockEphemeral()
+              }
+            }
+          }
           return yield* restore(
             refreshProfileCopyAsync({
-              paths,
+              paths: targetPaths,
               source,
               chromeExecutables: options.chromeExecutables,
               now,

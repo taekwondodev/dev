@@ -1,28 +1,29 @@
-import { createHash, randomUUID } from 'node:crypto'
-import {
-  closeSync,
-  constants,
-  existsSync,
-  fchmodSync,
-  fstatSync,
-  lstatSync,
-  mkdirSync,
-  openSync,
-  readSync,
-  readdirSync,
-  realpathSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs'
+import { createHash } from 'node:crypto'
+import { lstatSync, mkdirSync, readdirSync, realpathSync, rmSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import * as Effect from 'effect/Effect'
-import * as Predicate from 'effect/Predicate'
 import * as Schema from 'effect/Schema'
 import * as Semaphore from 'effect/Semaphore'
 import type * as Scope from 'effect/Scope'
-import { INSTALLATION_ROOT } from './installation-root.ts'
-import { native as nativeAddon } from './native.ts'
+import { INSTALLATION_ROOT } from '../core/installation-root.ts'
+import {
+  CoordinationError,
+  lockFile,
+  prepareCoordination,
+  privateLockDirectory,
+  RETIRED_CONVERSATION_LOCKS,
+  retireConversationLocks,
+  toCoordinationError,
+  type GateRelease,
+} from '../core/lock-file.ts'
+import { authorityPaths, defaultAuthorityRoot, type AuthorityPaths } from './authority-root.ts'
+import { invalid, unavailable, WorkspaceId } from './domain.ts'
+import {
+  acquireConversationFileGate,
+  acquirePathGates,
+  acquireProtocolGateWithId,
+  MOMENTARY_HOLD_WAIT_MS,
+} from './gates.ts'
 import {
   assertCanonicalDirectory,
   assertPrivateDirectoryInfo,
@@ -33,32 +34,9 @@ import {
   conversationFileSlot,
   isWithin,
   lstatIfExists,
-} from '../workspace/platform.ts'
-import type { WorkspaceAuthority } from '../workspace/authority.ts'
-import {
-  authorityPaths,
-  defaultAuthorityRoot,
-  type AuthorityPaths,
-} from '../workspace/authority-root.ts'
-import {
-  acquireConversationFileGate,
-  acquirePathGates,
-  acquireProtocolGateWithId,
-  MOMENTARY_HOLD_WAIT_MS,
-  type GateRelease,
-} from '../workspace/gates.ts'
-import { invalid, unavailable, WorkspaceId } from '../workspace/domain.ts'
-import { errorText, hasErrorCode } from './error-text.ts'
+} from './platform.ts'
 
-export type { GateRelease } from '../workspace/gates.ts'
-
-export class CoordinationError extends Schema.TaggedError<
-  CoordinationError,
-  { readonly brand: unique symbol }
->()('CoordinationError', {
-  message: Schema.String,
-  cause: Schema.optional(Schema.Defect()),
-}) {}
+export { CoordinationError, type GateRelease } from '../core/lock-file.ts'
 
 export interface ConversationClaim {
   readonly path: string
@@ -78,20 +56,16 @@ export interface RuntimeLease {
   ) => Effect.Effect<A, E | CoordinationError, R>
 }
 
-const installationPath = INSTALLATION_ROOT
-
 export interface CoordinationOptions {
   readonly installationPath?: string
   readonly namespacePath?: string
 }
 
-const toCoordinationError = (cause: unknown): CoordinationError =>
-  cause instanceof CoordinationError
-    ? cause
-    : new CoordinationError({
-        message: errorText(cause),
-        cause,
-      })
+const native = <A>(operation: () => A): Effect.Effect<A, CoordinationError> =>
+  Effect.try({
+    try: operation,
+    catch: toCoordinationError,
+  })
 
 const canonicalAuthorityRoot = (requested: string): string => {
   if (!isAbsolute(requested)) invalid('Dev storage needs an absolute path')
@@ -105,14 +79,14 @@ const sourcePresence = Effect.fnUntraced(function* (
   options: CoordinationOptions
 ): Effect.fn.Return<GateRelease, CoordinationError> {
   const checked = yield* native(() => {
-    const source = realpathSync.native(options.installationPath ?? installationPath)
+    const source = realpathSync.native(options.installationPath ?? INSTALLATION_ROOT)
     const namespaceRoot = canonicalAuthorityRoot(options.namespacePath ?? defaultAuthorityRoot())
     const paths = authorityPaths(namespaceRoot)
     return { source, namespaceRoot, paths, inside: isWithin(paths.worktrees, source) }
   })
   if (!checked.inside) return () => {}
   const { WorkspaceAuthority, getWorkspace } = yield* Effect.tryPromise({
-    try: () => import('../workspace/authority.ts'),
+    try: () => import('./authority.ts'),
     catch: toCoordinationError,
   })
   return yield* native(() => {
@@ -167,44 +141,6 @@ const sourcePresence = Effect.fnUntraced(function* (
     }
   })
 })
-const LOCK_MARKER = 'dev-lock\n'
-const MAX_VALIDATED_COORDINATION_LOCKS = 512
-const validatedCoordinationLocks = new Set<string>()
-
-const native = <A>(operation: () => A): Effect.Effect<A, CoordinationError> =>
-  Effect.try({
-    try: operation,
-    catch: cause =>
-      cause instanceof CoordinationError
-        ? cause
-        : new CoordinationError({
-            message: errorText(cause),
-            cause,
-          }),
-  })
-
-const privateDirectory = (path: string): void => {
-  let fd: number | undefined
-  try {
-    try {
-      fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
-    } catch (cause) {
-      if (!hasErrorCode(cause, 'ENOENT')) throw cause
-      mkdirSync(path, { recursive: true, mode: 0o700 })
-      fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
-    }
-    const info = fstatSync(fd)
-    const uid = process.geteuid?.() ?? -1
-    if (!info.isDirectory() || info.uid !== uid) throw new Error(`Invalid lock directory: ${path}`)
-    if ((info.mode & 0o7777) !== 0o700) fchmodSync(fd, 0o700)
-  } finally {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd)
-      } catch {}
-    }
-  }
-}
 
 const canonicalConversation = (path: string): string => {
   const absolute = resolve(path)
@@ -225,140 +161,6 @@ const canonicalConversation = (path: string): string => {
   return canonical
 }
 
-const publishLockFile = (path: string): void => {
-  if (lstatIfExists(path) !== undefined) return
-  const candidate = `${path}.${randomUUID()}.tmp`
-  let fd: number | undefined
-  let renamed = false
-  try {
-    fd = openSync(
-      candidate,
-      constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
-      0o600
-    )
-    writeFileSync(fd, LOCK_MARKER, 'utf8')
-    closeSync(fd)
-    fd = undefined
-    renamed = nativeAddon().renameExclusive(candidate, path)
-  } finally {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd)
-      } catch {}
-    }
-    if (!renamed) {
-      try {
-        rmSync(candidate, { force: true })
-      } catch {}
-    }
-  }
-}
-
-const readLockMarker = (fd: number): string => {
-  const buffer = Buffer.allocUnsafe(32)
-  const bytes = readSync(fd, buffer, 0, buffer.length, 0)
-  return buffer.toString('utf8', 0, bytes)
-}
-
-const lockFile = (
-  path: string,
-  shared: boolean,
-  conflict: string,
-  create = true,
-  waitMs = 0
-): (() => void) => {
-  const addon = nativeAddon()
-  let acquired = addon.flockAcquire(path, shared, waitMs, false)
-  if (!acquired.ok && acquired.kind === 'missing' && create) {
-    publishLockFile(path)
-    acquired = addon.flockAcquire(path, shared, waitMs, false)
-  }
-  if (!acquired.ok) {
-    if (acquired.kind === 'busy') throw new CoordinationError({ message: conflict })
-    if (acquired.kind === 'missing') throw new Error(`Lock file does not exist: ${path}`)
-    throw new Error(`Invalid lock file: ${path}`)
-  }
-  const { fd } = acquired
-  try {
-    const uid = process.geteuid?.() ?? -1
-    if (acquired.nlink !== 1 || acquired.uid !== uid || (acquired.mode & 0o077) !== 0)
-      throw new Error(`Invalid lock file: ${path}`)
-    const cacheKey = `${path}\0${acquired.dev}:${acquired.ino}`
-    if (!validatedCoordinationLocks.has(cacheKey)) {
-      if (readLockMarker(fd) !== LOCK_MARKER) throw new Error(`Unknown lock file format: ${path}`)
-      if (validatedCoordinationLocks.size >= MAX_VALIDATED_COORDINATION_LOCKS)
-        validatedCoordinationLocks.clear()
-      validatedCoordinationLocks.add(cacheKey)
-    }
-    let closed = false
-    return () => {
-      if (closed) return
-      addon.flockRelease(fd)
-      closed = true
-    }
-  } catch (cause) {
-    try {
-      addon.flockRelease(fd)
-    } catch {}
-    throw cause
-  }
-}
-
-export const acquireExclusiveLock = (path: string, conflict: string, waitMs = 0): GateRelease =>
-  lockFile(path, false, conflict, true, waitMs)
-
-export const holdExistingInstallationForRemoval = (checkout: string): GateRelease => {
-  let directory = checkout
-  for (const part of ['.dev', 'coordination']) {
-    directory = join(directory, part)
-    try {
-      const info = lstatSync(directory)
-      if (!info.isDirectory())
-        throw new CoordinationError({ message: `Invalid lock directory: ${directory}` })
-    } catch (cause) {
-      if (Predicate.isObject(cause) && cause.code === 'ENOENT') return () => {}
-      throw cause
-    }
-  }
-  return lockFile(
-    join(directory, 'installation.lock'),
-    false,
-    `Target installation is still in use: ${checkout}`,
-    false
-  )
-}
-
-const prepareCoordination = (options: CoordinationOptions): string => {
-  const home = join(options.installationPath ?? installationPath, '.dev')
-  privateDirectory(home)
-  const root = join(realpathSync.native(home), 'coordination')
-  privateDirectory(root)
-  return root
-}
-
-const RETIRED_CONVERSATION_LOCKS = /^conversations\.[0-9a-f-]{36}\.retired$/
-
-const retireConversationLocks = (root: string): void => {
-  let releaseInstallation: GateRelease
-  try {
-    releaseInstallation = lockFile(
-      join(root, 'installation.lock'),
-      false,
-      'Dev runtimes or maintenance hold the installation'
-    )
-  } catch (cause) {
-    if (cause instanceof CoordinationError) return
-    throw cause
-  }
-  try {
-    const current = join(root, 'conversations')
-    if (existsSync(current))
-      renameSync(current, join(root, `conversations.${randomUUID()}.retired`))
-  } finally {
-    releaseInstallation()
-  }
-}
-
 export const purgeConversationLocks = (
   options: CoordinationOptions = {}
 ): Effect.Effect<void, CoordinationError> =>
@@ -366,7 +168,7 @@ export const purgeConversationLocks = (
     sourcePresence(options),
     () =>
       native(() => {
-        const root = prepareCoordination(options)
+        const root = prepareCoordination(options.installationPath)
         retireConversationLocks(root)
         for (const entry of readdirSync(root, { withFileTypes: true }))
           if (entry.isDirectory() && RETIRED_CONVERSATION_LOCKS.test(entry.name))
@@ -375,26 +177,6 @@ export const purgeConversationLocks = (
     releaseSource => Effect.sync(releaseSource)
   )
 
-export const holdConversationInventory = (
-  authority: WorkspaceAuthority,
-  dataHome: string,
-  mode: 'reader' | 'removal'
-): GateRelease => {
-  authority.initialize()
-  const gates = acquirePathGates(
-    authority.paths,
-    join(realpathSync.native(dataHome), '.conversation-inventory'),
-    mode
-  )
-  return () => {
-    try {
-      gates.writer?.()
-    } finally {
-      gates.use()
-    }
-  }
-}
-
 const makeRuntimeLease = Effect.fnUntraced(function* (
   dataHome: string,
   options: CoordinationOptions
@@ -402,7 +184,7 @@ const makeRuntimeLease = Effect.fnUntraced(function* (
   const releaseSource = yield* sourcePresence(options)
   const { root, home, releaseInstallation } = yield* native(() => {
     try {
-      const coordinationRoot = prepareCoordination(options)
+      const coordinationRoot = prepareCoordination(options.installationPath)
       mkdirSync(dataHome, { recursive: true, mode: 0o700 })
       const resolvedHome = realpathSync.native(dataHome)
       const installation = lockFile(
@@ -463,7 +245,7 @@ const makeRuntimeLease = Effect.fnUntraced(function* (
     })
     if (warm !== undefined) return warm
     const { WorkspaceAuthority } = yield* Effect.tryPromise({
-      try: () => import('../workspace/authority.ts'),
+      try: () => import('./authority.ts'),
       catch: toCoordinationError,
     })
     return yield* native(() => {
@@ -523,7 +305,7 @@ const makeRuntimeLease = Effect.fnUntraced(function* (
     pendingKeys: readonly string[],
     rawPath: string
   ): void => {
-    privateDirectory(join(root, 'conversations'))
+    privateLockDirectory(join(root, 'conversations'))
     const retained = new Set(claims.keys())
     try {
       for (const key of pendingKeys) {
@@ -646,7 +428,7 @@ export const acquireCleanupRuntime = (
     Effect.gen(function* () {
       const releaseSource = yield* sourcePresence(options)
       const { WorkspaceAuthority } = yield* Effect.tryPromise({
-        try: () => import('../workspace/authority.ts'),
+        try: () => import('./authority.ts'),
         catch: toCoordinationError,
       }).pipe(
         Effect.tapError(() =>
@@ -659,7 +441,7 @@ export const acquireCleanupRuntime = (
         const authority = new WorkspaceAuthority(options.namespacePath ?? defaultAuthorityRoot())
         let releaseInstallation: GateRelease | undefined
         try {
-          const root = prepareCoordination(options)
+          const root = prepareCoordination(options.installationPath)
           releaseInstallation = lockFile(
             join(root, 'installation.lock'),
             true,
@@ -716,7 +498,7 @@ export const acquireMaintenance = (
       const releaseSource = yield* sourcePresence(options)
       return yield* native(() => {
         try {
-          const root = prepareCoordination(options)
+          const root = prepareCoordination(options.installationPath)
           const releaseDatabase = lockFile(
             join(root, 'installation.lock'),
             false,

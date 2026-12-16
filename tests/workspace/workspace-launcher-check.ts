@@ -43,7 +43,7 @@ import {
   loadPiProjectTrustResolver,
 } from '../../src/core/pi-internals.ts'
 import { PiError } from '../../src/core/pi-runtime.ts'
-import { acquireMaintenance, acquireRuntime } from '../../src/core/runtime-coordination.ts'
+import { acquireMaintenance, acquireRuntime } from '../../src/workspace/runtime-coordination.ts'
 import { loadInstalledPi, makeClaims } from './workspace-check-support.ts'
 import { bundledWorkerUrl, openLifecycle } from './workspace-test-lifecycle.ts'
 
@@ -2168,7 +2168,7 @@ try {
             import * as Effect from 'effect/Effect'
             import * as Exit from 'effect/Exit'
             import * as Scope from 'effect/Scope'
-            import { acquireRuntime } from ${JSON.stringify(new URL('../../src/core/runtime-coordination.ts', import.meta.url).href)}
+            import { acquireRuntime } from ${JSON.stringify(new URL('../../src/workspace/runtime-coordination.ts', import.meta.url).href)}
             const scope = Scope.makeUnsafe()
             const lease = await Effect.runPromise(
               Scope.provide(scope)(acquireRuntime(${JSON.stringify(trustDataHome)}, {

@@ -1,18 +1,20 @@
 import assert from 'node:assert/strict'
 import * as Effect from 'effect/Effect'
+import * as TestClock from 'effect/testing/TestClock'
 import {
   formatExitLine,
   formatQuitReceipt,
   formatQuitReleaseFailure,
+  formatQuitReleaseFailures,
   formatQuitReleasePlan,
   formatQuitReleasePrompt,
-  formatQuitReleaseResults,
   formatQuitReleaseSummary,
-  formatQuitSummary,
   formatQuitSweepFailure,
   formatQuitTaskReleasePlan,
   progressDone,
   quitReleaseExclusion,
+  releaseIndicator,
+  sweepIndicator,
   taskReleaseExclusion,
   tasksToConfirm,
   tasksToRelease,
@@ -94,7 +96,6 @@ await claim(
         `Not offered: dev workspace release ${abandoned.taskId}`,
       ].join('\n')
     )
-    assert.equal(formatQuitSummary(receipt, 12900, plain), '✓ 1 worktree removed · 12.9s')
   }
 )
 
@@ -207,8 +208,6 @@ await claim('TTY styling and progress do not depend on the terminal name', () =>
       assert.equal(progressDone(redirected, true), '')
     }
   }
-  assert.equal(formatQuitSummary({ moment: 'quit', rows: [] }, 120, plain), '')
-  assert.equal(formatQuitSummary({ moment: 'quit', rows: [] }, 120, tty), '')
   assert.equal(formatQuitReceipt({ moment: 'quit', rows: [] }, 120, plain), '')
   assert.equal(formatQuitReceipt({ moment: 'quit', rows: [] }, 120, tty), '')
   assert.equal(formatExitLine(plain, 0, 'done'), '')
@@ -332,10 +331,8 @@ await claim(
       outcome: 'removed' as const,
       reason: 'removed',
     }
-    assert.equal(
-      formatQuitReleaseResults(undelivered.taskId, [result], plain),
-      '✓ 1 worktree removed'
-    )
+    assert.equal(formatQuitReleaseSummary([result], plain), '✓ 1 worktree removed')
+    assert.deepEqual(formatQuitReleaseFailures(undelivered.taskId, [result], plain), [])
     const artifacts = {
       kind: 'task-artifacts' as const,
       taskId: undelivered.taskId,
@@ -344,7 +341,7 @@ await claim(
       reason: 'The task reserves no workspace, so its artifact directory was removed.',
     }
     assert.equal(
-      formatQuitReleaseResults(undelivered.taskId, [result, artifacts], plain),
+      formatQuitReleaseSummary([result, artifacts], plain),
       '✓ 1 worktree removed · ✓ 1 task artifact directory removed'
     )
     assert.equal(
@@ -352,12 +349,13 @@ await claim(
       '✓ 2 worktrees removed · ✓ 1 task artifact directory removed',
       'results of several tasks add up to one line'
     )
-    const unreviewed = formatQuitReleaseResults(
+    const unreviewed = formatQuitReleaseFailures(
       undelivered.taskId,
       [{ ...artifacts, outcome: 'review-required', reason: 'not a plain directory' }],
       plain
     )
-    assert.ok(unreviewed.includes(`dev workspace release ${undelivered.taskId}`), unreviewed)
+    assert.equal(unreviewed.length, 1)
+    assert.ok(unreviewed[0]?.includes(`dev workspace release ${undelivered.taskId}`), unreviewed[0])
     assert.equal(
       formatQuitReceipt({ moment: 'quit', rows: [artifacts] }, 100, plain),
       '✓ 1 task artifact directory removed · 0.1s',
@@ -375,7 +373,7 @@ await claim(
       review.includes(`dev workspace inspect ${undelivered.taskId}  The entry is a link.`),
       review
     )
-    const failed = formatQuitReleaseResults(
+    const failed = formatQuitReleaseFailures(
       undelivered.taskId,
       [
         {
@@ -386,13 +384,12 @@ await claim(
       ],
       plain
     )
-    assert.ok(
-      failed.includes(
-        `dev workspace release ${undelivered.taskId}  The release failed; its recorded result needs review.`
-      ),
-      failed
+    assert.equal(failed.length, 1)
+    assert.equal(
+      failed[0],
+      `dev workspace release ${undelivered.taskId}  The release failed; its recorded result needs review.`
     )
-    assert.ok(!failed.includes(result.path), failed)
+    assert.ok(!failed[0]?.includes(result.path), failed[0])
     assert.equal(
       formatQuitReleaseFailure(undelivered.taskId, 'unreported', plain),
       `dev workspace release ${undelivered.taskId}  The release did not report back; its result is unknown.`
@@ -486,6 +483,68 @@ await claim(
       interruptedPlain.output,
       'Cleaning up checkouts...\nExit 130: interrupted after automatic cleanup.\n'
     )
+  }
+)
+
+const captureStream = () => {
+  const chunks: string[] = []
+  const stream = {
+    write: (chunk: string | Uint8Array) => {
+      chunks.push(String(chunk))
+      return true
+    },
+  } as unknown as NodeJS.WritableStream
+  return { chunks, stream, text: () => chunks.join('') }
+}
+
+await claim(
+  'sweepIndicator and releaseIndicator stay silent through 149ms, render ANSI spinner and OSC 9;4 progress at 150ms, and clear the line when stopped',
+  async () => {
+    const plainRelease = captureStream()
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const indicator = yield* releaseIndicator(plain, plainRelease.stream, 1)
+          yield* TestClock.adjust('200 millis')
+          yield* indicator.stop
+        })
+      ).pipe(Effect.provide(TestClock.layer()))
+    )
+    assert.deepEqual(plainRelease.chunks, [])
+
+    const sweep = captureStream()
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const indicator = yield* sweepIndicator(tty, sweep.stream)
+          yield* TestClock.adjust('149 millis')
+          assert.deepEqual(sweep.chunks, [])
+          yield* TestClock.adjust('1 millis')
+          assert.ok(sweep.text().includes('⠋'), sweep.text())
+          assert.ok(sweep.text().includes('Cleaning up checkouts…'), sweep.text())
+          assert.ok(sweep.text().includes('\x1b]9;4;3\x07'), sweep.text())
+          yield* indicator.stop
+        })
+      ).pipe(Effect.provide(TestClock.layer()))
+    )
+    assert.equal(sweep.chunks.at(-1), '\r\x1b[2K')
+
+    const release = captureStream()
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const indicator = yield* releaseIndicator(tty, release.stream, 2)
+          yield* TestClock.adjust('149 millis')
+          assert.deepEqual(release.chunks, [])
+          yield* TestClock.adjust('1 millis')
+          assert.ok(release.text().includes('⠋'), release.text())
+          assert.ok(release.text().includes('Releasing 2 tasks…'), release.text())
+          assert.ok(release.text().includes('\x1b]9;4;3\x07'), release.text())
+          yield* indicator.stop
+        })
+      ).pipe(Effect.provide(TestClock.layer()))
+    )
+    assert.equal(release.chunks.at(-1), '\r\x1b[2K')
   }
 )
 

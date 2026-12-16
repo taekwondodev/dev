@@ -303,7 +303,7 @@ const files: Record<string, string> = {
     "export const badLock = () => unlinkSync('/tmp/foo.lock')",
     '',
   ].join('\n'),
-  'src/core/runtime-coordination.ts': [
+  'src/workspace/runtime-coordination.ts': [
     "import { unlinkSync } from 'node:fs'",
     "export const okLock = () => unlinkSync('/tmp/foo.lock')",
     '',
@@ -311,11 +311,6 @@ const files: Record<string, string> = {
   'src/work/wait-guard.ts': [
     "import { join } from 'node:path'",
     "export const x = join('a', 'b')",
-    '',
-  ].join('\n'),
-  'src/launcher/quit-scene.ts': [
-    "import * as Clock from 'effect/Clock'",
-    'export const t = () => Date.now() + Math.random() + Number(Boolean(Clock))',
     '',
   ].join('\n'),
   'src/visual-bad.ts': ["export const ext = 'dev-footer'", ''].join('\n'),
@@ -343,8 +338,13 @@ const files: Record<string, string> = {
     "import { WorkspaceId } from '../workspace/domain.ts'",
     "export { createWorkExtension } from '../work/index.ts'",
     "export const dyn = () => import('../launcher/preferences.ts')",
-    "export type BadType = import('../workspace/domain.ts').WorkspaceId",
+    "export type BadType = import('../workspace/runtime-coordination.ts').CoordinationOptions",
     'export const used = WorkspaceId',
+    '',
+  ].join('\n'),
+  'src/web/boundary-ok.ts': [
+    "import { acquireExclusiveLock } from '../core/lock-file.ts'",
+    'export const ok = [acquireExclusiveLock]',
     '',
   ].join('\n'),
   'src/work/internal-bad.ts': [
@@ -381,7 +381,7 @@ const files: Record<string, string> = {
     "import { createBackgroundCompaction } from '../compaction/index.ts'",
     "import { errorText } from '../core/error-text.ts'",
     "import { internal } from './runtime.ts'",
-    "export const dyn = () => import('../web/browser-admin.ts')",
+    "export const dyn = () => import('../web/profile.ts')",
     'export const ok = [createWebExtension, createWorkExtension, makeWorkspaceHost, createBackgroundCompaction, errorText, internal]',
     '',
   ].join('\n'),
@@ -427,7 +427,6 @@ const expected: Record<string, string[]> = {
     'no-unsafe-workspace-ops:6',
   ],
   'src/work/wait-guard.ts': ['pure-modules:1'],
-  'src/launcher/quit-scene.ts': ['pure-modules:1', 'pure-modules:2', 'pure-modules:2'],
   'src/visual-bad.ts': ['no-global-visual-coupling:1'],
   'src/pi-subpath-bad.ts': [
     'pi-subpath-allowlist:1',
@@ -455,7 +454,11 @@ const expected: Record<string, string[]> = {
     'domain-boundaries:4',
     'domain-boundaries:5',
   ],
-  'src/core/process-family.ts': ['domain-boundaries:2'],
+  'src/core/process-family.ts': [
+    'domain-boundaries:1',
+    'domain-boundaries:2',
+    'domain-boundaries:3',
+  ],
   'src/unregistered/bad.ts': ['domain-boundaries:1'],
   'src/launcher/unregistered-bad.ts': ['domain-boundaries:1'],
   'tests/bad-profiles.ts': ['no-real-profiles-in-tests:4', 'no-real-profiles-in-tests:5'],

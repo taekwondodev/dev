@@ -65,7 +65,7 @@ import { loadPiProjectTrustResolver } from '../core/pi-internals.ts'
 import { displayPath } from '../core/display-text.ts'
 import type * as LauncherSessionModules from './session-modules.ts'
 import type { WebReader } from '../web/index.ts'
-import { acquireRuntime, type CoordinationOptions } from '../core/runtime-coordination.ts'
+import { acquireRuntime, type CoordinationOptions } from '../workspace/runtime-coordination.ts'
 import { createSessionGuard } from './session-guard.ts'
 import { resolveRepositoryTrust, withRepositoryTrust } from './project-trust.ts'
 import type { WorkspaceAttachment } from '../workspace/domain.ts'
@@ -664,20 +664,10 @@ const makeLazyWebReader = Effect.fnUntraced(function* (
   let browserUsed = false
   const browserRenderer = yield* Effect.cached(
     Effect.gen(function* () {
-      const { makeOwnerBootstrap, makeSessionRenderer } = yield* Effect.promise(
-        () => import('../web/browser-client.ts')
+      const { makeSessionRenderer } = yield* Effect.promise(
+        () => import('../web/session-renderer.ts')
       )
-      return yield* Scope.provide(readerScope)(
-        makeSessionRenderer({
-          dataHome,
-          ensureOwner: makeOwnerBootstrap({
-            dataHome,
-            onFailure: message => {
-              process.stderr.write(`The shared dev browser could not start: ${message}\n`)
-            },
-          }).ensure,
-        })
-      )
+      return yield* Scope.provide(readerScope)(makeSessionRenderer({ dataHome }))
     })
   )
   const reader = yield* Effect.cached(
@@ -1924,7 +1914,6 @@ const run = Effect.fnUntraced(function* (
                     occupiedPaths,
                     detached: activeHost.isDetached(),
                     proceed: interruption.proceed,
-                    terminal: { hold: interruption.hold, module: terminalModule.current() },
                   })
                 )
               )
