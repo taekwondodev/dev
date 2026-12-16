@@ -439,7 +439,5 @@ export const makeWorkspaceLifecycle = Effect.fnUntraced(function* (options?: {
       request({ op: 'record-target', taskId: input.taskId, target: input.target }).pipe(
         Effect.asVoid
       ),
-    recordPublication: input =>
-      request({ op: 'record-publication', reference: input.reference }).pipe(Effect.asVoid),
   }
 })

@@ -103,7 +103,6 @@ import {
   forgetReservation,
   getBindingRows,
   getOperation,
-  getPublications,
   getReservation,
   getTask,
   getUseRows,
@@ -423,13 +422,9 @@ const residualOf = (
     residual.push(`${inventory.untracked.length} untracked path(s) remain in place`)
   return residual
 }
-const residueOf = (
-  inventory: CheckoutResidue,
-  unpublished: number = inventory.untracked.length
-): Residue => ({
+const residueOf = (inventory: CheckoutResidue): Residue => ({
   tracked: inventory.tracked.length,
   untracked: inventory.untracked.length,
-  unpublished,
 })
 
 interface Assessed {
@@ -559,7 +554,6 @@ type PreparedStage =
       readonly kind: 'managed'
       readonly head: string | undefined
       readonly base: string | undefined
-      readonly publications: ReturnType<typeof getPublications>
       readonly finish: (
         result:
           | {
@@ -781,17 +775,11 @@ const prepareWorkspaceStage = (
       }),
     }
   }
-  const publications = getPublications(db, reservation.taskId).filter(
-    reference =>
-      reference.root === 'workspace' &&
-      (reference.workspaceId === undefined || reference.workspaceId === workspace.id)
-  )
   const override = getTask(db, reservation.taskId)?.target
   return {
     kind: 'managed',
     head,
     base: allocation.base,
-    publications,
     finish: readResult => {
       if (!readResult.ok)
         return shape({
@@ -802,7 +790,7 @@ const prepareWorkspaceStage = (
           ],
         })
       const { branch, ownCommits, evidence } = readResult
-      const residue = residueOf(evidence.inventory, evidence.unpublished)
+      const residue = residueOf(evidence.inventory)
       const complete = (): Assessed => {
         const completionRole = roleOf({
           origin: workspace.origin,
@@ -885,7 +873,7 @@ const prepareWorkspaceStage = (
               nextActions: [
                 instruction(
                   evidence.verdict === 'invalid'
-                    ? 'Resolve each blocker (publish the selected artifact again, resolve the conflict or remove the nested repository), then check again.'
+                    ? 'Resolve each blocker (resolve the conflict or remove the nested repository), then check again.'
                     : 'Fix unreadable or unsupported files, then check again. Dev will not delete what it cannot inspect.'
                 ),
                 clear(reservation.taskId),
@@ -959,8 +947,6 @@ const stageWorkspace = (
       context.gitCache
     )
     const evidence = verifyInventory(
-      workspace.path,
-      prepared.publications,
       readInventory(workspace.path, prepared.head, workspace.commonPath, {
         gitAdminPath: workspace.gitAdminPath,
         objectFormat: workspace.objectFormat,
@@ -1004,7 +990,7 @@ const completePreparedStageAsync = async (
         objectFormat: workspace.objectFormat,
       }),
     ])
-    const evidence = verifyInventory(workspace.path, prepared.publications, inventory)
+    const evidence = verifyInventory(inventory)
     return prepared.finish({ ok: true, branch, ownCommits, evidence })
   } catch (cause) {
     return prepared.finish({ ok: false, cause })

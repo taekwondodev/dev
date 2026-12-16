@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
 import {
   chmodSync,
   cpSync,
@@ -21,7 +20,6 @@ import { Worker } from 'node:worker_threads'
 import {
   WorkspaceError,
   type WorkspaceHandoff,
-  type PublicationReference,
   type SweepReceipt,
   type TaskTarget,
   type WorkspaceAssessment,
@@ -41,12 +39,9 @@ import {
   type GitHubReader,
 } from '../../src/workspace/evidence.ts'
 import {
-  PublicationDestinations,
-  WorkspaceToolError,
   WorkspaceToolInputSchema,
   makeWorkspaceTool,
   workspaceToolParameters,
-  type PublicationDestinationReader,
 } from '../../src/workspace/tool.ts'
 import { type JsonObject, type Tool, validateToolArguments } from '@earendil-works/pi-ai'
 import type { StartWorkspaceWorker } from '../../src/workspace/lifecycle.ts'
@@ -63,8 +58,6 @@ import { acquireMaintenance, acquireRuntime } from '../../src/core/runtime-coord
 import { authorityPaths } from '../../src/workspace/authority-root.ts'
 import { acquirePathGates, releaseGates } from '../../src/workspace/gates.ts'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
-import * as Schema from 'effect/Schema'
-import * as Clock from 'effect/Clock'
 import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
 import * as Scope from 'effect/Scope'
@@ -86,7 +79,6 @@ const { claim, passed } = makeClaims()
 
 const git = (args: readonly string[], cwd: string): string =>
   execFileSync('git', [...args], { cwd, encoding: 'utf8' }).trim()
-const sha256 = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest('hex')
 let repoTemplate: { readonly dir: string; readonly head: string } | undefined
 const initRepository = (path: string): string => {
   if (repoTemplate === undefined) {
@@ -155,7 +147,6 @@ const resultOf = (results: readonly WorkspaceReleaseResult[], workspaceId: strin
 const reply = (details: unknown) =>
   details as {
     readonly recorded?: string
-    readonly reference?: PublicationReference
     readonly artifacts?: string
     readonly resumed?: string
     readonly taskId?: string
@@ -169,29 +160,6 @@ const registered = (repo: string) =>
     .split('\n')
     .filter(line => line.startsWith('worktree '))
     .map(line => line.slice('worktree '.length))
-const PUBLISHED_URL = 'https://github.com/owner/repo/issues/37#issuecomment-5'
-const publication = (
-  taskId: WorkspaceId,
-  workspaceId: WorkspaceId,
-  relativePath: string,
-  bytes: Uint8Array
-): PublicationReference => ({
-  id: newId(),
-  taskId,
-  workspaceId,
-  root: 'workspace',
-  relativePath,
-  byteLength: bytes.byteLength,
-  sha256: sha256(bytes),
-  destination: {
-    repository: 'owner/repo',
-    number: 37,
-    commentId: 5,
-    readBack: 'text-in-body',
-    url: PUBLISHED_URL,
-  },
-  verifiedAt: Date.now(),
-})
 const allocateManaged = async (lifecycle: TestLifecycle, cwd: string) => {
   const owner = await lifecycle.attach({ conversation: conversation(), cwd })
   const write = ready(await owner.authorize({ kind: 'write' }))
@@ -504,54 +472,7 @@ try {
       managed = await assessmentOf(m3.workspaceId, taskC)
       assert.equal(verdictName(managed.completion), 'retained:not-integrated')
       assert.ok((managed.inventory?.disposable ?? 0) >= 1)
-    }
-  )
-  await claim(
-    'a recorded publication whose bytes match the local file covers it without any download and no longer retains the delivered branch; changed local bytes make the evidence invalid until the current bytes are published',
-    async () => {
-      await lifecycle.recordPublication(
-        publication(
-          taskC,
-          m3.workspaceId,
-          'report.txt',
-          readFileSync(join(m3.checkout, 'report.txt'))
-        )
-      )
-      let managed = await assessmentOf(m3.workspaceId, taskC)
-      assert.equal(managed.evidence?.verdict, 'valid', managed.reasons.join(' '))
-      assert.equal(managed.inventory?.published, 1)
-      assert.equal(verdictName(managed.completion), 'branch-in-target', managed.reasons.join(' '))
-      writeFileSync(join(m3.checkout, 'report.txt'), 'evidence report, amended\n')
-      managed = await assessmentOf(m3.workspaceId, taskC)
-      assert.equal(managed.evidence?.verdict, 'invalid')
-      assert.ok(
-        managed.reasons.some(
-          reason => reason.includes(PUBLISHED_URL) && reason.includes('report.txt')
-        ),
-        managed.reasons.join(' | ')
-      )
       rmSync(join(m3.checkout, 'report.txt'))
-      symlinkSync(join(sandbox, 'unpublished-target'), join(m3.checkout, 'report.txt'))
-      managed = await assessmentOf(m3.workspaceId, taskC)
-      assert.equal(
-        managed.evidence?.verdict,
-        'invalid',
-        'a recorded report replaced by a link is not disposable residue'
-      )
-      rmSync(join(m3.checkout, 'report.txt'))
-      writeFileSync(join(m3.checkout, 'report.txt'), 'evidence report\n')
-      const trackedReport = readFileSync(join(m3.checkout, '.gitignore'))
-      await lifecycle.recordPublication(
-        publication(taskC, m3.workspaceId, '.gitignore', trackedReport)
-      )
-      writeFileSync(join(m3.checkout, '.gitignore'), `${trackedReport.toString()}changed\n`)
-      managed = await assessmentOf(m3.workspaceId, taskC)
-      assert.equal(
-        managed.evidence?.verdict,
-        'invalid',
-        'a changed tracked publication is not disposable residue'
-      )
-      writeFileSync(join(m3.checkout, '.gitignore'), trackedReport)
     }
   )
   await claim(
@@ -675,23 +596,14 @@ try {
   )
 
   await claim(
-    'recording the same publication twice counts one matched publication, and an option-shaped remote name is refused as invalid without replacing the recorded target',
+    'an option-shaped remote name is refused as invalid without replacing the recorded target',
     async () => {
       const allocated = await allocateManaged(lifecycle, userCheckout())
       await lifecycle.recordTarget(allocated.taskId, localMain)
       const { checkout } = allocated.managed
       deliverBranch(checkout)
-      writeFileSync(join(checkout, 'twice.txt'), 'published twice\n')
-      const bytes = readFileSync(join(checkout, 'twice.txt'))
-      await lifecycle.recordPublication(
-        publication(allocated.taskId, allocated.managed.workspaceId, 'twice.txt', bytes)
-      )
-      await lifecycle.recordPublication(
-        publication(allocated.taskId, allocated.managed.workspaceId, 'twice.txt', bytes)
-      )
       const managed = only(await lifecycle.check(allocated.taskId), allocated.managed.workspaceId)
       assert.equal(verdictName(managed.completion), 'branch-in-target', managed.reasons.join(' '))
-      assert.equal(managed.inventory?.published, 1)
       await expectError(
         lifecycle.recordTarget(allocated.taskId, {
           kind: 'remote',
@@ -1581,7 +1493,7 @@ try {
         managedFacts({
           allocation: 'checkout-contention',
           branch: 'refs/heads/feature',
-          residue: { tracked: 1, untracked: 0, unpublished: 0 },
+          residue: { tracked: 1, untracked: 0 },
           ownCommits: true,
           integration: unavailableIntegration,
         })
@@ -1704,7 +1616,7 @@ try {
         managedFacts({
           allocation: 'checkout-contention',
           branch: 'refs/heads/feature',
-          residue: { tracked: 1, untracked: 0, unpublished: 0 },
+          residue: { tracked: 1, untracked: 0 },
           ownCommits: true,
           integration: deletedForkIntegration,
         })
@@ -1792,7 +1704,7 @@ try {
       ) =>
         decideCompletion(
           managedFacts({
-            residue: { tracked: 2, untracked: 0, unpublished: 0 },
+            residue: { tracked: 2, untracked: 0 },
             ownCommits: input.head !== undefined && input.head !== input.base,
             integration: integrationFacts(provider, worktree, {
               target: targetOverride,
@@ -1998,7 +1910,7 @@ try {
         managedFacts({
           allocation: 'checkout-contention',
           branch: 'refs/heads/main',
-          residue: { tracked: 1, untracked: 0, unpublished: 0 },
+          residue: { tracked: 1, untracked: 0 },
           ownCommits: true,
           integration: integrationFacts(noGitHub, shallow, {
             target: { kind: 'local', ref: 'refs/remotes/origin/main' },
@@ -2041,22 +1953,6 @@ try {
             String(properties[field]?.description).includes(variant.action),
             `${field} says it is used by ${variant.action}`
           )
-      assert.deepEqual(
-        { type: properties.path?.type, anyOf: properties.path?.anyOf },
-        { type: 'string', anyOf: undefined },
-        'path is declared once, as a string'
-      )
-      const decodeInput = Schema.decodeUnknownExit(WorkspaceToolInputSchema)
-      for (const path of ['', 'a/../b', './a'])
-        assert.equal(
-          decodeInput({
-            action: 'record-publication',
-            path,
-            destination: { repository: 'owner/repo', number: 1 },
-          })._tag,
-          'Failure',
-          `the tool refuses ${JSON.stringify(path)} as a path`
-        )
       const tool = { name: 'workspace', description: '', parameters } as unknown as Tool
       const validate = (input: JsonObject): unknown =>
         validateToolArguments(tool, {
@@ -2077,16 +1973,6 @@ try {
             ref: 'refs/heads/main',
             pullRequest: 7,
           },
-        },
-        {
-          action: 'record-publication',
-          path: 'report.txt',
-          destination: { repository: 'owner/repo', number: 1, commentId: 2 },
-        },
-        {
-          action: 'record-publication',
-          path: '/task-folder/report.txt',
-          destination: { repository: 'owner/repo', number: 1 },
         },
       ]
       for (const input of accepted) assert.deepEqual(validate(input), input)
@@ -2124,13 +2010,7 @@ try {
         lifecycle: lifecycle.effect,
         declinedSwitch: () => undefined,
         attachment: () => active.effect,
-        runPromise: effect =>
-          Effect.runPromise(
-            Effect.provideService(effect, PublicationDestinations, {
-              body: () => Effect.die('artifact discovery must not read a publication'),
-              attachment: () => Effect.die('artifact discovery must not read an attachment'),
-            })
-          ),
+        runPromise: Effect.runPromise,
         requestSwitch: (handoff, _origin, source) => {
           requested.push(handoff)
           sources.push(source)
@@ -2208,7 +2088,7 @@ try {
   )
 
   await claim(
-    'the workspace tool records a target override, records a publication only after the destination body or an attachment reads back the exact bytes, refuses to resume a workspace in use with its reason and next action, and resumes onto a retained workspace through the authority selection',
+    'the workspace tool records a target override without full inspection, refuses to resume a workspace in use with its reason and next action, and resumes onto a retained workspace through the authority selection',
     async () => {
       const allocator = await lifecycle.attach({
         conversation: conversation(),
@@ -2219,28 +2099,7 @@ try {
       const allocated = { taskId: requireTask(child.taskId), managed: child }
       const { checkout } = allocated.managed
       deliverBranch(checkout)
-      writeFileSync(join(checkout, 'report.txt'), 'published report\n')
-      writeFileSync(join(checkout, 'shot.bin'), Buffer.from([1, 2, 3, 4]))
-      writeFileSync(join(checkout, 'id_rsa'), 'private key fixture')
-      writeFileSync(join(checkout, 'credentials-provider.js'), 'credential fixture')
-      const bodies = new Map<string, string>()
-      const destinations: PublicationDestinationReader = {
-        body: (repository, number, commentId) =>
-          Effect.suspend(() => {
-            const key = `${repository}#${number}/${commentId ?? 'body'}`
-            const body = bodies.get(key)
-            return body === undefined
-              ? Effect.fail(new WorkspaceToolError({ message: `no destination ${key}` }))
-              : Effect.succeed({
-                  body,
-                  url: `https://github.com/${repository}/issues/${number}#${commentId ?? ''}`,
-                })
-          }),
-        attachment: url =>
-          url.endsWith('shot')
-            ? Effect.succeed(new Uint8Array([1, 2, 3, 4]))
-            : Effect.fail(new WorkspaceToolError({ message: `no attachment ${url}` })),
-      }
+      writeFileSync(join(checkout, 'report.txt'), 'untracked report\n')
       const bound = await lifecycle.attach({
         conversation: conversation(),
         cwd: repo,
@@ -2248,27 +2107,18 @@ try {
       })
       const context = () =>
         ({ cwd: checkout, hasUI: true }) as unknown as Parameters<ToolDefinition['execute']>[4]
-      const liveClock = Effect.runSync(Clock.Clock)
-      const clock: Clock.Clock = {
-        currentTimeMillis: Effect.succeed(1234),
-        currentTimeMillisUnsafe: () => 1234,
-        currentTimeNanos: liveClock.currentTimeNanos,
-        currentTimeNanosUnsafe: () => liveClock.currentTimeNanosUnsafe(),
-        monotonicTimeNanos: liveClock.monotonicTimeNanos,
-        monotonicTimeNanosUnsafe: () => liveClock.monotonicTimeNanosUnsafe(),
-        sleep: duration => liveClock.sleep(duration),
-      }
+      let inspectCalls = 0
       const tool = makeWorkspaceTool({
-        lifecycle: lifecycle.effect,
+        lifecycle: {
+          ...lifecycle.effect,
+          inspect: input => {
+            inspectCalls += 1
+            return lifecycle.effect.inspect(input)
+          },
+        },
         declinedSwitch: () => undefined,
         attachment: () => bound.effect,
-        runPromise: effect =>
-          Effect.runPromise(
-            effect.pipe(
-              Effect.provideService(PublicationDestinations, destinations),
-              Effect.provideService(Clock.Clock, clock)
-            )
-          ),
+        runPromise: Effect.runPromise,
         requestSwitch: () => {
           throw new Error('this claim resumes nothing')
         },
@@ -2290,215 +2140,14 @@ try {
         { action: 'resume' },
         { action: 'resume', taskId: allocated.taskId, path: 'report.txt' },
         { action: 'set-target' },
-        { action: 'record-publication', path: 'report.txt' },
       ]) {
         const refused = await call(input)
         assert.ok(!refused.ok, `the action's own input shape refuses ${JSON.stringify(input)}`)
       }
       const targeted = await call({ action: 'set-target', target: localMain })
       assert.ok(targeted.ok, targeted.text)
-      const missing = await call({
-        action: 'record-publication',
-        path: 'report.txt',
-        destination: { repository: 'owner/repo', number: 37, commentId: 9 },
-      })
-      assert.ok(!missing.ok)
-      assert.ok(missing.text.includes('owner/repo#37/9'), missing.text)
-      bodies.set('owner/repo#37/9', 'Summary only, not the report.')
-      const unverified = await call({
-        action: 'record-publication',
-        path: 'report.txt',
-        destination: { repository: 'owner/repo', number: 37, commentId: 9 },
-      })
-      assert.ok(!unverified.ok)
-      assert.ok(
-        unverified.text.includes('report.txt') &&
-          unverified.text.includes(sha256('published report\n').slice(0, 12)),
-        unverified.text
-      )
-      bodies.set(
-        'owner/repo#37/9',
-        'Report:\n```\npublished report\n```\n![shot](https://github.com/user-attachments/assets/shot)'
-      )
-      const recorded = await call({
-        action: 'record-publication',
-        path: 'report.txt',
-        destination: { repository: 'owner/repo', number: 37, commentId: 9 },
-      })
-      assert.ok(recorded.ok, recorded.text)
-      assert.equal(reply(recorded.details).reference?.destination.readBack, 'text-in-body')
-      assert.deepEqual(
-        JSON.parse(recorded.text),
-        {
-          recorded: 'publication',
-          root: 'checkout',
-          path: 'report.txt',
-          byteLength: Buffer.byteLength('published report\n'),
-          readBack: 'text-in-body',
-          url: reply(recorded.details).reference?.destination.url,
-        },
-        'the model reads the verified file and destination, not the digest or record identities'
-      )
-      assert.equal(
-        reply(recorded.details).reference?.verifiedAt,
-        1234,
-        'publication uses the runtime Clock'
-      )
-      const attached = await call({
-        action: 'record-publication',
-        path: 'shot.bin',
-        destination: { repository: 'owner/repo', number: 37, commentId: 9 },
-      })
-      assert.ok(attached.ok, attached.text)
-      assert.equal(reply(attached.details).reference?.destination.readBack, 'attachment-sha256')
-
-      let slowAborted = false
-      let inspectCalls = 0
-      let inFlightAttachments = 0
-      let peakInFlightAttachments = 0
-      let releaseFirstWave: (() => void) | undefined
-      const firstWaveFilled = new Promise<void>(resolveWave => {
-        releaseFirstWave = resolveWave
-      })
-      const concurrentTool = makeWorkspaceTool({
-        lifecycle: {
-          ...lifecycle.effect,
-          inspect: input => {
-            inspectCalls += 1
-            return lifecycle.effect.inspect(input)
-          },
-        },
-        declinedSwitch: () => undefined,
-        attachment: () => bound.effect,
-        runPromise: effect =>
-          Effect.runPromise(
-            effect.pipe(
-              Effect.provideService(PublicationDestinations, {
-                body: () =>
-                  Effect.succeed({
-                    body: [
-                      '![slow-1](https://github.com/user-attachments/assets/slow-1)',
-                      '![slow-2](https://github.com/user-attachments/assets/slow-2)',
-                      '![slow-3](https://github.com/user-attachments/assets/slow-3)',
-                      '![missing](https://github.com/user-attachments/assets/missing)',
-                      '![wrong](https://github.com/user-attachments/assets/wrong)',
-                      '![shot](https://github.com/user-attachments/assets/shot)',
-                    ].join('\n'),
-                    url: 'https://github.com/owner/repo/issues/39',
-                  }),
-                attachment: url =>
-                  Effect.tryPromise({
-                    try: async signal => {
-                      inFlightAttachments += 1
-                      peakInFlightAttachments = Math.max(
-                        peakInFlightAttachments,
-                        inFlightAttachments
-                      )
-                      if (inFlightAttachments === 4) releaseFirstWave?.()
-                      try {
-                        if (url.includes('/slow-'))
-                          return await new Promise<Uint8Array>((_resolve, reject) => {
-                            signal.addEventListener(
-                              'abort',
-                              () => {
-                                slowAborted = true
-                                reject(new Error('aborted'))
-                              },
-                              { once: true }
-                            )
-                          })
-                        await firstWaveFilled
-                        if (url.endsWith('/missing')) throw new Error('HTTP 404')
-                        if (url.endsWith('/wrong')) return new Uint8Array([9, 9, 9])
-                        return new Uint8Array([1, 2, 3, 4])
-                      } finally {
-                        inFlightAttachments -= 1
-                      }
-                    },
-                    catch: () => new WorkspaceToolError({ message: 'attachment failed' }),
-                  }),
-              }),
-              Effect.provideService(Clock.Clock, clock)
-            )
-          ),
-        requestSwitch: () => {
-          throw new Error('unexpected switch')
-        },
-      })
-      const targetNoInspect = await concurrentTool.execute(
-        'target-fast',
-        { action: 'set-target', target: localMain },
-        undefined,
-        undefined,
-        context()
-      )
-      assert.equal(reply(targetNoInspect.details).recorded, 'target')
+      assert.equal(reply(targeted.details).recorded, 'target')
       assert.equal(inspectCalls, 0, 'set-target must not trigger a full workspace inspection')
-      const concurrentPub = await concurrentTool.execute(
-        'pub-concurrent',
-        {
-          action: 'record-publication',
-          path: 'shot.bin',
-          destination: { repository: 'owner/repo', number: 39 },
-        },
-        undefined,
-        undefined,
-        context()
-      )
-      assert.equal(
-        reply(concurrentPub.details).reference?.destination.readBack,
-        'attachment-sha256'
-      )
-      assert.equal(
-        reply(concurrentPub.details).reference?.commit,
-        git(['rev-parse', 'HEAD'], checkout),
-        'record-publication must record the checkout HEAD commit'
-      )
-      assert.equal(
-        peakInFlightAttachments,
-        4,
-        'attachment verification must run concurrently capped at 4'
-      )
-      assert.equal(slowAborted, true, 'matching an attachment aborts remaining slower downloads')
-
-      const sensitive = await call({
-        action: 'record-publication',
-        path: 'id_rsa',
-        destination: { repository: 'owner/repo', number: 37, commentId: 9 },
-      })
-      assert.ok(!sensitive.ok)
-      assert.ok(sensitive.text.includes('File name looks sensitive'), sensitive.text)
-
-      const artifactsDirectory = join(root, 'artifacts', allocated.taskId)
-      mkdirSync(artifactsDirectory, { recursive: true })
-      writeFileSync(join(artifactsDirectory, 'pr-body.md'), 'published body\n')
-      writeFileSync(join(checkout, 'pr-body.md'), 'unpublished checkout body\n')
-      bodies.set('owner/repo#38/body', 'published body\n')
-      const outside = await call({
-        action: 'record-publication',
-        path: join(sandbox, 'pr-body.md'),
-        destination: { repository: 'owner/repo', number: 38 },
-      })
-      assert.ok(!outside.ok && outside.text.includes(artifactsDirectory), outside.text)
-      const artifactPublication = await call({
-        action: 'record-publication',
-        path: join(artifactsDirectory, 'pr-body.md'),
-        destination: { repository: 'owner/repo', number: 38 },
-      })
-      assert.ok(artifactPublication.ok, artifactPublication.text)
-      assert.deepEqual(
-        [
-          reply(artifactPublication.details).reference?.root,
-          reply(artifactPublication.details).reference?.relativePath,
-        ],
-        ['artifacts', 'pr-body.md']
-      )
-      const selectedSecret = await call({
-        action: 'record-publication',
-        path: 'credentials-provider.js',
-        destination: { repository: 'owner/repo', number: 37, commentId: 9 },
-      })
-      assert.ok(!selectedSecret.ok)
 
       const elsewhere = await lifecycle.attach({ conversation: conversation(), cwd: repo })
       const requested: WorkspaceHandoff[] = []
@@ -2507,8 +2156,7 @@ try {
         lifecycle: lifecycle.effect,
         declinedSwitch: () => declined,
         attachment: () => elsewhere.effect,
-        runPromise: effect =>
-          Effect.runPromise(Effect.provideService(effect, PublicationDestinations, destinations)),
+        runPromise: Effect.runPromise,
         requestSwitch: handoff => {
           requested.push(handoff)
           return 'requested'
@@ -2551,19 +2199,9 @@ try {
       assert.equal(
         verdictName(managed.completion),
         'retained:not-integrated',
-        'the unpublished untracked files retain the delivered branch'
+        'an untracked file retains the delivered branch'
       )
       assert.equal(managed.evidence?.verdict, 'valid', managed.reasons.join(' '))
-      assert.equal(
-        managed.inventory?.published,
-        2,
-        'an artifact-root publication never enters the workspace inventory'
-      )
-      assert.equal(
-        managed.inventory?.disposable,
-        3,
-        'the same-path checkout file remains unselected despite the artifact publication'
-      )
 
       declined = 'mismatch'
       const blocked = await resumeRefusal({ action: 'resume', taskId: allocated.taskId })
@@ -2586,8 +2224,7 @@ try {
             taskId: allocated.taskId,
           },
         }),
-        runPromise: effect =>
-          Effect.runPromise(Effect.provideService(effect, PublicationDestinations, destinations)),
+        runPromise: Effect.runPromise,
         requestSwitch: () => {
           throw new Error('a conversation already in the checkout requests no switch')
         },

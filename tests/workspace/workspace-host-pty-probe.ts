@@ -558,7 +558,6 @@ const lifecycle: WorkspaceLifecycle = {
   releasePreExisting: unsupported,
   sweep: unsupported,
   recordTarget: unsupported,
-  recordPublication: unsupported,
 }
 
 interface ShownMessage {

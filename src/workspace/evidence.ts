@@ -1,5 +1,4 @@
 import { execFile as execFileCallback, execFileSync } from 'node:child_process'
-import { join } from 'node:path'
 import * as DateTime from 'effect/DateTime'
 import * as Option from 'effect/Option'
 import * as Predicate from 'effect/Predicate'
@@ -20,7 +19,6 @@ import {
   TaskTargetSchema,
   blocked,
   type EvidenceVerdict,
-  type PublicationReference,
   type TargetView,
   type TaskTarget,
   type WorkspaceRole,
@@ -44,9 +42,7 @@ import {
   type Ancestry,
   type TrackedChange,
 } from './git.ts'
-import { observeDevice, regularFileDigest, sensitiveName } from './platform.ts'
-
-export { sensitiveName, sha256Hex } from './platform.ts'
+import { observeDevice } from './platform.ts'
 
 export interface GitHubPullRequest {
   readonly merged: boolean
@@ -1523,33 +1519,20 @@ export interface InventoryVerdict {
   readonly verdict: EvidenceVerdict
   readonly reasons: readonly string[]
   readonly inventory: Inventory
-  readonly unpublished: number
   readonly counts: {
     readonly trackedChanges: number
     readonly files: number
-    readonly published: number
     readonly disposable: number
     readonly blocking: number
   }
 }
 
-export const verifyInventory = (
-  checkout: string,
-  publications: readonly PublicationReference[],
-  inventory: Inventory
-): InventoryVerdict => {
+export const verifyInventory = (inventory: Inventory): InventoryVerdict => {
   const invalid: string[] = []
   const unknown: string[] = []
   for (const change of inventory.tracked)
     if (change.kind === 'conflict') invalid.push(`Unresolved conflict: ${change.path}`)
 
-  const publicationsByPath = new Map<string, PublicationReference[]>()
-  for (const reference of publications) {
-    const references = publicationsByPath.get(reference.relativePath)
-    if (references === undefined) publicationsByPath.set(reference.relativePath, [reference])
-    else references.push(reference)
-  }
-  const published = new Set<string>()
   let disposable = 0
   let blocking = 0
   const untracked = new Set(inventory.files.map(file => file.path))
@@ -1570,39 +1553,6 @@ export const verifyInventory = (
       continue
     }
     if (file.kind !== 'file' && file.kind !== 'symlink') continue
-    const references = publicationsByPath.get(file.path)
-    if (references !== undefined && sensitiveName(file.path)) {
-      blocking += 1
-      invalid.push(`Dev will not mark a possibly sensitive file safe to delete: ${file.path}`)
-      continue
-    }
-    if (references !== undefined && file.kind === 'symlink') {
-      blocking += 1
-      invalid.push(`Recorded artifact is no longer a regular file: ${file.path}`)
-      continue
-    }
-    if (references !== undefined && file.kind === 'file') {
-      let digest: string
-      try {
-        digest = regularFileDigest(join(checkout, file.path))
-      } catch (cause) {
-        blocking += 1
-        unknown.push(`Could not read selected artifact: ${file.path} (${errorText(cause)})`)
-        continue
-      }
-      const match = references.find(
-        reference => reference.sha256 === digest && reference.byteLength === file.size
-      )
-      if (match !== undefined) {
-        published.add(file.path)
-        continue
-      }
-      blocking += 1
-      invalid.push(
-        `Selected artifact changed since its publication (${references.map(reference => reference.destination.url).join(', ')}); publish the current file first: ${file.path}`
-      )
-      continue
-    }
     if (untracked.has(file.path)) disposable += 1
   }
   let verdict: EvidenceVerdict = 'valid'
@@ -1612,11 +1562,9 @@ export const verifyInventory = (
     verdict,
     reasons: [...invalid, ...unknown],
     inventory,
-    unpublished: inventory.untracked.filter(path => !published.has(path)).length,
     counts: {
       trackedChanges: inventory.tracked.length,
       files: inventory.files.length,
-      published: published.size,
       disposable,
       blocking,
     },

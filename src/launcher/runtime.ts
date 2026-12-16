@@ -1703,7 +1703,6 @@ const run = Effect.fnUntraced(function* (
     makeTerminalModuleSource,
     makeUnboundHost,
     makeWorkspaceHost,
-    publicationDestinationsLayer,
     refreshUpdateCheck,
     renderUpdateNoticeLines,
     sameConversation,
@@ -1736,9 +1735,6 @@ const run = Effect.fnUntraced(function* (
           message: 'Reopened Pi session changed conversation identity',
         })
     }
-    const hostServices = publicationDestinationsLayer.pipe(
-      Layer.provideMerge(Layer.mergeAll(NodeFileSystem.layer, NodePath.layer))
-    )
     workspaceHost = yield* makeWorkspaceHost({
       lifecycle: workspaceLifecycle,
       attachment: attached,
@@ -1746,7 +1742,7 @@ const run = Effect.fnUntraced(function* (
       openSessionManager: (file, cwdOverride) =>
         api.SessionManager.open(file, sessionsPath, cwdOverride),
       onParkingChange: programStatus.changed,
-    }).pipe(Effect.provide(hostServices))
+    })
   } else {
     if (sessionFile !== undefined && resolve(sessions.getCwd()) !== resolve(effectiveCwd)) {
       sessions = yield* fromSync('Cannot reopen Pi session at its conversation cwd', () =>

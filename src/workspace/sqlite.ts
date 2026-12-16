@@ -235,20 +235,6 @@ const SHARD_DDL: readonly SchemaObjectSpec[] = [
     table: 'operations',
     sql: 'CREATE INDEX operations_by_task ON operations(task_id, kind, phase)',
   },
-  {
-    type: 'table',
-    name: 'publications',
-    table: 'publications',
-    columns: 5,
-    sql: `CREATE TABLE publications(
-    id TEXT PRIMARY KEY,
-    task_id TEXT NOT NULL,
-    relative_path TEXT NOT NULL,
-    sha256 TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    UNIQUE(task_id, relative_path, sha256)
-  ) STRICT`,
-  },
 ]
 
 const CATALOG_SQL = CATALOG_DDL.map(entry => `${entry.sql};`).join('\n')

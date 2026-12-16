@@ -77,7 +77,7 @@ import {
   type WorkspaceSelection,
   type WriteOperation,
 } from './domain.ts'
-import { makeWorkspaceTool, type PublicationDestinations } from './tool.ts'
+import { makeWorkspaceTool } from './tool.ts'
 import { resolveIdentityGit } from '../core/git-env.ts'
 import { makeNativeWrites } from './native-write.ts'
 import {
@@ -556,7 +556,7 @@ const writeUnwrittenConversation = (
 
 export const makeWorkspaceHost = Effect.fnUntraced(function* (
   options: WorkspaceHostOptions
-): Effect.fn.Return<WorkspaceHost, never, Scope.Scope | RepositoryRoot | PublicationDestinations> {
+): Effect.fn.Return<WorkspaceHost, never, Scope.Scope | RepositoryRoot> {
   let commandModule: Promise<typeof import('./command.ts')> | undefined
   const loadCommand = () => Effect.promise(() => (commandModule ??= import('./command.ts')))
   resolveIdentityGit()
@@ -725,7 +725,7 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     )
   })
 
-  const runPromise = Effect.runPromiseWith(yield* Effect.context<PublicationDestinations>())
+  const runPromise = Effect.runPromise
   const nativeWrites = makeNativeWrites({
     runPromise,
     onError: message => notify(currentContext, message, 'error'),

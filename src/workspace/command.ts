@@ -315,7 +315,7 @@ const assessmentText = (assessment: WorkspaceAssessment): string[] => [
   ...(assessment.inventory === undefined
     ? []
     : [
-        `  inventory: ${assessment.inventory.trackedChanges} tracked change(s), ${assessment.inventory.files} untracked or ignored file(s); ${assessment.inventory.published} matched publication(s), ${assessment.inventory.disposable} disposable untracked file(s), ${assessment.inventory.blocking} blocking entry(s)`,
+        `  inventory: ${assessment.inventory.trackedChanges} tracked change(s), ${assessment.inventory.files} untracked or ignored file(s); ${assessment.inventory.disposable} disposable untracked file(s), ${assessment.inventory.blocking} blocking entry(s)`,
       ]),
   ...assessment.residual.map(item => `  remaining: ${item}`),
   ...assessment.nextActions.map(action => `  next: ${terminalNextText(action)}`),

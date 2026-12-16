@@ -195,7 +195,6 @@ const lifecycle: WorkspaceLifecycle = {
   releasePreExisting: () => Effect.fail(refused),
   sweep: () => Effect.fail(refused),
   recordTarget: () => Effect.fail(refused),
-  recordPublication: () => Effect.fail(refused),
 }
 execFileSync('git', ['init', '--quiet', current.path])
 execFileSync('git', [

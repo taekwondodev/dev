@@ -4,7 +4,6 @@ import {
   AllocationReasonSchema,
   blocked,
   requireReview,
-  PublicationReferenceSchema,
   CommitSha,
   ReleaseDeciderSchema,
   Revision,
@@ -16,7 +15,6 @@ import {
   WorkspaceId,
   WorkspaceOriginSchema,
   WorkspaceProcessSchema,
-  type PublicationReference,
   type ReleaseDecider,
   type WorkspaceBinding,
   type WorkspaceOrigin,
@@ -543,21 +541,6 @@ export const confirmedReleases = (db: DatabaseSync, taskId: string): ReleaseOper
     isRelease
   )
 
-export const getPublications = (db: DatabaseSync, taskId: string): PublicationReference[] =>
-  rows(
-    db,
-    'SELECT id, payload FROM publications WHERE task_id=? ORDER BY relative_path, id',
-    taskId
-  ).map(row =>
-    parseRecord(PublicationReferenceSchema, row.payload, `publication ${String(row.id ?? '')}`)
-  )
-export const putPublication = (db: DatabaseSync, value: PublicationReference): void => {
-  statement(
-    db,
-    `INSERT INTO publications(id,task_id,relative_path,sha256,payload) VALUES(?,?,?,?,?)
-    ON CONFLICT(task_id,relative_path,sha256) DO UPDATE SET id=excluded.id, payload=excluded.payload`
-  ).run(value.id, value.taskId, value.relativePath, value.sha256, encode(value))
-}
 export const getUseRows = (db: DatabaseSync, workspaceIdValue: string): UseRecord[] =>
   rows(db, `${USE_ROW} WHERE workspace_id=? ORDER BY id`, workspaceIdValue).map(recordedUse)
 export const getAllUseRowsForActiveWorkspaces = (

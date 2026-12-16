@@ -93,7 +93,6 @@ export const integrationUnknown = (reason: string): IntegrationFacts => ({
 export interface Residue {
   readonly tracked: number
   readonly untracked: number
-  readonly unpublished: number
 }
 
 export interface CompletionFacts {
@@ -266,13 +265,13 @@ export const decideCompletion = (facts: CompletionFacts): CompletionVerdict => {
       )
     if (facts.ownCommits === undefined)
       return retain('integration-unknown', 'Could not verify commits after the starting commit.')
-    const { tracked, unpublished } = facts.residue
+    const { tracked, untracked } = facts.residue
     const delivered = (verdict: CompletionVerdict): CompletionVerdict =>
-      tracked + unpublished === 0
+      tracked + untracked === 0
         ? verdict
         : retain(
             'not-integrated',
-            `The branch HEAD is delivered, but ${tracked} uncommitted tracked change(s) and ${unpublished} unpublished untracked file(s) are not.`
+            `The branch HEAD is delivered, but ${tracked} uncommitted tracked change(s) and ${untracked} untracked file(s) are not.`
           )
     const merged = delivery(integration, pullRequest => pullRequest.containsHead)
     if (merged.proven !== undefined)

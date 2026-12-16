@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { inDb, type WorkspaceAuthority } from './authority.ts'
-import { invalid, type PublicationReference, type TaskTarget, type WorkspaceId } from './domain.ts'
-import { getTask, getWorkspace, putPublication, saveTask } from './records.ts'
+import { invalid, type TaskTarget, type WorkspaceId } from './domain.ts'
+import { getTask, saveTask } from './records.ts'
 import { transaction } from './sqlite.ts'
 
 const inTaskShard = <A>(
@@ -41,22 +41,5 @@ export const recordTarget = (
       const task = getTask(db, taskId)
       if (task === undefined) return invalid(`Task ${taskId} disappeared`)
       saveTask(db, { ...task, target, revision: task.revision + 1 })
-    })
-  )
-
-export const recordPublication = (
-  authority: WorkspaceAuthority,
-  reference: PublicationReference
-): void =>
-  inTaskShard(authority, reference.taskId, db =>
-    transaction(db, () => {
-      if (reference.workspaceId !== undefined) {
-        const workspace = getWorkspace(db, reference.workspaceId)
-        if (workspace === undefined)
-          return invalid(
-            `Publication names checkout ${reference.workspaceId}, which does not belong to the task's repository`
-          )
-      }
-      putPublication(db, reference)
     })
   )

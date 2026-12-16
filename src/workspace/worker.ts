@@ -171,7 +171,7 @@ const needsReleaseOnly = (request: WorkspaceRpcInput): boolean =>
   request.op === 'release' || request.op === 'release-pre-existing'
 
 const needsEvidenceRecords = (request: WorkspaceRpcInput): boolean =>
-  request.op === 'record-target' || request.op === 'record-publication'
+  request.op === 'record-target'
 
 const repositoryOf = (authority: WorkspaceAuthority, workspaceId: WorkspaceId): WorkspaceId => {
   const indexed = authority.repositoryForWorkspace(workspaceId)
@@ -525,12 +525,6 @@ if (port !== null && engine !== undefined) {
         return engine
           .run(authority => evidenceRecords.recordTarget(authority, request.taskId, request.target))
           .then(() => replyTo('record-target', null))
-      }
-      case 'record-publication': {
-        const evidenceRecords = loadedEvidenceRecords as typeof EvidenceRecords
-        return engine
-          .run(authority => evidenceRecords.recordPublication(authority, request.reference))
-          .then(() => replyTo('record-publication', null))
       }
       case 'close': {
         if (closing) return Promise.resolve(replyTo('close', null))

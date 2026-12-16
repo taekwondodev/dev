@@ -424,41 +424,6 @@ export const TaskTargetSchema = Schema.Union([
 ])
 export type TaskTarget = typeof TaskTargetSchema.Type
 
-export const Sha256Hex = Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/))
-export const RelativeFilePath = Schema.NonEmptyString.check(
-  Schema.makeFilter(value =>
-    !isAbsolute(value) &&
-    !value.includes('\0') &&
-    !value.split('/').some(part => part === '' || part === '.' || part === '..')
-      ? undefined
-      : 'must be a normalized relative path inside the checkout'
-  )
-)
-
-export const PublicationDestinationSchema = Schema.Struct({
-  repository: GitHubRepositorySchema,
-  number: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
-  commentId: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
-  readBack: Schema.Literals(['text-in-body', 'attachment-sha256']),
-  url: Schema.NonEmptyString,
-})
-export const PublicationRootSchema = Schema.Literals(['workspace', 'artifacts'])
-export type PublicationRoot = typeof PublicationRootSchema.Type
-export const PublicationReferenceSchema = Schema.Struct({
-  id: WorkspaceId,
-  taskId: WorkspaceId,
-  workspaceId: Schema.optional(WorkspaceId),
-
-  commit: Schema.optional(CommitSha),
-  root: PublicationRootSchema,
-  relativePath: RelativeFilePath,
-  byteLength: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
-  sha256: Sha256Hex,
-  destination: PublicationDestinationSchema,
-  verifiedAt: Schema.Finite,
-})
-export type PublicationReference = typeof PublicationReferenceSchema.Type
-
 export const EvidenceVerdictSchema = Schema.Literals(['valid', 'invalid', 'unknown'])
 export type EvidenceVerdict = typeof EvidenceVerdictSchema.Type
 
@@ -551,7 +516,6 @@ export const WorkspaceAssessmentSchema = Schema.Struct({
     Schema.Struct({
       trackedChanges: Schema.Int,
       files: Schema.Int,
-      published: Schema.Int,
       disposable: Schema.Int,
       blocking: Schema.Int,
     })
@@ -693,8 +657,5 @@ export interface WorkspaceLifecycle {
   recordTarget(input: {
     readonly taskId: WorkspaceId
     readonly target: TaskTarget
-  }): Effect.Effect<void, WorkspaceError>
-  recordPublication(input: {
-    readonly reference: PublicationReference
   }): Effect.Effect<void, WorkspaceError>
 }
