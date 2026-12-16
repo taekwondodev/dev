@@ -2,8 +2,6 @@ import * as Clock from 'effect/Clock'
 import * as Effect from 'effect/Effect'
 import * as Fiber from 'effect/Fiber'
 import type * as Scope from 'effect/Scope'
-import { type ReleaseStrip, releaseStrip, stripFits, sweepStrip } from './quit-animation.ts'
-import { type QuitGraphics, type Scene, type SceneShape, SCAN_SHAPE } from './quit-scene.ts'
 import type {
   RetainedReason,
   SweepReceipt,
@@ -52,48 +50,34 @@ const seconds = (elapsedMs: number): string => `${(elapsedMs / 1000).toFixed(1)}
 const spin = Effect.fnUntraced(function* (
   style: TerminalStyle,
   out: NodeJS.WritableStream,
-  started: number
+  started: number,
+  label: string
 ): Effect.fn.Return<never> {
   for (let frame = 0; ; frame += 1) {
     const now = yield* Clock.currentTimeMillis
     const progress = frame % PROGRESS_KEEPALIVE_FRAMES === 0 ? PROGRESS_ACTIVE : ''
     yield* Effect.sync(() => {
       out.write(
-        `${progress}${CLEAR_LINE}${paint(style, 'warn', SPINNER[frame % SPINNER.length] ?? '')} Cleaning up checkouts… ${paint(style, 'dim', seconds(now - started))}`
+        `${progress}${CLEAR_LINE}${paint(style, 'warn', SPINNER[frame % SPINNER.length] ?? '')} ${label} ${paint(style, 'dim', seconds(now - started))}`
       )
     })
     yield* Effect.sleep(FRAME_MS)
   }
 })
 
-export interface SweepIndicator {
-  readonly sweepDone: Effect.Effect<void>
-  readonly settle: (shape: SceneShape, label: string) => Effect.Effect<void>
+export interface QuitIndicator {
+  readonly stop: Effect.Effect<void>
 }
 
-const LABEL_COLUMNS = 32
 const INDICATOR_DELAY_MS = 150
+const idleIndicator: QuitIndicator = { stop: Effect.void }
 
-const idle: SweepIndicator = { sweepDone: Effect.void, settle: () => Effect.void }
-
-export const sweepIndicator = Effect.fnUntraced(function* (
+const delayedSpinner = Effect.fnUntraced(function* (
   style: TerminalStyle,
   out: NodeJS.WritableStream,
-  graphics?: QuitGraphics
-): Effect.fn.Return<SweepIndicator, never, Scope.Scope> {
-  if (!style.live) {
-    yield* Effect.sync(() => {
-      out.write('Cleaning up checkouts...\n')
-    })
-    return idle
-  }
+  label: string
+): Effect.fn.Return<QuitIndicator, never, Scope.Scope> {
   const started = yield* Clock.currentTimeMillis
-  if (stripFits(graphics, SCAN_SHAPE, LABEL_COLUMNS)) {
-    const strip = yield* sweepStrip(out, graphics, INDICATOR_DELAY_MS, elapsed =>
-      paint(style, 'dim', `Cleaning up checkouts… ${seconds(elapsed)}`)
-    )
-    return { sweepDone: Effect.void, settle: strip.settle }
-  }
   let shown = false
   let cleared = false
   const clear = Effect.sync(() => {
@@ -109,28 +93,33 @@ export const sweepIndicator = Effect.fnUntraced(function* (
           shown = true
         })
       ),
-      Effect.andThen(spin(style, out, started))
+      Effect.andThen(spin(style, out, started, label))
     ),
     { uninterruptible: false }
   )
-  return {
-    sweepDone: Fiber.interrupt(spinner).pipe(Effect.andThen(clear)),
-    settle: () => Effect.void,
+  return { stop: Fiber.interrupt(spinner).pipe(Effect.andThen(clear)) }
+})
+
+export const sweepIndicator = Effect.fnUntraced(function* (
+  style: TerminalStyle,
+  out: NodeJS.WritableStream
+): Effect.fn.Return<QuitIndicator, never, Scope.Scope> {
+  if (!style.live) {
+    yield* Effect.sync(() => {
+      out.write('Cleaning up checkouts...\n')
+    })
+    return idleIndicator
   }
+  return yield* delayedSpinner(style, out, 'Cleaning up checkouts…')
 })
 
 export const releaseIndicator = Effect.fnUntraced(function* (
   style: TerminalStyle,
   out: NodeJS.WritableStream,
-  graphics: QuitGraphics | undefined,
-  initial: Scene,
   tasks: number
-): Effect.fn.Return<ReleaseStrip | undefined, never, Scope.Scope> {
-  const shape = { dots: initial.dots, branches: initial.branches.length }
-  if (!style.live || !stripFits(graphics, shape, LABEL_COLUMNS)) return undefined
-  return yield* releaseStrip(out, graphics, initial, elapsed =>
-    paint(style, 'dim', `Releasing ${count(tasks, 'task')}… ${seconds(elapsed)}`)
-  )
+): Effect.fn.Return<QuitIndicator, never, Scope.Scope> {
+  if (!style.live) return idleIndicator
+  return yield* delayedSpinner(style, out, `Releasing ${count(tasks, 'task')}…`)
 })
 
 type WorkspaceRow = Extract<SweepRow, { readonly kind: 'workspace' }>
@@ -195,9 +184,6 @@ const taskOffers = (receipt: SweepReceipt): ReadonlyMap<WorkspaceId, ReleaseOffe
 const tasksOffered = (receipt: SweepReceipt, offer: ReleaseOffer): readonly WorkspaceId[] =>
   [...taskOffers(receipt)].filter(([, value]) => value === offer).map(([taskId]) => taskId)
 
-export const sweptWorktrees = (receipt: SweepReceipt): number =>
-  workspaceRows(receipt).filter(row => row.outcome === 'removed').length
-
 export const tasksToRelease = (receipt: SweepReceipt): readonly WorkspaceId[] =>
   tasksOffered(receipt, 'together')
 
@@ -228,7 +214,7 @@ const successes = (
   ].join(' · ')
 }
 
-export const formatQuitSummary = (
+const formatQuitSummary = (
   receipt: SweepReceipt,
   elapsedMs: number,
   style: TerminalStyle
@@ -399,15 +385,6 @@ export const formatQuitReleaseFailures = (
   results
     .filter(result => result.outcome === 'failed' || result.outcome === 'review-required')
     .map(() => formatQuitReleaseFailure(taskId, 'failed', style))
-
-export const formatQuitReleaseResults = (
-  taskId: WorkspaceId,
-  results: readonly WorkspaceReleaseResult[],
-  style: TerminalStyle
-): string =>
-  [formatQuitReleaseSummary(results, style), ...formatQuitReleaseFailures(taskId, results, style)]
-    .filter(text => text.length > 0)
-    .join('\n')
 
 export const formatExitLine = (style: TerminalStyle, code: number, text: string): string =>
   code === 0 ? '' : paint(style, 'fail', `Exit ${code}: ${text}.`)

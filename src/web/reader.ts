@@ -7,8 +7,7 @@ import * as Schema from 'effect/Schema'
 import * as Scope from 'effect/Scope'
 import * as Semaphore from 'effect/Semaphore'
 import { errorText } from '../core/error-text.ts'
-import type { BrowserError, RenderedPage } from './browser.ts'
-import type { BrowserOwnerError, SessionRenderer } from './browser-client.ts'
+import type { RenderFailure, SessionRenderer } from './session-renderer.ts'
 import {
   DEFAULT_SLICE_CHARS,
   MAX_SLICE_CHARS,
@@ -29,6 +28,7 @@ import {
   needsRendering,
   type Extracted,
 } from './extract.ts'
+import type { RenderedPage } from './browser.ts'
 import {
   defaultFetchLimits,
   fetchPublic,
@@ -38,7 +38,6 @@ import {
   type FetchedResponse,
   type WebNetworkError,
 } from './network.ts'
-import type { BrowserProfileError } from './profile.ts'
 
 export interface ReadRequest {
   readonly url?: string
@@ -57,7 +56,7 @@ class ReadCancelled extends Schema.TaggedError<ReadCancelled, { readonly brand: 
   }
 ) {}
 
-type BrowserFailure = BrowserError | BrowserProfileError | BrowserOwnerError
+type BrowserFailure = RenderFailure
 type ReadFailure = WebNetworkError | BrowserFailure | ReadCancelled
 
 export interface WebReader {

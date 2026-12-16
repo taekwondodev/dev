@@ -122,7 +122,7 @@ const DOMAIN_DEPENDENCIES = new Map<string, ReadonlySet<string>>([
   ['(root)', new Set(['core', 'launcher'])],
   ['core', new Set(['core'])],
   ['compaction', new Set(['core'])],
-  ['web', new Set(['core', 'workspace'])],
+  ['web', new Set(['core'])],
   ['workspace', new Set(['core'])],
   ['work', new Set(['core', 'compaction', 'web', 'workspace', 'launcher'])],
   ['launcher', new Set(['core', 'compaction', 'web', 'work', 'workspace'])],
@@ -134,8 +134,8 @@ const DOMAIN_PUBLIC_SURFACES = new Map<string, ReadonlySet<string>>([
     new Set([
       'src/web/index.ts',
       'src/web/reader.ts',
-      'src/web/browser-client.ts',
-      'src/web/browser-admin.ts',
+      'src/web/session-renderer.ts',
+      'src/web/profile.ts',
     ]),
   ],
   [
@@ -949,44 +949,14 @@ const plugin = {
         messages: {
           pureWaitGuard:
             'src/work/wait-guard.ts must stay a zero-import pure text classifier (ADR 0007).',
-          pureQuitScene:
-            'src/launcher/quit-scene.ts must stay a pure function of scene and elapsed time; do not read clocks or randomness.',
         },
       },
       createOnce(context) {
         const rel = () => relative(context.cwd, context.filename).replaceAll('\\', '/')
         return {
           ImportDeclaration(node) {
-            const file = rel()
-            if (file === 'src/work/wait-guard.ts')
+            if (rel() === 'src/work/wait-guard.ts')
               context.report({ node, messageId: 'pureWaitGuard' })
-            else if (
-              file === 'src/launcher/quit-scene.ts' &&
-              (node.source.value === 'effect/Clock' ||
-                node.source.value === 'effect/DateTime' ||
-                node.source.value === 'effect/Random')
-            )
-              context.report({ node, messageId: 'pureQuitScene' })
-          },
-          CallExpression(node) {
-            if (rel() !== 'src/launcher/quit-scene.ts') return
-            const member = memberOf(node.callee)
-            if (member === undefined) return
-            let root: string | undefined
-            if (member.object.length === 2 && member.object[0] === 'globalThis')
-              [, root] = member.object
-            else if (member.object.length === 1) [root] = member.object
-            if (
-              (root === 'Date' && member.property === 'now') ||
-              (root === 'performance' && member.property === 'now') ||
-              (root === 'Math' && member.property === 'random')
-            )
-              context.report({ node, messageId: 'pureQuitScene' })
-          },
-          NewExpression(node) {
-            if (rel() !== 'src/launcher/quit-scene.ts') return
-            if (node.callee.type === 'Identifier' && node.callee.name === 'Date')
-              context.report({ node, messageId: 'pureQuitScene' })
           },
         }
       },

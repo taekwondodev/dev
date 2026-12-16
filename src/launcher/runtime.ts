@@ -664,20 +664,10 @@ const makeLazyWebReader = Effect.fnUntraced(function* (
   let browserUsed = false
   const browserRenderer = yield* Effect.cached(
     Effect.gen(function* () {
-      const { makeOwnerBootstrap, makeSessionRenderer } = yield* Effect.promise(
-        () => import('../web/browser-client.ts')
+      const { makeSessionRenderer } = yield* Effect.promise(
+        () => import('../web/session-renderer.ts')
       )
-      return yield* Scope.provide(readerScope)(
-        makeSessionRenderer({
-          dataHome,
-          ensureOwner: makeOwnerBootstrap({
-            dataHome,
-            onFailure: message => {
-              process.stderr.write(`The shared dev browser could not start: ${message}\n`)
-            },
-          }).ensure,
-        })
-      )
+      return yield* Scope.provide(readerScope)(makeSessionRenderer({ dataHome }))
     })
   )
   const reader = yield* Effect.cached(
@@ -1982,7 +1972,6 @@ const run = Effect.fnUntraced(function* (
                     occupiedPaths,
                     detached: activeHost.isDetached(),
                     proceed: interruption.proceed,
-                    terminal: { hold: interruption.hold, module: terminalModule.current() },
                   })
                 )
               )
