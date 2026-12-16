@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
 import {
-  chmodSync,
   cpSync,
   existsSync,
   mkdirSync,
@@ -1050,38 +1049,26 @@ try {
     }
   )
 
-  await claim(
-    'cached authority connections detect protocol.lock chmod and close during withHandles',
-    async () => {
-      const watchRoot = join(sandbox, 'kqueue-tamper-authority')
-      const authority = new WorkspaceAuthority(watchRoot)
-      try {
-        const ns = authority.initialize()
-        assert.equal(authority.existingNamespaceId(), ns)
-        chmodSync(authority.paths.protocol, 0o644)
-        assert.throws(
-          () => authority.existingNamespaceId(),
-          error =>
-            error instanceof WorkspaceError &&
-            /Dev storage file is not private to this account:/.test(error.message)
-        )
-        chmodSync(authority.paths.protocol, 0o600)
-        assert.equal(authority.existingNamespaceId(), ns)
-        const repoId = authority.registerRepository(canonicalGitWorkspace(repo))
-        authority.inShard(repoId, () => undefined)
-        authority.withHandles(() => {
-          authority.close()
-        })
-        assert.throws(
-          () => authority.existingNamespaceId(),
-          error =>
-            error instanceof WorkspaceError && /Dev checkout service is closed/.test(error.message)
-        )
-      } finally {
+  await claim('cached authority connections detect close during withHandles', async () => {
+    const watchRoot = join(sandbox, 'kqueue-tamper-authority')
+    const authority = new WorkspaceAuthority(watchRoot)
+    try {
+      const ns = authority.initialize()
+      assert.equal(authority.existingNamespaceId(), ns)
+      const repoId = authority.registerRepository(canonicalGitWorkspace(repo))
+      authority.inShard(repoId, () => undefined)
+      authority.withHandles(() => {
         authority.close()
-      }
+      })
+      assert.throws(
+        () => authority.existingNamespaceId(),
+        error =>
+          error instanceof WorkspaceError && /Dev checkout service is closed/.test(error.message)
+      )
+    } finally {
+      authority.close()
     }
-  )
+  })
 
   await claim(
     'incomplete or missing authority storage ID names missing files and direct reset commands during initialize and inspectExisting',
@@ -1134,26 +1121,18 @@ try {
     }
   )
 
-  await claim('WorkspaceAuthority verifies SQLite privacy on open and reopen', async () => {
+  await claim('WorkspaceAuthority rejects symlinked SQLite catalog on reopen', async () => {
     const watchRoot = join(sandbox, 'vnode-error-root')
     const authority = new WorkspaceAuthority(watchRoot)
+    const catalogTarget = join(sandbox, 'vnode-catalog-target.sqlite')
     try {
       authority.initialize()
       const repoId = authority.registerRepository(canonicalGitWorkspace(repo))
       authority.inShard(repoId, () => undefined)
       authority.close()
-      chmodSync(watchRoot, 0o755)
-      const reopened = new WorkspaceAuthority(watchRoot)
-      try {
-        assert.throws(
-          () => reopened.inShard(repoId, () => undefined),
-          error => error instanceof WorkspaceError && error.outcome === 'unavailable'
-        )
-      } finally {
-        reopened.close()
-      }
-      chmodSync(watchRoot, 0o700)
-      chmodSync(authority.paths.catalog, 0o644)
+      writeFileSync(catalogTarget, '', { mode: 0o600 })
+      rmSync(authority.paths.catalog)
+      symlinkSync(catalogTarget, authority.paths.catalog)
       const reopenedCatalog = new WorkspaceAuthority(watchRoot)
       try {
         assert.throws(
@@ -1163,10 +1142,7 @@ try {
       } finally {
         reopenedCatalog.close()
       }
-      chmodSync(authority.paths.catalog, 0o600)
     } finally {
-      chmodSync(watchRoot, 0o700)
-      if (existsSync(authority.paths.catalog)) chmodSync(authority.paths.catalog, 0o600)
       authority.close()
     }
   })

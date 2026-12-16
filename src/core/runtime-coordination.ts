@@ -194,8 +194,7 @@ const privateDirectory = (path: string): void => {
       fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
     }
     const info = fstatSync(fd)
-    const uid = process.geteuid?.() ?? -1
-    if (!info.isDirectory() || info.uid !== uid) throw new Error(`Invalid lock directory: ${path}`)
+    if (!info.isDirectory()) throw new Error(`Invalid lock directory: ${path}`)
     if ((info.mode & 0o7777) !== 0o700) fchmodSync(fd, 0o700)
   } finally {
     if (fd !== undefined) {
@@ -210,16 +209,16 @@ const canonicalConversation = (path: string): string => {
   const absolute = resolve(path)
   const direct = lstatIfExists(absolute)
   if (direct === undefined) return conversationFileSlot(absolute, undefined)
-  if (direct.isSymbolicLink() || !direct.isFile() || direct.nlink !== 1)
+  if (direct.isSymbolicLink() || !direct.isFile())
     throw new Error(
-      `Conversation file is not a regular, uniquely linked file: ${path}. The session path is not a regular conversation file; its filesystem entry was not modified.`
+      `Conversation file is not a regular file: ${path}. The session path is not a regular conversation file; its filesystem entry was not modified.`
     )
   const canonical = canonicalConversationFile(absolute)
   if (canonical !== absolute) {
     const info = lstatSync(canonical)
-    if (info.isSymbolicLink() || !info.isFile() || info.nlink !== 1)
+    if (info.isSymbolicLink() || !info.isFile())
       throw new Error(
-        `Conversation file is not a regular, uniquely linked file: ${path}. The session path is not a regular conversation file; its filesystem entry was not modified.`
+        `Conversation file is not a regular file: ${path}. The session path is not a regular conversation file; its filesystem entry was not modified.`
       )
   }
   return canonical
@@ -280,9 +279,6 @@ const lockFile = (
   }
   const { fd } = acquired
   try {
-    const uid = process.geteuid?.() ?? -1
-    if (acquired.nlink !== 1 || acquired.uid !== uid || (acquired.mode & 0o077) !== 0)
-      throw new Error(`Invalid lock file: ${path}`)
     const cacheKey = `${path}\0${acquired.dev}:${acquired.ino}`
     if (!validatedCoordinationLocks.has(cacheKey)) {
       if (readLockMarker(fd) !== LOCK_MARKER) throw new Error(`Unknown lock file format: ${path}`)

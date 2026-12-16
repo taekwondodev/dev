@@ -10,7 +10,6 @@ import {
   utimesSync,
   rmSync,
   symlinkSync,
-  linkSync,
   unlinkSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -107,7 +106,6 @@ writeFileSync(malformed, '{')
 const outside = join(root, 'outside.jsonl')
 writeFileSync(outside, '{"type":"session","id":"outside","timestamp":"now","cwd":"/"}\n')
 symlinkSync(outside, join(leads, 'linked.jsonl'))
-linkSync(outside, join(leads, 'hardlinked.jsonl'))
 const services = workStoreLayer(home, SessionId.make('cleanup-fixture')).pipe(
   Layer.provideMerge(NodeServices.layer)
 )
@@ -157,7 +155,6 @@ try {
       assert.ok(existsSync(malformed))
       assert.ok(existsSync(outside))
       assert.ok(existsSync(join(leads, 'linked.jsonl')))
-      assert.ok(existsSync(join(leads, 'hardlinked.jsonl')))
       for (const category of ['sessions', 'child-sessions'])
         assert.ok(existsSync(join(otherHome, category, '000.jsonl')))
       assert.equal(

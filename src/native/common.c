@@ -11,7 +11,7 @@ static int safe_open_flags(int flags) {
   return safe;
 }
 
-bool has_nonroot_trailing_slash(const char *path) {
+static bool has_nonroot_trailing_slash(const char *path) {
   size_t len = strlen(path);
   return len > 1 && path[len - 1] == '/';
 }

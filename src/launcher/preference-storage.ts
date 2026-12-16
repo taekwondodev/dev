@@ -79,7 +79,7 @@ export const cleanPreferenceTemporaries = Effect.fnUntraced(function* (dataHome:
           const path = join(directory, name)
           try {
             const info = lstatSync(path)
-            if (!info.isFile() || info.nlink !== 1) continue
+            if (!info.isFile()) continue
             if (decodePreferenceJson(readFileSync(path, 'utf8'))._tag === 'None') continue
             unlinkSync(path)
             removed += 1

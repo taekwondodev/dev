@@ -17,7 +17,7 @@ import { blocked, invalid, requireReview, unavailable, WorkspaceError } from './
 import { enterSqlTransaction, exitSqlTransaction } from './gates.ts'
 import { fsyncParent, lstatIfExists, privateDirectory } from './platform.ts'
 import { errorText } from '../core/error-text.ts'
-import { effectiveUid, native, type SqliteVerificationResult } from '../core/native.ts'
+import { native } from '../core/native.ts'
 
 export const sqliteCode = (cause: unknown): number | undefined =>
   Predicate.hasProperty(cause, 'errcode') && Predicate.isNumber(cause.errcode)
@@ -289,8 +289,7 @@ const syncNewFile = (path: string): void => {
   try {
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     const info = fstatSync(fd)
-    if (!info.isFile() || info.nlink !== 1 || info.uid !== effectiveUid())
-      unavailable(`Unsafe new dev database: ${path}`)
+    if (!info.isFile()) unavailable(`Unsafe new dev database: ${path}`)
     fchmodSync(fd, 0o600)
     fsyncSync(fd)
   } finally {
@@ -401,30 +400,17 @@ export const createPublishedDatabase = (
   }
 }
 
-const throwSqliteVerificationFailure = (
-  result: Extract<SqliteVerificationResult, { readonly ok: false }>
-): never => {
-  switch (result.kind) {
-    case 'dir-missing':
-      return unavailable(`Dev storage directory is missing: ${result.target}`)
-    case 'dir-unsafe':
-      return unavailable(`Unsafe dev storage directory: ${result.target}`)
-    case 'dir-not-private':
-      return unavailable(`Dev storage directory is not private to this account: ${result.target}`)
-    case 'missing':
-    case 'file-unsafe':
-      return unavailable(`Unsafe dev storage file: ${result.target}`)
-    case 'file-not-private':
-      return unavailable(`Dev storage file is not private to this account: ${result.target}`)
-    case 'sidecar-unsafe':
-      return unavailable(`Unsafe SQLite companion file: ${result.target}`)
-  }
-}
-
 const verifyDatabaseIdentity = (path: string, parentDir?: string): string => {
-  const result = native().verifySqliteFiles(path, effectiveUid(), parentDir)
-  if (!result.ok) return throwSqliteVerificationFailure(result)
-  return `${path}\0${result.identity}`
+  if (parentDir !== undefined) {
+    const parentInfo = lstatIfExists(parentDir)
+    if (parentInfo === undefined) unavailable(`Dev storage directory is missing: ${parentDir}`)
+    if (!parentInfo.isDirectory() || parentInfo.isSymbolicLink())
+      unavailable(`Unsafe dev storage directory: ${parentDir}`)
+  }
+  const info = lstatIfExists(path)
+  if (info === undefined || !info.isFile() || info.isSymbolicLink())
+    unavailable(`Unsafe dev storage file: ${path}`)
+  return `${path}\0${info.dev}:${info.ino}`
 }
 
 export const databaseFile = (path: string): void => {

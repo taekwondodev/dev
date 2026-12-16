@@ -1372,11 +1372,7 @@ try {
     }
   })
 
-  await claim('non-private and symlinked authority roots are rejected', async () => {
-    chmodSync(isolatedAuthorityPath, 0o755)
-    const unsafeAuthority = await openLifecycle({ root: isolatedAuthorityPath })
-    await expectWorkspaceError(unsafeAuthority.inspect({}), 'unavailable')
-    await unsafeAuthority.close()
+  await claim('symlinked authority roots are rejected', async () => {
     const authorityAlias = join(sandbox, 'authority-symlink')
     symlinkSync(isolatedAuthorityPath, authorityAlias, 'dir')
     const aliasInspector = await openLifecycle({ root: authorityAlias })

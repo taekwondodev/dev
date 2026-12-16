@@ -79,11 +79,8 @@ export const conversationRecord = (
 } => {
   const sessionPath = resolve(input.sessionFile)
   const sessionInfo = lstatIfExists(sessionPath)
-  if (
-    sessionInfo !== undefined &&
-    (!sessionInfo.isFile() || sessionInfo.isSymbolicLink() || sessionInfo.nlink !== 1)
-  )
-    requireReview(`Conversation file is not a regular, uniquely linked file: ${sessionPath}`)
+  if (sessionInfo !== undefined && (!sessionInfo.isFile() || sessionInfo.isSymbolicLink()))
+    requireReview(`Conversation file is not a regular file: ${sessionPath}`)
   const sessionFile = conversationFileSlot(sessionPath, sessionInfo)
   const dataHome = realpathSync.native(resolve(input.dataHome))
   if (!statSync(dataHome).isDirectory())

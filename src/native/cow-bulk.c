@@ -33,7 +33,6 @@ static bool bulk_dir_list_append(
     uint32_t mode,
     dev_t dev,
     uint64_t ino,
-    uint32_t nlink,
     int64_t size,
     struct timespec mtime,
     bool has_meta) {
@@ -69,7 +68,6 @@ static bool bulk_dir_list_append(
   entry->mode = mode;
   entry->dev = dev;
   entry->ino = ino;
-  entry->nlink = nlink;
   entry->size = size;
   entry->mtime = mtime;
   entry->has_meta = has_meta;
@@ -142,7 +140,7 @@ int read_dir_bulk(
   if (read_mode == BULK_FULL_META) {
     al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE |
                     ATTR_CMN_MODTIME | ATTR_CMN_ACCESSMASK | ATTR_CMN_FILEID;
-    al.fileattr = ATTR_FILE_LINKCOUNT | ATTR_FILE_DATALENGTH;
+    al.fileattr = ATTR_FILE_DATALENGTH;
   } else {
     al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE;
   }
@@ -256,18 +254,6 @@ int read_dir_bulk(
         cur += sizeof ino;
       }
 
-      uint32_t nlink = 0;
-      bool has_nlink = false;
-      if ((ret.fileattr & ATTR_FILE_LINKCOUNT) != 0) {
-        if ((size_t)(entry_end - cur) < sizeof nlink) {
-          *err_call = "getattrlistbulk";
-          return EIO;
-        }
-        memcpy(&nlink, cur, sizeof nlink);
-        has_nlink = true;
-        cur += sizeof nlink;
-      }
-
       int64_t size = 0;
       bool has_size = false;
       if ((ret.fileattr & ATTR_FILE_DATALENGTH) != 0) {
@@ -296,13 +282,11 @@ int read_dir_bulk(
           else if (S_ISLNK(st.st_mode)) objtype = VLNK;
           dev = st.st_dev;
           ino = (uint64_t)st.st_ino;
-          nlink = (uint32_t)st.st_nlink;
           mode = (uint32_t)(st.st_mode & 07777);
           size = (int64_t)st.st_size;
           mtime = st.st_mtimespec;
           has_dev = true;
           has_ino = true;
-          has_nlink = true;
           has_mtime = true;
           has_mode = true;
           has_size = true;
@@ -310,12 +294,10 @@ int read_dir_bulk(
       }
       bool has_meta = false;
       if (read_mode == BULK_FULL_META) {
-        has_meta = has_dev && has_ino && has_mtime && has_mode &&
-                   (objtype != VREG || (has_size && has_nlink));
+        has_meta = has_dev && has_ino && has_mtime && has_mode && (objtype != VREG || has_size);
       }
       if (!bulk_dir_list_append(
-              out, name, name_len, objtype, mode & 07777u, dev, ino, nlink, size, mtime,
-              has_meta)) {
+              out, name, name_len, objtype, mode & 07777u, dev, ino, size, mtime, has_meta)) {
         *err_call = "realloc";
         return ENOMEM;
       }
@@ -742,7 +724,6 @@ static int sync_dir_fds(
           if (!S_ISREG(st.st_mode)) continue;
           src_entry->dev = st.st_dev;
           src_entry->ino = (uint64_t)st.st_ino;
-          src_entry->nlink = (uint32_t)st.st_nlink;
           src_entry->size = (int64_t)st.st_size;
           src_entry->mtime = st.st_mtimespec;
           src_entry->mode = (uint32_t)(st.st_mode & 07777);
@@ -753,7 +734,6 @@ static int sync_dir_fds(
           if (fstatat(dst_fd, name, &dst_st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(dst_st.st_mode)) {
             dst_entry->dev = dst_st.st_dev;
             dst_entry->ino = (uint64_t)dst_st.st_ino;
-            dst_entry->nlink = (uint32_t)dst_st.st_nlink;
             dst_entry->size = (int64_t)dst_st.st_size;
             dst_entry->mtime = dst_st.st_mtimespec;
             dst_entry->mode = (uint32_t)(dst_st.st_mode & 07777);
@@ -761,8 +741,7 @@ static int sync_dir_fds(
           }
         }
         bool same_file = dst_entry->dev == src_entry->dev && dst_entry->ino == src_entry->ino;
-        if (dst_entry->has_meta && !same_file && dst_entry->nlink == 1u &&
-            dst_entry->size == src_entry->size &&
+        if (dst_entry->has_meta && !same_file && dst_entry->size == src_entry->size &&
             dst_entry->mtime.tv_sec == src_entry->mtime.tv_sec &&
             dst_entry->mtime.tv_nsec == src_entry->mtime.tv_nsec &&
             (dst_entry->mode & 07777u) == 0600u)
@@ -902,8 +881,7 @@ napi_value sync_file_cow(napi_env env, napi_callback_info info) {
     dst_exists = true;
     if (src_st.st_dev == dst_st.st_dev && src_st.st_ino == dst_st.st_ino)
       return reject(env, "Source and destination refer to the same file");
-    if (allow_reuse && S_ISREG(dst_st.st_mode) && dst_st.st_nlink == 1 &&
-        dst_st.st_size == src_st.st_size &&
+    if (allow_reuse && S_ISREG(dst_st.st_mode) && dst_st.st_size == src_st.st_size &&
         dst_st.st_mtimespec.tv_sec == src_st.st_mtimespec.tv_sec &&
         dst_st.st_mtimespec.tv_nsec == src_st.st_mtimespec.tv_nsec &&
         (dst_st.st_mode & 07777) == 0600) {

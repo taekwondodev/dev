@@ -129,8 +129,7 @@ napi_value flock_acquire(napi_env env, napi_callback_info info) {
       return make_flock_error(env, "missing");
     }
     if (!S_ISREG(st.st_mode) || !S_ISREG(current.st_mode) || current.st_dev != st.st_dev ||
-        current.st_ino != st.st_ino || current.st_uid != st.st_uid ||
-        (current.st_mode & 07777) != (st.st_mode & 07777) || current.st_nlink != st.st_nlink) {
+        current.st_ino != st.st_ino) {
       if (create && race + 1 < FLOCK_RACE_ATTEMPTS) continue;
       return make_flock_error(env, "unsafe");
     }
@@ -145,24 +144,15 @@ napi_value flock_acquire(napi_env env, napi_callback_info info) {
     napi_value fd_val = NULL;
     napi_value dev_val = NULL;
     napi_value ino_val = NULL;
-    napi_value uid_val = NULL;
-    napi_value mode_val = NULL;
-    napi_value nlink_val = NULL;
     if (napi_create_object(env, &object) != napi_ok ||
         napi_get_boolean(env, true, &ok_val) != napi_ok ||
         napi_create_int32(env, fd, &fd_val) != napi_ok ||
         napi_create_string_utf8(env, dev_str, NAPI_AUTO_LENGTH, &dev_val) != napi_ok ||
         napi_create_string_utf8(env, ino_str, NAPI_AUTO_LENGTH, &ino_val) != napi_ok ||
-        napi_create_uint32(env, (uint32_t)st.st_uid, &uid_val) != napi_ok ||
-        napi_create_uint32(env, (uint32_t)(st.st_mode & 07777), &mode_val) != napi_ok ||
-        napi_create_uint32(env, (uint32_t)st.st_nlink, &nlink_val) != napi_ok ||
         napi_set_named_property(env, object, "ok", ok_val) != napi_ok ||
         napi_set_named_property(env, object, "fd", fd_val) != napi_ok ||
         napi_set_named_property(env, object, "dev", dev_val) != napi_ok ||
-        napi_set_named_property(env, object, "ino", ino_val) != napi_ok ||
-        napi_set_named_property(env, object, "uid", uid_val) != napi_ok ||
-        napi_set_named_property(env, object, "mode", mode_val) != napi_ok ||
-        napi_set_named_property(env, object, "nlink", nlink_val) != napi_ok)
+        napi_set_named_property(env, object, "ino", ino_val) != napi_ok)
       return reject(env, "Node-API call failed while building flock result");
     if (!state_track_flock_fd(env, state, fd)) return NULL;
     take_fd(&locked);
@@ -207,7 +197,6 @@ static int read_up_to(int fd, char *buffer, size_t want, size_t *total) {
 
 static napi_value probe_flock_marker(
     napi_env env, const char *path, bool shared, const char *expected, size_t expected_len) {
-  uid_t euid = geteuid();
   for (int race = 0; race < FLOCK_RACE_ATTEMPTS; race += 1) {
     SCOPED_FD fd = open_nofollow(path, O_RDONLY);
     if (fd < 0) {
@@ -222,8 +211,7 @@ static napi_value probe_flock_marker(
       if (race + 1 < FLOCK_RACE_ATTEMPTS) continue;
       return text(env, "missing");
     }
-    if (!S_ISREG(st.st_mode) || st.st_nlink > 1 || st.st_uid != euid || (st.st_mode & 0077) != 0)
-      return text(env, "unsafe");
+    if (!S_ISREG(st.st_mode)) return text(env, "unsafe");
     int lock_code = lock_flock_fd(fd, (shared ? LOCK_SH : LOCK_EX) | LOCK_NB);
     if (lock_code == EWOULDBLOCK) return text(env, "held");
     if (lock_code != 0) return fail(env, "flock", lock_code);
@@ -246,10 +234,8 @@ static napi_value probe_flock_marker(
       if (race + 1 < FLOCK_RACE_ATTEMPTS) continue;
       return text(env, "missing");
     }
-    if (!S_ISREG(st.st_mode) || !S_ISREG(current.st_mode) || st.st_nlink > 1 ||
-        st.st_uid != euid || (st.st_mode & 0077) != 0 || current.st_dev != st.st_dev ||
-        current.st_ino != st.st_ino || current.st_uid != st.st_uid ||
-        (current.st_mode & 07777) != (st.st_mode & 07777) || current.st_nlink != st.st_nlink) {
+    if (!S_ISREG(st.st_mode) || !S_ISREG(current.st_mode) || current.st_dev != st.st_dev ||
+        current.st_ino != st.st_ino) {
       if (S_ISREG(current.st_mode) && race + 1 < FLOCK_RACE_ATTEMPTS) continue;
       return text(env, "unsafe");
     }

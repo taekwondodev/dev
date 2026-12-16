@@ -211,36 +211,6 @@ const optionalLstat = async (
   }
 }
 
-const openManagedPath = async (
-  path: string,
-  directory: boolean,
-  optional = false
-): Promise<
-  | {
-      readonly handle: Awaited<ReturnType<typeof openNative>>
-      readonly mode: number
-      readonly currentMode: number
-    }
-  | undefined
-> => {
-  let handle: Awaited<ReturnType<typeof openNative>> | undefined
-  try {
-    const flags =
-      constants.O_RDONLY | constants.O_NOFOLLOW | (directory ? constants.O_DIRECTORY : 0)
-    handle = await openNative(path, flags)
-    const info = await handle.stat()
-    if ((directory && !info.isDirectory()) || (!directory && !info.isFile())) fail('unsafe-path')
-    return { handle, mode: directory ? 0o700 : 0o600, currentMode: info.mode & 0o7777 }
-  } catch (cause) {
-    try {
-      await handle?.close()
-    } catch {}
-    if (cause instanceof StoreFault) throw cause
-    if (optional && codeOf(cause) === 'ENOENT') return undefined
-    throw pathFailure(cause)
-  }
-}
-
 const ensureWorkDirectory = (path: string): void => {
   const openDir = (): void => {
     const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
@@ -302,17 +272,6 @@ const makeRecordDirectory = async (root: string, id: AttemptId): Promise<void> =
     await mkdir(path, { mode: 0o700 })
   } catch (cause) {
     if (codeOf(cause) === 'EEXIST') fail('owner-conflict')
-    throw pathFailure(cause)
-  }
-  try {
-    const managed = await openManagedPath(path, true)
-    if (managed === undefined) return fail('unsafe-path')
-    try {
-      if (managed.currentMode !== managed.mode) await managed.handle.chmod(managed.mode)
-    } finally {
-      await managed.handle.close()
-    }
-  } catch (cause) {
     throw pathFailure(cause)
   }
 }

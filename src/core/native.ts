@@ -1,24 +1,8 @@
 import { realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import type * as Os from 'node:os'
 import { dirname, join } from 'node:path'
 import { errorText } from './error-text.ts'
 import { INSTALLATION_ROOT } from './installation-root.ts'
-
-export type SqliteVerificationResult =
-  | { readonly ok: true; readonly identity: string }
-  | {
-      readonly ok: false
-      readonly kind:
-        | 'missing'
-        | 'dir-missing'
-        | 'dir-unsafe'
-        | 'dir-not-private'
-        | 'file-unsafe'
-        | 'file-not-private'
-        | 'sidecar-unsafe'
-      readonly target: string
-    }
 
 export type FlockAcquireResult =
   | {
@@ -26,9 +10,6 @@ export type FlockAcquireResult =
       readonly fd: number
       readonly dev: string
       readonly ino: string
-      readonly uid: number
-      readonly mode: number
-      readonly nlink: number
     }
   | { readonly ok: false; readonly kind: 'busy' | 'missing' | 'unsafe' }
 
@@ -90,11 +71,6 @@ export interface ProcessFamilyInspection {
 }
 
 export interface DevNative {
-  readonly verifySqliteFiles: (
-    path: string,
-    uid: number,
-    parentDir?: string
-  ) => SqliteVerificationResult
   readonly filesystem: (path: string) => readonly [string, boolean, string]
   readonly processInfo: (pid: number) => Float64Array | null
   readonly processTable: () => Float64Array
@@ -115,7 +91,6 @@ export interface DevNative {
     rootPath: string,
     expectedDevice: string,
     paths: readonly string[],
-    checkHardlinks: boolean,
     checkParentSymlinks: boolean
   ) => Float64Array
   readonly flockAcquire: (
@@ -142,7 +117,6 @@ export interface DevNative {
   ) => WriteDestinationInspection
   readonly scanSessionDirectory: (
     directory: string,
-    uid: number,
     retained: number
   ) => readonly SessionScanTuple[]
   readonly unlinkVerifiedFiles: (
@@ -191,13 +165,6 @@ export const nativeLintFlags = [
   '-Wno-c++-keyword',
   '-Wno-poison-system-directories',
 ] as const
-
-export const effectiveUid = (): number => {
-  const uid = process.geteuid?.() ?? process.getuid?.()
-  if (uid !== undefined) return uid
-  const os: typeof Os = process.getBuiltinModule('node:os')
-  return os.userInfo().uid
-}
 
 export const nodeIncludeDirectory = (): string =>
   join(dirname(dirname(realpathSync.native(process.execPath))), 'include', 'node')

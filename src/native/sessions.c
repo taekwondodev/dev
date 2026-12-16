@@ -7,12 +7,7 @@ typedef struct {
   size_t name_offset;
   size_t name_len;
   uint32_t objtype;
-  dev_t dev;
-  uint64_t ino;
-  uid_t uid;
-  uint32_t nlink;
-  struct timespec mtime;
-  bool has_identity;
+  bool has_objtype;
 } SessionBulkEntry;
 
 typedef struct {
@@ -40,12 +35,7 @@ static bool session_bulk_list_append(
     const char *name,
     size_t name_len,
     uint32_t objtype,
-    dev_t dev,
-    uint64_t ino,
-    uid_t uid,
-    uint32_t nlink,
-    struct timespec mtime,
-    bool has_identity) {
+    bool has_objtype) {
   if (list->count == list->cap) {
     size_t next_cap = list->cap == 0 ? 64 : list->cap * 2;
     if (next_cap < list->cap || next_cap > SIZE_MAX / sizeof(SessionBulkEntry)) return false;
@@ -75,12 +65,7 @@ static bool session_bulk_list_append(
   entry->name_offset = offset;
   entry->name_len = name_len;
   entry->objtype = objtype;
-  entry->dev = dev;
-  entry->ino = ino;
-  entry->uid = uid;
-  entry->nlink = nlink;
-  entry->mtime = mtime;
-  entry->has_identity = has_identity;
+  entry->has_objtype = has_objtype;
   list->count += 1;
   return true;
 }
@@ -89,9 +74,7 @@ static int read_session_dir_bulk(int dirfd, void *bulk_buf, SessionBulkList *out
   struct attrlist al;
   memset(&al, 0, sizeof al);
   al.bitmapcount = ATTR_BIT_MAP_COUNT;
-  al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE |
-                  ATTR_CMN_MODTIME | ATTR_CMN_OWNERID | ATTR_CMN_FILEID;
-  al.fileattr = ATTR_FILE_LINKCOUNT;
+  al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE;
   for (;;) {
     int count = getattrlistbulk(dirfd, &al, bulk_buf, COW_BULK_BUF_SIZE, 0);
     if (count < 0) {
@@ -129,15 +112,6 @@ static int read_session_dir_bulk(int dirfd, void *bulk_buf, SessionBulkList *out
         cur += sizeof ref;
       }
 
-      dev_t dev = 0;
-      bool has_dev = false;
-      if ((ret.commonattr & ATTR_CMN_DEVID) != 0) {
-        if ((size_t)(entry_end - cur) < sizeof dev) return EIO;
-        memcpy(&dev, cur, sizeof dev);
-        has_dev = true;
-        cur += sizeof dev;
-      }
-
       uint32_t objtype = VNON;
       bool has_objtype = false;
       if ((ret.commonattr & ATTR_CMN_OBJTYPE) != 0) {
@@ -146,52 +120,12 @@ static int read_session_dir_bulk(int dirfd, void *bulk_buf, SessionBulkList *out
         memcpy(&raw_type, cur, sizeof raw_type);
         objtype = raw_type;
         has_objtype = true;
-        cur += sizeof raw_type;
-      }
-
-      struct timespec mtime = {0, 0};
-      bool has_mtime = false;
-      if ((ret.commonattr & ATTR_CMN_MODTIME) != 0) {
-        if ((size_t)(entry_end - cur) < sizeof mtime) return EIO;
-        memcpy(&mtime, cur, sizeof mtime);
-        has_mtime = true;
-        cur += sizeof mtime;
-      }
-
-      uid_t uid = 0;
-      bool has_uid = false;
-      if ((ret.commonattr & ATTR_CMN_OWNERID) != 0) {
-        if ((size_t)(entry_end - cur) < sizeof uid) return EIO;
-        memcpy(&uid, cur, sizeof uid);
-        has_uid = true;
-        cur += sizeof uid;
-      }
-
-      uint64_t ino = 0;
-      bool has_ino = false;
-      if ((ret.commonattr & ATTR_CMN_FILEID) != 0) {
-        if ((size_t)(entry_end - cur) < sizeof ino) return EIO;
-        memcpy(&ino, cur, sizeof ino);
-        has_ino = true;
-        cur += sizeof ino;
-      }
-
-      uint32_t nlink = 0;
-      bool has_nlink = false;
-      if ((ret.fileattr & ATTR_FILE_LINKCOUNT) != 0) {
-        if ((size_t)(entry_end - cur) < sizeof nlink) return EIO;
-        memcpy(&nlink, cur, sizeof nlink);
-        has_nlink = true;
       }
 
       offset += entry_len;
       if (name == NULL || name_len < 6) continue;
       if (memcmp(name + name_len - 6, ".jsonl", 6) != 0) continue;
-      bool has_identity =
-          has_dev && has_objtype && has_mtime && has_uid && has_ino && has_nlink;
-      if (!session_bulk_list_append(
-              out, name, name_len, objtype, dev, ino, uid, nlink, mtime, has_identity))
-        return ENOMEM;
+      if (!session_bulk_list_append(out, name, name_len, objtype, has_objtype)) return ENOMEM;
     }
   }
 }
@@ -254,7 +188,7 @@ static bool read_first_line(int fd, char *initial_buf, char **heap_buf_out, cons
 }
 
 static napi_value list_session_headers(
-    napi_env env, int dirfd, const SessionBulkList *list, uint32_t retained, uid_t expected_uid) {
+    napi_env env, int dirfd, const SessionBulkList *list, uint32_t retained) {
   napi_value results;
   if (list->count <= (size_t)retained) {
     REQUIRE(napi_create_array_with_length(env, 0, &results));
@@ -269,31 +203,13 @@ static napi_value list_session_headers(
 
   for (size_t i = 0; i < list->count; i += 1) {
     const SessionBulkEntry *entry = &list->entries[i];
+    if (entry->has_objtype && entry->objtype != VREG) continue;
     const char *name = list->names + entry->name_offset;
-    dev_t before_dev = entry->dev;
-    uint64_t before_ino = entry->ino;
-    struct timespec before_mtime = entry->mtime;
-    if (entry->has_identity) {
-      if (entry->objtype != VREG || entry->nlink != 1 || entry->uid != expected_uid) continue;
-    } else {
-      struct stat before;
-      if (fstatat(dirfd, name, &before, AT_SYMLINK_NOFOLLOW) != 0) continue;
-      if (!S_ISREG(before.st_mode) || before.st_nlink != 1 || before.st_uid != expected_uid)
-        continue;
-      before_dev = before.st_dev;
-      before_ino = (uint64_t)before.st_ino;
-      before_mtime = before.st_mtimespec;
-    }
 
     SCOPED_FD fd = openat_nofollow(dirfd, name, O_RDONLY);
     if (fd < 0) continue;
     struct stat opened;
-    if (fstat(fd, &opened) != 0 || !S_ISREG(opened.st_mode) || opened.st_nlink != 1 ||
-        opened.st_uid != expected_uid || opened.st_dev != before_dev ||
-        (uint64_t)opened.st_ino != before_ino ||
-        opened.st_mtimespec.tv_sec != before_mtime.tv_sec ||
-        opened.st_mtimespec.tv_nsec != before_mtime.tv_nsec)
-      continue;
+    if (fstat(fd, &opened) != 0 || !S_ISREG(opened.st_mode)) continue;
 
     char *heap_buf = NULL;
     const char *line = "";
@@ -358,32 +274,27 @@ static napi_value list_session_headers(
 }
 
 napi_value scan_session_directory(napi_env env, napi_callback_info info) {
-  size_t argc = 3;
-  napi_value argv[3];
-  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 3)
-    return reject(env, "Directory path, expected uid and retained count are required");
+  size_t argc = 2;
+  napi_value argv[2];
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 2)
+    return reject(env, "Directory path and retained count are required");
   char directory[PATH_MAX];
   napi_value failure;
   if (!read_string(env, argv[0], directory, &failure)) return failure;
-  uint32_t expected_uid_raw = 0;
-  if (!read_uint32_exact(env, argv[1], &expected_uid_raw, "A valid unsigned integer uid is required"))
-    return NULL;
   uint32_t retained = 0;
-  if (!read_uint32_exact(env, argv[2], &retained, "A valid non-negative retained count is required"))
+  if (!read_uint32_exact(env, argv[1], &retained, "A valid non-negative retained count is required"))
     return NULL;
-  uid_t expected_uid = (uid_t)expected_uid_raw;
 
   SCOPED_FD dirfd = open_nofollow(directory, O_RDONLY | O_DIRECTORY);
   if (dirfd < 0) {
     int code = errno;
     if (code == ELOOP || code == ENOTDIR)
-      return reject(env, "Cleanup requires a directory of the current user");
+      return reject(env, "Cleanup requires a regular directory");
     return fail(env, "open", code);
   }
   struct stat opened_dir;
   if (fstat(dirfd, &opened_dir) != 0) return fail(env, "fstat", errno);
-  if (!S_ISDIR(opened_dir.st_mode) || opened_dir.st_uid != expected_uid)
-    return reject(env, "Cleanup requires a directory of the current user");
+  if (!S_ISDIR(opened_dir.st_mode)) return reject(env, "Cleanup requires a regular directory");
 
   NativeState *state = get_state(env);
   if (state == NULL) return NULL;
@@ -391,9 +302,8 @@ napi_value scan_session_directory(napi_env env, napi_callback_info info) {
   if (bulk_buf == NULL) return NULL;
   SessionBulkList list = {NULL, 0, 0, NULL, 0, 0};
   int bulk_err = read_session_dir_bulk(dirfd, bulk_buf, &list);
-  napi_value result = bulk_err != 0
-                          ? fail(env, "getattrlistbulk", bulk_err)
-                          : list_session_headers(env, dirfd, &list, retained, expected_uid);
+  napi_value result = bulk_err != 0 ? fail(env, "getattrlistbulk", bulk_err)
+                                    : list_session_headers(env, dirfd, &list, retained);
   session_bulk_list_free(&list);
   return result;
 }
@@ -528,21 +438,8 @@ napi_value unlink_verified_files(napi_env env, napi_callback_info info) {
     names_used += name_len + 1;
   }
 
-  uid_t euid = geteuid();
   SCOPED_FD dirfd = open_nofollow(directory, O_RDONLY | O_DIRECTORY);
   if (dirfd < 0) {
-    free(items);
-    free(names_buf);
-    return zero_val;
-  }
-  struct stat dir_st;
-  if (fstat(dirfd, &dir_st) != 0 || dir_st.st_uid != euid) {
-    free(items);
-    free(names_buf);
-    return zero_val;
-  }
-  char resolved[PATH_MAX];
-  if (fcntl(dirfd, F_GETPATH, resolved) != 0 || strcmp(resolved, directory) != 0) {
     free(items);
     free(names_buf);
     return zero_val;
@@ -554,8 +451,7 @@ napi_value unlink_verified_files(napi_env env, napi_callback_info info) {
     struct stat st;
     if (fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
     char actual_mtime[32];
-    if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_uid != euid ||
-        dev_to_u64(st.st_dev) != items[i].expected_dev ||
+    if (!S_ISREG(st.st_mode) || dev_to_u64(st.st_dev) != items[i].expected_dev ||
         (uint64_t)st.st_ino != items[i].expected_ino ||
         !format_timespec_ns(st.st_mtimespec, actual_mtime, sizeof actual_mtime) ||
         strcmp(actual_mtime, items[i].mtime_str) != 0)

@@ -434,8 +434,8 @@ export const executeWorkspaceTool = async (
         )
         try {
           const info = await handle.stat()
-          if (!info.isFile() || info.nlink !== 1)
-            throw refuse(`Selected artifact must be a regular file without links: ${decoded.path}`)
+          if (!info.isFile())
+            throw refuse(`Selected artifact must be a regular file: ${decoded.path}`)
           if (info.size > MAX_ATTACHMENT_BYTES)
             throw refuse(
               `Selected artifact is larger than the ${MAX_ATTACHMENT_BYTES} byte limit: ${decoded.path}`

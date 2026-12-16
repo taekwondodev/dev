@@ -6,9 +6,8 @@ typedef enum {
   WORKTREE_FILE_MISSING = 2,
   WORKTREE_FILE_STAT_ERROR = 3,
   WORKTREE_FILE_WRONG_DEVICE = 4,
-  WORKTREE_FILE_HARDLINK = 5,
-  WORKTREE_FILE_OTHER = 6,
-  WORKTREE_FILE_SYMLINK_ANCESTOR = 7,
+  WORKTREE_FILE_OTHER = 5,
+  WORKTREE_FILE_SYMLINK_ANCESTOR = 6,
 } WorktreeFileKind;
 
 typedef struct {
@@ -200,7 +199,6 @@ static bool is_safe_relative_path(const char *path, size_t len) {
 static void inspect_one_worktree_file(
     int dirfd,
     uint64_t expected_dev,
-    bool check_hardlinks,
     bool check_parent_symlinks,
     const char *rel_path,
     WorktreeFileResult *out) {
@@ -234,8 +232,7 @@ static void inspect_one_worktree_file(
     return;
   }
   if (S_ISREG(st.st_mode)) {
-    out->kind =
-        (check_hardlinks && st.st_nlink != 1) ? WORKTREE_FILE_HARDLINK : WORKTREE_FILE_REGULAR;
+    out->kind = WORKTREE_FILE_REGULAR;
     return;
   }
   out->kind = WORKTREE_FILE_OTHER;
@@ -266,7 +263,6 @@ static napi_value inspect_worktree_paths(
     uint32_t count,
     int dirfd,
     uint64_t expected_dev,
-    bool check_hardlinks,
     bool check_parent_symlinks,
     WorktreeScratch *scratch) {
   char *path_buf = scratch->path_buf;
@@ -364,16 +360,14 @@ static napi_value inspect_worktree_paths(
       for (size_t slot = start; slot < end; slot += 1) {
         uint32_t idx = stat_indices[slot];
         inspect_one_worktree_file(
-            dirfd, expected_dev, check_hardlinks, check_parent_symlinks, path_buf + offsets[idx],
-            &results[idx]);
+            dirfd, expected_dev, check_parent_symlinks, path_buf + offsets[idx], &results[idx]);
       }
     });
   } else {
     for (size_t slot = 0; slot < stat_count; slot += 1) {
       uint32_t idx = stat_indices[slot];
       inspect_one_worktree_file(
-          dirfd, expected_dev, check_hardlinks, check_parent_symlinks, path_buf + offsets[idx],
-          &results[idx]);
+          dirfd, expected_dev, check_parent_symlinks, path_buf + offsets[idx], &results[idx]);
     }
   }
   napi_value buffer;
@@ -391,11 +385,10 @@ static napi_value inspect_worktree_paths(
 }
 
 napi_value inspect_worktree_files(napi_env env, napi_callback_info info) {
-  size_t argc = 5;
-  napi_value argv[5];
-  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 5)
-    return reject(
-        env, "Worktree root, device, paths, hardlink flag and parent-symlink flag are required");
+  size_t argc = 4;
+  napi_value argv[4];
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 4)
+    return reject(env, "Worktree root, device, paths and parent-symlink flag are required");
   char root_path[PATH_MAX];
   napi_value failure;
   if (!read_string(env, argv[0], root_path, &failure)) return failure;
@@ -421,12 +414,8 @@ napi_value inspect_worktree_files(napi_env env, napi_callback_info info) {
   uint32_t count = 0;
   REQUIRE(napi_get_array_length(env, argv[2], &count));
 
-  bool check_hardlinks = false;
-  if (napi_get_value_bool(env, argv[3], &check_hardlinks) != napi_ok)
-    return reject(env, "A boolean checkHardlinks flag is required");
-
   bool check_parent_symlinks = false;
-  if (napi_get_value_bool(env, argv[4], &check_parent_symlinks) != napi_ok)
+  if (napi_get_value_bool(env, argv[3], &check_parent_symlinks) != napi_ok)
     return reject(env, "A boolean checkParentSymlinks flag is required");
 
   if (count == 0) {
@@ -458,7 +447,7 @@ napi_value inspect_worktree_files(napi_env env, napi_callback_info info) {
     result = fail(env, "calloc", ENOMEM);
   else
     result = inspect_worktree_paths(
-        env, argv[2], count, dirfd, expected_dev, check_hardlinks, check_parent_symlinks, &scratch);
+        env, argv[2], count, dirfd, expected_dev, check_parent_symlinks, &scratch);
   worktree_scratch_free(&scratch);
   return result;
 }

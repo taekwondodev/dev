@@ -520,8 +520,8 @@ const writeUnwrittenConversation = (
 ): void => {
   try {
     const info = lstatSync(sessionFile)
-    if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1)
-      throw new Error(`Conversation path is not a regular file without hard links: ${sessionFile}`)
+    if (!info.isFile() || info.isSymbolicLink())
+      throw new Error(`Conversation path is not a regular file: ${sessionFile}`)
     return
   } catch (cause) {
     if (!hasErrorCode(cause, 'ENOENT')) throw cause

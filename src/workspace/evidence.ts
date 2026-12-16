@@ -610,7 +610,7 @@ const inspectBatchInventoryFiles = (
     toStatIndices.push(index)
   }
   if (toStat.length > 0) {
-    const stats = native().inspectWorktreeFiles(checkout, device, toStat, !ignored, !ignored)
+    const stats = native().inspectWorktreeFiles(checkout, device, toStat, !ignored)
     for (let i = 0; i < toStat.length; i += 1) {
       const entry = toStat[i]
       const targetIndex = toStatIndices[i]
@@ -625,10 +625,8 @@ const inspectBatchInventoryFiles = (
       else if (kind === 4)
         output[targetIndex] = { path: entry, kind: 'other', detail: 'crosses a mount boundary' }
       else if (kind === 5)
-        output[targetIndex] = { path: entry, kind: 'other', detail: 'has hard links' }
-      else if (kind === 6)
         output[targetIndex] = { path: entry, kind: 'other', detail: 'is not a regular file' }
-      else if (kind === 7)
+      else if (kind === 6)
         output[targetIndex] = { path: entry, kind: 'other', detail: 'has a symbolic-link ancestor' }
       else
         output[targetIndex] = {

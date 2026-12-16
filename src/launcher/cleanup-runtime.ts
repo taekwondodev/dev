@@ -8,7 +8,6 @@ import * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
 import { CLEANUP_STAMP_FILE } from './cleanup-launch.ts'
 import { hasErrorCode } from '../core/error-text.ts'
-import { effectiveUid } from '../core/native.ts'
 import { isMainEntry } from '../core/installation-root.ts'
 import { acquireCleanupRuntime, purgeConversationLocks } from '../core/runtime-coordination.ts'
 import { cleanConversationsWithProtected } from './conversation-retention.ts'
@@ -126,8 +125,7 @@ const readProtectedIfMaintenanceIdle = (dataHome: string): ProtectedReferences |
 const recordCleanupStamp = (dataHome: string): void => {
   try {
     const homeInfo = lstatSync(dataHome)
-    if (homeInfo.isSymbolicLink() || !homeInfo.isDirectory() || homeInfo.uid !== effectiveUid())
-      return
+    if (homeInfo.isSymbolicLink() || !homeInfo.isDirectory()) return
     const stamp = join(dataHome, CLEANUP_STAMP_FILE)
     const temporary = join(dataHome, `${CLEANUP_STAMP_FILE}.${randomUUID()}.tmp`)
     let fd: number | undefined

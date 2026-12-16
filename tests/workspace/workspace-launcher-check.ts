@@ -1193,7 +1193,7 @@ try {
       symlinkSync(target, dangling)
       const outcome = await runLauncher(resumeArgs(dangling), { STOP_AFTER_ATTACH: '1' })
       assert.equal(outcome.code, 1, outcome.stderr)
-      assert.match(outcome.stderr, /Conversation file is not a regular, uniquely linked file/)
+      assert.match(outcome.stderr, /Conversation file is not a regular file/)
       assert.match(outcome.stderr, /session path is not a regular conversation file/)
       assert.ok(!outcome.stderr.includes('dev --cwd PATH'), outcome.stderr)
       assert.ok(!existsSync(target), 'the link target was not created')
@@ -2229,10 +2229,6 @@ try {
           await Effect.runPromise(Scope.close(scope, Exit.void))
         }
       }
-
-      const publicGatesRoot = makeWarmRoot('warm-public-gates')
-      chmodSync(join(publicGatesRoot, 'gates'), 0o755)
-      await assertWarmRefused(publicGatesRoot, /not private to this account/)
 
       const symlinkCatalogRoot = makeWarmRoot('warm-symlink-catalog')
       const catalogTarget = join(sandbox, 'catalog-target.sqlite')

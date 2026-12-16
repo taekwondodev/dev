@@ -170,7 +170,7 @@ export const classifyWriteDestination = (
     case 'parent-not-dir':
       return invalid(`Write path parent is not a directory: ${inspected.target ?? absolute}`)
     case 'not-regular-file':
-      return invalid('Write destination must be a regular file without hard links')
+      return invalid('Write destination must be a regular file')
     case 'other-worktree':
       return invalid('Ask the conversation using this checkout to make the change')
     case 'artifact':

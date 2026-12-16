@@ -115,7 +115,6 @@ typedef struct {
   uint32_t mode;
   dev_t dev;
   uint64_t ino;
-  uint32_t nlink;
   int64_t size;
   struct timespec mtime;
   bool has_meta;
@@ -131,7 +130,6 @@ typedef struct {
 } BulkDirList;
 
 uint64_t dev_to_u64(dev_t dev);
-bool has_nonroot_trailing_slash(const char *path);
 int open_nofollow(const char *path, int flags);
 int openat_nofollow(int dirfd, const char *name, int flags);
 int chmod_nofollow_at(int dirfd, const char *name, mode_t mode);
@@ -173,7 +171,6 @@ int read_dir_bulk(
     int dirfd, void *bulk_buf, size_t bulk_size, BulkReadMode read_mode, BulkDirList *out,
     const char **err_call);
 
-napi_value verify_sqlite_files(napi_env env, napi_callback_info info);
 napi_value filesystem(napi_env env, napi_callback_info info);
 napi_value process_info(napi_env env, napi_callback_info info);
 napi_value process_table(napi_env env, napi_callback_info info);

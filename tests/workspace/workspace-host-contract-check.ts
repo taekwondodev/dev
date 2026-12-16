@@ -476,7 +476,7 @@ try {
   )
 
   await claim(
-    'unbound host permits non-Git writes and edits, refuses Git repository writes, and preserves symlink/hardlink/private-storage/recheck guards',
+    'unbound host permits non-Git writes and edits, refuses Git repository writes, and preserves symlink/private-storage/recheck guards',
     async () => {
       const unboundRoot = join(fixture, 'unbound-area')
       const authorityRoot = join(fixture, 'unbound-authority')
@@ -573,11 +573,14 @@ try {
 
       const hardPath = join(notesDir, 'hard.txt')
       linkSync(notePath, hardPath)
-      const hardRefused = await onToolCall(
+      const hardAllowed = await onToolCall(
         { toolName: 'write', toolCallId: 'u-hard', input: { path: hardPath } },
         { cwd: unboundRoot }
       )
-      assert.equal(hardRefused?.block, true)
+      assert.equal(hardAllowed, undefined)
+      await unboundHost.writeOperations.writeFile(hardPath, 'via-hardlink\n')
+      await onToolEnd({ toolCallId: 'u-hard' })
+      assert.equal(readFileSync(notePath, 'utf8'), 'via-hardlink\n')
 
       const lateRepoDir = join(unboundRoot, 'late-repo')
       mkdirSync(lateRepoDir, { recursive: true })

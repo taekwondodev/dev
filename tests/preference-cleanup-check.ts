@@ -82,9 +82,10 @@ try {
   } finally {
     release()
   }
-  assert.equal(await run(), 1)
+  assert.equal(await run(), 2)
   assert.equal(existsSync(temporary), false)
-  for (const path of [final, malformed, outside, symbolic, hard, join(directory, 'unknown.tmp')])
+  assert.equal(existsSync(hard), false)
+  for (const path of [final, malformed, outside, symbolic, join(directory, 'unknown.tmp')])
     assert.ok(existsSync(path))
   const published = await Effect.runPromise(
     saveSelection({ cwd: root, dataHome: root, profile: 'published' }).pipe(
@@ -196,9 +197,9 @@ try {
           namespacePath: join(runtimeRoot, 'authority'),
         })
         const liveError = yield* Effect.flip(runtimeLease.protect({ path: liveLink }))
-        assert.match(liveError.message, /not a regular, uniquely linked file/)
+        assert.match(liveError.message, /not a regular file/)
         const danglingError = yield* Effect.flip(runtimeLease.protect({ path: danglingLink }))
-        assert.match(danglingError.message, /not a regular, uniquely linked file/)
+        assert.match(danglingError.message, /not a regular file/)
       })
     )
   )

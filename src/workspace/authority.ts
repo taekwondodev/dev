@@ -60,7 +60,6 @@ import {
   cannotEnableWalText,
 } from './sqlite.ts'
 import { errorText, hasErrorCode } from '../core/error-text.ts'
-import { effectiveUid } from '../core/native.ts'
 import {
   assertSupportedStorage,
   newId,
@@ -164,16 +163,8 @@ const RETAINED_SHARDS = 64
 const protocolStamp = (path: string): string | undefined => {
   try {
     const stat = lstatIfExists(path)
-    if (
-      stat === undefined ||
-      !stat.isFile() ||
-      stat.isSymbolicLink() ||
-      stat.nlink !== 1 ||
-      stat.uid !== effectiveUid() ||
-      (stat.mode & 0o077) !== 0
-    )
-      return undefined
-    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.uid}:${stat.mode & 0o7777}:${stat.nlink}`
+    if (stat === undefined || !stat.isFile() || stat.isSymbolicLink()) return undefined
+    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`
   } catch {
     return undefined
   }
