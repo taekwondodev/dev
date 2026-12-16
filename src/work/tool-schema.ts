@@ -54,19 +54,6 @@ export const LeadWorkInputSchema = Schema.Struct({
   cwd: text(
     'Working directory. With process, omit it or name a directory inside this checkout; the command can cd elsewhere itself. With delegate, another Git checkout uses its own instructions and delivery rules. Your write and edit calls cannot change a checkout dev keeps for another task.'
   ),
-  coordinate: Schema.optionalKey(
-    Schema.Boolean.annotate({
-      description: "Allow delegation within the agent's access; only its final report reaches you.",
-    })
-  ),
-  ...sharedWorkInput,
-})
-
-export const CoordinatorWorkInputSchema = Schema.Struct({
-  action: Schema.Literals(['delegate', 'dispatch', 'list', 'inspect', 'cancel']).annotate({
-    description:
-      'delegate: agent; dispatch: configured model and effort; list; inspect; cancel (all if no id).',
-  }),
   ...sharedWorkInput,
 })
 

@@ -56,12 +56,6 @@ import {
   resolveIdentityGit,
 } from '../core/git-env.ts'
 import { initialActivity, liveLevel, makeActivitySender, reduceActivity } from './child-activity.ts'
-import {
-  coordinate,
-  coordinatorWaitGuard,
-  createCoordinatorWorkTool,
-  type CoordinatorLink,
-} from './child-coordination.ts'
 import { RUN_CANCELLED } from './model-text.ts'
 import {
   processExecGateScript,
@@ -148,7 +142,6 @@ export const ChildRequestEnvelope = Schema.Struct({
   authorityRoot: AbsolutePath,
   prompt: Schema.String,
   skill: Schema.optional(Schema.NonEmptyString),
-  coordinate: Schema.optional(Schema.Boolean),
   owner: Schema.Struct({
     sessionId: SessionId,
     taskId: TaskId,
@@ -215,7 +208,6 @@ export interface ChildRunOptions {
   readonly host?: AgentHost
   readonly signal?: AbortSignal
   readonly checkWorkspace: CheckChildWorkspace
-  readonly coordinator?: CoordinatorLink
   readonly logs?: ChildLogSink
   readonly processes?: ChildProcessTracker
 }
@@ -860,30 +852,21 @@ function assignedSkills(request: ChildRequest, skills: readonly Pi.Skill[]): Pi.
 }
 
 export function childBrief(
-  request: Pick<ChildRequest, 'access' | 'coordinate'>,
+  request: Pick<ChildRequest, 'access'>,
   includeGitInspect = true
 ): string {
   const readTools = includeGitInspect
     ? READ_ONLY_CHILD_TOOLS
     : READ_ONLY_CHILD_TOOLS.filter(name => name !== 'git_inspect')
-  const inspection = [
-    ...readTools,
-    READ_URL_TOOL,
-    CODEMODE_TOOL,
-    ...(request.coordinate === true ? ['work'] : []),
-  ].join(', ')
+  const inspection = [...readTools, READ_URL_TOOL, CODEMODE_TOOL].join(', ')
   const access =
     request.access === 'read-only'
       ? `Read-only. Use only ${inspection}.`
       : 'You may edit files. Change only what the assignment requires.'
-  const delegation =
-    request.coordinate === true
-      ? 'Use work to delegate subtasks.'
-      : 'Do not delegate or start other agents.'
   return [
     'You are a delegated agent with one assignment.',
     access,
-    delegation,
+    'Do not delegate or start other agents.',
     'If you cannot ask the user, do not assume approval.',
   ].join('\n')
 }
@@ -1124,17 +1107,6 @@ function finalAssistantOutcome(session: Pi.AgentSession): SessionOutcome {
   return { text }
 }
 
-function turnFailed(session: Pi.AgentSession): boolean {
-  const assistant = session.messages.findLast(
-    (message): message is AssistantMessage => message.role === 'assistant'
-  )
-  return (
-    assistant === undefined ||
-    assistant.stopReason === 'error' ||
-    assistant.stopReason === 'aborted'
-  )
-}
-
 function makeContext(
   request: ChildRequest,
   packageInfo: { readonly version: string },
@@ -1325,7 +1297,7 @@ const acquireSession = Effect.fn('acquireSession')(function* (
   request: ChildRequest,
   options: ChildRunOptions
 ) {
-  const { host, signal, checkWorkspace, coordinator, logs, processes } = options
+  const { host, signal, checkWorkspace, logs, processes } = options
   if (signal?.aborted) return yield* new ChildError({ message: RUN_CANCELLED })
   const { lease, loaded, profile } = yield* Effect.all(
     {
@@ -1463,14 +1435,6 @@ const acquireSession = Effect.fn('acquireSession')(function* (
               ),
             },
             { name: 'dev:codemode-output-limit', factory: codemodeOutputLimit },
-            ...(coordinator === undefined
-              ? []
-              : [
-                  {
-                    name: 'dev:coordinator-wait-guard',
-                    factory: coordinatorWaitGuard(coordinator),
-                  },
-                ]),
           ],
         },
       }),
@@ -1528,21 +1492,13 @@ const acquireSession = Effect.fn('acquireSession')(function* (
         })
       ),
     ]
-  const customTools = [
-    ...accessTools,
-    ...(coordinator === undefined ? [] : [createCoordinatorWorkTool(coordinator)]),
-  ]
+  const customTools = accessTools
   const readOnlyTools = includeGitInspect
     ? READ_ONLY_CHILD_TOOLS
     : READ_ONLY_CHILD_TOOLS.filter(name => name !== 'git_inspect')
   const tools =
     request.access === 'read-only'
-      ? [
-          ...readOnlyTools,
-          READ_URL_TOOL,
-          CODEMODE_TOOL,
-          ...(coordinator === undefined ? [] : ['work']),
-        ]
+      ? [...readOnlyTools, READ_URL_TOOL, CODEMODE_TOOL]
       : [`+${CODEMODE_TOOL}`]
   const created = yield* Effect.tryPromise({
     try: () =>
@@ -1626,7 +1582,7 @@ const runSession = Effect.fnUntraced(
     emit: ChildEmitter,
     options: ChildRunOptions
   ) {
-    const { signal, coordinator } = options
+    const { signal } = options
     const resource = yield* Effect.acquireRelease(
       acquireSession(state, request, options),
       acquired => releaseSession(state, acquired, signal)
@@ -1696,13 +1652,6 @@ const runSession = Effect.fnUntraced(
       return yield* new ChildError({
         message: `Pi did not expand the invocation of skill "${initialPrompt.skill.name}"`,
       })
-    if (coordinator !== undefined)
-      yield* coordinate(
-        resource.session,
-        coordinator,
-        () => signal?.aborted === true || turnFailed(resource.session)
-      ).pipe(Effect.mapError(toChildError))
-    if (signal?.aborted) return yield* new ChildError({ message: RUN_CANCELLED })
     const outcome = finalAssistantOutcome(resource.session)
     state.telemetry = telemetry(resource.session)
     return outcome

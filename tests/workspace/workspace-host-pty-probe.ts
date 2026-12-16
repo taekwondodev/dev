@@ -381,8 +381,6 @@ const makeAttachment = (
           return authorizeScoped(owned, operation)
         case 'foreign-write':
           throw new Error('the stub lifecycle reserves no other checkout')
-        case 'leaf-read':
-          throw new Error('the stub lifecycle admits no leaf')
       }
     },
     async select(selection: WorkspaceSelection): Promise<WorkspaceHandoff> {

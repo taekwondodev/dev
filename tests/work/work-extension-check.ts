@@ -6,10 +6,6 @@ import * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
 import { loadInstalledPi, makeClaims, toolCall } from '../workspace/workspace-check-support.ts'
 import {
-  createCoordinatorWorkTool,
-  type CoordinatorLink,
-} from '../../src/work/child-coordination.ts'
-import {
   AttemptFactsSchema,
   AttemptOutcomeSchema,
   INTEGRATED_CHILD_TOOLS,
@@ -133,13 +129,6 @@ const pidOf = async (lead: Lead, id: string): Promise<number> => {
   return decodeRecordPid(inspection.record).pid
 }
 
-const unusedLink: CoordinatorLink = {
-  request: () => Effect.die('unused'),
-  pending: Effect.die('unused'),
-  acknowledge: () => Effect.die('unused'),
-  wake: Effect.die('unused'),
-}
-
 const assertWorkGuidance = (
   tool: { readonly description?: string; readonly parameters?: unknown } | undefined,
   limit: number
@@ -219,18 +208,17 @@ try {
     assert.deepEqual(lead.handlerErrors, [])
   })
   await claim(
-    'the lead and coordinator work tools state access limits in the access parameter and non-polling wait guidance in a bounded description',
+    'the lead work tool states access limits in the access parameter and non-polling wait guidance in a bounded description',
     () =>
       withLead({}, async lead => {
         const tool = lead.session.getAllTools().find(candidate => candidate.name === 'work')
         assertWorkGuidance(tool, 1500)
-        assertWorkGuidance(createCoordinatorWorkTool(unusedLink), 800)
         const readOnly = childBrief({ access: 'read-only' })
-        const writer = childBrief({ access: 'write', coordinate: true })
+        const writer = childBrief({ access: 'write' })
         assert.match(readOnly, /Read-only.*git_inspect/)
         assert.match(readOnly, /Do not delegate/)
         assert.match(writer, /You may edit files/)
-        assert.match(writer, /Use work to delegate subtasks/)
+        assert.match(writer, /Do not delegate/)
       })
   )
 
@@ -334,7 +322,6 @@ try {
             'attemptId',
             'owner',
             'controllerPid',
-            'coordinator',
             'gateReleaseWarning',
             'workspaceAcquisitionId',
           ])
@@ -686,7 +673,6 @@ return JSON.stringify({
           )
           assert.equal(child(active)?.taskId, 'look-around')
           assert.equal(child(active)?.model, CHILD_MODEL)
-          assert.equal(child(active)?.coordinator, false)
           assert.equal(child(active)?.access, 'read-only')
           const ticks = lead.views.filter(view => child(view) !== undefined).length
           assert.ok(ticks <= 6, `${ticks} views for a turn of 12 tool calls`)

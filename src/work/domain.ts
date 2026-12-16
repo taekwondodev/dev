@@ -110,7 +110,6 @@ export const OwnerIdentitySchema = Schema.Struct({
   taskId: TaskId,
   attemptId: AttemptId,
   generation: GenerationId,
-  parent: Schema.optional(AttemptId),
 })
 export type OwnerIdentity = typeof OwnerIdentitySchema.Type
 
@@ -203,7 +202,6 @@ const AttemptRecordFactFields = {
   pid: Schema.optional(PositiveInt),
   owner: OwnerIdentitySchema,
   access: Schema.optional(WorkAccessSchema),
-  coordinator: Schema.optional(Schema.Boolean),
   selection: Schema.optional(DispatchProfileSchema),
   worktreePath: Schema.optional(Schema.String),
   workflowTaskId: Schema.optional(Schema.String),
@@ -364,10 +362,6 @@ const optionalText = (description: string) =>
 export const AttemptSummarySchema = Schema.Struct({
   id: AttemptId,
   taskId: Schema.String,
-  parent: Schema.optionalKey(
-    AttemptId.annotate({ description: 'ID of the run that started this one.' })
-  ),
-  coordinate: Schema.optionalKey(Schema.Boolean.annotate({ description: 'Can delegate.' })),
   workflowTaskId: optionalText('taskId for `workspace` resume.'),
   workspaceId: OptionalText,
   cwd: Schema.String,
@@ -406,8 +400,6 @@ export type AttemptSummary = typeof AttemptSummarySchema.Type
 export const AttemptFactsSchema = Schema.Struct({
   id: AttemptId,
   kind: WorkKindSchema,
-  parent: Schema.optionalKey(AttemptId),
-  coordinate: Schema.optionalKey(Schema.Boolean),
   sessionFile: OptionalText,
   effort: OptionalText,
   turns: Schema.optionalKey(Schema.Finite),
@@ -499,7 +491,6 @@ export interface AgentStartRequest {
   readonly taskId: string
   readonly prompt: string
   readonly access: WorkAccess
-  readonly coordinate?: boolean
   readonly cwd?: string
   readonly skill?: string
   readonly model?: string

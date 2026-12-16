@@ -237,8 +237,6 @@ const ModelAttemptSchema = Schema.Struct({
   taskId: Schema.String,
   kind: Schema.Literals(['process', 'agent']),
   status: Schema.String,
-  parent: Schema.optionalKey(Schema.String),
-  coordinator: Schema.optionalKey(Schema.Literal(true)),
   exitCode: Schema.optionalKey(Schema.Int),
   error: Schema.optionalKey(Schema.String),
   worktree: Schema.optionalKey(Schema.Struct({ path: Schema.String, cleanup: Schema.String })),

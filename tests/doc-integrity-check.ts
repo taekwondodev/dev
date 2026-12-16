@@ -10,7 +10,7 @@ import { LAUNCHER_ENTRY, STANDALONE_ENTRIES } from '../src/core/dist-bundle.ts'
 import { globalPiAuthPath } from '../src/launcher/preferences.ts'
 import { makeTerminalModuleSource } from '../src/core/terminal-module.ts'
 import { COPIED_PROFILE_DIRECTORIES, COPIED_PROFILE_FILES } from '../src/web/profile.ts'
-import { CoordinatorWorkInputSchema, LeadWorkInputSchema } from '../src/work/protocol.ts'
+import { LeadWorkInputSchema } from '../src/work/protocol.ts'
 import { WorkspaceToolInputSchema } from '../src/workspace/tool.ts'
 import { makeClaims } from './workspace/workspace-check-support.ts'
 
@@ -305,10 +305,8 @@ await claim(
       !workspaceActions.includes('release' as never),
       'workspace tool has no release action'
     )
-    for (const schema of [LeadWorkInputSchema, CoordinatorWorkInputSchema]) {
-      const serialized = JSON.stringify(Schema.toJsonSchemaDocument(schema).schema)
-      assert.ok(!serialized.includes('"artifacts"'), 'work tool exposes no artifacts field')
-    }
+    const serialized = JSON.stringify(Schema.toJsonSchemaDocument(LeadWorkInputSchema).schema)
+    assert.ok(!serialized.includes('"artifacts"'), 'work tool exposes no artifacts field')
   }
 )
 

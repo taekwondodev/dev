@@ -73,9 +73,8 @@ export const childWorkspaceExtension =
             hasGit &&
             event.toolName === 'git_inspect' &&
             tool?.sourceInfo.source === 'sdk'
-          const coordination = event.toolName === 'work' && tool?.sourceInfo.source === 'sdk'
           if (isIntegratedReader(tool) || isIntegratedCodemode(tool)) return undefined
-          const read = (builtin && readTools.has(event.toolName)) || reviewGit || coordination
+          const read = (builtin && readTools.has(event.toolName)) || reviewGit
           if (!read && access !== 'write')
             return yield* new WorkspaceError({
               outcome: 'blocked',
