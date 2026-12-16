@@ -386,6 +386,24 @@ await claim('active overview docs stay free of retired concepts', () => {
   }
 })
 
+await claim('AGENTS.md stays compact (<= 1600 bytes) and links only domain docs', () => {
+  const agents = readFileSync(join(checkout, 'AGENTS.md'), 'utf8')
+  const bytes = Buffer.byteLength(agents, 'utf8')
+  assert.ok(bytes <= 1600, `AGENTS.md is ${bytes} bytes (ceiling: 1600)`)
+  const allowedLinks = new Set([
+    'SECURITY.md',
+    'GLOSSARY.md',
+    'docs/ARCHITECTURE.md',
+    'docs/web-read-security.md',
+  ])
+  const extra = markdownLinks(agents).filter(target => !allowedLinks.has(target))
+  assert.deepEqual(
+    extra,
+    [],
+    `AGENTS.md must link only domain docs (proven by #470 ablation): ${extra.join(', ')}`
+  )
+})
+
 await claim('globalPiAuthPath is invariant to DEV_DATA_HOME', () => {
   const previous = process.env.DEV_DATA_HOME
   try {

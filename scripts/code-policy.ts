@@ -972,7 +972,7 @@ const plugin = {
         schema: [],
         messages: {
           pureWaitGuard:
-            'src/work/wait-guard.ts must stay a zero-import pure text classifier (ADR 0007).',
+            'src/work/wait-guard.ts must stay a zero-import, environment-free pure text classifier (ADR 0007).',
         },
       },
       createOnce(context) {
@@ -981,6 +981,14 @@ const plugin = {
           ImportDeclaration(node) {
             if (rel() === 'src/work/wait-guard.ts')
               context.report({ node, messageId: 'pureWaitGuard' })
+          },
+          Identifier(node) {
+            if (rel() !== 'src/work/wait-guard.ts') return
+            if (node.name !== 'process' && node.name !== 'globalThis') return
+            const parent = parentOf(node)
+            if (parent?.type === 'MemberExpression' && parent.property === node && !parent.computed)
+              return
+            context.report({ node, messageId: 'pureWaitGuard' })
           },
         }
       },

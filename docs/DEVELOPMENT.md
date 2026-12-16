@@ -1,34 +1,20 @@
 # Develop dev
 
-Dev source and npm dependencies belong in the installation checkout, not in projects where dev runs. Scripts and check suites are defined in [package.json](../package.json) and [run-checks.ts](../tests/run-checks.ts).
+Scripts and check suites live in [package.json](../package.json) and [run-checks.ts](../tests/run-checks.ts).
 
-## Setup and environment gotchas
+## Environment gotchas
 
-```bash
-brew install shellcheck
-cd ~/Developer/dev
-npm ci
-npm run build
-npm run lint
-npm start
-```
-
+- Native addon requires Xcode Command Line Tools (`xcode-select --install`) and Node headers (`include/node/node_api.h`); shell lint requires `shellcheck`.
 - On macOS, prefer the official statically linked nodejs.org binary over Homebrew's dynamically linked formula for faster launch times.
-- Native addon requires Xcode Command Line Tools (`xcode-select --install`) and Node headers (`include/node/node_api.h`). Rebuild with `npm run build-addon` after editing `src/native/*` and `npm run build-dist` after editing `src/**/*.ts`.
 - Before `npm install` or `npm uninstall`, remove `node_modules/@earendil-works` if present so npm cannot prune the linked Pi packages.
 - Known Pi limit: forking before the first user message can fail after a workspace handoff ([#98](https://github.com/taekwondodev/dev/issues/98)).
 
 ## Verification caveats
 
-- On macOS, `tests/run-checks.ts` points `TMPDIR` at a temporary RAM disk for speed; checks prove behavior, not on-disk crash durability.
+- On macOS, `tests/run-checks.ts` points `TMPDIR` at a RAM disk for speed; checks prove behavior, not power-loss durability.
 - Set `DEV_NO_LINT_CACHE=1` to bypass the native Clang lint cache.
-- `workspace:github` is the only suite hitting an external service (real read-only GitHub PR readback); run it when changing the GitHub reader or adapter (`node tests/run-checks.ts --all`).
-- `web:check` skips browser claims if Chrome is absent; a skipped run is not browser proof.
+- `workspace:github` is the only suite hitting an external service (read-only GitHub PR readback; run with `node tests/run-checks.ts --all`). `web:check` skips browser claims when Chrome is absent.
 - Run a single PTY probe with `python3 tests/workspace/run-workspace-pty-probes.py <name>` (`--list` shows names).
-- Keep scripted models, injected resolvers, and fault controls in test composition roots, never in production code.
+- Keep scripted models, injected resolvers, and fault controls in test composition roots, never in `src/`.
 - Explicit `void` only opts out of floating-promise lint for intentional detachment, not rejection handling.
-
-## Upgrade invariants
-
-- Older pre-merge revisions invoke `scripts/maintain.ts finish-update --reinstalled` in a fresh Node process after merging `main` (enforced by `tests/doc-integrity-check.ts`).
-- When a Pi API changes, verify session replacement (`workspace:check`), delegation (`work:check`), compaction (`work:check`), and profiler decoding (`profile:check` plus a live session).
+- After a Pi upgrade, verify session replacement (`workspace:check`), delegation and compaction (`work:check`), and profiler decoding (`profile:check` plus a live session).

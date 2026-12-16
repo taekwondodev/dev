@@ -311,6 +311,7 @@ const files: Record<string, string> = {
   'src/work/wait-guard.ts': [
     "import { join } from 'node:path'",
     "export const x = join('a', 'b')",
+    "export const bypass = process.env.DEV_DISABLE_WAIT_GUARD === '1'",
     '',
   ].join('\n'),
   'src/visual-bad.ts': ["export const ext = 'dev-footer'", ''].join('\n'),
@@ -429,7 +430,7 @@ const expected: Record<string, string[]> = {
     'no-unsafe-workspace-ops:4',
     'no-unsafe-workspace-ops:6',
   ],
-  'src/work/wait-guard.ts': ['pure-modules:1'],
+  'src/work/wait-guard.ts': ['pure-modules:1', 'pure-modules:3'],
   'src/visual-bad.ts': ['no-global-visual-coupling:1'],
   'src/pi-subpath-bad.ts': [
     'pi-subpath-allowlist:1',
