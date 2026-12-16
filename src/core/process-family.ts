@@ -6,7 +6,6 @@ import * as Schedule from 'effect/Schedule'
 import * as Schema from 'effect/Schema'
 import { errorText } from './error-text.ts'
 import { native, type ProcessFamilyInspection } from './native.ts'
-import type { WorkspaceProcess } from '../workspace/domain.ts'
 
 export interface ProcessObservation {
   readonly pid: number
@@ -236,7 +235,7 @@ export const observeFamily = Effect.fnUntraced(function* <E>(
   family: TrackedFamily,
   options: {
     readonly rootExited: boolean
-    readonly report: (processes: readonly WorkspaceProcess[]) => Effect.Effect<void, E>
+    readonly report: (processes: readonly ObservedProcess[]) => Effect.Effect<void, E>
   }
 ): Effect.fn.Return<TrackedFamily, ProcessObservationLost | E> {
   if (family.pid === undefined) {

@@ -2,7 +2,7 @@ import * as Duration from 'effect/Duration'
 import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
 import { errorText } from '../core/error-text.ts'
-import { acquireExclusiveLock } from '../core/runtime-coordination.ts'
+import { acquireExclusiveLock } from '../core/lock-file.ts'
 import { connectForAdmin } from './browser-client.ts'
 import {
   BOOTSTRAP_BUDGET,

@@ -17,7 +17,7 @@ import * as Schedule from 'effect/Schedule'
 import { runtimeEntryUrl } from '../core/installation-root.ts'
 import { errorText } from '../core/error-text.ts'
 import { native as nativeAddon } from '../core/native.ts'
-import { acquireExclusiveLock, type GateRelease } from '../core/runtime-coordination.ts'
+import { acquireExclusiveLock, type GateRelease } from '../core/lock-file.ts'
 import {
   activeProfileDirectory,
   browserProfilePaths,

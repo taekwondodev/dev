@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { withCompileCache } from '../core/compile-cache.ts'
 import { runtimeEntryUrl } from '../core/installation-root.ts'
-import type { CoordinationOptions } from '../core/runtime-coordination.ts'
+import type { CoordinationOptions } from '../workspace/runtime-coordination.ts'
 
 const entry = fileURLToPath(runtimeEntryUrl('cleanup-runtime'))
 export const CLEANUP_STAMP_FILE = '.cleanup-last-run'

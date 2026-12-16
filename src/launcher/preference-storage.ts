@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
 import { errorText } from '../core/error-text.ts'
-import { acquireExclusiveLock } from '../core/runtime-coordination.ts'
+import { acquireExclusiveLock } from '../core/lock-file.ts'
 
 export class PreferencesError extends Schema.TaggedError<
   PreferencesError,

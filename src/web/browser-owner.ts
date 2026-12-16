@@ -27,12 +27,8 @@ import * as Scope from 'effect/Scope'
 import * as Semaphore from 'effect/Semaphore'
 import { isMainEntry } from '../core/installation-root.ts'
 import { errorText } from '../core/error-text.ts'
-import {
-  acquireExclusiveLock,
-  acquireRuntime,
-  CoordinationError,
-  type CoordinationOptions,
-} from '../core/runtime-coordination.ts'
+import { acquireExclusiveLock, CoordinationError } from '../core/lock-file.ts'
+import { acquireRuntime, type CoordinationOptions } from '../workspace/runtime-coordination.ts'
 import {
   BrowserError,
   launchChrome,
