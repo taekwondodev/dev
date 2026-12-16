@@ -34,17 +34,13 @@
         },
         "namespaceImportPackages": ["effect", "@effect/platform-node"],
         "allowedUnstableApis": [
-          "effect/ByteSize",
           "effect/FileSystem",
           "effect/http",
           "effect/process",
-          "effect/workers",
           "@effect/platform-node/NodeFileSystem",
           "@effect/platform-node/NodePath",
           "@effect/platform-node/NodeRuntime",
           "@effect/platform-node/NodeServices",
-          "@effect/platform-node/NodeWorker",
-          "@effect/platform-node/NodeWorkerRunner",
           "@effect/platform-node-shared/NodeChildProcessSpawner"
         ]
       }

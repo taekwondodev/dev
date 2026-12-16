@@ -297,7 +297,7 @@ const files: Record<string, string> = {
     "export const badLock = () => unlinkSync('/tmp/foo.lock')",
     '',
   ].join('\n'),
-  'src/core/runtime-coordination.ts': [
+  'src/workspace/runtime-coordination.ts': [
     "import { unlinkSync } from 'node:fs'",
     "export const okLock = () => unlinkSync('/tmp/foo.lock')",
     '',
@@ -323,8 +323,13 @@ const files: Record<string, string> = {
     "import { WorkspaceId } from '../workspace/domain.ts'",
     "export { createWorkExtension } from '../work/index.ts'",
     "export const dyn = () => import('../launcher/preferences.ts')",
-    "export type BadType = import('../workspace/domain.ts').WorkspaceId",
+    "export type BadType = import('../workspace/runtime-coordination.ts').CoordinationOptions",
     'export const used = WorkspaceId',
+    '',
+  ].join('\n'),
+  'src/web/boundary-ok.ts': [
+    "import { acquireExclusiveLock } from '../core/lock-file.ts'",
+    'export const ok = [acquireExclusiveLock]',
     '',
   ].join('\n'),
   'src/work/internal-bad.ts': [
@@ -428,7 +433,11 @@ const expected: Record<string, string[]> = {
     'domain-boundaries:4',
     'domain-boundaries:5',
   ],
-  'src/core/process-family.ts': ['domain-boundaries:2'],
+  'src/core/process-family.ts': [
+    'domain-boundaries:1',
+    'domain-boundaries:2',
+    'domain-boundaries:3',
+  ],
   'src/unregistered/bad.ts': ['domain-boundaries:1'],
   'src/launcher/unregistered-bad.ts': ['domain-boundaries:1'],
   'tests/bad-profiles.ts': ['no-real-profiles-in-tests:4', 'no-real-profiles-in-tests:5'],

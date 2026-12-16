@@ -24,7 +24,7 @@ import {
 } from './domain.ts'
 import { gitRoot, globalPiAgentDir, globalPiAuthPath } from '../launcher/preferences.ts'
 import { loadPi, type PiApi } from '../core/pi-runtime.ts'
-import { acquireRuntime } from '../core/runtime-coordination.ts'
+import { acquireRuntime } from '../workspace/runtime-coordination.ts'
 import type { ChildMessage, ChildResultMessage } from './protocol.ts'
 import {
   composeResources,

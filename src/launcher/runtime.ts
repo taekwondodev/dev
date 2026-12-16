@@ -65,7 +65,7 @@ import {
 import { displayPath } from '../core/display-text.ts'
 import type * as LauncherSessionModules from './session-modules.ts'
 import type { WebReader } from '../web/index.ts'
-import { acquireRuntime, type CoordinationOptions } from '../core/runtime-coordination.ts'
+import { acquireRuntime, type CoordinationOptions } from '../workspace/runtime-coordination.ts'
 import { createSessionGuard } from './session-guard.ts'
 import { resolveRepositoryTrust, withRepositoryTrust } from './project-trust.ts'
 import type { WorkspaceAttachment } from '../workspace/domain.ts'

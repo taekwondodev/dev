@@ -20,7 +20,10 @@ import { WorkOwner } from '../../src/work/controller.ts'
 import type { WorkFailure, WorkOwnerService } from '../../src/work/domain.ts'
 import { loadPi, type PiApi } from '../../src/core/pi-runtime.ts'
 import { loadCatalog } from '../../src/launcher/profiles.ts'
-import { acquireRuntime, type CoordinationOptions } from '../../src/core/runtime-coordination.ts'
+import {
+  acquireRuntime,
+  type CoordinationOptions,
+} from '../../src/workspace/runtime-coordination.ts'
 import { makeLeadProgramStatus } from '../../src/core/program-status.ts'
 import { makeTerminalModuleSource } from '../../src/core/terminal-module.ts'
 import type { SessionEnd } from '../../src/launcher/session-end.ts'

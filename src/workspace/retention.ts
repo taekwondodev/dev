@@ -1,20 +1,42 @@
+import { realpathSync } from 'node:fs'
+import { join } from 'node:path'
 import { type WorkspaceAuthority, inDb } from './authority.ts'
 import { conversationRecord } from './attachment.ts'
 import type { WorkspaceConversation } from './domain.ts'
 import {
   acquireConversationGate,
   acquireConversationFileGate,
+  acquirePathGates,
   conversationFileHeld,
   conversationPresent,
   type GateRelease,
 } from './gates.ts'
 import { getAllBindings, openOperations } from './records.ts'
 import { rows, textField } from './sqlite.ts'
-import { holdConversationInventory } from '../core/runtime-coordination.ts'
 
 export { WorkspaceAuthority } from './authority.ts'
 export { conversationRecordFromCanonical } from './attachment.ts'
 export { canonicalPath } from './paths.ts'
+
+const holdConversationInventory = (
+  authority: WorkspaceAuthority,
+  dataHome: string,
+  mode: 'reader' | 'removal'
+): GateRelease => {
+  authority.initialize()
+  const gates = acquirePathGates(
+    authority.paths,
+    join(realpathSync.native(dataHome), '.conversation-inventory'),
+    mode
+  )
+  return () => {
+    try {
+      gates.writer?.()
+    } finally {
+      gates.use()
+    }
+  }
+}
 
 export type ConversationIdentity = ReturnType<typeof conversationRecord>
 
