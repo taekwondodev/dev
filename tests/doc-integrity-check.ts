@@ -423,6 +423,16 @@ await claim('GitHub issue templates exist and match triage labels and objectives
       `${file} references ownership areas`
     )
     assert.ok(content.includes('id: ownership-area'), `${file} requires ownership area selection`)
+    assert.equal(
+      /\b(?:lead|child|children|nested delegation)\b/i.exec(content),
+      null,
+      `${file} stays free of internal delegation terminology`
+    )
+    assert.match(
+      content,
+      /no proposed (?:fix|solution)/i,
+      `${file} forbids proposed fixes/solutions`
+    )
   }
 })
 

@@ -6,17 +6,17 @@ body:
   - type: markdown
     attributes:
       value: |
-        Dev optimizes **human time to an accepted result** and actively maximizes **critical-path speed** (cold startup, concurrent Git checkouts/worktrees, lead turn latency and prompt-cache hit rate). High internal complexity is justified only on the critical path or with observed real-session usage or failures (`docs/performance/usage-baseline.json`).
+        Dev optimizes **human time to an accepted result** and actively maximizes **critical-path speed** (cold startup, concurrent Git checkouts/worktrees, turn latency and prompt-cache hit rate). High internal complexity is justified only on the critical path or with observed real-session usage or failures (`docs/performance/usage-baseline.json`). **Do not include a proposed solution or implementation** so the investigating agent evaluates tradeoffs independently.
 
   - type: dropdown
     id: ownership-area
     attributes:
       label: Affected ownership area
-      description: Select the area in `docs/ARCHITECTURE.md#ownership` this change touches.
+      description: Select the area in `docs/ARCHITECTURE.md#ownership` this request touches.
       options:
-        - Dev launcher (profile composition, Pi resolution, runtime lifecycle, private data paths)
-        - Work controller (attempt admission, process observation, cancellation, usage, delivery)
-        - Workspace authority (reservations, uses, write admission, isolation, release)
+        - Dev launcher (profiles, Pi resolution, startup, private data paths)
+        - Work controller (background commands, delegated agents, usage, delivery)
+        - Workspace authority (concurrent Git checkouts, worktree isolation, release)
         - URL reader (retrieval, extraction, snapshots, in-process Chrome rendering)
         - Background compaction or usage profiling
         - Policy, lints, or repository governance
@@ -30,7 +30,7 @@ body:
       options:
         - Cold startup speed
         - Concurrent Git checkout or worktree speed/safety
-        - Lead turn latency or prompt-cache hit rate
+        - Turn latency or prompt-cache hit rate
         - Human time to an accepted result (non-critical path; requires cited real-session evidence)
     validations:
       required: true
@@ -44,23 +44,23 @@ body:
       required: true
 
   - type: textarea
-    id: simplest-scope
+    id: desired-outcome
     attributes:
-      label: Simplest viable scope
-      description: Describe the smallest change that solves the observed friction, and note any existing complexity that can be simplified or deleted alongside it.
+      label: Desired outcome and constraints
+      description: Describe the desired user-visible outcome, acceptance criteria, and constraints only. Do not propose a fix, architecture, or implementation.
     validations:
       required: true
 
   - type: checkboxes
     id: non-goals
     attributes:
-      label: Non-goals and anti-drift check
+      label: Non-goals and independence check
       options:
-        - label: Stays within single macOS user and cooperative trust (no OS sandbox, no same-account local-attacker checks, no cross-platform or multi-machine sync).
+        - label: This request describes the problem, evidence, and desired outcome only, with no proposed solution or implementation.
+          required: true
+        - label: Stays within single macOS user and cooperative trust (no OS sandbox, no cross-platform or multi-machine sync).
           required: true
         - label: Does not fork Pi (inference, TUI, session persistence, and skill expansion stay in Pi).
           required: true
-        - label: Preserves the 3-tool model surface (`workspace`, `work`, `read_url`) and flat `lead -> child` delegation.
-          required: true
-        - label: Avoids speculative commands, detached daemons, unmeasured fallbacks, and schema migrations.
+        - label: Preserves the minimal 3-tool model surface (`workspace`, `work`, `read_url`) and avoids speculative complexity or schema migrations.
           required: true
