@@ -10,12 +10,8 @@ import type {
 } from '../workspace/index.ts'
 import * as workspaceCommand from '../workspace/command.ts'
 import { askConfirmation, writeLine } from './confirmation.ts'
-import * as quitAnimation from './quit-animation.ts'
-import type { QuitTerminal } from './quit-animation.ts'
 import * as quitDisplay from './quit-display.ts'
 import type { TaskReleasePlan, TerminalStyle } from './quit-display.ts'
-import * as quitScene from './quit-scene.ts'
-import type { BranchState, QuitGraphics, Scene, TerminalHold } from './quit-scene.ts'
 
 export type ReleaseExitCode = ReturnType<typeof workspaceCommand.releaseExitCode> | 130
 
@@ -41,14 +37,12 @@ const sweepExit = (receipt: SweepReceipt): QuitExit => {
 }
 
 const releaseAtQuit = Effect.fnUntraced(function* (
-  settledAt: number,
   lifecycle: WorkspaceLifecycle,
   receipt: SweepReceipt,
   style: TerminalStyle,
   proceed: () => boolean,
   elapsedMs: number,
-  graphics: QuitGraphics | undefined,
-  settle: (branches: number) => Effect.Effect<void>
+  finishSweep: Effect.Effect<void>
 ): Effect.fn.Return<QuitExit> {
   const swept = sweepExit(receipt)
   const excluded = new Set<WorkspaceId>()
@@ -85,83 +79,40 @@ const releaseAtQuit = Effect.fnUntraced(function* (
     },
     { concurrency: 'unbounded' }
   )
-  const branchTasks = [...plans, ...singles].map(plan => plan.taskId)
-  yield* settle(branchTasks.length)
+  yield* finishSweep
   const receiptText = quitDisplay.formatQuitReceipt(receipt, elapsedMs, style, excluded)
   if (receiptText.length > 0) yield* writeLine(receiptText)
   const released = new Set<WorkspaceId>()
-  const outcomes = new Map<WorkspaceId, BranchState>()
   let failed = false
   const release = Effect.fnUntraced(function* (taskIds: readonly WorkspaceId[]) {
-    const initial: Scene = {
-      dots: quitDisplay.sweptWorktrees(receipt),
-      branches: branchTasks.map(taskId => outcomes.get(taskId) ?? { kind: 'waiting' }),
-    }
+    const reported: WorkspaceReleaseResult[] = []
+    const failures: string[] = []
     yield* Effect.scoped(
       Effect.gen(function* () {
-        const strip = yield* quitDisplay.releaseIndicator(
-          style,
-          process.stdout,
-          graphics,
-          initial,
-          taskIds.length
-        )
-        const reported: WorkspaceReleaseResult[] = []
-        const failures: string[] = []
-        const report = (
-          taskId: WorkspaceId,
-          results: readonly WorkspaceReleaseResult[] | 'unreported'
-        ): Effect.Effect<void> => {
-          const unreported = quitDisplay.formatQuitReleaseFailure(taskId, 'unreported', style)
-          if (strip === undefined)
-            return writeLine(
-              results === 'unreported'
-                ? unreported
-                : quitDisplay.formatQuitReleaseResults(taskId, results, style)
-            )
-          return Effect.sync(() => {
-            if (results === 'unreported') failures.push(unreported)
-            else {
-              reported.push(...results)
-              failures.push(...quitDisplay.formatQuitReleaseFailures(taskId, results, style))
-            }
-          })
-        }
-        const settled = Effect.gen(function* () {
-          if (strip === undefined) return
-          const summary = quitDisplay.formatQuitReleaseSummary(reported, style)
-          yield* strip.finish(summary)
-          const text = [summary, ...failures].filter(line => line.length > 0).join('\n')
-          if (text.length > 0) yield* writeLine(text)
-        })
+        const indicator = yield* quitDisplay.releaseIndicator(style, process.stdout, taskIds.length)
         yield* Effect.gen(function* () {
           for (const taskId of taskIds) {
             if (!proceed()) return
-            const index = branchTasks.indexOf(taskId)
-            if (strip !== undefined) yield* strip.begin(index)
             const results = yield* Effect.exit(
               lifecycle.release({ taskId }).pipe(Effect.uninterruptible)
             )
             if (Exit.isFailure(results)) {
               failed = true
-              outcomes.set(taskId, { kind: 'failed', at: settledAt })
-              if (strip !== undefined) yield* strip.end(index, false)
-              yield* report(taskId, 'unreported')
+              failures.push(quitDisplay.formatQuitReleaseFailure(taskId, 'unreported', style))
               continue
             }
-            const merged = workspaceCommand.releaseExitCode(results.value) === 0
-            outcomes.set(
-              taskId,
-              merged ? { kind: 'merged', at: settledAt } : { kind: 'failed', at: settledAt }
-            )
-            if (strip !== undefined) yield* strip.end(index, merged)
-            yield* report(taskId, results.value)
-            if (merged) released.add(taskId)
+            const ok = workspaceCommand.releaseExitCode(results.value) === 0
+            reported.push(...results.value)
+            failures.push(...quitDisplay.formatQuitReleaseFailures(taskId, results.value, style))
+            if (ok) released.add(taskId)
             else failed = true
           }
-        }).pipe(Effect.ensuring(settled))
+        }).pipe(Effect.ensuring(indicator.stop))
       })
     )
+    const summary = quitDisplay.formatQuitReleaseSummary(reported, style)
+    const text = [summary, ...failures].filter(line => line.length > 0).join('\n')
+    if (text.length > 0) yield* writeLine(text)
   })
   const cancelled = (): QuitExit => ({
     code: 130,
@@ -214,22 +165,9 @@ export const sweepAtQuit = Effect.fnUntraced(function* (
     readonly occupiedPaths: readonly string[]
     readonly detached: boolean
     readonly proceed: () => boolean
-    readonly terminal?: {
-      readonly hold: TerminalHold
-      readonly module: QuitTerminal | undefined
-    }
   }
 ): Effect.fn.Return<void> {
   const style = quitDisplay.terminalStyle(process.stdout, process.env)
-  const graphics =
-    input.terminal === undefined
-      ? undefined
-      : yield* quitAnimation.loadQuitGraphics(
-          style.live,
-          process.stdout.columns,
-          input.terminal.hold,
-          input.terminal.module
-        )
   if (!input.detached)
     yield* writeLine(
       'Closing checkout access was not confirmed, so automatic cleanup rechecks every use.'
@@ -237,7 +175,7 @@ export const sweepAtQuit = Effect.fnUntraced(function* (
   const started = yield* Clock.currentTimeMillis
   yield* Effect.scoped(
     Effect.gen(function* () {
-      const indicator = yield* quitDisplay.sweepIndicator(style, process.stdout, graphics)
+      const indicator = yield* quitDisplay.sweepIndicator(style, process.stdout)
       const swept = yield* Effect.exit(
         lifecycle.sweep({
           moment: 'quit',
@@ -247,9 +185,8 @@ export const sweepAtQuit = Effect.fnUntraced(function* (
         })
       )
       const elapsed = (yield* Clock.currentTimeMillis) - started
-      yield* indicator.sweepDone
       if (Exit.isFailure(swept)) {
-        yield* indicator.settle({ dots: 0, branches: 0 }, '')
+        yield* indicator.stop
         yield* writeLine(
           `${quitDisplay.progressDone(style, true)}${quitDisplay.formatQuitSweepFailure(style)}\nExit 1.`
         )
@@ -258,40 +195,25 @@ export const sweepAtQuit = Effect.fnUntraced(function* (
       }
       const receipt = swept.value
       const sweptExit = sweepExit(receipt)
-      const settle = (branches: number): Effect.Effect<void> =>
-        indicator
-          .settle(
-            { dots: quitDisplay.sweptWorktrees(receipt), branches },
-            quitDisplay.formatQuitSummary(receipt, elapsed, style)
-          )
-          .pipe(
-            Effect.andThen(
-              Effect.sync(() => {
-                process.stdout.write(
-                  quitDisplay.progressDone(
-                    style,
-                    sweptExit.code !== 0 || quitDisplay.tasksToRelease(receipt).length > 0
-                  )
-                )
-              })
+      const finishSweep = indicator.stop.pipe(
+        Effect.andThen(
+          Effect.sync(() => {
+            process.stdout.write(
+              quitDisplay.progressDone(
+                style,
+                sweptExit.code !== 0 || quitDisplay.tasksToRelease(receipt).length > 0
+              )
             )
-          )
+          })
+        )
+      )
       let exit: QuitExit
       if (input.proceed() && process.stdin.isTTY === true && process.stdout.isTTY === true) {
-        exit = yield* releaseAtQuit(
-          quitScene.SETTLED_AT,
-          lifecycle,
-          receipt,
-          style,
-          input.proceed,
-          elapsed,
-          graphics,
-          settle
-        )
+        exit = yield* releaseAtQuit(lifecycle, receipt, style, input.proceed, elapsed, finishSweep)
         if (!input.proceed() && exit.code !== 130)
           exit = { code: 130, text: INTERRUPTED_AFTER_AUTOMATIC_CLEANUP }
       } else {
-        yield* settle(0)
+        yield* finishSweep
         const receiptText = quitDisplay.formatQuitReceipt(receipt, elapsed, style)
         if (receiptText.length > 0) yield* writeLine(receiptText)
         exit = input.proceed()
