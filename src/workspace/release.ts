@@ -125,7 +125,7 @@ import {
   type WorkspaceRecord,
 } from './records.ts'
 import { errorText, hasErrorCode } from '../core/error-text.ts'
-import { holdExistingInstallationForRemoval } from '../core/runtime-coordination.ts'
+import { holdExistingInstallationForRemoval } from '../core/lock-file.ts'
 import { rows, textField, transaction } from './sqlite.ts'
 import { hash, lstatIfExists, now } from './platform.ts'
 

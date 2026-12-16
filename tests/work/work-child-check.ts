@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
+import * as Duration from 'effect/Duration'
 import * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
 import { executeWork } from '../../src/work/actions.ts'
@@ -13,7 +14,7 @@ import { loadInstalledPi, makeClaims, toolCall } from '../workspace/workspace-ch
 import { waitFor } from '../wait.ts'
 import { assertStatus, openWorkFixture, script, settled } from './work-check-support.ts'
 import { CHROME_EXECUTABLES, findChrome } from '../../src/web/profile.ts'
-import { makeChromeSource, ownerExited, selectOwnerFixture } from '../web/chrome-fixture.ts'
+import { makeChromeSource } from '../web/chrome-fixture.ts'
 import { USAGE_MARKER } from './work-child-model.ts'
 
 const count = (text: string, part: string): number => text.split(part).length - 1
@@ -155,7 +156,31 @@ try {
     }
   )
 
-  const owner = fixture.openOwner()
+  const childChromeSource =
+    childChrome === undefined
+      ? undefined
+      : makeChromeSource(fixture.root, {
+          host: 'docs.fixture.invalid',
+          port: documentsAddress.port,
+        })
+  childChromeSource?.writeCookies('child-fixture-token')
+  const owner = fixture.openOwner(
+    undefined,
+    undefined,
+    childChromeSource === undefined
+      ? {}
+      : {
+          browserOptions: {
+            profile: {
+              dataHome: fixture.dataHome,
+              sourceUserData: childChromeSource.userData,
+              chromeExecutables: CHROME_EXECUTABLES,
+            },
+            chromeArguments: ['--host-resolver-rules=MAP *.fixture.invalid 127.0.0.1'],
+            browserIdle: Duration.seconds(5),
+          },
+        }
+  )
   try {
     await claim(
       'both child roles read a documentation URL directly and through codemode with the same structured result, scripts expose no model catalog, and a read-only child cannot write or run a shell from a script',
@@ -259,30 +284,12 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
     )
     if (childChrome !== undefined)
       await claim(
-        'a read-only child renders a script-dependent page: its lead controller bootstraps the shared browser owner and the child receives the rendered document',
+        'a read-only child renders a script-dependent page in-process and receives the rendered document',
         async () => {
-          const source = makeChromeSource(fixture.root, {
-            host: 'docs.fixture.invalid',
-            port: documentsAddress.port,
-          })
-          source.writeCookies('child-fixture-token')
-          selectOwnerFixture({
-            sourceUserData: source.userData,
-            chromeExecutables: CHROME_EXECUTABLES,
-            chromeArguments: ['--host-resolver-rules=MAP *.fixture.invalid 127.0.0.1'],
-            browserIdleMs: 5000,
-            firstClientGraceMs: 60_000,
-            emptyOwnerGraceMs: 0,
-            installationPath: fixture.root,
-            namespacePath: join(fixture.root, 'authority'),
-            allowSuffix: '.fixture.invalid',
-            blockedHosts: [],
-            slowHosts: {},
-          })
           const rendered = await owner.run({
             taskId: 'child-renders',
             access: 'read-only',
-            prompt: `render through the controller\n${script([
+            prompt: `render in-process\n${script([
               [toolCall('child-render', 'read_url', { url: appUrl })],
             ])}`,
           })
@@ -290,12 +297,12 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
           assert.equal(
             rendered.view.gateReleaseWarning,
             undefined,
-            'the child workspace use ended although the browser owner it triggered still ran'
+            'the child workspace use ended cleanly after rendering'
           )
           assert.match(rendered.text, /CHILD RENDERED MARKER/, rendered.text.slice(0, 600))
           assert.ok(
             existsSync(join(fixture.dataHome, 'browser', 'copy-state.json')),
-            'the shared browser owner the controller started refreshed the profile copy'
+            'the child renderer refreshed the profile copy'
           )
         }
       )
@@ -799,7 +806,6 @@ return JSON.stringify(page)
   }
 } finally {
   documents.close()
-  await ownerExited(fixture.dataHome).catch(() => false)
   await fixture.close()
 }
 

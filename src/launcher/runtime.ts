@@ -57,15 +57,15 @@ import { errorText } from '../core/error-text.ts'
 import {
   CANNOT_RESOLVE_PI_RELEASE,
   findRecentSession,
-  importPiModule,
   loadPi,
   resolvePiPackage,
   type PiApi,
 } from '../core/pi-runtime.ts'
+import { loadPiProjectTrustResolver } from '../core/pi-internals.ts'
 import { displayPath } from '../core/display-text.ts'
 import type * as LauncherSessionModules from './session-modules.ts'
 import type { WebReader } from '../web/index.ts'
-import { acquireRuntime, type CoordinationOptions } from '../core/runtime-coordination.ts'
+import { acquireRuntime, type CoordinationOptions } from '../workspace/runtime-coordination.ts'
 import { createSessionGuard } from './session-guard.ts'
 import { resolveRepositoryTrust, withRepositoryTrust } from './project-trust.ts'
 import type { WorkspaceAttachment } from '../workspace/domain.ts'
@@ -75,7 +75,7 @@ import type { SessionEnd, SignalCode } from './session-end.ts'
 import type { LeadProgramStatus } from '../core/program-status.ts'
 import type { TerminalModule, TerminalModuleSource } from '../core/terminal-module.ts'
 import type { PendingUpdate } from './update-check.ts'
-import type * as PiProjectTrust from '../../node_modules/@earendil-works/pi-coding-agent/dist/core/project-trust.js'
+import { bindPiRuntimeLifecycle, showUpdateNotice, silenceToolExpansionStatus } from './pi-hooks.ts'
 
 export class LauncherError extends Schema.TaggedError<
   LauncherError,
@@ -664,20 +664,10 @@ const makeLazyWebReader = Effect.fnUntraced(function* (
   let browserUsed = false
   const browserRenderer = yield* Effect.cached(
     Effect.gen(function* () {
-      const { makeOwnerBootstrap, makeSessionRenderer } = yield* Effect.promise(
-        () => import('../web/browser-client.ts')
+      const { makeSessionRenderer } = yield* Effect.promise(
+        () => import('../web/session-renderer.ts')
       )
-      return yield* Scope.provide(readerScope)(
-        makeSessionRenderer({
-          dataHome,
-          ensureOwner: makeOwnerBootstrap({
-            dataHome,
-            onFailure: message => {
-              process.stderr.write(`The shared dev browser could not start: ${message}\n`)
-            },
-          }).ensure,
-        })
-      )
+      return yield* Scope.provide(readerScope)(makeSessionRenderer({ dataHome }))
     })
   )
   const reader = yield* Effect.cached(
@@ -814,7 +804,9 @@ const createRuntime = Effect.fnUntraced(function* (
   const { compaction, codemodeOutputLimit } = yield* Effect.all(
     {
       compaction: sessionModules
-        .createBackgroundCompaction(api, packageRoot)
+        .createBackgroundCompaction(api, packageRoot, {
+          terminalModule: parts.terminalModule.current,
+        })
         .pipe(
           Effect.mapError(error => toLauncherError(error, 'Cannot load background compaction'))
         ),
@@ -940,10 +932,8 @@ const createRuntime = Effect.fnUntraced(function* (
             if (defaultProjectTrust === 'always') return true
             if (defaultProjectTrust === 'never' || !projectTrustContext.hasUI) return false
           }
-          const trustResolver = await importPiModule<typeof PiProjectTrust>(
-            resolve(packageRoot, 'dist/core/project-trust.js')
-          )
-          return trustResolver.resolveProjectTrusted({
+          const resolveProjectTrusted = await loadPiProjectTrustResolver(packageRoot)
+          return resolveProjectTrusted({
             cwd,
             trustStore: hasHandlers ? withRepositoryTrust(trustStore) : trustStore,
             defaultProjectTrust,
@@ -1034,67 +1024,6 @@ export const makeRuntimeFactory = (
 type InteractiveTerminal = NonNullable<
   NonNullable<ConstructorParameters<PiApi['InteractiveMode']>[1]>['terminal']
 >
-
-const toolExpansionStatus = /^Tool output: (?:expanded|collapsed)$/
-
-const silenceToolExpansionStatus = (mode: object): void => {
-  const target = mode as { showStatus?: (message: string) => void }
-  const { showStatus } = target
-  if (typeof showStatus !== 'function') return
-  target.showStatus = function (this: object, message: string) {
-    if (!toolExpansionStatus.test(message)) showStatus.call(this, message)
-  }
-}
-
-interface NoticeComponent {
-  render(width: number): string[]
-  invalidate(): void
-}
-
-interface InteractiveChatHost {
-  readonly chatContainer?: { readonly addChild: (component: NoticeComponent) => void }
-  readonly ui?: { readonly requestRender: () => void }
-}
-
-const makeUpdateBorder = (api: PiApi, borderColor: (text: string) => string): NoticeComponent =>
-  typeof api.DynamicBorder === 'function'
-    ? new api.DynamicBorder(borderColor)
-    : {
-        render: width => [borderColor('─'.repeat(Math.max(1, width)))],
-        invalidate: () => undefined,
-      }
-
-const showUpdateNotice = (
-  mode: object,
-  api: PiApi,
-  update: PendingUpdate,
-  uiContext: ExtensionUIContext | undefined,
-  tui: TerminalModule | undefined,
-  formatUpdateNoticeText: typeof LauncherSessionModules.formatUpdateNoticeText,
-  renderUpdateNoticeLines: typeof LauncherSessionModules.renderUpdateNoticeLines
-): void => {
-  if (uiContext === undefined) return
-  const host = mode as InteractiveChatHost
-  if (
-    typeof host.chatContainer?.addChild !== 'function' ||
-    typeof host.ui?.requestRender !== 'function'
-  ) {
-    uiContext.notify(formatUpdateNoticeText(update), 'info')
-    return
-  }
-  const borderColor = (text: string) => uiContext.theme.fg('accent', text)
-  const spacer: NoticeComponent =
-    tui === undefined ? { render: () => [''], invalidate: () => undefined } : new tui.Spacer(1)
-  const body: NoticeComponent = {
-    render: width => renderUpdateNoticeLines(update, uiContext.theme, width, tui?.wrapTextWithAnsi),
-    invalidate: () => undefined,
-  }
-  host.chatContainer.addChild(spacer)
-  host.chatContainer.addChild(makeUpdateBorder(api, borderColor))
-  host.chatContainer.addChild(body)
-  host.chatContainer.addChild(makeUpdateBorder(api, borderColor))
-  host.ui.requestRender()
-}
 
 const runInteractive = Effect.fnUntraced(function* (
   api: PiApi,
@@ -1894,13 +1823,16 @@ const run = Effect.fnUntraced(function* (
             sessionManager: sessions,
           })
         ).pipe(
-          Effect.map(created => {
-            fenceRuntimeDisposal(created)
-            const dispose = ending.parkPiDispose(created)
-            workspaceHost?.bindRuntime(created)
-            guard.bind(created)
-            return { runtime: created, dispose }
-          })
+          Effect.map(created =>
+            bindPiRuntimeLifecycle(created, {
+              fenceCompactionDisposal: fenceRuntimeDisposal,
+              parkSessionEnd: ending.parkPiDispose,
+              ...(workspaceHost === undefined
+                ? {}
+                : { bindWorkspaceHost: workspaceHost.bindRuntime }),
+              bindSessionGuard: guard.bind,
+            })
+          )
         ),
         ({ dispose }) => fromPromise('Cannot dispose Pi runtime', dispose).pipe(Effect.orDie)
       )
@@ -1982,7 +1914,6 @@ const run = Effect.fnUntraced(function* (
                     occupiedPaths,
                     detached: activeHost.isDetached(),
                     proceed: interruption.proceed,
-                    terminal: { hold: interruption.hold, module: terminalModule.current() },
                   })
                 )
               )

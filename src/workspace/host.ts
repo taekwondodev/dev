@@ -35,7 +35,6 @@ import type {
   UserBashEventResult,
   WriteOperations,
 } from '@earendil-works/pi-coding-agent'
-import type { ReplacedSessionContext } from '../../node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/types.js'
 import { verbCompletions } from '../core/command-completions.ts'
 import { errorText, hasErrorCode } from '../core/error-text.ts'
 import type { ResumeCandidate, WorkspaceCommandError, WorkspaceCommandResult } from './command.ts'
@@ -95,6 +94,10 @@ import {
   isIntegratedWork,
   isIntegratedWorkspace,
 } from '../core/integrated-tools.ts'
+
+type ReplacedSessionContext = Parameters<
+  NonNullable<NonNullable<Parameters<AgentSessionRuntime['switchSession']>[1]>['withSession']>
+>[0]
 
 export class WorkspaceHostError extends Schema.TaggedError<
   WorkspaceHostError,

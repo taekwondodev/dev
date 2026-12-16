@@ -16,6 +16,7 @@ import type { AuthorityPaths } from './authority-root.ts'
 import { blocked, requireReview, unavailable, WorkspaceError, WorkspaceId } from './domain.ts'
 import type { GitWorkspace } from './git.ts'
 import { errorText } from '../core/error-text.ts'
+import type { GateRelease } from '../core/lock-file.ts'
 import { effectiveUid, native } from '../core/native.ts'
 import {
   canonicalPathSlot,
@@ -27,9 +28,9 @@ import {
   privateDirectory,
 } from './platform.ts'
 
-export const MOMENTARY_HOLD_WAIT_MS = 250
+export type { GateRelease } from '../core/lock-file.ts'
 
-export type GateRelease = () => void
+export const MOMENTARY_HOLD_WAIT_MS = 250
 
 const heldPathGates = new Map<string, number>()
 let activeSqlTransactions = 0

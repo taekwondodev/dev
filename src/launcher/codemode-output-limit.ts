@@ -1,17 +1,21 @@
-import { join } from 'node:path'
 import * as Effect from 'effect/Effect'
 import * as Predicate from 'effect/Predicate'
 import type * as Pi from '@earendil-works/pi-coding-agent'
-import type * as CodemodeSource from '../../node_modules/@earendil-works/pi-codemode/dist/source.js'
 import { CODEMODE_TOOL, isIntegratedCodemode } from '../core/integrated-tools.ts'
-import { PiError, importPiModule } from '../core/pi-runtime.ts'
+import {
+  getCachedPiCodemodeParser,
+  loadPiCodemodeParser,
+  type ParseCodemodeSource,
+  type ParsedCodemodeSource,
+} from '../core/pi-internals.ts'
+import type { PiError } from '../core/pi-runtime.ts'
+
+export type { ParseCodemodeSource } from '../core/pi-internals.ts'
 
 export const CODEMODE_OUTPUT_TOKENS = 25_000
 
-export type ParseCodemodeSource = typeof CodemodeSource.parseCodemodeSource
-
 export const withOutputLimit = (parse: ParseCodemodeSource, source: string): string => {
-  let parsed: CodemodeSource.ParsedCodemodeSource
+  let parsed: ParsedCodemodeSource
   try {
     parsed = parse(source)
   } catch {
@@ -109,33 +113,10 @@ const savedOutputPath = (details: unknown): string | undefined =>
     ? details.fullOutputPath
     : undefined
 
-const cachedParsers = new Map<string, Promise<ParseCodemodeSource>>()
-
-const loadCodemodeParser = (sourcePath: string): Promise<ParseCodemodeSource> => {
-  const existing = cachedParsers.get(sourcePath)
-  if (existing !== undefined) return existing
-  const pending = importPiModule<typeof CodemodeSource>(sourcePath)
-    .then(({ parseCodemodeSource }) => {
-      if (typeof parseCodemodeSource !== 'function')
-        throw new PiError({
-          message: 'Installed Pi does not provide codemode source parsing',
-        })
-      return parseCodemodeSource
-    })
-    .catch((cause: unknown) => {
-      cachedParsers.delete(sourcePath)
-      if (cause instanceof PiError) throw cause
-      throw new PiError({ message: 'Cannot load Pi codemode source parsing', cause })
-    })
-  cachedParsers.set(sourcePath, pending)
-  return pending
-}
-
 export const loadCodemodeOutputLimit = (
   packageRoot: string
 ): Effect.Effect<Pi.ExtensionFactory, PiError> => {
-  const sourcePath = join(packageRoot, '../pi-codemode/dist/source.js')
-  let loadedParser: ParseCodemodeSource | undefined
+  let loadedParser: ParseCodemodeSource | undefined = getCachedPiCodemodeParser(packageRoot)
   const factory: Pi.ExtensionFactory = pi => {
     pi.on('tool_call', event => {
       if (event.toolName !== CODEMODE_TOOL) return undefined
@@ -146,7 +127,7 @@ export const loadCodemodeOutputLimit = (
         event.input.code = withOutputLimit(loadedParser, code)
         return undefined
       }
-      return loadCodemodeParser(sourcePath).then(parseCodemodeSource => {
+      return loadPiCodemodeParser(packageRoot).then(parseCodemodeSource => {
         loadedParser = parseCodemodeSource
         event.input.code = withOutputLimit(parseCodemodeSource, code)
         return undefined

@@ -4,6 +4,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as Schema from 'effect/Schema'
+import { EFFECT_BOUNDARY_ALLOWLIST } from '../scripts/code-policy.ts'
 import { PI_CONTRACT_PAGES } from '../scripts/pi-upgrade.ts'
 import { LAUNCHER_ENTRY, STANDALONE_ENTRIES } from '../src/core/dist-bundle.ts'
 import { globalPiAuthPath } from '../src/launcher/preferences.ts'
@@ -328,6 +329,40 @@ await claim('PI_CONTRACT_PAGES defines unique markdown pages for Pi upgrade comp
   assert.ok(PI_CONTRACT_PAGES.length >= 10)
   assert.equal(new Set(PI_CONTRACT_PAGES).size, PI_CONTRACT_PAGES.length)
   assert.ok(PI_CONTRACT_PAGES.every(page => page.endsWith('.md')))
+})
+
+await claim('ADR 0009 matches EFFECT_BOUNDARY_ALLOWLIST for every direct Node builtin', () => {
+  const adr = readFileSync(join(checkout, 'docs', 'adr', '0009-effect-boundary.md'), 'utf8')
+  const nodeEntries = [...EFFECT_BOUNDARY_ALLOWLIST.entries()].filter(([specifier]) =>
+    specifier.startsWith('node:')
+  )
+  assert.ok(nodeEntries.length > 0, 'EFFECT_BOUNDARY_ALLOWLIST defines node:* entries')
+  for (const [specifier, allowed] of nodeEntries) {
+    const bare = specifier.slice('node:'.length)
+    const bareAllowed = EFFECT_BOUNDARY_ALLOWLIST.get(bare)
+    assert.ok(bareAllowed !== undefined, `EFFECT_BOUNDARY_ALLOWLIST includes bare "${bare}"`)
+    const expected = [...allowed].toSorted()
+    assert.deepEqual(
+      [...bareAllowed].toSorted(),
+      expected,
+      `${specifier} and ${bare} allowlists match`
+    )
+    for (const file of expected)
+      assert.ok(existsSync(join(checkout, file)), `allowlisted file exists: ${file}`)
+    const escaped = specifier.replace(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`)
+    const match = new RegExp(`^- \\*\\*Direct \`${escaped}\` \\(([^)]+)\\):\\*\\*`, 'm').exec(adr)
+    if (expected.length === 0) {
+      assert.equal(match, null, `ADR 0009 has no direct allowlist bullet for empty ${specifier}`)
+      continue
+    }
+    assert.ok(match !== null, `ADR 0009 documents direct ${specifier} allowlist`)
+    const documented = Array.from(match[1]!.matchAll(/`([^`]+)`/g), item => item[1]!).toSorted()
+    assert.deepEqual(
+      documented,
+      expected,
+      `ADR 0009 direct ${specifier} list matches EFFECT_BOUNDARY_ALLOWLIST`
+    )
+  }
 })
 
 console.log(JSON.stringify({ result: 'passed', checks: passed }, null, 2))

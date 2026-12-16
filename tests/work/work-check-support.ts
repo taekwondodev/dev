@@ -140,7 +140,6 @@ export const openWorkFixture = async (name: string) => {
           },
         },
         host: makeScriptedAgentHost(hostOverrides),
-        browserOwnerEntry: new URL('../web/browser-owner-entry.ts', import.meta.url),
         onOutcome: attempt => {
           outcomes.set(attempt.id, attempt)
           for (const deliver of awaited.get(attempt.id) ?? []) deliver(attempt)
