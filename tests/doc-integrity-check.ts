@@ -404,6 +404,28 @@ await claim('AGENTS.md stays compact (<= 1600 bytes) and links only domain docs'
   )
 })
 
+await claim('GitHub issue templates exist and match triage labels and objectives', () => {
+  const templateDir = join(checkout, '.github', 'ISSUE_TEMPLATE')
+  const config = readFileSync(join(templateDir, 'config.yml'), 'utf8')
+  assert.match(config, /^blank_issues_enabled:\s*false$/m)
+  for (const [file, category] of [
+    ['bug_report.yml', 'bug'],
+    ['feature_request.yml', 'enhancement'],
+  ] as const) {
+    const content = readFileSync(join(templateDir, file), 'utf8')
+    assert.ok(!content.includes('\u2014'), `${file} contains no em-dashes`)
+    assert.match(
+      content,
+      new RegExp(`^labels:\\s*\\['${category}',\\s*'needs-grilling',\\s*'parked'\\]$`, 'm')
+    )
+    assert.ok(
+      content.includes('docs/ARCHITECTURE.md#ownership'),
+      `${file} references ownership areas`
+    )
+    assert.ok(content.includes('id: ownership-area'), `${file} requires ownership area selection`)
+  }
+})
+
 await claim('globalPiAuthPath is invariant to DEV_DATA_HOME', () => {
   const previous = process.env.DEV_DATA_HOME
   try {

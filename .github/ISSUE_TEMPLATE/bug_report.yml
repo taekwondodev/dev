@@ -1,0 +1,76 @@
+name: Bug report
+description: Report an observed failure or regression in a real dev session
+title: 'fix(<area>): '
+labels: ['bug', 'needs-grilling', 'parked']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Report failures observed in a real session or test. Dev targets one macOS user under cooperative trust without an OS sandbox (see `SECURITY.md` and `docs/ARCHITECTURE.md`).
+
+  - type: dropdown
+    id: ownership-area
+    attributes:
+      label: Affected ownership area
+      description: Select the area in `docs/ARCHITECTURE.md#ownership` where the failure occurs.
+      options:
+        - Dev launcher (profile composition, Pi resolution, runtime lifecycle, private data paths)
+        - Work controller (attempt admission, process observation, cancellation, usage, delivery)
+        - Workspace authority (reservations, uses, write admission, isolation, release)
+        - URL reader (retrieval, extraction, snapshots, in-process Chrome rendering)
+        - Background compaction or usage profiling
+        - Policy, lints, or repository governance
+    validations:
+      required: true
+
+  - type: dropdown
+    id: impact
+    attributes:
+      label: Primary impact
+      options:
+        - Human time / blocked workflow
+        - Critical-path speed (cold startup, Git checkout/worktree, lead turn/cache)
+        - Cooperative integrity or data safety
+        - Model or user-facing text clarity
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: observed-failure
+    attributes:
+      label: Observed failure in a real session
+      description: What happened, what command or action triggered it, and what failed or did not run. Include exact error text or relevant logs (never paste secrets or private `usage/` drilldowns).
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected-behavior
+    attributes:
+      label: Expected behavior and reproduction
+      description: Expected behavior and minimal steps to reproduce.
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: macOS version, Node version, Pi version, and terminal (if relevant).
+      placeholder: |
+        - macOS:
+        - Node:
+        - Pi:
+        - Terminal:
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: boundaries
+    attributes:
+      label: Scope and evidence check
+      options:
+        - label: This failure was observed in a real session or test (not a hypothetical bypass without evidence).
+          required: true
+        - label: Fixing this does not require an OS sandbox, same-account local-attacker hardening, cross-platform support, or forking Pi.
+          required: true

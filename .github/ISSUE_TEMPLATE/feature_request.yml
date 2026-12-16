@@ -1,0 +1,66 @@
+name: Feature request
+description: Propose a change backed by observed real-session friction or critical-path payoff
+title: 'feat(<area>): '
+labels: ['enhancement', 'needs-grilling', 'parked']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Dev optimizes **human time to an accepted result** and actively maximizes **critical-path speed** (cold startup, concurrent Git checkouts/worktrees, lead turn latency and prompt-cache hit rate). High internal complexity is justified only on the critical path or with observed real-session usage or failures (`docs/performance/usage-baseline.json`).
+
+  - type: dropdown
+    id: ownership-area
+    attributes:
+      label: Affected ownership area
+      description: Select the area in `docs/ARCHITECTURE.md#ownership` this change touches.
+      options:
+        - Dev launcher (profile composition, Pi resolution, runtime lifecycle, private data paths)
+        - Work controller (attempt admission, process observation, cancellation, usage, delivery)
+        - Workspace authority (reservations, uses, write admission, isolation, release)
+        - URL reader (retrieval, extraction, snapshots, in-process Chrome rendering)
+        - Background compaction or usage profiling
+        - Policy, lints, or repository governance
+    validations:
+      required: true
+
+  - type: dropdown
+    id: objective-alignment
+    attributes:
+      label: Objective and critical-path alignment
+      options:
+        - Cold startup speed
+        - Concurrent Git checkout or worktree speed/safety
+        - Lead turn latency or prompt-cache hit rate
+        - Human time to an accepted result (non-critical path; requires cited real-session evidence)
+    validations:
+      required: true
+
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Observed real-session friction or evidence
+      description: Cite concrete session occurrences, failures, or `usage-baseline.json` metrics. Hypothetical improvements or theoretical edge cases without observed friction are not sufficient.
+    validations:
+      required: true
+
+  - type: textarea
+    id: simplest-scope
+    attributes:
+      label: Simplest viable scope
+      description: Describe the smallest change that solves the observed friction, and note any existing complexity that can be simplified or deleted alongside it.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: non-goals
+    attributes:
+      label: Non-goals and anti-drift check
+      options:
+        - label: Stays within single macOS user and cooperative trust (no OS sandbox, no same-account local-attacker checks, no cross-platform or multi-machine sync).
+          required: true
+        - label: Does not fork Pi (inference, TUI, session persistence, and skill expansion stay in Pi).
+          required: true
+        - label: Preserves the 3-tool model surface (`workspace`, `work`, `read_url`) and flat `lead -> child` delegation.
+          required: true
+        - label: Avoids speculative commands, detached daemons, unmeasured fallbacks, and schema migrations.
+          required: true
