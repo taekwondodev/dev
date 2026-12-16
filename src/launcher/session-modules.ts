@@ -21,7 +21,6 @@ export {
   makeUnboundHost,
   makeWorkspaceHost,
   NON_GIT_SESSION_GUIDANCE,
-  publicationDestinationsLayer,
   sameConversation,
   WORKSPACE_HOST_EXTENSION,
 } from '../workspace/index.ts'

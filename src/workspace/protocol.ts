@@ -5,7 +5,6 @@ import {
   IsolateResultSchema,
   IsolateTargetSchema,
   PausedTaskDecisionSchema,
-  PublicationReferenceSchema,
   SweepReceiptSchema,
   SweepRequestSchema,
   TaskTargetSchema,
@@ -112,10 +111,6 @@ const RecordTargetRequestSchema = Schema.Struct({
   taskId: WorkspaceId,
   target: TaskTargetSchema,
 })
-const RecordPublicationRequestSchema = Schema.Struct({
-  op: Schema.Literal('record-publication'),
-  reference: PublicationReferenceSchema,
-})
 
 const WorkspaceRpcInputSchema = Schema.Union([
   AttachRequestSchema,
@@ -135,7 +130,6 @@ const WorkspaceRpcInputSchema = Schema.Union([
   ReleasePreExistingRequestSchema,
   SweepRpcRequestSchema,
   RecordTargetRequestSchema,
-  RecordPublicationRequestSchema,
 ])
 
 export type WorkspaceRpcInput = typeof WorkspaceRpcInputSchema.Type
@@ -159,7 +153,6 @@ const RpcReplySchemas = {
   'release-pre-existing': Schema.Array(WorkspaceReleaseResultSchema),
   sweep: SweepReceiptSchema,
   'record-target': Schema.Null,
-  'record-publication': Schema.Null,
 } as const satisfies Record<WorkspaceRpcOperation, Schema.Top>
 
 export type WorkspaceRpcResults = {
@@ -197,7 +190,6 @@ export const decodeWorkspaceRpcReply: {
   'release-pre-existing': lazyReplyDecoder('release-pre-existing'),
   sweep: lazyReplyDecoder('sweep'),
   'record-target': lazyReplyDecoder('record-target'),
-  'record-publication': lazyReplyDecoder('record-publication'),
 }
 
 const EnvelopeSchema = Schema.Struct({ id: RpcId, sentAt: Schema.Finite, request: Schema.Unknown })
@@ -222,7 +214,6 @@ const SuccessSchema = Schema.Struct({
     'release-pre-existing',
     'sweep',
     'record-target',
-    'record-publication',
   ]),
   value: Schema.Unknown,
 })
@@ -254,11 +245,6 @@ const BindingsMessageSchema = Schema.Struct({
   type: Schema.Literal('bindings'),
   updates: Schema.Array(BindingUpdateSchema),
 })
-const SweepReceiptMessageSchema = Schema.Struct({
-  type: Schema.Literal('sweep-receipt'),
-  attachmentId: AttachmentId,
-  receipt: SweepReceiptSchema,
-})
 const CallbackResultSchema = Schema.Struct({
   type: Schema.Literal('callback-result'),
   id: CallbackId,
@@ -272,7 +258,6 @@ export const WorkspaceWorkerMessageSchema = Schema.Union([
   StartupFailureSchema,
   HostCallbackSchema,
   BindingsMessageSchema,
-  SweepReceiptMessageSchema,
   WorkspaceRpcResponseSchema,
 ])
 const WorkspaceWorkerDataSchema = Schema.Struct({

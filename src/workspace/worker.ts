@@ -1,5 +1,4 @@
 import '../core/compile-cache-adoption.ts'
-import { resolve as resolvePath } from 'node:path'
 import { parentPort, workerData } from 'node:worker_threads'
 import * as Option from 'effect/Option'
 import {
@@ -12,10 +11,8 @@ import {
   type AdmittedOperation,
 } from './admission.ts'
 import { assertCanContinue } from './attachment.ts'
-import type { AllocationSweep } from './allocation.ts'
 import { inDb, type WorkspaceAuthority } from './authority.ts'
 import { defaultAuthorityRoot } from './authority-root.ts'
-import { conversationWorkspaces } from './conversation.ts'
 import {
   attachmentClosed,
   invalid,
@@ -160,18 +157,12 @@ const readersUntil = (evidence: typeof Evidence, deadline: number): Release.Evid
 })
 
 const needsReleaseAndEvidence = (request: WorkspaceRpcInput): boolean =>
-  request.op === 'authorize-writer' ||
-  request.op === 'isolate' ||
-  request.op === 'check' ||
-  request.op === 'sweep' ||
-  (request.op === 'authorize' &&
-    (request.operation.kind === 'write' || request.operation.kind === 'delegated-write'))
+  request.op === 'check' || request.op === 'sweep'
 
 const needsReleaseOnly = (request: WorkspaceRpcInput): boolean =>
   request.op === 'release' || request.op === 'release-pre-existing'
 
-const needsEvidenceRecords = (request: WorkspaceRpcInput): boolean =>
-  request.op === 'record-target' || request.op === 'record-publication'
+const needsEvidenceRecords = (request: WorkspaceRpcInput): boolean => request.op === 'record-target'
 
 const repositoryOf = (authority: WorkspaceAuthority, workspaceId: WorkspaceId): WorkspaceId => {
   const indexed = authority.repositoryForWorkspace(workspaceId)
@@ -294,42 +285,6 @@ if (port !== null && engine !== undefined) {
     'handoff',
   ])
 
-  const allocationSweep =
-    (
-      attachmentId: number,
-      sentAt: number,
-      release: typeof Release,
-      evidence: typeof Evidence
-    ): AllocationSweep =>
-    (authority, repositoryId, state) => {
-      const deadline = release.sweepDeadline('allocation', sentAt)
-      let receipt: SweepReceipt
-      try {
-        receipt = release.sweepRepositoryForAllocation(
-          authority,
-          {
-            repositoryId,
-            moment: 'allocation',
-            deadline,
-            occupiedPaths: [resolvePath(process.cwd())],
-            excluded: conversationWorkspaces(state),
-          },
-          readersUntil(evidence, deadline)
-        )
-      } catch (cause) {
-        receipt = {
-          moment: 'allocation',
-          rows: [
-            {
-              kind: 'sweep-failure',
-              reason: `Automatic cleanup before worktree creation failed; nothing was released: ${errorText(cause)}`,
-            },
-          ],
-        }
-      }
-      if (receipt.rows.length > 0) send({ type: 'sweep-receipt', attachmentId, receipt })
-    }
-
   const attachScoped = <Authorization extends WriterAdmission>(
     authority: Parameters<typeof authorizeScopedWithin>[0],
     attachment: EngineAttachment,
@@ -386,22 +341,13 @@ if (port !== null && engine !== undefined) {
       case 'authorize': {
         const attachment = requireAttachment(request.attachmentId)
         const { operation } = request
-        const sweep: AllocationSweep =
-          operation.kind === 'write' || operation.kind === 'delegated-write'
-            ? allocationSweep(
-                request.attachmentId,
-                sentAt,
-                loadedRelease as typeof Release,
-                loadedEvidence as typeof Evidence
-              )
-            : () => undefined
         const scoped = operation.kind === 'write' ? operation.scoped : undefined
         return engine
           .run(authority =>
             attachScoped(
               authority,
               attachment,
-              authorizeOperation(authority, attachment, operation, sweep),
+              authorizeOperation(authority, attachment, operation),
               scoped
             )
           )
@@ -410,18 +356,12 @@ if (port !== null && engine !== undefined) {
       case 'authorize-writer': {
         const attachment = requireAttachment(request.attachmentId)
         const { operation, paused } = request
-        const sweep = allocationSweep(
-          request.attachmentId,
-          sentAt,
-          loadedRelease as typeof Release,
-          loadedEvidence as typeof Evidence
-        )
         return engine
           .run(authority =>
             attachScoped(
               authority,
               attachment,
-              authorizeWriter(authority, attachment, operation, paused, sweep),
+              authorizeWriter(authority, attachment, operation, paused),
               operation.scoped
             )
           )
@@ -435,14 +375,8 @@ if (port !== null && engine !== undefined) {
       }
       case 'isolate': {
         const attachment = requireAttachment(request.attachmentId)
-        const sweep = allocationSweep(
-          request.attachmentId,
-          sentAt,
-          loadedRelease as typeof Release,
-          loadedEvidence as typeof Evidence
-        )
         return engine
-          .run(authority => isolateWorkspace(authority, attachment, request.target, sweep))
+          .run(authority => isolateWorkspace(authority, attachment, request.target))
           .then(result => replyTo('isolate', result))
       }
       case 'report-execution': {
@@ -490,7 +424,7 @@ if (port !== null && engine !== undefined) {
         const evidence = loadedEvidence as typeof Evidence
         return engine
           .run(authority =>
-            release.checkTaskAsync(
+            release.checkTask(
               authority,
               request.taskId,
               readersUntil(evidence, sentAt + evidence.PROVIDER_BUDGET_MS),
@@ -525,12 +459,6 @@ if (port !== null && engine !== undefined) {
         return engine
           .run(authority => evidenceRecords.recordTarget(authority, request.taskId, request.target))
           .then(() => replyTo('record-target', null))
-      }
-      case 'record-publication': {
-        const evidenceRecords = loadedEvidenceRecords as typeof EvidenceRecords
-        return engine
-          .run(authority => evidenceRecords.recordPublication(authority, request.reference))
-          .then(() => replyTo('record-publication', null))
       }
       case 'close': {
         if (closing) return Promise.resolve(replyTo('close', null))

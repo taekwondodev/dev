@@ -86,13 +86,6 @@ export interface AttachmentHandle {
   assertOpen(): void
 }
 
-export const conversationWorkspaces = (state: ConversationState): ReadonlySet<WorkspaceId> =>
-  new Set([
-    state.binding.workspaceId,
-    ...(state.pending === undefined ? [] : [state.pending.targetBinding.workspaceId]),
-    ...[...state.leases.values()].map(lease => lease.grant.workspaceId),
-  ])
-
 const assertPrunedLeaseSettled = (lease: GrantLease): void => {
   if (!lease.released && (lease.kind === 'execution' || lease.kind === 'opaque'))
     requireReview(`Dev lost track of an operation still running: ${lease.useId}`)

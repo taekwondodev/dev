@@ -2,8 +2,6 @@ import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import * as Effect from 'effect/Effect'
-import * as Stream from 'effect/Stream'
 import type {
   SweepReceipt,
   SweepRow,
@@ -51,12 +49,6 @@ export const rowOf = (receipt: SweepReceipt, workspaceId: WorkspaceId): Workspac
   if (row === undefined)
     throw new Error(`no receipt row for ${workspaceId}: ${JSON.stringify(receipt.rows)}`)
   return row
-}
-export const receiptsOf = async (attachment: TestAttachment) => {
-  const closing = attachment.close()
-  const receipts = await Effect.runPromise(Stream.runCollect(attachment.effect.sweeps))
-  await closing
-  return receipts
 }
 export const sweepWith = (
   using: TestLifecycle,

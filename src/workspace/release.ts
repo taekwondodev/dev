@@ -63,9 +63,7 @@ import {
   describeTarget,
   recordedTarget,
   integrationFacts,
-  readInventory,
   readInventoryAsync,
-  readPreExistingResidue,
   readPreExistingResidueAsync,
   verifyInventory,
   type CheckoutResidue,
@@ -103,7 +101,6 @@ import {
   forgetReservation,
   getBindingRows,
   getOperation,
-  getPublications,
   getReservation,
   getTask,
   getUseRows,
@@ -414,22 +411,13 @@ const residualOf = (
         inventory.tracked.map(change => change.path)
       )}`
     )
-  if ('ignored' in inventory) {
-    if (inventory.files.length > 0)
-      residual.push(
-        `${inventory.untracked.length} untracked and ${inventory.ignored} ignored path(s) remain in place`
-      )
-  } else if (inventory.untracked.length > 0)
+  if (inventory.untracked.length > 0)
     residual.push(`${inventory.untracked.length} untracked path(s) remain in place`)
   return residual
 }
-const residueOf = (
-  inventory: CheckoutResidue,
-  unpublished: number = inventory.untracked.length
-): Residue => ({
+const residueOf = (inventory: CheckoutResidue): Residue => ({
   tracked: inventory.tracked.length,
   untracked: inventory.untracked.length,
-  unpublished,
 })
 
 interface Assessed {
@@ -456,7 +444,6 @@ interface AssessmentContext {
   readonly moment: SweepMoment
   readonly forSweep?: boolean
   readonly own?: OwnConversation
-  readonly excluded?: ReadonlySet<WorkspaceId>
   readonly sweptSiblings?: Map<WorkspaceId, SiblingsOf>
   readonly validatedWorkspaces?: Map<WorkspaceId, Identity>
   readonly conversationPresence?: Map<string, boolean>
@@ -559,7 +546,6 @@ type PreparedStage =
       readonly kind: 'managed'
       readonly head: string | undefined
       readonly base: string | undefined
-      readonly publications: ReturnType<typeof getPublications>
       readonly finish: (
         result:
           | {
@@ -621,7 +607,6 @@ const prepareWorkspaceStage = (
     identity: identity.kind,
     transitionUnresolved: unresolvedTransitions.length > 0,
     releaseReview: unfinishedReleases.length > 0,
-    excluded: context.excluded?.has(workspace.id) === true,
     uses: {
       unknown: uses.unknown.length,
       abandoned: abandoned.length,
@@ -701,14 +686,6 @@ const prepareWorkspaceStage = (
         nextActions: [clear(reservation.taskId)],
       }),
     }
-  if (factsBase.excluded)
-    return {
-      kind: 'done',
-      assessed: shape({
-        reasons: [...uses.reasons, 'Excluded from this automatic cleanup.'],
-        nextActions: uses.inUse ? uses.nextActions : [clear(reservation.taskId)],
-      }),
-    }
   if (workspace.origin === 'pre-existing') {
     if (uses.inUse)
       return {
@@ -781,17 +758,11 @@ const prepareWorkspaceStage = (
       }),
     }
   }
-  const publications = getPublications(db, reservation.taskId).filter(
-    reference =>
-      reference.root === 'workspace' &&
-      (reference.workspaceId === undefined || reference.workspaceId === workspace.id)
-  )
   const override = getTask(db, reservation.taskId)?.target
   return {
     kind: 'managed',
     head,
     base: allocation.base,
-    publications,
     finish: readResult => {
       if (!readResult.ok)
         return shape({
@@ -802,7 +773,7 @@ const prepareWorkspaceStage = (
           ],
         })
       const { branch, ownCommits, evidence } = readResult
-      const residue = residueOf(evidence.inventory, evidence.unpublished)
+      const residue = residueOf(evidence.inventory)
       const complete = (): Assessed => {
         const completionRole = roleOf({
           origin: workspace.origin,
@@ -840,7 +811,9 @@ const prepareWorkspaceStage = (
                 base: allocation.base,
                 allocatedAt: allocation.allocatedAt,
                 siblings:
-                  derived.target.kind === 'github' ? siblings() : { heads: [], unknown: [] },
+                  derived.target.kind === 'github' && completionRole !== 'branch'
+                    ? siblings()
+                    : { heads: [], unknown: [] },
               })
             } catch (cause) {
               integration = integrationUnknown(`Integration could not be read: ${errorText(cause)}`)
@@ -884,9 +857,7 @@ const prepareWorkspaceStage = (
               reasons: [...uses.reasons, ...evidence.reasons, completion.reason],
               nextActions: [
                 instruction(
-                  evidence.verdict === 'invalid'
-                    ? 'Resolve each blocker (publish the selected artifact again, resolve the conflict or remove the nested repository), then check again.'
-                    : 'Fix unreadable or unsupported files, then check again. Dev will not delete what it cannot inspect.'
+                  'Resolve each blocker (resolve the conflict or remove the nested repository), then check again.'
                 ),
                 clear(reservation.taskId),
               ],
@@ -901,9 +872,7 @@ const prepareWorkspaceStage = (
               completion.reason,
               'Eligible for cleanup; nothing removed. Dev checks again before removal.',
             ],
-            nextActions: [
-              instruction('Dev checks again at quit or before making another worktree.'),
-            ],
+            nextActions: [instruction('Dev checks again at quit.')],
           })
         return shape({
           ...common,
@@ -916,62 +885,6 @@ const prepareWorkspaceStage = (
   }
 }
 
-const stageWorkspace = (
-  authority: WorkspaceAuthority,
-  db: DatabaseSync,
-  repo: WorkspaceId,
-  reservation: ReservationRecord,
-  workspace: WorkspaceRecord,
-  readers: EvidenceReaders,
-  context: AssessmentContext,
-  siblings: () => Siblings
-): Assessed | Staged => {
-  const prepared = prepareWorkspaceStage(
-    authority,
-    db,
-    repo,
-    reservation,
-    workspace,
-    readers,
-    context,
-    siblings
-  )
-  if (prepared.kind === 'done') return prepared.assessed
-  if (prepared.kind === 'pre-existing') {
-    try {
-      return prepared.finish(
-        readPreExistingResidue(workspace.path, workspace.commonPath, {
-          gitAdminPath: workspace.gitAdminPath,
-          objectFormat: workspace.objectFormat,
-        })
-      )
-    } catch (cause) {
-      return prepared.finish(undefined, cause)
-    }
-  }
-  try {
-    const branch = symbolicBranch(workspace.path, workspace.gitAdminPath)
-    const ownCommits = ownCommitsOf(
-      workspace.commonPath,
-      workspace.path,
-      prepared.head,
-      prepared.base,
-      context.gitCache
-    )
-    const evidence = verifyInventory(
-      workspace.path,
-      prepared.publications,
-      readInventory(workspace.path, prepared.head, workspace.commonPath, {
-        gitAdminPath: workspace.gitAdminPath,
-        objectFormat: workspace.objectFormat,
-      })
-    )
-    return prepared.finish({ ok: true, branch, ownCommits, evidence })
-  } catch (cause) {
-    return prepared.finish({ ok: false, cause })
-  }
-}
-
 const completePreparedStageAsync = async (
   workspace: WorkspaceRecord,
   prepared: PreparedStage,
@@ -980,10 +893,7 @@ const completePreparedStageAsync = async (
   if (prepared.kind === 'done') return prepared.assessed
   if (prepared.kind === 'pre-existing') {
     try {
-      const residue = await readPreExistingResidueAsync(workspace.path, workspace.commonPath, {
-        gitAdminPath: workspace.gitAdminPath,
-        objectFormat: workspace.objectFormat,
-      })
+      const residue = await readPreExistingResidueAsync(workspace.path)
       return prepared.finish(residue)
     } catch (cause) {
       return prepared.finish(undefined, cause)
@@ -999,20 +909,43 @@ const completePreparedStageAsync = async (
         prepared.base,
         context.gitCache
       ),
-      readInventoryAsync(workspace.path, prepared.head, workspace.commonPath, {
-        gitAdminPath: workspace.gitAdminPath,
-        objectFormat: workspace.objectFormat,
-      }),
+      readInventoryAsync(workspace.path, prepared.head),
     ])
-    const evidence = verifyInventory(workspace.path, prepared.publications, inventory)
+    const evidence = verifyInventory(inventory)
     return prepared.finish({ ok: true, branch, ownCommits, evidence })
   } catch (cause) {
     return prepared.finish({ ok: false, cause })
   }
 }
 
-const assessWorkspace = (...input: Parameters<typeof stageWorkspace>): Assessed => {
-  const staged = stageWorkspace(...input)
+const assessWorkspaceAsync = async (
+  authority: WorkspaceAuthority,
+  repo: WorkspaceId,
+  workspaceId: WorkspaceId,
+  readers: EvidenceReaders,
+  context: AssessmentContext,
+  siblings: () => Siblings
+): Promise<Assessed | undefined> => {
+  const stage = inDb(authority, repo, db => {
+    const workspace = getWorkspace(db, workspaceId)
+    const reservation = getReservation(db, workspaceId)
+    if (workspace === undefined || reservation === undefined) return undefined
+    return {
+      workspace,
+      prepared: prepareWorkspaceStage(
+        authority,
+        db,
+        repo,
+        reservation,
+        workspace,
+        readers,
+        context,
+        siblings
+      ),
+    }
+  })
+  if (stage === undefined) return undefined
+  const staged = await completePreparedStageAsync(stage.workspace, stage.prepared, context)
   return isStaged(staged) ? staged.integrate() : staged
 }
 
@@ -1151,23 +1084,6 @@ const readTaskSiblings = (
   }
 }
 
-const assessTask = (
-  authority: WorkspaceAuthority,
-  taskId: WorkspaceId,
-  readers: EvidenceReaders,
-  context: AssessmentContext
-): readonly Assessed[] => {
-  const entries = taskWorkspaces(authority, taskId)
-  const siblingsFor = taskSiblings(authority, taskId, () => entries, context)
-  return entries.map(({ repo, reservation, workspace }) =>
-    inDb(authority, repo, db =>
-      assessWorkspace(authority, db, repo, reservation, workspace, readers, context, () =>
-        siblingsFor(workspace.id)
-      )
-    )
-  )
-}
-
 const prefetchEvidence = (
   readers: EvidenceReaders,
   target: TaskTarget | undefined
@@ -1217,21 +1133,7 @@ const assessTaskAtClose = (
   })
 }
 
-export const checkTask = (
-  authority: WorkspaceAuthority,
-  taskId: WorkspaceId,
-  readers: EvidenceReaders,
-  own?: OwnConversation
-): readonly WorkspaceAssessment[] => {
-  if (authority.existingNamespaceId() === undefined) return []
-  return assessTask(authority, taskId, readers, {
-    ...AT_QUIT,
-    ...(own === undefined ? {} : { own }),
-    gitCache: createGitObservationCache(),
-  }).map(({ assessment }) => assessment)
-}
-
-export const checkTaskAsync = async (
+export const checkTask = async (
   authority: WorkspaceAuthority,
   taskId: WorkspaceId,
   readers: EvidenceReaders,
@@ -1394,7 +1296,7 @@ const releaseFinishedReservation = (
   }
 }
 
-const attemptUnderGates = (
+const attemptUnderGates = async (
   authority: WorkspaceAuthority,
   input: SweepInput,
   repo: WorkspaceId,
@@ -1402,30 +1304,22 @@ const attemptUnderGates = (
   readers: EvidenceReaders,
   context: AssessmentContext,
   siblings: () => Siblings
-): SweepAttempt => {
+): Promise<SweepAttempt> => {
   const uncachedContext: AssessmentContext = {
     moment: context.moment,
     forSweep: true,
     ...(context.own === undefined ? {} : { own: context.own }),
-    ...(context.excluded === undefined ? {} : { excluded: context.excluded }),
     ...(context.sweptSiblings === undefined ? {} : { sweptSiblings: context.sweptSiblings }),
     ...(context.gitCache === undefined ? {} : { gitCache: context.gitCache.withoutRemotes() }),
   }
-  const fresh = inDb(authority, repo, db => {
-    const workspace = getWorkspace(db, workspaceId)
-    const reservation = getReservation(db, workspaceId)
-    if (workspace === undefined || reservation === undefined) return undefined
-    return assessWorkspace(
-      authority,
-      db,
-      repo,
-      reservation,
-      workspace,
-      readers,
-      uncachedContext,
-      siblings
-    )
-  })
+  const fresh = await assessWorkspaceAsync(
+    authority,
+    repo,
+    workspaceId,
+    readers,
+    uncachedContext,
+    siblings
+  )
   if (fresh === undefined)
     return {
       outcome: 'retained',
@@ -1466,14 +1360,14 @@ const attemptUnderGates = (
   }
 }
 
-const attemptFinished = (
+const attemptFinished = async (
   authority: WorkspaceAuthority,
   input: SweepInput,
   assessed: Assessed,
   readers: EvidenceReaders,
   context: AssessmentContext,
   siblings: () => Siblings
-): SweepAttempt => {
+): Promise<SweepAttempt> => {
   const { workspace } = assessed
   const repo = assessed.assessment.repositoryId
   let structure: GateRelease | undefined
@@ -1492,7 +1386,7 @@ const attemptFinished = (
     throw cause
   }
   try {
-    return attemptUnderGates(authority, input, repo, workspace.id, readers, context, siblings)
+    return await attemptUnderGates(authority, input, repo, workspace.id, readers, context, siblings)
   } finally {
     try {
       releaseGates(gates)
@@ -1988,12 +1882,10 @@ export interface SweepInput {
   readonly moment: SweepMoment
   readonly deadline: number
   readonly occupiedPaths: readonly string[]
-  readonly excluded?: ReadonlySet<WorkspaceId>
 }
 
 const SWEEP_BUDGET_MS: Record<SweepMoment, number> = {
   quit: (WORKER_REQUEST_TIMEOUT_MS * 2) / 3,
-  allocation: WORKER_REQUEST_TIMEOUT_MS / 3,
 }
 export const sweepDeadline = (moment: SweepMoment, requestedAt: number): number =>
   requestedAt + SWEEP_BUDGET_MS[moment]
@@ -2004,7 +1896,11 @@ interface SweepRun {
   readonly expired: (index: number) => boolean
   readonly fail: (taskId: WorkspaceId, cause: unknown) => void
   readonly abort: (cause: unknown) => void
-  readonly settle: (index: number, taskId: WorkspaceId, assessed: readonly Assessed[]) => boolean
+  readonly settle: (
+    index: number,
+    taskId: WorkspaceId,
+    assessed: readonly Assessed[]
+  ) => Promise<boolean>
   readonly unfinished: () => void
   readonly orphans: () => void
   readonly receipt: () => SweepReceipt
@@ -2019,7 +1915,6 @@ const startSweep = (
   const context: AssessmentContext = {
     moment: input.moment,
     forSweep: true,
-    ...(input.excluded === undefined ? {} : { excluded: input.excluded }),
     sweptSiblings: new Map(),
     validatedWorkspaces: new Map(),
     conversationPresence: new Map(),
@@ -2067,7 +1962,7 @@ const startSweep = (
         reason: `Automatic cleanup stopped early. Dev tried only the listed operations: ${errorText(cause)}`,
       })
     },
-    settle: (index, taskId, assessed) => {
+    settle: async (index, taskId, assessed) => {
       const siblingsFor = taskSiblings(
         authority,
         taskId,
@@ -2107,7 +2002,7 @@ const startSweep = (
           return true
         }
         try {
-          const result = attemptFinished(authority, input, entry, readers, context, () =>
+          const result = await attemptFinished(authority, input, entry, readers, context, () =>
             siblingsFor(assessment.workspaceId)
           )
           receipt.push({
@@ -2170,26 +2065,6 @@ const startSweep = (
   }
 }
 
-export const sweepRepositoryForAllocation = (
-  authority: WorkspaceAuthority,
-  input: SweepInput & { readonly moment: 'allocation' },
-  readers: EvidenceReaders
-): SweepReceipt => {
-  const sweep = startSweep(authority, input, readers)
-  for (const [index, taskId] of sweep.taskIds.entries()) {
-    if (sweep.expired(index)) break
-    let assessed: readonly Assessed[]
-    try {
-      assessed = assessTask(authority, taskId, readers, sweep.context)
-    } catch (cause) {
-      sweep.fail(taskId, cause)
-      continue
-    }
-    if (sweep.settle(index, taskId, assessed)) break
-  }
-  return sweep.receipt()
-}
-
 export const sweepRepositoryAtClose = async (
   authority: WorkspaceAuthority,
   input: SweepInput & { readonly moment: 'quit' },
@@ -2211,7 +2086,7 @@ export const sweepRepositoryAtClose = async (
         sweep.fail(taskId, cause)
         continue
       }
-      if (sweep.settle(index, taskId, assessed)) break
+      if (await sweep.settle(index, taskId, assessed)) break
     }
     sweep.unfinished()
     sweep.orphans()

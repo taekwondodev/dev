@@ -315,7 +315,7 @@ const assessmentText = (assessment: WorkspaceAssessment): string[] => [
   ...(assessment.inventory === undefined
     ? []
     : [
-        `  inventory: ${assessment.inventory.trackedChanges} tracked change(s), ${assessment.inventory.files} untracked or ignored file(s); ${assessment.inventory.published} matched publication(s), ${assessment.inventory.disposable} disposable untracked file(s), ${assessment.inventory.blocking} blocking entry(s)`,
+        `  inventory: ${assessment.inventory.trackedChanges} tracked change(s), ${assessment.inventory.files} untracked file(s); ${assessment.inventory.disposable} disposable untracked file(s), ${assessment.inventory.blocking} blocking entry(s)`,
       ]),
   ...assessment.residual.map(item => `  remaining: ${item}`),
   ...assessment.nextActions.map(action => `  next: ${terminalNextText(action)}`),
@@ -468,7 +468,7 @@ export const formatSweepReceipt = (receipt: SweepReceipt): string => {
   return [
     `Automatic cleanup ${moment}:`,
     ...receipt.rows.flatMap(sweepRowText),
-    `Summary: ${terminal}/${attempted.length} eligible checkout(s) removed or freed; ${retained} retained or skipped${failures === 0 ? '' : `; ${failures} failure(s) needing review`}${deferred === 0 ? '' : `; ${deferred} task(s) deferred to the next cleanup`}${artifacts === 0 ? '' : `; ${artifacts} task artifact director${artifacts === 1 ? 'y' : 'ies'} reported`}.`,
+    `Summary: ${terminal}/${attempted.length} eligible checkout(s) removed or freed; ${retained} retained${failures === 0 ? '' : `; ${failures} failure(s) needing review`}${deferred === 0 ? '' : `; ${deferred} task(s) deferred to the next cleanup`}${artifacts === 0 ? '' : `; ${artifacts} task artifact director${artifacts === 1 ? 'y' : 'ies'} reported`}.`,
   ].join('\n')
 }
 

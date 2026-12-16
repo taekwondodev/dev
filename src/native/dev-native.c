@@ -21,7 +21,6 @@ NAPI_MODULE_INIT() {
       {"ownedProcessFamily", owned_process_family},
       {"inspectProcessFamily", inspect_process_family},
       {"renameExclusive", rename_exclusive},
-      {"inspectWorktreeFiles", inspect_worktree_files},
       {"flockAcquire", flock_acquire},
       {"flockRelease", flock_release},
       {"flockProbe", flock_probe},
@@ -32,7 +31,6 @@ NAPI_MODULE_INIT() {
       {"scanSessionDirectory", scan_session_directory},
       {"unlinkVerifiedFiles", unlink_verified_files},
       {"listRegularFilesMtime", list_regular_files_mtime},
-      {"readGitIndexPaths", read_git_index_paths},
   };
   for (size_t i = 0; i < sizeof(EXPORTS) / sizeof(EXPORTS[0]); i += 1) {
     napi_value function;

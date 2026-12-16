@@ -111,13 +111,6 @@ export interface DevNative {
     known: Float64Array
   ) => ProcessFamilyInspection | null
   readonly renameExclusive: (from: string, to: string) => boolean
-  readonly inspectWorktreeFiles: (
-    rootPath: string,
-    expectedDevice: string,
-    paths: readonly string[],
-    checkHardlinks: boolean,
-    checkParentSymlinks: boolean
-  ) => Float64Array
   readonly flockAcquire: (
     path: string,
     shared: boolean,
@@ -150,19 +143,16 @@ export interface DevNative {
     entries: readonly VerifiedUnlinkTuple[]
   ) => number
   readonly listRegularFilesMtime: (directory: string, suffix: string) => RegularFilesMtime
-  readonly readGitIndexPaths: (indexPath: string, hashBytes: number) => readonly string[] | null
 }
 
 export const nativeSourceFileNames = [
   'common.c',
   'sqlite-fs.c',
   'process.c',
-  'worktree.c',
   'flock.c',
   'cow-bulk.c',
   'write-dest.c',
   'sessions.c',
-  'git-index.c',
   'dev-native.c',
 ] as const
 

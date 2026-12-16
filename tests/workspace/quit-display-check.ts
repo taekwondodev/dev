@@ -110,13 +110,7 @@ await claim(
       tasksToRelease({ moment: 'quit', rows: [missing, review, uncommitted, unknownIntegration] }),
       [missing.taskId, uncommitted.taskId, unknownIntegration.taskId]
     )
-    for (const reason of [
-      'use-live',
-      'use-unknown',
-      'use-abandoned',
-      'excluded',
-      'skipped',
-    ] as const) {
+    for (const reason of ['use-live', 'use-unknown', 'use-abandoned'] as const) {
       const sibling = row(retained(reason), 'retained', undelivered.taskId)
       assert.deepEqual(tasksToRelease({ moment: 'quit', rows: [undelivered, sibling] }), [])
     }

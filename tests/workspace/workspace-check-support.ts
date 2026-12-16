@@ -34,7 +34,6 @@ import {
   type WorkspaceLifecycle,
 } from '../../src/workspace/domain.ts'
 import { makeWorkspaceHost } from '../../src/workspace/host.ts'
-import { publicationDestinationsLayer } from '../../src/workspace/tool.ts'
 import { makeWebReader, type WebReader } from '../../src/web/reader.ts'
 import { staticOnlyRenderer } from '../web/chrome-fixture.ts'
 import { TimedOut, waitFor, within } from '../wait.ts'
@@ -290,10 +289,9 @@ export const openHostRuntime = async (input: {
             : { onParkingChange: input.onParkingChange }),
         }).pipe(
           Effect.provide(
-            Layer.mergeAll(
-              Layer.succeed(RepositoryRoot, { resolve: input.repositoryRoot }),
-              publicationDestinationsLayer
-            ).pipe(Layer.provideMerge(nodeServicesWithCurrentEnvironment()))
+            Layer.succeed(RepositoryRoot, { resolve: input.repositoryRoot }).pipe(
+              Layer.provideMerge(nodeServicesWithCurrentEnvironment())
+            )
           )
         )
       )

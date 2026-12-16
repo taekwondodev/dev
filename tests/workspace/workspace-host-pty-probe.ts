@@ -13,7 +13,6 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
-import * as Stream from 'effect/Stream'
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -475,7 +474,6 @@ const makeAttachment = (
         rules.handoff(transition, target => Effect.runPromise(Effect.orDie(replace(target))))
       ),
     canContinue: Effect.void,
-    sweeps: Stream.empty,
     close: Effect.sync(() => {
       timeline.push({ kind: 'attachment-closed', workspaceId: attached.workspaceId })
     }),
@@ -556,7 +554,6 @@ const lifecycle: WorkspaceLifecycle = {
   releasePreExisting: unsupported,
   sweep: unsupported,
   recordTarget: unsupported,
-  recordPublication: unsupported,
 }
 
 interface ShownMessage {
