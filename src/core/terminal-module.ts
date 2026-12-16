@@ -3,15 +3,7 @@ import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
 import type * as PiTui from '../../node_modules/@earendil-works/pi-tui/dist/index.js'
 import { INSTALLATION_ROOT } from './installation-root.ts'
 
-export type TerminalModule = Pick<
-  typeof PiTui,
-  | 'ProcessTerminal'
-  | 'Spacer'
-  | 'getCapabilities'
-  | 'getCellDimensions'
-  | 'allocateImageId'
-  | 'wrapTextWithAnsi'
->
+export type TerminalModule = Pick<typeof PiTui, 'ProcessTerminal' | 'Spacer' | 'wrapTextWithAnsi'>
 
 export const TERMINAL_MODULE_REQUEST = 'dev/terminal-module'
 

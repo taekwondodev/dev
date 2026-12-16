@@ -1982,7 +1982,6 @@ const run = Effect.fnUntraced(function* (
                     occupiedPaths,
                     detached: activeHost.isDetached(),
                     proceed: interruption.proceed,
-                    terminal: { hold: interruption.hold, module: terminalModule.current() },
                   })
                 )
               )
