@@ -114,7 +114,6 @@ import {
   switchNotRequested,
   type SwitchRequest,
 } from '../workspace/model-text.ts'
-import type { BrowserOwnerError, makeOwnerBootstrap } from '../web/browser-client.ts'
 import { errorText } from '../core/error-text.ts'
 import { gitArguments, gitEnvironment, gitExecutable, resolveIdentityGit } from '../core/git-env.ts'
 import { RUN_CANCELLED } from './model-text.ts'
@@ -243,7 +242,6 @@ export interface WorkOwnerOptions {
   readonly onExhaust?: () => void
   readonly quietAfterMs?: number
   readonly host?: AgentHost
-  readonly browserOwnerEntry?: URL
 }
 
 const closeWriteStream = (stream: WriteStream): Effect.Effect<void> =>
@@ -1001,7 +999,6 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
   const onQuiet = options.onQuiet ?? (() => undefined)
   const onExhaust = options.onExhaust ?? (() => undefined)
   const quietAfterMs = options.quietAfterMs ?? QUIET_AFTER_MS
-  let browserOwner: ReturnType<typeof makeOwnerBootstrap> | undefined
 
   const loadSessionRecords = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis
@@ -1936,37 +1933,6 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       })
     }
 
-  const ensureJobBrowser = (job: Job): Effect.Effect<void, BrowserOwnerError> => {
-    const { token } = job.lifecycle
-    return Effect.gen(function* () {
-      const webBrowserOwner = yield* Effect.promise(() => import('../web/browser-client.ts'))
-      const toBrowserError = (cause: unknown): BrowserOwnerError =>
-        cause instanceof webBrowserOwner.BrowserOwnerError
-          ? cause
-          : new webBrowserOwner.BrowserOwnerError({
-              reason: 'bootstrap',
-              message: errorText(cause),
-            })
-      if (job.workspace !== undefined && boundWorkspace !== undefined)
-        yield* boundWorkspace.lifecycle
-          .validate(job.workspace)
-          .pipe(Effect.mapError(toBrowserError))
-      yield* withPreparedPermit(
-        token.sessionId,
-        token.generation,
-        job.task,
-        job.kind,
-        token.attemptId,
-        Effect.void
-      ).pipe(Effect.mapError(toBrowserError))
-      browserOwner ??= webBrowserOwner.makeOwnerBootstrap({
-        dataHome,
-        ...(options.browserOwnerEntry === undefined ? {} : { entry: options.browserOwnerEntry }),
-      })
-      yield* browserOwner.ensure
-    })
-  }
-
   const launchStopReasonUnsafe = (
     generation: GenerationId,
     task: TaskScope,
@@ -2245,7 +2211,6 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
             host: options.host,
             signal,
             checkWorkspace: checkJobWorkspace(job),
-            ensureBrowserOwner: ensureJobBrowser(job),
             coordinator,
             logs: openedLogs.sink,
             processes: tracker,

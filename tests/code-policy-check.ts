@@ -361,7 +361,7 @@ const files: Record<string, string> = {
     "import { createBackgroundCompaction } from '../compaction/index.ts'",
     "import { errorText } from '../core/error-text.ts'",
     "import { internal } from './runtime.ts'",
-    "export const dyn = () => import('../web/browser-admin.ts')",
+    "export const dyn = () => import('../web/profile.ts')",
     'export const ok = [createWebExtension, createWorkExtension, makeWorkspaceHost, createBackgroundCompaction, errorText, internal]',
     '',
   ].join('\n'),

@@ -134,8 +134,8 @@ const DOMAIN_PUBLIC_SURFACES = new Map<string, ReadonlySet<string>>([
     new Set([
       'src/web/index.ts',
       'src/web/reader.ts',
-      'src/web/browser-client.ts',
-      'src/web/browser-admin.ts',
+      'src/web/session-renderer.ts',
+      'src/web/profile.ts',
     ]),
   ],
   [
