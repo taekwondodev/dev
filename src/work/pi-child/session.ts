@@ -1,0 +1,676 @@
+import * as Effect from 'effect/Effect'
+import * as FileSystem from 'effect/FileSystem'
+import * as Predicate from 'effect/Predicate'
+import * as Schema from 'effect/Schema'
+import * as Scope from 'effect/Scope'
+import type * as Pi from '@earendil-works/pi-coding-agent'
+
+import { GenerationId, READ_ONLY_CHILD_TOOLS, SKILL_COMMAND, SessionId, TaskId } from '../domain.ts'
+import { gitRoot, globalPiAgentDir, globalPiAuthPath } from '../../launcher/preferences.ts'
+import { loadPi, type PiApi } from '../../core/pi-runtime.ts'
+import { acquireRuntime } from '../../workspace/runtime-coordination.ts'
+import {
+  composeResources,
+  loadCatalog,
+  prioritizeSkills,
+  type Profile,
+} from '../../launcher/profiles.ts'
+import { AbsolutePath, WorkspaceGrantSchema } from '../../workspace/domain.ts'
+import { childWorkspaceExtension, type CheckChildWorkspace } from '../child-workspace.ts'
+import { CODEMODE_EXTENSION, CODEMODE_TOOL, READ_URL_TOOL } from '../../core/integrated-tools.ts'
+import {
+  BACKGROUND_COMPACTION_EXTENSION,
+  createBackgroundCompaction,
+  fenceRuntimeDisposal,
+} from '../../compaction/index.ts'
+import {
+  loadCodemodeOutputLimit,
+  showingOutputLimit,
+} from '../../launcher/codemode-output-limit.ts'
+import {
+  createWebExtension,
+  WEB_EXTENSION,
+  type AddressResolver,
+  type SessionRendererOptions,
+  type WebReader,
+} from '../../web/index.ts'
+import { makeNativeWrites } from '../../workspace/native-write.ts'
+import { RUN_CANCELLED } from '../model-text.ts'
+import { createReviewGitTool } from './git-inspect.ts'
+import {
+  ChildError,
+  fail,
+  makeChildProcessTracker,
+  toChildError,
+  type ChildLogSink,
+  type ChildProcessTracker,
+} from './process-tracker.ts'
+
+const ACCESS_MODES = ['read-only', 'write'] as const
+type AccessMode = (typeof ACCESS_MODES)[number]
+
+const OwnerAttemptId = Schema.NonEmptyString.pipe(Schema.brand('dev/child/AttemptId'))
+
+export const ChildRequestEnvelope = Schema.Struct({
+  dataHome: AbsolutePath,
+  cwd: AbsolutePath,
+  profile: Schema.NonEmptyString,
+  sessionDir: AbsolutePath,
+  access: Schema.Literals(ACCESS_MODES),
+  workspace: Schema.optional(WorkspaceGrantSchema),
+  authorityRoot: AbsolutePath,
+  prompt: Schema.String,
+  skill: Schema.optional(Schema.NonEmptyString),
+  owner: Schema.Struct({
+    sessionId: SessionId,
+    taskId: TaskId,
+    attemptId: OwnerAttemptId,
+    generation: GenerationId,
+  }),
+  model: Schema.optional(Schema.NonEmptyString),
+  effort: Schema.optional(Schema.NonEmptyString),
+})
+
+export type ChildRequest = typeof ChildRequestEnvelope.Type
+
+export interface LoadedPiInfo {
+  readonly api: PiApi
+  readonly packageInfo: {
+    readonly root: string
+    readonly version: string
+  }
+}
+
+export interface AgentHost {
+  readonly pi?: LoadedPiInfo
+  readonly modelRuntime?: Pi.ModelRuntime
+  readonly providerExtensions?: (childRuntime: Pi.ExtensionRuntime) => readonly Pi.Extension[]
+  readonly profile?: Profile
+  readonly codemode?: {
+    readonly showingOutputLimit: (codemode: Pi.ExtensionFactory) => Pi.ExtensionFactory
+    readonly codemodeOutputLimit: Pi.ExtensionFactory
+  }
+  readonly resolveAddress?: AddressResolver
+  readonly browserOptions?: Omit<SessionRendererOptions, 'dataHome'>
+  readonly createModelRuntime?: (
+    pi: LoadedPiInfo,
+    request: ChildRequest
+  ) => Effect.Effect<Pi.ModelRuntime, ChildError>
+  readonly installationPath?: (request: ChildRequest) => string
+}
+
+export interface ChildRunOptions {
+  readonly host?: AgentHost
+  readonly signal?: AbortSignal
+  readonly checkWorkspace: CheckChildWorkspace
+  readonly logs?: ChildLogSink
+  readonly processes?: ChildProcessTracker
+}
+
+interface Resources {
+  readonly skillPaths: readonly string[]
+  readonly provenance: readonly {
+    readonly source: string
+    readonly path: string
+    readonly precedence: number
+  }[]
+  readonly guidance: string
+  readonly soulPath: string
+}
+
+type ContextUsage = ReturnType<Pi.AgentSession['getContextUsage']>
+
+export interface Telemetry {
+  readonly usage?: {
+    readonly input: number
+    readonly output: number
+    readonly cacheRead: number
+    readonly cacheWrite: number
+    readonly total: number
+    readonly cost: number
+    readonly userMessages: number
+    readonly assistantMessages: number
+    readonly toolCalls: number
+    readonly toolResults: number
+  }
+  readonly context?: ContextUsage
+}
+
+interface ResourceContext {
+  readonly packageVersion: string
+  readonly cwd: string
+  readonly access: AccessMode
+  readonly profile: string
+  readonly resources: Resources['provenance']
+  readonly invokedSkill?: { readonly name: string; readonly path: string }
+  readonly tools: readonly string[]
+}
+
+interface InitialPrompt {
+  readonly text: string
+  readonly skill?: Pi.Skill
+}
+
+export interface ChildState {
+  request?: ChildRequest
+  session?: Pi.AgentSession
+  runtime?: Pi.AgentSessionRuntime
+  managed: boolean
+  telemetry?: Telemetry
+  model?: string
+  effort?: Pi.AgentSession['thinkingLevel']
+  sessionFile?: string
+  shutdownError?: ChildError
+  abortPromise?: Promise<void>
+}
+
+export interface SessionOutcome {
+  readonly text: string
+  readonly error?: string
+}
+
+const requestCwdNotDirectoryText = (cwd: string): string =>
+  `request.cwd must be an existing directory: ${cwd}`
+
+export const validateRequest = Effect.fn('validateRequest')(function* (
+  raw: unknown,
+  checkWorkspace: CheckChildWorkspace,
+  signal: AbortSignal | undefined
+) {
+  if (signal?.aborted) return yield* new ChildError({ message: RUN_CANCELLED })
+  const request = yield* Schema.decodeUnknownEffect(ChildRequestEnvelope)(raw).pipe(
+    Effect.mapError(
+      cause =>
+        new ChildError({
+          message:
+            Predicate.isObject(raw) && !Array.isArray(raw)
+              ? 'request is invalid'
+              : 'request must be an object',
+          cause,
+        })
+    )
+  )
+  const fs = yield* FileSystem.FileSystem
+  const cwdExists = yield* fs.exists(request.cwd).pipe(Effect.mapError(toChildError))
+  if (request.workspace === undefined) {
+    if (request.access !== 'read-only')
+      return yield* new ChildError({
+        message: 'Delegated write agents require a Git repository',
+      })
+  } else if (
+    request.workspace.cwd !== request.cwd ||
+    request.workspace.access !== (request.access === 'write' ? 'write' : 'read')
+  )
+    return yield* new ChildError({ message: 'Request does not match checkout permissions' })
+  yield* checkWorkspace('read').pipe(Effect.mapError(toChildError))
+  if (!cwdExists)
+    return yield* new ChildError({
+      message: requestCwdNotDirectoryText(request.cwd),
+    })
+  const cwdInfo = yield* fs.stat(request.cwd).pipe(Effect.mapError(toChildError))
+  if (cwdInfo.type !== 'Directory')
+    return yield* new ChildError({
+      message: requestCwdNotDirectoryText(request.cwd),
+    })
+  yield* fs
+    .makeDirectory(request.dataHome, { recursive: true, mode: 0o700 })
+    .pipe(Effect.mapError(toChildError))
+  yield* fs
+    .makeDirectory(request.sessionDir, { recursive: true, mode: 0o700 })
+    .pipe(Effect.mapError(toChildError))
+  return request
+})
+
+function modelReference(model: { readonly provider: string; readonly id: string }): string {
+  return `${model.provider}/${model.id}`
+}
+
+function resolveExplicitModel(modelReferenceText: string, modelRuntime: Pi.ModelRuntime) {
+  const available = [...modelRuntime.getModels()]
+  if (
+    !modelReferenceText.includes('/') ||
+    modelReferenceText.startsWith('/') ||
+    modelReferenceText.endsWith('/')
+  )
+    fail(`Invalid model "${modelReferenceText}". Use the exact provider/model-id form.`)
+  const matches = available.filter(model => modelReference(model) === modelReferenceText)
+  if (matches.length === 1) return matches[0]
+  if (matches.length > 1) fail(`Model "${modelReferenceText}" is ambiguous across supported models`)
+  fail(`Unsupported model "${modelReferenceText}". Use an exact supported provider/model-id.`)
+}
+
+const resolveInitialPrompt = Effect.fn('resolveInitialPrompt')(function* (
+  session: Pi.AgentSession,
+  name: string | undefined,
+  prompt: string
+): Effect.fn.Return<InitialPrompt, ChildError, FileSystem.FileSystem> {
+  if (name === undefined) return { text: prompt }
+  const skill = session.resourceLoader.getSkills().skills.find(candidate => candidate.name === name)
+  if (skill === undefined)
+    return yield* new ChildError({
+      message: `Skill "${name}" is unavailable; no model request was made`,
+    })
+  const fs = yield* FileSystem.FileSystem
+  yield* fs.access(skill.filePath, { readable: true }).pipe(
+    Effect.mapError(
+      cause =>
+        new ChildError({
+          message: `Skill "${name}" is unreadable at ${skill.filePath}; no model request was made`,
+          cause,
+        })
+    )
+  )
+  if (session.extensionRunner.getCommand(`skill:${name}`) !== undefined)
+    return yield* new ChildError({
+      message: `An extension command named "skill:${name}" would run instead of the skill; no model request was made`,
+    })
+  const text = prompt.trim()
+  return {
+    text: text === '' ? `${SKILL_COMMAND}${name}` : `${SKILL_COMMAND}${name} ${text}`,
+    skill,
+  }
+})
+
+const escapeRegExp = (text: string): string =>
+  text.replaceAll(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`)
+
+function assignedSkills(request: ChildRequest, skills: readonly Pi.Skill[]): Pi.Skill[] {
+  return skills.filter(
+    skill =>
+      skill.name === request.skill ||
+      (request.prompt.includes(skill.name) &&
+        new RegExp(`(^|[^\\w-])${escapeRegExp(skill.name)}(?![\\w-])`).test(request.prompt))
+  )
+}
+
+export function childBrief(
+  request: Pick<ChildRequest, 'access'>,
+  includeGitInspect = true
+): string {
+  const readTools = includeGitInspect
+    ? READ_ONLY_CHILD_TOOLS
+    : READ_ONLY_CHILD_TOOLS.filter(name => name !== 'git_inspect')
+  const inspection = [...readTools, READ_URL_TOOL, CODEMODE_TOOL].join(', ')
+  const access =
+    request.access === 'read-only'
+      ? `Read-only. Use only ${inspection}.`
+      : 'You may edit files. Change only what the assignment requires.'
+  return [
+    'You are a delegated agent with one assignment.',
+    access,
+    'Do not delegate or start other agents.',
+    'If you cannot ask the user, do not assume approval.',
+  ].join('\n')
+}
+
+function makeContext(
+  request: ChildRequest,
+  packageInfo: { readonly version: string },
+  resources: Resources,
+  invokedSkill: Pi.Skill | undefined,
+  session: Pi.AgentSession
+): ResourceContext {
+  return {
+    packageVersion: packageInfo.version,
+    cwd: request.cwd,
+    access: request.access,
+    profile: request.profile,
+    resources: resources.provenance,
+    ...(invokedSkill === undefined
+      ? {}
+      : { invokedSkill: { name: invokedSkill.name, path: invokedSkill.filePath } }),
+    tools: session.getActiveToolNames(),
+  }
+}
+
+let cachedPi: LoadedPiInfo | undefined
+
+const loadPiOnce = (
+  host: AgentHost | undefined
+): Effect.Effect<LoadedPiInfo, ChildError, FileSystem.FileSystem> => {
+  if (host?.pi !== undefined) return Effect.succeed(host.pi)
+  if (cachedPi !== undefined) return Effect.succeed(cachedPi)
+  return loadPi.pipe(
+    Effect.tap(loaded =>
+      Effect.sync(() => {
+        cachedPi = loaded
+      })
+    ),
+    Effect.mapError(toChildError)
+  )
+}
+
+const makeLazyChildWebReader = Effect.fnUntraced(function* (options: {
+  readonly dataHome: string
+  readonly browserOptions?: Omit<SessionRendererOptions, 'dataHome'>
+  readonly resolveAddress?: AddressResolver
+  readonly readerScope: Scope.Scope
+}): Effect.fn.Return<WebReader> {
+  let used = false
+  let browserUsed = false
+  const browserRenderer = yield* Effect.cached(
+    Effect.gen(function* () {
+      const { makeSessionRenderer } = yield* Effect.promise(
+        () => import('../../web/session-renderer.ts')
+      )
+      return yield* Scope.provide(options.readerScope)(
+        makeSessionRenderer({
+          ...options.browserOptions,
+          dataHome: options.dataHome,
+          ...(options.resolveAddress === undefined
+            ? {}
+            : { resolveAddress: options.resolveAddress }),
+        })
+      )
+    })
+  )
+  const reader = yield* Effect.cached(
+    Effect.gen(function* () {
+      const { makeWebReader } = yield* Effect.promise(() => import('../../web/reader.ts'))
+      return yield* Scope.provide(options.readerScope)(
+        makeWebReader({
+          renderer: {
+            render: (url, maxHtmlChars) =>
+              Effect.suspend(() => {
+                browserUsed = true
+                return Effect.flatMap(browserRenderer, active => active.render(url, maxHtmlChars))
+              }),
+            endSession: Effect.suspend(() =>
+              browserUsed
+                ? Effect.flatMap(browserRenderer, active => active.endSession)
+                : Effect.void
+            ),
+          },
+          ...(options.resolveAddress === undefined
+            ? {}
+            : { resolveAddress: options.resolveAddress }),
+        })
+      )
+    })
+  )
+  return {
+    read: (input, signal) =>
+      Effect.suspend(() => {
+        used = true
+        return Effect.flatMap(reader, active => active.read(input, signal))
+      }),
+    endSession: reason =>
+      Effect.suspend(() =>
+        used ? Effect.flatMap(reader, active => active.endSession(reason)) : Effect.void
+      ),
+  }
+})
+
+const cachedCodemodeLimits = new Map<string, Pi.ExtensionFactory>()
+
+export const acquireSession = Effect.fn('acquireSession')(function* (
+  state: ChildState,
+  request: ChildRequest,
+  options: ChildRunOptions
+) {
+  const { host, signal, checkWorkspace, logs, processes } = options
+  if (signal?.aborted) return yield* new ChildError({ message: RUN_CANCELLED })
+  const { lease, loaded, profile } = yield* Effect.all(
+    {
+      lease: acquireRuntime(request.dataHome, {
+        namespacePath: request.authorityRoot,
+        ...(host?.installationPath === undefined
+          ? {}
+          : { installationPath: host.installationPath(request) }),
+      }).pipe(Effect.mapError(toChildError)),
+      loaded: loadPiOnce(host),
+      profile:
+        host?.profile !== undefined && host.profile.name === request.profile
+          ? Effect.succeed(host.profile)
+          : loadCatalog.pipe(
+              Effect.flatMap(catalog => catalog.load(request.profile)),
+              Effect.mapError(toChildError)
+            ),
+    },
+    { concurrency: 'unbounded' }
+  )
+  const readerScope = yield* Effect.scope
+  const projectGitRoot =
+    request.workspace === undefined ? yield* gitRoot(request.cwd) : request.workspace.checkout
+  const settingsManager = yield* Effect.try({
+    try: () =>
+      loaded.api.SettingsManager.create(request.cwd, globalPiAgentDir(), {
+        projectTrusted: false,
+      }),
+    catch: toChildError,
+  })
+  const nativeWrites = makeNativeWrites({
+    runPromise: Effect.runPromise,
+    onError: message => logs?.writeStderr(`${message}\n`),
+  })
+  const resolveModelRuntime = () => {
+    if (host?.createModelRuntime !== undefined) return host.createModelRuntime(loaded, request)
+    if (host?.modelRuntime !== undefined) return Effect.succeed(host.modelRuntime)
+    return Effect.tryPromise({
+      try: () => loaded.api.ModelRuntime.create({ authPath: globalPiAuthPath() }),
+      catch: toChildError,
+    })
+  }
+  const resolveCodemodeOutputLimit = () => {
+    if (host?.codemode !== undefined) return Effect.succeed(host.codemode.codemodeOutputLimit)
+    const cachedLimit = cachedCodemodeLimits.get(loaded.packageInfo.root)
+    if (cachedLimit !== undefined) return Effect.succeed(cachedLimit)
+    return loadCodemodeOutputLimit(loaded.packageInfo.root).pipe(
+      Effect.tap(factory =>
+        Effect.sync(() => {
+          cachedCodemodeLimits.set(loaded.packageInfo.root, factory)
+        })
+      ),
+      Effect.mapError(toChildError)
+    )
+  }
+  const { resources, modelRuntime, compaction, codemodeOutputLimit, webReader } = yield* Effect.all(
+    {
+      resources: composeResources({
+        cwd: request.cwd,
+        gitRoot: projectGitRoot,
+        profile,
+      }).pipe(Effect.mapError(toChildError)),
+      modelRuntime: resolveModelRuntime(),
+      compaction: createBackgroundCompaction(loaded.api, loaded.packageInfo.root, {
+        interactive: false,
+      }).pipe(Effect.mapError(toChildError)),
+      codemodeOutputLimit: resolveCodemodeOutputLimit(),
+      webReader: makeLazyChildWebReader({
+        dataHome: request.dataHome,
+        ...(host?.browserOptions === undefined ? {} : { browserOptions: host.browserOptions }),
+        ...(host?.resolveAddress === undefined ? {} : { resolveAddress: host.resolveAddress }),
+        readerScope,
+      }),
+    },
+    { concurrency: 'unbounded' }
+  )
+  const applyShowingOutputLimit = host?.codemode?.showingOutputLimit ?? showingOutputLimit
+  if (signal?.aborted) return yield* new ChildError({ message: RUN_CANCELLED })
+  const providerExtensionsFor = host?.providerExtensions
+  const includeGitInspect = request.access === 'read-only' && projectGitRoot !== undefined
+  const services = yield* Effect.tryPromise({
+    try: () =>
+      loaded.api.createAgentSessionServices({
+        cwd: request.cwd,
+        agentDir: globalPiAgentDir(),
+        modelRuntime,
+        settingsManager,
+        resourceLoaderOptions: {
+          noExtensions: true,
+          noThemes: true,
+          noPromptTemplates: true,
+          appendSystemPrompt: [resources.guidance, childBrief(request, includeGitInspect)].filter(
+            Boolean
+          ),
+          skillsOverride: base => {
+            const prioritized = prioritizeSkills(
+              {
+                loadSkills: loaded.api.loadSkills,
+                cwd: request.cwd,
+                agentDir: globalPiAgentDir(),
+                skillPaths: resources.prioritySkillPaths,
+              },
+              base
+            )
+            return { ...prioritized, skills: assignedSkills(request, prioritized.skills) }
+          },
+          ...(providerExtensionsFor === undefined
+            ? {}
+            : {
+                extensionsOverride: base => {
+                  const extra = providerExtensionsFor(base.runtime)
+                  return extra.length === 0
+                    ? base
+                    : { ...base, extensions: [...base.extensions, ...extra] }
+                },
+              }),
+          extensionFactories: [
+            { name: BACKGROUND_COMPACTION_EXTENSION, factory: compaction.factory },
+            {
+              name: 'dev:child-workspace',
+              factory: childWorkspaceExtension(
+                request.workspace === undefined
+                  ? { kind: 'unbound', hasGit: projectGitRoot !== undefined }
+                  : { kind: 'bound', grant: request.workspace },
+                request.authorityRoot,
+                nativeWrites,
+                checkWorkspace
+              ),
+            },
+            { name: WEB_EXTENSION, factory: createWebExtension(webReader).factory },
+            {
+              name: CODEMODE_EXTENSION,
+              factory: applyShowingOutputLimit(
+                loaded.api.createCodemodeExtension({ mode: 'on', models: false })
+              ),
+            },
+            { name: 'dev:codemode-output-limit', factory: codemodeOutputLimit },
+          ],
+        },
+      }),
+    catch: toChildError,
+  })
+  if (signal?.aborted) return yield* new ChildError({ message: RUN_CANCELLED })
+  const startupErrors = services.diagnostics.filter(diagnostic => diagnostic.type === 'error')
+  if (startupErrors.length > 0)
+    return yield* new ChildError({
+      message: startupErrors.map(diagnostic => diagnostic.message).join('; '),
+    })
+  const requestedModel = request.model
+  const explicitModel =
+    requestedModel === undefined
+      ? undefined
+      : yield* Effect.try({
+          try: () => resolveExplicitModel(requestedModel, services.modelRuntime),
+          catch: toChildError,
+        })
+  const sessionManager = yield* lease
+    .creating(
+      Effect.gen(function* () {
+        const manager = yield* Effect.try({
+          try: () => loaded.api.SessionManager.create(request.cwd, request.sessionDir),
+          catch: toChildError,
+        })
+        const path = manager.getSessionFile()
+        if (path === undefined)
+          return yield* new ChildError({ message: 'Pi did not assign a history file' })
+        yield* lease.protect({ path, sessionId: manager.getSessionId() })
+        return manager
+      })
+    )
+    .pipe(Effect.mapError(toChildError))
+  const tracker = processes ?? makeChildProcessTracker()
+  let accessTools: ReturnType<typeof loaded.api.defineTool>[]
+  if (includeGitInspect) accessTools = [createReviewGitTool(request.cwd, logs, tracker)]
+  else if (request.access === 'read-only') accessTools = []
+  else
+    accessTools = [
+      loaded.api.defineTool(
+        loaded.api.createBashToolDefinition(request.cwd, {
+          operations: tracker.operations,
+          commandPrefix: settingsManager.getShellCommandPrefix(),
+        })
+      ),
+      loaded.api.defineTool(
+        loaded.api.createWriteToolDefinition(request.cwd, {
+          operations: nativeWrites.writeOperations,
+        })
+      ),
+      loaded.api.defineTool(
+        loaded.api.createEditToolDefinition(request.cwd, {
+          operations: nativeWrites.editOperations,
+        })
+      ),
+    ]
+  const customTools = accessTools
+  const readOnlyTools = includeGitInspect
+    ? READ_ONLY_CHILD_TOOLS
+    : READ_ONLY_CHILD_TOOLS.filter(name => name !== 'git_inspect')
+  const tools =
+    request.access === 'read-only'
+      ? [...readOnlyTools, READ_URL_TOOL, CODEMODE_TOOL]
+      : [`+${CODEMODE_TOOL}`]
+  const created = yield* Effect.tryPromise({
+    try: () =>
+      loaded.api.createAgentSessionFromServices({
+        services,
+        sessionManager,
+        model: explicitModel,
+        tools,
+        customTools: customTools.length === 0 ? undefined : customTools,
+      }),
+    catch: toChildError,
+  })
+  const { session } = created
+  state.session = session
+  compaction.bindSession(session)
+  const { sessionFile } = session
+  if (!sessionFile) return yield* new ChildError({ message: 'Pi did not create a history file' })
+  state.sessionFile = sessionFile
+  yield* Effect.tryPromise({
+    try: () => session.bindExtensions({ mode: 'json' }),
+    catch: toChildError,
+  })
+  const runtime = yield* Effect.try({
+    try: () =>
+      new loaded.api.AgentSessionRuntime(session, services, async () => {
+        throw new Error('Delegated agents cannot replace their conversation')
+      }),
+    catch: toChildError,
+  })
+  state.runtime = runtime
+  fenceRuntimeDisposal(runtime)
+  const { model } = session
+  if (!model) return yield* new ChildError({ message: 'Pi did not select a model for this run' })
+  const modelText = modelReference(model)
+  state.model = modelText
+  const initialEffort = session.thinkingLevel
+  state.effort = initialEffort
+  if (request.effort !== undefined) {
+    const effort = session.getAvailableThinkingLevels().find(level => level === request.effort)
+    if (effort === undefined)
+      return yield* new ChildError({
+        message: `Unsupported effort "${request.effort}" for ${modelText}`,
+      })
+    session.setThinkingLevel(effort)
+    state.effort = session.thinkingLevel
+  }
+  const initialPrompt = yield* resolveInitialPrompt(session, request.skill, request.prompt)
+  const resourceContext = makeContext(
+    request,
+    loaded.packageInfo,
+    resources,
+    initialPrompt.skill,
+    session
+  )
+  return {
+    session,
+    runtime,
+    initialPrompt,
+    resourceContext,
+    modelText,
+    initialEffort,
+    sessionFile,
+  }
+})
