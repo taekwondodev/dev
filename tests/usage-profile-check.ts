@@ -928,17 +928,17 @@ const edgesHome = join(root, 'edges')
 }
 
 const DEV_TEXTS = [
-  ['src/workspace/host.ts', ['`The call did not run: ', '`'], 'edit', 'blocked'],
-  ['src/workspace/host.ts', ['`', ' did not run: ', '`'], 'write', 'blocked'],
+  ['src/workspace/host-admission.ts', ['`The call did not run: ', '`'], 'edit', 'blocked'],
+  ['src/workspace/host-admission.ts', ['`', ' did not run: ', '`'], 'write', 'blocked'],
   [
-    'src/workspace/host.ts',
+    'src/workspace/host-admission.ts',
     ['`', ' did not run. Dev has not verified what this tool can do to project files.`'],
     'extension_tool',
     'blocked',
   ],
   ['src/work/child-workspace.ts', ["'This agent has read-only access'"], 'bash', 'blocked'],
   [
-    'src/workspace/host.ts',
+    'src/workspace/host-admission.ts',
     [
       "'The question about the paused task in this checkout was dismissed, so the operation was not executed and nothing changed. The next write asks again.'",
     ],
@@ -946,7 +946,7 @@ const DEV_TEXTS = [
     'blocked',
   ],
   [
-    'src/workspace/host.ts',
+    'src/workspace/host-admission.ts',
     ["'Dev must switch checkouts first; the command did not run.'"],
     'bash',
     'blocked',
