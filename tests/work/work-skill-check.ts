@@ -353,7 +353,7 @@ try {
           assert.equal(first.view.model, 'ext-fixture/ext-model')
           assert.equal(
             first.text,
-            `EXTENSION-MODEL context-tools=${expectedTools} after-widening=${expectedTools}`
+            `EXTENSION-MODEL context-tools=codemode after-widening=${expectedTools}`
           )
           assert.deepEqual(
             first.view.resources?.tools.toSorted(),
@@ -432,7 +432,7 @@ try {
           assertStatus(second.view, 'completed')
           assert.equal(
             second.text,
-            `EXTENSION-MODEL context-tools=${expectedTools} after-widening=${expectedTools}`
+            `EXTENSION-MODEL context-tools=codemode after-widening=${expectedTools}`
           )
           assert.equal(
             (globals[cleanedKey] as ReadonlySet<string>).size,

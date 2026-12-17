@@ -543,7 +543,10 @@ export const acquireSession = Effect.fn('acquireSession')(function* (
             {
               name: CODEMODE_EXTENSION,
               factory: applyShowingOutputLimit(
-                loaded.api.createCodemodeExtension({ mode: 'on', models: false })
+                loaded.api.createCodemodeExtension({
+                  mode: request.access === 'read-only' ? 'only' : 'on',
+                  models: false,
+                })
               ),
             },
             { name: 'dev:codemode-output-limit', factory: codemodeOutputLimit },

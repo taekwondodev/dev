@@ -178,6 +178,11 @@ export const declaredDescriptions = (context: Parameters<StreamSimple>[1], name:
       : []
   )
 
+export const declaredToolNames = (context: Parameters<StreamSimple>[1]) =>
+  context.messages.flatMap(message =>
+    message.role === 'system' ? (message.toolsAdded ?? []).map(tool => tool.name) : []
+  )
+
 export const replay =
   (next: () => ScriptedContent, delayMs = 10) =>
   (parts: ScriptedStreamParts): StreamSimple =>

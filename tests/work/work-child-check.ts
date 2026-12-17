@@ -227,6 +227,23 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
         }
         assert.match(reader.text, /"write":"[^"]*not available|"write":"[^"]*Error/)
         assert.match(reader.text, /"shell":"[^"]*not available|"shell":"[^"]*Error/)
+        const declaredFor = (attemptId: string): readonly string[] =>
+          fixture
+            .modelCalls()
+            .filter(call => call.startsWith(`tools:${attemptId}:`))
+            .map(call => call.slice(`tools:${attemptId}:`.length))
+        const readerDeclared = declaredFor(reader.view.id)
+        assert.ok(readerDeclared.length > 0)
+        for (const tools of readerDeclared)
+          assert.equal(tools, 'codemode', 'read-only child declares only codemode to the model')
+        const writerDeclared = declaredFor(writer.view.id)
+        assert.ok(writerDeclared.length > 0)
+        for (const tools of writerDeclared)
+          assert.deepEqual(
+            tools.split(','),
+            ['bash', 'codemode', 'edit', 'read', 'read_url', 'write'],
+            'write child keeps direct tools declared alongside codemode'
+          )
         assert.ok(!existsSync(join(fixture.repository, 'from-script.txt')))
         assert.equal(
           served.filter(url => url === '/guide.md').length,
