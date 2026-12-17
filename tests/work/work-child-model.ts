@@ -9,6 +9,7 @@ import { ChildError, type AgentHost } from '../../src/work/pi-child.ts'
 import { WebNetworkError } from '../../src/web/network.ts'
 import {
   declaredDescriptions,
+  declaredToolNames,
   emitReply,
   makeOfflineModel,
   type ScriptedContent,
@@ -115,6 +116,8 @@ const scriptedStream = (dataHome: string, calls: string, attemptId: string) => {
           /an optional first line `(\/\/ @options: [^`]+)`/.exec(description)?.[1] ?? []
       )
       appendFileSync(calls, `options:${attemptId}:${examples.join('|')}\n`)
+      const declared = declaredToolNames(context).toSorted().join(',')
+      appendFileSync(calls, `tools:${attemptId}:${declared}\n`)
       assignment ??= first
       const script = directive(assignment, SCRIPT_MARKER)
       const step = (script === undefined ? [] : decodeScript(script))[turn++]
