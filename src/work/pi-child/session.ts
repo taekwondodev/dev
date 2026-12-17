@@ -24,7 +24,6 @@ import {
   fenceRuntimeDisposal,
 } from '../../compaction/index.ts'
 import {
-  CHILD_CODEMODE_OUTPUT_TOKENS,
   loadCodemodeOutputLimit,
   showingOutputLimit,
 } from '../../launcher/codemode-output-limit.ts'
@@ -457,7 +456,7 @@ export const acquireSession = Effect.fn('acquireSession')(function* (
     if (host?.codemode !== undefined) return Effect.succeed(host.codemode.codemodeOutputLimit)
     const cachedLimit = cachedCodemodeLimits.get(loaded.packageInfo.root)
     if (cachedLimit !== undefined) return Effect.succeed(cachedLimit)
-    return loadCodemodeOutputLimit(loaded.packageInfo.root, CHILD_CODEMODE_OUTPUT_TOKENS).pipe(
+    return loadCodemodeOutputLimit(loaded.packageInfo.root).pipe(
       Effect.tap(factory =>
         Effect.sync(() => {
           cachedCodemodeLimits.set(loaded.packageInfo.root, factory)
@@ -487,9 +486,7 @@ export const acquireSession = Effect.fn('acquireSession')(function* (
     },
     { concurrency: 'unbounded' }
   )
-  const applyShowingOutputLimit =
-    host?.codemode?.showingOutputLimit ??
-    (codemode => showingOutputLimit(codemode, CHILD_CODEMODE_OUTPUT_TOKENS))
+  const applyShowingOutputLimit = host?.codemode?.showingOutputLimit ?? showingOutputLimit
   if (signal?.aborted) return yield* new ChildError({ message: RUN_CANCELLED })
   const providerExtensionsFor = host?.providerExtensions
   const includeGitInspect = request.access === 'read-only' && projectGitRoot !== undefined

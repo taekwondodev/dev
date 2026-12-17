@@ -1669,7 +1669,8 @@ try {
         pagination: 1,
         disjoint: 0,
         overlap: 4,
-        unknown: 1,
+        image: 1,
+        unknown: 0,
       })
       assert.deepEqual(summary.reads.overlap, {
         identical: 3,
@@ -1682,7 +1683,8 @@ try {
       })
       assert.equal(summary.reads.calls, 13)
       assert.equal(summary.reads.failed, 1)
-      assert.equal(summary.reads.unknownCoverage, 1)
+      assert.equal(summary.reads.images, 1)
+      assert.equal(summary.reads.unknownCoverage, 0)
       assert.deepEqual(summary.reads.truncation, { lines: 0, bytes: 1, firstLine: 0 })
       assert.equal(summary.reads.limited, 8)
       assert.deepEqual(summary.reads.crossAgent, { paths: 1, reads: 8 })
@@ -1721,7 +1723,7 @@ try {
         },
       ])
       assert.deepEqual(summary.drilldowns.readCoverage, {
-        unknown: { total: 1, refs: ['sessions/lead.jsonl#res-r8'] },
+        unknown: { total: 0, refs: [] },
         failed: { total: 1, refs: ['sessions/lead.jsonl#res-r10'] },
       })
 
@@ -2608,6 +2610,7 @@ try {
       assert.deepEqual(
         {
           calls: summary.reads.calls,
+          images: summary.reads.images,
           unknownCoverage: summary.reads.unknownCoverage,
           relations: summary.reads.relations,
           overlap: summary.reads.overlap,
@@ -2616,8 +2619,9 @@ try {
         },
         {
           calls: 12,
+          images: 0,
           unknownCoverage: 2,
-          relations: { first: 4, pagination: 2, disjoint: 0, overlap: 2, unknown: 4 },
+          relations: { first: 4, pagination: 2, disjoint: 0, overlap: 2, image: 0, unknown: 4 },
           overlap: {
             identical: 2,
             changed: 0,

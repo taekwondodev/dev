@@ -25,8 +25,18 @@ import {
 export const isVirtualModel = (model: { readonly api: string }): boolean =>
   model.api === PI_VIRTUAL_MODEL_API
 const ADVANCE_TOKENS = 16384
+const MAX_BACKGROUND_COMPACTION_WINDOW = 300_000
 export const advanceWindow = (threshold: number): number =>
   Math.min(ADVANCE_TOKENS, Math.floor(threshold / 2))
+
+export const compactionThreshold = (
+  window: number,
+  reserveTokens: number
+): { readonly effective: number; readonly native: number } => {
+  const native = window - reserveTokens
+  const ceiling = MAX_BACKGROUND_COMPACTION_WINDOW - Math.min(reserveTokens, ADVANCE_TOKENS)
+  return { effective: Math.min(native, ceiling), native }
+}
 
 const NON_PROJECTED_ENTRY_TYPES = new Set([
   'model_change',
@@ -229,11 +239,14 @@ const shouldSchedule = (active: AgentSession, api: PiApi, phase: DormantPhase): 
   const window = isVirtualModel(model)
     ? (active.getContextUsage()?.contextWindow ?? model.contextWindow)
     : model.contextWindow
-  const threshold = window - settings.reserveTokens
+  const { effective: threshold, native: nativeThreshold } = compactionThreshold(
+    window,
+    settings.reserveTokens
+  )
   const quickTokens = fastProjectedTokens(active, api)
   return (
     quickTokens === undefined ||
-    (quickTokens > threshold - advanceWindow(threshold) && quickTokens <= threshold)
+    (quickTokens > threshold - advanceWindow(threshold) && quickTokens <= nativeThreshold)
   )
 }
 

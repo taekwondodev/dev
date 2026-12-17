@@ -174,13 +174,16 @@ try { await tools.rogue({}); rogueOutcome = 'ran' } catch (error) { rogueOutcome
 return { read, page, rogueOutcome, models: typeof models }
 `
 const largeOutputScript =
-  "text('HEAD-MARK' + 'a'.repeat(30000) + 'LEAD-MIDDLE' + 'b'.repeat(30000) + 'TAIL-MARK')"
+  "text('HEAD-MARK' + 'a'.repeat(22000) + 'LEAD-MIDDLE' + 'b'.repeat(22000) + 'TAIL-MARK')"
+const cutOutputScript =
+  "text('HEAD-MARK' + 'a'.repeat(30000) + 'LEAD-CUT' + 'b'.repeat(30000) + 'TAIL-MARK')"
 const script = scripted([
   [toolCall('direct-read', 'read', { path: 'AGENTS.md' })],
   [toolCall('direct', 'read_url', { url })],
   [toolCall('scripted', 'codemode', { code: codemodeScript })],
   [toolCall('rogue-direct', 'rogue', {})],
   [toolCall('lead-limit', 'codemode', { code: largeOutputScript })],
+  [toolCall('lead-cut', 'codemode', { code: cutOutputScript })],
   [{ type: 'text', text: 'done' }],
   [toolCall('rendered', 'read_url', { url: appUrl })],
   [{ type: 'text', text: 'done' }],
@@ -360,12 +363,12 @@ try {
     assert.ok(script.calls() >= 5, 'the model was asked again after the refusal')
   })
   await claim(
-    "a lead script without its own options returns output above Pi's 10,000-token default whole, and every request shows 25000 in the options example of the codemode description",
+    "a lead script without its own options returns output between Pi's 10,000-token default and 12,000 tokens whole, cuts output above 12,000 tokens, and every request shows 12000 in the options example of the codemode description",
     () => {
       assert.ok(codemodeDescriptions.length >= 5)
       for (const description of codemodeDescriptions) {
         assert.ok(
-          description.includes('// @options: {"max_output_tokens": 25000, "timeout_ms": 60000}'),
+          description.includes('// @options: {"max_output_tokens": 12000, "timeout_ms": 60000}'),
           description.slice(0, 900)
         )
         assert.doesNotMatch(description, /max_output_tokens": 10000/)
@@ -374,6 +377,10 @@ try {
       assert.equal(result.isError, false, result.text.slice(0, 400))
       assert.match(result.text, /HEAD-MARKa+LEAD-MIDDLEb+TAIL-MARK/)
       assert.doesNotMatch(result.text, /truncated output/)
+      const cut = sessionResult('lead-cut')
+      assert.equal(cut.isError, false, cut.text.slice(0, 400))
+      assert.match(cut.text, /truncated output/)
+      assert.doesNotMatch(cut.text, /LEAD-CUT/)
     }
   )
   if (chrome !== undefined) {

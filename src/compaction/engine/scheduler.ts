@@ -28,6 +28,7 @@ import {
 } from '../observation.ts'
 import {
   advanceWindow,
+  compactionThreshold,
   fastProjectedTokens,
   isVirtualModel,
   type DormantPhase,
@@ -341,11 +342,14 @@ export const createCompactionRuntime = ({
     const window = isVirtual
       ? (active.getContextUsage()?.contextWindow ?? model.contextWindow)
       : model.contextWindow
-    const threshold = window - settings.reserveTokens
+    const { effective: threshold, native: nativeThreshold } = compactionThreshold(
+      window,
+      settings.reserveTokens
+    )
     const quickTokens = fastProjectedTokens(active, api)
     if (
       quickTokens !== undefined &&
-      (quickTokens <= threshold - advanceWindow(threshold) || quickTokens > threshold)
+      (quickTokens <= threshold - advanceWindow(threshold) || quickTokens > nativeThreshold)
     )
       return
     const native = loadedNative
@@ -357,7 +361,7 @@ export const createCompactionRuntime = ({
     const branch = active.sessionManager.getBranch()
     const projection = active.sessionManager.buildSessionProjection()
     const tokens = quickTokens ?? native.estimateProjectedContextTokens(projection, branch).tokens
-    if (tokens <= threshold - advanceWindow(threshold) || tokens > threshold) return
+    if (tokens <= threshold - advanceWindow(threshold) || tokens > nativeThreshold) return
     const projected = fingerprint(projection.entries)
     const attempt: AttemptSignature = {
       provider: model.provider,

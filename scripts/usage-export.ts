@@ -237,6 +237,7 @@ export type Tools = typeof Tools.Type
 export const Reads = Schema.Struct({
   calls: Count,
   failed: Count,
+  images: Count,
   unknownCoverage: Count,
   bytes: Count,
   relations: Schema.Struct({
@@ -244,6 +245,7 @@ export const Reads = Schema.Struct({
     pagination: Count,
     disjoint: Count,
     overlap: Count,
+    image: Count,
     unknown: Count,
   }),
   overlap: Schema.Struct({

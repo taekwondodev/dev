@@ -430,7 +430,7 @@ const createRuntime = Effect.fnUntraced(function* (
     },
     { concurrency: 'unbounded' }
   )
-  const { compaction, codemodeOutputLimit, childCodemodeOutputLimit } = yield* Effect.all(
+  const { compaction, codemodeOutputLimit } = yield* Effect.all(
     {
       compaction: sessionModules
         .createBackgroundCompaction(api, packageRoot, {
@@ -441,11 +441,6 @@ const createRuntime = Effect.fnUntraced(function* (
         ),
       codemodeOutputLimit: sessionModules
         .loadCodemodeOutputLimit(packageRoot)
-        .pipe(
-          Effect.mapError(error => toLauncherError(error, 'Cannot load the codemode output limit'))
-        ),
-      childCodemodeOutputLimit: sessionModules
-        .loadCodemodeOutputLimit(packageRoot, sessionModules.CHILD_CODEMODE_OUTPUT_TOKENS)
         .pipe(
           Effect.mapError(error => toLauncherError(error, 'Cannot load the codemode output limit'))
         ),
@@ -466,12 +461,8 @@ const createRuntime = Effect.fnUntraced(function* (
         modelRuntime,
         profile,
         codemode: {
-          showingOutputLimit: codemode =>
-            sessionModules.showingOutputLimit(
-              codemode,
-              sessionModules.CHILD_CODEMODE_OUTPUT_TOKENS
-            ),
-          codemodeOutputLimit: childCodemodeOutputLimit,
+          showingOutputLimit: sessionModules.showingOutputLimit,
+          codemodeOutputLimit,
         },
         providerExtensions: childRuntime =>
           sessionServices === undefined

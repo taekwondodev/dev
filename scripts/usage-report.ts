@@ -250,17 +250,21 @@ const readsSummary = (reads: readonly ReadFact[]): Reads => {
   const shared = Object.values(Arr.groupBy(absolute, read => read.path)).filter(
     group => new Set(group.map(read => read.session)).size > 1
   )
+  const images = Arr.countBy(returned, read => read.coverage === 'image')
+  const unknownCoverage = Arr.countBy(returned, read => read.coverage === 'unknown')
   return {
     calls: reads.length,
     failed: reads.length - returned.length,
-    unknownCoverage: Arr.countBy(returned, read => read.coverage === 'unknown'),
+    images,
+    unknownCoverage,
     bytes: Num.sumAll(returned.map(read => read.bytes)),
     relations: {
       first: relation('first'),
       pagination: relation('pagination'),
       disjoint: relation('disjoint'),
       overlap: relation('overlap'),
-      unknown: relation('unknown') + Arr.countBy(returned, read => read.coverage === 'unknown'),
+      image: images,
+      unknown: relation('unknown') + unknownCoverage,
     },
     overlap: {
       identical: Arr.countBy(overlaps, overlap => overlap.identical),

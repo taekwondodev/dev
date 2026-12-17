@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type * as Pi from '@earendil-works/pi-coding-agent'
 import {
-  CHILD_CODEMODE_OUTPUT_TOKENS,
   CODEMODE_OUTPUT_TOKENS,
   type ParseCodemodeSource,
   showingOutputLimit,
@@ -35,11 +34,12 @@ const rejected = (source: string): boolean => {
 await claim(
   'a script without an options line gets one with the limit, before its unchanged code',
   () => {
+    assert.equal(CODEMODE_OUTPUT_TOKENS, 12_000)
     const rewritten = limited(BODY)
     assert.equal(rewritten, `// @options: {"max_output_tokens":${CODEMODE_OUTPUT_TOKENS}}\n${BODY}`)
     assert.deepEqual(parseCodemodeSource(rewritten), {
       code: `\n${BODY}`,
-      options: { maxOutputTokens: 25_000 },
+      options: { maxOutputTokens: 12_000 },
     })
   }
 )
@@ -50,14 +50,14 @@ await claim('a script that declares only a timeout keeps it and gets the limit a
     '  // @options:{"timeout_ms":60000}\r',
   ]) {
     const rewritten = limited(`${line}\n${BODY}`)
-    assert.equal(rewritten, `// @options: {"timeout_ms":60000,"max_output_tokens":25000}\n${BODY}`)
+    assert.equal(rewritten, `// @options: {"timeout_ms":60000,"max_output_tokens":12000}\n${BODY}`)
     assert.deepEqual(parseCodemodeSource(rewritten), {
       code: `\n${BODY}`,
-      options: { maxOutputTokens: 25_000, timeoutMs: 60_000 },
+      options: { maxOutputTokens: 12_000, timeoutMs: 60_000 },
     })
   }
   const empty = `// @options: {}\n${BODY}`
-  assert.equal(limited(empty), `// @options: {"max_output_tokens":25000}\n${BODY}`)
+  assert.equal(limited(empty), `// @options: {"max_output_tokens":12000}\n${BODY}`)
 })
 
 await claim(
@@ -236,43 +236,8 @@ await claim(
 )
 
 await claim(
-  'child sessions use CHILD_CODEMODE_OUTPUT_TOKENS by default, honor explicit script overrides, and include filtering guidance in childBrief',
-  async () => {
-    assert.equal(CHILD_CODEMODE_OUTPUT_TOKENS, 12_000)
-    const childRewritten = withOutputLimit(parseCodemodeSource, BODY, CHILD_CODEMODE_OUTPUT_TOKENS)
-    assert.equal(
-      childRewritten,
-      `// @options: {"max_output_tokens":${CHILD_CODEMODE_OUTPUT_TOKENS}}\n${BODY}`
-    )
-    assert.deepEqual(parseCodemodeSource(childRewritten), {
-      code: `\n${BODY}`,
-      options: { maxOutputTokens: CHILD_CODEMODE_OUTPUT_TOKENS },
-    })
-    const explicit = `// @options: {"max_output_tokens": 30000}\n${BODY}`
-    assert.equal(
-      withOutputLimit(parseCodemodeSource, explicit, CHILD_CODEMODE_OUTPUT_TOKENS),
-      explicit
-    )
-
-    const registered: Pi.ToolDefinition[] = []
-    await showingOutputLimit(
-      pi.createCodemodeExtension({ mode: 'on' }),
-      CHILD_CODEMODE_OUTPUT_TOKENS
-    )({
-      registerTool: (tool: Pi.ToolDefinition) => {
-        registered.push(tool)
-      },
-      on: () => undefined,
-    } as unknown as Pi.ExtensionAPI)
-    const codemode = registered.find(tool => tool.name === 'codemode')
-    assert.ok(codemode !== undefined, 'child codemode tool was not registered')
-    assert.ok(
-      codemode.description.includes(
-        `// @options: {"max_output_tokens": ${CHILD_CODEMODE_OUTPUT_TOKENS}, "timeout_ms": 60000}`
-      ),
-      codemode.description
-    )
-
+  'childBrief keeps codemode filtering guidance aligned with the shared 12,000-token limit',
+  () => {
     assert.match(childBrief({ access: 'read-only' }), /Filter or slice inside codemode scripts/)
     assert.match(childBrief({ access: 'write' }), /Filter or slice inside codemode scripts/)
   }

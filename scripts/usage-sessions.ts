@@ -280,7 +280,10 @@ type NestedCalls =
       readonly calls: readonly NestedCall[]
     }
 
-export type Block = { readonly type: 'text'; readonly text: string } | { readonly type: 'other' }
+export type Block =
+  | { readonly type: 'text'; readonly text: string }
+  | { readonly type: 'image' }
+  | { readonly type: 'other' }
 
 type CwdRecord =
   | { readonly kind: 'unstated' }
@@ -559,7 +562,8 @@ const resultPayload = (value: unknown): Payload | undefined =>
         isError: message.isError,
         blocks: message.content.map(block =>
           Option.match(decodeText(block), {
-            onNone: (): Block => ({ type: 'other' }),
+            onNone: (): Block =>
+              Option.isSome(decodeImage(block)) ? { type: 'image' } : { type: 'other' },
             onSome: ({ text }): Block => ({ type: 'text', text }),
           })
         ),

@@ -274,7 +274,7 @@ type ReadRelation =
 
 export type ReadFact = Located & { readonly bytes: number } & (
     | {
-        readonly coverage: 'failed' | 'unknown'
+        readonly coverage: 'failed' | 'image' | 'unknown'
         readonly file: ReadFile | undefined
         readonly requested: RequestedRange | undefined
       }
@@ -571,7 +571,7 @@ const IMAGE_NOTE = 'Read image file ['
 const DEV_ANNOTATION = '[dev workspace] '
 
 type Coverage =
-  | { readonly coverage: 'failed' | 'unknown' }
+  | { readonly coverage: 'failed' | 'image' | 'unknown' }
   | {
       readonly coverage: 'text'
       readonly returned: Range
@@ -633,9 +633,19 @@ const textCoverage = (
   return known(text, { start, end: start + text.split('\n').length - 1 }, 'complete')
 }
 
+const isImageRead = (first: Block | undefined, rest: readonly Block[]): boolean =>
+  first?.type === 'text' &&
+  first.text.startsWith(IMAGE_NOTE) &&
+  rest.some(block => block.type === 'image') &&
+  rest.every(
+    block =>
+      block.type === 'image' || (block.type === 'text' && block.text.startsWith(DEV_ANNOTATION))
+  )
+
 const readCoverage = (requested: RequestedRange | undefined, result: ResultEntry): Coverage => {
   if (result.isError) return { coverage: 'failed' }
   const [first, ...annotations] = result.blocks
+  if (isImageRead(first, annotations)) return { coverage: 'image' }
   if (
     requested === undefined ||
     first?.type !== 'text' ||
@@ -776,7 +786,10 @@ const readsOf = (
     return [
       {
         ...base,
-        coverage: coverage.coverage === 'failed' ? 'failed' : 'unknown',
+        coverage:
+          coverage.coverage === 'failed' || coverage.coverage === 'image'
+            ? coverage.coverage
+            : 'unknown',
         file,
         requested,
       },

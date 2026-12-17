@@ -12,6 +12,7 @@ Scripts and check suites live in [package.json](../package.json) and [run-checks
 ## Verification caveats
 
 - On macOS, `tests/run-checks.ts` points `TMPDIR` at a RAM disk for speed; checks prove behavior, not power-loss durability.
+- `npm run lint` already runs `tsc --noEmit` (`typecheck`), and `npm run check` already includes both `lint` and `format:check`; do not chain them sequentially.
 - Set `DEV_NO_LINT_CACHE=1` to bypass the native Clang lint cache.
 - `workspace:github` is the only suite hitting an external service (read-only GitHub PR readback; run with `node tests/run-checks.ts --all`). `web:check` skips browser claims when Chrome is absent.
 - Run a single PTY probe with `python3 tests/workspace/run-workspace-pty-probes.py <name>` (`--list` shows names).

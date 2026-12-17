@@ -12,25 +12,20 @@ import type { PiError } from '../core/pi-runtime.ts'
 
 export type { ParseCodemodeSource } from '../core/pi-internals.ts'
 
-export const CODEMODE_OUTPUT_TOKENS = 25_000
-export const CHILD_CODEMODE_OUTPUT_TOKENS = 12_000
+export const CODEMODE_OUTPUT_TOKENS = 12_000
 
-export const withOutputLimit = (
-  parse: ParseCodemodeSource,
-  source: string,
-  maxOutputTokens = CODEMODE_OUTPUT_TOKENS
-): string => {
+export const withOutputLimit = (parse: ParseCodemodeSource, source: string): string => {
   let parsed: ParsedCodemodeSource
   try {
     parsed = parse(source)
   } catch {
     return source
   }
-  const { maxOutputTokens: declared, timeoutMs } = parsed.options
-  if (declared !== undefined) return source
+  const { maxOutputTokens, timeoutMs } = parsed.options
+  if (maxOutputTokens !== undefined) return source
   const options = JSON.stringify({
     ...(timeoutMs === undefined ? {} : { timeout_ms: timeoutMs }),
-    max_output_tokens: maxOutputTokens,
+    max_output_tokens: CODEMODE_OUTPUT_TOKENS,
   })
   const line = `// @options: ${options}`
   return parsed.code === source ? `${line}\n${source}` : `${line}${parsed.code}`
@@ -38,18 +33,18 @@ export const withOutputLimit = (
 
 const PI_EXAMPLE = '"max_output_tokens": 10000'
 
-const withLimitExample = (description: string, maxOutputTokens: number): string =>
-  description.replace(PI_EXAMPLE, `"max_output_tokens": ${maxOutputTokens}`)
+const withLimitExample = (description: string): string =>
+  description.replace(PI_EXAMPLE, `"max_output_tokens": ${CODEMODE_OUTPUT_TOKENS}`)
 
 export const showingOutputLimit =
-  (codemode: Pi.ExtensionFactory, maxOutputTokens = CODEMODE_OUTPUT_TOKENS): Pi.ExtensionFactory =>
+  (codemode: Pi.ExtensionFactory): Pi.ExtensionFactory =>
   pi =>
     codemode({
       ...pi,
       registerTool: tool =>
         pi.registerTool(
           tool.name === CODEMODE_TOOL
-            ? { ...tool, description: withLimitExample(tool.description, maxOutputTokens) }
+            ? { ...tool, description: withLimitExample(tool.description) }
             : tool
         ),
     })
@@ -119,8 +114,7 @@ const savedOutputPath = (details: unknown): string | undefined =>
     : undefined
 
 export const loadCodemodeOutputLimit = (
-  packageRoot: string,
-  maxOutputTokens = CODEMODE_OUTPUT_TOKENS
+  packageRoot: string
 ): Effect.Effect<Pi.ExtensionFactory, PiError> => {
   let loadedParser: ParseCodemodeSource | undefined = getCachedPiCodemodeParser(packageRoot)
   const factory: Pi.ExtensionFactory = pi => {
@@ -130,12 +124,12 @@ export const loadCodemodeOutputLimit = (
       const { code } = event.input
       if (!isIntegratedCodemode(tool) || typeof code !== 'string') return undefined
       if (loadedParser !== undefined) {
-        event.input.code = withOutputLimit(loadedParser, code, maxOutputTokens)
+        event.input.code = withOutputLimit(loadedParser, code)
         return undefined
       }
       return loadPiCodemodeParser(packageRoot).then(parseCodemodeSource => {
         loadedParser = parseCodemodeSource
-        event.input.code = withOutputLimit(parseCodemodeSource, code, maxOutputTokens)
+        event.input.code = withOutputLimit(parseCodemodeSource, code)
         return undefined
       })
     })

@@ -5,38 +5,38 @@
   },
   "undecodableLinesInDataHome": 0,
   "sample": {
-    "leadSessions": 210,
-    "childSessions": 87,
-    "requests": 11553,
-    "toolCalls": 11429,
+    "leadSessions": 212,
+    "childSessions": 90,
+    "requests": 11722,
+    "toolCalls": 11605,
     "firstDate": "2026-11-20",
-    "lastDate": "2026-12-16"
+    "lastDate": "2026-12-17"
   },
   "usage": {
     "total": {
-      "entries": 11558,
+      "entries": 11727,
       "unknown": 30,
-      "input": 12037430,
-      "output": 8731213,
-      "reasoning": 3770149,
-      "reasoningEntries": 11507,
-      "cacheRead": 1119502463,
+      "input": 13429614,
+      "output": 8937593,
+      "reasoning": 3884447,
+      "reasoningEntries": 11674,
+      "cacheRead": 1154936952,
       "cacheWrite": 21410358,
-      "uncached": 33447788,
-      "cacheReadShare": 0.9709893918050763
+      "uncached": 34839972,
+      "cacheReadShare": 0.9707172232901703
     },
     "bySource": {
       "assistant": {
-        "entries": 11553,
+        "entries": 11722,
         "unknown": 0,
-        "input": 12037426,
-        "output": 8724859,
-        "reasoning": 3769770,
-        "reasoningEntries": 11505,
-        "cacheRead": 1119502463,
+        "input": 13429610,
+        "output": 8931239,
+        "reasoning": 3884068,
+        "reasoningEntries": 11672,
+        "cacheRead": 1154936952,
         "cacheWrite": 21306116,
-        "uncached": 33343542,
-        "cacheReadShare": 0.971077193436603
+        "uncached": 34735726,
+        "cacheReadShare": 0.9708022831469951
       },
       "tool": {
         "entries": 0,
@@ -89,42 +89,42 @@
     },
     "requests": {
       "first": {
-        "entries": 297,
+        "entries": 302,
         "unknown": 0,
-        "input": 502806,
-        "output": 77772,
-        "reasoning": 24243,
-        "reasoningEntries": 290,
+        "input": 532009,
+        "output": 79503,
+        "reasoning": 25025,
+        "reasoningEntries": 295,
         "cacheRead": 765942,
         "cacheWrite": 2031456,
-        "uncached": 2534262,
-        "cacheReadShare": 0.2320892890257693
+        "uncached": 2563465,
+        "cacheReadShare": 0.23005358011201393
       },
       "later": {
-        "entries": 11256,
+        "entries": 11420,
         "unknown": 0,
-        "input": 11534620,
-        "output": 8647087,
-        "reasoning": 3745527,
-        "reasoningEntries": 11215,
-        "cacheRead": 1118736521,
+        "input": 12897601,
+        "output": 8851736,
+        "reasoning": 3859043,
+        "reasoningEntries": 11377,
+        "cacheRead": 1154171010,
         "cacheWrite": 19274660,
-        "uncached": 30809280,
-        "cacheReadShare": 0.9731987364285976
+        "uncached": 32172261,
+        "cacheReadShare": 0.9728811535527309
       }
     },
     "byRole": {
       "lead": {
-        "entries": 10149,
+        "entries": 10260,
         "unknown": 30,
-        "input": 5222024,
-        "output": 7602641,
-        "reasoning": 3228902,
-        "reasoningEntries": 10100,
-        "cacheRead": 1023759546,
+        "input": 6221939,
+        "output": 7739954,
+        "reasoning": 3287040,
+        "reasoningEntries": 10209,
+        "cacheRead": 1054666181,
         "cacheWrite": 20876151,
-        "uncached": 26098175,
-        "cacheReadShare": 0.9751412267796238
+        "uncached": 27098090,
+        "cacheReadShare": 0.974950097053076
       },
       "coordinator": {
         "entries": 0,
@@ -151,16 +151,16 @@
         "cacheReadShare": null
       },
       "child": {
-        "entries": 1409,
+        "entries": 1467,
         "unknown": 0,
-        "input": 6815406,
-        "output": 1128572,
-        "reasoning": 541247,
-        "reasoningEntries": 1407,
-        "cacheRead": 95742917,
+        "input": 7207675,
+        "output": 1197639,
+        "reasoning": 597407,
+        "reasoningEntries": 1465,
+        "cacheRead": 100270771,
         "cacheWrite": 534207,
-        "uncached": 7349613,
-        "cacheReadShare": 0.9287085785943948
+        "uncached": 7741882,
+        "cacheReadShare": 0.9283243047460374
       },
       "unattributed": {
         "entries": 0,
@@ -179,16 +179,16 @@
       {
         "effort": "high",
         "tokens": {
-          "entries": 11491,
+          "entries": 11660,
           "unknown": 0,
-          "input": 12023056,
-          "output": 8694297,
-          "reasoning": 3757033,
-          "reasoningEntries": 11444,
-          "cacheRead": 1114850189,
+          "input": 13415240,
+          "output": 8900677,
+          "reasoning": 3871331,
+          "reasoningEntries": 11611,
+          "cacheRead": 1150284678,
           "cacheWrite": 21163418,
-          "uncached": 33186474,
-          "cacheReadShare": 0.9710928447935813
+          "uncached": 34578658,
+          "cacheReadShare": 0.9708163321883732
         }
       },
       {
@@ -224,75 +224,75 @@
     ]
   },
   "attribution": {
-    "entries": 11588,
+    "entries": 11757,
     "modelUnrecorded": 33,
     "effortUnrecorded": 35,
-    "childSessions": 87,
+    "childSessions": 90,
     "unattributedChildSessions": 0
   },
   "tools": {
-    "invocations": 11429,
-    "matched": 11423,
+    "invocations": 11605,
+    "matched": 11599,
     "unmatchedCalls": 6,
     "interruptedUnmatched": 5,
     "unmatchedResults": 0,
     "outcomes": {
-      "returned": 10939,
-      "invocation": 38,
-      "execution": 401,
+      "returned": 11105,
+      "invocation": 40,
+      "execution": 409,
       "blocked": 24,
       "cancelled": 13,
       "unclassified": 8,
       "unmatched": 6
     },
     "candidateSequences": {
-      "repeatedErrors": 56,
-      "recoveries": 388
+      "repeatedErrors": 60,
+      "recoveries": 394
     },
     "byTool": [
       {
         "tool": "codemode",
-        "invocations": 1537,
+        "invocations": 1626,
         "outcomes": {
-          "returned": 1496,
+          "returned": 1584,
           "invocation": 0,
-          "execution": 34,
+          "execution": 35,
           "blocked": 0,
           "cancelled": 4,
           "unclassified": 0,
           "unmatched": 3
         },
-        "results": 1534,
-        "bytes": 24789582,
-        "meanBytes": 16160.092568448501,
-        "medianBytes": 9473,
-        "p90Bytes": 40279,
-        "share": 0.48151293254051286
+        "results": 1623,
+        "bytes": 26351991,
+        "meanBytes": 16236.593345656192,
+        "medianBytes": 9545,
+        "p90Bytes": 40280,
+        "share": 0.4934482236185575
       },
       {
         "tool": "bash",
-        "invocations": 7557,
+        "invocations": 7593,
         "outcomes": {
-          "returned": 7166,
+          "returned": 7195,
           "invocation": 0,
-          "execution": 367,
+          "execution": 374,
           "blocked": 16,
           "cancelled": 5,
           "unclassified": 0,
           "unmatched": 3
         },
-        "results": 7554,
-        "bytes": 20517763,
-        "meanBytes": 2716.145485835319,
-        "medianBytes": 979,
-        "p90Bytes": 6580,
-        "share": 0.3985371044699838
+        "results": 7590,
+        "bytes": 20829709,
+        "meanBytes": 2744.362187088274,
+        "medianBytes": 986,
+        "p90Bytes": 6655,
+        "share": 0.3900419859942074
       },
       {
         "tool": "read",
-        "invocations": 1026,
+        "invocations": 1039,
         "outcomes": {
-          "returned": 995,
+          "returned": 1008,
           "invocation": 27,
           "execution": 0,
           "blocked": 0,
@@ -300,12 +300,12 @@
           "unclassified": 0,
           "unmatched": 0
         },
-        "results": 1026,
-        "bytes": 5156906,
-        "meanBytes": 5026.224171539961,
+        "results": 1039,
+        "bytes": 5200722,
+        "meanBytes": 5005.507218479307,
         "medianBytes": 2697,
-        "p90Bytes": 12278,
-        "share": 0.10016776123517394
+        "p90Bytes": 12061,
+        "share": 0.09738493886226478
       },
       {
         "tool": "read_url",
@@ -324,13 +324,13 @@
         "meanBytes": 14459.454545454546,
         "medianBytes": 15650,
         "p90Bytes": 30327,
-        "share": 0.012357861939309623
+        "share": 0.011913318239889508
       },
       {
         "tool": "work",
-        "invocations": 242,
+        "invocations": 245,
         "outcomes": {
-          "returned": 234,
+          "returned": 237,
           "invocation": 0,
           "execution": 0,
           "blocked": 1,
@@ -338,31 +338,31 @@
           "unclassified": 7,
           "unmatched": 0
         },
-        "results": 242,
-        "bytes": 277239,
-        "meanBytes": 1145.6157024793388,
+        "results": 245,
+        "bytes": 277559,
+        "meanBytes": 1132.8938775510203,
         "medianBytes": 111,
         "p90Bytes": 4750,
-        "share": 0.005385091362355333
+        "share": 0.0051973680280682855
       },
       {
         "tool": "edit",
-        "invocations": 715,
+        "invocations": 750,
         "outcomes": {
-          "returned": 700,
-          "invocation": 11,
+          "returned": 733,
+          "invocation": 13,
           "execution": 0,
           "blocked": 4,
           "cancelled": 0,
           "unclassified": 0,
           "unmatched": 0
         },
-        "results": 715,
-        "bytes": 59604,
-        "meanBytes": 83.36223776223777,
+        "results": 750,
+        "bytes": 62182,
+        "meanBytes": 82.90933333333334,
         "medianBytes": 64,
         "p90Bytes": 105,
-        "share": 0.0011577483166575672
+        "share": 0.0011643749210846779
       },
       {
         "tool": "grep",
@@ -381,7 +381,7 @@
         "meanBytes": 1208.4,
         "medianBytes": 839,
         "p90Bytes": 3200,
-        "share": 0.00035207949110353435
+        "share": 0.00033941429705671854
       },
       {
         "tool": "write",
@@ -400,7 +400,7 @@
         "meanBytes": 74.09282700421942,
         "medianBytes": 66,
         "p90Bytes": 151,
-        "share": 0.00034108550500816856
+        "share": 0.0003288157925806012
       },
       {
         "tool": "workspace",
@@ -419,7 +419,7 @@
         "meanBytes": 173.57407407407408,
         "medianBytes": 149,
         "p90Bytes": 201,
-        "share": 0.0001820611866994057
+        "share": 0.00017551198313542
       },
       {
         "tool": "git_inspect",
@@ -438,58 +438,60 @@
         "meanBytes": 161.5,
         "medianBytes": 27,
         "p90Bytes": 296,
-        "share": 0.000006273953195765288
+        "share": 0.000006048263155098758
       }
     ]
   },
   "reads": {
-    "calls": 1026,
+    "calls": 1039,
     "failed": 31,
-    "unknownCoverage": 197,
-    "bytes": 5154800,
+    "images": 197,
+    "unknownCoverage": 0,
+    "bytes": 5198616,
     "relations": {
-      "first": 643,
+      "first": 653,
       "pagination": 14,
-      "disjoint": 81,
-      "overlap": 60,
-      "unknown": 197
+      "disjoint": 83,
+      "overlap": 61,
+      "image": 197,
+      "unknown": 0
     },
     "overlap": {
       "identical": 38,
-      "changed": 22,
+      "changed": 23,
       "afterCompaction": 18,
       "afterContextEdit": 0,
-      "afterOwnWrite": 14,
-      "lines": 6654,
-      "bytes": 254557
+      "afterOwnWrite": 15,
+      "lines": 6672,
+      "bytes": 255358
     },
     "truncation": {
       "lines": 0,
       "bytes": 5,
       "firstLine": 0
     },
-    "limited": 337,
+    "limited": 345,
     "crossAgent": {
-      "paths": 101,
-      "reads": 463
+      "paths": 105,
+      "reads": 478
     }
   },
   "git": {
-    "requests": 5431,
+    "requests": 5451,
     "whole": 39,
-    "inCompound": 5392,
+    "inCompound": 5412,
     "truncated": 9,
     "repeats": {
-      "requests": 1006,
+      "requests": 1007,
       "identicalResults": 0,
       "changedResults": 1,
-      "unknownResults": 1005
+      "unknownResults": 1006
     },
     "byOperation": [
       {
         "tool": "bash",
         "operation": "diff",
-        "requests": 992,
+        "requests": 995,
         "repeats": 202,
         "identicalResults": 0,
         "truncated": 4
@@ -497,7 +499,7 @@
       {
         "tool": "bash",
         "operation": "status",
-        "requests": 967,
+        "requests": 971,
         "repeats": 429,
         "identicalResults": 0,
         "truncated": 1
@@ -521,7 +523,7 @@
       {
         "tool": "bash",
         "operation": "add",
-        "requests": 269,
+        "requests": 270,
         "repeats": 22,
         "identicalResults": 0,
         "truncated": 0
@@ -529,7 +531,7 @@
       {
         "tool": "bash",
         "operation": "commit",
-        "requests": 259,
+        "requests": 260,
         "repeats": 4,
         "identicalResults": 0,
         "truncated": 0
@@ -537,7 +539,7 @@
       {
         "tool": "bash",
         "operation": "fetch",
-        "requests": 199,
+        "requests": 200,
         "repeats": 48,
         "identicalResults": 0,
         "truncated": 0
@@ -545,15 +547,15 @@
       {
         "tool": "bash",
         "operation": "rev-parse",
-        "requests": 197,
-        "repeats": 39,
+        "requests": 199,
+        "repeats": 40,
         "identicalResults": 0,
         "truncated": 0
       },
       {
         "tool": "bash",
         "operation": "branch",
-        "requests": 188,
+        "requests": 189,
         "repeats": 14,
         "identicalResults": 0,
         "truncated": 0
@@ -561,7 +563,7 @@
       {
         "tool": "bash",
         "operation": "push",
-        "requests": 167,
+        "requests": 169,
         "repeats": 24,
         "identicalResults": 0,
         "truncated": 0
@@ -569,7 +571,7 @@
       {
         "tool": "bash",
         "operation": "worktree",
-        "requests": 148,
+        "requests": 150,
         "repeats": 31,
         "identicalResults": 0,
         "truncated": 0
@@ -585,7 +587,7 @@
       {
         "tool": "bash",
         "operation": "switch",
-        "requests": 103,
+        "requests": 105,
         "repeats": 12,
         "identicalResults": 0,
         "truncated": 0
@@ -609,7 +611,7 @@
       {
         "tool": "bash",
         "operation": "merge",
-        "requests": 60,
+        "requests": 61,
         "repeats": 4,
         "identicalResults": 0,
         "truncated": 0
@@ -929,20 +931,20 @@
     ]
   },
   "context": {
-    "sessions": 297,
+    "sessions": 302,
     "initialTokens": {
-      "median": 9388,
-      "p90": 18869,
+      "median": 9352,
+      "p90": 18800,
       "max": 39694
     },
     "peakTokens": {
-      "median": 69835,
-      "p90": 179590,
+      "median": 71664,
+      "p90": 180194,
       "max": 498867
     },
     "growthTokens": {
-      "median": 61339,
-      "p90": 168542,
+      "median": 62800,
+      "p90": 171102,
       "max": 492138
     },
     "compactions": 33,
@@ -969,82 +971,82 @@
     }
   },
   "lead": {
-    "sessions": 210,
+    "sessions": 212,
     "toolCallsPerSession": {
       "median": 28,
       "minimum": 0,
       "maximum": 273
     },
     "toolResults": {
-      "results": 10094,
-      "bytes": 31493814,
-      "meanBytes": 3120.052902714484,
+      "results": 10215,
+      "bytes": 32409127,
+      "meanBytes": 3172.699657366618,
       "byTool": [
         {
           "tool": "bash",
-          "results": 7349,
-          "bytes": 19794652,
-          "share": 0.6285250811476819
+          "results": 7385,
+          "bytes": 20106598,
+          "share": 0.6203992474095338
         },
         {
           "tool": "codemode",
-          "results": 624,
-          "bytes": 6306613,
-          "share": 0.20024926164865264
+          "results": 659,
+          "bytes": 6863852,
+          "share": 0.21178762389989708
         },
         {
           "tool": "read",
-          "results": 947,
-          "bytes": 4417311,
-          "share": 0.1402596395596926
+          "results": 959,
+          "bytes": 4460541,
+          "share": 0.13763224785413072
         },
         {
           "tool": "read_url",
           "results": 42,
           "bytes": 624970,
-          "share": 0.019844214486057485
+          "share": 0.019283765341781653
         },
         {
           "tool": "work",
-          "results": 242,
-          "bytes": 277239,
-          "share": 0.008802966830247998
+          "results": 245,
+          "bytes": 277559,
+          "share": 0.00856422328191685
         },
         {
           "tool": "edit",
-          "results": 631,
-          "bytes": 47592,
-          "share": 0.0015111539047001422
+          "results": 666,
+          "bytes": 50170,
+          "share": 0.0015480207165098894
         },
         {
           "tool": "write",
           "results": 205,
           "bytes": 16064,
-          "share": 0.000510068421690685
+          "share": 0.0004956628421370313
         },
         {
           "tool": "workspace",
           "results": 54,
           "bytes": 9373,
-          "share": 0.0002976140012765682
+          "share": 0.00028920865409302757
         }
       ]
     },
     "children": {
-      "agentAttempts": 38,
+      "agentAttempts": 41,
       "processAttempts": 86,
-      "meanPerSession": 0.18095238095238095,
-      "sessionShare": 0.1
+      "meanPerSession": 0.19339622641509435,
+      "sessionShare": 0.10377358490566038
     },
     "latency": {
-      "requests": 10144,
-      "p50Ms": 4568,
-      "p90Ms": 16624
+      "requests": 10255,
+      "p50Ms": 4601,
+      "p90Ms": 16837
     },
     "timeSplit": {
-      "modelMs": 79086038,
-      "toolMs": 39941210,
-      "userMs": 134500388
+      "modelMs": 80509822,
+      "toolMs": 40192003,
+      "userMs": 152760314
     }
   }
 }

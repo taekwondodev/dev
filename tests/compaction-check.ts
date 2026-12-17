@@ -2596,6 +2596,73 @@ try {
     }
   )
 
+  await claim(
+    'large-window models cap background compaction at a 300,000-token effective window, catch single-turn jumps above that ceiling before native threshold, and still honor tighter per-model reserveTokens overrides',
+    async () => {
+      const capped = await open({
+        contextWindow: 1_000_000,
+        api: 'google-interactions',
+        provider: 'google-ai-ultra',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      })
+      try {
+        capped.tokens(267_232)
+        await capped.session.prompt('still at ceiling advance boundary')
+        assert.equal(capped.summaries.length, 0)
+        capped.tokens(267_233)
+        await capped.session.prompt('enter 300k-capped advance window')
+        const summary = await capped.summary(0)
+        summary.finish(10, 2, 'CAPPED-1M-SUMMARY')
+        await capped.ready()
+        assert.equal(capped.compactions().length, 0)
+        capped.tokens(284_000)
+        await capped.session.prompt('cross 300k-capped threshold well below 1M')
+        const applied = await capped.applied()
+        assert.ok(applied.summary.includes('CAPPED-1M-SUMMARY'))
+        assert.deepEqual(capped.reasons, [])
+      } finally {
+        await capped.close()
+      }
+
+      const jumped = await open({
+        contextWindow: 1_000_000,
+        api: 'google-interactions',
+        provider: 'google-ai-ultra',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      })
+      try {
+        jumped.tokens(295_000)
+        await jumped.session.prompt('single turn jumps past capped threshold but below native')
+        const summary = await jumped.summary(0)
+        summary.finish(10, 2, 'JUMPED-1M-SUMMARY')
+        const applied = await jumped.applied()
+        assert.ok(applied.summary.includes('JUMPED-1M-SUMMARY'))
+        assert.deepEqual(jumped.reasons, [])
+      } finally {
+        await jumped.close()
+      }
+
+      const tighter = await open({
+        contextWindow: 1_000_000,
+        modelBudgets: { reserveTokens: 750_000, keepRecentTokens: 64 },
+      })
+      try {
+        tighter.tokens(233_617)
+        await tighter.session.prompt('enter user-tightened 250k advance window')
+        const summary = await tighter.summary(0)
+        summary.finish(10, 2, 'TIGHTER-OVERRIDE-SUMMARY')
+        await tighter.ready()
+        assert.equal(tighter.compactions().length, 0)
+        tighter.tokens(250_001)
+        await tighter.session.prompt('cross user-tightened 250k threshold')
+        const applied = await tighter.applied()
+        assert.ok(applied.summary.includes('TIGHTER-OVERRIDE-SUMMARY'))
+      } finally {
+        await tighter.close()
+      }
+    }
+  )
+
   console.log(JSON.stringify({ checks: passed.length, claims: passed }))
 } finally {
   rmSync(fixture, { recursive: true, force: true })

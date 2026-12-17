@@ -17,7 +17,7 @@ import type {
   PiCompactionResult,
 } from '../../core/pi-internals.ts'
 import type { PreparationId } from '../observation.ts'
-import { isVirtualModel } from '../background.ts'
+import { compactionThreshold, isVirtualModel } from '../background.ts'
 
 export const BACKGROUND_KEEP_RECENT_FLOOR = 8192
 
@@ -390,7 +390,7 @@ export const evaluateApplication = (
     entry => entry.sourceEntry.id === result.firstKeptEntryId
   )
   if (keptIndex === -1) return { kind: 'stale' }
-  const threshold = window - settings.reserveTokens
+  const { effective: threshold } = compactionThreshold(window, settings.reserveTokens)
   if (tokensBefore <= threshold)
     return context?.requireThreshold === false ? { kind: 'apply', tokensBefore } : { kind: 'wait' }
   const postMessages: AgentSession['messages'][number][] = [
