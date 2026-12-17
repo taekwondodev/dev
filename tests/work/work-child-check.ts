@@ -236,14 +236,16 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
       }
     )
     await claim(
-      'a child whose codemode description shows 25000 in its options example returns the output of a script without its own options whole between 10,000 and 25,000 tokens, and one above 25,000 tokens is cut with the warning, the saved full output and the lines to read from it, while the recorded call keeps the script as written',
+      'a child whose codemode description shows 12000 in its options example returns the output of a script without its own options whole between 10,000 and 12,000 tokens, cuts output between 12,000 and 25,000 tokens, and cuts multi-line output above 12,000 tokens with the warning, the saved full output and the lines to read from it, while the recorded call keeps the script as written',
       async () => {
-        const within = scriptOutput(30_000, 'WITHIN-MIDDLE')
+        const within = scriptOutput(22_000, 'WITHIN-MIDDLE')
+        const beyondChild = scriptOutput(30_000, 'BEYOND-CHILD')
         const child = await owner.run({
           taskId: 'child-output-limit',
           access: 'read-only',
           prompt: `large script output\n${script([
             [toolCall('within-limit', 'codemode', { code: within })],
+            [toolCall('beyond-child', 'codemode', { code: beyondChild })],
             [toolCall('beyond-lines', 'codemode', { code: LINES_SCRIPT })],
             say('done'),
           ])}`,
@@ -254,6 +256,10 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
         assert.match(whole.text, /HEAD-MARKa+WITHIN-MIDDLEb+TAIL-MARK/)
         assert.doesNotMatch(whole.text, /truncated output/)
         assert.doesNotMatch(whole.details, /fullOutputPath/)
+        const cutChild = recorded.result('beyond-child')
+        assert.match(cutChild.text, /truncated output/)
+        assert.doesNotMatch(cutChild.text, /BEYOND-CHILD/)
+        assert.match(cutChild.details, /fullOutputPath/)
         const lines = recorded.result('beyond-lines')
         const hint =
           /The missing text is in lines (\d+)-(\d+) of 4000\. The full output is saved in (\S+); to see those lines without running the script again, read that file with offset \1 and limit (\d+)\.\\n/.exec(
@@ -274,11 +280,11 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
         const shown = fixture
           .modelCalls()
           .filter(call => call.startsWith(`options:${child.view.id}:`))
-        assert.equal(shown.length, 3)
+        assert.equal(shown.length, 4)
         for (const call of shown)
           assert.equal(
             call,
-            `options:${child.view.id}:// @options: {"max_output_tokens": 25000, "timeout_ms": 60000}`
+            `options:${child.view.id}:// @options: {"max_output_tokens": 12000, "timeout_ms": 60000}`
           )
       }
     )
@@ -530,6 +536,98 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
         assert.throws(
           () => classifyWriteDestination(leadScope, fixture.repository, join(worktree, 'lead.txt')),
           /Ask the conversation using this checkout to make the change/
+        )
+      }
+    )
+
+    await claim(
+      'a bound conversation can delegate a read-only child to a non-Git directory without git_inspect, while refusing writes, private storage, non-existent paths, and broken .git entries',
+      async () => {
+        const nonGitDir = join(fixture.root, 'external-non-git')
+        mkdirSync(nonGitDir, { recursive: true })
+        writeFileSync(join(nonGitDir, 'notes.txt'), 'non-git notes\n')
+
+        const reader = await owner.run({
+          taskId: 'non-git-reader',
+          access: 'read-only',
+          cwd: nonGitDir,
+          prompt: `Non-git reader\n${script([[toolCall('n', 'read', { path: 'notes.txt' })]])}`,
+        })
+        assertStatus(reader.view, 'completed')
+        assert.equal(reader.view.cwd, nonGitDir)
+        assert.equal(reader.view.worktree, undefined)
+        assert.equal(reader.view.workspaceId, undefined)
+        assert.ok(!reader.view.resources?.tools.includes('git_inspect'))
+        assert.equal(count(reader.text, 'non-git notes'), 1)
+
+        await assert.rejects(
+          () =>
+            owner.run({
+              taskId: 'non-git-writer',
+              access: 'write',
+              cwd: nonGitDir,
+              prompt: 'Should fail for write in non-Git dir',
+            }),
+          /not inside another Git checkout/
+        )
+
+        await assert.rejects(
+          () =>
+            owner.run({
+              taskId: 'private-authority-reader',
+              access: 'read-only',
+              cwd: fixture.lifecycle.effect.root,
+              prompt: 'Should refuse authority root',
+            }),
+          /private storage/
+        )
+
+        await assert.rejects(
+          () =>
+            owner.run({
+              taskId: 'private-data-reader',
+              access: 'read-only',
+              cwd: fixture.dataHome,
+              prompt: 'Should refuse dataHome',
+            }),
+          /private storage/
+        )
+
+        await assert.rejects(
+          () =>
+            owner.run({
+              taskId: 'missing-dir-reader',
+              access: 'read-only',
+              cwd: join(fixture.root, 'does-not-exist'),
+              prompt: 'Should refuse missing path',
+            }),
+          /NotFound|ENOENT|no such file/i
+        )
+
+        await assert.rejects(
+          () =>
+            owner.run({
+              taskId: 'file-cwd-reader',
+              access: 'read-only',
+              cwd: join(nonGitDir, 'notes.txt'),
+              prompt: 'Should refuse a regular file as cwd with not-a-directory',
+            }),
+          /not a directory/i
+        )
+
+        const brokenGitDir = join(fixture.root, 'broken-git-dir')
+        const brokenSubdir = join(brokenGitDir, 'sub')
+        mkdirSync(brokenSubdir, { recursive: true })
+        writeFileSync(join(brokenGitDir, '.git'), 'gitdir: /nonexistent/broken/gitdir\n')
+        await assert.rejects(
+          () =>
+            owner.run({
+              taskId: 'broken-git-reader',
+              access: 'read-only',
+              cwd: brokenSubdir,
+              prompt: 'Should refuse broken .git instead of bypassing workspace admission',
+            }),
+          /not inside another Git checkout|Cannot inspect|git/i
         )
       }
     )

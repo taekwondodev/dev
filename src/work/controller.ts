@@ -10,7 +10,7 @@ import * as Queue from 'effect/Queue'
 import * as Result from 'effect/Result'
 import * as Semaphore from 'effect/Semaphore'
 import { randomUUID } from 'node:crypto'
-import { resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { errorText } from '../core/error-text.ts'
 import { resolveIdentityGit } from '../core/git-env.ts'
 import {
@@ -188,6 +188,20 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
     return resolved
   })
 
+  const hasGitAncestor = Effect.fnUntraced(function* (candidate: string) {
+    const info = yield* Effect.result(fs.stat(candidate))
+    let current =
+      Result.isSuccess(info) && info.success.type !== 'Directory' ? dirname(candidate) : candidate
+    for (;;) {
+      const entry = yield* Effect.result(fs.lstat(join(current, '.git')))
+      if (Result.isSuccess(entry)) return true
+      if (entry.failure.reason._tag !== 'NotFound') return true
+      const parent = dirname(current)
+      if (parent === current) return false
+      current = parent
+    }
+  })
+
   const resolveCwd = (cwd: string | undefined): Effect.Effect<string, WorkFailure> =>
     fs
       .realPath(resolve(ctx.ownerCwd, cwd ?? ctx.ownerCwd))
@@ -309,6 +323,14 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
             })
           const candidate = requestedCwd ?? ctx.ownerCwd
           cwd = yield* assertUnboundCwd(candidate)
+        } else if (
+          request.kind === 'agent' &&
+          request.access === 'read-only' &&
+          request.cwd !== undefined &&
+          !isWithin(boundWorkspace.attachment.binding.cwd, requestedCwd) &&
+          !(yield* hasGitAncestor(requestedCwd))
+        ) {
+          cwd = yield* assertUnboundCwd(requestedCwd)
         } else {
           const admission = yield* Effect.gen(function* () {
             const allocated = yield* boundWorkspace.attachment.authorize(

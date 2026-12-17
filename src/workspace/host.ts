@@ -8,6 +8,7 @@ import type {
 } from '@earendil-works/pi-coding-agent'
 import { verbCompletions } from '../core/command-completions.ts'
 import { resolveIdentityGit } from '../core/git-env.ts'
+import { PI_VIRTUAL_MODEL_API } from '../core/pi-internals.ts'
 import type { ResumeCandidate, WorkspaceCommandError } from './command.ts'
 import type {
   RepositoryRoot,
@@ -23,6 +24,7 @@ import {
   makeShellAuthorizer,
   resolveToolEffect,
 } from './host/admission.ts'
+import { preserveCacheAcrossWorkspaceSwitch } from './host/cache-preserving-switch.ts'
 import { makeHostHandoff } from './host/handoff.ts'
 import { makeHostRuntime } from './host/runtime.ts'
 import {
@@ -240,6 +242,16 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
           context.sessionManager.getSessionId()
         )
           state.activeManager = context.sessionManager as SessionManager
+      })
+
+      api.on('context_with_system', (event, context) => {
+        const selected = context.model
+        const activeModel =
+          selected && selected.api === PI_VIRTUAL_MODEL_API
+            ? state.runtime?.session.routedModel?.model
+            : selected
+        const messages = preserveCacheAcrossWorkspaceSwitch(activeModel, event.messages)
+        return messages === undefined ? undefined : { messages }
       })
 
       api.on('tool_call', (event, context) => {
