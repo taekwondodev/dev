@@ -72,6 +72,7 @@ const FORK_SAFE_APIS = new Set<string>([
   'anthropic-messages',
   'bedrock-converse-stream',
   'google-generative-ai',
+  'google-interactions',
   'google-vertex',
   'pi-messages',
 ])

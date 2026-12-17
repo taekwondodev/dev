@@ -17,7 +17,10 @@ import { join } from 'node:path'
 import * as Effect from 'effect/Effect'
 import * as FileSystem from 'effect/FileSystem'
 import * as Option from 'effect/Option'
+import { PI_VIRTUAL_MODEL_API } from '../../src/core/pi-internals.ts'
 import { keptConversationGuidance } from '../../src/workspace/host.ts'
+import { preserveCacheAcrossWorkspaceSwitch } from '../../src/workspace/host/cache-preserving-switch.ts'
+import { HANDOFF_MESSAGE } from '../../src/workspace/model-text.ts'
 import { makeUnboundHost } from '../../src/workspace/unbound-host.ts'
 import { checkNonGitResumeTarget, makeRuntimeFactory } from '../../src/launcher/runtime.ts'
 import { createSessionGuard } from '../../src/launcher/session-guard.ts'
@@ -73,6 +76,9 @@ installProfileFixture(join(fixture, 'profiles'))
 process.env.PI_CODING_AGENT_DIR = agentDir
 process.env.PI_OFFLINE = '1'
 process.env.PI_TELEMETRY_DISABLED = '1'
+
+const projectContextSection = (path: string, body: string): string =>
+  `<project_context>\nProject-specific instructions and guidelines:\n\n<project_instructions path="${path}">\n${body}\n</project_instructions>\n</project_context>`
 
 const { claim, passed } = makeClaims()
 const manager = pi.SessionManager.create(current.path, sessionDir)
@@ -845,6 +851,254 @@ try {
           )
         )?.includes('Git-repository conversation')
       )
+    }
+  )
+
+  await claim(
+    'workspace-switch cache preservation strips redundant checkout-only system deltas on non-mid-convo-system models and keeps genuine prompt, tool, or pre-turn changes',
+    () => {
+      type Messages = Parameters<typeof preserveCacheAcrossWorkspaceSwitch>[1]
+      const leadSystem = {
+        role: 'system',
+        content: '',
+        sections: {
+          preamble: 'You are a coding assistant.',
+          project_context: projectContextSection('/repo/AGENTS.md', 'Rule A'),
+          cwd: '<cwd>\n/repo\n</cwd>',
+        },
+        timestamp: 1,
+      }
+      const userTurn = { role: 'user', content: 'hi', timestamp: 2 }
+      const assistantTurn = {
+        role: 'assistant',
+        content: [{ type: 'text', text: 'hello' }],
+        api: 'google-interactions',
+        provider: 'google-ai-ultra',
+        model: 'gemini-4-neon',
+        usage: {
+          input: 10,
+          output: 5,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 15,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        stopReason: 'stop',
+        timestamp: 3,
+      }
+      const redundantDelta = {
+        role: 'system',
+        content: '',
+        sections: {
+          project_context: projectContextSection('/worktrees/wt-1/AGENTS.md', 'Rule A'),
+          cwd: '<cwd>\n/worktrees/wt-1\n</cwd>',
+        },
+        timestamp: 4,
+      }
+      const handoff = {
+        role: 'custom',
+        customType: HANDOFF_MESSAGE,
+        content: 'Dev switched checkouts. Current checkout: /worktrees/wt-1.',
+        display: true,
+        timestamp: 5,
+      }
+      const baseTranscript = [
+        leadSystem,
+        userTurn,
+        assistantTurn,
+        redundantDelta,
+        handoff,
+      ] as unknown as Messages
+
+      const stripped = preserveCacheAcrossWorkspaceSwitch({ compat: {} }, baseTranscript)
+      assert.ok(stripped !== undefined)
+      assert.equal(stripped.length, 4)
+      assert.equal(stripped[0], leadSystem)
+      assert.equal(stripped[3], handoff)
+
+      const cwdOnlyDelta = {
+        role: 'system',
+        content: '',
+        sections: { cwd: '<cwd>\n/worktrees/wt-1\n</cwd>' },
+        timestamp: 4,
+      }
+      const cwdOnlyStripped = preserveCacheAcrossWorkspaceSwitch({ compat: {} }, [
+        leadSystem,
+        userTurn,
+        assistantTurn,
+        cwdOnlyDelta,
+        handoff,
+      ] as unknown as Messages)
+      assert.ok(cwdOnlyStripped !== undefined)
+      assert.equal(cwdOnlyStripped.length, 4)
+      assert.equal(cwdOnlyStripped[3], handoff)
+
+      const userResumeStripped = preserveCacheAcrossWorkspaceSwitch({ compat: {} }, [
+        leadSystem,
+        userTurn,
+        assistantTurn,
+        handoff,
+        redundantDelta,
+        userTurn,
+      ] as unknown as Messages)
+      assert.ok(userResumeStripped !== undefined)
+      assert.equal(userResumeStripped.length, 5)
+      assert.equal(userResumeStripped[3], handoff)
+      assert.equal(userResumeStripped[4], userTurn)
+
+      const sandwiched = preserveCacheAcrossWorkspaceSwitch({ compat: {} }, [
+        leadSystem,
+        userTurn,
+        assistantTurn,
+        redundantDelta,
+        handoff,
+        cwdOnlyDelta,
+      ] as unknown as Messages)
+      assert.ok(sandwiched !== undefined)
+      assert.equal(sandwiched.length, 5)
+      assert.ok(!sandwiched.includes(redundantDelta as never))
+      assert.ok(sandwiched.includes(cwdOnlyDelta as never))
+
+      assert.equal(
+        preserveCacheAcrossWorkspaceSwitch(
+          { compat: { supportsMidConvoSystemMessages: true } },
+          baseTranscript
+        ),
+        undefined
+      )
+
+      assert.equal(
+        preserveCacheAcrossWorkspaceSwitch({ compat: {} }, [
+          leadSystem,
+          userTurn,
+          redundantDelta,
+          handoff,
+        ] as unknown as Messages),
+        undefined
+      )
+
+      const changedAgentsDelta = {
+        ...redundantDelta,
+        sections: {
+          project_context: projectContextSection('/worktrees/wt-1/AGENTS.md', 'Rule A + Rule B'),
+          cwd: '<cwd>\n/worktrees/wt-1\n</cwd>',
+        },
+      }
+      assert.equal(
+        preserveCacheAcrossWorkspaceSwitch({ compat: {} }, [
+          leadSystem,
+          userTurn,
+          assistantTurn,
+          changedAgentsDelta,
+          handoff,
+        ] as unknown as Messages),
+        undefined
+      )
+
+      for (const delta of [
+        {
+          ...redundantDelta,
+          sections: { project_context: null, cwd: '<cwd>\n/worktrees/wt-1\n</cwd>' },
+        },
+        {
+          ...redundantDelta,
+          toolsAdded: [{ name: 'extra', description: 'extra', parameters: {} }],
+        },
+        {
+          ...redundantDelta,
+          toolsRemoved: [{ name: 'old_tool' }],
+        },
+        {
+          ...redundantDelta,
+          sections: { ...redundantDelta.sections, skills: '<skills>new</skills>' },
+        },
+        { ...redundantDelta, content: 'extra system instruction' },
+      ]) {
+        assert.equal(
+          preserveCacheAcrossWorkspaceSwitch({ compat: {} }, [
+            leadSystem,
+            userTurn,
+            assistantTurn,
+            delta,
+            handoff,
+          ] as unknown as Messages),
+          undefined
+        )
+      }
+
+      const secondRedundant = {
+        role: 'system',
+        content: '',
+        sections: {
+          project_context: projectContextSection('/worktrees/wt-2/AGENTS.md', 'Rule A + Rule B'),
+          cwd: '<cwd>\n/worktrees/wt-2\n</cwd>',
+        },
+        timestamp: 7,
+      }
+      const secondHandoff = { ...handoff, timestamp: 8 }
+      const multi = preserveCacheAcrossWorkspaceSwitch({ compat: {} }, [
+        leadSystem,
+        userTurn,
+        assistantTurn,
+        changedAgentsDelta,
+        handoff,
+        assistantTurn,
+        secondRedundant,
+        secondHandoff,
+      ] as unknown as Messages)
+      assert.ok(multi !== undefined)
+      assert.equal(multi.length, 7)
+      assert.ok(multi.includes(changedAgentsDelta as never))
+      assert.ok(!multi.includes(secondRedundant as never))
+
+      assert.ok(opened !== undefined, 'workspace host runtime was not opened')
+      let contextWithSystem:
+        | ((
+            event: { readonly messages: Messages },
+            ctx: { readonly model?: { readonly api?: string; readonly compat?: unknown } }
+          ) => { readonly messages?: Messages } | undefined)
+        | undefined
+      opened.host.extensionFactory({
+        on(name: string, handler: unknown) {
+          if (name === 'context_with_system')
+            contextWithSystem = handler as typeof contextWithSystem
+        },
+        registerCommand() {},
+        registerTool() {},
+      } as unknown as ExtensionAPI)
+      assert.ok(contextWithSystem !== undefined, 'workspace host registered context_with_system')
+      const hookStripped = contextWithSystem(
+        { messages: baseTranscript },
+        { model: { api: 'google-interactions', compat: {} } }
+      )
+      assert.equal(hookStripped?.messages?.length, 4)
+      const sessionTarget = opened.runtime.session as unknown as {
+        routedModel?: { readonly model?: { readonly api?: string; readonly compat?: unknown } }
+      }
+      try {
+        Object.defineProperty(sessionTarget, 'routedModel', {
+          value: { model: { api: 'google-interactions', compat: {} } },
+          configurable: true,
+        })
+        const virtualStripped = contextWithSystem(
+          { messages: baseTranscript },
+          { model: { api: PI_VIRTUAL_MODEL_API } }
+        )
+        assert.equal(virtualStripped?.messages?.length, 4)
+
+        Object.defineProperty(sessionTarget, 'routedModel', {
+          value: {
+            model: { api: 'openai-responses', compat: { supportsMidConvoSystemMessages: true } },
+          },
+          configurable: true,
+        })
+        assert.equal(
+          contextWithSystem({ messages: baseTranscript }, { model: { api: PI_VIRTUAL_MODEL_API } }),
+          undefined
+        )
+      } finally {
+        delete sessionTarget.routedModel
+      }
     }
   )
 } finally {

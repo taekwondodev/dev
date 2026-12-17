@@ -2299,6 +2299,29 @@ try {
           await fb.close()
         }
       }
+      const interactions = await open({
+        api: 'google-interactions',
+        provider: 'google-ai-ultra',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      })
+      try {
+        await interactions.start()
+        const liveMessages = interactions.ordinary.at(-1)?.context.messages ?? []
+        const forked = await interactions.summary(0)
+        assert.deepEqual(forked.context.messages.slice(0, liveMessages.length), liveMessages)
+        assert.equal(forked.context.messages.at(-1)?.role, 'user')
+        assert.notEqual(forked.options?.cacheRetention, 'none')
+        assert.equal(forked.options?.disableContinuation, true)
+        assert.equal(forked.options?.sessionId, interactions.session.sessionId)
+        forked.finish(10, 2, 'INTERACTIONS-FORKED-SUMMARY')
+        await interactions.ready()
+        interactions.tokens(116000)
+        await interactions.session.prompt('cross threshold on google-interactions')
+        const compacted = await interactions.applied()
+        assert.ok(compacted.summary.includes('INTERACTIONS-FORKED-SUMMARY'))
+      } finally {
+        await interactions.close()
+      }
       const bridge = await open({
         api: 'claude-bridge',
         provider: 'claude-bridge',

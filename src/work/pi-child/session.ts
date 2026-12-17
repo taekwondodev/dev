@@ -24,6 +24,7 @@ import {
   fenceRuntimeDisposal,
 } from '../../compaction/index.ts'
 import {
+  CHILD_CODEMODE_OUTPUT_TOKENS,
   loadCodemodeOutputLimit,
   showingOutputLimit,
 } from '../../launcher/codemode-output-limit.ts'
@@ -298,6 +299,7 @@ export function childBrief(
   return [
     'You are a delegated agent with one assignment.',
     access,
+    'Filter or slice inside codemode scripts instead of returning whole raw files.',
     'Do not delegate or start other agents.',
     'If you cannot ask the user, do not assume approval.',
   ].join('\n')
@@ -455,7 +457,7 @@ export const acquireSession = Effect.fn('acquireSession')(function* (
     if (host?.codemode !== undefined) return Effect.succeed(host.codemode.codemodeOutputLimit)
     const cachedLimit = cachedCodemodeLimits.get(loaded.packageInfo.root)
     if (cachedLimit !== undefined) return Effect.succeed(cachedLimit)
-    return loadCodemodeOutputLimit(loaded.packageInfo.root).pipe(
+    return loadCodemodeOutputLimit(loaded.packageInfo.root, CHILD_CODEMODE_OUTPUT_TOKENS).pipe(
       Effect.tap(factory =>
         Effect.sync(() => {
           cachedCodemodeLimits.set(loaded.packageInfo.root, factory)
@@ -485,7 +487,9 @@ export const acquireSession = Effect.fn('acquireSession')(function* (
     },
     { concurrency: 'unbounded' }
   )
-  const applyShowingOutputLimit = host?.codemode?.showingOutputLimit ?? showingOutputLimit
+  const applyShowingOutputLimit =
+    host?.codemode?.showingOutputLimit ??
+    (codemode => showingOutputLimit(codemode, CHILD_CODEMODE_OUTPUT_TOKENS))
   if (signal?.aborted) return yield* new ChildError({ message: RUN_CANCELLED })
   const providerExtensionsFor = host?.providerExtensions
   const includeGitInspect = request.access === 'read-only' && projectGitRoot !== undefined

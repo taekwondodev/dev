@@ -4,12 +4,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type * as Pi from '@earendil-works/pi-coding-agent'
 import {
+  CHILD_CODEMODE_OUTPUT_TOKENS,
   CODEMODE_OUTPUT_TOKENS,
   type ParseCodemodeSource,
   showingOutputLimit,
   withOutputLimit,
   withRecoveryHint,
 } from '../../src/launcher/codemode-output-limit.ts'
+import { childBrief } from '../../src/work/pi-child.ts'
 import { loadInstalledPi, makeClaims } from '../workspace/workspace-check-support.ts'
 
 const { claim, passed } = makeClaims()
@@ -230,6 +232,49 @@ await claim(
       codemode.description
     )
     assert.doesNotMatch(codemode.description, /"max_output_tokens": 10000/)
+  }
+)
+
+await claim(
+  'child sessions use CHILD_CODEMODE_OUTPUT_TOKENS by default, honor explicit script overrides, and include filtering guidance in childBrief',
+  async () => {
+    assert.equal(CHILD_CODEMODE_OUTPUT_TOKENS, 12_000)
+    const childRewritten = withOutputLimit(parseCodemodeSource, BODY, CHILD_CODEMODE_OUTPUT_TOKENS)
+    assert.equal(
+      childRewritten,
+      `// @options: {"max_output_tokens":${CHILD_CODEMODE_OUTPUT_TOKENS}}\n${BODY}`
+    )
+    assert.deepEqual(parseCodemodeSource(childRewritten), {
+      code: `\n${BODY}`,
+      options: { maxOutputTokens: CHILD_CODEMODE_OUTPUT_TOKENS },
+    })
+    const explicit = `// @options: {"max_output_tokens": 30000}\n${BODY}`
+    assert.equal(
+      withOutputLimit(parseCodemodeSource, explicit, CHILD_CODEMODE_OUTPUT_TOKENS),
+      explicit
+    )
+
+    const registered: Pi.ToolDefinition[] = []
+    await showingOutputLimit(
+      pi.createCodemodeExtension({ mode: 'on' }),
+      CHILD_CODEMODE_OUTPUT_TOKENS
+    )({
+      registerTool: (tool: Pi.ToolDefinition) => {
+        registered.push(tool)
+      },
+      on: () => undefined,
+    } as unknown as Pi.ExtensionAPI)
+    const codemode = registered.find(tool => tool.name === 'codemode')
+    assert.ok(codemode !== undefined, 'child codemode tool was not registered')
+    assert.ok(
+      codemode.description.includes(
+        `// @options: {"max_output_tokens": ${CHILD_CODEMODE_OUTPUT_TOKENS}, "timeout_ms": 60000}`
+      ),
+      codemode.description
+    )
+
+    assert.match(childBrief({ access: 'read-only' }), /Filter or slice inside codemode scripts/)
+    assert.match(childBrief({ access: 'write' }), /Filter or slice inside codemode scripts/)
   }
 )
 
