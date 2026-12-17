@@ -21,6 +21,7 @@ import {
   makeOfflineModel,
   openHostRuntime,
   declaredDescriptions,
+  declaredToolNames,
   replay,
   toolCall,
   type ScriptedContent,
@@ -190,6 +191,7 @@ const script = scripted([
   [toolCall('rendered-again', 'read_url', { url: appUrl })],
 ])
 const codemodeDescriptions: string[] = []
+const declaredToolsByRequest: string[][] = []
 const offline = await makeOfflineModel({
   pi,
   importFromPi,
@@ -199,6 +201,7 @@ const offline = await makeOfflineModel({
     const reply = replay(script.next)(parts)
     return (model, context, options) => {
       codemodeDescriptions.push(...declaredDescriptions(context, 'codemode'))
+      declaredToolsByRequest.push(declaredToolNames(context).toSorted())
       return reply(model, context, options)
     }
   },
@@ -373,6 +376,23 @@ try {
         )
         assert.doesNotMatch(description, /max_output_tokens": 10000/)
       }
+      assert.ok(declaredToolsByRequest.length >= 5)
+      for (const tools of declaredToolsByRequest)
+        assert.deepEqual(tools, ['codemode'], 'lead sessions declare only codemode to the model')
+      for (const tool of [
+        'bash',
+        'codemode',
+        'edit',
+        'read',
+        'read_url',
+        'work',
+        'workspace',
+        'write',
+      ])
+        assert.ok(
+          opened.runtime.session.getActiveToolNames().includes(tool),
+          `lead session keeps ${tool} active for codemode scripts`
+        )
       const result = sessionResult('lead-limit')
       assert.equal(result.isError, false, result.text.slice(0, 400))
       assert.match(result.text, /HEAD-MARKa+LEAD-MIDDLEb+TAIL-MARK/)
