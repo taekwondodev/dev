@@ -507,7 +507,7 @@ const createRuntime = Effect.fnUntraced(function* (
     },
     {
       name: sessionModules.CODEMODE_EXTENSION,
-      factory: sessionModules.showingOutputLimit(api.createCodemodeExtension({ mode: 'on' })),
+      factory: sessionModules.showingOutputLimit(api.createCodemodeExtension({ mode: 'only' })),
     },
     { name: 'dev:codemode-output-limit', factory: codemodeOutputLimit },
     { name: 'dev:terminal-module', factory: parts.terminalModule.askingExtension },
