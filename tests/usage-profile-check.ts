@@ -2378,6 +2378,7 @@ try {
         [1, 1, 1]
       )
       assert.equal(before.lead.children.agentAttempts, 1)
+      assert.equal(day.lead.children.agentAttempts, 0)
       assert.deepEqual(childOnly.sample, {
         leadSessions: 0,
         childSessions: 1,
@@ -2956,6 +2957,85 @@ try {
       assert.throws(() => readdirSync(join(root, 'conversations-export')))
       assert.deepEqual(digestTree(conversationsHome), before)
       assert.deepEqual(readdirSync(conversationsHome).toSorted(), ['child-sessions', 'sessions'])
+    }
+  )
+
+  await claim(
+    'lead sessions launching work through codemode attribute agent and process attempts from dev/work-result outcomes without cross-period double counting, and Git lines note codemode exclusions',
+    async () => {
+      const codemodeWorkHome = join(root, 'codemode-work')
+      const cmOnly = conversation('2026-10-05T10:00:00Z')
+      const cmCall = call('cm-work', 'codemode', {
+        code: "await Promise.all([tools.work({ action: 'delegate' }), tools.work({ action: 'process' })])",
+      })
+      writeSession(codemodeWorkHome, 'sessions', 'cm-only', [
+        cmOnly.header(),
+        cmOnly.user('u1', null, 0, 'delegate and run process via codemode'),
+        cmOnly.assistant('a1', 'u1', 1, { calls: [cmCall], usage: tokens(20, 4) }),
+        cmOnly.result('r1', 'a1', 2, cmCall, {
+          ...nestedResult(
+            { id: 'cm-work/1', name: 'work', status: 'ok', arguments: { action: 'delegate' } },
+            { id: 'cm-work/2', name: 'work', status: 'ok', arguments: { action: 'process' } }
+          ),
+        }),
+        cmOnly.custom('oc1', 'r1', 3, 'dev/work-result', 'Outcomes', {
+          children: [
+            { id: 'cm-agent-1', kind: 'agent', sessionFile: '/data/child-sessions/cm-c1.jsonl' },
+            { id: 'cm-leaf-1', kind: 'agent', parent: 'cm-agent-1' },
+            { id: 'cm-proc-1', kind: 'process' },
+          ],
+        }),
+        cmOnly.assistant('a2', 'oc1', 4, { usage: tokens(10, 2) }),
+      ])
+      const cross = conversation('2026-10-05T23:59:50Z')
+      const directWork = call('dw-1', 'work', { action: 'delegate' })
+      writeSession(codemodeWorkHome, 'sessions', 'cross-period', [
+        cross.header(),
+        cross.user('u1', null, 0, 'start before midnight'),
+        cross.assistant('a1', 'u1', 2, { calls: [directWork], usage: tokens(10, 2) }),
+        cross.result('r1', 'a1', 4, directWork, {
+          details: { kind: 'run', run: { id: 'cross-agent-1', kind: 'agent' } },
+        }),
+        cross.custom('oc1', 'r1', 20, 'dev/work-result', 'Outcomes', {
+          children: [{ id: 'cross-agent-1', kind: 'agent' }],
+        }),
+        cross.assistant('a2', 'oc1', 25, { usage: tokens(10, 2) }),
+      ])
+      const selection = await Promise.all(['..2026-10-06', '2026-10-06..'].map(period))
+      const outcome = await profile(codemodeWorkHome, selection as [Period, ...Period[]])
+      assert.equal(outcome._tag, 'Success')
+      if (outcome._tag === 'Success') {
+        assert.match(
+          outcome.success,
+          /Git: no requests; Git commands inside codemode are not included/
+        )
+      }
+      const { periods } = report(codemodeWorkHome, '..2026-10-06+2026-10-06..')
+      const [day1, day2] = periods
+      assert.ok(day1.lead !== null && day2.lead !== null)
+      assert.equal(day1.lead.children.agentAttempts, 2)
+      assert.equal(day1.lead.children.processAttempts, 1)
+      assert.equal(day2.lead.children.agentAttempts, 0)
+      assert.equal(day2.lead.children.processAttempts, 0)
+
+      const gitHome = join(root, 'git-note')
+      const gitSession = conversation('2026-10-07T10:00:00Z')
+      const gitBash = call('g1', 'bash', { command: 'git status' })
+      writeSession(gitHome, 'sessions', 'git-note', [
+        gitSession.header(),
+        gitSession.user('u1', null, 0, 'check git'),
+        gitSession.assistant('a1', 'u1', 1, { calls: [gitBash], usage: tokens(10, 2) }),
+        gitSession.result('r1', 'a1', 2, gitBash, { text: 'clean' }),
+        gitSession.assistant('a2', 'r1', 3, { usage: tokens(10, 2) }),
+      ])
+      const gitOutcome = await profile(gitHome, [ALL_TIME])
+      assert.equal(gitOutcome._tag, 'Success')
+      if (gitOutcome._tag === 'Success') {
+        assert.match(
+          gitOutcome.success,
+          /Git: 1 requests .*Git commands inside codemode are not included/
+        )
+      }
     }
   )
 

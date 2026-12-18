@@ -1172,14 +1172,23 @@ const timeFacts = (index: SessionIndex): TimeFact[] => {
   })
 }
 
-const attemptFacts = (index: SessionIndex): AttemptFact[] =>
-  index.role === 'lead'
-    ? index.measured.flatMap(entry =>
-        entry.kind === 'result' && entry.attempt !== undefined && entry.attempt.parent === undefined
-          ? [{ ...index.located(entry), attempt: entry.attempt.id, kind: entry.attempt.kind }]
-          : []
-      )
-    : []
+const attemptFacts = (index: SessionIndex): AttemptFact[] => {
+  if (index.role !== 'lead') return []
+  const earliest = new Map<string, AttemptFact>()
+  for (const entry of index.measured) {
+    for (const attempt of recordedAttempts(entry)) {
+      if (attempt.parent !== undefined) continue
+      const existing = earliest.get(attempt.id)
+      if (existing === undefined || entry.at < existing.at)
+        earliest.set(attempt.id, {
+          ...index.located(entry),
+          attempt: attempt.id,
+          kind: attempt.kind,
+        })
+    }
+  }
+  return [...earliest.values()]
+}
 
 const withRole =
   (role: Role) =>

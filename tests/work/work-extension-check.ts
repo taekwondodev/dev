@@ -380,11 +380,18 @@ const results = await Promise.allSettled([
   tools.work({ action: 'process', taskId: 'script-b', command: 'true' }),
 ])
 const declaration = String(await describeTool('work'))
+const outputStart = declaration.indexOf('): Promise<{')
+const outputDecl = outputStart === -1 ? '' : declaration.slice(outputStart)
 return JSON.stringify({
-  typed: declaration.includes('Promise<{') && declaration.includes('kind: "run" | "runs"'),
+  typed: outputDecl.startsWith('): Promise<{') && outputDecl.includes('kind: "run" | "runs"'),
   typedDispatch: declaration.includes('dispatch?: { configured: true; default: {') && declaration.includes('rules: { [key: string]: {'),
   runFields: declaration.split('workflowTaskId?:').length - 1,
   runReferences: declaration.split('ame fields as the top-level run.').length - 1,
+  logFields: declaration.split('Offset of the next page, or null at the end of the stream.').length - 1,
+  logReferences: declaration.split('same fields as the top-level log.').length - 1,
+  hasSafeIntNoise: outputDecl.includes('9007199254740991'),
+  hasDispatchPatternNoise: outputDecl.includes('@pattern'),
+  outputDeclLength: outputDecl.length,
   launched: results.map(result => result.status === 'fulfilled'
     ? { kind: result.value.kind, id: result.value.run?.id, status: result.value.run?.status, shape: typeof result.value }
     : { error: String(result.reason) }),
@@ -396,13 +403,29 @@ return JSON.stringify({
         assert.ok(scripted?.includes('Script completed'), scripted ?? 'no script result')
         const output = /\{"typed".*\}\]\}/s.exec(scripted ?? '')?.[0]
         assert.ok(output !== undefined, scripted ?? 'no script result')
-        const { typed, typedDispatch, runFields, runReferences, launched } = Schema.decodeSync(
+        const {
+          typed,
+          typedDispatch,
+          runFields,
+          runReferences,
+          logFields,
+          logReferences,
+          hasSafeIntNoise,
+          hasDispatchPatternNoise,
+          outputDeclLength,
+          launched,
+        } = Schema.decodeSync(
           Schema.fromJsonString(
             Schema.Struct({
               typed: Schema.Boolean,
               typedDispatch: Schema.Boolean,
               runFields: Schema.Int,
               runReferences: Schema.Int,
+              logFields: Schema.Int,
+              logReferences: Schema.Int,
+              hasSafeIntNoise: Schema.Boolean,
+              hasDispatchPatternNoise: Schema.Boolean,
+              outputDeclLength: Schema.Int,
               launched: Schema.Array(
                 Schema.Struct({
                   kind: Schema.String,
@@ -420,6 +443,21 @@ return JSON.stringify({
           { runFields, runReferences },
           { runFields: 1, runReferences: 2 },
           'describeTool spells the run fields once and points the inspection and the list at them'
+        )
+        assert.deepEqual(
+          { logFields, logReferences },
+          { logFields: 1, logReferences: 1 },
+          'describeTool spells the log fields once and points inspection.logs at them'
+        )
+        assert.equal(hasSafeIntNoise, false, 'work output declaration omits safe-integer bounds')
+        assert.equal(
+          hasDispatchPatternNoise,
+          false,
+          'work output declaration omits duplicated dispatch regexes'
+        )
+        assert.ok(
+          outputDeclLength > 0 && outputDeclLength < 2200,
+          `work output declaration should stay non-empty and compact, got ${outputDeclLength} chars`
         )
         assert.equal(launched.length, 2)
         for (const item of launched) {

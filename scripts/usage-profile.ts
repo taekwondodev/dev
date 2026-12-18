@@ -358,9 +358,9 @@ const readLines = (summary: PeriodSummary & { readonly drilldowns: Drilldowns })
 
 const gitLines = (summary: PeriodSummary): string[] => {
   const { git } = summary
-  if (git.requests === 0) return ['Git: no requests']
+  if (git.requests === 0) return ['Git: no requests; Git commands inside codemode are not included']
   return [
-    `Git: ${git.requests} requests (${git.whole} alone in their call, ${git.inCompound} inside a compound shell command, whose output is not attributable to one request), ${git.truncated} with truncated call output; ${git.repeats.requests} repeated requests with ${git.repeats.identicalResults} identical, ${git.repeats.changedResults} changed and ${git.repeats.unknownResults} unknown results`,
+    `Git: ${git.requests} requests (${git.whole} alone in their call, ${git.inCompound} inside a compound shell command, whose output is not attributable to one request), ${git.truncated} with truncated call output; ${git.repeats.requests} repeated requests with ${git.repeats.identicalResults} identical, ${git.repeats.changedResults} changed and ${git.repeats.unknownResults} unknown results. Git commands inside codemode are not included`,
     ...table(
       ['tool', 'operation', 'requests', 'repeats', 'identical', 'truncated'],
       git.byOperation.map(row => [

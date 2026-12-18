@@ -1,8 +1,11 @@
 import * as Schema from 'effect/Schema'
 import {
-  AttemptInspectionSchema,
+  AttemptOutcomeSchema,
+  AttemptSummarySchema,
+  LogViewSchema,
   READ_ONLY_CHILD_CAPABILITIES,
   WorkAccessSchema,
+  WorkKindSchema,
   WorkResultFields,
   WorkSnapshotViewSchema,
 } from './domain.ts'
@@ -59,23 +62,75 @@ export const LeadWorkInputSchema = Schema.Struct({
 
 export type WorkInput = typeof LeadWorkInputSchema.Type
 
+const WorkRunOutputSchema = Schema.Struct({
+  id: Schema.String,
+  taskId: Schema.String,
+  workflowTaskId: AttemptSummarySchema.fields.workflowTaskId,
+  workspaceId: Schema.optionalKey(Schema.String),
+  cwd: Schema.String,
+  kind: WorkKindSchema,
+  status: AttemptSummarySchema.fields.status,
+  access: Schema.optionalKey(WorkAccessSchema),
+  model: Schema.optionalKey(Schema.String),
+  invokedSkill: Schema.optionalKey(Schema.String),
+  worktree: AttemptSummarySchema.fields.worktree,
+  exitCode: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
+  completedAt: Schema.optionalKey(Schema.Finite),
+  error: Schema.optionalKey(Schema.String),
+  recovery: Schema.optionalKey(Schema.String),
+})
+
+const WorkLogOutputSchema = Schema.Struct({
+  stream: LogViewSchema.fields.stream,
+  available: Schema.Boolean,
+  reason: Schema.optionalKey(Schema.String),
+  text: Schema.optionalKey(Schema.String),
+  truncated: LogViewSchema.fields.truncated,
+  nextOffset: Schema.optionalKey(
+    Schema.NullOr(Schema.Finite).annotate({
+      description: 'Offset of the next page, or null at the end of the stream.',
+    })
+  ),
+})
+
 export const workResultOutputSchema = Schema.toJsonSchemaDocument(
   Schema.Struct({
-    ...WorkResultFields.fields,
+    kind: WorkResultFields.fields.kind,
+    run: Schema.optionalKey(WorkRunOutputSchema),
     runs: Schema.optionalKey(
       Schema.Struct({
-        ...WorkSnapshotViewSchema.fields,
         records: Schema.Array(Schema.JsonObject).annotate({
           description: 'Each has the same fields as the top-level run.',
         }),
+        unavailable: WorkSnapshotViewSchema.fields.unavailable,
+        agentsBlocked: Schema.Boolean,
+        total: Schema.Finite,
+        nextOffset: Schema.NullOr(Schema.Finite),
+        cancellationRequested: Schema.optionalKey(Schema.Boolean),
+      })
+    ),
+    dispatch: Schema.optionalKey(
+      Schema.Struct({
+        path: Schema.String,
+        configured: Schema.Literal(true),
+        default: Schema.JsonObject,
+        rules: Schema.Record(Schema.String, Schema.JsonObject),
+      }).annotate({
+        description:
+          'Configured model and effort; default and rules map to { harness, model?, effort? }.',
       })
     ),
     inspection: Schema.optionalKey(
       Schema.Struct({
-        ...AttemptInspectionSchema.fields,
         run: Schema.JsonObject.annotate({ description: 'Same fields as the top-level run.' }),
+        staleArtifact: Schema.optionalKey(AttemptOutcomeSchema.fields.staleArtifact),
+        logs: Schema.Array(Schema.JsonObject).annotate({
+          description: 'Each has the same fields as the top-level log.',
+        }),
+        record: Schema.JsonObject.annotate({ description: 'Full saved run record.' }),
       })
     ),
+    log: Schema.optionalKey(WorkLogOutputSchema),
   }),
   { onExcessProperty: 'error' }
 ).schema
