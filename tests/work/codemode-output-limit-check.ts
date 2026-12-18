@@ -5,8 +5,8 @@ import { join } from 'node:path'
 import type * as Pi from '@earendil-works/pi-coding-agent'
 import {
   CODEMODE_OUTPUT_TOKENS,
+  createCodemodeExtension,
   type ParseCodemodeSource,
-  showingOutputLimit,
   withOutputLimit,
   withRecoveryHint,
 } from '../../src/launcher/codemode-output-limit.ts'
@@ -214,24 +214,44 @@ await claim(
 rmSync(directory, { recursive: true, force: true })
 
 await claim(
-  "showingOutputLimit replaces Pi's default max_output_tokens example on the registered codemode tool description",
+  "createCodemodeExtension enables codemode-only mode, replaces Pi's default max_output_tokens example, and forwards the models flag",
   async () => {
-    const registered: Pi.ToolDefinition[] = []
-    await showingOutputLimit(pi.createCodemodeExtension({ mode: 'on' }))({
-      registerTool: (tool: Pi.ToolDefinition) => {
-        registered.push(tool)
+    const received: Parameters<typeof pi.createCodemodeExtension>[0][] = []
+    const stubApi = {
+      createCodemodeExtension: (options?: Parameters<typeof pi.createCodemodeExtension>[0]) => {
+        received.push(options)
+        return pi.createCodemodeExtension(options)
       },
-      on: () => undefined,
-    } as unknown as Pi.ExtensionAPI)
-    const codemode = registered.find(tool => tool.name === 'codemode')
-    assert.ok(codemode !== undefined, 'codemode tool was not registered')
-    assert.ok(
-      codemode.description.includes(
-        `// @options: {"max_output_tokens": ${CODEMODE_OUTPUT_TOKENS}, "timeout_ms": 60000}`
-      ),
-      codemode.description
-    )
-    assert.doesNotMatch(codemode.description, /"max_output_tokens": 10000/)
+    }
+    const register = async (options?: { readonly models?: boolean }) => {
+      const registered: Pi.ToolDefinition[] = []
+      await createCodemodeExtension(
+        stubApi,
+        options
+      )({
+        registerTool: (tool: Pi.ToolDefinition) => {
+          registered.push(tool)
+        },
+        on: () => undefined,
+      } as unknown as Pi.ExtensionAPI)
+      const tool = registered.find(candidate => candidate.name === 'codemode')
+      assert.ok(tool !== undefined, 'codemode tool was not registered')
+      return tool
+    }
+    const leadCodemode = await register()
+    const childCodemode = await register({ models: false })
+    assert.deepEqual(received, [{ mode: 'only' }, { mode: 'only', models: false }])
+    for (const tool of [leadCodemode, childCodemode]) {
+      assert.ok(
+        tool.description.includes(
+          `// @options: {"max_output_tokens": ${CODEMODE_OUTPUT_TOKENS}, "timeout_ms": 60000}`
+        ),
+        tool.description
+      )
+      assert.doesNotMatch(tool.description, /"max_output_tokens": 10000/)
+    }
+    assert.match(leadCodemode.description, /`models`:/)
+    assert.doesNotMatch(childCodemode.description, /`models`:/)
   }
 )
 

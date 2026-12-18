@@ -239,11 +239,12 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
         const writerDeclared = declaredFor(writer.view.id)
         assert.ok(writerDeclared.length > 0)
         for (const tools of writerDeclared)
-          assert.deepEqual(
-            tools.split(','),
-            ['bash', 'codemode', 'edit', 'read', 'read_url', 'write'],
-            'write child keeps direct tools declared alongside codemode'
-          )
+          assert.equal(tools, 'codemode', 'write child declares only codemode to the model')
+        assert.deepEqual(
+          writer.view.resources?.tools.toSorted(),
+          ['bash', 'codemode', 'edit', 'read', 'read_url', 'write'],
+          'write child keeps all write tools active for codemode scripts'
+        )
         assert.ok(!existsSync(join(fixture.repository, 'from-script.txt')))
         assert.equal(
           served.filter(url => url === '/guide.md').length,

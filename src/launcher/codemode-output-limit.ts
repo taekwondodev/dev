@@ -8,7 +8,7 @@ import {
   type ParseCodemodeSource,
   type ParsedCodemodeSource,
 } from '../core/pi-internals.ts'
-import type { PiError } from '../core/pi-runtime.ts'
+import type { PiApi, PiError } from '../core/pi-runtime.ts'
 
 export type { ParseCodemodeSource } from '../core/pi-internals.ts'
 
@@ -36,7 +36,7 @@ const PI_EXAMPLE = '"max_output_tokens": 10000'
 const withLimitExample = (description: string): string =>
   description.replace(PI_EXAMPLE, `"max_output_tokens": ${CODEMODE_OUTPUT_TOKENS}`)
 
-export const showingOutputLimit =
+const showingOutputLimit =
   (codemode: Pi.ExtensionFactory): Pi.ExtensionFactory =>
   pi =>
     codemode({
@@ -48,6 +48,17 @@ export const showingOutputLimit =
             : tool
         ),
     })
+
+export const createCodemodeExtension = (
+  api: Pick<PiApi, 'createCodemodeExtension'>,
+  options?: { readonly models?: boolean }
+): Pi.ExtensionFactory =>
+  showingOutputLimit(
+    api.createCodemodeExtension({
+      mode: 'only',
+      ...(options?.models === undefined ? {} : { models: options.models }),
+    })
+  )
 
 const CUT_HEADER =
   /^Warning: truncated output \(original token count: (\d+)\)\nTotal output lines: (\d+)\n\n/

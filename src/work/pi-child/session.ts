@@ -24,8 +24,8 @@ import {
   fenceRuntimeDisposal,
 } from '../../compaction/index.ts'
 import {
+  createCodemodeExtension,
   loadCodemodeOutputLimit,
-  showingOutputLimit,
 } from '../../launcher/codemode-output-limit.ts'
 import {
   createWebExtension,
@@ -87,7 +87,7 @@ export interface AgentHost {
   readonly providerExtensions?: (childRuntime: Pi.ExtensionRuntime) => readonly Pi.Extension[]
   readonly profile?: Profile
   readonly codemode?: {
-    readonly showingOutputLimit: (codemode: Pi.ExtensionFactory) => Pi.ExtensionFactory
+    readonly createCodemodeExtension: typeof createCodemodeExtension
     readonly codemodeOutputLimit: Pi.ExtensionFactory
   }
   readonly resolveAddress?: AddressResolver
@@ -486,7 +486,7 @@ export const acquireSession = Effect.fn('acquireSession')(function* (
     },
     { concurrency: 'unbounded' }
   )
-  const applyShowingOutputLimit = host?.codemode?.showingOutputLimit ?? showingOutputLimit
+  const makeCodemodeExtension = host?.codemode?.createCodemodeExtension ?? createCodemodeExtension
   if (signal?.aborted) return yield* new ChildError({ message: RUN_CANCELLED })
   const providerExtensionsFor = host?.providerExtensions
   const includeGitInspect = request.access === 'read-only' && projectGitRoot !== undefined
@@ -542,12 +542,7 @@ export const acquireSession = Effect.fn('acquireSession')(function* (
             { name: WEB_EXTENSION, factory: createWebExtension(webReader).factory },
             {
               name: CODEMODE_EXTENSION,
-              factory: applyShowingOutputLimit(
-                loaded.api.createCodemodeExtension({
-                  mode: request.access === 'read-only' ? 'only' : 'on',
-                  models: false,
-                })
-              ),
+              factory: makeCodemodeExtension(loaded.api, { models: false }),
             },
             { name: 'dev:codemode-output-limit', factory: codemodeOutputLimit },
           ],
