@@ -393,6 +393,11 @@ try {
           opened.runtime.session.getActiveToolNames().includes(tool),
           `lead session keeps ${tool} active for codemode scripts`
         )
+      const leadBash = opened.runtime.session.getAllTools().find(tool => tool.name === 'bash')
+      assert.deepEqual(
+        { source: leadBash?.sourceInfo.source, path: leadBash?.sourceInfo.path },
+        { source: 'sdk', path: '<sdk:bash>' }
+      )
       const result = sessionResult('lead-limit')
       assert.equal(result.isError, false, result.text.slice(0, 400))
       assert.match(result.text, /HEAD-MARKa+LEAD-MIDDLEb+TAIL-MARK/)

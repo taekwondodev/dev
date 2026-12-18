@@ -11,6 +11,7 @@ import type {
   LoadExtensionsResult,
   ProjectTrustContext,
 } from '@earendil-works/pi-coding-agent'
+import { createDevBashToolDefinition } from '../../core/bash-tool.ts'
 import { loadPiProjectTrustResolver } from '../../core/pi-internals.ts'
 import type { PiApi } from '../../core/pi-runtime.ts'
 import type { LeadProgramStatus } from '../../core/program-status.ts'
@@ -583,7 +584,7 @@ const createRuntime = Effect.fnUntraced(function* (
       tools: ['+codemode'],
       customTools: [
         api.defineTool(
-          api.createBashToolDefinition(cwd, {
+          createDevBashToolDefinition(api, cwd, {
             ...(host.kind === 'bound' ? { operations: host.workspaceHost.shellOperations } : {}),
             commandPrefix: settingsManager.getShellCommandPrefix(),
           })

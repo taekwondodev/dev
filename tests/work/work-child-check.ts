@@ -191,7 +191,10 @@ const page = await tools.read_url({ url: ${JSON.stringify(guideUrl)} })
 let write = 'absent'
 try { write = String(await tools.write({ path: 'from-script.txt', content: 'x' })) } catch (error) { write = String(error) }
 let shell = 'absent'
-try { shell = String(await tools.bash({ command: 'echo ran' })) } catch (error) { shell = String(error) }
+try {
+  const ran = await tools.bash({ command: "printf '10%%\\r100%%\\n'" })
+  shell = typeof ran === 'object' && ran !== null && 'output' in ran ? String(ran.output) : String(ran)
+} catch (error) { shell = String(error) }
 return JSON.stringify({ title: page.title, method: page.method, outcome: page.outcome, models: typeof models, write, shell })
 `
         const assignment = (title: string) =>
@@ -244,6 +247,11 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
           writer.view.resources?.tools.toSorted(),
           ['bash', 'codemode', 'edit', 'read', 'read_url', 'write'],
           'write child keeps all write tools active for codemode scripts'
+        )
+        assert.match(
+          writer.text,
+          /"shell":"100%\\n"/,
+          'write child bash collapses progress-bar CR in structuredContent.output'
         )
         assert.ok(!existsSync(join(fixture.repository, 'from-script.txt')))
         assert.equal(

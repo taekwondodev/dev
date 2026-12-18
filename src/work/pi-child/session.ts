@@ -7,6 +7,7 @@ import type * as Pi from '@earendil-works/pi-coding-agent'
 
 import { GenerationId, READ_ONLY_CHILD_TOOLS, SKILL_COMMAND, SessionId, TaskId } from '../domain.ts'
 import { gitRoot, globalPiAgentDir, globalPiAuthPath } from '../../launcher/preferences.ts'
+import { createDevBashToolDefinition } from '../../core/bash-tool.ts'
 import { loadPi, type PiApi } from '../../core/pi-runtime.ts'
 import { acquireRuntime } from '../../workspace/runtime-coordination.ts'
 import {
@@ -586,7 +587,7 @@ export const acquireSession = Effect.fn('acquireSession')(function* (
   else
     accessTools = [
       loaded.api.defineTool(
-        loaded.api.createBashToolDefinition(request.cwd, {
+        createDevBashToolDefinition(loaded.api, request.cwd, {
           operations: tracker.operations,
           commandPrefix: settingsManager.getShellCommandPrefix(),
         })
