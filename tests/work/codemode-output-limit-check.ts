@@ -187,26 +187,58 @@ await claim(
   }
 )
 
+const assertOverLimit = async (
+  name: string,
+  full: string,
+  tokens: number,
+  lineNumber: number,
+  totalLines: number
+) => {
+  const path = join(directory, name)
+  writeFileSync(path, full)
+  const directRead = await readTool.execute(name, { path, offset: lineNumber, limit: 1 })
+  const directText = directRead.content
+    .flatMap(item => (item.type === 'text' ? [item.text] : []))
+    .join('')
+  assert.match(directText, /50KB|exceeds/i, `Pi read tool cannot return ${name}`)
+  const cut = piCut(full, tokens, path)
+  const result = withRecoveryHint(cut.text, path)
+  assert.ok(
+    result.includes(
+      `Line ${lineNumber} of ${totalLines} exceeds read's 50 KB limit. The full output is saved in ${path}; if you have bash, slice or filter that file there, otherwise rerun with filtering or multi-line formatting.`
+    ),
+    result
+  )
+  assert.doesNotMatch(result, /read that file with offset \d+ and limit 1/)
+}
+
 await claim(
-  'a single line exceeding read 50 KB limit gets a slice/filter recovery hint instead of an offset 1 limit 1 read instruction',
+  'a single line exceeding read 50 KB limit (ASCII, multiline, or multi-byte UTF-8) gets a slice/filter recovery hint instead of offset/limit read',
   async () => {
-    const hugeSingleLine = JSON.stringify({ payload: 'x'.repeat(60 * 1024) })
-    const path = join(directory, 'huge-single-line.txt')
-    writeFileSync(path, hugeSingleLine)
-    const directRead = await readTool.execute('huge', { path, offset: 1, limit: 1 })
-    const directText = directRead.content
-      .flatMap(item => (item.type === 'text' ? [item.text] : []))
-      .join('')
-    assert.match(directText, /50KB|exceeds/i, 'Pi read tool cannot return a >50 KB single line')
-    const cut = piCut(hugeSingleLine, 12_000, path)
-    const result = withRecoveryHint(cut.text, path)
-    assert.ok(
-      result.includes(
-        `Line 1 of 1 exceeds read's 50 KB limit. The full output is saved in ${path}; slice or filter it from a shell or codemode script instead of running the original script again.`
-      ),
-      result
+    await assertOverLimit(
+      'huge-single-line.txt',
+      JSON.stringify({ payload: 'x'.repeat(60 * 1024) }),
+      12_000,
+      1,
+      1
     )
-    assert.doesNotMatch(result, /read that file with offset 1 and limit 1/)
+    await assertOverLimit(
+      'huge-middle-line.txt',
+      `header\n${'x'.repeat(60 * 1024)}\nfooter`,
+      12_000,
+      2,
+      3
+    )
+    await assertOverLimit('huge-utf8-line.txt', '中'.repeat(20_000), 4_000, 1, 1)
+
+    const underLimit = 'x'.repeat(49 * 1024)
+    const underRecovered = await recover(underLimit, 12_000)
+    assert.ok(
+      underRecovered !== undefined,
+      '49 KB ASCII single line stays readable with offset 1 limit 1'
+    )
+    assert.deepEqual([underRecovered.first, underRecovered.last], [1, 1])
+    assert.equal(underRecovered.shown, underLimit)
   }
 )
 

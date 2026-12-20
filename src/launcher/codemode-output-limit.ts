@@ -122,11 +122,16 @@ export const withRecoveryHint = (text: string, path: string): string => {
     const lineStart = Math.max(shownStart, text.lastIndexOf('\n', headEnd - 1) + 1)
     const lineEndBreak = text.indexOf('\n', tailStart)
     const lineEnd = lineEndBreak === -1 || lineEndBreak > noteAt ? noteAt : lineEndBreak
+    const keptCodeUnits = headEnd - lineStart + (lineEnd - tailStart)
+    const keptUtf8Bytes =
+      Buffer.byteLength(text.slice(lineStart, headEnd), 'utf8') +
+      Buffer.byteLength(text.slice(tailStart, lineEnd), 'utf8')
+    const bytesPerCodeUnit = keptCodeUnits > 0 ? Math.max(1, keptUtf8Bytes / keptCodeUnits) : 1
     const estimatedLineBytes =
-      headEnd - lineStart + omittedTokens * CHARS_PER_TOKEN + (lineEnd - tailStart)
+      keptUtf8Bytes + Math.ceil(omittedTokens * CHARS_PER_TOKEN * bytesPerCodeUnit)
     hint =
       estimatedLineBytes > READ_MAX_BYTES
-        ? `Line ${first} of ${total} exceeds read's 50 KB limit. The full output is saved in ${path}; slice or filter it from a shell or codemode script instead of running the original script again.`
+        ? `Line ${first} of ${total} exceeds read's 50 KB limit. The full output is saved in ${path}; if you have bash, slice or filter that file there, otherwise rerun with filtering or multi-line formatting.`
         : `The missing text is in line ${first} of ${total}. The full output is saved in ${path}; to see that line without running the script again, read that file with offset ${first} and limit 1.`
   } else {
     hint = `The missing text is in lines ${first}-${last} of ${total}. The full output is saved in ${path}; to see those lines without running the script again, read that file with offset ${first} and limit ${last - first + 1}.`

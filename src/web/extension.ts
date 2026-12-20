@@ -71,22 +71,11 @@ export const ReadUrlResultSchema = Schema.Struct({
 export type ReadUrlResult = typeof ReadUrlResultSchema.Type
 
 const ReadUrlOutputSchema = Schema.Struct({
-  outcome: ReadUrlResultSchema.fields.outcome,
-  requestedUrl: Schema.optionalKey(Schema.String),
-  finalUrl: Schema.optionalKey(Schema.String),
-  title: Schema.optionalKey(Schema.String),
-  method: Schema.optionalKey(RetrievalMethod),
+  ...ReadUrlResultSchema.fields,
   status: Schema.optionalKey(Schema.Finite),
-  text: Schema.String,
   offset: Schema.Finite,
   end: Schema.Finite,
   totalChars: Schema.Finite,
-  complete: Schema.Boolean,
-  continuation: Schema.optionalKey(Schema.String),
-  links: Schema.Array(DocumentLink),
-  suggestions: Schema.Array(DocumentLink),
-  limitations: Schema.Array(Schema.String),
-  error: Schema.optionalKey(Schema.String),
 })
 
 const resultDescriptions: Partial<Record<keyof ReadUrlResult, string>> = {

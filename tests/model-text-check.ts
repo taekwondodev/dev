@@ -209,6 +209,10 @@ const surfaces: Record<string, readonly string[]> = {
       'Warning: truncated output (original token count: 100)\nTotal output lines: 50\n\n0123456789…90 tokens truncated…0123456789\n\n[Full output: /tmp/out.txt (read with offset/limit)]',
       '/tmp/out.txt'
     ),
+    withRecoveryHint(
+      'Warning: truncated output (original token count: 20000)\nTotal output lines: 1\n\n0123456789…19995 tokens truncated…0123456789\n\n[Full output: /tmp/out.txt (read with offset/limit)]',
+      '/tmp/out.txt'
+    ),
   ],
   'workspace model notices': [
     SWITCH_REQUESTED,
