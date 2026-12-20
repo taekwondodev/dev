@@ -28,14 +28,17 @@ const runDirect = <A>(work: () => Promise<A>): Effect.Effect<A, WorkspaceError> 
 
 export const makeDirectWorkspaceLifecycle = Effect.fnUntraced(function* (options?: {
   readonly root?: string
-}): Effect.fn.Return<WorkspaceLifecycle, never, Scope.Scope> {
-  const root = options?.root ?? defaultAuthorityRoot()
-  const engine = yield* Effect.acquireRelease(
-    Effect.sync(() => {
-      resolveIdentityGit()
-      return new WorkspaceEngine(root)
+}): Effect.fn.Return<WorkspaceLifecycle, WorkspaceError, Scope.Scope> {
+  const { root, engine } = yield* Effect.acquireRelease(
+    Effect.try({
+      try: () => {
+        const resolvedRoot = options?.root ?? defaultAuthorityRoot()
+        resolveIdentityGit()
+        return { root: resolvedRoot, engine: new WorkspaceEngine(resolvedRoot) }
+      },
+      catch: asWorkspaceError,
     }),
-    started => Effect.promise(() => started.close().catch(() => undefined))
+    started => Effect.promise(() => started.engine.close().catch(() => undefined))
   )
 
   return {

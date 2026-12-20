@@ -43,6 +43,9 @@ import {
   loadPiProjectTrustResolver,
 } from '../../src/core/pi-internals.ts'
 import { PiError } from '../../src/core/pi-runtime.ts'
+import * as Cause from 'effect/Cause'
+import { runReadOnlyWorkspaceCommand } from '../../src/workspace/command.ts'
+import { WorkspaceError } from '../../src/workspace/domain.ts'
 import { makeDirectWorkspaceLifecycle } from '../../src/workspace/direct-lifecycle.ts'
 import { acquireMaintenance, acquireRuntime } from '../../src/workspace/runtime-coordination.ts'
 import { loadInstalledPi, makeClaims } from './workspace-check-support.ts'
@@ -1765,7 +1768,10 @@ try {
               const exit = await Effect.runPromiseExit(
                 launch(
                   ['--probe-runtime', '--cwd', item.cwd, '--data-home', item.dataHome, '--profile', ${JSON.stringify(profiles.defaultProfile)}],
-                  { workspaceLifecycle }
+                  {
+                    workspaceLifecycle,
+                    coordination: { installationPath: ${JSON.stringify(sandbox)}, namespacePath: root },
+                  }
                 ).pipe(Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv(process.env))))
               )
               if (Exit.isSuccess(exit)) code = Number(process.exitCode ?? 0)
@@ -2499,6 +2505,7 @@ try {
           direct.releasePreExisting({ repositoryId, workspaceIds: [workspaceId] })
         )
         assert.equal(cleanedPreExisting.length, 1)
+        assert.equal(cleanedPreExisting[0]?.outcome, 'released')
         const unsupportedExit = await Effect.runPromiseExit(
           direct.attach({
             conversation: {
@@ -2510,9 +2517,28 @@ try {
           })
         )
         assert.equal(Exit.isFailure(unsupportedExit), true)
+        if (Exit.isFailure(unsupportedExit)) {
+          const squashed = Cause.squash(unsupportedExit.cause)
+          assert.ok(squashed instanceof WorkspaceError)
+          assert.equal(squashed.outcome, 'invalid')
+        }
       } finally {
         await Effect.runPromise(Scope.close(directScope, Exit.void))
       }
+
+      const symlinkRoot = join(sandbox, 'direct-symlink-root')
+      symlinkSync(directRoot, symlinkRoot)
+      const symlinkResult = await Effect.runPromise(
+        Effect.scoped(
+          runReadOnlyWorkspaceCommand(
+            makeDirectWorkspaceLifecycle({ root: symlinkRoot }),
+            { kind: 'list' },
+            { repositoryRoot: Effect.succeed(directRepo) }
+          )
+        )
+      )
+      assert.equal(symlinkResult.exitCode, 1)
+      assert.match(symlinkResult.text, /Checkout inspection failed:.*symlink/i)
     }
   )
   console.log(

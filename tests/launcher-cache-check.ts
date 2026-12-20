@@ -542,11 +542,13 @@ try {
     ],
     [
       './src/workspace/direct-lifecycle.ts',
-      ['node:worker_threads', 'worker_threads', 'workspace/release.ts', 'workspace/evidence.ts'],
-    ],
-    [
-      './src/workspace/direct-lifecycle.ts',
-      ['node:worker_threads', 'worker_threads', 'workspace/release.ts', 'workspace/evidence.ts'],
+      [
+        'node:worker_threads',
+        'worker_threads',
+        'workspace/release.ts',
+        'workspace/evidence.ts',
+        'workspace/evidence-records.ts',
+      ],
     ],
     [
       './src/launcher/session-modules.ts',

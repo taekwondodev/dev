@@ -550,7 +550,10 @@ const defaultWorkspaceCommandLifecycle: Effect.Effect<
     'Cannot load direct checkout lifecycle module',
     () => import('../workspace/direct-lifecycle.ts')
   ),
-  ({ makeDirectWorkspaceLifecycle }) => makeDirectWorkspaceLifecycle()
+  ({ makeDirectWorkspaceLifecycle }) =>
+    makeDirectWorkspaceLifecycle().pipe(
+      Effect.mapError(error => new LauncherError({ message: error.message, cause: error }))
+    )
 )
 
 export const launch = (
