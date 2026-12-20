@@ -164,6 +164,7 @@ const open = async (
     importFromPi,
     fixture,
     id: `compaction-${++sequence}`,
+    contextWindow: options.contextWindow ?? 131072,
     stream: parts => {
       const fn: StreamSimple = (_model, context, requestOptions) => {
         const stream = parts.eventStreams.createAssistantMessageEventStream()
@@ -229,7 +230,6 @@ const open = async (
       return fn
     },
   })
-  offline.model.contextWindow = options.contextWindow ?? 131072
   if (options.reasoning) offline.model.reasoning = true
   if (options.compat) (offline.model as unknown as Record<string, unknown>).compat = options.compat
   if (options.thinkingLevelMap)

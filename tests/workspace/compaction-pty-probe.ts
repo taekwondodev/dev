@@ -32,6 +32,7 @@ const offline = await makeOfflineModel({
   importFromPi,
   fixture: fixture.root,
   id: 'compaction-pty',
+  contextWindow: 131072,
   stream: parts => (_model, context, options) => {
     const stream = parts.eventStreams.createAssistantMessageEventStream()
     if (JSON.stringify(context).includes('You are a context summarization assistant.')) {
@@ -81,7 +82,6 @@ const offline = await makeOfflineModel({
     return stream
   },
 })
-offline.model.contextWindow = 131072
 const seed = (manager: Pi.SessionManager) => {
   manager.appendMessage({
     role: 'user',

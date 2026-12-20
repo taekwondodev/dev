@@ -199,6 +199,7 @@ export const makeOfflineModel = async (input: {
   readonly importFromPi: <Module>(path: string) => Promise<Module>
   readonly fixture: string
   readonly id: string
+  readonly contextWindow?: number
   readonly stream: (parts: ScriptedStreamParts) => StreamSimple
 }) => {
   const model: Model<'openai-completions'> = {
@@ -209,7 +210,7 @@ export const makeOfflineModel = async (input: {
     baseUrl: 'http://127.0.0.1:9/v1',
     reasoning: false,
     input: ['text'],
-    contextWindow: 200000,
+    contextWindow: input.contextWindow ?? 200000,
     maxTokens: 1000,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   }
