@@ -4,6 +4,7 @@ import {
   appendFileSync,
   cpSync,
   existsSync,
+  copyFileSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -472,6 +473,19 @@ try {
     entryNoDistRun.stdout.trim(),
     'SOURCE_RUNTIME',
     'DEV_NO_DIST=1 bypasses .dev/dist/launcher-cli.mjs and loads source CLI + runtime'
+  )
+
+  copyFileSync(
+    distEntryPath('launcher-cli', isolatedRoot),
+    join(cliFixture, '.dev', 'dist', 'launcher-cli.mjs')
+  )
+  rmSync(join(cliFixture, '.dev', 'dist', 'launcher-runtime.mjs'), { force: true })
+  const realCliFallbackRun = runEntryFixture()
+  assert.equal(realCliFallbackRun.status, 0, realCliFallbackRun.stderr)
+  assert.equal(
+    realCliFallbackRun.stdout.trim(),
+    'SOURCE_RUNTIME',
+    'real bundled .dev/dist/launcher-cli.mjs falls back to src/launcher/runtime.ts when launcher-runtime.mjs is absent'
   )
 
   writeFileSync(
