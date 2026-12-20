@@ -77,7 +77,8 @@ const LONG = Array.from(
 ).join('\n')
 const ASTRAL = `${'a'.repeat(999)}😀`.repeat(3)
 const server = createServer((request, response) => {
-  seen.push({ url: request.url ?? '', headers: request.headers })
+  if (request.url !== '/account-locked')
+    seen.push({ url: request.url ?? '', headers: request.headers })
   const url = new URL(request.url ?? '/', 'http://fixture')
   const reply = (
     status: number,
@@ -138,7 +139,8 @@ const server = createServer((request, response) => {
       return reply(200, 'text/plain', 'wave-1-ok')
     case '/wave-2':
       return reply(200, 'text/plain', 'wave-2-ok')
-    case '/account': {
+    case '/account':
+    case '/account-locked': {
       const cookie = request.headers.cookie ?? ''
       const markers = [
         [SECRET, 'ACCOUNT MARKER ORIGINAL'],
@@ -412,6 +414,21 @@ const openReader = (
     )
   )
 const outputs: string[] = []
+type SettledWork = Promise<
+  { readonly ok: true; readonly value: void } | { readonly ok: false; readonly error: unknown }
+>
+const settled = <T>(
+  run: () => Promise<T>
+): Promise<
+  { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: unknown }
+> =>
+  run().then(
+    value => ({ ok: true as const, value }),
+    (error: unknown) => ({ ok: false as const, error })
+  )
+let profileCancelWork: SettledWork = Promise.resolve({ ok: true, value: undefined })
+let lockedCookieWork: SettledWork = Promise.resolve({ ok: true, value: undefined })
+let httpsWebTransportWork: SettledWork = Promise.resolve({ ok: true, value: undefined })
 const read = async (
   reader: WebReader,
   request: Parameters<WebReader['read']>[0],
@@ -1130,94 +1147,92 @@ try {
       assert.equal(existsSync(stalePath), false, 'stale destination entries were pruned')
     }
   )
-  await claim(
-    'interrupting a blocked profile refresh terminates the stuck worker, releases the lock, and lets another refresh succeed immediately on a fresh worker',
-    async () => {
-      const cancelSource = join(fixture, 'profile-cancel-source')
-      const cancelHome = join(fixture, 'profile-cancel-home')
-      const cancelSourceProfile = join(cancelSource, 'Default')
-      mkdirSync(join(cancelSourceProfile, 'Network'), { recursive: true })
-      mkdirSync(cancelHome, { mode: 0o700 })
-      writeFileSync(
-        join(cancelSource, 'Local State'),
-        JSON.stringify({ profile: { last_used: 'Default' } })
-      )
-      const cancelCookies = join(cancelSourceProfile, 'Network', 'Cookies')
-      const initDb = new DatabaseSync(cancelCookies)
-      try {
-        initDb.exec('CREATE TABLE cookies(name TEXT, value TEXT)')
-      } finally {
-        initDb.close()
-      }
-      const otherSource = join(fixture, 'profile-cancel-other-source')
-      const otherHome = join(fixture, 'profile-cancel-other-home')
-      const otherSourceProfile = join(otherSource, 'Default')
-      mkdirSync(join(otherSourceProfile, 'Network'), { recursive: true })
-      mkdirSync(otherHome, { mode: 0o700 })
-      writeFileSync(
-        join(otherSource, 'Local State'),
-        JSON.stringify({ profile: { last_used: 'Default' } })
-      )
-      const otherDb = new DatabaseSync(join(otherSourceProfile, 'Network', 'Cookies'))
-      try {
-        otherDb.exec('CREATE TABLE cookies(name TEXT, value TEXT)')
-      } finally {
-        otherDb.close()
-      }
-      const owner = makeBrowserProfileOwner({
-        dataHome: cancelHome,
-        sourceUserData: cancelSource,
-        chromeExecutables: [chrome ?? process.execPath],
-      })
-      const otherOwner = makeBrowserProfileOwner({
-        dataHome: otherHome,
-        sourceUserData: otherSource,
-        chromeExecutables: [chrome ?? process.execPath],
-      })
-      const warm = await Effect.runPromise(owner.acquire(Date.now()))
-      warm.release()
-      const holder = new DatabaseSync(cancelCookies)
-      holder.exec('BEGIN EXCLUSIVE')
-      try {
-        holder.exec("INSERT INTO cookies VALUES ('k', 'v')")
-        const interrupted = await Effect.runPromise(
-          Effect.timeoutOption(owner.acquire(Date.now() + 1), Duration.millis(120))
-        )
-        assert.equal(
-          interrupted._tag,
-          'None',
-          'blocked refresh was interrupted before SQLite timeout'
-        )
-        const whileLocked = await Effect.runPromise(owner.status)
-        assert.equal(whileLocked.inUse, false, 'interrupted refresh released the profile lock')
-        assert.equal(whileLocked.copy?.complete, false, 'interrupted refresh stayed incomplete')
-        const parallelFresh = await Effect.runPromise(
-          Effect.timeoutOption(otherOwner.acquire(Date.now() + 2), Duration.millis(500))
-        )
-        assert.equal(
-          parallelFresh._tag,
-          'Some',
-          'another refresh succeeded immediately on a fresh worker while the original DB stayed locked'
-        )
-        if (parallelFresh._tag === 'Some') parallelFresh.value.release()
-      } finally {
-        holder.exec('ROLLBACK')
-        holder.close()
-      }
-      assert.equal(
-        (await Effect.runPromise(owner.status)).copy?.complete,
-        false,
-        'rolled-back cancelled copy remained incomplete until explicitly refreshed'
-      )
-      const recovered = await Effect.runPromise(owner.acquire(Date.now() + 3))
-      recovered.release()
-      assert.equal(
-        (await Effect.runPromise(owner.status)).copy?.complete,
-        true,
-        'next refresh succeeded on a fresh worker after cancellation'
-      )
+  profileCancelWork = settled(async () => {
+    const cancelSource = join(fixture, 'profile-cancel-source')
+    const cancelHome = join(fixture, 'profile-cancel-home')
+    const cancelSourceProfile = join(cancelSource, 'Default')
+    mkdirSync(join(cancelSourceProfile, 'Network'), { recursive: true })
+    mkdirSync(cancelHome, { mode: 0o700 })
+    writeFileSync(
+      join(cancelSource, 'Local State'),
+      JSON.stringify({ profile: { last_used: 'Default' } })
+    )
+    const cancelCookies = join(cancelSourceProfile, 'Network', 'Cookies')
+    const initDb = new DatabaseSync(cancelCookies)
+    try {
+      initDb.exec('CREATE TABLE cookies(name TEXT, value TEXT)')
+    } finally {
+      initDb.close()
     }
-  )
+    const otherSource = join(fixture, 'profile-cancel-other-source')
+    const otherHome = join(fixture, 'profile-cancel-other-home')
+    const otherSourceProfile = join(otherSource, 'Default')
+    mkdirSync(join(otherSourceProfile, 'Network'), { recursive: true })
+    mkdirSync(otherHome, { mode: 0o700 })
+    writeFileSync(
+      join(otherSource, 'Local State'),
+      JSON.stringify({ profile: { last_used: 'Default' } })
+    )
+    const otherDb = new DatabaseSync(join(otherSourceProfile, 'Network', 'Cookies'))
+    try {
+      otherDb.exec('CREATE TABLE cookies(name TEXT, value TEXT)')
+    } finally {
+      otherDb.close()
+    }
+    const owner = makeBrowserProfileOwner({
+      dataHome: cancelHome,
+      sourceUserData: cancelSource,
+      chromeExecutables: [chrome ?? process.execPath],
+    })
+    const otherOwner = makeBrowserProfileOwner({
+      dataHome: otherHome,
+      sourceUserData: otherSource,
+      chromeExecutables: [chrome ?? process.execPath],
+    })
+    const warm = await Effect.runPromise(owner.acquire(Date.now()))
+    warm.release()
+    const holder = new DatabaseSync(cancelCookies)
+    holder.exec('BEGIN EXCLUSIVE')
+    try {
+      holder.exec("INSERT INTO cookies VALUES ('k', 'v')")
+      const interrupted = await Effect.runPromise(
+        Effect.timeoutOption(owner.acquire(Date.now() + 1), Duration.millis(120))
+      )
+      assert.equal(
+        interrupted._tag,
+        'None',
+        'blocked refresh was interrupted before SQLite timeout'
+      )
+      const whileLocked = await Effect.runPromise(owner.status)
+      assert.equal(whileLocked.inUse, false, 'interrupted refresh released the profile lock')
+      assert.equal(whileLocked.copy?.complete, false, 'interrupted refresh stayed incomplete')
+      const parallelFresh = await Effect.runPromise(
+        Effect.timeoutOption(otherOwner.acquire(Date.now() + 2), Duration.millis(500))
+      )
+      assert.equal(
+        parallelFresh._tag,
+        'Some',
+        'another refresh succeeded immediately on a fresh worker while the original DB stayed locked'
+      )
+      if (parallelFresh._tag === 'Some') parallelFresh.value.release()
+    } finally {
+      holder.exec('ROLLBACK')
+      holder.close()
+    }
+    assert.equal(
+      (await Effect.runPromise(owner.status)).copy?.complete,
+      false,
+      'rolled-back cancelled copy remained incomplete until explicitly refreshed'
+    )
+    const recovered = await Effect.runPromise(owner.acquire(Date.now() + 3))
+    recovered.release()
+    assert.equal(
+      (await Effect.runPromise(owner.status)).copy?.complete,
+      true,
+      'next refresh succeeded on a fresh worker after cancellation'
+    )
+  })
+
   await claim(
     'prewarmed render host claims isolated spare targets, uses fast-path post without Runtime.enable, and closes unused spares on shutdown',
     async () => {
@@ -1431,6 +1446,216 @@ try {
       }
     )
   } else {
+    lockedCookieWork = settled(async () => {
+      const lockedSource = join(fixture, 'locked-cookie-source')
+      const lockedHome = join(fixture, 'locked-cookie-home')
+      const lockedProfileDir = join(lockedSource, 'Default', 'Network')
+      mkdirSync(lockedProfileDir, { recursive: true })
+      mkdirSync(lockedHome, { mode: 0o700 })
+      writeFileSync(
+        join(lockedSource, 'Local State'),
+        JSON.stringify({ profile: { last_used: 'Default' } })
+      )
+      const lockedCookiesPath = join(lockedProfileDir, 'Cookies')
+      const initLocked = new DatabaseSync(lockedCookiesPath)
+      try {
+        initLocked.exec('CREATE TABLE cookies(name TEXT, value TEXT)')
+      } finally {
+        initLocked.close()
+      }
+      const lockedOptions = {
+        dataHome: lockedHome,
+        sourceUserData: lockedSource,
+        chromeExecutables: CHROME_EXECUTABLES,
+      }
+      const lockedScope = Scope.makeUnsafe()
+      try {
+        const lockedReader = await Effect.runPromise(
+          Scope.provide(lockedScope)(
+            Effect.flatMap(
+              makeSessionRenderer({
+                dataHome: lockedHome,
+                profile: lockedOptions,
+                resolveAddress: renderResolver,
+                chromeArguments: ['--host-resolver-rules=MAP *.fixture.invalid 127.0.0.1'],
+                browserIdle: Duration.seconds(30),
+              }),
+              renderer =>
+                makeWebReader({
+                  renderer,
+                  resolveAddress: fixtureResolver,
+                  fetchLimits: {
+                    maxBytes: 96 * 1024,
+                    maxRedirects: 3,
+                    timeout: Duration.seconds(20),
+                  },
+                })
+            )
+          )
+        )
+        const holder = new DatabaseSync(lockedCookiesPath)
+        holder.exec('BEGIN EXCLUSIVE')
+        try {
+          const slice = documentOf(await read(lockedReader, { url: `${origin}/account-locked` }))
+          assert.equal(slice.document.method, 'html')
+          assert.match(
+            slice.document.limitations.join('\n'),
+            /Chrome unavailable: Couldn't copy Chrome's cookie database\. Close Chrome or retry/
+          )
+        } finally {
+          holder.exec('ROLLBACK')
+          holder.close()
+        }
+        const status = await Effect.runPromise(makeBrowserProfileOwner(lockedOptions).status)
+        assert.equal(status.inUse, false)
+        assert.equal(
+          status.copy?.complete,
+          false,
+          'the interrupted refresh is recorded as incomplete'
+        )
+      } finally {
+        await Effect.runPromise(Scope.close(lockedScope, Exit.void))
+      }
+    })
+    httpsWebTransportWork = settled(async () => {
+      const tlsDir = join(fixture, 'https-tls')
+      mkdirSync(tlsDir, { recursive: true, mode: 0o700 })
+      const keyPath = join(tlsDir, 'key.pem')
+      const certPath = join(tlsDir, 'cert.pem')
+      execFileSync(
+        'openssl',
+        [
+          'req',
+          '-x509',
+          '-newkey',
+          'rsa:2048',
+          '-nodes',
+          '-keyout',
+          keyPath,
+          '-out',
+          certPath,
+          '-days',
+          '1',
+          '-subj',
+          '/CN=app.fixture.invalid',
+          '-addext',
+          'subjectAltName=DNS:app.fixture.invalid',
+        ],
+        { stdio: ['ignore', 'ignore', 'pipe'] }
+      )
+      let workerDone = false
+      const gateResponses: ServerResponse[] = []
+      const flushGates = () => {
+        while (gateResponses.length > 0) {
+          const pending = gateResponses.shift()
+          if (pending !== undefined && !pending.writableEnded) {
+            pending.writeHead(200, { 'content-type': 'image/gif' })
+            pending.end('')
+          }
+        }
+      }
+      const httpsServer = createHttpsServer(
+        { key: readFileSync(keyPath), cert: readFileSync(certPath) },
+        (request, response) => {
+          if (request.url === '/gate') {
+            if (workerDone) {
+              response.writeHead(200, { 'content-type': 'image/gif' })
+              response.end('')
+            } else gateResponses.push(response)
+            return
+          }
+          if (request.url === '/worker-done') {
+            workerDone = true
+            flushGates()
+            response.writeHead(204)
+            response.end()
+            return
+          }
+          if (request.url === '/wt-worker.js') {
+            response.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8' })
+            response.end(
+              `const lines = ["worker secure: " + String(self.isSecureContext)];
+try { new WebTransport("https://app.fixture.invalid/wt"); lines.push("worker webtransport: opened") }
+catch (error) { lines.push("worker webtransport: " + error.name + ": " + error.message) }
+postMessage(lines.join("\\n"))`
+            )
+            return
+          }
+          response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+          response.end(
+            `<!doctype html><html><head><title>HTTPS WebTransport</title></head><body><pre id="out"></pre><script>
+const lines = ["page secure: " + String(window.isSecureContext)]
+try { new WebTransport("https://app.fixture.invalid/wt"); lines.push("page webtransport: opened") }
+catch (error) { lines.push("page webtransport: " + error.name + ": " + error.message) }
+const finish = () => {
+  document.getElementById("out").textContent = lines.join("\\n")
+  fetch("/worker-done").catch(() => {})
+}
+const worker = new Worker("/wt-worker.js")
+worker.onmessage = event => { lines.push(event.data); finish() }
+worker.onerror = error => { lines.push("worker error: " + error.message); finish() }
+</script><img src="/gate"></body></html>`
+          )
+        }
+      )
+      await new Promise<void>(resolve => {
+        httpsServer.listen(0, '127.0.0.1', () => resolve())
+      })
+      try {
+        const httpsAddr = httpsServer.address()
+        if (httpsAddr === null || typeof httpsAddr === 'string')
+          throw new Error('https fixture server has no port')
+        const httpsScope = Scope.makeUnsafe()
+        const httpsUserData = join(fixture, 'https-chrome-profile')
+        mkdirSync(httpsUserData, { recursive: true, mode: 0o700 })
+        try {
+          const rendered = await Effect.runPromise(
+            Scope.provide(httpsScope)(
+              Effect.gen(function* () {
+                const browser = yield* launchChrome({
+                  executable: chrome,
+                  userDataDir: httpsUserData,
+                  extraArguments: [
+                    '--host-resolver-rules=MAP *.fixture.invalid 127.0.0.1',
+                    '--ignore-certificate-errors',
+                  ],
+                })
+                const host = yield* makeRenderHost(browser, {
+                  admit: url =>
+                    url.startsWith(`https://app.fixture.invalid:${httpsAddr.port}/`)
+                      ? Effect.void
+                      : Effect.fail(
+                          new WebNetworkError({
+                            reason: 'destination',
+                            message: `blocked ${url}`,
+                          })
+                        ),
+                })
+                return yield* host.render(`https://app.fixture.invalid:${httpsAddr.port}/`, {
+                  timeout: Duration.seconds(20),
+                  maxHtmlChars: 96 * 1024,
+                })
+              })
+            )
+          )
+          assert.match(rendered.html, /page secure: true/)
+          assert.match(
+            rendered.html,
+            /page webtransport: SecurityError: WebTransport is disabled in browser reads/
+          )
+          assert.match(rendered.html, /worker secure: true/)
+          assert.match(
+            rendered.html,
+            /worker webtransport: SecurityError: WebTransport is disabled in browser reads/
+          )
+        } finally {
+          await Effect.runPromise(Scope.close(httpsScope, Exit.void))
+        }
+      } finally {
+        flushGates()
+        httpsServer.close()
+      }
+    })
     await claim(
       'a JavaScript-only page is rendered by the installed Chrome from a disposable profile copy: rendered text appears, non-public subrequests are blocked before connecting, and the source profile is unchanged',
       async () => {
@@ -1699,32 +1924,8 @@ try {
     await claim(
       'a cookie database locked exclusively by Chrome fails the coherent snapshot with an actionable limitation on the static text, without launching',
       async () => {
-        await Effect.runPromise(reader.endSession('locked cookie test'))
-        assert.equal(
-          (await Effect.runPromise(profileOwner.revoke(Duration.seconds(10)))).kind,
-          'removed'
-        )
-        await Effect.runPromise(profileOwner.enable)
-        const holder = new DatabaseSync(cookiesPath)
-        holder.exec('BEGIN EXCLUSIVE')
-        try {
-          const slice = documentOf(await read(reader, { url: `${origin}/account` }))
-          assert.equal(slice.document.method, 'html')
-          assert.match(
-            slice.document.limitations.join('\n'),
-            /Chrome unavailable: Couldn't copy Chrome's cookie database\. Close Chrome or retry/
-          )
-        } finally {
-          holder.exec('ROLLBACK')
-          holder.close()
-        }
-        const status = await Effect.runPromise(makeBrowserProfileOwner(profileOptions).status)
-        assert.equal(status.inUse, false)
-        assert.equal(
-          status.copy?.complete,
-          false,
-          'the interrupted refresh is recorded as incomplete'
-        )
+        const outcome = await lockedCookieWork
+        if (!outcome.ok) throw outcome.error
       }
     )
     await claim(
@@ -1990,146 +2191,18 @@ try {
     await claim(
       'on an HTTPS secure context, WebTransport is disabled in both the page and a dedicated worker with SecurityError',
       async () => {
-        const tlsDir = join(fixture, 'https-tls')
-        mkdirSync(tlsDir, { recursive: true, mode: 0o700 })
-        const keyPath = join(tlsDir, 'key.pem')
-        const certPath = join(tlsDir, 'cert.pem')
-        execFileSync(
-          'openssl',
-          [
-            'req',
-            '-x509',
-            '-newkey',
-            'rsa:2048',
-            '-nodes',
-            '-keyout',
-            keyPath,
-            '-out',
-            certPath,
-            '-days',
-            '1',
-            '-subj',
-            '/CN=app.fixture.invalid',
-            '-addext',
-            'subjectAltName=DNS:app.fixture.invalid',
-          ],
-          { stdio: ['ignore', 'ignore', 'pipe'] }
-        )
-        let workerDone = false
-        const gateResponses: ServerResponse[] = []
-        const flushGates = () => {
-          while (gateResponses.length > 0) {
-            const pending = gateResponses.shift()
-            if (pending !== undefined && !pending.writableEnded) {
-              pending.writeHead(200, { 'content-type': 'image/gif' })
-              pending.end('')
-            }
-          }
-        }
-        const httpsServer = createHttpsServer(
-          { key: readFileSync(keyPath), cert: readFileSync(certPath) },
-          (request, response) => {
-            if (request.url === '/gate') {
-              if (workerDone) {
-                response.writeHead(200, { 'content-type': 'image/gif' })
-                response.end('')
-              } else gateResponses.push(response)
-              return
-            }
-            if (request.url === '/worker-done') {
-              workerDone = true
-              flushGates()
-              response.writeHead(204)
-              response.end()
-              return
-            }
-            if (request.url === '/wt-worker.js') {
-              response.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8' })
-              response.end(
-                `const lines = ["worker secure: " + String(self.isSecureContext)];
-try { new WebTransport("https://app.fixture.invalid/wt"); lines.push("worker webtransport: opened") }
-catch (error) { lines.push("worker webtransport: " + error.name + ": " + error.message) }
-postMessage(lines.join("\\n"))`
-              )
-              return
-            }
-            response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-            response.end(
-              `<!doctype html><html><head><title>HTTPS WebTransport</title></head><body><pre id="out"></pre><script>
-const lines = ["page secure: " + String(window.isSecureContext)]
-try { new WebTransport("https://app.fixture.invalid/wt"); lines.push("page webtransport: opened") }
-catch (error) { lines.push("page webtransport: " + error.name + ": " + error.message) }
-const finish = () => {
-  document.getElementById("out").textContent = lines.join("\\n")
-  fetch("/worker-done").catch(() => {})
-}
-const worker = new Worker("/wt-worker.js")
-worker.onmessage = event => { lines.push(event.data); finish() }
-worker.onerror = error => { lines.push("worker error: " + error.message); finish() }
-</script><img src="/gate"></body></html>`
-            )
-          }
-        )
-        await new Promise<void>(resolve => {
-          httpsServer.listen(0, '127.0.0.1', () => resolve())
-        })
-        try {
-          const httpsAddr = httpsServer.address()
-          if (httpsAddr === null || typeof httpsAddr === 'string')
-            throw new Error('https fixture server has no port')
-          const httpsScope = Scope.makeUnsafe()
-          const httpsUserData = join(fixture, 'https-chrome-profile')
-          mkdirSync(httpsUserData, { recursive: true, mode: 0o700 })
-          try {
-            const rendered = await Effect.runPromise(
-              Scope.provide(httpsScope)(
-                Effect.gen(function* () {
-                  const browser = yield* launchChrome({
-                    executable: chrome,
-                    userDataDir: httpsUserData,
-                    extraArguments: [
-                      '--host-resolver-rules=MAP *.fixture.invalid 127.0.0.1',
-                      '--ignore-certificate-errors',
-                    ],
-                  })
-                  const host = yield* makeRenderHost(browser, {
-                    admit: url =>
-                      url.startsWith(`https://app.fixture.invalid:${httpsAddr.port}/`)
-                        ? Effect.void
-                        : Effect.fail(
-                            new WebNetworkError({
-                              reason: 'destination',
-                              message: `blocked ${url}`,
-                            })
-                          ),
-                  })
-                  return yield* host.render(`https://app.fixture.invalid:${httpsAddr.port}/`, {
-                    timeout: Duration.seconds(20),
-                    maxHtmlChars: 96 * 1024,
-                  })
-                })
-              )
-            )
-            assert.match(rendered.html, /page secure: true/)
-            assert.match(
-              rendered.html,
-              /page webtransport: SecurityError: WebTransport is disabled in browser reads/
-            )
-            assert.match(rendered.html, /worker secure: true/)
-            assert.match(
-              rendered.html,
-              /worker webtransport: SecurityError: WebTransport is disabled in browser reads/
-            )
-          } finally {
-            await Effect.runPromise(Scope.close(httpsScope, Exit.void))
-          }
-        } finally {
-          flushGates()
-          httpsServer.close()
-        }
+        const outcome = await httpsWebTransportWork
+        if (!outcome.ok) throw outcome.error
       }
     )
   }
+  await claim(
+    'interrupting a blocked profile refresh terminates the stuck worker, releases the lock, and lets another refresh succeed immediately on a fresh worker',
+    async () => {
+      const outcome = await profileCancelWork
+      if (!outcome.ok) throw outcome.error
+    }
+  )
   await claim(
     'no tool result, model-facing text or limitation produced during this run carries fixture credentials',
     () => {
@@ -2139,6 +2212,7 @@ worker.onerror = error => { lines.push("worker error: " + error.message); finish
     }
   )
 } finally {
+  await Promise.all([profileCancelWork, lockedCookieWork, httpsWebTransportWork])
   await Effect.runPromise(Scope.close(readerScope, Exit.void))
   server.close()
   rmSync(fixture, { recursive: true, force: true })

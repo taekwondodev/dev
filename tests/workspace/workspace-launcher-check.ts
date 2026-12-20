@@ -50,6 +50,7 @@ import { bundledWorkerUrl, openLifecycle } from './workspace-test-lifecycle.ts'
 type SessionMessage = Parameters<Pi.SessionManager['appendMessage']>[0]
 
 const devRoot = fileURLToPath(new URL('../..', import.meta.url))
+
 const { pi, packageInfo, importFromPi } = await loadInstalledPi()
 let repoTemplate: string | undefined
 const initRepository = (cwd: string) => {
@@ -1681,9 +1682,6 @@ try {
         join(trustRepo, '.pi', 'extensions', 'trust-probe.js'),
         "export default function () { process.stdout.write('TRUST_PROBE_EXTENSION_LOADED\\n') }\n"
       )
-      const trustAgentHome = join(sandbox, 'trust-fast-path-home')
-      const trustAgentDir = join(trustAgentHome, '.pi', 'agent')
-      mkdirSync(trustAgentDir, { recursive: true })
       const trustDataHome = join(sandbox, 'trust-fast-path-data')
       mkdirSync(trustDataHome, { mode: 0o700 })
 
@@ -1698,121 +1696,124 @@ try {
             return nextResolve(specifier, context);
           },
         });`
-      const runTrustProbe = () =>
-        spawnSync(
+      interface TrustProbeCase {
+        readonly name: string
+        readonly cwd: string
+        readonly home: string
+        readonly dataHome: string
+      }
+      const makeProbeCaseSpec = (
+        caseName: string,
+        targetCwd: string,
+        setup?: (agentDir: string) => void
+      ): TrustProbeCase => {
+        const probeHome = join(sandbox, `trust-case-home-${caseName}`)
+        const probeAgentDir = join(probeHome, '.pi', 'agent')
+        const probeDataHome = join(sandbox, `trust-case-data-${caseName}`)
+        mkdirSync(probeAgentDir, { recursive: true })
+        mkdirSync(probeDataHome, { mode: 0o700 })
+        setup?.(probeAgentDir)
+        return { name: caseName, cwd: targetCwd, home: probeHome, dataHome: probeDataHome }
+      }
+      const runProbeBatch = (
+        cases: readonly TrustProbeCase[],
+        withPreload: boolean
+      ): Record<
+        string,
+        { readonly status: number; readonly stdout: string; readonly stderr: string }
+      > => {
+        const batchScript = `
+          import { Worker } from 'node:worker_threads'
+          import * as ConfigProvider from 'effect/ConfigProvider'
+          import * as Effect from 'effect/Effect'
+          import * as Exit from 'effect/Exit'
+          ${driverPrelude}
+          const origStdout = process.stdout.write.bind(process.stdout)
+          const origStderr = process.stderr.write.bind(process.stderr)
+          const cases = JSON.parse(process.env.TRUST_PROBE_CASES ?? '[]')
+          const results = {}
+          for (const item of cases) {
+            let stdout = ''
+            let stderr = ''
+            const workerExits = []
+            const capture = target => (chunk, encoding, cb) => {
+              const text = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString(typeof encoding === 'string' ? encoding : 'utf8')
+              if (target === 'stdout') stdout += text
+              else stderr += text
+              if (typeof encoding === 'function') encoding()
+              else if (typeof cb === 'function') cb()
+              return true
+            }
+            process.env.HOME = item.home
+            process.stdout.write = capture('stdout')
+            process.stderr.write = capture('stderr')
+            process.exitCode = 0
+            let code = 0
+            try {
+              const root = process.env.LAUNCHER_CHECK_ROOT
+              const workspaceLifecycle = Effect.suspend(() =>
+                makeWorkspaceLifecycle({
+                  root,
+                  startWorker: (url, options) => {
+                    const worker = new Worker(bundledWorker === null ? url : new URL(bundledWorker), options)
+                    workerExits.push(new Promise(resolve => worker.once('exit', resolve)))
+                    return worker
+                  },
+                })
+              )
+              const exit = await Effect.runPromiseExit(
+                launch(
+                  ['--probe-runtime', '--cwd', item.cwd, '--data-home', item.dataHome, '--profile', ${JSON.stringify(profiles.defaultProfile)}],
+                  { workspaceLifecycle }
+                ).pipe(Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv(process.env))))
+              )
+              if (Exit.isSuccess(exit)) code = Number(process.exitCode ?? 0)
+              else {
+                stderr += String(exit.cause) + '\\n'
+                code = 1
+              }
+            } catch (error) {
+              stderr += (error instanceof Error ? error.stack ?? error.message : String(error)) + '\\n'
+              code = 1
+            } finally {
+              await Promise.all(workerExits)
+              process.stdout.write = origStdout
+              process.stderr.write = origStderr
+            }
+            results[item.name] = { status: code, stdout, stderr }
+          }
+          origStdout(JSON.stringify(results))
+        `
+        const batchRun = spawnSync(
           process.execPath,
           [
-            '--import',
-            `data:text/javascript,${encodeURIComponent(trustPreload)}`,
+            ...(withPreload
+              ? ['--import', `data:text/javascript,${encodeURIComponent(trustPreload)}`]
+              : []),
             '--input-type=module',
             '--eval',
-            driver,
-            '--',
-            '--probe-runtime',
-            '--cwd',
-            trustRepo,
-            '--data-home',
-            trustDataHome,
-            '--profile',
-            profiles.defaultProfile,
+            batchScript,
           ],
           {
             cwd: devRoot,
             encoding: 'utf8',
             env: {
               ...process.env,
-              HOME: trustAgentHome,
               DEV_PROFILES: profiles.root,
               LAUNCHER_CHECK_ROOT: authorityRoot,
               PI_OFFLINE: '1',
               PI_TELEMETRY_DISABLED: '1',
+              TRUST_PROBE_CASES: JSON.stringify(cases),
             },
             timeout: 60_000,
           }
         )
-
-      const untrustedNonUi = runTrustProbe()
-      assert.equal(untrustedNonUi.status, 0, untrustedNonUi.stderr)
-      assert.match(untrustedNonUi.stdout, /runtime probe: ok/)
-      assert.ok(
-        !untrustedNonUi.stdout.includes('TRUST_PROBE_EXTENSION_LOADED'),
-        'untrusted non-UI project does not execute project extension'
-      )
-
-      const trustStore = new pi.ProjectTrustStore(trustAgentDir)
-      trustStore.set(trustRepo, true)
-      const trustedStored = runTrustProbe()
-      assert.equal(trustedStored.status, 0, trustedStored.stderr)
-      assert.ok(
-        trustedStored.stdout.includes('TRUST_PROBE_EXTENSION_LOADED'),
-        'stored trusted project executes project extension without importing project-trust.js'
-      )
-
-      trustStore.set(trustRepo, false)
-      const untrustedStored = runTrustProbe()
-      assert.equal(untrustedStored.status, 0, untrustedStored.stderr)
-      assert.ok(
-        !untrustedStored.stdout.includes('TRUST_PROBE_EXTENSION_LOADED'),
-        'stored untrusted project blocks project extension without importing project-trust.js'
-      )
-
-      rmSync(join(trustAgentDir, 'trust.json'), { force: true })
-      writeFileSync(join(trustAgentDir, 'settings.json'), '{"defaultProjectTrust":"always"}\n')
-      const trustedDefault = runTrustProbe()
-      assert.equal(trustedDefault.status, 0, trustedDefault.stderr)
-      assert.ok(
-        trustedDefault.stdout.includes('TRUST_PROBE_EXTENSION_LOADED'),
-        'defaultProjectTrust=always executes project extension without importing project-trust.js'
-      )
-
-      writeFileSync(join(trustAgentDir, 'settings.json'), '{"defaultProjectTrust":"never"}\n')
-      const neverDefault = runTrustProbe()
-      assert.equal(neverDefault.status, 0, neverDefault.stderr)
-      assert.ok(
-        !neverDefault.stdout.includes('TRUST_PROBE_EXTENSION_LOADED'),
-        'defaultProjectTrust=never blocks project extension without importing project-trust.js'
-      )
-
-      trustStore.set(trustRepo, false)
-      mkdirSync(join(trustAgentDir, 'extensions'), { recursive: true })
-      writeFileSync(
-        join(trustAgentDir, 'extensions', 'allow-trust.js'),
-        "export default function (pi) { pi.on('project_trust', () => ({ trusted: 'yes' })) }\n"
-      )
-      const handlerDelegated = spawnSync(
-        process.execPath,
-        [
-          '--input-type=module',
-          '--eval',
-          driver,
-          '--',
-          '--probe-runtime',
-          '--cwd',
-          trustRepo,
-          '--data-home',
-          trustDataHome,
-          '--profile',
-          profiles.defaultProfile,
-        ],
-        {
-          cwd: devRoot,
-          encoding: 'utf8',
-          env: {
-            ...process.env,
-            HOME: trustAgentHome,
-            DEV_PROFILES: profiles.root,
-            LAUNCHER_CHECK_ROOT: authorityRoot,
-            PI_OFFLINE: '1',
-            PI_TELEMETRY_DISABLED: '1',
-          },
-          timeout: 60_000,
-        }
-      )
-      assert.equal(handlerDelegated.status, 0, handlerDelegated.stderr)
-      assert.ok(
-        handlerDelegated.stdout.includes('TRUST_PROBE_EXTENSION_LOADED'),
-        'project_trust extension handler delegates to project-trust.js and overrides stored untrusted decision'
-      )
+        assert.equal(batchRun.status, 0, batchRun.stderr)
+        return JSON.parse(batchRun.stdout) as Record<
+          string,
+          { readonly status: number; readonly stdout: string; readonly stderr: string }
+        >
+      }
 
       const worktreeSuiteRoot = join(sandbox, 'worktree-trust-suite')
       const trustedParent = join(worktreeSuiteRoot, 'trusted-parent')
@@ -1861,99 +1862,128 @@ try {
       const wtAgentHome = join(worktreeSuiteRoot, 'home')
       const wtAgentDir = join(wtAgentHome, '.pi', 'agent')
       mkdirSync(wtAgentDir, { recursive: true })
-      const wtDataHome = join(worktreeSuiteRoot, 'data')
-      mkdirSync(wtDataHome, { mode: 0o700 })
       const wtTrustStore = new pi.ProjectTrustStore(wtAgentDir)
-      const runWorktreeProbe = (targetCwd: string, withPreload = true) =>
-        spawnSync(
-          process.execPath,
-          [
-            ...(withPreload
-              ? ['--import', `data:text/javascript,${encodeURIComponent(trustPreload)}`]
-              : []),
-            '--input-type=module',
-            '--eval',
-            driver,
-            '--',
-            '--probe-runtime',
-            '--cwd',
-            targetCwd,
-            '--data-home',
-            wtDataHome,
-            '--profile',
-            profiles.defaultProfile,
-          ],
-          {
-            cwd: devRoot,
-            encoding: 'utf8',
-            env: {
-              ...process.env,
-              HOME: wtAgentHome,
-              DEV_PROFILES: profiles.root,
-              LAUNCHER_CHECK_ROOT: authorityRoot,
-              PI_OFFLINE: '1',
-              PI_TELEMETRY_DISABLED: '1',
-            },
-            timeout: 60_000,
-          }
-        )
 
-      wtTrustStore.set(mainRepo, true)
-      const worktreeInherited = runWorktreeProbe(linkedWorktree)
-      assert.equal(worktreeInherited.status, 0, worktreeInherited.stderr)
-      assert.ok(
-        worktreeInherited.stdout.includes('WORKTREE_TRUST_PROBE_LOADED'),
-        'worktree inherits persisted Trust from main checkout without importing project-trust.js'
+      const warmLeasePreload = `import assert from 'node:assert/strict';
+        import { registerHooks } from 'node:module';
+        registerHooks({
+          resolve(specifier, context, nextResolve) {
+            const resolved = nextResolve(specifier, context)
+            assert.notEqual(specifier, 'node:sqlite', 'warm runtime lease must not load node:sqlite');
+            assert.ok(
+              !specifier.endsWith('/workspace/authority.ts') &&
+                specifier !== '../workspace/authority.ts' &&
+                !resolved.url.endsWith('/src/workspace/authority.ts'),
+              'warm runtime lease must not load workspace/authority.ts: ' + resolved.url
+            );
+            return resolved;
+          },
+        });`
+
+      const fastPathResults = runProbeBatch(
+        [
+          makeProbeCaseSpec('untrusted-non-ui', trustRepo),
+          makeProbeCaseSpec('trusted-stored', trustRepo, dir => {
+            new pi.ProjectTrustStore(dir).set(trustRepo, true)
+          }),
+          makeProbeCaseSpec('untrusted-stored', trustRepo, dir => {
+            new pi.ProjectTrustStore(dir).set(trustRepo, false)
+          }),
+          makeProbeCaseSpec('trusted-default', trustRepo, dir => {
+            writeFileSync(join(dir, 'settings.json'), '{"defaultProjectTrust":"always"}\n')
+          }),
+          makeProbeCaseSpec('never-default', trustRepo, dir => {
+            writeFileSync(join(dir, 'settings.json'), '{"defaultProjectTrust":"never"}\n')
+          }),
+          makeProbeCaseSpec('wt-inherited', linkedWorktree, dir => {
+            new pi.ProjectTrustStore(dir).set(mainRepo, true)
+          }),
+          makeProbeCaseSpec('wt-subdir-inherited', linkedSubdir, dir => {
+            new pi.ProjectTrustStore(dir).set(mainRepo, true)
+          }),
+          makeProbeCaseSpec('wt-subdir-refused', linkedSubdir, dir => {
+            new pi.ProjectTrustStore(dir).set(mainRepo, false)
+          }),
+          makeProbeCaseSpec('wt-parent-inherited', linkedWorktree, dir => {
+            new pi.ProjectTrustStore(dir).set(trustedParent, true)
+          }),
+          makeProbeCaseSpec('wt-sibling-refused', siblingUnderParent, dir => {
+            const store = new pi.ProjectTrustStore(dir)
+            store.set(trustedParent, true)
+            store.set(mainRepo, false)
+          }),
+          makeProbeCaseSpec('wt-local-override', siblingUnderParent, dir => {
+            const store = new pi.ProjectTrustStore(dir)
+            store.set(trustedParent, true)
+            store.set(mainRepo, false)
+            store.set(siblingUnderParent, true)
+          }),
+        ],
+        true
       )
-      assert.ok(
-        worktreeInherited.stdout.includes('worktree-local-skill'),
-        'worktree loads project-local .agents/skills when inheriting persisted trust'
+      const delegatedResults = runProbeBatch(
+        [
+          makeProbeCaseSpec('handler-delegated', trustRepo, dir => {
+            new pi.ProjectTrustStore(dir).set(trustRepo, false)
+            mkdirSync(join(dir, 'extensions'), { recursive: true })
+            writeFileSync(
+              join(dir, 'extensions', 'allow-trust.js'),
+              "export default function (pi) { pi.on('project_trust', () => ({ trusted: 'yes' })) }\n"
+            )
+          }),
+          makeProbeCaseSpec('wt-undecided-fallback', linkedWorktree, dir => {
+            new pi.ProjectTrustStore(dir).set(mainRepo, true)
+            mkdirSync(join(dir, 'extensions'), { recursive: true })
+            writeFileSync(
+              join(dir, 'extensions', 'undecided-trust.js'),
+              "export default function (pi) { pi.on('project_trust', () => ({ trusted: 'undecided' })) }\n"
+            )
+          }),
+          makeProbeCaseSpec('wt-override-deny', linkedWorktree, dir => {
+            new pi.ProjectTrustStore(dir).set(mainRepo, true)
+            mkdirSync(join(dir, 'extensions'), { recursive: true })
+            writeFileSync(
+              join(dir, 'extensions', 'undecided-trust.js'),
+              "export default function (pi) { pi.on('project_trust', () => ({ trusted: 'no' })) }\n"
+            )
+          }),
+        ],
+        false
+      )
+      const warmLeaseProbe = spawnSync(
+        process.execPath,
+        [
+          '--import',
+          `data:text/javascript,${encodeURIComponent(warmLeasePreload)}`,
+          '--input-type=module',
+          '--eval',
+          `
+            import * as Effect from 'effect/Effect'
+            import * as Exit from 'effect/Exit'
+            import * as Scope from 'effect/Scope'
+            import { acquireRuntime } from ${JSON.stringify(new URL('../../src/workspace/runtime-coordination.ts', import.meta.url).href)}
+            const scope = Scope.makeUnsafe()
+            const lease = await Effect.runPromise(
+              Scope.provide(scope)(acquireRuntime(${JSON.stringify(trustDataHome)}, {
+                installationPath: ${JSON.stringify(sandbox)},
+                namespacePath: ${JSON.stringify(authorityRoot)},
+              }))
+            )
+            try {
+              await Effect.runPromise(lease.prepare)
+              await Effect.runPromise(lease.creating(lease.protect({ path: ${JSON.stringify(join(trustDataHome, 'warm-session.jsonl'))}, sessionId: 'warm-lease' })))
+              await Effect.runPromise(lease.protect({ path: ${JSON.stringify(join(trustDataHome, 'warm-session.jsonl'))}, sessionId: 'warm-lease' }))
+            } finally {
+              await Effect.runPromise(Scope.close(scope, Exit.void))
+            }
+          `,
+        ],
+        { cwd: devRoot, encoding: 'utf8', timeout: 30_000 }
       )
 
-      const subdirInherited = runWorktreeProbe(linkedSubdir)
-      assert.equal(subdirInherited.status, 0, subdirInherited.stderr)
-      assert.ok(
-        subdirInherited.stdout.includes('SUBDIR_TRUST_PROBE_LOADED'),
-        'subdirectory inside a verified worktree inherits persisted trust and executes project extension without importing project-trust.js'
-      )
-
-      rmSync(join(wtAgentDir, 'trust.json'), { force: true })
-      wtTrustStore.set(mainRepo, false)
-      const subdirRefused = runWorktreeProbe(linkedSubdir)
-      assert.equal(subdirRefused.status, 0, subdirRefused.stderr)
-      assert.ok(
-        !subdirRefused.stdout.includes('SUBDIR_TRUST_PROBE_LOADED'),
-        'subdirectory inside a verified worktree stays untrusted when main checkout is explicitly untrusted'
-      )
-
-      rmSync(join(wtAgentDir, 'trust.json'), { force: true })
       wtTrustStore.set(trustedParent, true)
-      const parentInherited = runWorktreeProbe(linkedWorktree)
-      assert.equal(parentInherited.status, 0, parentInherited.stderr)
-      assert.ok(
-        parentInherited.stdout.includes('WORKTREE_TRUST_PROBE_LOADED'),
-        'worktree outside trusted parent inherits Trust parent folder from main checkout'
-      )
-
       wtTrustStore.set(mainRepo, false)
-      const siblingRefusedUnderTrustedParent = runWorktreeProbe(siblingUnderParent)
-      assert.equal(
-        siblingRefusedUnderTrustedParent.status,
-        0,
-        siblingRefusedUnderTrustedParent.stderr
-      )
-      assert.ok(
-        !siblingRefusedUnderTrustedParent.stdout.includes('WORKTREE_TRUST_PROBE_LOADED'),
-        'explicit Do not trust on main checkout overrides trusted parent folder for sibling worktree'
-      )
-
       wtTrustStore.set(siblingUnderParent, true)
-      const localOverrideWins = runWorktreeProbe(siblingUnderParent)
-      assert.equal(localOverrideWins.status, 0, localOverrideWins.stderr)
-      assert.ok(
-        localOverrideWins.stdout.includes('WORKTREE_TRUST_PROBE_LOADED'),
-        'explicit Trust on cwd itself overrides sibling Do not trust'
-      )
       const siblingSubdir = join(siblingUnderParent, 'packages', 'sub')
       assert.equal(
         resolveRepositoryTrust(siblingSubdir, wtTrustStore),
@@ -2122,73 +2152,98 @@ try {
         'direct and in-checkout trust entries short-circuit without inspecting sibling worktrees'
       )
 
-      mkdirSync(join(wtAgentDir, 'extensions'), { recursive: true })
-      writeFileSync(
-        join(wtAgentDir, 'extensions', 'undecided-trust.js'),
-        "export default function (pi) { pi.on('project_trust', () => ({ trusted: 'undecided' })) }\n"
+      const untrustedNonUi = fastPathResults['untrusted-non-ui']!
+      const trustedStored = fastPathResults['trusted-stored']!
+      const untrustedStored = fastPathResults['untrusted-stored']!
+      const trustedDefault = fastPathResults['trusted-default']!
+      const neverDefault = fastPathResults['never-default']!
+      const worktreeInherited = fastPathResults['wt-inherited']!
+      const subdirInherited = fastPathResults['wt-subdir-inherited']!
+      const subdirRefused = fastPathResults['wt-subdir-refused']!
+      const parentInherited = fastPathResults['wt-parent-inherited']!
+      const siblingRefusedUnderTrustedParent = fastPathResults['wt-sibling-refused']!
+      const localOverrideWins = fastPathResults['wt-local-override']!
+      const handlerDelegated = delegatedResults['handler-delegated']!
+      const undecidedFallback = delegatedResults['wt-undecided-fallback']!
+      const extensionOverrideDeny = delegatedResults['wt-override-deny']!
+      assert.equal(untrustedNonUi.status, 0, untrustedNonUi.stderr)
+      assert.match(untrustedNonUi.stdout, /runtime probe: ok/)
+      assert.ok(
+        !untrustedNonUi.stdout.includes('TRUST_PROBE_EXTENSION_LOADED'),
+        'untrusted non-UI project does not execute project extension'
       )
-      const undecidedFallback = runWorktreeProbe(linkedWorktree, false)
+      assert.equal(trustedStored.status, 0, trustedStored.stderr)
+      assert.ok(
+        trustedStored.stdout.includes('TRUST_PROBE_EXTENSION_LOADED'),
+        'stored trusted project executes project extension without importing project-trust.js'
+      )
+      assert.equal(untrustedStored.status, 0, untrustedStored.stderr)
+      assert.ok(
+        !untrustedStored.stdout.includes('TRUST_PROBE_EXTENSION_LOADED'),
+        'stored untrusted project blocks project extension without importing project-trust.js'
+      )
+      assert.equal(trustedDefault.status, 0, trustedDefault.stderr)
+      assert.ok(
+        trustedDefault.stdout.includes('TRUST_PROBE_EXTENSION_LOADED'),
+        'defaultProjectTrust=always executes project extension without importing project-trust.js'
+      )
+      assert.equal(neverDefault.status, 0, neverDefault.stderr)
+      assert.ok(
+        !neverDefault.stdout.includes('TRUST_PROBE_EXTENSION_LOADED'),
+        'defaultProjectTrust=never blocks project extension without importing project-trust.js'
+      )
+      assert.equal(handlerDelegated.status, 0, handlerDelegated.stderr)
+      assert.ok(
+        handlerDelegated.stdout.includes('TRUST_PROBE_EXTENSION_LOADED'),
+        'project_trust extension handler delegates to project-trust.js and overrides stored untrusted decision'
+      )
+      assert.equal(worktreeInherited.status, 0, worktreeInherited.stderr)
+      assert.ok(
+        worktreeInherited.stdout.includes('WORKTREE_TRUST_PROBE_LOADED'),
+        'worktree inherits persisted Trust from main checkout without importing project-trust.js'
+      )
+      assert.ok(
+        worktreeInherited.stdout.includes('worktree-local-skill'),
+        'worktree loads project-local .agents/skills when inheriting persisted trust'
+      )
+      assert.equal(subdirInherited.status, 0, subdirInherited.stderr)
+      assert.ok(
+        subdirInherited.stdout.includes('SUBDIR_TRUST_PROBE_LOADED'),
+        'subdirectory inside a verified worktree inherits persisted trust and executes project extension without importing project-trust.js'
+      )
+      assert.equal(subdirRefused.status, 0, subdirRefused.stderr)
+      assert.ok(
+        !subdirRefused.stdout.includes('SUBDIR_TRUST_PROBE_LOADED'),
+        'subdirectory inside a verified worktree stays untrusted when main checkout is explicitly untrusted'
+      )
+      assert.equal(parentInherited.status, 0, parentInherited.stderr)
+      assert.ok(
+        parentInherited.stdout.includes('WORKTREE_TRUST_PROBE_LOADED'),
+        'worktree outside trusted parent inherits Trust parent folder from main checkout'
+      )
+      assert.equal(
+        siblingRefusedUnderTrustedParent.status,
+        0,
+        siblingRefusedUnderTrustedParent.stderr
+      )
+      assert.ok(
+        !siblingRefusedUnderTrustedParent.stdout.includes('WORKTREE_TRUST_PROBE_LOADED'),
+        'explicit Do not trust on main checkout overrides trusted parent folder for sibling worktree'
+      )
+      assert.equal(localOverrideWins.status, 0, localOverrideWins.stderr)
+      assert.ok(
+        localOverrideWins.stdout.includes('WORKTREE_TRUST_PROBE_LOADED'),
+        'explicit Trust on cwd itself overrides sibling Do not trust'
+      )
       assert.equal(undecidedFallback.status, 0, undecidedFallback.stderr)
       assert.ok(
         undecidedFallback.stdout.includes('WORKTREE_TRUST_PROBE_LOADED'),
         'undecided project_trust extension handler falls back to repository-inherited trust on a worktree'
       )
-
-      writeFileSync(
-        join(wtAgentDir, 'extensions', 'undecided-trust.js'),
-        "export default function (pi) { pi.on('project_trust', () => ({ trusted: 'no' })) }\n"
-      )
-      const extensionOverrideDeny = runWorktreeProbe(linkedWorktree, false)
       assert.equal(extensionOverrideDeny.status, 0, extensionOverrideDeny.stderr)
       assert.ok(
         !extensionOverrideDeny.stdout.includes('WORKTREE_TRUST_PROBE_LOADED'),
         'project_trust extension handler returning no overrides repository-inherited trust'
-      )
-
-      const warmLeasePreload = `import assert from 'node:assert/strict';
-        import { registerHooks } from 'node:module';
-        registerHooks({
-          resolve(specifier, context, nextResolve) {
-            const resolved = nextResolve(specifier, context)
-            assert.notEqual(specifier, 'node:sqlite', 'warm runtime lease must not load node:sqlite');
-            assert.ok(
-              !specifier.endsWith('/workspace/authority.ts') &&
-                specifier !== '../workspace/authority.ts' &&
-                !resolved.url.endsWith('/src/workspace/authority.ts'),
-              'warm runtime lease must not load workspace/authority.ts: ' + resolved.url
-            );
-            return resolved;
-          },
-        });`
-      const warmLeaseProbe = spawnSync(
-        process.execPath,
-        [
-          '--import',
-          `data:text/javascript,${encodeURIComponent(warmLeasePreload)}`,
-          '--input-type=module',
-          '--eval',
-          `
-            import * as Effect from 'effect/Effect'
-            import * as Exit from 'effect/Exit'
-            import * as Scope from 'effect/Scope'
-            import { acquireRuntime } from ${JSON.stringify(new URL('../../src/workspace/runtime-coordination.ts', import.meta.url).href)}
-            const scope = Scope.makeUnsafe()
-            const lease = await Effect.runPromise(
-              Scope.provide(scope)(acquireRuntime(${JSON.stringify(trustDataHome)}, {
-                installationPath: ${JSON.stringify(sandbox)},
-                namespacePath: ${JSON.stringify(authorityRoot)},
-              }))
-            )
-            try {
-              await Effect.runPromise(lease.prepare)
-              await Effect.runPromise(lease.creating(lease.protect({ path: ${JSON.stringify(join(trustDataHome, 'warm-session.jsonl'))}, sessionId: 'warm-lease' })))
-              await Effect.runPromise(lease.protect({ path: ${JSON.stringify(join(trustDataHome, 'warm-session.jsonl'))}, sessionId: 'warm-lease' }))
-            } finally {
-              await Effect.runPromise(Scope.close(scope, Exit.void))
-            }
-          `,
-        ],
-        { cwd: devRoot, encoding: 'utf8', timeout: 30_000 }
       )
       assert.equal(warmLeaseProbe.status, 0, warmLeaseProbe.stderr)
 

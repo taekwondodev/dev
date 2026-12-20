@@ -45,6 +45,8 @@ const worktree = join(checkout, '.dev', 'upgrade', 'worktree')
 const branch = 'chore/upgrade-2026-10-15'
 const piCalls = join(sandbox, 'pi-calls')
 const piFailure = join(sandbox, 'pi-fails')
+let revisionWork: Promise<{ readonly ok: true } | { readonly ok: false; readonly error: unknown }> =
+  Promise.resolve({ ok: true })
 const readyPath = (output: string, prefix: string): string => {
   const match = new RegExp(`^${prefix} at (.+)$`, 'm').exec(output)
   assert.ok(match !== null, `expected "${prefix} at ..." in:\n${output}`)
@@ -235,6 +237,54 @@ const updateSync = (
   return result.stdout
 }
 
+const spawnMaintainAsync = (
+  command: string,
+  args: readonly string[] = [],
+  env: Readonly<Record<string, string>> = {},
+  cwd = checkout
+): Promise<string> =>
+  new Promise((resolvePromise, rejectPromise) => {
+    const subcommand = maintainSubcommand[command]
+    assert.ok(subcommand !== undefined, `unknown maintenance command ${command}`)
+    const child = spawn(
+      process.execPath,
+      [join(cwd, 'scripts', 'maintain.ts'), subcommand, ...args],
+      {
+        cwd,
+        env: {
+          ...process.env,
+          DEV_PI_RELEASE: undefined,
+          NODE_OPTIONS: `--import=${join(sandbox, 'preload.mjs')}`,
+          PATH: `${join(sandbox, 'pi', 'bin')}:${process.env.PATH}`,
+          ...env,
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }
+    )
+    let stdout = ''
+    let stderr = ''
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
+    child.stdout.on('data', chunk => {
+      stdout += chunk
+    })
+    child.stderr.on('data', chunk => {
+      stderr += chunk
+    })
+    child.on('error', rejectPromise)
+    child.on('close', code => {
+      if (code === 0) resolvePromise(stdout)
+      else
+        rejectPromise(
+          new assert.AssertionError({
+            message: stderr || `exit ${String(code)}`,
+            actual: code,
+            expected: 0,
+          })
+        )
+    })
+  })
+
 const update = async (
   command = 'update',
   args: readonly string[] = [],
@@ -355,6 +405,117 @@ globalThis.fetch = async (input, init) => {
 }
 `
   )
+  const revisionPiRoot = join(sandbox, 'revision-pi')
+  cpSync(join(sandbox, 'pi'), revisionPiRoot, { recursive: true })
+  const revisionPiBin = join(revisionPiRoot, 'bin')
+  writeFileSync(join(revisionPiBin, 'pi'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  const revisionEnv = { PATH: `${revisionPiBin}:${process.env.PATH}` }
+  revisionWork = (async () => {
+    const revisionCheckout = join(sandbox, 'revision-dev')
+    const revisionData = join(sandbox, 'revision-data')
+    mkdirSync(revisionCheckout)
+    writeFileSync(
+      join(revisionCheckout, 'package.json'),
+      JSON.stringify({ type: 'module', scripts: manifest.scripts, config: { pi: '1.0.0' } })
+    )
+    writeFileSync(join(revisionCheckout, '.gitignore'), '/.dev/\n/node_modules/\n')
+    cpSync(join(source, 'src'), join(revisionCheckout, 'src'), { recursive: true })
+    cpSync(join(source, 'scripts'), join(revisionCheckout, 'scripts'), { recursive: true })
+    mkdirSync(join(revisionCheckout, 'node_modules'))
+    for (const entry of readdirSync(join(source, 'node_modules')))
+      if (entry !== '@earendil-works')
+        symlinkSync(
+          join(source, 'node_modules', entry),
+          join(revisionCheckout, 'node_modules', entry)
+        )
+    const runtimeModule = join(revisionCheckout, 'src', 'launcher', 'runtime.ts')
+    git(['init', '--quiet', '-b', 'main'], revisionCheckout)
+    git(['config', 'user.name', 'Upgrade Check'], revisionCheckout)
+    git(['config', 'user.email', 'upgrade@example.invalid'], revisionCheckout)
+    git(['config', 'maintenance.auto', 'false'], revisionCheckout)
+    git(['add', '.'], revisionCheckout)
+    git(['commit', '--quiet', '-m', 'dist v1'], revisionCheckout)
+    const distV1Commit = git(['rev-parse', 'HEAD'], revisionCheckout)
+    git(['clone', '--quiet', '--bare', revisionCheckout, join(sandbox, 'revision-origin.git')])
+    git(['remote', 'add', 'origin', join(sandbox, 'revision-origin.git')], revisionCheckout)
+    const nativeModule = join(revisionCheckout, 'src', 'core', 'native.ts')
+    const upgradeModule = join(revisionCheckout, 'src', 'workspace', 'upgrade.ts')
+    writeFileSync(nativeModule, readFileSync(nativeModule, 'utf8').replace("'-O3'", "'-O2'"))
+    writeFileSync(
+      upgradeModule,
+      readFileSync(upgradeModule, 'utf8').replace(
+        'return removedWorktree + removedCandidate',
+        String.raw`return removedWorktree + removedCandidate + 'post-merge v2 cleanup\n'`
+      )
+    )
+    writeFileSync(
+      runtimeModule,
+      `${readFileSync(runtimeModule, 'utf8')}\nexport const UPGRADE_CHECK_SENTINEL = 'dist-v2-sentinel'\n`
+    )
+    git(['commit', '--quiet', '-am', 'dist and native build v2'], revisionCheckout)
+    git(['push', '--quiet', 'origin', 'main'], revisionCheckout)
+    git(['reset', '--quiet', '--hard', distV1Commit], revisionCheckout)
+    const setupV1 = await spawnMaintainAsync(
+      'setup',
+      ['--data-home', revisionData],
+      revisionEnv,
+      revisionCheckout
+    )
+    const v1Native = readyPath(setupV1, 'native addon ready')
+    const v1Dist = readyPath(setupV1, 'bundled entrypoints ready')
+    const v1NativeIno = statSync(v1Native, { bigint: true }).ino
+    const v1DistIno = statSync(v1Dist, { bigint: true }).ino
+    const updateV2 = await spawnMaintainAsync('update', [], revisionEnv, revisionCheckout)
+    const v2Native = readyPath(updateV2, 'native addon ready')
+    const v2Dist = readyPath(updateV2, 'bundled entrypoints ready')
+    assert.equal(v2Native, v1Native, 'update publishes to the fixed native addon path')
+    assert.equal(v2Dist, v1Dist, 'update publishes to the fixed dist bundle path')
+    assert.notEqual(
+      statSync(v2Native, { bigint: true }).ino,
+      v1NativeIno,
+      'update rebuilds the native addon with the merged native.ts'
+    )
+    assert.notEqual(
+      statSync(v2Dist, { bigint: true }).ino,
+      v1DistIno,
+      'update rebuilds the dist bundle with the merged revision'
+    )
+    assert.match(
+      readFileSync(v2Dist, 'utf8'),
+      /dist-v2-sentinel/,
+      'the rebuilt dist bundle contains the merged revision code'
+    )
+    assert.match(
+      updateV2,
+      /post-merge v2 cleanup/,
+      'post-merge cleanup runs with the merged revision'
+    )
+    assert.ok(existsSync(v2Native))
+    assert.ok(existsSync(v2Dist))
+    assert.equal(
+      readdirSync(join(revisionCheckout, '.dev')).filter(entry => entry.startsWith('.dist-'))
+        .length,
+      0
+    )
+    const setupV2 = await spawnMaintainAsync(
+      'setup',
+      ['--data-home', revisionData],
+      revisionEnv,
+      revisionCheckout
+    )
+    assert.equal(
+      readyPath(setupV2, 'native addon ready'),
+      v2Native,
+      'update builds the native addon the merged revision builds'
+    )
+    assert.equal(
+      readyPath(setupV2, 'bundled entrypoints ready'),
+      v2Dist,
+      'update builds the bundle the merged revision builds'
+    )
+    return { ok: true as const }
+  })().catch((error: unknown) => ({ ok: false as const, error }))
+
   git(['worktree', 'add', '--quiet', '-b', branch, worktree])
   writeFileSync(join(worktree, 'tracked.txt'), 'upgrade\n')
   git(['commit', '--quiet', '-am', 'upgrade'], worktree)
@@ -932,101 +1093,13 @@ globalThis.fetch = async (input, init) => {
     /internal contracts: 1 removed \(`compaction:prepareCompaction`\)/
   )
 
-  const revisionCheckout = join(sandbox, 'revision-dev')
-  const revisionData = join(sandbox, 'revision-data')
-  mkdirSync(revisionCheckout)
-  writeFileSync(
-    join(revisionCheckout, 'package.json'),
-    JSON.stringify({ type: 'module', scripts: manifest.scripts, config: { pi: '1.0.0' } })
-  )
-  writeFileSync(join(revisionCheckout, '.gitignore'), '/.dev/\n/node_modules/\n')
-  cpSync(join(source, 'src'), join(revisionCheckout, 'src'), { recursive: true })
-  cpSync(join(source, 'scripts'), join(revisionCheckout, 'scripts'), { recursive: true })
-  mkdirSync(join(revisionCheckout, 'node_modules'))
-  for (const entry of readdirSync(join(source, 'node_modules')))
-    if (entry !== '@earendil-works')
-      symlinkSync(
-        join(source, 'node_modules', entry),
-        join(revisionCheckout, 'node_modules', entry)
-      )
-  const runtimeModule = join(revisionCheckout, 'src', 'launcher', 'runtime.ts')
-  git(['init', '--quiet', '-b', 'main'], revisionCheckout)
-  git(['config', 'user.name', 'Upgrade Check'], revisionCheckout)
-  git(['config', 'user.email', 'upgrade@example.invalid'], revisionCheckout)
-  git(['config', 'maintenance.auto', 'false'], revisionCheckout)
-  git(['add', '.'], revisionCheckout)
-  git(['commit', '--quiet', '-m', 'dist v1'], revisionCheckout)
-  const distV1Commit = git(['rev-parse', 'HEAD'], revisionCheckout)
-  git(['clone', '--quiet', '--bare', revisionCheckout, join(sandbox, 'revision-origin.git')])
-  git(['remote', 'add', 'origin', join(sandbox, 'revision-origin.git')], revisionCheckout)
-  const nativeModule = join(revisionCheckout, 'src', 'core', 'native.ts')
-  const upgradeModule = join(revisionCheckout, 'src', 'workspace', 'upgrade.ts')
-  writeFileSync(nativeModule, readFileSync(nativeModule, 'utf8').replace("'-O3'", "'-O2'"))
-  writeFileSync(
-    upgradeModule,
-    readFileSync(upgradeModule, 'utf8').replace(
-      'return removedWorktree + removedCandidate',
-      String.raw`return removedWorktree + removedCandidate + 'post-merge v2 cleanup\n'`
-    )
-  )
-  writeFileSync(
-    runtimeModule,
-    `${readFileSync(runtimeModule, 'utf8')}\nexport const UPGRADE_CHECK_SENTINEL = 'dist-v2-sentinel'\n`
-  )
-  git(['commit', '--quiet', '-am', 'dist and native build v2'], revisionCheckout)
-  git(['push', '--quiet', 'origin', 'main'], revisionCheckout)
-  git(['reset', '--quiet', '--hard', distV1Commit], revisionCheckout)
-  const setupV1 = await update('setup', ['--data-home', revisionData], {}, revisionCheckout)
-  const v1Native = readyPath(setupV1, 'native addon ready')
-  const v1Dist = readyPath(setupV1, 'bundled entrypoints ready')
-  const v1NativeIno = statSync(v1Native, { bigint: true }).ino
-  const v1DistIno = statSync(v1Dist, { bigint: true }).ino
-  const updateV2 = await update('update', [], {}, revisionCheckout)
-  const v2Native = readyPath(updateV2, 'native addon ready')
-  const v2Dist = readyPath(updateV2, 'bundled entrypoints ready')
-  assert.equal(v2Native, v1Native, 'update publishes to the fixed native addon path')
-  assert.equal(v2Dist, v1Dist, 'update publishes to the fixed dist bundle path')
-  assert.notEqual(
-    statSync(v2Native, { bigint: true }).ino,
-    v1NativeIno,
-    'update rebuilds the native addon with the merged native.ts'
-  )
-  assert.notEqual(
-    statSync(v2Dist, { bigint: true }).ino,
-    v1DistIno,
-    'update rebuilds the dist bundle with the merged revision'
-  )
-  assert.match(
-    readFileSync(v2Dist, 'utf8'),
-    /dist-v2-sentinel/,
-    'the rebuilt dist bundle contains the merged revision code'
-  )
-  assert.match(
-    updateV2,
-    /post-merge v2 cleanup/,
-    'post-merge cleanup runs with the merged revision'
-  )
-  assert.ok(existsSync(v2Native))
-  assert.ok(existsSync(v2Dist))
-  assert.equal(
-    readdirSync(join(revisionCheckout, '.dev')).filter(entry => entry.startsWith('.dist-')).length,
-    0
-  )
-  const setupV2 = await update('setup', ['--data-home', revisionData], {}, revisionCheckout)
-  assert.equal(
-    readyPath(setupV2, 'native addon ready'),
-    v2Native,
-    'update builds the native addon the merged revision builds'
-  )
-  assert.equal(
-    readyPath(setupV2, 'bundled entrypoints ready'),
-    v2Dist,
-    'update builds the bundle the merged revision builds'
-  )
+  const revisionOutcome = await revisionWork
+  if (!revisionOutcome.ok) throw revisionOutcome.error
   console.log(
     'upgrade cleanup and maintenance: update alias, Pi preparation rename, pi update after dev update and its failure, candidate cleanup, main cleanup, squash, scope, lock, repeat, path reuse, in-place worktree reuse beside a running session, dist cache cleanup, report rendering, post-checkout artifact builds and the worktree claim passed'
   )
 } finally {
+  await revisionWork
   if (persistentMaintain !== undefined) {
     if (persistentMaintain.connected) persistentMaintain.disconnect()
     persistentMaintain.kill('SIGTERM')
