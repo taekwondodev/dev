@@ -289,7 +289,7 @@ const files: Record<string, string> = {
     'export type Req = Http.IncomingMessage',
     '',
   ].join('\n'),
-  'src/launcher/preferences.ts': [
+  'src/core/git-discovery.ts': [
     "import { execFile } from 'node:child_process'",
     'export const run = execFile',
     '',

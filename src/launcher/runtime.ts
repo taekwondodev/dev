@@ -18,6 +18,7 @@ import {
   resolvePiPackage,
 } from '../core/pi-runtime.ts'
 import type { ResumeCandidate } from '../workspace/command.ts'
+import { RepositoryRoot } from '../workspace/domain.ts'
 import type { UnboundHost, WorkspaceHost, WorkspaceLifecycle } from '../workspace/index.ts'
 import { acquireRuntime } from '../workspace/runtime-coordination.ts'
 import {
@@ -38,13 +39,12 @@ import {
   usageError,
   type LauncherDependencies,
 } from './runtime/cli.ts'
+import { gitRoot } from '../core/git-discovery.ts'
 import {
   CANNOT_PREPARE_SESSION_DIRECTORY,
   CANNOT_RESOLVE_PROFILE_SELECTION,
   defaultDataHome,
-  gitRoot,
   globalPiAuthPath,
-  repositoryRootLayer,
   resolveSelection,
   sessionDir,
 } from './preferences.ts'
@@ -530,7 +530,11 @@ const run = Effect.fnUntraced(function* (
   })
 }, Effect.scoped)
 
-const LauncherServices = Layer.mergeAll(repositoryRootLayer, NodeFileSystem.layer, NodePath.layer)
+const LauncherServices = Layer.mergeAll(
+  Layer.succeed(RepositoryRoot, RepositoryRoot.of({ resolve: gitRoot })),
+  NodeFileSystem.layer,
+  NodePath.layer
+)
 
 const defaultWorkspaceLifecycle: Effect.Effect<WorkspaceLifecycle, LauncherError, Scope.Scope> =
   Effect.flatMap(

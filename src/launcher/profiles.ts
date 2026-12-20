@@ -195,13 +195,15 @@ export const loadCatalog: Effect.Effect<ProfileCatalog, ProfileError, FileSystem
     return { manifestPath: path, defaultProfile: manifest.default, names, load }
   })
 
-const canonicalOrResolve = (path: string): string => {
+const resolveRealPath = (path: string): string | undefined => {
   try {
     return realpathSync.native(path)
   } catch {
-    return resolve(path)
+    return undefined
   }
 }
+
+const canonicalOrResolve = (path: string): string => resolveRealPath(path) ?? resolve(path)
 
 const projectSkillPathCandidates = (
   cwd: string,
@@ -210,7 +212,7 @@ const projectSkillPathCandidates = (
   const paths: string[] = []
   let current = resolve(cwd)
   const stop = gitRoot === undefined ? undefined : resolve(gitRoot)
-  while (true) {
+  for (;;) {
     for (const folder of ['.pi/skills', '.agents/skills']) paths.push(join(current, folder))
     if (stop !== undefined && current === stop) break
     const parent = resolve(current, '..')
@@ -218,14 +220,6 @@ const projectSkillPathCandidates = (
     current = parent
   }
   return paths
-}
-
-const resolveRealPath = (path: string): string | undefined => {
-  try {
-    return realpathSync.native(path)
-  } catch {
-    return undefined
-  }
 }
 
 export const CANNOT_COMPOSE_PROFILE_RESOURCES = 'Cannot compose profile resources'
@@ -297,33 +291,6 @@ export const composeResources: (
   Effect.mapError(error => toProfileError(error, CANNOT_COMPOSE_PROFILE_RESOURCES))
 )
 
-const makeCanonicalSkillPath = () => {
-  const cache = new Map<string, string>()
-  return (path: string): string => {
-    const cached = cache.get(path)
-    if (cached !== undefined) return cached
-    let resolved: string
-    try {
-      resolved = realpathSync.native(path)
-    } catch {
-      resolved = resolve(path)
-    }
-    cache.set(path, resolved)
-    return resolved
-  }
-}
-
-const diagnosticKey = (
-  diagnostic: Pi.ResourceDiagnostic,
-  canonicalPath: (path: string) => string
-): string => {
-  if (diagnostic.type === 'collision' && diagnostic.collision !== undefined) {
-    return `collision:${diagnostic.collision.name}:${canonicalPath(diagnostic.collision.loserPath)}`
-  }
-  const path = diagnostic.path === undefined ? '' : canonicalPath(diagnostic.path)
-  return `${diagnostic.type}:${path}:${diagnostic.message}`
-}
-
 export interface PrioritizeSkillsOptions {
   readonly loadSkills: typeof Pi.loadSkills
   readonly cwd: string
@@ -343,20 +310,40 @@ export function prioritizeSkills(
     includeDefaults: false,
   })
   if (priority.skills.length === 0 && priority.diagnostics.length === 0) return base
-  const canonicalPath = makeCanonicalSkillPath()
+  const pathCache = new Map<string, string>()
+  const canonicalPath = (path: string): string => {
+    let resolved = pathCache.get(path)
+    if (resolved === undefined) {
+      resolved = canonicalOrResolve(path)
+      pathCache.set(path, resolved)
+    }
+    return resolved
+  }
   const skillMap = new Map<string, Pi.Skill>()
   const realPaths = new Set<string>()
+  const seenDiagnostics = new Set<string>()
+  const diagnostics: Pi.ResourceDiagnostic[] = []
+  const recordDiagnostic = (diagnostic: Pi.ResourceDiagnostic): void => {
+    const key =
+      diagnostic.type === 'collision' && diagnostic.collision !== undefined
+        ? `collision:${diagnostic.collision.name}:${canonicalPath(diagnostic.collision.loserPath)}`
+        : `${diagnostic.type}:${diagnostic.path === undefined ? '' : canonicalPath(diagnostic.path)}:${diagnostic.message}`
+    if (seenDiagnostics.has(key)) return
+    seenDiagnostics.add(key)
+    diagnostics.push(diagnostic)
+  }
   for (const skill of priority.skills) {
     skillMap.set(skill.name, skill)
     realPaths.add(canonicalPath(skill.filePath))
   }
-  const collisionDiagnostics: Pi.ResourceDiagnostic[] = []
+  for (const diagnostic of priority.diagnostics) recordDiagnostic(diagnostic)
+  const extraCollisions: Pi.ResourceDiagnostic[] = []
   for (const skill of base.skills) {
     const realPath = canonicalPath(skill.filePath)
     if (realPaths.has(realPath)) continue
     const existing = skillMap.get(skill.name)
     if (existing !== undefined) {
-      collisionDiagnostics.push({
+      extraCollisions.push({
         type: 'collision',
         message: `name "${skill.name}" collision`,
         path: skill.filePath,
@@ -372,33 +359,22 @@ export function prioritizeSkills(
     skillMap.set(skill.name, skill)
     realPaths.add(realPath)
   }
-  const seenDiagnostics = new Set<string>()
-  const diagnostics: Pi.ResourceDiagnostic[] = []
-  const recordDiagnostic = (diagnostic: Pi.ResourceDiagnostic): void => {
-    const key = diagnosticKey(diagnostic, canonicalPath)
-    if (seenDiagnostics.has(key)) return
-    seenDiagnostics.add(key)
-    diagnostics.push(diagnostic)
-  }
-  for (const diagnostic of priority.diagnostics) recordDiagnostic(diagnostic)
   for (const diagnostic of base.diagnostics) {
-    if (diagnostic.type === 'collision' && diagnostic.collision !== undefined) {
-      const winner = skillMap.get(diagnostic.collision.name)
-      if (winner !== undefined) {
-        if (canonicalPath(winner.filePath) === canonicalPath(diagnostic.collision.loserPath))
-          continue
-        if (winner.filePath !== diagnostic.collision.winnerPath) {
-          recordDiagnostic({
-            ...diagnostic,
-            collision: { ...diagnostic.collision, winnerPath: winner.filePath },
-          })
-          continue
-        }
+    const collision = diagnostic.type === 'collision' ? diagnostic.collision : undefined
+    const winner = collision === undefined ? undefined : skillMap.get(collision.name)
+    if (collision !== undefined && winner !== undefined) {
+      if (canonicalPath(winner.filePath) === canonicalPath(collision.loserPath)) continue
+      if (winner.filePath !== collision.winnerPath) {
+        recordDiagnostic({
+          ...diagnostic,
+          collision: { ...collision, winnerPath: winner.filePath },
+        })
+        continue
       }
     }
     recordDiagnostic(diagnostic)
   }
-  for (const diagnostic of collisionDiagnostics) recordDiagnostic(diagnostic)
+  for (const diagnostic of extraCollisions) recordDiagnostic(diagnostic)
   return { skills: [...skillMap.values()], diagnostics }
 }
 

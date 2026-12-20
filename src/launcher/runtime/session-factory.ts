@@ -20,7 +20,8 @@ import type { SessionRenderer, WebReader } from '../../web/index.ts'
 import type { WorkspaceAttachment } from '../../workspace/domain.ts'
 import type { UnboundHost, WorkspaceHost, WorkspaceLifecycle } from '../../workspace/index.ts'
 import { fromPromise, fromSync, LauncherError, toLauncherError } from './cli.ts'
-import { globalPiAuthPath, gitRoot } from '../preferences.ts'
+import { gitRoot } from '../../core/git-discovery.ts'
+import { globalPiAuthPath } from '../preferences.ts'
 import {
   composeResources,
   prioritizeSkills,

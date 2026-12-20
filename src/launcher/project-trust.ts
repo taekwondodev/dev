@@ -11,7 +11,7 @@ import {
 } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { gitdirPointer } from '../core/git-env.ts'
-import { listGitWorktreesSync } from './preferences.ts'
+import { listGitWorktreesSync } from '../core/git-discovery.ts'
 
 export interface TrustEntry {
   readonly path: string

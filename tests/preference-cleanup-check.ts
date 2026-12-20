@@ -15,10 +15,9 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import * as NodeFileSystem from '@effect/platform-node/NodeFileSystem'
 import * as Effect from 'effect/Effect'
+import { gitRoot, initRepository } from '../src/core/git-discovery.ts'
 import {
   cleanPreferenceTemporaries,
-  gitRoot,
-  initRepository,
   resolveSelection,
   saveSelection,
 } from '../src/launcher/preferences.ts'

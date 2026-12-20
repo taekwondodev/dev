@@ -11,14 +11,12 @@ import type { WorkspaceLifecycle } from '../../workspace/index.ts'
 import type { CoordinationOptions } from '../../workspace/runtime-coordination.ts'
 import { helpText, type PersonalPaths } from '../cli.ts'
 import {
-  CANNOT_RESOLVE_DATA_HOME,
-  defaultDataHome,
   gitRoot,
   initRepository,
   inspectGitRoot,
-  saveSelection,
   type GitRootIdentity,
-} from '../preferences.ts'
+} from '../../core/git-discovery.ts'
+import { CANNOT_RESOLVE_DATA_HOME, defaultDataHome, saveSelection } from '../preferences.ts'
 import {
   CANNOT_COMPOSE_PROFILE_RESOURCES,
   composeResources,
