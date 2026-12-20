@@ -67,20 +67,15 @@ const readProtectedIfMaintenanceIdle = (dataHome: string): ProtectedReferences |
   let db: DatabaseSync | undefined
   try {
     db = new DatabaseSync(dbPath, { readOnly: true, timeout: 0, allowExtension: false })
-    if (db.prepare('SELECT 1 FROM cleanup LIMIT 1').get() !== undefined) return undefined
     const cutoff = Date.now() - WORK_RETENTION_MS
     if (
       db
-        .prepare(
-          'SELECT 1 FROM attempts WHERE completed_at IS NOT NULL AND retention_blocked = 0 AND completed_at < ? LIMIT 1'
-        )
+        .prepare('SELECT 1 FROM attempts WHERE completed_at IS NOT NULL AND completed_at < ? LIMIT 1')
         .get(cutoff) !== undefined
     )
       return undefined
     const countRow = db
-      .prepare(
-        'SELECT COUNT(*) AS total FROM attempts WHERE completed_at IS NOT NULL AND retention_blocked = 0'
-      )
+      .prepare('SELECT COUNT(*) AS total FROM attempts WHERE completed_at IS NOT NULL')
       .get() as { readonly total?: unknown } | undefined
     if (typeof countRow?.total !== 'number' || countRow.total > WORK_RETENTION_COUNT)
       return undefined

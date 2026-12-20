@@ -6,6 +6,7 @@ import * as Duration from 'effect/Duration'
 import * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
 import { executeWork } from '../../src/work/actions.ts'
+import { workResultText } from '../../src/work/model-text.ts'
 import { asAttemptId, type AttemptView } from '../../src/work/domain.ts'
 import { classifyWriteDestination } from '../../src/workspace/paths.ts'
 import { trackOutcomeAttempts } from '../../src/work/protocol.ts'
@@ -1101,6 +1102,213 @@ try {
   }
 } finally {
   await exhausted.close()
+}
+
+const uxFixture = await openWorkFixture('dev-work-ux-')
+try {
+  const stallNotices: { readonly id: string; readonly taskId: string; readonly since: number }[] =
+    []
+  const owner = uxFixture.openOwner(undefined, undefined, undefined, {
+    agentStallAfterMs: 120,
+    onStall: notice => stallNotices.push(notice),
+  })
+  try {
+    await claim(
+      'agent answers up to 16 KB inline whole, while >16 KB answers return an opening 8 KB preview with exact resultNextOffset',
+      async () => {
+        const twelveKb = `START12-${'a'.repeat(12_000)}-END12`
+        const medium = await owner.run({
+          taskId: 'inline-12k',
+          prompt: `Return 12 KB\n${script([[{ type: 'text', text: twelveKb }]])}`,
+        })
+        assertStatus(medium.view, 'completed')
+        const mediumInspected = await owner.call(actions =>
+          executeWork(actions, { action: 'inspect', id: medium.view.id })
+        )
+        const mediumRendered = JSON.parse(workResultText(mediumInspected)) as {
+          result?: string
+          resultNextOffset?: number
+        }
+        assert.equal(mediumRendered.result, twelveKb)
+        assert.equal(mediumRendered.resultNextOffset, undefined)
+
+        const twentyKb = `START20-${'b'.repeat(20_000)}-END20`
+        const large = await owner.run({
+          taskId: 'preview-20k',
+          prompt: `Return 20 KB\n${script([[{ type: 'text', text: twentyKb }]])}`,
+        })
+        assertStatus(large.view, 'completed')
+        const largeInspected = await owner.call(actions =>
+          executeWork(actions, { action: 'inspect', id: large.view.id })
+        )
+        const largeRendered = JSON.parse(workResultText(largeInspected)) as {
+          result?: string
+          resultNextOffset?: number
+        }
+        assert.equal(typeof largeRendered.result, 'string')
+        assert.ok(largeRendered.result?.startsWith('START20-'))
+        assert.equal(typeof largeRendered.resultNextOffset, 'number')
+        assert.equal(largeRendered.resultNextOffset, 8192)
+        const page2 = await owner.call(actions =>
+          executeWork(actions, {
+            action: 'inspect',
+            id: large.view.id,
+            stream: 'result',
+            offset: largeRendered.resultNextOffset,
+          })
+        )
+        assert.equal(page2.kind, 'log')
+        assert.equal(`${largeRendered.result}${page2.log?.text ?? ''}`, twentyKb)
+      }
+    )
+
+    await claim(
+      'inspect and cancel accept exact UUID, unique UUID prefix (6+ hex chars), or unique taskId, and inspect without stream includes output preview',
+      async () => {
+        const proc = await owner.call(actions =>
+          actions.startProcess({ taskId: 'echo-preview', command: 'echo hello-from-proc' })
+        )
+        const done = await owner.outcome(proc.id)
+        assertStatus(done, 'completed')
+
+        const byPrefix = await owner.call(actions =>
+          executeWork(actions, { action: 'inspect', id: proc.id.slice(0, 8) })
+        )
+        const byTask = await owner.call(actions =>
+          executeWork(actions, { action: 'inspect', id: 'echo-preview' })
+        )
+        assert.equal(byPrefix.inspection?.run.id, proc.id)
+        assert.equal(byTask.inspection?.run.id, proc.id)
+        const rendered = JSON.parse(workResultText(byTask)) as { stdout?: string }
+        assert.equal(rendered.stdout, 'hello-from-proc')
+
+        await assert.rejects(
+          owner.call(actions =>
+            executeWork(actions, { action: 'inspect', id: proc.id.slice(0, 5) })
+          ),
+          /No saved run with that id/
+        )
+
+        const secondSameTask = await owner.call(actions =>
+          actions.startProcess({ taskId: 'echo-preview', command: 'echo second' })
+        )
+        await owner.outcome(secondSameTask.id)
+        await assert.rejects(
+          owner.call(actions => executeWork(actions, { action: 'inspect', id: 'echo-preview' })),
+          /Ambiguous run reference "echo-preview"/
+        )
+
+        const active = await owner.call(actions =>
+          actions.startProcess({ taskId: 'cancel-by-name', command: 'sleep 30' })
+        )
+        await owner.attempt('active cancel target', r => r.id === active.id, running)
+        const stopped = await owner.call(actions =>
+          executeWork(actions, { action: 'cancel', id: 'cancel-by-name' })
+        )
+        assert.equal(stopped.run?.id, active.id)
+        assert.equal(stopped.run?.status, 'cancelled')
+      }
+    )
+
+    await claim(
+      'continueId reuses a completed agent sessionFile and rejects process or active runs; long-silent agents surface a stall notice and stalledSince badge',
+      async () => {
+        const first = await owner.run({
+          taskId: 'session-part-1',
+          prompt: `First turn\n${script([[{ type: 'text', text: 'first answer' }]])}`,
+        })
+        assertStatus(first.view, 'completed')
+        assert.ok(first.view.sessionFile !== undefined)
+
+        const continuedStart = await owner.call(actions =>
+          executeWork(actions, {
+            action: 'delegate',
+            taskId: 'session-part-2',
+            continueId: first.view.id.slice(0, 8),
+            prompt: `Second turn\n${script([[{ type: 'text', text: 'second answer' }]])}`,
+          })
+        )
+        assert.equal(continuedStart.kind, 'run')
+        const continuedId = continuedStart.run?.id
+        assert.ok(continuedId !== undefined)
+        const continuedDone = await owner.outcome(continuedId)
+        assertStatus(continuedDone, 'completed')
+        assert.equal(continuedDone.sessionFile, first.view.sessionFile)
+        const historyText = readFileSync(first.view.sessionFile, 'utf8')
+        assert.ok(historyText.includes('first answer') && historyText.includes('second answer'))
+
+        const proc = await owner.call(actions =>
+          actions.startProcess({ taskId: 'not-an-agent', command: 'echo hi' })
+        )
+        await owner.outcome(proc.id)
+        await assert.rejects(
+          owner.call(actions =>
+            executeWork(actions, {
+              action: 'delegate',
+              taskId: 'bad-continue',
+              continueId: 'not-an-agent',
+              prompt: 'nope',
+            })
+          ),
+          /Only delegated agent runs can be continued/
+        )
+
+        const stalledStart = await owner.delegate({
+          taskId: 'slow-agent',
+          prompt: `Slow agent\n${script([slow(5_000)])}`,
+        })
+        await assert.rejects(
+          owner.call(actions =>
+            executeWork(actions, {
+              action: 'delegate',
+              taskId: 'bad-active-continue',
+              continueId: stalledStart.id,
+              prompt: 'nope',
+            })
+          ),
+          /Only completed delegated agent runs can be continued/
+        )
+        await waitFor(
+          'agent stall notice and stalledSince view state',
+          async () => {
+            const viewState = await owner.call(actions => Effect.sync(() => actions.viewState()))
+            return stallNotices.some(n => n.id === stalledStart.id) &&
+              viewState.stalled.has(stalledStart.id)
+              ? true
+              : undefined
+          },
+          { attempts: 200, intervalMs: 25 }
+        )
+        await owner.call(actions => actions.cancel(stalledStart.id))
+
+        const slowCont = await owner.call(actions =>
+          executeWork(actions, {
+            action: 'delegate',
+            taskId: 'session-part-3a',
+            continueId: first.view.id,
+            prompt: `Slow continuation\n${script([slow(5_000)])}`,
+          })
+        )
+        assert.ok(slowCont.run?.id !== undefined)
+        await assert.rejects(
+          owner.call(actions =>
+            executeWork(actions, {
+              action: 'delegate',
+              taskId: 'session-part-3b',
+              continueId: first.view.id,
+              prompt: 'concurrent continuation',
+            })
+          ),
+          /already using its conversation history/
+        )
+        await owner.call(actions => actions.cancel(slowCont.run!.id))
+      }
+    )
+  } finally {
+    await owner.close()
+  }
+} finally {
+  await uxFixture.close()
 }
 
 console.log(

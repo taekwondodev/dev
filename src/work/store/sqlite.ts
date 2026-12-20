@@ -1,592 +1,361 @@
-import * as Effect from 'effect/Effect'
-import * as Option from 'effect/Option'
-import * as Schema from 'effect/Schema'
-import type * as Scope from 'effect/Scope'
-import { randomUUID } from 'node:crypto'
-import { chmodSync, linkSync } from 'node:fs'
-import { dirname, join } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
+import { DatabaseSync, type StatementSync } from 'node:sqlite'
+import { errorText } from '../../core/error-text.ts'
 import {
-  OwnerIdentitySchema,
+  asSessionId,
+  decodeAttemptRecord,
   WORK_RETENTION_COUNT,
   WORK_RETENTION_MS,
-  asAttemptId,
-  decodeAttemptRecord,
-  isAttemptId,
+  WorkPersistenceError,
   type AttemptId,
   type AttemptRecord,
+  type ProtectedReferences,
   type SessionId,
-  type WorkPersistenceError,
 } from '../domain.ts'
-import {
-  StoreFault,
-  codeOf,
-  fail,
-  looksCorrupt,
-  persistenceError,
-  removeCandidate,
-  removeDirectory,
-  toStoreFault,
-  type PersistencePaths,
-} from './fs.ts'
+import { persistError } from './fs.ts'
 
-const BUSY_TIMEOUT_MS = 5000
-
-const CANONICAL_DDL = [
-  {
-    type: 'table',
-    name: 'attempts',
-    table: 'attempts',
-    sql: `CREATE TABLE attempts(
-    id TEXT PRIMARY KEY,
-    session_id TEXT NOT NULL,
-    task_id TEXT NOT NULL,
-    generation TEXT NOT NULL,
-    owner_attempt_id TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK(kind IN ('process', 'agent')),
-    controller_pid INTEGER NOT NULL,
-    started_at REAL NOT NULL,
-    completed_at REAL,
-    revision INTEGER NOT NULL,
-    payload TEXT NOT NULL,
-    retention_blocked INTEGER NOT NULL DEFAULT 0 CHECK(retention_blocked IN (0, 1))
-  ) STRICT`,
-  },
-  {
-    type: 'index',
-    name: 'attempts_by_session',
-    table: 'attempts',
-    sql: 'CREATE INDEX attempts_by_session ON attempts(session_id, started_at DESC, id ASC)',
-  },
-  {
-    type: 'index',
-    name: 'attempts_completed',
-    table: 'attempts',
-    sql: `CREATE INDEX attempts_completed ON attempts(completed_at DESC, id ASC)
-    WHERE completed_at IS NOT NULL AND retention_blocked = 0`,
-  },
-  {
-    type: 'trigger',
-    name: 'attempts_reconsider_retention',
-    table: 'attempts',
-    sql: `CREATE TRIGGER attempts_reconsider_retention
-    AFTER UPDATE OF id, session_id, task_id, generation, owner_attempt_id, kind,
-      controller_pid, started_at, completed_at, revision, payload ON attempts
-    WHEN OLD.retention_blocked = 1
-    BEGIN
-      UPDATE attempts SET retention_blocked = 0 WHERE id = NEW.id;
-    END`,
-  },
-  {
-    type: 'table',
-    name: 'cleanup',
-    table: 'cleanup',
-    sql: 'CREATE TABLE cleanup(id TEXT PRIMARY KEY) STRICT',
-  },
+const EXPECTED_COLUMNS = [
+  'id',
+  'session_id',
+  'started_at',
+  'completed_at',
+  'revision',
+  'payload',
 ] as const
 
-const CANONICAL_SCHEMA = CANONICAL_DDL.map(entry => `${entry.sql};`).join('\n')
+const CREATE_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS attempts(
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  started_at REAL NOT NULL,
+  completed_at REAL,
+  revision INTEGER NOT NULL,
+  payload TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS attempts_by_session ON attempts(session_id, started_at DESC, id ASC);
+CREATE INDEX IF NOT EXISTS attempts_completed ON attempts(completed_at DESC, id ASC) WHERE completed_at IS NOT NULL;
+`
 
-type SqlRow = Record<string, unknown>
+const isCorruptError = (cause: unknown): boolean => {
+  const text = errorText(cause).toLowerCase()
+  return (
+    text.includes('not a database') ||
+    text.includes('database disk image is malformed') ||
+    text.includes('corrupt') ||
+    text.includes('malformed')
+  )
+}
 
-interface AttemptRow {
+function mapSqliteError(cause: unknown): never {
+  if (isCorruptError(cause)) {
+    throw persistError('corrupt-database', 'Saved runs database is corrupt', cause)
+  }
+  throw persistError('sqlite-error', errorText(cause), cause)
+}
+
+interface StoredRow {
   readonly id: string
-  readonly sessionId: string
-  readonly taskId: string
-  readonly generation: string
-  readonly ownerAttemptId: string
-  readonly kind: string
-  readonly controllerPid: number
-  readonly startedAt: number
-  readonly completedAt: number | null
+  readonly session_id: string
+  readonly started_at: number
+  readonly completed_at: number | null
   readonly revision: number
   readonly payload: string
 }
 
-const stringField = (row: SqlRow, key: string): string => {
-  const value = row[key]
-  return typeof value === 'string' ? value : fail('corrupt-database')
+interface MetaRow {
+  readonly id: string
+  readonly session_id: string
+  readonly revision: number
 }
 
-const numberField = (row: SqlRow, key: string): number => {
-  const value = row[key]
-  return typeof value === 'number' && Number.isFinite(value) ? value : fail('corrupt-database')
+export interface ListedAttempts {
+  readonly records: AttemptRecord[]
+  readonly unavailable: { readonly id: string; readonly error: string }[]
 }
 
-const fieldText = (row: SqlRow | undefined, key: string): string =>
-  row === undefined ? fail('corrupt-database') : stringField(row, key)
-
-const isOwnerIdentity = Schema.is(OwnerIdentitySchema)
-
-const AttemptRowSchema = Schema.Struct({
-  id: Schema.String,
-  session_id: Schema.String,
-  task_id: Schema.String,
-  generation: Schema.String,
-  owner_attempt_id: Schema.String,
-  kind: Schema.String,
-  controller_pid: Schema.Int,
-  started_at: Schema.Finite,
-  completed_at: Schema.NullOr(Schema.Finite),
-  revision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
-  payload: Schema.String,
-}).check(
-  Schema.makeFilter(row =>
-    isOwnerIdentity({
-      sessionId: row.session_id,
-      taskId: row.task_id,
-      attemptId: row.owner_attempt_id,
-      generation: row.generation,
-    })
-  )
-)
-const decodeAttemptRow = Schema.decodeUnknownOption(AttemptRowSchema)
-
-const attemptRow = (value: SqlRow): AttemptRow => {
-  const decoded = decodeAttemptRow(value)
-  if (Option.isNone(decoded)) return fail('corrupt-database')
-  const row = decoded.value
-  return {
-    id: row.id,
-    sessionId: row.session_id,
-    taskId: row.task_id,
-    generation: row.generation,
-    ownerAttemptId: row.owner_attempt_id,
-    kind: row.kind,
-    controllerPid: row.controller_pid,
-    startedAt: row.started_at,
-    completedAt: row.completed_at,
-    revision: row.revision,
-    payload: row.payload,
-  }
+export interface MaintenanceResult {
+  readonly prunedIds: string[]
+  readonly knownIds: Set<string>
+  readonly references: ProtectedReferences
 }
 
-export const attemptRows = (rows: readonly SqlRow[]): AttemptRow[] => rows.map(attemptRow)
+export interface WorkDatabase {
+  readonly create: (record: AttemptRecord) => AttemptRecord
+  readonly save: (record: AttemptRecord, now: number) => readonly string[]
+  readonly read: (id: AttemptId) => AttemptRecord
+  readonly list: () => ListedAttempts
+  readonly maintain: (now: number) => MaintenanceResult
+  readonly close: () => void
+}
 
-export const payloadOf = (record: AttemptRecord): string => {
+const parseRow = (row: StoredRow, expectedSession?: SessionId): AttemptRecord => {
+  let parsed: unknown
   try {
-    const payload = JSON.stringify(record)
-    return typeof payload === 'string' ? payload : fail('invalid-record')
-  } catch {
-    return fail('invalid-record')
-  }
-}
-
-export const safelyAttributable = (row: AttemptRow, sessionId: SessionId): boolean =>
-  row.sessionId === sessionId && isAttemptId(row.id) && row.ownerAttemptId === row.id
-
-const sameNullable = (left: number | undefined, right: number | null): boolean =>
-  (left ?? null) === right
-
-const agreement = (record: AttemptRecord, row: AttemptRow): boolean =>
-  record.id === row.id &&
-  record.owner.sessionId === row.sessionId &&
-  record.owner.taskId === row.taskId &&
-  record.owner.generation === row.generation &&
-  record.owner.attemptId === row.ownerAttemptId &&
-  record.kind === row.kind &&
-  record.controllerPid === row.controllerPid &&
-  record.startedAt === row.startedAt &&
-  sameNullable(record.completedAt, row.completedAt) &&
-  record.revision === row.revision
-
-export const decodePayload = (row: AttemptRow): AttemptRecord => {
-  let value: unknown
-  try {
-    value = JSON.parse(row.payload)
-  } catch {
-    fail('corrupt-record')
+    parsed = JSON.parse(row.payload)
+  } catch (cause) {
+    throw persistError('record-unavailable', `Saved run ${row.id} has invalid JSON`, cause)
   }
   let record: AttemptRecord
   try {
-    record = decodeAttemptRecord(value)
-  } catch {
-    return fail('corrupt-record')
+    record = decodeAttemptRecord(parsed)
+  } catch (cause) {
+    throw persistError('record-unavailable', `Saved run ${row.id} failed validation`, cause)
   }
-  if (!agreement(record, row)) fail('owner-conflict')
+  if (
+    record.id !== row.id ||
+    record.owner.sessionId !== row.session_id ||
+    record.revision !== row.revision ||
+    (expectedSession !== undefined && record.owner.sessionId !== expectedSession)
+  ) {
+    throw persistError('record-unavailable', `Saved run ${row.id} metadata does not match payload`)
+  }
   return record
 }
 
-export const metadataOf = (record: AttemptRecord, payload: string) => ({
-  id: record.id,
-  sessionId: record.owner.sessionId,
-  taskId: record.owner.taskId,
-  generation: record.owner.generation,
-  ownerAttemptId: record.owner.attemptId,
-  kind: record.kind,
-  controllerPid: record.controllerPid,
-  startedAt: record.startedAt,
-  completedAt: record.completedAt ?? null,
-  revision: record.revision,
-  payload,
-})
-
-export const changed = (value: number | bigint): boolean => Number(value) === 1
-
-const hasCoreSchema = (db: DatabaseSync): boolean => {
-  const row = db
-    .prepare(
-      "SELECT COUNT(*) AS total FROM sqlite_master WHERE type = 'table' AND name IN ('attempts', 'cleanup')"
-    )
-    .get()
-  return typeof row?.total === 'number' && row.total === 2
-}
-
-const publishCandidate = (databasePath: string): boolean => {
-  const candidate = join(dirname(databasePath), `.attempts.sqlite.candidate.${randomUUID()}`)
-  let database: DatabaseSync | undefined
+const validateRecord = (record: AttemptRecord): AttemptRecord => {
   try {
-    database = new DatabaseSync(candidate, { enableForeignKeyConstraints: true })
-    database.exec(CANONICAL_SCHEMA)
-    database.close()
-    database = undefined
-    chmodSync(candidate, 0o600)
-    try {
-      linkSync(candidate, databasePath)
-      return true
-    } catch (cause) {
-      if (codeOf(cause) !== 'EEXIST') throw cause
-      return false
-    }
+    return decodeAttemptRecord(record)
   } catch (cause) {
-    if (cause instanceof StoreFault) throw cause
-    if (looksCorrupt(cause)) return fail('corrupt-database')
-    return fail('database-unavailable')
-  } finally {
-    try {
-      database?.close()
-    } finally {
-      removeCandidate(candidate)
-    }
+    throw persistError('invalid-record', errorText(cause), cause)
   }
 }
 
-const enableWal = Effect.fnUntraced(function* (db: DatabaseSync) {
-  const deadline = performance.now() + BUSY_TIMEOUT_MS
-  for (;;) {
-    const attempt = yield* Effect.try({
-      try: () => {
-        const currentMode = fieldText(db.prepare('PRAGMA journal_mode').get(), 'journal_mode')
-        if (currentMode === 'wal') return true
-        const mode = fieldText(db.prepare('PRAGMA journal_mode = WAL').get(), 'journal_mode')
-        if (mode !== 'wal') fail('unsafe-sqlite')
-        return true
-      },
-      catch: (cause): 'retry' | StoreFault => {
-        if (
-          cause instanceof Error &&
-          'errcode' in cause &&
-          typeof cause.errcode === 'number' &&
-          (cause.errcode & 255) === 5 &&
-          performance.now() < deadline
-        )
-          return 'retry'
-        return toStoreFault(cause)
-      },
-    }).pipe(
-      Effect.catchIf(
-        err => err === 'retry',
-        () => Effect.succeed(false)
-      )
-    )
-    if (attempt) return
-    yield* Effect.sleep('10 millis')
+const verifyTableSchema = (db: DatabaseSync): void => {
+  const columns = db.prepare('PRAGMA table_info(attempts)').all() as { readonly name?: unknown }[]
+  if (columns.length === 0) return
+  const names = columns.map(column => column.name)
+  const matches =
+    names.length === EXPECTED_COLUMNS.length &&
+    EXPECTED_COLUMNS.every((expected, index) => names[index] === expected)
+  if (!matches) {
+    throw persistError('corrupt-database', 'Saved runs database schema does not match this version')
   }
-})
+}
 
-const prepareStatements = (db: DatabaseSync) => ({
-  selectById: db.prepare('SELECT * FROM attempts WHERE id = ?'),
-  selectMetaById: db.prepare(
-    'SELECT id, session_id, task_id, generation, owner_attempt_id, kind, controller_pid, started_at, revision FROM attempts WHERE id = ?'
-  ),
-  selectPayloadById: db.prepare('SELECT payload FROM attempts WHERE id = ?'),
-  activeReferences: db.prepare('SELECT * FROM attempts WHERE completed_at IS NULL'),
-  retentionStats: db.prepare(
-    'SELECT COUNT(*) AS count, MIN(completed_at) AS oldest FROM attempts WHERE completed_at IS NOT NULL AND retention_blocked = 0'
-  ),
-  retentionExpiredByAge: db.prepare(
-    'SELECT * FROM attempts WHERE completed_at IS NOT NULL AND retention_blocked = 0 AND completed_at < ? ORDER BY completed_at DESC, id ASC'
-  ),
-  retentionCandidates: db.prepare(
-    'SELECT * FROM attempts WHERE completed_at IS NOT NULL AND retention_blocked = 0 ORDER BY completed_at DESC, id ASC'
-  ),
-  blockRetention: db.prepare('UPDATE attempts SET retention_blocked = 1 WHERE id = ?'),
-  deleteCompleted: db.prepare('DELETE FROM attempts WHERE id = ? AND completed_at = ?'),
-  queueCleanup: db.prepare('INSERT OR IGNORE INTO cleanup(id) VALUES (?)'),
-  cleanupIds: db.prepare('SELECT id FROM cleanup ORDER BY id ASC'),
-  listBySession: db.prepare(
-    'SELECT * FROM attempts WHERE session_id = ? ORDER BY started_at DESC, id ASC'
-  ),
-  insert: db.prepare(
-    `INSERT INTO attempts(
-      id, session_id, task_id, generation, owner_attempt_id, kind,
-      controller_pid, started_at, completed_at, revision, payload
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ),
-  update: db.prepare(
-    `UPDATE attempts SET
-      session_id = ?, task_id = ?, generation = ?, owner_attempt_id = ?, kind = ?,
-      controller_pid = ?, started_at = ?, completed_at = ?, revision = ?, payload = ?
-    WHERE id = ? AND session_id = ? AND revision = ?`
-  ),
-  acknowledge: db.prepare(
-    'DELETE FROM cleanup WHERE id = ? AND NOT EXISTS (SELECT 1 FROM attempts WHERE id = ?)'
-  ),
-})
-
-type PreparedStatements = ReturnType<typeof prepareStatements>
-
-const openLocalDatabase = Effect.fnUntraced(function* (
+export const openWorkDatabase = (
   databasePath: string,
-  databaseExists: boolean
-): Effect.fn.Return<DatabaseSync, WorkPersistenceError> {
-  const db = yield* Effect.try({
-    try: () => {
-      const justPublished = !databaseExists && publishCandidate(databasePath)
-      const opened = new DatabaseSync(databasePath, { enableForeignKeyConstraints: true })
-      try {
-        opened.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS};`)
-        if (!justPublished && !hasCoreSchema(opened)) fail('unsupported-format')
-        return opened
-      } catch (cause) {
-        try {
-          opened.close()
-        } catch {}
-        throw cause
-      }
-    },
-    catch: cause => persistenceError(toStoreFault(cause)),
-  })
-  return yield* Effect.gen(function* () {
-    yield* enableWal(db).pipe(Effect.mapError(persistenceError))
-    yield* Effect.try({
-      try: () => {
-        db.exec(
-          'PRAGMA synchronous = NORMAL; PRAGMA fullfsync = OFF; PRAGMA wal_autocheckpoint = 1000; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -8000;'
-        )
-      },
-      catch: cause => persistenceError(toStoreFault(cause)),
-    })
-    return db
-  }).pipe(
-    Effect.onError(() =>
-      Effect.sync(() => {
-        try {
-          if (db.isOpen) db.close()
-        } catch {}
-      })
-    )
-  )
-})
-
-export interface WorkDatabase {
-  readonly prepared: PreparedStatements
-  readonly validatedPayloads: Map<string, string>
-  readonly authorized: Set<AttemptId>
-  readonly isRowPayloadValid: (row: AttemptRow) => boolean
-  readonly selectById: (id: AttemptId) => AttemptRow | undefined
-  readonly transaction: <A>(body: () => A) => A
-  readonly needsPrune: (now: number) => boolean
-  readonly prune: (now: number) => void
-  readonly runDb: <A>(operation: () => A) => Effect.Effect<A, WorkPersistenceError>
-  readonly prunedEpoch: () => number
-}
-
-export const openWorkDatabase = Effect.fnUntraced(function* (
-  paths: PersistencePaths,
-  sessionId: SessionId
-): Effect.fn.Return<WorkDatabase, WorkPersistenceError, Scope.Scope> {
-  let closed = false
-  const db = yield* Effect.acquireRelease(
-    openLocalDatabase(paths.databasePath, paths.databaseExists),
-    connection =>
-      Effect.sync(() => {
-        if (closed) return
-        closed = true
-        try {
-          if (connection.isOpen) connection.close()
-        } catch {}
-      })
-  )
-  const prepared = yield* Effect.try({
-    try: () => prepareStatements(db),
-    catch: persistenceError,
-  })
-  let cleanupMayRemain = true
-  let sessionPruneEpoch = 0
-  const validatedPayloads = new Map<string, string>()
-  const authorized = new Set<AttemptId>()
-  const { root } = paths
-
-  const ensureOpen = (): void => {
-    if (closed || !db.isOpen) fail('store-closed')
+  ownerSessionId: SessionId
+): WorkDatabase => {
+  let db: DatabaseSync
+  try {
+    db = new DatabaseSync(databasePath, { timeout: 5000, allowExtension: false })
+  } catch (cause) {
+    mapSqliteError(cause)
   }
-
-  const isRowPayloadValid = (row: AttemptRow): boolean => {
-    const key = `${row.revision}\0${row.payload}`
-    if (validatedPayloads.get(row.id) === key) return true
-    try {
-      decodePayload(row)
-      validatedPayloads.set(row.id, key)
-      return true
-    } catch {
-      validatedPayloads.delete(row.id)
-      return false
+  let initialized = false
+  try {
+    const check = db.prepare('PRAGMA quick_check(1)').get() as
+      | { readonly quick_check?: unknown }
+      | undefined
+    if (check?.quick_check !== 'ok') {
+      throw persistError('corrupt-database', 'Saved runs database is corrupt')
     }
-  }
-
-  const selectById = (id: AttemptId): AttemptRow | undefined => {
-    const row = prepared.selectById.get(id)
-    return row === undefined ? undefined : attemptRow(row)
-  }
-
-  const transaction = <A>(body: () => A): A => {
+    db.exec('PRAGMA journal_mode = WAL')
+    db.exec('PRAGMA synchronous = NORMAL')
     db.exec('BEGIN IMMEDIATE')
     try {
-      const value = body()
+      verifyTableSchema(db)
+      db.exec(CREATE_SCHEMA_SQL)
       db.exec('COMMIT')
-      return value
     } catch (cause) {
       try {
         db.exec('ROLLBACK')
-      } catch {
-        throw new StoreFault({ code: 'database-unavailable' })
-      }
+      } catch {}
       throw cause
     }
+    initialized = true
+  } catch (cause) {
+    try {
+      db.close()
+    } catch {}
+    if (cause instanceof WorkPersistenceError) throw cause
+    mapSqliteError(cause)
+  }
+  if (!initialized) {
+    throw persistError('sqlite-error', 'Could not initialize saved runs database')
   }
 
-  const readRetentionStats = (): {
-    readonly count: number
-    readonly oldest: number | null
-  } => {
-    const stats = prepared.retentionStats.get()
-    const count = numberField(stats ?? {}, 'count')
-    const oldestValue = stats?.oldest
-    const oldest = oldestValue === null ? null : numberField(stats ?? {}, 'oldest')
-    return { count, oldest }
+  const statements: {
+    readonly insert: StatementSync
+    readonly selectMeta: StatementSync
+    readonly update: StatementSync
+    readonly selectById: StatementSync
+    readonly listBySession: StatementSync
+    readonly selectExpired: StatementSync
+    readonly selectOverflow: StatementSync
+    readonly deleteById: StatementSync
+    readonly selectActive: StatementSync
+    readonly selectAllIds: StatementSync
+  } = {
+    insert: db.prepare(
+      'INSERT INTO attempts(id, session_id, started_at, completed_at, revision, payload) VALUES (?, ?, ?, ?, ?, ?)'
+    ),
+    selectMeta: db.prepare('SELECT id, session_id, revision FROM attempts WHERE id = ?'),
+    update: db.prepare(
+      'UPDATE attempts SET started_at = ?, completed_at = ?, revision = ?, payload = ? WHERE id = ? AND session_id = ? AND revision = ?'
+    ),
+    selectById: db.prepare(
+      'SELECT id, session_id, started_at, completed_at, revision, payload FROM attempts WHERE id = ? AND session_id = ?'
+    ),
+    listBySession: db.prepare(
+      'SELECT id, session_id, started_at, completed_at, revision, payload FROM attempts WHERE session_id = ? ORDER BY started_at DESC, id ASC'
+    ),
+    selectExpired: db.prepare(
+      'SELECT id FROM attempts WHERE completed_at IS NOT NULL AND completed_at < ?'
+    ),
+    selectOverflow: db.prepare(
+      'SELECT id FROM attempts WHERE completed_at IS NOT NULL ORDER BY completed_at DESC, id ASC LIMIT -1 OFFSET ?'
+    ),
+    deleteById: db.prepare('DELETE FROM attempts WHERE id = ?'),
+    selectActive: db.prepare(
+      'SELECT id, session_id, started_at, completed_at, revision, payload FROM attempts WHERE completed_at IS NULL'
+    ),
+    selectAllIds: db.prepare('SELECT id FROM attempts'),
   }
 
-  const needsPrune = (now: number): boolean => {
-    const { count, oldest } = readRetentionStats()
-    return count > WORK_RETENTION_COUNT || (oldest !== null && oldest < now - WORK_RETENTION_MS)
+  const withTransaction = <A>(run: () => A): A => {
+    try {
+      db.exec('BEGIN IMMEDIATE')
+      const result = run()
+      db.exec('COMMIT')
+      return result
+    } catch (cause) {
+      try {
+        db.exec('ROLLBACK')
+      } catch {}
+      if (cause instanceof WorkPersistenceError) throw cause
+      return mapSqliteError(cause)
+    }
   }
 
-  const prune = (now: number): void => {
-    const { count, oldest } = readRetentionStats()
+  const pruneCompletedInTx = (now: number): string[] => {
     const cutoff = now - WORK_RETENTION_MS
-    if (count <= WORK_RETENTION_COUNT && (oldest === null || oldest >= cutoff)) return
-    if (count <= WORK_RETENTION_COUNT) {
-      for (const row of attemptRows(prepared.retentionExpiredByAge.all(cutoff))) {
-        if (!isRowPayloadValid(row)) {
-          prepared.blockRetention.run(row.id)
-          continue
-        }
-        const { completedAt, id } = row
-        if (completedAt === null) continue
-        const deleted = prepared.deleteCompleted.run(id, completedAt)
-        if (changed(deleted.changes)) {
-          validatedPayloads.delete(id)
-          if (row.sessionId === sessionId) sessionPruneEpoch += 1
-          prepared.queueCleanup.run(id)
-          cleanupMayRemain = true
-        }
-      }
-      return
+    const expired = statements.selectExpired.all(cutoff) as { readonly id: string }[]
+    const toDelete = new Set<string>()
+    for (const row of expired) {
+      statements.deleteById.run(row.id)
+      toDelete.add(row.id)
     }
-    const candidates = attemptRows(prepared.retentionCandidates.all())
-    let validKept = 0
-    for (const row of candidates) {
-      if (!isRowPayloadValid(row)) {
-        prepared.blockRetention.run(row.id)
-        continue
-      }
-      const { completedAt, id } = row
-      if (completedAt === null) continue
-      if (validKept < WORK_RETENTION_COUNT && completedAt >= cutoff) {
-        validKept += 1
-        continue
-      }
-      const deleted = prepared.deleteCompleted.run(id, completedAt)
-      if (changed(deleted.changes)) {
-        validatedPayloads.delete(id)
-        if (row.sessionId === sessionId) sessionPruneEpoch += 1
-        prepared.queueCleanup.run(id)
-        cleanupMayRemain = true
-      }
+    const overflow = statements.selectOverflow.all(WORK_RETENTION_COUNT) as {
+      readonly id: string
+    }[]
+    for (const row of overflow) {
+      statements.deleteById.run(row.id)
+      toDelete.add(row.id)
     }
+    return [...toDelete]
   }
-
-  const readCleanupIds = (): AttemptId[] => {
-    if (!cleanupMayRemain) return []
-    const ids = prepared.cleanupIds.all().flatMap(row => {
-      const { id } = row
-      return typeof id === 'string' && isAttemptId(id)
-        ? [asAttemptId(id)]
-        : fail('corrupt-database')
-    })
-    cleanupMayRemain = ids.length > 0
-    return ids
-  }
-
-  const removeRecordDirectory = (id: AttemptId): Effect.Effect<void, WorkPersistenceError> =>
-    Effect.tryPromise({
-      try: () => removeDirectory(root, id),
-      catch: persistenceError,
-    })
-
-  const postCommitCleanup = Effect.fnUntraced(function* (
-    ids: readonly AttemptId[]
-  ): Effect.fn.Return<void, WorkPersistenceError> {
-    if (ids.length === 0) return
-    const acknowledged: AttemptId[] = []
-    yield* Effect.forEach(
-      ids,
-      id =>
-        removeRecordDirectory(id).pipe(
-          Effect.tap(() =>
-            Effect.sync(() => {
-              authorized.delete(id)
-              acknowledged.push(id)
-            })
-          )
-        ),
-      { concurrency: 4, discard: true }
-    )
-    yield* Effect.try({
-      try: () => {
-        ensureOpen()
-        transaction(() => {
-          for (const id of acknowledged) prepared.acknowledge.run(id, id)
-        })
-      },
-      catch: persistenceError,
-    })
-  })
-
-  const runDb = <A>(operation: () => A): Effect.Effect<A, WorkPersistenceError> =>
-    Effect.try({
-      try: () => {
-        ensureOpen()
-        const value = operation()
-        const cleanup = readCleanupIds()
-        return { value, cleanup }
-      },
-      catch: persistenceError,
-    }).pipe(
-      Effect.flatMap(({ value, cleanup }) => postCommitCleanup(cleanup).pipe(Effect.as(value)))
-    )
 
   return {
-    prepared,
-    validatedPayloads,
-    authorized,
-    isRowPayloadValid,
-    selectById,
-    transaction,
-    needsPrune,
-    prune,
-    runDb,
-    prunedEpoch: () => sessionPruneEpoch,
+    create: candidate => {
+      const record = validateRecord(candidate)
+      if (record.owner.sessionId !== ownerSessionId) {
+        throw persistError('ownership-mismatch', 'Saved run session does not match this conversation')
+      }
+      if (record.revision !== 0) {
+        throw persistError('revision-conflict', 'New saved run must start at revision 0')
+      }
+      const payload = JSON.stringify(record)
+      withTransaction(() => {
+        statements.insert.run(
+          record.id,
+          record.owner.sessionId,
+          record.startedAt,
+          record.completedAt ?? null,
+          record.revision,
+          payload
+        )
+      })
+      return record
+    },
+    save: (candidate, now) => {
+      const record = validateRecord(candidate)
+      if (record.owner.sessionId !== ownerSessionId) {
+        throw persistError('ownership-mismatch', 'Saved run session does not match this conversation')
+      }
+      const payload = JSON.stringify(record)
+      return withTransaction(() => {
+        const meta = statements.selectMeta.get(record.id) as MetaRow | undefined
+        if (meta === undefined || meta.session_id !== ownerSessionId) {
+          throw persistError('record-unavailable', `Saved run ${record.id} is not available`)
+        }
+        if (!Number.isSafeInteger(meta.revision) || meta.revision < 0) {
+          throw persistError('corrupt-database', 'Saved runs database has an invalid revision')
+        }
+        if (record.revision <= meta.revision) {
+          throw persistError('revision-conflict', `Revision conflict saving run ${record.id}`)
+        }
+        const updated = statements.update.run(
+          record.startedAt,
+          record.completedAt ?? null,
+          record.revision,
+          payload,
+          record.id,
+          ownerSessionId,
+          meta.revision
+        )
+        if (updated.changes !== 1) {
+          throw persistError('revision-conflict', `Revision conflict saving run ${record.id}`)
+        }
+        return record.completedAt === undefined ? [] : pruneCompletedInTx(now)
+      })
+    },
+    read: id => {
+      let row: StoredRow | undefined
+      try {
+        row = statements.selectById.get(id, ownerSessionId) as StoredRow | undefined
+      } catch (cause) {
+        mapSqliteError(cause)
+      }
+      if (row === undefined) {
+        throw persistError('record-unavailable', `Saved run ${id} is not available`)
+      }
+      return parseRow(row, ownerSessionId)
+    },
+    list: () => {
+      let rows: StoredRow[]
+      try {
+        rows = statements.listBySession.all(ownerSessionId) as unknown as StoredRow[]
+      } catch (cause) {
+        return mapSqliteError(cause)
+      }
+      const records: AttemptRecord[] = []
+      const unavailable: { readonly id: string; readonly error: string }[] = []
+      for (const row of rows) {
+        try {
+          records.push(parseRow(row, ownerSessionId))
+        } catch (cause) {
+          unavailable.push({ id: row.id, error: errorText(cause) })
+        }
+      }
+      return { records, unavailable }
+    },
+    maintain: now =>
+      withTransaction(() => {
+        const prunedIds = pruneCompletedInTx(now)
+        const activeRows = statements.selectActive.all() as unknown as StoredRow[]
+        const sessionIds = new Set<SessionId>()
+        const files = new Set<string>()
+        for (const row of activeRows) {
+          try {
+            const parsed = parseRow(row)
+            sessionIds.add(parsed.owner.sessionId)
+            if (parsed.sessionFile !== undefined) files.add(parsed.sessionFile)
+          } catch {
+            if (row.session_id.length > 0) sessionIds.add(asSessionId(row.session_id))
+          }
+        }
+        const allIds = statements.selectAllIds.all() as { readonly id: string }[]
+        const knownIds = new Set<string>(allIds.map(row => row.id))
+        return {
+          prunedIds,
+          knownIds,
+          references: { sessionIds: [...sessionIds], files: [...files] },
+        }
+      }),
+    close: () => {
+      try {
+        db.close()
+      } catch {}
+    },
   }
-})
+}

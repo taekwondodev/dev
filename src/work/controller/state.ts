@@ -1,4 +1,3 @@
-import * as Clock from 'effect/Clock'
 import * as Deferred from 'effect/Deferred'
 import * as Effect from 'effect/Effect'
 import type * as FileSystem from 'effect/FileSystem'
@@ -43,11 +42,25 @@ import {
   type WorkKind,
   type WorkViewState,
 } from '../domain.ts'
-import type { AttemptLifecycle, LifecycleTransition, ProcessObservation } from '../lifecycle.ts'
+import {
+  applyNote,
+  isAttemptActive,
+  type AttemptState,
+  type ProcessObservation,
+  type TransitionOutcome,
+} from '../lifecycle.ts'
 import type { AgentHost, ChildProcessTracker } from '../pi-child.ts'
 import type { ChildMessage } from '../protocol.ts'
 import { QUIET_AFTER_MS, type QuietChange, type QuietSnapshot } from '../quiet.ts'
-import { isRecordUnavailable, type WorkStore } from '../store.ts'
+import { isRecordUnavailable, type WorkStoreService } from '../store.ts'
+
+export const AGENT_STALL_AFTER_MS = 120_000
+
+export interface AgentStallNotice {
+  readonly id: AttemptId
+  readonly taskId: TaskId
+  readonly since: number
+}
 
 export type ProcessEvent =
   | { readonly type: 'message'; readonly message: ChildMessage }
@@ -63,16 +76,18 @@ export interface InProcessAgent {
 }
 
 export interface Job {
-  readonly lifecycle: AttemptLifecycle
+  readonly attempt: AttemptState
   readonly kind: WorkKind
   readonly cwd: string
   readonly task: TaskId
   readonly access: WorkAccess | undefined
+  readonly continueSessionFile?: string
   readonly prepared: Deferred.Deferred<void>
   readonly settled: Deferred.Deferred<AttemptView>
   readonly events: Queue.Queue<ProcessEvent>
   readonly saveLock: Semaphore.Semaphore
   lastProgressPersistedAt: number
+  lastActivityAt: number
   child?: ChildProcess
   agent?: InProcessAgent
   gate?: Writable
@@ -82,6 +97,7 @@ export interface Job {
   workspaceLaunch: 'identity-unrecorded' | 'identity-recorded' | 'settled'
   live?: ChildLive
   quietSince?: number
+  stalledSince?: number
   quietSnapshot?: () => Effect.Effect<QuietSnapshot | undefined>
   finishing?: Deferred.Deferred<void, WorkFailure>
 }
@@ -111,8 +127,10 @@ export interface WorkOwnerOptions {
   readonly onLive?: () => void
   readonly onOutcome?: (attempt: AttemptView) => void
   readonly onQuiet?: (change: QuietChange) => void
+  readonly onStall?: (notice: AgentStallNotice) => void
   readonly onExhaust?: () => void
   readonly quietAfterMs?: number
+  readonly agentStallAfterMs?: number
   readonly host?: AgentHost
 }
 
@@ -184,7 +202,7 @@ const cachedViewOf = (record: AttemptRecord): AttemptView =>
     : viewOf(record)
 
 export const hasProcessExitEvidence = (job: Job): boolean =>
-  job.lifecycle.hasExited() ||
+  job.attempt.exited ||
   (job.child !== undefined && (job.child.exitCode !== null || job.child.signalCode !== null))
 
 export const agentProcessSignature = (processes: readonly ProcessObservation[]): string =>
@@ -206,8 +224,8 @@ export const finalWorkspaceFact = (job: Job): WorkspaceExecutionFact => {
 }
 
 const visibleLiveActivity = (job: Job): ChildLive | undefined => {
-  if (job.live === undefined || !job.lifecycle.isActive()) return undefined
-  const awaitingSettlement = job.lifecycle.hasExited() || job.lifecycle.hasResult()
+  if (job.live === undefined || !isAttemptActive(job.attempt)) return undefined
+  const awaitingSettlement = job.attempt.exited || job.attempt.resultReceived
   return awaitingSettlement ? { turns: job.live.turns } : job.live
 }
 
@@ -229,7 +247,7 @@ export interface ControllerStateFlags {
 export interface ControllerContext {
   readonly fs: FileSystem.FileSystem
   readonly scope: Scope.Scope
-  readonly store: Effect.Success<typeof WorkStore>
+  readonly store: WorkStoreService
   readonly ownerSessionId: SessionId
   readonly ownerCwd: string
   readonly dataHome: string
@@ -238,33 +256,41 @@ export interface ControllerContext {
   readonly authorityRoot: string
   readonly host: AgentHost | undefined
   readonly quietAfterMs: number
+  readonly agentStallAfterMs: number
   readonly onChange: () => void
   readonly onLive: () => void
   readonly onOutcome: (attempt: AttemptView) => void
   readonly onQuiet: (change: QuietChange) => void
+  readonly onStall: (notice: AgentStallNotice) => void
   readonly onExhaust: () => void
   readonly admissionLock: Semaphore.Semaphore
   readonly state: ControllerStateFlags
   readonly active: Map<AttemptId, Job>
   readonly latest: Map<TaskId, AttemptId>
   readonly reservations: Set<TaskId>
+  readonly reservedSessionFiles: Set<string>
   readonly quotaReporters: Set<AttemptId>
   readonly bumpLive: () => void
   readonly bumpQuiet: () => void
+  readonly bumpStalled: () => void
+  readonly noteAgentActivity: (job: Job, now: number) => void
   readonly addActive: (id: AttemptId, job: Job) => void
   readonly removeActive: (id: AttemptId) => void
   readonly readLive: () => ReadonlyMap<AttemptId, ChildLive>
   readonly readQuiet: () => ReadonlyMap<AttemptId, number>
+  readonly readStalled: () => ReadonlyMap<AttemptId, number>
   readonly viewState: () => WorkViewState
   readonly rememberRecord: (record: AttemptRecord) => void
   readonly saveRecord: (record: AttemptRecord) => Effect.Effect<void, WorkPersistenceError>
+  readonly loadSessionRecordsSync: () => SessionRecordCacheEntry
   readonly loadSessionRecords: Effect.Effect<SessionRecordCacheEntry, WorkPersistenceError>
   readonly projectRecords: (source: Iterable<AttemptView>) => AttemptView[]
   readonly recordFor: (id: AttemptId) => Effect.Effect<AttemptRecord, WorkFailure>
   readonly reserve: (
     taskId: string,
     kind: WorkKind,
-    parseTaskId: (taskId: string) => TaskId
+    parseTaskId: (taskId: string) => TaskId,
+    continueSessionFile?: string
   ) => Effect.Effect<
     { readonly generation: GenerationId; readonly sessionId: SessionId; readonly task: TaskId },
     WorkFailure
@@ -294,25 +320,23 @@ export interface ControllerContext {
   readonly canDeliverUnsafe: (attempt: AttemptView) => boolean
   readonly commit: (
     job: Job,
-    transition: () => LifecycleTransition
-  ) => Effect.Effect<LifecycleTransition, WorkFailure>
+    transition: () => TransitionOutcome
+  ) => Effect.Effect<TransitionOutcome, WorkFailure>
   readonly commitCurrent: (
     job: Job,
-    token: AttemptLifecycle['token'],
-    transition: () => LifecycleTransition,
+    transition: () => TransitionOutcome,
     persist?: boolean
-  ) => Effect.Effect<LifecycleTransition | undefined, WorkFailure>
+  ) => Effect.Effect<TransitionOutcome | undefined, WorkFailure>
   readonly notePersistenceFailure: (job: Job, cause: unknown) => Effect.Effect<void, never>
   readonly commitBestEffort: (
     job: Job,
-    transition: () => LifecycleTransition
-  ) => Effect.Effect<LifecycleTransition, WorkFailure>
+    transition: () => TransitionOutcome
+  ) => Effect.Effect<TransitionOutcome, WorkFailure>
   readonly commitCurrentBestEffort: (
     job: Job,
-    token: AttemptLifecycle['token'],
-    transition: () => LifecycleTransition,
+    transition: () => TransitionOutcome,
     persist?: boolean
-  ) => Effect.Effect<LifecycleTransition | undefined, WorkFailure>
+  ) => Effect.Effect<TransitionOutcome | undefined, WorkFailure>
   readonly settle: (job: Job) => Effect.Effect<void, never>
   readonly reportWorkspace: (
     job: Job,
@@ -327,7 +351,7 @@ export interface ControllerContext {
 export const makeControllerState = (deps: {
   readonly fs: FileSystem.FileSystem
   readonly scope: Scope.Scope
-  readonly store: Effect.Success<typeof WorkStore>
+  readonly store: WorkStoreService
   readonly ownerSessionId: SessionId
   readonly options: WorkOwnerOptions
 }): ControllerContext => {
@@ -345,8 +369,10 @@ export const makeControllerState = (deps: {
   const onLive = options.onLive ?? (() => undefined)
   const onOutcome = options.onOutcome ?? (() => undefined)
   const onQuiet = options.onQuiet ?? (() => undefined)
+  const onStall = options.onStall ?? (() => undefined)
   const onExhaust = options.onExhaust ?? (() => undefined)
   const quietAfterMs = options.quietAfterMs ?? QUIET_AFTER_MS
+  const agentStallAfterMs = options.agentStallAfterMs ?? AGENT_STALL_AFTER_MS
 
   let cacheEpoch = 0
   let sessionCache: SessionRecordCacheEntry | undefined
@@ -358,8 +384,12 @@ export const makeControllerState = (deps: {
   let quietVersion = 0
   let quietCacheVersion = -1
   let quietCache: ReadonlyMap<AttemptId, number> = new Map()
+  let stalledVersion = 0
+  let stalledCacheVersion = -1
+  let stalledCache: ReadonlyMap<AttemptId, number> = new Map()
   const latest = new Map<TaskId, AttemptId>()
   const reservations = new Set<TaskId>()
+  const reservedSessionFiles = new Set<string>()
   const quotaReporters = new Set<AttemptId>()
   const state: ControllerStateFlags = {
     generation: asGenerationId(randomUUID()),
@@ -376,12 +406,25 @@ export const makeControllerState = (deps: {
   const bumpQuiet = (): void => {
     quietVersion += 1
   }
+  const bumpStalled = (): void => {
+    stalledVersion += 1
+  }
+
+  const noteAgentActivity = (job: Job, now: number): void => {
+    job.lastActivityAt = now
+    if (job.stalledSince !== undefined) {
+      job.stalledSince = undefined
+      bumpStalled()
+      onLive()
+    }
+  }
 
   const syncJobViewState = (job: Job, wasActive: boolean, wasAwaiting: boolean): void => {
-    const isActive = job.lifecycle.isActive()
-    const isAwaiting = job.lifecycle.hasExited() || job.lifecycle.hasResult()
+    const isActive = isAttemptActive(job.attempt)
+    const isAwaiting = job.attempt.exited || job.attempt.resultReceived
     if (job.live !== undefined && (wasActive !== isActive || wasAwaiting !== isAwaiting)) bumpLive()
     if (job.quietSince !== undefined && wasActive !== isActive) bumpQuiet()
+    if (job.stalledSince !== undefined && wasActive !== isActive) bumpStalled()
   }
 
   const addActive = (id: AttemptId, job: Job): void => {
@@ -400,6 +443,7 @@ export const makeControllerState = (deps: {
     active.delete(id)
     if (job.live !== undefined) bumpLive()
     if (job.quietSince !== undefined) bumpQuiet()
+    if (job.stalledSince !== undefined) bumpStalled()
     const bucket = activeByTask.get(job.task)
     if (bucket !== undefined) {
       bucket.delete(id)
@@ -426,39 +470,50 @@ export const makeControllerState = (deps: {
       )
     )
 
+  const loadSessionRecordsSync = (): SessionRecordCacheEntry => {
+    const now = Date.now()
+    const currentPrunedEpoch = store.prunedEpoch()
+    if (
+      sessionCache !== undefined &&
+      sessionCache.prunedEpoch === currentPrunedEpoch &&
+      now - sessionCache.loadedAt < SESSION_CACHE_TTL_MS
+    ) {
+      return sessionCache
+    }
+    const epochBefore = cacheEpoch
+    const listed = store.listSync()
+    const views = new Map<AttemptId, AttemptView>()
+    for (const record of listed.records) {
+      if (record.owner.sessionId === ownerSessionId) views.set(record.id, cachedViewOf(record))
+    }
+    const cached: SessionRecordCacheEntry = {
+      loadedAt: now,
+      prunedEpoch: store.prunedEpoch(),
+      views,
+      unavailable: listed.unavailable,
+    }
+    if (cacheEpoch === epochBefore) sessionCache = cached
+    return cached
+  }
+
   const loadSessionRecords: Effect.Effect<SessionRecordCacheEntry, WorkPersistenceError> =
-    Effect.gen(function* () {
-      const now = yield* Clock.currentTimeMillis
-      const currentPrunedEpoch = store.prunedEpoch()
-      let cached =
-        sessionCache !== undefined &&
-        sessionCache.prunedEpoch === currentPrunedEpoch &&
-        now - sessionCache.loadedAt < SESSION_CACHE_TTL_MS
-          ? sessionCache
-          : undefined
-      if (cached === undefined) {
-        const epochBefore = cacheEpoch
-        const listed = yield* store.list
-        const views = new Map<AttemptId, AttemptView>()
-        for (const record of listed.records) {
-          if (record.owner.sessionId === ownerSessionId) views.set(record.id, cachedViewOf(record))
-        }
-        cached = {
-          loadedAt: now,
-          prunedEpoch: store.prunedEpoch(),
-          views,
-          unavailable: listed.unavailable,
-        }
-        if (cacheEpoch === epochBefore) sessionCache = cached
-      }
-      return cached
+    Effect.try({
+      try: loadSessionRecordsSync,
+      catch: cause =>
+        cause instanceof WorkPersistenceError
+          ? cause
+          : new WorkPersistenceError({
+              code: 'persistence-error',
+              message: errorText(cause),
+              cause,
+            }),
     })
 
   const projectRecords = (source: Iterable<AttemptView>): AttemptView[] => {
     const records: AttemptView[] = []
     for (const view of source) {
       const job = active.get(view.id)
-      records.push(job ? toView(job.lifecycle.snapshot()) : view)
+      records.push(job ? toView({ ...job.attempt.record }) : view)
     }
     records.sort((left, right) => {
       if (right.startedAt !== left.startedAt) return right.startedAt - left.startedAt
@@ -484,7 +539,7 @@ export const makeControllerState = (deps: {
     if (quietCacheVersion === quietVersion) return quietCache
     const next = new Map<AttemptId, number>()
     for (const [id, job] of active) {
-      if (job.quietSince === undefined || !job.lifecycle.isActive()) continue
+      if (job.quietSince === undefined || !isAttemptActive(job.attempt)) continue
       next.set(id, job.quietSince)
     }
     quietCache = next
@@ -492,11 +547,25 @@ export const makeControllerState = (deps: {
     return quietCache
   }
 
+  const readStalled = (): ReadonlyMap<AttemptId, number> => {
+    if (stalledCacheVersion === stalledVersion) return stalledCache
+    const next = new Map<AttemptId, number>()
+    for (const [id, job] of active) {
+      if (job.stalledSince === undefined || !isAttemptActive(job.attempt)) continue
+      next.set(id, job.stalledSince)
+    }
+    stalledCache = next
+    stalledCacheVersion = stalledVersion
+    return stalledCache
+  }
+
   const viewState = (): WorkViewState => ({
     live: readLive(),
     quiet: readQuiet(),
+    stalled: readStalled(),
     liveVersion,
     quietVersion,
+    stalledVersion,
   })
 
   const hasActiveTaskUnsafe = (task: TaskId, except?: AttemptId): boolean => {
@@ -535,10 +604,23 @@ export const makeControllerState = (deps: {
     if (hasActiveTaskUnsafe(task, except)) throw new Error(TASK_ID_ALREADY_ACTIVE)
   }
 
+  const hasActiveSessionFileUnsafe = (sessionFile: string): boolean => {
+    if (reservedSessionFiles.has(sessionFile)) return true
+    for (const job of active.values()) {
+      if (
+        isAttemptActive(job.attempt) &&
+        (job.continueSessionFile === sessionFile || job.attempt.record.sessionFile === sessionFile)
+      )
+        return true
+    }
+    return false
+  }
+
   const reserve = (
     taskId: string,
     kind: WorkKind,
-    parseTaskId: (taskId: string) => TaskId
+    parseTaskId: (taskId: string) => TaskId,
+    continueSessionFile?: string
   ): Effect.Effect<
     { readonly generation: GenerationId; readonly sessionId: SessionId; readonly task: TaskId },
     WorkFailure
@@ -556,7 +638,12 @@ export const makeControllerState = (deps: {
           const task = parseTaskId(taskId)
           if (reservations.has(task) || hasActiveTaskUnsafe(task))
             throw new Error(TASK_ID_ALREADY_ACTIVE)
+          if (continueSessionFile !== undefined && hasActiveSessionFileUnsafe(continueSessionFile))
+            throw new Error(
+              'Cannot continue that run: another active agent is already using its conversation history'
+            )
           reservations.add(task)
+          if (continueSessionFile !== undefined) reservedSessionFiles.add(continueSessionFile)
           return { generation: state.generation, sessionId: ownerSessionId, task }
         },
         catch: cause => new WorkError({ message: errorText(cause), cause }),
@@ -596,8 +683,8 @@ export const makeControllerState = (deps: {
     )
 
   const persistChanged = Effect.fnUntraced(function* (
-    outcome: LifecycleTransition
-  ): Effect.fn.Return<LifecycleTransition, WorkFailure> {
+    outcome: TransitionOutcome
+  ): Effect.fn.Return<TransitionOutcome, WorkFailure> {
     if (outcome.changed) {
       yield* saveRecord(outcome.snapshot)
       if (outcome.resultText !== undefined)
@@ -608,15 +695,15 @@ export const makeControllerState = (deps: {
 
   const commit = Effect.fnUntraced(function* (
     job: Job,
-    transition: () => LifecycleTransition
-  ): Effect.fn.Return<LifecycleTransition, WorkFailure> {
+    transition: () => TransitionOutcome
+  ): Effect.fn.Return<TransitionOutcome, WorkFailure> {
     return yield* job.saveLock.withPermit(
       Effect.gen(function* () {
         const outcome = yield* admissionLock.withPermit(
           Effect.try({
             try: () => {
-              const wasActive = job.lifecycle.isActive()
-              const wasAwaiting = job.lifecycle.hasExited() || job.lifecycle.hasResult()
+              const wasActive = isAttemptActive(job.attempt)
+              const wasAwaiting = job.attempt.exited || job.attempt.resultReceived
               const next = transition()
               syncJobViewState(job, wasActive, wasAwaiting)
               return next
@@ -631,25 +718,24 @@ export const makeControllerState = (deps: {
 
   const commitCurrent = Effect.fnUntraced(function* (
     job: Job,
-    token: AttemptLifecycle['token'],
-    transition: () => LifecycleTransition,
+    transition: () => TransitionOutcome,
     persist = true
-  ): Effect.fn.Return<LifecycleTransition | undefined, WorkFailure> {
+  ): Effect.fn.Return<TransitionOutcome | undefined, WorkFailure> {
     return yield* job.saveLock.withPermit(
       Effect.gen(function* () {
         const outcome = yield* admissionLock.withPermit(
           Effect.suspend(() => {
             if (
               state.closed ||
-              state.generation !== token.generation ||
-              !job.lifecycle.isActive() ||
-              job.lifecycle.hasResult()
+              state.generation !== job.attempt.record.owner.generation ||
+              !isAttemptActive(job.attempt) ||
+              job.attempt.resultReceived
             )
               return Effect.undefined
             return Effect.try({
               try: () => {
-                const wasActive = job.lifecycle.isActive()
-                const wasAwaiting = job.lifecycle.hasExited() || job.lifecycle.hasResult()
+                const wasActive = isAttemptActive(job.attempt)
+                const wasAwaiting = job.attempt.exited || job.attempt.resultReceived
                 const next = transition()
                 syncJobViewState(job, wasActive, wasAwaiting)
                 return next
@@ -671,14 +757,14 @@ export const makeControllerState = (deps: {
   const notePersistenceFailure = (job: Job, cause: unknown): Effect.Effect<void, never> =>
     admissionLock.withPermit(
       Effect.sync(() => {
-        job.lifecycle.transition.persistenceError(job.lifecycle.token, errorText(cause))
+        applyNote(job.attempt, 'persistenceError', errorText(cause))
       })
     )
 
   const commitBestEffort = Effect.fnUntraced(function* (
     job: Job,
-    transition: () => LifecycleTransition
-  ): Effect.fn.Return<LifecycleTransition, WorkFailure> {
+    transition: () => TransitionOutcome
+  ): Effect.fn.Return<TransitionOutcome, WorkFailure> {
     const result = yield* Effect.result(commit(job, transition))
     if (Result.isSuccess(result)) return result.success
     if (!(result.failure instanceof WorkPersistenceError)) return yield* result.failure
@@ -686,31 +772,28 @@ export const makeControllerState = (deps: {
     return {
       accepted: true,
       changed: true,
-      snapshot: job.lifecycle.snapshot(),
-      state: job.lifecycle.state(),
+      snapshot: { ...job.attempt.record },
     }
   })
 
   const commitCurrentBestEffort = Effect.fnUntraced(function* (
     job: Job,
-    token: AttemptLifecycle['token'],
-    transition: () => LifecycleTransition,
+    transition: () => TransitionOutcome,
     persist = true
-  ): Effect.fn.Return<LifecycleTransition | undefined, WorkFailure> {
-    const result = yield* Effect.result(commitCurrent(job, token, transition, persist))
+  ): Effect.fn.Return<TransitionOutcome | undefined, WorkFailure> {
+    const result = yield* Effect.result(commitCurrent(job, transition, persist))
     if (Result.isSuccess(result)) return result.success
     if (!(result.failure instanceof WorkPersistenceError)) return yield* result.failure
     yield* notePersistenceFailure(job, result.failure)
     return {
       accepted: true,
       changed: true,
-      snapshot: job.lifecycle.snapshot(),
-      state: job.lifecycle.state(),
+      snapshot: { ...job.attempt.record },
     }
   })
 
   const settle = (job: Job): Effect.Effect<void, never> =>
-    Effect.suspend(() => Deferred.succeed(job.settled, toView(job.lifecycle.snapshot()))).pipe(
+    Effect.suspend(() => Deferred.succeed(job.settled, toView({ ...job.attempt.record }))).pipe(
       Effect.ignore,
       Effect.andThen(Effect.sync(onChange))
     )
@@ -738,7 +821,7 @@ export const makeControllerState = (deps: {
         warning === undefined
           ? Effect.void
           : commitBestEffort(job, () =>
-              job.lifecycle.transition.gateReleaseWarning(job.lifecycle.token, warning)
+              applyNote(job.attempt, 'gateReleaseWarning', warning)
             ).pipe(Effect.asVoid)
       )
     )
@@ -764,7 +847,7 @@ export const makeControllerState = (deps: {
   const checkJobWorkspace =
     (job: Job) =>
     (operation: ChildWorkspaceOperation): Effect.Effect<void, WorkspaceError> => {
-      const { token } = job.lifecycle
+      const { owner } = job.attempt.record
       return Effect.gen(function* () {
         const jobWorkspace = job.workspace
         if (operation !== 'read' && (jobWorkspace === undefined || jobWorkspace.access !== 'write'))
@@ -777,11 +860,11 @@ export const makeControllerState = (deps: {
         yield* Effect.try({
           try: () =>
             assertPreparedUnsafe(
-              token.sessionId,
-              token.generation,
+              owner.sessionId,
+              owner.generation,
               job.task,
               job.kind,
-              token.attemptId
+              owner.attemptId
             ),
           catch: cause => new WorkspaceError({ outcome: 'blocked', message: errorText(cause) }),
         })
@@ -807,7 +890,7 @@ export const makeControllerState = (deps: {
 
   const recordFor = (id: AttemptId): Effect.Effect<AttemptRecord, WorkFailure> => {
     const job = active.get(id)
-    if (job) return Effect.succeed(job.lifecycle.snapshot())
+    if (job) return Effect.succeed({ ...job.attempt.record })
     return store.read(id).pipe(
       Effect.catchIf(isRecordUnavailable, () => Effect.fail(unavailableAttempt())),
       Effect.filterOrFail(record => record.owner.sessionId === ownerSessionId, unavailableAttempt),
@@ -827,26 +910,33 @@ export const makeControllerState = (deps: {
     authorityRoot,
     host: options.host,
     quietAfterMs,
+    agentStallAfterMs,
     onChange,
     onLive,
     onOutcome,
     onQuiet,
+    onStall,
     onExhaust,
     admissionLock,
     state,
     active,
     latest,
     reservations,
+    reservedSessionFiles,
     quotaReporters,
     bumpLive,
     bumpQuiet,
+    bumpStalled,
+    noteAgentActivity,
     addActive,
     removeActive,
     readLive,
     readQuiet,
+    readStalled,
     viewState,
     rememberRecord,
     saveRecord,
+    loadSessionRecordsSync,
     loadSessionRecords,
     projectRecords,
     recordFor,

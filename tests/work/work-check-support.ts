@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type * as Effect from 'effect/Effect'
 import * as ManagedRuntime from 'effect/ManagedRuntime'
-import { workOwnerLayer } from '../../src/work/controller.ts'
+import { workOwnerLayer, type WorkOwnerOptions } from '../../src/work/controller.ts'
 import type {
   AgentStartRequest,
   AttemptView,
@@ -122,7 +122,8 @@ export const openWorkFixture = async (name: string) => {
   const openOwner = (
     profile = profiles.defaultProfile,
     wrap: (base: WorkspaceAttachment) => WorkspaceAttachment = base => base,
-    hostOverrides: Partial<AgentHost> = {}
+    hostOverrides: Partial<AgentHost> = {},
+    ownerOverrides: Partial<Pick<WorkOwnerOptions, 'agentStallAfterMs' | 'onStall'>> = {}
   ) => {
     const outcomes = new Map<string, AttemptView>()
     const awaited = new Map<string, ((attempt: AttemptView) => void)[]>()
@@ -140,6 +141,7 @@ export const openWorkFixture = async (name: string) => {
           },
         },
         host: makeScriptedAgentHost(hostOverrides),
+        ...ownerOverrides,
         onOutcome: attempt => {
           outcomes.set(attempt.id, attempt)
           for (const deliver of awaited.get(attempt.id) ?? []) deliver(attempt)

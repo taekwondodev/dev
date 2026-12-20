@@ -14,8 +14,6 @@ import type { QuietActivity, QuietOutputFile } from './quiet.ts'
 export const RUN_CANCELLED = 'Run cancelled'
 
 export const OUTPUT_PREVIEW = 512
-export const TRUNCATED_RESULT =
-  'Too long to show; read it with work inspect, this id, stream "result", offset 0'
 
 type ModelObject = Record<string, unknown>
 
@@ -43,9 +41,6 @@ const attemptObject = (attempt: AttemptSummary): ModelObject =>
     ],
   ])
 
-const staleArtifact = (value: AttemptOutcome['staleArtifact']) =>
-  value === false ? undefined : value
-
 const unavailableStreams = (logs: readonly LogView[]) => {
   const streams = logs.filter(log => !log.available).map(log => log.stream)
   return streams.length === 0 ? undefined : streams
@@ -68,34 +63,40 @@ export const outputPreview = (text: string, truncated: boolean): string => {
   return `…${text.slice(index)}`
 }
 
-const outcomeObject = (outcome: AttemptOutcome): ModelObject => {
-  const output = outcome.logs.flatMap((log): (readonly [string, string])[] => {
+const logPreviewEntries = (logs: readonly LogView[]): (readonly [string, unknown])[] =>
+  logs.flatMap((log): (readonly [string, unknown])[] => {
     if (!log.available || !log.text) return []
-    if (log.stream === 'result')
-      return [['result', log.truncated === true ? TRUNCATED_RESULT : log.text]]
+    if (log.stream === 'result') {
+      if (log.truncated === true && typeof log.nextOffset === 'number') {
+        return [
+          ['result', log.text],
+          ['resultNextOffset', log.nextOffset],
+        ]
+      }
+      return [['result', log.text]]
+    }
     return [[log.stream, outputPreview(log.text, log.truncated === true)]]
   })
-  return {
-    ...attemptObject(outcome),
-    ...present([
-      ['staleArtifact', staleArtifact(outcome.staleArtifact)],
-      ...output,
-      ['unavailable', unavailableStreams(outcome.logs)],
-    ]),
-  }
-}
 
-const inspectionObject = ({ run, logs, staleArtifact: stale }: AttemptInspection): ModelObject => {
+const outcomeObject = (outcome: AttemptOutcome): ModelObject => ({
+  ...attemptObject(outcome),
+  ...present([
+    ...logPreviewEntries(outcome.logs),
+    ['unavailable', unavailableStreams(outcome.logs)],
+  ]),
+})
+
+const inspectionObject = ({ run, logs }: AttemptInspection): ModelObject => {
   const streams = logs.filter(log => log.available && log.text).map(log => log.stream)
   return {
     ...attemptObject(run),
     ...present([
-      ['staleArtifact', stale === undefined ? undefined : staleArtifact(stale)],
       ['workflowTaskId', run.workflowTaskId],
       ['workspaceId', run.workspaceId],
       ['access', run.access],
       ['invokedSkill', run.invokedSkill],
       ['cwd', run.cwd === run.worktree?.path ? undefined : run.cwd],
+      ...logPreviewEntries(logs),
       ['streams', streams.length === 0 ? undefined : streams],
       ['unavailable', unavailableStreams(logs)],
     ]),
@@ -203,7 +204,7 @@ const quietOutputFileObject = (file: QuietOutputFile): ModelObject =>
 
 const quietObjectFromFacts = (quiet: QuietFacts): ModelObject => {
   const { since: _since, quietSeconds, runningSeconds, activity, outputFiles, ...outcome } = quiet
-  const { kind: _kind, status: _status, staleArtifact: _stale, ...facts } = outcomeObject(outcome)
+  const { kind: _kind, status: _status, ...facts } = outcomeObject(outcome)
   return {
     ...facts,
     runningSeconds,

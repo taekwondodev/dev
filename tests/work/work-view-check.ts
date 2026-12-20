@@ -11,10 +11,8 @@ import {
 import {
   decodeWorkView,
   emptyWorkView,
-  makeWorkViewPublisher,
-  VIEW_INTERVAL_MS,
+  makeWorkViewEmitter,
   workView,
-  type SnapshotFetchResult,
   type ViewClock,
   type WorkView,
 } from '../../src/work/view.ts'
@@ -313,42 +311,44 @@ const makeVirtualClock = () => {
 }
 
 await claim(
-  'warm live-only updates publish synchronously without redundant snapshot fetches, identical ticks emit nothing, and identical refreshed snapshots are deduplicated',
+  'synchronous view emitter deduplicates unchanged views, throttles bursts, reports stalled children, and reports read errors once',
   () => {
     const timer = makeVirtualClock()
     const worker = record({ index: 1, taskId: 'worker-1', startedAt: 10 })
     const cmd = record({ index: 2, kind: 'process', taskId: 'build', startedAt: 20 })
     let currentSnapshot = snapshot([worker, cmd])
+    let failRead = false
     let state: WorkViewState = {
       live: new Map(),
       quiet: new Map(),
+      stalled: new Map(),
       liveVersion: 0,
       quietVersion: 0,
+      stalledVersion: 0,
     }
     let suspended = false
-    let fetches = 0
-    const emitted: WorkView[] = []
+    const emitted: { readonly at: number; readonly view: WorkView }[] = []
     const errors: unknown[] = []
-    const publisher = makeWorkViewPublisher({
+    const emitter = makeWorkViewEmitter({
       sessionId: () => 'session',
       hasUI: () => true,
+      readSnapshot: () => {
+        if (failRead) throw new Error('db busy')
+        return currentSnapshot
+      },
       readState: () => state,
       reactivationSuspended: () => suspended,
-      fetchSnapshot: onDone => {
-        fetches += 1
-        onDone({ ok: true, snapshot: currentSnapshot })
-      },
-      emit: nextView => emitted.push(nextView),
+      emit: nextView => emitted.push({ at: timer.now(), view: nextView }),
       onError: cause => errors.push(cause),
       clock: timer.clock,
     })
 
-    publisher.schedule(true)
+    emitter.schedule()
     timer.advanceTo(1000)
-    assert.equal(fetches, 1)
     assert.equal(emitted.length, 1)
-    assert.equal(emitted[0]?.children[0]?.turns, 0)
+    assert.equal(emitted[0]?.view.children[0]?.turns, 0)
 
+    timer.advanceTo(1025)
     state = {
       ...state,
       live: new Map([
@@ -356,19 +356,27 @@ await claim(
       ]),
       liveVersion: 1,
     }
-    publisher.schedule(false)
-    timer.advanceTo(1000 + VIEW_INTERVAL_MS)
-    assert.equal(fetches, 1)
+    emitter.schedule()
+    timer.advanceTo(1060)
+    state = {
+      ...state,
+      stalled: new Map([[worker.id, 900]]),
+      stalledVersion: 1,
+    }
+    emitter.schedule()
+    assert.equal(emitted.length, 1)
+    timer.advanceTo(1100)
     assert.equal(emitted.length, 2)
-    assert.deepEqual(emitted[1]?.children[0]?.activity, {
+    assert.equal(emitted[1]?.at, 1100)
+    assert.deepEqual(emitted[1]?.view.children[0]?.activity, {
       kind: 'tool',
       name: 'read',
       target: 'a.ts',
     })
+    assert.equal(emitted[1]?.view.children[0]?.stalledSince, 900)
 
-    publisher.schedule(false)
-    timer.advanceTo(1000 + VIEW_INTERVAL_MS * 2)
-    assert.equal(fetches, 1)
+    emitter.schedule()
+    timer.advanceTo(1200)
     assert.equal(emitted.length, 2)
 
     state = {
@@ -377,139 +385,23 @@ await claim(
       quietVersion: 1,
     }
     suspended = true
-    publisher.schedule(false)
-    timer.advanceTo(1000 + VIEW_INTERVAL_MS * 3)
-    assert.equal(fetches, 1)
-    assert.equal(emitted.length, 3)
-    assert.equal(emitted[2]?.commands.quiet.length, 1)
-    assert.equal(emitted[2]?.blocks.reactivationSuspended, true)
-
-    currentSnapshot = snapshot([worker, cmd])
-    publisher.schedule(true)
-    timer.advanceTo(1000 + VIEW_INTERVAL_MS * 4)
-    assert.equal(fetches, 2)
-    assert.equal(emitted.length, 3)
-
-    publisher.setBatchStart(1500)
-    publisher.schedule(false)
-    timer.advanceTo(1000 + VIEW_INTERVAL_MS * 5)
-    assert.equal(fetches, 2)
-    assert.equal(emitted.length, 3)
-    assert.deepEqual(errors, [])
-  }
-)
-
-await claim(
-  'staggered bursts across multiple children coalesce onto the bounded view interval without back-to-back again publishes, and in-flight live updates are absorbed cleanly',
-  () => {
-    const timer = makeVirtualClock()
-    const workers = [1, 2, 3, 4].map(index =>
-      record({ index, taskId: `worker-${index}`, startedAt: index * 10 })
-    )
-    const currentSnapshot = snapshot(workers)
-    let live = new Map<AttemptId, ChildLive>()
-    let liveVersion = 0
-    let fetches = 0
-    const pendingFetches: ((result: SnapshotFetchResult) => void)[] = []
-    const emitted: { readonly at: number; readonly view: WorkView }[] = []
-    const errors: unknown[] = []
-    const publisher = makeWorkViewPublisher({
-      sessionId: () => 'session',
-      hasUI: () => true,
-      readState: () => ({ live, quiet: new Map(), liveVersion, quietVersion: 0 }),
-      reactivationSuspended: () => false,
-      fetchSnapshot: onDone => {
-        fetches += 1
-        pendingFetches.push(onDone)
-      },
-      emit: nextView => emitted.push({ at: timer.now(), view: nextView }),
-      onError: cause => errors.push(cause),
-      clock: timer.clock,
-    })
-
-    const updateChild = (index: number, turns: number, tool: string): void => {
-      live = new Map(live)
-      live.set(workers[index]!.id, { turns, activity: { kind: 'tool', name: tool } })
-      liveVersion += 1
-      publisher.schedule(false)
-    }
-
-    publisher.schedule(true)
-    timer.advanceTo(1000)
-    assert.equal(fetches, 1)
-    const resolveInitial = pendingFetches.shift()
-    assert.ok(resolveInitial !== undefined)
-    updateChild(0, 1, 'read')
-    resolveInitial({ ok: true, snapshot: currentSnapshot })
-    assert.equal(
-      timer.pending(),
-      0,
-      'in-flight live-only update should not schedule redundant tick'
-    )
-    assert.equal(emitted.length, 1)
-    assert.equal(emitted[0]?.view.children[0]?.turns, 1)
-
-    timer.advanceTo(1025)
-    updateChild(1, 1, 'grep')
-    timer.advanceTo(1050)
-    updateChild(2, 1, 'find')
-    timer.advanceTo(1075)
-    updateChild(3, 1, 'ls')
-    assert.equal(emitted.length, 1)
-    timer.advanceTo(1100)
-    assert.equal(fetches, 1)
-    assert.equal(emitted.length, 2)
-    assert.equal(emitted[1]?.at, 1100)
-    assert.deepEqual(
-      emitted[1]?.view.children.map(child => child.turns),
-      [1, 1, 1, 1]
-    )
-
-    timer.advanceTo(1120)
-    updateChild(0, 2, 'edit')
-    timer.advanceTo(1145)
-    updateChild(1, 2, 'write')
-    timer.advanceTo(1170)
-    updateChild(2, 2, 'read')
-    timer.advanceTo(1190)
-    updateChild(3, 2, 'grep')
-    timer.advanceTo(1200)
-    assert.equal(fetches, 1)
-    assert.equal(emitted.length, 3)
-    assert.equal(emitted[2]?.at, 1200)
-    assert.deepEqual(
-      emitted[2]?.view.children.map(child => child.turns),
-      [2, 2, 2, 2]
-    )
-
-    publisher.schedule(true)
+    emitter.schedule()
     timer.advanceTo(1300)
-    assert.equal(fetches, 2)
-    const failFetch = pendingFetches.shift()
-    assert.ok(failFetch !== undefined)
-    failFetch({ ok: false, skipped: false, cause: new Error('db busy') })
-    assert.equal(errors.length, 1)
-    publisher.schedule(false)
-    timer.advanceTo(1400)
-    assert.equal(fetches, 3, 'failed refresh stays stale and retries snapshot fetch')
-    const recoverFetch = pendingFetches.shift()
-    assert.ok(recoverFetch !== undefined)
-    recoverFetch({ ok: true, snapshot: currentSnapshot })
-    assert.equal(emitted.length, 3, 'recovered identical snapshot emits no duplicate')
+    assert.equal(emitted.length, 3)
+    assert.equal(emitted[2]?.view.commands.quiet.length, 1)
+    assert.equal(emitted[2]?.view.blocks.reactivationSuspended, true)
 
-    publisher.schedule(true)
+    failRead = true
+    emitter.schedule()
+    timer.advanceTo(1400)
+    emitter.schedule()
     timer.advanceTo(1500)
-    assert.equal(fetches, 4)
-    const skippedFetch = pendingFetches.shift()
-    assert.ok(skippedFetch !== undefined)
-    skippedFetch({ ok: false, skipped: true })
-    assert.equal(errors.length, 1, 'skipped fetch does not notify an error')
-    publisher.schedule(false)
+    assert.equal(errors.length, 1)
+
+    failRead = false
+    currentSnapshot = snapshot([worker, cmd])
+    emitter.schedule()
     timer.advanceTo(1600)
-    assert.equal(fetches, 5, 'skipped refresh stays stale and retries snapshot fetch')
-    const afterSkipFetch = pendingFetches.shift()
-    assert.ok(afterSkipFetch !== undefined)
-    afterSkipFetch({ ok: true, snapshot: currentSnapshot })
     assert.equal(emitted.length, 3)
   }
 )

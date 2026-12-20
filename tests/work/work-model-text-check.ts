@@ -47,7 +47,6 @@ const log = (fields: Partial<LogView> & Pick<LogView, 'stream'>): LogView => ({
 
 const outcome = (fields: Partial<AttemptOutcome> = {}): AttemptOutcome => ({
   ...summary({ status: 'completed', exitCode: 0, completedAt: 10 }),
-  staleArtifact: false,
   logs: [],
   ...fields,
 })
@@ -175,7 +174,7 @@ await claim(
 )
 
 await claim(
-  'plain inspect shows metadata and readable streams only, with no answer, log text or record',
+  'plain inspect shows metadata, compact output previews and readable streams without leaking internal record fields',
   () => {
     const inspection: WorkResult = {
       kind: 'inspection',
@@ -187,9 +186,8 @@ await claim(
           worktree: { path: WORKTREE, cleanup: 'blocked' },
           cwd: WORKTREE,
         }),
-        staleArtifact: 'unknown',
         logs: [
-          log({ stream: 'result', text: 'SECRET-ANSWER' }),
+          log({ stream: 'result', text: 'PREVIEW-ANSWER' }),
           log({ stream: 'stderr', available: false, reason: 'Log unavailable or expired' }),
         ],
         record: { pid: 42, prompt: 'not for the model' },
@@ -203,15 +201,15 @@ await claim(
       status: 'completed',
       exitCode: 0,
       worktree: { path: WORKTREE, cleanup: 'blocked' },
-      staleArtifact: 'unknown',
       workflowTaskId: 'workflow-task',
       workspaceId: 'workspace',
       access: 'read-only',
       invokedSkill: 'code-review',
+      result: 'PREVIEW-ANSWER',
       streams: ['result'],
       unavailable: ['stderr'],
     })
-    assert.ok(!text.includes('SECRET-ANSWER') && !text.includes('not for the model'))
+    assert.ok(!text.includes('not for the model'))
     const active = (status: 'running' | 'waiting') =>
       parse(
         workResultText({
@@ -288,7 +286,7 @@ await claim('dispatch shows model and effort per rule, without path, flag or har
 })
 
 await claim(
-  'an outcome carries a whole answer that fits the read, otherwise only a pointer to offset 0',
+  'an outcome carries a whole answer when it fits, or its opening preview with resultNextOffset when truncated',
   () => {
     const answer = '```json\n{"format":"evidence/1","status":"complete"}\n```\nDone.'
     const whole = outcomeText(
@@ -309,8 +307,14 @@ await claim(
     const truncated = outcomeText(
       [
         outcome({
-          staleArtifact: true,
-          logs: [log({ stream: 'result', text: 'tail of a long answer', truncated: true })],
+          logs: [
+            log({
+              stream: 'result',
+              text: 'opening preview of a long answer',
+              truncated: true,
+              nextOffset: 8192,
+            }),
+          ],
         }),
       ],
       'Guidance.'
@@ -322,11 +326,10 @@ await claim(
         kind: 'agent',
         status: 'completed',
         exitCode: 0,
-        staleArtifact: true,
-        result: 'Too long to show; read it with work inspect, this id, stream "result", offset 0',
+        result: 'opening preview of a long answer',
+        resultNextOffset: 8192,
       },
     ])
-    assert.ok(!truncated.includes('tail of a long answer'))
   }
 )
 
@@ -378,7 +381,6 @@ await claim(
             status: 'running',
             exitCode: undefined,
             completedAt: undefined,
-            staleArtifact: 'unknown',
             logs: [log({ stream: 'stdout', text: long }), log({ stream: 'stderr' })],
           }),
           since: 1_000,
@@ -446,7 +448,6 @@ await claim(
         status: 'running',
         exitCode: undefined,
         completedAt: undefined,
-        staleArtifact: 'unknown',
         logs: [],
       }),
       since: 2_000,

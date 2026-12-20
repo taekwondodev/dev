@@ -7,7 +7,7 @@ import { RUN_CANCELLED } from './model-text.ts'
 import { ChildError, errorMessage, toChildError } from './pi-child/process-tracker.ts'
 import {
   acquireSession,
-  validateRequest,
+  prepareRequest,
   type ChildRequest,
   type ChildRunOptions,
   type ChildState,
@@ -25,7 +25,6 @@ export {
 export { createReviewGitTool } from './pi-child/git-inspect.ts'
 export {
   childBrief,
-  ChildRequestEnvelope,
   type AgentHost,
   type ChildRequest,
   type ChildRunOptions,
@@ -170,7 +169,7 @@ function registerAbortSignal(
 }
 
 function skillExpanded(session: Pi.AgentSession, skill: Pi.Skill): boolean {
-  const first = session.messages.find(message => message.role === 'user')
+  const first = session.messages.findLast(message => message.role === 'user')
   if (first === undefined) return false
   const text =
     typeof first.content === 'string'
@@ -284,7 +283,7 @@ function childResult(state: ChildState, text: string, error?: string): ChildResu
 }
 
 export const runPiChild = Effect.fn('runPiChild')(function* (
-  rawRequest: unknown,
+  rawRequest: ChildRequest,
   emit: ChildEmitter,
   options: ChildRunOptions
 ) {
@@ -292,7 +291,7 @@ export const runPiChild = Effect.fn('runPiChild')(function* (
   const state: ChildState = { managed: false }
   const attempt = yield* Effect.result(
     Effect.gen(function* () {
-      const request = yield* validateRequest(rawRequest, options.checkWorkspace, options.signal)
+      const request = yield* prepareRequest(rawRequest, options.checkWorkspace, options.signal)
       state.request = request
       return yield* Effect.result(runSession(state, request, send, emit, options))
     })

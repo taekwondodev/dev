@@ -1,17 +1,16 @@
 import * as Effect from 'effect/Effect'
-import * as Exit from 'effect/Exit'
 import * as Latch from 'effect/Latch'
-import * as Layer from 'effect/Layer'
-import * as ManagedRuntime from 'effect/ManagedRuntime'
+import * as Scope from 'effect/Scope'
+import * as Semaphore from 'effect/Semaphore'
 import type * as Pi from '@earendil-works/pi-coding-agent'
 import { executeWork } from './actions.ts'
-import { workOwnerLayer } from './controller.ts'
+import { createWorkOwner } from './controller.ts'
 import {
   asSessionId,
   BACKGROUND_WORK_CLOSED,
   WorkError,
-  WorkOwner,
   type WorkFailure,
+  type WorkOwnerService,
   type WorkResult,
   type WorkSetupError,
 } from './domain.ts'
@@ -31,8 +30,8 @@ import { makeQuietDelivery } from './runtime/quiet.ts'
 import {
   makeRuntimeState,
   ownedBy,
-  withOwner,
   type OwnerState,
+  type SessionOwner,
   type WorkRuntime,
   type WorkRuntimeHydration,
 } from './runtime/state.ts'
@@ -68,12 +67,15 @@ export const createWorkRuntime = (
   const delivery = makeOutcomeDelivery(state, quiet)
   let removeSessionListener: (() => void) | undefined
   const handoffRefusals = new Set<string>()
+  const initLock = Semaphore.makeUnsafe(1)
 
   const currentOwner = (): OwnerState | undefined => state.sessionOwner
 
-  const ownerRuntime = Effect.fnUntraced(function* (
+  const ensureOwner = (
     ctx: Pi.ExtensionContext
-  ): Effect.fn.Return<ManagedRuntime.ManagedRuntime<WorkOwner, WorkSetupError>, WorkError> {
+  ): Effect.Effect<SessionOwner, WorkError | WorkSetupError> =>
+    initLock.withPermit(
+      Effect.gen(function* () {
     const existing = currentOwner()
     if (existing?._tag === 'closed')
       return yield* new WorkError({ message: BACKGROUND_WORK_CLOSED })
@@ -84,68 +86,81 @@ export const createWorkRuntime = (
     })
     if (existing === undefined) {
       const wake = Latch.makeUnsafe()
-      const runtime = ManagedRuntime.make(
-        Layer.effectDiscard(delivery.deliverOutcomes(wake)).pipe(
-          Layer.provideMerge(
-            workOwnerLayer({
-              dataHome,
-              profile,
-              cwd: ctx.cwd,
-              sessionId,
-              workspace:
-                'kind' in workspace
-                  ? workspace
-                  : {
-                      lifecycle: workspace.lifecycle,
-                      attachment: workspace.attachment,
-                      requestHandoff: handoff =>
-                        workspace.requestHandoff(
-                          handoff,
-                          workspace.attachment,
-                          state.context ?? ctx
-                        ),
-                    },
-              ...(host === undefined ? {} : { host }),
-              ...(quietAfterMs === undefined ? {} : { quietAfterMs }),
-              onQuiet: change => {
-                if (
-                  state.context?.sessionManager.getSessionId() !== sessionId ||
-                  state.sessionOwner?._tag !== 'active' ||
-                  state.sessionOwner.runtime !== runtime
-                )
-                  return
-                if (change.kind === 'resumed') state.quietLedger.invalidate(change.id)
-                else state.quietLedger.quiet(change.id, change.taskId, change.since)
-                state.scheduleView(false)
-                onReactivationChange()
-                if (change.kind === 'quiet') quiet.deliverQuiet(change.id)
+      let createdOwner: SessionOwner | undefined
+      const isActiveOwner = (): boolean =>
+        state.context?.sessionManager.getSessionId() === sessionId &&
+        state.sessionOwner?._tag === 'active' &&
+        state.sessionOwner === createdOwner
+      const controller = yield* createWorkOwner({
+        dataHome,
+        profile,
+        cwd: ctx.cwd,
+        sessionId,
+        workspace:
+          'kind' in workspace
+            ? workspace
+            : {
+                lifecycle: workspace.lifecycle,
+                attachment: workspace.attachment,
+                requestHandoff: handoff =>
+                  workspace.requestHandoff(
+                    handoff,
+                    workspace.attachment,
+                    state.context ?? ctx
+                  ),
               },
-              onChange: () => {
-                state.scheduleView(true)
-                onReactivationChange()
-              },
-              onLive: () => state.scheduleView(false),
-              onExhaust: () => {
-                state.retryBeforeExhaustion ??= state.session?.settingsManager.getRetryEnabled()
-                state.session?.settingsManager.applyOverrides({ retry: { enabled: false } })
-                state.scheduleView(true)
-              },
-              onOutcome: attempt => {
-                if (
-                  state.context?.sessionManager.getSessionId() !== sessionId ||
-                  state.sessionOwner?._tag !== 'active' ||
-                  state.sessionOwner.runtime !== runtime
-                )
-                  return
-                state.quietLedger.invalidate(attempt.id)
-                state.pending.set(attempt.id, { attempt, publication: { state: 'ready' } })
-                delivery.scheduleDelivery()
-              },
-            })
-          )
-        )
+        ...(host === undefined ? {} : { host }),
+        ...(quietAfterMs === undefined ? {} : { quietAfterMs }),
+        onQuiet: change => {
+          if (!isActiveOwner()) return
+          if (change.kind === 'resumed') state.quietLedger.invalidate(change.id)
+          else state.quietLedger.quiet(change.id, change.taskId, change.since)
+          state.scheduleView()
+          onReactivationChange()
+          if (change.kind === 'quiet') quiet.deliverQuiet(change.id)
+        },
+        onStall: notice => {
+          if (!isActiveOwner()) return
+          const silentSeconds = Math.max(1, Math.round((now() - notice.since) / 1000))
+          if (state.context?.hasUI) {
+            state.context.ui.notify(
+              `Delegated agent "${notice.taskId}" has had no activity for ${silentSeconds}s. Use /work inspect ${notice.id.slice(0, 8)} or /work stop ${notice.id.slice(0, 8)}.`,
+              'warning'
+            )
+          }
+        },
+        onChange: () => {
+          state.scheduleView()
+          onReactivationChange()
+        },
+        onLive: () => state.scheduleView(),
+        onExhaust: () => {
+          state.retryBeforeExhaustion ??= state.session?.settingsManager.getRetryEnabled()
+          state.session?.settingsManager.applyOverrides({ retry: { enabled: false } })
+          state.scheduleView()
+        },
+        onOutcome: attempt => {
+          if (!isActiveOwner()) return
+          state.quietLedger.invalidate(attempt.id)
+          state.pending.set(attempt.id, { attempt, publication: { state: 'ready' } })
+          delivery.scheduleDelivery()
+        },
+      })
+      yield* Scope.provide(controller.scope)(delivery.deliverOutcomes(wake)).pipe(
+        Effect.onError(() => controller.dispose('setup failed'))
       )
-      state.sessionOwner = { _tag: 'active', sessionId, runtime, wake }
+      if (currentOwner()?._tag === 'closed') {
+        yield* controller.dispose('closed during setup')
+        return yield* new WorkError({ message: BACKGROUND_WORK_CLOSED })
+      }
+      createdOwner = {
+        _tag: 'active',
+        sessionId,
+        service: controller.owner,
+        wake,
+        dispose: reason => controller.dispose(reason),
+      }
+      state.sessionOwner = createdOwner
     }
     const active = currentOwner()
     if (active?._tag !== 'active' || active.sessionId !== sessionId)
@@ -153,46 +168,28 @@ export const createWorkRuntime = (
         message: 'Background work is unavailable in this conversation',
       })
     state.context = ctx
-    return active.runtime
-  })
+    return active
+      })
+    )
 
   const runOwned = <A>(
     ctx: Pi.ExtensionContext,
-    effect: Effect.Effect<A, WorkFailure, WorkOwner>
+    f: (owner: WorkOwnerService) => Effect.Effect<A, WorkFailure>
   ): Effect.Effect<A, WorkFailure> =>
-    ownerRuntime(ctx).pipe(
-      Effect.flatMap(runtime =>
-        runtime.contextEffect.pipe(
-          Effect.flatMap(services =>
-            Effect.provideContext(
-              Effect.flatMap(WorkOwner, work => {
-                if (state.sessionOwner?._tag === 'active' && state.sessionOwner.runtime === runtime)
-                  state.sessionOwner.service = work
-                return effect
-              }),
-              services
-            )
-          )
-        )
-      )
-    )
+    ensureOwner(ctx).pipe(Effect.flatMap(owner => f(owner.service)))
+
   const run = <A>(
     ctx: Pi.ExtensionContext,
-    effect: Effect.Effect<A, WorkFailure, WorkOwner>
-  ): Promise<A> => Effect.runPromise(runOwned(ctx, effect))
+    f: (owner: WorkOwnerService) => Effect.Effect<A, WorkFailure>
+  ): Promise<A> => Effect.runPromise(runOwned(ctx, f))
 
   const interruptOwned = (ctx: Pi.ExtensionContext, reason: string) =>
     Effect.sync(() => {
       state.pending.clear()
       state.quietLedger.clear()
     }).pipe(
-      Effect.andThen(
-        runOwned(
-          ctx,
-          withOwner(owner => owner.interrupt(reason))
-        )
-      ),
-      Effect.andThen(Effect.sync(() => state.scheduleView(true))),
+      Effect.andThen(runOwned(ctx, owner => owner.interrupt(reason))),
+      Effect.andThen(Effect.sync(() => state.scheduleView())),
       Effect.ensuring(Effect.sync(onReactivationChange))
     )
   const interrupt = (ctx: Pi.ExtensionContext, reason: string): Promise<void> =>
@@ -212,24 +209,21 @@ export const createWorkRuntime = (
     const shutdown =
       current === undefined || current._tag !== 'active'
         ? Promise.resolve()
-        : Effect.runPromise(
-            ownedBy(current, work => work.close(reason)).pipe(
-              Effect.ensuring(current.runtime.disposeEffect)
-            )
-          )
+        : Effect.runPromise(current.dispose(reason))
     state.sessionOwner = { _tag: 'closed', shutdown }
     onReactivationChange()
     return shutdown
   }
 
-  const execute = (input: WorkInput): Effect.Effect<WorkResult, WorkFailure, WorkOwner> =>
-    withOwner(owner =>
-      isWorkspaceParked() && (input.action === 'process' || input.action === 'delegate')
-        ? Effect.fail(
-            new WorkError({ message: workspaceBlockedAccess('no background work started') })
-          )
-        : executeWork(owner, input)
-    )
+  const execute = (
+    owner: WorkOwnerService,
+    input: WorkInput
+  ): Effect.Effect<WorkResult, WorkFailure> =>
+    isWorkspaceParked() && (input.action === 'process' || input.action === 'delegate')
+      ? Effect.fail(
+          new WorkError({ message: workspaceBlockedAccess('no background work started') })
+        )
+      : executeWork(owner, input)
 
   const bindSession = (value: WorkSession): void => {
     removeSessionListener?.()
@@ -291,10 +285,7 @@ export const createWorkRuntime = (
       return
     }
     const ownerSnapshot = await Effect.runPromise(
-      runOwned(
-        ctx,
-        withOwner(owner => owner.snapshot)
-      ).pipe(
+      runOwned(ctx, owner => owner.snapshot).pipe(
         Effect.catchTag('WorkSetupError', error =>
           state.handleCorruptDatabase(ctx, error).pipe(Effect.as(undefined))
         )
@@ -322,7 +313,7 @@ export const createWorkRuntime = (
       )
     }
     state.setBatchStart(Date.now())
-    state.scheduleView(true)
+    state.scheduleView()
   }
 
   return {
@@ -353,26 +344,15 @@ export const createWorkRuntime = (
       state.runExhaustions = undefined
       const owner = state.sessionOwner
       if (owner?._tag !== 'active') return undefined
-      const synced = owner.runtime.runSyncExit(withOwner(work => work.exhaustions))
-      if (Exit.isSuccess(synced)) {
-        state.runExhaustions = synced.value
-        return undefined
-      }
-      return Effect.runPromise(
-        ownedBy(owner, work => work.exhaustions).pipe(
-          Effect.option,
-          Effect.map(counted => {
-            if (counted._tag === 'Some') state.runExhaustions = counted.value
-          })
-        )
-      )
+      state.runExhaustions = owner.service.exhaustionsSync()
+      return undefined
     },
     onAgentBeforeSettle: (event, ctx) => {
       state.idleDeliveryReady = false
       if (event.outcome === 'error') state.reactivation = 'suspended'
       else if (state.reactivation !== 'suspended')
         state.reactivation = event.outcome === 'completed' ? 'ready' : 'awaiting-success'
-      state.scheduleView(false)
+      state.scheduleView()
       if (state.sessionOwner?._tag !== 'active') return undefined
       if (
         state.sessionOwner.sessionId === ctx.sessionManager.getSessionId() &&
@@ -386,7 +366,7 @@ export const createWorkRuntime = (
         return undefined
       }
       return Effect.runPromise(
-        ownerRuntime(ctx).pipe(Effect.andThen(delivery.settleBoundary(event)))
+        ensureOwner(ctx).pipe(Effect.andThen(delivery.settleBoundary(event)))
       )
     },
     onAgentSettled: ctx => {
@@ -399,13 +379,13 @@ export const createWorkRuntime = (
         state.context = ctx
         return undefined
       }
-      return Effect.runPromise(ownerRuntime(ctx).pipe(Effect.andThen(delivery.reconcileSettled)))
+      return Effect.runPromise(ensureOwner(ctx).pipe(Effect.andThen(delivery.reconcileSettled)))
     },
     onInput: event => {
       if (event.source !== 'extension') {
         state.reactivation = 'awaiting-success'
         state.setBatchStart(Date.now())
-        state.scheduleView(false)
+        state.scheduleView()
         onReactivationChange()
       }
       if (state.pending.size > 0) delivery.scheduleDelivery()
@@ -426,12 +406,8 @@ export const createWorkRuntime = (
       ) {
         state.retryBeforeExhaustion ??= state.session?.settingsManager.getRetryEnabled()
         state.session?.settingsManager.applyOverrides({ retry: { enabled: false } })
-        if (state.context !== undefined)
-          await run(
-            state.context,
-            withOwner(owner => owner.exhaust())
-          )
-        state.scheduleView(true)
+        if (state.context !== undefined) await run(state.context, owner => owner.exhaust())
+        state.scheduleView()
         delivery.scheduleDelivery()
       }
     },
@@ -457,7 +433,9 @@ export const createWorkRuntime = (
     },
     executeTool: (toolCallId, input, ctx) =>
       Effect.runPromise(
-        runOwned(ctx, decodeInput(input).pipe(Effect.flatMap(execute))).pipe(
+        runOwned(ctx, owner =>
+          decodeInput(input).pipe(Effect.flatMap(parsed => execute(owner, parsed)))
+        ).pipe(
           Effect.catchTag('WorkSetupError', error =>
             state
               .handleCorruptDatabase(ctx, error)
@@ -488,14 +466,13 @@ export const createWorkRuntime = (
       const rawOffset = operation === 'list' ? second : fourth
       const offset = rawOffset === undefined ? undefined : Number(rawOffset)
       try {
-        const result = await run(
-          ctx,
+        const result = await run(ctx, owner =>
           decodeInput({
             action: operation,
             ...(id === undefined ? {} : { id }),
             ...(stream === undefined ? {} : { stream }),
             ...(offset === undefined ? {} : { offset }),
-          }).pipe(Effect.flatMap(execute))
+          }).pipe(Effect.flatMap(parsed => execute(owner, parsed)))
         )
         pi.sendMessage(
           {

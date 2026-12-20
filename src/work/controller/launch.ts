@@ -30,15 +30,17 @@ import {
   type StartRequest,
   type WorkFailure,
 } from '../domain.ts'
-import type { JobSettlement } from './settlement.ts'
 import {
-  hasProcessExitEvidence,
-  launchCancelledReason,
-  toFailure,
-  type ControllerContext,
-  type Job,
-} from './state.ts'
-import type { ProcessObservation } from '../lifecycle.ts'
+  applyCancel,
+  applyExit,
+  applyFinishRun,
+  applyProcessError,
+  applySpawn,
+  applyStart,
+  isAttemptActive,
+  updateProcesses,
+  type ProcessObservation,
+} from '../lifecycle.ts'
 import { makeChildProcessTracker, runPiChild, type ChildLogSink } from '../pi-child.ts'
 import type { ChildMessage } from '../protocol.ts'
 import {
@@ -51,6 +53,14 @@ import {
   type QuietSnapshot,
   type StaticCandidate,
 } from '../quiet.ts'
+import type { JobSettlement } from './settlement.ts'
+import {
+  hasProcessExitEvidence,
+  launchCancelledReason,
+  toFailure,
+  type ControllerContext,
+  type Job,
+} from './state.ts'
 
 const decodeWorkspaceProcess = Schema.decodeEffect(WorkspaceProcessSchema)
 
@@ -160,10 +170,15 @@ const abortChild = (child: ChildProcess | undefined, gate: Writable | undefined)
   } catch {}
 }
 
+export type LaunchRequest = StartRequest & {
+  readonly selection?: DispatchProfile
+  readonly continueSessionFile?: string
+}
+
 export interface JobLauncher {
   readonly launch: (
     job: Job,
-    request: StartRequest & { readonly selection?: DispatchProfile },
+    request: LaunchRequest,
     cwd: string,
     generation: GenerationId
   ) => Effect.Effect<void, WorkFailure>
@@ -212,18 +227,18 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
       readonly candidates: readonly StaticCandidate[]
     }
   ): Effect.Effect<void> => {
-    const { attemptId: id } = job.lifecycle.token
+    const { id } = job.attempt.record
     const taskId = job.task
     const activityTracker = makeActivityTracker()
     const fileTracker = makeOutputFileTracker(prep)
-    let known: readonly ProcessObservation[] = job.lifecycle.knownProcesses()
+    let known: readonly ProcessObservation[] = job.attempt.known
     let lastStdSize = 0
     const sampleFamily = (): Effect.Effect<ProcessFamilyInspection | undefined> =>
       inspectFamily(
         {
-          pid: job.lifecycle.pid(),
-          root: job.lifecycle.rootProcess(),
-          known: known.length > 0 ? known : job.lifecycle.knownProcesses(),
+          pid: job.attempt.record.pid,
+          root: job.attempt.root,
+          known: known.length > 0 ? known : job.attempt.known,
         },
         { rootExited: hasProcessExitEvidence(job) }
       ).pipe(
@@ -242,7 +257,7 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
       )
     job.quietSnapshot = () =>
       Effect.gen(function* () {
-        if (!job.lifecycle.isActive()) return undefined
+        if (!isAttemptActive(job.attempt)) return undefined
         const activity = activityTracker.snapshot()
         const outputFiles = yield* readOutputFileTails(fileTracker.recentFiles())
         if (activity === undefined && outputFiles.length === 0) return undefined
@@ -304,7 +319,7 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
             ...(family === undefined ? {} : { family }),
           }
         }),
-      active: () => job.lifecycle.isActive(),
+      active: () => isAttemptActive(job.attempt),
       quietAfterMs: ctx.quietAfterMs,
       activity: activityTracker,
       onQuiet: since => {
@@ -324,11 +339,39 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
     })
   }
 
+  const watchAgentStall = (job: Job): Effect.Effect<void> => {
+    const thresholdMs = ctx.agentStallAfterMs
+    if (!Number.isFinite(thresholdMs) || thresholdMs <= 0) return Effect.void
+    const { id } = job.attempt.record
+    const taskId = job.task
+    return Effect.whileLoop({
+      while: () => isAttemptActive(job.attempt) && !job.attempt.exited,
+      body: () =>
+        Effect.gen(function* () {
+          const now = yield* Clock.currentTimeMillis
+          const remaining = job.lastActivityAt + thresholdMs - now
+          if (remaining > 0) {
+            yield* Effect.sleep(Duration.millis(remaining))
+            return
+          }
+          if (!isAttemptActive(job.attempt) || job.attempt.exited) return
+          if (job.stalledSince !== job.lastActivityAt) {
+            const since = job.lastActivityAt
+            job.stalledSince = since
+            ctx.bumpStalled()
+            ctx.onLive()
+            ctx.onStall({ id, taskId, since })
+          }
+          yield* Effect.sleep(Duration.millis(thresholdMs))
+        }),
+      step: () => undefined,
+    }).pipe(Effect.asVoid)
+  }
+
   const failLaunch = Effect.fnUntraced(function* (
     job: Job,
     cause: unknown
   ): Effect.fn.Return<never, WorkFailure> {
-    const { token } = job.lifecycle
     if (!job.executionReleased) {
       const { gate } = job
       job.gate = undefined
@@ -348,10 +391,8 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
 
     const stopReason = launchCancelledReason(cause)
     if (stopReason === undefined)
-      yield* ctx.commitBestEffort(job, () =>
-        job.lifecycle.transition.processError(token, errorText(cause))
-      )
-    if (job.lifecycle.isActive()) {
+      yield* ctx.commitBestEffort(job, () => applyProcessError(job.attempt, errorText(cause)))
+    if (isAttemptActive(job.attempt)) {
       if (job.kind === 'agent') {
         if (job.executionReleased) {
           yield* settlement
@@ -361,10 +402,10 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
           if (stopReason !== undefined) {
             const requestedAt = yield* Clock.currentTimeMillis
             yield* ctx.commitBestEffort(job, () =>
-              job.lifecycle.transition.cancel(token, requestedAt, stopReason)
+              applyCancel(job.attempt, requestedAt, stopReason)
             )
           }
-          yield* ctx.commitBestEffort(job, () => job.lifecycle.transition.finishRun(token))
+          yield* ctx.commitBestEffort(job, () => applyFinishRun(job.attempt))
           yield* settlement
             .finish(job)
             .pipe(Effect.catch(error => settlement.failObservation(job, error)))
@@ -372,11 +413,9 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
       } else if (job.child === undefined || job.child.pid === undefined) {
         if (stopReason !== undefined) {
           const requestedAt = yield* Clock.currentTimeMillis
-          yield* ctx.commitBestEffort(job, () =>
-            job.lifecycle.transition.cancel(token, requestedAt, stopReason)
-          )
+          yield* ctx.commitBestEffort(job, () => applyCancel(job.attempt, requestedAt, stopReason))
         }
-        yield* ctx.commitBestEffort(job, () => job.lifecycle.transition.exit(token, null, null))
+        yield* ctx.commitBestEffort(job, () => applyExit(job.attempt, null, null))
         yield* settlement
           .finish(job)
           .pipe(Effect.catch(error => settlement.failObservation(job, error)))
@@ -400,19 +439,20 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
     job: Job,
     request: Extract<StartRequest, { readonly kind: 'agent' }> & {
       readonly selection?: DispatchProfile
+      readonly continueSessionFile?: string
     },
     cwd: string,
     generation: GenerationId
   ): Effect.fn.Return<void, WorkFailure> {
-    const { token } = job.lifecycle
-    const record = job.lifecycle.snapshot()
+    const { record } = job.attempt
+    const { owner } = record
     yield* ctx.reportWorkspace(job, {
       kind: 'launch-intent',
       execution: {
-        sessionId: record.owner.sessionId,
-        taskKey: record.owner.taskId,
+        sessionId: owner.sessionId,
+        taskKey: owner.taskId,
         attemptId: record.id,
-        generation: record.owner.generation,
+        generation: owner.generation,
         logs: ctx.store.logPath(record.id, 'stdout'),
       },
     })
@@ -429,11 +469,11 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
     const abort = Scope.close(abortScope, Exit.void)
     const tracker = makeChildProcessTracker()
     job.agent = { abort, tracker, closeLogs: openedLogs.close }
-    yield* ctx.commit(job, () => job.lifecycle.transition.start(token))
+    yield* ctx.commit(job, () => applyStart(job.attempt))
     yield* ctx.withPreparedPermit(
-      token.sessionId,
+      owner.sessionId,
       generation,
-      record.owner.taskId,
+      owner.taskId,
       request.kind,
       record.id,
       Effect.void
@@ -441,13 +481,14 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
     yield* ctx.reportWorkspace(job, { kind: 'started', inProcess: true })
     job.workspaceLaunch = 'identity-recorded'
     yield* ctx.withPreparedPermit(
-      token.sessionId,
+      owner.sessionId,
       generation,
-      record.owner.taskId,
+      owner.taskId,
       request.kind,
       record.id,
       Effect.gen(function* () {
         job.executionReleased = true
+        job.lastActivityAt = yield* Clock.currentTimeMillis
         const agentRequest = {
           dataHome: ctx.dataHome,
           cwd,
@@ -456,11 +497,14 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
           access: request.access,
           prompt: request.prompt,
           ...(request.skill === undefined ? {} : { skill: request.skill }),
-          owner: record.owner,
+          ...(request.continueSessionFile === undefined
+            ? {}
+            : { continueSessionFile: request.continueSessionFile }),
+          owner,
           ...(job.workspace === undefined ? {} : { workspace: job.workspace }),
           authorityRoot: ctx.authorityRoot,
-          model: request.selection?.model,
-          effort: request.selection?.effort,
+          ...(request.selection?.model === undefined ? {} : { model: request.selection.model }),
+          ...(request.selection?.effort === undefined ? {} : { effort: request.selection.effort }),
         }
         const emit = (message: ChildMessage): void => {
           Queue.offerUnsafe(job.events, { type: 'message', message })
@@ -490,6 +534,12 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
           )
         )
         yield* Effect.forkIn(ctx.scope)(settlement.waitForOwnedExit(job))
+        yield* Effect.forkIn(ctx.scope)(
+          Effect.raceFirst(
+            watchAgentStall(job),
+            Deferred.await(job.settled).pipe(Effect.asVoid)
+          )
+        )
       })
     )
     ctx.onChange()
@@ -498,27 +548,27 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
   const launch: JobLauncher['launch'] = Effect.fnUntraced(
     function* (
       job: Job,
-      request: StartRequest & { readonly selection?: DispatchProfile },
+      request: LaunchRequest,
       cwd: string,
       generation: GenerationId
     ): Effect.fn.Return<void, WorkFailure, Scope.Scope> {
       if (request.kind === 'agent') return yield* launchAgent(job, request, cwd, generation)
-      const { token } = job.lifecycle
-      const record = job.lifecycle.snapshot()
+      const { record } = job.attempt
+      const { owner } = record
       yield* ctx.reportWorkspace(job, {
         kind: 'launch-intent',
         execution: {
-          sessionId: record.owner.sessionId,
-          taskKey: record.owner.taskId,
+          sessionId: owner.sessionId,
+          taskKey: owner.taskId,
           attemptId: record.id,
-          generation: record.owner.generation,
+          generation: owner.generation,
           logs: ctx.store.logPath(record.id, 'stdout'),
         },
       })
       const child = yield* ctx.withPreparedPermit(
-        token.sessionId,
+        owner.sessionId,
         generation,
-        record.owner.taskId,
+        owner.taskId,
         request.kind,
         record.id,
         Effect.gen(function* () {
@@ -565,11 +615,11 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
         else message = 'Process exited before dev got its PID'
         return yield* new WorkError({ message })
       }
-      yield* ctx.commit(job, () => job.lifecycle.transition.spawn(token, childPid))
+      yield* ctx.commit(job, () => applySpawn(job.attempt, childPid))
       yield* ctx.withPreparedPermit(
-        token.sessionId,
+        owner.sessionId,
         generation,
-        record.owner.taskId,
+        owner.taskId,
         request.kind,
         record.id,
         Effect.void
@@ -580,7 +630,7 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
           message: 'Dev could not verify the new process; no work ran',
         })
       const known: readonly ObservedProcess[] = [root]
-      yield* ctx.commit(job, () => job.lifecycle.transition.processes(token, known))
+      updateProcesses(job.attempt, known)
       const processIdentity = yield* decodeWorkspaceProcess(root).pipe(Effect.mapError(toFailure))
       yield* ctx.reportWorkspace(job, { kind: 'spawned', process: processIdentity })
       job.workspaceLaunch = 'identity-recorded'
@@ -588,9 +638,9 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
       const quietPrep = yield* prepareQuietObservation(record.id, request.command, cwd)
       if (job.gate !== undefined) {
         yield* ctx.withPreparedPermit(
-          token.sessionId,
+          owner.sessionId,
           generation,
-          record.owner.taskId,
+          owner.taskId,
           request.kind,
           record.id,
           Effect.gen(function* () {
@@ -606,9 +656,9 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
         )
       }
       yield* ctx.withPreparedPermit(
-        token.sessionId,
+        owner.sessionId,
         generation,
-        record.owner.taskId,
+        owner.taskId,
         request.kind,
         record.id,
         Effect.gen(function* () {

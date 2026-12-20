@@ -15,7 +15,7 @@ import {
 } from '../src/work/domain.ts'
 import { workResultOutputSchema } from '../src/work/tool-schema.ts'
 import { outwardRecord } from '../src/work/actions.ts'
-import { quietText, TRUNCATED_RESULT, workResultText } from '../src/work/model-text.ts'
+import { quietText, workResultText } from '../src/work/model-text.ts'
 import { sleepRefusal, waitRefusal } from '../src/work/wait-guard.ts'
 import { pendingOperationText, SWEEP_MOMENT_TEXT, verdictLabel } from '../src/workspace/command.ts'
 import {
@@ -175,7 +175,6 @@ const surfaces: Record<string, readonly string[]> = {
             ...run,
             kind: 'process',
             status: 'running',
-            staleArtifact: 'unknown',
             logs: [],
           },
           since: 0,
@@ -194,7 +193,6 @@ const surfaces: Record<string, readonly string[]> = {
       ],
       QUIET_GUIDANCE
     ),
-    TRUNCATED_RESULT,
     agentNextText(clear('task-1')),
     ...Object.values(RETAINED)
       .flatMap(retained => retained.actions('task-1'))
@@ -287,7 +285,7 @@ await claim(
       JSON.parse(
         workResultText({
           kind: 'inspection',
-          inspection: { run, logs: [], staleArtifact: false, record: {} },
+          inspection: { run, logs: [], record: {} },
         })
       ),
       JSON.parse(

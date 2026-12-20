@@ -73,7 +73,6 @@ export const EFFECT_BOUNDARY_ALLOWLIST = new Map<string, ReadonlySet<string>>([
     new Set([
       'src/core/git-discovery.ts',
       'src/launcher/cleanup-launch.ts',
-      'src/work/controller/artifacts.ts',
       'src/work/controller/launch.ts',
       'src/work/pi-child/process-tracker.ts',
       'src/launcher/update-check.ts',
@@ -89,7 +88,6 @@ export const EFFECT_BOUNDARY_ALLOWLIST = new Map<string, ReadonlySet<string>>([
     new Set([
       'src/core/git-discovery.ts',
       'src/launcher/cleanup-launch.ts',
-      'src/work/controller/artifacts.ts',
       'src/work/controller/launch.ts',
       'src/work/pi-child/process-tracker.ts',
       'src/launcher/update-check.ts',

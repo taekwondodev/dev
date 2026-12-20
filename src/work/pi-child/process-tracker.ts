@@ -19,14 +19,15 @@ import {
   resolveIdentityGit,
 } from '../../core/git-env.ts'
 import {
+  killProcessGroup,
   ownedProcesses,
-  processExecGateScript,
   processGate,
   processGateScript,
   processInfo,
   processTable,
   readOwnedFamily,
   rootIdentityReused,
+  signalProcessTree,
   type ObservedProcess,
   type ProcessObservation,
 } from '../../core/process-family.ts'
@@ -148,11 +149,7 @@ function capturedGitText(capture: GitCapture): string {
   return Buffer.concat(capture.chunks).toString('utf8')
 }
 
-const killGroup = (pid: number, signal: NodeJS.Signals): void => {
-  try {
-    process.kill(-pid, signal)
-  } catch {}
-}
+const killGroup = killProcessGroup
 
 const exitOf = (child: ChildProcess): Deferred.Deferred<ShellExit, ChildError> => {
   const exited = Deferred.makeUnsafe<ShellExit, ChildError>()
@@ -387,31 +384,25 @@ export const makeChildProcessTracker = (): ChildProcessTracker => {
     signal: AbortSignal | undefined,
     logs?: ChildLogSink
   ): Effect.fn.Return<GitResult> {
+    if (signal?.aborted)
+      return { error: new ChildError({ message: 'aborted' }), stdout: '', stderr: '', truncated: false }
+    if (stopping)
+      return {
+        error: new ChildError({ message: 'The shell is stopping. The command did not run.' }),
+        stdout: '',
+        stderr: '',
+        truncated: false,
+      }
     const stdoutCapture: GitCapture = { chunks: [], bytes: 0, truncated: false }
     const stderrCapture: GitCapture = { chunks: [], bytes: 0, truncated: false }
-    const launched = yield* Effect.result(
-      spawnGated(
-        () =>
-          spawn(
-            '/bin/bash',
-            [
-              '-c',
-              processExecGateScript,
-              'dev-git-inspect',
-              gitExecutable(),
-              ...SAFE_GIT_OPTIONS,
-              '-C',
-              cwd,
-              ...args,
-            ],
-            {
-              detached: true,
-              env: gitEnvironment(),
-              stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
-            }
-          ),
-        signal,
-        child => {
+    const spawned = yield* Effect.result(
+      Effect.try({
+        try: () => {
+          const child = spawn(gitExecutable(), [...SAFE_GIT_OPTIONS, '-C', cwd, ...args], {
+            detached: true,
+            env: gitEnvironment(),
+            stdio: ['ignore', 'pipe', 'pipe'],
+          })
           child.stdout?.on('data', (chunk: Buffer | string) => {
             logs?.writeStdout(chunk)
             captureGitChunk(stdoutCapture, chunk)
@@ -420,20 +411,28 @@ export const makeChildProcessTracker = (): ChildProcessTracker => {
             logs?.writeStderr(chunk)
             captureGitChunk(stderrCapture, chunk)
           })
-        }
-      )
+          return child
+        },
+        catch: toChildError,
+      })
     )
-    if (Result.isFailure(launched))
-      return { error: launched.failure, stdout: '', stderr: '', truncated: false }
-    const { exited, entry } = launched.success
+    if (Result.isFailure(spawned))
+      return { error: spawned.failure, stdout: '', stderr: '', truncated: false }
+    const child = spawned.success
+    const exited = exitOf(child)
+    const { pid } = child
+    const cleanupChild = (): void => {
+      if (pid !== undefined && child.exitCode === null && child.signalCode === null)
+        killGroup(pid, 'SIGKILL')
+    }
     const interrupted = Deferred.makeUnsafe<void>()
     const onAbort = () => {
+      cleanupChild()
       Deferred.doneUnsafe(interrupted, Exit.void)
     }
     signal?.addEventListener('abort', onAbort, { once: true })
-    if (signal?.aborted) onAbort()
+    if (signal?.aborted || stopping) onAbort()
     const waitExit = Deferred.await(exited).pipe(
-      Effect.tap(() => pruneCompletedFamily(entry)),
       Effect.map(outcome => ({
         error:
           outcome.code === 0
@@ -457,8 +456,8 @@ export const makeChildProcessTracker = (): ChildProcessTracker => {
       )
     )
     const waitAbort = Deferred.await(interrupted).pipe(
-      Effect.flatMap(() => terminateTrackedFamily(entry)),
-      Effect.flatMap(state => finishTerminatedFamily(entry, state)),
+      Effect.andThen(Effect.sync(cleanupChild)),
+      Effect.andThen(Deferred.await(exited).pipe(Effect.ignore, Effect.timeoutOption(STOP_WAIT))),
       Effect.map(() => ({
         error: new Error('Git terminated by abort'),
         stdout: capturedGitText(stdoutCapture),
@@ -467,11 +466,7 @@ export const makeChildProcessTracker = (): ChildProcessTracker => {
       }))
     )
     return yield* Effect.race(waitExit, waitAbort).pipe(
-      Effect.onInterrupt(() =>
-        terminateTrackedFamily(entry).pipe(
-          Effect.flatMap(state => finishTerminatedFamily(entry, state))
-        )
-      ),
+      Effect.onInterrupt(() => Effect.sync(cleanupChild)),
       Effect.ensuring(
         Effect.sync(() => {
           signal?.removeEventListener('abort', onAbort)
@@ -528,12 +523,8 @@ export const makeChildProcessTracker = (): ChildProcessTracker => {
         }
       }
       if (Result.isSuccess(snapped)) {
-        const signalledPids = new Set<number>()
-        for (const item of snapped.success.processes.toReversed()) {
-          if (signalledPids.has(item.pid)) continue
-          signalledPids.add(item.pid)
-          sendTo(item.pid, `${item.pid}`)
-        }
+        const failure = signalProcessTree(snapped.success.processes, signal)
+        if (failure !== undefined) failures.push(failure)
       } else {
         const signalledGroups = new Set<number>()
         for (const entry of families) {

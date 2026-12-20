@@ -1,6 +1,5 @@
 import * as Schema from 'effect/Schema'
 import {
-  AttemptOutcomeSchema,
   AttemptSummarySchema,
   LogViewSchema,
   READ_ONLY_CHILD_CAPABILITIES,
@@ -20,7 +19,10 @@ const sharedWorkInput = {
   skill: text(
     'Name the skill to load instead of asking in the prompt. It selects the configured model and effort.'
   ),
-  id: text('Run ID for inspect or cancel.'),
+  continueId: text(
+    'Optional completed agent run ID, unique prefix, or unique taskId to continue in its saved conversation history.'
+  ),
+  id: text('Run ID, unique ID prefix (6+ hex chars), or unique taskId for inspect or cancel.'),
   access: Schema.optionalKey(
     WorkAccessSchema.annotate({
       description: `read-only (default) or write. ${READ_ONLY_CHILD_CAPABILITIES} Writers get a separate worktree without local changes.`,
@@ -123,7 +125,6 @@ export const workResultOutputSchema = Schema.toJsonSchemaDocument(
     inspection: Schema.optionalKey(
       Schema.Struct({
         run: Schema.JsonObject.annotate({ description: 'Same fields as the top-level run.' }),
-        staleArtifact: Schema.optionalKey(AttemptOutcomeSchema.fields.staleArtifact),
         logs: Schema.Array(Schema.JsonObject).annotate({
           description: 'Each has the same fields as the top-level log.',
         }),

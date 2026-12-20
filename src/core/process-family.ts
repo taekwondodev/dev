@@ -78,7 +78,32 @@ export const ownedProcesses = (
 }
 
 export const processGateScript = 'IFS= read -r _ <&3 || exit 125; exec 3<&-; exec /bin/bash -c "$1"'
-export const processExecGateScript = 'IFS= read -r _ <&3 || exit 125; exec 3<&-; exec "$@"'
+
+export const killProcessGroup = (pid: number, signal: NodeJS.Signals): void => {
+  try {
+    process.kill(-pid, signal)
+  } catch {}
+}
+
+export const signalProcessTree = (
+  items: readonly ProcessObservation[],
+  signal: NodeJS.Signals
+): string | undefined => {
+  const signalled = new Set<number>()
+  const failures: string[] = []
+  for (const item of items.toReversed()) {
+    if (signalled.has(item.pid)) continue
+    signalled.add(item.pid)
+    try {
+      process.kill(item.pid, signal)
+    } catch (cause) {
+      if (!(cause instanceof Error) || !('code' in cause) || cause.code !== 'ESRCH') {
+        failures.push(`${item.pid}: ${errorText(cause)}`)
+      }
+    }
+  }
+  return failures.length === 0 ? undefined : failures.join('; ')
+}
 
 export const processGate = (child: ChildProcess): Writable => {
   const [, , , descriptor] = child.stdio

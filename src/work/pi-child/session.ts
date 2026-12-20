@@ -1,11 +1,17 @@
 import * as Effect from 'effect/Effect'
 import * as FileSystem from 'effect/FileSystem'
-import * as Predicate from 'effect/Predicate'
-import * as Schema from 'effect/Schema'
 import * as Scope from 'effect/Scope'
 import type * as Pi from '@earendil-works/pi-coding-agent'
 
-import { GenerationId, READ_ONLY_CHILD_TOOLS, SKILL_COMMAND, SessionId, TaskId } from '../domain.ts'
+import {
+  READ_ONLY_CHILD_TOOLS,
+  SKILL_COMMAND,
+  type AttemptId,
+  type GenerationId,
+  type SessionId,
+  type TaskId,
+  type WorkAccess,
+} from '../domain.ts'
 import { gitRoot } from '../../core/git-discovery.ts'
 import { globalPiAgentDir, globalPiAuthPath } from '../../launcher/preferences.ts'
 import { createDevBashToolDefinition } from '../../core/bash-tool.ts'
@@ -17,7 +23,7 @@ import {
   prioritizeSkills,
   type Profile,
 } from '../../launcher/profiles.ts'
-import { AbsolutePath, WorkspaceGrantSchema } from '../../workspace/domain.ts'
+import type { WorkspaceGrant } from '../../workspace/domain.ts'
 import { childWorkspaceExtension, type CheckChildWorkspace } from '../child-workspace.ts'
 import { CODEMODE_EXTENSION, CODEMODE_TOOL, READ_URL_TOOL } from '../../core/integrated-tools.ts'
 import {
@@ -49,32 +55,26 @@ import {
   type ChildProcessTracker,
 } from './process-tracker.ts'
 
-const ACCESS_MODES = ['read-only', 'write'] as const
-type AccessMode = (typeof ACCESS_MODES)[number]
-
-const OwnerAttemptId = Schema.NonEmptyString.pipe(Schema.brand('dev/child/AttemptId'))
-
-export const ChildRequestEnvelope = Schema.Struct({
-  dataHome: AbsolutePath,
-  cwd: AbsolutePath,
-  profile: Schema.NonEmptyString,
-  sessionDir: AbsolutePath,
-  access: Schema.Literals(ACCESS_MODES),
-  workspace: Schema.optional(WorkspaceGrantSchema),
-  authorityRoot: AbsolutePath,
-  prompt: Schema.String,
-  skill: Schema.optional(Schema.NonEmptyString),
-  owner: Schema.Struct({
-    sessionId: SessionId,
-    taskId: TaskId,
-    attemptId: OwnerAttemptId,
-    generation: GenerationId,
-  }),
-  model: Schema.optional(Schema.NonEmptyString),
-  effort: Schema.optional(Schema.NonEmptyString),
-})
-
-export type ChildRequest = typeof ChildRequestEnvelope.Type
+export interface ChildRequest {
+  readonly dataHome: string
+  readonly cwd: string
+  readonly profile: string
+  readonly sessionDir: string
+  readonly access: WorkAccess
+  readonly workspace?: WorkspaceGrant
+  readonly authorityRoot: string
+  readonly prompt: string
+  readonly skill?: string
+  readonly continueSessionFile?: string
+  readonly owner: {
+    readonly sessionId: SessionId
+    readonly taskId: TaskId
+    readonly attemptId: AttemptId
+    readonly generation: GenerationId
+  }
+  readonly model?: string
+  readonly effort?: string
+}
 
 export interface LoadedPiInfo {
   readonly api: PiApi
@@ -143,7 +143,7 @@ export interface Telemetry {
 interface ResourceContext {
   readonly packageVersion: string
   readonly cwd: string
-  readonly access: AccessMode
+  readonly access: WorkAccess
   readonly profile: string
   readonly resources: Resources['provenance']
   readonly invokedSkill?: { readonly name: string; readonly path: string }
@@ -176,24 +176,12 @@ export interface SessionOutcome {
 const requestCwdNotDirectoryText = (cwd: string): string =>
   `request.cwd must be an existing directory: ${cwd}`
 
-export const validateRequest = Effect.fn('validateRequest')(function* (
-  raw: unknown,
+export const prepareRequest = Effect.fn('prepareRequest')(function* (
+  request: ChildRequest,
   checkWorkspace: CheckChildWorkspace,
   signal: AbortSignal | undefined
 ) {
   if (signal?.aborted) return yield* new ChildError({ message: RUN_CANCELLED })
-  const request = yield* Schema.decodeUnknownEffect(ChildRequestEnvelope)(raw).pipe(
-    Effect.mapError(
-      cause =>
-        new ChildError({
-          message:
-            Predicate.isObject(raw) && !Array.isArray(raw)
-              ? 'request is invalid'
-              : 'request must be an object',
-          cause,
-        })
-    )
-  )
   const fs = yield* FileSystem.FileSystem
   const cwdExists = yield* fs.exists(request.cwd).pipe(Effect.mapError(toChildError))
   if (request.workspace === undefined) {
@@ -578,7 +566,14 @@ export const acquireSession = Effect.fn('acquireSession')(function* (
     .creating(
       Effect.gen(function* () {
         const manager = yield* Effect.try({
-          try: () => loaded.api.SessionManager.create(request.cwd, request.sessionDir),
+          try: () =>
+            request.continueSessionFile === undefined
+              ? loaded.api.SessionManager.create(request.cwd, request.sessionDir)
+              : loaded.api.SessionManager.open(
+                  request.continueSessionFile,
+                  request.sessionDir,
+                  request.cwd
+                ),
           catch: toChildError,
         })
         const path = manager.getSessionFile()

@@ -54,7 +54,7 @@ try {
           for (const extra of [
             { unexpected: true },
             { owner: { ...record.owner, unexpected: true } },
-            { artifactAtStart: { unavailable: true as const, unexpected: true } },
+            { selection: { harness: 'pi' as const, unexpected: true } },
           ]) {
             const candidate = { ...record, revision: record.revision + 1, ...extra }
             const result = yield* Effect.result(store.save(candidate))

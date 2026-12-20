@@ -326,7 +326,6 @@ try {
             'workspaceAcquisitionId',
           ])
             assert.ok(!recordKeys.includes(saved), `the inspected record hides ${saved}`)
-          assert.equal(inspection?.inspection?.staleArtifact, false)
           assert.deepEqual(
             inspection?.inspection?.logs.map(log => log.stream),
             ['stdout', 'stderr']
@@ -639,7 +638,6 @@ return JSON.stringify({
         assert.equal(item.id, attempt.id)
         assert.equal(item.status, 'completed')
         assert.equal(item.exitCode, 0)
-        assert.equal(item.staleArtifact, false)
         assert.deepEqual(
           item.logs.map(log => [log.stream, log.available, log.text]),
           [
@@ -1183,11 +1181,6 @@ return JSON.stringify({
         const [onePid, otherPid] = [await pidOf(lead, one.id), await pidOf(lead, other.id)]
         const { inspection: held1 } = await displayed(lead, `/work inspect ${one.id}`)
         assert.equal(held1?.run.status, 'running')
-        assert.equal(
-          held1 !== undefined && 'staleArtifact' in held1,
-          false,
-          'a run in progress reports no file comparison'
-        )
         await lead.session.prompt(`/work stop ${one.id}`)
         const reported = await lead.request(2)
         assert.ok(seen(reported).includes(one.id) && seen(reported).includes('cancelled'))
@@ -1368,8 +1361,6 @@ return JSON.stringify({
           waitOpts
         )
         assert.equal(roDone.status, 'completed', roDone.error)
-        assert.equal(roDone.staleArtifact, false)
-        assert.equal(procDone.staleArtifact, false)
         assert.ok(
           !roDone.resources?.tools.includes('git_inspect'),
           `expected git_inspect omitted outside Git: ${JSON.stringify(roDone.resources?.tools)}`

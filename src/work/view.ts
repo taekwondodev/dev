@@ -28,6 +28,7 @@ export const WorkChildViewSchema = Schema.Struct({
   completedAt: Schema.optionalKey(Schema.Finite),
   turns: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   activity: Schema.optionalKey(ChildActivitySchema),
+  stalledSince: Schema.optionalKey(Schema.Finite),
   error: Schema.optionalKey(Schema.String),
 })
 export type WorkChildView = typeof WorkChildViewSchema.Type
@@ -60,6 +61,7 @@ export interface WorkViewInput {
   readonly snapshot: WorkSnapshot
   readonly live: ReadonlyMap<AttemptId, ChildLive>
   readonly quiet: ReadonlyMap<AttemptId, number>
+  readonly stalled?: ReadonlyMap<AttemptId, number>
   readonly batchStart: number
   readonly reactivationSuspended: boolean
 }
@@ -70,10 +72,15 @@ const isActive = (record: AttemptView): boolean =>
 const inBatch = (record: AttemptView, batchStart: number): boolean =>
   isActive(record) || (record.completedAt ?? record.startedAt) >= batchStart
 
-const childView = (record: AttemptView, live: ChildLive | undefined): WorkChildView => {
+const childView = (
+  record: AttemptView,
+  live: ChildLive | undefined,
+  stalledSince: number | undefined
+): WorkChildView => {
   const skill = record.resources?.invokedSkill?.name
   const error = attemptError(record)
   const activity = record.status === 'running' ? live?.activity : undefined
+  const stalled = record.status === 'running' ? stalledSince : undefined
   return {
     id: record.id,
     taskId: record.owner.taskId,
@@ -87,6 +94,7 @@ const childView = (record: AttemptView, live: ChildLive | undefined): WorkChildV
     ...(record.completedAt === undefined ? {} : { completedAt: record.completedAt }),
     turns: live?.turns ?? settledTurns(record) ?? 0,
     ...(activity === undefined ? {} : { activity }),
+    ...(stalled === undefined ? {} : { stalledSince: stalled }),
     ...(error === undefined ? {} : { error }),
   }
 }
@@ -99,13 +107,14 @@ export const workView = ({
   snapshot,
   live,
   quiet,
+  stalled,
   batchStart,
   reactivationSuspended,
 }: WorkViewInput): WorkView => {
   const children = snapshot.records
     .filter(record => record.kind === 'agent' && inBatch(record, batchStart))
     .toSorted(byStart)
-    .map(record => childView(record, live.get(record.id)))
+    .map(record => childView(record, live.get(record.id), stalled?.get(record.id)))
   const commands = snapshot.records.filter(record => record.kind === 'process' && isActive(record))
   return {
     sessionId,
@@ -141,87 +150,61 @@ const systemViewClock: ViewClock = {
   },
 }
 
-export type SnapshotFetchResult =
-  | { readonly ok: true; readonly snapshot: WorkSnapshot }
-  | { readonly ok: false; readonly skipped: true }
-  | { readonly ok: false; readonly skipped: false; readonly cause: unknown }
-
-export interface WorkViewPublisherOptions {
+export interface WorkViewEmitterOptions {
   readonly sessionId: () => string | undefined
   readonly hasUI: () => boolean
+  readonly readSnapshot: () => WorkSnapshot | undefined
   readonly readState: () => WorkViewState | undefined
   readonly reactivationSuspended: () => boolean
-  readonly fetchSnapshot: (onDone: (result: SnapshotFetchResult) => void) => void
   readonly emit: (view: WorkView) => void
   readonly onError: (cause: unknown) => void
   readonly intervalMs?: number
   readonly clock?: ViewClock
 }
 
-export interface WorkViewPublisher {
-  readonly schedule: (refresh: boolean) => void
+export interface WorkViewEmitter {
+  readonly schedule: () => void
   readonly setBatchStart: (timestamp: number) => void
   readonly close: (sessionId?: string) => void
 }
 
-interface PublishedViewKey {
-  readonly sessionId: string
-  readonly snapshotVersion: number
-  readonly liveVersion: number
-  readonly quietVersion: number
-  readonly batchStart: number
-  readonly reactivationSuspended: boolean
-}
-
-const sameViewKey = (left: PublishedViewKey | undefined, right: PublishedViewKey): boolean =>
-  left !== undefined &&
-  left.sessionId === right.sessionId &&
-  left.snapshotVersion === right.snapshotVersion &&
-  left.liveVersion === right.liveVersion &&
-  left.quietVersion === right.quietVersion &&
-  left.batchStart === right.batchStart &&
-  left.reactivationSuspended === right.reactivationSuspended
-
-export const makeWorkViewPublisher = (options: WorkViewPublisherOptions): WorkViewPublisher => {
+export const makeWorkViewEmitter = (options: WorkViewEmitterOptions): WorkViewEmitter => {
   const clock = options.clock ?? systemViewClock
   const intervalMs = options.intervalMs ?? VIEW_INTERVAL_MS
-  let snapshot: WorkSnapshot | undefined
-  let snapshotVersion = 0
-  let stale = true
   let cancelTimer: (() => void) | undefined
-  let publishing = false
-  let again = false
   let lastAt = Number.NEGATIVE_INFINITY
-  let lastKey: PublishedViewKey | undefined
   let lastEmittedJson: string | undefined
   let failureNotified = false
   let batchStart = clock.now()
-  let generation = 0
 
-  const emitIfChanged = (
-    sessionId: string,
-    currentSnapshot: WorkSnapshot,
-    state: WorkViewState
-  ): void => {
-    const reactivationSuspended = options.reactivationSuspended()
-    const key: PublishedViewKey = {
-      sessionId,
-      snapshotVersion,
-      liveVersion: state.liveVersion,
-      quietVersion: state.quietVersion,
-      batchStart,
-      reactivationSuspended,
+  const flush = (): void => {
+    cancelTimer = undefined
+    const sessionId = options.sessionId()
+    if (sessionId === undefined || !options.hasUI()) return
+    const state = options.readState()
+    if (state === undefined) return
+    let snapshot: WorkSnapshot | undefined
+    try {
+      snapshot = options.readSnapshot()
+      failureNotified = false
+    } catch (cause) {
+      lastAt = clock.now()
+      if (!failureNotified) {
+        failureNotified = true
+        options.onError(cause)
+      }
+      return
     }
-    if (sameViewKey(lastKey, key)) return
-    lastKey = key
+    if (snapshot === undefined) return
     lastAt = clock.now()
     const nextView = workView({
       sessionId,
-      snapshot: currentSnapshot,
+      snapshot,
       live: state.live,
       quiet: state.quiet,
+      stalled: state.stalled,
       batchStart,
-      reactivationSuspended,
+      reactivationSuspended: options.reactivationSuspended(),
     })
     const serialized = JSON.stringify(nextView)
     if (serialized !== lastEmittedJson) {
@@ -230,76 +213,18 @@ export const makeWorkViewPublisher = (options: WorkViewPublisherOptions): WorkVi
     }
   }
 
-  const schedule = (refresh: boolean): void => {
-    if (options.sessionId() === undefined || !options.hasUI()) return
-    if (refresh) stale = true
-    if (publishing) {
-      again = true
-      return
-    }
-    if (cancelTimer !== undefined) return
-    cancelTimer = clock.schedule(publish, Math.max(0, lastAt + intervalMs - clock.now()))
-  }
-
-  const publish = (): void => {
-    cancelTimer = undefined
-    const sessionId = options.sessionId()
-    if (sessionId === undefined || !options.hasUI()) return
-    const state = options.readState()
-    const refresh = stale || snapshot === undefined || state === undefined
-    if (!refresh && snapshot !== undefined && state !== undefined) {
-      failureNotified = false
-      emitIfChanged(sessionId, snapshot, state)
-      return
-    }
-    stale = false
-    publishing = true
-    const runGeneration = generation
-    options.fetchSnapshot(result => {
-      if (generation !== runGeneration) return
-      try {
-        if (result.ok) {
-          ;({ snapshot } = result)
-          snapshotVersion += 1
-          lastAt = clock.now()
-          failureNotified = false
-          const freshState = options.readState()
-          if (freshState !== undefined) {
-            if (!stale) again = false
-            emitIfChanged(sessionId, snapshot, freshState)
-          }
-        } else {
-          if (refresh) stale = true
-          if (!result.skipped) {
-            lastAt = clock.now()
-            if (!failureNotified) options.onError(result.cause)
-            failureNotified = true
-          }
-        }
-      } finally {
-        publishing = false
-        if (again) {
-          again = false
-          schedule(false)
-        }
-      }
-    })
-  }
-
   return {
-    schedule,
+    schedule: () => {
+      if (options.sessionId() === undefined || !options.hasUI()) return
+      if (cancelTimer !== undefined) return
+      cancelTimer = clock.schedule(flush, Math.max(0, lastAt + intervalMs - clock.now()))
+    },
     setBatchStart: timestamp => {
       batchStart = timestamp
     },
     close: sessionId => {
-      generation += 1
       cancelTimer?.()
       cancelTimer = undefined
-      snapshot = undefined
-      stale = true
-      publishing = false
-      again = false
-      lastKey = undefined
       lastEmittedJson = undefined
       failureNotified = false
       if (sessionId !== undefined && options.hasUI()) options.emit(emptyWorkView(sessionId))

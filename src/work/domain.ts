@@ -113,14 +113,6 @@ export const OwnerIdentitySchema = Schema.Struct({
 })
 export type OwnerIdentity = typeof OwnerIdentitySchema.Type
 
-export const ArtifactStateSchema = Schema.Struct({
-  head: Schema.optional(Schema.String),
-  trackedDigest: Schema.optional(Schema.String),
-  untracked: Schema.optional(Schema.Boolean),
-  unavailable: Schema.optional(Schema.Literal(true)),
-})
-export type ArtifactState = typeof ArtifactStateSchema.Type
-
 export interface WorktreeReminder {
   readonly path: string
   readonly cleanup: 'blocked' | 'review-required'
@@ -208,9 +200,6 @@ const AttemptRecordFactFields = {
   workspaceId: Schema.optional(Schema.String),
   workspaceUseId: Schema.optional(Schema.String),
   workspaceAcquisitionId: Schema.optional(Schema.String),
-  artifactAtStart: Schema.optional(ArtifactStateSchema),
-  artifactAtCompletion: Schema.optional(ArtifactStateSchema),
-  changedDuringRun: Schema.optional(Schema.Union([Schema.Boolean, Schema.Literal('unknown')])),
   exitCode: Schema.optional(Schema.NullOr(Schema.Int)),
   signal: Schema.optional(SignalSchema),
   cancelRequestedAt: Schema.optional(Schema.Finite),
@@ -281,42 +270,8 @@ export const decodeAttemptRecord: (value: unknown) => AttemptRecord = Schema.dec
   { onExcessProperty: 'error' }
 )
 
-export interface ActiveAttemptState {
-  readonly _tag: 'active'
-  readonly status: Extract<WorkStatus, 'running' | 'waiting'>
-}
-
-export interface TerminalAttemptState {
-  readonly _tag: 'terminal'
-  readonly status: Extract<WorkStatus, 'completed' | 'failed' | 'cancelled'>
-  readonly completedAt: number
-}
-
-export interface UnknownAttemptState {
-  readonly _tag: 'unknown'
-  readonly status: 'unknown'
-}
-
-export type AttemptState = ActiveAttemptState | TerminalAttemptState | UnknownAttemptState
-
-export interface AttemptLifecycleToken {
-  readonly sessionId: SessionId
-  readonly attemptId: AttemptId
-  readonly generation: GenerationId
-}
-
-export const inProgress = (status: WorkStatus): status is ActiveAttemptState['status'] =>
+export const inProgress = (status: WorkStatus): status is 'running' | 'waiting' =>
   status === 'running' || status === 'waiting'
-
-export const activeAttemptState = (status: ActiveAttemptState['status']): ActiveAttemptState => ({
-  _tag: 'active',
-  status,
-})
-export const terminalAttemptState = (
-  status: TerminalAttemptState['status'],
-  completedAt: number
-): TerminalAttemptState => ({ _tag: 'terminal', status, completedAt })
-export const unknownAttemptState: UnknownAttemptState = { _tag: 'unknown', status: 'unknown' }
 
 export type AttemptView = Readonly<AttemptRecord> & { readonly worktree?: WorktreeReminder }
 
@@ -351,7 +306,6 @@ export interface LogPage {
 }
 
 export type AttemptDescription = AttemptView & {
-  readonly staleArtifact: boolean | 'unknown'
   readonly logs: readonly (LogPage & { readonly stream: LogRequest['stream'] })[]
 }
 
@@ -427,16 +381,12 @@ export type LogView = typeof LogViewSchema.Type
 
 export const AttemptOutcomeSchema = Schema.Struct({
   ...AttemptSummarySchema.fields,
-  staleArtifact: Schema.Union([Schema.Boolean, Schema.Literal('unknown')]).annotate({
-    description: 'Whether tracked files changed after the run.',
-  }),
   logs: Schema.Array(LogViewSchema),
 })
 export type AttemptOutcome = typeof AttemptOutcomeSchema.Type
 
 export const AttemptInspectionSchema = Schema.Struct({
   run: AttemptSummarySchema,
-  staleArtifact: Schema.optionalKey(AttemptOutcomeSchema.fields.staleArtifact),
   logs: AttemptOutcomeSchema.fields.logs,
   record: Schema.JsonObject.annotate({ description: 'Full saved run record.' }),
 })
@@ -495,6 +445,7 @@ export interface AgentStartRequest {
   readonly skill?: string
   readonly model?: string
   readonly effort?: string
+  readonly continueId?: string
 }
 
 export type StartRequest =
@@ -549,12 +500,15 @@ export type WorkFailure =
 export interface WorkViewState {
   readonly live: ReadonlyMap<AttemptId, ChildLive>
   readonly quiet: ReadonlyMap<AttemptId, number>
+  readonly stalled: ReadonlyMap<AttemptId, number>
   readonly liveVersion: number
   readonly quietVersion: number
+  readonly stalledVersion: number
 }
 
 export interface WorkOwnerService {
   readonly snapshot: Effect.Effect<WorkSnapshot, WorkFailure>
+  readonly snapshotSync: () => WorkSnapshot
   readonly hasActive: Effect.Effect<boolean>
   readonly live: Effect.Effect<ReadonlyMap<AttemptId, ChildLive>>
   readonly quiet: Effect.Effect<ReadonlyMap<AttemptId, number>>
@@ -568,6 +522,7 @@ export interface WorkOwnerService {
   readonly deliveryStatus: (
     attempts: readonly AttemptView[]
   ) => Effect.Effect<WorkDeliveryStatus, WorkFailure>
+  readonly deliveryStatusSync: (attempts: readonly AttemptView[]) => WorkDeliveryStatus
   readonly recordDeliveryFailure: (
     id: AttemptId,
     message: string
@@ -576,6 +531,7 @@ export interface WorkOwnerService {
   readonly interrupt: (reason?: string) => Effect.Effect<void, WorkFailure>
   readonly exhaust: (except?: AttemptId) => Effect.Effect<void, WorkFailure>
   readonly exhaustions: Effect.Effect<number>
+  readonly exhaustionsSync: () => number
   readonly recover: (exhaustions: number) => Effect.Effect<boolean>
   readonly close: (reason?: string) => Effect.Effect<void, WorkFailure>
 }

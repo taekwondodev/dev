@@ -1,12 +1,9 @@
 import { join, resolve as resolvePath } from 'node:path'
 import * as Cause from 'effect/Cause'
 import * as Effect from 'effect/Effect'
-import * as Exit from 'effect/Exit'
 import type * as Latch from 'effect/Latch'
-import type * as ManagedRuntime from 'effect/ManagedRuntime'
 import type * as Pi from '@earendil-works/pi-coding-agent'
 import {
-  WorkOwner,
   WorkPersistenceError,
   type AttemptId,
   type AttemptView,
@@ -18,16 +15,16 @@ import {
 } from '../domain.ts'
 import { makeQuietLedger } from '../quiet.ts'
 import type { RestingState } from '../../core/program-status.ts'
-import { makeWorkViewPublisher, WORK_VIEW_EVENT, type SnapshotFetchResult } from '../view.ts'
+import { makeWorkViewEmitter, WORK_VIEW_EVENT } from '../view.ts'
 import { errorText } from '../../core/error-text.ts'
 import type { WorkReactivation, WorkSession } from '../extension.ts'
 
 export interface SessionOwner {
   readonly _tag: 'active'
   readonly sessionId: SessionId
-  readonly runtime: ManagedRuntime.ManagedRuntime<WorkOwner, WorkSetupError>
+  readonly service: WorkOwnerService
   readonly wake: Latch.Latch
-  service?: WorkOwnerService
+  readonly dispose: (reason?: string) => Effect.Effect<void>
 }
 
 export type OwnerState =
@@ -118,7 +115,7 @@ export interface RuntimeState {
   readonly now: () => number
   readonly notifyError: (cause: unknown) => void
   readonly reportFailure: (cause: Cause.Cause<unknown>) => Effect.Effect<void>
-  readonly scheduleView: (refresh: boolean) => void
+  readonly scheduleView: () => void
   readonly closeView: (owner?: SessionOwner) => void
   readonly setBatchStart: (timestamp: number) => void
   readonly deliveryScope: () => DeliveryScope | undefined
@@ -132,27 +129,10 @@ export interface RuntimeState {
   ) => Effect.Effect<string, WorkSetupError>
 }
 
-export const withOwner = <A>(
-  f: (owner: WorkOwnerService) => Effect.Effect<A, WorkFailure>
-): Effect.Effect<A, WorkFailure, WorkOwner> => Effect.flatMap(WorkOwner, f)
-
 export const ownedBy = <A>(
   owner: SessionOwner,
   f: (work: WorkOwnerService) => Effect.Effect<A, WorkFailure>
-): Effect.Effect<A, WorkFailure> =>
-  owner.service === undefined
-    ? owner.runtime.contextEffect.pipe(
-        Effect.flatMap(services =>
-          Effect.provideContext(
-            withOwner(work => {
-              owner.service = work
-              return f(work)
-            }),
-            services
-          )
-        )
-      )
-    : f(owner.service)
+): Effect.Effect<A, WorkFailure> => f(owner.service)
 
 export const nextMacrotask = Effect.callback<void>(resume => {
   const scheduled = setImmediate(() => resume(Effect.void))
@@ -221,11 +201,10 @@ export const makeRuntimeState = (
       isWorkspaceParked()
     )
       return false
-    const status = scope.owner.runtime.runSyncExit(withOwner(owner => owner.deliveryStatus([])))
+    const status = scope.owner.service.deliveryStatusSync([])
     return (
-      Exit.isSuccess(status) &&
-      !status.value.agentsBlocked &&
-      (status.value.outstanding || [...pending.values()].some(canStillReactivate))
+      !status.agentsBlocked &&
+      (status.outstanding || [...pending.values()].some(canStillReactivate))
     )
   }
 
@@ -241,8 +220,7 @@ export const makeRuntimeState = (
 
   const canWake = (scope: DeliveryScope): boolean => {
     if (state.reactivation !== 'ready' || isWorkspaceParked()) return false
-    const status = scope.owner.runtime.runSyncExit(withOwner(owner => owner.deliveryStatus([])))
-    return Exit.isSuccess(status) && !status.value.agentsBlocked
+    return !scope.owner.service.deliveryStatusSync([]).agentsBlocked
   }
 
   const handleCorruptDatabase = (
@@ -262,7 +240,7 @@ export const makeRuntimeState = (
       'Warning: this deletes saved runs, logs and results.',
     ].join('\n')
     const current = state.sessionOwner
-    return (current?._tag === 'active' ? current.runtime.disposeEffect : Effect.void).pipe(
+    return (current?._tag === 'active' ? current.dispose() : Effect.void).pipe(
       Effect.andThen(
         Effect.sync(() => {
           state.sessionOwner = { _tag: 'unavailable', message }
@@ -289,9 +267,9 @@ export const makeRuntimeState = (
     now,
     notifyError,
     reportFailure,
-    scheduleView: refresh => viewPublisher.schedule(refresh),
-    closeView: owner => viewPublisher.close(owner?.sessionId),
-    setBatchStart: timestamp => viewPublisher.setBatchStart(timestamp),
+    scheduleView: () => viewEmitter.schedule(),
+    closeView: owner => viewEmitter.close(owner?.sessionId),
+    setBatchStart: timestamp => viewEmitter.setBatchStart(timestamp),
     deliveryScope,
     isCurrent,
     willReactivate,
@@ -300,46 +278,15 @@ export const makeRuntimeState = (
     handleCorruptDatabase,
   }
 
-  const viewPublisher = makeWorkViewPublisher({
+  const viewEmitter = makeWorkViewEmitter({
     sessionId: () =>
       state.sessionOwner?._tag === 'active' ? state.sessionOwner.sessionId : undefined,
     hasUI: () => state.context?.hasUI === true,
+    readSnapshot: () =>
+      state.sessionOwner?._tag === 'active' ? state.sessionOwner.service.snapshotSync() : undefined,
     readState: () =>
-      state.sessionOwner?._tag === 'active' ? state.sessionOwner.service?.viewState() : undefined,
+      state.sessionOwner?._tag === 'active' ? state.sessionOwner.service.viewState() : undefined,
     reactivationSuspended: () => state.reactivation === 'suspended',
-    fetchSnapshot: onDone => {
-      const owner = state.sessionOwner
-      if (owner?._tag !== 'active') {
-        onDone({ ok: false, skipped: true })
-        return
-      }
-      let settled = false
-      const finish = (result: SnapshotFetchResult): void => {
-        if (settled) return
-        settled = true
-        onDone(result)
-      }
-      Effect.runFork(
-        ownedBy(owner, work => work.snapshot).pipe(
-          Effect.flatMap(snapshot =>
-            Effect.sync(() => {
-              if (state.sessionOwner === owner) finish({ ok: true, snapshot })
-              else finish({ ok: false, skipped: true })
-            })
-          ),
-          Effect.catchCause(cause =>
-            Effect.sync(() => {
-              finish(
-                Cause.hasInterruptsOnly(cause)
-                  ? { ok: false, skipped: true }
-                  : { ok: false, skipped: false, cause: Cause.squash(cause) }
-              )
-            })
-          ),
-          Effect.ensuring(Effect.sync(() => finish({ ok: false, skipped: true })))
-        )
-      )
-    },
     emit: nextView => {
       events?.emit(WORK_VIEW_EVENT, nextView)
     },

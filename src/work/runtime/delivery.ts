@@ -19,7 +19,6 @@ import {
   nextMacrotask,
   ownedBy,
   reserve,
-  withOwner,
   type DeliveryScope,
   type PublicationReservation,
   type RuntimeState,
@@ -147,8 +146,8 @@ export const makeOutcomeDelivery = (state: RuntimeState, quiet: QuietDelivery) =
   ) => {
     if (!state.isCurrent(scope)) return { items: [], canReactivate: false }
     acknowledge(scope)
-    const status = scope.owner.runtime.runSync(
-      withOwner(owner => owner.deliveryStatus(candidates.map(({ item }) => item.attempt)))
+    const status = scope.owner.service.deliveryStatusSync(
+      candidates.map(({ item }) => item.attempt)
     )
     const eligible = new Set(status.eligible)
     const proposed = outcomeAttempts(drafts)
@@ -252,7 +251,7 @@ export const makeOutcomeDelivery = (state: RuntimeState, quiet: QuietDelivery) =
         retry: { enabled: state.retryBeforeExhaustion },
       })
     state.retryBeforeExhaustion = undefined
-    state.scheduleView(true)
+    state.scheduleView()
   })
 
   const settleBoundary = Effect.fnUntraced(function* (

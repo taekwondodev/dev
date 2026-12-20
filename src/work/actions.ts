@@ -1,13 +1,13 @@
 import * as Effect from 'effect/Effect'
 import {
   inProgress,
-  asAttemptId,
   isAttemptId,
   skillInvocation,
   WorkError,
   type AgentStartRequest,
   type AttemptDescription,
   type AttemptFacts,
+  type AttemptId,
   type AttemptInspection,
   type AttemptOutcome,
   type AttemptSummary,
@@ -24,7 +24,6 @@ import {
   type WorkSnapshotView,
 } from './domain.ts'
 import type { WorkInput } from './protocol.ts'
-import { errorText } from '../core/error-text.ts'
 
 export type WorkActions = Pick<
   WorkOwnerService,
@@ -114,7 +113,6 @@ export const logView = (page: LogPage, stream: LogRequest['stream']): LogView =>
 
 export const outcomeView = (attempt: AttemptView | AttemptDescription): AttemptOutcome => ({
   ...summarize(attempt),
-  staleArtifact: 'staleArtifact' in attempt ? attempt.staleArtifact : 'unknown',
   logs: 'logs' in attempt ? attempt.logs.map(log => logView(log, log.stream)) : [],
 })
 
@@ -158,16 +156,16 @@ export const outwardRecord = (record: object): AttemptInspection['record'] =>
   outwardJsonValue(record) as AttemptInspection['record']
 
 const inspectionView = (description: AttemptDescription): AttemptInspection => {
-  const { staleArtifact, logs, worktree: _worktree, ...record } = description
+  const { logs, worktree: _worktree, ...record } = description
   return {
     run: summarize(description),
-    ...(inProgress(description.status) ? {} : { staleArtifact }),
     logs: logs.map(log => logView(log, log.stream)),
     record: outwardRecord(record),
   }
 }
 
 const PAGE = 20
+const UUID_PREFIX = /^[a-f0-9-]{6,}$/i
 
 const snapshotResult = (
   snapshot: WorkSnapshot,
@@ -202,6 +200,64 @@ const logResult = (page: LogPage, stream: LogRequest['stream']): WorkResult => (
 
 const dispatchResult = (dispatch: DispatchConfig): WorkResult => ({ kind: 'dispatch', dispatch })
 
+export const unavailableAttempt = (): WorkError =>
+  new WorkError({
+    message: 'No saved run with that id is available here',
+  })
+
+const pickAttemptMatch = (
+  candidates: readonly AttemptView[],
+  reference: string
+): AttemptId | WorkError | undefined => {
+  const [first] = candidates
+  if (candidates.length === 1 && first !== undefined) return first.id
+  if (candidates.length > 1) {
+    const listing = candidates
+      .slice(0, 5)
+      .map(item => `${item.id.slice(0, 8)} (${item.owner.taskId}, ${item.status})`)
+      .join(', ')
+    return new WorkError({
+      message: `Ambiguous run reference "${reference}"; specify a longer id: ${listing}`,
+    })
+  }
+  return undefined
+}
+
+const resolveAttemptId = (
+  actions: WorkActions,
+  rawId: string | undefined,
+  preferActive: boolean
+): Effect.Effect<AttemptId, WorkFailure> => {
+  if (rawId === undefined) return Effect.fail(unavailableAttempt())
+  const trimmed = rawId.trim()
+  if (trimmed.length === 0) return Effect.fail(unavailableAttempt())
+  if (isAttemptId(trimmed)) return Effect.succeed(trimmed)
+  const lower = trimmed.toLowerCase()
+  const isHexPrefix = UUID_PREFIX.test(trimmed) && trimmed.replaceAll('-', '').length >= 6
+  return actions.snapshot.pipe(
+    Effect.flatMap(snapshot => {
+      const matches = snapshot.records.filter(
+        record =>
+          record.owner.taskId === trimmed || (isHexPrefix && record.id.startsWith(lower))
+      )
+      if (preferActive) {
+        const activeChoice = pickAttemptMatch(
+          matches.filter(record => inProgress(record.status)),
+          trimmed
+        )
+        if (activeChoice !== undefined) {
+          return activeChoice instanceof WorkError
+            ? Effect.fail(activeChoice)
+            : Effect.succeed(activeChoice)
+        }
+      }
+      const choice = pickAttemptMatch(matches, trimmed)
+      if (choice === undefined) return Effect.fail(unavailableAttempt())
+      return choice instanceof WorkError ? Effect.fail(choice) : Effect.succeed(choice)
+    })
+  )
+}
+
 const startProcess = (
   actions: WorkActions,
   input: WorkInput
@@ -227,15 +283,24 @@ const startAgent = (
   actions: WorkActions,
   input: WorkInput
 ): Effect.Effect<WorkResult, WorkFailure> => {
-  const request: AgentStartRequest = {
-    taskId: input.taskId ?? '',
-    ...assignment(input),
-    access: input.access ?? 'read-only',
-    ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
-    ...(input.model === undefined ? {} : { model: input.model }),
-    ...(input.effort === undefined ? {} : { effort: input.effort }),
-  }
-  return actions.startAgent(request).pipe(Effect.map(attemptResult))
+  const resolveContinue: Effect.Effect<AttemptId | undefined, WorkFailure> =
+    input.continueId === undefined
+      ? Effect.undefined
+      : resolveAttemptId(actions, input.continueId, false)
+  return resolveContinue.pipe(
+    Effect.flatMap(continueId => {
+      const request: AgentStartRequest = {
+        taskId: input.taskId ?? '',
+        ...assignment(input),
+        access: input.access ?? 'read-only',
+        ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
+        ...(input.model === undefined ? {} : { model: input.model }),
+        ...(input.effort === undefined ? {} : { effort: input.effort }),
+        ...(continueId === undefined ? {} : { continueId }),
+      }
+      return actions.startAgent(request).pipe(Effect.map(attemptResult))
+    })
+  )
 }
 
 const list = (actions: WorkActions, input: WorkInput): Effect.Effect<WorkResult, WorkFailure> =>
@@ -248,31 +313,26 @@ const cancel = (actions: WorkActions, input: WorkInput): Effect.Effect<WorkResul
         Effect.andThen(actions.snapshot),
         Effect.map(snapshot => snapshotResult(snapshot, 0, true))
       )
-    : Effect.try({
-        try: () => asAttemptId(id),
-        catch: cause => new WorkError({ message: errorText(cause), cause }),
-      }).pipe(
+    : resolveAttemptId(actions, id, true).pipe(
         Effect.flatMap(attemptId => actions.cancel(attemptId)),
         Effect.map(attemptResult)
       )
 }
-
-export const unavailableAttempt = (): WorkError =>
-  new WorkError({
-    message: 'No saved run with that id is available here',
-  })
 
 const inspect = (
   actions: WorkActions,
   input: WorkInput
 ): Effect.Effect<WorkResult, WorkFailure> => {
   const { id, stream, offset } = input
-  if (id === undefined || !isAttemptId(id)) return Effect.fail(unavailableAttempt())
-  return stream === undefined
-    ? actions.inspect(id).pipe(Effect.map(inspectionResult))
-    : actions
-        .readLog({ id, stream, ...(offset === undefined ? {} : { offset }) })
-        .pipe(Effect.map(page => logResult(page, stream)))
+  return resolveAttemptId(actions, id, false).pipe(
+    Effect.flatMap(attemptId =>
+      stream === undefined
+        ? actions.inspect(attemptId).pipe(Effect.map(inspectionResult))
+        : actions
+            .readLog({ id: attemptId, stream, ...(offset === undefined ? {} : { offset }) })
+            .pipe(Effect.map(page => logResult(page, stream)))
+    )
+  )
 }
 
 export const executeWork = (

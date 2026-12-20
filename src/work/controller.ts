@@ -1,13 +1,13 @@
-import * as NodeChildProcessSpawner from '@effect/platform-node/NodeChildProcessSpawner'
 import * as NodeFileSystem from '@effect/platform-node/NodeFileSystem'
-import * as NodePath from '@effect/platform-node/NodePath'
 import * as Clock from 'effect/Clock'
 import * as Deferred from 'effect/Deferred'
 import * as Effect from 'effect/Effect'
+import * as Exit from 'effect/Exit'
 import * as FileSystem from 'effect/FileSystem'
 import * as Layer from 'effect/Layer'
 import * as Queue from 'effect/Queue'
 import * as Result from 'effect/Result'
+import * as Scope from 'effect/Scope'
 import * as Semaphore from 'effect/Semaphore'
 import { randomUUID } from 'node:crypto'
 import { dirname, join, resolve } from 'node:path'
@@ -22,17 +22,13 @@ import {
 } from '../workspace/domain.ts'
 import { SWITCH_REQUESTED, switchNotRequested } from '../workspace/model-text.ts'
 import { assertNonAdministrativePath, isWithin } from '../workspace/paths.ts'
-import {
-  changedArtifact,
-  makeStartArtifactReader,
-  readArtifactStateUncached,
-} from './controller/artifacts.ts'
 import { readDispatch, resolveDispatch } from './dispatch.ts'
 import {
   asAttemptId,
   asGenerationId,
   asSessionId,
   asTaskId,
+  isAttemptId,
   WorkError,
   WorkHandoffRequired,
   WorkOwner,
@@ -43,7 +39,6 @@ import {
   type AttemptRecord,
   type AttemptView,
   type DispatchConfig,
-  type DispatchProfile,
   type LogPage,
   type LogRequest,
   type ProcessStartRequest,
@@ -53,7 +48,7 @@ import {
   type WorkOwnerService,
   type WorkSnapshot,
 } from './domain.ts'
-import { makeJobLauncher } from './controller/launch.ts'
+import { makeJobLauncher, type LaunchRequest } from './controller/launch.ts'
 import { makeJobSettlement } from './controller/settlement.ts'
 import {
   launchCancelledReason,
@@ -64,12 +59,27 @@ import {
   type ProcessEvent,
   type WorkOwnerOptions,
 } from './controller/state.ts'
-import { makeAttemptLifecycle, RUN_REVISION_LIMIT_REACHED } from './lifecycle.ts'
+import {
+  applyNote,
+  createAttemptState,
+  isAttemptActive,
+  isAttemptTerminal,
+  RUN_REVISION_LIMIT_REACHED,
+} from './lifecycle.ts'
 import type { QuietSnapshot } from './quiet.ts'
-import { compactText, WorkStore, workStoreLayer } from './store.ts'
+import { compactText, openWorkStore, type WorkStoreService } from './store.ts'
 
 export { BACKGROUND_WORK_CLOSED, WorkOwner } from './domain.ts'
-export { isBoundWorkspace, type WorkOwnerOptions, type WorkWorkspace } from './controller/state.ts'
+export {
+  AGENT_STALL_AFTER_MS,
+  isBoundWorkspace,
+  type AgentStallNotice,
+  type WorkOwnerOptions,
+  type WorkWorkspace,
+} from './controller/state.ts'
+
+export const AGENT_INLINE_RESULT_LIMIT = 16_384
+export const AGENT_PREVIEW_RESULT_LIMIT = 8_192
 
 const requiredString = (value: string, name: string): string => {
   if (!value.trim()) throw new Error(`${name} is required`)
@@ -86,45 +96,17 @@ const admissionOf = (
   return { kind: request.access === 'read-only' ? 'read' : 'delegated-write', cwd, execution }
 }
 
-export const workOwnerLayer = (options: WorkOwnerOptions): Layer.Layer<WorkOwner, WorkSetupError> =>
-  Layer.effect(
-    WorkOwner,
-    Effect.acquireRelease(
-      Effect.sync(resolveIdentityGit).pipe(Effect.andThen(makeWorkOwner(options))),
-      owner => owner.close('session scope closed').pipe(Effect.orDie)
-    )
-  ).pipe(
-    Layer.provide(
-      Layer.unwrap(
-        Effect.sync(() =>
-          workStoreLayer(
-            options.dataHome,
-            asSessionId(requiredString(options.sessionId, 'Session identity'))
-          )
-        )
-      ).pipe(
-        Layer.catch(cause =>
-          Layer.effect(
-            WorkStore,
-            Effect.fail(new WorkSetupError({ message: errorText(cause), cause }))
-          )
-        )
-      )
-    ),
-    Layer.provide(
-      NodeChildProcessSpawner.layer.pipe(
-        Layer.provideMerge(Layer.mergeAll(NodeFileSystem.layer, NodePath.layer))
-      )
-    )
-  )
-
-const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
-  const fs = yield* FileSystem.FileSystem
-  const scope = yield* Effect.scope
-  const store = yield* WorkStore
+const buildWorkOwner = (
+  options: WorkOwnerOptions,
+  deps: {
+    readonly fs: FileSystem.FileSystem
+    readonly scope: Scope.Scope
+    readonly store: WorkStoreService
+  }
+): WorkOwnerService => {
+  const { fs, scope, store } = deps
   const ownerSessionId = asSessionId(requiredString(options.sessionId, 'Session identity'))
   const ctx = makeControllerState({ fs, scope, store, ownerSessionId, options })
-  const readArtifactStateForStart = makeStartArtifactReader()
 
   let cachedAuthority: string | undefined
   let cachedDataHome: string | undefined
@@ -220,7 +202,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
           message: 'This conversation cannot stop that run. Use inspect instead.',
         })
       yield* Deferred.await(job.prepared)
-      if (job.lifecycle.isTerminal()) return yield* Deferred.await(job.settled)
+      if (isAttemptTerminal(job.attempt)) return yield* Deferred.await(job.settled)
       return yield* settlement.cancelJob(job, reason ?? 'cancelled')
     },
     Effect.uninterruptible,
@@ -250,15 +232,24 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
           .filter(
             job =>
               job.kind === 'agent' &&
-              job.lifecycle.token.attemptId !== except &&
-              !ctx.quotaReporters.has(job.lifecycle.token.attemptId)
+              job.attempt.record.id !== except &&
+              !ctx.quotaReporters.has(job.attempt.record.id)
           )
-          .map(job => job.lifecycle.token.attemptId)
+          .map(job => job.attempt.record.id)
       })
     )
     ctx.onExhaust()
     yield* cancelMany(targets, 'subscription exhausted')
   }, Effect.mapError(toFailure))
+
+  const snapshotSync = (): WorkSnapshot => {
+    const cached = ctx.loadSessionRecordsSync()
+    return {
+      records: ctx.projectRecords(cached.views.values()),
+      unavailable: cached.unavailable,
+      agentsBlocked: ctx.state.exhausted,
+    }
+  }
 
   const snapshot: Effect.Effect<WorkSnapshot, WorkFailure> = ctx.loadSessionRecords.pipe(
     Effect.map(cached => ({
@@ -271,7 +262,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
 
   const hasActive: Effect.Effect<boolean> = Effect.sync(() => {
     for (const job of ctx.active.values()) {
-      if (job.lifecycle.isActive()) return true
+      if (isAttemptActive(job.attempt)) return true
     }
     return false
   })
@@ -282,7 +273,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
   const quietDetails = (id: AttemptId): Effect.Effect<QuietSnapshot | undefined> =>
     Effect.suspend(() => {
       const job = ctx.active.get(id)
-      if (job === undefined || !job.lifecycle.isActive() || job.quietSnapshot === undefined)
+      if (job === undefined || !isAttemptActive(job.attempt) || job.quietSnapshot === undefined)
         return Effect.undefined
       return job.quietSnapshot()
     })
@@ -293,11 +284,13 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
   )
 
   const start = Effect.fnUntraced(
-    function* (
-      request: StartRequest & { readonly selection?: DispatchProfile }
-    ): Effect.fn.Return<AttemptView, WorkFailure> {
-      const reservation = yield* ctx.reserve(request.taskId, request.kind, raw =>
-        asTaskId(requiredString(raw, 'taskId'))
+    function* (request: LaunchRequest): Effect.fn.Return<AttemptView, WorkFailure> {
+      const { continueSessionFile } = request
+      const reservation = yield* ctx.reserve(
+        request.taskId,
+        request.kind,
+        raw => asTaskId(requiredString(raw, 'taskId')),
+        continueSessionFile
       )
       let grant: WorkspaceGrant | undefined
       let createdRecord: AttemptRecord | undefined
@@ -361,8 +354,6 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
           grant = selected
           ;({ cwd } = selected)
         }
-        const artifactAtStart =
-          selected === undefined ? undefined : yield* readArtifactStateForStart(cwd)
         yield* ctx.assertPrepared(
           reservation.sessionId,
           reservation.generation,
@@ -393,7 +384,6 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
                 selection: request.selection,
               }
             : {}),
-          ...(artifactAtStart === undefined ? {} : { artifactAtStart }),
         })
         createdRecord = record
         ctx.rememberRecord(record)
@@ -407,16 +397,18 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
         const prepared = yield* Deferred.make<void>()
         const events = yield* Queue.unbounded<ProcessEvent>()
         const job: Job = {
-          lifecycle: makeAttemptLifecycle(record),
+          attempt: createAttemptState(record),
           kind: request.kind,
           cwd,
           task: reservation.task,
           access: record.access,
+          ...(continueSessionFile === undefined ? {} : { continueSessionFile }),
           prepared,
           settled,
           events,
           saveLock: Semaphore.makeUnsafe(1),
           lastProgressPersistedAt: 0,
+          lastActivityAt: record.startedAt,
           executionReleased: false,
           workspace: grant,
           workspaceLaunch: 'identity-unrecorded',
@@ -440,7 +432,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
         yield* launcher
           .launch(job, request, cwd, reservation.generation)
           .pipe(Effect.ensuring(Deferred.succeed(prepared, undefined)))
-        return toView(job.lifecycle.snapshot())
+        return toView({ ...job.attempt.record })
       }).pipe(
         Effect.tapError(error => {
           const selected = grant
@@ -480,7 +472,13 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
               : Effect.void
           return settleRecord.pipe(Effect.andThen(reportFailed))
         }),
-        Effect.ensuring(Effect.sync(() => ctx.reservations.delete(reservation.task)))
+        Effect.ensuring(
+          Effect.sync(() => {
+            ctx.reservations.delete(reservation.task)
+            if (continueSessionFile !== undefined)
+              ctx.reservedSessionFiles.delete(continueSessionFile)
+          })
+        )
       )
       return result
     },
@@ -494,6 +492,34 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
     return start({ kind: 'process', ...request }).pipe(Effect.mapError(toFailure))
   }
 
+  const resolveContinueSessionFile = Effect.fnUntraced(function* (
+    continueId: string
+  ): Effect.fn.Return<string, WorkFailure> {
+    if (!isAttemptId(continueId))
+      return yield* new WorkError({
+        message: 'continueId must resolve to a saved agent run in this conversation',
+      })
+    const prior = yield* ctx.recordFor(continueId)
+    if (prior.kind !== 'agent')
+      return yield* new WorkError({ message: 'Only delegated agent runs can be continued' })
+    if (prior.status !== 'completed')
+      return yield* new WorkError({
+        message: `Only completed delegated agent runs can be continued (run is ${prior.status})`,
+      })
+    if (prior.sessionFile === undefined)
+      return yield* new WorkError({
+        message: 'Cannot continue that run: it has no saved conversation history',
+      })
+    const exists = yield* fs
+      .exists(prior.sessionFile)
+      .pipe(Effect.orElseSucceed(() => false))
+    if (!exists)
+      return yield* new WorkError({
+        message: 'Cannot continue that run: its saved conversation history is no longer available',
+      })
+    return prior.sessionFile
+  })
+
   const startAgent = Effect.fnUntraced(function* (
     request: AgentStartRequest
   ): Effect.fn.Return<AttemptView, WorkFailure> {
@@ -501,47 +527,67 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       return yield* new WorkError({ message: 'skill needs a skill name' })
     if (request.skill === undefined && !request.prompt.trim())
       return yield* new WorkError({ message: 'prompt is required' })
+    const continueSessionFile =
+      request.continueId === undefined
+        ? undefined
+        : yield* resolveContinueSessionFile(request.continueId)
     const selection = yield* resolveDispatch(request).pipe(
       Effect.provideService(FileSystem.FileSystem, fs),
       Effect.mapError(toFailure)
     )
-    return yield* start({ kind: 'agent', ...request, selection })
+    return yield* start({
+      kind: 'agent',
+      ...request,
+      selection,
+      ...(continueSessionFile === undefined ? {} : { continueSessionFile }),
+    })
   }, Effect.mapError(toFailure))
 
   const inspectRecord = Effect.fnUntraced(function* (
     record: AttemptRecord
   ): Effect.fn.Return<AttemptDescription, WorkFailure> {
-    const needsArtifact =
-      record.completedAt !== undefined &&
-      record.artifactAtCompletion !== undefined &&
-      !record.artifactAtCompletion.unavailable &&
-      !record.artifactAtCompletion.untracked
-    const current = needsArtifact ? yield* readArtifactStateUncached(record.cwd) : undefined
-    const staleArtifact =
-      record.workspaceId === undefined && record.artifactAtCompletion === undefined
-        ? false
-        : changedArtifact(record.artifactAtCompletion, current)
-    const streams: readonly LogRequest['stream'][] =
-      record.kind === 'agent' ? ['result', 'stderr'] : ['stdout', 'stderr']
-    const rawLogs = yield* store.readLogs(
-      record.id,
-      streams.map(stream => ({ stream, limit: 6000 }))
-    )
-    const logs = streams.flatMap((stream, index) => {
-      const log = rawLogs[index]
-      return log === undefined
-        ? []
-        : [
-            {
-              ...log,
-              stream,
-              text: log.text === undefined ? undefined : compactText(log.text),
-            },
+    const requests: readonly {
+      readonly stream: LogRequest['stream']
+      readonly offset?: number
+      readonly limit: number
+    }[] =
+      record.kind === 'agent'
+        ? [
+            { stream: 'result', offset: 0, limit: AGENT_INLINE_RESULT_LIMIT },
+            { stream: 'stderr', limit: 6000 },
           ]
-    })
+        : [
+            { stream: 'stdout', limit: 6000 },
+            { stream: 'stderr', limit: 6000 },
+          ]
+    const rawLogs = yield* store.readLogs(record.id, requests)
+    const logs: (LogPage & { readonly stream: LogRequest['stream'] })[] = []
+    for (let index = 0; index < requests.length; index += 1) {
+      const request = requests[index]
+      const log = rawLogs[index]
+      if (request === undefined || log === undefined) continue
+      if (request.stream === 'result') {
+        if (log.available && log.truncated === true) {
+          const preview = yield* store.readLog(
+            record.id,
+            'result',
+            0,
+            AGENT_PREVIEW_RESULT_LIMIT
+          )
+          logs.push({ ...preview, stream: 'result' })
+        } else {
+          logs.push({ ...log, stream: 'result' })
+        }
+      } else {
+        logs.push({
+          ...log,
+          stream: request.stream,
+          text: log.text === undefined ? undefined : compactText(log.text),
+        })
+      }
+    }
     return {
       ...toView(record),
-      staleArtifact,
       logs,
     }
   }, Effect.mapError(toFailure))
@@ -561,16 +607,18 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
       Effect.mapError(toFailure)
     )
 
+  const deliveryStatusSync = (attempts: readonly AttemptView[]): WorkDeliveryStatus => ({
+    eligible: attempts
+      .filter(attempt => ctx.canDeliverUnsafe(attempt))
+      .map(attempt => attempt.id),
+    agentsBlocked: ctx.state.exhausted,
+    outstanding: [...ctx.active.values()].some(job => !Deferred.isDoneUnsafe(job.settled)),
+  })
+
   const deliveryStatus = (
     attempts: readonly AttemptView[]
   ): Effect.Effect<WorkDeliveryStatus, WorkFailure> =>
-    Effect.sync(() => ({
-      eligible: attempts
-        .filter(attempt => ctx.canDeliverUnsafe(attempt))
-        .map(attempt => attempt.id),
-      agentsBlocked: ctx.state.exhausted,
-      outstanding: [...ctx.active.values()].some(job => !Deferred.isDoneUnsafe(job.settled)),
-    }))
+    Effect.sync(() => deliveryStatusSync(attempts))
 
   const recordDeliveryFailure = Effect.fnUntraced(function* (
     id: AttemptId,
@@ -578,9 +626,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
   ): Effect.fn.Return<void, WorkFailure> {
     const job = ctx.active.get(id)
     if (job !== undefined) {
-      yield* ctx.commit(job, () =>
-        job.lifecycle.transition.deliveryError(job.lifecycle.token, message)
-      )
+      yield* ctx.commit(job, () => applyNote(job.attempt, 'deliveryError', message))
       ctx.onChange()
       return
     }
@@ -609,7 +655,8 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
     yield* cancelMany(previous, stopReason)
   }, Effect.mapError(toFailure))
 
-  const exhaustions = Effect.sync(() => ctx.state.exhaustions)
+  const exhaustionsSync = (): number => ctx.state.exhaustions
+  const exhaustions = Effect.sync(exhaustionsSync)
 
   const recover = (since: number): Effect.Effect<boolean> =>
     ctx.admissionLock.withPermit(
@@ -633,6 +680,7 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
 
   return WorkOwner.of({
     snapshot,
+    snapshotSync,
     hasActive,
     live: liveAttempts,
     quiet: quietAttempts,
@@ -645,11 +693,54 @@ const makeWorkOwner = Effect.fnUntraced(function* (options: WorkOwnerOptions) {
     inspect,
     readLog,
     deliveryStatus,
+    deliveryStatusSync,
     recordDeliveryFailure,
     interrupt,
     exhaust,
     exhaustions,
+    exhaustionsSync,
     recover,
     close,
   })
-})
+}
+
+export interface OwnedWorkController {
+  readonly owner: WorkOwnerService
+  readonly scope: Scope.Closeable
+  readonly dispose: (reason?: string) => Effect.Effect<void>
+}
+
+export const createWorkOwner = (
+  options: WorkOwnerOptions
+): Effect.Effect<OwnedWorkController, WorkSetupError> =>
+  Effect.gen(function* () {
+    resolveIdentityGit()
+    const sessionId = yield* Effect.try({
+      try: () => asSessionId(requiredString(options.sessionId, 'Session identity')),
+      catch: cause => new WorkSetupError({ message: errorText(cause), cause }),
+    })
+    const store = yield* Effect.try({
+      try: () => openWorkStore(options.dataHome, sessionId),
+      catch: cause => new WorkSetupError({ message: errorText(cause), cause }),
+    })
+    const scope = yield* Scope.make()
+    const fs = yield* FileSystem.FileSystem.pipe(
+      Effect.provide(NodeFileSystem.layer)
+    )
+    const owner = buildWorkOwner(options, { fs, scope, store })
+    const dispose = (reason = 'session scope closed'): Effect.Effect<void> =>
+      owner.close(reason).pipe(
+        Effect.ignore,
+        Effect.ensuring(Scope.close(scope, Exit.void)),
+        Effect.ensuring(Effect.sync(() => store.close()))
+      )
+    return { owner, scope, dispose }
+  })
+
+export const workOwnerLayer = (options: WorkOwnerOptions): Layer.Layer<WorkOwner, WorkSetupError> =>
+  Layer.effect(
+    WorkOwner,
+    Effect.acquireRelease(createWorkOwner(options), controller => controller.dispose()).pipe(
+      Effect.map(controller => controller.owner)
+    )
+  )
