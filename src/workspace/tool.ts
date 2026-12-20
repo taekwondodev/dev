@@ -60,14 +60,12 @@ const ToolParametersSchema = Schema.Struct({
 
 const fieldDescriptions: { readonly [Field in keyof typeof InputFields]: string } = {
   taskId: "Saved task ID. Required for resume; set-target defaults to this conversation's task.",
-  workspaceId: 'resume only: checkout ID, required if several are paused.',
-  branch:
-    'isolate only: existing local branch to check out directly in the new worktree. Cannot be combined with newBranch or from.',
-  newBranch:
-    'isolate only: new local branch to create and check out in the new worktree, starting at from (or current HEAD). Cannot be combined with branch.',
-  from: 'isolate only: commit or ref (such as origin/main) to start from, used with newBranch or alone for a detached worktree. Cannot be combined with branch.',
+  workspaceId: 'resume: checkout ID when several are paused.',
+  branch: 'isolate: existing local branch (exclusive of newBranch/from).',
+  newBranch: 'isolate: new local branch from `from` or HEAD (exclusive of branch).',
+  from: 'isolate: start commit/ref for newBranch or detached worktree (exclusive of branch).',
   target:
-    'set-target only, required: a destination of kind local, remote or github with a full ref like refs/heads/main, not a bare branch. github also accepts a source repository and PR number.',
+    'set-target: destination of kind local, remote or github with a full ref like refs/heads/main.',
 }
 
 const describeFields = (schema: JsonSchema.JsonSchema): JsonSchema.JsonSchema => {

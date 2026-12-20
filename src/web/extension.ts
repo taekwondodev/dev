@@ -70,30 +70,40 @@ export const ReadUrlResultSchema = Schema.Struct({
 })
 export type ReadUrlResult = typeof ReadUrlResultSchema.Type
 
-const resultDescriptions: {
-  readonly [Field in keyof ReadUrlResult]-?: string
-} = {
+const ReadUrlOutputSchema = Schema.Struct({
+  outcome: ReadUrlResultSchema.fields.outcome,
+  requestedUrl: Schema.optionalKey(Schema.String),
+  finalUrl: Schema.optionalKey(Schema.String),
+  title: Schema.optionalKey(Schema.String),
+  method: Schema.optionalKey(RetrievalMethod),
+  status: Schema.optionalKey(Schema.Finite),
+  text: Schema.String,
+  offset: Schema.Finite,
+  end: Schema.Finite,
+  totalChars: Schema.Finite,
+  complete: Schema.Boolean,
+  continuation: Schema.optionalKey(Schema.String),
+  links: Schema.Array(DocumentLink),
+  suggestions: Schema.Array(DocumentLink),
+  limitations: Schema.Array(Schema.String),
+  error: Schema.optionalKey(Schema.String),
+})
+
+const resultDescriptions: Partial<Record<keyof ReadUrlResult, string>> = {
   outcome:
-    'document: final part, no text cut; partial: more text via continuation or the page hit a size limit; failed: no text read.',
-  requestedUrl: 'URL requested.',
-  finalUrl: 'URL after redirects.',
-  title: 'Page title, if provided.',
-  method: 'markdown or text from the site, html extracted locally, or browser (Chrome).',
-  status: 'HTTP status of the final response.',
-  text: 'Readable page text, often Markdown.',
-  offset: 'Starting character offset in the saved text.',
-  end: 'End offset (exclusive).',
-  totalChars: 'Total characters in the saved page text.',
+    'document: complete; partial: more text via continuation or size limit; failed: no text read.',
+  method: 'markdown or text from site, local html extraction, or browser (Chrome).',
+  offset: 'Start char offset in saved text.',
+  end: 'Exclusive end offset.',
+  totalChars: 'Total chars in saved text.',
   complete: 'True for the last part if nothing was cut.',
-  continuation: 'Pass as continuation for the next part of the saved text.',
-  links: 'Page links with absolute URLs.',
-  suggestions: 'Other pages to try, such as llms.txt; not the requested page.',
-  limitations: 'Size limits, HTTP errors, blocked requests or notes about Chrome.',
-  error: 'Why the read failed.',
+  continuation: 'Token for the next part.',
+  suggestions: 'Other pages to try, such as llms.txt.',
+  limitations: 'Size limits, HTTP errors, blocked requests or Chrome notes.',
 }
 
 export const readUrlOutputSchema = describe(
-  Schema.toJsonSchemaDocument(ReadUrlResultSchema).schema,
+  Schema.toJsonSchemaDocument(ReadUrlOutputSchema, { onExcessProperty: 'error' }).schema,
   resultDescriptions
 )
 

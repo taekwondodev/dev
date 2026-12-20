@@ -64,6 +64,7 @@ const CUT_HEADER =
   /^Warning: truncated output \(original token count: (\d+)\)\nTotal output lines: (\d+)\n\n/
 const OMISSION = /…(\d+) tokens truncated…/y
 const CHARS_PER_TOKEN = 4
+const READ_MAX_BYTES = 50 * 1024
 
 const lineBreaksBetween = (text: string, start: number, end: number): number => {
   let count = 0
@@ -90,6 +91,7 @@ export const withRecoveryHint = (text: string, path: string): string => {
   const totalTokens = Number(tokens)
   let headEnd = -1
   let tailStart = -1
+  let omittedTokens = 0
   let searchFrom = shownStart
   while (searchFrom < noteAt) {
     const at = text.indexOf('…', searchFrom)
@@ -102,10 +104,12 @@ export const withRecoveryHint = (text: string, path: string): string => {
     }
     const end = at + match[0].length
     if (end > noteAt) break
-    const half = ((totalTokens - Number(match[1])) * CHARS_PER_TOKEN) / 2
+    const omitted = Number(match[1])
+    const half = ((totalTokens - omitted) * CHARS_PER_TOKEN) / 2
     if (keptLengthMatches(at - shownStart, half) && keptLengthMatches(noteAt - end, half)) {
       headEnd = at
       tailStart = end
+      omittedTokens = omitted
       break
     }
     searchFrom = end
@@ -113,9 +117,20 @@ export const withRecoveryHint = (text: string, path: string): string => {
   if (headEnd === -1) return text
   const first = lineBreaksBetween(text, shownStart, headEnd) + 1
   const last = Number(total) - lineBreaksBetween(text, tailStart, noteAt)
-  const [where, them] =
-    first === last ? [`line ${first}`, 'that line'] : [`lines ${first}-${last}`, 'those lines']
-  const hint = `The missing text is in ${where} of ${total}. The full output is saved in ${path}; to see ${them} without running the script again, read that file with offset ${first} and limit ${last - first + 1}.`
+  let hint: string
+  if (first === last) {
+    const lineStart = Math.max(shownStart, text.lastIndexOf('\n', headEnd - 1) + 1)
+    const lineEndBreak = text.indexOf('\n', tailStart)
+    const lineEnd = lineEndBreak === -1 || lineEndBreak > noteAt ? noteAt : lineEndBreak
+    const estimatedLineBytes =
+      headEnd - lineStart + omittedTokens * CHARS_PER_TOKEN + (lineEnd - tailStart)
+    hint =
+      estimatedLineBytes > READ_MAX_BYTES
+        ? `Line ${first} of ${total} exceeds read's 50 KB limit. The full output is saved in ${path}; slice or filter it from a shell or codemode script instead of running the original script again.`
+        : `The missing text is in line ${first} of ${total}. The full output is saved in ${path}; to see that line without running the script again, read that file with offset ${first} and limit 1.`
+  } else {
+    hint = `The missing text is in lines ${first}-${last} of ${total}. The full output is saved in ${path}; to see those lines without running the script again, read that file with offset ${first} and limit ${last - first + 1}.`
+  }
   return `${header.slice(0, -1)}${hint}\n\n${text.slice(shownStart)}`
 }
 

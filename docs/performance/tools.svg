@@ -1,26 +1,26 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="720" height="392" viewBox="0 0 720 392" role="img">
-  <title>Share of tool result bytes, lead sessions: 10215 results from 212 lead sessions, 2026-11-20 to 2026-12-17</title>
+  <title>Share of tool result bytes, lead sessions: 10615 results from 219 lead sessions, 2026-11-20 to 2026-12-20</title>
   <rect width="720" height="392" rx="28" fill="#111111"/>
   <text x="360" y="48" text-anchor="middle" fill="#F5F5F5" font-family="SF Pro Display, Helvetica Neue, sans-serif" font-size="20">Share of tool result bytes, lead sessions</text>
-  <text x="360" y="74" text-anchor="middle" fill="#8E8E93" font-family="SF Pro Text, Helvetica Neue, sans-serif" font-size="13">10215 results from 212 lead sessions, 2026-11-20 to 2026-12-17</text>
+  <text x="360" y="74" text-anchor="middle" fill="#8E8E93" font-family="SF Pro Text, Helvetica Neue, sans-serif" font-size="13">10615 results from 219 lead sessions, 2026-11-20 to 2026-12-20</text>
   <text x="164" y="115" text-anchor="end" fill="#8E8E93" font-family="SF Pro Text, Helvetica Neue, sans-serif" font-size="13">bash</text>
-  <path d="M180 101h271.5a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-271.5z" fill="#64D2FF"/>
-  <text x="463.5" y="115" text-anchor="start" fill="#F5F5F5" font-family="SF Pro Text, Helvetica Neue, sans-serif" font-size="13">62.0%</text>
+  <path d="M180 101h250.3a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-250.3z" fill="#64D2FF"/>
+  <text x="442.3" y="115" text-anchor="start" fill="#F5F5F5" font-family="SF Pro Text, Helvetica Neue, sans-serif" font-size="13">57.3%</text>
   <text x="164" y="147" text-anchor="end" fill="#8E8E93" font-family="SF Pro Text, Helvetica Neue, sans-serif" font-size="13">codemode</text>
-  <path d="M180 133h90a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-90z" fill="#64D2FF"/>
-  <text x="282" y="147" text-anchor="start" fill="#F5F5F5" font-family="SF Pro Text, Helvetica Neue, sans-serif" font-size="13">21.2%</text>
+  <path d="M180 133h117.4a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-117.4z" fill="#64D2FF"/>
+  <text x="309.4" y="147" text-anchor="start" fill="#F5F5F5" font-family="SF Pro Text, Helvetica Neue, sans-serif" font-size="13">27.3%</text>
   <text x="164" y="179" text-anchor="end" fill="#8E8E93" font-family="SF Pro Text, Helvetica Neue, sans-serif" font-size="13">read</text>
-  <path d="M180 165h57.1a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-57.1z" fill="#64D2FF"/>
-  <text x="249.1" y="179" text-anchor="start" fill="#F5F5F5" font-family="SF Pro Text, Helvetica Neue, sans-serif" font-size="13">13.8%</text>
+  <path d="M180 165h52.1a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-52.1z" fill="#64D2FF"/>
+  <text x="244.1" y="179" text-anchor="start" fill="#F5F5F5" font-family="SF Pro Text, Helvetica Neue, sans-serif" font-size="13">12.6%</text>
   <text x="164" y="211" text-anchor="end" fill="#8E8E93" font-family="SF Pro Text, Helvetica Neue, sans-serif" font-size="13">read_url</text>
-  <path d="M180 197h4.6a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-4.6z" fill="#64D2FF"/>
-  <text x="196.6" y="211" text-anchor="start" fill="#F5F5F5" font-family="SF Pro Text, Helvetica Neue, sans-serif" font-size="13">1.9%</text>
+  <path d="M180 197h3.8a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-3.8z" fill="#64D2FF"/>
+  <text x="195.8" y="211" text-anchor="start" fill="#F5F5F5" font-family="SF Pro Text, Helvetica Neue, sans-serif" font-size="13">1.8%</text>
   <text x="164" y="243" text-anchor="end" fill="#8E8E93" font-family="SF Pro Text, Helvetica Neue, sans-serif" font-size="13">work</text>
-  <rect x="180" y="229" width="3.8" height="20" fill="#64D2FF"/>
-  <text x="191.8" y="243" text-anchor="start" fill="#F5F5F5" font-family="SF Pro Text, Helvetica Neue, sans-serif" font-size="13">0.9%</text>
+  <rect x="180" y="229" width="3.5" height="20" fill="#64D2FF"/>
+  <text x="191.5" y="243" text-anchor="start" fill="#F5F5F5" font-family="SF Pro Text, Helvetica Neue, sans-serif" font-size="13">0.8%</text>
   <text x="164" y="275" text-anchor="end" fill="#8E8E93" font-family="SF Pro Text, Helvetica Neue, sans-serif" font-size="13">edit</text>
-  <rect x="180" y="261" width="0.7" height="20" fill="#64D2FF"/>
-  <text x="188.7" y="275" text-anchor="start" fill="#F5F5F5" font-family="SF Pro Text, Helvetica Neue, sans-serif" font-size="13">0.2%</text>
+  <rect x="180" y="261" width="0.6" height="20" fill="#64D2FF"/>
+  <text x="188.6" y="275" text-anchor="start" fill="#F5F5F5" font-family="SF Pro Text, Helvetica Neue, sans-serif" font-size="13">0.1%</text>
   <text x="164" y="307" text-anchor="end" fill="#8E8E93" font-family="SF Pro Text, Helvetica Neue, sans-serif" font-size="13">write</text>
   <rect x="180" y="293" width="0.2" height="20" fill="#64D2FF"/>
   <text x="188.2" y="307" text-anchor="start" fill="#F5F5F5" font-family="SF Pro Text, Helvetica Neue, sans-serif" font-size="13">&lt;0.1%</text>

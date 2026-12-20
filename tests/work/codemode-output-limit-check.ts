@@ -188,6 +188,29 @@ await claim(
 )
 
 await claim(
+  'a single line exceeding read 50 KB limit gets a slice/filter recovery hint instead of an offset 1 limit 1 read instruction',
+  async () => {
+    const hugeSingleLine = JSON.stringify({ payload: 'x'.repeat(60 * 1024) })
+    const path = join(directory, 'huge-single-line.txt')
+    writeFileSync(path, hugeSingleLine)
+    const directRead = await readTool.execute('huge', { path, offset: 1, limit: 1 })
+    const directText = directRead.content
+      .flatMap(item => (item.type === 'text' ? [item.text] : []))
+      .join('')
+    assert.match(directText, /50KB|exceeds/i, 'Pi read tool cannot return a >50 KB single line')
+    const cut = piCut(hugeSingleLine, 12_000, path)
+    const result = withRecoveryHint(cut.text, path)
+    assert.ok(
+      result.includes(
+        `Line 1 of 1 exceeds read's 50 KB limit. The full output is saved in ${path}; slice or filter it from a shell or codemode script instead of running the original script again.`
+      ),
+      result
+    )
+    assert.doesNotMatch(result, /read that file with offset 1 and limit 1/)
+  }
+)
+
+await claim(
   "a result that is not Pi's cut with that saved file, or whose cut marker runs into the same text printed by the script, is returned unchanged",
   async () => {
     const full = Array.from({ length: 50 }, (_, index) => `row ${index}`).join('\n')
