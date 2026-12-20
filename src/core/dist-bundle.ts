@@ -8,11 +8,7 @@ const SPLIT_STANDALONE_ENTRIES = [
   ['workspace-worker', 'ww'],
   ['cleanup-runtime', 'cr'],
 ] as const satisfies readonly (readonly [RuntimeEntryName, string])[]
-const FLAT_STANDALONE_ENTRY_NAMES = [
-  'launcher-cli',
-  'web-extract-worker',
-  'web-profile-worker',
-] as const satisfies readonly RuntimeEntryName[]
+const FLAT_STANDALONE_ENTRY_NAMES = ['launcher-cli'] as const satisfies readonly RuntimeEntryName[]
 const STANDALONE_ENTRY_NAMES = [
   ...SPLIT_STANDALONE_ENTRIES.map(([name]) => name),
   ...FLAT_STANDALONE_ENTRY_NAMES,

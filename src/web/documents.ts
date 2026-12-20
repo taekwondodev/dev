@@ -24,7 +24,6 @@ export interface WebDocument {
   readonly contentType: string | undefined
   readonly status: number | undefined
   readonly bodyTruncated: boolean
-  readonly suggestions: readonly DocumentLink[]
   readonly limitations: readonly string[]
 }
 

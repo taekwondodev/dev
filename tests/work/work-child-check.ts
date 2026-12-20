@@ -339,6 +339,47 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
         }
       )
     await claim(
+      'a read-only child reuses the host shared webRenderer without ending the host browser session',
+      async () => {
+        const renderedUrls: string[] = []
+        let ended = 0
+        const sharedOwner = fixture.openOwner(undefined, undefined, {
+          webRenderer: {
+            render: url =>
+              Effect.sync(() => {
+                renderedUrls.push(url)
+                return {
+                  finalUrl: url,
+                  title: 'Shared Renderer',
+                  html: `<html><body><h1>SHARED RENDERER MARKER</h1><p>${'Shared content. '.repeat(20)}</p></body></html>`,
+                  htmlTruncated: false,
+                  status: 200,
+                  blockedRequests: 0,
+                }
+              }),
+            endSession: Effect.sync(() => {
+              ended += 1
+            }),
+          },
+        })
+        try {
+          const rendered = await sharedOwner.run({
+            taskId: 'child-shared-renderer',
+            access: 'read-only',
+            prompt: `shared renderer\n${script([
+              [toolCall('shared-render', 'read_url', { url: appUrl, render: 'browser' })],
+            ])}`,
+          })
+          assertStatus(rendered.view, 'completed')
+          assert.match(rendered.text, /SHARED RENDERER MARKER/, rendered.text.slice(0, 600))
+          assert.deepEqual(renderedUrls, [appUrl])
+          assert.equal(ended, 0, 'child exit never shuts down the shared lead browser')
+        } finally {
+          await sharedOwner.close()
+        }
+      }
+    )
+    await claim(
       'writing children edit external files but cannot write another checkout; read-only children cannot change external files',
       async () => {
         const paths = [

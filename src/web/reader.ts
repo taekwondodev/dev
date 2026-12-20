@@ -7,14 +7,13 @@ import * as Schema from 'effect/Schema'
 import * as Scope from 'effect/Scope'
 import * as Semaphore from 'effect/Semaphore'
 import { errorText } from '../core/error-text.ts'
-import type { RenderFailure, SessionRenderer } from './session-renderer.ts'
+import type { RenderedPage } from './browser.ts'
 import {
   DEFAULT_SLICE_CHARS,
   MAX_SLICE_CHARS,
   MIN_SLICE_CHARS,
   makeDocumentSnapshots,
   sliceDocument,
-  type DocumentLink,
   type DocumentSlice,
   type RetrievalMethod,
   type WebDocument,
@@ -28,21 +27,24 @@ import {
   needsRendering,
   type Extracted,
 } from './extract.ts'
-import type { RenderedPage } from './browser.ts'
 import {
   defaultFetchLimits,
   fetchPublic,
-  resolvePublicAddress,
-  type AddressResolver,
+  validateUrl,
   type FetchLimits,
   type FetchedResponse,
+  type WebFetch,
   type WebNetworkError,
 } from './network.ts'
+import type { RenderFailure, SessionRenderer } from './session-renderer.ts'
+
+export type RenderMode = 'auto' | 'browser'
 
 export interface ReadRequest {
   readonly url?: string
   readonly continuation?: string
   readonly maxChars?: number
+  readonly render?: RenderMode
 }
 
 export type ReadOutcome =
@@ -67,17 +69,7 @@ export interface WebReader {
 export interface WebReaderOptions {
   readonly renderer: SessionRenderer
   readonly fetchLimits?: FetchLimits
-  readonly resolveAddress?: AddressResolver
-}
-
-const INDEX_CANDIDATES = ['/llms.txt', '/llms-full.txt']
-
-const indexSuggestions = (finalUrl: string): readonly DocumentLink[] => {
-  const url = new URL(finalUrl)
-  return INDEX_CANDIDATES.filter(path => url.pathname !== path).map(path => ({
-    text: `Possible docs index (not this page): ${path}`,
-    url: new URL(path, url.origin).href,
-  }))
+  readonly fetch?: WebFetch
 }
 
 const statusLimitation = (status: number): string | undefined => {
@@ -129,7 +121,7 @@ export const makeWebReader = Effect.fnUntraced(function* (
 ): Effect.fn.Return<WebReader, never, Scope.Scope> {
   const snapshots = makeDocumentSnapshots()
   const limits = options.fetchLimits ?? defaultFetchLimits
-  const resolve = options.resolveAddress ?? resolvePublicAddress
+  const fetchImpl = options.fetch
   const readerScope = yield* Effect.scope
   const staticSemaphore = yield* Semaphore.make(STATIC_CONCURRENCY)
   const reads = yield* FiberSet.make<ReadOutcome, never>()
@@ -178,7 +170,6 @@ export const makeWebReader = Effect.fnUntraced(function* (
         contentType: response.contentType,
         status: response.status,
         bodyTruncated: response.truncated,
-        suggestions: indexSuggestions(response.finalUrl),
         limitations,
       },
     }
@@ -209,14 +200,22 @@ export const makeWebReader = Effect.fnUntraced(function* (
       contentType: 'text/html',
       status: rendered.status,
       bodyTruncated: rendered.htmlTruncated,
-      suggestions: indexSuggestions(rendered.finalUrl),
       limitations,
     }
   })
 
   const fetchStatic = (url: string, signal: AbortSignal | undefined) =>
     staticSemaphore
-      .withPermits(1)(cancellable(fetchPublic(url, { limits, signal, resolve }), signal))
+      .withPermits(1)(
+        cancellable(
+          fetchPublic(url, {
+            limits,
+            signal,
+            ...(fetchImpl === undefined ? {} : { fetch: fetchImpl }),
+          }),
+          signal
+        )
+      )
       .pipe(
         Effect.map(response => ({ kind: 'response' as const, response })),
         Effect.catchTag('WebNetworkError', error =>
@@ -228,8 +227,13 @@ export const makeWebReader = Effect.fnUntraced(function* (
 
   const retrieve = Effect.fnUntraced(function* (
     url: string,
+    render: RenderMode,
     signal: AbortSignal | undefined
   ): Effect.fn.Return<WebDocument, ReadFailure> {
+    if (render === 'browser') {
+      const validated = yield* validateUrl(url)
+      return yield* browserDocument(validated.href, [], signal)
+    }
     const fetched = yield* fetchStatic(url, signal)
     if (fetched.kind === 'escalate')
       return yield* browserDocument(
@@ -290,7 +294,7 @@ export const makeWebReader = Effect.fnUntraced(function* (
     }
     if (request.url === undefined)
       return failed('Pass url for a page or continuation for more saved text.')
-    const retrieved = yield* Effect.exit(retrieve(request.url, signal))
+    const retrieved = yield* Effect.exit(retrieve(request.url, request.render ?? 'auto', signal))
     if (Exit.isFailure(retrieved)) return failed(errorText(Cause.squash(retrieved.cause)))
     const id = snapshots.remember(retrieved.value)
     return {

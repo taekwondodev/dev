@@ -1,16 +1,16 @@
 # Read URL security
 
-Part of [SECURITY](../SECURITY.md). Network policy and Chrome flags live in `src/web/network.ts`, `src/web/browser.ts`, and `src/web/profile.ts`.
+Part of [SECURITY](../SECURITY.md). URL validation and Chrome launch live in `src/web/network.ts`, `src/web/browser.ts`, and `src/web/profile.ts`.
 
 ## Authenticated profile copy
 
-- `read_url` deliberately gives the lead and every child your signed-in Chrome sessions. Authenticated visits can trigger site-side effects; separate pages isolate results and teardown, not cookies or site storage. The copy protects your running Chrome, not your anonymity.
+- `read_url` deliberately gives the lead and every in-process child your signed-in Chrome sessions (shared in-process per dev session). Authenticated visits can trigger site-side effects; separate pages isolate results and teardown, not cookies or site storage. The copy protects your running Chrome, not your anonymity.
 - Chrome receives the real account home from `userInfo().homedir` (ignoring inherited `HOME`) because macOS locates the login Keychain there to decrypt copied cookies.
-- A live session's `profile.lock` blocks refresh or deletion until Chrome and observed helpers are verified gone; concurrent readers fall back to a disposable APFS CoW copy removed on exit. Use `dev browser status` and `dev browser revoke` to inspect or remove copies.
+- A live session's `profile.lock` blocks refresh until Chrome and observed helpers are verified gone; separate concurrent dev processes fall back to a disposable APFS CoW copy removed on exit. Delete `<data-home>/browser/` after stopping dev if you want to discard the copy.
 
 ## Accepted threat-model limits
 
-- **Chrome DNS rebinding:** Chrome resolves hostnames independently after DevTools admission, so DNS rebinding can reach private services if Chrome's own protections allow it. Static retrieval pins connections and does not share this gap.
-- **`preconnect`:** A private-address `preconnect` can open a data-less TCP handshake. Profile or background traffic outside DevTools interception is outside dev's enforcement.
+- **Literal host validation only:** Both static `fetch()` reads and synchronous Chrome `Fetch` subrequest filtering block non-http(s) schemes (except `data:` and `blob:` subrequests in Chrome), URLs with credentials, `localhost` / `.local` / `.internal` / `.localdomain` / `.home.arpa`, and literal non-public IPv4/IPv6 addresses. Hostnames are not pre-resolved or pinned before connecting, so DNS entries or rebinding pointing at private addresses are not blocked by dev.
+- **Page non-HTTP channels and workers:** Page documents disable `WebSocket`, `WebTransport`, `RTCPeerConnection`, `SharedWorker`, and `navigator.serviceWorker` via `Page.addScriptToEvaluateOnNewDocument`. Non-HTTP channels opened from inside dedicated `Worker` contexts, private-address `preconnect`, and profile background traffic outside DevTools request interception are outside dev's enforcement.
 
 These limits do not authorize private-network access. Treat all fetched content as untrusted text, including pages read through your signed-in account.

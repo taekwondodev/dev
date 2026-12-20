@@ -14,19 +14,10 @@ import {
   type BrowserShutdown,
   type RenderHost,
   type RenderedPage,
-  type SubrequestPolicy,
-  type SyncAdmission,
 } from './browser.ts'
-import {
-  resolvePublicAddress,
-  validateUrl,
-  validateUrlSync,
-  type AddressResolver,
-  type WebNetworkError,
-} from './network-policy.ts'
+import { validateUrl } from './network.ts'
 import {
   BrowserProfileError,
-  CHROME_READS_DISABLED,
   makeBrowserProfileOwner,
   type BrowserProfileOptions,
 } from './profile.ts'
@@ -41,7 +32,6 @@ export interface SessionRenderer {
 export interface SessionRendererOptions {
   readonly dataHome: string
   readonly profile?: BrowserProfileOptions
-  readonly resolveAddress?: AddressResolver
   readonly chromeArguments?: readonly string[]
   readonly browserIdle?: Duration.Duration
   readonly renderBudget?: Duration.Duration
@@ -52,78 +42,6 @@ export interface SessionRendererOptions {
 const ACTIVE_RENDERS = 4
 const RENDER_BUDGET = Duration.seconds(40)
 const BROWSER_IDLE = Duration.minutes(3)
-
-const normalizeHostKey = (hostname: string): string => hostname.toLowerCase().replace(/\.+$/, '')
-
-const admitSyncWithCache =
-  (admittedHosts: Set<string>) =>
-  (url: string): SyncAdmission => {
-    const validated = validateUrlSync(url)
-    if (!validated.ok) return 'refused'
-    return admittedHosts.has(normalizeHostKey(validated.url.hostname)) ? 'admitted' : 'async'
-  }
-
-export const makeRenderSubrequestPolicy = (
-  resolve: AddressResolver,
-  scope: Scope.Scope
-): SubrequestPolicy => {
-  const inFlightDns = new Map<string, Deferred.Deferred<string, WebNetworkError>>()
-  const resolveSingleflight = (hostname: string): Effect.Effect<string, WebNetworkError> =>
-    Effect.suspend(() => {
-      const key = normalizeHostKey(hostname)
-      const existing = inFlightDns.get(key)
-      if (existing !== undefined) return Deferred.await(existing)
-      return Effect.gen(function* () {
-        const current = inFlightDns.get(key)
-        if (current !== undefined) return yield* Deferred.await(current)
-        const pending = yield* Deferred.make<string, WebNetworkError>()
-        inFlightDns.set(key, pending)
-        yield* Effect.forkIn(
-          resolve(hostname).pipe(
-            Effect.onExit(outcome =>
-              Effect.sync(() => {
-                if (inFlightDns.get(key) === pending) inFlightDns.delete(key)
-                Deferred.doneUnsafe(pending, outcome)
-              })
-            ),
-            Effect.ignore
-          ),
-          scope
-        )
-        return yield* Deferred.await(pending)
-      })
-    })
-  const admitWithCache = (admittedHosts: Set<string>) => (url: string) =>
-    validateUrl(url).pipe(
-      Effect.flatMap(valid => {
-        const key = normalizeHostKey(valid.hostname)
-        if (admittedHosts.has(key)) return Effect.void
-        return resolveSingleflight(valid.hostname).pipe(
-          Effect.tap(() =>
-            Effect.sync(() => {
-              admittedHosts.add(key)
-            })
-          ),
-          Effect.asVoid
-        )
-      })
-    )
-  return {
-    admit: url =>
-      validateUrl(url).pipe(
-        Effect.flatMap(valid => resolveSingleflight(valid.hostname)),
-        Effect.asVoid
-      ),
-    admitSync: (url: string): SyncAdmission => (validateUrlSync(url).ok ? 'async' : 'refused'),
-    forRender: () => {
-      const admittedHosts = new Set<string>()
-      return {
-        admit: admitWithCache(admittedHosts),
-        admitSync: admitSyncWithCache(admittedHosts),
-      }
-    },
-  }
-}
 
 interface ShutdownBox {
   current: BrowserShutdown | undefined
@@ -144,12 +62,10 @@ export const makeSessionRenderer = Effect.fnUntraced(function* (
 ): Effect.fn.Return<SessionRenderer, never, Scope.Scope> {
   const rendererScope = yield* Effect.scope
   const profile = makeBrowserProfileOwner(options.profile ?? { dataHome: options.dataHome })
-  const resolve = options.resolveAddress ?? resolvePublicAddress
   const budget = options.renderBudget ?? RENDER_BUDGET
   const runFork = Effect.runForkWith(yield* Effect.context<never>())
   const chromeLock = yield* Semaphore.make(1)
   const renderSlots = yield* Semaphore.make(ACTIVE_RENDERS)
-  const policy = makeRenderSubrequestPolicy(resolve, rendererScope)
 
   let live: LiveChrome | undefined
   let retained: { readonly userDataDir: string; readonly release: () => void } | undefined
@@ -218,7 +134,7 @@ export const makeSessionRenderer = Effect.fnUntraced(function* (
         if (previous.kind === 'unobserved')
           return yield* new BrowserError({
             reason: 'shutdown',
-            message: `${previous.message}. The copy stays locked. Dev retries shutdown on the next Chrome read or revoke.`,
+            message: `${previous.message}. The copy stays locked. Dev retries shutdown on the next Chrome read.`,
           })
         const held = retained
         retained = undefined
@@ -261,7 +177,7 @@ export const makeSessionRenderer = Effect.fnUntraced(function* (
         Scope.provide(scope),
         Effect.tapError(() => abandon)
       )
-      const host = yield* makeRenderHost(browser, policy, { prewarm: true }).pipe(
+      const host = yield* makeRenderHost(browser).pipe(
         Scope.provide(scope),
         Effect.tapError(() => abandon)
       )
@@ -288,18 +204,14 @@ export const makeSessionRenderer = Effect.fnUntraced(function* (
               error => new BrowserError({ reason: 'navigation', message: error.message })
             )
           )
-          if (yield* profile.disabled) {
-            if (live !== undefined && activeRenders === 0)
-              yield* chromeLock.withPermits(1)(Effect.asVoid(closeChrome))
-            return yield* new BrowserProfileError({
-              reason: 'disabled',
-              message: CHROME_READS_DISABLED,
-            })
-          }
           activeRenders += 1
           return yield* Effect.acquireUseRelease(
             chromeLock.withPermits(1)(openChrome),
-            current => current.host.render(url, { timeout: budget, maxHtmlChars }),
+            current =>
+              current.host.render(url, {
+                timeout: budget,
+                maxHtmlChars,
+              }),
             current =>
               Effect.suspend(() => {
                 if (live !== current) return Effect.void

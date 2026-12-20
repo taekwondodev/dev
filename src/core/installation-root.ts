@@ -15,8 +15,6 @@ export const RUNTIME_ENTRIES = {
   'launcher-runtime': 'launcher/runtime.ts',
   'workspace-worker': 'workspace/worker.ts',
   'cleanup-runtime': 'launcher/cleanup-runtime.ts',
-  'web-extract-worker': 'web/extract-worker.ts',
-  'web-profile-worker': 'web/profile-worker.ts',
 } as const
 
 export type RuntimeEntryName = keyof typeof RUNTIME_ENTRIES

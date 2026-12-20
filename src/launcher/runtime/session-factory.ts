@@ -16,7 +16,7 @@ import { loadPiProjectTrustResolver } from '../../core/pi-internals.ts'
 import type { PiApi } from '../../core/pi-runtime.ts'
 import type { LeadProgramStatus } from '../../core/program-status.ts'
 import type { TerminalModuleSource } from '../../core/terminal-module.ts'
-import type { WebReader } from '../../web/index.ts'
+import type { SessionRenderer, WebReader } from '../../web/index.ts'
 import type { WorkspaceAttachment } from '../../workspace/domain.ts'
 import type { UnboundHost, WorkspaceHost, WorkspaceLifecycle } from '../../workspace/index.ts'
 import { fromPromise, fromSync, LauncherError, toLauncherError } from './cli.ts'
@@ -89,6 +89,7 @@ export type RuntimeParts = {
   readonly profile: Profile
   readonly guard: SessionGuard
   readonly webReader: WebReader
+  readonly webRenderer?: SessionRenderer
   readonly terminalModule: TerminalModuleSource
   readonly programStatus: LeadProgramStatus
   readonly onUpdateUi?: (ui: ExtensionUIContext) => void
@@ -287,7 +288,7 @@ const fallbackNoUiTrustContext = (cwd: string): ProjectTrustContext => ({
 export const makeLazyWebReader = Effect.fnUntraced(function* (
   dataHome: string,
   readerScope: Scope.Scope
-): Effect.fn.Return<WebReader> {
+): Effect.fn.Return<{ readonly webReader: WebReader; readonly webRenderer: SessionRenderer }> {
   let readerLoaded = false
   let browserLoaded = false
   const browserRenderer = yield* Effect.cached(
@@ -298,37 +299,45 @@ export const makeLazyWebReader = Effect.fnUntraced(function* (
       return yield* Scope.provide(readerScope)(makeSessionRenderer({ dataHome }))
     })
   )
+  const renderShared: SessionRenderer['render'] = (url, maxHtmlChars) =>
+    Effect.suspend(() => {
+      browserLoaded = true
+      return Effect.flatMap(browserRenderer, active => active.render(url, maxHtmlChars))
+    })
+  const endSharedBrowser = Effect.suspend(() =>
+    browserLoaded ? Effect.flatMap(browserRenderer, active => active.endSession) : Effect.void
+  )
   const reader = yield* Effect.cached(
     Effect.gen(function* () {
       const { makeWebReader } = yield* Effect.promise(() => import('../../web/reader.ts'))
       return yield* Scope.provide(readerScope)(
         makeWebReader({
           renderer: {
-            render: (url, maxHtmlChars) =>
-              Effect.suspend(() => {
-                browserLoaded = true
-                return Effect.flatMap(browserRenderer, active => active.render(url, maxHtmlChars))
-              }),
-            endSession: Effect.suspend(() =>
-              browserLoaded
-                ? Effect.flatMap(browserRenderer, active => active.endSession)
-                : Effect.void
-            ),
+            render: renderShared,
+            endSession: endSharedBrowser,
           },
         })
       )
     })
   )
   return {
-    read: (input, signal) =>
-      Effect.suspend(() => {
-        readerLoaded = true
-        return Effect.flatMap(reader, active => active.read(input, signal))
-      }),
-    endSession: reason =>
-      Effect.suspend(() =>
-        readerLoaded ? Effect.flatMap(reader, active => active.endSession(reason)) : Effect.void
-      ),
+    webReader: {
+      read: (input, signal) =>
+        Effect.suspend(() => {
+          readerLoaded = true
+          return Effect.flatMap(reader, active => active.read(input, signal))
+        }),
+      endSession: reason =>
+        Effect.suspend(() =>
+          readerLoaded
+            ? Effect.flatMap(reader, active => active.endSession(reason))
+            : endSharedBrowser
+        ),
+    },
+    webRenderer: {
+      render: renderShared,
+      endSession: Effect.void,
+    },
   }
 })
 
@@ -479,6 +488,7 @@ const createRuntime = Effect.fnUntraced(function* (
           createCodemodeExtension: sessionModules.createCodemodeExtension,
           codemodeOutputLimit,
         },
+        ...(parts.webRenderer === undefined ? {} : { webRenderer: parts.webRenderer }),
         providerExtensions: childRuntime =>
           sessionServices === undefined
             ? []

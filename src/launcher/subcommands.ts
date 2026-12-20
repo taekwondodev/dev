@@ -1,13 +1,9 @@
 import * as Cause from 'effect/Cause'
-import * as DateTime from 'effect/DateTime'
-import * as Duration from 'effect/Duration'
 import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
-import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
 import type * as Scope from 'effect/Scope'
 import { errorText } from '../core/error-text.ts'
-import type { BrowserProfileStatus } from '../web/index.ts'
 import type * as WorkspaceCommand from '../workspace/command.ts'
 import type { ResumeCandidate } from '../workspace/command.ts'
 import type {
@@ -136,22 +132,6 @@ export const terminalPreExistingRelease = Effect.fnUntraced(function* (
   )
 })
 
-const formatBrowserStatus = (status: BrowserProfileStatus): string =>
-  [
-    `chrome: ${status.chrome ?? 'not installed in /Applications or ~/Applications'}`,
-    `source profile: ${status.source}/${status.profileDirectory}`,
-    `authenticated rendering: ${status.enabled ? 'enabled' : 'disabled (dev browser enable)'}`,
-    `dev copy: ${
-      status.copy === undefined
-        ? 'absent'
-        : `${status.copy.complete ? 'complete' : 'incomplete'}, refreshed ${DateTime.formatIso(DateTime.makeUnsafe(status.copy.refreshedAt))} from ${status.copy.source}/${status.copy.profileDirectory}`
-    }`,
-    `in use: ${status.inUse ? 'yes, Chrome uses the copy or is not yet confirmed closed' : 'no'}`,
-  ].join('\n')
-
-const BrowserSubcommand = Schema.Literals(['status', 'revoke', 'enable'])
-const REVOKE_SETTLE = Duration.seconds(10)
-
 export class SubcommandError extends Schema.TaggedError<
   SubcommandError,
   { readonly brand: unique symbol }
@@ -159,54 +139,6 @@ export class SubcommandError extends Schema.TaggedError<
   message: Schema.String,
   cause: Schema.optional(Schema.Defect()),
 }) {}
-
-export const browserCommand = Effect.fnUntraced(function* (
-  args: readonly string[],
-  dataHome: string
-): Effect.fn.Return<number, SubcommandError> {
-  const [first = 'status', ...rest] = args
-  const command = Schema.decodeUnknownOption(BrowserSubcommand)(first)
-  if (rest.length > 0 || Option.isNone(command)) {
-    yield* writeLine(
-      `Unknown browser command: ${args.join(' ')}. Use: dev browser [status | revoke | enable].`,
-      process.stderr
-    )
-    return 2
-  }
-  const { makeBrowserProfileOwner } = yield* Effect.tryPromise({
-    try: () => import('../web/profile.ts'),
-    catch: cause =>
-      new SubcommandError({
-        message: `Cannot load browser profile module: ${errorText(cause)}`,
-        cause,
-      }),
-  })
-  const owner = makeBrowserProfileOwner({ dataHome })
-  const operations = {
-    status: Effect.map(owner.status, formatBrowserStatus),
-    enable: Effect.as(
-      owner.enable,
-      'Authenticated browser rendering is enabled for this data home.'
-    ),
-    revoke: Effect.map(owner.revoke(REVOKE_SETTLE), revoked => {
-      switch (revoked.kind) {
-        case 'removed':
-          return `Authenticated browser rendering is disabled and dev's profile copy was deleted: ${revoked.path}. Your Chrome profile was not touched.`
-        case 'already-absent':
-          return 'Authenticated browser rendering is disabled; dev held no profile copy. Your Chrome profile was not touched.'
-        case 'kept-live':
-          return `Authenticated browser rendering is disabled: no further launch will use the copy. The copy at ${revoked.path} was kept because reads were still draining or Chrome's shutdown could not be verified; rerun dev browser revoke once they finish. Your Chrome profile was not touched.`
-      }
-    }),
-  }
-  const outcome = yield* Effect.exit(operations[command.value])
-  if (Exit.isFailure(outcome)) {
-    yield* writeLine(errorText(Cause.squash(outcome.cause)), process.stderr)
-    return 1
-  }
-  yield* writeLine(outcome.value)
-  return 0
-})
 
 export type TaskChoice =
   | { readonly kind: 'chosen'; readonly candidate: ResumeCandidate }

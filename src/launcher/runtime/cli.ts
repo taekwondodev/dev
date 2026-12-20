@@ -45,7 +45,6 @@ export interface LaunchOptions {
   readonly probeRuntime: boolean
   readonly help: boolean
   readonly workspaceArgs?: readonly string[]
-  readonly browserArgs?: readonly string[]
   readonly task?: { readonly id?: string }
 }
 
@@ -94,7 +93,7 @@ const nextArgument = (argv: readonly string[], index: number, option: string): s
   return value
 }
 
-const SUBCOMMANDS: ReadonlySet<string> = new Set(['workspace', 'browser', 'update'])
+const SUBCOMMANDS: ReadonlySet<string> = new Set(['workspace', 'update'])
 
 export const parseArgs = (argv: readonly string[]): Effect.Effect<LaunchOptions, LauncherError> =>
   Effect.try({
@@ -110,7 +109,6 @@ export const parseArgs = (argv: readonly string[]): Effect.Effect<LaunchOptions,
         probeRuntime: boolean
         help: boolean
         workspaceArgs?: readonly string[]
-        browserArgs?: readonly string[]
         task?: { readonly id?: string }
       } = {
         continueSession: false,
@@ -137,9 +135,6 @@ export const parseArgs = (argv: readonly string[]): Effect.Effect<LaunchOptions,
           if (named) index += 1
         } else if (arg === 'workspace') {
           values.workspaceArgs = argv.slice(index + 1)
-          break
-        } else if (arg === 'browser') {
-          values.browserArgs = argv.slice(index + 1)
           break
         } else if (arg === 'update') {
           throw new Error(
@@ -175,10 +170,9 @@ export const taskUsageRefusal = (options: LaunchOptions): string | undefined => 
     options.diagnostics ||
     options.probeRuntime ||
     options.saveProfile !== undefined ||
-    options.workspaceArgs !== undefined ||
-    options.browserArgs !== undefined
+    options.workspaceArgs !== undefined
   )
-    return '--task opens a new conversation in paused work; it cannot be combined with --resume, --continue, --diagnostics, --probe-runtime, --save-profile, a workspace command or a browser command.'
+    return '--task opens a new conversation in paused work; it cannot be combined with --resume, --continue, --diagnostics, --probe-runtime, --save-profile or a workspace command.'
   if (
     options.task?.id === undefined &&
     (process.stdin.isTTY !== true || process.stdout.isTTY !== true)
@@ -374,36 +368,6 @@ export const runWorkspaceSubcommand = Effect.fnUntraced(function* (
           commandLifecycle,
           yield* gitRoot(options.cwd)
         )
-})
-
-export const runBrowserSubcommand = Effect.fnUntraced(function* (
-  options: LaunchOptions & { readonly browserArgs: readonly string[] }
-) {
-  if (
-    options.profile !== undefined ||
-    options.saveProfile !== undefined ||
-    options.resume !== undefined ||
-    options.continueSession ||
-    options.diagnostics ||
-    options.probeRuntime ||
-    options.task !== undefined
-  ) {
-    yield* Effect.sync(() => {
-      process.stderr.write(
-        'browser commands cannot be combined with --profile, --save-profile, --resume, --continue, --task, --diagnostics, or --probe-runtime.\n'
-      )
-      process.exitCode = 2
-    })
-    return
-  }
-  const { browserCommand } = yield* fromPromise(
-    'Cannot load browser command module',
-    () => import('../subcommands.ts')
-  )
-  process.exitCode = yield* browserCommand(
-    options.browserArgs,
-    options.dataHome ?? (yield* defaultDataHome)
-  ).pipe(Effect.mapError(fromSubcommandError))
 })
 
 export const saveProfilePreference = Effect.fnUntraced(function* (input: {

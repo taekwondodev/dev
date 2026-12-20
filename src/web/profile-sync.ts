@@ -23,13 +23,7 @@ import type * as Sqlite from 'node:sqlite'
 import { errorText } from '../core/error-text.ts'
 import { native as nativeAddon } from '../core/native.ts'
 
-export type BrowserProfileErrorReason =
-  | 'chrome-missing'
-  | 'disabled'
-  | 'source'
-  | 'copy'
-  | 'in-use'
-  | 'storage'
+export type BrowserProfileErrorReason = 'chrome-missing' | 'source' | 'copy' | 'in-use' | 'storage'
 
 export class ProfileSyncError extends Error {
   readonly reason: BrowserProfileErrorReason
@@ -47,7 +41,6 @@ export interface BrowserProfilePaths {
   readonly root: string
   readonly userDataDir: string
   readonly lock: string
-  readonly disabled: string
   readonly state: string
 }
 
@@ -57,7 +50,6 @@ export const browserProfilePaths = (dataHome: string): BrowserProfilePaths => {
     root,
     userDataDir: join(root, 'user-data'),
     lock: join(root, 'profile.lock'),
-    disabled: join(root, 'disabled'),
     state: join(root, 'copy-state.json'),
   }
 }
@@ -233,9 +225,6 @@ export const COPIED_PROFILE_FILES = [
 ] as const
 export const COPIED_PROFILE_DIRECTORIES = ['Local Storage', 'IndexedDB'] as const
 const LEVELDB_LOCK = 'LOCK'
-
-export const CHROME_READS_DISABLED =
-  'Chrome reads are disabled. Run `dev browser enable` to allow them.'
 
 export const privateBrowserDirectory = (path: string): void => {
   let fd: number | undefined
@@ -485,7 +474,7 @@ export const refreshProfileCopySync = (input: RefreshInput): RefreshOutput => {
       'chrome-missing',
       'Google Chrome is not installed in /Applications or ~/Applications.'
     )
-  if (regularSource(paths.disabled)) throw fail('disabled', CHROME_READS_DISABLED)
+  unlinkIfExists(join(paths.root, 'disabled'))
   const localStateText = readLocalStateText(source)
   if (localStateText === undefined)
     throw fail('source', `No Chrome profile found at ${source}. Sign in to Chrome first.`)

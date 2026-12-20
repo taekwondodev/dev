@@ -48,24 +48,8 @@ export const EFFECT_BOUNDARY_ALLOWLIST = new Map<string, ReadonlySet<string>>([
   ['http', new Set()],
   ['node:https', new Set()],
   ['https', new Set()],
-  [
-    'node:worker_threads',
-    new Set([
-      'src/workspace/lifecycle.ts',
-      'src/workspace/worker.ts',
-      'src/web/extract-worker.ts',
-      'src/web/profile-worker.ts',
-    ]),
-  ],
-  [
-    'worker_threads',
-    new Set([
-      'src/workspace/lifecycle.ts',
-      'src/workspace/worker.ts',
-      'src/web/extract-worker.ts',
-      'src/web/profile-worker.ts',
-    ]),
-  ],
+  ['node:worker_threads', new Set(['src/workspace/lifecycle.ts', 'src/workspace/worker.ts'])],
+  ['worker_threads', new Set(['src/workspace/lifecycle.ts', 'src/workspace/worker.ts'])],
   [
     'node:sqlite',
     new Set([

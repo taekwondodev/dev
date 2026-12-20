@@ -6,11 +6,4 @@ export {
   type BrowserShutdown,
   type ChromeLaunch,
 } from './browser/launch.ts'
-export {
-  makeRenderHost,
-  type RenderHost,
-  type RenderHostOptions,
-  type RenderOptions,
-  type SubrequestPolicy,
-  type SyncAdmission,
-} from './browser/render-host.ts'
+export { makeRenderHost, type RenderHost, type RenderOptions } from './browser/render-host.ts'

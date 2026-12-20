@@ -2,6 +2,7 @@ import type { ExtensionAPI, ToolDefinition } from '@earendil-works/pi-coding-age
 import * as Effect from 'effect/Effect'
 import type * as JsonSchema from 'effect/JsonSchema'
 import * as Schema from 'effect/Schema'
+import { READ_URL_TOOL } from '../core/integrated-tools.ts'
 import {
   DocumentLink,
   RetrievalMethod,
@@ -9,13 +10,15 @@ import {
   type DocumentSlice,
   type PageLink,
 } from './documents.ts'
-import { READ_URL_TOOL } from '../core/integrated-tools.ts'
 import type { ReadOutcome, WebReader } from './reader.ts'
+
+const RenderModeSchema = Schema.Literals(['auto', 'browser'])
 
 const InputSchema = Schema.Struct({
   url: Schema.optionalKey(Schema.String),
   continuation: Schema.optionalKey(Schema.String),
   maxChars: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
+  render: Schema.optionalKey(RenderModeSchema),
 })
 type ReadUrlInput = typeof InputSchema.Type
 
@@ -23,6 +26,8 @@ const inputDescriptions: { readonly [Field in keyof ReadUrlInput]-?: string } = 
   url: 'Absolute http(s) URL. Omit with continuation.',
   continuation: 'Token from a prior result. Read more of the same saved text without refetching.',
   maxChars: 'Chars per part (default 16000; 1000–120000).',
+  render:
+    'auto (default): try HTTP first and escalate to Chrome if needed. browser: open directly in your signed-in Chrome (use for JS apps, X, or login walls).',
 }
 
 const describe = (
@@ -64,7 +69,6 @@ export const ReadUrlResultSchema = Schema.Struct({
   complete: Schema.Boolean,
   continuation: Schema.optionalKey(Schema.String),
   links: Schema.Array(DocumentLink),
-  suggestions: Schema.Array(DocumentLink),
   limitations: Schema.Array(Schema.String),
   error: Schema.optionalKey(Schema.String),
 })
@@ -87,7 +91,6 @@ const resultDescriptions: Partial<Record<keyof ReadUrlResult, string>> = {
   totalChars: 'Total chars in saved text.',
   complete: 'True for the last part if nothing was cut.',
   continuation: 'Token for the next part.',
-  suggestions: 'Other pages to try, such as llms.txt.',
   limitations: 'Size limits, HTTP errors, blocked requests or Chrome notes.',
 }
 
@@ -96,8 +99,8 @@ export const readUrlOutputSchema = describe(
   resultDescriptions
 )
 
-const RETURNED_LINKS = 200
-const LINKS_IN_TEXT = 40
+const RETURNED_LINKS = 50
+const LINKS_IN_TEXT = 20
 
 export const toResult = (outcome: ReadOutcome): ReadUrlResult => {
   if (outcome.kind === 'failed')
@@ -109,7 +112,6 @@ export const toResult = (outcome: ReadOutcome): ReadUrlResult => {
       totalChars: 0,
       complete: false,
       links: [],
-      suggestions: [],
       limitations: outcome.limitations,
       error: outcome.error,
     }
@@ -130,7 +132,6 @@ export const toResult = (outcome: ReadOutcome): ReadUrlResult => {
     complete,
     ...(slice.continuation === undefined ? {} : { continuation: slice.continuation }),
     links: document.links.slice(0, RETURNED_LINKS).map(({ text, url }) => ({ text, url })),
-    suggestions: document.suggestions,
     limitations: document.limitations,
   }
 }
@@ -178,12 +179,6 @@ export const toText = (outcome: ReadOutcome, result: ReadUrlResult): string => {
         `Links (${links.length} of ${slice.document.links.length}):`,
         ...links.map(link => (link.text === '' ? `- ${link.url}` : `- ${link.text}: ${link.url}`))
       )
-    if (result.suggestions.length > 0)
-      parts.push(
-        '',
-        'Suggestions:',
-        ...result.suggestions.map(link => `- ${link.text}: ${link.url}`)
-      )
   }
   return parts.join('\n')
 }
@@ -191,7 +186,7 @@ export const toText = (outcome: ReadOutcome, result: ReadUrlResult): string => {
 const decodeInput = Schema.decodeUnknownEffect(InputSchema)
 
 export const READ_URL_DESCRIPTION =
-  'Read a public documentation page and return text with sources. Prefer Markdown from the site, or extract HTML locally. If needed, use Chrome with a separate copy of your signed-in Chrome profile. Pass continuation to read more saved text in this conversation without refetching. Indexes such as llms.txt are suggestions, not substitutes. Public http(s) only; private addresses, URLs with credentials and unsafe redirects are blocked.'
+  'Read a web page and return text with sources. Tries HTTP/Markdown first and escalates to your signed-in Chrome when needed; pass render: "browser" to open directly in Chrome for JS apps, X, or login walls. Pass continuation to read more saved text in this conversation without refetching. Public http(s) only; localhost, private IP literals, URLs with credentials and unsafe redirects are blocked.'
 
 const makeReadUrlTool = (reader: WebReader): ToolDefinition => ({
   name: READ_URL_TOOL,

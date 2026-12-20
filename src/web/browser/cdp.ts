@@ -207,18 +207,13 @@ export interface PausedRequest {
   readonly url: string
 }
 
-export interface AttachedEvent {
-  readonly sessionId: string
-  readonly waitingForDebugger: boolean
-  readonly targetId: string
-  readonly targetType: string
-}
-
 export interface PageSnapshot {
   readonly url: string
   readonly title: string
   readonly html: string
   readonly truncated: boolean
+  readonly textLength: number
+  readonly hasScripts: boolean
 }
 
 const protocolError = (detail: string): BrowserError =>
@@ -258,7 +253,9 @@ const parsePageSnapshot = (value: unknown): PageSnapshot | undefined => {
     typeof value.url !== 'string' ||
     typeof value.title !== 'string' ||
     typeof value.html !== 'string' ||
-    typeof value.truncated !== 'boolean'
+    typeof value.truncated !== 'boolean' ||
+    !isFiniteNumber(value.textLength) ||
+    typeof value.hasScripts !== 'boolean'
   )
     return undefined
   return {
@@ -266,6 +263,8 @@ const parsePageSnapshot = (value: unknown): PageSnapshot | undefined => {
     title: value.title,
     html: value.html,
     truncated: value.truncated,
+    textLength: value.textLength,
+    hasScripts: value.hasScripts,
   }
 }
 
@@ -284,24 +283,6 @@ export const parsePausedRequest = (value: unknown): PausedRequest | undefined =>
   if (frameId !== undefined && typeof frameId !== 'string') return undefined
   if (resourceType !== undefined && typeof resourceType !== 'string') return undefined
   return { requestId: value.requestId, frameId, resourceType, url: value.request.url }
-}
-
-export const parseAttachedEvent = (value: unknown): AttachedEvent | undefined => {
-  if (
-    !isRecord(value) ||
-    typeof value.sessionId !== 'string' ||
-    typeof value.waitingForDebugger !== 'boolean' ||
-    !isRecord(value.targetInfo) ||
-    typeof value.targetInfo.targetId !== 'string' ||
-    typeof value.targetInfo.type !== 'string'
-  )
-    return undefined
-  return {
-    sessionId: value.sessionId,
-    waitingForDebugger: value.waitingForDebugger,
-    targetId: value.targetInfo.targetId,
-    targetType: value.targetInfo.type,
-  }
 }
 
 export const parseStringField = (value: unknown, key: string): string | undefined => {
@@ -331,22 +312,19 @@ const MAX_TITLE_CHARS = 4096
 const MAX_URL_CHARS = 32 * 1024
 
 export const snapshotScript = (maxHtmlChars: number): string =>
-  `(() => { const html = document.documentElement ? document.documentElement.outerHTML : ""; return { url: location.href.slice(0, ${MAX_URL_CHARS}), title: document.title.slice(0, ${MAX_TITLE_CHARS}), html: html.slice(0, ${maxHtmlChars}), truncated: html.length > ${maxHtmlChars} } })()`
-
-export const staticSnapshotScript = (maxHtmlChars: number): string =>
-  `(() => { if (document.scripts.length > 0 || window.frames.length > 0 || document.querySelector('script, meta[http-equiv="refresh" i]') !== null || document.body?.hasAttribute('onload') === true) return null; const html = document.documentElement ? document.documentElement.outerHTML : ""; return { url: location.href.slice(0, ${MAX_URL_CHARS}), title: document.title.slice(0, ${MAX_TITLE_CHARS}), html: html.slice(0, ${maxHtmlChars}), truncated: html.length > ${maxHtmlChars} } })()`
+  `(() => { const html = document.documentElement ? document.documentElement.outerHTML : ""; const textLength = document.body ? document.body.innerText.trim().length : 0; return { url: location.href.slice(0, ${MAX_URL_CHARS}), title: document.title.slice(0, ${MAX_TITLE_CHARS}), html: html.slice(0, ${maxHtmlChars}), truncated: html.length > ${maxHtmlChars}, textLength, hasScripts: document.scripts.length > 0 } })()`
 
 const disabledConstructor = (name: string): string =>
   `Object.defineProperty(globalThis, ${JSON.stringify(name)}, { configurable: false, writable: false, value: function ${name}() { throw new DOMException(${JSON.stringify(`${name} is disabled in browser reads`)}, "SecurityError") } })`
 
-export const DISABLED_WORKER_CHANNELS_SCRIPT = ['WebSocket', 'RTCPeerConnection', 'WebTransport']
-  .map(disabledConstructor)
-  .join(';')
-
 export const DISABLED_PAGE_CHANNELS_SCRIPT = [
-  DISABLED_WORKER_CHANNELS_SCRIPT,
-  disabledConstructor('webkitRTCPeerConnection'),
-  disabledConstructor('SharedWorker'),
+  ...[
+    'WebSocket',
+    'RTCPeerConnection',
+    'WebTransport',
+    'webkitRTCPeerConnection',
+    'SharedWorker',
+  ].map(disabledConstructor),
   'Object.defineProperty(Navigator.prototype, "serviceWorker", { configurable: false, get() { return undefined } })',
 ].join(';')
 
@@ -356,5 +334,4 @@ export const NETWORK_ENABLE_PARAMS = {
   maxResourceBufferSize: 0,
   maxPostDataSize: 0,
 }
-export const WORKER_TARGETS = new Set(['worker', 'shared_worker', 'service_worker'])
 export const SKIPPED_RESOURCE_TYPES = new Set(['Font', 'Image', 'Media', 'Manifest', 'Ping'])

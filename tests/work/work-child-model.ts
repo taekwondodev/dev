@@ -6,7 +6,7 @@ import * as Predicate from 'effect/Predicate'
 import * as Schema from 'effect/Schema'
 import { errorText } from '../../src/core/error-text.ts'
 import { ChildError, type AgentHost } from '../../src/work/pi-child.ts'
-import { WebNetworkError } from '../../src/web/network.ts'
+import { makeFixtureFetch } from '../web/chrome-fixture.ts'
 import {
   declaredDescriptions,
   declaredToolNames,
@@ -202,14 +202,6 @@ export const scriptedModelRuntime: NonNullable<AgentHost['createModelRuntime']> 
 export const makeScriptedAgentHost = (overrides: Partial<AgentHost> = {}): AgentHost => ({
   createModelRuntime: scriptedModelRuntime,
   installationPath: request => dirname(request.authorityRoot),
-  resolveAddress: host =>
-    host.endsWith('.fixture.invalid')
-      ? Effect.succeed('127.0.0.1')
-      : Effect.fail(
-          new WebNetworkError({
-            reason: 'destination',
-            message: `${host} refused by the child fixture resolver`,
-          })
-        ),
+  fetch: makeFixtureFetch(),
   ...overrides,
 })

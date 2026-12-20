@@ -31,7 +31,6 @@ import {
   parseArgs,
   printDiagnostics,
   printHelp,
-  runBrowserSubcommand,
   runWorkspaceSubcommand,
   saveProfilePreference,
   taskUsageRefusal,
@@ -113,9 +112,6 @@ const run = Effect.fnUntraced(function* (
     options.task?.id === undefined || taskWorkspaceCommand === undefined
       ? undefined
       : yield* taskWorkspaceCommand.exactId(options.task.id, 'Task')
-
-  if (options.browserArgs !== undefined)
-    return yield* runBrowserSubcommand({ ...options, browserArgs: options.browserArgs })
 
   const gitCache = createGitInspectionCache()
   const authorityRoot = dependencies.coordination?.namespacePath
@@ -312,7 +308,7 @@ const run = Effect.fnUntraced(function* (
   const readerScope = yield* Effect.acquireRelease(Scope.make(), scope =>
     Scope.close(scope, Exit.void)
   )
-  const webReader = yield* makeLazyWebReader(dataHome, readerScope)
+  const { webReader, webRenderer } = yield* makeLazyWebReader(dataHome, readerScope)
   const workspaceLifecycle = isNonGitSession ? undefined : yield* prepareLifecycle
   const { attachment, prefetchedModelRuntime, sessionModules } = yield* Effect.all(
     {
@@ -483,6 +479,7 @@ const run = Effect.fnUntraced(function* (
       guard,
       ...hostParts,
       webReader,
+      webRenderer,
       terminalModule,
       programStatus,
       ...(updateCheck.pending === undefined

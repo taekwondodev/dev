@@ -1,6 +1,5 @@
 export { WEB_EXTENSION } from '../core/integrated-tools.ts'
 export { createWebExtension } from './extension.ts'
-export type { BrowserProfileStatus } from './profile.ts'
-export type { AddressResolver } from './network.ts'
+export type { WebFetch } from './network.ts'
 export type { WebReader } from './reader.ts'
 export type { SessionRenderer, SessionRendererOptions } from './session-renderer.ts'

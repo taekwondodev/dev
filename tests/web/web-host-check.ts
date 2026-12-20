@@ -14,7 +14,12 @@ import { makeWebReader } from '../../src/web/reader.ts'
 import { makeSessionRenderer } from '../../src/web/session-renderer.ts'
 import { ReadUrlResultSchema } from '../../src/web/extension.ts'
 import { CHROME_EXECUTABLES, findChrome } from '../../src/web/profile.ts'
-import { assertCopyReleased, chromeRunningOn, makeChromeSource } from './chrome-fixture.ts'
+import {
+  assertCopyReleased,
+  chromeRunningOn,
+  makeChromeSource,
+  makeFixtureFetch,
+} from './chrome-fixture.ts'
 import {
   loadInstalledPi,
   makeClaims,
@@ -111,17 +116,16 @@ const profile =
 const copyDir = join(dataHome, 'browser', 'user-data')
 mkdirSync(join(fixture, 'authority'), { recursive: true, mode: 0o700 })
 const readerScope = Scope.makeUnsafe()
-const resolveFixture = () => Effect.succeed('127.0.0.1')
+const fixtureFetch = makeFixtureFetch()
 const webReader = await Effect.runPromise(
   Scope.provide(readerScope)(
     Effect.flatMap(
       makeSessionRenderer({
         dataHome,
         profile,
-        resolveAddress: resolveFixture,
         chromeArguments: ['--host-resolver-rules=MAP *.fixture.invalid 127.0.0.1'],
       }),
-      renderer => makeWebReader({ renderer, resolveAddress: resolveFixture })
+      renderer => makeWebReader({ renderer, fetch: fixtureFetch })
     )
   )
 )

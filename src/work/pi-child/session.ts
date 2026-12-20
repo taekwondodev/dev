@@ -31,8 +31,9 @@ import {
 import {
   createWebExtension,
   WEB_EXTENSION,
-  type AddressResolver,
+  type SessionRenderer,
   type SessionRendererOptions,
+  type WebFetch,
   type WebReader,
 } from '../../web/index.ts'
 import { makeNativeWrites } from '../../workspace/native-write.ts'
@@ -91,7 +92,8 @@ export interface AgentHost {
     readonly createCodemodeExtension: typeof createCodemodeExtension
     readonly codemodeOutputLimit: Pi.ExtensionFactory
   }
-  readonly resolveAddress?: AddressResolver
+  readonly fetch?: WebFetch
+  readonly webRenderer?: SessionRenderer
   readonly browserOptions?: Omit<SessionRendererOptions, 'dataHome'>
   readonly createModelRuntime?: (
     pi: LoadedPiInfo,
@@ -344,8 +346,9 @@ const loadPiOnce = (
 
 const makeLazyChildWebReader = Effect.fnUntraced(function* (options: {
   readonly dataHome: string
+  readonly webRenderer?: SessionRenderer
   readonly browserOptions?: Omit<SessionRendererOptions, 'dataHome'>
-  readonly resolveAddress?: AddressResolver
+  readonly fetch?: WebFetch
   readonly readerScope: Scope.Scope
 }): Effect.fn.Return<WebReader> {
   let used = false
@@ -359,33 +362,37 @@ const makeLazyChildWebReader = Effect.fnUntraced(function* (options: {
         makeSessionRenderer({
           ...options.browserOptions,
           dataHome: options.dataHome,
-          ...(options.resolveAddress === undefined
-            ? {}
-            : { resolveAddress: options.resolveAddress }),
         })
       )
     })
   )
+  const shared = options.browserOptions === undefined ? options.webRenderer : undefined
   const reader = yield* Effect.cached(
     Effect.gen(function* () {
       const { makeWebReader } = yield* Effect.promise(() => import('../../web/reader.ts'))
       return yield* Scope.provide(options.readerScope)(
         makeWebReader({
-          renderer: {
-            render: (url, maxHtmlChars) =>
-              Effect.suspend(() => {
-                browserUsed = true
-                return Effect.flatMap(browserRenderer, active => active.render(url, maxHtmlChars))
-              }),
-            endSession: Effect.suspend(() =>
-              browserUsed
-                ? Effect.flatMap(browserRenderer, active => active.endSession)
-                : Effect.void
-            ),
-          },
-          ...(options.resolveAddress === undefined
-            ? {}
-            : { resolveAddress: options.resolveAddress }),
+          renderer:
+            shared === undefined
+              ? {
+                  render: (url, maxHtmlChars) =>
+                    Effect.suspend(() => {
+                      browserUsed = true
+                      return Effect.flatMap(browserRenderer, active =>
+                        active.render(url, maxHtmlChars)
+                      )
+                    }),
+                  endSession: Effect.suspend(() =>
+                    browserUsed
+                      ? Effect.flatMap(browserRenderer, active => active.endSession)
+                      : Effect.void
+                  ),
+                }
+              : {
+                  render: (url, maxHtmlChars) => shared.render(url, maxHtmlChars),
+                  endSession: Effect.void,
+                },
+          ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
         })
       )
     })
@@ -480,8 +487,9 @@ export const acquireSession = Effect.fn('acquireSession')(function* (
       codemodeOutputLimit: resolveCodemodeOutputLimit(),
       webReader: makeLazyChildWebReader({
         dataHome: request.dataHome,
+        ...(host?.webRenderer === undefined ? {} : { webRenderer: host.webRenderer }),
         ...(host?.browserOptions === undefined ? {} : { browserOptions: host.browserOptions }),
-        ...(host?.resolveAddress === undefined ? {} : { resolveAddress: host.resolveAddress }),
+        ...(host?.fetch === undefined ? {} : { fetch: host.fetch }),
         readerScope,
       }),
     },
