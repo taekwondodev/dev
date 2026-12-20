@@ -120,6 +120,8 @@ export const runCli = async (argv: readonly string[]): Promise<void> => {
       if (code !== 'ERR_MODULE_NOT_FOUND' || url !== bundledUrl) throw cause
     }
   }
-  runtime ??= (await import('./runtime.ts')) as { readonly main: () => void }
+  runtime ??= (await import(
+    pathToFileURL(join(installationRoot, 'src', 'launcher', 'runtime.ts')).href
+  )) as { readonly main: () => void }
   runtime.main()
 }

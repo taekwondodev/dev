@@ -171,7 +171,7 @@ const DOMAIN_PUBLIC_SURFACES = new Map<string, ReadonlySet<string>>([
   ],
 ])
 const DOMAIN_BOUNDARY_EXCEPTIONS = new Map<string, ReadonlySet<string>>([
-  ['src/launcher.ts', new Set(['src/launcher/cli.ts'])],
+  ['src/launcher.mjs', new Set(['src/launcher/cli.ts'])],
 ])
 const srcDomain = (rel: string): string | undefined => {
   if (!rel.startsWith('src/')) return undefined

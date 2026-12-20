@@ -9,6 +9,7 @@ const SPLIT_STANDALONE_ENTRIES = [
   ['cleanup-runtime', 'cr'],
 ] as const satisfies readonly (readonly [RuntimeEntryName, string])[]
 const FLAT_STANDALONE_ENTRY_NAMES = [
+  'launcher-cli',
   'web-extract-worker',
   'web-profile-worker',
 ] as const satisfies readonly RuntimeEntryName[]

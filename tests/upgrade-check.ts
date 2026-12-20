@@ -649,7 +649,7 @@ globalThis.fetch = async (input, init) => {
     'update runs pi update --all once, last'
   )
   writeFileSync(piCalls, '')
-  const devUpdate = spawnSync(process.execPath, [join(checkout, 'src', 'launcher.ts'), 'update'], {
+  const devUpdate = spawnSync(process.execPath, [join(checkout, 'src', 'launcher.mjs'), 'update'], {
     cwd: sandbox,
     encoding: 'utf8',
     env: {

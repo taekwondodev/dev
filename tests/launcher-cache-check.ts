@@ -77,14 +77,19 @@ try {
             assert.ok(specifier !== 'linkedom' && specifier !== '@mozilla/readability', 'launcher startup must not load the HTML libraries');
             assert.ok(specifier !== 'node:http' && specifier !== 'node:https', 'launcher startup must not load the HTTP client');
             assert.ok(specifier !== 'node:readline' && specifier !== 'node:sqlite', 'launcher startup must defer readline and sqlite until needed');
+            const resolved = nextResolve(specifier, context);
+            if (process.env.DEV_NO_DIST !== '1') {
+              assert.ok(!resolved.url.endsWith('.ts'), 'dist launcher startup must not strip TypeScript: ' + resolved.url);
+            }
             if (
               specifier === './runtime.ts' ||
+              specifier.endsWith('/src/launcher/runtime.ts') ||
               specifier.endsWith('/launcher-runtime.mjs')
             ) {
               sawRuntime = true;
               assert.equal(process.env.DEV_CODING_AGENT, 'true', 'launcher sets its identity before loading the runtime');
             }
-            return nextResolve(specifier, context);
+            return resolved;
           },
         });
         process.on('exit', () => {
@@ -96,7 +101,7 @@ try {
         [
           '--import',
           `data:text/javascript,${encodeURIComponent(preload)}`,
-          'src/launcher.ts',
+          'src/launcher.mjs',
           ...args,
         ],
         {
@@ -115,14 +120,14 @@ try {
       assert.match(result.stdout, /Usage: dev \[options\]/)
     }
   }
-  const fastEmptyProfiles = spawnSync(process.execPath, ['src/launcher.ts', '--help'], {
+  const fastEmptyProfiles = spawnSync(process.execPath, ['src/launcher.mjs', '--help'], {
     encoding: 'utf8',
     env: { ...process.env, DEV_PROFILES: '' },
     timeout: 30_000,
   })
   const runtimeEmptyProfiles = spawnSync(
     process.execPath,
-    ['src/launcher.ts', '--cwd', '.', '--help'],
+    ['src/launcher.mjs', '--cwd', '.', '--help'],
     {
       encoding: 'utf8',
       env: { ...process.env, DEV_PROFILES: '' },
@@ -357,9 +362,14 @@ try {
   } finally {
     if (exclusiveHold.ok) addon.flockRelease(exclusiveHold.fd)
   }
+  assert.ok(
+    existsSync(distEntryPath('launcher-cli', isolatedRoot)),
+    'buildDistBundle built the launcher CLI bundle'
+  )
   const cliFixture = join(sandbox, 'cli-fallback')
   mkdirSync(join(cliFixture, 'src', 'launcher'), { recursive: true })
   mkdirSync(join(cliFixture, 'src', 'core'), { recursive: true })
+  cpSync(join(repoRoot, 'src', 'launcher.mjs'), join(cliFixture, 'src', 'launcher.mjs'))
   cpSync(join(repoRoot, 'src', 'launcher', 'cli.ts'), join(cliFixture, 'src', 'launcher', 'cli.ts'))
   cpSync(
     join(repoRoot, 'src', 'core', 'dist-bundle.ts'),
@@ -424,6 +434,57 @@ try {
     'broken .dev/dist/launcher-runtime.mjs with missing chunk fails instead of falling back'
   )
   assert.match(brokenChunkRun.stderr, /missing-chunk\.mjs/)
+
+  writeFileSync(
+    join(cliFixture, '.dev', 'dist', 'launcher-runtime.mjs'),
+    "export const main = () => { process.stdout.write('BUNDLED_RUNTIME\\n') }\n"
+  )
+  const runEntryFixture = (env: NodeJS.ProcessEnv = {}) =>
+    spawnSync(process.execPath, [join(cliFixture, 'src', 'launcher.mjs'), '--cwd', '.'], {
+      encoding: 'utf8',
+      env: { ...process.env, DEV_NO_DIST: undefined, ...env },
+      timeout: 15_000,
+    })
+
+  const entryFallbackRun = runEntryFixture()
+  assert.equal(entryFallbackRun.status, 0, entryFallbackRun.stderr)
+  assert.equal(
+    entryFallbackRun.stdout.trim(),
+    'BUNDLED_RUNTIME',
+    'missing .dev/dist/launcher-cli.mjs falls back to ./launcher/cli.ts'
+  )
+
+  writeFileSync(
+    join(cliFixture, '.dev', 'dist', 'launcher-cli.mjs'),
+    "export const runCli = () => { process.stdout.write('BUNDLED_CLI\\n') }\n"
+  )
+  const entryBundledRun = runEntryFixture()
+  assert.equal(entryBundledRun.status, 0, entryBundledRun.stderr)
+  assert.equal(
+    entryBundledRun.stdout.trim(),
+    'BUNDLED_CLI',
+    'normal launch loads fixed .dev/dist/launcher-cli.mjs'
+  )
+
+  const entryNoDistRun = runEntryFixture({ DEV_NO_DIST: '1' })
+  assert.equal(entryNoDistRun.status, 0, entryNoDistRun.stderr)
+  assert.equal(
+    entryNoDistRun.stdout.trim(),
+    'SOURCE_RUNTIME',
+    'DEV_NO_DIST=1 bypasses .dev/dist/launcher-cli.mjs and loads source CLI + runtime'
+  )
+
+  writeFileSync(
+    join(cliFixture, '.dev', 'dist', 'launcher-cli.mjs'),
+    "import './missing-cli-chunk.mjs'\nexport const runCli = () => {}\n"
+  )
+  const entryBrokenRun = runEntryFixture()
+  assert.notEqual(
+    entryBrokenRun.status,
+    0,
+    'broken .dev/dist/launcher-cli.mjs with missing chunk fails instead of falling back'
+  )
+  assert.match(entryBrokenRun.stderr, /missing-cli-chunk\.mjs/)
   for (const [webModule, forbidden] of [
     [
       './src/web/reader.ts',

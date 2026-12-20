@@ -165,10 +165,14 @@ const run = Effect.fnUntraced(function* (
     profileState: { selection, prefetchedLaunch },
     pi,
     sessionsPath,
+    prefetchedSessionModules,
   } = yield* Effect.all(
     {
       lifecycle: shouldPrefetchLifecycle ? Effect.asVoid(prepareLifecycle) : Effect.void,
       leasePrepare: options.diagnostics ? Effect.void : Effect.ignore(lease.prepare),
+      prefetchedSessionModules: options.diagnostics
+        ? Effect.undefined
+        : fromPromise('Cannot load session runtime modules', () => import('./session-modules.ts')),
       profileState: Effect.gen(function* () {
         const resolvedSelection = yield* resolveSelection({
           cwd: launchCwd,
@@ -327,10 +331,10 @@ const run = Effect.fnUntraced(function* (
           api.ModelRuntime.create({ authPath: globalPiAuthPath() })
         )
       ),
-      sessionModules: fromPromise(
-        'Cannot load session runtime modules',
-        () => import('./session-modules.ts')
-      ),
+      sessionModules:
+        prefetchedSessionModules === undefined
+          ? fromPromise('Cannot load session runtime modules', () => import('./session-modules.ts'))
+          : Effect.succeed(prefetchedSessionModules),
     },
     { concurrency: 'unbounded' }
   )

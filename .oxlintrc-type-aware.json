@@ -1,5 +1,6 @@
 {
   "options": { "typeAware": true },
+  "ignorePatterns": ["src/launcher.mjs"],
   "plugins": ["typescript"],
   "categories": { "correctness": "off" },
   "rules": {

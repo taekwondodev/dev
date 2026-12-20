@@ -11,6 +11,7 @@ export const runningFromDist = basename(currentDir) === 'dist' && basename(paren
 export const INSTALLATION_ROOT = grandParentDir
 
 export const RUNTIME_ENTRIES = {
+  'launcher-cli': 'launcher/cli.ts',
   'launcher-runtime': 'launcher/runtime.ts',
   'workspace-worker': 'workspace/worker.ts',
   'cleanup-runtime': 'launcher/cleanup-runtime.ts',

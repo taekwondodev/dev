@@ -178,14 +178,18 @@ try {
     'hooks are disabled before the Git subcommand'
   )
 
-  const misplacedUpdate = spawnSync(process.execPath, ['src/launcher.ts', '--cwd', '.', 'update'], {
-    encoding: 'utf8',
-    timeout: 30_000,
-  })
+  const misplacedUpdate = spawnSync(
+    process.execPath,
+    ['src/launcher.mjs', '--cwd', '.', 'update'],
+    {
+      encoding: 'utf8',
+      timeout: 30_000,
+    }
+  )
   assert.notEqual(misplacedUpdate.status, 0)
   assert.match(misplacedUpdate.stderr, /update acts on the dev installation/)
 
-  const help = spawnSync(process.execPath, ['src/launcher.ts', '--help'], {
+  const help = spawnSync(process.execPath, ['src/launcher.mjs', '--help'], {
     encoding: 'utf8',
     timeout: 30_000,
   })
