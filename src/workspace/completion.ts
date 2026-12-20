@@ -16,29 +16,21 @@ export type Proof =
   | { readonly kind: 'no'; readonly reason: string }
   | { readonly kind: 'unknown'; readonly reason: string }
 
-export type PullRequestSeed = 'head' | 'base' | 'sibling' | 'override'
-
-export interface PullRequestFact {
-  readonly label: string
-  readonly seeds: readonly PullRequestSeed[]
-  readonly containsHead: Proof
-  readonly descendsFromBase: Proof
-}
-
 export interface IntegrationFacts {
   readonly headInTip: Proof
-  readonly pullRequests: readonly PullRequestFact[]
-  readonly rejected: readonly string[]
-  readonly unknown: readonly string[]
 }
 
 export const DO_NOT_RETRY = instruction('Do not retry it.')
 
 export const clear = (taskId: string): NextAction =>
   releaseNext(taskId, 'Release it only if the task is no longer needed.')
+
 const DELIVER = [
-  instruction('Merge the PR or land its commits for cleanup. Only the user can release it.'),
+  instruction(
+    'Land the commits into the destination branch for cleanup. Only the user can release it.'
+  ),
 ]
+
 export const RETAINED: Record<
   RetainedReason,
   {
@@ -73,7 +65,7 @@ export const RETAINED: Record<
     sweep: 'retained',
     actions: taskId => [
       instruction(
-        'Check the destination branch and Git history. Use the `set-target` action of the `workspace` tool if needed. Dev never fetches or uploads.'
+        'Fetch or update the local destination branch, or release the task manually. Dev never fetches or uploads.'
       ),
       clear(taskId),
     ],
@@ -83,9 +75,6 @@ export const RETAINED: Record<
 
 export const integrationUnknown = (reason: string): IntegrationFacts => ({
   headInTip: { kind: 'unknown', reason },
-  pullRequests: [],
-  rejected: [],
-  unknown: [reason],
 })
 
 export interface Residue {
@@ -128,51 +117,6 @@ const isClean = (residue: Residue): boolean => residue.tracked === 0 && residue.
 export const needsIntegration = (residue: Residue, ownCommits: boolean | undefined): boolean =>
   !isClean(residue) || ownCommits !== false
 
-type Relation = (pullRequest: PullRequestFact) => Proof
-
-const unknownReason = (proof: Proof): readonly string[] =>
-  proof.kind === 'unknown' ? [proof.reason] : []
-
-const delivery = (
-  integration: IntegrationFacts,
-  relation: Relation
-): {
-  readonly proven?: PullRequestFact
-  readonly unknown: readonly string[]
-} => {
-  let unknown: string[] | undefined
-  for (const pullRequest of integration.pullRequests) {
-    const proof = relation(pullRequest)
-    if (proof.kind === 'yes') return { proven: pullRequest, unknown: [] }
-    if (proof.kind === 'unknown') {
-      unknown ??= [...integration.unknown]
-      unknown.push(`${pullRequest.label}: ${proof.reason}`)
-    }
-  }
-  return { unknown: unknown ?? integration.unknown }
-}
-
-const refutations = (integration: IntegrationFacts, relation: Relation): readonly string[] => [
-  ...integration.rejected,
-  ...integration.pullRequests.flatMap(pullRequest => {
-    const proof = relation(pullRequest)
-    return proof.kind === 'no' ? [`${pullRequest.label}: ${proof.reason}`] : []
-  }),
-]
-
-const seedText = (seeds: readonly PullRequestSeed[]): string =>
-  seeds
-    .map(
-      seed =>
-        ({
-          override: 'the saved PR number',
-          head: 'HEAD',
-          base: 'the starting commit',
-          sibling: 'another checkout of this task',
-        })[seed]
-    )
-    .join(', ')
-
 export const decideCompletion = (facts: CompletionFacts): CompletionVerdict => {
   const role = roleOf(facts)
   const retain = (retained: RetainedReason, reason: string): CompletionVerdict => ({
@@ -188,13 +132,6 @@ export const decideCompletion = (facts: CompletionFacts): CompletionVerdict => {
     reason,
   })
   const { integration } = facts
-  const undecided = (unknown: readonly string[], refuted: readonly string[], what: string) =>
-    unknown.length > 0
-      ? retain('integration-unknown', `${what} cannot be proven yet: ${unknown.join('; ')}`)
-      : retain(
-          'not-integrated',
-          `${what} is not proven${refuted.length > 0 ? `: ${refuted.join('; ')}` : ''}`
-        )
 
   if (facts.identity === 'unverifiable')
     return retain('identity-unverifiable', 'The checkout identity cannot be verified.')
@@ -240,6 +177,7 @@ export const decideCompletion = (facts: CompletionFacts): CompletionVerdict => {
     )
   if (facts.residue === undefined)
     return retain('residue-unreadable', 'The worktree contents could not be read.')
+
   const clean = isClean(facts.residue)
   if (
     !needsIntegration(facts.residue, facts.ownCommits) ||
@@ -259,39 +197,21 @@ export const decideCompletion = (facts: CompletionFacts): CompletionVerdict => {
     if (facts.ownCommits === undefined)
       return retain('integration-unknown', 'Could not verify commits after the starting commit.')
     const { tracked, untracked } = facts.residue
-    const delivered = (verdict: CompletionVerdict): CompletionVerdict =>
-      tracked + untracked === 0
-        ? verdict
+    if (integration.headInTip.kind === 'yes')
+      return tracked + untracked === 0
+        ? finish('branch-in-target', integration.headInTip.reason)
         : retain(
             'not-integrated',
-            `The branch HEAD is delivered, but ${tracked} uncommitted tracked change(s) and ${untracked} untracked file(s) are not.`
+            `The branch HEAD is in the destination branch, but ${tracked} uncommitted tracked change(s) and ${untracked} untracked file(s) are not.`
           )
-    const merged = delivery(integration, pullRequest => pullRequest.containsHead)
-    if (merged.proven !== undefined)
-      return delivered(finish('branch-merged', merged.proven.containsHead.reason))
-    if (integration.headInTip.kind === 'yes')
-      return delivered(finish('branch-in-target', integration.headInTip.reason))
-    return undecided(
-      [...merged.unknown, ...unknownReason(integration.headInTip)],
-      [
-        ...(integration.headInTip.kind === 'no' ? [integration.headInTip.reason] : []),
-        ...refutations(integration, pullRequest => pullRequest.containsHead),
-      ],
-      'Delivery of the branch HEAD'
-    )
-  }
-
-  if (role === 'agent') {
-    const delivered = delivery(integration, pullRequest => pullRequest.descendsFromBase)
-    if (delivered.proven !== undefined)
-      return finish(
-        'agent-delivered',
-        `${delivered.proven.label}, found through ${seedText(delivered.proven.seeds)}: ${delivered.proven.descendsFromBase.reason}`
+    if (integration.headInTip.kind === 'unknown')
+      return retain(
+        'integration-unknown',
+        `Delivery of the branch HEAD cannot be confirmed locally: ${integration.headInTip.reason}`
       )
-    return undecided(
-      delivered.unknown,
-      refutations(integration, pullRequest => pullRequest.descendsFromBase),
-      "A task PR merged from this worktree's starting commit"
+    return retain(
+      'not-integrated',
+      `Branch HEAD is not in the destination branch: ${integration.headInTip.reason}`
     )
   }
 
@@ -300,10 +220,14 @@ export const decideCompletion = (facts: CompletionFacts): CompletionVerdict => {
       'integration-unknown',
       `Could not confirm delivery of new commits: ${integration.headInTip.reason}`
     )
-  return retain(
-    'not-integrated',
-    clean
-      ? `New commits are not in the destination branch: ${integration.headInTip.reason}`
+  if (clean)
+    return retain(
+      'not-integrated',
+      `New commits are not in the destination branch: ${integration.headInTip.reason}`
+    )
+  const dirtyReason =
+    role === 'agent'
+      ? 'This delegated worktree still has uncommitted changes or unmerged commits.'
       : 'This detached worktree still has changes or commits to deliver.'
-  )
+  return retain('not-integrated', dirtyReason)
 }

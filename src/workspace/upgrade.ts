@@ -7,7 +7,7 @@ import {
 } from '../core/lock-file.ts'
 import type { WorkspaceAuthority } from './authority.ts'
 import { blocked, requireReview, WorkspaceError, type WorkspaceId } from './domain.ts'
-import { acquireStructureGate, type GateRelease } from './gates.ts'
+import { acquireStructureGate, type GateRelease } from './runtime-coordination.ts'
 import { canonicalGitWorkspace, gitResult, symbolicBranch, type GitWorkspace } from './git.ts'
 import { canonicalPathSlot } from './paths.ts'
 import { lstatIfExists } from './platform.ts'

@@ -1,11 +1,10 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { errorText } from '../../core/error-text.ts'
 import { holdExistingInstallationForRemoval } from '../../core/lock-file.ts'
-import { inDb, taskWorkspaces, type WorkspaceAuthority } from '../authority.ts'
+import { inDb, type WorkspaceAuthority } from '../authority.ts'
 import { RETAINED, roleOf } from '../completion.ts'
 import {
   requireReview,
-  WORKER_REQUEST_TIMEOUT_MS,
   WorkspaceError,
   WorkspaceId,
   type SweepMoment,
@@ -13,14 +12,7 @@ import {
   type SweepReceipt,
   type SweepRow,
 } from '../domain.ts'
-import { createGitObservationCache, type Siblings } from '../evidence.ts'
-import {
-  acquirePathGates,
-  acquireStructureGate,
-  releaseGates,
-  type GateRelease,
-  type PathGates,
-} from '../gates.ts'
+import { createGitObservationCache } from '../evidence/inventory.ts'
 import { removeWorktree } from '../git.ts'
 import { releaseOnceStopped } from '../labels.ts'
 import { isWithin } from '../paths.ts'
@@ -28,7 +20,6 @@ import { now } from '../platform.ts'
 import {
   deleteReservation,
   getReservation,
-  getTask,
   putOperation,
   startedRelease,
   unfinishedAllocations,
@@ -36,15 +27,19 @@ import {
   type ReservationRecord,
 } from '../records.ts'
 import {
+  acquirePathGatesAsync,
+  acquireStructureGateAsync,
+  releaseGates,
+  type GateRelease,
+  type PathGates,
+} from '../runtime-coordination.ts'
+import { rows, textField, transaction } from '../sqlite.ts'
+import {
   assessTaskAtClose,
   assessWorkspaceAsync,
-  prefetchEvidence,
-  taskSiblings,
   type Assessed,
   type AssessmentContext,
-  type EvidenceReaders,
 } from './assessment.ts'
-import { rows, textField, transaction } from '../sqlite.ts'
 import {
   CHECKOUT_FREED_WITHOUT_CHANGES,
   gitWorktreeRemovalText,
@@ -75,7 +70,6 @@ interface SweepAttempt {
 interface SweepState {
   readonly authority: WorkspaceAuthority
   readonly input: SweepInput
-  readonly readers: EvidenceReaders
   readonly context: AssessmentContext
   readonly taskIds: readonly WorkspaceId[]
   readonly hasExistingAuthority: boolean
@@ -84,7 +78,7 @@ interface SweepState {
 }
 
 const SWEEP_BUDGET_MS: Record<SweepMoment, number> = {
-  quit: (WORKER_REQUEST_TIMEOUT_MS * 2) / 3,
+  quit: 40_000,
 }
 
 export const sweepDeadline = (moment: SweepMoment, requestedAt: number): number =>
@@ -140,28 +134,25 @@ const removeFinishedWorktree = (
     }
   }
   if (!after.complete) return unfinished(incompleteRemovalText(detail, after.text))
-  removeEmptyRepositoryDirectory(authority, workspace.repositoryId)
+  const confirmed: ReleaseOperationRecord = {
+    ...started,
+    phase: 'confirmed',
+    result: worktreeRemovedText(detail),
+  }
   try {
     inDb(authority, repo, db =>
       transaction(db, () => {
-        const current = requireCurrentReservation(
-          db,
-          reservation,
-          'while the worktree was being removed'
-        )
+        const current = requireCurrentReservation(db, reservation, 'after worktree removal')
+        markWorkspaceRemoved(db, workspace, confirmed)
         deleteReservation(db, current)
-        markWorkspaceRemoved(db, workspace, {
-          ...started,
-          phase: 'confirmed',
-          result: worktreeRemovedText(detail),
-        })
       })
     )
   } catch (cause) {
     return unfinished(
-      `The worktree was removed, but its records were not updated: ${errorText(cause)}`
+      `Worktree was removed (${detail}), but saving the result failed: ${errorText(cause)}`
     )
   }
+  removeEmptyRepositoryDirectory(authority, repo)
   return {
     outcome: 'removed',
     reason: WORKTREE_AND_GIT_REGISTRATION_REMOVED,
@@ -200,25 +191,15 @@ const attemptUnderGates = async (
   input: SweepInput,
   repo: WorkspaceId,
   workspaceId: WorkspaceId,
-  readers: EvidenceReaders,
-  context: AssessmentContext,
-  siblings: () => Siblings
+  context: AssessmentContext
 ): Promise<SweepAttempt> => {
   const uncachedContext: AssessmentContext = {
     moment: context.moment,
     forSweep: true,
     ...(context.own === undefined ? {} : { own: context.own }),
-    ...(context.sweptSiblings === undefined ? {} : { sweptSiblings: context.sweptSiblings }),
-    ...(context.gitCache === undefined ? {} : { gitCache: context.gitCache.withoutRemotes() }),
+    ...(context.gitCache === undefined ? {} : { gitCache: context.gitCache }),
   }
-  const fresh = await assessWorkspaceAsync(
-    authority,
-    repo,
-    workspaceId,
-    readers,
-    uncachedContext,
-    siblings
-  )
+  const fresh = await assessWorkspaceAsync(authority, repo, workspaceId, uncachedContext)
   if (fresh === undefined)
     return {
       outcome: 'retained',
@@ -263,9 +244,7 @@ const attemptFinished = async (
   authority: WorkspaceAuthority,
   input: SweepInput,
   assessed: Assessed,
-  readers: EvidenceReaders,
-  context: AssessmentContext,
-  siblings: () => Siblings
+  context: AssessmentContext
 ): Promise<SweepAttempt> => {
   const { workspace } = assessed
   const repo = assessed.assessment.repositoryId
@@ -273,8 +252,8 @@ const attemptFinished = async (
   let gates: PathGates | undefined
   try {
     if (workspace.origin === 'managed')
-      structure = acquireStructureGate(authority.paths, workspace, repo)
-    gates = acquirePathGates(authority.paths, workspace.path, 'removal')
+      structure = await acquireStructureGateAsync(authority.paths, workspace, repo)
+    gates = await acquirePathGatesAsync(authority.paths, workspace.path, 'removal')
   } catch (cause) {
     structure?.()
     if (cause instanceof WorkspaceError && cause.outcome === 'blocked')
@@ -285,7 +264,7 @@ const attemptFinished = async (
     throw cause
   }
   try {
-    return await attemptUnderGates(authority, input, repo, workspace.id, readers, context, siblings)
+    return await attemptUnderGates(authority, input, repo, workspace.id, context)
   } finally {
     try {
       releaseGates(gates)
@@ -295,27 +274,23 @@ const attemptFinished = async (
   }
 }
 
-const createSweepState = (
-  authority: WorkspaceAuthority,
-  input: SweepInput,
-  readers: EvidenceReaders
-): SweepState => {
+const createSweepState = (authority: WorkspaceAuthority, input: SweepInput): SweepState => {
   const hasExistingAuthority = authority.existingNamespaceId() !== undefined
   const taskIds = hasExistingAuthority
     ? inDb(authority, input.repositoryId, db =>
-        rows(db, 'SELECT DISTINCT task_id FROM reservations ORDER BY task_id').map(row =>
-          WorkspaceId.make(textField(row, 'task_id'))
-        )
+        rows(
+          db,
+          'SELECT DISTINCT task_id FROM reservations WHERE repository_id=? ORDER BY task_id',
+          input.repositoryId
+        ).map(row => WorkspaceId.make(textField(row, 'task_id')))
       )
     : []
   return {
     authority,
     input,
-    readers,
     context: {
       moment: input.moment,
       forSweep: true,
-      sweptSiblings: new Map(),
       validatedWorkspaces: new Map(),
       conversationPresence: new Map(),
       gitCache: createGitObservationCache(),
@@ -346,13 +321,7 @@ const settleSweepTask = async (
   taskId: WorkspaceId,
   assessed: readonly Assessed[]
 ): Promise<boolean> => {
-  const { authority, input, readers, context } = sweep
-  const siblingsLookup = taskSiblings(
-    authority,
-    taskId,
-    () => taskWorkspaces(authority, taskId),
-    context
-  )
+  const { authority, input, context } = sweep
   for (const entry of assessed.toSorted((left, right) =>
     left.workspace.id.localeCompare(right.workspace.id)
   )) {
@@ -386,9 +355,7 @@ const settleSweepTask = async (
       return true
     }
     try {
-      const result = await attemptFinished(authority, input, entry, readers, context, () =>
-        siblingsLookup.headsFor(assessment.workspaceId)
-      )
+      const result = await attemptFinished(authority, input, entry, context)
       sweep.rows.push({
         ...row,
         outcome: result.outcome,
@@ -417,24 +384,24 @@ const recordUnfinishedAllocations = (sweep: SweepState): void => {
   if (!sweep.hasExistingAuthority) return
   const reason = 'Worktree creation did not finish. Releasing the task removes what Git created.'
   sweep.rows.push(
-    ...inDb(sweep.authority, sweep.input.repositoryId, db => unfinishedAllocations(db)).map(
-      operation => ({
-        kind: 'workspace' as const,
-        taskId: operation.taskId,
-        workspaceId: operation.workspaceId,
-        path: operation.targetPath,
-        origin: 'managed' as const,
-        verdict: {
-          kind: 'retained' as const,
-          role: roleOf({ origin: 'managed', branch: undefined, allocation: operation.reason }),
-          retained: 'transition-unresolved' as const,
-          reason,
-        },
-        outcome: RETAINED['transition-unresolved'].sweep,
+    ...inDb(sweep.authority, sweep.input.repositoryId, db =>
+      unfinishedAllocations(db, undefined, sweep.input.repositoryId)
+    ).map(operation => ({
+      kind: 'workspace' as const,
+      taskId: operation.taskId,
+      workspaceId: operation.workspaceId,
+      path: operation.targetPath,
+      origin: 'managed' as const,
+      verdict: {
+        kind: 'retained' as const,
+        role: roleOf({ origin: 'managed', branch: undefined, allocation: operation.reason }),
+        retained: 'transition-unresolved' as const,
         reason,
-        operationId: operation.id,
-      })
-    )
+      },
+      outcome: RETAINED['transition-unresolved'].sweep,
+      reason,
+      operationId: operation.id,
+    }))
   )
 }
 
@@ -451,16 +418,10 @@ const removeUnreportedOrphanArtifacts = (sweep: SweepState): void => {
 
 export const sweepRepositoryAtClose = async (
   authority: WorkspaceAuthority,
-  input: SweepInput & { readonly moment: 'quit' },
-  readers: EvidenceReaders
+  input: SweepInput & { readonly moment: 'quit' }
 ): Promise<SweepReceipt> => {
-  const sweep = createSweepState(authority, input, readers)
+  const sweep = createSweepState(authority, input)
   try {
-    if (sweep.taskIds.length > 0)
-      inDb(authority, input.repositoryId, db => {
-        for (const taskId of sweep.taskIds)
-          void prefetchEvidence(readers, getTask(db, taskId)?.target)
-      })
     for (const [index, taskId] of sweep.taskIds.entries()) {
       if (now() >= input.deadline) {
         deferRemainingTasks(sweep, index, false)
@@ -468,7 +429,7 @@ export const sweepRepositoryAtClose = async (
       }
       let assessed: readonly Assessed[]
       try {
-        assessed = await assessTaskAtClose(authority, taskId, readers, sweep.context)
+        assessed = await assessTaskAtClose(authority, taskId, sweep.context)
       } catch (cause) {
         sweep.rows.push({
           kind: 'task-failure',

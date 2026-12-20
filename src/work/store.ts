@@ -76,7 +76,9 @@ export interface WorkStoreService {
   readonly close: () => void
 }
 
-export class WorkStore extends Context.Service<WorkStore, WorkStoreService>()('dev/work/WorkStore') {}
+export class WorkStore extends Context.Service<WorkStore, WorkStoreService>()(
+  'dev/work/WorkStore'
+) {}
 
 const toPersistenceError = (cause: unknown): WorkPersistenceError =>
   cause instanceof WorkPersistenceError

@@ -535,10 +535,7 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
         )
         yield* Effect.forkIn(ctx.scope)(settlement.waitForOwnedExit(job))
         yield* Effect.forkIn(ctx.scope)(
-          Effect.raceFirst(
-            watchAgentStall(job),
-            Deferred.await(job.settled).pipe(Effect.asVoid)
-          )
+          Effect.raceFirst(watchAgentStall(job), Deferred.await(job.settled).pipe(Effect.asVoid))
         )
       })
     )

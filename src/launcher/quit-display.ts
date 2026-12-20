@@ -127,6 +127,21 @@ type WorkspaceRow = Extract<SweepRow, { readonly kind: 'workspace' }>
 type ReleaseOffer = 'together' | 'alone' | 'never'
 const OFFER_RANK: Record<ReleaseOffer, number> = { together: 0, alone: 1, never: 2 }
 
+const RETAINED_SUMMARY: Record<RetainedReason, string> = {
+  'identity-unverifiable': 'checkout identity unverifiable',
+  'transition-unresolved': 'switch needs review',
+  'release-review': 'previous cleanup needs review',
+  'use-unknown': 'unresolved session use',
+  'use-abandoned': 'abandoned process',
+  'use-live': 'active session',
+  'directory-missing': 'directory missing',
+  'residue-unreadable': 'unreadable files',
+  'checkout-modified': 'uncommitted changes',
+  'no-commits': 'uncommitted changes',
+  'integration-unknown': 'merge unconfirmed',
+  'not-integrated': 'unmerged changes',
+}
+
 const RETAINED_OFFER: Record<RetainedReason, ReleaseOffer> = {
   'identity-unverifiable': 'together',
   'transition-unresolved': 'together',
@@ -234,8 +249,20 @@ export const formatQuitReceipt = (
 ): string => {
   const offered = new Set(tasksToRelease(receipt).filter(taskId => !excluded.has(taskId)))
   const remaining = remainingRows(receipt)
-  const releaseCommand = (taskId: WorkspaceId): string =>
-    paint(style, 'warn', `dev workspace release ${taskId}`)
+  const taskReason = (taskId: WorkspaceId): string | undefined => {
+    const taskRows = remaining.filter(row => row.taskId === taskId)
+    if (taskRows.length === 0) return undefined
+    const retainedRow = taskRows.find(row => row.verdict.kind === 'retained')
+    if (retainedRow !== undefined && retainedRow.verdict.kind === 'retained')
+      return RETAINED_SUMMARY[retainedRow.verdict.retained]
+    if (taskRows.some(row => row.outcome === 'review-required')) return 'cleanup needs review'
+    return 'still in use or locked'
+  }
+  const releaseCommand = (taskId: WorkspaceId): string => {
+    const command = paint(style, 'warn', `dev workspace release ${taskId}`)
+    const reason = taskReason(taskId)
+    return reason === undefined ? command : `${command}  ${paint(style, 'dim', `(${reason})`)}`
+  }
   const unavailable = uniqueTaskIds(remaining.filter(row => !offered.has(row.taskId)))
   const unassessed = receipt.rows.flatMap(row => {
     switch (row.kind) {

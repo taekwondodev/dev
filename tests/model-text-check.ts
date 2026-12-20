@@ -320,7 +320,7 @@ await claim(
                 rule: 'clean-checkout',
                 reason: 'clean',
               },
-              target: { source: 'override', description: 'main' },
+              target: { source: 'origin-remote', description: 'origin/main' },
               reasons: [],
               residual: [],
               nextActions: [clear('task-1')],

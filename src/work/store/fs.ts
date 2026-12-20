@@ -14,7 +14,13 @@ import {
 import { randomUUID } from 'node:crypto'
 import { join, resolve } from 'node:path'
 import { errorText, hasErrorCode } from '../../core/error-text.ts'
-import { isAttemptId, WorkPersistenceError, type AttemptId, type LogPage, type LogRequest } from '../domain.ts'
+import {
+  isAttemptId,
+  WorkPersistenceError,
+  type AttemptId,
+  type LogPage,
+  type LogRequest,
+} from '../domain.ts'
 
 const errorCode = (cause: unknown): string | undefined =>
   typeof cause === 'object' &&
@@ -213,11 +219,7 @@ const trimTrailingIncomplete = (buffer: Buffer): number => {
   return leadIndex + expected <= buffer.length ? buffer.length : leadIndex
 }
 
-export const readLogFile = (
-  path: string,
-  offset?: number,
-  limit = DEFAULT_LOG_LIMIT
-): LogPage => {
+export const readLogFile = (path: string, offset?: number, limit = DEFAULT_LOG_LIMIT): LogPage => {
   const safeLimit = Math.max(1, Math.floor(limit))
   let fd: number | undefined
   try {
@@ -228,7 +230,9 @@ export const readLogFile = (
     }
     const { size } = info
     const tailMode = offset === undefined
-    const requestedStart = tailMode ? Math.max(0, size - safeLimit) : Math.max(0, Math.floor(offset))
+    const requestedStart = tailMode
+      ? Math.max(0, size - safeLimit)
+      : Math.max(0, Math.floor(offset))
     if (requestedStart >= size) {
       return {
         available: true,

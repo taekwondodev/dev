@@ -4,7 +4,7 @@ import { blocked, requireReview, type WorkspaceGrant, type WorkspaceId } from '.
 import type { GitWorkspace } from '../git.ts'
 import { isWithin } from '../paths.ts'
 import {
-  getBinding,
+  findActiveBindings,
   getTaskReservedWorkspaces,
   getWorkspaceByPath,
   makeWorkspaceRecord,
@@ -50,9 +50,9 @@ export const inDb = <A>(
   authority: WorkspaceAuthority,
   repo: WorkspaceId,
   callback: (db: DatabaseSync) => A,
-  create = false,
+  _create = false,
   git?: GitWorkspace
-): A => authority.inShard(repo, callback, create, git)
+): A => authority.inDb(callback, { id: repo, ...(git === undefined ? {} : { git }) })
 
 export const registerWorkspace = (
   authority: WorkspaceAuthority,
@@ -63,7 +63,7 @@ export const registerWorkspace = (
     blocked(
       `Cannot use the upgrade staging worktree ${git.path} in a dev session. Check out the upgrade branch in a separate worktree instead.`
     )
-  const { record } = inDb(
+  return inDb(
     authority,
     repo,
     db =>
@@ -74,64 +74,30 @@ export const registerWorkspace = (
             requireReview(`Checkout path was replaced: ${existing.path}`)
           if (existing.status !== 'ready')
             requireReview(unfinishedWorktreeCreationText(existing.path))
-          return { record: existing }
+          return existing
         }
         const fresh = makeWorkspaceRecord(repo, git, 'pre-existing')
         putWorkspace(db, fresh)
-        return { record: fresh }
+        return fresh
       }),
     true,
     git
   )
-  authority.ensureWorkspaceIndexed(repo, record.id)
-  return record
 }
 
 export const taskWorkspaces = (
   authority: WorkspaceAuthority,
   taskId: WorkspaceId
-): { repo: WorkspaceId; reservation: ReservationRecord; workspace: WorkspaceRecord }[] => {
-  const result: {
-    repo: WorkspaceId
-    reservation: ReservationRecord
-    workspace: WorkspaceRecord
-  }[] = []
-  const indexed = authority.repositoriesForTask(taskId)
-  const candidates =
-    indexed.length > 0 ? indexed : authority.listRepositories().map(repository => repository.id)
-  for (const repo of candidates) {
-    let found = false
-    inDb(authority, repo, db => {
-      const entries = getTaskReservedWorkspaces(db, taskId)
-      if (entries.length === 0) return
-      found = true
-      for (const { reservation, workspace } of entries)
-        result.push({ repo, reservation, workspace })
-    })
-    if (found && indexed.length === 0) authority.tryEnsureTaskIndexed(repo, taskId)
-  }
-  return result
-}
+): { repo: WorkspaceId; reservation: ReservationRecord; workspace: WorkspaceRecord }[] =>
+  authority.inDb(db => getTaskReservedWorkspaces(db, taskId))
 
 export const findBinding = (
   authority: WorkspaceAuthority,
   key: string
 ): { repo: WorkspaceId; binding: BindingRecord } | undefined => {
-  const indexed = authority.repositoryForBinding(key)
-  if (indexed !== undefined) {
-    const binding = inDb(authority, indexed, db => getBinding(db, key))
-    if (binding !== undefined && binding.superseded !== true) return { repo: indexed, binding }
-  }
-  const matches: { repo: WorkspaceId; binding: BindingRecord }[] = []
-  for (const repository of authority.listRepositories()) {
-    const binding = inDb(authority, repository.id, db => getBinding(db, key))
-    if (binding !== undefined && binding.superseded !== true)
-      matches.push({ repo: repository.id, binding })
-  }
+  const matches = authority.inDb(db => findActiveBindings(db, key))
   if (matches.length > 1) requireReview(`Conversation is active in multiple repositories: ${key}`)
-  const [match] = matches
-  if (match !== undefined) authority.tryIndexBinding(match.repo, key)
-  return match
+  return matches[0]
 }
 
 export const validateWorkspace = (
@@ -154,6 +120,9 @@ export const validateWorkspaceIdentity = (
   observed?: GitWorkspaceIdentity
 ): GitWorkspaceIdentity => {
   const actual = validateWorkspacePathIdentity(workspace, observed)
+  const repository = authority.cachedRepository(workspace.repositoryId)
+  if (repository !== undefined && repository.commonPath !== workspace.commonPath)
+    requireReview(`Saved repository does not match Git: ${workspace.repositoryId}`)
   if (workspace.origin === 'managed') {
     const base = resolve(authority.paths.worktrees, workspace.repositoryId)
     if (!isWithin(base, workspace.path) || workspace.path === base)

@@ -14,10 +14,8 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import {
-  createGitObservationCache,
-  readPreExistingResidueAsync,
-} from '../../src/workspace/evidence.ts'
+import { readPreExistingResidueAsync } from '../../src/workspace/evidence/inventory.ts'
+import { resetIdentityGit } from '../../src/core/git-env.ts'
 import {
   canonicalGitWorkspace,
   checkoutHead,
@@ -25,7 +23,6 @@ import {
   isShallowRepository,
   readDirectHead,
   readDirectHeadCommit,
-  remoteUrl,
   resolveIdentityGit,
   resolveIsolatePlan,
   symbolicBranch,
@@ -282,8 +279,8 @@ try {
       const sessionFile = join(dataHome, 'sessions', 'session.jsonl')
       writeFileSync(sessionFile, '')
       process.env.PATH = `${counted}:${originalPath}`
+      resetIdentityGit()
       const lifecycle = await openLifecycle({ root: join(sandbox, 'counted-authority') })
-      process.env.PATH = originalPath
       try {
         const attachment = await lifecycle.attach({
           conversation: { sessionId: randomUUID(), sessionFile, dataHome },
@@ -317,6 +314,8 @@ try {
         assert.equal(await reads(() => attachment.authorize({ kind: 'write', scoped })), 0)
         await attachment.close()
       } finally {
+        process.env.PATH = originalPath
+        resetIdentityGit()
         await lifecycle.close()
       }
     }
@@ -482,7 +481,7 @@ try {
   )
 
   await claim(
-    'on macOS, gitExecutable resolves directly to Xcode/CLT git synchronously without waiting on xcrun, isShallowRepository skips git on non-shallow repos, and remoteUrl handles unusual config headers and worktreeConfig',
+    'on macOS, gitExecutable resolves directly to Xcode/CLT git synchronously without waiting on xcrun and isShallowRepository skips git on non-shallow repos',
     () => {
       if (process.platform === 'darwin' && existsSync('/usr/bin/git')) {
         const savedPath = process.env.PATH
@@ -528,45 +527,6 @@ try {
       } finally {
         process.env.PATH = savedPath
       }
-
-      const configPath = join(common, 'config')
-      const baseConfig = readFileSync(configPath, 'utf8')
-      writeFileSync(
-        configPath,
-        `${baseConfig}\n[remote "origin"] # primary\n\turl = https://github.com/acme/one.git\n`
-      )
-      assert.equal(remoteUrl(shallowRepo, 'origin', common), 'https://github.com/acme/one.git')
-
-      writeFileSync(
-        configPath,
-        `${baseConfig}\n[remote "origin"]\n[submodule "app/[id]"]\n\turl = https://github.com/acme/wrong.git\n`
-      )
-      assert.equal(remoteUrl(shallowRepo, 'origin', common), undefined)
-
-      writeFileSync(
-        configPath,
-        `${baseConfig}\n[remote.origin]\n\turl = https://github.com/acme/dot.git\n`
-      )
-      assert.equal(remoteUrl(shallowRepo, 'origin', common), 'https://github.com/acme/dot.git')
-
-      writeFileSync(configPath, baseConfig)
-      runSystemGit(shallowRepo, 'remote', 'add', 'origin', 'https://github.com/acme/base.git')
-      const wtPath = join(sandbox, 'shallow-wt')
-      runSystemGit(shallowRepo, 'worktree', 'add', '--detach', wtPath, 'HEAD')
-      runSystemGit(shallowRepo, 'config', 'extensions.worktreeConfig', 'true')
-      runSystemGit(
-        wtPath,
-        'config',
-        '--worktree',
-        'remote.origin.url',
-        'https://github.com/acme/wt.git'
-      )
-      const cache = createGitObservationCache()
-      assert.equal(
-        cache.remoteUrl(common, shallowRepo, 'origin'),
-        'https://github.com/acme/base.git'
-      )
-      assert.equal(cache.remoteUrl(common, wtPath, 'origin'), 'https://github.com/acme/wt.git')
     }
   )
 

@@ -145,7 +145,6 @@ try {
   const managed = await owner.authorize({ kind: 'delegated-write' })
   if (managed.kind !== 'ready') throw new Error('The fixture could not allocate a worktree')
   const worktree = managed.grant.checkout
-  await lifecycle.recordTarget(taskId, { kind: 'local', ref: 'refs/heads/main' })
   if (removeInstallation) {
     const source = fileURLToPath(new URL('../../', import.meta.url))
     const installation = ['src', 'tests', 'package.json', '.gitignore']

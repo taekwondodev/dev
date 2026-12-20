@@ -45,9 +45,9 @@ export {
 
 export type WorkspaceCommand =
   | { readonly kind: 'list' }
-  | { readonly kind: 'inspect'; readonly taskId: WorkspaceId }
-  | { readonly kind: 'check'; readonly taskId: WorkspaceId }
-  | { readonly kind: 'release'; readonly taskId: WorkspaceId }
+  | { readonly kind: 'inspect'; readonly taskId: string }
+  | { readonly kind: 'check'; readonly taskId: string }
+  | { readonly kind: 'release'; readonly taskId: string }
   | { readonly kind: 'release-pre-existing' }
 
 type ReleaseCommand = Extract<
@@ -103,6 +103,11 @@ const usage = (message: string): WorkspaceCommandError =>
   new WorkspaceCommandError({ message, exitCode: 2 })
 
 const decodeId = Schema.decodeUnknownOption(WorkspaceId)
+const HEX_PREFIX = /^[0-9a-fA-F][0-9a-fA-F-]*$/
+
+export const isIdPrefix = (value: string): boolean =>
+  value.length <= 36 && HEX_PREFIX.test(value) && value.replace(/-/g, '').length >= 6
+
 export const exactId = Effect.fnUntraced(function* (
   value: string | undefined,
   name: string
@@ -113,6 +118,47 @@ export const exactId = Effect.fnUntraced(function* (
       `${name} must be an exact ID as listed by dev workspace list, got ${JSON.stringify(value ?? '')}`
     )
   return decoded.value
+})
+
+export const idRef = Effect.fnUntraced(function* (
+  value: string | undefined,
+  name: string
+): Effect.fn.Return<string, WorkspaceCommandError> {
+  const decoded = decodeId(value)
+  if (Option.isSome(decoded)) return decoded.value
+  if (typeof value === 'string' && isIdPrefix(value)) return value.toLowerCase()
+  return yield* usage(
+    `${name} must be an ID or at least 6 hex characters from dev workspace list, got ${JSON.stringify(value ?? '')}`
+  )
+})
+
+export const resolveTaskId = Effect.fnUntraced(function* (
+  lifecycle: WorkspaceLifecycle,
+  ref: string
+): Effect.fn.Return<WorkspaceId, WorkspaceError | WorkspaceCommandError> {
+  const prefix = ref.trim().toLowerCase()
+  const decoded = decodeId(prefix)
+  if (Option.isSome(decoded)) return decoded.value
+  const views = yield* lifecycle.inspect({})
+  const matches = [
+    ...new Set(
+      views
+        .map(view => view.taskId)
+        .filter(
+          (taskId): taskId is WorkspaceId => taskId !== undefined && taskId.startsWith(prefix)
+        )
+    ),
+  ].toSorted()
+  if (matches.length === 1 && matches[0] !== undefined) return matches[0]
+  if (matches.length === 0)
+    return yield* new WorkspaceCommandError({
+      message: `No checkout records match task prefix ${ref}.`,
+      exitCode: 1,
+    })
+  return yield* new WorkspaceCommandError({
+    message: `Task prefix ${ref} is ambiguous (${matches.join(', ')}); pass more characters.`,
+    exitCode: 2,
+  })
 })
 
 const noTaskRecords = (taskId: string): string =>
@@ -129,11 +175,11 @@ export const parseWorkspaceCommand = Effect.fnUntraced(function* (
   }
   if (verb === 'inspect') {
     if (args.length !== 1) return yield* usage('Usage: workspace inspect <task-id>')
-    return { kind: 'inspect', taskId: yield* exactId(args[0], 'Task') }
+    return { kind: 'inspect', taskId: yield* idRef(args[0], 'Task') }
   }
   if (verb === 'check') {
     if (args.length !== 1) return yield* usage('Usage: workspace check <task-id>')
-    return { kind: 'check', taskId: yield* exactId(args[0], 'Task') }
+    return { kind: 'check', taskId: yield* idRef(args[0], 'Task') }
   }
   if (verb === 'release') {
     if (args.length !== 1)
@@ -141,7 +187,7 @@ export const parseWorkspaceCommand = Effect.fnUntraced(function* (
         'Usage: workspace release <task-id> | workspace release pre-existing (interactive confirmation; no unattended mode exists)'
       )
     if (args[0] === 'pre-existing') return { kind: 'release-pre-existing' }
-    return { kind: 'release', taskId: yield* exactId(args[0], 'Task') }
+    return { kind: 'release', taskId: yield* idRef(args[0], 'Task') }
   }
   return yield* usage(
     `Unknown workspace command ${JSON.stringify(verb)}. Use list, inspect <task-id>, check <task-id>, release <task-id> or release pre-existing.`
@@ -480,11 +526,16 @@ export const runReadOnlyWorkspaceCommand = Effect.fnUntraced(
     openLifecycle: Effect.Effect<WorkspaceLifecycle, E, R>,
     command: ReadOnlyWorkspaceCommand,
     scope: WorkspaceListScope<RootR>
-  ): Effect.fn.Return<WorkspaceCommandResult, WorkspaceError | E, R | RootR> {
+  ): Effect.fn.Return<
+    WorkspaceCommandResult,
+    WorkspaceError | WorkspaceCommandError | E,
+    R | RootR
+  > {
     if (command.kind === 'check') {
       const lifecycle = yield* openLifecycle
+      const taskId = yield* resolveTaskId(lifecycle, command.taskId)
       const assessments = yield* lifecycle.check({
-        taskId: command.taskId,
+        taskId,
         ...(scope.current?.conversation === undefined
           ? {}
           : { ownConversation: scope.current.conversation }),
@@ -492,30 +543,31 @@ export const runReadOnlyWorkspaceCommand = Effect.fnUntraced(
 
       return {
         exitCode: 0,
-        text: formatAssessments(command.taskId, assessments),
+        text: formatAssessments(taskId, assessments),
         report: {
           kind: 'check',
-          taskId: command.taskId,
+          taskId,
           assessments: sortedAssessments(assessments),
         },
       }
     }
     if (command.kind === 'inspect') {
       const lifecycle = yield* openLifecycle
-      const views = yield* lifecycle.inspect({ taskId: command.taskId })
-      const artifacts = existingTaskArtifacts(lifecycle.root, command.taskId)
+      const taskId = yield* resolveTaskId(lifecycle, command.taskId)
+      const views = yield* lifecycle.inspect({ taskId })
+      const artifacts = existingTaskArtifacts(lifecycle.root, taskId)
       return {
         exitCode: 0,
         text:
           views.length === 0
-            ? noTaskRecords(command.taskId)
+            ? noTaskRecords(taskId)
             : [
-                `Checkout records for exact task ${command.taskId}: ${formatWorkspaceViews(views)}`,
+                `Checkout records for exact task ${taskId}: ${formatWorkspaceViews(views)}`,
                 ...(artifacts === undefined ? [] : [`task artifacts: ${artifacts}`]),
               ].join('\n'),
         report: {
           kind: 'inspect',
-          taskId: command.taskId,
+          taskId,
           ...(artifacts === undefined ? {} : { artifacts }),
           views: sortedViews(views),
         },
@@ -551,8 +603,11 @@ export const runReadOnlyWorkspaceCommand = Effect.fnUntraced(
   },
   Effect.catch(cause =>
     Effect.succeed<WorkspaceCommandResult>({
-      exitCode: 1,
-      text: checkoutInspectionFailedText(cause.message),
+      exitCode: cause instanceof WorkspaceCommandError ? cause.exitCode : 1,
+      text:
+        cause instanceof WorkspaceCommandError
+          ? cause.message
+          : checkoutInspectionFailedText(cause.message),
     })
   )
 )

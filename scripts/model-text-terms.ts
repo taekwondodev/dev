@@ -7,7 +7,7 @@ export interface TermGroup {
   readonly replacement: Replacement
 }
 
-const SUBCOMMAND = String.raw`(?:\[list\]|list|inspect|check|release|resume|set-target|artifacts)`
+const SUBCOMMAND = String.raw`(?:\[list\]|list|inspect|check|release|resume|status|artifacts)`
 const BEFORE_ARGUMENTS = String.raw`(?:$|\n| [<[|…]| {2}| pre-existing\b)`
 const AFTER_DEV = String.raw`(?<=(?-i:\bdev (?:\[options\] |--cwd \S+ )?))`
 const WORKSPACE_AS_NAME = [

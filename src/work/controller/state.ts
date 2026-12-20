@@ -820,9 +820,9 @@ export const makeControllerState = (deps: {
       Effect.flatMap(({ warning }) =>
         warning === undefined
           ? Effect.void
-          : commitBestEffort(job, () =>
-              applyNote(job.attempt, 'gateReleaseWarning', warning)
-            ).pipe(Effect.asVoid)
+          : commitBestEffort(job, () => applyNote(job.attempt, 'gateReleaseWarning', warning)).pipe(
+              Effect.asVoid
+            )
       )
     )
   }

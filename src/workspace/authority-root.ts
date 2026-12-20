@@ -7,17 +7,16 @@ export const defaultAuthorityRoot = (): string =>
 export interface AuthorityPaths {
   readonly root: string
   readonly protocol: string
-  readonly catalog: string
-  readonly repos: string
+  readonly database: string
   readonly gates: string
   readonly worktrees: string
   readonly artifacts: string
 }
+
 export const authorityPaths = (root: string): AuthorityPaths => ({
   root,
   protocol: join(root, 'protocol.lock'),
-  catalog: join(root, 'catalog.sqlite'),
-  repos: join(root, 'repos'),
+  database: join(root, 'authority.sqlite'),
   gates: join(root, 'gates'),
   worktrees: join(root, 'worktrees'),
   artifacts: join(root, 'artifacts'),

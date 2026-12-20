@@ -16,35 +16,22 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
-import { Worker } from 'node:worker_threads'
 import {
   WorkspaceError,
   type WorkspaceHandoff,
   type SweepReceipt,
-  type TaskTarget,
   type WorkspaceAssessment,
   type WorkspaceId,
   type WorkspaceReleaseResult,
 } from '../../src/workspace/domain.ts'
-import { decideCompletion } from '../../src/workspace/completion.ts'
-import { WorkspaceAuthority } from '../../src/workspace/authority.ts'
-import { checkTask } from '../../src/workspace/release.ts'
 import { terminalNextText } from '../../src/workspace/labels.ts'
 import { gitResult } from '../../src/workspace/git.ts'
-import {
-  integrationFacts,
-  isUnavailable,
-  makeGitHubReader,
-  type GitHubPullRequest,
-  type GitHubReader,
-} from '../../src/workspace/evidence.ts'
 import {
   WorkspaceToolInputSchema,
   makeWorkspaceTool,
   workspaceToolParameters,
 } from '../../src/workspace/tool.ts'
 import { type JsonObject, type Tool, validateToolArguments } from '@earendil-works/pi-ai'
-import type { StartWorkspaceWorker } from '../../src/workspace/lifecycle.ts'
 import {
   existingTaskArtifacts,
   formatReleaseResults,
@@ -54,9 +41,13 @@ import {
   unreservedCheckoutViews,
 } from '../../src/workspace/command.ts'
 import { newId } from '../../src/workspace/platform.ts'
-import { acquireMaintenance, acquireRuntime } from '../../src/workspace/runtime-coordination.ts'
+import {
+  acquireMaintenance,
+  acquirePathGates,
+  acquireRuntime,
+  releaseGates,
+} from '../../src/workspace/runtime-coordination.ts'
 import { authorityPaths } from '../../src/workspace/authority-root.ts'
-import { acquirePathGates, releaseGates } from '../../src/workspace/gates.ts'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
@@ -64,7 +55,7 @@ import * as Scope from 'effect/Scope'
 import { switchNotRequested, type SwitchRequest } from '../../src/workspace/model-text.ts'
 import { classifyError } from '../../scripts/usage-facts.ts'
 import { makeClaims } from './workspace-check-support.ts'
-import { managedFacts, verdictName } from './workspace-completion-fixtures.ts'
+import { verdictName } from './workspace-completion-fixtures.ts'
 import type { ReleaseFault } from './workspace-release-fault-preload.ts'
 import {
   openLifecycle,
@@ -150,11 +141,17 @@ const reply = (details: unknown) =>
     readonly artifacts?: string
     readonly resumed?: string
     readonly taskId?: string
+    readonly workspaceId?: string
+    readonly origin?: string
+    readonly paused?: readonly unknown[]
+    readonly sourceDirty?: {
+      readonly tracked: number
+      readonly untracked: number
+      readonly path: string
+    }
     readonly path?: string
   }
-const localMain: TaskTarget = { kind: 'local', ref: 'refs/heads/main' }
-const MERGED_AT = '2026-09-28T20:08:49Z'
-const seeded = (seed: string) => (_repository: string, sha: string) => (sha === seed ? [7] : [])
+
 const registered = (repo: string) =>
   git(['worktree', 'list', '--porcelain'], repo)
     .split('\n')
@@ -254,18 +251,14 @@ try {
   const taskB = first.taskId
   const m1 = first.managed
   await claim(
-    'a dirty delegated child without a recorded or derivable target is retained as integration-unknown with the missing target named',
+    'a dirty delegated child in a repo with a local main branch resolves local-branch and retains as not-integrated',
     async () => {
       writeFileSync(join(m1.checkout, 'tracked.txt'), 'dirty child\n')
       const assessments = await lifecycle.check(taskB)
       const managed = only(assessments, m1.workspaceId)
       assert.deepEqual(
         [verdictName(managed.completion), managed.completion.role, managed.target.source],
-        ['retained:integration-unknown', 'agent', 'none']
-      )
-      assert.ok(
-        managed.reasons.some(reason => reason.includes('no origin remote')),
-        managed.reasons.join(' | ')
+        ['retained:not-integrated', 'agent', 'local-branch']
       )
       assert.equal(only(assessments, first.repoWorkspaceId).origin, 'pre-existing')
       git(['checkout', '--quiet', '--', 'tracked.txt'], m1.checkout)
@@ -293,14 +286,13 @@ try {
       assert.equal(statSync(join(home, '.dev', 'coordination', 'installation.lock')).ino, identity)
     }
   )
-  await lifecycle.recordTarget(taskB, localMain)
   await claim(
-    'a clean managed worktree at its base is finished as nothing-left with the recorded target shown as an override, and a check removes nothing and leaves no live use',
+    'a clean managed worktree at its base is finished as nothing-left with no destination needed, and a check removes nothing and leaves no live use',
     async () => {
       const managed = only(await lifecycle.check(taskB), m1.workspaceId)
       assert.equal(managed.evidence?.verdict, 'valid')
       assert.equal(verdictName(managed.completion), 'nothing-left')
-      assert.equal(managed.target.source, 'override')
+      assert.equal(managed.target.source, 'not-needed')
       assert.ok(existsSync(m1.checkout), 'the check removed nothing')
       const uses = (await lifecycle.inspect({ taskId: taskB })).flatMap(view => view.uses)
       assert.ok(
@@ -433,7 +425,6 @@ try {
   const third = await allocateManaged(lifecycle, repo)
   const taskC = third.taskId
   const m3 = third.managed
-  await lifecycle.recordTarget(taskC, localMain)
   const deliveredC = deliverBranch(m3.checkout)
   const assessmentOf = async (workspaceId: WorkspaceId, taskId: WorkspaceId) =>
     only(await lifecycle.check(taskId), workspaceId)
@@ -619,52 +610,31 @@ try {
     }
   )
 
-  await claim(
-    'an option-shaped remote name is refused as invalid without replacing the recorded target',
-    async () => {
-      const allocated = await allocateManaged(lifecycle, userCheckout())
-      await lifecycle.recordTarget(allocated.taskId, localMain)
-      const { checkout } = allocated.managed
-      deliverBranch(checkout)
-      const managed = only(await lifecycle.check(allocated.taskId), allocated.managed.workspaceId)
-      assert.equal(verdictName(managed.completion), 'branch-in-target', managed.reasons.join(' '))
-      await expectError(
-        lifecycle.recordTarget(allocated.taskId, {
-          kind: 'remote',
-          remote: '--upload-pack=sh -c "echo INJECTED >&2; exit 1"',
-          ref: 'refs/heads/main',
-        } as TaskTarget),
-        'invalid'
-      )
-      assert.equal(
-        verdictName(
-          only(await lifecycle.check(allocated.taskId), allocated.managed.workspaceId).completion
-        ),
-        'branch-in-target'
-      )
-      const results = await lifecycle.release(allocated.taskId)
-      assert.equal(resultOf(results, allocated.managed.workspaceId).outcome, 'removed')
-    }
-  )
-
-  const faultyWorker =
-    (fault: ReleaseFault, checkout: string): StartWorkspaceWorker =>
-    (url, options) =>
-      new Worker(url, {
-        ...options,
-        execArgv: [...(options.execArgv ?? []), '--import', FAULT_PRELOAD],
-        env: { ...process.env, DEV_RELEASE_FAULT: fault, DEV_RELEASE_FAULT_CHECKOUT: checkout },
-      })
+  const TEST_LIFECYCLE_URL = new URL('./workspace-test-lifecycle.ts', import.meta.url).href
   const crashed = async (fault: ReleaseFault) => {
     const allocated = await allocateManaged(lifecycle, userCheckout())
-    await lifecycle.recordTarget(allocated.taskId, localMain)
     writeFileSync(join(allocated.managed.checkout, 'tracked.txt'), 'undelivered edit\n')
-    const faulty = await openLifecycle({
-      root,
-      startWorker: faultyWorker(fault, allocated.managed.checkout),
-    })
-    await expectError(faulty.release(allocated.taskId), 'unavailable')
-    await faulty.close()
+    const result = spawnSync(
+      process.execPath,
+      [
+        '--import',
+        FAULT_PRELOAD,
+        '--input-type=module',
+        '-e',
+        `import { openLifecycle } from ${JSON.stringify(TEST_LIFECYCLE_URL)}
+        const lc = await openLifecycle({ root: ${JSON.stringify(root)} })
+        try { await lc.release(${JSON.stringify(allocated.taskId)}) } finally { await lc.close() }`,
+      ],
+      {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          DEV_RELEASE_FAULT: fault,
+          DEV_RELEASE_FAULT_CHECKOUT: allocated.managed.checkout,
+        },
+      }
+    )
+    assert.notEqual(result.status, 0, `expected fault ${fault} to crash release`)
     return allocated
   }
   const viewOf = async (taskId: WorkspaceId, workspaceId: WorkspaceId) =>
@@ -728,76 +698,11 @@ try {
       assert.equal((await viewOf(taskId, managed.workspaceId))?.outcome, 'removed')
     }
   )
-  await claim(
-    'retrying a removal interrupted after Git deleted the worktree preserves its recorded HEAD for the remaining child’s sibling PR search',
-    async () => {
-      const siblingRepo = join(sandbox, 'recovered-sibling-repo')
-      const base = initRepository(siblingRepo)
-      const owner = await lifecycle.attach({ conversation: conversation(), cwd: siblingRepo })
-      ready(await owner.authorize({ kind: 'write' }))
-      const child = ready(await owner.authorize({ kind: 'delegated-write' }))
-      const taskId = requireTask(child.taskId)
-      writeFileSync(join(child.checkout, 'pending.txt'), 'unfinished child\n')
-      const sibling = ready(await owner.authorize({ kind: 'delegated-write' }))
-      writeFileSync(join(sibling.checkout, 'feature.txt'), 'delivered sibling\n')
-      git(['add', 'feature.txt'], sibling.checkout)
-      git(['commit', '--quiet', '-m', 'sibling feature'], sibling.checkout)
-      const head = git(['rev-parse', 'HEAD'], sibling.checkout)
-      await owner.close()
-      await lifecycle.recordTarget(taskId, {
-        kind: 'github',
-        repository: 'owner/recovered-sibling',
-        ref: 'refs/heads/main',
-      })
-      const searched: string[] = []
-      const reader: GitHubReader = {
-        defaultBranch: () => 'main',
-        refTip: () => base,
-        pullRequest: () => 'missing',
-        pullRequestLastCommit: () => undefined,
-        mergedPullRequestsForCommit: (_repository, sha) => {
-          searched.push(sha)
-          return []
-        },
-        compare: () => ({ unavailable: 'unexpected comparison of local history' }),
-      }
-      const authority = new WorkspaceAuthority(root)
-      git(['worktree', 'lock', child.checkout], siblingRepo)
-      try {
-        await checkTask(authority, taskId, { github: reader })
-        assert.ok(searched.includes(head), 'the live sibling supplies its own HEAD')
-        const faulty = await openLifecycle({
-          root,
-          startWorker: faultyWorker('after-git-remove', sibling.checkout),
-        })
-        try {
-          await expectError(faulty.release(taskId), 'unavailable')
-        } finally {
-          await faulty.close()
-        }
-        assert.ok(!existsSync(sibling.checkout), 'Git removed the sibling before the crash')
-        const results = await lifecycle.release(taskId)
-        assert.equal(resultOf(results, sibling.workspaceId).outcome, 'removed')
-        assert.equal(resultOf(results, child.workspaceId).outcome, 'failed')
-        searched.length = 0
-        await checkTask(authority, taskId, { github: reader })
-        assert.ok(
-          searched.includes(head),
-          'the confirmed removal still supplies the sibling HEAD to the PR search'
-        )
-      } finally {
-        authority.close()
-        git(['worktree', 'unlock', child.checkout], siblingRepo)
-        await lifecycle.release(taskId)
-      }
-    }
-  )
 
   await claim(
     'when Git deletes the worktree directory but cannot remove its admin directory, release reports what remains as failed; the next release removes exactly that registration without pruning another one',
     async () => {
       const allocated = await allocateManaged(lifecycle, userCheckout())
-      await lifecycle.recordTarget(allocated.taskId, localMain)
       const { checkout, workspaceId } = allocated.managed
       const adminPath = git(['rev-parse', '--path-format=absolute', '--git-dir'], checkout)
       const admins = join(repo, '.git', 'worktrees')
@@ -832,7 +737,6 @@ try {
     'when Git cannot delete the worktree directory itself, release reports it as failed, and once the cause is fixed the next release deletes what remains of the dev-owned directory',
     async () => {
       const allocated = await allocateManaged(lifecycle, userCheckout())
-      await lifecycle.recordTarget(allocated.taskId, localMain)
       const { checkout, workspaceId } = allocated.managed
       const parent = dirname(checkout)
       const { mode } = statSync(parent)
@@ -855,7 +759,6 @@ try {
     'a managed worktree the user moved with git worktree move is retained as directory-missing and forgotten by release, which never touches the moved worktree or its registration',
     async () => {
       const allocated = await allocateManaged(lifecycle, userCheckout())
-      await lifecycle.recordTarget(allocated.taskId, localMain)
       const { checkout, workspaceId } = allocated.managed
       const adminPath = git(['rev-parse', '--path-format=absolute', '--git-dir'], checkout)
       const head = git(['rev-parse', 'HEAD'], checkout)
@@ -877,7 +780,6 @@ try {
     'when a moved worktree admin gitdir cannot be read, release keeps the admin directory and reports failure; once readable, release forgets the old path without touching the moved worktree',
     async () => {
       const allocated = await allocateManaged(lifecycle, userCheckout())
-      await lifecycle.recordTarget(allocated.taskId, localMain)
       const { checkout, workspaceId } = allocated.managed
       const adminPath = git(['rev-parse', '--path-format=absolute', '--git-dir'], checkout)
       const head = git(['rev-parse', 'HEAD'], checkout)
@@ -912,7 +814,6 @@ try {
     'when a leftover admin directory has no gitdir file, release still deletes it',
     async () => {
       const allocated = await allocateManaged(lifecycle, userCheckout())
-      await lifecycle.recordTarget(allocated.taskId, localMain)
       const { checkout, workspaceId } = allocated.managed
       const adminPath = git(['rev-parse', '--path-format=absolute', '--git-dir'], checkout)
       rmSync(checkout, { recursive: true, force: true })
@@ -984,7 +885,6 @@ try {
     async () => {
       for (const relative of ['.dev', '.dev/coordination']) {
         const source = await allocateManaged(lifecycle, userCheckout(installRepo))
-        await lifecycle.recordTarget(source.taskId, localMain)
         deliverBranch(source.managed.checkout, installRepo)
         const outside = mkdtempSync(join(sandbox, 'linked-coordination-'))
         writeFileSync(join(outside, 'sentinel'), 'outside coordination stays untouched')
@@ -1009,7 +909,6 @@ try {
     'the sweep keeps a managed installation protected independently of cwd while an unrelated finished worktree is removed, startup cannot split the removal gate or recreate a removed installation, and dev workspace release still removes it',
     async () => {
       const source = await allocateManaged(lifecycle, userCheckout(installRepo))
-      await lifecycle.recordTarget(source.taskId, localMain)
       deliverBranch(source.managed.checkout, installRepo)
       const options = { installationPath: source.managed.checkout, namespacePath: root }
       const dataHome = join(sandbox, 'source-session-outside-checkout')
@@ -1021,7 +920,6 @@ try {
         await Effect.runPromise(Scope.provide(scope)(acquireRuntime(dataHome, options)))
         const identity = statSync(database).ino
         const unrelated = await allocateManaged(lifecycle, userCheckout(installRepo))
-        await lifecycle.recordTarget(unrelated.taskId, localMain)
         const swept = await sweepRow(source.managed.workspaceId, source.managed.workspaceId)
         assert.equal(swept.row.outcome, 'retained', swept.row.reason)
         assert.equal(statSync(database).ino, identity)
@@ -1103,853 +1001,6 @@ try {
     }
   )
 
-  const github = join(sandbox, 'github-repo')
-  const githubMain = initRepository(github)
-  git(['checkout', '--quiet', '-b', 'feature'], github)
-  writeFileSync(join(github, 'feature.txt'), 'feature\n')
-  git(['add', 'feature.txt'], github)
-  git(['commit', '--quiet', '-m', 'feature'], github)
-  const feature = git(['rev-parse', 'HEAD'], github)
-  git(['checkout', '--quiet', 'main'], github)
-  git(['merge', '--quiet', '--squash', feature], github)
-  git(['commit', '--quiet', '-m', 'squash'], github)
-
-  git(['branch', '--quiet', '-D', 'feature'], github)
-  const squash = git(['rev-parse', 'HEAD'], github)
-  const worktree = join(sandbox, 'github-wt')
-  git(['worktree', 'add', '--quiet', '--detach', worktree, feature], github)
-  git(['checkout', '--quiet', '-b', 'source-extension', feature], github)
-  writeFileSync(join(github, 'extension.txt'), 'extension\n')
-  git(['add', 'extension.txt'], github)
-  git(['commit', '--quiet', '-m', 'source extension'], github)
-  const extendedSource = git(['rev-parse', 'HEAD'], github)
-  git(['checkout', '--quiet', 'main'], github)
-  const unknownSha = 'f'.repeat(40)
-  const pull = (overrides: Partial<GitHubPullRequest> = {}): GitHubPullRequest => ({
-    merged: true,
-    mergedAt: MERGED_AT,
-    mergeCommit: squash,
-    headSha: feature,
-    headRepository: 'owner/repo',
-    baseRepository: 'owner/repo',
-    baseRef: 'main',
-    commits: 1,
-    ...overrides,
-  })
-  const reader = (
-    overrides: Partial<GitHubReader> = {},
-    pullOverrides: Partial<GitHubPullRequest> = {}
-  ): GitHubReader => ({
-    defaultBranch: () => 'main',
-    refTip: () => squash,
-    pullRequest: () => pull(pullOverrides),
-    pullRequestLastCommit: () => feature,
-    mergedPullRequestsForCommit: (_repository, sha) => (sha === feature ? [7] : []),
-    compare: (_repository, base, head) =>
-      base === squash && head === squash ? 'identical' : 'diverged',
-    ...overrides,
-  })
-  const target: TaskTarget = { kind: 'github', repository: 'owner/repo', ref: 'refs/heads/main' }
-  const prove = (provider: GitHubReader, source = feature, targetOverride: TaskTarget = target) => {
-    const verdict = decideCompletion(
-      managedFacts({
-        allocation: 'checkout-contention',
-        branch: 'refs/heads/feature',
-        ownCommits: true,
-        integration: integrationFacts(provider, worktree, {
-          target: targetOverride,
-          head: source,
-          base: undefined,
-          allocatedAt: undefined,
-          siblings: { heads: [], unknown: [] },
-        }),
-      })
-    )
-    return { outcome: verdictName(verdict), reason: verdict.reason }
-  }
-  await claim(
-    'GitHub calls of one request share a time budget and ask an identical read once: each call gets what is left, a spent budget answers unavailable without calling, and integration is then unknown instead of outlasting the worker request',
-    () => {
-      let now = 0
-      const timeouts: number[] = []
-      const slow = makeGitHubReader(
-        (_endpoint, timeoutMs) => {
-          timeouts.push(timeoutMs)
-          now += 20_000
-          throw new Error('gh api timed out')
-        },
-        30_000,
-        () => now
-      )
-      for (const ref of ['refs/heads/a', 'refs/heads/b', 'refs/heads/c'])
-        assert.ok(isUnavailable(slow.refTip('owner/repo', ref)))
-      assert.deepEqual(timeouts, [30_000, 10_000], 'the third read was never asked')
-      let asked = 0
-      const counted = makeGitHubReader(
-        () => {
-          asked += 1
-          return { status: 'ok', text: JSON.stringify({ object: { sha: feature } }) }
-        },
-        30_000,
-        () => 0
-      )
-      assert.equal(counted.refTip('owner/repo', 'refs/heads/main'), feature)
-      assert.equal(counted.refTip('owner/repo', 'refs/heads/main'), feature)
-      assert.equal(asked, 1, 'the identical read was asked once')
-      const given: number[] = []
-      makeGitHubReader((_endpoint, timeoutMs) => {
-        given.push(timeoutMs)
-        return { status: 'ok', text: JSON.stringify({ object: { sha: feature } }) }
-      }).refTip('owner/repo', 'refs/heads/main')
-      assert.ok(
-        given.length === 1 && given.every(timeout => Number.isInteger(timeout) && timeout >= 1),
-        `the default clock gives each call a whole, nonzero timeout: ${given.join(', ')}`
-      )
-      const spent = makeGitHubReader(() => {
-        throw new Error('a spent budget makes no call')
-      }, 0)
-      assert.equal(prove(spent).outcome, 'retained:integration-unknown')
-    }
-  )
-  await claim(
-    'a squash-merged pull request proves integration only with the exact source-at-merge binding, including after a cached async prefetch; wrong bindings are rejected and unavailable or expired evidence remains unknown',
-    async () => {
-      assert.equal(prove(reader()).outcome, 'branch-merged', prove(reader()).reason)
-      assert.equal(
-        prove(
-          reader(
-            { pullRequestLastCommit: () => extendedSource },
-            { headSha: extendedSource, commits: 2 }
-          ),
-          feature
-        ).outcome,
-        'branch-merged',
-        'an earlier local source commit is covered when proven an ancestor of the bound merged source'
-      )
-      const bound = prove(reader()).reason
-      assert.ok(bound.includes('owner/repo#7') && bound.includes(feature.slice(0, 12)), bound)
-      assert.equal(prove(reader({}, { baseRef: 'release' })).outcome, 'retained:not-integrated')
-      assert.equal(
-        prove(reader({}, { headRepository: 'fork/repo' })).outcome,
-        'retained:not-integrated'
-      )
-      assert.ok(prove(reader({}, { headRepository: 'fork/repo' })).reason.includes('fork/repo'))
-      assert.equal(
-        prove(reader({ pullRequestLastCommit: () => githubMain }, { headSha: githubMain })).outcome,
-        'retained:not-integrated',
-        'a pull request whose merged head is another commit does not cover this worktree'
-      )
-      assert.equal(
-        prove(reader({ pullRequestLastCommit: () => githubMain })).outcome,
-        'retained:integration-unknown',
-        'provider facts that disagree on the merged head bind nothing'
-      )
-      assert.equal(
-        prove(reader({}, { headRepository: undefined })).outcome,
-        'retained:integration-unknown',
-        'a deleted source repository leaves the merged source unresolved'
-      )
-      assert.equal(
-        prove(reader({}, { mergeCommit: unknownSha })).outcome,
-        'retained:not-integrated'
-      )
-      assert.equal(prove(reader({}, { merged: false })).outcome, 'retained:not-integrated')
-      assert.equal(
-        prove(reader({ mergedPullRequestsForCommit: () => [] })).outcome,
-        'retained:not-integrated'
-      )
-      assert.equal(
-        prove(reader({ pullRequest: () => ({ unavailable: 'rate limited' }) })).outcome,
-        'retained:integration-unknown'
-      )
-      assert.equal(
-        prove(reader({ refTip: () => ({ unavailable: 'offline' }) })).outcome,
-        'retained:integration-unknown'
-      )
-      assert.equal(prove(reader({}, { commits: 251 })).outcome, 'retained:integration-unknown')
-      assert.equal(
-        prove(reader({ mergedPullRequestsForCommit: () => ({ unavailable: 'offline' }) })).outcome,
-        'retained:integration-unknown'
-      )
-      const explicit: TaskTarget = { ...target, pullRequest: 7 }
-      assert.equal(
-        prove(reader({ mergedPullRequestsForCommit: () => [] }), feature, explicit).outcome,
-        'branch-merged'
-      )
-      let discoveryCalls = 0
-      const explicitProof = integrationFacts(
-        reader({
-          mergedPullRequestsForCommit: () => {
-            discoveryCalls += 1
-            return []
-          },
-        }),
-        worktree,
-        {
-          target: explicit,
-          completionRole: 'branch',
-          head: feature,
-          base: githubMain,
-          allocatedAt: Date.parse(MERGED_AT) - 60_000,
-          siblings: { heads: [], unknown: [] },
-        }
-      )
-      assert.equal(explicitProof.pullRequests[0]?.containsHead.kind, 'yes')
-      assert.equal(explicitProof.pullRequests[0]?.descendsFromBase.kind, 'yes')
-      assert.equal(discoveryCalls, 0, 'a sufficient recorded PR proof skips commit-to-PR discovery')
-      const childProof = integrationFacts(
-        reader({
-          mergedPullRequestsForCommit: () => {
-            discoveryCalls += 1
-            return { unavailable: 'HTTP 422: child commit never pushed' }
-          },
-        }),
-        worktree,
-        {
-          target: explicit,
-          completionRole: 'agent',
-          head: extendedSource,
-          base: githubMain,
-          allocatedAt: Date.parse(MERGED_AT) - 60_000,
-          siblings: { heads: [], unknown: [] },
-        }
-      )
-      assert.equal(childProof.pullRequests[0]?.containsHead.kind, 'no')
-      assert.equal(childProof.pullRequests[0]?.descendsFromBase.kind, 'yes')
-      assert.equal(discoveryCalls, 0, 'a recorded child delivery PR skips unpushed HEAD discovery')
-      let graphqlCalls = 0
-      const batchedReader = makeGitHubReader(
-        () => {
-          throw new Error('the batched proof should not issue REST calls')
-        },
-        30_000,
-        () => 0,
-        () => {
-          graphqlCalls += 1
-          return {
-            status: 'ok',
-            text: JSON.stringify({
-              data: {
-                repository: {
-                  ref: { target: { oid: squash } },
-                  pullRequest: {
-                    mergedAt: MERGED_AT,
-                    baseRefName: 'main',
-                    baseRepository: { nameWithOwner: 'owner/repo' },
-                    headRefOid: feature,
-                    headRepository: { nameWithOwner: 'owner/repo' },
-                    mergeCommit: { oid: squash },
-                    commits: {
-                      totalCount: 1,
-                      nodes: [{ commit: { oid: feature } }],
-                    },
-                  },
-                },
-              },
-            }),
-          }
-        }
-      )
-      const batchedProof = integrationFacts(batchedReader, worktree, {
-        target: explicit,
-        completionRole: 'branch',
-        head: feature,
-        base: githubMain,
-        allocatedAt: Date.parse(MERGED_AT) - 60_000,
-        siblings: { heads: [], unknown: [] },
-      })
-      assert.equal(batchedProof.tip, squash)
-      assert.equal(batchedProof.pullRequests[0]?.containsHead.kind, 'yes')
-      assert.equal(batchedProof.pullRequests[0]?.descendsFromBase.kind, 'yes')
-      assert.equal(
-        graphqlCalls,
-        1,
-        'the target tip and sufficient PR evidence use one provider call'
-      )
-      let asyncGraphqlCalls = 0
-      let synchronousGraphqlCalls = 0
-      let resolveResponse:
-        | ((response: { readonly status: 'ok'; readonly text: string }) => void)
-        | undefined
-      const asyncResponse = new Promise<{ readonly status: 'ok'; readonly text: string }>(
-        resolve => {
-          resolveResponse = resolve
-        }
-      )
-      const asyncReader = makeGitHubReader(
-        () => {
-          throw new Error('the prefetched GraphQL result must supply integration evidence')
-        },
-        30_000,
-        () => 0,
-        () => {
-          synchronousGraphqlCalls += 1
-          throw new Error('the sync provider must not be called')
-        },
-        async (repository, ref, number, timeoutMs) => {
-          assert.deepEqual(
-            [repository, ref, number, timeoutMs],
-            ['owner/repo', 'refs/heads/main', 7, 30_000]
-          )
-          asyncGraphqlCalls += 1
-          return asyncResponse
-        }
-      )
-      if (asyncReader.prefetchPullRequestEvidence === undefined)
-        throw new Error('async evidence prefetch is missing')
-      const firstPrefetch = asyncReader.prefetchPullRequestEvidence(
-        'owner/repo',
-        'refs/heads/main',
-        7
-      )
-      const secondPrefetch = asyncReader.prefetchPullRequestEvidence(
-        'owner/repo',
-        'refs/heads/main',
-        7
-      )
-      assert.equal(asyncGraphqlCalls, 1, 'concurrent prefetches share one request')
-      if (resolveResponse === undefined) throw new Error('async GraphQL request did not start')
-      resolveResponse({
-        status: 'ok',
-        text: JSON.stringify({
-          data: {
-            repository: {
-              ref: { target: { oid: squash } },
-              pullRequest: {
-                mergedAt: MERGED_AT,
-                baseRefName: 'main',
-                baseRepository: { nameWithOwner: 'owner/repo' },
-                headRefOid: feature,
-                headRepository: { nameWithOwner: 'owner/repo' },
-                mergeCommit: { oid: squash },
-                commits: {
-                  totalCount: 1,
-                  nodes: [{ commit: { oid: feature } }],
-                },
-              },
-            },
-          },
-        }),
-      })
-      const prefetched = await Promise.all([firstPrefetch, secondPrefetch])
-      assert.deepEqual(prefetched[0], prefetched[1])
-      const asyncProof = integrationFacts(asyncReader, worktree, {
-        target: explicit,
-        completionRole: 'branch',
-        head: feature,
-        base: githubMain,
-        allocatedAt: Date.parse(MERGED_AT) - 60_000,
-        siblings: { heads: [], unknown: [] },
-      })
-      assert.equal(asyncProof.tip, squash)
-      assert.equal(asyncProof.pullRequests[0]?.containsHead.kind, 'yes')
-      assert.equal(asyncGraphqlCalls, 1)
-      assert.equal(synchronousGraphqlCalls, 0, 'sync assessment consumes the prefetched cache')
-
-      let expiredAt = 0
-      const expiredReader = makeGitHubReader(
-        () => {
-          throw new Error('expired async evidence should not issue REST reads')
-        },
-        30_000,
-        () => expiredAt,
-        () => {
-          throw new Error('expired async evidence should not retry GraphQL synchronously')
-        },
-        async () => {
-          expiredAt = 30_001
-          return { status: 'ok', text: '{}' }
-        }
-      )
-      const expired = await expiredReader.prefetchPullRequestEvidence?.(
-        'owner/repo',
-        'refs/heads/main',
-        7
-      )
-      assert.ok(expired !== undefined && isUnavailable(expired), 'late evidence is unavailable')
-
-      let aborted = false
-      const hangingReader = makeGitHubReader(
-        () => {
-          throw new Error('a hanging prefetch must not fall back to REST')
-        },
-        5,
-        () => 0,
-        () => {
-          throw new Error('a hanging prefetch must not retry synchronously')
-        },
-        async (_repository, _ref, _number, _timeoutMs, signal) =>
-          new Promise<{ readonly status: 'ok'; readonly text: string }>(() => {
-            signal.addEventListener('abort', () => {
-              aborted = true
-            })
-          })
-      )
-      const timedOut = await hangingReader.prefetchPullRequestEvidence?.(
-        'owner/repo',
-        'refs/heads/main',
-        7
-      )
-      assert.ok(timedOut !== undefined && isUnavailable(timedOut))
-      assert.equal(aborted, true, 'the request is cancelled at its budget')
-
-      let unavailableRestCalls = 0
-      const unavailableReader = makeGitHubReader(
-        () => {
-          unavailableRestCalls += 1
-          throw new Error('offline')
-        },
-        30_000,
-        () => 0,
-        () => {
-          throw new Error('offline')
-        }
-      )
-      const unavailableIntegration = integrationFacts(unavailableReader, worktree, {
-        target: explicit,
-        completionRole: 'branch',
-        head: feature,
-        base: githubMain,
-        allocatedAt: Date.parse(MERGED_AT) - 60_000,
-        siblings: { heads: [], unknown: [] },
-      })
-      const unavailableVerdict = decideCompletion(
-        managedFacts({
-          allocation: 'checkout-contention',
-          branch: 'refs/heads/feature',
-          residue: { tracked: 1, untracked: 0 },
-          ownCommits: true,
-          integration: unavailableIntegration,
-        })
-      )
-      assert.equal(verdictName(unavailableVerdict), 'retained:integration-unknown')
-      assert.equal(
-        unavailableRestCalls,
-        1,
-        'failed GraphQL evidence falls back to REST within budget'
-      )
-      const restEndpoints = (
-        headRepository: string | null,
-        commits = 1,
-        lastPage = 1
-      ): { readonly calls: string[]; readonly call: Parameters<typeof makeGitHubReader>[0] } => {
-        const calls: string[] = []
-        const responses = new Map<string, unknown>([
-          ['repos/owner/repo/git/ref/heads/main', { object: { sha: squash } }],
-          [
-            'repos/owner/repo/pulls/7',
-            {
-              merged: true,
-              merged_at: MERGED_AT,
-              merge_commit_sha: squash,
-              head: {
-                sha: feature,
-                repo: headRepository === null ? null : { full_name: headRepository },
-              },
-              base: { ref: 'main', repo: { full_name: 'owner/repo' } },
-              commits,
-            },
-          ],
-          [`repos/owner/repo/pulls/7/commits?per_page=100&page=${lastPage}`, [{ sha: feature }]],
-        ])
-        return {
-          calls,
-          call: endpoint => {
-            calls.push(endpoint)
-            const response = responses.get(endpoint)
-            if (endpoint.includes('/pulls?')) return { status: 'ok', text: '[]' }
-            if (response === undefined) throw new Error(`unexpected REST read ${endpoint}`)
-            return { status: 'ok', text: JSON.stringify(response) }
-          },
-        }
-      }
-      const graphqlPull = (
-        overrides: {
-          readonly headRepository?: { readonly nameWithOwner: string } | null
-          readonly commits?: unknown
-        } = {}
-      ) => ({
-        mergedAt: MERGED_AT,
-        baseRefName: 'main',
-        baseRepository: { nameWithOwner: 'owner/repo' },
-        headRefOid: feature,
-        headRepository: { nameWithOwner: 'owner/repo' },
-        mergeCommit: { oid: squash },
-        commits: {
-          totalCount: 1,
-          nodes: [{ commit: { oid: feature } }],
-        },
-        ...overrides,
-      })
-      const explicitBranchFacts = (provider: GitHubReader) =>
-        integrationFacts(provider, worktree, {
-          target: explicit,
-          completionRole: 'branch',
-          head: feature,
-          base: githubMain,
-          allocatedAt: Date.parse(MERGED_AT) - 60_000,
-          siblings: { heads: [], unknown: [] },
-        })
-
-      const erroredRest = restEndpoints('owner/repo')
-      const erroredProof = explicitBranchFacts(
-        makeGitHubReader(
-          erroredRest.call,
-          30_000,
-          () => 0,
-          () => ({
-            status: 'ok',
-            text: JSON.stringify({
-              data: { repository: { ref: { target: { oid: squash } }, pullRequest: null } },
-              errors: [{ type: 'NOT_FOUND', message: 'Could not resolve to a PullRequest' }],
-            }),
-          })
-        )
-      )
-      assert.equal(erroredProof.pullRequests[0]?.containsHead.kind, 'yes')
-      assert.deepEqual(
-        erroredRest.calls,
-        [
-          'repos/owner/repo/git/ref/heads/main',
-          'repos/owner/repo/pulls/7',
-          'repos/owner/repo/pulls/7/commits?per_page=100&page=1',
-        ],
-        'a GraphQL errors payload returned with HTTP 200 is discarded and REST supplies the proof'
-      )
-
-      const deletedForkRest = restEndpoints(null)
-      const deletedForkIntegration = explicitBranchFacts(
-        makeGitHubReader(
-          deletedForkRest.call,
-          30_000,
-          () => 0,
-          () => ({
-            status: 'ok',
-            text: JSON.stringify({
-              data: {
-                repository: {
-                  ref: { target: { oid: squash } },
-                  pullRequest: graphqlPull({ headRepository: null }),
-                },
-              },
-            }),
-          })
-        )
-      )
-      const deletedForkVerdict = decideCompletion(
-        managedFacts({
-          allocation: 'checkout-contention',
-          branch: 'refs/heads/feature',
-          residue: { tracked: 1, untracked: 0 },
-          ownCommits: true,
-          integration: deletedForkIntegration,
-        })
-      )
-      assert.equal(
-        verdictName(deletedForkVerdict),
-        'retained:integration-unknown',
-        'a pull request whose source repository was deleted cannot be bound'
-      )
-
-      const longRest = restEndpoints('owner/repo', 201, 3)
-      const longProof = explicitBranchFacts(
-        makeGitHubReader(
-          longRest.call,
-          30_000,
-          () => 0,
-          () => ({
-            status: 'ok',
-            text: JSON.stringify({
-              data: {
-                repository: {
-                  ref: { target: { oid: squash } },
-                  pullRequest: graphqlPull({
-                    commits: {
-                      totalCount: 201,
-                      nodes: [{ commit: { oid: feature } }],
-                    },
-                  }),
-                },
-              },
-            }),
-          })
-        )
-      )
-      assert.equal(longProof.pullRequests[0]?.containsHead.kind, 'yes')
-      assert.deepEqual(
-        longRest.calls,
-        [],
-        'a pull request with more than 100 commits is bound from the batched GraphQL read alone'
-      )
-
-      for (const [commits, lastPage] of [
-        [100, 1],
-        [101, 2],
-        [200, 2],
-        [201, 3],
-        [250, 3],
-      ] as const) {
-        const fallbackRest = restEndpoints('owner/repo', commits, lastPage)
-        const fallbackProof = explicitBranchFacts(
-          makeGitHubReader(
-            fallbackRest.call,
-            30_000,
-            () => 0,
-            () => ({ status: 'ok', text: '{"data": null}' })
-          )
-        )
-        assert.equal(fallbackProof.pullRequests[0]?.containsHead.kind, 'yes', `${commits} commits`)
-        assert.deepEqual(
-          fallbackRest.calls,
-          [
-            'repos/owner/repo/git/ref/heads/main',
-            'repos/owner/repo/pulls/7',
-            `repos/owner/repo/pulls/7/commits?per_page=100&page=${lastPage}`,
-          ],
-          `without GraphQL, REST reads only page ${lastPage} for a ${commits}-commit pull request`
-        )
-      }
-    }
-  )
-  await claim(
-    'a delegated child is delivered by a pull request merged after its allocation whose source strictly descends from its base, found through a task-owned sibling HEAD it contains, its base or the recorded pull request, even if no merged source or target keeps its own commits; any refuted delivery condition leaves it not integrated, while unreadable sibling history leaves it unknown',
-    () => {
-      const allocatedAt = Date.parse(MERGED_AT) - 60_000
-      const childVerdict = (
-        provider: GitHubReader,
-        input: {
-          base: string
-          siblings: string[]
-          siblingsUnknown?: string[]
-          head?: string
-          allocatedAt?: number
-        },
-        targetOverride: TaskTarget = target
-      ) =>
-        decideCompletion(
-          managedFacts({
-            residue: { tracked: 2, untracked: 0 },
-            ownCommits: input.head !== undefined && input.head !== input.base,
-            integration: integrationFacts(provider, worktree, {
-              target: targetOverride,
-              head: input.head ?? input.base,
-              base: input.base,
-              allocatedAt: input.allocatedAt ?? allocatedAt,
-              siblings: { heads: input.siblings, unknown: input.siblingsUnknown ?? [] },
-            }),
-          })
-        )
-      const sibling = childVerdict(reader({ mergedPullRequestsForCommit: seeded(feature) }), {
-        base: githubMain,
-        siblings: [feature],
-      })
-      assert.equal(verdictName(sibling), 'agent-delivered', sibling.reason)
-      assert.ok(
-        sibling.reason.includes('owner/repo#7') &&
-          sibling.reason.includes('another checkout of this task'),
-        sibling.reason
-      )
-      const base = childVerdict(reader({ mergedPullRequestsForCommit: seeded(githubMain) }), {
-        base: githubMain,
-        siblings: [],
-      })
-      assert.equal(verdictName(base), 'agent-delivered', base.reason)
-      assert.ok(base.reason.includes('starting commit'), base.reason)
-      const recorded = childVerdict(
-        reader({ mergedPullRequestsForCommit: () => [] }),
-        { base: githubMain, siblings: [] },
-        { ...target, pullRequest: 7 }
-      )
-      assert.equal(verdictName(recorded), 'agent-delivered', recorded.reason)
-      const patched = childVerdict(reader({ mergedPullRequestsForCommit: seeded(githubMain) }), {
-        base: githubMain,
-        head: extendedSource,
-        siblings: [],
-      })
-      assert.equal(verdictName(patched), 'agent-delivered', patched.reason)
-      const cases = [
-        [
-          'no seed finds a merged pull request',
-          childVerdict(reader({ mergedPullRequestsForCommit: () => [] }), {
-            base: githubMain,
-            siblings: [],
-          }),
-        ],
-        [
-          'the pull request does not descend from the base',
-          childVerdict(reader({ mergedPullRequestsForCommit: seeded(feature) }), {
-            base: extendedSource,
-            siblings: [feature],
-          }),
-        ],
-        [
-          'the merged source is the base itself',
-          childVerdict(reader({ mergedPullRequestsForCommit: seeded(feature) }), {
-            base: feature,
-            siblings: [],
-          }),
-        ],
-        [
-          'the pull request was merged before the allocation',
-          childVerdict(reader({ mergedPullRequestsForCommit: seeded(githubMain) }), {
-            base: githubMain,
-            siblings: [],
-            allocatedAt: Date.parse(MERGED_AT) + 60_000,
-          }),
-        ],
-        [
-          'only a sibling commit the merged source does not contain found it',
-          childVerdict(reader({ mergedPullRequestsForCommit: seeded(extendedSource) }), {
-            base: githubMain,
-            siblings: [extendedSource],
-          }),
-        ],
-      ] as const
-      for (const [label, verdict] of cases)
-        assert.equal(verdictName(verdict), 'retained:not-integrated', `${label}: ${verdict.reason}`)
-      const unknownCases = [
-        [
-          'only a sibling found it and its merged head is not in the local object store',
-          childVerdict(
-            reader(
-              {
-                mergedPullRequestsForCommit: seeded(feature),
-                pullRequestLastCommit: () => unknownSha,
-              },
-              { headSha: unknownSha, commits: 2 }
-            ),
-            { base: githubMain, siblings: [feature] }
-          ),
-        ],
-        [
-          'a sibling workspace could not be read, so its pull requests were not searched',
-          childVerdict(reader({ mergedPullRequestsForCommit: () => [] }), {
-            base: githubMain,
-            siblings: [],
-            siblingsUnknown: ['The HEAD of sibling workspace w could not be read'],
-          }),
-        ],
-      ] as const
-      for (const [label, verdict] of unknownCases)
-        assert.equal(
-          verdictName(verdict),
-          'retained:integration-unknown',
-          `${label}: ${verdict.reason}`
-        )
-    }
-  )
-  await claim(
-    'replacement refs and grafts cannot make unrelated commits part of the actual merged source or agreed target history',
-    () => {
-      const unrelated = git(
-        [
-          'commit-tree',
-          git(['rev-parse', `${extendedSource}^{tree}`], github),
-          '-m',
-          'unrelated source',
-        ],
-        github
-      )
-      const grafts = join(github, '.git', 'info', 'grafts')
-      const explicit: TaskTarget = { ...target, pullRequest: 7 }
-      git(['checkout', '--quiet', '--detach', unrelated], worktree)
-      try {
-        assert.equal(prove(reader(), unrelated, explicit).outcome, 'retained:not-integrated')
-        for (const changed of [feature, squash]) {
-          git(['replace', '--graft', changed, unrelated], github)
-          assert.equal(
-            prove(reader(), unrelated, explicit).outcome,
-            'retained:not-integrated',
-            'replacement history is not delivery'
-          )
-          git(['update-ref', '-d', `refs/replace/${changed}`], github)
-          writeFileSync(grafts, `${changed} ${unrelated}\n`)
-          assert.equal(
-            prove(reader(), unrelated, explicit).outcome,
-            'retained:not-integrated',
-            'grafted history is not delivery'
-          )
-          rmSync(grafts)
-        }
-      } finally {
-        for (const changed of [feature, squash])
-          git(['update-ref', '-d', `refs/replace/${changed}`], github)
-        rmSync(grafts, { force: true })
-        git(['checkout', '--quiet', '--detach', feature], worktree)
-      }
-    }
-  )
-  await claim(
-    'a target tip that is not present locally is decided by the provider comparison of exact commits without fetching; a diverged comparison without a pull request is invalid',
-    () => {
-      const remote = reader({
-        refTip: () => unknownSha,
-        compare: (_repository, base, head) =>
-          head === unknownSha && base === feature ? 'ahead' : 'diverged',
-      })
-      assert.equal(
-        prove(remote).outcome,
-        'branch-in-target',
-        "the pull request's merge result is not reachable from this tip, so only the comparison proves it"
-      )
-      const diverged = reader({
-        refTip: () => unknownSha,
-        compare: () => 'diverged',
-        mergedPullRequestsForCommit: () => [],
-      })
-      assert.equal(prove(diverged).outcome, 'retained:not-integrated')
-      assert.equal(git(['rev-parse', 'HEAD'], worktree), feature, 'no ref was fetched or moved')
-    }
-  )
-  await claim(
-    'local ancestry decides a local or remote target: a source reachable from the tip is valid, a missing ref or an unreadable remote is unknown, and a negative result in shallow history is unknown rather than proof',
-    () => {
-      const noGitHub = reader({ refTip: () => ({ unavailable: 'must not be consulted' }) })
-      assert.equal(prove(noGitHub, feature, localMain).outcome, 'retained:not-integrated')
-      assert.equal(prove(noGitHub, githubMain, localMain).outcome, 'branch-in-target')
-      assert.equal(
-        prove(noGitHub, feature, { kind: 'local', ref: 'refs/heads/nope' }).outcome,
-        'retained:integration-unknown'
-      )
-      git(['remote', 'add', 'origin', github], worktree)
-      const remote: TaskTarget = { kind: 'remote', remote: 'origin', ref: 'refs/heads/main' }
-      assert.equal(prove(noGitHub, githubMain, remote).outcome, 'branch-in-target')
-      assert.equal(
-        prove(noGitHub, feature, {
-          kind: 'remote',
-          remote: 'nowhere',
-          ref: 'refs/heads/main',
-        }).outcome,
-        'retained:integration-unknown'
-      )
-      const shallow = join(sandbox, 'shallow')
-      execFileSync('git', ['clone', '--quiet', '--depth', '1', `file://${github}`, shallow])
-      git(['config', 'user.name', 'Release Check'], shallow)
-      git(['config', 'user.email', 'release-check@example.invalid'], shallow)
-      writeFileSync(join(shallow, 'more.txt'), 'more\n')
-      git(['add', 'more.txt'], shallow)
-      git(['commit', '--quiet', '-m', 'more'], shallow)
-      const more = git(['rev-parse', 'HEAD'], shallow)
-      const proof = decideCompletion(
-        managedFacts({
-          allocation: 'checkout-contention',
-          branch: 'refs/heads/main',
-          residue: { tracked: 1, untracked: 0 },
-          ownCommits: true,
-          integration: integrationFacts(noGitHub, shallow, {
-            target: { kind: 'local', ref: 'refs/remotes/origin/main' },
-            head: more,
-            base: undefined,
-            allocatedAt: undefined,
-            siblings: { heads: [], unknown: [] },
-          }),
-        })
-      )
-      assert.equal(proof.kind === 'retained' && proof.retained, 'integration-unknown')
-      assert.ok(proof.reason.includes('refs/remotes/origin/main'), proof.reason)
-    }
-  )
-
   await claim(
     'the workspace tool publishes one described object schema that admits every action and every field of its input shape, so MCP clients requiring an object schema accept it',
     () => {
@@ -1986,39 +1037,16 @@ try {
           arguments: input,
         })
       const accepted: JsonObject[] = [
+        { action: 'status' },
         { action: 'artifacts' },
-        { action: 'resume', taskId: 'task', workspaceId: 'workspace' },
-        { action: 'set-target', target: { kind: 'local', ref: 'refs/heads/main' } },
-        {
-          action: 'set-target',
-          target: {
-            kind: 'github',
-            repository: 'owner/repo',
-            ref: 'refs/heads/main',
-            pullRequest: 7,
-          },
-        },
+        { action: 'resume', taskId: '123456', workspaceId: 'abcdef' },
+        { action: 'isolate', newBranch: 'feat/test', from: 'main' },
       ]
       for (const input of accepted) assert.deepEqual(validate(input), input)
-      assert.throws(() => validate({ action: 'resume', taskId: 'task', unknown: true }))
+      assert.throws(() => validate({ action: 'resume', taskId: '123456', unknown: true }))
       assert.ok(
         !JSON.stringify(parameters).includes('"null"'),
         'an omitted field is absent, never null: the decoder refuses null, so the schema must not offer it'
-      )
-      assert.throws(() =>
-        validate({
-          action: 'set-target',
-          target: {
-            kind: 'github',
-            repository: 'owner/repo',
-            ref: 'refs/heads/main',
-            pullRequest: null,
-          },
-        })
-      )
-      assert.ok(
-        String(properties.target?.description).includes('refs/heads/'),
-        'the target description shows the full-ref form the decoder enforces'
       )
     }
   )
@@ -2163,15 +1191,19 @@ try {
       for (const input of [
         { action: 'resume' },
         { action: 'resume', taskId: allocated.taskId, path: 'report.txt' },
-        { action: 'set-target' },
+        { action: 'status', taskId: allocated.taskId },
       ]) {
         const refused = await call(input)
         assert.ok(!refused.ok, `the action's own input shape refuses ${JSON.stringify(input)}`)
       }
-      const targeted = await call({ action: 'set-target', target: localMain })
-      assert.ok(targeted.ok, targeted.text)
-      assert.equal(reply(targeted.details).recorded, 'target')
-      assert.equal(inspectCalls, 0, 'set-target must not trigger a full workspace inspection')
+      const statusResult = await call({ action: 'status' })
+      assert.ok(statusResult.ok, statusResult.text)
+      assert.equal(inspectCalls, 1, 'status inspects current repository checkouts once')
+      const statusPayload = reply(statusResult.details)
+      assert.equal(statusPayload.workspaceId, allocated.managed.workspaceId)
+      assert.equal(statusPayload.taskId, allocated.taskId)
+      assert.equal(statusPayload.origin, 'managed')
+      assert.ok(Array.isArray(statusPayload.paused))
 
       const elsewhere = await lifecycle.attach({ conversation: conversation(), cwd: repo })
       const requested: WorkspaceHandoff[] = []
@@ -2287,6 +1319,66 @@ try {
         'the authority selected the retained workspace and handed the switch to the host'
       )
       await elsewhere.handoff(requested[0]!, async () => 'cancelled')
+
+      const prefixRequested: WorkspaceHandoff[] = []
+      const prefixTool = makeWorkspaceTool({
+        lifecycle: lifecycle.effect,
+        declinedSwitch: () => undefined,
+        attachment: () => elsewhere.effect,
+        runPromise: Effect.runPromise,
+        requestSwitch: handoff => {
+          prefixRequested.push(handoff)
+          return 'requested'
+        },
+      })
+      const prefixResumed = await prefixTool.execute(
+        'resume-prefix',
+        { action: 'resume', taskId: allocated.taskId.slice(0, 8) } as never,
+        undefined,
+        undefined,
+        context()
+      )
+      assert.equal(reply(prefixResumed.details).resumed, 'requested')
+      assert.equal(prefixRequested.length, 1)
+      await elsewhere.handoff(prefixRequested[0]!, async () => 'cancelled')
+
+      writeFileSync(join(repo, 'dirty-before-isolate.txt'), 'stays behind\n')
+      try {
+        const isolateRequested: WorkspaceHandoff[] = []
+        const isolateTool = makeWorkspaceTool({
+          lifecycle: lifecycle.effect,
+          declinedSwitch: () => undefined,
+          attachment: () => elsewhere.effect,
+          runPromise: Effect.runPromise,
+          requestSwitch: handoff => {
+            isolateRequested.push(handoff)
+            return 'requested'
+          },
+        })
+        const isolated = await isolateTool.execute(
+          'isolate-dirty',
+          { action: 'isolate' } as never,
+          undefined,
+          undefined,
+          { cwd: repo, hasUI: true } as unknown as Parameters<ToolDefinition['execute']>[4]
+        )
+        const isoText = isolated.content
+          .map(part => (part.type === 'text' ? part.text : ''))
+          .join('')
+        assert.ok(
+          isoText.includes('Uncommitted changes') && isoText.includes('not copied'),
+          isoText
+        )
+        assert.deepEqual(reply(isolated.details).sourceDirty, {
+          tracked: 0,
+          untracked: 1,
+          path: repo,
+        })
+        assert.equal(isolateRequested.length, 1)
+        await elsewhere.handoff(isolateRequested[0]!, async () => 'cancelled')
+      } finally {
+        rmSync(join(repo, 'dirty-before-isolate.txt'), { force: true })
+      }
       await elsewhere.close()
     }
   )

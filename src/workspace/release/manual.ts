@@ -11,7 +11,7 @@ import {
   releaseGates,
   type GateRelease,
   type PathGates,
-} from '../gates.ts'
+} from '../runtime-coordination.ts'
 import { checkoutMissing } from '../inspect.ts'
 import { hash } from '../platform.ts'
 import {
@@ -241,16 +241,13 @@ const clearUnfinishedAllocation = (
 const taskUnfinishedAllocations = (
   authority: WorkspaceAuthority,
   taskId: WorkspaceId
-): { readonly repo: WorkspaceId; readonly operation: AllocationOperationRecord }[] => {
-  const indexed = authority.repositoriesForTask(taskId)
-  const repositories =
-    indexed.length > 0 ? indexed : authority.listRepositories().map(repository => repository.id)
-  return repositories.flatMap(repo =>
-    inDb(authority, repo, db =>
-      unfinishedAllocations(db, taskId).map(operation => ({ repo, operation }))
-    )
+): { readonly repo: WorkspaceId; readonly operation: AllocationOperationRecord }[] =>
+  authority.inDb(db =>
+    unfinishedAllocations(db, taskId).map(operation => ({
+      repo: operation.repositoryId,
+      operation,
+    }))
   )
-}
 
 export const releaseTask = (
   authority: WorkspaceAuthority,

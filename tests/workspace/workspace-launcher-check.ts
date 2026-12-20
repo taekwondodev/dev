@@ -43,13 +43,11 @@ import {
   loadPiProjectTrustResolver,
 } from '../../src/core/pi-internals.ts'
 import { PiError } from '../../src/core/pi-runtime.ts'
-import * as Cause from 'effect/Cause'
 import { runReadOnlyWorkspaceCommand } from '../../src/workspace/command.ts'
-import { WorkspaceError } from '../../src/workspace/domain.ts'
-import { makeDirectWorkspaceLifecycle } from '../../src/workspace/direct-lifecycle.ts'
+import { makeWorkspaceLifecycle } from '../../src/workspace/lifecycle.ts'
 import { acquireMaintenance, acquireRuntime } from '../../src/workspace/runtime-coordination.ts'
 import { loadInstalledPi, makeClaims } from './workspace-check-support.ts'
-import { bundledWorkerUrl, openLifecycle } from './workspace-test-lifecycle.ts'
+import { openLifecycle } from './workspace-test-lifecycle.ts'
 
 type SessionMessage = Parameters<Pi.SessionManager['appendMessage']>[0]
 
@@ -202,12 +200,10 @@ try {
   rmSync(allocated.grant.checkout, { recursive: true, force: true })
   const historyBefore = createHash('sha256').update(readFileSync(sessionFile)).digest('hex')
 
-  const workerOverride = bundledWorkerUrl()?.href
   const driverPrelude = `
     import { launch } from ${JSON.stringify(new URL('../../src/launcher/runtime.ts', import.meta.url).href)}
     import { WorkspaceError } from ${JSON.stringify(new URL('../../src/workspace/domain.ts', import.meta.url).href)}
     import { makeWorkspaceLifecycle } from ${JSON.stringify(new URL('../../src/workspace/lifecycle.ts', import.meta.url).href)}
-    const bundledWorker = ${JSON.stringify(workerOverride ?? null)}
     const stopAfterAttach = lifecycle => ({
       ...lifecycle,
       attach: input =>
@@ -236,15 +232,15 @@ try {
     const workspaceLifecycle = Effect.suspend(() =>
       root === undefined || root.length === 0
         ? Effect.die(new Error('the launcher check requires a temporary authority root'))
-        : makeWorkspaceLifecycle({
-            root,
-            startWorker: (url, options) => {
-              const worker = new Worker(bundledWorker === null ? url : new URL(bundledWorker), options)
-              if (process.env.REPORT_OPEN === '1')
-                worker.on('exit', () => process.stderr.write('authority worker exited\\n'))
-              return worker
-            },
-          }).pipe(
+        : makeWorkspaceLifecycle({ root }).pipe(
+            Effect.tap(() =>
+              Effect.addFinalizer(() =>
+                Effect.sync(() => {
+                  if (process.env.REPORT_OPEN === '1')
+                    process.stderr.write('authority worker exited\\n')
+                })
+              )
+            ),
             Effect.map(lifecycle => {
               if (process.env.REPORT_OPEN === '1') process.stderr.write('authority opened\\n')
               return process.env.STOP_AFTER_ATTACH === '1' ? stopAfterAttach(lifecycle) : lifecycle
@@ -299,16 +295,15 @@ try {
         const workspaceLifecycle = Effect.suspend(() =>
           root === undefined || root.length === 0
             ? Effect.die(new Error('the launcher check requires a temporary authority root'))
-            : makeWorkspaceLifecycle({
-                root,
-                startWorker: (url, options) => {
-                  const worker = new Worker(bundledWorker === null ? url : new URL(bundledWorker), options)
-                  workerExits.push(new Promise(resolve => worker.once('exit', resolve)))
-                  if (process.env.REPORT_OPEN === '1')
-                    worker.on('exit', () => process.stderr.write('authority worker exited\\n'))
-                  return worker
-                },
-              }).pipe(
+            : makeWorkspaceLifecycle({ root }).pipe(
+                Effect.tap(() =>
+                  Effect.addFinalizer(() =>
+                    Effect.sync(() => {
+                      if (process.env.REPORT_OPEN === '1')
+                        process.stderr.write('authority worker exited\\n')
+                    })
+                  )
+                ),
                 Effect.map(lifecycle => {
                   if (process.env.REPORT_OPEN === '1') process.stderr.write('authority opened\\n')
                   return process.env.STOP_AFTER_ATTACH === '1' ? stopAfterAttach(lifecycle) : lifecycle
@@ -893,6 +888,20 @@ try {
       const missed = await readOnly(inspectRoot, ['workspace', 'inspect', nearMiss])
       assert.equal(missed.code, 0, missed.stderr)
       assert.equal(missed.stdout, `No checkout records exist for exact task ${nearMiss}.\n`)
+
+      const prefixed = await readOnly(inspectRoot, [
+        '--cwd',
+        notGit,
+        'workspace',
+        'inspect',
+        secondGrant.taskId.slice(0, 8),
+      ])
+      assert.equal(prefixed.code, 0, prefixed.stderr)
+      assert.ok(prefixed.stdout.includes(secondGrant.taskId), prefixed.stdout)
+
+      const tooShort = await readOnly(inspectRoot, ['workspace', 'inspect', 'abc12'])
+      assert.equal(tooShort.code, 2, tooShort.stderr)
+      assert.match(tooShort.stderr, /at least 6 hex characters/)
     }
   )
   await claim(
@@ -903,7 +912,7 @@ try {
       })
       assert.equal(malformed.code, 2, malformed.stderr)
       assert.ok(!malformed.stderr.includes('authority opened'), malformed.stderr)
-      assert.match(malformed.stderr, /Task must be an exact ID as listed by dev workspace list/)
+      assert.match(malformed.stderr, /Task must be an ID or at least 6 hex characters/)
       assert.ok(malformed.stderr.includes('not-a-task-id'), malformed.stderr)
     }
   )
@@ -911,7 +920,7 @@ try {
   await claim(
     'dev workspace list and inspect <task-id> report a corrupt catalog with exit 1 and no listing, leave every authority file byte-identical, and after repair the same records answer again, so nothing was reinitialized',
     async () => {
-      const catalogPath = join(inspectRoot, 'catalog.sqlite')
+      const catalogPath = join(inspectRoot, 'authority.sqlite')
       const setCatalogPayload = (payload: string) => {
         const catalog = new DatabaseSync(catalogPath)
         try {
@@ -937,7 +946,7 @@ try {
         const reported = await readOnly(inspectRoot, args)
         assert.equal(reported.code, 1, `${args.join(' ')}: ${reported.stderr}`)
         assert.equal(reported.stdout, '', 'a damaged authority is not presented as a listing')
-        assert.match(reported.stderr, /^Checkout inspection failed: Corrupt saved repository/)
+        assert.match(reported.stderr, /^Checkout inspection failed: Corrupt (?:saved )?repository/)
       }
       assert.deepEqual(
         authorityFiles(inspectRoot),
@@ -1756,14 +1765,7 @@ try {
             try {
               const root = process.env.LAUNCHER_CHECK_ROOT
               const workspaceLifecycle = Effect.suspend(() =>
-                makeWorkspaceLifecycle({
-                  root,
-                  startWorker: (url, options) => {
-                    const worker = new Worker(bundledWorker === null ? url : new URL(bundledWorker), options)
-                    workerExits.push(new Promise(resolve => worker.once('exit', resolve)))
-                    return worker
-                  },
-                })
+                makeWorkspaceLifecycle({ root })
               )
               const exit = await Effect.runPromiseExit(
                 launch(
@@ -2255,14 +2257,9 @@ try {
       assert.equal(warmLeaseProbe.status, 0, warmLeaseProbe.stderr)
 
       const incompleteRoot = join(sandbox, 'incomplete-authority')
-      mkdirSync(join(incompleteRoot, 'repos'), { recursive: true, mode: 0o700 })
       mkdirSync(join(incompleteRoot, 'gates'), { recursive: true, mode: 0o700 })
       mkdirSync(join(incompleteRoot, 'worktrees'), { recursive: true, mode: 0o700 })
-      writeFileSync(
-        join(incompleteRoot, 'protocol.lock'),
-        JSON.stringify({ namespaceId: randomUUID() }),
-        { mode: 0o600 }
-      )
+      writeFileSync(join(incompleteRoot, 'protocol.lock'), '', { mode: 0o600 })
       const incompleteScope = Scope.makeUnsafe()
       try {
         const incompleteLease = await Effect.runPromise(
@@ -2284,12 +2281,9 @@ try {
       const makeWarmRoot = (name: string) => {
         const dir = join(sandbox, name)
         mkdirSync(dir, { mode: 0o700 })
-        for (const sub of ['repos', 'gates', 'worktrees'])
-          mkdirSync(join(dir, sub), { mode: 0o700 })
-        writeFileSync(join(dir, 'protocol.lock'), JSON.stringify({ namespaceId: randomUUID() }), {
-          mode: 0o600,
-        })
-        writeFileSync(join(dir, 'catalog.sqlite'), '', { mode: 0o600 })
+        for (const sub of ['gates', 'worktrees']) mkdirSync(join(dir, sub), { mode: 0o700 })
+        writeFileSync(join(dir, 'protocol.lock'), '', { mode: 0o600 })
+        writeFileSync(join(dir, 'authority.sqlite'), '', { mode: 0o600 })
         return dir
       }
       const assertWarmRefused = async (dir: string, pattern: RegExp) => {
@@ -2309,16 +2303,12 @@ try {
         }
       }
 
-      const symlinkCatalogRoot = makeWarmRoot('warm-symlink-catalog')
-      const catalogTarget = join(sandbox, 'catalog-target.sqlite')
-      writeFileSync(catalogTarget, '', { mode: 0o600 })
-      rmSync(join(symlinkCatalogRoot, 'catalog.sqlite'))
-      symlinkSync(catalogTarget, join(symlinkCatalogRoot, 'catalog.sqlite'))
-      await assertWarmRefused(symlinkCatalogRoot, /Unsafe dev storage file/)
-
-      const corruptProtocolRoot = makeWarmRoot('warm-corrupt-protocol')
-      writeFileSync(join(corruptProtocolRoot, 'protocol.lock'), 'not-json\n', { mode: 0o600 })
-      await assertWarmRefused(corruptProtocolRoot, /Dev storage lock does not match/)
+      const symlinkDbRoot = makeWarmRoot('warm-symlink-db')
+      const dbTarget = join(sandbox, 'db-target.sqlite')
+      writeFileSync(dbTarget, '', { mode: 0o600 })
+      rmSync(join(symlinkDbRoot, 'authority.sqlite'))
+      symlinkSync(dbTarget, join(symlinkDbRoot, 'authority.sqlite'))
+      await assertWarmRefused(symlinkDbRoot, /Unsafe dev storage file/)
 
       const fileAsRoot = join(sandbox, 'warm-file-as-root')
       writeFileSync(fileAsRoot, '', { mode: 0o600 })
@@ -2462,7 +2452,7 @@ try {
     }
   )
   await claim(
-    'makeDirectWorkspaceLifecycle runs inspect, check, release and releasePreExisting in-process and rejects interactive-only operations',
+    'makeWorkspaceLifecycle runs inspect, check, release and releasePreExisting in-process and rejects symlinked roots',
     async () => {
       const directRoot = join(sandbox, 'direct-lifecycle-authority')
       const directRepo = join(sandbox, 'direct-lifecycle-repo')
@@ -2487,7 +2477,7 @@ try {
       const directScope = Scope.makeUnsafe()
       try {
         const direct = await Effect.runPromise(
-          Scope.provide(directScope)(makeDirectWorkspaceLifecycle({ root: directRoot }))
+          Scope.provide(directScope)(makeWorkspaceLifecycle({ root: directRoot }))
         )
         assert.equal(direct.root, directRoot)
         const listed = await Effect.runPromise(direct.inspect({ cwd: directRepo }))
@@ -2506,22 +2496,6 @@ try {
         )
         assert.equal(cleanedPreExisting.length, 1)
         assert.equal(cleanedPreExisting[0]?.outcome, 'released')
-        const unsupportedExit = await Effect.runPromiseExit(
-          direct.attach({
-            conversation: {
-              sessionId: 'direct-attach',
-              sessionFile: join(sandbox, 'direct-attach.jsonl'),
-              dataHome,
-            },
-            cwd: directRepo,
-          })
-        )
-        assert.equal(Exit.isFailure(unsupportedExit), true)
-        if (Exit.isFailure(unsupportedExit)) {
-          const squashed = Cause.squash(unsupportedExit.cause)
-          assert.ok(squashed instanceof WorkspaceError)
-          assert.equal(squashed.outcome, 'invalid')
-        }
       } finally {
         await Effect.runPromise(Scope.close(directScope, Exit.void))
       }
@@ -2531,7 +2505,7 @@ try {
       const symlinkResult = await Effect.runPromise(
         Effect.scoped(
           runReadOnlyWorkspaceCommand(
-            makeDirectWorkspaceLifecycle({ root: symlinkRoot }),
+            makeWorkspaceLifecycle({ root: symlinkRoot }),
             { kind: 'list' },
             { repositoryRoot: Effect.succeed(directRepo) }
           )

@@ -260,6 +260,25 @@ export interface HostAdmission {
   readonly clearReaderWarning: (toolCallId: string) => void
 }
 
+const matchesCached = (
+  cached:
+    | {
+        readonly attachment: WorkspaceAttachment
+        readonly workspaceId: string
+        readonly revision: number
+        readonly cwd: string
+      }
+    | undefined,
+  attachment: WorkspaceAttachment,
+  cwd: string
+): boolean =>
+  cached !== undefined &&
+  cached.attachment === attachment &&
+  attachment.admitting !== false &&
+  cached.workspaceId === attachment.binding.workspaceId &&
+  cached.revision === attachment.binding.revision &&
+  cached.cwd === resolve(cwd)
+
 export const makeHostAdmission = Effect.fnUntraced(function* (
   state: HostState,
   deps: HostAdmissionDeps
@@ -268,6 +287,23 @@ export const makeHostAdmission = Effect.fnUntraced(function* (
   const checkoutRoots = new Map<string, string>()
   const readerWarnings = new Map<string, string>()
   let writerWarned = false
+  let cachedRead:
+    | {
+        readonly attachment: WorkspaceAttachment
+        readonly workspaceId: string
+        readonly revision: number
+        readonly cwd: string
+      }
+    | undefined
+  let cachedWrite:
+    | {
+        readonly attachment: WorkspaceAttachment
+        readonly workspaceId: string
+        readonly revision: number
+        readonly cwd: string
+        readonly grant: WorkspaceGrant
+      }
+    | undefined
 
   const resolveCheckoutRoot = Effect.fnUntraced(function* (binding: WorkspaceBinding) {
     const key = `${binding.workspaceId}\0${binding.cwd}`
@@ -440,24 +476,42 @@ export const makeHostAdmission = Effect.fnUntraced(function* (
   })
 
   const admitRead = (toolCallId: string, context: ExtensionContext) =>
-    Effect.map(
-      authorization(context, 'read', context.cwd, 'tool-call', undefined),
-      (admitted): ToolCallEventResult | undefined => {
-        if (admitted.kind === 'refused') return refusalOf(admitted)
-        const mismatch = validateNativeGrant(admitted.grant, context, 'read')
-        if (mismatch) {
-          state.holdAccess('mismatch')
-          return { block: true, terminate: true, reason: mismatch }
-        }
-        if (admitted.warning === undefined) writerWarned = false
-        else {
-          readerWarnings.set(toolCallId, admitted.warning)
-          if (!writerWarned) notify(context, admitted.warning, 'warning')
-          writerWarned = true
-        }
-        return undefined
+    Effect.suspend((): Effect.Effect<ToolCallEventResult | undefined> => {
+      if (!state.isBlocked()) {
+        const attachment = state.activeAttachment
+        if (
+          matchesCached(cachedRead, attachment, context.cwd) &&
+          attachment.hasForeignWriter?.() !== true
+        )
+          return Effect.undefined
       }
-    )
+      return Effect.map(
+        authorization(context, 'read', context.cwd, 'tool-call', undefined),
+        (admitted): ToolCallEventResult | undefined => {
+          if (admitted.kind === 'refused') return refusalOf(admitted)
+          const mismatch = validateNativeGrant(admitted.grant, context, 'read')
+          if (mismatch) {
+            state.holdAccess('mismatch')
+            return { block: true, terminate: true, reason: mismatch }
+          }
+          if (admitted.warning === undefined) {
+            writerWarned = false
+            cachedRead = {
+              attachment: admitted.attachment,
+              workspaceId: admitted.attachment.binding.workspaceId,
+              revision: admitted.attachment.binding.revision,
+              cwd: resolve(admitted.attachment.binding.cwd),
+            }
+          } else {
+            cachedRead = undefined
+            readerWarnings.set(toolCallId, admitted.warning)
+            if (!writerWarned) notify(context, admitted.warning, 'warning')
+            writerWarned = true
+          }
+          return undefined
+        }
+      )
+    })
 
   const admitNativeWrite = Effect.fnUntraced(
     function* (event: HostToolCallEvent, context: ExtensionContext) {
@@ -478,23 +532,29 @@ export const makeHostAdmission = Effect.fnUntraced(function* (
         try: () => classifyWriteDestination(scope, context.cwd, path),
         catch: cause => hostFailure(errorText(cause)),
       })
-      const validate = Effect.suspend(() =>
-        !state.closed &&
-        !state.quitting &&
-        state.replacement === undefined &&
-        !state.isBlocked() &&
-        !state.isDetached(attachment) &&
-        state.activeAttachment === attachment &&
-        attachment.binding.revision === binding.revision &&
-        resolve(context.cwd) === resolve(binding.cwd)
-          ? Effect.void
-          : Effect.fail(
-              new WorkspaceError({
-                outcome: 'blocked',
-                message: 'This conversation changed checkouts or is switching',
-              })
-            )
-      )
+      const makeValidate = (
+        activeAttachment: WorkspaceAttachment,
+        expectedRevision: number,
+        expectedCwd: string
+      ) =>
+        Effect.suspend(() =>
+          !state.closed &&
+          !state.quitting &&
+          state.replacement === undefined &&
+          !state.isBlocked() &&
+          !state.isDetached(activeAttachment) &&
+          state.activeAttachment === activeAttachment &&
+          activeAttachment.binding.revision === expectedRevision &&
+          resolve(context.cwd) === resolve(expectedCwd)
+            ? Effect.void
+            : Effect.fail(
+                new WorkspaceError({
+                  outcome: 'blocked',
+                  message: 'This conversation changed checkouts or is switching',
+                })
+              )
+        )
+      const validate = makeValidate(attachment, binding.revision, binding.cwd)
       yield* validate
       if (destination.kind === 'external') {
         yield* deps.nativeWrites.admit({
@@ -505,9 +565,6 @@ export const makeHostAdmission = Effect.fnUntraced(function* (
         })
         return undefined
       }
-      let operationGrant: WorkspaceGrant
-      let writeScope = scope
-      let admitted = destination
       if (destination.kind === 'foreign') {
         let caller: WorkspaceGrant | undefined
         if (isWithin(state.authority.root, destination.checkout)) {
@@ -522,9 +579,9 @@ export const makeHostAdmission = Effect.fnUntraced(function* (
         })
         if (foreign.kind !== 'ready')
           return yield* hostFailure('no permission to write in the other checkout')
-        writeScope = { checkout: foreign.grant.checkout, authorityRoot: state.authority.root }
+        const writeScope = { checkout: foreign.grant.checkout, authorityRoot: state.authority.root }
         const scopedCwd = foreign.grant.checkout
-        admitted = yield* Effect.try({
+        const admitted = yield* Effect.try({
           try: () => classifyWriteDestination(writeScope, scopedCwd, destination.operand),
           catch: cause => hostFailure(errorText(cause)),
         })
@@ -535,58 +592,83 @@ export const makeHostAdmission = Effect.fnUntraced(function* (
           cwd: scopedCwd,
         })
         if (operation.kind !== 'ready') return yield* hostFailure(WRITE_ADMISSION_CHANGED)
-        operationGrant = operation.grant
-      } else if (destination.kind === 'artifact') {
-        const writer = yield* admitWriter(context)
-        if (writer.kind === 'refused') return writer.refusal
-        if (writer.grant.taskId !== scope.taskId)
+        yield* deps.nativeWrites
+          .admit({
+            toolCallId: event.toolCallId,
+            scope: writeScope,
+            destination: admitted,
+            lifecycle: { kind: 'workspace', attachment, grant: operation.grant },
+          })
+          .pipe(
+            Effect.tapError(() =>
+              settleRefusedOperation(
+                attachment,
+                operation.grant,
+                context,
+                event.toolName,
+                'native-file-write'
+              )
+            )
+          )
+        return undefined
+      }
+      if (destination.kind === 'artifact') {
+        let activeValidate = validate
+        const grant = matchesCached(cachedWrite, attachment, context.cwd)
+          ? cachedWrite?.grant
+          : undefined
+        if (grant === undefined) {
+          const writer = yield* admitWriter(context)
+          if (writer.kind === 'refused') return writer.refusal
+          if (writer.grant.taskId !== scope.taskId)
+            return yield* hostFailure('the task changed before writing the file')
+          cachedWrite = {
+            attachment: writer.attachment,
+            workspaceId: writer.attachment.binding.workspaceId,
+            revision: writer.attachment.binding.revision,
+            cwd: resolve(writer.attachment.binding.cwd),
+            grant: writer.grant,
+          }
+          activeValidate = makeValidate(
+            writer.attachment,
+            writer.attachment.binding.revision,
+            writer.attachment.binding.cwd
+          )
+        } else if (grant.taskId !== scope.taskId) {
           return yield* hostFailure('the task changed before writing the file')
+        }
         yield* deps.nativeWrites.admit({
           toolCallId: event.toolCallId,
           scope,
           destination,
-          lifecycle: { kind: 'local', validate },
+          lifecycle: { kind: 'local', validate: activeValidate },
         })
         return undefined
-      } else {
-        const writer = yield* admitWriter(context, {
-          toolName: event.toolName,
-          operation: { kind: 'native-file-write', path, cwd: context.cwd },
-        })
-        if (writer.kind === 'refused') return writer.refusal
-        const { scoped } = writer
-        if (scoped instanceof WorkspaceError) return yield* scoped
-        if (scoped === undefined) return yield* hostFailure(WRITE_ADMISSION_CHANGED)
-        if (writer.attachment !== attachment) {
-          yield* settleRefusedOperation(
-            writer.attachment,
-            scoped,
-            context,
-            event.toolName,
-            'native-file-write'
-          )
-          return yield* hostFailure(WRITE_ADMISSION_CHANGED)
-        }
-        operationGrant = scoped
       }
-      yield* deps.nativeWrites
-        .admit({
-          toolCallId: event.toolCallId,
-          scope: writeScope,
-          destination: admitted,
-          lifecycle: { kind: 'workspace', attachment, grant: operationGrant },
-        })
-        .pipe(
-          Effect.tapError(() =>
-            settleRefusedOperation(
-              attachment,
-              operationGrant,
-              context,
-              event.toolName,
-              'native-file-write'
-            )
-          )
+      let activeValidate = validate
+      if (!matchesCached(cachedWrite, attachment, context.cwd)) {
+        const writer = yield* admitWriter(context)
+        if (writer.kind === 'refused') return writer.refusal
+        if (writer.attachment !== attachment) return yield* hostFailure(WRITE_ADMISSION_CHANGED)
+        cachedWrite = {
+          attachment: writer.attachment,
+          workspaceId: writer.attachment.binding.workspaceId,
+          revision: writer.attachment.binding.revision,
+          cwd: resolve(writer.attachment.binding.cwd),
+          grant: writer.grant,
+        }
+        activeValidate = makeValidate(
+          writer.attachment,
+          writer.attachment.binding.revision,
+          writer.attachment.binding.cwd
         )
+      }
+      yield* deps.nativeWrites.admit({
+        toolCallId: event.toolCallId,
+        scope,
+        destination,
+        lifecycle: { kind: 'local', validate: activeValidate },
+      })
       return undefined
     },
     (effect, event) =>

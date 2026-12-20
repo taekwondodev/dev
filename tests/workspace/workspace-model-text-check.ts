@@ -127,8 +127,8 @@ await claim('a check states that it changes nothing and gives each verdict as on
     nextActions: [],
     residual: [],
     target: {
-      source: 'origin-github',
-      description: 'owner/repo refs/heads/main',
+      source: 'origin-remote',
+      description: 'origin/main (abcdef123456)',
     },
     completion: {
       kind: 'finished',
@@ -154,7 +154,7 @@ await claim('a check states that it changes nothing and gives each verdict as on
         role: 'agent',
         verdict: 'finished (nothing-left)',
         reason: 'Nothing remains.',
-        target: 'owner/repo refs/heads/main',
+        target: 'origin/main (abcdef123456)',
         reasons: ['This conversation holds 1 use(s) here; they end when it quits.'],
       },
     ],

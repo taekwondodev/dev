@@ -20,13 +20,15 @@ import * as Layer from 'effect/Layer'
 import { cleanConversations } from '../src/launcher/conversation-cleanup.ts'
 import { WorkStore, workStoreLayer } from '../src/work/store.ts'
 import { AttemptId, GenerationId, SessionId, TaskId } from '../src/work/domain.ts'
-import { acquireRuntime } from '../src/workspace/runtime-coordination.ts'
+import {
+  acquireConversationPresence,
+  acquireRuntime,
+} from '../src/workspace/runtime-coordination.ts'
 import { WorkspaceAuthority } from '../src/workspace/authority.ts'
 import { conversationInUse, withDisposableConversation } from '../src/workspace/retention.ts'
 import { conversationRecord } from '../src/workspace/attachment.ts'
-import { acquireConversationPresence } from '../src/workspace/gates.ts'
 import { makeWorkspaceLifecycle } from '../src/workspace/lifecycle.ts'
-import { openLifecycle, startBundledWorker } from './workspace/workspace-test-lifecycle.ts'
+import { openLifecycle } from './workspace/workspace-test-lifecycle.ts'
 import { loadPi, findRecentSession } from '../src/core/pi-runtime.ts'
 
 const RETAINED = 3
@@ -200,10 +202,7 @@ try {
         )
         const { taskId, workspaceId } = attachment.binding
         assert.ok(taskId)
-        const lateLifecycle = yield* makeWorkspaceLifecycle({
-          root: namespace,
-          startWorker: startBundledWorker,
-        })
+        const lateLifecycle = yield* makeWorkspaceLifecycle({ root: namespace })
         const lateAttachment = yield* lateLifecycle.attach({
           conversation,
           cwd: repository,

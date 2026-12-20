@@ -13,7 +13,7 @@ export type FlockAcquireResult =
     }
   | { readonly ok: false; readonly kind: 'busy' | 'missing' | 'unsafe' }
 
-export type FlockProbeResult = 'held' | 'free' | 'missing' | 'unsafe' | 'mismatch'
+export type FlockProbeResult = 'held' | 'free' | 'missing' | 'unsafe'
 
 export type WriteDestinationInspection =
   | {
@@ -94,7 +94,7 @@ export interface DevNative {
     create: boolean
   ) => FlockAcquireResult
   readonly flockRelease: (fd: number) => void
-  readonly flockProbe: (path: string, shared: boolean, expectedMarker?: string) => FlockProbeResult
+  readonly flockProbe: (path: string, shared: boolean) => FlockProbeResult
   readonly syncFileCoW: (source: string, destination: string, allowReuse: boolean) => void
   readonly syncDirectoryCoW: (
     source: string,

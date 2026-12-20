@@ -5,7 +5,6 @@ import { join } from 'node:path'
 import type {
   SweepReceipt,
   SweepRow,
-  TaskTarget,
   WorkspaceGrant,
   WorkspaceId,
 } from '../../src/workspace/domain.ts'
@@ -21,7 +20,6 @@ export const sweepSandbox = (name: string): string =>
 
 export const git = (args: readonly string[], cwd: string): string =>
   execFileSync('git', [...args], { cwd, encoding: 'utf8' }).trim()
-export const localMain: TaskTarget = { kind: 'local', ref: 'refs/heads/main' }
 
 export const ready = (result: Awaited<ReturnType<TestAttachment['authorize']>>): WorkspaceGrant => {
   if (result.kind !== 'ready')

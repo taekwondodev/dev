@@ -29,7 +29,7 @@ import {
   type WorkspaceGrant,
   type WorkspaceId,
 } from '../domain.ts'
-import { acquirePathGates, releaseGates } from '../gates.ts'
+import { acquirePathGates, releaseGates } from '../runtime-coordination.ts'
 import { hasNoCommits } from '../git.ts'
 import { missingCheckoutText, releaseOnceStopped } from '../labels.ts'
 import { classifyWriteDestination, isWithin } from '../paths.ts'
@@ -315,14 +315,18 @@ export const reserveForTask = (
     })
     deleteReservation(db, recorded)
   }
-  putReservation(db, {
-    id: claim.reservationId,
-    taskId: claim.taskId,
-    workspaceId: source.workspace.id,
-    acquisitionId: claim.acquisitionId,
-    revision: 0,
-    createdAt: now(),
-  })
+  putReservation(
+    db,
+    {
+      id: claim.reservationId,
+      taskId: claim.taskId,
+      workspaceId: source.workspace.id,
+      acquisitionId: claim.acquisitionId,
+      revision: 0,
+      createdAt: now(),
+    },
+    source.repo
+  )
 }
 
 const writerWarning = (
@@ -376,7 +380,7 @@ export const authorizeRead = (
       createdAt: now(),
       updatedAt: now(),
     } satisfies UseRecord
-    inDb(authority, repo, db => transaction(db, () => putUse(db, use)))
+    inDb(authority, repo, db => transaction(db, () => putUse(db, use, repo)))
     const grant = toGrant(authority, repo, workspace, use, cwd, 'read')
     const lease: GrantLease = {
       grant,
@@ -413,7 +417,9 @@ export const executionUse = (
     updatedAt: now(),
     reason: undefined,
   } satisfies UseRecord
-  inDb(authority, parent.repositoryId, db => transaction(db, () => putUse(db, use)))
+  inDb(authority, parent.repositoryId, db =>
+    transaction(db, () => putUse(db, use, parent.repositoryId))
+  )
   const grant = { ...parent.grant, useId: use.id } satisfies WorkspaceGrant
   const lease: GrantLease = {
     grant,
@@ -526,7 +532,7 @@ export const authorizeScoped = (
         current.use.taskId !== prechecked.use.taskId
       )
         requireReview('Checkout permission changed before the operation')
-      putUse(db, use)
+      putUse(db, use, withinLease.repositoryId)
     })
   )
   const grant = toGrant(authority, withinLease.repositoryId, workspace, use, cwd, 'write')

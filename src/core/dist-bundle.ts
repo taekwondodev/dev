@@ -4,10 +4,10 @@ import { join, resolve } from 'node:path'
 import { INSTALLATION_ROOT, RUNTIME_ENTRIES, type RuntimeEntryName } from './installation-root.ts'
 
 export const LAUNCHER_ENTRY = RUNTIME_ENTRIES['launcher-runtime']
-const SPLIT_STANDALONE_ENTRIES = [
-  ['workspace-worker', 'ww'],
-  ['cleanup-runtime', 'cr'],
-] as const satisfies readonly (readonly [RuntimeEntryName, string])[]
+const SPLIT_STANDALONE_ENTRIES = [['cleanup-runtime', 'cr']] as const satisfies readonly (readonly [
+  RuntimeEntryName,
+  string,
+])[]
 const FLAT_STANDALONE_ENTRY_NAMES = ['launcher-cli'] as const satisfies readonly RuntimeEntryName[]
 const STANDALONE_ENTRY_NAMES = [
   ...SPLIT_STANDALONE_ENTRIES.map(([name]) => name),

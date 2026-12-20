@@ -48,7 +48,7 @@ import * as NodeServices from '@effect/platform-node/NodeServices'
 import { switchNotRequested } from '../../src/workspace/model-text.ts'
 import { interactiveStartup } from '../../src/launcher/runtime.ts'
 import { authorityPaths } from '../../src/workspace/authority-root.ts'
-import { acquirePathGates, releaseGates } from '../../src/workspace/gates.ts'
+import { acquirePathGates, releaseGates } from '../../src/workspace/runtime-coordination.ts'
 import { openLifecycle } from './workspace-test-lifecycle.ts'
 
 const { pi, packageInfo, importFromPi } = await loadInstalledPi()
@@ -1535,7 +1535,10 @@ try {
           `This conversation already works for task ${paused.taskId} in ${paused.checkout}.`
         )
         await opened.runtime.session.prompt('/workspace resume not-a-task')
-        assert.match(shown(opened.runtime).at(-1) ?? '', /^Task must be an exact ID/)
+        assert.match(
+          shown(opened.runtime).at(-1) ?? '',
+          /^Task must be an ID or at least 6 hex characters/
+        )
       } finally {
         await opened.close()
       }

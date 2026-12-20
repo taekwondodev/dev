@@ -123,7 +123,8 @@ const commitMutation = (state: AttemptState, mutate: () => boolean): TransitionO
 }
 
 export const applySpawn = (state: AttemptState, pid: number): TransitionOutcome => {
-  if (!isAttemptActive(state) || state.record.cancelRequestedAt !== undefined) return rejected(state)
+  if (!isAttemptActive(state) || state.record.cancelRequestedAt !== undefined)
+    return rejected(state)
   return commitMutation(state, () => {
     let didChange = putField(state.record, 'pid', pid)
     if (state.root === undefined) state.root = { pid, parent: 0, group: pid, birth: undefined }
@@ -136,7 +137,8 @@ export const applySpawn = (state: AttemptState, pid: number): TransitionOutcome 
 }
 
 export const applyStart = (state: AttemptState): TransitionOutcome => {
-  if (!isAttemptActive(state) || state.record.cancelRequestedAt !== undefined) return rejected(state)
+  if (!isAttemptActive(state) || state.record.cancelRequestedAt !== undefined)
+    return rejected(state)
   return commitMutation(state, () => {
     if (state.record.status !== 'running') {
       state.record = { ...state.record, status: 'running', completedAt: undefined }
@@ -159,10 +161,7 @@ export const applyProgress = (
   return commitMutation(state, () => applyProgressFields(state.record, facts))
 }
 
-export const applyResult = (
-  state: AttemptState,
-  facts: AttemptResultFacts
-): TransitionOutcome => {
+export const applyResult = (state: AttemptState, facts: AttemptResultFacts): TransitionOutcome => {
   if (
     !isAttemptActive(state) ||
     state.record.cancelRequestedAt !== undefined ||
@@ -274,8 +273,7 @@ export const applyComplete = (
 ): TransitionOutcome => {
   if (!isAttemptActive(state)) return rejected(state)
   const { exitCode } = state.record
-  const cleanupBlocked =
-    state.record.cleanupError !== undefined || facts.cleanupError !== undefined
+  const cleanupBlocked = state.record.cleanupError !== undefined || facts.cleanupError !== undefined
   const succeeded =
     state.record.kind === 'process'
       ? typeof exitCode === 'number' &&
@@ -291,8 +289,7 @@ export const applyComplete = (
     terminalStatus = 'cancelled'
   }
   return commitMutation(state, () => {
-    if (facts.cleanupError !== undefined)
-      putField(state.record, 'cleanupError', facts.cleanupError)
+    if (facts.cleanupError !== undefined) putField(state.record, 'cleanupError', facts.cleanupError)
     if (
       state.record.kind === 'agent' &&
       !state.resultReceived &&
@@ -312,5 +309,4 @@ export const applyNote = (
   state: AttemptState,
   field: 'persistenceError' | 'deliveryError' | 'cleanupError' | 'gateReleaseWarning',
   message: string
-): TransitionOutcome =>
-  commitMutation(state, () => putField(state.record, field, message))
+): TransitionOutcome => commitMutation(state, () => putField(state.record, field, message))

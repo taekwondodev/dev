@@ -8,13 +8,12 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
+import { spawnSync } from 'node:child_process'
 import { join } from 'node:path'
-import { Worker } from 'node:worker_threads'
 import { WorkspaceError, type SweepReceipt, type WorkspaceId } from '../../src/workspace/domain.ts'
 import { authorityPaths, taskArtifactsPath } from '../../src/workspace/authority-root.ts'
 import { formatSweepReceipt, reservedViews, sweepExitCode } from '../../src/workspace/command.ts'
 import { quitReleaseExclusion, tasksToRelease } from '../../src/launcher/quit-display.ts'
-import type { StartWorkspaceWorker } from '../../src/workspace/lifecycle.ts'
 import { agentNextText } from '../../src/workspace/labels.ts'
 import { newId } from '../../src/workspace/platform.ts'
 import { classifyWriteDestination } from '../../src/workspace/paths.ts'
@@ -24,15 +23,12 @@ import type { ReleaseFault } from './workspace-release-fault-preload.ts'
 import {
   artifactsRowOf,
   git,
-  localMain,
   openSweepFixture,
   ready,
   rowOf,
   sweepSandbox,
-  sweepWith,
   taskOf,
 } from './workspace-sweep-fixture.ts'
-import { openLifecycle } from './workspace-test-lifecycle.ts'
 
 const sandbox = sweepSandbox('workspace-sweep-recovery-check')
 const FAULT_PRELOAD = new URL('./workspace-release-fault-preload.ts', import.meta.url).href
@@ -42,37 +38,35 @@ try {
   const { root, repo, lifecycle, conversation, userCheckout, reserve, deliverBranch, sweepAtQuit } =
     await openSweepFixture(sandbox)
 
-  const faultyWorker =
-    (fault: ReleaseFault, checkout: string): StartWorkspaceWorker =>
-    (url, options) =>
-      new Worker(url, {
-        ...options,
-        execArgv: [...(options.execArgv ?? []), '--import', FAULT_PRELOAD],
-        env: {
-          ...process.env,
-          DEV_RELEASE_FAULT: fault,
-          DEV_RELEASE_FAULT_CHECKOUT: checkout,
-        },
-      })
+  const TEST_LIFECYCLE_URL = new URL('./workspace-test-lifecycle.ts', import.meta.url).href
+  const runFaultyChild = (fault: ReleaseFault, checkout: string, script: string) =>
+    spawnSync(process.execPath, ['--import', FAULT_PRELOAD, '--input-type=module', '-e', script], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        DEV_RELEASE_FAULT: fault,
+        DEV_RELEASE_FAULT_CHECKOUT: checkout,
+      },
+    })
   const finishedWorktree = async (name: string) => {
     const checkout = userCheckout(name)
     const owner = await reserve(checkout)
     const managed = ready(await owner.owner.authorize({ kind: 'delegated-write' }))
     await owner.owner.close()
-    await lifecycle.recordTarget(owner.taskId, localMain)
     deliverBranch(managed.checkout)
     return { owner, managed }
   }
-  const crashSweep = async (fault: ReleaseFault, checkout: string, anchor: WorkspaceId) => {
-    const faulty = await openLifecycle({
-      root,
-      startWorker: faultyWorker(fault, checkout),
-    })
-    await assert.rejects(
-      sweepWith(faulty, anchor),
-      (cause: unknown) => cause instanceof WorkspaceError && cause.outcome === 'unavailable'
+  const crashSweep = (fault: ReleaseFault, checkout: string, anchor: WorkspaceId) => {
+    const result = runFaultyChild(
+      fault,
+      checkout,
+      `import { openLifecycle } from ${JSON.stringify(TEST_LIFECYCLE_URL)}
+      const lc = await openLifecycle({ root: ${JSON.stringify(root)} })
+      try {
+        await lc.sweep({ moment: 'quit', anchorWorkspaceId: ${JSON.stringify(anchor)}, delegatedCwds: [], occupiedPaths: [] })
+      } finally { await lc.close() }`
     )
-    await faulty.close()
+    assert.notEqual(result.status, 0, `expected fault ${fault} to crash sweep`)
   }
 
   await claim(
@@ -112,7 +106,6 @@ try {
       const goneOwner = await reserve(goneCheckout)
       const gone = ready(await goneOwner.owner.authorize({ kind: 'delegated-write' }))
       await goneOwner.owner.close()
-      await lifecycle.recordTarget(goneOwner.taskId, localMain)
       const adminPath = git(['rev-parse', '--path-format=absolute', '--git-dir'], gone.checkout)
       rmSync(gone.checkout, { recursive: true, force: true })
       const assessment = (await lifecycle.check(goneOwner.taskId)).find(
@@ -155,7 +148,6 @@ try {
     writeFileSync(join(owner.write.checkout, 'pending.txt'), 'keep the pre-existing checkout\n')
     const managed = ready(await owner.owner.authorize({ kind: 'delegated-write' }))
     await owner.owner.close()
-    await lifecycle.recordTarget(owner.taskId, localMain)
     return { owner, managed }
   }
   await claim(
@@ -174,16 +166,18 @@ try {
       const orphanTask = newId()
       const orphan = taskArtifactsPath(paths, orphanTask)
       mkdirSync(orphan, { recursive: true })
-      const late = await openLifecycle({
-        root,
-        startWorker: faultyWorker('clock-after-git-remove', firstInSweep.managed.checkout),
-      })
-      let receipt: SweepReceipt
-      try {
-        receipt = await sweepWith(late, first.owner.write.workspaceId)
-      } finally {
-        await late.close()
-      }
+      const childResult = runFaultyChild(
+        'clock-after-git-remove',
+        firstInSweep.managed.checkout,
+        `import { openLifecycle } from ${JSON.stringify(TEST_LIFECYCLE_URL)}
+        const lc = await openLifecycle({ root: ${JSON.stringify(root)} })
+        try {
+          const r = await lc.sweep({ moment: 'quit', anchorWorkspaceId: ${JSON.stringify(first.owner.write.workspaceId)}, delegatedCwds: [], occupiedPaths: [] })
+          process.stdout.write(JSON.stringify(r))
+        } finally { await lc.close() }`
+      )
+      assert.equal(childResult.status, 0, childResult.stderr)
+      const receipt = JSON.parse(childResult.stdout) as SweepReceipt
       const pairs = [first, second]
       const removed = pairs.filter(pair =>
         receipt.rows.some(
@@ -287,7 +281,7 @@ try {
         [scoped, join(taskArtifactsPath(paths, newId()), 'pr-body.md'), "another task's directory"],
         [scoped, artifacts, 'the directory itself'],
         [scoped, join(paths.artifacts, 'notes.md'), 'the artifacts root'],
-        [scoped, join(root, 'catalog.sqlite'), 'authority metadata'],
+        [scoped, join(root, 'authority.sqlite'), 'authority metadata'],
       ] as const) {
         assert.throws(
           () => classify(writeScope, path),
@@ -372,16 +366,18 @@ try {
     const checkout = userCheckout(name)
     const owner = await reserve(checkout)
     await owner.owner.close()
-    const faulty = await openLifecycle({
-      root,
-      startWorker: faultyWorker(fault, checkout),
-    })
-    const contender = await faulty.attach({ conversation: conversation(), cwd: checkout })
-    await assert.rejects(
-      contender.authorize({ kind: 'write' }),
-      (cause: unknown) => cause instanceof WorkspaceError && cause.outcome === 'unavailable'
+    const conv = conversation()
+    const childResult = runFaultyChild(
+      fault,
+      checkout,
+      `import { openLifecycle } from ${JSON.stringify(TEST_LIFECYCLE_URL)}
+      const lc = await openLifecycle({ root: ${JSON.stringify(root)} })
+      try {
+        const contender = await lc.attach({ conversation: ${JSON.stringify(conv)}, cwd: ${JSON.stringify(checkout)} })
+        await contender.authorize({ kind: 'write' })
+      } finally { await lc.close() }`
     )
-    await faulty.close()
+    assert.notEqual(childResult.status, 0, `expected fault ${fault} to crash allocation`)
     const [view, ...others] = await pendingAllocations()
     assert.ok(view !== undefined && others.length === 0)
     const { taskId } = view

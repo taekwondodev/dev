@@ -4,11 +4,18 @@ import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
 import * as Schema from 'effect/Schema'
 import { errorText } from '../core/error-text.ts'
-import { resumeCandidates, checkoutInspectionFailedText } from './command.ts'
 import { authorityPaths, taskArtifactsPath } from './authority-root.ts'
+import {
+  checkoutInspectionFailedText,
+  existingTaskArtifacts,
+  resumableWorkspaces,
+  resolveTaskId,
+  resumeCandidates,
+} from './command.ts'
 import type { IsolateTarget, WorkspaceView } from './domain.ts'
+import { worktreeStatus } from './git.ts'
+import { agentNextText, describedHead } from './labels.ts'
 import { SWITCH_REQUESTED, switchNotRequested } from './model-text.ts'
-import { agentNextText } from './labels.ts'
 import { privateDirectory } from './platform.ts'
 import {
   WorkspaceToolError,
@@ -29,46 +36,103 @@ interface ToolReply {
   readonly terminate: boolean
 }
 
+const sourceDirtyCounts = (
+  cwd: string
+): { readonly tracked: number; readonly untracked: number } | undefined => {
+  try {
+    const status = worktreeStatus(cwd)
+    if (status.tracked.length === 0 && status.untracked.length === 0) return undefined
+    return { tracked: status.tracked.length, untracked: status.untracked.length }
+  } catch {
+    return undefined
+  }
+}
+
 export const executeWorkspaceTool = async (
   options: WorkspaceToolOptions,
   input: unknown,
   signal: AbortSignal | undefined,
   context: ExtensionContext
 ) => {
+  const status = Effect.fnUntraced(function* () {
+    const { binding } = options.attachment()
+    const views = yield* options.lifecycle
+      .inspect({ cwd: binding.cwd })
+      .pipe(Effect.mapError(error => refuse(checkoutInspectionFailedText(error.message))))
+    const currentView = views.find(view => view.workspaceId === binding.workspaceId)
+    const artifactsPath = existingTaskArtifacts(options.lifecycle.root, binding.taskId)
+    const paused = resumableWorkspaces(views)
+      .filter(candidate => candidate.view.workspaceId !== binding.workspaceId)
+      .map(({ view }) => {
+        const entry: Record<string, unknown> = {
+          taskId: view.taskId,
+          workspaceId: view.workspaceId,
+          path: view.path,
+        }
+        if (view.head !== undefined) entry.head = describedHead(view.head)
+        return entry
+      })
+    const value = {
+      workspaceId: binding.workspaceId,
+      ...(binding.taskId === undefined ? {} : { taskId: binding.taskId }),
+      cwd: binding.cwd,
+      ...(currentView === undefined
+        ? {}
+        : {
+            origin: currentView.origin,
+            ...(currentView.head === undefined ? {} : { head: describedHead(currentView.head) }),
+          }),
+      ...(artifactsPath === undefined ? {} : { artifactsPath }),
+      paused,
+    }
+    return { value, model: value, terminate: false }
+  })
+
   const resume = Effect.fnUntraced(function* (
     decoded: Extract<WorkspaceToolInput, { readonly action: 'resume' }>
   ) {
     const attachment = options.attachment()
+    const taskId = yield* resolveTaskId(options.lifecycle, decoded.taskId).pipe(
+      Effect.mapError(error => refuse(error.message))
+    )
     const views = yield* options.lifecycle
-      .inspect({ taskId: decoded.taskId })
+      .inspect({ taskId })
       .pipe(Effect.mapError(error => refuse(checkoutInspectionFailedText(error.message))))
     const declined = options.declinedSwitch(attachment)
     if (declined !== undefined) return yield* refuse(switchNotRequested(declined))
-    const candidates = resumeCandidates(views, decoded.taskId)
-    const candidate =
-      decoded.workspaceId === undefined
-        ? candidates.find(() => candidates.length === 1)
-        : candidates.find(entry => entry.view.workspaceId === decoded.workspaceId)
+    const candidates = resumeCandidates(views, taskId)
+    const workspacePrefix = decoded.workspaceId?.toLowerCase()
+    const matchedCandidates =
+      workspacePrefix === undefined
+        ? candidates
+        : candidates.filter(entry => entry.view.workspaceId.startsWith(workspacePrefix))
+    const candidate = matchedCandidates.length === 1 ? matchedCandidates[0] : undefined
     if (candidate === undefined) {
       const resumable = candidates.map(entry => viewText(entry.view)).join(' | ')
       if (candidates.length === 0)
         return yield* refuse(
-          `Task ${decoded.taskId} has no checkout you can resume: ${views.map(viewText).join(' | ') || 'no saved checkouts'}`
+          `Task ${taskId} has no checkout you can resume: ${views.map(viewText).join(' | ') || 'no saved checkouts'}`
         )
       if (decoded.workspaceId === undefined)
         return yield* refuse(
-          `Task ${decoded.taskId} has several paused checkouts; pass one workspaceId: ${resumable}`
+          `Task ${taskId} has several paused checkouts; pass one workspaceId: ${resumable}`
         )
-      const selected = views.filter(view => view.workspaceId === decoded.workspaceId).map(viewText)
+      if (matchedCandidates.length > 1)
+        return yield* refuse(
+          `Checkout prefix ${decoded.workspaceId} matches several paused checkouts for task ${taskId}; pass more characters: ${matchedCandidates.map(entry => entry.view.workspaceId).join(', ')}`
+        )
+      const selected = views
+        .filter(view => view.workspaceId.startsWith(workspacePrefix ?? ''))
+        .map(viewText)
       return yield* refuse(
-        `Checkout ${decoded.workspaceId} is not resumable for task ${decoded.taskId}: ${selected.join(' | ') || 'checkout not found'}. Resumable: ${resumable}`
+        `Checkout ${decoded.workspaceId} is not resumable for task ${taskId}: ${selected.join(' | ') || 'checkout not found'}. Resumable: ${resumable}`
       )
     }
     const { binding } = attachment
-    if (candidate.view.workspaceId === binding.workspaceId && binding.taskId === decoded.taskId) {
+    if (candidate.view.workspaceId === binding.workspaceId && binding.taskId === taskId) {
       const value = {
         resumed: 'already-here',
-        taskId: decoded.taskId,
+        taskId,
         workspaceId: binding.workspaceId,
       }
       return { value, model: value, terminate: false }
@@ -80,7 +144,7 @@ export const executeWorkspaceTool = async (
     if (request !== 'requested') return yield* refuse(switchNotRequested(request))
     const value = {
       resumed: 'requested',
-      taskId: decoded.taskId,
+      taskId,
       workspaceId: candidate.view.workspaceId,
       path: candidate.view.path,
     }
@@ -100,6 +164,7 @@ export const executeWorkspaceTool = async (
     const attachment = options.attachment()
     const declined = options.declinedSwitch(attachment)
     if (declined !== undefined) return yield* refuse(switchNotRequested(declined))
+    const sourceCwd = attachment.binding.cwd
     const target: IsolateTarget = {
       ...(decoded.branch === undefined ? {} : { branch: decoded.branch }),
       ...(decoded.newBranch === undefined ? {} : { newBranch: decoded.newBranch }),
@@ -123,6 +188,7 @@ export const executeWorkspaceTool = async (
         terminate: false,
       }
     }
+    const sourceDirty = sourceDirtyCounts(sourceCwd)
     const request = options.requestSwitch(result.handoff, 'tool-isolate', attachment, context)
     if (request !== 'requested') return yield* refuse(switchNotRequested(request))
     const value = {
@@ -130,12 +196,17 @@ export const executeWorkspaceTool = async (
       workspaceId: result.handoff.target.workspaceId,
       path: result.handoff.target.cwd,
       ...(result.handoff.head === undefined ? {} : { head: result.handoff.head }),
+      ...(sourceDirty === undefined ? {} : { sourceDirty: { ...sourceDirty, path: sourceCwd } }),
     }
+    const dirtyNotice =
+      sourceDirty === undefined
+        ? ''
+        : ` Uncommitted changes (${sourceDirty.tracked} tracked, ${sourceDirty.untracked} untracked) stayed in ${sourceCwd} and were not copied.`
     return {
       value,
       model: {
         ...value,
-        note: `${SWITCH_REQUESTED} No other calls run meanwhile.`,
+        note: `${SWITCH_REQUESTED} No other calls run meanwhile.${dirtyNotice}`,
       },
       terminate: true,
     }
@@ -180,36 +251,18 @@ export const executeWorkspaceTool = async (
     }
   })
 
-  const setTarget = Effect.fnUntraced(function* (
-    decoded: Extract<WorkspaceToolInput, { readonly action: 'set-target' }>
-  ) {
-    const { binding } = options.attachment()
-    const taskId = decoded.taskId ?? binding.taskId
-    if (taskId === undefined)
-      return yield* refuse(
-        'This conversation gets a task when dev first allows a write. Pass taskId to select another task.'
-      )
-    yield* options.lifecycle
-      .recordTarget({ taskId, target: decoded.target })
-      .pipe(
-        Effect.mapError(error => refuse(`Could not save the destination branch: ${error.message}`))
-      )
-    const value = { recorded: 'target', taskId, target: decoded.target }
-    return { value, model: value, terminate: false }
-  })
-
   const run: Effect.Effect<ToolReply, WorkspaceToolError> = decodeInput(input, {
     onExcessProperty: 'error',
   }).pipe(
     Effect.mapError(cause => refuse(cause.message)),
     Effect.flatMap((decoded): Effect.Effect<ToolReply, WorkspaceToolError> => {
       switch (decoded.action) {
+        case 'status':
+          return status()
         case 'resume':
           return resume(decoded)
         case 'isolate':
           return isolate(decoded)
-        case 'set-target':
-          return setTarget(decoded)
         case 'artifacts':
           return artifacts()
       }

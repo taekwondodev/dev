@@ -78,9 +78,13 @@ export class WorkspaceEngine {
     this.authority = new WorkspaceAuthority(root)
   }
 
+  get paths() {
+    return this.authority.paths
+  }
+
   warm(): void {
     if (this.closed) return
-    if (existsSync(this.authority.paths.protocol) && existsSync(this.authority.paths.catalog))
+    if (existsSync(this.authority.paths.protocol) && existsSync(this.authority.paths.database))
       this.authority.initialize()
   }
 
@@ -97,10 +101,17 @@ export class WorkspaceEngine {
     }
   }
 
-  run<A>(work: (authority: WorkspaceAuthority) => A | Promise<A>): Promise<A> {
+  run<A>(work: (authority: WorkspaceAuthority) => A): Promise<A> {
     return attempt(() => {
       if (this.closed) blocked(CHECKOUT_SERVICE_CLOSED)
       return this.authority.withHandles(() => work(this.authority))
+    })
+  }
+
+  runAsync<A>(work: (authority: WorkspaceAuthority) => Promise<A>): Promise<A> {
+    return attempt(() => {
+      if (this.closed) blocked(CHECKOUT_SERVICE_CLOSED)
+      return work(this.authority)
     })
   }
 
@@ -109,8 +120,8 @@ export class WorkspaceEngine {
     readonly cwd: string
     readonly selection?: WorkspaceSelection
   }): Promise<EngineAttachment> {
-    return this.run(authority => {
-      const attached = attachConversation(authority, this.states, input)
+    return this.runAsync(async authority => {
+      const attached = await attachConversation(authority, this.states, input)
       return new EngineAttachment(attached.state, attached.targetOperationId)
     })
   }

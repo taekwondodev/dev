@@ -1,13 +1,13 @@
 import type { DatabaseSync } from 'node:sqlite'
 import * as Schema from 'effect/Schema'
+import { errorText } from '../core/error-text.ts'
 import {
   AllocationReasonSchema,
   blocked,
-  requireReview,
   CommitSha,
   ReleaseDeciderSchema,
+  requireReview,
   Revision,
-  TaskTargetSchema,
   WorkspaceAccessSchema,
   WorkspaceBindingSchema,
   WorkspaceEffectSchema,
@@ -20,27 +20,25 @@ import {
   type WorkspaceOrigin,
 } from './domain.ts'
 import { canonicalGitWorkspace, type GitWorkspace } from './git.ts'
-import { canonicalPathSlot } from './paths.ts'
-import { encode, parseRecord, rows, first, statement, textField, type SqlRow } from './sqlite.ts'
-import { errorText } from '../core/error-text.ts'
 import { checkoutUseStage, pendingStage, releaseOnceStopped } from './labels.ts'
-import { newId, now, hash } from './platform.ts'
+import { canonicalPathSlot } from './paths.ts'
+import { hash, newId, now } from './platform.ts'
+import { encode, first, parseRecord, rows, statement, textField, type SqlRow } from './sqlite.ts'
 
 const TaskSchema = Schema.Struct({
   id: WorkspaceId,
   repositoryId: WorkspaceId,
-  target: Schema.optional(TaskTargetSchema),
   revision: Revision,
   createdAt: Schema.Finite,
 })
-export const RepositoryCatalogSchema = Schema.Struct({
+
+export const RepositorySchema = Schema.Struct({
   id: WorkspaceId,
   commonPath: Schema.NonEmptyString,
   objectFormat: Schema.NonEmptyString,
-  state: Schema.Literals(['provisioning', 'ready']),
-  provisionId: WorkspaceId,
   revision: Revision,
 })
+
 const WorkspaceSchema = Schema.Struct({
   id: WorkspaceId,
   repositoryId: WorkspaceId,
@@ -50,13 +48,13 @@ const WorkspaceSchema = Schema.Struct({
   commonPath: Schema.NonEmptyString,
   objectFormat: Schema.NonEmptyString,
   origin: WorkspaceOriginSchema,
-
   status: Schema.Literals(['provisioning', 'ready', 'removed']),
   allocationOperationId: Schema.optional(WorkspaceId),
   removalOperationId: Schema.optional(WorkspaceId),
   revision: Revision,
   createdAt: Schema.Finite,
 })
+
 const ReservationSchema = Schema.Struct({
   id: WorkspaceId,
   taskId: WorkspaceId,
@@ -65,12 +63,14 @@ const ReservationSchema = Schema.Struct({
   revision: Revision,
   createdAt: Schema.Finite,
 })
+
 export const BindingSchema = Schema.Struct({
   key: Schema.NonEmptyString,
   ...WorkspaceBindingSchema.fields,
   pendingOperationId: Schema.optional(WorkspaceId),
   superseded: Schema.optional(Schema.Boolean),
 })
+
 export const UseSchema = Schema.Struct({
   id: WorkspaceId,
   workspaceId: WorkspaceId,
@@ -100,6 +100,7 @@ export const UseSchema = Schema.Struct({
   createdAt: Schema.Finite,
   updatedAt: Schema.Finite,
 })
+
 export const OperationPhase = Schema.Literals([
   'intent',
   'started',
@@ -108,6 +109,7 @@ export const OperationPhase = Schema.Literals([
   'unknown',
   'review-required',
 ])
+
 const TransitionOperationFields = {
   id: WorkspaceId,
   phase: OperationPhase,
@@ -126,6 +128,7 @@ const TransitionOperationFields = {
   createdAt: Schema.Finite,
   result: Schema.optional(Schema.String),
 }
+
 const TransitionOperationSchema = Schema.Union([
   Schema.Struct({
     ...TransitionOperationFields,
@@ -142,6 +145,7 @@ const TransitionOperationSchema = Schema.Union([
     ]),
   }),
 ])
+
 const ReleaseOperationSchema = Schema.Struct({
   id: WorkspaceId,
   kind: Schema.Literal('release'),
@@ -158,10 +162,11 @@ const ReleaseOperationSchema = Schema.Struct({
   createdAt: Schema.Finite,
   result: Schema.optional(Schema.String),
 })
+
 export const OperationSchema = Schema.Union([TransitionOperationSchema, ReleaseOperationSchema])
 
-type TaskRecord = typeof TaskSchema.Type
-export type RepositoryCatalogRecord = typeof RepositoryCatalogSchema.Type
+export type TaskRecord = typeof TaskSchema.Type
+export type RepositoryRecord = typeof RepositorySchema.Type
 export type WorkspaceRecord = typeof WorkspaceSchema.Type
 export type ReservationRecord = typeof ReservationSchema.Type
 export type BindingRecord = typeof BindingSchema.Type
@@ -174,83 +179,196 @@ export const operationRevision = (operation: OperationRecord): number =>
   operation.kind === 'release'
     ? operation.expectedReservationRevision
     : operation.expectedBindingRevision
+
 const OPEN_PHASES = "('intent','started','unknown','review-required')"
 
-export const getTask = (db: DatabaseSync, id: string): TaskRecord | undefined => {
-  const row = first(db, 'SELECT payload FROM tasks WHERE id=?', id)
+const recordedRepository = (row: SqlRow): RepositoryRecord => {
+  const record = parseRecord(RepositorySchema, row.payload, `repository ${String(row.id ?? '')}`)
+  if (
+    row.id !== record.id ||
+    row.common_path !== record.commonPath ||
+    row.object_format !== record.objectFormat ||
+    row.revision !== record.revision
+  )
+    requireReview(`Corrupt repository record: ${record.id}`)
+  return record
+}
+
+export const getRepository = (db: DatabaseSync, id: string): RepositoryRecord | undefined => {
+  const row = first(
+    db,
+    'SELECT id, common_path, object_format, revision, payload FROM repositories WHERE id=?',
+    id
+  )
+  return row === undefined ? undefined : recordedRepository(row)
+}
+
+export const getRepositoryByCommonPath = (
+  db: DatabaseSync,
+  commonPath: string
+): RepositoryRecord | undefined => {
+  const row = first(
+    db,
+    'SELECT id, common_path, object_format, revision, payload FROM repositories WHERE common_path=?',
+    commonPath
+  )
+  return row === undefined ? undefined : recordedRepository(row)
+}
+
+export const listAllRepositories = (db: DatabaseSync): RepositoryRecord[] =>
+  rows(
+    db,
+    'SELECT id, common_path, object_format, revision, payload FROM repositories ORDER BY common_path'
+  ).map(recordedRepository)
+
+export const putRepository = (db: DatabaseSync, value: RepositoryRecord): void => {
+  statement(
+    db,
+    'INSERT INTO repositories(id, common_path, object_format, revision, payload) VALUES(?,?,?,?,?)'
+  ).run(value.id, value.commonPath, value.objectFormat, value.revision, encode(value))
+}
+
+export const getTask = (
+  db: DatabaseSync,
+  id: string,
+  repositoryId: WorkspaceId
+): TaskRecord | undefined => {
+  const row = first(
+    db,
+    'SELECT payload FROM tasks WHERE id=? AND repository_id=?',
+    id,
+    repositoryId
+  )
   return row === undefined ? undefined : parseRecord(TaskSchema, row.payload, `task ${id}`)
 }
+
 export const putTask = (db: DatabaseSync, value: TaskRecord): void => {
-  statement(db, 'INSERT INTO tasks(id, revision, payload) VALUES(?,?,?)').run(
+  statement(db, 'INSERT INTO tasks(id, repository_id, revision, payload) VALUES(?,?,?,?)').run(
     value.id,
+    value.repositoryId,
     value.revision,
     encode(value)
   )
 }
-export const saveTask = (db: DatabaseSync, value: TaskRecord): void => {
-  const result = statement(
-    db,
-    'UPDATE tasks SET revision=?, payload=? WHERE id=? AND revision=?'
-  ).run(value.revision, encode(value), value.id, value.revision - 1)
-  if (Number(result.changes) !== 1) requireReview(`Task record changed concurrently: ${value.id}`)
-}
+
 const WORKSPACE_ROW = 'SELECT id, payload FROM workspaces'
 const recordedWorkspace = (row: SqlRow): WorkspaceRecord =>
   parseRecord(WorkspaceSchema, row.payload, `checkout ${String(row.id ?? '')}`)
+
 export const getWorkspace = (db: DatabaseSync, id: string): WorkspaceRecord | undefined => {
   const row = first(db, `${WORKSPACE_ROW} WHERE id=?`, id)
   return row === undefined ? undefined : recordedWorkspace(row)
 }
-export const getAllWorkspaces = (db: DatabaseSync): WorkspaceRecord[] =>
-  rows(db, `${WORKSPACE_ROW} ORDER BY path`).map(recordedWorkspace)
-export const getTaskWorkspaces = (db: DatabaseSync, taskId: string): WorkspaceRecord[] =>
-  rows(
-    db,
-    `SELECT DISTINCT workspaces.id, workspaces.payload FROM workspaces
-      LEFT JOIN reservations ON reservations.workspace_id=workspaces.id
-      LEFT JOIN tasks ON tasks.id=reservations.task_id
-      WHERE reservations.task_id=? OR tasks.id=? ORDER BY workspaces.path`,
-    taskId,
-    taskId
+
+export const repositoryForWorkspace = (
+  db: DatabaseSync,
+  workspaceId: WorkspaceId
+): WorkspaceId | undefined => {
+  const row = first(db, 'SELECT repository_id FROM workspaces WHERE id=?', workspaceId)
+  return row === undefined ? undefined : WorkspaceId.make(textField(row, 'repository_id'))
+}
+
+export const getAllWorkspaces = (db: DatabaseSync, repositoryId?: WorkspaceId): WorkspaceRecord[] =>
+  (repositoryId === undefined
+    ? rows(db, `${WORKSPACE_ROW} ORDER BY path`)
+    : rows(db, `${WORKSPACE_ROW} WHERE repository_id=? ORDER BY path`, repositoryId)
   ).map(recordedWorkspace)
+
+export const getTaskWorkspaces = (
+  db: DatabaseSync,
+  taskId: string,
+  repositoryId?: WorkspaceId
+): WorkspaceRecord[] =>
+  (repositoryId === undefined
+    ? rows(
+        db,
+        `SELECT DISTINCT workspaces.id, workspaces.payload FROM workspaces
+          LEFT JOIN reservations ON reservations.workspace_id=workspaces.id
+          LEFT JOIN tasks ON tasks.id=reservations.task_id AND tasks.repository_id=workspaces.repository_id
+          WHERE reservations.task_id=? OR tasks.id=? ORDER BY workspaces.path`,
+        taskId,
+        taskId
+      )
+    : rows(
+        db,
+        `SELECT DISTINCT workspaces.id, workspaces.payload FROM workspaces
+          LEFT JOIN reservations ON reservations.workspace_id=workspaces.id
+          LEFT JOIN tasks ON tasks.id=reservations.task_id AND tasks.repository_id=workspaces.repository_id
+          WHERE workspaces.repository_id=? AND (reservations.task_id=? OR tasks.id=?) ORDER BY workspaces.path`,
+        repositoryId,
+        taskId,
+        taskId
+      )
+  ).map(recordedWorkspace)
+
 export const getTaskReservedWorkspaces = (
   db: DatabaseSync,
-  taskId: string
-): { readonly reservation: ReservationRecord; readonly workspace: WorkspaceRecord }[] => {
-  const joined = rows(
-    db,
-    `SELECT
-      reservations.id AS r_id,
-      reservations.payload AS r_payload,
-      workspaces.id AS w_id,
-      workspaces.payload AS w_payload
-    FROM reservations
-    LEFT JOIN workspaces ON workspaces.id=reservations.workspace_id
-    WHERE reservations.task_id=?
-    ORDER BY reservations.id`,
-    taskId
-  )
-  const result: { readonly reservation: ReservationRecord; readonly workspace: WorkspaceRecord }[] =
-    []
+  taskId: string,
+  repositoryId?: WorkspaceId
+): {
+  readonly repo: WorkspaceId
+  readonly reservation: ReservationRecord
+  readonly workspace: WorkspaceRecord
+}[] => {
+  const joined =
+    repositoryId === undefined
+      ? rows(
+          db,
+          `SELECT
+            reservations.repository_id AS repo_id,
+            reservations.id AS r_id,
+            reservations.payload AS r_payload,
+            workspaces.id AS w_id,
+            workspaces.payload AS w_payload
+          FROM reservations
+          LEFT JOIN workspaces ON workspaces.id=reservations.workspace_id
+          WHERE reservations.task_id=?
+          ORDER BY reservations.id`,
+          taskId
+        )
+      : rows(
+          db,
+          `SELECT
+            reservations.repository_id AS repo_id,
+            reservations.id AS r_id,
+            reservations.payload AS r_payload,
+            workspaces.id AS w_id,
+            workspaces.payload AS w_payload
+          FROM reservations
+          LEFT JOIN workspaces ON workspaces.id=reservations.workspace_id
+          WHERE reservations.task_id=? AND reservations.repository_id=?
+          ORDER BY reservations.id`,
+          taskId,
+          repositoryId
+        )
+  const result: {
+    readonly repo: WorkspaceId
+    readonly reservation: ReservationRecord
+    readonly workspace: WorkspaceRecord
+  }[] = []
   for (const row of joined) {
     const reservation = recordedReservation({ id: row.r_id, payload: row.r_payload })
     if (row.w_id === null || row.w_id === undefined)
       requireReview(`Checkout kept for task is missing: ${reservation.workspaceId}`)
     const workspace = recordedWorkspace({ id: row.w_id, payload: row.w_payload })
-    result.push({ reservation, workspace })
+    const repo = WorkspaceId.make(textField(row, 'repo_id'))
+    result.push({ repo, reservation, workspace })
   }
   return result
 }
+
 export const getWorkspaceByPath = (db: DatabaseSync, path: string): WorkspaceRecord | undefined => {
   const row = first(db, `${WORKSPACE_ROW} WHERE path_key=?`, hash(canonicalPathSlot(path)))
   return row === undefined ? undefined : recordedWorkspace(row)
 }
+
 export const putWorkspace = (db: DatabaseSync, value: WorkspaceRecord): void => {
   statement(
     db,
-    'INSERT INTO workspaces(id,path_key,path,origin,status,revision,payload) VALUES(?,?,?,?,?,?,?)'
+    'INSERT INTO workspaces(id,repository_id,path_key,path,origin,status,revision,payload) VALUES(?,?,?,?,?,?,?,?)'
   ).run(
     value.id,
+    value.repositoryId,
     value.pathKey,
     value.path,
     value.origin,
@@ -259,9 +377,11 @@ export const putWorkspace = (db: DatabaseSync, value: WorkspaceRecord): void => 
     encode(value)
   )
 }
+
 const RESERVATION_ROW = 'SELECT id, payload FROM reservations'
 const recordedReservation = (row: SqlRow): ReservationRecord =>
   parseRecord(ReservationSchema, row.payload, `kept-checkout record ${String(row.id ?? '')}`)
+
 export const getReservation = (
   db: DatabaseSync,
   workspaceIdValue: string
@@ -269,27 +389,47 @@ export const getReservation = (
   const row = first(db, `${RESERVATION_ROW} WHERE workspace_id=?`, workspaceIdValue)
   return row === undefined ? undefined : recordedReservation(row)
 }
+
 export const getReservationById = (db: DatabaseSync, id: string): ReservationRecord | undefined => {
   const row = first(db, `${RESERVATION_ROW} WHERE id=?`, id)
   return row === undefined ? undefined : recordedReservation(row)
 }
-export const getAllReservations = (db: DatabaseSync): Map<WorkspaceId, ReservationRecord> => {
+
+export const getAllReservations = (
+  db: DatabaseSync,
+  repositoryId?: WorkspaceId
+): Map<WorkspaceId, ReservationRecord> => {
   const byWorkspace = new Map<WorkspaceId, ReservationRecord>()
-  for (const row of rows(
-    db,
-    'SELECT id, payload FROM reservations WHERE workspace_id IN (SELECT id FROM workspaces)'
-  )) {
+  const list =
+    repositoryId === undefined
+      ? rows(
+          db,
+          'SELECT id, payload FROM reservations WHERE workspace_id IN (SELECT id FROM workspaces)'
+        )
+      : rows(
+          db,
+          'SELECT id, payload FROM reservations WHERE repository_id=? AND workspace_id IN (SELECT id FROM workspaces WHERE repository_id=?)',
+          repositoryId,
+          repositoryId
+        )
+  for (const row of list) {
     const reservation = recordedReservation(row)
     byWorkspace.set(reservation.workspaceId, reservation)
   }
   return byWorkspace
 }
-export const putReservation = (db: DatabaseSync, value: ReservationRecord): void => {
+
+export const putReservation = (
+  db: DatabaseSync,
+  value: ReservationRecord,
+  repositoryId: WorkspaceId
+): void => {
   statement(
     db,
-    'INSERT INTO reservations(id,workspace_id,task_id,acquisition_id,revision,payload) VALUES(?,?,?,?,?,?)'
+    'INSERT INTO reservations(id,repository_id,workspace_id,task_id,acquisition_id,revision,payload) VALUES(?,?,?,?,?,?,?)'
   ).run(
     value.id,
+    repositoryId,
     value.workspaceId,
     value.taskId,
     value.acquisitionId ?? null,
@@ -309,6 +449,7 @@ export const deleteReservation = (db: DatabaseSync, value: ReservationRecord): v
     value.workspaceId
   )
 }
+
 export const startedRelease = (
   repo: WorkspaceId,
   reservation: ReservationRecord,
@@ -336,9 +477,11 @@ export const forgetReservation = (db: DatabaseSync, value: ReservationRecord): v
   statement(db, 'DELETE FROM reservations WHERE id=?').run(value.id)
   statement(db, 'DELETE FROM uses WHERE workspace_id=?').run(value.workspaceId)
 }
+
 export const deleteUses = (db: DatabaseSync, ids: readonly WorkspaceId[]): void => {
   for (const id of ids) statement(db, 'DELETE FROM uses WHERE id=?').run(id)
 }
+
 export const saveWorkspace = (db: DatabaseSync, value: WorkspaceRecord): void => {
   const result = statement(
     db,
@@ -356,6 +499,7 @@ export const saveWorkspace = (db: DatabaseSync, value: WorkspaceRecord): void =>
   if (Number(result.changes) !== 1)
     requireReview(`Checkout record changed concurrently: ${value.id}`)
 }
+
 export const updateReservation = (db: DatabaseSync, value: ReservationRecord): void => {
   const result = statement(
     db,
@@ -372,44 +516,87 @@ export const updateReservation = (db: DatabaseSync, value: ReservationRecord): v
   if (Number(result.changes) !== 1)
     requireReview(`Checkout hold changed concurrently or disappeared: ${value.id}`)
 }
-const BINDING_ROW = 'SELECT conversation_key, payload FROM bindings'
+
+const BINDING_ROW = 'SELECT conversation_key, repository_id, payload FROM bindings'
 const recordedBinding = (row: SqlRow): BindingRecord =>
   parseRecord(
     BindingSchema,
     row.payload,
     `checkout record of conversation ${String(row.conversation_key ?? '')}`
   )
-export const getBinding = (db: DatabaseSync, key: string): BindingRecord | undefined => {
-  const row = first(db, `${BINDING_ROW} WHERE conversation_key=?`, key)
+
+export const getBinding = (
+  db: DatabaseSync,
+  key: string,
+  repositoryId: WorkspaceId
+): BindingRecord | undefined => {
+  const row = first(
+    db,
+    `${BINDING_ROW} WHERE conversation_key=? AND repository_id=?`,
+    key,
+    repositoryId
+  )
   return row === undefined ? undefined : recordedBinding(row)
 }
-export const getAllBindings = (db: DatabaseSync): BindingRecord[] =>
-  rows(db, `${BINDING_ROW} ORDER BY conversation_key`).map(recordedBinding)
+
+export const findActiveBindings = (
+  db: DatabaseSync,
+  key: string
+): { readonly repo: WorkspaceId; readonly binding: BindingRecord }[] =>
+  rows(db, `${BINDING_ROW} WHERE conversation_key=? AND superseded=0`, key)
+    .map(row => ({
+      repo: WorkspaceId.make(textField(row, 'repository_id')),
+      binding: recordedBinding(row),
+    }))
+    .filter(({ binding }) => binding.superseded !== true)
+
+export const getAllBindings = (db: DatabaseSync, repositoryId?: WorkspaceId): BindingRecord[] =>
+  (repositoryId === undefined
+    ? rows(db, `${BINDING_ROW} ORDER BY conversation_key`)
+    : rows(db, `${BINDING_ROW} WHERE repository_id=? ORDER BY conversation_key`, repositoryId)
+  ).map(recordedBinding)
 
 export const getBindingRows = (db: DatabaseSync, workspaceIdValue: string): BindingRecord[] =>
   rows(db, `${BINDING_ROW} WHERE workspace_id=? ORDER BY conversation_key`, workspaceIdValue).map(
     recordedBinding
   )
-export const putBinding = (db: DatabaseSync, value: BindingRecord): void => {
+
+export const putBinding = (
+  db: DatabaseSync,
+  value: BindingRecord,
+  repositoryId: WorkspaceId
+): void => {
   statement(
     db,
-    `INSERT INTO bindings(conversation_key,workspace_id,task_id,revision,payload) VALUES(?,?,?,?,?)
-    ON CONFLICT(conversation_key) DO UPDATE SET workspace_id=excluded.workspace_id,task_id=excluded.task_id,revision=excluded.revision,payload=excluded.payload`
-  ).run(value.key, value.workspaceId, value.taskId ?? null, value.revision, encode(value))
+    `INSERT INTO bindings(conversation_key,repository_id,workspace_id,task_id,superseded,revision,payload) VALUES(?,?,?,?,?,?,?)
+    ON CONFLICT(conversation_key,repository_id) DO UPDATE SET workspace_id=excluded.workspace_id,task_id=excluded.task_id,superseded=excluded.superseded,revision=excluded.revision,payload=excluded.payload`
+  ).run(
+    value.key,
+    repositoryId,
+    value.workspaceId,
+    value.taskId ?? null,
+    value.superseded === true ? 1 : 0,
+    value.revision,
+    encode(value)
+  )
 }
+
 const USE_ROW = 'SELECT id, payload FROM uses'
 const recordedUse = (row: SqlRow): UseRecord =>
   parseRecord(UseSchema, row.payload, `checkout use ${String(row.id ?? '')}`)
+
 export const getUse = (db: DatabaseSync, id: string): UseRecord | undefined => {
   const row = first(db, `${USE_ROW} WHERE id=?`, id)
   return row === undefined ? undefined : recordedUse(row)
 }
-export const putUse = (db: DatabaseSync, value: UseRecord): void => {
+
+export const putUse = (db: DatabaseSync, value: UseRecord, repositoryId: WorkspaceId): void => {
   statement(
     db,
-    'INSERT INTO uses(id,workspace_id,task_id,reservation_id,acquisition_id,access,stage,within_use_id,revision,payload) VALUES(?,?,?,?,?,?,?,?,?,?)'
+    'INSERT INTO uses(id,repository_id,workspace_id,task_id,reservation_id,acquisition_id,access,stage,within_use_id,revision,payload) VALUES(?,?,?,?,?,?,?,?,?,?,?)'
   ).run(
     value.id,
+    repositoryId,
     value.workspaceId,
     value.taskId ?? null,
     value.reservationId ?? null,
@@ -421,6 +608,7 @@ export const putUse = (db: DatabaseSync, value: UseRecord): void => {
     encode(value)
   )
 }
+
 export const saveUse = (
   db: DatabaseSync,
   value: UseRecord,
@@ -454,19 +642,23 @@ export const saveUse = (
   )
   if (Number(result.changes) !== 1) requireReview(`Dev lost track of checkout access: ${value.id}`)
 }
+
 const OPERATION_ROW = 'SELECT id, payload FROM operations'
 const recordedOperation = (row: SqlRow): OperationRecord =>
   parseRecord(OperationSchema, row.payload, `operation ${String(row.id ?? '')}`)
+
 export const getOperation = (db: DatabaseSync, id: string): OperationRecord | undefined => {
   const row = first(db, `${OPERATION_ROW} WHERE id=?`, id)
   return row === undefined ? undefined : recordedOperation(row)
 }
+
 export const putOperation = (db: DatabaseSync, value: OperationRecord): void => {
   statement(
     db,
-    'INSERT INTO operations(id,kind,phase,workspace_id,task_id,revision,created_at,payload) VALUES(?,?,?,?,?,?,?,?)'
+    'INSERT INTO operations(id,repository_id,kind,phase,workspace_id,task_id,revision,created_at,payload) VALUES(?,?,?,?,?,?,?,?,?)'
   ).run(
     value.id,
+    value.repositoryId,
     value.kind,
     value.phase,
     value.workspaceId,
@@ -476,6 +668,7 @@ export const putOperation = (db: DatabaseSync, value: OperationRecord): void => 
     encode(value)
   )
 }
+
 export const saveOperation = (db: DatabaseSync, value: OperationRecord): void => {
   const result = statement(
     db,
@@ -492,6 +685,7 @@ export const saveOperation = (db: DatabaseSync, value: OperationRecord): void =>
   )
   if (Number(result.changes) !== 1) requireReview(`Checkout operation disappeared: ${value.id}`)
 }
+
 const operationsWhere = (
   db: DatabaseSync,
   condition: string,
@@ -500,6 +694,7 @@ const operationsWhere = (
   rows(db, `${OPERATION_ROW} WHERE ${condition} ORDER BY created_at,id`, ...params).map(
     recordedOperation
   )
+
 const isRelease = (operation: OperationRecord): operation is ReleaseOperationRecord =>
   operation.kind === 'release'
 
@@ -507,24 +702,36 @@ export const isUnresolvedRelease = (
   operation: OperationRecord
 ): operation is ReleaseOperationRecord =>
   isRelease(operation) && operation.phase !== 'confirmed' && operation.phase !== 'cancelled'
-export const openOperations = (db: DatabaseSync, workspaceIdValue?: string): OperationRecord[] =>
-  workspaceIdValue === undefined
-    ? operationsWhere(db, `phase IN ${OPEN_PHASES}`)
-    : operationsWhere(db, `workspace_id=? AND phase IN ${OPEN_PHASES}`, workspaceIdValue)
+
+export const openOperations = (
+  db: DatabaseSync,
+  workspaceIdValue?: string,
+  repositoryId?: WorkspaceId
+): OperationRecord[] => {
+  if (workspaceIdValue !== undefined)
+    return operationsWhere(db, `workspace_id=? AND phase IN ${OPEN_PHASES}`, workspaceIdValue)
+  if (repositoryId !== undefined)
+    return operationsWhere(db, `repository_id=? AND phase IN ${OPEN_PHASES}`, repositoryId)
+  return operationsWhere(db, `phase IN ${OPEN_PHASES}`)
+}
+
 export type AllocationOperationRecord = Extract<
   TransitionOperationRecord,
   { readonly kind: 'allocation' }
 >
+
 export const unfinishedAllocations = (
   db: DatabaseSync,
-  taskIdValue?: string
+  taskIdValue?: string,
+  repositoryId?: WorkspaceId
 ): AllocationOperationRecord[] =>
-  openOperations(db).filter(
+  openOperations(db, undefined, repositoryId).filter(
     (operation): operation is AllocationOperationRecord =>
       operation.kind === 'allocation' &&
       (taskIdValue === undefined || operation.taskId === taskIdValue) &&
       getWorkspace(db, operation.workspaceId) === undefined
   )
+
 export const assertNoUnresolvedRelease = (db: DatabaseSync, workspaceIdValue: string): void => {
   const unresolved = unresolvedReleases(db, workspaceIdValue)
   if (unresolved.length > 0)
@@ -532,38 +739,63 @@ export const assertNoUnresolvedRelease = (db: DatabaseSync, workspaceIdValue: st
       `Release ${unresolved.map(operation => `${operation.id} (${pendingStage(operation.phase)})`).join(', ')} did not finish on checkout ${workspaceIdValue}. Do not retry this call. ${[...new Set(unresolved.map(operation => operation.taskId))].map(taskId => releaseOnceStopped(taskId)).join(' ')} That retries the release; check its result.`
     )
 }
+
 export const unresolvedReleases = (
   db: DatabaseSync,
   workspaceIdValue: string
 ): ReleaseOperationRecord[] => openOperations(db, workspaceIdValue).filter(isUnresolvedRelease)
-export const confirmedReleases = (db: DatabaseSync, taskId: string): ReleaseOperationRecord[] =>
-  operationsWhere(db, "task_id=? AND kind='release' AND phase='confirmed'", taskId).filter(
-    isRelease
-  )
+
+export const confirmedReleases = (
+  db: DatabaseSync,
+  taskId: string,
+  repositoryId?: WorkspaceId
+): ReleaseOperationRecord[] =>
+  (repositoryId === undefined
+    ? operationsWhere(db, "task_id=? AND kind='release' AND phase='confirmed'", taskId)
+    : operationsWhere(
+        db,
+        "task_id=? AND repository_id=? AND kind='release' AND phase='confirmed'",
+        taskId,
+        repositoryId
+      )
+  ).filter(isRelease)
 
 export const getUseRows = (db: DatabaseSync, workspaceIdValue: string): UseRecord[] =>
   rows(db, `${USE_ROW} WHERE workspace_id=? ORDER BY id`, workspaceIdValue).map(recordedUse)
+
 export const getAllUseRowsForActiveWorkspaces = (
-  db: DatabaseSync
+  db: DatabaseSync,
+  repositoryId?: WorkspaceId
 ): Map<WorkspaceId, UseRecord[]> => {
   const byWorkspace = new Map<WorkspaceId, UseRecord[]>()
-  for (const row of rows(
-    db,
-    "SELECT id, payload FROM uses WHERE workspace_id IN (SELECT id FROM workspaces WHERE status<>'removed') ORDER BY id"
-  )) {
+  const list =
+    repositoryId === undefined
+      ? rows(
+          db,
+          "SELECT id, payload FROM uses WHERE workspace_id IN (SELECT id FROM workspaces WHERE status<>'removed') ORDER BY id"
+        )
+      : rows(
+          db,
+          "SELECT id, payload FROM uses WHERE repository_id=? AND workspace_id IN (SELECT id FROM workspaces WHERE repository_id=? AND status<>'removed') ORDER BY id",
+          repositoryId,
+          repositoryId
+        )
+  for (const row of list) {
     const use = recordedUse(row)
-    const list = byWorkspace.get(use.workspaceId)
-    if (list === undefined) byWorkspace.set(use.workspaceId, [use])
-    else list.push(use)
+    const entries = byWorkspace.get(use.workspaceId)
+    if (entries === undefined) byWorkspace.set(use.workspaceId, [use])
+    else entries.push(use)
   }
   return byWorkspace
 }
+
 export const getActiveUseRows = (db: DatabaseSync, workspaceIdValue: string): UseRecord[] =>
   rows(
     db,
     `${USE_ROW} WHERE workspace_id=? AND stage<>'quiescent' ORDER BY id`,
     workspaceIdValue
   ).map(recordedUse)
+
 export const hasForeignActiveWriter = (
   db: DatabaseSync,
   workspaceIdValue: string,
@@ -574,10 +806,12 @@ export const hasForeignActiveWriter = (
     "SELECT id FROM uses WHERE workspace_id=? AND access='write' AND stage<>'quiescent'",
     workspaceIdValue
   ).some(row => !ownLeaseIds.has(WorkspaceId.make(textField(row, 'id'))))
+
 export const activeDependentUses = (db: DatabaseSync, useIdValue: string): UseRecord[] =>
   rows(db, `${USE_ROW} WHERE within_use_id=? AND stage<>'quiescent' ORDER BY id`, useIdValue).map(
     recordedUse
   )
+
 const assertNoActiveDependentUseInDb = (
   db: DatabaseSync,
   useIdValue: string,
@@ -591,12 +825,13 @@ const assertNoActiveDependentUseInDb = (
         .join(', ')}`
     )
 }
+
 export const assertWithinLiveInDb = (db: DatabaseSync, use: UseRecord): void => {
   if (use.withinUseId === undefined) return
   const parent = getUse(db, use.withinUseId)
   if (parent === undefined)
     requireReview(`The operation lost checkout permission: ${use.withinUseId}`)
-  if (parent.stage !== 'authorized') blocked(`No active permission to start this operation`)
+  if (parent.stage !== 'authorized') blocked('No active permission to start this operation')
 }
 
 export const makeWorkspaceRecord = (
@@ -619,6 +854,7 @@ export const makeWorkspaceRecord = (
   revision: 0,
   createdAt: now(),
 })
+
 export type GitWorkspaceIdentity = Omit<GitWorkspace, 'head'>
 
 export const matchesGitWorkspaceIdentity = (

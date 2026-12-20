@@ -72,7 +72,7 @@ const tty = terminalStyle({ isTTY: true }, {})
 const ttyNoColor = terminalStyle({ isTTY: true }, { NO_COLOR: '1' })
 
 await claim(
-  'mixed quit output gives each task one deduplicated release command without status prose, and marks abandoned use as not offered',
+  'mixed quit output gives each task one deduplicated release command with a concise retention reason, and marks abandoned use as not offered',
   () => {
     const secondUndelivered = row(retained('checkout-modified'), 'retained', undelivered.taskId)
     const duplicateReceipt: SweepReceipt = {
@@ -84,16 +84,16 @@ await claim(
       formatQuitReceipt(duplicateReceipt, 12900, plain),
       [
         '✓ 1 worktree removed · 12.9s',
-        `dev workspace release ${undelivered.taskId}`,
-        `Not offered: dev workspace release ${abandoned.taskId}`,
+        `dev workspace release ${undelivered.taskId}  (unmerged changes)`,
+        `Not offered: dev workspace release ${abandoned.taskId}  (abandoned process)`,
       ].join('\n')
     )
     assert.equal(
       formatQuitReceipt(receipt, 12900, plain, new Set([undelivered.taskId])),
       [
         '✓ 1 worktree removed · 12.9s',
-        `Not offered: dev workspace release ${undelivered.taskId}`,
-        `Not offered: dev workspace release ${abandoned.taskId}`,
+        `Not offered: dev workspace release ${undelivered.taskId}  (unmerged changes)`,
+        `Not offered: dev workspace release ${abandoned.taskId}  (abandoned process)`,
       ].join('\n')
     )
   }

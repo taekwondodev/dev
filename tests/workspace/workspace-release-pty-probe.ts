@@ -17,7 +17,7 @@ import type { WorkspaceAuthorization, WorkspaceGrant } from '../../src/workspace
 import { makeWorkspaceLifecycle } from '../../src/workspace/lifecycle.ts'
 import { newId } from '../../src/workspace/platform.ts'
 import { makeClaims } from './workspace-check-support.ts'
-import { openLifecycle, startBundledWorker } from './workspace-test-lifecycle.ts'
+import { openLifecycle } from './workspace-test-lifecycle.ts'
 
 const sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'dev-workspace-release-pty-')))
 const git = (args: readonly string[], cwd: string) =>
@@ -70,7 +70,6 @@ try {
   const unfinished = ready(await unfinishedOwner.authorize({ kind: 'delegated-write' }))
   await unfinishedOwner.close()
   if (unfinishedTask === undefined) throw new Error('The unfinished fixture carries no task')
-  await lifecycle.recordTarget(unfinishedTask, { kind: 'local', ref: 'refs/heads/main' })
   writeFileSync(join(unfinished.checkout, 'tracked.txt'), 'undelivered edit\n')
 
   const owner = await lifecycle.attach({ conversation: conversationAt('owner'), cwd: repo })
@@ -92,7 +91,7 @@ try {
     process.exitCode = 0
     await Effect.runPromise(
       launch(args, {
-        workspaceLifecycle: makeWorkspaceLifecycle({ root, startWorker: startBundledWorker }),
+        workspaceLifecycle: makeWorkspaceLifecycle({ root }),
       })
     )
     const code = typeof process.exitCode === 'number' ? process.exitCode : 0

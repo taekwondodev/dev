@@ -8,18 +8,15 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
-  readSync,
   realpathSync,
   renameSync,
-  rmSync,
-  writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
 import * as Predicate from 'effect/Predicate'
 import * as Schema from 'effect/Schema'
 import { errorText, hasErrorCode } from './error-text.ts'
 import { INSTALLATION_ROOT } from './installation-root.ts'
-import { native as nativeAddon } from './native.ts'
+import { native as nativeAddon, type FlockAcquireResult } from './native.ts'
 
 export type GateRelease = () => void
 
@@ -39,19 +36,7 @@ export const toCoordinationError = (cause: unknown): CoordinationError =>
         cause,
       })
 
-const LOCK_MARKER = 'dev-lock\n'
-const MAX_VALIDATED_COORDINATION_LOCKS = 512
-const validatedCoordinationLocks = new Set<string>()
 export const RETIRED_CONVERSATION_LOCKS = /^conversations\.[0-9a-f-]{36}\.retired$/
-
-const lstatIfExists = (path: string) => {
-  try {
-    return lstatSync(path)
-  } catch (cause) {
-    if (hasErrorCode(cause, 'ENOENT')) return undefined
-    throw cause
-  }
-}
 
 export const privateLockDirectory = (path: string): void => {
   let fd: number | undefined
@@ -75,39 +60,28 @@ export const privateLockDirectory = (path: string): void => {
   }
 }
 
-const publishLockFile = (path: string): void => {
-  if (lstatIfExists(path) !== undefined) return
-  const candidate = `${path}.${randomUUID()}.tmp`
-  let fd: number | undefined
-  let renamed = false
-  try {
-    fd = openSync(
-      candidate,
-      constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
-      0o600
-    )
-    writeFileSync(fd, LOCK_MARKER, 'utf8')
-    closeSync(fd)
-    fd = undefined
-    renamed = nativeAddon().renameExclusive(candidate, path)
-  } finally {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd)
-      } catch {}
-    }
-    if (!renamed) {
-      try {
-        rmSync(candidate, { force: true })
-      } catch {}
-    }
+export const flockAcquireAsync = async (
+  path: string,
+  shared: boolean,
+  waitMs: number,
+  create: boolean
+): Promise<FlockAcquireResult> => {
+  const addon = nativeAddon()
+  const first = addon.flockAcquire(path, shared, 0, create)
+  if (first.ok || first.kind !== 'busy' || waitMs <= 0) return first
+  const deadline = performance.now() + waitMs
+  let backoffMs = 1
+  for (;;) {
+    const remaining = deadline - performance.now()
+    if (remaining <= 0) return first
+    const step = Math.min(remaining, backoffMs)
+    await new Promise<void>(resolve => {
+      setTimeout(resolve, step)
+    })
+    backoffMs = Math.min(8, backoffMs * 2)
+    const next = addon.flockAcquire(path, shared, 0, create)
+    if (next.ok || next.kind !== 'busy') return next
   }
-}
-
-const readLockMarker = (fd: number): string => {
-  const buffer = Buffer.allocUnsafe(32)
-  const bytes = readSync(fd, buffer, 0, buffer.length, 0)
-  return buffer.toString('utf8', 0, bytes)
 }
 
 export const lockFile = (
@@ -118,36 +92,21 @@ export const lockFile = (
   waitMs = 0
 ): GateRelease => {
   const addon = nativeAddon()
-  let acquired = addon.flockAcquire(path, shared, waitMs, false)
-  if (!acquired.ok && acquired.kind === 'missing' && create) {
-    publishLockFile(path)
-    acquired = addon.flockAcquire(path, shared, waitMs, false)
-  }
+  const acquired = addon.flockAcquire(path, shared, waitMs, create)
   if (!acquired.ok) {
     if (acquired.kind === 'busy') throw new CoordinationError({ message: conflict })
     if (acquired.kind === 'missing') throw new Error(`Lock file does not exist: ${path}`)
     throw new Error(`Invalid lock file: ${path}`)
   }
   const { fd } = acquired
-  try {
-    const cacheKey = `${path}\0${acquired.dev}:${acquired.ino}`
-    if (!validatedCoordinationLocks.has(cacheKey)) {
-      if (readLockMarker(fd) !== LOCK_MARKER) throw new Error(`Unknown lock file format: ${path}`)
-      if (validatedCoordinationLocks.size >= MAX_VALIDATED_COORDINATION_LOCKS)
-        validatedCoordinationLocks.clear()
-      validatedCoordinationLocks.add(cacheKey)
-    }
-    let closed = false
-    return () => {
-      if (closed) return
-      addon.flockRelease(fd)
-      closed = true
-    }
-  } catch (cause) {
+  let closed = false
+  return () => {
+    if (closed) return
     try {
       addon.flockRelease(fd)
-    } catch {}
-    throw cause
+    } finally {
+      closed = true
+    }
   }
 }
 

@@ -24,11 +24,11 @@ import {
 } from './domain.ts'
 import {
   acquirePathGates,
-  acquireConversationPresence,
+  acquireConversationPresenceAsync,
   MOMENTARY_HOLD_WAIT_MS,
   conversationIdentity,
   releaseGates,
-} from './gates.ts'
+} from './runtime-coordination.ts'
 import { canonicalGitWorkspace } from './git.ts'
 import { canonicalPathSlot, conversationFileSlot, isWithin } from './paths.ts'
 import {
@@ -90,7 +90,7 @@ export const conversationRecord = (
 
 const CHECKOUT_CHANGED_DURING_RECOVERY = 'The checkout changed during recovery'
 
-export const attachConversation = (
+export const attachConversation = async (
   authority: WorkspaceAuthority,
   states: Map<string, ConversationState>,
   input: {
@@ -98,10 +98,10 @@ export const attachConversation = (
     cwd: string
     selection?: WorkspaceSelection
   }
-): {
+): Promise<{
   readonly state: ConversationState
   readonly targetOperationId?: WorkspaceId
-} => {
+}> => {
   authority.initialize()
   const normalized = conversationRecord(input.conversation)
   const live = states.get(normalized.key)
@@ -132,7 +132,7 @@ export const attachConversation = (
     return { state: live }
   }
 
-  const presence = acquireConversationPresence(
+  const presence = await acquireConversationPresenceAsync(
     authority.paths,
     normalized.identity,
     MOMENTARY_HOLD_WAIT_MS
@@ -148,11 +148,11 @@ export const attachConversation = (
       const { repo } = previous
       const kept = inDb(authority, repo, db =>
         transaction(db, () => {
-          const current = getBinding(db, normalized.key)
+          const current = getBinding(db, normalized.key, repo)
           if (current === undefined || current.pendingOperationId !== pendingOperationId)
             requireReview('The checkout changed while cancelling the switch')
           const withdrawn = { ...current, pendingOperationId: undefined }
-          putBinding(db, withdrawn)
+          putBinding(db, withdrawn, repo)
           return withdrawn
         })
       )
@@ -174,34 +174,23 @@ export const attachConversation = (
         cwd: selectionCwd(selected.workspace.path, input.cwd, input.selection.preserveCwd),
         revision: (previous?.binding.revision ?? -1) + 1,
       }
-      if (previous === undefined) {
-        authority.indexBinding(selected.repo, binding.key)
-        inDb(authority, selected.repo, db => transaction(db, () => putBinding(db, binding)))
-      } else if (previous.repo === selected.repo) {
-        inDb(authority, selected.repo, db =>
-          transaction(db, () => {
-            const current = getBinding(db, normalized.key)
+      inDb(authority, selected.repo, db =>
+        transaction(db, () => {
+          if (previous !== undefined) {
+            const current = getBinding(db, normalized.key, previous.repo)
             if (current === undefined || current.revision !== previous.binding.revision)
               requireReview(CHECKOUT_CHANGED_DURING_RECOVERY)
-            putBinding(db, binding)
-          })
-        )
-      } else {
-        inDb(authority, previous.repo, db =>
-          transaction(db, () => {
-            const current = getBinding(db, normalized.key)
-            if (current === undefined || current.revision !== previous.binding.revision)
-              requireReview(CHECKOUT_CHANGED_DURING_RECOVERY)
-            putBinding(db, {
-              ...current,
-              superseded: true,
-              pendingOperationId: undefined,
-            })
-          })
-        )
-        inDb(authority, selected.repo, db => transaction(db, () => putBinding(db, binding)))
-        authority.tryIndexBinding(selected.repo, binding.key)
-      }
+            if (previous.repo !== selected.repo) {
+              putBinding(
+                db,
+                { ...current, superseded: true, pendingOperationId: undefined },
+                previous.repo
+              )
+            }
+          }
+          putBinding(db, binding, selected.repo)
+        })
+      )
       repoId = selected.repo
     } else if (previous === undefined) {
       const git = canonicalGitWorkspace(input.cwd)
@@ -217,8 +206,7 @@ export const attachConversation = (
         cwd: actualCwd,
         revision: 0,
       }
-      authority.indexBinding(repoId, binding.key)
-      inDb(authority, repoId, db => transaction(db, () => putBinding(db, binding)))
+      inDb(authority, repoId, db => transaction(db, () => putBinding(db, binding, repoId)))
     } else {
       ;({ repo: repoId, binding } = previous)
       const workspace = inDb(authority, repoId, db => getWorkspace(db, binding.workspaceId))

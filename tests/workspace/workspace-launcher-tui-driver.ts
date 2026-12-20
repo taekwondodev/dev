@@ -9,7 +9,7 @@ import { launch } from '../../src/launcher/runtime.ts'
 import type { WorkspaceLifecycle } from '../../src/workspace/domain.ts'
 import { makeWorkspaceLifecycle } from '../../src/workspace/lifecycle.ts'
 import { loadInstalledPi } from './workspace-check-support.ts'
-import { bundledEntryPath, startBundledWorker } from './workspace-test-lifecycle.ts'
+import { bundledEntryPath } from './workspace-test-lifecycle.ts'
 
 const root = process.env.LAUNCHER_TUI_ROOT
 if (root === undefined || root.length === 0)
@@ -22,7 +22,7 @@ const deliverSigint = Effect.callback<void>(resume => {
   return Effect.sync(() => process.removeListener('SIGINT', delivered))
 })
 
-const openDriverLifecycle = () => makeWorkspaceLifecycle({ root, startWorker: startBundledWorker })
+const openDriverLifecycle = () => makeWorkspaceLifecycle({ root })
 
 const interruptedAfterQuit = Effect.gen(function* () {
   const real = yield* openDriverLifecycle()

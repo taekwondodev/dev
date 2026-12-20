@@ -358,16 +358,13 @@ export const reportTaskArtifacts = (
 
 const decodeTaskId = Schema.decodeUnknownOption(WorkspaceId)
 
-const reservedTaskIds = (authority: WorkspaceAuthority): ReadonlySet<string> => {
-  const ids = new Set<string>()
-  for (const repository of authority.listRepositories()) {
-    inDb(authority, repository.id, db => {
-      for (const row of rows(db, 'SELECT DISTINCT task_id FROM reservations'))
-        ids.add(textField(row, 'task_id'))
-    })
-  }
-  return ids
-}
+const reservedTaskIds = (authority: WorkspaceAuthority): ReadonlySet<string> =>
+  authority.inDb(
+    db =>
+      new Set(
+        rows(db, 'SELECT DISTINCT task_id FROM reservations').map(row => textField(row, 'task_id'))
+      )
+  )
 
 export const removeOrphanArtifacts = (
   authority: WorkspaceAuthority,

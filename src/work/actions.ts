@@ -237,8 +237,7 @@ const resolveAttemptId = (
   return actions.snapshot.pipe(
     Effect.flatMap(snapshot => {
       const matches = snapshot.records.filter(
-        record =>
-          record.owner.taskId === trimmed || (isHexPrefix && record.id.startsWith(lower))
+        record => record.owner.taskId === trimmed || (isHexPrefix && record.id.startsWith(lower))
       )
       if (preferActive) {
         const activeChoice = pickAttemptMatch(

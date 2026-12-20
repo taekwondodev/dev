@@ -39,7 +39,7 @@ import {
   type WriteOperation,
   type WriterAdmission,
 } from '../domain.ts'
-import { acquirePathGates, releaseGates, type PathGates } from '../gates.ts'
+import { acquirePathGates, releaseGates, type PathGates } from '../runtime-coordination.ts'
 import {
   canonicalGitWorkspace,
   changedFileCount,
@@ -403,10 +403,9 @@ const admitFrom = <Reply>(
       createdAt: now(),
       updatedAt: now(),
     } satisfies UseRecord
-    authority.ensureTaskIndexed(source.repo, taskId)
     inDb(authority, source.repo, db =>
       transaction(db, () => {
-        const currentBinding = getBinding(db, state.key)
+        const currentBinding = getBinding(db, state.key, source.repo)
         if (
           currentBinding === undefined ||
           currentBinding.revision !== source.binding.revision ||
@@ -421,10 +420,10 @@ const admitFrom = <Reply>(
           takeover,
           `Another task is keeping this checkout: ${source.workspace.path}`
         )
-        if (getTask(db, taskId) === undefined)
+        if (getTask(db, taskId, source.repo) === undefined)
           putTask(db, { id: taskId, repositoryId: source.repo, revision: 0, createdAt: now() })
-        if (rebound) putBinding(db, updatedBinding)
-        putUse(db, use)
+        if (rebound) putBinding(db, updatedBinding, source.repo)
+        putUse(db, use, source.repo)
       })
     )
     const grant = toGrant(authority, source.repo, source.workspace, use, cwd, 'write')
@@ -562,7 +561,6 @@ const reserveForeignWriter = (
       createdAt: now(),
       updatedAt: now(),
     } satisfies UseRecord
-    authority.ensureTaskIndexed(repo, taskId)
     inDb(authority, repo, db =>
       transaction(db, () => {
         reserveForTask(
@@ -572,9 +570,9 @@ const reserveForeignWriter = (
           takeover,
           keptByAnotherTask
         )
-        if (getTask(db, taskId) === undefined)
+        if (getTask(db, taskId, repo) === undefined)
           putTask(db, { id: taskId, repositoryId: repo, revision: 0, createdAt: now() })
-        putUse(db, use)
+        putUse(db, use, repo)
       })
     )
     const grant = toGrant(authority, repo, workspace, use, cwd, 'write')

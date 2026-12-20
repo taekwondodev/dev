@@ -665,9 +665,7 @@ try {
       assert.equal(lock.ok, true)
       assert.equal(ubsan.flockProbe(lockFile, true), 'held')
       ubsan.flockRelease(lock.fd)
-      writeFileSync(lockFile, 'marker-1', { mode: 0o600 })
-      assert.equal(ubsan.flockProbe(lockFile, true, 'marker-1'), 'free')
-      assert.equal(ubsan.flockProbe(lockFile, true, 'marker-2'), 'mismatch')
+      assert.equal(ubsan.flockProbe(lockFile, true), 'free')
       const ubsanCowSrc = join(probeDir, 'cow-src')
       const ubsanCowDst = join(probeDir, 'cow-dst')
       mkdirSync(join(ubsanCowSrc, 'sub'), { recursive: true })
@@ -709,33 +707,18 @@ try {
   )
 
   await claim(
-    'flockProbe verifies expected marker on the open fd and removePathRecursive removes nested and read-only trees without following symlinks',
+    'flockProbe reports free/held on plain lock files and removePathRecursive removes nested and read-only trees without following symlinks',
     async () => {
       const { native } = await import('../src/core/native.ts')
       const dir = join(root, 'probe-and-remove')
       mkdirSync(dir, { recursive: true, mode: 0o700 })
       const lockPath = join(dir, 'gate.lock')
-      writeFileSync(lockPath, '{"kind":"incarnation","key":"abc"}', { mode: 0o600 })
+      writeFileSync(lockPath, '', { mode: 0o600 })
       chmodSync(lockPath, 0o600)
-      assert.equal(
-        native().flockProbe(lockPath, true, '{"kind":"incarnation","key":"abc"}'),
-        'free'
-      )
-      assert.equal(
-        native().flockProbe(lockPath, true, '{"kind":"incarnation","key":"xyz"}'),
-        'mismatch'
-      )
-      assert.equal(native().flockProbe(lockPath, true, '{"kind":"incarnation"}'), 'mismatch')
-      assert.equal(
-        native().flockProbe(lockPath, true, '{"kind":"incarnation","key":"abc"}extra'),
-        'mismatch'
-      )
+      assert.equal(native().flockProbe(lockPath, true), 'free')
       const held = native().flockAcquire(lockPath, false, 0, false)
       assert.equal(held.ok, true)
-      assert.equal(
-        native().flockProbe(lockPath, true, '{"kind":"incarnation","key":"abc"}'),
-        'held'
-      )
+      assert.equal(native().flockProbe(lockPath, true), 'held')
       native().flockRelease(held.fd)
 
       const outside = join(dir, 'outside-keep')

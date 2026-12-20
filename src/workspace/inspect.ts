@@ -2,7 +2,7 @@ import { lstatSync } from 'node:fs'
 import type { DatabaseSync } from 'node:sqlite'
 import { inDb, validateWorkspaceIdentity, type WorkspaceAuthority } from './authority.ts'
 import type { ReleaseDecider, WorkspaceHead, WorkspaceId, WorkspaceView } from './domain.ts'
-import { incarnationHeld } from './gates.ts'
+import { incarnationHeld } from './runtime-coordination.ts'
 import { canonicalGitWorkspace, worktreeHeads, workspaceHeadsFor } from './git.ts'
 import {
   getAllReservations,
@@ -257,36 +257,32 @@ export const inspectWorkspaces = (
     repositoryFilter = resolveRepositoryForCwd(authority, input.cwd)
     if (repositoryFilter === undefined) return []
   }
-  let repositories: readonly { readonly id: WorkspaceId; readonly commonPath: string }[]
-  if (repositoryFilter !== undefined) {
-    repositories = authority
-      .listRepositories()
-      .filter(repository => repository.id === repositoryFilter)
-  } else if (input.taskId === undefined) {
-    repositories = authority.listRepositories()
-  } else {
-    const taskRepoIds = new Set(authority.repositoriesForTask(input.taskId))
-    repositories =
-      taskRepoIds.size === 0
-        ? authority.listRepositories()
-        : authority.listRepositories().filter(repository => taskRepoIds.has(repository.id))
-  }
+  const allRepositories = authority.listRepositories()
+  const repositories =
+    repositoryFilter === undefined
+      ? allRepositories
+      : allRepositories.filter(repository => repository.id === repositoryFilter)
   const views: WorkspaceView[] = []
   const visibleOperationIds = new Set<string>()
   for (const repository of repositories) {
     inDb(authority, repository.id, db => {
       const bulk = input.taskId === undefined
-      const workspaces = bulk ? getAllWorkspaces(db) : getTaskWorkspaces(db, input.taskId)
-      const allOpen = openOperations(db)
+      const workspaces = bulk
+        ? getAllWorkspaces(db, repository.id)
+        : getTaskWorkspaces(db, input.taskId, repository.id)
+      const allOpen = openOperations(db, undefined, repository.id)
       const opsByWorkspace = new Map<WorkspaceId, OperationRecord[]>()
       for (const operation of allOpen) {
         const list = opsByWorkspace.get(operation.workspaceId)
         if (list === undefined) opsByWorkspace.set(operation.workspaceId, [operation])
         else list.push(operation)
       }
-      const reservations = bulk && workspaces.length > 0 ? getAllReservations(db) : undefined
+      const reservations =
+        bulk && workspaces.length > 0 ? getAllReservations(db, repository.id) : undefined
       const usesByWorkspace =
-        bulk && workspaces.length > 0 ? getAllUseRowsForActiveWorkspaces(db) : undefined
+        bulk && workspaces.length > 0
+          ? getAllUseRowsForActiveWorkspaces(db, repository.id)
+          : undefined
       const present = new Set<string>()
       const pendingViews: {
         readonly workspace: WorkspaceRecord
@@ -363,7 +359,7 @@ export const inspectWorkspaces = (
         })
       }
       if (input.taskId !== undefined)
-        for (const operation of confirmedReleases(db, input.taskId)) {
+        for (const operation of confirmedReleases(db, input.taskId, repository.id)) {
           if (views.some(view => view.workspaceId === operation.workspaceId)) continue
           const workspace = getWorkspace(db, operation.workspaceId)
           if (workspace === undefined) continue

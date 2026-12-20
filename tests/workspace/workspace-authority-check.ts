@@ -22,11 +22,15 @@ import {
 import { unsupportedAuthorityStorage, WorkspaceAuthority } from '../../src/workspace/authority.ts'
 import { canonicalGitWorkspace } from '../../src/workspace/git.ts'
 import { authorityPaths } from '../../src/workspace/authority-root.ts'
-import { acquirePathGates, acquireStructureGate, releaseGates } from '../../src/workspace/gates.ts'
+import {
+  acquirePathGates,
+  acquireStructureGate,
+  releaseGates,
+} from '../../src/workspace/runtime-coordination.ts'
 import { transaction } from '../../src/workspace/sqlite.ts'
 import { native } from '../../src/core/native.ts'
 import { equalWith } from './workspace-check-support.ts'
-import { faultInjector, openLifecycle, type TestAttachment } from './workspace-test-lifecycle.ts'
+import { openLifecycle, type TestAttachment } from './workspace-test-lifecycle.ts'
 import {
   endProcessUse,
   expectWorkspaceError,
@@ -376,12 +380,12 @@ try {
       }
       try {
         await readIn('orphan-settled-first', settledRepo)
-        const shards = join(orphanRoot, 'repos')
-        chmodSync(shards, 0o500)
+        const orphanGit = join(orphanRepo, '.git')
+        chmodSync(orphanGit, 0o000)
         try {
-          await expectWorkspaceError(readIn('orphan-failed', orphanRepo), 'unavailable')
+          await assert.rejects(() => readIn('orphan-failed', orphanRepo))
         } finally {
-          chmodSync(shards, 0o700)
+          chmodSync(orphanGit, 0o700)
         }
         await readIn('orphan-settled-after', settledRepo)
         await readIn('orphan-resumed', orphanRepo)
@@ -1588,71 +1592,62 @@ try {
       cwd: repo,
     })
     const corruptGrant = ready(await corruptAttachment.authorize({ kind: 'read' }))
-    const shardPath = join(
-      sandbox,
-      'corrupt-authority',
-      'repos',
-      corruptGrant.repositoryId,
-      'records.sqlite'
-    )
+    const dbPath = join(sandbox, 'corrupt-authority', 'authority.sqlite')
     await corruptAttachment.close()
     await corruptLifecycle.close()
-    const shard = new DatabaseSync(shardPath)
+    const db = new DatabaseSync(dbPath)
     let originalUsePayload = ''
     try {
-      const payload = shard
+      const payload = db
         .prepare('SELECT payload FROM uses WHERE id=?')
         .get(corruptGrant.useId)?.payload
       if (typeof payload !== 'string') throw new Error('Corruption fixture use payload missing')
       originalUsePayload = payload
-      shard.prepare('UPDATE uses SET payload=? WHERE id=?').run('[]', corruptGrant.useId)
+      db.prepare('UPDATE uses SET payload=? WHERE id=?').run('[]', corruptGrant.useId)
     } finally {
-      shard.close()
+      db.close()
     }
     const corruptInspector = await openLifecycle({ root: join(sandbox, 'corrupt-authority') })
     await expectWorkspaceError(corruptInspector.inspect({}), 'review-required')
     await corruptInspector.close()
-    const repairedShard = new DatabaseSync(shardPath)
-    repairedShard
+    const repairedDb = new DatabaseSync(dbPath)
+    repairedDb
       .prepare('UPDATE uses SET payload=? WHERE id=?')
       .run(originalUsePayload, corruptGrant.useId)
-    repairedShard.close()
-    const catalogPath = join(sandbox, 'corrupt-authority', 'catalog.sqlite')
-    const catalog = new DatabaseSync(catalogPath)
-    catalog
+    repairedDb
       .prepare('UPDATE repositories SET payload=? WHERE id=?')
       .run('[]', corruptGrant.repositoryId)
-    catalog.close()
-    const corruptCatalogInspector = await openLifecycle({
+    repairedDb.close()
+    const corruptRepoInspector = await openLifecycle({
       root: join(sandbox, 'corrupt-authority'),
     })
-    await expectWorkspaceError(corruptCatalogInspector.inspect({}), 'review-required')
-    await corruptCatalogInspector.close()
+    await expectWorkspaceError(corruptRepoInspector.inspect({}), 'review-required')
+    await corruptRepoInspector.close()
   })
 
   await claim(
-    'a retained authority connection does not outlive its shard file: a moved shard is refused, and restoring it admits again',
+    'a retained authority connection does not outlive its database file: a moved database is refused, and restoring it admits again',
     async () => {
-      const shardRoot = join(sandbox, 'retained-shard-authority')
-      const shardLifecycle = await openLifecycle({ root: shardRoot })
-      const attachment = await shardLifecycle.attach({
-        conversation: conversation('retained-shard'),
+      const dbRoot = join(sandbox, 'retained-db-authority')
+      const dbLifecycle = await openLifecycle({ root: dbRoot })
+      const attachment = await dbLifecycle.attach({
+        conversation: conversation('retained-db'),
         cwd: repo,
       })
       try {
-        const grant = ready(await attachment.authorize({ kind: 'read' }))
-        const shardPath = join(shardRoot, 'repos', grant.repositoryId, 'records.sqlite')
-        const moved = `${shardPath}.moved`
-        renameSync(shardPath, moved)
+        ready(await attachment.authorize({ kind: 'read' }))
+        const dbPath = join(dbRoot, 'authority.sqlite')
+        const moved = `${dbPath}.moved`
+        renameSync(dbPath, moved)
         try {
-          await expectWorkspaceError(attachment.authorize({ kind: 'read' }), 'review-required')
+          await expectWorkspaceError(attachment.authorize({ kind: 'read' }), 'unavailable')
         } finally {
-          renameSync(moved, shardPath)
+          renameSync(moved, dbPath)
         }
         ready(await attachment.authorize({ kind: 'read' }))
       } finally {
         await attachment.close()
-        await shardLifecycle.close()
+        await dbLifecycle.close()
       }
     }
   )
@@ -1668,26 +1663,24 @@ try {
         close.call(this)
       }
       try {
-        const repositoryId = authority.registerRepository(canonicalGitWorkspace(repo))
+        authority.registerRepository(canonicalGitWorkspace(repo))
         const registered = closes
         for (let operation = 0; operation < 3; operation += 1) {
           assert.equal(authority.listRepositories().length, 1)
-          authority.inShard(repositoryId, db =>
-            db.prepare('SELECT count(*) AS uses FROM uses').get()
-          )
+          authority.inDb(db => db.prepare('SELECT count(*) AS uses FROM uses').get())
         }
-        assert.equal(closes, registered, 'later operations reuse the retained connections')
-        const { catalog } = authority.paths
-        renameSync(catalog, `${catalog}.moved`)
+        assert.equal(closes, registered, 'later operations reuse the retained connection')
+        const { database } = authority.paths
+        renameSync(database, `${database}.moved`)
         try {
           assert.throws(
             () => authority.listRepositories(),
             (cause: unknown) => cause instanceof WorkspaceError && cause.outcome === 'unavailable'
           )
         } finally {
-          renameSync(`${catalog}.moved`, catalog)
+          renameSync(`${database}.moved`, database)
         }
-        assert.ok(closes > registered, 'the connection to the moved catalog was closed')
+        assert.ok(closes > registered, 'the connection to the moved database was closed')
         assert.equal(authority.listRepositories().length, 1)
       } finally {
         DatabaseSync.prototype.close = close
@@ -1700,51 +1693,20 @@ try {
   initRepository(failureRepo, 'file.txt', 'durable failure fixture\n')
 
   await claim(
-    'worker death and a lost commit acknowledgment preserve the durable authorized use',
+    'an in-process lifecycle closes cleanly and preserves durable authorized uses across reopen',
     async () => {
-      const deathRoot = join(sandbox, 'worker-death-authority')
-      const death = faultInjector()
-      const deathLifecycle = await openLifecycle({
-        root: deathRoot,
-        startWorker: death.startWorker,
-      })
-      const deathAttachment = await deathLifecycle.attach({
-        conversation: conversation('worker-death'),
+      const reopenRoot = join(sandbox, 'reopen-authority')
+      const firstLifecycle = await openLifecycle({ root: reopenRoot })
+      const firstAttachment = await firstLifecycle.attach({
+        conversation: conversation('reopen-owner'),
         cwd: failureRepo,
       })
-      const deathGrant = ready(await deathAttachment.authorize({ kind: 'write' }))
-      await death.worker().terminate()
-      await expectWorkspaceError(deathLifecycle.inspect({}), 'unavailable')
-      await deathLifecycle.close()
-      const deathRecovery = await openLifecycle({ root: deathRoot })
-      assert.equal((await findUse(deathRecovery, deathGrant.useId))?.stage, 'authorized')
-      await deathRecovery.close()
-
-      const lostAckRoot = join(sandbox, 'lost-ack-authority')
-      const lostAck = faultInjector()
-      const lostAckLifecycle = await openLifecycle({
-        root: lostAckRoot,
-        startWorker: lostAck.startWorker,
-      })
-      const lostAckAttachment = await lostAckLifecycle.attach({
-        conversation: conversation('lost-ack'),
-        cwd: failureRepo,
-      })
-      lostAck.dropNextAcknowledgment('authorize')
-      await expectWorkspaceError(lostAckAttachment.authorize({ kind: 'write' }), 'unavailable')
-      assert.deepEqual(lostAck.dropped, ['authorize'], 'the authorize acknowledgment was dropped')
-      const lostAckBinding = lostAckAttachment.binding
-      await lostAckLifecycle.close()
-      const lostAckRecovery = await openLifecycle({ root: lostAckRoot })
-      const lostAckViews = await lostAckRecovery.inspect({})
-      assert.ok(
-        lostAckViews.some(
-          view =>
-            view.workspaceId === lostAckBinding.workspaceId &&
-            view.uses.some(use => use.stage === 'authorized')
-        )
-      )
-      await lostAckRecovery.close()
+      const grant = ready(await firstAttachment.authorize({ kind: 'write' }))
+      await firstLifecycle.close()
+      await expectWorkspaceError(firstLifecycle.inspect({}), 'unavailable')
+      const recovery = await openLifecycle({ root: reopenRoot })
+      assert.equal((await findUse(recovery, grant.useId))?.stage, 'quiescent')
+      await recovery.close()
     }
   )
 
@@ -2078,11 +2040,13 @@ try {
         cwd: linkedRepo,
       })
       const structureWrite = ready(await structureAttachment.authorize({ kind: 'write' }))
+      const structureGateDir = join(structureRoot, 'gates', 'repos', structureWrite.repositoryId)
+      mkdirSync(structureGateDir, { recursive: true, mode: 0o700 })
       const structuralLock = native().flockAcquire(
-        join(structureRoot, 'gates', 'repos', structureWrite.repositoryId, 'structure.lock'),
+        join(structureGateDir, 'structure.lock'),
         false,
         0,
-        false
+        true
       )
       assert.equal(structuralLock.ok, true)
       try {

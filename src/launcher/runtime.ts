@@ -111,7 +111,7 @@ const run = Effect.fnUntraced(function* (
   const requestedTaskId =
     options.task?.id === undefined || taskWorkspaceCommand === undefined
       ? undefined
-      : yield* taskWorkspaceCommand.exactId(options.task.id, 'Task')
+      : yield* taskWorkspaceCommand.idRef(options.task.id, 'Task')
 
   const gitCache = createGitInspectionCache()
   const authorityRoot = dependencies.coordination?.namespacePath
@@ -546,16 +546,7 @@ const defaultWorkspaceCommandLifecycle: Effect.Effect<
   WorkspaceLifecycle,
   LauncherError,
   Scope.Scope
-> = Effect.flatMap(
-  fromPromise(
-    'Cannot load direct checkout lifecycle module',
-    () => import('../workspace/direct-lifecycle.ts')
-  ),
-  ({ makeDirectWorkspaceLifecycle }) =>
-    makeDirectWorkspaceLifecycle().pipe(
-      Effect.mapError(error => new LauncherError({ message: error.message, cause: error }))
-    )
-)
+> = defaultWorkspaceLifecycle
 
 export const launch = (
   argv: readonly string[],

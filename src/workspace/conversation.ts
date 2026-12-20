@@ -9,7 +9,7 @@ import {
   type WorkspaceHandoff,
   type WorkspaceId,
 } from './domain.ts'
-import { releaseGates, type PathGates } from './gates.ts'
+import { releaseGates, type PathGates } from './runtime-coordination.ts'
 import type { GitWorkspace } from './git.ts'
 import {
   activeDependentUses,

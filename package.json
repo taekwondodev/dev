@@ -22,7 +22,6 @@
     "cleanup:check": "node tests/run-checks.ts cleanup:check",
     "workspace:check": "node tests/run-checks.ts workspace:check",
     "workspace:tui": "node tests/run-checks.ts workspace:tui",
-    "workspace:github": "node tests/run-checks.ts workspace:github",
     "web:check": "node tests/run-checks.ts web:check",
     "work:check": "node tests/run-checks.ts work:check",
     "build": "node scripts/build.ts",

@@ -1,425 +1,385 @@
-import { Worker, type Transferable, type WorkerOptions } from 'node:worker_threads'
-import * as Clock from 'effect/Clock'
-import * as Deferred from 'effect/Deferred'
-import * as Duration from 'effect/Duration'
 import * as Effect from 'effect/Effect'
-import * as Exit from 'effect/Exit'
-import * as FiberSet from 'effect/FiberSet'
-import * as Option from 'effect/Option'
+import * as Schema from 'effect/Schema'
 import type * as Scope from 'effect/Scope'
+import { errorText } from '../core/error-text.ts'
+import {
+  authorizeOperation,
+  authorizeScopedWithin,
+  authorizeWriter,
+  isolateWorkspace,
+  reportExecutionFact,
+  validateDurableGrant,
+  type AdmittedOperation,
+} from './admission.ts'
+import { assertCanContinue } from './attachment.ts'
+import { defaultAuthorityRoot } from './authority-root.ts'
+import type { WorkspaceAuthority } from './authority.ts'
 import {
   attachmentClosed,
+  invalid,
+  IsolateTargetSchema,
   WorkspaceError,
-  type HostReplace,
+  WorkspaceExecutionFactSchema,
+  WorkspaceGrantSchema,
+  WorkspaceOperationSchema,
+  type ScopedContinuation,
+  type SweepReceipt,
+  type SweepRequest,
+  type SweepRow,
   type WorkspaceAttachment,
-  type WorkspaceBinding,
+  type WorkspaceId,
   type WorkspaceLifecycle,
-  WORKER_REQUEST_TIMEOUT_MS,
+  type WriterAdmission,
 } from './domain.ts'
-import {
-  decodeWorkspaceRpcReply,
-  decodeWorkspaceWorkerMessage,
-  type WorkspaceRpcInput,
-  type WorkspaceRpcOperation,
-  type WorkspaceRpcResults,
-  type WorkspaceWorkerMessage,
-} from './protocol.ts'
-import { withCompileCache } from '../core/compile-cache.ts'
-import { runtimeEntryUrl } from '../core/installation-root.ts'
-import { errorText } from '../core/error-text.ts'
-import { defaultAuthorityRoot } from './authority-root.ts'
+import { WorkspaceEngine, type EngineAttachment } from './engine.ts'
+import { canonicalGitWorkspace, resolveIdentityGit } from './git.ts'
+import { inspectWorkspaces } from './inspect.ts'
+import { now } from './platform.ts'
+import type * as Release from './release.ts'
+import { pathWriterHeld } from './runtime-coordination.ts'
+import { beginHandoff, completeHandoff, selectWorkspace } from './transitions.ts'
 
-const RPC_TIMEOUT = Duration.millis(WORKER_REQUEST_TIMEOUT_MS)
-const STARTUP_TIMEOUT = Duration.seconds(12)
-const CLOSE_TIMEOUT = Duration.seconds(1)
-const MAX_PENDING_REQUESTS = 64
 const MAX_ATTACHMENTS = 256
-
-type WorkerPhase = 'starting' | 'ready' | 'closing' | 'closed' | 'failed'
-
-interface PendingRequest {
-  readonly op: WorkspaceRpcOperation
-  readonly result: Deferred.Deferred<unknown, WorkspaceError>
-}
-
-interface HostCallback {
-  readonly replace: HostReplace
-  invoked: boolean
-  responded: boolean
-}
-
-interface RemoteAttachment extends WorkspaceAttachment {
-  refreshBinding(binding: WorkspaceBinding): void
-}
-
-const unavailableError = (message: string): WorkspaceError =>
-  new WorkspaceError({ outcome: 'unavailable', message })
-const invalidError = (message: string): WorkspaceError =>
-  new WorkspaceError({ outcome: 'invalid', message })
 const closedAttachment = attachmentClosed()
 
-export interface WorkspaceWorkerPort {
-  postMessage(value: unknown, transferList: readonly Transferable[]): void
-  on(event: 'message' | 'error' | 'exit', listener: (value: unknown) => void): unknown
-  terminate(): Promise<unknown>
+const outcomeOf = (cause: unknown): WorkspaceError['outcome'] =>
+  cause instanceof WorkspaceError ? cause.outcome : 'unavailable'
+
+const decodeGrant = Schema.decodeUnknownSync(WorkspaceGrantSchema)
+const decodeExecutionFact = Schema.decodeUnknownSync(WorkspaceExecutionFactSchema)
+const decodeOperation = Schema.decodeUnknownSync(WorkspaceOperationSchema)
+const decodeIsolateTarget = Schema.decodeUnknownSync(IsolateTargetSchema)
+
+const validInput = <A>(decode: (value: unknown) => A, value: unknown, label: string): A => {
+  try {
+    return decode(value)
+  } catch (cause) {
+    return invalid(`Invalid ${label}: ${errorText(cause)}`)
+  }
 }
-export type StartWorkspaceWorker = (url: URL, options: WorkerOptions) => WorkspaceWorkerPort
 
-const replyDecoder = <K extends WorkspaceRpcOperation>(op: K) => decodeWorkspaceRpcReply[op]
+const asWorkspaceError = (cause: unknown): WorkspaceError =>
+  cause instanceof WorkspaceError
+    ? cause
+    : new WorkspaceError({ outcome: 'unavailable', message: errorText(cause) })
 
-const startWorkerThread: StartWorkspaceWorker = (url, options) => new Worker(url, options)
+const attachScoped = <Authorization extends WriterAdmission>(
+  authority: WorkspaceAuthority,
+  attachment: EngineAttachment,
+  { authorization, observed }: AdmittedOperation<Authorization>,
+  scoped: ScopedContinuation | undefined
+): Authorization => {
+  if (authorization.kind !== 'ready' || scoped === undefined) return authorization
+  try {
+    const grant = authorizeScopedWithin(
+      authority,
+      attachment,
+      authorization.grant,
+      scoped,
+      observed
+    )
+    return { ...authorization, scoped: { kind: 'ready', grant } }
+  } catch (cause) {
+    return {
+      ...authorization,
+      scoped: { kind: 'refused', outcome: outcomeOf(cause), message: errorText(cause) },
+    }
+  }
+}
 
-const INVALID_CHECKOUT_RESPONSE = 'Dev received an invalid checkout response'
+let releaseModule: Promise<typeof Release> | undefined
+const loadRelease = (): Promise<typeof Release> => {
+  releaseModule ??= import('./release.ts').catch((cause: unknown) => {
+    releaseModule = undefined
+    throw cause
+  })
+  return releaseModule
+}
+
+const repositoryOf = (authority: WorkspaceAuthority, workspaceId: WorkspaceId): WorkspaceId => {
+  const repositoryId = authority.repositoryForWorkspace(workspaceId)
+  if (repositoryId !== undefined) return repositoryId
+  return invalid(`Dev has no saved checkout ${workspaceId}`)
+}
+
+const registeredRepositoryOf = (
+  authority: WorkspaceAuthority,
+  cwd: string
+): WorkspaceId | undefined => {
+  try {
+    return authority.findRepository(canonicalGitWorkspace(cwd))
+  } catch {
+    return undefined
+  }
+}
+
+const sweepAtClose = async (
+  authority: WorkspaceAuthority,
+  request: SweepRequest,
+  requestedAt: number,
+  release: typeof Release
+): Promise<SweepReceipt> => {
+  const deadline = release.sweepDeadline(request.moment, requestedAt)
+  const repositories = new Set([repositoryOf(authority, request.anchorWorkspaceId)])
+  for (const cwd of request.delegatedCwds) {
+    const repository = registeredRepositoryOf(authority, cwd)
+    if (repository !== undefined) repositories.add(repository)
+  }
+  const commonPaths = new Map(
+    authority.listRepositories().map(repository => [repository.id, repository.commonPath])
+  )
+  const rows: SweepRow[] = []
+  for (const repositoryId of repositories) {
+    try {
+      const receipt = await release.sweepRepositoryAtClose(authority, {
+        repositoryId,
+        moment: request.moment,
+        deadline,
+        occupiedPaths: request.occupiedPaths,
+      })
+      rows.push(...receipt.rows)
+    } catch (cause) {
+      rows.push({
+        kind: 'sweep-failure',
+        reason: `Automatic cleanup could not check ${commonPaths.get(repositoryId) ?? repositoryId}; nothing was released: ${errorText(cause)}`,
+      })
+    }
+  }
+  return { moment: request.moment, rows }
+}
+
+const startEngine = (
+  root: string
+): { readonly engine?: WorkspaceEngine; readonly startupError?: WorkspaceError } => {
+  try {
+    resolveIdentityGit()
+    const engine = new WorkspaceEngine(root)
+    engine.warm()
+    return { engine }
+  } catch (cause) {
+    return { startupError: asWorkspaceError(cause) }
+  }
+}
 
 export const makeWorkspaceLifecycle = Effect.fnUntraced(function* (options?: {
   readonly root?: string
-  readonly startWorker?: StartWorkspaceWorker
 }): Effect.fn.Return<WorkspaceLifecycle, never, Scope.Scope> {
-  const startWorker = options?.startWorker ?? startWorkerThread
-  const pending = new Map<number, PendingRequest>()
-  const attachments = new Map<number, RemoteAttachment>()
-  const callbacks = new Map<number, HostCallback>()
-  const ready = yield* Deferred.make<void, WorkspaceError>()
-  const exited = yield* Deferred.make<void>()
-  const hostCallbacks = yield* FiberSet.make<void>()
-  const runCallback = yield* FiberSet.runtime(hostCallbacks)()
-  let phase: WorkerPhase = 'starting'
-  let nextRequestId = 0
-  let nextCallbackId = 0
+  const root = options?.root ?? defaultAuthorityRoot()
+  const { engine, startupError } = startEngine(root)
 
-  const worker = yield* Effect.acquireRelease(
-    Effect.sync(() =>
-      startWorker(runtimeEntryUrl('workspace-worker'), {
-        workerData: options?.root === undefined ? {} : { root: options.root },
-        env: withCompileCache(process.env),
-        execArgv: process.execArgv.filter(argument => !argument.startsWith('--input-type')),
-      })
-    ),
-    started => Effect.promise(() => started.terminate().catch(() => undefined))
-  )
+  let closed = false
+  let queue: Promise<void> = Promise.resolve()
+  const attachments = new Set<EngineAttachment>()
 
-  const fail = (cause: WorkspaceError): void => {
-    if (phase === 'failed' || phase === 'closed') return
-    const wasStarting = phase === 'starting'
-    phase = 'failed'
-    if (wasStarting) Deferred.doneUnsafe(ready, Exit.fail(cause))
-    for (const request of pending.values()) Deferred.doneUnsafe(request.result, Exit.fail(cause))
-    pending.clear()
-    callbacks.clear()
-    void worker.terminate().catch(() => undefined)
-  }
-
-  const sendToWorker = worker.postMessage.bind(worker)
-  const post = (message: unknown, failure: string): void => {
-    try {
-      sendToWorker(message, [])
-    } catch {
-      fail(unavailableError(failure))
-    }
-  }
-
-  const sendCallbackResult = (id: number, outcome: 'confirmed' | 'cancelled' | undefined) => {
-    const callback = callbacks.get(id)
-    if (callback !== undefined) {
-      if (callback.responded) return
-      callback.responded = true
-    }
-    if (phase !== 'ready' && phase !== 'closing') return
-    const message = {
-      type: 'callback-result' as const,
-      id,
-      ok: outcome !== undefined,
-      ...(outcome === undefined ? {} : { outcome }),
-    }
-    post(message, 'Dev lost the result of the checkout switch')
-  }
-
-  const runHostCallback = (
-    message: Extract<WorkspaceWorkerMessage, { readonly type: 'host-callback' }>
-  ): void => {
-    const callback = callbacks.get(message.id)
-    if (callback === undefined || callback.invoked || callback.responded) {
-      sendCallbackResult(message.id, undefined)
-      return
-    }
-    callback.invoked = true
-    runCallback(
-      Effect.suspend(() => callback.replace(message.transition.target)).pipe(
-        Effect.exit,
-        Effect.map(outcome => {
-          sendCallbackResult(message.id, Exit.isSuccess(outcome) ? outcome.value : undefined)
-        })
-      )
-    )
-  }
-
-  const onMessage = (raw: unknown): void => {
-    let message: WorkspaceWorkerMessage
-    try {
-      message = decodeWorkspaceWorkerMessage(raw)
-    } catch {
-      fail(unavailableError(INVALID_CHECKOUT_RESPONSE))
-      return
-    }
-    if ('type' in message) {
-      switch (message.type) {
-        case 'ready':
-          if (phase !== 'starting') {
-            fail(unavailableError('Dev received an unexpected startup response'))
-            return
-          }
-          phase = 'ready'
-          Deferred.doneUnsafe(ready, Exit.void)
-          return
-        case 'startup-failure':
-          fail(new WorkspaceError({ outcome: message.outcome, message: message.message }))
-          return
-        case 'bindings':
-          if (message.updates.length > MAX_ATTACHMENTS) {
-            fail(unavailableError('Dev received too many checkout updates'))
-            return
-          }
-          for (const update of message.updates)
-            attachments.get(update.attachmentId)?.refreshBinding(update.binding)
-          return
-        case 'host-callback':
-          runHostCallback(message)
-          return
-        default: {
-          const exhaustive: never = message
-          fail(unavailableError(`Unexpected checkout response: ${String(exhaustive)}`))
-          return
-        }
-      }
-    }
-    const request = pending.get(message.id)
-    if (request === undefined) {
-      fail(unavailableError('Dev could not match the checkout response to a request'))
-      return
-    }
-    if (message.ok && message.op !== request.op) {
-      fail(unavailableError('Checkout response did not match the request'))
-      return
-    }
-    pending.delete(message.id)
-    Deferred.doneUnsafe(
-      request.result,
-      message.ok
-        ? Exit.succeed(message.value)
-        : Exit.fail(new WorkspaceError({ outcome: message.outcome, message: message.message }))
-    )
-  }
-
-  const onExit = (): void => {
-    if (phase !== 'closing' && phase !== 'closed' && phase !== 'failed')
-      fail(unavailableError('Dev checkout service stopped unexpectedly'))
-    else if (pending.size > 0) {
-      const cause = unavailableError('Dev checkout service stopped before confirming the request')
-      for (const request of pending.values()) Deferred.doneUnsafe(request.result, Exit.fail(cause))
-      pending.clear()
-    }
-    phase = 'closed'
-    Deferred.doneUnsafe(exited, Exit.void)
-  }
-
-  worker.on('message', onMessage)
-  worker.on('error', cause =>
-    fail(unavailableError(`Dev checkout service failed: ${errorText(cause)}`))
-  )
-  worker.on('exit', onExit)
-  yield* Effect.sleep(STARTUP_TIMEOUT).pipe(
-    Effect.andThen(
-      Effect.sync(() => {
-        if (phase === 'starting') fail(unavailableError('Dev checkout service did not start'))
-      })
-    ),
-    Effect.forkScoped
-  )
-
-  const nextId = (): Effect.Effect<number, WorkspaceError> =>
-    Effect.suspend(() => {
-      nextRequestId += 1
-      if (Number.isSafeInteger(nextRequestId)) return Effect.succeed(nextRequestId)
-      const cause = unavailableError('Dev cannot accept more checkout requests in this session')
-      fail(cause)
-      return Effect.fail(cause)
+  const serialized = <A>(
+    work: (active: WorkspaceEngine) => Promise<A>
+  ): Effect.Effect<A, WorkspaceError> =>
+    Effect.tryPromise({
+      try: () => {
+        if (startupError !== undefined) return Promise.reject(startupError)
+        if (closed || engine === undefined)
+          return Promise.reject(
+            new WorkspaceError({
+              outcome: 'unavailable',
+              message: 'Dev checkout service is unavailable',
+            })
+          )
+        const active = engine
+        const next = queue.then(() => work(active))
+        queue = next.then(
+          () => undefined,
+          () => undefined
+        )
+        return next
+      },
+      catch: asWorkspaceError,
     })
 
-  const send = Effect.fnUntraced(function* <K extends WorkspaceRpcOperation>(
-    input: WorkspaceRpcInput & { readonly op: K },
-    hostReplace: HostReplace | undefined,
-    duringClose: boolean
-  ): Effect.fn.Return<WorkspaceRpcResults[K], WorkspaceError> {
-    if (!(phase === 'ready' || (duringClose && phase === 'closing')))
-      return yield* unavailableError('Dev checkout service is unavailable')
-    if (pending.size >= MAX_PENDING_REQUESTS)
-      return yield* unavailableError('Too many checkout requests')
-    if (hostReplace !== undefined && input.op !== 'handoff')
-      return yield* invalidError('This request cannot switch checkouts')
-    const request: WorkspaceRpcInput = input
-    const id = yield* nextId()
-    const callbackId = request.op === 'handoff' ? request.callbackId : undefined
-    if (hostReplace !== undefined && callbackId !== undefined) {
-      if (callbacks.has(callbackId))
-        return yield* invalidError('Checkout callback ID is already in use')
-      callbacks.set(callbackId, { replace: hostReplace, invoked: false, responded: false })
-    }
-    const sentAt = yield* Clock.currentTimeMillis
-    const envelope = { id, sentAt, request }
-    const result = yield* Deferred.make<unknown, WorkspaceError>()
+  yield* Effect.addFinalizer(() =>
+    Effect.promise(async () => {
+      if (closed) return
+      closed = true
+      await queue
+      attachments.clear()
+      if (engine !== undefined) {
+        try {
+          await engine.close()
+        } catch {}
+      }
+    })
+  )
 
-    pending.set(id, { op: request.op, result })
-    post(envelope, 'Dev could not send the checkout request')
-    const value = yield* Deferred.await(result).pipe(
-      Effect.timeoutOrElse({
-        duration: RPC_TIMEOUT,
-        orElse: () => {
-          const cause = unavailableError('Dev did not get confirmation of the checkout request')
-          fail(cause)
-          return Effect.fail(cause)
-        },
-      }),
-      Effect.ensuring(
-        Effect.sync(() => {
-          if (callbackId !== undefined) callbacks.delete(callbackId)
-        })
-      )
-    )
-    const reply = replyDecoder<K>(input.op)(value)
-    if (Option.isSome(reply)) return reply.value
-    const cause = unavailableError(INVALID_CHECKOUT_RESPONSE)
-    fail(cause)
-    return yield* cause
-  })
-
-  const request = <K extends WorkspaceRpcOperation>(
-    input: WorkspaceRpcInput & { readonly op: K },
-    hostReplace?: HostReplace
-  ): Effect.Effect<WorkspaceRpcResults[K], WorkspaceError> =>
-    Deferred.await(ready).pipe(Effect.andThen(send<K>(input, hostReplace, false)))
-
-  const makeAttachment = (attachmentId: number, binding: WorkspaceBinding): RemoteAttachment => {
-    let current = binding
+  const wrapAttachment = (
+    ownerEngine: WorkspaceEngine,
+    inner: EngineAttachment
+  ): WorkspaceAttachment => {
     let done = false
     const delegated = new Set<string>()
     const open = <A>(effect: Effect.Effect<A, WorkspaceError>) =>
       Effect.suspend(() => (done ? Effect.fail(closedAttachment) : effect))
     return {
       get binding() {
-        return current
+        return inner.binding
       },
       get delegatedCwds() {
         return [...delegated]
       },
-      refreshBinding(next) {
-        if (!done) current = next
+      get admitting() {
+        return !done && !inner.state.parked && inner.state.review === undefined
+      },
+      hasForeignWriter: () => {
+        if (done) return true
+        const ownWriter = [...inner.state.leases.values()].some(
+          lease =>
+            !lease.released &&
+            lease.grant.workspaceId === inner.binding.workspaceId &&
+            lease.grant.access === 'write'
+        )
+        if (ownWriter) return false
+        return pathWriterHeld(ownerEngine.paths, inner.binding.cwd)
       },
       authorize: operation =>
         open(
           Effect.suspend(() => {
-            if (
-              (operation.kind === 'delegated-write' || operation.kind === 'foreign-write') &&
-              operation.cwd !== undefined
+            return serialized(active =>
+              active.run(authority => {
+                const decoded = validInput(decodeOperation, operation, 'checkout operation')
+                if (
+                  (decoded.kind === 'delegated-write' || decoded.kind === 'foreign-write') &&
+                  decoded.cwd !== undefined
+                )
+                  delegated.add(decoded.cwd)
+                const scoped = decoded.kind === 'write' ? decoded.scoped : undefined
+                return attachScoped(
+                  authority,
+                  inner,
+                  authorizeOperation(authority, inner, decoded),
+                  scoped
+                )
+              })
             )
-              delegated.add(operation.cwd)
-            return request({ op: 'authorize', attachmentId, operation })
           })
         ),
       authorizeWriter: (operation, paused) =>
-        open(request({ op: 'authorize-writer', attachmentId, operation, paused })),
-      select: selection => open(request({ op: 'select', attachmentId, selection })),
+        open(
+          serialized(active =>
+            active.run(authority =>
+              attachScoped(
+                authority,
+                inner,
+                authorizeWriter(authority, inner, operation, paused),
+                operation.scoped
+              )
+            )
+          )
+        ),
+      select: selection =>
+        open(
+          serialized(active =>
+            active.run(authority => selectWorkspace(authority, inner, selection))
+          )
+        ),
       isolate: target =>
         open(
-          request({
-            op: 'isolate',
-            attachmentId,
-            ...(target === undefined ? {} : { target }),
-          })
+          serialized(active =>
+            active.run(authority =>
+              isolateWorkspace(
+                authority,
+                inner,
+                target === undefined
+                  ? undefined
+                  : validInput(decodeIsolateTarget, target, 'isolation target')
+              )
+            )
+          )
         ),
       reportExecution: (grant, fact) =>
-        open(request({ op: 'report-execution', attachmentId, grant, fact })),
+        open(
+          serialized(active =>
+            active.run(authority =>
+              reportExecutionFact(
+                authority,
+                inner,
+                validInput(decodeGrant, grant, 'checkout permission'),
+                validInput(decodeExecutionFact, fact, 'execution fact')
+              )
+            )
+          )
+        ),
       handoff: (transition, replace) =>
         open(
-          Effect.suspend(() => {
-            nextCallbackId += 1
-            if (!Number.isSafeInteger(nextCallbackId)) {
-              const cause = unavailableError('Checkout callback sequence exceeded its limit')
-              fail(cause)
-              return Effect.fail(cause)
-            }
-            return request(
-              { op: 'handoff', attachmentId, transition, callbackId: nextCallbackId },
-              replace
+          Effect.gen(function* () {
+            const started = yield* serialized(active =>
+              active.run(authority => beginHandoff(authority, inner, transition))
+            )
+            const replaced = yield* replace(started.target).pipe(
+              Effect.map(outcome => ({ ok: true as const, outcome })),
+              Effect.catchCause(cause =>
+                Effect.succeed({ ok: false as const, reason: errorText(cause) })
+              )
+            )
+            yield* serialized(active =>
+              active.run(authority => completeHandoff(authority, inner, started, replaced))
             )
           })
-        ).pipe(Effect.asVoid),
-      canContinue: open(request({ op: 'can-continue', attachmentId }).pipe(Effect.asVoid)),
+        ),
+      canContinue: open(
+        serialized(active => active.run(authority => assertCanContinue(authority, inner)))
+      ),
       close: Effect.suspend(() => {
         if (done) return Effect.void
         done = true
-        attachments.delete(attachmentId)
-        return request({ op: 'close-attachment', attachmentId }).pipe(Effect.asVoid)
+        attachments.delete(inner)
+        return serialized(active => active.closeAttachment(inner))
       }),
     }
   }
 
-  const terminate = Effect.promise(() => worker.terminate().catch(() => undefined)).pipe(
-    Effect.andThen(
-      Effect.sync(() => {
-        phase = 'closed'
-      })
-    ),
-    Effect.andThen(Deferred.await(exited))
-  )
-
-  yield* Effect.addFinalizer(() =>
-    Effect.gen(function* () {
-      if (phase === 'starting') yield* Effect.ignore(Deferred.await(ready))
-      if (phase !== 'ready') return yield* Deferred.await(exited)
-      phase = 'closing'
-      for (const [id, callback] of callbacks)
-        if (callback.invoked && !callback.responded) sendCallbackResult(id, undefined)
-      const closed = yield* Effect.exit(send({ op: 'close' }, undefined, true))
-      if (Exit.isFailure(closed)) return yield* terminate
-      yield* Deferred.await(exited).pipe(
-        Effect.timeoutOrElse({ duration: CLOSE_TIMEOUT, orElse: () => Effect.void })
-      )
-      if (phase === 'closing') yield* terminate
-    })
-  )
-
   return {
-    root: options?.root ?? defaultAuthorityRoot(),
-    attach: Effect.fnUntraced(function* (input) {
-      const opened = yield* request({ op: 'attach', ...input })
-      if (attachments.size >= MAX_ATTACHMENTS || attachments.has(opened.attachmentId)) {
-        const cause = unavailableError('Dev could not verify checkout access')
-        fail(cause)
-        return yield* cause
-      }
-      const attachment = makeAttachment(opened.attachmentId, opened.binding)
-      attachments.set(opened.attachmentId, attachment)
-      return attachment satisfies WorkspaceAttachment
-    }),
-    inspect: input => request({ op: 'inspect', ...input }),
-    validate: grant => request({ op: 'validate', grant }).pipe(Effect.asVoid),
-    check: input =>
-      request({
-        op: 'check',
-        taskId: input.taskId,
-        ...(input.ownConversation === undefined ? {} : { ownConversation: input.ownConversation }),
+    root,
+    attach: input =>
+      serialized(async active => {
+        if (attachments.size >= MAX_ATTACHMENTS)
+          throw new WorkspaceError({
+            outcome: 'blocked',
+            message: 'Too many conversations have checkout access',
+          })
+        const inner = await active.attach(input)
+        attachments.add(inner)
+        return wrapAttachment(active, inner)
       }),
-    release: input => request({ op: 'release', taskId: input.taskId }),
-    releasePreExisting: input =>
-      request({
-        op: 'release-pre-existing',
-        repositoryId: input.repositoryId,
-        workspaceIds: input.workspaceIds,
-      }),
-    sweep: input => request({ op: 'sweep', request: input }),
-    recordTarget: input =>
-      request({ op: 'record-target', taskId: input.taskId, target: input.target }).pipe(
-        Effect.asVoid
+    inspect: input =>
+      serialized(active => active.run(authority => inspectWorkspaces(authority, input))),
+    validate: grant =>
+      serialized(active =>
+        active.run(authority =>
+          validateDurableGrant(authority, validInput(decodeGrant, grant, 'checkout permission'))
+        )
       ),
+    check: input =>
+      serialized(async active => {
+        const release = await loadRelease()
+        return active.runAsync(authority =>
+          release.checkTask(authority, input.taskId, active.ownConversation(input.ownConversation))
+        )
+      }),
+    release: input =>
+      serialized(async active => {
+        const release = await loadRelease()
+        return active.run(authority => release.releaseTask(authority, input.taskId))
+      }),
+    releasePreExisting: input =>
+      serialized(async active => {
+        const release = await loadRelease()
+        return active.run(authority =>
+          release.releasePreExisting(authority, input.repositoryId, input.workspaceIds)
+        )
+      }),
+    sweep: input =>
+      serialized(async active => {
+        const release = await loadRelease()
+        const requestedAt = now()
+        return active.runAsync(authority => sweepAtClose(authority, input, requestedAt, release))
+      }),
   }
 })

@@ -131,10 +131,7 @@ const verifyTableSchema = (db: DatabaseSync): void => {
   }
 }
 
-export const openWorkDatabase = (
-  databasePath: string,
-  ownerSessionId: SessionId
-): WorkDatabase => {
+export const openWorkDatabase = (databasePath: string, ownerSessionId: SessionId): WorkDatabase => {
   let db: DatabaseSync
   try {
     db = new DatabaseSync(databasePath, { timeout: 5000, allowExtension: false })
@@ -249,7 +246,10 @@ export const openWorkDatabase = (
     create: candidate => {
       const record = validateRecord(candidate)
       if (record.owner.sessionId !== ownerSessionId) {
-        throw persistError('ownership-mismatch', 'Saved run session does not match this conversation')
+        throw persistError(
+          'ownership-mismatch',
+          'Saved run session does not match this conversation'
+        )
       }
       if (record.revision !== 0) {
         throw persistError('revision-conflict', 'New saved run must start at revision 0')
@@ -270,7 +270,10 @@ export const openWorkDatabase = (
     save: (candidate, now) => {
       const record = validateRecord(candidate)
       if (record.owner.sessionId !== ownerSessionId) {
-        throw persistError('ownership-mismatch', 'Saved run session does not match this conversation')
+        throw persistError(
+          'ownership-mismatch',
+          'Saved run session does not match this conversation'
+        )
       }
       const payload = JSON.stringify(record)
       return withTransaction(() => {

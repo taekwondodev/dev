@@ -1,6 +1,6 @@
 import { realpathSync } from 'node:fs'
 import { join } from 'node:path'
-import { type WorkspaceAuthority, inDb } from './authority.ts'
+import type { WorkspaceAuthority } from './authority.ts'
 import { conversationRecord } from './attachment.ts'
 import type { WorkspaceConversation } from './domain.ts'
 import {
@@ -10,7 +10,7 @@ import {
   conversationFileHeld,
   conversationPresent,
   type GateRelease,
-} from './gates.ts'
+} from './runtime-coordination.ts'
 import { getAllBindings, openOperations } from './records.ts'
 import { rows, textField } from './sqlite.ts'
 
@@ -53,35 +53,33 @@ export const retentionFacts = (authority: WorkspaceAuthority): RetentionFacts =>
   const sessions = new Set<string>()
   const reservedTasks = new Set<string>()
   const taskBound: { readonly taskId: string; readonly conversation: WorkspaceConversation }[] = []
-  for (const repository of authority.listRepositories()) {
-    inDb(authority, repository.id, db => {
-      const operations = openOperations(db)
-      const activeOperationWorkspaces = new Set<string>()
-      const activeOperationTasks = new Set<string>()
-      for (const operation of operations) {
-        if (operation.kind !== 'release') keys.add(operation.conversationKey)
-        activeOperationWorkspaces.add(operation.workspaceId)
-        if (operation.taskId !== undefined) activeOperationTasks.add(operation.taskId)
-      }
-      const activeUseWorkspaces = new Set<string>()
-      for (const row of rows(db, "SELECT DISTINCT workspace_id FROM uses WHERE stage<>'quiescent'"))
-        activeUseWorkspaces.add(textField(row, 'workspace_id'))
-      for (const row of rows(db, 'SELECT DISTINCT task_id FROM reservations'))
-        reservedTasks.add(textField(row, 'task_id'))
-      for (const binding of getAllBindings(db)) {
-        if (
-          binding.pendingOperationId !== undefined ||
-          activeOperationWorkspaces.has(binding.workspaceId) ||
-          (binding.taskId !== undefined && activeOperationTasks.has(binding.taskId)) ||
-          activeUseWorkspaces.has(binding.workspaceId)
-        ) {
-          files.add(binding.conversation.sessionFile)
-          sessions.add(sessionKey(binding.conversation))
-        } else if (binding.taskId !== undefined)
-          taskBound.push({ taskId: binding.taskId, conversation: binding.conversation })
-      }
-    })
-  }
+  authority.inDb(db => {
+    const operations = openOperations(db)
+    const activeOperationWorkspaces = new Set<string>()
+    const activeOperationTasks = new Set<string>()
+    for (const operation of operations) {
+      if (operation.kind !== 'release') keys.add(operation.conversationKey)
+      activeOperationWorkspaces.add(operation.workspaceId)
+      if (operation.taskId !== undefined) activeOperationTasks.add(operation.taskId)
+    }
+    const activeUseWorkspaces = new Set<string>()
+    for (const row of rows(db, "SELECT DISTINCT workspace_id FROM uses WHERE stage<>'quiescent'"))
+      activeUseWorkspaces.add(textField(row, 'workspace_id'))
+    for (const row of rows(db, 'SELECT DISTINCT task_id FROM reservations'))
+      reservedTasks.add(textField(row, 'task_id'))
+    for (const binding of getAllBindings(db)) {
+      if (
+        binding.pendingOperationId !== undefined ||
+        activeOperationWorkspaces.has(binding.workspaceId) ||
+        (binding.taskId !== undefined && activeOperationTasks.has(binding.taskId)) ||
+        activeUseWorkspaces.has(binding.workspaceId)
+      ) {
+        files.add(binding.conversation.sessionFile)
+        sessions.add(sessionKey(binding.conversation))
+      } else if (binding.taskId !== undefined)
+        taskBound.push({ taskId: binding.taskId, conversation: binding.conversation })
+    }
+  })
   for (const bound of taskBound) {
     if (!reservedTasks.has(bound.taskId)) continue
     files.add(bound.conversation.sessionFile)

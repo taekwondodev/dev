@@ -181,22 +181,18 @@ napi_value flock_release(napi_env env, napi_callback_info info) {
   return undef;
 }
 
-static int read_up_to(int fd, char *buffer, size_t want, size_t *total) {
-  *total = 0;
-  while (*total < want) {
-    ssize_t n = read(fd, buffer + *total, want - *total);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      return errno;
-    }
-    if (n == 0) return 0;
-    *total += (size_t)n;
-  }
-  return 0;
-}
+napi_value flock_probe(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value argv[2];
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 2)
+    return reject(env, "Lock path and shared flag are required");
+  char path[PATH_MAX];
+  napi_value failure;
+  if (!read_string(env, argv[0], path, &failure)) return failure;
+  bool shared = false;
+  if (napi_get_value_bool(env, argv[1], &shared) != napi_ok)
+    return reject(env, "A boolean shared flag is required");
 
-static napi_value probe_flock_marker(
-    napi_env env, const char *path, bool shared, const char *expected, size_t expected_len) {
   for (int race = 0; race < FLOCK_RACE_ATTEMPTS; race += 1) {
     SCOPED_FD fd = open_nofollow(path, O_RDONLY);
     if (fd < 0) {
@@ -239,56 +235,7 @@ static napi_value probe_flock_marker(
       if (S_ISREG(current.st_mode) && race + 1 < FLOCK_RACE_ATTEMPTS) continue;
       return text(env, "unsafe");
     }
-    if (expected == NULL) return text(env, "free");
-    size_t want = expected_len + 1;
-    char actual_stack[4096];
-    char *actual_heap = want > sizeof actual_stack ? malloc(want) : NULL;
-    if (want > sizeof actual_stack && actual_heap == NULL) return fail(env, "malloc", ENOMEM);
-    char *actual = actual_heap != NULL ? actual_heap : actual_stack;
-    size_t total = 0;
-    int read_code = read_up_to(fd, actual, want, &total);
-    if (read_code != 0) {
-      free(actual_heap);
-      return fail(env, "read", read_code);
-    }
-    bool matched =
-        total == expected_len && (expected_len == 0 || memcmp(actual, expected, expected_len) == 0);
-    free(actual_heap);
-    return text(env, matched ? "free" : "mismatch");
+    return text(env, "free");
   }
   return text(env, "unsafe");
-}
-
-napi_value flock_probe(napi_env env, napi_callback_info info) {
-  size_t argc = 3;
-  napi_value argv[3];
-  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 2)
-    return reject(env, "Lock path and shared flag are required");
-  char path[PATH_MAX];
-  napi_value failure;
-  if (!read_string(env, argv[0], path, &failure)) return failure;
-  bool shared = false;
-  if (napi_get_value_bool(env, argv[1], &shared) != napi_ok)
-    return reject(env, "A boolean shared flag is required");
-
-  napi_valuetype marker_type = napi_undefined;
-  if (argc >= 3) REQUIRE(napi_typeof(env, argv[2], &marker_type));
-  if (marker_type == napi_undefined || marker_type == napi_null)
-    return probe_flock_marker(env, path, shared, NULL, 0);
-  size_t expected_len = 0;
-  if (!utf8_length(env, argv[2], &expected_len))
-    return reject(env, "An expected marker string is required");
-  if (expected_len > 65536) return reject(env, "Expected marker is too long");
-  char expected_stack[4096];
-  char *expected_heap =
-      expected_len >= sizeof expected_stack ? malloc(expected_len + 1) : NULL;
-  if (expected_len >= sizeof expected_stack && expected_heap == NULL)
-    return fail(env, "malloc", ENOMEM);
-  char *expected = expected_heap != NULL ? expected_heap : expected_stack;
-  napi_value result =
-      read_utf8_known(env, argv[2], expected, expected_len, false) != UTF8_READ
-          ? reject(env, "Cannot read expected marker string")
-          : probe_flock_marker(env, path, shared, expected, expected_len);
-  free(expected_heap);
-  return result;
 }

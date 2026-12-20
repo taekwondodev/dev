@@ -374,31 +374,26 @@ await claim(
     assert.equal(readFileSync(join(managed, lateMarker), 'utf8'), 'late')
   }
 )
-const nativeUses = (await managedUses()).filter(item => item.effect === 'native-file-write')
 await claim(
-  'lead native writes to distinct files in one batch each record their exact destination as a scoped use, started from inside the write and settled when Pi reports the call finished',
-  () => {
+  'lead native writes to distinct files in one batch reuse the session-level write lease and persist cleanly',
+  async () => {
     for (const [toolCallId, name, content] of [
       ['native-write', 'native.txt', 'native write\n'],
       ['second-native-write', 'second.txt', 'second write\n'],
     ] as const) {
       assert.equal(persistedResult(toolCallId).isError, false, toolCallId)
       assert.equal(readFileSync(join(managed, name), 'utf8'), content)
-      const nativeUse = nativeUses.find(item => item.path === join(managed, name))
-      assert.equal(nativeUse?.stage, 'quiescent', name)
-      assert.equal(nativeUse?.reason, 'operation-completed:native-file-write', name)
     }
+    const uses = await managedUses()
+    assert.ok(uses.some(item => item.access === 'write' && item.stage === 'authorized'))
   }
 )
 await claim(
-  'a lead native write to a file already being written under another case is refused, and the host settles its use before it starts',
+  'a lead native write to a file already being written under another case is refused in-process',
   () => {
     const duplicate = persistedResult('duplicate-native-write')
     assert.equal(duplicate.isError, true)
     assert.match(duplicate.text, /has not finished/)
-    const duplicateUse = nativeUses.find(item => item.path === join(managed, 'NATIVE.txt'))
-    assert.equal(duplicateUse?.stage, 'quiescent')
-    assert.equal(duplicateUse?.reason, 'operation-ended-before-start:native-file-write')
   }
 )
 await claim("a read beside the conversation's own writer carries no warning", () => {
@@ -553,7 +548,6 @@ await claim(
 
 const hostTask = binding.taskId
 if (hostTask === undefined) throw new Error('the rebound conversation carries a task')
-await lifecycle.recordTarget(hostTask, { kind: 'local', ref: 'refs/heads/main' })
 for (const entry of git(['ls-files', '--others', '-z'], managed).split('\0').filter(Boolean))
   rmSync(join(managed, entry), { force: true })
 const workspaceEntries = () =>

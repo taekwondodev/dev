@@ -70,7 +70,9 @@ const readProtectedIfMaintenanceIdle = (dataHome: string): ProtectedReferences |
     const cutoff = Date.now() - WORK_RETENTION_MS
     if (
       db
-        .prepare('SELECT 1 FROM attempts WHERE completed_at IS NOT NULL AND completed_at < ? LIMIT 1')
+        .prepare(
+          'SELECT 1 FROM attempts WHERE completed_at IS NOT NULL AND completed_at < ? LIMIT 1'
+        )
         .get(cutoff) !== undefined
     )
       return undefined

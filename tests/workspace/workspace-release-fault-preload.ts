@@ -1,7 +1,6 @@
 import childProcess from 'node:child_process'
 import { syncBuiltinESMExports } from 'node:module'
 import sqlite from 'node:sqlite'
-import { isMainThread } from 'node:worker_threads'
 
 const RELEASE_FAULTS = [
   'before-git-remove',
@@ -80,7 +79,7 @@ const arm = (fault: ReleaseFault): void => {
   }) as typeof childProcess.spawnSync
 }
 
-if (!isMainThread && boundary !== undefined && checkout !== undefined) {
+if (boundary !== undefined && checkout !== undefined) {
   arm(parseFault(boundary))
   syncBuiltinESMExports()
 }

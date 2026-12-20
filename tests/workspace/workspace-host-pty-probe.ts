@@ -553,7 +553,6 @@ const lifecycle: WorkspaceLifecycle = {
   },
   releasePreExisting: unsupported,
   sweep: unsupported,
-  recordTarget: unsupported,
 }
 
 interface ShownMessage {
@@ -1136,10 +1135,7 @@ const usesWhere = (predicate: (use: FixtureUse) => boolean): FixtureUse[] =>
   [...uses.values()].filter(predicate)
 const shellUses = (): FixtureUse[] =>
   usesWhere(use => use.scope === 'opaque' && executionOf(use.operation)?.taskKey === 'lead-shell')
-const factIndex = (useId: string, kind: WorkspaceExecutionFact['kind']): number =>
-  timeline.findIndex(
-    entry => entry.kind === 'fact' && entry.useId === useId && entry.fact.kind === kind
-  )
+
 const settledShell = (use: FixtureUse): boolean =>
   ['quiescent', 'unknown'].includes(use.facts.at(-1)?.kind ?? '')
 const bashHistory = () =>
@@ -1550,47 +1546,20 @@ for (const [name, source, path] of [
 }
 
 const nativeWrites = usesWhere(use => use.scope === 'native-file-write')
-assert.equal(nativeWrites.length, 3, 'the write and both edits became native-file-write uses')
-for (const use of nativeWrites) {
-  assert.ok(use.operation.kind === 'native-file-write')
-  assert.equal(use.operation.path, 'fresh-native.txt')
-  assert.equal(use.grant.path, join(targetB, 'fresh-native.txt'))
-  assert.equal(resolve(use.operation.cwd ?? ''), resolve(targetB))
-  assert.equal(uses.get(use.operation.within.useId)?.scope, 'ordinary')
-}
-const [nativeWrite, nativeEdit, emptyEdit] = nativeWrites
-assert.ok(nativeWrite && nativeEdit && emptyEdit)
-const pathStates = (use: FixtureUse): readonly (boolean | undefined)[] =>
-  timeline.flatMap(entry =>
-    entry.kind === 'fact' && entry.useId === use.grant.useId ? [entry.pathExists] : []
-  )
-assert.deepEqual(factKinds(nativeWrite), ['operation-started', 'operation-completed'])
-assert.deepEqual(
-  pathStates(nativeWrite),
-  [false, true],
-  'the write started before its file existed'
+assert.equal(
+  nativeWrites.length,
+  0,
+  'current-checkout native writes share the session-level write lease without per-file authority uses'
 )
-assert.deepEqual(factKinds(nativeEdit), ['operation-started', 'operation-completed'])
-assert.deepEqual(
-  factKinds(emptyEdit),
-  ['operation-completed'],
-  'an admitted edit that failed before any file operation ended without operation-started'
+const targetBOrdinaryWrites = usesWhere(
+  use =>
+    use.scope === 'ordinary' &&
+    use.grant.access === 'write' &&
+    resolve(use.grant.checkout) === resolve(targetB)
 )
-const writeAuthorized = timeline.findIndex(
-  entry => entry.kind === 'authorized' && entry.useId === nativeWrite.grant.useId
-)
-const siblingReadAuthorized = timeline.findIndex(
-  (entry, index) =>
-    index > writeAuthorized &&
-    entry.kind === 'authorized' &&
-    uses.get(entry.useId)?.grant.access === 'read'
-)
-const writeStarted = factIndex(nativeWrite.grant.useId, 'operation-started')
 assert.ok(
-  writeAuthorized !== -1 &&
-    writeAuthorized < siblingReadAuthorized &&
-    siblingReadAuthorized < writeStarted,
-  'operation-started came from the write itself, after the whole batch had been admitted'
+  targetBOrdinaryWrites.length >= 1,
+  'writer-b acquired a session-level write lease before the native writes'
 )
 
 const assertShellFacts = (use: FixtureUse, label: string): void => {

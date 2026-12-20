@@ -20,7 +20,12 @@ import {
   type AllocationReason,
   type WorkspaceId,
 } from './domain.ts'
-import { acquirePathGates, acquireStructureGate, releaseGates, type PathGates } from './gates.ts'
+import {
+  acquirePathGates,
+  acquireStructureGate,
+  releaseGates,
+  type PathGates,
+} from './runtime-coordination.ts'
 import {
   addManagedWorktree,
   checkoutHead,
@@ -186,7 +191,7 @@ const allocateWorktree = <Result>(
     } satisfies TransitionOperationRecord
     operation = intent
     inDb(authority, state.repositoryId, db => {
-      const binding = getBinding(db, state.key)
+      const binding = getBinding(db, state.key, state.repositoryId)
       if (
         binding === undefined ||
         binding.revision !== state.binding.revision ||
@@ -194,10 +199,9 @@ const allocateWorktree = <Result>(
       )
         requireReview('This conversation switched checkouts before worktree creation')
     })
-    authority.ensureTaskIndexed(source.repo, taskId)
     inDb(authority, source.repo, db =>
       transaction(db, () => {
-        const task = getTask(db, taskId)
+        const task = getTask(db, taskId, source.repo)
         if (task === undefined)
           putTask(db, { id: taskId, repositoryId: source.repo, revision: 0, createdAt: now() })
         putOperation(db, intent)
@@ -326,12 +330,11 @@ export const allocateDelegatedWorkspace = (
       )
       const kind: LeaseKind =
         execution === undefined ? { kind: 'ordinary' } : { kind: 'execution', execution }
-      authority.ensureWorkspaceIndexed(source.repo, allocation.workspace.id)
       inDb(authority, source.repo, db =>
         transaction(db, () => {
           putWorkspace(db, allocation.workspace)
-          putReservation(db, allocation.reservation)
-          putUse(db, use)
+          putReservation(db, allocation.reservation, source.repo)
+          putUse(db, use, source.repo)
           saveOperation(db, allocation.confirmed)
         })
       )
@@ -407,18 +410,17 @@ const handoffToAllocatedWorktree = (
         kind: 'ordinary',
         released: false,
       }
-      authority.ensureWorkspaceIndexed(source.repo, allocation.workspace.id)
       inDb(authority, source.repo, db =>
         transaction(db, () => {
           putWorkspace(db, allocation.workspace)
-          putReservation(db, allocation.reservation)
-          putUse(db, use)
+          putReservation(db, allocation.reservation, source.repo)
+          putUse(db, use, source.repo)
           saveOperation(db, allocation.confirmed)
           putOperation(db, handoffOperation)
-          const current = getBinding(db, state.key)
+          const current = getBinding(db, state.key, source.repo)
           if (current === undefined || current.revision !== state.binding.revision)
             requireReview('The checkout changed during the switch')
-          putBinding(db, { ...current, pendingOperationId: handoffOperation.id })
+          putBinding(db, { ...current, pendingOperationId: handoffOperation.id }, source.repo)
         })
       )
       state.leases.set(use.id, targetLease)

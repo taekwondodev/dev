@@ -18,10 +18,9 @@ import * as Effect from 'effect/Effect'
 import * as FileSystem from 'effect/FileSystem'
 import * as Option from 'effect/Option'
 import { PI_VIRTUAL_MODEL_API } from '../../src/core/pi-internals.ts'
-import { keptConversationGuidance } from '../../src/workspace/host.ts'
+import { keptConversationGuidance, makeUnboundHost } from '../../src/workspace/host.ts'
 import { preserveCacheAcrossWorkspaceSwitch } from '../../src/workspace/host/cache-preserving-switch.ts'
 import { HANDOFF_MESSAGE } from '../../src/workspace/model-text.ts'
-import { makeUnboundHost } from '../../src/workspace/unbound-host.ts'
 import { checkNonGitResumeTarget, makeRuntimeFactory } from '../../src/launcher/runtime.ts'
 import { createSessionGuard } from '../../src/launcher/session-guard.ts'
 import { gitRoot } from '../../src/core/git-discovery.ts'
@@ -155,7 +154,6 @@ const lifecycle: WorkspaceLifecycle = {
   release: () => Effect.fail(refused),
   releasePreExisting: () => Effect.fail(refused),
   sweep: () => Effect.fail(refused),
-  recordTarget: () => Effect.fail(refused),
 }
 execFileSync('git', ['init', '--quiet', current.path])
 execFileSync('git', [

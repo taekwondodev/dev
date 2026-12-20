@@ -21,7 +21,7 @@ import { WorkspaceEngine } from '../../src/workspace/engine.ts'
 import { canonicalGitWorkspace } from '../../src/workspace/git.ts'
 import { authorityPaths } from '../../src/workspace/authority-root.ts'
 import { conversationRecord } from '../../src/workspace/attachment.ts'
-import { acquireConversationPresence } from '../../src/workspace/gates.ts'
+import { acquireConversationPresence } from '../../src/workspace/runtime-coordination.ts'
 import { unsupportedAuthorityStorage } from '../../src/workspace/platform.ts'
 import { claimUpgradeWorktree } from '../../src/workspace/upgrade.ts'
 import { deferred } from './workspace-check-support.ts'
@@ -88,29 +88,9 @@ try {
     await attached.close()
     await initial.close()
 
-    const catalog = new DatabaseSync(join(lagRoot, 'catalog.sqlite'))
-    const initialBindingRow = catalog
-      .prepare('SELECT conversation_key FROM binding_repos WHERE repository_id = ?')
-      .get(grant.repositoryId) as { conversation_key: string } | undefined
-    assert.ok(initialBindingRow !== undefined)
-    const bindingKey = initialBindingRow.conversation_key
-    catalog.exec('DELETE FROM binding_repos; DELETE FROM workspace_repos; DELETE FROM task_repos;')
-    catalog.close()
-
+    assert.notEqual(otherGrant.repositoryId, grant.repositoryId)
     const second = await openLifecycle({ root: lagRoot })
-    const locker = new DatabaseSync(join(lagRoot, 'catalog.sqlite'))
     try {
-      locker.exec('BEGIN IMMEDIATE')
-      try {
-        const underBusy = await second.attach({ conversation: session, cwd: lagRepo })
-        assert.equal(underBusy.binding.workspaceId, grant.workspaceId)
-        assert.equal(underBusy.binding.taskId, grant.taskId)
-        await underBusy.close()
-      } finally {
-        locker.exec('ROLLBACK')
-        locker.close()
-      }
-
       const resumed = await second.attach({ conversation: session, cwd: lagRepo })
       assert.equal(resumed.binding.workspaceId, grant.workspaceId)
       assert.equal(resumed.binding.taskId, grant.taskId)
@@ -120,44 +100,9 @@ try {
       assert.equal(views.length, 1)
       assert.equal(views[0]?.workspaceId, grant.workspaceId)
 
-      const verify = new DatabaseSync(join(lagRoot, 'catalog.sqlite'))
-      try {
-        const indexedBinding = verify
-          .prepare('SELECT repository_id FROM binding_repos WHERE conversation_key = ?')
-          .get(bindingKey) as { repository_id: string } | undefined
-        assert.equal(indexedBinding?.repository_id, grant.repositoryId)
-
-        verify
-          .prepare(
-            'INSERT OR REPLACE INTO binding_repos(conversation_key, repository_id) VALUES(?, ?)'
-          )
-          .run(bindingKey, otherGrant.repositoryId)
-      } finally {
-        verify.close()
-      }
-
-      const recovered = await second.attach({ conversation: session, cwd: lagRepo })
-      assert.equal(recovered.binding.workspaceId, grant.workspaceId)
-      assert.equal(recovered.binding.taskId, grant.taskId)
-      await recovered.close()
-
       const released = await second.release(grant.taskId)
       assert.equal(released.length, 1)
       assert.equal(released[0]?.outcome, 'released')
-
-      const rechecked = new DatabaseSync(join(lagRoot, 'catalog.sqlite'))
-      try {
-        const updatedBinding = rechecked
-          .prepare('SELECT repository_id FROM binding_repos WHERE conversation_key = ?')
-          .get(bindingKey) as { repository_id: string } | undefined
-        assert.equal(updatedBinding?.repository_id, grant.repositoryId)
-        const indexedTask = rechecked
-          .prepare('SELECT repository_id FROM task_repos WHERE task_id = ?')
-          .get(grant.taskId) as { repository_id: string } | undefined
-        assert.equal(indexedTask?.repository_id, grant.repositoryId)
-      } finally {
-        rechecked.close()
-      }
     } finally {
       await second.close()
     }
@@ -423,9 +368,7 @@ try {
         await vanishedAttachment.authorize({ kind: 'write', execution: vanishedExecution })
       )
       await startProcessUse(vanishedAttachment, vanishedProcess, vanishedExecution)
-      const shard = new DatabaseSync(
-        join(vanishedRoot, 'repos', vanishedProcess.repositoryId, 'records.sqlite')
-      )
+      const shard = new DatabaseSync(join(vanishedRoot, 'authority.sqlite'))
       try {
         assert.equal(
           shard.prepare('DELETE FROM uses WHERE id=?').run(vanishedProcess.useId).changes,
@@ -768,7 +711,7 @@ try {
       const owner = runChild(`
         import { renameSync, writeFileSync } from 'node:fs'
         import { authorityPaths } from ${srcSpecifier('workspace/authority-root.ts')}
-        import { acquireConversationPresence } from ${srcSpecifier('workspace/gates.ts')}
+        import { acquireConversationPresence } from ${srcSpecifier('workspace/runtime-coordination.ts')}
         const paths = authorityPaths(${JSON.stringify(raceRoot)})
         const errors = []
         for (let cycle = 0; cycle < 180; cycle += 1) {
@@ -790,7 +733,7 @@ try {
         runChild(`
           import { existsSync, readFileSync } from 'node:fs'
           import { authorityPaths } from ${srcSpecifier('workspace/authority-root.ts')}
-          import { incarnationHeld } from ${srcSpecifier('workspace/gates.ts')}
+          import { incarnationHeld } from ${srcSpecifier('workspace/runtime-coordination.ts')}
           const paths = authorityPaths(${JSON.stringify(raceRoot)})
           const errors = []
           let held = 0
@@ -935,11 +878,11 @@ try {
       })
       await owner.close()
       await creating.close()
-      const catalog = join(invalidRoot, 'catalog.sqlite')
-      const altered = new DatabaseSync(catalog)
-      altered.exec('DROP TABLE catalog_meta')
+      const dbPath = join(invalidRoot, 'authority.sqlite')
+      const altered = new DatabaseSync(dbPath)
+      altered.exec('DROP TABLE authority_meta')
       altered.close()
-      const before = readFileSync(catalog)
+      const before = readFileSync(dbPath)
       const refused = openLifecycle({ root: invalidRoot }).then(async reopened => {
         try {
           return await reopened.inspect({ cwd: invalidRepo })
@@ -955,47 +898,42 @@ try {
           error.message.includes('wrong schema') &&
           error.message.includes('Quit all dev sessions')
       )
-      assert.deepEqual(readFileSync(catalog), before)
+      assert.deepEqual(readFileSync(dbPath), before)
     }
   )
 
-  for (const kind of ['catalog', 'shard'] as const) {
-    await claim(`unknown ${kind} metadata is refused without changing its bytes`, async () => {
-      const invalidRoot = join(sandbox, `unknown-${kind}-authority`)
-      const invalidRepo = join(sandbox, `unknown-${kind}-repo`)
-      initRepository(invalidRepo, 'tracked.txt', 'unknown metadata fixture\n')
-      const creating = await openLifecycle({ root: invalidRoot })
-      const owner = await creating.attach({
-        conversation: conversation(`unknown-${kind}`),
-        cwd: invalidRepo,
-      })
-      const { repositoryId } = ready(await owner.authorize({ kind: 'read' }))
-      await owner.close()
-      await creating.close()
-      const path =
-        kind === 'catalog'
-          ? join(invalidRoot, 'catalog.sqlite')
-          : join(invalidRoot, 'repos', repositoryId, 'records.sqlite')
-      const altered = new DatabaseSync(path)
-      altered.prepare(`INSERT INTO ${kind}_meta(key, value) VALUES(?, ?)`).run('unknown_key', '1')
-      altered.close()
-      const before = readFileSync(path)
-      const refused = openLifecycle({ root: invalidRoot }).then(async reopened => {
-        try {
-          return await reopened.inspect({ cwd: invalidRepo })
-        } finally {
-          await reopened.close()
-        }
-      })
-      await expectWorkspaceError(refused, 'review-required')
-      assert.deepEqual(readFileSync(path), before)
+  await claim('unknown authority metadata is refused without changing its bytes', async () => {
+    const invalidRoot = join(sandbox, 'unknown-meta-authority')
+    const invalidRepo = join(sandbox, 'unknown-meta-repo')
+    initRepository(invalidRepo, 'tracked.txt', 'unknown metadata fixture\n')
+    const creating = await openLifecycle({ root: invalidRoot })
+    const owner = await creating.attach({
+      conversation: conversation('unknown-meta'),
+      cwd: invalidRepo,
     })
-  }
+    ready(await owner.authorize({ kind: 'read' }))
+    await owner.close()
+    await creating.close()
+    const path = join(invalidRoot, 'authority.sqlite')
+    const altered = new DatabaseSync(path)
+    altered.prepare('INSERT INTO authority_meta(key, value) VALUES(?, ?)').run('unknown_key', '1')
+    altered.close()
+    const before = readFileSync(path)
+    const refused = openLifecycle({ root: invalidRoot }).then(async reopened => {
+      try {
+        return await reopened.inspect({ cwd: invalidRepo })
+      } finally {
+        await reopened.close()
+      }
+    })
+    await expectWorkspaceError(refused, 'review-required')
+    assert.deepEqual(readFileSync(path), before)
+  })
 
   await claim(
-    'a retained authority detects external catalog, repository cache and shard commits via PRAGMA data_version and revalidates',
+    'a retained authority detects external database and repository commits via PRAGMA data_version and revalidates',
     async () => {
-      for (const target of ['catalog-meta', 'catalog-repo', 'shard-meta'] as const) {
+      for (const target of ['authority-meta', 'authority-repo'] as const) {
         const dvRoot = join(sandbox, `dv-${target}-authority`)
         const dvRepo = join(sandbox, `dv-${target}-repo`)
         initRepository(dvRepo, 'tracked.txt', `dv ${target} fixture\n`)
@@ -1007,16 +945,13 @@ try {
         try {
           const { repositoryId } = ready(await attachment.authorize({ kind: 'read' }))
           assert.equal((await live.inspect({ cwd: dvRepo })).length, 1)
-          const dbPath =
-            target === 'shard-meta'
-              ? join(dvRoot, 'repos', repositoryId, 'records.sqlite')
-              : join(dvRoot, 'catalog.sqlite')
+          const dbPath = join(dvRoot, 'authority.sqlite')
           const external = new DatabaseSync(dbPath)
-          if (target === 'catalog-meta')
+          if (target === 'authority-meta')
             external
-              .prepare('INSERT INTO catalog_meta(key, value) VALUES(?, ?)')
+              .prepare('INSERT INTO authority_meta(key, value) VALUES(?, ?)')
               .run('external_unknown', '1')
-          else if (target === 'catalog-repo') {
+          else {
             const movedCommon = join(sandbox, 'moved-externally')
             const row = external
               .prepare('SELECT payload FROM repositories WHERE id = ?')
@@ -1029,13 +964,10 @@ try {
                 JSON.stringify({ ...parsed, commonPath: movedCommon }),
                 repositoryId
               )
-          } else
-            external
-              .prepare('INSERT INTO shard_meta(key, value) VALUES(?, ?)')
-              .run('external_unknown', '1')
+          }
           external.close()
           await expectWorkspaceError(
-            target === 'catalog-repo'
+            target === 'authority-repo'
               ? attachment.authorize({ kind: 'read' })
               : live.inspect({ cwd: dvRepo }),
             'review-required'
@@ -1062,8 +994,8 @@ try {
     try {
       const ns = authority.initialize()
       assert.equal(authority.existingNamespaceId(), ns)
-      const repoId = authority.registerRepository(canonicalGitWorkspace(repo))
-      authority.inShard(repoId, () => undefined)
+      authority.registerRepository(canonicalGitWorkspace(repo))
+      authority.inDb(() => undefined)
       authority.withHandles(() => {
         authority.close()
       })
@@ -1088,15 +1020,15 @@ try {
           reset: `Run: rm -rf -- '${sandbox}/incomplete it'\\''s protocol'`,
         },
         {
-          name: 'incomplete-catalog',
-          missing: ['catalog.sqlite'],
-          summary: '(catalog.sqlite is missing)',
-          reset: `Run: rm -rf -- '${sandbox}/incomplete-catalog'`,
+          name: 'incomplete-database',
+          missing: ['authority.sqlite'],
+          summary: '(authority.sqlite is missing)',
+          reset: `Run: rm -rf -- '${sandbox}/incomplete-database'`,
         },
         {
           name: 'incomplete-both',
-          missing: ['protocol.lock', 'catalog.sqlite'],
-          summary: '(protocol.lock and catalog.sqlite are missing)',
+          missing: ['protocol.lock', 'authority.sqlite'],
+          summary: '(protocol.lock and authority.sqlite are missing)',
           reset: `Run: rm -rf -- '${sandbox}/incomplete-both'`,
         },
       ] as const
@@ -1106,7 +1038,7 @@ try {
         try {
           setupAuthority.initialize()
           if (scenario.missing.length === 2)
-            writeFileSync(join(setupAuthority.paths.repos, 'orphan'), 'data\n')
+            writeFileSync(join(setupAuthority.paths.gates, 'orphan'), 'data\n')
         } finally {
           setupAuthority.close()
         }
@@ -1128,26 +1060,26 @@ try {
     }
   )
 
-  await claim('WorkspaceAuthority rejects symlinked SQLite catalog on reopen', async () => {
+  await claim('WorkspaceAuthority rejects symlinked SQLite database on reopen', async () => {
     const watchRoot = join(sandbox, 'vnode-error-root')
     const authority = new WorkspaceAuthority(watchRoot)
-    const catalogTarget = join(sandbox, 'vnode-catalog-target.sqlite')
+    const dbTarget = join(sandbox, 'vnode-db-target.sqlite')
     try {
       authority.initialize()
-      const repoId = authority.registerRepository(canonicalGitWorkspace(repo))
-      authority.inShard(repoId, () => undefined)
+      authority.registerRepository(canonicalGitWorkspace(repo))
+      authority.inDb(() => undefined)
       authority.close()
-      writeFileSync(catalogTarget, '', { mode: 0o600 })
-      rmSync(authority.paths.catalog)
-      symlinkSync(catalogTarget, authority.paths.catalog)
-      const reopenedCatalog = new WorkspaceAuthority(watchRoot)
+      writeFileSync(dbTarget, '', { mode: 0o600 })
+      rmSync(authority.paths.database)
+      symlinkSync(dbTarget, authority.paths.database)
+      const reopenedDb = new WorkspaceAuthority(watchRoot)
       try {
         assert.throws(
-          () => reopenedCatalog.inShard(repoId, () => undefined),
+          () => reopenedDb.inDb(() => undefined),
           error => error instanceof WorkspaceError && error.outcome === 'unavailable'
         )
       } finally {
-        reopenedCatalog.close()
+        reopenedDb.close()
       }
     } finally {
       authority.close()
@@ -1297,17 +1229,16 @@ try {
         assert.ok(grant.taskId !== undefined)
         const { taskId } = grant
         await owner.close()
-        const shardDb = new DatabaseSync(
-          join(authorityPaths(bulkRoot).repos, grant.repositoryId, 'records.sqlite')
-        )
+        const shardDb = new DatabaseSync(authorityPaths(bulkRoot).database)
         try {
           const removedId = '00000000-0000-4000-8000-000000000001'
           shardDb
             .prepare(
-              'INSERT INTO workspaces(id,path_key,path,origin,status,revision,payload) VALUES(?,?,?,?,?,?,?)'
+              'INSERT INTO workspaces(id,repository_id,path_key,path,origin,status,revision,payload) VALUES(?,?,?,?,?,?,?,?)'
             )
             .run(
               removedId,
+              grant.repositoryId,
               'removed-key',
               join(sandbox, 'gone-checkout'),
               'managed',
@@ -1329,10 +1260,11 @@ try {
             )
           shardDb
             .prepare(
-              'INSERT INTO uses(id,workspace_id,task_id,reservation_id,acquisition_id,access,stage,within_use_id,revision,payload) VALUES(?,?,?,?,?,?,?,?,?,?)'
+              'INSERT INTO uses(id,repository_id,workspace_id,task_id,reservation_id,acquisition_id,access,stage,within_use_id,revision,payload) VALUES(?,?,?,?,?,?,?,?,?,?,?)'
             )
             .run(
               'corrupt-use-removed',
+              grant.repositoryId,
               removedId,
               null,
               null,
@@ -1349,9 +1281,7 @@ try {
         const views = await bulkLifecycle.inspect({})
         assert.equal(views.length, 1, 'bulk inspect skips removed checkout and its corrupt uses')
         assert.equal(views[0]?.workspaceId, grant.workspaceId)
-        const danglingDb = new DatabaseSync(
-          join(authorityPaths(bulkRoot).repos, grant.repositoryId, 'records.sqlite')
-        )
+        const danglingDb = new DatabaseSync(authorityPaths(bulkRoot).database)
         try {
           danglingDb.exec('PRAGMA foreign_keys = OFF')
           danglingDb.prepare('DELETE FROM workspaces WHERE id=?').run(grant.workspaceId)

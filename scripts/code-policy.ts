@@ -48,12 +48,11 @@ export const EFFECT_BOUNDARY_ALLOWLIST = new Map<string, ReadonlySet<string>>([
   ['http', new Set()],
   ['node:https', new Set()],
   ['https', new Set()],
-  ['node:worker_threads', new Set(['src/workspace/lifecycle.ts', 'src/workspace/worker.ts'])],
-  ['worker_threads', new Set(['src/workspace/lifecycle.ts', 'src/workspace/worker.ts'])],
+  ['node:worker_threads', new Set()],
+  ['worker_threads', new Set()],
   [
     'node:sqlite',
     new Set([
-      'src/workspace/authority/catalog.ts',
       'src/workspace/sqlite.ts',
       'src/work/store/sqlite.ts',
       'src/launcher/cleanup-runtime.ts',
@@ -62,7 +61,6 @@ export const EFFECT_BOUNDARY_ALLOWLIST = new Map<string, ReadonlySet<string>>([
   [
     'sqlite',
     new Set([
-      'src/workspace/authority/catalog.ts',
       'src/workspace/sqlite.ts',
       'src/work/store/sqlite.ts',
       'src/launcher/cleanup-runtime.ts',
@@ -77,7 +75,6 @@ export const EFFECT_BOUNDARY_ALLOWLIST = new Map<string, ReadonlySet<string>>([
       'src/work/pi-child/process-tracker.ts',
       'src/launcher/update-check.ts',
       'src/web/browser/launch.ts',
-      'src/workspace/evidence/github-reader.ts',
       'src/workspace/git.ts',
       'src/workspace/shell.ts',
       'src/workspace/tool-execute.ts',
@@ -92,7 +89,6 @@ export const EFFECT_BOUNDARY_ALLOWLIST = new Map<string, ReadonlySet<string>>([
       'src/work/pi-child/process-tracker.ts',
       'src/launcher/update-check.ts',
       'src/web/browser/launch.ts',
-      'src/workspace/evidence/github-reader.ts',
       'src/workspace/git.ts',
       'src/workspace/shell.ts',
       'src/workspace/tool-execute.ts',
@@ -143,7 +139,6 @@ const DOMAIN_PUBLIC_SURFACES = new Map<string, ReadonlySet<string>>([
       'src/workspace/domain.ts',
       'src/workspace/command.ts',
       'src/workspace/lifecycle.ts',
-      'src/workspace/direct-lifecycle.ts',
       'src/workspace/authority-root.ts',
       'src/workspace/retention.ts',
       'src/workspace/paths.ts',

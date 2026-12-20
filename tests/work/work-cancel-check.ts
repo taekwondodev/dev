@@ -70,7 +70,6 @@ try {
         assert.equal(signals, 1)
       }
     )
-
   } finally {
     await owner.close()
   }

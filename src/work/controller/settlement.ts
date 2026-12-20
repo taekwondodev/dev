@@ -327,7 +327,9 @@ export const makeJobSettlement = (
         const killFailure = yield* signalOwnedProcesses(known, 'SIGKILL')
         if (killFailure !== undefined) {
           observationError = `${observationError ?? 'Cancellation'}; ${killFailure}`
-          yield* ctx.commitBestEffort(job, () => applyNote(job.attempt, 'cleanupError', killFailure))
+          yield* ctx.commitBestEffort(job, () =>
+            applyNote(job.attempt, 'cleanupError', killFailure)
+          )
         }
         if (isAttemptActive(job.attempt))
           yield* Deferred.await(job.settled).pipe(Effect.timeoutOption('2 seconds'))

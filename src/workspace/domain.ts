@@ -76,7 +76,7 @@ const BoundConversationSchema = Schema.Struct({
 })
 export type BoundConversation = typeof BoundConversationSchema.Type
 
-export const WorkspaceSelectionSchema = Schema.Struct({
+const WorkspaceSelectionSchema = Schema.Struct({
   taskId: WorkspaceId,
   workspaceId: Schema.optional(WorkspaceId),
   preserveCwd: Schema.optional(Schema.Boolean),
@@ -177,7 +177,7 @@ export const WorkspaceHandoffSchema = Schema.Struct({
 })
 export type WorkspaceHandoff = typeof WorkspaceHandoffSchema.Type
 
-export const IsolateResultSchema = Schema.Union([
+const IsolateResultSchema = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal('already-isolated'),
     path: AbsolutePath,
@@ -223,7 +223,7 @@ export const PausedTaskSchema = Schema.Struct({
 })
 export type PausedTask = typeof PausedTaskSchema.Type
 
-export const PausedTaskDecisionSchema = Schema.Union([
+const PausedTaskDecisionSchema = Schema.Union([
   Schema.Struct({ kind: Schema.Literal('ask') }),
   Schema.Struct({ kind: Schema.Literal('join'), ...PausedTaskFenceFields }),
 ])
@@ -234,7 +234,7 @@ const PausedAuthorizationSchema = Schema.Struct({
   task: PausedTaskSchema,
 })
 export type PausedAuthorization = typeof PausedAuthorizationSchema.Type
-export const WriterAdmissionSchema = Schema.Union([
+const WriterAdmissionSchema = Schema.Union([
   ...WorkspaceAuthorizationSchema.members,
   PausedAuthorizationSchema,
 ])
@@ -327,7 +327,7 @@ export const WorkspaceExecutionFactSchema = Schema.Union([
 ])
 export type WorkspaceExecutionFact = typeof WorkspaceExecutionFactSchema.Type
 
-export const WorkspaceExecutionReportSchema = Schema.Struct({
+const WorkspaceExecutionReportSchema = Schema.Struct({
   warning: Schema.optional(Schema.String),
 })
 export type WorkspaceExecutionReport = typeof WorkspaceExecutionReportSchema.Type
@@ -388,34 +388,7 @@ export type WorkspaceView = typeof WorkspaceViewSchema.Type
 export const isResumable = (reserved: boolean, outcome: WorkspaceView['outcome']): boolean =>
   reserved && outcome === 'paused'
 
-const FullRef = Schema.NonEmptyString.check(
-  Schema.makeFilter(value =>
-    value.startsWith('refs/') && !value.includes('..') && !/\s/.test(value)
-      ? undefined
-      : 'must be a full Git ref such as refs/heads/main'
-  )
-)
-export const GitHubRepositorySchema = Schema.NonEmptyString.check(
-  Schema.isPattern(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/)
-)
-
-export const RemoteName = Schema.String.check(
-  Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/)
-)
 export const CommitSha = Schema.String.check(Schema.isPattern(/^[0-9a-f]{40}$|^[0-9a-f]{64}$/))
-export const TaskTargetSchema = Schema.Union([
-  Schema.Struct({ kind: Schema.Literal('local'), ref: FullRef }),
-  Schema.Struct({ kind: Schema.Literal('remote'), remote: RemoteName, ref: FullRef }),
-  Schema.Struct({
-    kind: Schema.Literal('github'),
-    repository: GitHubRepositorySchema,
-    ref: FullRef,
-
-    sourceRepository: Schema.optionalKey(GitHubRepositorySchema),
-    pullRequest: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
-  }),
-])
-export type TaskTarget = typeof TaskTargetSchema.Type
 
 export const EvidenceVerdictSchema = Schema.Literals(['valid', 'invalid'])
 export type EvidenceVerdict = typeof EvidenceVerdictSchema.Type
@@ -436,9 +409,7 @@ export type WorkspaceRole = typeof WorkspaceRoleSchema.Type
 export const FinishedRuleSchema = Schema.Literals([
   'clean-checkout',
   'nothing-left',
-  'branch-merged',
   'branch-in-target',
-  'agent-delivered',
 ])
 export type FinishedRule = typeof FinishedRuleSchema.Type
 
@@ -475,9 +446,8 @@ export const CompletionVerdictSchema = Schema.Union([
 export type CompletionVerdict = typeof CompletionVerdictSchema.Type
 
 export const TargetSourceSchema = Schema.Literals([
-  'override',
-  'origin-github',
   'origin-remote',
+  'local-branch',
   'none',
   'not-needed',
   'not-assessed',
@@ -491,7 +461,7 @@ export type TargetView = typeof TargetViewSchema.Type
 export const ReleaseDeciderSchema = Schema.Literals(['user', 'quit', 'admission'])
 export type ReleaseDecider = typeof ReleaseDeciderSchema.Type
 
-export const WorkspaceAssessmentSchema = Schema.Struct({
+const WorkspaceAssessmentSchema = Schema.Struct({
   repositoryId: WorkspaceId,
   taskId: WorkspaceId,
   workspaceId: WorkspaceId,
@@ -576,15 +546,13 @@ export const SweepRowSchema = Schema.Union([
   TaskArtifactsResultSchema,
 ])
 export type SweepRow = typeof SweepRowSchema.Type
-export const SweepReceiptSchema = Schema.Struct({
+const SweepReceiptSchema = Schema.Struct({
   moment: SweepMomentSchema,
   rows: Schema.Array(SweepRowSchema),
 })
 export type SweepReceipt = typeof SweepReceiptSchema.Type
 
-export const WORKER_REQUEST_TIMEOUT_MS = 60_000
-
-export const SweepRequestSchema = Schema.Struct({
+const SweepRequestSchema = Schema.Struct({
   moment: Schema.Literal('quit'),
   anchorWorkspaceId: WorkspaceId,
   delegatedCwds: Schema.Array(AbsolutePath),
@@ -599,6 +567,8 @@ export type HostReplace = (
 export interface WorkspaceAttachment {
   readonly binding: WorkspaceBinding
   readonly delegatedCwds: readonly string[]
+  readonly admitting?: boolean
+  readonly hasForeignWriter?: () => boolean
   authorize(operation: WorkspaceOperation): Effect.Effect<WorkspaceAuthorization, WorkspaceError>
   authorizeWriter(
     operation: WriteOperation,
@@ -643,8 +613,4 @@ export interface WorkspaceLifecycle {
     readonly workspaceIds: readonly WorkspaceId[]
   }): Effect.Effect<readonly WorkspaceReleaseResult[], WorkspaceError>
   sweep(input: SweepRequest): Effect.Effect<SweepReceipt, WorkspaceError>
-  recordTarget(input: {
-    readonly taskId: WorkspaceId
-    readonly target: TaskTarget
-  }): Effect.Effect<void, WorkspaceError>
 }

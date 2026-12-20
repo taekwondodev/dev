@@ -8,7 +8,6 @@ import type * as WorkspaceCommand from '../workspace/command.ts'
 import type { ResumeCandidate } from '../workspace/command.ts'
 import type {
   WorkspaceError,
-  WorkspaceId,
   WorkspaceLifecycle,
   WorkspaceReleaseResult,
 } from '../workspace/index.ts'
@@ -47,7 +46,7 @@ const releaseInspectionFailedText = (detail: string): string =>
 export const terminalRelease = Effect.fnUntraced(function* (
   workspaceCommand: typeof WorkspaceCommand,
   workspaceLifecycle: Effect.Effect<WorkspaceLifecycle, unknown, Scope.Scope>,
-  taskId: WorkspaceId
+  taskRef: string
 ): Effect.fn.Return<ReleaseExitCode, never, Scope.Scope> {
   const lifecycle = yield* Effect.exit(workspaceLifecycle)
   if (Exit.isFailure(lifecycle)) {
@@ -57,6 +56,12 @@ export const terminalRelease = Effect.fnUntraced(function* (
     )
     return 1
   }
+  const resolved = yield* Effect.exit(workspaceCommand.resolveTaskId(lifecycle.value, taskRef))
+  if (Exit.isFailure(resolved)) {
+    yield* writeLine(errorText(Cause.squash(resolved.cause)), process.stderr)
+    return 1
+  }
+  const taskId = resolved.value
   const listed = yield* Effect.exit(lifecycle.value.inspect({ taskId }))
   if (Exit.isFailure(listed)) {
     yield* writeLine(
@@ -149,9 +154,21 @@ export const chooseTask = Effect.fnUntraced(function* (
   workspaceCommand: typeof WorkspaceCommand,
   lifecycle: WorkspaceLifecycle,
   repositoryRoot: string,
-  taskId: WorkspaceId | undefined,
+  taskRef: string | undefined,
   packageRoot: string
 ): Effect.fn.Return<TaskChoice, SubcommandError> {
+  const taskId =
+    taskRef === undefined
+      ? undefined
+      : yield* workspaceCommand.resolveTaskId(lifecycle, taskRef).pipe(
+          Effect.mapError(
+            cause =>
+              new SubcommandError({
+                message: errorText(cause),
+                cause,
+              })
+          )
+        )
   const views = yield* lifecycle.inspect({ cwd: repositoryRoot }).pipe(
     Effect.mapError(
       cause =>

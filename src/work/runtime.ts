@@ -76,99 +76,96 @@ export const createWorkRuntime = (
   ): Effect.Effect<SessionOwner, WorkError | WorkSetupError> =>
     initLock.withPermit(
       Effect.gen(function* () {
-    const existing = currentOwner()
-    if (existing?._tag === 'closed')
-      return yield* new WorkError({ message: BACKGROUND_WORK_CLOSED })
-    if (existing?._tag === 'unavailable') return yield* new WorkError({ message: existing.message })
-    const sessionId = yield* Effect.try({
-      try: () => asSessionId(ctx.sessionManager.getSessionId()),
-      catch: cause => new WorkError({ message: errorText(cause), cause }),
-    })
-    if (existing === undefined) {
-      const wake = Latch.makeUnsafe()
-      let createdOwner: SessionOwner | undefined
-      const isActiveOwner = (): boolean =>
-        state.context?.sessionManager.getSessionId() === sessionId &&
-        state.sessionOwner?._tag === 'active' &&
-        state.sessionOwner === createdOwner
-      const controller = yield* createWorkOwner({
-        dataHome,
-        profile,
-        cwd: ctx.cwd,
-        sessionId,
-        workspace:
-          'kind' in workspace
-            ? workspace
-            : {
-                lifecycle: workspace.lifecycle,
-                attachment: workspace.attachment,
-                requestHandoff: handoff =>
-                  workspace.requestHandoff(
-                    handoff,
-                    workspace.attachment,
-                    state.context ?? ctx
-                  ),
-              },
-        ...(host === undefined ? {} : { host }),
-        ...(quietAfterMs === undefined ? {} : { quietAfterMs }),
-        onQuiet: change => {
-          if (!isActiveOwner()) return
-          if (change.kind === 'resumed') state.quietLedger.invalidate(change.id)
-          else state.quietLedger.quiet(change.id, change.taskId, change.since)
-          state.scheduleView()
-          onReactivationChange()
-          if (change.kind === 'quiet') quiet.deliverQuiet(change.id)
-        },
-        onStall: notice => {
-          if (!isActiveOwner()) return
-          const silentSeconds = Math.max(1, Math.round((now() - notice.since) / 1000))
-          if (state.context?.hasUI) {
-            state.context.ui.notify(
-              `Delegated agent "${notice.taskId}" has had no activity for ${silentSeconds}s. Use /work inspect ${notice.id.slice(0, 8)} or /work stop ${notice.id.slice(0, 8)}.`,
-              'warning'
-            )
+        const existing = currentOwner()
+        if (existing?._tag === 'closed')
+          return yield* new WorkError({ message: BACKGROUND_WORK_CLOSED })
+        if (existing?._tag === 'unavailable')
+          return yield* new WorkError({ message: existing.message })
+        const sessionId = yield* Effect.try({
+          try: () => asSessionId(ctx.sessionManager.getSessionId()),
+          catch: cause => new WorkError({ message: errorText(cause), cause }),
+        })
+        if (existing === undefined) {
+          const wake = Latch.makeUnsafe()
+          let createdOwner: SessionOwner | undefined
+          const isActiveOwner = (): boolean =>
+            state.context?.sessionManager.getSessionId() === sessionId &&
+            state.sessionOwner?._tag === 'active' &&
+            state.sessionOwner === createdOwner
+          const controller = yield* createWorkOwner({
+            dataHome,
+            profile,
+            cwd: ctx.cwd,
+            sessionId,
+            workspace:
+              'kind' in workspace
+                ? workspace
+                : {
+                    lifecycle: workspace.lifecycle,
+                    attachment: workspace.attachment,
+                    requestHandoff: handoff =>
+                      workspace.requestHandoff(handoff, workspace.attachment, state.context ?? ctx),
+                  },
+            ...(host === undefined ? {} : { host }),
+            ...(quietAfterMs === undefined ? {} : { quietAfterMs }),
+            onQuiet: change => {
+              if (!isActiveOwner()) return
+              if (change.kind === 'resumed') state.quietLedger.invalidate(change.id)
+              else state.quietLedger.quiet(change.id, change.taskId, change.since)
+              state.scheduleView()
+              onReactivationChange()
+              if (change.kind === 'quiet') quiet.deliverQuiet(change.id)
+            },
+            onStall: notice => {
+              if (!isActiveOwner()) return
+              const silentSeconds = Math.max(1, Math.round((now() - notice.since) / 1000))
+              if (state.context?.hasUI) {
+                state.context.ui.notify(
+                  `Delegated agent "${notice.taskId}" has had no activity for ${silentSeconds}s. Use /work inspect ${notice.id.slice(0, 8)} or /work stop ${notice.id.slice(0, 8)}.`,
+                  'warning'
+                )
+              }
+            },
+            onChange: () => {
+              state.scheduleView()
+              onReactivationChange()
+            },
+            onLive: () => state.scheduleView(),
+            onExhaust: () => {
+              state.retryBeforeExhaustion ??= state.session?.settingsManager.getRetryEnabled()
+              state.session?.settingsManager.applyOverrides({ retry: { enabled: false } })
+              state.scheduleView()
+            },
+            onOutcome: attempt => {
+              if (!isActiveOwner()) return
+              state.quietLedger.invalidate(attempt.id)
+              state.pending.set(attempt.id, { attempt, publication: { state: 'ready' } })
+              delivery.scheduleDelivery()
+            },
+          })
+          yield* Scope.provide(controller.scope)(delivery.deliverOutcomes(wake)).pipe(
+            Effect.onError(() => controller.dispose('setup failed'))
+          )
+          if (currentOwner()?._tag === 'closed') {
+            yield* controller.dispose('closed during setup')
+            return yield* new WorkError({ message: BACKGROUND_WORK_CLOSED })
           }
-        },
-        onChange: () => {
-          state.scheduleView()
-          onReactivationChange()
-        },
-        onLive: () => state.scheduleView(),
-        onExhaust: () => {
-          state.retryBeforeExhaustion ??= state.session?.settingsManager.getRetryEnabled()
-          state.session?.settingsManager.applyOverrides({ retry: { enabled: false } })
-          state.scheduleView()
-        },
-        onOutcome: attempt => {
-          if (!isActiveOwner()) return
-          state.quietLedger.invalidate(attempt.id)
-          state.pending.set(attempt.id, { attempt, publication: { state: 'ready' } })
-          delivery.scheduleDelivery()
-        },
-      })
-      yield* Scope.provide(controller.scope)(delivery.deliverOutcomes(wake)).pipe(
-        Effect.onError(() => controller.dispose('setup failed'))
-      )
-      if (currentOwner()?._tag === 'closed') {
-        yield* controller.dispose('closed during setup')
-        return yield* new WorkError({ message: BACKGROUND_WORK_CLOSED })
-      }
-      createdOwner = {
-        _tag: 'active',
-        sessionId,
-        service: controller.owner,
-        wake,
-        dispose: reason => controller.dispose(reason),
-      }
-      state.sessionOwner = createdOwner
-    }
-    const active = currentOwner()
-    if (active?._tag !== 'active' || active.sessionId !== sessionId)
-      return yield* new WorkError({
-        message: 'Background work is unavailable in this conversation',
-      })
-    state.context = ctx
-    return active
+          createdOwner = {
+            _tag: 'active',
+            sessionId,
+            service: controller.owner,
+            wake,
+            dispose: reason => controller.dispose(reason),
+          }
+          state.sessionOwner = createdOwner
+        }
+        const active = currentOwner()
+        if (active?._tag !== 'active' || active.sessionId !== sessionId)
+          return yield* new WorkError({
+            message: 'Background work is unavailable in this conversation',
+          })
+        state.context = ctx
+        return active
       })
     )
 

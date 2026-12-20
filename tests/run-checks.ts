@@ -106,10 +106,9 @@ const suites: Record<string, () => readonly Omit<Job, 'suite'>[]> = {
     'tests/work/work-extension-quiet-check.ts'
   ),
   'web:check': files('tests/web/web-read-check.ts', 'tests/web/web-host-check.ts'),
-  'workspace:github': files('tests/workspace/workspace-github-reader-check.ts'),
 }
 
-const externalServiceSuites = new Set(['workspace:github'])
+const externalServiceSuites = new Set<string>()
 const recurringSuites = Object.keys(suites).filter(suite => !externalServiceSuites.has(suite))
 
 const cacheDirectory = `${checkout}node_modules/.cache/dev-checks`

@@ -27,7 +27,7 @@ import {
   type WorkspaceId,
   type WorkspaceSelection,
 } from './domain.ts'
-import { acquirePathGates, releaseGates } from './gates.ts'
+import { acquirePathGates, releaseGates } from './runtime-coordination.ts'
 import { checkoutHead } from './git.ts'
 import {
   assertNoUnresolvedRelease,
@@ -175,7 +175,6 @@ export const selectWorkspace = (
     kind: 'ordinary',
     released: false,
   }
-  let targetCommitted = false
   try {
     inDb(authority, target.repo, db =>
       transaction(db, () => {
@@ -191,51 +190,15 @@ export const selectWorkspace = (
           acquisitionId,
           revision: reservation.revision + 1,
         })
-        putUse(db, use)
+        putUse(db, use, target.repo)
         putOperation(db, operation)
-        if (source.repo === target.repo) {
-          const current = getBinding(db, state.key)
-          if (current === undefined || current.revision !== state.binding.revision)
-            requireReview(CURRENT_CHECKOUT_CHANGED_BEFORE_SWITCHING)
-          putBinding(db, { ...current, pendingOperationId: operationId })
-        }
+        const current = getBinding(db, state.key, source.repo)
+        if (current === undefined || current.revision !== state.binding.revision)
+          requireReview(CURRENT_CHECKOUT_CHANGED_BEFORE_SWITCHING)
+        putBinding(db, { ...current, pendingOperationId: operationId }, source.repo)
       })
     )
-    targetCommitted = true
-    if (source.repo !== target.repo)
-      inDb(authority, source.repo, db =>
-        transaction(db, () => {
-          const current = getBinding(db, state.key)
-          if (current === undefined || current.revision !== state.binding.revision)
-            requireReview(CURRENT_CHECKOUT_CHANGED_BEFORE_SWITCHING)
-          putBinding(db, { ...current, pendingOperationId: operationId })
-        })
-      )
   } catch (cause) {
-    if (targetCommitted && source.repo !== target.repo) {
-      try {
-        inDb(authority, target.repo, db =>
-          transaction(db, () => {
-            const committedUse = getUse(db, use.id)
-            if (committedUse !== undefined && committedUse.stage === 'authorized')
-              saveUse(db, {
-                ...committedUse,
-                stage: 'quiescent',
-                reason: 'source-binding-failed',
-                revision: committedUse.revision + 1,
-                updatedAt: now(),
-              })
-            const committedOperation = getOperation(db, operationId)
-            if (committedOperation !== undefined && committedOperation.phase === 'intent')
-              saveOperation(db, {
-                ...committedOperation,
-                phase: 'cancelled',
-                result: CURRENT_CHECKOUT_CHANGED_BEFORE_SWITCHING,
-              })
-          })
-        )
-      } catch {}
-    }
     releaseGates(gates)
     throw cause
   }
@@ -254,12 +217,17 @@ export const selectWorkspace = (
   return handoff
 }
 
-export const performHandoff = async (
+export interface StartedHandoff {
+  readonly pending: PendingTransition
+  readonly operation: TransitionOperationRecord
+  readonly target: WorkspaceGrant
+}
+
+export const beginHandoff = (
   authority: WorkspaceAuthority,
   attachment: AttachmentHandle,
-  transition: WorkspaceHandoff,
-  replace: (target: WorkspaceGrant) => Promise<'confirmed' | 'cancelled'>
-): Promise<void> => {
+  transition: WorkspaceHandoff
+): StartedHandoff => {
   attachment.assertOpen()
   const { state } = attachment
   const { pending } = state
@@ -296,19 +264,29 @@ export const performHandoff = async (
     return blocked(`Dev did not switch checkouts: ${errorText(cause)}`)
   }
   pending.phase = 'started'
-  let outcome: 'confirmed' | 'cancelled'
-  try {
-    outcome = await replace(pending.handoff.target)
-  } catch (cause) {
+  return { pending, operation, target: pending.handoff.target }
+}
+
+export const completeHandoff = (
+  authority: WorkspaceAuthority,
+  attachment: AttachmentHandle,
+  started: StartedHandoff,
+  result:
+    | { readonly ok: true; readonly outcome: 'confirmed' | 'cancelled' }
+    | { readonly ok: false; readonly reason: string }
+): void => {
+  const { state } = attachment
+  const { pending, operation } = started
+  if (!result.ok) {
     markTransitionUnknown(
       authority,
       state,
       pending,
-      `Checkout switch may not have finished: ${errorText(cause)}`
+      `Checkout switch may not have finished: ${result.reason}`
     )
-    return requireReview(`Dev cannot confirm the checkout switched: ${transition.operationId}`)
+    return requireReview(`Dev cannot confirm the checkout switched: ${pending.handoff.operationId}`)
   }
-  if (outcome === 'cancelled')
+  if (result.outcome === 'cancelled')
     cancelTransition(authority, state, pending, 'The conversation kept its previous checkout.')
   else finishConfirmed(authority, state, pending, operation)
 }
@@ -376,31 +354,16 @@ const cancelTransition = (
         updatedAt: now(),
       })
       saveOperation(db, cancelled)
-      if (pending.sourceRepositoryId === pending.targetRepositoryId) {
-        const binding = getBinding(db, state.key)
-        if (binding === undefined || binding.pendingOperationId !== operationId)
-          requireReview('The selected checkout changed while cancelling the switch')
-        putBinding(db, { ...binding, pendingOperationId: undefined })
-      }
+      const binding = getBinding(db, state.key, pending.sourceRepositoryId)
+      if (binding === undefined || binding.pendingOperationId !== operationId)
+        requireReview('The selected checkout changed while cancelling the switch')
+      putBinding(db, { ...binding, pendingOperationId: undefined }, pending.sourceRepositoryId)
     })
   )
-  try {
-    if (pending.sourceRepositoryId !== pending.targetRepositoryId) {
-      inDb(authority, pending.sourceRepositoryId, db =>
-        transaction(db, () => {
-          const binding = getBinding(db, state.key)
-          if (binding === undefined || binding.pendingOperationId !== operationId)
-            requireReview('The original checkout changed while cancelling the switch')
-          putBinding(db, { ...binding, pendingOperationId: undefined })
-        })
-      )
-    }
-  } finally {
-    pending.targetLease.released = true
-    if (pending.targetLease.gates !== undefined) {
-      releaseGates(pending.targetLease.gates)
-      pending.targetLease.gates = undefined
-    }
+  pending.targetLease.released = true
+  if (pending.targetLease.gates !== undefined) {
+    releaseGates(pending.targetLease.gates)
+    pending.targetLease.gates = undefined
   }
   state.writeGrant = pending.previousWriteGrant
   state.pending = undefined
@@ -436,50 +399,27 @@ const finishConfirmed = (
     phase: 'confirmed',
     result: 'The conversation opened the selected checkout.',
   }
-  if (pending.sourceRepositoryId === pending.targetRepositoryId) {
-    inDb(authority, pending.targetRepositoryId, db =>
-      transaction(db, () => {
-        const binding = getBinding(db, state.key)
-        if (
-          binding === undefined ||
-          binding.pendingOperationId !== operation.id ||
-          binding.revision !== operation.expectedBindingRevision
+  inDb(authority, pending.targetRepositoryId, db =>
+    transaction(db, () => {
+      const sourceBinding = getBinding(db, state.key, pending.sourceRepositoryId)
+      if (
+        sourceBinding === undefined ||
+        sourceBinding.pendingOperationId !== operation.id ||
+        (pending.sourceRepositoryId === pending.targetRepositoryId &&
+          sourceBinding.revision !== operation.expectedBindingRevision)
+      )
+        requireReview('The checkout changed before dev saved the switch')
+      if (pending.sourceRepositoryId !== pending.targetRepositoryId) {
+        putBinding(
+          db,
+          { ...sourceBinding, superseded: true, pendingOperationId: undefined },
+          pending.sourceRepositoryId
         )
-          requireReview('The checkout changed before dev saved the switch')
-        putBinding(db, confirmedBinding)
-        saveOperation(db, confirmedOperation)
-      })
-    )
-  } else {
-    inDb(authority, pending.targetRepositoryId, db =>
-      transaction(db, () => {
-        const current = getOperation(db, operation.id)
-        if (current === undefined || current.phase !== 'started')
-          requireReview('The planned switch to another repository changed')
-        saveOperation(db, {
-          ...current,
-          result: 'The new checkout opened, but dev has not saved the switch yet.',
-        })
-        const previous = getBinding(db, state.key)
-        if (previous !== undefined)
-          putBinding(db, { ...previous, superseded: true, pendingOperationId: undefined })
-      })
-    )
-    inDb(authority, pending.sourceRepositoryId, db =>
-      transaction(db, () => {
-        const binding = getBinding(db, state.key)
-        if (binding === undefined || binding.pendingOperationId !== operation.id)
-          requireReview('The original checkout changed during the switch')
-        putBinding(db, { ...binding, superseded: true, pendingOperationId: undefined })
-      })
-    )
-    inDb(authority, pending.targetRepositoryId, db =>
-      transaction(db, () => {
-        putBinding(db, confirmedBinding)
-        saveOperation(db, confirmedOperation)
-      })
-    )
-  }
+      }
+      putBinding(db, confirmedBinding, pending.targetRepositoryId)
+      saveOperation(db, confirmedOperation)
+    })
+  )
   for (const lease of oldLeases) {
     lease.released = true
     if (lease.gates !== undefined) {
@@ -492,6 +432,4 @@ const finishConfirmed = (
   state.pending = undefined
   state.parked = false
   state.writeGrant = pending.targetLease.grant
-  if (pending.sourceRepositoryId !== pending.targetRepositoryId)
-    authority.tryIndexBinding(pending.targetRepositoryId, confirmedBinding.key)
 }

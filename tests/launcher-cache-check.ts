@@ -529,25 +529,14 @@ try {
         'core/terminal-module.ts',
         'core/program-status.ts',
         'workspace/lifecycle.ts',
-        'workspace/direct-lifecycle.ts',
         'effect/DateTime',
         'effect/Duration',
         'web/session-renderer.ts',
       ],
     ],
     [
-      './src/workspace/worker.ts',
-      ['workspace/release.ts', 'workspace/evidence.ts', 'workspace/evidence-records.ts'],
-    ],
-    [
-      './src/workspace/direct-lifecycle.ts',
-      [
-        'node:worker_threads',
-        'worker_threads',
-        'workspace/release.ts',
-        'workspace/evidence.ts',
-        'workspace/evidence-records.ts',
-      ],
+      './src/workspace/lifecycle.ts',
+      ['node:worker_threads', 'worker_threads', 'workspace/release.ts'],
     ],
     [
       './src/launcher/session-modules.ts',
@@ -656,10 +645,21 @@ try {
       `${entry} uses the inherited cache and removes it from its environment`
     )
   }
+  const fakeHome = join(sandbox, 'workspace-cli-home')
+  mkdirSync(fakeHome, { recursive: true })
+  const fakeOsModule = `data:text/javascript,${encodeURIComponent(
+    `import * as realOs from 'node:os';
+export * from 'node:os';
+export const userInfo = (...args) => ({ ...realOs.userInfo(...args), homedir: ${JSON.stringify(fakeHome)} });
+export default { ...realOs, userInfo };`
+  )}`
   const directWorkspacePreload = `import assert from 'node:assert/strict'
     import { registerHooks } from 'node:module'
     registerHooks({
       resolve(specifier, context, nextResolve) {
+        if (specifier === 'node:os' && !context.parentURL?.startsWith('data:')) {
+          return { url: ${JSON.stringify(fakeOsModule)}, shortCircuit: true }
+        }
         assert.ok(
           specifier !== 'node:worker_threads' && specifier !== 'worker_threads',
           'dev workspace CLI must run in-process without worker_threads: ' + specifier
@@ -681,7 +681,15 @@ try {
       'workspace',
       'list',
     ],
-    { encoding: 'utf8', env: { ...process.env, DEV_NO_DIST: undefined }, timeout: 30_000 }
+    {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        DEV_NO_DIST: undefined,
+        DEV_DATA_HOME: join(sandbox, 'workspace-cli'),
+      },
+      timeout: 30_000,
+    }
   )
   assert.equal(directWorkspaceList.status, 0, directWorkspaceList.stderr)
 

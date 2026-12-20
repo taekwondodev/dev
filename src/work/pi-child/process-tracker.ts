@@ -385,7 +385,12 @@ export const makeChildProcessTracker = (): ChildProcessTracker => {
     logs?: ChildLogSink
   ): Effect.fn.Return<GitResult> {
     if (signal?.aborted)
-      return { error: new ChildError({ message: 'aborted' }), stdout: '', stderr: '', truncated: false }
+      return {
+        error: new ChildError({ message: 'aborted' }),
+        stdout: '',
+        stderr: '',
+        truncated: false,
+      }
     if (stopping)
       return {
         error: new ChildError({ message: 'The shell is stopping. The command did not run.' }),

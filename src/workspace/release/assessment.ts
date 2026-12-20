@@ -20,28 +20,27 @@ import type {
   NextAction,
   SweepMoment,
   TargetView,
-  TaskTarget,
   WorkspaceAssessment,
   WorkspaceId,
 } from '../domain.ts'
 import {
   createGitObservationCache,
-  deriveTarget,
-  describeTarget,
-  integrationFacts,
   readInventoryAsync,
   readPreExistingResidueAsync,
-  recordedTarget,
   verifyInventory,
   type CheckoutResidue,
-  type GitHubReader,
   type GitObservationCache,
   type Inventory,
   type InventoryVerdict,
-  type Siblings,
-} from '../evidence.ts'
-import { conversationIdentity, conversationPresent } from '../gates.ts'
-import { ancestry, ancestryAsync, symbolicBranch, type GitWorkspace } from '../git.ts'
+} from '../evidence/inventory.ts'
+import {
+  ancestryAsync,
+  isShallowRepository,
+  localOriginHead,
+  resolveLocalRef,
+  symbolicBranch,
+  type GitWorkspace,
+} from '../git.ts'
 import { abandonedUseIds, sampledPaths } from '../inspect.ts'
 import {
   checkoutUseStage,
@@ -51,11 +50,9 @@ import {
   releaseNext,
 } from '../labels.ts'
 import {
-  confirmedReleases,
   getBindingRows,
   getOperation,
   getReservation,
-  getTask,
   getUseRows,
   getWorkspace,
   isActiveUse,
@@ -65,11 +62,8 @@ import {
   type UseRecord,
   type WorkspaceRecord,
 } from '../records.ts'
+import { conversationIdentity, conversationPresent } from '../runtime-coordination.ts'
 import { observeAbsence } from './disposal.ts'
-
-export interface EvidenceReaders {
-  readonly github: GitHubReader
-}
 
 export interface OwnConversation {
   readonly incarnation: WorkspaceId
@@ -89,15 +83,10 @@ export interface Assessed {
   readonly blockers: readonly string[]
 }
 
-export interface TaskSiblingLookup {
-  readonly headsFor: (workspaceId: WorkspaceId) => Siblings
-}
-
 export interface AssessmentContext {
   readonly moment: SweepMoment
   readonly forSweep?: boolean
   readonly own?: OwnConversation
-  readonly sweptSiblings?: Map<WorkspaceId, TaskSiblingLookup>
   readonly validatedWorkspaces?: Map<WorkspaceId, Identity>
   readonly conversationPresence?: Map<string, boolean>
   readonly gitCache?: GitObservationCache
@@ -143,31 +132,123 @@ interface PreparedSnapshot {
 type PreparedStage =
   | { readonly kind: 'done'; readonly assessed: Assessed }
   | { readonly kind: 'pre-existing'; readonly snapshot: PreparedSnapshot }
-  | {
-      readonly kind: 'managed'
-      readonly snapshot: PreparedSnapshot
-      readonly override: TaskTarget | undefined
-    }
+  | { readonly kind: 'managed'; readonly snapshot: PreparedSnapshot }
 
 interface StagedManaged {
   readonly kind: 'staged-managed'
   readonly snapshot: PreparedSnapshot
-  readonly override: TaskTarget | undefined
   readonly branch: string | undefined
   readonly ownCommits: boolean | undefined
   readonly evidence: InventoryVerdict
 }
 
-type Sibling =
-  | { readonly kind: 'seed'; readonly head: string }
-  | { readonly kind: 'none' }
-  | { readonly kind: 'unknown'; readonly reason: string }
+type LocalTarget =
+  | {
+      readonly source: 'origin-remote' | 'local-branch'
+      readonly ref: string
+      readonly tip: string
+      readonly description: string
+    }
+  | { readonly source: 'none'; readonly description: string }
 
 const AT_QUIT: AssessmentContext = { moment: 'quit' }
 const READ_CONCURRENCY = Math.max(1, Math.min(6, availableParallelism()))
-const NO_SIBLING: Sibling = { kind: 'none' }
 
 const short = (sha: string | undefined): string => (sha === undefined ? '(none)' : sha.slice(0, 12))
+
+const deriveLocalTarget = (
+  checkout: string,
+  commonPath: string,
+  branch: string | undefined
+): LocalTarget => {
+  const originHead = localOriginHead(checkout)
+  const remoteCandidates = [
+    ...(originHead === undefined ? [] : [originHead]),
+    'refs/remotes/origin/main',
+    'refs/remotes/origin/master',
+  ]
+  const seen = new Set<string>()
+  for (const ref of remoteCandidates) {
+    if (seen.has(ref)) continue
+    seen.add(ref)
+    let tip: string | undefined
+    try {
+      tip = resolveLocalRef(checkout, ref, commonPath)
+    } catch {
+      tip = undefined
+    }
+    if (tip !== undefined) {
+      const label = ref.replace(/^refs\/remotes\//, '')
+      return {
+        source: 'origin-remote',
+        ref: label,
+        tip,
+        description: `Local remote-tracking branch ${label} (${tip.slice(0, 12)})`,
+      }
+    }
+  }
+  for (const localRef of ['refs/heads/main', 'refs/heads/master']) {
+    if (branch === localRef) continue
+    let tip: string | undefined
+    try {
+      tip = resolveLocalRef(checkout, localRef, commonPath)
+    } catch {
+      tip = undefined
+    }
+    if (tip !== undefined) {
+      const label = localRef.replace(/^refs\/heads\//, '')
+      return {
+        source: 'local-branch',
+        ref: label,
+        tip,
+        description: `Local branch ${label} (${tip.slice(0, 12)})`,
+      }
+    }
+  }
+  return {
+    source: 'none',
+    description:
+      'No local destination branch (origin/HEAD, origin/main, origin/master, main, or master) found.',
+  }
+}
+
+const evaluateHeadInTipAsync = async (
+  checkout: string,
+  commonPath: string,
+  head: string | undefined,
+  target: LocalTarget,
+  cache?: GitObservationCache
+): Promise<IntegrationFacts> => {
+  if (target.source === 'none') return integrationUnknown(target.description)
+  if (head === undefined)
+    return integrationUnknown(
+      'The worktree has no HEAD commit to check against the destination branch.'
+    )
+  const shallow =
+    cache === undefined
+      ? isShallowRepository(checkout, commonPath)
+      : cache.isShallow(commonPath, checkout)
+  if (shallow) return integrationUnknown('Shallow Git history cannot prove ancestry locally.')
+  const relation =
+    cache === undefined
+      ? await ancestryAsync(checkout, head, target.tip)
+      : await cache.ancestryAsync(commonPath, checkout, head, target.tip)
+  if (relation === 'ancestor')
+    return {
+      headInTip: {
+        kind: 'yes',
+        reason: `HEAD ${short(head)} is in ${target.ref} (${short(target.tip)}).`,
+      },
+    }
+  if (relation === 'not-ancestor')
+    return {
+      headInTip: {
+        kind: 'no',
+        reason: `HEAD ${short(head)} is not in ${target.ref} (${short(target.tip)}).`,
+      },
+    }
+  return integrationUnknown(`Could not check ancestry against ${target.ref}: ${relation.error}`)
+}
 
 const assessIdentity = (
   authority: WorkspaceAuthority,
@@ -337,22 +418,6 @@ const allocationOf = (db: DatabaseSync, workspace: WorkspaceRecord): AllocationI
   }
 }
 
-const ownCommitsOf = (
-  commonPath: string,
-  checkout: string,
-  head: string | undefined,
-  base: string | undefined,
-  cache?: GitObservationCache
-): boolean | undefined => {
-  if (head === undefined || base === undefined) return undefined
-  if (head === base) return false
-  const result =
-    cache === undefined
-      ? ancestry(checkout, head, base)
-      : cache.ancestry(commonPath, checkout, head, base)
-  return typeof result === 'string' ? result === 'not-ancestor' : undefined
-}
-
 const ownCommitsOfAsync = async (
   commonPath: string,
   checkout: string,
@@ -442,13 +507,11 @@ const finalizePreExistingAssessment = (
   })
 }
 
-const evaluateManagedIntegration = (
+const evaluateManagedIntegrationAsync = async (
   staged: StagedManaged,
-  readers: EvidenceReaders,
-  context: AssessmentContext,
-  siblings: () => Siblings
-): Assessed => {
-  const { snapshot, override, branch, ownCommits, evidence } = staged
+  context: AssessmentContext
+): Promise<Assessed> => {
+  const { snapshot, branch, ownCommits, evidence } = staged
   const { reservation, workspace, head, allocation, uses, factsBase } = snapshot
   const residue = residueOf(evidence.inventory)
   const completionRole = roleOf({
@@ -464,48 +527,26 @@ const evaluateManagedIntegration = (
   let target: TargetView
   let integration: IntegrationFacts = integrationUnknown('Integration is not needed here.')
   if (willDerive) {
-    const derived = deriveTarget(
-      readers.github,
-      workspace.path,
-      override,
-      branch,
-      workspace.commonPath,
-      context.gitCache
-    )
-    target = describeTarget(derived)
-    if (derived.source === 'none') integration = integrationUnknown(derived.reason)
-    else if (!branchWithoutCommits)
-      try {
-        integration = integrationFacts(readers.github, workspace.path, {
-          target: derived.target,
-          completionRole,
-          clean: residue.tracked === 0 && residue.untracked === 0,
-          skipUnusedProofs: true,
-          commonPath: workspace.commonPath,
-          cache: context.gitCache,
-          head,
-          base: allocation.base,
-          allocatedAt: allocation.allocatedAt,
-          siblings:
-            derived.target.kind === 'github' && completionRole !== 'branch'
-              ? siblings()
-              : { heads: [], unknown: [] },
-        })
-      } catch (cause) {
-        integration = integrationUnknown(`Integration could not be read: ${errorText(cause)}`)
-      }
+    const derived = deriveLocalTarget(workspace.path, workspace.commonPath, branch)
+    target = { source: derived.source, description: derived.description }
+    if (!branchWithoutCommits)
+      integration = await evaluateHeadInTipAsync(
+        workspace.path,
+        workspace.commonPath,
+        head,
+        derived,
+        context.gitCache
+      )
   } else {
-    target =
-      recordedTarget(workspace.path, override, branch) ??
-      (uses.inUse
-        ? {
-            source: 'not-assessed',
-            description: 'Dev checks the destination branch once the checkout is idle.',
-          }
-        : {
-            source: 'not-needed',
-            description: 'No changes or commits to land; no destination needed.',
-          })
+    target = uses.inUse
+      ? {
+          source: 'not-assessed',
+          description: 'Dev checks the destination branch once the checkout is idle.',
+        }
+      : {
+          source: 'not-needed',
+          description: 'No changes or commits to land; no destination needed.',
+        }
   }
   const completion = decideCompletion({
     ...factsBase,
@@ -569,7 +610,6 @@ const prepareWorkspaceStage = (
   const identity = assessIdentity(authority, workspace, context.validatedWorkspaces)
   const head =
     identity.kind === 'verified' && identity.git.head.length > 0 ? identity.git.head : undefined
-  if (head !== undefined) context.gitCache?.markCommitPresent(workspace.commonPath, head)
   const open = openOperations(db, workspace.id)
   const unresolvedTransitions = open.filter(
     operation => operation.kind !== 'release' && operation.phase !== 'intent'
@@ -710,8 +750,7 @@ const prepareWorkspaceStage = (
       }),
     }
   }
-  const override = getTask(db, reservation.taskId)?.target
-  return { kind: 'managed', snapshot, override }
+  return { kind: 'managed', snapshot }
 }
 
 const completePreparedStageAsync = async (
@@ -745,7 +784,6 @@ const completePreparedStageAsync = async (
     return {
       kind: 'staged-managed',
       snapshot,
-      override: prepared.override,
       branch,
       ownCommits,
       evidence,
@@ -765,9 +803,7 @@ export const assessWorkspaceAsync = async (
   authority: WorkspaceAuthority,
   repo: WorkspaceId,
   workspaceId: WorkspaceId,
-  readers: EvidenceReaders,
-  context: AssessmentContext,
-  siblings: () => Siblings
+  context: AssessmentContext
 ): Promise<Assessed | undefined> => {
   const prepared = inDb(authority, repo, db => {
     const workspace = getWorkspace(db, workspaceId)
@@ -777,193 +813,31 @@ export const assessWorkspaceAsync = async (
   })
   if (prepared === undefined) return undefined
   const staged = await completePreparedStageAsync(prepared, context)
-  return isStagedManaged(staged)
-    ? evaluateManagedIntegration(staged, readers, context, siblings)
-    : staged
-}
-
-const siblingAt = (
-  db: DatabaseSync,
-  workspace: WorkspaceRecord,
-  head: string,
-  gitCache?: GitObservationCache
-): Sibling => {
-  const own = ownCommitsOf(
-    workspace.commonPath,
-    workspace.commonPath,
-    head,
-    allocationOf(db, workspace).base,
-    gitCache
-  )
-  if (own === undefined)
-    return {
-      kind: 'unknown',
-      reason: `Dev could not verify new commits in checkout ${workspace.id}, so it did not search its PRs.`,
-    }
-  return own ? { kind: 'seed', head } : NO_SIBLING
-}
-
-const liveSibling = (
-  authority: WorkspaceAuthority,
-  db: DatabaseSync,
-  workspace: WorkspaceRecord,
-  cache?: Map<WorkspaceId, Identity>,
-  gitCache?: GitObservationCache
-): Sibling => {
-  if (workspace.origin !== 'managed') return NO_SIBLING
-  const cached = cache?.get(workspace.id)
-  if (cached !== undefined) {
-    if (cached.kind === 'verified')
-      return cached.git.head.length > 0
-        ? siblingAt(db, workspace, cached.git.head, gitCache)
-        : NO_SIBLING
-    return {
-      kind: 'unknown',
-      reason: `Could not read HEAD of checkout ${workspace.id}; dev skipped its PRs: ${cached.kind === 'unverifiable' ? cached.reason : `The managed worktree directory is absent: ${workspace.path}`}`,
-    }
-  }
-  let validated: ReturnType<typeof validateWorkspace>
-  try {
-    validated = validateWorkspace(authority, workspace)
-    cache?.set(workspace.id, { kind: 'verified', git: validated })
-  } catch (cause) {
-    return {
-      kind: 'unknown',
-      reason: `Could not read HEAD of checkout ${workspace.id}; dev skipped its PRs: ${errorText(cause)}`,
-    }
-  }
-  const { head } = validated
-  if (head.length > 0) gitCache?.markCommitPresent(workspace.commonPath, head)
-  return head.length > 0 ? siblingAt(db, workspace, head, gitCache) : NO_SIBLING
-}
-
-const removedSiblings = (
-  authority: WorkspaceAuthority,
-  taskId: WorkspaceId,
-  gitCache?: GitObservationCache
-): readonly Sibling[] => {
-  const indexed = authority.repositoriesForTask(taskId)
-  const repositories =
-    indexed.length > 0 ? indexed : authority.listRepositories().map(repository => repository.id)
-  return repositories.flatMap(repositoryId =>
-    inDb(authority, repositoryId, db =>
-      confirmedReleases(db, taskId).flatMap(operation => {
-        if (operation.effect !== 'remove-worktree' || operation.head === undefined) return []
-        const workspace = getWorkspace(db, operation.workspaceId)
-        return workspace?.origin === 'managed'
-          ? [siblingAt(db, workspace, operation.head, gitCache)]
-          : []
-      })
-    )
-  )
-}
-
-const createTaskSiblingLookup = (
-  authority: WorkspaceAuthority,
-  taskId: WorkspaceId,
-  loadEntries: () => ReturnType<typeof taskWorkspaces>,
-  validatedWorkspaces?: Map<WorkspaceId, Identity>,
-  gitCache?: GitObservationCache
-): TaskSiblingLookup => {
-  let entries: ReturnType<typeof taskWorkspaces> | undefined
-  const liveCache = new Map<WorkspaceId, Sibling>()
-  let removed: readonly Sibling[] | undefined
-  return {
-    headsFor: workspaceId => {
-      entries ??= loadEntries()
-      const siblings: Sibling[] = []
-      for (const { repo, workspace } of entries) {
-        if (workspace.id === workspaceId) continue
-        let sibling = liveCache.get(workspace.id)
-        if (sibling === undefined) {
-          sibling = inDb(authority, repo, db =>
-            liveSibling(authority, db, workspace, validatedWorkspaces, gitCache)
-          )
-          liveCache.set(workspace.id, sibling)
-        }
-        siblings.push(sibling)
-      }
-      removed ??= removedSiblings(authority, taskId, gitCache)
-      siblings.push(...removed)
-      return {
-        heads: [
-          ...new Set(siblings.flatMap(sibling => (sibling.kind === 'seed' ? [sibling.head] : []))),
-        ],
-        unknown: siblings.flatMap(sibling => (sibling.kind === 'unknown' ? [sibling.reason] : [])),
-      }
-    },
-  }
-}
-
-export const taskSiblings = (
-  authority: WorkspaceAuthority,
-  taskId: WorkspaceId,
-  loadEntries: () => ReturnType<typeof taskWorkspaces>,
-  context: AssessmentContext
-): TaskSiblingLookup => {
-  const swept = context.sweptSiblings?.get(taskId)
-  if (swept !== undefined) return swept
-  const lookup = createTaskSiblingLookup(
-    authority,
-    taskId,
-    loadEntries,
-    context.validatedWorkspaces,
-    context.gitCache
-  )
-  context.sweptSiblings?.set(taskId, lookup)
-  return lookup
-}
-
-export const prefetchEvidence = (
-  readers: EvidenceReaders,
-  target: TaskTarget | undefined
-): Promise<unknown> => {
-  const { github } = readers
-  if (
-    target?.kind !== 'github' ||
-    target.pullRequest === undefined ||
-    github.prefetchPullRequestEvidence === undefined
-  )
-    return Promise.resolve()
-  try {
-    return github
-      .prefetchPullRequestEvidence(target.repository, target.ref, target.pullRequest)
-      .catch(() => undefined)
-  } catch {
-    return Promise.resolve()
-  }
+  return isStagedManaged(staged) ? evaluateManagedIntegrationAsync(staged, context) : staged
 }
 
 export const assessTaskAtClose = (
   authority: WorkspaceAuthority,
   taskId: WorkspaceId,
-  readers: EvidenceReaders,
   context: AssessmentContext
 ): Promise<readonly Assessed[]> => {
   const entries = taskWorkspaces(authority, taskId)
-  const siblingsLookup = taskSiblings(authority, taskId, () => entries, context)
   return mapBounded(entries, READ_CONCURRENCY, async ({ repo, reservation, workspace }) => {
-    const { evidence, prepared } = inDb(authority, repo, db => ({
-      evidence: prefetchEvidence(readers, getTask(db, reservation.taskId)?.target),
-      prepared: prepareWorkspaceStage(authority, db, repo, reservation, workspace, context),
-    }))
-    const staged = await completePreparedStageAsync(prepared, context)
-    if (!isStagedManaged(staged)) return staged
-    await evidence
-    return evaluateManagedIntegration(staged, readers, context, () =>
-      siblingsLookup.headsFor(workspace.id)
+    const prepared = inDb(authority, repo, db =>
+      prepareWorkspaceStage(authority, db, repo, reservation, workspace, context)
     )
+    const staged = await completePreparedStageAsync(prepared, context)
+    return isStagedManaged(staged) ? evaluateManagedIntegrationAsync(staged, context) : staged
   })
 }
 
 export const checkTask = async (
   authority: WorkspaceAuthority,
   taskId: WorkspaceId,
-  readers: EvidenceReaders,
   own?: OwnConversation
 ): Promise<readonly WorkspaceAssessment[]> => {
   if (authority.existingNamespaceId() === undefined) return []
-  const assessed = await assessTaskAtClose(authority, taskId, readers, {
+  const assessed = await assessTaskAtClose(authority, taskId, {
     ...AT_QUIT,
     ...(own === undefined ? {} : { own }),
     gitCache: createGitObservationCache(),

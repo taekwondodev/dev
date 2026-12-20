@@ -4,24 +4,32 @@ import type * as JsonSchema from 'effect/JsonSchema'
 import * as Schema from 'effect/Schema'
 import {
   GitRefOperand,
-  TaskTargetSchema,
-  WorkspaceId,
   type WorkspaceAttachment,
   type WorkspaceHandoff,
   type WorkspaceLifecycle,
 } from './domain.ts'
 import type { SwitchRequest } from './model-text.ts'
 
+const IdOperand = Schema.NonEmptyString.check(
+  Schema.makeFilter(value =>
+    value.length <= 36 &&
+    /^[0-9a-fA-F][0-9a-fA-F-]*$/.test(value) &&
+    value.replace(/-/g, '').length >= 6
+      ? undefined
+      : 'must be a full ID or at least 6 hex characters'
+  )
+)
+
 const InputFields = {
-  taskId: WorkspaceId,
-  workspaceId: WorkspaceId,
+  taskId: IdOperand,
+  workspaceId: IdOperand,
   branch: GitRefOperand,
   newBranch: GitRefOperand,
   from: GitRefOperand,
-  target: TaskTargetSchema,
 }
 
 export const WorkspaceToolInputSchema = Schema.Union([
+  Schema.Struct({ action: Schema.Literal('status') }),
   Schema.Struct({
     action: Schema.Literal('resume'),
     taskId: InputFields.taskId,
@@ -39,33 +47,25 @@ export const WorkspaceToolInputSchema = Schema.Union([
         : undefined
     )
   ),
-  Schema.Struct({
-    action: Schema.Literal('set-target'),
-    taskId: Schema.optional(InputFields.taskId),
-    target: InputFields.target,
-  }),
   Schema.Struct({ action: Schema.Literal('artifacts') }),
 ])
 export type WorkspaceToolInput = typeof WorkspaceToolInputSchema.Type
 
 const ToolParametersSchema = Schema.Struct({
-  action: Schema.Literals(['resume', 'isolate', 'set-target', 'artifacts']),
+  action: Schema.Literals(['status', 'resume', 'isolate', 'artifacts']),
   taskId: Schema.optionalKey(InputFields.taskId),
   workspaceId: Schema.optionalKey(InputFields.workspaceId),
   branch: Schema.optionalKey(InputFields.branch),
   newBranch: Schema.optionalKey(InputFields.newBranch),
   from: Schema.optionalKey(InputFields.from),
-  target: Schema.optionalKey(InputFields.target),
 })
 
 const fieldDescriptions: { readonly [Field in keyof typeof InputFields]: string } = {
-  taskId: "Saved task ID. Required for resume; set-target defaults to this conversation's task.",
-  workspaceId: 'resume: checkout ID when several are paused.',
+  taskId: 'resume: saved task ID or unambiguous prefix of at least 6 hex characters.',
+  workspaceId: 'resume: checkout ID (or prefix) when several are paused.',
   branch: 'isolate: existing local branch (exclusive of newBranch/from).',
   newBranch: 'isolate: new local branch from `from` or HEAD (exclusive of branch).',
   from: 'isolate: start commit/ref for newBranch or detached worktree (exclusive of branch).',
-  target:
-    'set-target: destination of kind local, remote or github with a full ref like refs/heads/main.',
 }
 
 const describeFields = (schema: JsonSchema.JsonSchema): JsonSchema.JsonSchema => {
@@ -115,7 +115,7 @@ export interface WorkspaceToolOptions {
 }
 
 export const WORKSPACE_TOOL_DESCRIPTION =
-  "Manage this conversation's checkout and task. isolate moves this conversation into its own new worktree at turn end without copying uncommitted files; pass branch for an existing local branch, newBranch (with optional from) to create a branch, or from alone to detach there. artifacts returns a folder outside Git for PR text, reports, logs or notes; if dev must switch checkouts first, it creates the folder once the switch completes and reports its path there. Dev deletes the folder when the last checkout kept for the task is freed or removed. resume asks dev to switch to a paused checkout at turn end; dev reports where this conversation works once the switch completes. set-target sets the destination branch instead of inferring it from origin. Nothing is released. Dev checks for automatic cleanup at quit."
+  "Manage this conversation's checkout and task. status reports this conversation's current checkout, task, artifacts folder, and paused tasks in this repository. isolate moves this conversation into its own new worktree at turn end without copying uncommitted files; pass branch for an existing local branch, newBranch (with optional from) to create a branch, or from alone to detach there. artifacts returns a folder outside Git for PR text, reports, logs or notes; if dev must switch checkouts first, it creates the folder once the switch completes and reports its path there. Dev deletes the folder when the last checkout kept for the task is freed or removed. resume asks dev to switch to a paused checkout at turn end; dev reports where this conversation works once the switch completes. Nothing is released. Dev checks for automatic cleanup at quit."
 
 export const makeWorkspaceTool = (options: WorkspaceToolOptions): ToolDefinition => ({
   name: 'workspace',

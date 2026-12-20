@@ -510,9 +510,7 @@ const buildWorkOwner = (
       return yield* new WorkError({
         message: 'Cannot continue that run: it has no saved conversation history',
       })
-    const exists = yield* fs
-      .exists(prior.sessionFile)
-      .pipe(Effect.orElseSucceed(() => false))
+    const exists = yield* fs.exists(prior.sessionFile).pipe(Effect.orElseSucceed(() => false))
     if (!exists)
       return yield* new WorkError({
         message: 'Cannot continue that run: its saved conversation history is no longer available',
@@ -568,12 +566,7 @@ const buildWorkOwner = (
       if (request === undefined || log === undefined) continue
       if (request.stream === 'result') {
         if (log.available && log.truncated === true) {
-          const preview = yield* store.readLog(
-            record.id,
-            'result',
-            0,
-            AGENT_PREVIEW_RESULT_LIMIT
-          )
+          const preview = yield* store.readLog(record.id, 'result', 0, AGENT_PREVIEW_RESULT_LIMIT)
           logs.push({ ...preview, stream: 'result' })
         } else {
           logs.push({ ...log, stream: 'result' })
@@ -608,9 +601,7 @@ const buildWorkOwner = (
     )
 
   const deliveryStatusSync = (attempts: readonly AttemptView[]): WorkDeliveryStatus => ({
-    eligible: attempts
-      .filter(attempt => ctx.canDeliverUnsafe(attempt))
-      .map(attempt => attempt.id),
+    eligible: attempts.filter(attempt => ctx.canDeliverUnsafe(attempt)).map(attempt => attempt.id),
     agentsBlocked: ctx.state.exhausted,
     outstanding: [...ctx.active.values()].some(job => !Deferred.isDoneUnsafe(job.settled)),
   })
@@ -724,16 +715,16 @@ export const createWorkOwner = (
       catch: cause => new WorkSetupError({ message: errorText(cause), cause }),
     })
     const scope = yield* Scope.make()
-    const fs = yield* FileSystem.FileSystem.pipe(
-      Effect.provide(NodeFileSystem.layer)
-    )
+    const fs = yield* FileSystem.FileSystem.pipe(Effect.provide(NodeFileSystem.layer))
     const owner = buildWorkOwner(options, { fs, scope, store })
     const dispose = (reason = 'session scope closed'): Effect.Effect<void> =>
-      owner.close(reason).pipe(
-        Effect.ignore,
-        Effect.ensuring(Scope.close(scope, Exit.void)),
-        Effect.ensuring(Effect.sync(() => store.close()))
-      )
+      owner
+        .close(reason)
+        .pipe(
+          Effect.ignore,
+          Effect.ensuring(Scope.close(scope, Exit.void)),
+          Effect.ensuring(Effect.sync(() => store.close()))
+        )
     return { owner, scope, dispose }
   })
 

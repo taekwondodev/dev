@@ -1,7 +1,6 @@
 export { getWorkspace } from './records.ts'
 export { unsupportedAuthorityStorage, type AuthorityFilesystem } from './platform.ts'
-export { CHECKOUT_SERVICE_CLOSED } from './authority/catalog.ts'
-export { WorkspaceAuthority } from './authority/store.ts'
+export { CHECKOUT_SERVICE_CLOSED, WorkspaceAuthority } from './authority/store.ts'
 export {
   toGrant,
   inDb,

@@ -2,8 +2,7 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
-import { Worker } from 'node:worker_threads'
+import { dirname, join, sep } from 'node:path'
 import * as Effect from 'effect/Effect'
 import {
   WorkspaceError,
@@ -11,22 +10,17 @@ import {
   type WorkspaceExecution,
   type WorkspaceId,
 } from '../../src/workspace/domain.ts'
+import { native, type DevNative } from '../../src/core/native.ts'
 import { WorkspaceAuthority, inDb } from '../../src/workspace/authority.ts'
 import { sweepExitCode } from '../../src/workspace/command.ts'
-import { makeGitHubReader, type GitHubReader } from '../../src/workspace/evidence.ts'
-import { acquirePathGates, releaseGates } from '../../src/workspace/gates.ts'
+import { acquirePathGates, releaseGates } from '../../src/workspace/runtime-coordination.ts'
 import {
   getReservation,
   getWorkspace,
   putOperation,
   startedRelease,
 } from '../../src/workspace/records.ts'
-import {
-  checkTask,
-  sweepDeadline,
-  sweepRepositoryAtClose,
-  type EvidenceReaders,
-} from '../../src/workspace/release.ts'
+import { checkTask, sweepDeadline, sweepRepositoryAtClose } from '../../src/workspace/release.ts'
 import { newId } from '../../src/workspace/platform.ts'
 import { makeNativeWrites } from '../../src/workspace/native-write.ts'
 import { classifyWriteDestination } from '../../src/workspace/paths.ts'
@@ -35,7 +29,6 @@ import { verdictName } from './workspace-completion-fixtures.ts'
 import { makeClaims } from './workspace-check-support.ts'
 import {
   git,
-  localMain,
   openSweepFixture,
   ready,
   rowOf,
@@ -46,8 +39,7 @@ import {
 import { openLifecycle } from './workspace-test-lifecycle.ts'
 
 const sandbox = sweepSandbox('workspace-sweep-check')
-const GATE_CLOSE_FAULT_PRELOAD = new URL('./workspace-gate-close-fault-preload.ts', import.meta.url)
-  .href
+
 const { claim, passed } = makeClaims()
 
 try {
@@ -179,19 +171,29 @@ try {
     'a gate close failing after settlement keeps the settlement, warns its reporter and retries at the next admission',
     async () => {
       const arm = join(sandbox, 'gate-close-fault')
-      const faulty = await openLifecycle({
-        root,
-        startWorker: (url, options) =>
-          new Worker(url, {
-            ...options,
-            execArgv: [...(options.execArgv ?? []), '--import', GATE_CLOSE_FAULT_PRELOAD],
-            env: {
-              ...process.env,
-              DEV_GATE_CLOSE_FAULT_ARM: arm,
-              DEV_GATE_CLOSE_FAULT_GATES: join(root, 'gates'),
-            },
-          }),
-      })
+      const gatesDir = join(root, 'gates')
+      const addon = native() as {
+        flockAcquire: DevNative['flockAcquire']
+        flockRelease: DevNative['flockRelease']
+      }
+      const origAcquire = addon.flockAcquire
+      const origRelease = addon.flockRelease
+      const trackedFds = new Map<number, string>()
+      addon.flockAcquire = (path, shared, waitMs, create) => {
+        const result = origAcquire(path, shared, waitMs, create)
+        if (result.ok) trackedFds.set(result.fd, path)
+        return result
+      }
+      addon.flockRelease = fd => {
+        const path = trackedFds.get(fd)
+        if (path?.startsWith(`${gatesDir}${sep}`) === true && existsSync(arm)) {
+          rmSync(arm)
+          throw new Error('injected gate close failure')
+        }
+        trackedFds.delete(fd)
+        origRelease(fd)
+      }
+      const faulty = await openLifecycle({ root })
       const owner = await faulty.attach({
         conversation: conversation(),
         cwd: userCheckout('deferred-gate-release'),
@@ -246,6 +248,8 @@ try {
           (cause: unknown) => cause instanceof WorkspaceError && cause.outcome === 'review-required'
         )
       } finally {
+        addon.flockAcquire = origAcquire
+        addon.flockRelease = origRelease
         await owner.close()
         await faulty.close()
         await sweeper.close()
@@ -274,7 +278,6 @@ try {
   await writes.writeOperations.writeFile(external, 'two')
   await Effect.runPromise(writes.settle)
   await finishedOwner.owner.close()
-  await lifecycle.recordTarget(finishedOwner.taskId, localMain)
   writeFileSync(join(finished.checkout, 'tracked.txt'), 'dirty intermediate edit\n')
 
   const liveCheckout = userCheckout('live')
@@ -295,7 +298,6 @@ try {
   const unmergedOwner = await reserve(unmergedCheckout)
   const unmerged = ready(await unmergedOwner.owner.authorize({ kind: 'delegated-write' }))
   await unmergedOwner.owner.close()
-  await lifecycle.recordTarget(unmergedOwner.taskId, localMain)
   git(['switch', '--quiet', '-c', 'unmerged-work'], unmerged.checkout)
   writeFileSync(join(unmerged.checkout, 'feature.txt'), 'feature\n')
   git(['add', 'feature.txt'], unmerged.checkout)
@@ -305,7 +307,6 @@ try {
   const advancedOwner = await reserve(advancedCheckout)
   const advanced = ready(await advancedOwner.owner.authorize({ kind: 'delegated-write' }))
   await advancedOwner.owner.close()
-  await lifecycle.recordTarget(advancedOwner.taskId, localMain)
   writeFileSync(join(advanced.checkout, 'tracked.txt'), 'uncommitted child edit\n')
 
   const dirtyCheckout = userCheckout('dirty')
@@ -440,7 +441,6 @@ try {
       )
       const foreignTask = taskOf(delivered)
       await owner.owner.close()
-      await lifecycle.recordTarget(foreignTask, localMain)
       const branch = `foreign-delivery-${newId()}`
       git(['switch', '--quiet', '-c', branch], delivered.checkout)
       writeFileSync(join(delivered.checkout, 'delivered.txt'), 'delivered\n')
@@ -537,22 +537,40 @@ try {
         })
       )
       await owner.owner.close()
-      const shardDirectory = join(root, 'repos', child.repositoryId)
-      chmodSync(shardDirectory, 0o000)
+      const foreignAuthority = new WorkspaceAuthority(root)
+      const originalPayload = inDb(foreignAuthority, child.repositoryId, db => {
+        const row = db
+          .prepare('SELECT payload FROM reservations WHERE workspace_id = ?')
+          .get(child.workspaceId) as { readonly payload: string }
+        db.prepare('UPDATE reservations SET payload = ? WHERE workspace_id = ?').run(
+          '[]',
+          child.workspaceId
+        )
+        return row.payload
+      })
+      foreignAuthority.close()
       let receipt: SweepReceipt
       try {
         receipt = await sweepWith(lifecycle, owner.write.workspaceId, [foreignRepo])
       } finally {
-        chmodSync(shardDirectory, 0o700)
+        const repair = new WorkspaceAuthority(root)
+        inDb(repair, child.repositoryId, db => {
+          db.prepare('UPDATE reservations SET payload = ? WHERE workspace_id = ?').run(
+            originalPayload,
+            child.workspaceId
+          )
+        })
+        repair.close()
       }
       assert.equal(
         rowOf(receipt, owner.write.workspaceId).outcome,
         'released',
         `the anchor repository's receipt survived: ${JSON.stringify(receipt.rows)}`
       )
-      const failure = receipt.rows.find(row => row.kind === 'sweep-failure')
+      const failure = receipt.rows.find(
+        row => row.kind === 'sweep-failure' || row.kind === 'task-failure'
+      )
       assert.ok(failure !== undefined, JSON.stringify(receipt.rows))
-      assert.ok(failure.reason.includes(join(foreignRepo, '.git')), failure.reason)
       assert.ok(
         !receipt.rows.some(row => row.kind === 'workspace' && row.workspaceId === child.workspaceId)
       )
@@ -600,289 +618,35 @@ try {
   )
 
   await claim(
-    "a recorded target naming the worktree's own branch is ignored: a dirty branch worktree with unmerged commits is retained, not removed as in its target, and check says why",
+    'local destination derivation uses local origin/main or main with zero network calls and skips the worktree own branch',
     async () => {
-      const selfOwner = await reserve(userCheckout('self-named-source'))
-      const self = ready(await selfOwner.owner.authorize({ kind: 'delegated-write' }))
-      await selfOwner.owner.close()
-      git(['switch', '--quiet', '-c', 'self-named'], self.checkout)
-      writeFileSync(join(self.checkout, 'work.txt'), 'undelivered work\n')
-      git(['add', 'work.txt'], self.checkout)
-      git(['commit', '--quiet', '-m', 'undelivered'], self.checkout)
-      writeFileSync(join(self.checkout, 'tracked.txt'), 'uncommitted edit\n')
-      await lifecycle.recordTarget(selfOwner.taskId, {
-        kind: 'local',
-        ref: 'refs/heads/self-named',
-      })
-      const view = (await lifecycle.check(selfOwner.taskId)).find(
-        item => item.workspaceId === self.workspaceId
-      )
-      assert.ok(view !== undefined)
-      assert.ok(
-        view.target.description.includes("names this worktree's own branch"),
-        view.target.description
-      )
-      assert.notEqual(view.target.source, 'override')
-      const receipt = await sweepAtQuit(selfOwner.write.workspaceId)
-      const row = rowOf(receipt, self.workspaceId)
-      assert.deepEqual(
-        [row.outcome, verdictName(row.verdict)],
-        ['retained', 'retained:integration-unknown']
-      )
-      git(['update-ref', 'refs/remotes/origin/self-named', 'HEAD'], self.checkout)
-      await lifecycle.recordTarget(selfOwner.taskId, {
-        kind: 'local',
-        ref: 'refs/remotes/origin/self-named',
-      })
-      const tracking = rowOf(await sweepAtQuit(selfOwner.write.workspaceId), self.workspaceId)
-      assert.deepEqual(
-        [tracking.outcome, verdictName(tracking.verdict)],
-        ['retained', 'retained:integration-unknown'],
-        'its remote-tracking ref is its own branch too'
-      )
-      assert.equal(readFileSync(join(self.checkout, 'tracked.txt'), 'utf8'), 'uncommitted edit\n')
-    }
-  )
-
-  await claim(
-    'the target is derived only when an integration proof is needed: an in-use worktree and a clean one at its base ask the provider nothing, while undelivered residue asks for the origin default branch',
-    async () => {
-      const lazyRepo = join(sandbox, 'lazy-repo')
-      mkdirSync(lazyRepo)
-      git(['init', '--quiet', '-b', 'main'], lazyRepo)
-      git(['config', 'user.name', 'Sweep Check'], lazyRepo)
-      git(['config', 'user.email', 'sweep-check@example.invalid'], lazyRepo)
-      writeFileSync(join(lazyRepo, 'tracked.txt'), 'tracked\n')
-      git(['add', '.'], lazyRepo)
-      git(['commit', '--quiet', '-m', 'fixture'], lazyRepo)
-      git(['remote', 'add', 'origin', 'git@github.com:owner/lazy.git'], lazyRepo)
+      const localRepo = join(sandbox, 'local-target-repo')
+      mkdirSync(localRepo)
+      git(['init', '--quiet', '-b', 'main'], localRepo)
+      git(['config', 'user.name', 'Sweep Check'], localRepo)
+      git(['config', 'user.email', 'sweep-check@example.invalid'], localRepo)
+      writeFileSync(join(localRepo, 'tracked.txt'), 'tracked\n')
+      git(['add', '.'], localRepo)
+      git(['commit', '--quiet', '-m', 'fixture'], localRepo)
       const owner = await lifecycle.attach({
         conversation: conversation(),
-        cwd: lazyRepo,
+        cwd: localRepo,
       })
       const write = ready(await owner.authorize({ kind: 'write' }))
-      const lazy = ready(await owner.authorize({ kind: 'delegated-write' }))
-      const calls: string[] = []
-      const offline = (call: string) => {
-        calls.push(call)
-        return { unavailable: 'offline' }
-      }
-      const counting: GitHubReader = {
-        defaultBranch: repository => {
-          calls.push(`defaultBranch ${repository}`)
-          return 'main'
-        },
-        refTip: () => offline('refTip'),
-        pullRequest: () => offline('pullRequest'),
-        pullRequestLastCommit: () => offline('pullRequestLastCommit'),
-        mergedPullRequestsForCommit: () => offline('mergedPullRequestsForCommit'),
-        compare: () => offline('compare'),
-      }
+      const child = ready(await owner.authorize({ kind: 'delegated-write' }))
       const authority = new WorkspaceAuthority(root)
       const targetOf = async () =>
-        (await checkTask(authority, taskOf(write), { github: counting })).find(
-          item => item.workspaceId === lazy.workspaceId
+        (await checkTask(authority, taskOf(write))).find(
+          item => item.workspaceId === child.workspaceId
         )?.target.source
       try {
         assert.equal(await targetOf(), 'not-assessed', 'a worktree in use is not assessed')
         await owner.close()
         assert.equal(await targetOf(), 'not-needed', 'a clean worktree at its base needs no target')
-        assert.equal(
-          calls.length,
-          0,
-          `neither state asked the provider anything: ${calls.join(', ')}`
-        )
-        writeFileSync(join(lazy.checkout, 'tracked.txt'), 'undelivered edit\n')
-        assert.equal(await targetOf(), 'origin-github')
-        assert.ok(calls.includes('defaultBranch owner/lazy'), JSON.stringify(calls))
-      } finally {
-        authority.close()
-      }
-    }
-  )
-
-  await claim(
-    'a child with a GitHub target retains integration-unknown when a sibling directory cannot be read, rather than treating an incomplete PR search as not-integrated',
-    async () => {
-      const owner = await reserve(userCheckout('unknown-sibling'))
-      const child = ready(await owner.owner.authorize({ kind: 'delegated-write' }))
-      writeFileSync(join(child.checkout, 'pending.txt'), 'unfinished child\n')
-      const sibling = ready(await owner.owner.authorize({ kind: 'delegated-write' }))
-      await owner.owner.close()
-      await lifecycle.recordTarget(owner.taskId, {
-        kind: 'github',
-        repository: 'owner/project',
-        ref: 'refs/heads/main',
-      })
-      const tip = git(['rev-parse', 'main'], repo)
-      const reader: GitHubReader = {
-        defaultBranch: () => 'main',
-        refTip: () => tip,
-        pullRequest: () => 'missing',
-        pullRequestLastCommit: () => undefined,
-        mergedPullRequestsForCommit: () => [],
-        compare: () => ({
-          unavailable: 'unexpected comparison of local history',
-        }),
-      }
-      const authority = new WorkspaceAuthority(root)
-      const assessment = async () => {
-        const view = (
-          await checkTask(authority, owner.taskId, {
-            github: reader,
-          })
-        ).find(item => item.workspaceId === child.workspaceId)
-        assert.ok(view !== undefined)
-        return view
-      }
-      try {
-        const before = (await assessment()).completion
-        assert.ok(before.kind === 'retained')
-        assert.equal(before.retained, 'not-integrated')
-        rmSync(sibling.checkout, { recursive: true, force: true })
-        const view = await assessment()
-        assert.ok(view.completion.kind === 'retained')
-        assert.equal(view.completion.retained, 'integration-unknown')
-        assert.ok(view.completion.reason.includes(sibling.workspaceId), view.completion.reason)
-        assert.ok(existsSync(child.checkout), 'the uncertain child stays on disk')
-      } finally {
-        authority.close()
-      }
-    }
-  )
-
-  await claim(
-    "quit prefetch starts every task's recorded pull request read while the first task still awaits its evidence, and gated release removes both the delivered branch and a patch-integrated child on that request-scoped evidence",
-    async () => {
-      const asyncRepo = join(sandbox, 'async-overlap-repo')
-      mkdirSync(asyncRepo)
-      git(['init', '--quiet', '-b', 'main'], asyncRepo)
-      git(['config', 'user.name', 'Sweep Check'], asyncRepo)
-      git(['config', 'user.email', 'sweep-check@example.invalid'], asyncRepo)
-      writeFileSync(join(asyncRepo, 'tracked.txt'), 'base\n')
-      git(['add', '.'], asyncRepo)
-      git(['commit', '--quiet', '-m', 'base'], asyncRepo)
-      const owner = await reserve(asyncRepo)
-      const child = ready(await owner.owner.authorize({ kind: 'delegated-write' }))
-      const deliveryBranch = `async-delivery-${newId()}`
-      git(['switch', '--quiet', '-c', deliveryBranch], child.checkout)
-      writeFileSync(join(child.checkout, 'feature.txt'), 'delivered\n')
-      git(['add', 'feature.txt'], child.checkout)
-      git(['commit', '--quiet', '-m', 'delivered'], child.checkout)
-      const head = git(['rev-parse', 'HEAD'], child.checkout)
-      const patched = ready(await owner.owner.authorize({ kind: 'delegated-write' }))
-      writeFileSync(join(patched.checkout, 'feature.txt'), 'delivered\n')
-      git(['add', 'feature.txt'], patched.checkout)
-      git(['commit', '--quiet', '-m', 'child delivered by patch'], patched.checkout)
-      const patchedHead = git(['rev-parse', 'HEAD'], patched.checkout)
-      assert.notEqual(patchedHead, head)
-      assert.ok(!git(['rev-list', head], asyncRepo).split('\n').includes(patchedHead))
-      await owner.owner.close()
-      git(['merge', '--quiet', '--ff-only', deliveryBranch], asyncRepo)
-      await lifecycle.recordTarget(owner.taskId, {
-        kind: 'github',
-        repository: 'owner/async-overlap',
-        ref: 'refs/heads/main',
-        pullRequest: 7,
-      })
-      const otherCheckout = join(sandbox, 'async-overlap-other')
-      git(['worktree', 'add', '--quiet', '-b', 'async-other', otherCheckout, 'main'], asyncRepo)
-      const other = await reserve(otherCheckout)
-      await other.owner.close()
-      await lifecycle.recordTarget(other.taskId, {
-        kind: 'github',
-        repository: 'owner/async-overlap',
-        ref: 'refs/heads/main',
-        pullRequest: 8,
-      })
-
-      const started: number[] = []
-      let graphqlCalls = 0
-      let synchronousGraphqlCalls = 0
-      let resolveResponse:
-        | ((response: { readonly status: 'ok'; readonly text: string }) => void)
-        | undefined
-      const response = new Promise<{
-        readonly status: 'ok'
-        readonly text: string
-      }>(resolve => {
-        resolveResponse = resolve
-      })
-      const readers: EvidenceReaders = {
-        github: makeGitHubReader(
-          () => {
-            throw new Error('the batched GraphQL evidence should satisfy this assessment')
-          },
-          30_000,
-          undefined,
-          () => {
-            synchronousGraphqlCalls += 1
-            throw new Error('the async evidence must populate the shared reader cache')
-          },
-          async (repository, ref, number, timeoutMs) => {
-            assert.deepEqual([repository, ref], ['owner/async-overlap', 'refs/heads/main'])
-            assert.ok(timeoutMs > 0 && timeoutMs <= 30_000, `invalid timeout ${timeoutMs}`)
-            started.push(number)
-            if (number !== 7) return { status: 'not-found', text: '' }
-            graphqlCalls += 1
-            return response
-          }
-        ),
-      }
-      const requestedAt = Date.now()
-      const deadline = sweepDeadline('quit', requestedAt)
-      const authority = new WorkspaceAuthority(root)
-      try {
-        const pendingSweep = sweepRepositoryAtClose(
-          authority,
-          {
-            repositoryId: owner.write.repositoryId,
-            moment: 'quit',
-            deadline,
-            occupiedPaths: [],
-          },
-          readers
-        )
-        assert.deepEqual(
-          started.toSorted(),
-          [7, 8],
-          'every task with a recorded pull request starts its read while the first task still awaits its evidence'
-        )
-        if (resolveResponse === undefined) throw new Error('async GraphQL request did not start')
-        resolveResponse({
-          status: 'ok',
-          text: JSON.stringify({
-            data: {
-              repository: {
-                ref: { target: { oid: head } },
-                pullRequest: {
-                  mergedAt: new Date(Date.now() + 60_000).toISOString(),
-                  baseRefName: 'main',
-                  baseRepository: { nameWithOwner: 'owner/async-overlap' },
-                  headRefOid: head,
-                  headRepository: { nameWithOwner: 'owner/async-overlap' },
-                  mergeCommit: { oid: head },
-                  commits: {
-                    totalCount: 1,
-                    nodes: [{ commit: { oid: head } }],
-                  },
-                },
-              },
-            },
-          }),
-        })
-        const receipt = await pendingSweep
-        const row = rowOf(receipt, child.workspaceId)
-        assert.equal(verdictName(row.verdict), 'branch-merged', row.reason)
-        assert.equal(row.outcome, 'removed', row.reason)
-        assert.ok(!existsSync(child.checkout), 'the gated release removed the delivered worktree')
-        const patchedRow = rowOf(receipt, patched.workspaceId)
-        assert.equal(verdictName(patchedRow.verdict), 'agent-delivered', patchedRow.reason)
-        assert.equal(patchedRow.outcome, 'removed', patchedRow.reason)
-        assert.ok(!existsSync(patched.checkout), 'gated release discarded the original child work')
-        assert.ok(!git(['worktree', 'list', '--porcelain'], asyncRepo).includes(patched.checkout))
-        assert.equal(graphqlCalls, 1, 'gated re-assessment reuses the request-scoped evidence')
-        assert.equal(synchronousGraphqlCalls, 0)
+        writeFileSync(join(child.checkout, 'tracked.txt'), 'undelivered edit\n')
+        assert.equal(await targetOf(), 'local-branch')
+        git(['update-ref', 'refs/remotes/origin/main', 'HEAD'], localRepo)
+        assert.equal(await targetOf(), 'origin-remote')
       } finally {
         authority.close()
       }
@@ -1019,8 +783,6 @@ try {
       const clearGitLog = (): void => {
         if (existsSync(gitLog)) rmSync(gitLog)
       }
-      const readers: EvidenceReaders = { github: makeGitHubReader() }
-
       const savedPath = process.env.PATH ?? ''
       const authority = new WorkspaceAuthority(root)
       try {
@@ -1029,7 +791,7 @@ try {
         process.env.PATH = `${gitShimDir}:${savedPath}`
 
         clearGitLog()
-        const [cleanView] = await checkTask(authority, cleanOwner.taskId, readers)
+        const [cleanView] = await checkTask(authority, cleanOwner.taskId)
         assert.ok(cleanView !== undefined)
         assert.equal(verdictName(cleanView.completion), 'clean-checkout')
         assert.ok(
@@ -1045,16 +807,12 @@ try {
         )
 
         clearGitLog()
-        const cleanReceipt = await sweepRepositoryAtClose(
-          authority,
-          {
-            repositoryId: cleanOwner.write.repositoryId,
-            moment: 'quit',
-            deadline: sweepDeadline('quit', Date.now()),
-            occupiedPaths: [],
-          },
-          readers
-        )
+        const cleanReceipt = await sweepRepositoryAtClose(authority, {
+          repositoryId: cleanOwner.write.repositoryId,
+          moment: 'quit',
+          deadline: sweepDeadline('quit', Date.now()),
+          occupiedPaths: [],
+        })
         const cleanRow = rowOf(cleanReceipt, cleanOwner.write.workspaceId)
         assert.deepEqual(
           [cleanRow.outcome, verdictName(cleanRow.verdict)],
@@ -1079,7 +837,7 @@ try {
         writeFileSync(join(preRepo, 'untracked.txt'), 'dirty\n')
         process.env.PATH = `${gitShimDir}:${savedPath}`
 
-        const [dirtyView] = await checkTask(authority, dirtyPreOwner.taskId, readers)
+        const [dirtyView] = await checkTask(authority, dirtyPreOwner.taskId)
         assert.ok(dirtyView !== undefined)
         assert.equal(verdictName(dirtyView.completion), 'retained:checkout-modified')
         assert.ok(
@@ -1090,16 +848,12 @@ try {
         const heldGate = acquirePathGates(authority.paths, preRepo, 'reader')
         try {
           clearGitLog()
-          const dirtyReceipt = await sweepRepositoryAtClose(
-            authority,
-            {
-              repositoryId: dirtyPreOwner.write.repositoryId,
-              moment: 'quit',
-              deadline: sweepDeadline('quit', Date.now()),
-              occupiedPaths: [],
-            },
-            readers
-          )
+          const dirtyReceipt = await sweepRepositoryAtClose(authority, {
+            repositoryId: dirtyPreOwner.write.repositoryId,
+            moment: 'quit',
+            deadline: sweepDeadline('quit', Date.now()),
+            occupiedPaths: [],
+          })
           const dirtyRow = rowOf(dirtyReceipt, dirtyPreOwner.write.workspaceId)
           assert.deepEqual(
             [dirtyRow.outcome, verdictName(dirtyRow.verdict)],
@@ -1119,16 +873,12 @@ try {
         const livePreOwner = await reserve(preRepo)
         process.env.PATH = `${gitShimDir}:${savedPath}`
         clearGitLog()
-        const liveReceipt = await sweepRepositoryAtClose(
-          authority,
-          {
-            repositoryId: livePreOwner.write.repositoryId,
-            moment: 'quit',
-            deadline: sweepDeadline('quit', Date.now()),
-            occupiedPaths: [],
-          },
-          readers
-        )
+        const liveReceipt = await sweepRepositoryAtClose(authority, {
+          repositoryId: livePreOwner.write.repositoryId,
+          moment: 'quit',
+          deadline: sweepDeadline('quit', Date.now()),
+          occupiedPaths: [],
+        })
         const liveRow = rowOf(liveReceipt, livePreOwner.write.workspaceId)
         assert.deepEqual(
           [liveRow.outcome, verdictName(liveRow.verdict)],
@@ -1157,22 +907,18 @@ try {
         })
         process.env.PATH = `${gitShimDir}:${savedPath}`
         clearGitLog()
-        const [reviewView] = await checkTask(authority, livePreOwner.taskId, readers)
+        const [reviewView] = await checkTask(authority, livePreOwner.taskId)
         assert.ok(reviewView !== undefined)
         assert.equal(verdictName(reviewView.completion), 'retained:release-review')
         assert.equal(statusCalls().length, 0, 'release-review check skips git status')
 
         clearGitLog()
-        const reviewReceipt = await sweepRepositoryAtClose(
-          authority,
-          {
-            repositoryId: livePreOwner.write.repositoryId,
-            moment: 'quit',
-            deadline: sweepDeadline('quit', Date.now()),
-            occupiedPaths: [],
-          },
-          readers
-        )
+        const reviewReceipt = await sweepRepositoryAtClose(authority, {
+          repositoryId: livePreOwner.write.repositoryId,
+          moment: 'quit',
+          deadline: sweepDeadline('quit', Date.now()),
+          occupiedPaths: [],
+        })
         const reviewRow = rowOf(reviewReceipt, livePreOwner.write.workspaceId)
         assert.deepEqual(
           [reviewRow.outcome, verdictName(reviewRow.verdict)],

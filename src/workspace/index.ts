@@ -8,14 +8,12 @@ export type {
 } from './domain.ts'
 export {
   keptConversationGuidance,
+  makeUnboundHost,
   makeWorkspaceHost,
+  NON_GIT_SESSION_GUIDANCE,
   sameConversation,
+  type UnboundHost,
+  type UnboundHostOptions,
   type WorkspaceHost,
   type WorkspaceHostOptions,
 } from './host.ts'
-export {
-  makeUnboundHost,
-  NON_GIT_SESSION_GUIDANCE,
-  type UnboundHost,
-  type UnboundHostOptions,
-} from './unbound-host.ts'

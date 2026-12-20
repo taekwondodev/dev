@@ -1,13 +1,15 @@
 import { createHash } from 'node:crypto'
 import { lstatSync, mkdirSync, readdirSync, realpathSync, rmSync } from 'node:fs'
-import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
 import * as Semaphore from 'effect/Semaphore'
 import type * as Scope from 'effect/Scope'
+import { errorText } from '../core/error-text.ts'
 import { INSTALLATION_ROOT } from '../core/installation-root.ts'
 import {
   CoordinationError,
+  flockAcquireAsync,
   lockFile,
   prepareCoordination,
   privateLockDirectory,
@@ -16,14 +18,10 @@ import {
   toCoordinationError,
   type GateRelease,
 } from '../core/lock-file.ts'
+import { native as nativeAddon } from '../core/native.ts'
 import { authorityPaths, defaultAuthorityRoot, type AuthorityPaths } from './authority-root.ts'
-import { invalid, unavailable, WorkspaceId } from './domain.ts'
-import {
-  acquireConversationFileGate,
-  acquirePathGates,
-  acquireProtocolGateWithId,
-  MOMENTARY_HOLD_WAIT_MS,
-} from './gates.ts'
+import { blocked, invalid, unavailable, WorkspaceError, WorkspaceId } from './domain.ts'
+import type { GitWorkspace } from './git.ts'
 import {
   assertCanonicalDirectory,
   assertPrivateDirectoryInfo,
@@ -31,12 +29,498 @@ import {
   assertSupportedStorage,
   canonicalConversationFile,
   canonicalPath,
+  canonicalPathSlot,
   conversationFileSlot,
+  hash,
   isWithin,
   lstatIfExists,
+  newId,
+  privateDirectory,
 } from './platform.ts'
 
 export { CoordinationError, type GateRelease } from '../core/lock-file.ts'
+
+export const MOMENTARY_HOLD_WAIT_MS = 250
+
+const heldPathGates = new Map<string, number>()
+let activeSqlTransactions = 0
+
+export const enterSqlTransaction = (): void => {
+  activeSqlTransactions += 1
+}
+
+export const exitSqlTransaction = (): void => {
+  activeSqlTransactions = Math.max(0, activeSqlTransactions - 1)
+}
+
+const holdsPathInRepository = (
+  paths: AuthorityPaths,
+  commonPath: string,
+  repositoryId: WorkspaceId
+): boolean => {
+  const canonicalCommon = canonicalPathSlot(commonPath)
+  const repoRoot = basename(canonicalCommon) === '.git' ? dirname(canonicalCommon) : undefined
+  const managedPrefix = `${join(canonicalPathSlot(paths.worktrees), repositoryId)}/`
+  for (const [held, count] of heldPathGates) {
+    if (count <= 0) continue
+    if (held === repoRoot || held.startsWith(managedPrefix)) return true
+  }
+  return false
+}
+
+const releaseLockedFd = (fd: number, releaseFailure: string): GateRelease => {
+  let released = false
+  return () => {
+    if (released) return
+    try {
+      nativeAddon().flockRelease(fd)
+      released = true
+    } catch (cause) {
+      const detail = errorText(cause)
+      if (
+        detail.startsWith('close: ') ||
+        detail === 'Lock file descriptor is not held by this runtime'
+      )
+        released = true
+      unavailable(`${releaseFailure}: ${detail}`)
+    }
+  }
+}
+
+interface LockSpec {
+  readonly path: string
+  readonly name: string
+  readonly waitMs: number
+  readonly exclusive: boolean
+  readonly create: boolean
+  readonly busy: string
+  readonly releaseFailure: string
+}
+
+const holdLock = (lock: LockSpec): GateRelease => {
+  if (activeSqlTransactions > 0)
+    unavailable(
+      `Lock order violation: cannot acquire ${lock.name.toLowerCase()} inside an active SQLite transaction`
+    )
+  let fd: number | undefined
+  try {
+    const acquired = nativeAddon().flockAcquire(
+      lock.path,
+      !lock.exclusive,
+      lock.waitMs,
+      lock.create
+    )
+    if (!acquired.ok) {
+      if (acquired.kind === 'busy') blocked(lock.busy)
+      if (acquired.kind === 'missing')
+        unavailable(`Cannot acquire ${lock.name.toLowerCase()} ${lock.path}: file is missing`)
+      unavailable(`Unsafe ${lock.name.toLowerCase()}: ${lock.path}`)
+    }
+    ;({ fd } = acquired)
+    const lockedFd = fd
+    fd = undefined
+    return releaseLockedFd(lockedFd, lock.releaseFailure)
+  } catch (cause) {
+    if (fd !== undefined) {
+      try {
+        nativeAddon().flockRelease(fd)
+      } catch {}
+    }
+    if (cause instanceof WorkspaceError) throw cause
+    unavailable(`Cannot acquire ${lock.name.toLowerCase()} ${lock.path}: ${errorText(cause)}`)
+  }
+}
+
+const holdLockAsync = async (lock: LockSpec): Promise<GateRelease> => {
+  if (activeSqlTransactions > 0)
+    unavailable(
+      `Lock order violation: cannot acquire ${lock.name.toLowerCase()} inside an active SQLite transaction`
+    )
+  let fd: number | undefined
+  try {
+    const acquired = await flockAcquireAsync(lock.path, !lock.exclusive, lock.waitMs, lock.create)
+    if (!acquired.ok) {
+      if (acquired.kind === 'busy') blocked(lock.busy)
+      if (acquired.kind === 'missing')
+        unavailable(`Cannot acquire ${lock.name.toLowerCase()} ${lock.path}: file is missing`)
+      unavailable(`Unsafe ${lock.name.toLowerCase()}: ${lock.path}`)
+    }
+    ;({ fd } = acquired)
+    const lockedFd = fd
+    fd = undefined
+    return releaseLockedFd(lockedFd, lock.releaseFailure)
+  } catch (cause) {
+    if (fd !== undefined) {
+      try {
+        nativeAddon().flockRelease(fd)
+      } catch {}
+    }
+    if (cause instanceof WorkspaceError) throw cause
+    unavailable(`Cannot acquire ${lock.name.toLowerCase()} ${lock.path}: ${errorText(cause)}`)
+  }
+}
+
+export const acquireProtocolGate = (
+  path: string,
+  root: string,
+  create = false,
+  exclusive = false
+): GateRelease =>
+  holdLock({
+    path,
+    name: 'Dev storage lock',
+    waitMs: exclusive ? 0 : MOMENTARY_HOLD_WAIT_MS,
+    exclusive,
+    create,
+    busy: `Dev storage lock is busy: ${root}`,
+    releaseFailure: `Cannot close dev storage lock ${root}`,
+  })
+
+export const removeUnusedProtocolLock = (path: string): void => {
+  try {
+    rmSync(path, { force: true })
+  } catch {}
+}
+
+export const pathWriterHeld = (paths: AuthorityPaths, path: string): boolean => {
+  try {
+    const canonical = canonicalPathSlot(path)
+    const writerLock = join(paths.gates, 'paths', hash(canonical), 'writer.lock')
+    return nativeAddon().flockProbe(writerLock, false) === 'held'
+  } catch {
+    return true
+  }
+}
+
+const gateDirectory = (
+  paths: AuthorityPaths,
+  family: 'paths' | 'repos' | 'conversations' | 'incarnations',
+  key: string
+): string => {
+  const directory = join(paths.gates, family, key)
+  privateDirectory(join(paths.gates, family), true, false)
+  privateDirectory(directory, true, false)
+  return directory
+}
+
+type GateKind = 'use' | 'writer' | 'structure' | 'conversation' | 'incarnation'
+const LOCK_NAME: Record<GateKind, string> = {
+  use: 'Checkout',
+  writer: 'Write',
+  structure: 'Repository',
+  conversation: 'Conversation',
+  incarnation: 'Session',
+}
+
+const gateLockSpec = (
+  path: string,
+  kind: GateKind,
+  label: string,
+  exclusive: boolean,
+  waitMs = exclusive ? 0 : MOMENTARY_HOLD_WAIT_MS
+): LockSpec => ({
+  path,
+  name: 'Checkout lock',
+  waitMs,
+  exclusive,
+  create: true,
+  busy: `${LOCK_NAME[kind]} lock is busy: ${label}`,
+  releaseFailure: `Cannot close checkout lock ${path}`,
+})
+
+export interface PathGates {
+  readonly use: GateRelease
+  readonly writer?: GateRelease
+}
+export type PathGateMode = 'reader' | 'writer' | 'removal'
+
+const wrapPresenceRelease = (canonical: string, rawPresence: GateRelease): GateRelease => {
+  heldPathGates.set(canonical, (heldPathGates.get(canonical) ?? 0) + 1)
+  let presenceReleased = false
+  return () => {
+    if (presenceReleased) return
+    rawPresence()
+    presenceReleased = true
+    const next = (heldPathGates.get(canonical) ?? 1) - 1
+    if (next <= 0) heldPathGates.delete(canonical)
+    else heldPathGates.set(canonical, next)
+  }
+}
+
+export const acquirePathGates = (
+  paths: AuthorityPaths,
+  path: string,
+  mode: PathGateMode
+): PathGates => {
+  const canonical = canonicalPathSlot(path)
+  const key = hash(canonical)
+  const directory = gateDirectory(paths, 'paths', key)
+  const rawPresence = holdLock(
+    gateLockSpec(join(directory, 'use.lock'), 'use', canonical, mode === 'removal')
+  )
+  const presence = wrapPresenceRelease(canonical, rawPresence)
+  try {
+    if (mode === 'reader') return { use: presence }
+    return {
+      use: presence,
+      writer: holdLock(gateLockSpec(join(directory, 'writer.lock'), 'writer', canonical, true)),
+    }
+  } catch (cause) {
+    presence()
+    throw cause
+  }
+}
+
+export const acquirePathGatesAsync = async (
+  paths: AuthorityPaths,
+  path: string,
+  mode: PathGateMode
+): Promise<PathGates> => {
+  const canonical = canonicalPathSlot(path)
+  const key = hash(canonical)
+  const directory = gateDirectory(paths, 'paths', key)
+  const rawPresence = await holdLockAsync(
+    gateLockSpec(join(directory, 'use.lock'), 'use', canonical, mode === 'removal')
+  )
+  const presence = wrapPresenceRelease(canonical, rawPresence)
+  try {
+    if (mode === 'reader') return { use: presence }
+    return {
+      use: presence,
+      writer: await holdLockAsync(
+        gateLockSpec(join(directory, 'writer.lock'), 'writer', canonical, true)
+      ),
+    }
+  } catch (cause) {
+    presence()
+    throw cause
+  }
+}
+
+export const acquireConversationFileGate = (
+  paths: AuthorityPaths,
+  path: string,
+  exclusive: boolean,
+  alreadyCanonical = false
+): GateRelease => {
+  const canonical = alreadyCanonical
+    ? path
+    : (() => {
+        const info = lstatIfExists(path)
+        return conversationFileSlot(path, info?.isSymbolicLink() === true ? undefined : info)
+      })()
+  const key = hash(`conversation-file:${canonical}`)
+  const directory = gateDirectory(paths, 'paths', key)
+  return holdLock(gateLockSpec(join(directory, 'use.lock'), 'use', canonical, exclusive))
+}
+
+export const acquireStructureGate = (
+  paths: AuthorityPaths,
+  repository: Pick<GitWorkspace, 'commonPath'>,
+  repositoryId: WorkspaceId,
+  waitMs = 0
+): GateRelease => {
+  if (waitMs > 0 && holdsPathInRepository(paths, repository.commonPath, repositoryId))
+    unavailable(
+      `Lock order violation: cannot wait for repository lock while holding a checkout path lock (${repository.commonPath})`
+    )
+  const directory = gateDirectory(paths, 'repos', repositoryId)
+  return holdLock(
+    gateLockSpec(
+      join(directory, 'structure.lock'),
+      'structure',
+      repository.commonPath,
+      true,
+      waitMs
+    )
+  )
+}
+
+export const acquireStructureGateAsync = async (
+  paths: AuthorityPaths,
+  repository: Pick<GitWorkspace, 'commonPath'>,
+  repositoryId: WorkspaceId,
+  waitMs = 0
+): Promise<GateRelease> => {
+  if (waitMs > 0 && holdsPathInRepository(paths, repository.commonPath, repositoryId))
+    unavailable(
+      `Lock order violation: cannot wait for repository lock while holding a checkout path lock (${repository.commonPath})`
+    )
+  const directory = gateDirectory(paths, 'repos', repositoryId)
+  return holdLockAsync(
+    gateLockSpec(
+      join(directory, 'structure.lock'),
+      'structure',
+      repository.commonPath,
+      true,
+      waitMs
+    )
+  )
+}
+
+const conversationGate = (
+  paths: AuthorityPaths,
+  identity: string
+): { readonly key: string; readonly path: string } => {
+  const key = hash(identity)
+  return {
+    key,
+    path: join(paths.gates, 'conversations', key, 'conversation.lock'),
+  }
+}
+
+const incarnationGate = (paths: AuthorityPaths, incarnation: WorkspaceId): string =>
+  join(paths.gates, 'incarnations', incarnation, 'incarnation.lock')
+
+export const acquireConversationGate = (
+  paths: AuthorityPaths,
+  identity: string,
+  waitMs: number
+): GateRelease => {
+  const gate = conversationGate(paths, identity)
+  gateDirectory(paths, 'conversations', gate.key)
+  try {
+    return holdLock(gateLockSpec(gate.path, 'conversation', identity, true, waitMs))
+  } catch (cause) {
+    if (cause instanceof WorkspaceError && cause.outcome === 'blocked')
+      blocked('This conversation is open in another dev session; close it there first')
+    throw cause
+  }
+}
+
+export const acquireConversationGateAsync = async (
+  paths: AuthorityPaths,
+  identity: string,
+  waitMs: number
+): Promise<GateRelease> => {
+  const gate = conversationGate(paths, identity)
+  gateDirectory(paths, 'conversations', gate.key)
+  try {
+    return await holdLockAsync(gateLockSpec(gate.path, 'conversation', identity, true, waitMs))
+  } catch (cause) {
+    if (cause instanceof WorkspaceError && cause.outcome === 'blocked')
+      blocked('This conversation is open in another dev session; close it there first')
+    throw cause
+  }
+}
+
+export interface ConversationPresence {
+  readonly incarnation: WorkspaceId
+  readonly release: GateRelease
+}
+
+export const acquireConversationPresence = (
+  paths: AuthorityPaths,
+  identity: string,
+  waitMs: number
+): ConversationPresence => {
+  const releaseConversation = acquireConversationGate(paths, identity, waitMs)
+  const incarnation = newId()
+  const directory = gateDirectory(paths, 'incarnations', incarnation)
+  try {
+    const releaseIncarnation = holdLock(
+      gateLockSpec(incarnationGate(paths, incarnation), 'incarnation', incarnation, true)
+    )
+    return {
+      incarnation,
+      release: () => {
+        try {
+          releaseIncarnation()
+          try {
+            rmSync(directory, { recursive: true, force: true })
+          } catch {}
+        } finally {
+          releaseConversation()
+        }
+      },
+    }
+  } catch (cause) {
+    releaseConversation()
+    throw cause
+  }
+}
+
+export const acquireConversationPresenceAsync = async (
+  paths: AuthorityPaths,
+  identity: string,
+  waitMs: number
+): Promise<ConversationPresence> => {
+  const releaseConversation = await acquireConversationGateAsync(paths, identity, waitMs)
+  const incarnation = newId()
+  const directory = gateDirectory(paths, 'incarnations', incarnation)
+  try {
+    const releaseIncarnation = await holdLockAsync(
+      gateLockSpec(incarnationGate(paths, incarnation), 'incarnation', incarnation, true)
+    )
+    return {
+      incarnation,
+      release: () => {
+        try {
+          releaseIncarnation()
+          try {
+            rmSync(directory, { recursive: true, force: true })
+          } catch {}
+        } finally {
+          releaseConversation()
+        }
+      },
+    }
+  } catch (cause) {
+    releaseConversation()
+    throw cause
+  }
+}
+
+const gateHeld = (path: string, shared = true): boolean => {
+  let probe: 'held' | 'free' | 'missing' | 'unsafe'
+  try {
+    probe = nativeAddon().flockProbe(path, shared)
+  } catch (cause) {
+    try {
+      if (lstatIfExists(path) === undefined) return false
+    } catch {}
+    return unavailable(`Cannot check checkout lock ${path}: ${errorText(cause)}`)
+  }
+  if (probe === 'missing') return false
+  if (probe === 'held') return true
+  if (probe === 'unsafe') return unavailable(`Unsafe checkout lock: ${path}`)
+  return false
+}
+
+export const conversationFileHeld = (
+  paths: AuthorityPaths,
+  canonicalSessionFile: string
+): boolean => {
+  const key = hash(`conversation-file:${canonicalSessionFile}`)
+  return gateHeld(join(paths.gates, 'paths', key, 'use.lock'), false)
+}
+
+export const incarnationHeld = (paths: AuthorityPaths, incarnation: WorkspaceId): boolean =>
+  gateHeld(incarnationGate(paths, incarnation))
+
+export const conversationIdentity = (conversation: {
+  readonly sessionId: string
+  readonly sessionFile: string
+}): string =>
+  hash(
+    JSON.stringify({
+      sessionId: conversation.sessionId,
+      sessionFile: conversation.sessionFile,
+    })
+  )
+
+export const conversationPresent = (paths: AuthorityPaths, identity: string): boolean => {
+  const gate = conversationGate(paths, identity)
+  return gateHeld(gate.path)
+}
+
+export const releaseGates = (gates: PathGates): void => {
+  try {
+    gates.writer?.()
+  } finally {
+    gates.use()
+  }
+}
 
 export interface ConversationClaim {
   readonly path: string
@@ -106,21 +590,17 @@ const sourcePresence = Effect.fnUntraced(function* (
         throw new CoordinationError({ message: "Dev's checkout records are unavailable" })
       release = acquirePathGates(authority.paths, root, 'reader').use
       assertCanonicalDirectory(root)
-      const db = authority.openShard(repository)
-      try {
-        const recorded = getWorkspace(db, workspace)
-        if (
-          recorded === undefined ||
-          recorded.status !== 'ready' ||
-          recorded.origin !== 'managed' ||
-          recorded.path !== root
-        )
-          throw new CoordinationError({
-            message: "The worktree dev is installed in no longer matches dev's record",
-          })
-      } finally {
-        db.close()
-      }
+      const recorded = authority.inDb(db => getWorkspace(db, workspace))
+      if (
+        recorded === undefined ||
+        recorded.repositoryId !== repository ||
+        recorded.status !== 'ready' ||
+        recorded.origin !== 'managed' ||
+        recorded.path !== root
+      )
+        throw new CoordinationError({
+          message: "The worktree dev is installed in no longer matches dev's record",
+        })
       const held = release
       return () => {
         try {
@@ -217,24 +697,21 @@ const makeRuntimeLease = Effect.fnUntraced(function* (
     assertSupportedStorage(namespaceRoot)
     assertPrivateDirectoryInfo(namespaceRoot, rootInfo)
     const paths = authorityPaths(namespaceRoot)
-    const reposInfo = lstatIfExists(paths.repos)
     const gatesInfo = lstatIfExists(paths.gates)
     const worktreesInfo = lstatIfExists(paths.worktrees)
     const protocolInfo = lstatIfExists(paths.protocol)
-    const catalogInfo = lstatIfExists(paths.catalog)
+    const databaseInfo = lstatIfExists(paths.database)
     if (
-      reposInfo === undefined ||
       gatesInfo === undefined ||
       worktreesInfo === undefined ||
       protocolInfo === undefined ||
-      catalogInfo === undefined
+      databaseInfo === undefined
     )
       return undefined
-    assertPrivateDirectoryInfo(paths.repos, reposInfo)
     assertPrivateDirectoryInfo(paths.gates, gatesInfo)
     assertPrivateDirectoryInfo(paths.worktrees, worktreesInfo)
-    assertPrivateFileInfo(paths.catalog, catalogInfo)
-    const { release } = acquireProtocolGateWithId(paths.protocol, namespaceRoot)
+    assertPrivateFileInfo(paths.database, databaseInfo)
+    const release = acquireProtocolGate(paths.protocol, namespaceRoot)
     gateAuthority = { paths, release }
     return paths
   }
