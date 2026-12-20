@@ -455,6 +455,83 @@ try {
     }
   )
   await claim(
+    '/new keeps the active model and thinking level when available, falls back when auth is removed, and does not override /resume',
+    async () => {
+      const { offline } = await offlineScript('new-preserves-model', [])
+      const alternateModel = {
+        ...offline.model,
+        id: 'new-preserves-model-alt',
+        name: 'Alternate offline model',
+        provider: 'offline-alt',
+        reasoning: true,
+      }
+      offline.modelRuntime.registerProvider(alternateModel.provider, {
+        name: alternateModel.name,
+        api: alternateModel.api,
+        baseUrl: alternateModel.baseUrl,
+        authHeader: false,
+        models: [{ ...alternateModel }],
+      })
+      await offline.modelRuntime.setRuntimeApiKey(alternateModel.provider, 'offline')
+      const resolvedAlternate = offline.modelRuntime.getModel(
+        alternateModel.provider,
+        alternateModel.id
+      )
+      assert.ok(resolvedAlternate !== undefined, 'alternate model is registered')
+
+      const { manager, attached } = await attachLeadConversation()
+      const opened = await openLeadHost({
+        attachment: attached.effect,
+        manager,
+        offline,
+        restoreModel: true,
+      })
+      try {
+        assert.equal(opened.runtime.session.model?.id, offline.model.id)
+        await opened.runtime.session.setModel(resolvedAlternate)
+        opened.runtime.session.setThinkingLevel('high')
+        assert.equal(opened.runtime.session.model?.id, alternateModel.id)
+        assert.equal(opened.runtime.session.thinkingLevel, 'high')
+
+        assert.deepEqual(await opened.runtime.newSession(), { cancelled: false })
+        assert.equal(opened.runtime.session.model?.provider, alternateModel.provider)
+        assert.equal(opened.runtime.session.model?.id, alternateModel.id)
+        assert.equal(opened.runtime.session.thinkingLevel, 'high')
+
+        assert.deepEqual(await opened.runtime.newSession(), { cancelled: false })
+        assert.equal(opened.runtime.session.model?.id, alternateModel.id)
+        assert.equal(opened.runtime.session.thinkingLevel, 'high')
+
+        const otherManager = pi.SessionManager.create(lead, sessionDir)
+        otherManager.appendMessage({
+          ...offline.assistantMessage([{ type: 'text', text: 'stored' }], 'stop'),
+          provider: offline.model.provider,
+          model: offline.model.id,
+        })
+        const otherFile = otherManager.getSessionFile()
+        if (otherFile === undefined) throw new Error('Pi did not persist the other conversation')
+        assert.deepEqual(await opened.runtime.switchSession(otherFile), { cancelled: false })
+        assert.equal(
+          opened.runtime.session.model?.id,
+          offline.model.id,
+          '/resume restores the resumed conversation model instead of carrying the outgoing model'
+        )
+
+        await opened.runtime.session.setModel(resolvedAlternate)
+        opened.runtime.session.setThinkingLevel('high')
+        await offline.modelRuntime.removeRuntimeApiKey(alternateModel.provider)
+        assert.deepEqual(await opened.runtime.newSession(), { cancelled: false })
+        assert.equal(
+          opened.runtime.session.model?.id,
+          offline.model.id,
+          '/new falls back to the default model when the outgoing model loses auth'
+        )
+      } finally {
+        await opened.close()
+      }
+    }
+  )
+  await claim(
     'a permission mismatch recorded while a session change is under way stays when that change is cancelled',
     async () => {
       const other = '00000000-0000-4000-8000-0000000000fe' as WorkspaceId

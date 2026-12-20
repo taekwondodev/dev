@@ -39,6 +39,7 @@ type RuntimeFactoryResult = Awaited<ReturnType<RuntimeFactory>>
 export type AgentRuntime = Awaited<ReturnType<PiApi['createAgentSessionRuntime']>>
 type ModelRuntime = Awaited<ReturnType<PiApi['ModelRuntime']['create']>>
 type SessionModel = Parameters<PiApi['createAgentSessionFromServices']>[0]['model']
+type SessionThinkingLevel = Parameters<PiApi['createAgentSessionFromServices']>[0]['thinkingLevel']
 export type SessionGuard = ReturnType<typeof createSessionGuard>
 type NamedExtension = Extract<InlineExtension, { readonly factory: unknown }>
 export type SessionManager = RuntimeFactoryOptions['sessionManager']
@@ -331,10 +332,23 @@ export const makeLazyWebReader = Effect.fnUntraced(function* (
   }
 })
 
+const carriedModelSelection = (
+  previousSession: RuntimeFactoryResult['session'] | undefined,
+  modelRuntime: ModelRuntime
+):
+  | { readonly model: NonNullable<SessionModel>; readonly thinkingLevel: SessionThinkingLevel }
+  | undefined => {
+  if (previousSession === undefined || previousSession.model === undefined) return undefined
+  const resolved = modelRuntime.getModel(previousSession.model.provider, previousSession.model.id)
+  if (resolved === undefined || !modelRuntime.hasConfiguredAuth(resolved.provider)) return undefined
+  return { model: resolved, thinkingLevel: previousSession.thinkingLevel }
+}
+
 const createRuntime = Effect.fnUntraced(function* (
   parts: RuntimeParts,
   runtimeOptions: RuntimeFactoryOptions,
-  launched: LaunchResources | undefined
+  launched: LaunchResources | undefined,
+  previousSession: RuntimeFactoryResult['session'] | undefined
 ): Effect.fn.Return<RuntimeFactoryResult, LauncherError, RuntimeFactoryServices> {
   const { api, packageRoot, dataHome, profile, guard, webReader } = parts
   const host =
@@ -575,12 +589,18 @@ const createRuntime = Effect.fnUntraced(function* (
     })
   )
   sessionServices = services
+  const carried =
+    runtimeOptions.sessionStartEvent?.reason === 'new'
+      ? carriedModelSelection(previousSession, services.modelRuntime)
+      : undefined
+  const model = carried?.model ?? parts.model
   const result = yield* fromPromise('Cannot create Pi session', () =>
     api.createAgentSessionFromServices({
       services,
       sessionManager,
       sessionStartEvent: runtimeOptions.sessionStartEvent,
-      ...(parts.model === undefined ? {} : { model: parts.model }),
+      ...(model === undefined ? {} : { model }),
+      ...(carried === undefined ? {} : { thinkingLevel: carried.thinkingLevel }),
       tools: ['+codemode'],
       customTools: [
         api.defineTool(
@@ -644,9 +664,18 @@ export const makeRuntimeFactory = (
 ): Effect.Effect<RuntimeFactory, never, RuntimeFactoryServices> =>
   Effect.map(Effect.context<RuntimeFactoryServices>(), context => {
     let pendingInitialLaunch = launched
+    let previousSession: RuntimeFactoryResult['session'] | undefined
     return runtimeOptions => {
       const first = pendingInitialLaunch
       pendingInitialLaunch = undefined
-      return Effect.runPromiseWith(context)(createRuntime(parts, runtimeOptions, first))
+      return Effect.runPromiseWith(context)(
+        createRuntime(parts, runtimeOptions, first, previousSession).pipe(
+          Effect.tap(result =>
+            Effect.sync(() => {
+              previousSession = result.session
+            })
+          )
+        )
+      )
     }
   })
