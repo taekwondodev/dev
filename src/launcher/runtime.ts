@@ -541,9 +541,24 @@ const defaultWorkspaceLifecycle: Effect.Effect<WorkspaceLifecycle, LauncherError
     ({ makeWorkspaceLifecycle }) => makeWorkspaceLifecycle()
   )
 
+const defaultWorkspaceCommandLifecycle: Effect.Effect<
+  WorkspaceLifecycle,
+  LauncherError,
+  Scope.Scope
+> = Effect.flatMap(
+  fromPromise(
+    'Cannot load direct checkout lifecycle module',
+    () => import('../workspace/direct-lifecycle.ts')
+  ),
+  ({ makeDirectWorkspaceLifecycle }) => makeDirectWorkspaceLifecycle()
+)
+
 export const launch = (
   argv: readonly string[],
-  dependencies: LauncherDependencies = { workspaceLifecycle: defaultWorkspaceLifecycle }
+  dependencies: LauncherDependencies = {
+    workspaceLifecycle: defaultWorkspaceLifecycle,
+    workspaceCommandLifecycle: defaultWorkspaceCommandLifecycle,
+  }
 ) =>
   Effect.suspend(() => {
     const exitSignal: { code: SignalCode | undefined } = { code: undefined }

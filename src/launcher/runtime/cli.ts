@@ -51,6 +51,7 @@ export interface LaunchOptions {
 
 export interface LauncherDependencies {
   readonly workspaceLifecycle: Effect.Effect<WorkspaceLifecycle, LauncherError, Scope.Scope>
+  readonly workspaceCommandLifecycle?: Effect.Effect<WorkspaceLifecycle, LauncherError, Scope.Scope>
   readonly coordination?: CoordinationOptions
 }
 
@@ -341,14 +342,11 @@ export const runWorkspaceSubcommand = Effect.fnUntraced(function* (
     })
     return
   }
+  const commandLifecycle = dependencies.workspaceCommandLifecycle ?? dependencies.workspaceLifecycle
   if (!workspaceCommand.isReleaseCommand(command)) {
-    const result = yield* workspaceCommand.runReadOnlyWorkspaceCommand(
-      dependencies.workspaceLifecycle,
-      command,
-      {
-        repositoryRoot: gitRoot(options.cwd),
-      }
-    )
+    const result = yield* workspaceCommand.runReadOnlyWorkspaceCommand(commandLifecycle, command, {
+      repositoryRoot: gitRoot(options.cwd),
+    })
     yield* Effect.sync(() => {
       ;(result.exitCode === 0 ? process.stdout : process.stderr).write(`${result.text}\n`)
       process.exitCode = result.exitCode
@@ -370,10 +368,10 @@ export const runWorkspaceSubcommand = Effect.fnUntraced(function* (
   )
   process.exitCode =
     command.kind === 'release'
-      ? yield* terminalRelease(workspaceCommand, dependencies.workspaceLifecycle, command.taskId)
+      ? yield* terminalRelease(workspaceCommand, commandLifecycle, command.taskId)
       : yield* terminalPreExistingRelease(
           workspaceCommand,
-          dependencies.workspaceLifecycle,
+          commandLifecycle,
           yield* gitRoot(options.cwd)
         )
 })

@@ -530,6 +530,7 @@ try {
         'core/terminal-module.ts',
         'core/program-status.ts',
         'workspace/lifecycle.ts',
+        'workspace/direct-lifecycle.ts',
         'effect/DateTime',
         'effect/Duration',
         'web/session-renderer.ts',
@@ -538,6 +539,14 @@ try {
     [
       './src/workspace/worker.ts',
       ['workspace/release.ts', 'workspace/evidence.ts', 'workspace/evidence-records.ts'],
+    ],
+    [
+      './src/workspace/direct-lifecycle.ts',
+      ['node:worker_threads', 'worker_threads', 'workspace/release.ts', 'workspace/evidence.ts'],
+    ],
+    [
+      './src/workspace/direct-lifecycle.ts',
+      ['node:worker_threads', 'worker_threads', 'workspace/release.ts', 'workspace/evidence.ts'],
     ],
     [
       './src/launcher/session-modules.ts',
@@ -646,6 +655,35 @@ try {
       `${entry} uses the inherited cache and removes it from its environment`
     )
   }
+  const directWorkspacePreload = `import assert from 'node:assert/strict'
+    import { registerHooks } from 'node:module'
+    registerHooks({
+      resolve(specifier, context, nextResolve) {
+        assert.ok(
+          specifier !== 'node:worker_threads' && specifier !== 'worker_threads',
+          'dev workspace CLI must run in-process without worker_threads: ' + specifier
+        )
+        const resolved = nextResolve(specifier, context)
+        assert.ok(
+          !resolved.url.includes('workspace-worker'),
+          'dev workspace CLI must not load workspace-worker: ' + resolved.url
+        )
+        return resolved
+      },
+    })`
+  const directWorkspaceList = spawnSync(
+    process.execPath,
+    [
+      '--import',
+      `data:text/javascript,${encodeURIComponent(directWorkspacePreload)}`,
+      './src/launcher.mjs',
+      'workspace',
+      'list',
+    ],
+    { encoding: 'utf8', env: { ...process.env, DEV_NO_DIST: undefined }, timeout: 30_000 }
+  )
+  assert.equal(directWorkspaceList.status, 0, directWorkspaceList.stderr)
+
   console.log(
     'launcher startup: specific module imports, deferred HTML libraries and HTTP client, and compile cache modes passed'
   )

@@ -43,6 +43,7 @@ import {
   loadPiProjectTrustResolver,
 } from '../../src/core/pi-internals.ts'
 import { PiError } from '../../src/core/pi-runtime.ts'
+import { makeDirectWorkspaceLifecycle } from '../../src/workspace/direct-lifecycle.ts'
 import { acquireMaintenance, acquireRuntime } from '../../src/workspace/runtime-coordination.ts'
 import { loadInstalledPi, makeClaims } from './workspace-check-support.ts'
 import { bundledWorkerUrl, openLifecycle } from './workspace-test-lifecycle.ts'
@@ -2452,6 +2453,66 @@ try {
         () => []
       )
       assert.deepEqual(notifications, [{ message: 'Update available: 2222222', level: 'info' }])
+    }
+  )
+  await claim(
+    'makeDirectWorkspaceLifecycle runs inspect, check, release and releasePreExisting in-process and rejects interactive-only operations',
+    async () => {
+      const directRoot = join(sandbox, 'direct-lifecycle-authority')
+      const directRepo = join(sandbox, 'direct-lifecycle-repo')
+      mkdirSync(directRepo)
+      initRepository(directRepo)
+      const writerLifecycle = await openLifecycle({ root: directRoot })
+      const writerAttached = await writerLifecycle.attach({
+        conversation: {
+          sessionId: 'direct-seed',
+          sessionFile: join(sandbox, 'direct-seed.jsonl'),
+          dataHome,
+        },
+        cwd: directRepo,
+      })
+      const directGrant = await writerAttached.authorize({ kind: 'write' })
+      assert.equal(directGrant.kind, 'ready')
+      assert.ok(directGrant.grant.taskId !== undefined)
+      const { taskId, repositoryId, workspaceId } = directGrant.grant
+      await writerAttached.close()
+      await writerLifecycle.close()
+
+      const directScope = Scope.makeUnsafe()
+      try {
+        const direct = await Effect.runPromise(
+          Scope.provide(directScope)(makeDirectWorkspaceLifecycle({ root: directRoot }))
+        )
+        assert.equal(direct.root, directRoot)
+        const listed = await Effect.runPromise(direct.inspect({ cwd: directRepo }))
+        assert.equal(listed.length, 1)
+        assert.equal(listed[0]?.taskId, taskId)
+        const byTask = await Effect.runPromise(direct.inspect({ taskId }))
+        assert.equal(byTask.length, 1)
+        assert.equal(byTask[0]?.workspaceId, workspaceId)
+        const checked = await Effect.runPromise(direct.check({ taskId }))
+        assert.equal(checked.length, 1)
+        const released = await Effect.runPromise(direct.release({ taskId }))
+        assert.equal(released.length, 1)
+        assert.equal(released[0]?.outcome, 'released')
+        const cleanedPreExisting = await Effect.runPromise(
+          direct.releasePreExisting({ repositoryId, workspaceIds: [workspaceId] })
+        )
+        assert.equal(cleanedPreExisting.length, 1)
+        const unsupportedExit = await Effect.runPromiseExit(
+          direct.attach({
+            conversation: {
+              sessionId: 'direct-attach',
+              sessionFile: join(sandbox, 'direct-attach.jsonl'),
+              dataHome,
+            },
+            cwd: directRepo,
+          })
+        )
+        assert.equal(Exit.isFailure(unsupportedExit), true)
+      } finally {
+        await Effect.runPromise(Scope.close(directScope, Exit.void))
+      }
     }
   )
   console.log(

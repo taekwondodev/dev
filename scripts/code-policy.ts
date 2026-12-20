@@ -161,6 +161,7 @@ const DOMAIN_PUBLIC_SURFACES = new Map<string, ReadonlySet<string>>([
       'src/workspace/domain.ts',
       'src/workspace/command.ts',
       'src/workspace/lifecycle.ts',
+      'src/workspace/direct-lifecycle.ts',
       'src/workspace/authority-root.ts',
       'src/workspace/retention.ts',
       'src/workspace/paths.ts',
