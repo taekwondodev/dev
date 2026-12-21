@@ -121,7 +121,7 @@ export const createWorkRuntime = (
               const silentSeconds = Math.max(1, Math.round((now() - notice.since) / 1000))
               if (state.context?.hasUI) {
                 state.context.ui.notify(
-                  `Delegated agent "${notice.taskId}" has had no activity for ${silentSeconds}s. Use /work inspect ${notice.id.slice(0, 8)} or /work stop ${notice.id.slice(0, 8)}.`,
+                  `Delegated agent "${notice.taskId}" (${notice.id.slice(0, 8)}) has had no activity for ${silentSeconds}s. Ask to inspect or cancel it, or press Escape to interrupt.`,
                   'warning'
                 )
               }
@@ -455,34 +455,5 @@ export const createWorkRuntime = (
           )
         )
       ),
-    runCommand: async (pi, args, ctx) => {
-      const [action, second, third, fourth] = args.trim().split(/\s+/)
-      const operation = action === 'stop' ? 'cancel' : action || 'list'
-      const id = operation === 'list' ? undefined : second
-      const stream = operation === 'list' ? undefined : third
-      const rawOffset = operation === 'list' ? second : fourth
-      const offset = rawOffset === undefined ? undefined : Number(rawOffset)
-      try {
-        const result = await run(ctx, owner =>
-          decodeInput({
-            action: operation,
-            ...(id === undefined ? {} : { id }),
-            ...(stream === undefined ? {} : { stream }),
-            ...(offset === undefined ? {} : { offset }),
-          }).pipe(Effect.flatMap(parsed => execute(owner, parsed)))
-        )
-        pi.sendMessage(
-          {
-            customType: 'dev/work-inspection',
-            content: workResultText(result),
-            display: true,
-            details: result,
-          },
-          { triggerTurn: false }
-        )
-      } catch (cause) {
-        state.notifyError(cause)
-      }
-    },
   }
 }

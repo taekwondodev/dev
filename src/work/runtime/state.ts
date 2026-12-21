@@ -93,11 +93,6 @@ export interface WorkRuntime {
     readonly structuredContent?: WorkResult
     readonly terminate?: true
   }>
-  readonly runCommand: (
-    pi: Pi.ExtensionAPI,
-    args: string,
-    ctx: Pi.ExtensionContext
-  ) => Promise<void>
 }
 
 export interface RuntimeState {

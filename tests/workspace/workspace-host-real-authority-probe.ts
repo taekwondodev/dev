@@ -19,11 +19,7 @@ import type {
 } from '../../node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/types.js'
 import { sweepAtQuit } from '../../src/launcher/quit-runtime.ts'
 import { makeSessionEnd } from '../../src/launcher/session-end.ts'
-import {
-  isReleaseCommand,
-  parseWorkspaceCommand,
-  runReadOnlyWorkspaceCommand,
-} from '../../src/workspace/command.ts'
+import { runWorkspaceList } from '../../src/workspace/command.ts'
 import { WorkspaceError, type WorkspaceView } from '../../src/workspace/domain.ts'
 import {
   deferred,
@@ -270,32 +266,25 @@ await within(leadStarted.promise, 30000, 'lead session_start')
 assert.equal(resolve(runtime.cwd), resolve(lead))
 const { claim, passed } = makeClaims()
 
-const readOnly = (args: readonly string[]) => {
-  const command = Effect.runSync(parseWorkspaceCommand(args))
-  if (isReleaseCommand(command)) throw new Error('Expected a read-only workspace command')
-  return Effect.runPromise(
-    runReadOnlyWorkspaceCommand(Effect.succeed(lifecycle.effect), command, {
-      repositoryRoot: Effect.succeed(lead),
-    })
-  )
-}
 await claim(
-  "the read-only list and inspect commands answer from the real authority with the squatter's workspace and its write use",
+  "the read-only list command answers from the real authority with the squatter's workspace and its write use",
   async () => {
-    const listResult = await readOnly([])
-    const inspectResult = await readOnly(['inspect', squatterTaskId])
+    const listResult = await Effect.runPromise(
+      runWorkspaceList(Effect.succeed(lifecycle.effect), {
+        repositoryRoot: Effect.succeed(lead),
+      })
+    )
     assert.equal(listResult.exitCode, 0, listResult.text)
-    assert.equal(inspectResult.exitCode, 0, inspectResult.text)
     const squatterRow = `task ${squatterTaskId} — checkout ${squatterAdmission.grant.workspaceId}`
     assert.deepEqual(
       listResult.text.split('\n').filter(line => !line.startsWith(' ')),
       [`Checkout list for repository ${lead}:`, squatterRow]
     )
-    const inspected = inspectResult.text.split('\n')
-    assert.equal(inspected[0], `Checkout records for exact task ${squatterTaskId}: ${squatterRow}`)
     assert.ok(
-      inspected.some(line => line.startsWith(`  use ${squatterAdmission.grant.useId}: write, `)),
-      inspectResult.text
+      listResult.text
+        .split('\n')
+        .some(line => line.startsWith(`  use ${squatterAdmission.grant.useId}: write, `)),
+      listResult.text
     )
   }
 )
@@ -550,58 +539,7 @@ const hostTask = binding.taskId
 if (hostTask === undefined) throw new Error('the rebound conversation carries a task')
 for (const entry of git(['ls-files', '--others', '-z'], managed).split('\0').filter(Boolean))
   rmSync(join(managed, entry), { force: true })
-const workspaceEntries = () =>
-  runtime.session.sessionManager
-    .getEntries()
-    .flatMap(entry =>
-      entry.type === 'custom_message' && entry.customType === 'dev/workspace' ? [entry.content] : []
-    )
-    .map(content => (typeof content === 'string' ? content : JSON.stringify(content)))
 process.stdout.write(`\nDEV_REAL_AUTHORITY_INPUTS ${JSON.stringify({ TASK_HOST: hostTask })}\n`)
-signal('READY_FOR_CHECK')
-await claim(
-  "/workspace check of the TUI task shows its managed worktree as finished for the sweep, naming the conversation's own live shell as a use that ends when it quits, without parking the host or stopping anything",
-  async () => {
-    const shown = await waitFor('the check to be displayed', () =>
-      workspaceEntries().find(content => content.startsWith('Read-only check.'))
-    )
-    const checked = JSON.parse(shown.slice(shown.indexOf('\n') + 1)) as {
-      readonly taskId: string
-      readonly checkouts: readonly {
-        readonly workspaceId: string
-        readonly origin: string
-        readonly verdict: string
-        readonly reasons?: readonly string[]
-      }[]
-    }
-    assert.equal(checked.taskId, hostTask, shown)
-    const own = checked.checkouts.find(item => item.workspaceId === binding.workspaceId)
-    assert.deepEqual([own?.origin, own?.verdict], ['managed', 'finished (nothing-left)'], shown)
-    assert.ok(
-      own?.reasons?.some(
-        reason => reason.includes('a bash command') && reason.includes('Dev checks again at quit')
-      ),
-      shown
-    )
-    assert.equal(workspaceHost.isParked(), false)
-    assert.ok(alive(survivorPid), 'a check stops nothing')
-  }
-)
-const confirmationsBeforeRelease = confirmations
-signal('READY_FOR_OWN_RELEASE')
-await claim(
-  "/workspace release of the TUI's own task points to the terminal command, asks for no confirmation and stops nothing",
-  async () => {
-    const answer = await waitFor('the own-task answer', () =>
-      workspaceEntries().find(content => content.includes('Release runs only from a terminal'))
-    )
-    assert.ok(answer.includes(`dev workspace release ${hostTask}`), answer)
-    assert.equal(confirmations, confirmationsBeforeRelease)
-    assert.ok(alive(survivorPid), 'the answer stopped nothing')
-    assert.ok(existsSync(managed))
-    assert.equal(workspaceHost.isParked(), false, 'the TUI stays usable')
-  }
-)
 signal('READY_FOR_QUIT')
 await within(
   Effect.runPromise(ending.requested),

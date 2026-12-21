@@ -15,7 +15,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { awaitCleanupExits, makeClaims } from './workspace-check-support.ts'
-import { clockAdvanced } from '../wait.ts'
 import { openLifecycle } from './workspace-test-lifecycle.ts'
 
 const sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'dev-workspace-picker-')))
@@ -33,10 +32,7 @@ const claims = {
     'the home directory with no repository inside never offers initialization, opens dev in non-Git mode on Enter, and quits normally',
   'home-recent':
     'the home directory picker puts Open here without Git first, lists recent repositories from session history with their paths, and opens the filtered repository in Git mode',
-  task: 'dev --task lists the paused work of the repository most recently used first with each head, opens a new conversation in the filtered choice and binds it to that task: its first write lands there unasked, and dev then quits normally',
   ask: 'a new conversation in a checkout a paused task holds is asked at its first write, and continuing runs that write there for the paused task without a worktree',
-  resume:
-    '/workspace resume lists the paused work, moves a conversation that has no message yet onto the choice without a model turn, and its next write lands there unasked',
 }
 const scenario = (process.env.LAUNCHER_PICKER ?? 'pick') as keyof typeof claims
 const empty = scenario.startsWith('init') || scenario === 'non-git-empty'
@@ -47,7 +43,7 @@ const started =
   scenario === 'non-git-empty' ||
   scenario === 'init-home' ||
   scenario === 'home-recent'
-const resumes = scenario === 'task' || scenario === 'ask' || scenario === 'resume'
+const resumes = scenario === 'ask'
 const git = (args: readonly string[], cwd: string) =>
   execFileSync('git', [...args], { cwd, encoding: 'utf8' })
 const { claim, passed } = makeClaims()
@@ -101,22 +97,14 @@ try {
         sessionFile: join(sandbox, `${name}.jsonl`),
         dataHome,
       })
-      if (scenario !== 'task') {
-        git(['switch', '--quiet', '-c', 'feat/paused'], alpha)
-        writeFileSync(join(alpha, 'draft.txt'), 'uncommitted work\n')
-      }
+      git(['switch', '--quiet', '-c', 'feat/paused'], alpha)
+      writeFileSync(join(alpha, 'draft.txt'), 'uncommitted work\n')
       const earlier = await lifecycle.attach({ conversation: conversation('earlier'), cwd: alpha })
       const checkout = await earlier.authorize({ kind: 'write' })
       await earlier.close()
       if (checkout.kind !== 'ready' || checkout.grant.taskId === undefined)
         throw new Error('The fixture could not reserve paused work')
-      if (scenario !== 'task') return { taskId: checkout.grant.taskId }
-      await clockAdvanced()
-      const later = await lifecycle.attach({ conversation: conversation('later'), cwd: alpha })
-      const worktree = await later.authorize({ kind: 'delegated-write' })
-      await later.close()
-      if (worktree.kind !== 'ready') throw new Error('The fixture could not allocate paused work')
-      return { taskId: checkout.grant.taskId, worktree: worktree.grant.checkout }
+      return { taskId: checkout.grant.taskId }
     } finally {
       await lifecycle.close()
     }
@@ -137,7 +125,6 @@ try {
       fileURLToPath(new URL('./workspace-launcher-tui-driver.ts', import.meta.url)),
       '--cwd',
       resumes ? alpha : area,
-      ...(scenario === 'task' ? ['--task'] : []),
       '--data-home',
       dataHome,
       '--profile',
@@ -166,11 +153,6 @@ try {
     assert.equal(exit.code, 0)
     if (paused !== undefined) {
       assert.equal(readFileSync(join(alpha, 'bound.txt'), 'utf8'), 'dev-task-written')
-      if (paused.worktree !== undefined)
-        assert.ok(
-          !existsSync(join(paused.worktree, 'bound.txt')),
-          'the other paused work is untouched'
-        )
       const lifecycle = await openLifecycle({ root })
       try {
         const views = await lifecycle.inspect({ cwd: alpha })
@@ -193,8 +175,8 @@ try {
         )
         for (const file of sessionFiles)
           assert.ok(
-            !readFileSync(join(sessions, file), 'utf8').includes('"customType":"dev/workspace"'),
-            'continuing a paused task sends no dev/workspace message'
+            !readFileSync(join(sessions, file), 'utf8').includes('"type":"custom_message"'),
+            'continuing a paused task sends no custom message'
           )
       }
     }

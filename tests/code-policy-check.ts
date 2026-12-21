@@ -107,7 +107,7 @@ const files: Record<string, string> = {
     "export const state = (name: string) => name + ' is ' + 'parked'",
     "export const file = (directory: string) => directory + '/' + 'attempts'",
     "export const noun = 'The task keeps this workspace'",
-    "export const named = 'Run dev workspace release 1, /workspace resume or [dev workspace]'",
+    "export const named = 'Run dev workspace release 1, `workspace` or [dev workspace]'",
     "const ROLE = 'lead'",
     ['export const waits = (runs: number) => `The $', '{ROLE} has $', '{runs} runs`'].join(''),
     "const STATES = { held: 'parked', free: 'open' } as const",

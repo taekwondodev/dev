@@ -339,10 +339,6 @@ export const NextActionSchema = Schema.Union([
     taskId: Schema.NonEmptyString,
     caution: Schema.optional(Schema.NonEmptyString),
   }),
-  Schema.Struct({
-    kind: Schema.Literal('release-pre-existing'),
-    caution: Schema.optional(Schema.NonEmptyString),
-  }),
 ])
 export type NextAction = typeof NextActionSchema.Type
 
@@ -607,10 +603,6 @@ export interface WorkspaceLifecycle {
   }): Effect.Effect<readonly WorkspaceAssessment[], WorkspaceError>
   release(input: {
     readonly taskId: WorkspaceId
-  }): Effect.Effect<readonly WorkspaceReleaseResult[], WorkspaceError>
-  releasePreExisting(input: {
-    readonly repositoryId: WorkspaceId
-    readonly workspaceIds: readonly WorkspaceId[]
   }): Effect.Effect<readonly WorkspaceReleaseResult[], WorkspaceError>
   sweep(input: SweepRequest): Effect.Effect<SweepReceipt, WorkspaceError>
 }

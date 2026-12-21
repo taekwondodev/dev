@@ -270,7 +270,7 @@ export const formatQuitReceipt = (
         return [
           commandStatus(
             style,
-            `dev workspace check ${row.taskId}`,
+            `dev workspace list (${row.taskId})`,
             'The checkout assessment failed.'
           ),
         ]
@@ -278,7 +278,7 @@ export const formatQuitReceipt = (
         return [
           commandStatus(
             style,
-            `dev workspace check ${row.taskId}`,
+            `dev workspace list (${row.taskId})`,
             'Automatic cleanup ran out of time before assessing this task.'
           ),
         ]
@@ -293,7 +293,7 @@ export const formatQuitReceipt = (
       case 'task-artifacts':
         return row.outcome === 'removed'
           ? []
-          : [commandStatus(style, `dev workspace inspect ${row.taskId}`, row.reason)]
+          : [commandStatus(style, `dev workspace list (${row.taskId})`, row.reason)]
       case 'workspace':
         return []
     }

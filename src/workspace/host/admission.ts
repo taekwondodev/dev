@@ -366,7 +366,7 @@ export const makeHostAdmission = Effect.fnUntraced(function* (
         kind: 'refusal',
         reason: errorText(error),
         endedTurn: origin === 'tool-call',
-        next: '/workspace shows the state and its next action.',
+        next: 'dev workspace list shows the state and its next action.',
       }
       if (refusal.endedTurn) state.armReviewEnd(refusal)
       else state.showRefusal(refusal)
@@ -680,7 +680,7 @@ export const makeHostAdmission = Effect.fnUntraced(function* (
             kind: 'refusal',
             reason: errorText(error),
             endedTurn: true,
-            next: '/workspace shows the state and its next action.',
+            next: 'dev workspace list shows the state and its next action.',
           })
         }
         return Effect.succeed<ToolCallEventResult | undefined>({

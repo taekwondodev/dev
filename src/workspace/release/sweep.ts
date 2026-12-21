@@ -14,13 +14,21 @@ import {
 } from '../domain.ts'
 import { createGitObservationCache } from '../evidence/inventory.ts'
 import { removeWorktree } from '../git.ts'
+import { checkoutMissing } from '../inspect.ts'
 import { releaseOnceStopped } from '../labels.ts'
 import { isWithin } from '../paths.ts'
-import { now } from '../platform.ts'
+import { hash, now } from '../platform.ts'
 import {
   deleteReservation,
+  deleteUses,
+  getAllWorkspaces,
+  getBindingRows,
   getReservation,
+  getUseRows,
+  isActiveUse,
+  openOperations,
   putOperation,
+  saveWorkspace,
   startedRelease,
   unfinishedAllocations,
   type ReleaseOperationRecord,
@@ -29,6 +37,9 @@ import {
 import {
   acquirePathGatesAsync,
   acquireStructureGateAsync,
+  conversationIdentity,
+  conversationPresent,
+  incarnationHeld,
   releaseGates,
   type GateRelease,
   type PathGates,
@@ -416,6 +427,46 @@ const removeUnreportedOrphanArtifacts = (sweep: SweepState): void => {
   )
 }
 
+const cleanUnreservedPreExisting = (sweep: SweepState): void => {
+  if (!sweep.hasExistingAuthority || now() >= sweep.input.deadline) return
+  inDb(sweep.authority, sweep.input.repositoryId, db =>
+    transaction(db, () => {
+      for (const workspace of getAllWorkspaces(db, sweep.input.repositoryId)) {
+        if (workspace.origin !== 'pre-existing' || workspace.status !== 'ready') continue
+        if (getReservation(db, workspace.id) !== undefined) continue
+        const uses = getUseRows(db, workspace.id)
+        const live = uses.filter(
+          use => isActiveUse(use) && incarnationHeld(sweep.authority.paths, use.incarnation)
+        )
+        const kept = new Set(live.flatMap(use => [use.id, use.withinUseId ?? use.id]))
+        const ended = uses.filter(use => !kept.has(use.id))
+        if (ended.length > 0)
+          deleteUses(
+            db,
+            ended.map(use => use.id)
+          )
+        if (!checkoutMissing(workspace)) continue
+        if (
+          kept.size > 0 ||
+          openOperations(db, workspace.id).length > 0 ||
+          getBindingRows(db, workspace.id).some(
+            binding =>
+              binding.superseded !== true &&
+              conversationPresent(sweep.authority.paths, conversationIdentity(binding.conversation))
+          )
+        )
+          continue
+        saveWorkspace(db, {
+          ...workspace,
+          status: 'removed',
+          pathKey: hash(workspace.id),
+          revision: workspace.revision + 1,
+        })
+      }
+    })
+  )
+}
+
 export const sweepRepositoryAtClose = async (
   authority: WorkspaceAuthority,
   input: SweepInput & { readonly moment: 'quit' }
@@ -442,6 +493,7 @@ export const sweepRepositoryAtClose = async (
     }
     recordUnfinishedAllocations(sweep)
     removeUnreportedOrphanArtifacts(sweep)
+    cleanUnreservedPreExisting(sweep)
   } catch (cause) {
     sweep.rows.push({
       kind: 'sweep-failure',

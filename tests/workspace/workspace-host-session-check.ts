@@ -33,14 +33,7 @@ import {
   toolCall,
   type ScriptedContent,
 } from './workspace-check-support.ts'
-import {
-  clockAdvanced,
-  holdsFor,
-  IN_MEMORY_POLL,
-  waitFor,
-  type WaitTiming,
-  within,
-} from '../wait.ts'
+import { holdsFor, IN_MEMORY_POLL, waitFor, type WaitTiming, within } from '../wait.ts'
 import { INTERNAL } from '../../scripts/model-text-terms.ts'
 import { classifyError, sessionFacts } from '../../scripts/usage-facts.ts'
 import { readSessions } from '../../scripts/usage-sessions.ts'
@@ -234,13 +227,8 @@ const pendingAtLead = async () =>
   (await lifecycle.inspect({ cwd: lead })).flatMap(view => view.pending)
 
 const CONTINUE_HERE = 'Continue that task here'
-const RESUME_LIST = 'Resume paused work in:'
 const UNRESOLVED_NOTICE =
   'Dev cannot confirm an earlier checkout switch or session change, so its tools stay blocked and the session was not replaced. Quit and reopen this conversation.'
-const UNRESOLVED_RESUME =
-  'Dev cannot confirm an earlier checkout switch or session change, so its tools stay blocked and the conversation was not switched. Quit and reopen this conversation.'
-const MISMATCH_RESUME =
-  "This conversation's permission no longer matches it, so its tools stay blocked and the conversation was not switched. Quit and reopen this conversation."
 const pausedCheckout = async (name: string) => {
   const checkout = join(fixture, name)
   mkdirSync(checkout)
@@ -280,20 +268,10 @@ const interactive = (answer: Answer) => {
   }
   return { asked, notices, ui }
 }
-const shown = (runtime: Pi.AgentSessionRuntime): string[] =>
+const customMessages = (runtime: Pi.AgentSessionRuntime): string[] =>
   runtime.session.sessionManager
     .getEntries()
-    .flatMap(entry =>
-      entry.type === 'custom_message' && entry.customType === 'dev/workspace'
-        ? [String(entry.content)]
-        : []
-    )
-const shownDetails = (runtime: Pi.AgentSessionRuntime): unknown[] =>
-  runtime.session.sessionManager
-    .getEntries()
-    .flatMap(entry =>
-      entry.type === 'custom_message' && entry.customType === 'dev/workspace' ? [entry.details] : []
-    )
+    .flatMap(entry => (entry.type === 'custom_message' ? [entry.customType] : []))
 const lifecycleEntries = (manager: Pi.SessionManager): unknown[] =>
   manager
     .getEntries()
@@ -308,7 +286,7 @@ const handoffTexts = (runtime: Pi.AgentSessionRuntime): string[] =>
 
 try {
   await claim(
-    'a permission for the same path but another checkout ID blocks a native write and a native read with an ID-specific refusal, ends the turn and keeps later calls blocked without running them; /workspace resume keeps the mismatch and says to quit rather than to wait',
+    'a permission for the same path but another checkout ID blocks a native write and a native read with an ID-specific refusal, ends the turn and keeps later calls blocked without running them',
     async () => {
       const other = '00000000-0000-4000-8000-0000000000ff' as WorkspaceId
       const target = join(lead, 'wrong-checkout.txt')
@@ -381,17 +359,9 @@ try {
             "This conversation's permission no longer matches it, so its tools stay blocked and the command did not run. Quit and reopen this conversation.",
             'a command the user types is refused in words for the user'
           )
-          await opened.runtime.session.prompt('/workspace resume')
-          assert.equal(
-            shown(opened.runtime).at(-1),
-            MISMATCH_RESUME,
-            'with no switch pending, resume names the mismatch instead of a switch to wait for'
-          )
-          assert.equal(opened.host.isParked(), true, 'resume does not clear the mismatch')
           for (const emitted of [
             result.text,
             String(later?.reason),
-            shown(opened.runtime).at(-1) ?? '',
             opened.host.blockedAccess('nothing ran'),
           ])
             assert.doesNotMatch(emitted, INTERNAL, 'emitted refusals use outward wording')
@@ -602,13 +572,18 @@ try {
     }
   )
   await claim(
-    'a checkout switch whose handoff fails before Pi replaces the session leaves the conversation blocked as unconfirmed: blocked calls, /workspace resume and other session changes say to quit, not to wait',
+    'a checkout switch whose handoff fails before Pi replaces the session leaves the conversation blocked as unconfirmed: blocked calls and other session changes say to quit, not to wait',
     async () => {
       const paused = await pausedCheckout('ask-unconfirmed')
-      const { offline: model } = await offlineScript('ask-unconfirmed', [])
+      const { offline: model } = await offlineScript('ask-unconfirmed', [
+        [toolCall('unconfirmed-resume', 'workspace', { action: 'resume', taskId: paused.taskId })],
+        [{ type: 'text', text: 'not reached' }],
+      ])
+      await paused.attached.close()
       const dialog = interactive(() => undefined)
+      const { manager, attached } = await attachLeadConversation()
       const opened = await openLeadHost({
-        attachment: overriding(paused.attached.effect, {
+        attachment: overriding(attached.effect, {
           handoff: () =>
             Effect.fail(
               new WorkspaceError({
@@ -617,15 +592,15 @@ try {
               })
             ),
         }),
-        manager: paused.manager,
+        manager,
         offline: model,
-        cwd: paused.checkout,
         ui: dialog.ui,
       })
       const output = mock.method(process.stderr, 'write')
       const reported = () => output.mock.calls.map(call => String(call.arguments[0])).join('')
       try {
-        await opened.runtime.session.prompt(`/workspace resume ${paused.taskId}`)
+        await opened.runtime.session.prompt('Resume the paused task.')
+        await opened.runtime.session.waitForIdle()
         await waitFor(
           'the failed cancellation to be reported',
           () =>
@@ -639,8 +614,6 @@ try {
           opened.host.blockedAccess('nothing ran'),
           /^Checkout access is blocked because dev cannot confirm an earlier checkout switch or session change; nothing ran\. Ask the user to quit and reopen this conversation\.$/
         )
-        await opened.runtime.session.prompt(`/workspace resume ${paused.taskId}`)
-        assert.equal(shown(opened.runtime).at(-1), UNRESOLVED_RESUME)
         assert.deepEqual(await opened.runtime.newSession(), { cancelled: true })
         assert.equal(dialog.notices.at(-1), UNRESOLVED_NOTICE)
         assert.equal(opened.host.isParked(), true, 'the refused /new leaves the block')
@@ -761,163 +734,7 @@ try {
       }
     }
   )
-  await claim(
-    'a permission mismatch recorded while /workspace resume looks up the task is reported instead of saying the conversation already works there',
-    async () => {
-      const paused = await pausedCheckout('ask-late')
-      const other = '00000000-0000-4000-8000-0000000000fd' as WorkspaceId
-      await paused.attached.close()
-      const bound = await lifecycle.attach({
-        conversation: conversationAt(paused.manager),
-        cwd: paused.checkout,
-        selection: { taskId: paused.taskId, workspaceId: paused.attached.binding.workspaceId },
-      })
-      assert.equal((await bound.authorize({ kind: 'write' })).kind, 'ready')
-      const { offline: model } = await offlineScript('ask-late', [])
-      let wrong = false
-      let trapped = false
-      const authorize: WorkspaceAttachment['authorize'] = operation =>
-        Effect.map(bound.effect.authorize(operation), (admitted): WorkspaceAuthorization =>
-          wrong && admitted.kind === 'ready'
-            ? { kind: 'ready', grant: { ...admitted.grant, workspaceId: other } }
-            : admitted
-        )
-      let opened: Awaited<ReturnType<typeof openLeadHost>> | undefined
-      const recordMismatch = Effect.promise(async () => {
-        trapped = false
-        wrong = true
-        await opened?.runtime.session.extensionRunner.emitToolCall({
-          type: 'tool_call',
-          toolName: 'read',
-          toolCallId: 'mismatch-read',
-          input: { path: join(paused.checkout, 'AGENTS.md') },
-        })
-        wrong = false
-      })
-      const inspect: WorkspaceLifecycle['inspect'] = input =>
-        trapped
-          ? recordMismatch.pipe(Effect.andThen(lifecycle.effect.inspect(input)))
-          : lifecycle.effect.inspect(input)
-      opened = await openLeadHost({
-        attachment: overriding(bound.effect, { authorize }),
-        lifecycle: overriding(lifecycle.effect, { inspect }),
-        manager: paused.manager,
-        offline: model,
-        cwd: paused.checkout,
-        ui: interactive(() => undefined).ui,
-      })
-      try {
-        assert.equal(opened.host.attachment.binding.taskId, paused.taskId)
-        trapped = true
-        await opened.runtime.session.prompt(`/workspace resume ${paused.taskId}`)
-        assert.equal(trapped, false, 'the lookup recorded the mismatch')
-        assert.equal(shown(opened.runtime).at(-1), MISMATCH_RESUME)
-        assert.equal(opened.host.isParked(), true)
-      } finally {
-        await opened.close()
-        await bound.close()
-      }
-    }
-  )
-  await claim(
-    'a permission mismatch recorded while /workspace resume selects the checkout is reported, the selection is withdrawn and the conversation stays where it was',
-    async () => {
-      const paused = await pausedCheckout('ask-select')
-      const other = '00000000-0000-4000-8000-0000000000fc' as WorkspaceId
-      const { offline: model } = await offlineScript('ask-select', [])
-      let wrong = false
-      let trapped = false
-      const authorize: WorkspaceAttachment['authorize'] = operation =>
-        Effect.map(
-          paused.attached.effect.authorize(operation),
-          (admitted): WorkspaceAuthorization =>
-            wrong && admitted.kind === 'ready'
-              ? { kind: 'ready', grant: { ...admitted.grant, workspaceId: other } }
-              : admitted
-        )
-      let opened: Awaited<ReturnType<typeof openLeadHost>> | undefined
-      const recordMismatch = Effect.promise(async () => {
-        trapped = false
-        wrong = true
-        await opened?.runtime.session.extensionRunner.emitToolCall({
-          type: 'tool_call',
-          toolName: 'read',
-          toolCallId: 'mismatch-read',
-          input: { path: join(paused.checkout, 'AGENTS.md') },
-        })
-        wrong = false
-      })
-      const pendingOfTask = async () =>
-        (await lifecycle.inspect({ taskId: paused.taskId })).flatMap(view =>
-          view.pending.map(operation => operation.id)
-        )
-      let selected:
-        | { readonly operation: string; readonly checkout: string; readonly pending: string[] }
-        | undefined
-      const select: WorkspaceAttachment['select'] = selection =>
-        trapped
-          ? recordMismatch.pipe(
-              Effect.andThen(paused.attached.effect.select(selection)),
-              Effect.tap(handoff =>
-                Effect.promise(async () => {
-                  selected = {
-                    operation: handoff.operationId,
-                    checkout: handoff.target.workspaceId,
-                    pending: await pendingOfTask(),
-                  }
-                })
-              )
-            )
-          : paused.attached.effect.select(selection)
-      opened = await openLeadHost({
-        attachment: overriding(paused.attached.effect, { authorize, select }),
-        manager: paused.manager,
-        offline: model,
-        cwd: paused.checkout,
-        ui: interactive(() => undefined).ui,
-      })
-      const keptByTask = async () =>
-        (await lifecycle.inspect({ taskId: paused.taskId })).map(view => ({
-          checkout: view.workspaceId,
-          path: view.path,
-          reservation: view.reservationId,
-        }))
-      try {
-        assert.equal(opened.host.attachment.binding.taskId, undefined)
-        const before = await keptByTask()
-        assert.deepEqual(
-          before.map(kept => [kept.path, kept.reservation !== undefined]),
-          [[paused.checkout, true]],
-          'the task keeps its one checkout before the command'
-        )
-        trapped = true
-        await opened.runtime.session.prompt(`/workspace resume ${paused.taskId}`)
-        assert.equal(trapped, false, 'the selection recorded the mismatch')
-        assert.equal(shown(opened.runtime).at(-1), MISMATCH_RESUME)
-        assert.equal(opened.host.isParked(), true)
-        assert.equal(opened.host.attachment.binding.taskId, undefined)
-        assert.equal(handoffTexts(opened.runtime).length, 0, 'no switch was announced')
-        assert.deepEqual(
-          selected?.pending,
-          [selected?.operation],
-          'the selection recorded its switch as the one pending operation'
-        )
-        await waitFor(
-          'the selection to be withdrawn',
-          async () => ((await pendingOfTask()).length === 0 ? true : undefined),
-          IN_MEMORY_POLL
-        )
-        assert.equal(
-          selected?.checkout,
-          before[0]?.checkout,
-          'the selection targeted the checkout the task already kept'
-        )
-        assert.deepEqual(await keptByTask(), before, 'the task keeps the same checkout')
-      } finally {
-        await opened.close()
-      }
-    }
-  )
+
   await claim(
     'native external write/edit preserves checkout contention without allocating a workspace or a handoff',
     async () => {
@@ -1221,8 +1038,7 @@ try {
         )
         assert.equal(dialog.asked[0]?.options[0], CONTINUE_HERE)
         assert.equal(dialog.asked[0]?.options.length, 2)
-        assert.deepEqual(shown(opened.runtime), [], 'continuing sends no dev/workspace message')
-        assert.deepEqual(shownDetails(opened.runtime), [])
+        assert.deepEqual(customMessages(opened.runtime), [], 'continuing sends no custom message')
         assert.deepEqual(dialog.notices, [])
         assert.ok(
           !requests.some(request => request.includes('The user chose to continue it here')),
@@ -1306,14 +1122,14 @@ try {
         assert.equal(asked.length, 1, 'one answer admitted both writers')
         assert.equal(opened.host.attachment.binding.taskId, paused.taskId)
         assert.equal(readFileSync(join(paused.checkout, 'asked.txt'), 'utf8'), 'continued\n')
-        assert.deepEqual(shown(opened.runtime), [])
+        assert.deepEqual(customMessages(opened.runtime), [])
       } finally {
         await opened.close()
       }
     }
   )
   await claim(
-    'working separately ends the turn and moves the lead to an exact-commit worktree as an unasked isolation does; /workspace resume <task-id> is refused while a shell of the conversation is live, then moves it back onto the paused checkout without starting a model turn and records its handoff for the next one, whose write lands there unasked',
+    'working separately ends the turn and moves the lead to an exact-commit worktree as an unasked isolation does; workspace resume is refused while a shell of the conversation is live, then moves it back onto the paused checkout, whose write lands there unasked',
     async () => {
       const paused = await pausedCheckout('ask-separate')
       const { offline: model, script } = await offlineScript('ask-separate', [
@@ -1324,7 +1140,11 @@ try {
           }),
         ],
         [{ type: 'text', text: 'isolated' }],
+        [toolCall('resume-live', 'workspace', { action: 'resume', taskId: paused.taskId })],
+        [{ type: 'text', text: 'shell still running' }],
+        [toolCall('resume-back', 'workspace', { action: 'resume', taskId: paused.taskId })],
         [toolCall('back-write', 'write', { path: 'back.txt', content: 'back\n' })],
+        [{ type: 'text', text: 'written' }],
       ])
       const dialog = interactive((_title, options) => options[1])
       const opened = await openLeadHost({
@@ -1360,10 +1180,12 @@ try {
         assert.equal(result('separate-shell').isError, false, result('separate-shell').text)
         shellPid = Number(readFileSync(join(isolated, 'shell.pid'), 'utf8'))
 
-        await opened.runtime.session.prompt(`/workspace resume ${paused.taskId}`)
+        await opened.runtime.session.prompt('Resume the paused task while the shell runs.')
+        await opened.runtime.session.waitForIdle()
+        assert.equal(toolResults(opened.runtime)('resume-live').isError, true)
         assert.match(
-          shown(opened.runtime).at(-1) ?? '',
-          /^The conversation was not switched: Cannot be switched while a bash command may still be running here\. Wait for it, or ask the user to stop it; work cancel stops only background runs\./
+          toolResults(opened.runtime)('resume-live').text,
+          /Cannot be switched while a bash command may still be running here/
         )
         assert.equal(opened.runtime.cwd, isolated)
         assert.equal(opened.host.isParked(), false)
@@ -1371,24 +1193,25 @@ try {
         process.kill(shellPid)
         shellPid = undefined
         await waitFor(
-          'the resume once the shell is gone',
+          'the background shell use to settle',
           async () => {
-            await opened.runtime.session.prompt(`/workspace resume ${paused.taskId}`)
-            await unparked(opened.host, 'the resume to settle')
-            return resolve(opened.runtime.cwd) === resolve(paused.checkout) ? true : undefined
+            const views = await lifecycle.inspect({ cwd: isolated })
+            const shellUse = views
+              .find(view => resolve(view.path) === resolve(isolated))
+              ?.uses.find(use => use.execution?.taskKey === 'lead-shell')
+            return shellUse?.stage === 'quiescent' ? true : undefined
           },
-          { attempts: 40, intervalMs: 250 }
+          { attempts: 40, intervalMs: 100 }
         )
-        assert.equal(opened.host.attachment.binding.taskId, paused.taskId)
-        assert.equal(script.calls(), 3, 'the user-initiated switch started no model turn')
-        assert.equal(dialog.asked.length, 1, 'an exact task id selects without a list')
-        assert.match(
-          handoffTexts(opened.runtime).at(-1) ?? '',
-          /^The user chose \/workspace resume\. Using the selected checkout and its files\. Nothing is copied\. Current checkout: .*\.$/
+        await opened.runtime.session.prompt('Resume the paused task now.')
+        await waitFor(
+          'the switch back to the paused checkout and write',
+          () => (script.calls() >= 8 ? true : undefined),
+          { attempts: 80, intervalMs: 100 }
         )
-
-        await opened.runtime.session.prompt('Write the file now.')
         await opened.runtime.session.waitForIdle()
+        assert.equal(resolve(opened.runtime.cwd), resolve(paused.checkout))
+        assert.equal(opened.host.attachment.binding.taskId, paused.taskId)
         const back = toolResults(opened.runtime)('back-write')
         assert.equal(back.isError, false, back.text)
         assert.equal(readFileSync(join(paused.checkout, 'back.txt'), 'utf8'), 'back\n')
@@ -1491,68 +1314,15 @@ try {
     }
   )
   await claim(
-    '/workspace resume lists the paused work of the repository with its branch; dismissing the list changes nothing, and a choice moves the conversation onto it without a model turn',
-    async () => {
-      const paused = await pausedCheckout('ask-list')
-      const { offline: model, script } = await offlineScript('ask-list', [])
-      const answers: (0 | undefined)[] = [undefined, 0]
-      const dialog = interactive((_title, options) => {
-        const index = answers.shift()
-        return index === undefined ? undefined : options[index]
-      })
-      const opened = await openLeadHost({
-        attachment: paused.attached.effect,
-        manager: paused.manager,
-        offline: model,
-        cwd: paused.checkout,
-        ui: dialog.ui,
-      })
-      try {
-        await opened.runtime.session.prompt('/workspace resume')
-        assert.equal(dialog.asked.length, 1)
-        assert.equal(dialog.asked[0]?.title, RESUME_LIST)
-        assert.deepEqual(dialog.asked[0]?.options, [
-          `feat/ask-list · 1m ago · ${paused.checkout} · task ${paused.taskId}`,
-        ])
-        assert.equal(opened.host.isParked(), false)
-        assert.equal(opened.host.attachment.binding.taskId, undefined)
-        assert.deepEqual(shown(opened.runtime), [], 'a dismissed list says nothing')
-
-        await opened.runtime.session.prompt('/workspace resume')
-        await waitFor(
-          'the switch onto the chosen workspace',
-          () => (opened.host.attachment.binding.taskId === paused.taskId ? true : undefined),
-          IN_MEMORY_POLL
-        )
-        await unparked(opened.host, 'the resume to settle')
-        assert.equal(opened.runtime.cwd, paused.checkout)
-        assert.equal(script.calls(), 0, 'no model turn started')
-        assert.equal(handoffTexts(opened.runtime).length, 1)
-
-        await opened.runtime.session.prompt(`/workspace resume ${paused.taskId}`)
-        assert.equal(
-          shown(opened.runtime).at(-1),
-          `This conversation already works for task ${paused.taskId} in ${paused.checkout}.`
-        )
-        await opened.runtime.session.prompt('/workspace resume not-a-task')
-        assert.match(
-          shown(opened.runtime).at(-1) ?? '',
-          /^Task must be an ID or at least 6 hex characters/
-        )
-      } finally {
-        await opened.close()
-      }
-    }
-  )
-  await claim(
-    'a /workspace resume cancelled before Pi replaces a conversation that has no message yet leaves that conversation as it was: no session file is written, its first prompt is saved and answered in the same conversation, and a later resume still switches',
+    'a switch cancelled before Pi replaces a conversation that has no message yet leaves that conversation as it was: no session file is written, its first prompt is saved and answered in the same conversation, and a later switch still completes',
     async () => {
       const paused = await pausedCheckout('ask-cancel')
       const { offline: model, script } = await offlineScript('ask-cancel', [
         [{ type: 'text', text: 'answered in place' }],
+        [{ type: 'text', text: 'switched' }],
       ])
       let cancelNext = true
-      const dialog = interactive(() => undefined)
+      const dialog = interactive((_title, options) => options[1])
       const opened = await openLeadHost({
         attachment: paused.attached.effect,
         manager: paused.manager,
@@ -1575,7 +1345,12 @@ try {
       try {
         const { sessionFile, sessionId } = conversationAt(paused.manager)
         assert.ok(!existsSync(sessionFile), 'Pi has not written the conversation yet')
-        await opened.runtime.session.prompt(`/workspace resume ${paused.taskId}`)
+        await opened.runtime.session.extensionRunner.emitUserBash({
+          type: 'user_bash',
+          command: 'true',
+          excludeFromContext: false,
+          cwd: paused.checkout,
+        })
         await waitFor(
           'the cancelled switch to be reported',
           () =>
@@ -1597,13 +1372,19 @@ try {
         assert.ok(saved.includes('Answer in place.') && saved.includes('answered in place'), saved)
         assert.equal(decodeHeader(saved.split('\n')[0] ?? '{}').id, sessionId)
 
-        await opened.runtime.session.prompt(`/workspace resume ${paused.taskId}`)
+        await opened.runtime.session.extensionRunner.emitUserBash({
+          type: 'user_bash',
+          command: 'true',
+          excludeFromContext: false,
+          cwd: paused.checkout,
+        })
         await waitFor(
           'the switch once nothing cancels it',
-          () => (opened.host.attachment.binding.taskId === paused.taskId ? true : undefined),
+          () => (resolve(opened.runtime.cwd) === resolve(paused.checkout) ? undefined : true),
           IN_MEMORY_POLL
         )
-        await unparked(opened.host, 'the resume to settle')
+        await unparked(opened.host, 'the switch to settle')
+        await opened.runtime.session.waitForIdle()
         assert.equal(opened.runtime.session.sessionManager.getSessionId(), sessionId)
       } finally {
         await opened.close()
@@ -1672,11 +1453,13 @@ try {
     }
   )
   await claim(
-    'a conversation with no message yet keeps, across /workspace resume, the entries extensions append while Pi replaces the session: the replacement and a fresh reopen of its file both hold them',
+    'a conversation with no message yet keeps, across a checkout switch, the entries extensions append while Pi replaces the session: the replacement and a fresh reopen of its file both hold them',
     async () => {
       const paused = await pausedCheckout('ask-entries')
-      const { offline: model } = await offlineScript('ask-entries', [])
-      const dialog = interactive(() => undefined)
+      const { offline: model } = await offlineScript('ask-entries', [
+        [{ type: 'text', text: 'switched' }],
+      ])
+      const dialog = interactive((_title, options) => options[1])
       const opened = await openLeadHost({
         attachment: paused.attached.effect,
         manager: paused.manager,
@@ -1699,13 +1482,19 @@ try {
       })
       try {
         const { sessionFile, sessionId } = conversationAt(paused.manager)
-        await opened.runtime.session.prompt(`/workspace resume ${paused.taskId}`)
+        await opened.runtime.session.extensionRunner.emitUserBash({
+          type: 'user_bash',
+          command: 'true',
+          excludeFromContext: false,
+          cwd: paused.checkout,
+        })
         await waitFor(
-          'the switch onto the paused task',
-          () => (opened.host.attachment.binding.taskId === paused.taskId ? true : undefined),
+          'the switch onto an isolated worktree',
+          () => (resolve(opened.runtime.cwd) === resolve(paused.checkout) ? undefined : true),
           IN_MEMORY_POLL
         )
-        await unparked(opened.host, 'the resume to settle')
+        await unparked(opened.host, 'the switch to settle')
+        await opened.runtime.session.waitForIdle()
         const expected = [{ at: 'before-switch' }, { at: 'shutdown' }]
         assert.equal(opened.runtime.session.sessionManager.getSessionId(), sessionId)
         assert.deepEqual(lifecycleEntries(opened.runtime.session.sessionManager), expected)
@@ -1718,11 +1507,11 @@ try {
     }
   )
   await claim(
-    'a conversation with no message yet whose file cannot be reopened during /workspace resume fails the switch: the file written for it is removed again, and the session stays parked with the handoff reported unresolved',
+    'a conversation with no message yet whose file cannot be reopened during a checkout switch fails the switch: the file written for it is removed again, and the session stays parked with the handoff reported unresolved',
     async () => {
       const paused = await pausedCheckout('ask-unwritable')
       const { offline: model } = await offlineScript('ask-unwritable', [])
-      const dialog = interactive(() => undefined)
+      const dialog = interactive((_title, options) => options[1])
       const { sessionFile } = conversationAt(paused.manager)
       let written = false
       const opened = await openLeadHost({
@@ -1740,7 +1529,12 @@ try {
       const output = mock.method(process.stderr, 'write')
       const reported = () => output.mock.calls.map(call => String(call.arguments[0])).join('')
       try {
-        await opened.runtime.session.prompt(`/workspace resume ${paused.taskId}`)
+        await opened.runtime.session.extensionRunner.emitUserBash({
+          type: 'user_bash',
+          command: 'true',
+          excludeFromContext: false,
+          cwd: paused.checkout,
+        })
         await waitFor(
           'the failed switch to be reported',
           () =>
@@ -1761,57 +1555,6 @@ try {
         )
       } finally {
         output.mock.restore()
-        await opened.close()
-      }
-    }
-  )
-  await claim(
-    '/workspace resume <task-id> for a task retaining several workspaces lists them most recently used first, whatever their identifiers',
-    async () => {
-      const paused = await pausedCheckout('ask-order')
-      const resumeIn = async (workspaceId: WorkspaceId) => {
-        await clockAdvanced()
-        const toucher = await lifecycle.attach({
-          conversation: conversationAt(pi.SessionManager.create(paused.checkout, sessionDir)),
-          cwd: paused.checkout,
-          selection: { taskId: paused.taskId, workspaceId },
-        })
-        assert.equal((await toucher.authorize({ kind: 'write' })).kind, 'ready')
-        await toucher.close()
-      }
-      const checkoutWorkspace = paused.attached.binding.workspaceId
-      const owner = await lifecycle.attach({
-        conversation: conversationAt(pi.SessionManager.create(paused.checkout, sessionDir)),
-        cwd: paused.checkout,
-        selection: { taskId: paused.taskId, workspaceId: checkoutWorkspace },
-      })
-      const child = await owner.authorize({ kind: 'delegated-write' })
-      await owner.close()
-      if (child.kind !== 'ready') throw new Error('the fixture requires a second workspace')
-      assert.equal(child.grant.taskId, paused.taskId)
-      const { offline: model } = await offlineScript('ask-order', [])
-      const dialog = interactive(() => undefined)
-      const opened = await openLeadHost({
-        attachment: paused.attached.effect,
-        manager: paused.manager,
-        offline: model,
-        cwd: paused.checkout,
-        ui: dialog.ui,
-      })
-      try {
-        const offeredPaths = async () => {
-          await opened.runtime.session.prompt(`/workspace resume ${paused.taskId}`)
-          return (dialog.asked.at(-1)?.options ?? []).map(option =>
-            option.includes(` · ${child.grant.checkout} · `) ? 'worktree' : 'checkout'
-          )
-        }
-        await resumeIn(checkoutWorkspace)
-        assert.deepEqual(await offeredPaths(), ['checkout', 'worktree'])
-        await resumeIn(child.grant.workspaceId)
-        assert.deepEqual(await offeredPaths(), ['worktree', 'checkout'])
-        assert.equal(dialog.asked.length, 2)
-        assert.ok(dialog.asked.every(question => question.title === RESUME_LIST))
-      } finally {
         await opened.close()
       }
     }
@@ -2143,7 +1886,11 @@ try {
         assert.equal(resolve(freshHost.host.attachment.binding.cwd), resolve(subdir))
         assert.equal(resolve(freshHost.runtime.cwd), resolve(subdir))
         assert.ok(!stderrText().includes('Automatic cleanup'), stderrText())
-        assert.deepEqual(shown(freshHost.runtime), [], 'no receipt or join message is sent')
+        assert.deepEqual(
+          customMessages(freshHost.runtime),
+          [],
+          'no receipt or join message is sent'
+        )
 
         await freshHost.runtime.session.prompt('Write another scratch file.')
         await freshHost.runtime.session.waitForIdle()

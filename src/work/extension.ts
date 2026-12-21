@@ -3,7 +3,6 @@ import { join, resolve as resolvePath } from 'node:path'
 import type * as Sqlite from 'node:sqlite'
 import * as Schema from 'effect/Schema'
 import type * as Pi from '@earendil-works/pi-coding-agent'
-import { verbCompletions } from '../core/command-completions.ts'
 import { hasErrorCode } from '../core/error-text.ts'
 import type { RestingState } from '../core/program-status.ts'
 import type {
@@ -291,33 +290,6 @@ export const createWorkExtension = (options: WorkExtensionOptions): WorkExtensio
         (runtime === undefined ? undefined : await runtime.activeWaitRefusal(wait.waitOnly)) ??
         (wait.leadingLongSleep ? sleepRefusal() : undefined)
       return reason === undefined ? undefined : { block: true, reason }
-    })
-    pi.registerCommand('work', {
-      description: 'List background runs, read their output, or stop them',
-      getArgumentCompletions: verbCompletions([
-        {
-          verb: 'list',
-          description: "This conversation's runs and status (default)",
-        },
-        {
-          verb: 'inspect',
-          arguments: '<run> [stdout|stderr|result] [offset]',
-          description: 'Run details or a page of output',
-        },
-        {
-          verb: 'stop',
-          arguments: '[run]',
-          description: 'Cancel one run, or all with no id',
-        },
-        {
-          verb: 'dispatch',
-          description: 'Configured model and effort by skill',
-        },
-      ]),
-      handler: async (args, ctx) => {
-        const loaded = await ensureRuntime()
-        await loaded.runCommand(pi, args, ctx)
-      },
     })
   }
 

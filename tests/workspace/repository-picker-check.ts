@@ -20,7 +20,6 @@ import {
 } from '../../src/launcher/repository-picker.ts'
 import {
   pausedTaskQuestion,
-  resumableRowText,
   resumableWorkspaces,
   resumeCandidates,
 } from '../../src/workspace/command.ts'
@@ -205,18 +204,24 @@ try {
       const reserved = assess({ missing: true, reserved: true, taskId: 'task-2' }).nextAction
       assert.deepEqual(
         [terminalNextText(forgotten), terminalNextText(reserved)],
-        ['dev workspace release pre-existing', 'dev workspace release task-2']
+        [
+          'Quit dev in this repository to forget the missing checkout.',
+          'dev workspace release task-2',
+        ]
       )
       assert.equal(
         agentNextText(forgotten),
-        "Once nothing that ended sessions started still works in this repository's pre-existing checkouts, the user may run dev workspace release pre-existing in this repository, which clears the records of ended sessions in all its pre-existing checkouts that no task keeps and keeps their files."
+        'Quit dev in this repository to forget the missing checkout.'
       )
       assert.equal(
         agentNextText(reserved),
         "Once nothing still works in any of the task's checkouts, the user may run dev workspace release task-2, which deletes all of that task's managed worktrees and artifacts."
       )
       const blocked = assess({ abandoned: () => ['use-2'] }).nextAction
-      assert.equal(terminalNextText(blocked), 'dev workspace release pre-existing')
+      assert.equal(
+        terminalNextText(blocked),
+        'Do not write here or retry those operations. Once nothing ended sessions started still works here, quit dev in this repository to clear their records.'
+      )
       assert.ok(
         agentNextText(blocked).startsWith('Do not write here or retry those operations. Once '),
         agentNextText(blocked)
@@ -250,53 +255,6 @@ try {
           'Earlier operation operation-1: started; checking does not redo it. Dev could not confirm operations use-3 stopped.',
         ]
       )
-    }
-  )
-
-  await claim(
-    "a row of paused work names its branch, or its commit and that commit's subject when detached, then its age, path and task, with control characters replaced and a long subject cut",
-    () => {
-      const now = 10 * 3_600_000
-      const row = (view: WorkspaceView) =>
-        resumableRowText(
-          { selection: { taskId: fixtureId(1), workspaceId: view.workspaceId }, view },
-          now
-        )
-      assert.equal(
-        row(
-          paused(1, {
-            head: { kind: 'branch', name: 'feat/resume' },
-            path: join(homedir(), 'repo'),
-            lastUsedAt: now - 2 * 3_600_000,
-          })
-        ),
-        `feat/resume · 2h ago · ~/repo · task ${fixtureId(1)}`
-      )
-      assert.equal(
-        row(
-          paused(1, {
-            head: { kind: 'detached', commit: '0123456789abcdef0123456789abcdef01234567' },
-            path: '/opt/a\u001b]0;x\u0007b',
-          })
-        ),
-        `detached 0123456789ab · /opt/a?]0;x?b · task ${fixtureId(1)}`
-      )
-      const commit = '0123456789abcdef0123456789abcdef01234567'
-      assert.equal(
-        row(
-          paused(1, { head: { kind: 'detached', commit, subject: 'Resume\u001b[2J the parser' } })
-        ),
-        `detached 0123456789ab · Resume?[2J the parser · /opt/area/work-1 · task ${fixtureId(1)}`
-      )
-      assert.equal(
-        row(paused(1, { head: { kind: 'detached', commit, subject: 'x'.repeat(61) } })),
-        `detached 0123456789ab · ${'x'.repeat(59)}… · /opt/area/work-1 · task ${fixtureId(1)}`
-      )
-      assert.equal(
-        row(paused(1, { head: { kind: 'detached', commit, subject: 'y'.repeat(60) } })),
-        `detached 0123456789ab · ${'y'.repeat(60)} · /opt/area/work-1 · task ${fixtureId(1)}`
-      )
-      assert.equal(row(paused(1)), `no branch · /opt/area/work-1 · task ${fixtureId(1)}`)
     }
   )
 

@@ -147,7 +147,7 @@ await claim(
 )
 
 await claim(
-  'unassessed tasks get a full check command and are not silently offered for release',
+  'unassessed tasks point to dev workspace list and are not silently offered for release',
   () => {
     const text = formatQuitReceipt(
       {
@@ -161,12 +161,12 @@ await claim(
       plain
     )
     assert.ok(
-      text.includes(`dev workspace check ${id('70')}  The checkout assessment failed.`),
+      text.includes(`dev workspace list (${id('70')})  The checkout assessment failed.`),
       text
     )
     assert.ok(
       text.includes(
-        `dev workspace check ${id('71')}  Automatic cleanup ran out of time before assessing this task.`
+        `dev workspace list (${id('71')})  Automatic cleanup ran out of time before assessing this task.`
       ),
       text
     )
@@ -364,7 +364,7 @@ await claim(
       plain
     )
     assert.ok(
-      review.includes(`dev workspace inspect ${undelivered.taskId}  The entry is a link.`),
+      review.includes(`dev workspace list (${undelivered.taskId})  The entry is a link.`),
       review
     )
     const failed = formatQuitReleaseFailures(

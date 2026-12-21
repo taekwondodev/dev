@@ -152,7 +152,6 @@ const lifecycle: WorkspaceLifecycle = {
   validate: () => Effect.void,
   check: () => Effect.fail(refused),
   release: () => Effect.fail(refused),
-  releasePreExisting: () => Effect.fail(refused),
   sweep: () => Effect.fail(refused),
 }
 execFileSync('git', ['init', '--quiet', current.path])
@@ -236,45 +235,9 @@ try {
       handlerErrors.push(error.error)
     },
   })
-  const displayed = () =>
-    runtime.session.sessionManager
-      .getEntries()
-      .flatMap(entry =>
-        entry.type === 'custom_message' && entry.customType === 'dev/workspace'
-          ? [String(entry.content)]
-          : []
-      )
-
-  await claim('/workspace offers exactly the verbs it accepts, each explained', async () => {
-    const complete = runtime.session.extensionRunner.getCommand('workspace')?.getArgumentCompletions
-    assert.ok(complete)
-    const items = (await complete('')) ?? []
-    assert.deepEqual(
-      items.map(item => item.value.trim()),
-      ['list', 'resume', 'inspect', 'check', 'release']
-    )
-    assert.ok(items.every(item => (item.description ?? '').length > 0))
-    assert.deepEqual(
-      ((await complete('re')) ?? []).map(item => item.label),
-      ['resume [task-id]', 'release <task-id>']
-    )
+  await claim('the workspace host registers no /workspace slash command', () => {
+    assert.equal(runtime.session.extensionRunner.getCommand('workspace'), undefined)
   })
-  await claim('a malformed /workspace command is shown with its usage', async () => {
-    await runtime.session.prompt('/workspace switch')
-    assert.deepEqual(displayed(), [
-      'Unknown workspace command "switch". Use list, inspect <task-id>, check <task-id>, release <task-id> or release pre-existing.',
-    ])
-  })
-  await claim(
-    '/workspace release pre-existing names its terminal command, what it clears and when it is safe to run',
-    async () => {
-      const before = displayed().length
-      await runtime.session.prompt('/workspace release pre-existing')
-      assert.deepEqual(displayed().slice(before), [
-        "Release runs only from a terminal. Once nothing that ended sessions started still works in this repository's pre-existing checkouts, the user may run dev workspace release pre-existing in this repository, which clears the records of ended sessions in all its pre-existing checkouts that no task keeps and keeps their files.",
-      ])
-    }
-  )
   await claim(
     'a native write from the lead into another worktree of its repository is refused before any workspace admission and names the same file in the bound workspace',
     async () => {
@@ -360,7 +323,7 @@ try {
             kind: 'refusal',
             reason: 'fixture allocation did not finish',
             endedTurn: true,
-            next: '/workspace shows the state and its next action.',
+            next: 'dev workspace list shows the state and its next action.',
           },
         ],
         'the refusal is a session entry outside the model context, drawn by the workspace renderer'

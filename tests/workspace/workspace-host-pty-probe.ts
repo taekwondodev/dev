@@ -18,7 +18,6 @@ import type {
   ExtensionContext,
   ExtensionFactory,
   ExtensionHandler,
-  RegisteredCommand,
   ToolCallEvent,
   ToolCallEventResult,
   ToolInfo,
@@ -551,30 +550,12 @@ const lifecycle: WorkspaceLifecycle = {
     releaseRequests.push(input)
     return unsupported()
   },
-  releasePreExisting: unsupported,
   sweep: unsupported,
 }
 
 interface ShownMessage {
   readonly content: string
   readonly details?: unknown
-}
-const shown = (message: ShownMessage): unknown => {
-  if (message.details === undefined) return message.content
-  const details = message.details as {
-    readonly kind: string
-    readonly taskId?: string
-    readonly current?: { readonly workspaceId: string; readonly effectiveCwd: string }
-    readonly repositoryRoot?: string
-    readonly views?: readonly { readonly taskId?: string; readonly workspaceId: string }[]
-  }
-  return {
-    kind: details.kind,
-    ...(details.taskId === undefined ? {} : { taskId: details.taskId }),
-    ...(details.repositoryRoot === undefined ? {} : { repositoryRoot: details.repositoryRoot }),
-    ...(details.current === undefined ? {} : { current: details.current }),
-    views: (details.views ?? []).map(view => [view.taskId, view.workspaceId]),
-  }
 }
 
 const finalText = [{ type: 'text' as const, text: 'Offline host integration fixture completed.' }]
@@ -791,12 +772,6 @@ const ambiguousTurnDone = deferred<void>()
 const liveTurnDone = deferred<void>()
 const resumedTurnDone = deferred<void>()
 const terminalEscape = deferred<void>()
-const commandDone = new Map<string, ReturnType<typeof deferred<void>>>()
-const waitForCommand = (key: string): Promise<void> => {
-  const existing = commandDone.get(key) ?? deferred<void>()
-  commandDone.set(key, existing)
-  return existing.promise
-}
 
 interface HostBlock {
   readonly name: string
@@ -813,15 +788,12 @@ const decodeWorkResult = Schema.decodeUnknownSync(WorkResultSchema, {
   onExcessProperty: 'error',
 })
 const hostBlocks: HostBlock[] = []
-const hostMessages: ShownMessage[] = []
 const handoffMessages: ShownMessage[] = []
 const userBashDecisions: {
   readonly event: UserBashEvent
   readonly executed: boolean
   readonly blocked?: string
 }[] = []
-const workspaceCommands: string[] = []
-const workspaceCommandCount = new Map<string, number>()
 const projectTrustContexts: { cwd: string; mode: string; hasUI: boolean }[] = []
 const runtimeSnapshots: {
   readonly cwd: string
@@ -901,25 +873,6 @@ const wrapObservedUi =
   (event: never, context: ExtensionContext) =>
     handler(event, observeUi(context))
 
-const wrapWorkspaceCommand = (
-  command: Omit<RegisteredCommand, 'name' | 'sourceInfo'>
-): Omit<RegisteredCommand, 'name' | 'sourceInfo'> => ({
-  ...command,
-  handler: async (args, context) => {
-    await command.handler(args, observeUi(context))
-    const commandLine = args.trim()
-    workspaceCommands.push(commandLine)
-    const action = commandLine.split(/\s+/)[0] || 'list'
-    const count = (workspaceCommandCount.get(action) ?? 0) + 1
-    workspaceCommandCount.set(action, count)
-    process.stdout.write(`\nDEV36_COMMAND_DONE:${action}:${count}\n`)
-    const key = `${action}:${count}`
-    const waiter = commandDone.get(key) ?? deferred<void>()
-    commandDone.set(key, waiter)
-    waiter.resolve()
-  },
-})
-
 const instrumentHost =
   (factory: ExtensionFactory): ExtensionFactory =>
   rawApi =>
@@ -934,7 +887,6 @@ const instrumentHost =
                   content: message.content,
                   ...(message.details === undefined ? {} : { details: message.details }),
                 }
-                if (message.customType === 'dev/workspace') hostMessages.push(entry)
                 if (message.customType === 'dev/workspace-switch') handoffMessages.push(entry)
               }
               return target.sendMessage(...args)
@@ -957,12 +909,6 @@ const instrumentHost =
                         tool.execute(toolCallId, input, signal, onUpdate, observeUi(context)),
                     }
                   : tool
-              )
-          if (property === 'registerCommand')
-            return (name: string, command: Omit<RegisteredCommand, 'name' | 'sourceInfo'>) =>
-              target.registerCommand(
-                name,
-                name === 'workspace' ? wrapWorkspaceCommand(command) : command
               )
           const value: unknown = Reflect.get(target, property)
           return typeof value === 'function' ? value.bind(target) : value
@@ -1246,18 +1192,6 @@ assert.ok(
   'the backgrounded lead-shell descendant keeps its use live until it ends'
 )
 
-marker('DEV36_READY_FOR_COMMANDS')
-await within(waitForCommand('list:1'), 90000, 'TUI /workspace list')
-await within(waitForCommand('inspect:1'), 90000, 'TUI /workspace inspect')
-await within(waitForCommand('release:1'), 90000, 'TUI /workspace release')
-assert.deepEqual(checkedTasks, [], 'the release assessed no task')
-assert.deepEqual(releaseRequests, [], 'the release attempted nothing')
-assert.equal(
-  timeline.filter(entry => entry.kind === 'confirm').length,
-  0,
-  'nothing asked for a release confirmation'
-)
-
 const handoffsBeforeResume = handoffs.length
 marker('DEV36_READY_FOR_AMBIGUOUS_RESUME')
 await within(ambiguousTurnDone.promise, 90000, 'ambiguous workspace tool resume')
@@ -1268,7 +1202,17 @@ marker('DEV36_READY_FOR_LIVE_RESUME')
 await within(liveTurnDone.promise, 90000, 'workspace tool resume refused while work runs')
 assert.equal(handoffs.length, handoffsBeforeResume, 'a refused resume started no handoff')
 refusedSelections.delete(WS_RESUME_A)
-marker('DEV36_READY_FOR_WORK_STOP')
+const workTool = activeRuntime.session.extensionRunner
+  .getAllRegisteredTools()
+  .find(entry => entry.definition.name === 'work')
+assert.ok(workTool !== undefined, 'work tool is registered')
+await workTool.definition.execute(
+  'cancel-retained-work',
+  { action: 'cancel' },
+  undefined,
+  undefined,
+  activeRuntime.session.extensionRunner.createToolContext('cancel-retained-work', undefined)
+)
 await cancelledWork(retainedProcess.id)
 const descendantPid = Number(readFileSync(join(targetB, 'lead-bash.pid'), 'utf8').trim())
 const descendant = leadShellUse.facts
@@ -1689,13 +1633,7 @@ assert.ok(
       item.from.conversation.sessionFile === canonicalConversationFile(initialSessionFile)
   )
 )
-assert.deepEqual(
-  workspaceCommands,
-  ['list', `inspect ${TASK_LEAD}`, `release ${TASK_RESUME}`],
-  'InteractiveMode dispatched the exact list/inspect/release grammar'
-)
-assert.ok(inspections.some(input => resolve(input.cwd ?? '') === resolve(targetB)))
-assert.ok(inspections.some(input => input.taskId === TASK_LEAD))
+
 const switchedTo = (reason: string, workspaceId: string, cwd: string, resumed = false) => ({
   kind: 'switch',
   resumed,
@@ -1734,34 +1672,8 @@ assert.deepEqual(
   handoffs.map(item => ['info', `Ending the turn to switch checkouts: ${item.reason}.`]),
   'each tool-originated handoff explained the ended turn before the switch'
 )
-assert.deepEqual(
-  hostMessages.map(shown),
-  [
-    {
-      kind: 'list',
-      repositoryRoot: targetB,
-      current: { workspaceId: WS_B, effectiveCwd: targetB },
-      views: [[TASK_B, WS_B]],
-    },
-    { kind: 'inspect', taskId: TASK_LEAD, views: [[TASK_LEAD, WS_LEAD]] },
-    `Release runs only from a terminal. Once nothing still works in any of the task's checkouts, the user may run dev workspace release ${TASK_RESUME}, which deletes all of that task's managed worktrees and artifacts. Dev also checks the task's checkouts for cleanup at quit.`,
-  ],
-  'the TUI showed the /workspace list, inspect and release answers and no second switch notice'
-)
-const listedForModel = JSON.parse(hostMessages[0]!.content) as {
-  readonly repository: string
-  readonly current: unknown
-  readonly checkouts: readonly Record<string, unknown>[]
-}
-assert.deepEqual(
-  [
-    listedForModel.repository,
-    listedForModel.current,
-    listedForModel.checkouts.map(item => item.workspaceId),
-  ],
-  [targetB, { workspaceId: WS_B, cwd: targetB }, [WS_B]],
-  'the model reads the list as compact JSON'
-)
+assert.equal(activeRuntime.session.extensionRunner.getCommand('workspace'), undefined)
+assert.equal(activeRuntime.session.extensionRunner.getCommand('work'), undefined)
 assert.ok(terminalInputs.length > 0)
 assert.equal(processResults.size, 3)
 

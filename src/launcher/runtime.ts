@@ -17,7 +17,6 @@ import {
   loadPi,
   resolvePiPackage,
 } from '../core/pi-runtime.ts'
-import type { ResumeCandidate } from '../workspace/command.ts'
 import { RepositoryRoot } from '../workspace/domain.ts'
 import type { UnboundHost, WorkspaceHost, WorkspaceLifecycle } from '../workspace/index.ts'
 import { acquireRuntime } from '../workspace/runtime-coordination.ts'
@@ -25,7 +24,6 @@ import {
   CANNOT_LOAD_SELECTED_PROFILE,
   createGitInspectionCache,
   fromPromise,
-  fromSubcommandError,
   fromSync,
   launchDirectory,
   LauncherError,
@@ -34,9 +32,7 @@ import {
   printHelp,
   runWorkspaceSubcommand,
   saveProfilePreference,
-  taskUsageRefusal,
   toLauncherError,
-  usageError,
   type LauncherDependencies,
 } from './runtime/cli.ts'
 import { gitRoot } from '../core/git-discovery.ts'
@@ -93,25 +89,11 @@ const run = Effect.fnUntraced(function* (
     )
     return yield* printHelp(yield* manifestPaths, yield* dispatchPaths)
   }
-  const taskRefusal = options.task === undefined ? undefined : taskUsageRefusal(options)
-  if (taskRefusal !== undefined) return yield* usageError(taskRefusal)
   if (options.workspaceArgs !== undefined)
     return yield* runWorkspaceSubcommand(
       { ...options, workspaceArgs: options.workspaceArgs },
       dependencies
     )
-
-  const taskWorkspaceCommand =
-    options.task === undefined
-      ? undefined
-      : yield* fromPromise(
-          'Cannot load checkout command module',
-          () => import('../workspace/command.ts')
-        )
-  const requestedTaskId =
-    options.task?.id === undefined || taskWorkspaceCommand === undefined
-      ? undefined
-      : yield* taskWorkspaceCommand.idRef(options.task.id, 'Task')
 
   const gitCache = createGitInspectionCache()
   const authorityRoot = dependencies.coordination?.namespacePath
@@ -147,14 +129,9 @@ const run = Effect.fnUntraced(function* (
   const prepareLifecycle = yield* Effect.cached(dependencies.workspaceLifecycle)
   const launchGit = yield* gitCache.inspect(launchCwd)
   const shouldPrefetchLifecycle =
-    !options.diagnostics &&
-    options.resume === undefined &&
-    (options.task !== undefined || launchGit.root !== undefined)
+    !options.diagnostics && options.resume === undefined && launchGit.root !== undefined
   const canPrefetchFreshLaunch =
-    !options.diagnostics &&
-    options.task === undefined &&
-    options.resume === undefined &&
-    !options.continueSession
+    !options.diagnostics && options.resume === undefined && !options.continueSession
   const diagnosticsWithoutPiApi =
     options.diagnostics && options.resume === undefined && !options.continueSession
   const {
@@ -224,30 +201,6 @@ const run = Effect.fnUntraced(function* (
   const { api } = pi
   if (api === undefined) return yield* new LauncherError({ message: CANNOT_RESOLVE_PI_RELEASE })
   const guard = createSessionGuard(lease)
-  let pausedWork: ResumeCandidate | undefined
-  if (options.task !== undefined && taskWorkspaceCommand !== undefined) {
-    const { chooseTask } = yield* fromPromise(
-      'Cannot load task selection module',
-      () => import('./subcommands.ts')
-    )
-    const choice = yield* chooseTask(
-      taskWorkspaceCommand,
-      yield* prepareLifecycle,
-      (yield* gitCache.rootOf(launchCwd)) ?? launchCwd,
-      requestedTaskId,
-      packageInfo.root
-    ).pipe(Effect.mapError(fromSubcommandError))
-    if (choice.kind === 'cancelled') return
-    if (choice.kind === 'refused') {
-      yield* Effect.sync(() => {
-        process.stderr.write(`${choice.reason}\n`)
-        process.exitCode = 1
-      })
-      return
-    }
-    pausedWork = choice.candidate
-  }
-
   const resumedPath =
     options.resume ??
     (options.continueSession ? yield* findRecentSession(launchCwd, sessionsPath) : undefined)
@@ -256,7 +209,7 @@ const run = Effect.fnUntraced(function* (
       yield* lease.protect({ path: resumedPath })
     const opened = yield* fromSync('Cannot create Pi session manager', () =>
       resumedPath === undefined
-        ? api.SessionManager.create(pausedWork?.view.path ?? launchCwd, sessionsPath)
+        ? api.SessionManager.create(launchCwd, sessionsPath)
         : api.SessionManager.open(resumedPath, sessionsPath, launchCwd)
     )
     if (!options.diagnostics) yield* guard.protect(opened)
@@ -297,7 +250,6 @@ const run = Effect.fnUntraced(function* (
         )
       : false
   const isNonGitSession =
-    options.task === undefined &&
     sessionGitRoot === undefined &&
     (resumedPath === undefined || recordedMode === 'non-git' || sessionCwdIsDirectory)
   if (!isNonGitSession && !sessionFile)
@@ -319,7 +271,6 @@ const run = Effect.fnUntraced(function* (
               workspaceLifecycle.attach({
                 conversation: { sessionId, sessionFile, dataHome },
                 cwd: sessionCwd,
-                ...(pausedWork === undefined ? {} : { selection: pausedWork.selection }),
               })
             ),
       prefetchedModelRuntime: Effect.exit(

@@ -22,11 +22,10 @@ import {
   blockedAccess,
   blockedByMismatch,
   notDoneWhileBlocked,
-  reportText,
   SWITCH_REQUESTED,
   switchNotRequested,
 } from '../src/workspace/model-text.ts'
-import { clear, RETAINED } from '../src/workspace/completion.ts'
+import { RETAINED } from '../src/workspace/completion.ts'
 import {
   EvidenceVerdictSchema,
   FinishedRuleSchema,
@@ -41,7 +40,7 @@ import {
   WorkspaceViewSchema,
 } from '../src/workspace/domain.ts'
 import { assessWorkspace } from '../src/workspace/inspect.ts'
-import { agentNextText, checkoutUseStage } from '../src/workspace/labels.ts'
+import { agentNextText, checkoutUseStage, releaseNext } from '../src/workspace/labels.ts'
 import { OperationPhase, type OperationRecord, UseSchema } from '../src/workspace/records.ts'
 import {
   LEAD_OUTCOME_GUIDANCE,
@@ -49,6 +48,8 @@ import {
   leadWorkParameters,
   QUIET_GUIDANCE,
 } from '../src/work/extension.ts'
+import * as Effect from 'effect/Effect'
+import { executeWorkspaceTool } from '../src/workspace/tool-execute.ts'
 import { WORKSPACE_TOOL_DESCRIPTION, workspaceToolParameters } from '../src/workspace/tool.ts'
 import { makeClaims } from './workspace/workspace-check-support.ts'
 import { INTERNAL, keyWords } from '../scripts/model-text-terms.ts'
@@ -115,11 +116,14 @@ const run = {
 } as const
 
 const recordKeys = (value: unknown, keys: string[] = []): string[] => {
-  if (typeof value === 'object' && value !== null && !Array.isArray(value))
+  if (Array.isArray(value)) {
+    for (const item of value) recordKeys(item, keys)
+  } else if (typeof value === 'object' && value !== null) {
     for (const [key, item] of Object.entries(value)) {
       keys.push(key)
       recordKeys(item, keys)
     }
+  }
   return keys
 }
 
@@ -193,7 +197,7 @@ const surfaces: Record<string, readonly string[]> = {
       ],
       QUIET_GUIDANCE
     ),
-    agentNextText(clear('task-1')),
+    agentNextText(releaseNext('task-1')),
     ...Object.values(RETAINED)
       .flatMap(retained => retained.actions('task-1'))
       .map(agentNextText),
@@ -254,32 +258,62 @@ const INTERNAL_MODEL_KEY =
 
 await claim(
   'rendered work and workspace model JSON never exposes internal timestamps or record IDs',
-  () => {
-    const sampleView = {
-      repositoryId: OPERATION_ID,
-      taskId: OPERATION_ID,
-      workspaceId: OPERATION_ID,
-      path: '/repo',
-      origin: 'managed' as const,
-      outcome: 'active' as const,
-      reason: 'Active',
-      nextAction: clear('task-1'),
-      directoryMissing: false,
-      uses: [
-        {
-          id: OPERATION_ID,
-          access: 'write' as const,
-          stage: 'started' as const,
-          execution: {
-            sessionId: 'session-1',
-            taskKey: 'task-1',
-            attemptId: 'attempt-1',
-            generation: 'gen-1',
-          },
-        },
-      ],
-      pending: [{ id: OPERATION_ID, kind: 'handoff' as const, stage: 'requested' as const }],
-    }
+  async () => {
+    const pausedId = '00000000-0000-4000-8000-000000000002' as WorkspaceId
+    const workspaceStatus = await executeWorkspaceTool(
+      {
+        lifecycle: {
+          root: '/tmp/model-text-check-authority',
+          inspect: () =>
+            Effect.succeed([
+              {
+                repositoryId: OPERATION_ID,
+                taskId: OPERATION_ID,
+                workspaceId: OPERATION_ID,
+                path: '/repo',
+                origin: 'managed' as const,
+                outcome: 'active' as const,
+                reason: 'Active',
+                nextAction: releaseNext('task-1'),
+                directoryMissing: false,
+                uses: [],
+                pending: [],
+              },
+              {
+                repositoryId: OPERATION_ID,
+                taskId: pausedId,
+                workspaceId: pausedId,
+                reservationId: pausedId,
+                path: '/repo-paused',
+                origin: 'managed' as const,
+                outcome: 'paused' as const,
+                reason: 'Paused',
+                nextAction: releaseNext(pausedId),
+                lastUsedAt: 100,
+                directoryMissing: false,
+                uses: [],
+                pending: [],
+              },
+            ]),
+        } as unknown as Parameters<typeof executeWorkspaceTool>[0]['lifecycle'],
+        attachment: () =>
+          ({
+            binding: {
+              workspaceId: OPERATION_ID,
+              taskId: OPERATION_ID,
+              cwd: '/repo',
+            },
+          }) as ReturnType<Parameters<typeof executeWorkspaceTool>[0]['attachment']>,
+        runPromise: Effect.runPromise,
+        declinedSwitch: () => undefined,
+        requestSwitch: () => 'requested',
+      },
+      { action: 'status' },
+      undefined,
+      {} as Parameters<typeof executeWorkspaceTool>[3]
+    )
+    const statusText = workspaceStatus.content[0]
+    assert.equal(statusText?.type, 'text')
     const sampleJson: readonly unknown[] = [
       JSON.parse(workResultText({ kind: 'run', run })),
       JSON.parse(
@@ -288,46 +322,7 @@ await claim(
           inspection: { run, logs: [], record: {} },
         })
       ),
-      JSON.parse(
-        reportText({
-          kind: 'list',
-          repositoryRoot: '/repo',
-          views: [sampleView],
-        })
-      ),
-      JSON.parse(
-        reportText({
-          kind: 'inspect',
-          taskId: OPERATION_ID,
-          views: [sampleView],
-        })
-      ),
-      JSON.parse(
-        reportText({
-          kind: 'check',
-          taskId: OPERATION_ID,
-          assessments: [
-            {
-              repositoryId: OPERATION_ID,
-              taskId: OPERATION_ID,
-              reservationId: OPERATION_ID,
-              workspaceId: OPERATION_ID,
-              path: '/repo',
-              origin: 'managed',
-              completion: {
-                kind: 'finished',
-                role: 'branch',
-                rule: 'clean-checkout',
-                reason: 'clean',
-              },
-              target: { source: 'origin-remote', description: 'origin/main' },
-              reasons: [],
-              residual: [],
-              nextActions: [clear('task-1')],
-            },
-          ],
-        }).replace(/^[^{[]+/, '')
-      ),
+      JSON.parse(statusText.text),
     ]
     const leaked = sampleJson
       .flatMap(value => recordKeys(value))

@@ -1,20 +1,17 @@
 import {
   checkoutUseStage,
   describedHead,
-  headSubject,
   headText,
   pendingOperationText,
-  releaseOnceStopped,
   SWEEP_MOMENT_TEXT,
   terminalNextText,
   verdictLabel,
-  type WorkspaceReport,
 } from './labels.ts'
 import { existsSync } from 'node:fs'
 import * as Effect from 'effect/Effect'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
-import { ago, displayPath } from '../core/display-text.ts'
+import { ago } from '../core/display-text.ts'
 import { authorityPaths, taskArtifactsPath } from './authority-root.ts'
 import {
   isResumable,
@@ -24,8 +21,6 @@ import {
   type SweepReceipt,
   type SweepRow,
   type TaskArtifactsResult,
-  type WorkspaceAssessment,
-  type WorkspaceConversation,
   type WorkspaceError,
   type WorkspaceLifecycle,
   type WorkspaceReleaseResult,
@@ -33,51 +28,19 @@ import {
   type WorkspaceView,
 } from './domain.ts'
 
-export {
-  describedHead,
-  headSubject,
-  headText,
-  pendingOperationText,
-  SWEEP_MOMENT_TEXT,
-  verdictLabel,
-  type WorkspaceReport,
-} from './labels.ts'
+export { pendingOperationText, SWEEP_MOMENT_TEXT, verdictLabel } from './labels.ts'
 
 export type WorkspaceCommand =
   | { readonly kind: 'list' }
-  | { readonly kind: 'inspect'; readonly taskId: string }
-  | { readonly kind: 'check'; readonly taskId: string }
   | { readonly kind: 'release'; readonly taskId: string }
-  | { readonly kind: 'release-pre-existing' }
-
-type ReleaseCommand = Extract<
-  WorkspaceCommand,
-  { readonly kind: 'release' | 'release-pre-existing' }
->
-type ReadOnlyWorkspaceCommand = Exclude<WorkspaceCommand, ReleaseCommand>
-
-export const isReleaseCommand = (command: WorkspaceCommand): command is ReleaseCommand =>
-  command.kind === 'release' || command.kind === 'release-pre-existing'
-
-export const releaseRedirect = (command: ReleaseCommand): string =>
-  command.kind === 'release'
-    ? `Release runs only from a terminal. ${releaseOnceStopped(command.taskId)} Dev also checks the task's checkouts for cleanup at quit.`
-    : `Release runs only from a terminal. ${releaseOnceStopped(undefined)}`
 
 export interface WorkspaceCommandResult {
   readonly exitCode: 0 | 1 | 2
   readonly text: string
-  readonly report?: WorkspaceReport
 }
 
 interface WorkspaceListScope<R = never> {
   readonly repositoryRoot: Effect.Effect<string | undefined, never, R>
-  readonly current?: {
-    readonly workspaceId: WorkspaceId
-    readonly taskId?: WorkspaceId
-    readonly effectiveCwd: string
-    readonly conversation?: WorkspaceConversation
-  }
 }
 
 export const existingTaskArtifacts = (
@@ -107,18 +70,6 @@ const HEX_PREFIX = /^[0-9a-fA-F][0-9a-fA-F-]*$/
 
 export const isIdPrefix = (value: string): boolean =>
   value.length <= 36 && HEX_PREFIX.test(value) && value.replace(/-/g, '').length >= 6
-
-export const exactId = Effect.fnUntraced(function* (
-  value: string | undefined,
-  name: string
-): Effect.fn.Return<WorkspaceId, WorkspaceCommandError> {
-  const decoded = decodeId(value)
-  if (Option.isNone(decoded))
-    return yield* usage(
-      `${name} must be an exact ID as listed by dev workspace list, got ${JSON.stringify(value ?? '')}`
-    )
-  return decoded.value
-})
 
 export const idRef = Effect.fnUntraced(function* (
   value: string | undefined,
@@ -161,9 +112,6 @@ export const resolveTaskId = Effect.fnUntraced(function* (
   })
 })
 
-const noTaskRecords = (taskId: string): string =>
-  `No checkout records exist for exact task ${taskId}.`
-
 export const parseWorkspaceCommand = Effect.fnUntraced(function* (
   tokens: readonly string[]
 ): Effect.fn.Return<WorkspaceCommand, WorkspaceCommandError> {
@@ -173,24 +121,15 @@ export const parseWorkspaceCommand = Effect.fnUntraced(function* (
     if (args.length !== 0) return yield* usage('Usage: workspace [list]')
     return { kind: 'list' }
   }
-  if (verb === 'inspect') {
-    if (args.length !== 1) return yield* usage('Usage: workspace inspect <task-id>')
-    return { kind: 'inspect', taskId: yield* idRef(args[0], 'Task') }
-  }
-  if (verb === 'check') {
-    if (args.length !== 1) return yield* usage('Usage: workspace check <task-id>')
-    return { kind: 'check', taskId: yield* idRef(args[0], 'Task') }
-  }
   if (verb === 'release') {
     if (args.length !== 1)
       return yield* usage(
-        'Usage: workspace release <task-id> | workspace release pre-existing (interactive confirmation; no unattended mode exists)'
+        'Usage: workspace release <task-id> (interactive confirmation; no unattended mode exists)'
       )
-    if (args[0] === 'pre-existing') return { kind: 'release-pre-existing' }
     return { kind: 'release', taskId: yield* idRef(args[0], 'Task') }
   }
   return yield* usage(
-    `Unknown workspace command ${JSON.stringify(verb)}. Use list, inspect <task-id>, check <task-id>, release <task-id> or release pre-existing.`
+    `Unknown workspace command ${JSON.stringify(verb)}. Use list or release <task-id>.`
   )
 })
 
@@ -217,8 +156,8 @@ const usesText = (view: WorkspaceView): string[] => {
   })
 }
 
-const viewText = (view: WorkspaceView, currentWorkspaceId?: string): string[] => [
-  `task ${view.taskId ?? '(unassigned)'} — checkout ${view.workspaceId}${view.workspaceId === currentWorkspaceId ? ' [current]' : ''}`,
+const viewText = (view: WorkspaceView): string[] => [
+  `task ${view.taskId ?? '(unassigned)'} — checkout ${view.workspaceId}`,
   `  repository: ${view.repositoryId}`,
   `  path: ${view.path}`,
   ...(view.head === undefined ? [] : [`  head: ${describedHead(view.head)}`]),
@@ -236,28 +175,11 @@ const viewText = (view: WorkspaceView, currentWorkspaceId?: string): string[] =>
       ]),
 ]
 
-const formatWorkspaceViews = (views: readonly WorkspaceView[]): string => {
+const formatWorkspaceList = (views: readonly WorkspaceView[], repositoryRoot: string): string => {
   const rows = sortedViews(views)
-  if (rows.length === 0) return 'No checkout records were found for this selection.'
-  return rows.flatMap(view => viewText(view)).join('\n')
-}
-
-const formatWorkspaceList = (
-  views: readonly WorkspaceView[],
-  repositoryRoot: string,
-  current: WorkspaceListScope['current'],
-  artifacts: string | undefined
-): string => {
-  const rows = sortedViews(views)
-  const header = [
-    `Checkout list for repository ${repositoryRoot}:`,
-    ...(current === undefined
-      ? []
-      : [`Current checkout: ${current.workspaceId}`, `Effective cwd: ${current.effectiveCwd}`]),
-    ...(artifacts === undefined ? [] : [`Task artifacts: ${artifacts}`]),
-  ]
+  const header = [`Checkout list for repository ${repositoryRoot}:`]
   if (rows.length === 0) return `${header.join('\n')}\nNo checkout records were found.`
-  return [...header, ...rows.flatMap(view => viewText(view, current?.workspaceId))].join('\n')
+  return [...header, ...rows.flatMap(view => viewText(view))].join('\n')
 }
 
 export const resumeCandidates = (
@@ -283,37 +205,6 @@ export const resumableWorkspaces = (views: readonly WorkspaceView[]): readonly R
 
 const NO_BRANCH = 'no branch'
 
-export const resumableRowText = ({ view }: ResumeCandidate, now: number): string => {
-  const subject = headSubject(view.head)
-  return [
-    headText(view.head) ?? NO_BRANCH,
-    ...(subject === undefined ? [] : [subject]),
-    ...(view.lastUsedAt === undefined ? [] : [ago(now, view.lastUsedAt)]),
-    displayPath(view.path),
-    `task ${view.taskId}`,
-  ].join(' · ')
-}
-
-export const notResumableText = (
-  scope: { readonly repositoryRoot?: string; readonly taskId?: WorkspaceId },
-  views: readonly WorkspaceView[]
-): string => {
-  const reserved = views.filter(view => view.taskId !== undefined)
-  const within =
-    scope.repositoryRoot === undefined ? '' : ` in the repository at ${scope.repositoryRoot}`
-  if (reserved.length === 0)
-    return scope.taskId === undefined
-      ? `No checkouts kept for tasks${within}.`
-      : `No checkout kept for task ${scope.taskId}${within}.`
-  return [
-    `Cannot resume a checkout${scope.taskId === undefined ? '' : ` for task ${scope.taskId}`}${within}:`,
-    ...sortedViews(reserved).map(
-      view =>
-        `- task ${view.taskId} at ${view.path} is ${view.outcome}: ${view.reason} ${view.nextAction.kind === 'instruction' ? '' : 'Next: '}${terminalNextText(view.nextAction)}`
-    ),
-  ].join('\n')
-}
-
 export interface PausedTaskQuestion {
   readonly title: string
   readonly continueHere: string
@@ -334,49 +225,8 @@ export const pausedTaskQuestion = (task: PausedTask, now: number): PausedTaskQue
   }
 }
 
-const sortedAssessments = (assessments: readonly WorkspaceAssessment[]) =>
-  assessments.toSorted(
-    (left, right) =>
-      left.repositoryId.localeCompare(right.repositoryId) ||
-      left.workspaceId.localeCompare(right.workspaceId)
-  )
-
-const ROLE_TEXT: Record<CompletionVerdict['role'], string> = {
-  'pre-existing': 'pre-existing checkout',
-  branch: 'branch worktree',
-  agent: 'delegated agent worktree',
-  detached: 'detached worktree',
-}
 const verdictText = (verdict: CompletionVerdict): string =>
   `${verdictLabel(verdict)}: ${verdict.reason}`
-
-const assessmentText = (assessment: WorkspaceAssessment): string[] => [
-  `checkout ${assessment.workspaceId} (${assessment.origin}) at ${assessment.path}`,
-  `  repository: ${assessment.repositoryId}`,
-  `  role: ${ROLE_TEXT[assessment.completion.role]}`,
-  `  destination branch: ${assessment.target.description}`,
-  `  verdict: ${verdictText(assessment.completion)}`,
-  ...assessment.reasons.map(reason => `  - ${reason}`),
-  ...(assessment.evidence === undefined ? [] : [`  evidence: ${assessment.evidence.verdict}`]),
-  ...(assessment.inventory === undefined
-    ? []
-    : [
-        `  inventory: ${assessment.inventory.trackedChanges} tracked change(s), ${assessment.inventory.files} untracked file(s); ${assessment.inventory.disposable} disposable untracked file(s), ${assessment.inventory.blocking} blocking entry(s)`,
-      ]),
-  ...assessment.residual.map(item => `  remaining: ${item}`),
-  ...assessment.nextActions.map(action => `  next: ${terminalNextText(action)}`),
-]
-
-export const formatAssessments = (
-  taskId: WorkspaceId,
-  assessments: readonly WorkspaceAssessment[]
-): string => {
-  if (assessments.length === 0) return noTaskRecords(taskId)
-  return [
-    `Read-only check for task ${taskId}. Dev checks again before cleanup:`,
-    ...sortedAssessments(assessments).flatMap(assessmentText),
-  ].join('\n')
-}
 
 export const reservedViews = (views: readonly WorkspaceView[]): readonly WorkspaceView[] =>
   sortedViews(views).filter(
@@ -402,30 +252,6 @@ export const releasePlan = (
     ...(artifacts === undefined
       ? []
       : [`- task artifacts at ${artifacts}: the directory and everything in it are deleted`]),
-  ].join('\n')
-
-export const unreservedCheckoutViews = (
-  views: readonly WorkspaceView[]
-): readonly WorkspaceView[] =>
-  sortedViews(views).filter(
-    view =>
-      view.origin === 'pre-existing' &&
-      view.reservationId === undefined &&
-      (view.uses.length > 0 || view.directoryMissing === true)
-  )
-
-export const preExistingReleasePlan = (views: readonly WorkspaceView[]): string =>
-  [
-    'dev workspace release pre-existing deletes the use records of ended dev sessions in every pre-existing checkout of this repository that no task keeps and forgets checkouts whose directory no longer exists:',
-    ...views.map(
-      view =>
-        `- ${view.workspaceId} at ${view.path} (${view.outcome}): ${
-          view.directoryMissing === true
-            ? `the directory no longer exists; ${view.uses.length} use record(s), then dev forgets the checkout unless a running dev session still refers to it`
-            : `${view.uses.length} use record(s); those of running dev sessions stay, files and commits stay`
-        }`
-    ),
-    'Processes started by ended sessions are not stopped; run this only when nothing they started still works there.',
   ].join('\n')
 
 const RELEASE_FAILURES: ReadonlySet<WorkspaceReleaseResult['outcome']> = new Set([
@@ -521,58 +347,15 @@ export const formatSweepReceipt = (receipt: SweepReceipt): string => {
 export const checkoutInspectionFailedText = (detail: string): string =>
   `Checkout inspection failed: ${detail}`
 
-export const runReadOnlyWorkspaceCommand = Effect.fnUntraced(
+export const runWorkspaceList = Effect.fnUntraced(
   function* <R, RootR, E extends { readonly message: string } = never>(
     openLifecycle: Effect.Effect<WorkspaceLifecycle, E, R>,
-    command: ReadOnlyWorkspaceCommand,
     scope: WorkspaceListScope<RootR>
   ): Effect.fn.Return<
     WorkspaceCommandResult,
     WorkspaceError | WorkspaceCommandError | E,
     R | RootR
   > {
-    if (command.kind === 'check') {
-      const lifecycle = yield* openLifecycle
-      const taskId = yield* resolveTaskId(lifecycle, command.taskId)
-      const assessments = yield* lifecycle.check({
-        taskId,
-        ...(scope.current?.conversation === undefined
-          ? {}
-          : { ownConversation: scope.current.conversation }),
-      })
-
-      return {
-        exitCode: 0,
-        text: formatAssessments(taskId, assessments),
-        report: {
-          kind: 'check',
-          taskId,
-          assessments: sortedAssessments(assessments),
-        },
-      }
-    }
-    if (command.kind === 'inspect') {
-      const lifecycle = yield* openLifecycle
-      const taskId = yield* resolveTaskId(lifecycle, command.taskId)
-      const views = yield* lifecycle.inspect({ taskId })
-      const artifacts = existingTaskArtifacts(lifecycle.root, taskId)
-      return {
-        exitCode: 0,
-        text:
-          views.length === 0
-            ? noTaskRecords(taskId)
-            : [
-                `Checkout records for exact task ${taskId}: ${formatWorkspaceViews(views)}`,
-                ...(artifacts === undefined ? [] : [`task artifacts: ${artifacts}`]),
-              ].join('\n'),
-        report: {
-          kind: 'inspect',
-          taskId,
-          ...(artifacts === undefined ? {} : { artifacts }),
-          views: sortedViews(views),
-        },
-      }
-    }
     const repositoryRoot = yield* scope.repositoryRoot
     if (repositoryRoot === undefined)
       return {
@@ -581,24 +364,9 @@ export const runReadOnlyWorkspaceCommand = Effect.fnUntraced(
       }
     const lifecycle = yield* openLifecycle
     const views = yield* lifecycle.inspect({ cwd: repositoryRoot })
-    const artifacts = existingTaskArtifacts(lifecycle.root, scope.current?.taskId)
     return {
       exitCode: 0,
-      text: formatWorkspaceList(views, repositoryRoot, scope.current, artifacts),
-      report: {
-        kind: 'list',
-        repositoryRoot,
-        ...(scope.current === undefined
-          ? {}
-          : {
-              current: {
-                workspaceId: scope.current.workspaceId,
-                effectiveCwd: scope.current.effectiveCwd,
-              },
-            }),
-        ...(artifacts === undefined ? {} : { artifacts }),
-        views: sortedViews(views),
-      },
+      text: formatWorkspaceList(views, repositoryRoot),
     }
   },
   Effect.catch(cause =>

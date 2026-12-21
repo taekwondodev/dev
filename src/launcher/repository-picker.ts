@@ -6,7 +6,7 @@ import * as FileSystem from 'effect/FileSystem'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
 import type * as PiTui from '@earendil-works/pi-tui'
-import { ago, displayPath, dropControls, printable, withoutControls } from '../core/display-text.ts'
+import { ago, displayPath, dropControls, printable } from '../core/display-text.ts'
 import { errorText } from '../core/error-text.ts'
 import { native } from '../core/native.ts'
 import { loadPiPickerModules, type PiPickerModules } from '../core/pi-internals.ts'
@@ -49,8 +49,6 @@ const NAVIGATION = [
 ] as const
 const ICON = { folder: '\u{f07b}', branch: '\u{f418}' }
 const NOT_A_REPOSITORY = ' is not a Git repository.'
-const PAUSED_WORK = ' holds paused work.'
-const NO_BRANCH = 'no branch'
 const NON_GIT_CHOICE = 'non-git'
 const INITIALIZE = 'initialize'
 const REPO_CHOICE_PREFIX = 'repo:'
@@ -609,53 +607,4 @@ export const chooseOutsideGit = Effect.fnUntraced(function* (
   return selected === undefined
     ? { kind: 'cancelled' }
     : { kind: 'repository', path: selected.path }
-})
-
-export interface ResumableRow {
-  readonly head: string | undefined
-  readonly subject: string | undefined
-  readonly path: string
-  readonly lastUsed: number | undefined
-}
-
-export const chooseWorkspace = Effect.fnUntraced(function* (
-  packageRoot: string,
-  directory: string,
-  rows: readonly ResumableRow[]
-): Effect.fn.Return<number | undefined, RepositoryPickerError> {
-  const modules = yield* preparePicker(packageRoot)
-  const { theme } = modules.theme
-  const muted = (text: string) => theme.fg('muted', text)
-  const now = yield* Clock.currentTimeMillis
-  const paths = rows.map(row => displayPath(row.path))
-  const chosen = yield* present(modules, directory, {
-    heading: `${PAUSED_WORK} Resume:`,
-    items: rows.map((row, index) => ({
-      value: String(index),
-      label: row.head === undefined ? NO_BRANCH : withoutControls(row.head),
-      description: [
-        row.subject === undefined ? undefined : withoutControls(row.subject),
-        row.lastUsed === undefined ? undefined : muted(ago(now, row.lastUsed)),
-        theme.fg('success', `${theme.bold(ICON.folder)} ${paths[index] ?? ''}`),
-      ]
-        .filter(part => part !== undefined)
-        .join(theme.fg('dim', ' • ')),
-    })),
-    filter: {
-      text: item => {
-        const index = Number(item.value)
-        return [item.label, rows[index]?.subject, paths[index]]
-          .filter(part => part !== undefined)
-          .join(' ')
-      },
-      noMatch: 'No matching paused work',
-    },
-    hints: [
-      ['↑↓', 'select'],
-      ['type', 'filter'],
-      ['enter', 'resume'],
-      ['esc', 'quit'],
-    ],
-  })
-  return chosen === undefined ? undefined : Number(chosen)
 })

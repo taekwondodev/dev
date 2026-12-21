@@ -43,7 +43,6 @@ export interface LaunchOptions {
   readonly probeRuntime: boolean
   readonly help: boolean
   readonly workspaceArgs?: readonly string[]
-  readonly task?: { readonly id?: string }
 }
 
 export interface LauncherDependencies {
@@ -64,11 +63,6 @@ export const toLauncherError = (error: unknown, operation: string): LauncherErro
   error instanceof LauncherError
     ? error
     : new LauncherError({ message: `${operation}: ${errorText(error)}`, cause: error })
-
-export const fromSubcommandError = (error: {
-  readonly message: string
-  readonly cause?: unknown
-}): LauncherError => new LauncherError({ message: error.message, cause: error.cause ?? error })
 
 export const fromPromise = <A>(
   operation: string,
@@ -91,8 +85,6 @@ const nextArgument = (argv: readonly string[], index: number, option: string): s
   return value
 }
 
-const SUBCOMMANDS: ReadonlySet<string> = new Set(['workspace', 'update'])
-
 export const parseArgs = (argv: readonly string[]): Effect.Effect<LaunchOptions, LauncherError> =>
   Effect.try({
     try: () => {
@@ -107,11 +99,10 @@ export const parseArgs = (argv: readonly string[]): Effect.Effect<LaunchOptions,
         probeRuntime: boolean
         help: boolean
         workspaceArgs?: readonly string[]
-        task?: { readonly id?: string }
       } = {
         continueSession: false,
         diagnostics: false,
-        probeRuntime: false,
+        probeRuntime: process.env.DEV_PROBE_RUNTIME === '1',
         help: false,
       }
       for (let index = 0; index < argv.length; index += 1) {
@@ -124,14 +115,8 @@ export const parseArgs = (argv: readonly string[]): Effect.Effect<LaunchOptions,
         else if (arg === '--resume') values.resume = resolve(nextArgument(argv, ++index, arg))
         else if (arg === '--continue') values.continueSession = true
         else if (arg === '--diagnostics') values.diagnostics = true
-        else if (arg === '--probe-runtime') values.probeRuntime = true
         else if (arg === '--help') values.help = true
-        else if (arg === '--task') {
-          const id = argv[index + 1]
-          const named = id !== undefined && !id.startsWith('--') && !SUBCOMMANDS.has(id)
-          values.task = named ? { id } : {}
-          if (named) index += 1
-        } else if (arg === 'workspace') {
+        else if (arg === 'workspace') {
           values.workspaceArgs = argv.slice(index + 1)
           break
         } else if (arg === 'update') {
@@ -154,30 +139,6 @@ export const printHelp = (manifests: PersonalPaths, dispatch: PersonalPaths): Ef
   Effect.sync(() => {
     process.stdout.write(helpText(manifests, dispatch))
   })
-
-export const usageError = (message: string): Effect.Effect<void> =>
-  Effect.sync(() => {
-    process.stderr.write(`${message}\n`)
-    process.exitCode = 2
-  })
-
-export const taskUsageRefusal = (options: LaunchOptions): string | undefined => {
-  if (
-    options.resume !== undefined ||
-    options.continueSession ||
-    options.diagnostics ||
-    options.probeRuntime ||
-    options.saveProfile !== undefined ||
-    options.workspaceArgs !== undefined
-  )
-    return '--task opens a new conversation in paused work; it cannot be combined with --resume, --continue, --diagnostics, --probe-runtime, --save-profile or a workspace command.'
-  if (
-    options.task?.id === undefined &&
-    (process.stdin.isTTY !== true || process.stdout.isTTY !== true)
-  )
-    return '--task without a task ID lists paused work and needs an interactive terminal; name the task instead: dev --task <task-id> (dev workspace list shows them).'
-  return undefined
-}
 
 export const createGitInspectionCache = (): GitInspectionCache => {
   const knownGit = new Map<string, GitRootIdentity>()
@@ -224,72 +185,46 @@ export const launchDirectory = Effect.fnUntraced(function* (
   )
     return options.cwd
   const interactive = process.stdin.isTTY === true && process.stdout.isTTY === true
-  if (!interactive && options.task === undefined) return options.cwd
+  if (!interactive) return options.cwd
   const dataHome = yield* (
     options.dataHome === undefined ? defaultDataHome : Effect.succeed(options.dataHome)
   ).pipe(Effect.mapError(error => toLauncherError(error, CANNOT_RESOLVE_DATA_HOME)))
   const isHome = options.cwd === canonicalHomePath()
   const isRoot = options.cwd === parse(options.cwd).root
-  const allowNonGit = options.task === undefined
-  const allowInitialize = interactive && !isHome && !isRoot
+  const allowInitialize = !isHome && !isRoot
   const sessionsPath = join(dataHome, 'sessions')
-  const willOpenPicker = interactive && (allowNonGit || allowInitialize)
   const [picker, preloadedRoot] = yield* Effect.all(
     [
       fromPromise('Cannot load repository picker module', () => import('../repository-picker.ts')),
-      willOpenPicker
-        ? resolvePiPackage.pipe(
-            Effect.map(info => info.root),
-            Effect.mapError(error => toLauncherError(error, CANNOT_RESOLVE_PI_RELEASE))
-          )
-        : Effect.undefined,
+      resolvePiPackage.pipe(
+        Effect.map(info => info.root),
+        Effect.mapError(error => toLauncherError(error, CANNOT_RESOLVE_PI_RELEASE))
+      ),
     ],
     { concurrency: 'unbounded' }
   )
   const discover = isHome
     ? picker.findRecentRepositories(options.cwd, sessionsPath, authorityRoot)
     : picker.findRepositories(options.cwd, sessionsPath)
-  const [repositories, prepared] =
-    preloadedRoot === undefined
-      ? [yield* discover, undefined]
-      : yield* Effect.all(
-          [
-            discover,
-            picker
-              .preparePicker(preloadedRoot)
-              .pipe(
-                Effect.mapError(error =>
-                  toLauncherError(error, 'Cannot open the repository picker')
-                )
-              ),
-          ],
-          { concurrency: 'unbounded' }
-        )
-  if (!interactive)
-    return yield* new LauncherError({
-      message:
-        repositories.length === 0
-          ? `${displayPath(options.cwd)} is not a Git repository and contains none. Run dev inside a repository or pass --cwd PATH.`
-          : `${displayPath(options.cwd)} is not a Git repository. Run dev inside a repository or pass --cwd PATH.`,
-    })
-  if (repositories.length === 0 && !allowNonGit && !allowInitialize)
-    return yield* new LauncherError({
-      message: `${displayPath(options.cwd)} is not a Git repository and contains none. Run dev inside a repository or pass --cwd PATH.`,
-    })
-  const root =
-    preloadedRoot ??
-    (yield* resolvePiPackage.pipe(
-      Effect.map(info => info.root),
-      Effect.mapError(error => toLauncherError(error, CANNOT_RESOLVE_PI_RELEASE))
-    ))
+  const [repositories, prepared] = yield* Effect.all(
+    [
+      discover,
+      picker
+        .preparePicker(preloadedRoot)
+        .pipe(
+          Effect.mapError(error => toLauncherError(error, 'Cannot open the repository picker'))
+        ),
+    ],
+    { concurrency: 'unbounded' }
+  )
   const choice = yield* picker
-    .chooseOutsideGit(root, options.cwd, {
+    .chooseOutsideGit(preloadedRoot, options.cwd, {
       repositories,
-      allowNonGit,
+      allowNonGit: true,
       nonGitFirst: isHome || repositories.length === 0,
       allowInitialize: repositories.length === 0 && allowInitialize,
       showPaths: isHome,
-      ...(prepared === undefined ? {} : { prepared }),
+      prepared,
     })
     .pipe(Effect.mapError(error => toLauncherError(error, 'Cannot open the repository picker')))
   switch (choice.kind) {
@@ -323,20 +258,19 @@ export const runWorkspaceSubcommand = Effect.fnUntraced(function* (
     options.saveProfile !== undefined ||
     options.resume !== undefined ||
     options.continueSession ||
-    options.diagnostics ||
-    options.probeRuntime
+    options.diagnostics
   ) {
     yield* Effect.sync(() => {
       process.stderr.write(
-        `workspace commands cannot be combined with --save-profile, --resume, --continue, --diagnostics, or --probe-runtime.\n`
+        `workspace commands cannot be combined with --save-profile, --resume, --continue, or --diagnostics.\n`
       )
       process.exitCode = 2
     })
     return
   }
   const commandLifecycle = dependencies.workspaceCommandLifecycle ?? dependencies.workspaceLifecycle
-  if (!workspaceCommand.isReleaseCommand(command)) {
-    const result = yield* workspaceCommand.runReadOnlyWorkspaceCommand(commandLifecycle, command, {
+  if (command.kind === 'list') {
+    const result = yield* workspaceCommand.runWorkspaceList(commandLifecycle, {
       repositoryRoot: gitRoot(options.cwd),
     })
     yield* Effect.sync(() => {
@@ -354,18 +288,11 @@ export const runWorkspaceSubcommand = Effect.fnUntraced(function* (
     })
     return
   }
-  const { terminalPreExistingRelease, terminalRelease } = yield* fromPromise(
+  const { terminalRelease } = yield* fromPromise(
     'Cannot load release command module',
     () => import('../subcommands.ts')
   )
-  process.exitCode =
-    command.kind === 'release'
-      ? yield* terminalRelease(workspaceCommand, commandLifecycle, command.taskId)
-      : yield* terminalPreExistingRelease(
-          workspaceCommand,
-          commandLifecycle,
-          yield* gitRoot(options.cwd)
-        )
+  process.exitCode = yield* terminalRelease(workspaceCommand, commandLifecycle, command.taskId)
 })
 
 export const saveProfilePreference = Effect.fnUntraced(function* (input: {

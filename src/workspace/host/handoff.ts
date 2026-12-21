@@ -61,19 +61,13 @@ const switchNotices = (
   const siblings = hadSiblings ? ` ${cancelledSiblingsNotice}` : ''
   const details: SwitchDetails = {
     kind: 'switch',
-    resumed: origin === 'tool-resume' || origin === 'user-resume',
+    resumed: origin === 'tool-resume',
     workspaceId: binding.workspaceId,
     cwd: binding.cwd,
     reason: handoff.reason,
     ...(handoff.head === undefined ? {} : { head: handoff.head }),
     ...(artifacts?.ok === true ? { artifactsPath: artifacts.path } : {}),
   }
-  if (origin === 'user-resume')
-    return {
-      details,
-      model: `The user chose /workspace resume. ${handoff.reason}. ${current}`,
-      unqueued: SUBMIT_NEW_PROMPT,
-    }
   if (origin === 'tool-artifacts')
     return {
       details,
@@ -198,9 +192,7 @@ export const makeHostHandoff = (state: HostState, deps: HostHandoffDeps): HostHa
           display: true,
           details: notices.details,
         },
-        transition.origin === 'user-resume'
-          ? { triggerTurn: false }
-          : { triggerTurn: true, deliverAs: 'followUp' }
+        { triggerTurn: true, deliverAs: 'followUp' }
       )
     } catch (error) {
       process.stderr.write(

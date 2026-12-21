@@ -1,29 +1,19 @@
 import { realpathSync } from 'node:fs'
 import { resolve } from 'node:path'
-import * as Clock from 'effect/Clock'
 import * as Effect from 'effect/Effect'
 import type * as Scope from 'effect/Scope'
 import type {
   EditOperations,
   ExtensionAPI,
-  ExtensionCommandContext,
   SessionManager,
   ToolCallEventResult,
   WriteOperations,
 } from '@earendil-works/pi-coding-agent'
-import { verbCompletions } from '../core/command-completions.ts'
 import { errorText } from '../core/error-text.ts'
 import { resolveIdentityGit } from '../core/git-env.ts'
 import { PI_VIRTUAL_MODEL_API } from '../core/pi-internals.ts'
 import { defaultAuthorityRoot } from './authority-root.ts'
-import type { ResumeCandidate, WorkspaceCommandError } from './command.ts'
-import {
-  WorkspaceError,
-  type RepositoryRoot,
-  type WorkspaceAttachment,
-  type WorkspaceBinding,
-  type WorkspaceId,
-} from './domain.ts'
+import { WorkspaceError, type RepositoryRoot } from './domain.ts'
 import { classifyWriteDestination, decodeWriteOperand, isWithin, type WriteScope } from './paths.ts'
 import {
   isFastPassToolEffect,
@@ -36,15 +26,11 @@ import { preserveCacheAcrossWorkspaceSwitch } from './host/cache-preserving-swit
 import { makeHostHandoff } from './host/handoff.ts'
 import { makeHostRuntime } from './host/runtime.ts'
 import {
-  CONVERSATION_NOT_SWITCHED,
-  display,
   makeHostState,
   notify,
-  piCall,
   type WorkspaceHost,
   type WorkspaceHostOptions,
 } from './host/state.ts'
-import { notDoneWhileBlocked } from './model-text.ts'
 import { makeNativeWrites } from './native-write.ts'
 import { makeWorkspaceShell } from './shell.ts'
 import { makeWorkspaceTool } from './tool.ts'
@@ -59,16 +45,8 @@ export {
   type WorkspaceHostOptions,
 } from './host/state.ts'
 
-const alreadyWorksFor = (taskId: WorkspaceId, binding: WorkspaceBinding): string =>
-  `This conversation already works for task ${taskId} in ${binding.cwd}.`
-
 const isAllowedWhileBlocked = (command: string): boolean =>
-  command === '/workspace' ||
-  command === '/workspace list' ||
-  command.startsWith('/workspace inspect ') ||
-  command.startsWith('/workspace check ') ||
-  command === '/quit' ||
-  command === '/exit'
+  command === '/quit' || command === '/exit'
 
 export const makeWorkspaceHost = Effect.fnUntraced(function* (
   options: WorkspaceHostOptions
@@ -96,133 +74,6 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     stopShell: shell.stop,
     settleAllPendingShells: pendingShells.settleAll,
   })
-
-  const resumeChoice = Effect.fnUntraced(function* (
-    taskId: WorkspaceId | undefined,
-    binding: WorkspaceBinding,
-    context: ExtensionCommandContext
-  ): Effect.fn.Return<ResumeCandidate | string | undefined, WorkspaceError> {
-    const { notResumableText, resumableRowText, resumableWorkspaces } = yield* state.loadCommand
-    let candidates: readonly ResumeCandidate[]
-    if (taskId === undefined) {
-      if (!context.hasUI)
-        return 'The list of paused work needs an interactive session; name the task instead: /workspace resume <task-id>.'
-      const root = yield* state.repositoryRoot.resolve(context.cwd)
-      if (root === undefined) return '/workspace resume requires a Git repository.'
-      const views = yield* state.authority.inspect({ cwd: root })
-      candidates = resumableWorkspaces(views)
-      if (candidates.length === 0) return notResumableText({ repositoryRoot: root }, views)
-    } else {
-      const views = yield* state.authority.inspect({ taskId })
-      candidates = resumableWorkspaces(views)
-      const [only] = candidates
-      if (only === undefined)
-        return binding.taskId === taskId
-          ? alreadyWorksFor(taskId, binding)
-          : notResumableText({ taskId }, views)
-      if (candidates.length === 1) return only
-      if (!context.hasUI)
-        return `Task ${taskId} retains several checkouts; choosing one needs an interactive session.`
-    }
-    const now = yield* Clock.currentTimeMillis
-    const rows = candidates.map(candidate => resumableRowText(candidate, now))
-    const choice = yield* piCall(() => context.ui.select('Resume paused work in:', rows))
-    return choice === undefined ? undefined : candidates[rows.indexOf(choice)]
-  })
-
-  const resumeRefusal = (
-    context: ExtensionCommandContext,
-    source: WorkspaceAttachment
-  ): string | undefined => {
-    const cause = state.blockCause(source)
-    if (cause !== undefined) return notDoneWhileBlocked(cause, CONVERSATION_NOT_SWITCHED)
-    if (!context.isIdle())
-      return 'A turn is still running, so the conversation was not switched; run /workspace resume again once it ends.'
-    return undefined
-  }
-
-  const resumeCommand = Effect.fnUntraced(function* (
-    api: ExtensionAPI,
-    args: readonly string[],
-    context: ExtensionCommandContext
-  ): Effect.fn.Return<void, WorkspaceCommandError> {
-    const { idRef, resolveTaskId, WorkspaceCommandError: CommandError } = yield* state.loadCommand
-    const say = (text: string): void => display(api, context, { text })
-    if (args.length > 1)
-      return yield* new CommandError({
-        message: 'Usage: /workspace resume [task-id]',
-        exitCode: 2,
-      })
-    const rawTaskRef = args[0] === undefined ? undefined : yield* idRef(args[0], 'Task')
-    const attachment = state.activeAttachment
-    const busy = resumeRefusal(context, attachment)
-    if (busy !== undefined) return say(busy)
-    const requested = yield* Effect.gen(function* () {
-      const taskId =
-        rawTaskRef === undefined ? undefined : yield* resolveTaskId(state.authority, rawTaskRef)
-      const chosen = yield* resumeChoice(taskId, attachment.binding, context)
-      if (chosen === undefined) return undefined
-      const late = resumeRefusal(context, attachment)
-      if (late !== undefined) return late
-      if (typeof chosen === 'string') return chosen
-      const { binding } = attachment
-      if (
-        chosen.view.workspaceId === binding.workspaceId &&
-        chosen.selection.taskId === binding.taskId
-      )
-        return alreadyWorksFor(chosen.selection.taskId, binding)
-      const request = handoff.requestHandoff(
-        yield* attachment.select(chosen.selection),
-        'user-resume',
-        context,
-        true,
-        attachment
-      )
-      return request === 'requested'
-        ? undefined
-        : notDoneWhileBlocked(request, CONVERSATION_NOT_SWITCHED)
-    }).pipe(
-      Effect.catch(error => Effect.succeed(`The conversation was not switched: ${error.message}`))
-    )
-    if (requested !== undefined) say(requested)
-  })
-
-  const workspaceCommand = Effect.fnUntraced(
-    function* (api: ExtensionAPI, args: string, context: ExtensionCommandContext) {
-      const tokens = args.trim() ? args.trim().split(/\s+/) : []
-      if (tokens[0] === 'resume') return yield* resumeCommand(api, tokens.slice(1), context)
-      const {
-        isReleaseCommand,
-        parseWorkspaceCommand,
-        releaseRedirect,
-        runReadOnlyWorkspaceCommand,
-      } = yield* state.loadCommand
-      const command = yield* parseWorkspaceCommand(tokens)
-      if (isReleaseCommand(command)) {
-        display(api, context, {
-          text: releaseRedirect(command),
-        })
-        return
-      }
-      const { binding } = state.activeAttachment
-      const result = yield* runReadOnlyWorkspaceCommand(Effect.succeed(state.authority), command, {
-        repositoryRoot: state.repositoryRoot.resolve(context.cwd),
-        current: {
-          workspaceId: binding.workspaceId,
-          ...(binding.taskId === undefined ? {} : { taskId: binding.taskId }),
-          effectiveCwd: context.cwd,
-          conversation: binding.conversation,
-        },
-      })
-      display(api, context, result)
-    },
-    (effect, api, _args, context) =>
-      effect.pipe(
-        Effect.catchTag('WorkspaceCommandError', error =>
-          Effect.sync(() => display(api, context, { text: error.message }))
-        )
-      )
-  )
 
   return {
     get attachment() {
@@ -329,37 +180,6 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
           )
         )
       )
-
-      api.registerCommand('workspace', {
-        description: 'Show checkouts, or resume, inspect or check a task',
-        getArgumentCompletions: verbCompletions([
-          {
-            verb: 'list',
-            description: "This repository's tasks and where this conversation works (default)",
-          },
-          {
-            verb: 'resume',
-            arguments: '[task-id]',
-            description: 'Continue paused work here: its files and task, not its old chat',
-          },
-          {
-            verb: 'inspect',
-            arguments: '<task-id>',
-            description: "A task's checkouts and next safe action",
-          },
-          {
-            verb: 'check',
-            arguments: '<task-id>',
-            description: 'Whether a task is finished: destination branch, blockers and evidence',
-          },
-          {
-            verb: 'release',
-            arguments: '<task-id>',
-            description: "Show the terminal command that discards a task's checkouts",
-          },
-        ]),
-        handler: (args, context) => state.runPromise(workspaceCommand(api, args, context)),
-      })
 
       api.registerTool(
         makeWorkspaceTool({

@@ -1,14 +1,5 @@
-import {
-  agentNextText,
-  checkoutUseStage,
-  describedHead,
-  pendingOperationText,
-  verdictLabel,
-  type WorkspaceReport,
-} from './labels.ts'
-import type { WorkspaceAssessment, WorkspaceHead, WorkspaceId, WorkspaceView } from './domain.ts'
+import type { WorkspaceHead, WorkspaceId } from './domain.ts'
 
-export const WORKSPACE_MESSAGE = 'dev/workspace'
 export const HANDOFF_MESSAGE = 'dev/workspace-switch'
 export const REFUSAL_ENTRY = 'dev/workspace-refusal'
 
@@ -59,7 +50,7 @@ const BLOCKED_CONVERSATION: Record<BlockedConversation, BlockedConversationText>
   changed: {
     fact: 'this conversation changed sessions or checkouts meanwhile',
     next: 'check where it works now before retrying',
-    userNext: 'Run /workspace resume again to choose from where it is now.',
+    userNext: 'Try again from where it is now.',
   },
 }
 
@@ -101,89 +92,4 @@ export interface SwitchDetails {
   readonly reason: string
   readonly head?: WorkspaceHead
   readonly artifactsPath?: string
-}
-
-type ModelObject = Record<string, unknown>
-
-const present = (entries: readonly (readonly [string, unknown])[]): ModelObject =>
-  Object.fromEntries(entries.filter(([, value]) => value !== undefined))
-
-const nonEmpty = <A>(items: readonly A[]): readonly A[] | undefined =>
-  items.length === 0 ? undefined : items
-
-const viewObject = (view: WorkspaceView): ModelObject =>
-  present([
-    ['taskId', view.taskId],
-    ['workspaceId', view.workspaceId],
-    ['path', view.path],
-    ['head', describedHead(view.head)],
-    ['origin', view.origin],
-    ['result', view.outcome],
-    ['reason', view.reason],
-    ['next', agentNextText(view.nextAction)],
-    ['directoryMissing', view.directoryMissing === true ? true : undefined],
-    [
-      'uses',
-      nonEmpty(
-        view.uses.map(use =>
-          present([
-            ['access', use.access],
-            ['stage', checkoutUseStage(use.stage)],
-            ['run', use.execution?.attemptId],
-          ])
-        )
-      ),
-    ],
-    ['pending', nonEmpty(view.pending.map(pendingOperationText))],
-  ])
-
-const assessmentObject = ({ completion, ...assessment }: WorkspaceAssessment): ModelObject =>
-  present([
-    ['workspaceId', assessment.workspaceId],
-    ['path', assessment.path],
-    ['origin', assessment.origin],
-    ['role', completion.role],
-    ['verdict', verdictLabel(completion)],
-    ['reason', completion.reason],
-    ['target', assessment.target.description],
-    ['reasons', nonEmpty(assessment.reasons)],
-    ['evidence', assessment.evidence?.verdict],
-    ['inventory', assessment.inventory],
-    ['remaining', nonEmpty(assessment.residual)],
-    ['next', nonEmpty(assessment.nextActions.map(agentNextText))],
-  ])
-
-export const reportText = (report: WorkspaceReport): string => {
-  switch (report.kind) {
-    case 'list':
-      return JSON.stringify(
-        present([
-          ['repository', report.repositoryRoot],
-          [
-            'current',
-            report.current === undefined
-              ? undefined
-              : {
-                  workspaceId: report.current.workspaceId,
-                  cwd: report.current.effectiveCwd,
-                },
-          ],
-          ['artifacts', report.artifacts],
-          ['checkouts', report.views.map(viewObject)],
-        ])
-      )
-    case 'inspect':
-      return JSON.stringify(
-        present([
-          ['taskId', report.taskId],
-          ['artifacts', report.artifacts],
-          ['checkouts', report.views.map(viewObject)],
-        ])
-      )
-    case 'check':
-      return `Read-only check. Dev checks again before cleanup.\n${JSON.stringify({
-        taskId: report.taskId,
-        checkouts: report.assessments.map(assessmentObject),
-      })}`
-  }
 }

@@ -78,7 +78,10 @@ export const assessWorkspace = (input: {
     return {
       outcome: 'review-required',
       reason: withBlockers(MISSING_REASON),
-      nextAction: releaseNext(taskId),
+      nextAction:
+        taskId === undefined
+          ? instruction('Quit dev in this repository to forget the missing checkout.')
+          : releaseNext(taskId),
     }
   if (input.identityReason !== undefined || input.unresolved)
     return {
@@ -95,7 +98,12 @@ export const assessWorkspace = (input: {
     return {
       outcome: 'blocked',
       reason: [...(operation === undefined ? [] : [operation]), ...blockers].join(' '),
-      nextAction: releaseNext(taskId, 'Do not write here or retry those operations.'),
+      nextAction:
+        taskId === undefined
+          ? instruction(
+              'Do not write here or retry those operations. Once nothing ended sessions started still works here, quit dev in this repository to clear their records.'
+            )
+          : releaseNext(taskId, 'Do not write here or retry those operations.'),
     }
   if (input.live)
     return {

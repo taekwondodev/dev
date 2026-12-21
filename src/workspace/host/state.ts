@@ -25,7 +25,6 @@ import type {
   WriteOperations,
 } from '@earendil-works/pi-coding-agent'
 import { errorText, hasErrorCode } from '../../core/error-text.ts'
-import type { WorkspaceCommandResult } from '../command.ts'
 import {
   RepositoryRoot,
   WorkspaceError,
@@ -42,8 +41,6 @@ import {
   blockedAccess,
   notDoneWhileBlocked,
   REFUSAL_ENTRY,
-  reportText,
-  WORKSPACE_MESSAGE,
   type BlockedConversation,
   type RefusalDetails,
   type SwitchRequest,
@@ -113,10 +110,8 @@ export type TransitionOrigin =
   | 'tool-isolate'
   | 'tool-artifacts'
   | 'user-bash'
-  | 'user-resume'
 
-export const startsWithoutTurn = (origin: TransitionOrigin): boolean =>
-  origin === 'user-bash' || origin === 'user-resume'
+export const startsWithoutTurn = (origin: TransitionOrigin): boolean => origin === 'user-bash'
 
 export type ArtifactsOutcome =
   | { readonly ok: true; readonly path: string }
@@ -189,7 +184,6 @@ export interface ConversationIdentity {
 
 export const NO_SESSION_FILE = 'Dev needs a saved Pi session file for this conversation'
 export const SESSION_NOT_REPLACED = 'the session was not replaced'
-export const CONVERSATION_NOT_SWITCHED = 'the conversation was not switched'
 
 export const hostFailure = (message: string): WorkspaceHostError =>
   new WorkspaceHostError({ message })
@@ -268,26 +262,6 @@ export const notify = (
 ): void => {
   if (context?.hasUI) context.ui.notify(message, level)
   else process.stderr.write(`${message}\n`)
-}
-
-export const display = (
-  api: ExtensionAPI,
-  context: ExtensionContext,
-  { text, report }: Pick<WorkspaceCommandResult, 'text' | 'report'>
-): void => {
-  if (context.hasUI) {
-    api.sendMessage(
-      {
-        customType: WORKSPACE_MESSAGE,
-        content: report === undefined ? text : reportText(report),
-        display: true,
-        ...(report === undefined ? {} : { details: report }),
-      },
-      { triggerTurn: false }
-    )
-  } else {
-    process.stderr.write(`${text}\n`)
-  }
 }
 
 const handoffTurnEndNotice = (handoff: WorkspaceHandoff): string =>

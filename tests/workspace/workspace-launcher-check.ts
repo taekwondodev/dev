@@ -2,7 +2,7 @@ import { FIXTURE_MANIFEST, writeProfileFixture } from '../profile-fixture.ts'
 import { MANIFEST_FILE } from '../../src/launcher/profiles.ts'
 import assert from 'node:assert/strict'
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process'
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import {
   chmodSync,
   copyFileSync,
@@ -13,7 +13,6 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
-  renameSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -43,7 +42,7 @@ import {
   loadPiProjectTrustResolver,
 } from '../../src/core/pi-internals.ts'
 import { PiError } from '../../src/core/pi-runtime.ts'
-import { runReadOnlyWorkspaceCommand } from '../../src/workspace/command.ts'
+import { runWorkspaceList } from '../../src/workspace/command.ts'
 import { makeWorkspaceLifecycle } from '../../src/workspace/lifecycle.ts'
 import { acquireMaintenance, acquireRuntime } from '../../src/workspace/runtime-coordination.ts'
 import { loadInstalledPi, makeClaims } from './workspace-check-support.ts'
@@ -390,7 +389,7 @@ try {
       DEV_PROFILES: profiles.root,
       ...env,
     }
-    if ('DEV_PI_RELEASE' in env || args.includes('--probe-runtime'))
+    if ('DEV_PI_RELEASE' in env || env.DEV_PROBE_RUNTIME === '1')
       return runLauncherFresh(args, mergedEnv)
     return new Promise<{ code: number | null; stdout: string; stderr: string }>(resolveRun => {
       const id = ++nextPersistentId
@@ -433,16 +432,8 @@ try {
       mkdirSync(join(outside, 'plain'), { recursive: true })
       const nonGitData = join(sandbox, 'outside-git-data')
       const probe = await runLauncher(
-        [
-          '--probe-runtime',
-          '--cwd',
-          outside,
-          '--data-home',
-          nonGitData,
-          '--profile',
-          profiles.defaultProfile,
-        ],
-        { REPORT_OPEN: '1' }
+        ['--cwd', outside, '--data-home', nonGitData, '--profile', profiles.defaultProfile],
+        { REPORT_OPEN: '1', DEV_PROBE_RUNTIME: '1' }
       )
       assert.equal(probe.code, 0, probe.stderr)
       assert.ok(probe.stdout.includes('runtime probe: ok'), probe.stdout)
@@ -482,61 +473,20 @@ try {
       )
 
       const continued = await runLauncher(
-        ['--probe-runtime', '--continue', '--cwd', outside, '--data-home', nonGitData],
-        { REPORT_OPEN: '1' }
+        ['--continue', '--cwd', outside, '--data-home', nonGitData],
+        { REPORT_OPEN: '1', DEV_PROBE_RUNTIME: '1' }
       )
       assert.equal(continued.code, 0, continued.stderr)
       assert.ok(continued.stdout.includes('runtime probe: ok'), continued.stdout)
       assert.ok(!continued.stderr.includes('authority opened'), continued.stderr)
 
       const resumed = await runLauncher(
-        [
-          '--probe-runtime',
-          '--cwd',
-          repo,
-          '--resume',
-          savedNonGitSession,
-          '--data-home',
-          nonGitData,
-        ],
-        { REPORT_OPEN: '1' }
+        ['--cwd', repo, '--resume', savedNonGitSession, '--data-home', nonGitData],
+        { REPORT_OPEN: '1', DEV_PROBE_RUNTIME: '1' }
       )
       assert.equal(resumed.code, 0, resumed.stderr)
       assert.ok(resumed.stdout.includes('runtime probe: ok'), resumed.stdout)
       assert.ok(!resumed.stderr.includes('authority opened'), resumed.stderr)
-
-      const unusedTaskData = join(sandbox, 'outside-git-task-data')
-      const taskOutside = await runLauncher(
-        [
-          '--task',
-          '00000000-0000-4000-8000-000000000001',
-          '--cwd',
-          outside,
-          '--data-home',
-          unusedTaskData,
-        ],
-        { REPORT_OPEN: '1' }
-      )
-      assert.equal(taskOutside.code, 1, taskOutside.stderr)
-      assert.match(taskOutside.stderr, /is not a Git repository and contains none/)
-      assert.ok(!taskOutside.stderr.includes('authority opened'), taskOutside.stderr)
-      assert.ok(!existsSync(unusedTaskData), 'the data home was not created')
-
-      const taskParentOfRepos = await runLauncher(
-        [
-          '--task',
-          '00000000-0000-4000-8000-000000000001',
-          '--cwd',
-          sandbox,
-          '--data-home',
-          unusedTaskData,
-        ],
-        { REPORT_OPEN: '1' }
-      )
-      assert.equal(taskParentOfRepos.code, 1, taskParentOfRepos.stderr)
-      assert.match(taskParentOfRepos.stderr, /is not a Git repository\. Run dev inside/)
-      assert.ok(!taskParentOfRepos.stderr.includes('contains none'), taskParentOfRepos.stderr)
-      assert.ok(!taskParentOfRepos.stderr.includes('authority opened'), taskParentOfRepos.stderr)
     }
   )
   await claim(
@@ -644,21 +594,17 @@ try {
   )
 
   await claim(
-    'dev --probe-runtime builds its Pi runtime on the binding the workspace host prepares and commits, exits 0 with Pi state only under a disposable HOME, and loads a profile skill from the installation profiles into the catalog',
+    'DEV_PROBE_RUNTIME=1 builds its Pi runtime on the binding the workspace host prepares and commits, exits 0 with Pi state only under a disposable HOME, and loads a profile skill from the installation profiles into the catalog',
     async () => {
       const probeHome = join(sandbox, 'probe-home')
       mkdirSync(join(probeHome, '.agents', 'skills'), { recursive: true })
-      const probeEnv = { HOME: probeHome, LAUNCHER_CHECK_ROOT: join(sandbox, 'probe-authority') }
+      const probeEnv = {
+        HOME: probeHome,
+        LAUNCHER_CHECK_ROOT: join(sandbox, 'probe-authority'),
+        DEV_PROBE_RUNTIME: '1',
+      }
       const probed = await runLauncher(
-        [
-          '--probe-runtime',
-          '--cwd',
-          repo,
-          '--data-home',
-          dataHome,
-          '--profile',
-          profiles.defaultProfile,
-        ],
+        ['--cwd', repo, '--data-home', dataHome, '--profile', profiles.defaultProfile],
         { ...probeEnv, REPORT_OPEN: '1' }
       )
       assert.equal(probed.code, 0, probed.stderr)
@@ -668,15 +614,7 @@ try {
       assert.match(probed.stdout, /^skills loaded: 0$/m)
       assert.ok(existsSync(join(probeHome, '.pi', 'agent')), 'Pi kept its state in the probe HOME')
       const stacked = await runLauncher(
-        [
-          '--probe-runtime',
-          '--cwd',
-          repo,
-          '--data-home',
-          dataHome,
-          '--profile',
-          profiles.skillProfile,
-        ],
+        ['--cwd', repo, '--data-home', dataHome, '--profile', profiles.skillProfile],
         probeEnv
       )
       assert.equal(stacked.code, 0, stacked.stderr)
@@ -689,7 +627,7 @@ try {
   )
 
   await claim(
-    'dev --probe-runtime gives the lead project skills over profile skills, profile skills over ~/.agents/skills and ~/.agents/skills over Pi package skills, keeping one skill per name',
+    'DEV_PROBE_RUNTIME=1 gives the lead project skills over profile skills, profile skills over ~/.agents/skills and ~/.agents/skills over Pi package skills, keeping one skill per name',
     async () => {
       const home = join(sandbox, 'precedence-home')
       const project = join(sandbox, 'precedence-repo')
@@ -719,17 +657,10 @@ try {
         `${JSON.stringify({ packages: [packageRoot] })}\n`
       )
       const probed = await runLauncher(
-        [
-          '--probe-runtime',
-          '--cwd',
-          project,
-          '--data-home',
-          dataHome,
-          '--profile',
-          stack.skillProfile,
-        ],
+        ['--cwd', project, '--data-home', dataHome, '--profile', stack.skillProfile],
         {
           DEV_PROFILES: stack.root,
+          DEV_PROBE_RUNTIME: '1',
           HOME: home,
           LAUNCHER_CHECK_ROOT: join(sandbox, 'probe-authority'),
         }
@@ -756,16 +687,12 @@ try {
       const linked = join(sandbox, 'repo-link')
       symlinkSync(repo, linked)
       const probed = await runLauncher(
-        [
-          '--probe-runtime',
-          '--cwd',
-          linked,
-          '--data-home',
-          dataHome,
-          '--profile',
-          profiles.defaultProfile,
-        ],
-        { HOME: join(sandbox, 'probe-home'), LAUNCHER_CHECK_ROOT: join(sandbox, 'probe-authority') }
+        ['--cwd', linked, '--data-home', dataHome, '--profile', profiles.defaultProfile],
+        {
+          DEV_PROBE_RUNTIME: '1',
+          HOME: join(sandbox, 'probe-home'),
+          LAUNCHER_CHECK_ROOT: join(sandbox, 'probe-authority'),
+        }
       )
       assert.equal(probed.code, 0, probed.stderr)
       assert.match(probed.stdout, /^runtime probe: ok$/m)
@@ -842,7 +769,7 @@ try {
   )
 
   await claim(
-    'dev workspace and dev workspace inspect <task-id> against an authority that does not exist yet report no records, exit 0 and create neither the root nor its parent',
+    'dev workspace against an authority that does not exist yet reports no records, exits 0 and creates neither the root nor its parent',
     async () => {
       const emptyList = await readOnly(absentRoot, ['--cwd', repo, 'workspace'])
       assert.equal(emptyList.code, 0, emptyList.stderr)
@@ -850,10 +777,6 @@ try {
         emptyList.stdout,
         `Checkout list for repository ${repo}:\nNo checkout records were found.\n`
       )
-      const absentTask = randomUUID()
-      const emptyInspect = await readOnly(absentRoot, ['workspace', 'inspect', absentTask])
-      assert.equal(emptyInspect.code, 0, emptyInspect.stderr)
-      assert.equal(emptyInspect.stdout, `No checkout records exist for exact task ${absentTask}.\n`)
       assert.ok(
         !existsSync(absentParent),
         'reading an authority that does not exist provisions nothing'
@@ -861,64 +784,8 @@ try {
     }
   )
 
-  const inspectTask = async (cwd: string, grant: typeof secondGrant, repository: string) => {
-    const found = await readOnly(inspectRoot, ['--cwd', cwd, 'workspace', 'inspect', grant.taskId])
-    assert.equal(found.code, 0, found.stderr)
-    const lines = found.stdout.split('\n')
-    assert.equal(
-      lines[0],
-      `Checkout records for exact task ${grant.taskId}: task ${grant.taskId} — checkout ${grant.workspaceId}`
-    )
-    assert.deepEqual(
-      lines.filter(line => line.startsWith('  repository: ')),
-      [`  repository: ${grant.repositoryId}`],
-      'only the exact task is reported'
-    )
-    assert.deepEqual(
-      lines.filter(line => line.startsWith('  path: ')),
-      [`  path: ${repository}`]
-    )
-  }
   await claim(
-    'dev workspace inspect <task-id> finds exactly that task in whichever of two repositories holds it, from a non-Git or another repository launch directory, and a task ID differing in one character finds nothing',
-    async () => {
-      await inspectTask(notGit, secondGrant, secondRepo)
-      await inspectTask(secondRepo, firstGrant, repo)
-      const nearMiss = `${secondGrant.taskId.slice(0, -1)}${secondGrant.taskId.endsWith('0') ? '1' : '0'}`
-      const missed = await readOnly(inspectRoot, ['workspace', 'inspect', nearMiss])
-      assert.equal(missed.code, 0, missed.stderr)
-      assert.equal(missed.stdout, `No checkout records exist for exact task ${nearMiss}.\n`)
-
-      const prefixed = await readOnly(inspectRoot, [
-        '--cwd',
-        notGit,
-        'workspace',
-        'inspect',
-        secondGrant.taskId.slice(0, 8),
-      ])
-      assert.equal(prefixed.code, 0, prefixed.stderr)
-      assert.ok(prefixed.stdout.includes(secondGrant.taskId), prefixed.stdout)
-
-      const tooShort = await readOnly(inspectRoot, ['workspace', 'inspect', 'abc12'])
-      assert.equal(tooShort.code, 2, tooShort.stderr)
-      assert.match(tooShort.stderr, /at least 6 hex characters/)
-    }
-  )
-  await claim(
-    'dev workspace inspect with a malformed task ID is a usage error: exit 2 naming the bad argument, before the authority is asked',
-    async () => {
-      const malformed = await readOnly(inspectRoot, ['workspace', 'inspect', 'not-a-task-id'], {
-        REPORT_OPEN: '1',
-      })
-      assert.equal(malformed.code, 2, malformed.stderr)
-      assert.ok(!malformed.stderr.includes('authority opened'), malformed.stderr)
-      assert.match(malformed.stderr, /Task must be an ID or at least 6 hex characters/)
-      assert.ok(malformed.stderr.includes('not-a-task-id'), malformed.stderr)
-    }
-  )
-
-  await claim(
-    'dev workspace list and inspect <task-id> report a corrupt catalog with exit 1 and no listing, leave every authority file byte-identical, and after repair the same records answer again, so nothing was reinitialized',
+    'dev workspace list reports a corrupt catalog with exit 1 and no listing, leaves every authority file byte-identical, and after repair the same records answer again, so nothing was reinitialized',
     async () => {
       const catalogPath = join(inspectRoot, 'authority.sqlite')
       const setCatalogPayload = (payload: string) => {
@@ -939,49 +806,43 @@ try {
       }
       const intactPayload = setCatalogPayload('[]')
       const damaged = authorityFiles(inspectRoot)
-      for (const args of [
-        ['--cwd', secondRepo, 'workspace', 'list'],
-        ['--cwd', notGit, 'workspace', 'inspect', secondGrant.taskId],
-      ]) {
-        const reported = await readOnly(inspectRoot, args)
-        assert.equal(reported.code, 1, `${args.join(' ')}: ${reported.stderr}`)
-        assert.equal(reported.stdout, '', 'a damaged authority is not presented as a listing')
-        assert.match(reported.stderr, /^Checkout inspection failed: Corrupt (?:saved )?repository/)
-      }
+      const reported = await readOnly(inspectRoot, ['--cwd', secondRepo, 'workspace', 'list'])
+      assert.equal(reported.code, 1, reported.stderr)
+      assert.equal(reported.stdout, '', 'a damaged authority is not presented as a listing')
+      assert.match(reported.stderr, /^Checkout inspection failed: Corrupt (?:saved )?repository/)
       assert.deepEqual(
         authorityFiles(inspectRoot),
         damaged,
         'the damaged authority is left as found'
       )
       setCatalogPayload(intactPayload)
-      await inspectTask(notGit, secondGrant, secondRepo)
+      const repaired = await readOnly(inspectRoot, ['--cwd', secondRepo, 'workspace', 'list'])
+      assert.equal(repaired.code, 0, repaired.stderr)
+      assert.ok(repaired.stdout.includes(secondGrant.taskId), repaired.stdout)
     }
   )
 
   await claim(
-    'dev workspace check <task-id> returns the role, destination branch and cleanup verdict with exit 0 even though it names blockers, a malformed task ID is a usage error, no unattended release flag exists and resume is no terminal command',
+    'dev workspace exposes only list and release <task-id>, rejecting removed subcommands, malformed IDs, and unattended release flags with exit 2',
     async () => {
-      const checked = await readOnly(inspectRoot, [
-        '--cwd',
-        notGit,
-        'workspace',
-        'check',
-        firstGrant.taskId,
-      ])
-      assert.equal(checked.code, 0, checked.stderr)
-      assert.ok(
-        checked.stdout.includes(firstGrant.taskId) &&
-          checked.stdout.includes(firstGrant.workspaceId),
-        checked.stdout
-      )
-      assert.ok(
-        checked.stdout.includes('role: pre-existing checkout') &&
-          checked.stdout.includes('verdict: finished (clean-checkout)'),
-        checked.stdout
-      )
-      const malformed = await readOnly(inspectRoot, ['workspace', 'check', 'not-a-task'])
+      for (const removed of [
+        ['workspace', 'inspect', firstGrant.taskId],
+        ['workspace', 'check', firstGrant.taskId],
+        ['workspace', 'resume', firstGrant.taskId],
+      ]) {
+        const refused = await readOnly(inspectRoot, removed)
+        assert.equal(refused.code, 2, refused.stderr)
+        assert.ok(refused.stderr.includes('Unknown workspace command'), refused.stderr)
+      }
+      const preExisting = await readOnly(inspectRoot, ['workspace', 'release', 'pre-existing'])
+      assert.equal(preExisting.code, 2, preExisting.stderr)
+      assert.match(preExisting.stderr, /Task must be an ID or at least 6 hex characters/)
+      const malformed = await readOnly(inspectRoot, ['workspace', 'release', 'not-a-task-id'], {
+        REPORT_OPEN: '1',
+      })
       assert.equal(malformed.code, 2, malformed.stderr)
-      assert.ok(malformed.stderr.includes('not-a-task'), malformed.stderr)
+      assert.ok(!malformed.stderr.includes('authority opened'), malformed.stderr)
+      assert.ok(malformed.stderr.includes('not-a-task-id'), malformed.stderr)
       const unattended = await readOnly(inspectRoot, [
         'workspace',
         'release',
@@ -990,68 +851,6 @@ try {
       ])
       assert.equal(unattended.code, 2, unattended.stderr)
       assert.ok(unattended.stderr.includes('workspace release <task-id>'), unattended.stderr)
-      const resume = await readOnly(inspectRoot, ['workspace', 'resume', firstGrant.taskId])
-      assert.equal(resume.code, 2, resume.stderr)
-      assert.ok(
-        resume.stderr.includes('Unknown workspace command "resume"'),
-        'resume left the terminal surface'
-      )
-    }
-  )
-  await claim(
-    'dev workspace check <task-id> prints a checkout switch that may be unfinished next to an identity it cannot verify, with the switch ID and the advice not to retry it',
-    async () => {
-      const switchRoot = join(sandbox, 'switch-authority')
-      const target = join(sandbox, 'switch-target')
-      const origin = join(sandbox, 'switch-origin')
-      for (const path of [target, origin]) {
-        mkdirSync(path)
-        initRepository(path)
-      }
-      const switchAuthority = await openLifecycle({ root: switchRoot })
-      try {
-        const conversationOf = (sessionId: string) => ({
-          sessionId,
-          sessionFile: join(sandbox, `${sessionId}.jsonl`),
-          dataHome,
-        })
-        const owner = await switchAuthority.attach({
-          conversation: conversationOf('switch-owner'),
-          cwd: target,
-        })
-        const written = await owner.authorize({ kind: 'write' })
-        await owner.close()
-        if (written.kind !== 'ready' || written.grant.taskId === undefined)
-          throw new Error('The fixture could not reserve a task in the target checkout')
-        const { taskId, workspaceId } = written.grant
-        const mover = await switchAuthority.attach({
-          conversation: conversationOf('switch-mover'),
-          cwd: origin,
-        })
-        const handoff = await mover.select({ taskId, workspaceId })
-        let checked: Awaited<ReturnType<typeof readOnly>> | undefined
-        await mover.handoff(handoff, async () => {
-          renameSync(join(target, '.git'), join(target, '.git-away'))
-          try {
-            checked = await readOnly(switchRoot, ['--cwd', notGit, 'workspace', 'check', taskId])
-          } finally {
-            renameSync(join(target, '.git-away'), join(target, '.git'))
-          }
-          return 'cancelled'
-        })
-        await mover.close()
-        assert.ok(checked !== undefined)
-        assert.equal(checked.code, 0, checked.stderr)
-        for (const expected of [
-          `Cannot verify checkout ${target}`,
-          `Checkout switch ${handoff.operationId} may be unfinished`,
-          'Do not retry it.',
-          'verdict: retained (identity-unverifiable)',
-        ])
-          assert.ok(checked.stdout.includes(expected), `${expected}\n${checked.stdout}`)
-      } finally {
-        await switchAuthority.close()
-      }
     }
   )
   await claim(
@@ -1093,92 +892,7 @@ try {
       )
     }
   )
-  await claim(
-    'dev --task <task-id> binds a new conversation to that task in its workspace path, wherever in the repository it is launched; a task nothing can resume here exits 1 with the reasons; a malformed ID, a missing ID without a terminal and a combination with --resume or --continue are usage errors',
-    async () => {
-      const taskHome = join(sandbox, 'task-home')
-      mkdirSync(join(taskHome, '.agents', 'skills'), { recursive: true })
-      const fixtures = await openLifecycle({ root: inspectRoot })
-      const pausedAllocator = await fixtures.attach({
-        conversation: {
-          sessionId: 'task-allocator',
-          sessionFile: join(sandbox, 'task-allocator.jsonl'),
-          dataHome,
-        },
-        cwd: repo,
-      })
-      const paused = await pausedAllocator.authorize({ kind: 'delegated-write' })
-      if (paused.kind !== 'ready' || paused.grant.taskId === undefined)
-        throw new Error('The fixture could not allocate paused work')
-      await pausedAllocator.close()
-      const { taskId, workspaceId, checkout } = paused.grant
-      const withTask = (args: readonly string[], env: Readonly<Record<string, string>> = {}) =>
-        runLauncher(
-          [...args, '--cwd', repo, '--data-home', dataHome, '--profile', profiles.defaultProfile],
-          { LAUNCHER_CHECK_ROOT: inspectRoot, HOME: taskHome, ...env }
-        )
-      try {
-        const sessionsBefore = pathsUnder(join(dataHome, 'sessions'))
-        const launched = await withTask(['--task', taskId], { STOP_AFTER_ATTACH: '1' })
-        assert.match(launched.stderr, /launcher check stops after attach/)
-        assert.deepEqual(JSON.parse(launched.stdout.trim().split('\n').at(-1) ?? '{}'), {
-          workspaceId,
-          taskId,
-          cwd: checkout,
-        })
-        assert.deepEqual(
-          pathsUnder(join(dataHome, 'sessions')),
-          sessionsBefore,
-          'the launched conversation is new: no earlier history was reopened or written'
-        )
 
-        const elsewhere = await withTask(['--task', secondGrant.taskId])
-        assert.equal(elsewhere.code, 1, elsewhere.stderr)
-        assert.equal(
-          elsewhere.stderr,
-          `No checkout kept for task ${secondGrant.taskId} in the repository at ${repo}.\n`
-        )
-        const holder = await fixtures.attach({
-          conversation: {
-            sessionId: 'task-holder',
-            sessionFile: join(sandbox, 'task-holder.jsonl'),
-            dataHome,
-          },
-          cwd: repo,
-          selection: { taskId, workspaceId },
-        })
-        const held = await holder.authorize({ kind: 'write' })
-        assert.equal(held.kind, 'ready')
-        const inUse = await withTask(['--task', taskId])
-        await holder.close()
-        assert.equal(inUse.code, 1, inUse.stderr)
-        assert.equal(
-          inUse.stderr,
-          `Cannot resume a checkout for task ${taskId} in the repository at ${repo}:\n- task ${taskId} at ${checkout} is active: A session or process is using this checkout. Wait until it is no longer in use.\n`
-        )
-
-        const malformed = await withTask(['--task', 'not-a-task'])
-        assert.equal(malformed.code, 2, malformed.stderr)
-        assert.ok(malformed.stderr.includes('not-a-task'), malformed.stderr)
-        const listed = await withTask(['--task'])
-        assert.equal(listed.code, 2, listed.stderr)
-        assert.match(
-          listed.stderr,
-          /^--task without a task ID lists paused work and needs an interactive terminal/
-        )
-        for (const combined of [['--continue'], ['--resume', sessionFile]]) {
-          const refused = await withTask(['--task', taskId, ...combined])
-          assert.equal(refused.code, 2, refused.stderr)
-          assert.match(
-            refused.stderr,
-            /^--task opens a new conversation in paused work; it cannot be combined with --resume, --continue/
-          )
-        }
-      } finally {
-        await fixtures.close()
-      }
-    }
-  )
   await claim(
     'the bundled Pi build that dev loads exports the names of the package entry that types it',
     async () => {
@@ -1377,14 +1091,12 @@ try {
         !started.stdout.includes(join(bareHome, '.agents', 'skills')),
         'an absent ~/.agents/skills directory is omitted'
       )
-      const probed = await runLauncher(
-        ['--probe-runtime', '--cwd', repo, '--data-home', manifestData],
-        {
-          DEV_PROFILES: root,
-          HOME: bareHome,
-          LAUNCHER_CHECK_ROOT: join(sandbox, 'probe-authority'),
-        }
-      )
+      const probed = await runLauncher(['--cwd', repo, '--data-home', manifestData], {
+        DEV_PROFILES: root,
+        DEV_PROBE_RUNTIME: '1',
+        HOME: bareHome,
+        LAUNCHER_CHECK_ROOT: join(sandbox, 'probe-authority'),
+      })
       assert.equal(probed.code, 0, probed.stderr)
       assert.match(probed.stdout, /^skills loaded: 1$/m)
       assert.ok(probed.stdout.includes(`pkg-skill -> ${pkgSkill}`), probed.stdout)
@@ -1588,6 +1300,8 @@ try {
       )
       for (const [args, named] of [
         [['--unattended'], '--unattended'],
+        [['--probe-runtime'], '--probe-runtime'],
+        [['--task'], '--task'],
         [['stray'], 'stray'],
         [['--cwd', repo, '--profile'], '--profile'],
       ] as const) {
@@ -1767,15 +1481,19 @@ try {
               const workspaceLifecycle = Effect.suspend(() =>
                 makeWorkspaceLifecycle({ root })
               )
+              const prevProbe = process.env.DEV_PROBE_RUNTIME
+              process.env.DEV_PROBE_RUNTIME = '1'
               const exit = await Effect.runPromiseExit(
                 launch(
-                  ['--probe-runtime', '--cwd', item.cwd, '--data-home', item.dataHome, '--profile', ${JSON.stringify(profiles.defaultProfile)}],
+                  ['--cwd', item.cwd, '--data-home', item.dataHome, '--profile', ${JSON.stringify(profiles.defaultProfile)}],
                   {
                     workspaceLifecycle,
                     coordination: { installationPath: ${JSON.stringify(sandbox)}, namespacePath: root },
                   }
                 ).pipe(Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv(process.env))))
               )
+              if (prevProbe === undefined) delete process.env.DEV_PROBE_RUNTIME
+              else process.env.DEV_PROBE_RUNTIME = prevProbe
               if (Exit.isSuccess(exit)) code = Number(process.exitCode ?? 0)
               else {
                 stderr += String(exit.cause) + '\\n'
@@ -2452,7 +2170,7 @@ try {
     }
   )
   await claim(
-    'makeWorkspaceLifecycle runs inspect, check, release and releasePreExisting in-process and rejects symlinked roots',
+    'makeWorkspaceLifecycle runs inspect, check and release in-process and rejects symlinked roots',
     async () => {
       const directRoot = join(sandbox, 'direct-lifecycle-authority')
       const directRepo = join(sandbox, 'direct-lifecycle-repo')
@@ -2470,7 +2188,7 @@ try {
       const directGrant = await writerAttached.authorize({ kind: 'write' })
       assert.equal(directGrant.kind, 'ready')
       assert.ok(directGrant.grant.taskId !== undefined)
-      const { taskId, repositoryId, workspaceId } = directGrant.grant
+      const { taskId, workspaceId } = directGrant.grant
       await writerAttached.close()
       await writerLifecycle.close()
 
@@ -2491,11 +2209,6 @@ try {
         const released = await Effect.runPromise(direct.release({ taskId }))
         assert.equal(released.length, 1)
         assert.equal(released[0]?.outcome, 'released')
-        const cleanedPreExisting = await Effect.runPromise(
-          direct.releasePreExisting({ repositoryId, workspaceIds: [workspaceId] })
-        )
-        assert.equal(cleanedPreExisting.length, 1)
-        assert.equal(cleanedPreExisting[0]?.outcome, 'released')
       } finally {
         await Effect.runPromise(Scope.close(directScope, Exit.void))
       }
@@ -2504,11 +2217,9 @@ try {
       symlinkSync(directRoot, symlinkRoot)
       const symlinkResult = await Effect.runPromise(
         Effect.scoped(
-          runReadOnlyWorkspaceCommand(
-            makeWorkspaceLifecycle({ root: symlinkRoot }),
-            { kind: 'list' },
-            { repositoryRoot: Effect.succeed(directRepo) }
-          )
+          runWorkspaceList(makeWorkspaceLifecycle({ root: symlinkRoot }), {
+            repositoryRoot: Effect.succeed(directRepo),
+          })
         )
       )
       assert.equal(symlinkResult.exitCode, 1)

@@ -63,7 +63,6 @@ const keysOf = (value: unknown, keys: string[] = []): string[] => {
   }
   return keys
 }
-const INSPECTION = 'dev/work-inspection'
 
 const installed = await loadInstalledPi()
 const { claim, passed } = makeClaims()
@@ -106,24 +105,33 @@ const alive = (pid: number): boolean => {
   }
 }
 
-const displayed = async (lead: Lead, command: string) => {
-  await lead.session.prompt(command)
-  const message = lead.customMessages(INSPECTION).at(-1)
-  assert.ok(message !== undefined)
-  const result = decodeStructured(message.details)
-  assert.equal(message.content, workResultText(result))
+const runWork = async (lead: Lead, input: Record<string, unknown>) => {
+  const tool = lead.session.extensionRunner
+    .getAllRegisteredTools()
+    .find(entry => entry.definition.name === 'work')
+  assert.ok(tool !== undefined, 'work tool is registered')
+  const outcome = await tool.definition.execute(
+    'probe',
+    input,
+    undefined,
+    undefined,
+    lead.session.extensionRunner.createToolContext('probe', undefined)
+  )
+  const result = decodeStructured(outcome.details)
+  const first = outcome.content[0]
+  assert.equal(first?.type === 'text' ? first.text : undefined, workResultText(result))
   return result
 }
 
-const listing = async (lead: Lead, command = '/work') => {
-  const { kind, runs } = await displayed(lead, command)
+const listing = async (lead: Lead) => {
+  const { kind, runs } = await runWork(lead, { action: 'list' })
   assert.equal(kind, 'runs')
   assert.ok(runs !== undefined)
   return runs
 }
 
 const pidOf = async (lead: Lead, id: string): Promise<number> => {
-  const { kind, inspection } = await displayed(lead, `/work inspect ${id}`)
+  const { kind, inspection } = await runWork(lead, { action: 'inspect', id })
   assert.equal(kind, 'inspection')
   assert.ok(inspection !== undefined)
   return decodeRecordPid(inspection.record).pid
@@ -222,19 +230,9 @@ try {
       })
   )
 
-  await claim('/work offers exactly the verbs it accepts, each explained', () =>
+  await claim('the work extension registers no /work slash command', () =>
     withLead({}, async lead => {
-      const complete = lead.session.extensionRunner.getCommand('work')?.getArgumentCompletions
-      assert.ok(complete)
-      const items = (await complete('')) ?? []
-      assert.deepEqual(
-        items.map(item => item.value.trim()),
-        ['list', 'inspect', 'stop', 'dispatch']
-      )
-      assert.ok(items.every(item => (item.description ?? '').length > 0))
-      assert.equal(items[1]?.label, 'inspect <run> [stdout|stderr|result] [offset]')
-      assert.equal(items[2]?.label, 'stop [run]')
-      assert.equal(await complete('stop '), null)
+      assert.equal(lead.session.extensionRunner.getCommand('work'), undefined)
     })
   )
 
@@ -937,7 +935,7 @@ return JSON.stringify({
   )
 
   await claim(
-    'failed delivery remains visible in /work and its retry starts no model call',
+    'failed delivery remains visible in work list and its retry starts no model call',
     async () => {
       let failures = 1
       await withLead(
@@ -1168,7 +1166,7 @@ return JSON.stringify({
   )
 
   await claim(
-    '/work stop <id> cancels one attempt and /work stop cancels all owned attempts while the lead is idle',
+    'work cancel with an id cancels one attempt and without an id cancels all owned attempts',
     () =>
       withLead({}, async lead => {
         const held = gate()
@@ -1179,9 +1177,9 @@ return JSON.stringify({
         await run
         await lead.idle()
         const [onePid, otherPid] = [await pidOf(lead, one.id), await pidOf(lead, other.id)]
-        const { inspection: held1 } = await displayed(lead, `/work inspect ${one.id}`)
+        const { inspection: held1 } = await runWork(lead, { action: 'inspect', id: one.id })
         assert.equal(held1?.run.status, 'running')
-        await lead.session.prompt(`/work stop ${one.id}`)
+        await runWork(lead, { action: 'cancel', id: one.id })
         const reported = await lead.request(2)
         assert.ok(seen(reported).includes(one.id) && seen(reported).includes('cancelled'))
         reported.reply(text('outcome read'))
@@ -1195,10 +1193,11 @@ return JSON.stringify({
         )
         assert.equal(alive(onePid), false)
         assert.equal(alive(otherPid), true)
-        const stopped = await listing(lead, '/work stop')
-        assert.equal(stopped.cancellationRequested, true)
+        const stoppedResult = await runWork(lead, { action: 'cancel' })
+        assert.equal(stoppedResult.kind, 'runs')
+        assert.equal(stoppedResult.runs?.cancellationRequested, true)
         assert.deepEqual(
-          stopped.records.map(record => record.status),
+          stoppedResult.runs?.records.map(record => record.status),
           ['cancelled', 'cancelled']
         )
         assert.equal(alive(otherPid), false)

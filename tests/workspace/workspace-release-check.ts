@@ -38,7 +38,6 @@ import {
   releaseExitCode,
   releasePlan,
   reservedViews,
-  unreservedCheckoutViews,
 } from '../../src/workspace/command.ts'
 import { newId } from '../../src/workspace/platform.ts'
 import {
@@ -1581,7 +1580,7 @@ try {
   )
 
   await claim(
-    'dev workspace release pre-existing deletes the uses ended sessions left on an unreserved checkout, keeps those of a running session, and refuses a checkout a task reserved meanwhile',
+    'quit sweep deletes the uses ended sessions left on an unreserved pre-existing checkout, keeps those of a running session, and leaves reserved checkouts untouched',
     async () => {
       const unreservedRoot = join(sandbox, 'unreserved-checkout-authority')
       const unreservedRepo = join(sandbox, 'unreserved-checkout-repo')
@@ -1619,10 +1618,13 @@ try {
       assert.equal(before.taskId, undefined, 'no task reserves the checkout')
       assert.equal(before.uses.length, 3)
 
-      const released = await unreserved.releasePreExisting(live.repositoryId, [live.workspaceId])
-      assert.deepEqual(outcomes(released), [[live.workspaceId, 'released']])
-      const { reason } = resultOf(released, live.workspaceId)
-      assert.ok(reason.includes('2 use record(s)') && reason.includes('1 use(s)'), reason)
+      const receipt = await unreserved.sweep({
+        moment: 'quit',
+        anchorWorkspaceId: live.workspaceId,
+        delegatedCwds: [],
+        occupiedPaths: [],
+      })
+      assert.deepEqual(receipt.rows, [], 'ended-use GC adds no noise to the quit receipt')
       const [after] = await unreserved.inspect({ cwd: unreservedRepo })
       assert.deepEqual(
         after?.uses.map(use => use.id),
@@ -1634,25 +1636,35 @@ try {
       await liveReader.close()
       const writer = await unreserved.attach({ conversation: conversation(), cwd: unreservedRepo })
       const written = ready(await writer.authorize({ kind: 'write' }))
+      writeFileSync(join(unreservedRepo, 'uncommitted.txt'), 'keep me\n')
       await writer.close()
-      const refused = await unreserved.releasePreExisting(live.repositoryId, [live.workspaceId])
-      assert.deepEqual(outcomes(refused), [[live.workspaceId, 'failed']])
+      await unreserved.sweep({
+        moment: 'quit',
+        anchorWorkspaceId: live.workspaceId,
+        delegatedCwds: [],
+        occupiedPaths: [],
+      })
+      const [reservedView] = await unreserved.inspect({ taskId: requireTask(written.taskId) })
+      assert.equal(
+        reservedView?.reservationId,
+        written.reservationId,
+        'the dirty reservation stays'
+      )
       assert.ok(
-        resultOf(refused, live.workspaceId).reason.includes(
-          `dev workspace release ${requireTask(written.taskId)}`
-        )
+        reservedView.uses.some(use => use.id === written.useId),
+        'reserved checkout uses stay untouched'
       )
       assert.equal(
-        (await unreserved.inspect({ taskId: requireTask(written.taskId) }))[0]?.reservationId,
-        written.reservationId,
-        'the reservation stays'
+        readFileSync(join(unreservedRepo, 'uncommitted.txt'), 'utf8'),
+        'keep me\n',
+        'uncommitted files stay untouched'
       )
       await unreserved.close()
     }
   )
 
   await claim(
-    'an unreserved pre-existing checkout deleted outside dev is reported missing, and dev workspace release pre-existing forgets it so the path registers afresh',
+    'an unreserved pre-existing checkout deleted outside dev is reported missing, and quit sweep forgets it so the path registers afresh',
     async () => {
       const missingRoot = join(sandbox, 'missing-checkout-authority')
       const missingRepo = join(sandbox, 'missing-checkout-repo')
@@ -1660,28 +1672,47 @@ try {
       initRepository(missingRepo)
       git(['worktree', 'add', '--quiet', '--detach', linked, 'HEAD'], missingRepo)
       const missing = await openLifecycle({ root: missingRoot })
+      const anchor = await missing.attach({ conversation: conversation(), cwd: missingRepo })
+      const anchorId = anchor.binding.workspaceId
       const visitor = await missing.attach({ conversation: conversation(), cwd: linked })
       const read = ready(await visitor.authorize({ kind: 'read' }))
-      await visitor.close()
       rmSync(linked, { recursive: true, force: true })
       git(['worktree', 'prune'], missingRepo)
       assert.throws(() => gitResult(linked, ['status']), /Directory does not exist/)
 
+      const guarded = await missing.sweep({
+        moment: 'quit',
+        anchorWorkspaceId: anchorId,
+        delegatedCwds: [],
+        occupiedPaths: [],
+      })
+      assert.deepEqual(guarded.rows, [])
+      assert.ok(
+        (await missing.inspect({ cwd: missingRepo })).some(
+          entry => entry.workspaceId === read.workspaceId
+        ),
+        'a missing checkout with a live conversation binding is not forgotten during sweep'
+      )
+
+      await visitor.close()
       const listed = await missing.inspect({ cwd: missingRepo })
       const view = listed.find(entry => entry.workspaceId === read.workspaceId)
       assert.equal(view?.outcome, 'review-required')
       assert.equal(view.directoryMissing, true)
       assert.equal(view.reason, 'The checkout directory no longer exists.')
-      assert.equal(terminalNextText(view.nextAction), 'dev workspace release pre-existing')
-      assert.deepEqual(
-        unreservedCheckoutViews(listed).map(entry => entry.workspaceId),
-        [read.workspaceId],
-        'only the missing checkout is offered'
+      assert.equal(
+        terminalNextText(view.nextAction),
+        'Quit dev in this repository to forget the missing checkout.'
       )
 
-      const released = await missing.releasePreExisting(read.repositoryId, [read.workspaceId])
-      assert.deepEqual(outcomes(released), [[read.workspaceId, 'released']])
-      assert.ok(resultOf(released, read.workspaceId).reason.includes('dev forgot it'))
+      await anchor.close()
+      const receipt = await missing.sweep({
+        moment: 'quit',
+        anchorWorkspaceId: anchorId,
+        delegatedCwds: [],
+        occupiedPaths: [],
+      })
+      assert.deepEqual(receipt.rows, [])
       assert.ok(
         (await missing.inspect({ cwd: missingRepo })).every(
           entry => entry.workspaceId !== read.workspaceId

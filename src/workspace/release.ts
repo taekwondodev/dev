@@ -1,4 +1,4 @@
 export { checkTask, type OwnConversation } from './release/assessment.ts'
-export { releasePreExisting, releaseTask } from './release/manual.ts'
+export { releaseTask } from './release/manual.ts'
 export { sweepDeadline, sweepRepositoryAtClose, type SweepInput } from './release/sweep.ts'
 export { removeTaskArtifacts } from './release/disposal.ts'

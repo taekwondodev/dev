@@ -331,7 +331,13 @@ const assessUses = (
       `Operations ${abandonedOnly.join(', ')} of closed dev sessions may still be running.`
     )
   if (unknown.length > 0 || abandonedOnly.length > 0)
-    nextActions.push(releaseNext(taskId, 'Do not retry those operations.'))
+    nextActions.push(
+      taskId === undefined
+        ? instruction(
+            'Do not retry those operations. Once nothing ended sessions started still works here, quit dev in this repository to clear their records.'
+          )
+        : releaseNext(taskId, 'Do not retry those operations.')
+    )
   else if (live.length > 0 || conversations.length > 0) {
     if (live.length > 0)
       reasons.push(

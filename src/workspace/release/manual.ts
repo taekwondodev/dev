@@ -1,32 +1,20 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { errorText } from '../../core/error-text.ts'
 import { inDb, taskWorkspaces, validateWorkspace, type WorkspaceAuthority } from '../authority.ts'
-import { WorkspaceError, type WorkspaceId, type WorkspaceReleaseResult } from '../domain.ts'
+import type { WorkspaceId, WorkspaceReleaseResult } from '../domain.ts'
 import {
   acquirePathGates,
   acquireStructureGate,
-  conversationIdentity,
-  conversationPresent,
-  incarnationHeld,
   releaseGates,
   type GateRelease,
   type PathGates,
 } from '../runtime-coordination.ts'
-import { checkoutMissing } from '../inspect.ts'
-import { hash } from '../platform.ts'
 import {
-  deleteUses,
   forgetReservation,
-  getBindingRows,
-  getReservation,
-  getUseRows,
   getWorkspace,
   getWorkspaceByPath,
-  isActiveUse,
-  openOperations,
   putOperation,
   saveOperation,
-  saveWorkspace,
   startedRelease,
   unfinishedAllocations,
   unresolvedReleases,
@@ -276,83 +264,3 @@ export const releaseTask = (
   const artifacts = reportTaskArtifacts(authority, taskId)
   return artifacts === undefined ? results : [...results, artifacts]
 }
-
-const clearEndedUses = (
-  authority: WorkspaceAuthority,
-  repo: WorkspaceId,
-  workspaceId: WorkspaceId
-): WorkspaceReleaseResult =>
-  inDb(authority, repo, db =>
-    transaction(db, () => {
-      const workspace = getWorkspace(db, workspaceId)
-      if (workspace?.origin !== 'pre-existing')
-        throw new WorkspaceError({
-          outcome: 'invalid',
-          message: `${workspaceId} is not a pre-existing checkout of repository ${repo}.`,
-        })
-      const reservation = getReservation(db, workspace.id)
-      if (reservation !== undefined)
-        return releaseResult(
-          repo,
-          workspace,
-          'failed',
-          `This checkout is kept for a task. Run dev workspace release ${reservation.taskId} instead.`
-        )
-      const uses = getUseRows(db, workspace.id)
-      const live = uses.filter(
-        use => isActiveUse(use) && incarnationHeld(authority.paths, use.incarnation)
-      )
-      const kept = new Set(live.flatMap(use => [use.id, use.withinUseId ?? use.id]))
-      const ended = uses.filter(use => !kept.has(use.id))
-      deleteUses(
-        db,
-        ended.map(use => use.id)
-      )
-      const deleted = `${ended.length} use record(s) of ended dev sessions were deleted${
-        kept.size === 0 ? '' : `; ${kept.size} use(s) of running dev sessions stay`
-      }`
-      if (!checkoutMissing(workspace))
-        return releaseResult(
-          repo,
-          workspace,
-          'released',
-          `${deleted}; files and commits are unchanged.`
-        )
-      if (
-        kept.size > 0 ||
-        openOperations(db, workspace.id).length > 0 ||
-        getBindingRows(db, workspace.id).some(
-          binding =>
-            binding.superseded !== true &&
-            conversationPresent(authority.paths, conversationIdentity(binding.conversation))
-        )
-      )
-        return releaseResult(
-          repo,
-          workspace,
-          'released',
-          `${deleted}; the checkout directory no longer exists, but a running dev session or pending operation still refers to it, so dev keeps it registered.`
-        )
-      saveWorkspace(db, {
-        ...workspace,
-        status: 'removed',
-        pathKey: hash(workspace.id),
-        revision: workspace.revision + 1,
-      })
-      return releaseResult(
-        repo,
-        workspace,
-        'released',
-        `${deleted}; the checkout directory no longer exists, so dev forgot it.`
-      )
-    })
-  )
-
-export const releasePreExisting = (
-  authority: WorkspaceAuthority,
-  repo: WorkspaceId,
-  workspaceIds: readonly WorkspaceId[]
-): readonly WorkspaceReleaseResult[] =>
-  authority.existingNamespaceId() === undefined
-    ? []
-    : workspaceIds.map(workspaceId => clearEndedUses(authority, repo, workspaceId))

@@ -368,13 +368,6 @@ export const makeWorkspaceLifecycle = Effect.fnUntraced(function* (options?: {
         const release = await loadRelease()
         return active.run(authority => release.releaseTask(authority, input.taskId))
       }),
-    releasePreExisting: input =>
-      serialized(async active => {
-        const release = await loadRelease()
-        return active.run(authority =>
-          release.releasePreExisting(authority, input.repositoryId, input.workspaceIds)
-        )
-      }),
     sweep: input =>
       serialized(async active => {
         const release = await loadRelease()

@@ -78,10 +78,6 @@ export interface TestLifecycle {
   validate(grant: WorkspaceGrant): Promise<void>
   check(taskId: WorkspaceId): Promise<readonly WorkspaceAssessment[]>
   release(taskId: WorkspaceId): Promise<readonly WorkspaceReleaseResult[]>
-  releasePreExisting(
-    repositoryId: WorkspaceId,
-    workspaceIds: readonly WorkspaceId[]
-  ): Promise<readonly WorkspaceReleaseResult[]>
   sweep(request: SweepRequest): Promise<SweepReceipt>
   close(): Promise<void>
 }
@@ -114,8 +110,6 @@ export const openLifecycle = async (options: { readonly root: string }): Promise
     validate: grant => Effect.runPromise(lifecycle.validate(grant)),
     check: taskId => Effect.runPromise(lifecycle.check({ taskId })),
     release: taskId => Effect.runPromise(lifecycle.release({ taskId })),
-    releasePreExisting: (repositoryId, workspaceIds) =>
-      Effect.runPromise(lifecycle.releasePreExisting({ repositoryId, workspaceIds })),
     sweep: request => Effect.runPromise(lifecycle.sweep(request)),
     close: () => Effect.runPromise(Scope.close(scope, Exit.void)),
   }

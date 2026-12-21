@@ -58,12 +58,8 @@ STUB_ACTIONS = (
            'genuine terminal Escape cancellation\r'),
     Action('provider-escape', 'DEV36_CANCEL_PROVIDER_STARTED', '\x1b'),
     Action('retained-work', 'DEV36_READY_FOR_RETAINED_WORK', 'start retained work\r'),
-    Action('workspace-list', 'DEV36_READY_FOR_COMMANDS', '/workspace list\r'),
-    Action('workspace-inspect', 'DEV36_COMMAND_DONE:list:1', '/workspace inspect {TASK_LEAD}\r'),
-    Action('release-other', 'DEV36_COMMAND_DONE:inspect:1', '/workspace release {TASK_RESUME}\r'),
     Action('resume-ambiguous', 'DEV36_READY_FOR_AMBIGUOUS_RESUME', 'resume the retained task\r'),
     Action('resume-live', 'DEV36_READY_FOR_LIVE_RESUME', 'resume its first workspace\r'),
-    Action('work-stop', 'DEV36_READY_FOR_WORK_STOP', '/work stop\r'),
     Action('resume-explicit', 'DEV36_READY_FOR_EXPLICIT_RESUME', 'resume it now\r'),
     Action('resume-refused', 'DEV36_READY_FOR_REFUSED_SWITCH', 'resume the other workspace\r'),
     Action('resume-failure', 'DEV36_READY_FOR_FAILED_HANDOFF', 'resume the failing task\r'),
@@ -106,10 +102,6 @@ PROBES = {
             Action('user-bash', 'DEV_REAL_AUTHORITY_READY_FOR_USER_BASH',
                    '\x15!printf user-bash > user.txt\r'),
             Action('reload', 'DEV_REAL_AUTHORITY_READY_FOR_RELOAD', '\x15/reload\r'),
-            Action('check', 'DEV_REAL_AUTHORITY_READY_FOR_CHECK',
-                   '\x15/workspace check {TASK_HOST}\r'),
-            Action('release-own', 'DEV_REAL_AUTHORITY_READY_FOR_OWN_RELEASE',
-                   '\x15/workspace release {TASK_HOST}\r'),
             Action('quit', 'DEV_REAL_AUTHORITY_READY_FOR_QUIT', '\x15/quit\r', delay=0.08),
         ),
         expect=('✓ 1 worktree removed',),
@@ -279,24 +271,6 @@ PROBES = {
         env=(('LAUNCHER_PICKER', 'home-recent'),),
     ),
 
-    'task-picker': Probe(
-        script='tests/workspace/workspace-launcher-picker-probe.ts',
-        passed_marker='DEV_PICKER_PROBE_PASSED ',
-        inputs_marker='DEV_PICKER_INPUTS ',
-        actions=(
-            Action('filter', 'Resume:', 'main', delay=0.08),
-            Action('open', 'filter', '\r', delay=0.08),
-            Action('write', 'terminal-module-extension.ts',
-                   "\x15!printf 'dev-task-%s' written > bound.txt; cat bound.txt\r", delay=0.08),
-            Action('quit', 'dev-task-written', '\x15/quit\r', delay=0.08),
-            Action('decline', '[y = release, Enter = keep]', '\r', delay=0.06),
-        ),
-        expect_raw_order=('holds paused work. Resume:', 'detached {COMMIT}', 'fixture', 'main',
-                          '\x1b[J', 'Press ctrl+o'),
-        reject_raw_after=('Resume:', ('\x1b[3J', 'Continue that task here')),
-        env=(('LAUNCHER_PICKER', 'task'),),
-    ),
-
     'ask-continue': Probe(
         script='tests/workspace/workspace-launcher-picker-probe.ts',
         passed_marker='DEV_PICKER_PROBE_PASSED ',
@@ -311,24 +285,6 @@ PROBES = {
         expect=('This checkout holds a paused task on feat/paused', 'Work separately'),
         reject_raw_after=('Continue that task here', ('The user chose to continue it here',)),
         env=(('LAUNCHER_PICKER', 'ask'),),
-    ),
-
-    'workspace-resume': Probe(
-        script='tests/workspace/workspace-launcher-picker-probe.ts',
-        passed_marker='DEV_PICKER_PROBE_PASSED ',
-        inputs_marker='DEV_PICKER_INPUTS ',
-        actions=(
-            Action('resume', 'terminal-module-extension.ts', '\x15/workspace resume\r',
-                   delay=0.08),
-            Action('choose', 'Resume paused work in:', '\r', delay=0.06),
-            Action('write', 'The user chose /workspace resume.',
-                   "\x15!printf 'dev-task-%s' written > bound.txt; cat bound.txt\r", delay=0.08),
-            Action('quit', 'dev-task-written', '\x15/quit\r', delay=0.08),
-            Action('decline', '[y = release, Enter = keep]', '\r', delay=0.06),
-        ),
-        expect=('feat/paused',),
-        reject_raw_after=('Resume paused work in:', ('Continue that task here',)),
-        env=(('LAUNCHER_PICKER', 'resume'),),
     ),
 
     'quit-release-declined': Probe(
