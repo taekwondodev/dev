@@ -32,6 +32,28 @@ const removesWorktree = (args: readonly string[] | undefined): boolean =>
 const addsWorktree = (args: readonly string[] | undefined): boolean =>
   args !== undefined && args.includes('worktree') && args.includes('add')
 
+const wrapExecFile = (
+  onBefore: (args: readonly string[] | undefined) => void,
+  onAfter: (args: readonly string[] | undefined) => void
+): void => {
+  const realExecFile = childProcess.execFile
+  childProcess.execFile = ((...callArgs: unknown[]) => {
+    const commandArgs = Array.isArray(callArgs[1]) ? (callArgs[1] as readonly string[]) : undefined
+    onBefore(commandArgs)
+    const lastIndex = callArgs.length - 1
+    const lastArg = callArgs[lastIndex]
+    if (typeof lastArg === 'function') {
+      const nextArgs = [...callArgs]
+      nextArgs[lastIndex] = (...callbackArgs: unknown[]) => {
+        onAfter(commandArgs)
+        return (lastArg as (...args: unknown[]) => unknown)(...callbackArgs)
+      }
+      return (realExecFile as (...args: unknown[]) => unknown)(...nextArgs)
+    }
+    return (realExecFile as (...args: unknown[]) => unknown)(...callArgs)
+  }) as typeof childProcess.execFile
+}
+
 const arm = (fault: ReleaseFault): void => {
   const spawn = childProcess.spawnSync
   if (fault === 'after-git-add') {
@@ -64,19 +86,22 @@ const arm = (fault: ReleaseFault): void => {
     const realNow = Date.now
     let offset = 0
     Date.now = () => realNow() + offset
-    childProcess.spawnSync = ((command: string, args?: readonly string[], options?: object) => {
-      const result = spawn(command, args, options)
-      if (removesWorktree(args)) offset = 3_600_000
-      return result
-    }) as typeof childProcess.spawnSync
+    wrapExecFile(
+      () => undefined,
+      args => {
+        if (removesWorktree(args)) offset = 3_600_000
+      }
+    )
     return
   }
-  childProcess.spawnSync = ((command: string, args?: readonly string[], options?: object) => {
-    if (removesWorktree(args) && fault === 'before-git-remove') crash()
-    const result = spawn(command, args, options)
-    if (removesWorktree(args)) crash()
-    return result
-  }) as typeof childProcess.spawnSync
+  wrapExecFile(
+    args => {
+      if (removesWorktree(args) && fault === 'before-git-remove') crash()
+    },
+    args => {
+      if (removesWorktree(args)) crash()
+    }
+  )
 }
 
 if (boundary !== undefined && checkout !== undefined) {

@@ -366,7 +366,7 @@ export const makeWorkspaceLifecycle = Effect.fnUntraced(function* (options?: {
     release: input =>
       serialized(async active => {
         const release = await loadRelease()
-        return active.run(authority => release.releaseTask(authority, input.taskId))
+        return active.runAsync(authority => release.releaseTask(authority, input.taskId))
       }),
     sweep: input =>
       serialized(async active => {

@@ -595,8 +595,8 @@ export const workspaceHeadsFor = (
   return resolved
 }
 
-export const removeWorktree = (repositoryPath: string, path: string): GitResult =>
-  gitResult(repositoryPath, ['worktree', 'remove', '--force', '--', path])
+export const removeWorktreeAsync = (repositoryPath: string, path: string): Promise<GitResult> =>
+  gitResultAsync(repositoryPath, ['worktree', 'remove', '--force', '--', path])
 
 export const checkoutHead = (
   checkoutPath: string,

@@ -13,7 +13,7 @@ import {
   type SweepRow,
 } from '../domain.ts'
 import { createGitObservationCache } from '../evidence/inventory.ts'
-import { removeWorktree } from '../git.ts'
+import { removeWorktreeAsync } from '../git.ts'
 import { checkoutMissing } from '../inspect.ts'
 import { releaseOnceStopped } from '../labels.ts'
 import { isWithin } from '../paths.ts'
@@ -110,12 +110,12 @@ const requireCurrentReservation = (
   return current
 }
 
-const removeFinishedWorktree = (
+const removeFinishedWorktree = async (
   authority: WorkspaceAuthority,
   repo: WorkspaceId,
   assessed: Assessed,
   moment: SweepMoment
-): SweepAttempt => {
+): Promise<SweepAttempt> => {
   const { reservation, workspace } = assessed
   const started = startedRelease(
     repo,
@@ -131,7 +131,7 @@ const removeFinishedWorktree = (
       putOperation(db, started)
     })
   )
-  const git = removeWorktree(workspace.commonPath, workspace.path)
+  const git = await removeWorktreeAsync(workspace.commonPath, workspace.path)
   const detail = gitWorktreeRemovalText(git)
   const after = observeRemoval(workspace)
   const unfinished = (result: string): SweepAttempt => {
@@ -245,7 +245,7 @@ const attemptUnderGates = async (
     }
   }
   try {
-    return removeFinishedWorktree(authority, repo, fresh, input.moment)
+    return await removeFinishedWorktree(authority, repo, fresh, input.moment)
   } finally {
     releaseInstallation()
   }

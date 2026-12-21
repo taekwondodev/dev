@@ -934,6 +934,108 @@ try {
     }
   )
 
+  await claim(
+    'quit sweep and manual release remove managed worktrees asynchronously without blocking the event loop',
+    async () => {
+      const systemGit = execFileSync('/usr/bin/which', ['git'], { encoding: 'utf8' }).trim()
+      const gitShimDir = join(sandbox, 'async-remove-git-shim')
+      const startedFlag = join(sandbox, 'async-remove.started')
+      const continueFlag = join(sandbox, 'async-remove.continue')
+      const unblockedFlag = join(sandbox, 'async-remove.unblocked')
+      const invokedFlag = join(sandbox, 'async-remove.invoked')
+      mkdirSync(gitShimDir)
+      writeFileSync(
+        join(gitShimDir, 'git'),
+        [
+          '#!/bin/sh',
+          'case " $* " in',
+          '  *" worktree remove "*)',
+          '    : > "$DEV_TEST_REMOVE_INVOKED"',
+          '    : > "$DEV_TEST_REMOVE_STARTED"',
+          '    n=0',
+          '    while [ ! -f "$DEV_TEST_REMOVE_CONTINUE" ] && [ "$n" -lt 40 ]; do',
+          '      sleep 0.01',
+          '      n=$((n + 1))',
+          '    done',
+          '    if [ -f "$DEV_TEST_REMOVE_CONTINUE" ]; then : > "$DEV_TEST_REMOVE_UNBLOCKED"; fi',
+          '    rm -f "$DEV_TEST_REMOVE_STARTED"',
+          '    ;;',
+          'esac',
+          `exec ${JSON.stringify(systemGit)} "$@"`,
+          '',
+        ].join('\n')
+      )
+      chmodSync(join(gitShimDir, 'git'), 0o755)
+      const savedPath = process.env.PATH ?? ''
+      const observeNonBlockingRemoval = async <T>(run: () => Promise<T>) => {
+        for (const flag of [startedFlag, continueFlag, unblockedFlag, invokedFlag]) {
+          if (existsSync(flag)) rmSync(flag)
+        }
+        process.env.DEV_TEST_REMOVE_INVOKED = invokedFlag
+        process.env.DEV_TEST_REMOVE_STARTED = startedFlag
+        process.env.DEV_TEST_REMOVE_CONTINUE = continueFlag
+        process.env.DEV_TEST_REMOVE_UNBLOCKED = unblockedFlag
+        process.env.PATH = `${gitShimDir}:${savedPath}`
+        const timer = setInterval(() => {
+          if (!existsSync(startedFlag)) return
+          writeFileSync(continueFlag, 'go\n')
+          clearInterval(timer)
+        }, 10)
+        try {
+          const result = await run()
+          return {
+            result,
+            observedWhileRemoving: existsSync(unblockedFlag),
+            started: existsSync(invokedFlag),
+          }
+        } finally {
+          clearInterval(timer)
+          process.env.PATH = savedPath
+          delete process.env.DEV_TEST_REMOVE_INVOKED
+          delete process.env.DEV_TEST_REMOVE_STARTED
+          delete process.env.DEV_TEST_REMOVE_CONTINUE
+          delete process.env.DEV_TEST_REMOVE_UNBLOCKED
+        }
+      }
+
+      const sweepOwner = await lifecycle.attach({ conversation: conversation(), cwd: repo })
+      const sweepManaged = ready(await sweepOwner.authorize({ kind: 'delegated-write' }))
+      await sweepOwner.close()
+      const swept = await observeNonBlockingRemoval(() => sweepAtQuit(sweepManaged.workspaceId))
+      assert.equal(swept.started, true, 'quit sweep should invoke git worktree remove')
+      assert.equal(
+        swept.observedWhileRemoving,
+        true,
+        'quit sweep should not block the event loop while git worktree remove runs'
+      )
+      assert.equal(rowOf(swept.result, sweepManaged.workspaceId).outcome, 'removed')
+      assert.equal(existsSync(sweepManaged.checkout), false)
+
+      const releaseOwner = await lifecycle.attach({ conversation: conversation(), cwd: repo })
+      const releaseManaged = ready(await releaseOwner.authorize({ kind: 'delegated-write' }))
+      await releaseOwner.close()
+      writeFileSync(join(releaseManaged.checkout, 'uncommitted.txt'), 'keep\n')
+      const released = await observeNonBlockingRemoval(() =>
+        lifecycle.release(taskOf(releaseManaged))
+      )
+      assert.equal(released.started, true, 'manual release should invoke git worktree remove')
+      assert.equal(
+        released.observedWhileRemoving,
+        true,
+        'manual release should not block the event loop while git worktree remove runs'
+      )
+      assert.ok(
+        released.result.some(
+          row =>
+            row.kind === 'workspace' &&
+            row.workspaceId === releaseManaged.workspaceId &&
+            row.outcome === 'removed'
+        )
+      )
+      assert.equal(existsSync(releaseManaged.checkout), false)
+    }
+  )
+
   await lifecycle.close()
   process.stdout.write(
     `${JSON.stringify(

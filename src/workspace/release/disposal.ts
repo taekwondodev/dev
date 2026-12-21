@@ -20,7 +20,7 @@ import { native } from '../../core/native.ts'
 import { inDb, taskWorkspaces, type WorkspaceAuthority } from '../authority.ts'
 import { taskArtifactsPath } from '../authority-root.ts'
 import { requireReview, WorkspaceId, type TaskArtifactsResult } from '../domain.ts'
-import { registeredWorktrees, removeWorktree, type GitResult } from '../git.ts'
+import { registeredWorktrees, removeWorktreeAsync, type GitResult } from '../git.ts'
 import { isWithin } from '../paths.ts'
 import { lstatIfExists } from '../platform.ts'
 import {
@@ -256,13 +256,16 @@ const deleteVerifiedSubpathNoSymlinkParent = (root: string, path: string): strin
   return undefined
 }
 
-export const disposeWorktree = (authority: WorkspaceAuthority, workspace: Worktree): string => {
+export const disposeWorktree = async (
+  authority: WorkspaceAuthority,
+  workspace: Worktree
+): Promise<string> => {
   let detail = 'Git does not list the worktree'
   const registered = listed(workspace)
   if (registered === undefined)
     return 'Git worktree registration is unreadable; nothing was deleted'
   if (registered) {
-    const git = removeWorktree(workspace.commonPath, workspace.path)
+    const git = await removeWorktreeAsync(workspace.commonPath, workspace.path)
     detail = gitWorktreeRemovalText(git)
     if (git.status === 0) return detail
     if (listed(workspace) !== false) return detail

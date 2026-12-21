@@ -3,8 +3,8 @@ import { errorText } from '../../core/error-text.ts'
 import { inDb, taskWorkspaces, validateWorkspace, type WorkspaceAuthority } from '../authority.ts'
 import type { WorkspaceId, WorkspaceReleaseResult } from '../domain.ts'
 import {
-  acquirePathGates,
-  acquireStructureGate,
+  acquirePathGatesAsync,
+  acquireStructureGateAsync,
   releaseGates,
   type GateRelease,
   type PathGates,
@@ -75,12 +75,12 @@ const releaseResult = (
 const fixCauseAndReleaseAgainText = (detail: string): string =>
   `${detail}. Fix the cause and release again.`
 
-const removeForUser = (
+const removeForUser = async (
   authority: WorkspaceAuthority,
   repo: WorkspaceId,
   reservation: ReservationRecord,
   workspace: WorkspaceRecord
-): WorkspaceReleaseResult => {
+): Promise<WorkspaceReleaseResult> => {
   let head = headOf(authority, workspace)
   if (head === undefined && observeAbsence(workspace.path) === 'absent')
     head = inDb(
@@ -99,7 +99,7 @@ const removeForUser = (
       putOperation(db, started)
     })
   )
-  const detail = disposeWorktree(authority, workspace)
+  const detail = await disposeWorktree(authority, workspace)
   const after = observeRemoval(workspace)
   if (!after.complete) {
     const result = incompleteRemovalText(detail, after.text)
@@ -147,11 +147,11 @@ const releaseForUser = (
   return releaseResult(repo, workspace, 'released', CHECKOUT_FREED_WITHOUT_CHANGES)
 }
 
-const clearUnfinishedAllocation = (
+const clearUnfinishedAllocation = async (
   authority: WorkspaceAuthority,
   repo: WorkspaceId,
   operation: AllocationOperationRecord
-): WorkspaceReleaseResult => {
+): Promise<WorkspaceReleaseResult> => {
   const result = (
     outcome: Extract<WorkspaceReleaseResult, { readonly kind: 'workspace' }>['outcome'],
     reason: string
@@ -173,9 +173,10 @@ const clearUnfinishedAllocation = (
         'failed',
         `The source checkout of the unfinished worktree creation is no longer recorded: ${operation.sourcePath}. Remove ${operation.targetPath} by hand.`
       )
-    structure = acquireStructureGate(authority.paths, source, repo)
+    structure = await acquireStructureGateAsync(authority.paths, source, repo)
     const occupied = observeAbsence(operation.targetPath) !== 'absent'
-    if (occupied) gates = acquirePathGates(authority.paths, operation.targetPath, 'removal')
+    if (occupied)
+      gates = await acquirePathGatesAsync(authority.paths, operation.targetPath, 'removal')
     const { current, owner } = inDb(authority, repo, db => ({
       current: unfinishedAllocations(db, operation.taskId).find(open => open.id === operation.id),
       owner: occupied ? getWorkspaceByPath(db, operation.targetPath) : undefined,
@@ -200,7 +201,7 @@ const clearUnfinishedAllocation = (
       gitAdminPath: linkedAdminPath(source.commonPath, current.targetPath),
       repositoryId: repo,
     }
-    const detail = disposeWorktree(authority, worktree)
+    const detail = await disposeWorktree(authority, worktree)
     const after = observeRemoval(worktree)
     if (!after.complete)
       return result(
@@ -237,30 +238,34 @@ const taskUnfinishedAllocations = (
     }))
   )
 
-export const releaseTask = (
+export const releaseTask = async (
   authority: WorkspaceAuthority,
   taskId: WorkspaceId
-): readonly WorkspaceReleaseResult[] => {
+): Promise<readonly WorkspaceReleaseResult[]> => {
   if (authority.existingNamespaceId() === undefined) return []
-  const reserved = taskWorkspaces(authority, taskId).map(({ repo, reservation, workspace }) => {
+  const reserved: WorkspaceReleaseResult[] = []
+  for (const { repo, reservation, workspace } of taskWorkspaces(authority, taskId)) {
     let structure: GateRelease | undefined
     try {
-      if (workspace.origin === 'pre-existing')
-        return releaseForUser(authority, repo, reservation, workspace)
-      structure = acquireStructureGate(authority.paths, workspace, repo)
-      return removeForUser(authority, repo, reservation, workspace)
+      if (workspace.origin === 'pre-existing') {
+        reserved.push(releaseForUser(authority, repo, reservation, workspace))
+        continue
+      }
+      structure = await acquireStructureGateAsync(authority.paths, workspace, repo)
+      reserved.push(await removeForUser(authority, repo, reservation, workspace))
     } catch (cause) {
-      return releaseResult(repo, workspace, 'failed', fixCauseAndReleaseAgainText(errorText(cause)))
+      reserved.push(
+        releaseResult(repo, workspace, 'failed', fixCauseAndReleaseAgainText(errorText(cause)))
+      )
     } finally {
       structure?.()
     }
-  })
-  const results = [
-    ...reserved,
-    ...taskUnfinishedAllocations(authority, taskId).map(({ repo, operation }) =>
-      clearUnfinishedAllocation(authority, repo, operation)
-    ),
-  ]
+  }
+  const unfinished: WorkspaceReleaseResult[] = []
+  for (const { repo, operation } of taskUnfinishedAllocations(authority, taskId)) {
+    unfinished.push(await clearUnfinishedAllocation(authority, repo, operation))
+  }
+  const results = [...reserved, ...unfinished]
   const artifacts = reportTaskArtifacts(authority, taskId)
   return artifacts === undefined ? results : [...results, artifacts]
 }
