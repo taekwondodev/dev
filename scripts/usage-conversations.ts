@@ -4,7 +4,6 @@ import * as Effect from 'effect/Effect'
 import { withoutControls } from '../src/core/display-text.ts'
 import { redactSecrets } from '../src/core/error-text.ts'
 import { size } from './usage-charts.ts'
-import { GIT_TRUNCATED } from './usage-facts.ts'
 import { UsageProfileError } from './usage-profile.ts'
 import {
   type AttemptRecord,
@@ -145,6 +144,8 @@ const resolveFile = Effect.fn('resolveFile')(function* (dataHome: string, refere
 })
 
 const CODEMODE_CUT = /^Warning: truncated output \(original token count: /m
+const GIT_TRUNCATED =
+  /\n\n\[git output truncated at \d+ bytes\]$|^The patch is larger than \d+ KB\. /
 
 const wasCut = (result: ResultEntry): boolean => {
   const { truncation } = result

@@ -35,8 +35,8 @@ Run `dev` from any directory. See `dev --help` for all options; never edit the d
 
 ## Performance
 
-Measured on my own sessions in my data home (abandoned branches included); tool success rate measures returned calls, not task correctness. Regenerate committed charts with `npm run profile -- --export docs/performance` (never commit private `<data-home>/usage/` reports or run `--conversations`/`--timeline` from an agent).
+Measured on my own sessions in my data home (abandoned branches included); operation success measures completed calls without error, not task correctness. Regenerate the committed chart and baseline with `npm run profile -- --export docs/performance` (never commit private `<data-home>/usage/` reports or run `--conversations`/`--timeline` from an agent).
 
 <p align="center">
-  <img src="docs/performance/usage.svg" alt="Lead cache-read share, tool calls without and with error across all sessions, mean children per lead session, p50 model latency and mean tool result size">
+  <img src="docs/performance/usage.svg" alt="Lead cache-read share, operation success rate across all sessions, mean children per lead session, p50 model latency and mean operations per codemode script">
 </p>

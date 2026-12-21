@@ -1,7 +1,7 @@
 import * as Num from 'effect/Number'
 import * as Schema from 'effect/Schema'
 
-export const ROLES = ['lead', 'coordinator', 'leaf', 'child', 'unattributed'] as const
+export const ROLES = ['lead', 'child', 'unattributed'] as const
 export type Role = (typeof ROLES)[number]
 
 export const USAGE_SOURCES = [
@@ -23,19 +23,16 @@ export const OUTCOMES = [
 ] as const
 export type Outcome = (typeof OUTCOMES)[number]
 
-const FAILURE_OUTCOMES = ['invocation', 'execution', 'blocked', 'unclassified'] as const
-
-export const isFailure = (outcome: Outcome): boolean =>
-  FAILURE_OUTCOMES.some(failure => failure === outcome)
-
-export const GIT_INSPECT_OPERATIONS = [
-  'status',
-  'diff',
-  'staged-diff',
-  'log',
-  'show',
-  'files',
+export const ERROR_OUTCOMES = [
+  'invocation',
+  'execution',
+  'blocked',
+  'cancelled',
+  'unclassified',
 ] as const
+export type ErrorOutcome = (typeof ERROR_OUTCOMES)[number]
+
+const FAILURE_OUTCOMES = ['invocation', 'execution', 'blocked', 'unclassified'] as const
 
 export const EXPORTED_TOOLS = [
   'read',
@@ -48,136 +45,34 @@ export const EXPORTED_TOOLS = [
   'work',
   'git_inspect',
   'workspace',
-  'codemode',
   'read_url',
 ] as const
 
-export const EXPORTED_EFFORTS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
-
-export const GIT_COMMANDS = [
-  'add',
-  'am',
-  'annotate',
-  'apply',
-  'archive',
-  'bisect',
-  'blame',
-  'branch',
-  'bundle',
-  'cat-file',
-  'check-attr',
-  'check-ignore',
-  'check-mailmap',
-  'check-ref-format',
-  'checkout',
-  'checkout-index',
-  'cherry',
-  'cherry-pick',
-  'citool',
-  'clean',
-  'clone',
-  'column',
-  'commit',
-  'commit-graph',
-  'commit-tree',
-  'config',
-  'count-objects',
-  'credential',
-  'describe',
-  'diff',
-  'diff-files',
-  'diff-index',
-  'diff-tree',
-  'difftool',
-  'fast-export',
-  'fast-import',
-  'fetch',
-  'fetch-pack',
-  'filter-branch',
-  'fmt-merge-msg',
-  'for-each-ref',
-  'for-each-repo',
-  'format-patch',
-  'fsck',
-  'gc',
-  'get-tar-commit-id',
-  'grep',
-  'gui',
-  'hash-object',
-  'help',
-  'index-pack',
-  'init',
-  'instaweb',
-  'interpret-trailers',
-  'log',
-  'ls-files',
-  'ls-remote',
-  'ls-tree',
-  'mailinfo',
-  'mailsplit',
-  'maintenance',
-  'merge',
-  'merge-base',
-  'merge-file',
-  'merge-index',
-  'merge-tree',
-  'mergetool',
-  'mktag',
-  'mktree',
-  'multi-pack-index',
-  'mv',
-  'name-rev',
-  'notes',
-  'pack-objects',
-  'pack-refs',
-  'prune',
-  'prune-packed',
-  'pull',
-  'push',
-  'range-diff',
-  'read-tree',
-  'rebase',
-  'reflog',
-  'remote',
-  'repack',
-  'replace',
-  'request-pull',
-  'rerere',
-  'reset',
-  'restore',
-  'rev-list',
-  'rev-parse',
-  'revert',
-  'rm',
-  'send-email',
-  'shortlog',
-  'show',
-  'show-branch',
-  'show-index',
-  'show-ref',
-  'sparse-checkout',
-  'stage',
-  'stash',
-  'status',
-  'stripspace',
-  'submodule',
-  'switch',
-  'symbolic-ref',
-  'tag',
-  'unpack-file',
-  'unpack-objects',
-  'update-index',
-  'update-ref',
-  'update-server-info',
-  'var',
-  'verify-commit',
-  'verify-pack',
-  'verify-tag',
-  'version',
-  'whatchanged',
-  'worktree',
-  'write-tree',
+export const EXPORTED_EFFORTS = [
+  'off',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+  'ultra',
 ] as const
+
+export const EXPORTED_WORK_ACTIONS = [
+  'process',
+  'delegate',
+  'dispatch',
+  'list',
+  'inspect',
+  'cancel',
+] as const
+
+export const EXPORTED_WORK_ACCESS = ['read-only', 'write'] as const
+
+export const EXPORTED_WORKSPACE_ACTIONS = ['status', 'resume', 'isolate', 'artifacts'] as const
+
+export const EXPORTED_READ_URL_MODES = ['auto', 'browser', 'continuation'] as const
 
 const Count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))
 const Amount = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0))
@@ -201,94 +96,140 @@ export type TokenTotals = typeof TokenTotals.Type
 export const OutcomeCounts = Schema.Record(Schema.Literals(OUTCOMES), Count)
 export type OutcomeCounts = typeof OutcomeCounts.Type
 
+export const ErrorOutcomeCounts = Schema.Record(Schema.Literals(ERROR_OUTCOMES), Count)
+export type ErrorOutcomeCounts = typeof ErrorOutcomeCounts.Type
+
 export const TotalsByRole = Schema.Record(Schema.Literals(ROLES), TokenTotals)
 export const TotalsBySource = Schema.Record(Schema.Literals(USAGE_SOURCES), TokenTotals)
 
 export const failureCount = (outcomes: OutcomeCounts): number =>
   Num.sumAll(FAILURE_OUTCOMES.map(outcome => outcomes[outcome]))
 
-const toolRow = <Name extends Schema.Top>(tool: Name) =>
-  Schema.Struct({
-    tool,
-    invocations: Count,
-    outcomes: OutcomeCounts,
-    results: Count,
+const ScopeScripts = Schema.Struct({
+  results: Count,
+  cut: Count,
+  declaredLimit: Count,
+})
+
+export const Scripts = Schema.Struct({
+  invocations: Count,
+  matched: Count,
+  unmatchedCalls: Count,
+  interruptedUnmatched: Count,
+  unmatchedResults: Count,
+  outcomes: OutcomeCounts,
+  output: Schema.Struct({
     bytes: Count,
     meanBytes: Schema.NullOr(Amount),
     medianBytes: Schema.NullOr(Count),
     p90Bytes: Schema.NullOr(Count),
-    share: Share,
-  })
-
-const tools = <Name extends Schema.Top>(tool: Name) =>
-  Schema.Struct({
-    invocations: Count,
-    matched: Count,
-    unmatchedCalls: Count,
-    interruptedUnmatched: Count,
-    unmatchedResults: Count,
-    outcomes: OutcomeCounts,
-    candidateSequences: Schema.Struct({ repeatedErrors: Count, recoveries: Count }),
-    byTool: Schema.Array(toolRow(tool)),
-  })
-const Tools = tools(Schema.String)
-export type Tools = typeof Tools.Type
-
-export const Reads = Schema.Struct({
-  calls: Count,
-  failed: Count,
-  images: Count,
-  unknownCoverage: Count,
-  bytes: Count,
-  relations: Schema.Struct({
-    first: Count,
-    pagination: Count,
-    disjoint: Count,
-    overlap: Count,
-    image: Count,
-    unknown: Count,
+    cut: Count,
+    cutShare: Schema.NullOr(Share),
   }),
-  overlap: Schema.Struct({
-    identical: Count,
-    changed: Count,
-    afterCompaction: Count,
-    afterContextEdit: Count,
-    afterOwnWrite: Count,
-    lines: Count,
-    bytes: Count,
+  byScope: Schema.Struct({
+    lead: ScopeScripts,
+    child: ScopeScripts,
   }),
-  truncation: Schema.Struct({ lines: Count, bytes: Count, firstLine: Count }),
-  limited: Count,
-  crossAgent: Schema.Struct({ paths: Count, reads: Count }),
+  declaredLimits: Schema.Array(Schema.Struct({ limit: Count, results: Count })),
+  nestedCoverage: Schema.Struct({
+    results: Count,
+    recorded: Count,
+    missing: Count,
+    malformed: Count,
+    incomplete: Count,
+    malformedCalls: Count,
+    argumentsOmitted: Count,
+  }),
+  meanOpsPerRecordedScript: Schema.NullOr(Amount),
 })
-export type Reads = typeof Reads.Type
+export type Scripts = typeof Scripts.Type
 
-const gitRow = <Operation extends Schema.Top>(operation: Operation) =>
+const DurationSummary = Schema.Struct({
+  samples: Count,
+  medianMs: Schema.NullOr(Amount),
+  p90Ms: Schema.NullOr(Amount),
+  maxMs: Schema.NullOr(Amount),
+})
+
+const operationRow = <Name extends Schema.Top>(tool: Name) =>
   Schema.Struct({
-    tool: Schema.Literals(['bash', 'git_inspect']),
-    operation,
-    requests: Count,
-    repeats: Count,
-    identicalResults: Count,
-    truncated: Count,
+    tool,
+    total: Count,
+    nested: Count,
+    direct: Count,
+    ok: Count,
+    error: Count,
+    unfinished: Count,
+    unmatched: Count,
+    errorOutcomes: ErrorOutcomeCounts,
+    share: Share,
+    durations: DurationSummary,
   })
 
-const git = <Operation extends Schema.Top>(operation: Operation) =>
+const actionRow = <Key extends Schema.Top>(key: Key) =>
   Schema.Struct({
-    requests: Count,
-    whole: Count,
-    inCompound: Count,
-    truncated: Count,
-    repeats: Schema.Struct({
+    key,
+    count: Count,
+    errors: Count,
+  })
+
+const devTools = <
+  WorkAction extends Schema.Top,
+  WorkAccess extends Schema.Top,
+  WorkspaceAction extends Schema.Top,
+  ReadUrlMode extends Schema.Top,
+>(
+  workAction: WorkAction,
+  workAccess: WorkAccess,
+  workspaceAction: WorkspaceAction,
+  readUrlMode: ReadUrlMode
+) =>
+  Schema.Struct({
+    work: Schema.Array(actionRow(workAction)),
+    workAccess: Schema.Array(Schema.Struct({ key: workAccess, count: Count })),
+    workspace: Schema.Array(actionRow(workspaceAction)),
+    readUrl: Schema.Array(actionRow(readUrlMode)),
+  })
+
+const operations = <
+  ToolName extends Schema.Top,
+  WorkAction extends Schema.Top,
+  WorkAccess extends Schema.Top,
+  WorkspaceAction extends Schema.Top,
+  ReadUrlMode extends Schema.Top,
+>(
+  tool: ToolName,
+  workAction: WorkAction,
+  workAccess: WorkAccess,
+  workspaceAction: WorkspaceAction,
+  readUrlMode: ReadUrlMode
+) =>
+  Schema.Struct({
+    total: Count,
+    nested: Count,
+    direct: Count,
+    ok: Count,
+    error: Count,
+    unfinished: Count,
+    unmatched: Count,
+    errorOutcomes: ErrorOutcomeCounts,
+    reads: Schema.Struct({
       requests: Count,
-      identicalResults: Count,
-      changedResults: Count,
-      unknownResults: Count,
+      repeated: Count,
+      unknown: Count,
     }),
-    byOperation: Schema.Array(gitRow(operation)),
+    devTools: devTools(workAction, workAccess, workspaceAction, readUrlMode),
+    byTool: Schema.Array(operationRow(tool)),
   })
-const Git = git(Schema.String)
-export type Git = typeof Git.Type
+
+const Operations = operations(
+  Schema.String,
+  Schema.String,
+  Schema.String,
+  Schema.String,
+  Schema.String
+)
+export type Operations = typeof Operations.Type
 
 const Distribution = Schema.NullOr(Schema.Struct({ median: Amount, p90: Amount, max: Amount }))
 export type Distribution = typeof Distribution.Type
@@ -305,32 +246,33 @@ export const Context = Schema.Struct({
 })
 export type Context = typeof Context.Type
 
-const lead = <Name extends Schema.Top>(tool: Name) =>
-  Schema.NullOr(
-    Schema.Struct({
-      sessions: Count,
-      toolCallsPerSession: Schema.Struct({ median: Count, minimum: Count, maximum: Count }),
-      toolResults: Schema.Struct({
-        results: Count,
-        bytes: Count,
-        meanBytes: Schema.NullOr(Amount),
-        byTool: Schema.Array(Schema.Struct({ tool, results: Count, bytes: Count, share: Share })),
-      }),
-      children: Schema.Struct({
-        agentAttempts: Count,
-        processAttempts: Count,
-        meanPerSession: Amount,
-        sessionShare: Share,
-      }),
-      latency: Schema.Struct({ requests: Count, p50Ms: Schema.Finite, p90Ms: Schema.Finite }),
-      timeSplit: Schema.Struct({
-        modelMs: Schema.Finite,
-        toolMs: Schema.Finite,
-        userMs: Schema.Finite,
-      }),
-    })
-  )
-const Lead = lead(Schema.String)
+export const Lead = Schema.NullOr(
+  Schema.Struct({
+    sessions: Count,
+    scriptCallsPerSession: Schema.Struct({ median: Count, minimum: Count, maximum: Count }),
+    legacyDirectCalls: Count,
+    scriptOutput: Schema.Struct({
+      results: Count,
+      bytes: Count,
+      meanBytes: Schema.NullOr(Amount),
+      medianBytes: Schema.NullOr(Count),
+      p90Bytes: Schema.NullOr(Count),
+      cut: Count,
+    }),
+    children: Schema.Struct({
+      agentAttempts: Count,
+      processAttempts: Count,
+      meanPerSession: Amount,
+      sessionShare: Share,
+    }),
+    latency: Schema.Struct({ requests: Count, p50Ms: Schema.Finite, p90Ms: Schema.Finite }),
+    timeSplit: Schema.Struct({
+      modelMs: Schema.Finite,
+      toolMs: Schema.Finite,
+      userMs: Schema.Finite,
+    }),
+  })
+)
 export type Lead = typeof Lead.Type
 
 export const Attribution = Schema.Struct({
@@ -345,14 +287,21 @@ export type Attribution = typeof Attribution.Type
 export const Sample = Schema.Struct({
   leadSessions: Count,
   childSessions: Count,
+  legacyDirectSessions: Count,
   requests: Count,
-  toolCalls: Count,
+  scriptCalls: Count,
+  legacyDirectCalls: Count,
+  operations: Count,
   firstDate: IsoDate,
   lastDate: IsoDate,
 })
 export type Sample = typeof Sample.Type
 
 const ExportedTool = Schema.Literals([...EXPORTED_TOOLS, 'other'])
+const ExportedWorkAction = Schema.Literals([...EXPORTED_WORK_ACTIONS, 'other'])
+const ExportedWorkAccess = Schema.Literals([...EXPORTED_WORK_ACCESS, 'other'])
+const ExportedWorkspaceAction = Schema.Literals([...EXPORTED_WORKSPACE_ACTIONS, 'other'])
+const ExportedReadUrlMode = Schema.Literals([...EXPORTED_READ_URL_MODES, 'other'])
 
 export const UsageExport = Schema.Struct({
   period: Schema.Struct({ start: Schema.NullOr(IsoDate), end: Schema.NullOr(IsoDate) }),
@@ -371,10 +320,15 @@ export const UsageExport = Schema.Struct({
     ),
   }),
   attribution: Attribution,
-  tools: tools(ExportedTool),
-  reads: Reads,
-  git: git(Schema.Literals([...GIT_COMMANDS, 'staged-diff', 'files', 'invalid', 'other'])),
+  scripts: Scripts,
+  operations: operations(
+    ExportedTool,
+    ExportedWorkAction,
+    ExportedWorkAccess,
+    ExportedWorkspaceAction,
+    ExportedReadUrlMode
+  ),
   context: Context,
-  lead: lead(ExportedTool),
+  lead: Lead,
 })
 export type UsageExport = typeof UsageExport.Type

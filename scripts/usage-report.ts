@@ -7,12 +7,10 @@ import {
   type CallFact,
   effortOf,
   type Facts,
-  type GitFact,
   modelOf,
-  type Range,
-  type ReadFact,
+  type OperationFact,
   recordedRoles,
-  type RequestedRange,
+  type ScriptFact,
   sessionFacts,
   type UsageFact,
 } from './usage-facts.ts'
@@ -20,20 +18,26 @@ import {
   type Attribution,
   type Context,
   type Distribution,
+  ERROR_OUTCOMES,
+  type ErrorOutcome,
+  type ErrorOutcomeCounts,
   EXPORTED_EFFORTS,
+  EXPORTED_READ_URL_MODES,
   EXPORTED_TOOLS,
+  EXPORTED_WORK_ACCESS,
+  EXPORTED_WORK_ACTIONS,
+  EXPORTED_WORKSPACE_ACTIONS,
   failureCount,
-  type Git,
   type Lead,
+  type Operations,
   type Outcome,
   OUTCOMES,
   type OutcomeCounts,
-  type Reads,
   type Role,
   ROLES,
   type Sample,
+  type Scripts,
   type TokenTotals,
-  type Tools,
   type TotalsByRole,
   type TotalsBySource,
   USAGE_SOURCES,
@@ -83,9 +87,8 @@ export const analyze = (sessions: readonly SessionAnalysis[]): Analysis => {
       usage: all.flatMap(facts => facts.usage),
       calls: all.flatMap(facts => facts.calls),
       results: all.flatMap(facts => facts.results),
-      sequences: all.flatMap(facts => facts.sequences),
-      reads: all.flatMap(facts => facts.reads),
-      git: all.flatMap(facts => facts.git),
+      scripts: all.flatMap(facts => facts.scripts),
+      operations: all.flatMap(facts => facts.operations),
       compactions: all.flatMap(facts => facts.compactions),
       time: all.flatMap(facts => facts.time),
       attempts: all.flatMap(facts => facts.attempts),
@@ -151,14 +154,25 @@ const recordOf = <K extends string, V>(
 const outcomeCounts = (outcomes: readonly Outcome[]): OutcomeCounts =>
   recordOf(OUTCOMES, outcome => Arr.countBy(outcomes, value => value === outcome))
 
+const errorOutcomeCounts = (outcomes: readonly ErrorOutcome[]): ErrorOutcomeCounts =>
+  recordOf(ERROR_OUTCOMES, outcome => Arr.countBy(outcomes, value => value === outcome))
+
 interface Names {
   readonly tool: (name: string) => string
   readonly effort: (level: string | undefined) => string
+  readonly workAction: (action: string | undefined) => string
+  readonly workAccess: (access: string | undefined) => string
+  readonly workspaceAction: (action: string | undefined) => string
+  readonly readUrlMode: (mode: string) => string
 }
 
 export const privateNames: Names = {
   tool: name => name,
   effort: level => level ?? 'unrecorded',
+  workAction: action => action ?? 'unrecorded',
+  workAccess: access => access ?? 'unrecorded',
+  workspaceAction: action => action ?? 'unrecorded',
+  readUrlMode: mode => mode,
 }
 
 const allowed = (values: readonly string[]) => (value: string) =>
@@ -167,6 +181,11 @@ const allowed = (values: readonly string[]) => (value: string) =>
 export const exportNames: Names = {
   tool: allowed(EXPORTED_TOOLS),
   effort: level => (level === undefined ? 'unrecorded' : allowed(EXPORTED_EFFORTS)(level)),
+  workAction: action => (action === undefined ? 'other' : allowed(EXPORTED_WORK_ACTIONS)(action)),
+  workAccess: access => (access === undefined ? 'other' : allowed(EXPORTED_WORK_ACCESS)(access)),
+  workspaceAction: action =>
+    action === undefined ? 'other' : allowed(EXPORTED_WORKSPACE_ACTIONS)(action),
+  readUrlMode: allowed(EXPORTED_READ_URL_MODES),
 }
 
 export interface GroupRow {
@@ -186,139 +205,171 @@ const groupRows = (usage: readonly UsageFact[], keyOf: (fact: UsageFact) => stri
 const totalsOf = <A extends UsageFact>(usage: readonly A[], predicate: (fact: A) => boolean) =>
   tokenTotals(usage.filter(predicate).map(fact => fact.usage))
 
-const returnedBytes = (calls: readonly CallFact[]): number[] =>
-  calls.flatMap(call => (call.outcome === 'unmatched' ? [] : [call.bytes]))
-
-const toolsSummary = (
+const scriptsSummary = (
   calls: readonly CallFact[],
   results: Facts['results'],
-  sequences: Facts['sequences'],
-  names: Names
-): Tools => {
-  const total = Num.sumAll(returnedBytes(calls))
-  const rows = Object.entries(Arr.groupBy(calls, call => names.tool(call.tool))).map(
-    ([tool, group]) => {
-      const sizes = returnedBytes(group)
-      const bytes = Num.sumAll(sizes)
-      const rank = Arr.isReadonlyArrayNonEmpty(sizes) ? nearestRanks(sizes) : () => null
-      return {
-        tool,
-        invocations: group.length,
-        outcomes: outcomeCounts(group.map(call => call.outcome)),
-        results: sizes.length,
-        bytes,
-        meanBytes: sizes.length === 0 ? null : bytes / sizes.length,
-        medianBytes: rank(50),
-        p90Bytes: rank(90),
-        share: total === 0 ? 0 : bytes / total,
-      }
+  scripts: readonly ScriptFact[]
+): Scripts => {
+  const scriptCalls = calls.filter(call => call.tool === 'codemode')
+  const sizes = scripts.map(script => script.bytes)
+  const bytes = Num.sumAll(sizes)
+  const rank = Arr.isReadonlyArrayNonEmpty(sizes) ? nearestRanks(sizes) : () => null
+  const cut = Arr.countBy(scripts, script => script.cut)
+  const byScope = {
+    lead: { results: 0, cut: 0, declaredLimit: 0 },
+    child: { results: 0, cut: 0, declaredLimit: 0 },
+  }
+  const declaredLimits = new Map<number, number>()
+  const nestedCoverage = {
+    results: scripts.length,
+    recorded: 0,
+    missing: 0,
+    malformed: 0,
+    incomplete: 0,
+    malformedCalls: 0,
+    argumentsOmitted: 0,
+  }
+  let nestedOperations = 0
+  for (const script of scripts) {
+    byScope[script.scope].results++
+    if (script.cut) byScope[script.scope].cut++
+    if (script.declaredLimit !== undefined) {
+      byScope[script.scope].declaredLimit++
+      declaredLimits.set(script.declaredLimit, (declaredLimits.get(script.declaredLimit) ?? 0) + 1)
     }
-  )
+    const { nested } = script
+    if (nested.coverage === 'recorded') {
+      nestedCoverage.recorded++
+      if (!nested.complete) nestedCoverage.incomplete++
+      nestedCoverage.malformedCalls += nested.malformedCalls
+      nestedCoverage.argumentsOmitted += nested.argumentsOmitted
+      nestedOperations += nested.operations
+    } else {
+      nestedCoverage[nested.coverage]++
+    }
+  }
   return {
-    invocations: calls.length,
-    matched: Arr.countBy(calls, call => call.outcome !== 'unmatched'),
-    unmatchedCalls: Arr.countBy(calls, call => call.outcome === 'unmatched'),
+    invocations: scriptCalls.length,
+    matched: Arr.countBy(scriptCalls, call => call.outcome !== 'unmatched'),
+    unmatchedCalls: Arr.countBy(scriptCalls, call => call.outcome === 'unmatched'),
     interruptedUnmatched: Arr.countBy(
-      calls,
+      scriptCalls,
       call => call.outcome === 'unmatched' && call.interrupted
     ),
-    unmatchedResults: Arr.countBy(results, result => !result.matched),
-    outcomes: outcomeCounts(calls.map(call => call.outcome)),
-    candidateSequences: {
-      repeatedErrors: Arr.countBy(sequences, sequence => sequence.kind === 'repeated-error'),
-      recoveries: Arr.countBy(sequences, sequence => sequence.kind === 'recovery'),
+    unmatchedResults: Arr.countBy(results, result => result.tool === 'codemode' && !result.matched),
+    outcomes: outcomeCounts(scriptCalls.map(call => call.outcome)),
+    output: {
+      bytes,
+      meanBytes: sizes.length === 0 ? null : bytes / sizes.length,
+      medianBytes: rank(50),
+      p90Bytes: rank(90),
+      cut,
+      cutShare: scripts.length === 0 ? null : cut / scripts.length,
     },
-    byTool: rows.toSorted((a, b) => b.bytes - a.bytes || a.tool.localeCompare(b.tool)),
+    byScope,
+    declaredLimits: [...declaredLimits]
+      .toSorted(([a], [b]) => a - b)
+      .map(([limit, count]) => ({ limit, results: count })),
+    nestedCoverage,
+    meanOpsPerRecordedScript:
+      nestedCoverage.recorded === 0 ? null : nestedOperations / nestedCoverage.recorded,
   }
 }
 
-type TextRead = Extract<ReadFact, { coverage: 'text' }>
-type RelationKind = TextRead['relation']['kind']
+const actionRows = (
+  items: readonly { readonly key: string; readonly isError: boolean }[]
+): { readonly key: string; readonly count: number; readonly errors: number }[] =>
+  Object.entries(Arr.groupBy(items, item => item.key))
+    .map(([key, group]) => ({
+      key,
+      count: group.length,
+      errors: Arr.countBy(group, item => item.isError),
+    }))
+    .toSorted((a, b) => b.count - a.count || a.key.localeCompare(b.key))
 
-const isTextRead = (read: ReadFact): read is TextRead => read.coverage === 'text'
-
-const readsSummary = (reads: readonly ReadFact[]): Reads => {
-  const returned = reads.filter(read => read.coverage !== 'failed')
-  const texts = returned.filter(isTextRead)
-  const overlaps = texts.flatMap(read => (read.relation.kind === 'overlap' ? [read.relation] : []))
-  const relation = (kind: RelationKind) => Arr.countBy(texts, read => read.relation.kind === kind)
-  const absolute = returned.flatMap(read =>
-    read.file?.identity.kind === 'absolute'
-      ? [{ path: read.file.identity.path, session: read.session }]
-      : []
+const operationsSummary = (
+  operations: readonly OperationFact[],
+  scripts: readonly ScriptFact[],
+  names: Names
+): Operations => {
+  const total = operations.length
+  const errorOutcomes = errorOutcomeCounts(
+    operations.flatMap(op => (op.errorOutcome === undefined ? [] : [op.errorOutcome]))
   )
-  const shared = Object.values(Arr.groupBy(absolute, read => read.path)).filter(
-    group => new Set(group.map(read => read.session)).size > 1
-  )
-  const images = Arr.countBy(returned, read => read.coverage === 'image')
-  const unknownCoverage = Arr.countBy(returned, read => read.coverage === 'unknown')
-  return {
-    calls: reads.length,
-    failed: reads.length - returned.length,
-    images,
-    unknownCoverage,
-    bytes: Num.sumAll(returned.map(read => read.bytes)),
-    relations: {
-      first: relation('first'),
-      pagination: relation('pagination'),
-      disjoint: relation('disjoint'),
-      overlap: relation('overlap'),
-      image: images,
-      unknown: relation('unknown') + unknownCoverage,
-    },
-    overlap: {
-      identical: Arr.countBy(overlaps, overlap => overlap.identical),
-      changed: Arr.countBy(overlaps, overlap => !overlap.identical),
-      afterCompaction: Arr.countBy(overlaps, overlap => overlap.afterCompaction),
-      afterContextEdit: Arr.countBy(overlaps, overlap => overlap.afterContextEdit),
-      afterOwnWrite: Arr.countBy(overlaps, overlap => overlap.afterOwnWrite),
-      lines: Num.sumAll(overlaps.map(overlap => overlap.lines)),
-      bytes: Num.sumAll(overlaps.map(overlap => overlap.bytes)),
-    },
-    truncation: {
-      lines: Arr.countBy(texts, read => read.stop === 'lines'),
-      bytes: Arr.countBy(texts, read => read.stop === 'bytes'),
-      firstLine: Arr.countBy(texts, read => read.stop === 'first-line'),
-    },
-    limited: Arr.countBy(texts, read => read.stop === 'limit'),
-    crossAgent: {
-      paths: shared.length,
-      reads: Num.sumAll(shared.map(group => group.length)),
-    },
-  }
-}
-
-const gitSummary = (git: readonly GitFact[]): Git => {
-  const rows = Object.values(Arr.groupBy(git, fact => `${fact.tool}\u0000${fact.operation}`)).map(
-    group => {
-      const { tool, operation } = Arr.headNonEmpty(group)
+  const byTool = Object.entries(Arr.groupBy(operations, op => names.tool(op.tool)))
+    .map(([tool, group]) => {
+      const durations = group.flatMap(op => (op.durationMs === undefined ? [] : [op.durationMs]))
+      const rank = Arr.isReadonlyArrayNonEmpty(durations) ? nearestRanks(durations) : () => null
       return {
         tool,
-        operation,
-        requests: group.length,
-        repeats: Arr.countBy(group, fact => fact.repeat !== undefined),
-        identicalResults: Arr.countBy(group, fact => fact.repeat === 'identical'),
-        truncated: Arr.countBy(group, fact => fact.truncated),
+        total: group.length,
+        nested: Arr.countBy(group, op => op.via === 'nested'),
+        direct: Arr.countBy(group, op => op.via === 'direct'),
+        ok: Arr.countBy(group, op => op.status === 'ok'),
+        error: Arr.countBy(group, op => op.status === 'error'),
+        unfinished: Arr.countBy(group, op => op.status === 'unfinished'),
+        unmatched: Arr.countBy(group, op => op.status === 'unmatched'),
+        errorOutcomes: errorOutcomeCounts(
+          group.flatMap(op => (op.errorOutcome === undefined ? [] : [op.errorOutcome]))
+        ),
+        share: total === 0 ? 0 : group.length / total,
+        durations: {
+          samples: durations.length,
+          medianMs: rank(50),
+          p90Ms: rank(90),
+          maxMs: rank(100),
+        },
       }
-    }
+    })
+    .toSorted((a, b) => b.total - a.total || a.tool.localeCompare(b.tool))
+  const workItems = operations.flatMap(op =>
+    op.tool === 'work' && op.input.kind === 'work'
+      ? [{ key: names.workAction(op.input.action), isError: op.status === 'error' }]
+      : []
+  )
+  const workAccessCounts = Object.entries(
+    Arr.groupBy(
+      operations.flatMap(op => {
+        if (op.tool !== 'work' || op.input.kind !== 'work') return []
+        const raw = op.input.access ?? (op.input.action === 'delegate' ? 'read-only' : undefined)
+        return raw === undefined ? [] : [names.workAccess(raw)]
+      }),
+      key => key
+    )
+  )
+    .map(([key, group]) => ({ key, count: group.length }))
+    .toSorted((a, b) => b.count - a.count || a.key.localeCompare(b.key))
+  const workspaceItems = operations.flatMap(op =>
+    op.tool === 'workspace' && op.input.kind === 'workspace'
+      ? [{ key: names.workspaceAction(op.input.action), isError: op.status === 'error' }]
+      : []
+  )
+  const readUrlItems = operations.flatMap(op =>
+    op.tool === 'read_url' && op.input.kind === 'read-url'
+      ? [{ key: names.readUrlMode(op.input.mode), isError: op.status === 'error' }]
+      : []
   )
   return {
-    requests: git.length,
-    whole: Arr.countBy(git, fact => fact.whole),
-    inCompound: Arr.countBy(git, fact => !fact.whole),
-    truncated: Arr.countBy(git, fact => fact.truncated),
-    repeats: {
-      requests: Arr.countBy(git, fact => fact.repeat !== undefined),
-      identicalResults: Arr.countBy(git, fact => fact.repeat === 'identical'),
-      changedResults: Arr.countBy(git, fact => fact.repeat === 'changed'),
-      unknownResults: Arr.countBy(git, fact => fact.repeat === 'unknown'),
+    total,
+    nested: Arr.countBy(operations, op => op.via === 'nested'),
+    direct: Arr.countBy(operations, op => op.via === 'direct'),
+    ok: Arr.countBy(operations, op => op.status === 'ok'),
+    error: Arr.countBy(operations, op => op.status === 'error'),
+    unfinished: Arr.countBy(operations, op => op.status === 'unfinished'),
+    unmatched: Arr.countBy(operations, op => op.status === 'unmatched'),
+    errorOutcomes,
+    reads: {
+      requests: Num.sumAll(scripts.map(script => script.reads.requests)),
+      repeated: Num.sumAll(scripts.map(script => script.reads.repeated)),
+      unknown: Num.sumAll(scripts.map(script => script.reads.unknown)),
     },
-    byOperation: rows.toSorted(
-      (a, b) =>
-        b.requests - a.requests ||
-        a.tool.localeCompare(b.tool) ||
-        a.operation.localeCompare(b.operation)
-    ),
+    devTools: {
+      work: actionRows(workItems),
+      workAccess: workAccessCounts,
+      workspace: actionRows(workspaceItems),
+      readUrl: actionRows(readUrlItems),
+    },
+    byTool,
   }
 }
 
@@ -378,7 +429,7 @@ const contextSummary = (
   }
 }
 
-const leadSummary = (facts: Facts, period: Period, names: Names): Lead => {
+const leadSummary = (facts: Facts, period: Period): Lead => {
   const inPeriod = within(period)
   const requests = facts.usage.filter(
     (fact): fact is RequestFact => isRequest(fact) && fact.role === 'lead' && inPeriod(fact)
@@ -390,8 +441,16 @@ const leadSummary = (facts: Facts, period: Period, names: Names): Lead => {
     values: readonly A[]
   ) => values.filter(value => measured.has(value.session) && inPeriod(value))
   const calls = inSessions(facts.calls)
-  const callsIn = Arr.groupBy(calls, call => call.session)
-  const toolCalls = Arr.map(sessions, session => callsIn[session]?.length ?? 0)
+  const scriptCalls = calls.filter(call => call.tool === 'codemode')
+  const legacyDirectCalls = calls.length - scriptCalls.length
+  const scriptsBySession = Arr.groupBy(scriptCalls, call => call.session)
+  const perSession = Arr.map(sessions, session => scriptsBySession[session]?.length ?? 0)
+  const scripts = inSessions(facts.scripts)
+  const scriptSizes = scripts.map(script => script.bytes)
+  const scriptBytes = Num.sumAll(scriptSizes)
+  const scriptRank = Arr.isReadonlyArrayNonEmpty(scriptSizes)
+    ? nearestRanks(scriptSizes)
+    : () => null
   const attemptsIn = Arr.groupBy(
     inSessions(facts.attempts),
     fact => `${fact.kind}\u0000${fact.session}`
@@ -404,36 +463,21 @@ const leadSummary = (facts: Facts, period: Period, names: Names): Lead => {
   const time = inSessions(facts.time)
   const spent = (category: 'model' | 'tool' | 'user') =>
     Num.sumAll(time.filter(fact => fact.category === category).map(fact => fact.ms))
-  const results = returnedBytes(calls)
-  const bytes = Num.sumAll(results)
-  const byTool = Object.entries(
-    Arr.groupBy(
-      calls.filter(call => call.outcome !== 'unmatched'),
-      call => names.tool(call.tool)
-    )
-  )
-    .map(([tool, group]) => {
-      const toolBytes = Num.sumAll(returnedBytes(group))
-      return {
-        tool,
-        results: group.length,
-        bytes: toolBytes,
-        share: bytes === 0 ? 0 : toolBytes / bytes,
-      }
-    })
-    .toSorted((a, b) => b.bytes - a.bytes || a.tool.localeCompare(b.tool))
   return {
     sessions: sessions.length,
-    toolCallsPerSession: {
-      median: nearestRanks(toolCalls)(50),
-      minimum: Arr.min(toolCalls, Order.Number),
-      maximum: Arr.max(toolCalls, Order.Number),
+    scriptCallsPerSession: {
+      median: nearestRanks(perSession)(50),
+      minimum: Arr.min(perSession, Order.Number),
+      maximum: Arr.max(perSession, Order.Number),
     },
-    toolResults: {
-      results: results.length,
-      bytes,
-      meanBytes: results.length === 0 ? null : bytes / results.length,
-      byTool,
+    legacyDirectCalls,
+    scriptOutput: {
+      results: scripts.length,
+      bytes: scriptBytes,
+      meanBytes: scriptSizes.length === 0 ? null : scriptBytes / scriptSizes.length,
+      medianBytes: scriptRank(50),
+      p90Bytes: scriptRank(90),
+      cut: Arr.countBy(scripts, script => script.cut),
     },
     children: {
       agentAttempts,
@@ -469,9 +513,8 @@ export interface PeriodSummary {
     readonly skill: readonly GroupRow[]
   }
   readonly attribution: Attribution
-  readonly tools: Tools
-  readonly reads: Reads
-  readonly git: Git
+  readonly scripts: Scripts
+  readonly operations: Operations
   readonly context: Context
   readonly lead: Lead
 }
@@ -481,10 +524,14 @@ export const summarize = (facts: Facts, period: Period, names: Names): PeriodSum
   const usage = facts.usage.filter(inPeriod)
   const calls = facts.calls.filter(inPeriod)
   const results = facts.results.filter(inPeriod)
+  const scripts = facts.scripts.filter(inPeriod)
+  const operations = facts.operations.filter(inPeriod)
   const located = [...usage, ...calls, ...results]
   const sessionsOf = (role: (role: Role) => boolean) =>
     new Set(located.flatMap(fact => (role(fact.role) ? [fact.session] : [])))
   const childSessions = sessionsOf(role => role !== 'lead')
+  const legacyDirect = calls.filter(call => call.tool !== 'codemode')
+  const legacyDirectSessions = new Set(legacyDirect.map(call => call.session)).size
   const times = located.map(fact => fact.at)
   const requests = usage.filter(isRequest)
   return {
@@ -497,8 +544,11 @@ export const summarize = (facts: Facts, period: Period, names: Names): PeriodSum
       ? {
           leadSessions: sessionsOf(role => role === 'lead').size,
           childSessions: childSessions.size,
+          legacyDirectSessions,
           requests: requests.length,
-          toolCalls: calls.length,
+          scriptCalls: calls.length - legacyDirect.length,
+          legacyDirectCalls: legacyDirect.length,
+          operations: operations.length,
           firstDate: isoDate(Arr.min(times, Order.Number)),
           lastDate: isoDate(Arr.max(times, Order.Number)),
         }
@@ -527,11 +577,10 @@ export const summarize = (facts: Facts, period: Period, names: Names): PeriodSum
       childSessions: childSessions.size,
       unattributedChildSessions: sessionsOf(role => role === 'unattributed').size,
     },
-    tools: toolsSummary(calls, results, facts.sequences.filter(inPeriod), names),
-    reads: readsSummary(facts.reads.filter(inPeriod)),
-    git: gitSummary(facts.git.filter(inPeriod)),
+    scripts: scriptsSummary(calls, results, scripts),
+    operations: operationsSummary(operations, scripts, names),
     context: contextSummary(usage, facts.compactions.filter(inPeriod)),
-    lead: leadSummary(facts, period, names),
+    lead: leadSummary(facts, period),
   }
 }
 
@@ -547,154 +596,47 @@ const capped = (refs: readonly string[]): Refs => ({
   refs: refs.slice(0, DRILLDOWN_ROWS),
 })
 
-interface ReadCall {
-  readonly ref: string
-  readonly requested: RequestedRange | null
-  readonly returned: Range | null
-  readonly relation: string
-  readonly earlier: string | null
-}
-
 export interface Drilldowns {
-  readonly reads: readonly {
-    readonly session: string
-    readonly path: string
-    readonly reads: number
-    readonly overlaps: number
-    readonly identical: number
-    readonly changed: number
-    readonly bytes: number
-    readonly overlapBytes: number
-    readonly truncated: number
-    readonly calls: readonly ReadCall[]
-  }[]
-  readonly readCoverage: { readonly unknown: Refs; readonly failed: Refs }
-  readonly git: readonly {
-    readonly session: string
-    readonly tool: string
-    readonly operation: string
-    readonly key: string
-    readonly requests: number
-    readonly identicalResults: number
-    readonly truncated: number
-    readonly refs: readonly string[]
-  }[]
-  readonly candidateSequences: readonly {
-    readonly kind: string
-    readonly tool: string
-    readonly earlier: string
-    readonly later: string
-  }[]
-  readonly outcomes: Record<Exclude<Outcome, 'returned'>, Refs>
+  readonly scriptOutcomes: Record<Exclude<Outcome, 'returned'>, Refs>
+  readonly cutScripts: Refs
+  readonly operationErrors: Record<ErrorOutcome, Refs>
+  readonly unfinishedOperations: Refs
   readonly unmatchedResults: Refs
 }
 
-const readCall = (read: ReadFact): ReadCall =>
-  isTextRead(read)
-    ? {
-        ref: read.ref,
-        requested: read.requested,
-        returned: read.returned,
-        relation: read.relation.kind,
-        earlier: read.relation.kind === 'overlap' ? read.relation.earlier : null,
-      }
-    : {
-        ref: read.ref,
-        requested: read.requested ?? null,
-        returned: null,
-        relation: read.coverage,
-        earlier: null,
-      }
-
 export const drilldowns = (facts: Facts, period: Period): Drilldowns => {
   const inPeriod = within(period)
-  const reads = facts.reads.filter(inPeriod)
-  const identified = reads.flatMap(read =>
-    read.coverage === 'failed' || read.file === undefined ? [] : [{ read, file: read.file }]
-  )
-  const readRows = Object.values(
-    Arr.groupBy(identified, ({ read, file }) => `${read.session}\u0000${file.key}`)
-  )
-    .filter(group => group.length > 1)
-    .map(group => {
-      const { read: first, file } = Arr.headNonEmpty(group)
-      const members = group.map(({ read }) => read)
-      const overlaps = members
-        .filter(isTextRead)
-        .flatMap(read => (read.relation.kind === 'overlap' ? [read.relation] : []))
-      return {
-        session: first.session,
-        path: file.path,
-        reads: members.length,
-        overlaps: overlaps.length,
-        identical: Arr.countBy(overlaps, overlap => overlap.identical),
-        changed: Arr.countBy(overlaps, overlap => !overlap.identical),
-        bytes: Num.sumAll(members.map(read => read.bytes)),
-        overlapBytes: Num.sumAll(overlaps.map(overlap => overlap.bytes)),
-        truncated: Arr.countBy(
-          members,
-          read => isTextRead(read) && read.stop !== 'complete' && read.stop !== 'limit'
-        ),
-        calls: members.slice(0, DRILLDOWN_ROWS).map(readCall),
-      }
-    })
-    .toSorted(
-      (a, b) =>
-        b.overlaps - a.overlaps ||
-        b.reads - a.reads ||
-        b.bytes - a.bytes ||
-        a.session.localeCompare(b.session) ||
-        a.path.localeCompare(b.path)
+  const scriptCalls = facts.calls.filter(call => call.tool === 'codemode' && inPeriod(call))
+  const scripts = facts.scripts.filter(inPeriod)
+  const operations = facts.operations.filter(inPeriod)
+  const scriptRef = (outcome: Exclude<Outcome, 'returned'>) =>
+    capped(scriptCalls.filter(call => call.outcome === outcome).map(call => call.ref))
+  const opErrorRef = (outcome: ErrorOutcome) =>
+    capped(
+      operations
+        .filter(op => op.status === 'error' && op.errorOutcome === outcome)
+        .map(op => op.ref)
     )
-    .slice(0, DRILLDOWN_ROWS)
-  const gitRows = Object.values(
-    Arr.groupBy(facts.git.filter(inPeriod), fact => `${fact.session}\u0000${fact.key}`)
-  )
-    .filter(group => group.length > 1)
-    .map(group => {
-      const { session, tool, operation, key } = Arr.headNonEmpty(group)
-      return {
-        session,
-        tool,
-        operation,
-        key,
-        requests: group.length,
-        identicalResults: Arr.countBy(group, fact => fact.repeat === 'identical'),
-        truncated: Arr.countBy(group, fact => fact.truncated),
-        refs: group.map(fact => fact.ref).slice(0, DRILLDOWN_ROWS),
-      }
-    })
-    .toSorted(
-      (a, b) =>
-        b.requests - a.requests || a.session.localeCompare(b.session) || a.key.localeCompare(b.key)
-    )
-    .slice(0, DRILLDOWN_ROWS)
-  const calls = facts.calls.filter(inPeriod)
-  const refsOf = (outcome: Outcome) =>
-    capped(calls.filter(call => call.outcome === outcome).map(call => call.ref))
-  const coverageRefs = (coverage: 'unknown' | 'failed') =>
-    capped(reads.filter(read => read.coverage === coverage).map(read => read.ref))
   return {
-    reads: readRows,
-    readCoverage: { unknown: coverageRefs('unknown'), failed: coverageRefs('failed') },
-    git: gitRows,
-    candidateSequences: facts.sequences
-      .filter(inPeriod)
-      .slice(0, DRILLDOWN_ROWS * 2)
-      .map(sequence => ({
-        kind: sequence.kind,
-        tool: sequence.tool,
-        earlier: sequence.earlier,
-        later: sequence.ref,
-      })),
-    outcomes: {
-      invocation: refsOf('invocation'),
-      execution: refsOf('execution'),
-      blocked: refsOf('blocked'),
-      cancelled: refsOf('cancelled'),
-      unclassified: refsOf('unclassified'),
-      unmatched: refsOf('unmatched'),
+    scriptOutcomes: {
+      invocation: scriptRef('invocation'),
+      execution: scriptRef('execution'),
+      blocked: scriptRef('blocked'),
+      cancelled: scriptRef('cancelled'),
+      unclassified: scriptRef('unclassified'),
+      unmatched: scriptRef('unmatched'),
     },
+    cutScripts: capped(scripts.filter(script => script.cut).map(script => script.ref)),
+    operationErrors: {
+      invocation: opErrorRef('invocation'),
+      execution: opErrorRef('execution'),
+      blocked: opErrorRef('blocked'),
+      cancelled: opErrorRef('cancelled'),
+      unclassified: opErrorRef('unclassified'),
+    },
+    unfinishedOperations: capped(
+      operations.filter(op => op.status === 'unfinished').map(op => op.ref)
+    ),
     unmatchedResults: capped(
       facts.results.filter(fact => inPeriod(fact) && !fact.matched).map(fact => fact.ref)
     ),
@@ -712,19 +654,30 @@ interface UsageRow {
   } | null)[]
 }
 
-interface ToolComparisonRow {
+interface ScriptComparisonPoint {
+  readonly invocations: number
+  readonly failures: number
+  readonly cut: number
+  readonly bytes: number
+  readonly meanOpsPerScript: number | null
+}
+
+interface OperationComparisonRow {
   readonly tool: string
   readonly periods: readonly ({
-    readonly invocations: number
-    readonly failures: number
-    readonly bytes: number
+    readonly total: number
+    readonly nested: number
+    readonly direct: number
+    readonly errors: number
+    readonly medianMs: number | null
   } | null)[]
 }
 
 export interface Comparison {
   readonly baseline: string
   readonly usage: readonly UsageRow[]
-  readonly tools: readonly ToolComparisonRow[]
+  readonly scripts: readonly (ScriptComparisonPoint | null)[]
+  readonly operations: readonly OperationComparisonRow[]
   readonly limitations: readonly string[]
 }
 
@@ -763,24 +716,42 @@ export const compare = (summaries: readonly PeriodSummary[]): Comparison | null 
     ),
     ...usageDimension('skill', summary => summary.groups.skill),
   ]
-  const tools = keysOf(
-    summaries.map(summary => summary.tools.byTool),
+  const scripts = summaries.map(summary =>
+    summary.scripts.invocations === 0 && summary.scripts.nestedCoverage.results === 0
+      ? null
+      : {
+          invocations: summary.scripts.invocations,
+          failures: failureCount(summary.scripts.outcomes),
+          cut: summary.scripts.output.cut,
+          bytes: summary.scripts.output.bytes,
+          meanOpsPerScript: summary.scripts.meanOpsPerRecordedScript,
+        }
+  )
+  const operations = keysOf(
+    summaries.map(summary => summary.operations.byTool),
     row => row.tool
   ).map(tool => ({
     tool,
     periods: summaries.map(summary => {
-      const row = summary.tools.byTool.find(candidate => candidate.tool === tool)
+      const row = summary.operations.byTool.find(candidate => candidate.tool === tool)
       return row === undefined
         ? null
-        : { invocations: row.invocations, failures: failureCount(row.outcomes), bytes: row.bytes }
+        : {
+            total: row.total,
+            nested: row.nested,
+            direct: row.direct,
+            errors: row.error,
+            medianMs: row.durations.medianMs,
+          }
     }),
   }))
-  const rows = [...usage, ...tools]
+  const rows = [...usage, ...operations]
   const partial = Arr.countBy(rows, row => row.periods.includes(null))
   return {
     baseline: baseline.period.label,
     usage,
-    tools,
+    scripts,
+    operations,
     limitations: [
       ...summaries.flatMap(summary =>
         summary.sample === null ? [`${summary.period.label} has no measurable entries`] : []

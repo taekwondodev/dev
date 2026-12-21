@@ -103,18 +103,10 @@ const decodeUser = Schema.decodeUnknownOption(
   Schema.Struct({ message: Schema.Struct({ content: MessageContent }) })
 )
 
-const SystemPrompt = Schema.Struct({
-  sections: Schema.optional(Schema.Record(Schema.String, Schema.NullOr(Schema.String))),
-  replace: Schema.optional(Schema.Boolean),
-})
-
-const decodeSystem = Schema.decodeUnknownOption(Schema.Struct({ message: SystemPrompt }))
-
 const decodeCompaction = Schema.decodeUnknownOption(
   Schema.Struct({
     tokensBefore: Schema.optional(Schema.Finite),
     usage: Schema.optional(Schema.Unknown),
-    systemMessage: Schema.optional(SystemPrompt),
   })
 )
 
@@ -131,6 +123,7 @@ const decodeStandaloneUsage = Schema.decodeUnknownOption(
     note: Schema.optional(Schema.Unknown),
   })
 )
+
 const decodeObservationEntry = Schema.decodeUnknownOption(
   Schema.Struct({ customType: Schema.String, data: Schema.optional(Schema.Unknown) })
 )
@@ -139,7 +132,6 @@ const decodeThinkingLevel = Schema.decodeUnknownOption(
   Schema.Struct({ thinkingLevel: Schema.String })
 )
 
-const decodeContextEdit = Schema.decodeUnknownOption(Schema.Struct({ targetId: Schema.String }))
 const decodeImage = Schema.decodeUnknownOption(
   Schema.Struct({ type: Schema.Literal('image'), data: Schema.String })
 )
@@ -149,7 +141,6 @@ const decodeCustomMessage = Schema.decodeUnknownOption(
 )
 
 const OptionalText = Schema.optional(Schema.NullOr(Schema.String))
-const OptionalNumber = Schema.optional(Schema.NullOr(Schema.Finite))
 
 const LineNumber = Schema.optional(
   Schema.NullOr(Schema.Union([Schema.Finite, Schema.FiniteFromString]))
@@ -158,8 +149,15 @@ const decodeLineRange = Schema.decodeUnknownOption(
   Schema.Struct({ offset: LineNumber, limit: LineNumber })
 )
 const decodePathInput = Schema.decodeUnknownOption(Schema.Struct({ path: Schema.String }))
-const decodeShellInput = Schema.decodeUnknownOption(Schema.Struct({ command: Schema.String }))
 const decodeScriptInput = Schema.decodeUnknownOption(Schema.Struct({ code: Schema.String }))
+const decodeWorkInput = Schema.decodeUnknownOption(
+  Schema.Struct({ action: OptionalText, access: OptionalText })
+)
+const decodeWorkspaceInput = Schema.decodeUnknownOption(Schema.Struct({ action: OptionalText }))
+const decodeReadUrlInput = Schema.decodeUnknownOption(
+  Schema.Struct({ render: OptionalText, continuation: OptionalText })
+)
+
 const OPTIONS_PREFIX = '// @options:'
 const decodeScriptOptions = Schema.decodeUnknownOption(
   Schema.fromJsonString(
@@ -188,6 +186,7 @@ const declaredOutputLimit = (code: string): number | undefined => {
     )
   )
 }
+
 const decodeSummaryFields = Schema.decodeUnknownOption(
   Schema.Struct({
     action: OptionalText,
@@ -199,20 +198,10 @@ const decodeSummaryFields = Schema.decodeUnknownOption(
     taskId: OptionalText,
   })
 )
-const decodeGitInspectInput = Schema.decodeUnknownOption(
-  Schema.Struct({
-    operation: Schema.String,
-    path: OptionalText,
-    ref: OptionalText,
-    limit: OptionalNumber,
-  })
-)
 
 const AttemptRecord = Schema.Struct({
   id: Schema.String,
   kind: Schema.Literals(['agent', 'process']),
-  parent: Schema.optional(Schema.String),
-  coordinate: Schema.optional(Schema.Boolean),
   sessionFile: Schema.optional(Schema.String),
 })
 export type AttemptRecord = typeof AttemptRecord.Type
@@ -237,7 +226,7 @@ const decodeSavedOutput = Schema.decodeUnknownOption(
   Schema.Struct({ fullOutputPath: Schema.NonEmptyString })
 )
 
-type ToolInput =
+export type ToolInput =
   | {
       readonly kind: 'read'
       readonly path: string
@@ -245,15 +234,16 @@ type ToolInput =
         | { readonly offset: number | undefined; readonly limit: number | undefined }
         | 'undecodable'
     }
-  | { readonly kind: 'file-write'; readonly path: string }
-  | { readonly kind: 'shell'; readonly command: string }
   | { readonly kind: 'script'; readonly declaredLimit: number | undefined }
   | {
-      readonly kind: 'git-inspect'
-      readonly operation: string
-      readonly path: string | undefined
-      readonly ref: string | undefined
-      readonly limit: number | undefined
+      readonly kind: 'work'
+      readonly action: string | undefined
+      readonly access: string | undefined
+    }
+  | { readonly kind: 'workspace'; readonly action: string | undefined }
+  | {
+      readonly kind: 'read-url'
+      readonly mode: 'auto' | 'browser' | 'continuation' | 'other'
     }
   | { readonly kind: 'other' }
 
@@ -264,14 +254,16 @@ export interface ToolCall {
   readonly argumentSummary: string
 }
 
-interface NestedCall {
+export interface NestedCall {
   readonly name: string
   readonly status: 'ok' | 'error' | 'unfinished'
   readonly durationMs: number | undefined
+  readonly error: string | undefined
+  readonly argumentsOmitted: boolean
   readonly input: ToolInput
 }
 
-type NestedCalls =
+export type NestedCalls =
   | 'missing'
   | 'malformed'
   | {
@@ -284,11 +276,6 @@ export type Block =
   | { readonly type: 'text'; readonly text: string }
   | { readonly type: 'image' }
   | { readonly type: 'other' }
-
-type CwdRecord =
-  | { readonly kind: 'unstated' }
-  | { readonly kind: 'none' }
-  | { readonly kind: 'path'; readonly path: string }
 
 type Payload =
   | {
@@ -320,12 +307,11 @@ type Payload =
       readonly skill: string | undefined
       readonly text: string
     }
-  | { readonly kind: 'system'; readonly cwd: CwdRecord }
+  | { readonly kind: 'system' }
   | {
       readonly kind: 'compaction'
       readonly tokensBefore: number | undefined
       readonly usage: Usage
-      readonly cwd: CwdRecord
     }
   | { readonly kind: 'branch-summary'; readonly usage: Usage }
   | {
@@ -338,8 +324,6 @@ type Payload =
   | { readonly kind: 'observation'; readonly value: CompactionObservation }
   | { readonly kind: 'observation-invalid' }
   | { readonly kind: 'thinking-level'; readonly level: string }
-  | { readonly kind: 'context-edit'; readonly target: string }
-  | { readonly kind: 'handoff' }
   | { readonly kind: 'outcome'; readonly attempts: readonly AttemptRecord[] }
   | { readonly kind: 'other' }
 
@@ -369,9 +353,6 @@ const modelName = (provider: string | undefined, model: string | undefined) => {
 const SKILL_BLOCK = /^<skill name="([^"]+)" location="/
 const SKILL_MESSAGE =
   /^<skill name="[^"]+" location="[^"]+">\n[\s\S]*?\n<\/skill>(?:\n\n([\s\S]+))?$/
-const CWD_SECTION = /^<cwd>\n([\s\S]*)\n<\/cwd>$/
-const UNSTATED: CwdRecord = { kind: 'unstated' }
-const NONE: CwdRecord = { kind: 'none' }
 const OTHER_INPUT: ToolInput = { kind: 'other' }
 
 const textOf = (blocks: readonly unknown[]): string =>
@@ -404,6 +385,9 @@ const userPayload = (content: typeof MessageContent.Type): Payload => {
   }
 }
 
+const urlSummary = (value: string): string =>
+  publicUrl(value) ?? (URL.canParse(value) ? `${new URL(value).protocol} URL` : 'unparsable URL')
+
 const summaryOf = (args: unknown): string =>
   Option.match(decodeSummaryFields(args), {
     onNone: () => '',
@@ -421,17 +405,15 @@ const summaryOf = (args: unknown): string =>
     },
   })
 
-const sectionCwd = (section: string | null | undefined, missing: CwdRecord): CwdRecord => {
-  if (section === undefined) return missing
-  if (section === null) return NONE
-  return { kind: 'path', path: CWD_SECTION.exec(section)?.[1] ?? section }
+const readUrlModeOf = (
+  render: string | null | undefined,
+  continuation: string | null | undefined
+): 'auto' | 'browser' | 'continuation' | 'other' => {
+  if (typeof continuation === 'string' && continuation !== '') return 'continuation'
+  if (render === 'browser') return 'browser'
+  if (render === undefined || render === null || render === 'auto') return 'auto'
+  return 'other'
 }
-
-const patchCwd = (prompt: typeof SystemPrompt.Type): CwdRecord =>
-  sectionCwd(prompt.sections?.cwd, prompt.replace === true ? NONE : UNSTATED)
-
-const checkpointCwd = (prompt: typeof SystemPrompt.Type): CwdRecord =>
-  sectionCwd(prompt.sections?.cwd, NONE)
 
 const inputOf = (name: string, args: unknown): ToolInput => {
   switch (name) {
@@ -450,17 +432,6 @@ const inputOf = (name: string, args: unknown): ToolInput => {
           }),
         }),
       })
-    case 'edit':
-    case 'write':
-      return Option.match(decodePathInput(args), {
-        onNone: () => OTHER_INPUT,
-        onSome: input => ({ kind: 'file-write', path: input.path }),
-      })
-    case 'bash':
-      return Option.match(decodeShellInput(args), {
-        onNone: () => OTHER_INPUT,
-        onSome: input => ({ kind: 'shell', command: input.command }),
-      })
     case 'codemode':
       return Option.match(decodeScriptInput(args), {
         onNone: () => OTHER_INPUT,
@@ -469,15 +440,29 @@ const inputOf = (name: string, args: unknown): ToolInput => {
           declaredLimit: declaredOutputLimit(code),
         }),
       })
-    case 'git_inspect':
-      return Option.match(decodeGitInspectInput(args), {
+    case 'work':
+      return Option.match(decodeWorkInput(args), {
         onNone: () => OTHER_INPUT,
-        onSome: input => ({
-          kind: 'git-inspect',
-          operation: input.operation,
-          path: input.path ?? undefined,
-          ref: input.ref ?? undefined,
-          limit: input.limit ?? undefined,
+        onSome: ({ action, access }) => ({
+          kind: 'work',
+          action: action ?? undefined,
+          access: access ?? undefined,
+        }),
+      })
+    case 'workspace':
+      return Option.match(decodeWorkspaceInput(args), {
+        onNone: () => OTHER_INPUT,
+        onSome: ({ action }) => ({
+          kind: 'workspace',
+          action: action ?? undefined,
+        }),
+      })
+    case 'read_url':
+      return Option.match(decodeReadUrlInput(args), {
+        onNone: () => OTHER_INPUT,
+        onSome: ({ render, continuation }) => ({
+          kind: 'read-url',
+          mode: readUrlModeOf(render, continuation),
         }),
       })
     default:
@@ -491,13 +476,16 @@ const decodeNestedEnvelope = Schema.decodeUnknownOption(
     complete: Schema.Boolean,
   })
 )
+
 const decodeNestedCall = Schema.decodeUnknownOption(
   Schema.Struct({
     id: Schema.NonEmptyString,
     name: Schema.NonEmptyString,
     status: Schema.Literals(['ok', 'error', 'unfinished']),
     durationMs: Schema.optional(Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0))),
+    error: Schema.optional(Schema.String),
     arguments: Schema.optional(Schema.Unknown),
+    argumentsBytes: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
   })
 )
 
@@ -513,6 +501,8 @@ const decodeNestedCalls = (value: unknown): NestedCalls => {
           name: decoded.name,
           status: decoded.status,
           durationMs: decoded.durationMs,
+          error: decoded.error,
+          argumentsOmitted: decoded.argumentsBytes !== undefined,
           input: inputOf(decoded.name, decoded.arguments),
         },
       ],
@@ -536,9 +526,6 @@ const cutByTool = (details: unknown): boolean =>
     CUT_FLAGS.some(
       flag => Predicate.hasProperty(details, flag) && typeof details[flag] === 'number'
     ))
-
-const urlSummary = (value: string): string =>
-  publicUrl(value) ?? (URL.canParse(value) ? `${new URL(value).protocol} URL` : 'unparsable URL')
 
 const truncationOf = (details: unknown): TruncationDetails | 'malformed' | undefined =>
   Predicate.hasProperty(details, 'truncation')
@@ -630,12 +617,7 @@ const messagePayload = (value: unknown, at: number): Payload | undefined => {
         Option.map(decodeUser(value), ({ message }) => userPayload(message.content))
       )
     case 'system':
-      return Option.getOrUndefined(
-        Option.map(decodeSystem(value), ({ message }): Payload => ({
-          kind: 'system',
-          cwd: patchCwd(message),
-        }))
-      )
+      return { kind: 'system' }
     case undefined:
       return undefined
     default:
@@ -646,7 +628,6 @@ const messagePayload = (value: unknown, at: number): Payload | undefined => {
 const customMessagePayload = (value: unknown): Payload | undefined =>
   Option.getOrUndefined(
     Option.map(decodeCustomMessage(value), (entry): Payload => {
-      if (entry.customType === 'dev/workspace-switch') return { kind: 'handoff' }
       if (entry.customType === 'dev/work-result')
         return { kind: 'outcome', attempts: outcomeAttempts(entry.details) }
       return { kind: 'other' }
@@ -663,7 +644,6 @@ const payloadOf = (type: string, value: unknown, at: number): Payload | undefine
           kind: 'compaction',
           tokensBefore: entry.tokensBefore,
           usage: usageOf(entry.usage),
-          cwd: entry.systemMessage === undefined ? UNSTATED : checkpointCwd(entry.systemMessage),
         }))
       )
     case 'branch_summary':
@@ -692,13 +672,6 @@ const payloadOf = (type: string, value: unknown, at: number): Payload | undefine
         Option.map(decodeThinkingLevel(value), entry => ({
           kind: 'thinking-level',
           level: entry.thinkingLevel,
-        }))
-      )
-    case 'context_edit':
-      return Option.getOrUndefined(
-        Option.map(decodeContextEdit(value), entry => ({
-          kind: 'context-edit',
-          target: entry.targetId,
         }))
       )
     case 'custom': {

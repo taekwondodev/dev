@@ -18,7 +18,7 @@ import * as DateTime from 'effect/DateTime'
 import * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
 import { runMaintenance } from '../scripts/maintain.ts'
-import { GIT_INSPECT_OPERATIONS, UsageExport } from '../scripts/usage-export.ts'
+import { UsageExport } from '../scripts/usage-export.ts'
 import { ALL_TIME, parsePeriod, profileUsage, type Report } from '../scripts/usage-profile.ts'
 import type { Period } from '../scripts/usage-report.ts'
 import { loadInstalledPi, makeClaims } from './workspace/workspace-check-support.ts'
@@ -225,15 +225,6 @@ const nestedResult = (...calls: readonly Json[]) => ({ nestedCalls: { complete: 
 
 const textBlock = (text: string) => ({ type: 'text', text })
 
-const cwdSection = (path: string) => ({ cwd: `<cwd>\n${path}\n</cwd>` })
-
-const page = (lines: readonly string[], start: number, total: number) => {
-  const next = start + lines.length
-  return next > total
-    ? lines.join('\n')
-    : `${lines.join('\n')}\n\n[${total - next + 1} more lines in file. Use offset=${next} to continue.]`
-}
-
 const truncation = (by: 'lines' | 'bytes' | 'first-line', outputLines: number) => ({
   truncation: {
     content: '',
@@ -276,11 +267,6 @@ const parseReport = (text: string) => JSON.parse(text) as Report
 
 const report = (home: string, name = 'all') =>
   parseReport(readFileSync(join(home, 'usage', `${name}.json`), 'utf8'))
-
-const withoutCodemode = (value: Report) => ({
-  ...value,
-  periods: value.periods.map(summary => ({ ...summary, codemode: undefined })),
-})
 
 const decodeUsageExport = Schema.decodeUnknownSync(Schema.fromJsonString(UsageExport))
 
@@ -361,97 +347,6 @@ const toolsHome = join(root, 'tools')
       isError: true,
     }),
     lead.result('r-x3', 'r-x2', 51, third, { text: 'ok' }),
-  ])
-}
-
-const readsHome = join(root, 'reads')
-{
-  const lead = conversation('2026-09-29T10:00:00Z')
-  const path = '/repo/a.ts'
-  const file = Array.from({ length: 10 }, (_, index) => `l${index + 1}`)
-  const range = (start: number, count: number) =>
-    page(file.slice(start - 1, start - 1 + count), start, 10)
-  const read = (id: string, offset: number, limit: number) =>
-    call(id, 'read', { path, offset, limit })
-  const bash = (id: string, command: string) => call(id, 'bash', { command })
-  const r1 = read('r1', 1, 3)
-  const g1 = bash('g1', 'git status --short')
-  const r2 = read('r2', 4, 3)
-  const r3 = read('r3', 2, 2)
-  const g2 = bash('g2', 'git status --short')
-  const g3 = bash('g3', 'git diff')
-  const r4 = read('r4', 1, 3)
-  const g4 = bash('g4', 'git diff')
-  const g5 = call('g5', 'git_inspect', { operation: 'status', path: null })
-  const g6 = bash('g6', 'cd /repo && git log -3')
-  const r5 = read('r5', 3, 1)
-  const w1 = call('w1', 'edit', { path })
-  const r6 = read('r6', 5, 1)
-  const r7 = read('r7', 2, 2)
-  const g7 = bash('g7', 'git status --short')
-  const r8 = call('r8', 'read', { path: '/repo/img.png', offset: null, limit: null })
-  const r9 = call('r9', 'read', { path: '/repo/big.txt' })
-  const r10 = call('r10', 'read', { path: '/repo/missing.ts' })
-  const r11 = call('r11', 'read', { path: 'b.ts' })
-  const r12 = call('r12', 'read', { path: 'b.ts' })
-  writeSession(readsHome, 'sessions', 'lead', [
-    lead.header(),
-    lead.user('u1', null, 0),
-    lead.assistant('a1', 'u1', 10, { calls: [r1, g1] }),
-    lead.result('res-r1', 'a1', 11, r1, { text: range(1, 3) }),
-    lead.result('res-g1', 'res-r1', 11, g1, { text: ' M a.ts' }),
-    lead.assistant('a2', 'res-g1', 20, { calls: [r2, r3, g2, g3] }),
-    lead.result('res-r2', 'a2', 21, r2, { text: range(4, 3) }),
-    lead.result('res-r3', 'res-r2', 21, r3, { text: range(2, 2) }),
-    lead.result('res-g2', 'res-r3', 21, g2, { text: ' M a.ts' }),
-    lead.result('res-g3', 'res-g2', 21, g3, { text: 'diff one' }),
-    lead.compaction('cmp', 'res-g3', 30, { tokensBefore: 1000 }),
-    lead.assistant('a3', 'cmp', 40, { calls: [r4, g4, g5, g6] }),
-    lead.result('res-r4', 'a3', 41, r4, {
-      text: page(['l1', 'CHANGED', 'l3'], 1, 10),
-    }),
-    lead.result('res-g4', 'res-r4', 41, g4, { text: 'diff two' }),
-    lead.result('res-g5', 'res-g4', 41, g5, {
-      text: 'x\n\n[git output truncated at 65536 bytes]',
-    }),
-    lead.result('res-g6', 'res-g5', 41, g6, { text: 'log', details: truncation('lines', 1) }),
-    lead.contextEdit('ce', 'res-g6', 45, 'res-r4'),
-    lead.assistant('a4', 'ce', 50, { calls: [r5] }),
-    lead.result('res-r5', 'a4', 51, r5, { text: range(3, 1) }),
-    lead.assistant('a5', 'res-r5', 55, { calls: [w1, r6] }),
-    lead.result('res-w1', 'a5', 56, w1, { text: 'Successfully replaced text' }),
-    lead.result('res-r6', 'res-w1', 56, r6, { text: range(5, 1) }),
-    lead.assistant('a6', 'u1', 60, { calls: [r7, g7] }),
-    lead.result('res-r7', 'a6', 61, r7, { text: range(2, 2) }),
-    lead.result('res-g7', 'res-r7', 61, g7, { text: ' M a.ts' }),
-    lead.assistant('a7', 'res-g7', 70, { calls: [r8, r9, r10] }),
-    lead.result('res-r8', 'a7', 71, r8, {
-      blocks: [
-        { type: 'text', text: 'Read image file [image/png]' },
-        { type: 'image', data: 'AAAA', mimeType: 'image/png' },
-      ],
-    }),
-    lead.result('res-r9', 'res-r8', 71, r9, {
-      text: 'b1\nb2\n\n[Showing lines 1-2 of 9 (50.0KB limit). Use offset=3 to continue.]',
-      details: truncation('bytes', 2),
-    }),
-    lead.result('res-r10', 'res-r9', 71, r10, {
-      text: "ENOENT: no such file or directory, access '/repo/missing.ts'",
-      isError: true,
-    }),
-    lead.assistant('a8', 'res-r10', 80, { calls: [r11] }),
-    lead.result('res-r11', 'a8', 81, r11, { text: 'b1\nb2' }),
-    lead.custom('h', 'res-r11', 82, 'dev/workspace-switch', 'switched'),
-    lead.assistant('a9', 'h', 90, { calls: [r12] }),
-    lead.result('res-r12', 'a9', 91, r12, { text: 'b1\nb2' }),
-  ])
-  const child = conversation('2026-09-29T11:00:00Z')
-  const review = read('cr', 1, 3)
-  writeSession(readsHome, 'child-sessions', 'reviewer', [
-    child.header(),
-    child.user('u1', null, 0),
-    child.assistant('a1', 'u1', 10, { calls: [review] }),
-    child.result('res', 'a1', 11, review, { text: range(1, 3) }),
   ])
 }
 
@@ -595,77 +490,13 @@ const compactionHome = join(root, 'compaction')
   ])
 }
 
-const gitIdentityHome = join(root, 'git-identity')
-for (const [name, first, second] of [
-  ['quoted-space', 'git log --grep="a  b"', 'git log --grep="a b"'],
-  ['environment', 'GIT_DIR=/repo-one/.git git status', 'GIT_DIR=/repo-two/.git git status'],
-  ['directory', 'cd "/repo  one" && git status', 'cd "/repo one" && git status'],
-  ['escaped-space', String.raw`git log --grep=a\ `, 'git log --grep=a\\\t'],
-]) {
-  const lead = conversation('2026-09-29T10:00:00Z')
-  const lines: Line[] = [lead.header()]
-  for (const [index, command] of [first, second, first].entries()) {
-    const git = call(`g${index}`, 'bash', { command })
-    lines.push(
-      lead.assistant(`a${index}`, index === 0 ? null : `r${index - 1}`, index * 2 + 1, {
-        calls: [git],
-      }),
-      lead.result(`r${index}`, `a${index}`, index * 2 + 2, git, { text: 'same output' })
-    )
-  }
-  writeSession(gitIdentityHome, 'sessions', name, lines)
-}
-
-const gitListHome = join(root, 'git-list')
-{
-  const lead = conversation('2026-09-29T10:00:00Z')
-  const lines: Line[] = [lead.header()]
-  for (const index of [0, 1]) {
-    const git = call(`g${index}`, 'git_inspect', { operation: 'diff', ref: 'main' })
-    lines.push(
-      lead.assistant(`a${index}`, index === 0 ? null : `r${index - 1}`, index * 2 + 1, {
-        calls: [git],
-      }),
-      lead.result(`r${index}`, `a${index}`, index * 2 + 2, git, {
-        text: "The patch is larger than 64 KB. Its changed files follow as added lines, removed lines and path. Pass path to read one file's patch.\n3\t3\ta.ts\n1\t0\tb.ts",
-      })
-    )
-  }
-  writeSession(gitListHome, 'sessions', 'lists', lines)
-}
-
 const periodsHome = join(root, 'periods')
 {
   const lead = conversation('2026-09-29T23:59:00Z')
   const delegate = call('d1', 'work', { action: 'delegate' })
-  const attempts = [
-    {
-      id: 'coord',
-      taskId: 'review',
-      kind: 'agent',
-      status: 'completed',
-      coordinate: true,
-      staleArtifact: false,
-      logs: [],
-    },
-    {
-      id: 'leaf',
-      taskId: 'review-leaf',
-      kind: 'agent',
-      status: 'completed',
-      parent: 'coord',
-      staleArtifact: false,
-      logs: [],
-    },
-  ]
   const children = [
-    {
-      id: 'coord',
-      kind: 'agent',
-      coordinate: true,
-      sessionFile: '/data/child-sessions/coord.jsonl',
-    },
-    { id: 'leaf', kind: 'agent', parent: 'coord', sessionFile: '/data/child-sessions/leaf.jsonl' },
+    { id: 'child-1', kind: 'agent', sessionFile: '/data/child-sessions/child-1.jsonl' },
+    { id: 'child-2', kind: 'agent', sessionFile: '/data/child-sessions/child-2.jsonl' },
   ]
   writeSession(periodsHome, 'sessions', 'lead', [
     lead.header(),
@@ -677,23 +508,22 @@ const periodsHome = join(root, 'periods')
     ),
     lead.assistant('a1', 'u1', 30, {
       calls: [delegate],
-      thinkingLevel: 'high',
+      thinkingLevel: 'ultra',
       usage: tokens(10, 1),
     }),
     lead.result('res-d1', 'a1', 40, delegate, {
       details: {
         kind: 'run',
         run: {
-          id: 'coord',
+          id: 'child-1',
           taskId: 'review',
           kind: 'agent',
           status: 'running',
-          coordinate: true,
         },
       },
     }),
-    lead.custom('oc', 'res-d1', 60, 'dev/work-result', `Outcomes\n${JSON.stringify(attempts)}`, {
-      attempts: ['coord', 'leaf'],
+    lead.custom('oc', 'res-d1', 60, 'dev/work-result', 'Outcomes', {
+      attempts: ['child-1', 'child-2'],
       children,
     }),
     lead.assistant('a2', 'oc', 60, { model: 'beta', usage: tokens(20, 2) }),
@@ -705,27 +535,27 @@ const periodsHome = join(root, 'periods')
     }),
     lead.assistant('a4', 'a3', 60 + 24 * 3600, { model: 'beta', usage: tokens(40, 4) }),
   ])
-  const coordinator = conversation('2026-09-30T06:00:00Z')
-  writeSession(periodsHome, 'child-sessions', 'coord', [
-    coordinator.header(),
-    coordinator.user(
+  const firstChild = conversation('2026-09-30T06:00:00Z')
+  writeSession(periodsHome, 'child-sessions', 'child-1', [
+    firstChild.header(),
+    firstChild.user(
       'u1',
       null,
       0,
       '<skill name="review" location="/skills/review/SKILL.md">\nbody\n</skill>'
     ),
-    coordinator.assistant('a1', 'u1', 10, {
+    firstChild.assistant('a1', 'u1', 10, {
       model: 'gamma',
       thinkingLevel: 'medium',
       usage: tokens(5, 1),
     }),
   ])
-  const leaf = conversation('2026-09-30T07:00:00Z')
-  writeSession(periodsHome, 'child-sessions', 'leaf', [
-    leaf.header(),
-    leaf.user('u1', null, 0),
-    leaf.thinking('t1', 'u1', 5, 'minimal'),
-    leaf.assistant('a1', 't1', 10, { model: 'gamma', usage: tokens(6, 1) }),
+  const secondChild = conversation('2026-09-30T07:00:00Z')
+  writeSession(periodsHome, 'child-sessions', 'child-2', [
+    secondChild.header(),
+    secondChild.user('u1', null, 0),
+    secondChild.thinking('t1', 'u1', 5, 'minimal'),
+    secondChild.assistant('a1', 't1', 10, { model: 'gamma', usage: tokens(6, 1) }),
   ])
   const orphan = conversation('2026-10-02T09:00:00Z')
   writeSession(periodsHome, 'child-sessions', 'orphan', [
@@ -753,12 +583,12 @@ const entryHome = join(root, 'entry')
 {
   const lead = conversation('2026-09-29T10:00:00Z')
   const path = `/repo/${SENTINELS.path}/a.ts`
-  const first = call('e1', 'read', { path, offset: 1, limit: 2 })
-  const again = call('e2', 'read', { path, offset: 1, limit: 2 })
-  const git = call('e3', 'bash', { command: `git log --grep ${SENTINELS.command}` })
+  const cm1 = scriptCall('cm1', `return await tools.read({ path: "${path}" })`)
+  const cm2 = scriptCall(
+    'cm2',
+    `return await tools.bash({ command: "npm test ${SENTINELS.command}" })`
+  )
   const custom = call('e4', SENTINELS.tool, { value: SENTINELS.command })
-  const failing = call('e5', 'bash', { command: `npm test ${SENTINELS.command}` })
-  const body = page([`one ${SENTINELS.content}`, 'two'], 1, 4)
   writeSession(entryHome, 'sessions', 'lead', [
     lead.header(),
     lead.user(
@@ -768,25 +598,72 @@ const entryHome = join(root, 'entry')
       `<skill name="${SENTINELS.skill}" location="/skills/x/SKILL.md">\n${SENTINELS.prompt}\n</skill>`
     ),
     lead.assistant('a1', 'u1', 10, {
-      calls: [first, git],
+      calls: [cm1],
       latency: 2,
       model: SENTINELS.model,
       usage: tokens(100, 10, 0, 300),
     }),
-    lead.result('res-e1', 'a1', 11, first, { text: body }),
-    lead.result('res-e3', 'res-e1', 11, git, { text: `commit ${SENTINELS.content}` }),
-    lead.assistant('a2', 'res-e3', 20, {
-      calls: [again, custom, failing],
+    lead.result('res-cm1', 'a1', 11, cm1, {
+      text: `one ${SENTINELS.content}`,
+      details: { fullOutputPath: `/tmp/${SENTINELS.path}.txt` },
+      ...nestedResult(
+        {
+          id: 'cm1/1',
+          name: 'read',
+          status: 'ok',
+          durationMs: 12,
+          arguments: { path, offset: 1, limit: 2 },
+        },
+        {
+          id: 'cm1/2',
+          name: 'work',
+          status: 'ok',
+          durationMs: 30,
+          arguments: { action: 'delegate', access: 'write' },
+        },
+        {
+          id: 'cm1/3',
+          name: 'workspace',
+          status: 'ok',
+          durationMs: 5,
+          arguments: { action: 'status' },
+        }
+      ),
+    }),
+    lead.assistant('a2', 'res-cm1', 20, {
+      calls: [cm2, custom],
       latency: 4,
       model: SENTINELS.model,
       usage: tokens(100, 10, 400, 0),
     }),
-    lead.result('res-e2', 'a2', 21, again, { text: body }),
-    lead.result('res-e4', 'res-e2', 21, custom, { text: SENTINELS.content }),
-    lead.result('res-e5', 'res-e4', 21, failing, {
-      text: `${SENTINELS.error}\n\nCommand exited with code 1`,
-      isError: true,
+    lead.result('res-cm2', 'a2', 21, cm2, {
+      text: `${SENTINELS.content}`,
+      ...nestedResult(
+        {
+          id: 'cm2/1',
+          name: 'bash',
+          status: 'error',
+          durationMs: 40,
+          error: `${SENTINELS.error}\n\nCommand exited with code 1`,
+          arguments: { command: `npm test ${SENTINELS.command}` },
+        },
+        {
+          id: 'cm2/2',
+          name: 'read_url',
+          status: 'ok',
+          durationMs: 25,
+          arguments: { url: 'https://example.com', render: 'browser' },
+        },
+        {
+          id: 'cm2/3',
+          name: SENTINELS.tool,
+          status: 'ok',
+          durationMs: 8,
+          arguments: { value: SENTINELS.command },
+        }
+      ),
     }),
+    lead.result('res-e4', 'res-cm2', 21, custom, { text: SENTINELS.content }),
   ])
   const child = conversation('2026-09-30T10:00:00Z')
   writeSession(entryHome, 'child-sessions', 'child', [
@@ -796,133 +673,17 @@ const entryHome = join(root, 'entry')
   ])
 }
 
-const stat = (log: string) => `stat\n\n[Showing lines 1-1 of 9. Full output: ${log}]`
-
 const edgesHome = join(root, 'edges')
 {
   const lead = conversation('2026-09-29T10:00:00Z')
-  const file = Array.from({ length: 10 }, (_, index) => `x${index + 1}`)
-  const slice = (start: number, count: number) =>
-    page(file.slice(start - 1, start - 1 + count), start, 10)
-  const read = (id: string, args: Json) => call(id, 'read', args)
-  const bash = (id: string, command: string) => call(id, 'bash', { command })
-  const p1 = read('p1', { path: 'src/x.ts', offset: 1, limit: 3 })
-  const p2 = read('p2', { path: 'src/x.ts', offset: 4, limit: 3 })
-  const p3 = read('p3', { path: '/work/a/src/x.ts', offset: 1, limit: 6 })
-  const t1 = read('t1', { path: '/work/a/notice.txt' })
-  const t2 = read('t2', { path: '/work/a/pic.png' })
-  const t3 = read('t3', { path: '/work/a/wide.txt' })
-  const t4 = read('t4', { path: '/work/a/wide.txt' })
-  const p4 = read('p4', { path: 'src/x.ts', offset: 1, limit: 3 })
-  const g1 = bash('g1', 'echo "git status is clean"')
-  const g2 = bash('g2', 'cd /work/b && git status --short')
-  const g3 = bash('g3', "cat <<'EOF'\ngit is now quiet\nEOF")
-  const g4 = call('g4', 'git_inspect', { operation: 'SECRET-OPERATION words' })
-  const g5 = bash('g5', 'cd /work/c && git status --short')
-  const g6 = bash('g6', 'git commit -m "first; second"')
-  const g8 = bash('g8', 'cd /work/b && git status --short')
-  const g7 = bash('g7', 'cd /work/c && git status --short')
-  const g9 = bash('g9', 'git diff --stat')
-  const g10 = bash('g10', 'git diff --stat')
-  const g11 = bash('g11', 'cat > s.sh <<\\EOF\ngit push --force\nEOF')
-  const g12 = bash('g12', 'git branch # then && git reset --hard')
-  const g13 = bash('g13', 'echo $(git rev-parse HEAD)')
-  const g14 = bash('g14', 'if git diff --quiet; then echo same; fi')
-  const g15 = bash('g15', 'git --git-dir .git --work-tree zzworktree status')
-  const g16 = bash('g16', 'git frobnicate')
-  const y1 = read('y1', { path: 'src/y.ts' })
-  const y2 = read('y2', { path: '/work/c/src/y.ts' })
-  const g17 = bash('g17', 'git diff $(git merge-base HEAD main)')
-  const g18 = bash('g18', 'git diff')
-  const g19 = bash('g19', '(cd /work/x && git status); git status')
-  const g20 = bash('g20', "cat <<'END-OF-MSG' > f\ngit push origin main\nEND-OF-MSG\ngit status")
-  const g21 = bash('g21', 'cat <<EOF\r\nbody\r\nEOF\r\ngit log\r')
-  const g22 = bash('g22', 'cd /work/c && \\\ngit show HEAD')
-  const g23 = bash('g23', 'cd $(mktemp -d) && git status')
-  const g24 = bash('g24', 'cd $(git rev-parse --show-toplevel) && git status')
-  const z1 = read('z1', { path: '/work/c/z.ts', offset: '1', limit: '2' })
-  const z2 = read('z2', { path: '/work/c/z.ts', offset: 3, limit: 1 })
-  const zs = ['z1', 'z2', 'z3', 'z4', 'z5']
-  const wide =
-    "[Line 1 is 60.0KB, exceeds 50.0KB limit. Use bash: sed -n '1p' /work/a/wide.txt | head -c 51200]"
   writeSession(edgesHome, 'sessions', 'edges', [
     lead.header(),
-    lead.system('s0', null, 0, cwdSection('/work/a')),
-    lead.user('u1', 's0', 1),
-    lead.assistant('a1', 'u1', 10, { calls: [p1, p2] }),
-    lead.result('res-p1', 'a1', 11, p1, { text: slice(1, 3) }),
-    lead.result('res-p2', 'res-p1', 11, p2, { text: slice(4, 3) }),
-    lead.assistant('a2', 'res-p2', 20, { calls: [p3, t1, t2, t3, t4] }),
-    lead.result('res-p3', 'a2', 21, p3, { text: slice(1, 6) }),
-    lead.result('res-t1', 'res-p3', 21, t1, {
-      text: 'n1\nn2\n\n[Showing lines 1-2 of 9 (50.0KB limit). Use offset=3 to continue.]',
-    }),
-    lead.result('res-t2', 'res-t1', 21, t2, {
-      text: 'Read image file [image/png]\nThe image could not be processed',
-    }),
-    lead.result('res-t3', 'res-t2', 21, t3, { text: wide, details: truncation('first-line', 0) }),
-    lead.result('res-t4', 'res-t3', 21, t4, { text: wide, details: truncation('first-line', 0) }),
-    lead.system('s1', 'res-t4', 30, cwdSection('/work/b')),
-    lead.assistant('a3', 's1', 31, { calls: [p4, g1, g2, g3, g4] }),
-    lead.result('res-p4', 'a3', 32, p4, { text: slice(1, 3) }),
-    lead.result('res-g1', 'res-p4', 32, g1, { text: 'git status is clean' }),
-    lead.result('res-g2', 'res-g1', 32, g2, { text: ' M a' }),
-    lead.result('res-g3', 'res-g2', 32, g3, { text: 'git is now quiet' }),
-    lead.result('res-g4', 'res-g3', 32, g4, {
-      text: 'git_inspect operation must be one of status, diff, staged-diff, log, show, files',
-      isError: true,
-    }),
-    lead.assistant('a4', 'res-g4', 40, { calls: [g5, g6, g8] }),
-    lead.result('res-g5', 'a4', 41, g5, { text: ' M c' }),
-    lead.result('res-g6', 'res-g5', 41, g6, { text: '[main 1234] first' }),
-    lead.result('res-g8', 'res-g6', 41, g8, { text: ' M a' }),
-    lead.custom('h', 'res-g8', 42, 'dev/workspace-switch', 'switched'),
-    lead.assistant('a5', 'h', 50, { calls: [g7] }),
-    lead.result('res-g7', 'a5', 51, g7, { text: ' M c' }),
-    lead.assistant('a6', 'res-g7', 52, { calls: [g9] }),
-    lead.result('res-g9', 'a6', 53, g9, {
-      text: stat('/tmp/pi-bash-a.log'),
-      details: truncation('lines', 1),
-    }),
-    lead.assistant('a7', 'res-g9', 54, { calls: [g10, g11, g12, g13, g14, g15, g16] }),
-    lead.result('res-g10', 'a7', 55, g10, {
-      text: stat('/tmp/pi-bash-b.log'),
-      details: truncation('lines', 1),
-    }),
-    lead.result('res-g11', 'res-g10', 55, g11, { text: '' }),
-    lead.result('res-g12', 'res-g11', 55, g12, { text: '* main' }),
-    lead.result('res-g13', 'res-g12', 55, g13, { text: 'abc' }),
-    lead.result('res-g14', 'res-g13', 55, g14, { text: 'same' }),
-    lead.result('res-g15', 'res-g14', 55, g15, { text: 'clean' }),
-    lead.result('res-g16', 'res-g15', 55, g16, {
-      text: "git: 'frobnicate' is not a git command",
-      isError: true,
-    }),
-    lead.compaction('cmp', 'res-g16', 56, {
-      systemMessage: { role: 'system', content: '', sections: cwdSection('/work/c'), timestamp: 0 },
-    }),
-    lead.system('s2', 'cmp', 57, { skills: '<skills>\nnone\n</skills>' }),
-    lead.user('u2', 's2', 58),
-    lead.assistant('a8', 'u2', 60, {
-      calls: [y1],
+    lead.user('u1', null, 0),
+    lead.assistant('a1', 'u1', 10, { usage: tokens(10, 2) }),
+    lead.assistant('a2', 'a1', 20, {
       usage: { input: -50, output: 1, cacheRead: 20, cacheWrite: 0 },
     }),
-    lead.result('res-y1', 'a8', 61, y1, { text: 'y1\ny2' }),
-    lead.assistant('a9', 'res-y1', 62, { calls: [y2] }),
-    lead.result('res-y2', 'a9', 63, y2, { text: 'y1\ny2' }),
-    lead.assistant('a10', 'res-y2', 70, { calls: [g17, g18, g19, g20, g21, g22, g23, g24] }),
-    lead.result('res-g17', 'a10', 71, g17, { text: 'diff' }),
-    lead.result('res-g18', 'res-g17', 71, g18, { text: 'diff' }),
-    lead.result('res-g19', 'res-g18', 71, g19, { text: 'status' }),
-    lead.result('res-g20', 'res-g19', 71, g20, { text: 'status' }),
-    lead.result('res-g21', 'res-g20', 71, g21, { text: 'log' }),
-    lead.result('res-g22', 'res-g21', 71, g22, { text: 'show' }),
-    lead.result('res-g23', 'res-g22', 71, g23, { text: 'status' }),
-    lead.result('res-g24', 'res-g23', 71, g24, { text: 'status' }),
-    lead.assistant('a11', 'res-g24', 80, { calls: [z1, z2] }),
-    lead.result('res-z1', 'a11', 81, z1, { text: page(zs.slice(0, 2), 1, 5) }),
-    lead.result('res-z2', 'res-z1', 81, z2, { text: page(zs.slice(2, 3), 3, 5) }),
-    lead.result('k1', 'k2', 60, call('none-1', 'ls')),
+    lead.result('k1', 'k2', 60, call('none-1', 'codemode')),
     lead.result('k2', 'k1', 61, call('none-2', 'ls')),
   ])
 }
@@ -994,16 +755,8 @@ const DEV_TEXTS = [
 const DEV_ANCHORS = [
   ['src/work/protocol.ts', ["const OUTCOME_MESSAGE = 'dev/work-result'"]],
   ['src/work/model-text.ts', ['`', String.raw`\n`, '`']],
-  ['src/workspace/model-text.ts', ["export const HANDOFF_MESSAGE = 'dev/workspace-switch'"]],
-  ['src/workspace/host.ts', ['text: `[dev workspace] ', '`']],
   ['src/work/pi-child/git-inspect.ts', [String.raw`\n\n[git output truncated at `, ' bytes]']],
   ['src/work/pi-child/git-inspect.ts', ['`The patch is larger than ', ' KB. ']],
-  [
-    'src/work/pi-child/git-inspect.ts',
-    [
-      `const REVIEW_OPERATIONS = [${GIT_INSPECT_OPERATIONS.map(operation => `'${operation}'`).join(', ')}] as const`,
-    ],
-  ],
 ] as const
 
 const escapeRegExp = (text: string) => text.replaceAll(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`)
@@ -1013,20 +766,22 @@ const templateOf = (fragments: readonly string[]) =>
 const devHome = join(root, 'dev-texts')
 {
   const lead = conversation('2026-09-29T10:00:00Z')
-  const calls = DEV_TEXTS.map(([, , tool], index) => call(`d${index}`, tool))
+  const cm = scriptCall('cm-dev', 'return 1')
   writeSession(devHome, 'sessions', 'dev', [
     lead.header(),
     lead.user('u1', null, 0),
-    lead.assistant('a1', 'u1', 10, { calls }),
-    ...DEV_TEXTS.map(([, fragments], index) =>
-      lead.result(
-        `res-d${index}`,
-        index === 0 ? 'a1' : `res-d${index - 1}`,
-        11,
-        calls[index] ?? call('?', '?'),
-        { text: fragments.join('value').slice(1, -1), isError: true }
-      )
-    ),
+    lead.assistant('a1', 'u1', 10, { calls: [cm] }),
+    lead.result('res-cm', 'a1', 11, cm, {
+      ...nestedResult(
+        ...DEV_TEXTS.map(([, fragments, tool], index) => ({
+          id: `cm-dev/${index + 1}`,
+          name: tool,
+          status: 'error',
+          error: fragments.join('value').slice(1, -1),
+          arguments: {},
+        }))
+      ),
+    }),
   ])
 }
 
@@ -1096,7 +851,7 @@ const repositoryState = () => ({
 
 try {
   await claim(
-    'codemode operations stay separate, preserve outer totals and exports, and expose missing, malformed and incomplete metadata',
+    'codemode scripts and nested operations are first-class in reports and exports, classifying nested errors, omitted arguments, dev tools, durations and metadata coverage without leaking private args or errors',
     async () => {
       const home = join(root, 'nested')
       const lead = conversation('2026-09-29T23:59:50Z')
@@ -1111,7 +866,36 @@ try {
             durationMs: 10,
             arguments: { path: 'PRIVATE-ARGS' },
           },
-          { id: 'b', name: 'read', status: 'error', durationMs: 20, error: 'PRIVATE-ERROR' },
+          {
+            id: 'b',
+            name: 'read',
+            status: 'error',
+            durationMs: 20,
+            error: 'ENOENT: no such file PRIVATE-ERROR',
+            argumentsBytes: 9000,
+          },
+          {
+            id: 'b2',
+            name: 'work',
+            status: 'error',
+            durationMs: 5,
+            error: 'prompt is required',
+            arguments: { action: 'delegate' },
+          },
+          {
+            id: 'b3',
+            name: 'workspace',
+            status: 'ok',
+            durationMs: 3,
+            arguments: { action: 'isolate' },
+          },
+          {
+            id: 'b4',
+            name: 'read_url',
+            status: 'ok',
+            durationMs: 40,
+            arguments: { continuation: 'tok-1' },
+          },
           { id: 'c', name: 'bash', status: 'unfinished' },
           { id: 'd', name: 'read', status: 'invalid' },
         ],
@@ -1135,60 +919,62 @@ try {
       const original = digestTree(join(home, 'sessions'))
       assert.equal((await profile(home))._tag, 'Success')
       const withNested = report(home)
-      const summary = withNested.periods[0].codemode
-      assert.deepEqual(summary.coverage, {
+      const [summary] = withNested.periods
+      assert.deepEqual(summary.scripts.nestedCoverage, {
         results: 4,
         recorded: 2,
         missing: 1,
         malformed: 1,
         incomplete: 1,
         malformedCalls: 1,
+        argumentsOmitted: 1,
       })
-      assert.equal(summary.operations, 3)
-      assert.deepEqual(summary.byTool, [
-        {
-          tool: 'bash',
-          ok: 0,
-          error: 0,
-          unfinished: 1,
-          durations: { samples: 0, medianMs: null, maxMs: null },
-        },
-        {
-          tool: 'read',
-          ok: 1,
-          error: 1,
-          unfinished: 0,
-          durations: { samples: 2, medianMs: 10, maxMs: 20 },
-        },
+      assert.equal(summary.scripts.meanOpsPerRecordedScript, 3)
+      assert.equal(summary.operations.total, 6)
+      assert.equal(summary.operations.nested, 6)
+      assert.equal(summary.operations.direct, 0)
+      assert.equal(summary.operations.ok, 3)
+      assert.equal(summary.operations.error, 2)
+      assert.equal(summary.operations.unfinished, 1)
+      assert.deepEqual(summary.operations.errorOutcomes, {
+        invocation: 2,
+        execution: 0,
+        blocked: 0,
+        cancelled: 0,
+        unclassified: 0,
+      })
+      assert.deepEqual(summary.operations.devTools, {
+        work: [{ key: 'delegate', count: 1, errors: 1 }],
+        workAccess: [{ key: 'read-only', count: 1 }],
+        workspace: [{ key: 'isolate', count: 1, errors: 0 }],
+        readUrl: [{ key: 'continuation', count: 1, errors: 0 }],
+      })
+      const readRow = summary.operations.byTool.find(row => row.tool === 'read')
+      assert.deepEqual(readRow?.durations, {
+        samples: 2,
+        medianMs: 10,
+        p90Ms: 20,
+        maxMs: 20,
+      })
+      assert.deepEqual(summary.drilldowns.operationErrors.invocation.refs, [
+        'sessions/nested.jsonl#r',
+        'sessions/nested.jsonl#r',
       ])
+      assert.deepEqual(summary.drilldowns.unfinishedOperations.refs, ['sessions/nested.jsonl#r'])
       assert.doesNotMatch(JSON.stringify(withNested), /PRIVATE-ARGS|PRIVATE-ERROR/)
       assert.deepEqual(digestTree(join(home, 'sessions')), original)
       const before = await period('..2026-09-30')
       await profile(home, [before])
-      assert.equal(report(home, before.label).periods[0].codemode.coverage.results, 0)
-      const exportWith = join(root, 'nested-export-with')
-      assert.equal((await maintain('--data-home', home, '--export', exportWith)).status, 0)
-      writeSession(
-        home,
-        'sessions',
-        'nested',
-        entries.map(entry => {
-          if (!('message' in entry)) return entry
-          assert.ok(typeof entry.message === 'object' && entry.message !== null)
-          Object.assign(entry.message, { nestedCalls: undefined })
-          return entry
-        })
+      assert.equal(report(home, before.label).periods[0].scripts.nestedCoverage.results, 0)
+      const exportDir = join(root, 'nested-export')
+      assert.equal((await maintain('--data-home', home, '--export', exportDir)).status, 0)
+      assert.deepEqual(readdirSync(exportDir).toSorted(), ['usage-baseline.json', 'usage.svg'])
+      const exported = decodeUsageExport(
+        readFileSync(join(exportDir, 'usage-baseline.json'), 'utf8')
       )
-      await profile(home)
-      const withoutNested = report(home)
-      assert.deepEqual(withoutCodemode(withNested), withoutCodemode(withoutNested))
-      const exportWithout = join(root, 'nested-export-without')
-      assert.equal((await maintain('--data-home', home, '--export', exportWithout)).status, 0)
-      for (const name of ['usage-baseline.json', 'usage.svg', 'tools.svg'])
-        assert.equal(
-          readFileSync(join(exportWith, name), 'utf8'),
-          readFileSync(join(exportWithout, name), 'utf8')
-        )
+      assert.equal(exported.scripts.meanOpsPerRecordedScript, 3)
+      assert.equal(exported.operations.total, 6)
+      assert.equal(exported.operations.errorOutcomes.invocation, 2)
     }
   )
   await claim(
@@ -1270,14 +1056,14 @@ try {
       assert.equal(printed.status, 0, printed.stderr)
       assert.match(
         printed.stdout,
-        /internal read requests: 14 with a recorded path and range, 4 overlapping an earlier request for the same path on their branch, 2 without usable arguments\./
+        /internal read requests: 14 with a recorded path and range, 4 overlapping an earlier request for the same path on their branch, 2 without usable arguments/
       )
       const whole = report(home)
-      assert.deepEqual(whole.periods[0].codemode.reads, { requests: 14, repeated: 4, unknown: 2 })
-      assert.doesNotMatch(JSON.stringify(whole.periods[0].codemode), /PRIVATE-/)
+      assert.deepEqual(whole.periods[0].operations.reads, { requests: 14, repeated: 4, unknown: 2 })
+      assert.doesNotMatch(JSON.stringify(whole.periods[0].operations), /PRIVATE-/)
       const later = await period('2026-09-30..')
       await profile(home, [later])
-      assert.deepEqual(report(home, later.label).periods[0].codemode.reads, {
+      assert.deepEqual(report(home, later.label).periods[0].operations.reads, {
         requests: 8,
         repeated: 2,
         unknown: 0,
@@ -1318,19 +1104,24 @@ try {
       ])
       const printed = await maintain('--data-home', home)
       assert.equal(printed.status, 0, printed.stderr)
-      assert.match(
-        printed.stdout,
-        /cut output: 2 of 3 results in main conversations and 1 of 2 in delegated agents passed the script's output limit/
-      )
-      assert.deepEqual(report(home).periods[0].codemode.scripts, {
-        lead: { results: 3, cut: 2, declared: 0 },
-        child: { results: 2, cut: 1, declared: 0 },
+      assert.match(printed.stdout, /cut 3 \(60\.0%\): 2\/3 lead, 1\/2 child/)
+      const [whole] = report(home).periods
+      assert.deepEqual(whole.scripts.byScope, {
+        lead: { results: 3, cut: 2, declaredLimit: 0 },
+        child: { results: 2, cut: 1, declaredLimit: 0 },
       })
+      assert.equal(whole.scripts.output.cut, 3)
+      assert.equal(whole.scripts.output.cutShare, 0.6)
+      assert.deepEqual(whole.drilldowns.cutScripts.refs, [
+        'sessions/lead.jsonl#r1',
+        'sessions/lead.jsonl#r4',
+        'child-sessions/child.jsonl#r1',
+      ])
       const before = await period('..2026-09-30')
       await profile(home, [before])
-      assert.deepEqual(report(home, before.label).periods[0].codemode.scripts, {
-        lead: { results: 2, cut: 1, declared: 0 },
-        child: { results: 0, cut: 0, declared: 0 },
+      assert.deepEqual(report(home, before.label).periods[0].scripts.byScope, {
+        lead: { results: 2, cut: 1, declaredLimit: 0 },
+        child: { results: 0, cut: 0, declaredLimit: 0 },
       })
     }
   )
@@ -1408,14 +1199,14 @@ try {
       assert.equal(printed.status, 0, printed.stderr)
       assert.match(
         printed.stdout,
-        /declared output limits: 5 of 23 results in main conversations and 1 of 1 in delegated agents came from scripts that set their own max_output_tokens \(0 in 1, 2000 in 1, 3000 in 1, 4000 in 1, 10000 in 2\)\./
+        /declared max_output_tokens: 5\/23 lead, 1\/1 child \(0 in 1, 2000 in 1, 3000 in 1, 4000 in 1, 10000 in 2\)/
       )
-      const [{ codemode }] = report(home).periods
-      assert.deepEqual(codemode.scripts, {
-        lead: { results: 23, cut: 0, declared: 5 },
-        child: { results: 1, cut: 0, declared: 1 },
+      const [{ scripts: scriptSummary }] = report(home).periods
+      assert.deepEqual(scriptSummary.byScope, {
+        lead: { results: 23, cut: 0, declaredLimit: 5 },
+        child: { results: 1, cut: 0, declaredLimit: 1 },
       })
-      assert.deepEqual(codemode.declaredLimits, [
+      assert.deepEqual(scriptSummary.declaredLimits, [
         { limit: 0, results: 1 },
         { limit: 2000, results: 1 },
         { limit: 3000, results: 1 },
@@ -1438,10 +1229,10 @@ try {
       ])
       const branchedRun = await maintain('--data-home', branched)
       assert.equal(branchedRun.status, 0, branchedRun.stderr)
-      assert.deepEqual(report(branched).periods[0].codemode.scripts.lead, {
+      assert.deepEqual(report(branched).periods[0].scripts.byScope.lead, {
         results: 3,
         cut: 0,
-        declared: 1,
+        declaredLimit: 1,
       })
     }
   )
@@ -1530,15 +1321,20 @@ try {
           text: 'Validation failed for tool "codemode":\n  - code: Expected string',
         }),
       ])
-      assert.equal((await profile(home))._tag, 'Success')
+      const outcome = await profile(home)
+      assert.equal(outcome._tag, 'Success')
+      assert.match(
+        String(outcome._tag === 'Success' && outcome.success),
+        /does not establish task correctness/
+      )
       const [summary] = report(home).periods
-      const { outcomes } = summary.drilldowns
+      const { scriptOutcomes } = summary.drilldowns
       assert.deepEqual(
         {
-          invocation: outcomes.invocation.refs,
-          execution: outcomes.execution.refs,
-          cancelled: outcomes.cancelled.refs,
-          unclassified: outcomes.unclassified.refs,
+          invocation: scriptOutcomes.invocation.refs,
+          execution: scriptOutcomes.execution.refs,
+          cancelled: scriptOutcomes.cancelled.refs,
+          unclassified: scriptOutcomes.unclassified.refs,
         },
         {
           invocation: ['sessions/scripts.jsonl#r-other'],
@@ -1554,268 +1350,51 @@ try {
           ],
         }
       )
-      assert.equal(summary.tools.outcomes.returned, 1)
+      assert.equal(summary.scripts.outcomes.returned, 1)
     }
   )
   await claim(
-    'native call and result IDs pair through ancestry; invocation errors, execution failures, blocked, cancelled, unclassified and unmatched calls stay distinct, a failing command stays an execution failure whatever its output says, a failure pairs only with the first call of the same tool in a later response and never with a call of its own response, the pair is only a candidate, and a returned result is never a quality claim',
+    'legacy direct calls fold into operations with invocation, execution, blocked, cancelled, unclassified and unmatched outcomes kept distinct',
     async () => {
       const outcome = await profile(toolsHome)
       assert.equal(outcome._tag, 'Success')
-      assert.match(
-        String(outcome._tag === 'Success' && outcome.success),
-        /does not establish task correctness/
-      )
       const [summary] = report(toolsHome).periods
-      assert.deepEqual(
-        {
-          invocations: summary.tools.invocations,
-          matched: summary.tools.matched,
-          unmatchedCalls: summary.tools.unmatchedCalls,
-          interruptedUnmatched: summary.tools.interruptedUnmatched,
-          unmatchedResults: summary.tools.unmatchedResults,
-          outcomes: summary.tools.outcomes,
-          candidateSequences: summary.tools.candidateSequences,
-        },
-        {
-          invocations: 19,
-          matched: 17,
-          unmatchedCalls: 2,
-          interruptedUnmatched: 1,
-          unmatchedResults: 1,
-          outcomes: {
-            returned: 5,
-            invocation: 3,
-            execution: 4,
-            blocked: 2,
-            cancelled: 1,
-            unclassified: 2,
-            unmatched: 2,
-          },
-          candidateSequences: { repeatedErrors: 1, recoveries: 2 },
-        }
-      )
-      const byTool = Object.fromEntries(
-        summary.tools.byTool.map((row: { tool: string; outcomes: object }) => [
-          row.tool,
-          row.outcomes,
-        ])
-      )
-      assert.deepEqual(byTool.read, {
-        returned: 1,
-        invocation: 1,
-        execution: 0,
-        blocked: 0,
-        cancelled: 0,
-        unclassified: 0,
-        unmatched: 1,
-      })
-      assert.deepEqual(byTool.bash, {
-        returned: 4,
-        invocation: 0,
+      assert.equal(summary.sample?.legacyDirectCalls, 19)
+      assert.equal(summary.sample?.legacyDirectSessions, 1)
+      assert.equal(summary.sample?.scriptCalls, 0)
+      assert.equal(summary.operations.total, 19)
+      assert.equal(summary.operations.direct, 19)
+      assert.equal(summary.operations.nested, 0)
+      assert.equal(summary.operations.ok, 5)
+      assert.equal(summary.operations.error, 12)
+      assert.equal(summary.operations.unmatched, 2)
+      assert.deepEqual(summary.operations.errorOutcomes, {
+        invocation: 3,
         execution: 4,
-        blocked: 0,
+        blocked: 2,
         cancelled: 1,
-        unclassified: 0,
-        unmatched: 0,
+        unclassified: 2,
       })
-      const { outcomes, candidateSequences, unmatchedResults } = summary.drilldowns
-      assert.deepEqual(outcomes.execution.refs, [
+      const byTool = Object.fromEntries(summary.operations.byTool.map(row => [row.tool, row]))
+      assert.equal(byTool.read?.ok, 1)
+      assert.equal(byTool.read?.errorOutcomes.invocation, 1)
+      assert.equal(byTool.read?.unmatched, 1)
+      assert.equal(byTool.bash?.ok, 4)
+      assert.equal(byTool.bash?.errorOutcomes.execution, 4)
+      assert.equal(byTool.bash?.errorOutcomes.cancelled, 1)
+      const { operationErrors, unmatchedResults } = summary.drilldowns
+      assert.deepEqual(operationErrors.execution.refs, [
         'sessions/tools.jsonl#r-exit',
         'sessions/tools.jsonl#r-failing',
         'sessions/tools.jsonl#r-missing',
         'sessions/tools.jsonl#r-x2',
       ])
-      assert.deepEqual(outcomes.invocation.refs, [
+      assert.deepEqual(operationErrors.invocation.refs, [
         'sessions/tools.jsonl#r-unknown',
         'sessions/tools.jsonl#r-invalid',
         'sessions/tools.jsonl#r-again',
       ])
-      assert.deepEqual(outcomes.unmatched.refs, [
-        'sessions/tools.jsonl#a1',
-        'sessions/tools.jsonl#a3',
-      ])
       assert.deepEqual(unmatchedResults.refs, ['sessions/tools.jsonl#r-ghost'])
-      assert.deepEqual(candidateSequences, [
-        {
-          kind: 'recovery',
-          tool: 'bash',
-          earlier: 'sessions/tools.jsonl#r-exit',
-          later: 'sessions/tools.jsonl#r-retry',
-        },
-        {
-          kind: 'repeated-error',
-          tool: 'nope',
-          earlier: 'sessions/tools.jsonl#r-unknown',
-          later: 'sessions/tools.jsonl#r-again',
-        },
-        {
-          kind: 'recovery',
-          tool: 'bash',
-          earlier: 'sessions/tools.jsonl#r-missing',
-          later: 'sessions/tools.jsonl#r-x1',
-        },
-      ])
-    }
-  )
-
-  await claim(
-    'identical overlapping reads are candidates while disjoint pages are pagination; changed text is not identical; compaction, context edits and own writes are marked; sibling branches, workspace switches and independent agents are not conflated; unknown coverage, failures and truncation stay visible; Git repeats, compound segments and truncation are recognized',
-    async () => {
-      assert.equal((await profile(readsHome))._tag, 'Success')
-      const [summary] = report(readsHome).periods
-      assert.deepEqual(summary.reads.relations, {
-        first: 6,
-        pagination: 1,
-        disjoint: 0,
-        overlap: 4,
-        image: 1,
-        unknown: 0,
-      })
-      assert.deepEqual(summary.reads.overlap, {
-        identical: 3,
-        changed: 1,
-        afterCompaction: 2,
-        afterContextEdit: 1,
-        afterOwnWrite: 1,
-        lines: 7,
-        bytes: 22,
-      })
-      assert.equal(summary.reads.calls, 13)
-      assert.equal(summary.reads.failed, 1)
-      assert.equal(summary.reads.images, 1)
-      assert.equal(summary.reads.unknownCoverage, 0)
-      assert.deepEqual(summary.reads.truncation, { lines: 0, bytes: 1, firstLine: 0 })
-      assert.equal(summary.reads.limited, 8)
-      assert.deepEqual(summary.reads.crossAgent, { paths: 1, reads: 8 })
-      const [top] = summary.drilldowns.reads
-      assert.equal(top.path, '/repo/a.ts')
-      assert.equal(top.session, 'sessions/lead.jsonl')
-      assert.deepEqual([top.reads, top.overlaps, top.identical, top.changed], [7, 4, 3, 1])
-      assert.deepEqual(top.calls.slice(0, 4), [
-        {
-          ref: 'sessions/lead.jsonl#res-r1',
-          requested: { start: 1, end: 3 },
-          returned: { start: 1, end: 3 },
-          relation: 'first',
-          earlier: null,
-        },
-        {
-          ref: 'sessions/lead.jsonl#res-r2',
-          requested: { start: 4, end: 6 },
-          returned: { start: 4, end: 6 },
-          relation: 'pagination',
-          earlier: null,
-        },
-        {
-          ref: 'sessions/lead.jsonl#res-r3',
-          requested: { start: 2, end: 3 },
-          returned: { start: 2, end: 3 },
-          relation: 'overlap',
-          earlier: 'sessions/lead.jsonl#res-r1',
-        },
-        {
-          ref: 'sessions/lead.jsonl#res-r4',
-          requested: { start: 1, end: 3 },
-          returned: { start: 1, end: 3 },
-          relation: 'overlap',
-          earlier: 'sessions/lead.jsonl#res-r3',
-        },
-      ])
-      assert.deepEqual(summary.drilldowns.readCoverage, {
-        unknown: { total: 0, refs: [] },
-        failed: { total: 1, refs: ['sessions/lead.jsonl#res-r10'] },
-      })
-
-      const { git } = summary
-      assert.deepEqual(
-        {
-          requests: git.requests,
-          whole: git.whole,
-          inCompound: git.inCompound,
-          truncated: git.truncated,
-          repeats: git.repeats,
-        },
-        {
-          requests: 7,
-          whole: 6,
-          inCompound: 1,
-          truncated: 2,
-          repeats: { requests: 2, identicalResults: 1, changedResults: 1, unknownResults: 0 },
-        }
-      )
-      assert.deepEqual(git.byOperation, [
-        {
-          tool: 'bash',
-          operation: 'status',
-          requests: 3,
-          repeats: 1,
-          identicalResults: 1,
-          truncated: 0,
-        },
-        {
-          tool: 'bash',
-          operation: 'diff',
-          requests: 2,
-          repeats: 1,
-          identicalResults: 0,
-          truncated: 0,
-        },
-        {
-          tool: 'bash',
-          operation: 'log',
-          requests: 1,
-          repeats: 0,
-          identicalResults: 0,
-          truncated: 1,
-        },
-        {
-          tool: 'git_inspect',
-          operation: 'status',
-          requests: 1,
-          repeats: 0,
-          identicalResults: 0,
-          truncated: 1,
-        },
-      ])
-      assert.deepEqual(
-        summary.drilldowns.git.map((row: { operation: string; requests: number }) => [
-          row.operation,
-          row.requests,
-        ]),
-        [
-          ['status', 3],
-          ['diff', 2],
-        ]
-      )
-      assert.equal((await profile(gitIdentityHome))._tag, 'Success')
-      const [identity] = report(gitIdentityHome).periods
-      assert.equal(identity.git.requests, 12)
-      assert.deepEqual(identity.git.repeats, {
-        requests: 4,
-        identicalResults: 3,
-        changedResults: 0,
-        unknownResults: 1,
-      })
-      assert.deepEqual(
-        identity.drilldowns.git
-          .map(group => [group.session, group.refs] as const)
-          .toSorted(([left], [right]) => left.localeCompare(right)),
-        ['directory', 'environment', 'escaped-space', 'quoted-space'].map(name => [
-          `sessions/${name}.jsonl`,
-          [`sessions/${name}.jsonl#r0`, `sessions/${name}.jsonl#r2`],
-        ])
-      )
-      assert.equal((await profile(gitListHome))._tag, 'Success')
-      const [lists] = report(gitListHome).periods
-      assert.deepEqual(
-        { truncated: lists.git.truncated, repeats: lists.git.repeats },
-        {
-          truncated: 2,
-          repeats: { requests: 1, identicalResults: 0, changedResults: 0, unknownResults: 1 },
-        },
-        'two equal file lists do not show that the patches were equal'
-      )
     }
   )
 
@@ -2311,7 +1890,7 @@ try {
         const result = await maintain('--data-home', home, '--export', directory)
         assert.equal(result.status, 0, result.stderr)
         outputs.push(
-          ['usage-baseline.json', 'usage.svg', 'tools.svg'].map(file =>
+          ['usage-baseline.json', 'usage.svg'].map(file =>
             readFileSync(join(directory, file), 'utf8')
           )
         )
@@ -2321,7 +1900,7 @@ try {
   )
 
   await claim(
-    'periods include their start and exclude their end; first and later requests, role, model, effort (from the response or the branch thinking level) and skill groups and missing attribution follow the recorded entries; a child-only selection is measurable; an empty period becomes a stated comparison limitation',
+    'periods include their start and exclude their end; first and later requests, role, model, effort (including ultra, from response or branch thinking level) and skill groups and missing attribution follow the recorded entries; a child-only selection is measurable; an empty period becomes a stated comparison limitation',
     async () => {
       const selection = await Promise.all(
         ['2026-09-30..2026-10-01', '..2026-09-30', '2026-10-02..', '2026-09-01..2026-09-02'].map(
@@ -2338,8 +1917,11 @@ try {
       assert.deepEqual(day.sample, {
         leadSessions: 1,
         childSessions: 2,
+        legacyDirectSessions: 0,
         requests: 4,
-        toolCalls: 0,
+        scriptCalls: 0,
+        legacyDirectCalls: 0,
+        operations: 0,
         firstDate: '2026-09-30',
         lastDate: '2026-09-30',
       })
@@ -2351,7 +1933,7 @@ try {
             ([role, totals]) => [role, totals.entries]
           )
         ),
-        { lead: 2, coordinator: 1, leaf: 1, child: 0, unattributed: 0 }
+        { lead: 2, child: 2, unattributed: 0 }
       )
       assert.deepEqual(rows(day.groups.model), { 'fixture/beta': 2, 'fixture/gamma': 2 })
       assert.deepEqual(
@@ -2374,16 +1956,24 @@ try {
       assert.ok(day.lead !== null && before.sample !== null && before.lead !== null)
       assert.equal(day.lead.sessions, 1)
       assert.deepEqual(
-        [before.sample.requests, before.sample.toolCalls, before.usage.requests.first.entries],
+        [
+          before.sample.requests,
+          before.sample.legacyDirectCalls,
+          before.usage.requests.first.entries,
+        ],
         [1, 1, 1]
       )
+      assert.equal(before.usage.byEffort[0]?.effort, 'ultra')
       assert.equal(before.lead.children.agentAttempts, 1)
-      assert.equal(day.lead.children.agentAttempts, 0)
+      assert.equal(day.lead.children.agentAttempts, 1)
       assert.deepEqual(childOnly.sample, {
         leadSessions: 0,
         childSessions: 1,
+        legacyDirectSessions: 0,
         requests: 1,
-        toolCalls: 0,
+        scriptCalls: 0,
+        legacyDirectCalls: 0,
+        operations: 0,
         firstDate: '2026-10-02',
         lastDate: '2026-10-02',
       })
@@ -2401,15 +1991,25 @@ try {
           )
         )
       )
-      const coordinator = comparison.usage.find(
-        row => row.dimension === 'role' && row.key === 'coordinator'
+      const ultraExport = join(root, 'ultra-export')
+      const exportedBefore = await maintain(
+        '--data-home',
+        periodsHome,
+        '--period',
+        '..2026-09-30',
+        '--export',
+        ultraExport
       )
-      assert.deepEqual(coordinator?.periods.slice(1), [null, null, null])
+      assert.equal(exportedBefore.status, 0, exportedBefore.stderr)
+      const decodedBefore = decodeUsageExport(
+        readFileSync(join(ultraExport, 'usage-baseline.json'), 'utf8')
+      )
+      assert.equal(decodedBefore.usage.byEffort[0]?.effort, 'ultra')
 
-      for (const tool of ['read', 'bash', 'unmatched']) {
+      for (const tool of ['codemode', 'unmatched']) {
         const home = join(root, `result-period-${tool}`)
         const child = conversation('2026-09-29T23:59:00Z')
-        const pending = call('pending', tool, { path: '/repo/a.ts', command: 'true' })
+        const pending = call('pending', 'codemode', { code: 'return 1' })
         writeSession(home, 'child-sessions', 'child', [
           child.header(),
           child.assistant('a', null, 59, { calls: tool === 'unmatched' ? [] : [pending] }),
@@ -2422,20 +2022,22 @@ try {
         assert.deepEqual(resultOnly.sample, {
           leadSessions: 0,
           childSessions: 1,
+          legacyDirectSessions: 0,
           requests: 0,
-          toolCalls: 0,
+          scriptCalls: 0,
+          legacyDirectCalls: 0,
+          operations: 0,
           firstDate: '2026-09-30',
           lastDate: '2026-09-30',
         })
         assert.equal(resultOnly.attribution.unattributedChildSessions, 1)
         assert.equal(resultOnly.usage.total.entries, 0)
         assert.equal(resultOnly.usage.total.unknown, 0)
-        assert.equal(resultOnly.tools.unmatchedResults, tool === 'unmatched' ? 1 : 0)
+        assert.equal(resultOnly.scripts.unmatchedResults, tool === 'unmatched' ? 1 : 0)
         assert.deepEqual(
           resultOnly.drilldowns.unmatchedResults.refs,
           tool === 'unmatched' ? ['child-sessions/child.jsonl#result'] : []
         )
-        assert.equal(resultOnly.reads.calls, tool === 'read' ? 1 : 0)
       }
     }
   )
@@ -2461,7 +2063,7 @@ try {
   )
 
   await claim(
-    'the maintenance entrypoint writes only a stable private report under the data home, keeps it on an empty selection, never touches transcripts or the repository, and exports only allowlisted aggregates that the chart renderer accepts',
+    'the maintenance entrypoint writes only a stable private report under the data home, keeps it on an empty selection, never touches transcripts or the repository, and exports only allowlisted aggregates and usage.svg without tools.svg',
     async () => {
       const before = repositoryState()
       const sessions = digestTree(join(entryHome, 'sessions'))
@@ -2473,11 +2075,10 @@ try {
       assert.deepEqual(readdirSync(join(entryHome, 'usage')), ['all.json'])
       assert.equal(statSync(join(entryHome, 'usage', 'all.json')).mode & 0o777, 0o600)
       const written = readFileSync(join(entryHome, 'usage', 'all.json'), 'utf8')
-      for (const name of ['prompt', 'content', 'command', 'error'] as const) {
+      for (const name of ['prompt', 'content', 'command', 'error', 'path'] as const) {
         assert.ok(!written.includes(SENTINELS[name]), `private report contains the ${name}`)
         assert.ok(!first.stdout.includes(SENTINELS[name]), `terminal report contains the ${name}`)
       }
-      assert.ok(written.includes(SENTINELS.path), 'private drilldowns keep the file reference')
 
       chmodSync(join(entryHome, 'usage', 'all.json'), 0o644)
       const rerun = await maintain('--data-home', entryHome)
@@ -2525,7 +2126,6 @@ try {
       const exported = await maintain('--data-home', entryHome, '--export', exportDirectory)
       assert.equal(exported.status, 0, exported.stderr)
       assert.deepEqual(readdirSync(exportDirectory).toSorted(), [
-        'tools.svg',
         'usage-baseline.json',
         'usage.svg',
       ])
@@ -2543,40 +2143,42 @@ try {
           )
       assert.ok(!(files['usage-baseline.json'] ?? '').includes('sessions/'))
       const aggregate = decodeUsageExport(files['usage-baseline.json'] ?? '')
+      assert.equal(aggregate.sample.scriptCalls, 2)
+      assert.equal(aggregate.sample.legacyDirectCalls, 1)
+      assert.equal(aggregate.sample.legacyDirectSessions, 1)
+      assert.equal(aggregate.scripts.output.cut, 1)
+      assert.equal(aggregate.scripts.output.cutShare, 0.5)
+      assert.equal(aggregate.scripts.meanOpsPerRecordedScript, 3)
       assert.deepEqual(
-        aggregate.tools.byTool.map(row => row.tool),
-        ['read', 'bash', 'other']
+        aggregate.operations.byTool.map(row => row.tool),
+        ['other', 'bash', 'read', 'read_url', 'work', 'workspace']
       )
-      assert.deepEqual(
-        aggregate.lead?.toolResults.byTool.map(row => row.tool),
-        ['read', 'bash', 'other']
-      )
+      assert.deepEqual(aggregate.operations.devTools, {
+        work: [{ key: 'delegate', count: 1, errors: 0 }],
+        workAccess: [{ key: 'write', count: 1 }],
+        workspace: [{ key: 'status', count: 1, errors: 0 }],
+        readUrl: [{ key: 'browser', count: 1, errors: 0 }],
+      })
       assert.deepEqual(aggregate.usage.byEffort, [
         { effort: 'unrecorded', tokens: aggregate.usage.total },
       ])
       for (const value of [
         '44.4%',
-        'Tool calls success',
-        '>80.0%<',
-        '20.0% with error',
+        'Operation success',
+        '>85.7%<',
+        '14.3% with error',
         '0.00',
         '2.0 s',
-        'mean per lead result',
+        'Ops per script',
+        '>3.0<',
+        '50.0% output cut',
         '1 lead and 1 child sessions, 2026-09-29 to 2026-09-30',
       ])
         assert.ok(files['usage.svg']?.includes(value), `usage.svg lacks ${value}`)
-      for (const value of [
-        'Share of tool result bytes, lead sessions',
-        '5 results from 1 lead sessions',
-        '>read<',
-        '>other<',
-        '>bash<',
-      ])
-        assert.ok(files['tools.svg']?.includes(value), `tools.svg lacks ${value}`)
 
-      for (const [home, args, noError, withError] of [
-        [toolsHome, [], '29.4%', '70.6%'],
-        [periodsHome, ['--period', '2026-10-02..'], 'n/a', 'n/a'],
+      for (const [home, args, noError, caption] of [
+        [toolsHome, [], '29.4%', '70.6% with error'],
+        [periodsHome, ['--period', '2026-10-02..'], 'n/a', 'no completed ops'],
       ] as const) {
         const result = await maintain('--data-home', home, ...args, '--export', exportDirectory)
         assert.equal(result.status, 0, result.stderr)
@@ -2584,12 +2186,10 @@ try {
         assert.match(
           chart,
           new RegExp(
-            String.raw`>Tool calls success</text>\s*<text[^>]*>${escapeRegExp(noError)}</text>`
+            String.raw`>Operation success</text>\s*<text[^>]*>${escapeRegExp(noError)}</text>`
           )
         )
-        assert.ok(chart.includes(`>${withError} with error<`))
-        assert.ok(!chart.includes('Tool calls: all sessions;'))
-        assert.ok(!chart.includes('median per lead session'))
+        assert.ok(chart.includes(`>${caption}<`), `usage.svg lacks caption ${caption}`)
       }
       assert.deepEqual(digestTree(join(entryHome, 'sessions')), sessions)
       assert.deepEqual(digestTree(join(entryHome, 'child-sessions')), children)
@@ -2597,167 +2197,33 @@ try {
     }
   )
   await claim(
-    "a relative read resolves against the cwd Pi recorded in a prompt or compaction checkpoint, kept across patches that do not restate it and separated by a cwd change; a reread spanning several earlier pages overlaps all of them; a truncation notice without Pi's details and an unprocessed image have unknown coverage and a first line too long to return has an unknown relation; git counts at command position outside quotes, heredocs and comments, inside substitutions and conditions and past option values, a cd or workspace switch separates repeats, truncated results never compare, unknown operations are never copied, negative usage is unknown, and a parent cycle cannot hang the walk",
+    'negative usage is treated as unknown, a parent cycle cannot hang branch traversal, and unmatched results stay visible',
     async () => {
       assert.equal((await profile(edgesHome))._tag, 'Success')
-      const written = readFileSync(join(edgesHome, 'usage', 'all.json'), 'utf8')
-      for (const copied of ['SECRET-OPERATION', 'zzworktree', 'frobnicate', 'push'])
-        assert.ok(!written.includes(copied), `private report contains ${copied}`)
-      const [summary] = parseReport(written).periods
+      const [summary] = report(edgesHome).periods
       assert.deepEqual(
         [summary.usage.bySource.assistant.entries, summary.usage.bySource.assistant.unknown],
-        [10, 1]
+        [1, 1]
       )
-      assert.deepEqual(
-        {
-          calls: summary.reads.calls,
-          images: summary.reads.images,
-          unknownCoverage: summary.reads.unknownCoverage,
-          relations: summary.reads.relations,
-          overlap: summary.reads.overlap,
-          truncation: summary.reads.truncation,
-          limited: summary.reads.limited,
-        },
-        {
-          calls: 12,
-          images: 0,
-          unknownCoverage: 2,
-          relations: { first: 4, pagination: 2, disjoint: 0, overlap: 2, image: 0, unknown: 4 },
-          overlap: {
-            identical: 2,
-            changed: 0,
-            afterCompaction: 0,
-            afterContextEdit: 0,
-            afterOwnWrite: 0,
-            lines: 8,
-            bytes: 22,
-          },
-          truncation: { lines: 0, bytes: 0, firstLine: 2 },
-          limited: 6,
-        }
-      )
-      const row = (path: string) =>
-        summary.drilldowns.reads.find(candidate => candidate.path === path)
-      const [pages, checkpoint, wide, numeric] = [
-        row('src/x.ts'),
-        row('src/y.ts'),
-        row('/work/a/wide.txt'),
-        row('/work/c/z.ts'),
-      ]
-      assert.deepEqual(
-        numeric?.calls.map(read => [read.requested, read.relation]),
-        [
-          [{ start: 1, end: 2 }, 'first'],
-          [{ start: 3, end: 3 }, 'pagination'],
-        ]
-      )
-      assert.deepEqual(
-        checkpoint?.calls.map(read => read.relation),
-        ['first', 'overlap']
-      )
-      assert.deepEqual(
-        pages?.calls.map(read => [read.relation, read.earlier]),
-        [
-          ['first', null],
-          ['pagination', null],
-          ['overlap', 'sessions/edges.jsonl#res-p2'],
-        ]
-      )
-      assert.deepEqual(
-        wide?.calls.map(read => [read.relation, read.returned]),
-        [
-          ['unknown', { start: 1, end: 0 }],
-          ['unknown', { start: 1, end: 0 }],
-        ]
-      )
-      assert.deepEqual(summary.drilldowns.readCoverage.unknown.refs, [
-        'sessions/edges.jsonl#res-t1',
-        'sessions/edges.jsonl#res-t2',
-      ])
-      assert.deepEqual(
-        {
-          requests: summary.git.requests,
-          whole: summary.git.whole,
-          inCompound: summary.git.inCompound,
-          repeats: summary.git.repeats,
-          byOperation: summary.git.byOperation,
-        },
-        {
-          requests: 24,
-          whole: 8,
-          inCompound: 16,
-          repeats: { requests: 3, identicalResults: 0, changedResults: 0, unknownResults: 3 },
-          byOperation: [
-            {
-              tool: 'bash',
-              operation: 'status',
-              requests: 10,
-              repeats: 2,
-              identicalResults: 0,
-              truncated: 0,
-            },
-            {
-              tool: 'bash',
-              operation: 'diff',
-              requests: 5,
-              repeats: 1,
-              identicalResults: 0,
-              truncated: 2,
-            },
-            {
-              tool: 'bash',
-              operation: 'rev-parse',
-              requests: 2,
-              repeats: 0,
-              identicalResults: 0,
-              truncated: 0,
-            },
-            ...['branch', 'commit', 'log', 'merge-base', 'other', 'show'].map(operation => ({
-              tool: 'bash',
-              operation,
-              requests: 1,
-              repeats: 0,
-              identicalResults: 0,
-              truncated: 0,
-            })),
-            {
-              tool: 'git_inspect',
-              operation: 'invalid',
-              requests: 1,
-              repeats: 0,
-              identicalResults: 0,
-              truncated: 0,
-            },
-          ],
-        }
-      )
-      assert.ok(
-        summary.drilldowns.git.some(
-          (group: { refs: readonly string[] }) =>
-            group.refs.join(',') === 'sessions/edges.jsonl#res-g19,sessions/edges.jsonl#res-g20'
-        ),
-        'the plain git status after a subshell cd repeats only the later plain git status'
-      )
-      assert.equal(summary.tools.unmatchedResults, 2)
+      assert.equal(summary.scripts.unmatchedResults, 1)
+      assert.equal(summary.drilldowns.unmatchedResults.total, 2)
     }
   )
 
   const expected = (outcome: string) => DEV_TEXTS.filter(text => text[3] === outcome).length
   await claim(
-    "dev's refusal, validation and notice texts still read as the profiler expects in their src/ owners, and each refusal classifies as its outcome",
+    "dev's refusal, validation and notice texts still read as the profiler expects in their src/ owners, and each nested error classifies as its outcome",
     async () => {
       for (const [file, fragments] of [...DEV_TEXTS, ...DEV_ANCHORS])
         assert.match(readFileSync(join(checkout, file), 'utf8'), templateOf(fragments), file)
       assert.equal((await profile(devHome))._tag, 'Success')
       const [summary] = report(devHome).periods
-      assert.deepEqual(summary.tools.outcomes, {
-        returned: 0,
+      assert.deepEqual(summary.operations.errorOutcomes, {
         invocation: expected('invocation'),
         execution: expected('execution'),
         blocked: expected('blocked'),
         cancelled: 0,
         unclassified: 0,
-        unmatched: 0,
       })
     }
   )
@@ -2785,6 +2251,7 @@ try {
     const data = call('data', 'read_url', {
       url: 'data:text/plain,https://admin:DATA-SENTINEL@example.com',
     })
+    const gitCut = call('git-cut', 'git_inspect', { operation: 'diff', path: 'src' })
     const code = call('code', 'codemode', { code: 'CODE-SENTINEL' })
     const work = call('work', 'work', {
       action: 'delegate',
@@ -2800,7 +2267,7 @@ try {
         '<skill name="implement" location="/skills/implement/SKILL.md">\nSKILL-BODY-SENTINEL\n</skill>\n\n#350 please'
       ),
       lead.assistant('a1', 'u', 1, {
-        calls: [bash, read, edit, grep, url, image, matches, found, listed, data],
+        calls: [bash, read, edit, grep, url, image, matches, found, listed, data, gitCut],
       }),
       lead.result('r1', 'a1', 2, bash, { text: RESULT, details: truncation('lines', 1) }),
       lead.result('r2', 'r1', 3, read, { text: RESULT, isError: true }),
@@ -2816,7 +2283,10 @@ try {
       lead.result('rf', 'rm', 3, found, { text: RESULT, details: { resultLimitReached: 1000 } }),
       lead.result('rl', 'rf', 3, listed, { text: RESULT, details: { entryLimitReached: 500 } }),
       lead.result('rd', 'rl', 3, data, { text: RESULT, isError: true }),
-      lead.assistant('a2', 'rd', 4, { calls: [code] }),
+      lead.result('rgi', 'rd', 3, gitCut, {
+        text: `${RESULT}\n\n[git output truncated at 65536 bytes]`,
+      }),
+      lead.assistant('a2', 'rgi', 4, { calls: [code] }),
       lead.result('r3', 'a2', 5, code, {
         text: RESULT,
         ...nestedResult(
@@ -2874,7 +2344,7 @@ try {
       assert.equal(listed.status, 0, listed.stderr)
       assert.deepEqual(listed.stdout.split('\n').slice(1), [
         '2026-10-01 11:00Z  delegated  bbbbbbbbbbbb  /fixture/child?[2Jproject  1 user, 0 tool calls  Review the unit',
-        '2026-10-01 10:00Z  main       aaaaaaaaaaaa  /fixture/lead-project  2 user, 12 tool calls  [skill implement] #350 please',
+        '2026-10-01 10:00Z  main       aaaaaaaaaaaa  /fixture/lead-project  2 user, 13 tool calls  [skill implement] #350 please',
         '',
       ])
 
@@ -2899,6 +2369,7 @@ try {
         `10:00:01 find returned ${bytes}, cut: src`,
         `10:00:01 ls returned ${bytes}, cut: docs`,
         `10:00:01 read_url error ${bytes}: data: URL`,
+        `10:00:01 git_inspect returned ${Buffer.byteLength(`${RESULT}\n\n[git output truncated at 65536 bytes]`)} B, cut: diff src`,
         `10:00:04 codemode returned ${bytes}: read 2 (1 error), bash 1, [redacted] 2 (1 error)`,
         `10:00:06 work returned ${bytes}: delegate (code-review) → conversation bbbbbbbbbbbb`,
         '10:00:09 compaction, 1,234 tokens before',
@@ -2961,7 +2432,7 @@ try {
   )
 
   await claim(
-    'lead sessions launching work through codemode attribute agent and process attempts from dev/work-result outcomes without cross-period double counting, and Git lines note codemode exclusions',
+    'lead sessions launching work through codemode attribute agent and process attempts from dev/work-result outcomes without cross-period double counting, and record dev-tool action breakdowns',
     async () => {
       const codemodeWorkHome = join(root, 'codemode-work')
       const cmOnly = conversation('2026-10-05T10:00:00Z')
@@ -2981,14 +2452,13 @@ try {
         cmOnly.custom('oc1', 'r1', 3, 'dev/work-result', 'Outcomes', {
           children: [
             { id: 'cm-agent-1', kind: 'agent', sessionFile: '/data/child-sessions/cm-c1.jsonl' },
-            { id: 'cm-leaf-1', kind: 'agent', parent: 'cm-agent-1' },
             { id: 'cm-proc-1', kind: 'process' },
           ],
         }),
         cmOnly.assistant('a2', 'oc1', 4, { usage: tokens(10, 2) }),
       ])
       const cross = conversation('2026-10-05T23:59:50Z')
-      const directWork = call('dw-1', 'work', { action: 'delegate' })
+      const directWork = call('dw-1', 'work', { action: 'delegate', access: 'write' })
       writeSession(codemodeWorkHome, 'sessions', 'cross-period', [
         cross.header(),
         cross.user('u1', null, 0, 'start before midnight'),
@@ -3004,12 +2474,6 @@ try {
       const selection = await Promise.all(['..2026-10-06', '2026-10-06..'].map(period))
       const outcome = await profile(codemodeWorkHome, selection as [Period, ...Period[]])
       assert.equal(outcome._tag, 'Success')
-      if (outcome._tag === 'Success') {
-        assert.match(
-          outcome.success,
-          /Git: no requests; Git commands inside codemode are not included/
-        )
-      }
       const { periods } = report(codemodeWorkHome, '..2026-10-06+2026-10-06..')
       const [day1, day2] = periods
       assert.ok(day1.lead !== null && day2.lead !== null)
@@ -3017,25 +2481,14 @@ try {
       assert.equal(day1.lead.children.processAttempts, 1)
       assert.equal(day2.lead.children.agentAttempts, 0)
       assert.equal(day2.lead.children.processAttempts, 0)
-
-      const gitHome = join(root, 'git-note')
-      const gitSession = conversation('2026-10-07T10:00:00Z')
-      const gitBash = call('g1', 'bash', { command: 'git status' })
-      writeSession(gitHome, 'sessions', 'git-note', [
-        gitSession.header(),
-        gitSession.user('u1', null, 0, 'check git'),
-        gitSession.assistant('a1', 'u1', 1, { calls: [gitBash], usage: tokens(10, 2) }),
-        gitSession.result('r1', 'a1', 2, gitBash, { text: 'clean' }),
-        gitSession.assistant('a2', 'r1', 3, { usage: tokens(10, 2) }),
+      assert.deepEqual(day1.operations.devTools.work, [
+        { key: 'delegate', count: 2, errors: 0 },
+        { key: 'process', count: 1, errors: 0 },
       ])
-      const gitOutcome = await profile(gitHome, [ALL_TIME])
-      assert.equal(gitOutcome._tag, 'Success')
-      if (gitOutcome._tag === 'Success') {
-        assert.match(
-          gitOutcome.success,
-          /Git: 1 requests .*Git commands inside codemode are not included/
-        )
-      }
+      assert.deepEqual(day1.operations.devTools.workAccess, [
+        { key: 'read-only', count: 1 },
+        { key: 'write', count: 1 },
+      ])
     }
   )
 

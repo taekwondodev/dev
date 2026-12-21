@@ -1,13 +1,13 @@
 import { join } from 'node:path'
-import { codemodeReport, codemodeSession, type CodemodeReport } from './usage-codemode.ts'
 import * as Arr from 'effect/Array'
 import * as DateTime from 'effect/DateTime'
 import * as Effect from 'effect/Effect'
 import * as FileSystem from 'effect/FileSystem'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
-import { orUnavailable, percent, renderCharts, seconds, size } from './usage-charts.ts'
-import { ROLES, type TokenTotals, USAGE_SOURCES } from './usage-export.ts'
+import { orUnavailable, percent, renderUsageChart, seconds, size } from './usage-charts.ts'
+import { compactionReport, type CompactionReport, compactionSession } from './usage-compaction.ts'
+import { ERROR_OUTCOMES, ROLES, type TokenTotals, USAGE_SOURCES } from './usage-export.ts'
 import {
   type Analysis,
   analyze,
@@ -25,7 +25,6 @@ import {
   summarize,
 } from './usage-report.ts'
 import { readSessions, type SessionRecord } from './usage-sessions.ts'
-import { compactionReport, type CompactionReport, compactionSession } from './usage-compaction.ts'
 
 export class UsageProfileError extends Schema.TaggedError<
   UsageProfileError,
@@ -80,7 +79,6 @@ interface ProfileOptions {
 }
 
 type PrivatePeriod = PeriodSummary & {
-  readonly codemode: CodemodeReport
   readonly compaction: CompactionReport
   readonly drilldowns: Drilldowns
 }
@@ -111,28 +109,25 @@ const exportFiles = Effect.fn('exportFiles')(function* (
     sample: summary.sample,
     usage: summary.usage,
     attribution: summary.attribution,
-    tools: summary.tools,
-    reads: summary.reads,
-    git: summary.git,
+    scripts: summary.scripts,
+    operations: summary.operations,
     context: summary.context,
     lead: summary.lead,
   })
-  const charts = yield* renderCharts(content).pipe(
+  const chart = yield* renderUsageChart(content).pipe(
     Effect.mapError(
       cause => new UsageProfileError({ message: `Invalid usage export: ${cause.message}`, cause })
     )
   )
   return [
     [join(directory, 'usage-baseline.json'), content],
-    [join(directory, 'usage.svg'), charts.usage],
-    [join(directory, 'tools.svg'), charts.tools],
+    [join(directory, 'usage.svg'), chart],
   ] as const
 })
 
 const measured = (session: SessionRecord) => ({
   analysis: analyzeSession(session),
   compaction: compactionSession(session),
-  codemode: codemodeSession(session),
 })
 
 export const profileUsage = Effect.fn('profileUsage')(function* ({
@@ -151,11 +146,9 @@ export const profileUsage = Effect.fn('profileUsage')(function* ({
   const sessions = [...leadSessions, ...childSessions]
   const analysis = analyze(sessions.map(session => session.analysis))
   const compactions = sessions.map(session => session.compaction)
-  const nested = sessions.flatMap(session => session.codemode)
   const reported = periods.map(period => ({
     ...summarize(analysis.facts, period, privateNames),
     compaction: compactionReport(compactions, period),
-    codemode: codemodeReport(nested, period),
     drilldowns: drilldowns(analysis.facts, period),
   }))
   const labels = periods.map(period => period.label)
@@ -279,99 +272,80 @@ const usageLines = (summary: PeriodSummary): string[] => [
   `Attribution: model unrecorded on ${summary.attribution.modelUnrecorded} and effort on ${summary.attribution.effortUnrecorded} of ${summary.attribution.entries} usage entries; ${summary.attribution.unattributedChildSessions} of ${summary.attribution.childSessions} child sessions without a recorded role`,
 ]
 
-const toolLines = (summary: PeriodSummary): string[] => {
-  const { tools } = summary
+const scriptLines = ({ scripts }: PeriodSummary): string[] => {
+  const { byScope, declaredLimits, nestedCoverage: coverage, outcomes, output } = scripts
+  if (scripts.invocations === 0 && coverage.results === 0)
+    return ['Codemode scripts: none in this period']
   return [
-    `Tool calls: ${tools.invocations} invocations, ${tools.matched} with a result, ${tools.unmatchedCalls} without (${tools.interruptedUnmatched} in interrupted responses), ${tools.unmatchedResults} results without a call. A result without error does not establish task correctness.`,
-    ...table(
-      [
-        'tool',
-        'calls',
-        'returned',
-        'invocation',
-        'execution',
-        'blocked',
-        'cancelled',
-        'unclassified',
-        'unmatched',
-        'mean',
-        'p90',
-        'share',
-      ],
-      tools.byTool.map(row => [
-        row.tool,
-        String(row.invocations),
-        String(row.outcomes.returned),
-        String(row.outcomes.invocation),
-        String(row.outcomes.execution),
-        String(row.outcomes.blocked),
-        String(row.outcomes.cancelled),
-        String(row.outcomes.unclassified),
-        String(row.outcomes.unmatched),
-        orUnavailable(row.meanBytes, size),
-        orUnavailable(row.p90Bytes, size),
-        percent(row.share),
-      ])
-    ),
-    `Candidate sequences, same tool on one branch, relation not established: ${tools.candidateSequences.repeatedErrors} repeated errors, ${tools.candidateSequences.recoveries} recoveries`,
+    `Codemode scripts: ${scripts.invocations} invocations, ${scripts.matched} matched (${outcomes.returned} returned, ${outcomes.execution} execution, ${outcomes.cancelled} cancelled, ${outcomes.blocked} blocked, ${outcomes.invocation} invocation, ${outcomes.unclassified} unclassified), ${scripts.unmatchedCalls} unmatched (${scripts.interruptedUnmatched} interrupted), ${scripts.unmatchedResults} results without a call. A returned script does not establish task correctness.`,
+    `  output: ${size(output.bytes)} total (mean ${orUnavailable(output.meanBytes, size)}, median ${orUnavailable(output.medianBytes, size)}, p90 ${orUnavailable(output.p90Bytes, size)}); cut ${output.cut} (${orUnavailable(output.cutShare, percent)}): ${byScope.lead.cut}/${byScope.lead.results} lead, ${byScope.child.cut}/${byScope.child.results} child`,
+    `  declared max_output_tokens: ${byScope.lead.declaredLimit}/${byScope.lead.results} lead, ${byScope.child.declaredLimit}/${byScope.child.results} child${declaredLimits.length === 0 ? '' : ` (${declaredLimits.map(({ limit, results }) => `${limit} in ${results}`).join(', ')})`}`,
+    `  nested metadata: ${coverage.recorded}/${coverage.results} recorded, ${coverage.missing} missing, ${coverage.malformed} malformed, ${coverage.incomplete} incomplete, ${coverage.malformedCalls} malformed calls, ${coverage.argumentsOmitted} with omitted arguments; mean ${orUnavailable(scripts.meanOpsPerRecordedScript, value => value.toFixed(1))} ops/recorded script`,
   ]
 }
 
-const readLines = (summary: PeriodSummary & { readonly drilldowns: Drilldowns }): string[] => {
-  const { reads } = summary
-  const { relations, overlap, truncation } = reads
+const formatActionBreakdown = (
+  rows: readonly { readonly key: string; readonly count: number; readonly errors: number }[]
+): string =>
+  rows
+    .map(row => `${row.key} ${row.count}${row.errors === 0 ? '' : ` (${row.errors} err)`}`)
+    .join(', ')
+
+const operationLines = ({ operations }: PeriodSummary): string[] => {
+  const errorSummary = ERROR_OUTCOMES.filter(outcome => operations.errorOutcomes[outcome] > 0)
+    .map(outcome => `${outcome} ${operations.errorOutcomes[outcome]}`)
+    .join(', ')
+  const { devTools, reads } = operations
+  const devToolSummary = [
+    devTools.work.length === 0
+      ? ''
+      : `work: ${formatActionBreakdown(devTools.work)}${devTools.workAccess.length === 0 ? '' : ` [access: ${devTools.workAccess.map(row => `${row.key} ${row.count}`).join(', ')}]`}`,
+    devTools.workspace.length === 0
+      ? ''
+      : `workspace: ${formatActionBreakdown(devTools.workspace)}`,
+    devTools.readUrl.length === 0 ? '' : `read_url: ${formatActionBreakdown(devTools.readUrl)}`,
+  ].filter(part => part !== '')
   return [
-    `Reads: ${reads.calls} with a result (${reads.failed} failed, ${reads.images} images, ${reads.unknownCoverage} with unknown coverage), ${size(reads.bytes)} returned text; bytes are not billed tokens or proven waste. Reads inside codemode and files read or changed through shell commands are not included`,
-    `  first ${relations.first}, pagination ${relations.pagination}, disjoint ${relations.disjoint}, overlap ${relations.overlap}, image ${relations.image}, unknown ${relations.unknown}`,
-    `  overlaps: ${overlap.identical} identical and ${overlap.changed} changed text over ${overlap.lines} lines (${size(overlap.bytes)}); ${overlap.afterCompaction} after compaction, ${overlap.afterContextEdit} after a context edit, ${overlap.afterOwnWrite} after an own write`,
-    `  truncated by lines ${truncation.lines}, by bytes ${truncation.bytes}, first line too long ${truncation.firstLine}; stopped by limit ${reads.limited}; ${reads.crossAgent.paths} paths read by several agents (${reads.crossAgent.reads} reads)`,
-    ...(summary.drilldowns.reads.length === 0
+    `Operations: ${operations.total} total (${operations.nested} inside codemode, ${operations.direct} legacy direct); ${operations.ok} ok, ${operations.error} error${errorSummary === '' ? '' : ` (${errorSummary})`}, ${operations.unfinished} unfinished, ${operations.unmatched} unmatched`,
+    ...(operations.byTool.length === 0
       ? []
       : table(
           [
-            'repeated path',
-            'session',
-            'reads',
-            'overlaps',
-            'identical',
-            'bytes',
-            'returned lines',
-            'first call',
+            'tool',
+            'total',
+            'nested',
+            'direct',
+            'ok',
+            'error',
+            'unfin',
+            'timed',
+            'p50 ms',
+            'p90 ms',
+            'max ms',
+            'share',
           ],
-          summary.drilldowns.reads.map(row => [
-            row.path,
-            row.session,
-            String(row.reads),
-            String(row.overlaps),
-            String(row.identical),
-            size(row.bytes),
-            row.calls
-              .map(call =>
-                call.returned === null ? '?' : `${call.returned.start}-${call.returned.end}`
-              )
-              .join(' '),
-            row.calls[0]?.ref ?? '',
+          operations.byTool.map(row => [
+            row.tool,
+            String(row.total),
+            String(row.nested),
+            String(row.direct),
+            String(row.ok),
+            String(row.error),
+            String(row.unfinished),
+            String(row.durations.samples),
+            orUnavailable(row.durations.medianMs, value => value.toFixed(1)),
+            orUnavailable(row.durations.p90Ms, value => value.toFixed(1)),
+            orUnavailable(row.durations.maxMs, value => value.toFixed(1)),
+            percent(row.share),
           ])
         )),
-  ]
-}
-
-const gitLines = (summary: PeriodSummary): string[] => {
-  const { git } = summary
-  if (git.requests === 0) return ['Git: no requests; Git commands inside codemode are not included']
-  return [
-    `Git: ${git.requests} requests (${git.whole} alone in their call, ${git.inCompound} inside a compound shell command, whose output is not attributable to one request), ${git.truncated} with truncated call output; ${git.repeats.requests} repeated requests with ${git.repeats.identicalResults} identical, ${git.repeats.changedResults} changed and ${git.repeats.unknownResults} unknown results. Git commands inside codemode are not included`,
-    ...table(
-      ['tool', 'operation', 'requests', 'repeats', 'identical', 'truncated'],
-      git.byOperation.map(row => [
-        row.tool,
-        row.operation,
-        String(row.requests),
-        String(row.repeats),
-        String(row.identicalResults),
-        String(row.truncated),
-      ])
-    ),
+    ...(devToolSummary.length === 0 ? [] : [`  dev tools: ${devToolSummary.join('; ')}`]),
+    ...(reads.requests === 0 && reads.unknown === 0
+      ? []
+      : [
+          `  internal read requests: ${reads.requests} with a recorded path and range, ${reads.repeated} overlapping an earlier request for the same path on their branch, ${reads.unknown} without usable arguments (requested ranges only; overlap is not proven waste)`,
+        ]),
+    '  Durations are per nested operation, not additive wall time. Nested return payloads are not recorded by Pi.',
   ]
 }
 
@@ -387,12 +361,15 @@ const contextLines = ({ context, compaction }: PrivatePeriod): string[] => [
 
 const leadLines = ({ lead }: PeriodSummary): string[] => {
   if (lead === null) return ['Lead: no lead request in this period']
-  const { toolCallsPerSession: calls, children, latency, timeSplit: split } = lead
+  const { scriptCallsPerSession: calls, scriptOutput, children, latency, timeSplit: split } = lead
   const measuredMs = split.modelMs + split.toolMs + split.userMs
   const part = (label: string, ms: number) =>
     `${label} ${duration(ms)}${measuredMs > 0 ? ` (${percent(ms / measuredMs)})` : ''}`
+  const legacyNote =
+    lead.legacyDirectCalls === 0 ? '' : `; ${lead.legacyDirectCalls} legacy direct calls`
   return [
-    `Lead: ${lead.sessions} sessions; tool calls per session median ${calls.median}, minimum ${calls.minimum}, maximum ${calls.maximum}; children per session mean ${children.meanPerSession.toFixed(2)}, in ${percent(children.sessionShare)} of sessions (${children.agentAttempts} agent attempts), ${children.processAttempts} process attempts`,
+    `Lead: ${lead.sessions} sessions; codemode scripts per session median ${calls.median}, minimum ${calls.minimum}, maximum ${calls.maximum}${legacyNote}; script output mean ${orUnavailable(scriptOutput.meanBytes, size)} (${scriptOutput.cut} cut of ${scriptOutput.results})`,
+    `  children per session mean ${children.meanPerSession.toFixed(2)}, in ${percent(children.sessionShare)} of sessions (${children.agentAttempts} agent attempts), ${children.processAttempts} process attempts`,
     `  model latency p50 ${seconds(latency.p50Ms)}, p90 ${seconds(latency.p90Ms)} over ${latency.requests} requests; time ${[part('model', split.modelMs), part('tools', split.toolMs), part('waiting for you', split.userMs)].join(', ')}`,
   ]
 }
@@ -458,30 +435,6 @@ const compactionLines = ({ compaction }: PrivatePeriod): string[] => {
   ]
 }
 
-const codemodeLines = ({ codemode }: PrivatePeriod): string[] => {
-  const { coverage: c } = codemode
-  if (c.results === 0) return []
-  return [
-    `Codemode internal operations: ${codemode.operations} observed, separate from outer tool totals; ${c.recorded}/${c.results} results with metadata, ${c.missing} missing, ${c.malformed} malformed, ${c.incomplete} incomplete, ${c.malformedCalls} malformed calls. Unknown coverage is not zero operations.`,
-    ...table(
-      ['internal tool', 'ok', 'error', 'unfinished', 'timed', 'median ms', 'max ms'],
-      codemode.byTool.map(row => [
-        row.tool,
-        String(row.ok),
-        String(row.error),
-        String(row.unfinished),
-        String(row.durations.samples),
-        orUnavailable(row.durations.medianMs, value => value.toFixed(1)),
-        orUnavailable(row.durations.maxMs, value => value.toFixed(1)),
-      ])
-    ),
-    `  declared output limits: ${codemode.scripts.lead.declared} of ${codemode.scripts.lead.results} results in main conversations and ${codemode.scripts.child.declared} of ${codemode.scripts.child.results} in delegated agents came from scripts that set their own max_output_tokens${codemode.declaredLimits.length === 0 ? '' : ` (${codemode.declaredLimits.map(({ limit, results }) => `${limit} in ${results}`).join(', ')})`}.`,
-    `  cut output: ${codemode.scripts.lead.cut} of ${codemode.scripts.lead.results} results in main conversations and ${codemode.scripts.child.cut} of ${codemode.scripts.child.results} in delegated agents passed the script's output limit; Pi kept the start and end and saved the full text to a file.`,
-    `  internal read requests: ${codemode.reads.requests} with a recorded path and range, ${codemode.reads.repeated} overlapping an earlier request for the same path on their branch, ${codemode.reads.unknown} without usable arguments. Requested ranges, whatever the read returned: an overlap is not proven waste.`,
-    '  Result-period observations; durations are per operation, not additive wall time. Internal results are not recorded; returned-text overlap, Git results and child attribution are not inferred.',
-  ]
-}
-
 const periodLines = (summary: PrivatePeriod): string[] => {
   const { sample } = summary
   if (sample === null)
@@ -489,16 +442,17 @@ const periodLines = (summary: PrivatePeriod): string[] => {
       `Period ${summary.period.label}: no requests or tool outcomes`,
       ...compactionLines(summary),
     ]
+  const legacyNote =
+    sample.legacyDirectCalls === 0
+      ? ''
+      : `, ${sample.legacyDirectCalls} legacy direct calls in ${sample.legacyDirectSessions} sessions`
   return [
-    `Period ${summary.period.label}: ${sample.leadSessions} lead and ${sample.childSessions} child sessions, ${sample.firstDate} to ${sample.lastDate}; ${sample.requests} requests, ${sample.toolCalls} tool calls`,
+    `Period ${summary.period.label}: ${sample.leadSessions} lead and ${sample.childSessions} child sessions, ${sample.firstDate} to ${sample.lastDate}; ${sample.requests} requests, ${sample.scriptCalls} codemode scripts${legacyNote}, ${sample.operations} operations`,
     ...usageLines(summary),
     '',
-    ...toolLines(summary),
-    ...codemodeLines(summary),
+    ...scriptLines(summary),
     '',
-    ...readLines(summary),
-    '',
-    ...gitLines(summary),
+    ...operationLines(summary),
     '',
     ...contextLines(summary),
     ...compactionLines(summary),
@@ -528,13 +482,29 @@ const comparisonLines = (comparison: Comparison | null, labels: readonly string[
       ])
     ),
     ...table(
-      ['tool', ...labels.map(label => `${label} calls/failures/bytes`)],
-      comparison.tools.map(row => [
+      ['scripts', ...labels.map(label => `${label} calls/fail/cut/ops`)],
+      [
+        [
+          'codemode',
+          ...comparison.scripts.map(value =>
+            cell(
+              value,
+              present =>
+                `${present.invocations}/${present.failures}/${present.cut}/${orUnavailable(present.meanOpsPerScript, mean => mean.toFixed(1))}`
+            )
+          ),
+        ],
+      ]
+    ),
+    ...table(
+      ['operation', ...labels.map(label => `${label} total/err/p50`)],
+      comparison.operations.map(row => [
         row.tool,
         ...row.periods.map(value =>
           cell(
             value,
-            present => `${present.invocations}/${present.failures}/${size(present.bytes)}`
+            present =>
+              `${present.total}/${present.errors}/${orUnavailable(present.medianMs, ms => `${ms.toFixed(0)}ms`)}`
           )
         ),
       ])

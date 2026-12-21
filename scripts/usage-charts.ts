@@ -2,11 +2,6 @@ import * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
 import { UsageExport } from './usage-export.ts'
 
-interface Charts {
-  readonly usage: string
-  readonly tools: string
-}
-
 const decodeExport = Schema.decodeUnknownEffect(Schema.fromJsonString(UsageExport))
 
 export const percent = (share: number): string =>
@@ -81,9 +76,10 @@ const TILE_MARGIN = 42
 const BODY_TOP = 100
 
 const renderUsage = (usage: UsageExport): string => {
-  const { lead, tools } = usage
-  const toolPercent = (count: number): string =>
-    tools.matched === 0 ? 'n/a' : percent(count / tools.matched)
+  const { lead, operations, scripts } = usage
+  const completedOps = operations.ok + operations.error
+  const opPercent = (count: number): string =>
+    completedOps === 0 ? 'n/a' : percent(count / completedOps)
   const tiles: readonly Tile[] = [
     {
       label: 'Cache-read share',
@@ -92,9 +88,10 @@ const renderUsage = (usage: UsageExport): string => {
       color: '#7DFFB3',
     },
     {
-      label: 'Tool calls success',
-      value: toolPercent(tools.outcomes.returned),
-      caption: `${toolPercent(tools.matched - tools.outcomes.returned)} with error`,
+      label: 'Operation success',
+      value: opPercent(operations.ok),
+      caption:
+        completedOps === 0 ? 'no completed ops' : `${opPercent(operations.error)} with error`,
       color: '#64D2FF',
     },
     {
@@ -110,9 +107,12 @@ const renderUsage = (usage: UsageExport): string => {
       color: '#FF9F0A',
     },
     {
-      label: 'Tool result size',
-      value: orUnavailable(lead?.toolResults.meanBytes ?? null, size),
-      caption: 'mean per lead result',
+      label: 'Ops per script',
+      value: orUnavailable(scripts.meanOpsPerRecordedScript, mean => mean.toFixed(1)),
+      caption:
+        scripts.output.cutShare === null
+          ? 'mean in codemode'
+          : `${percent(scripts.output.cutShare)} output cut`,
       color: '#BF5AF2',
     },
   ]
@@ -137,47 +137,5 @@ const renderUsage = (usage: UsageExport): string => {
   )}${body}</svg>\n`
 }
 
-const TOOLS_WIDTH = 720
-const NAME_END = 164
-const BAR_START = 180
-const BAR_SPAN = 444
-const ROW_HEIGHT = 32
-const BAR_HEIGHT = 20
-
-const bar = (y: number, width: number): string => {
-  if (width <= 4)
-    return `  <rect x="${BAR_START}" y="${y}" width="${width}" height="${BAR_HEIGHT}" fill="#64D2FF"/>\n`
-  const straight = Math.round((width - 4) * 10) / 10
-  return `  <path d="M${BAR_START} ${y}h${straight}a4 4 0 0 1 4 4v${BAR_HEIGHT - 8}a4 4 0 0 1 -4 4h-${straight}z" fill="#64D2FF"/>\n`
-}
-
-const renderTools = (usage: UsageExport): string => {
-  const tools = usage.lead?.toolResults.byTool ?? []
-  const rows = tools.length === 0 ? 1 : tools.length
-  const height = BODY_TOP + rows * ROW_HEIGHT + 36
-  const subtitle = `${usage.lead?.toolResults.results ?? 0} results from ${usage.lead?.sessions ?? 0} lead sessions, ${dateRange(usage)}`
-  const body =
-    tools.length === 0
-      ? text(TOOLS_WIDTH / 2, BODY_TOP + 20, 'No tool results', { fill: SECONDARY, size: 13 })
-      : tools
-          .map((tool, index) => {
-            const top = BODY_TOP + index * ROW_HEIGHT
-            const width = Math.round(tool.share * BAR_SPAN * 10) / 10
-            return [
-              text(NAME_END, top + 15, tool.tool, { fill: SECONDARY, size: 13, anchor: 'end' }),
-              bar(top + 1, width),
-              text(BAR_START + width + 8, top + 15, percent(tool.share), {
-                fill: PRIMARY,
-                size: 13,
-                anchor: 'start',
-              }),
-            ].join('')
-          })
-          .join('')
-  return `${frame(TOOLS_WIDTH, height, 'Share of tool result bytes, lead sessions', subtitle)}${body}</svg>\n`
-}
-
-export const renderCharts = (exportJson: string): Effect.Effect<Charts, Schema.SchemaError> =>
-  decodeExport(exportJson, { onExcessProperty: 'error' }).pipe(
-    Effect.map(usage => ({ usage: renderUsage(usage), tools: renderTools(usage) }))
-  )
+export const renderUsageChart = (exportJson: string): Effect.Effect<string, Schema.SchemaError> =>
+  decodeExport(exportJson, { onExcessProperty: 'error' }).pipe(Effect.map(renderUsage))

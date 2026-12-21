@@ -5,38 +5,41 @@
   },
   "undecodableLinesInDataHome": 0,
   "sample": {
-    "leadSessions": 219,
-    "childSessions": 97,
-    "requests": 12249,
-    "toolCalls": 12091,
+    "leadSessions": 230,
+    "childSessions": 115,
+    "legacyDirectSessions": 250,
+    "requests": 13751,
+    "scriptCalls": 3432,
+    "legacyDirectCalls": 10069,
+    "operations": 24901,
     "firstDate": "2026-11-20",
-    "lastDate": "2026-12-20"
+    "lastDate": "2026-12-21"
   },
   "usage": {
     "total": {
-      "entries": 12257,
-      "unknown": 32,
-      "input": 17417204,
-      "output": 9538376,
-      "reasoning": 4187510,
-      "reasoningEntries": 12202,
-      "cacheRead": 1228856654,
-      "cacheWrite": 21551185,
-      "uncached": 38968389,
-      "cacheReadShare": 0.9692635910489741
+      "entries": 13770,
+      "unknown": 40,
+      "input": 31262605,
+      "output": 11427867,
+      "reasoning": 4979638,
+      "reasoningEntries": 13710,
+      "cacheRead": 1414892050,
+      "cacheWrite": 21953991,
+      "uncached": 53216596,
+      "cacheReadShare": 0.9637515955341632
     },
     "bySource": {
       "assistant": {
-        "entries": 12249,
+        "entries": 13751,
         "unknown": 0,
-        "input": 17390452,
-        "output": 9523623,
-        "reasoning": 4187008,
-        "reasoningEntries": 12197,
-        "cacheRead": 1228066481,
-        "cacheWrite": 21446943,
-        "uncached": 38837395,
-        "cacheReadShare": 0.9693446395297002
+        "input": 30358241,
+        "output": 11384533,
+        "reasoning": 4978537,
+        "reasoningEntries": 13694,
+        "cacheRead": 1411982179,
+        "cacheWrite": 21849749,
+        "uncached": 52207990,
+        "cacheReadShare": 0.9643434363203951
       },
       "tool": {
         "entries": 0,
@@ -51,20 +54,20 @@
         "cacheReadShare": null
       },
       "standalone": {
-        "entries": 5,
+        "entries": 16,
         "unknown": 0,
-        "input": 26752,
-        "output": 14753,
-        "reasoning": 502,
-        "reasoningEntries": 5,
-        "cacheRead": 790173,
+        "input": 904364,
+        "output": 43334,
+        "reasoning": 1101,
+        "reasoningEntries": 16,
+        "cacheRead": 2909871,
         "cacheWrite": 104242,
-        "uncached": 130994,
-        "cacheReadShare": 0.8577956005805679
+        "uncached": 1008606,
+        "cacheReadShare": 0.7426025468568528
       },
       "compaction": {
         "entries": 3,
-        "unknown": 32,
+        "unknown": 40,
         "input": 0,
         "output": 0,
         "reasoning": 0,
@@ -89,106 +92,82 @@
     },
     "requests": {
       "first": {
-        "entries": 316,
+        "entries": 345,
         "unknown": 0,
-        "input": 607179,
-        "output": 86306,
-        "reasoning": 28143,
-        "reasoningEntries": 309,
-        "cacheRead": 765942,
-        "cacheWrite": 2050618,
-        "uncached": 2657797,
-        "cacheReadShare": 0.2237150670655678
+        "input": 742896,
+        "output": 100267,
+        "reasoning": 33427,
+        "reasoningEntries": 338,
+        "cacheRead": 768504,
+        "cacheWrite": 2083626,
+        "uncached": 2826522,
+        "cacheReadShare": 0.213768690407246
       },
       "later": {
-        "entries": 11933,
+        "entries": 13406,
         "unknown": 0,
-        "input": 16783273,
-        "output": 9437317,
-        "reasoning": 4158865,
-        "reasoningEntries": 11888,
-        "cacheRead": 1227300539,
-        "cacheWrite": 19396325,
-        "uncached": 36179598,
-        "cacheReadShare": 0.9713651232492625
+        "input": 29615345,
+        "output": 11284266,
+        "reasoning": 4945110,
+        "reasoningEntries": 13356,
+        "cacheRead": 1411213675,
+        "cacheWrite": 19766123,
+        "uncached": 49381468,
+        "cacheReadShare": 0.9661908584068186
       }
     },
     "byRole": {
       "lead": {
-        "entries": 10698,
-        "unknown": 32,
-        "input": 9592943,
-        "output": 8212627,
-        "reasoning": 3487512,
-        "reasoningEntries": 10645,
-        "cacheRead": 1123346785,
-        "cacheWrite": 21016978,
-        "uncached": 30609921,
-        "cacheReadShare": 0.9734739433110067
-      },
-      "coordinator": {
-        "entries": 0,
-        "unknown": 0,
-        "input": 0,
-        "output": 0,
-        "reasoning": 0,
-        "reasoningEntries": 0,
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "uncached": 0,
-        "cacheReadShare": null
-      },
-      "leaf": {
-        "entries": 0,
-        "unknown": 0,
-        "input": 0,
-        "output": 0,
-        "reasoning": 0,
-        "reasoningEntries": 0,
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "uncached": 0,
-        "cacheReadShare": null
+        "entries": 11795,
+        "unknown": 40,
+        "input": 19995607,
+        "output": 9509848,
+        "reasoning": 3836553,
+        "reasoningEntries": 11737,
+        "cacheRead": 1269402256,
+        "cacheWrite": 21419784,
+        "uncached": 41415391,
+        "cacheReadShare": 0.968404918033576
       },
       "child": {
-        "entries": 1553,
+        "entries": 1975,
         "unknown": 0,
-        "input": 7787971,
-        "output": 1322686,
-        "reasoning": 698835,
-        "reasoningEntries": 1551,
-        "cacheRead": 105418691,
+        "input": 11266998,
+        "output": 1918019,
+        "reasoning": 1143085,
+        "reasoningEntries": 1973,
+        "cacheRead": 145489794,
         "cacheWrite": 534207,
-        "uncached": 8322178,
-        "cacheReadShare": 0.9268321222339175
+        "uncached": 11801205,
+        "cacheReadShare": 0.924972153047359
       },
       "unattributed": {
-        "entries": 6,
+        "entries": 0,
         "unknown": 0,
-        "input": 36290,
-        "output": 3063,
-        "reasoning": 1163,
-        "reasoningEntries": 6,
-        "cacheRead": 91178,
+        "input": 0,
+        "output": 0,
+        "reasoning": 0,
+        "reasoningEntries": 0,
+        "cacheRead": 0,
         "cacheWrite": 0,
-        "uncached": 36290,
-        "cacheReadShare": 0.7153010951768287
+        "uncached": 0,
+        "cacheReadShare": null
       }
     },
     "byEffort": [
       {
         "effort": "high",
         "tokens": {
-          "entries": 12186,
+          "entries": 13688,
           "unknown": 0,
-          "input": 17376082,
-          "output": 9493061,
-          "reasoning": 4174271,
-          "reasoningEntries": 12136,
-          "cacheRead": 1223414207,
-          "cacheWrite": 21304245,
-          "uncached": 38680327,
-          "cacheReadShare": 0.9693522743677456
+          "input": 30343871,
+          "output": 11353971,
+          "reasoning": 4965800,
+          "reasoningEntries": 13633,
+          "cacheRead": 1407329905,
+          "cacheWrite": 21707051,
+          "uncached": 52050922,
+          "cacheReadShare": 0.9643335577410598
         }
       },
       {
@@ -209,16 +188,16 @@
       {
         "effort": "unrecorded",
         "tokens": {
-          "entries": 8,
-          "unknown": 32,
-          "input": 26752,
-          "output": 14753,
-          "reasoning": 502,
-          "reasoningEntries": 5,
-          "cacheRead": 790173,
+          "entries": 19,
+          "unknown": 40,
+          "input": 904364,
+          "output": 43334,
+          "reasoning": 1101,
+          "reasoningEntries": 16,
+          "cacheRead": 2909871,
           "cacheWrite": 104242,
-          "uncached": 130994,
-          "cacheReadShare": 0.8577956005805679
+          "uncached": 1008606,
+          "cacheReadShare": 0.7426025468568528
         }
       },
       {
@@ -239,738 +218,504 @@
     ]
   },
   "attribution": {
-    "entries": 12289,
-    "modelUnrecorded": 35,
-    "effortUnrecorded": 40,
-    "childSessions": 97,
-    "unattributedChildSessions": 1
+    "entries": 13810,
+    "modelUnrecorded": 43,
+    "effortUnrecorded": 59,
+    "childSessions": 115,
+    "unattributedChildSessions": 0
   },
-  "tools": {
-    "invocations": 12091,
-    "matched": 12085,
-    "unmatchedCalls": 6,
-    "interruptedUnmatched": 5,
+  "scripts": {
+    "invocations": 3432,
+    "matched": 3428,
+    "unmatchedCalls": 4,
+    "interruptedUnmatched": 3,
     "unmatchedResults": 0,
     "outcomes": {
-      "returned": 11578,
-      "invocation": 40,
-      "execution": 422,
-      "blocked": 24,
-      "cancelled": 13,
-      "unclassified": 8,
-      "unmatched": 6
+      "returned": 3305,
+      "invocation": 0,
+      "execution": 116,
+      "blocked": 0,
+      "cancelled": 7,
+      "unclassified": 0,
+      "unmatched": 4
     },
-    "candidateSequences": {
-      "repeatedErrors": 62,
-      "recoveries": 405
+    "output": {
+      "bytes": 46154837,
+      "meanBytes": 13464.07147024504,
+      "medianBytes": 6281,
+      "p90Bytes": 39769,
+      "cut": 142,
+      "cutShare": 0.041423570595099185
+    },
+    "byScope": {
+      "lead": {
+        "results": 1990,
+        "cut": 55,
+        "declaredLimit": 13
+      },
+      "child": {
+        "results": 1438,
+        "cut": 87,
+        "declaredLimit": 26
+      }
+    },
+    "declaredLimits": [
+      {
+        "limit": 100,
+        "results": 1
+      },
+      {
+        "limit": 10000,
+        "results": 1
+      },
+      {
+        "limit": 11000,
+        "results": 1
+      },
+      {
+        "limit": 11500,
+        "results": 1
+      },
+      {
+        "limit": 15000,
+        "results": 1
+      },
+      {
+        "limit": 17000,
+        "results": 1
+      },
+      {
+        "limit": 18000,
+        "results": 3
+      },
+      {
+        "limit": 20000,
+        "results": 15
+      },
+      {
+        "limit": 22000,
+        "results": 4
+      },
+      {
+        "limit": 30000,
+        "results": 2
+      },
+      {
+        "limit": 40000,
+        "results": 6
+      },
+      {
+        "limit": 45000,
+        "results": 3
+      }
+    ],
+    "nestedCoverage": {
+      "results": 3428,
+      "recorded": 3335,
+      "missing": 93,
+      "malformed": 0,
+      "incomplete": 121,
+      "malformedCalls": 0,
+      "argumentsOmitted": 113
+    },
+    "meanOpsPerRecordedScript": 4.447376311844078
+  },
+  "operations": {
+    "total": 24901,
+    "nested": 14832,
+    "direct": 10069,
+    "ok": 23534,
+    "error": 1106,
+    "unfinished": 259,
+    "unmatched": 2,
+    "errorOutcomes": {
+      "invocation": 213,
+      "execution": 462,
+      "blocked": 33,
+      "cancelled": 18,
+      "unclassified": 380
+    },
+    "reads": {
+      "requests": 7975,
+      "repeated": 2092,
+      "unknown": 0
+    },
+    "devTools": {
+      "work": [
+        {
+          "key": "inspect",
+          "count": 223,
+          "errors": 1
+        },
+        {
+          "key": "delegate",
+          "count": 121,
+          "errors": 6
+        },
+        {
+          "key": "process",
+          "count": 116,
+          "errors": 2
+        },
+        {
+          "key": "list",
+          "count": 37,
+          "errors": 0
+        },
+        {
+          "key": "cancel",
+          "count": 18,
+          "errors": 1
+        },
+        {
+          "key": "dispatch",
+          "count": 6,
+          "errors": 0
+        }
+      ],
+      "workAccess": [
+        {
+          "key": "read-only",
+          "count": 111
+        },
+        {
+          "key": "write",
+          "count": 10
+        }
+      ],
+      "workspace": [
+        {
+          "key": "artifacts",
+          "count": 39,
+          "errors": 0
+        },
+        {
+          "key": "other",
+          "count": 10,
+          "errors": 0
+        },
+        {
+          "key": "isolate",
+          "count": 4,
+          "errors": 0
+        },
+        {
+          "key": "status",
+          "count": 3,
+          "errors": 0
+        },
+        {
+          "key": "resume",
+          "count": 2,
+          "errors": 1
+        }
+      ],
+      "readUrl": [
+        {
+          "key": "auto",
+          "count": 459,
+          "errors": 1
+        },
+        {
+          "key": "continuation",
+          "count": 46,
+          "errors": 0
+        }
+      ]
     },
     "byTool": [
       {
-        "tool": "codemode",
-        "invocations": 2022,
-        "outcomes": {
-          "returned": 1974,
-          "invocation": 0,
-          "execution": 40,
-          "blocked": 0,
-          "cancelled": 4,
-          "unclassified": 0,
-          "unmatched": 4
-        },
-        "results": 2018,
-        "bytes": 30631675,
-        "meanBytes": 15179.224479682855,
-        "medianBytes": 8847,
-        "p90Bytes": 40278,
-        "share": 0.5283355910410085
-      },
-      {
         "tool": "bash",
-        "invocations": 7645,
-        "outcomes": {
-          "returned": 7240,
+        "total": 9653,
+        "nested": 2008,
+        "direct": 7645,
+        "ok": 8984,
+        "error": 663,
+        "unfinished": 4,
+        "unmatched": 2,
+        "errorOutcomes": {
           "invocation": 0,
-          "execution": 382,
-          "blocked": 16,
+          "execution": 462,
+          "blocked": 23,
           "cancelled": 5,
-          "unclassified": 0,
-          "unmatched": 2
+          "unclassified": 173
         },
-        "results": 7643,
-        "bytes": 21072919,
-        "meanBytes": 2757.152819573466,
-        "medianBytes": 985,
-        "p90Bytes": 6666,
-        "share": 0.3634660238078491
+        "share": 0.38765511425243965,
+        "durations": {
+          "samples": 2004,
+          "medianMs": 68,
+          "p90Ms": 5825,
+          "maxMs": 203464
+        }
       },
       {
         "tool": "read",
-        "invocations": 1053,
-        "outcomes": {
-          "returned": 1022,
-          "invocation": 27,
+        "total": 9028,
+        "nested": 7975,
+        "direct": 1053,
+        "ok": 8677,
+        "error": 277,
+        "unfinished": 74,
+        "unmatched": 0,
+        "errorOutcomes": {
+          "invocation": 70,
           "execution": 0,
           "blocked": 0,
-          "cancelled": 4,
-          "unclassified": 0,
-          "unmatched": 0
+          "cancelled": 13,
+          "unclassified": 194
         },
-        "results": 1053,
-        "bytes": 5248658,
-        "meanBytes": 4984.480531813865,
-        "medianBytes": 2697,
-        "p90Bytes": 11633,
-        "share": 0.0905289321136411
+        "share": 0.362555720653789,
+        "durations": {
+          "samples": 7901,
+          "medianMs": 7,
+          "p90Ms": 51,
+          "maxMs": 463
+        }
       },
       {
-        "tool": "read_url",
-        "invocations": 44,
-        "outcomes": {
-          "returned": 44,
+        "tool": "grep",
+        "total": 1907,
+        "nested": 1892,
+        "direct": 15,
+        "ok": 1887,
+        "error": 17,
+        "unfinished": 3,
+        "unmatched": 0,
+        "errorOutcomes": {
+          "invocation": 17,
+          "execution": 0,
+          "blocked": 0,
+          "cancelled": 0,
+          "unclassified": 0
+        },
+        "share": 0.07658326974820288,
+        "durations": {
+          "samples": 1889,
+          "medianMs": 44,
+          "p90Ms": 271,
+          "maxMs": 834
+        }
+      },
+      {
+        "tool": "edit",
+        "total": 1799,
+        "nested": 1032,
+        "direct": 767,
+        "ok": 1501,
+        "error": 126,
+        "unfinished": 172,
+        "unmatched": 0,
+        "errorOutcomes": {
+          "invocation": 121,
+          "execution": 0,
+          "blocked": 5,
+          "cancelled": 0,
+          "unclassified": 0
+        },
+        "share": 0.07224609453435606,
+        "durations": {
+          "samples": 860,
+          "medianMs": 12,
+          "p90Ms": 65,
+          "maxMs": 288
+        }
+      },
+      {
+        "tool": "git_inspect",
+        "total": 758,
+        "nested": 756,
+        "direct": 2,
+        "ok": 757,
+        "error": 1,
+        "unfinished": 0,
+        "unmatched": 0,
+        "errorOutcomes": {
           "invocation": 0,
           "execution": 0,
           "blocked": 0,
           "cancelled": 0,
-          "unclassified": 0,
-          "unmatched": 0
+          "unclassified": 1
         },
-        "results": 44,
-        "bytes": 636216,
-        "meanBytes": 14459.454545454546,
-        "medianBytes": 15650,
-        "p90Bytes": 30327,
-        "share": 0.01097346313545525
+        "share": 0.030440544556443516,
+        "durations": {
+          "samples": 756,
+          "medianMs": 25,
+          "p90Ms": 80,
+          "maxMs": 448
+        }
       },
       {
         "tool": "work",
-        "invocations": 250,
-        "outcomes": {
-          "returned": 242,
+        "total": 524,
+        "nested": 274,
+        "direct": 250,
+        "ok": 513,
+        "error": 11,
+        "unfinished": 0,
+        "unmatched": 0,
+        "errorOutcomes": {
           "invocation": 0,
           "execution": 0,
           "blocked": 1,
           "cancelled": 0,
-          "unclassified": 7,
-          "unmatched": 0
+          "unclassified": 10
         },
-        "results": 250,
-        "bytes": 278849,
-        "meanBytes": 1115.396,
-        "medianBytes": 111,
-        "p90Bytes": 4501,
-        "share": 0.004809591745348374
+        "share": 0.02104333159310871,
+        "durations": {
+          "samples": 274,
+          "medianMs": 3,
+          "p90Ms": 147,
+          "maxMs": 5921
+        }
       },
       {
-        "tool": "edit",
-        "invocations": 767,
-        "outcomes": {
-          "returned": 750,
-          "invocation": 13,
-          "execution": 0,
-          "blocked": 4,
-          "cancelled": 0,
-          "unclassified": 0,
-          "unmatched": 0
-        },
-        "results": 767,
-        "bytes": 63497,
-        "meanBytes": 82.78617992177314,
-        "medianBytes": 64,
-        "p90Bytes": 104,
-        "share": 0.0010951972108717827
-      },
-      {
-        "tool": "grep",
-        "invocations": 15,
-        "outcomes": {
-          "returned": 15,
+        "tool": "read_url",
+        "total": 505,
+        "nested": 461,
+        "direct": 44,
+        "ok": 504,
+        "error": 1,
+        "unfinished": 0,
+        "unmatched": 0,
+        "errorOutcomes": {
           "invocation": 0,
           "execution": 0,
           "blocked": 0,
           "cancelled": 0,
-          "unclassified": 0,
-          "unmatched": 0
+          "unclassified": 1
         },
-        "results": 15,
-        "bytes": 18126,
-        "meanBytes": 1208.4,
-        "medianBytes": 839,
-        "p90Bytes": 3200,
-        "share": 0.00031263752057990036
+        "share": 0.02028031002770973,
+        "durations": {
+          "samples": 461,
+          "medianMs": 346,
+          "p90Ms": 1206,
+          "maxMs": 4111
+        }
       },
       {
         "tool": "write",
-        "invocations": 238,
-        "outcomes": {
-          "returned": 235,
+        "total": 425,
+        "nested": 187,
+        "direct": 238,
+        "ok": 415,
+        "error": 4,
+        "unfinished": 6,
+        "unmatched": 0,
+        "errorOutcomes": {
           "invocation": 0,
           "execution": 0,
-          "blocked": 3,
+          "blocked": 4,
           "cancelled": 0,
-          "unclassified": 0,
-          "unmatched": 0
+          "unclassified": 0
         },
-        "results": 238,
-        "bytes": 17610,
-        "meanBytes": 73.99159663865547,
-        "medianBytes": 65,
-        "p90Bytes": 151,
-        "share": 0.0003037375448202607
+        "share": 0.017067587647082445,
+        "durations": {
+          "samples": 181,
+          "medianMs": 12,
+          "p90Ms": 41,
+          "maxMs": 126
+        }
+      },
+      {
+        "tool": "ls",
+        "total": 126,
+        "nested": 126,
+        "direct": 0,
+        "ok": 121,
+        "error": 5,
+        "unfinished": 0,
+        "unmatched": 0,
+        "errorOutcomes": {
+          "invocation": 5,
+          "execution": 0,
+          "blocked": 0,
+          "cancelled": 0,
+          "unclassified": 0
+        },
+        "share": 0.005060037749487972,
+        "durations": {
+          "samples": 126,
+          "medianMs": 17,
+          "p90Ms": 65,
+          "maxMs": 176
+        }
+      },
+      {
+        "tool": "find",
+        "total": 118,
+        "nested": 118,
+        "direct": 0,
+        "ok": 118,
+        "error": 0,
+        "unfinished": 0,
+        "unmatched": 0,
+        "errorOutcomes": {
+          "invocation": 0,
+          "execution": 0,
+          "blocked": 0,
+          "cancelled": 0,
+          "unclassified": 0
+        },
+        "share": 0.004738765511425244,
+        "durations": {
+          "samples": 118,
+          "medianMs": 33,
+          "p90Ms": 89,
+          "maxMs": 762
+        }
       },
       {
         "tool": "workspace",
-        "invocations": 55,
-        "outcomes": {
-          "returned": 54,
+        "total": 58,
+        "nested": 3,
+        "direct": 55,
+        "ok": 57,
+        "error": 1,
+        "unfinished": 0,
+        "unmatched": 0,
+        "errorOutcomes": {
           "invocation": 0,
           "execution": 0,
           "blocked": 0,
           "cancelled": 0,
-          "unclassified": 1,
-          "unmatched": 0
+          "unclassified": 1
         },
-        "results": 55,
-        "bytes": 9813,
-        "meanBytes": 178.4181818181818,
-        "medianBytes": 149,
-        "p90Bytes": 212,
-        "share": 0.0001692547715684962
-      },
-      {
-        "tool": "git_inspect",
-        "invocations": 2,
-        "outcomes": {
-          "returned": 2,
-          "invocation": 0,
-          "execution": 0,
-          "blocked": 0,
-          "cancelled": 0,
-          "unclassified": 0,
-          "unmatched": 0
-        },
-        "results": 2,
-        "bytes": 323,
-        "meanBytes": 161.5,
-        "medianBytes": 27,
-        "p90Bytes": 296,
-        "share": 0.0000055711088572938215
-      }
-    ]
-  },
-  "reads": {
-    "calls": 1053,
-    "failed": 31,
-    "images": 197,
-    "unknownCoverage": 0,
-    "bytes": 5246552,
-    "relations": {
-      "first": 664,
-      "pagination": 15,
-      "disjoint": 84,
-      "overlap": 62,
-      "image": 197,
-      "unknown": 0
-    },
-    "overlap": {
-      "identical": 39,
-      "changed": 23,
-      "afterCompaction": 18,
-      "afterContextEdit": 0,
-      "afterOwnWrite": 15,
-      "lines": 6677,
-      "bytes": 255434
-    },
-    "truncation": {
-      "lines": 0,
-      "bytes": 5,
-      "firstLine": 0
-    },
-    "limited": 357,
-    "crossAgent": {
-      "paths": 105,
-      "reads": 483
-    }
-  },
-  "git": {
-    "requests": 5499,
-    "whole": 40,
-    "inCompound": 5459,
-    "truncated": 9,
-    "repeats": {
-      "requests": 1010,
-      "identicalResults": 0,
-      "changedResults": 1,
-      "unknownResults": 1009
-    },
-    "byOperation": [
-      {
-        "tool": "bash",
-        "operation": "diff",
-        "requests": 1002,
-        "repeats": 203,
-        "identicalResults": 0,
-        "truncated": 4
-      },
-      {
-        "tool": "bash",
-        "operation": "status",
-        "requests": 980,
-        "repeats": 430,
-        "identicalResults": 0,
-        "truncated": 1
-      },
-      {
-        "tool": "bash",
-        "operation": "log",
-        "requests": 839,
-        "repeats": 60,
-        "identicalResults": 0,
-        "truncated": 2
-      },
-      {
-        "tool": "bash",
-        "operation": "show",
-        "requests": 325,
-        "repeats": 45,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "add",
-        "requests": 275,
-        "repeats": 22,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "commit",
-        "requests": 265,
-        "repeats": 4,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "fetch",
-        "requests": 202,
-        "repeats": 48,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "rev-parse",
-        "requests": 199,
-        "repeats": 40,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "branch",
-        "requests": 192,
-        "repeats": 14,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "push",
-        "requests": 175,
-        "repeats": 24,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "worktree",
-        "requests": 153,
-        "repeats": 31,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "ls-remote",
-        "requests": 132,
-        "repeats": 29,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "switch",
-        "requests": 106,
-        "repeats": 12,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "ls-files",
-        "requests": 72,
-        "repeats": 13,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "remote",
-        "requests": 62,
-        "repeats": 2,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "merge",
-        "requests": 61,
-        "repeats": 4,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "stash",
-        "requests": 54,
-        "repeats": 9,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "checkout",
-        "requests": 50,
-        "repeats": 7,
-        "identicalResults": 0,
-        "truncated": 2
-      },
-      {
-        "tool": "bash",
-        "operation": "grep",
-        "requests": 49,
-        "repeats": 0,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "merge-base",
-        "requests": 45,
-        "repeats": 1,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "rev-list",
-        "requests": 28,
-        "repeats": 2,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "config",
-        "requests": 26,
-        "repeats": 0,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "check-ignore",
-        "requests": 24,
-        "repeats": 0,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "clone",
-        "requests": 22,
-        "repeats": 1,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "apply",
-        "requests": 18,
-        "repeats": 0,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "rebase",
-        "requests": 18,
-        "repeats": 4,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "archive",
-        "requests": 13,
-        "repeats": 2,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "init",
-        "requests": 13,
-        "repeats": 1,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "ls-tree",
-        "requests": 11,
-        "repeats": 0,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "rm",
-        "requests": 9,
-        "repeats": 0,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "tag",
-        "requests": 9,
-        "repeats": 0,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "merge-tree",
-        "requests": 8,
-        "repeats": 0,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "reset",
-        "requests": 8,
-        "repeats": 0,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "mv",
-        "requests": 7,
-        "repeats": 0,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "pull",
-        "requests": 6,
-        "repeats": 1,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "reflog",
-        "requests": 6,
-        "repeats": 0,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "cherry-pick",
-        "requests": 3,
-        "repeats": 0,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "diff-tree",
-        "requests": 3,
-        "repeats": 0,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "for-each-ref",
-        "requests": 3,
-        "repeats": 0,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "hash-object",
-        "requests": 3,
-        "repeats": 0,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "restore",
-        "requests": 3,
-        "repeats": 0,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "symbolic-ref",
-        "requests": 3,
-        "repeats": 0,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "blame",
-        "requests": 2,
-        "repeats": 0,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "checkout-index",
-        "requests": 2,
-        "repeats": 1,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "sparse-checkout",
-        "requests": 2,
-        "repeats": 0,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "update-index",
-        "requests": 2,
-        "repeats": 0,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "cat-file",
-        "requests": 1,
-        "repeats": 0,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "cherry",
-        "requests": 1,
-        "repeats": 0,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "count-objects",
-        "requests": 1,
-        "repeats": 0,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "describe",
-        "requests": 1,
-        "repeats": 0,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "fsck",
-        "requests": 1,
-        "repeats": 0,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "merge-file",
-        "requests": 1,
-        "repeats": 0,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "bash",
-        "operation": "other",
-        "requests": 1,
-        "repeats": 0,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "git_inspect",
-        "operation": "log",
-        "requests": 1,
-        "repeats": 0,
-        "identicalResults": 0,
-        "truncated": 0
-      },
-      {
-        "tool": "git_inspect",
-        "operation": "status",
-        "requests": 1,
-        "repeats": 0,
-        "identicalResults": 0,
-        "truncated": 0
+        "share": 0.0023292237259547807,
+        "durations": {
+          "samples": 3,
+          "medianMs": 9,
+          "p90Ms": 14,
+          "maxMs": 14
+        }
       }
     ]
   },
   "context": {
-    "sessions": 316,
+    "sessions": 345,
     "initialTokens": {
-      "median": 9224,
-      "p90": 18579,
+      "median": 9120,
+      "p90": 18455,
       "max": 39694
     },
     "peakTokens": {
-      "median": 74460,
-      "p90": 200859,
+      "median": 84976,
+      "p90": 223961,
       "max": 498867
     },
     "growthTokens": {
-      "median": 66311,
-      "p90": 182847,
+      "median": 71685,
+      "p90": 213454,
       "max": 492138
     },
-    "compactions": 35,
+    "compactions": 43,
     "tokensBefore": {
-      "recorded": 35,
-      "total": 7336496,
-      "median": 179241
+      "recorded": 43,
+      "total": 9655630,
+      "median": 200901
     },
     "synthesis": {
       "entries": 3,
-      "unknown": 32,
+      "unknown": 40,
       "input": 0,
       "output": 0,
       "reasoning": 0,
@@ -981,87 +726,41 @@
       "cacheReadShare": null
     },
     "afterCompaction": {
-      "requests": 34,
-      "withoutCacheRead": 2
+      "requests": 42,
+      "withoutCacheRead": 10
     }
   },
   "lead": {
-    "sessions": 219,
-    "toolCallsPerSession": {
-      "median": 30,
+    "sessions": 230,
+    "scriptCallsPerSession": {
+      "median": 1,
       "minimum": 0,
-      "maximum": 273
+      "maximum": 464
     },
-    "toolResults": {
-      "results": 10615,
-      "bytes": 35530295,
-      "meanBytes": 3347.1780499293454,
-      "byTool": [
-        {
-          "tool": "bash",
-          "results": 7438,
-          "bytes": 20349808,
-          "share": 0.5727452586588431
-        },
-        {
-          "tool": "codemode",
-          "results": 974,
-          "bytes": 9711975,
-          "share": 0.2733434946149476
-        },
-        {
-          "tool": "read",
-          "results": 967,
-          "bytes": 4487281,
-          "share": 0.1262945044503571
-        },
-        {
-          "tool": "read_url",
-          "results": 42,
-          "bytes": 624970,
-          "share": 0.01758977796272167
-        },
-        {
-          "tool": "work",
-          "results": 250,
-          "bytes": 278849,
-          "share": 0.007848203905990649
-        },
-        {
-          "tool": "edit",
-          "results": 683,
-          "bytes": 51485,
-          "share": 0.0014490451036221342
-        },
-        {
-          "tool": "write",
-          "results": 206,
-          "bytes": 16114,
-          "share": 0.0004535284607121894
-        },
-        {
-          "tool": "workspace",
-          "results": 55,
-          "bytes": 9813,
-          "share": 0.0002761868428055551
-        }
-      ]
+    "legacyDirectCalls": 9643,
+    "scriptOutput": {
+      "results": 1990,
+      "bytes": 17339602,
+      "meanBytes": 8713.36783919598,
+      "medianBytes": 3249,
+      "p90Bytes": 25439,
+      "cut": 55
     },
     "children": {
-      "agentAttempts": 96,
-      "processAttempts": 111,
-      "meanPerSession": 0.4383561643835616,
-      "sessionShare": 0.136986301369863
+      "agentAttempts": 117,
+      "processAttempts": 114,
+      "meanPerSession": 0.508695652173913,
+      "sessionShare": 0.1565217391304348
     },
     "latency": {
-      "requests": 10690,
-      "p50Ms": 4731,
-      "p90Ms": 17263
+      "requests": 11777,
+      "p50Ms": 5035,
+      "p90Ms": 17957
     },
     "timeSplit": {
-      "modelMs": 85609308,
-      "toolMs": 42146939,
-      "userMs": 158983809
+      "modelMs": 99047751,
+      "toolMs": 44503582,
+      "userMs": 265730691
     }
   }
 }
