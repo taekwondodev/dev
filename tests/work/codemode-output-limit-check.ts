@@ -5,11 +5,16 @@ import { join } from 'node:path'
 import type * as Pi from '@earendil-works/pi-coding-agent'
 import {
   CODEMODE_OUTPUT_TOKENS,
+  EDIT_BATCH_GUIDANCE,
   createCodemodeExtension,
+  loadCodemodeOutputLimit,
   type ParseCodemodeSource,
+  withFailureCallSummary,
   withOutputLimit,
   withRecoveryHint,
 } from '../../src/launcher/codemode-output-limit.ts'
+import * as Effect from 'effect/Effect'
+import { CODEMODE_EXTENSION } from '../../src/core/integrated-tools.ts'
 import { childBrief } from '../../src/work/pi-child.ts'
 import { loadInstalledPi, makeClaims } from '../workspace/workspace-check-support.ts'
 
@@ -304,9 +309,131 @@ await claim(
         tool.description
       )
       assert.doesNotMatch(tool.description, /"max_output_tokens": 10000/)
+      assert.ok(tool.description.includes(EDIT_BATCH_GUIDANCE), tool.description)
     }
     assert.match(leadCodemode.description, /`models`:/)
     assert.doesNotMatch(childCodemode.description, /`models`:/)
+  }
+)
+
+await claim(
+  'failed codemode results with edit/write calls name target paths (including truncated JSON args) and warn when writes were cancelled',
+  async () => {
+    const failedText =
+      'Script error:\nError: Could not find the exact text in src/b.ts.\n\nTool calls made before the failure (they are not undone): read (ok), edit (ok), edit (cancelled), edit (error), write (cancelled)'
+    const details = {
+      calls: [
+        { name: 'read', status: 'ok', args: '{"path":"src/a.ts"}' },
+        {
+          name: 'edit',
+          status: 'ok',
+          args: '{"path":"src/a.ts","edits":[{"oldText":"long truncated...',
+        },
+        {
+          name: 'edit',
+          status: 'cancelled',
+          args: String.raw`{"path":"src/dir/\"quoted\".ts","edits":[{"oldText":"truncated...`,
+        },
+        { name: 'edit', status: 'error', args: '{"edits":[],"path":"src/b.ts"}' },
+        { name: 'write', status: 'cancelled', args: '{"path":"src/c.ts","content":"x...' },
+      ],
+    }
+    assert.equal(
+      withFailureCallSummary(failedText, details),
+      'Script error:\nError: Could not find the exact text in src/b.ts.\n\nTool calls made before the failure (they are not undone): read (ok), edit src/a.ts (ok), edit src/dir/"quoted".ts (cancelled), edit src/b.ts (error), write src/c.ts (cancelled)\nCancelled edit/write calls may have already written to disk; verify those files with tools.read or git status before retrying.'
+    )
+
+    const noCancelledText =
+      'Script error:\nError: Could not find the exact text in src/b.ts.\n\nTool calls made before the failure (they are not undone): edit (error)'
+    assert.equal(
+      withFailureCallSummary(noCancelledText, {
+        calls: [{ name: 'edit', status: 'error', args: '{"path":"src/b.ts"}' }],
+      }),
+      'Script error:\nError: Could not find the exact text in src/b.ts.\n\nTool calls made before the failure (they are not undone): edit src/b.ts (error)'
+    )
+
+    const readOnlyText =
+      'Script error:\nError: boom\n\nTool calls made before the failure (they are not undone): read (ok), bash (error)'
+    assert.equal(
+      withFailureCallSummary(readOnlyText, {
+        calls: [
+          { name: 'read', status: 'ok', args: '{"path":"src/a.ts"}' },
+          { name: 'bash', status: 'error', args: '{"command":"false"}' },
+        ],
+      }),
+      readOnlyText
+    )
+
+    const mismatchedFooter =
+      'Script error:\nError: Tool calls made before the failure (they are not undone): edit (cancelled)\nmore error text'
+    assert.equal(
+      withFailureCallSummary(mismatchedFooter, {
+        calls: [{ name: 'edit', status: 'cancelled', args: '{"path":"src/a.ts"}' }],
+      }),
+      mismatchedFooter
+    )
+
+    const fakePathInsideOldText =
+      'Script error:\nError: boom\n\nTool calls made before the failure (they are not undone): edit (error)'
+    assert.equal(
+      withFailureCallSummary(fakePathInsideOldText, {
+        calls: [
+          {
+            name: 'edit',
+            status: 'error',
+            args: String.raw`{"edits":[{"oldText":",\"path\":\"fake.ts\""}],"truncated...`,
+          },
+        ],
+      }),
+      fakePathInsideOldText
+    )
+
+    let toolResultHandler:
+      | ((event: {
+          toolName: string
+          isError: boolean
+          details: unknown
+          content: readonly { type: string; text?: string }[]
+          structuredContent?: unknown
+        }) => unknown)
+      | undefined
+    const factory = await Effect.runPromise(loadCodemodeOutputLimit(process.cwd()))
+    await factory({
+      on: (event: string, handler: typeof toolResultHandler) => {
+        if (event === 'tool_result') toolResultHandler = handler
+      },
+      getAllTools: () => [
+        {
+          name: 'codemode',
+          sourceInfo: { source: 'inline', path: `<inline:${CODEMODE_EXTENSION}>` },
+        },
+      ],
+    } as unknown as Pi.ExtensionAPI)
+    assert.ok(toolResultHandler !== undefined)
+    const annotated = toolResultHandler({
+      toolName: 'codemode',
+      isError: true,
+      details,
+      content: [
+        { type: 'text', text: 'Script failed\nWall time 0.0 seconds\nOutput:\n' },
+        { type: 'text', text: failedText },
+      ],
+    }) as { content: readonly { type: string; text: string }[] } | undefined
+    assert.ok(annotated !== undefined)
+    assert.equal(annotated.content[0]?.text, 'Script failed\nWall time 0.0 seconds\nOutput:\n')
+    assert.match(
+      annotated.content[1]?.text ?? '',
+      /edit src\/a\.ts \(ok\), edit src\/dir\/"quoted"\.ts \(cancelled\).*\nCancelled edit\/write calls may have already written to disk/
+    )
+    assert.equal(
+      toolResultHandler({
+        toolName: 'codemode',
+        isError: false,
+        details,
+        content: [{ type: 'text', text: failedText }],
+      }),
+      undefined
+    )
   }
 )
 

@@ -33,8 +33,18 @@ export const withOutputLimit = (parse: ParseCodemodeSource, source: string): str
 
 const PI_EXAMPLE = '"max_output_tokens": 10000'
 
+export const EDIT_BATCH_GUIDANCE =
+  'Do not wrap tools.edit or tools.write in Promise.all: if one call fails, sibling calls are reported cancelled while their writes may still finish on disk. Use sequential await or Promise.allSettled instead.'
+
 const withLimitExample = (description: string): string =>
   description.replace(PI_EXAMPLE, `"max_output_tokens": ${CODEMODE_OUTPUT_TOKENS}`)
+
+const withCodemodeDescription = (description: string): string => {
+  const updated = withLimitExample(description)
+  return updated.includes(EDIT_BATCH_GUIDANCE)
+    ? updated
+    : `${updated.trimEnd()}\n\n${EDIT_BATCH_GUIDANCE}`
+}
 
 const showingOutputLimit =
   (codemode: Pi.ExtensionFactory): Pi.ExtensionFactory =>
@@ -44,7 +54,7 @@ const showingOutputLimit =
       registerTool: tool =>
         pi.registerTool(
           tool.name === CODEMODE_TOOL
-            ? { ...tool, description: withLimitExample(tool.description) }
+            ? { ...tool, description: withCodemodeDescription(tool.description) }
             : tool
         ),
     })
@@ -144,6 +154,82 @@ const savedOutputPath = (details: unknown): string | undefined =>
     ? details.fullOutputPath
     : undefined
 
+const FAILURE_CALLS_PREFIX = '\n\nTool calls made before the failure (they are not undone): '
+const CANCELLED_WRITE_WARNING =
+  'Cancelled edit/write calls may have already written to disk; verify those files with tools.read or git status before retrying.'
+const LEADING_PATH_FIELD = /^\{\s*"path"\s*:\s*("(?:[^"\\]|\\.)*")/
+
+interface CodemodeCallSummary {
+  readonly name: string
+  readonly status: string
+  readonly args?: unknown
+}
+
+const isMutatingFileTool = (name: string): boolean => name === 'edit' || name === 'write'
+
+const callPath = (args: unknown): string | undefined => {
+  if (Predicate.isObject(args) && typeof args.path === 'string') {
+    return args.path.trim() === '' ? undefined : args.path
+  }
+  if (typeof args !== 'string') return undefined
+  try {
+    const parsed: unknown = JSON.parse(args)
+    if (Predicate.isObject(parsed) && typeof parsed.path === 'string') {
+      return parsed.path.trim() === '' ? undefined : parsed.path
+    }
+  } catch {
+    const match = LEADING_PATH_FIELD.exec(args)
+    if (match?.[1] !== undefined) {
+      try {
+        const parsed: unknown = JSON.parse(match[1])
+        if (typeof parsed === 'string' && parsed.trim() !== '') return parsed
+      } catch {
+        return undefined
+      }
+    }
+  }
+  return undefined
+}
+
+const failureCalls = (details: unknown): readonly CodemodeCallSummary[] | undefined => {
+  if (!Predicate.isObject(details) || !Array.isArray(details.calls) || details.calls.length === 0) {
+    return undefined
+  }
+  const calls: CodemodeCallSummary[] = []
+  for (const item of details.calls) {
+    if (
+      !Predicate.isObject(item) ||
+      typeof item.name !== 'string' ||
+      typeof item.status !== 'string'
+    ) {
+      return undefined
+    }
+    calls.push({ name: item.name, status: item.status, args: item.args })
+  }
+  return calls
+}
+
+export const withFailureCallSummary = (text: string, details: unknown): string => {
+  const calls = failureCalls(details)
+  if (calls === undefined) return text
+  if (!calls.some(call => isMutatingFileTool(call.name))) return text
+  const expected = `${FAILURE_CALLS_PREFIX}${calls.map(call => `${call.name} (${call.status})`).join(', ')}`
+  if (!text.endsWith(expected)) return text
+  let changed = false
+  let cancelledWrite = false
+  const formatted = calls.map(call => {
+    if (!isMutatingFileTool(call.name)) return `${call.name} (${call.status})`
+    if (call.status === 'cancelled') cancelledWrite = true
+    const path = callPath(call.args)
+    if (path === undefined) return `${call.name} (${call.status})`
+    changed = true
+    return `${call.name} ${path} (${call.status})`
+  })
+  if (!changed && !cancelledWrite) return text
+  const warning = cancelledWrite ? `\n${CANCELLED_WRITE_WARNING}` : ''
+  return `${text.slice(0, -expected.length)}${FAILURE_CALLS_PREFIX}${formatted.join(', ')}${warning}`
+}
+
 export const loadCodemodeOutputLimit = (
   packageRoot: string
 ): Effect.Effect<Pi.ExtensionFactory, PiError> => {
@@ -167,13 +253,15 @@ export const loadCodemodeOutputLimit = (
     pi.on('tool_result', event => {
       if (event.toolName !== CODEMODE_TOOL) return undefined
       const path = savedOutputPath(event.details)
-      if (path === undefined) return undefined
+      const hasFailureCalls = event.isError && failureCalls(event.details) !== undefined
+      if (path === undefined && !hasFailureCalls) return undefined
       const tool = pi.getAllTools().find(candidate => candidate.name === event.toolName)
       if (!isIntegratedCodemode(tool)) return undefined
       let changed = false
       const content = event.content.map(item => {
         if (item.type !== 'text') return item
-        const text = withRecoveryHint(item.text, path)
+        let text = path === undefined ? item.text : withRecoveryHint(item.text, path)
+        if (hasFailureCalls) text = withFailureCallSummary(text, event.details)
         changed ||= text !== item.text
         return { ...item, text }
       })

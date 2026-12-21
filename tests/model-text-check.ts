@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict'
-import { withRecoveryHint } from '../src/launcher/codemode-output-limit.ts'
+import {
+  EDIT_BATCH_GUIDANCE,
+  withFailureCallSummary,
+  withRecoveryHint,
+} from '../src/launcher/codemode-output-limit.ts'
 import { childBrief, createReviewGitTool } from '../src/work/pi-child.ts'
 import {
   READ_URL_DESCRIPTION,
@@ -207,6 +211,16 @@ const surfaces: Record<string, readonly string[]> = {
   'wait guard and codemode hints': [
     waitRefusal('task-1 running'),
     sleepRefusal(),
+    EDIT_BATCH_GUIDANCE,
+    withFailureCallSummary(
+      'Script error:\nError: Could not find the exact text in src/a.ts.\n\nTool calls made before the failure (they are not undone): edit (cancelled), edit (error)',
+      {
+        calls: [
+          { name: 'edit', status: 'cancelled', args: '{"path":"src/b.ts"}' },
+          { name: 'edit', status: 'error', args: '{"path":"src/a.ts"}' },
+        ],
+      }
+    ),
     withRecoveryHint(
       'Warning: truncated output (original token count: 100)\nTotal output lines: 50\n\n0123456789…90 tokens truncated…0123456789\n\n[Full output: /tmp/out.txt (read with offset/limit)]',
       '/tmp/out.txt'
