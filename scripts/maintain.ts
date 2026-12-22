@@ -263,7 +263,7 @@ const update = Effect.fnUntraced(
           const install = yield* streamed('npm', ['ci', ...npmInstallFlags])
           if (!install.passed)
             return yield* new MaintenanceError({
-              message: `Updated the checkout, but npm ci failed; rerun npm ci --ignore-scripts && npm run types:pi, then npm run update:\n${lastLines(install.output, 40)}`,
+              message: `Updated the checkout, but npm ci failed; rerun npm ci --ignore-scripts && npm run types:pi, then dev update:\n${lastLines(install.output, 40)}`,
             })
           return { moved: true, reinstalled: true }
         }

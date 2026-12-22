@@ -119,9 +119,9 @@ export const parseArgs = (argv: readonly string[]): Effect.Effect<LaunchOptions,
         else if (arg === 'workspace') {
           values.workspaceArgs = argv.slice(index + 1)
           break
-        } else if (arg === 'update') {
+        } else if (arg === 'update' || arg === 'upgrade') {
           throw new Error(
-            'update acts on the dev installation and takes no launcher options. Run: dev update [--remote NAME] [--branch NAME]'
+            `${arg} acts on the dev installation and takes no launcher options. Run: dev ${arg} [--remote NAME] [--branch NAME]`
           )
         } else throw new Error(`Unknown option ${arg}. Use --help.`)
       }

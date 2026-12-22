@@ -113,7 +113,7 @@ check_prerequisites() {
 
   if [ -e "$destination" ] || [ -L "$destination" ]; then
     problems="$problems
-  - $destination already exists. This installer sets up a new Mac only. To update an existing dev checkout, run npm run update in it; to install elsewhere, set DEV_DIR to a new path."
+  - $destination already exists. This installer sets up a new Mac only. To update an existing dev checkout, run dev update; to install elsewhere, set DEV_DIR to a new path."
   fi
 
   [ -z "$problems" ] || fail "fix these and run the installer again. Nothing was changed.$problems"

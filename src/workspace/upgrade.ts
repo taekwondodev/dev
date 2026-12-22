@@ -94,9 +94,9 @@ export const claimUpgradeWorktree = (
     () =>
       acquireExclusiveLock(
         lockPath,
-        `The upgrade worktree ${path} is in use by npm run pi:update or npm run update. Let that command finish, then retry.`
+        `The upgrade worktree ${path} is in use by npm run pi:update or dev update. Let that command finish, then retry.`
       ),
-    `The upgrade worktree ${path} is in use by npm run pi:update or npm run update. Let that command finish, then retry.`
+    `The upgrade worktree ${path} is in use by npm run pi:update or dev update. Let that command finish, then retry.`
   )
   return {
     installation: root,
@@ -123,7 +123,7 @@ export const cleanupUpgradeWorkspace = (
     source.gitAdminPath !== source.commonPath ||
     symbolicBranch(source.path) !== 'refs/heads/main'
   )
-    return 'Upgrade cleanup skipped: run npm run update from the main installation checkout on main.\n'
+    return 'Upgrade cleanup skipped: run dev update from the main installation checkout on main.\n'
   const removedWorktree = removeUpgradeWorktree(claim)
   const removedCandidate = removeCandidate(piCandidate)
   removeDossierFiles(claim.upgradeDir)

@@ -178,16 +178,14 @@ try {
     'hooks are disabled before the Git subcommand'
   )
 
-  const misplacedUpdate = spawnSync(
-    process.execPath,
-    ['src/launcher.mjs', '--cwd', '.', 'update'],
-    {
+  for (const command of ['update', 'upgrade'] as const) {
+    const misplaced = spawnSync(process.execPath, ['src/launcher.mjs', '--cwd', '.', command], {
       encoding: 'utf8',
       timeout: 30_000,
-    }
-  )
-  assert.notEqual(misplacedUpdate.status, 0)
-  assert.match(misplacedUpdate.stderr, /update acts on the dev installation/)
+    })
+    assert.notEqual(misplaced.status, 0)
+    assert.match(misplaced.stderr, new RegExp(`${command} acts on the dev installation`))
+  }
 
   const help = spawnSync(process.execPath, ['src/launcher.mjs', '--help'], {
     encoding: 'utf8',
@@ -195,6 +193,7 @@ try {
   })
   assert.equal(help.status, 0, help.stderr)
   assert.match(help.stdout, /dev update \[--remote NAME\] \[--branch NAME\]/)
+  assert.match(help.stdout, /update \(alias: upgrade\)/)
 
   console.log(
     'update check: head resolution, packed refs, 24h debounce, remote ahead vs local ahead, offline preservation, self-clearing, themed rendering and CLI routing passed'

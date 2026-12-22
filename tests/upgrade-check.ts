@@ -56,31 +56,13 @@ const git = (args: readonly string[], cwd = checkout): string => {
   assert.equal(result.status, 0, `${args.join(' ')}: ${result.stderr}`)
   return result.stdout.trim()
 }
-const maintainSubcommand: Record<string, string> = {
-  update: 'update',
-  upgrade: 'update',
+const npmMaintainScripts: Record<string, string> = {
   'pi:update': 'pi-update',
   setup: 'setup',
 }
-const runNpm = (
-  command: string,
-  args: readonly string[] = [],
-  env: Readonly<Record<string, string>> = {},
-  cwd = checkout
-) => {
-  const result = spawnSync('npm', ['run', command, '--', ...args], {
-    cwd,
-    encoding: 'utf8',
-    env: {
-      ...process.env,
-      DEV_PI_RELEASE: undefined,
-      NODE_OPTIONS: `--import=${join(sandbox, 'preload.mjs')}`,
-      PATH: `${join(sandbox, 'pi', 'bin')}:${process.env.PATH}`,
-      ...env,
-    },
-  })
-  assert.equal(result.status, 0, result.stderr)
-  return result.stdout
+const maintainSubcommand: Record<string, string> = {
+  ...npmMaintainScripts,
+  update: 'update',
 }
 let persistentMaintain: ReturnType<typeof spawn> | undefined
 const pendingMaintain = new Map<
@@ -376,8 +358,10 @@ try {
   symlinkSync(join(source, 'node_modules'), join(checkout, 'node_modules'))
   if (existsSync(join(source, '.dev', 'native')))
     cpSync(join(source, '.dev', 'native'), join(checkout, '.dev', 'native'), { recursive: true })
-  for (const [script, subcommand] of Object.entries(maintainSubcommand))
+  for (const [script, subcommand] of Object.entries(npmMaintainScripts))
     assert.equal(manifest.scripts[script], `node scripts/maintain.ts ${subcommand}`)
+  assert.equal(manifest.scripts.update, undefined)
+  assert.equal(manifest.scripts.upgrade, undefined)
   writeFileSync(
     join(sandbox, 'preload.mjs'),
     `
@@ -555,10 +539,23 @@ globalThis.fetch = async (input, init) => {
   )
   assert.ok(existsSync(unrelated))
   assert.notEqual(git(['branch', '--list', 'chore/upgrade-2026-10-14']), '')
-  assert.match(
-    runNpm('upgrade', ['--remote', 'origin', '--branch', 'main']),
-    /dev checkout already up to date with origin\/main/
+  const devUpgrade = spawnSync(
+    process.execPath,
+    [join(checkout, 'src', 'launcher.mjs'), 'upgrade', '--remote', 'origin', '--branch', 'main'],
+    {
+      cwd: sandbox,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        DEV_PI_RELEASE: undefined,
+        DEV_DATA_HOME: undefined,
+        NODE_OPTIONS: `--import=${join(sandbox, 'preload.mjs')}`,
+        PATH: `${join(sandbox, 'pi', 'bin')}:${process.env.PATH}`,
+      },
+    }
   )
+  assert.equal(devUpgrade.status, 0, devUpgrade.stderr)
+  assert.match(devUpgrade.stdout, /dev checkout already up to date with origin\/main/)
   await assert.rejects(() => update('pi:update', ['x']), /pi:update takes no arguments, got: x/)
   const beforeRefusal = git(['rev-parse', 'HEAD'])
   await assert.rejects(

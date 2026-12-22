@@ -22,10 +22,11 @@ export const LAUNCHER_CLI_ITEMS = [
   '--help',
   'workspace',
   'update',
+  'upgrade',
 ] as const
 
 export const helpText = (manifests: PersonalPaths, dispatch: PersonalPaths): string =>
-  `dev — Local agent runtime for Pi\n\nUsage: dev [options]\n       dev [options] workspace [list | release <task-id>]\n       dev update [--remote NAME] [--branch NAME]\n\nOptions:\n  --cwd PATH                    launch from PATH\n  --profile NAME        temporary profile, one defined in the profile manifest\n  --save-profile NAME   explicitly save a repository/directory preference\n  --resume PATH                resume a Pi JSONL session\n  --continue                    resume the newest session for this launch directory\n  --data-home PATH             dedicated dev data home\n  --diagnostics                resolve dependencies and print composition\n  --help                       show this help\n\nWorkspace commands:\n  workspace [list]             list checkouts for the Git repository at --cwd\n  workspace release <task-id>  confirm interactively, then clear every checkout of the task\n\nUpdate command:\n  update                       fast-forward dev from its remote branch and run pi update --all\n\nProfiles:\n  manifest                     ${manifests.personal}\n  default manifest             ${manifests.fallback}, used while the manifest is absent\n  shape                        {"default":"base","profiles":{"base":{"soul":"base/SOUL.md","skills":["base/skills"]}}}\n\nModels for delegated agents:\n  settings                     ${dispatch.personal}\n  default settings             ${dispatch.fallback}, used while the settings file is absent\n  shape                        {"rules":{"skill":{"harness":"pi","model":"provider/model-id","effort":"high"}},"default":{"harness":"pi"}}\n\nQuitting dev cleans up the repository: finished checkouts are released automatically, the receipt is printed, and remaining tasks are offered for release, together or one at a time, except those still used by a live session.\n`
+  `dev — Local agent runtime for Pi\n\nUsage: dev [options]\n       dev [options] workspace [list | release <task-id>]\n       dev update [--remote NAME] [--branch NAME]\n\nOptions:\n  --cwd PATH                    launch from PATH\n  --profile NAME        temporary profile, one defined in the profile manifest\n  --save-profile NAME   explicitly save a repository/directory preference\n  --resume PATH                resume a Pi JSONL session\n  --continue                    resume the newest session for this launch directory\n  --data-home PATH             dedicated dev data home\n  --diagnostics                resolve dependencies and print composition\n  --help                       show this help\n\nWorkspace commands:\n  workspace [list]             list checkouts for the Git repository at --cwd\n  workspace release <task-id>  confirm interactively, then clear every checkout of the task\n\nUpdate command:\n  update (alias: upgrade)      fast-forward dev from its remote branch and run pi update --all\n\nProfiles:\n  manifest                     ${manifests.personal}\n  default manifest             ${manifests.fallback}, used while the manifest is absent\n  shape                        {"default":"base","profiles":{"base":{"soul":"base/SOUL.md","skills":["base/skills"]}}}\n\nModels for delegated agents:\n  settings                     ${dispatch.personal}\n  default settings             ${dispatch.fallback}, used while the settings file is absent\n  shape                        {"rules":{"skill":{"harness":"pi","model":"provider/model-id","effort":"high"}},"default":{"harness":"pi"}}\n\nQuitting dev cleans up the repository: finished checkouts are released automatically, the receipt is printed, and remaining tasks are offered for release, together or one at a time, except those still used by a live session.\n`
 
 const defaultPersonalPaths = (): {
   readonly manifests: PersonalPaths
@@ -100,7 +101,7 @@ export const runCli = async (argv: readonly string[]): Promise<void> => {
     process.stdout.write(helpText(manifests, dispatch))
     return
   }
-  if (argv[0] === 'update') {
+  if (argv[0] === 'update' || argv[0] === 'upgrade') {
     await runUpdate(argv.slice(1))
     return
   }
