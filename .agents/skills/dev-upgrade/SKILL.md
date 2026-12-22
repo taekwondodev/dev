@@ -1,10 +1,10 @@
 ---
-name: upgrade
+name: dev-upgrade
 description: Run local Pi and npm dependency upgrades, triage codebase impact and opportunities, and open a concise PR when green.
 disable-model-invocation: true
 ---
 
-# Upgrade
+# Dev Upgrade
 
 Prepare a Pi and npm dependency upgrade locally, evaluate both breaking impact and simplification opportunities against `dev`, and publish a concise PR once verified green.
 

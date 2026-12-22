@@ -1064,7 +1064,7 @@ const runLocalUpgrade = Effect.gen(function* () {
   yield* writeDossier(upgrade, date)
   yield* say(
     isGreen(upgrade)
-      ? `Prepared local branch ${committed.branch} (green). Run the upgrade skill to review impact/opportunities and open the PR.\n`
+      ? `Prepared local branch ${committed.branch} (green). Run the dev-upgrade skill to review impact/opportunities and open the PR.\n`
       : `Prepared local branch ${committed.branch} (red). Inspect ${relative(checkout, dossierPath)}, fix on ${committed.branch} in another worktree, then open the PR once green.\n`
   )
 })
