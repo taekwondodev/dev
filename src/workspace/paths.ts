@@ -21,13 +21,7 @@ const assertLiteralOperand = (requested: string): void => {
   if (requested.length === 0 || requested.includes('\0')) invalid('Invalid write path')
   if (requested.split(sep).includes('..'))
     invalid(`Write path must not traverse parent directories: ${requested}`)
-  if (
-    requested.startsWith('@') ||
-    requested === '~' ||
-    requested.startsWith('~/') ||
-    requested.startsWith('file://') ||
-    /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/.test(requested)
-  )
+  if (requested === '~' || requested.startsWith('~/') || requested.startsWith('file://'))
     invalid(`Use a literal file path: ${requested}`)
 }
 

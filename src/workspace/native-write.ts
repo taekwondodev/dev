@@ -13,7 +13,7 @@ import {
   type WriteDestination,
   type WriteScope,
 } from './paths.ts'
-import { errorText } from '../core/error-text.ts'
+import { errorText, hasErrorCode } from '../core/error-text.ts'
 
 export class NativeWriteRefused extends Schema.TaggedError<
   NativeWriteRefused,
@@ -175,7 +175,13 @@ export const makeNativeWrites = (options: {
     editOperations: {
       access: path =>
         operate(path, 'destination', async () => {
-          const handle = await open(path, NO_FOLLOW_ACCESS)
+          let handle
+          try {
+            handle = await open(path, NO_FOLLOW_ACCESS)
+          } catch (cause) {
+            if (hasErrorCode(cause, 'ENOENT')) throw new Error(errorText(cause), { cause })
+            throw cause
+          }
           try {
             const info = await handle.stat()
             if (!info.isFile())

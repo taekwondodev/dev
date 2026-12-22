@@ -2105,12 +2105,14 @@ try {
         'link/../../escape.txt',
         '~/escape.txt',
         '~',
-        '@/escape.txt',
-        `@${join(traversalOutside, 'escape.txt')}`,
         `file://${join(traversalOutside, 'escape.txt')}`,
-        '\u00a0alias/escape.txt',
       ])
         await expectWorkspaceError(nativeWriteTo(requested), 'invalid')
+      for (const literal of ['@types/global.d.ts', '会議\u3000メモ.md']) {
+        const admitted = ready(await nativeWriteTo(literal))
+        assert.equal(admitted.path, join(traversalRepo, literal))
+        await traversalAttachment.reportExecution(admitted, { kind: 'operation-completed' })
+      }
       assert.ok(!existsSync(join(traversalOutside, 'escape.txt')))
       assert.ok(!existsSync(join(traversalOutside, 'inner', 'escape.txt')))
       mkdirSync(join(traversalRepo, 'vendor', '.git'), { recursive: true })

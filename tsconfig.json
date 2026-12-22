@@ -30,7 +30,9 @@
           "flatMapMapToZipWith": "error",
           "flatMapProvideServiceToProvideServiceEffect": "error",
           "forLoopPushToForEach": "error",
-          "noStaticLayerOnService": "error"
+          "noStaticLayerOnService": "error",
+          "optionMatchBooleanToPredicate": "error",
+          "optionMatchToCombinator": "error"
         },
         "namespaceImportPackages": ["effect", "@effect/platform-node"],
         "allowedUnstableApis": [

@@ -35,7 +35,7 @@ export const silenceToolExpansionStatus = (mode: object): void => {
 }
 
 interface NoticeComponent {
-  render(width: number): string[]
+  render(width: number): readonly string[]
   invalidate(): void
 }
 
