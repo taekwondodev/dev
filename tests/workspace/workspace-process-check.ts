@@ -109,13 +109,18 @@ try {
       'native writes classify external aliases and other repositories, redirect other worktrees of the bound repository, and refuse traversal and metadata paths',
       async () => {
         await validatePath('new/directory/file.txt')
+        assert.deepEqual(await validatePath('@types/global.d.ts'), {
+          kind: 'workspace',
+          operand: join(cwd, '@types/global.d.ts'),
+          path: join(cwd, '@types/global.d.ts'),
+        })
+        assert.deepEqual(await validatePath('会議\u3000メモ.md'), {
+          kind: 'workspace',
+          operand: join(cwd, '会議\u3000メモ.md'),
+          path: join(cwd, '会議\u3000メモ.md'),
+        })
         await assert.rejects(validatePath('../escape.txt'), /traverse/)
-        for (const path of [
-          '@../escape.txt',
-          '~/escape.txt',
-          'file:///escape.txt',
-          '\u00a0alias/file.txt',
-        ])
+        for (const path of ['~/escape.txt', 'file:///escape.txt'])
           await assert.rejects(validatePath(path), /literal/)
         await assert.rejects(validatePath('.git/config'), /administrative/)
         const outside = join(root, 'outside')
@@ -848,6 +853,15 @@ try {
           /No write permission for/
         )
         assert.equal(await readFile(sentinel, 'utf8'), 'two')
+        const missingVariant = join(external, "missing'quote.txt")
+        await admit(missingVariant)
+        await assert.rejects(nativeWrites.editOperations.access(missingVariant), error => {
+          assert.ok(error instanceof Error)
+          assert.match(error.message, /ENOENT/)
+          assert.equal('code' in error, false)
+          return true
+        })
+        await Effect.runPromise(nativeWrites.finish(missingVariant))
       }
     )
 
