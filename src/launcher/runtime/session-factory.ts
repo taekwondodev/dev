@@ -1,3 +1,4 @@
+import { join, resolve } from 'node:path'
 import * as Effect from 'effect/Effect'
 import * as FileSystem from 'effect/FileSystem'
 import * as Option from 'effect/Option'
@@ -6,13 +7,15 @@ import * as Scope from 'effect/Scope'
 import type {
   AgentSessionServices,
   ExtensionAPI,
+  ExtensionContext,
   ExtensionUIContext,
   InlineExtension,
   LoadExtensionsResult,
+  McpExtensionOptions,
   ProjectTrustContext,
 } from '@earendil-works/pi-coding-agent'
 import { createDevBashToolDefinition } from '../../core/bash-tool.ts'
-import { loadPiProjectTrustResolver } from '../../core/pi-internals.ts'
+import { loadPiMcpInternals, loadPiProjectTrustResolver } from '../../core/pi-internals.ts'
 import type { PiApi } from '../../core/pi-runtime.ts'
 import type { LeadProgramStatus } from '../../core/program-status.ts'
 import type { TerminalModuleSource } from '../../core/terminal-module.ts'
@@ -522,6 +525,26 @@ const createRuntime = Effect.fnUntraced(function* (
           name: sessionModules.WORKSPACE_HOST_EXTENSION,
           factory: host.workspaceHost.extensionFactory,
         }
+  const mcpOptions: McpExtensionOptions | undefined =
+    resolve(runtimeOptions.agentDir) === resolve(api.getAgentDir())
+      ? undefined
+      : yield* fromPromise('Cannot load Pi MCP internals', () =>
+          loadPiMcpInternals(packageRoot)
+        ).pipe(
+          Effect.map(({ loadMcpConfig, McpOAuthCredentialStore, FileAuthStorageBackend }) => ({
+            loadConfig: (ctx: ExtensionContext) =>
+              loadMcpConfig({
+                agentDir: runtimeOptions.agentDir,
+                cwd: ctx.cwd,
+                projectTrusted: ctx.isProjectTrusted(),
+              }),
+            credentials: new McpOAuthCredentialStore(
+              new FileAuthStorageBackend(join(runtimeOptions.agentDir, 'mcp-auth.json')),
+              runtimeOptions.agentDir
+            ),
+            logPath: join(runtimeOptions.agentDir, 'mcp.log'),
+          }))
+        )
   const extensions: readonly NamedExtension[] = [
     { name: sessionModules.BACKGROUND_COMPACTION_EXTENSION, factory: compaction.factory },
     { name: 'dev:session-guard', factory: guard.factory },
@@ -534,6 +557,11 @@ const createRuntime = Effect.fnUntraced(function* (
     {
       name: sessionModules.CODEMODE_EXTENSION,
       factory: sessionModules.createCodemodeExtension(api),
+    },
+    {
+      name: sessionModules.MCP_EXTENSION,
+      factory: api.createMcpExtension(mcpOptions),
+      replaceable: true,
     },
     { name: 'dev:codemode-output-limit', factory: codemodeOutputLimit },
     { name: 'dev:terminal-module', factory: parts.terminalModule.askingExtension },

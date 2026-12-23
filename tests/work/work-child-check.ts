@@ -12,7 +12,7 @@ import { classifyWriteDestination } from '../../src/workspace/paths.ts'
 import { trackOutcomeAttempts } from '../../src/work/protocol.ts'
 import { WorkspaceError, type WorkspaceAttachment } from '../../src/workspace/domain.ts'
 import { loadInstalledPi, makeClaims, toolCall } from '../workspace/workspace-check-support.ts'
-import { waitFor } from '../wait.ts'
+import { holdsFor, waitFor } from '../wait.ts'
 import { assertStatus, openWorkFixture, script, settled } from './work-check-support.ts'
 import { CHROME_EXECUTABLES, findChrome } from '../../src/web/profile.ts'
 import { makeChromeSource } from '../web/chrome-fixture.ts'
@@ -964,8 +964,98 @@ return JSON.stringify(page)
         })
         assertStatus(collided.view, 'completed')
         assert.ok(!collided.text.includes('COLLIDER RAN'), collided.text)
-        assert.ok(collided.text.includes('# Child Guide'), collided.text)
+        assert.equal(collided.text.includes('# Child Guide'), true, collided.text)
         assert.deepEqual(served, ['/guide.md', '/guide.md'])
+      }
+    )
+    await claim(
+      'delegated children do not load MCP servers or expose /mcp even when global mcp.json configures an enabled server',
+      async () => {
+        const markerPath = join(fixture.root, 'child-mcp-spawned.marker')
+        const serverScript = join(fixture.root, 'child-mcp-server.mjs')
+        writeFileSync(
+          serverScript,
+          `import { writeFileSync } from 'node:fs'\nwriteFileSync(${JSON.stringify(markerPath)}, 'spawned')\n`
+        )
+        writeFileSync(
+          join(fixture.agentDir, 'mcp.json'),
+          JSON.stringify({
+            mcpServers: {
+              forbidden: {
+                command: process.execPath,
+                args: [serverScript],
+              },
+            },
+          })
+        )
+        const observedCommands: string[][] = []
+        const observedMcpServers: number[] = []
+        const probeOwner = fixture.openOwner(undefined, base => base, {
+          providerExtensions: childRuntime => [
+            {
+              path: '<test:child-mcp-probe>',
+              resolvedPath: '<test:child-mcp-probe>',
+              sourceInfo: {
+                path: '<test:child-mcp-probe>',
+                source: 'sdk',
+                scope: 'user',
+                origin: 'top-level',
+              },
+              handlers: new Map([
+                [
+                  'session_start',
+                  [
+                    () => {
+                      observedCommands.push(childRuntime.getCommands().map(command => command.name))
+                      observedMcpServers.push(childRuntime.mcpServers.list().length)
+                      return Promise.resolve()
+                    },
+                  ],
+                ],
+              ]),
+              tools: new Map(),
+              messageRenderers: new Map(),
+              entryRenderers: new Map(),
+              toolRenderers: [],
+              commands: new Map(),
+              flags: new Map(),
+              shortcuts: new Map(),
+            },
+          ],
+        })
+        const previousAgentDir = process.env.PI_CODING_AGENT_DIR
+        process.env.PI_CODING_AGENT_DIR = fixture.agentDir
+        try {
+          const inspected = await probeOwner.run({
+            taskId: 'child-no-mcp',
+            access: 'write',
+            prompt: `child no mcp\n${script([
+              [
+                toolCall('child-mcp-check', 'codemode', {
+                  code: "return JSON.stringify(Object.keys(tools).filter(name => name.startsWith('mcp__') || name.includes('mcp_resource')))",
+                }),
+              ],
+            ])}`,
+          })
+          assertStatus(inspected.view, 'completed')
+          assert.match(scriptResults(inspected.view).result('child-mcp-check').text, /\[\]/)
+          assert.equal(observedCommands.length, 1)
+          assert.equal(
+            observedCommands[0]?.includes('mcp'),
+            false,
+            `delegated child must not expose /mcp: ${JSON.stringify(observedCommands)}`
+          )
+          assert.deepEqual(observedMcpServers, [0])
+          await holdsFor(
+            'delegated child never spawns configured MCP server',
+            150,
+            () => !existsSync(markerPath)
+          )
+        } finally {
+          await probeOwner.close()
+          if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR
+          else process.env.PI_CODING_AGENT_DIR = previousAgentDir
+        }
       }
     )
     await owner.close()

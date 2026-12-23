@@ -13,6 +13,7 @@ import type {
 import { errorText, hasErrorCode } from '../../core/error-text.ts'
 import {
   isIntegratedCodemode,
+  isIntegratedMcp,
   isIntegratedReader,
   isIntegratedWork,
   isIntegratedWorkspace,
@@ -60,6 +61,7 @@ export type ToolEffect =
   | 'workspace-tool'
   | 'web-read'
   | 'codemode'
+  | 'mcp'
 
 const READ_BUILTIN_TOOLS = new Set(['read', 'grep', 'find', 'ls'])
 const WRITE_ADMISSION_CHANGED = 'the checkout changed before the write'
@@ -96,6 +98,7 @@ function toolEffect(tool: HostToolInfo | undefined): ToolEffect | undefined {
   if (isIntegratedWorkspace(tool)) return 'workspace-tool'
   if (isIntegratedReader(tool)) return 'web-read'
   if (isIntegratedCodemode(tool)) return 'codemode'
+  if (isIntegratedMcp(tool)) return 'mcp'
   return undefined
 }
 
@@ -103,7 +106,7 @@ export const resolveToolEffect = (api: ExtensionAPI, toolName: string): ToolEffe
   toolEffect(api.getAllTools().find(tool => tool.name === toolName))
 
 export const isFastPassToolEffect = (effect: ToolEffect | undefined): boolean =>
-  effect === 'work-owner' || effect === 'web-read' || effect === 'codemode'
+  effect === 'work-owner' || effect === 'web-read' || effect === 'codemode' || effect === 'mcp'
 
 const canonicalShellCwd = (cwd: string): string => {
   const resolved = resolve(cwd)
@@ -772,6 +775,7 @@ export const makeHostAdmission = Effect.fnUntraced(function* (
       case 'work-owner':
       case 'web-read':
       case 'codemode':
+      case 'mcp':
         return Effect.void
       case 'read':
       case 'workspace-tool':

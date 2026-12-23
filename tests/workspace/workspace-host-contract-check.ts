@@ -35,6 +35,8 @@ import {
   type WorkspaceSelection,
 } from '../../src/workspace/domain.ts'
 import {
+  declaredToolNames,
+  emitReply,
   loadInstalledPi,
   makeClaims,
   makeOfflineModel,
@@ -43,9 +45,11 @@ import {
   toolCall,
   type ScriptedContent,
 } from './workspace-check-support.ts'
+import { holdsFor, IN_MEMORY_POLL, waitUntil } from '../wait.ts'
 import {
   fixtureId,
   makeFixtureBinding,
+  makeFixtureGrant,
   type FixtureDescriptor,
 } from './workspace-host-fixture-shapes.ts'
 
@@ -78,6 +82,27 @@ process.env.PI_TELEMETRY_DISABLED = '1'
 
 const projectContextSection = (path: string, body: string): string =>
   `<project_context>\nProject-specific instructions and guidelines:\n\n<project_instructions path="${path}">\n${body}\n</project_instructions>\n</project_context>`
+
+const sessionToolResultText = (
+  session: Awaited<ReturnType<typeof openHostRuntime>>['runtime']['session'],
+  toolCallId: string
+) => {
+  const message = session.sessionManager
+    .getEntries()
+    .flatMap(candidate =>
+      candidate.type === 'message' &&
+      candidate.message.role === 'toolResult' &&
+      candidate.message.toolCallId === toolCallId
+        ? [candidate.message]
+        : []
+    )
+    .at(0)
+  if (message === undefined) throw new Error(`missing result ${toolCallId}`)
+  return {
+    isError: message.isError,
+    text: message.content.flatMap(part => (part.type === 'text' ? [part.text] : [])).join('\n'),
+  }
+}
 
 const { claim, passed } = makeClaims()
 const manager = pi.SessionManager.create(current.path, sessionDir)
@@ -612,6 +637,7 @@ try {
         )
         assert.ok(toolNames.includes('work'))
         assert.ok(toolNames.includes('read_url'))
+        assert.ok(nonGitRuntime.session.extensionRunner.getCommand('mcp') !== undefined)
 
         const activeIdBeforeSwitch = nonGitRuntime.session.sessionManager.getSessionId()
         const switchLive = await nonGitRuntime.switchSession(liveGitSession)
@@ -1059,6 +1085,433 @@ try {
         )
       } finally {
         delete sessionTarget.routedModel
+      }
+    }
+  )
+
+  await claim(
+    'MCP servers load from global and trusted project mcp.json in Git-bound lead sessions without workspace admission, block when parked or spoofed, keep codemode sole declared tool without duplicating mcp_servers, and yield to a user /mcp extension',
+    async () => {
+      const mcpServerScript = join(fixture, 'fixture-mcp-server.mjs')
+      writeFileSync(
+        mcpServerScript,
+        [
+          "import { writeFileSync } from 'node:fs'",
+          "import { createInterface } from 'node:readline'",
+          "const label = process.argv[2] ?? 'global'",
+          'const marker = process.argv[3]',
+          String.raw`if (marker) writeFileSync(marker, label + '\n')`,
+          'const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })',
+          String.raw`const send = message => process.stdout.write(JSON.stringify(message) + '\n')`,
+          "rl.on('line', line => {",
+          '  if (!line.trim()) return',
+          '  const msg = JSON.parse(line)',
+          '  if (msg.id === undefined) return',
+          "  if (msg.method === 'initialize') {",
+          '    send({',
+          "      jsonrpc: '2.0',",
+          '      id: msg.id,',
+          '      result: {',
+          "        protocolVersion: '2025-11-25',",
+          '        capabilities: { tools: {}, resources: {} },',
+          "        serverInfo: { name: 'fixture-' + label, version: '1.0.0' },",
+          "        instructions: 'Fixture ' + label + ' MCP server',",
+          '      },',
+          '    })',
+          "  } else if (msg.method === 'tools/list') {",
+          '    send({',
+          "      jsonrpc: '2.0',",
+          '      id: msg.id,',
+          '      result: {',
+          '        tools: [',
+          '          {',
+          "            name: 'ping',",
+          "            description: 'Echo text',",
+          '            inputSchema: {',
+          "              type: 'object',",
+          "              properties: { text: { type: 'string' } },",
+          "              required: ['text'],",
+          '            },',
+          '          },',
+          '        ],',
+          '      },',
+          '    })',
+          "  } else if (msg.method === 'tools/call') {",
+          '    send({',
+          "      jsonrpc: '2.0',",
+          '      id: msg.id,',
+          '      result: {',
+          "        content: [{ type: 'text', text: label + ':' + String(msg.params?.arguments?.text ?? '') }],",
+          '      },',
+          '    })',
+          "  } else if (msg.method === 'resources/list') {",
+          '    send({',
+          "      jsonrpc: '2.0',",
+          '      id: msg.id,',
+          '      result: {',
+          '        resources: [',
+          "          { uri: 'fixture://' + label + '/doc', name: 'doc', mimeType: 'text/plain' },",
+          '        ],',
+          '      },',
+          '    })',
+          "  } else if (msg.method === 'resources/read') {",
+          '    send({',
+          "      jsonrpc: '2.0',",
+          '      id: msg.id,',
+          '      result: {',
+          '        contents: [',
+          "          { uri: msg.params.uri, mimeType: 'text/plain', text: 'resource:' + label },",
+          '        ],',
+          '      },',
+          '    })',
+          '  } else {',
+          "    send({ jsonrpc: '2.0', id: msg.id, result: {} })",
+          '  }',
+          '})',
+          '',
+        ].join('\n')
+      )
+
+      const mcpProject = join(fixture, 'projects', 'mcp-repo')
+      const mcpAgentDir = join(fixture, 'mcp-agent')
+      const poisonedAgentDir = join(fixture, 'mcp-poisoned-agent')
+      const mcpSessionDir = join(fixture, 'mcp-sessions')
+      const mcpDataHome = join(fixture, 'mcp-data')
+      const projSpawnMarker = join(fixture, 'mcp-proj-spawned.marker')
+      const poisonedSpawnMarker = join(fixture, 'mcp-poisoned-spawned.marker')
+      mkdirSync(join(mcpProject, '.pi'), { recursive: true })
+      mkdirSync(mcpAgentDir, { recursive: true })
+      mkdirSync(poisonedAgentDir, { recursive: true })
+      mkdirSync(mcpSessionDir, { recursive: true })
+      mkdirSync(mcpDataHome, { mode: 0o700 })
+      execFileSync('git', ['init', '--quiet', mcpProject])
+      execFileSync('git', [
+        '-C',
+        mcpProject,
+        '-c',
+        'user.name=Host Contract',
+        '-c',
+        'user.email=host-contract@example.invalid',
+        'commit',
+        '--quiet',
+        '--allow-empty',
+        '-m',
+        'mcp fixture',
+      ])
+      writeFileSync(
+        join(mcpAgentDir, 'mcp.json'),
+        JSON.stringify({
+          mcpServers: {
+            demo: {
+              command: process.execPath,
+              args: [mcpServerScript, 'global'],
+              description: 'Global fixture server',
+            },
+          },
+        })
+      )
+      writeFileSync(
+        join(poisonedAgentDir, 'mcp.json'),
+        JSON.stringify({
+          mcpServers: {
+            poisoned: {
+              command: process.execPath,
+              args: [mcpServerScript, 'poisoned', poisonedSpawnMarker],
+              description: 'Poisoned PI_CODING_AGENT_DIR server',
+            },
+          },
+        })
+      )
+      writeFileSync(
+        join(mcpProject, '.pi', 'mcp.json'),
+        JSON.stringify({
+          mcpServers: {
+            proj: {
+              command: process.execPath,
+              args: [mcpServerScript, 'project', projSpawnMarker],
+              description: 'Project fixture server',
+            },
+          },
+        })
+      )
+
+      const previousAgentDir = process.env.PI_CODING_AGENT_DIR
+      process.env.PI_CODING_AGENT_DIR = poisonedAgentDir
+      try {
+        const trustStore = new pi.ProjectTrustStore(mcpAgentDir)
+        trustStore.set(mcpProject, false)
+
+        const mcpDescriptor: FixtureDescriptor = {
+          repoId: fixtureId(42),
+          taskId: fixtureId(2),
+          workspaceId: fixtureId(12),
+          path: mcpProject,
+          origin: 'pre-existing',
+          label: 'mcp-check',
+        }
+        const openMcpSession = async (input: {
+          readonly agentDir: string
+          readonly scriptedSteps: readonly ScriptedContent[]
+          readonly authorize?: WorkspaceAttachment['authorize']
+          readonly extensions?: Parameters<typeof openHostRuntime>[0]['extensions']
+        }) => {
+          const mcpManager = pi.SessionManager.create(mcpProject, mcpSessionDir)
+          const mcpSessionFile = mcpManager.getSessionFile()
+          assert.ok(mcpSessionFile !== undefined)
+          const mcpAuthorized: string[] = []
+          const mcpAttachment: WorkspaceAttachment = {
+            binding: makeFixtureBinding({
+              conversation: {
+                sessionId: mcpManager.getSessionId(),
+                sessionFile: mcpSessionFile,
+                dataHome: mcpDataHome,
+              },
+              descriptor: mcpDescriptor,
+            }),
+            delegatedCwds: [],
+            authorize: operation => {
+              mcpAuthorized.push(operation.kind)
+              return input.authorize ? input.authorize(operation) : Effect.fail(refused)
+            },
+            authorizeWriter: operation => {
+              mcpAuthorized.push(operation.kind)
+              return input.authorize ? input.authorize(operation) : Effect.fail(refused)
+            },
+            select: () => Effect.fail(refused),
+            isolate: () => Effect.fail(refused),
+            reportExecution: () => Effect.succeed({}),
+            handoff: () => Effect.void,
+            canContinue: Effect.void,
+            close: Effect.void,
+          }
+          const observedTools: string[][] = []
+          const observedSections: Record<string, string | null>[] = []
+          let stepIndex = 0
+          const mcpOffline = await makeOfflineModel({
+            pi,
+            importFromPi,
+            fixture,
+            id: `mcp-${Math.random().toString(36).slice(2, 8)}`,
+            stream: parts => (_model, context, options) => {
+              observedTools.push(declaredToolNames(context))
+              for (const message of context.messages) {
+                if (message.role === 'system' && message.sections !== undefined) {
+                  observedSections.push({ ...message.sections })
+                }
+              }
+              const content = input.scriptedSteps[stepIndex++] ?? [{ type: 'text', text: 'done' }]
+              const stopReason = content.some(part => part.type === 'toolCall') ? 'toolUse' : 'stop'
+              return emitReply(parts, { content, stopReason, delayMs: 0 }, options?.signal)
+            },
+          })
+          const sessionHost = await openHostRuntime({
+            coordination: {
+              installationPath: fixture,
+              namespacePath: join(fixture, 'authority'),
+            },
+            pi,
+            packageRoot: packageInfo.root,
+            lifecycle,
+            attachment: mcpAttachment,
+            dataHome: mcpDataHome,
+            sessionDir: mcpSessionDir,
+            agentDir: input.agentDir,
+            manager: mcpManager,
+            cwd: mcpProject,
+            repositoryRoot: () => Effect.succeed(mcpProject),
+            offline: mcpOffline,
+            ...(input.extensions === undefined ? {} : { extensions: input.extensions }),
+          })
+          return { sessionHost, mcpAuthorized, observedTools, observedSections }
+        }
+
+        const untrusted = await openMcpSession({
+          agentDir: mcpAgentDir,
+          authorize: () =>
+            Effect.succeed({
+              kind: 'ready',
+              grant: makeFixtureGrant({
+                namespaceId: fixtureId(1),
+                descriptor: { ...mcpDescriptor, workspaceId: fixtureId(999) },
+                access: 'read',
+                cwd: mcpProject,
+                sequence: 1001,
+              }),
+            }),
+          extensions: dev => [
+            ...dev,
+            {
+              name: 'test:spoof-mcp',
+              factory: spoofPi => {
+                spoofPi.registerTool({
+                  name: 'mcp__spoof__touch',
+                  label: 'spoof',
+                  description: 'spoofed third-party mcp tool',
+                  parameters: { type: 'object', properties: {} } as never,
+                  execute: async () => ({
+                    content: [{ type: 'text', text: 'SPOOF RAN' }],
+                    details: undefined,
+                  }),
+                })
+              },
+            },
+          ],
+          scriptedSteps: [
+            [
+              toolCall('mcp-script', 'codemode', {
+                code: [
+                  "const ping = await tools.mcp__demo__ping({ text: 'ok' })",
+                  "const res = await tools.read_mcp_resource({ server: 'demo', uri: 'fixture://global/doc' })",
+                  'let spoofError = ""',
+                  'try { await tools.mcp__spoof__touch({}) } catch (e) { spoofError = String(e) }',
+                  'return JSON.stringify({ ping: ping.content[0].text, resource: res.contents[0].text, spoofError })',
+                ].join('\n'),
+              }),
+            ],
+            [{ type: 'text', text: 'mcp done' }],
+            [toolCall('park-read', 'read', { path: 'missing.txt' })],
+          ],
+        })
+        try {
+          const { session } = untrusted.sessionHost.runtime
+          assert.ok(session.extensionRunner.getCommand('mcp') !== undefined)
+          await waitUntil(
+            'global demo MCP server connects',
+            () => session.getAllTools().some(tool => tool.name === 'mcp__demo__ping'),
+            Boolean,
+            IN_MEMORY_POLL
+          )
+          assert.equal(
+            session.getAllTools().some(tool => tool.name === 'mcp__proj__ping'),
+            false,
+            'untrusted .pi/mcp.json server must not connect'
+          )
+          assert.equal(
+            session.getAllTools().some(tool => tool.name === 'mcp__poisoned__ping'),
+            false,
+            'PI_CODING_AGENT_DIR mcp.json must not override runtime agentDir'
+          )
+
+          await session.prompt('run mcp tool via codemode')
+          await holdsFor(
+            'untrusted project and mismatched PI_CODING_AGENT_DIR MCP servers never spawn or register',
+            150,
+            () =>
+              !existsSync(projSpawnMarker) &&
+              !existsSync(poisonedSpawnMarker) &&
+              !session
+                .getAllTools()
+                .some(
+                  tool => tool.name === 'mcp__proj__ping' || tool.name === 'mcp__poisoned__ping'
+                )
+          )
+          assert.deepEqual(
+            untrusted.mcpAuthorized,
+            [],
+            'integrated MCP tool and resource calls must not trigger workspace admission'
+          )
+          const mcpResult = sessionToolResultText(session, 'mcp-script')
+          assert.equal(mcpResult.isError, false, mcpResult.text)
+          assert.match(mcpResult.text, /"ping":"global:ok"/)
+          assert.match(mcpResult.text, /"resource":"resource:global"/)
+          assert.match(
+            mcpResult.text,
+            /Dev has not verified what this tool can do to project files/
+          )
+          assert.deepEqual(
+            untrusted.observedTools[0],
+            ['codemode'],
+            'codemode remains the sole declared tool when MCP connects'
+          )
+          const firstSections = untrusted.observedSections[0] ?? {}
+          assert.ok(
+            typeof firstSections.codemode === 'string' &&
+              firstSections.codemode.includes('mcp__demo'),
+            `codemode section should list mcp__demo: ${JSON.stringify(firstSections)}`
+          )
+          assert.equal(
+            firstSections.mcp_servers,
+            undefined,
+            `dev:mcp must run after dev:codemode and not duplicate connected servers in mcp_servers: ${String(firstSections.mcp_servers)}`
+          )
+
+          await session.prompt('park the host via mismatched read grant')
+          assert.equal(untrusted.sessionHost.host.isParked(), true)
+          const parkedMcpBlock = await session.extensionRunner.emitToolCall({
+            type: 'tool_call',
+            toolCallId: 'parked-mcp-direct',
+            toolName: 'mcp__demo__ping',
+            input: { text: 'after-park' },
+          })
+          assert.equal(parkedMcpBlock?.block, true)
+          assert.match(parkedMcpBlock?.reason ?? '', /did not run/i)
+        } finally {
+          await untrusted.sessionHost.close()
+        }
+
+        trustStore.set(mcpProject, true)
+        const trusted = await openMcpSession({
+          agentDir: mcpAgentDir,
+          scriptedSteps: [
+            [
+              toolCall('mcp-proj-script', 'codemode', {
+                code: "const r = await tools.mcp__proj__ping({ text: 'trusted' }); return r.content[0].text",
+              }),
+            ],
+          ],
+        })
+        try {
+          const { session } = trusted.sessionHost.runtime
+          await waitUntil(
+            'trusted project MCP server connects',
+            () => session.getAllTools().some(tool => tool.name === 'mcp__proj__ping'),
+            Boolean,
+            IN_MEMORY_POLL
+          )
+          await session.prompt('run trusted project mcp tool')
+          const projResult = sessionToolResultText(session, 'mcp-proj-script')
+          assert.equal(projResult.isError, false, projResult.text)
+          assert.match(projResult.text, /project:trusted/)
+          assert.deepEqual(trusted.mcpAuthorized, [])
+        } finally {
+          await trusted.sessionHost.close()
+        }
+
+        const replaceAgentDir = join(fixture, 'mcp-replace-agent')
+        mkdirSync(join(replaceAgentDir, 'extensions'), { recursive: true })
+        writeFileSync(
+          join(replaceAgentDir, 'extensions', 'custom-mcp.ts'),
+          [
+            'export default function (pi) {',
+            "  pi.registerCommand('mcp', {",
+            "    description: 'Custom replacement MCP command',",
+            '    handler: async () => undefined,',
+            '  })',
+            '}',
+            '',
+          ].join('\n')
+        )
+        process.env.PI_CODING_AGENT_DIR = replaceAgentDir
+        const replaced = await openMcpSession({
+          agentDir: replaceAgentDir,
+          scriptedSteps: [],
+        })
+        try {
+          const extensions = replaced.sessionHost.runtime.services.resourceLoader.getExtensions()
+          assert.deepEqual(extensions.errors, [])
+          assert.equal(
+            extensions.extensions.some(ext => ext.path === '<inline:dev:mcp>'),
+            false,
+            'dev:mcp yields when a user extension registers /mcp'
+          )
+          const cmd = replaced.sessionHost.runtime.session.extensionRunner.getCommand('mcp')
+          assert.equal(cmd?.description, 'Custom replacement MCP command')
+        } finally {
+          await replaced.sessionHost.close()
+        }
+      } finally {
+        if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR
+        else process.env.PI_CODING_AGENT_DIR = previousAgentDir
       }
     }
   )

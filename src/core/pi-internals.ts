@@ -4,8 +4,11 @@ import type { isContextOverflow, normalizeContext } from '@earendil-works/pi-ai'
 import type * as CodemodeSource from '@earendil-works/pi-codemode/source'
 import type * as PiTui from '@earendil-works/pi-tui'
 import type * as NativeCompaction from '../../node_modules/@earendil-works/pi-coding-agent/dist/core/compaction/compaction.js'
+import type * as PiAuthStorage from '../../node_modules/@earendil-works/pi-coding-agent/dist/core/auth-storage.js'
 import type * as PiProjectTrust from '../../node_modules/@earendil-works/pi-coding-agent/dist/core/project-trust.js'
 import type * as VirtualModels from '../../node_modules/@earendil-works/pi-coding-agent/dist/core/virtual-models.js'
+import type * as PiMcpConfig from '../../node_modules/@earendil-works/pi-coding-agent/dist/extensions/mcp/config.js'
+import type * as PiMcpOAuth from '../../node_modules/@earendil-works/pi-coding-agent/dist/extensions/mcp/oauth.js'
 import type * as PiTheme from '../../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js'
 import { PiError, importPiModule } from './pi-runtime.ts'
 
@@ -47,6 +50,21 @@ const CONTRACTS = {
     id: 'project-trust',
     relativePath: 'dist/core/project-trust.js',
     requiredExports: ['resolveProjectTrusted'],
+  },
+  mcpConfig: {
+    id: 'mcp-config',
+    relativePath: 'dist/extensions/mcp/config.js',
+    requiredExports: ['loadMcpConfig'],
+  },
+  mcpOAuth: {
+    id: 'mcp-oauth',
+    relativePath: 'dist/extensions/mcp/oauth.js',
+    requiredExports: ['McpOAuthCredentialStore'],
+  },
+  authStorage: {
+    id: 'auth-storage',
+    relativePath: 'dist/core/auth-storage.js',
+    requiredExports: ['FileAuthStorageBackend'],
   },
   pickerTui: {
     id: 'picker-tui',
@@ -93,6 +111,12 @@ export interface PiAiCompactionHelpers {
 export type ParseCodemodeSource = typeof CodemodeSource.parseCodemodeSource
 export type ParsedCodemodeSource = CodemodeSource.ParsedCodemodeSource
 export type ResolveProjectTrusted = typeof PiProjectTrust.resolveProjectTrusted
+
+export interface PiMcpInternals {
+  readonly loadMcpConfig: typeof PiMcpConfig.loadMcpConfig
+  readonly McpOAuthCredentialStore: typeof PiMcpOAuth.McpOAuthCredentialStore
+  readonly FileAuthStorageBackend: typeof PiAuthStorage.FileAuthStorageBackend
+}
 
 export type PiPickerTheme = Pick<typeof PiTheme, 'getSelectListTheme' | 'initTheme' | 'theme'>
 
@@ -271,6 +295,54 @@ export const loadPiProjectTrustResolver = (packageRoot: string): Promise<Resolve
       pendingTrustResolvers.delete(packageRoot)
     })
   pendingTrustResolvers.set(packageRoot, pending)
+  return pending
+}
+
+const cachedMcpInternals = new Map<string, PiMcpInternals>()
+const pendingMcpInternals = new Map<string, Promise<PiMcpInternals>>()
+
+export const loadPiMcpInternals = (packageRoot: string): Promise<PiMcpInternals> => {
+  const ready = cachedMcpInternals.get(packageRoot)
+  if (ready !== undefined) return Promise.resolve(ready)
+  const existing = pendingMcpInternals.get(packageRoot)
+  if (existing !== undefined) return existing
+  const pending = Promise.all([
+    importPiModule<typeof PiMcpConfig>(join(packageRoot, CONTRACTS.mcpConfig.relativePath)),
+    importPiModule<typeof PiMcpOAuth>(join(packageRoot, CONTRACTS.mcpOAuth.relativePath)),
+    importPiModule<typeof PiAuthStorage>(join(packageRoot, CONTRACTS.authStorage.relativePath)),
+  ])
+    .then(([config, oauth, authStorage]) => {
+      requireFunctions(
+        config as unknown as Record<string, unknown>,
+        CONTRACTS.mcpConfig.requiredExports,
+        'Pi MCP configuration'
+      )
+      requireFunctions(
+        oauth as unknown as Record<string, unknown>,
+        CONTRACTS.mcpOAuth.requiredExports,
+        'Pi MCP OAuth store'
+      )
+      requireFunctions(
+        authStorage as unknown as Record<string, unknown>,
+        CONTRACTS.authStorage.requiredExports,
+        'Pi auth storage backend'
+      )
+      const internals: PiMcpInternals = {
+        loadMcpConfig: config.loadMcpConfig,
+        McpOAuthCredentialStore: oauth.McpOAuthCredentialStore,
+        FileAuthStorageBackend: authStorage.FileAuthStorageBackend,
+      }
+      cachedMcpInternals.set(packageRoot, internals)
+      return internals
+    })
+    .catch((cause: unknown) => {
+      if (cause instanceof PiError) throw cause
+      throw new PiError({ message: 'Cannot load Pi MCP internals', cause })
+    })
+    .finally(() => {
+      pendingMcpInternals.delete(packageRoot)
+    })
+  pendingMcpInternals.set(packageRoot, pending)
   return pending
 }
 

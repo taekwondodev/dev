@@ -4,6 +4,7 @@ export const WORK_TOOL = 'work'
 export const WORKSPACE_TOOL = 'workspace'
 export const WEB_EXTENSION = 'dev:web'
 export const CODEMODE_EXTENSION = 'dev:codemode'
+export const MCP_EXTENSION = 'dev:mcp'
 export const WORK_EXTENSION = 'dev:work'
 export const WORKSPACE_HOST_EXTENSION = 'dev:workspace-host'
 export const BACKGROUND_COMPACTION_EXTENSION = 'dev:background-compaction'
@@ -24,6 +25,11 @@ export const isIntegratedReader = (tool: ToolOrigin | undefined): boolean =>
 
 export const isIntegratedCodemode = (tool: ToolOrigin | undefined): boolean =>
   inlineFrom(CODEMODE_EXTENSION, tool, CODEMODE_TOOL)
+
+export const isIntegratedMcp = (tool: ToolOrigin | undefined): boolean =>
+  tool !== undefined &&
+  tool.sourceInfo.source === 'inline' &&
+  tool.sourceInfo.path === `<inline:${MCP_EXTENSION}>`
 
 export const isIntegratedWork = (tool: ToolOrigin | undefined): boolean =>
   inlineFrom(WORK_EXTENSION, tool, WORK_TOOL)

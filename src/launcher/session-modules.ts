@@ -3,7 +3,7 @@ export {
   createBackgroundCompaction,
   fenceRuntimeDisposal,
 } from '../compaction/index.ts'
-export { CODEMODE_EXTENSION } from '../core/integrated-tools.ts'
+export { CODEMODE_EXTENSION, MCP_EXTENSION } from '../core/integrated-tools.ts'
 export { makeLeadProgramStatus } from '../core/program-status.ts'
 export { makeTerminalModuleSource } from '../core/terminal-module.ts'
 export { createCodemodeExtension, loadCodemodeOutputLimit } from './codemode-output-limit.ts'
