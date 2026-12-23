@@ -5,6 +5,7 @@ import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
 import * as Scope from 'effect/Scope'
 import type {
+  AgentSessionRuntimeDiagnostic,
   AgentSessionServices,
   ExtensionAPI,
   ExtensionContext,
@@ -345,6 +346,18 @@ export const makeLazyWebReader = Effect.fnUntraced(function* (
   }
 })
 
+const deduplicateDiagnostics = (
+  diagnostics: readonly AgentSessionRuntimeDiagnostic[]
+): AgentSessionRuntimeDiagnostic[] => {
+  const seen = new Set<string>()
+  return diagnostics.filter(diagnostic => {
+    const key = `${diagnostic.type}\0${diagnostic.message}`
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
 const carriedModelSelection = (
   previousSession: RuntimeFactoryResult['session'] | undefined,
   modelRuntime: ModelRuntime
@@ -589,6 +602,7 @@ const createRuntime = Effect.fnUntraced(function* (
       settingsManager,
       modelRuntime,
       resourceLoaderOptions: {
+        packageCommandOutput: 'capture',
         additionalExtensionPaths: [parts.terminalModule.answeringExtensionPath],
         appendSystemPrompt,
         extensionsOverride: providerForwarder.record,
@@ -680,12 +694,33 @@ const createRuntime = Effect.fnUntraced(function* (
     work.bindSession(result.session)
     parts.programStatus.observe(work.restingState)
   })
+  const settingsWarnings = services.settingsManager.drainErrors().map(({ scope, path, error }) => ({
+    type: 'warning' as const,
+    message: path
+      ? `Invalid settings file ${path}: ${error.message}`
+      : `Invalid ${scope} settings: ${error.message}`,
+  }))
+  const extensionWarnings = (services.resourceLoader.getExtensions().warnings ?? []).map(
+    ({ path, warning }) => ({
+      type: 'warning' as const,
+      message: `Extension package "${path}": ${warning}`,
+    })
+  )
   const { modelFallbackMessage } = result
   const switchedModelWarning =
     modelFallbackMessage !== undefined && result.session.model !== undefined
       ? [{ type: 'warning' as const, message: modelFallbackMessage }]
       : []
-  return { ...result, services, diagnostics: [...services.diagnostics, ...switchedModelWarning] }
+  return {
+    ...result,
+    services,
+    diagnostics: deduplicateDiagnostics([
+      ...services.diagnostics,
+      ...settingsWarnings,
+      ...extensionWarnings,
+      ...switchedModelWarning,
+    ]),
+  }
 })
 
 export const interactiveStartup = (runtime: AgentRuntime) => {

@@ -21,7 +21,11 @@ import { PI_VIRTUAL_MODEL_API } from '../../src/core/pi-internals.ts'
 import { keptConversationGuidance, makeUnboundHost } from '../../src/workspace/host.ts'
 import { preserveCacheAcrossWorkspaceSwitch } from '../../src/workspace/host/cache-preserving-switch.ts'
 import { HANDOFF_MESSAGE } from '../../src/workspace/model-text.ts'
-import { checkNonGitResumeTarget, makeRuntimeFactory } from '../../src/launcher/runtime.ts'
+import {
+  checkNonGitResumeTarget,
+  interactiveStartup,
+  makeRuntimeFactory,
+} from '../../src/launcher/runtime.ts'
 import { createSessionGuard } from '../../src/launcher/session-guard.ts'
 import { gitRoot } from '../../src/core/git-discovery.ts'
 import { makeLeadProgramStatus } from '../../src/core/program-status.ts'
@@ -1512,6 +1516,137 @@ try {
       } finally {
         if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR
         else process.env.PI_CODING_AGENT_DIR = previousAgentDir
+      }
+    }
+  )
+
+  await claim(
+    'launcher captures package command output and surfaces deduplicated settings and extension warnings in startup diagnostics',
+    async () => {
+      const diagAgentDir = join(fixture, 'diag-agent')
+      const diagProject = join(fixture, 'projects', 'diag-repo')
+      const diagSessionDir = join(fixture, 'diag-sessions')
+      const diagDataHome = join(fixture, 'diag-data')
+      const badPackageDir = join(fixture, 'bad-pkg')
+      mkdirSync(join(diagProject, '.pi'), { recursive: true })
+      mkdirSync(diagAgentDir, { recursive: true })
+      mkdirSync(badPackageDir, { recursive: true })
+      mkdirSync(diagSessionDir, { recursive: true })
+      mkdirSync(diagDataHome, { mode: 0o700 })
+      execFileSync('git', ['init', '--quiet', diagProject])
+      execFileSync('git', [
+        '-C',
+        diagProject,
+        '-c',
+        'user.name=Host Contract',
+        '-c',
+        'user.email=host-contract@example.invalid',
+        'commit',
+        '--quiet',
+        '--allow-empty',
+        '-m',
+        'diag fixture',
+      ])
+      new pi.ProjectTrustStore(diagAgentDir).set(diagProject, true)
+      const projectSettingsPath = join(diagProject, '.pi', 'settings.json')
+      writeFileSync(
+        join(diagAgentDir, 'settings.json'),
+        JSON.stringify({ packages: [badPackageDir] })
+      )
+      writeFileSync(projectSettingsPath, '{ broken json')
+      writeFileSync(
+        join(badPackageDir, 'package.json'),
+        JSON.stringify({
+          name: 'bad-pkg',
+          version: '1.0.0',
+          pi: { extensions: ['./index.ts'] },
+          dependencies: { '@earendil-works/pi-coding-agent': '*' },
+        })
+      )
+      writeFileSync(join(badPackageDir, 'index.ts'), 'export default function () {}\n')
+
+      let capturedPackageCommandOutput: string | undefined
+      const wrappedPi: typeof pi = {
+        ...pi,
+        createAgentSessionServices: options => {
+          capturedPackageCommandOutput = options.resourceLoaderOptions?.packageCommandOutput
+          return pi.createAgentSessionServices(options)
+        },
+      }
+      const diagDescriptor: FixtureDescriptor = {
+        repoId: fixtureId(43),
+        taskId: fixtureId(3),
+        workspaceId: fixtureId(13),
+        path: diagProject,
+        origin: 'pre-existing',
+        label: 'diag-check',
+      }
+      const diagManager = pi.SessionManager.create(diagProject, diagSessionDir)
+      const diagSessionFile = diagManager.getSessionFile()
+      assert.ok(diagSessionFile !== undefined)
+      const diagAttachment: WorkspaceAttachment = {
+        ...attachment,
+        binding: makeFixtureBinding({
+          conversation: {
+            sessionId: diagManager.getSessionId(),
+            sessionFile: diagSessionFile,
+            dataHome: diagDataHome,
+          },
+          descriptor: diagDescriptor,
+        }),
+      }
+      const diagOffline = await makeOfflineModel({
+        pi,
+        importFromPi,
+        fixture,
+        id: 'diag-warnings',
+        stream: replay(() => [{ type: 'text', text: 'ok' }]),
+      })
+      const diagHost = await openHostRuntime({
+        coordination: { installationPath: fixture, namespacePath: join(fixture, 'authority') },
+        pi: wrappedPi,
+        packageRoot: packageInfo.root,
+        lifecycle,
+        attachment: diagAttachment,
+        dataHome: diagDataHome,
+        sessionDir: diagSessionDir,
+        agentDir: diagAgentDir,
+        manager: diagManager,
+        cwd: diagProject,
+        repositoryRoot: () => Effect.succeed(diagProject),
+        offline: diagOffline,
+      })
+      try {
+        assert.equal(capturedPackageCommandOutput, 'capture')
+        const { startupDiagnostics } = interactiveStartup(diagHost.runtime)
+        const settingsWarnings = startupDiagnostics.filter(
+          diagnostic =>
+            diagnostic.type === 'warning' &&
+            diagnostic.message.startsWith(`Invalid settings file ${projectSettingsPath}:`)
+        )
+        assert.equal(
+          settingsWarnings.length,
+          1,
+          `expected one deduplicated settings warning: ${JSON.stringify(startupDiagnostics)}`
+        )
+        const extensionWarnings = startupDiagnostics.filter(
+          diagnostic =>
+            diagnostic.type === 'warning' &&
+            diagnostic.message.includes('Extension package') &&
+            diagnostic.message.includes('peerDependencies')
+        )
+        assert.equal(
+          extensionWarnings.length,
+          1,
+          `expected one extension package warning: ${JSON.stringify(startupDiagnostics)}`
+        )
+        assert.deepEqual(
+          interactiveStartup(diagHost.runtime).startupDiagnostics,
+          [],
+          'startup diagnostics are reported once'
+        )
+      } finally {
+        await diagHost.close()
       }
     }
   )
