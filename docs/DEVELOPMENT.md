@@ -6,7 +6,8 @@ Scripts and check suites live in [package.json](../package.json) and [run-checks
 
 - Native addon requires Xcode Command Line Tools (`xcode-select --install`) and Node headers (`include/node/node_api.h`); shell lint requires `shellcheck`.
 - On macOS, prefer the official statically linked nodejs.org binary over Homebrew's dynamically linked formula for faster launch times.
-- Before `npm install` or `npm uninstall`, remove `node_modules/@earendil-works` if present so npm cannot prune the linked Pi packages.
+- Bootstrap or repair the `vendor/pi` submodule with `git submodule update --init --recursive && npm --prefix vendor/pi ci --ignore-scripts && npm --prefix vendor/pi run hydrate:model-data && npm run build-pi`.
+- `npm run build-pi` bundles the 4 default providers (`anthropic`, `github-copilot`, `google-ai-ultra`, `openai`); set `DEV_PI_PROVIDERS=<list>` or `DEV_PI_PROVIDERS=all` to override. `npm run types:pi` updates `.dev/pi-release` for TypeScript and lint checks (respecting `DEV_PI_RELEASE`).
 - Known Pi limit: forking before the first user message can fail after a workspace handoff ([#98](https://github.com/taekwondodev/dev/issues/98)).
 
 ## Verification caveats

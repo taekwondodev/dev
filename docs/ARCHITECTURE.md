@@ -8,7 +8,7 @@ Dev serves one person on one macOS account working on code, UI prototypes, techn
 
 ## Objectives, critical path, and non-goals
 
-- **Critical-path performance:** Actively maximize speed on cold startup (bundled `.dev/dist/`, compile cache, lazy builtins verified in `tests/launcher-cache-check.ts`), concurrent Git checkout and worktree operations (direct Git plumbing, `flock(2)` gates, APFS CoW), and lead turn continuity and prompt-cache hit rate (in-process children, background compaction, quiet watcher).
+- **Critical-path performance:** Actively maximize speed on cold startup (bundled `.dev/dist/`, unified `vendor/pi` `dev-bundle` per [ADR 0013](adr/0013-pi-fork-and-unified-bundle.md), compile cache, lazy builtins verified in `tests/launcher-cache-check.ts`), concurrent Git checkout and worktree operations (direct Git plumbing, `flock(2)` gates, APFS CoW), and lead turn continuity and prompt-cache hit rate (in-process children, background compaction, quiet watcher).
 - **Asymmetric complexity budget (evidence-first):** High internal complexity is justified only on the critical path or when backed by observed real-session usage or failures (`docs/performance/usage-baseline.json`). Reject speculative recovery commands, detached daemons, unmeasured fallbacks, and low-ROI abstractions.
 - **Non-goals:** Cross-platform or multi-machine sync; OS sandboxing or same-account adversarial hardening ([SECURITY](../SECURITY.md)); divergent Pi forks that modify Pi's inference, TUI core, session persistence, or skill expansion ([ADR 0013](adr/0013-pi-fork-and-unified-bundle.md)); or expanding beyond the 3 agent tools (`workspace`, `work`, `read_url`).
 - **Mechanical anti-drift enforcement:** `scripts/code-policy.ts` enforces domain boundaries, `dev/effect-boundary`, `dev/pi-subpath-allowlist`, `dev/max-module-lines` (1,000-line ceiling on `src/` TS modules via thin facade + acyclic subdirectories), `dev/no-source-comments`, `dev/no-internal-terms`, `dev/no-schema-migrations`, and `dev/no-unsafe-workspace-ops`; `tests/doc-integrity-check.ts` and `tests/launcher-cache-check.ts` enforce tool surface, doc parity, and startup laziness.
@@ -17,9 +17,9 @@ Dev serves one person on one macOS account working on code, UI prototypes, techn
 
 | Owner                   | Responsibility                                                                                       |
 | ----------------------- | ---------------------------------------------------------------------------------------------------- |
-| Pi                      | Inference, providers, conversation persistence, native tools, TUI, and project-instruction discovery |
+| Pi (`vendor/pi`)        | Inference, providers, conversation persistence, native tools, TUI, and project-instruction discovery |
 | Shared workflow library | Sizing, decisions, implementation, review, and delivery guidance                                     |
-| Dev launcher            | Profile composition, installed Pi resolution, runtime lifecycle, and private data paths              |
+| Dev launcher            | Profile composition, vendored Pi bundle resolution, runtime lifecycle, and private data paths        |
 | Work controller         | Attempt admission, process observation, cancellation, usage, and outcome delivery                    |
 | Workspace authority     | Durable reservations, workspace uses, write admission, isolation, and release                        |
 | URL reader              | Session-local retrieval, extraction, document snapshots, and in-process Chrome rendering             |

@@ -1,6 +1,6 @@
 # Private state maintenance
 
-Stop affected dev runtimes before moving or deleting private state. Never unlink a lock file held by a live process (it splits ownership across inodes), and never touch credentials, `profiles/`, or the Pi installation.
+Stop affected dev runtimes before moving or deleting private state. Never unlink a lock file held by a live process (it splits ownership across inodes), and never touch credentials, `~/.pi/agent/` user state, or `profiles/`.
 
 ## Discarding obsolete state after format changes
 
@@ -13,6 +13,7 @@ Stop affected dev runtimes before moving or deleting private state. Never unlink
 | Browser profile copy                             | `<data-home>/browser/` (only after Chrome and helpers are stopped)                                                                |
 | Usage reports                                    | `<data-home>/usage/`                                                                                                              |
 | Upgrade staging                                  | `<installation>/.dev/upgrade/`                                                                                                    |
+| Pi declaration link                              | `<installation>/.dev/pi-release` (recreated by `npm run types:pi`)                                                                |
 | Installation and conversation locks              | `<installation>/.dev/coordination/`                                                                                               |
 
 Delete or stop resuming external `--resume PATH` files written by dev in an old format; leave unrelated Pi history alone.

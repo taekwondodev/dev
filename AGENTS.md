@@ -8,7 +8,7 @@
 
 ## Boundaries
 
-- Leave credentials, other agent environments, untracked `profiles/`, and the Pi installation unchanged unless authorized.
+- Leave credentials, `~/.pi/agent/` state, other agent environments, and untracked `profiles/` unchanged unless authorized; keep `vendor/pi` seam-only on `taekwondodev/pi` `dev` (ADR 0013).
 - Dev is unreleased: change dev-owned formats in place and delete obsolete local state in the same change without asking, preserving schema validation, ownership checks, revision/generation fences, and release semantics.
 
 ## Text the model and user read
