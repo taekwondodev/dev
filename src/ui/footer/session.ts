@@ -169,8 +169,8 @@ const load = async (path: string, window: SessionWindow | undefined): Promise<Se
     if (!info.isFile()) return { state: 'missing' }
     if (info.size > SESSION_LIMIT_BYTES) return { state: 'oversized', bytes: info.size }
     return parseSession(await file.readFile('utf8'), window)
-  } catch (cause) {
-    return cause instanceof Error ? { state: 'missing' } : { state: 'missing' }
+  } catch {
+    return { state: 'missing' }
   } finally {
     await file.close().catch(() => undefined)
   }

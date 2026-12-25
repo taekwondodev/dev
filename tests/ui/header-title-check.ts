@@ -10,6 +10,11 @@ import * as Effect from 'effect/Effect'
 import type * as Pi from '@earendil-works/pi-coding-agent'
 import type { ExtensionAPI, ExtensionContext, Theme } from '@earendil-works/pi-coding-agent'
 import type * as PiTui from '@earendil-works/pi-tui'
+import {
+  filterLegacyVisualExtensions,
+  isLegacyVisualExtensionPath,
+  isLegacyVisualPackageSpecifier,
+} from '../../src/core/legacy-visual-packages.ts'
 import { importPiModule, resolvePiPackage } from '../../src/core/pi-runtime.ts'
 import { makeLeadProgramStatus } from '../../src/core/program-status.ts'
 import type { TerminalModule } from '../../src/core/terminal-module.ts'
@@ -328,6 +333,77 @@ await claim(
     } finally {
       rmSync(fixture, { recursive: true, force: true })
     }
+  }
+)
+
+await claim(
+  'legacy visual package matching normalizes Git specifiers and filters shadowed extensions',
+  () => {
+    for (const specifier of [
+      'git:github.com/taekwondodev/dev-footer',
+      'git:github.com/taekwondodev/dev-header@v1.2.3',
+      'https://github.com/taekwondodev/dev-hush.git',
+      'https://github.com/taekwondodev/dev-hush.git@main',
+      'ssh://git@github.com/taekwondodev/terminal-status-title.git',
+      'git@github.com:taekwondodev/dev-footer.git',
+    ]) {
+      assert.equal(isLegacyVisualPackageSpecifier(specifier), true, specifier)
+    }
+    for (const specifier of [
+      'npm:pi-claude-bridge',
+      'git:github.com/taekwondodev/dev',
+      'git:github.com/other/dev-footer',
+      '/local/path/dev-footer',
+    ]) {
+      assert.equal(isLegacyVisualPackageSpecifier(specifier), false, specifier)
+    }
+
+    const legacyPath =
+      '/Users/tester/.pi/agent/git/github.com/taekwondodev/dev-footer/extensions/index.ts'
+    const keepPath = '/Users/tester/.pi/agent/npm/node_modules/pi-claude-bridge/index.js'
+    assert.equal(isLegacyVisualExtensionPath(legacyPath), true)
+    assert.equal(isLegacyVisualExtensionPath(keepPath), false)
+
+    const filtered = filterLegacyVisualExtensions({
+      extensions: [
+        {
+          path: legacyPath,
+          resolvedPath: legacyPath,
+          sourceInfo: { source: 'auto', scope: 'user', origin: 'package', path: legacyPath },
+        },
+        {
+          path: keepPath,
+          resolvedPath: keepPath,
+          sourceInfo: {
+            source: 'npm:pi-claude-bridge',
+            scope: 'user',
+            origin: 'package',
+            path: keepPath,
+          },
+        },
+        {
+          path: '<inline:dev:ui-footer>',
+          resolvedPath: '<inline:dev:ui-footer>',
+          sourceInfo: {
+            source: 'sdk',
+            scope: 'temporary',
+            origin: 'top-level',
+            path: '<inline:dev:ui-footer>',
+          },
+        },
+      ],
+      errors: [
+        { path: '<inline:dev:ui-footer>', error: `Command "/footer" conflicts with ${legacyPath}` },
+        { path: keepPath, error: 'unrelated error' },
+      ],
+      warnings: [],
+      runtime: {} as never,
+    } as never)
+    assert.deepEqual(
+      filtered.extensions.map(ext => ext.path),
+      [keepPath, '<inline:dev:ui-footer>']
+    )
+    assert.deepEqual(filtered.errors, [{ path: keepPath, error: 'unrelated error' }])
   }
 )
 

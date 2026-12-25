@@ -1,10 +1,10 @@
 import { execFile } from 'node:child_process'
-import { realpathSync } from 'node:fs'
 import { access, open, readdir, readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { inspectGitDirectory } from '../../core/git-discovery.ts'
-import { gitExecutable } from '../../core/git-env.ts'
+import { gitArguments, gitEnvironment, gitExecutable } from '../../core/git-env.ts'
+import { canonicalDir } from '../shared.ts'
 
 const run = promisify(execFile)
 
@@ -75,14 +75,6 @@ const cacheMeta = (key: string, value: RepoMeta | null): void => {
   }
 }
 
-const canonicalDir = (cwd: string): string | undefined => {
-  try {
-    return realpathSync.native(cwd)
-  } catch (cause) {
-    return cause instanceof Error ? undefined : undefined
-  }
-}
-
 const findCheckout = (cwd: string): Checkout | undefined => {
   const canonical = canonicalDir(resolve(cwd))
   const inspected =
@@ -139,8 +131,14 @@ const defaultBranch = async (common: string): Promise<string | undefined> => {
 }
 
 const git = async (root: string, ...args: string[]): Promise<string> => {
-  const options = { cwd: root, timeout: TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024 }
-  return (await run(gitExecutable(), ['--no-optional-locks', ...args], options)).stdout
+  const options = {
+    cwd: root,
+    env: gitEnvironment(),
+    timeout: TIMEOUT_MS,
+    maxBuffer: 16 * 1024 * 1024,
+  }
+  return (await run(gitExecutable(), gitArguments(['--no-optional-locks', ...args]), options))
+    .stdout
 }
 
 export const shortstat = (value: string): Diff => ({
@@ -345,9 +343,10 @@ const readPullRequestViaGh = async (
   cwd: string,
   branch: string
 ): Promise<PullRequest | undefined> => {
+  if (branch.startsWith('-')) return undefined
   const { stdout } = await run(
     GH_BINARY,
-    ['pr', 'view', branch, '--json', 'number,url,state,isDraft'],
+    ['pr', 'view', '--json', 'number,url,state,isDraft', '--', branch],
     { cwd, timeout: TIMEOUT_MS, env: GH_ENV }
   )
   const view = JSON.parse(stdout) as {

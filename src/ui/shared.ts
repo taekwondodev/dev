@@ -90,11 +90,11 @@ const folderTitle = (cwd: string, home = homedir()): string => {
   return basename(clean) || 'dev'
 }
 
-const canonicalDir = (cwd: string): string | undefined => {
+export const canonicalDir = (cwd: string): string | undefined => {
   try {
     return realpathSync.native(cwd)
-  } catch (cause) {
-    return cause instanceof Error ? undefined : undefined
+  } catch {
+    return undefined
   }
 }
 

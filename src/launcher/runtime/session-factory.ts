@@ -16,6 +16,7 @@ import type {
   ProjectTrustContext,
 } from '@earendil-works/pi-coding-agent'
 import { createDevBashToolDefinition } from '../../core/bash-tool.ts'
+import { filterLegacyVisualExtensions } from '../../core/legacy-visual-packages.ts'
 import { loadPiMcpInternals, loadPiProjectTrustResolver } from '../../core/pi-internals.ts'
 import type { PiApi } from '../../core/pi-runtime.ts'
 import type { LeadProgramStatus } from '../../core/program-status.ts'
@@ -611,7 +612,8 @@ const createRuntime = Effect.fnUntraced(function* (
         packageCommandOutput: 'capture',
         additionalExtensionPaths: [parts.terminalModule.answeringExtensionPath],
         appendSystemPrompt,
-        extensionsOverride: providerForwarder.record,
+        extensionsOverride: loaded =>
+          providerForwarder.record(filterLegacyVisualExtensions(loaded)),
         skillsOverride: base =>
           prioritizeSkills(
             {

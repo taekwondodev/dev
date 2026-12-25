@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as Effect from 'effect/Effect'
@@ -225,6 +225,12 @@ await claim(
       assert.ok(customFail.render().join('\n').includes(idA))
     } finally {
       setHushPresentation(false)
+      const registry = globalThis as typeof globalThis & Record<symbol, unknown>
+      delete registry[Symbol.for('dev:hush:assistant-layout:provider-alerts-only')]
+      delete registry[
+        Symbol.for('dev:hush:conversation-tool-shell-layout:agent-failures-red-spaced')
+      ]
+      delete registry[Symbol.for('dev:hush:dev-work-messages:agent-failures-red-spaced')]
     }
   }
 )
@@ -348,6 +354,83 @@ await claim(
       handlers.get('session_shutdown')?.({}, ctx)
       assert.equal(hushPresentationIsActive(), false)
     } finally {
+      setHushPresentation(false)
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+)
+
+await claim(
+  'hush degrades cleanly when Pi components are missing and logs non-ENOENT preference read failures',
+  () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dev-hush-degrade-'))
+    const stderrChunks: string[] = []
+    const originalWrite = process.stderr.write.bind(process.stderr)
+    const registry = globalThis as typeof globalThis & Record<symbol, unknown>
+    const patchSymbols = [
+      Symbol.for('dev:hush:assistant-layout:provider-alerts-only'),
+      Symbol.for('dev:hush:conversation-tool-shell-layout:agent-failures-red-spaced'),
+      Symbol.for('dev:hush:dev-work-messages:agent-failures-red-spaced'),
+    ]
+    const savedPatches = patchSymbols.map(symbol => [symbol, registry[symbol]] as const)
+    for (const symbol of patchSymbols) delete registry[symbol]
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      stderrChunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'))
+      return true
+    }) as typeof process.stderr.write
+    try {
+      assert.equal(loadHushPreference(dir), false)
+      assert.equal(stderrChunks.length, 0)
+
+      mkdirSync(join(dir, 'dev-hush'))
+      assert.equal(loadHushPreference(dir), false)
+      assert.ok(
+        stderrChunks.some(line => line.includes('dev-hush: could not read preference')),
+        'non-ENOENT preference read failure emits stderr diagnostic'
+      )
+
+      stderrChunks.length = 0
+      const handlers = new Map<string, (...args: unknown[]) => unknown>()
+      const fakePi = {
+        on: (name: string, handler: (...args: unknown[]) => unknown) => {
+          handlers.set(name, handler)
+        },
+        registerCommand: () => undefined,
+        registerShortcut: () => undefined,
+      } as unknown as ExtensionAPI
+      createHushExtension({
+        api: {
+          AssistantMessageComponent: undefined as never,
+          CustomMessageComponent: undefined as never,
+          ToolExecutionComponent: undefined as never,
+          getAgentDir: () => dir,
+        },
+        terminalModule: () => tui,
+      })(fakePi)
+
+      const ctx = {
+        mode: 'tui',
+        ui: {
+          theme,
+          setWidget: () => undefined,
+          setWorkingVisible: () => undefined,
+          setHiddenThinkingLabel: () => undefined,
+          onTerminalInput: () => () => undefined,
+          getEditorText: () => '',
+        },
+      } as unknown as ExtensionContext
+      handlers.get('session_start')?.({}, ctx)
+      assert.ok(stderrChunks.some(line => line.includes('collapsed-thinking')))
+      assert.ok(stderrChunks.some(line => line.includes('built-in-tool-shells')))
+      assert.ok(stderrChunks.some(line => line.includes('dev-work-messages')))
+      assert.ok(stderrChunks.some(line => line.includes('final-reply-background')))
+      handlers.get('session_shutdown')?.({}, ctx)
+    } finally {
+      process.stderr.write = originalWrite
+      for (const [symbol, value] of savedPatches) {
+        if (value === undefined) delete registry[symbol]
+        else registry[symbol] = value
+      }
       setHushPresentation(false)
       rmSync(dir, { recursive: true, force: true })
     }

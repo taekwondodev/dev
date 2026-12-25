@@ -838,6 +838,8 @@ globalThis.fetch = async (input, init) => {
         packages: [
           'npm:pi-claude-bridge',
           'git:github.com/taekwondodev/dev-footer',
+          'https://github.com/taekwondodev/dev-footer.git@main',
+          { source: 'https://github.com/taekwondodev/dev-hush.git@v1' },
           'git:github.com/taekwondodev/terminal-status-title',
         ],
       },
@@ -866,11 +868,12 @@ globalThis.fetch = async (input, init) => {
     readFileSync(piCalls, 'utf8'),
     [
       'remove git:github.com/taekwondodev/dev-footer',
+      'remove https://github.com/taekwondodev/dev-hush.git@v1',
       'remove git:github.com/taekwondodev/terminal-status-title',
       'update --all',
       '',
     ].join('\n'),
-    'dev update removes legacy visual extension packages before pi update --all'
+    'dev update normalizes and deduplicates legacy visual extension packages before pi update --all'
   )
   const updateCache = JSON.parse(
     readFileSync(join(checkout, '.dev', 'update-check.json'), 'utf8')

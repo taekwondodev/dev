@@ -14,6 +14,7 @@ import * as ChildProcess from 'effect/process/ChildProcess'
 import * as ChildProcessSpawner from 'effect/process/ChildProcessSpawner'
 import { buildDistBundle } from '../src/core/dist-bundle.ts'
 import { errorText } from '../src/core/error-text.ts'
+import { legacyVisualPackageRepo } from '../src/core/legacy-visual-packages.ts'
 import { buildNativeAddon } from './build-addon.ts'
 import { defaultDataHome, globalPiAgentDir, sessionDir } from '../src/launcher/preferences.ts'
 import { acquireMaintenance } from '../src/workspace/runtime-coordination.ts'
@@ -162,13 +163,6 @@ const runPostMergeUpdate = Effect.fnUntraced(
   Effect.mapError(cause => failed('Dev updated, but post-merge steps failed', cause))
 )
 
-const LEGACY_VISUAL_PACKAGES = new Set([
-  'git:github.com/taekwondodev/dev-footer',
-  'git:github.com/taekwondodev/dev-header',
-  'git:github.com/taekwondodev/dev-hush',
-  'git:github.com/taekwondodev/terminal-status-title',
-])
-
 const packageSource = (entry: unknown): string | undefined => {
   if (typeof entry === 'string') return entry
   if (typeof entry === 'object' && entry !== null && 'source' in entry) {
@@ -200,9 +194,15 @@ const installedLegacyVisualPackages = Effect.fnUntraced(function* () {
   const { packages } = value as { readonly packages?: unknown }
   if (!Array.isArray(packages)) return [] as readonly string[]
   const found: string[] = []
+  const seenRepos = new Set<string>()
   for (const entry of packages) {
     const source = packageSource(entry)
-    if (source !== undefined && LEGACY_VISUAL_PACKAGES.has(source)) found.push(source)
+    if (source === undefined) continue
+    const repo = legacyVisualPackageRepo(source)
+    if (repo !== undefined && !seenRepos.has(repo)) {
+      seenRepos.add(repo)
+      found.push(source)
+    }
   }
   return found
 })

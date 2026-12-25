@@ -56,6 +56,8 @@ export const createHushExtension =
     let finalReplyTheme: (() => Theme) | undefined
     let adaptersInstalled = false
     let removeTerminalInputHandler: (() => void) | undefined
+    let exportResetTimer: ReturnType<typeof setTimeout> | undefined
+    let sessionShutDown = false
     let agentRunActive = false
     let workingSceneShown = false
     let workingSceneAnimation: HushWorkingSceneAnimation | undefined
@@ -105,6 +107,11 @@ export const createHushExtension =
       }
       const tui = terminalModule()
       if (tui !== undefined) ensureAdapters(tui)
+      sessionShutDown = false
+      if (exportResetTimer !== undefined) {
+        clearTimeout(exportResetTimer)
+        exportResetTimer = undefined
+      }
       finalReplyTheme = () => ctx.ui.theme
       setHushPresentation(loadHushPreference(api.getAgentDir()))
       setHushStockExportRendering(false)
@@ -125,9 +132,11 @@ export const createHushExtension =
         if (input !== '/share' && input !== '/export' && !input.startsWith('/export ')) return
 
         setHushStockExportRendering(true)
-        setTimeout(() => {
+        if (exportResetTimer !== undefined) clearTimeout(exportResetTimer)
+        exportResetTimer = setTimeout(() => {
+          exportResetTimer = undefined
           setHushStockExportRendering(false)
-          redrawTranscript(ctx.ui)
+          if (!sessionShutDown) redrawTranscript(ctx.ui)
         }, 0)
       })
     })
@@ -145,6 +154,11 @@ export const createHushExtension =
     })
 
     pi.on('session_shutdown', (_event, ctx) => {
+      sessionShutDown = true
+      if (exportResetTimer !== undefined) {
+        clearTimeout(exportResetTimer)
+        exportResetTimer = undefined
+      }
       finalReplyTheme = undefined
       setHushPresentation(false)
       setHushStockExportRendering(false)

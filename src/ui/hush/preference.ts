@@ -9,15 +9,12 @@ export const hushPreferencePath = (agentDir: string): string =>
   join(agentDir, HUSH_PREFERENCE_FILE_NAME)
 
 export const loadHushPreference = (agentDir: string): boolean => {
+  const path = hushPreferencePath(agentDir)
   try {
-    return readFileSync(hushPreferencePath(agentDir), 'utf8').trim() === 'on'
+    return readFileSync(path, 'utf8').trim() === 'on'
   } catch (cause) {
-    if (
-      hasErrorCode(cause, 'ENOENT') ||
-      hasErrorCode(cause, 'EACCES') ||
-      hasErrorCode(cause, 'EISDIR')
-    )
-      return false
+    if (hasErrorCode(cause, 'ENOENT')) return false
+    process.stderr.write(`dev-hush: could not read preference ${path}: ${errorText(cause)}\n`)
     return false
   }
 }
