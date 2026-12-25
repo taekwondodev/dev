@@ -1,0 +1,8 @@
+Third-party notices
+
+Parts of `src/ui/hush/` (conversation presentation toggle, assistant/tool-row
+layout adapters, and working-scene widget lifecycle) are adapted from the
+Firstmate project's Calm implementation:
+
+Copyright (c) 2026 Kun Chen
+Licensed under the MIT License.
