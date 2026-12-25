@@ -368,7 +368,7 @@ const makeLazyChildWebReader = Effect.fnUntraced(function* (options: {
                     Effect.suspend(() => {
                       browserUsed = true
                       return Effect.flatMap(browserRenderer, active =>
-                        active.render(url, maxHtmlChars)
+                        active.render(url, maxHtmlChars, { authenticated: false })
                       )
                     }),
                   endSession: Effect.suspend(() =>
@@ -378,7 +378,8 @@ const makeLazyChildWebReader = Effect.fnUntraced(function* (options: {
                   ),
                 }
               : {
-                  render: (url, maxHtmlChars) => shared.render(url, maxHtmlChars),
+                  render: (url, maxHtmlChars) =>
+                    shared.render(url, maxHtmlChars, { authenticated: false }),
                   endSession: Effect.void,
                 },
           ...(options.fetch === undefined ? {} : { fetch: options.fetch }),

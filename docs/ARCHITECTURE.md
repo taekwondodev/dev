@@ -26,7 +26,7 @@ Dev serves one person on one macOS account working on code, UI prototypes, techn
 
 A workflow verifies the artifact; the work controller observes execution; the workspace authority decides admission and release from recorded and observed facts. These responsibilities do not substitute for one another.
 
-Each dev session shares one in-process headless Chrome renderer across the lead and its children, launched on demand using an APFS CoW copy of the signed-in Chrome profile (`<data-home>/browser/user-data`, falling back to an ephemeral CoW copy when another dev process holds `profile.lock`).
+Each dev session shares one in-process clean ephemeral headless Chrome renderer across the lead and its children (`<data-home>/browser/clean-*`, with a per-page incognito browser context), and launches a separate signed-in Chrome renderer (`<data-home>/browser/user-data`, falling back to an ephemeral CoW copy when another dev process holds `profile.lock`) only on approved `render: "authenticated"` reads in the lead.
 
 ## Decision records
 

@@ -1,8 +1,18 @@
-import type { ExtensionAPI, ToolDefinition } from '@earendil-works/pi-coding-agent'
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+  ToolDefinition,
+} from '@earendil-works/pi-coding-agent'
 import * as Effect from 'effect/Effect'
 import type * as JsonSchema from 'effect/JsonSchema'
 import * as Schema from 'effect/Schema'
 import { READ_URL_TOOL } from '../core/integrated-tools.ts'
+import {
+  canonicalAuthTarget,
+  makeAuthenticatedHostStore,
+  type AuthenticatedHostStore,
+} from './authenticated-hosts.ts'
+import { normalizedHost } from './network.ts'
 import {
   DocumentLink,
   RetrievalMethod,
@@ -10,9 +20,14 @@ import {
   type DocumentSlice,
   type PageLink,
 } from './documents.ts'
-import type { ReadOutcome, WebReader } from './reader.ts'
+import type {
+  AuthenticatedDecision,
+  AuthorizeAuthenticatedRead,
+  ReadOutcome,
+  WebReader,
+} from './reader.ts'
 
-const RenderModeSchema = Schema.Literals(['auto', 'browser'])
+const RenderModeSchema = Schema.Literals(['auto', 'browser', 'authenticated'])
 
 const InputSchema = Schema.Struct({
   url: Schema.optionalKey(Schema.String),
@@ -27,7 +42,7 @@ const inputDescriptions: { readonly [Field in keyof ReadUrlInput]-?: string } = 
   continuation: 'Token from a prior result. Read more of the same saved text without refetching.',
   maxChars: 'Chars per part (default 16000; 1000–120000).',
   render:
-    'auto (default): try HTTP first and escalate to Chrome if needed. browser: open directly in your signed-in Chrome (use for JS apps, X, or login walls).',
+    'auto (default): try HTTP first and escalate to a clean unauthenticated Chrome if needed. browser: open directly in a clean unauthenticated Chrome for JS apps. authenticated: open in your signed-in Chrome profile (main conversation only; asks approval for unapproved hosts; use only for login walls such as X).',
 }
 
 const describe = (
@@ -186,19 +201,80 @@ export const toText = (outcome: ReadOutcome, result: ReadUrlResult): string => {
 const decodeInput = Schema.decodeUnknownEffect(InputSchema)
 
 export const READ_URL_DESCRIPTION =
-  'Read a web page and return text with sources. Tries HTTP/Markdown first and escalates to your signed-in Chrome when needed; pass render: "browser" to open directly in Chrome for JS apps, X, or login walls. Pass continuation to read more saved text in this conversation without refetching. Public http(s) only; localhost, private IP literals, URLs with credentials and unsafe redirects are blocked.'
+  'Read a web page and return text with sources. Tries HTTP/Markdown first and escalates to a clean unauthenticated Chrome when needed; pass render: "browser" for JS apps in clean Chrome, or render: "authenticated" in the main conversation for login walls such as X (prompts once for unapproved hosts). Pass continuation to read more saved text in this conversation without refetching. Public http(s) only; localhost, private addresses, URLs with credentials and unsafe redirects are blocked.'
 
-const makeReadUrlTool = (reader: WebReader): ToolDefinition => ({
+export interface WebExtensionOptions {
+  readonly dataHome?: string
+  readonly authenticatedHosts?: AuthenticatedHostStore
+}
+
+const makePromptAuthorizer =
+  (store: AuthenticatedHostStore, context: ExtensionContext): AuthorizeAuthenticatedRead =>
+  url =>
+    Effect.suspend(() => {
+      const existing = store.approvedTargetFor(url)
+      if (existing !== undefined)
+        return Effect.succeed({ kind: 'allow' as const, approvedHost: existing })
+      const host = normalizedHost(url.hostname)
+      const target = canonicalAuthTarget(url)
+      if (!context.hasUI)
+        return Effect.succeed({
+          kind: 'deny' as const,
+          reason: `Authenticated browser read for ${host} requires interactive approval in the main conversation.`,
+        })
+      const allowOnce = 'Allow once'
+      const allowSession = `Allow ${host} for this session`
+      const allowAlways = `Always allow ${host}`
+      const deny = 'Deny'
+      return Effect.tryPromise({
+        try: () =>
+          context.ui.select(
+            `Allow read_url to use your signed-in Chrome profile for ${host}? (${url.href})`,
+            [allowOnce, allowSession, allowAlways, deny]
+          ),
+        catch: () => undefined,
+      }).pipe(
+        Effect.orElseSucceed(() => undefined),
+        Effect.flatMap((choice): Effect.Effect<AuthenticatedDecision> => {
+          if (choice === allowOnce) return Effect.succeed({ kind: 'allow', approvedHost: target })
+          if (choice === allowSession)
+            return Effect.succeed({
+              kind: 'allow',
+              approvedHost: store.approveForSession(url),
+            })
+          if (choice === allowAlways)
+            return store.approveAlways(url).pipe(
+              Effect.map((approvedHost): AuthenticatedDecision => ({
+                kind: 'allow',
+                approvedHost,
+              })),
+              Effect.catchTag('AuthenticatedHostStoreError', error =>
+                Effect.succeed<AuthenticatedDecision>({ kind: 'deny', reason: error.message })
+              )
+            )
+          return Effect.succeed({
+            kind: 'deny',
+            reason: `Authenticated browser read refused for ${host}.`,
+          })
+        })
+      )
+    })
+
+const makeReadUrlTool = (
+  reader: WebReader,
+  store: AuthenticatedHostStore | undefined
+): ToolDefinition => ({
   name: READ_URL_TOOL,
   label: 'Read URL',
   description: READ_URL_DESCRIPTION,
   parameters: readUrlParameters,
   outputSchema: readUrlOutputSchema,
   annotations: { readOnlyHint: true, openWorldHint: true },
-  async execute(_toolCallId, input, signal) {
+  async execute(_toolCallId, input, signal, _onUpdate, context) {
+    const authorizer = store === undefined ? undefined : makePromptAuthorizer(store, context)
     const outcome = await Effect.runPromise(
       decodeInput(input, { onExcessProperty: 'error' }).pipe(
-        Effect.flatMap(decoded => reader.read(decoded, signal)),
+        Effect.flatMap(decoded => reader.read(decoded, signal, authorizer)),
         Effect.catch(error =>
           Effect.succeed<ReadOutcome>({
             kind: 'failed',
@@ -219,14 +295,20 @@ const makeReadUrlTool = (reader: WebReader): ToolDefinition => ({
 })
 
 export const createWebExtension = (
-  reader: WebReader
-): { readonly factory: (api: ExtensionAPI) => void } => ({
-  factory(api) {
-    api.registerTool(makeReadUrlTool(reader))
-    api.on('session_shutdown', event =>
-      Effect.runPromise(
-        reader.endSession(`The conversation ended (${event.reason}). Read the URL again.`)
+  reader: WebReader,
+  options?: WebExtensionOptions
+): { readonly factory: (api: ExtensionAPI) => void } => {
+  const store =
+    options?.authenticatedHosts ??
+    (options?.dataHome === undefined ? undefined : makeAuthenticatedHostStore(options.dataHome))
+  return {
+    factory(api) {
+      api.registerTool(makeReadUrlTool(reader, store))
+      api.on('session_shutdown', event =>
+        Effect.runPromise(
+          reader.endSession(`The conversation ended (${event.reason}). Read the URL again.`)
+        )
       )
-    )
-  },
-})
+    },
+  }
+}

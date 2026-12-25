@@ -9,7 +9,7 @@ Dev runs these as your own code, without review or isolation:
 - Pi and everything installed into it: extensions, packages, skills, prompts, themes, and MCP servers configured in `~/.pi/agent/mcp.json`.
 - `.pi/` extensions and `.pi/mcp.json` of any folder you trust in Pi. Trusted extensions run before dev's workspace checks, and stdio MCP servers run as external programs outside workspace write checks, so trust only folders whose code you would run yourself.
 - Your profiles, `~/.agents/skills`, and the `AGENTS.md` and skills of every repository dev works in. They steer the agent, and a malicious one can make it do anything your tools allow.
-- Dev's own code, its native addon, and Google Chrome, which `read_url` drives with a copy of your signed-in profile ([Read URL security](docs/web-read-security.md)).
+- Dev's own code, its native addon, and Google Chrome, which `read_url` drives with a clean ephemeral profile by default and with a copy of your signed-in profile only on approved `render: "authenticated"` reads in the main conversation ([Read URL security](docs/web-read-security.md)).
 
 ## What to watch for
 

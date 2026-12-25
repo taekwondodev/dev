@@ -29,11 +29,27 @@ import { assertCopyReleased, makeChromeSource, makeFixtureFetch } from './chrome
 import { CHROME_EXECUTABLES, findChrome, makeBrowserProfileOwner } from '../../src/web/profile.ts'
 import { makeSessionRenderer } from '../../src/web/session-renderer.ts'
 import { BrowserError, makeRenderHost, type CdpClient } from '../../src/web/browser.ts'
-import { makeWebReader, type ReadOutcome, type WebReader } from '../../src/web/reader.ts'
-import { fetchPublic, isPublicAddress, validateUrl } from '../../src/web/network.ts'
+import {
+  makeWebReader,
+  type AuthorizeAuthenticatedRead,
+  type ReadOutcome,
+  type WebReader,
+} from '../../src/web/reader.ts'
+import {
+  fetchPublic,
+  isPublicAddress,
+  isPublicHostname,
+  performPinnedRequest,
+  validateUrl,
+} from '../../src/web/network.ts'
+import {
+  canonicalAuthTarget,
+  hostMatchesApproved,
+  makeAuthenticatedHostStore,
+} from '../../src/web/authenticated-hosts.ts'
 import { sliceDocument } from '../../src/web/documents.ts'
 import { extractMarkdown, extractText, type Extracted } from '../../src/web/extract.ts'
-import { toResult, toText } from '../../src/web/extension.ts'
+import { createWebExtension, toResult, toText } from '../../src/web/extension.ts'
 
 const fixture = realpathSync(mkdtempSync(join(tmpdir(), 'dev-web-read-')))
 const dataHome = join(fixture, 'data')
@@ -47,6 +63,7 @@ interface Seen {
   readonly headers: IncomingMessage['headers']
 }
 const seen: Seen[] = []
+const wsUpgrades: string[] = []
 const hanging: ServerResponse[] = []
 let inFlight = 0
 let maxInFlight = 0
@@ -151,6 +168,7 @@ for (const [label, fn] of [
   ['ws', () => new WebSocket('ws://app.fixture.invalid:${port}/ws')],
   ['wt', () => new WebTransport('https://app.fixture.invalid:${port}/wt')],
   ['rtc', () => new RTCPeerConnection()],
+  ['worker', () => new Worker(URL.createObjectURL(new Blob(["new WebSocket('ws://127.0.0.1:${port}/ws-worker')"], { type: 'application/javascript' })))],
   ['sw', () => new SharedWorker('/sw.js')],
 ]) {
   try { fn(); out.push(label + ': opened'); } catch (e) { out.push(label + ': refused ' + e.name); }
@@ -159,6 +177,93 @@ out.push('serviceWorker: ' + (navigator.serviceWorker === undefined ? 'absent' :
 document.getElementById('root').textContent = out.join('\\n') + '\\n' + 'Channel verification body. '.repeat(12);
 </script></body></html>`
       )
+    case '/iso-write.html':
+      return reply(
+        200,
+        'text/html',
+        `<!doctype html><html><head><title>Isolation Write</title></head><body><main id="root">loading</main><script>
+document.cookie = 'isolated_marker=FROM_PAGE_A; path=/';
+localStorage.setItem('isolated_ls', 'FROM_PAGE_A');
+document.getElementById('root').innerHTML = '<h1>Isolated Write</h1><p>' + 'Page A wrote cookie and localStorage. '.repeat(12) + '</p>';
+</script></body></html>`
+      )
+    case '/iso-read.html':
+      return reply(
+        200,
+        'text/html',
+        `<!doctype html><html><head><title>Isolation Read</title></head><body><main id="root">loading</main><script>
+document.getElementById('root').innerHTML = '<h1>Isolated Read</h1><p>COOKIE=' + (document.cookie || 'EMPTY') + ' LS=' + (localStorage.getItem('isolated_ls') || 'EMPTY') + ' ' + 'Page B checked storage. '.repeat(12) + '</p>';
+</script></body></html>`
+      )
+    case '/auth-bounce-other':
+      return reply(302, 'text/plain', 'bounce', {
+        location: `http://other.fixture.invalid:${port}/account`,
+      })
+    case '/auth-js-bounce.html':
+      return reply(
+        200,
+        'text/html',
+        `<!doctype html><html><head><title>JS Bounce</title></head><body><main id="root">loading</main><script>
+window.addEventListener('load', () => {
+  setTimeout(() => { location.href = 'http://other.fixture.invalid:${port}/account'; }, 30);
+});
+</script></body></html>`
+      )
+    case '/oopif-parent.html':
+      return reply(
+        200,
+        'text/html',
+        `<!doctype html><html><head><title>OOPIF Parent</title></head><body><main><h1>OOPIF Parent</h1><p>${'Parent page text. '.repeat(20)}</p></main><iframe src="http://other.fixture.invalid:${port}/oopif-child.html"></iframe></body></html>`
+      )
+    case '/oopif-204-parent.html':
+      return reply(
+        200,
+        'text/html',
+        `<!doctype html><html><head><title>OOPIF 204 Parent</title></head><body><main id="root">loading</main><script>
+window.addEventListener('load', () => {
+  location.href = 'http://other.fixture.invalid:${port}/no-content-204';
+  setTimeout(() => {
+    const f = document.createElement('iframe');
+    f.src = 'http://other.fixture.invalid:${port}/oopif-child.html';
+    document.body.append(f);
+    setTimeout(() => {
+      document.getElementById('root').innerHTML = '<h1>OOPIF 204 Parent</h1><p>' + 'Parent survived 204. '.repeat(20) + '</p>';
+    }, 150);
+  }, 80);
+});
+</script></body></html>`
+      )
+    case '/no-content-204':
+      return reply(204, 'text/plain', '')
+    case '/oopif-child.html':
+      return reply(
+        200,
+        'text/html',
+        `<!doctype html><html><body><script>try { new WebSocket('ws://127.0.0.1:${port}/ws-oopif'); } catch {}</script></body></html>`
+      )
+    case '/abrupt-plain': {
+      response.writeHead(200, { 'content-type': 'text/plain', 'content-length': '200' })
+      response.write('partial-body')
+      setTimeout(() => response.socket?.destroy(), 10)
+      return
+    }
+    case '/abrupt-gzip': {
+      const gz = gzipSync('compressed payload '.repeat(50))
+      response.writeHead(200, {
+        'content-type': 'text/plain',
+        'content-encoding': 'gzip',
+        'content-length': String(gz.byteLength),
+      })
+      response.write(gz.subarray(0, Math.floor(gz.byteLength / 2)))
+      setTimeout(() => response.socket?.destroy(), 10)
+      return
+    }
+    case '/corrupt-gzip':
+      return reply(200, 'text/plain', Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0xff, 0xff, 0xff]), {
+        'content-encoding': 'gzip',
+      })
+    case '/echo-host':
+      return reply(200, 'text/plain', `HOST=${request.headers.host ?? ''}`)
     case '/images-and-waves.html':
       return reply(
         200,
@@ -277,6 +382,11 @@ document.getElementById('root').textContent = out.join('\\n') + '\\n' + 'Channel
       return reply(404, 'text/plain', 'not found')
   }
 })
+server.on('upgrade', (request, socket) => {
+  wsUpgrades.push(request.url ?? '')
+  socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
+  socket.destroy()
+})
 await new Promise<void>(resolve => {
   server.listen(0, '127.0.0.1', () => resolve())
 })
@@ -298,6 +408,9 @@ const profileOptions = {
   sourceUserData,
   chromeExecutables: CHROME_EXECUTABLES,
 }
+const allowAllAuthenticated: AuthorizeAuthenticatedRead = url =>
+  Effect.succeed({ kind: 'allow', approvedHost: canonicalAuthTarget(url) })
+
 const readerScope = Scope.makeUnsafe()
 const openReader = (
   overrides: Partial<Parameters<typeof makeWebReader>[0]> = {},
@@ -310,6 +423,8 @@ const openReader = (
           dataHome,
           profile: profileOptions,
           chromeArguments: ['--host-resolver-rules=MAP *.fixture.invalid 127.0.0.1'],
+          resolveHost: async host =>
+            host.endsWith('.fixture.invalid') ? true : isPublicHostname(host),
           browserIdle: Duration.seconds(30),
         }),
         renderer =>
@@ -321,6 +436,7 @@ const openReader = (
               maxRedirects: 3,
               timeout: Duration.seconds(20),
             },
+            authorizeAuthenticated: allowAllAuthenticated,
             ...overrides,
           })
       )
@@ -982,7 +1098,10 @@ try {
       const { rendered, scriptlessEvalDelta } = await Effect.runPromise(
         Effect.scoped(
           Effect.gen(function* () {
-            const host = yield* makeRenderHost({ cdp, pid: 1 })
+            const host = yield* makeRenderHost(
+              { cdp, pid: 1 },
+              { resolveHost: async hostName => hostName === 'fast.example.com' }
+            )
             const first = yield* host.render('https://fast.example.com/index', {
               timeout: Duration.seconds(2),
               maxHtmlChars: 1000,
@@ -1029,12 +1148,477 @@ try {
               : '',
         })),
         [
-          { method: 'Fetch.continueRequest', requestId: 'req-doc-t-1' },
           { method: 'Fetch.failRequest', requestId: 'req-img-t-1' },
           { method: 'Fetch.failRequest', requestId: 'req-priv-t-1' },
           { method: 'Fetch.continueRequest', requestId: 'req-blob-t-1' },
+          { method: 'Fetch.continueRequest', requestId: 'req-doc-t-1' },
         ]
       )
+    }
+  )
+
+  await claim(
+    'fetchPublic blocks hosts whose DNS resolves to private addresses (single, mixed, or redirect) and performPinnedRequest connects via the pinned IP, handles compression/capping, and fails on abrupt disconnects or abort',
+    async () => {
+      const privateDns = await Effect.runPromiseExit(
+        fetchPublic(`http://rebind.example.invalid:${port}/doc.md`, {
+          fetch: fixtureFetch,
+          lookup: async () => [{ address: '127.0.0.1', family: 4 }],
+        })
+      )
+      assert.ok(Exit.isFailure(privateDns))
+      assert.match(String(Cause.squash(privateDns.cause)), /Non-public address refused after DNS/)
+
+      const mixedDns = await Effect.runPromiseExit(
+        fetchPublic(`http://mixed.example.invalid:${port}/doc.md`, {
+          fetch: fixtureFetch,
+          lookup: async () => [
+            { address: '93.184.216.34', family: 4 },
+            { address: '::1', family: 6 },
+          ],
+        })
+      )
+      assert.ok(Exit.isFailure(mixedDns))
+      assert.match(String(Cause.squash(mixedDns.cause)), /Non-public address refused after DNS/)
+
+      const redirectPrivateDns = await Effect.runPromiseExit(
+        fetchPublic(`http://app.fixture.invalid:${port}/auth-bounce-other`, {
+          fetch: fixtureFetch,
+          lookup: async host =>
+            host === 'other.fixture.invalid'
+              ? [{ address: '10.0.0.5', family: 4 }]
+              : [{ address: '93.184.216.34', family: 4 }],
+        })
+      )
+      assert.ok(Exit.isFailure(redirectPrivateDns))
+      assert.match(
+        String(Cause.squash(redirectPrivateDns.cause)),
+        /Non-public address refused after DNS/
+      )
+
+      const loopback = [{ address: '127.0.0.1', family: 4 }] as const
+      const pinned = await Effect.runPromise(
+        performPinnedRequest(
+          new URL(`http://pinned.unresolvable.invalid:${port}/echo-host`),
+          loopback,
+          16 * 1024,
+          undefined
+        )
+      )
+      assert.equal(pinned.status, 200)
+      assert.equal(pinned.truncated, false)
+      assert.equal(
+        new TextDecoder().decode(pinned.body),
+        `HOST=pinned.unresolvable.invalid:${port}`,
+        'pinned transport connected to 127.0.0.1 while preserving Host header'
+      )
+
+      const brotli = await Effect.runPromise(
+        performPinnedRequest(
+          new URL(`http://pinned.unresolvable.invalid:${port}/compressed.br`),
+          loopback,
+          16 * 1024,
+          undefined
+        )
+      )
+      assert.match(new TextDecoder().decode(brotli.body), /Decoded from Brotli/)
+
+      const zipbomb = await Effect.runPromise(
+        performPinnedRequest(
+          new URL(`http://pinned.unresolvable.invalid:${port}/zipbomb.gz`),
+          loopback,
+          4096,
+          undefined
+        )
+      )
+      assert.equal(zipbomb.truncated, true)
+      assert.equal(zipbomb.body.byteLength, 4096)
+
+      const corruptGzip = await Effect.runPromiseExit(
+        performPinnedRequest(
+          new URL(`http://pinned.unresolvable.invalid:${port}/corrupt-gzip`),
+          loopback,
+          16 * 1024,
+          undefined
+        )
+      )
+      assert.ok(Exit.isFailure(corruptGzip), 'corrupt gzip stream fails')
+
+      const abruptPlain = await Effect.runPromiseExit(
+        performPinnedRequest(
+          new URL(`http://pinned.unresolvable.invalid:${port}/abrupt-plain`),
+          loopback,
+          16 * 1024,
+          undefined
+        )
+      )
+      assert.ok(
+        Exit.isFailure(abruptPlain),
+        'abrupt uncompressed disconnect fails instead of resolving partial bytes as complete'
+      )
+
+      const abruptGzip = await Effect.runPromiseExit(
+        performPinnedRequest(
+          new URL(`http://pinned.unresolvable.invalid:${port}/abrupt-gzip`),
+          loopback,
+          16 * 1024,
+          undefined
+        )
+      )
+      assert.ok(
+        Exit.isFailure(abruptGzip),
+        'abrupt compressed disconnect fails promptly instead of hanging'
+      )
+
+      const abortController = new AbortController()
+      setTimeout(() => abortController.abort(), 30)
+      const aborted = await Effect.runPromiseExit(
+        performPinnedRequest(
+          new URL(`http://pinned.unresolvable.invalid:${port}/slow-doc.md`),
+          loopback,
+          16 * 1024,
+          abortController.signal
+        )
+      )
+      assert.ok(Exit.isFailure(aborted))
+      assert.match(String(Cause.squash(aborted.cause)), /cancelled/)
+    }
+  )
+
+  await claim(
+    'render host fails closed on unowned requests, blocks private-DNS subrequests, and hits its per-render DNS cache after resolution',
+    async () => {
+      const posted: { method: string; requestId: string }[] = []
+      const lookedUp: string[] = []
+      const closed = await Effect.runPromise(Deferred.make<void, BrowserError>())
+      let listener:
+        | ((event: {
+            readonly method: string
+            readonly sessionId: string | undefined
+            readonly params: unknown
+          }) => void)
+        | undefined
+      let releaseFirstDns: (() => void) | undefined
+      const firstDnsSettled = new Promise<void>(resolve => {
+        releaseFirstDns = resolve
+      })
+      const cdp: CdpClient = {
+        closed,
+        subscribe: fn => {
+          listener = fn
+          return () => {
+            listener = undefined
+          }
+        },
+        post: (method, params = {}) => {
+          const requestId =
+            typeof params === 'object' && params !== null && 'requestId' in params
+              ? String(params.requestId)
+              : ''
+          posted.push({ method, requestId })
+          if (requestId === 'req-ok-1') releaseFirstDns?.()
+        },
+        send: (method, params = {}, sessionId) => {
+          if (method === 'Target.createTarget') return Effect.succeed({ targetId: 't-dns' })
+          if (method === 'Target.attachToTarget') return Effect.succeed({ sessionId: 's-dns' })
+          if (method === 'Page.navigate') {
+            queueMicrotask(() => {
+              listener?.({
+                method: 'Fetch.requestPaused',
+                sessionId,
+                params: {
+                  requestId: 'req-unowned-frame',
+                  frameId: 'unknown-oopif-frame',
+                  resourceType: 'Document',
+                  request: { url: 'https://unapproved.example.org/secret' },
+                },
+              })
+              listener?.({
+                method: 'Fetch.requestPaused',
+                sessionId,
+                params: {
+                  requestId: 'req-missing-frame',
+                  resourceType: 'Document',
+                  request: { url: 'https://unapproved.example.org/secret2' },
+                },
+              })
+              listener?.({
+                method: 'Fetch.requestPaused',
+                sessionId,
+                params: {
+                  requestId: 'req-ok-1',
+                  frameId: 't-dns',
+                  resourceType: 'Document',
+                  request: { url: 'https://public.example.com/a' },
+                },
+              })
+              listener?.({
+                method: 'Fetch.requestPaused',
+                sessionId,
+                params: {
+                  requestId: 'req-ssrf',
+                  frameId: 't-dns',
+                  resourceType: 'Fetch',
+                  request: { url: 'http://127.0.0.1.nip.io/internal' },
+                },
+              })
+              void firstDnsSettled.then(() => {
+                listener?.({
+                  method: 'Fetch.requestPaused',
+                  sessionId,
+                  params: {
+                    requestId: 'req-ok-2',
+                    frameId: 't-dns',
+                    resourceType: 'Script',
+                    request: { url: 'https://public.example.com/b.js' },
+                  },
+                })
+                listener?.({ method: 'Page.loadEventFired', sessionId, params: {} })
+              })
+            })
+            return Effect.succeed({})
+          }
+          if (method === 'Runtime.evaluate')
+            return Effect.succeed({
+              result: {
+                value: {
+                  url: 'https://public.example.com/a',
+                  title: 'DNS',
+                  html: `<html><body>${'ok '.repeat(100)}</body></html>`,
+                  truncated: false,
+                  textLength: 300,
+                  hasScripts: false,
+                },
+              },
+            })
+          if (method === 'Target.closeTarget')
+            queueMicrotask(() => {
+              listener?.({
+                method: 'Target.detachedFromTarget',
+                sessionId: undefined,
+                params: { sessionId: 's-dns' },
+              })
+            })
+          return Effect.void
+        },
+      }
+      const rendered = await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const host = yield* makeRenderHost(
+              { cdp, pid: 1 },
+              {
+                resolveHost: async hostName => {
+                  lookedUp.push(hostName)
+                  return hostName === 'public.example.com'
+                },
+              }
+            )
+            return yield* host.render('https://public.example.com/a', {
+              timeout: Duration.seconds(2),
+              maxHtmlChars: 1000,
+              allowedDocumentHost: 'https://public.example.com',
+              settleQuiet: Duration.millis(20),
+              settleMax: Duration.seconds(1),
+            })
+          })
+        )
+      )
+      assert.equal(rendered.blockedRequests, 1)
+      assert.deepEqual(lookedUp, ['public.example.com', '127.0.0.1.nip.io'])
+      assert.ok(
+        posted.some(
+          item => item.requestId === 'req-unowned-frame' && item.method === 'Fetch.failRequest'
+        ),
+        'unknown frameId fails closed'
+      )
+      assert.ok(
+        posted.some(
+          item => item.requestId === 'req-missing-frame' && item.method === 'Fetch.failRequest'
+        ),
+        'missing frameId fails closed'
+      )
+      assert.ok(
+        posted.some(
+          item => item.requestId === 'req-ok-1' && item.method === 'Fetch.continueRequest'
+        )
+      )
+      assert.ok(
+        posted.some(
+          item => item.requestId === 'req-ok-2' && item.method === 'Fetch.continueRequest'
+        ),
+        'post-resolution cache hit continued without re-calling resolveHost'
+      )
+      assert.ok(
+        posted.some(item => item.requestId === 'req-ssrf' && item.method === 'Fetch.failRequest')
+      )
+    }
+  )
+
+  await claim(
+    'authenticated host policy enforces exact scheme+host matching, interactive approval, 0600 persistence without clobbering corrupt files, and refuses delegated or non-UI callers',
+    async () => {
+      assert.equal(hostMatchesApproved('bank.co.uk', 'www.co.uk'), false)
+      assert.equal(hostMatchesApproved('victim.github.io', 'www.github.io'), false)
+      assert.equal(hostMatchesApproved('sub.example.org', 'example.org'), false)
+      assert.equal(hostMatchesApproved('x.com.', 'X.COM'), true)
+
+      const policyHome = join(fixture, 'auth-policy')
+      mkdirSync(policyHome, { mode: 0o700 })
+      const store = makeAuthenticatedHostStore(policyHome)
+      assert.equal(store.approvedTargetFor(new URL('https://x.com/')), undefined)
+
+      let prompts = 0
+      let nextChoice: string | undefined = 'Deny'
+      let renderedAuth = 0
+      const stubReader = await Effect.runPromise(
+        Scope.provide(readerScope)(
+          makeWebReader({
+            renderer: {
+              render: (url, _max, opts) => {
+                if (opts?.authenticated === true) renderedAuth += 1
+                return Effect.succeed({
+                  finalUrl: url,
+                  title: 'Authed',
+                  html: `<html><body><h1>Authed</h1><p>${'Body '.repeat(60)}</p></body></html>`,
+                  htmlTruncated: false,
+                  status: 200,
+                  blockedRequests: 0,
+                })
+              },
+              endSession: Effect.void,
+            },
+          })
+        )
+      )
+
+      const delegatedDenied = failureOf(
+        await read(stubReader, { url: 'https://x.com/user/status/1', render: 'authenticated' })
+      )
+      assert.match(delegatedDenied, /only available in the main conversation/)
+      assert.equal(renderedAuth, 0)
+
+      let registered:
+        | {
+            execute: (
+              ...args: unknown[]
+            ) => Promise<{ isError?: boolean; content: readonly { text: string }[] }>
+          }
+        | undefined
+      createWebExtension(stubReader, { dataHome: policyHome }).factory({
+        registerTool: (tool: unknown) => {
+          registered = tool as typeof registered
+        },
+        on: () => {},
+      } as never)
+      assert.ok(registered !== undefined)
+      const uiCtx = {
+        hasUI: true,
+        ui: {
+          select: async () => {
+            prompts += 1
+            return nextChoice
+          },
+        },
+      }
+      const noUiCtx = { hasUI: false, ui: { select: async () => 'Allow once' } }
+
+      const noUiRes = await registered.execute(
+        'call-no-ui',
+        { url: 'https://x.com/user/status/1', render: 'authenticated' },
+        undefined,
+        undefined,
+        noUiCtx
+      )
+      assert.equal(noUiRes.isError, true)
+      assert.match(noUiRes.content[0]?.text ?? '', /requires interactive approval/)
+
+      nextChoice = 'Deny'
+      const deniedRes = await registered.execute(
+        'call-deny',
+        { url: 'https://x.com/user/status/1', render: 'authenticated' },
+        undefined,
+        undefined,
+        uiCtx
+      )
+      assert.equal(deniedRes.isError, true)
+      assert.equal(prompts, 1)
+
+      nextChoice = 'Allow once'
+      const onceRes = await registered.execute(
+        'call-once',
+        { url: 'https://x.com/user/status/1', render: 'authenticated' },
+        undefined,
+        undefined,
+        uiCtx
+      )
+      assert.equal(onceRes.isError, undefined)
+      assert.equal(prompts, 2)
+      assert.equal(renderedAuth, 1)
+
+      nextChoice = 'Allow x.com for this session'
+      const sessRes = await registered.execute(
+        'call-sess',
+        { url: 'https://x.com/user/status/2', render: 'authenticated' },
+        undefined,
+        undefined,
+        uiCtx
+      )
+      assert.equal(sessRes.isError, undefined)
+      assert.equal(prompts, 3)
+
+      const sessReused = await registered.execute(
+        'call-sess-2',
+        { url: 'https://x.com/user/status/3', render: 'authenticated' },
+        undefined,
+        undefined,
+        uiCtx
+      )
+      assert.equal(sessReused.isError, undefined)
+      assert.equal(prompts, 3, 'session approval reuses exact scheme+host without re-prompting')
+
+      nextChoice = 'Deny'
+      const httpDowngrade = await registered.execute(
+        'call-downgrade',
+        { url: 'http://x.com/user/status/3', render: 'authenticated' },
+        undefined,
+        undefined,
+        uiCtx
+      )
+      assert.equal(httpDowngrade.isError, true, 'https approval does not authorize http downgrade')
+      assert.equal(prompts, 4)
+
+      nextChoice = 'Always allow example.org'
+      const alwaysRes = await registered.execute(
+        'call-always',
+        { url: 'https://example.org/private', render: 'authenticated' },
+        undefined,
+        undefined,
+        uiCtx
+      )
+      assert.equal(alwaysRes.isError, undefined)
+      assert.equal(prompts, 5)
+      assert.equal(lstatSync(store.filePath).mode & 0o777, 0o600)
+      assert.equal(lstatSync(join(policyHome, 'browser')).mode & 0o777, 0o700)
+      assert.deepEqual(JSON.parse(readFileSync(store.filePath, 'utf8')), {
+        hosts: ['https://example.org'],
+      })
+
+      const freshStore = makeAuthenticatedHostStore(policyHome)
+      assert.equal(
+        freshStore.approvedTargetFor(new URL('https://example.org/other')),
+        'https://example.org'
+      )
+      assert.equal(freshStore.approvedTargetFor(new URL('http://example.org/other')), undefined)
+      assert.equal(freshStore.approvedTargetFor(new URL('https://sub.example.org/')), undefined)
+      assert.equal(freshStore.approvedTargetFor(new URL('https://x.com/')), undefined)
+
+      writeFileSync(store.filePath, '{corrupt', { mode: 0o600 })
+      const corruptSave = await Effect.runPromiseExit(
+        freshStore.approveAlways(new URL('https://another.example.org/'))
+      )
+      assert.ok(Exit.isFailure(corruptSave), 'corrupt file refuses overwrite and surfaces error')
+      assert.equal(readFileSync(store.filePath, 'utf8'), '{corrupt')
     }
   )
 
@@ -1052,7 +1636,7 @@ try {
     )
   } else {
     await claim(
-      'a JavaScript-only page is rendered by the installed Chrome from a disposable profile copy: rendered text appears, non-public subrequests are blocked before connecting, and the source profile is unchanged',
+      'a JavaScript-only page is rendered by a clean ephemeral Chrome without copying the signed-in profile: rendered text appears, non-public subrequests are blocked before connecting, and the source profile is untouched',
       async () => {
         seen.length = 0
         const slice = renderedOf(await read(reader, { url: `${origin}/js.html` }))
@@ -1070,13 +1654,28 @@ try {
           slice.document.limitations.join('\n'),
           /Too little text without Chrome .*; Chrome loaded the page instead/
         )
+        assert.doesNotMatch(
+          slice.document.limitations.join('\n'),
+          /signed-in profile/,
+          'clean Chrome reads do not claim signed-in profile usage'
+        )
         assert.equal(sha(cookiesPath), sourceBefore, 'the source cookie database is byte-identical')
-        const state = JSON.parse(
-          readFileSync(join(dataHome, 'browser', 'copy-state.json'), 'utf8')
-        ) as { complete: boolean; source: string }
-        assert.equal(state.complete, true)
-        assert.equal(state.source, sourceUserData)
-        assert.ok(existsSync(join(dataHome, 'browser', 'user-data', 'Default', 'Cookies')))
+        assert.equal(
+          existsSync(join(dataHome, 'browser', 'copy-state.json')),
+          false,
+          'clean auto escalation did not copy the signed-in Chrome profile'
+        )
+      }
+    )
+
+    await claim(
+      'clean Chrome isolates cookies and localStorage per page render via disposable browser contexts',
+      async () => {
+        renderedOf(await read(reader, { url: `${origin}/iso-write.html`, render: 'browser' }))
+        const readBack = renderedOf(
+          await read(reader, { url: `${origin}/iso-read.html`, render: 'browser' })
+        )
+        assert.match(readBack.text, /COOKIE=EMPTY LS=EMPTY/)
       }
     )
 
@@ -1090,7 +1689,7 @@ try {
     )
 
     await claim(
-      'render: "browser" skips static HTTP fetch and opens directly in signed-in Chrome, even when the unauthenticated page has >200 chars of teaser copy',
+      'render: "browser" uses clean unauthenticated Chrome while render: "authenticated" opens the signed-in profile copy',
       async () => {
         seen.length = 0
         const autoSlice = documentOf(await read(reader, { url: `${origin}/teaser.html` }))
@@ -1102,11 +1701,85 @@ try {
         const browserSlice = renderedOf(
           await read(reader, { url: `${origin}/teaser.html`, render: 'browser' })
         )
-        assert.match(browserSlice.text, /FULL AUTHENTICATED POST/)
+        assert.match(browserSlice.text, /Sign in to view/)
+        assert.doesNotMatch(browserSlice.text, /FULL AUTHENTICATED POST/)
+
+        seen.length = 0
+        const authedSlice = renderedOf(
+          await read(reader, { url: `${origin}/teaser.html`, render: 'authenticated' })
+        )
+        assert.match(authedSlice.text, /FULL AUTHENTICATED POST/)
+        assert.match(
+          authedSlice.document.limitations.join('\n'),
+          /Chrome used a separate copy of your signed-in profile\. The site may have recorded the visit\./
+        )
         assert.equal(
           seen.filter(item => item.url === '/teaser.html').length,
           1,
-          'browser mode went straight to Chrome with a single request'
+          'authenticated mode went straight to Chrome with a single request'
+        )
+      }
+    )
+
+    await claim(
+      'authenticated mode refuses cross-site top-level HTTP and post-load JS redirects leaving the approved target',
+      async () => {
+        seen.length = 0
+        const refused = failureOf(
+          await read(reader, { url: `${origin}/auth-bounce-other`, render: 'authenticated' })
+        )
+        assert.match(refused, /Authenticated navigation to .*other\.fixture\.invalid.* was refused/)
+        assert.match(refused, /render: "authenticated"/)
+        assert.ok(
+          !seen.some(item => item.url === '/account' && item.headers.host?.startsWith('other.')),
+          'the cross-site redirect target never received a request'
+        )
+
+        seen.length = 0
+        const jsRefused = failureOf(
+          await read(reader, { url: `${origin}/auth-js-bounce.html`, render: 'authenticated' })
+        )
+        assert.match(
+          jsRefused,
+          /Authenticated navigation to .*other\.fixture\.invalid.* was refused/
+        )
+        assert.match(jsRefused, /render: "authenticated"/)
+        assert.ok(
+          !seen.some(item => item.url === '/account' && item.headers.host?.startsWith('other.')),
+          'the post-load JS cross-site redirect never received a request'
+        )
+      }
+    )
+
+    await claim(
+      'cross-origin iframes are blocked before fetching or spawning out-of-process frames that could open WebSockets, even after a non-committing 204 main-frame navigation',
+      async () => {
+        seen.length = 0
+        wsUpgrades.length = 0
+        const slice = renderedOf(
+          await read(reader, { url: `${origin}/oopif-parent.html`, render: 'browser' })
+        )
+        assert.match(slice.text, /OOPIF Parent/)
+        assert.ok(
+          !seen.some(item => item.url === '/oopif-child.html'),
+          'cross-origin iframe document never reached the server'
+        )
+        assert.deepEqual(wsUpgrades, [], 'no WebSocket opened from a cross-origin iframe')
+
+        seen.length = 0
+        wsUpgrades.length = 0
+        const slice204 = renderedOf(
+          await read(reader, { url: `${origin}/oopif-204-parent.html`, render: 'browser' })
+        )
+        assert.match(slice204.text, /OOPIF 204 Parent/)
+        assert.ok(
+          !seen.some(item => item.url === '/oopif-child.html'),
+          'cross-origin iframe document stayed blocked after 204 main-frame navigation'
+        )
+        assert.deepEqual(
+          wsUpgrades,
+          [],
+          'no WebSocket opened from cross-origin iframe after 204 navigation'
         )
       }
     )
@@ -1134,9 +1807,15 @@ try {
     )
 
     await claim(
-      'copied fixture cookies authenticate the rendered page, and a live copy refuses a second acquisition instead of being overwritten',
+      'copied fixture cookies authenticate render: "authenticated" pages (never render: "auto"), and a live copy refuses a second acquisition instead of being overwritten',
       async () => {
-        const slice = renderedOf(await read(reader, { url: `${origin}/account` }))
+        const cleanSlice = renderedOf(await read(reader, { url: `${origin}/account` }))
+        assert.match(cleanSlice.text, /ANONYMOUS VISITOR/)
+        assert.doesNotMatch(cleanSlice.text, /ACCOUNT MARKER/)
+
+        const slice = renderedOf(
+          await read(reader, { url: `${origin}/account`, render: 'authenticated' })
+        )
         assert.match(slice.text, /ACCOUNT MARKER ORIGINAL/)
         assert.ok(
           !JSON.stringify(toResult({ kind: 'document', slice })).includes(SECRET),
@@ -1159,30 +1838,35 @@ try {
     )
 
     await claim(
-      'a fresh browser launch refreshes authentication data from the source, and the copy is released once the browser settles',
+      'a fresh authenticated browser launch refreshes authentication data from the source, and the copy is released once the browser settles',
       async () => {
         await Effect.runPromise(reader.endSession('refresh test'))
         await assertCopyReleased(profileOptions, 'after endSession closed the browser')
         writeCookies(ROTATED)
-        const slice = renderedOf(await read(reader, { url: `${origin}/account` }))
+        const slice = renderedOf(
+          await read(reader, { url: `${origin}/account`, render: 'authenticated' })
+        )
         assert.match(slice.text, /ACCOUNT MARKER ROTATED/)
       }
     )
 
     await claim(
-      'a cookie database locked exclusively by Chrome fails the coherent snapshot with an actionable limitation on the static text, without launching',
+      'a cookie database locked exclusively by Chrome fails render: "authenticated" with an actionable error without launching, while clean render: "auto" still succeeds',
       async () => {
         await Effect.runPromise(reader.endSession('locked cookie test'))
         rmSync(join(dataHome, 'browser', 'copy-state.json'), { force: true })
         const holder = new DatabaseSync(cookiesPath)
         holder.exec('BEGIN EXCLUSIVE')
         try {
-          const slice = documentOf(await read(reader, { url: `${origin}/account` }))
-          assert.equal(slice.document.method, 'html')
-          assert.match(
-            slice.document.limitations.join('\n'),
-            /Chrome unavailable: Couldn't copy Chrome's cookie database\. Close Chrome or retry/
+          const authFailure = failureOf(
+            await read(reader, { url: `${origin}/account`, render: 'authenticated' })
           )
+          assert.match(
+            authFailure,
+            /Couldn't copy Chrome's cookie database\. Close Chrome or retry/
+          )
+          const cleanSlice = renderedOf(await read(reader, { url: `${origin}/account` }))
+          assert.match(cleanSlice.text, /ANONYMOUS VISITOR/)
         } finally {
           holder.exec('ROLLBACK')
           holder.close()
@@ -1198,18 +1882,25 @@ try {
     )
 
     await claim(
-      'rendered pages disable WebSocket, WebTransport, RTCPeerConnection, SharedWorker and navigator.serviceWorker before page scripts run',
+      'rendered pages disable WebSocket, WebTransport, RTCPeerConnection, Worker, SharedWorker and navigator.serviceWorker before page scripts run',
       async () => {
         seen.length = 0
+        wsUpgrades.length = 0
         const slice = renderedOf(await read(reader, { url: `${origin}/channels.html` }))
         assert.match(slice.text, /ws: refused SecurityError/)
         assert.match(slice.text, /wt: refused SecurityError/)
         assert.match(slice.text, /rtc: refused SecurityError/)
+        assert.match(slice.text, /worker: refused SecurityError/)
         assert.match(slice.text, /sw: refused SecurityError/)
         assert.match(slice.text, /serviceWorker: absent/)
         assert.ok(
           !seen.some(item => item.url === '/ws' || item.url === '/wt' || item.url === '/sw.js'),
           'no disabled channel reached the server'
+        )
+        assert.deepEqual(
+          wsUpgrades,
+          [],
+          'Blob Worker was blocked before any WebSocket handshake could reach the server'
         )
       }
     )
@@ -1250,19 +1941,25 @@ try {
 
     await claim('blob and anchor downloads triggered by a rendered page land nowhere', async () => {
       seen.length = 0
-      renderedOf(await read(reader, { url: `${origin}/blob-download.html` }))
+      renderedOf(
+        await read(reader, { url: `${origin}/blob-download.html`, render: 'authenticated' })
+      )
       assert.ok(
         seen.some(item => item.url === '/attachment'),
         'the anchor target was requested'
       )
       assert.deepEqual(readdirSync(source.downloads), [], 'nothing was downloaded')
+      renderedOf(await read(reader, { url: `${origin}/blob-download.html`, render: 'browser' }))
+      assert.deepEqual(readdirSync(source.downloads), [], 'nothing was downloaded in clean mode')
     })
 
     await claim(
       'a rendered page cannot save files: an attachment frame is fetched but nothing lands in the download directory of the copied preferences',
       async () => {
         seen.length = 0
-        const slice = renderedOf(await read(reader, { url: `${origin}/download.html` }))
+        const slice = renderedOf(
+          await read(reader, { url: `${origin}/download.html`, render: 'authenticated' })
+        )
         assert.match(slice.text, /Download page/)
         assert.ok(
           seen.some(item => item.url === '/attachment'),
@@ -1300,18 +1997,23 @@ try {
     )
 
     await claim(
-      'concurrent readers use an ephemeral APFS CoW copy when the primary lock is held, interrupt cleanly on endSession, and remove ephemeral copies on exit',
+      'concurrent authenticated readers use an ephemeral APFS CoW copy when the primary lock is held, interrupt cleanly on endSession, and remove ephemeral copies on exit',
       async () => {
+        const priorClean = new Set(
+          readdirSync(join(dataHome, 'browser')).filter(name => name.startsWith('clean-'))
+        )
         const ending = await openReader()
         const peer = await openReader()
-        const pending = read(ending, { url: `${origin}/hanging.html` })
+        const pending = read(ending, { url: `${origin}/hanging.html`, render: 'authenticated' })
         await waitUntil(
           'Chrome to request the hanging script',
           () => hanging.length,
           requests => requests > 0,
           { attempts: 200, intervalMs: 50 }
         )
-        const peerSlice = renderedOf(await read(peer, { url: `${origin}/account` }))
+        const peerSlice = renderedOf(
+          await read(peer, { url: `${origin}/account`, render: 'authenticated' })
+        )
         assert.match(peerSlice.text, /ACCOUNT MARKER ROTATED/)
         const started = Date.now()
         await Effect.runPromise(ending.endSession('shutdown test'))
@@ -1327,9 +2029,12 @@ try {
         )
         await Effect.runPromise(peer.endSession('peer done'))
         assert.deepEqual(
-          readdirSync(join(dataHome, 'browser')).filter(name => name.startsWith('ephemeral-')),
+          readdirSync(join(dataHome, 'browser')).filter(
+            name =>
+              name.startsWith('ephemeral-') || (name.startsWith('clean-') && !priorClean.has(name))
+          ),
           [],
-          'ephemeral profile copies were removed on session end'
+          'ephemeral and newly created clean profile directories were removed on session end'
         )
       }
     )
@@ -1357,16 +2062,13 @@ try {
     )
 
     await claim(
-      'a 403 static answer escalates to the browser once and returns its rendering, named as made with the authenticated profile copy',
+      'a 403 static answer escalates to clean Chrome once without using the signed-in profile copy',
       async () => {
         seen.length = 0
         const slice = renderedOf(await read(reader, { url: `${origin}/forbidden.html` }))
         assert.equal(slice.document.status, 403)
         assert.match(slice.text, /Forbidden/)
-        assert.match(
-          slice.document.limitations.join('\n'),
-          /Chrome used a separate copy of your signed-in profile\. The site may have recorded the visit\./
-        )
+        assert.doesNotMatch(slice.document.limitations.join('\n'), /signed-in profile/)
         assert.equal(
           seen.filter(item => item.url === '/forbidden.html').length,
           2,

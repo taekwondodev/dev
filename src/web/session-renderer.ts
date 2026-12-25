@@ -1,3 +1,6 @@
+import { randomUUID } from 'node:crypto'
+import { lstatSync, realpathSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
 import * as Clock from 'effect/Clock'
 import * as Deferred from 'effect/Deferred'
 import * as Duration from 'effect/Duration'
@@ -5,6 +8,8 @@ import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
 import * as Scope from 'effect/Scope'
 import * as Semaphore from 'effect/Semaphore'
+import { errorText } from '../core/error-text.ts'
+import { native as nativeAddon } from '../core/native.ts'
 import {
   BrowserError,
   launchChrome,
@@ -18,14 +23,26 @@ import {
 import { validateUrl } from './network.ts'
 import {
   BrowserProfileError,
+  browserProfilePaths,
+  findChrome,
   makeBrowserProfileOwner,
+  privateBrowserDirectory,
   type BrowserProfileOptions,
 } from './profile.ts'
 
 export type RenderFailure = BrowserError | BrowserProfileError
 
+export interface SessionRenderOptions {
+  readonly authenticated?: boolean
+  readonly allowedDocumentHost?: string
+}
+
 export interface SessionRenderer {
-  render(url: string, maxHtmlChars: number): Effect.Effect<RenderedPage, RenderFailure>
+  render(
+    url: string,
+    maxHtmlChars: number,
+    options?: SessionRenderOptions
+  ): Effect.Effect<RenderedPage, RenderFailure>
   readonly endSession: Effect.Effect<void>
 }
 
@@ -33,6 +50,7 @@ export interface SessionRendererOptions {
   readonly dataHome: string
   readonly profile?: BrowserProfileOptions
   readonly chromeArguments?: readonly string[]
+  readonly resolveHost?: (host: string) => Promise<boolean>
   readonly browserIdle?: Duration.Duration
   readonly renderBudget?: Duration.Duration
   readonly shutdownGrace?: Duration.Duration
@@ -42,6 +60,7 @@ export interface SessionRendererOptions {
 const ACTIVE_RENDERS = 4
 const RENDER_BUDGET = Duration.seconds(40)
 const BROWSER_IDLE = Duration.minutes(3)
+const CLEAN_PREFIX = 'clean-'
 
 interface ShutdownBox {
   current: BrowserShutdown | undefined
@@ -57,11 +76,72 @@ interface LiveChrome {
   idleTimer: ReturnType<typeof setTimeout> | undefined
 }
 
-export const makeSessionRenderer = Effect.fnUntraced(function* (
-  options: SessionRendererOptions
-): Effect.fn.Return<SessionRenderer, never, Scope.Scope> {
+interface AcquiredLaunch {
+  readonly executable: string
+  readonly userDataDir: string
+  readonly extraArguments: readonly string[]
+  readonly release: () => void
+}
+
+const removeDirectoryBelow = (root: string, target: string): void => {
+  try {
+    const info = lstatSync(target, { throwIfNoEntry: false })
+    if (info === undefined) return
+    if (info.isSymbolicLink()) {
+      rmSync(target, { force: true })
+      return
+    }
+    const realRoot = realpathSync.native(root)
+    const realTarget = realpathSync.native(target)
+    if (realTarget !== realRoot && realTarget.startsWith(`${realRoot}/`))
+      nativeAddon().removePathRecursive(realTarget)
+  } catch {}
+}
+
+const acquireCleanLaunch = (
+  dataHome: string,
+  chromeExecutables: readonly string[] | undefined
+): Effect.Effect<AcquiredLaunch, BrowserProfileError> =>
+  Effect.try({
+    try: () => {
+      const executable = findChrome(chromeExecutables)
+      if (executable === undefined)
+        throw new BrowserProfileError({
+          reason: 'chrome-missing',
+          message: 'Google Chrome is not installed in /Applications or ~/Applications.',
+        })
+      const paths = browserProfilePaths(dataHome)
+      privateBrowserDirectory(paths.root)
+      const userDataDir = join(paths.root, `${CLEAN_PREFIX}${randomUUID()}`)
+      privateBrowserDirectory(userDataDir)
+      let released = false
+      return {
+        executable,
+        userDataDir,
+        extraArguments: [],
+        release: () => {
+          if (released) return
+          released = true
+          removeDirectoryBelow(paths.root, userDataDir)
+        },
+      }
+    },
+    catch: cause =>
+      cause instanceof BrowserProfileError
+        ? cause
+        : new BrowserProfileError({
+            reason: 'storage',
+            message: `Clean Chrome directory failed: ${errorText(cause)}`,
+          }),
+  })
+
+const makeChromePool = Effect.fnUntraced(function* (
+  options: SessionRendererOptions,
+  acquireLaunch: (now: number) => Effect.Effect<AcquiredLaunch, BrowserProfileError>,
+  isolatedContext: boolean,
+  retainedNotice: string
+) {
   const rendererScope = yield* Effect.scope
-  const profile = makeBrowserProfileOwner(options.profile ?? { dataHome: options.dataHome })
   const budget = options.renderBudget ?? RENDER_BUDGET
   const runFork = Effect.runForkWith(yield* Effect.context<never>())
   const chromeLock = yield* Semaphore.make(1)
@@ -134,14 +214,14 @@ export const makeSessionRenderer = Effect.fnUntraced(function* (
         if (previous.kind === 'unobserved')
           return yield* new BrowserError({
             reason: 'shutdown',
-            message: `${previous.message}. The copy stays locked. Dev retries shutdown on the next Chrome read.`,
+            message: `${previous.message}. ${retainedNotice} Dev retries shutdown on the next Chrome read.`,
           })
         const held = retained
         retained = undefined
         yield* Effect.sync(held.release)
       }
       const now = yield* Clock.currentTimeMillis
-      const acquired = yield* profile.acquire(now, { allowEphemeral: true })
+      const acquired = yield* acquireLaunch(now)
       const scope = yield* Scope.fork(rendererScope)
       const outcome: ShutdownBox = { current: undefined }
       const abandon = Scope.close(scope, Exit.void).pipe(
@@ -151,7 +231,7 @@ export const makeSessionRenderer = Effect.fnUntraced(function* (
             if (reported === undefined || reported.kind === 'settled') acquired.release()
             else
               retained = {
-                userDataDir: acquired.copy.userDataDir,
+                userDataDir: acquired.userDataDir,
                 release: acquired.release,
               }
           })
@@ -159,12 +239,9 @@ export const makeSessionRenderer = Effect.fnUntraced(function* (
       )
       const browser = yield* launchChrome(
         {
-          executable: acquired.chrome,
-          userDataDir: acquired.copy.userDataDir,
-          extraArguments: [
-            `--profile-directory=${acquired.copy.profileDirectory}`,
-            ...(options.chromeArguments ?? []),
-          ],
+          executable: acquired.executable,
+          userDataDir: acquired.userDataDir,
+          extraArguments: [...acquired.extraArguments, ...(options.chromeArguments ?? [])],
           ...(options.shutdownGrace === undefined ? {} : { shutdownGrace: options.shutdownGrace }),
           ...(options.descendantSettle === undefined
             ? {}
@@ -177,7 +254,10 @@ export const makeSessionRenderer = Effect.fnUntraced(function* (
         Scope.provide(scope),
         Effect.tapError(() => abandon)
       )
-      const host = yield* makeRenderHost(browser).pipe(
+      const host = yield* makeRenderHost(
+        browser,
+        options.resolveHost === undefined ? {} : { resolveHost: options.resolveHost }
+      ).pipe(
         Scope.provide(scope),
         Effect.tapError(() => abandon)
       )
@@ -185,7 +265,7 @@ export const makeSessionRenderer = Effect.fnUntraced(function* (
         browser,
         host,
         scope,
-        userDataDir: acquired.copy.userDataDir,
+        userDataDir: acquired.userDataDir,
         release: acquired.release,
         outcome,
         idleTimer: undefined,
@@ -195,7 +275,11 @@ export const makeSessionRenderer = Effect.fnUntraced(function* (
     })
   )
 
-  const render = (url: string, maxHtmlChars: number): Effect.Effect<RenderedPage, RenderFailure> =>
+  const render = (
+    url: string,
+    maxHtmlChars: number,
+    allowedDocumentHost: string | undefined
+  ): Effect.Effect<RenderedPage, RenderFailure> =>
     renderSlots
       .withPermits(1)(
         Effect.gen(function* () {
@@ -211,6 +295,8 @@ export const makeSessionRenderer = Effect.fnUntraced(function* (
               current.host.render(url, {
                 timeout: budget,
                 maxHtmlChars,
+                isolatedContext,
+                ...(allowedDocumentHost === undefined ? {} : { allowedDocumentHost }),
               }),
             current =>
               Effect.suspend(() => {
@@ -246,7 +332,50 @@ export const makeSessionRenderer = Effect.fnUntraced(function* (
         })
       )
 
-  const endSession = chromeLock.withPermits(1)(Effect.asVoid(closeChrome))
+  const close = chromeLock.withPermits(1)(Effect.asVoid(closeChrome))
+  return { render, close }
+})
+
+export const makeSessionRenderer = Effect.fnUntraced(function* (
+  options: SessionRendererOptions
+): Effect.fn.Return<SessionRenderer, never, Scope.Scope> {
+  const rendererScope = yield* Effect.scope
+  const profileOptions = options.profile ?? { dataHome: options.dataHome }
+  const profileOwner = makeBrowserProfileOwner(profileOptions)
+  const cleanPool = yield* makeChromePool(
+    options,
+    () => acquireCleanLaunch(profileOptions.dataHome, profileOptions.chromeExecutables),
+    true,
+    'The clean Chrome directory stays retained.'
+  )
+  const authenticatedPool = yield* makeChromePool(
+    options,
+    now =>
+      profileOwner.acquire(now, { allowEphemeral: true }).pipe(
+        Effect.map(acquired => ({
+          executable: acquired.chrome,
+          userDataDir: acquired.copy.userDataDir,
+          extraArguments: [`--profile-directory=${acquired.copy.profileDirectory}`],
+          release: acquired.release,
+        }))
+      ),
+    false,
+    'The copy stays locked.'
+  )
+
+  const render = (
+    url: string,
+    maxHtmlChars: number,
+    renderOptions?: SessionRenderOptions
+  ): Effect.Effect<RenderedPage, RenderFailure> =>
+    renderOptions?.authenticated === true
+      ? authenticatedPool.render(url, maxHtmlChars, renderOptions.allowedDocumentHost)
+      : cleanPool.render(url, maxHtmlChars, undefined)
+
+  const endSession = Effect.all([cleanPool.close, authenticatedPool.close], {
+    concurrency: 'unbounded',
+    discard: true,
+  })
   yield* Scope.addFinalizer(rendererScope, endSession)
   return { render, endSession }
 })

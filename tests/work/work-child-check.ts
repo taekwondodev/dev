@@ -178,6 +178,7 @@ try {
               chromeExecutables: CHROME_EXECUTABLES,
             },
             chromeArguments: ['--host-resolver-rules=MAP *.fixture.invalid 127.0.0.1'],
+            resolveHost: async host => host.endsWith('.fixture.invalid'),
             browserIdle: Duration.seconds(5),
           },
         }
@@ -317,13 +318,19 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
     )
     if (childChrome !== undefined)
       await claim(
-        'a read-only child renders a script-dependent page in-process and receives the rendered document',
+        'a read-only child renders a script-dependent page in-process with clean ephemeral Chrome without copying the signed-in profile, and refuses render: "authenticated"',
         async () => {
           const rendered = await owner.run({
             taskId: 'child-renders',
             access: 'read-only',
             prompt: `render in-process\n${script([
               [toolCall('child-render', 'read_url', { url: appUrl })],
+              [
+                toolCall('child-auth-refused', 'read_url', {
+                  url: appUrl,
+                  render: 'authenticated',
+                }),
+              ],
             ])}`,
           })
           assertStatus(rendered.view, 'completed')
@@ -333,9 +340,15 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
             'the child workspace use ended cleanly after rendering'
           )
           assert.match(rendered.text, /CHILD RENDERED MARKER/, rendered.text.slice(0, 600))
-          assert.ok(
+          assert.match(
+            rendered.text,
+            /Authenticated browser reads are only available in the main conversation/,
+            rendered.text
+          )
+          assert.equal(
             existsSync(join(fixture.dataHome, 'browser', 'copy-state.json')),
-            'the child renderer refreshed the profile copy'
+            false,
+            'the child renderer never copies the signed-in Chrome profile'
           )
         }
       )
