@@ -131,6 +131,7 @@ const ensurePersistentMaintain = (): ReturnType<typeof spawn> => {
     env: {
       ...process.env,
       DEV_PI_RELEASE: undefined,
+      PI_CODING_AGENT_DIR: join(sandbox, 'pi', 'agent'),
       NODE_OPTIONS: `--import=${join(sandbox, 'preload.mjs')}`,
       PATH: `${join(sandbox, 'pi', 'bin')}:${process.env.PATH}`,
     },
@@ -208,6 +209,7 @@ const updateSync = (
       env: {
         ...process.env,
         DEV_PI_RELEASE: undefined,
+        PI_CODING_AGENT_DIR: join(sandbox, 'pi', 'agent'),
         NODE_OPTIONS: `--import=${join(sandbox, 'preload.mjs')}`,
         PATH: `${join(sandbox, 'pi', 'bin')}:${process.env.PATH}`,
         ...env,
@@ -235,6 +237,7 @@ const spawnMaintainAsync = (
         env: {
           ...process.env,
           DEV_PI_RELEASE: undefined,
+          PI_CODING_AGENT_DIR: join(sandbox, 'pi', 'agent'),
           NODE_OPTIONS: `--import=${join(sandbox, 'preload.mjs')}`,
           PATH: `${join(sandbox, 'pi', 'bin')}:${process.env.PATH}`,
           ...env,
@@ -279,6 +282,7 @@ const update = async (
   const mergedEnv: Readonly<Record<string, string | undefined>> = {
     ...process.env,
     DEV_PI_RELEASE: undefined,
+    PI_CODING_AGENT_DIR: join(sandbox, 'pi', 'agent'),
     NODE_OPTIONS: `--import=${join(sandbox, 'preload.mjs')}`,
     PATH: `${join(sandbox, 'pi', 'bin')}:${process.env.PATH}`,
     ...env,
@@ -813,6 +817,7 @@ globalThis.fetch = async (input, init) => {
       ...process.env,
       DEV_PI_RELEASE: undefined,
       DEV_DATA_HOME: undefined,
+      PI_CODING_AGENT_DIR: join(sandbox, 'pi', 'agent'),
       NODE_OPTIONS: `--import=${join(sandbox, 'preload.mjs')}`,
       PATH: `${join(sandbox, 'pi', 'bin')}:${process.env.PATH}`,
     },
@@ -823,6 +828,52 @@ globalThis.fetch = async (input, init) => {
     readFileSync(piCalls, 'utf8'),
     'update --all\n',
     'dev update from any directory runs pi update --all'
+  )
+  const legacyAgentDir = join(sandbox, 'legacy-pi-agent')
+  mkdirSync(legacyAgentDir, { recursive: true })
+  writeFileSync(
+    join(legacyAgentDir, 'settings.json'),
+    JSON.stringify(
+      {
+        packages: [
+          'npm:pi-claude-bridge',
+          'git:github.com/taekwondodev/dev-footer',
+          'https://github.com/taekwondodev/dev-footer.git@main',
+          { source: 'https://github.com/taekwondodev/dev-hush.git@v1' },
+          'git:github.com/taekwondodev/terminal-status-title',
+        ],
+      },
+      null,
+      2
+    )
+  )
+  writeFileSync(piCalls, '')
+  const legacyCleanupUpdate = spawnSync(
+    process.execPath,
+    [join(checkout, 'src', 'launcher.mjs'), 'update'],
+    {
+      cwd: sandbox,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        DEV_PI_RELEASE: undefined,
+        PI_CODING_AGENT_DIR: legacyAgentDir,
+        NODE_OPTIONS: `--import=${join(sandbox, 'preload.mjs')}`,
+        PATH: `${join(sandbox, 'pi', 'bin')}:${process.env.PATH}`,
+      },
+    }
+  )
+  assert.equal(legacyCleanupUpdate.status, 0, legacyCleanupUpdate.stderr)
+  assert.equal(
+    readFileSync(piCalls, 'utf8'),
+    [
+      'remove git:github.com/taekwondodev/dev-footer',
+      'remove https://github.com/taekwondodev/dev-hush.git@v1',
+      'remove git:github.com/taekwondodev/terminal-status-title',
+      'update --all',
+      '',
+    ].join('\n'),
+    'dev update normalizes and deduplicates legacy visual extension packages before pi update --all'
   )
   const updateCache = JSON.parse(
     readFileSync(join(checkout, '.dev', 'update-check.json'), 'utf8')

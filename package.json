@@ -22,6 +22,7 @@
     "workspace:check": "node tests/run-checks.ts workspace:check",
     "workspace:tui": "node tests/run-checks.ts workspace:tui",
     "web:check": "node tests/run-checks.ts web:check",
+    "ui:check": "node tests/run-checks.ts ui:check",
     "work:check": "node tests/run-checks.ts work:check",
     "build": "node scripts/build.ts",
     "build-addon": "node scripts/build-addon.ts",

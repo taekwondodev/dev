@@ -3,7 +3,6 @@ set -eu
 
 manifest_url=https://raw.githubusercontent.com/taekwondodev/dev/main/package.json
 pi_installer_url=https://pi.dev/install.sh
-extensions='dev-footer dev-header dev-hush terminal-status-title'
 skills_package=git:github.com/taekwondodev/skills
 bridge=npm:pi-claude-bridge
 
@@ -149,14 +148,6 @@ install_dev() {
   record 'dev set up and the dev command linked'
 }
 
-install_extensions() {
-  step 'Installing extensions as Pi packages'
-  for extension in $extensions; do
-    run "pi install git:github.com/taekwondodev/$extension" pi install "git:github.com/taekwondodev/$extension"
-    record "Pi package git:github.com/taekwondodev/$extension installed"
-  done
-}
-
 offer_bridge() {
   step "Optional: $bridge"
   if ! has_terminal; then
@@ -202,7 +193,6 @@ main() {
   check_prerequisites
   install_pi
   install_dev
-  install_extensions
   offer_bridge
   install_skills
   step 'dev is installed'

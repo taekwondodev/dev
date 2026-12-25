@@ -105,6 +105,11 @@ const suites: Record<string, () => readonly Omit<Job, 'suite'>[]> = {
     'tests/work/work-extension-quiet-check.ts'
   ),
   'web:check': files('tests/web/web-read-check.ts', 'tests/web/web-host-check.ts'),
+  'ui:check': files(
+    'tests/ui/header-title-check.ts',
+    'tests/ui/footer-check.ts',
+    'tests/ui/hush-check.ts'
+  ),
 }
 
 const externalServiceSuites = new Set<string>()

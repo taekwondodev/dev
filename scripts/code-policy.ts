@@ -27,7 +27,6 @@ const PRAGMA_USER_VERSION = /\bPRAGMA\s+user_version\b/i
 const SCHEMA_VERSION_NAME = /^schema_?version$/i
 const MIGRATION_NAME =
   /^(?:migrate(?:Schema|State|Db|Database|Storage|Store|Format|Data)|schemaMigration)$/i
-const GLOBAL_VISUAL_EXTENSIONS = /\b(?:dev-footer|dev-header|dev-hush|terminal-status-title)\b/
 const UNLINK_FUNCTIONS = new Set(['unlink', 'unlinkSync', 'rm', 'rmSync'])
 const LOCK_SUFFIX = /\.lock$/
 const REAL_PROFILES_LITERAL = /(?:^|\/)\.\.\/profiles(?:\/|$)/
@@ -78,6 +77,7 @@ export const EFFECT_BOUNDARY_ALLOWLIST = new Map<string, ReadonlySet<string>>([
       'src/workspace/git.ts',
       'src/workspace/shell.ts',
       'src/workspace/tool-execute.ts',
+      'src/ui/footer/repo.ts',
     ]),
   ],
   [
@@ -92,6 +92,7 @@ export const EFFECT_BOUNDARY_ALLOWLIST = new Map<string, ReadonlySet<string>>([
       'src/workspace/git.ts',
       'src/workspace/shell.ts',
       'src/workspace/tool-execute.ts',
+      'src/ui/footer/repo.ts',
     ]),
   ],
 ])
@@ -102,10 +103,12 @@ const DOMAIN_DEPENDENCIES = new Map<string, ReadonlySet<string>>([
   ['web', new Set(['core'])],
   ['workspace', new Set(['core'])],
   ['work', new Set(['core', 'compaction', 'web', 'workspace', 'launcher'])],
-  ['launcher', new Set(['core', 'compaction', 'web', 'work', 'workspace'])],
+  ['ui', new Set(['core', 'web', 'work', 'workspace'])],
+  ['launcher', new Set(['core', 'compaction', 'ui', 'web', 'work', 'workspace'])],
 ])
 const DOMAIN_PUBLIC_SURFACES = new Map<string, ReadonlySet<string>>([
   ['compaction', new Set(['src/compaction/index.ts'])],
+  ['ui', new Set(['src/ui/index.ts'])],
   [
     'web',
     new Set([
@@ -122,6 +125,8 @@ const DOMAIN_PUBLIC_SURFACES = new Map<string, ReadonlySet<string>>([
       'src/work/domain.ts',
       'src/work/dispatch.ts',
       'src/work/store.ts',
+      'src/work/view.ts',
+      'src/work/child-activity.ts',
     ]),
   ],
   [
@@ -967,31 +972,6 @@ const plugin = {
             if (parent?.type === 'MemberExpression' && parent.property === node && !parent.computed)
               return
             context.report({ node, messageId: 'pureWaitGuard' })
-          },
-        }
-      },
-    } satisfies Rule,
-    'no-global-visual-coupling': {
-      meta: {
-        type: 'problem',
-        schema: [],
-        messages: {
-          noVisualCoupling:
-            'Do not couple src/ to global visual extensions ({{name}}); global extensions adapt to dev, never the reverse (ADR 0006).',
-        },
-      },
-      createOnce(context) {
-        const check = (node: NodeOf<'Literal'> | NodeOf<'TemplateLiteral'>, text: string) => {
-          const match = GLOBAL_VISUAL_EXTENSIONS.exec(text)
-          if (match !== null)
-            context.report({ node, messageId: 'noVisualCoupling', data: { name: match[0] } })
-        }
-        return {
-          Literal(node) {
-            if (typeof node.value === 'string') check(node, node.value)
-          },
-          TemplateLiteral(node) {
-            check(node, written(node))
           },
         }
       },

@@ -517,6 +517,7 @@ try {
         'launcher/preferences.ts',
         'launcher/profiles.ts',
         'web/session-renderer.ts',
+        'ui/index.ts',
       ],
     ],
     [
@@ -532,6 +533,7 @@ try {
         'effect/DateTime',
         'effect/Duration',
         'web/session-renderer.ts',
+        'ui/index.ts',
       ],
     ],
     [
@@ -547,6 +549,7 @@ try {
         'work/controller.ts',
         'compaction/engine.ts',
         'NodeChildProcessSpawner',
+        'ui/index.ts',
       ],
     ],
   ] as const) {

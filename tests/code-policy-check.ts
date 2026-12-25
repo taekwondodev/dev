@@ -314,7 +314,16 @@ const files: Record<string, string> = {
     "export const bypass = process.env.DEV_DISABLE_WAIT_GUARD === '1'",
     '',
   ].join('\n'),
-  'src/visual-bad.ts': ["export const ext = 'dev-footer'", ''].join('\n'),
+  'src/work/ui-bad.ts': [
+    "import { createVisualExtensions } from '../ui/index.ts'",
+    'export const used = createVisualExtensions',
+    '',
+  ].join('\n'),
+  'src/ui/boundary-ok.ts': [
+    "import { errorText } from '../core/error-text.ts'",
+    'export const ok = [errorText]',
+    '',
+  ].join('\n'),
   'src/pi-subpath-bad.ts': [
     "import { importPiModule } from './pi-runtime.ts'",
     "import { keys } from '@earendil-works/pi-coding-agent/dist/core/keys.js'",
@@ -431,7 +440,7 @@ const expected: Record<string, string[]> = {
     'no-unsafe-workspace-ops:6',
   ],
   'src/work/wait-guard.ts': ['pure-modules:1', 'pure-modules:3'],
-  'src/visual-bad.ts': ['no-global-visual-coupling:1'],
+  'src/work/ui-bad.ts': ['domain-boundaries:1'],
   'src/pi-subpath-bad.ts': [
     'pi-subpath-allowlist:1',
     'pi-subpath-allowlist:2',

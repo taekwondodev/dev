@@ -16,6 +16,7 @@ import type {
   ProjectTrustContext,
 } from '@earendil-works/pi-coding-agent'
 import { createDevBashToolDefinition } from '../../core/bash-tool.ts'
+import { filterLegacyVisualExtensions } from '../../core/legacy-visual-packages.ts'
 import { loadPiMcpInternals, loadPiProjectTrustResolver } from '../../core/pi-internals.ts'
 import type { PiApi } from '../../core/pi-runtime.ts'
 import type { LeadProgramStatus } from '../../core/program-status.ts'
@@ -452,7 +453,7 @@ const createRuntime = Effect.fnUntraced(function* (
     runtimeOptions.projectTrustContext?.cwd === cwd
       ? runtimeOptions.projectTrustContext
       : fallbackNoUiTrustContext(cwd)
-  const { modelRuntime, sessionModules } = yield* Effect.all(
+  const { modelRuntime, sessionModules, visualUi } = yield* Effect.all(
     {
       modelRuntime:
         parts.modelRuntime ??
@@ -468,6 +469,7 @@ const createRuntime = Effect.fnUntraced(function* (
               () => import('../session-modules.ts')
             )
           : Effect.succeed(launched.sessionModules),
+      visualUi: fromPromise('Cannot load visual UI modules', () => import('../../ui/index.ts')),
     },
     { concurrency: 'unbounded' }
   )
@@ -578,6 +580,11 @@ const createRuntime = Effect.fnUntraced(function* (
     },
     { name: 'dev:codemode-output-limit', factory: codemodeOutputLimit },
     { name: 'dev:terminal-module', factory: parts.terminalModule.askingExtension },
+    ...visualUi.createVisualExtensions({
+      api,
+      terminalModule: parts.terminalModule.current,
+      programStatus: parts.programStatus,
+    }),
     ...(parts.onUpdateUi === undefined
       ? []
       : [
@@ -605,7 +612,8 @@ const createRuntime = Effect.fnUntraced(function* (
         packageCommandOutput: 'capture',
         additionalExtensionPaths: [parts.terminalModule.answeringExtensionPath],
         appendSystemPrompt,
-        extensionsOverride: providerForwarder.record,
+        extensionsOverride: loaded =>
+          providerForwarder.record(filterLegacyVisualExtensions(loaded)),
         skillsOverride: base =>
           prioritizeSkills(
             {

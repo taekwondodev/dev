@@ -1,4 +1,5 @@
 import { existsSync, realpathSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as NodeRuntime from '@effect/platform-node/NodeRuntime'
@@ -13,8 +14,9 @@ import * as ChildProcess from 'effect/process/ChildProcess'
 import * as ChildProcessSpawner from 'effect/process/ChildProcessSpawner'
 import { buildDistBundle } from '../src/core/dist-bundle.ts'
 import { errorText } from '../src/core/error-text.ts'
+import { legacyVisualPackageRepo } from '../src/core/legacy-visual-packages.ts'
 import { buildNativeAddon } from './build-addon.ts'
-import { defaultDataHome, sessionDir } from '../src/launcher/preferences.ts'
+import { defaultDataHome, globalPiAgentDir, sessionDir } from '../src/launcher/preferences.ts'
 import { acquireMaintenance } from '../src/workspace/runtime-coordination.ts'
 import { readMainHead, recordUpToDateUpdateCheck } from '../src/launcher/update-check.ts'
 import { defaultAuthorityRoot } from '../src/workspace/authority-root.ts'
@@ -161,6 +163,63 @@ const runPostMergeUpdate = Effect.fnUntraced(
   Effect.mapError(cause => failed('Dev updated, but post-merge steps failed', cause))
 )
 
+const packageSource = (entry: unknown): string | undefined => {
+  if (typeof entry === 'string') return entry
+  if (typeof entry === 'object' && entry !== null && 'source' in entry) {
+    const { source } = entry as { readonly source?: unknown }
+    return typeof source === 'string' ? source : undefined
+  }
+  return undefined
+}
+
+const piAgentDir = (): string => {
+  const configured = process.env.PI_CODING_AGENT_DIR?.trim()
+  if (configured === undefined || configured.length === 0) return globalPiAgentDir()
+  if (configured === '~') return homedir()
+  if (configured.startsWith('~/')) return join(homedir(), configured.slice(2))
+  return resolve(configured)
+}
+
+const installedLegacyVisualPackages = Effect.fnUntraced(function* () {
+  const fs = yield* FileSystem.FileSystem
+  const settingsPath = join(piAgentDir(), 'settings.json')
+  if (!(yield* fs.exists(settingsPath))) return [] as readonly string[]
+  const raw = yield* fs.readFileString(settingsPath).pipe(Effect.option)
+  if (Option.isNone(raw)) return [] as readonly string[]
+  const parsed = yield* Effect.try(() => JSON.parse(raw.value) as unknown).pipe(Effect.option)
+  if (Option.isNone(parsed)) return [] as readonly string[]
+  const { value } = parsed
+  if (typeof value !== 'object' || value === null || !('packages' in value))
+    return [] as readonly string[]
+  const { packages } = value as { readonly packages?: unknown }
+  if (!Array.isArray(packages)) return [] as readonly string[]
+  const found: string[] = []
+  const seenRepos = new Set<string>()
+  for (const entry of packages) {
+    const source = packageSource(entry)
+    if (source === undefined) continue
+    const repo = legacyVisualPackageRepo(source)
+    if (repo !== undefined && !seenRepos.has(repo)) {
+      seenRepos.add(repo)
+      found.push(source)
+    }
+  }
+  return found
+})
+
+const removeLegacyVisualPackages = Effect.gen(function* () {
+  const legacy = yield* installedLegacyVisualPackages()
+  for (const pkg of legacy) {
+    const removed = yield* streamed('pi', ['remove', pkg])
+    if (!removed.passed) {
+      return yield* new MaintenanceError({
+        message: `Updated dev, but removing legacy Pi package ${pkg} failed; Pi was not updated. Run pi remove ${pkg}, then pi update --all:\n${lastLines(removed.output, 40)}`,
+      })
+    }
+    yield* say(`removed legacy Pi package ${pkg} (now built into dev)\n`)
+  }
+})
+
 const completeUpdate = Effect.fnUntraced(function* (options: {
   readonly reinstalled: boolean
   readonly maintenanceHeld: boolean
@@ -187,6 +246,7 @@ const completeUpdate = Effect.fnUntraced(function* (options: {
   )
   yield* say(cleanup)
   yield* recordUpdateCheckIfMain
+  yield* removeLegacyVisualPackages
   const piBefore = yield* Effect.option(resolvePiPackage)
   const pi = yield* streamed('pi', ['update', '--all'])
   if (!pi.passed)

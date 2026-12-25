@@ -8,21 +8,26 @@ const { claim, passed } = makeClaims()
 
 const recorder = () => {
   const reports: ProgramStatus[] = []
+  const titles: string[] = []
   return {
     reports,
+    titles,
     terminal: {
       setProgramStatus(status: ProgramStatus): void {
         reports.push(status)
+      },
+      setTitle(title: string): void {
+        titles.push(title)
       },
     },
   }
 }
 
 const openResting = (resting: () => RestingState) => {
-  const { reports, terminal } = recorder()
+  const { reports, titles, terminal } = recorder()
   const rule = makeLeadProgramStatus()
   rule.observe(resting)
-  return { reports, terminal: rule.attach(terminal), rule }
+  return { reports, titles, terminal: rule.attach(terminal), rule }
 }
 
 const open = (willReactivate: () => boolean) =>
@@ -130,5 +135,35 @@ await claim('a blocked report follows its message and clears to working, then do
     DONE,
   ])
 })
+
+await claim(
+  'unified OSC 0 title follows effective program status without flashing done across reactivation and suppresses Pi clobbering',
+  async () => {
+    let resting: RestingState = { state: 'working' }
+    const { titles, terminal, rule } = openResting(() => resting)
+    rule.setTitleLabel('project')
+    assert.deepEqual(titles, ['○ | project'])
+
+    terminal.setTitle('π - project')
+    assert.deepEqual(titles, ['○ | project'])
+
+    terminal.setProgramStatus({ state: 'working', app: 'pi' })
+    terminal.setProgramStatus(DONE)
+    assert.deepEqual(titles, ['○ | project', '● | project'])
+
+    resting = { state: 'blocked', message: 'Quiet command: tests' }
+    rule.changed()
+    await nextMacrotask()
+    assert.deepEqual(titles, ['○ | project', '● | project'])
+
+    resting = { state: 'done' }
+    rule.changed()
+    await nextMacrotask()
+    assert.deepEqual(titles, ['○ | project', '● | project', '✓ | project'])
+
+    terminal.setProgramStatus({ state: 'idle', app: 'pi' })
+    assert.deepEqual(titles, ['○ | project', '● | project', '✓ | project', '○ | project'])
+  }
+)
 
 console.log(JSON.stringify({ result: 'passed', checks: passed }, null, 2))
