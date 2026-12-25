@@ -124,6 +124,7 @@ const webReader = await Effect.runPromise(
         dataHome,
         profile,
         chromeArguments: ['--host-resolver-rules=MAP *.fixture.invalid 127.0.0.1'],
+        resolveHost: async host => host.endsWith('.fixture.invalid'),
       }),
       renderer => makeWebReader({ renderer, fetch: fixtureFetch })
     )
@@ -413,20 +414,22 @@ try {
     }
   )
   if (chrome !== undefined) {
+    const cleanChromePrefix = join(dataHome, 'browser', 'clean-')
     await claim(
-      'a page rendered through the host survives as a tool result, and a session reload ends this reader client; the shared browser is ensured again by the next render',
+      'a page rendered through the host survives as a tool result using clean ephemeral Chrome (not the signed-in copy), and a session reload ends this reader client; the shared browser is ensured again by the next render',
       async () => {
         await opened.runtime.session.prompt('Render the fixture app page.')
         await opened.runtime.session.waitForIdle()
         const rendered = asResult(find('rendered').structuredContent)
         assert.equal(rendered.method, 'browser', rendered.limitations.join('\n'))
         assert.match(rendered.text, /Rendered Heading/)
-        assert.ok(chromeRunningOn(copyDir) > 0, 'Chrome was live on the dev copy')
+        assert.ok(chromeRunningOn(cleanChromePrefix) > 0, 'Chrome was live on a clean profile')
+        assert.equal(chromeRunningOn(copyDir), 0, 'auto render did not open the signed-in copy')
         await opened.runtime.session.reload()
       }
     )
     await claim(
-      'after the reload the same reader renders again through the shared browser, and disposing the runtime leaves no Chrome on the copy once the last client is gone',
+      'after the reload the same reader renders again through the shared browser, and disposing the runtime leaves no Chrome on clean or signed-in directories once the last client is gone',
       async () => {
         await opened.runtime.session.prompt('Render the fixture app page again.')
         await opened.runtime.session.waitForIdle()
@@ -436,10 +439,18 @@ try {
           /Rendered Heading/,
           JSON.stringify({ error: again.error, limitations: again.limitations })
         )
-        assert.ok(chromeRunningOn(copyDir) > 0, 'the shared browser served the next render')
+        assert.ok(
+          chromeRunningOn(cleanChromePrefix) > 0,
+          'the shared clean browser served the next render'
+        )
         closed = true
         await opened.close()
         await Effect.runPromise(Scope.close(readerScope, Exit.void))
+        assert.equal(
+          chromeRunningOn(cleanChromePrefix),
+          0,
+          'no Chrome remains on clean ephemeral dirs after the runtime closed'
+        )
         await assertCopyReleased(profile, 'after the runtime closed')
       }
     )

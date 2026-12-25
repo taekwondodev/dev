@@ -72,7 +72,7 @@ export const EXPORTED_WORK_ACCESS = ['read-only', 'write'] as const
 
 export const EXPORTED_WORKSPACE_ACTIONS = ['status', 'resume', 'isolate', 'artifacts'] as const
 
-export const EXPORTED_READ_URL_MODES = ['auto', 'browser', 'continuation'] as const
+export const EXPORTED_READ_URL_MODES = ['auto', 'browser', 'authenticated', 'continuation'] as const
 
 const Count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))
 const Amount = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0))

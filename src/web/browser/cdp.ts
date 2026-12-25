@@ -226,6 +226,13 @@ export const decodeCreated = (
     ? Effect.succeed({ targetId: value.targetId })
     : Effect.fail(protocolError('missing targetId'))
 
+export const decodeCreatedBrowserContext = (
+  value: unknown
+): Effect.Effect<{ readonly browserContextId: string }, BrowserError> =>
+  isRecord(value) && typeof value.browserContextId === 'string'
+    ? Effect.succeed({ browserContextId: value.browserContextId })
+    : Effect.fail(protocolError('missing browserContextId'))
+
 export const decodeAttached = (
   value: unknown
 ): Effect.Effect<{ readonly sessionId: string }, BrowserError> =>
@@ -291,6 +298,14 @@ export const parseStringField = (value: unknown, key: string): string | undefine
   return typeof field === 'string' ? field : undefined
 }
 
+export const parseFrameNavigated = (
+  value: unknown
+): { readonly frameId: string; readonly url: string } | undefined => {
+  if (!isRecord(value) || !isRecord(value.frame)) return undefined
+  const { id, url } = value.frame
+  return typeof id === 'string' && typeof url === 'string' ? { frameId: id, url } : undefined
+}
+
 export const parseResponseReceived = (
   value: unknown
 ):
@@ -323,6 +338,7 @@ export const DISABLED_PAGE_CHANNELS_SCRIPT = [
     'RTCPeerConnection',
     'WebTransport',
     'webkitRTCPeerConnection',
+    'Worker',
     'SharedWorker',
   ].map(disabledConstructor),
   'Object.defineProperty(Navigator.prototype, "serviceWorker", { configurable: false, get() { return undefined } })',

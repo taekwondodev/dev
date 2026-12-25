@@ -1,13 +1,16 @@
+import { isIP } from 'node:net'
 import * as Clock from 'effect/Clock'
 import * as Deferred from 'effect/Deferred'
 import * as Duration from 'effect/Duration'
 import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
 import * as Scope from 'effect/Scope'
-import { validateUrlSync } from '../network.ts'
+import { urlMatchesApprovedTarget } from '../authenticated-hosts.ts'
+import { isPublicHostname, normalizedHost, validateUrlSync } from '../network.ts'
 import {
   decodeAttached,
   decodeCreated,
+  decodeCreatedBrowserContext,
   decodeEvaluatedValue,
   decodeNavigateResult,
   decodePageSnapshot,
@@ -15,6 +18,7 @@ import {
   fail,
   FETCH_PATTERNS,
   NETWORK_ENABLE_PARAMS,
+  parseFrameNavigated,
   parsePausedRequest,
   parseResponseReceived,
   parseStringField,
@@ -26,9 +30,15 @@ import {
 } from './cdp.ts'
 import type { Browser } from './launch.ts'
 
+export interface RenderHostOptions {
+  readonly resolveHost?: (host: string) => Promise<boolean>
+}
+
 export interface RenderOptions {
   readonly timeout: Duration.Duration
   readonly maxHtmlChars: number
+  readonly isolatedContext?: boolean
+  readonly allowedDocumentHost?: string
   readonly settleQuiet?: Duration.Duration
   readonly settleMax?: Duration.Duration
 }
@@ -52,10 +62,16 @@ interface OwnedRender {
   readonly activityListeners: Set<() => void>
   readonly loaded: Deferred.Deferred<void>
   readonly detached: Deferred.Deferred<void>
+  readonly dnsCache: Map<string, boolean>
+  readonly inFlightDns: Map<string, Promise<boolean>>
+  readonly allowedDocumentTarget: string | undefined
+  documentOrigin: string | undefined
+  browserContextId: string | undefined
   targetId: string | undefined
   sessionId: string | undefined
   navigating: boolean
   blocked: number
+  refusedNavigationUrl: string | undefined
   status: number | undefined
   phase: RenderPhase
 }
@@ -127,20 +143,43 @@ const awaitNextActivityOrTimeout = (owner: OwnedRender, waitMs: number): Effect.
     })
   })
 
-const isAllowedSubrequestUrl = (url: string): boolean => {
-  if (url.startsWith('data:') || url.startsWith('blob:')) return true
-  return validateUrlSync(url).ok
+const parseAllowedSubrequest = (
+  url: string
+): { readonly kind: 'inline' } | { readonly kind: 'http'; readonly url: URL } | undefined => {
+  if (url.startsWith('data:') || url.startsWith('blob:')) return { kind: 'inline' }
+  const validated = validateUrlSync(url)
+  return validated.ok ? { kind: 'http', url: validated.url } : undefined
 }
 
 export const makeRenderHost = Effect.fnUntraced(function* (
-  browser: Browser
+  browser: Browser,
+  hostOptions: RenderHostOptions = {}
 ): Effect.fn.Return<RenderHost, BrowserError, Scope.Scope> {
   const { cdp } = browser
   const hostScope = yield* Effect.scope
   const runFork = Effect.runForkWith(yield* Effect.context<never>())
+  const resolveHost = hostOptions.resolveHost ?? isPublicHostname
   const sessionOwners = new Map<string, OwnedRender>()
   const frameOwners = new Map<string, OwnedRender>()
   const renders = new Set<OwnedRender>()
+
+  const checkHost = (owner: OwnedRender, host: string): boolean | Promise<boolean> => {
+    const normalized = normalizedHost(host)
+    if (isIP(normalized) !== 0) return true
+    const cached = owner.dnsCache.get(normalized)
+    if (cached !== undefined) return cached
+    const pending = owner.inFlightDns.get(normalized)
+    if (pending !== undefined) return pending
+    const lookup = resolveHost(normalized)
+      .catch(() => false)
+      .then(ok => {
+        owner.inFlightDns.delete(normalized)
+        owner.dnsCache.set(normalized, ok)
+        return ok
+      })
+    owner.inFlightDns.set(normalized, lookup)
+    return lookup
+  }
 
   const postCommand = (method: string, params: unknown, sessionId: string | undefined): void => {
     if (cdp.post === undefined) runFork(Effect.ignore(cdp.send(method, params, sessionId)))
@@ -160,20 +199,59 @@ export const makeRenderHost = Effect.fnUntraced(function* (
     const paused = parsePausedRequest(params)
     if (paused === undefined) return
     const owner = paused.frameId === undefined ? undefined : frameOwners.get(paused.frameId)
-    if (renders.size === 0 || (owner !== undefined && owner.phase !== 'active')) {
+    if (renders.size === 0 || owner === undefined || owner.phase !== 'active') {
       postRefuse(paused.requestId, sessionId)
       return
     }
-    if (!isAllowedSubrequestUrl(paused.url)) {
-      if (owner !== undefined && /^https?:/i.test(paused.url)) owner.blocked += 1
+    const allowed = parseAllowedSubrequest(paused.url)
+    if (allowed === undefined) {
+      if (/^https?:/i.test(paused.url)) owner.blocked += 1
       postRefuse(paused.requestId, sessionId)
       return
+    }
+    if (allowed.kind === 'http' && paused.resourceType === 'Document') {
+      const isMainFrame = paused.frameId === owner.targetId
+      if (
+        owner.allowedDocumentTarget !== undefined &&
+        !urlMatchesApprovedTarget(allowed.url, owner.allowedDocumentTarget)
+      ) {
+        if (isMainFrame) owner.refusedNavigationUrl = paused.url
+        postRefuse(paused.requestId, sessionId)
+        return
+      }
+      if (!isMainFrame && allowed.url.origin !== owner.documentOrigin) {
+        postRefuse(paused.requestId, sessionId)
+        return
+      }
     }
     if (paused.resourceType !== undefined && SKIPPED_RESOURCE_TYPES.has(paused.resourceType)) {
       postRefuse(paused.requestId, sessionId)
       return
     }
-    postContinue(paused.requestId, sessionId)
+    if (allowed.kind === 'inline') {
+      postContinue(paused.requestId, sessionId)
+      return
+    }
+    const dnsVerdict = checkHost(owner, allowed.url.hostname)
+    if (typeof dnsVerdict === 'boolean') {
+      if (dnsVerdict) postContinue(paused.requestId, sessionId)
+      else {
+        owner.blocked += 1
+        postRefuse(paused.requestId, sessionId)
+      }
+      return
+    }
+    void dnsVerdict.then(ok => {
+      if (renders.size === 0 || owner.phase !== 'active') {
+        postRefuse(paused.requestId, sessionId)
+        return
+      }
+      if (ok) postContinue(paused.requestId, sessionId)
+      else {
+        owner.blocked += 1
+        postRefuse(paused.requestId, sessionId)
+      }
+    })
   }
 
   const unsubscribe = cdp.subscribe(event => {
@@ -199,6 +277,11 @@ export const makeRenderHost = Effect.fnUntraced(function* (
       if (frameId === undefined) return
       owner.frames.add(frameId)
       frameOwners.set(frameId, owner)
+    } else if (event.method === 'Page.frameNavigated') {
+      const navigated = parseFrameNavigated(event.params)
+      if (navigated === undefined || navigated.frameId !== owner.targetId) return
+      const parsed = validateUrlSync(navigated.url)
+      if (parsed.ok) owner.documentOrigin = parsed.url.origin
     } else if (event.method === 'Page.loadEventFired') {
       if (owner.navigating) Deferred.doneUnsafe(owner.loaded, Exit.void)
     } else if (event.method === 'Network.requestWillBeSent') {
@@ -228,7 +311,7 @@ export const makeRenderHost = Effect.fnUntraced(function* (
     Effect.suspend(() => {
       if (owner.phase === 'closed') return Effect.void
       owner.phase = 'closed'
-      const { sessionId, targetId } = owner
+      const { sessionId, targetId, browserContextId } = owner
       return Effect.gen(function* () {
         if (sessionId !== undefined)
           yield* Effect.ignore(
@@ -239,6 +322,8 @@ export const makeRenderHost = Effect.fnUntraced(function* (
           if (sessionId !== undefined)
             yield* Effect.timeoutOption(Deferred.await(owner.detached), TEARDOWN_SETTLE)
         }
+        if (browserContextId !== undefined)
+          yield* Effect.ignore(cdp.send('Target.disposeBrowserContext', { browserContextId }))
         if (sessionId !== undefined && sessionOwners.get(sessionId) === owner)
           sessionOwners.delete(sessionId)
         for (const frameId of owner.frames)
@@ -294,19 +379,46 @@ export const makeRenderHost = Effect.fnUntraced(function* (
         activityListeners: new Set(),
         loaded: yield* Deferred.make<void>(),
         detached: yield* Deferred.make<void>(),
+        dnsCache: new Map(),
+        inFlightDns: new Map(),
+        allowedDocumentTarget: options.allowedDocumentHost,
+        documentOrigin: undefined,
+        browserContextId: undefined,
         targetId: undefined,
         sessionId: undefined,
         navigating: false,
         blocked: 0,
+        refusedNavigationUrl: undefined,
         status: undefined,
         phase: 'active',
       }
       renders.add(owner)
+      const refusedNavigationError = (): BrowserError =>
+        fail(
+          'navigation',
+          `Authenticated navigation to ${owner.refusedNavigationUrl} was refused because it left approved target ${options.allowedDocumentHost}. Call read_url with that URL and render: "authenticated" to approve it.`
+        )
       const work = Effect.gen(function* () {
         const validated = validateUrlSync(url)
         if (!validated.ok) return yield* fail('navigation', validated.error.message)
+        owner.documentOrigin = validated.url.origin
+        if (options.isolatedContext === true) {
+          const context = yield* cdp
+            .send('Target.createBrowserContext', { disposeOnDetach: true })
+            .pipe(Effect.flatMap(decodeCreatedBrowserContext))
+          owner.browserContextId = context.browserContextId
+          yield* cdp.send('Browser.setDownloadBehavior', {
+            behavior: 'deny',
+            browserContextId: context.browserContextId,
+          })
+        }
         const created = yield* cdp
-          .send('Target.createTarget', { url: 'about:blank' })
+          .send(
+            'Target.createTarget',
+            owner.browserContextId === undefined
+              ? { url: 'about:blank' }
+              : { url: 'about:blank', browserContextId: owner.browserContextId }
+          )
           .pipe(Effect.flatMap(decodeCreated))
         owner.targetId = created.targetId
         owner.frames.add(created.targetId)
@@ -332,10 +444,13 @@ export const makeRenderHost = Effect.fnUntraced(function* (
         const navigated = yield* cdp
           .send('Page.navigate', { url: validated.url.href }, attached.sessionId)
           .pipe(Effect.flatMap(decodeNavigateResult))
+        if (owner.refusedNavigationUrl !== undefined) return yield* refusedNavigationError()
         if (navigated.errorText !== undefined)
           return yield* fail('navigation', `Chrome could not load ${url}: ${navigated.errorText}`)
         yield* Effect.raceFirst(Deferred.await(owner.loaded), closedFailure)
+        if (owner.refusedNavigationUrl !== undefined) return yield* refusedNavigationError()
         const snapshot = yield* settleAndSnapshot(owner, attached.sessionId, options)
+        if (owner.refusedNavigationUrl !== undefined) return yield* refusedNavigationError()
         return {
           finalUrl: snapshot.url,
           title: snapshot.title,

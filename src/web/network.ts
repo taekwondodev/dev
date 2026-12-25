@@ -1,4 +1,8 @@
 import { BlockList, isIP } from 'node:net'
+import type * as Dns from 'node:dns'
+import type * as Http from 'node:http'
+import type * as Https from 'node:https'
+import type * as Zlib from 'node:zlib'
 import * as Duration from 'effect/Duration'
 import * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
@@ -135,6 +139,84 @@ export const defaultFetchLimits: FetchLimits = {
 
 export type WebFetch = typeof globalThis.fetch
 
+export interface DnsAddress {
+  readonly address: string
+  readonly family: 4 | 6
+}
+
+export type DnsLookup = (hostname: string) => Promise<readonly DnsAddress[]>
+
+const dnsModule = (): typeof Dns => process.getBuiltinModule('node:dns')
+const httpModule = (): typeof Http => process.getBuiltinModule('node:http')
+const httpsModule = (): typeof Https => process.getBuiltinModule('node:https')
+const zlibModule = (): typeof Zlib => process.getBuiltinModule('node:zlib')
+
+export const defaultDnsLookup: DnsLookup = async hostname => {
+  const results = await dnsModule().promises.lookup(hostname, { all: true, verbatim: true })
+  return results
+    .filter(
+      (entry): entry is { readonly address: string; readonly family: 4 | 6 } =>
+        entry.family === 4 || entry.family === 6
+    )
+    .map(entry => ({ address: entry.address, family: entry.family }))
+}
+
+export const resolvePublicAddresses = (
+  hostname: string,
+  lookup: DnsLookup = defaultDnsLookup
+): Effect.Effect<readonly DnsAddress[], WebNetworkError> =>
+  Effect.suspend(() => {
+    const normalized = normalizedHost(hostname)
+    const family = isIP(normalized)
+    if (family === 4 || family === 6) {
+      return isPublicAddress(normalized)
+        ? Effect.succeed<readonly DnsAddress[]>([{ address: normalized, family }])
+        : Effect.fail(
+            refuseNetwork(
+              'destination',
+              `Non-public address refused before connecting: ${normalized}`
+            )
+          )
+    }
+    return Effect.tryPromise({
+      try: () => lookup(normalized),
+      catch: cause =>
+        refuseNetwork('connection', `${normalized} could not be resolved: ${errorText(cause)}`),
+    }).pipe(
+      Effect.flatMap(addresses => {
+        if (addresses.length === 0)
+          return Effect.fail(
+            refuseNetwork('connection', `${normalized} resolved to no network addresses`)
+          )
+        for (const entry of addresses) {
+          if (!isPublicAddress(entry.address))
+            return Effect.fail(
+              refuseNetwork(
+                'destination',
+                `Non-public address refused after DNS lookup for ${normalized}: ${entry.address}`
+              )
+            )
+        }
+        return Effect.succeed(addresses)
+      })
+    )
+  })
+
+export const isPublicHostname = async (
+  hostname: string,
+  lookup: DnsLookup = defaultDnsLookup
+): Promise<boolean> => {
+  const normalized = normalizedHost(hostname)
+  if (normalized === '') return false
+  if (isIP(normalized) !== 0) return isPublicAddress(normalized)
+  try {
+    const addresses = await lookup(normalized)
+    return addresses.length > 0 && addresses.every(entry => isPublicAddress(entry.address))
+  } catch {
+    return false
+  }
+}
+
 export interface FetchedResponse {
   readonly requestedUrl: string
   readonly finalUrl: string
@@ -150,6 +232,7 @@ export interface FetchOptions {
   readonly limits?: FetchLimits
   readonly signal?: AbortSignal
   readonly fetch?: WebFetch
+  readonly lookup?: DnsLookup
 }
 
 const requestHeaders = {
@@ -293,18 +376,279 @@ const performRequest = (
     )
   })
 
+const toFetchHeaders = (raw: Http.IncomingHttpHeaders): Headers => {
+  const headers = new Headers()
+  for (const [key, value] of Object.entries(raw)) {
+    if (value === undefined) continue
+    if (Array.isArray(value)) {
+      for (const item of value) headers.append(key, item)
+    } else {
+      headers.set(key, value)
+    }
+  }
+  return headers
+}
+
+const decodeContentStream = (
+  response: Http.IncomingMessage,
+  encoding: string | undefined
+): Http.IncomingMessage | Zlib.Gunzip | Zlib.Inflate | Zlib.BrotliDecompress => {
+  const normalized = encoding?.split(',')[0]?.trim().toLowerCase()
+  if (normalized === 'gzip' || normalized === 'x-gzip')
+    return response.pipe(zlibModule().createGunzip())
+  if (normalized === 'deflate') return response.pipe(zlibModule().createInflate())
+  if (normalized === 'br') return response.pipe(zlibModule().createBrotliDecompress())
+  return response
+}
+
+const readNodeBodyCapped = (
+  response: Http.IncomingMessage,
+  maxBytes: number,
+  onStream: (destroy: () => void) => void
+): Promise<{ readonly body: Uint8Array; readonly truncated: boolean }> =>
+  new Promise((resolve, reject) => {
+    const encoding =
+      typeof response.headers['content-encoding'] === 'string'
+        ? response.headers['content-encoding']
+        : undefined
+    const rawLimit = Math.max(maxBytes * 2, 16 * 1024 * 1024)
+    let rawReceived = 0
+    const stream = decodeContentStream(response, encoding)
+    const chunks: Uint8Array[] = []
+    let received = 0
+    let truncated = false
+    let settled = false
+    const destroyStreams = () => {
+      if (stream !== response) stream.destroy()
+      response.destroy()
+    }
+    onStream(destroyStreams)
+    const finish = () => {
+      if (settled) return
+      settled = true
+      resolve({ body: concatBytes(chunks, received), truncated })
+    }
+    const fail = (cause: unknown) => {
+      if (settled) return
+      settled = true
+      destroyStreams()
+      reject(cause)
+    }
+    const stopEarly = () => {
+      truncated = true
+      destroyStreams()
+      finish()
+    }
+    response.on('aborted', () => fail(new Error('Response aborted before completing')))
+    response.on('close', () => {
+      if (!settled && !response.complete) fail(new Error('Response closed before completing'))
+    })
+    if (stream !== response) {
+      response.on('data', (chunk: Buffer) => {
+        if (settled) return
+        rawReceived += chunk.byteLength
+        if (rawReceived > rawLimit) stopEarly()
+      })
+      response.on('error', fail)
+    }
+    stream.on('data', (rawChunk: Buffer | string) => {
+      if (settled) return
+      const chunk = typeof rawChunk === 'string' ? Buffer.from(rawChunk) : rawChunk
+      const room = maxBytes - received
+      if (chunk.byteLength > room) {
+        if (room > 0) {
+          chunks.push(chunk.subarray(0, room))
+          received += room
+        }
+        stopEarly()
+        return
+      }
+      chunks.push(chunk)
+      received += chunk.byteLength
+    })
+    stream.on('end', () => {
+      if (!response.complete && !truncated) {
+        fail(new Error('Response ended before completing'))
+        return
+      }
+      finish()
+    })
+    stream.on('close', () => {
+      if (!settled) fail(new Error('Response stream closed before completing'))
+    })
+    stream.on('error', fail)
+  })
+
+const makePinnedLookup = (
+  addresses: readonly DnsAddress[]
+): NonNullable<Http.RequestOptions['lookup']> =>
+  ((_hostname: string, options: unknown, callback: (...args: unknown[]) => void): void => {
+    const wantAll =
+      typeof options === 'object' && options !== null && 'all' in options && options.all === true
+    if (wantAll) {
+      callback(
+        null,
+        addresses.map(entry => ({ address: entry.address, family: entry.family }))
+      )
+      return
+    }
+    const first = addresses[0]
+    if (first === undefined) {
+      callback(new Error('No resolved public address'))
+      return
+    }
+    callback(null, first.address, first.family)
+  }) as NonNullable<Http.RequestOptions['lookup']>
+
+let pinnedHttpAgent: Http.Agent | undefined
+let pinnedHttpsAgent: Https.Agent | undefined
+
+const agentFor = (protocol: string): Http.Agent | Https.Agent => {
+  if (protocol === 'https:') {
+    pinnedHttpsAgent ??= new (httpsModule().Agent)({ keepAlive: true })
+    return pinnedHttpsAgent
+  }
+  pinnedHttpAgent ??= new (httpModule().Agent)({ keepAlive: true })
+  return pinnedHttpAgent
+}
+
+export const performPinnedRequest = (
+  url: URL,
+  addresses: readonly DnsAddress[],
+  maxBytes: number,
+  signal: AbortSignal | undefined
+): Effect.Effect<
+  {
+    readonly status: number
+    readonly headers: Headers
+    readonly body: Uint8Array
+    readonly truncated: boolean
+  },
+  WebNetworkError
+> =>
+  Effect.callback(resume => {
+    let settled = false
+    let aborted = false
+    let destroyActiveStream: (() => void) | undefined
+    const finish = (
+      effect: Effect.Effect<
+        {
+          readonly status: number
+          readonly headers: Headers
+          readonly body: Uint8Array
+          readonly truncated: boolean
+        },
+        WebNetworkError
+      >
+    ) => {
+      if (settled) return
+      settled = true
+      if (signal !== undefined) signal.removeEventListener('abort', onAbort)
+      resume(effect)
+    }
+    const transport = url.protocol === 'https:' ? httpsModule() : httpModule()
+    const request = transport.request(
+      url,
+      {
+        method: 'GET',
+        agent: agentFor(url.protocol),
+        headers: {
+          ...requestHeaders,
+          'accept-encoding': 'gzip, deflate, br',
+        },
+        lookup: makePinnedLookup(addresses),
+      },
+      response => {
+        const status = response.statusCode ?? 0
+        const headers = toFetchHeaders(response.headers)
+        const location = headers.get('location')
+        if (redirectStatuses.has(status) && location !== null) {
+          response.destroy()
+          finish(
+            Effect.succeed({
+              status,
+              headers,
+              body: new Uint8Array(),
+              truncated: false,
+            })
+          )
+          return
+        }
+        readNodeBodyCapped(response, maxBytes, destroy => {
+          destroyActiveStream = destroy
+        }).then(
+          ({ body, truncated }) => {
+            finish(Effect.succeed({ status, headers, body, truncated }))
+          },
+          (cause: unknown) => {
+            finish(
+              Effect.fail(
+                refuseNetwork(
+                  'connection',
+                  `${url.origin} could not be read: ${aborted ? 'the read was cancelled' : errorText(cause)}`
+                )
+              )
+            )
+          }
+        )
+      }
+    )
+    const onAbort = () => {
+      aborted = true
+      destroyActiveStream?.()
+      request.destroy()
+      finish(
+        Effect.fail(
+          refuseNetwork('connection', `${url.origin} could not be read: the read was cancelled`)
+        )
+      )
+    }
+    request.on('error', cause => {
+      finish(
+        Effect.fail(
+          refuseNetwork(
+            'connection',
+            `${url.origin} could not be read: ${aborted ? 'the read was cancelled' : errorText(cause)}`
+          )
+        )
+      )
+    })
+    if (signal !== undefined) {
+      if (signal.aborted) {
+        onAbort()
+        return Effect.void
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+    }
+    request.end()
+    return Effect.sync(() => {
+      aborted = true
+      if (signal !== undefined) signal.removeEventListener('abort', onAbort)
+      destroyActiveStream?.()
+      request.destroy()
+    })
+  })
+
 export const fetchPublic = Effect.fnUntraced(function* (
   input: string,
   options: FetchOptions = {}
 ): Effect.fn.Return<FetchedResponse, WebNetworkError> {
-  const { limits = defaultFetchLimits, signal, fetch: fetchImpl = globalThis.fetch } = options
+  const { limits = defaultFetchLimits, signal, fetch: fetchImpl, lookup } = options
   const requested = yield* validateUrl(input)
   let current = requested
   const redirects: string[] = []
   return yield* Effect.timeoutOrElse(
     Effect.gen(function* () {
       for (;;) {
-        const response = yield* performRequest(current, limits.maxBytes, signal, fetchImpl)
+        const response =
+          fetchImpl === undefined
+            ? yield* Effect.flatMap(resolvePublicAddresses(current.hostname, lookup), addresses =>
+                performPinnedRequest(current, addresses, limits.maxBytes, signal)
+              )
+            : yield* Effect.gen(function* () {
+                if (lookup !== undefined) yield* resolvePublicAddresses(current.hostname, lookup)
+                return yield* performRequest(current, limits.maxBytes, signal, fetchImpl)
+              })
         const location = response.headers.get('location')
         if (redirectStatuses.has(response.status) && location !== null) {
           if (redirects.length >= limits.maxRedirects)
