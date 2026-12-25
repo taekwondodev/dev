@@ -134,35 +134,83 @@ await claim(
   () => {
     const seenMessages: unknown[] = []
     class FakeAssistant {
+      static presentationHooks?: {
+        transformMessage?: (message: unknown, isStreaming: boolean) => unknown
+        transformRender?: (
+          lines: readonly string[],
+          state: {
+            component: FakeAssistant
+            width: number
+            isStreaming: boolean
+            hasToolCalls: boolean
+            lastMessage?: unknown
+          }
+        ) => readonly string[]
+      }
       lastMessage: unknown
       hasToolCalls = false
       isStreaming = false
       updateContent(message: unknown): void {
-        seenMessages.push(message)
         this.lastMessage = message
+        const rendered =
+          FakeAssistant.presentationHooks?.transformMessage?.(message, this.isStreaming) ?? message
+        seenMessages.push(rendered)
       }
-      render(): string[] {
-        return [`${ESC}]133;A${BEL}Hello ${ESC}[0mworld`]
+      render(width = 40): readonly string[] {
+        const lines = [`${ESC}]133;A${BEL}Hello ${ESC}[0mworld`]
+        return (
+          FakeAssistant.presentationHooks?.transformRender?.(lines, {
+            component: this,
+            width,
+            isStreaming: this.isStreaming,
+            hasToolCalls: this.hasToolCalls,
+            lastMessage: this.lastMessage,
+          }) ?? lines
+        )
       }
     }
     class FakeTool {
+      static renderOverride?: (state: {
+        component: FakeTool
+        toolName: string
+        result?: { details?: unknown }
+        width: number
+      }) => readonly string[] | undefined
       toolName: string
       result?: { details?: unknown }
       constructor(toolName: string, result?: { details?: unknown }) {
         this.toolName = toolName
         this.result = result
       }
-      render(): string[] {
-        return ['stock-tool']
+      render(width = 40): readonly string[] {
+        return (
+          FakeTool.renderOverride?.({
+            component: this,
+            toolName: this.toolName,
+            result: this.result,
+            width,
+          }) ?? ['stock-tool']
+        )
       }
     }
     class FakeCustomMessage {
+      static renderOverride?: (state: {
+        component: FakeCustomMessage
+        message: unknown
+        width: number
+      }) => readonly string[] | undefined
       message: unknown
       constructor(message: unknown) {
         this.message = message
       }
-      render(): string[] {
-        return ['stock-custom']
+      render(width = 40): readonly string[] {
+        return (
+          FakeCustomMessage.renderOverride?.({
+            component: this,
+            message: this.message,
+            width,
+          }) ?? ['stock-custom']
+        )
       }
     }
 
@@ -225,12 +273,9 @@ await claim(
       assert.ok(customFail.render().join('\n').includes(idA))
     } finally {
       setHushPresentation(false)
-      const registry = globalThis as typeof globalThis & Record<symbol, unknown>
-      delete registry[Symbol.for('dev:hush:assistant-layout:provider-alerts-only')]
-      delete registry[
-        Symbol.for('dev:hush:conversation-tool-shell-layout:agent-failures-red-spaced')
-      ]
-      delete registry[Symbol.for('dev:hush:dev-work-messages:agent-failures-red-spaced')]
+      FakeAssistant.presentationHooks = undefined
+      FakeTool.renderOverride = undefined
+      FakeCustomMessage.renderOverride = undefined
     }
   }
 )

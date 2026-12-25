@@ -29,8 +29,8 @@ import * as Scope from 'effect/Scope'
 import { LAUNCHER_CLI_ITEMS } from '../../src/launcher/cli.ts'
 import {
   bindPiRuntimeLifecycle,
+  filterToolExpansionStatus,
   showUpdateNotice,
-  silenceToolExpansionStatus,
 } from '../../src/launcher/pi-hooks.ts'
 import { resolveRepositoryTrust } from '../../src/launcher/project-trust.ts'
 import {
@@ -2151,18 +2151,31 @@ try {
       assert.equal(lifecycleBound.dispose, disposeForDev)
       assert.deepEqual(order, ['compaction', 'session-end', 'workspace-host', 'session-guard'])
 
-      const shown: string[] = []
-      const mode = {
-        showStatus(message: string) {
-          shown.push(message)
+      assert.equal(filterToolExpansionStatus('Tool output: expanded'), false)
+      assert.equal(filterToolExpansionStatus('Tool output: collapsed'), false)
+      assert.equal(filterToolExpansionStatus('Saved checkpoint'), true)
+
+      const noticeHostComponents: unknown[] = []
+      showUpdateNotice(
+        {
+          appendChatNotice(components: readonly unknown[]) {
+            noticeHostComponents.push(...components)
+          },
         },
-      }
-      silenceToolExpansionStatus({})
-      silenceToolExpansionStatus(mode)
-      mode.showStatus('Tool output: expanded')
-      mode.showStatus('Tool output: collapsed')
-      mode.showStatus('Saved checkpoint')
-      assert.deepEqual(shown, ['Saved checkpoint'])
+        pi,
+        {
+          localSha: '1111111111111111111111111111111111111111',
+          remoteSha: '2222222222222222222222222222222222222222',
+        },
+        {
+          notify: () => undefined,
+          theme: { fg: (_color: string, text: string) => text },
+        } as unknown as Pi.ExtensionUIContext,
+        undefined,
+        update => `Update available: ${update.remoteSha.slice(0, 7)}`,
+        () => ['update line']
+      )
+      assert.equal(noticeHostComponents.length, 4)
 
       const notifications: { readonly message: string; readonly level: string }[] = []
       showUpdateNotice(

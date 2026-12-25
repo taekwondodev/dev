@@ -306,7 +306,6 @@ await claim(
       .map(file => relative(checkout, file))
       .toSorted()
     assert.deepEqual(toolRegistrations, [
-      'src/launcher/codemode-output-limit.ts',
       'src/web/extension.ts',
       'src/work/extension.ts',
       'src/workspace/host.ts',

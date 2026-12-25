@@ -12,11 +12,7 @@ import type { WorkspaceHost, WorkspaceLifecycle } from '../../workspace/index.ts
 import type { CoordinationOptions } from '../../workspace/runtime-coordination.ts'
 import { requestCleanup } from '../cleanup-launch.ts'
 import { fromPromise, fromSync, type LauncherError } from './cli.ts'
-import {
-  bindPiRuntimeLifecycle,
-  showUpdateNotice,
-  silenceToolExpansionStatus,
-} from '../pi-hooks.ts'
+import { bindPiRuntimeLifecycle, filterToolExpansionStatus, showUpdateNotice } from '../pi-hooks.ts'
 import { globalPiAgentDir } from '../preferences.ts'
 import type { ComposedResources, Profile } from '../profiles.ts'
 import type { SessionEnd, SignalCode } from '../session-end.ts'
@@ -75,9 +71,9 @@ const runInteractive = Effect.fnUntraced(function* (
 ): Effect.fn.Return<void, LauncherError> {
   const mode = new api.InteractiveMode(runtime, {
     ...interactiveStartup(runtime),
+    statusFilter: filterToolExpansionStatus,
     ...(terminal === undefined ? {} : { terminal }),
   })
-  silenceToolExpansionStatus(mode)
   yield* Effect.raceFirst(
     fromPromise('Pi interactive mode failed', async () => {
       if (updateNotice !== undefined) {

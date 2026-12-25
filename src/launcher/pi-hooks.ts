@@ -25,23 +25,16 @@ export const bindPiRuntimeLifecycle = <Runtime extends AgentSessionRuntime>(
 
 const toolExpansionStatus = /^Tool output: (?:expanded|collapsed)$/
 
-export const silenceToolExpansionStatus = (mode: object): void => {
-  const target = mode as { showStatus?: (message: string) => void }
-  const { showStatus } = target
-  if (typeof showStatus !== 'function') return
-  target.showStatus = function (this: object, message: string) {
-    if (!toolExpansionStatus.test(message)) showStatus.call(this, message)
-  }
-}
+export const filterToolExpansionStatus = (message: string): boolean =>
+  !toolExpansionStatus.test(message)
 
 interface NoticeComponent {
   render(width: number): readonly string[]
   invalidate(): void
 }
 
-interface InteractiveChatHost {
-  readonly chatContainer?: { readonly addChild: (component: NoticeComponent) => void }
-  readonly ui?: { readonly requestRender: () => void }
+interface InteractiveNoticeHost {
+  readonly appendChatNotice?: (components: readonly NoticeComponent[]) => void
 }
 
 const makeUpdateBorder = (api: PiApi, borderColor: (text: string) => string): NoticeComponent =>
@@ -62,11 +55,8 @@ export const showUpdateNotice = (
   renderUpdateNoticeLines: typeof LauncherSessionModules.renderUpdateNoticeLines
 ): void => {
   if (uiContext === undefined) return
-  const host = mode as InteractiveChatHost
-  if (
-    typeof host.chatContainer?.addChild !== 'function' ||
-    typeof host.ui?.requestRender !== 'function'
-  ) {
+  const host = mode as InteractiveNoticeHost
+  if (typeof host.appendChatNotice !== 'function') {
     uiContext.notify(formatUpdateNoticeText(update), 'info')
     return
   }
@@ -77,9 +67,10 @@ export const showUpdateNotice = (
     render: width => renderUpdateNoticeLines(update, uiContext.theme, width, tui?.wrapTextWithAnsi),
     invalidate: () => undefined,
   }
-  host.chatContainer.addChild(spacer)
-  host.chatContainer.addChild(makeUpdateBorder(api, borderColor))
-  host.chatContainer.addChild(body)
-  host.chatContainer.addChild(makeUpdateBorder(api, borderColor))
-  host.ui.requestRender()
+  host.appendChatNotice([
+    spacer,
+    makeUpdateBorder(api, borderColor),
+    body,
+    makeUpdateBorder(api, borderColor),
+  ])
 }

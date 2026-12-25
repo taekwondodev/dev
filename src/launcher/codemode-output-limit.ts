@@ -2,12 +2,7 @@ import * as Effect from 'effect/Effect'
 import * as Predicate from 'effect/Predicate'
 import type * as Pi from '@earendil-works/pi-coding-agent'
 import { CODEMODE_TOOL, isIntegratedCodemode } from '../core/integrated-tools.ts'
-import {
-  getCachedPiCodemodeParser,
-  loadPiCodemodeParser,
-  type ParseCodemodeSource,
-  type ParsedCodemodeSource,
-} from '../core/pi-internals.ts'
+import type { ParseCodemodeSource, ParsedCodemodeSource } from '../core/pi-internals.ts'
 import type { PiApi, PiError } from '../core/pi-runtime.ts'
 
 export type { ParseCodemodeSource } from '../core/pi-internals.ts'
@@ -31,44 +26,19 @@ export const withOutputLimit = (parse: ParseCodemodeSource, source: string): str
   return parsed.code === source ? `${line}\n${source}` : `${line}${parsed.code}`
 }
 
-const PI_EXAMPLE = '"max_output_tokens": 10000'
-
 export const EDIT_BATCH_GUIDANCE =
   'Do not wrap tools.edit or tools.write in Promise.all: if one call fails, sibling calls are reported cancelled while their writes may still finish on disk. Use sequential await or Promise.allSettled instead.'
-
-const withLimitExample = (description: string): string =>
-  description.replace(PI_EXAMPLE, `"max_output_tokens": ${CODEMODE_OUTPUT_TOKENS}`)
-
-const withCodemodeDescription = (description: string): string => {
-  const updated = withLimitExample(description)
-  return updated.includes(EDIT_BATCH_GUIDANCE)
-    ? updated
-    : `${updated.trimEnd()}\n\n${EDIT_BATCH_GUIDANCE}`
-}
-
-const showingOutputLimit =
-  (codemode: Pi.ExtensionFactory): Pi.ExtensionFactory =>
-  pi =>
-    codemode({
-      ...pi,
-      registerTool: tool =>
-        pi.registerTool(
-          tool.name === CODEMODE_TOOL
-            ? { ...tool, description: withCodemodeDescription(tool.description) }
-            : tool
-        ),
-    })
 
 export const createCodemodeExtension = (
   api: Pick<PiApi, 'createCodemodeExtension'>,
   options?: { readonly models?: boolean }
 ): Pi.ExtensionFactory =>
-  showingOutputLimit(
-    api.createCodemodeExtension({
-      mode: 'only',
-      ...(options?.models === undefined ? {} : { models: options.models }),
-    })
-  )
+  api.createCodemodeExtension({
+    mode: 'only',
+    defaultMaxOutputTokens: CODEMODE_OUTPUT_TOKENS,
+    descriptionSuffix: EDIT_BATCH_GUIDANCE,
+    ...(options?.models === undefined ? {} : { models: options.models }),
+  })
 
 const CUT_HEADER =
   /^Warning: truncated output \(original token count: (\d+)\)\nTotal output lines: (\d+)\n\n/
@@ -230,46 +200,29 @@ export const withFailureCallSummary = (text: string, details: unknown): string =
   return `${text.slice(0, -expected.length)}${FAILURE_CALLS_PREFIX}${formatted.join(', ')}${warning}`
 }
 
-export const loadCodemodeOutputLimit = (
-  packageRoot: string
-): Effect.Effect<Pi.ExtensionFactory, PiError> => {
-  let loadedParser: ParseCodemodeSource | undefined = getCachedPiCodemodeParser(packageRoot)
-  const factory: Pi.ExtensionFactory = pi => {
-    pi.on('tool_call', event => {
-      if (event.toolName !== CODEMODE_TOOL) return undefined
-      const tool = pi.getAllTools().find(candidate => candidate.name === event.toolName)
-      const { code } = event.input
-      if (!isIntegratedCodemode(tool) || typeof code !== 'string') return undefined
-      if (loadedParser !== undefined) {
-        event.input.code = withOutputLimit(loadedParser, code)
-        return undefined
-      }
-      return loadPiCodemodeParser(packageRoot).then(parseCodemodeSource => {
-        loadedParser = parseCodemodeSource
-        event.input.code = withOutputLimit(parseCodemodeSource, code)
-        return undefined
-      })
+const codemodeOutputLimitFactory: Pi.ExtensionFactory = pi => {
+  pi.on('tool_result', event => {
+    if (event.toolName !== CODEMODE_TOOL) return undefined
+    const path = savedOutputPath(event.details)
+    const hasFailureCalls = event.isError && failureCalls(event.details) !== undefined
+    if (path === undefined && !hasFailureCalls) return undefined
+    const tool = pi.getAllTools().find(candidate => candidate.name === event.toolName)
+    if (!isIntegratedCodemode(tool)) return undefined
+    let changed = false
+    const content = event.content.map(item => {
+      if (item.type !== 'text') return item
+      let text = path === undefined ? item.text : withRecoveryHint(item.text, path)
+      if (hasFailureCalls) text = withFailureCallSummary(text, event.details)
+      changed ||= text !== item.text
+      return { ...item, text }
     })
-    pi.on('tool_result', event => {
-      if (event.toolName !== CODEMODE_TOOL) return undefined
-      const path = savedOutputPath(event.details)
-      const hasFailureCalls = event.isError && failureCalls(event.details) !== undefined
-      if (path === undefined && !hasFailureCalls) return undefined
-      const tool = pi.getAllTools().find(candidate => candidate.name === event.toolName)
-      if (!isIntegratedCodemode(tool)) return undefined
-      let changed = false
-      const content = event.content.map(item => {
-        if (item.type !== 'text') return item
-        let text = path === undefined ? item.text : withRecoveryHint(item.text, path)
-        if (hasFailureCalls) text = withFailureCallSummary(text, event.details)
-        changed ||= text !== item.text
-        return { ...item, text }
-      })
-      if (!changed) return undefined
-      return event.structuredContent === undefined
-        ? { content }
-        : { content, structuredContent: event.structuredContent }
-    })
-  }
-  return Effect.succeed(factory)
+    if (!changed) return undefined
+    return event.structuredContent === undefined
+      ? { content }
+      : { content, structuredContent: event.structuredContent }
+  })
 }
+
+export const loadCodemodeOutputLimit = (
+  _packageRoot: string
+): Effect.Effect<Pi.ExtensionFactory, PiError> => Effect.succeed(codemodeOutputLimitFactory)

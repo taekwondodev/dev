@@ -301,7 +301,19 @@ await claim(
     }
     const leadCodemode = await register()
     const childCodemode = await register({ models: false })
-    assert.deepEqual(received, [{ mode: 'only' }, { mode: 'only', models: false }])
+    assert.deepEqual(received, [
+      {
+        mode: 'only',
+        defaultMaxOutputTokens: CODEMODE_OUTPUT_TOKENS,
+        descriptionSuffix: EDIT_BATCH_GUIDANCE,
+      },
+      {
+        mode: 'only',
+        defaultMaxOutputTokens: CODEMODE_OUTPUT_TOKENS,
+        descriptionSuffix: EDIT_BATCH_GUIDANCE,
+        models: false,
+      },
+    ])
     for (const tool of [leadCodemode, childCodemode]) {
       assert.ok(
         tool.description.includes(

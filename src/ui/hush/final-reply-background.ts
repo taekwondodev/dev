@@ -5,13 +5,6 @@ import type {
 import type { PiApi } from '../../core/pi-runtime.ts'
 import type { TerminalModule } from '../../core/terminal-module.ts'
 
-interface AssistantInternals {
-  readonly lastMessage?: { readonly stopReason?: string }
-  readonly hasToolCalls: boolean
-  readonly isStreaming: boolean
-}
-
-const ORIGINAL_RENDER = Symbol.for('dev:hush:final-reply-background')
 const SATURATION = 0.08
 const LIGHTNESS_LIFT = 0.03
 const ESC = String.fromCharCode(0x1b)
@@ -19,10 +12,6 @@ const BEL = String.fromCharCode(0x07)
 const OSC_133_PREFIX = `${ESC}]133;`
 const CSI_PREFIX = `${ESC}[`
 const BG_RESET_SUFFIX = `${ESC}[49m`
-
-type Prototype = typeof PiAssistantMessageComponent.prototype & {
-  [ORIGINAL_RENDER]?: (width: number) => readonly string[]
-}
 
 interface CachedFinalReply {
   readonly source: readonly string[]
@@ -129,36 +118,32 @@ export const installFinalReplyBackground = (
   tui: TerminalModule,
   currentTheme: () => Theme | undefined
 ): void => {
-  const prototype = api.AssistantMessageComponent?.prototype as Prototype | undefined
-  const original = prototype?.[ORIGINAL_RENDER] ?? prototype?.render
-  if (prototype === undefined || typeof original !== 'function') {
-    throw new Error('Hush requires Pi AssistantMessageComponent.render')
+  const { AssistantMessageComponent } = api
+  if (typeof AssistantMessageComponent !== 'function') {
+    throw new Error('Hush requires Pi AssistantMessageComponent')
   }
   const cache = new WeakMap<PiAssistantMessageComponent, CachedFinalReply>()
-  prototype[ORIGINAL_RENDER] = original
-  prototype.render = function (
-    this: PiAssistantMessageComponent,
-    width: number
-  ): readonly string[] {
-    const lines = original.call(this, width)
-    const state = this as unknown as AssistantInternals
-    const isFinal =
-      !state.isStreaming && !state.hasToolCalls && state.lastMessage?.stopReason === 'stop'
-    const theme = isFinal && lines.length > 0 ? currentTheme() : undefined
-    if (theme === undefined) return lines
+  AssistantMessageComponent.presentationHooks = {
+    ...AssistantMessageComponent.presentationHooks,
+    transformRender: (lines, state) => {
+      const isFinal =
+        !state.isStreaming && !state.hasToolCalls && state.lastMessage?.stopReason === 'stop'
+      const theme = isFinal && lines.length > 0 ? currentTheme() : undefined
+      if (theme === undefined) return lines
 
-    const bg = finalReplyBackground(tui, theme)
-    const cached = cache.get(this)
-    if (
-      cached !== undefined &&
-      cached.source === lines &&
-      cached.width === width &&
-      cached.bg === bg
-    ) {
-      return cached.lines
-    }
-    const styled = lines.map(line => withBackground(tui, line, width, bg))
-    cache.set(this, { source: lines, width, bg, lines: styled })
-    return styled
+      const bg = finalReplyBackground(tui, theme)
+      const cached = cache.get(state.component)
+      if (
+        cached !== undefined &&
+        cached.source === lines &&
+        cached.width === state.width &&
+        cached.bg === bg
+      ) {
+        return cached.lines
+      }
+      const styled = lines.map(line => withBackground(tui, line, state.width, bg))
+      cache.set(state.component, { source: lines, width: state.width, bg, lines: styled })
+      return styled
+    },
   }
 }
