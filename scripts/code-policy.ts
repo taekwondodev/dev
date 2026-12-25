@@ -361,6 +361,128 @@ const walkScope = (root: unknown, visit: (node: AstNode) => 'skip' | void): void
   step(root, true)
 }
 
+const AST_METADATA_KEYS = new Set([
+  'parent',
+  'loc',
+  'range',
+  'start',
+  'end',
+  'raw',
+  'tokens',
+  'comments',
+])
+
+const sameAst = (left: unknown, right: unknown): boolean => {
+  if (Object.is(left, right)) return true
+  if (Array.isArray(left) && Array.isArray(right)) {
+    if (left.length !== right.length) return false
+    return left.every((item, index) => sameAst(item, right[index]))
+  }
+  if (Array.isArray(left) || Array.isArray(right)) return false
+  if (left instanceof RegExp || right instanceof RegExp)
+    return (
+      left instanceof RegExp &&
+      right instanceof RegExp &&
+      left.source === right.source &&
+      left.flags === right.flags
+    )
+  if (typeof left !== 'object' || left === null || typeof right !== 'object' || right === null)
+    return false
+  const leftRecord = left as Record<string, unknown>
+  const rightRecord = right as Record<string, unknown>
+  const leftKeys = Object.keys(leftRecord).filter(key => !AST_METADATA_KEYS.has(key))
+  const rightKeys = Object.keys(rightRecord).filter(key => !AST_METADATA_KEYS.has(key))
+  if (leftKeys.length !== rightKeys.length) return false
+  for (const key of leftKeys) {
+    if (!Object.hasOwn(rightRecord, key)) return false
+    if (!sameAst(leftRecord[key], rightRecord[key])) return false
+  }
+  return true
+}
+
+const normalizeBranch = (node: unknown): AstNode | undefined => {
+  if (!isAstNode(node)) return undefined
+  if (node.type === 'BlockStatement' && Array.isArray(node.body)) {
+    const body = node.body as readonly unknown[]
+    if (body.length === 1 && isAstNode(body[0])) return body[0]
+  }
+  return node
+}
+
+const isBooleanLiteralExpression = (node: unknown): boolean => {
+  if (!isAstNode(node)) return false
+  if (node.type === 'Literal' && typeof node.value === 'boolean') return true
+  if (node.type === 'ConditionalExpression')
+    return isBooleanLiteralExpression(node.consequent) && isBooleanLiteralExpression(node.alternate)
+  return false
+}
+
+const collectVacuousTestNodes = (root: unknown): ReadonlySet<AstNode> => {
+  const vacuousTests = new Set<AstNode>()
+  walkScope(root, current => {
+    if (
+      current.type === 'ConditionalExpression' &&
+      isAstNode(current.test) &&
+      sameAst(current.consequent, current.alternate)
+    ) {
+      vacuousTests.add(current.test)
+      return
+    }
+    if (current.type !== 'BlockStatement' || !Array.isArray(current.body)) return
+    const statements = current.body as readonly unknown[]
+    let tailTerminal: AstNode | undefined
+    for (let index = statements.length - 1; index >= 0; index -= 1) {
+      const statement = statements[index]
+      if (!isAstNode(statement)) {
+        tailTerminal = undefined
+        continue
+      }
+      if (statement.type === 'ReturnStatement' || statement.type === 'ThrowStatement') {
+        tailTerminal = statement
+        continue
+      }
+      if (statement.type !== 'IfStatement') {
+        tailTerminal = undefined
+        continue
+      }
+      const consequent = normalizeBranch(statement.consequent)
+      if (statement.alternate !== null && statement.alternate !== undefined) {
+        const alternate = normalizeBranch(statement.alternate)
+        if (consequent !== undefined && alternate !== undefined && sameAst(consequent, alternate)) {
+          if (isAstNode(statement.test)) vacuousTests.add(statement.test)
+          tailTerminal =
+            consequent.type === 'ReturnStatement' || consequent.type === 'ThrowStatement'
+              ? consequent
+              : undefined
+        } else {
+          tailTerminal = undefined
+        }
+        continue
+      }
+      if (
+        consequent !== undefined &&
+        tailTerminal !== undefined &&
+        sameAst(consequent, tailTerminal)
+      ) {
+        if (isAstNode(statement.test)) vacuousTests.add(statement.test)
+      } else {
+        tailTerminal = undefined
+      }
+    }
+  })
+  return vacuousTests
+}
+
+const isDescendantOfAny = (node: unknown, targets: ReadonlySet<AstNode>): boolean => {
+  if (targets.size === 0) return false
+  let current: unknown = node
+  while (isAstNode(current)) {
+    if (targets.has(current)) return true
+    current = current.parent
+  }
+  return false
+}
+
 const astObjectPath = (node: unknown): string[] | undefined => {
   if (!isAstNode(node)) return undefined
   if (node.type === 'Identifier' && typeof node.name === 'string') return [node.name]
@@ -694,12 +816,17 @@ const plugin = {
             }
             inspectTryBlock(node.block)
             if (!hasFsCall && !hasFsReadCall) return
+            const vacuousTests = collectVacuousTestNodes(handler.body)
             const ignoresError =
               handler.param === null ||
               (handler.param.type === 'Identifier' &&
                 context.sourceCode
                   .getDeclaredVariables(handler)
-                  .every(variable => variable.references.length === 0))
+                  .every(variable =>
+                    variable.references.every(ref =>
+                      isDescendantOfAny(ref.identifier, vacuousTests)
+                    )
+                  ))
             if (!ignoresError) return
             let throwsError = false
             let returnsBoolean = false
@@ -707,9 +834,7 @@ const plugin = {
               if (current.type === 'ThrowStatement') throwsError = true
               else if (
                 current.type === 'ReturnStatement' &&
-                isAstNode(current.argument) &&
-                current.argument.type === 'Literal' &&
-                typeof current.argument.value === 'boolean'
+                isBooleanLiteralExpression(current.argument)
               )
                 returnsBoolean = true
             })
@@ -717,6 +842,37 @@ const plugin = {
               context.report({ node: handler, messageId: 'blindFsRethrow' })
             if (hasFsReadCall && returnsBoolean)
               context.report({ node: handler, messageId: 'blindFsReadBoolean' })
+          },
+        }
+      },
+    } satisfies Rule,
+    'no-identical-branches': {
+      meta: {
+        type: 'problem',
+        schema: [],
+        messages: {
+          identicalTernary:
+            'Both branches of this ternary expression are identical. Remove the dead condition or distinguish the two outcomes.',
+          identicalIfElse:
+            'Both branches of this if/else statement are identical. Remove the dead condition or distinguish the two outcomes.',
+        },
+      },
+      createOnce(context) {
+        return {
+          ConditionalExpression(node) {
+            if (sameAst(node.consequent, node.alternate))
+              context.report({ node, messageId: 'identicalTernary' })
+          },
+          IfStatement(node) {
+            if (node.alternate === null) return
+            const consequent = normalizeBranch(node.consequent)
+            const alternate = normalizeBranch(node.alternate)
+            if (
+              consequent !== undefined &&
+              alternate !== undefined &&
+              sameAst(consequent, alternate)
+            )
+              context.report({ node, messageId: 'identicalIfElse' })
           },
         }
       },

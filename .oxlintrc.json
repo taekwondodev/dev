@@ -12,6 +12,7 @@
     }
   ],
   "rules": {
+    "dev/no-identical-branches": "error",
     "dev/no-source-comments": "error",
     "eqeqeq": "error",
     "eslint/no-case-declarations": "error",
