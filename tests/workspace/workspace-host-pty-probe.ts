@@ -14,6 +14,7 @@ import { join, resolve } from 'node:path'
 import * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
 import type {
+  AgentSessionRuntime,
   ExtensionAPI,
   ExtensionContext,
   ExtensionFactory,
@@ -23,8 +24,7 @@ import type {
   ToolInfo,
   UserBashEvent,
   UserBashEventResult,
-} from '../../node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/types.js'
-import type { AgentSessionRuntime } from '../../node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session-runtime.js'
+} from '@earendil-works/pi-coding-agent'
 import { errorText } from '../../src/core/error-text.ts'
 import { WorkResultSchema } from '../../src/work/domain.ts'
 import { childWorkspaceExtension } from '../../src/work/child-workspace.ts'

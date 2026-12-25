@@ -8,12 +8,9 @@ import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
 import * as Layer from 'effect/Layer'
 import * as Scope from 'effect/Scope'
-import type * as Pi from '../../node_modules/@earendil-works/pi-coding-agent/dist/index.js'
-import type * as PiEventStream from '../../node_modules/@earendil-works/pi-ai/dist/utils/event-stream.js'
-import type {
-  AssistantMessage,
-  Model,
-} from '../../node_modules/@earendil-works/pi-ai/dist/index.js'
+import type * as Pi from '@earendil-works/pi-coding-agent'
+import type * as PiEventStream from '@earendil-works/pi-ai/utils/event-stream'
+import type { AssistantMessage, Model } from '@earendil-works/pi-ai'
 import { fenceRuntimeDisposal } from '../../src/compaction/background.ts'
 import { makeRuntimeFactory, type RuntimeParts } from '../../src/launcher/runtime.ts'
 import { WorkOwner } from '../../src/work/controller.ts'

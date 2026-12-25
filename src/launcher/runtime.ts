@@ -176,7 +176,9 @@ const run = Effect.fnUntraced(function* (
         return { selection: resolvedSelection, prefetchedLaunch: prefetched }
       }),
       pi: diagnosticsWithoutPiApi
-        ? resolvePiPackage.pipe(Effect.map(packageInfo => ({ api: undefined, packageInfo })))
+        ? resolvePiPackage.pipe(
+            Effect.map(packageInfo => ({ api: undefined, tui: undefined, packageInfo }))
+          )
         : loadPi,
       sessionsPath: sessionDir(dataHome).pipe(
         Effect.mapError(error => toLauncherError(error, CANNOT_PREPARE_SESSION_DIRECTORY))
@@ -398,7 +400,7 @@ const run = Effect.fnUntraced(function* (
       })
     })
 
-  const terminalModule = makeTerminalModuleSource()
+  const terminalModule = makeTerminalModuleSource(pi.tui)
   const installationRoot = dependencies.coordination?.installationPath
   const updateCheck = options.probeRuntime
     ? { pending: undefined, due: false }

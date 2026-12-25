@@ -31,7 +31,8 @@ import {
   makeWorkspaceTool,
   workspaceToolParameters,
 } from '../../src/workspace/tool.ts'
-import { type JsonObject, type Tool, validateToolArguments } from '@earendil-works/pi-ai'
+import type * as PiAi from '@earendil-works/pi-ai'
+import type { JsonObject, Tool } from '@earendil-works/pi-ai'
 import {
   existingTaskArtifacts,
   formatReleaseResults,
@@ -53,7 +54,7 @@ import * as Exit from 'effect/Exit'
 import * as Scope from 'effect/Scope'
 import { switchNotRequested, type SwitchRequest } from '../../src/workspace/model-text.ts'
 import { classifyError } from '../../scripts/usage-facts.ts'
-import { makeClaims } from './workspace-check-support.ts'
+import { loadInstalledPi, makeClaims } from './workspace-check-support.ts'
 import { verdictName } from './workspace-completion-fixtures.ts'
 import type { ReleaseFault } from './workspace-release-fault-preload.ts'
 import {
@@ -61,6 +62,10 @@ import {
   type TestAttachment,
   type TestLifecycle,
 } from './workspace-test-lifecycle.ts'
+
+const { validateToolArguments } = await (
+  await loadInstalledPi()
+).importFromPi<typeof PiAi>('../pi-ai/dist/index.js')
 
 const sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'dev-workspace-release-check-')))
 const root = join(sandbox, 'authority')

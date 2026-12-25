@@ -10,6 +10,20 @@
     "verbatimModuleSyntax": true,
     "skipLibCheck": true,
     "types": ["node"],
+    "paths": {
+      "@earendil-works/pi-agent-core": ["./vendor/pi/packages/agent/dist/index.d.ts"],
+      "@earendil-works/pi-agent-core/*": ["./vendor/pi/packages/agent/dist/*.d.ts"],
+      "@earendil-works/pi-ai": ["./vendor/pi/packages/ai/dist/index.d.ts"],
+      "@earendil-works/pi-ai/*": ["./vendor/pi/packages/ai/dist/*.d.ts"],
+      "@earendil-works/pi-codemode": ["./vendor/pi/packages/codemode/dist/index.d.ts"],
+      "@earendil-works/pi-codemode/*": ["./vendor/pi/packages/codemode/dist/*.d.ts"],
+      "@earendil-works/pi-coding-agent": ["./vendor/pi/packages/coding-agent/dist/index.d.ts"],
+      "@earendil-works/pi-mcp": ["./vendor/pi/packages/mcp/dist/index.d.ts"],
+      "@earendil-works/pi-schema": ["./vendor/pi/packages/schema/dist/index.d.ts"],
+      "@earendil-works/pi-telemetry": ["./vendor/pi/packages/telemetry/dist/index.d.ts"],
+      "@earendil-works/pi-tui": ["./vendor/pi/packages/tui/dist/index.d.ts"],
+      "@earendil-works/pi-tui/*": ["./vendor/pi/packages/tui/dist/*.d.ts"]
+    },
     "plugins": [
       {
         "name": "@effect/language-service",

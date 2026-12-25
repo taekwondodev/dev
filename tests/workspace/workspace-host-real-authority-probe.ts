@@ -16,7 +16,7 @@ import type {
   ExtensionAPI,
   ExtensionContext,
   ExtensionFactory,
-} from '../../node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/types.js'
+} from '@earendil-works/pi-coding-agent'
 import { sweepAtQuit } from '../../src/launcher/quit-runtime.ts'
 import { makeSessionEnd } from '../../src/launcher/session-end.ts'
 import { runWorkspaceList } from '../../src/workspace/command.ts'

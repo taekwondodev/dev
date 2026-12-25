@@ -134,7 +134,7 @@
     "Atomics": "readonly",
     "SharedArrayBuffer": "readonly"
   },
-  "ignorePatterns": ["node_modules/**", "dist/**", "build/**", "coverage/**"],
+  "ignorePatterns": ["node_modules/**", "dist/**", "build/**", "coverage/**", "vendor/**"],
   "overrides": [
     {
       "files": ["**/*.ts"],

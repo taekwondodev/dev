@@ -32,7 +32,7 @@ import {
 } from '../../src/workspace/domain.ts'
 import { makeWorkspaceLifecycle } from '../../src/workspace/lifecycle.ts'
 import type { WorkspaceAdmission } from '../../src/workspace/shell.ts'
-import type { BashOperations } from '../../node_modules/@earendil-works/pi-coding-agent/dist/core/tools/bash.js'
+import type { BashOperations } from '@earendil-works/pi-coding-agent'
 
 const resolvedEntryPaths = new Map<string, string | null>()
 

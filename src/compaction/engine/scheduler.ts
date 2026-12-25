@@ -270,7 +270,6 @@ export const createCompactionRuntime = ({
   const generate = Effect.fnUntraced(function* (job: Preparation) {
     const result = yield* generateCompactionResult({
       job,
-      api,
       loadedNative,
       loadedPiAi,
       runFork,

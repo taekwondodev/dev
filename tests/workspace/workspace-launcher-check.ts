@@ -894,14 +894,33 @@ try {
   )
 
   await claim(
-    'the bundled Pi build that dev loads exports the names of the package entry that types it',
+    'the slim dev-bundle Pi build exports dev-needed symbols and prunes unused CLI/RPC/TUI chrome',
     async () => {
       const typed = await importFromPi<typeof pi>('dist/index.js')
       assert.notEqual(typed.SessionManager, pi.SessionManager)
-      assert.deepEqual(Object.keys(pi).toSorted(), Object.keys(typed).toSorted())
+      const typedKeys = new Set(Object.keys(typed))
+      const devOnly = new Set([
+        'parseCodemodeSource',
+        'VIRTUAL_MODEL_API',
+        'getThemeByName',
+        'theme',
+        'tui',
+      ])
+      for (const key of Object.keys(pi)) {
+        if (!devOnly.has(key)) assert.ok(typedKeys.has(key), `unexpected dev-bundle export: ${key}`)
+      }
+      for (const pruned of [
+        'main',
+        'runRpcMode',
+        'runPrintMode',
+        'RpcClient',
+        'ArminComponent',
+        'FooterComponent',
+      ])
+        assert.equal(pruned in pi, false, `pruned export should stay absent: ${pruned}`)
     }
   )
-  await claim('dev stops with the reason when the installed Pi fails to load', async () => {
+  await claim('dev stops with the reason when the bundled Pi fails to load', async () => {
     const brokenRelease = join(sandbox, 'broken-pi-release')
     const brokenPi = join(brokenRelease, 'node_modules', '@earendil-works', 'pi-coding-agent')
     mkdirSync(brokenPi, { recursive: true })
@@ -912,9 +931,10 @@ try {
         version: '0.0.0',
       })
     )
-    const brokenEntry = join(brokenPi, 'dist', 'bundle', 'index.js')
-    mkdirSync(join(brokenPi, 'dist', 'bundle'), { recursive: true })
+    const brokenEntry = join(brokenPi, 'dist', 'dev-bundle', 'index.js')
+    mkdirSync(join(brokenPi, 'dist', 'dev-bundle'), { recursive: true })
     writeFileSync(brokenEntry, "throw new Error('broken fixture Pi')\n")
+    writeFileSync(join(brokenPi, 'dist', 'dev-bundle', 'tui.js'), 'export {}\n')
     const outcome = await runLauncher(
       ['--data-home', dataHome, '--profile', profiles.defaultProfile],
       {
@@ -2034,9 +2054,9 @@ try {
     }
   )
   await claim(
-    'Pi internal contracts load cleanly from installed Pi and reject missing exports with PiError',
+    'Pi internal contracts load cleanly from bundled Pi and reject missing exports with PiError',
     async () => {
-      assert.ok(PI_INTERNAL_CONTRACTS.length >= 7)
+      assert.ok(PI_INTERNAL_CONTRACTS.length >= 6)
       const [compaction, aiHelpers, codemodeParser, trustResolver, pickerModules] =
         await Promise.all([
           loadPiCompactionInternals(packageInfo.root),
@@ -2045,6 +2065,7 @@ try {
           loadPiProjectTrustResolver(packageInfo.root),
           loadPiPickerModules(packageInfo.root),
         ])
+      assert.equal(typeof compaction.compact, 'function')
       assert.equal(typeof compaction.prepareCompaction, 'function')
       assert.equal(typeof compaction.estimateProjectedContextTokens, 'function')
       assert.equal(typeof compaction.completeSummarization, 'function')
@@ -2060,23 +2081,14 @@ try {
 
       const brokenBase = join(sandbox, 'broken-pi-internals')
       const brokenRoot = join(brokenBase, 'pi-coding-agent')
-      mkdirSync(join(brokenRoot, 'dist', 'core', 'compaction'), { recursive: true })
-      mkdirSync(join(brokenRoot, 'dist', 'modes', 'interactive', 'theme'), { recursive: true })
-      mkdirSync(join(brokenBase, 'pi-codemode', 'dist'), { recursive: true })
-      mkdirSync(join(brokenBase, 'pi-tui', 'dist'), { recursive: true })
-      writeFileSync(join(brokenRoot, 'dist', 'core', 'compaction', 'compaction.js'), 'export {}\n')
-      writeFileSync(join(brokenRoot, 'dist', 'core', 'project-trust.js'), 'export {}\n')
-      writeFileSync(
-        join(brokenRoot, 'dist', 'modes', 'interactive', 'theme', 'theme.js'),
-        'export {}\n'
-      )
-      writeFileSync(join(brokenBase, 'pi-codemode', 'dist', 'source.js'), 'export {}\n')
-      writeFileSync(join(brokenBase, 'pi-tui', 'dist', 'index.js'), 'export {}\n')
+      mkdirSync(join(brokenRoot, 'dist', 'dev-bundle'), { recursive: true })
+      writeFileSync(join(brokenRoot, 'dist', 'dev-bundle', 'index.js'), 'export {}\n')
+      writeFileSync(join(brokenRoot, 'dist', 'dev-bundle', 'project-trust.js'), 'export {}\n')
+      writeFileSync(join(brokenRoot, 'dist', 'dev-bundle', 'tui.js'), 'export {}\n')
 
       await assert.rejects(
         () => loadPiCompactionInternals(brokenRoot),
-        cause =>
-          cause instanceof PiError && /prepareCompaction|completeSummarization/.test(cause.message)
+        cause => cause instanceof PiError && /Cannot load native Pi compaction/.test(cause.message)
       )
       await assert.rejects(
         () => loadPiCodemodeParser(brokenRoot),
@@ -2094,10 +2106,14 @@ try {
 
       const brokenAiBase = join(sandbox, 'broken-pi-ai-helpers')
       const brokenAiRoot = join(brokenAiBase, 'pi-coding-agent')
-      mkdirSync(brokenAiRoot, { recursive: true })
-      mkdirSync(join(brokenAiBase, 'pi-ai', 'dist', 'utils'), { recursive: true })
-      writeFileSync(join(brokenAiBase, 'pi-ai', 'dist', 'utils', 'overflow.js'), 'export {}\n')
-      writeFileSync(join(brokenAiBase, 'pi-ai', 'dist', 'utils', 'transcript.js'), 'export {}\n')
+      mkdirSync(join(brokenAiRoot, 'dist', 'dev-bundle'), { recursive: true })
+      writeFileSync(join(brokenAiRoot, 'dist', 'dev-bundle', 'compaction.js'), 'export {}\n')
+      await assert.rejects(
+        () => loadPiCompactionInternals(brokenAiRoot),
+        cause =>
+          cause instanceof PiError &&
+          /compact|prepareCompaction|completeSummarization/.test(cause.message)
+      )
       await assert.rejects(
         () => loadPiAiCompactionHelpers(brokenAiRoot),
         cause => cause instanceof PiError && /isContextOverflow/.test(cause.message)

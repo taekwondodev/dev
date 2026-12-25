@@ -1,0 +1,9 @@
+# ADR 0013: Thin Pi fork submodule and unified dev bundle
+
+Dev vendors `taekwondodev/pi` (a thin patch-stack fork of `earendil-works/pi`) as the `vendor/pi` git submodule on branch `dev` and compiles Pi into a dev-tailored `esbuild` ESM graph rather than loading a separate installed Pi release from `~/.pi/agent/install/`. Keeping upstream source files intact while pruning unused Pi modes, CLI entrypoints, and duplicate module graphs at build time removes the measured ~86 ms duplicate `pi-internals` load, eliminates `jiti` startup overhead for internal hooks, and replaces fragile prototype monkey-patches with a small rebase-safe seam stack.
+
+## Constraints and rejected alternatives
+
+- **Thin patch-stack only (rebased on release tags):** Every fork commit must be a minimal, orthogonal seam (exports, presentation hooks, codemode options, compaction boundary/usage) rebased cleanly onto upstream tags (`git rebase --onto vX.Y.Z`). Modifying Pi's inference loop, session persistence format, or deleting upstream files from source remains out of bounds because it breaks routine upstream upgrades.
+- **Unified dev-bundle over external `pi.dev` release:** Loading `~/.pi/agent/install/releases/<ver>/.../dist/bundle/index.js` forced two module graphs (bundle plus unbundled `dist/` subpaths), an event-bus `jiti` extension to retrieve `pi-tui`, and runtime coupling to global `pi update --all`. Bundling Pi from `vendor/pi` into `dist/dev-bundle/` via `scripts/build-pi.ts` gives one shared ESM module graph, deterministic pinning per commit, and build-time tree-shaking without touching upstream source.
+- **Shared user state preserved:** Dev continues to read `~/.pi/agent/auth.json`, `~/.pi/agent/settings.json`, and installed Pi skills/packages so credentials and user configuration stay compatible with standalone Pi.

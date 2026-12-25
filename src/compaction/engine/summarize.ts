@@ -9,7 +9,7 @@ import {
   type PiCompactionPreparation,
   type PiCompactionResult,
 } from '../../core/pi-internals.ts'
-import { PiError, type PiApi } from '../../core/pi-runtime.ts'
+import { PiError } from '../../core/pi-runtime.ts'
 import { BACKGROUND_COMPACTION_USAGE } from '../observation.ts'
 import { isVirtualModel, modelCompat } from '../background.ts'
 import type { Model, Preparation, Stream } from './projection.ts'
@@ -172,13 +172,13 @@ export const loadCompactionInternals = Effect.fnUntraced(function* (
 
 export const generateCompactionResult = Effect.fnUntraced(function* (params: {
   readonly job: Preparation
-  readonly api: PiApi
   readonly loadedNative: PiCompactionInternals | undefined
   readonly loadedPiAi: PiAiCompactionHelpers | undefined
   readonly runFork: ReturnType<typeof Effect.runForkWith<never>>
   readonly isCurrentGeneration: () => boolean
 }): Effect.fn.Return<PiCompactionResult | undefined, PiError> {
-  const { job, api, loadedNative, loadedPiAi, runFork, isCurrentGeneration } = params
+  const { job, loadedNative, loadedPiAi, runFork, isCurrentGeneration } = params
+  if (loadedNative === undefined) return undefined
   const active = job.session
   const { signal } = job.controller
   const convertMessages = (messages: readonly AgentSession['messages'][number][]) =>
@@ -236,7 +236,7 @@ export const generateCompactionResult = Effect.fnUntraced(function* (params: {
   const runCompact = (preparation: PiCompactionPreparation) =>
     Effect.tryPromise({
       try: () =>
-        api.compact(
+        loadedNative.compact(
           preparation,
           route.model,
           undefined,

@@ -1,14 +1,5 @@
-import {
-  closeSync,
-  constants,
-  fstatSync,
-  openSync,
-  readFileSync,
-  readSync,
-  realpathSync,
-  statSync,
-} from 'node:fs'
-import { basename, delimiter, dirname, join, resolve } from 'node:path'
+import { closeSync, constants, fstatSync, openSync, readFileSync, readSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { pathToFileURL } from 'node:url'
 import * as Config from 'effect/Config'
@@ -20,6 +11,7 @@ import type * as Pi from '@earendil-works/pi-coding-agent'
 import { INSTALLATION_ROOT } from './installation-root.ts'
 import { errorText } from './error-text.ts'
 import { native } from './native.ts'
+import type { TerminalModule } from './terminal-module.ts'
 
 export type PiApi = typeof Pi
 
@@ -37,7 +29,8 @@ export class PiError extends Schema.TaggedError<PiError, { readonly brand: uniqu
 const piFailure = (what: string) => (cause: unknown) =>
   new PiError({ message: `${what}: ${errorText(cause)}`, cause })
 
-export const piInstaller = 'curl -fsSL https://pi.dev/install.sh | sh'
+export const piInstaller =
+  'git submodule update --init --recursive && npm --prefix vendor/pi ci --ignore-scripts && npm run build-pi'
 
 const Manifest = Schema.Struct({
   name: Schema.String,
@@ -45,46 +38,7 @@ const Manifest = Schema.Struct({
   types: Schema.optional(Schema.String),
 })
 
-const ReleaseVersion = Schema.String.check(
-  Schema.isPattern(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/)
-)
-
-const whichPiPath = (): string => {
-  for (const directory of (process.env.PATH ?? '').split(delimiter)) {
-    if (directory === '') continue
-    const candidate = join(directory, 'pi')
-    try {
-      const info = statSync(candidate)
-      if (info.isFile() && (info.mode & 0o111) !== 0) return candidate
-    } catch {
-      continue
-    }
-  }
-  throw new PiError({ message: `No pi on PATH. Install Pi with: ${piInstaller}` })
-}
-
-const activeRelease = Effect.gen(function* () {
-  const launcher = yield* Effect.try({
-    try: () => realpathSync.native(whichPiPath()),
-    catch: cause =>
-      cause instanceof PiError ? cause : piFailure(CANNOT_RESOLVE_PI_RELEASE)(cause),
-  })
-  const install = join(dirname(dirname(launcher)), 'install')
-  const notManaged = new PiError({
-    message: `The pi on PATH (${launcher}) is not a managed installation from the pi.dev installer. Install Pi with: ${piInstaller}`,
-  })
-  if (basename(dirname(launcher)) !== 'bin') return yield* notManaged
-  const versionText = yield* Effect.try({
-    try: () => readFileSync(join(install, 'current-version'), 'utf8').trim(),
-    catch: () => notManaged,
-  })
-  const version = yield* Schema.decodeEffect(ReleaseVersion)(versionText).pipe(
-    Effect.mapError(piFailure(`Cannot read the active Pi release in ${install}`))
-  )
-  return { install, release: join(install, 'releases', version), version }
-})
-
-export const CANNOT_RESOLVE_PI_RELEASE = 'Cannot resolve the installed Pi release'
+export const CANNOT_RESOLVE_PI_RELEASE = 'Cannot resolve the bundled Pi release'
 
 const readPiManifest = (root: string, release: string) =>
   Effect.gen(function* () {
@@ -104,20 +58,18 @@ const readPiManifest = (root: string, release: string) =>
 
 export const resolvePiPackage = Effect.gen(function* () {
   const requested = yield* Config.option(Config.String('DEV_PI_RELEASE'))
-  const selected = Option.isSome(requested)
-    ? { install: undefined, release: resolve(requested.value), version: undefined }
-    : yield* activeRelease
-  const root = join(selected.release, 'node_modules', '@earendil-works', 'pi-coding-agent')
-  const version =
-    selected.version === undefined
-      ? (yield* readPiManifest(root, selected.release)).version
-      : selected.version
+  const release = Option.isSome(requested)
+    ? resolve(requested.value)
+    : join(INSTALLATION_ROOT, 'vendor', 'pi')
+  const root = join(release, 'node_modules', '@earendil-works', 'pi-coding-agent')
+  const { version } = yield* readPiManifest(root, release)
   return {
-    install: selected.install,
-    release: selected.release,
+    install: undefined as string | undefined,
+    release,
     root,
     version,
-    entry: join(root, 'dist', 'bundle', 'index.js'),
+    entry: join(root, 'dist', 'dev-bundle', 'index.js'),
+    tuiEntry: join(root, 'dist', 'dev-bundle', 'tui.js'),
   }
 }).pipe(
   Effect.mapError(cause =>
@@ -125,12 +77,26 @@ export const resolvePiPackage = Effect.gen(function* () {
   )
 )
 
+interface DevPiTuiBundle {
+  readonly InteractiveMode: PiApi['InteractiveMode']
+  readonly AssistantMessageComponent: PiApi['AssistantMessageComponent']
+  readonly CustomMessageComponent: PiApi['CustomMessageComponent']
+  readonly ToolExecutionComponent: PiApi['ToolExecutionComponent']
+  readonly DynamicBorder: PiApi['DynamicBorder']
+  readonly tui: TerminalModule
+}
+
 export const loadPi = Effect.gen(function* () {
   const packageInfo = yield* resolvePiPackage
-  const api = yield* Effect.tryPromise({
-    try: () => importPiModule<PiApi>(packageInfo.entry),
+  const [core, tuiBundle] = yield* Effect.tryPromise({
+    try: () =>
+      Promise.all([
+        importPiModule<PiApi>(packageInfo.entry),
+        importPiModule<DevPiTuiBundle>(packageInfo.tuiEntry),
+      ]),
     catch: piFailure(`Cannot load Pi from ${packageInfo.entry}`),
   })
+  const api = { ...core, ...tuiBundle } as PiApi
   for (const name of [
     'createAgentSessionServices',
     'createAgentSessionFromServices',
@@ -141,7 +107,7 @@ export const loadPi = Effect.gen(function* () {
     if (typeof api[name] !== 'function')
       return yield* new PiError({ message: `Installed Pi does not provide ${name}` })
   }
-  return { api, packageInfo }
+  return { api, tui: tuiBundle.tui, packageInfo }
 })
 
 const SESSION_HEADER_READ_BUFFER_SIZE = 4096
@@ -258,20 +224,10 @@ export const linkPiDeclarations = Effect.gen(function* () {
   const packageJson = yield* readPiManifest(root, release)
   if (!packageJson.types || !(yield* fs.exists(join(root, packageJson.types)))) {
     return yield* new PiError({
-      message: `Installed Pi declarations are unavailable at ${root}; repair Pi with ${piInstaller} before checking dev.`,
+      message: `Pi declarations are unavailable at ${root}; rebuild with ${piInstaller} before checking dev.`,
     })
   }
-  const scope = dirname(root)
-  const link = join(INSTALLATION_ROOT, 'node_modules', '@earendil-works')
-  const existing = yield* fs.readLink(link).pipe(Effect.result)
-  if (existing._tag === 'Success') {
-    if (existing.success === scope) return
-    yield* fs.remove(link)
-  } else if (existing.failure.reason._tag !== 'NotFound') {
-    return yield* new PiError({
-      message: `Refusing to replace a non-generated Pi declaration path: ${link}`,
-      cause: existing.failure,
-    })
-  }
-  yield* fs.symlink(scope, link)
+  const staleLink = join(INSTALLATION_ROOT, 'node_modules', '@earendil-works')
+  const existing = yield* fs.readLink(staleLink).pipe(Effect.result)
+  if (existing._tag === 'Success') yield* fs.remove(staleLink)
 })

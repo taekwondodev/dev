@@ -585,7 +585,6 @@ const createRuntime = Effect.fnUntraced(function* (
       replaceable: true,
     },
     { name: 'dev:codemode-output-limit', factory: codemodeOutputLimit },
-    { name: 'dev:terminal-module', factory: parts.terminalModule.askingExtension },
     ...visualUi.createVisualExtensions({
       api,
       terminalModule: parts.terminalModule.current,
@@ -616,7 +615,6 @@ const createRuntime = Effect.fnUntraced(function* (
       modelRuntime,
       resourceLoaderOptions: {
         packageCommandOutput: 'capture',
-        additionalExtensionPaths: [parts.terminalModule.answeringExtensionPath],
         appendSystemPrompt,
         extensionsOverride: loaded =>
           providerForwarder.record(filterLegacyVisualExtensions(loaded)),

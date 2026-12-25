@@ -69,7 +69,7 @@ STUB_ACTIONS = (
 TUI_STOPPED = '\x1b[?2004l'
 
 QUIT_ACTIONS = (
-    Action('quit', 'terminal-module-extension.ts', '\x15/quit\r', delay=0.08),
+    Action('quit', ' interrupt · ', '\x15/quit\r', delay=0.08),
 )
 
 
@@ -276,7 +276,7 @@ PROBES = {
         passed_marker='DEV_PICKER_PROBE_PASSED ',
         inputs_marker='DEV_PICKER_INPUTS ',
         actions=(
-            Action('write', 'terminal-module-extension.ts',
+            Action('write', ' interrupt · ',
                    "\x15!printf 'dev-task-%s' written > bound.txt; cat bound.txt\r", delay=0.08),
             Action('continue', 'Continue that task here', '\r', delay=0.06),
             Action('quit', 'dev-task-written', '\x15/quit\r', delay=0.08),

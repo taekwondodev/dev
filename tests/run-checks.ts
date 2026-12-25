@@ -1,5 +1,12 @@
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process'
-import { mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  writeFileSync,
+} from 'node:fs'
 import { availableParallelism } from 'node:os'
 import { dirname, join } from 'node:path'
 import { parseArgs } from 'node:util'
@@ -7,6 +14,7 @@ import { fileURLToPath } from 'node:url'
 import type { CheckOutcome } from '../scripts/upgrade-checks.ts'
 import { linkPiDeclarationsSync } from '../scripts/resolve-pi.ts'
 import { buildNativeAddon } from '../scripts/build-addon.ts'
+import { buildPiBundle, piDevBundleDir } from '../scripts/build-pi.ts'
 import { buildDistBundle } from '../src/core/dist-bundle.ts'
 
 interface Job {
@@ -242,6 +250,9 @@ if (options.all && selected.length > 0) throw new Error('--all takes no suite na
 const everySuite = options.all ? Object.keys(suites) : recurringSuites
 const chosen = selected.length > 0 ? selected : everySuite
 
+if (!process.env.DEV_PI_RELEASE && !existsSync(join(piDevBundleDir(checkout), 'index.js'))) {
+  await buildPiBundle(checkout)
+}
 linkPiDeclarationsSync()
 const runtimeFreeSuites = new Set(['lint', 'format:check'])
 if (chosen.some(suite => !runtimeFreeSuites.has(suite))) {

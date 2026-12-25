@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { setImmediate as nextMacrotask } from 'node:timers/promises'
-import type { ProgramStatus } from '../../node_modules/@earendil-works/pi-tui/dist/index.js'
+import type { ProgramStatus } from '@earendil-works/pi-tui'
 import { makeLeadProgramStatus, type RestingState } from '../../src/core/program-status.ts'
 import { makeClaims } from '../workspace/workspace-check-support.ts'
 

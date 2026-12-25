@@ -3,13 +3,15 @@ import { join } from 'node:path'
 import type { isContextOverflow, normalizeContext } from '@earendil-works/pi-ai'
 import type * as CodemodeSource from '@earendil-works/pi-codemode/source'
 import type * as PiTui from '@earendil-works/pi-tui'
-import type * as NativeCompaction from '../../node_modules/@earendil-works/pi-coding-agent/dist/core/compaction/compaction.js'
-import type * as PiAuthStorage from '../../node_modules/@earendil-works/pi-coding-agent/dist/core/auth-storage.js'
-import type * as PiProjectTrust from '../../node_modules/@earendil-works/pi-coding-agent/dist/core/project-trust.js'
-import type * as VirtualModels from '../../node_modules/@earendil-works/pi-coding-agent/dist/core/virtual-models.js'
-import type * as PiMcpConfig from '../../node_modules/@earendil-works/pi-coding-agent/dist/extensions/mcp/config.js'
-import type * as PiMcpOAuth from '../../node_modules/@earendil-works/pi-coding-agent/dist/extensions/mcp/oauth.js'
-import type * as PiTheme from '../../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js'
+import type * as NativeCompaction from '../../vendor/pi/packages/coding-agent/dist/core/compaction/compaction.js'
+import type * as PiAuthStorage from '../../vendor/pi/packages/coding-agent/dist/core/auth-storage.js'
+import type * as PiPackageManager from '../../vendor/pi/packages/coding-agent/dist/core/package-manager.js'
+import type * as PiProjectTrust from '../../vendor/pi/packages/coding-agent/dist/core/project-trust.js'
+import type * as PiSettingsManager from '../../vendor/pi/packages/coding-agent/dist/core/settings-manager.js'
+import type * as VirtualModels from '../../vendor/pi/packages/coding-agent/dist/core/virtual-models.js'
+import type * as PiMcpConfig from '../../vendor/pi/packages/coding-agent/dist/extensions/mcp/config.js'
+import type * as PiMcpOAuth from '../../vendor/pi/packages/coding-agent/dist/extensions/mcp/oauth.js'
+import type * as PiTheme from '../../vendor/pi/packages/coding-agent/dist/modes/interactive/theme/theme.js'
 import { PiError, importPiModule } from './pi-runtime.ts'
 
 export const PI_VIRTUAL_MODEL_API: typeof VirtualModels.VIRTUAL_MODEL_API = 'pi-virtual'
@@ -23,70 +25,51 @@ export interface PiInternalContract {
 const CONTRACTS = {
   compaction: {
     id: 'compaction',
-    relativePath: 'dist/core/compaction/compaction.js',
+    relativePath: 'dist/dev-bundle/compaction.js',
     requiredExports: [
+      'compact',
       'completeSummarization',
       'estimateProjectedContextTokens',
       'getSummarizationFailure',
       'prepareCompaction',
+      'isContextOverflow',
+      'normalizeContext',
     ],
   },
-  piAiOverflow: {
-    id: 'pi-ai-overflow',
-    relativePath: '../pi-ai/dist/utils/overflow.js',
-    requiredExports: ['isContextOverflow'],
-  },
-  piAiTranscript: {
-    id: 'pi-ai-transcript',
-    relativePath: '../pi-ai/dist/utils/transcript.js',
-    requiredExports: ['normalizeContext'],
-  },
-  piCodemodeSource: {
-    id: 'pi-codemode-source',
-    relativePath: '../pi-codemode/dist/source.js',
+  codemodeSource: {
+    id: 'codemode-source',
+    relativePath: 'dist/dev-bundle/index.js',
     requiredExports: ['parseCodemodeSource'],
   },
   projectTrust: {
     id: 'project-trust',
-    relativePath: 'dist/core/project-trust.js',
+    relativePath: 'dist/dev-bundle/project-trust.js',
     requiredExports: ['resolveProjectTrusted'],
   },
-  mcpConfig: {
-    id: 'mcp-config',
-    relativePath: 'dist/extensions/mcp/config.js',
-    requiredExports: ['loadMcpConfig'],
+  mcpInternals: {
+    id: 'mcp-internals',
+    relativePath: 'dist/dev-bundle/mcp-internals.js',
+    requiredExports: ['loadMcpConfig', 'McpOAuthCredentialStore', 'FileAuthStorageBackend'],
   },
-  mcpOAuth: {
-    id: 'mcp-oauth',
-    relativePath: 'dist/extensions/mcp/oauth.js',
-    requiredExports: ['McpOAuthCredentialStore'],
-  },
-  authStorage: {
-    id: 'auth-storage',
-    relativePath: 'dist/core/auth-storage.js',
-    requiredExports: ['FileAuthStorageBackend'],
-  },
-  pickerTui: {
-    id: 'picker-tui',
-    relativePath: '../pi-tui/dist/index.js',
+  tui: {
+    id: 'tui',
+    relativePath: 'dist/dev-bundle/tui.js',
     requiredExports: [
-      'Container',
-      'Input',
-      'ProcessTerminal',
-      'SelectList',
-      'Spacer',
-      'TruncatedText',
-      'TuiMainScreen',
-      'fuzzyFilter',
-      'getKeybindings',
-      'truncateToWidth',
-      'visibleWidth',
+      'InteractiveMode',
+      'AssistantMessageComponent',
+      'CustomMessageComponent',
+      'ToolExecutionComponent',
+      'DynamicBorder',
+      'getSelectListTheme',
+      'initTheme',
+      'theme',
+      'tui',
     ],
   },
-  pickerTheme: {
-    id: 'picker-theme',
-    relativePath: 'dist/modes/interactive/theme/theme.js',
-    requiredExports: ['getSelectListTheme', 'initTheme', 'theme'],
+  packageManager: {
+    id: 'package-manager',
+    relativePath: 'dist/dev-bundle/package-manager.js',
+    requiredExports: ['DefaultPackageManager', 'SettingsManager', 'getAgentDir'],
   },
 } as const satisfies Record<string, PiInternalContract>
 
@@ -97,6 +80,7 @@ export type PiCompactionResult = NativeCompaction.CompactionResult
 
 export type PiCompactionInternals = Pick<
   typeof NativeCompaction,
+  | 'compact'
   | 'completeSummarization'
   | 'estimateProjectedContextTokens'
   | 'getSummarizationFailure'
@@ -125,6 +109,26 @@ export interface PiPickerModules {
   readonly theme: PiPickerTheme
 }
 
+export interface PiPackageManagerModules {
+  readonly DefaultPackageManager: typeof PiPackageManager.DefaultPackageManager
+  readonly SettingsManager: typeof PiSettingsManager.SettingsManager
+  readonly getAgentDir: () => string
+}
+
+const PICKER_TUI_EXPORTS = [
+  'Container',
+  'Input',
+  'ProcessTerminal',
+  'SelectList',
+  'Spacer',
+  'TruncatedText',
+  'TuiMainScreen',
+  'fuzzyFilter',
+  'getKeybindings',
+  'truncateToWidth',
+  'visibleWidth',
+] as const
+
 const requireFunctions = (
   moduleObject: Record<string, unknown>,
   names: readonly string[],
@@ -147,6 +151,8 @@ const requireDefined = (
   }
 }
 
+interface CompactionBundle extends PiCompactionInternals, PiAiCompactionHelpers {}
+
 const cachedCompaction = new Map<string, PiCompactionInternals>()
 const pendingCompaction = new Map<string, Promise<PiCompactionInternals>>()
 
@@ -160,14 +166,21 @@ export const loadPiCompactionInternals = (packageRoot: string): Promise<PiCompac
   const existing = pendingCompaction.get(packageRoot)
   if (existing !== undefined) return existing
   const modulePath = join(packageRoot, CONTRACTS.compaction.relativePath)
-  const pending = importPiModule<typeof NativeCompaction>(modulePath)
+  const pending = importPiModule<CompactionBundle>(modulePath)
     .then(loaded => {
       requireFunctions(
         loaded as unknown as Record<string, unknown>,
-        CONTRACTS.compaction.requiredExports,
+        [
+          'compact',
+          'completeSummarization',
+          'estimateProjectedContextTokens',
+          'getSummarizationFailure',
+          'prepareCompaction',
+        ],
         'native Pi compaction'
       )
       const internals: PiCompactionInternals = {
+        compact: loaded.compact,
         completeSummarization: loaded.completeSummarization,
         estimateProjectedContextTokens: loaded.estimateProjectedContextTokens,
         getSummarizationFailure: loaded.getSummarizationFailure,
@@ -201,16 +214,11 @@ export const loadPiAiCompactionHelpers = (
   if (ready !== undefined) return Promise.resolve(ready)
   const existing = pendingPiAiHelpers.get(packageRoot)
   if (existing !== undefined) return existing
-  const overflowPath = join(packageRoot, CONTRACTS.piAiOverflow.relativePath)
-  const transcriptPath = join(packageRoot, CONTRACTS.piAiTranscript.relativePath)
-  if (!existsSync(overflowPath) || !existsSync(transcriptPath)) return Promise.resolve(undefined)
-  const pending = Promise.all([
-    importPiModule<{ readonly isContextOverflow?: typeof isContextOverflow }>(overflowPath),
-    importPiModule<{ readonly normalizeContext?: typeof normalizeContext }>(transcriptPath),
-  ])
-    .then(([overflow, transcript]) => {
-      const { isContextOverflow: checkOverflow } = overflow
-      const { normalizeContext: normalize } = transcript
+  const modulePath = join(packageRoot, CONTRACTS.compaction.relativePath)
+  if (!existsSync(modulePath)) return Promise.resolve(undefined)
+  const pending = importPiModule<Partial<CompactionBundle>>(modulePath)
+    .then(loaded => {
+      const { isContextOverflow: checkOverflow, normalizeContext: normalize } = loaded
       if (typeof checkOverflow !== 'function')
         throw new PiError({
           message:
@@ -250,8 +258,8 @@ export const loadPiCodemodeParser = (packageRoot: string): Promise<ParseCodemode
   if (ready !== undefined) return Promise.resolve(ready)
   const existing = pendingCodemodeParsers.get(packageRoot)
   if (existing !== undefined) return existing
-  const sourcePath = join(packageRoot, CONTRACTS.piCodemodeSource.relativePath)
-  const pending = importPiModule<typeof CodemodeSource>(sourcePath)
+  const sourcePath = join(packageRoot, CONTRACTS.codemodeSource.relativePath)
+  const pending = importPiModule<{ readonly parseCodemodeSource?: ParseCodemodeSource }>(sourcePath)
     .then(({ parseCodemodeSource }) => {
       if (typeof parseCodemodeSource !== 'function')
         throw new PiError({
@@ -280,7 +288,9 @@ export const loadPiProjectTrustResolver = (packageRoot: string): Promise<Resolve
   const existing = pendingTrustResolvers.get(packageRoot)
   if (existing !== undefined) return existing
   const trustPath = join(packageRoot, CONTRACTS.projectTrust.relativePath)
-  const pending = importPiModule<typeof PiProjectTrust>(trustPath)
+  const pending = importPiModule<{ readonly resolveProjectTrusted?: ResolveProjectTrusted }>(
+    trustPath
+  )
     .then(({ resolveProjectTrusted }) => {
       if (typeof resolveProjectTrusted !== 'function')
         throw new PiError({ message: 'Installed Pi does not provide project trust resolution' })
@@ -306,31 +316,18 @@ export const loadPiMcpInternals = (packageRoot: string): Promise<PiMcpInternals>
   if (ready !== undefined) return Promise.resolve(ready)
   const existing = pendingMcpInternals.get(packageRoot)
   if (existing !== undefined) return existing
-  const pending = Promise.all([
-    importPiModule<typeof PiMcpConfig>(join(packageRoot, CONTRACTS.mcpConfig.relativePath)),
-    importPiModule<typeof PiMcpOAuth>(join(packageRoot, CONTRACTS.mcpOAuth.relativePath)),
-    importPiModule<typeof PiAuthStorage>(join(packageRoot, CONTRACTS.authStorage.relativePath)),
-  ])
-    .then(([config, oauth, authStorage]) => {
+  const mcpPath = join(packageRoot, CONTRACTS.mcpInternals.relativePath)
+  const pending = importPiModule<PiMcpInternals>(mcpPath)
+    .then(loaded => {
       requireFunctions(
-        config as unknown as Record<string, unknown>,
-        CONTRACTS.mcpConfig.requiredExports,
-        'Pi MCP configuration'
-      )
-      requireFunctions(
-        oauth as unknown as Record<string, unknown>,
-        CONTRACTS.mcpOAuth.requiredExports,
-        'Pi MCP OAuth store'
-      )
-      requireFunctions(
-        authStorage as unknown as Record<string, unknown>,
-        CONTRACTS.authStorage.requiredExports,
-        'Pi auth storage backend'
+        loaded as unknown as Record<string, unknown>,
+        CONTRACTS.mcpInternals.requiredExports,
+        'Pi MCP internals'
       )
       const internals: PiMcpInternals = {
-        loadMcpConfig: config.loadMcpConfig,
-        McpOAuthCredentialStore: oauth.McpOAuthCredentialStore,
-        FileAuthStorageBackend: authStorage.FileAuthStorageBackend,
+        loadMcpConfig: loaded.loadMcpConfig,
+        McpOAuthCredentialStore: loaded.McpOAuthCredentialStore,
+        FileAuthStorageBackend: loaded.FileAuthStorageBackend,
       }
       cachedMcpInternals.set(packageRoot, internals)
       return internals
@@ -346,26 +343,60 @@ export const loadPiMcpInternals = (packageRoot: string): Promise<PiMcpInternals>
   return pending
 }
 
+interface TuiBundle extends PiPickerTheme {
+  readonly tui?: typeof PiTui
+}
+
 export const loadPiPickerModules = async (packageRoot: string): Promise<PiPickerModules> => {
   try {
-    const [tui, theme] = await Promise.all([
-      importPiModule<typeof PiTui>(join(packageRoot, CONTRACTS.pickerTui.relativePath)),
-      importPiModule<typeof PiTheme>(join(packageRoot, CONTRACTS.pickerTheme.relativePath)),
-    ])
+    const loaded = await importPiModule<TuiBundle>(join(packageRoot, CONTRACTS.tui.relativePath))
+    const { tui } = loaded
+    if (typeof tui !== 'object' || tui === null)
+      throw new PiError({ message: 'Installed Pi does not provide Pi terminal interface (tui)' })
     requireFunctions(
       tui as unknown as Record<string, unknown>,
-      CONTRACTS.pickerTui.requiredExports,
+      PICKER_TUI_EXPORTS,
       'Pi terminal interface'
     )
     requireFunctions(
-      theme as unknown as Record<string, unknown>,
+      loaded as unknown as Record<string, unknown>,
       ['getSelectListTheme', 'initTheme'],
       'Pi theme interface'
     )
-    requireDefined(theme as unknown as Record<string, unknown>, ['theme'], 'Pi theme instance')
-    return { tui, theme }
+    requireDefined(loaded as unknown as Record<string, unknown>, ['theme'], 'Pi theme instance')
+    return {
+      tui,
+      theme: {
+        getSelectListTheme: loaded.getSelectListTheme,
+        initTheme: loaded.initTheme,
+        theme: loaded.theme,
+      },
+    }
   } catch (cause: unknown) {
     if (cause instanceof PiError) throw cause
     throw new PiError({ message: 'Cannot load Pi terminal picker modules', cause })
+  }
+}
+
+export const loadPiPackageManager = async (
+  packageRoot: string
+): Promise<PiPackageManagerModules> => {
+  try {
+    const loaded = await importPiModule<PiPackageManagerModules>(
+      join(packageRoot, CONTRACTS.packageManager.relativePath)
+    )
+    requireFunctions(
+      loaded as unknown as Record<string, unknown>,
+      CONTRACTS.packageManager.requiredExports,
+      'Pi package manager'
+    )
+    return {
+      DefaultPackageManager: loaded.DefaultPackageManager,
+      SettingsManager: loaded.SettingsManager,
+      getAgentDir: loaded.getAgentDir,
+    }
+  } catch (cause: unknown) {
+    if (cause instanceof PiError) throw cause
+    throw new PiError({ message: 'Cannot load Pi package manager modules', cause })
   }
 }

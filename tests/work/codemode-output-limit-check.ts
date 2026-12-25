@@ -104,8 +104,9 @@ const { sliceHead, sliceTail } = await importFromPi<{
   sliceHead: (text: string, units: number) => string
   sliceTail: (text: string, units: number) => string
 }>('dist/core/tools/truncate.js')
+const { createReadTool } = await importFromPi<Pick<typeof pi, 'createReadTool'>>('dist/index.js')
 const directory = mkdtempSync(join(tmpdir(), 'codemode-hint-'))
-const readTool = pi.createReadTool(directory)
+const readTool = createReadTool(directory)
 let saved = 0
 
 const piCut = (full: string, tokens: number, path: string) => {

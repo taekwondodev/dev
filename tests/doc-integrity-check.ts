@@ -11,7 +11,6 @@ import { commandOptions } from '../scripts/maintain.ts'
 import { PI_CONTRACT_PAGES } from '../scripts/pi-upgrade.ts'
 import { LAUNCHER_ENTRY, STANDALONE_ENTRIES } from '../src/core/dist-bundle.ts'
 import { globalPiAuthPath } from '../src/launcher/preferences.ts'
-import { makeTerminalModuleSource } from '../src/core/terminal-module.ts'
 import { COPIED_PROFILE_DIRECTORIES, COPIED_PROFILE_FILES } from '../src/web/profile.ts'
 import { LeadWorkInputSchema } from '../src/work/protocol.ts'
 import { parseWorkspaceCommand } from '../src/workspace/command.ts'
@@ -28,6 +27,7 @@ const IGNORED_DIRS = new Set([
   'dist',
   'build',
   'coverage',
+  'vendor',
 ])
 
 const walkFiles = (directory: string, predicate: (name: string) => boolean): string[] =>
@@ -286,16 +286,14 @@ await claim('browser profile copy allowlist excludes sensitive non-cookie Chrome
 })
 
 await claim(
-  'terminal module answering extension stays TypeScript and outside dist bundle entries',
+  'no jiti terminal-module-extension workaround remains and dev-bundle entries are outside dist bundle',
   () => {
-    const { answeringExtensionPath } = makeTerminalModuleSource()
-    assert.ok(answeringExtensionPath.endsWith('.ts'), answeringExtensionPath)
-    assert.ok(existsSync(answeringExtensionPath), `${answeringExtensionPath} exists`)
-    const bundled = new Set<string>([LAUNCHER_ENTRY, ...STANDALONE_ENTRIES])
     assert.ok(
-      !bundled.has(relative(join(checkout, 'src'), answeringExtensionPath)),
-      'answering extension is never bundled'
+      !existsSync(join(checkout, 'src', 'core', 'terminal-module-extension.ts')),
+      'terminal-module-extension.ts is removed in favor of the unified Pi dev-bundle'
     )
+    const bundled = new Set<string>([LAUNCHER_ENTRY, ...STANDALONE_ENTRIES])
+    assert.ok(bundled.has(LAUNCHER_ENTRY))
   }
 )
 

@@ -328,8 +328,12 @@ try {
           'Lead session_start registers its own pending namespace'
         )
         assert.equal(leadMcpBefore.length, 1, 'Lead session_start registers its own MCP server')
+        const { createExtensionRuntime } =
+          await installed.importFromPi<Pick<typeof installed.pi, 'createExtensionRuntime'>>(
+            'dist/index.js'
+          )
         const loadedExtensions = leadServices.resourceLoader.getExtensions().extensions
-        const preview = forwarder.forChild(loadedExtensions, installed.pi.createExtensionRuntime())
+        const preview = forwarder.forChild(loadedExtensions, createExtensionRuntime())
         assert.equal(preview.length, 1, 'only the user-scoped provider extension is forwarded')
         const providerOwner = fixture.openOwner(undefined, attachment => attachment, {
           pi: { api: installed.pi, packageInfo: installed.packageInfo },

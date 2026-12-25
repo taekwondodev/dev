@@ -2063,13 +2063,13 @@ try {
       const isolatedRoot = join(isolatedBase, 'pi-coding-agent')
       const isolatedTui = join(isolatedBase, 'pi-tui', 'dist')
       const keysMarker = join(isolatedBase, 'keys-imported')
-      mkdirSync(join(isolatedRoot, 'dist', 'core', 'compaction'), { recursive: true })
+      mkdirSync(join(isolatedRoot, 'dist', 'dev-bundle'), { recursive: true })
       mkdirSync(isolatedTui, { recursive: true })
       const realCompactionUrl = pathToFileURL(
-        join(packageInfo.root, 'dist', 'core', 'compaction', 'compaction.js')
+        join(packageInfo.root, 'dist', 'dev-bundle', 'compaction.js')
       ).href
       writeFileSync(
-        join(isolatedRoot, 'dist', 'core', 'compaction', 'compaction.js'),
+        join(isolatedRoot, 'dist', 'dev-bundle', 'compaction.js'),
         `export * from ${JSON.stringify(realCompactionUrl)}\n`
       )
       writeFileSync(
