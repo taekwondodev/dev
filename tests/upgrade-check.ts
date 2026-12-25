@@ -304,41 +304,52 @@ try {
   const manifest = Schema.decodeSync(
     Schema.fromJsonString(Schema.Struct({ scripts: Schema.Record(Schema.String, Schema.String) }))
   )(readFileSync(join(source, 'package.json'), 'utf8'))
-  const installation = join(sandbox, 'pi', 'install')
-  const piPackage = join(
-    installation,
-    'releases',
-    '1.0.0',
-    'node_modules',
-    '@earendil-works',
-    'pi-coding-agent'
-  )
-  mkdirSync(piPackage, { recursive: true })
-  mkdirSync(join(sandbox, 'pi', 'bin'))
-  writeFileSync(
-    join(sandbox, 'pi', 'bin', 'pi'),
-    `#!/bin/sh\necho "$*" >> '${piCalls}'\n[ -e '${piFailure}' ] && exit 97\nexit 0\n`,
-    { mode: 0o755 }
-  )
+  const writeFixturePi = (targetCheckout: string, logCalls: boolean) => {
+    const piPackage = join(
+      targetCheckout,
+      'vendor',
+      'pi',
+      'node_modules',
+      '@earendil-works',
+      'pi-coding-agent'
+    )
+    mkdirSync(join(piPackage, 'dist', 'dev-bundle'), { recursive: true })
+    writeFileSync(join(piPackage, 'dist', 'index.d.ts'), 'export {}\n')
+    writeFileSync(
+      join(piPackage, 'package.json'),
+      JSON.stringify({
+        name: '@earendil-works/pi-coding-agent',
+        version: '1.0.0',
+        types: 'dist/index.d.ts',
+      })
+    )
+    writeFileSync(
+      join(piPackage, 'dist', 'dev-bundle', 'package-manager.js'),
+      `import { appendFileSync, existsSync } from 'node:fs'
+export const getAgentDir = () => process.env.PI_CODING_AGENT_DIR || ''
+export class SettingsManager { static create() { return {} } }
+export class DefaultPackageManager {
+  async installAndPersist(source) {
+    ${logCalls ? `appendFileSync(${JSON.stringify(piCalls)}, \`install \${source}\\n\`)` : ''}
+  }
+  async removeAndPersist(source) {
+    ${logCalls ? `appendFileSync(${JSON.stringify(piCalls)}, \`remove \${source}\\n\`)` : ''}
+    return true
+  }
+  async update() {
+    ${logCalls ? `appendFileSync(${JSON.stringify(piCalls)}, 'update\\n')` : ''}
+    if (${logCalls ? `existsSync(${JSON.stringify(piFailure)})` : 'false'}) throw new Error('package update failed')
+  }
+}
+`
+    )
+  }
+  mkdirSync(join(sandbox, 'pi', 'bin'), { recursive: true })
   writeFileSync(join(sandbox, 'pi', 'bin', 'gh'), '#!/bin/sh\necho gh is offline >&2\nexit 1\n', {
     mode: 0o755,
   })
-  writeFileSync(
-    join(installation, 'managed-install.json'),
-    JSON.stringify({ kind: 'pi-managed-install', schemaVersion: 1, layout: 'releases-v1' })
-  )
-  writeFileSync(join(installation, 'current-version'), '1.0.0\n')
-  mkdirSync(join(piPackage, 'dist'), { recursive: true })
-  writeFileSync(join(piPackage, 'dist', 'index.d.ts'), 'export {}\n')
-  writeFileSync(
-    join(piPackage, 'package.json'),
-    JSON.stringify({
-      name: '@earendil-works/pi-coding-agent',
-      version: '1.0.0',
-      types: 'dist/index.d.ts',
-    })
-  )
   mkdirSync(checkout)
+  writeFixturePi(checkout, true)
   writeFileSync(
     join(checkout, 'package.json'),
     JSON.stringify({ type: 'module', scripts: manifest.scripts, config: { pi: '1.0.0' } })
@@ -349,7 +360,7 @@ try {
   git(['config', 'user.email', 'upgrade@example.invalid'])
   writeFileSync(
     join(checkout, '.gitignore'),
-    `${readFileSync(join(source, '.gitignore'), 'utf8')}/node_modules\n/src/\n/scripts/\n`
+    `${readFileSync(join(source, '.gitignore'), 'utf8')}/node_modules\n/src/\n/scripts/\n/vendor/\n`
   )
   writeFileSync(join(checkout, 'tracked.txt'), 'initial\n')
   git(['add', '.'])
@@ -392,20 +403,17 @@ globalThis.fetch = async (input, init) => {
 }
 `
   )
-  const revisionPiRoot = join(sandbox, 'revision-pi')
-  cpSync(join(sandbox, 'pi'), revisionPiRoot, { recursive: true })
-  const revisionPiBin = join(revisionPiRoot, 'bin')
-  writeFileSync(join(revisionPiBin, 'pi'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
-  const revisionEnv = { PATH: `${revisionPiBin}:${process.env.PATH}` }
+  const revisionEnv = { PATH: `${join(sandbox, 'pi', 'bin')}:${process.env.PATH}` }
   revisionWork = (async () => {
     const revisionCheckout = join(sandbox, 'revision-dev')
     const revisionData = join(sandbox, 'revision-data')
     mkdirSync(revisionCheckout)
+    writeFixturePi(revisionCheckout, false)
     writeFileSync(
       join(revisionCheckout, 'package.json'),
       JSON.stringify({ type: 'module', scripts: manifest.scripts, config: { pi: '1.0.0' } })
     )
-    writeFileSync(join(revisionCheckout, '.gitignore'), '/.dev/\n/node_modules/\n')
+    writeFileSync(join(revisionCheckout, '.gitignore'), '/.dev/\n/node_modules/\n/vendor/\n')
     cpSync(join(source, 'src'), join(revisionCheckout, 'src'), { recursive: true })
     cpSync(join(source, 'scripts'), join(revisionCheckout, 'scripts'), { recursive: true })
     mkdirSync(join(revisionCheckout, 'node_modules'))
@@ -796,9 +804,9 @@ globalThis.fetch = async (input, init) => {
   writeFileSync(piFailure, '')
   await assert.rejects(
     update,
-    /Updated dev, but pi update --all failed; Pi was not updated\. Rerun pi update --all/
+    /Updated dev, but updating Pi packages failed\. Rerun node scripts\/pi-packages\.ts update/
   )
-  assert.equal(git(['rev-parse', 'HEAD']), updated, 'dev is updated before Pi')
+  assert.equal(git(['rev-parse', 'HEAD']), updated, 'dev is updated before Pi packages')
   rmSync(piFailure)
   git(['reset', '--quiet', '--hard', `${updated}^`])
   writeFileSync(piCalls, '')
@@ -806,8 +814,8 @@ globalThis.fetch = async (input, init) => {
   assert.equal(git(['rev-parse', 'HEAD']), updated)
   assert.equal(
     readFileSync(piCalls, 'utf8'),
-    'update --all\n',
-    'update runs pi update --all once, last'
+    'update\n',
+    'update refreshes Pi packages via bundled package manager once, last'
   )
   writeFileSync(piCalls, '')
   const devUpdate = spawnSync(process.execPath, [join(checkout, 'src', 'launcher.mjs'), 'update'], {
@@ -826,8 +834,8 @@ globalThis.fetch = async (input, init) => {
   assert.match(devUpdate.stdout, /dev checkout already up to date with origin\/main/)
   assert.equal(
     readFileSync(piCalls, 'utf8'),
-    'update --all\n',
-    'dev update from any directory runs pi update --all'
+    'update\n',
+    'dev update from any directory updates Pi packages via bundled package manager'
   )
   const legacyAgentDir = join(sandbox, 'legacy-pi-agent')
   mkdirSync(legacyAgentDir, { recursive: true })
@@ -870,10 +878,10 @@ globalThis.fetch = async (input, init) => {
       'remove git:github.com/taekwondodev/dev-footer',
       'remove https://github.com/taekwondodev/dev-hush.git@v1',
       'remove git:github.com/taekwondodev/terminal-status-title',
-      'update --all',
+      'update',
       '',
     ].join('\n'),
-    'dev update normalizes and deduplicates legacy visual extension packages before pi update --all'
+    'dev update normalizes and deduplicates legacy visual extension packages before updating Pi packages'
   )
   const updateCache = JSON.parse(
     readFileSync(join(checkout, '.dev', 'update-check.json'), 'utf8')
@@ -881,11 +889,6 @@ globalThis.fetch = async (input, init) => {
   assert.equal(updateCache.localHead, updated)
   assert.equal(updateCache.remoteSha, updated)
   assert.equal(updateCache.updateAvailable, false)
-  assert.equal(
-    readFileSync(join(installation, 'current-version'), 'utf8'),
-    '1.0.0\n',
-    'dev itself never switches the active Pi'
-  )
   const auditDelta = diffAudit(
     { kind: 'report', bySeverity: [{ severity: 'low', packages: ['ws'] }] },
     {

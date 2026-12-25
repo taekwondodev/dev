@@ -1,5 +1,4 @@
 import { existsSync, realpathSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as NodeRuntime from '@effect/platform-node/NodeRuntime'
@@ -16,13 +15,15 @@ import { buildDistBundle } from '../src/core/dist-bundle.ts'
 import { errorText } from '../src/core/error-text.ts'
 import { legacyVisualPackageRepo } from '../src/core/legacy-visual-packages.ts'
 import { buildNativeAddon } from './build-addon.ts'
-import { defaultDataHome, globalPiAgentDir, sessionDir } from '../src/launcher/preferences.ts'
+import { buildPiBundle, piRepoRoot } from './build-pi.ts'
+import { defaultDataHome, sessionDir } from '../src/launcher/preferences.ts'
 import { acquireMaintenance } from '../src/workspace/runtime-coordination.ts'
 import { readMainHead, recordUpToDateUpdateCheck } from '../src/launcher/update-check.ts'
 import { defaultAuthorityRoot } from '../src/workspace/authority-root.ts'
 import { cleanupUpgradeWorkspace } from '../src/workspace/upgrade.ts'
 import { linkPiDeclarations, resolvePiPackage } from '../src/core/pi-runtime.ts'
 import { checkout, checkoutIsClean, git, npmInstallFlags, run, streamed } from './checkout.ts'
+import { removePiPackage, resolvePiAgentDir, updatePiPackages } from './pi-packages.ts'
 import { candidateRelease, refuseSelectedRelease } from './pi-upgrade.ts'
 import { lastLines } from './report.ts'
 import { claimUpgrade, runUpgrade } from './upgrade.ts'
@@ -79,16 +80,29 @@ const buildDistInProcess = Effect.tryPromise({
   catch: cause => failed('Cannot build the bundled entrypoints', cause),
 })
 
+const hasPiSubmoduleSource = (): boolean =>
+  existsSync(join(piRepoRoot(checkout), 'node_modules', 'typescript', 'bin', 'tsc'))
+
+const buildPiInProcess = Effect.gen(function* () {
+  if (!hasPiSubmoduleSource()) return undefined
+  return yield* Effect.tryPromise({
+    try: () => buildPiBundle(checkout),
+    catch: cause => failed('Cannot build the bundled Pi runtime', cause),
+  })
+})
+
 const ensureNativeReadyForLock = Effect.gen(function* () {
   if (!existsSync(join(checkout, '.dev', 'native', 'dev-native.node'))) yield* buildNativeInProcess
 })
 
 const buildArtifactsInProcess = Effect.gen(function* () {
-  const [distEntry, nativePath] = yield* Effect.all([buildDistInProcess, buildNativeInProcess], {
-    concurrency: 'unbounded',
-  })
+  const [distEntry, nativePath, piBuilt] = yield* Effect.all(
+    [buildDistInProcess, buildNativeInProcess, buildPiInProcess],
+    { concurrency: 'unbounded' }
+  )
   yield* say(`native addon ready at ${nativePath}\n`)
   yield* say(`bundled entrypoints ready at ${distEntry}\n`)
+  if (piBuilt !== undefined) yield* say(`Pi dev-bundle ready at ${piBuilt.bundleDir}\n`)
 })
 
 const recordUpdateCheckIfMain = Effect.gen(function* () {
@@ -109,15 +123,18 @@ const setup = Effect.fnUntraced(
     const hadNative = existsSync(join(checkout, '.dev', 'native', 'dev-native.node'))
     const bootstrapNative = hadNative ? undefined : yield* buildNativeInProcess
     yield* acquireMaintenance()
-    const pi = yield* resolvePiPackage
-    yield* linkPiDeclarations
     if (bootstrapNative === undefined) {
       yield* buildArtifactsInProcess
     } else {
-      const distEntry = yield* buildDistInProcess
+      const [distEntry, piBuilt] = yield* Effect.all([buildDistInProcess, buildPiInProcess], {
+        concurrency: 'unbounded',
+      })
       yield* say(`native addon ready at ${bootstrapNative}\n`)
       yield* say(`bundled entrypoints ready at ${distEntry}\n`)
+      if (piBuilt !== undefined) yield* say(`Pi dev-bundle ready at ${piBuilt.bundleDir}\n`)
     }
+    const pi = yield* resolvePiPackage
+    yield* linkPiDeclarations
     yield* fs.makeDirectory(dataHome, { recursive: true, mode: 0o700 })
     yield* sessionDir(dataHome)
     const observation = {
@@ -172,17 +189,9 @@ const packageSource = (entry: unknown): string | undefined => {
   return undefined
 }
 
-const piAgentDir = (): string => {
-  const configured = process.env.PI_CODING_AGENT_DIR?.trim()
-  if (configured === undefined || configured.length === 0) return globalPiAgentDir()
-  if (configured === '~') return homedir()
-  if (configured.startsWith('~/')) return join(homedir(), configured.slice(2))
-  return resolve(configured)
-}
-
 const installedLegacyVisualPackages = Effect.fnUntraced(function* () {
   const fs = yield* FileSystem.FileSystem
-  const settingsPath = join(piAgentDir(), 'settings.json')
+  const settingsPath = join(resolvePiAgentDir(), 'settings.json')
   if (!(yield* fs.exists(settingsPath))) return [] as readonly string[]
   const raw = yield* fs.readFileString(settingsPath).pipe(Effect.option)
   if (Option.isNone(raw)) return [] as readonly string[]
@@ -210,13 +219,53 @@ const installedLegacyVisualPackages = Effect.fnUntraced(function* () {
 const removeLegacyVisualPackages = Effect.gen(function* () {
   const legacy = yield* installedLegacyVisualPackages()
   for (const pkg of legacy) {
-    const removed = yield* streamed('pi', ['remove', pkg])
-    if (!removed.passed) {
+    const removed = yield* Effect.tryPromise({
+      try: () => removePiPackage(pkg, checkout),
+      catch: cause =>
+        new MaintenanceError({
+          message: `Updated dev, but removing legacy Pi package ${pkg} failed; Pi packages were not updated. Run node scripts/pi-packages.ts remove ${pkg}, then node scripts/pi-packages.ts update:\n${errorText(cause)}`,
+          cause,
+        }),
+    })
+    if (removed) yield* say(`removed legacy Pi package ${pkg} (now built into dev)\n`)
+  }
+})
+
+const syncPiSubmodule = Effect.fnUntraced(function* (previous: string, current: string) {
+  const fs = yield* FileSystem.FileSystem
+  if (!(yield* fs.exists(join(checkout, '.gitmodules')))) return
+  const piDir = piRepoRoot(checkout)
+  const submoduleDiff = yield* run(
+    'git',
+    ['diff', '--quiet', previous, current, '--', 'vendor/pi'],
+    { exitCodes: [0, 1] }
+  )
+  const submoduleMissing = !(yield* fs.exists(join(piDir, 'package.json')))
+  if (submoduleDiff.exitCode !== 0 || submoduleMissing) {
+    yield* git(['submodule', 'update', '--init', '--recursive', '--', 'vendor/pi'])
+    yield* say('updated vendor/pi submodule\n')
+  }
+  const hasPiLockfile = yield* fs.exists(join(piDir, 'package-lock.json'))
+  const hasPiNodeModules = yield* fs.exists(join(piDir, 'node_modules', 'typescript', 'bin', 'tsc'))
+  if (hasPiLockfile && (submoduleDiff.exitCode !== 0 || !hasPiNodeModules)) {
+    const piInstall = yield* streamed('npm', ['ci', ...npmInstallFlags], {}, piDir)
+    if (!piInstall.passed)
       return yield* new MaintenanceError({
-        message: `Updated dev, but removing legacy Pi package ${pkg} failed; Pi was not updated. Run pi remove ${pkg}, then pi update --all:\n${lastLines(removed.output, 40)}`,
+        message: `Updated dev, but installing vendor/pi dependencies failed; rerun npm --prefix vendor/pi ci --ignore-scripts && npm run build-pi:\n${lastLines(piInstall.output, 40)}`,
       })
-    }
-    yield* say(`removed legacy Pi package ${pkg} (now built into dev)\n`)
+    yield* say('reinstalled vendor/pi dependencies\n')
+  }
+  const modelDataDir = join(piDir, 'packages', 'ai', 'src', 'providers', 'data')
+  if (
+    hasPiLockfile &&
+    (submoduleDiff.exitCode !== 0 || !(yield* fs.exists(join(modelDataDir, 'anthropic.json'))))
+  ) {
+    const hydrate = yield* streamed('npm', ['run', 'hydrate:model-data'], {}, piDir)
+    if (!hydrate.passed)
+      return yield* new MaintenanceError({
+        message: `Updated dev, but hydrating Pi model data failed; rerun npm --prefix vendor/pi run hydrate:model-data && npm run build-pi:\n${lastLines(hydrate.output, 40)}`,
+      })
+    yield* say('hydrated Pi model data\n')
   }
 })
 
@@ -228,11 +277,11 @@ const completeUpdate = Effect.fnUntraced(function* (options: {
     yield* ensureNativeReadyForLock
     yield* acquireMaintenance()
   }
+  yield* buildArtifactsInProcess
+  yield* linkPiDeclarations
   if (options.reinstalled) {
-    yield* linkPiDeclarations
     yield* say('reinstalled dependencies from the updated package-lock.json\n')
   }
-  yield* buildArtifactsInProcess
   const cleanup = yield* Effect.scoped(
     Effect.gen(function* () {
       const { claim } = yield* Effect.mapError(claimUpgrade(defaultAuthorityRoot()), cause =>
@@ -247,18 +296,14 @@ const completeUpdate = Effect.fnUntraced(function* (options: {
   yield* say(cleanup)
   yield* recordUpdateCheckIfMain
   yield* removeLegacyVisualPackages
-  const piBefore = yield* Effect.option(resolvePiPackage)
-  const pi = yield* streamed('pi', ['update', '--all'])
-  if (!pi.passed)
-    return yield* new MaintenanceError({
-      message: `Updated dev, but pi update --all failed; Pi was not updated. Rerun pi update --all:\n${lastLines(pi.output, 40)}`,
-    })
-  const piAfter = yield* Effect.option(resolvePiPackage)
-  if (
-    Option.isSome(piAfter) &&
-    (!Option.isSome(piBefore) || piBefore.value.root !== piAfter.value.root)
-  )
-    yield* linkPiDeclarations
+  yield* Effect.tryPromise({
+    try: () => updatePiPackages(checkout),
+    catch: cause =>
+      new MaintenanceError({
+        message: `Updated dev, but updating Pi packages failed. Rerun node scripts/pi-packages.ts update:\n${errorText(cause)}`,
+        cause,
+      }),
+  })
 })
 
 const finishUpdate = Effect.fnUntraced(
@@ -319,15 +364,17 @@ const update = Effect.fnUntraced(
             exitCodes: [0, 1],
           }
         )
+        let depsReinstalled = false
         if (lockfile.exitCode !== 0) {
           const install = yield* streamed('npm', ['ci', ...npmInstallFlags])
           if (!install.passed)
             return yield* new MaintenanceError({
               message: `Updated the checkout, but npm ci failed; rerun npm ci --ignore-scripts && npm run types:pi, then dev update:\n${lastLines(install.output, 40)}`,
             })
-          return { moved: true, reinstalled: true }
+          depsReinstalled = true
         }
-        return { moved: true, reinstalled: false }
+        yield* syncPiSubmodule(previous, current)
+        return { moved: true, reinstalled: depsReinstalled }
       })
     )
     if (!moved) {

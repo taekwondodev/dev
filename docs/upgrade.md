@@ -1,10 +1,10 @@
 # Upgrades
 
-Operator procedure for upgrading Pi (`package.json` `config.pi`) and npm dependencies via `scripts/upgrade.ts`, `scripts/maintain.ts`, and the project-local `dev-upgrade` skill.
+Operator procedure for upgrading the `vendor/pi` fork submodule (`package.json` `config.pi`) and npm dependencies via `scripts/upgrade.ts`, `scripts/maintain.ts`, and the project-local `dev-upgrade` skill.
 
 ## Run an upgrade
 
-1. Invoke the project-local `dev-upgrade` skill from the main checkout (or run `npm run pi:update` directly to prepare the local upgrade branch and `.dev/upgrade/` dossier beside open sessions without pushing or opening a PR).
-2. Review the skill's impact and opportunity triage and confirm any fixes, simplifications, and PR publication.
-3. Merge the green PR on GitHub, stop open `dev` sessions, and run `dev update` (or `dev upgrade`) to fast-forward `main`, reinstall deps, clean up `.dev/upgrade/`, and run `pi update --all`.
+1. Invoke the project-local `dev-upgrade` skill from the main checkout (or run `npm run pi:update` directly to rebase a candidate of `vendor/pi` onto the new upstream tag in `.dev/upgrade/pi/<version>`, build its `dev-bundle`, and write `.dev/upgrade/` beside open sessions without pushing or opening a PR).
+2. Review the skill's impact and opportunity triage and confirm any seam updates, simplifications, push of the rebased `dev` branch on `taekwondodev/pi`, and `vendor/pi` submodule bump in the `dev` PR.
+3. Merge the green PR on GitHub, stop open `dev` sessions, and run `dev update` (or `dev upgrade`) to fast-forward `main`, sync `vendor/pi`, reinstall deps, rebuild native/dist/Pi bundles, clean up `.dev/upgrade/`, and update installed Pi packages (`skills`, `pi-claude-bridge`) via `scripts/pi-packages.ts`.
 4. After a Pi upgrade, run a short live `dev` session and `npm run profile` to verify real session decoding.

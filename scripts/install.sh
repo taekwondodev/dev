@@ -2,13 +2,11 @@
 set -eu
 
 manifest_url=https://raw.githubusercontent.com/taekwondodev/dev/main/package.json
-pi_installer_url=https://pi.dev/install.sh
 skills_package=git:github.com/taekwondodev/skills
 bridge=npm:pi-claude-bridge
 
 git_base=${DEV_INSTALL_GIT_BASE:-https://github.com/taekwondodev}
 destination=${DEV_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/dev}
-pi_bin=${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/bin
 completed=
 work=
 case $destination in
@@ -118,58 +116,44 @@ check_prerequisites() {
   [ -z "$problems" ] || fail "fix these and run the installer again. Nothing was changed.$problems"
 }
 
-run_pi_installer() {
-  pi_failed=$work/pi-installer-failed
-  ( sh "$1" || : >"$pi_failed" ) | cat
-  [ ! -e "$pi_failed" ]
-}
-
-install_pi() {
-  step 'Installing the latest Pi with the pi.dev installer'
-  run "Downloading the Pi installer from $pi_installer_url" curl -fsSL "$pi_installer_url" -o "$work/pi-install.sh"
-  run 'The Pi installer' run_pi_installer "$work/pi-install.sh"
-  [ -x "$pi_bin/pi" ] || fail "the Pi installer finished, but $pi_bin/pi is missing. Install Pi from https://pi.dev, then run the remaining steps by hand, in the order main runs them in https://github.com/taekwondodev/dev/blob/main/scripts/install.sh."
-  PATH=$pi_bin:$PATH
-  export PATH
-  record "Pi installed, run as $pi_bin/pi"
-}
-
 install_dev() {
-  step "Cloning dev into $destination"
+  step "Cloning dev and its Pi submodule into $destination"
   mkdir -p "$(dirname "$destination")"
-  run "git clone of $git_base/dev" git clone --branch main -- "$git_base/dev" "$destination"
-  record "dev cloned into $destination"
+  run "git clone of $git_base/dev" git clone --branch main --recurse-submodules -- "$git_base/dev" "$destination"
+  record "dev cloned with vendor/pi into $destination"
   cd "$destination"
 
-  step 'Installing dev'
+  step 'Installing dev and bundled Pi dependencies'
   run 'npm ci --ignore-scripts' npm ci --ignore-scripts
+  run 'npm --prefix vendor/pi ci --ignore-scripts' npm --prefix vendor/pi ci --ignore-scripts
+  run 'npm --prefix vendor/pi run hydrate:model-data' npm --prefix vendor/pi run hydrate:model-data
   run 'npm run setup' npm run setup
   run 'npm link --ignore-scripts' npm link --ignore-scripts
-  record 'dev set up and the dev command linked'
+  record 'dev set up, Pi dev-bundle built, and the dev command linked'
 }
 
 offer_bridge() {
   step "Optional: $bridge"
   if ! has_terminal; then
-    say "No terminal to ask, so $bridge was not installed. Install it later with: pi install $bridge"
+    say "No terminal to ask, so $bridge was not installed. Install it later with: node $destination/scripts/pi-packages.ts install $bridge"
     return 0
   fi
   printf 'Install %s? It lets Pi use Claude through Claude Code and runs Claude Code with its own configuration in every Pi session, see https://github.com/taekwondodev/dev/blob/main/SECURITY.md [y/N] ' "$bridge" >/dev/tty
   IFS= read -r answer </dev/tty || answer=
   case $answer in
     y | Y | yes | Yes | YES)
-      run "pi install $bridge" pi install "$bridge"
+      run "install Pi package $bridge" node scripts/pi-packages.ts install "$bridge"
       record "Pi package $bridge installed"
       ;;
     *)
-      say "Skipped $bridge. Install it later with: pi install $bridge"
+      say "Skipped $bridge. Install it later with: node $destination/scripts/pi-packages.ts install $bridge"
       ;;
   esac
 }
 
 install_skills() {
   step 'Installing the skill library as a Pi package'
-  run "pi install $skills_package" pi install "$skills_package"
+  run "install Pi package $skills_package" node scripts/pi-packages.ts install "$skills_package"
   record "Pi package $skills_package installed"
 }
 
@@ -191,7 +175,6 @@ main() {
   trap 'on_signal HUP' HUP
   work=$(mktemp -d "${TMPDIR:-/tmp}/dev-install.XXXXXX")
   check_prerequisites
-  install_pi
   install_dev
   offer_bridge
   install_skills

@@ -55,19 +55,32 @@ const git = (args: readonly string[], cwd = sandbox): string => {
   const result = spawnSync('git', [...args], {
     cwd,
     encoding: 'utf8',
-    env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
+    env: {
+      ...process.env,
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_ALLOW_PROTOCOL: 'file',
+    },
   })
   assert.equal(result.status, 0, `git ${args.join(' ')}: ${result.stderr}`)
   return result.stdout.trim()
 }
 
-const publish = (name: string, files: Readonly<Record<string, string>>) => {
+const publish = (
+  name: string,
+  files: Readonly<Record<string, string>>,
+  options: {
+    readonly branch?: string
+    readonly submodule?: { readonly path: string; readonly url: string }
+  } = {}
+) => {
+  const branch = options.branch ?? 'main'
   const work = join(sandbox, 'work', name)
   for (const [path, content] of Object.entries(files)) {
     mkdirSync(join(work, path, '..'), { recursive: true })
     writeFileSync(join(work, path), content)
   }
-  git(['init', '--quiet', '-b', 'main'], work)
+  git(['init', '--quiet', '-b', branch], work)
   git(['add', '.'], work)
   git(
     [
@@ -82,8 +95,37 @@ const publish = (name: string, files: Readonly<Record<string, string>>) => {
     ],
     work
   )
-  git(['init', '--quiet', '--bare', '-b', 'main', join(remote, name)])
-  git(['push', '--quiet', join(remote, name), 'main'], work)
+  if (options.submodule !== undefined) {
+    git(
+      [
+        '-c',
+        'protocol.file.allow=always',
+        'submodule',
+        'add',
+        '-b',
+        'dev',
+        options.submodule.url,
+        options.submodule.path,
+      ],
+      work
+    )
+    git(
+      [
+        '-c',
+        'user.name=Install',
+        '-c',
+        'user.email=install@example.invalid',
+        'commit',
+        '--quiet',
+        '-m',
+        'add pi submodule',
+      ],
+      work
+    )
+  }
+  const bare = join(remote, name)
+  git(['init', '--quiet', '--bare', '-b', branch, bare])
+  git(['push', '--quiet', bare, branch], work)
 }
 
 const locatedCache = new Map<string, string>()
@@ -99,17 +141,6 @@ const located = (tool: string): string => {
 
 const executable = (path: string, body: string) =>
   writeFileSync(path, `#!/bin/sh\n${body}`, { mode: 0o755 })
-
-const piInstaller = join(sandbox, 'pi-install.sh')
-writeFileSync(
-  piInstaller,
-  `bin="\${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/bin"
-mkdir -p "$bin"
-if [ -t 1 ]; then echo "pi-installer stdout=terminal" >> "$CALLS"; else echo "pi-installer stdout=pipe" >> "$CALLS"; fi
-printf '#!/bin/sh\\necho "pi $*" >> "$CALLS"\\n' > "$bin/pi"
-chmod 755 "$bin/pi"
-`
-)
 
 const run = async (
   name: string,
@@ -136,8 +167,12 @@ const run = async (
   for (const tool of [...tools, 'git'])
     if (!omit.has(tool)) symlinkSync(located(tool), join(bin, tool))
   const npmPrefix = options.npmPrefix ?? join(root, 'npm-global')
-  if (options.node !== undefined) executable(join(bin, 'node'), `echo v${options.node}\n`)
-  else if (!omit.has('node')) symlinkSync(process.execPath, join(bin, 'node'))
+  if (options.node !== undefined) {
+    executable(
+      join(bin, 'node'),
+      `if [ "$1" = '--version' ]; then echo v${options.node}; exit 0; fi\nexec '${process.execPath}' "$@"\n`
+    )
+  } else if (!omit.has('node')) symlinkSync(process.execPath, join(bin, 'node'))
   executable(
     join(bin, 'xcode-select'),
     options.toolchain === false ? 'exit 2\n' : 'echo /Library/Developer/CommandLineTools\n'
@@ -151,7 +186,6 @@ done
 echo "curl $url" >> "$CALLS"
 case $url in
   https://raw.githubusercontent.com/taekwondodev/dev/main/package.json) body='${join(source, 'package.json')}' ;;
-  https://pi.dev/install.sh) body='${piInstaller}' ;;
   *) exit 22 ;;
 esac
 if [ -n "$out" ]; then cp "$body" "$out"; else cat "$body"; fi
@@ -162,7 +196,7 @@ if [ -n "$out" ]; then cp "$body" "$out"; else cat "$body"; fi
     `npm_logs=\${npm_config_logs_dir:-\${npm_config_cache:-$HOME/.npm}/_logs}
 mkdir -p "$npm_logs" && echo log > "$npm_logs/debug.log"
 if [ "$*" = 'prefix -g' ]; then echo '${npmPrefix}'; exit 0; fi
-echo "npm $(pwd) $* pi=$(command -v pi)" >> "$CALLS"
+echo "npm $(pwd) $*" >> "$CALLS"
 `
   )
   options.prepare?.(home)
@@ -173,6 +207,7 @@ echo "npm $(pwd) $* pi=$(command -v pi)" >> "$CALLS"
     PATH: bin,
     TMPDIR: root,
     CALLS: log,
+    GIT_ALLOW_PROTOCOL: 'file',
     DEV_INSTALL_GIT_BASE: pathToFileURL(remote).href,
     ...options.env,
   }
@@ -259,11 +294,23 @@ const withTerminal = (
     child.on('close', status => resolve({ status, output }))
   })
 
-const piInstalls = (calls: readonly string[]) =>
-  calls.filter(line => line.startsWith('pi install ')).map(line => line.slice('pi install '.length))
+const packageInstalls = (calls: readonly string[]) =>
+  calls
+    .filter(line => line.startsWith('pi-packages install '))
+    .map(line => line.slice('pi-packages install '.length))
 
 try {
-  publish('dev', { 'package.json': '{}\n', 'README.md': 'dev\n' })
+  publish('pi.git', { 'package.json': '{"name":"pi-monorepo"}\n' }, { branch: 'dev' })
+  publish(
+    'dev',
+    {
+      'package.json': '{}\n',
+      'README.md': 'dev\n',
+      'scripts/pi-packages.ts':
+        "import { appendFileSync } from 'node:fs'\nappendFileSync(process.env.CALLS!, 'pi-packages ' + process.argv.slice(2).join(' ') + '\\n')\n",
+    },
+    { submodule: { path: 'vendor/pi', url: pathToFileURL(join(remote, 'pi.git')).href } }
+  )
 
   const lockedPrefix = join(sandbox, 'readonly-npm-prefix')
   mkdirSync(lockedPrefix, { mode: 0o555 })
@@ -349,11 +396,10 @@ try {
   assert.equal(
     existing.calls().some(line => line.startsWith('curl https://pi.dev')),
     false,
-    'an existing destination stops before Pi and the clone'
+    'installer never downloads global Pi'
   )
 
   assert.equal(fresh.result.status, 0, fresh.result.output)
-  const piBin = join(fresh.home, '.pi', 'agent', 'bin', 'pi')
   assert.equal(
     git(
       ['rev-parse', '--abbrev-ref', '--symbolic-full-name', 'main@{upstream}'],
@@ -365,15 +411,27 @@ try {
     git(['remote', 'get-url', 'origin'], fresh.destination),
     `${pathToFileURL(remote).href}/dev`
   )
+  assert.ok(
+    existsSync(join(fresh.destination, 'vendor', 'pi', 'package.json')),
+    'git clone --recurse-submodules populates vendor/pi'
+  )
   const calls = fresh.calls()
-  assert.ok(calls.includes('pi-installer stdout=pipe'))
+  assert.equal(
+    calls.some(line => line.includes('pi.dev')),
+    false,
+    'fresh install never downloads global Pi'
+  )
   assert.deepEqual(
     calls.filter(line => line.startsWith('npm ')),
-    ['ci --ignore-scripts', 'run setup', 'link --ignore-scripts'].map(
-      args => `npm ${fresh.destination} ${args} pi=${piBin}`
-    )
+    [
+      'ci --ignore-scripts',
+      '--prefix vendor/pi ci --ignore-scripts',
+      '--prefix vendor/pi run hydrate:model-data',
+      'run setup',
+      'link --ignore-scripts',
+    ].map(args => `npm ${fresh.destination} ${args}`)
   )
-  assert.deepEqual(piInstalls(calls), [skillsPackage])
+  assert.deepEqual(packageInstalls(calls), [skillsPackage])
   assert.match(fresh.result.output, /No terminal to ask, so npm:pi-claude-bridge was not installed/)
   assert.deepEqual(
     readdirSync(join(fresh.home, '.agents', 'skills')).toSorted(),
@@ -393,15 +451,14 @@ try {
       .calls()
       .filter(line => line.startsWith('npm '))
       .map(line => line.split(' ')[1]),
-    [relative.destination, relative.destination, relative.destination],
+    Array.from({ length: 5 }, () => relative.destination),
     'a relative DEV_DIR resolves against the invocation directory, not CDPATH'
   )
   assert.deepEqual(readdirSync(join(decoys, 'dev')), [])
   assert.equal(git(['rev-parse', '--abbrev-ref', 'HEAD'], relative.destination), 'main')
 
   assert.equal(accepted.result.status, 0, accepted.result.output)
-  assert.deepEqual(piInstalls(accepted.calls()), ['npm:pi-claude-bridge', skillsPackage])
-  assert.ok(accepted.calls().includes('pi-installer stdout=pipe'), 'Pi does not offer to start')
+  assert.deepEqual(packageInstalls(accepted.calls()), ['npm:pi-claude-bridge', skillsPackage])
   assert.equal(
     existsSync(join(accepted.home, '.agents', 'skills')),
     false,
@@ -409,7 +466,7 @@ try {
   )
 
   assert.equal(declined.result.status, 0, declined.result.output)
-  assert.deepEqual(piInstalls(declined.calls()), [skillsPackage])
+  assert.deepEqual(packageInstalls(declined.calls()), [skillsPackage])
   assert.match(declined.result.output, /Skipped npm:pi-claude-bridge/)
 } finally {
   if (existsSync(join(sandbox, 'readonly-npm-prefix')))

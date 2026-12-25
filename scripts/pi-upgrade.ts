@@ -13,7 +13,8 @@ import { errorText } from '../src/core/error-text.ts'
 import { PI_INTERNAL_CONTRACTS } from '../src/core/pi-internals.ts'
 import { resolvePiPackage } from '../src/core/pi-runtime.ts'
 import { lstatIfExists } from '../src/workspace/platform.ts'
-import { checkout, run, streamed, upgradeHome } from './checkout.ts'
+import { buildPiBundle, piRepoRoot } from './build-pi.ts'
+import { checkout, npmInstallFlags, run, streamed, upgradeHome } from './checkout.ts'
 import { type AuditDelta, type AuditSummary, auditAt, diffAudit } from './npm-audit.ts'
 import { PiVersion } from './pi-pin.ts'
 import { lastLines, listed } from './report.ts'
@@ -27,21 +28,10 @@ export class PiUpgradeError extends Schema.TaggedError<
 }) {}
 
 const latestVersionUrl = 'https://pi.dev/api/latest-version'
-const installerReleases = 'https://pi.dev/api/installer/releases'
+const upstreamPiRepo = 'https://github.com/earendil-works/pi.git'
 export const PI_CHANGELOG_URL =
   'https://github.com/earendil-works/pi/blob/main/packages/coding-agent/CHANGELOG.md'
 export const candidateRelease = join(upgradeHome, 'pi')
-const managedNpmCi = [
-  'ci',
-  '--ignore-scripts',
-  '--min-release-age=0',
-  '--omit=dev',
-  '--include=optional',
-  '--no-fund',
-  '--no-audit',
-  '--loglevel=error',
-  '--progress=false',
-] as const
 const failureTailLines = 80
 
 const LatestRelease = Schema.Struct({ version: Schema.String })
@@ -58,7 +48,9 @@ const surfaceProbe = `
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 const [entry, packageRoot, cwd, contractsJson] = process.argv.slice(1)
-const api = await import(entry)
+const core = await import(entry)
+const tui = await import(pathToFileURL(join(packageRoot, 'dist', 'dev-bundle', 'tui.js')).href)
+const api = { ...core, ...tui }
 const tools = {}
 for (const name of Object.keys(api).filter(name => /^create\\w+ToolDefinition$/.test(name))) {
   const definition = api[name](cwd)
@@ -181,13 +173,6 @@ const decodeVersion = (version: string) =>
           cause,
         })
     )
-  )
-
-const download = (url: string) =>
-  HttpClient.get(url).pipe(
-    Effect.flatMap(HttpClientResponse.filterStatusOk),
-    Effect.flatMap(response => response.text),
-    Effect.mapError(failure(`Cannot download ${url}`))
   )
 
 export const latestVersion = HttpClient.get(latestVersionUrl).pipe(
@@ -357,7 +342,10 @@ const pruneCandidateCache = Effect.fnUntraced(function* (keepEntry: string) {
   )
 })
 
-export const ensureCandidate = Effect.fnUntraced(function* (version: PiVersion) {
+export const ensureCandidate = Effect.fnUntraced(function* (
+  version: PiVersion,
+  baselineVersion?: PiVersion
+) {
   const fs = yield* FileSystem.FileSystem
   const targetDir = candidatePathForVersion(version)
   yield* assertRealDirectory(upgradeHome, 'Upgrade staging directory')
@@ -382,27 +370,71 @@ export const ensureCandidate = Effect.fnUntraced(function* (version: PiVersion) 
   const stagingDir = join(candidateRelease, `.${version}.staging`)
   yield* assertRealDirectory(stagingDir, `Pi ${version} staging directory`)
   yield* fs.remove(stagingDir, { recursive: true, force: true })
-  yield* fs.makeDirectory(stagingDir, { mode: 0o700 })
-  yield* Effect.forEach(
-    ['package.json', 'package-lock.json'],
-    file =>
-      download(`${installerReleases}/${version}/${file}`).pipe(
-        Effect.flatMap(content => fs.writeFileString(join(stagingDir, file), content))
-      ),
-    { concurrency: 'unbounded' }
+  const sourcePi = piRepoRoot(checkout)
+  const cloned = yield* streamed('git', ['clone', '--quiet', sourcePi, stagingDir], {}, checkout)
+  if (!cloned.passed) {
+    yield* fs.remove(stagingDir, { recursive: true, force: true }).pipe(Effect.ignore)
+    return yield* new PiUpgradeError({
+      message: `Cannot clone vendor/pi into ${stagingDir}:\n${lastLines(cloned.output, failureTailLines)}`,
+    })
+  }
+  const targetTag = `v${version}`
+  const fetched = yield* streamed(
+    'git',
+    ['fetch', '--quiet', upstreamPiRepo, `refs/tags/${targetTag}:refs/tags/${targetTag}`],
+    {},
+    stagingDir
   )
-  const install = yield* streamed('npm', managedNpmCi, {}, stagingDir)
+  if (!fetched.passed) {
+    yield* fs.remove(stagingDir, { recursive: true, force: true }).pipe(Effect.ignore)
+    return yield* new PiUpgradeError({
+      message: `Cannot fetch upstream Pi tag ${targetTag}:\n${lastLines(fetched.output, failureTailLines)}`,
+    })
+  }
+  if (baselineVersion !== undefined && baselineVersion !== version) {
+    const baseTag = `v${baselineVersion}`
+    const rebased = yield* streamed('git', ['rebase', '--onto', targetTag, baseTag], {}, stagingDir)
+    if (!rebased.passed) {
+      yield* run('git', ['rebase', '--abort'], { cwd: stagingDir, exitCodes: [0, 1] }).pipe(
+        Effect.ignore
+      )
+      yield* fs.remove(stagingDir, { recursive: true, force: true }).pipe(Effect.ignore)
+      return yield* new PiUpgradeError({
+        message: `Cannot rebase fork seam commits from ${baseTag} onto ${targetTag}:\n${lastLines(rebased.output, failureTailLines)}`,
+      })
+    }
+  }
+  const install = yield* streamed('npm', ['ci', ...npmInstallFlags], {}, stagingDir)
   if (!install.passed) {
     yield* fs.remove(stagingDir, { recursive: true, force: true }).pipe(Effect.ignore)
     return yield* new PiUpgradeError({
-      message: `Cannot build the managed Pi ${version} release in ${stagingDir}:\n${lastLines(install.output, failureTailLines)}`,
+      message: `Cannot install dependencies for Pi ${version} in ${stagingDir}:\n${lastLines(install.output, failureTailLines)}`,
     })
   }
+  const hydrate = yield* streamed('npm', ['run', 'hydrate:model-data'], {}, stagingDir)
+  if (!hydrate.passed) {
+    yield* fs.remove(stagingDir, { recursive: true, force: true }).pipe(Effect.ignore)
+    return yield* new PiUpgradeError({
+      message: `Cannot hydrate model data for Pi ${version} in ${stagingDir}:\n${lastLines(hydrate.output, failureTailLines)}`,
+    })
+  }
+  const buildRoot = join(stagingDir, '.dev-build-host')
+  yield* fs.makeDirectory(join(buildRoot, 'vendor'), { recursive: true, mode: 0o700 })
+  yield* fs.symlink(stagingDir, join(buildRoot, 'vendor', 'pi'))
+  yield* Effect.tryPromise({
+    try: () => buildPiBundle(buildRoot),
+    catch: failure(`Cannot build Pi dev-bundle for ${version} in ${stagingDir}`),
+  }).pipe(
+    Effect.tapError(() =>
+      fs.remove(stagingDir, { recursive: true, force: true }).pipe(Effect.ignore)
+    )
+  )
+  yield* fs.remove(buildRoot, { recursive: true, force: true }).pipe(Effect.ignore)
   const staged = yield* resolveCandidateAt(stagingDir)
   if (staged.version !== version) {
     yield* fs.remove(stagingDir, { recursive: true, force: true }).pipe(Effect.ignore)
     return yield* new PiUpgradeError({
-      message: `The managed Pi ${version} release in ${stagingDir} contains Pi ${staged.version}.`,
+      message: `The rebased Pi ${version} release in ${stagingDir} contains Pi ${staged.version}.`,
     })
   }
   yield* fs.remove(targetDir, { recursive: true, force: true })
@@ -417,7 +449,7 @@ export const comparePi = Effect.fnUntraced(function* (pin: PiVersion, version: P
   const baseline = yield* resolvePiPackage
   const newRelease = pins.pin !== pins.candidate
   const drifted = baseline.version !== pins.pin
-  const { candidate, cached } = yield* ensureCandidate(pins.candidate)
+  const { candidate, cached } = yield* ensureCandidate(pins.candidate, pins.pin)
   const pages = PI_CONTRACT_PAGES
   const [changelog, surfaces, docs, baselineAudit, candidateAudit] = yield* Effect.all(
     [
