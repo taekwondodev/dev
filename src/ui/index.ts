@@ -2,6 +2,7 @@ import type { InlineExtension } from '@earendil-works/pi-coding-agent'
 import type { PiApi } from '../core/pi-runtime.ts'
 import type { LeadProgramStatus } from '../core/program-status.ts'
 import type { TerminalModule } from '../core/terminal-module.ts'
+import { createFooterExtension } from './footer/index.ts'
 import { createHeaderExtension } from './header.ts'
 import { createTerminalTitleExtension } from './title.ts'
 
@@ -16,6 +17,7 @@ export interface VisualExtensionsOptions {
 
 export const UI_TITLE_EXTENSION = 'dev:ui-title'
 export const UI_HEADER_EXTENSION = 'dev:ui-header'
+export const UI_FOOTER_EXTENSION = 'dev:ui-footer'
 
 export const createVisualExtensions = (
   options: VisualExtensionsOptions
@@ -29,4 +31,5 @@ export const createVisualExtensions = (
       ...(options.logoPath === undefined ? {} : { logoPath: options.logoPath }),
     }),
   },
+  { name: UI_FOOTER_EXTENSION, factory: createFooterExtension(options.terminalModule) },
 ]

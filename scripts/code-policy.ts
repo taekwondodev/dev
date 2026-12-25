@@ -77,6 +77,7 @@ export const EFFECT_BOUNDARY_ALLOWLIST = new Map<string, ReadonlySet<string>>([
       'src/workspace/git.ts',
       'src/workspace/shell.ts',
       'src/workspace/tool-execute.ts',
+      'src/ui/footer/repo.ts',
     ]),
   ],
   [
@@ -91,6 +92,7 @@ export const EFFECT_BOUNDARY_ALLOWLIST = new Map<string, ReadonlySet<string>>([
       'src/workspace/git.ts',
       'src/workspace/shell.ts',
       'src/workspace/tool-execute.ts',
+      'src/ui/footer/repo.ts',
     ]),
   ],
 ])
@@ -123,6 +125,8 @@ const DOMAIN_PUBLIC_SURFACES = new Map<string, ReadonlySet<string>>([
       'src/work/domain.ts',
       'src/work/dispatch.ts',
       'src/work/store.ts',
+      'src/work/view.ts',
+      'src/work/child-activity.ts',
     ]),
   ],
   [
