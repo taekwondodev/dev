@@ -32,7 +32,6 @@ const source = fileURLToPath(new URL('../', import.meta.url))
 const installer = join(source, 'scripts', 'install.sh')
 const sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'dev-install-check-')))
 const remote = join(sandbox, 'remote')
-const extensions = ['dev-footer', 'dev-header', 'dev-hush', 'terminal-status-title']
 const skillsPackage = 'git:github.com/taekwondodev/skills'
 const nodeMinimum = (
   JSON.parse(readFileSync(join(source, 'package.json'), 'utf8')) as { engines: { node: string } }
@@ -374,10 +373,7 @@ try {
       args => `npm ${fresh.destination} ${args} pi=${piBin}`
     )
   )
-  assert.deepEqual(piInstalls(calls), [
-    ...extensions.map(extension => `git:github.com/taekwondodev/${extension}`),
-    skillsPackage,
-  ])
+  assert.deepEqual(piInstalls(calls), [skillsPackage])
   assert.match(fresh.result.output, /No terminal to ask, so npm:pi-claude-bridge was not installed/)
   assert.deepEqual(
     readdirSync(join(fresh.home, '.agents', 'skills')).toSorted(),
@@ -404,11 +400,7 @@ try {
   assert.equal(git(['rev-parse', '--abbrev-ref', 'HEAD'], relative.destination), 'main')
 
   assert.equal(accepted.result.status, 0, accepted.result.output)
-  assert.deepEqual(piInstalls(accepted.calls()), [
-    ...extensions.map(extension => `git:github.com/taekwondodev/${extension}`),
-    'npm:pi-claude-bridge',
-    skillsPackage,
-  ])
+  assert.deepEqual(piInstalls(accepted.calls()), ['npm:pi-claude-bridge', skillsPackage])
   assert.ok(accepted.calls().includes('pi-installer stdout=pipe'), 'Pi does not offer to start')
   assert.equal(
     existsSync(join(accepted.home, '.agents', 'skills')),
@@ -417,10 +409,7 @@ try {
   )
 
   assert.equal(declined.result.status, 0, declined.result.output)
-  assert.deepEqual(piInstalls(declined.calls()), [
-    ...extensions.map(extension => `git:github.com/taekwondodev/${extension}`),
-    skillsPackage,
-  ])
+  assert.deepEqual(piInstalls(declined.calls()), [skillsPackage])
   assert.match(declined.result.output, /Skipped npm:pi-claude-bridge/)
 } finally {
   if (existsSync(join(sandbox, 'readonly-npm-prefix')))
