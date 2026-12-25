@@ -6,7 +6,7 @@ export {
 export { CODEMODE_EXTENSION, MCP_EXTENSION } from '../core/integrated-tools.ts'
 export { makeLeadProgramStatus } from '../core/program-status.ts'
 export { makeTerminalModuleSource } from '../core/terminal-module.ts'
-export { createCodemodeExtension, loadCodemodeOutputLimit } from './codemode-output-limit.ts'
+export { codemodeOutputLimitExtension, createCodemodeExtension } from './codemode-output-limit.ts'
 export { makeSessionEnd } from './session-end.ts'
 export {
   formatUpdateNoticeText,

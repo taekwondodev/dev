@@ -290,13 +290,29 @@ export interface BuildPiResult {
   readonly metafilePath: string
 }
 
+export const DEFAULT_PI_PROVIDERS = [
+  'anthropic',
+  'github-copilot',
+  'google-ai-ultra',
+  'openai',
+] as const
+
 const parseAllowedProviders = (
   raw: string | undefined,
   knownProviders: readonly string[]
 ): ReadonlySet<string> | undefined => {
-  if (raw === undefined) return undefined
+  const known = new Set(knownProviders)
+  if (raw === undefined) {
+    const missing = DEFAULT_PI_PROVIDERS.filter(name => !known.has(name))
+    if (missing.length > 0) {
+      throw new Error(
+        `DEFAULT_PI_PROVIDERS contains unknown provider(s): ${missing.join(', ')}. Available: ${knownProviders.join(', ')}`
+      )
+    }
+    return new Set(DEFAULT_PI_PROVIDERS)
+  }
   const trimmed = raw.trim()
-  if (trimmed.length === 0) return undefined
+  if (trimmed === 'all' || trimmed === '*') return undefined
   const requested = trimmed
     .split(',')
     .map(name => name.trim())
@@ -304,7 +320,6 @@ const parseAllowedProviders = (
   if (requested.length === 0) {
     throw new Error('DEV_PI_PROVIDERS did not contain any valid provider names.')
   }
-  const known = new Set(knownProviders)
   const unknown = requested.filter(name => !known.has(name))
   if (unknown.length > 0) {
     throw new Error(

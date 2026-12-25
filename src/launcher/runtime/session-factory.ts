@@ -479,23 +479,12 @@ const createRuntime = Effect.fnUntraced(function* (
     },
     { concurrency: 'unbounded' }
   )
-  const { compaction, codemodeOutputLimit } = yield* Effect.all(
-    {
-      compaction: sessionModules
-        .createBackgroundCompaction(api, packageRoot, {
-          terminalModule: parts.terminalModule.current,
-        })
-        .pipe(
-          Effect.mapError(error => toLauncherError(error, 'Cannot load background compaction'))
-        ),
-      codemodeOutputLimit: sessionModules
-        .loadCodemodeOutputLimit(packageRoot)
-        .pipe(
-          Effect.mapError(error => toLauncherError(error, 'Cannot load the codemode output limit'))
-        ),
-    },
-    { concurrency: 'unbounded' }
-  )
+  const compaction = yield* sessionModules
+    .createBackgroundCompaction(api, packageRoot, {
+      terminalModule: parts.terminalModule.current,
+    })
+    .pipe(Effect.mapError(error => toLauncherError(error, 'Cannot load background compaction')))
+  const codemodeOutputLimit = sessionModules.codemodeOutputLimitExtension
   const providerForwarder = createProviderExtensionForwarder()
   let sessionServices: AgentSessionServices | undefined
   const work = yield* fromSync('Cannot create background-work extension', () =>

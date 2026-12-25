@@ -1,30 +1,9 @@
-import * as Effect from 'effect/Effect'
 import * as Predicate from 'effect/Predicate'
 import type * as Pi from '@earendil-works/pi-coding-agent'
 import { CODEMODE_TOOL, isIntegratedCodemode } from '../core/integrated-tools.ts'
-import type { ParseCodemodeSource, ParsedCodemodeSource } from '../core/pi-internals.ts'
-import type { PiApi, PiError } from '../core/pi-runtime.ts'
-
-export type { ParseCodemodeSource } from '../core/pi-internals.ts'
+import type { PiApi } from '../core/pi-runtime.ts'
 
 export const CODEMODE_OUTPUT_TOKENS = 12_000
-
-export const withOutputLimit = (parse: ParseCodemodeSource, source: string): string => {
-  let parsed: ParsedCodemodeSource
-  try {
-    parsed = parse(source)
-  } catch {
-    return source
-  }
-  const { maxOutputTokens, timeoutMs } = parsed.options
-  if (maxOutputTokens !== undefined) return source
-  const options = JSON.stringify({
-    ...(timeoutMs === undefined ? {} : { timeout_ms: timeoutMs }),
-    max_output_tokens: CODEMODE_OUTPUT_TOKENS,
-  })
-  const line = `// @options: ${options}`
-  return parsed.code === source ? `${line}\n${source}` : `${line}${parsed.code}`
-}
 
 export const EDIT_BATCH_GUIDANCE =
   'Do not wrap tools.edit or tools.write in Promise.all: if one call fails, sibling calls are reported cancelled while their writes may still finish on disk. Use sequential await or Promise.allSettled instead.'
@@ -200,7 +179,7 @@ export const withFailureCallSummary = (text: string, details: unknown): string =
   return `${text.slice(0, -expected.length)}${FAILURE_CALLS_PREFIX}${formatted.join(', ')}${warning}`
 }
 
-const codemodeOutputLimitFactory: Pi.ExtensionFactory = pi => {
+export const codemodeOutputLimitExtension: Pi.ExtensionFactory = pi => {
   pi.on('tool_result', event => {
     if (event.toolName !== CODEMODE_TOOL) return undefined
     const path = savedOutputPath(event.details)
@@ -222,7 +201,3 @@ const codemodeOutputLimitFactory: Pi.ExtensionFactory = pi => {
       : { content, structuredContent: event.structuredContent }
   })
 }
-
-export const loadCodemodeOutputLimit = (
-  _packageRoot: string
-): Effect.Effect<Pi.ExtensionFactory, PiError> => Effect.succeed(codemodeOutputLimitFactory)

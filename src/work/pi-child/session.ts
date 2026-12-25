@@ -32,8 +32,8 @@ import {
   fenceRuntimeDisposal,
 } from '../../compaction/index.ts'
 import {
+  codemodeOutputLimitExtension,
   createCodemodeExtension,
-  loadCodemodeOutputLimit,
 } from '../../launcher/codemode-output-limit.ts'
 import {
   createWebExtension,
@@ -400,8 +400,6 @@ const makeLazyChildWebReader = Effect.fnUntraced(function* (options: {
   }
 })
 
-const cachedCodemodeLimits = new Map<string, Pi.ExtensionFactory>()
-
 export const acquireSession = Effect.fn('acquireSession')(function* (
   state: ChildState,
   request: ChildRequest,
@@ -450,20 +448,7 @@ export const acquireSession = Effect.fn('acquireSession')(function* (
       catch: toChildError,
     })
   }
-  const resolveCodemodeOutputLimit = () => {
-    if (host?.codemode !== undefined) return Effect.succeed(host.codemode.codemodeOutputLimit)
-    const cachedLimit = cachedCodemodeLimits.get(loaded.packageInfo.root)
-    if (cachedLimit !== undefined) return Effect.succeed(cachedLimit)
-    return loadCodemodeOutputLimit(loaded.packageInfo.root).pipe(
-      Effect.tap(factory =>
-        Effect.sync(() => {
-          cachedCodemodeLimits.set(loaded.packageInfo.root, factory)
-        })
-      ),
-      Effect.mapError(toChildError)
-    )
-  }
-  const { resources, modelRuntime, compaction, codemodeOutputLimit, webReader } = yield* Effect.all(
+  const { resources, modelRuntime, compaction, webReader } = yield* Effect.all(
     {
       resources: composeResources({
         cwd: request.cwd,
@@ -474,7 +459,6 @@ export const acquireSession = Effect.fn('acquireSession')(function* (
       compaction: createBackgroundCompaction(loaded.api, loaded.packageInfo.root, {
         interactive: false,
       }).pipe(Effect.mapError(toChildError)),
-      codemodeOutputLimit: resolveCodemodeOutputLimit(),
       webReader: makeLazyChildWebReader({
         dataHome: request.dataHome,
         ...(host?.webRenderer === undefined ? {} : { webRenderer: host.webRenderer }),
@@ -485,6 +469,7 @@ export const acquireSession = Effect.fn('acquireSession')(function* (
     },
     { concurrency: 'unbounded' }
   )
+  const codemodeOutputLimit = host?.codemode?.codemodeOutputLimit ?? codemodeOutputLimitExtension
   const makeCodemodeExtension = host?.codemode?.createCodemodeExtension ?? createCodemodeExtension
   if (signal?.aborted) return yield* new ChildError({ message: RUN_CANCELLED })
   const providerExtensionsFor = host?.providerExtensions

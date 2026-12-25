@@ -36,7 +36,6 @@ import { resolveRepositoryTrust } from '../../src/launcher/project-trust.ts'
 import {
   PI_INTERNAL_CONTRACTS,
   loadPiAiCompactionHelpers,
-  loadPiCodemodeParser,
   loadPiCompactionInternals,
   loadPiPickerModules,
   loadPiProjectTrustResolver,
@@ -2056,15 +2055,13 @@ try {
   await claim(
     'Pi internal contracts load cleanly from bundled Pi and reject missing exports with PiError',
     async () => {
-      assert.ok(PI_INTERNAL_CONTRACTS.length >= 6)
-      const [compaction, aiHelpers, codemodeParser, trustResolver, pickerModules] =
-        await Promise.all([
-          loadPiCompactionInternals(packageInfo.root),
-          loadPiAiCompactionHelpers(packageInfo.root),
-          loadPiCodemodeParser(packageInfo.root),
-          loadPiProjectTrustResolver(packageInfo.root),
-          loadPiPickerModules(packageInfo.root),
-        ])
+      assert.ok(PI_INTERNAL_CONTRACTS.length >= 5)
+      const [compaction, aiHelpers, trustResolver, pickerModules] = await Promise.all([
+        loadPiCompactionInternals(packageInfo.root),
+        loadPiAiCompactionHelpers(packageInfo.root),
+        loadPiProjectTrustResolver(packageInfo.root),
+        loadPiPickerModules(packageInfo.root),
+      ])
       assert.equal(typeof compaction.compact, 'function')
       assert.equal(typeof compaction.prepareCompaction, 'function')
       assert.equal(typeof compaction.estimateProjectedContextTokens, 'function')
@@ -2073,7 +2070,6 @@ try {
       assert.ok(aiHelpers !== undefined)
       assert.equal(typeof aiHelpers.isContextOverflow, 'function')
       assert.equal(typeof aiHelpers.normalizeContext, 'function')
-      assert.equal(typeof codemodeParser, 'function')
       assert.equal(typeof trustResolver, 'function')
       assert.equal(typeof pickerModules.tui.SelectList, 'function')
       assert.equal(typeof pickerModules.theme.initTheme, 'function')
@@ -2089,10 +2085,6 @@ try {
       await assert.rejects(
         () => loadPiCompactionInternals(brokenRoot),
         cause => cause instanceof PiError && /Cannot load native Pi compaction/.test(cause.message)
-      )
-      await assert.rejects(
-        () => loadPiCodemodeParser(brokenRoot),
-        cause => cause instanceof PiError && /codemode source parsing/.test(cause.message)
       )
       await assert.rejects(
         () => loadPiProjectTrustResolver(brokenRoot),

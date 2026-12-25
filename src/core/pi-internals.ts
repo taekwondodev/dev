@@ -1,7 +1,6 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import type { isContextOverflow, normalizeContext } from '@earendil-works/pi-ai'
-import type * as CodemodeSource from '@earendil-works/pi-codemode/source'
 import type * as PiTui from '@earendil-works/pi-tui'
 import type * as NativeCompaction from '../../.dev/pi-release/packages/coding-agent/dist/core/compaction/compaction.js'
 import type * as PiAuthStorage from '../../.dev/pi-release/packages/coding-agent/dist/core/auth-storage.js'
@@ -35,11 +34,6 @@ const CONTRACTS = {
       'isContextOverflow',
       'normalizeContext',
     ],
-  },
-  codemodeSource: {
-    id: 'codemode-source',
-    relativePath: 'dist/dev-bundle/index.js',
-    requiredExports: ['parseCodemodeSource'],
   },
   projectTrust: {
     id: 'project-trust',
@@ -92,8 +86,6 @@ export interface PiAiCompactionHelpers {
   readonly normalizeContext: typeof normalizeContext
 }
 
-export type ParseCodemodeSource = typeof CodemodeSource.parseCodemodeSource
-export type ParsedCodemodeSource = CodemodeSource.ParsedCodemodeSource
 export type ResolveProjectTrusted = typeof PiProjectTrust.resolveProjectTrusted
 
 export interface PiMcpInternals {
@@ -244,38 +236,6 @@ export const loadPiAiCompactionHelpers = (
       pendingPiAiHelpers.delete(packageRoot)
     })
   pendingPiAiHelpers.set(packageRoot, pending)
-  return pending
-}
-
-const cachedCodemodeParsers = new Map<string, ParseCodemodeSource>()
-const pendingCodemodeParsers = new Map<string, Promise<ParseCodemodeSource>>()
-
-export const getCachedPiCodemodeParser = (packageRoot: string): ParseCodemodeSource | undefined =>
-  cachedCodemodeParsers.get(packageRoot)
-
-export const loadPiCodemodeParser = (packageRoot: string): Promise<ParseCodemodeSource> => {
-  const ready = cachedCodemodeParsers.get(packageRoot)
-  if (ready !== undefined) return Promise.resolve(ready)
-  const existing = pendingCodemodeParsers.get(packageRoot)
-  if (existing !== undefined) return existing
-  const sourcePath = join(packageRoot, CONTRACTS.codemodeSource.relativePath)
-  const pending = importPiModule<{ readonly parseCodemodeSource?: ParseCodemodeSource }>(sourcePath)
-    .then(({ parseCodemodeSource }) => {
-      if (typeof parseCodemodeSource !== 'function')
-        throw new PiError({
-          message: 'Installed Pi does not provide codemode source parsing',
-        })
-      cachedCodemodeParsers.set(packageRoot, parseCodemodeSource)
-      return parseCodemodeSource
-    })
-    .catch((cause: unknown) => {
-      if (cause instanceof PiError) throw cause
-      throw new PiError({ message: 'Cannot load Pi codemode source parsing', cause })
-    })
-    .finally(() => {
-      pendingCodemodeParsers.delete(packageRoot)
-    })
-  pendingCodemodeParsers.set(packageRoot, pending)
   return pending
 }
 
