@@ -290,12 +290,7 @@ export interface BuildPiResult {
   readonly metafilePath: string
 }
 
-export const DEFAULT_PI_PROVIDERS = [
-  'anthropic',
-  'github-copilot',
-  'google-ai-ultra',
-  'openai',
-] as const
+export const DEFAULT_PI_PROVIDERS = ['anthropic', 'github-copilot', 'openai'] as const
 
 const parseAllowedProviders = (
   raw: string | undefined,
