@@ -23,6 +23,7 @@ Dev serves one person on one macOS account working on code, UI prototypes, techn
 | Work controller         | Attempt admission, process observation, cancellation, usage, and outcome delivery                    |
 | Workspace authority     | Durable reservations, workspace uses, write admission, isolation, and release                        |
 | URL reader              | Session-local retrieval, extraction, document snapshots, and in-process Chrome rendering             |
+| Visual UI (`src/ui/`)   | TUI-only header, footer HUD, live work widget, transcript renderers, Hush layout, and title metadata |
 
 A workflow verifies the artifact; the work controller observes execution; the workspace authority decides admission and release from recorded and observed facts. These responsibilities do not substitute for one another.
 
@@ -39,7 +40,7 @@ Read the relevant record before changing the boundary it governs.
 | Dispatch ownership, private storage, or credentials            | [ADR 0003](adr/0003-versioned-dispatch-local-runtime.md)                                                                                                                                                               |
 | Lifecycle, persistence, or durability                          | [ADR 0004](adr/0004-authoritative-lifecycle-incremental-store.md)                                                                                                                                                      |
 | Admission, identity, extension trust, or process coordination  | [ADR 0005](adr/0005-scoped-runtime-coordination.md), [#467](https://github.com/taekwondodev/dev/issues/467)                                                                                                            |
-| Visual layer, live work view, quit display, or program status  | [ADR 0006](adr/0006-global-visual-layer.md), [#462](https://github.com/taekwondodev/dev/issues/462)                                                                                                                    |
+| Visual layer, live work view, quit display, or program status  | [ADR 0006](adr/0006-global-visual-layer.md), [#462](https://github.com/taekwondodev/dev/issues/462), [#487](https://github.com/taekwondodev/dev/issues/487)                                                            |
 | Shell wait guard rules, threshold, or scope                    | [ADR 0007](adr/0007-observed-usage-wait-guard.md)                                                                                                                                                                      |
 | Effect/Promise boundary                                        | [ADR 0009](adr/0009-effect-boundary.md)                                                                                                                                                                                |
 | Conversation switches, session replacement, or history cleanup | [ADR 0010](adr/0010-conversation-lifecycle.md)                                                                                                                                                                         |

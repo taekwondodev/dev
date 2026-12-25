@@ -5,7 +5,26 @@ import { INSTALLATION_ROOT } from './installation-root.ts'
 
 export type TerminalModule = Pick<
   typeof PiTui,
-  'Key' | 'ProcessTerminal' | 'Spacer' | 'matchesKey' | 'wrapTextWithAnsi'
+  | 'Box'
+  | 'Key'
+  | 'ProcessTerminal'
+  | 'Spacer'
+  | 'Text'
+  | 'allocateImageId'
+  | 'backgroundAnsi'
+  | 'colorToOkhsl'
+  | 'getCapabilities'
+  | 'getCellDimensions'
+  | 'getKeybindings'
+  | 'hyperlink'
+  | 'isViewportTUI'
+  | 'matchesKey'
+  | 'okhslColor'
+  | 'renderImage'
+  | 'sliceByColumn'
+  | 'truncateToWidth'
+  | 'visibleWidth'
+  | 'wrapTextWithAnsi'
 >
 
 export const TERMINAL_MODULE_REQUEST = 'dev/terminal-module'
