@@ -56,6 +56,9 @@
     "oxlint-tsgolint": "7.1.2000",
     "typescript": "7.1.2"
   },
+  "overrides": {
+    "htmlparser2": "12.0.0"
+  },
   "config": {
     "pi": "1.11.0"
   },
