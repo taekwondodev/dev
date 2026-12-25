@@ -79,21 +79,46 @@ const copyMatchingFiles = (
   predicate: (name: string) => boolean
 ): void => {
   mkdirSync(targetDir, { recursive: true })
+  const sourceNames = new Set<string>()
   for (const entry of readdirSync(sourceDir, { withFileTypes: true })) {
     if (entry.isFile() && predicate(entry.name)) {
+      sourceNames.add(entry.name)
       cpSync(join(sourceDir, entry.name), join(targetDir, entry.name))
     }
   }
+  for (const entry of readdirSync(targetDir, { withFileTypes: true })) {
+    if (entry.isFile() && predicate(entry.name) && !sourceNames.has(entry.name)) {
+      rmSync(join(targetDir, entry.name), { force: true })
+    }
+  }
+}
+
+const isProviderCatalogFile = (name: string): boolean =>
+  name.endsWith('.json') && !name.startsWith('.')
+
+const availableProviderIds = (aiDataSrc: string): readonly string[] =>
+  existsSync(aiDataSrc)
+    ? readdirSync(aiDataSrc)
+        .filter(isProviderCatalogFile)
+        .map(name => name.slice(0, -'.json'.length))
+        .toSorted()
+    : []
+
+const assertHydratedModelData = (piRoot: string): readonly string[] => {
+  const aiDataSrc = join(piRoot, 'packages', 'ai', 'src', 'providers', 'data')
+  const providers = availableProviderIds(aiDataSrc)
+  if (providers.length === 0) {
+    throw new Error(
+      `Pi model data is missing at ${aiDataSrc}. Hydrate it with: npm --prefix vendor/pi run hydrate:model-data`
+    )
+  }
+  return providers
 }
 
 const syncPiAssets = (piRoot: string): void => {
   const aiRoot = join(piRoot, 'packages', 'ai')
   const aiDataSrc = join(aiRoot, 'src', 'providers', 'data')
-  if (!existsSync(aiDataSrc) || !readdirSync(aiDataSrc).some(name => name.endsWith('.json'))) {
-    throw new Error(
-      `Pi model data is missing at ${aiDataSrc}. Hydrate it with: npm --prefix vendor/pi run hydrate:model-data`
-    )
-  }
+  assertHydratedModelData(piRoot)
   const aiDataDist = join(aiRoot, 'dist', 'providers', 'data')
   rmSync(aiDataDist, { recursive: true, force: true })
   cpSync(aiDataSrc, aiDataDist, { recursive: true })
@@ -146,10 +171,13 @@ const makeLazyJitiPlugin = (): Plugin => ({
 const makeLazyUndiciPlugin = (): Plugin => ({
   name: 'lazy-undici',
   setup(build) {
-    build.onResolve({ filter: /^undici$/ }, () => ({
-      namespace: 'lazy-undici',
-      path: 'undici',
-    }))
+    build.onResolve({ filter: /^undici$/ }, args => {
+      if (!/[\\/]core[\\/]http-dispatcher\.[cm]?js$/.test(args.importer)) return undefined
+      return {
+        namespace: 'lazy-undici',
+        path: 'undici',
+      }
+    })
     build.onLoad({ filter: /.*/, namespace: 'lazy-undici' }, () => ({
       contents: [
         'import { createRequire } from "node:module";',
@@ -178,10 +206,11 @@ const makeProviderDataPlugin = (allowedProviders: ReadonlySet<string> | undefine
       { filter: /packages[\\/]ai[\\/]dist[\\/]providers[\\/]data[\\/][^\\/]+\.json$/ },
       args => {
         const file = args.path.split(/[\\/]/).at(-1) ?? ''
+        const isMetadata = file.startsWith('.')
         const providerId = file.endsWith('.json') ? file.slice(0, -'.json'.length) : file
-        if (allowedProviders !== undefined && !allowedProviders.has(providerId)) {
+        if (!isMetadata && allowedProviders !== undefined && !allowedProviders.has(providerId)) {
           return {
-            contents: 'export default { chat: {}, image: {}, classifier: {} };',
+            contents: 'export default {};',
             loader: 'js',
           }
         }
@@ -261,17 +290,43 @@ export interface BuildPiResult {
   readonly metafilePath: string
 }
 
+const parseAllowedProviders = (
+  raw: string | undefined,
+  knownProviders: readonly string[]
+): ReadonlySet<string> | undefined => {
+  if (raw === undefined) return undefined
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) return undefined
+  const requested = trimmed
+    .split(',')
+    .map(name => name.trim())
+    .filter(Boolean)
+  if (requested.length === 0) {
+    throw new Error('DEV_PI_PROVIDERS did not contain any valid provider names.')
+  }
+  const known = new Set(knownProviders)
+  const unknown = requested.filter(name => !known.has(name))
+  if (unknown.length > 0) {
+    throw new Error(
+      `DEV_PI_PROVIDERS contains unknown provider(s): ${unknown.join(', ')}. Available: ${knownProviders.join(', ')}`
+    )
+  }
+  return new Set(requested)
+}
+
 export const buildPiBundle = async (
   root: string = INSTALLATION_ROOT,
-  options: { readonly skipTsc?: boolean } = {}
+  options: { readonly skipTsc?: boolean; readonly piRoot?: string } = {}
 ): Promise<BuildPiResult> => {
-  const piRoot = piRepoRoot(root)
+  const piRoot = options.piRoot ?? piRepoRoot(root)
   const tscBin = join(piRoot, 'node_modules', 'typescript', 'bin', 'tsc')
   if (!existsSync(tscBin)) {
     throw new Error(
       `Pi dependencies are not installed in ${piRoot}. Run: npm --prefix vendor/pi ci --ignore-scripts`
     )
   }
+  const knownProviders = assertHydratedModelData(piRoot)
+  const allowedProviders = parseAllowedProviders(process.env.DEV_PI_PROVIDERS, knownProviders)
   const cacheDir = join(piRoot, 'node_modules', '.cache', 'dev-build')
   mkdirSync(cacheDir, { recursive: true })
 
@@ -289,20 +344,9 @@ export const buildPiBundle = async (
   const codingAgentDir = join(piRoot, 'packages', 'coding-agent')
   const codingAgentDistDir = join(codingAgentDir, 'dist')
   const aiDistDir = join(piRoot, 'packages', 'ai', 'dist')
-  const bundleDir = piDevBundleDir(root)
+  const bundleDir = join(codingAgentDistDir, 'dev-bundle')
   const staging = join(codingAgentDistDir, `.dev-bundle-${randomUUID()}`)
   const esbuild = await import('esbuild')
-
-  const rawProviders = process.env.DEV_PI_PROVIDERS?.trim()
-  const allowedProviders =
-    rawProviders !== undefined && rawProviders.length > 0
-      ? new Set(
-          rawProviders
-            .split(',')
-            .map(name => name.trim())
-            .filter(Boolean)
-        )
-      : undefined
 
   const commonOptions: BuildOptions = {
     absWorkingDir: piRoot,
@@ -451,6 +495,11 @@ export const buildPiBundle = async (
     writeFileSync(metafilePath, JSON.stringify(mainResult.metafile))
     rmSync(bundleDir, { recursive: true, force: true })
     renameSync(staging, bundleDir)
+    for (const entry of readdirSync(codingAgentDistDir)) {
+      if (entry.startsWith('.dev-bundle-')) {
+        rmSync(join(codingAgentDistDir, entry), { recursive: true, force: true })
+      }
+    }
 
     const files = new Set(metafiles.flatMap(metafile => Object.keys(metafile.outputs))).size
     const bytes = totalBytes(metafiles)

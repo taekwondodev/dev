@@ -327,7 +327,11 @@ try {
       join(piPackage, 'dist', 'dev-bundle', 'package-manager.js'),
       `import { appendFileSync, existsSync } from 'node:fs'
 export const getAgentDir = () => process.env.PI_CODING_AGENT_DIR || ''
-export class SettingsManager { static create() { return {} } }
+export class SettingsManager {
+  static create() {
+    return { async flush() {}, drainErrors() { return [] } }
+  }
+}
 export class DefaultPackageManager {
   async installAndPersist(source) {
     ${logCalls ? `appendFileSync(${JSON.stringify(piCalls)}, \`install \${source}\\n\`)` : ''}
@@ -952,7 +956,7 @@ globalThis.fetch = async (input, init) => {
     '@earendil-works',
     'pi-coding-agent'
   )
-  mkdirSync(join(cachedPiVersionDir, 'dist'), { recursive: true })
+  mkdirSync(join(cachedPiVersionDir, 'dist', 'dev-bundle'), { recursive: true })
   writeFileSync(
     join(cachedPiVersionDir, 'package.json'),
     JSON.stringify({
@@ -961,6 +965,7 @@ globalThis.fetch = async (input, init) => {
       types: 'dist/index.d.ts',
     })
   )
+  writeFileSync(join(cachedPiVersionDir, 'dist', 'dev-bundle', 'index.js'), 'export {}\n')
   mkdirSync(join(candidate, '0.9.0'), { recursive: true })
   writeFileSync(join(candidate, '0.9.0', 'stale'), 'old\n')
   const cachedPi = await Effect.runPromise(
@@ -1142,6 +1147,61 @@ globalThis.fetch = async (input, init) => {
     }),
     /internal contracts: 1 removed \(`compaction:prepareCompaction`\)/
   )
+
+  const realPiAgentDir = join(sandbox, 'readonly-pi-agent')
+  mkdirSync(realPiAgentDir, { recursive: true })
+  const readonlySettings = join(realPiAgentDir, 'settings.json')
+  writeFileSync(readonlySettings, '{not valid json', { mode: 0o444 })
+  const badSettingsResult = spawnSync(
+    process.execPath,
+    [join(source, 'scripts', 'pi-packages.ts'), 'remove', 'git:github.com/example/nonexistent'],
+    {
+      cwd: source,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        PI_CODING_AGENT_DIR: realPiAgentDir,
+      },
+    }
+  )
+  assert.notEqual(
+    badSettingsResult.status,
+    0,
+    'pi-packages remove must fail when Pi settings.json has load/write errors'
+  )
+  assert.match(badSettingsResult.stderr, /Failed to persist Pi settings/)
+
+  const providerFixture = join(sandbox, 'pi-provider-fixture')
+  mkdirSync(join(providerFixture, 'node_modules', 'typescript', 'bin'), { recursive: true })
+  writeFileSync(join(providerFixture, 'node_modules', 'typescript', 'bin', 'tsc'), '')
+  mkdirSync(join(providerFixture, 'packages', 'ai', 'src', 'providers', 'data'), {
+    recursive: true,
+  })
+  writeFileSync(
+    join(providerFixture, 'packages', 'ai', 'src', 'providers', 'data', 'anthropic.json'),
+    '{}'
+  )
+  const { buildPiBundle } = (await import(
+    pathToFileURL(join(source, 'scripts', 'build-pi.ts')).href
+  )) as typeof import('../scripts/build-pi.ts')
+  const savedProviders = process.env.DEV_PI_PROVIDERS
+  try {
+    process.env.DEV_PI_PROVIDERS = 'nonexistent-provider-id'
+    await assert.rejects(
+      () => buildPiBundle(source, { piRoot: providerFixture }),
+      /unknown provider/,
+      'build-pi must reject unknown DEV_PI_PROVIDERS entries'
+    )
+    process.env.DEV_PI_PROVIDERS = ' , , '
+    await assert.rejects(
+      () => buildPiBundle(source, { piRoot: providerFixture }),
+      /valid provider names/,
+      'build-pi must reject empty DEV_PI_PROVIDERS lists'
+    )
+  } finally {
+    if (savedProviders === undefined) delete process.env.DEV_PI_PROVIDERS
+    else process.env.DEV_PI_PROVIDERS = savedProviders
+  }
 
   const revisionOutcome = await revisionWork
   if (!revisionOutcome.ok) throw revisionOutcome.error

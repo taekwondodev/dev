@@ -435,6 +435,7 @@ const reclaimWorktree = Effect.gen(function* () {
             !path.startsWith('node_modules/') &&
             !path.startsWith('.dev/native/') &&
             !path.startsWith('.dev/dist/') &&
+            path !== '.dev/pi-release' &&
             !isCoordinationArtifact(path) &&
             basename(path) !== '.DS_Store'
         )
@@ -458,6 +459,7 @@ const reclaimWorktree = Effect.gen(function* () {
         if (leftovers.length > 0) yield* inWorktree(['reset', '--quiet', '--hard'])
         yield* fs.remove(join(worktree, 'node_modules'), { recursive: true, force: true })
         yield* fs.remove(join(worktree, '.dev', 'dist'), { recursive: true, force: true })
+        yield* fs.remove(join(worktree, '.dev', 'pi-release'), { recursive: true, force: true })
         yield* fs.remove(join(worktree, '.dev', 'coordination'), { recursive: true, force: true })
         return true
       }),
@@ -645,9 +647,9 @@ const verify = Effect.fnUntraced(function* (
     ],
     { concurrency: 2 }
   )
-  const env: Record<string, string> = Option.isSome(pi)
-    ? { DEV_PI_RELEASE: pi.value.candidateReleasePath }
-    : {}
+  const env: Record<string, string> = {
+    DEV_PI_RELEASE: Option.isSome(pi) ? pi.value.candidateReleasePath : active.release,
+  }
   if (!installed.passed)
     return {
       install: installed,

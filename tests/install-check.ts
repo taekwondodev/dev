@@ -71,7 +71,11 @@ const publish = (
   files: Readonly<Record<string, string>>,
   options: {
     readonly branch?: string
-    readonly submodule?: { readonly path: string; readonly url: string }
+    readonly submodule?: {
+      readonly path: string
+      readonly url: string
+      readonly gitmodulesUrl?: string
+    }
   } = {}
 ) => {
   const branch = options.branch ?? 'main'
@@ -109,6 +113,19 @@ const publish = (
       ],
       work
     )
+    if (options.submodule.gitmodulesUrl !== undefined) {
+      git(
+        [
+          'config',
+          '-f',
+          '.gitmodules',
+          `submodule.${options.submodule.path}.url`,
+          options.submodule.gitmodulesUrl,
+        ],
+        work
+      )
+      git(['add', '.gitmodules'], work)
+    }
     git(
       [
         '-c',
@@ -309,7 +326,13 @@ try {
       'scripts/pi-packages.ts':
         "import { appendFileSync } from 'node:fs'\nappendFileSync(process.env.CALLS!, 'pi-packages ' + process.argv.slice(2).join(' ') + '\\n')\n",
     },
-    { submodule: { path: 'vendor/pi', url: pathToFileURL(join(remote, 'pi.git')).href } }
+    {
+      submodule: {
+        path: 'vendor/pi',
+        url: pathToFileURL(join(remote, 'pi.git')).href,
+        gitmodulesUrl: '../pi.git',
+      },
+    }
   )
 
   const lockedPrefix = join(sandbox, 'readonly-npm-prefix')

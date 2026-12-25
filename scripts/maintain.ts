@@ -80,11 +80,13 @@ const buildDistInProcess = Effect.tryPromise({
   catch: cause => failed('Cannot build the bundled entrypoints', cause),
 })
 
+const hasPiSubmoduleManifest = (): boolean => existsSync(join(checkout, '.gitmodules'))
+
 const hasPiSubmoduleSource = (): boolean =>
   existsSync(join(piRepoRoot(checkout), 'node_modules', 'typescript', 'bin', 'tsc'))
 
 const buildPiInProcess = Effect.gen(function* () {
-  if (!hasPiSubmoduleSource()) return undefined
+  if (!hasPiSubmoduleManifest() && !hasPiSubmoduleSource()) return undefined
   return yield* Effect.tryPromise({
     try: () => buildPiBundle(checkout),
     catch: cause => failed('Cannot build the bundled Pi runtime', cause),
@@ -231,35 +233,35 @@ const removeLegacyVisualPackages = Effect.gen(function* () {
   }
 })
 
-const syncPiSubmodule = Effect.fnUntraced(function* (previous: string, current: string) {
+const hasHydratedPiModels = Effect.fnUntraced(function* (piDir: string) {
+  const fs = yield* FileSystem.FileSystem
+  const modelDataDir = join(piDir, 'packages', 'ai', 'src', 'providers', 'data')
+  if (!(yield* fs.exists(modelDataDir))) return false
+  const entries = yield* fs.readDirectory(modelDataDir)
+  return entries.some(name => name.endsWith('.json') && !name.startsWith('.'))
+})
+
+const ensurePiSubmoduleReady = Effect.fnUntraced(function* (forceRefresh: boolean) {
   const fs = yield* FileSystem.FileSystem
   if (!(yield* fs.exists(join(checkout, '.gitmodules')))) return
   const piDir = piRepoRoot(checkout)
-  const submoduleDiff = yield* run(
-    'git',
-    ['diff', '--quiet', previous, current, '--', 'vendor/pi'],
-    { exitCodes: [0, 1] }
-  )
   const submoduleMissing = !(yield* fs.exists(join(piDir, 'package.json')))
-  if (submoduleDiff.exitCode !== 0 || submoduleMissing) {
+  if (forceRefresh || submoduleMissing) {
     yield* git(['submodule', 'update', '--init', '--recursive', '--', 'vendor/pi'])
     yield* say('updated vendor/pi submodule\n')
   }
   const hasPiLockfile = yield* fs.exists(join(piDir, 'package-lock.json'))
   const hasPiNodeModules = yield* fs.exists(join(piDir, 'node_modules', 'typescript', 'bin', 'tsc'))
-  if (hasPiLockfile && (submoduleDiff.exitCode !== 0 || !hasPiNodeModules)) {
+  if (hasPiLockfile && (forceRefresh || !hasPiNodeModules)) {
     const piInstall = yield* streamed('npm', ['ci', ...npmInstallFlags], {}, piDir)
     if (!piInstall.passed)
       return yield* new MaintenanceError({
-        message: `Updated dev, but installing vendor/pi dependencies failed; rerun npm --prefix vendor/pi ci --ignore-scripts && npm run build-pi:\n${lastLines(piInstall.output, 40)}`,
+        message: `Updated dev, but installing vendor/pi dependencies failed; rerun npm --prefix vendor/pi ci --ignore-scripts && npm --prefix vendor/pi run hydrate:model-data && npm run build-pi:\n${lastLines(piInstall.output, 40)}`,
       })
     yield* say('reinstalled vendor/pi dependencies\n')
   }
-  const modelDataDir = join(piDir, 'packages', 'ai', 'src', 'providers', 'data')
-  if (
-    hasPiLockfile &&
-    (submoduleDiff.exitCode !== 0 || !(yield* fs.exists(join(modelDataDir, 'anthropic.json'))))
-  ) {
+  const hasModels = yield* hasHydratedPiModels(piDir)
+  if (hasPiLockfile && (forceRefresh || !hasModels)) {
     const hydrate = yield* streamed('npm', ['run', 'hydrate:model-data'], {}, piDir)
     if (!hydrate.passed)
       return yield* new MaintenanceError({
@@ -267,6 +269,17 @@ const syncPiSubmodule = Effect.fnUntraced(function* (previous: string, current: 
       })
     yield* say('hydrated Pi model data\n')
   }
+})
+
+const syncPiSubmodule = Effect.fnUntraced(function* (previous: string, current: string) {
+  const fs = yield* FileSystem.FileSystem
+  if (!(yield* fs.exists(join(checkout, '.gitmodules')))) return
+  const submoduleDiff = yield* run(
+    'git',
+    ['diff', '--quiet', previous, current, '--', 'vendor/pi'],
+    { exitCodes: [0, 1] }
+  )
+  yield* ensurePiSubmoduleReady(submoduleDiff.exitCode !== 0)
 })
 
 const completeUpdate = Effect.fnUntraced(function* (options: {
@@ -277,6 +290,7 @@ const completeUpdate = Effect.fnUntraced(function* (options: {
     yield* ensureNativeReadyForLock
     yield* acquireMaintenance()
   }
+  yield* ensurePiSubmoduleReady(false)
   yield* buildArtifactsInProcess
   yield* linkPiDeclarations
   if (options.reinstalled) {

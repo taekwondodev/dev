@@ -30,7 +30,7 @@ const piFailure = (what: string) => (cause: unknown) =>
   new PiError({ message: `${what}: ${errorText(cause)}`, cause })
 
 export const piInstaller =
-  'git submodule update --init --recursive && npm --prefix vendor/pi ci --ignore-scripts && npm run build-pi'
+  'git submodule update --init --recursive && npm --prefix vendor/pi ci --ignore-scripts && npm --prefix vendor/pi run hydrate:model-data && npm run build-pi'
 
 const Manifest = Schema.Struct({
   name: Schema.String,
@@ -226,6 +226,23 @@ export const linkPiDeclarations = Effect.gen(function* () {
     return yield* new PiError({
       message: `Pi declarations are unavailable at ${root}; rebuild with ${piInstaller} before checking dev.`,
     })
+  }
+  const devDir = join(INSTALLATION_ROOT, '.dev')
+  yield* fs.makeDirectory(devDir, { recursive: true, mode: 0o700 })
+  const releaseLink = join(devDir, 'pi-release')
+  const currentTarget = yield* fs.readLink(releaseLink).pipe(Effect.result)
+  if (currentTarget._tag === 'Success') {
+    if (currentTarget.success !== release) {
+      yield* fs.remove(releaseLink)
+      yield* fs.symlink(release, releaseLink)
+    }
+  } else {
+    if (yield* fs.exists(releaseLink)) {
+      return yield* new PiError({
+        message: `Refusing to replace non-symlink ${releaseLink}; remove it and retry.`,
+      })
+    }
+    yield* fs.symlink(release, releaseLink)
   }
   const staleLink = join(INSTALLATION_ROOT, 'node_modules', '@earendil-works')
   const existing = yield* fs.readLink(staleLink).pipe(Effect.result)

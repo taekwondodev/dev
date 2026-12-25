@@ -356,9 +356,16 @@ export const ensureCandidate = Effect.fnUntraced(function* (
   yield* assertRealDirectory(candidateRelease, 'Pi candidate cache')
 
   const cached = yield* resolveCandidateAt(targetDir).pipe(
-    Effect.filterOrFail(
-      installed => installed.version === version,
-      () => new PiUpgradeError({ message: 'Cached Pi candidate version mismatch' })
+    Effect.tap(installed =>
+      fs.exists(installed.entry).pipe(
+        Effect.filterOrFail(
+          hasEntry => installed.version === version && hasEntry,
+          () =>
+            new PiUpgradeError({
+              message: 'Cached Pi candidate missing dev-bundle or version mismatch',
+            })
+        )
+      )
     ),
     Effect.option
   )
@@ -371,27 +378,59 @@ export const ensureCandidate = Effect.fnUntraced(function* (
   yield* assertRealDirectory(stagingDir, `Pi ${version} staging directory`)
   yield* fs.remove(stagingDir, { recursive: true, force: true })
   const sourcePi = piRepoRoot(checkout)
-  const cloned = yield* streamed('git', ['clone', '--quiet', sourcePi, stagingDir], {}, checkout)
+  const sourceHead = (yield* run('git', ['-C', sourcePi, 'rev-parse', 'HEAD'])).stdout.trim()
+  const cloned = yield* streamed(
+    'git',
+    ['clone', '--quiet', '--no-checkout', sourcePi, stagingDir],
+    {},
+    checkout
+  )
   if (!cloned.passed) {
     yield* fs.remove(stagingDir, { recursive: true, force: true }).pipe(Effect.ignore)
     return yield* new PiUpgradeError({
       message: `Cannot clone vendor/pi into ${stagingDir}:\n${lastLines(cloned.output, failureTailLines)}`,
     })
   }
+  const checkedOut = yield* streamed(
+    'git',
+    ['checkout', '--quiet', '-B', 'dev', sourceHead],
+    {},
+    stagingDir
+  )
+  if (!checkedOut.passed) {
+    yield* fs.remove(stagingDir, { recursive: true, force: true }).pipe(Effect.ignore)
+    return yield* new PiUpgradeError({
+      message: `Cannot check out vendor/pi HEAD ${sourceHead} in ${stagingDir}:\n${lastLines(checkedOut.output, failureTailLines)}`,
+    })
+  }
   const targetTag = `v${version}`
+  const fetchSpecs = [`refs/tags/${targetTag}:refs/tags/${targetTag}`]
+  const needsRebase = baselineVersion !== undefined && baselineVersion !== version
+  if (needsRebase) {
+    const baseTag = `v${baselineVersion}`
+    const hasBaseTag = yield* run(
+      'git',
+      ['rev-parse', '--verify', '--quiet', `refs/tags/${baseTag}`],
+      {
+        cwd: stagingDir,
+        exitCodes: [0, 1],
+      }
+    )
+    if (hasBaseTag.exitCode !== 0) fetchSpecs.push(`refs/tags/${baseTag}:refs/tags/${baseTag}`)
+  }
   const fetched = yield* streamed(
     'git',
-    ['fetch', '--quiet', upstreamPiRepo, `refs/tags/${targetTag}:refs/tags/${targetTag}`],
+    ['fetch', '--quiet', upstreamPiRepo, ...fetchSpecs],
     {},
     stagingDir
   )
   if (!fetched.passed) {
     yield* fs.remove(stagingDir, { recursive: true, force: true }).pipe(Effect.ignore)
     return yield* new PiUpgradeError({
-      message: `Cannot fetch upstream Pi tag ${targetTag}:\n${lastLines(fetched.output, failureTailLines)}`,
+      message: `Cannot fetch upstream Pi tags (${fetchSpecs.join(', ')}):\n${lastLines(fetched.output, failureTailLines)}`,
     })
   }
-  if (baselineVersion !== undefined && baselineVersion !== version) {
+  if (needsRebase) {
     const baseTag = `v${baselineVersion}`
     const rebased = yield* streamed('git', ['rebase', '--onto', targetTag, baseTag], {}, stagingDir)
     if (!rebased.passed) {
@@ -418,18 +457,14 @@ export const ensureCandidate = Effect.fnUntraced(function* (
       message: `Cannot hydrate model data for Pi ${version} in ${stagingDir}:\n${lastLines(hydrate.output, failureTailLines)}`,
     })
   }
-  const buildRoot = join(stagingDir, '.dev-build-host')
-  yield* fs.makeDirectory(join(buildRoot, 'vendor'), { recursive: true, mode: 0o700 })
-  yield* fs.symlink(stagingDir, join(buildRoot, 'vendor', 'pi'))
   yield* Effect.tryPromise({
-    try: () => buildPiBundle(buildRoot),
+    try: () => buildPiBundle(checkout, { piRoot: stagingDir }),
     catch: failure(`Cannot build Pi dev-bundle for ${version} in ${stagingDir}`),
   }).pipe(
     Effect.tapError(() =>
       fs.remove(stagingDir, { recursive: true, force: true }).pipe(Effect.ignore)
     )
   )
-  yield* fs.remove(buildRoot, { recursive: true, force: true }).pipe(Effect.ignore)
   const staged = yield* resolveCandidateAt(stagingDir)
   if (staged.version !== version) {
     yield* fs.remove(stagingDir, { recursive: true, force: true }).pipe(Effect.ignore)

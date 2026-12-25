@@ -1,16 +1,41 @@
-import { existsSync, readFileSync, readlinkSync, rmSync } from 'node:fs'
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  symlinkSync,
+} from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isEntrypoint } from './entrypoint.ts'
 
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url))
 const PI_REPAIR_HINT =
-  'Run: git submodule update --init --recursive && npm --prefix vendor/pi ci --ignore-scripts && npm run build-pi'
+  'Run: git submodule update --init --recursive && npm --prefix vendor/pi ci --ignore-scripts && npm --prefix vendor/pi run hydrate:model-data && npm run build-pi'
 
 const resolveActiveReleaseSync = (): string => {
   const requested = process.env.DEV_PI_RELEASE
   if (requested !== undefined && requested.length > 0) return resolve(requested)
   return join(REPO_ROOT, 'vendor', 'pi')
+}
+
+const syncReleaseSymlink = (release: string): void => {
+  const devDir = join(REPO_ROOT, '.dev')
+  mkdirSync(devDir, { recursive: true, mode: 0o700 })
+  const releaseLink = join(devDir, 'pi-release')
+  try {
+    const info = lstatSync(releaseLink)
+    if (!info.isSymbolicLink()) {
+      throw new Error(`Refusing to replace non-symlink ${releaseLink}; remove it and retry.`)
+    }
+    if (readlinkSync(releaseLink) === release) return
+    rmSync(releaseLink, { force: true })
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+  symlinkSync(release, releaseLink)
 }
 
 export const linkPiDeclarationsSync = (): void => {
@@ -45,6 +70,7 @@ export const linkPiDeclarationsSync = (): void => {
     )
   if (pkg.types === undefined || pkg.types.length === 0 || !existsSync(join(root, pkg.types)))
     throw new Error(`Pi declarations are unavailable at ${root}. ${PI_REPAIR_HINT}`)
+  syncReleaseSymlink(release)
   const staleLink = fileURLToPath(new URL('../node_modules/@earendil-works', import.meta.url))
   try {
     readlinkSync(staleLink)

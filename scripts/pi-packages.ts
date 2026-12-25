@@ -20,26 +20,45 @@ const openPackageManager = async (cwd: string = process.cwd()) => {
   const { DefaultPackageManager, SettingsManager } = await loadPiPackageManager(pi.root)
   const agentDir = resolvePiAgentDir()
   const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: false })
-  return new DefaultPackageManager({
+  const manager = new DefaultPackageManager({
     cwd,
     agentDir,
     settingsManager,
     commandOutput: 'inherit',
   })
+  return { manager, settingsManager }
+}
+
+const flushSettings = async (settingsManager: {
+  flush?: () => Promise<void>
+  drainErrors?: () => readonly { readonly scope: string; readonly error: Error }[]
+}): Promise<void> => {
+  if (typeof settingsManager.flush === 'function') await settingsManager.flush()
+  const errors =
+    typeof settingsManager.drainErrors === 'function' ? settingsManager.drainErrors() : []
+  if (errors.length > 0) {
+    const detail = errors.map(entry => `${entry.scope}: ${errorText(entry.error)}`).join('; ')
+    throw new Error(`Failed to persist Pi settings: ${detail}`)
+  }
 }
 
 export const installPiPackage = async (source: string, cwd?: string): Promise<void> => {
-  const manager = await openPackageManager(cwd)
+  const { manager, settingsManager } = await openPackageManager(cwd)
+  await flushSettings(settingsManager)
   await manager.installAndPersist(source)
+  await flushSettings(settingsManager)
 }
 
 export const removePiPackage = async (source: string, cwd?: string): Promise<boolean> => {
-  const manager = await openPackageManager(cwd)
-  return manager.removeAndPersist(source)
+  const { manager, settingsManager } = await openPackageManager(cwd)
+  await flushSettings(settingsManager)
+  const removed = await manager.removeAndPersist(source)
+  await flushSettings(settingsManager)
+  return removed
 }
 
 export const updatePiPackages = async (cwd?: string): Promise<void> => {
-  const manager = await openPackageManager(cwd)
+  const { manager } = await openPackageManager(cwd)
   await manager.update()
 }
 
