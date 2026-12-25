@@ -37,6 +37,7 @@ const BUILD_WAVES: readonly (readonly string[])[] = [
 const ALLOWED_EXTERNALS = new Set([
   '@silvia-odwyer/photon-node',
   'jiti',
+  'undici',
   'bufferutil',
   'utf-8-validate',
   'kerberos',
@@ -142,6 +143,59 @@ const makeLazyJitiPlugin = (): Plugin => ({
   },
 })
 
+const makeLazyUndiciPlugin = (): Plugin => ({
+  name: 'lazy-undici',
+  setup(build) {
+    build.onResolve({ filter: /^undici$/ }, () => ({
+      namespace: 'lazy-undici',
+      path: 'undici',
+    }))
+    build.onLoad({ filter: /.*/, namespace: 'lazy-undici' }, () => ({
+      contents: [
+        'import { createRequire } from "node:module";',
+        'const require = createRequire(import.meta.url);',
+        'let mod;',
+        'const load = () => (mod ??= require("undici"));',
+        'const lazyCtor = name => new Proxy(function () {}, {',
+        '  construct(_t, args, newTarget) { return Reflect.construct(load()[name], args, newTarget); },',
+        '  get(_t, prop) { return Reflect.get(load()[name], prop); },',
+        '});',
+        'export const Client = lazyCtor("Client");',
+        'export const Pool = lazyCtor("Pool");',
+        'export const EnvHttpProxyAgent = lazyCtor("EnvHttpProxyAgent");',
+        'export const setGlobalDispatcher = (...args) => load().setGlobalDispatcher(...args);',
+        'export const install = (...args) => load().install?.(...args);',
+      ].join('\n'),
+      loader: 'js',
+    }))
+  },
+})
+
+const makeProviderDataPlugin = (allowedProviders: ReadonlySet<string> | undefined): Plugin => ({
+  name: 'provider-data-json-parse',
+  setup(build) {
+    build.onLoad(
+      { filter: /packages[\\/]ai[\\/]dist[\\/]providers[\\/]data[\\/][^\\/]+\.json$/ },
+      args => {
+        const file = args.path.split(/[\\/]/).at(-1) ?? ''
+        const providerId = file.endsWith('.json') ? file.slice(0, -'.json'.length) : file
+        if (allowedProviders !== undefined && !allowedProviders.has(providerId)) {
+          return {
+            contents: 'export default { chat: {}, image: {}, classifier: {} };',
+            loader: 'js',
+          }
+        }
+        const raw = readFileSync(args.path, 'utf8')
+        const compact = JSON.stringify(JSON.parse(raw))
+        return {
+          contents: `export default JSON.parse(${JSON.stringify(compact)});`,
+          loader: 'js',
+        }
+      }
+    )
+  },
+})
+
 const makeHttpsProxyAgentPlugin = (piRoot: string): Plugin => ({
   name: 'https-proxy-agent-named-export',
   setup(build) {
@@ -239,6 +293,17 @@ export const buildPiBundle = async (
   const staging = join(codingAgentDistDir, `.dev-bundle-${randomUUID()}`)
   const esbuild = await import('esbuild')
 
+  const rawProviders = process.env.DEV_PI_PROVIDERS?.trim()
+  const allowedProviders =
+    rawProviders !== undefined && rawProviders.length > 0
+      ? new Set(
+          rawProviders
+            .split(',')
+            .map(name => name.trim())
+            .filter(Boolean)
+        )
+      : undefined
+
   const commonOptions: BuildOptions = {
     absWorkingDir: piRoot,
     banner: BANNER,
@@ -252,7 +317,12 @@ export const buildPiBundle = async (
     minifySyntax: true,
     minifyWhitespace: true,
     platform: 'node',
-    plugins: [makeLazyJitiPlugin(), makeHttpsProxyAgentPlugin(piRoot)],
+    plugins: [
+      makeLazyJitiPlugin(),
+      makeLazyUndiciPlugin(),
+      makeProviderDataPlugin(allowedProviders),
+      makeHttpsProxyAgentPlugin(piRoot),
+    ],
     sourcemap: false,
     target: 'node26',
     tsconfigRaw: { compilerOptions: {} },

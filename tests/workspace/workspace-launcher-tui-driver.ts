@@ -151,11 +151,13 @@ if (idleSignal !== undefined) {
 
 if (process.env.LAUNCHER_TUI_FAULT === 'shutdown-after-quit') {
   const {
-    pi: { AgentSession },
+    pi: { AgentSessionRuntime },
   } = await loadInstalledPi()
-  const { dispose } = AgentSession.prototype
-  AgentSession.prototype.dispose = function (this: InstanceType<typeof AgentSession>) {
-    dispose.call(this)
+  const { dispose } = AgentSessionRuntime.prototype
+  AgentSessionRuntime.prototype.dispose = async function (
+    this: InstanceType<typeof AgentSessionRuntime>
+  ) {
+    await dispose.call(this)
     throw new Error('injected session disposal failure')
   }
 }
