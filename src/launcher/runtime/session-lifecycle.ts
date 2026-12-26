@@ -72,6 +72,7 @@ const runInteractive = Effect.fnUntraced(function* (
   const mode = new api.InteractiveMode(runtime, {
     ...interactiveStartup(runtime),
     statusFilter: filterToolExpansionStatus,
+    openUrl: null,
     ...(terminal === undefined ? {} : { terminal }),
   })
   yield* Effect.raceFirst(

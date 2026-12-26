@@ -420,7 +420,6 @@ export const createHudController = (
             cachedPlace = sanitizePlace({
               folder: cFolder,
               worktrees: repo.worktrees,
-              ...(repo.url === undefined ? {} : { repoUrl: repo.url }),
               ...(branch === null ? {} : { branch }),
               ...(pr === undefined ? {} : { pullRequest: pr }),
               ...(repo.diff === undefined ? {} : { diff: repo.diff }),

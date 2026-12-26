@@ -32,7 +32,6 @@ const PULL_REQUEST_COLOR: Record<PullRequestState, ThemeColor> = {
 
 export interface Place {
   readonly folder: string
-  readonly repoUrl?: string
   readonly branch?: string
   readonly pullRequest?: PullRequest
   readonly diff?: Diff
@@ -102,12 +101,8 @@ export const formatClock = (ms: number): string => {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
 }
 
-const link = (
-  tui: TerminalModule,
-  value: string,
-  url: string | undefined,
-  linked: boolean
-): string => (url !== undefined && linked ? tui.hyperlink(value, url) : value)
+const link = (tui: TerminalModule, value: string, url: string, linked: boolean): string =>
+  linked ? tui.hyperlink(value, url) : value
 
 const icon = (theme: Theme, mark: string, color: ThemeColor = CALM): string =>
   theme.fg(color, mark) + ICON_GAP
@@ -171,25 +166,13 @@ const placeLeft = (
 ): Cell => {
   const parts: Cell[] = [
     {
-      text: link(
-        tui,
-        icon(theme, ICON.folder) + theme.bold(theme.fg('text', place.folder)),
-        place.repoUrl,
-        linked
-      ),
+      text: icon(theme, ICON.folder) + theme.bold(theme.fg('text', place.folder)),
       width: ICON_WIDTH + plainWidth(tui, place.folder),
     },
   ]
   if (place.branch !== undefined) {
-    const url =
-      place.repoUrl === undefined ? undefined : `${place.repoUrl}/tree/${encodeURI(place.branch)}`
     parts.push({
-      text: link(
-        tui,
-        icon(theme, ICON.branch, 'accent') + theme.fg('text', place.branch),
-        url,
-        linked
-      ),
+      text: icon(theme, ICON.branch, 'accent') + theme.fg('text', place.branch),
       width: ICON_WIDTH + plainWidth(tui, place.branch),
     })
   }
@@ -320,7 +303,6 @@ const telemetryRightParts = (
 
 export const sanitizePlace = (place: Place): Place => ({
   folder: oneLine(place.folder),
-  ...(place.repoUrl === undefined ? {} : { repoUrl: oneLine(place.repoUrl) }),
   ...(place.branch === undefined ? {} : { branch: oneLine(place.branch) }),
   ...(place.pullRequest === undefined
     ? {}

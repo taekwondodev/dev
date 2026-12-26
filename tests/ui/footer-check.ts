@@ -84,6 +84,26 @@ const stripAnsi = (value: string): string => {
   return out
 }
 
+const extractOsc8Urls = (value: string): string[] => {
+  const prefix = `${String.fromCharCode(0x1b)}]8;;`
+  const st = `${String.fromCharCode(0x1b)}\\`
+  const urls: string[] = []
+  let cursor = 0
+  for (;;) {
+    const start = value.indexOf(prefix, cursor)
+    if (start === -1) return urls
+    const urlStart = start + prefix.length
+    const bel = value.indexOf(String.fromCharCode(0x07), urlStart)
+    const esc = value.indexOf(st, urlStart)
+    let end = bel
+    if (end === -1 || (esc !== -1 && esc < end)) end = esc
+    if (end === -1) return urls
+    const url = value.slice(urlStart, end)
+    if (url !== '') urls.push(url)
+    cursor = end + (end === esc ? st.length : 1)
+  }
+}
+
 const hints = { keyText: () => 'ctrl+o' }
 
 await claim(
@@ -136,6 +156,11 @@ await claim(
     )
     assert.equal(second[1], first[1])
     assert.notEqual(second[2], first[2])
+
+    const linkedWide = hudRows(tui, theme, dirtyPlace, telemetry, 120, true, true)
+    assert.deepEqual(extractOsc8Urls(linkedWide[1] ?? ''), [
+      'https://github.com/taekwondodev/dev/pull/487',
+    ])
   }
 )
 
