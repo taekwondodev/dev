@@ -8,6 +8,7 @@ import {
   EDIT_BATCH_GUIDANCE,
   codemodeOutputLimitExtension,
   createCodemodeExtension,
+  withEmptyOutputWarning,
   withFailureCallSummary,
   withRecoveryHint,
 } from '../../src/launcher/codemode-output-limit.ts'
@@ -366,6 +367,82 @@ await claim(
         isError: false,
         details,
         content: [{ type: 'text', text: failedText }],
+      }),
+      undefined
+    )
+  }
+)
+
+await claim(
+  'withEmptyOutputWarning and codemodeOutputLimitExtension warn on completed scripts with empty output while leaving non-empty, image, and failed scripts unchanged',
+  async () => {
+    const emptyHeader = 'Script completed\nWall time 0.2 seconds\nOutput:\n'
+    assert.equal(
+      withEmptyOutputWarning(emptyHeader),
+      'Script completed\nWall time 0.2 seconds\nOutput:\n[No script output: use return or text(...) to return data.]'
+    )
+    assert.equal(withEmptyOutputWarning(`${emptyHeader}ok`), `${emptyHeader}ok`)
+    const failedHeader = 'Script failed\nWall time 0.2 seconds\nOutput:\n'
+    assert.equal(withEmptyOutputWarning(failedHeader), failedHeader)
+
+    let toolResultHandler:
+      | ((event: {
+          toolName: string
+          isError: boolean
+          details: unknown
+          content: readonly { type: string; text?: string }[]
+          structuredContent?: unknown
+        }) => unknown)
+      | undefined
+    await codemodeOutputLimitExtension({
+      on: (event: string, handler: typeof toolResultHandler) => {
+        if (event === 'tool_result') toolResultHandler = handler
+      },
+      getAllTools: () => [
+        {
+          name: 'codemode',
+          sourceInfo: { source: 'inline', path: `<inline:${CODEMODE_EXTENSION}>` },
+        },
+      ],
+    } as unknown as Pi.ExtensionAPI)
+    assert.ok(toolResultHandler !== undefined)
+
+    const singleBlock = toolResultHandler({
+      toolName: 'codemode',
+      isError: false,
+      details: { calls: [] },
+      content: [{ type: 'text', text: emptyHeader }],
+    }) as { content: readonly { type: string; text?: string }[] } | undefined
+    assert.ok(singleBlock !== undefined)
+    assert.match(singleBlock.content[0]?.text ?? '', /\[No script output:/)
+
+    const multiWhitespace = toolResultHandler({
+      toolName: 'codemode',
+      isError: false,
+      details: { calls: [] },
+      content: [
+        { type: 'text', text: emptyHeader },
+        { type: 'text', text: '   ' },
+      ],
+    }) as { content: readonly { type: string; text?: string }[] } | undefined
+    assert.ok(multiWhitespace !== undefined)
+    assert.match(multiWhitespace.content.at(-1)?.text ?? '', /\[No script output:/)
+
+    assert.equal(
+      toolResultHandler({
+        toolName: 'codemode',
+        isError: false,
+        details: { calls: [] },
+        content: [{ type: 'text', text: emptyHeader }, { type: 'image' }],
+      }),
+      undefined
+    )
+    assert.equal(
+      toolResultHandler({
+        toolName: 'codemode',
+        isError: true,
+        details: { calls: [] },
+        content: [{ type: 'text', text: failedHeader }],
       }),
       undefined
     )

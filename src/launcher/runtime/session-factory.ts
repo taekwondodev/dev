@@ -16,6 +16,9 @@ import type {
   ProjectTrustContext,
 } from '@earendil-works/pi-coding-agent'
 import { createDevBashToolDefinition } from '../../core/bash-tool.ts'
+import { createDevEditToolDefinition } from '../../core/edit-tool.ts'
+import { READ_EXTENSION } from '../../core/integrated-tools.ts'
+import { createDevReadExtension } from '../../core/read-tool.ts'
 import { filterLegacyVisualExtensions } from '../../core/legacy-visual-packages.ts'
 import { loadPiMcpInternals, loadPiProjectTrustResolver } from '../../core/pi-internals.ts'
 import type { PiApi } from '../../core/pi-runtime.ts'
@@ -558,6 +561,7 @@ const createRuntime = Effect.fnUntraced(function* (
   const extensions: readonly NamedExtension[] = [
     { name: sessionModules.BACKGROUND_COMPACTION_EXTENSION, factory: compaction.factory },
     { name: 'dev:session-guard', factory: guard.factory },
+    { name: READ_EXTENSION, factory: createDevReadExtension(api, cwd) },
     { name: sessionModules.WORK_EXTENSION, factory: work.factory },
     hostExtension,
     {
@@ -672,7 +676,7 @@ const createRuntime = Effect.fnUntraced(function* (
           })
         ),
         api.defineTool(
-          api.createEditToolDefinition(cwd, {
+          createDevEditToolDefinition(api, cwd, {
             operations:
               host.kind === 'unbound'
                 ? host.unboundHost.editOperations

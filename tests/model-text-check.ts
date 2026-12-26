@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict'
 import {
   EDIT_BATCH_GUIDANCE,
+  withEmptyOutputWarning,
   withFailureCallSummary,
   withRecoveryHint,
 } from '../src/launcher/codemode-output-limit.ts'
+import { createDevEditToolDefinition } from '../src/core/edit-tool.ts'
+import { createDevReadToolDefinition } from '../src/core/read-tool.ts'
+import { loadPi } from '../src/core/pi-runtime.ts'
 import { childBrief, createReviewGitTool } from '../src/work/pi-child.ts'
 import {
   READ_URL_DESCRIPTION,
@@ -59,6 +63,7 @@ import { makeClaims } from './workspace/workspace-check-support.ts'
 import { INTERNAL, keyWords } from '../scripts/model-text-terms.ts'
 
 const { claim, passed } = makeClaims()
+const { api: loadedPiApi } = await Effect.runPromise(loadPi)
 
 const descriptions = (schema: unknown): string[] => {
   if (Array.isArray(schema)) return schema.flatMap(descriptions)
@@ -212,6 +217,9 @@ const surfaces: Record<string, readonly string[]> = {
     waitRefusal('task-1 running'),
     sleepRefusal(),
     EDIT_BATCH_GUIDANCE,
+    withEmptyOutputWarning('Script completed\nWall time 0.1 seconds\nOutput:\n'),
+    ...toolTexts(createDevReadToolDefinition(loadedPiApi, process.cwd())),
+    ...toolTexts(createDevEditToolDefinition(loadedPiApi, process.cwd())),
     withFailureCallSummary(
       'Script error:\nError: Could not find the exact text in src/a.ts.\n\nTool calls made before the failure (they are not undone): edit (cancelled), edit (error)',
       {

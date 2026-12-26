@@ -5,8 +5,11 @@ import type { PiApi } from '../core/pi-runtime.ts'
 
 export const CODEMODE_OUTPUT_TOKENS = 12_000
 
-export const EDIT_BATCH_GUIDANCE =
-  'Do not wrap tools.edit or tools.write in Promise.all: if one call fails, sibling calls are reported cancelled while their writes may still finish on disk. Use sequential await or Promise.allSettled instead.'
+export const EDIT_BATCH_GUIDANCE = [
+  'Do not wrap tools.edit or tools.write in Promise.all: if one call fails, sibling calls are reported cancelled while their writes may still finish on disk. Use sequential await or Promise.allSettled instead.',
+  'Batch independent tools.read calls freely, but mutate at most one file per codemode script.',
+  `tools.read returns \`[<path>: lines <start>-<end> of <total>]\` followed by \`<line>| <content>\` numbered lines (pass \`raw: true\` for unprefixed text). Prefer \`tools.edit({ path, hunks: [{ startLine, endLine, newLines: [...] }] })\` over exact-text \`edits\`, and avoid backtick template literals for code containing backticks, \`\${...}\`, or literal \`\\n\` (use \`newLines\` or \`["..."].join("\\n")\` with quotes instead).`,
+].join('\n')
 
 export const createCodemodeExtension = (
   api: Pick<PiApi, 'createCodemodeExtension'>,
@@ -179,14 +182,36 @@ export const withFailureCallSummary = (text: string, details: unknown): string =
   return `${text.slice(0, -expected.length)}${FAILURE_CALLS_PREFIX}${formatted.join(', ')}${warning}`
 }
 
+const EMPTY_COMPLETED_OUTPUT = /^Script completed\nWall time [^\n]+\nOutput:\n\s*$/
+const EMPTY_OUTPUT_WARNING = '[No script output: use return or text(...) to return data.]'
+
+export const withEmptyOutputWarning = (text: string): string =>
+  EMPTY_COMPLETED_OUTPUT.test(text) ? `${text.trimEnd()}\n${EMPTY_OUTPUT_WARNING}` : text
+
 export const codemodeOutputLimitExtension: Pi.ExtensionFactory = pi => {
   pi.on('tool_result', event => {
     if (event.toolName !== CODEMODE_TOOL) return undefined
     const path = savedOutputPath(event.details)
     const hasFailureCalls = event.isError && failureCalls(event.details) !== undefined
-    if (path === undefined && !hasFailureCalls) return undefined
+    const isEmptyCompleted =
+      !event.isError &&
+      event.content.length > 0 &&
+      event.content.every(item => item.type === 'text') &&
+      EMPTY_COMPLETED_OUTPUT.test(
+        event.content.flatMap(item => (item.type === 'text' ? [item.text] : [])).join('\n')
+      )
+    if (path === undefined && !hasFailureCalls && !isEmptyCompleted) return undefined
     const tool = pi.getAllTools().find(candidate => candidate.name === event.toolName)
     if (!isIntegratedCodemode(tool)) return undefined
+    if (isEmptyCompleted) {
+      const content =
+        event.content.length === 1 && event.content[0]?.type === 'text'
+          ? [{ ...event.content[0], text: withEmptyOutputWarning(event.content[0].text) }]
+          : [...event.content, { type: 'text' as const, text: EMPTY_OUTPUT_WARNING }]
+      return event.structuredContent === undefined
+        ? { content }
+        : { content, structuredContent: event.structuredContent }
+    }
     let changed = false
     const content = event.content.map(item => {
       if (item.type !== 'text') return item

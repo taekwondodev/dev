@@ -15,6 +15,8 @@ import {
 import { gitRoot } from '../../core/git-discovery.ts'
 import { globalPiAgentDir, globalPiAuthPath } from '../../launcher/preferences.ts'
 import { createDevBashToolDefinition } from '../../core/bash-tool.ts'
+import { createDevEditToolDefinition } from '../../core/edit-tool.ts'
+import { createDevReadExtension } from '../../core/read-tool.ts'
 import { loadPi, type PiApi } from '../../core/pi-runtime.ts'
 import { acquireRuntime } from '../../workspace/runtime-coordination.ts'
 import {
@@ -25,7 +27,12 @@ import {
 } from '../../launcher/profiles.ts'
 import type { WorkspaceGrant } from '../../workspace/domain.ts'
 import { childWorkspaceExtension, type CheckChildWorkspace } from '../child-workspace.ts'
-import { CODEMODE_EXTENSION, CODEMODE_TOOL, READ_URL_TOOL } from '../../core/integrated-tools.ts'
+import {
+  CODEMODE_EXTENSION,
+  CODEMODE_TOOL,
+  READ_EXTENSION,
+  READ_URL_TOOL,
+} from '../../core/integrated-tools.ts'
 import {
   BACKGROUND_COMPACTION_EXTENSION,
   createBackgroundCompaction,
@@ -512,6 +519,7 @@ export const acquireSession = Effect.fn('acquireSession')(function* (
               }),
           extensionFactories: [
             { name: BACKGROUND_COMPACTION_EXTENSION, factory: compaction.factory },
+            { name: READ_EXTENSION, factory: createDevReadExtension(loaded.api, request.cwd) },
             {
               name: 'dev:child-workspace',
               factory: childWorkspaceExtension(
@@ -588,7 +596,7 @@ export const acquireSession = Effect.fn('acquireSession')(function* (
         })
       ),
       loaded.api.defineTool(
-        loaded.api.createEditToolDefinition(request.cwd, {
+        createDevEditToolDefinition(loaded.api, request.cwd, {
           operations: nativeWrites.editOperations,
         })
       ),

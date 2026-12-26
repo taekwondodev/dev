@@ -1,7 +1,9 @@
+export const READ_TOOL = 'read'
 export const READ_URL_TOOL = 'read_url'
 export const CODEMODE_TOOL = 'codemode'
 export const WORK_TOOL = 'work'
 export const WORKSPACE_TOOL = 'workspace'
+export const READ_EXTENSION = 'dev:read'
 export const WEB_EXTENSION = 'dev:web'
 export const CODEMODE_EXTENSION = 'dev:codemode'
 export const MCP_EXTENSION = 'dev:mcp'
@@ -19,6 +21,9 @@ const inlineFrom = (extension: string, tool: ToolOrigin | undefined, name: strin
   tool.name === name &&
   tool.sourceInfo.source === 'inline' &&
   tool.sourceInfo.path === `<inline:${extension}>`
+
+export const isIntegratedRead = (tool: ToolOrigin | undefined): boolean =>
+  inlineFrom(READ_EXTENSION, tool, READ_TOOL)
 
 export const isIntegratedReader = (tool: ToolOrigin | undefined): boolean =>
   inlineFrom(WEB_EXTENSION, tool, READ_URL_TOOL)

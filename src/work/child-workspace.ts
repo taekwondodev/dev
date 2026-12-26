@@ -4,7 +4,11 @@ import { WorkspaceError, type WorkspaceGrant } from '../workspace/domain.ts'
 import { classifyWriteDestination, decodeWriteOperand } from '../workspace/paths.ts'
 import type { NativeWrites } from '../workspace/native-write.ts'
 import { errorText } from '../core/error-text.ts'
-import { isIntegratedCodemode, isIntegratedReader } from '../core/integrated-tools.ts'
+import {
+  isIntegratedCodemode,
+  isIntegratedRead,
+  isIntegratedReader,
+} from '../core/integrated-tools.ts'
 
 const readTools = new Set(['read', 'grep', 'find', 'ls'])
 
@@ -63,6 +67,7 @@ export const childWorkspaceExtension =
         Effect.gen(function* () {
           const tool = findTool(event.toolName)
           const builtin = tool?.sourceInfo.source === 'builtin'
+          const integratedRead = isIntegratedRead(tool)
           const nativeWrite =
             (event.toolName === 'write' || event.toolName === 'edit') &&
             (builtin ||
@@ -74,7 +79,7 @@ export const childWorkspaceExtension =
             event.toolName === 'git_inspect' &&
             tool?.sourceInfo.source === 'sdk'
           if (isIntegratedReader(tool) || isIntegratedCodemode(tool)) return undefined
-          const read = (builtin && readTools.has(event.toolName)) || reviewGit
+          const read = ((builtin || integratedRead) && readTools.has(event.toolName)) || reviewGit
           if (!read && access !== 'write')
             return yield* new WorkspaceError({
               outcome: 'blocked',

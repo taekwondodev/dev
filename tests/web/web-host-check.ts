@@ -333,7 +333,7 @@ try {
       const output = parseScriptOutput(outer.text)
       assert.equal(
         output.read,
-        'web host check\n',
+        '[AGENTS.md: lines 1-2 of 2]\n1| web host check\n2| ',
         'the script received the structured file text, not the text with the appended notice'
       )
       const direct = asResult(find('direct').structuredContent)
