@@ -315,10 +315,16 @@ await claim(
       .map(file => relative(checkout, file))
       .toSorted()
     assert.deepEqual(toolRegistrations, [
+      'src/core/read-tool.ts',
       'src/web/extension.ts',
       'src/work/extension.ts',
       'src/workspace/host.ts',
     ])
+    const readToolSource = readFileSync(join(checkout, 'src/core/read-tool.ts'), 'utf8')
+    assert.ok(
+      readToolSource.includes('api.createReadToolDefinition(') && !readToolSource.includes('name:'),
+      'read-tool.ts only overrides Pi built-in read tool without declaring a new tool name'
+    )
     const workspaceActions = WorkspaceToolInputSchema.members.map(
       member => member.fields.action.literal
     )
