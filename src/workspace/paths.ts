@@ -7,7 +7,12 @@ import { lstatIfExists } from './platform.ts'
 import { errorText, systemErrorName } from '../core/error-text.ts'
 import { native } from '../core/native.ts'
 import { gitResult, resolveGitDirs } from './git.ts'
-import { MAX_PACKED_REFS_BYTES, readDirectHead, readSmallRegularFile } from './git-metadata.ts'
+import {
+  hasNonStandardGitConfig,
+  MAX_PACKED_REFS_BYTES,
+  readDirectHead,
+  readSmallRegularFile,
+} from './git-metadata.ts'
 
 export {
   canonicalConversationFile,
@@ -56,7 +61,7 @@ const isTrustedFastGitCheckout = (gitAdminPath: string, commonPath: string): boo
   if (lstatIfExists(join(commonPath, 'refs'))?.isDirectory() !== true) return false
   const config = readSmallRegularFile(join(commonPath, 'config'), MAX_PACKED_REFS_BYTES)
   if (config.kind !== 'ok') return false
-  return !/bare|worktree|\[include/i.test(config.content)
+  return !hasNonStandardGitConfig(config.content)
 }
 
 const gitCheckoutIdentity = (checkout: string): GitCheckoutIdentity => {

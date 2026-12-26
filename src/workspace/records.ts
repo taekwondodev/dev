@@ -19,7 +19,7 @@ import {
   type WorkspaceBinding,
   type WorkspaceOrigin,
 } from './domain.ts'
-import { canonicalGitWorkspace, type GitWorkspace } from './git.ts'
+import { canonicalGitWorkspace, canonicalGitWorkspaceIdentity, type GitWorkspace } from './git.ts'
 import { checkoutUseStage, pendingStage, releaseOnceStopped } from './labels.ts'
 import { canonicalPathSlot } from './paths.ts'
 import { hash, newId, now } from './platform.ts'
@@ -901,12 +901,15 @@ export const validateWorkspacePathIdentity = (
       `Checkout was removed${record.removalOperationId === undefined ? '' : ` by release ${record.removalOperationId}`} and is not recreated: ${record.path}`
     )
   if (record.status !== 'ready') return requireReview(unfinishedWorktreeCreationText(record.path))
-  if (observed !== undefined) {
-    if (!matchesGitWorkspaceIdentity(record, observed))
-      return requireReview(`Checkout path or Git identity was replaced: ${record.path}`)
-    return observed
+  let actual: GitWorkspaceIdentity
+  try {
+    actual = observed ?? canonicalGitWorkspaceIdentity(record.path)
+  } catch (cause) {
+    return requireReview(`Cannot verify checkout ${record.path}: ${errorText(cause)}`)
   }
-  return validateWorkspacePath(record)
+  if (!matchesGitWorkspaceIdentity(record, actual))
+    return requireReview(`Checkout path or Git identity was replaced: ${record.path}`)
+  return actual
 }
 
 export const toBinding = (record: BindingRecord): WorkspaceBinding => ({

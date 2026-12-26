@@ -182,10 +182,11 @@ export const removeUnusedProtocolLock = (path: string): void => {
   } catch {}
 }
 
-export const pathWriterHeld = (paths: AuthorityPaths, path: string): boolean => {
+export const pathWriterLockPath = (paths: AuthorityPaths, path: string): string =>
+  join(paths.gates, 'paths', hash(canonicalPathSlot(path)), 'writer.lock')
+
+export const pathWriterHeldAtLock = (writerLock: string): boolean => {
   try {
-    const canonical = canonicalPathSlot(path)
-    const writerLock = join(paths.gates, 'paths', hash(canonical), 'writer.lock')
     return nativeAddon().flockProbe(writerLock, false) === 'held'
   } catch {
     return true

@@ -137,10 +137,16 @@ export const executeWorkspaceTool = async (
       }
       return { value, model: value, terminate: false }
     }
-    const handoff = yield* attachment
-      .select(candidate.selection)
-      .pipe(Effect.mapError(error => refuse(`Could not switch checkouts: ${error.message}`)))
-    const request = options.requestSwitch(handoff, 'tool-resume', attachment, context)
+    const { request } = yield* Effect.uninterruptible(
+      Effect.gen(function* () {
+        if (signal?.aborted) return yield* refuse('The tool call was cancelled')
+        const handoff = yield* attachment
+          .select(candidate.selection)
+          .pipe(Effect.mapError(error => refuse(`Could not switch checkouts: ${error.message}`)))
+        const nextRequest = options.requestSwitch(handoff, 'tool-resume', attachment, context)
+        return { request: nextRequest }
+      })
+    )
     if (request !== 'requested') return yield* refuse(switchNotRequested(request))
     const value = {
       resumed: 'requested',
@@ -170,14 +176,23 @@ export const executeWorkspaceTool = async (
       ...(decoded.newBranch === undefined ? {} : { newBranch: decoded.newBranch }),
       ...(decoded.from === undefined ? {} : { from: decoded.from }),
     }
-    const result = yield* attachment
-      .isolate(Object.keys(target).length === 0 ? undefined : target)
-      .pipe(Effect.mapError(error => refuse(`Could not isolate checkout: ${error.message}`)))
-    if (result.kind === 'already-isolated') {
+    const outcome = yield* Effect.uninterruptible(
+      Effect.gen(function* () {
+        if (signal?.aborted) return yield* refuse('The tool call was cancelled')
+        const result = yield* attachment
+          .isolate(Object.keys(target).length === 0 ? undefined : target)
+          .pipe(Effect.mapError(error => refuse(`Could not isolate checkout: ${error.message}`)))
+        if (result.kind === 'already-isolated') return { kind: 'already-isolated' as const, result }
+        const sourceDirty = sourceDirtyCounts(sourceCwd)
+        const request = options.requestSwitch(result.handoff, 'tool-isolate', attachment, context)
+        return { kind: 'handoff' as const, result, sourceDirty, request }
+      })
+    )
+    if (outcome.kind === 'already-isolated') {
       const value = {
         isolated: 'already-isolated',
-        path: result.path,
-        ...(result.head === undefined ? {} : { head: result.head }),
+        path: outcome.result.path,
+        ...(outcome.result.head === undefined ? {} : { head: outcome.result.head }),
       }
       return {
         value,
@@ -188,8 +203,7 @@ export const executeWorkspaceTool = async (
         terminate: false,
       }
     }
-    const sourceDirty = sourceDirtyCounts(sourceCwd)
-    const request = options.requestSwitch(result.handoff, 'tool-isolate', attachment, context)
+    const { result, sourceDirty, request } = outcome
     if (request !== 'requested') return yield* refuse(switchNotRequested(request))
     const value = {
       isolated: 'requested',
@@ -214,16 +228,30 @@ export const executeWorkspaceTool = async (
 
   const artifacts = Effect.fnUntraced(function* () {
     const attachment = options.attachment()
-    const admitted = yield* attachment
-      .authorize({ kind: 'write', cwd: attachment.binding.cwd })
-      .pipe(Effect.mapError(error => refuse(`No permission to write: ${error.message}`)))
-    if (admitted.kind === 'handoff') {
-      const request = options.requestSwitch(admitted.handoff, 'tool-artifacts', attachment, context)
-      if (request !== 'requested')
+    const outcome = yield* Effect.uninterruptible(
+      Effect.gen(function* () {
+        if (signal?.aborted) return yield* refuse('The tool call was cancelled')
+        const admitted = yield* attachment
+          .authorize({ kind: 'write', cwd: attachment.binding.cwd })
+          .pipe(Effect.mapError(error => refuse(`No permission to write: ${error.message}`)))
+        if (admitted.kind === 'handoff') {
+          const request = options.requestSwitch(
+            admitted.handoff,
+            'tool-artifacts',
+            attachment,
+            context
+          )
+          return { kind: 'handoff' as const, admitted, request }
+        }
+        return { kind: 'ready' as const, admitted }
+      })
+    )
+    if (outcome.kind === 'handoff') {
+      if (outcome.request !== 'requested')
         return yield* refuse(
-          `No directory was created: ${admitted.handoff.reason}. ${switchNotRequested(request)}`
+          `No directory was created: ${outcome.admitted.handoff.reason}. ${switchNotRequested(outcome.request)}`
         )
-      const value = { artifacts: 'switch-requested', reason: admitted.handoff.reason }
+      const value = { artifacts: 'switch-requested', reason: outcome.admitted.handoff.reason }
       return {
         value,
         model: {
@@ -233,7 +261,7 @@ export const executeWorkspaceTool = async (
         terminate: true,
       }
     }
-    const { taskId } = admitted.grant
+    const { taskId } = outcome.admitted.grant
     if (taskId === undefined) return yield* refuse('Dev could not find a task for this write')
     const paths = authorityPaths(options.lifecycle.root)
     const path = taskArtifactsPath(paths, taskId)

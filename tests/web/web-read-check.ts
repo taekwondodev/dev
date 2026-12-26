@@ -337,13 +337,13 @@ window.addEventListener('load', () => {
       return reply(
         200,
         'text/html',
-        '<!doctype html><html><head><title>Blob download</title></head><body><div id="root">loading</div><script>document.getElementById("root").innerHTML = "<h1>Blob download page</h1><p>" + "A page that clicks download links. ".repeat(10) + "</p>"; const blob = document.createElement("a"); blob.href = URL.createObjectURL(new Blob(["blob bytes"])); blob.download = "dev-fixture-blob.txt"; document.body.append(blob); blob.click(); const anchor = document.createElement("a"); anchor.href = "/attachment"; anchor.download = "dev-fixture-anchor.txt"; document.body.append(anchor); anchor.click()</script></body></html>'
+        '<!doctype html><html><head><title>Blob download</title></head><body><div id="root">loading</div><script>document.getElementById("root").innerHTML = "<h1>Blob download page</h1><p>" + "A page that clicks download links. ".repeat(10) + "</p>"; const blob = document.createElement("a"); blob.href = URL.createObjectURL(new Blob(["blob bytes"])); blob.download = "dev-fixture-blob.txt"; document.body.append(blob); blob.click(); const anchor = document.createElement("a"); anchor.href = "/attachment?source=anchor"; anchor.download = "dev-fixture-anchor.txt"; document.body.append(anchor); anchor.click()</script></body></html>'
       )
     case '/download.html':
       return reply(
         200,
         'text/html',
-        '<!doctype html><html><head><title>Download</title></head><body><div id="root">loading</div><script>document.getElementById("root").innerHTML = "<h1>Download page</h1><p>" + "A page that tries to save a file through an attachment frame. ".repeat(6) + "</p>"</script><iframe src="/attachment"></iframe></body></html>'
+        '<!doctype html><html><head><title>Download</title></head><body><div id="root">loading</div><script>document.getElementById("root").innerHTML = "<h1>Download page</h1><p>" + "A page that tries to save a file through an attachment frame. ".repeat(6) + "</p>"</script><iframe src="/attachment?source=frame"></iframe></body></html>'
       )
     case '/attachment':
       return reply(200, 'application/octet-stream', 'attached bytes', {
@@ -1282,6 +1282,56 @@ try {
       )
       assert.ok(Exit.isFailure(aborted))
       assert.match(String(Cause.squash(aborted.cause)), /cancelled/)
+
+      const redirectSockets: unknown[] = []
+      const redirectServer = createServer((request, response) => {
+        redirectSockets.push(request.socket)
+        if (request.url === '/redir') {
+          response.writeHead(302, { location: '/dest', 'content-type': 'text/plain' })
+          response.end('moved')
+          return
+        }
+        response.writeHead(200, { 'content-type': 'text/plain' })
+        response.end('arrived')
+      })
+      await new Promise<void>(resolve => {
+        redirectServer.listen(0, '127.0.0.1', resolve)
+      })
+      try {
+        const redirectAddress = redirectServer.address()
+        assert.ok(
+          redirectAddress !== null && typeof redirectAddress === 'object',
+          'redirect server bound to a port'
+        )
+        const hop1 = await Effect.runPromise(
+          performPinnedRequest(
+            new URL(`http://keepalive.unresolvable.invalid:${redirectAddress.port}/redir`),
+            loopback,
+            16 * 1024,
+            undefined
+          )
+        )
+        const hop2 = await Effect.runPromise(
+          performPinnedRequest(
+            new URL(`http://keepalive.unresolvable.invalid:${redirectAddress.port}/dest`),
+            loopback,
+            16 * 1024,
+            undefined
+          )
+        )
+        assert.equal(hop1.status, 302)
+        assert.equal(hop2.status, 200)
+        assert.equal(redirectSockets.length, 2)
+        assert.equal(
+          redirectSockets[0],
+          redirectSockets[1],
+          'small HTTP redirects drain instead of destroying keep-alive sockets'
+        )
+      } finally {
+        await new Promise<void>(resolve => {
+          redirectServer.close(() => resolve())
+        })
+      }
     }
   )
 
@@ -1668,25 +1718,150 @@ try {
       }
     )
 
-    await claim(
-      'clean Chrome isolates cookies and localStorage per page render via disposable browser contexts',
-      async () => {
-        renderedOf(await read(reader, { url: `${origin}/iso-write.html`, render: 'browser' }))
-        const readBack = renderedOf(
-          await read(reader, { url: `${origin}/iso-read.html`, render: 'browser' })
-        )
-        assert.match(readBack.text, /COOKIE=EMPTY LS=EMPTY/)
-      }
-    )
+    await Promise.all([
+      claim(
+        'clean Chrome isolates cookies and localStorage per page render via disposable browser contexts',
+        async () => {
+          renderedOf(await read(reader, { url: `${origin}/iso-write.html`, render: 'browser' }))
+          const readBack = renderedOf(
+            await read(reader, { url: `${origin}/iso-read.html`, render: 'browser' })
+          )
+          assert.match(readBack.text, /COOKIE=EMPTY LS=EMPTY/)
+        }
+      ),
+      claim(
+        'adaptive SPA settling captures async content hydrating more than 750ms after load',
+        async () => {
+          const slice = renderedOf(await read(reader, { url: `${origin}/delayed-spa.html` }))
+          assert.match(slice.text, /Delayed SPA Post/)
+          assert.match(slice.text, /SPA_HYDRATED_AFTER_900MS/)
+        }
+      ),
+      claim(
+        'cross-origin iframes are blocked before fetching or spawning out-of-process frames that could open WebSockets, even after a non-committing 204 main-frame navigation',
+        async () => {
+          const before = seen.length
+          const slice = renderedOf(
+            await read(reader, { url: `${origin}/oopif-parent.html`, render: 'browser' })
+          )
+          assert.match(slice.text, /OOPIF Parent/)
+          assert.ok(
+            !seen.slice(before).some(item => item.url === '/oopif-child.html'),
+            'cross-origin iframe document never reached the server'
+          )
+          assert.deepEqual(wsUpgrades, [], 'no WebSocket opened from a cross-origin iframe')
 
-    await claim(
-      'adaptive SPA settling captures async content hydrating more than 750ms after load',
-      async () => {
-        const slice = renderedOf(await read(reader, { url: `${origin}/delayed-spa.html` }))
-        assert.match(slice.text, /Delayed SPA Post/)
-        assert.match(slice.text, /SPA_HYDRATED_AFTER_900MS/)
-      }
-    )
+          const before204 = seen.length
+          const slice204 = renderedOf(
+            await read(reader, { url: `${origin}/oopif-204-parent.html`, render: 'browser' })
+          )
+          assert.match(slice204.text, /OOPIF 204 Parent/)
+          assert.ok(
+            !seen.slice(before204).some(item => item.url === '/oopif-child.html'),
+            'cross-origin iframe document stayed blocked after 204 main-frame navigation'
+          )
+          assert.deepEqual(
+            wsUpgrades,
+            [],
+            'no WebSocket opened from cross-origin iframe after 204 navigation'
+          )
+        }
+      ),
+      claim(
+        'browser rendering skips public images while still counting blocked private images and serving sequential same-host fetches',
+        async () => {
+          const before = seen.length
+          const slice = renderedOf(await read(reader, { url: `${origin}/images-and-waves.html` }))
+          assert.match(slice.text, /wave-1-ok \/ wave-2-ok/)
+          assert.match(slice.text, /!\[Architecture diagram\]/)
+          const observed = seen.slice(before)
+          assert.ok(
+            !observed.some(item => item.url === '/pub-image.png'),
+            'public images are skipped instead of fetched'
+          )
+          assert.ok(
+            !observed.some(item => item.url === '/pixel.gif'),
+            'blocked private images never connect'
+          )
+          assert.match(
+            slice.document.limitations.join('\n'),
+            /Blocked requests to non-public addresses: 1\./
+          )
+        }
+      ),
+      claim(
+        'rendered pages disable WebSocket, WebTransport, RTCPeerConnection, Worker, SharedWorker and navigator.serviceWorker before page scripts run',
+        async () => {
+          const before = seen.length
+          const slice = renderedOf(await read(reader, { url: `${origin}/channels.html` }))
+          assert.match(slice.text, /ws: refused SecurityError/)
+          assert.match(slice.text, /wt: refused SecurityError/)
+          assert.match(slice.text, /rtc: refused SecurityError/)
+          assert.match(slice.text, /worker: refused SecurityError/)
+          assert.match(slice.text, /sw: refused SecurityError/)
+          assert.match(slice.text, /serviceWorker: absent/)
+          assert.ok(
+            !seen
+              .slice(before)
+              .some(item => item.url === '/ws' || item.url === '/wt' || item.url === '/sw.js'),
+            'no disabled channel reached the server'
+          )
+          assert.deepEqual(
+            wsUpgrades,
+            [],
+            'Blob Worker was blocked before any WebSocket handshake could reach the server'
+          )
+        }
+      ),
+      claim(
+        'a rendered page larger than the byte limit is cut, reported as partial with the limit named, and does not grow the lead process unbounded',
+        async () => {
+          const slice = renderedOf(await read(reader, { url: `${origin}/huge.html` }))
+          assert.equal(slice.document.bodyTruncated, true)
+          assert.ok(slice.document.text.length <= 96 * 1024)
+          assert.match(
+            slice.document.limitations.join('\n'),
+            /Chrome cut the page at 98304 characters of HTML/
+          )
+          assert.equal(toResult({ kind: 'document', slice }).outcome, 'partial')
+        }
+      ),
+      claim(
+        'a subrequest whose origin redirects to a non-public host is refused at the redirected hop, before connecting',
+        async () => {
+          const before = seen.length
+          const slice = renderedOf(await read(reader, { url: `${origin}/subredirect.html` }))
+          const observed = seen.slice(before)
+          assert.ok(
+            observed.some(item => item.url === '/redirect-blocked'),
+            'the first hop was fetched'
+          )
+          assert.ok(
+            !observed.some(item => item.url === '/redirected.gif'),
+            'the redirected hop never connected'
+          )
+          assert.match(
+            slice.document.limitations.join('\n'),
+            /Blocked requests to non-public addresses: 1\./
+          )
+        }
+      ),
+      claim(
+        'a 403 static answer escalates to clean Chrome once without using the signed-in profile copy',
+        async () => {
+          const before = seen.length
+          const slice = renderedOf(await read(reader, { url: `${origin}/forbidden.html` }))
+          assert.equal(slice.document.status, 403)
+          assert.match(slice.text, /Forbidden/)
+          assert.doesNotMatch(slice.document.limitations.join('\n'), /signed-in profile/)
+          assert.equal(
+            seen.slice(before).filter(item => item.url === '/forbidden.html').length,
+            2,
+            'one static fetch and one browser load'
+          )
+        }
+      ),
+    ])
 
     await claim(
       'render: "browser" uses clean unauthenticated Chrome while render: "authenticated" opens the signed-in profile copy',
@@ -1725,20 +1900,14 @@ try {
       'authenticated mode refuses cross-site top-level HTTP and post-load JS redirects leaving the approved target',
       async () => {
         seen.length = 0
-        const refused = failureOf(
-          await read(reader, { url: `${origin}/auth-bounce-other`, render: 'authenticated' })
-        )
+        const [refusedRes, jsRefusedRes] = await Promise.all([
+          read(reader, { url: `${origin}/auth-bounce-other`, render: 'authenticated' }),
+          read(reader, { url: `${origin}/auth-js-bounce.html`, render: 'authenticated' }),
+        ])
+        const refused = failureOf(refusedRes)
         assert.match(refused, /Authenticated navigation to .*other\.fixture\.invalid.* was refused/)
         assert.match(refused, /render: "authenticated"/)
-        assert.ok(
-          !seen.some(item => item.url === '/account' && item.headers.host?.startsWith('other.')),
-          'the cross-site redirect target never received a request'
-        )
-
-        seen.length = 0
-        const jsRefused = failureOf(
-          await read(reader, { url: `${origin}/auth-js-bounce.html`, render: 'authenticated' })
-        )
+        const jsRefused = failureOf(jsRefusedRes)
         assert.match(
           jsRefused,
           /Authenticated navigation to .*other\.fixture\.invalid.* was refused/
@@ -1746,62 +1915,7 @@ try {
         assert.match(jsRefused, /render: "authenticated"/)
         assert.ok(
           !seen.some(item => item.url === '/account' && item.headers.host?.startsWith('other.')),
-          'the post-load JS cross-site redirect never received a request'
-        )
-      }
-    )
-
-    await claim(
-      'cross-origin iframes are blocked before fetching or spawning out-of-process frames that could open WebSockets, even after a non-committing 204 main-frame navigation',
-      async () => {
-        seen.length = 0
-        wsUpgrades.length = 0
-        const slice = renderedOf(
-          await read(reader, { url: `${origin}/oopif-parent.html`, render: 'browser' })
-        )
-        assert.match(slice.text, /OOPIF Parent/)
-        assert.ok(
-          !seen.some(item => item.url === '/oopif-child.html'),
-          'cross-origin iframe document never reached the server'
-        )
-        assert.deepEqual(wsUpgrades, [], 'no WebSocket opened from a cross-origin iframe')
-
-        seen.length = 0
-        wsUpgrades.length = 0
-        const slice204 = renderedOf(
-          await read(reader, { url: `${origin}/oopif-204-parent.html`, render: 'browser' })
-        )
-        assert.match(slice204.text, /OOPIF 204 Parent/)
-        assert.ok(
-          !seen.some(item => item.url === '/oopif-child.html'),
-          'cross-origin iframe document stayed blocked after 204 main-frame navigation'
-        )
-        assert.deepEqual(
-          wsUpgrades,
-          [],
-          'no WebSocket opened from cross-origin iframe after 204 navigation'
-        )
-      }
-    )
-
-    await claim(
-      'browser rendering skips public images while still counting blocked private images and serving sequential same-host fetches',
-      async () => {
-        seen.length = 0
-        const slice = renderedOf(await read(reader, { url: `${origin}/images-and-waves.html` }))
-        assert.match(slice.text, /wave-1-ok \/ wave-2-ok/)
-        assert.match(slice.text, /!\[Architecture diagram\]/)
-        assert.ok(
-          !seen.some(item => item.url === '/pub-image.png'),
-          'public images are skipped instead of fetched'
-        )
-        assert.ok(
-          !seen.some(item => item.url === '/pixel.gif'),
-          'blocked private images never connect'
-        )
-        assert.match(
-          slice.document.limitations.join('\n'),
-          /Blocked requests to non-public addresses: 1\./
+          'the cross-site redirect targets never received a request'
         )
       }
     )
@@ -1881,120 +1995,62 @@ try {
       }
     )
 
-    await claim(
-      'rendered pages disable WebSocket, WebTransport, RTCPeerConnection, Worker, SharedWorker and navigator.serviceWorker before page scripts run',
-      async () => {
-        seen.length = 0
-        wsUpgrades.length = 0
-        const slice = renderedOf(await read(reader, { url: `${origin}/channels.html` }))
-        assert.match(slice.text, /ws: refused SecurityError/)
-        assert.match(slice.text, /wt: refused SecurityError/)
-        assert.match(slice.text, /rtc: refused SecurityError/)
-        assert.match(slice.text, /worker: refused SecurityError/)
-        assert.match(slice.text, /sw: refused SecurityError/)
-        assert.match(slice.text, /serviceWorker: absent/)
-        assert.ok(
-          !seen.some(item => item.url === '/ws' || item.url === '/wt' || item.url === '/sw.js'),
-          'no disabled channel reached the server'
-        )
-        assert.deepEqual(
-          wsUpgrades,
-          [],
-          'Blob Worker was blocked before any WebSocket handshake could reach the server'
-        )
-      }
-    )
-
-    await claim(
-      'a rendered page larger than the byte limit is cut, reported as partial with the limit named, and does not grow the lead process unbounded',
-      async () => {
-        const slice = renderedOf(await read(reader, { url: `${origin}/huge.html` }))
-        assert.equal(slice.document.bodyTruncated, true)
-        assert.ok(slice.document.text.length <= 96 * 1024)
-        assert.match(
-          slice.document.limitations.join('\n'),
-          /Chrome cut the page at 98304 characters of HTML/
-        )
-        assert.equal(toResult({ kind: 'document', slice }).outcome, 'partial')
-      }
-    )
-
-    await claim(
-      'a subrequest whose origin redirects to a non-public host is refused at the redirected hop, before connecting',
-      async () => {
-        seen.length = 0
-        const slice = renderedOf(await read(reader, { url: `${origin}/subredirect.html` }))
-        assert.ok(
-          seen.some(item => item.url === '/redirect-blocked'),
-          'the first hop was fetched'
+    await Promise.all([
+      claim('blob and anchor downloads triggered by a rendered page land nowhere', async () => {
+        const before = seen.length
+        renderedOf(
+          await read(reader, { url: `${origin}/blob-download.html`, render: 'authenticated' })
         )
         assert.ok(
-          !seen.some(item => item.url === '/redirected.gif'),
-          'the redirected hop never connected'
-        )
-        assert.match(
-          slice.document.limitations.join('\n'),
-          /Blocked requests to non-public addresses: 1\./
-        )
-      }
-    )
-
-    await claim('blob and anchor downloads triggered by a rendered page land nowhere', async () => {
-      seen.length = 0
-      renderedOf(
-        await read(reader, { url: `${origin}/blob-download.html`, render: 'authenticated' })
-      )
-      assert.ok(
-        seen.some(item => item.url === '/attachment'),
-        'the anchor target was requested'
-      )
-      assert.deepEqual(readdirSync(source.downloads), [], 'nothing was downloaded')
-      renderedOf(await read(reader, { url: `${origin}/blob-download.html`, render: 'browser' }))
-      assert.deepEqual(readdirSync(source.downloads), [], 'nothing was downloaded in clean mode')
-    })
-
-    await claim(
-      'a rendered page cannot save files: an attachment frame is fetched but nothing lands in the download directory of the copied preferences',
-      async () => {
-        seen.length = 0
-        const slice = renderedOf(
-          await read(reader, { url: `${origin}/download.html`, render: 'authenticated' })
-        )
-        assert.match(slice.text, /Download page/)
-        assert.ok(
-          seen.some(item => item.url === '/attachment'),
-          'the attachment was requested'
+          seen.slice(before).some(item => item.url === '/attachment?source=anchor'),
+          'the anchor target was requested'
         )
         assert.deepEqual(readdirSync(source.downloads), [], 'nothing was downloaded')
-      }
-    )
-
-    await claim(
-      'aborting a browser read during the launch or during the render cancels that render promptly and leaves the shared browser usable',
-      async () => {
-        const cancelled = await openReader()
-        const abortAfter = async (ms: number) => {
-          const controller = new AbortController()
-          setTimeout(() => controller.abort(), ms)
-          const started = Date.now()
-          const failure = failureOf(
-            await read(cancelled, { url: `${origin}/hanging.html` }, controller.signal)
+        renderedOf(await read(reader, { url: `${origin}/blob-download.html`, render: 'browser' }))
+        assert.deepEqual(readdirSync(source.downloads), [], 'nothing was downloaded in clean mode')
+      }),
+      claim(
+        'a rendered page cannot save files: an attachment frame is fetched but nothing lands in the download directory of the copied preferences',
+        async () => {
+          const before = seen.length
+          const slice = renderedOf(
+            await read(reader, { url: `${origin}/download.html`, render: 'authenticated' })
           )
-          assert.match(failure, /cancelled/)
+          assert.match(slice.text, /Download page/)
           assert.ok(
-            Date.now() - started < 5000,
-            'the cancelled read returned before the render timeout'
+            seen.slice(before).some(item => item.url === '/attachment?source=frame'),
+            'the attachment was requested'
           )
-          for (const response of hanging.splice(0)) response.end('')
+          assert.deepEqual(readdirSync(source.downloads), [], 'nothing was downloaded')
         }
-        await abortAfter(40)
-        documentOf(await read(cancelled, { url: `${origin}/js.html` }))
-        await abortAfter(500)
-        const slice = documentOf(await read(cancelled, { url: `${origin}/js.html` }))
-        assert.match(slice.text, /Rendered Heading/)
-        await Effect.runPromise(cancelled.endSession('abort test'))
-      }
-    )
+      ),
+      claim(
+        'aborting a browser read during the launch or during the render cancels that render promptly and leaves the shared browser usable',
+        async () => {
+          const cancelled = await openReader()
+          const abortAfter = async (ms: number) => {
+            const controller = new AbortController()
+            setTimeout(() => controller.abort(), ms)
+            const started = Date.now()
+            const failure = failureOf(
+              await read(cancelled, { url: `${origin}/hanging.html` }, controller.signal)
+            )
+            assert.match(failure, /cancelled/)
+            assert.ok(
+              Date.now() - started < 5000,
+              'the cancelled read returned before the render timeout'
+            )
+            for (const response of hanging.splice(0)) response.end('')
+          }
+          await abortAfter(40)
+          documentOf(await read(cancelled, { url: `${origin}/js.html` }))
+          await abortAfter(500)
+          const slice = documentOf(await read(cancelled, { url: `${origin}/js.html` }))
+          assert.match(slice.text, /Rendered Heading/)
+          await Effect.runPromise(cancelled.endSession('abort test'))
+        }
+      ),
+    ])
 
     await claim(
       'concurrent authenticated readers use an ephemeral APFS CoW copy when the primary lock is held, interrupt cleanly on endSession, and remove ephemeral copies on exit',
@@ -2057,22 +2113,6 @@ try {
           'only the static fetch reaches the server; Chrome never loads the page',
           1500,
           () => seen.length === 1 && seen[0]?.url === '/slow-app.html'
-        )
-      }
-    )
-
-    await claim(
-      'a 403 static answer escalates to clean Chrome once without using the signed-in profile copy',
-      async () => {
-        seen.length = 0
-        const slice = renderedOf(await read(reader, { url: `${origin}/forbidden.html` }))
-        assert.equal(slice.document.status, 403)
-        assert.match(slice.text, /Forbidden/)
-        assert.doesNotMatch(slice.document.limitations.join('\n'), /signed-in profile/)
-        assert.equal(
-          seen.filter(item => item.url === '/forbidden.html').length,
-          2,
-          'one static fetch and one browser load'
         )
       }
     )

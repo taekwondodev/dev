@@ -563,15 +563,40 @@ export const performPinnedRequest = (
         const headers = toFetchHeaders(response.headers)
         const location = headers.get('location')
         if (redirectStatuses.has(status) && location !== null) {
-          response.destroy()
-          finish(
-            Effect.succeed({
-              status,
-              headers,
-              body: new Uint8Array(),
-              truncated: false,
-            })
-          )
+          const result = {
+            status,
+            headers,
+            body: new Uint8Array(),
+            truncated: false,
+          }
+          if (response.complete) {
+            finish(Effect.succeed(result))
+            return
+          }
+          let drained = 0
+          let done = false
+          const completeRedirect = () => {
+            if (done) return
+            done = true
+            clearTimeout(drainTimer)
+            finish(Effect.succeed(result))
+          }
+          const drainTimer = setTimeout(() => {
+            response.destroy()
+            completeRedirect()
+          }, 50)
+          drainTimer.unref()
+          response.on('data', (chunk: Buffer) => {
+            drained += chunk.byteLength
+            if (drained > 65_536) {
+              response.destroy()
+              completeRedirect()
+            }
+          })
+          response.once('end', completeRedirect)
+          response.once('close', completeRedirect)
+          response.once('error', completeRedirect)
+          response.resume()
           return
         }
         readNodeBodyCapped(response, maxBytes, destroy => {

@@ -501,6 +501,11 @@ const createRuntime = Effect.fnUntraced(function* (
         },
         modelRuntime,
         profile,
+        resources: { cwd, composed: resources },
+        skills: {
+          cwd,
+          load: () => sessionServices?.resourceLoader.getSkills(),
+        },
         codemode: {
           createCodemodeExtension: sessionModules.createCodemodeExtension,
           codemodeOutputLimit,

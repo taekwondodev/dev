@@ -3,6 +3,8 @@ import {
   ancestry,
   ancestryAsync,
   isShallowRepository,
+  localOriginHead,
+  resolveLocalRef,
   submodulePathsAsync,
   worktreeStatusAsync,
   type Ancestry,
@@ -52,11 +54,15 @@ export interface GitObservationCache {
     descendant: string
   ) => Promise<Ancestry>
   readonly isShallow: (commonPath: string, checkout: string) => boolean
+  readonly originHead: (commonPath: string, checkout: string) => string | undefined
+  readonly localRef: (commonPath: string, checkout: string, ref: string) => string | undefined
 }
 
 interface RepoObservationBucket {
   readonly ancestry: Map<string, Ancestry>
+  readonly refs: Map<string, string | null>
   shallow: boolean | undefined
+  originHead: string | null | undefined
 }
 
 export const createGitObservationCache = (): GitObservationCache => {
@@ -64,7 +70,7 @@ export const createGitObservationCache = (): GitObservationCache => {
   const bucketOf = (commonPath: string): RepoObservationBucket => {
     let bucket = repos.get(commonPath)
     if (bucket === undefined) {
-      bucket = { ancestry: new Map(), shallow: undefined }
+      bucket = { ancestry: new Map(), refs: new Map(), shallow: undefined, originHead: undefined }
       repos.set(commonPath, bucket)
     }
     return bucket
@@ -94,6 +100,25 @@ export const createGitObservationCache = (): GitObservationCache => {
       const bucket = bucketOf(commonPath)
       bucket.shallow ??= isShallowRepository(checkout, commonPath)
       return bucket.shallow
+    },
+    originHead: (commonPath, checkout) => {
+      const bucket = bucketOf(commonPath)
+      if (bucket.originHead === undefined)
+        bucket.originHead = localOriginHead(checkout, commonPath) ?? null
+      return bucket.originHead ?? undefined
+    },
+    localRef: (commonPath, checkout, ref) => {
+      const bucket = bucketOf(commonPath)
+      const known = bucket.refs.get(ref)
+      if (known !== undefined) return known ?? undefined
+      let resolved: string | undefined
+      try {
+        resolved = resolveLocalRef(checkout, ref, commonPath)
+      } catch {
+        return undefined
+      }
+      bucket.refs.set(ref, resolved ?? null)
+      return resolved
     },
   }
 }

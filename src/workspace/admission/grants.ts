@@ -513,35 +513,52 @@ export const authorizeScoped = (
     rawCwd === within.cwd && within.cwd === withinLease.grant.checkout
       ? within.cwd
       : realpathSync.native(rawCwd)
-  const prechecked = inDb(authority, withinLease.repositoryId, db =>
-    checkWithinGrantInDb(db, withinLease, within)
-  )
-  validateWorkspaceIdentity(authority, prechecked.workspace, observed)
-  if (within.access !== 'write') blocked('Read-only access does not allow writes')
-  const { workspace } = prechecked
-  const { kind, use } = buildScopedUse(authority, state, workspace, prechecked.use, operation, cwd)
-  inDb(authority, withinLease.repositoryId, db =>
-    transaction(db, () => {
-      const current = checkWithinGrantInDb(db, withinLease, within)
-      if (
-        current.workspace.id !== workspace.id ||
-        current.use.id !== prechecked.use.id ||
-        current.use.bindingRevision !== prechecked.use.bindingRevision ||
-        current.use.acquisitionId !== prechecked.use.acquisitionId ||
-        current.use.reservationId !== prechecked.use.reservationId ||
-        current.use.taskId !== prechecked.use.taskId
-      )
-        requireReview('Checkout permission changed before the operation')
-      putUse(db, use, withinLease.repositoryId)
+  const grant = authority.withHandles(() => {
+    const prechecked = inDb(authority, withinLease.repositoryId, db =>
+      checkWithinGrantInDb(db, withinLease, within)
+    )
+    validateWorkspaceIdentity(authority, prechecked.workspace, observed)
+    if (within.access !== 'write') blocked('Read-only access does not allow writes')
+    const { workspace: precheckedWorkspace } = prechecked
+    const built = buildScopedUse(
+      authority,
+      state,
+      precheckedWorkspace,
+      prechecked.use,
+      operation,
+      cwd
+    )
+    inDb(authority, withinLease.repositoryId, db =>
+      transaction(db, () => {
+        const current = checkWithinGrantInDb(db, withinLease, within)
+        if (
+          current.workspace.id !== precheckedWorkspace.id ||
+          current.use.id !== prechecked.use.id ||
+          current.use.bindingRevision !== prechecked.use.bindingRevision ||
+          current.use.acquisitionId !== prechecked.use.acquisitionId ||
+          current.use.reservationId !== prechecked.use.reservationId ||
+          current.use.taskId !== prechecked.use.taskId
+        )
+          requireReview('Checkout permission changed before the operation')
+        putUse(db, built.use, withinLease.repositoryId)
+      })
+    )
+    const issued = toGrant(
+      authority,
+      withinLease.repositoryId,
+      precheckedWorkspace,
+      built.use,
+      cwd,
+      'write'
+    )
+    state.leases.set(built.use.id, {
+      ...built.kind,
+      grant: issued,
+      repositoryId: withinLease.repositoryId,
+      useId: built.use.id,
+      released: false,
     })
-  )
-  const grant = toGrant(authority, withinLease.repositoryId, workspace, use, cwd, 'write')
-  state.leases.set(use.id, {
-    ...kind,
-    grant,
-    repositoryId: withinLease.repositoryId,
-    useId: use.id,
-    released: false,
+    return issued
   })
   return { kind: 'ready', grant }
 }

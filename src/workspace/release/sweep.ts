@@ -429,9 +429,33 @@ const removeUnreportedOrphanArtifacts = (sweep: SweepState): void => {
 
 const cleanUnreservedPreExisting = (sweep: SweepState): void => {
   if (!sweep.hasExistingAuthority || now() >= sweep.input.deadline) return
-  inDb(sweep.authority, sweep.input.repositoryId, db =>
+  inDb(sweep.authority, sweep.input.repositoryId, db => {
+    const candidates: WorkspaceId[] = []
+    for (const workspace of getAllWorkspaces(db, sweep.input.repositoryId)) {
+      if (workspace.origin !== 'pre-existing' || workspace.status !== 'ready') continue
+      if (getReservation(db, workspace.id) !== undefined) continue
+      const uses = getUseRows(db, workspace.id)
+      const live = uses.filter(
+        use => isActiveUse(use) && incarnationHeld(sweep.authority.paths, use.incarnation)
+      )
+      const kept = new Set(live.flatMap(use => [use.id, use.withinUseId ?? use.id]))
+      const hasEnded = uses.some(use => !kept.has(use.id))
+      const missingCheckout =
+        kept.size === 0 &&
+        checkoutMissing(workspace) &&
+        openOperations(db, workspace.id).length === 0 &&
+        !getBindingRows(db, workspace.id).some(
+          binding =>
+            binding.superseded !== true &&
+            conversationPresent(sweep.authority.paths, conversationIdentity(binding.conversation))
+        )
+      if (hasEnded || missingCheckout) candidates.push(workspace.id)
+    }
+    if (candidates.length === 0) return
+    const candidateSet = new Set(candidates)
     transaction(db, () => {
       for (const workspace of getAllWorkspaces(db, sweep.input.repositoryId)) {
+        if (!candidateSet.has(workspace.id)) continue
         if (workspace.origin !== 'pre-existing' || workspace.status !== 'ready') continue
         if (getReservation(db, workspace.id) !== undefined) continue
         const uses = getUseRows(db, workspace.id)
@@ -464,7 +488,7 @@ const cleanUnreservedPreExisting = (sweep: SweepState): void => {
         })
       }
     })
-  )
+  })
 }
 
 export const sweepRepositoryAtClose = async (

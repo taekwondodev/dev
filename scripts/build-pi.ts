@@ -199,6 +199,77 @@ const makeLazyUndiciPlugin = (): Plugin => ({
   },
 })
 
+const makeLazyMarkdownDepsPlugin = (): Plugin => ({
+  name: 'lazy-markdown-deps',
+  setup(build) {
+    build.onResolve({ filter: /^(?:marked|marked-cjk-friendly)$/ }, args => {
+      if (
+        !/packages[\\/]tui[\\/]dist[\\/](?:components[\\/]markdown|index)\.[cm]?js$/.test(
+          args.importer
+        )
+      )
+        return undefined
+      return {
+        namespace: 'lazy-markdown-deps',
+        path: args.path,
+      }
+    })
+    build.onLoad({ filter: /^marked$/, namespace: 'lazy-markdown-deps' }, () => ({
+      contents: [
+        'import { createRequire } from "node:module";',
+        'import { basename, dirname, join } from "node:path";',
+        'import { fileURLToPath } from "node:url";',
+        'const require = createRequire(import.meta.url);',
+        'let mod;',
+        'const load = () => {',
+        '  if (mod !== undefined) return mod;',
+        '  const dir = dirname(fileURLToPath(import.meta.url));',
+        '  const target = basename(dir) === "chunks" ? join(dir, "markdown-deps.cjs") : join(dir, "chunks", "markdown-deps.cjs");',
+        '  mod = require(target);',
+        '  return mod;',
+        '};',
+        'const makeLazyCtor = name => {',
+        '  let proxy;',
+        '  proxy = new Proxy(function () {}, {',
+        '    construct(_t, args, newTarget) {',
+        '      const target = load()[name];',
+        '      return Reflect.construct(target, args, newTarget === proxy ? target : newTarget);',
+        '    },',
+        '    get(_t, prop, receiver) {',
+        '      const target = load()[name];',
+        '      return Reflect.get(target, prop, receiver === proxy ? target : receiver);',
+        '    },',
+        '    getPrototypeOf() { return Reflect.getPrototypeOf(load()[name]); },',
+        '  });',
+        '  return proxy;',
+        '};',
+        'export const Marked = makeLazyCtor("Marked");',
+        'export const Lexer = makeLazyCtor("Lexer");',
+        'export const Tokenizer = makeLazyCtor("Tokenizer");',
+      ].join('\n'),
+      loader: 'js',
+    }))
+    build.onLoad({ filter: /^marked-cjk-friendly$/, namespace: 'lazy-markdown-deps' }, () => ({
+      contents: [
+        'import { createRequire } from "node:module";',
+        'import { basename, dirname, join } from "node:path";',
+        'import { fileURLToPath } from "node:url";',
+        'const require = createRequire(import.meta.url);',
+        'let mod;',
+        'const load = () => {',
+        '  if (mod !== undefined) return mod;',
+        '  const dir = dirname(fileURLToPath(import.meta.url));',
+        '  const target = basename(dir) === "chunks" ? join(dir, "markdown-deps.cjs") : join(dir, "chunks", "markdown-deps.cjs");',
+        '  mod = require(target);',
+        '  return mod;',
+        '};',
+        'export default function markedCjkFriendly(...args) { return load().markedCjkFriendly(...args); }',
+      ].join('\n'),
+      loader: 'js',
+    }))
+  },
+})
+
 const makeProviderDataPlugin = (allowedProviders: ReadonlySet<string> | undefined): Plugin => ({
   name: 'provider-data-json-parse',
   setup(build) {
@@ -374,6 +445,7 @@ export const buildPiBundle = async (
     plugins: [
       makeLazyJitiPlugin(),
       makeLazyUndiciPlugin(),
+      makeLazyMarkdownDepsPlugin(),
       makeProviderDataPlugin(allowedProviders),
       makeHttpsProxyAgentPlugin(piRoot),
     ],
@@ -453,7 +525,7 @@ export const buildPiBundle = async (
       }
     }
 
-    const [lazyResult, codemodeWorkerResult] = await Promise.all([
+    const [lazyResult, codemodeWorkerResult, markdownDepsResult] = await Promise.all([
       esbuild.build({
         ...commonOptions,
         entryNames: '[name]',
@@ -471,9 +543,34 @@ export const buildPiBundle = async (
         outdir: chunkDir,
         splitting: false,
       }),
+      esbuild.build({
+        absWorkingDir: piRoot,
+        bundle: true,
+        format: 'cjs',
+        legalComments: 'none',
+        logLevel: 'warning',
+        metafile: true,
+        minifySyntax: true,
+        minifyWhitespace: true,
+        outfile: join(chunkDir, 'markdown-deps.cjs'),
+        platform: 'node',
+        sourcemap: false,
+        stdin: {
+          contents:
+            'export { Lexer, Marked, Tokenizer } from "marked"; export { default as markedCjkFriendly } from "marked-cjk-friendly";',
+          loader: 'js',
+          resolveDir: piRoot,
+        },
+        target: 'node26',
+        tsconfigRaw: { compilerOptions: {} },
+      }),
     ])
 
-    if (lazyResult.metafile === undefined || codemodeWorkerResult.metafile === undefined)
+    if (
+      lazyResult.metafile === undefined ||
+      codemodeWorkerResult.metafile === undefined ||
+      markdownDepsResult.metafile === undefined
+    )
       throw new Error('esbuild did not return lazy metafiles for Pi dev-bundle')
 
     for (const [outputPath, output] of Object.entries(codemodeWorkerResult.metafile.outputs)) {
@@ -498,7 +595,12 @@ export const buildPiBundle = async (
     if (dirname(configOutput) !== chunkDir)
       throw new Error('config.ts and codemode-worker were emitted into different directories')
 
-    const metafiles = [mainResult.metafile, lazyResult.metafile, codemodeWorkerResult.metafile]
+    const metafiles = [
+      mainResult.metafile,
+      lazyResult.metafile,
+      codemodeWorkerResult.metafile,
+      markdownDepsResult.metafile,
+    ]
     validateExternalImports(metafiles)
 
     const metafilePath = join(cacheDir, 'metafile.json')

@@ -159,9 +159,21 @@ const short = (sha: string | undefined): string => (sha === undefined ? '(none)'
 const deriveLocalTarget = (
   checkout: string,
   commonPath: string,
-  branch: string | undefined
+  branch: string | undefined,
+  cache?: GitObservationCache
 ): LocalTarget => {
-  const originHead = localOriginHead(checkout)
+  const originHead =
+    cache === undefined
+      ? localOriginHead(checkout, commonPath)
+      : cache.originHead(commonPath, checkout)
+  const resolveRef = (ref: string): string | undefined => {
+    if (cache !== undefined) return cache.localRef(commonPath, checkout, ref)
+    try {
+      return resolveLocalRef(checkout, ref, commonPath)
+    } catch {
+      return undefined
+    }
+  }
   const remoteCandidates = [
     ...(originHead === undefined ? [] : [originHead]),
     'refs/remotes/origin/main',
@@ -171,12 +183,7 @@ const deriveLocalTarget = (
   for (const ref of remoteCandidates) {
     if (seen.has(ref)) continue
     seen.add(ref)
-    let tip: string | undefined
-    try {
-      tip = resolveLocalRef(checkout, ref, commonPath)
-    } catch {
-      tip = undefined
-    }
+    const tip = resolveRef(ref)
     if (tip !== undefined) {
       const label = ref.replace(/^refs\/remotes\//, '')
       return {
@@ -189,12 +196,7 @@ const deriveLocalTarget = (
   }
   for (const localRef of ['refs/heads/main', 'refs/heads/master']) {
     if (branch === localRef) continue
-    let tip: string | undefined
-    try {
-      tip = resolveLocalRef(checkout, localRef, commonPath)
-    } catch {
-      tip = undefined
-    }
+    const tip = resolveRef(localRef)
     if (tip !== undefined) {
       const label = localRef.replace(/^refs\/heads\//, '')
       return {
@@ -533,7 +535,12 @@ const evaluateManagedIntegrationAsync = async (
   let target: TargetView
   let integration: IntegrationFacts = integrationUnknown('Integration is not needed here.')
   if (willDerive) {
-    const derived = deriveLocalTarget(workspace.path, workspace.commonPath, branch)
+    const derived = deriveLocalTarget(
+      workspace.path,
+      workspace.commonPath,
+      branch,
+      context.gitCache
+    )
     target = { source: derived.source, description: derived.description }
     if (!branchWithoutCommits)
       integration = await evaluateHeadInTipAsync(

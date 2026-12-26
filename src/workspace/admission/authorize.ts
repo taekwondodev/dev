@@ -103,13 +103,13 @@ type OnHeldCheckout<Reply> = (
 
 const isolateFromHolder: OnHeldCheckout<never> = () => ({ kind: 'isolate' })
 
-const authorizeHeld = <Reply extends PausedAuthorization>(
+const authorizeHeld = async <Reply extends PausedAuthorization>(
   authority: WorkspaceAuthority,
   attachment: AttachmentHandle,
   operation: WorkspaceOperation,
   onHeld: OnHeldCheckout<Reply>
-): AdmittedOperation<WorkspaceAuthorization | Reply> => {
-  const admitted = admit(authority, attachment, operation, onHeld)
+): Promise<AdmittedOperation<WorkspaceAuthorization | Reply>> => {
+  const admitted = await admit(authority, attachment, operation, onHeld)
   const { authorization } = admitted
   if (authorization.kind !== 'ready') return { authorization }
   claimGrant(attachment, authorization.grant)
@@ -122,7 +122,7 @@ export const authorizeOperation = (
   authority: WorkspaceAuthority,
   attachment: AttachmentHandle,
   operation: WorkspaceOperation
-): AdmittedOperation => authorizeHeld(authority, attachment, operation, isolateFromHolder)
+): Promise<AdmittedOperation> => authorizeHeld(authority, attachment, operation, isolateFromHolder)
 
 const resumableHolderUses = (
   authority: WorkspaceAuthority,
@@ -182,7 +182,7 @@ export const authorizeWriter = (
   attachment: AttachmentHandle,
   operation: WriteOperation,
   decision: PausedTaskDecision
-): AdmittedOperation<WriterAdmission> =>
+): Promise<AdmittedOperation<WriterAdmission>> =>
   authorizeHeld(authority, attachment, operation, (source, holder) => {
     const uses = resumableHolderUses(authority, attachment.state, source)
     if (uses === undefined) return { kind: 'isolate' }
@@ -197,7 +197,7 @@ export const isolateWorkspace = (
   authority: WorkspaceAuthority,
   attachment: AttachmentHandle,
   target: IsolateTarget | undefined
-): IsolateResult => {
+): Promise<IsolateResult> => {
   assertAdmitting(authority, attachment)
   const identity = currentSourceIdentity(authority, attachment.state)
   const needsHead =
@@ -251,15 +251,15 @@ const assertStillPaused = (
     blocked(`The paused task of ${workspace.path} changed during the write check. Retry.`)
 }
 
-const admit = <Reply>(
+const admit = async <Reply>(
   authority: WorkspaceAuthority,
   attachment: AttachmentHandle,
   operation: WorkspaceOperation,
   onHeld: OnHeldCheckout<Reply>
-): {
+): Promise<{
   readonly authorization: WorkspaceAuthorization | Reply
   readonly source?: CurrentSourceIdentity
-} => {
+}> => {
   assertAdmitting(authority, attachment)
   if (operation.kind === 'native-file-write' || operation.kind === 'opaque')
     return { authorization: authorizeScoped(authority, attachment, operation, undefined) }
@@ -307,18 +307,18 @@ const admit = <Reply>(
   }
   const source = currentSource(authority, attachment.state)
   return {
-    authorization: admitFrom(authority, attachment, operation, source, onHeld),
+    authorization: await admitFrom(authority, attachment, operation, source, onHeld),
     source,
   }
 }
 
-const admitFrom = <Reply>(
+const admitFrom = async <Reply>(
   authority: WorkspaceAuthority,
   attachment: AttachmentHandle,
   operation: OrdinaryOperation,
   source: CurrentSource,
   onHeld: OnHeldCheckout<Reply>
-): WorkspaceAuthorization | Reply => {
+): Promise<WorkspaceAuthorization | Reply> => {
   const { state } = attachment
   const cwd = resolveOperationCwd(operation.cwd, source.binding.cwd, source.workspace.path)
   if (operation.kind === 'foreign-write') {
@@ -358,7 +358,7 @@ const admitFrom = <Reply>(
       ? { from: reservation, foreignWriters: writers }
       : undefined
   const ownTaskContended = boundTaskId !== undefined && takeover === undefined
-  const isolate = (taskId: WorkspaceId): WorkspaceAuthorization =>
+  const isolate = (taskId: WorkspaceId): Promise<WorkspaceAuthorization> =>
     unborn
       ? refuseWithoutCommits(source.workspace.path, reservation?.taskId)
       : isolateContendedWriter(authority, state, source, taskId)
@@ -592,13 +592,13 @@ const reserveForeignWriter = (
   }
 }
 
-const authorizeForeign = (
+const authorizeForeign = async (
   authority: WorkspaceAuthority,
   state: ConversationState,
   operation: Extract<WorkspaceOperation, { readonly kind: 'read' | 'write' | 'delegated-write' }>,
   bindingRevision: number,
   cwd: string
-): WorkspaceAuthorization => {
+): Promise<WorkspaceAuthorization> => {
   if (
     operation.kind === 'write' ||
     (operation.kind === 'read' && operation.execution === undefined)
@@ -614,7 +614,7 @@ const authorizeForeign = (
     const ready = authorizeRead(authority, state, source, taskId, bindingRevision, cwd)
     return attributeReader(authority, state, ready.grant, operation.execution)
   }
-  const allocated = allocateDelegatedWorkspace(
+  const allocated = await allocateDelegatedWorkspace(
     authority,
     state,
     source,

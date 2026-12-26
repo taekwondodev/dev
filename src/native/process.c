@@ -293,6 +293,70 @@ static bool find_owned_family(
 
   NativeState *state = get_state(env);
   if (state == NULL) return false;
+
+  if (has_root && root_exited && root_has_birth && target_pid == root_pid && known_count <= 4) {
+    struct kinfo_proc root_proc;
+    size_t root_size = sizeof root_proc;
+    int root_mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, root_pid};
+    if (sysctl(root_mib, 4, &root_proc, &root_size, NULL, 0) == 0) {
+      bool root_live = root_size == sizeof root_proc && root_proc.kp_proc.p_stat != SZOMB;
+      if (root_live) {
+        bool reused = (int64_t)root_proc.kp_proc.p_starttime.tv_sec != root_sec ||
+                      (int64_t)root_proc.kp_proc.p_starttime.tv_usec != root_usec;
+        if (reused) {
+          selection_out->reused = true;
+          *state_out = state;
+          *procs_out = NULL;
+          return true;
+        }
+      } else {
+        bool any_known_live = false;
+        for (size_t k = 0; k < known_count; k += 1) {
+          const double *row = known + k * KNOWN_COLUMNS;
+          int32_t k_pid = (int32_t)row[0];
+          if (k_pid == root_pid) continue;
+          bool k_has_birth = row[4] > 0.5 || row[4] < -0.5;
+          if (!k_has_birth) continue;
+          struct kinfo_proc k_proc;
+          size_t k_size = sizeof k_proc;
+          int k_mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, k_pid};
+          if (sysctl(k_mib, 4, &k_proc, &k_size, NULL, 0) != 0) {
+            any_known_live = true;
+            break;
+          }
+          if (k_size == sizeof k_proc && k_proc.kp_proc.p_stat != SZOMB &&
+              (int64_t)k_proc.kp_proc.p_starttime.tv_sec == (int64_t)row[2] &&
+              (int64_t)k_proc.kp_proc.p_starttime.tv_usec == (int64_t)row[3]) {
+            any_known_live = true;
+            break;
+          }
+        }
+        if (!any_known_live) {
+          struct kinfo_proc pgrp_procs[8];
+          size_t pgrp_size = sizeof pgrp_procs;
+          int pgrp_mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PGRP, root_group};
+          if (sysctl(pgrp_mib, 4, pgrp_procs, &pgrp_size, NULL, 0) == 0) {
+            size_t pgrp_count = pgrp_size / sizeof(struct kinfo_proc);
+            bool any_group_live = false;
+            for (size_t i = 0; i < pgrp_count; i += 1) {
+              if (pgrp_procs[i].kp_proc.p_stat != SZOMB) {
+                any_group_live = true;
+                break;
+              }
+            }
+            if (!any_group_live) {
+              selection_out->count = 0;
+              selection_out->reused = false;
+              *state_out = state;
+              *procs_out = NULL;
+              return true;
+            }
+          }
+        }
+      }
+    }
+  }
+
   const struct kinfo_proc *procs = NULL;
   size_t raw_count = 0;
   if (!read_proc_table(env, state, &procs, &raw_count)) return false;

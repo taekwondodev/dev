@@ -18,17 +18,21 @@ import { readPreExistingResidueAsync } from '../../src/workspace/evidence/invent
 import { resetIdentityGit } from '../../src/core/git-env.ts'
 import {
   canonicalGitWorkspace,
+  canonicalGitWorkspaceIdentity,
   checkoutHead,
   gitExecutable,
   isShallowRepository,
+  localOriginHead,
   readDirectHead,
   readDirectHeadCommit,
   resolveIdentityGit,
   resolveIsolatePlan,
+  resolveLocalRef,
   symbolicBranch,
   workspaceHeadsFor,
   worktreeStatus,
 } from '../../src/workspace/git.ts'
+import { hasNonStandardGitConfig } from '../../src/workspace/git-metadata.ts'
 import { makeClaims } from './workspace-check-support.ts'
 import { openLifecycle } from './workspace-test-lifecycle.ts'
 import { holdsFor, waitUntil } from '../wait.ts'
@@ -524,6 +528,81 @@ try {
         rmSync(join(common, 'shallow'))
         assert.equal(isShallowRepository(shallowRepo, common), false)
         assert.equal(runs(shallowLog), 1, 'removing shallow file returns to zero-spawn fast path')
+      } finally {
+        process.env.PATH = savedPath
+      }
+    }
+  )
+
+  await claim(
+    'hasNonStandardGitConfig ignores comments and branch names while failing closed on real non-standard keys, and direct remote ref reads avoid spawning git',
+    () => {
+      assert.equal(
+        hasNonStandardGitConfig(
+          [
+            '[core]',
+            '\tbare = false',
+            '\t# worktree = /ignored/comment',
+            '[branch "feat/worktree-cleanup"]',
+            '\tremote = origin',
+            '[remote "include-remote"]',
+            '\turl = https://example.com/include/repo.git',
+          ].join('\n')
+        ),
+        false
+      )
+      for (const nonStandard of [
+        '[core]\n\tbare = true\n',
+        '\uFEFF[core]\n\tbare = true\n',
+        '[core]\n\tbare\n',
+        '[core]\n\tworktree = /tmp/wt\n',
+        '[include]\n\tpath = ~/.gitconfig\n',
+        '\uFEFF[include]\n\tpath = ~/.gitconfig\n',
+        '[includeIf "gitdir:~/work/"]\n\tpath = ~/.work\n',
+        '[extensions]\n\tobjectFormat = sha256\n',
+        '[extensions]\n\trefStorage = reftable\n',
+        '[extensions]\n\tworktreeConfig = true\n',
+        '[malformed\n',
+      ]) {
+        assert.equal(
+          hasNonStandardGitConfig(nonStandard),
+          true,
+          `expected fail-closed for: ${nonStandard}`
+        )
+      }
+
+      const refRepo = join(sandbox, 'direct-remote-ref')
+      mkdirSync(refRepo, { recursive: true })
+      runSystemGit(refRepo, 'init', '-b', 'main')
+      writeFileSync(join(refRepo, 'a.txt'), 'one\n')
+      runSystemGit(refRepo, 'add', 'a.txt')
+      runSystemGit(refRepo, 'commit', '-m', 'first')
+      runSystemGit(refRepo, 'config', 'branch.feat/worktree-check.remote', 'origin')
+      const headSha = runSystemGit(refRepo, 'rev-parse', 'HEAD')
+      const common = realpathSync.native(join(refRepo, '.git'))
+      mkdirSync(join(common, 'refs', 'remotes', 'origin'), { recursive: true })
+      writeFileSync(join(common, 'refs', 'remotes', 'origin', 'main'), `${headSha}\n`)
+      writeFileSync(
+        join(common, 'refs', 'remotes', 'origin', 'HEAD'),
+        'ref: refs/remotes/origin/main\n'
+      )
+
+      const noGitBin = join(sandbox, 'direct-remote-bin')
+      const noGitLog = join(sandbox, 'direct-remote.log')
+      mkdirSync(noGitBin, { recursive: true })
+      recordingGit(join(noGitBin, 'git'), noGitLog)
+      const savedPath = process.env.PATH
+      process.env.PATH = `${noGitBin}:${originalPath}`
+      try {
+        assert.equal(canonicalGitWorkspaceIdentity(refRepo).commonPath, common)
+        assert.equal(canonicalGitWorkspace(refRepo).head, headSha)
+        assert.equal(localOriginHead(refRepo, common), 'refs/remotes/origin/main')
+        assert.equal(resolveLocalRef(refRepo, 'refs/remotes/origin/main', common), headSha)
+        assert.equal(
+          runs(noGitLog),
+          0,
+          'direct config, identity, and remote ref reads spawn no git'
+        )
       } finally {
         process.env.PATH = savedPath
       }

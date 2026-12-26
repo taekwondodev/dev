@@ -23,6 +23,7 @@ import {
   composeResources,
   loadCatalog,
   prioritizeSkills,
+  type ComposedResources,
   type Profile,
 } from '../../launcher/profiles.ts'
 import type { WorkspaceGrant } from '../../workspace/domain.ts'
@@ -96,6 +97,16 @@ export interface AgentHost {
   readonly modelRuntime?: Pi.ModelRuntime
   readonly providerExtensions?: (childRuntime: Pi.ExtensionRuntime) => readonly Pi.Extension[]
   readonly profile?: Profile
+  readonly resources?: {
+    readonly cwd: string
+    readonly composed: ComposedResources
+  }
+  readonly skills?: {
+    readonly cwd: string
+    readonly load: () =>
+      | ReturnType<Pi.AgentSessionServices['resourceLoader']['getSkills']>
+      | undefined
+  }
   readonly codemode?: {
     readonly createCodemodeExtension: typeof createCodemodeExtension
     readonly codemodeOutputLimit: Pi.ExtensionFactory
@@ -455,13 +466,21 @@ export const acquireSession = Effect.fn('acquireSession')(function* (
       catch: toChildError,
     })
   }
+  const sameProfile = host?.profile !== undefined && host.profile.name === request.profile
+  const reusedResources =
+    sameProfile && host.resources?.cwd === request.cwd ? host.resources.composed : undefined
+  const reusedSkills =
+    sameProfile && host.skills?.cwd === request.cwd ? host.skills.load() : undefined
   const { resources, modelRuntime, compaction, webReader } = yield* Effect.all(
     {
-      resources: composeResources({
-        cwd: request.cwd,
-        gitRoot: projectGitRoot,
-        profile,
-      }).pipe(Effect.mapError(toChildError)),
+      resources:
+        reusedResources === undefined
+          ? composeResources({
+              cwd: request.cwd,
+              gitRoot: projectGitRoot,
+              profile,
+            }).pipe(Effect.mapError(toChildError))
+          : Effect.succeed(reusedResources),
       modelRuntime: resolveModelRuntime(),
       compaction: createBackgroundCompaction(loaded.api, loaded.packageInfo.root, {
         interactive: false,
@@ -492,10 +511,17 @@ export const acquireSession = Effect.fn('acquireSession')(function* (
           noExtensions: true,
           noThemes: true,
           noPromptTemplates: true,
+          ...(reusedSkills === undefined ? {} : { noSkills: true }),
           appendSystemPrompt: [resources.guidance, childBrief(request, includeGitInspect)].filter(
             Boolean
           ),
           skillsOverride: base => {
+            if (reusedSkills !== undefined) {
+              return {
+                ...reusedSkills,
+                skills: assignedSkills(request, reusedSkills.skills),
+              }
+            }
             const prioritized = prioritizeSkills(
               {
                 loadSkills: loaded.api.loadSkills,

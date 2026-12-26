@@ -36,7 +36,7 @@ import { canonicalGitWorkspace, resolveIdentityGit } from './git.ts'
 import { inspectWorkspaces } from './inspect.ts'
 import { now } from './platform.ts'
 import type * as Release from './release.ts'
-import { pathWriterHeld } from './runtime-coordination.ts'
+import { pathWriterHeldAtLock, pathWriterLockPath } from './runtime-coordination.ts'
 import { beginHandoff, completeHandoff, selectWorkspace } from './transitions.ts'
 
 const MAX_ATTACHMENTS = 256
@@ -215,6 +215,8 @@ export const makeWorkspaceLifecycle = Effect.fnUntraced(function* (options?: {
   ): WorkspaceAttachment => {
     let done = false
     const delegated = new Set<string>()
+    let cachedWriterPath: string | undefined
+    let cachedWriterLock: string | undefined
     const open = <A>(effect: Effect.Effect<A, WorkspaceError>) =>
       Effect.suspend(() => (done ? Effect.fail(closedAttachment) : effect))
     return {
@@ -236,13 +238,22 @@ export const makeWorkspaceLifecycle = Effect.fnUntraced(function* (options?: {
             lease.grant.access === 'write'
         )
         if (ownWriter) return false
-        return pathWriterHeld(ownerEngine.paths, inner.binding.cwd)
+        const target = inner.binding.cwd
+        if (cachedWriterPath !== target || cachedWriterLock === undefined) {
+          try {
+            cachedWriterLock = pathWriterLockPath(ownerEngine.paths, target)
+            cachedWriterPath = target
+          } catch {
+            return true
+          }
+        }
+        return pathWriterHeldAtLock(cachedWriterLock)
       },
       authorize: operation =>
         open(
           Effect.suspend(() => {
             return serialized(active =>
-              active.run(authority => {
+              active.runAsync(async authority => {
                 const decoded = validInput(decodeOperation, operation, 'checkout operation')
                 if (
                   (decoded.kind === 'delegated-write' || decoded.kind === 'foreign-write') &&
@@ -253,7 +264,7 @@ export const makeWorkspaceLifecycle = Effect.fnUntraced(function* (options?: {
                 return attachScoped(
                   authority,
                   inner,
-                  authorizeOperation(authority, inner, decoded),
+                  await authorizeOperation(authority, inner, decoded),
                   scoped
                 )
               })
@@ -263,11 +274,11 @@ export const makeWorkspaceLifecycle = Effect.fnUntraced(function* (options?: {
       authorizeWriter: (operation, paused) =>
         open(
           serialized(active =>
-            active.run(authority =>
+            active.runAsync(async authority =>
               attachScoped(
                 authority,
                 inner,
-                authorizeWriter(authority, inner, operation, paused),
+                await authorizeWriter(authority, inner, operation, paused),
                 operation.scoped
               )
             )
@@ -282,7 +293,7 @@ export const makeWorkspaceLifecycle = Effect.fnUntraced(function* (options?: {
       isolate: target =>
         open(
           serialized(active =>
-            active.run(authority =>
+            active.runAsync(authority =>
               isolateWorkspace(
                 authority,
                 inner,

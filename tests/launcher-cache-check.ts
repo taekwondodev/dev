@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { spawn, spawnSync } from 'node:child_process'
+import { execFile, spawn, spawnSync } from 'node:child_process'
 import {
   appendFileSync,
   cpSync,
@@ -22,6 +22,26 @@ import { CLEANUP_STAMP_FILE } from '../src/launcher/cleanup-launch.ts'
 import { buildDistBundle, distEntryPath } from '../src/core/dist-bundle.ts'
 import { native } from '../src/core/native.ts'
 import { IN_MEMORY_POLL, waitUntil } from './wait.ts'
+
+const runNodeAsync = (
+  args: readonly string[],
+  options: { readonly env?: NodeJS.ProcessEnv; readonly timeout?: number } = {}
+): Promise<{ readonly status: number | null; readonly stdout: string; readonly stderr: string }> =>
+  new Promise(resolveRun => {
+    execFile(
+      process.execPath,
+      [...args],
+      { encoding: 'utf8', env: options.env, timeout: options.timeout ?? 30_000 },
+      (error, stdout, stderr) => {
+        if (error === null) {
+          resolveRun({ status: 0, stdout, stderr })
+          return
+        }
+        const status = typeof error.code === 'number' ? error.code : 1
+        resolveRun({ status, stdout, stderr })
+      }
+    )
+  })
 
 const decodeInherited = Schema.decodeUnknownSync(
   Schema.fromJsonString(
@@ -63,11 +83,16 @@ const sandbox = mkdtempSync(join(tmpdir(), 'dev-launcher-cache-'))
 try {
   const blocked = join(sandbox, 'not-a-directory')
   writeFileSync(blocked, '')
-  for (const mode of ['enabled', 'disabled', 'unavailable'] as const) {
-    for (const [args, expectRuntime] of [
-      [['--help'], false],
-      [['--cwd', '.', '--help'], true],
-    ] as const) {
+  const startupChecks = (['enabled', 'disabled', 'unavailable'] as const).flatMap(mode =>
+    (
+      [
+        [['--help'], false],
+        [['--cwd', '.', '--help'], true],
+      ] as const
+    ).map(([args, expectRuntime]) => ({ mode, args, expectRuntime }))
+  )
+  await Promise.all([
+    ...startupChecks.map(async ({ mode, args, expectRuntime }) => {
       const preload = `import assert from 'node:assert/strict';
         import { getCompileCacheDir, registerHooks } from 'node:module';
         let sawRuntime = false;
@@ -97,8 +122,7 @@ try {
           assert.equal(sawRuntime, ${expectRuntime}, 'runtime resolution matched expected CLI path');
           assert.equal(getCompileCacheDir() !== undefined, ${mode === 'enabled'});
         });`
-      const result = spawnSync(
-        process.execPath,
+      const result = await runNodeAsync(
         [
           '--import',
           `data:text/javascript,${encodeURIComponent(preload)}`,
@@ -106,7 +130,6 @@ try {
           ...args,
         ],
         {
-          encoding: 'utf8',
           env: {
             ...process.env,
             HOME: mode === 'unavailable' ? blocked : join(sandbox, mode),
@@ -114,30 +137,25 @@ try {
             NODE_COMPILE_CACHE: undefined,
             NODE_DISABLE_COMPILE_CACHE: mode === 'disabled' ? '1' : undefined,
           },
-          timeout: 30_000,
         }
       )
       assert.equal(result.status, 0, result.stderr)
       assert.match(result.stdout, /Usage: dev \[options\]/)
-    }
-  }
-  const fastEmptyProfiles = spawnSync(process.execPath, ['src/launcher.mjs', '--help'], {
-    encoding: 'utf8',
-    env: { ...process.env, DEV_PROFILES: '' },
-    timeout: 30_000,
-  })
-  const runtimeEmptyProfiles = spawnSync(
-    process.execPath,
-    ['src/launcher.mjs', '--cwd', '.', '--help'],
-    {
-      encoding: 'utf8',
-      env: { ...process.env, DEV_PROFILES: '' },
-      timeout: 30_000,
-    }
-  )
-  assert.equal(fastEmptyProfiles.status, 0, fastEmptyProfiles.stderr)
-  assert.equal(runtimeEmptyProfiles.status, 0, runtimeEmptyProfiles.stderr)
-  assert.equal(fastEmptyProfiles.stdout, runtimeEmptyProfiles.stdout)
+    }),
+    (async () => {
+      const [fastEmptyProfiles, runtimeEmptyProfiles] = await Promise.all([
+        runNodeAsync(['src/launcher.mjs', '--help'], {
+          env: { ...process.env, DEV_PROFILES: '' },
+        }),
+        runNodeAsync(['src/launcher.mjs', '--cwd', '.', '--help'], {
+          env: { ...process.env, DEV_PROFILES: '' },
+        }),
+      ])
+      assert.equal(fastEmptyProfiles.status, 0, fastEmptyProfiles.stderr)
+      assert.equal(runtimeEmptyProfiles.status, 0, runtimeEmptyProfiles.stderr)
+      assert.equal(fastEmptyProfiles.stdout, runtimeEmptyProfiles.stdout)
+    })(),
+  ])
   assert.ok(
     readdirSync(join(sandbox, 'enabled', 'Library', 'Caches', 'dev', 'node-compile-cache'), {
       recursive: true,
@@ -499,63 +517,64 @@ try {
     'broken .dev/dist/launcher-cli.mjs with missing chunk fails instead of falling back'
   )
   assert.match(entryBrokenRun.stderr, /missing-cli-chunk\.mjs/)
-  for (const [webModule, forbidden] of [
-    [
-      './src/web/reader.ts',
-      ['session-renderer', 'browser.ts', 'profile.ts', 'node:sqlite', '@effect/platform-node'],
-    ],
+  await Promise.all(
+    (
+      [
+        [
+          './src/web/reader.ts',
+          ['session-renderer', 'browser.ts', 'profile.ts', 'node:sqlite', '@effect/platform-node'],
+        ],
 
-    ['./src/web/profile.ts', ['web/browser.ts', 'web/network.ts', 'node:http', 'node:https']],
-    [
-      './src/launcher/cleanup-runtime.ts',
-      [
-        '@effect/platform-node/NodeServices',
-        'effect/process/ChildProcessSpawner',
-        'work/controller.ts',
-        'work/runtime.ts',
-        'work/tool-schema.ts',
-        'launcher/preferences.ts',
-        'launcher/profiles.ts',
-        'web/session-renderer.ts',
-        'ui/index.ts',
-      ],
-    ],
-    [
-      './src/launcher/runtime.ts',
-      [
-        'launcher/quit-runtime.ts',
-        'launcher/subcommands.ts',
-        'launcher/update-check.ts',
-        'launcher/session-end.ts',
-        'core/terminal-module.ts',
-        'core/program-status.ts',
-        'workspace/lifecycle.ts',
-        'effect/DateTime',
-        'effect/Duration',
-        'web/session-renderer.ts',
-        'ui/index.ts',
-      ],
-    ],
-    [
-      './src/workspace/lifecycle.ts',
-      ['node:worker_threads', 'worker_threads', 'workspace/release.ts'],
-    ],
-    [
-      './src/launcher/session-modules.ts',
-      [
-        'workspace/command.ts',
-        'workspace/tool-execute.ts',
-        'work/runtime.ts',
-        'work/controller.ts',
-        'compaction/engine.ts',
-        'NodeChildProcessSpawner',
-        'ui/index.ts',
-      ],
-    ],
-  ] as const) {
-    const webIsolation = spawnSync(
-      process.execPath,
-      [
+        ['./src/web/profile.ts', ['web/browser.ts', 'web/network.ts', 'node:http', 'node:https']],
+        [
+          './src/launcher/cleanup-runtime.ts',
+          [
+            '@effect/platform-node/NodeServices',
+            'effect/process/ChildProcessSpawner',
+            'work/controller.ts',
+            'work/runtime.ts',
+            'work/tool-schema.ts',
+            'launcher/preferences.ts',
+            'launcher/profiles.ts',
+            'web/session-renderer.ts',
+            'ui/index.ts',
+          ],
+        ],
+        [
+          './src/launcher/runtime.ts',
+          [
+            'launcher/quit-runtime.ts',
+            'launcher/subcommands.ts',
+            'launcher/update-check.ts',
+            'launcher/session-end.ts',
+            'core/terminal-module.ts',
+            'core/program-status.ts',
+            'workspace/lifecycle.ts',
+            'effect/DateTime',
+            'effect/Duration',
+            'web/session-renderer.ts',
+            'ui/index.ts',
+          ],
+        ],
+        [
+          './src/workspace/lifecycle.ts',
+          ['node:worker_threads', 'worker_threads', 'workspace/release.ts'],
+        ],
+        [
+          './src/launcher/session-modules.ts',
+          [
+            'workspace/command.ts',
+            'workspace/tool-execute.ts',
+            'work/runtime.ts',
+            'work/controller.ts',
+            'compaction/engine.ts',
+            'NodeChildProcessSpawner',
+            'ui/index.ts',
+          ],
+        ],
+      ] as const
+    ).map(async ([webModule, forbidden]) => {
+      const webIsolation = await runNodeAsync([
         '--input-type=module',
         '--eval',
         `import assert from 'node:assert/strict'
@@ -576,11 +595,10 @@ try {
           },
         })
         await import(${JSON.stringify(webModule)})`,
-      ],
-      { encoding: 'utf8', timeout: 30_000 }
-    )
-    assert.equal(webIsolation.status, 0, webIsolation.stderr)
-  }
+      ])
+      assert.equal(webIsolation.status, 0, webIsolation.stderr)
+    })
+  )
   const cleanupHome = join(sandbox, 'cleanup-boot')
   const cleanupInstallation = join(sandbox, 'cleanup-installation')
   const cleanupAuthority = join(sandbox, 'cleanup-authority')

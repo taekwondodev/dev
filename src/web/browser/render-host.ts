@@ -4,6 +4,7 @@ import * as Deferred from 'effect/Deferred'
 import * as Duration from 'effect/Duration'
 import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
+import * as FiberSet from 'effect/FiberSet'
 import * as Scope from 'effect/Scope'
 import { urlMatchesApprovedTarget } from '../authenticated-hosts.ts'
 import { isPublicHostname, normalizedHost, validateUrlSync } from '../network.ts'
@@ -54,7 +55,7 @@ const SPA_RECHECK_MS = 150
 const MIN_SETTLED_TEXT_CHARS = 200
 const TEARDOWN_SETTLE = Duration.seconds(2)
 
-type RenderPhase = 'active' | 'closed'
+type RenderPhase = 'active' | 'closing' | 'closed'
 
 interface OwnedRender {
   readonly frames: Set<string>
@@ -157,6 +158,7 @@ export const makeRenderHost = Effect.fnUntraced(function* (
 ): Effect.fn.Return<RenderHost, BrowserError, Scope.Scope> {
   const { cdp } = browser
   const hostScope = yield* Effect.scope
+  const teardowns = yield* FiberSet.make<void, never>()
   const runFork = Effect.runForkWith(yield* Effect.context<never>())
   const resolveHost = hostOptions.resolveHost ?? isPublicHostname
   const sessionOwners = new Map<string, OwnedRender>()
@@ -402,24 +404,33 @@ export const makeRenderHost = Effect.fnUntraced(function* (
         const validated = validateUrlSync(url)
         if (!validated.ok) return yield* fail('navigation', validated.error.message)
         owner.documentOrigin = validated.url.origin
+        let created: { readonly targetId: string }
         if (options.isolatedContext === true) {
           const context = yield* cdp
             .send('Target.createBrowserContext', { disposeOnDetach: true })
             .pipe(Effect.flatMap(decodeCreatedBrowserContext))
           owner.browserContextId = context.browserContextId
-          yield* cdp.send('Browser.setDownloadBehavior', {
-            behavior: 'deny',
-            browserContextId: context.browserContextId,
-          })
-        }
-        const created = yield* cdp
-          .send(
-            'Target.createTarget',
-            owner.browserContextId === undefined
-              ? { url: 'about:blank' }
-              : { url: 'about:blank', browserContextId: owner.browserContextId }
+          const [, target] = yield* Effect.all(
+            [
+              cdp.send('Browser.setDownloadBehavior', {
+                behavior: 'deny',
+                browserContextId: context.browserContextId,
+              }),
+              cdp
+                .send('Target.createTarget', {
+                  url: 'about:blank',
+                  browserContextId: context.browserContextId,
+                })
+                .pipe(Effect.flatMap(decodeCreated)),
+            ],
+            { concurrency: 'unbounded' }
           )
-          .pipe(Effect.flatMap(decodeCreated))
+          created = target
+        } else {
+          created = yield* cdp
+            .send('Target.createTarget', { url: 'about:blank' })
+            .pipe(Effect.flatMap(decodeCreated))
+        }
         owner.targetId = created.targetId
         owner.frames.add(created.targetId)
         frameOwners.set(created.targetId, owner)
@@ -469,13 +480,23 @@ export const makeRenderHost = Effect.fnUntraced(function* (
               `Chrome did not finish loading ${url} within ${Duration.toSeconds(options.timeout)} seconds`
             )
           ),
-      }).pipe(Effect.ensuring(teardown(owner)))
+      }).pipe(
+        Effect.onExit(exit =>
+          Exit.isSuccess(exit)
+            ? Effect.suspend(() => {
+                if (owner.phase === 'active') owner.phase = 'closing'
+                return FiberSet.run(teardowns)(teardown(owner)).pipe(Effect.asVoid)
+              })
+            : teardown(owner)
+        )
+      )
     })
 
   yield* cdp.send('Fetch.enable', FETCH_PATTERNS)
   yield* Scope.addFinalizer(
     hostScope,
-    Effect.ignore(Effect.timeout(cdp.send('Fetch.disable'), Duration.seconds(2))).pipe(
+    FiberSet.awaitEmpty(teardowns).pipe(
+      Effect.andThen(Effect.ignore(Effect.timeout(cdp.send('Fetch.disable'), Duration.seconds(2)))),
       Effect.andThen(Effect.sync(unsubscribe))
     )
   )

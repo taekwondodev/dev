@@ -55,13 +55,13 @@ const wrapExecFile = (
 }
 
 const arm = (fault: ReleaseFault): void => {
-  const spawn = childProcess.spawnSync
   if (fault === 'after-git-add') {
-    childProcess.spawnSync = ((command: string, args?: readonly string[], options?: object) => {
-      const result = spawn(command, args, options)
-      if (addsWorktree(args)) crash()
-      return result
-    }) as typeof childProcess.spawnSync
+    wrapExecFile(
+      () => undefined,
+      args => {
+        if (addsWorktree(args)) crash()
+      }
+    )
     return
   }
   if (fault === 'before-allocation-start') {

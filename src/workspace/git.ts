@@ -22,10 +22,14 @@ import {
 } from '../core/git-env.ts'
 import {
   BRANCH_PREFIX,
+  hasNonStandardGitConfig,
   readDirectHead,
   readDirectHeadCommit,
+  readDirectRemoteOriginHead,
   readSmallRegularFile,
+  REMOTE_PREFIX,
   resolveDirectBranchRef,
+  resolveDirectLocalRef,
   resolveGitDirs,
 } from './git-metadata.ts'
 
@@ -227,10 +231,7 @@ const assertRealDirectory = (path: string): void => {
     requireReview(`Checkout path is not a real directory: ${path}`)
 }
 
-const NON_STANDARD_GIT_CONFIG =
-  /\b(?:include|includeif|objectformat|refstorage|worktree|worktreeconfig)\b|\bbare\b(?!\s*=\s*false\b)/i
-
-const tryDescribeCheckoutDirect = (cwd: string): GitWorkspace | undefined => {
+const tryDescribeCheckoutIdentityDirect = (cwd: string): Omit<GitWorkspace, 'head'> | undefined => {
   let current: string
   try {
     current = realpathSync.native(cwd)
@@ -248,25 +249,43 @@ const tryDescribeCheckoutDirect = (cwd: string): GitWorkspace | undefined => {
       const dirs = resolveGitDirs(dir)
       if (dirs === undefined) return undefined
       const configFile = readSmallRegularFile(join(dirs.commonPath, 'config'))
-      if (configFile.kind !== 'ok' || NON_STANDARD_GIT_CONFIG.test(configFile.content))
-        return undefined
-      const head = readDirectHeadCommit(dir, dirs.gitAdminPath, dirs.commonPath)
-      if (head === undefined || head.length !== 40) return undefined
+      if (configFile.kind !== 'ok' || hasNonStandardGitConfig(configFile.content)) return undefined
+      if (readDirectHead(dirs.gitAdminPath) === undefined) return undefined
       if (dir.includes('\n') || dirs.commonPath.includes('\n') || dirs.gitAdminPath.includes('\n'))
         return undefined
-      const workspace = decodeGitWorkspace({
+      return {
         path: dir,
         commonPath: dirs.commonPath,
         gitAdminPath: dirs.gitAdminPath,
         objectFormat: 'sha1',
-        head,
-      })
-      return Option.isSome(workspace) ? workspace.value : undefined
+      }
     }
     if (existsSync(join(dir, 'HEAD')) && existsSync(join(dir, 'objects'))) return undefined
     const parent = dirname(dir)
     if (parent === dir) return undefined
     dir = parent
+  }
+}
+
+const tryDescribeCheckoutDirect = (cwd: string): GitWorkspace | undefined => {
+  const identity = tryDescribeCheckoutIdentityDirect(cwd)
+  if (identity === undefined) return undefined
+  const head = readDirectHeadCommit(identity.path, identity.gitAdminPath, identity.commonPath)
+  if (head === undefined || head.length !== 40) return undefined
+  const workspace = decodeGitWorkspace({ ...identity, head })
+  return Option.isSome(workspace) ? workspace.value : undefined
+}
+
+export const canonicalGitWorkspaceIdentity = (cwd: string): Omit<GitWorkspace, 'head'> => {
+  if (!isAbsolute(cwd)) throw gitBlocked(`Checkout cwd must be absolute: ${cwd}`)
+  const direct = tryDescribeCheckoutIdentityDirect(cwd)
+  if (direct !== undefined) return direct
+  const full = canonicalGitWorkspace(cwd)
+  return {
+    path: full.path,
+    commonPath: full.commonPath,
+    gitAdminPath: full.gitAdminPath,
+    objectFormat: full.objectFormat,
   }
 }
 
@@ -379,15 +398,20 @@ export const worktreeStatusAsync = async (checkout: string): Promise<WorktreeSta
   parsePorcelainV2(await gitAsync(checkout, WORKTREE_STATUS_ARGS))
 
 export const submodulePathsAsync = async (checkout: string): Promise<readonly string[]> => {
-  const entries = (await gitAsync(checkout, ['ls-files', '--stage', '-z']))
-    .split('\0')
-    .filter(entry => entry.length > 0)
+  const output = await gitAsync(checkout, ['ls-files', '--stage', '-z'])
   const paths = new Set<string>()
-  for (const entry of entries) {
-    if (!entry.startsWith('160000 ')) continue
-    const separator = entry.indexOf('\t')
-    if (separator === -1) throw gitBlocked('Git returned an invalid index entry')
-    paths.add(entry.slice(separator + 1))
+  let start = 0
+  while (start < output.length) {
+    const end = output.indexOf('\0', start)
+    const entryEnd = end === -1 ? output.length : end
+    if (entryEnd - start > 7 && output.startsWith('160000 ', start)) {
+      const separator = output.indexOf('\t', start)
+      if (separator === -1 || separator >= entryEnd)
+        throw gitBlocked('Git returned an invalid index entry')
+      paths.add(output.slice(separator + 1, entryEnd))
+    }
+    if (end === -1) break
+    start = end + 1
   }
   return [...paths]
 }
@@ -409,7 +433,12 @@ export const symbolicBranch = (checkout: string, gitAdminPath?: string): string 
   throw gitBlocked(`Cannot read the symbolic HEAD: ${failureText(result)}`)
 }
 
-export const localOriginHead = (checkout: string): string | undefined => {
+export const localOriginHead = (checkout: string, commonPath?: string): string | undefined => {
+  const common = commonPath ?? resolveGitDirs(checkout)?.commonPath
+  if (common !== undefined) {
+    const direct = readDirectRemoteOriginHead(common)
+    if (direct !== undefined) return direct.kind === 'ok' ? direct.ref : undefined
+  }
   const result = gitResult(checkout, ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'])
   if (result.status !== 0) return undefined
   const ref = result.stdout.trim()
@@ -434,10 +463,10 @@ export const resolveLocalRef = (
   ref: string,
   commonPath?: string
 ): string | undefined => {
-  if (ref.startsWith(BRANCH_PREFIX)) {
+  if (ref.startsWith(BRANCH_PREFIX) || ref.startsWith(REMOTE_PREFIX)) {
     const common = commonPath ?? resolveGitDirs(checkout)?.commonPath
     if (common !== undefined) {
-      const direct = resolveDirectBranchRef(common, ref)
+      const direct = resolveDirectLocalRef(common, ref)
       if (direct !== undefined) return direct
     }
   }
@@ -775,30 +804,17 @@ const verifyCreatedWorktreeFast = (
   return { git: gitWorkspace, head: { kind: 'branch', name: plan.branch } }
 }
 
-export const addManagedWorktree = (
-  source: GitWorkspace,
+const managedWorktreeAddArgs = (
   destination: string,
   plan: ManagedWorktreePlan
-): { readonly git: GitWorkspace; readonly head: WorkspaceHead } => {
-  if (!isAbsolute(destination) || basename(destination).length === 0)
-    throw gitBlocked('Managed worktree destination must be an absolute path')
+): readonly string[] => {
   switch (plan.mode) {
     case 'detached':
-      git(source.path, [
-        '-c',
-        'checkout.workers=6',
-        'worktree',
-        'add',
-        '--detach',
-        destination,
-        plan.commit,
-      ])
-      break
+      return ['-c', 'checkout.workers=6', 'worktree', 'add', '--detach', destination, plan.commit]
     case 'branch':
-      git(source.path, ['-c', 'checkout.workers=6', 'worktree', 'add', destination, plan.branch])
-      break
+      return ['-c', 'checkout.workers=6', 'worktree', 'add', destination, plan.branch]
     case 'new-branch':
-      git(source.path, [
+      return [
         '-c',
         'checkout.workers=6',
         'worktree',
@@ -807,9 +823,15 @@ export const addManagedWorktree = (
         plan.branch,
         destination,
         plan.commit,
-      ])
-      break
+      ]
   }
+}
+
+const finalizeCreatedWorktree = (
+  source: GitWorkspace,
+  destination: string,
+  plan: ManagedWorktreePlan
+): { readonly git: GitWorkspace; readonly head: WorkspaceHead } => {
   const fast = verifyCreatedWorktreeFast(source, destination, plan)
   if (fast !== undefined) return fast
   const created = canonicalGitWorkspace(destination)
@@ -828,4 +850,15 @@ export const addManagedWorktree = (
     return { git: created, head: { kind: 'branch', name: plan.branch } }
   }
   return { git: created, head: { kind: 'detached', commit: plan.commit } }
+}
+
+export const addManagedWorktreeAsync = async (
+  source: GitWorkspace,
+  destination: string,
+  plan: ManagedWorktreePlan
+): Promise<{ readonly git: GitWorkspace; readonly head: WorkspaceHead }> => {
+  if (!isAbsolute(destination) || basename(destination).length === 0)
+    throw gitBlocked('Managed worktree destination must be an absolute path')
+  await gitAsync(source.path, managedWorktreeAddArgs(destination, plan))
+  return finalizeCreatedWorktree(source, destination, plan)
 }

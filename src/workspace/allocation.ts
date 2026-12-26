@@ -27,7 +27,7 @@ import {
   type PathGates,
 } from './runtime-coordination.ts'
 import {
-  addManagedWorktree,
+  addManagedWorktreeAsync,
   checkoutHead,
   currentCommit,
   resolveIsolatePlan,
@@ -140,7 +140,7 @@ const allocatedUse = (
   updatedAt: now(),
 })
 
-const allocateWorktree = <Result>(
+const allocateWorktree = async <Result>(
   authority: WorkspaceAuthority,
   state: ConversationState,
   source: WorkspaceSource,
@@ -148,7 +148,7 @@ const allocateWorktree = <Result>(
   reason: AllocationReason,
   resolvePlan: () => ManagedWorktreePlan,
   admitWriter: (allocation: Allocation) => Result
-): Result => {
+): Promise<Result> => {
   const workspaceIdValue = newId()
   const allocationId = newId()
   const reservationId = newId()
@@ -170,6 +170,7 @@ const allocateWorktree = <Result>(
     if (canonicalPathSlot(destination) !== destination)
       requireReview(`The new worktree path is not its real path: ${destination}`)
     pathGates = acquireAllocationGates(authority, state, source.repo, source.workspace, destination)
+    const timestamp = now()
     const intent = {
       id: allocationId,
       kind: 'allocation',
@@ -187,31 +188,29 @@ const allocateWorktree = <Result>(
       conversationKey: state.key,
       expectedBindingRevision: state.binding.revision,
       reason,
-      createdAt: now(),
+      createdAt: timestamp,
     } satisfies TransitionOperationRecord
+    const started: TransitionOperationRecord = { ...intent, phase: 'started' }
     operation = intent
-    inDb(authority, state.repositoryId, db => {
-      const binding = getBinding(db, state.key, state.repositoryId)
-      if (
-        binding === undefined ||
-        binding.revision !== state.binding.revision ||
-        binding.workspaceId !== state.binding.workspaceId
-      )
-        requireReview('This conversation switched checkouts before worktree creation')
-    })
     inDb(authority, source.repo, db =>
       transaction(db, () => {
+        const binding = getBinding(db, state.key, state.repositoryId)
+        if (
+          binding === undefined ||
+          binding.revision !== state.binding.revision ||
+          binding.workspaceId !== state.binding.workspaceId
+        )
+          requireReview('This conversation switched checkouts before worktree creation')
         const task = getTask(db, taskId, source.repo)
         if (task === undefined)
-          putTask(db, { id: taskId, repositoryId: source.repo, revision: 0, createdAt: now() })
+          putTask(db, { id: taskId, repositoryId: source.repo, revision: 0, createdAt: timestamp })
         putOperation(db, intent)
       })
     )
-    const started: TransitionOperationRecord = { ...intent, phase: 'started' }
     operation = started
     inDb(authority, source.repo, db => transaction(db, () => saveOperation(db, started)))
 
-    const { git: createdGit, head } = addManagedWorktree(source.git, destination, plan)
+    const { git: createdGit, head } = await addManagedWorktreeAsync(source.git, destination, plan)
     const rootFd = openSync(
       createdGit.path,
       constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW
@@ -309,7 +308,7 @@ export const allocateDelegatedWorkspace = (
   source: WorkspaceSource,
   taskId: WorkspaceId,
   execution: WorkspaceExecution | undefined
-): WorkspaceAuthorization => {
+): Promise<WorkspaceAuthorization> => {
   const commit = currentCommit(source.git)
   return allocateWorktree(
     authority,
@@ -361,7 +360,7 @@ const handoffToAllocatedWorktree = (
   handoffReason: 'isolate-contended-writer' | 'explicit-isolation',
   message: (plan: ManagedWorktreePlan) => string,
   resolvePlan: () => ManagedWorktreePlan
-): Extract<WorkspaceAuthorization, { readonly kind: 'handoff' }> => {
+): Promise<Extract<WorkspaceAuthorization, { readonly kind: 'handoff' }>> => {
   const previousWriteGrant = state.writeGrant
   assertNoLiveExecution(
     authority,
@@ -445,7 +444,7 @@ export const isolateContendedWriter = (
   state: ConversationState,
   source: WorkspaceSource,
   taskId: WorkspaceId
-): WorkspaceAuthorization => {
+): Promise<WorkspaceAuthorization> => {
   const commit = currentCommit(source.git)
   return handoffToAllocatedWorktree(
     authority,
@@ -471,13 +470,13 @@ const explicitIsolationMessage = (plan: ManagedWorktreePlan): string => {
   }
 }
 
-export const isolateLeadWorkspace = (
+export const isolateLeadWorkspace = async (
   authority: WorkspaceAuthority,
   state: ConversationState,
   source: WorkspaceSource,
   taskId: WorkspaceId,
   target: IsolateTarget | undefined
-): IsolateResult => {
+): Promise<IsolateResult> => {
   assertNoLiveExecution(
     authority,
     state,

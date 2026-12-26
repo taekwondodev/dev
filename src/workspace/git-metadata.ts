@@ -11,11 +11,68 @@ import { isAbsolute, join, resolve } from 'node:path'
 import { gitdirPointer } from '../core/git-env.ts'
 
 export const BRANCH_PREFIX = 'refs/heads/'
+export const REMOTE_PREFIX = 'refs/remotes/'
 export const MAX_PACKED_REFS_BYTES = 4 * 1024 * 1024
 
 const COMMIT_HEX = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
 const REFTABLE_SENTINEL = 'refs/heads/.invalid'
 const MAX_SMALL_GIT_FILE_BYTES = 64 * 1024
+const SECTION_HEADER = /^\[([a-z0-9-]+)(?:\s+"(?:[^"\\]|\\.)*")?\](?:\s*(?:[#;].*)?)?$/i
+
+const stripUnquotedComment = (value: string): string => {
+  let inQuotes = false
+  let escaped = false
+  for (let index = 0; index < value.length; index += 1) {
+    const ch = value[index]
+    if (escaped) {
+      escaped = false
+      continue
+    }
+    if (ch === '\\' && inQuotes) {
+      escaped = true
+      continue
+    }
+    if (ch === '"') {
+      inQuotes = !inQuotes
+      continue
+    }
+    if (!inQuotes && (ch === '#' || ch === ';')) return value.slice(0, index)
+  }
+  return value
+}
+
+export const hasNonStandardGitConfig = (content: string): boolean => {
+  const normalized = content.startsWith('\uFEFF') ? content.slice(1) : content
+  let section = ''
+  for (const rawLine of normalized.split(/\r?\n/)) {
+    const line = rawLine.trimStart()
+    if (line.length === 0 || line.startsWith('#') || line.startsWith(';')) continue
+    if (line.startsWith('[')) {
+      const match = SECTION_HEADER.exec(line)
+      if (match === null) return true
+      section = (match[1] ?? '').toLowerCase()
+      if (section === 'include' || section === 'includeif') return true
+      continue
+    }
+    if (section !== 'core' && section !== 'extensions') continue
+    const eq = line.indexOf('=')
+    const key = (eq === -1 ? stripUnquotedComment(line) : line.slice(0, eq)).trim().toLowerCase()
+    if (section === 'core') {
+      if (key === 'worktree') return true
+      if (key === 'bare') {
+        if (eq === -1) return true
+        const cleaned = stripUnquotedComment(line.slice(eq + 1))
+          .trim()
+          .replace(/^"|"$/g, '')
+          .toLowerCase()
+        if (cleaned !== 'false') return true
+      }
+    } else if (key === 'objectformat' || key === 'refstorage' || key === 'worktreeconfig') {
+      return true
+    }
+  }
+  return false
+}
 
 export const readSmallRegularFile = (
   path: string,
@@ -113,8 +170,43 @@ export const readDirectHead = (gitAdminPath: string): DirectHead | undefined => 
   return COMMIT_HEX.test(raw) ? { kind: 'detached', commit: raw } : undefined
 }
 
-export const resolveDirectBranchRef = (commonPath: string, ref: string): string | undefined => {
-  if (!ref.startsWith(BRANCH_PREFIX) || ref.includes('\0') || ref.includes('..')) return undefined
+export const readDirectRemoteOriginHead = (
+  commonPath: string
+): { readonly kind: 'ok'; readonly ref: string } | { readonly kind: 'missing' } | undefined => {
+  const file = readSmallRegularFile(join(commonPath, 'refs', 'remotes', 'origin', 'HEAD'), 4096)
+  if (file.kind === 'missing') {
+    try {
+      lstatSync(join(commonPath, 'reftable'))
+      return undefined
+    } catch (cause) {
+      if (typeof cause === 'object' && cause !== null && 'code' in cause && cause.code === 'ENOENT')
+        return { kind: 'missing' }
+      return undefined
+    }
+  }
+  if (file.kind !== 'ok') return undefined
+  const raw = file.content.trim()
+  if (!raw.startsWith('ref:')) return undefined
+  const ref = raw.slice('ref:'.length).trim()
+  if (
+    ref === REFTABLE_SENTINEL ||
+    !ref.startsWith('refs/remotes/origin/') ||
+    ref.length <= 'refs/remotes/origin/'.length ||
+    /[\r\n\0\\]/.test(ref) ||
+    ref.includes('..')
+  )
+    return undefined
+  return { kind: 'ok', ref }
+}
+
+export const resolveDirectLocalRef = (commonPath: string, ref: string): string | undefined => {
+  if (
+    (!ref.startsWith(BRANCH_PREFIX) && !ref.startsWith(REMOTE_PREFIX)) ||
+    ref.includes('\0') ||
+    ref.includes('..') ||
+    ref.includes('\\')
+  )
+    return undefined
   const loose = readSmallRegularFile(join(commonPath, ref), 4096)
   if (loose.kind === 'ok') {
     const value = loose.content.trim()
@@ -132,6 +224,9 @@ export const resolveDirectBranchRef = (commonPath: string, ref: string): string 
   }
   return undefined
 }
+
+export const resolveDirectBranchRef = (commonPath: string, ref: string): string | undefined =>
+  ref.startsWith(BRANCH_PREFIX) ? resolveDirectLocalRef(commonPath, ref) : undefined
 
 export const readDirectHeadCommit = (
   checkout: string,

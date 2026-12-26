@@ -94,7 +94,7 @@ export const makeHostRuntime = (state: HostState, deps: HostRuntimeDeps): HostRu
         })
       reopened = state.openSessionManager(conversation.sessionFile, effectiveCwd)
     }
-    if (!sameConversation(identityOf(reopened), conversation))
+    if (reopened !== manager && !sameConversation(identityOf(reopened), conversation))
       return yield* hostFailure('Reopened Pi SessionManager changed conversation identity')
     return { attachment, manager: reopened, cwd: effectiveCwd }
   })

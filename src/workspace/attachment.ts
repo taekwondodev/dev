@@ -138,79 +138,83 @@ export const attachConversation = async (
     MOMENTARY_HOLD_WAIT_MS
   )
   try {
-    let previous = findBinding(authority, normalized.key)
-    const pendingOperationId = previous?.binding.pendingOperationId
-    if (previous !== undefined && pendingOperationId !== undefined) {
-      if (!retireUnstartedTransition(authority, pendingOperationId))
-        requireReview(
-          `The last checkout switch may not have finished. Dev cannot reopen this conversation safely; its history is unchanged`
+    const { repoId, binding } = authority.withHandles(() => {
+      let previous = findBinding(authority, normalized.key)
+      const pendingOperationId = previous?.binding.pendingOperationId
+      if (previous !== undefined && pendingOperationId !== undefined) {
+        if (!retireUnstartedTransition(authority, pendingOperationId))
+          requireReview(
+            `The last checkout switch may not have finished. Dev cannot reopen this conversation safely; its history is unchanged`
+          )
+        const { repo } = previous
+        const kept = inDb(authority, repo, db =>
+          transaction(db, () => {
+            const current = getBinding(db, normalized.key, repo)
+            if (current === undefined || current.pendingOperationId !== pendingOperationId)
+              requireReview('The checkout changed while cancelling the switch')
+            const withdrawn = { ...current, pendingOperationId: undefined }
+            putBinding(db, withdrawn, repo)
+            return withdrawn
+          })
         )
-      const { repo } = previous
-      const kept = inDb(authority, repo, db =>
-        transaction(db, () => {
-          const current = getBinding(db, normalized.key, repo)
-          if (current === undefined || current.pendingOperationId !== pendingOperationId)
-            requireReview('The checkout changed while cancelling the switch')
-          const withdrawn = { ...current, pendingOperationId: undefined }
-          putBinding(db, withdrawn, repo)
-          return withdrawn
-        })
-      )
-      previous = { repo, binding: kept }
-    }
-    let repoId: WorkspaceId
-    let binding: BindingRecord
-    if (input.selection !== undefined) {
-      const selected = resolveSelection(authority, input.selection)
-      validateWorkspaceIdentity(authority, selected.workspace)
-      ensureNoUnresolvedUse(authority, selected.repo, selected.workspace.id)
-      const probe = acquirePathGates(authority.paths, selected.workspace.path, 'writer')
-      releaseGates(probe)
-      binding = {
-        key: normalized.key,
-        conversation: normalized.conversation,
-        taskId: selected.reservation.taskId,
-        workspaceId: selected.workspace.id,
-        cwd: selectionCwd(selected.workspace.path, input.cwd, input.selection.preserveCwd),
-        revision: (previous?.binding.revision ?? -1) + 1,
+        previous = { repo, binding: kept }
       }
-      inDb(authority, selected.repo, db =>
-        transaction(db, () => {
-          if (previous !== undefined) {
-            const current = getBinding(db, normalized.key, previous.repo)
-            if (current === undefined || current.revision !== previous.binding.revision)
-              requireReview(CHECKOUT_CHANGED_DURING_RECOVERY)
-            if (previous.repo !== selected.repo) {
-              putBinding(
-                db,
-                { ...current, superseded: true, pendingOperationId: undefined },
-                previous.repo
-              )
+      if (input.selection !== undefined) {
+        const selected = resolveSelection(authority, input.selection)
+        validateWorkspaceIdentity(authority, selected.workspace)
+        ensureNoUnresolvedUse(authority, selected.repo, selected.workspace.id)
+        const probe = acquirePathGates(authority.paths, selected.workspace.path, 'writer')
+        releaseGates(probe)
+        const nextBinding: BindingRecord = {
+          key: normalized.key,
+          conversation: normalized.conversation,
+          taskId: selected.reservation.taskId,
+          workspaceId: selected.workspace.id,
+          cwd: selectionCwd(selected.workspace.path, input.cwd, input.selection.preserveCwd),
+          revision: (previous?.binding.revision ?? -1) + 1,
+        }
+        inDb(authority, selected.repo, db =>
+          transaction(db, () => {
+            if (previous !== undefined) {
+              const current = getBinding(db, normalized.key, previous.repo)
+              if (current === undefined || current.revision !== previous.binding.revision)
+                requireReview(CHECKOUT_CHANGED_DURING_RECOVERY)
+              if (previous.repo !== selected.repo) {
+                putBinding(
+                  db,
+                  { ...current, superseded: true, pendingOperationId: undefined },
+                  previous.repo
+                )
+              }
             }
-          }
-          putBinding(db, binding, selected.repo)
-        })
-      )
-      repoId = selected.repo
-    } else if (previous === undefined) {
-      const git = canonicalGitWorkspace(input.cwd)
-      repoId = authority.registerRepository(git)
-      const workspace = registerWorkspace(authority, repoId, git)
-      const actualCwd = realpathSync.native(resolve(input.cwd))
-      if (!isWithin(workspace.path, actualCwd))
-        invalid(`Conversation cwd is outside its Git checkout: ${input.cwd}`)
-      binding = {
-        key: normalized.key,
-        conversation: normalized.conversation,
-        workspaceId: workspace.id,
-        cwd: actualCwd,
-        revision: 0,
+            putBinding(db, nextBinding, selected.repo)
+          })
+        )
+        return { repoId: selected.repo, binding: nextBinding }
       }
-      inDb(authority, repoId, db => transaction(db, () => putBinding(db, binding, repoId)))
-    } else {
-      ;({ repo: repoId, binding } = previous)
-      const workspace = inDb(authority, repoId, db => getWorkspace(db, binding.workspaceId))
-      if (workspace === undefined) requireReview(missingCheckoutText(binding.workspaceId))
+      if (previous === undefined) {
+        const git = canonicalGitWorkspace(input.cwd)
+        const nextRepoId = authority.registerRepository(git)
+        const workspace = registerWorkspace(authority, nextRepoId, git)
+        const actualCwd = realpathSync.native(resolve(input.cwd))
+        if (!isWithin(workspace.path, actualCwd))
+          invalid(`Conversation cwd is outside its Git checkout: ${input.cwd}`)
+        const nextBinding: BindingRecord = {
+          key: normalized.key,
+          conversation: normalized.conversation,
+          workspaceId: workspace.id,
+          cwd: actualCwd,
+          revision: 0,
+        }
+        inDb(authority, nextRepoId, db =>
+          transaction(db, () => putBinding(db, nextBinding, nextRepoId))
+        )
+        return { repoId: nextRepoId, binding: nextBinding }
+      }
+      const nextRepoId = previous.repo
+      const nextBinding = previous.binding
+      const workspace = inDb(authority, nextRepoId, db => getWorkspace(db, nextBinding.workspaceId))
+      if (workspace === undefined) requireReview(missingCheckoutText(nextBinding.workspaceId))
       if (workspace.status === 'removed')
         requireReview(
           `This conversation's checkout was removed and will not be recreated: ${workspace.path}`
@@ -220,10 +224,11 @@ export const attachConversation = async (
           `This conversation's checkout is gone and will not be recreated: ${workspace.path}`
         )
       validateWorkspaceIdentity(authority, workspace)
-      inDb(authority, repoId, db => assertNoUnresolvedRelease(db, workspace.id))
-      if (lstatIfExists(binding.cwd)?.isDirectory() !== true)
-        requireReview(`The working directory is gone and will not be recreated: ${binding.cwd}`)
-    }
+      inDb(authority, nextRepoId, db => assertNoUnresolvedRelease(db, workspace.id))
+      if (lstatIfExists(nextBinding.cwd)?.isDirectory() !== true)
+        requireReview(`The working directory is gone and will not be recreated: ${nextBinding.cwd}`)
+      return { repoId: nextRepoId, binding: nextBinding }
+    })
     const state: ConversationState = {
       key: normalized.key,
       conversation: normalized.conversation,

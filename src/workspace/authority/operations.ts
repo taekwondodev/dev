@@ -54,6 +54,16 @@ export const inDb = <A>(
   git?: GitWorkspace
 ): A => authority.inDb(callback, { id: repo, ...(git === undefined ? {} : { git }) })
 
+const validateExistingWorkspace = (
+  existing: WorkspaceRecord,
+  git: GitWorkspace
+): WorkspaceRecord => {
+  if (!matchesGitWorkspace(existing, git))
+    requireReview(`Checkout path was replaced: ${existing.path}`)
+  if (existing.status !== 'ready') requireReview(unfinishedWorktreeCreationText(existing.path))
+  return existing
+}
+
 export const registerWorkspace = (
   authority: WorkspaceAuthority,
   repo: WorkspaceId,
@@ -66,20 +76,17 @@ export const registerWorkspace = (
   return inDb(
     authority,
     repo,
-    db =>
-      transaction(db, () => {
-        const existing = getWorkspaceByPath(db, git.path)
-        if (existing !== undefined) {
-          if (!matchesGitWorkspace(existing, git))
-            requireReview(`Checkout path was replaced: ${existing.path}`)
-          if (existing.status !== 'ready')
-            requireReview(unfinishedWorktreeCreationText(existing.path))
-          return existing
-        }
+    db => {
+      const existing = getWorkspaceByPath(db, git.path)
+      if (existing !== undefined) return validateExistingWorkspace(existing, git)
+      return transaction(db, () => {
+        const raced = getWorkspaceByPath(db, git.path)
+        if (raced !== undefined) return validateExistingWorkspace(raced, git)
         const fresh = makeWorkspaceRecord(repo, git, 'pre-existing')
         putWorkspace(db, fresh)
         return fresh
-      }),
+      })
+    },
     true,
     git
   )

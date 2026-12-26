@@ -15,10 +15,14 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as Effect from 'effect/Effect'
+import * as Exit from 'effect/Exit'
 import * as FileSystem from 'effect/FileSystem'
 import * as Option from 'effect/Option'
+import * as Scope from 'effect/Scope'
 import { PI_VIRTUAL_MODEL_API } from '../../src/core/pi-internals.ts'
 import { keptConversationGuidance, makeUnboundHost } from '../../src/workspace/host.ts'
+import { makeWorkspaceLifecycle } from '../../src/workspace/lifecycle.ts'
+import { executeWorkspaceTool } from '../../src/workspace/tool-execute.ts'
 import { preserveCacheAcrossWorkspaceSwitch } from '../../src/workspace/host/cache-preserving-switch.ts'
 import { HANDOFF_MESSAGE } from '../../src/workspace/model-text.ts'
 import {
@@ -35,6 +39,7 @@ import type { ExtensionAPI, ToolCallEventResult } from '@earendil-works/pi-codin
 import {
   WorkspaceError,
   type WorkspaceAttachment,
+  type WorkspaceHandoff,
   type WorkspaceLifecycle,
   type WorkspaceSelection,
 } from '../../src/workspace/domain.ts'
@@ -1647,6 +1652,181 @@ try {
         )
       } finally {
         await diagHost.close()
+      }
+    }
+  )
+
+  await claim(
+    'aborting executeWorkspaceTool during an in-flight async worktree allocation still registers requestSwitch for isolate and contended artifacts so the handoff can withdraw cleanly without wedging the attachment',
+    async () => {
+      const abortRoot = join(fixture, 'abort-allocation')
+      const repoDir = join(abortRoot, 'repo')
+      const authorityRoot = join(abortRoot, 'authority')
+      mkdirSync(repoDir, { recursive: true })
+      mkdirSync(authorityRoot, { recursive: true, mode: 0o700 })
+      const gitEnv = {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'Dev Check',
+        GIT_AUTHOR_EMAIL: 'dev-check@example.invalid',
+        GIT_COMMITTER_NAME: 'Dev Check',
+        GIT_COMMITTER_EMAIL: 'dev-check@example.invalid',
+      }
+      execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, env: gitEnv })
+      writeFileSync(join(repoDir, 'file.txt'), 'seed\n')
+      execFileSync('git', ['add', 'file.txt'], { cwd: repoDir, env: gitEnv })
+      execFileSync('git', ['commit', '-m', 'seed'], { cwd: repoDir, env: gitEnv })
+
+      const scope = Scope.makeUnsafe()
+      try {
+        const abortLifecycle = await Effect.runPromise(
+          Scope.provide(scope)(makeWorkspaceLifecycle({ root: authorityRoot }))
+        )
+        const abortSessionDir = join(abortRoot, 'sessions')
+        mkdirSync(abortSessionDir, { recursive: true })
+        const primarySession = join(abortSessionDir, 'primary.jsonl')
+        const contenderSession = join(abortSessionDir, 'contender.jsonl')
+        writeFileSync(primarySession, '')
+        writeFileSync(contenderSession, '')
+        const primary = await Effect.runPromise(
+          abortLifecycle.attach({
+            conversation: {
+              sessionId: 'abort-primary',
+              sessionFile: primarySession,
+              dataHome: abortRoot,
+            },
+            cwd: repoDir,
+          })
+        )
+        const contender = await Effect.runPromise(
+          abortLifecycle.attach({
+            conversation: {
+              sessionId: 'abort-contender',
+              sessionFile: contenderSession,
+              dataHome: abortRoot,
+            },
+            cwd: repoDir,
+          })
+        )
+        try {
+          const preAborted = new AbortController()
+          preAborted.abort()
+          let preAbortedSwitches = 0
+          await assert.rejects(
+            () =>
+              executeWorkspaceTool(
+                {
+                  lifecycle: abortLifecycle,
+                  attachment: () => primary,
+                  declinedSwitch: () => undefined,
+                  requestSwitch: () => {
+                    preAbortedSwitches += 1
+                    return 'requested'
+                  },
+                  runPromise: effect => Effect.runPromise(effect),
+                },
+                { action: 'isolate' },
+                preAborted.signal,
+                {} as Parameters<typeof executeWorkspaceTool>[3]
+              ),
+            /cancelled/
+          )
+          assert.equal(preAbortedSwitches, 0, 'pre-aborted isolate does not start allocation')
+          assert.equal(primary.admitting, true, 'pre-aborted isolate leaves attachment admitting')
+
+          const isolateController = new AbortController()
+          let isolateHandoff: WorkspaceHandoff | undefined
+          const abortingIsolateAttachment: WorkspaceAttachment = {
+            ...primary,
+            isolate: target =>
+              Effect.suspend(() => {
+                queueMicrotask(() => isolateController.abort())
+                return primary.isolate(target)
+              }),
+          }
+          await assert.rejects(
+            () =>
+              executeWorkspaceTool(
+                {
+                  lifecycle: abortLifecycle,
+                  attachment: () => abortingIsolateAttachment,
+                  declinedSwitch: () => undefined,
+                  requestSwitch: handoff => {
+                    isolateHandoff = handoff
+                    return 'requested'
+                  },
+                  runPromise: effect => Effect.runPromise(effect),
+                },
+                { action: 'isolate' },
+                isolateController.signal,
+                {} as Parameters<typeof executeWorkspaceTool>[3]
+              ),
+            /cancelled/
+          )
+          assert.ok(
+            isolateHandoff !== undefined,
+            'mid-flight isolate abort still registers requestSwitch'
+          )
+          await Effect.runPromise(
+            primary.handoff(isolateHandoff, () => Effect.succeed('cancelled'))
+          )
+          assert.equal(primary.admitting, true, 'withdrawing the isolated handoff unwedges primary')
+          const readAfterIsolate = await Effect.runPromise(
+            primary.authorize({ kind: 'read', cwd: repoDir })
+          )
+          assert.equal(readAfterIsolate.kind, 'ready')
+
+          const contenderWrite = await Effect.runPromise(
+            contender.authorize({ kind: 'write', cwd: repoDir })
+          )
+          assert.equal(contenderWrite.kind, 'ready')
+
+          const artifactsController = new AbortController()
+          let artifactsHandoff: WorkspaceHandoff | undefined
+          const abortingArtifactsAttachment: WorkspaceAttachment = {
+            ...primary,
+            authorize: operation =>
+              Effect.suspend(() => {
+                queueMicrotask(() => artifactsController.abort())
+                return primary.authorize(operation)
+              }),
+          }
+          await assert.rejects(
+            () =>
+              executeWorkspaceTool(
+                {
+                  lifecycle: abortLifecycle,
+                  attachment: () => abortingArtifactsAttachment,
+                  declinedSwitch: () => undefined,
+                  requestSwitch: handoff => {
+                    artifactsHandoff = handoff
+                    return 'requested'
+                  },
+                  runPromise: effect => Effect.runPromise(effect),
+                },
+                { action: 'artifacts' },
+                artifactsController.signal,
+                {} as Parameters<typeof executeWorkspaceTool>[3]
+              ),
+            /cancelled/
+          )
+          assert.ok(
+            artifactsHandoff !== undefined,
+            'mid-flight contended artifacts abort still registers requestSwitch'
+          )
+          await Effect.runPromise(
+            primary.handoff(artifactsHandoff, () => Effect.succeed('cancelled'))
+          )
+          assert.equal(primary.admitting, true, 'withdrawing contended artifacts handoff unwedges')
+          const readAfterArtifacts = await Effect.runPromise(
+            primary.authorize({ kind: 'read', cwd: repoDir })
+          )
+          assert.equal(readAfterArtifacts.kind, 'ready')
+        } finally {
+          await Effect.runPromise(contender.close)
+          await Effect.runPromise(primary.close)
+        }
+      } finally {
+        await Effect.runPromise(Scope.close(scope, Exit.void))
       }
     }
   )
