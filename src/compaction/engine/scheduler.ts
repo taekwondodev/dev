@@ -38,7 +38,6 @@ import {
   BACKGROUND_KEEP_RECENT_FLOOR,
   evaluateApplication,
   fingerprint,
-  inheritFiles,
   isPreparationValid,
   matchesCommit,
   sameAttempt,
@@ -56,7 +55,11 @@ import {
   type State,
   type WaitCheckState,
 } from './projection.ts'
-import { generateCompactionResult, loadCompactionInternals } from './summarize.ts'
+import {
+  generateCompactionResult,
+  generateSyncCompactionResult,
+  loadCompactionInternals,
+} from './summarize.ts'
 
 export interface CompactionEngineDeps {
   readonly api: PiApi
@@ -110,6 +113,12 @@ interface CompactionRuntime {
     readonly projection: SessionProjection
   }) => void
   readonly ensureNative: () => void
+  readonly compactSynchronously: (params: {
+    readonly active: AgentSession
+    readonly preparation: Parameters<typeof generateSyncCompactionResult>[0]['preparation']
+    readonly customInstructions: string | undefined
+    readonly signal: AbortSignal
+  }) => Promise<PiCompactionResult | undefined>
   readonly schedule: () => void
   readonly awaitAnnouncement: () => Promise<void>
   readonly onInput: () => void
@@ -377,7 +386,6 @@ export const createCompactionRuntime = ({
     }
     const preparation = native.prepareCompaction(branch, prepSettings)
     if (!preparation) return
-    inheritFiles(preparation, branch)
     lastAttempt = attempt
     const provider = active.settingsManager.getProviderRetrySettings()
     const timeout = active.settingsManager.getHttpIdleTimeoutMs()
@@ -401,6 +409,8 @@ export const createCompactionRuntime = ({
       thinkingLevel: active.thinkingLevel,
       thinkingBudgets: active.settingsManager.getThinkingBudgets(),
       sessionId: active.sessionId,
+      sessionFile: active.sessionManager.getSessionFile(),
+      activeTools: active.getActiveToolNames(),
       cacheWarmingOff: active.settingsManager.getCacheWarmingMode() === 'off',
       tokensBefore: tokens,
       contextWindow: window,
@@ -440,6 +450,36 @@ export const createCompactionRuntime = ({
     if (runtime.state.phase === 'suspended') runtime.state = { phase: 'dormant' }
   }
 
+  const compactSynchronously: CompactionRuntime['compactSynchronously'] = async ({
+    active,
+    preparation,
+    customInstructions,
+    signal,
+  }) => {
+    let native = loadedNative
+    if (native === undefined) {
+      const loaded = await Effect.runPromiseWith(services)(
+        loadCompactionInternals(packageRoot, loadedPiAi).pipe(Effect.option)
+      )
+      if (loaded._tag === 'None') return undefined
+      ;({ native } = loaded.value)
+      loadedNative = native
+      if (loaded.value.piAi !== undefined) loadedPiAi = loaded.value.piAi
+    }
+    const controller = new AbortController()
+    return Effect.runPromiseWith(services)(
+      generateSyncCompactionResult({
+        active,
+        preparation,
+        customInstructions,
+        signal,
+        controller,
+        loadedNative: native,
+        loadedPiAi,
+      })
+    )
+  }
+
   const runtime: CompactionRuntime = {
     state: { phase: initialPhase },
     lastWaitCheck: undefined,
@@ -459,6 +499,7 @@ export const createCompactionRuntime = ({
     evaluate,
     applyIdle,
     ensureNative,
+    compactSynchronously,
     schedule,
     awaitAnnouncement,
     onInput,

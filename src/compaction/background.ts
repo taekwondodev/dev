@@ -6,6 +6,7 @@ import type {
   AgentSession,
   AgentSessionRuntime,
   ExtensionFactory,
+  SessionBeforeCompactResult,
   SessionEntry,
 } from '@earendil-works/pi-coding-agent'
 import type { Api, Model as PiModel } from '@earendil-works/pi-ai'
@@ -316,14 +317,22 @@ export const createBackgroundCompaction = Effect.fnUntraced(function* (
     if (fencedRunners.has(runner)) return
     fencedRunners.add(runner)
     const emitEvent = runner.emit.bind(runner)
-    runner.emit = event => {
+    runner.emit = (async event => {
       if (event.type === 'session_shutdown')
         invalidate(
           event.reason === 'reload' ? 'suspended' : 'closed',
           event.reason === 'reload' ? 'reload' : 'shutdown'
         )
-      return emitEvent(event)
-    }
+      const result = await emitEvent(event)
+      if (event.type === 'session_before_compact' && !event.signal.aborted) {
+        const compactResult = result as SessionBeforeCompactResult | undefined
+        if (compactResult === undefined || (!compactResult.cancel && !compactResult.compaction)) {
+          const loaded = await ensureEngine()
+          return loaded.compactSynchronously(event)
+        }
+      }
+      return result
+    }) as typeof runner.emit
     const emit = runner.emitBoundary.bind(runner)
     runner.emitBoundary = (event, buildContext) =>
       engine === undefined

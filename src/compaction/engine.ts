@@ -10,10 +10,11 @@ import type {
   SessionBeforeCompactEvent,
   SessionCompactEvent,
 } from '@earendil-works/pi-coding-agent'
+import { errorText, redactSecrets } from '../core/error-text.ts'
+import { PiError } from '../core/pi-runtime.ts'
 import { NativeSpanId, type DiscardReason } from './observation.ts'
 import type { DormantPhase } from './background.ts'
 import {
-  inheritFiles,
   latestAssistantStopReason,
   matchesCommit,
   updateActivity,
@@ -33,6 +34,21 @@ export interface CompactionEngine {
           readonly summary: string
           readonly firstKeptEntryId: string
           readonly tokensBefore: number
+          readonly details?: unknown
+        }
+      }
+    | undefined
+  >
+  readonly compactSynchronously: (event: SessionBeforeCompactEvent) => Promise<
+    | {
+        readonly cancel: true
+      }
+    | {
+        readonly compaction: {
+          readonly summary: string
+          readonly firstKeptEntryId: string
+          readonly tokensBefore: number
+          readonly usage?: unknown
           readonly details?: unknown
         }
       }
@@ -174,7 +190,6 @@ export const createCompactionEngine = (deps: CompactionEngineDeps): CompactionEn
     schedule: runtime.schedule,
     onInput: runtime.onInput,
     onSessionBeforeCompact: async event => {
-      inheritFiles(event.preparation, event.branchEntries)
       if (event.reason !== 'threshold') {
         runtime.invalidate(event.reason === 'manual' ? 'suspended' : 'dormant', 'superseded')
         return
@@ -259,6 +274,35 @@ export const createCompactionEngine = (deps: CompactionEngineDeps): CompactionEn
       } finally {
         event.signal.removeEventListener('abort', onAbort)
         if (runtime.handoffJob === job) runtime.handoffJob = undefined
+      }
+    },
+    compactSynchronously: async event => {
+      const active = getSession()
+      if (!active) return
+      if (event.signal.aborted) return { cancel: true }
+      try {
+        const result = await runtime.compactSynchronously({
+          active,
+          preparation: event.preparation,
+          customInstructions: event.customInstructions,
+          signal: event.signal,
+        })
+        if (event.signal.aborted) return { cancel: true }
+        if (result === undefined) return
+        return {
+          compaction: {
+            summary: result.summary,
+            firstKeptEntryId: result.firstKeptEntryId,
+            tokensBefore: event.preparation.tokensBefore,
+            usage: result.usage,
+            details: result.details,
+          },
+        }
+      } catch (error) {
+        if (event.signal.aborted) return { cancel: true }
+        if (error instanceof PiError && error.cause !== undefined)
+          throw new Error(redactSecrets(errorText(error.cause)), { cause: error })
+        throw error
       }
     },
     onSessionCompact: event => {

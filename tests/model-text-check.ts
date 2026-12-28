@@ -7,6 +7,7 @@ import {
 } from '../src/launcher/codemode-output-limit.ts'
 import { createDevEditToolDefinition } from '../src/core/edit-tool.ts'
 import { createDevReadToolDefinition } from '../src/core/read-tool.ts'
+import { formatCompactionArchive } from '../src/compaction/index.ts'
 import { loadPi } from '../src/core/pi-runtime.ts'
 import { childBrief, createReviewGitTool } from '../src/work/pi-child.ts'
 import {
@@ -244,6 +245,10 @@ const surfaces: Record<string, readonly string[]> = {
     blockedByMismatch('Checkout changed'),
     switchNotRequested('busy'),
     notDoneWhileBlocked('unresolved', 'nothing ran'),
+  ],
+  'compaction archive notices': [
+    formatCompactionArchive('/tmp/session.jsonl', ['bash', 'read']),
+    formatCompactionArchive('/tmp/session.jsonl', ['grep', 'read']),
   ],
   'inspected run record keys': recordKeys(
     outwardRecord(

@@ -1,7 +1,5 @@
 import { createHash } from 'node:crypto'
 import type * as Deferred from 'effect/Deferred'
-import * as Option from 'effect/Option'
-import * as Schema from 'effect/Schema'
 import type {
   AgentSession,
   BoundaryState,
@@ -30,12 +28,6 @@ const entryDigests = new WeakMap<
   }
 >()
 
-const FileLists = Schema.Struct({
-  readFiles: Schema.Array(Schema.String),
-  modifiedFiles: Schema.Array(Schema.String),
-})
-const decodeFileLists = Schema.decodeUnknownOption(FileLists)
-
 export type Stream = AgentSession['agent']['streamFunction']
 export type Model = PiModel<Api>
 
@@ -57,6 +49,8 @@ export interface Preparation {
   readonly thinkingLevel: AgentSession['thinkingLevel']
   readonly thinkingBudgets: ReturnType<AgentSession['settingsManager']['getThinkingBudgets']>
   readonly sessionId: string
+  readonly sessionFile: string | undefined
+  readonly activeTools: readonly string[]
   readonly cacheWarmingOff: boolean
   readonly tokensBefore: number
   readonly contextWindow: number
@@ -129,18 +123,6 @@ export const shallowPreparation = (
   },
   settings: { ...preparation.settings },
 })
-
-export const inheritFiles = (
-  preparation: PiCompactionPreparation,
-  branch: readonly SessionEntry[]
-): void => {
-  const previous = branch.findLast(entry => entry.type === 'compaction')
-  if (!previous?.fromHook) return
-  const files = decodeFileLists(previous.details)
-  if (Option.isNone(files)) return
-  for (const file of files.value.readFiles) preparation.fileOps.read.add(file)
-  for (const file of files.value.modifiedFiles) preparation.fileOps.edited.add(file)
-}
 
 export const sameAttempt = (
   previous: AttemptSignature | undefined,

@@ -145,6 +145,8 @@ const open = async (
       readonly cacheWrite: number
     }
     readonly extraTool?: boolean
+    readonly persistedSession?: boolean
+    readonly activeTools?: readonly string[]
     readonly packageRoot?: string
     readonly interactive?: boolean
     readonly captureTerminal?: boolean
@@ -255,7 +257,9 @@ const open = async (
   if (options.usingOAuth) {
     offline.modelRuntime.isUsingOAuth = providerId => providerId === offline.model.provider
   }
-  const manager = pi.SessionManager.inMemory(fixture)
+  const manager = options.persistedSession
+    ? pi.SessionManager.create(fixture, join(fixture, `sessions-${sequence}`))
+    : pi.SessionManager.inMemory(fixture)
   const oldId = manager.appendMessage({
     role: 'user',
     content: 'OLD-PREFIX '.repeat(300),
@@ -369,7 +373,11 @@ const open = async (
     sessionManager: manager,
     model: offline.model,
     thinkingLevel: options.thinkingLevel,
-    tools: [...(options.tool ? ['probe_tool'] : []), ...(options.extraTool ? ['extra_tool'] : [])],
+    tools: [
+      ...(options.activeTools ?? []),
+      ...(options.tool ? ['probe_tool'] : []),
+      ...(options.extraTool ? ['extra_tool'] : []),
+    ],
   })
   bound = session
   session.subscribe(event => {
@@ -888,6 +896,8 @@ try {
             assert.ok(textOf(native.context).includes('PRESERVE-THIS-INSTRUCTION'))
             assert.equal(pending?.options?.signal?.aborted, true)
           }
+          assert.ok(!textOf(native.context).includes('PRESERVE all existing information'))
+          assert.ok(textOf(native.context).includes('hard cap 1,600 tokens'))
           native.finish(10, 2, 'NATIVE-FALLBACK')
           await operation
           const span = rig.observations().find(event => event.kind === 'native-ended')
@@ -907,7 +917,7 @@ try {
           )
           assert.deepEqual(
             rig.announcements.map(event => [event.reason, event.fromExtension, event.entryId]),
-            [[manual ? 'manual' : 'threshold', false, rig.compactions()[0]?.id]]
+            [[manual ? 'manual' : 'threshold', true, rig.compactions()[0]?.id]]
           )
         } finally {
           await rig.close()
@@ -945,7 +955,7 @@ try {
         assert.ok(rig.compactions()[0]?.summary.includes('OVERFLOW-RECOVERY'))
         assert.deepEqual(
           rig.announcements.map(event => [event.reason, event.fromExtension]),
-          [['overflow', false]]
+          [['overflow', true]]
         )
         assert.equal(rig.ordinary.length, 3)
         assert.equal(
@@ -1116,7 +1126,7 @@ try {
   )
 
   await claim(
-    'background then native compaction preserve cumulative file lists across extension-origin summaries',
+    'subsequent compactions do not inherit prior file lists and cap current-segment read and modified files',
     async () => {
       const rig = await open({ files: true })
       try {
@@ -1132,23 +1142,74 @@ try {
         background.finish()
         const first = await rig.applied()
         assert.deepEqual(first.details, { readFiles: ['tracked.ts'], modifiedFiles: [] })
+        const readCalls = Array.from({ length: 17 }, (_, index) => ({
+          type: 'toolCall' as const,
+          id: `r-${index}`,
+          name: 'read',
+          arguments: { path: `src/r-${String(index).padStart(2, '0')}.ts` },
+        }))
+        const editCalls = Array.from({ length: 28 }, (_, index) => ({
+          type: 'toolCall' as const,
+          id: `e-${index}`,
+          name: 'edit',
+          arguments: { path: `src/e-${String(index).padStart(2, '0')}.ts` },
+        }))
+        rig.manager.appendMessage({
+          role: 'assistant',
+          content: [...readCalls, ...editCalls],
+          api: 'openai-completions',
+          provider: 'test',
+          model: 'test',
+          usage: {
+            input: 10,
+            output: 2,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 12,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          },
+          stopReason: 'toolUse',
+          timestamp: Date.now(),
+        })
+        for (const call of [...readCalls, ...editCalls]) {
+          rig.manager.appendMessage({
+            role: 'toolResult',
+            toolCallId: call.id,
+            toolName: call.name,
+            content: [{ type: 'text', text: 'ok' }],
+            isError: false,
+            timestamp: Date.now(),
+          })
+        }
         rig.manager.appendMessage({ role: 'user', content: recent, timestamp: Date.now() })
         rig.session.refreshContext()
-        const native = rig.session.compact()
+        const manual = rig.session.compact()
         const request = await rig.summary(1)
-        request.finish()
+        assert.ok(textOf(request.context).includes('MUST NOT grow monotonically'))
+        assert.ok(!textOf(request.context).includes('PRESERVE all existing information'))
+        request.finish(10, 2, 'SECOND-SUMMARY')
         const split = await waitFor(
-          'native summary completion or split turn',
+          'second summary completion or split turn',
           () => rig.summaries[2] ?? (rig.compactions().length >= 2 ? null : undefined),
           { intervalMs: 5 }
         )
-        split?.finish()
-        await native
-        assert.deepEqual(rig.compactions().at(-1)?.details, {
-          readFiles: ['tracked.ts'],
-          modifiedFiles: [],
-        })
-        assert.ok(rig.compactions().at(-1)?.summary.includes('tracked.ts'))
+        split?.finish(10, 2, 'SPLIT-TAIL')
+        await manual
+        const second = rig.compactions().at(-1)
+        assert.ok(second)
+        const details = second.details as {
+          readonly readFiles: readonly string[]
+          readonly modifiedFiles: readonly string[]
+        }
+        assert.equal(details.readFiles.length, 15)
+        assert.equal(details.modifiedFiles.length, 25)
+        assert.ok(!details.readFiles.includes('tracked.ts'))
+        assert.ok(!second.summary.includes('tracked.ts'))
+        const readBlock = second.summary.match(/<read-files>([\s\S]*?)<\/read-files>/)?.[1] ?? ''
+        const modBlock =
+          second.summary.match(/<modified-files>([\s\S]*?)<\/modified-files>/)?.[1] ?? ''
+        assert.ok(readBlock.includes('... (+2 more)'))
+        assert.ok(modBlock.includes('... (+3 more)'))
       } finally {
         await rig.close()
       }
@@ -1385,7 +1446,10 @@ try {
         const rig = await open({ tokens: 100 })
         try {
           await rig.start()
-          const operation = assert.rejects(rig.session.compact())
+          const operation = assert.rejects(
+            rig.session.compact(),
+            aborted ? /Compaction cancelled/ : /PRIVATE-NATIVE-FAILURE/
+          )
           const summary = await rig.summary()
           if (aborted) rig.session.abortCompaction()
           summary.finish(0, 0, '', 'PRIVATE-NATIVE-FAILURE')
@@ -2659,6 +2723,228 @@ try {
         assert.ok(applied.summary.includes('TIGHTER-OVERRIDE-SUMMARY'))
       } finally {
         await tighter.close()
+      }
+    }
+  )
+
+  await claim(
+    'persisted sessions append tool-aware compaction-archive pointers and deduplicate echoed blocks across iterative compactions',
+    async () => {
+      const withBash = await open({
+        persistedSession: true,
+        activeTools: ['read', 'bash', 'edit', 'write'],
+      })
+      try {
+        const sessionFile = withBash.manager.getSessionFile()
+        assert.ok(sessionFile)
+        await withBash.start()
+        const firstReq = await withBash.summary(0)
+        assert.ok(textOf(firstReq.context).includes('hard cap 1,600 tokens'))
+        firstReq.finish(
+          10,
+          2,
+          `FIRST-BODY\n\n<compaction-archive>\nDUPLICATE-ECHO\n</compaction-archive>`
+        )
+        await withBash.ready()
+        withBash.tokens(116000)
+        await withBash.session.prompt('cross threshold with persisted bash session')
+        const first = await withBash.applied()
+        assert.equal(first.summary.match(/<compaction-archive>/g)?.length, 1)
+        assert.ok(!first.summary.includes('DUPLICATE-ECHO'))
+        assert.ok(first.summary.includes(sessionFile))
+        assert.ok(first.summary.includes('rg -n --max-columns 250'))
+
+        withBash.manager.appendMessage({
+          role: 'user',
+          content: `SECOND-TURN-PREFIX ${'S'.repeat(800)}`,
+          timestamp: Date.now(),
+        })
+        withBash.manager.appendMessage({ role: 'user', content: recent, timestamp: Date.now() })
+        withBash.session.refreshContext()
+        const manual = withBash.session.compact()
+        const secondReq = await withBash.summary(1)
+        assert.ok(!textOf(secondReq.context).includes('DUPLICATE-ECHO'))
+        assert.ok(!textOf(secondReq.context).includes(sessionFile))
+        assert.ok(textOf(secondReq.context).includes('MUST NOT grow monotonically'))
+        secondReq.finish(
+          10,
+          2,
+          `SECOND-BODY\n\n<compaction-archive>\nECHO-AGAIN\n</compaction-archive>`
+        )
+        const split = await waitFor(
+          'persisted manual split or completion',
+          () => withBash.summaries[2] ?? (withBash.compactions().length >= 2 ? null : undefined),
+          { intervalMs: 5 }
+        )
+        split?.finish(10, 2, 'SECOND-SPLIT')
+        await manual
+        const second = withBash.compactions().at(-1)
+        assert.ok(second)
+        assert.equal(second.summary.match(/<compaction-archive>/g)?.length, 1)
+        assert.ok(!second.summary.includes('ECHO-AGAIN'))
+        assert.ok(second.summary.includes(sessionFile))
+      } finally {
+        await withBash.close()
+      }
+
+      const readOnly = await open({
+        persistedSession: true,
+        activeTools: ['read', 'grep'],
+      })
+      try {
+        const sessionFile = readOnly.manager.getSessionFile()
+        assert.ok(sessionFile)
+        await readOnly.start()
+        const req = await readOnly.summary(0)
+        req.finish(10, 2, 'READONLY-SUMMARY')
+        await readOnly.ready()
+        readOnly.tokens(116000)
+        await readOnly.session.prompt('cross threshold read-only')
+        const applied = await readOnly.applied()
+        assert.equal(applied.summary.match(/<compaction-archive>/g)?.length, 1)
+        assert.ok(applied.summary.includes(sessionFile))
+        assert.ok(applied.summary.includes('Use `grep` on this file'))
+        assert.ok(!applied.summary.includes('python3'))
+      } finally {
+        await readOnly.close()
+      }
+
+      const noSearchTools = await open({
+        persistedSession: true,
+        activeTools: ['read'],
+      })
+      try {
+        await noSearchTools.start()
+        const req = await noSearchTools.summary(0)
+        req.finish(10, 2, 'NO-SEARCH-SUMMARY')
+        await noSearchTools.ready()
+        noSearchTools.tokens(116000)
+        await noSearchTools.session.prompt('cross threshold without bash or grep')
+        const applied = await noSearchTools.applied()
+        assert.ok(!applied.summary.includes('<compaction-archive>'))
+      } finally {
+        await noSearchTools.close()
+      }
+    }
+  )
+
+  await claim(
+    'synchronous compaction still intercepts when another session_before_compact handler returns empty object, and post-compaction split-turn strips prior file trailers',
+    async () => {
+      const emptyHandler = await open({
+        tokens: 100,
+        extensions: [
+          api => {
+            api.on('session_before_compact', () => ({}))
+          },
+        ],
+      })
+      try {
+        await emptyHandler.start()
+        const op = emptyHandler.session.compact('KEEP-FOCUS')
+        const req = await emptyHandler.summary(0)
+        assert.ok(textOf(req.context).includes('hard cap 1,600 tokens'))
+        assert.ok(!textOf(req.context).includes('PRESERVE all existing information'))
+        assert.ok(textOf(req.context).includes('KEEP-FOCUS'))
+        req.finish(10, 2, 'BOUNDED-AFTER-EMPTY-HANDLER')
+        await op
+        assert.ok(emptyHandler.compactions()[0]?.summary.includes('BOUNDED-AFTER-EMPTY-HANDLER'))
+      } finally {
+        await emptyHandler.close()
+      }
+
+      const splitAfter = await open({
+        files: true,
+        tokens: 100,
+        keepRecentTokens: 64,
+        persistedSession: true,
+        activeTools: ['read', 'bash'],
+      })
+      try {
+        const sessionFile = splitAfter.manager.getSessionFile()
+        assert.ok(sessionFile)
+        splitAfter.manager.appendMessage({
+          role: 'user',
+          content: 'SINGLE-POST-COMPACT-SPLIT '.repeat(40),
+          timestamp: Date.now(),
+        })
+        splitAfter.session.refreshContext()
+        const firstOp = splitAfter.session.compact()
+        const firstReq = await splitAfter.summary(0)
+        firstReq.finish(10, 2, 'FIRST-COMPACTION-BODY')
+        await firstOp
+        const first = splitAfter.compactions()[0]
+        assert.ok(first)
+        assert.ok(first.summary.includes('<read-files>\ntracked.ts\n</read-files>'))
+        assert.equal(first.summary.match(/<compaction-archive>/g)?.length, 1)
+
+        splitAfter.manager.appendMessage({
+          role: 'assistant',
+          content: [
+            {
+              type: 'toolCall',
+              id: 'split-after-tool',
+              name: 'read',
+              arguments: { path: 'src/new-split.ts' },
+            },
+          ],
+          api: 'openai-completions',
+          provider: 'test',
+          model: 'test',
+          usage: {
+            input: 10,
+            output: 2,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 12,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          },
+          stopReason: 'toolUse',
+          timestamp: Date.now(),
+        })
+        splitAfter.manager.appendMessage({
+          role: 'toolResult',
+          toolCallId: 'split-after-tool',
+          toolName: 'read',
+          content: [{ type: 'text', text: 'new split content' }],
+          isError: false,
+          timestamp: Date.now(),
+        })
+        splitAfter.manager.appendMessage({
+          role: 'assistant',
+          content: [{ type: 'text', text: 'SPLIT-AFTER-RECENT '.repeat(60) }],
+          api: 'openai-completions',
+          provider: 'test',
+          model: 'test',
+          usage: {
+            input: 20,
+            output: 4,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 24,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          },
+          stopReason: 'stop',
+          timestamp: Date.now(),
+        })
+        splitAfter.session.refreshContext()
+        const manual = splitAfter.session.compact()
+        const turnPrefixReq = await splitAfter.summary(1)
+        assert.ok(textOf(turnPrefixReq.context).includes('Original Request'))
+        turnPrefixReq.finish(10, 2, 'POST-COMPACT-TURN-PREFIX')
+        await manual
+        assert.equal(splitAfter.summaries.length, 2)
+        const second = splitAfter.compactions().at(-1)
+        assert.ok(second)
+        assert.ok(second.summary.includes('FIRST-COMPACTION-BODY'))
+        assert.ok(second.summary.includes('POST-COMPACT-TURN-PREFIX'))
+        assert.ok(!second.summary.includes('tracked.ts'))
+        assert.ok(second.summary.includes('<read-files>\nsrc/new-split.ts\n</read-files>'))
+        assert.equal(second.summary.match(/<read-files>/g)?.length, 1)
+        assert.equal(second.summary.match(/<compaction-archive>/g)?.length, 1)
+        assert.ok(second.summary.includes(sessionFile))
+      } finally {
+        await splitAfter.close()
       }
     }
   )
