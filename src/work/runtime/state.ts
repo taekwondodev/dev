@@ -51,7 +51,7 @@ export interface DeliveryScope {
 }
 
 export interface WorkRuntimeHydration {
-  readonly pi: Pi.ExtensionAPI | undefined
+  readonly events: () => Pi.ExtensionAPI['events'] | undefined
   readonly session: WorkSession | undefined
   readonly context: Pi.ExtensionContext | undefined
   readonly batchStart: number | undefined
@@ -162,7 +162,6 @@ export const makeRuntimeState = (
   hydrated: WorkRuntimeHydration
 ): RuntimeState => {
   const { dataHome, isWorkspaceParked, onReactivationChange, now } = options
-  const events: Pi.ExtensionAPI['events'] | undefined = hydrated.pi?.events
   const pending = new Map<AttemptId, PendingOutcome>()
   const quietLedger = makeQuietLedger()
 
@@ -283,7 +282,7 @@ export const makeRuntimeState = (
       state.sessionOwner?._tag === 'active' ? state.sessionOwner.service.viewState() : undefined,
     reactivationSuspended: () => state.reactivation === 'suspended',
     emit: nextView => {
-      events?.emit(WORK_VIEW_EVENT, nextView)
+      hydrated.events()?.emit(WORK_VIEW_EVENT, nextView)
     },
     onError: notifyError,
   })

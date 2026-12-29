@@ -137,7 +137,7 @@ export const createWorkExtension = (options: WorkExtensionOptions): WorkExtensio
     if (runtime !== undefined) return Promise.resolve(runtime)
     runtimePromise ??= import('./runtime.ts').then(({ createWorkRuntime }) => {
       const created = createWorkRuntime(options, {
-        pi: piApi,
+        events: () => piApi?.events,
         session,
         context,
         batchStart,

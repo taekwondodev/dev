@@ -1240,6 +1240,28 @@ return JSON.stringify({
     assert.deepEqual(lead.views.at(-1), emptyWorkView(sessionId))
     assert.deepEqual(lead.handlerErrors, [])
   })
+  await claim('reloading extensions publishes the work view through the reloaded API', () =>
+    withLead({}, async lead => {
+      const held = gate()
+      const { run, next, started } = await launch(lead, 0, [held.command])
+      assert.ok(started[0])
+      next.reply(text('launched'))
+      await run
+      await lead.idle()
+      const sessionId = lead.manager.getSessionId()
+      const before = lead.views.length
+      await lead.session.reload()
+      assert.deepEqual(lead.views[before], emptyWorkView(sessionId))
+      const reloaded = await lead.view(
+        'a view from the reloaded runtime',
+        view => view.sessionId === sessionId,
+        before + 1
+      )
+      assert.equal(reloaded.commands.running, 0)
+      held.open()
+      assert.deepEqual(lead.handlerErrors, [])
+    })
+  )
 
   await claim(
     'closing work extension while session_start is hydrating does not resurrect a closed runtime',
