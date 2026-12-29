@@ -15,6 +15,7 @@ import {
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { stripVTControlCharacters } from 'node:util'
 import { DatabaseSync } from 'node:sqlite'
 import { brotliCompressSync, gzipSync } from 'node:zlib'
 import * as Cause from 'effect/Cause'
@@ -50,6 +51,8 @@ import {
 import { sliceDocument } from '../../src/web/documents.ts'
 import { extractMarkdown, extractText, type Extracted } from '../../src/web/extract.ts'
 import { createWebExtension, toResult, toText } from '../../src/web/extension.ts'
+import { loadPiPickerModules } from '../../src/core/pi-internals.ts'
+import { resolvePiPackage } from '../../src/core/pi-runtime.ts'
 
 const fixture = realpathSync(mkdtempSync(join(tmpdir(), 'dev-web-read-')))
 const dataHome = join(fixture, 'data')
@@ -1518,8 +1521,14 @@ try {
       const store = makeAuthenticatedHostStore(policyHome)
       assert.equal(store.approvedTargetFor(new URL('https://x.com/')), undefined)
 
+      const { root: piRoot } = await Effect.runPromise(resolvePiPackage)
+      ;(await loadPiPickerModules(piRoot)).theme.initTheme(undefined)
+      const ENTER = '\r'
+      const DOWN = '\x1b[B'
+      const ESCAPE = '\x1b'
       let prompts = 0
-      let nextChoice: string | undefined = 'Deny'
+      let nextKeys: readonly string[] = [ESCAPE]
+      let shown = ''
       let renderedAuth = 0
       const stubReader = await Effect.runPromise(
         Scope.provide(readerScope)(
@@ -1555,23 +1564,39 @@ try {
             ) => Promise<{ isError?: boolean; content: readonly { text: string }[] }>
           }
         | undefined
-      createWebExtension(stubReader, { dataHome: policyHome }).factory({
+      createWebExtension(stubReader, { dataHome: policyHome, packageRoot: piRoot }).factory({
         registerTool: (tool: unknown) => {
           registered = tool as typeof registered
         },
         on: () => {},
       } as never)
       assert.ok(registered !== undefined)
+      interface Prompt {
+        render: (width: number) => string[]
+        handleInput: (data: string) => void
+      }
       const uiCtx = {
         hasUI: true,
+        mode: 'tui',
         ui: {
-          select: async () => {
-            prompts += 1
-            return nextChoice
-          },
+          custom: (
+            factory: (
+              screen: unknown,
+              theme: unknown,
+              keybindings: unknown,
+              done: (choice: unknown) => void
+            ) => Prompt
+          ) =>
+            new Promise(resolve => {
+              prompts += 1
+              const prompt = factory({ requestRender: () => {} }, undefined, undefined, resolve)
+              shown = stripVTControlCharacters(prompt.render(120).join('\n'))
+              for (const key of nextKeys) prompt.handleInput(key)
+            }),
         },
       }
-      const noUiCtx = { hasUI: false, ui: { select: async () => 'Allow once' } }
+      const noUiCtx = { hasUI: false, mode: 'tui', ui: uiCtx.ui }
+      const rpcCtx = { hasUI: true, mode: 'rpc', ui: uiCtx.ui }
 
       const noUiRes = await registered.execute(
         'call-no-ui',
@@ -1582,8 +1607,18 @@ try {
       )
       assert.equal(noUiRes.isError, true)
       assert.match(noUiRes.content[0]?.text ?? '', /requires interactive approval/)
+      const rpcRes = await registered.execute(
+        'call-rpc',
+        { url: 'https://x.com/user/status/1', render: 'authenticated' },
+        undefined,
+        undefined,
+        rpcCtx
+      )
+      assert.equal(rpcRes.isError, true)
+      assert.match(rpcRes.content[0]?.text ?? '', /requires interactive approval/)
+      assert.equal(prompts, 0)
 
-      nextChoice = 'Deny'
+      nextKeys = [ESCAPE]
       const deniedRes = await registered.execute(
         'call-deny',
         { url: 'https://x.com/user/status/1', render: 'authenticated' },
@@ -1592,21 +1627,23 @@ try {
         uiCtx
       )
       assert.equal(deniedRes.isError, true)
+      assert.match(deniedRes.content[0]?.text ?? '', /refused for x\.com/)
       assert.equal(prompts, 1)
-
-      nextChoice = 'Allow once'
-      const onceRes = await registered.execute(
-        'call-once',
-        { url: 'https://x.com/user/status/1', render: 'authenticated' },
-        undefined,
-        undefined,
-        uiCtx
+      assert.equal(renderedAuth, 0)
+      assert.deepEqual(
+        shown.split('\n').map(line => line.trimEnd()),
+        [
+          '\u{f0ac} x.com wants your signed-in Chrome profile',
+          '  https://x.com/user/status/1',
+          '',
+          '→ Allow this session  ask again next session',
+          '  Always allow x.com  saved until you reset approvals',
+          '',
+          '↑↓ select  enter allow  esc deny',
+        ]
       )
-      assert.equal(onceRes.isError, undefined)
-      assert.equal(prompts, 2)
-      assert.equal(renderedAuth, 1)
 
-      nextChoice = 'Allow x.com for this session'
+      nextKeys = [ENTER]
       const sessRes = await registered.execute(
         'call-sess',
         { url: 'https://x.com/user/status/2', render: 'authenticated' },
@@ -1615,7 +1652,8 @@ try {
         uiCtx
       )
       assert.equal(sessRes.isError, undefined)
-      assert.equal(prompts, 3)
+      assert.equal(prompts, 2)
+      assert.equal(renderedAuth, 1)
 
       const sessReused = await registered.execute(
         'call-sess-2',
@@ -1625,9 +1663,9 @@ try {
         uiCtx
       )
       assert.equal(sessReused.isError, undefined)
-      assert.equal(prompts, 3, 'session approval reuses exact scheme+host without re-prompting')
+      assert.equal(prompts, 2, 'session approval reuses exact scheme+host without re-prompting')
 
-      nextChoice = 'Deny'
+      nextKeys = [ESCAPE]
       const httpDowngrade = await registered.execute(
         'call-downgrade',
         { url: 'http://x.com/user/status/3', render: 'authenticated' },
@@ -1636,9 +1674,9 @@ try {
         uiCtx
       )
       assert.equal(httpDowngrade.isError, true, 'https approval does not authorize http downgrade')
-      assert.equal(prompts, 4)
+      assert.equal(prompts, 3)
 
-      nextChoice = 'Always allow example.org'
+      nextKeys = [DOWN, ENTER]
       const alwaysRes = await registered.execute(
         'call-always',
         { url: 'https://example.org/private', render: 'authenticated' },
@@ -1647,7 +1685,7 @@ try {
         uiCtx
       )
       assert.equal(alwaysRes.isError, undefined)
-      assert.equal(prompts, 5)
+      assert.equal(prompts, 4)
       assert.equal(lstatSync(store.filePath).mode & 0o777, 0o600)
       assert.equal(lstatSync(join(policyHome, 'browser')).mode & 0o777, 0o700)
       assert.deepEqual(JSON.parse(readFileSync(store.filePath, 'utf8')), {

@@ -571,7 +571,7 @@ const createRuntime = Effect.fnUntraced(function* (
     hostExtension,
     {
       name: sessionModules.WEB_EXTENSION,
-      factory: sessionModules.createWebExtension(webReader, { dataHome }).factory,
+      factory: sessionModules.createWebExtension(webReader, { dataHome, packageRoot }).factory,
     },
     {
       name: sessionModules.CODEMODE_EXTENSION,

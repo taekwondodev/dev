@@ -3,15 +3,15 @@ import type {
   ExtensionContext,
   ToolDefinition,
 } from '@earendil-works/pi-coding-agent'
+import type * as PiTui from '@earendil-works/pi-tui'
 import * as Effect from 'effect/Effect'
 import type * as JsonSchema from 'effect/JsonSchema'
 import * as Schema from 'effect/Schema'
 import { READ_URL_TOOL } from '../core/integrated-tools.ts'
-import {
-  canonicalAuthTarget,
-  makeAuthenticatedHostStore,
-  type AuthenticatedHostStore,
-} from './authenticated-hosts.ts'
+import { errorText } from '../core/error-text.ts'
+import { loadPiPickerModules, type PiPickerModules } from '../core/pi-internals.ts'
+import { menuHeader, menuHints, menuList } from '../core/menu.ts'
+import { makeAuthenticatedHostStore, type AuthenticatedHostStore } from './authenticated-hosts.ts'
 import { normalizedHost } from './network.ts'
 import {
   DocumentLink,
@@ -204,65 +204,118 @@ export const READ_URL_DESCRIPTION =
   'Read a web page and return text with sources. Tries HTTP/Markdown first and escalates to a clean unauthenticated Chrome when needed; pass render: "browser" for JS apps in clean Chrome, or render: "authenticated" in the main conversation for login walls such as X (prompts once for unapproved hosts). Pass continuation to read more saved text in this conversation without refetching. Public http(s) only; localhost, private addresses, URLs with credentials and unsafe redirects are blocked.'
 
 export interface WebExtensionOptions {
-  readonly dataHome?: string
-  readonly authenticatedHosts?: AuthenticatedHostStore
+  readonly dataHome: string
+  readonly packageRoot: string
 }
 
+const GLOBE_ICON = '\u{f0ac}'
+const ALLOW_SESSION = 'session'
+const ALLOW_ALWAYS = 'always'
+
+const approvalPrompt =
+  (modules: PiPickerModules, host: string, href: string) =>
+  (
+    screen: PiTui.TUI,
+    _theme: unknown,
+    _keybindings: unknown,
+    done: (choice: string | undefined) => void
+  ): PiTui.Component => {
+    const { tui } = modules
+    const { theme } = modules.theme
+    const muted = (text: string) => theme.fg('muted', text)
+    const items: PiTui.SelectItem[] = [
+      {
+        value: ALLOW_SESSION,
+        label: 'Allow this session',
+        description: muted('ask again next session'),
+      },
+      {
+        value: ALLOW_ALWAYS,
+        label: `Always allow ${host}`,
+        description: muted('saved until you reset approvals'),
+      },
+    ]
+    const list = menuList(modules, items, items.length)
+    list.onSelect = item => done(item.value)
+    list.onCancel = () => done(undefined)
+    const root = new tui.Container()
+    root.children = [
+      menuHeader(modules, GLOBE_ICON, host, ' wants your signed-in Chrome profile'),
+      new tui.TruncatedText(theme.fg('dim', `  ${href}`), 0, 0),
+      new tui.Spacer(1),
+      list,
+      new tui.Spacer(1),
+      menuHints(modules, [
+        ['↑↓', 'select'],
+        ['enter', 'allow'],
+        ['esc', 'deny'],
+      ]),
+    ]
+    return {
+      render: width => root.render(width),
+      invalidate: () => root.invalidate(),
+      handleInput: data => {
+        list.handleInput(data)
+        screen.requestRender()
+      },
+    }
+  }
+
 const makePromptAuthorizer =
-  (store: AuthenticatedHostStore, context: ExtensionContext): AuthorizeAuthenticatedRead =>
+  (
+    store: AuthenticatedHostStore,
+    packageRoot: string,
+    context: ExtensionContext
+  ): AuthorizeAuthenticatedRead =>
   url =>
     Effect.suspend(() => {
       const existing = store.approvedTargetFor(url)
       if (existing !== undefined)
         return Effect.succeed({ kind: 'allow' as const, approvedHost: existing })
       const host = normalizedHost(url.hostname)
-      const target = canonicalAuthTarget(url)
-      if (!context.hasUI)
+      if (!context.hasUI || context.mode !== 'tui')
         return Effect.succeed({
           kind: 'deny' as const,
           reason: `Authenticated browser read for ${host} requires interactive approval in the main conversation.`,
         })
-      const allowOnce = 'Allow once'
-      const allowSession = `Allow ${host} for this session`
-      const allowAlways = `Always allow ${host}`
-      const deny = 'Deny'
       return Effect.tryPromise({
-        try: () =>
-          context.ui.select(
-            `Allow read_url to use your signed-in Chrome profile for ${host}? (${url.href})`,
-            [allowOnce, allowSession, allowAlways, deny]
-          ),
-        catch: () => undefined,
+        try: async () => {
+          const prompt = approvalPrompt(await loadPiPickerModules(packageRoot), host, url.href)
+          return context.ui.custom<string | undefined>(prompt)
+        },
+        catch: errorText,
       }).pipe(
-        Effect.orElseSucceed(() => undefined),
-        Effect.flatMap((choice): Effect.Effect<AuthenticatedDecision> => {
-          if (choice === allowOnce) return Effect.succeed({ kind: 'allow', approvedHost: target })
-          if (choice === allowSession)
-            return Effect.succeed({
-              kind: 'allow',
-              approvedHost: store.approveForSession(url),
-            })
-          if (choice === allowAlways)
-            return store.approveAlways(url).pipe(
-              Effect.map((approvedHost): AuthenticatedDecision => ({
-                kind: 'allow',
-                approvedHost,
-              })),
-              Effect.catchTag('AuthenticatedHostStoreError', error =>
-                Effect.succeed<AuthenticatedDecision>({ kind: 'deny', reason: error.message })
+        Effect.matchEffect({
+          onFailure: (message): Effect.Effect<AuthenticatedDecision> =>
+            Effect.succeed({
+              kind: 'deny',
+              reason: `Authenticated browser read for ${host} did not run: the approval prompt failed to open (${message}).`,
+            }),
+          onSuccess: (choice): Effect.Effect<AuthenticatedDecision> => {
+            if (choice === ALLOW_SESSION)
+              return Effect.succeed({ kind: 'allow', approvedHost: store.approveForSession(url) })
+            if (choice === ALLOW_ALWAYS)
+              return store.approveAlways(url).pipe(
+                Effect.map((approvedHost): AuthenticatedDecision => ({
+                  kind: 'allow',
+                  approvedHost,
+                })),
+                Effect.catchTag('AuthenticatedHostStoreError', error =>
+                  Effect.succeed<AuthenticatedDecision>({ kind: 'deny', reason: error.message })
+                )
               )
-            )
-          return Effect.succeed({
-            kind: 'deny',
-            reason: `Authenticated browser read refused for ${host}.`,
-          })
+            return Effect.succeed({
+              kind: 'deny',
+              reason: `Authenticated browser read refused for ${host}.`,
+            })
+          },
         })
       )
     })
 
 const makeReadUrlTool = (
   reader: WebReader,
-  store: AuthenticatedHostStore | undefined
+  approvals: { readonly store: AuthenticatedHostStore; readonly packageRoot: string } | undefined
 ): ToolDefinition => ({
   name: READ_URL_TOOL,
   label: 'Read URL',
@@ -271,7 +324,10 @@ const makeReadUrlTool = (
   outputSchema: readUrlOutputSchema,
   annotations: { readOnlyHint: true, openWorldHint: true },
   async execute(_toolCallId, input, signal, _onUpdate, context) {
-    const authorizer = store === undefined ? undefined : makePromptAuthorizer(store, context)
+    const authorizer =
+      approvals === undefined
+        ? undefined
+        : makePromptAuthorizer(approvals.store, approvals.packageRoot, context)
     const outcome = await Effect.runPromise(
       decodeInput(input, { onExcessProperty: 'error' }).pipe(
         Effect.flatMap(decoded => reader.read(decoded, signal, authorizer)),
@@ -298,12 +354,13 @@ export const createWebExtension = (
   reader: WebReader,
   options?: WebExtensionOptions
 ): { readonly factory: (api: ExtensionAPI) => void } => {
-  const store =
-    options?.authenticatedHosts ??
-    (options?.dataHome === undefined ? undefined : makeAuthenticatedHostStore(options.dataHome))
+  const approvals =
+    options === undefined
+      ? undefined
+      : { store: makeAuthenticatedHostStore(options.dataHome), packageRoot: options.packageRoot }
   return {
     factory(api) {
-      api.registerTool(makeReadUrlTool(reader, store))
+      api.registerTool(makeReadUrlTool(reader, approvals))
       api.on('session_shutdown', event =>
         Effect.runPromise(
           reader.endSession(`The conversation ended (${event.reason}). Read the URL again.`)

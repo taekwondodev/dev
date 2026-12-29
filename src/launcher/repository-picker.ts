@@ -10,6 +10,7 @@ import { ago, displayPath, dropControls, printable } from '../core/display-text.
 import { errorText } from '../core/error-text.ts'
 import { native } from '../core/native.ts'
 import { loadPiPickerModules, type PiPickerModules } from '../core/pi-internals.ts'
+import { menuHeader, menuHints, menuList, type MenuHint } from '../core/menu.ts'
 import { inspectGitDirectory, type GitInspection } from '../core/git-discovery.ts'
 import { globalPiAgentDir } from './preferences.ts'
 import { gitdirPointer } from '../core/git-env.ts'
@@ -342,18 +343,6 @@ export const findRecentRepositories = Effect.fnUntraced(function* (
   )
 })
 
-const tailToWidth = (text: string, budget: number, width: (text: string) => number): string => {
-  if (width(text) <= budget) return text
-  const kept: string[] = []
-  let used = width('…')
-  for (const character of [...text].toReversed()) {
-    used += width(character)
-    if (used > budget) break
-    kept.unshift(character)
-  }
-  return `…${kept.join('')}`
-}
-
 export type PickerModules = PiPickerModules
 
 const loadModules = (packageRoot: string): Effect.Effect<PickerModules, RepositoryPickerError> =>
@@ -386,43 +375,22 @@ interface Menu {
     readonly text: (item: PiTui.SelectItem) => string
     readonly noMatch: string
   }
-  readonly hints: readonly (readonly [key: string, action: string])[]
+  readonly hints: readonly MenuHint[]
 }
 
 const present = (
-  { tui, theme: themes }: PickerModules,
+  modules: PickerModules,
   directory: string,
   menu: Menu
 ): Effect.Effect<string | undefined> =>
   Effect.callback<string | undefined>(resume => {
-    const { theme } = themes
+    const { tui } = modules
+    const { theme } = modules.theme
     const dim = (text: string) => theme.fg('dim', text)
     const muted = (text: string) => theme.fg('muted', text)
     const items = [...menu.items]
-    const listTheme = { ...themes.getSelectListTheme(), description: (text: string) => text }
-    const layout = {
-      minPrimaryColumnWidth: 12,
-      maxPrimaryColumnWidth: Math.max(...items.map(item => item.label.length)) + 3,
-    }
-    const header: PiTui.Component = {
-      render: width => {
-        const folder = `${ICON.folder} `
-        const budget = width - tui.visibleWidth(folder) - tui.visibleWidth(menu.heading)
-        const path = tailToWidth(displayPath(directory), budget, tui.visibleWidth)
-        return [
-          tui.truncateToWidth(
-            `${theme.bold(theme.fg('syntaxType', `${folder}${path}`))}${muted(menu.heading)}`,
-            width
-          ),
-        ]
-      },
-      invalidate: () => undefined,
-    }
-    const hints = new tui.TruncatedText(
-      menu.hints.map(([key, action]) => dim(key) + muted(` ${action}`)).join('  '),
-      0,
-      0
-    )
+    const header = menuHeader(modules, ICON.folder, displayPath(directory), menu.heading)
+    const hints = menuHints(modules, menu.hints)
     const query = new tui.Input()
     const root = new tui.Container()
     const terminal = new tui.ProcessTerminal()
@@ -430,7 +398,7 @@ const present = (
     const visible = Math.max(1, Math.min(VISIBLE, terminal.rows - CHROME_ROWS))
     let settled = false
     let closed = false
-    let list = new tui.SelectList(items, visible, listTheme, layout)
+    let list = menuList(modules, items, visible)
     const close = () => {
       if (closed) return
       closed = true
@@ -451,7 +419,7 @@ const present = (
       const filter = query.getValue()
       const matches =
         menu.filter === undefined ? items : tui.fuzzyFilter(items, filter, menu.filter.text)
-      list = new tui.SelectList(matches, visible, listTheme, layout)
+      list = menuList(modules, matches, visible, items)
       list.onSelect = item => finish(item.value)
       list.onCancel = () => finish(undefined)
       root.children = [
