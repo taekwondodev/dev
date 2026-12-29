@@ -1,8 +1,7 @@
 # Issue tracker
 
-Issues, specs, and implementation tickets live in `taekwondodev/dev` on GitHub.
+Issues, specs, and implementation tickets live in `taekwondodev/dev` on GitHub. Use `github-cli` for GitHub CLI commands, readback, and fallback rules.
 
-- Update an existing quick capture in place (preserving its number and comments) when expanding it into a full spec. Apply labels from [triage-labels.md](triage-labels.md).
 - Tickets name the affected ownership area in [ARCHITECTURE.md](../ARCHITECTURE.md#ownership) and the desired outcome, without prescribing an implementation so agents form an independent diagnosis.
 - When a bug report provides complete verified reproduction steps and observed outputs, trust them as the baseline instead of repeating manual reproduction.
 
@@ -16,4 +15,4 @@ Issues, specs, and implementation tickets live in `taekwondodev/dev` on GitHub.
 
 Native dependency APIs take the blocker's numeric database `id`, not its issue number or `node_id`. `issue_dependencies_summary.blocked_by` counts open blockers; in fallback mode inspect referenced issue states directly.
 
-Wayfinding maps use `wayfinder:map`; children use `wayfinder:research`, `wayfinder:decision`, or `wayfinder:prerequisite`. Frontier follows map order among unassigned children with no open blockers.
+Frontier follows map order among unassigned children with no open blockers.
