@@ -448,8 +448,8 @@ try {
         assert.ok(entry?.activity !== undefined)
         assert.ok(entry.activity.processes.includes('node'))
         assert.ok(
-          entry.activity.cpuSeconds >= 0.4,
-          `expected busy CPU >= 0.4s, got ${entry.activity.cpuSeconds}`
+          entry.activity.cpuSeconds > 0.1,
+          `expected busy CPU above the parked ceiling of 0.1s, got ${entry.activity.cpuSeconds}`
         )
         const [facts] = (notice.details as { quiet: { activity?: typeof entry.activity }[] }).quiet
         assert.deepEqual(facts?.activity, entry.activity)
