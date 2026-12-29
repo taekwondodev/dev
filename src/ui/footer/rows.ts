@@ -514,10 +514,13 @@ interface ResultItem {
 
 const resultsOf = (details: unknown): ResultItem[] => {
   if (!isObject(details) || !Array.isArray(details.outcomes)) return []
-  const facts = Array.isArray(details.children) ? details.children.filter(isObject) : []
+  const factsById = new Map<unknown, Fields>()
+  if (Array.isArray(details.children))
+    for (const item of details.children)
+      if (isObject(item) && !factsById.has(item.id)) factsById.set(item.id, item)
   return details.outcomes
     .filter(isObject)
-    .map(entry => ({ entry, facts: facts.find(item => item.id === entry.id) ?? {} }))
+    .map(entry => ({ entry, facts: factsById.get(entry.id) ?? {} }))
 }
 
 const windowOf = (facts: Fields): SessionWindow => {

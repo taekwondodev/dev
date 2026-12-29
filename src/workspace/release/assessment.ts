@@ -651,6 +651,7 @@ const prepareWorkspaceStage = (
   )
   const unknownIds = new Set(uses.unknown.map(use => use.id))
   const abandoned = uses.abandoned.filter(id => !unknownIds.has(id))
+  const abandonedIds = new Set(abandoned)
   const factsBase: CompletionFacts = {
     moment: context.moment,
     origin: workspace.origin,
@@ -661,7 +662,7 @@ const prepareWorkspaceStage = (
     uses: {
       unknown: uses.unknown.length,
       abandoned: abandoned.length,
-      live: uses.live.filter(use => !unknownIds.has(use.id) && !abandoned.includes(use.id)).length,
+      live: uses.live.filter(use => !unknownIds.has(use.id) && !abandonedIds.has(use.id)).length,
       conversations: uses.conversations,
     },
     attemptsQuiescent: !uses.live.some(use => use.execution !== undefined),

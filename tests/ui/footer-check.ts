@@ -433,6 +433,14 @@ await claim(
   }
 )
 
+const agentOutcome = (id: string, taskId: string) => ({
+  id,
+  kind: 'agent',
+  taskId,
+  status: 'completed',
+  logs: [{ stream: 'result', available: true, text: `${taskId} done.` }],
+})
+
 await claim(
   'work, workspace, and read_url renderers format collapsed and expanded rows safely',
   () => {
@@ -489,6 +497,36 @@ await claim(
     assert.ok(outcome !== undefined)
     const outcomeText = outcome.render(100).map(stripAnsi).join('\n')
     assert.ok(outcomeText.includes('All checks passed.'))
+
+    const paired = createOutcomeRenderer(tui)(
+      {
+        role: 'custom',
+        customType: 'dev/work-result',
+        content: '',
+        display: true,
+        timestamp: 0,
+        details: {
+          outcomes: [
+            agentOutcome('22222222-2222-4222-8222-222222222222', 'first'),
+            agentOutcome('33333333-3333-4333-8333-333333333333', 'second'),
+          ],
+          children: [
+            { id: '33333333-3333-4333-8333-333333333333', turns: 7 },
+            { id: '22222222-2222-4222-8222-222222222222', turns: 3 },
+            { id: '22222222-2222-4222-8222-222222222222', turns: 9 },
+          ],
+        },
+      },
+      { expanded: false, ...hints } as never,
+      theme
+    )
+    assert.ok(paired !== undefined)
+    const pairedLines = paired.render(100).map(stripAnsi)
+    const metaOf = (taskId: string) =>
+      pairedLines[pairedLines.findIndex(line => line.includes(taskId)) + 1] ?? ''
+    assert.ok(metaOf('first').includes('3 turns'), 'each outcome takes the first child with its id')
+    assert.ok(metaOf('second').includes('7 turns'), 'children are matched by id, not position')
+    assert.ok(!pairedLines.join('\n').includes('9 turns'), 'a later duplicate child is ignored')
 
     const quiet = createQuietRenderer(tui)(
       {
