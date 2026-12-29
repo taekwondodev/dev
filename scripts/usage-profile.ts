@@ -354,9 +354,20 @@ const distributionText = (label: string, value: PeriodSummary['context']['initia
     ? `${label} n/a`
     : `${label} median ${tokens(value.median)}, p90 ${tokens(value.p90)}, max ${tokens(value.max)}`
 
+const summarySizeText = ({
+  recorded,
+  median,
+  p90,
+  max,
+}: PeriodSummary['context']['summaryBytes']) =>
+  recorded === 0 || median === null || p90 === null || max === null
+    ? 'summary size n/a'
+    : `summary size (${recorded} recorded) median ${size(median)}, p90 ${size(p90)}, max ${size(max)}`
+
 const contextLines = ({ context, compaction }: PrivatePeriod): string[] => [
   `Context per request (input, cache read and cache write tokens of one request): ${context.sessions} sessions started; ${distributionText('initial', context.initialTokens)}; ${distributionText('peak', context.peakTokens)}; ${distributionText('growth', context.growthTokens)}`,
   `  ${context.compactions} compactions, tokens before recorded on ${context.tokensBefore.recorded} (median ${orUnavailable(context.tokensBefore.median, tokens)}); inline synthesis ${tokens(context.synthesis.uncached + context.synthesis.cacheRead + context.synthesis.output)} tokens over ${context.synthesis.entries} entries, ${context.synthesis.unknown} without usable inline usage (${compaction.separatelyRecordedApplications} background applications carry separate usage below, not another missing charge); ${context.afterCompaction.requests} requests after a compaction, ${context.afterCompaction.withoutCacheRead} without cache read (an association, not proof of invalidation)`,
+  `  ${summarySizeText(context.summaryBytes)}; archive hint on ${context.archive.hints}/${context.compactions} compactions, ${context.archive.queries} post-compaction archive queries across ${context.archive.sessions} sessions`,
 ]
 
 const leadLines = ({ lead }: PeriodSummary): string[] => {

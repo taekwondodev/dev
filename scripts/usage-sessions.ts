@@ -105,6 +105,7 @@ const decodeUser = Schema.decodeUnknownOption(
 
 const decodeCompaction = Schema.decodeUnknownOption(
   Schema.Struct({
+    summary: Schema.optional(Schema.String),
     tokensBefore: Schema.optional(Schema.Finite),
     usage: Schema.optional(Schema.Unknown),
   })
@@ -149,6 +150,8 @@ const decodeLineRange = Schema.decodeUnknownOption(
   Schema.Struct({ offset: LineNumber, limit: LineNumber })
 )
 const decodePathInput = Schema.decodeUnknownOption(Schema.Struct({ path: Schema.String }))
+const decodeGrepInput = Schema.decodeUnknownOption(Schema.Struct({ path: OptionalText }))
+const decodeBashInput = Schema.decodeUnknownOption(Schema.Struct({ command: OptionalText }))
 const decodeScriptInput = Schema.decodeUnknownOption(Schema.Struct({ code: Schema.String }))
 const decodeWorkInput = Schema.decodeUnknownOption(
   Schema.Struct({ action: OptionalText, access: OptionalText })
@@ -245,6 +248,8 @@ export type ToolInput =
       readonly kind: 'read-url'
       readonly mode: 'auto' | 'browser' | 'authenticated' | 'continuation' | 'other'
     }
+  | { readonly kind: 'grep'; readonly path: string | undefined }
+  | { readonly kind: 'bash'; readonly command: string | undefined }
   | { readonly kind: 'other' }
 
 export interface ToolCall {
@@ -310,6 +315,8 @@ type Payload =
   | { readonly kind: 'system' }
   | {
       readonly kind: 'compaction'
+      readonly summaryBytes: number | undefined
+      readonly hasArchiveHint: boolean
       readonly tokensBefore: number | undefined
       readonly usage: Usage
     }
@@ -464,6 +471,22 @@ const inputOf = (name: string, args: unknown): ToolInput => {
         onSome: ({ render, continuation }) => ({
           kind: 'read-url',
           mode: readUrlModeOf(render, continuation),
+        }),
+      })
+    case 'grep':
+      return Option.match(decodeGrepInput(args), {
+        onNone: () => OTHER_INPUT,
+        onSome: ({ path }) => ({
+          kind: 'grep',
+          path: path ?? undefined,
+        }),
+      })
+    case 'bash':
+      return Option.match(decodeBashInput(args), {
+        onNone: () => OTHER_INPUT,
+        onSome: ({ command }) => ({
+          kind: 'bash',
+          command: command ?? undefined,
         }),
       })
     default:
@@ -643,6 +666,10 @@ const payloadOf = (type: string, value: unknown, at: number): Payload | undefine
       return Option.getOrUndefined(
         Option.map(decodeCompaction(value), entry => ({
           kind: 'compaction',
+          summaryBytes:
+            entry.summary === undefined ? undefined : Buffer.byteLength(entry.summary, 'utf8'),
+          hasArchiveHint:
+            entry.summary !== undefined && entry.summary.includes('<compaction-archive>'),
           tokensBefore: entry.tokensBefore,
           usage: usageOf(entry.usage),
         }))

@@ -31,6 +31,7 @@ interface Outcome extends Job {
   readonly ms: number
 }
 
+const totalStartedAt = performance.now()
 const checkout = fileURLToPath(new URL('..', import.meta.url))
 const probeRunner = 'tests/workspace/run-workspace-pty-probes.py'
 
@@ -389,7 +390,15 @@ for (const outcome of [...passing, ...failing]) {
     `${outcome.suite} ${outcome.label}: ${status} [${Math.round(outcome.ms)} ms]\n`
   )
 }
-process.stdout.write(`Checks: ${passing.length} passed, ${failing.length} failed\n`)
+const elapsedSeconds = ((performance.now() - totalStartedAt) / 1000).toFixed(1)
+const slowest = ordered
+  .toSorted((left, right) => right.ms - left.ms)
+  .slice(0, 3)
+  .map(outcome => `${outcome.label} ${Math.round(outcome.ms)} ms`)
+const slowestSummary = ordered.length > 1 ? ` (slowest: ${slowest.join(', ')})` : ''
+process.stdout.write(
+  `Checks: ${passing.length} passed, ${failing.length} failed in ${elapsedSeconds} s${slowestSummary}\n`
+)
 if (options.report !== undefined)
   writeFileSync(
     options.report,

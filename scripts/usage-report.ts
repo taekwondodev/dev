@@ -379,7 +379,8 @@ const isRequest = (fact: UsageFact): fact is RequestFact => fact.source === 'ass
 
 const contextSummary = (
   usage: readonly UsageFact[],
-  compactions: Facts['compactions']
+  compactions: Facts['compactions'],
+  operations: Facts['operations']
 ): Context => {
   const requests = usage.filter(isRequest)
   const sessions = Object.values(Arr.groupBy(requests, fact => fact.session)).flatMap(group => {
@@ -403,6 +404,12 @@ const contextSummary = (
   const recorded = compactions.flatMap(fact =>
     fact.tokensBefore === undefined ? [] : [fact.tokensBefore]
   )
+  const summarySizes = compactions.flatMap(fact =>
+    fact.summaryBytes === undefined ? [] : [fact.summaryBytes]
+  )
+  const summaryDistribution = distribution(summarySizes)
+  const archiveQueries = operations.filter(operation => operation.archiveQuery)
+  const archiveSessions = Arr.dedupe(archiveQueries.map(operation => operation.session)).length
   const after = requests.filter(fact => fact.afterCompaction)
   return {
     sessions: started.length,
@@ -414,6 +421,17 @@ const contextSummary = (
       recorded: recorded.length,
       total: Num.sumAll(recorded),
       median: Arr.isReadonlyArrayNonEmpty(recorded) ? nearestRanks(recorded)(50) : null,
+    },
+    summaryBytes: {
+      recorded: summarySizes.length,
+      median: summaryDistribution?.median ?? null,
+      p90: summaryDistribution?.p90 ?? null,
+      max: summaryDistribution?.max ?? null,
+    },
+    archive: {
+      hints: Arr.countBy(compactions, fact => fact.hasArchiveHint),
+      queries: archiveQueries.length,
+      sessions: archiveSessions,
     },
     synthesis: totalsOf(
       usage,
@@ -579,7 +597,7 @@ export const summarize = (facts: Facts, period: Period, names: Names): PeriodSum
     },
     scripts: scriptsSummary(calls, results, scripts),
     operations: operationsSummary(operations, scripts, names),
-    context: contextSummary(usage, facts.compactions.filter(inPeriod)),
+    context: contextSummary(usage, facts.compactions.filter(inPeriod), operations),
     lead: leadSummary(facts, period),
   }
 }

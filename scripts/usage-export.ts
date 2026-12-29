@@ -241,6 +241,13 @@ export const Context = Schema.Struct({
   growthTokens: Distribution,
   compactions: Count,
   tokensBefore: Schema.Struct({ recorded: Count, total: Amount, median: Schema.NullOr(Amount) }),
+  summaryBytes: Schema.Struct({
+    recorded: Count,
+    median: Schema.NullOr(Amount),
+    p90: Schema.NullOr(Amount),
+    max: Schema.NullOr(Amount),
+  }),
+  archive: Schema.Struct({ hints: Count, queries: Count, sessions: Count }),
   synthesis: TokenTotals,
   afterCompaction: Schema.Struct({ requests: Count, withoutCacheRead: Count }),
 })

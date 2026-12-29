@@ -239,9 +239,12 @@ export interface OperationFact extends Located {
   readonly errorOutcome: ErrorOutcome | undefined
   readonly durationMs: number | undefined
   readonly input: ToolInput
+  readonly archiveQuery: boolean
 }
 
 interface CompactionFact extends Located {
+  readonly summaryBytes: number | undefined
+  readonly hasArchiveHint: boolean
   readonly tokensBefore: number | undefined
 }
 
@@ -283,6 +286,7 @@ interface SessionIndex {
   readonly skillAt: (entry: Entry) => string | undefined
   readonly effortAt: (entry: Entry) => string | undefined
   readonly afterCompaction: (entry: Entry) => boolean
+  readonly hasCompacted: (entry: Entry) => boolean
 }
 
 const callKey = (request: Entry, callId: string) => `${request.id}\u0000${callId}`
@@ -315,6 +319,7 @@ const indexSession = (session: SessionRecord, role: Role): SessionIndex => {
   const skills = new Map<string, string | undefined>()
   const efforts = new Map<string, string | undefined>()
   const pendingCompaction = new Map<string, boolean>()
+  const compactedOnBranch = new Map<string, boolean>()
   for (const entry of session.entries) {
     const parent = entry.parentId ?? ''
     skills.set(
@@ -326,6 +331,10 @@ const indexSession = (session: SessionRecord, role: Role): SessionIndex => {
       entry.id,
       entry.kind === 'compaction' ||
         (entry.kind !== 'request' && pendingCompaction.get(parent) === true)
+    )
+    compactedOnBranch.set(
+      entry.id,
+      entry.kind === 'compaction' || compactedOnBranch.get(parent) === true
     )
     if (entry.kind !== 'result') continue
     outcomes.set(entry.id, classify(entry))
@@ -348,6 +357,7 @@ const indexSession = (session: SessionRecord, role: Role): SessionIndex => {
     skillAt: entry => skills.get(entry.id),
     effortAt: entry => efforts.get(entry.id),
     afterCompaction: entry => pendingCompaction.get(entry.parentId ?? '') === true,
+    hasCompacted: entry => compactedOnBranch.get(entry.parentId ?? '') === true,
   }
 }
 
@@ -419,6 +429,19 @@ const resultFacts = (index: SessionIndex): ResultFact[] =>
       : []
   )
 
+const isArchiveQuery = (input: ToolInput, sessionName: string): boolean => {
+  switch (input.kind) {
+    case 'read':
+      return posix.basename(input.path) === sessionName
+    case 'grep':
+      return input.path !== undefined && posix.basename(input.path) === sessionName
+    case 'bash':
+      return input.command !== undefined && input.command.includes(sessionName)
+    default:
+      return false
+  }
+}
+
 const scriptAndOperationFacts = (
   index: SessionIndex
 ): { readonly scripts: ScriptFact[]; readonly operations: OperationFact[] } => {
@@ -427,8 +450,10 @@ const scriptAndOperationFacts = (
   const operations: OperationFact[] = []
   for (const entry of index.measured) {
     if (entry.kind === 'request') {
+      const compacted = index.hasCompacted(entry)
       for (const call of entry.calls) {
         if (call.name === 'codemode') continue
+        const archiveQuery = compacted && isArchiveQuery(call.input, index.session.name)
         const result = index.resultOf(entry, call)
         if (result === undefined) {
           operations.push({
@@ -439,6 +464,7 @@ const scriptAndOperationFacts = (
             errorOutcome: undefined,
             durationMs: undefined,
             input: call.input,
+            archiveQuery,
           })
           continue
         }
@@ -452,6 +478,7 @@ const scriptAndOperationFacts = (
           errorOutcome: outcome === 'returned' ? undefined : outcome,
           durationMs: undefined,
           input: call.input,
+          archiveQuery,
         })
       }
       continue
@@ -489,6 +516,7 @@ const scriptAndOperationFacts = (
       },
       reads: readRequests.get(entry) ?? NO_READ_REQUESTS,
     })
+    const compacted = index.hasCompacted(entry)
     for (const call of nested.calls) {
       operations.push({
         ...located,
@@ -498,6 +526,7 @@ const scriptAndOperationFacts = (
         errorOutcome: call.status === 'error' ? classifyNestedError(call) : undefined,
         durationMs: call.durationMs,
         input: call.input,
+        archiveQuery: compacted && isArchiveQuery(call.input, index.session.name),
       })
     }
   }
@@ -507,7 +536,14 @@ const scriptAndOperationFacts = (
 const compactionFacts = (index: SessionIndex): CompactionFact[] =>
   index.measured.flatMap(entry =>
     entry.kind === 'compaction'
-      ? [{ ...index.located(entry), tokensBefore: entry.tokensBefore }]
+      ? [
+          {
+            ...index.located(entry),
+            summaryBytes: entry.summaryBytes,
+            hasArchiveHint: entry.hasArchiveHint,
+            tokensBefore: entry.tokensBefore,
+          },
+        ]
       : []
   )
 

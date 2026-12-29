@@ -2492,6 +2492,84 @@ try {
     }
   )
 
+  await claim(
+    'compaction summaryBytes distribution and post-compaction archive hint and query counts track direct and nested session-log lookups while ignoring pre-compaction and uncompacted branches',
+    async () => {
+      const archiveHome = join(root, 'compaction-archive')
+      const s1 = conversation('2026-10-07T10:00:00Z')
+      const sessionPath = '/data/sessions/s1.jsonl'
+      const preRead = call('pre-read', 'read', { path: sessionPath })
+      const siblingBash = call('sib-bash', 'bash', { command: `rg foo ${sessionPath}` })
+      const postBash = call('post-bash', 'bash', { command: `rg -n foo ${sessionPath}` })
+      const postOther = call('post-other', 'bash', { command: 'rg -n foo src/index.ts' })
+      const postCm = call('post-cm', 'codemode', { code: 'return await grep()' })
+      const smallSummary = 'short summary'
+      const archiveSummary = `${'x'.repeat(200)}\n<compaction-archive>\n${sessionPath}\n</compaction-archive>`
+      writeSession(archiveHome, 'sessions', 's1', [
+        s1.header(),
+        s1.user('u1', null, 0, 'start'),
+        s1.assistant('a1', 'u1', 1, { calls: [preRead], usage: tokens(100, 10) }),
+        s1.result('r1', 'a1', 2, preRead),
+        s1.compaction('c1', 'r1', 3, { summary: smallSummary, tokensBefore: 4000 }),
+        s1.compaction('c2', 'c1', 4, { summary: archiveSummary, tokensBefore: 6000 }),
+        s1.assistant('a2', 'c2', 5, { calls: [postBash, postOther, postCm], usage: tokens(50, 5) }),
+        s1.result('r2', 'a2', 6, postBash),
+        s1.result('r3', 'a2', 7, postOther),
+        s1.result('r4', 'a2', 8, postCm, {
+          nestedCalls: {
+            complete: true,
+            calls: [
+              { id: 'n1', name: 'grep', status: 'ok', arguments: { path: sessionPath } },
+              { id: 'n2', name: 'read', status: 'ok', arguments: { path: sessionPath } },
+              { id: 'n3', name: 'read', status: 'ok', arguments: { path: '/repo/other.ts' } },
+            ],
+          },
+        }),
+        s1.assistant('sib', 'r1', 9, { calls: [siblingBash], usage: tokens(20, 2) }),
+        s1.result('sib-r', 'sib', 10, siblingBash),
+      ])
+      const s2 = conversation('2026-10-07T11:00:00Z')
+      writeSession(archiveHome, 'sessions', 's2', [
+        s2.header(),
+        s2.user('u1', null, 0, 'second'),
+        s2.compaction('c1', 'u1', 1, { summary: undefined, tokensBefore: 3000 }),
+        s2.assistant('a1', 'c1', 2, { usage: tokens(40, 4) }),
+      ])
+      const exportDir = join(archiveHome, 'export')
+      const exported = await Effect.runPromise(
+        Effect.result(
+          profileUsage({
+            dataHome: archiveHome,
+            selection: { kind: 'export', period: ALL_TIME, directory: exportDir },
+          })
+        ).pipe(Effect.provide(NodeFileSystem.layer))
+      )
+      assert.equal(exported._tag, 'Success')
+      const summaryText = exported.success
+      const smallBytes = Buffer.byteLength(smallSummary, 'utf8')
+      const largeBytes = Buffer.byteLength(archiveSummary, 'utf8')
+      const aggregate = decodeUsageExport(
+        readFileSync(join(exportDir, 'usage-baseline.json'), 'utf8')
+      )
+      assert.deepEqual(aggregate.context.summaryBytes, {
+        recorded: 2,
+        median: smallBytes,
+        p90: largeBytes,
+        max: largeBytes,
+      })
+      assert.deepEqual(aggregate.context.archive, {
+        hints: 1,
+        queries: 3,
+        sessions: 1,
+      })
+      assert.ok(
+        summaryText.includes(
+          'archive hint on 1/3 compactions, 3 post-compaction archive queries across 1 sessions'
+        )
+      )
+    }
+  )
+
   console.log(JSON.stringify({ result: 'passed', checks: passed }, null, 2))
 } finally {
   rmSync(root, { recursive: true, force: true })
