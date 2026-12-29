@@ -98,8 +98,10 @@ const crashWithDelegatedWrite = (
         import { openLifecycle } from ${JSON.stringify(lifecycleUrl)}
         const lifecycle = await openLifecycle({ root: ${JSON.stringify(root)} })
         const attachment = await lifecycle.attach({ conversation: ${JSON.stringify(conversation)}, cwd: ${JSON.stringify(repo)} })
-        const write = await attachment.authorize({ kind: 'delegated-write' })
+        const execution = { sessionId: 'launcher-tui-crashed', taskKey: 'crashed-task', attemptId: 'crashed-attempt', generation: '1' }
+        const write = await attachment.authorize({ kind: 'delegated-write', execution })
         if (write.kind !== 'ready') throw new Error(JSON.stringify(write))
+        await attachment.reportExecution(write.grant, { kind: 'launch-intent', execution })
         process.stdout.write(JSON.stringify({ taskId: write.grant.taskId, checkout: write.grant.checkout }))
         process.kill(process.pid, 'SIGKILL')
       `,

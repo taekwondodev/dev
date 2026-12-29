@@ -172,6 +172,41 @@ const rows: readonly Row[] = [
     expected: 'retained:residue-unreadable',
     role: 'agent',
   },
+  {
+    name: 'an inventory blocker retains an otherwise finished worktree as evidence-blocked, naming the blocker',
+    facts: managed({ evidenceBlockers: ['Unresolved conflict: file.txt'] }),
+    expected: 'retained:evidence-blocked',
+    role: 'agent',
+    mentions: ['Unresolved conflict: file.txt'],
+  },
+  {
+    name: 'an inventory blocker retains an integrated branch worktree as evidence-blocked',
+    facts: managed({
+      allocation: 'explicit-isolation',
+      branch: 'refs/heads/feature',
+      ownCommits: true,
+      evidenceBlockers: ['Nested Git repository blocks cleanup: vendor/'],
+      integration: integration(yes('HEAD abcdef123456 is in origin/main (999999999999).')),
+    }),
+    expected: 'retained:evidence-blocked',
+    role: 'branch',
+  },
+  {
+    name: 'an inventory blocker on a branch with undelivered commits also names the undelivered HEAD, so a release prompt does not hide unmerged work',
+    facts: managed({
+      allocation: 'explicit-isolation',
+      branch: 'refs/heads/feature',
+      ownCommits: true,
+      evidenceBlockers: ['Nested Git repository blocks cleanup: vendor/'],
+      integration: integration(no('HEAD abcdef123456 is not in origin/main.')),
+    }),
+    expected: 'retained:evidence-blocked',
+    role: 'branch',
+    mentions: [
+      'Nested Git repository blocks cleanup: vendor/',
+      'HEAD abcdef123456 is not in origin/main.',
+    ],
+  },
 ]
 
 for (const row of rows) {

@@ -21,6 +21,7 @@ import {
   terminalStyle,
 } from '../../src/launcher/quit-display.ts'
 import { sweepAtQuit } from '../../src/launcher/quit-runtime.ts'
+import { sweepExitCode } from '../../src/workspace/command.ts'
 import {
   WorkspaceId,
   type CompletionVerdict,
@@ -96,6 +97,34 @@ await claim(
         `Not offered: dev workspace release ${abandoned.taskId}  (abandoned process)`,
       ].join('\n')
     )
+  }
+)
+
+await claim(
+  'a worktree retained by an inventory blocker is offered for release with its true cause and exits 0, while a finished worktree a removal guard kept stays Not offered and exits 1',
+  () => {
+    const blocked = row(retained('evidence-blocked'), 'retained')
+    const blockedReceipt: SweepReceipt = { moment: 'quit', rows: [blocked, removed] }
+    assert.deepEqual(tasksToRelease(blockedReceipt), [blocked.taskId])
+    assert.equal(
+      formatQuitReceipt(blockedReceipt, 100, plain),
+      [
+        '✓ 1 worktree removed · 0.1s',
+        `dev workspace release ${blocked.taskId}  (submodule files, nested repository or conflict)`,
+      ].join('\n')
+    )
+    assert.equal(sweepExitCode(blockedReceipt), 0)
+    const guarded = row(finished, 'retained')
+    const guardedReceipt: SweepReceipt = { moment: 'quit', rows: [guarded] }
+    assert.deepEqual(tasksToRelease(guardedReceipt), [])
+    assert.equal(
+      formatQuitReceipt(guardedReceipt, 100, plain),
+      [
+        'No checkouts removed · 0.1s',
+        `Not offered: dev workspace release ${guarded.taskId}  (still in use or locked)`,
+      ].join('\n')
+    )
+    assert.equal(sweepExitCode(guardedReceipt), 1)
   }
 )
 

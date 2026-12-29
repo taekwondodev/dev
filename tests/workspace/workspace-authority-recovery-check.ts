@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
+import * as Effect from 'effect/Effect'
 import {
   cpSync,
   existsSync,
@@ -24,6 +25,7 @@ import { conversationRecord } from '../../src/workspace/attachment.ts'
 import { acquireConversationPresence } from '../../src/workspace/runtime-coordination.ts'
 import { unsupportedAuthorityStorage } from '../../src/workspace/platform.ts'
 import { claimUpgradeWorktree } from '../../src/workspace/upgrade.ts'
+import { sweepExitCode } from '../../src/workspace/command.ts'
 import { deferred } from './workspace-check-support.ts'
 import { openLifecycle } from './workspace-test-lifecycle.ts'
 import {
@@ -603,7 +605,7 @@ try {
   )
 
   await claim(
-    'inspect names the use of a killed writer as left by an ended session, even while a live reader shares its checkout and after the same conversation is resumed, and a live writer stays active',
+    'inspect names the run a killed writer launched as left by an ended session, even while a live reader shares its checkout and after the same conversation is resumed, the quit check keeps it as use-abandoned, and a live writer stays active',
     async () => {
       const crashRoot = join(sandbox, 'crash-authority')
       const crashConversation = conversation('crashed-writer')
@@ -611,7 +613,9 @@ try {
         import { openLifecycle } from ${JSON.stringify(moduleUrl)}
         const lifecycle = await openLifecycle({ root: ${JSON.stringify(crashRoot)} })
         const attachment = await lifecycle.attach({ conversation: ${JSON.stringify(crashConversation)}, cwd: ${JSON.stringify(failureRepo)} })
-        await attachment.authorize({ kind: 'write' })
+        const execution = ${JSON.stringify(processExecution('crashed-writer'))}
+        const run = await attachment.authorize({ kind: 'write', execution })
+        await attachment.reportExecution(run.grant, { kind: 'launch-intent', execution })
         process.kill(process.pid, 'SIGKILL')
       `).then(
         () => assert.fail('the crashing child must not exit cleanly'),
@@ -630,11 +634,19 @@ try {
       const coPresentRead = ready(await coPresentReader.authorize({ kind: 'read' }))
       const crashViews = await crashLifecycle.inspect({})
       const abandoned = crashViews.find(view => view.path === realpathSync(failureRepo))
-      const crashedUse = abandoned?.uses.find(use => use.access === 'write')
+      const crashedUse = abandoned?.uses.find(use => use.execution !== undefined)
       assert.ok(crashedUse)
+      assert.equal(crashedUse.stage, 'launch-intent')
       assert.equal(abandoned?.outcome, 'blocked', 'a live reader does not hide the dead writer')
       assert.ok(abandoned?.reason?.includes(crashedUse.id))
       assert.ok(!abandoned?.reason?.includes(coPresentRead.useId))
+      const crashedTask = abandoned?.taskId
+      assert.ok(crashedTask !== undefined)
+      const [kept] = await crashLifecycle.check(crashedTask)
+      assert.ok(
+        kept?.completion.kind === 'retained' && kept.completion.retained === 'use-abandoned',
+        JSON.stringify(kept?.completion)
+      )
       assert.equal(
         crashViews.find(view => view.path === realpathSync(scopedRepo))?.outcome,
         'active'
@@ -656,6 +668,135 @@ try {
       await coPresentReader.close()
       await liveWriter.close()
       await crashLifecycle.close()
+    }
+  )
+
+  await claim(
+    'a session killed while idle, holding only its write lease and a started native file write, leaves its kept checkout paused: inspect and check write nothing and report no abandoned use, a new conversation is offered the paused task and joins it, the killed conversation writes again, another conversation resumes the task, and the quit sweep frees the clean checkout with exit 0',
+    async () => {
+      const idleRoot = join(sandbox, 'idle-crash-authority')
+      const idleRepo = join(sandbox, 'idle-crash-repo')
+      initRepository(idleRepo, 'tracked.txt', 'idle crash fixture\n')
+      const idleConversation = conversation('idle-crashed-writer')
+      const crashWhileIdle = async () => {
+        await runChild(`
+          import { openLifecycle } from ${JSON.stringify(moduleUrl)}
+          const lifecycle = await openLifecycle({ root: ${JSON.stringify(idleRoot)} })
+          const attachment = await lifecycle.attach({ conversation: ${JSON.stringify(idleConversation)}, cwd: ${JSON.stringify(idleRepo)} })
+          const write = await attachment.authorize({ kind: 'write' })
+          const scoped = await attachment.authorize({ kind: 'native-file-write', within: write.grant, path: 'tracked.txt' })
+          await attachment.reportExecution(scoped.grant, { kind: 'operation-started' })
+          process.kill(process.pid, 'SIGKILL')
+        `).then(
+          () => assert.fail('the crashing child must not exit cleanly'),
+          () => undefined
+        )
+        assert.deepEqual(
+          (await liveUses()).toSorted(),
+          ['authorized', 'operation-started'],
+          'the killed session left its write lease and started native write behind'
+        )
+      }
+      const idle = await openLifecycle({ root: idleRoot })
+      const idleView = async () => {
+        const [view] = await idle.inspect({ cwd: idleRepo })
+        assert.ok(view !== undefined)
+        return view
+      }
+      const liveUses = async () =>
+        (await idleView()).uses.filter(use => use.stage !== 'quiescent').map(use => use.stage)
+      try {
+        await crashWhileIdle()
+        const crashed = await idleView()
+        assert.equal(crashed.outcome, 'paused', crashed.reason)
+        const { taskId } = crashed
+        assert.ok(taskId !== undefined)
+        assert.deepEqual(crashed.uses.map(use => use.stage).toSorted(), [
+          'authorized',
+          'operation-started',
+        ])
+        const [assessment] = await idle.check(taskId)
+        assert.equal(assessment?.completion.kind, 'finished', assessment?.reasons.join(' | '))
+        assert.deepEqual((await idleView()).uses, crashed.uses, 'inspect and check record nothing')
+
+        const arriving = await idle.attach({
+          conversation: conversation('idle-crash-arriving'),
+          cwd: idleRepo,
+        })
+        const offered = await arriving.authorizeWriter({ kind: 'write' }, { kind: 'ask' })
+        if (offered.kind !== 'paused') throw new Error(`expected the paused task: ${offered.kind}`)
+        assert.equal(offered.task.taskId, taskId)
+        const joined = ready(
+          await arriving.authorizeWriter(
+            { kind: 'write' },
+            {
+              kind: 'join',
+              taskId: offered.task.taskId,
+              reservationId: offered.task.reservationId,
+              reservationRevision: offered.task.reservationRevision,
+            }
+          )
+        )
+        assert.equal(joined.taskId, taskId)
+        const settled = (await idleView()).uses.filter(use =>
+          crashed.uses.some(dead => dead.id === use.id)
+        )
+        assert.deepEqual(
+          settled.map(use => [use.stage, use.reason]),
+          [
+            ['quiescent', 'session-exited-without-closing'],
+            ['quiescent', 'session-exited-without-closing'],
+          ]
+        )
+        await arriving.close()
+
+        await crashWhileIdle()
+        assert.equal((await idleView()).outcome, 'paused')
+        const reopened = await idle.attach({ conversation: idleConversation, cwd: idleRepo })
+        assert.equal(ready(await reopened.authorize({ kind: 'write' })).taskId, taskId)
+        await reopened.close()
+
+        await crashWhileIdle()
+        const resumer = await idle.attach({
+          conversation: conversation('idle-crash-resumer'),
+          cwd: idleRepo,
+          selection: { taskId, workspaceId: crashed.workspaceId },
+        })
+        assert.equal(resumer.binding.taskId, taskId)
+        await crashWhileIdle()
+        await Effect.runPromise(resumer.effect.canContinue)
+        assert.equal(ready(await resumer.authorize({ kind: 'write' })).taskId, taskId)
+        await resumer.close()
+
+        const selector = await idle.attach({
+          conversation: conversation('idle-crash-selector'),
+          cwd: idleRepo,
+        })
+        await crashWhileIdle()
+        const selection = await selector.select({ taskId })
+        assert.equal(selection.target.workspaceId, crashed.workspaceId)
+        await selector.handoff(selection, async () => 'cancelled')
+        await selector.close()
+
+        await crashWhileIdle()
+        const receipt = await idle.sweep({
+          moment: 'quit',
+          anchorWorkspaceId: crashed.workspaceId,
+          delegatedCwds: [],
+          occupiedPaths: [],
+        })
+        assert.deepEqual(
+          receipt.rows.map(row => (row.kind === 'workspace' ? row.outcome : row.kind)),
+          ['released'],
+          JSON.stringify(receipt.rows)
+        )
+        assert.equal(sweepExitCode(receipt), 0)
+        const after = await idleView()
+        assert.equal(after.taskId, undefined)
+        assert.deepEqual(after.uses, [], 'no use of the released checkout remains')
+      } finally {
+        await idle.close()
+      }
     }
   )
 

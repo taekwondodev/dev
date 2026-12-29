@@ -41,7 +41,7 @@ import {
   symbolicBranch,
   type GitWorkspace,
 } from '../git.ts'
-import { abandonedUseIds, sampledPaths } from '../inspect.ts'
+import { endedSessionUses, sampledPaths } from '../inspect.ts'
 import {
   checkoutUseStage,
   executionLabel,
@@ -80,7 +80,6 @@ export interface Assessed {
   readonly reservation: ReservationRecord
   readonly workspace: WorkspaceRecord
   readonly head: string | undefined
-  readonly blockers: readonly string[]
 }
 
 export interface AssessmentContext {
@@ -290,6 +289,8 @@ const assessUses = (
   presenceCache?: Map<string, boolean>
 ): UseAssessment => {
   const uses = getUseRows(db, workspaceId)
+  const ended = endedSessionUses(authority, db, uses)
+  const stopped = new Set(ended.stopped.map(use => use.id))
   const unknown = uses.filter(use => use.stage === 'unknown')
   const activeOwnKnownUses = uses.filter(
     use =>
@@ -299,7 +300,7 @@ const assessUses = (
       use.stage !== 'unknown'
   )
   const owned = new Set(activeOwnKnownUses)
-  const live = uses.filter(use => isActiveUse(use) && !owned.has(use))
+  const live = uses.filter(use => isActiveUse(use) && !owned.has(use) && !stopped.has(use.id))
   const bindings = getBindingRows(db, workspaceId).filter(binding => binding.superseded !== true)
   const ownBound = bindings.some(binding => binding.key === own?.conversationKey)
   const isPresent = (identity: string): boolean => {
@@ -313,7 +314,7 @@ const assessUses = (
     binding =>
       binding.key !== own?.conversationKey && isPresent(conversationIdentity(binding.conversation))
   )
-  const abandoned = abandonedUseIds(authority, db, uses)
+  const { abandoned } = ended
   const reasons: string[] = []
   const nextActions: NextAction[] = []
   if (activeOwnKnownUses.length > 0 || ownBound)
@@ -451,11 +452,7 @@ const isStagedManaged = (value: Assessed | StagedManaged): value is StagedManage
 const transitionName = (operation: { readonly kind: string }): string =>
   operation.kind === 'allocation' ? 'Worktree creation' : 'Checkout switch'
 
-const shapeAssessment = (
-  snapshot: PreparedSnapshot,
-  shaping: Shaping,
-  blockers: readonly string[] = []
-): Assessed => {
+const shapeAssessment = (snapshot: PreparedSnapshot, shaping: Shaping): Assessed => {
   const { repo, reservation, workspace, head, preface, factsBase, unassessedTarget } = snapshot
   return {
     assessment: {
@@ -483,7 +480,6 @@ const shapeAssessment = (
     reservation,
     workspace,
     head,
-    blockers,
   }
 }
 
@@ -565,6 +561,7 @@ const evaluateManagedIntegrationAsync = async (
     ...factsBase,
     branch,
     residue,
+    evidenceBlockers: evidence.reasons,
     ownCommits,
     integration,
   })
@@ -580,21 +577,6 @@ const evaluateManagedIntegrationAsync = async (
       reasons: uses.reasons,
       nextActions: uses.nextActions,
     })
-  if (evidence.verdict !== 'valid')
-    return shapeAssessment(
-      snapshot,
-      {
-        ...common,
-        reasons: [...uses.reasons, ...evidence.reasons, completion.reason],
-        nextActions: [
-          instruction(
-            'Resolve each blocker (resolve the conflict or remove the nested repository), then check again.'
-          ),
-          clear(reservation.taskId),
-        ],
-      },
-      evidence.reasons
-    )
   if (completion.kind === 'finished')
     return shapeAssessment(snapshot, {
       ...common,
@@ -668,6 +650,7 @@ const prepareWorkspaceStage = (
     attemptsQuiescent: !uses.live.some(use => use.execution !== undefined),
     branch: undefined,
     residue: undefined,
+    evidenceBlockers: [],
     ownCommits: undefined,
     integration: integrationUnknown('Integration was not assessed.'),
   }
@@ -792,7 +775,7 @@ const completePreparedStageAsync = async (
         allocation.base,
         context.gitCache
       ),
-      readInventoryAsync(workspace.path, head),
+      readInventoryAsync(workspace.path, workspace.gitAdminPath, head),
     ])
     const evidence = verifyInventory(inventory)
     return {

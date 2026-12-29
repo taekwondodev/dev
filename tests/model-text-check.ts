@@ -92,7 +92,7 @@ const checkoutStates = [false, true].flatMap(reserved =>
     { missing: true },
     { unresolved: true },
     { unknown: ['use-2'] },
-    { abandoned: () => ['use-1'] },
+    { abandoned: ['use-1'] },
     { live: true },
     {},
   ].map(fields => {
@@ -103,7 +103,7 @@ const checkoutStates = [false, true].flatMap(reserved =>
       unresolved: false,
       unknown: [],
       live: false,
-      abandoned: () => [],
+      abandoned: [],
       reserved,
       ...fields,
     })

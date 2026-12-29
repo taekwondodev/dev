@@ -1,3 +1,6 @@
+import { lstat, readdir } from 'node:fs/promises'
+import { join } from 'node:path'
+import { hasErrorCode } from '../../core/error-text.ts'
 import type { EvidenceVerdict } from '../domain.ts'
 import {
   ancestry,
@@ -16,9 +19,39 @@ export interface CheckoutResidue {
   readonly untracked: readonly string[]
 }
 
+export type SubmoduleMount = 'absent' | 'empty' | 'occupied' | 'unreadable'
+
+export interface TrackedSubmodule {
+  readonly path: string
+  readonly mount: SubmoduleMount
+}
+
 export interface Inventory extends CheckoutResidue {
   readonly head: string | undefined
-  readonly submodules: readonly string[]
+  readonly submodules: readonly TrackedSubmodule[]
+  readonly submoduleRepositories: 'absent' | 'present' | 'unreadable'
+}
+
+const submoduleRepositoriesIn = async (
+  gitAdminPath: string
+): Promise<Inventory['submoduleRepositories']> => {
+  try {
+    await lstat(join(gitAdminPath, 'modules'))
+    return 'present'
+  } catch (cause) {
+    return hasErrorCode(cause, 'ENOENT') ? 'absent' : 'unreadable'
+  }
+}
+
+const submoduleMount = async (checkout: string, path: string): Promise<SubmoduleMount> => {
+  const mountpoint = join(checkout, path)
+  try {
+    const info = await lstat(mountpoint)
+    if (!info.isDirectory()) return 'occupied'
+    return (await readdir(mountpoint)).length === 0 ? 'empty' : 'occupied'
+  } catch (cause) {
+    return hasErrorCode(cause, 'ENOENT') ? 'absent' : 'unreadable'
+  }
 }
 
 export const readPreExistingResidueAsync = (checkout: string): Promise<CheckoutResidue> =>
@@ -26,17 +59,23 @@ export const readPreExistingResidueAsync = (checkout: string): Promise<CheckoutR
 
 export const readInventoryAsync = async (
   checkout: string,
+  gitAdminPath: string,
   head: string | undefined
 ): Promise<Inventory> => {
-  const [status, submodules] = await Promise.all([
+  const [status, paths, submoduleRepositories] = await Promise.all([
     worktreeStatusAsync(checkout),
     submodulePathsAsync(checkout),
+    submoduleRepositoriesIn(gitAdminPath),
   ])
+  const submodules = await Promise.all(
+    paths.map(async path => ({ path, mount: await submoduleMount(checkout, path) }))
+  )
   return {
     head,
     tracked: status.tracked,
     untracked: status.untracked,
     submodules,
+    submoduleRepositories,
   }
 }
 
@@ -146,13 +185,25 @@ export const verifyInventory = (inventory: Inventory): InventoryVerdict => {
     } else if (change.kind === 'submodule') {
       reportedSubmodules.add(change.path)
       blocking += 1
-      invalid.push(`Nested Git repository blocks cleanup: ${change.path}/`)
+      invalid.push(`Submodule change blocks cleanup: ${change.path}/`)
     }
   }
-  for (const submodule of inventory.submodules) {
-    if (reportedSubmodules.has(submodule)) continue
+  for (const { path, mount } of inventory.submodules) {
+    if (reportedSubmodules.has(path) || mount === 'absent' || mount === 'empty') continue
     blocking += 1
-    invalid.push(`Nested Git repository blocks cleanup: ${submodule}/`)
+    invalid.push(
+      mount === 'unreadable'
+        ? `Unreadable submodule path blocks cleanup: ${path}/`
+        : `Initialized or non-empty submodule blocks cleanup: ${path}/`
+    )
+  }
+  if (inventory.submoduleRepositories !== 'absent') {
+    blocking += 1
+    invalid.push(
+      inventory.submoduleRepositories === 'present'
+        ? 'Submodule repositories kept in the worktree Git directory block cleanup: modules/'
+        : 'Unreadable worktree Git directory blocks cleanup: modules/'
+    )
   }
   let disposable = 0
   for (const entry of inventory.untracked) {

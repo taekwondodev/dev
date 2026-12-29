@@ -6,6 +6,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -39,7 +40,9 @@ import {
   releaseExitCode,
   releasePlan,
   reservedViews,
+  sweepExitCode,
 } from '../../src/workspace/command.ts'
+import { tasksToRelease } from '../../src/launcher/quit-display.ts'
 import { newId } from '../../src/workspace/platform.ts'
 import {
   acquireMaintenance,
@@ -492,65 +495,197 @@ try {
       writeFileSync(join(m3.checkout, 'vendor', 'v.txt'), 'v')
       managed = await assessmentOf(m3.workspaceId, taskC)
       assert.equal(managed.evidence?.verdict, 'invalid')
+      assert.equal(verdictName(managed.completion), 'retained:evidence-blocked')
       const nested = managed.reasons.join(' | ')
       assert.ok(nested.includes('vendor/') && !nested.includes('vendor/v.txt'), nested)
       rmSync(join(m3.checkout, 'vendor'), { recursive: true, force: true })
     }
   )
-  await claim('tracked submodules make the evidence invalid and block cleanup', async () => {
-    const beforeSubmoduleCommit = git(['rev-parse', 'HEAD'], m3.checkout)
-    git(['update-index', '--add', '--cacheinfo', `160000,${mainCommit},module`], m3.checkout)
-    let managed = await assessmentOf(m3.workspaceId, taskC)
-    assert.equal(managed.evidence?.verdict, 'invalid')
-    assert.ok(
-      managed.reasons.some(reason => reason.includes('module/')),
-      managed.reasons.join(' ')
-    )
-    const modulePath = join(m3.checkout, 'module')
-    mkdirSync(modulePath)
-    git(['init', '--quiet', '-b', 'main'], modulePath)
-    git(['config', 'user.name', 'Release Check'], modulePath)
-    git(['config', 'user.email', 'release-check@example.invalid'], modulePath)
-    writeFileSync(join(modulePath, 'sub.txt'), 'sub\n')
-    git(['add', 'sub.txt'], modulePath)
-    git(['commit', '--quiet', '-m', 'sub'], modulePath)
-    const subCommit = git(['rev-parse', 'HEAD'], modulePath)
-    git(['update-index', '--add', '--cacheinfo', `160000,${subCommit},module`], m3.checkout)
-    git(['commit', '--quiet', '-m', 'add bare gitlink'], m3.checkout)
-    managed = await assessmentOf(m3.workspaceId, taskC)
-    assert.equal(
-      managed.inventory?.trackedChanges,
-      0,
-      'clean committed bare gitlink produces no git status change'
-    )
-    assert.equal(managed.evidence?.verdict, 'invalid')
-    assert.ok(
-      managed.reasons.some(reason => reason.includes('module/')),
-      managed.reasons.join(' ')
-    )
+  await claim(
+    'tracked submodules make the evidence invalid and retain the worktree as evidence-blocked, unless the uninitialized mountpoint is an empty directory Git reports unchanged',
+    async () => {
+      const beforeSubmoduleCommit = git(['rev-parse', 'HEAD'], m3.checkout)
+      git(['update-index', '--add', '--cacheinfo', `160000,${mainCommit},module`], m3.checkout)
+      let managed = await assessmentOf(m3.workspaceId, taskC)
+      assert.equal(managed.evidence?.verdict, 'invalid')
+      assert.equal(verdictName(managed.completion), 'retained:evidence-blocked')
+      assert.ok(
+        managed.reasons.some(reason => reason.includes('module/')),
+        managed.reasons.join(' ')
+      )
+      const modulePath = join(m3.checkout, 'module')
+      mkdirSync(modulePath)
+      git(['init', '--quiet', '-b', 'main'], modulePath)
+      git(['config', 'user.name', 'Release Check'], modulePath)
+      git(['config', 'user.email', 'release-check@example.invalid'], modulePath)
+      writeFileSync(join(modulePath, 'sub.txt'), 'sub\n')
+      git(['add', 'sub.txt'], modulePath)
+      git(['commit', '--quiet', '-m', 'sub'], modulePath)
+      const subCommit = git(['rev-parse', 'HEAD'], modulePath)
+      git(['update-index', '--add', '--cacheinfo', `160000,${subCommit},module`], m3.checkout)
+      git(['commit', '--quiet', '-m', 'add bare gitlink'], m3.checkout)
+      managed = await assessmentOf(m3.workspaceId, taskC)
+      assert.equal(
+        managed.inventory?.trackedChanges,
+        0,
+        'clean committed bare gitlink produces no git status change'
+      )
+      assert.equal(managed.evidence?.verdict, 'invalid')
+      assert.equal(verdictName(managed.completion), 'retained:evidence-blocked')
+      assert.ok(managed.completion.reason.includes('module/'), managed.completion.reason)
 
-    writeFileSync(join(m3.checkout, '.gitmodules'), '[submodule "module"]\n\tpath = module\n')
-    git(['add', '.gitmodules'], m3.checkout)
-    git(['commit', '--quiet', '-m', 'add gitmodules'], m3.checkout)
-    managed = await assessmentOf(m3.workspaceId, taskC)
-    assert.equal(managed.inventory?.trackedChanges, 0)
-    assert.equal(managed.evidence?.verdict, 'invalid')
-    assert.ok(
-      managed.reasons.some(reason => reason.includes('module/')),
-      managed.reasons.join(' ')
-    )
+      writeFileSync(join(m3.checkout, '.gitmodules'), '[submodule "module"]\n\tpath = module\n')
+      git(['add', '.gitmodules'], m3.checkout)
+      git(['commit', '--quiet', '-m', 'add gitmodules'], m3.checkout)
+      managed = await assessmentOf(m3.workspaceId, taskC)
+      assert.equal(managed.inventory?.trackedChanges, 0)
+      assert.equal(managed.evidence?.verdict, 'invalid')
+      assert.ok(
+        managed.reasons.some(reason => reason.includes('module/')),
+        managed.reasons.join(' ')
+      )
 
-    rmSync(join(m3.checkout, '.gitmodules'))
-    managed = await assessmentOf(m3.workspaceId, taskC)
-    assert.equal(managed.evidence?.verdict, 'invalid')
-    assert.ok(
-      managed.reasons.some(reason => reason.includes('module/')),
-      managed.reasons.join(' ')
-    )
+      rmSync(join(m3.checkout, '.gitmodules'))
+      managed = await assessmentOf(m3.workspaceId, taskC)
+      assert.equal(managed.evidence?.verdict, 'invalid')
+      assert.ok(
+        managed.reasons.some(reason => reason.includes('module/')),
+        managed.reasons.join(' ')
+      )
+      git(['checkout', '--quiet', '--', '.gitmodules'], m3.checkout)
 
-    rmSync(modulePath, { recursive: true, force: true })
-    git(['reset', '--quiet', '--hard', beforeSubmoduleCommit], m3.checkout)
-  })
+      rmSync(modulePath, { recursive: true, force: true })
+      mkdirSync(modulePath)
+      managed = await assessmentOf(m3.workspaceId, taskC)
+      assert.equal(managed.inventory?.trackedChanges, 0)
+      assert.equal(
+        managed.evidence?.verdict,
+        'valid',
+        `an empty uninitialized mountpoint does not block: ${managed.reasons.join(' ')}`
+      )
+      assert.notEqual(verdictName(managed.completion), 'retained:evidence-blocked')
+
+      writeFileSync(join(modulePath, 'stray.txt'), 'Git status does not see this\n')
+      managed = await assessmentOf(m3.workspaceId, taskC)
+      assert.equal(managed.inventory?.trackedChanges, 0, 'git status ignores the stray file')
+      assert.equal(managed.evidence?.verdict, 'invalid')
+      assert.equal(verdictName(managed.completion), 'retained:evidence-blocked')
+      assert.ok(managed.completion.reason.includes('module/'), managed.completion.reason)
+
+      rmSync(modulePath, { recursive: true, force: true })
+      symlinkSync(sandbox, modulePath)
+      managed = await assessmentOf(m3.workspaceId, taskC)
+      assert.equal(
+        verdictName(managed.completion),
+        'retained:residue-unreadable',
+        `Git refuses to read a symlink mountpoint, so it blocks: ${managed.reasons.join(' ')}`
+      )
+      rmSync(modulePath)
+
+      managed = await assessmentOf(m3.workspaceId, taskC)
+      assert.equal(
+        managed.evidence?.verdict,
+        'invalid',
+        'a deleted mountpoint is a submodule change'
+      )
+      assert.ok(
+        managed.reasons.some(reason => reason.includes('Submodule change blocks cleanup: module/')),
+        managed.reasons.join(' ')
+      )
+      rmSync(modulePath, { recursive: true, force: true })
+      git(['reset', '--quiet', '--hard', beforeSubmoduleCommit], m3.checkout)
+    }
+  )
+  await claim(
+    'in a repository with a committed submodule, the quit sweep removes a clean managed worktree whose mountpoint Git left empty and exits 0, while one with a file in the mountpoint, or whose deinitialized submodule repository still sits in its Git directory, is retained as evidence-blocked, still exits 0 and is offered for release',
+    async () => {
+      const submoduleRoot = join(sandbox, 'submodule-authority')
+      const submoduleRepo = join(sandbox, 'submodule-repo')
+      initRepository(submoduleRepo)
+      const submoduleSource = join(sandbox, 'submodule-source')
+      initRepository(submoduleSource)
+      mkdirSync(join(submoduleRepo, 'vendor', 'pi'), { recursive: true })
+      git(['update-index', '--add', '--cacheinfo', `160000,${mainCommit},vendor/pi`], submoduleRepo)
+      writeFileSync(
+        join(submoduleRepo, '.gitmodules'),
+        `[submodule "vendor/pi"]\n\tpath = vendor/pi\n\turl = ${submoduleSource}\n`
+      )
+      git(['add', '.gitmodules'], submoduleRepo)
+      git(['commit', '--quiet', '-m', 'add submodule'], submoduleRepo)
+      const submodules = await openLifecycle({ root: submoduleRoot })
+      try {
+        const clean = await allocateManaged(submodules, userCheckout(submoduleRepo))
+        const stray = await allocateManaged(submodules, userCheckout(submoduleRepo))
+        const cleanMount = join(clean.managed.checkout, 'vendor', 'pi')
+        assert.ok(statSync(cleanMount).isDirectory(), 'git worktree add leaves the mountpoint')
+        writeFileSync(join(stray.managed.checkout, 'vendor', 'pi', 'stray.txt'), 'stray\n')
+        const deinited = await allocateManaged(submodules, userCheckout(submoduleRepo))
+        const submoduleGit = (args: readonly string[], cwd = deinited.managed.checkout) =>
+          git(['-c', 'protocol.file.allow=always', ...args], cwd)
+        submoduleGit(['submodule', '--quiet', 'update', '--init', 'vendor/pi'])
+        const deinitedMount = join(deinited.managed.checkout, 'vendor', 'pi')
+        submoduleGit(['config', 'user.name', 'Release Check'], deinitedMount)
+        submoduleGit(['config', 'user.email', 'release-check@example.invalid'], deinitedMount)
+        submoduleGit(['commit', '--quiet', '--allow-empty', '-m', 'local only'], deinitedMount)
+        submoduleGit(['submodule', '--quiet', 'update', 'vendor/pi'])
+        submoduleGit(['submodule', '--quiet', 'deinit', 'vendor/pi'])
+        assert.deepEqual(readdirSync(deinitedMount), [], 'deinit leaves an empty mountpoint')
+        const deinitedAssessment = only(
+          await submodules.check(deinited.taskId),
+          deinited.managed.workspaceId
+        )
+        assert.equal(deinitedAssessment.inventory?.trackedChanges, 0, 'Git status sees nothing')
+        assert.equal(
+          verdictName(deinitedAssessment.completion),
+          'retained:evidence-blocked',
+          deinitedAssessment.reasons.join(' | ')
+        )
+        const cleanAssessment = only(
+          await submodules.check(clean.taskId),
+          clean.managed.workspaceId
+        )
+        assert.equal(cleanAssessment.evidence?.verdict, 'valid', cleanAssessment.reasons.join(' '))
+        assert.equal(verdictName(cleanAssessment.completion), 'nothing-left')
+
+        const receipt = await submodules.sweep({
+          moment: 'quit',
+          anchorWorkspaceId: clean.repoWorkspaceId,
+          delegatedCwds: [],
+          occupiedPaths: [],
+        })
+        const rowOf = (workspaceId: WorkspaceId) => {
+          const found = receipt.rows.find(
+            row => row.kind === 'workspace' && row.workspaceId === workspaceId
+          )
+          if (found?.kind !== 'workspace')
+            throw new Error(`no sweep row for ${workspaceId}: ${JSON.stringify(receipt)}`)
+          return found
+        }
+        assert.equal(rowOf(clean.managed.workspaceId).outcome, 'removed')
+        assert.ok(!existsSync(clean.managed.checkout))
+        const kept = rowOf(stray.managed.workspaceId)
+        assert.equal(verdictName(kept.verdict), 'retained:evidence-blocked', kept.reason)
+        assert.equal(kept.outcome, 'retained')
+        assert.ok(kept.reason.includes('vendor/pi/'), kept.reason)
+        assert.ok(existsSync(join(stray.managed.checkout, 'vendor', 'pi', 'stray.txt')))
+        assert.equal(sweepExitCode(receipt), 0, JSON.stringify(receipt.rows))
+        assert.equal(
+          verdictName(rowOf(deinited.managed.workspaceId).verdict),
+          'retained:evidence-blocked'
+        )
+        assert.ok(existsSync(deinited.managed.checkout))
+        assert.equal(sweepExitCode(receipt), 0, JSON.stringify(receipt.rows))
+        assert.deepEqual(
+          tasksToRelease(receipt).toSorted(),
+          [stray.taskId, deinited.taskId].toSorted()
+        )
+        const released = await submodules.release(stray.taskId)
+        assert.equal(resultOf(released, stray.managed.workspaceId).outcome, 'removed')
+      } finally {
+        await submodules.close()
+      }
+    }
+  )
   await claim(
     'Git state inspection does not execute configured diff or textconv commands',
     async () => {
@@ -1494,7 +1629,9 @@ try {
             import { openLifecycle } from ${JSON.stringify(new URL('./workspace-test-lifecycle.ts', import.meta.url).href)}
             const lifecycle = await openLifecycle({ root: ${JSON.stringify(readRoot)} })
             const attachment = await lifecycle.attach({ conversation: ${JSON.stringify(conversation())}, cwd: ${JSON.stringify(readRepo)} })
-            await attachment.authorize({ kind: 'read' })
+            const execution = { sessionId: 'killed', taskKey: 'killed-task', attemptId: 'killed-attempt', generation: '1' }
+            const read = await attachment.authorize({ kind: 'read', execution })
+            await attachment.reportExecution(read.grant, { kind: 'launch-intent', execution })
             process.kill(process.pid, 'SIGKILL')
           `,
         ],
@@ -1599,7 +1736,9 @@ try {
             import { openLifecycle } from ${JSON.stringify(new URL('./workspace-test-lifecycle.ts', import.meta.url).href)}
             const lifecycle = await openLifecycle({ root: ${JSON.stringify(unreservedRoot)} })
             const attachment = await lifecycle.attach({ conversation: ${JSON.stringify(conversation())}, cwd: ${JSON.stringify(unreservedRepo)} })
-            await attachment.authorize({ kind: 'read' })
+            const execution = { sessionId: 'killed', taskKey: 'killed-task', attemptId: 'killed-attempt', generation: '1' }
+            const read = await attachment.authorize({ kind: 'read', execution })
+            await attachment.reportExecution(read.grant, { kind: 'launch-intent', execution })
             process.kill(process.pid, 'SIGKILL')
           `,
         ],
@@ -1621,7 +1760,7 @@ try {
       const [before] = await unreserved.inspect({ cwd: unreservedRepo })
       assert.equal(before?.outcome, 'blocked', 'the abandoned read blocks the checkout')
       assert.equal(before.taskId, undefined, 'no task reserves the checkout')
-      assert.equal(before.uses.length, 3)
+      assert.equal(before.uses.length, 4, 'the killed read and its launched run stay recorded')
 
       const receipt = await unreserved.sweep({
         moment: 'quit',

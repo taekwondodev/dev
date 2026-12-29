@@ -29,6 +29,7 @@ import {
 } from './domain.ts'
 import { acquirePathGates, releaseGates } from './runtime-coordination.ts'
 import { checkoutHead } from './git.ts'
+import { settleEndedSessionUses } from './inspect.ts'
 import {
   assertNoUnresolvedRelease,
   getReservation,
@@ -104,6 +105,7 @@ export const selectWorkspace = (
         ...(targetHead === undefined ? {} : { head: targetHead }),
       }
   }
+  settleEndedSessionUses(authority, target.repo, [target.workspace.id])
   const targetUses = inDb(authority, target.repo, db => getActiveUseRows(db, target.workspace.id))
   if (targetUses.some(use => use.access === 'write' && !state.leases.has(use.id)))
     blocked(`Another writer may still be active: ${target.workspace.path}`)

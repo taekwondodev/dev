@@ -80,7 +80,7 @@ const assess = (fields: Partial<Parameters<typeof assessWorkspace>[0]>) =>
     unresolved: false,
     unknown: [],
     live: false,
-    abandoned: () => [],
+    abandoned: [],
     reserved: false,
     ...fields,
   })
@@ -217,7 +217,7 @@ try {
         agentNextText(reserved),
         "Once nothing still works in any of the task's checkouts, the user may run dev workspace release task-2, which deletes all of that task's managed worktrees and artifacts."
       )
-      const blocked = assess({ abandoned: () => ['use-2'] }).nextAction
+      const blocked = assess({ abandoned: ['use-2'] }).nextAction
       assert.equal(
         terminalNextText(blocked),
         'Do not write here or retry those operations. Once nothing ended sessions started still works here, quit dev in this repository to clear their records.'
@@ -230,7 +230,7 @@ try {
         assess({
           identityReason: 'The checkout moved.',
           unknown: ['use-1'],
-          abandoned: () => ['use-2'],
+          abandoned: ['use-2'],
         }).reason,
         'The checkout moved. Dev could not confirm operations use-1 stopped. Operations use-2 of ended sessions may still be running.'
       )

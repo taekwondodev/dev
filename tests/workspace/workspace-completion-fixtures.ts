@@ -12,6 +12,7 @@ export const managedFacts = (overrides: Partial<CompletionFacts> = {}): Completi
   attemptsQuiescent: true,
   branch: undefined,
   residue: { tracked: 0, untracked: 0 },
+  evidenceBlockers: [],
   ownCommits: false,
   integration: integrationUnknown('Integration is not needed here.'),
   ...overrides,

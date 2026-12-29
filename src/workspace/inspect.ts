@@ -5,6 +5,7 @@ import type { ReleaseDecider, WorkspaceHead, WorkspaceId, WorkspaceView } from '
 import { incarnationHeld } from './runtime-coordination.ts'
 import { canonicalGitWorkspace, worktreeHeads, workspaceHeadsFor } from './git.ts'
 import {
+  activeDependentUses,
   getAllReservations,
   getAllUseRowsForActiveWorkspaces,
   getAllWorkspaces,
@@ -13,9 +14,12 @@ import {
   getReservation,
   confirmedReleases,
   getUse,
+  getActiveUseRows,
   getUseRows,
   isActiveUse,
+  mayOutliveSession,
   openOperations,
+  saveUse,
   type OperationRecord,
   type ReleaseOperationRecord,
   type ReservationRecord,
@@ -24,7 +28,8 @@ import {
 } from './records.ts'
 import { errorText, hasErrorCode } from '../core/error-text.ts'
 import { instruction, pendingStage, releaseNext } from './labels.ts'
-import { lstatIfExists } from './platform.ts'
+import { lstatIfExists, now } from './platform.ts'
+import { transaction } from './sqlite.ts'
 
 const logAvailability = (path: string): boolean | undefined => {
   try {
@@ -55,7 +60,7 @@ export const assessWorkspace = (input: {
   readonly unresolved: boolean
   readonly unknown: readonly string[]
   readonly live: boolean
-  readonly abandoned: () => readonly string[]
+  readonly abandoned: readonly string[]
   readonly reserved: boolean
   readonly taskId?: string
 }): Pick<WorkspaceView, 'outcome' | 'reason' | 'nextAction'> => {
@@ -64,7 +69,7 @@ export const assessWorkspace = (input: {
       ? undefined
       : `Earlier operation ${input.pending.id}: ${pendingStage(input.pending.stage)}; checking does not redo it.`
   const taskId = input.reserved ? (input.taskId ?? '<taskId>') : undefined
-  const abandoned = input.abandoned()
+  const { abandoned } = input
   const blockers = [
     ...(input.unknown.length > 0
       ? [`Dev could not confirm operations ${input.unknown.join(', ')} stopped.`]
@@ -124,15 +129,21 @@ export const assessWorkspace = (input: {
   }
 }
 
-const stillActive = (db: DatabaseSync, useId: WorkspaceId): boolean => {
+const stillActive = (db: DatabaseSync, useId: WorkspaceId): UseRecord | undefined => {
   const current = getUse(db, useId)
-  return current !== undefined && isActiveUse(current)
+  return current !== undefined && isActiveUse(current) ? current : undefined
 }
-export const abandonedUseIds = (
+
+export interface EndedSessionUses {
+  readonly abandoned: readonly WorkspaceId[]
+  readonly stopped: readonly UseRecord[]
+}
+
+export const endedSessionUses = (
   authority: WorkspaceAuthority,
   db: DatabaseSync,
   uses: readonly UseRecord[]
-): readonly WorkspaceId[] => {
+): EndedSessionUses => {
   const heldByIncarnation = new Map<WorkspaceId, boolean>()
   const isHeld = (incarnation: WorkspaceId): boolean => {
     const cached = heldByIncarnation.get(incarnation)
@@ -141,9 +152,71 @@ export const abandonedUseIds = (
     heldByIncarnation.set(incarnation, live)
     return live
   }
-  return uses
-    .filter(use => isActiveUse(use) && !isHeld(use.incarnation) && stillActive(db, use.id))
-    .map(use => use.id)
+  const ended = new Map<WorkspaceId, UseRecord>()
+  for (const use of uses) {
+    if (!isActiveUse(use) || isHeld(use.incarnation)) continue
+    const current = stillActive(db, use.id)
+    if (current !== undefined) ended.set(current.id, current)
+  }
+  const stoppedWith = (use: UseRecord, seen: Set<WorkspaceId>): boolean => {
+    if (mayOutliveSession(use) || seen.has(use.id)) return false
+    seen.add(use.id)
+    return uses.every(dependent => {
+      if (dependent.withinUseId !== use.id || !isActiveUse(dependent)) return true
+      const endedDependent = ended.get(dependent.id)
+      return endedDependent !== undefined && stoppedWith(endedDependent, seen)
+    })
+  }
+  const abandoned: WorkspaceId[] = []
+  const stopped: UseRecord[] = []
+  for (const use of ended.values()) {
+    if (stoppedWith(use, new Set())) stopped.push(use)
+    else abandoned.push(use.id)
+  }
+  return { abandoned, stopped }
+}
+
+export const ENDED_SESSION_REASON = 'session-exited-without-closing'
+
+export const settleEndedSessionUses = (
+  authority: WorkspaceAuthority,
+  repo: WorkspaceId,
+  workspaceIds: readonly WorkspaceId[]
+): void => {
+  const stopped = inDb(authority, repo, db =>
+    workspaceIds.flatMap(id => endedSessionUses(authority, db, getActiveUseRows(db, id)).stopped)
+  )
+  if (stopped.length === 0) return
+  const dependentsFirst = stopped.toSorted(
+    (left, right) =>
+      Number(left.withinUseId === undefined) - Number(right.withinUseId === undefined)
+  )
+  inDb(authority, repo, db =>
+    transaction(db, () => {
+      for (const use of dependentsFirst) {
+        const current = getUse(db, use.id)
+        if (
+          current === undefined ||
+          current.revision !== use.revision ||
+          !isActiveUse(current) ||
+          activeDependentUses(db, current.id).length > 0
+        )
+          continue
+        saveUse(
+          db,
+          {
+            ...current,
+            stage: 'quiescent',
+            reason: ENDED_SESSION_REASON,
+            revision: current.revision + 1,
+            updatedAt: now(),
+          },
+          current,
+          true
+        )
+      }
+    })
+  )
 }
 
 const LISTED_PATHS = 5
@@ -213,6 +286,8 @@ export const workspaceStanding = (
     } catch (cause) {
       identityReason = errorText(cause)
     }
+  const ended = endedSessionUses(authority, db, uses)
+  const stopped = new Set(ended.stopped.map(use => use.id))
   return {
     ...assessWorkspace({
       identityReason,
@@ -220,8 +295,8 @@ export const workspaceStanding = (
       pending: pending[0],
       unresolved: pending.some(operation => operation.stage !== 'intent'),
       unknown: uses.filter(use => use.stage === 'unknown').map(use => use.id),
-      live: uses.some(use => isActiveUse(use)),
-      abandoned: () => abandonedUseIds(authority, db, uses),
+      live: uses.some(use => isActiveUse(use) && !stopped.has(use.id)),
+      abandoned: ended.abandoned,
       reserved,
       ...(taskId === undefined ? {} : { taskId }),
     }),

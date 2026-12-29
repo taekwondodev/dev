@@ -728,7 +728,9 @@ try {
         import { openLifecycle } from ${JSON.stringify(moduleUrl)}
         const lifecycle = await openLifecycle({ root: ${JSON.stringify(root)} })
         const attachment = await lifecycle.attach({ conversation: ${JSON.stringify(conversation('unborn-crashed'))}, cwd: ${JSON.stringify(unbornRepo)} })
-        await attachment.authorize({ kind: 'write' })
+        const execution = ${JSON.stringify(processExecution('unborn-crashed'))}
+        const run = await attachment.authorize({ kind: 'write', execution })
+        await attachment.reportExecution(run.grant, { kind: 'launch-intent', execution })
         process.kill(process.pid, 'SIGKILL')
       `).then(
         () => assert.fail('the crashing child must not exit cleanly'),
@@ -748,7 +750,7 @@ try {
       assert.deepEqual(
         (await lifecycle.inspect({ cwd: unbornRepo })).map(view => view.taskId),
         [crashedTask],
-        'the write use a killed session left keeps its reservation'
+        'the run a killed session launched keeps its reservation'
       )
     }
   )

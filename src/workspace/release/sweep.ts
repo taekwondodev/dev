@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { errorText } from '../../core/error-text.ts'
 import { holdExistingInstallationForRemoval } from '../../core/lock-file.ts'
-import { inDb, type WorkspaceAuthority } from '../authority.ts'
+import { inDb, taskWorkspaces, type WorkspaceAuthority } from '../authority.ts'
 import { RETAINED, roleOf } from '../completion.ts'
 import {
   requireReview,
@@ -14,7 +14,7 @@ import {
 } from '../domain.ts'
 import { createGitObservationCache } from '../evidence/inventory.ts'
 import { removeWorktreeAsync } from '../git.ts'
-import { checkoutMissing } from '../inspect.ts'
+import { checkoutMissing, settleEndedSessionUses } from '../inspect.ts'
 import { releaseOnceStopped } from '../labels.ts'
 import { isWithin } from '../paths.ts'
 import { hash, now } from '../platform.ts'
@@ -210,6 +210,7 @@ const attemptUnderGates = async (
     ...(context.own === undefined ? {} : { own: context.own }),
     ...(context.gitCache === undefined ? {} : { gitCache: context.gitCache }),
   }
+  settleEndedSessionUses(authority, repo, [workspaceId])
   const fresh = await assessWorkspaceAsync(authority, repo, workspaceId, uncachedContext)
   if (fresh === undefined)
     return {
@@ -221,11 +222,6 @@ const attemptUnderGates = async (
     return {
       outcome: 'retained',
       reason: `It is no longer finished (${completion.reason}); nothing changed.`,
-    }
-  if (fresh.blockers.length > 0)
-    return {
-      outcome: 'retained',
-      reason: `${fresh.blockers.join(' ')} Nothing changed.`,
     }
   if (fresh.workspace.origin === 'pre-existing')
     return releaseFinishedReservation(authority, repo, fresh, input.moment)
@@ -350,14 +346,6 @@ const settleSweepTask = async (
         ...row,
         outcome: RETAINED[assessment.completion.retained].sweep,
         reason: assessment.completion.reason,
-      })
-      continue
-    }
-    if (entry.blockers.length > 0) {
-      sweep.rows.push({
-        ...row,
-        outcome: 'retained',
-        reason: entry.blockers.join(' '),
       })
       continue
     }
@@ -504,6 +492,8 @@ export const sweepRepositoryAtClose = async (
       }
       let assessed: readonly Assessed[]
       try {
+        for (const { repo, workspace } of taskWorkspaces(authority, taskId))
+          settleEndedSessionUses(authority, repo, [workspace.id])
         assessed = await assessTaskAtClose(authority, taskId, sweep.context)
       } catch (cause) {
         sweep.rows.push({

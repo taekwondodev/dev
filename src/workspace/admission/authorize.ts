@@ -47,7 +47,7 @@ import {
   hasNoCommits,
   type GitWorkspace,
 } from '../git.ts'
-import { lastUsedAt, workspaceStanding } from '../inspect.ts'
+import { lastUsedAt, settleEndedSessionUses, workspaceStanding } from '../inspect.ts'
 import { assertNonAdministrativePath, isWithin } from '../paths.ts'
 import { newId, now } from '../platform.ts'
 import {
@@ -340,6 +340,7 @@ const admitFrom = async <Reply>(
       source.binding.taskId ?? newId(),
       operation.execution
     )
+  settleEndedSessionUses(authority, source.repo, [source.workspace.id])
   const reservation = inDb(authority, source.repo, db => getReservation(db, source.workspace.id))
   const writers = foreignWriters(state, source.workspace.id)
   const unborn = hasNoCommits(source.git)
@@ -528,6 +529,7 @@ const reserveForeignWriter = (
   }
   const remedy = `delegate the change with work delegate and a cwd in that checkout, or wait for that task`
   const taskId = state.foreignTasks.get(workspace.id) ?? newId()
+  settleEndedSessionUses(authority, repo, [workspace.id])
   const reservation = inDb(authority, repo, db => getReservation(db, workspace.id))
   const writers = foreignWriters(state, workspace.id)
   const takeover: Takeover | undefined =

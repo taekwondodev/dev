@@ -48,6 +48,7 @@ import { transaction } from './sqlite.ts'
 import { now, hash, lstatIfExists } from './platform.ts'
 import { resolveSelection } from './transitions.ts'
 import { missingCheckoutText } from './labels.ts'
+import { settleEndedSessionUses } from './inspect.ts'
 
 export const conversationRecordFromCanonical = (input: {
   readonly sessionId: string
@@ -162,6 +163,7 @@ export const attachConversation = async (
       if (input.selection !== undefined) {
         const selected = resolveSelection(authority, input.selection)
         validateWorkspaceIdentity(authority, selected.workspace)
+        settleEndedSessionUses(authority, selected.repo, [selected.workspace.id])
         ensureNoUnresolvedUse(authority, selected.repo, selected.workspace.id)
         const probe = acquirePathGates(authority.paths, selected.workspace.path, 'writer')
         releaseGates(probe)
@@ -339,6 +341,7 @@ export const assertCanContinue = (
   if (taskId === undefined) return
   const selected = resolveSelection(authority, { taskId, workspaceId })
   validateWorkspaceIdentity(authority, selected.workspace)
+  settleEndedSessionUses(authority, selected.repo, [selected.workspace.id])
   const blocking = inDb(authority, selected.repo, db => {
     assertNoUnresolvedRelease(db, selected.workspace.id)
     return getActiveUseRows(db, selected.workspace.id).filter(

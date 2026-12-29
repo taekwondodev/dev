@@ -418,6 +418,7 @@ export const RetainedReasonSchema = Schema.Literals([
   'use-live',
   'directory-missing',
   'residue-unreadable',
+  'evidence-blocked',
   'checkout-modified',
   'no-commits',
   'integration-unknown',

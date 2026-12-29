@@ -52,6 +52,15 @@ export const RETAINED: Record<
     sweep: 'retained',
     actions: taskId => [instruction('Fix the read error before cleanup.'), clear(taskId)],
   },
+  'evidence-blocked': {
+    sweep: 'retained',
+    actions: taskId => [
+      instruction(
+        'Resolve each blocker (resolve the conflict, or remove the nested repository or the files in the submodule directory), then check again.'
+      ),
+      clear(taskId),
+    ],
+  },
   'checkout-modified': {
     sweep: 'retained',
     actions: () => [
@@ -98,6 +107,7 @@ export interface CompletionFacts {
   readonly attemptsQuiescent: boolean
   readonly branch: string | undefined
   readonly residue: Residue | undefined
+  readonly evidenceBlockers: readonly string[]
   readonly ownCommits: boolean | undefined
   readonly integration: IntegrationFacts
 }
@@ -177,6 +187,18 @@ export const decideCompletion = (facts: CompletionFacts): CompletionVerdict => {
     )
   if (facts.residue === undefined)
     return retain('residue-unreadable', 'The worktree contents could not be read.')
+  if (facts.evidenceBlockers.length > 0)
+    return retain(
+      'evidence-blocked',
+      [
+        ...facts.evidenceBlockers,
+        ...(facts.ownCommits !== false && integration.headInTip.kind !== 'yes'
+          ? [
+              `Branch HEAD is not confirmed in the destination branch: ${integration.headInTip.reason}`,
+            ]
+          : []),
+      ].join(' ')
+    )
 
   const clean = isClean(facts.residue)
   if (

@@ -921,3 +921,6 @@ export const toBinding = (record: BindingRecord): WorkspaceBinding => ({
 })
 
 export const isActiveUse = (use: UseRecord): boolean => use.stage !== 'quiescent'
+
+export const mayOutliveSession = (use: UseRecord): boolean =>
+  use.stage === 'unknown' || (use.execution !== undefined && use.stage !== 'authorized')
