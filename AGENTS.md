@@ -4,7 +4,7 @@
 
 - **Primary measure & critical path:** Optimize human time to an accepted result and speed on cold startup, prompt-cache/compaction continuity, tool-turn friction, and concurrent Git/worktree ops.
 - **Complexity budget:** Spend complexity only on the critical path or observed evidence (`docs/performance/usage-baseline.json`); delete unused cold-path state. Reject speculative code, silent fallbacks, resident daemons, and divergent Pi forks.
-- **Scope:** Single macOS user, cooperative trust without OS sandbox ([Security](SECURITY.md)), 3 dev tools (`workspace`, `work`, `read_url`) plus surgical built-in overrides (`read`, `edit`, `bash`).
+- **Scope:** Single macOS user, cooperative trust without OS sandbox ([Security](SECURITY.md)), 3 dev tools (`workspace`, `work`, `read_url`) plus surgical built-in overrides (`read`, `edit`, `write`, `bash`).
 
 ## Boundaries
 

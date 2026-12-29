@@ -251,10 +251,10 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
       }
     )
     await claim(
-      'a child whose codemode description shows 12000 in its options example returns the output of a script without its own options whole between 10,000 and 12,000 tokens, cuts output between 12,000 and 25,000 tokens, and cuts multi-line output above 12,000 tokens with the warning, the saved full output and the lines to read from it, while the recorded call keeps the script as written',
+      'a child whose codemode description shows 16000 in its options example returns the output of a script without its own options whole between 10,000 and 16,000 tokens, cuts output between 16,000 and 25,000 tokens, and cuts multi-line output above 16,000 tokens with the warning, the saved full output and the lines to read from it, while the recorded call keeps the script as written',
       async () => {
-        const within = scriptOutput(22_000, 'WITHIN-MIDDLE')
-        const beyondChild = scriptOutput(30_000, 'BEYOND-CHILD')
+        const within = scriptOutput(30_000, 'WITHIN-MIDDLE')
+        const beyondChild = scriptOutput(36_000, 'BEYOND-CHILD')
         const child = await owner.run({
           taskId: 'child-output-limit',
           access: 'read-only',
@@ -299,7 +299,7 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
         for (const call of shown)
           assert.equal(
             call,
-            `options:${child.view.id}:// @options: {"max_output_tokens": 12000, "timeout_ms": 60000}`
+            `options:${child.view.id}:// @options: {"max_output_tokens": 16000, "timeout_ms": 60000}`
           )
       }
     )

@@ -1,6 +1,6 @@
-import { resolve } from 'node:path'
 import type { EditOperations, EditToolOptions } from '@earendil-works/pi-coding-agent'
 import type { PiApi } from './pi-runtime.ts'
+import { EDIT_MAX_BYTES, formatByteLimit, normalizeToolPath } from './tool-limits.ts'
 
 type EditDefinition = ReturnType<PiApi['createEditToolDefinition']>
 type EditExecute = EditDefinition['execute']
@@ -27,7 +27,37 @@ interface DevEditInput {
 const LINE_PREFIX = /^\d+\| /
 const LEADING_INDENT = /^[ \t]*/
 const MAX_HUNK_CONTEXT_LINES = 6
+const EDIT_LIMIT_LABEL = formatByteLimit(EDIT_MAX_BYTES)
 const hunkMutationQueues = new Map<string, Promise<void>>()
+
+class EditSizeLimitError extends Error {
+  readonly size: number
+  constructor(size: number) {
+    super(`File exceeds edit limit (${size} bytes)`)
+    this.size = size
+  }
+}
+
+const editExceedsError = (path: string, size: number): Error =>
+  new Error(
+    `edit did not run: ${path} is ${formatByteLimit(size)}, which exceeds edit's ${EDIT_LIMIT_LABEL} limit. Use bash to modify larger files.`
+  )
+
+const assertLocalFileWithinEditLimit = async (
+  absolutePath: string,
+  displayPath: string
+): Promise<void> => {
+  const fsPromises = process.getBuiltinModule('node:fs/promises')
+  let stats: Awaited<ReturnType<typeof fsPromises.stat>>
+  try {
+    stats = await fsPromises.stat(absolutePath)
+  } catch {
+    return
+  }
+  if (stats.isFile() && stats.size > EDIT_MAX_BYTES) {
+    throw editExceedsError(displayPath, stats.size)
+  }
+}
 
 const noop = (): void => undefined
 
@@ -108,9 +138,6 @@ const getLocalEditOperations = (): EditOperations => {
     access: path => fsPromises.access(path),
   }
 }
-
-const normalizeRequestedPath = (rawPath: string): string =>
-  rawPath.startsWith('@') ? rawPath.slice(1) : rawPath
 
 const normalizeToLF = (text: string): string => text.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
 
@@ -464,8 +491,18 @@ export const createDevEditToolDefinition = (
   cwd: string,
   options?: EditToolOptions
 ): EditDefinition => {
-  const base = api.createEditToolDefinition(cwd, options)
-  const ops = options?.operations ?? getLocalEditOperations()
+  const rawOps = options?.operations ?? getLocalEditOperations()
+  const ops: EditOperations = {
+    ...rawOps,
+    readFile: async targetPath => {
+      const buffer = await rawOps.readFile(targetPath)
+      if (buffer.byteLength > EDIT_MAX_BYTES) {
+        throw new EditSizeLimitError(buffer.byteLength)
+      }
+      return buffer
+    },
+  }
+  const base = api.createEditToolDefinition(cwd, { ...options, operations: ops })
 
   const execute: EditExecute = async (toolCallId, rawParams, signal, onUpdate, ctx) => {
     const params = rawParams as unknown as DevEditInput
@@ -475,129 +512,141 @@ export const createDevEditToolDefinition = (
       throw new Error('Edit tool input cannot combine hunks and edits in the same call.')
     }
 
-    const absolutePath = resolve(ctx?.cwd || cwd, normalizeRequestedPath(params.path))
+    const absolutePath = normalizeToolPath(params.path, ctx?.cwd || cwd)
+    if (options?.operations === undefined) {
+      await assertLocalFileWithinEditLimit(absolutePath, params.path)
+    }
 
-    if (hasHunks && params.hunks !== undefined) {
-      if (signal?.aborted) throw new Error('Operation aborted')
-      await ops.access(absolutePath)
-      if (signal?.aborted) throw new Error('Operation aborted')
-      const rawContent = (await ops.readFile(absolutePath)).toString('utf8')
-      if (signal?.aborted) throw new Error('Operation aborted')
-      const { body } = splitBom(rawContent)
-      const normalized = normalizeToLF(body)
-      const fuzzy = normalizeForFuzzyUniqueness(normalized)
-      const lines = normalized.split('\n')
-      const hunks = normalizeHunks(params.hunks, lines.length)
-
-      const derivedEdits = deriveUniqueEditsFromHunks(normalized, fuzzy, lines, hunks)
-      if (derivedEdits !== undefined) {
-        return base.execute(
-          toolCallId,
-          { path: params.path, edits: [...derivedEdits] },
-          signal,
-          onUpdate,
-          ctx
-        )
-      }
-
-      return withLocalMutationQueue(absolutePath, async () => {
+    try {
+      if (hasHunks && params.hunks !== undefined) {
         if (signal?.aborted) throw new Error('Operation aborted')
         await ops.access(absolutePath)
         if (signal?.aborted) throw new Error('Operation aborted')
-        const currentRaw = (await ops.readFile(absolutePath)).toString('utf8')
+        const rawContent = (await ops.readFile(absolutePath)).toString('utf8')
         if (signal?.aborted) throw new Error('Operation aborted')
-        const currentSplit = splitBom(currentRaw)
-        const lineEnding = detectLineEnding(currentSplit.body)
-        const currentNormalized = normalizeToLF(currentSplit.body)
-        const currentLines = currentNormalized.split('\n')
-        const currentHunks = normalizeHunks(params.hunks ?? [], currentLines.length)
-        const nextLines = [...currentLines]
-        for (let index = currentHunks.length - 1; index >= 0; index -= 1) {
-          const hunk = currentHunks[index]
-          if (hunk === undefined) continue
-          const deleteCount = Math.max(0, hunk.endLine - hunk.startLine + 1)
-          nextLines.splice(hunk.startLine - 1, deleteCount, ...hunk.replacement)
-        }
-        const nextNormalized = nextLines.join('\n')
-        if (nextNormalized === currentNormalized) {
-          throw new Error(
-            `No changes made to ${params.path}. The hunks produced identical content.`
-          )
-        }
-        const finalBody =
-          lineEnding === '\n' ? nextNormalized : nextNormalized.replaceAll('\n', lineEnding)
-        await ops.writeFile(absolutePath, `${currentSplit.bom}${finalBody}`)
-        const { diff, patch } = renderUnifiedHunkPatch(params.path, currentLines, currentHunks)
-        const firstChangedLine = currentHunks[0]?.startLine
-        return {
-          content: [
-            {
-              type: 'text',
-              text: `Successfully applied ${currentHunks.length} hunk(s) to ${params.path} (${currentLines.length} -> ${nextLines.length} lines).`,
-            },
-          ],
-          details: {
-            diff,
-            patch,
-            ...(firstChangedLine === undefined ? {} : { firstChangedLine }),
-          },
-        } as EditResult
-      })
-    }
+        const { body } = splitBom(rawContent)
+        const normalized = normalizeToLF(body)
+        const fuzzy = normalizeForFuzzyUniqueness(normalized)
+        const lines = normalized.split('\n')
+        const hunks = normalizeHunks(params.hunks, lines.length)
 
-    if (!hasEdits || params.edits === undefined) {
-      return base.execute(toolCallId, rawParams, signal, onUpdate, ctx)
-    }
-
-    const rawEdits = params.edits as readonly TextReplacementEdit[]
-
-    try {
-      return await base.execute(
-        toolCallId,
-        { path: params.path, edits: [...rawEdits] },
-        signal,
-        onUpdate,
-        ctx
-      )
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      if (!/Could not find/.test(message)) throw error
-      let fileText: string
-      try {
-        fileText = normalizeToLF(splitBom((await ops.readFile(absolutePath)).toString('utf8')).body)
-      } catch {
-        throw error
-      }
-      let repairedAny = false
-      const repairedEdits = rawEdits.map(edit => {
-        if (fileText.includes(normalizeToLF(edit.oldText))) return edit
-        const repaired = tryEscapeAndIndentRepair(fileText, edit.oldText, edit.newText)
-        if (repaired === undefined) return edit
-        repairedAny = true
-        return repaired
-      })
-      if (repairedAny) {
-        try {
+        const derivedEdits = deriveUniqueEditsFromHunks(normalized, fuzzy, lines, hunks)
+        if (derivedEdits !== undefined) {
           return await base.execute(
             toolCallId,
-            { path: params.path, edits: repairedEdits },
+            { path: params.path, edits: [...derivedEdits] },
             signal,
             onUpdate,
             ctx
           )
-        } catch {}
+        }
+
+        return await withLocalMutationQueue(absolutePath, async () => {
+          if (signal?.aborted) throw new Error('Operation aborted')
+          await ops.access(absolutePath)
+          if (signal?.aborted) throw new Error('Operation aborted')
+          const currentRaw = (await ops.readFile(absolutePath)).toString('utf8')
+          if (signal?.aborted) throw new Error('Operation aborted')
+          const currentSplit = splitBom(currentRaw)
+          const lineEnding = detectLineEnding(currentSplit.body)
+          const currentNormalized = normalizeToLF(currentSplit.body)
+          const currentLines = currentNormalized.split('\n')
+          const currentHunks = normalizeHunks(params.hunks ?? [], currentLines.length)
+          const nextLines = [...currentLines]
+          for (let index = currentHunks.length - 1; index >= 0; index -= 1) {
+            const hunk = currentHunks[index]
+            if (hunk === undefined) continue
+            const deleteCount = Math.max(0, hunk.endLine - hunk.startLine + 1)
+            nextLines.splice(hunk.startLine - 1, deleteCount, ...hunk.replacement)
+          }
+          const nextNormalized = nextLines.join('\n')
+          if (nextNormalized === currentNormalized) {
+            throw new Error(
+              `No changes made to ${params.path}. The hunks produced identical content.`
+            )
+          }
+          const finalBody =
+            lineEnding === '\n' ? nextNormalized : nextNormalized.replaceAll('\n', lineEnding)
+          await ops.writeFile(absolutePath, `${currentSplit.bom}${finalBody}`)
+          const { diff, patch } = renderUnifiedHunkPatch(params.path, currentLines, currentHunks)
+          const firstChangedLine = currentHunks[0]?.startLine
+          return {
+            content: [
+              {
+                type: 'text',
+                text: `Successfully applied ${currentHunks.length} hunk(s) to ${params.path} (${currentLines.length} -> ${nextLines.length} lines).`,
+              },
+            ],
+            details: {
+              diff,
+              patch,
+              ...(firstChangedLine === undefined ? {} : { firstChangedLine }),
+            },
+          } as EditResult
+        })
       }
-      const failing = rawEdits.find(edit => !fileText.includes(normalizeToLF(edit.oldText)))
-      const diagnostic =
-        failing === undefined ? '' : findBestMatchDiagnostic(fileText, failing.oldText)
-      throw diagnostic === '' ? error : new Error(`${message}${diagnostic}`)
+
+      if (!hasEdits || params.edits === undefined) {
+        return await base.execute(toolCallId, rawParams, signal, onUpdate, ctx)
+      }
+
+      const rawEdits = params.edits as readonly TextReplacementEdit[]
+
+      try {
+        return await base.execute(
+          toolCallId,
+          { path: params.path, edits: [...rawEdits] },
+          signal,
+          onUpdate,
+          ctx
+        )
+      } catch (error) {
+        if (error instanceof EditSizeLimitError) throw error
+        const message = error instanceof Error ? error.message : String(error)
+        if (!/Could not find/.test(message)) throw error
+        let fileText: string
+        try {
+          fileText = normalizeToLF(
+            splitBom((await ops.readFile(absolutePath)).toString('utf8')).body
+          )
+        } catch {
+          throw error
+        }
+        let repairedAny = false
+        const repairedEdits = rawEdits.map(edit => {
+          if (fileText.includes(normalizeToLF(edit.oldText))) return edit
+          const repaired = tryEscapeAndIndentRepair(fileText, edit.oldText, edit.newText)
+          if (repaired === undefined) return edit
+          repairedAny = true
+          return repaired
+        })
+        if (repairedAny) {
+          try {
+            return await base.execute(
+              toolCallId,
+              { path: params.path, edits: repairedEdits },
+              signal,
+              onUpdate,
+              ctx
+            )
+          } catch {}
+        }
+        const failing = rawEdits.find(edit => !fileText.includes(normalizeToLF(edit.oldText)))
+        const diagnostic =
+          failing === undefined ? '' : findBestMatchDiagnostic(fileText, failing.oldText)
+        throw diagnostic === '' ? error : new Error(`${message}${diagnostic}`)
+      }
+    } catch (error) {
+      if (error instanceof EditSizeLimitError) {
+        throw editExceedsError(params.path, error.size)
+      }
+      throw error
     }
   }
 
   return {
     ...base,
-    description:
-      'Edit a single file using line-range `hunks` (`startLine`, `endLine`, `newLines` — preferred with numbered `read` output) or exact-text `edits` (`oldText`, `newText`). Prefer `hunks` with `newLines` to avoid multiline escaping errors.',
+    description: `Edit a single file (up to ${EDIT_LIMIT_LABEL}) using line-range \`hunks\` (\`startLine\`, \`endLine\`, \`newLines\`; preferred with numbered \`read\` output) or exact-text \`edits\` (\`oldText\`, \`newText\`). Prefer \`hunks\` with \`newLines\` to avoid multiline escaping errors.`,
     parameters: editParameters,
     prepareArguments: input =>
       prepareDevEditArguments(base.prepareArguments, input) as Parameters<EditExecute>[1],

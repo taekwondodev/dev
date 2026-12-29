@@ -171,9 +171,9 @@ try { await tools.rogue({}); rogueOutcome = 'ran' } catch (error) { rogueOutcome
 return { read, page, rogueOutcome, models: typeof models }
 `
 const largeOutputScript =
-  "text('HEAD-MARK' + 'a'.repeat(22000) + 'LEAD-MIDDLE' + 'b'.repeat(22000) + 'TAIL-MARK')"
+  "text('HEAD-MARK' + 'a'.repeat(30000) + 'LEAD-MIDDLE' + 'b'.repeat(30000) + 'TAIL-MARK')"
 const cutOutputScript =
-  "text('HEAD-MARK' + 'a'.repeat(30000) + 'LEAD-CUT' + 'b'.repeat(30000) + 'TAIL-MARK')"
+  "text('HEAD-MARK' + 'a'.repeat(36000) + 'LEAD-CUT' + 'b'.repeat(36000) + 'TAIL-MARK')"
 const script = scripted([
   [toolCall('direct-read', 'read', { path: 'AGENTS.md' })],
   [toolCall('direct', 'read_url', { url })],
@@ -362,12 +362,12 @@ try {
     assert.ok(script.calls() >= 5, 'the model was asked again after the refusal')
   })
   await claim(
-    "a lead script without its own options returns output between Pi's 10,000-token default and 12,000 tokens whole, cuts output above 12,000 tokens, and every request shows 12000 in the options example of the codemode description",
+    "a lead script without its own options returns output between Pi's 10,000-token default and 16,000 tokens whole, cuts output above 16,000 tokens, and every request shows 16000 in the options example of the codemode description",
     () => {
       assert.ok(codemodeDescriptions.length >= 5)
       for (const description of codemodeDescriptions) {
         assert.ok(
-          description.includes('// @options: {"max_output_tokens": 12000, "timeout_ms": 60000}'),
+          description.includes('// @options: {"max_output_tokens": 16000, "timeout_ms": 60000}'),
           description.slice(0, 900)
         )
         assert.doesNotMatch(description, /max_output_tokens": 10000/)

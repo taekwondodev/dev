@@ -17,6 +17,7 @@ import { globalPiAgentDir, globalPiAuthPath } from '../../launcher/preferences.t
 import { createDevBashToolDefinition } from '../../core/bash-tool.ts'
 import { createDevEditToolDefinition } from '../../core/edit-tool.ts'
 import { createDevReadExtension } from '../../core/read-tool.ts'
+import { createDevWriteToolDefinition } from '../../core/write-tool.ts'
 import { loadPi, type PiApi } from '../../core/pi-runtime.ts'
 import { acquireRuntime } from '../../workspace/runtime-coordination.ts'
 import {
@@ -616,7 +617,7 @@ export const acquireSession = Effect.fn('acquireSession')(function* (
         })
       ),
       loaded.api.defineTool(
-        loaded.api.createWriteToolDefinition(request.cwd, {
+        createDevWriteToolDefinition(loaded.api, request.cwd, {
           operations: nativeWrites.writeOperations,
         })
       ),

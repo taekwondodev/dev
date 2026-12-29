@@ -13,23 +13,26 @@ import {
   withRecoveryHint,
 } from '../../src/launcher/codemode-output-limit.ts'
 import { CODEMODE_EXTENSION } from '../../src/core/integrated-tools.ts'
+import { createDevReadToolDefinition } from '../../src/core/read-tool.ts'
 import { childBrief } from '../../src/work/pi-child.ts'
 import { loadInstalledPi, makeClaims } from '../workspace/workspace-check-support.ts'
 
 const { claim, passed } = makeClaims()
 const { pi, importFromPi } = await loadInstalledPi()
 
-await claim('CODEMODE_OUTPUT_TOKENS stays 12,000 and wires into Pi codemode options', () => {
-  assert.equal(CODEMODE_OUTPUT_TOKENS, 12_000)
+await claim('CODEMODE_OUTPUT_TOKENS stays 16,000 and wires into Pi codemode options', () => {
+  assert.equal(CODEMODE_OUTPUT_TOKENS, 16_000)
 })
 
 const { sliceHead, sliceTail } = await importFromPi<{
   sliceHead: (text: string, units: number) => string
   sliceTail: (text: string, units: number) => string
 }>('dist/core/tools/truncate.js')
-const { createReadTool } = await importFromPi<Pick<typeof pi, 'createReadTool'>>('dist/index.js')
+const { createReadToolDefinition } =
+  await importFromPi<Pick<typeof pi, 'createReadToolDefinition'>>('dist/index.js')
 const directory = mkdtempSync(join(tmpdir(), 'codemode-hint-'))
-const readTool = createReadTool(directory)
+const readTool = createDevReadToolDefinition({ createReadToolDefinition }, directory)
+const readCtx = { cwd: directory } as unknown as Parameters<typeof readTool.execute>[4]
 let saved = 0
 
 const piCut = (full: string, tokens: number, path: string) => {
@@ -66,13 +69,24 @@ const recover = async (full: string, tokens: number) => {
   const lastMissing = lineAt(full.length - cut.tail.length - 1)
   assert.equal(first, lineAt(cut.head.length))
   assert.ok(last === lastMissing || last === lastMissing + 1, `${last} is not ${lastMissing}`)
-  const read = await readTool.execute('hint', {
-    path,
-    offset: first,
-    limit: last - first + 1,
-  })
+  const read = await readTool.execute(
+    'hint',
+    {
+      path,
+      offset: first,
+      limit: last - first + 1,
+    },
+    undefined,
+    undefined,
+    readCtx
+  )
   const text = read.content.flatMap(item => (item.type === 'text' ? [item.text] : [])).join('')
-  const shown = text.replace(/\n\n\[(?:Showing lines|\d+ more lines)[^\]]*\]$/, '')
+  const withoutHeader = text.replace(/^\[[^\]]+\]\n/, '')
+  const withoutFooter = withoutHeader.replace(/\n\n\[(?:Showing lines|\d+ more lines)[^\]]*\]$/, '')
+  const shown = withoutFooter
+    .split('\n')
+    .map(line => line.replace(/^\d+\| /, ''))
+    .join('\n')
   return { first, last, text, shown }
 }
 
@@ -125,16 +139,22 @@ const assertOverLimit = async (
 ) => {
   const path = join(directory, name)
   writeFileSync(path, full)
-  const directRead = await readTool.execute(name, { path, offset: lineNumber, limit: 1 })
+  const directRead = await readTool.execute(
+    name,
+    { path, offset: lineNumber, limit: 1 },
+    undefined,
+    undefined,
+    readCtx
+  )
   const directText = directRead.content
     .flatMap(item => (item.type === 'text' ? [item.text] : []))
     .join('')
-  assert.match(directText, /50KB|exceeds/i, `Pi read tool cannot return ${name}`)
+  assert.match(directText, /56 KB|exceeds/i, `Dev read tool cannot return ${name}`)
   const cut = piCut(full, tokens, path)
   const result = withRecoveryHint(cut.text, path)
   assert.ok(
     result.includes(
-      `Line ${lineNumber} of ${totalLines} exceeds read's 50 KB limit. The full output is saved in ${path}; if you have bash, slice or filter that file there, otherwise rerun with filtering or multi-line formatting.`
+      `Line ${lineNumber} of ${totalLines} exceeds read's 56 KB limit. The full output is saved in ${path}; if you have bash, slice or filter that file there, otherwise rerun with filtering or multi-line formatting.`
     ),
     result
   )
@@ -142,29 +162,29 @@ const assertOverLimit = async (
 }
 
 await claim(
-  'a single line exceeding read 50 KB limit (ASCII, multiline, or multi-byte UTF-8) gets a slice/filter recovery hint instead of offset/limit read',
+  'a single line exceeding read 56 KB limit (ASCII, multiline, or multi-byte UTF-8) gets a slice/filter recovery hint instead of offset/limit read',
   async () => {
     await assertOverLimit(
       'huge-single-line.txt',
-      JSON.stringify({ payload: 'x'.repeat(60 * 1024) }),
-      12_000,
+      JSON.stringify({ payload: 'x'.repeat(68 * 1024) }),
+      16_000,
       1,
       1
     )
     await assertOverLimit(
       'huge-middle-line.txt',
-      `header\n${'x'.repeat(60 * 1024)}\nfooter`,
-      12_000,
+      `header\n${'x'.repeat(68 * 1024)}\nfooter`,
+      16_000,
       2,
       3
     )
     await assertOverLimit('huge-utf8-line.txt', '中'.repeat(20_000), 4_000, 1, 1)
 
-    const underLimit = 'x'.repeat(49 * 1024)
+    const underLimit = 'x'.repeat(55 * 1024)
     const underRecovered = await recover(underLimit, 12_000)
     assert.ok(
       underRecovered !== undefined,
-      '49 KB ASCII single line stays readable with offset 1 limit 1'
+      '55 KB ASCII single line stays readable with offset 1 limit 1'
     )
     assert.deepEqual([underRecovered.first, underRecovered.last], [1, 1])
     assert.equal(underRecovered.shown, underLimit)
@@ -450,7 +470,7 @@ await claim(
 )
 
 await claim(
-  'childBrief keeps codemode filtering guidance aligned with the shared 12,000-token limit',
+  'childBrief keeps codemode filtering guidance aligned with the shared 16,000-token limit',
   () => {
     assert.match(childBrief({ access: 'read-only' }), /Filter or slice inside codemode scripts/)
     assert.match(childBrief({ access: 'write' }), /Filter or slice inside codemode scripts/)

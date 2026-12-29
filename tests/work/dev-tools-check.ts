@@ -17,6 +17,14 @@ import {
   formatNumberedReadOutput,
   parseOutOfBoundsTotal,
 } from '../../src/core/read-tool.ts'
+import {
+  EDIT_MAX_BYTES,
+  READ_DEFAULT_MAX_BYTES,
+  READ_DEFAULT_MAX_LINES,
+  READ_RAW_MAX_BYTES,
+  WRITE_MAX_BYTES,
+} from '../../src/core/tool-limits.ts'
+import { createDevWriteToolDefinition } from '../../src/core/write-tool.ts'
 import { loadPi } from '../../src/core/pi-runtime.ts'
 import { makeClaims } from '../workspace/workspace-check-support.ts'
 
@@ -136,7 +144,7 @@ try {
     }
   )
 
-  await claim('defineTool keeps bash, read, and edit definitions valid', () => {
+  await claim('defineTool keeps bash, read, write, and edit definitions valid', () => {
     const wrappedBash = api.defineTool(createDevBashToolDefinition(api, dir))
     assert.equal(wrappedBash.name, 'bash')
     assert.equal(typeof wrappedBash.execute, 'function')
@@ -145,13 +153,17 @@ try {
     assert.equal(wrappedRead.name, 'read')
     assert.equal(typeof wrappedRead.execute, 'function')
 
+    const wrappedWrite = api.defineTool(createDevWriteToolDefinition(api, dir))
+    assert.equal(wrappedWrite.name, 'write')
+    assert.equal(typeof wrappedWrite.execute, 'function')
+
     const wrappedEdit = api.defineTool(createDevEditToolDefinition(api, dir))
     assert.equal(wrappedEdit.name, 'edit')
     assert.equal(typeof wrappedEdit.execute, 'function')
   })
 
   await claim(
-    'createDevReadToolDefinition numbers lines with header, supports raw opt-out, clamps out-of-bounds offset, and preserves images',
+    'createDevReadToolDefinition enforces 56 KB / 1500-line formatted numbered reads, full-file-only raw reads up to 1 MB, clamping, and images',
     async () => {
       assert.equal(
         parseOutOfBoundsTotal('Offset 1374 is beyond end of file (578 lines total)'),
@@ -171,6 +183,7 @@ try {
       writeFileSync(samplePath, sampleLines.join('\n'), 'utf8')
 
       const readTool = createDevReadToolDefinition(api, dir)
+      const writeTool = createDevWriteToolDefinition(api, dir)
       const ctx = {
         cwd: dir,
         sessionManager: api.SessionManager.inMemory(dir),
@@ -189,18 +202,183 @@ try {
       )
       assert.equal(sliced.structuredContent, textOf(sliced.content))
 
-      const rawRead = await readTool.execute(
-        'read-raw',
-        { path: 'sample.ts', offset: 10, limit: 2, raw: true } as unknown as Parameters<
-          typeof readTool.execute
-        >[1],
+      await assert.rejects(
+        () =>
+          readTool.execute(
+            'read-raw-range',
+            { path: 'sample.ts', offset: 10, limit: 2, raw: true } as unknown as Parameters<
+              typeof readTool.execute
+            >[1],
+            undefined,
+            undefined,
+            ctx
+          ),
+        /cannot be combined with offset or limit/
+      )
+
+      const bigRawContent = `\uFEFF${Array.from(
+        { length: 2200 },
+        (_, index) => `line ${String(index + 1).padStart(5, '0')} ${'x'.repeat(40)}`
+      ).join('\r\n')}\r\n`
+      assert.ok(Buffer.byteLength(bigRawContent, 'utf8') > 50 * 1024)
+      const bigRawPath = join(dir, 'big-raw.txt')
+      writeFileSync(bigRawPath, bigRawContent, 'utf8')
+      const bigRawRead = await readTool.execute(
+        'read-big-raw',
+        { path: 'big-raw.txt', raw: true } as unknown as Parameters<typeof readTool.execute>[1],
         undefined,
         undefined,
         ctx
       )
-      assert.equal(
-        textOf(rawRead.content),
-        'const v10 = 10\nconst v11 = 11\n\n[49 more lines in file. Use offset=12 to continue.]'
+      assert.equal(textOf(bigRawRead.content), bigRawContent)
+      assert.equal(bigRawRead.structuredContent, bigRawContent)
+      assert.doesNotMatch(textOf(bigRawRead.content), /\[Showing lines/)
+
+      const roundTripPath = join(dir, 'round-trip.txt')
+      const transformed = textOf(bigRawRead.content).replace('line 02200', 'LAST 02200')
+      const writeRes = await writeTool.execute(
+        'write-round-trip',
+        { path: 'round-trip.txt', content: transformed },
+        undefined,
+        undefined,
+        ctx
+      )
+      assert.match(textOf(writeRes.content), /Wrote round-trip\.txt \(2200 lines, /)
+      assert.equal(readFileSync(roundTripPath, 'utf8'), transformed)
+
+      const numberedBig = await readTool.execute(
+        'read-numbered-big',
+        { path: 'big-raw.txt' },
+        undefined,
+        undefined,
+        ctx
+      )
+      const numberedBigText = textOf(numberedBig.content)
+      assert.ok(
+        Buffer.byteLength(numberedBigText, 'utf8') <= READ_DEFAULT_MAX_BYTES,
+        `formatted read exceeded 56 KB: ${Buffer.byteLength(numberedBigText, 'utf8')}`
+      )
+      assert.match(
+        numberedBigText,
+        /\[Showing lines 1-\d+ of 2201 \(56 KB limit\)\. Use offset=\d+ to continue\.\]/
+      )
+
+      const shortManyPath = join(dir, 'many-short.txt')
+      writeFileSync(
+        shortManyPath,
+        Array.from({ length: 1800 }, (_, i) => `x${i + 1}`).join('\n'),
+        'utf8'
+      )
+      const shortMany = await readTool.execute(
+        'read-many-short',
+        { path: 'many-short.txt' },
+        undefined,
+        undefined,
+        ctx
+      )
+      assert.match(
+        textOf(shortMany.content),
+        new RegExp(
+          `\\[Showing lines 1-${READ_DEFAULT_MAX_LINES} of 1800\\. Use offset=${READ_DEFAULT_MAX_LINES + 1} to continue\\.\\]`
+        )
+      )
+
+      const singleHugePath = join(dir, 'single-huge.txt')
+      writeFileSync(singleHugePath, 'a'.repeat(READ_DEFAULT_MAX_BYTES + 1024), 'utf8')
+      const singleHuge = await readTool.execute(
+        'read-single-huge',
+        { path: 'single-huge.txt' },
+        undefined,
+        undefined,
+        ctx
+      )
+      assert.match(textOf(singleHuge.content), /^\[Line 1 is .+, exceeds 56 KB limit\. Use bash:/)
+
+      const overRawPath = join(dir, 'over-raw.txt')
+      writeFileSync(overRawPath, 'z'.repeat(READ_RAW_MAX_BYTES + 64), 'utf8')
+      await assert.rejects(
+        () =>
+          readTool.execute(
+            'read-over-raw',
+            { path: 'over-raw.txt', raw: true } as unknown as Parameters<
+              typeof readTool.execute
+            >[1],
+            undefined,
+            undefined,
+            ctx
+          ),
+        /exceeds raw read's 1 MB limit/
+      )
+
+      const customOverRaw = createDevReadToolDefinition(api, dir, {
+        operations: {
+          access: async () => undefined,
+          readFile: async () => Buffer.alloc(READ_RAW_MAX_BYTES + 1, 0x61),
+        },
+      })
+      await assert.rejects(
+        () =>
+          customOverRaw.execute(
+            'read-custom-over-raw',
+            { path: 'virtual.txt', raw: true } as unknown as Parameters<
+              typeof customOverRaw.execute
+            >[1],
+            undefined,
+            undefined,
+            ctx
+          ),
+        /exceeds raw read's 1 MB limit/
+      )
+
+      const zeroLimit = await readTool.execute(
+        'read-zero-limit',
+        { path: 'sample.ts', offset: 1, limit: 0 },
+        undefined,
+        undefined,
+        ctx
+      )
+      assert.doesNotMatch(textOf(zeroLimit.content), /exceeds 56 KB limit/)
+      assert.match(textOf(zeroLimit.content), /more lines in file/)
+
+      const bm25Content = [
+        'BM25 ranking notes for search evaluation',
+        ...Array.from(
+          { length: 1600 },
+          (_, index) => `entry ${String(index + 2).padStart(4, '0')} ${'k'.repeat(44)}`
+        ),
+      ].join('\n')
+      assert.ok(Buffer.byteLength(bm25Content, 'utf8') > 50 * 1024)
+      const bm25Path = join(dir, 'bm25.txt')
+      writeFileSync(bm25Path, bm25Content, 'utf8')
+      const bm25Raw = await readTool.execute(
+        'read-bm25-raw',
+        { path: 'bm25.txt', raw: true } as unknown as Parameters<typeof readTool.execute>[1],
+        undefined,
+        undefined,
+        ctx
+      )
+      assert.equal(textOf(bm25Raw.content), bm25Content)
+      assert.doesNotMatch(textOf(bm25Raw.content), /\[Showing lines/)
+      const bm25Copy = textOf(bm25Raw.content).replace('entry 1601', 'FINAL 1601')
+      await writeTool.execute(
+        'write-bm25-copy',
+        { path: 'bm25-copy.txt', content: bm25Copy },
+        undefined,
+        undefined,
+        ctx
+      )
+      assert.equal(readFileSync(join(dir, 'bm25-copy.txt'), 'utf8'), bm25Copy)
+
+      const bm25Slice = await readTool.execute(
+        'read-bm25-slice',
+        { path: 'bm25.txt', offset: 10, limit: 3 },
+        undefined,
+        undefined,
+        ctx
+      )
+      assert.match(
+        textOf(bm25Slice.content),
+        /^\[bm25\.txt: lines 10-12 of 1601\]\n10\| entry 0010 /
       )
 
       const clamped = await readTool.execute(
@@ -221,19 +399,6 @@ try {
         /ENOENT/
       )
 
-      const rawClamped = await readTool.execute(
-        'read-raw-clamped',
-        { path: 'sample.ts', offset: 1374, raw: true } as unknown as Parameters<
-          typeof readTool.execute
-        >[1],
-        undefined,
-        undefined,
-        ctx
-      )
-      assert.doesNotMatch(textOf(rawClamped.content), /^\[sample\.ts:/)
-      assert.match(textOf(rawClamped.content), /^const v21 = 21/)
-      assert.match(textOf(rawClamped.content), /const v60 = 60$/)
-
       const pngPath = join(dir, 'pixel.png')
       writeFileSync(
         pngPath,
@@ -253,6 +418,15 @@ try {
       assert.equal(typeof imageRead.structuredContent, 'object')
       assert.equal((imageRead.structuredContent as { type?: string }).type, 'image')
 
+      const rawImageRead = await unresizedRead.execute(
+        'read-image-raw',
+        { path: 'pixel.png', raw: true } as unknown as Parameters<typeof unresizedRead.execute>[1],
+        undefined,
+        undefined,
+        ctx
+      )
+      assert.equal((rawImageRead.structuredContent as { type?: string }).type, 'image')
+
       const omittedImageRead = await readTool.execute(
         'read-image-omitted',
         { path: 'pixel.png' },
@@ -264,6 +438,82 @@ try {
       assert.equal(typeof omittedImageRead.structuredContent, 'string')
       assert.match(textOf(omittedImageRead.content), /^Read image file pixel\.png/)
       assert.doesNotMatch(textOf(omittedImageRead.content), /^\[pixel\.png: lines/)
+    }
+  )
+
+  await claim(
+    'createDevWriteToolDefinition reports line/byte deltas and enforces the 2 MB write cap before touching disk',
+    async () => {
+      const writeTool = createDevWriteToolDefinition(api, dir)
+      const ctx = {
+        cwd: dir,
+        sessionManager: api.SessionManager.inMemory(dir),
+      } as unknown as Parameters<typeof writeTool.execute>[4]
+
+      const created = await writeTool.execute(
+        'write-new',
+        { path: 'delta.txt', content: 'one\ntwo\nthree\n' },
+        undefined,
+        undefined,
+        ctx
+      )
+      assert.equal(textOf(created.content), 'Wrote delta.txt (3 lines, 14 B).')
+
+      const overwritten = await writeTool.execute(
+        'write-overwrite',
+        { path: 'delta.txt', content: 'one\ntwo\n' },
+        undefined,
+        undefined,
+        ctx
+      )
+      assert.equal(textOf(overwritten.content), 'Wrote delta.txt (3 -> 2 lines, 8 B).')
+
+      await assert.rejects(
+        () =>
+          writeTool.execute(
+            'write-too-big',
+            { path: 'delta.txt', content: 'x'.repeat(WRITE_MAX_BYTES + 1) },
+            undefined,
+            undefined,
+            ctx
+          ),
+        /exceeds write's 2 MB limit/
+      )
+      assert.equal(readFileSync(join(dir, 'delta.txt'), 'utf8'), 'one\ntwo\n')
+
+      const customWriteLog: string[] = []
+      const customWrite = createDevWriteToolDefinition(api, dir, {
+        operations: {
+          mkdir: async target => {
+            customWriteLog.push(`mkdir:${target}`)
+          },
+          writeFile: async (target, content) => {
+            customWriteLog.push(`write:${target}:${content.length}`)
+          },
+        },
+      })
+      const customWritten = await customWrite.execute(
+        'write-custom-ok',
+        { path: 'virtual-out.txt', content: 'alpha\nbeta\n' },
+        undefined,
+        undefined,
+        ctx
+      )
+      assert.equal(textOf(customWritten.content), 'Wrote virtual-out.txt (2 lines, 11 B).')
+      assert.ok(customWriteLog.some(entry => entry.startsWith('write:')))
+      const logCountBeforeReject = customWriteLog.length
+      await assert.rejects(
+        () =>
+          customWrite.execute(
+            'write-custom-too-big',
+            { path: 'virtual-out.txt', content: 'x'.repeat(WRITE_MAX_BYTES + 1) },
+            undefined,
+            undefined,
+            ctx
+          ),
+        /exceeds write's 2 MB limit/
+      )
+      assert.equal(customWriteLog.length, logCountBeforeReject)
     }
   )
 
@@ -483,6 +733,82 @@ try {
       assert.match(
         String((fuzzyRes.details as { patch?: string } | undefined)?.patch ?? ''),
         /^--- a\/fuzzy-dup\.txt\n\+\+\+ b\/fuzzy-dup\.txt\n@@ -1,1 \+1,1 @@/m
+      )
+
+      const hugeEditPath = join(dir, 'huge-edit.txt')
+      writeFileSync(hugeEditPath, `${'a'.repeat(EDIT_MAX_BYTES + 64)}\n`, 'utf8')
+      await assert.rejects(
+        () =>
+          editTool.execute(
+            'edit-over-cap-hunks',
+            {
+              path: 'huge-edit.txt',
+              hunks: [{ startLine: 1, endLine: 1, newLines: ['x'] }],
+            } as unknown as Parameters<typeof editTool.execute>[1],
+            undefined,
+            undefined,
+            ctx
+          ),
+        /exceeds edit's 4 MB limit/
+      )
+      await assert.rejects(
+        () =>
+          editTool.execute(
+            'edit-over-cap-edits',
+            {
+              path: 'huge-edit.txt',
+              edits: [{ oldText: 'aaaa', newText: 'bbbb' }],
+            },
+            undefined,
+            undefined,
+            ctx
+          ),
+        /exceeds edit's 4 MB limit/
+      )
+      let customEditReads = 0
+      let customWrittenText = ''
+      const customSingleReadEdit = createDevEditToolDefinition(api, dir, {
+        operations: {
+          access: async () => undefined,
+          readFile: async () => {
+            customEditReads += 1
+            return Buffer.from('const alpha = 1\nconst beta = 2\n', 'utf8')
+          },
+          writeFile: async (_target, content) => {
+            customWrittenText = content
+          },
+        },
+      })
+      await customSingleReadEdit.execute(
+        'edit-custom-single-read',
+        {
+          path: 'virtual-single.ts',
+          edits: [{ oldText: 'const alpha = 1', newText: 'const alpha = 9' }],
+        },
+        undefined,
+        undefined,
+        ctx
+      )
+      assert.equal(customEditReads, 1)
+      assert.equal(customWrittenText, 'const alpha = 9\nconst beta = 2\n')
+
+      const customHugeEdit = createDevEditToolDefinition(api, dir, {
+        operations: {
+          access: async () => undefined,
+          readFile: async () => Buffer.alloc(EDIT_MAX_BYTES + 1, 0x61),
+          writeFile: async () => undefined,
+        },
+      })
+      await assert.rejects(
+        () =>
+          customHugeEdit.execute(
+            'edit-custom-over-cap',
+            { path: 'virtual.txt', edits: [{ oldText: 'a', newText: 'b' }] },
+            undefined,
+            undefined,
+            ctx
+          ),
+        /exceeds edit's 4 MB limit/
       )
     }
   )

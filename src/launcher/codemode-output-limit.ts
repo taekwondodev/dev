@@ -2,13 +2,23 @@ import * as Predicate from 'effect/Predicate'
 import type * as Pi from '@earendil-works/pi-coding-agent'
 import { CODEMODE_TOOL, isIntegratedCodemode } from '../core/integrated-tools.ts'
 import type { PiApi } from '../core/pi-runtime.ts'
+import {
+  CODEMODE_OUTPUT_TOKENS,
+  formatByteLimit,
+  READ_DEFAULT_MAX_BYTES,
+  READ_DEFAULT_MAX_LINES,
+  READ_RAW_MAX_BYTES,
+} from '../core/tool-limits.ts'
 
-export const CODEMODE_OUTPUT_TOKENS = 12_000
+export { CODEMODE_OUTPUT_TOKENS } from '../core/tool-limits.ts'
+
+const READ_DEFAULT_BYTES_LABEL = formatByteLimit(READ_DEFAULT_MAX_BYTES)
+const READ_RAW_BYTES_LABEL = formatByteLimit(READ_RAW_MAX_BYTES)
 
 export const EDIT_BATCH_GUIDANCE = [
   'Do not wrap tools.edit or tools.write in Promise.all: if one call fails, sibling calls are reported cancelled while their writes may still finish on disk. Use sequential await or Promise.allSettled instead.',
   'Batch independent tools.read calls freely, but mutate at most one file per codemode script.',
-  `tools.read returns \`[<path>: lines <start>-<end> of <total>]\` followed by \`<line>| <content>\` numbered lines (pass \`raw: true\` for unprefixed text). Prefer \`tools.edit({ path, hunks: [{ startLine, endLine, newLines: [...] }] })\` over exact-text \`edits\`, and avoid backtick template literals for code containing backticks, \`\${...}\`, or literal \`\\n\` (use \`newLines\` or \`["..."].join("\\n")\` with quotes instead).`,
+  `tools.read returns numbered lines capped at ${READ_DEFAULT_MAX_LINES} lines or ${READ_DEFAULT_BYTES_LABEL}; pass \`raw: true\` (without \`offset\` or \`limit\`) for the complete unmodified file up to ${READ_RAW_BYTES_LABEL}. Prefer \`tools.edit({ path, hunks: [{ startLine, endLine, newLines: [...] }] })\` for targeted edits, and avoid backtick template literals for code containing backticks, \`\${...}\`, or literal \`\\n\` (use \`newLines\` or \`["..."].join("\\n")\` with quotes instead).`,
 ].join('\n')
 
 export const createCodemodeExtension = (
@@ -26,7 +36,6 @@ const CUT_HEADER =
   /^Warning: truncated output \(original token count: (\d+)\)\nTotal output lines: (\d+)\n\n/
 const OMISSION = /…(\d+) tokens truncated…/y
 const CHARS_PER_TOKEN = 4
-const READ_MAX_BYTES = 50 * 1024
 
 const lineBreaksBetween = (text: string, start: number, end: number): number => {
   let count = 0
@@ -91,9 +100,17 @@ export const withRecoveryHint = (text: string, path: string): string => {
     const bytesPerCodeUnit = keptCodeUnits > 0 ? Math.max(1, keptUtf8Bytes / keptCodeUnits) : 1
     const estimatedLineBytes =
       keptUtf8Bytes + Math.ceil(omittedTokens * CHARS_PER_TOKEN * bytesPerCodeUnit)
+    const headerAndPrefixOverhead =
+      Buffer.byteLength(`[${path}: lines ${first}-${first} of ${total}]\n${first}| `, 'utf8') +
+      (first < Number(total)
+        ? Buffer.byteLength(
+            `\n\n[${Number(total) - first} more lines in file. Use offset=${first + 1} to continue.]`,
+            'utf8'
+          )
+        : 0)
     hint =
-      estimatedLineBytes > READ_MAX_BYTES
-        ? `Line ${first} of ${total} exceeds read's 50 KB limit. The full output is saved in ${path}; if you have bash, slice or filter that file there, otherwise rerun with filtering or multi-line formatting.`
+      estimatedLineBytes + headerAndPrefixOverhead > READ_DEFAULT_MAX_BYTES
+        ? `Line ${first} of ${total} exceeds read's ${READ_DEFAULT_BYTES_LABEL} limit. The full output is saved in ${path}; if you have bash, slice or filter that file there, otherwise rerun with filtering or multi-line formatting.`
         : `The missing text is in line ${first} of ${total}. The full output is saved in ${path}; to see that line without running the script again, read that file with offset ${first} and limit 1.`
   } else {
     hint = `The missing text is in lines ${first}-${last} of ${total}. The full output is saved in ${path}; to see those lines without running the script again, read that file with offset ${first} and limit ${last - first + 1}.`

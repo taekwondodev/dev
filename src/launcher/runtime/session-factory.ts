@@ -19,6 +19,7 @@ import { createDevBashToolDefinition } from '../../core/bash-tool.ts'
 import { createDevEditToolDefinition } from '../../core/edit-tool.ts'
 import { READ_EXTENSION } from '../../core/integrated-tools.ts'
 import { createDevReadExtension } from '../../core/read-tool.ts'
+import { createDevWriteToolDefinition } from '../../core/write-tool.ts'
 import { filterLegacyVisualExtensions } from '../../core/legacy-visual-packages.ts'
 import { loadPiMcpInternals, loadPiProjectTrustResolver } from '../../core/pi-internals.ts'
 import type { PiApi } from '../../core/pi-runtime.ts'
@@ -667,7 +668,7 @@ const createRuntime = Effect.fnUntraced(function* (
           })
         ),
         api.defineTool(
-          api.createWriteToolDefinition(cwd, {
+          createDevWriteToolDefinition(api, cwd, {
             operations:
               host.kind === 'unbound'
                 ? host.unboundHost.writeOperations

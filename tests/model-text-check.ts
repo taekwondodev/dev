@@ -7,6 +7,7 @@ import {
 } from '../src/launcher/codemode-output-limit.ts'
 import { createDevEditToolDefinition } from '../src/core/edit-tool.ts'
 import { createDevReadToolDefinition } from '../src/core/read-tool.ts'
+import { createDevWriteToolDefinition } from '../src/core/write-tool.ts'
 import { formatCompactionArchive } from '../src/compaction/index.ts'
 import { loadPi } from '../src/core/pi-runtime.ts'
 import { childBrief, createReviewGitTool } from '../src/work/pi-child.ts'
@@ -220,6 +221,7 @@ const surfaces: Record<string, readonly string[]> = {
     EDIT_BATCH_GUIDANCE,
     withEmptyOutputWarning('Script completed\nWall time 0.1 seconds\nOutput:\n'),
     ...toolTexts(createDevReadToolDefinition(loadedPiApi, process.cwd())),
+    ...toolTexts(createDevWriteToolDefinition(loadedPiApi, process.cwd())),
     ...toolTexts(createDevEditToolDefinition(loadedPiApi, process.cwd())),
     withFailureCallSummary(
       'Script error:\nError: Could not find the exact text in src/a.ts.\n\nTool calls made before the failure (they are not undone): edit (cancelled), edit (error)',
