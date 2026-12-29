@@ -8,6 +8,7 @@ import * as Scope from 'effect/Scope'
 import * as Semaphore from 'effect/Semaphore'
 import { errorText } from '../core/error-text.ts'
 import type { RenderedPage } from './browser.ts'
+import { BrowserError } from './browser/error.ts'
 import {
   DEFAULT_SLICE_CHARS,
   MAX_SLICE_CHARS,
@@ -30,6 +31,7 @@ import {
 import {
   defaultFetchLimits,
   fetchPublic,
+  refuseNetwork,
   validateUrl,
   type DnsLookup,
   type FetchLimits,
@@ -111,6 +113,25 @@ const DELEGATED_AUTH_REFUSAL =
   'Authenticated browser reads are only available in the main conversation, not delegated agents. Use render: "auto" or render: "browser" for unauthenticated reads.'
 
 const failed = (error: string): ReadOutcome => ({ kind: 'failed', error, limitations: [] })
+
+const withoutChrome = (
+  document: WebDocument,
+  error: BrowserFailure
+): Effect.Effect<WebDocument, BrowserError> =>
+  document.text.trim() === ''
+    ? Effect.fail(
+        new BrowserError({
+          reason: 'navigation',
+          message: `No page text was read: the fetch without Chrome returned HTTP ${document.status} with no readable text, and Chrome returned no text either: ${error.message}`,
+        })
+      )
+    : Effect.succeed({
+        ...document,
+        limitations: [
+          ...document.limitations,
+          `Text may be incomplete: it was read without Chrome because Chrome returned no text. ${error.message}`,
+        ],
+      })
 
 const untilCancelled = (signal: AbortSignal | undefined): Effect.Effect<never, ReadCancelled> =>
   signal === undefined
@@ -207,11 +228,27 @@ export const makeWebReader = Effect.fnUntraced(function* (
   ): Effect.fn.Return<WebDocument, BrowserFailure | ReadCancelled> {
     const rendered = yield* renderWithBrowser(requestedUrl, signal, renderOptions)
     const extracted = yield* extractHtmlAsync(rendered.html, rendered.finalUrl)
+    const blocked =
+      rendered.blockedRequests > 0
+        ? `Blocked requests to non-public addresses: ${rendered.blockedRequests}.`
+        : undefined
+    const cut = rendered.htmlTruncated
+      ? `Chrome cut the page at ${limits.maxBytes} characters of HTML.`
+      : undefined
+    if (extracted.text.trim() === '')
+      return yield* new BrowserError({
+        reason: 'navigation',
+        message: [
+          `Chrome loaded ${rendered.finalUrl}${rendered.status === undefined ? '' : ` (HTTP ${rendered.status})`} but the page showed no readable text.`,
+          blocked,
+          cut,
+        ]
+          .filter(part => part !== undefined)
+          .join(' '),
+      })
     const limitations = [...priorLimitations]
-    if (rendered.blockedRequests > 0)
-      limitations.push(`Blocked requests to non-public addresses: ${rendered.blockedRequests}.`)
-    if (rendered.htmlTruncated)
-      limitations.push(`Chrome cut the page at ${limits.maxBytes} characters of HTML.`)
+    if (blocked !== undefined) limitations.push(blocked)
+    if (cut !== undefined) limitations.push(cut)
     const status = rendered.status === undefined ? undefined : statusLimitation(rendered.status)
     if (status !== undefined) limitations.push(status)
     if (renderOptions.authenticated === true) limitations.push(AUTHENTICATED_RENDERED_NOTE)
@@ -293,28 +330,24 @@ export const makeWebReader = Effect.fnUntraced(function* (
       const escalation = `HTTP ${response.status} without Chrome; Chrome loaded the page instead.`
       return yield* browserDocument(url, [escalation], signal, { authenticated: false }).pipe(
         Effect.catchTag(['BrowserError', 'BrowserProfileError'], error =>
-          Effect.map(staticDocument(response, decodedText), ({ document }) => ({
-            ...document,
-            limitations: [
-              ...document.limitations,
-              `Text may be incomplete. Chrome unavailable: ${error.message}`,
-            ],
-          }))
+          Effect.flatMap(staticDocument(response, decodedText), ({ document }) =>
+            withoutChrome(document, error)
+          )
         )
       )
     }
     const { document, renderable } = yield* staticDocument(response, decodedText)
-    if (!renderable) return document
+    if (!renderable) {
+      if (document.text.trim() !== '') return document
+      return yield* refuseNetwork(
+        'response',
+        `No page text was read: the fetch without Chrome returned HTTP ${document.status} with no readable text, and Chrome was not tried. To load the page in Chrome, pass render: "browser".`
+      )
+    }
     const escalation = `Too little text without Chrome (HTTP ${document.status}); Chrome loaded the page instead.`
     return yield* browserDocument(url, [escalation], signal, { authenticated: false }).pipe(
       Effect.catchTag(['BrowserError', 'BrowserProfileError'], error =>
-        Effect.succeed({
-          ...document,
-          limitations: [
-            ...document.limitations,
-            `Text may be incomplete. Chrome unavailable: ${error.message}`,
-          ],
-        })
+        withoutChrome(document, error)
       )
     )
   })

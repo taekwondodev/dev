@@ -1,4 +1,5 @@
-export { BrowserError, type CdpClient, type CdpEvent, type RenderedPage } from './browser/cdp.ts'
+export { type CdpClient, type CdpEvent, type RenderedPage } from './browser/cdp.ts'
+export { BrowserError } from './browser/error.ts'
 export {
   launchChrome,
   retryChromeShutdown,

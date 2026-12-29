@@ -587,8 +587,19 @@ const hasMinTrimmedChars = (
 
 const MIN_SEMANTIC_CHARS = 200
 
-export const extractHtml = (dom: Dom, html: string, base: string): Extracted => {
+const FULL_DOCUMENT = (html: string): string =>
+  `<!doctype html><html><head></head><body>${html}</body></html>`
+
+const parseDocument = (dom: Dom, html: string): ReturnType<Dom['parseHTML']>['document'] => {
   const { document } = dom.parseHTML(html)
+  return document.documentElement?.localName === 'html' &&
+    document.querySelector('html > body') !== null
+    ? document
+    : dom.parseHTML(FULL_DOCUMENT(html)).document
+}
+
+export const extractHtml = (dom: Dom, html: string, base: string): Extracted => {
+  const document = parseDocument(dom, html)
   const title = titleOf(document)
   for (const selector of ['main', '[role="main"]', 'article']) {
     const semantic = document.querySelector(selector) ?? undefined
@@ -608,8 +619,7 @@ export const extractHtml = (dom: Dom, html: string, base: string): Extracted => 
   if (document.querySelector('base[href]') === null) {
     const baseElement = document.createElement('base')
     baseElement.setAttribute('href', base)
-    const head = document.querySelector('head') ?? document.documentElement
-    head?.insertBefore(baseElement, head.firstChild)
+    document.head.insertBefore(baseElement, document.head.firstChild)
   }
   let readabilityMutated = false
   if (dom.isProbablyReaderable(document, { minContentLength: 60, minScore: 10 })) {
@@ -630,7 +640,7 @@ export const extractHtml = (dom: Dom, html: string, base: string): Extracted => 
         }
     }
   }
-  const fallbackDocument = readabilityMutated ? dom.parseHTML(html).document : document
+  const fallbackDocument = readabilityMutated ? parseDocument(dom, html) : document
   const body = fallbackDocument.body ?? fallbackDocument.documentElement
   const text =
     body === null ? '' : new MarkdownWriter(base, collector, DROPPED_TAGS).render(asDomNode(body))

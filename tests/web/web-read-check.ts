@@ -26,10 +26,16 @@ import * as Exit from 'effect/Exit'
 import * as Scope from 'effect/Scope'
 import { makeClaims } from '../workspace/workspace-check-support.ts'
 import { holdsFor, waitUntil } from '../wait.ts'
-import { assertCopyReleased, makeChromeSource, makeFixtureFetch } from './chrome-fixture.ts'
+import {
+  assertCopyReleased,
+  makeChromeSource,
+  makeFixtureFetch,
+  staticOnlyRenderer,
+} from './chrome-fixture.ts'
 import { CHROME_EXECUTABLES, findChrome, makeBrowserProfileOwner } from '../../src/web/profile.ts'
 import { makeSessionRenderer } from '../../src/web/session-renderer.ts'
 import { BrowserError, makeRenderHost, type CdpClient } from '../../src/web/browser.ts'
+import { decodeUserAgentOverride } from '../../src/web/browser/cdp.ts'
 import {
   makeWebReader,
   type AuthorizeAuthenticatedRead,
@@ -176,8 +182,13 @@ for (const [label, fn] of [
 ]) {
   try { fn(); out.push(label + ': opened'); } catch (e) { out.push(label + ': refused ' + e.name); }
 }
-out.push('serviceWorker: ' + (navigator.serviceWorker === undefined ? 'absent' : 'present'));
-document.getElementById('root').textContent = out.join('\\n') + '\\n' + 'Channel verification body. '.repeat(12);
+(async () => {
+  const container = navigator.serviceWorker;
+  out.push('serviceWorker controller: ' + container.controller);
+  try { await container.register('/sw-register.js'); out.push('serviceWorker: registered'); } catch (e) { out.push('serviceWorker: refused ' + e.name); }
+  out.push('serviceWorker registrations: ' + (await container.getRegistrations()).length);
+  document.getElementById('root').textContent = out.join('\\n') + '\\n' + 'Channel verification body. '.repeat(12);
+})();
 </script></body></html>`
       )
     case '/iso-write.html':
@@ -381,6 +392,32 @@ window.addEventListener('load', () => {
       }, 300)
       return
     }
+    case '/headless-gate.html':
+      if (/HeadlessChrome/.test(request.headers['user-agent'] ?? ''))
+        return reply(403, 'text/html', '')
+      return reply(
+        200,
+        'text/html',
+        '<!doctype html><html><head><title>Gate</title></head><body><div id="root"></div><script>document.getElementById("root").innerHTML = "<h1>Past the gate</h1><p>" + "Served to a browser that does not announce headless mode. ".repeat(6) + "</p>"</script></body></html>'
+      )
+    case '/empty-shell.html':
+      return reply(
+        200,
+        'text/html',
+        '<!doctype html><html><head></head><body><div id="root"></div><script src="/js.js"></script></body></html>'
+      )
+    case '/empty-forbidden.html':
+      return reply(403, 'text/html', '')
+    case '/blank.html':
+      return reply(
+        200,
+        'text/html',
+        '<!doctype html><html><head><title>Blank</title></head><body></body></html>'
+      )
+    case '/empty.html':
+      return reply(200, 'text/html', '')
+    case '/bare-text.html':
+      return reply(200, 'text/html', 'Plain words without markup')
     default:
       return reply(404, 'text/plain', 'not found')
   }
@@ -445,6 +482,12 @@ const openReader = (
       )
     )
   )
+const HEADLESS_VERSION = {
+  product: 'HeadlessChrome/159.0.8154.113',
+  userAgent:
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36',
+}
+const userAgentOverride = await Effect.runPromise(decodeUserAgentOverride(HEADLESS_VERSION))
 const outputs: string[] = []
 const read = async (
   reader: WebReader,
@@ -481,6 +524,39 @@ const failureOf = (outcome: ReadOutcome) => {
 
 try {
   await claim(
+    'the Chrome version becomes a regular Chrome user agent and client hints without the headless brand',
+    async () => {
+      assert.deepEqual(userAgentOverride, {
+        userAgent:
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36',
+        userAgentMetadata: {
+          brands: [
+            { brand: 'Google Chrome', version: '159' },
+            { brand: 'Chromium', version: '159' },
+            { brand: 'Not_A Brand', version: '24' },
+          ],
+          fullVersionList: [
+            { brand: 'Google Chrome', version: '159.0.8154.113' },
+            { brand: 'Chromium', version: '159.0.8154.113' },
+            { brand: 'Not_A Brand', version: '24.0.0.0' },
+          ],
+          fullVersion: '159.0.8154.113',
+          platform: 'macOS',
+          platformVersion: '',
+          architecture: process.arch === 'arm64' ? 'arm' : 'x86',
+          bitness: '64',
+          model: '',
+          mobile: false,
+        },
+      })
+      const unexpected = await Effect.runPromiseExit(
+        decodeUserAgentOverride({ product: 'Firefox/1.0', userAgent: 'x' })
+      )
+      assert.ok(Exit.isFailure(unexpected), 'an unknown browser product fails the launch')
+    }
+  )
+
+  await claim(
     'a target created before attach failure is closed with exactly one owned-target close command',
     async () => {
       const calls: { method: string; params: unknown }[] = []
@@ -504,7 +580,7 @@ try {
       await Effect.runPromise(
         Effect.scoped(
           Effect.gen(function* () {
-            const host = yield* makeRenderHost({ cdp, pid: 1 })
+            const host = yield* makeRenderHost({ cdp, pid: 1, userAgentOverride })
             yield* Effect.ignore(
               host.render('https://example.com/', {
                 timeout: Duration.seconds(1),
@@ -851,6 +927,42 @@ try {
   )
 
   await claim(
+    'when Chrome cannot load a page whose fetch without Chrome found no text, the read fails naming both attempts; static text that exists, even without <head> or markup, is kept; a page with no text and no scripts fails without trying Chrome',
+    async () => {
+      const noChrome = await openReader({ renderer: staticOnlyRenderer })
+      const shell = failureOf(await read(noChrome, { url: `${origin}/empty-shell.html` }))
+      assert.match(
+        shell,
+        /^No page text was read: the fetch without Chrome returned HTTP 200 with no readable text, and Chrome returned no text either: /
+      )
+      assert.match(shell, /rendering is unavailable/)
+      assert.match(
+        failureOf(await read(noChrome, { url: `${origin}/empty-forbidden.html` })),
+        /^No page text was read: the fetch without Chrome returned HTTP 403 with no readable text/
+      )
+      const partial = documentOf(await read(noChrome, { url: `${origin}/js.html` }))
+      assert.match(partial.text, /loading/)
+      assert.match(
+        partial.document.limitations.join('\n'),
+        /Text may be incomplete: it was read without Chrome because Chrome returned no text\. /
+      )
+      const forbidden = documentOf(await read(noChrome, { url: `${origin}/forbidden.html` }))
+      assert.match(forbidden.text, /Forbidden/)
+      assert.match(
+        forbidden.document.limitations.join('\n'),
+        /Text may be incomplete: it was read without Chrome because Chrome returned no text\. /
+      )
+      const bare = documentOf(await read(noChrome, { url: `${origin}/bare-text.html` }))
+      assert.equal(bare.text.trim(), 'Plain words without markup')
+      for (const page of ['/blank.html', '/empty.html'])
+        assert.match(
+          failureOf(await read(noChrome, { url: `${origin}${page}` })),
+          /^No page text was read: the fetch without Chrome returned HTTP 200 with no readable text, and Chrome was not tried\. To load the page in Chrome, pass render: "browser"\.$/
+        )
+    }
+  )
+
+  await claim(
     'compressed responses decompress transparently and enforce the byte limit on decompressed bytes',
     async () => {
       const brotli = documentOf(await read(reader, { url: `${origin}/compressed.br` }))
@@ -1102,7 +1214,7 @@ try {
         Effect.scoped(
           Effect.gen(function* () {
             const host = yield* makeRenderHost(
-              { cdp, pid: 1 },
+              { cdp, pid: 1, userAgentOverride },
               { resolveHost: async hostName => hostName === 'fast.example.com' }
             )
             const first = yield* host.render('https://fast.example.com/index', {
@@ -1130,6 +1242,15 @@ try {
         1,
         'thin page with hasScripts: false returns on the first snapshot without waiting for settleMax'
       )
+      for (const sessionId of ['s-t-1', 's-t-2']) {
+        const methods = sent.filter(call => call.sessionId === sessionId)
+        const override = methods.findIndex(call => call.method === 'Emulation.setUserAgentOverride')
+        assert.ok(
+          override !== -1 && override < methods.findIndex(call => call.method === 'Page.navigate'),
+          `${sessionId} overrides the user agent before navigating`
+        )
+        assert.deepEqual(methods[override]?.params, userAgentOverride)
+      }
       assert.equal(
         sent.filter(call => call.method === 'Runtime.enable').length,
         0,
@@ -1459,7 +1580,7 @@ try {
         Effect.scoped(
           Effect.gen(function* () {
             const host = yield* makeRenderHost(
-              { cdp, pid: 1 },
+              { cdp, pid: 1, userAgentOverride },
               {
                 resolveHost: async hostName => {
                   lookedUp.push(hostName)
@@ -1718,7 +1839,7 @@ try {
         assert.equal(slice.document.method, 'html')
         assert.match(
           slice.document.limitations.join('\n'),
-          /Chrome unavailable: Google Chrome is not installed/
+          /Chrome returned no text\. Google Chrome is not installed/
         )
       }
     )
@@ -1837,11 +1958,19 @@ try {
           assert.match(slice.text, /rtc: refused SecurityError/)
           assert.match(slice.text, /worker: refused SecurityError/)
           assert.match(slice.text, /sw: refused SecurityError/)
-          assert.match(slice.text, /serviceWorker: absent/)
+          assert.match(slice.text, /serviceWorker controller: null/)
+          assert.match(slice.text, /serviceWorker: refused SecurityError/)
+          assert.match(slice.text, /serviceWorker registrations: 0/)
           assert.ok(
             !seen
               .slice(before)
-              .some(item => item.url === '/ws' || item.url === '/wt' || item.url === '/sw.js'),
+              .some(
+                item =>
+                  item.url === '/ws' ||
+                  item.url === '/wt' ||
+                  item.url === '/sw.js' ||
+                  item.url === '/sw-register.js'
+              ),
             'no disabled channel reached the server'
           )
           assert.deepEqual(
@@ -1899,7 +2028,52 @@ try {
           )
         }
       ),
+      claim(
+        'a site that refuses headless user agents serves clean Chrome, which sends a regular Chrome user agent',
+        async () => {
+          const before = seen.length
+          const slice = renderedOf(await read(reader, { url: `${origin}/headless-gate.html` }))
+          assert.match(slice.text, /# Past the gate/)
+          const agents = seen
+            .slice(before)
+            .filter(item => item.url === '/headless-gate.html')
+            .map(item => item.headers['user-agent'] ?? '')
+          assert.equal(agents.length, 2, 'one static fetch and one browser load')
+          assert.match(agents[1] ?? '', / Chrome\/\d+\.\d+\.\d+\.\d+ /)
+          assert.doesNotMatch(agents[1] ?? '', /Headless/)
+        }
+      ),
+      claim(
+        'an error status with an empty page fails in Chrome naming the HTTP status, a rendered page without text fails instead of passing as a document, and an auto read reports both attempts',
+        async () => {
+          assert.match(
+            failureOf(
+              await read(reader, { url: `${origin}/empty-forbidden.html`, render: 'browser' })
+            ),
+            /^Chrome could not load \S+\/empty-forbidden\.html: the site answered HTTP 403 with an empty page \(net::ERR_HTTP_RESPONSE_CODE_FAILURE\)\.$/
+          )
+          assert.match(
+            failureOf(await read(reader, { url: `${origin}/blank.html`, render: 'browser' })),
+            /^Chrome loaded \S+\/blank\.html \(HTTP 200\) but the page showed no readable text\.$/
+          )
+          const auto = failureOf(await read(reader, { url: `${origin}/empty-forbidden.html` }))
+          assert.match(
+            auto,
+            /^No page text was read: the fetch without Chrome returned HTTP 403 with no readable text, and Chrome returned no text either: Chrome could not load \S+: the site answered HTTP 403 with an empty page/
+          )
+        }
+      ),
     ])
+
+    await claim(
+      'the signed-in Chrome copy also sends a regular Chrome user agent to a site that refuses headless ones',
+      async () => {
+        const slice = renderedOf(
+          await read(reader, { url: `${origin}/headless-gate.html`, render: 'authenticated' })
+        )
+        assert.match(slice.text, /# Past the gate/)
+      }
+    )
 
     await claim(
       'render: "browser" uses clean unauthenticated Chrome while render: "authenticated" opens the signed-in profile copy',

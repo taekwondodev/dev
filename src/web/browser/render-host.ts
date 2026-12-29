@@ -25,10 +25,10 @@ import {
   parseStringField,
   SKIPPED_RESOURCE_TYPES,
   snapshotScript,
-  type BrowserError,
   type PageSnapshot,
   type RenderedPage,
 } from './cdp.ts'
+import type { BrowserError } from './error.ts'
 import type { Browser } from './launch.ts'
 
 export interface RenderHostOptions {
@@ -54,6 +54,7 @@ const DEFAULT_SETTLE_MAX_MS = 4000
 const SPA_RECHECK_MS = 150
 const MIN_SETTLED_TEXT_CHARS = 200
 const TEARDOWN_SETTLE = Duration.seconds(2)
+const EMPTY_ERROR_PAGE = 'net::ERR_HTTP_RESPONSE_CODE_FAILURE'
 
 type RenderPhase = 'active' | 'closing' | 'closed'
 
@@ -444,6 +445,11 @@ export const makeRenderHost = Effect.fnUntraced(function* (
             cdp.send('Page.enable', {}, attached.sessionId),
             cdp.send('Network.enable', NETWORK_ENABLE_PARAMS, attached.sessionId),
             cdp.send(
+              'Emulation.setUserAgentOverride',
+              browser.userAgentOverride,
+              attached.sessionId
+            ),
+            cdp.send(
               'Page.addScriptToEvaluateOnNewDocument',
               { source: DISABLED_PAGE_CHANNELS_SCRIPT },
               attached.sessionId
@@ -457,7 +463,12 @@ export const makeRenderHost = Effect.fnUntraced(function* (
           .pipe(Effect.flatMap(decodeNavigateResult))
         if (owner.refusedNavigationUrl !== undefined) return yield* refusedNavigationError()
         if (navigated.errorText !== undefined)
-          return yield* fail('navigation', `Chrome could not load ${url}: ${navigated.errorText}`)
+          return yield* fail(
+            'navigation',
+            navigated.errorText === EMPTY_ERROR_PAGE && owner.status !== undefined
+              ? `Chrome could not load ${url}: the site answered HTTP ${owner.status} with an empty page (${navigated.errorText}).`
+              : `Chrome could not load ${url}: ${navigated.errorText}`
+          )
         yield* Effect.raceFirst(Deferred.await(owner.loaded), closedFailure)
         if (owner.refusedNavigationUrl !== undefined) return yield* refusedNavigationError()
         const snapshot = yield* settleAndSnapshot(owner, attached.sessionId, options)

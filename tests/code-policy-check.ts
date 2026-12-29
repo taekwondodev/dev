@@ -131,6 +131,13 @@ const files: Record<string, string> = {
     "const { labels } = { labels: { held: 'parked' } }",
     "export const kept = 'Now ' + labels.held",
     "export const ours = 'This is the dev workspace'",
+    "export const page = '(() => { const stub = { controller: null }; return stub })()'",
+    [
+      'export const pageAt = (n: number) => `(() => { const stub = { controller: $',
+      '{n} }; return stub })()`',
+    ].join(''),
+    "export const notPage = '(() => { the controller waits })'",
+    "export const inside = 'See (() => { controller })() here'",
     '',
   ].join('\n'),
   'src/term-groups.ts': [
@@ -468,7 +475,7 @@ const files: Record<string, string> = {
 
 const expected: Record<string, string[]> = {
   'tests/flagged.ts': [6, 7, 8, 9, 10, 12, 13, 14].map(line => `no-fixed-sleep:${line}`),
-  'src/worded.ts': [1, 2, 6, 8, 10, 11, 13, 15, 17, 21, 23, 25, 28, 29, 31, 33, 35, 37].map(
+  'src/worded.ts': [1, 2, 6, 8, 10, 11, 13, 15, 17, 21, 23, 25, 28, 29, 31, 33, 35, 37, 40, 41].map(
     line => `no-internal-terms:${line}`
   ),
   'src/term-groups.ts': termSamples.map((_, index) => `no-internal-terms:${index + 1}`),

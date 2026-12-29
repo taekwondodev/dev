@@ -2,16 +2,8 @@ import type { Readable, Writable } from 'node:stream'
 import * as Deferred from 'effect/Deferred'
 import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
-import * as Schema from 'effect/Schema'
 import { errorText } from '../../core/error-text.ts'
-
-export class BrowserError extends Schema.TaggedError<
-  BrowserError,
-  { readonly brand: unique symbol }
->()('BrowserError', {
-  reason: Schema.Literals(['launch', 'protocol', 'navigation', 'timeout', 'shutdown']),
-  message: Schema.String,
-}) {}
+import { BrowserError } from './error.ts'
 
 export interface RenderedPage {
   readonly finalUrl: string
@@ -248,6 +240,56 @@ export const decodeNavigateResult = (
     return Effect.fail(protocolError('invalid errorText'))
   return Effect.succeed({ errorText: value.errorText })
 }
+export interface UserAgentOverride {
+  readonly userAgent: string
+  readonly userAgentMetadata: {
+    readonly brands: readonly { readonly brand: string; readonly version: string }[]
+    readonly fullVersionList: readonly { readonly brand: string; readonly version: string }[]
+    readonly fullVersion: string
+    readonly platform: string
+    readonly platformVersion: string
+    readonly architecture: string
+    readonly bitness: string
+    readonly model: string
+    readonly mobile: boolean
+  }
+}
+
+const CHROME_PRODUCT = /^(?:Headless)?Chrome\/((\d+)\.\d+\.\d+\.\d+)$/
+
+export const decodeUserAgentOverride = (
+  value: unknown
+): Effect.Effect<UserAgentOverride, BrowserError> => {
+  if (!isRecord(value) || typeof value.product !== 'string' || typeof value.userAgent !== 'string')
+    return Effect.fail(protocolError('missing browser version'))
+  const version = CHROME_PRODUCT.exec(value.product)
+  const fullVersion = version?.[1]
+  const major = version?.[2]
+  if (fullVersion === undefined || major === undefined)
+    return Effect.fail(protocolError(`unexpected browser product ${value.product}`))
+  return Effect.succeed({
+    userAgent: value.userAgent.replace('HeadlessChrome/', 'Chrome/'),
+    userAgentMetadata: {
+      brands: [
+        { brand: 'Google Chrome', version: major },
+        { brand: 'Chromium', version: major },
+        { brand: 'Not_A Brand', version: '24' },
+      ],
+      fullVersionList: [
+        { brand: 'Google Chrome', version: fullVersion },
+        { brand: 'Chromium', version: fullVersion },
+        { brand: 'Not_A Brand', version: '24.0.0.0' },
+      ],
+      fullVersion,
+      platform: 'macOS',
+      platformVersion: '',
+      architecture: process.arch === 'arm64' ? 'arm' : 'x86',
+      bitness: '64',
+      model: '',
+      mobile: false,
+    },
+  })
+}
 
 export const decodeEvaluatedValue = (value: unknown): Effect.Effect<unknown, BrowserError> =>
   isRecord(value) && isRecord(value.result)
@@ -332,6 +374,9 @@ export const snapshotScript = (maxHtmlChars: number): string =>
 const disabledConstructor = (name: string): string =>
   `Object.defineProperty(globalThis, ${JSON.stringify(name)}, { configurable: false, writable: false, value: function ${name}() { throw new DOMException(${JSON.stringify(`${name} is disabled in browser reads`)}, "SecurityError") } })`
 
+const disabledServiceWorkers = (): string =>
+  `(() => { const disabled = { controller: null, oncontrollerchange: null, ready: new Promise(() => {}), onmessage: null, onmessageerror: null, register() { return Promise.reject(new DOMException(${JSON.stringify('serviceWorker is disabled in browser reads')}, "SecurityError")) }, getRegistration() { return Promise.resolve(undefined) }, getRegistrations() { return Promise.resolve([]) }, startMessages() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent() { return false } }; Object.defineProperty(Navigator.prototype, "serviceWorker", { configurable: false, get() { return disabled } }) })()`
+
 export const DISABLED_PAGE_CHANNELS_SCRIPT = [
   ...[
     'WebSocket',
@@ -341,7 +386,7 @@ export const DISABLED_PAGE_CHANNELS_SCRIPT = [
     'Worker',
     'SharedWorker',
   ].map(disabledConstructor),
-  'Object.defineProperty(Navigator.prototype, "serviceWorker", { configurable: false, get() { return undefined } })',
+  disabledServiceWorkers(),
 ].join(';')
 
 export const FETCH_PATTERNS = { patterns: [{ urlPattern: '*', requestStage: 'Request' }] }

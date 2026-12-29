@@ -16,7 +16,14 @@ import {
   processTable,
   type ObservedProcess,
 } from '../../core/process-family.ts'
-import { fail, makeCdpClient, type BrowserError, type CdpClient } from './cdp.ts'
+import {
+  decodeUserAgentOverride,
+  fail,
+  makeCdpClient,
+  type CdpClient,
+  type UserAgentOverride,
+} from './cdp.ts'
+import type { BrowserError } from './error.ts'
 
 export interface ChromeLaunch {
   readonly executable: string
@@ -66,6 +73,7 @@ const chromeArguments = (launch: ChromeLaunch): readonly string[] => [
 export interface Browser {
   readonly cdp: CdpClient
   readonly pid: number
+  readonly userAgentOverride: UserAgentOverride
 }
 
 const accountHome = (): string | undefined => {
@@ -246,17 +254,26 @@ export const launchChrome = (
           )
         )
         .pipe(Effect.uninterruptible)
-      yield* Effect.timeoutOrElse(cdp.send('Browser.setDownloadBehavior', { behavior: 'deny' }), {
-        duration: LAUNCH_TIMEOUT,
-        orElse: () =>
-          Effect.fail(
-            fail(
-              'launch',
-              `Chrome did not answer within ${Duration.toSeconds(LAUNCH_TIMEOUT)} seconds`
-            )
-          ),
-      }).pipe(Effect.tapError(() => close))
-      return { browser: { cdp, pid } satisfies Browser, close }
+      const [, userAgentOverride] = yield* Effect.timeoutOrElse(
+        Effect.all(
+          [
+            cdp.send('Browser.setDownloadBehavior', { behavior: 'deny' }),
+            cdp.send('Browser.getVersion').pipe(Effect.flatMap(decodeUserAgentOverride)),
+          ],
+          { concurrency: 'unbounded' }
+        ),
+        {
+          duration: LAUNCH_TIMEOUT,
+          orElse: () =>
+            Effect.fail(
+              fail(
+                'launch',
+                `Chrome did not answer within ${Duration.toSeconds(LAUNCH_TIMEOUT)} seconds`
+              )
+            ),
+        }
+      ).pipe(Effect.tapError(() => close))
+      return { browser: { cdp, pid, userAgentOverride } satisfies Browser, close }
     }),
     ({ close }) => close
   ).pipe(Effect.map(({ browser }) => browser))

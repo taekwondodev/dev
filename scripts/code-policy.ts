@@ -171,6 +171,8 @@ const resolveSrcImport = (file: string, specifier: string): string | undefined =
 const QUERY_LANGUAGE =
   /^\s*(?:SELECT\b[\s\S]*\bFROM\b|INSERT\s+(?:OR\s+\w+\s+)?INTO\b|UPDATE\s+\w+\s+SET\b|DELETE\s+FROM\b|CREATE\s+(?:TABLE|INDEX|UNIQUE\s+INDEX|TRIGGER)\b|PRAGMA\s+\w+|(?:BEGIN(?:\s+(?:EXCLUSIVE|IMMEDIATE))?|COMMIT|ROLLBACK(?:\s+TO\s+SAVEPOINT\s+\w+)?|(?:RELEASE\s+)?SAVEPOINT\s+\w+)\s*$|query\()/
 const PROSE = /\S\s+\S/
+const PAGE_SCRIPT = /^\(\(\) => \{[\s\S]*\}\)\(\)$/
+const codeText = (text: string): boolean => QUERY_LANGUAGE.test(text) || PAGE_SCRIPT.test(text)
 const MESSAGE_LABEL = /^dev\/[a-z0-9-]+$/
 const WORDS = /[A-Za-z]{2}/
 const CONSTANT_SHAPES = new Set(['ObjectExpression', 'TSAsExpression', 'TSSatisfiesExpression'])
@@ -658,7 +660,7 @@ const plugin = {
           text: string
         ) => {
           const found = internalTerm(text)
-          if (found === undefined || QUERY_LANGUAGE.test(text)) return
+          if (found === undefined || codeText(text)) return
           if (MESSAGE_LABEL.test(text) || PROSE.test(text) || sentenceAround(node))
             return report(node, found)
           const held = constantHolding(node)
@@ -680,7 +682,7 @@ const plugin = {
           TemplateLiteral(node) {
             const text = written(node)
             if (node.expressions.length === 0) checkWritten(node, text)
-            else if (PROSE.test(text) && !QUERY_LANGUAGE.test(text)) {
+            else if (PROSE.test(text) && !codeText(text)) {
               const found = internalTerm(text)
               if (found !== undefined) report(node, found)
             }
