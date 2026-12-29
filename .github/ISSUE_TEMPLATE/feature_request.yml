@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Dev optimizes **human time to an accepted result** and actively maximizes **critical-path speed** (cold startup, concurrent Git checkouts/worktrees, turn latency and prompt-cache hit rate). High internal complexity is justified only on the critical path or with observed real-session usage or failures (`docs/performance/usage-baseline.json`). **Do not include a proposed solution or implementation** so the investigating agent evaluates tradeoffs independently.
+        Dev optimizes **human time to an accepted result** and actively maximizes speed on **cold startup, prompt-cache and compaction continuity, tool-turn overhead and friction, and concurrent Git/worktree operations**. High internal complexity is justified only on the critical path or with observed real-session usage or failures (`docs/performance/usage-baseline.json`). **Do not include a proposed solution or implementation** so the investigating agent evaluates tradeoffs independently.
 
   - type: dropdown
     id: ownership-area
@@ -18,6 +18,7 @@ body:
         - Work controller (background commands, delegated agents, usage, delivery)
         - Workspace authority (concurrent Git checkouts, worktree isolation, release)
         - URL reader (retrieval, extraction, snapshots, in-process Chrome rendering)
+        - Visual UI (header, footer HUD, live work widget, transcript renderers)
         - Background compaction or usage profiling
         - Policy, lints, or repository governance
     validations:
@@ -29,8 +30,9 @@ body:
       label: Objective and critical-path alignment
       options:
         - Cold startup speed
+        - Prompt-cache or compaction continuity
+        - Tool-turn overhead or friction
         - Concurrent Git checkout or worktree speed/safety
-        - Turn latency or prompt-cache hit rate
         - Human time to an accepted result (non-critical path; requires cited real-session evidence)
     validations:
       required: true
@@ -60,7 +62,7 @@ body:
           required: true
         - label: Stays within single macOS user and cooperative trust (no OS sandbox, no cross-platform or multi-machine sync).
           required: true
-        - label: Does not fork Pi (inference, TUI, session persistence, and skill expansion stay in Pi).
+        - label: Keeps `vendor/pi` seam-only (inference, TUI core, session persistence, and skill expansion stay in Pi per ADR 0013).
           required: true
         - label: Preserves the minimal 3-tool model surface (`workspace`, `work`, `read_url`) and avoids speculative complexity or schema migrations.
           required: true

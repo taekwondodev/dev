@@ -18,6 +18,7 @@ body:
         - Work controller (background commands, delegated agents, usage, delivery)
         - Workspace authority (concurrent Git checkouts, worktree isolation, release)
         - URL reader (retrieval, extraction, snapshots, in-process Chrome rendering)
+        - Visual UI (header, footer HUD, live work widget, transcript renderers)
         - Background compaction or usage profiling
         - Policy, lints, or repository governance
     validations:
@@ -29,7 +30,7 @@ body:
       label: Primary impact
       options:
         - Human time / blocked workflow
-        - Critical-path speed (cold startup, Git checkout/worktree, turn latency/cache)
+        - Critical-path speed (cold startup, prompt-cache/compaction, tool friction, Git/worktree)
         - Cooperative integrity or data safety
         - Model or user-facing text clarity
         - Other
@@ -74,5 +75,5 @@ body:
           required: true
         - label: This failure was observed in a real session or test (not a hypothetical bypass without evidence).
           required: true
-        - label: This stays within single macOS user, cooperative trust (no OS sandbox), and Pi's existing boundaries (no Pi fork).
+        - label: This stays within single macOS user, cooperative trust (no OS sandbox), and Pi's seam-only fork boundary (ADR 0013).
           required: true

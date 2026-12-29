@@ -4,5 +4,27 @@
     "npm run format:check",
     "node tests/code-policy-check.ts",
     "node tests/doc-integrity-check.ts"
+  ],
+  "critical_paths": [
+    "src/launcher.mjs",
+    "src/core/dist-bundle.ts",
+    "src/core/lock-file.ts",
+    "src/native/**",
+    "src/workspace/authority.ts",
+    "src/workspace/authority/**",
+    "src/workspace/admission.ts",
+    "src/workspace/admission/**",
+    "src/workspace/release.ts",
+    "src/workspace/release/**",
+    "src/workspace/runtime-coordination.ts",
+    "src/workspace/sqlite.ts",
+    "src/work/store.ts",
+    "src/work/store/**",
+    "src/web/network.ts",
+    "src/web/authenticated-hosts.ts",
+    "src/web/profile.ts",
+    "src/web/session-renderer.ts",
+    "scripts/build-pi.ts",
+    "scripts/code-policy.ts"
   ]
 }

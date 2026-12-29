@@ -6,24 +6,48 @@ Dev is a local agent runtime for Pi connecting Pi, the shared workflow library, 
 
 Dev serves one person on one macOS account working on code, UI prototypes, technical docs, and occasional research (pairing, bounded delegation, long-running commands, concurrent sessions on one repo, resuming paused work). Human time to an accepted result is the primary measure; agent time and tokens are supporting measures.
 
-## Objectives, critical path, and non-goals
+## Principles, critical-path metrics, and non-goals
 
-- **Critical-path performance:** Actively maximize speed on cold startup (bundled `.dev/dist/`, unified `vendor/pi` `dev-bundle` per [ADR 0013](adr/0013-pi-fork-and-unified-bundle.md), compile cache, lazy builtins verified in `tests/launcher-cache-check.ts`), concurrent Git checkout and worktree operations (direct Git plumbing, `flock(2)` gates, APFS CoW), and lead turn continuity and prompt-cache hit rate (in-process children, background compaction, quiet watcher).
-- **Asymmetric complexity budget (evidence-first):** High internal complexity is justified only on the critical path or when backed by observed real-session usage or failures (`docs/performance/usage-baseline.json`). Reject speculative recovery commands, detached daemons, unmeasured fallbacks, and low-ROI abstractions.
-- **Non-goals:** Cross-platform or multi-machine sync; OS sandboxing or same-account adversarial hardening ([SECURITY](../SECURITY.md)); divergent Pi forks that modify Pi's inference, TUI core, session persistence, or skill expansion ([ADR 0013](adr/0013-pi-fork-and-unified-bundle.md)); or expanding beyond the 3 agent tools (`workspace`, `work`, `read_url`).
-- **Mechanical anti-drift enforcement:** `scripts/code-policy.ts` enforces domain boundaries, `dev/effect-boundary`, `dev/pi-subpath-allowlist`, `dev/max-module-lines` (1,000-line ceiling on `src/` TS modules via thin facade + acyclic subdirectories), `dev/no-source-comments`, `dev/no-internal-terms`, `dev/no-schema-migrations`, and `dev/no-unsafe-workspace-ops`; `tests/doc-integrity-check.ts` and `tests/launcher-cache-check.ts` enforce tool surface, doc parity, and startup laziness.
+### Design principles
+
+- **Hot-path complexity only; delete cold-path state:** Spend internal complexity only on the 4 critical-path pillars below or verified real-session evidence (`docs/performance/usage-baseline.json`). Inside every subsystem, keep the hot path tight and delete unused state machines, workers, or UX branches rather than retaining speculative code.
+- **Bounded Pi boundary:** `vendor/pi` carries minimal rebase-safe seams only ([ADR 0013](adr/0013-pi-fork-and-unified-bundle.md)); surgical overrides of Pi built-in tools (`read`, `edit`, `bash`) exist solely for workspace admission or measured invocation-error and round-trip reduction; `src/ui/` is read-only presentation over runtime state with bounded per-frame render cost and zero business logic or hidden I/O.
+- **Kernel-observed facts, separate authorities, and zero resident daemons:** Workflow verifies artifacts, work controller observes execution, and workspace authority decides admission and release from recorded plus kernel-observed facts (`flock(2)`, exit status, `O_NOFOLLOW`). No database commit certifies external cleanup, no stored fact auto-replays side effects, and nothing stays resident after the last `dev` session exits.
+- **Fail loud and mutate in place:** Invalid personal config errors explicitly; cross-worktree writes refuse rather than silently rewriting paths; dev-owned formats change in place and discard obsolete state ([private-state.md](private-state.md)) without carrying schema-migration layers.
+- **Fast edit-verify loop and mechanical enforcement:** Keep `npm run lint` and `npm run check` fast (parallel, RAM-disk, zero fixed sleeps) as part of human time to an accepted result. Encode checkable invariants in types, `.oxlintrc.json` / `scripts/code-policy.ts`, `tests/doc-integrity-check.ts`, `tests/launcher-cache-check.ts`, and `docs/agents/review-rules.json` (`checks` and `critical_paths`), then delete superseded prose.
+
+### Critical-path metrics
+
+Authoritative session baselines live in `docs/performance/usage-baseline.json` (regenerated via `npm run profile -- --export docs/performance`) rather than copied into prose.
+
+| Pillar                               | Signals and measurement owners                                                                                                                                                                                                                                               |
+| ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Cold startup                         | Lazy module graph in `tests/launcher-cache-check.ts`, unified `vendor/pi` bundle in `scripts/build-pi.ts`, and wall-clock latency plus bundle bytes via `npm run bench` (`scripts/bench.ts`)                                                                                 |
+| Prompt-cache & compaction continuity | `usage.byRole.lead.cacheReadShare`, `usage.requests.later.cacheReadShare`, `usage.bySource.standalone` (background compaction usage), and `context.afterCompaction.withoutCacheRead` in `docs/performance/usage-baseline.json` (re-baseline after recent compaction changes) |
+| Tool-turn overhead & friction        | `lead.timeSplit.toolMs` vs `modelMs`, `operations.errorOutcomes.invocation`, `operations.reads.repeated`, `scripts.meanOpsPerRecordedScript`, `scripts.byScope.lead.cut` / `child.cut`, and `operations.devTools` errors in `usage-baseline.json`                            |
+| Concurrent Git & worktree speed      | Correctness and lock safety in `npm run workspace:check` plus `src/native/` (`flock(2)`, APFS CoW), and local hot-path admission, isolate, and release latency via `npm run bench` (`scripts/bench.ts`)                                                                      |
+
+### Binding non-goals
+
+- **No cross-platform or multi-machine sync:** Single macOS user only; APFS CoW, `flock(2)`, and Keychain Chrome profile copy are load-bearing.
+- **No OS sandbox or same-account adversarial hardening:** Cooperative trust only ([SECURITY](../SECURITY.md)).
+- **No divergent Pi fork:** Never alter Pi's inference loop, session persistence format, TUI core, or skill expansion ([ADR 0013](adr/0013-pi-fork-and-unified-bundle.md)).
+- **No 4th top-level dev tool:** Surface stays fixed at `workspace`, `work`, and `read_url`; built-in overrides (`read`, `edit`, `bash`) preserve Pi's tool names and contracts.
+- **No resident daemons, standby pools, schema-migration layers, or unattended destructive release:** No `--yes`, no agent-callable `release`, no double-force worktree wipes, and no GitHub publication scraping ([ADR 0012](adr/0012-workspace-release.md)).
 
 ## Ownership
 
-| Owner                   | Responsibility                                                                                       |
-| ----------------------- | ---------------------------------------------------------------------------------------------------- |
-| Pi (`vendor/pi`)        | Inference, providers, conversation persistence, native tools, TUI, and project-instruction discovery |
-| Shared workflow library | Sizing, decisions, implementation, review, and delivery guidance                                     |
-| Dev launcher            | Profile composition, vendored Pi bundle resolution, runtime lifecycle, and private data paths        |
-| Work controller         | Attempt admission, process observation, cancellation, usage, and outcome delivery                    |
-| Workspace authority     | Durable reservations, workspace uses, write admission, isolation, and release                        |
-| URL reader              | Session-local retrieval, extraction, document snapshots, and in-process Chrome rendering             |
-| Visual UI (`src/ui/`)   | TUI-only header, footer HUD, live work widget, transcript renderers, Hush layout, and title metadata |
+| Owner                                       | Responsibility                                                                                                                  |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| Pi (`vendor/pi`)                            | Inference, providers, conversation persistence, native tool contracts, TUI core, and project-instruction discovery              |
+| Shared workflow library                     | Sizing, decisions, implementation, review, and delivery guidance                                                                |
+| Dev launcher (`src/launcher/`, `src/core/`) | Profile composition, vendored Pi bundle resolution, runtime lifecycle, surgical built-in tool overrides, and private data paths |
+| Work controller (`src/work/`)               | Attempt admission, process observation, cancellation, usage, and outcome delivery                                               |
+| Workspace authority (`src/workspace/`)      | Durable reservations, workspace uses, write admission, isolation, and release                                                   |
+| URL reader (`src/web/`)                     | Session-local retrieval, extraction, document snapshots, and in-process Chrome rendering                                        |
+| Background compaction (`src/compaction/`)   | Asynchronous bounded summary preparation, observation, and JSONL archive pointers                                               |
+| Native addon (`src/native/`)                | macOS `flock(2)` gates, APFS CoW clones, process/session helpers, SQLite FS helpers, and native write destinations              |
+| Visual UI (`src/ui/`)                       | Read-only TUI header, footer HUD, live work widget, transcript renderers, Hush layout, and title metadata                       |
 
 A workflow verifies the artifact; the work controller observes execution; the workspace authority decides admission and release from recorded and observed facts. These responsibilities do not substitute for one another.
 
