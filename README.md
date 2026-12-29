@@ -12,7 +12,7 @@ I wanted a terminal-first runtime built on Pi, which already owns inference, ses
 
 - **`workspace`** coordinates concurrent sessions and delegated writers on one Git repository, allocating and releasing disposable worktrees.
 - **`work`** runs background commands and in-process delegated Pi children with per-skill model dispatch and branch-aware outcome delivery.
-- **`read_url`** retrieves and extracts web pages, escalating to a shared authenticated Chrome profile copy when needed.
+- **`read_url`** retrieves and extracts web pages, escalating to a clean headless Chrome when a plain fetch is not enough.
 - **Background compaction** prepares long-session summaries while work continues.
 - **`dev`** launches Pi with selectable guidance/skills profiles and keeps private state out of project Git repos.
 

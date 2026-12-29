@@ -11,15 +11,13 @@ import * as Exit from 'effect/Exit'
 import * as Schema from 'effect/Schema'
 import * as Scope from 'effect/Scope'
 import { makeWebReader } from '../../src/web/reader.ts'
-import { makeSessionRenderer } from '../../src/web/session-renderer.ts'
-import { ReadUrlResultSchema } from '../../src/web/extension.ts'
-import { CHROME_EXECUTABLES, findChrome } from '../../src/web/profile.ts'
 import {
-  assertCopyReleased,
-  chromeRunningOn,
-  makeChromeSource,
-  makeFixtureFetch,
-} from './chrome-fixture.ts'
+  CHROME_EXECUTABLES,
+  findChrome,
+  makeSessionRenderer,
+} from '../../src/web/session-renderer.ts'
+import { ReadUrlResultSchema } from '../../src/web/extension.ts'
+import { chromeRunningOn, makeFixtureFetch } from './chrome-fixture.ts'
 import {
   loadInstalledPi,
   makeClaims,
@@ -107,13 +105,6 @@ const url = `http://docs.fixture.invalid:${address.port}/guide.md`
 const appUrl = `http://docs.fixture.invalid:${address.port}/app.html`
 
 const chrome = findChrome(CHROME_EXECUTABLES)
-const source = makeChromeSource(fixture, { host: 'docs.fixture.invalid', port: address.port })
-source.writeCookies('host-fixture-token')
-const profile =
-  chrome === undefined
-    ? { dataHome, chromeExecutables: [join(fixture, 'no-chrome')] }
-    : { dataHome, sourceUserData: source.userData, chromeExecutables: CHROME_EXECUTABLES }
-const copyDir = join(dataHome, 'browser', 'user-data')
 mkdirSync(join(fixture, 'authority'), { recursive: true, mode: 0o700 })
 const readerScope = Scope.makeUnsafe()
 const fixtureFetch = makeFixtureFetch()
@@ -122,7 +113,7 @@ const webReader = await Effect.runPromise(
     Effect.flatMap(
       makeSessionRenderer({
         dataHome,
-        profile,
+        chromeExecutables: chrome === undefined ? [join(fixture, 'no-chrome')] : CHROME_EXECUTABLES,
         chromeArguments: ['--host-resolver-rules=MAP *.fixture.invalid 127.0.0.1'],
         resolveHost: async host => host.endsWith('.fixture.invalid'),
       }),
@@ -416,7 +407,7 @@ try {
   if (chrome !== undefined) {
     const cleanChromePrefix = join(dataHome, 'browser', 'clean-')
     await claim(
-      'a page rendered through the host survives as a tool result using clean ephemeral Chrome (not the signed-in copy), and a session reload ends this reader client; the shared browser is ensured again by the next render',
+      'a page rendered through the host survives as a tool result using clean ephemeral Chrome, and a session reload ends this reader client; the shared browser is ensured again by the next render',
       async () => {
         await opened.runtime.session.prompt('Render the fixture app page.')
         await opened.runtime.session.waitForIdle()
@@ -424,12 +415,11 @@ try {
         assert.equal(rendered.method, 'browser', rendered.limitations.join('\n'))
         assert.match(rendered.text, /Rendered Heading/)
         assert.ok(chromeRunningOn(cleanChromePrefix) > 0, 'Chrome was live on a clean profile')
-        assert.equal(chromeRunningOn(copyDir), 0, 'auto render did not open the signed-in copy')
         await opened.runtime.session.reload()
       }
     )
     await claim(
-      'after the reload the same reader renders again through the shared browser, and disposing the runtime leaves no Chrome on clean or signed-in directories once the last client is gone',
+      'after the reload the same reader renders again through the shared browser, and disposing the runtime leaves no Chrome on clean directories once the last client is gone',
       async () => {
         await opened.runtime.session.prompt('Render the fixture app page again.')
         await opened.runtime.session.waitForIdle()
@@ -451,7 +441,6 @@ try {
           0,
           'no Chrome remains on clean ephemeral dirs after the runtime closed'
         )
-        await assertCopyReleased(profile, 'after the runtime closed')
       }
     )
   }

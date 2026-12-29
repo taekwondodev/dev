@@ -10,7 +10,7 @@ Stop affected dev runtimes before moving or deleting private state. Never unlink
 | Attempt state                                    | `<data-home>/work/attempts.sqlite` (`-wal`, `-shm`, `-journal`) plus `<data-home>/work/attempts/`                                 |
 | Dev metadata in conversations                    | `<data-home>/sessions/` and `<data-home>/child-sessions/`                                                                         |
 | Profile preferences                              | `<data-home>/preferences/`                                                                                                        |
-| Browser profile copy                             | `<data-home>/browser/` (only after Chrome and helpers are stopped)                                                                |
+| Chrome render directories                        | `<data-home>/browser/` (only after Chrome and helpers are stopped)                                                                |
 | Usage reports                                    | `<data-home>/usage/`                                                                                                              |
 | Upgrade staging                                  | `<installation>/.dev/upgrade/`                                                                                                    |
 | Installation and conversation locks              | `<installation>/.dev/coordination/`                                                                                               |

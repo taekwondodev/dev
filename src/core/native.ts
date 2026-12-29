@@ -95,13 +95,6 @@ export interface DevNative {
   ) => FlockAcquireResult
   readonly flockRelease: (fd: number) => void
   readonly flockProbe: (path: string, shared: boolean) => FlockProbeResult
-  readonly syncFileCoW: (source: string, destination: string, allowReuse: boolean) => void
-  readonly syncDirectoryCoW: (
-    source: string,
-    destination: string,
-    allowReuse: boolean,
-    skipNames: readonly string[]
-  ) => void
   readonly removePathRecursive: (path: string) => void
   readonly inspectWriteDestination: (
     absolute: string,
@@ -125,7 +118,7 @@ export const nativeSourceFileNames = [
   'sqlite-fs.c',
   'process.c',
   'flock.c',
-  'cow-bulk.c',
+  'remove-path.c',
   'write-dest.c',
   'sessions.c',
   'dev-native.c',

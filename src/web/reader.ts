@@ -39,9 +39,9 @@ import {
   type WebFetch,
   type WebNetworkError,
 } from './network.ts'
-import type { RenderFailure, SessionRenderOptions, SessionRenderer } from './session-renderer.ts'
+import type { SessionRenderer } from './session-renderer.ts'
 
-export type RenderMode = 'auto' | 'browser' | 'authenticated'
+export type RenderMode = 'auto' | 'browser'
 
 export interface ReadRequest {
   readonly url?: string
@@ -49,12 +49,6 @@ export interface ReadRequest {
   readonly maxChars?: number
   readonly render?: RenderMode
 }
-
-export type AuthenticatedDecision =
-  | { readonly kind: 'allow'; readonly approvedHost: string }
-  | { readonly kind: 'deny'; readonly reason: string }
-
-export type AuthorizeAuthenticatedRead = (url: URL) => Effect.Effect<AuthenticatedDecision>
 
 export type ReadOutcome =
   | { readonly kind: 'document'; readonly slice: DocumentSlice }
@@ -67,22 +61,10 @@ class ReadCancelled extends Schema.TaggedError<ReadCancelled, { readonly brand: 
   }
 ) {}
 
-class ReadDenied extends Schema.TaggedError<ReadDenied, { readonly brand: unique symbol }>()(
-  'ReadDenied',
-  {
-    message: Schema.String,
-  }
-) {}
-
-type BrowserFailure = RenderFailure
-type ReadFailure = WebNetworkError | BrowserFailure | ReadCancelled | ReadDenied
+type ReadFailure = WebNetworkError | BrowserError | ReadCancelled
 
 export interface WebReader {
-  read(
-    request: ReadRequest,
-    signal?: AbortSignal,
-    authorizeAuthenticated?: AuthorizeAuthenticatedRead
-  ): Effect.Effect<ReadOutcome>
+  read(request: ReadRequest, signal?: AbortSignal): Effect.Effect<ReadOutcome>
   readonly endSession: (reason: string) => Effect.Effect<void>
 }
 
@@ -91,7 +73,6 @@ export interface WebReaderOptions {
   readonly fetchLimits?: FetchLimits
   readonly fetch?: WebFetch
   readonly lookup?: DnsLookup
-  readonly authorizeAuthenticated?: AuthorizeAuthenticatedRead
 }
 
 const statusLimitation = (status: number): string | undefined => {
@@ -107,16 +88,12 @@ const clampChars = (requested: number | undefined): number =>
   Math.min(MAX_SLICE_CHARS, Math.max(MIN_SLICE_CHARS, requested ?? DEFAULT_SLICE_CHARS))
 
 const STATIC_CONCURRENCY = 4
-const AUTHENTICATED_RENDERED_NOTE =
-  'Chrome used a separate copy of your signed-in profile. The site may have recorded the visit.'
-const DELEGATED_AUTH_REFUSAL =
-  'Authenticated browser reads are only available in the main conversation, not delegated agents. Use render: "auto" or render: "browser" for unauthenticated reads.'
 
 const failed = (error: string): ReadOutcome => ({ kind: 'failed', error, limitations: [] })
 
 const withoutChrome = (
   document: WebDocument,
-  error: BrowserFailure
+  error: BrowserError
 ): Effect.Effect<WebDocument, BrowserError> =>
   document.text.trim() === ''
     ? Effect.fail(
@@ -173,10 +150,9 @@ export const makeWebReader = Effect.fnUntraced(function* (
 
   const renderWithBrowser = (
     url: string,
-    signal: AbortSignal | undefined,
-    renderOptions: SessionRenderOptions
-  ): Effect.Effect<RenderedPage, BrowserFailure | ReadCancelled> =>
-    cancellable(options.renderer.render(url, limits.maxBytes, renderOptions), signal)
+    signal: AbortSignal | undefined
+  ): Effect.Effect<RenderedPage, BrowserError | ReadCancelled> =>
+    cancellable(options.renderer.render(url, limits.maxBytes), signal)
 
   const staticDocument = Effect.fnUntraced(function* (
     response: FetchedResponse,
@@ -223,10 +199,9 @@ export const makeWebReader = Effect.fnUntraced(function* (
   const browserDocument = Effect.fnUntraced(function* (
     requestedUrl: string,
     priorLimitations: readonly string[],
-    signal: AbortSignal | undefined,
-    renderOptions: SessionRenderOptions = { authenticated: false }
-  ): Effect.fn.Return<WebDocument, BrowserFailure | ReadCancelled> {
-    const rendered = yield* renderWithBrowser(requestedUrl, signal, renderOptions)
+    signal: AbortSignal | undefined
+  ): Effect.fn.Return<WebDocument, BrowserError | ReadCancelled> {
+    const rendered = yield* renderWithBrowser(requestedUrl, signal)
     const extracted = yield* extractHtmlAsync(rendered.html, rendered.finalUrl)
     const blocked =
       rendered.blockedRequests > 0
@@ -251,7 +226,6 @@ export const makeWebReader = Effect.fnUntraced(function* (
     if (cut !== undefined) limitations.push(cut)
     const status = rendered.status === undefined ? undefined : statusLimitation(rendered.status)
     if (status !== undefined) limitations.push(status)
-    if (renderOptions.authenticated === true) limitations.push(AUTHENTICATED_RENDERED_NOTE)
     return {
       requestedUrl,
       finalUrl: rendered.finalUrl,
@@ -291,32 +265,18 @@ export const makeWebReader = Effect.fnUntraced(function* (
   const retrieve = Effect.fnUntraced(function* (
     url: string,
     render: RenderMode,
-    signal: AbortSignal | undefined,
-    authorizeAuthenticated: AuthorizeAuthenticatedRead | undefined
+    signal: AbortSignal | undefined
   ): Effect.fn.Return<WebDocument, ReadFailure> {
-    if (render === 'authenticated') {
-      const validated = yield* validateUrl(url)
-      const authorizer = authorizeAuthenticated ?? options.authorizeAuthenticated
-      if (authorizer === undefined)
-        return yield* new ReadDenied({ message: DELEGATED_AUTH_REFUSAL })
-      const decision = yield* authorizer(validated)
-      if (decision.kind === 'deny') return yield* new ReadDenied({ message: decision.reason })
-      return yield* browserDocument(validated.href, [], signal, {
-        authenticated: true,
-        allowedDocumentHost: decision.approvedHost,
-      })
-    }
     if (render === 'browser') {
       const validated = yield* validateUrl(url)
-      return yield* browserDocument(validated.href, [], signal, { authenticated: false })
+      return yield* browserDocument(validated.href, [], signal)
     }
     const fetched = yield* fetchStatic(url, signal)
     if (fetched.kind === 'escalate')
       return yield* browserDocument(
         url,
         [`Fetch without Chrome failed: ${fetched.error.message}`],
-        signal,
-        { authenticated: false }
+        signal
       )
     const { response } = fetched
     const decodedText = decodeBody(response.body, response.charset, response.contentType)
@@ -328,8 +288,8 @@ export const makeWebReader = Effect.fnUntraced(function* (
       isHtmlResponse(response.contentType, decodedText)
     ) {
       const escalation = `HTTP ${response.status} without Chrome; Chrome loaded the page instead.`
-      return yield* browserDocument(url, [escalation], signal, { authenticated: false }).pipe(
-        Effect.catchTag(['BrowserError', 'BrowserProfileError'], error =>
+      return yield* browserDocument(url, [escalation], signal).pipe(
+        Effect.catchTag('BrowserError', error =>
           Effect.flatMap(staticDocument(response, decodedText), ({ document }) =>
             withoutChrome(document, error)
           )
@@ -345,17 +305,14 @@ export const makeWebReader = Effect.fnUntraced(function* (
       )
     }
     const escalation = `Too little text without Chrome (HTTP ${document.status}); Chrome loaded the page instead.`
-    return yield* browserDocument(url, [escalation], signal, { authenticated: false }).pipe(
-      Effect.catchTag(['BrowserError', 'BrowserProfileError'], error =>
-        withoutChrome(document, error)
-      )
+    return yield* browserDocument(url, [escalation], signal).pipe(
+      Effect.catchTag('BrowserError', error => withoutChrome(document, error))
     )
   })
 
   const performRead = Effect.fnUntraced(function* (
     request: ReadRequest,
-    signal: AbortSignal | undefined,
-    authorizeAuthenticated: AuthorizeAuthenticatedRead | undefined
+    signal: AbortSignal | undefined
   ): Effect.fn.Return<ReadOutcome> {
     const maxChars = clampChars(request.maxChars)
     if (request.continuation !== undefined) {
@@ -368,9 +325,7 @@ export const makeWebReader = Effect.fnUntraced(function* (
     }
     if (request.url === undefined)
       return failed('Pass url for a page or continuation for more saved text.')
-    const retrieved = yield* Effect.exit(
-      retrieve(request.url, request.render ?? 'auto', signal, authorizeAuthenticated)
-    )
+    const retrieved = yield* Effect.exit(retrieve(request.url, request.render ?? 'auto', signal))
     if (Exit.isFailure(retrieved)) return failed(errorText(Cause.squash(retrieved.cause)))
     const id = snapshots.remember(retrieved.value)
     return {
@@ -379,20 +334,14 @@ export const makeWebReader = Effect.fnUntraced(function* (
     } satisfies ReadOutcome
   })
 
-  const read = (
-    request: ReadRequest,
-    signal?: AbortSignal,
-    authorizeAuthenticated?: AuthorizeAuthenticatedRead
-  ): Effect.Effect<ReadOutcome> =>
-    Effect.flatMap(
-      FiberSet.run(reads)(performRead(request, signal, authorizeAuthenticated)),
-      fiber =>
-        Fiber.join(fiber).pipe(
-          Effect.onInterrupt(() => Fiber.interrupt(fiber)),
-          Effect.catchCauseIf(Cause.hasInterruptsOnly, () =>
-            Effect.succeed(failed('Read stopped: the conversation ended.'))
-          )
+  const read = (request: ReadRequest, signal?: AbortSignal): Effect.Effect<ReadOutcome> =>
+    Effect.flatMap(FiberSet.run(reads)(performRead(request, signal)), fiber =>
+      Fiber.join(fiber).pipe(
+        Effect.onInterrupt(() => Fiber.interrupt(fiber)),
+        Effect.catchCauseIf(Cause.hasInterruptsOnly, () =>
+          Effect.succeed(failed('Read stopped: the conversation ended.'))
         )
+      )
     )
 
   const shutdownReads = stopReads.pipe(Effect.andThen(options.renderer.endSession))

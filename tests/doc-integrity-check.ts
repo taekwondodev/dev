@@ -11,7 +11,6 @@ import { commandOptions } from '../scripts/maintain.ts'
 import { PI_CONTRACT_PAGES } from '../scripts/pi-upgrade.ts'
 import { LAUNCHER_ENTRY, STANDALONE_ENTRIES } from '../src/core/dist-bundle.ts'
 import { globalPiAuthPath } from '../src/launcher/preferences.ts'
-import { COPIED_PROFILE_DIRECTORIES, COPIED_PROFILE_FILES } from '../src/web/profile.ts'
 import { LeadWorkInputSchema } from '../src/work/protocol.ts'
 import { parseWorkspaceCommand } from '../src/workspace/command.ts'
 import { WorkspaceToolInputSchema } from '../src/workspace/tool.ts'
@@ -276,13 +275,6 @@ await claim('no committed JSON file contains private usage report drilldowns', (
       privateReports.push(relative(checkout, file))
   }
   assert.deepEqual(privateReports, [])
-})
-
-await claim('browser profile copy allowlist excludes sensitive non-cookie Chrome databases', () => {
-  const copied = new Set<string>([...COPIED_PROFILE_FILES, ...COPIED_PROFILE_DIRECTORIES])
-  const forbidden = ['Login Data', 'History', 'Web Data', 'Bookmarks', 'Shortcuts', 'Top Sites']
-  const leaked = forbidden.filter(name => copied.has(name))
-  assert.deepEqual(leaked, [])
 })
 
 await claim(

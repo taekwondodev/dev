@@ -76,7 +76,7 @@ static int read_session_dir_bulk(int dirfd, void *bulk_buf, SessionBulkList *out
   al.bitmapcount = ATTR_BIT_MAP_COUNT;
   al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE;
   for (;;) {
-    int count = getattrlistbulk(dirfd, &al, bulk_buf, COW_BULK_BUF_SIZE, 0);
+    int count = getattrlistbulk(dirfd, &al, bulk_buf, BULK_BUF_SIZE, 0);
     if (count < 0) {
       if (errno == EINTR) continue;
       return errno;
@@ -84,11 +84,11 @@ static int read_session_dir_bulk(int dirfd, void *bulk_buf, SessionBulkList *out
     if (count == 0) return 0;
     size_t offset = 0;
     for (int i = 0; i < count; i += 1) {
-      if (offset > COW_BULK_BUF_SIZE - sizeof(uint32_t)) return EIO;
+      if (offset > BULK_BUF_SIZE - sizeof(uint32_t)) return EIO;
       uint32_t entry_len = 0;
       memcpy(&entry_len, (const char *)bulk_buf + offset, sizeof entry_len);
       if (entry_len < sizeof(uint32_t) + sizeof(attribute_set_t) ||
-          entry_len > COW_BULK_BUF_SIZE - offset)
+          entry_len > BULK_BUF_SIZE - offset)
         return EIO;
       const char *entry_start = (const char *)bulk_buf + offset;
       const char *entry_end = entry_start + entry_len;
@@ -556,7 +556,7 @@ napi_value list_regular_files_mtime(napi_env env, napi_callback_info info) {
   MtimeFileList list = {NULL, 0, 0, NULL, 0, 0};
   int bulk_err = 0;
   for (;;) {
-    int count = getattrlistbulk(dirfd, &al, bulk_buf, COW_BULK_BUF_SIZE, 0);
+    int count = getattrlistbulk(dirfd, &al, bulk_buf, BULK_BUF_SIZE, 0);
     if (count < 0) {
       if (errno == EINTR) continue;
       bulk_err = errno;
@@ -565,14 +565,14 @@ napi_value list_regular_files_mtime(napi_env env, napi_callback_info info) {
     if (count == 0) break;
     size_t offset = 0;
     for (int i = 0; i < count; i += 1) {
-      if (offset > COW_BULK_BUF_SIZE - sizeof(uint32_t)) {
+      if (offset > BULK_BUF_SIZE - sizeof(uint32_t)) {
         bulk_err = EIO;
         break;
       }
       uint32_t entry_len = 0;
       memcpy(&entry_len, (const char *)bulk_buf + offset, sizeof entry_len);
       if (entry_len < sizeof(uint32_t) + sizeof(attribute_set_t) ||
-          entry_len > COW_BULK_BUF_SIZE - offset) {
+          entry_len > BULK_BUF_SIZE - offset) {
         bulk_err = EIO;
         break;
       }

@@ -1,7 +1,6 @@
 #ifndef DEV_NATIVE_COMMON_H
 #define DEV_NATIVE_COMMON_H
 
-#include <copyfile.h>
 #include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -15,7 +14,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/attr.h>
-#include <sys/clonefile.h>
 #include <sys/file.h>
 #include <sys/mount.h>
 #include <sys/param.h>
@@ -34,7 +32,7 @@
 #define MAX_INSPECTED_OUTPUT_FILES 64
 #define MAX_PID_FD_BUFFER_BYTES (16U * 1024U * 1024U)
 #define INITIAL_PID_FD_BUFFER_BYTES (64U * 1024U)
-#define COW_BULK_BUF_SIZE 65536
+#define BULK_BUF_SIZE 65536
 #define MAX_JS_SAFE_INTEGER 9007199254740991.0
 #define FLOCK_RACE_ATTEMPTS 8
 
@@ -87,14 +85,6 @@ typedef struct {
   size_t fam_node_cap;
 } NativeState;
 
-typedef enum {
-  UTF8_READ,
-  UTF8_NOT_STRING,
-  UTF8_TOO_LONG,
-  UTF8_UNREADABLE,
-  UTF8_HAS_NUL,
-} Utf8Read;
-
 typedef struct {
   char text[PATH_MAX];
 } NonrootPath;
@@ -103,39 +93,11 @@ typedef struct {
   char text[PATH_MAX];
 } AbsolutePath;
 
-typedef enum {
-  BULK_NAMES_ONLY = 0,
-  BULK_FULL_META = 1,
-} BulkReadMode;
-
-typedef struct {
-  size_t name_offset;
-  size_t name_len;
-  uint32_t objtype;
-  uint32_t mode;
-  dev_t dev;
-  uint64_t ino;
-  int64_t size;
-  struct timespec mtime;
-  bool has_meta;
-} BulkEntry;
-
-typedef struct {
-  BulkEntry *entries;
-  size_t count;
-  size_t cap;
-  char *names;
-  size_t names_used;
-  size_t names_cap;
-} BulkDirList;
-
 uint64_t dev_to_u64(dev_t dev);
 int open_nofollow(const char *path, int flags);
 int openat_nofollow(int dirfd, const char *name, int flags);
 int chmod_nofollow_at(int dirfd, const char *name, mode_t mode);
 int fchmod_retry(int fd, mode_t mode);
-int open_dir_0700_at(int dirfd, const char *name, int *out_err);
-int clone_private_at(int src_fd, int dst_dirfd, const char *dst_name);
 int lock_flock_fd(int fd, int operation);
 int release_flock_fd(int fd);
 void close_fd_scope(int *fd);
@@ -148,11 +110,6 @@ bool double_to_int32_exact(double raw, int32_t *out);
 bool double_to_int64_exact(double raw, int64_t *out);
 bool read_uint32_exact(napi_env env, napi_value value, uint32_t *out, const char *message);
 bool read_int32_exact(napi_env env, napi_value value, int32_t *out, const char *message);
-bool utf8_length(napi_env env, napi_value value, size_t *length);
-Utf8Read read_utf8_known(
-    napi_env env, napi_value value, char *buffer, size_t expected, bool c_string);
-Utf8Read read_utf8(
-    napi_env env, napi_value value, char *buffer, size_t capacity, size_t *length, bool c_string);
 bool read_string_len(
     napi_env env, napi_value value, char *path, size_t *out_len, napi_value *failure);
 bool read_string(napi_env env, napi_value value, char *path, napi_value *failure);
@@ -160,16 +117,11 @@ bool read_path(napi_env env, napi_callback_info info, char *path, napi_value *fa
 napi_value text(napi_env env, const char *value);
 NativeState *get_state(napi_env env);
 void *ensure_bulk_buf(napi_env env, NativeState *state);
-uint32_t fnv1a_bytes(const char *data, size_t len);
 bool read_bounded_string(
     napi_env env, napi_value value, char *buf, size_t cap, const char *message);
 bool read_absolute_normalized_path(
     napi_env env, napi_value value, AbsolutePath *target, napi_value *failure);
 bool format_sec_nsec_ns(int64_t sec, int64_t nsec, char *buf, size_t buf_size);
-void bulk_dir_list_free(BulkDirList *list);
-int read_dir_bulk(
-    int dirfd, void *bulk_buf, size_t bulk_size, BulkReadMode read_mode, BulkDirList *out,
-    const char **err_call);
 
 napi_value filesystem(napi_env env, napi_callback_info info);
 napi_value process_info(napi_env env, napi_callback_info info);
@@ -180,8 +132,6 @@ napi_value rename_exclusive(napi_env env, napi_callback_info info);
 napi_value flock_acquire(napi_env env, napi_callback_info info);
 napi_value flock_release(napi_env env, napi_callback_info info);
 napi_value flock_probe(napi_env env, napi_callback_info info);
-napi_value sync_file_cow(napi_env env, napi_callback_info info);
-napi_value sync_directory_cow(napi_env env, napi_callback_info info);
 napi_value remove_path_recursive_js(napi_env env, napi_callback_info info);
 napi_value inspect_write_destination(napi_env env, napi_callback_info info);
 napi_value scan_session_directory(napi_env env, napi_callback_info info);

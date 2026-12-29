@@ -111,15 +111,7 @@ const DOMAIN_DEPENDENCIES = new Map<string, ReadonlySet<string>>([
 const DOMAIN_PUBLIC_SURFACES = new Map<string, ReadonlySet<string>>([
   ['compaction', new Set(['src/compaction/index.ts'])],
   ['ui', new Set(['src/ui/index.ts'])],
-  [
-    'web',
-    new Set([
-      'src/web/index.ts',
-      'src/web/reader.ts',
-      'src/web/session-renderer.ts',
-      'src/web/profile.ts',
-    ]),
-  ],
+  ['web', new Set(['src/web/index.ts', 'src/web/reader.ts', 'src/web/session-renderer.ts'])],
   [
     'work',
     new Set([

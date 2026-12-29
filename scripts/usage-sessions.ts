@@ -246,7 +246,7 @@ export type ToolInput =
   | { readonly kind: 'workspace'; readonly action: string | undefined }
   | {
       readonly kind: 'read-url'
-      readonly mode: 'auto' | 'browser' | 'authenticated' | 'continuation' | 'other'
+      readonly mode: 'auto' | 'browser' | 'continuation' | 'other'
     }
   | { readonly kind: 'grep'; readonly path: string | undefined }
   | { readonly kind: 'bash'; readonly command: string | undefined }
@@ -415,10 +415,9 @@ const summaryOf = (args: unknown): string =>
 const readUrlModeOf = (
   render: string | null | undefined,
   continuation: string | null | undefined
-): 'auto' | 'browser' | 'authenticated' | 'continuation' | 'other' => {
+): 'auto' | 'browser' | 'continuation' | 'other' => {
   if (typeof continuation === 'string' && continuation !== '') return 'continuation'
   if (render === 'browser') return 'browser'
-  if (render === 'authenticated') return 'authenticated'
   if (render === undefined || render === null || render === 'auto') return 'auto'
   return 'other'
 }

@@ -21,8 +21,6 @@
     "src/work/store.ts",
     "src/work/store/**",
     "src/web/network.ts",
-    "src/web/authenticated-hosts.ts",
-    "src/web/profile.ts",
     "src/web/session-renderer.ts",
     "scripts/build-pi.ts",
     "scripts/code-policy.ts"

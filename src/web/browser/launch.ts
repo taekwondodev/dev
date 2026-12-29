@@ -1,5 +1,4 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { userInfo } from 'node:os'
 import { resolve } from 'node:path'
 import { Readable, Writable } from 'node:stream'
 import * as Deferred from 'effect/Deferred'
@@ -39,6 +38,7 @@ const chromeArguments = (launch: ChromeLaunch): readonly string[] => [
   `--user-data-dir=${launch.userDataDir}`,
   '--no-first-run',
   '--no-default-browser-check',
+  '--use-mock-keychain',
   '--disable-background-mode',
   '--disable-background-networking',
   '--disable-client-side-phishing-detection',
@@ -76,18 +76,7 @@ export interface Browser {
   readonly userAgentOverride: UserAgentOverride
 }
 
-const accountHome = (): string | undefined => {
-  try {
-    return userInfo().homedir
-  } catch {
-    return undefined
-  }
-}
-
-const chromeEnvironment = (): NodeJS.ProcessEnv => {
-  const home = accountHome()
-  return { ...process.env, DISPLAY: undefined, ...(home === undefined ? {} : { HOME: home }) }
-}
+const chromeEnvironment = (): NodeJS.ProcessEnv => ({ ...process.env, DISPLAY: undefined })
 
 const LAUNCH_TIMEOUT = Duration.seconds(35)
 const EXIT_GRACE = Duration.seconds(5)

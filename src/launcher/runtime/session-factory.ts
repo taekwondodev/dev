@@ -308,15 +308,11 @@ export const makeLazyWebReader = Effect.fnUntraced(function* (
       return yield* Scope.provide(readerScope)(makeSessionRenderer({ dataHome }))
     })
   )
-  const renderShared: SessionRenderer['render'] = (url, maxHtmlChars, renderOptions) =>
+  const renderShared: SessionRenderer['render'] = (url, maxHtmlChars) =>
     Effect.suspend(() => {
       browserLoaded = true
-      return Effect.flatMap(browserRenderer, active =>
-        active.render(url, maxHtmlChars, renderOptions)
-      )
+      return Effect.flatMap(browserRenderer, active => active.render(url, maxHtmlChars))
     })
-  const renderChildCleanOnly: SessionRenderer['render'] = (url, maxHtmlChars) =>
-    renderShared(url, maxHtmlChars, { authenticated: false })
   const endSharedBrowser = Effect.suspend(() =>
     browserLoaded ? Effect.flatMap(browserRenderer, active => active.endSession) : Effect.void
   )
@@ -335,12 +331,10 @@ export const makeLazyWebReader = Effect.fnUntraced(function* (
   )
   return {
     webReader: {
-      read: (input, signal, authorizeAuthenticated) =>
+      read: (input, signal) =>
         Effect.suspend(() => {
           readerLoaded = true
-          return Effect.flatMap(reader, active =>
-            active.read(input, signal, authorizeAuthenticated)
-          )
+          return Effect.flatMap(reader, active => active.read(input, signal))
         }),
       endSession: reason =>
         Effect.suspend(() =>
@@ -350,7 +344,7 @@ export const makeLazyWebReader = Effect.fnUntraced(function* (
         ),
     },
     webRenderer: {
-      render: renderChildCleanOnly,
+      render: renderShared,
       endSession: Effect.void,
     },
   }
@@ -571,7 +565,7 @@ const createRuntime = Effect.fnUntraced(function* (
     hostExtension,
     {
       name: sessionModules.WEB_EXTENSION,
-      factory: sessionModules.createWebExtension(webReader, { dataHome, packageRoot }).factory,
+      factory: sessionModules.createWebExtension(webReader).factory,
     },
     {
       name: sessionModules.CODEMODE_EXTENSION,

@@ -23,8 +23,6 @@ NAPI_MODULE_INIT() {
       {"flockAcquire", flock_acquire},
       {"flockRelease", flock_release},
       {"flockProbe", flock_probe},
-      {"syncFileCoW", sync_file_cow},
-      {"syncDirectoryCoW", sync_directory_cow},
       {"removePathRecursive", remove_path_recursive_js},
       {"inspectWriteDestination", inspect_write_destination},
       {"scanSessionDirectory", scan_session_directory},

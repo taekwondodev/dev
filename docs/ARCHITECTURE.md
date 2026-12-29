@@ -25,11 +25,11 @@ Authoritative session baselines live in `docs/performance/usage-baseline.json` (
 | Cold startup                         | Lazy module graph in `tests/launcher-cache-check.ts`, unified `vendor/pi` bundle in `scripts/build-pi.ts`, and wall-clock latency plus bundle bytes via `npm run bench` (`scripts/bench.ts`)                                                                                 |
 | Prompt-cache & compaction continuity | `usage.byRole.lead.cacheReadShare`, `usage.requests.later.cacheReadShare`, `usage.bySource.standalone` (background compaction usage), and `context.afterCompaction.withoutCacheRead` in `docs/performance/usage-baseline.json` (re-baseline after recent compaction changes) |
 | Tool-turn overhead & friction        | `lead.timeSplit.toolMs` vs `modelMs`, `operations.errorOutcomes.invocation`, `operations.reads.repeated`, `scripts.meanOpsPerRecordedScript`, `scripts.byScope.lead.cut` / `child.cut`, and `operations.devTools` errors in `usage-baseline.json`                            |
-| Concurrent Git & worktree speed      | Correctness and lock safety in `npm run workspace:check` plus `src/native/` (`flock(2)`, APFS CoW), and local hot-path admission, isolate, and release latency via `npm run bench` (`scripts/bench.ts`)                                                                      |
+| Concurrent Git & worktree speed      | Correctness and lock safety in `npm run workspace:check` plus `src/native/` (`flock(2)`), and local hot-path admission, isolate, and release latency via `npm run bench` (`scripts/bench.ts`)                                                                                |
 
 ### Binding non-goals
 
-- **No cross-platform or multi-machine sync:** Single macOS user only; APFS CoW, `flock(2)`, and Keychain Chrome profile copy are load-bearing.
+- **No cross-platform or multi-machine sync:** Single macOS user only; `flock(2)`, `getattrlistbulk(2)`, and `libproc` are load-bearing.
 - **No OS sandbox or same-account adversarial hardening:** Cooperative trust only ([SECURITY](../SECURITY.md)).
 - **No divergent Pi fork:** Never alter Pi's inference loop, session persistence format, TUI core, or skill expansion ([ADR 0013](adr/0013-pi-fork-and-unified-bundle.md)).
 - **No 4th top-level dev tool:** Surface stays fixed at `workspace`, `work`, and `read_url`; built-in overrides (`read`, `edit`, `bash`) preserve Pi's tool names and contracts.
@@ -46,12 +46,12 @@ Authoritative session baselines live in `docs/performance/usage-baseline.json` (
 | Workspace authority (`src/workspace/`)      | Durable reservations, workspace uses, write admission, isolation, and release                                                   |
 | URL reader (`src/web/`)                     | Session-local retrieval, extraction, document snapshots, and in-process Chrome rendering                                        |
 | Background compaction (`src/compaction/`)   | Asynchronous bounded summary preparation, observation, and JSONL archive pointers                                               |
-| Native addon (`src/native/`)                | macOS `flock(2)` gates, APFS CoW clones, process/session helpers, SQLite FS helpers, and native write destinations              |
+| Native addon (`src/native/`)                | macOS `flock(2)` gates, recursive removal, process/session helpers, SQLite FS helpers, and native write destinations            |
 | Visual UI (`src/ui/`)                       | Read-only TUI header, footer HUD, live work widget, transcript renderers, Hush layout, and title metadata                       |
 
 A workflow verifies the artifact; the work controller observes execution; the workspace authority decides admission and release from recorded and observed facts. These responsibilities do not substitute for one another.
 
-Each dev session shares one in-process clean ephemeral headless Chrome renderer across the lead and its children (`<data-home>/browser/clean-*`, with a per-page incognito browser context), and launches a separate signed-in Chrome renderer (`<data-home>/browser/user-data`, falling back to an ephemeral CoW copy when another dev process holds `profile.lock`) only on approved `render: "authenticated"` reads in the lead.
+Each dev session shares one in-process clean ephemeral headless Chrome renderer across the lead and its children (`<data-home>/browser/clean-*`, with a per-page incognito browser context). It never opens your signed-in Chrome profile.
 
 ## Decision records
 
@@ -70,6 +70,6 @@ Read the relevant record before changing the boundary it governs.
 | Conversation switches, session replacement, or history cleanup | [ADR 0010](adr/0010-conversation-lifecycle.md)                                                                                                                                                                                                                             |
 | Native file destinations or task artifact directory            | [ADR 0011](adr/0011-native-file-destinations.md)                                                                                                                                                                                                                           |
 | Completion or worktree disposal                                | [ADR 0012](adr/0012-workspace-release.md)                                                                                                                                                                                                                                  |
-| URL reading, network policy, and in-process Chrome CoW copy    | [#88](https://github.com/taekwondodev/dev/issues/88), [#463](https://github.com/taekwondodev/dev/issues/463)                                                                                                                                                               |
+| URL reading, network policy, and in-process Chrome rendering   | [#88](https://github.com/taekwondodev/dev/issues/88), [#463](https://github.com/taekwondodev/dev/issues/463)                                                                                                                                                               |
 | Background compaction and diagnostic observations              | [#62](https://github.com/taekwondodev/dev/issues/62), [profiling decision](https://github.com/taekwondodev/dev/issues/62#issuecomment-5954797030)                                                                                                                          |
 | Module decomposition and source-comment policy                 | [#469](https://github.com/taekwondodev/dev/issues/469)                                                                                                                                                                                                                     |

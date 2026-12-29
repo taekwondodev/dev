@@ -522,10 +522,8 @@ try {
       [
         [
           './src/web/reader.ts',
-          ['session-renderer', 'browser.ts', 'profile.ts', 'node:sqlite', '@effect/platform-node'],
+          ['session-renderer', 'browser.ts', 'node:sqlite', '@effect/platform-node'],
         ],
-
-        ['./src/web/profile.ts', ['web/browser.ts', 'web/network.ts', 'node:http', 'node:https']],
         [
           './src/launcher/cleanup-runtime.ts',
           [

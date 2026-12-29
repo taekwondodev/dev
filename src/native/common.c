@@ -62,27 +62,6 @@ int fchmod_retry(int fd, mode_t mode) {
   return res;
 }
 
-int open_dir_0700_at(int dirfd, const char *name, int *out_err) {
-  int fd = openat_nofollow(dirfd, name, O_RDONLY | O_DIRECTORY);
-  int err = fd < 0 ? errno : 0;
-  if (fd < 0 && err == EACCES) {
-    if (chmod_nofollow_at(dirfd, name, 0700) == 0) {
-      fd = openat_nofollow(dirfd, name, O_RDONLY | O_DIRECTORY);
-      err = fd < 0 ? errno : 0;
-    }
-  }
-  if (out_err != NULL) *out_err = err;
-  return fd;
-}
-
-int clone_private_at(int src_fd, int dst_dirfd, const char *dst_name) {
-  int res;
-  do {
-    res = fclonefileat(src_fd, dst_dirfd, dst_name, CLONE_NOOWNERCOPY);
-  } while (res != 0 && errno == EINTR);
-  return res;
-}
-
 int lock_flock_fd(int fd, int operation) {
   for (;;) {
     if (flock(fd, operation) == 0) return 0;
@@ -213,21 +192,19 @@ bool read_int32_exact(napi_env env, napi_value value, int32_t *out, const char *
   return true;
 }
 
-bool utf8_length(napi_env env, napi_value value, size_t *length) {
+typedef enum {
+  UTF8_READ,
+  UTF8_NOT_STRING,
+  UTF8_TOO_LONG,
+  UTF8_UNREADABLE,
+  UTF8_HAS_NUL,
+} Utf8Read;
+
+static bool utf8_length(napi_env env, napi_value value, size_t *length) {
   return napi_get_value_string_utf8(env, value, NULL, 0, length) == napi_ok;
 }
 
-Utf8Read read_utf8_known(
-    napi_env env, napi_value value, char *buffer, size_t expected, bool c_string) {
-  size_t written = 0;
-  if (napi_get_value_string_utf8(env, value, buffer, expected + 1, &written) != napi_ok ||
-      written != expected)
-    return UTF8_UNREADABLE;
-  if (c_string && memchr(buffer, '\0', written) != NULL) return UTF8_HAS_NUL;
-  return UTF8_READ;
-}
-
-Utf8Read read_utf8(
+static Utf8Read read_utf8(
     napi_env env, napi_value value, char *buffer, size_t capacity, size_t *length,
     bool c_string) {
   if (capacity == 0) return UTF8_TOO_LONG;
@@ -295,23 +272,13 @@ NativeState *get_state(napi_env env) {
 
 void *ensure_bulk_buf(napi_env env, NativeState *state) {
   if (state->bulk_buf == NULL) {
-    state->bulk_buf = malloc(COW_BULK_BUF_SIZE);
+    state->bulk_buf = malloc(BULK_BUF_SIZE);
     if (state->bulk_buf == NULL) {
       fail(env, "malloc", ENOMEM);
       return NULL;
     }
   }
   return state->bulk_buf;
-}
-
-__attribute__((no_sanitize("unsigned-integer-overflow"))) uint32_t fnv1a_bytes(
-    const char *data, size_t len) {
-  uint32_t hash = 2166136261u;
-  for (size_t i = 0; i < len; i += 1) {
-    hash ^= (uint8_t)data[i];
-    hash *= 16777619u;
-  }
-  return hash;
 }
 
 bool read_bounded_string(

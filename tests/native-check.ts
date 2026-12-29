@@ -262,188 +262,6 @@ try {
   )
 
   await claim(
-    'syncFileCoW and syncDirectoryCoW clone files with exact nanosecond reuse, 0600/0700 modes, symlink/skip filtering and stale pruning',
-    async () => {
-      const { native } = await import('../src/core/native.ts')
-      const cowRoot = join(root, 'cow-sync')
-      const srcFile = join(cowRoot, 'src.txt')
-      const dstFile = join(cowRoot, 'dst.txt')
-      mkdirSync(cowRoot, { recursive: true })
-      writeFileSync(srcFile, 'alpha-payload', { mode: 0o644 })
-      native().syncFileCoW(srcFile, dstFile, false)
-      const firstStat = lstatSync(dstFile, { bigint: true })
-      const srcStat = lstatSync(srcFile, { bigint: true })
-      assert.equal(readFileSync(dstFile, 'utf8'), 'alpha-payload')
-      assert.equal(Number(firstStat.mode) & 0o777, 0o600)
-      assert.equal(firstStat.mtimeNs, srcStat.mtimeNs)
-      native().syncFileCoW(srcFile, dstFile, true)
-      assert.equal(lstatSync(dstFile, { bigint: true }).ino, firstStat.ino)
-      native().syncFileCoW(srcFile, dstFile, false)
-      assert.notEqual(lstatSync(dstFile, { bigint: true }).ino, firstStat.ino)
-      const secondIno = lstatSync(dstFile, { bigint: true }).ino
-      writeFileSync(srcFile, 'updated-payload-longer')
-      native().syncFileCoW(srcFile, dstFile, true)
-      assert.notEqual(lstatSync(dstFile, { bigint: true }).ino, secondIno)
-      assert.equal(readFileSync(dstFile, 'utf8'), 'updated-payload-longer')
-      const sameSizeSrc = join(cowRoot, 'same-size-src.txt')
-      const sameSizeDst = join(cowRoot, 'same-size-dst.txt')
-      writeFileSync(sameSizeSrc, 'before')
-      native().syncFileCoW(sameSizeSrc, sameSizeDst, false)
-      rewriteWithinSameSecond(
-        sameSizeSrc,
-        'after!',
-        lstatSync(sameSizeDst, { bigint: true }).mtimeNs
-      )
-      native().syncFileCoW(sameSizeSrc, sameSizeDst, true)
-      assert.equal(readFileSync(sameSizeDst, 'utf8'), 'after!', 'nanosecond-only change recopied')
-      const symSrc = join(cowRoot, 'sym-src.txt')
-      const symDst = join(cowRoot, 'sym-dst.txt')
-      symlinkSync(srcFile, symSrc)
-      native().syncFileCoW(symSrc, symDst, false)
-      assert.equal(existsSync(symDst), false)
-
-      const srcDir = join(cowRoot, 'src-dir')
-      const dstDir = join(cowRoot, 'dst-dir')
-      mkdirSync(join(srcDir, 'nested'), { recursive: true })
-      writeFileSync(join(srcDir, 'keep.ldb'), 'keep-data', { mode: 0o644 })
-      writeFileSync(join(srcDir, 'LOCK'), 'lock-data')
-      writeFileSync(join(srcDir, 'nested', 'inner.ldb'), 'inner-data', { mode: 0o644 })
-      symlinkSync(join(srcDir, 'keep.ldb'), join(srcDir, 'link.ldb'))
-      symlinkSync(join(srcDir, 'nested'), join(srcDir, 'link-dir'))
-      native().syncDirectoryCoW(srcDir, dstDir, false, ['LOCK'])
-      assert.equal(lstatSync(dstDir).mode & 0o777, 0o700)
-      assert.equal(lstatSync(join(dstDir, 'nested')).mode & 0o777, 0o700)
-      assert.equal(lstatSync(join(dstDir, 'keep.ldb')).mode & 0o777, 0o600)
-      assert.equal(readFileSync(join(dstDir, 'keep.ldb'), 'utf8'), 'keep-data')
-      assert.equal(readFileSync(join(dstDir, 'nested', 'inner.ldb'), 'utf8'), 'inner-data')
-      assert.equal(existsSync(join(dstDir, 'LOCK')), false)
-      assert.equal(existsSync(join(dstDir, 'link.ldb')), false)
-      assert.equal(existsSync(join(dstDir, 'link-dir')), false)
-      mkdirSync(join(dstDir, 'stale-dir'), { recursive: true })
-      writeFileSync(join(dstDir, 'stale-dir', 'old.ldb'), 'old')
-      writeFileSync(join(dstDir, 'stale.ldb'), 'old')
-      const keepBefore = lstatSync(join(dstDir, 'keep.ldb'), { bigint: true }).ino
-      const innerBefore = lstatSync(join(dstDir, 'nested', 'inner.ldb'), { bigint: true }).ino
-      native().syncDirectoryCoW(srcDir, dstDir, true, ['LOCK'])
-      assert.equal(lstatSync(join(dstDir, 'keep.ldb'), { bigint: true }).ino, keepBefore)
-      assert.equal(
-        lstatSync(join(dstDir, 'nested', 'inner.ldb'), { bigint: true }).ino,
-        innerBefore
-      )
-      assert.equal(existsSync(join(dstDir, 'stale.ldb')), false)
-      assert.equal(existsSync(join(dstDir, 'stale-dir')), false)
-      rewriteWithinSameSecond(
-        join(srcDir, 'keep.ldb'),
-        'KEEP-DATA',
-        lstatSync(join(dstDir, 'keep.ldb'), { bigint: true }).mtimeNs
-      )
-      native().syncDirectoryCoW(srcDir, dstDir, true, ['LOCK'])
-      assert.equal(
-        readFileSync(join(dstDir, 'keep.ldb'), 'utf8'),
-        'KEEP-DATA',
-        'nanosecond-only change recopied'
-      )
-      native().syncDirectoryCoW(join(cowRoot, 'missing-dir'), dstDir, true, ['LOCK'])
-      assert.equal(existsSync(dstDir), false)
-
-      assert.throws(() => native().syncFileCoW(srcFile, srcFile, false), /same file/)
-      assert.equal(readFileSync(srcFile, 'utf8'), 'updated-payload-longer')
-      assert.throws(() => native().syncDirectoryCoW(srcDir, srcDir, false, ['LOCK']), /same dir/)
-      assert.throws(
-        () => native().syncDirectoryCoW(srcDir, dstDir, false, [123 as unknown as string]),
-        /skip name/
-      )
-      assert.equal(readFileSync(join(srcDir, 'keep.ldb'), 'utf8'), 'KEEP-DATA')
-      assert.throws(() => native().syncFileCoW(`${srcFile}/`, dstFile, false), /trailing slash/)
-      assert.throws(
-        () => native().syncDirectoryCoW(`${srcDir}/`, dstDir, false, []),
-        /trailing slash/
-      )
-      for (const ending of ['..', '.'])
-        assert.throws(
-          () => native().removePathRecursive(`${dstDir}/nested/${ending}`),
-          /dot segment/
-        )
-      assert.throws(
-        () => native().syncDirectoryCoW(join(cowRoot, 'missing-dir'), `${dstDir}/..`, true, []),
-        /dot segment/
-      )
-      assert.throws(
-        () => native().syncDirectoryCoW(srcDir, `${dstDir}/..`, true, []),
-        /dot segment/
-      )
-      assert.throws(() => native().syncDirectoryCoW(srcDir, `${dstDir}/.`, true, []), /dot segment/)
-      assert.equal(readFileSync(join(srcDir, 'keep.ldb'), 'utf8'), 'KEEP-DATA')
-      assert.throws(
-        () => native().syncDirectoryCoW(srcDir, join(cowRoot, 'skip-nul'), false, ['LO\0CK']),
-        /skip name/
-      )
-      const symParentReal = join(cowRoot, 'sym-parent-real')
-      const symParentLink = join(cowRoot, 'sym-parent-link')
-      mkdirSync(symParentReal, { mode: 0o700 })
-      symlinkSync(symParentReal, symParentLink)
-      native().syncFileCoW(srcFile, join(symParentLink, 'through-symlink.txt'), false)
-      assert.equal(
-        readFileSync(join(symParentReal, 'through-symlink.txt'), 'utf8'),
-        'updated-payload-longer'
-      )
-      assert.throws(
-        () => native().syncFileCoW(srcFile, `${symParentReal}/..`, false),
-        /dot segment/
-      )
-      assert.equal(
-        readFileSync(join(symParentReal, 'through-symlink.txt'), 'utf8'),
-        'updated-payload-longer'
-      )
-
-      const hardlinkSrcDir = join(cowRoot, 'hl-src')
-      const hardlinkDstDir = join(cowRoot, 'hl-dst')
-      mkdirSync(hardlinkSrcDir, { mode: 0o700 })
-      mkdirSync(hardlinkDstDir, { mode: 0o700 })
-      const hlSrcFile = join(hardlinkSrcDir, 'shared.txt')
-      const hlDstFile = join(hardlinkDstDir, 'shared.txt')
-      writeFileSync(hlSrcFile, 'shared-body', { mode: 0o600 })
-      chmodSync(hlSrcFile, 0o600)
-      linkSync(hlSrcFile, hlDstFile)
-      assert.equal(lstatSync(hlDstFile).ino, lstatSync(hlSrcFile).ino)
-      native().syncDirectoryCoW(hardlinkSrcDir, hardlinkDstDir, true, [])
-      assert.equal(lstatSync(hlDstFile).nlink, 1)
-      assert.notEqual(lstatSync(hlDstFile).ino, lstatSync(hlSrcFile).ino)
-      const hlDirAlias = join(cowRoot, 'hl-dir-alias.txt')
-      const clonedDirIno = lstatSync(hlDstFile).ino
-      linkSync(hlDstFile, hlDirAlias)
-      native().syncDirectoryCoW(hardlinkSrcDir, hardlinkDstDir, true, [])
-      assert.equal(lstatSync(hlDstFile).ino, clonedDirIno)
-
-      const hlExtra = join(cowRoot, 'hl-extra.txt')
-      const hlSingleDst = join(cowRoot, 'hl-single-dst.txt')
-      native().syncFileCoW(hlSrcFile, hlSingleDst, false)
-      const clonedSingleIno = lstatSync(hlSingleDst).ino
-      linkSync(hlSingleDst, hlExtra)
-      native().syncFileCoW(hlSrcFile, hlSingleDst, true)
-      assert.equal(lstatSync(hlSingleDst).ino, clonedSingleIno)
-
-      const dirOverFile = join(cowRoot, 'dir-over-file')
-      mkdirSync(join(dirOverFile, 'inner'), { recursive: true })
-      writeFileSync(join(dirOverFile, 'inner', 'a.txt'), 'a')
-      native().syncFileCoW(srcFile, dirOverFile, false)
-      assert.equal(lstatSync(dirOverFile).isFile(), true)
-      assert.equal(readFileSync(dirOverFile, 'utf8'), 'updated-payload-longer')
-
-      native().syncDirectoryCoW(srcDir, dstDir, false, ['LOCK'])
-      const roStale = join(dstDir, 'ro-stale')
-      mkdirSync(roStale, { mode: 0o700 })
-      writeFileSync(join(roStale, 'old.txt'), 'old')
-      chmodSync(roStale, 0o500)
-      chmodSync(join(dstDir, 'nested'), 0o000)
-      native().syncDirectoryCoW(srcDir, dstDir, true, ['LOCK'])
-      assert.equal(existsSync(roStale), false)
-      assert.equal(lstatSync(join(dstDir, 'nested')).mode & 0o777, 0o700)
-      assert.equal(readFileSync(join(dstDir, 'nested', 'inner.ldb'), 'utf8'), 'inner-data')
-    }
-  )
-
-  await claim(
     'flockAcquire, flockRelease and flockProbe enforce shared/exclusive locking, symlinks, FIFOs and worker-exit release',
     async () => {
       const { native } = await import('../src/core/native.ts')
@@ -666,19 +484,16 @@ try {
       assert.equal(ubsan.flockProbe(lockFile, true), 'held')
       ubsan.flockRelease(lock.fd)
       assert.equal(ubsan.flockProbe(lockFile, true), 'free')
-      const ubsanCowSrc = join(probeDir, 'cow-src')
-      const ubsanCowDst = join(probeDir, 'cow-dst')
-      mkdirSync(join(ubsanCowSrc, 'sub'), { recursive: true })
-      writeFileSync(join(ubsanCowSrc, 'sub', 'item.txt'), 'ubsan')
-      symlinkSync(join(ubsanCowSrc, 'sub', 'item.txt'), join(ubsanCowSrc, 'link.txt'))
-      ubsan.syncFileCoW(join(ubsanCowSrc, 'sub', 'item.txt'), join(probeDir, 'single.txt'), false)
-      ubsan.syncFileCoW(join(ubsanCowSrc, 'sub', 'item.txt'), join(probeDir, 'single.txt'), true)
-      ubsan.syncDirectoryCoW(ubsanCowSrc, ubsanCowDst, false, ['LOCK'])
-      writeFileSync(join(ubsanCowDst, 'stale.txt'), 'stale')
-      ubsan.syncDirectoryCoW(ubsanCowSrc, ubsanCowDst, true, ['LOCK'])
+      const ubsanTree = join(probeDir, 'tree')
+      const ubsanRemoved = join(probeDir, 'removed')
+      mkdirSync(join(ubsanTree, 'sub'), { recursive: true })
+      writeFileSync(join(ubsanTree, 'sub', 'item.txt'), 'ubsan')
+      mkdirSync(join(ubsanRemoved, 'nested'), { recursive: true })
+      writeFileSync(join(ubsanRemoved, 'nested', 'stale.txt'), 'stale')
+      symlinkSync(join(ubsanTree, 'sub', 'item.txt'), join(ubsanRemoved, 'link.txt'))
       const ubsanDest = ubsan.inspectWriteDestination(
-        join(ubsanCowSrc, 'sub', 'item.txt'),
-        ubsanCowSrc,
+        join(ubsanTree, 'sub', 'item.txt'),
+        ubsanTree,
         join(probeDir, 'authority'),
         null
       )
@@ -701,8 +516,9 @@ try {
         ]),
         2
       )
-      ubsan.removePathRecursive(ubsanCowDst)
-      assert.equal(existsSync(ubsanCowDst), false)
+      ubsan.removePathRecursive(ubsanRemoved)
+      assert.equal(existsSync(ubsanRemoved), false)
+      assert.equal(readFileSync(join(ubsanTree, 'sub', 'item.txt'), 'utf8'), 'ubsan')
     }
   )
 
@@ -1096,9 +912,6 @@ try {
           kind: 'unsafe',
         })
         assert.equal(native().flockProbe(socketPath, false), 'unsafe')
-        const socketCopy = join(realDir, 'socket-copy')
-        native().syncFileCoW(socketPath, socketCopy, false)
-        assert.equal(existsSync(socketCopy), false)
       } finally {
         if (listening) {
           await new Promise<void>(resolve => {

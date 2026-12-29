@@ -14,8 +14,7 @@ import { WorkspaceError, type WorkspaceAttachment } from '../../src/workspace/do
 import { loadInstalledPi, makeClaims, toolCall } from '../workspace/workspace-check-support.ts'
 import { holdsFor, waitFor } from '../wait.ts'
 import { assertStatus, openWorkFixture, script, settled } from './work-check-support.ts'
-import { CHROME_EXECUTABLES, findChrome } from '../../src/web/profile.ts'
-import { makeChromeSource } from '../web/chrome-fixture.ts'
+import { CHROME_EXECUTABLES, findChrome } from '../../src/web/session-renderer.ts'
 import { USAGE_MARKER } from './work-child-model.ts'
 
 const count = (text: string, part: string): number => text.split(part).length - 1
@@ -157,26 +156,14 @@ try {
     }
   )
 
-  const childChromeSource =
-    childChrome === undefined
-      ? undefined
-      : makeChromeSource(fixture.root, {
-          host: 'docs.fixture.invalid',
-          port: documentsAddress.port,
-        })
-  childChromeSource?.writeCookies('child-fixture-token')
   const owner = fixture.openOwner(
     undefined,
     undefined,
-    childChromeSource === undefined
+    childChrome === undefined
       ? {}
       : {
           browserOptions: {
-            profile: {
-              dataHome: fixture.dataHome,
-              sourceUserData: childChromeSource.userData,
-              chromeExecutables: CHROME_EXECUTABLES,
-            },
+            chromeExecutables: CHROME_EXECUTABLES,
             chromeArguments: ['--host-resolver-rules=MAP *.fixture.invalid 127.0.0.1'],
             resolveHost: async host => host.endsWith('.fixture.invalid'),
             browserIdle: Duration.seconds(5),
@@ -318,20 +305,12 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
     )
     if (childChrome !== undefined)
       await claim(
-        'a read-only child renders a script-dependent page in-process with clean ephemeral Chrome without copying the signed-in profile, and refuses render: "authenticated"',
+        'a read-only child renders a script-dependent page in-process with clean ephemeral Chrome',
         async () => {
           const rendered = await owner.run({
             taskId: 'child-renders',
             access: 'read-only',
-            prompt: `render in-process\n${script([
-              [toolCall('child-render', 'read_url', { url: appUrl })],
-              [
-                toolCall('child-auth-refused', 'read_url', {
-                  url: appUrl,
-                  render: 'authenticated',
-                }),
-              ],
-            ])}`,
+            prompt: `render in-process\n${script([[toolCall('child-render', 'read_url', { url: appUrl })]])}`,
           })
           assertStatus(rendered.view, 'completed')
           assert.equal(
@@ -340,16 +319,6 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
             'the child workspace use ended cleanly after rendering'
           )
           assert.match(rendered.text, /CHILD RENDERED MARKER/, rendered.text.slice(0, 600))
-          assert.match(
-            rendered.text,
-            /Authenticated browser reads are only available in the main conversation/,
-            rendered.text
-          )
-          assert.equal(
-            existsSync(join(fixture.dataHome, 'browser', 'copy-state.json')),
-            false,
-            'the child renderer never copies the signed-in Chrome profile'
-          )
         }
       )
     await claim(
