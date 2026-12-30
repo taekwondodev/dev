@@ -6,19 +6,15 @@ import {
   CODEMODE_OUTPUT_TOKENS,
   formatByteLimit,
   READ_DEFAULT_MAX_BYTES,
-  READ_DEFAULT_MAX_LINES,
-  READ_RAW_MAX_BYTES,
 } from '../core/tool-limits.ts'
 
 export { CODEMODE_OUTPUT_TOKENS } from '../core/tool-limits.ts'
 
 const READ_DEFAULT_BYTES_LABEL = formatByteLimit(READ_DEFAULT_MAX_BYTES)
-const READ_RAW_BYTES_LABEL = formatByteLimit(READ_RAW_MAX_BYTES)
 
 export const EDIT_BATCH_GUIDANCE = [
-  'Do not wrap tools.edit or tools.write in Promise.all: if one call fails, sibling calls are reported cancelled while their writes may still finish on disk. Use sequential await or Promise.allSettled instead.',
-  'Batch independent tools.read calls freely, but mutate at most one file per codemode script.',
-  `tools.read returns numbered lines capped at ${READ_DEFAULT_MAX_LINES} lines or ${READ_DEFAULT_BYTES_LABEL}; pass \`raw: true\` (without \`offset\` or \`limit\`) for the complete unmodified file up to ${READ_RAW_BYTES_LABEL}. Prefer \`tools.edit({ path, hunks: [{ startLine, endLine, newLines: [...] }] })\` for targeted edits, and avoid backtick template literals for code containing backticks, \`\${...}\`, or literal \`\\n\` (use \`newLines\` or \`["..."].join("\\n")\` with quotes instead).`,
+  'Run tools.edit and tools.write with sequential await, not Promise.all: if one call fails, sibling calls are reported cancelled while their writes may still finish on disk.',
+  `For code containing backticks, \${...}, or literal \\n, pass newLines or quoted strings joined with "\\n" instead of template literals.`,
 ].join('\n')
 
 export const createCodemodeExtension = (

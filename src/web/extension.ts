@@ -27,7 +27,7 @@ const inputDescriptions: { readonly [Field in keyof ReadUrlInput]-?: string } = 
   continuation: 'Token from a prior result. Read more of the same saved text without refetching.',
   maxChars: 'Chars per part (default 16000; 1000–120000).',
   render:
-    'auto (default): try HTTP first and escalate to Chrome if needed. browser: open directly in Chrome for JS apps. Chrome runs with a clean profile and no login.',
+    'auto (default): try HTTP first and escalate to Chrome if needed. browser: open directly in Chrome for JS apps.',
 }
 
 const describe = (

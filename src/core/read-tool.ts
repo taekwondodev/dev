@@ -664,7 +664,7 @@ export const createDevReadToolDefinition = (
 
   return {
     ...base,
-    description: `Read a text file or image (jpg, png, gif, webp, bmp). Text reads return \`[<path>: lines <start>-<end> of <total>]\` followed by \`<line>| <content>\` numbered lines, capped at ${READ_DEFAULT_MAX_LINES} lines or ${READ_DEFAULT_BYTES_LABEL} of formatted output, and clamp out-of-bounds \`offset\` to the end of the file. Pass \`raw: true\` without \`offset\` or \`limit\` to read the complete unmodified file up to ${READ_RAW_BYTES_LABEL} instead.`,
+    description: `Read a text file or image (jpg, png, gif, webp, bmp). Text reads return \`[<path>: lines <start>-<end> of <total>]\` followed by \`<line>| <content>\` numbered lines, capped at ${READ_DEFAULT_MAX_LINES} lines or ${READ_DEFAULT_BYTES_LABEL} of formatted output. Pass \`raw: true\` without \`offset\` or \`limit\` to read the complete unmodified file up to ${READ_RAW_BYTES_LABEL} instead.`,
     parameters: readParameters,
     execute,
   }

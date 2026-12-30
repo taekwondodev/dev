@@ -85,7 +85,7 @@ const editParameters = {
     hunks: {
       type: 'array',
       description:
-        'Line-range replacements using 1-indexed line numbers from read (preferred when editing numbered lines). Set endLine to startLine - 1 to insert before startLine.',
+        'Line-range replacements using 1-indexed inclusive line numbers. Set endLine to startLine - 1 to insert before startLine.',
       items: {
         type: 'object',
         properties: {
@@ -99,7 +99,7 @@ const editParameters = {
           newLines: {
             type: 'array',
             items: { type: 'string' },
-            description: String.raw`Replacement lines joined with \n (preferred to avoid multiline escaping)`,
+            description: String.raw`Replacement lines, joined with \n`,
           },
           newText: {
             type: 'string',
@@ -646,7 +646,7 @@ export const createDevEditToolDefinition = (
 
   return {
     ...base,
-    description: `Edit a single file (up to ${EDIT_LIMIT_LABEL}) using line-range \`hunks\` (\`startLine\`, \`endLine\`, \`newLines\`; preferred with numbered \`read\` output) or exact-text \`edits\` (\`oldText\`, \`newText\`). Prefer \`hunks\` with \`newLines\` to avoid multiline escaping errors.`,
+    description: `Edit a single file (up to ${EDIT_LIMIT_LABEL}) using line-range \`hunks\` (\`startLine\`, \`endLine\`, \`newLines\`) with line numbers from a numbered \`read\`, or exact-text \`edits\` (\`oldText\`, \`newText\`).`,
     parameters: editParameters,
     prepareArguments: input =>
       prepareDevEditArguments(base.prepareArguments, input) as Parameters<EditExecute>[1],
