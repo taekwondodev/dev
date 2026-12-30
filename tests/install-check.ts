@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  readlinkSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -36,19 +37,7 @@ const skillsPackage = 'git:github.com/taekwondodev/skills'
 const nodeMinimum = (
   JSON.parse(readFileSync(join(source, 'package.json'), 'utf8')) as { engines: { node: string } }
 ).engines.node.replace('>=', '')
-const tools = [
-  'sh',
-  'uname',
-  'sed',
-  'awk',
-  'mktemp',
-  'rm',
-  'cat',
-  'mkdir',
-  'dirname',
-  'cp',
-  'chmod',
-]
+const tools = ['sh', 'uname', 'sed', 'awk', 'cat', 'mkdir', 'dirname', 'cp', 'chmod', 'ln']
 
 for (const name of Object.keys(process.env)) if (name.startsWith('GIT_')) delete process.env[name]
 const git = (args: readonly string[], cwd = sandbox): string => {
@@ -167,7 +156,6 @@ const run = async (
     readonly node?: string
     readonly prepare?: (home: string) => void
     readonly answer?: string
-    readonly npmPrefix?: string
     readonly cwd?: string
     readonly env?: Readonly<Record<string, string>>
     readonly destination?: string
@@ -183,7 +171,6 @@ const run = async (
   const omit = new Set(options.omit)
   for (const tool of [...tools, 'git'])
     if (!omit.has(tool)) symlinkSync(located(tool), join(bin, tool))
-  const npmPrefix = options.npmPrefix ?? join(root, 'npm-global')
   if (options.node !== undefined) {
     executable(
       join(bin, 'node'),
@@ -210,10 +197,7 @@ if [ -n "$out" ]; then cp "$body" "$out"; else cat "$body"; fi
   )
   executable(
     join(bin, 'npm'),
-    `npm_logs=\${npm_config_logs_dir:-\${npm_config_cache:-$HOME/.npm}/_logs}
-mkdir -p "$npm_logs" && echo log > "$npm_logs/debug.log"
-if [ "$*" = 'prefix -g' ]; then echo '${npmPrefix}'; exit 0; fi
-echo "npm $(pwd) $*" >> "$CALLS"
+    `echo "npm $(pwd) $*" >> "$CALLS"
 `
   )
   options.prepare?.(home)
@@ -323,6 +307,7 @@ try {
     {
       'package.json': '{}\n',
       'README.md': 'dev\n',
+      'src/launcher.mjs': '#!/usr/bin/env node\n',
       'scripts/pi-packages.ts':
         "import { appendFileSync } from 'node:fs'\nappendFileSync(process.env.CALLS!, 'pi-packages ' + process.argv.slice(2).join(' ') + '\\n')\n",
     },
@@ -335,8 +320,8 @@ try {
     }
   )
 
-  const lockedPrefix = join(sandbox, 'readonly-npm-prefix')
-  mkdirSync(lockedPrefix, { mode: 0o555 })
+  const lockedBinDir = join(sandbox, 'readonly-bin-dir')
+  mkdirSync(lockedBinDir, { mode: 0o555 })
   const start = join(sandbox, 'relative-start')
   const decoys = join(sandbox, 'relative-decoys')
   mkdirSync(start)
@@ -348,6 +333,7 @@ try {
     prerelease,
     locked,
     existing,
+    existingLink,
     fresh,
     minimumNode,
     relative,
@@ -357,10 +343,16 @@ try {
     run('missing', { omit: ['node', 'git'], toolchain: false }),
     run('old-node', { node: '20.1.0' }),
     run('prerelease-node', { node: `${nodeMinimum}-rc.1` }),
-    run('locked-prefix', { npmPrefix: lockedPrefix }),
+    run('locked-bin', { env: { DEV_BIN_DIR: lockedBinDir } }),
     run('existing', {
       prepare: home => {
         mkdirSync(join(home, '.local', 'share', 'dev', 'keep'), { recursive: true })
+      },
+    }),
+    run('existing-link', {
+      prepare: home => {
+        mkdirSync(join(home, '.local', 'bin'), { recursive: true })
+        symlinkSync('/nonexistent/dev', join(home, '.local', 'bin', 'dev'))
       },
     }),
     run('fresh', {
@@ -372,7 +364,7 @@ try {
     run('minimum-node', { node: nodeMinimum }),
     run('relative', {
       cwd: start,
-      env: { DEV_DIR: 'dev', CDPATH: decoys },
+      env: { DEV_DIR: 'dev', DEV_BIN_DIR: 'rel-bin', CDPATH: decoys },
       destination: join(start, 'dev'),
     }),
     run('accepted', { answer: 'y' }),
@@ -407,7 +399,10 @@ try {
   assert.deepEqual(readdirSync(prerelease.home), [])
 
   assert.notEqual(locked.result.status, 0)
-  assert.match(locked.result.output, /npm cannot link the dev command without sudo/)
+  assert.match(
+    locked.result.output,
+    /Cannot link the dev command into .* because it is not writable/
+  )
   assert.deepEqual(readdirSync(locked.home), [])
   assert.deepEqual(locked.calls(), [
     'curl https://raw.githubusercontent.com/taekwondodev/dev/main/package.json',
@@ -421,6 +416,11 @@ try {
     false,
     'installer never downloads global Pi'
   )
+
+  assert.notEqual(existingLink.result.status, 0)
+  assert.match(existingLink.result.output, /\.local\/bin\/dev already exists/)
+  assert.equal(readlinkSync(join(existingLink.home, '.local', 'bin', 'dev')), '/nonexistent/dev')
+  assert.equal(existsSync(existingLink.destination), false)
 
   assert.equal(fresh.result.status, 0, fresh.result.output)
   assert.equal(
@@ -451,8 +451,15 @@ try {
       '--prefix vendor/pi ci --ignore-scripts',
       '--prefix vendor/pi run hydrate:model-data',
       'run setup',
-      'link --ignore-scripts',
     ].map(args => `npm ${fresh.destination} ${args}`)
+  )
+  assert.equal(
+    readlinkSync(join(fresh.home, '.local', 'bin', 'dev')),
+    join(fresh.destination, 'src', 'launcher.mjs')
+  )
+  assert.match(
+    fresh.result.output,
+    /Add .*\/\.local\/bin to PATH so your shell finds the dev command/
   )
   assert.deepEqual(packageInstalls(calls), [skillsPackage])
   assert.match(fresh.result.output, /No terminal to ask, so npm:pi-claude-bridge was not installed/)
@@ -474,8 +481,13 @@ try {
       .calls()
       .filter(line => line.startsWith('npm '))
       .map(line => line.split(' ')[1]),
-    Array.from({ length: 5 }, () => relative.destination),
+    Array.from({ length: 4 }, () => relative.destination),
     'a relative DEV_DIR resolves against the invocation directory, not CDPATH'
+  )
+  assert.equal(
+    readlinkSync(join(start, 'rel-bin', 'dev')),
+    join(relative.destination, 'src', 'launcher.mjs'),
+    'a relative DEV_BIN_DIR resolves against the invocation directory'
   )
   assert.deepEqual(readdirSync(join(decoys, 'dev')), [])
   assert.equal(git(['rev-parse', '--abbrev-ref', 'HEAD'], relative.destination), 'main')
@@ -492,7 +504,7 @@ try {
   assert.deepEqual(packageInstalls(declined.calls()), [skillsPackage])
   assert.match(declined.result.output, /Skipped npm:pi-claude-bridge/)
 } finally {
-  if (existsSync(join(sandbox, 'readonly-npm-prefix')))
-    chmodSync(join(sandbox, 'readonly-npm-prefix'), 0o755)
+  if (existsSync(join(sandbox, 'readonly-bin-dir')))
+    chmodSync(join(sandbox, 'readonly-bin-dir'), 0o755)
   rmSync(sandbox, { recursive: true, force: true })
 }

@@ -7,12 +7,17 @@ bridge=npm:pi-claude-bridge
 
 git_base=${DEV_INSTALL_GIT_BASE:-https://github.com/taekwondodev}
 destination=${DEV_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/dev}
+bin_dir=${DEV_BIN_DIR:-$HOME/.local/bin}
 completed=
-work=
 case $destination in
   /*) ;;
   *) destination=$PWD/$destination ;;
 esac
+case $bin_dir in
+  /*) ;;
+  *) bin_dir=$PWD/$bin_dir ;;
+esac
+bin_link=$bin_dir/dev
 
 say() {
   printf '%s\n' "$*"
@@ -90,12 +95,9 @@ check_prerequisites() {
       problems="$problems
   - Node $node_minimum or newer, as a stable release, is required, found $node_version. Update it from https://nodejs.org/en/download"
     fi
-    if ! npm_prefix=$(npm_config_cache="$work/npm-cache" npm_config_logs_dir="$work/npm-logs" npm prefix -g 2>/dev/null) || [ -z "$npm_prefix" ]; then
+    if ! command -v npm >/dev/null 2>&1; then
       problems="$problems
-  - npm is missing or cannot report its global prefix. npm ships with Node: reinstall Node from https://nodejs.org/en/download"
-    elif ! writable_or_creatable "$npm_prefix/lib/node_modules" || ! writable_or_creatable "$npm_prefix/bin"; then
-      problems="$problems
-  - npm cannot link the dev command without sudo, because its global prefix $npm_prefix is not writable. Give npm a prefix you own: npm config set prefix ~/.local, then add ~/.local/bin to PATH."
+  - npm is missing. npm ships with Node: reinstall Node from https://nodejs.org/en/download"
     fi
   fi
 
@@ -111,6 +113,13 @@ check_prerequisites() {
   if [ -e "$destination" ] || [ -L "$destination" ]; then
     problems="$problems
   - $destination already exists. This installer sets up a new Mac only. To update an existing dev checkout, run dev update; to install elsewhere, set DEV_DIR to a new path."
+  fi
+  if ! writable_or_creatable "$bin_dir"; then
+    problems="$problems
+  - Cannot link the dev command into $bin_dir because it is not writable. Fix permissions or set DEV_BIN_DIR to a writable directory in PATH."
+  elif [ -e "$bin_link" ] || [ -L "$bin_link" ]; then
+    problems="$problems
+  - $bin_link already exists. Remove it first, or set DEV_BIN_DIR to another directory."
   fi
 
   [ -z "$problems" ] || fail "fix these and run the installer again. Nothing was changed.$problems"
@@ -128,8 +137,9 @@ install_dev() {
   run 'npm --prefix vendor/pi ci --ignore-scripts' npm --prefix vendor/pi ci --ignore-scripts
   run 'npm --prefix vendor/pi run hydrate:model-data' npm --prefix vendor/pi run hydrate:model-data
   run 'npm run setup' npm run setup
-  run 'npm link --ignore-scripts' npm link --ignore-scripts
-  record 'dev set up, Pi dev-bundle built, and the dev command linked'
+  run "create $bin_dir" mkdir -p "$bin_dir"
+  run "link $bin_link" ln -s "$destination/src/launcher.mjs" "$bin_link"
+  record "dev set up, Pi dev-bundle built, and $bin_link linked"
 }
 
 offer_bridge() {
@@ -157,32 +167,17 @@ install_skills() {
   record "Pi package $skills_package installed"
 }
 
-cleanup() {
-  if [ -n "$work" ]; then rm -rf "$work"; fi
-}
-
-on_signal() {
-  sig=$1
-  trap - EXIT INT TERM HUP
-  cleanup
-  kill -"$sig" $$
-}
-
 main() {
-  trap cleanup EXIT
-  trap 'on_signal INT' INT
-  trap 'on_signal TERM' TERM
-  trap 'on_signal HUP' HUP
-  work=$(mktemp -d "${TMPDIR:-/tmp}/dev-install.XXXXXX")
   check_prerequisites
   install_dev
   offer_bridge
   install_skills
   step 'dev is installed'
   say "Checkout: $destination"
+  say "Command: $bin_link"
   case :$PATH: in
-    *":$npm_prefix/bin:"*) ;;
-    *) say "Add $npm_prefix/bin to PATH so your shell finds the dev command." ;;
+    *":$bin_dir:"*) ;;
+    *) say "Add $bin_dir to PATH so your shell finds the dev command." ;;
   esac
   say 'Open a new terminal, then run dev from any Git project.'
 }
