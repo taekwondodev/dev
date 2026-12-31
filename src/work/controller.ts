@@ -70,13 +70,7 @@ import type { QuietSnapshot } from './quiet.ts'
 import { compactText, openWorkStore, type WorkStoreService } from './store.ts'
 
 export { BACKGROUND_WORK_CLOSED, WorkOwner } from './domain.ts'
-export {
-  AGENT_STALL_AFTER_MS,
-  isBoundWorkspace,
-  type AgentStallNotice,
-  type WorkOwnerOptions,
-  type WorkWorkspace,
-} from './controller/state.ts'
+export { isBoundWorkspace, type WorkOwnerOptions, type WorkWorkspace } from './controller/state.ts'
 
 export const AGENT_INLINE_RESULT_LIMIT = 16_384
 export const AGENT_PREVIEW_RESULT_LIMIT = 8_192
@@ -410,7 +404,6 @@ const buildWorkOwner = (
           events,
           saveLock: Semaphore.makeUnsafe(1),
           lastProgressPersistedAt: 0,
-          lastActivityAt: record.startedAt,
           executionReleased: false,
           workspace: grant,
           workspaceLaunch: 'identity-unrecorded',

@@ -116,16 +116,6 @@ export const createWorkRuntime = (
               onReactivationChange()
               if (change.kind === 'quiet') quiet.deliverQuiet(change.id)
             },
-            onStall: notice => {
-              if (!isActiveOwner()) return
-              const silentSeconds = Math.max(1, Math.round((now() - notice.since) / 1000))
-              if (state.context?.hasUI) {
-                state.context.ui.notify(
-                  `Delegated agent "${notice.taskId}" (${notice.id.slice(0, 8)}) has had no activity for ${silentSeconds}s. Ask to inspect or cancel it, or press Escape to interrupt.`,
-                  'warning'
-                )
-              }
-            },
             onChange: () => {
               state.scheduleView()
               onReactivationChange()

@@ -93,8 +93,7 @@ const fitPlain = (tui: TerminalModule, value: string, textWidth: number, limit: 
 const noteOf = (
   tui: TerminalModule,
   theme: Theme,
-  agent: WorkChildView,
-  now: number
+  agent: WorkChildView
 ):
   | { readonly text: string; readonly width: number; readonly paint: (value: string) => string }
   | undefined => {
@@ -106,10 +105,6 @@ const noteOf = (
       width: plainWidth(tui, noteText),
       paint: value => theme.fg('warning', value),
     }
-  }
-  if (agent.status === 'running' && agent.stalledSince !== undefined) {
-    const noteText = `stalled ${duration(now - agent.stalledSince)}`
-    return { text: noteText, width: noteText.length, paint: value => theme.fg('warning', value) }
   }
   if (agent.status === 'failed') {
     return {
@@ -158,7 +153,7 @@ const compileAgentRow = (
   const room = width - right.width - 2 - leadWidth
   const task = oneLine(taskText(agent.taskId))
   const taskW = plainWidth(tui, task)
-  const note = noteOf(tui, theme, agent, now)
+  const note = noteOf(tui, theme, agent)
   let middle = ''
   let leftWidth = leadWidth
   if (note === undefined) {

@@ -386,7 +386,6 @@ export const makeJobSettlement = (
       )
         return
       const now = yield* Clock.currentTimeMillis
-      ctx.noteAgentActivity(job, now)
       if (message.type === 'activity') {
         const nextLive: ChildLive = {
           turns: message.turns,

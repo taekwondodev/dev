@@ -54,14 +54,6 @@ import type { ChildMessage } from '../protocol.ts'
 import { QUIET_AFTER_MS, type QuietChange, type QuietSnapshot } from '../quiet.ts'
 import { isRecordUnavailable, type WorkStoreService } from '../store.ts'
 
-export const AGENT_STALL_AFTER_MS = 120_000
-
-export interface AgentStallNotice {
-  readonly id: AttemptId
-  readonly taskId: TaskId
-  readonly since: number
-}
-
 export type ProcessEvent =
   | { readonly type: 'message'; readonly message: ChildMessage }
   | { readonly type: 'agent-done' }
@@ -87,7 +79,6 @@ export interface Job {
   readonly events: Queue.Queue<ProcessEvent>
   readonly saveLock: Semaphore.Semaphore
   lastProgressPersistedAt: number
-  lastActivityAt: number
   child?: ChildProcess
   agent?: InProcessAgent
   gate?: Writable
@@ -97,7 +88,6 @@ export interface Job {
   workspaceLaunch: 'identity-unrecorded' | 'identity-recorded' | 'settled'
   live?: ChildLive
   quietSince?: number
-  stalledSince?: number
   quietSnapshot?: () => Effect.Effect<QuietSnapshot | undefined>
   finishing?: Deferred.Deferred<void, WorkFailure>
 }
@@ -127,10 +117,8 @@ export interface WorkOwnerOptions {
   readonly onLive?: () => void
   readonly onOutcome?: (attempt: AttemptView) => void
   readonly onQuiet?: (change: QuietChange) => void
-  readonly onStall?: (notice: AgentStallNotice) => void
   readonly onExhaust?: () => void
   readonly quietAfterMs?: number
-  readonly agentStallAfterMs?: number
   readonly host?: AgentHost
 }
 
@@ -256,12 +244,10 @@ export interface ControllerContext {
   readonly authorityRoot: string
   readonly host: AgentHost | undefined
   readonly quietAfterMs: number
-  readonly agentStallAfterMs: number
   readonly onChange: () => void
   readonly onLive: () => void
   readonly onOutcome: (attempt: AttemptView) => void
   readonly onQuiet: (change: QuietChange) => void
-  readonly onStall: (notice: AgentStallNotice) => void
   readonly onExhaust: () => void
   readonly admissionLock: Semaphore.Semaphore
   readonly state: ControllerStateFlags
@@ -272,13 +258,10 @@ export interface ControllerContext {
   readonly quotaReporters: Set<AttemptId>
   readonly bumpLive: () => void
   readonly bumpQuiet: () => void
-  readonly bumpStalled: () => void
-  readonly noteAgentActivity: (job: Job, now: number) => void
   readonly addActive: (id: AttemptId, job: Job) => void
   readonly removeActive: (id: AttemptId) => void
   readonly readLive: () => ReadonlyMap<AttemptId, ChildLive>
   readonly readQuiet: () => ReadonlyMap<AttemptId, number>
-  readonly readStalled: () => ReadonlyMap<AttemptId, number>
   readonly viewState: () => WorkViewState
   readonly rememberRecord: (record: AttemptRecord) => void
   readonly saveRecord: (record: AttemptRecord) => Effect.Effect<void, WorkPersistenceError>
@@ -369,10 +352,8 @@ export const makeControllerState = (deps: {
   const onLive = options.onLive ?? (() => undefined)
   const onOutcome = options.onOutcome ?? (() => undefined)
   const onQuiet = options.onQuiet ?? (() => undefined)
-  const onStall = options.onStall ?? (() => undefined)
   const onExhaust = options.onExhaust ?? (() => undefined)
   const quietAfterMs = options.quietAfterMs ?? QUIET_AFTER_MS
-  const agentStallAfterMs = options.agentStallAfterMs ?? AGENT_STALL_AFTER_MS
 
   let cacheEpoch = 0
   let sessionCache: SessionRecordCacheEntry | undefined
@@ -384,9 +365,6 @@ export const makeControllerState = (deps: {
   let quietVersion = 0
   let quietCacheVersion = -1
   let quietCache: ReadonlyMap<AttemptId, number> = new Map()
-  let stalledVersion = 0
-  let stalledCacheVersion = -1
-  let stalledCache: ReadonlyMap<AttemptId, number> = new Map()
   const latest = new Map<TaskId, AttemptId>()
   const reservations = new Set<TaskId>()
   const reservedSessionFiles = new Set<string>()
@@ -406,25 +384,12 @@ export const makeControllerState = (deps: {
   const bumpQuiet = (): void => {
     quietVersion += 1
   }
-  const bumpStalled = (): void => {
-    stalledVersion += 1
-  }
-
-  const noteAgentActivity = (job: Job, now: number): void => {
-    job.lastActivityAt = now
-    if (job.stalledSince !== undefined) {
-      job.stalledSince = undefined
-      bumpStalled()
-      onLive()
-    }
-  }
 
   const syncJobViewState = (job: Job, wasActive: boolean, wasAwaiting: boolean): void => {
     const isActive = isAttemptActive(job.attempt)
     const isAwaiting = job.attempt.exited || job.attempt.resultReceived
     if (job.live !== undefined && (wasActive !== isActive || wasAwaiting !== isAwaiting)) bumpLive()
     if (job.quietSince !== undefined && wasActive !== isActive) bumpQuiet()
-    if (job.stalledSince !== undefined && wasActive !== isActive) bumpStalled()
   }
 
   const addActive = (id: AttemptId, job: Job): void => {
@@ -443,7 +408,6 @@ export const makeControllerState = (deps: {
     active.delete(id)
     if (job.live !== undefined) bumpLive()
     if (job.quietSince !== undefined) bumpQuiet()
-    if (job.stalledSince !== undefined) bumpStalled()
     const bucket = activeByTask.get(job.task)
     if (bucket !== undefined) {
       bucket.delete(id)
@@ -547,25 +511,11 @@ export const makeControllerState = (deps: {
     return quietCache
   }
 
-  const readStalled = (): ReadonlyMap<AttemptId, number> => {
-    if (stalledCacheVersion === stalledVersion) return stalledCache
-    const next = new Map<AttemptId, number>()
-    for (const [id, job] of active) {
-      if (job.stalledSince === undefined || !isAttemptActive(job.attempt)) continue
-      next.set(id, job.stalledSince)
-    }
-    stalledCache = next
-    stalledCacheVersion = stalledVersion
-    return stalledCache
-  }
-
   const viewState = (): WorkViewState => ({
     live: readLive(),
     quiet: readQuiet(),
-    stalled: readStalled(),
     liveVersion,
     quietVersion,
-    stalledVersion,
   })
 
   const hasActiveTaskUnsafe = (task: TaskId, except?: AttemptId): boolean => {
@@ -910,12 +860,10 @@ export const makeControllerState = (deps: {
     authorityRoot,
     host: options.host,
     quietAfterMs,
-    agentStallAfterMs,
     onChange,
     onLive,
     onOutcome,
     onQuiet,
-    onStall,
     onExhaust,
     admissionLock,
     state,
@@ -926,13 +874,10 @@ export const makeControllerState = (deps: {
     quotaReporters,
     bumpLive,
     bumpQuiet,
-    bumpStalled,
-    noteAgentActivity,
     addActive,
     removeActive,
     readLive,
     readQuiet,
-    readStalled,
     viewState,
     rememberRecord,
     saveRecord,

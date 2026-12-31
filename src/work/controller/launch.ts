@@ -339,35 +339,6 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
     })
   }
 
-  const watchAgentStall = (job: Job): Effect.Effect<void> => {
-    const thresholdMs = ctx.agentStallAfterMs
-    if (!Number.isFinite(thresholdMs) || thresholdMs <= 0) return Effect.void
-    const { id } = job.attempt.record
-    const taskId = job.task
-    return Effect.whileLoop({
-      while: () => isAttemptActive(job.attempt) && !job.attempt.exited,
-      body: () =>
-        Effect.gen(function* () {
-          const now = yield* Clock.currentTimeMillis
-          const remaining = job.lastActivityAt + thresholdMs - now
-          if (remaining > 0) {
-            yield* Effect.sleep(Duration.millis(remaining))
-            return
-          }
-          if (!isAttemptActive(job.attempt) || job.attempt.exited) return
-          if (job.stalledSince !== job.lastActivityAt) {
-            const since = job.lastActivityAt
-            job.stalledSince = since
-            ctx.bumpStalled()
-            ctx.onLive()
-            ctx.onStall({ id, taskId, since })
-          }
-          yield* Effect.sleep(Duration.millis(thresholdMs))
-        }),
-      step: () => undefined,
-    }).pipe(Effect.asVoid)
-  }
-
   const failLaunch = Effect.fnUntraced(function* (
     job: Job,
     cause: unknown
@@ -488,7 +459,6 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
       record.id,
       Effect.gen(function* () {
         job.executionReleased = true
-        job.lastActivityAt = yield* Clock.currentTimeMillis
         const agentRequest = {
           dataHome: ctx.dataHome,
           cwd,
@@ -534,9 +504,6 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
           )
         )
         yield* Effect.forkIn(ctx.scope)(settlement.waitForOwnedExit(job))
-        yield* Effect.forkIn(ctx.scope)(
-          Effect.raceFirst(watchAgentStall(job), Deferred.await(job.settled).pipe(Effect.asVoid))
-        )
       })
     )
     ctx.onChange()

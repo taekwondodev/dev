@@ -1178,12 +1178,7 @@ try {
 
 const uxFixture = await openWorkFixture('dev-work-ux-')
 try {
-  const stallNotices: { readonly id: string; readonly taskId: string; readonly since: number }[] =
-    []
-  const owner = uxFixture.openOwner(undefined, undefined, undefined, {
-    agentStallAfterMs: 120,
-    onStall: notice => stallNotices.push(notice),
-  })
+  const owner = uxFixture.openOwner()
   try {
     await claim(
       'agent answers up to 16 KB inline whole, while >16 KB answers return an opening 8 KB preview with exact resultNextOffset',
@@ -1283,7 +1278,7 @@ try {
     )
 
     await claim(
-      'continueId reuses a completed agent sessionFile and rejects process or active runs; long-silent agents surface a stall notice and stalledSince badge',
+      'continueId reuses a completed agent sessionFile and rejects process or active runs',
       async () => {
         const first = await owner.run({
           taskId: 'session-part-1',
@@ -1325,7 +1320,7 @@ try {
           /Only delegated agent runs can be continued/
         )
 
-        const stalledStart = await owner.delegate({
+        const activeStart = await owner.delegate({
           taskId: 'slow-agent',
           prompt: `Slow agent\n${script([slow(5_000)])}`,
         })
@@ -1334,24 +1329,13 @@ try {
             executeWork(actions, {
               action: 'delegate',
               taskId: 'bad-active-continue',
-              continueId: stalledStart.id,
+              continueId: activeStart.id,
               prompt: 'nope',
             })
           ),
           /Only completed delegated agent runs can be continued/
         )
-        await waitFor(
-          'agent stall notice and stalledSince view state',
-          async () => {
-            const viewState = await owner.call(actions => Effect.sync(() => actions.viewState()))
-            return stallNotices.some(n => n.id === stalledStart.id) &&
-              viewState.stalled.has(stalledStart.id)
-              ? true
-              : undefined
-          },
-          { attempts: 200, intervalMs: 25 }
-        )
-        await owner.call(actions => actions.cancel(stalledStart.id))
+        await owner.call(actions => actions.cancel(activeStart.id))
 
         const slowCont = await owner.call(actions =>
           executeWork(actions, {

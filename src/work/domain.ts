@@ -502,10 +502,8 @@ export type WorkFailure =
 export interface WorkViewState {
   readonly live: ReadonlyMap<AttemptId, ChildLive>
   readonly quiet: ReadonlyMap<AttemptId, number>
-  readonly stalled: ReadonlyMap<AttemptId, number>
   readonly liveVersion: number
   readonly quietVersion: number
-  readonly stalledVersion: number
 }
 
 export interface WorkOwnerService {

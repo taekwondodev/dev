@@ -311,7 +311,7 @@ const makeVirtualClock = () => {
 }
 
 await claim(
-  'synchronous view emitter deduplicates unchanged views, throttles bursts, reports stalled children, and reports read errors once',
+  'synchronous view emitter deduplicates unchanged views, throttles bursts, and reports read errors once',
   () => {
     const timer = makeVirtualClock()
     const worker = record({ index: 1, taskId: 'worker-1', startedAt: 10 })
@@ -321,10 +321,8 @@ await claim(
     let state: WorkViewState = {
       live: new Map(),
       quiet: new Map(),
-      stalled: new Map(),
       liveVersion: 0,
       quietVersion: 0,
-      stalledVersion: 0,
     }
     let suspended = false
     const emitted: { readonly at: number; readonly view: WorkView }[] = []
@@ -358,11 +356,6 @@ await claim(
     }
     emitter.schedule()
     timer.advanceTo(1060)
-    state = {
-      ...state,
-      stalled: new Map([[worker.id, 900]]),
-      stalledVersion: 1,
-    }
     emitter.schedule()
     assert.equal(emitted.length, 1)
     timer.advanceTo(1100)
@@ -373,7 +366,6 @@ await claim(
       name: 'read',
       target: 'a.ts',
     })
-    assert.equal(emitted[1]?.view.children[0]?.stalledSince, 900)
 
     emitter.schedule()
     timer.advanceTo(1200)

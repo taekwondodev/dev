@@ -28,7 +28,6 @@ export const WorkChildViewSchema = Schema.Struct({
   completedAt: Schema.optionalKey(Schema.Finite),
   turns: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   activity: Schema.optionalKey(ChildActivitySchema),
-  stalledSince: Schema.optionalKey(Schema.Finite),
   error: Schema.optionalKey(Schema.String),
 })
 export type WorkChildView = typeof WorkChildViewSchema.Type
@@ -61,7 +60,6 @@ export interface WorkViewInput {
   readonly snapshot: WorkSnapshot
   readonly live: ReadonlyMap<AttemptId, ChildLive>
   readonly quiet: ReadonlyMap<AttemptId, number>
-  readonly stalled?: ReadonlyMap<AttemptId, number>
   readonly batchStart: number
   readonly reactivationSuspended: boolean
 }
@@ -72,15 +70,10 @@ const isActive = (record: AttemptView): boolean =>
 const inBatch = (record: AttemptView, batchStart: number): boolean =>
   isActive(record) || (record.completedAt ?? record.startedAt) >= batchStart
 
-const childView = (
-  record: AttemptView,
-  live: ChildLive | undefined,
-  stalledSince: number | undefined
-): WorkChildView => {
+const childView = (record: AttemptView, live: ChildLive | undefined): WorkChildView => {
   const skill = record.resources?.invokedSkill?.name
   const error = attemptError(record)
   const activity = record.status === 'running' ? live?.activity : undefined
-  const stalled = record.status === 'running' ? stalledSince : undefined
   return {
     id: record.id,
     taskId: record.owner.taskId,
@@ -94,7 +87,6 @@ const childView = (
     ...(record.completedAt === undefined ? {} : { completedAt: record.completedAt }),
     turns: live?.turns ?? settledTurns(record) ?? 0,
     ...(activity === undefined ? {} : { activity }),
-    ...(stalled === undefined ? {} : { stalledSince: stalled }),
     ...(error === undefined ? {} : { error }),
   }
 }
@@ -107,14 +99,13 @@ export const workView = ({
   snapshot,
   live,
   quiet,
-  stalled,
   batchStart,
   reactivationSuspended,
 }: WorkViewInput): WorkView => {
   const children = snapshot.records
     .filter(record => record.kind === 'agent' && inBatch(record, batchStart))
     .toSorted(byStart)
-    .map(record => childView(record, live.get(record.id), stalled?.get(record.id)))
+    .map(record => childView(record, live.get(record.id)))
   const commands = snapshot.records.filter(record => record.kind === 'process' && isActive(record))
   return {
     sessionId,
@@ -202,7 +193,6 @@ export const makeWorkViewEmitter = (options: WorkViewEmitterOptions): WorkViewEm
       snapshot,
       live: state.live,
       quiet: state.quiet,
-      stalled: state.stalled,
       batchStart,
       reactivationSuspended: options.reactivationSuspended(),
     })
