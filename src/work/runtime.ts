@@ -3,7 +3,7 @@ import * as Latch from 'effect/Latch'
 import * as Scope from 'effect/Scope'
 import * as Semaphore from 'effect/Semaphore'
 import type * as Pi from '@earendil-works/pi-coding-agent'
-import { executeWork } from './actions.ts'
+import { executeWork, summarize } from './actions.ts'
 import { createWorkOwner } from './controller.ts'
 import {
   asSessionId,
@@ -303,6 +303,7 @@ export const createWorkRuntime = (
             'Read saved runs with work: list or inspect. This neither authorizes a restart nor verifies current files.',
           details: {
             attempts: ownerSnapshot.records.map(record => record.id),
+            runs: ownerSnapshot.records.map(summarize),
             unavailable: ownerSnapshot.unavailable,
           },
         },

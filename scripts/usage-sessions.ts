@@ -6,6 +6,12 @@ import {
   decodePreparationId,
   type CompactionObservation,
 } from '../src/compaction/observation.ts'
+import {
+  BASH_QUIET_ENTRY,
+  classifyQuietActivity,
+  type BashQuietOutcome,
+  type QuietClassification,
+} from '../src/core/quiet.ts'
 import * as DateTime from 'effect/DateTime'
 import * as Effect from 'effect/Effect'
 import * as FileSystem from 'effect/FileSystem'
@@ -139,6 +145,33 @@ const decodeImage = Schema.decodeUnknownOption(
 
 const decodeCustomMessage = Schema.decodeUnknownOption(
   Schema.Struct({ customType: Schema.String, details: Schema.optional(Schema.Unknown) })
+)
+
+const QuietActivityFields = Schema.Struct({
+  cpuSeconds: Schema.Finite,
+  readBytes: Schema.Finite,
+  writeBytes: Schema.Finite,
+  networkSockets: Schema.Finite,
+})
+
+const decodeWorkQuietDetails = Schema.decodeUnknownOption(
+  Schema.Struct({
+    quiet: Schema.Array(
+      Schema.Struct({
+        activity: Schema.optional(QuietActivityFields),
+      })
+    ),
+  })
+)
+
+const decodeBashQuietObservation = Schema.decodeUnknownOption(
+  Schema.Struct({
+    source: Schema.Literal('bash'),
+    classification: Schema.Literals(['parked', 'busy', 'unknown']),
+    hasNetworkSockets: Schema.Boolean,
+    outcome: Schema.Literals(['resumed', 'completed', 'cancelled', 'timeout']),
+    activity: Schema.optional(QuietActivityFields),
+  })
 )
 
 const OptionalText = Schema.optional(Schema.NullOr(Schema.String))
@@ -332,7 +365,15 @@ type Payload =
   | { readonly kind: 'observation-invalid' }
   | { readonly kind: 'thinking-level'; readonly level: string }
   | { readonly kind: 'outcome'; readonly attempts: readonly AttemptRecord[] }
+  | { readonly kind: 'quiet'; readonly episodes: readonly QuietEpisodeRecord[] }
   | { readonly kind: 'other' }
+
+export interface QuietEpisodeRecord {
+  readonly source: 'bash' | 'work'
+  readonly classification: QuietClassification
+  readonly hasNetworkSockets: boolean
+  readonly outcome?: BashQuietOutcome
+}
 
 export type Entry = Payload & {
   readonly id: string
@@ -653,6 +694,22 @@ const customMessagePayload = (value: unknown): Payload | undefined =>
     Option.map(decodeCustomMessage(value), (entry): Payload => {
       if (entry.customType === 'dev/work-result')
         return { kind: 'outcome', attempts: outcomeAttempts(entry.details) }
+      if (entry.customType === 'dev/work-quiet') {
+        const decoded = Option.getOrUndefined(decodeWorkQuietDetails(entry.details))
+        if (decoded === undefined || decoded.quiet.length === 0) return { kind: 'other' }
+        const episodes: QuietEpisodeRecord[] = decoded.quiet.map(item => {
+          const activity =
+            item.activity === undefined
+              ? undefined
+              : { ...item.activity, processCount: 0, processes: [] }
+          return {
+            source: 'work',
+            classification: classifyQuietActivity(activity),
+            hasNetworkSockets: (item.activity?.networkSockets ?? 0) > 0,
+          }
+        })
+        return { kind: 'quiet', episodes }
+      }
       return { kind: 'other' }
     })
   )
@@ -703,6 +760,21 @@ const payloadOf = (type: string, value: unknown, at: number): Payload | undefine
       )
     case 'custom': {
       const entry = Option.getOrUndefined(decodeObservationEntry(value))
+      if (entry?.customType === BASH_QUIET_ENTRY) {
+        const decoded = Option.getOrUndefined(decodeBashQuietObservation(entry.data))
+        if (decoded === undefined) return { kind: 'other' }
+        return {
+          kind: 'quiet',
+          episodes: [
+            {
+              source: 'bash',
+              classification: decoded.classification,
+              hasNetworkSockets: decoded.hasNetworkSockets,
+              outcome: decoded.outcome,
+            },
+          ],
+        }
+      }
       if (entry?.customType !== COMPACTION_OBSERVATION) return { kind: 'other' }
       return Option.match(decodeCompactionObservation(entry.data), {
         onNone: (): Payload => ({ kind: 'observation-invalid' }),

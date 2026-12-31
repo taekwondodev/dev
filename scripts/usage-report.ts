@@ -16,6 +16,7 @@ import {
 } from './usage-facts.ts'
 import {
   type Attribution,
+  BASH_QUIET_OUTCOMES,
   type Context,
   type Distribution,
   ERROR_OUTCOMES,
@@ -33,6 +34,7 @@ import {
   type Outcome,
   OUTCOMES,
   type OutcomeCounts,
+  type QuietSummary,
   type Role,
   ROLES,
   type Sample,
@@ -92,6 +94,7 @@ export const analyze = (sessions: readonly SessionAnalysis[]): Analysis => {
       compactions: all.flatMap(facts => facts.compactions),
       time: all.flatMap(facts => facts.time),
       attempts: all.flatMap(facts => facts.attempts),
+      quiet: all.flatMap(facts => facts.quiet),
     },
     leadFiles: Arr.countBy(sessions, session => session.scope === 'lead'),
     childFiles: Arr.countBy(sessions, session => session.scope === 'child'),
@@ -447,6 +450,32 @@ const contextSummary = (
   }
 }
 
+const quietSourceCounts = (episodes: Facts['quiet']) => ({
+  episodes: episodes.length,
+  parked: Arr.countBy(episodes, item => item.classification === 'parked'),
+  busy: Arr.countBy(episodes, item => item.classification === 'busy'),
+  unknown: Arr.countBy(episodes, item => item.classification === 'unknown'),
+  parkedWithNetwork: Arr.countBy(
+    episodes,
+    item => item.classification === 'parked' && item.hasNetworkSockets
+  ),
+})
+
+const quietSummary = (episodes: Facts['quiet']): QuietSummary => {
+  const bash = episodes.filter(item => item.source === 'bash')
+  const work = episodes.filter(item => item.source === 'work')
+  return {
+    total: episodes.length,
+    bash: {
+      ...quietSourceCounts(bash),
+      outcomes: recordOf(BASH_QUIET_OUTCOMES, outcome =>
+        Arr.countBy(bash, item => item.outcome === outcome)
+      ),
+    },
+    work: quietSourceCounts(work),
+  }
+}
+
 const leadSummary = (facts: Facts, period: Period): Lead => {
   const inPeriod = within(period)
   const requests = facts.usage.filter(
@@ -534,6 +563,7 @@ export interface PeriodSummary {
   readonly scripts: Scripts
   readonly operations: Operations
   readonly context: Context
+  readonly quiet: QuietSummary
   readonly lead: Lead
 }
 
@@ -598,6 +628,7 @@ export const summarize = (facts: Facts, period: Period, names: Names): PeriodSum
     scripts: scriptsSummary(calls, results, scripts),
     operations: operationsSummary(operations, scripts, names),
     context: contextSummary(usage, facts.compactions.filter(inPeriod), operations),
+    quiet: quietSummary(facts.quiet.filter(inPeriod)),
     lead: leadSummary(facts, period),
   }
 }

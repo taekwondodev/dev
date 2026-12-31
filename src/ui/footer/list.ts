@@ -1,4 +1,5 @@
 import type { Theme } from '@earendil-works/pi-coding-agent'
+import { formatQuietActivityLabel, type BashQuietCommand } from '../../core/quiet.ts'
 import type { TerminalModule } from '../../core/terminal-module.ts'
 import type { WorkChildView, WorkView } from '../../work/view.ts'
 import { oneLine } from '../shared.ts'
@@ -233,16 +234,28 @@ const commandsRow = (theme: Theme, commands: WorkView['commands']): string => {
   return row + theme.fg('dim', ' · ') + theme.fg('warning', `quiet: ${silent}`)
 }
 
+const bashQuietRow = (theme: Theme, commands: readonly BashQuietCommand[]): string => {
+  const summary = commands
+    .map(item => {
+      const name = oneLine(item.command || 'bash')
+      const detail = formatQuietActivityLabel(item.activity)
+      return detail === undefined ? name : `${name} (${detail})`
+    })
+    .join(', ')
+  return notice(theme, `quiet bash: ${summary}`)
+}
+
 const clampLine = (tui: TerminalModule, line: string, width: number): string =>
   tui.visibleWidth(line) <= width ? line : tui.truncateToWidth(line, width, '…')
 
 const compileTemplates = (
   tui: TerminalModule,
   theme: Theme,
-  view: WorkView,
+  view: WorkView | undefined,
   width: number,
   now: number,
-  rows: readonly OrderedRow[]
+  rows: readonly OrderedRow[],
+  bashQuiet: readonly BashQuietCommand[]
 ): RowTemplate[] => {
   const shown = rows.slice(0, LIST_ROWS)
   const hidden = rows.slice(LIST_ROWS).map(row => row.agent)
@@ -262,22 +275,28 @@ const compileTemplates = (
   const templates: RowTemplate[] = shown.map(row =>
     compileAgentRow(tui, theme, row, columns, width, now, dot)
   )
-  const commands = view.commands.running
-  if (commands > 0) {
+  const commands = view?.commands.running ?? 0
+  if (view !== undefined && commands > 0) {
     const firstSettled = shown.findIndex(row => !row.live)
     templates.splice(firstSettled === -1 ? shown.length : firstSettled, 0, {
       kind: 'static',
       line: clampLine(tui, commandsRow(theme, view.commands), width),
     })
   }
+  if (bashQuiet.length > 0) {
+    templates.push({
+      kind: 'static',
+      line: clampLine(tui, bashQuietRow(theme, bashQuiet), width),
+    })
+  }
   if (hidden.length > 0)
     templates.push({ kind: 'static', line: clampLine(tui, overflowRow(theme, hidden), width) })
-  if (view.blocks.agentsBlocked)
+  if (view?.blocks.agentsBlocked)
     templates.push({
       kind: 'static',
       line: clampLine(tui, notice(theme, 'subscription exhausted: new agents blocked'), width),
     })
-  if (view.blocks.reactivationSuspended)
+  if (view?.blocks.reactivationSuspended)
     templates.push({
       kind: 'static',
       line: clampLine(
@@ -289,6 +308,8 @@ const compileTemplates = (
   return templates
 }
 
+const NO_BASH_QUIET: readonly BashQuietCommand[] = []
+
 export const listRows = (
   tui: TerminalModule,
   theme: Theme,
@@ -296,11 +317,12 @@ export const listRows = (
   width: number,
   now: number,
   frame = 0,
-  preordered?: readonly OrderedRow[]
+  preordered?: readonly OrderedRow[],
+  bashQuiet: readonly BashQuietCommand[] = NO_BASH_QUIET
 ): string[] => {
-  if (view === undefined || width <= 0) return []
-  const rows = preordered ?? ordered(view.children)
-  const templates = compileTemplates(tui, theme, view, width, now, rows)
+  if ((view === undefined && bashQuiet.length === 0) || width <= 0) return []
+  const rows = preordered ?? (view === undefined ? [] : ordered(view.children))
+  const templates = compileTemplates(tui, theme, view, width, now, rows, bashQuiet)
   const spinnerGlyph = theme.fg('accent', SPINNER.charAt(frame % SPINNER.length))
   return templates.map(template => renderTemplate(tui, template, spinnerGlyph))
 }
@@ -315,13 +337,15 @@ export const createListRenderer = (
     now: number,
     frame: number,
     second: number,
-    preordered?: readonly OrderedRow[]
+    preordered?: readonly OrderedRow[],
+    bashQuiet?: readonly BashQuietCommand[]
   ): string[]
   invalidate(): void
 } => {
   let cachedTheme: Theme | undefined
   let spinnerGlyphs: readonly string[] = []
   let cachedView: WorkView | undefined
+  let cachedBashQuiet: readonly BashQuietCommand[] = NO_BASH_QUIET
   let cachedWidth = -1
   let cachedSecond = -2
   let templates: readonly RowTemplate[] | undefined
@@ -331,6 +355,7 @@ export const createListRenderer = (
   return {
     invalidate(): void {
       cachedView = undefined
+      cachedBashQuiet = NO_BASH_QUIET
       cachedWidth = -1
       cachedSecond = -2
       templates = undefined
@@ -344,12 +369,14 @@ export const createListRenderer = (
       now: number,
       frame: number,
       second: number,
-      preordered?: readonly OrderedRow[]
+      preordered?: readonly OrderedRow[],
+      bashQuiet: readonly BashQuietCommand[] = NO_BASH_QUIET
     ): string[] {
       if (
         cachedLines !== undefined &&
         cachedTheme === theme &&
         cachedView === view &&
+        cachedBashQuiet === bashQuiet &&
         cachedWidth === width &&
         cachedSecond === second &&
         cachedFrame === frame
@@ -361,8 +388,9 @@ export const createListRenderer = (
         spinnerGlyphs = Array.from(SPINNER, ch => theme.fg('accent', ch))
         templates = undefined
       }
-      if (view === undefined || width <= 0) {
+      if ((view === undefined && bashQuiet.length === 0) || width <= 0) {
         cachedView = view
+        cachedBashQuiet = bashQuiet
         cachedWidth = width
         cachedSecond = second
         cachedFrame = frame
@@ -373,12 +401,14 @@ export const createListRenderer = (
       if (
         templates === undefined ||
         cachedView !== view ||
+        cachedBashQuiet !== bashQuiet ||
         cachedWidth !== width ||
         cachedSecond !== second
       ) {
-        const rows = preordered ?? ordered(view.children)
-        templates = compileTemplates(tui, theme, view, width, now, rows)
+        const rows = preordered ?? (view === undefined ? [] : ordered(view.children))
+        templates = compileTemplates(tui, theme, view, width, now, rows, bashQuiet)
         cachedView = view
+        cachedBashQuiet = bashQuiet
         cachedWidth = width
         cachedSecond = second
       }

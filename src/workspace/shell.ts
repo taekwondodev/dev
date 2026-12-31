@@ -11,6 +11,7 @@ import * as FiberSet from 'effect/FiberSet'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
 import type * as Scope from 'effect/Scope'
+import type { BashQuietObserver } from '../core/bash-quiet.ts'
 import { errorText } from '../core/error-text.ts'
 import {
   familySignature,
@@ -56,6 +57,7 @@ export interface WorkspaceShell {
     admission: WorkspaceAdmission,
     onUnused: Effect.Effect<void>
   ) => BashOperations
+  readonly setQuietObserver: (observer: BashQuietObserver | undefined) => void
   live(): number
   readonly stop: Effect.Effect<void>
 }
@@ -167,6 +169,7 @@ export const makeWorkspaceShell = Effect.fnUntraced(function* (
   const runInBackground = yield* FiberSet.runtime(observers)()
   const live = new Map<number, LiveShell>()
   const launches = new Set<Deferred.Deferred<void>>()
+  let quietObserver: BashQuietObserver | undefined
   let stopping = false
 
   const observe = Effect.fnUntraced(
@@ -390,8 +393,24 @@ export const makeWorkspaceShell = Effect.fnUntraced(function* (
         )
       )
       const { child, exited, shell, detach, aborted } = launched
-      child.stdout?.on('data', onData)
-      child.stderr?.on('data', onData)
+      const quiet = quietObserver?.track({
+        id: randomUUID(),
+        command,
+        cwd,
+        pid: () => child.pid,
+        root: () => shell.root,
+        known: () => shell.known,
+        rootExited: () => child.exitCode !== null || child.signalCode !== null,
+      })
+      const forwardData =
+        quiet === undefined
+          ? onData
+          : (chunk: Buffer) => {
+              quiet.onData()
+              onData(chunk)
+            }
+      child.stdout?.on('data', forwardData)
+      child.stderr?.on('data', forwardData)
       let timedOut = false
       const timer =
         timeoutMs === undefined
@@ -402,8 +421,15 @@ export const makeWorkspaceShell = Effect.fnUntraced(function* (
             }, timeoutMs)
       return yield* Deferred.await(exited).pipe(
         Effect.flatMap(outcome => {
-          if (aborted()) return Effect.fail(failure('aborted'))
-          if (timedOut) return Effect.fail(failure(`timeout:${timeout}`))
+          if (aborted()) {
+            quiet?.finish('cancelled')
+            return Effect.fail(failure('aborted'))
+          }
+          if (timedOut) {
+            quiet?.finish('timeout')
+            return Effect.fail(failure(`timeout:${timeout}`))
+          }
+          quiet?.finish('completed')
           return Effect.succeed({
             exitCode:
               outcome.code ??
@@ -413,6 +439,10 @@ export const makeWorkspaceShell = Effect.fnUntraced(function* (
         Effect.ensuring(
           Effect.sync(() => {
             if (timer !== undefined) clearTimeout(timer)
+            let finalOutcome: 'cancelled' | 'timeout' | 'completed' = 'completed'
+            if (aborted()) finalOutcome = 'cancelled'
+            else if (timedOut) finalOutcome = 'timeout'
+            quiet?.finish(finalOutcome)
             detach()
           })
         )
@@ -436,6 +466,9 @@ export const makeWorkspaceShell = Effect.fnUntraced(function* (
           return runPromise(execute(command, cwd, options, current))
         },
       }
+    },
+    setQuietObserver: observer => {
+      quietObserver = observer
     },
     live: () => live.size,
     stop: Effect.gen(function* () {
@@ -461,3 +494,104 @@ export const makeWorkspaceShell = Effect.fnUntraced(function* (
     ),
   }
 })
+
+export interface LocalQuietShell {
+  readonly operations: BashOperations
+  readonly setQuietObserver: (observer: BashQuietObserver | undefined) => void
+}
+
+export const makeLocalQuietShell = (): LocalQuietShell => {
+  let quietObserver: BashQuietObserver | undefined
+  const operations: BashOperations = {
+    exec: (command, cwd, { onData, signal, timeout, env }) =>
+      new Promise((resolveExec, rejectExec) => {
+        if (signal?.aborted) {
+          rejectExec(new Error('aborted'))
+          return
+        }
+        const timeoutMs = timeout === undefined ? undefined : timeout * 1000
+        if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs <= 0)) {
+          rejectExec(new Error('Invalid timeout: must be a finite number of seconds'))
+          return
+        }
+        const child = spawn('/bin/bash', ['-c', command], {
+          cwd,
+          detached: true,
+          env: env ?? process.env,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        })
+        let settled = false
+        let aborted = false
+        let timedOut = false
+        const killTree = () => {
+          if (child.pid === undefined) return
+          try {
+            process.kill(-child.pid, 'SIGKILL')
+          } catch {}
+        }
+        const quiet = quietObserver?.track({
+          id: randomUUID(),
+          command,
+          cwd,
+          pid: () => child.pid,
+          rootExited: () => child.exitCode !== null || child.signalCode !== null,
+        })
+        const forwardData =
+          quiet === undefined
+            ? onData
+            : (chunk: Buffer) => {
+                quiet.onData()
+                onData(chunk)
+              }
+        child.stdout?.on('data', forwardData)
+        child.stderr?.on('data', forwardData)
+        const onAbort = () => {
+          aborted = true
+          killTree()
+        }
+        signal?.addEventListener('abort', onAbort, { once: true })
+        const timer =
+          timeoutMs === undefined
+            ? undefined
+            : setTimeout(() => {
+                timedOut = true
+                killTree()
+              }, timeoutMs)
+        const cleanup = (outcome: 'completed' | 'cancelled' | 'timeout') => {
+          if (timer !== undefined) clearTimeout(timer)
+          signal?.removeEventListener('abort', onAbort)
+          quiet?.finish(outcome)
+        }
+        child.once('error', cause => {
+          if (settled) return
+          settled = true
+          cleanup('cancelled')
+          rejectExec(cause)
+        })
+        child.once('close', (code, sig) => {
+          if (settled) return
+          settled = true
+          if (aborted) {
+            cleanup('cancelled')
+            rejectExec(new Error('aborted'))
+            return
+          }
+          if (timedOut) {
+            cleanup('timeout')
+            rejectExec(new Error(`timeout:${timeout}`))
+            return
+          }
+          cleanup('completed')
+          resolveExec({
+            exitCode: code ?? (sig === null ? 1 : 128 + (osConstants.signals[sig] ?? 0)),
+          })
+        })
+      }),
+  }
+  return {
+    operations,
+    setQuietObserver: observer => {
+      quietObserver = observer
+    },
+  }
+}

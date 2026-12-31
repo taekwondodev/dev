@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent'
 import type { TUI } from '@earendil-works/pi-tui'
+import { BASH_QUIET_EVENT, type BashQuietCommand, type BashQuietView } from '../../core/quiet.ts'
 import type { TerminalModule } from '../../core/terminal-module.ts'
 import { WORK_VIEW_EVENT, type WorkView } from '../../work/view.ts'
 import { isObject } from '../shared.ts'
@@ -23,14 +24,19 @@ const isWorkView = (payload: unknown): payload is WorkView =>
   Array.isArray(payload.commands.quiet) &&
   isObject(payload.blocks)
 
+const isBashQuietView = (payload: unknown): payload is BashQuietView =>
+  isObject(payload) && typeof payload.sessionId === 'string' && Array.isArray(payload.commands)
+
 export const createListController = (pi: ExtensionAPI): ListController => {
   let sessionId: string | undefined
   let view: WorkView | undefined
+  let bashQuiet: readonly BashQuietCommand[] = []
   let orderedRows: readonly OrderedRow[] = []
   let animating = false
   let requestListRender: (() => void) | undefined
   let ticker: NodeJS.Timeout | undefined
   let unsubscribeEvents: (() => void) | undefined
+  let unsubscribeBashQuiet: (() => void) | undefined
 
   const stopTicker = (): void => {
     if (ticker !== undefined) clearInterval(ticker)
@@ -58,6 +64,12 @@ export const createListController = (pi: ExtensionAPI): ListController => {
     if (!hadTicker || !wasAnimating || !animating) requestListRender?.()
   }
 
+  const onBashQuietView = (payload: unknown): void => {
+    if (!isBashQuietView(payload) || payload.sessionId !== sessionId) return
+    bashQuiet = payload.commands
+    requestListRender?.()
+  }
+
   const installList = (ctx: ExtensionContext, tuiModule: TerminalModule): void => {
     ctx.ui.setWidget(
       LIST_WIDGET,
@@ -78,7 +90,7 @@ export const createListController = (pi: ExtensionAPI): ListController => {
             const now = Date.now()
             const frame = animating ? Math.floor(now / SPINNER_INTERVAL_MS) % SPINNER.length : -1
             const second = animating ? Math.floor(now / 1000) : -1
-            return renderer.render(theme, view, width, now, frame, second, orderedRows)
+            return renderer.render(theme, view, width, now, frame, second, orderedRows, bashQuiet)
           },
         }
       },
@@ -91,18 +103,23 @@ export const createListController = (pi: ExtensionAPI): ListController => {
       const next = ctx.sessionManager.getSessionId()
       if (next !== sessionId) {
         view = undefined
+        bashQuiet = []
         orderedRows = []
         animating = false
       }
       sessionId = next
       unsubscribeEvents?.()
+      unsubscribeBashQuiet?.()
       unsubscribeEvents = pi.events.on(WORK_VIEW_EVENT, onWorkView)
+      unsubscribeBashQuiet = pi.events.on(BASH_QUIET_EVENT, onBashQuietView)
       installList(ctx, tuiModule)
     },
     shutdown(): void {
       stopTicker()
       unsubscribeEvents?.()
       unsubscribeEvents = undefined
+      unsubscribeBashQuiet?.()
+      unsubscribeBashQuiet = undefined
       requestListRender = undefined
     },
     requestRedraw(): boolean {

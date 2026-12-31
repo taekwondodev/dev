@@ -74,13 +74,16 @@ const roleOf = (fields: Fields): Role => {
 
 const isActiveStatus = (status: unknown): boolean => status === 'running' || status === 'waiting'
 
-const knownOf = (run: Fields, command?: string): Known => ({
-  role: roleOf(run),
-  taskId: text(run.taskId) ?? '',
-  ...(run.kind === 'process' || command !== undefined ? { process: true } : {}),
-  ...(command === undefined ? {} : { command }),
-  ...(typeof run.status === 'string' ? { active: isActiveStatus(run.status) } : {}),
-})
+const knownOf = (run: Fields, command?: string): Known => {
+  const resolvedCommand = command ?? text(run.command)
+  return {
+    role: roleOf(run),
+    taskId: text(run.taskId) ?? '',
+    ...(run.kind === 'process' || resolvedCommand !== undefined ? { process: true } : {}),
+    ...(resolvedCommand === undefined ? {} : { command: resolvedCommand }),
+    ...(typeof run.status === 'string' ? { active: isActiveStatus(run.status) } : {}),
+  }
+}
 
 const rememberRun = (run: Fields, command?: string): void => {
   const id = text(run.id)
@@ -663,6 +666,8 @@ const agentBlock = (
 }
 
 const commandName = (entry: Fields): string => {
+  const direct = text(entry.command)
+  if (direct !== undefined && direct.trim() !== '') return `$ ${firstLine(direct)}`
   const id = text(entry.id)
   const command = id === undefined ? undefined : known.get(id)?.command
   return command === undefined
@@ -873,6 +878,7 @@ export const createQuietRenderer =
     if (quiet.length === 0) return undefined
     const box = new tui.Box(1, 1, panel(theme))
     quiet.forEach(({ entry, quietSeconds }, index) => {
+      rememberRun(entry)
       if (index > 0) box.addChild(new tui.Spacer(1))
       box.addChild(quietRow(tui, theme, entry, quietSeconds, options.expanded, options))
     })
@@ -931,6 +937,9 @@ export const createRecoveryRenderer =
     const runs = Array.isArray(details.attempts)
       ? details.attempts.filter((id): id is string => typeof id === 'string')
       : []
+    if (Array.isArray(details.runs)) {
+      for (const entry of details.runs) if (isObject(entry)) rememberRun(entry)
+    }
     const unreadable = Array.isArray(details.unavailable)
       ? details.unavailable.filter(isObject)
       : []

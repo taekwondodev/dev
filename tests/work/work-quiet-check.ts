@@ -6,11 +6,16 @@ import { join, resolve } from 'node:path'
 import * as Effect from 'effect/Effect'
 import * as Fiber from 'effect/Fiber'
 import * as TestClock from 'effect/testing/TestClock'
+import { makeBashQuietMonitor } from '../../src/core/bash-quiet.ts'
+import type { BashQuietCommand, BashQuietObservation } from '../../src/core/quiet.ts'
 import type { ProcessFamilyInspection } from '../../src/core/process-family.ts'
+import { makeLocalQuietShell } from '../../src/workspace/shell.ts'
 import { asAttemptId } from '../../src/work/domain.ts'
 import {
   cacheWarm,
+  classifyQuietActivity,
   extractRedirectTargets,
+  formatQuietActivityLabel,
   makeActivityTracker,
   makeOutputFileTracker,
   makeQuietLedger,
@@ -19,6 +24,7 @@ import {
   wakesForQuiet,
   watchQuiet,
 } from '../../src/work/quiet.ts'
+import { IN_MEMORY_POLL, waitUntil } from '../wait.ts'
 import { makeClaims } from '../workspace/workspace-check-support.ts'
 
 const { claim, passed } = makeClaims()
@@ -500,6 +506,162 @@ await claim(
     assert.deepEqual(ledger.held(), [[A, later]])
     assert.deepEqual(ledger.takeForRun(), [])
     assert.deepEqual(ledger.held(), [])
+  }
+)
+
+await claim(
+  'classifyQuietActivity and formatQuietActivityLabel distinguish parked, network-parked, busy, and unknown',
+  () => {
+    assert.equal(classifyQuietActivity(undefined), 'unknown')
+    assert.equal(formatQuietActivityLabel(undefined), undefined)
+    const parked = {
+      processCount: 1,
+      processes: ['sleep'],
+      cpuSeconds: 0,
+      readBytes: 0,
+      writeBytes: 0,
+      networkSockets: 0,
+    }
+    assert.equal(classifyQuietActivity(parked), 'parked')
+    assert.equal(formatQuietActivityLabel(parked), 'idle')
+    const netParked = { ...parked, networkSockets: 2 }
+    assert.equal(classifyQuietActivity(netParked), 'parked')
+    assert.equal(formatQuietActivityLabel(netParked), 'idle · net')
+    const busy = { ...parked, cpuSeconds: 4.2, writeBytes: 8192 }
+    assert.equal(classifyQuietActivity(busy), 'busy')
+    assert.equal(formatQuietActivityLabel(busy), 'busy · cpu 4.2s · io 8KB')
+  }
+)
+
+await claim(
+  'makeBashQuietMonitor arms lazily, tracks concurrent commands independently, and records observations on resume and finish',
+  async () => {
+    const armed: string[] = []
+    const views: (readonly BashQuietCommand[])[] = []
+    const observations: BashQuietObservation[] = []
+    const monitor = makeBashQuietMonitor({
+      armAfterMs: 40,
+      quietAfterMs: 120,
+      onArm: id => armed.push(id),
+      onChange: commands => views.push(commands),
+      onObservation: obs => observations.push(obs),
+    })
+    try {
+      const fast = monitor.observer.track({
+        id: 'fast-1',
+        command: 'echo ok',
+        cwd: process.cwd(),
+        pid: () => undefined,
+      })
+      fast.onData()
+      fast.finish('completed')
+      assert.deepEqual(armed, [], 'fast bash commands never arm quiet observation')
+      assert.equal(observations.length, 0)
+
+      const slowA = monitor.observer.track({
+        id: 'slow-a',
+        command: 'npm run check',
+        cwd: process.cwd(),
+        pid: () => undefined,
+      })
+      const slowB = monitor.observer.track({
+        id: 'slow-b',
+        command: 'sleep 10',
+        cwd: process.cwd(),
+        pid: () => undefined,
+      })
+      await waitUntil(
+        'both slow commands arm and enter quiet',
+        () => monitor.quietCommands().length,
+        count => count === 2,
+        IN_MEMORY_POLL
+      )
+      assert.deepEqual(armed.toSorted(), ['slow-a', 'slow-b'])
+      assert.deepEqual(
+        monitor
+          .quietCommands()
+          .map(item => item.id)
+          .toSorted(),
+        ['slow-a', 'slow-b']
+      )
+
+      slowA.onData()
+      await waitUntil(
+        'slow-a resumes on output while slow-b stays quiet',
+        () => monitor.quietCommands().map(item => item.id),
+        ids => ids.length === 1 && ids[0] === 'slow-b',
+        IN_MEMORY_POLL
+      )
+      assert.equal(observations.length, 1)
+      assert.equal(observations[0]?.outcome, 'resumed')
+
+      slowB.finish('cancelled')
+      assert.deepEqual(monitor.quietCommands(), [])
+      assert.equal(observations.length, 2)
+      assert.equal(observations[1]?.outcome, 'cancelled')
+      assert.ok(views.length >= 2)
+      slowA.finish('completed')
+
+      monitor.reset()
+      const afterReset = monitor.observer.track({
+        id: 'after-reset',
+        command: 'sleep 5',
+        cwd: process.cwd(),
+        pid: () => undefined,
+      })
+      await waitUntil(
+        'monitor keeps working after reset (session switch / reload)',
+        () => monitor.quietCommands().map(item => item.id),
+        ids => ids.length === 1 && ids[0] === 'after-reset',
+        IN_MEMORY_POLL
+      )
+      afterReset.finish('completed')
+      assert.deepEqual(monitor.quietCommands(), [])
+    } finally {
+      monitor.close()
+    }
+  }
+)
+
+await claim(
+  'makeLocalQuietShell tracks real-PID quiet commands and cleans up on abort and timeout',
+  async () => {
+    const observations: BashQuietObservation[] = []
+    const monitor = makeBashQuietMonitor({
+      armAfterMs: 30,
+      quietAfterMs: 90,
+      onObservation: obs => observations.push(obs),
+    })
+    const localShell = makeLocalQuietShell()
+    localShell.setQuietObserver(monitor.observer)
+    try {
+      const ok = await localShell.operations.exec('echo hello', process.cwd(), {
+        onData: () => undefined,
+      })
+      assert.equal(ok.exitCode, 0)
+      assert.equal(observations.length, 0)
+
+      const controller = new AbortController()
+      const running = localShell.operations.exec('sleep 10', process.cwd(), {
+        onData: () => undefined,
+        signal: controller.signal,
+      })
+      await waitUntil(
+        'localShell sleep enters quiet with real PID activity',
+        () => monitor.quietCommands().length,
+        count => count === 1,
+        IN_MEMORY_POLL
+      )
+      assert.equal(monitor.quietCommands()[0]?.classification, 'parked')
+      controller.abort()
+      await assert.rejects(running, /aborted/)
+      assert.deepEqual(monitor.quietCommands(), [])
+      assert.equal(observations.at(-1)?.outcome, 'cancelled')
+      assert.equal(observations.at(-1)?.classification, 'parked')
+    } finally {
+      localShell.setQuietObserver(undefined)
+      monitor.close()
+    }
   }
 )
 

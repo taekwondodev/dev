@@ -189,6 +189,7 @@ const AttemptRecordFactFields = {
   id: AttemptId,
   startedAt: Schema.Finite,
   kind: WorkKindSchema,
+  command: Schema.optional(Schema.String),
   cwd: Schema.String,
   controllerPid: Schema.Int,
   pid: Schema.optional(PositiveInt),
@@ -320,6 +321,7 @@ export const AttemptSummarySchema = Schema.Struct({
   workspaceId: OptionalText,
   cwd: Schema.String,
   kind: WorkKindSchema,
+  command: OptionalText,
   status: WorkStatusSchema.annotate({
     description:
       'completed: any exit code; failed: could not run or report; unknown: exit not confirmed.',

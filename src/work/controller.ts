@@ -11,7 +11,7 @@ import * as Scope from 'effect/Scope'
 import * as Semaphore from 'effect/Semaphore'
 import { randomUUID } from 'node:crypto'
 import { dirname, join, resolve } from 'node:path'
-import { errorText } from '../core/error-text.ts'
+import { errorText, redactSecrets } from '../core/error-text.ts'
 import { resolveIdentityGit } from '../core/git-env.ts'
 import {
   scopedGrantOf,
@@ -383,7 +383,9 @@ const buildWorkOwner = (
                 access: request.access,
                 selection: request.selection,
               }
-            : {}),
+            : {
+                command: redactSecrets(request.command),
+              }),
         })
         createdRecord = record
         ctx.rememberRecord(record)

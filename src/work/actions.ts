@@ -53,6 +53,7 @@ export const summarize = (record: AttemptView): AttemptSummary =>
     workspaceId: record.workspaceId,
     cwd: record.cwd,
     kind: record.kind,
+    command: record.command,
     status: record.status,
     access: record.access,
     model: record.model,

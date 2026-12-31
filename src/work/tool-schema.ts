@@ -71,6 +71,7 @@ const WorkRunOutputSchema = Schema.Struct({
   workspaceId: Schema.optionalKey(Schema.String),
   cwd: Schema.String,
   kind: WorkKindSchema,
+  command: Schema.optionalKey(Schema.String),
   status: AttemptSummarySchema.fields.status,
   access: Schema.optionalKey(WorkAccessSchema),
   model: Schema.optionalKey(Schema.String),

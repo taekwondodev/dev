@@ -253,6 +253,26 @@ export const Context = Schema.Struct({
 })
 export type Context = typeof Context.Type
 
+export const BASH_QUIET_OUTCOMES = ['resumed', 'completed', 'cancelled', 'timeout'] as const
+
+const QuietSourceSummary = Schema.Struct({
+  episodes: Count,
+  parked: Count,
+  busy: Count,
+  unknown: Count,
+  parkedWithNetwork: Count,
+})
+
+export const QuietSummary = Schema.Struct({
+  total: Count,
+  bash: Schema.Struct({
+    ...QuietSourceSummary.fields,
+    outcomes: Schema.Record(Schema.Literals(BASH_QUIET_OUTCOMES), Count),
+  }),
+  work: QuietSourceSummary,
+})
+export type QuietSummary = typeof QuietSummary.Type
+
 export const Lead = Schema.NullOr(
   Schema.Struct({
     sessions: Count,
@@ -336,6 +356,7 @@ export const UsageExport = Schema.Struct({
     ExportedReadUrlMode
   ),
   context: Context,
+  quiet: Schema.optionalKey(QuietSummary),
   lead: Lead,
 })
 export type UsageExport = typeof UsageExport.Type

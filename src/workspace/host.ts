@@ -3,12 +3,14 @@ import { resolve } from 'node:path'
 import * as Effect from 'effect/Effect'
 import type * as Scope from 'effect/Scope'
 import type {
+  BashOperations,
   EditOperations,
   ExtensionAPI,
   SessionManager,
   ToolCallEventResult,
   WriteOperations,
 } from '@earendil-works/pi-coding-agent'
+import type { BashQuietObserver } from '../core/bash-quiet.ts'
 import { errorText } from '../core/error-text.ts'
 import { resolveIdentityGit } from '../core/git-env.ts'
 import { PI_VIRTUAL_MODEL_API } from '../core/pi-internals.ts'
@@ -32,7 +34,7 @@ import {
   type WorkspaceHostOptions,
 } from './host/state.ts'
 import { makeNativeWrites } from './native-write.ts'
-import { makeWorkspaceShell } from './shell.ts'
+import { makeLocalQuietShell, makeWorkspaceShell } from './shell.ts'
 import { makeWorkspaceTool } from './tool.ts'
 
 export {
@@ -83,6 +85,7 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
       return state.delegatedCwds()
     },
     shellOperations: shell.operations,
+    setBashQuietObserver: shell.setQuietObserver,
     writeOperations: nativeWrites.writeOperations,
     editOperations: nativeWrites.editOperations,
     isParked: state.isBlocked,
@@ -206,6 +209,8 @@ export interface UnboundHostOptions {
 
 export interface UnboundHost {
   readonly extensionFactory: (api: ExtensionAPI) => void
+  readonly shellOperations: BashOperations
+  readonly setBashQuietObserver: (observer: BashQuietObserver | undefined) => void
   readonly writeOperations: WriteOperations
   readonly editOperations: EditOperations
   readonly close: Effect.Effect<void>
@@ -231,6 +236,7 @@ export const makeUnboundHost = (options: UnboundHostOptions = {}): UnboundHost =
     options.dataHome === undefined ? undefined : canonicalDirOrResolved(options.dataHome)
   const { canResumeSession } = options
   let closed = false
+  const localShell = makeLocalQuietShell()
   const nativeWrites = makeNativeWrites({
     runPromise: Effect.runPromise,
     onError: () => undefined,
@@ -299,6 +305,8 @@ export const makeUnboundHost = (options: UnboundHostOptions = {}): UnboundHost =
     )
 
   return {
+    shellOperations: localShell.operations,
+    setBashQuietObserver: localShell.setQuietObserver,
     writeOperations: nativeWrites.writeOperations,
     editOperations: nativeWrites.editOperations,
     close: Effect.suspend(() => {

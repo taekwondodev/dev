@@ -235,6 +235,7 @@ try {
           const store = yield* WorkStore
           const record = yield* store.create(asAttemptId('00000000-0000-0000-0000-000000000002'), {
             kind: 'process',
+            command: 'npm run check',
             cwd: home,
             controllerPid: process.pid,
             owner: {
@@ -243,6 +244,7 @@ try {
               generation: asGenerationId('paging-check'),
             },
           })
+          assert.equal((yield* store.read(record.id)).command, 'npm run check')
           const content = 'abcdefghij'
           writeFileSync(store.logPath(record.id, 'stdout'), content)
           const page = (offset?: number) => store.readLog(record.id, 'stdout', offset, 4)

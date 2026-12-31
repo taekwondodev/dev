@@ -2,6 +2,7 @@ import { posix } from 'node:path'
 import * as HashMap from 'effect/HashMap'
 import * as Option from 'effect/Option'
 import { codemodeReadRequests, NO_READ_REQUESTS, type ReadRequests } from './usage-codemode.ts'
+import type { BashQuietOutcome, QuietClassification } from '../src/core/quiet.ts'
 import type { ErrorOutcome, Outcome, Role } from './usage-export.ts'
 import {
   type AttemptRecord,
@@ -258,6 +259,13 @@ interface AttemptFact extends Located {
   readonly kind: 'agent' | 'process'
 }
 
+export interface QuietFact extends Located {
+  readonly source: 'bash' | 'work'
+  readonly classification: QuietClassification
+  readonly hasNetworkSockets: boolean
+  readonly outcome?: BashQuietOutcome
+}
+
 export interface Facts {
   readonly usage: readonly UsageFact[]
   readonly calls: readonly CallFact[]
@@ -267,6 +275,7 @@ export interface Facts {
   readonly compactions: readonly CompactionFact[]
   readonly time: readonly TimeFact[]
   readonly attempts: readonly AttemptFact[]
+  readonly quiet: readonly QuietFact[]
 }
 
 interface Paired {
@@ -584,6 +593,23 @@ const attemptFacts = (index: SessionIndex): AttemptFact[] => {
   return [...earliest.values()]
 }
 
+const quietFacts = (index: SessionIndex): QuietFact[] => {
+  const facts: QuietFact[] = []
+  for (const entry of index.measured) {
+    if (entry.kind !== 'quiet') continue
+    for (const episode of entry.episodes) {
+      facts.push({
+        ...index.located(entry),
+        source: episode.source,
+        classification: episode.classification,
+        hasNetworkSockets: episode.hasNetworkSockets,
+        ...(episode.outcome === undefined ? {} : { outcome: episode.outcome }),
+      })
+    }
+  }
+  return facts
+}
+
 const withRole =
   (role: Role) =>
   <A extends Located>(fact: A): A => ({ ...fact, role })
@@ -597,6 +623,7 @@ export const attributed = (facts: Facts, role: Role): Facts => ({
   compactions: facts.compactions.map(withRole(role)),
   time: facts.time.map(withRole(role)),
   attempts: facts.attempts.map(withRole(role)),
+  quiet: facts.quiet.map(withRole(role)),
 })
 
 export const sessionFacts = (session: SessionRecord, role: Role): Facts => {
@@ -609,5 +636,6 @@ export const sessionFacts = (session: SessionRecord, role: Role): Facts => {
     compactions: compactionFacts(index),
     time: timeFacts(index),
     attempts: attemptFacts(index),
+    quiet: quietFacts(index),
   }
 }

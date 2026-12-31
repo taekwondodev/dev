@@ -15,6 +15,7 @@ import type {
   McpExtensionOptions,
   ProjectTrustContext,
 } from '@earendil-works/pi-coding-agent'
+import { BASH_QUIET_ENTRY, BASH_QUIET_EVENT, makeBashQuietMonitor } from '../../core/bash-quiet.ts'
 import { createDevBashToolDefinition } from '../../core/bash-tool.ts'
 import { createDevEditToolDefinition } from '../../core/edit-tool.ts'
 import { READ_EXTENSION } from '../../core/integrated-tools.ts'
@@ -538,6 +539,50 @@ const createRuntime = Effect.fnUntraced(function* (
           name: sessionModules.WORKSPACE_HOST_EXTENSION,
           factory: host.workspaceHost.extensionFactory,
         }
+  const setBashQuietObserver =
+    host.kind === 'unbound'
+      ? host.unboundHost.setBashQuietObserver
+      : host.workspaceHost.setBashQuietObserver
+  let bashQuietApi: ExtensionAPI | undefined
+  let bashQuietSessionId: string | undefined
+  const bashQuietMonitor = makeBashQuietMonitor({
+    onChange: commands => {
+      if (bashQuietApi !== undefined && bashQuietSessionId !== undefined) {
+        bashQuietApi.events.emit(BASH_QUIET_EVENT, {
+          sessionId: bashQuietSessionId,
+          commands,
+        })
+      }
+      parts.programStatus.changed()
+    },
+    onObservation: observation => {
+      try {
+        bashQuietApi?.appendEntry(BASH_QUIET_ENTRY, observation)
+      } catch {}
+    },
+  })
+  const bashQuietExtension: NamedExtension = {
+    name: 'dev:bash-quiet',
+    factory: extensionApi => {
+      bashQuietApi = extensionApi
+      extensionApi.on('session_start', (_event, ctx) => {
+        bashQuietSessionId = ctx.sessionManager.getSessionId()
+        setBashQuietObserver(bashQuietMonitor.observer)
+      })
+      extensionApi.on('session_shutdown', () => {
+        setBashQuietObserver(undefined)
+        bashQuietMonitor.reset()
+        if (bashQuietSessionId !== undefined) {
+          extensionApi.events.emit(BASH_QUIET_EVENT, {
+            sessionId: bashQuietSessionId,
+            commands: [],
+          })
+        }
+        bashQuietSessionId = undefined
+        parts.programStatus.changed()
+      })
+    },
+  }
   const mcpOptions: McpExtensionOptions | undefined =
     resolve(runtimeOptions.agentDir) === resolve(api.getAgentDir())
       ? undefined
@@ -563,6 +608,7 @@ const createRuntime = Effect.fnUntraced(function* (
     { name: 'dev:session-guard', factory: guard.factory },
     { name: READ_EXTENSION, factory: createDevReadExtension(api, cwd) },
     { name: sessionModules.WORK_EXTENSION, factory: work.factory },
+    bashQuietExtension,
     hostExtension,
     {
       name: sessionModules.WEB_EXTENSION,
@@ -663,7 +709,10 @@ const createRuntime = Effect.fnUntraced(function* (
       customTools: [
         api.defineTool(
           createDevBashToolDefinition(api, cwd, {
-            ...(host.kind === 'bound' ? { operations: host.workspaceHost.shellOperations } : {}),
+            operations:
+              host.kind === 'bound'
+                ? host.workspaceHost.shellOperations
+                : host.unboundHost.shellOperations,
             commandPrefix: settingsManager.getShellCommandPrefix(),
           })
         ),
@@ -698,6 +747,15 @@ const createRuntime = Effect.fnUntraced(function* (
     compaction.bindSession(result.session)
     work.bindSession(result.session)
     parts.programStatus.observe(work.restingState)
+    parts.programStatus.observeActive(() => {
+      const quiet = bashQuietMonitor.quietCommands()
+      if (quiet.length === 0) return undefined
+      const label = quiet.map(item => item.command || 'bash').join(', ')
+      return {
+        state: 'blocked',
+        message: `Quiet ${quiet.length === 1 ? 'command' : 'commands'}: ${label}`,
+      }
+    })
   })
   const settingsWarnings = services.settingsManager.drainErrors().map(({ scope, path, error }) => ({
     type: 'warning' as const,

@@ -2570,6 +2570,118 @@ try {
     }
   )
 
+  await claim(
+    'profiler aggregates parked vs busy quiet episodes from dev/work-quiet and dev/bash-quiet',
+    async () => {
+      const quietHome = join(root, 'quiet-profile')
+      const s = conversation('2026-10-08T10:00:00Z')
+      writeSession(quietHome, 'sessions', 's1', [
+        s.header(),
+        s.user('u1', null, 0, 'check quiet'),
+        s.assistant('a1', 'u1', 1, { usage: tokens(20, 2) }),
+        s.custom('q-work', 'a1', 120, 'dev/work-quiet', 'Quiet', {
+          attempts: ['att-1', 'att-2'],
+          quiet: [
+            {
+              id: 'att-1',
+              taskId: 'build',
+              quietSeconds: 120,
+              runningSeconds: 130,
+              activity: {
+                processCount: 1,
+                processes: ['tsc'],
+                cpuSeconds: 12.4,
+                readBytes: 0,
+                writeBytes: 4096,
+                networkSockets: 0,
+              },
+            },
+            {
+              id: 'att-2',
+              taskId: 'wait',
+              quietSeconds: 120,
+              runningSeconds: 125,
+              activity: {
+                processCount: 1,
+                processes: ['curl'],
+                cpuSeconds: 0,
+                readBytes: 0,
+                writeBytes: 0,
+                networkSockets: 1,
+              },
+            },
+          ],
+        }),
+        {
+          type: 'custom',
+          id: 'q-bash-1',
+          parentId: 'q-work',
+          timestamp: new Date(Date.parse('2026-10-08T10:00:00Z') + 240_000).toISOString(),
+          customType: 'dev/bash-quiet',
+          data: {
+            source: 'bash',
+            classification: 'parked',
+            hasNetworkSockets: false,
+            quietSeconds: 125,
+            runningSeconds: 130,
+            outcome: 'cancelled',
+          },
+        },
+        {
+          type: 'custom',
+          id: 'q-bash-2',
+          parentId: 'q-bash-1',
+          timestamp: new Date(Date.parse('2026-10-08T10:00:00Z') + 360_000).toISOString(),
+          customType: 'dev/bash-quiet',
+          data: {
+            source: 'bash',
+            classification: 'busy',
+            hasNetworkSockets: false,
+            quietSeconds: 120,
+            runningSeconds: 140,
+            outcome: 'completed',
+          },
+        },
+      ])
+      const exportDir = join(quietHome, 'export')
+      const exported = await Effect.runPromise(
+        Effect.result(
+          profileUsage({
+            dataHome: quietHome,
+            selection: { kind: 'export', period: ALL_TIME, directory: exportDir },
+          })
+        ).pipe(Effect.provide(NodeFileSystem.layer))
+      )
+      assert.equal(exported._tag, 'Success')
+      const aggregate = decodeUsageExport(
+        readFileSync(join(exportDir, 'usage-baseline.json'), 'utf8')
+      )
+      assert.deepEqual(aggregate.quiet, {
+        total: 4,
+        bash: {
+          episodes: 2,
+          parked: 1,
+          busy: 1,
+          unknown: 0,
+          parkedWithNetwork: 0,
+          outcomes: {
+            resumed: 0,
+            completed: 1,
+            cancelled: 1,
+            timeout: 0,
+          },
+        },
+        work: {
+          episodes: 2,
+          parked: 1,
+          busy: 1,
+          unknown: 0,
+          parkedWithNetwork: 1,
+        },
+      })
+    }
+  )
+
   console.log(JSON.stringify({ result: 'passed', checks: passed }, null, 2))
 } finally {
   rmSync(root, { recursive: true, force: true })

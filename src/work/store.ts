@@ -32,6 +32,7 @@ export { compactText, isRecordUnavailable } from './store/fs.ts'
 export type AttemptRecordCreate = Pick<
   AttemptRecord,
   | 'kind'
+  | 'command'
   | 'cwd'
   | 'controllerPid'
   | 'access'
@@ -104,6 +105,7 @@ export const openWorkStore = (dataHome: string, sessionId: SessionId): WorkStore
               startedAt,
               status: 'running',
               kind: input.kind,
+              ...(input.command === undefined ? {} : { command: input.command }),
               cwd: input.cwd,
               controllerPid: input.controllerPid,
               owner: { ...input.owner, attemptId: id },

@@ -112,6 +112,7 @@ const exportFiles = Effect.fn('exportFiles')(function* (
     scripts: summary.scripts,
     operations: summary.operations,
     context: summary.context,
+    quiet: summary.quiet,
     lead: summary.lead,
   })
   const chart = yield* renderUsageChart(content).pipe(

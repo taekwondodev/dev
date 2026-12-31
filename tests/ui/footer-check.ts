@@ -535,13 +535,109 @@ await claim(
         content: '',
         display: true,
         timestamp: 0,
-        details: { quiet: [{ taskId: 'long-test', quietSeconds: 65, runningSeconds: 120 }] },
+        details: {
+          quiet: [
+            {
+              taskId: 'long-test',
+              command: 'npm run check --verbose\necho done',
+              quietSeconds: 65,
+              runningSeconds: 120,
+            },
+          ],
+        },
       },
       { expanded: false, ...hints } as never,
       theme
     )
     assert.ok(quiet !== undefined)
-    assert.ok(quiet.render(100).map(stripAnsi).join('\n').includes('quiet 1m 05s'))
+    const quietRendered = quiet.render(100).map(stripAnsi).join('\n')
+    assert.ok(quietRendered.includes('quiet 1m 05s'))
+    assert.ok(
+      quietRendered.includes('$ npm run check --verbose'),
+      'dev/work-quiet shows the command even when workRenderers never ran (codemode-only)'
+    )
+
+    forgetRuns()
+    const processOutcome = createOutcomeRenderer(tui)(
+      {
+        role: 'custom',
+        customType: 'dev/work-result',
+        content: '',
+        display: true,
+        timestamp: 0,
+        details: {
+          outcomes: [
+            {
+              id: '44444444-4444-4444-8444-444444444444',
+              kind: 'process',
+              taskId: 'build-step',
+              command: 'npm run build --prod\necho ok',
+              status: 'completed',
+              exitCode: 0,
+              logs: [],
+            },
+          ],
+          children: [],
+        },
+      },
+      { expanded: false, ...hints } as never,
+      theme
+    )
+    assert.ok(processOutcome !== undefined)
+    assert.ok(
+      processOutcome.render(100).map(stripAnsi).join('\n').includes('$ npm run build --prod'),
+      'dev/work-result shows the process command without prior workRenderers'
+    )
+
+    forgetRuns()
+    const processRecovery = createRecoveryRenderer(tui)(
+      {
+        role: 'custom',
+        customType: 'dev/work-recovery',
+        content: '',
+        display: true,
+        timestamp: 0,
+        details: {
+          attempts: ['55555555-5555-4555-8555-555555555555'],
+          runs: [
+            {
+              id: '55555555-5555-4555-8555-555555555555',
+              kind: 'process',
+              taskId: 'saved-build',
+              command: 'npm run lint --all',
+              status: 'unknown',
+            },
+          ],
+          unavailable: [],
+        },
+      },
+      { expanded: true, ...hints } as never,
+      theme
+    )
+    assert.ok(processRecovery !== undefined)
+    assert.ok(
+      processRecovery.render(100).map(stripAnsi).join('\n').includes('$ npm run lint --all'),
+      'expanded dev/work-recovery shows the process command without prior workRenderers'
+    )
+
+    const bashQuietLines = listRows(tui, theme, undefined, 100, 10_000, 0, undefined, [
+      {
+        id: 'b1',
+        command: 'npm run build',
+        since: 1000,
+        classification: 'parked',
+        activity: {
+          processCount: 1,
+          processes: ['node'],
+          cpuSeconds: 0,
+          readBytes: 0,
+          writeBytes: 0,
+          networkSockets: 0,
+        },
+      },
+    ]).map(stripAnsi)
+    assert.equal(bashQuietLines.length, 1)
+    assert.ok(bashQuietLines[0]?.includes('quiet bash: npm run build (idle)'))
 
     const recovery = createRecoveryRenderer(tui)(
       {

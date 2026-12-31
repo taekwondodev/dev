@@ -24,6 +24,7 @@ import type {
   SessionManager,
   WriteOperations,
 } from '@earendil-works/pi-coding-agent'
+import type { BashQuietObserver } from '../../core/bash-quiet.ts'
 import { errorText, hasErrorCode } from '../../core/error-text.ts'
 import {
   RepositoryRoot,
@@ -75,6 +76,7 @@ export interface WorkspaceHost {
   readonly attachment: WorkspaceAttachment
   readonly delegatedCwds: readonly string[]
   readonly shellOperations: BashOperations
+  readonly setBashQuietObserver: (observer: BashQuietObserver | undefined) => void
   readonly writeOperations: WriteOperations
   readonly editOperations: EditOperations
   isParked(): boolean

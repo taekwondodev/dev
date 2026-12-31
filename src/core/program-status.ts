@@ -12,11 +12,13 @@ export type RestingState =
 export interface LeadProgramStatus {
   readonly attach: <T extends StatusTerminal>(terminal: T) => T
   readonly observe: (resting: () => RestingState) => void
+  readonly observeActive: (active: () => RestingState | undefined) => void
   readonly changed: () => void
   readonly setTitleLabel: (label: string | undefined) => void
 }
 
 const DONE: RestingState = { state: 'done' }
+const NO_ACTIVE = (): RestingState | undefined => undefined
 const DEFAULT_TITLE = 'dev'
 const MAX_TITLE_LENGTH = 40
 const CONTROL_CHARS = /\p{Cc}/gu
@@ -45,6 +47,7 @@ const effectiveStatus = (status: ProgramStatus, rest: RestingState): ProgramStat
 
 export const makeLeadProgramStatus = (): LeadProgramStatus => {
   let resting = (): RestingState => DONE
+  let active: () => RestingState | undefined = NO_ACTIVE
   let report: ((status: ProgramStatus) => void) | undefined
   let writeTitle: ((title: string) => void) | undefined
   let requested: ProgramStatus | undefined
@@ -69,10 +72,16 @@ export const makeLeadProgramStatus = (): LeadProgramStatus => {
     emitTitle()
   }
 
+  const overrideFor = (status: ProgramStatus): RestingState => {
+    if (status.state === 'done') return resting()
+    if (status.state === 'working') return active() ?? DONE
+    return DONE
+  }
+
   const reconsider = (): void => {
     reconsidering = false
-    if (requested?.state !== 'done') return
-    const next = resting()
+    if (requested === undefined) return
+    const next = overrideFor(requested)
     if (sameRest(next, shown)) return
     shown = next
     show(requested)
@@ -85,7 +94,7 @@ export const makeLeadProgramStatus = (): LeadProgramStatus => {
       writeTitle = originalSetTitle
       terminal.setProgramStatus = status => {
         requested = status
-        shown = status.state === 'done' ? resting() : DONE
+        shown = overrideFor(status)
         show(status)
       }
       if (originalSetTitle !== undefined) {
@@ -103,6 +112,9 @@ export const makeLeadProgramStatus = (): LeadProgramStatus => {
     },
     observe: next => {
       resting = next
+    },
+    observeActive: next => {
+      active = next
     },
     changed: () => {
       if (reconsidering) return

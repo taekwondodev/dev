@@ -166,4 +166,33 @@ await claim(
   }
 )
 
+await claim(
+  'active quiet bash promotes working status to blocked and restores working when cleared',
+  async () => {
+    let active: RestingState | undefined
+    const { reports, terminal, rule } = openResting(() => ({ state: 'done' }))
+    rule.observeActive(() => active)
+    const working: ProgramStatus = { state: 'working', app: 'pi' }
+    terminal.setProgramStatus(working)
+    assert.deepEqual(reports, [working])
+
+    active = { state: 'blocked', message: 'Quiet command: npm run check' }
+    rule.changed()
+    await nextMacrotask()
+    assert.deepEqual(reports, [
+      working,
+      { ...working, state: 'blocked', message: 'Quiet command: npm run check' },
+    ])
+
+    active = undefined
+    rule.changed()
+    await nextMacrotask()
+    assert.deepEqual(reports, [
+      working,
+      { ...working, state: 'blocked', message: 'Quiet command: npm run check' },
+      working,
+    ])
+  }
+)
+
 console.log(JSON.stringify({ result: 'passed', checks: passed }, null, 2))
