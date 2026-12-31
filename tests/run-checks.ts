@@ -117,7 +117,8 @@ const suites: Record<string, () => readonly Omit<Job, 'suite'>[]> = {
   'ui:check': files(
     'tests/ui/header-title-check.ts',
     'tests/ui/footer-check.ts',
-    'tests/ui/hush-check.ts'
+    'tests/ui/hush-check.ts',
+    'tests/ui/slash-guard-check.ts'
   ),
 }
 

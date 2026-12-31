@@ -7,6 +7,12 @@ import { createHeaderExtension } from './header.ts'
 import { createHushExtension } from './hush/index.ts'
 import { createTerminalTitleExtension } from './title.ts'
 
+export {
+  createSlashGuardWidget,
+  renderSlashGuardNotice,
+  type SlashGuardNotice,
+} from './slash-guard.ts'
+
 export type VisualExtension = Extract<InlineExtension, { readonly factory: unknown }>
 
 export interface VisualExtensionsOptions {

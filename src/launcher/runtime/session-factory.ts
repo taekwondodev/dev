@@ -42,6 +42,7 @@ import {
 import { resolveRepositoryTrust, withRepositoryTrust } from '../project-trust.ts'
 import { createProviderExtensionForwarder } from './provider-forwarder.ts'
 import type { createSessionGuard } from '../session-guard.ts'
+import { createSlashGuardExtension, SLASH_GUARD_EXTENSION } from '../slash-guard.ts'
 import type * as LauncherSessionModules from '../session-modules.ts'
 
 export type RuntimeFactory = Parameters<PiApi['createAgentSessionRuntime']>[0]
@@ -604,6 +605,13 @@ const createRuntime = Effect.fnUntraced(function* (
           }))
         )
   const extensions: readonly NamedExtension[] = [
+    {
+      name: SLASH_GUARD_EXTENSION,
+      factory: createSlashGuardExtension({
+        terminalModule: parts.terminalModule.current,
+        createWidget: visualUi.createSlashGuardWidget,
+      }),
+    },
     { name: sessionModules.BACKGROUND_COMPACTION_EXTENSION, factory: compaction.factory },
     { name: 'dev:session-guard', factory: guard.factory },
     { name: READ_EXTENSION, factory: createDevReadExtension(api, cwd) },
