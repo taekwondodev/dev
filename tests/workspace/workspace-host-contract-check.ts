@@ -92,6 +92,9 @@ process.env.PI_TELEMETRY_DISABLED = '1'
 const projectContextSection = (path: string, body: string): string =>
   `<project_context>\nProject-specific instructions and guidelines:\n\n<project_instructions path="${path}">\n${body}\n</project_instructions>\n</project_context>`
 
+const codemodeSection = (namespaces: readonly string[], body = '### `read`\nread()'): string =>
+  `<codemode>\n${body}\n\nNamespaces of tools scripts can call; a namespace is not a tool, api("<namespace>") shows its tools:\n${namespaces.join('\n')}\n</codemode>`
+
 const sessionToolResultText = (
   session: Awaited<ReturnType<typeof openHostRuntime>>['runtime']['session'],
   toolCallId: string
@@ -1046,6 +1049,165 @@ try {
       assert.equal(multi.length, 7)
       assert.ok(multi.includes(changedAgentsDelta as never))
       assert.ok(!multi.includes(secondRedundant as never))
+
+      const pendingNote =
+        'connecting: its tools are not listed yet; a call to one by name waits for it'
+      const connectedCodemode = codemodeSection([
+        '- mcp__google_workspace',
+        '- mcp__linear: Tool inputs take IDs. Find entities and their IDs with SearchEntities.',
+      ])
+      const bothConnectingCodemode = codemodeSection([
+        `- mcp__google_workspace (${pendingNote})`,
+        `- mcp__linear (${pendingNote})`,
+      ])
+      const staggeredConnectingCodemode = codemodeSection([
+        '- mcp__google_workspace',
+        `- mcp__linear (${pendingNote})`,
+      ])
+      const leadWithMcp = {
+        ...leadSystem,
+        sections: { ...leadSystem.sections, codemode: connectedCodemode },
+      }
+      const switchWithConnectingMcp = {
+        ...redundantDelta,
+        sections: { ...redundantDelta.sections, codemode: bothConnectingCodemode },
+      }
+      const staggeredReconnectDelta = {
+        role: 'system',
+        content: '',
+        sections: { codemode: staggeredConnectingCodemode },
+        timestamp: 6,
+      }
+      const finalReconnectDelta = {
+        role: 'system',
+        content: '',
+        sections: { codemode: connectedCodemode },
+        timestamp: 8,
+      }
+      const mcpSwitchAndReconnect = preserveCacheAcrossWorkspaceSwitch({ compat: {} }, [
+        leadWithMcp,
+        userTurn,
+        assistantTurn,
+        switchWithConnectingMcp,
+        handoff,
+        assistantTurn,
+        staggeredReconnectDelta,
+        userTurn,
+        assistantTurn,
+        finalReconnectDelta,
+        userTurn,
+      ] as unknown as Messages)
+      assert.ok(mcpSwitchAndReconnect !== undefined)
+      assert.equal(mcpSwitchAndReconnect.length, 8)
+      assert.ok(!mcpSwitchAndReconnect.includes(switchWithConnectingMcp as never))
+      assert.ok(!mcpSwitchAndReconnect.includes(staggeredReconnectDelta as never))
+      assert.ok(!mcpSwitchAndReconnect.includes(finalReconnectDelta as never))
+
+      const truncatedSiblingConnecting = {
+        ...redundantDelta,
+        sections: {
+          ...redundantDelta.sections,
+          codemode: codemodeSection([
+            `- mcp__google_workspace (${pendingNote})`,
+            '- mcp__linear: Tool inputs take IDs…',
+          ]),
+        },
+      }
+      const siblingStripped = preserveCacheAcrossWorkspaceSwitch({ compat: {} }, [
+        leadWithMcp,
+        userTurn,
+        assistantTurn,
+        truncatedSiblingConnecting,
+        handoff,
+      ] as unknown as Messages)
+      assert.ok(siblingStripped !== undefined)
+      assert.equal(siblingStripped.length, 4)
+
+      for (const keptCodemode of [
+        codemodeSection([
+          `- mcp__google_workspace (${pendingNote})`,
+          `- mcp__linear (${pendingNote})`,
+          `- mcp__extra (${pendingNote})`,
+        ]),
+        codemodeSection([`- mcp__google_workspace (${pendingNote})`]),
+        codemodeSection(['- mcp__google_workspace', '- mcp__linear: Different instructions.']),
+        codemodeSection(
+          [`- mcp__google_workspace (${pendingNote})`, `- mcp__linear (${pendingNote})`],
+          '### `read`\nread()\n### `extra`\nextra()'
+        ),
+      ]) {
+        assert.equal(
+          preserveCacheAcrossWorkspaceSwitch({ compat: {} }, [
+            leadWithMcp,
+            userTurn,
+            assistantTurn,
+            { ...redundantDelta, sections: { ...redundantDelta.sections, codemode: keptCodemode } },
+            handoff,
+          ] as unknown as Messages),
+          undefined
+        )
+      }
+
+      const changedAfterReconnect = {
+        role: 'system',
+        content: '',
+        sections: {
+          codemode: codemodeSection([
+            '- mcp__google_workspace',
+            '- mcp__linear: Updated server instructions.',
+          ]),
+        },
+        timestamp: 8,
+      }
+      const keptChangedReconnect = preserveCacheAcrossWorkspaceSwitch({ compat: {} }, [
+        leadWithMcp,
+        userTurn,
+        assistantTurn,
+        switchWithConnectingMcp,
+        handoff,
+        assistantTurn,
+        changedAfterReconnect,
+      ] as unknown as Messages)
+      assert.ok(keptChangedReconnect !== undefined)
+      assert.ok(!keptChangedReconnect.includes(switchWithConnectingMcp as never))
+      assert.ok(keptChangedReconnect.includes(changedAfterReconnect as never))
+
+      const failedServerAfterReconnect = {
+        role: 'system',
+        content: '',
+        sections: {
+          codemode: codemodeSection(['- mcp__google_workspace']),
+          mcp_servers: '<mcp_servers>mcp__linear failed</mcp_servers>',
+        },
+        timestamp: 8,
+      }
+      const keptFailedReconnect = preserveCacheAcrossWorkspaceSwitch({ compat: {} }, [
+        leadWithMcp,
+        userTurn,
+        assistantTurn,
+        switchWithConnectingMcp,
+        handoff,
+        assistantTurn,
+        failedServerAfterReconnect,
+      ] as unknown as Messages)
+      assert.ok(keptFailedReconnect !== undefined)
+      assert.ok(keptFailedReconnect.includes(failedServerAfterReconnect as never))
+
+      assert.equal(
+        preserveCacheAcrossWorkspaceSwitch({ compat: {} }, [
+          leadWithMcp,
+          userTurn,
+          assistantTurn,
+          {
+            role: 'system',
+            content: '',
+            sections: { codemode: bothConnectingCodemode },
+            timestamp: 4,
+          },
+          userTurn,
+        ] as unknown as Messages),
+        undefined
+      )
 
       assert.ok(opened !== undefined, 'workspace host runtime was not opened')
       let contextWithSystem:
