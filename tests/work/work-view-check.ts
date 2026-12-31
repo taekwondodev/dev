@@ -5,6 +5,7 @@ import {
   type AttemptView,
   type ChildLive,
   decodeAttemptRecord,
+  type QuietStatus,
   type WorkSnapshot,
   type WorkViewState,
 } from '../../src/work/domain.ts'
@@ -95,7 +96,7 @@ const view = (
   options: {
     readonly batchStart?: number
     readonly live?: ReadonlyMap<AttemptId, ChildLive>
-    readonly quiet?: ReadonlyMap<AttemptId, number>
+    readonly quiet?: ReadonlyMap<AttemptId, QuietStatus>
     readonly agentsBlocked?: boolean
     readonly reactivationSuspended?: boolean
   } = {}
@@ -214,16 +215,16 @@ await claim(
     const loud = record({ index: 4, kind: 'process', taskId: 'server', startedAt: 5 })
     const built = view([first, second, settled, loud], {
       quiet: new Map([
-        [first.id, 500],
-        [second.id, 400],
-        [settled.id, 300],
+        [first.id, { since: 500, status: 'net' }],
+        [second.id, { since: 400, status: 'idle' }],
+        [settled.id, { since: 300, status: 'busy' }],
       ]),
     })
     assert.deepEqual(built.commands, {
       running: 3,
       quiet: [
-        { id: second.id, taskId: 'build', since: 400 },
-        { id: first.id, taskId: 'tests', since: 500 },
+        { id: second.id, taskId: 'build', since: 400, status: 'idle' },
+        { id: first.id, taskId: 'tests', since: 500, status: 'net' },
       ],
     })
   }
@@ -256,7 +257,9 @@ await claim(
             { turns: 2, activity: { kind: 'retrying', message: 'rate limited' } },
           ],
         ]),
-        quiet: new Map([[record({ index: 2, kind: 'process' }).id, 500]]),
+        quiet: new Map([
+          [record({ index: 2, kind: 'process' }).id, { since: 500, status: 'idle' }],
+        ]),
       }
     )
     assert.deepEqual(decodeWorkView(built), built)
@@ -373,7 +376,7 @@ await claim(
 
     state = {
       ...state,
-      quiet: new Map([[cmd.id, 1150]]),
+      quiet: new Map([[cmd.id, { since: 1150, status: 'busy' }]]),
       quietVersion: 1,
     }
     suspended = true
@@ -383,18 +386,26 @@ await claim(
     assert.equal(emitted[2]?.view.commands.quiet.length, 1)
     assert.equal(emitted[2]?.view.blocks.reactivationSuspended, true)
 
-    failRead = true
+    state = {
+      ...state,
+      quietVersion: 2,
+    }
     emitter.schedule()
     timer.advanceTo(1400)
+    assert.equal(emitted.length, 4)
+
+    failRead = true
     emitter.schedule()
     timer.advanceTo(1500)
+    emitter.schedule()
+    timer.advanceTo(1600)
     assert.equal(errors.length, 1)
 
     failRead = false
     currentSnapshot = snapshot([worker, cmd])
     emitter.schedule()
-    timer.advanceTo(1600)
-    assert.equal(emitted.length, 3)
+    timer.advanceTo(1700)
+    assert.equal(emitted.length, 4)
   }
 )
 

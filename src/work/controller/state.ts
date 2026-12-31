@@ -35,6 +35,7 @@ import {
   type AttemptView,
   type ChildLive,
   type GenerationId,
+  type QuietStatus,
   type SessionId,
   type TaskId,
   type WorkAccess,
@@ -51,7 +52,12 @@ import {
 } from '../lifecycle.ts'
 import type { AgentHost, ChildProcessTracker } from '../pi-child.ts'
 import type { ChildMessage } from '../protocol.ts'
-import { QUIET_AFTER_MS, type QuietChange, type QuietSnapshot } from '../quiet.ts'
+import {
+  QUIET_AFTER_MS,
+  type QuietChange,
+  type QuietCompactStatus,
+  type QuietSnapshot,
+} from '../quiet.ts'
 import { isRecordUnavailable, type WorkStoreService } from '../store.ts'
 
 export type ProcessEvent =
@@ -88,6 +94,8 @@ export interface Job {
   workspaceLaunch: 'identity-unrecorded' | 'identity-recorded' | 'settled'
   live?: ChildLive
   quietSince?: number
+  quietStatus?: QuietCompactStatus
+  quietMinute?: number
   quietSnapshot?: () => Effect.Effect<QuietSnapshot | undefined>
   finishing?: Deferred.Deferred<void, WorkFailure>
 }
@@ -261,7 +269,7 @@ export interface ControllerContext {
   readonly addActive: (id: AttemptId, job: Job) => void
   readonly removeActive: (id: AttemptId) => void
   readonly readLive: () => ReadonlyMap<AttemptId, ChildLive>
-  readonly readQuiet: () => ReadonlyMap<AttemptId, number>
+  readonly readQuiet: () => ReadonlyMap<AttemptId, QuietStatus>
   readonly viewState: () => WorkViewState
   readonly rememberRecord: (record: AttemptRecord) => void
   readonly saveRecord: (record: AttemptRecord) => Effect.Effect<void, WorkPersistenceError>
@@ -364,7 +372,7 @@ export const makeControllerState = (deps: {
   let liveCache: ReadonlyMap<AttemptId, ChildLive> = new Map()
   let quietVersion = 0
   let quietCacheVersion = -1
-  let quietCache: ReadonlyMap<AttemptId, number> = new Map()
+  let quietCache: ReadonlyMap<AttemptId, QuietStatus> = new Map()
   const latest = new Map<TaskId, AttemptId>()
   const reservations = new Set<TaskId>()
   const reservedSessionFiles = new Set<string>()
@@ -499,12 +507,15 @@ export const makeControllerState = (deps: {
     return liveCache
   }
 
-  const readQuiet = (): ReadonlyMap<AttemptId, number> => {
+  const readQuiet = (): ReadonlyMap<AttemptId, QuietStatus> => {
     if (quietCacheVersion === quietVersion) return quietCache
-    const next = new Map<AttemptId, number>()
+    const next = new Map<AttemptId, QuietStatus>()
     for (const [id, job] of active) {
       if (job.quietSince === undefined || !isAttemptActive(job.attempt)) continue
-      next.set(id, job.quietSince)
+      next.set(id, {
+        since: job.quietSince,
+        ...(job.quietStatus === undefined ? {} : { status: job.quietStatus }),
+      })
     }
     quietCache = next
     quietCacheVersion = quietVersion

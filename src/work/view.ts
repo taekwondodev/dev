@@ -8,6 +8,7 @@ import {
   WorkStatusSchema,
   type AttemptView,
   type ChildLive,
+  type QuietStatus,
   type WorkSnapshot,
   type WorkViewState,
 } from './domain.ts'
@@ -32,10 +33,13 @@ export const WorkChildViewSchema = Schema.Struct({
 })
 export type WorkChildView = typeof WorkChildViewSchema.Type
 
+export const QuietCompactStatusSchema = Schema.Literals(['idle', 'busy', 'net'])
+
 export const QuietCommandViewSchema = Schema.Struct({
   id: AttemptId,
   taskId: Schema.String,
   since: Schema.Finite,
+  status: Schema.optionalKey(QuietCompactStatusSchema),
 })
 export type QuietCommandView = typeof QuietCommandViewSchema.Type
 
@@ -59,7 +63,7 @@ export interface WorkViewInput {
   readonly sessionId: string
   readonly snapshot: WorkSnapshot
   readonly live: ReadonlyMap<AttemptId, ChildLive>
-  readonly quiet: ReadonlyMap<AttemptId, number>
+  readonly quiet: ReadonlyMap<AttemptId, QuietStatus>
   readonly batchStart: number
   readonly reactivationSuspended: boolean
 }
@@ -113,8 +117,17 @@ export const workView = ({
     commands: {
       running: commands.length,
       quiet: commands.toSorted(byStart).flatMap(record => {
-        const since = quiet.get(record.id)
-        return since === undefined ? [] : [{ id: record.id, taskId: record.owner.taskId, since }]
+        const entry = quiet.get(record.id)
+        return entry === undefined
+          ? []
+          : [
+              {
+                id: record.id,
+                taskId: record.owner.taskId,
+                since: entry.since,
+                ...(entry.status === undefined ? {} : { status: entry.status }),
+              },
+            ]
       }),
     },
     blocks: { agentsBlocked: snapshot.agentsBlocked, reactivationSuspended },
@@ -165,6 +178,7 @@ export const makeWorkViewEmitter = (options: WorkViewEmitterOptions): WorkViewEm
   let cancelTimer: (() => void) | undefined
   let lastAt = Number.NEGATIVE_INFINITY
   let lastEmittedJson: string | undefined
+  let lastQuietVersion: number | undefined
   let failureNotified = false
   let batchStart = clock.now()
 
@@ -197,8 +211,9 @@ export const makeWorkViewEmitter = (options: WorkViewEmitterOptions): WorkViewEm
       reactivationSuspended: options.reactivationSuspended(),
     })
     const serialized = JSON.stringify(nextView)
-    if (serialized !== lastEmittedJson) {
+    if (serialized !== lastEmittedJson || state.quietVersion !== lastQuietVersion) {
       lastEmittedJson = serialized
+      lastQuietVersion = state.quietVersion
       options.emit(nextView)
     }
   }
@@ -216,6 +231,7 @@ export const makeWorkViewEmitter = (options: WorkViewEmitterOptions): WorkViewEm
       cancelTimer?.()
       cancelTimer = undefined
       lastEmittedJson = undefined
+      lastQuietVersion = undefined
       failureNotified = false
       if (sessionId !== undefined && options.hasUI()) options.emit(emptyWorkView(sessionId))
     },

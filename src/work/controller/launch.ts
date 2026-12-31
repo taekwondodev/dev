@@ -44,9 +44,11 @@ import {
 import { makeChildProcessTracker, runPiChild, type ChildLogSink } from '../pi-child.ts'
 import type { ChildMessage } from '../protocol.ts'
 import {
+  compactQuietStatus,
   extractRedirectTargets,
   makeActivityTracker,
   makeOutputFileTracker,
+  quietMinuteBucket,
   readOutputFileTails,
   statRegularFile,
   watchQuiet,
@@ -323,15 +325,32 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
       quietAfterMs: ctx.quietAfterMs,
       activity: activityTracker,
       onQuiet: since => {
-        if (job.quietSince !== since) {
+        const status = compactQuietStatus(activityTracker.snapshot())
+        const minute = quietMinuteBucket(since, Date.now())
+        if (job.quietSince !== since || job.quietStatus !== status || job.quietMinute !== minute) {
           job.quietSince = since
+          job.quietStatus = status
+          job.quietMinute = minute
           ctx.bumpQuiet()
         }
         ctx.onQuiet({ kind: 'quiet', id, taskId, since })
       },
+      onActivity: () => {
+        if (job.quietSince === undefined) return
+        const status = compactQuietStatus(activityTracker.snapshot())
+        const minute = quietMinuteBucket(job.quietSince, Date.now())
+        if (job.quietStatus !== status || job.quietMinute !== minute) {
+          job.quietStatus = status
+          job.quietMinute = minute
+          ctx.bumpQuiet()
+          ctx.onLive()
+        }
+      },
       onResumed: () => {
         if (job.quietSince !== undefined) {
           job.quietSince = undefined
+          job.quietStatus = undefined
+          job.quietMinute = undefined
           ctx.bumpQuiet()
         }
         ctx.onQuiet({ kind: 'resumed', id })
@@ -599,7 +618,10 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
       yield* ctx.reportWorkspace(job, { kind: 'spawned', process: processIdentity })
       job.workspaceLaunch = 'identity-recorded'
       yield* ctx.reportWorkspace(job, { kind: 'started' })
-      const quietPrep = yield* prepareQuietObservation(record.id, request.command, cwd)
+      const quietPrep =
+        request.daemon === true
+          ? undefined
+          : yield* prepareQuietObservation(record.id, request.command, cwd)
       if (job.gate !== undefined) {
         yield* ctx.withPreparedPermit(
           owner.sessionId,
@@ -627,7 +649,9 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
         record.id,
         Effect.gen(function* () {
           yield* Effect.forkIn(ctx.scope)(settlement.waitForOwnedExit(job))
-          yield* Effect.forkIn(ctx.scope)(watchJobQuiet(job, quietPrep))
+          if (quietPrep !== undefined) {
+            yield* Effect.forkIn(ctx.scope)(watchJobQuiet(job, quietPrep))
+          }
         })
       )
       ctx.onChange()

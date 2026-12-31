@@ -214,7 +214,7 @@ await claim(
     for (const line of rendered) assert.ok(tui.visibleWidth(line) <= 110)
     const plainLines = rendered.map(stripAnsi).join('\n')
     assert.ok(plainLines.includes('code-review'))
-    assert.ok(plainLines.includes('1 command running · quiet: run tests'))
+    assert.ok(plainLines.includes('1 command running · quiet: run tests (<1m)'))
     assert.ok(plainLines.includes('subscription exhausted'))
     assert.ok(plainLines.includes('automatic reactivation suspended'))
 
@@ -637,7 +637,103 @@ await claim(
       },
     ]).map(stripAnsi)
     assert.equal(bashQuietLines.length, 1)
-    assert.ok(bashQuietLines[0]?.includes('quiet bash: npm run build (idle)'))
+    assert.ok(bashQuietLines[0]?.includes('quiet bash: npm run build (<1m · idle)'))
+
+    const quietNow = 4_800_000
+    const workQuietView: WorkView = {
+      sessionId: 'session',
+      children: [],
+      commands: {
+        running: 3,
+        quiet: [
+          {
+            id: '11111111-1111-4111-8111-111111111111' as AttemptId,
+            taskId: 'varco-daemon',
+            since: quietNow - 22 * 60_000,
+            status: 'net',
+          },
+          {
+            id: '22222222-2222-4222-8222-222222222222' as AttemptId,
+            taskId: 'swift-build',
+            since: quietNow - 4 * 60_000,
+            status: 'busy',
+          },
+          {
+            id: '33333333-3333-4333-8333-333333333333' as AttemptId,
+            taskId: 'bake-slice2',
+            since: quietNow - 18 * 60_000,
+            status: 'idle',
+          },
+          {
+            id: '44444444-4444-4444-8444-444444444444' as AttemptId,
+            taskId: 'bake-slice1',
+            since: quietNow - 30 * 60_000,
+            status: 'idle',
+          },
+        ],
+      },
+      blocks: { agentsBlocked: false, reactivationSuspended: false },
+    }
+    const wideWorkQuiet = listRows(tui, theme, workQuietView, 160, quietNow, 0).map(stripAnsi)[0]
+    assert.equal(
+      wideWorkQuiet,
+      '3 commands running · quiet: bake slice1 (30m · idle), bake slice2 (18m · idle), swift build (4m · busy), varco daemon (22m · net)'
+    )
+    const narrowWorkQuiet = listRows(tui, theme, workQuietView, 62, quietNow, 0).map(stripAnsi)[0]
+    assert.equal(narrowWorkQuiet, '3 commands running · quiet: bake slice1 (30m · idle) +3')
+
+    const bashUnifiedItems = [
+      {
+        id: 'b-net',
+        command: 'varco up',
+        since: quietNow - 72 * 60_000,
+        classification: 'parked' as const,
+        activity: {
+          processCount: 1,
+          processes: ['varco'],
+          cpuSeconds: 0,
+          readBytes: 0,
+          writeBytes: 0,
+          networkSockets: 1,
+        },
+      },
+      {
+        id: 'b-idle',
+        command: 'teca bake',
+        since: quietNow - 18 * 60_000,
+        classification: 'parked' as const,
+        activity: {
+          processCount: 1,
+          processes: ['teca'],
+          cpuSeconds: 0,
+          readBytes: 0,
+          writeBytes: 0,
+          networkSockets: 0,
+        },
+      },
+    ]
+    const bashUnifiedWide = listRows(
+      tui,
+      theme,
+      undefined,
+      140,
+      quietNow,
+      0,
+      undefined,
+      bashUnifiedItems
+    ).map(stripAnsi)[0]
+    assert.equal(bashUnifiedWide, '!  quiet bash: teca bake (18m · idle), varco up (1h12m · net)')
+    const bashUnifiedNarrow = listRows(
+      tui,
+      theme,
+      undefined,
+      48,
+      quietNow,
+      0,
+      undefined,
+      bashUnifiedItems
+    ).map(stripAnsi)[0]
+    assert.equal(bashUnifiedNarrow, '!  quiet bash: teca bake (18m · idle) +1')
 
     const recovery = createRecoveryRenderer(tui)(
       {

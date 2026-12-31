@@ -1,5 +1,10 @@
 import type { Theme } from '@earendil-works/pi-coding-agent'
-import { formatQuietActivityLabel, type BashQuietCommand } from '../../core/quiet.ts'
+import {
+  compactQuietStatus,
+  quietMinuteBucket,
+  type BashQuietCommand,
+  type QuietCompactStatus,
+} from '../../core/quiet.ts'
 import type { TerminalModule } from '../../core/terminal-module.ts'
 import type { WorkChildView, WorkView } from '../../work/view.ts'
 import { oneLine } from '../shared.ts'
@@ -221,22 +226,125 @@ const overflowRow = (theme: Theme, hidden: readonly WorkChildView[]): string => 
 const notice = (theme: Theme, value: string): string =>
   theme.fg('warning', `${theme.bold('!')}  ${value}`)
 
-const commandsRow = (theme: Theme, commands: WorkView['commands']): string => {
+interface QuietDisplayItem {
+  readonly label: string
+  readonly since: number
+  readonly status?: QuietCompactStatus
+}
+
+const QUIET_STATUS_PRIORITY: Readonly<Record<QuietCompactStatus, number>> = {
+  idle: 0,
+  busy: 2,
+  net: 3,
+}
+
+const quietStatusPriority = (status: QuietCompactStatus | undefined): number =>
+  status === undefined ? 1 : QUIET_STATUS_PRIORITY[status]
+
+const byQuietSuspicion = (left: QuietDisplayItem, right: QuietDisplayItem): number =>
+  quietStatusPriority(left.status) - quietStatusPriority(right.status) || left.since - right.since
+
+const quietDuration = (since: number, now: number): string => {
+  const minutes = quietMinuteBucket(since, now)
+  if (minutes < 1) return '<1m'
+  if (minutes < 60) return `${minutes}m`
+  const hours = Math.floor(minutes / 60)
+  const rest = minutes % 60
+  return rest === 0 ? `${hours}h` : `${hours}h${rest}m`
+}
+
+const formatQuietItem = (item: QuietDisplayItem, now: number): string => {
+  const dur = quietDuration(item.since, now)
+  const detail = item.status === undefined ? dur : `${dur} · ${item.status}`
+  return `${item.label} (${detail})`
+}
+
+const formatQuietSummary = (
+  tui: TerminalModule,
+  items: readonly QuietDisplayItem[],
+  now: number,
+  availableWidth: number
+): string => {
+  const sorted = items.toSorted(byQuietSuspicion)
+  const formatted = sorted.map(item => formatQuietItem(item, now))
+  if (availableWidth <= 0) return formatted.join(', ')
+  const full = formatted.join(', ')
+  if (plainWidth(tui, full) <= availableWidth) return full
+
+  let result = ''
+  let shown = 0
+  for (let index = 0; index < formatted.length; index += 1) {
+    const candidate = formatted[index]
+    if (candidate === undefined) break
+    const remaining = formatted.length - index - 1
+    const suffix = remaining > 0 ? ` +${remaining}` : ''
+    const next = shown === 0 ? candidate : `${result}, ${candidate}`
+    if (plainWidth(tui, next + suffix) <= availableWidth) {
+      result = next
+      shown += 1
+    } else {
+      break
+    }
+  }
+
+  if (shown > 0) {
+    const remaining = formatted.length - shown
+    return remaining > 0 ? `${result} +${remaining}` : result
+  }
+
+  const first = sorted[0]
+  if (first === undefined) return ''
+  const remaining = sorted.length - 1
+  const suffix = remaining > 0 ? ` +${remaining}` : ''
+  const dur = quietDuration(first.since, now)
+  const detail = first.status === undefined ? ` (${dur})` : ` (${dur} · ${first.status})`
+  const tail = `${detail}${suffix}`
+  const tailWidth = plainWidth(tui, tail)
+  if (tailWidth + 2 <= availableWidth) {
+    const cutLabel = tui.truncateToWidth(first.label, availableWidth - tailWidth, '…')
+    return `${cutLabel}${tail}`
+  }
+  return tui.truncateToWidth(`${formatted[0] ?? ''}${suffix}`, availableWidth, '…')
+}
+
+const commandsRow = (
+  tui: TerminalModule,
+  theme: Theme,
+  commands: WorkView['commands'],
+  width: number,
+  now: number
+): string => {
   const { running, quiet } = commands
-  const row = theme.fg('muted', `${running} ${running === 1 ? 'command' : 'commands'} running`)
+  const lead = `${running} ${running === 1 ? 'command' : 'commands'} running`
+  const row = theme.fg('muted', lead)
   if (quiet.length === 0) return row
-  const silent = quiet.map(command => oneLine(taskText(command.taskId))).join(', ')
+  const prefixWidth = plainWidth(tui, `${lead} · quiet: `)
+  const items: QuietDisplayItem[] = quiet.map(command => {
+    const label = oneLine(taskText(command.taskId))
+    return command.status === undefined
+      ? { label, since: command.since }
+      : { label, since: command.since, status: command.status }
+  })
+  const silent = formatQuietSummary(tui, items, now, width - prefixWidth)
   return row + theme.fg('dim', ' · ') + theme.fg('warning', `quiet: ${silent}`)
 }
 
-const bashQuietRow = (theme: Theme, commands: readonly BashQuietCommand[]): string => {
-  const summary = commands
-    .map(item => {
-      const name = oneLine(item.command || 'bash')
-      const detail = formatQuietActivityLabel(item.activity)
-      return detail === undefined ? name : `${name} (${detail})`
-    })
-    .join(', ')
+const bashQuietRow = (
+  tui: TerminalModule,
+  theme: Theme,
+  commands: readonly BashQuietCommand[],
+  width: number,
+  now: number
+): string => {
+  const prefixWidth = plainWidth(tui, '!  quiet bash: ')
+  const items: QuietDisplayItem[] = commands.map(item => {
+    const label = oneLine(item.command || 'bash')
+    const status = compactQuietStatus(item.activity)
+    return status === undefined
+      ? { label, since: item.since }
+      : { label, since: item.since, status }
+  })
+  const summary = formatQuietSummary(tui, items, now, width - prefixWidth)
   return notice(theme, `quiet bash: ${summary}`)
 }
 
@@ -275,13 +383,13 @@ const compileTemplates = (
     const firstSettled = shown.findIndex(row => !row.live)
     templates.splice(firstSettled === -1 ? shown.length : firstSettled, 0, {
       kind: 'static',
-      line: clampLine(tui, commandsRow(theme, view.commands), width),
+      line: clampLine(tui, commandsRow(tui, theme, view.commands, width, now), width),
     })
   }
   if (bashQuiet.length > 0) {
     templates.push({
       kind: 'static',
-      line: clampLine(tui, bashQuietRow(theme, bashQuiet), width),
+      line: clampLine(tui, bashQuietRow(tui, theme, bashQuiet, width, now), width),
     })
   }
   if (hidden.length > 0)

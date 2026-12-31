@@ -161,20 +161,24 @@ export const makeBashQuietMonitor = (options: BashQuietMonitorOptions = {}): Bas
               Effect.orElseSucceed(() => undefined)
             )
 
+        let lastMinute: number | undefined
         const updateQuietEntry = (since: number): void => {
           lastActivity = activityTracker.snapshot()
           lastClassification = quietMod.classifyQuietActivity(lastActivity)
-          const label = quietMod.formatQuietActivityLabel(lastActivity)
+          const label = quietMod.compactQuietStatus(lastActivity)
+          const minute = quietMod.quietMinuteBucket(since, now())
           const existing = quietById.get(handle.id)
           if (
             existing !== undefined &&
             existing.since === since &&
             existing.classification === lastClassification &&
-            label === lastLabel
+            label === lastLabel &&
+            minute === lastMinute
           ) {
             return
           }
           lastLabel = label
+          lastMinute = minute
           quietById.set(handle.id, {
             id: handle.id,
             command: firstRedactedLine(handle.command),
@@ -260,6 +264,7 @@ export const makeBashQuietMonitor = (options: BashQuietMonitorOptions = {}): Bas
             emitObservation('resumed')
             quietSince = undefined
             lastLabel = undefined
+            lastMinute = undefined
             if (quietById.delete(handle.id)) emitChange()
           },
         })

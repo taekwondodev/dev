@@ -35,12 +35,25 @@ export interface QuietActivity {
 
 export type QuietClassification = 'parked' | 'busy' | 'unknown'
 
+export type QuietCompactStatus = 'idle' | 'busy' | 'net'
+
 export const classifyQuietActivity = (activity: QuietActivity | undefined): QuietClassification => {
   if (activity === undefined) return 'unknown'
   return activity.cpuSeconds > 0 || activity.readBytes > 0 || activity.writeBytes > 0
     ? 'busy'
     : 'parked'
 }
+
+export const compactQuietStatus = (
+  activity: QuietActivity | undefined
+): QuietCompactStatus | undefined => {
+  if (activity === undefined) return undefined
+  if (classifyQuietActivity(activity) === 'busy') return 'busy'
+  return activity.networkSockets > 0 ? 'net' : 'idle'
+}
+
+export const quietMinuteBucket = (since: number, now: number): number =>
+  Math.max(0, Math.floor((now - since) / 60_000))
 
 export const formatQuietActivityLabel = (
   activity: QuietActivity | undefined

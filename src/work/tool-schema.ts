@@ -56,6 +56,12 @@ export const LeadWorkInputSchema = Schema.Struct({
       'process: shell; delegate: agent; dispatch: configured model and effort; list; inspect; cancel (all if no id).',
   }),
   command: text('Shell command for process.'),
+  daemon: Schema.optionalKey(
+    Schema.Boolean.annotate({
+      description:
+        'For process: true for background servers/watchers expected to run until cancelled.',
+    })
+  ),
   cwd: text(
     'Working directory. With process, omit it or name a directory inside this checkout; the command can cd elsewhere itself. With delegate, another Git checkout uses its own instructions and delivery rules, and read-only delegates may also inspect a non-Git directory outside dev private storage.'
   ),

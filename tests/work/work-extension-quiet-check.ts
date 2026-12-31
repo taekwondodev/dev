@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { loadInstalledPi, makeClaims } from '../workspace/workspace-check-support.ts'
+import { loadInstalledPi, makeClaims, toolCall } from '../workspace/workspace-check-support.ts'
 import { openWorkFixture } from './work-check-support.ts'
 import { holdsFor } from '../wait.ts'
 import {
@@ -10,6 +10,7 @@ import {
   readOutcomes,
   seen,
   text,
+  toolResults,
   userTurn,
   type Lead,
   type LeadRequest,
@@ -536,6 +537,48 @@ try {
         await lead.idle()
       })
     }
+  )
+
+  await claim(
+    'daemon: true disables quiet alerts and footer warnings while still delivering exit outcomes, and rejects non-process actions',
+    () =>
+      withLead({ quietAfterMs: QUIET_AFTER_MS }, async lead => {
+        const held = gate()
+        const run = lead.session.prompt('start daemon and check invalid daemon usage')
+        const first = await lead.request(0)
+        first.reply([
+          toolCall('daemon-launch', 'work', {
+            action: 'process',
+            taskId: 'varco-daemon',
+            command: `echo listening; ${held.command}`,
+            daemon: true,
+          }),
+          toolCall('daemon-invalid', 'work', {
+            action: 'list',
+            daemon: true,
+          }),
+        ])
+        const next = await lead.request(1)
+        const results = toolResults(next).slice(-2)
+        const started = JSON.parse(results[0] ?? '{}') as { id?: string }
+        assert.ok(typeof started.id === 'string' && started.id.length > 0)
+        assert.ok(
+          (results[1] ?? '').includes('daemon is only valid with action: "process"'),
+          `expected validation error, got: ${results[1]}`
+        )
+        next.reply(text('daemon launched'))
+        await run
+        await lead.idle()
+
+        await noRequestBeyond(lead, 2)
+        assert.equal(sentQuiet(lead).length, 0)
+        assert.equal(lead.views.at(-1)?.commands.quiet.length ?? 0, 0)
+
+        held.open()
+        await readOutcomes(lead, 2, 1)
+        assert.equal(sentQuiet(lead).length, 0)
+        assert.deepEqual(delivered(lead), [started.id])
+      })
   )
 } finally {
   await fixture.close()

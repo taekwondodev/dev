@@ -266,6 +266,7 @@ const startProcess = (
     taskId: input.taskId ?? '',
     command: input.command ?? '',
     ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
+    ...(input.daemon === undefined ? {} : { daemon: input.daemon }),
   }
   return actions.startProcess(request).pipe(Effect.map(attemptResult))
 }
@@ -339,6 +340,13 @@ export const executeWork = (
   actions: WorkActions,
   input: WorkInput
 ): Effect.Effect<WorkResult, WorkFailure> => {
+  if (input.daemon !== undefined && input.action !== 'process') {
+    return Effect.fail(
+      new WorkError({
+        message: 'daemon is only valid with action: "process".',
+      })
+    )
+  }
   switch (input.action) {
     case 'process':
       return startProcess(actions, input)

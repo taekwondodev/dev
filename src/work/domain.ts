@@ -1,7 +1,7 @@
 import { isAbsolute } from 'node:path'
 import * as Context from 'effect/Context'
 import * as Schema from 'effect/Schema'
-import type { QuietSnapshot } from './quiet.ts'
+import type { QuietCompactStatus, QuietSnapshot } from './quiet.ts'
 import type * as Effect from 'effect/Effect'
 
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
@@ -437,6 +437,7 @@ export interface ProcessStartRequest {
   readonly taskId: string
   readonly command: string
   readonly cwd?: string
+  readonly daemon?: boolean
 }
 
 export interface AgentStartRequest {
@@ -499,9 +500,14 @@ export type WorkFailure =
   | WorkPersistenceError
   | WorkDispatchError
 
+export interface QuietStatus {
+  readonly since: number
+  readonly status?: QuietCompactStatus
+}
+
 export interface WorkViewState {
   readonly live: ReadonlyMap<AttemptId, ChildLive>
-  readonly quiet: ReadonlyMap<AttemptId, number>
+  readonly quiet: ReadonlyMap<AttemptId, QuietStatus>
   readonly liveVersion: number
   readonly quietVersion: number
 }
@@ -511,7 +517,7 @@ export interface WorkOwnerService {
   readonly snapshotSync: () => WorkSnapshot
   readonly hasActive: Effect.Effect<boolean>
   readonly live: Effect.Effect<ReadonlyMap<AttemptId, ChildLive>>
-  readonly quiet: Effect.Effect<ReadonlyMap<AttemptId, number>>
+  readonly quiet: Effect.Effect<ReadonlyMap<AttemptId, QuietStatus>>
   readonly viewState: () => WorkViewState
   readonly quietDetails: (id: AttemptId) => Effect.Effect<QuietSnapshot | undefined>
   readonly startProcess: (request: ProcessStartRequest) => Effect.Effect<AttemptView, WorkFailure>
