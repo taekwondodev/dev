@@ -1,13 +1,5 @@
-import {
-  checkoutUseStage,
-  describedHead,
-  headText,
-  pendingOperationText,
-  SWEEP_MOMENT_TEXT,
-  terminalNextText,
-  verdictLabel,
-} from './labels.ts'
 import { existsSync } from 'node:fs'
+import { homedir } from 'node:os'
 import * as Effect from 'effect/Effect'
 import * as Option from 'effect/Option'
 import * as Schema from 'effect/Schema'
@@ -27,6 +19,7 @@ import {
   type WorkspaceSelection,
   type WorkspaceView,
 } from './domain.ts'
+import { headText, SWEEP_MOMENT_TEXT, verdictLabel } from './labels.ts'
 
 export { pendingOperationText, SWEEP_MOMENT_TEXT, verdictLabel } from './labels.ts'
 
@@ -140,46 +133,51 @@ const sortedViews = (views: readonly WorkspaceView[]): WorkspaceView[] =>
       left.workspaceId.localeCompare(right.workspaceId)
   )
 
-const usesText = (view: WorkspaceView): string[] => {
-  if (view.uses.length === 0) return ['  uses: none recorded']
-  return view.uses.map(({ execution, id, access, stage, logsAvailable }) => {
-    const attempt = execution === undefined ? '' : `; run ${execution.attemptId}`
-    let logs = '; log availability not recorded'
-    if (logsAvailable === true) {
-      logs = `; logs available${execution?.logs === undefined ? '' : ` at ${execution.logs}`}`
-    } else if (logsAvailable === false) {
-      logs = '; logs unavailable (expired or removed)'
-    } else if (execution?.logs !== undefined) {
-      logs = `; log availability unknown (reference ${execution.logs})`
-    }
-    return `  use ${id}: ${access}, ${checkoutUseStage(stage)}${attempt}${logs}`
-  })
+const SHORT_ID = 8
+
+const shortId = (id: string): string => id.slice(0, SHORT_ID)
+
+const trimTrailingSlashes = (value: string): string => {
+  let end = value.length
+  while (end > 1 && value.charCodeAt(end - 1) === 47) end -= 1
+  return end === value.length ? value : value.slice(0, end)
 }
 
-const viewText = (view: WorkspaceView): string[] => [
-  `task ${view.taskId ?? '(unassigned)'} — checkout ${view.workspaceId}`,
-  `  repository: ${view.repositoryId}`,
-  `  path: ${view.path}`,
-  ...(view.head === undefined ? [] : [`  head: ${describedHead(view.head)}`]),
-  `  origin: ${view.origin}`,
-  `  kept for task: ${view.reservationId === undefined ? 'no' : 'yes'}`,
-  `  result: ${view.outcome}`,
-  `  reason: ${view.reason}`,
-  `  next: ${terminalNextText(view.nextAction)}`,
-  ...usesText(view),
-  ...(view.pending.length === 0
-    ? ['  pending operations: none recorded']
-    : [
-        '  pending operations:',
-        ...view.pending.map(item => `    ${item.id}: ${pendingOperationText(item)}`),
-      ]),
-]
+const shortHomePath = (path: string, home = homedir()): string => {
+  const cleanPath = trimTrailingSlashes(path)
+  const cleanHome = trimTrailingSlashes(home)
+  if (cleanPath === cleanHome) return '~'
+  if (cleanPath.startsWith(`${cleanHome}/`)) return `~${cleanPath.slice(cleanHome.length)}`
+  return cleanPath
+}
 
-const formatWorkspaceList = (views: readonly WorkspaceView[], repositoryRoot: string): string => {
+const checkoutColumn = (view: WorkspaceView): string =>
+  view.origin === 'managed' ? `worktree ${shortId(view.workspaceId)}` : shortHomePath(view.path)
+
+const formatWorkspaceList = (views: readonly WorkspaceView[]): string => {
   const rows = sortedViews(views)
-  const header = [`Checkout list for repository ${repositoryRoot}:`]
-  if (rows.length === 0) return `${header.join('\n')}\nNo checkout records were found.`
-  return [...header, ...rows.flatMap(view => viewText(view))].join('\n')
+  if (rows.length === 0) return 'No checkouts found.'
+  const table: readonly (readonly [string, string, string, string])[] = [
+    ['TASKID', 'STATUS', 'HEAD', 'CHECKOUT'],
+    ...rows.map(
+      view =>
+        [
+          view.taskId === undefined ? 'none' : shortId(view.taskId),
+          view.outcome,
+          headText(view.head) ?? 'none',
+          checkoutColumn(view),
+        ] as const
+    ),
+  ]
+  const taskWidth = Math.max(...table.map(([taskId]) => taskId.length))
+  const statusWidth = Math.max(...table.map(([, status]) => status.length))
+  const headWidth = Math.max(...table.map(([, , head]) => head.length))
+  return table
+    .map(
+      ([taskId, status, head, checkout]) =>
+        `${taskId.padEnd(taskWidth)}  ${status.padEnd(statusWidth)}  ${head.padEnd(headWidth)}  ${checkout}`
+    )
+    .join('\n')
 }
 
 export const resumeCandidates = (
@@ -366,7 +364,7 @@ export const runWorkspaceList = Effect.fnUntraced(
     const views = yield* lifecycle.inspect({ cwd: repositoryRoot })
     return {
       exitCode: 0,
-      text: formatWorkspaceList(views, repositoryRoot),
+      text: formatWorkspaceList(views),
     }
   },
   Effect.catch(cause =>

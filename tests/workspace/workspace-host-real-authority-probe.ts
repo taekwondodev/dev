@@ -267,7 +267,7 @@ assert.equal(resolve(runtime.cwd), resolve(lead))
 const { claim, passed } = makeClaims()
 
 await claim(
-  "the read-only list command answers from the real authority with the squatter's workspace and its write use",
+  "the read-only list command answers from the real authority with the squatter's active checkout row",
   async () => {
     const listResult = await Effect.runPromise(
       runWorkspaceList(Effect.succeed(lifecycle.effect), {
@@ -275,17 +275,12 @@ await claim(
       })
     )
     assert.equal(listResult.exitCode, 0, listResult.text)
-    const squatterRow = `task ${squatterTaskId} — checkout ${squatterAdmission.grant.workspaceId}`
-    assert.deepEqual(
-      listResult.text.split('\n').filter(line => !line.startsWith(' ')),
-      [`Checkout list for repository ${lead}:`, squatterRow]
-    )
-    assert.ok(
-      listResult.text
-        .split('\n')
-        .some(line => line.startsWith(`  use ${squatterAdmission.grant.useId}: write, `)),
-      listResult.text
-    )
+    const [headerLine, squatterLine] = listResult.text.split('\n')
+    assert.equal(listResult.text.split('\n').length, 2, listResult.text)
+    assert.match(headerLine ?? '', /^TASKID\s+STATUS\s+HEAD\s+CHECKOUT$/)
+    assert.ok(squatterLine?.startsWith(squatterTaskId.slice(0, 8)), listResult.text)
+    assert.match(squatterLine ?? '', /\sactive\s/)
+    assert.ok(squatterLine?.endsWith(lead), listResult.text)
   }
 )
 

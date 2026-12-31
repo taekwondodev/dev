@@ -772,10 +772,7 @@ try {
     async () => {
       const emptyList = await readOnly(absentRoot, ['--cwd', repo, 'workspace'])
       assert.equal(emptyList.code, 0, emptyList.stderr)
-      assert.equal(
-        emptyList.stdout,
-        `Checkout list for repository ${repo}:\nNo checkout records were found.\n`
-      )
+      assert.equal(emptyList.stdout, 'No checkouts found.\n')
       assert.ok(
         !existsSync(absentParent),
         'reading an authority that does not exist provisions nothing'
@@ -817,7 +814,11 @@ try {
       setCatalogPayload(intactPayload)
       const repaired = await readOnly(inspectRoot, ['--cwd', secondRepo, 'workspace', 'list'])
       assert.equal(repaired.code, 0, repaired.stderr)
-      assert.ok(repaired.stdout.includes(secondGrant.taskId), repaired.stdout)
+      const lines = repaired.stdout.trimEnd().split('\n')
+      assert.equal(lines.length, 2, repaired.stdout)
+      assert.match(lines[0] ?? '', /^TASKID\s+STATUS\s+HEAD\s+CHECKOUT$/)
+      assert.ok(lines[1]?.startsWith(secondGrant.taskId.slice(0, 8)), repaired.stdout)
+      assert.ok(lines[1]?.includes(secondRepo), repaired.stdout)
     }
   )
 
