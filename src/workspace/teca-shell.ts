@@ -25,11 +25,18 @@ const READ_ONLY_GIT_HINT =
   '[sandbox hint] .git is read-only inside the VM sandbox. Do not retry git writes or run ! in bash; ask the user to run it on the host with !git ... (for example: !git add ... && git commit -m "...").'
 export const OFFLINE_EGRESS_HINT =
   '[sandbox hint] Network egress is disabled by default inside the VM sandbox. Do not retry or run ! in bash; ask the user to run it on the host with !<cmd>, allowlist the domain in .teca.toml, or restart dev with --no-sandbox.'
+export const SIMULATOR_BUSY_HINT =
+  '[sandbox hint] iOS Simulator contention or state error. Wrap UI/app/test runs with `teca-sim run -- <cmd>`, parallel logic tests with `teca-sim run --shared -- <cmd>`, or check `teca-sim status`.'
+
+const SIMULATOR_CMD_RE = /\b(?:simctl|xcodebuild)\b/i
+const SIMULATOR_OUTPUT_RE =
+  /No devices are booted|Unable to boot device in current state|CoreSimulatorService|Unable to lookup in current state:\s*Shutdown|DTXConnection|Multiple devices matched|timed out waiting for simulator lease/i
+const SIMULATOR_CONTEXT_RE = /\b(?:simctl|xcodebuild|CoreSimulator|iOS Simulator)\b/i
 
 const TAIL_CAPTURE_BYTES = 8 * 1024
 const STOP_WAIT = Duration.seconds(5)
 
-export const tecaFailureHint = (output: string): string | undefined => {
+export const tecaFailureHint = (output: string, command?: string): string | undefined => {
   if (
     (/read-only file system/i.test(output) && output.includes('.git')) ||
     (output.includes("Unable to create '") && output.includes('index.lock'))
@@ -44,6 +51,13 @@ export const tecaFailureHint = (output: string): string | undefined => {
     output.includes('Failed to connect')
   )
     return OFFLINE_EGRESS_HINT
+  if (
+    SIMULATOR_OUTPUT_RE.test(output) ||
+    (/Failed to launch/i.test(output) &&
+      ((command !== undefined && SIMULATOR_CMD_RE.test(command)) ||
+        SIMULATOR_CONTEXT_RE.test(output)))
+  )
+    return SIMULATOR_BUSY_HINT
   return undefined
 }
 
@@ -107,7 +121,7 @@ export const makeTecaBashOperations = (
       }
       quiet?.finish('completed')
       if (result.exitCode !== 0) {
-        const hint = tecaFailureHint(outputTail)
+        const hint = tecaFailureHint(outputTail, command)
         if (hint !== undefined) onData(Buffer.from(`\n${hint}\n`, 'utf8'))
       }
       return { exitCode: result.exitCode }
@@ -297,7 +311,7 @@ export const makeTecaWorkspaceShell = (
           })
         )
         if (result.exitCode !== 0) {
-          const hint = tecaFailureHint(outputTail)
+          const hint = tecaFailureHint(outputTail, command)
           if (hint !== undefined) onData(Buffer.from(`\n${hint}\n`, 'utf8'))
         }
         return { exitCode: result.exitCode }

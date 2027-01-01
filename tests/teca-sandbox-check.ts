@@ -15,6 +15,7 @@ import {
   type TecaUpResult,
 } from '../src/core/teca-client.ts'
 import { parseArgs } from '../src/launcher/runtime/cli.ts'
+import { TECA_SANDBOX_GUIDANCE } from '../src/launcher/runtime/session-factory.ts'
 import type {
   WorkspaceAttachment,
   WorkspaceExecutionFact,
@@ -24,6 +25,7 @@ import {
   makeTecaLocalQuietShell,
   makeTecaWorkspaceShell,
   OFFLINE_EGRESS_HINT,
+  SIMULATOR_BUSY_HINT,
   tecaFailureHint,
 } from '../src/workspace/teca-shell.ts'
 import { makeBashQuietMonitor } from '../src/core/bash-quiet.ts'
@@ -85,7 +87,40 @@ const checkHints = (): void => {
     OFFLINE_EGRESS_HINT
   )
   assert.match(tecaFailureHint('curl: (7) Failed to connect') ?? '', /--no-sandbox/)
+  assert.equal(
+    tecaFailureHint('No devices are booted', 'xcrun simctl screenshot booted out.png'),
+    SIMULATOR_BUSY_HINT
+  )
+  assert.equal(tecaFailureHint('Unable to lookup in current state: Shutdown'), SIMULATOR_BUSY_HINT)
+  assert.equal(
+    tecaFailureHint('Unable to boot device in current state: Booted'),
+    SIMULATOR_BUSY_HINT
+  )
+  assert.equal(
+    tecaFailureHint('Connection to CoreSimulatorService was invalidated'),
+    SIMULATOR_BUSY_HINT
+  )
+  assert.equal(tecaFailureHint('DTXConnection interrupted while running test'), SIMULATOR_BUSY_HINT)
+  assert.equal(
+    tecaFailureHint('Multiple devices matched the requested destination'),
+    SIMULATOR_BUSY_HINT
+  )
+  assert.equal(tecaFailureHint('error: timed out waiting for simulator lease'), SIMULATOR_BUSY_HINT)
+  assert.equal(
+    tecaFailureHint(
+      'An error was encountered processing the command. Failed to launch app',
+      'xcrun simctl launch booted com.example.app'
+    ),
+    SIMULATOR_BUSY_HINT
+  )
+  assert.equal(tecaFailureHint('Failed to launch headless chromium browser', 'npm test'), undefined)
+  assert.equal(tecaFailureHint('npm ERR! missing script: test', 'npm test'), undefined)
+  assert.equal(tecaFailureHint('error: cannot find value foo in scope', 'swift test'), undefined)
+  assert.equal(tecaFailureHint('fatal: not a git repository', 'git status'), undefined)
   assert.equal(tecaFailureHint('assertion failed: 1 !== 2'), undefined)
+  assert.match(TECA_SANDBOX_GUIDANCE, /teca-sim run -- <cmd>/)
+  assert.match(TECA_SANDBOX_GUIDANCE, /TECA_SIM_UDID/)
+  assert.match(TECA_SANDBOX_GUIDANCE, /teca-sim build -- <xcodebuild args>/)
 }
 
 const checkCliArgs = async (): Promise<void> => {

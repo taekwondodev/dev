@@ -93,8 +93,8 @@ const RESUME_READ_CHUNK_BYTES = 256 * 1024
 const CANNOT_INSPECT_SESSION = 'Cannot inspect that conversation before switching; nothing changed.'
 const NON_GIT_SWITCH_REFUSAL =
   'Quit and reopen dev inside that repository to resume a Git-repository conversation.'
-const TECA_SANDBOX_GUIDANCE =
-  'Shell commands (bash, work processes) run inside an air-gapped macOS VM (teca) with .git mounted read-only and network egress disabled by default. Do not run git writes (git add/commit/push), gh, or unallowlisted network commands in bash; ask the user to run them on the host via !<cmd> (or allowlist domains in .teca.toml).'
+export const TECA_SANDBOX_GUIDANCE =
+  'Shell commands (bash, work processes) run inside an air-gapped macOS VM (teca) with .git mounted read-only and network egress disabled by default. Do not run git writes (git add/commit/push), gh, or unallowlisted network commands in bash; ask the user to run them on the host via !<cmd> (or allowlist domains in .teca.toml). Use `teca-sim run -- <cmd>` for iOS Simulator runs (exports `TECA_SIM_UDID`; add `--shared` for concurrent tests) and `teca-sim build -- <xcodebuild args>` for cached Xcode builds.'
 
 export type RuntimeParts = {
   readonly api: PiApi
