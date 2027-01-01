@@ -1,4 +1,4 @@
-import type { BashToolOptions, Theme } from '@earendil-works/pi-coding-agent'
+import type { BashToolOptions } from '@earendil-works/pi-coding-agent'
 import type { PiApi } from './pi-runtime.ts'
 import type { TerminalModule } from './terminal-module.ts'
 
@@ -7,9 +7,11 @@ type BashExecute = BashDefinition['execute']
 type BashResult = Awaited<ReturnType<BashExecute>>
 type BashStructuredContent = BashResult['structuredContent']
 type BashRenderResult = NonNullable<BashDefinition['renderResult']>
-type RenderableComponent = ReturnType<BashRenderResult>
 
 export type BashSandboxHintKind = 'git-ro' | 'offline' | 'simulator' | 'toolchain'
+
+export const TECA_HINT_ENTRY = 'dev/teca-hint'
+export const USER_BASH_DONE_EVENT = 'dev/user-bash-done'
 
 export interface BashSandboxHint {
   readonly kind: BashSandboxHintKind
@@ -21,6 +23,7 @@ export interface BashSandboxHint {
 
 export interface DevBashToolOptions extends BashToolOptions {
   readonly classifyHint?: (output: string, command: string) => BashSandboxHint | undefined
+  readonly onHint?: (hint: BashSandboxHint) => void
   readonly terminalModule?: () =>
     | Pick<TerminalModule, 'truncateToWidth' | 'visibleWidth'>
     | undefined
@@ -57,38 +60,6 @@ const stripSandboxHintText = (text: string, hint: BashSandboxHint): string => {
     ? text.replace(hint.modelText, '')
     : text.replace(/^\[sandbox hint\] [^\n]*$/gm, '')
   return withoutHint.replace(/\n{3,}/g, '\n\n').trimEnd()
-}
-
-const fitHintLine = (
-  line: string,
-  plainLine: string,
-  width: number,
-  terminalModule: DevBashToolOptions['terminalModule']
-): string => {
-  if (width <= 0) return ''
-  const tui = terminalModule?.()
-  if (tui !== undefined) {
-    return tui.visibleWidth(line) <= width ? line : tui.truncateToWidth(line, width, '…')
-  }
-  if (plainLine.length <= width) return line
-  return width === 1 ? '…' : `${plainLine.slice(0, width - 1)}…`
-}
-
-const buildSandboxHintLines = (
-  hint: BashSandboxHint,
-  theme: Theme,
-  width: number,
-  terminalModule: DevBashToolOptions['terminalModule']
-): string[] => {
-  const plainHeader = `  [teca: ${hint.label}]  ${hint.summary}`
-  const styledHeader = `  ${theme.fg('warning', `[teca: ${hint.label}]`)}  ${theme.fg('dim', hint.summary)}`
-  const lines = [fitHintLine(styledHeader, plainHeader, width, terminalModule)]
-  if (hint.suggestedCommand !== undefined) {
-    const plainCommand = `  ${hint.suggestedCommand}`
-    const styledCommand = `  ${theme.fg('accent', hint.suggestedCommand)}`
-    lines.push(fitHintLine(styledCommand, plainCommand, width, terminalModule))
-  }
-  return lines
 }
 
 export const collapseCarriageReturns = (text: string): string => {
@@ -137,8 +108,7 @@ export const createDevBashToolDefinition = (
   options?: DevBashToolOptions
 ): BashDefinition => {
   const base = api.createBashToolDefinition(cwd, options)
-  const { classifyHint, terminalModule } = options ?? {}
-  const innerComponents = new WeakMap<object, RenderableComponent>()
+  const { classifyHint, onHint } = options ?? {}
 
   const execute: BashExecute = async (toolCallId, params, signal, onUpdate, ctx) => {
     try {
@@ -153,13 +123,14 @@ export const createDevBashToolDefinition = (
       const structured = collapseStructuredOutput(result.structuredContent)
       let sandboxHint: BashSandboxHint | undefined
       if (classifyHint !== undefined && typeof params.command === 'string') {
-        const combinedOutput = content
-          .flatMap(item => (item.type === 'text' ? [item.text] : []))
-          .join('\n')
         const isErrorResult =
           'isError' in result && (result as { readonly isError?: unknown }).isError === true
-        if (isErrorResult || combinedOutput.includes('[sandbox hint]')) {
+        if (isErrorResult) {
+          const combinedOutput = content
+            .flatMap(item => (item.type === 'text' ? [item.text] : []))
+            .join('\n')
           sandboxHint = classifyHint(combinedOutput, params.command)
+          if (sandboxHint !== undefined) onHint?.(sandboxHint)
         }
       }
       if (!contentChanged && !structured.changed && sandboxHint === undefined) return result
@@ -186,32 +157,18 @@ export const createDevBashToolDefinition = (
       ? undefined
       : (result, renderOptions, theme, context) => {
           const hint = readBashSandboxHint(result.details)
-          const lastInner =
-            context.lastComponent === undefined
-              ? undefined
-              : (innerComponents.get(context.lastComponent) ?? context.lastComponent)
-          const innerContext =
-            lastInner === context.lastComponent ? context : { ...context, lastComponent: lastInner }
           if (hint === undefined) {
-            return baseRenderResult(result, renderOptions, theme, innerContext)
+            return baseRenderResult(result, renderOptions, theme, context)
           }
           const strippedContent = result.content.map(item =>
             item.type === 'text' ? { ...item, text: stripSandboxHintText(item.text, hint) } : item
           )
-          const strippedResult = { ...result, content: strippedContent }
-          const inner = baseRenderResult(strippedResult, renderOptions, theme, innerContext)
-          const wrapper: RenderableComponent = {
-            render: (width: number) => [
-              ...inner.render(width),
-              '',
-              ...buildSandboxHintLines(hint, theme, width, terminalModule),
-            ],
-            invalidate: () => {
-              inner.invalidate()
-            },
-          }
-          innerComponents.set(wrapper, inner)
-          return wrapper
+          return baseRenderResult(
+            { ...result, content: strippedContent },
+            renderOptions,
+            theme,
+            context
+          )
         }
 
   return {

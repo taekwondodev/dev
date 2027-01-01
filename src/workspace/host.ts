@@ -11,6 +11,7 @@ import type {
   WriteOperations,
 } from '@earendil-works/pi-coding-agent'
 import type { BashQuietObserver } from '../core/bash-quiet.ts'
+import { USER_BASH_DONE_EVENT } from '../core/bash-tool.ts'
 import { errorText } from '../core/error-text.ts'
 import { resolveIdentityGit } from '../core/git-env.ts'
 import { PI_VIRTUAL_MODEL_API } from '../core/pi-internals.ts'
@@ -48,6 +49,8 @@ export {
   type WorkspaceHost,
   type WorkspaceHostOptions,
 } from './host/state.ts'
+
+export { USER_BASH_DONE_EVENT } from '../core/bash-tool.ts'
 
 const isAllowedWhileBlocked = (command: string): boolean =>
   command === '/quit' || command === '/exit'
@@ -87,6 +90,7 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     requestHandoff: handoff.requestHandoff,
     onUserBash: () => {
       options.sandbox?.invalidateDirtyPaths()
+      state.currentApi?.events.emit(USER_BASH_DONE_EVENT, undefined)
     },
   })
   const runtimeLifecycle = makeHostRuntime(state, {
@@ -210,6 +214,7 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
           requestSwitch: (nextHandoff, origin, source, context) =>
             handoff.requestHandoff(nextHandoff, origin, context, false, source),
           declinedSwitch: state.declinedSwitch,
+          ...(options.sandbox === undefined ? {} : { sandboxed: true }),
         })
       )
     },
@@ -222,6 +227,7 @@ export const NON_GIT_SESSION_GUIDANCE =
 export interface UnboundHostOptions {
   readonly authorityRoot?: string
   readonly dataHome?: string
+  readonly cwd?: string
   readonly canResumeSession?: (targetSessionFile: string) => Effect.Effect<string | undefined>
   readonly sandbox?: TecaSession
   readonly shellOperations?: BashOperations
@@ -256,6 +262,9 @@ export const makeUnboundHost = (options: UnboundHostOptions = {}): UnboundHost =
     options.dataHome === undefined ? undefined : canonicalDirOrResolved(options.dataHome)
   const { canResumeSession } = options
   let closed = false
+  let currentContext:
+    | { readonly hasUI: boolean; readonly ui: { notify(message: string, type: 'error'): void } }
+    | undefined
   let localShell
   if (options.shellOperations !== undefined) {
     localShell = { operations: options.shellOperations, setQuietObserver: () => undefined }
@@ -264,9 +273,15 @@ export const makeUnboundHost = (options: UnboundHostOptions = {}): UnboundHost =
   } else {
     localShell = makeTecaLocalQuietShell(options.sandbox)
   }
+  const unboundRoot = options.cwd ?? options.sandbox?.primaryWorkspace
   const nativeWrites = makeNativeWrites({
     runPromise: Effect.runPromise,
-    onError: () => undefined,
+    onError: message => {
+      if (currentContext?.hasUI) currentContext.ui.notify(message, 'error')
+    },
+    onWriteComplete: path => {
+      if (unboundRoot !== undefined) options.sandbox?.recordDirtyPath(unboundRoot, path)
+    },
   })
   const validate = Effect.suspend(() =>
     closed
@@ -341,9 +356,30 @@ export const makeUnboundHost = (options: UnboundHostOptions = {}): UnboundHost =
       return nativeWrites.settle
     }),
     extensionFactory(api) {
+      api.on('session_start', (_event, context) => {
+        currentContext = context
+      })
       api.on('tool_call', (event, context) => {
+        currentContext = context
         if (!isNativeWriteTool(event.toolName)) return undefined
         return Effect.runPromise(handleWriteCall(event.toolCallId, context.cwd, event.input))
+      })
+      let hostUserBashOps: BashOperations | undefined
+      api.on('user_bash', () => {
+        hostUserBashOps ??= makeLocalQuietShell().operations
+        const inner = hostUserBashOps
+        return {
+          operations: {
+            exec: async (command, cwd, execOptions) => {
+              try {
+                return await inner.exec(command, cwd, execOptions)
+              } finally {
+                options.sandbox?.invalidateDirtyPaths()
+                api.events.emit(USER_BASH_DONE_EVENT, undefined)
+              }
+            },
+          },
+        }
       })
       api.on('tool_execution_end', event => {
         if (!nativeWrites.has(event.toolCallId)) return undefined
@@ -361,7 +397,10 @@ export const makeUnboundHost = (options: UnboundHostOptions = {}): UnboundHost =
         if (context.hasUI) context.ui.notify(refusal, 'warning')
         return { cancel: true }
       })
-      api.on('session_shutdown', () => Effect.runPromise(nativeWrites.settle))
+      api.on('session_shutdown', () => {
+        currentContext = undefined
+        return Effect.runPromise(nativeWrites.settle)
+      })
     },
   }
 }

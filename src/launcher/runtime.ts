@@ -399,6 +399,7 @@ const run = Effect.fnUntraced(function* (
     unboundHost = makeUnboundHost({
       ...(authorityRoot === undefined ? {} : { authorityRoot }),
       dataHome,
+      cwd: effectiveCwd,
       ...(sandbox === undefined ? {} : { sandbox }),
       ...(refusedRootShell === undefined ? {} : { shellOperations: refusedRootShell }),
       canResumeSession: targetSessionFile =>
@@ -457,6 +458,9 @@ const run = Effect.fnUntraced(function* (
     ? { pending: undefined, due: false }
     : inspectUpdateCheck(dataHome, yield* Clock.currentTimeMillis, installationRoot)
   let updateUi: ExtensionUIContext | undefined
+  let sandboxMode: 'teca' | 'no-sandbox' | 'broad-root' = 'teca'
+  if (options.noSandbox) sandboxMode = 'no-sandbox'
+  else if (refusedBroadRoot) sandboxMode = 'broad-root'
   const hostParts =
     workspaceHost !== undefined && workspaceLifecycle !== undefined
       ? { workspaceHost, lifecycle: workspaceLifecycle }
@@ -466,11 +470,9 @@ const run = Effect.fnUntraced(function* (
             makeUnboundHost({
               ...(authorityRoot === undefined ? {} : { authorityRoot }),
               dataHome,
+              cwd: effectiveCwd,
               ...(sandbox === undefined ? {} : { sandbox }),
-              canResumeSession: targetSessionFile =>
-                checkNonGitResumeTarget(targetSessionFile, gitRoot).pipe(
-                  Effect.provideService(FileSystem.FileSystem, fs)
-                ),
+              ...(refusedRootShell === undefined ? {} : { shellOperations: refusedRootShell }),
             }),
           ...(authorityRoot === undefined ? {} : { authorityRoot }),
         }
@@ -487,7 +489,7 @@ const run = Effect.fnUntraced(function* (
       webRenderer,
       terminalModule,
       programStatus,
-      sandboxMode: options.noSandbox ? 'no-sandbox' : 'teca',
+      sandboxMode,
       ...(sandbox === undefined ? {} : { sandbox }),
       ...(refusedRootMessage === undefined ? {} : { processRefusal: refusedRootMessage }),
       onPrewarmUi: ui => {

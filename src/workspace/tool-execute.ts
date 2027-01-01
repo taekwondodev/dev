@@ -198,7 +198,10 @@ export const executeWorkspaceTool = async (
         value,
         model: {
           ...value,
-          note: 'This conversation already uses its own isolated worktree; run git switch here directly if you need another branch.',
+          note:
+            options.sandboxed === true
+              ? 'This conversation already uses its own isolated worktree; ask the user to run !git switch <branch> on the host if you need another branch.'
+              : 'This conversation already uses its own isolated worktree; run git switch here directly if you need another branch.',
         },
         terminate: false,
       }

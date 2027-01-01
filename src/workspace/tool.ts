@@ -112,6 +112,7 @@ export interface WorkspaceToolOptions {
   readonly declinedSwitch: (
     source: WorkspaceAttachment
   ) => Exclude<SwitchRequest, 'requested'> | undefined
+  readonly sandboxed?: boolean
 }
 
 export const WORKSPACE_TOOL_DESCRIPTION =

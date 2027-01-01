@@ -92,6 +92,10 @@ export interface Job {
   sandboxAbort?: AbortController
   sandboxRequestId?: number
   sandboxCloseLogs?: Effect.Effect<void>
+  sandboxAttachedWorktree?: string
+  daemon?: boolean
+  previewUrls?: string[]
+  probePreviewPorts?: () => Promise<void>
   executionReleased: boolean
   readonly workspace: WorkspaceGrant | undefined
   observedProcesses?: string
@@ -189,6 +193,13 @@ const worktreeReminder = (record: AttemptRecord) => {
 export const toView = (record: AttemptRecord): AttemptView => {
   const worktree = worktreeReminder(record)
   return worktree === undefined ? record : { ...record, worktree }
+}
+
+export const toJobView = (job: Job): AttemptView => {
+  const view = toView({ ...job.attempt.record })
+  return job.previewUrls !== undefined && job.previewUrls.length > 0
+    ? { ...view, previewUrls: [...job.previewUrls] }
+    : view
 }
 
 const viewOf = (record: AttemptRecord): AttemptView => toView(structuredClone(record))
@@ -499,7 +510,7 @@ export const makeControllerState = (deps: {
     const records: AttemptView[] = []
     for (const view of source) {
       const job = active.get(view.id)
-      records.push(job ? toView({ ...job.attempt.record }) : view)
+      records.push(job ? toJobView(job) : view)
     }
     records.sort((left, right) => {
       if (right.startedAt !== left.startedAt) return right.startedAt - left.startedAt

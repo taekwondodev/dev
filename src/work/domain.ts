@@ -274,7 +274,10 @@ export const decodeAttemptRecord: (value: unknown) => AttemptRecord = Schema.dec
 export const inProgress = (status: WorkStatus): status is 'running' | 'waiting' =>
   status === 'running' || status === 'waiting'
 
-export type AttemptView = Readonly<AttemptRecord> & { readonly worktree?: WorktreeReminder }
+export type AttemptView = Readonly<AttemptRecord> & {
+  readonly worktree?: WorktreeReminder
+  readonly previewUrls?: readonly string[]
+}
 
 export interface WorkSnapshot {
   readonly records: readonly AttemptView[]
@@ -350,6 +353,7 @@ export const AttemptSummarySchema = Schema.Struct({
   lockWarning: OptionalText,
   processObservation: OptionalText,
   recovery: OptionalText,
+  previewUrls: Schema.optionalKey(Schema.Array(Schema.String)),
 })
 export type AttemptSummary = typeof AttemptSummarySchema.Type
 

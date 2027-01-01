@@ -38,7 +38,7 @@ const READ_ONLY_GIT_HINT =
 const READ_ONLY_GIT_CHILD_HINT =
   '[sandbox hint] .git is read-only inside the VM sandbox. Stop and report this back to the parent conversation so the user can run it on the host.'
 export const OFFLINE_EGRESS_HINT =
-  '[sandbox hint] Network egress is disabled by default inside the VM sandbox. Use read_url for public web pages, docs, or APIs first; otherwise do not retry or run ! in bash — ask the user to run it on the host with !<cmd>, allowlist the domain in .teca.toml, or restart dev with --no-sandbox.'
+  '[sandbox hint] Network egress is disabled by default inside the VM sandbox. Use read_url for public web pages, docs, or APIs first; otherwise do not retry or pass a leading ! to bash — ask the user to run it on the host with !<cmd> or restart dev with --no-sandbox.'
 const OFFLINE_EGRESS_CHILD_HINT =
   '[sandbox hint] Network egress is disabled by default inside the VM sandbox. Use read_url for public web pages, docs, or APIs first; otherwise stop and report this back to the parent conversation so the user can run it on the host.'
 export const SIMULATOR_BUSY_HINT =
@@ -84,10 +84,12 @@ export const classifyTecaFailure = (
     (output.includes("Unable to create '") && output.includes('index.lock'))
   ) {
     const suggestedCommand = isChild ? undefined : hostBangCommand(command)
+    let summary = suggestedCommand === undefined ? 'run on host' : 'run on host:'
+    if (isChild) summary = 'report to parent for host run'
     return {
       kind: 'git-ro',
       label: '.git ro',
-      summary: isChild ? 'report to parent for host run' : 'run on host:',
+      summary,
       ...(suggestedCommand === undefined ? {} : { suggestedCommand }),
       modelText: isChild ? READ_ONLY_GIT_CHILD_HINT : READ_ONLY_GIT_HINT,
     }
@@ -101,10 +103,15 @@ export const classifyTecaFailure = (
     output.includes('Failed to connect')
   ) {
     const suggestedCommand = isChild ? undefined : hostBangCommand(command)
+    let summary =
+      suggestedCommand === undefined
+        ? 'try read_url, or run on host'
+        : 'try read_url, or run on host:'
+    if (isChild) summary = 'use read_url or report to parent'
     return {
       kind: 'offline',
       label: 'offline',
-      summary: isChild ? 'use read_url or report to parent' : 'try read_url, or run on host:',
+      summary,
       ...(suggestedCommand === undefined ? {} : { suggestedCommand }),
       modelText: isChild ? OFFLINE_EGRESS_CHILD_HINT : OFFLINE_EGRESS_HINT,
     }
@@ -119,7 +126,7 @@ export const classifyTecaFailure = (
     return {
       kind: 'simulator',
       label: 'sim busy',
-      summary: 'run under teca-sim:',
+      summary: suggestedCommand === undefined ? 'run under teca-sim' : 'run under teca-sim:',
       ...(suggestedCommand === undefined ? {} : { suggestedCommand }),
       modelText: SIMULATOR_BUSY_HINT,
     }

@@ -314,11 +314,20 @@ const commandsRow = (
   width: number,
   now: number
 ): string => {
-  const { running, quiet } = commands
+  const { running, quiet, previews } = commands
   const lead = `${running} ${running === 1 ? 'command' : 'commands'} running`
-  const row = theme.fg('muted', lead)
+  let row = theme.fg('muted', lead)
+  let usedWidth = plainWidth(tui, lead)
+  if (previews !== undefined && previews.length > 0) {
+    const urls = previews.flatMap(entry => entry.urls).map(oneLine)
+    if (urls.length > 0) {
+      const previewText = urls.join(', ')
+      row += theme.fg('dim', ' · ') + theme.fg('accent', previewText)
+      usedWidth += plainWidth(tui, ` · ${previewText}`)
+    }
+  }
   if (quiet.length === 0) return row
-  const prefixWidth = plainWidth(tui, `${lead} · quiet: `)
+  const prefixWidth = usedWidth + plainWidth(tui, ' · quiet: ')
   const items: QuietDisplayItem[] = quiet.map(command => {
     const label = oneLine(taskText(command.taskId))
     return command.status === undefined

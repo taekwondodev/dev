@@ -59,7 +59,7 @@ export const LeadWorkInputSchema = Schema.Struct({
   daemon: Schema.optionalKey(
     Schema.Boolean.annotate({
       description:
-        'For process: true for background servers/watchers expected to run until cancelled.',
+        'For process: true for background servers/watchers expected to run until cancelled (auto-exposes listening ports in the sandbox).',
     })
   ),
   cwd: text(

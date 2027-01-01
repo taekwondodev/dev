@@ -261,14 +261,7 @@ await claim(
           },
         },
       })
-      const blockedLines = blockedBashRow.render(80)
-      assert.equal(blockedLines[0], '')
-      const blockedJoined = blockedLines.join('\n')
-      assert.ok(blockedJoined.includes('[teca: .git ro]'))
-      assert.ok(blockedJoined.includes('run on host:'))
-      assert.ok(blockedJoined.includes('!git commit -m "fix"'))
-      assert.equal(blockedJoined.includes('[sandbox hint]'), false)
-      assert.equal(blockedBashRow.render(80), blockedLines)
+      assert.deepEqual(blockedBashRow.render(80), [])
 
       const noCmdBashRow = new FakeTool('bash', {
         details: {
@@ -280,9 +273,7 @@ await claim(
           },
         },
       })
-      const noCmdLines = noCmdBashRow.render(80)
-      assert.equal(noCmdLines.length, 2)
-      assert.ok((noCmdLines[1] ?? '').includes('[teca: no xcodebuild]'))
+      assert.deepEqual(noCmdBashRow.render(80), [])
 
       const idA = '11111111-1111-4111-8111-111111111111'
       const workRow = new FakeTool('work', {

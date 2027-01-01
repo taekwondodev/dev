@@ -127,7 +127,10 @@ export const makeBashQuietMonitor = (options: BashQuietMonitorOptions = {}): Bas
           { concurrency: 'unbounded' }
         )
         if (!active) return
-        const targets = quietMod.extractRedirectTargets(handle.command, handle.cwd)
+        const targets =
+          handle.sandboxed === true
+            ? []
+            : quietMod.extractRedirectTargets(handle.command, handle.cwd)
         const candidates = yield* Effect.forEach(
           targets,
           path => quietMod.statRegularFile(path).pipe(Effect.map(initial => ({ path, initial }))),
@@ -227,31 +230,34 @@ export const makeBashQuietMonitor = (options: BashQuietMonitorOptions = {}): Bas
                 livePaths === undefined
                   ? trackedPaths
                   : trackedPaths.filter(path => !livePaths.has(path))
-              const [stattedCandidates, stattedTracked] = yield* Effect.all(
-                [
-                  filteredCandidates.length === 0
-                    ? Effect.succeed([])
-                    : Effect.forEach(
-                        filteredCandidates,
-                        path =>
-                          quietMod
-                            .statRegularFile(path)
-                            .pipe(Effect.map(stamp => ({ path, stamp }))),
-                        { concurrency: 4 }
-                      ),
-                  filteredTracked.length === 0
-                    ? Effect.succeed([])
-                    : Effect.forEach(
-                        filteredTracked,
-                        path =>
-                          quietMod
-                            .statRegularFile(path)
-                            .pipe(Effect.map(stamp => ({ path, stamp }))),
-                        { concurrency: 4 }
-                      ),
-                ],
-                { concurrency: 'unbounded' }
-              )
+              const [stattedCandidates, stattedTracked] =
+                handle.sandboxed === true
+                  ? [[], []]
+                  : yield* Effect.all(
+                      [
+                        filteredCandidates.length === 0
+                          ? Effect.succeed([])
+                          : Effect.forEach(
+                              filteredCandidates,
+                              path =>
+                                quietMod
+                                  .statRegularFile(path)
+                                  .pipe(Effect.map(stamp => ({ path, stamp }))),
+                              { concurrency: 4 }
+                            ),
+                        filteredTracked.length === 0
+                          ? Effect.succeed([])
+                          : Effect.forEach(
+                              filteredTracked,
+                              path =>
+                                quietMod
+                                  .statRegularFile(path)
+                                  .pipe(Effect.map(stamp => ({ path, stamp }))),
+                              { concurrency: 4 }
+                            ),
+                      ],
+                      { concurrency: 'unbounded' }
+                    )
               const filesChanged = fileTracker.update({
                 liveFiles,
                 stattedCandidates,

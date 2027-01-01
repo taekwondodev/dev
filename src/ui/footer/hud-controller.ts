@@ -61,6 +61,7 @@ export interface HudController {
   onProviderResponse(): void
   onTurnEnd(event: unknown, ctx: ExtensionContext): void
   onAgentEnd(ctx: ExtensionContext): void
+  onUserBashDone(ctx: ExtensionContext): void
   toggle(ctx: ExtensionContext, tuiModule: TerminalModule): boolean
   requestRedraw(): boolean
 }
@@ -490,6 +491,9 @@ export const createHudController = (
     },
     onAgentEnd(ctx: ExtensionContext): void {
       if (active !== undefined) refreshRepo(ctx, 'agent_end')
+    },
+    onUserBashDone(ctx: ExtensionContext): void {
+      if (active !== undefined) refreshRepo(ctx, 'mutation')
     },
     toggle(ctx: ExtensionContext, tuiModule: TerminalModule): boolean {
       enabled = !enabled

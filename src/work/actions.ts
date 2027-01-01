@@ -82,6 +82,10 @@ export const summarize = (record: AttemptView): AttemptSummary =>
     lockWarning: record.gateReleaseWarning,
     processObservation: record.processObservation,
     recovery: record.recovery,
+    previewUrls:
+      record.previewUrls === undefined || record.previewUrls.length === 0
+        ? undefined
+        : [...record.previewUrls],
   })
 
 export const attemptError = (record: AttemptView): string | undefined =>

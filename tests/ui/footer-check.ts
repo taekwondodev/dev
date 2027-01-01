@@ -870,7 +870,7 @@ await claim(
       'dev/work-recovery',
       'dev/workspace-switch',
     ])
-    assert.deepEqual(registeredEntries, ['dev/workspace-refusal'])
+    assert.deepEqual(registeredEntries, ['dev/workspace-refusal', 'dev/teca-hint'])
     assert.deepEqual(commands, ['footer'])
 
     const hud = createHudController(fakePi, {

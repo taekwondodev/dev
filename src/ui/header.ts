@@ -66,7 +66,7 @@ const buildText = (
   version: string,
   tui: TerminalModule,
   profile: string | undefined,
-  sandboxMode: 'teca' | 'no-sandbox' | undefined
+  sandboxMode: 'teca' | 'no-sandbox' | 'broad-root' | undefined
 ): HeaderTextCache => {
   const dim = (value: string): string => theme.fg('dim', value)
   const muted = (value: string): string => theme.fg('muted', value)
@@ -75,6 +75,9 @@ const buildText = (
   if (sandboxMode === 'teca') {
     sandboxSuffix = dim(' · teca')
     sandboxWidth = 7
+  } else if (sandboxMode === 'broad-root') {
+    sandboxSuffix = dim(' · no vm')
+    sandboxWidth = 8
   } else if (sandboxMode === 'no-sandbox') {
     sandboxSuffix = dim(' · ') + theme.fg('warning', 'no sandbox')
     sandboxWidth = 13
@@ -92,7 +95,8 @@ const buildText = (
   const keybindings = tui.getKeybindings()
   const interrupt = formatMacKey(keybindings.getKeys('app.interrupt').join('/'))
   const clearExit = `${formatMacKey(keybindings.getKeys('app.clear').join('/'))}/${formatMacKey(keybindings.getKeys('app.exit').join('/'))}`
-  const bangHint = sandboxMode === 'teca' ? muted(' host · ') : muted(' bash · ')
+  const bangHint =
+    sandboxMode === 'teca' || sandboxMode === 'broad-root' ? muted(' host · ') : muted(' bash · ')
   const hints =
     dim(interrupt) +
     muted(' interrupt · ') +
@@ -130,7 +134,7 @@ const createHeaderComponent = (
   version: string,
   tui: TerminalModule,
   profile: string | undefined,
-  sandboxMode: 'teca' | 'no-sandbox' | undefined,
+  sandboxMode: 'teca' | 'no-sandbox' | 'broad-root' | undefined,
   loadLogo: () => LogoAsset
 ) => {
   let imageId: number | undefined
@@ -236,7 +240,7 @@ export interface HeaderExtensionOptions {
   readonly version: PiApi['VERSION']
   readonly terminalModule: () => TerminalModule | undefined
   readonly logoPath?: string
-  readonly sandboxMode?: 'teca' | 'no-sandbox'
+  readonly sandboxMode?: 'teca' | 'no-sandbox' | 'broad-root'
 }
 
 export const createHeaderExtension = (options: HeaderExtensionOptions) => {

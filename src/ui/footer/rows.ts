@@ -394,7 +394,11 @@ const resultLines = (
     rememberRun(inspection)
     if (id !== undefined) state.runId = id
     const meta: (readonly [string, string])[] = []
+    const previews = Array.isArray(inspection.previewUrls)
+      ? inspection.previewUrls.filter((item): item is string => typeof item === 'string')
+      : []
     for (const [label, value] of [
+      ['preview', previews.length > 0 ? previews.join(', ') : undefined],
       ['task', text(inspection.workflowTaskId)],
       ['worktree', isObject(inspection.worktree) ? text(inspection.worktree.path) : undefined],
       ['cwd', text(inspection.cwd)],

@@ -795,8 +795,23 @@ export const makeHostAdmission = Effect.fnUntraced(function* (
     }
   }
 
+  const wrapUserBashOps = (
+    inner: NonNullable<UserBashEventResult['operations']>
+  ): NonNullable<UserBashEventResult['operations']> => {
+    if (deps.onUserBash === undefined) return inner
+    const onDone = deps.onUserBash
+    return {
+      exec: async (command, cwd, options) => {
+        try {
+          return await inner.exec(command, cwd, options)
+        } finally {
+          onDone()
+        }
+      },
+    }
+  }
+
   const handleUserBash: HostAdmission['handleUserBash'] = (event, context) => {
-    deps.onUserBash?.()
     const execution = leadShellExecution(state.activeAttachment)
     return Effect.flatMap(
       authorization(context, 'write', event.cwd, 'user-bash', {
@@ -827,7 +842,9 @@ export const makeHostAdmission = Effect.fnUntraced(function* (
           })
         }
         if (scoped === undefined)
-          return Effect.succeed({ operations: (deps.userShell ?? deps.shell).operations })
+          return Effect.succeed({
+            operations: wrapUserBashOps((deps.userShell ?? deps.shell).operations),
+          })
         if (admitted.attachment !== state.activeAttachment)
           return settleRefusedOperation(
             admitted.attachment,
@@ -846,13 +863,15 @@ export const makeHostAdmission = Effect.fnUntraced(function* (
             })
           )
         return Effect.succeed({
-          operations: (deps.userShell ?? deps.shell).withAdmission(
-            {
-              attachment: admitted.attachment,
-              execution,
-              scoped: { kind: 'ready', grant: scoped },
-            },
-            settleRefusedOperation(admitted.attachment, scoped, context, 'user-bash', 'opaque')
+          operations: wrapUserBashOps(
+            (deps.userShell ?? deps.shell).withAdmission(
+              {
+                attachment: admitted.attachment,
+                execution,
+                scoped: { kind: 'ready', grant: scoped },
+              },
+              settleRefusedOperation(admitted.attachment, scoped, context, 'user-bash', 'opaque')
+            )
           ),
         })
       }

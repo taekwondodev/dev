@@ -20,7 +20,7 @@ export interface VisualExtensionsOptions {
   readonly terminalModule: () => TerminalModule | undefined
   readonly programStatus: LeadProgramStatus
   readonly logoPath?: string
-  readonly sandboxMode?: 'teca' | 'no-sandbox'
+  readonly sandboxMode?: 'teca' | 'no-sandbox' | 'broad-root'
 }
 
 export const UI_TITLE_EXTENSION = 'dev:ui-title'

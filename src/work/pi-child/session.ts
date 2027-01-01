@@ -301,7 +301,7 @@ function assignedSkills(request: ChildRequest, skills: readonly Pi.Skill[]): Pi.
 const TECA_CHILD_SANDBOX_GUIDANCE =
   'Shell commands run inside an air-gapped macOS VM (teca) with .git mounted read-only and network egress disabled by default. Use read_url for public web pages, docs, or APIs; report git write or network needs back to the parent conversation so the user can run them on the host.'
 const TECA_CHILD_IOS_SIMULATOR_GUIDANCE =
-  'Wrap iOS Simulator commands with `teca-sim run -- <cmd>` (exports `TECA_SIM_UDID`).'
+  'For iOS Simulator runs, wrap commands with `teca-sim run -- <cmd>` (exports `TECA_SIM_UDID`; add `--shared` for concurrent tests) and use `teca-sim build -- <xcodebuild args>` for cached Xcode builds.'
 
 export function childBrief(
   request: Pick<ChildRequest, 'access'>,
@@ -466,6 +466,9 @@ export const acquireSession = Effect.fn('acquireSession')(function* (
   const nativeWrites = makeNativeWrites({
     runPromise: Effect.runPromise,
     onError: message => logs?.writeStderr(`${message}\n`),
+    onWriteComplete: path => {
+      host?.sandbox?.recordDirtyPath(request.workspace?.cwd ?? request.cwd, path)
+    },
   })
   const resolveModelRuntime = () => {
     if (host?.createModelRuntime !== undefined) return host.createModelRuntime(loaded, request)

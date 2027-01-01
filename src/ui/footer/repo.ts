@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process'
+import { accessSync, constants as fsConstants } from 'node:fs'
 import { access, open, readdir, readFile } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { delimiter, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { inspectGitDirectory } from '../../core/git-discovery.ts'
 import { gitArguments, gitEnvironment, gitExecutable } from '../../core/git-env.ts'
@@ -34,7 +35,20 @@ const UNTRACKED_BYTES = 1024 * 1024
 const UNTRACKED_CONCURRENCY = 16
 const BINARY_PROBE = 8000
 const TIMEOUT_MS = 10_000
-export const GH_BINARY = '/opt/homebrew/bin/gh'
+const GH_FALLBACK_BINARY = '/opt/homebrew/bin/gh'
+const resolveGhBinary = (): string => {
+  const pathValue = process.env.PATH ?? ''
+  for (const dir of pathValue.split(delimiter)) {
+    if (dir === '') continue
+    const candidate = join(dir, 'gh')
+    try {
+      accessSync(candidate, fsConstants.X_OK)
+      return candidate
+    } catch {}
+  }
+  return GH_FALLBACK_BINARY
+}
+export const GH_BINARY = resolveGhBinary()
 const GITHUB_USER = 'taekwondodev'
 const GH_ENV: NodeJS.ProcessEnv = { ...process.env, GH_PROMPT_DISABLED: '1', NO_COLOR: '1' }
 

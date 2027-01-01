@@ -16,7 +16,7 @@ import type {
   ProjectTrustContext,
 } from '@earendil-works/pi-coding-agent'
 import { BASH_QUIET_ENTRY, BASH_QUIET_EVENT, makeBashQuietMonitor } from '../../core/bash-quiet.ts'
-import { createDevBashToolDefinition } from '../../core/bash-tool.ts'
+import { createDevBashToolDefinition, TECA_HINT_ENTRY } from '../../core/bash-tool.ts'
 import { createDevEditToolDefinition } from '../../core/edit-tool.ts'
 import { READ_EXTENSION } from '../../core/integrated-tools.ts'
 import { createDevReadExtension } from '../../core/read-tool.ts'
@@ -94,7 +94,9 @@ const CANNOT_INSPECT_SESSION = 'Cannot inspect that conversation before switchin
 const NON_GIT_SWITCH_REFUSAL =
   'Quit and reopen dev inside that repository to resume a Git-repository conversation.'
 export const TECA_SANDBOX_GUIDANCE =
-  'Shell commands (bash, work processes) run inside an air-gapped macOS VM (teca) with .git mounted read-only and network egress disabled by default. Use read_url for public web pages, docs, or APIs. Host-only paths (such as task artifacts) use read/edit/write and are not visible inside sandboxed bash. Do not run git writes (commit, push, checkout -b, tag), gh, or unallowlisted network commands in bash; ask the user to run them on the host via the ! shortcut (or allowlist domains in .teca.toml).'
+  'Shell commands (bash, work processes) run inside an air-gapped macOS VM (teca) with .git mounted read-only and network egress disabled by default. Use read_url for public web pages, docs, or APIs. Host-only paths (such as task artifacts) use read/edit/write and are not visible inside sandboxed bash. Do not run git writes (commit, push, checkout -b, tag), gh, or network commands in bash; ask the user to run them on the host via the ! shortcut.'
+export const BROAD_ROOT_NON_GIT_GUIDANCE =
+  'In this broad directory, bash and work processes are disabled; use read/edit/write/read_url, or ask the user to run !<cmd> on the host or reopen dev inside a project directory.'
 export const TECA_IOS_SIMULATOR_GUIDANCE =
   'For iOS Simulator runs, wrap commands with `teca-sim run -- <cmd>` (exports `TECA_SIM_UDID`; add `--shared` for concurrent tests) and use `teca-sim build -- <xcodebuild args>` for cached Xcode builds.'
 export const tecaSandboxGuidanceFor = (cwd: string): string =>
@@ -114,7 +116,7 @@ export type RuntimeParts = {
   readonly terminalModule: TerminalModuleSource
   readonly programStatus: LeadProgramStatus
   readonly sandbox?: TecaSession
-  readonly sandboxMode?: 'teca' | 'no-sandbox'
+  readonly sandboxMode?: 'teca' | 'no-sandbox' | 'broad-root'
   readonly processRefusal?: string
   readonly onUpdateUi?: (ui: ExtensionUIContext) => void
   readonly onPrewarmUi?: (ui: ExtensionUIContext) => void
@@ -632,7 +634,14 @@ const createRuntime = Effect.fnUntraced(function* (
     },
     { name: sessionModules.BACKGROUND_COMPACTION_EXTENSION, factory: compaction.factory },
     { name: 'dev:session-guard', factory: guard.factory },
-    { name: READ_EXTENSION, factory: createDevReadExtension(api, cwd) },
+    {
+      name: READ_EXTENSION,
+      factory: createDevReadExtension(
+        api,
+        cwd,
+        parts.sandbox === undefined ? undefined : { sandboxed: true }
+      ),
+    },
     { name: sessionModules.WORK_EXTENSION, factory: work.factory },
     bashQuietExtension,
     hostExtension,
@@ -685,6 +694,7 @@ const createRuntime = Effect.fnUntraced(function* (
     profile.guidance,
     ...(bound === undefined ? [sessionModules.NON_GIT_SESSION_GUIDANCE] : []),
     ...(parts.sandbox === undefined ? [] : [tecaSandboxGuidanceFor(cwd)]),
+    ...(parts.processRefusal === undefined ? [] : [BROAD_ROOT_NON_GIT_GUIDANCE]),
   ]
   const services = yield* fromPromise('Cannot create Pi session services', () =>
     api.createAgentSessionServices({
@@ -760,6 +770,11 @@ const createRuntime = Effect.fnUntraced(function* (
               : {
                   classifyHint: (output, command) =>
                     sessionModules.classifyTecaFailure(output, command, { role: 'lead' }),
+                  onHint: hint => {
+                    try {
+                      bashQuietApi?.appendEntry(TECA_HINT_ENTRY, hint)
+                    } catch {}
+                  },
                 }),
           })
         ),

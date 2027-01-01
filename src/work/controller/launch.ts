@@ -68,6 +68,24 @@ import {
 
 const decodeWorkspaceProcess = Schema.decodeEffect(WorkspaceProcessSchema)
 
+const ANSI_ESCAPE_RE = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;]*[A-Za-z]`, 'g')
+const LISTEN_BANNER_RE =
+  /\b(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\]):(\d{2,5})\b|(?:listening|ready|started|serving)\s+(?:on|at)\s+(?:port\s+)?:?(\d{2,5})\b/i
+const PREVIEW_FALLBACK_DELAYS_MS = [400, 1200, 3000] as const
+const BLOCKED_GUEST_PORT = 3128
+
+export const detectListenBannerPort = (text: string): number | undefined => {
+  const cleaned = text.replace(ANSI_ESCAPE_RE, '')
+  const match = LISTEN_BANNER_RE.exec(cleaned)
+  if (match === null) return undefined
+  const raw = match[1] ?? match[2]
+  if (raw === undefined) return undefined
+  const port = Number.parseInt(raw, 10)
+  if (!Number.isInteger(port) || port < 1 || port > 65535 || port === BLOCKED_GUEST_PORT)
+    return undefined
+  return port
+}
+
 const attachChildListeners = (job: Job, spawned: ChildProcess): void => {
   spawned.once('exit', (code, signal) => {
     Queue.offerUnsafe(job.events, { type: 'exit', code, signal })
@@ -192,7 +210,8 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
   const prepareQuietObservation = Effect.fnUntraced(function* (
     id: AttemptId,
     command: string,
-    cwd: string
+    cwd: string,
+    sandboxed = false
   ) {
     const [stdoutStamp, stderrStamp] = yield* Effect.all(
       [
@@ -204,6 +223,7 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
     const excludedKeys = new Set<string>()
     if (stdoutStamp !== undefined) excludedKeys.add(`${stdoutStamp.dev}:${stdoutStamp.ino}`)
     if (stderrStamp !== undefined) excludedKeys.add(`${stderrStamp.dev}:${stderrStamp.ino}`)
+    if (sandboxed) return { excludedKeys, candidates: [] as readonly StaticCandidate[] }
     const targets = extractRedirectTargets(command, cwd)
     const candidates: readonly StaticCandidate[] = yield* Effect.forEach(
       targets,
@@ -273,7 +293,10 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
       Effect.gen(function* () {
         if (!isAttemptActive(job.attempt)) return undefined
         const activity = activityTracker.snapshot()
-        const outputFiles = yield* readOutputFileTails(fileTracker.recentFiles())
+        const outputFiles =
+          job.sandboxAbort === undefined
+            ? yield* readOutputFileTails(fileTracker.recentFiles())
+            : []
         if (activity === undefined && outputFiles.length === 0) return undefined
         return {
           ...(activity === undefined ? {} : { activity }),
@@ -302,25 +325,30 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
             livePaths === undefined
               ? trackedPaths
               : trackedPaths.filter(path => !livePaths.has(path))
-          const [stattedCandidates, stattedTracked] = yield* Effect.all(
-            [
-              filteredCandidates.length === 0
-                ? Effect.succeed([])
-                : Effect.forEach(
-                    filteredCandidates,
-                    path => statRegularFile(path).pipe(Effect.map(stamp => ({ path, stamp }))),
-                    { concurrency: 4 }
-                  ),
-              filteredTracked.length === 0
-                ? Effect.succeed([])
-                : Effect.forEach(
-                    filteredTracked,
-                    path => statRegularFile(path).pipe(Effect.map(stamp => ({ path, stamp }))),
-                    { concurrency: 4 }
-                  ),
-            ],
-            { concurrency: 'unbounded' }
-          )
+          const [stattedCandidates, stattedTracked] =
+            job.sandboxAbort === undefined
+              ? yield* Effect.all(
+                  [
+                    filteredCandidates.length === 0
+                      ? Effect.succeed([])
+                      : Effect.forEach(
+                          filteredCandidates,
+                          path =>
+                            statRegularFile(path).pipe(Effect.map(stamp => ({ path, stamp }))),
+                          { concurrency: 4 }
+                        ),
+                    filteredTracked.length === 0
+                      ? Effect.succeed([])
+                      : Effect.forEach(
+                          filteredTracked,
+                          path =>
+                            statRegularFile(path).pipe(Effect.map(stamp => ({ path, stamp }))),
+                          { concurrency: 4 }
+                        ),
+                  ],
+                  { concurrency: 'unbounded' }
+                )
+              : [[], []]
           const filesChanged = fileTracker.update({
             liveFiles,
             stattedCandidates,
@@ -388,6 +416,11 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
       }
       if (job.sandboxCloseLogs !== undefined) {
         yield* job.sandboxCloseLogs.pipe(Effect.timeoutOption(Duration.millis(500)))
+      }
+      if (job.sandboxAttachedWorktree !== undefined && ctx.sandbox !== undefined) {
+        const target = job.sandboxAttachedWorktree
+        job.sandboxAttachedWorktree = undefined
+        void ctx.sandbox.detachWorktree(target).catch(() => {})
       }
       yield* Effect.ignore(
         ctx.settleUnrecordedLaunch(
@@ -585,6 +618,7 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
             try: () => sandbox.attachWorktree(attachTarget),
             catch: cause => new WorkError({ message: errorText(cause), cause }),
           })
+          job.sandboxAttachedWorktree = attachTarget
         }
         const openedLogs = yield* Effect.try({
           try: () =>
@@ -611,7 +645,7 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
         const quietPrep =
           request.daemon === true
             ? undefined
-            : yield* prepareQuietObservation(record.id, request.command, cwd)
+            : yield* prepareQuietObservation(record.id, request.command, cwd, true)
         yield* ctx.withPreparedPermit(
           owner.sessionId,
           generation,
@@ -620,10 +654,99 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
           record.id,
           Effect.gen(function* () {
             job.executionReleased = true
+            job.daemon = request.daemon === true
             let outputTail = ''
             const appendTail = (chunk: Buffer): void => {
               const next = outputTail + chunk.toString('utf8')
               outputTail = next.length <= 8 * 1024 ? next : next.slice(next.length - 8 * 1024)
+            }
+            const previewUrls: string[] = []
+            const exposedGuestPorts = new Set<number>()
+            const hintedPorts = new Set<number>()
+            let probeInFlight: Promise<void> | undefined
+            let probeQueued = false
+            let previewDisposed = false
+            const fallbackTimers: ReturnType<typeof setTimeout>[] = []
+            const clearFallbackTimers = (): void => {
+              for (const timer of fallbackTimers) clearTimeout(timer)
+              fallbackTimers.length = 0
+            }
+            const runPortDiscovery = async (): Promise<void> => {
+              const reqId = job.sandboxRequestId
+              if (previewDisposed || reqId === undefined || !isAttemptActive(job.attempt)) return
+              const caps = sandbox.capabilities()
+              if (!caps.includes('discover-ports/1') || !caps.includes('expose-port/1')) return
+              const discovered = await sandbox.discoverPorts({ execRequestIds: [reqId] })
+              if (previewDisposed || discovered === undefined || discovered.length === 0) return
+              let changed = false
+              for (const entry of discovered) {
+                const guestPort = entry.port
+                if (
+                  guestPort === BLOCKED_GUEST_PORT ||
+                  exposedGuestPorts.has(guestPort) ||
+                  previewDisposed
+                )
+                  continue
+                const exposed = await sandbox.exposePort({
+                  guestPort,
+                  hostPort: guestPort,
+                  fallbackEphemeral: true,
+                  execRequestId: reqId,
+                  bindToClient: true,
+                })
+                if (exposed === undefined) continue
+                exposedGuestPorts.add(guestPort)
+                if (!previewUrls.includes(exposed.url)) {
+                  previewUrls.push(exposed.url)
+                  changed = true
+                }
+              }
+              if (changed) {
+                job.previewUrls = [...previewUrls]
+                clearFallbackTimers()
+                ctx.onChange()
+              }
+            }
+            const isPreviewDisposed = (): boolean => previewDisposed
+            const probePreviewPorts = async (): Promise<void> => {
+              if (isPreviewDisposed() || job.daemon !== true) return
+              if (probeInFlight !== undefined) {
+                probeQueued = true
+                return probeInFlight
+              }
+              const loop = (async () => {
+                do {
+                  probeQueued = false
+                  await runPortDiscovery()
+                } while (probeQueued && !isPreviewDisposed())
+              })().finally(() => {
+                probeInFlight = undefined
+              })
+              probeInFlight = loop
+              return loop
+            }
+            const maybeHintPreviewPort = (chunk: Buffer): void => {
+              if (job.daemon !== true || previewDisposed) return
+              const port = detectListenBannerPort(chunk.toString('utf8'))
+              if (port === undefined || hintedPorts.has(port) || exposedGuestPorts.has(port)) return
+              hintedPorts.add(port)
+              void probePreviewPorts()
+            }
+            if (job.daemon === true) {
+              job.probePreviewPorts = probePreviewPorts
+              const onAbort = (): void => {
+                previewDisposed = true
+                clearFallbackTimers()
+              }
+              controller.signal.addEventListener('abort', onAbort, { once: true })
+              for (const delayMs of PREVIEW_FALLBACK_DELAYS_MS) {
+                const timer = setTimeout(() => {
+                  if (previewDisposed || previewUrls.length > 0) return
+                  void probePreviewPorts()
+                }, delayMs)
+                timer.unref?.()
+                fallbackTimers.push(timer)
+              }
             }
             yield* Effect.forkIn(ctx.scope)(
               Effect.tryPromise({
@@ -636,14 +759,17 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
                     {
                       onStdout: chunk => {
                         appendTail(chunk)
+                        maybeHintPreviewPort(chunk)
                         openedLogs.sink.writeStdout(chunk)
                       },
                       onStderr: chunk => {
                         appendTail(chunk)
+                        maybeHintPreviewPort(chunk)
                         openedLogs.sink.writeStderr(chunk)
                       },
                       onRequestId: id => {
                         job.sandboxRequestId = id
+                        if (hintedPorts.size > 0 && job.daemon === true) void probePreviewPorts()
                       },
                       signal: controller.signal,
                     }
@@ -652,6 +778,8 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
               }).pipe(
                 Effect.tap(result =>
                   Effect.sync(() => {
+                    previewDisposed = true
+                    clearFallbackTimers()
                     if (result.exitCode !== 0 && !result.cancelled && !result.timedOut) {
                       const hint = tecaFailureHint(outputTail, request.command)
                       if (hint !== undefined) openedLogs.sink.writeStderr(`\n${hint}\n`)
@@ -665,6 +793,8 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
                 ),
                 Effect.catchCause(cause =>
                   Effect.sync(() => {
+                    previewDisposed = true
+                    clearFallbackTimers()
                     Queue.offerUnsafe(job.events, {
                       type: 'error',
                       message: errorText(Cause.squash(cause)),

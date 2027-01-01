@@ -54,6 +54,7 @@ import {
   launchCancelledReason,
   makeControllerState,
   toFailure,
+  toJobView,
   toView,
   type Job,
   type ProcessEvent,
@@ -245,7 +246,34 @@ const buildWorkOwner = (
     }
   }
 
-  const snapshot: Effect.Effect<WorkSnapshot, WorkFailure> = ctx.loadSessionRecords.pipe(
+  const probeActiveDaemonPreviews = Effect.fnUntraced(function* (
+    onlyId?: AttemptId
+  ): Effect.fn.Return<void> {
+    const targets: Job[] = []
+    if (onlyId === undefined) {
+      for (const job of ctx.active.values()) {
+        if (job.daemon === true && job.probePreviewPorts !== undefined) targets.push(job)
+      }
+    } else {
+      const job = ctx.active.get(onlyId)
+      if (job !== undefined && job.daemon === true && job.probePreviewPorts !== undefined) {
+        targets.push(job)
+      }
+    }
+    if (targets.length === 0) return
+    yield* Effect.forEach(
+      targets,
+      job =>
+        Effect.tryPromise({
+          try: () => job.probePreviewPorts?.() ?? Promise.resolve(),
+          catch: () => undefined,
+        }).pipe(Effect.orElseSucceed(() => undefined)),
+      { concurrency: 'unbounded', discard: true }
+    )
+  })
+
+  const snapshot: Effect.Effect<WorkSnapshot, WorkFailure> = probeActiveDaemonPreviews().pipe(
+    Effect.andThen(ctx.loadSessionRecords),
     Effect.map(cached => ({
       records: ctx.projectRecords(cached.views.values()),
       unavailable: cached.unavailable,
@@ -574,8 +602,10 @@ const buildWorkOwner = (
         })
       }
     }
+    const activeJob = ctx.active.get(record.id)
+    const view = activeJob === undefined ? toView(record) : toJobView(activeJob)
     return {
-      ...toView(record),
+      ...view,
       logs,
     }
   }, Effect.mapError(toFailure))
@@ -583,6 +613,7 @@ const buildWorkOwner = (
   const inspect = Effect.fnUntraced(function* (
     id: AttemptId
   ): Effect.fn.Return<AttemptDescription, WorkFailure> {
+    yield* probeActiveDaemonPreviews(id)
     const record = yield* ctx.recordFor(id)
     return yield* inspectRecord(record)
   }, Effect.mapError(toFailure))

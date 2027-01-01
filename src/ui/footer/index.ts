@@ -1,4 +1,5 @@
-import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
+import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent'
+import { TECA_HINT_ENTRY, USER_BASH_DONE_EVENT } from '../../core/bash-tool.ts'
 import type { TerminalModule } from '../../core/terminal-module.ts'
 import { createHudController } from './hud-controller.ts'
 import { createListController } from './list-controller.ts'
@@ -11,6 +12,7 @@ import {
   workRenderers,
 } from './rows.ts'
 import { forgetSessions, onSessionRead } from './session.ts'
+import { createTecaHintEntryRenderer } from './teca-hint.ts'
 import {
   createHandoffRenderer,
   createRefusalEntryRenderer,
@@ -25,6 +27,8 @@ export const createFooterExtension =
     const hud = createHudController(pi)
     const list = createListController(pi)
     let unsubscribeSessionRead: (() => void) | undefined
+    let unsubscribeUserBashDone: (() => void) | undefined
+    let activeCtx: ExtensionContext | undefined
 
     pi.registerToolRenderer((toolName, next) => {
       const tui = terminalModule()
@@ -53,14 +57,23 @@ export const createFooterExtension =
       const tui = terminalModule()
       return tui === undefined ? undefined : createRefusalEntryRenderer(tui)(entry, options, theme)
     })
+    pi.registerEntryRenderer(TECA_HINT_ENTRY, (entry, options, theme) => {
+      const tui = terminalModule()
+      return tui === undefined ? undefined : createTecaHintEntryRenderer(tui)(entry, options, theme)
+    })
 
     pi.on('session_start', (_event, ctx) => {
       if (ctx.mode !== 'tui') return
       const tui = terminalModule()
       if (tui === undefined) return
+      activeCtx = ctx
       unsubscribeSessionRead?.()
       unsubscribeSessionRead = onSessionRead(() => {
         if (!list.requestRedraw()) hud.requestRedraw()
+      })
+      unsubscribeUserBashDone?.()
+      unsubscribeUserBashDone = pi.events.on(USER_BASH_DONE_EVENT, () => {
+        if (activeCtx !== undefined) hud.onUserBashDone(activeCtx)
       })
       list.start(ctx, tui)
       hud.start(ctx, tui)
@@ -69,6 +82,9 @@ export const createFooterExtension =
     pi.on('session_shutdown', () => {
       unsubscribeSessionRead?.()
       unsubscribeSessionRead = undefined
+      unsubscribeUserBashDone?.()
+      unsubscribeUserBashDone = undefined
+      activeCtx = undefined
       forgetRuns()
       forgetSessions()
       list.shutdown()

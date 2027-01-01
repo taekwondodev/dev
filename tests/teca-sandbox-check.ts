@@ -4,12 +4,20 @@ import { createServer, type Socket } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as Effect from 'effect/Effect'
-import { createDevBashToolDefinition } from '../src/core/bash-tool.ts'
+import {
+  createDevBashToolDefinition,
+  TECA_HINT_ENTRY,
+  type BashSandboxHint,
+} from '../src/core/bash-tool.ts'
+import { importPiModule, resolvePiPackage } from '../src/core/pi-runtime.ts'
+import { formatNumberedReadOutput } from '../src/core/read-tool.ts'
+import { createTecaHintEntryRenderer } from '../src/ui/footer/teca-hint.ts'
 import {
   BINARY_TAG_STDERR,
   BINARY_TAG_STDOUT,
   encodeBinaryFrame,
   encodeJsonFrame,
+  formatTecaFailure,
   hasAppleProjectMarkers,
   makeTecaSession,
   parseTecaDoctorJson,
@@ -23,10 +31,16 @@ import {
 import { withRecoveryHint } from '../src/launcher/codemode-output-limit.ts'
 import { isBroadNonGitRoot, parseArgs } from '../src/launcher/runtime/cli.ts'
 import {
+  BROAD_ROOT_NON_GIT_GUIDANCE,
   TECA_IOS_SIMULATOR_GUIDANCE,
   TECA_SANDBOX_GUIDANCE,
   tecaSandboxGuidanceFor,
 } from '../src/launcher/runtime/session-factory.ts'
+import { createWorkOwner } from '../src/work/controller.ts'
+import { detectListenBannerPort } from '../src/work/controller/launch.ts'
+import { workResultText } from '../src/work/model-text.ts'
+import { summarize } from '../src/work/actions.ts'
+import { LeadWorkInputSchema } from '../src/work/tool-schema.ts'
 import type {
   WorkspaceAttachment,
   WorkspaceExecutionFact,
@@ -41,6 +55,9 @@ import {
   tecaFailureHint,
 } from '../src/workspace/teca-shell.ts'
 import { makeBashQuietMonitor } from '../src/core/bash-quiet.ts'
+import { holdsFor, waitUntil } from './wait.ts'
+
+const noDiscoveredPorts = (): readonly { port: number; command: string }[] => []
 
 const checkFraming = (): void => {
   const decoder = new TecaFrameDecoder()
@@ -324,8 +341,12 @@ const checkBashToolSandboxHint = async (): Promise<void> => {
     }),
   }
 
+  const emittedHints: BashSandboxHint[] = []
   const tool = createDevBashToolDefinition(fakeApi as never, '/repo', {
     classifyHint: (output, command) => classifyTecaFailure(output, command, { role: 'lead' }),
+    onHint: emitted => {
+      emittedHints.push(emitted)
+    },
   })
   const result = await tool.execute(
     'call-1',
@@ -339,6 +360,17 @@ const checkBashToolSandboxHint = async (): Promise<void> => {
     .join('\n')
   assert.ok(modelContent.includes('[sandbox hint]'))
   assert.deepEqual(result.details, { existing: 'kept', sandboxHint: hint })
+  assert.deepEqual(emittedHints, [hint])
+
+  await tool.execute(
+    'call-2',
+    { command: 'git push origin main' },
+    undefined,
+    undefined,
+    {} as never
+  )
+  assert.equal(emittedHints.length, 2)
+  assert.equal(emittedHints[1]?.suggestedCommand, '!git push origin main')
 
   const theme = {
     fg: (_color: string, value: string) => value,
@@ -352,18 +384,47 @@ const checkBashToolSandboxHint = async (): Promise<void> => {
   )
   const rendered = component.render(80).join('\n')
   assert.equal(rendered.includes('[sandbox hint]'), false)
-  assert.ok(rendered.includes('[teca: .git ro]  run on host:'))
-  assert.ok(rendered.includes('  !git commit -m "fix"'))
+  assert.equal(rendered.includes('[teca: .git ro]'), false)
   assert.ok(rendered.includes('Command exited with code 128'))
 
-  tool.renderResult(
-    result as never,
-    { expanded: false, isPartial: false } as never,
-    theme as never,
-    { lastComponent: component } as never
+  const { root: piRoot } = await Effect.runPromise(resolvePiPackage)
+  const { Text } = await importPiModule<{
+    readonly Text: new (
+      text: string,
+      padX: number,
+      padY: number
+    ) => { render(width: number): string[]; invalidate(): void }
+  }>(join(piRoot, '..', 'pi-tui', 'dist', 'index.js'))
+  const entryRenderer = createTecaHintEntryRenderer({ Text } as never)
+  const entryComp = entryRenderer(
+    {
+      type: 'custom',
+      customType: TECA_HINT_ENTRY,
+      data: hint,
+      id: 'e1',
+      parentId: null,
+      timestamp: new Date().toISOString(),
+    },
+    { expanded: false, keyText: k => k, keyHint: k => k },
+    theme as never
   )
-  assert.notEqual(seenInnerLastComponents[1], component)
-  assert.ok(seenInnerLastComponents[1] !== undefined)
+  assert.ok(entryComp !== undefined)
+  const wideEntry = entryComp.render(80).join('\n')
+  assert.ok(wideEntry.includes('[teca: .git ro]  run on host:'))
+  assert.ok(wideEntry.includes('  !git commit -m "fix"'))
+  const narrowEntry = entryComp.render(22)
+  assert.ok(narrowEntry.length > 2)
+  assert.equal(narrowEntry.join('\n').includes('…'), false)
+  assert.ok(narrowEntry.join('\n').includes('[teca: .git ro]'))
+  assert.ok(narrowEntry.join('\n').includes('commit'))
+
+  const multilineHint = classifyTecaFailure(
+    "fatal: Unable to create '/repo/.git/index.lock': Read-only file system",
+    'git add .\ngit commit -m "fix"',
+    { role: 'lead' }
+  )
+  assert.equal(multilineHint?.suggestedCommand, undefined)
+  assert.equal(multilineHint?.summary.endsWith(':'), false)
 
   const okApi = {
     createBashToolDefinition: () => ({
@@ -372,22 +433,32 @@ const checkBashToolSandboxHint = async (): Promise<void> => {
       description: 'bash',
       parameters: {} as never,
       execute: async () => ({
-        content: [{ type: 'text' as const, text: 'src/teca-shell.ts: Could not resolve host' }],
+        content: [
+          {
+            type: 'text' as const,
+            text: 'src/teca-shell.ts: [sandbox hint] .git is read-only\nCould not resolve host',
+          },
+        ],
         details: { existing: 'ok' },
       }),
     }),
   }
+  const okHints: BashSandboxHint[] = []
   const okTool = createDevBashToolDefinition(okApi as never, '/repo', {
     classifyHint: (output, command) => classifyTecaFailure(output, command, { role: 'lead' }),
+    onHint: emitted => {
+      okHints.push(emitted)
+    },
   })
   const okResult = await okTool.execute(
     'call-ok',
-    { command: 'grep "Could not resolve host" src/teca-shell.ts' },
+    { command: 'grep "[sandbox hint]" src/teca-shell.ts' },
     undefined,
     undefined,
     {} as never
   )
   assert.deepEqual(okResult.details, { existing: 'ok' })
+  assert.deepEqual(okHints, [])
 }
 
 const checkStructuredErrors = (): void => {
@@ -425,20 +496,75 @@ const checkStructuredErrors = (): void => {
   assert.equal(busy?.recoverable, false)
 
   assert.equal(parseTecaUpErrorJson('plain stdout', 'plain stderr'), undefined)
+
+  const buildRunning = parseTecaUpErrorJson(
+    '',
+    JSON.stringify({
+      error: {
+        code: 'build_running',
+        message: 'A build is already running.',
+        recovery: 'Wait for it to finish.',
+      },
+    })
+  )
+  assert.equal(buildRunning?.code, 'build_running')
+  const buildErr = formatTecaFailure('A build is already running.', 'Wait for it to finish.', {
+    code: 'build_running',
+  })
+  assert.equal(buildErr.message.includes('..'), false)
+  assert.equal(buildErr.message.includes('--no-sandbox'), false)
+  const dedupErr = formatTecaFailure('Image missing. Run teca setup.', 'Run teca setup.', {
+    code: 'missing_image',
+  })
+  assert.equal(dedupErr.message.match(/Run teca setup/g)?.length, 1)
+  assert.equal(dedupErr.message.includes('..'), false)
 }
 
 const checkBroadNonGitRoots = (): void => {
   const home = homedir()
   assert.equal(isBroadNonGitRoot('/'), true)
   assert.equal(isBroadNonGitRoot(home), true)
+  assert.equal(isBroadNonGitRoot('/System/Volumes/Data/Users'), true)
+  assert.equal(isBroadNonGitRoot('/system/volumes/data/Users'), true)
+  assert.equal(isBroadNonGitRoot(`/system/volumes/data${home}/.ssh`), true)
+  assert.equal(isBroadNonGitRoot('/etc'), true)
+  assert.equal(isBroadNonGitRoot('/private/etc'), true)
+  assert.equal(isBroadNonGitRoot('/opt'), true)
   assert.equal(isBroadNonGitRoot(join(home, 'Library')), true)
   assert.equal(isBroadNonGitRoot(join(home, 'Library', 'Keychains')), true)
   assert.equal(isBroadNonGitRoot(join(home, '.ssh')), true)
   assert.equal(isBroadNonGitRoot(join(home, '.ssh', 'sockets')), true)
   assert.equal(isBroadNonGitRoot(join(home, '.teca')), true)
   assert.equal(isBroadNonGitRoot(join(home, '.teca', 'sessions')), true)
+  assert.equal(isBroadNonGitRoot(join(home, '.config')), true)
   assert.equal(isBroadNonGitRoot('/tmp/some-project'), false)
+  assert.equal(isBroadNonGitRoot('/private/tmp/some-project'), false)
   assert.equal(isBroadNonGitRoot(join(home, 'Desktop', 'proj')), false)
+
+  const prevTecaHome = process.env.TECA_HOME
+  try {
+    process.env.TECA_HOME = '/tmp/custom-teca-home'
+    assert.equal(isBroadNonGitRoot('/tmp/custom-teca-home'), true)
+    assert.equal(isBroadNonGitRoot('/tmp/custom-teca-home/vms'), true)
+    assert.equal(isBroadNonGitRoot('/tmp'), true)
+  } finally {
+    if (prevTecaHome === undefined) delete process.env.TECA_HOME
+    else process.env.TECA_HOME = prevTecaHome
+  }
+
+  assert.equal(TECA_SANDBOX_GUIDANCE.includes('.teca.toml'), false)
+  assert.equal(OFFLINE_EGRESS_HINT.includes('.teca.toml'), false)
+  assert.match(BROAD_ROOT_NON_GIT_GUIDANCE, /bash and work processes are disabled/)
+  const hugeSingleLine = 'x'.repeat(80_000)
+  const sandboxReadHint = formatNumberedReadOutput(
+    hugeSingleLine,
+    '/tmp/big.json',
+    1,
+    undefined,
+    true
+  )
+  assert.equal(sandboxReadHint.includes('Use bash:'), false)
+  assert.match(sandboxReadHint, /host temp files are not visible inside sandboxed bash/)
 }
 
 const checkCodemodeHint = (): void => {
@@ -1027,6 +1153,367 @@ const checkProtocolAndSecurity = async (dir: string): Promise<void> => {
   }
 }
 
+const checkOptionD3PreviewDiscovery = async (dir: string): Promise<void> => {
+  assert.deepEqual(Object.keys(LeadWorkInputSchema.fields).toSorted(), [
+    'access',
+    'action',
+    'command',
+    'continueId',
+    'cwd',
+    'daemon',
+    'effort',
+    'id',
+    'model',
+    'offset',
+    'prompt',
+    'skill',
+    'stream',
+    'taskId',
+  ])
+
+  assert.equal(detectListenBannerPort('\x1b[32m➜\x1b[0m  Local:   http://localhost:5173/'), 5173)
+  assert.equal(detectListenBannerPort('Listening on 0.0.0.0:4000'), 4000)
+  assert.equal(detectListenBannerPort('ready on port 3000'), 3000)
+  assert.equal(detectListenBannerPort('proxy http://127.0.0.1:3128'), undefined)
+  assert.equal(detectListenBannerPort('all 42 tests passed'), undefined)
+
+  interface PendingExec {
+    readonly reqId: number
+    readonly socket: Socket
+    readonly command: string
+    readonly finish: (exitCode?: number) => void
+  }
+  const activeExecs = new Map<number, PendingExec>()
+  const discoverCalls: { readonly atMs: number; readonly params: Record<string, unknown> }[] = []
+  const exposeCalls: { readonly atMs: number; readonly params: Record<string, unknown> }[] = []
+  let portsByCommand: (command: string) => readonly { port: number; command: string }[] =
+    noDiscoveredPorts
+  let onExposeEvent: ((port: number, atMs: number) => void) | undefined
+
+  const d3Sock = join(dir, 'teca-d3-preview.sock')
+  const server = createServer(socket => {
+    const decoder = new TecaFrameDecoder()
+    socket.on('data', (chunk: Buffer | string) => {
+      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      for (const frame of decoder.push(bytes)) {
+        if (frame.kind !== 'json') continue
+        const msg = frame.value as {
+          readonly id?: number
+          readonly method: string
+          readonly params?: Record<string, unknown>
+        }
+        if (msg.method === 'exec.cancel' && typeof msg.params?.requestId === 'number') {
+          activeExecs.get(msg.params.requestId)?.finish(143)
+          continue
+        }
+        if (msg.method === 'exec' && msg.id !== undefined) {
+          const reqId = msg.id
+          const argv = (msg.params?.argv as readonly string[] | undefined) ?? []
+          const command = argv[2] ?? ''
+          let done = false
+          const finish = (exitCode = 0) => {
+            if (done) return
+            done = true
+            activeExecs.delete(reqId)
+            if (!socket.destroyed) {
+              socket.write(
+                encodeJsonFrame({
+                  jsonrpc: '2.0',
+                  id: reqId,
+                  result: { exitCode, durationMs: 5, timedOut: false, cancelled: exitCode === 143 },
+                })
+              )
+            }
+          }
+          activeExecs.set(reqId, { reqId, socket, command, finish })
+          if (command === 'LOUD_VITE') {
+            setTimeout(() => {
+              if (!done && !socket.destroyed) {
+                socket.write(
+                  encodeBinaryFrame(
+                    BINARY_TAG_STDOUT,
+                    reqId,
+                    Buffer.from('  \x1b[32m➜\x1b[0m  Local:   http://localhost:5173/\n')
+                  )
+                )
+              }
+            }, 10)
+          } else if (command === 'FALSE_BANNER') {
+            setTimeout(() => {
+              if (!done && !socket.destroyed) {
+                socket.write(
+                  encodeBinaryFrame(
+                    BINARY_TAG_STDOUT,
+                    reqId,
+                    Buffer.from('check http://localhost:9999 for docs\n')
+                  )
+                )
+              }
+            }, 10)
+          } else if (command === 'NON_DAEMON_TEST') {
+            setTimeout(() => {
+              if (!done && !socket.destroyed) {
+                socket.write(
+                  encodeBinaryFrame(
+                    BINARY_TAG_STDOUT,
+                    reqId,
+                    Buffer.from('Listening on http://localhost:5173/\n')
+                  )
+                )
+              }
+              finish(0)
+            }, 10)
+          }
+        } else if (msg.method === 'session.discoverPorts' && msg.id !== undefined) {
+          const params = msg.params ?? {}
+          discoverCalls.push({ atMs: performance.now(), params })
+          const reqIds = Array.isArray(params.execRequestIds)
+            ? (params.execRequestIds as number[])
+            : []
+          const ports: { port: number; command: string; execRequestId: number }[] = []
+          for (const rid of reqIds) {
+            const exec = activeExecs.get(rid)
+            if (exec === undefined) continue
+            for (const entry of portsByCommand(exec.command)) {
+              ports.push({ port: entry.port, command: entry.command, execRequestId: rid })
+            }
+          }
+          socket.write(
+            encodeJsonFrame({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { ports },
+            })
+          )
+        } else if (msg.method === 'session.exposePort' && msg.id !== undefined) {
+          const params = msg.params ?? {}
+          const now = performance.now()
+          exposeCalls.push({ atMs: now, params })
+          const guestPort = Number(params.guestPort ?? 0)
+          onExposeEvent?.(guestPort, now)
+          socket.write(
+            encodeJsonFrame({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                guestPort,
+                hostPort: guestPort,
+                url: `http://127.0.0.1:${guestPort}`,
+                execRequestId: params.execRequestId,
+                bindToClient: params.bindToClient,
+              },
+            })
+          )
+        } else if (msg.method === 'session.attachWorktree' && msg.id !== undefined) {
+          const ws = String(msg.params?.workspace ?? '')
+          socket.write(
+            encodeJsonFrame({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                workspace: ws,
+                guestPath: ws,
+                isPrimary: true,
+                durationMs: 0.2,
+              },
+            })
+          )
+        } else if (msg.method === 'session.detachWorktree' && msg.id !== undefined) {
+          const ws = String(msg.params?.workspace ?? '')
+          socket.write(
+            encodeJsonFrame({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { workspace: ws, detached: true },
+            })
+          )
+        } else if (msg.method === 'exec.inspect' && msg.id !== undefined) {
+          socket.write(
+            encodeJsonFrame({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { alive: false, processes: [], outputFiles: [] },
+            })
+          )
+        }
+      }
+    })
+  })
+  await new Promise<void>(resolveListen => {
+    server.listen(d3Sock, resolveListen)
+  })
+
+  const dataHome = join(dir, 'd3-work-data')
+  const workspace = join(dir, 'd3-ws')
+  mkdirSync(dataHome, { recursive: true })
+  mkdirSync(workspace, { recursive: true })
+  const session = makeTecaSession({
+    workspace,
+    resolveBin: () => '/usr/bin/true',
+    runUp: async () => ({
+      session: 'd3-test',
+      socketPath: d3Sock,
+      workspace,
+      guestWorkspace: workspace,
+      image: 'golden',
+      memoryGB: 4,
+      cpuCount: 4,
+      pid: 123,
+      outcome: 'created',
+      idleTimeoutSeconds: 300,
+      boundWorktrees: 1,
+      protocolVersion: TECA_PROTOCOL_VERSION,
+      capabilities: ['bin-stream/1', 'exec-inspect/1', 'discover-ports/1', 'expose-port/1'],
+    }),
+  })
+  const controller = await Effect.runPromise(
+    createWorkOwner({
+      dataHome,
+      cwd: workspace,
+      sessionId: 'd3-session',
+      profile: 'default',
+      workspace: { kind: 'unbound', authorityRoot: join(dir, 'd3-auth') },
+      sandbox: session,
+    })
+  )
+
+  try {
+    portsByCommand = cmd => (cmd === 'LOUD_VITE' ? [{ port: 5173, command: 'node' }] : [])
+    const loudStart = performance.now()
+    let loudExposeAt = 0
+    const loudExposed = new Promise<void>(resolveExposed => {
+      onExposeEvent = (port, atMs) => {
+        if (port === 5173) {
+          loudExposeAt = atMs
+          resolveExposed()
+        }
+      }
+    })
+    const loudRun = await Effect.runPromise(
+      controller.owner.startProcess({
+        taskId: 'vite-dev',
+        command: 'LOUD_VITE',
+        daemon: true,
+      })
+    )
+    await loudExposed
+    const loudLatencyMs = loudExposeAt - loudStart
+    assert.ok(
+      loudLatencyMs < 350,
+      `Expected immediate loud exposure (<350ms), got ${loudLatencyMs.toFixed(1)}ms`
+    )
+    assert.equal(exposeCalls.length, 1)
+    assert.equal(exposeCalls[0]?.params.guestPort, 5173)
+    assert.equal(exposeCalls[0]?.params.hostPort, 5173)
+    assert.equal(exposeCalls[0]?.params.fallbackEphemeral, true)
+    assert.equal(exposeCalls[0]?.params.bindToClient, true)
+    assert.equal(typeof exposeCalls[0]?.params.execRequestId, 'number')
+    const loudInspected = await Effect.runPromise(controller.owner.inspect(loudRun.id))
+    assert.deepEqual(loudInspected.previewUrls, ['http://127.0.0.1:5173'])
+    const loudText = workResultText({
+      kind: 'inspection',
+      inspection: {
+        run: summarize(loudInspected),
+        logs: [],
+        record: {},
+      },
+    })
+    assert.match(loudText, /http:\/\/127\.0\.0\.1:5173/)
+    await Effect.runPromise(controller.owner.cancel(loudRun.id))
+
+    discoverCalls.length = 0
+    exposeCalls.length = 0
+    portsByCommand = cmd => (cmd === 'SILENT_4000' ? [{ port: 4000, command: 'node' }] : [])
+    const silentStart = performance.now()
+    let silentExposeAt = 0
+    const silentExposed = new Promise<void>(resolveExposed => {
+      onExposeEvent = (port, atMs) => {
+        if (port === 4000) {
+          silentExposeAt = atMs
+          resolveExposed()
+        }
+      }
+    })
+    const silentRun = await Effect.runPromise(
+      controller.owner.startProcess({
+        taskId: 'silent-api',
+        command: 'SILENT_4000',
+        daemon: true,
+      })
+    )
+    await silentExposed
+    const silentLatencyMs = silentExposeAt - silentStart
+    assert.ok(
+      silentLatencyMs >= 350 && silentLatencyMs < 1200,
+      `Expected fallback discovery (~400ms), got ${silentLatencyMs.toFixed(1)}ms`
+    )
+    const silentInspected = await Effect.runPromise(controller.owner.inspect(silentRun.id))
+    assert.deepEqual(silentInspected.previewUrls, ['http://127.0.0.1:4000'])
+    await Effect.runPromise(controller.owner.cancel(silentRun.id))
+
+    discoverCalls.length = 0
+    exposeCalls.length = 0
+    onExposeEvent = undefined
+    portsByCommand = () => []
+    const falseRun = await Effect.runPromise(
+      controller.owner.startProcess({
+        taskId: 'false-banner',
+        command: 'FALSE_BANNER',
+        daemon: true,
+      })
+    )
+    await waitUntil(
+      'false banner discoverPorts',
+      () => discoverCalls.length,
+      count => count >= 1,
+      { attempts: 40, intervalMs: 25 }
+    )
+    const falseInspected = await Effect.runPromise(controller.owner.inspect(falseRun.id))
+    assert.ok(discoverCalls.length >= 1, 'False banner should still verify via discoverPorts')
+    assert.equal(exposeCalls.length, 0, 'False banner must expose ZERO ports')
+    assert.equal(falseInspected.previewUrls, undefined)
+    await Effect.runPromise(controller.owner.cancel(falseRun.id))
+
+    discoverCalls.length = 0
+    exposeCalls.length = 0
+    portsByCommand = () => [{ port: 5173, command: 'node' }]
+    const nonDaemonRun = await Effect.runPromise(
+      controller.owner.startProcess({
+        taskId: 'non-daemon',
+        command: 'NON_DAEMON_TEST',
+      })
+    )
+    await holdsFor(
+      'non-daemon emits zero port RPCs',
+      100,
+      () => discoverCalls.length === 0 && exposeCalls.length === 0
+    )
+    await Effect.runPromise(controller.owner.inspect(nonDaemonRun.id))
+    assert.equal(discoverCalls.length, 0, 'Non-daemon process must do ZERO discoverPorts calls')
+    assert.equal(exposeCalls.length, 0, 'Non-daemon process must do ZERO exposePort calls')
+
+    const preAborted = new AbortController()
+    preAborted.abort()
+    const cancelledRes = await session.exec(
+      { argv: ['/bin/bash', '-c', 'echo should-not-run'], cwd: workspace },
+      { signal: preAborted.signal }
+    )
+    assert.equal(cancelledRes.cancelled, true)
+
+    console.log(
+      `D3 preview metrics: loud=${loudLatencyMs.toFixed(1)}ms silent=${silentLatencyMs.toFixed(1)}ms falseBannerExpose=0 nonDaemonDiscover=0`
+    )
+  } finally {
+    await Effect.runPromise(controller.dispose())
+    await session.close()
+    await new Promise<void>(resolveClose => {
+      server.close(() => {
+        resolveClose()
+      })
+    })
+  }
+}
+
 const sandboxDir = mkdtempSync(join(tmpdir(), 'dev-teca-test-'))
 try {
   checkFraming()
@@ -1041,6 +1528,7 @@ try {
   await checkCliArgs()
   await checkSessionAndShell(sandboxDir)
   await checkProtocolAndSecurity(sandboxDir)
+  await checkOptionD3PreviewDiscovery(sandboxDir)
   console.log('teca sandbox checks passed')
 } finally {
   rmSync(sandboxDir, { recursive: true, force: true })

@@ -43,12 +43,20 @@ export const QuietCommandViewSchema = Schema.Struct({
 })
 export type QuietCommandView = typeof QuietCommandViewSchema.Type
 
+export const PreviewCommandViewSchema = Schema.Struct({
+  id: AttemptId,
+  taskId: Schema.String,
+  urls: Schema.Array(Schema.String),
+})
+export type PreviewCommandView = typeof PreviewCommandViewSchema.Type
+
 export const WorkViewSchema = Schema.Struct({
   sessionId: Schema.String,
   children: Schema.Array(WorkChildViewSchema),
   commands: Schema.Struct({
     running: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
     quiet: Schema.Array(QuietCommandViewSchema),
+    previews: Schema.optionalKey(Schema.Array(PreviewCommandViewSchema)),
   }),
   blocks: Schema.Struct({
     agentsBlocked: Schema.Boolean,
@@ -111,6 +119,17 @@ export const workView = ({
     .toSorted(byStart)
     .map(record => childView(record, live.get(record.id)))
   const commands = snapshot.records.filter(record => record.kind === 'process' && isActive(record))
+  const previews = commands.toSorted(byStart).flatMap(record =>
+    record.previewUrls !== undefined && record.previewUrls.length > 0
+      ? [
+          {
+            id: record.id,
+            taskId: record.owner.taskId,
+            urls: [...record.previewUrls],
+          },
+        ]
+      : []
+  )
   return {
     sessionId,
     children,
@@ -129,6 +148,7 @@ export const workView = ({
               },
             ]
       }),
+      ...(previews.length === 0 ? {} : { previews }),
     },
     blocks: { agentsBlocked: snapshot.agentsBlocked, reactivationSuspended },
   }

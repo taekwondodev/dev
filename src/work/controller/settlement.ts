@@ -113,6 +113,11 @@ export const makeJobSettlement = (
       yield* job.agent.closeLogs.pipe(Effect.timeoutOption(Duration.millis(500)))
     if (job.sandboxCloseLogs !== undefined)
       yield* job.sandboxCloseLogs.pipe(Effect.timeoutOption(Duration.millis(500)))
+    if (job.sandboxAttachedWorktree !== undefined && ctx.sandbox !== undefined) {
+      const target = job.sandboxAttachedWorktree
+      job.sandboxAttachedWorktree = undefined
+      void ctx.sandbox.detachWorktree(target).catch(() => {})
+    }
     yield* ctx.reportWorkspace(job, { kind: 'unknown', reason: errorText(cause) }).pipe(
       Effect.catch(error =>
         Effect.sync(() => {
@@ -155,6 +160,11 @@ export const makeJobSettlement = (
           yield* job.agent.closeLogs.pipe(Effect.timeoutOption(Duration.millis(500)))
         if (job.sandboxCloseLogs !== undefined)
           yield* job.sandboxCloseLogs.pipe(Effect.timeoutOption(Duration.millis(500)))
+        if (job.sandboxAttachedWorktree !== undefined && ctx.sandbox !== undefined) {
+          const target = job.sandboxAttachedWorktree
+          job.sandboxAttachedWorktree = undefined
+          void ctx.sandbox.detachWorktree(target).catch(() => {})
+        }
         let cleanupError: string | undefined
         const observation = yield* Effect.result(
           ctx.reportWorkspace(job, finalWorkspaceFact(job)).pipe(Effect.retry(transientRetry))
@@ -279,14 +289,18 @@ export const makeJobSettlement = (
                 catch: () => undefined,
               }).pipe(Effect.orElseSucceed(() => undefined))
             : undefined
-        if (inspection?.alive === true) {
-          yield* failObservation(
-            job,
-            new Error('Cancellation requested but sandboxed process is still alive')
-          )
-        } else {
+        if (inspection?.alive === false) {
           const finished = yield* Effect.result(finish(job))
           if (Result.isFailure(finished)) yield* failObservation(job, finished.failure)
+        } else {
+          yield* failObservation(
+            job,
+            new Error(
+              inspection?.alive === true
+                ? 'Cancellation requested but sandboxed process is still alive'
+                : 'Cancellation requested but sandboxed process exit could not be confirmed'
+            )
+          )
         }
       }
       return yield* Deferred.await(job.settled)

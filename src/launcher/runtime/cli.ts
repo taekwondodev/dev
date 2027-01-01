@@ -183,33 +183,73 @@ const canonicalOrResolved = (path: string): string => {
   }
 }
 
+const normalizeGuardPath = (path: string): string => {
+  let normalized = process.platform === 'darwin' ? path.toLowerCase() : path
+  const firmlink = process.platform === 'darwin' ? '/system/volumes/data' : '/System/Volumes/Data'
+  if (normalized === firmlink) normalized = '/'
+  else if (normalized.startsWith(`${firmlink}/`)) normalized = normalized.slice(firmlink.length)
+  if (normalized.length > 1 && normalized.endsWith('/')) normalized = normalized.slice(0, -1)
+  return normalized
+}
+
+const isSameOrUnder = (target: string, root: string): boolean =>
+  target === root || (root !== '/' && target.startsWith(`${root}/`))
+
 export const isBroadNonGitRoot = (cwd: string): boolean => {
-  const target = canonicalOrResolved(cwd)
-  const rawResolved = resolve(cwd)
-  const home = canonicalHomePath()
-  const exactBlocked = new Set<string>([
-    '/',
-    home,
-    '/Users',
-    '/System',
-    '/Applications',
-    '/Library',
-  ])
+  const target = normalizeGuardPath(canonicalOrResolved(cwd))
+  const rawResolved = normalizeGuardPath(resolve(cwd))
+  const home = normalizeGuardPath(canonicalHomePath())
+  const exactBlocked = new Set<string>(
+    [
+      '/',
+      home,
+      '/Users',
+      '/System',
+      '/System/Volumes',
+      '/System/Volumes/Data',
+      '/Applications',
+      '/Library',
+      '/Volumes',
+      '/var',
+      '/private',
+      '/private/var',
+      '/etc',
+      '/private/etc',
+      '/opt',
+      '/usr',
+      '/bin',
+      '/sbin',
+    ].map(normalizeGuardPath)
+  )
   if (exactBlocked.has(target) || exactBlocked.has(rawResolved)) return true
   const subtreeBlocked = [
+    '/System',
+    '/Library',
+    '/etc',
+    '/private/etc',
+    '/usr',
+    '/bin',
+    '/sbin',
     join(home, 'Library'),
     join(home, '.ssh'),
     join(home, '.aws'),
     join(home, '.gnupg'),
     join(home, '.pi'),
     join(home, '.teca'),
-  ]
+    join(home, '.config'),
+  ].map(normalizeGuardPath)
   for (const blocked of subtreeBlocked) {
+    if (isSameOrUnder(target, blocked) || isSameOrUnder(rawResolved, blocked)) return true
+  }
+  const tecaHomeEnv = process.env.TECA_HOME?.trim()
+  if (tecaHomeEnv !== undefined && tecaHomeEnv !== '') {
+    const tecaHome = normalizeGuardPath(canonicalOrResolved(tecaHomeEnv))
+    const rawTecaHome = normalizeGuardPath(resolve(tecaHomeEnv))
     if (
-      target === blocked ||
-      target.startsWith(`${blocked}/`) ||
-      rawResolved === blocked ||
-      rawResolved.startsWith(`${blocked}/`)
+      isSameOrUnder(target, tecaHome) ||
+      isSameOrUnder(tecaHome, target) ||
+      isSameOrUnder(rawResolved, rawTecaHome) ||
+      isSameOrUnder(rawTecaHome, rawResolved)
     )
       return true
   }
@@ -387,7 +427,7 @@ const diagnosticTecaSection = async (noSandbox: boolean): Promise<string> => {
         childProcess.execFile(
           bin,
           [...args],
-          { encoding: 'utf8', timeout: 2000 },
+          { encoding: 'utf8', timeout: 5000 },
           (error, stdout) => {
             resolveExec({ ok: error === null, stdout })
           }

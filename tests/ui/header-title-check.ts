@@ -230,7 +230,7 @@ await claim(
       assert.match(stripAnsi(altHeader.render(120)[2] ?? ''), /^          option\+x interrupt · /)
       tui.setKeybindings(KeybindingsManager.create())
 
-      const makeModeHeader = async (sandboxMode: 'teca' | 'no-sandbox') => {
+      const makeModeHeader = async (sandboxMode: 'teca' | 'no-sandbox' | 'broad-root') => {
         const modeHandlers = new Map<string, (...args: unknown[]) => unknown>()
         const modePi = {
           on: (name: string, handler: (...args: unknown[]) => unknown) => {
@@ -286,6 +286,14 @@ await claim(
       assert.ok(
         tui.visibleWidth(noSandboxNarrow[0] ?? '') <= 22 &&
           tui.visibleWidth(noSandboxNarrow[1] ?? '') <= 22
+      )
+
+      const broadRootHeader = await makeModeHeader('broad-root')
+      const broadRootLines = broadRootHeader.render(120)
+      assert.equal(stripAnsi(broadRootLines[0] ?? ''), `dev dev · Pi ${pi.VERSION} · no vm`)
+      assert.equal(
+        stripAnsi(broadRootLines[1] ?? ''),
+        'escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! host · /hotkeys all keys'
       )
     } finally {
       mock.restoreAll()

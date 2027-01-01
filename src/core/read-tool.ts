@@ -207,13 +207,28 @@ const buildTruncationFooter = (
   return ''
 }
 
+export interface DevReadToolOptions extends ReadToolOptions {
+  readonly sandboxed?: boolean
+}
+
+const firstLineExceedsMessage = (
+  startLine: number,
+  firstLineBytes: number,
+  path: string,
+  sandboxed: boolean
+): string =>
+  sandboxed
+    ? `[Line ${startLine} is ${formatByteLimit(firstLineBytes)}, exceeds ${READ_DEFAULT_BYTES_LABEL} limit. Re-run the producing command with filtering or multi-line formatting; host temp files are not visible inside sandboxed bash.]`
+    : `[Line ${startLine} is ${formatByteLimit(firstLineBytes)}, exceeds ${READ_DEFAULT_BYTES_LABEL} limit. Use bash: sed -n '${startLine}p' ${path} | head -c ${READ_DEFAULT_MAX_BYTES}]`
+
 const formatWithinBudget = (
   path: string,
   startLine: number,
   numberedLines: readonly string[],
   totalLines: number,
   initialReason: 'bytes' | 'lines' | 'limit' | 'none',
-  clampedFromOffset?: number
+  clampedFromOffset?: number,
+  sandboxed = false
 ): string => {
   if (numberedLines.length === 0) {
     const header = buildNumberedHeader(
@@ -241,14 +256,15 @@ const formatWithinBudget = (
   const firstLine = numberedLines[0] ?? ''
   const prefixLen = `${startLine}| `.length
   const firstLineBytes = Buffer.byteLength(firstLine.slice(prefixLen), 'utf8')
-  return `[Line ${startLine} is ${formatByteLimit(firstLineBytes)}, exceeds ${READ_DEFAULT_BYTES_LABEL} limit. Use bash: sed -n '${startLine}p' ${path} | head -c ${READ_DEFAULT_MAX_BYTES}]`
+  return firstLineExceedsMessage(startLine, firstLineBytes, path, sandboxed)
 }
 
 export const formatNumberedReadOutput = (
   text: string,
   path: string,
   requestedOffset: number | undefined,
-  clampedFromOffset?: number
+  clampedFromOffset?: number,
+  sandboxed = false
 ): string => {
   if (FIRST_LINE_EXCEEDS.test(text)) return text
   const startLine =
@@ -280,7 +296,7 @@ export const formatNumberedReadOutput = (
     lines.length > READ_DEFAULT_MAX_LINES ? lines.slice(0, READ_DEFAULT_MAX_LINES) : lines
   if (capped.length < lines.length) reason = 'lines'
   const numbered = capped.map((line, index) => `${startLine + index}| ${line}`)
-  return formatWithinBudget(path, startLine, numbered, total, reason, clampedFromOffset)
+  return formatWithinBudget(path, startLine, numbered, total, reason, clampedFromOffset, sandboxed)
 }
 
 interface StreamedSelection {
@@ -515,10 +531,11 @@ type DevReadInput = Parameters<ReadExecute>[1] & { readonly raw?: boolean }
 export const createDevReadToolDefinition = (
   api: Pick<PiApi, 'createReadToolDefinition'>,
   cwd: string,
-  options?: ReadToolOptions
+  options?: DevReadToolOptions
 ): ReadDefinition => {
   const base = api.createReadToolDefinition(cwd, options)
   const customOps = options?.operations
+  const sandboxed = options?.sandboxed === true
 
   const execute: ReadExecute = async (toolCallId, rawParams, signal, onUpdate, ctx) => {
     const params = rawParams as DevReadInput
@@ -605,7 +622,12 @@ export const createDevReadToolDefinition = (
         }
         if (selected.firstLineExceedsBytes !== undefined) {
           return textResult(
-            `[Line ${effectiveStart} is ${formatByteLimit(selected.firstLineExceedsBytes)}, exceeds ${READ_DEFAULT_BYTES_LABEL} limit. Use bash: sed -n '${effectiveStart}p' ${params.path} | head -c ${READ_DEFAULT_MAX_BYTES}]`
+            firstLineExceedsMessage(
+              effectiveStart,
+              selected.firstLineExceedsBytes,
+              params.path,
+              sandboxed
+            )
           )
         }
         const formatted = formatWithinBudget(
@@ -614,7 +636,8 @@ export const createDevReadToolDefinition = (
           selected.numberedLines,
           selected.totalLines,
           selected.truncatedBy,
-          clampedFromOffset
+          clampedFromOffset,
+          sandboxed
         )
         return textResult(formatted)
       }
@@ -653,7 +676,8 @@ export const createDevReadToolDefinition = (
       text,
       params.path,
       effectiveOffset,
-      clampedFromOffset
+      clampedFromOffset,
+      sandboxed
     )
     return {
       ...result,
@@ -674,7 +698,7 @@ export const createDevReadExtension =
   (
     api: Pick<PiApi, 'createReadToolDefinition'>,
     cwd: string,
-    options?: ReadToolOptions
+    options?: DevReadToolOptions
   ): ExtensionFactory =>
   pi => {
     pi.registerTool(createDevReadToolDefinition(api, cwd, options))

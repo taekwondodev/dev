@@ -34,6 +34,12 @@ const attemptObject = (attempt: AttemptSummary): ModelObject =>
     ['processObservation', attempt.processObservation],
     ['recovery', attempt.recovery],
     [
+      'previewUrls',
+      attempt.previewUrls !== undefined && attempt.previewUrls.length > 0
+        ? attempt.previewUrls
+        : undefined,
+    ],
+    [
       'worktree',
       attempt.worktree === undefined
         ? undefined
