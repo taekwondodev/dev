@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { spawn, spawnSync } from 'node:child_process'
 import {
   chmodSync,
@@ -37,7 +38,26 @@ const skillsPackage = 'git:github.com/taekwondodev/skills'
 const nodeMinimum = (
   JSON.parse(readFileSync(join(source, 'package.json'), 'utf8')) as { engines: { node: string } }
 ).engines.node.replace('>=', '')
-const tools = ['sh', 'uname', 'sed', 'awk', 'cat', 'mkdir', 'dirname', 'cp', 'chmod', 'ln']
+const tools = [
+  'sh',
+  'uname',
+  'sed',
+  'awk',
+  'cat',
+  'mkdir',
+  'dirname',
+  'cp',
+  'chmod',
+  'ln',
+  'mv',
+  'rm',
+  'mktemp',
+  'grep',
+  'sort',
+  'tr',
+  'tar',
+  'shasum',
+]
 
 for (const name of Object.keys(process.env)) if (name.startsWith('GIT_')) delete process.env[name]
 const git = (args: readonly string[], cwd = sandbox): string => {
@@ -153,6 +173,10 @@ const run = async (
   options: {
     readonly omit?: readonly string[]
     readonly toolchain?: boolean
+    readonly gh?: boolean | 'unauth'
+    readonly tecaTag?: string
+    readonly tecaTamperSum?: boolean
+    readonly tecaDoctorJson?: string
     readonly node?: string
     readonly prepare?: (home: string) => void
     readonly answer?: string
@@ -165,8 +189,11 @@ const run = async (
   const home = join(root, 'home')
   const bin = join(root, 'bin')
   const log = join(root, 'calls')
+  const releaseDir = join(root, 'teca-release')
+  const releaseStage = join(releaseDir, 'stage')
   mkdirSync(home, { recursive: true })
   mkdirSync(bin)
+  mkdirSync(releaseStage, { recursive: true })
   writeFileSync(log, '')
   const omit = new Set(options.omit)
   for (const tool of [...tools, 'git'])
@@ -180,6 +207,72 @@ const run = async (
   executable(
     join(bin, 'xcode-select'),
     options.toolchain === false ? 'exit 2\n' : 'echo /Library/Developer/CommandLineTools\n'
+  )
+  const tecaTag = options.tecaTag ?? 'v0.1.1'
+  const doctorJson =
+    options.tecaDoctorJson ??
+    '{"passed":true,"checks":[{"name":"xcode","status":"ok","summary":"/Applications/Xcode.app"},{"name":"images","status":"ok","summary":"default (8G)"}]}'
+  executable(
+    join(releaseStage, 'teca'),
+    `echo "teca $*" >> "$CALLS"
+if [ "$1" = doctor ] && [ "$2" = --json ]; then
+  printf '%s\\n' '${doctorJson}'
+  exit 0
+fi
+if [ "$1" = version ]; then
+  echo "teca ${tecaTag.replace(/^v/, '')} (teca-rpc/1)"
+  exit 0
+fi
+exit 0
+`
+  )
+  executable(join(releaseStage, 'sandboxd'), 'exit 0\n')
+  const tarball = join(releaseDir, 'teca-darwin-arm64.tar.gz')
+  const tarResult = spawnSync(
+    located('tar'),
+    ['-czf', tarball, '-C', releaseStage, 'teca', 'sandboxd'],
+    {
+      env: { ...process.env, COPYFILE_DISABLE: '1' },
+    }
+  )
+  assert.equal(tarResult.status, 0, 'pack mock teca release tarball')
+  const sha = options.tecaTamperSum
+    ? '0'.repeat(64)
+    : createHash('sha256').update(readFileSync(tarball)).digest('hex')
+  writeFileSync(join(releaseDir, 'SHA256SUMS.txt'), `${sha}  teca-darwin-arm64.tar.gz\n`)
+
+  if (!omit.has('gh') && options.gh !== false) {
+    executable(
+      join(bin, 'gh'),
+      `echo "gh $*" >> "$CALLS"
+if [ "$1" = auth ] && [ "$2" = status ]; then
+  ${options.gh === 'unauth' ? 'exit 1' : 'exit 0'}
+fi
+if [ "$1" = release ] && [ "$2" = view ]; then
+  echo '${tecaTag}'
+  exit 0
+fi
+if [ "$1" = release ] && [ "$2" = download ]; then
+  dir=
+  shift 3
+  while [ $# -gt 0 ]; do
+    case $1 in --dir) dir=$2; shift 2 ;; *) shift ;; esac
+  done
+  cp '${tarball}' "$dir/"
+  cp '${join(releaseDir, 'SHA256SUMS.txt')}' "$dir/"
+  exit 0
+fi
+exit 1
+`
+    )
+  }
+  executable(
+    join(bin, 'codesign'),
+    `if [ "$1" = -d ]; then
+  echo '<key>com.apple.security.virtualization</key><true/>'
+fi
+exit 0
+`
   )
   executable(
     join(bin, 'curl'),
@@ -327,20 +420,37 @@ try {
   mkdirSync(start)
   mkdirSync(join(decoys, 'dev'), { recursive: true })
 
+  const customTeca = join(sandbox, 'custom-teca-bin')
+  executable(
+    customTeca,
+    `echo "custom-teca $*" >> "$CALLS"
+if [ "$1" = doctor ] && [ "$2" = --json ]; then
+  printf '%s\\n' '{"passed":true,"checks":[{"name":"xcode","status":"ok","summary":"/Applications/Xcode.app"},{"name":"images","status":"ok","summary":"default (8G)"}]}'
+fi
+exit 0
+`
+  )
+
   const [
     missing,
+    unauthGh,
     old,
     prerelease,
     locked,
     existing,
     existingLink,
     fresh,
+    buildDefaultImage,
+    buildBaseImage,
+    tamperedTeca,
+    customTecaRun,
     minimumNode,
     relative,
     accepted,
     declined,
   ] = await Promise.all([
-    run('missing', { omit: ['node', 'git'], toolchain: false }),
+    run('missing', { omit: ['node', 'git', 'gh'], toolchain: false }),
+    run('unauth-gh', { gh: 'unauth' }),
     run('old-node', { node: '20.1.0' }),
     run('prerelease-node', { node: `${nodeMinimum}-rc.1` }),
     run('locked-bin', { env: { DEV_BIN_DIR: lockedBinDir } }),
@@ -361,6 +471,16 @@ try {
         writeFileSync(join(home, '.agents', 'skills', 'mine', 'SKILL.md'), 'mine\n')
       },
     }),
+    run('build-default-image', {
+      tecaDoctorJson:
+        '{"passed":true,"checks":[{"name":"xcode","status":"ok","summary":"/Applications/Xcode.app"},{"name":"images","status":"warn","summary":"no Golden Images installed"}]}',
+    }),
+    run('build-base-image', {
+      tecaDoctorJson:
+        '{"passed":true,"checks":[{"name":"xcode","status":"warn","summary":"not detected"},{"name":"images","status":"warn","summary":"no Golden Images installed"}]}',
+    }),
+    run('tampered-teca', { tecaTamperSum: true }),
+    run('custom-teca', { omit: ['gh'], env: { TECA_BIN: customTeca } }),
     run('minimum-node', { node: nodeMinimum }),
     run('relative', {
       cwd: start,
@@ -381,11 +501,16 @@ try {
     /Xcode Command Line Tools are missing.*xcode-select --install/
   )
   assert.match(missing.result.output, /git is missing/)
+  assert.match(missing.result.output, /gh \(GitHub CLI\) is missing/)
   assert.match(missing.result.output, /Nothing was changed/)
   assert.deepEqual(missing.calls(), [
     'curl https://raw.githubusercontent.com/taekwondodev/dev/main/package.json',
   ])
   assert.deepEqual(readdirSync(missing.home), [], 'missing prerequisites change nothing')
+
+  assert.notEqual(unauthGh.result.status, 0)
+  assert.match(unauthGh.result.output, /gh is not authenticated/)
+  assert.deepEqual(readdirSync(unauthGh.home), [])
 
   assert.notEqual(old.result.status, 0)
   assert.match(
@@ -406,6 +531,7 @@ try {
   assert.deepEqual(readdirSync(locked.home), [])
   assert.deepEqual(locked.calls(), [
     'curl https://raw.githubusercontent.com/taekwondodev/dev/main/package.json',
+    'gh auth status',
   ])
 
   assert.notEqual(existing.result.status, 0)
@@ -457,6 +583,40 @@ try {
     readlinkSync(join(fresh.home, '.local', 'bin', 'dev')),
     join(fresh.destination, 'src', 'launcher.mjs')
   )
+  assert.equal(
+    readlinkSync(join(fresh.home, '.local', 'bin', 'teca')),
+    join(fresh.destination, '.dev', 'bin', 'teca')
+  )
+  assert.ok(existsSync(join(fresh.destination, '.dev', 'bin', 'sandboxd')))
+  assert.equal(
+    readFileSync(join(fresh.destination, '.dev', 'bin', 'teca.version'), 'utf8').trim(),
+    'v0.1.1'
+  )
+  assert.equal(
+    calls.some(line => line.startsWith('teca image build')),
+    false,
+    'skips building Golden Image when one already exists'
+  )
+
+  assert.equal(buildDefaultImage.result.status, 0, buildDefaultImage.result.output)
+  assert.ok(
+    buildDefaultImage.calls().includes('teca image build'),
+    'builds default Golden Image automatically when Xcode is detected'
+  )
+
+  assert.equal(buildBaseImage.result.status, 0, buildBaseImage.result.output)
+  assert.ok(
+    buildBaseImage.calls().includes('teca image build --profile base'),
+    'builds base Golden Image automatically when Xcode is absent'
+  )
+
+  assert.notEqual(tamperedTeca.result.status, 0)
+  assert.match(tamperedTeca.result.output, /SHA256 mismatch/)
+  assert.equal(existsSync(join(tamperedTeca.destination, '.dev', 'bin', 'teca')), false)
+
+  assert.equal(customTecaRun.result.status, 0, customTecaRun.result.output)
+  assert.equal(existsSync(join(customTecaRun.destination, '.dev', 'bin', 'teca')), false)
+  assert.ok(customTecaRun.calls().includes('custom-teca doctor --json'))
   assert.match(
     fresh.result.output,
     /Add .*\/\.local\/bin to PATH so your shell finds the dev command/

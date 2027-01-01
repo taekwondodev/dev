@@ -1,8 +1,9 @@
 import { spawn } from 'node:child_process'
-import { accessSync, constants as fsConstants, realpathSync } from 'node:fs'
+import { accessSync, constants as fsConstants, realpathSync, statSync } from 'node:fs'
 import { createConnection, type Socket } from 'node:net'
-import { delimiter, join, relative, resolve, sep } from 'node:path'
+import { delimiter, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { errorText } from './error-text.ts'
+import { INSTALLATION_ROOT } from './installation-root.ts'
 import type { ObservedFamilyProcess, ObservedOutputFile } from './native.ts'
 import {
   BINARY_TAG_STDERR,
@@ -25,8 +26,7 @@ import {
 } from './teca-client/helpers.ts'
 
 export const DEFAULT_IDLE_TIMEOUT_SECONDS = 300
-export const TECA_BIN_FALLBACK =
-  '/Users/taekwondodev/Developer/teca/.build/out/Products/Release/teca'
+export const MANAGED_TECA_BIN = join(INSTALLATION_ROOT, '.dev', 'bin', 'teca')
 
 export interface TecaUpResult {
   readonly session: string
@@ -156,6 +156,7 @@ export interface TecaSession {
 
 const isExecutable = (candidate: string): boolean => {
   try {
+    if (!statSync(candidate).isFile()) return false
     accessSync(candidate, fsConstants.X_OK)
     return true
   } catch {
@@ -165,26 +166,32 @@ const isExecutable = (candidate: string): boolean => {
 
 export const resolveTecaBin = (
   env: NodeJS.ProcessEnv = process.env,
-  fallbackPath: string = TECA_BIN_FALLBACK
+  managedPath: string = MANAGED_TECA_BIN
 ): string => {
   const explicit = env.TECA_BIN?.trim()
   if (explicit !== undefined && explicit !== '') {
+    if (!isAbsolute(explicit)) {
+      throw formatTecaFailure(
+        `TECA_BIN="${explicit}" must be an absolute path`,
+        'Set TECA_BIN to an absolute path to the teca executable, or unset it.'
+      )
+    }
     if (isExecutable(explicit)) return explicit
     throw formatTecaFailure(
       `TECA_BIN="${explicit}" is not executable`,
       'Fix TECA_BIN or ensure teca is installed and executable.'
     )
   }
+  if (managedPath !== '' && isExecutable(managedPath)) return managedPath
   const pathValue = env.PATH ?? ''
   for (const dir of pathValue.split(delimiter)) {
-    if (dir === '') continue
+    if (dir === '' || !isAbsolute(dir)) continue
     const candidate = join(dir, 'teca')
     if (isExecutable(candidate)) return candidate
   }
-  if (isExecutable(fallbackPath)) return fallbackPath
   throw formatTecaFailure(
-    'could not find an executable teca binary on PATH or at the default build path',
-    `Install teca on PATH or set TECA_BIN (checked ${fallbackPath}).`
+    'could not find an executable teca binary in the dev installation or on PATH',
+    `Run dev update, install teca on PATH, or set TECA_BIN (checked ${managedPath}).`
   )
 }
 

@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import {
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -13,7 +15,16 @@ import { createServer, type Socket } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as Effect from 'effect/Effect'
+import * as Exit from 'effect/Exit'
 import * as NodeFileSystem from '@effect/platform-node/NodeFileSystem'
+import * as NodeServices from '@effect/platform-node/NodeServices'
+import {
+  parseSha256Sum,
+  syncManagedTeca,
+  TECA_RELEASE_ASSET,
+  TECA_RELEASE_SUMS,
+  validateArchiveEntries,
+} from '../scripts/teca-release.ts'
 import {
   createDevBashToolDefinition,
   TECA_HINT_ENTRY,
@@ -102,16 +113,167 @@ const checkFraming = (): void => {
 }
 
 const checkResolveBin = (dir: string): void => {
-  const binPath = join(dir, 'teca')
-  writeFileSync(binPath, '#!/bin/sh\nexit 0\n')
-  chmodSync(binPath, 0o755)
-  assert.equal(resolveTecaBin({ TECA_BIN: binPath, PATH: '' }, '/nope'), binPath)
-  assert.equal(resolveTecaBin({ PATH: dir }, '/nope'), binPath)
-  assert.equal(resolveTecaBin({ PATH: '' }, binPath), binPath)
+  const pathDir = join(dir, 'path-bin')
+  const managedDir = join(dir, 'managed-bin')
+  const fakeDirBin = join(dir, 'dir-as-bin', 'teca')
+  mkdirSync(pathDir, { recursive: true })
+  mkdirSync(managedDir, { recursive: true })
+  mkdirSync(fakeDirBin, { recursive: true })
+  const pathBin = join(pathDir, 'teca')
+  const managedBin = join(managedDir, 'teca')
+  writeFileSync(pathBin, '#!/bin/sh\nexit 0\n')
+  chmodSync(pathBin, 0o755)
+  writeFileSync(managedBin, '#!/bin/sh\nexit 0\n')
+  chmodSync(managedBin, 0o755)
+
+  assert.equal(resolveTecaBin({ TECA_BIN: pathBin, PATH: '' }, managedBin), pathBin)
+  assert.equal(resolveTecaBin({ PATH: pathDir }, managedBin), managedBin)
+  assert.equal(resolveTecaBin({ PATH: pathDir }, '/nope'), pathBin)
+  assert.equal(resolveTecaBin({ PATH: '' }, managedBin), managedBin)
+  assert.throws(
+    () => resolveTecaBin({ TECA_BIN: 'relative/teca', PATH: pathDir }, managedBin),
+    /must be an absolute path/
+  )
+  assert.throws(
+    () => resolveTecaBin({ PATH: `.${pathDir.length > 0 ? ':relative-dir' : ''}` }, '/nope'),
+    /--no-sandbox/
+  )
+  assert.throws(() => resolveTecaBin({ PATH: join(dir, 'dir-as-bin') }, '/nope'), /--no-sandbox/)
   assert.throws(
     () => resolveTecaBin({ TECA_BIN: join(dir, 'missing'), PATH: '' }, '/nope'),
     /--no-sandbox/
   )
+}
+
+const checkManagedTecaReleaseSync = async (dir: string): Promise<void> => {
+  const sha = 'a'.repeat(64)
+  assert.equal(parseSha256Sum(`${sha}  ${TECA_RELEASE_ASSET}\n`, TECA_RELEASE_ASSET), sha)
+  assert.equal(
+    parseSha256Sum(`${sha.toUpperCase()} *${TECA_RELEASE_ASSET}\n`, TECA_RELEASE_ASSET),
+    sha
+  )
+  assert.equal(parseSha256Sum(`${sha}  other.tar.gz\n`, TECA_RELEASE_ASSET), undefined)
+  assert.equal(validateArchiveEntries('teca\nsandboxd\n'), true)
+  assert.equal(validateArchiveEntries('sandboxd\nteca\n'), true)
+  assert.equal(validateArchiveEntries('teca\n'), false)
+  assert.equal(validateArchiveEntries('../teca\nsandboxd\n'), false)
+  assert.equal(validateArchiveEntries('teca\nsandboxd\nextra\n'), false)
+
+  const syncRoot = join(dir, 'managed-sync')
+  const fakeCheckout = join(syncRoot, 'checkout')
+  const fakeBinDir = join(syncRoot, 'tools')
+  const releaseStore = join(syncRoot, 'releases')
+  mkdirSync(fakeCheckout, { recursive: true })
+  mkdirSync(fakeBinDir, { recursive: true })
+  mkdirSync(releaseStore, { recursive: true })
+
+  const packRelease = (tag: string, bodyVersion: string, tamperSum = false): void => {
+    const stage = join(releaseStore, `stage-${tag}`)
+    const out = join(releaseStore, tag)
+    mkdirSync(stage, { recursive: true })
+    mkdirSync(out, { recursive: true })
+    writeFileSync(join(stage, 'teca'), `#!/bin/sh\necho "teca ${bodyVersion} (teca-rpc/1)"\n`)
+    writeFileSync(join(stage, 'sandboxd'), '#!/bin/sh\nexit 0\n')
+    chmodSync(join(stage, 'teca'), 0o755)
+    chmodSync(join(stage, 'sandboxd'), 0o755)
+    const tarball = join(out, TECA_RELEASE_ASSET)
+    execFileSync('tar', ['-czf', tarball, '-C', stage, 'teca', 'sandboxd'], {
+      env: { ...process.env, COPYFILE_DISABLE: '1' },
+    })
+    const sum = tamperSum
+      ? '0'.repeat(64)
+      : createHash('sha256').update(readFileSync(tarball)).digest('hex')
+    writeFileSync(join(out, TECA_RELEASE_SUMS), `${sum}  ${TECA_RELEASE_ASSET}\n`)
+  }
+
+  packRelease('v0.1.1', '0.1.1')
+  packRelease('v0.1.2', '0.1.2')
+  packRelease('v0.1.3', '0.1.3', true)
+
+  const currentTagFile = join(releaseStore, 'latest')
+  writeFileSync(currentTagFile, 'v0.1.1\n')
+
+  writeFileSync(
+    join(fakeBinDir, 'gh'),
+    `#!/bin/sh
+set -eu
+if [ "$1" = release ] && [ "$2" = view ]; then
+  cat "${currentTagFile}"
+  exit 0
+fi
+if [ "$1" = release ] && [ "$2" = download ]; then
+  tag="$3"
+  dir=
+  shift 3
+  while [ $# -gt 0 ]; do
+    case $1 in --dir) dir="$2"; shift 2 ;; *) shift ;; esac
+  done
+  cp "${releaseStore}/$tag/${TECA_RELEASE_ASSET}" "$dir/"
+  cp "${releaseStore}/$tag/${TECA_RELEASE_SUMS}" "$dir/"
+  exit 0
+fi
+exit 1
+`,
+    { mode: 0o755 }
+  )
+  writeFileSync(
+    join(fakeBinDir, 'codesign'),
+    `#!/bin/sh
+if [ "$1" = -d ]; then
+  echo '<key>com.apple.security.virtualization</key><true/>'
+fi
+exit 0
+`,
+    { mode: 0o755 }
+  )
+
+  const previousPath = process.env.PATH
+  process.env.PATH = `${fakeBinDir}:${previousPath ?? ''}`
+  try {
+    const runSync = (env: NodeJS.ProcessEnv = {}) =>
+      Effect.runPromiseExit(
+        syncManagedTeca({ checkoutDir: fakeCheckout, env }).pipe(Effect.provide(NodeServices.layer))
+      )
+
+    const skipped = await runSync({ TECA_BIN: '/usr/local/bin/teca' })
+    assert.ok(Exit.isSuccess(skipped))
+    assert.equal(skipped.value.status, 'skipped')
+
+    const first = await runSync({})
+    assert.ok(Exit.isSuccess(first), String(first))
+    assert.equal(first.value.status, 'updated')
+    assert.equal(first.value.version, 'v0.1.1')
+    assert.equal(
+      readFileSync(join(fakeCheckout, '.dev', 'bin', 'teca.version'), 'utf8').trim(),
+      'v0.1.1'
+    )
+    assert.match(readFileSync(join(fakeCheckout, '.dev', 'bin', 'teca'), 'utf8'), /0\.1\.1/)
+
+    const same = await runSync({})
+    assert.ok(Exit.isSuccess(same))
+    assert.equal(same.value.status, 'up-to-date')
+    assert.equal(same.value.version, 'v0.1.1')
+
+    writeFileSync(currentTagFile, 'v0.1.2\n')
+    const upgraded = await runSync({})
+    assert.ok(Exit.isSuccess(upgraded))
+    assert.equal(upgraded.value.status, 'updated')
+    assert.equal(upgraded.value.previousVersion, 'v0.1.1')
+    assert.equal(upgraded.value.version, 'v0.1.2')
+    assert.match(readFileSync(join(fakeCheckout, '.dev', 'bin', 'teca'), 'utf8'), /0\.1\.2/)
+
+    writeFileSync(currentTagFile, 'v0.1.3\n')
+    const tampered = await runSync({})
+    assert.ok(Exit.isFailure(tampered))
+    assert.match(String(tampered.cause), /SHA256 mismatch/)
+    assert.equal(
+      readFileSync(join(fakeCheckout, '.dev', 'bin', 'teca.version'), 'utf8').trim(),
+      'v0.1.2',
+      'failed checksum verification preserves existing installed teca binary'
+    )
+  } finally {
+    process.env.PATH = previousPath
+  }
 }
 
 const checkHints = (): void => {
@@ -1828,6 +1990,7 @@ const sandboxDir = mkdtempSync(join(tmpdir(), 'dev-teca-test-'))
 try {
   checkFraming()
   checkResolveBin(sandboxDir)
+  await checkManagedTecaReleaseSync(sandboxDir)
   checkHints()
   checkAppleProjectMarkersAndGuidance(sandboxDir)
   checkDoctorJsonParsing()

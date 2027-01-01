@@ -26,6 +26,7 @@ import { checkout, checkoutIsClean, git, npmInstallFlags, run, streamed } from '
 import { removePiPackage, resolvePiAgentDir, updatePiPackages } from './pi-packages.ts'
 import { candidateRelease, refuseSelectedRelease } from './pi-upgrade.ts'
 import { lastLines } from './report.ts'
+import { syncManagedTeca } from './teca-release.ts'
 import { claimUpgrade, runUpgrade } from './upgrade.ts'
 
 export class MaintenanceError extends Schema.TaggedError<
@@ -121,7 +122,7 @@ const checkTecaHealth = Effect.gen(function* () {
   const resolved = yield* Effect.try(() => tecaModule.resolveTecaBin()).pipe(Effect.option)
   if (Option.isNone(resolved)) {
     yield* say(
-      'teca binary not found on PATH or default build path. Install teca (or set TECA_BIN) for VM sandboxing, or pass --no-sandbox.\n'
+      'teca binary not found in .dev/bin or on PATH. Run dev update (with gh authenticated), install teca on PATH (or set TECA_BIN), or pass --no-sandbox.\n'
     )
     return
   }
@@ -370,6 +371,34 @@ const completeUpdate = Effect.fnUntraced(function* (options: {
         cause,
       }),
   })
+  const tecaSync = yield* syncManagedTeca({ checkoutDir: checkout }).pipe(
+    Effect.mapError(
+      cause =>
+        new MaintenanceError({
+          message: `Updated dev, but updating teca failed: ${cause.message}`,
+          cause,
+        })
+    )
+  )
+  switch (tecaSync.status) {
+    case 'updated':
+      yield* say(
+        `updated teca ${tecaSync.previousVersion ?? '(new)'} -> ${tecaSync.version} at ${tecaSync.binPath}\n`
+      )
+      break
+    case 'up-to-date':
+      yield* say(`teca already up to date (${tecaSync.version})\n`)
+      break
+    case 'skipped':
+      yield* say(`skipped managed teca update (${tecaSync.reason})\n`)
+      break
+    case 'unavailable':
+      yield* say(
+        `teca release check skipped (${tecaSync.reason})${tecaSync.installedVersion === undefined ? '' : `; kept ${tecaSync.installedVersion}`}\n`
+      )
+      break
+  }
+  yield* checkTecaHealth
 })
 
 const finishUpdate = Effect.fnUntraced(

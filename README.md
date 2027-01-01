@@ -24,7 +24,7 @@ Read [SECURITY](SECURITY.md) before installing.
 curl -fsSL https://raw.githubusercontent.com/taekwondodev/dev/main/scripts/install.sh | sh
 ```
 
-Requires macOS and [teca](https://github.com/taekwondodev/teca) on `PATH` for default shell sandboxing (`--no-sandbox` runs shells on the host).
+Requires Apple Silicon macOS and an authenticated `gh` CLI (`gh auth login`) so the installer can download [teca](https://github.com/taekwondodev/teca) and build the Golden Image on first run (`--no-sandbox` runs shells directly on the host).
 
 Run `dev` from any directory. See `dev --help` for all options; never edit the defaults under `config/`.
 
