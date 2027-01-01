@@ -526,8 +526,8 @@ const toWorkspaceRelativePosix = (
   workspaceRoot: string,
   absolutePath: string
 ): string | undefined => {
-  const root = resolve(workspaceRoot)
-  const target = resolve(absolutePath)
+  const root = canonicalWorkspace(workspaceRoot)
+  const target = canonicalWorkspace(absolutePath)
   const rel = relative(root, target)
   if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`)) return undefined
   return sep === '/' ? rel : rel.replaceAll(sep, '/')
@@ -659,8 +659,8 @@ export const makeTecaSession = (options: TecaSessionOptions): TecaSession => {
     explicitWorkspace: string | undefined,
     cwd: string
   ): string | undefined => {
-    if (explicitWorkspace !== undefined) return resolve(explicitWorkspace)
-    const target = resolve(cwd)
+    if (explicitWorkspace !== undefined) return canonicalWorkspace(explicitWorkspace)
+    const target = canonicalWorkspace(cwd)
     let best: string | undefined
     const check = (candidate: string) => {
       if (
@@ -691,7 +691,7 @@ export const makeTecaSession = (options: TecaSessionOptions): TecaSession => {
       return connection?.capabilitiesList ?? upResult?.capabilities ?? []
     },
     recordDirtyPath(workspaceRoot, absolutePath) {
-      const root = resolve(workspaceRoot)
+      const root = canonicalWorkspace(workspaceRoot)
       const rel = toWorkspaceRelativePosix(root, absolutePath)
       if (rel === undefined) return
       let state = dirtyByWorkspace.get(root)
@@ -712,7 +712,7 @@ export const makeTecaSession = (options: TecaSessionOptions): TecaSession => {
       if (workspaceRoot === undefined) {
         dirtyByWorkspace.clear()
       } else {
-        dirtyByWorkspace.delete(resolve(workspaceRoot))
+        dirtyByWorkspace.delete(canonicalWorkspace(workspaceRoot))
       }
     },
     async inspectExec(requestId) {
@@ -883,7 +883,7 @@ export const makeTecaSession = (options: TecaSessionOptions): TecaSession => {
       }
     },
     attachWorktree(workspace) {
-      const target = resolve(workspace)
+      const target = canonicalWorkspace(workspace)
       const cached = attachedResults.get(target)
       if (cached !== undefined && connection !== undefined && connection.isOpen)
         return Promise.resolve(cached)
@@ -905,7 +905,7 @@ export const makeTecaSession = (options: TecaSessionOptions): TecaSession => {
       return promise
     },
     async detachWorktree(workspace, force) {
-      const target = resolve(workspace)
+      const target = canonicalWorkspace(workspace)
       const result = await withReconnect(async active => {
         const response = await active.request('session.detachWorktree', {
           workspace: target,

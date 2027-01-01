@@ -1,5 +1,13 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync, chmodSync } from 'node:fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+  chmodSync,
+} from 'node:fs'
 import { createServer, type Socket } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -965,6 +973,42 @@ const checkSessionAndShell = async (dir: string): Promise<void> => {
     await noCapSession.close()
   } finally {
     await noCapServer.close()
+  }
+
+  const realWs = join(dir, 'real-ws')
+  const symWs = join(dir, 'sym-ws')
+  mkdirSync(join(realWs, 'src'), { recursive: true })
+  writeFileSync(join(realWs, 'src', 'alias.ts'), 'export const x = 1\n')
+  symlinkSync(realWs, symWs)
+  const canonWs = realpathSync.native(realWs)
+  const symSockPath = join(dir, 'teca-sym-dirty.sock')
+  const symServer = await startMockTecaServer(symSockPath, {
+    binary: true,
+    capabilities: ['bin-stream/1', 'dirty-paths-safe/1'],
+  })
+  const symSession = makeTecaSession({
+    workspace: symWs,
+    resolveBin: () => '/usr/bin/true',
+    runUp: async () => ({
+      ...upInfo,
+      socketPath: symSockPath,
+      workspace: canonWs,
+      guestWorkspace: canonWs,
+    }),
+  })
+  try {
+    assert.equal(symSession.primaryWorkspace, canonWs)
+    await symSession.exec({ argv: ['/bin/bash', '-c', 'echo 1'], cwd: symWs })
+    symSession.recordDirtyPath(symWs, join(symWs, 'src', 'alias.ts'))
+    await symSession.exec({ argv: ['/bin/bash', '-c', 'echo 2'], cwd: canonWs })
+    assert.deepEqual(symServer.execParams[1]?.dirtyPaths, ['src/alias.ts'])
+    symSession.recordDirtyPath(canonWs, join(symWs, 'src', 'alias.ts'))
+    symSession.invalidateDirtyPaths(symWs)
+    await symSession.exec({ argv: ['/bin/bash', '-c', 'echo 3'], cwd: symWs })
+    assert.equal(symServer.execParams[2]?.dirtyPaths, undefined)
+    await symSession.close()
+  } finally {
+    await symServer.close()
   }
 
   let retryAttempts = 0
