@@ -19,6 +19,7 @@ import { createDevEditToolDefinition } from '../../core/edit-tool.ts'
 import { createDevReadExtension } from '../../core/read-tool.ts'
 import { createDevWriteToolDefinition } from '../../core/write-tool.ts'
 import { loadPi, type PiApi } from '../../core/pi-runtime.ts'
+import type { TecaSession } from '../../core/teca-client.ts'
 import { acquireRuntime } from '../../workspace/runtime-coordination.ts'
 import {
   composeResources,
@@ -53,6 +54,8 @@ import {
   type WebReader,
 } from '../../web/index.ts'
 import { makeNativeWrites } from '../../workspace/native-write.ts'
+import { makeTecaBashOperations } from '../../workspace/index.ts'
+import { isWithin } from '../../workspace/paths.ts'
 import { RUN_CANCELLED } from '../model-text.ts'
 import { createReviewGitTool } from './git-inspect.ts'
 import {
@@ -120,6 +123,7 @@ export interface AgentHost {
     request: ChildRequest
   ) => Effect.Effect<Pi.ModelRuntime, ChildError>
   readonly installationPath?: (request: ChildRequest) => string
+  readonly sandbox?: TecaSession
 }
 
 export interface ChildRunOptions {
@@ -605,6 +609,22 @@ export const acquireSession = Effect.fn('acquireSession')(function* (
     )
     .pipe(Effect.mapError(toChildError))
   const tracker = processes ?? makeChildProcessTracker()
+  const sandbox = host?.sandbox
+  if (
+    request.access === 'write' &&
+    sandbox !== undefined &&
+    !isWithin(sandbox.primaryWorkspace, request.cwd)
+  ) {
+    const attachTarget = request.workspace?.cwd ?? request.cwd
+    yield* Effect.tryPromise({
+      try: () => sandbox.attachWorktree(attachTarget),
+      catch: toChildError,
+    })
+  }
+  const childBashOperations =
+    request.access === 'write' && sandbox !== undefined
+      ? makeTecaBashOperations(sandbox)
+      : tracker.operations
   let accessTools: ReturnType<typeof loaded.api.defineTool>[]
   if (includeGitInspect) accessTools = [createReviewGitTool(request.cwd, logs, tracker)]
   else if (request.access === 'read-only') accessTools = []
@@ -612,7 +632,7 @@ export const acquireSession = Effect.fn('acquireSession')(function* (
     accessTools = [
       loaded.api.defineTool(
         createDevBashToolDefinition(loaded.api, request.cwd, {
-          operations: tracker.operations,
+          operations: childBashOperations,
           commandPrefix: settingsManager.getShellCommandPrefix(),
         })
       ),

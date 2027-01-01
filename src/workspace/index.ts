@@ -17,3 +17,4 @@ export {
   type WorkspaceHost,
   type WorkspaceHostOptions,
 } from './host.ts'
+export { makeTecaBashOperations, tecaFailureHint } from './teca-shell.ts'

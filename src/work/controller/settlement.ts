@@ -111,6 +111,8 @@ export const makeJobSettlement = (
     const { id } = job.attempt.record
     if (job.agent !== undefined)
       yield* job.agent.closeLogs.pipe(Effect.timeoutOption(Duration.millis(500)))
+    if (job.sandboxCloseLogs !== undefined)
+      yield* job.sandboxCloseLogs.pipe(Effect.timeoutOption(Duration.millis(500)))
     yield* ctx.reportWorkspace(job, { kind: 'unknown', reason: errorText(cause) }).pipe(
       Effect.catch(error =>
         Effect.sync(() => {
@@ -151,6 +153,8 @@ export const makeJobSettlement = (
       Effect.gen(function* () {
         if (job.agent !== undefined)
           yield* job.agent.closeLogs.pipe(Effect.timeoutOption(Duration.millis(500)))
+        if (job.sandboxCloseLogs !== undefined)
+          yield* job.sandboxCloseLogs.pipe(Effect.timeoutOption(Duration.millis(500)))
         let cleanupError: string | undefined
         const observation = yield* Effect.result(
           ctx.reportWorkspace(job, finalWorkspaceFact(job)).pipe(Effect.retry(transientRetry))
@@ -262,6 +266,15 @@ export const makeJobSettlement = (
       return yield* Deferred.await(job.settled)
     if (startExitObserverAfterCancelRecorded !== undefined)
       yield* startExitObserverAfterCancelRecorded
+    if (job.sandboxAbort !== undefined) {
+      job.sandboxAbort.abort()
+      yield* Deferred.await(job.settled).pipe(Effect.timeoutOption('5 seconds'))
+      if (isAttemptActive(job.attempt) && job.finishing === undefined) {
+        const finished = yield* Effect.result(finish(job))
+        if (Result.isFailure(finished)) yield* failObservation(job, finished.failure)
+      }
+      return yield* Deferred.await(job.settled)
+    }
     if (job.child === undefined) {
       yield* failObservation(job, new Error('Stop requested during startup; exit unknown'))
       return yield* Deferred.await(job.settled)
@@ -554,6 +567,10 @@ export const makeJobSettlement = (
             const event = pending.value
             if (event.type === 'error')
               yield* ctx.commitBestEffort(job, () => applyProcessError(job.attempt, event.message))
+            return
+          }
+          if (job.sandboxAbort !== undefined) {
+            yield* finish(job)
             return
           }
           yield* ctx

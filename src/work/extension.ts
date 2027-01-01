@@ -5,6 +5,7 @@ import * as Schema from 'effect/Schema'
 import type * as Pi from '@earendil-works/pi-coding-agent'
 import { hasErrorCode } from '../core/error-text.ts'
 import type { RestingState } from '../core/program-status.ts'
+import type { TecaSession } from '../core/teca-client.ts'
 import type {
   WorkspaceAttachment,
   WorkspaceHandoff,
@@ -69,6 +70,7 @@ export interface WorkExtensionOptions {
   readonly host?: AgentHost
   readonly quietAfterMs?: number
   readonly now?: () => number
+  readonly sandbox?: TecaSession
 }
 
 export interface WorkExtension {

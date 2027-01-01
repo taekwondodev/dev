@@ -22,6 +22,7 @@ import {
   type ProcessFamilyInspection,
 } from '../../core/process-family.ts'
 import { WorkspaceProcessSchema } from '../../workspace/domain.ts'
+import { isWithin } from '../../workspace/paths.ts'
 import {
   WorkError,
   type AttemptId,
@@ -236,27 +237,29 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
     let known: readonly ProcessObservation[] = job.attempt.known
     let lastStdSize = 0
     const sampleFamily = (): Effect.Effect<ProcessFamilyInspection | undefined> =>
-      inspectFamily(
-        {
-          pid: job.attempt.record.pid,
-          root: job.attempt.root,
-          known: known.length > 0 ? known : job.attempt.known,
-        },
-        { rootExited: hasProcessExitEvidence(job) }
-      ).pipe(
-        Effect.tap(inspection =>
-          Effect.sync(() => {
-            if (inspection.processes.length > 0)
-              known = inspection.processes.map(({ pid, parent, group, birth }) => ({
-                pid,
-                parent,
-                group,
-                birth,
-              }))
-          })
-        ),
-        Effect.orElseSucceed(() => undefined)
-      )
+      job.sandboxAbort === undefined
+        ? inspectFamily(
+            {
+              pid: job.attempt.record.pid,
+              root: job.attempt.root,
+              known: known.length > 0 ? known : job.attempt.known,
+            },
+            { rootExited: hasProcessExitEvidence(job) }
+          ).pipe(
+            Effect.tap(inspection =>
+              Effect.sync(() => {
+                if (inspection.processes.length > 0)
+                  known = inspection.processes.map(({ pid, parent, group, birth }) => ({
+                    pid,
+                    parent,
+                    group,
+                    birth,
+                  }))
+              })
+            ),
+            Effect.orElseSucceed(() => undefined)
+          )
+        : Effect.undefined
     job.quietSnapshot = () =>
       Effect.gen(function* () {
         if (!isAttemptActive(job.attempt)) return undefined
@@ -371,6 +374,12 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
         yield* job.agent.abort
         yield* job.agent.closeLogs.pipe(Effect.timeoutOption(Duration.millis(500)))
       }
+      if (job.sandboxAbort !== undefined) {
+        job.sandboxAbort.abort()
+      }
+      if (job.sandboxCloseLogs !== undefined) {
+        yield* job.sandboxCloseLogs.pipe(Effect.timeoutOption(Duration.millis(500)))
+      }
       yield* Effect.ignore(
         ctx.settleUnrecordedLaunch(
           job,
@@ -400,6 +409,15 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
             .finish(job)
             .pipe(Effect.catch(error => settlement.failObservation(job, error)))
         }
+      } else if (job.sandboxAbort !== undefined) {
+        if (stopReason !== undefined) {
+          const requestedAt = yield* Clock.currentTimeMillis
+          yield* ctx.commitBestEffort(job, () => applyCancel(job.attempt, requestedAt, stopReason))
+        }
+        yield* ctx.commitBestEffort(job, () => applyExit(job.attempt, null, null))
+        yield* settlement
+          .finish(job)
+          .pipe(Effect.catch(error => settlement.failObservation(job, error)))
       } else if (job.child === undefined || job.child.pid === undefined) {
         if (stopReason !== undefined) {
           const requestedAt = yield* Clock.currentTimeMillis
@@ -500,7 +518,7 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
         }
         yield* Effect.forkIn(ctx.scope)(
           runPiChild(agentRequest, emit, {
-            host: ctx.host,
+            host: ctx.sandbox === undefined ? ctx.host : { ...ctx.host, sandbox: ctx.sandbox },
             signal,
             checkWorkspace: ctx.checkJobWorkspace(job),
             logs: openedLogs.sink,
@@ -548,6 +566,101 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
           logs: ctx.store.logPath(record.id, 'stdout'),
         },
       })
+      const { sandbox } = ctx
+      if (sandbox !== undefined) {
+        if (!isWithin(sandbox.primaryWorkspace, cwd)) {
+          const attachTarget = job.workspace?.cwd ?? cwd
+          yield* Effect.tryPromise({
+            try: () => sandbox.attachWorktree(attachTarget),
+            catch: cause => new WorkError({ message: errorText(cause), cause }),
+          })
+        }
+        const openedLogs = yield* Effect.try({
+          try: () =>
+            openAgentLogStreams(
+              ctx.store.logPath(record.id, 'stdout'),
+              ctx.store.logPath(record.id, 'stderr')
+            ),
+          catch: cause => new WorkError({ message: errorText(cause), cause }),
+        })
+        const controller = new AbortController()
+        job.sandboxAbort = controller
+        job.sandboxCloseLogs = openedLogs.close
+        yield* ctx.commit(job, () => applyStart(job.attempt))
+        yield* ctx.withPreparedPermit(
+          owner.sessionId,
+          generation,
+          owner.taskId,
+          request.kind,
+          record.id,
+          Effect.void
+        )
+        yield* ctx.reportWorkspace(job, { kind: 'started', inProcess: true })
+        job.workspaceLaunch = 'identity-recorded'
+        const quietPrep =
+          request.daemon === true
+            ? undefined
+            : yield* prepareQuietObservation(record.id, request.command, cwd)
+        yield* ctx.withPreparedPermit(
+          owner.sessionId,
+          generation,
+          owner.taskId,
+          request.kind,
+          record.id,
+          Effect.gen(function* () {
+            job.executionReleased = true
+            yield* Effect.forkIn(ctx.scope)(
+              Effect.tryPromise({
+                try: () =>
+                  sandbox.exec(
+                    {
+                      argv: ['/bin/bash', '-c', request.command],
+                      cwd,
+                      env: {
+                        DEV_DATA_HOME: ctx.dataHome,
+                      },
+                    },
+                    {
+                      onStdout: chunk => openedLogs.sink.writeStdout(chunk),
+                      onStderr: chunk => openedLogs.sink.writeStderr(chunk),
+                      signal: controller.signal,
+                    }
+                  ),
+                catch: cause => new WorkError({ message: errorText(cause), cause }),
+              }).pipe(
+                Effect.tap(result =>
+                  Effect.sync(() => {
+                    Queue.offerUnsafe(job.events, {
+                      type: 'exit',
+                      code: result.exitCode,
+                      signal: null,
+                    })
+                  })
+                ),
+                Effect.catchCause(cause =>
+                  Effect.sync(() => {
+                    Queue.offerUnsafe(job.events, {
+                      type: 'error',
+                      message: errorText(Cause.squash(cause)),
+                    })
+                    Queue.offerUnsafe(job.events, {
+                      type: 'exit',
+                      code: null,
+                      signal: null,
+                    })
+                  })
+                )
+              )
+            )
+            yield* Effect.forkIn(ctx.scope)(settlement.waitForOwnedExit(job))
+            if (quietPrep !== undefined) {
+              yield* Effect.forkIn(ctx.scope)(watchJobQuiet(job, quietPrep))
+            }
+          })
+        )
+        ctx.onChange()
+        return
+      }
       const child = yield* ctx.withPreparedPermit(
         owner.sessionId,
         generation,

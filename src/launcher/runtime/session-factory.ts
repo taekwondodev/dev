@@ -25,6 +25,7 @@ import { filterLegacyVisualExtensions } from '../../core/legacy-visual-packages.
 import { loadPiMcpInternals, loadPiProjectTrustResolver } from '../../core/pi-internals.ts'
 import type { PiApi } from '../../core/pi-runtime.ts'
 import type { LeadProgramStatus } from '../../core/program-status.ts'
+import type { TecaSession } from '../../core/teca-client.ts'
 import type { TerminalModuleSource } from '../../core/terminal-module.ts'
 import type { SessionRenderer, WebReader } from '../../web/index.ts'
 import type { WorkspaceAttachment } from '../../workspace/domain.ts'
@@ -92,6 +93,8 @@ const RESUME_READ_CHUNK_BYTES = 256 * 1024
 const CANNOT_INSPECT_SESSION = 'Cannot inspect that conversation before switching; nothing changed.'
 const NON_GIT_SWITCH_REFUSAL =
   'Quit and reopen dev inside that repository to resume a Git-repository conversation.'
+const TECA_SANDBOX_GUIDANCE =
+  'Shell commands (bash, work processes) run inside an air-gapped macOS VM (teca) with .git mounted read-only and network egress disabled by default. Do not run git writes (git add/commit/push), gh, or unallowlisted network commands in bash; ask the user to run them on the host via !<cmd> (or allowlist domains in .teca.toml).'
 
 export type RuntimeParts = {
   readonly api: PiApi
@@ -104,6 +107,7 @@ export type RuntimeParts = {
   readonly webRenderer?: SessionRenderer
   readonly terminalModule: TerminalModuleSource
   readonly programStatus: LeadProgramStatus
+  readonly sandbox?: TecaSession
   readonly onUpdateUi?: (ui: ExtensionUIContext) => void
   readonly modelRuntime?: Effect.Effect<ModelRuntime, LauncherError>
   readonly model?: SessionModel
@@ -491,6 +495,7 @@ const createRuntime = Effect.fnUntraced(function* (
     sessionModules.createWorkExtension({
       dataHome,
       profile: profile.name,
+      ...(parts.sandbox === undefined ? {} : { sandbox: parts.sandbox }),
       host: {
         pi: {
           api,
@@ -650,10 +655,11 @@ const createRuntime = Effect.fnUntraced(function* (
           },
         ]),
   ]
-  const appendSystemPrompt =
-    bound === undefined
-      ? [profile.guidance, sessionModules.NON_GIT_SESSION_GUIDANCE]
-      : [profile.guidance]
+  const appendSystemPrompt = [
+    profile.guidance,
+    ...(bound === undefined ? [sessionModules.NON_GIT_SESSION_GUIDANCE] : []),
+    ...(parts.sandbox === undefined ? [] : [TECA_SANDBOX_GUIDANCE]),
+  ]
   const services = yield* fromPromise('Cannot create Pi session services', () =>
     api.createAgentSessionServices({
       cwd,

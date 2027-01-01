@@ -51,6 +51,7 @@ export const createWorkRuntime = (
     host,
     quietAfterMs,
     now = Date.now,
+    sandbox,
   }: WorkExtensionOptions,
   hydrated: WorkRuntimeHydration
 ): WorkRuntime => {
@@ -107,6 +108,7 @@ export const createWorkRuntime = (
                       workspace.requestHandoff(handoff, workspace.attachment, state.context ?? ctx),
                   },
             ...(host === undefined ? {} : { host }),
+            ...(sandbox === undefined ? {} : { sandbox }),
             ...(quietAfterMs === undefined ? {} : { quietAfterMs }),
             onQuiet: change => {
               if (!isActiveOwner()) return

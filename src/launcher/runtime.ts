@@ -11,6 +11,7 @@ import * as Layer from 'effect/Layer'
 import * as Scope from 'effect/Scope'
 import type { ExtensionUIContext } from '@earendil-works/pi-coding-agent'
 import { errorText } from '../core/error-text.ts'
+import type { TecaSession } from '../core/teca-client.ts'
 import {
   CANNOT_RESOLVE_PI_RELEASE,
   findRecentSession,
@@ -262,6 +263,18 @@ const run = Effect.fnUntraced(function* (
   const readerScope = yield* Effect.acquireRelease(Scope.make(), scope =>
     Scope.close(scope, Exit.void)
   )
+  const sandbox: TecaSession | undefined = options.noSandbox
+    ? undefined
+    : yield* fromPromise(
+        'Cannot load teca sandbox client module',
+        () => import('../core/teca-client.ts')
+      ).pipe(
+        Effect.map(({ makeTecaSession }) => {
+          const session = makeTecaSession({ workspace: sessionCwd })
+          session.startPrewarm()
+          return session
+        })
+      )
   const { webReader, webRenderer } = yield* makeLazyWebReader(dataHome, readerScope)
   const workspaceLifecycle = isNonGitSession ? undefined : yield* prepareLifecycle
   const { attachment, prefetchedModelRuntime, sessionModules } = yield* Effect.all(
@@ -331,6 +344,7 @@ const run = Effect.fnUntraced(function* (
       openSessionManager: (file, cwdOverride) =>
         api.SessionManager.open(file, sessionsPath, cwdOverride),
       onParkingChange: programStatus.changed,
+      ...(sandbox === undefined ? {} : { sandbox }),
     })
   } else {
     if (sessionFile !== undefined && resolve(sessions.getCwd()) !== resolve(effectiveCwd)) {
@@ -350,6 +364,7 @@ const run = Effect.fnUntraced(function* (
     unboundHost = makeUnboundHost({
       ...(authorityRoot === undefined ? {} : { authorityRoot }),
       dataHome,
+      ...(sandbox === undefined ? {} : { sandbox }),
       canResumeSession: targetSessionFile =>
         checkNonGitResumeTarget(targetSessionFile, gitRoot).pipe(
           Effect.provideService(FileSystem.FileSystem, fs)
@@ -415,6 +430,7 @@ const run = Effect.fnUntraced(function* (
             makeUnboundHost({
               ...(authorityRoot === undefined ? {} : { authorityRoot }),
               dataHome,
+              ...(sandbox === undefined ? {} : { sandbox }),
               canResumeSession: targetSessionFile =>
                 checkNonGitResumeTarget(targetSessionFile, gitRoot).pipe(
                   Effect.provideService(FileSystem.FileSystem, fs)
@@ -435,6 +451,7 @@ const run = Effect.fnUntraced(function* (
       webRenderer,
       terminalModule,
       programStatus,
+      ...(sandbox === undefined ? {} : { sandbox }),
       ...(updateCheck.pending === undefined
         ? {}
         : {
@@ -472,6 +489,7 @@ const run = Effect.fnUntraced(function* (
       hostParts.workspaceHost === undefined
         ? hostParts.unboundHost.close
         : hostParts.workspaceHost.close,
+    ...(sandbox === undefined ? {} : { closeSandbox: () => sandbox.close() }),
     releaseLease: lease.release,
     readerScope,
     terminalModule,

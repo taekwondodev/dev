@@ -115,6 +115,7 @@ export interface PreparedSession<LeaseError = never> {
   readonly workspaceHost: WorkspaceHost | undefined
   readonly workspaceLifecycle: WorkspaceLifecycle | undefined
   readonly activeClose: Effect.Effect<void, unknown>
+  readonly closeSandbox?: () => Promise<void>
   readonly releaseLease: Effect.Effect<void, LeaseError>
   readonly readerScope: Scope.Closeable
   readonly terminalModule: TerminalModuleSource
@@ -143,6 +144,7 @@ export const runSessionLifecycle = Effect.fnUntraced(function* <LeaseError>(
     workspaceHost,
     workspaceLifecycle,
     activeClose,
+    closeSandbox,
     releaseLease,
     readerScope,
     terminalModule,
@@ -175,7 +177,16 @@ export const runSessionLifecycle = Effect.fnUntraced(function* <LeaseError>(
 
   const sessionProgram = Effect.scoped(
     Effect.gen(function* () {
-      yield* Effect.acquireRelease(Effect.void, () => activeClose.pipe(Effect.orDie))
+      yield* Effect.acquireRelease(Effect.void, () =>
+        activeClose.pipe(
+          Effect.ensuring(
+            closeSandbox === undefined
+              ? Effect.void
+              : Effect.promise(() => closeSandbox().catch(() => undefined))
+          ),
+          Effect.orDie
+        )
+      )
       const { runtime } = yield* Effect.acquireRelease(
         fromPromise('Cannot create Pi runtime', () =>
           api.createAgentSessionRuntime(createRuntimeFactory, {

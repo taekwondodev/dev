@@ -1,6 +1,6 @@
 # Security
 
-Dev is a local agent runtime for Pi maintained by one person. It runs with your account's permissions and has no sandbox. Read this before installing it.
+Dev is a local agent runtime for Pi maintained by one person. By default it runs agent shell commands inside a `teca` macOS VM sandbox while keeping human `!` commands, native file tools (`read`/`edit`/`write`), and read-only `git_inspect` on the host. Pass `--no-sandbox` (or set `DEV_NO_SANDBOX=1`) to run all commands directly on the host with your account's permissions. Read this before installing it.
 
 ## What dev trusts
 
@@ -13,7 +13,7 @@ Dev runs these as your own code, without review or isolation:
 
 ## What to watch for
 
-- **No sandbox.** Read-only children and workspace checks limit dev's own agents, not shell commands, trusted extensions or external programs.
+- **Split-Brain `teca` sandbox by default.** Lead `bash`, delegated `write` child `bash`, and background `work` `kind: 'process'` commands execute inside `teca` with read-only `.git` and offline egress by default. Passing `--no-sandbox` or `DEV_NO_SANDBOX=1` disables the VM sandbox and runs them directly on the host. Trusted extensions, stdio MCP servers, and human `!` commands still run on the host with your account's permissions.
 - **Provider extensions run in every child**, read-only ones included, and share the lead's process and environment. One that runs its own agent brings that agent's tools and configuration, including project configuration that Pi's folder trust does not control.
 - **`!` commands.** A global extension with a `user_bash` handler can bypass dev's shell. Check for one before installing.
 - **Credentials.** `~/.pi/agent/auth.json` is shared by Pi, dev and every child; `~/.pi/agent/mcp-auth.json` is owned by Pi and used by dev lead sessions only. Pi's history keeps tool inputs, so pass secrets through the environment, never inline.

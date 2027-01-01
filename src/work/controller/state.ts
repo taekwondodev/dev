@@ -10,6 +10,7 @@ import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 import type { Writable } from 'node:stream'
 import { errorText } from '../../core/error-text.ts'
+import type { TecaSession } from '../../core/teca-client.ts'
 import { defaultAuthorityRoot } from '../../workspace/authority-root.ts'
 import {
   WorkspaceError,
@@ -88,6 +89,8 @@ export interface Job {
   child?: ChildProcess
   agent?: InProcessAgent
   gate?: Writable
+  sandboxAbort?: AbortController
+  sandboxCloseLogs?: Effect.Effect<void>
   executionReleased: boolean
   readonly workspace: WorkspaceGrant | undefined
   observedProcesses?: string
@@ -128,6 +131,7 @@ export interface WorkOwnerOptions {
   readonly onExhaust?: () => void
   readonly quietAfterMs?: number
   readonly host?: AgentHost
+  readonly sandbox?: TecaSession
 }
 
 class LaunchCancelledError extends Error {
@@ -213,6 +217,12 @@ export const finalWorkspaceFact = (job: Job): WorkspaceExecutionFact => {
       observedEmpty: true,
       reason: 'The agent run and tracked subprocesses stopped',
     }
+  if (job.sandboxAbort !== undefined)
+    return {
+      kind: 'quiescent',
+      observedEmpty: true,
+      reason: 'The sandboxed command finished over RPC',
+    }
   return {
     kind: 'quiescent',
     reason: 'The process group and tracked descendants stopped',
@@ -251,6 +261,7 @@ export interface ControllerContext {
   readonly boundWorkspace: Exclude<WorkWorkspace, { readonly kind: 'unbound' }> | undefined
   readonly authorityRoot: string
   readonly host: AgentHost | undefined
+  readonly sandbox: TecaSession | undefined
   readonly quietAfterMs: number
   readonly onChange: () => void
   readonly onLive: () => void
@@ -870,6 +881,7 @@ export const makeControllerState = (deps: {
     boundWorkspace,
     authorityRoot,
     host: options.host,
+    sandbox: options.sandbox,
     quietAfterMs,
     onChange,
     onLive,

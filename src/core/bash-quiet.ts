@@ -23,6 +23,7 @@ export interface BashQuietHandle {
   readonly root?: () => ObservedProcess | undefined
   readonly known?: () => readonly ProcessObservation[]
   readonly rootExited?: () => boolean
+  readonly sandboxed?: boolean
 }
 
 export interface BashQuietExecution {
@@ -137,29 +138,31 @@ export const makeBashQuietMonitor = (options: BashQuietMonitorOptions = {}): Bas
         let lastSeenSeq = dataSeq
 
         const sampleFamily = () =>
-          familyMod
-            .inspectFamily(
-              {
-                pid: handle.pid(),
-                root: handle.root?.(),
-                known: known.length > 0 ? known : (handle.known?.() ?? []),
-              },
-              { rootExited: handle.rootExited?.() ?? false }
-            )
-            .pipe(
-              Effect.tap(inspection =>
-                Effect.sync(() => {
-                  if (inspection.processes.length > 0)
-                    known = inspection.processes.map(({ pid, parent, group, birth }) => ({
-                      pid,
-                      parent,
-                      group,
-                      birth,
-                    }))
-                })
-              ),
-              Effect.orElseSucceed(() => undefined)
-            )
+          handle.sandboxed === true
+            ? Effect.undefined
+            : familyMod
+                .inspectFamily(
+                  {
+                    pid: handle.pid(),
+                    root: handle.root?.(),
+                    known: known.length > 0 ? known : (handle.known?.() ?? []),
+                  },
+                  { rootExited: handle.rootExited?.() ?? false }
+                )
+                .pipe(
+                  Effect.tap(inspection =>
+                    Effect.sync(() => {
+                      if (inspection.processes.length > 0)
+                        known = inspection.processes.map(({ pid, parent, group, birth }) => ({
+                          pid,
+                          parent,
+                          group,
+                          birth,
+                        }))
+                    })
+                  ),
+                  Effect.orElseSucceed(() => undefined)
+                )
 
         let lastMinute: number | undefined
         const updateQuietEntry = (since: number): void => {

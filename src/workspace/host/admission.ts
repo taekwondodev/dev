@@ -241,6 +241,7 @@ export const makeShellAuthorizer =
 export interface HostAdmissionDeps {
   readonly nativeWrites: NativeWrites
   readonly shell: WorkspaceShell
+  readonly userShell?: WorkspaceShell
   readonly pendingShells: PendingShellQueue
   readonly requestHandoff: (
     handoff: WorkspaceHandoff,
@@ -823,7 +824,8 @@ export const makeHostAdmission = Effect.fnUntraced(function* (
             },
           })
         }
-        if (scoped === undefined) return Effect.succeed({ operations: deps.shell.operations })
+        if (scoped === undefined)
+          return Effect.succeed({ operations: (deps.userShell ?? deps.shell).operations })
         if (admitted.attachment !== state.activeAttachment)
           return settleRefusedOperation(
             admitted.attachment,
@@ -842,7 +844,7 @@ export const makeHostAdmission = Effect.fnUntraced(function* (
             })
           )
         return Effect.succeed({
-          operations: deps.shell.withAdmission(
+          operations: (deps.userShell ?? deps.shell).withAdmission(
             {
               attachment: admitted.attachment,
               execution,

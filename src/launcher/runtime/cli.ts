@@ -41,6 +41,7 @@ export interface LaunchOptions {
   readonly continueSession: boolean
   readonly diagnostics: boolean
   readonly probeRuntime: boolean
+  readonly noSandbox: boolean
   readonly help: boolean
   readonly workspaceArgs?: readonly string[]
 }
@@ -97,12 +98,14 @@ export const parseArgs = (argv: readonly string[]): Effect.Effect<LaunchOptions,
         continueSession: boolean
         diagnostics: boolean
         probeRuntime: boolean
+        noSandbox: boolean
         help: boolean
         workspaceArgs?: readonly string[]
       } = {
         continueSession: false,
         diagnostics: false,
         probeRuntime: process.env.DEV_PROBE_RUNTIME === '1',
+        noSandbox: process.env.DEV_NO_SANDBOX === '1',
         help: false,
       }
       for (let index = 0; index < argv.length; index += 1) {
@@ -115,6 +118,7 @@ export const parseArgs = (argv: readonly string[]): Effect.Effect<LaunchOptions,
         else if (arg === '--resume') values.resume = resolve(nextArgument(argv, ++index, arg))
         else if (arg === '--continue') values.continueSession = true
         else if (arg === '--diagnostics') values.diagnostics = true
+        else if (arg === '--no-sandbox') values.noSandbox = true
         else if (arg === '--help') values.help = true
         else if (arg === 'workspace') {
           values.workspaceArgs = argv.slice(index + 1)

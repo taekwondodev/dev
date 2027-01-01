@@ -73,6 +73,9 @@ export const makeHostRuntime = (state: HostState, deps: HostRuntimeDeps): HostRu
       }))
     if (attachment !== state.activeAttachment) preparedAttachments.add(attachment)
     const effectiveCwd = attachment.binding.cwd
+    const { sandbox } = state
+    if (sandbox !== undefined && resolve(effectiveCwd) !== resolve(sandbox.primaryWorkspace))
+      void sandbox.attachWorktree(effectiveCwd).catch(() => undefined)
     let reopened = manager
     if (
       resolve(effectiveCwd) !== resolve(cwd) ||

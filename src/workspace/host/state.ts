@@ -26,6 +26,7 @@ import type {
 } from '@earendil-works/pi-coding-agent'
 import type { BashQuietObserver } from '../../core/bash-quiet.ts'
 import { errorText, hasErrorCode } from '../../core/error-text.ts'
+import type { TecaSession } from '../../core/teca-client.ts'
 import {
   RepositoryRoot,
   WorkspaceError,
@@ -63,6 +64,7 @@ export interface WorkspaceHostOptions {
   readonly dataHome: string
   readonly openSessionManager: (sessionFile: string, cwdOverride?: string) => SessionManager
   readonly onParkingChange?: () => void
+  readonly sandbox?: TecaSession
 }
 
 export interface RuntimeWorkspace {
@@ -388,6 +390,7 @@ export interface HostState {
   readonly repositoryRoot: Effect.Success<typeof RepositoryRoot>
   readonly dataHome: string
   readonly openSessionManager: WorkspaceHostOptions['openSessionManager']
+  readonly sandbox?: TecaSession
   readonly runPromise: <A, E>(effect: Effect.Effect<A, E>) => Promise<A>
   readonly runDeferred: (effect: Effect.Effect<void>) => Fiber.Fiber<void>
   readonly loadCommand: Effect.Effect<typeof import('../command.ts')>
@@ -604,6 +607,7 @@ export const makeHostState = Effect.fnUntraced(function* (
     repositoryRoot,
     dataHome: options.dataHome,
     openSessionManager: options.openSessionManager,
+    ...(options.sandbox === undefined ? {} : { sandbox: options.sandbox }),
     runPromise,
     runDeferred,
     loadCommand,

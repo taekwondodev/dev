@@ -14,6 +14,7 @@ import type { BashQuietObserver } from '../core/bash-quiet.ts'
 import { errorText } from '../core/error-text.ts'
 import { resolveIdentityGit } from '../core/git-env.ts'
 import { PI_VIRTUAL_MODEL_API } from '../core/pi-internals.ts'
+import type { TecaSession } from '../core/teca-client.ts'
 import { defaultAuthorityRoot } from './authority-root.ts'
 import { WorkspaceError, type RepositoryRoot } from './domain.ts'
 import { classifyWriteDestination, decodeWriteOperand, isWithin, type WriteScope } from './paths.ts'
@@ -35,6 +36,7 @@ import {
 } from './host/state.ts'
 import { makeNativeWrites } from './native-write.ts'
 import { makeLocalQuietShell, makeWorkspaceShell } from './shell.ts'
+import { makeTecaLocalQuietShell, makeTecaWorkspaceShell } from './teca-shell.ts'
 import { makeWorkspaceTool } from './tool.ts'
 
 export {
@@ -60,20 +62,30 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     onError: message => notify(state.currentContext, message, 'error'),
   })
   const pendingShells = makePendingShellQueue(state)
-  const shell = yield* makeWorkspaceShell(makeShellAuthorizer(state, pendingShells))
+  const shellAuthorizer = makeShellAuthorizer(state, pendingShells)
+  const nativeShell = yield* makeWorkspaceShell(shellAuthorizer)
+  const shell =
+    options.sandbox === undefined
+      ? nativeShell
+      : yield* makeTecaWorkspaceShell(shellAuthorizer, options.sandbox)
+  const stopShells =
+    options.sandbox === undefined
+      ? nativeShell.stop
+      : Effect.all([shell.stop, nativeShell.stop], { concurrency: 'unbounded', discard: true })
   const handoff = makeHostHandoff(state, {
-    stopShell: shell.stop,
+    stopShell: stopShells,
     settleAllPendingShells: pendingShells.settleAll,
   })
   const admission = yield* makeHostAdmission(state, {
     nativeWrites,
     shell,
+    userShell: nativeShell,
     pendingShells,
     requestHandoff: handoff.requestHandoff,
   })
   const runtimeLifecycle = makeHostRuntime(state, {
     settleNativeWrites: nativeWrites.settle,
-    stopShell: shell.stop,
+    stopShell: stopShells,
     settleAllPendingShells: pendingShells.settleAll,
   })
 
@@ -205,6 +217,7 @@ export interface UnboundHostOptions {
   readonly authorityRoot?: string
   readonly dataHome?: string
   readonly canResumeSession?: (targetSessionFile: string) => Effect.Effect<string | undefined>
+  readonly sandbox?: TecaSession
 }
 
 export interface UnboundHost {
@@ -236,7 +249,8 @@ export const makeUnboundHost = (options: UnboundHostOptions = {}): UnboundHost =
     options.dataHome === undefined ? undefined : canonicalDirOrResolved(options.dataHome)
   const { canResumeSession } = options
   let closed = false
-  const localShell = makeLocalQuietShell()
+  const localShell =
+    options.sandbox === undefined ? makeLocalQuietShell() : makeTecaLocalQuietShell(options.sandbox)
   const nativeWrites = makeNativeWrites({
     runPromise: Effect.runPromise,
     onError: () => undefined,
