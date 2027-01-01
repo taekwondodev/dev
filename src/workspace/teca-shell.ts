@@ -34,11 +34,11 @@ export interface TecaSandboxHint {
 }
 
 const READ_ONLY_GIT_HINT =
-  '[sandbox hint] .git is read-only inside the VM sandbox. Do not retry git writes or pass a leading ! to bash; ask the user to run git writes on the host via the ! shortcut.'
+  '[sandbox hint] .git is read-only in the VM. Re-run only the git write with host: true (never pass a leading !).'
 const READ_ONLY_GIT_CHILD_HINT =
   '[sandbox hint] .git is read-only inside the VM sandbox. Stop and report this back to the parent conversation so the user can run it on the host.'
 export const OFFLINE_EGRESS_HINT =
-  '[sandbox hint] Network egress is disabled by default inside the VM sandbox. Use read_url for public web pages, docs, or APIs first; otherwise do not retry or pass a leading ! to bash — ask the user to run it on the host with !<cmd> or restart dev with --no-sandbox.'
+  '[sandbox hint] Network egress is disabled in the VM. Use read_url for public web pages, docs, or APIs first; otherwise re-run only the network command with host: true (never pass a leading !).'
 const OFFLINE_EGRESS_CHILD_HINT =
   '[sandbox hint] Network egress is disabled by default inside the VM sandbox. Use read_url for public web pages, docs, or APIs first; otherwise stop and report this back to the parent conversation so the user can run it on the host.'
 export const SIMULATOR_BUSY_HINT =

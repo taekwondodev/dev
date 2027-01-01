@@ -17,7 +17,11 @@ import type {
   ProjectTrustContext,
 } from '@earendil-works/pi-coding-agent'
 import { BASH_QUIET_ENTRY, BASH_QUIET_EVENT, makeBashQuietMonitor } from '../../core/bash-quiet.ts'
-import { createDevBashToolDefinition, TECA_HINT_ENTRY } from '../../core/bash-tool.ts'
+import {
+  createDevBashToolDefinition,
+  TECA_HINT_ENTRY,
+  USER_BASH_DONE_EVENT,
+} from '../../core/bash-tool.ts'
 import { createDevEditToolDefinition } from '../../core/edit-tool.ts'
 import { READ_EXTENSION } from '../../core/integrated-tools.ts'
 import { createDevReadExtension } from '../../core/read-tool.ts'
@@ -96,7 +100,7 @@ const CANNOT_INSPECT_SESSION = 'Cannot inspect that conversation before switchin
 const NON_GIT_SWITCH_REFUSAL =
   'Quit and reopen dev inside that repository to resume a Git-repository conversation.'
 export const TECA_SANDBOX_GUIDANCE =
-  'Shell commands (bash, work processes) run inside an air-gapped macOS VM (teca) with .git mounted read-only and network egress disabled by default. Use read_url for public web pages, docs, or APIs. Host-only paths (such as task artifacts) use read/edit/write and are not visible inside sandboxed bash. Do not run git writes (commit, push, checkout -b, tag), gh, or network commands in bash; ask the user to run them on the host via the ! shortcut.'
+  'Shell commands (bash, work processes) run in an air-gapped macOS VM (teca) with read-only .git and no network egress. Use read_url for public web pages, docs, or APIs; use read/edit/write for host-only paths (such as task artifacts). Pass host: true to bash only for git writes, gh, or host-network commands (prompts user approval).'
 export const BROAD_ROOT_NON_GIT_GUIDANCE =
   'This conversation started outside a Git repository in a broad directory where bash and work processes are disabled. You can read files anywhere, edit non-Git files, read web pages, and start read-only delegated agents. Write and edit calls cannot modify files inside a Git repository; ask the user to open dev inside that repository when they want to change a repository, or to run !<cmd> on the host / reopen dev inside a project directory for shell commands.'
 export const TECA_IOS_SIMULATOR_GUIDANCE =
@@ -796,6 +800,27 @@ const createRuntime = Effect.fnUntraced(function* (
             ...(parts.sandbox === undefined
               ? {}
               : {
+                  host: {
+                    operations:
+                      host.kind === 'bound'
+                        ? host.workspaceHost.hostShellOperations
+                        : host.unboundHost.hostShellOperations,
+                    approve: async (command, execCwd, ctx, signal) => {
+                      const { requestHostBashApproval } =
+                        await import('../../core/host-bash-prompt.ts')
+                      return requestHostBashApproval({
+                        command,
+                        cwd: execCwd,
+                        ctx,
+                        packageRoot: parts.packageRoot,
+                        signal,
+                      })
+                    },
+                    onDone: () => {
+                      parts.sandbox?.invalidateDirtyPaths()
+                      bashQuietApi?.events.emit(USER_BASH_DONE_EVENT, undefined)
+                    },
+                  },
                   classifyHint: (output, command) =>
                     sessionModules.classifyTecaFailure(output, command, { role: 'lead' }),
                   onHint: hint => {

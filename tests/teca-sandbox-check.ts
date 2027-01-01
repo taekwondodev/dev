@@ -30,7 +30,10 @@ import {
   TECA_HINT_ENTRY,
   type BashSandboxHint,
 } from '../src/core/bash-tool.ts'
-import { importPiModule, resolvePiPackage } from '../src/core/pi-runtime.ts'
+import { formatCommandForApproval, requestHostBashApproval } from '../src/core/host-bash-prompt.ts'
+import { loadPiPickerModules } from '../src/core/pi-internals.ts'
+import { importPiModule, loadPi, resolvePiPackage } from '../src/core/pi-runtime.ts'
+import { makeUnboundHost } from '../src/workspace/host.ts'
 import { createDevReadToolDefinition, formatNumberedReadOutput } from '../src/core/read-tool.ts'
 import { inspectGitRoot } from '../src/core/git-discovery.ts'
 import { createTecaHintEntryRenderer } from '../src/ui/footer/teca-hint.ts'
@@ -281,16 +284,13 @@ const checkHints = (): void => {
     tecaFailureHint("fatal: Unable to create '/repo/.git/index.lock': Read-only file system") ?? '',
     /read-only/i
   )
-  assert.match(
-    tecaFailureHint('curl: (6) Could not resolve host: example.com') ?? '',
-    /--no-sandbox/
-  )
-  assert.match(tecaFailureHint('HTTP/1.1 503 Service Unavailable') ?? '', /--no-sandbox/)
+  assert.match(tecaFailureHint('curl: (6) Could not resolve host: example.com') ?? '', /host: true/)
+  assert.match(tecaFailureHint('HTTP/1.1 503 Service Unavailable') ?? '', /host: true/)
   assert.equal(
     tecaFailureHint('curl: (56) CONNECT tunnel failed, response 503'),
     OFFLINE_EGRESS_HINT
   )
-  assert.match(tecaFailureHint('curl: (7) Failed to connect') ?? '', /--no-sandbox/)
+  assert.match(tecaFailureHint('curl: (7) Failed to connect') ?? '', /host: true/)
   assert.equal(
     tecaFailureHint('No devices are booted', 'xcrun simctl screenshot booted out.png'),
     SIMULATOR_BUSY_HINT
@@ -323,7 +323,7 @@ const checkHints = (): void => {
   assert.equal(tecaFailureHint('fatal: not a git repository', 'git status'), undefined)
   assert.equal(tecaFailureHint('assertion failed: 1 !== 2'), undefined)
   assert.doesNotMatch(TECA_SANDBOX_GUIDANCE, /teca-sim/)
-  assert.match(TECA_SANDBOX_GUIDANCE, /! shortcut/)
+  assert.match(TECA_SANDBOX_GUIDANCE, /host: true/)
   assert.match(TECA_IOS_SIMULATOR_GUIDANCE, /teca-sim run -- <cmd>/)
   assert.match(TECA_IOS_SIMULATOR_GUIDANCE, /TECA_SIM_UDID/)
   assert.match(TECA_IOS_SIMULATOR_GUIDANCE, /teca-sim build -- <xcodebuild args>/)
@@ -340,7 +340,7 @@ const checkHints = (): void => {
   assert.equal(leadGit?.summary, 'run on host:')
   assert.equal(leadGit?.suggestedCommand, '!git commit -m "fix"')
   assert.doesNotMatch(leadGit?.modelText ?? '', /!git add/)
-  assert.match(leadGit?.modelText ?? '', /! shortcut/)
+  assert.match(leadGit?.modelText ?? '', /host: true/)
   const leadGitAlreadyBang = classifyTecaFailure(
     "fatal: Unable to create '/repo/.git/index.lock': Read-only file system",
     '!git push'
@@ -609,6 +609,8 @@ const checkBashToolSandboxHint = async (): Promise<void> => {
   assert.ok(rendered.includes('Command exited with code 128'))
 
   const { root: piRoot } = await Effect.runPromise(resolvePiPackage)
+  const pickerModules = await loadPiPickerModules(piRoot)
+  pickerModules.theme.initTheme()
   const { Text } = await importPiModule<{
     readonly Text: new (
       text: string,
@@ -1986,6 +1988,371 @@ const checkSevenSurgicalFixes = async (dir: string): Promise<void> => {
   assert.match(BROAD_ROOT_NON_GIT_GUIDANCE, /bash and work processes are disabled/)
 }
 
+const makeApprovalTheme = () => ({
+  fg: (color: string, value: string) => `[${color}:${value}]`,
+  bold: (value: string) => `*${value}*`,
+})
+
+const makeApprovalKeybindings = () => ({
+  matches: (data: string, action: string) => {
+    if (action === 'tui.select.pageUp') return data === '\x1b[5~'
+    if (action === 'tui.select.pageDown') return data === '\x1b[6~'
+    return false
+  },
+})
+
+const checkHostBashApproval = async (dir: string): Promise<void> => {
+  assert.deepEqual(formatCommandForApproval('git status'), {
+    text: 'git status',
+    hasEscapedControls: false,
+  })
+  assert.deepEqual(formatCommandForApproval('echo a\n\techo b'), {
+    text: 'echo a\n  echo b',
+    hasEscapedControls: false,
+  })
+  assert.deepEqual(formatCommandForApproval('echo ok\r\x1b[31mboom\x00\x7f\x9b'), {
+    text: String.raw`echo ok\r\x1b[31mboom\x00\x7f\x9b`,
+    hasEscapedControls: true,
+  })
+
+  const { root: piRoot } = await Effect.runPromise(resolvePiPackage)
+  const pickerModules = await loadPiPickerModules(piRoot)
+  pickerModules.theme.initTheme()
+
+  assert.equal(
+    (
+      await requestHostBashApproval({
+        command: 'git push',
+        cwd: dir,
+        ctx: undefined,
+        packageRoot: piRoot,
+      })
+    ).approved,
+    false
+  )
+  assert.equal(
+    (
+      await requestHostBashApproval({
+        command: 'git push',
+        cwd: dir,
+        ctx: { hasUI: false, mode: 'tui' } as never,
+        packageRoot: piRoot,
+      })
+    ).approved,
+    false
+  )
+  assert.equal(
+    (
+      await requestHostBashApproval({
+        command: 'git push',
+        cwd: dir,
+        ctx: { hasUI: true, mode: 'rpc' } as never,
+        packageRoot: piRoot,
+      })
+    ).approved,
+    false
+  )
+
+  const runPicker = async (
+    command: string,
+    inputs: readonly string[],
+    options?: {
+      readonly rows?: number
+      readonly width?: number
+      readonly abortBeforeInput?: boolean
+    }
+  ) => {
+    const controller = new AbortController()
+    const renderWidth = options?.width ?? 80
+    let blockedOption: unknown
+    let lastRendered: string[] = []
+    let renders = 0
+    const ctx = {
+      hasUI: true,
+      mode: 'tui',
+      ui: {
+        custom: (
+          factory: (
+            screen: unknown,
+            theme: unknown,
+            keybindings: unknown,
+            done: (value: string | undefined) => void
+          ) => {
+            render(width: number): string[]
+            handleInput(data: string): void
+            dispose?(): void
+          },
+          opts?: { readonly blocked?: unknown }
+        ) => {
+          blockedOption = opts?.blocked
+          return new Promise<string | undefined>(resolve => {
+            let finished = false
+            const screen = {
+              terminal: { rows: options?.rows ?? 24 },
+              requestRender: () => {
+                renders += 1
+                lastRendered = comp.render(renderWidth)
+              },
+            }
+            const comp = factory(screen, makeApprovalTheme(), makeApprovalKeybindings(), value => {
+              if (finished) return
+              finished = true
+              comp.dispose?.()
+              resolve(value)
+            })
+            lastRendered = comp.render(renderWidth)
+            if (options?.abortBeforeInput) {
+              controller.abort()
+              return
+            }
+            for (const input of inputs) {
+              if (finished) break
+              comp.handleInput(input)
+            }
+          })
+        },
+      },
+    }
+    const decision = await requestHostBashApproval({
+      command,
+      cwd: dir,
+      ctx: ctx as never,
+      packageRoot: piRoot,
+      signal: controller.signal,
+    })
+    return { decision, blockedOption, lastRendered, renders }
+  }
+
+  const approved = await runPicker('git commit -m "ok"', ['\r'])
+  assert.deepEqual(approved.decision, { approved: true })
+  assert.deepEqual(approved.blockedOption, {
+    kind: 'permission',
+    message: 'Approve host bash command',
+  })
+
+  const declinedEnter = await runPicker('git push', ['\x1b[B', '\r'])
+  assert.equal(declinedEnter.decision.approved, false)
+  assert.match(declinedEnter.decision.reason ?? '', /declined/i)
+
+  const declinedEsc = await runPicker('git push', ['\x1b'])
+  assert.equal(declinedEsc.decision.approved, false)
+
+  const aborted = await runPicker('git push', [], { abortBeforeInput: true })
+  assert.equal(aborted.decision.approved, false)
+  assert.match(aborted.decision.reason ?? '', /cancelled/i)
+
+  const spoofed = await runPicker('echo hi\x1b[2J\rls', ['\x1b'])
+  assert.match(spoofed.lastRendered.join('\n'), /\[text:echo hi\]/)
+  assert.match(spoofed.lastRendered.join('\n'), /warning:\\x1b/)
+  assert.match(spoofed.lastRendered.join('\n'), /warning:\\r/)
+  assert.match(spoofed.lastRendered.join('\n'), /contains escaped control characters/)
+
+  const tall = Array.from({ length: 20 }, (_, i) => `echo line-${i + 1}`).join('\n')
+  const scrolled = await runPicker(tall, ['\x1b[6~', '\x1b[5~', '\x1b'], { rows: 14 })
+  assert.ok(scrolled.renders >= 2)
+  assert.match(scrolled.lastRendered.join('\n'), /lines 1-5 of 20 · PgUp\/PgDn scroll/)
+
+  const narrowTall = await runPicker(`echo hi\x1b[31m\r${tall}`, ['\x1b[6~', '\x1b'], {
+    rows: 14,
+    width: 30,
+  })
+  assert.equal(narrowTall.decision.approved, false)
+  for (const line of narrowTall.lastRendered) {
+    assert.ok(
+      pickerModules.tui.visibleWidth(line) <= 30,
+      `Expected line width <= 30, got ${pickerModules.tui.visibleWidth(line)}: ${JSON.stringify(line)}`
+    )
+  }
+
+  const calls: string[] = []
+  const fakeApi = {
+    createBashToolDefinition: (
+      _cwd: string,
+      opts?: { readonly operations?: { exec: unknown } }
+    ) => ({
+      name: 'bash',
+      label: 'bash',
+      description: 'bash',
+      parameters: {
+        type: 'object',
+        properties: {
+          command: { type: 'string' },
+          timeout: { type: 'number' },
+        },
+        required: ['command'],
+      },
+      execute: async (_id: string, params: { readonly command: string }) => {
+        const tag = opts?.operations === hostOps ? 'host' : 'vm'
+        calls.push(`${tag}:${params.command}`)
+        if (params.command === 'boom') throw new Error('boom\rline')
+        return {
+          content: [{ type: 'text' as const, text: `ran:${tag}` }],
+          details: { from: tag },
+          isError: params.command === 'fail',
+        }
+      },
+      renderCall: (args: { readonly command?: string }) => ({
+        render: () => [`$ ${args.command ?? ''}`],
+        invalidate: () => undefined,
+      }),
+    }),
+  }
+  const hostOps = { exec: async () => ({ exitCode: 0 }) }
+  const vmOps = { exec: async () => ({ exitCode: 0 }) }
+
+  const noHostTool = createDevBashToolDefinition(fakeApi as never, dir, { operations: vmOps })
+  assert.equal(
+    'host' in (noHostTool.parameters as { properties: Record<string, unknown> }).properties,
+    false
+  )
+
+  let approveCount = 0
+  let onDoneCount = 0
+  let allowHost = false
+  let hintCount = 0
+  const hostTool = createDevBashToolDefinition(fakeApi as never, dir, {
+    operations: vmOps,
+    classifyHint: () => ({
+      kind: 'git-ro',
+      label: '.git ro',
+      summary: 'run on host',
+      modelText: '[sandbox hint]',
+    }),
+    onHint: () => {
+      hintCount += 1
+    },
+    host: {
+      operations: hostOps,
+      approve: async () => {
+        approveCount += 1
+        return allowHost ? { approved: true } : { approved: false, reason: 'nope' }
+      },
+      onDone: () => {
+        onDoneCount += 1
+      },
+    },
+  })
+  assert.equal(
+    'host' in (hostTool.parameters as { properties: Record<string, unknown> }).properties,
+    true
+  )
+
+  const vmResult = await hostTool.execute(
+    'c1',
+    { command: 'ls' },
+    undefined,
+    undefined,
+    {} as never
+  )
+  assert.deepEqual(vmResult.details, { from: 'vm' })
+  assert.equal(approveCount, 0)
+  assert.equal(onDoneCount, 0)
+
+  await assert.rejects(
+    () =>
+      hostTool.execute(
+        'c2',
+        { command: 'git push', host: true } as never,
+        undefined,
+        undefined,
+        {} as never
+      ),
+    /Host command did not run: nope/
+  )
+  assert.equal(approveCount, 1)
+  assert.equal(onDoneCount, 0)
+  assert.deepEqual(calls, ['vm:ls'])
+
+  allowHost = true
+  const hostResult = await hostTool.execute(
+    'c3',
+    { command: 'fail', host: true } as never,
+    undefined,
+    undefined,
+    {} as never
+  )
+  assert.deepEqual(hostResult.details, { from: 'host', host: true })
+  assert.equal(onDoneCount, 1)
+  assert.equal(hintCount, 0)
+
+  await assert.rejects(
+    () =>
+      hostTool.execute(
+        'c4',
+        { command: 'boom', host: true } as never,
+        undefined,
+        undefined,
+        {} as never
+      ),
+    /line/
+  )
+  assert.equal(onDoneCount, 2)
+
+  const theme = { fg: (_c: string, v: string) => v }
+  assert.ok(hostTool.renderCall !== undefined)
+  assert.deepEqual(hostTool.renderCall({ command: 'ls' }, theme as never, {} as never).render(80), [
+    '$ ls',
+  ])
+  assert.deepEqual(
+    hostTool
+      .renderCall({ command: 'git push', host: true } as never, theme as never, {} as never)
+      .render(80),
+    ['[host] $ git push']
+  )
+
+  const piRuntime = await Effect.runPromise(loadPi)
+  const realHostTool = createDevBashToolDefinition(piRuntime.api, dir, {
+    operations: vmOps,
+    host: {
+      operations: hostOps,
+      approve: async () => ({ approved: false, reason: 'nope' }),
+    },
+  })
+  assert.ok(realHostTool.renderCall !== undefined)
+  const realTheme = {
+    fg: (_c: string, v: string) => v,
+    bold: (v: string) => v,
+  }
+  const renderCtx = {
+    state: {},
+    lastComponent: undefined as unknown,
+  }
+  const firstComp = realHostTool.renderCall(
+    { command: 'git status', host: true } as never,
+    realTheme as never,
+    renderCtx as never
+  )
+  renderCtx.lastComponent = firstComp
+  const secondComp = realHostTool.renderCall(
+    { command: 'git push origin main', host: true } as never,
+    realTheme as never,
+    renderCtx as never
+  )
+  assert.equal(secondComp, firstComp)
+  assert.match(secondComp.render(80).join('\n'), /\[host\]/)
+  assert.match(secondComp.render(30).join('\n'), /\[host\]/)
+
+  let vmObserved = 0
+  const unbound = makeUnboundHost({
+    cwd: dir,
+    shellOperations: {
+      exec: async () => ({ exitCode: 0 }),
+    },
+  })
+  unbound.setBashQuietObserver({
+    track: () => {
+      vmObserved += 1
+      return { onData: () => undefined, finish: () => undefined }
+    },
+  })
+  const res = await unbound.hostShellOperations.exec('true', dir, {
+    onData: () => undefined,
+  })
+  assert.equal(res.exitCode, 0)
+  assert.equal(vmObserved, 1)
+  await Effect.runPromise(unbound.close)
+}
+
 const sandboxDir = mkdtempSync(join(tmpdir(), 'dev-teca-test-'))
 try {
   checkFraming()
@@ -1995,6 +2362,7 @@ try {
   checkAppleProjectMarkersAndGuidance(sandboxDir)
   checkDoctorJsonParsing()
   await checkBashToolSandboxHint()
+  await checkHostBashApproval(sandboxDir)
   checkStructuredErrors()
   checkBroadNonGitRoots()
   checkCodemodeHint()

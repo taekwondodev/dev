@@ -78,6 +78,7 @@ export interface WorkspaceHost {
   readonly attachment: WorkspaceAttachment
   readonly delegatedCwds: readonly string[]
   readonly shellOperations: BashOperations
+  readonly hostShellOperations: BashOperations
   readonly setBashQuietObserver: (observer: BashQuietObserver | undefined) => void
   readonly writeOperations: WriteOperations
   readonly editOperations: EditOperations

@@ -107,7 +107,11 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
       return state.delegatedCwds()
     },
     shellOperations: shell.operations,
-    setBashQuietObserver: shell.setQuietObserver,
+    hostShellOperations: nativeShell.operations,
+    setBashQuietObserver: observer => {
+      shell.setQuietObserver(observer)
+      if (nativeShell !== shell) nativeShell.setQuietObserver(observer)
+    },
     writeOperations: nativeWrites.writeOperations,
     editOperations: nativeWrites.editOperations,
     isParked: state.isBlocked,
@@ -236,6 +240,7 @@ export interface UnboundHostOptions {
 export interface UnboundHost {
   readonly extensionFactory: (api: ExtensionAPI) => void
   readonly shellOperations: BashOperations
+  readonly hostShellOperations: BashOperations
   readonly setBashQuietObserver: (observer: BashQuietObserver | undefined) => void
   readonly writeOperations: WriteOperations
   readonly editOperations: EditOperations
@@ -272,6 +277,18 @@ export const makeUnboundHost = (options: UnboundHostOptions = {}): UnboundHost =
     localShell = makeLocalQuietShell()
   } else {
     localShell = makeTecaLocalQuietShell(options.sandbox)
+  }
+  let quietObserver: BashQuietObserver | undefined
+  let hostShell: ReturnType<typeof makeLocalQuietShell> | undefined
+  const getHostShell = () => {
+    if (hostShell === undefined) {
+      hostShell = makeLocalQuietShell()
+      if (quietObserver !== undefined) hostShell.setQuietObserver(quietObserver)
+    }
+    return hostShell
+  }
+  const hostShellOperations: BashOperations = {
+    exec: (command, cwd, execOptions) => getHostShell().operations.exec(command, cwd, execOptions),
   }
   const unboundRoot = options.cwd ?? options.sandbox?.primaryWorkspace
   const nativeWrites = makeNativeWrites({
@@ -348,7 +365,12 @@ export const makeUnboundHost = (options: UnboundHostOptions = {}): UnboundHost =
 
   return {
     shellOperations: localShell.operations,
-    setBashQuietObserver: localShell.setQuietObserver,
+    hostShellOperations,
+    setBashQuietObserver: observer => {
+      quietObserver = observer
+      localShell.setQuietObserver(observer)
+      hostShell?.setQuietObserver(observer)
+    },
     writeOperations: nativeWrites.writeOperations,
     editOperations: nativeWrites.editOperations,
     close: Effect.suspend(() => {
@@ -364,23 +386,18 @@ export const makeUnboundHost = (options: UnboundHostOptions = {}): UnboundHost =
         if (!isNativeWriteTool(event.toolName)) return undefined
         return Effect.runPromise(handleWriteCall(event.toolCallId, context.cwd, event.input))
       })
-      let hostUserBashOps: BashOperations | undefined
-      api.on('user_bash', () => {
-        hostUserBashOps ??= makeLocalQuietShell().operations
-        const inner = hostUserBashOps
-        return {
-          operations: {
-            exec: async (command, cwd, execOptions) => {
-              try {
-                return await inner.exec(command, cwd, execOptions)
-              } finally {
-                options.sandbox?.invalidateDirtyPaths()
-                api.events.emit(USER_BASH_DONE_EVENT, undefined)
-              }
-            },
+      api.on('user_bash', () => ({
+        operations: {
+          exec: async (command, cwd, execOptions) => {
+            try {
+              return await getHostShell().operations.exec(command, cwd, execOptions)
+            } finally {
+              options.sandbox?.invalidateDirtyPaths()
+              api.events.emit(USER_BASH_DONE_EVENT, undefined)
+            }
           },
-        }
-      })
+        },
+      }))
       api.on('tool_execution_end', event => {
         if (!nativeWrites.has(event.toolCallId)) return undefined
         return Effect.runPromise(nativeWrites.finish(event.toolCallId))
