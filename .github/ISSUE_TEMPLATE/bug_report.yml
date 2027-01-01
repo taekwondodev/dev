@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Report observed failures and verified facts only. **Do not include a proposed fix or implementation** so the investigating agent forms an independent diagnosis. Dev targets one macOS user under cooperative trust without an OS sandbox (see `SECURITY.md` and `docs/ARCHITECTURE.md`).
+        Report observed failures and verified facts only. **Do not include a proposed fix or implementation** so the investigating agent forms an independent diagnosis. Dev targets one macOS user with `teca` VM sandboxing by default (see `SECURITY.md` and `docs/ARCHITECTURE.md`).
 
   - type: dropdown
     id: ownership-area
@@ -15,6 +15,7 @@ body:
       description: Select the area in `docs/ARCHITECTURE.md#ownership` where the failure occurs.
       options:
         - Dev launcher (profiles, Pi resolution, startup, private data paths)
+        - Embedded sandbox (teca VM, host/VM routing, UDS client, hints)
         - Work controller (background commands, delegated agents, usage, delivery)
         - Workspace authority (concurrent Git checkouts, worktree isolation, release)
         - URL reader (retrieval, extraction, snapshots, in-process Chrome rendering)
@@ -30,7 +31,7 @@ body:
       label: Primary impact
       options:
         - Human time / blocked workflow
-        - Critical-path speed (cold startup, prompt-cache/compaction, tool friction, Git/worktree)
+        - Critical-path speed (cold startup, prompt-cache/compaction, tool friction, Git/worktree, teca sandbox parity)
         - Cooperative integrity or data safety
         - Model or user-facing text clarity
         - Other
@@ -75,5 +76,5 @@ body:
           required: true
         - label: This failure was observed in a real session or test (not a hypothetical bypass without evidence).
           required: true
-        - label: This stays within single macOS user, cooperative trust (no OS sandbox), and Pi's seam-only fork boundary (ADR 0013).
+        - label: This stays within single macOS user, the `teca` VM sandbox boundary (`SECURITY.md`, ADR 0014), and Pi's seam-only fork boundary (ADR 0013).
           required: true

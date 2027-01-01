@@ -4,7 +4,7 @@ Builds on [ADR 0005](0005-scoped-runtime-coordination.md).
 
 ## Retention admission
 
-- **Under workspace authority:** Conversation deletion stays under workspace coordination ([#167](https://github.com/taekwondodev/dev/issues/167)), separate from workspace release. Inventory runs outside deletion admission so history scans never block navigation; quota counts skip opening the authority worker when within quota ([#394](https://github.com/taekwondodev/dev/issues/394)).
+- **Under workspace authority:** Conversation deletion stays under workspace coordination ([#167](https://github.com/taekwondodev/dev/issues/167)), separate from workspace release. Inventory runs outside deletion admission so history scans never block navigation; quota counts skip opening the authority database when within quota ([#394](https://github.com/taekwondodev/dev/issues/394)).
 - **One-shot cleanup process:** Runs detached with its own installation/source claims. A thread cannot outlive the launcher; a daemon adds an unnecessary long-lived owner. Preference publication and temp-file deletion share exclusion because age or filename cannot prove abandonment.
 
 ## Transitions and session commands

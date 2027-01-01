@@ -1,6 +1,6 @@
 # ADR 0005: Scoped admission for concurrent dev sessions
 
-Coordinate cooperating dev runtimes with account-wide workspace reservations and kernel-lock gates, using the checkout as the contention unit ([#18](https://github.com/taekwondodev/dev/issues/18), [#27](https://github.com/taekwondodev/dev/issues/27#issuecomment-5795675435), [#31](https://github.com/taekwondodev/dev/issues/31#issuecomment-5798717688)). This is cooperative coordination, not an OS sandbox.
+Coordinate cooperating dev runtimes with account-wide workspace reservations and kernel-lock gates, using the checkout as the contention unit ([#18](https://github.com/taekwondodev/dev/issues/18), [#27](https://github.com/taekwondodev/dev/issues/27#issuecomment-5795675435), [#31](https://github.com/taekwondodev/dev/issues/31#issuecomment-5798717688)). Workspace coordination itself is cooperative, not an OS sandbox; agent shell sandboxing is handled separately by `teca` ([ADR 0014](0014-teca-split-brain-sandbox.md)).
 
 ## Gates, identity, and lock ordering
 

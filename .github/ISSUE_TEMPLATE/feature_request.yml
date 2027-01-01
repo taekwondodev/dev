@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Dev optimizes **human time to an accepted result** and actively maximizes speed on **cold startup, prompt-cache and compaction continuity, tool-turn overhead and friction, and concurrent Git/worktree operations**. High internal complexity is justified only on the critical path or with observed real-session usage or failures (`docs/performance/usage-baseline.json`). **Do not include a proposed solution or implementation** so the investigating agent evaluates tradeoffs independently.
+        Dev optimizes **human time to an accepted result** and actively maximizes speed on **cold startup, prompt-cache and compaction continuity, tool-turn overhead and friction, concurrent Git/worktree operations, and `teca` sandbox parity**. High internal complexity is justified only on the critical path or with observed real-session usage or failures (`docs/performance/usage-baseline.json`). **Do not include a proposed solution or implementation** so the investigating agent evaluates tradeoffs independently.
 
   - type: dropdown
     id: ownership-area
@@ -15,6 +15,7 @@ body:
       description: Select the area in `docs/ARCHITECTURE.md#ownership` this request touches.
       options:
         - Dev launcher (profiles, Pi resolution, startup, private data paths)
+        - Embedded sandbox (teca VM, host/VM routing, UDS client, hints)
         - Work controller (background commands, delegated agents, usage, delivery)
         - Workspace authority (concurrent Git checkouts, worktree isolation, release)
         - URL reader (retrieval, extraction, snapshots, in-process Chrome rendering)
@@ -33,6 +34,7 @@ body:
         - Prompt-cache or compaction continuity
         - Tool-turn overhead or friction
         - Concurrent Git checkout or worktree speed/safety
+        - Embedded VM sandbox (`teca`) parity
         - Human time to an accepted result (non-critical path; requires cited real-session evidence)
     validations:
       required: true
@@ -60,7 +62,7 @@ body:
       options:
         - label: This request describes the problem, evidence, and desired outcome only, with no proposed solution or implementation.
           required: true
-        - label: Stays within single macOS user and cooperative trust (no OS sandbox, no cross-platform or multi-machine sync).
+        - label: Stays within single macOS user, the `teca` VM sandbox boundary (`SECURITY.md`, ADR 0014), and no cross-platform or multi-machine sync.
           required: true
         - label: Keeps `vendor/pi` seam-only (inference, TUI core, session persistence, and skill expansion stay in Pi per ADR 0013).
           required: true

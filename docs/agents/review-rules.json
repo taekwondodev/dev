@@ -11,6 +11,7 @@
     "src/core/dist-bundle.ts",
     "src/core/lock-file.ts",
     "src/core/teca-client.ts",
+    "src/core/teca-client/**",
     "src/native/**",
     "src/workspace/authority.ts",
     "src/workspace/authority/**",
@@ -25,6 +26,7 @@
     "src/work/store/**",
     "src/web/network.ts",
     "src/web/session-renderer.ts",
+    "src/web/browser/proxy.ts",
     "scripts/build-pi.ts",
     "scripts/code-policy.ts"
   ]
