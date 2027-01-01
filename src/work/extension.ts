@@ -71,6 +71,7 @@ export interface WorkExtensionOptions {
   readonly quietAfterMs?: number
   readonly now?: () => number
   readonly sandbox?: TecaSession
+  readonly processRefusal?: string
 }
 
 export interface WorkExtension {

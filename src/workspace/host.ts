@@ -60,6 +60,9 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
   const nativeWrites = makeNativeWrites({
     runPromise: state.runPromise,
     onError: message => notify(state.currentContext, message, 'error'),
+    onWriteComplete: path => {
+      options.sandbox?.recordDirtyPath(state.activeAttachment.binding.cwd, path)
+    },
   })
   const pendingShells = makePendingShellQueue(state)
   const shellAuthorizer = makeShellAuthorizer(state, pendingShells)
@@ -82,6 +85,9 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
     userShell: nativeShell,
     pendingShells,
     requestHandoff: handoff.requestHandoff,
+    onUserBash: () => {
+      options.sandbox?.invalidateDirtyPaths()
+    },
   })
   const runtimeLifecycle = makeHostRuntime(state, {
     settleNativeWrites: nativeWrites.settle,
@@ -218,6 +224,7 @@ export interface UnboundHostOptions {
   readonly dataHome?: string
   readonly canResumeSession?: (targetSessionFile: string) => Effect.Effect<string | undefined>
   readonly sandbox?: TecaSession
+  readonly shellOperations?: BashOperations
 }
 
 export interface UnboundHost {
@@ -249,8 +256,14 @@ export const makeUnboundHost = (options: UnboundHostOptions = {}): UnboundHost =
     options.dataHome === undefined ? undefined : canonicalDirOrResolved(options.dataHome)
   const { canResumeSession } = options
   let closed = false
-  const localShell =
-    options.sandbox === undefined ? makeLocalQuietShell() : makeTecaLocalQuietShell(options.sandbox)
+  let localShell
+  if (options.shellOperations !== undefined) {
+    localShell = { operations: options.shellOperations, setQuietObserver: () => undefined }
+  } else if (options.sandbox === undefined) {
+    localShell = makeLocalQuietShell()
+  } else {
+    localShell = makeTecaLocalQuietShell(options.sandbox)
+  }
   const nativeWrites = makeNativeWrites({
     runPromise: Effect.runPromise,
     onError: () => undefined,

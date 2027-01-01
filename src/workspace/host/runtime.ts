@@ -172,7 +172,19 @@ export const makeHostRuntime = (state: HostState, deps: HostRuntimeDeps): HostRu
     state.activeAttachment = attachment
     state.activeConversation = nextIdentity
     state.activeManager = state.runtime?.session.sessionManager
-    if (previous !== attachment && !continuing) yield* state.closeAttachmentOnce(previous)
+    if (previous !== attachment && !continuing) {
+      const { sandbox } = state
+      const previousCwd = previous.binding.cwd
+      if (
+        sandbox !== undefined &&
+        resolve(previousCwd) !== resolve(attachment.binding.cwd) &&
+        resolve(previousCwd) !== resolve(sandbox.primaryWorkspace)
+      ) {
+        sandbox.invalidateDirtyPaths(previousCwd)
+        void sandbox.detachWorktree(previousCwd).catch(() => undefined)
+      }
+      yield* state.closeAttachmentOnce(previous)
+    }
     const owner = state.replacement
     if (owner !== undefined && !continuing) {
       const expectedId = nextIdentity.sessionId

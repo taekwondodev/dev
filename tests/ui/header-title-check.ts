@@ -229,6 +229,64 @@ await claim(
       const altHeader = requireFactory()({}, theme)
       assert.match(stripAnsi(altHeader.render(120)[2] ?? ''), /^          option\+x interrupt · /)
       tui.setKeybindings(KeybindingsManager.create())
+
+      const makeModeHeader = async (sandboxMode: 'teca' | 'no-sandbox') => {
+        const modeHandlers = new Map<string, (...args: unknown[]) => unknown>()
+        const modePi = {
+          on: (name: string, handler: (...args: unknown[]) => unknown) => {
+            modeHandlers.set(name, handler)
+          },
+        } as unknown as ExtensionAPI
+        createHeaderExtension({
+          version: pi.VERSION,
+          terminalModule: () => tui as unknown as TerminalModule,
+          logoPath,
+          sandboxMode,
+        })(modePi)
+        const modeSlot: { factory: HeaderComponentFactory | undefined } = { factory: undefined }
+        await modeHandlers.get('session_start')?.({}, {
+          mode: 'tui',
+          sessionManager: {
+            getEntries: () => [
+              { type: 'custom', customType: 'dev/profile', data: { profile: 'dev' } },
+            ],
+          },
+          ui: {
+            setHeader: (factory: HeaderComponentFactory | undefined) => {
+              modeSlot.factory = factory
+            },
+          },
+        } as unknown as ExtensionContext)
+        assert.ok(modeSlot.factory !== undefined)
+        return modeSlot.factory({}, theme)
+      }
+
+      tuiImage.setCapabilities({ images: null, trueColor: true, hyperlinks: true })
+      const tecaHeader = await makeModeHeader('teca')
+      const tecaLines = tecaHeader.render(120)
+      assert.equal(stripAnsi(tecaLines[0] ?? ''), `dev dev · Pi ${pi.VERSION} · teca`)
+      assert.equal(
+        stripAnsi(tecaLines[1] ?? ''),
+        'escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! host · /hotkeys all keys'
+      )
+      const tecaNarrow = tecaHeader.render(22)
+      assert.ok(
+        tui.visibleWidth(tecaNarrow[0] ?? '') <= 22 && tui.visibleWidth(tecaNarrow[1] ?? '') <= 22
+      )
+
+      const noSandboxHeader = await makeModeHeader('no-sandbox')
+      const noSandboxLines = noSandboxHeader.render(120)
+      assert.equal(stripAnsi(noSandboxLines[0] ?? ''), `dev dev · Pi ${pi.VERSION} · no sandbox`)
+      assert.ok((noSandboxLines[0] ?? '').includes(theme.fg('warning', 'no sandbox')))
+      assert.equal(
+        stripAnsi(noSandboxLines[1] ?? ''),
+        'escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · /hotkeys all keys'
+      )
+      const noSandboxNarrow = noSandboxHeader.render(22)
+      assert.ok(
+        tui.visibleWidth(noSandboxNarrow[0] ?? '') <= 22 &&
+          tui.visibleWidth(noSandboxNarrow[1] ?? '') <= 22
+      )
     } finally {
       mock.restoreAll()
       syncBuiltinESMExports()

@@ -270,8 +270,24 @@ export const makeJobSettlement = (
       job.sandboxAbort.abort()
       yield* Deferred.await(job.settled).pipe(Effect.timeoutOption('5 seconds'))
       if (isAttemptActive(job.attempt) && job.finishing === undefined) {
-        const finished = yield* Effect.result(finish(job))
-        if (Result.isFailure(finished)) yield* failObservation(job, finished.failure)
+        const { sandboxRequestId } = job
+        const { sandbox } = ctx
+        const inspection =
+          sandboxRequestId !== undefined && sandbox !== undefined
+            ? yield* Effect.tryPromise({
+                try: () => sandbox.inspectExec(sandboxRequestId),
+                catch: () => undefined,
+              }).pipe(Effect.orElseSucceed(() => undefined))
+            : undefined
+        if (inspection?.alive === true) {
+          yield* failObservation(
+            job,
+            new Error('Cancellation requested but sandboxed process is still alive')
+          )
+        } else {
+          const finished = yield* Effect.result(finish(job))
+          if (Result.isFailure(finished)) yield* failObservation(job, finished.failure)
+        }
       }
       return yield* Deferred.await(job.settled)
     }

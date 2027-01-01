@@ -52,6 +52,7 @@ export const createWorkRuntime = (
     quietAfterMs,
     now = Date.now,
     sandbox,
+    processRefusal,
   }: WorkExtensionOptions,
   hydrated: WorkRuntimeHydration
 ): WorkRuntime => {
@@ -109,6 +110,7 @@ export const createWorkRuntime = (
                   },
             ...(host === undefined ? {} : { host }),
             ...(sandbox === undefined ? {} : { sandbox }),
+            ...(processRefusal === undefined ? {} : { processRefusal }),
             ...(quietAfterMs === undefined ? {} : { quietAfterMs }),
             onQuiet: change => {
               if (!isActiveOwner()) return

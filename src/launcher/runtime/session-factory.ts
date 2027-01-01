@@ -25,7 +25,7 @@ import { filterLegacyVisualExtensions } from '../../core/legacy-visual-packages.
 import { loadPiMcpInternals, loadPiProjectTrustResolver } from '../../core/pi-internals.ts'
 import type { PiApi } from '../../core/pi-runtime.ts'
 import type { LeadProgramStatus } from '../../core/program-status.ts'
-import type { TecaSession } from '../../core/teca-client.ts'
+import { hasAppleProjectMarkers, type TecaSession } from '../../core/teca-client.ts'
 import type { TerminalModuleSource } from '../../core/terminal-module.ts'
 import type { SessionRenderer, WebReader } from '../../web/index.ts'
 import type { WorkspaceAttachment } from '../../workspace/domain.ts'
@@ -94,7 +94,13 @@ const CANNOT_INSPECT_SESSION = 'Cannot inspect that conversation before switchin
 const NON_GIT_SWITCH_REFUSAL =
   'Quit and reopen dev inside that repository to resume a Git-repository conversation.'
 export const TECA_SANDBOX_GUIDANCE =
-  'Shell commands (bash, work processes) run inside an air-gapped macOS VM (teca) with .git mounted read-only and network egress disabled by default. Do not run git writes (git add/commit/push), gh, or unallowlisted network commands in bash; ask the user to run them on the host via !<cmd> (or allowlist domains in .teca.toml). Use `teca-sim run -- <cmd>` for iOS Simulator runs (exports `TECA_SIM_UDID`; add `--shared` for concurrent tests) and `teca-sim build -- <xcodebuild args>` for cached Xcode builds.'
+  'Shell commands (bash, work processes) run inside an air-gapped macOS VM (teca) with .git mounted read-only and network egress disabled by default. Use read_url for public web pages, docs, or APIs. Host-only paths (such as task artifacts) use read/edit/write and are not visible inside sandboxed bash. Do not run git writes (commit, push, checkout -b, tag), gh, or unallowlisted network commands in bash; ask the user to run them on the host via the ! shortcut (or allowlist domains in .teca.toml).'
+export const TECA_IOS_SIMULATOR_GUIDANCE =
+  'For iOS Simulator runs, wrap commands with `teca-sim run -- <cmd>` (exports `TECA_SIM_UDID`; add `--shared` for concurrent tests) and use `teca-sim build -- <xcodebuild args>` for cached Xcode builds.'
+export const tecaSandboxGuidanceFor = (cwd: string): string =>
+  hasAppleProjectMarkers(cwd)
+    ? `${TECA_SANDBOX_GUIDANCE} ${TECA_IOS_SIMULATOR_GUIDANCE}`
+    : TECA_SANDBOX_GUIDANCE
 
 export type RuntimeParts = {
   readonly api: PiApi
@@ -108,7 +114,10 @@ export type RuntimeParts = {
   readonly terminalModule: TerminalModuleSource
   readonly programStatus: LeadProgramStatus
   readonly sandbox?: TecaSession
+  readonly sandboxMode?: 'teca' | 'no-sandbox'
+  readonly processRefusal?: string
   readonly onUpdateUi?: (ui: ExtensionUIContext) => void
+  readonly onPrewarmUi?: (ui: ExtensionUIContext) => void
   readonly modelRuntime?: Effect.Effect<ModelRuntime, LauncherError>
   readonly model?: SessionModel
   readonly extensions?: (dev: readonly NamedExtension[], cwd: string) => readonly InlineExtension[]
@@ -488,7 +497,10 @@ const createRuntime = Effect.fnUntraced(function* (
       terminalModule: parts.terminalModule.current,
     })
     .pipe(Effect.mapError(error => toLauncherError(error, 'Cannot load background compaction')))
-  const codemodeOutputLimit = sessionModules.codemodeOutputLimitExtension
+  const codemodeOutputLimit =
+    parts.sandbox === undefined
+      ? sessionModules.codemodeOutputLimitExtension
+      : sessionModules.createCodemodeOutputLimitExtension({ sandboxed: true })
   const providerForwarder = createProviderExtensionForwarder()
   let sessionServices: AgentSessionServices | undefined
   const work = yield* fromSync('Cannot create background-work extension', () =>
@@ -496,6 +508,7 @@ const createRuntime = Effect.fnUntraced(function* (
       dataHome,
       profile: profile.name,
       ...(parts.sandbox === undefined ? {} : { sandbox: parts.sandbox }),
+      ...(parts.processRefusal === undefined ? {} : { processRefusal: parts.processRefusal }),
       host: {
         pi: {
           api,
@@ -641,6 +654,7 @@ const createRuntime = Effect.fnUntraced(function* (
       api,
       terminalModule: parts.terminalModule.current,
       programStatus: parts.programStatus,
+      ...(parts.sandboxMode === undefined ? {} : { sandboxMode: parts.sandboxMode }),
     }),
     ...(parts.onUpdateUi === undefined
       ? []
@@ -654,11 +668,23 @@ const createRuntime = Effect.fnUntraced(function* (
             },
           },
         ]),
+    ...(parts.onPrewarmUi === undefined
+      ? []
+      : [
+          {
+            name: 'dev:teca-prewarm-notice',
+            factory: (pi: ExtensionAPI) => {
+              pi.on('session_start', (_event, ctx) => {
+                if (ctx.mode === 'tui') parts.onPrewarmUi?.(ctx.ui)
+              })
+            },
+          },
+        ]),
   ]
   const appendSystemPrompt = [
     profile.guidance,
     ...(bound === undefined ? [sessionModules.NON_GIT_SESSION_GUIDANCE] : []),
-    ...(parts.sandbox === undefined ? [] : [TECA_SANDBOX_GUIDANCE]),
+    ...(parts.sandbox === undefined ? [] : [tecaSandboxGuidanceFor(cwd)]),
   ]
   const services = yield* fromPromise('Cannot create Pi session services', () =>
     api.createAgentSessionServices({
@@ -728,6 +754,13 @@ const createRuntime = Effect.fnUntraced(function* (
                 ? host.workspaceHost.shellOperations
                 : host.unboundHost.shellOperations,
             commandPrefix: settingsManager.getShellCommandPrefix(),
+            terminalModule: parts.terminalModule.current,
+            ...(parts.sandbox === undefined
+              ? {}
+              : {
+                  classifyHint: (output, command) =>
+                    sessionModules.classifyTecaFailure(output, command, { role: 'lead' }),
+                }),
           })
         ),
         api.defineTool(

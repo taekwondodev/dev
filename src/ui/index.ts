@@ -20,6 +20,7 @@ export interface VisualExtensionsOptions {
   readonly terminalModule: () => TerminalModule | undefined
   readonly programStatus: LeadProgramStatus
   readonly logoPath?: string
+  readonly sandboxMode?: 'teca' | 'no-sandbox'
 }
 
 export const UI_TITLE_EXTENSION = 'dev:ui-title'
@@ -37,6 +38,7 @@ export const createVisualExtensions = (
       version: options.api.VERSION,
       terminalModule: options.terminalModule,
       ...(options.logoPath === undefined ? {} : { logoPath: options.logoPath }),
+      ...(options.sandboxMode === undefined ? {} : { sandboxMode: options.sandboxMode }),
     }),
   },
   { name: UI_FOOTER_EXTENSION, factory: createFooterExtension(options.terminalModule) },

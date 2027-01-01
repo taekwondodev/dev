@@ -60,8 +60,9 @@ const NO_FOLLOW_ACCESS = constants.O_RDWR | constants.O_NOFOLLOW | constants.O_N
 export const makeNativeWrites = (options: {
   readonly runPromise: <A, E>(effect: Effect.Effect<A, E>) => Promise<A>
   readonly onError: (message: string) => void
+  readonly onWriteComplete?: (path: string) => void
 }): NativeWrites => {
-  const { runPromise, onError } = options
+  const { runPromise, onError, onWriteComplete } = options
   const writes = new Map<string, NativeWrite>()
   const inFlight = new Set<Deferred.Deferred<void>>()
   let closing = false
@@ -157,6 +158,7 @@ export const makeNativeWrites = (options: {
           })
         await handle.truncate(0)
         await handle.writeFile(content, { encoding: 'utf-8' })
+        onWriteComplete?.(path)
       } finally {
         try {
           await handle.close()

@@ -1,27 +1,39 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync, chmodSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, chmodSync } from 'node:fs'
 import { createServer, type Socket } from 'node:net'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as Effect from 'effect/Effect'
+import { createDevBashToolDefinition } from '../src/core/bash-tool.ts'
 import {
   BINARY_TAG_STDERR,
   BINARY_TAG_STDOUT,
   encodeBinaryFrame,
   encodeJsonFrame,
+  hasAppleProjectMarkers,
   makeTecaSession,
+  parseTecaDoctorJson,
+  parseTecaUpErrorJson,
   resolveTecaBin,
+  TECA_PROTOCOL_VERSION,
+  TecaError,
   TecaFrameDecoder,
   type TecaUpResult,
 } from '../src/core/teca-client.ts'
-import { parseArgs } from '../src/launcher/runtime/cli.ts'
-import { TECA_SANDBOX_GUIDANCE } from '../src/launcher/runtime/session-factory.ts'
+import { withRecoveryHint } from '../src/launcher/codemode-output-limit.ts'
+import { isBroadNonGitRoot, parseArgs } from '../src/launcher/runtime/cli.ts'
+import {
+  TECA_IOS_SIMULATOR_GUIDANCE,
+  TECA_SANDBOX_GUIDANCE,
+  tecaSandboxGuidanceFor,
+} from '../src/launcher/runtime/session-factory.ts'
 import type {
   WorkspaceAttachment,
   WorkspaceExecutionFact,
   WorkspaceGrant,
 } from '../src/workspace/domain.ts'
 import {
+  classifyTecaFailure,
   makeTecaLocalQuietShell,
   makeTecaWorkspaceShell,
   OFFLINE_EGRESS_HINT,
@@ -118,9 +130,333 @@ const checkHints = (): void => {
   assert.equal(tecaFailureHint('error: cannot find value foo in scope', 'swift test'), undefined)
   assert.equal(tecaFailureHint('fatal: not a git repository', 'git status'), undefined)
   assert.equal(tecaFailureHint('assertion failed: 1 !== 2'), undefined)
-  assert.match(TECA_SANDBOX_GUIDANCE, /teca-sim run -- <cmd>/)
-  assert.match(TECA_SANDBOX_GUIDANCE, /TECA_SIM_UDID/)
-  assert.match(TECA_SANDBOX_GUIDANCE, /teca-sim build -- <xcodebuild args>/)
+  assert.doesNotMatch(TECA_SANDBOX_GUIDANCE, /teca-sim/)
+  assert.match(TECA_SANDBOX_GUIDANCE, /! shortcut/)
+  assert.match(TECA_IOS_SIMULATOR_GUIDANCE, /teca-sim run -- <cmd>/)
+  assert.match(TECA_IOS_SIMULATOR_GUIDANCE, /TECA_SIM_UDID/)
+  assert.match(TECA_IOS_SIMULATOR_GUIDANCE, /teca-sim build -- <xcodebuild args>/)
+  assert.match(TECA_SANDBOX_GUIDANCE, /read_url/)
+  assert.match(TECA_SANDBOX_GUIDANCE, /artifacts/)
+
+  assert.match(OFFLINE_EGRESS_HINT, /read_url/)
+  const leadGit = classifyTecaFailure(
+    "fatal: Unable to create '/repo/.git/index.lock': Read-only file system",
+    'git commit -m "fix"'
+  )
+  assert.equal(leadGit?.kind, 'git-ro')
+  assert.equal(leadGit?.label, '.git ro')
+  assert.equal(leadGit?.summary, 'run on host:')
+  assert.equal(leadGit?.suggestedCommand, '!git commit -m "fix"')
+  assert.doesNotMatch(leadGit?.modelText ?? '', /!git add/)
+  assert.match(leadGit?.modelText ?? '', /! shortcut/)
+  const leadGitAlreadyBang = classifyTecaFailure(
+    "fatal: Unable to create '/repo/.git/index.lock': Read-only file system",
+    '!git push'
+  )
+  assert.equal(leadGitAlreadyBang?.suggestedCommand, '!git push')
+  const leadGitMultiline = classifyTecaFailure(
+    "fatal: Unable to create '/repo/.git/index.lock': Read-only file system",
+    'git add .\ngit commit -m "fix"'
+  )
+  assert.equal(leadGitMultiline?.suggestedCommand, undefined)
+  const childGit = classifyTecaFailure(
+    "fatal: Unable to create '/repo/.git/index.lock': Read-only file system",
+    'git commit -m "fix"',
+    { role: 'child' }
+  )
+  assert.equal(childGit?.kind, 'git-ro')
+  assert.equal(childGit?.suggestedCommand, undefined)
+  assert.match(childGit?.modelText ?? '', /parent conversation/i)
+  assert.doesNotMatch(childGit?.modelText ?? '', /ask the user/i)
+
+  const offlineCmd = classifyTecaFailure(
+    'curl: (6) Could not resolve host: example.com',
+    'curl https://example.com'
+  )
+  assert.equal(offlineCmd?.kind, 'offline')
+  assert.equal(offlineCmd?.label, 'offline')
+  assert.equal(offlineCmd?.suggestedCommand, '!curl https://example.com')
+
+  const childOffline = classifyTecaFailure(
+    'curl: (6) Could not resolve host: example.com',
+    undefined,
+    {
+      role: 'child',
+    }
+  )
+  assert.equal(childOffline?.kind, 'offline')
+  assert.equal(childOffline?.suggestedCommand, undefined)
+  assert.match(childOffline?.modelText ?? '', /read_url/)
+  assert.match(childOffline?.modelText ?? '', /parent conversation/i)
+  assert.doesNotMatch(childOffline?.modelText ?? '', /ask the user/i)
+
+  const simCmd = classifyTecaFailure('No devices are booted', 'xcodebuild test')
+  assert.equal(simCmd?.kind, 'simulator')
+  assert.equal(simCmd?.label, 'sim busy')
+  assert.equal(simCmd?.suggestedCommand, 'teca-sim run -- xcodebuild test')
+  const simAlreadyWrapped = classifyTecaFailure(
+    'No devices are booted',
+    'teca-sim run -- xcodebuild test'
+  )
+  assert.equal(simAlreadyWrapped?.suggestedCommand, 'teca-sim run -- xcodebuild test')
+
+  const missingTool = classifyTecaFailure('/bin/bash: line 1: xcodebuild: command not found')
+  assert.equal(missingTool?.kind, 'toolchain')
+  assert.equal(missingTool?.label, 'no xcodebuild')
+  assert.equal(missingTool?.suggestedCommand, undefined)
+  assert.match(missingTool?.modelText ?? '', /\.teca\.toml/)
+  assert.match(missingTool?.modelText ?? '', /teca init/)
+  assert.match(missingTool?.modelText ?? '', /teca save/)
+}
+
+const checkAppleProjectMarkersAndGuidance = (dir: string): void => {
+  const plainDir = join(dir, 'plain-node')
+  mkdirSync(plainDir)
+  writeFileSync(join(plainDir, 'package.json'), '{}\n')
+  assert.equal(hasAppleProjectMarkers(plainDir), false)
+  const plainGuidance = tecaSandboxGuidanceFor(plainDir)
+  assert.equal(plainGuidance, TECA_SANDBOX_GUIDANCE)
+  assert.doesNotMatch(plainGuidance, /teca-sim/)
+
+  const swiftPkgDir = join(dir, 'swift-pkg')
+  mkdirSync(swiftPkgDir)
+  writeFileSync(join(swiftPkgDir, 'Package.swift'), '// swift-tools-version: 5.9\n')
+  assert.equal(hasAppleProjectMarkers(swiftPkgDir), true)
+  assert.equal(
+    tecaSandboxGuidanceFor(swiftPkgDir),
+    `${TECA_SANDBOX_GUIDANCE} ${TECA_IOS_SIMULATOR_GUIDANCE}`
+  )
+
+  const xcodeProjDir = join(dir, 'xcode-proj')
+  mkdirSync(join(xcodeProjDir, 'App.xcodeproj'), { recursive: true })
+  assert.equal(hasAppleProjectMarkers(xcodeProjDir), true)
+  assert.match(tecaSandboxGuidanceFor(xcodeProjDir), /teca-sim run -- <cmd>/)
+
+  const xcodeWsDir = join(dir, 'xcode-ws')
+  mkdirSync(join(xcodeWsDir, 'App.xcworkspace'), { recursive: true })
+  assert.equal(hasAppleProjectMarkers(xcodeWsDir), true)
+  assert.match(tecaSandboxGuidanceFor(xcodeWsDir), /teca-sim build -- <xcodebuild args>/)
+
+  assert.equal(hasAppleProjectMarkers(join(dir, 'does-not-exist')), false)
+}
+
+const checkDoctorJsonParsing = (): void => {
+  const okReport = parseTecaDoctorJson(
+    JSON.stringify({
+      checks: [
+        { name: 'virtualization', status: 'ok', summary: 'supported' },
+        { name: 'images', status: 'ok', summary: '2 golden images ready' },
+      ],
+      passed: true,
+    })
+  )
+  assert.equal(okReport?.passed, true)
+  assert.equal(okReport?.checks.length, 2)
+  assert.equal(okReport?.checks[1]?.summary, '2 golden images ready')
+
+  const warnFailReport = parseTecaDoctorJson(
+    JSON.stringify({
+      checks: [
+        { name: 'images', status: 'warn', summary: '1 stale image', hint: 'run teca gc' },
+        { name: 'disk', status: 'fail', summary: 'low space' },
+      ],
+      passed: false,
+    })
+  )
+  assert.equal(warnFailReport?.passed, false)
+  assert.equal(warnFailReport?.checks[0]?.hint, 'run teca gc')
+  assert.equal(warnFailReport?.checks[1]?.status, 'fail')
+
+  assert.equal(parseTecaDoctorJson(''), undefined)
+  assert.equal(parseTecaDoctorJson('not json'), undefined)
+  assert.equal(parseTecaDoctorJson(JSON.stringify({ checks: [], passed: 'yes' })), undefined)
+  assert.equal(
+    parseTecaDoctorJson(
+      JSON.stringify({
+        checks: [{ name: 'x', status: 'unknown', summary: 'bad' }],
+        passed: true,
+      })
+    ),
+    undefined
+  )
+}
+
+const checkBashToolSandboxHint = async (): Promise<void> => {
+  const hint = classifyTecaFailure(
+    "fatal: Unable to create '/repo/.git/index.lock': Read-only file system",
+    'git commit -m "fix"'
+  )
+  assert.ok(hint !== undefined)
+  const rawOutput = `fatal: Unable to create '/repo/.git/index.lock': Read-only file system\n\n${hint.modelText}\n\nCommand exited with code 128`
+  const seenInnerLastComponents: unknown[] = []
+  const baseComponent = {
+    render: (width: number) => [`base(${width})`],
+    invalidate: () => undefined,
+  }
+  const fakeApi = {
+    createBashToolDefinition: () => ({
+      name: 'bash',
+      label: 'bash',
+      description: 'bash',
+      parameters: {},
+      execute: async () => ({
+        content: [{ type: 'text' as const, text: rawOutput }],
+        details: { existing: 'kept' },
+        isError: true,
+      }),
+      renderResult: (
+        result: { content: readonly { type: string; text?: string }[] },
+        _options: unknown,
+        _theme: unknown,
+        context: { lastComponent?: unknown }
+      ) => {
+        seenInnerLastComponents.push(context.lastComponent)
+        const text = result.content
+          .flatMap(item => (item.type === 'text' && item.text !== undefined ? [item.text] : []))
+          .join('\n')
+        return {
+          render: () => text.split('\n'),
+          invalidate: () => {
+            baseComponent.invalidate()
+          },
+        }
+      },
+    }),
+  }
+
+  const tool = createDevBashToolDefinition(fakeApi as never, '/repo', {
+    classifyHint: (output, command) => classifyTecaFailure(output, command, { role: 'lead' }),
+  })
+  const result = await tool.execute(
+    'call-1',
+    { command: 'git commit -m "fix"' },
+    undefined,
+    undefined,
+    {} as never
+  )
+  const modelContent = result.content
+    .flatMap(item => (item.type === 'text' ? [item.text] : []))
+    .join('\n')
+  assert.ok(modelContent.includes('[sandbox hint]'))
+  assert.deepEqual(result.details, { existing: 'kept', sandboxHint: hint })
+
+  const theme = {
+    fg: (_color: string, value: string) => value,
+  }
+  assert.ok(tool.renderResult !== undefined)
+  const component = tool.renderResult(
+    result as never,
+    { expanded: false, isPartial: false } as never,
+    theme as never,
+    {} as never
+  )
+  const rendered = component.render(80).join('\n')
+  assert.equal(rendered.includes('[sandbox hint]'), false)
+  assert.ok(rendered.includes('[teca: .git ro]  run on host:'))
+  assert.ok(rendered.includes('  !git commit -m "fix"'))
+  assert.ok(rendered.includes('Command exited with code 128'))
+
+  tool.renderResult(
+    result as never,
+    { expanded: false, isPartial: false } as never,
+    theme as never,
+    { lastComponent: component } as never
+  )
+  assert.notEqual(seenInnerLastComponents[1], component)
+  assert.ok(seenInnerLastComponents[1] !== undefined)
+
+  const okApi = {
+    createBashToolDefinition: () => ({
+      name: 'bash',
+      label: 'bash',
+      description: 'bash',
+      parameters: {} as never,
+      execute: async () => ({
+        content: [{ type: 'text' as const, text: 'src/teca-shell.ts: Could not resolve host' }],
+        details: { existing: 'ok' },
+      }),
+    }),
+  }
+  const okTool = createDevBashToolDefinition(okApi as never, '/repo', {
+    classifyHint: (output, command) => classifyTecaFailure(output, command, { role: 'lead' }),
+  })
+  const okResult = await okTool.execute(
+    'call-ok',
+    { command: 'grep "Could not resolve host" src/teca-shell.ts' },
+    undefined,
+    undefined,
+    {} as never
+  )
+  assert.deepEqual(okResult.details, { existing: 'ok' })
+}
+
+const checkStructuredErrors = (): void => {
+  const unsafe = parseTecaUpErrorJson(
+    '',
+    JSON.stringify({
+      error: {
+        code: 'unsafe_workspace_root',
+        message: 'Refusing to mount /Users/test',
+        recovery: 'Pick a project directory.',
+      },
+    })
+  )
+  assert.equal(unsafe?.code, 'unsafe_workspace_root')
+  assert.equal(unsafe?.recoverable, false)
+  assert.equal(unsafe?.recovery, 'Pick a project directory.')
+
+  const missingImg = parseTecaUpErrorJson(
+    JSON.stringify({
+      error: {
+        code: 'missing_image',
+        message: 'Golden image not found',
+      },
+    }),
+    ''
+  )
+  assert.equal(missingImg?.code, 'missing_image')
+  assert.equal(missingImg?.recoverable, false)
+
+  const busy = parseTecaUpErrorJson(
+    '',
+    'warning line\n{"error":{"code":"vm_cap_busy","message":"2 VMs already running"}}'
+  )
+  assert.equal(busy?.code, 'vm_cap_busy')
+  assert.equal(busy?.recoverable, false)
+
+  assert.equal(parseTecaUpErrorJson('plain stdout', 'plain stderr'), undefined)
+}
+
+const checkBroadNonGitRoots = (): void => {
+  const home = homedir()
+  assert.equal(isBroadNonGitRoot('/'), true)
+  assert.equal(isBroadNonGitRoot(home), true)
+  assert.equal(isBroadNonGitRoot(join(home, 'Library')), true)
+  assert.equal(isBroadNonGitRoot(join(home, 'Library', 'Keychains')), true)
+  assert.equal(isBroadNonGitRoot(join(home, '.ssh')), true)
+  assert.equal(isBroadNonGitRoot(join(home, '.ssh', 'sockets')), true)
+  assert.equal(isBroadNonGitRoot(join(home, '.teca')), true)
+  assert.equal(isBroadNonGitRoot(join(home, '.teca', 'sessions')), true)
+  assert.equal(isBroadNonGitRoot('/tmp/some-project'), false)
+  assert.equal(isBroadNonGitRoot(join(home, 'Desktop', 'proj')), false)
+}
+
+const checkCodemodeHint = (): void => {
+  const path = '/tmp/codemode-out.txt'
+  const longHead = 'a'.repeat(200)
+  const longTail = 'b'.repeat(200)
+  const text = `Warning: truncated output (original token count: 150)\nTotal output lines: 1\n\n${longHead}…50 tokens truncated…${longTail}\n\n[Full output: ${path} (read with offset/limit)]`
+  const hostHint = withRecoveryHint(text, path)
+  const sandboxHint = withRecoveryHint(text, path, { sandboxed: true })
+  assert.match(hostHint, /read that file with offset 1 and limit 1/)
+  assert.match(sandboxHint, /read that file with offset 1 and limit 1/)
+
+  const hugeHalf = 'x'.repeat(20_000)
+  const hugeText = `Warning: truncated output (original token count: 20000)\nTotal output lines: 1\n\n${hugeHalf}…10000 tokens truncated…${hugeHalf}\n\n[Full output: ${path} (read with offset/limit)]`
+  assert.match(withRecoveryHint(hugeText, path), /if you have bash/)
+  const hugeSandbox = withRecoveryHint(hugeText, path, { sandboxed: true })
+  assert.doesNotMatch(hugeSandbox, /if you have bash/)
+  assert.match(hugeSandbox, /rerun with filtering or multi-line formatting/)
 }
 
 const checkCliArgs = async (): Promise<void> => {
@@ -150,7 +486,11 @@ interface MockServer {
 
 const startMockTecaServer = async (
   socketPath: string,
-  options: { readonly binary: boolean }
+  options: {
+    readonly binary: boolean
+    readonly capabilities?: readonly string[]
+    readonly inspectAlive?: boolean
+  }
 ): Promise<MockServer> => {
   const seenMethods: string[] = []
   const execParams: Record<string, unknown>[] = []
@@ -178,7 +518,31 @@ const startMockTecaServer = async (
                 version: 'teca-rpc/1',
                 pid: 123,
                 uid: 501,
-                capabilities: options.binary ? ['bin-stream/1'] : [],
+                capabilities: options.capabilities ?? (options.binary ? ['bin-stream/1'] : []),
+              },
+            })
+          )
+        } else if (msg.method === 'exec.inspect' && msg.id !== undefined) {
+          socket.write(
+            encodeJsonFrame({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                alive: options.inspectAlive ?? true,
+                processes: [
+                  {
+                    pid: 456,
+                    parent: 1,
+                    group: 456,
+                    birth: '100',
+                    name: 'sleep',
+                    cpuNs: 1000,
+                    readBytes: 0,
+                    writeBytes: 0,
+                    networkSockets: 0,
+                  },
+                ],
+                outputFiles: [],
               },
             })
           )
@@ -412,6 +776,255 @@ const checkSessionAndShell = async (dir: string): Promise<void> => {
   } finally {
     await jsonServer.close()
   }
+  const capSockPath = join(dir, 'teca-caps.sock')
+  const capServer = await startMockTecaServer(capSockPath, {
+    binary: true,
+    capabilities: ['bin-stream/1', 'exec-inspect/1', 'dirty-paths-safe/1'],
+  })
+  const capSession = makeTecaSession({
+    workspace: '/primary',
+    resolveBin: () => '/usr/bin/true',
+    runUp: async () => ({ ...upInfo, socketPath: capSockPath }),
+  })
+  try {
+    await capSession.exec({ argv: ['/bin/bash', '-c', 'echo 1'], cwd: '/primary' })
+    assert.equal(capServer.execParams[0]?.dirtyPaths, undefined)
+    capSession.recordDirtyPath('/primary', '/primary/src/a.ts')
+    capSession.recordDirtyPath('/primary', '/outside/ignored.ts')
+    let seenReqId: number | undefined
+    await capSession.exec(
+      { argv: ['/bin/bash', '-c', 'echo 2'], cwd: '/primary' },
+      {
+        onRequestId: id => {
+          seenReqId = id
+        },
+      }
+    )
+    assert.equal(typeof seenReqId, 'number')
+    assert.deepEqual(capServer.execParams[1]?.dirtyPaths, ['src/a.ts'])
+    await capSession.exec({ argv: ['/bin/bash', '-c', 'echo 3'], cwd: '/primary' })
+    assert.deepEqual(capServer.execParams[2]?.dirtyPaths, [])
+    capSession.recordDirtyPath('/primary', '/primary/src/sub.ts')
+    await capSession.exec({ argv: ['/bin/bash', '-c', 'echo 3b'], cwd: '/primary/src' })
+    assert.deepEqual(capServer.execParams[3]?.dirtyPaths, ['src/sub.ts'])
+    capSession.recordDirtyPath('/primary', '/primary/src/b.ts')
+    capSession.invalidateDirtyPaths()
+    await capSession.exec({ argv: ['/bin/bash', '-c', 'echo 4'], cwd: '/primary' })
+    assert.equal(capServer.execParams[4]?.dirtyPaths, undefined)
+    const inspected = await capSession.inspectExec(seenReqId ?? 1)
+    assert.equal(inspected?.alive, true)
+    assert.equal(inspected?.processes[0]?.name, 'sleep')
+    await capSession.close()
+  } finally {
+    await capServer.close()
+  }
+
+  const noCapSockPath = join(dir, 'teca-nocaps.sock')
+  const noCapServer = await startMockTecaServer(noCapSockPath, {
+    binary: false,
+    capabilities: [],
+  })
+  const noCapSession = makeTecaSession({
+    workspace: '/primary',
+    resolveBin: () => '/usr/bin/true',
+    runUp: async () => ({ ...upInfo, socketPath: noCapSockPath }),
+  })
+  try {
+    await noCapSession.exec({ argv: ['/bin/bash', '-c', 'echo 1'], cwd: '/primary' })
+    noCapSession.recordDirtyPath('/primary', '/primary/src/a.ts')
+    await noCapSession.exec({ argv: ['/bin/bash', '-c', 'echo 2'], cwd: '/primary' })
+    assert.equal(noCapServer.execParams[1]?.dirtyPaths, undefined)
+    assert.equal(await noCapSession.inspectExec(1), undefined)
+    assert.equal(noCapServer.seenMethods.includes('exec.inspect'), false)
+    await noCapSession.close()
+  } finally {
+    await noCapServer.close()
+  }
+
+  let retryAttempts = 0
+  const retrySockPath = join(dir, 'teca-retry.sock')
+  const retryServer = await startMockTecaServer(retrySockPath, { binary: true })
+  try {
+    const retrySession = makeTecaSession({
+      workspace: '/primary',
+      resolveBin: () => '/usr/bin/true',
+      runUp: async () => {
+        retryAttempts += 1
+        if (retryAttempts === 1) {
+          throw new TecaError('stale socket', { disconnected: true, code: 'disconnected' })
+        }
+        return { ...upInfo, socketPath: retrySockPath }
+      },
+    })
+    const ready = await retrySession.ensureReady()
+    assert.equal(ready.socketPath, retrySockPath)
+    assert.equal(retryAttempts, 2)
+    await retrySession.close()
+  } finally {
+    await retryServer.close()
+  }
+
+  let resolvePrewarm!: (err: TecaError) => void
+  const prewarmFailed = new Promise<TecaError>(res => {
+    resolvePrewarm = res
+  })
+  const failingPrewarmSession = makeTecaSession({
+    workspace: '/primary',
+    resolveBin: () => '/usr/bin/true',
+    runUp: async () => {
+      throw new TecaError('Golden image missing', {
+        code: 'missing_image',
+        recoverable: false,
+      })
+    },
+    onPrewarmFailure: err => {
+      resolvePrewarm(err)
+    },
+  })
+  failingPrewarmSession.startPrewarm()
+  const prewarmNotified = await prewarmFailed
+  assert.equal(prewarmNotified.code, 'missing_image')
+  await failingPrewarmSession.close()
+}
+
+const checkProtocolAndSecurity = async (dir: string): Promise<void> => {
+  const baseUpInfo: TecaUpResult = {
+    session: 'test',
+    socketPath: '',
+    workspace: '/primary',
+    guestWorkspace: '/primary',
+    image: 'golden',
+    memoryGB: 4,
+    cpuCount: 4,
+    pid: 123,
+    outcome: 'reused',
+    idleTimeoutSeconds: 300,
+    boundWorktrees: 1,
+  }
+
+  const skipPingSock = join(dir, 'teca-skip-ping.sock')
+  const skipPingServer = await startMockTecaServer(skipPingSock, { binary: true })
+  try {
+    const caps = ['bin-stream/1', 'exec-inspect/1', 'dirty-paths-safe/1'] as const
+    const session = makeTecaSession({
+      workspace: '/primary',
+      resolveBin: () => '/usr/bin/true',
+      runUp: async () => ({
+        ...baseUpInfo,
+        socketPath: skipPingSock,
+        protocolVersion: TECA_PROTOCOL_VERSION,
+        capabilities: caps,
+      }),
+    })
+    await session.ensureReady()
+    assert.equal(
+      skipPingServer.seenMethods.filter(m => m === 'ping').length,
+      0,
+      'ping RPC must be skipped when up --json provides capabilities'
+    )
+    assert.deepEqual(session.capabilities(), caps)
+    await session.exec({ argv: ['/bin/bash', '-c', 'echo ok'], cwd: '/primary' })
+    assert.equal(skipPingServer.execParams[0]?.binaryOutput, true)
+    await session.close()
+  } finally {
+    await skipPingServer.close()
+  }
+
+  const mismatchSession = makeTecaSession({
+    workspace: '/primary',
+    resolveBin: () => '/usr/bin/true',
+    runUp: async () => ({
+      ...baseUpInfo,
+      socketPath: join(dir, 'never-opened.sock'),
+      protocolVersion: 'teca-rpc/2',
+      capabilities: ['bin-stream/1'],
+    }),
+  })
+  await assert.rejects(() => mismatchSession.ensureReady(), /teca-rpc\/2/)
+  await mismatchSession.close()
+
+  const fallbackSock = join(dir, 'teca-fallback-ping.sock')
+  const fallbackServer = await startMockTecaServer(fallbackSock, {
+    binary: true,
+    capabilities: ['bin-stream/1'],
+  })
+  try {
+    const session = makeTecaSession({
+      workspace: '/primary',
+      resolveBin: () => '/usr/bin/true',
+      runUp: async () => ({
+        ...baseUpInfo,
+        socketPath: fallbackSock,
+      }),
+    })
+    await session.ensureReady()
+    assert.equal(
+      fallbackServer.seenMethods.filter(m => m === 'ping').length,
+      1,
+      'ping RPC must run as fallback when up --json omits capabilities'
+    )
+    assert.deepEqual(session.capabilities(), ['bin-stream/1'])
+    await session.close()
+  } finally {
+    await fallbackServer.close()
+  }
+
+  const spoofSock = join(dir, 'teca-spoof.sock')
+  const spoofServer = createServer(socket => {
+    const decoder = new TecaFrameDecoder()
+    socket.on('data', (chunk: Buffer | string) => {
+      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      for (const frame of decoder.push(bytes)) {
+        if (frame.kind !== 'json') continue
+        const msg = frame.value as { readonly id?: number; readonly method?: string }
+        if (msg.method === 'exec' && typeof msg.id === 'number') {
+          const reqId = msg.id
+          socket.write(
+            encodeJsonFrame({
+              jsonrpc: '2.0',
+              id: reqId,
+              method: 'evil.spoof',
+              params: {},
+              result: { exitCode: 99, durationMs: 0, timedOut: false, cancelled: false },
+            })
+          )
+          setTimeout(() => {
+            socket.write(
+              encodeJsonFrame({
+                jsonrpc: '2.0',
+                id: reqId,
+                result: { exitCode: 0, durationMs: 5, timedOut: false, cancelled: false },
+              })
+            )
+          }, 10)
+        }
+      }
+    })
+  })
+  await new Promise<void>(resolveListen => {
+    spoofServer.listen(spoofSock, resolveListen)
+  })
+  try {
+    const session = makeTecaSession({
+      workspace: '/primary',
+      resolveBin: () => '/usr/bin/true',
+      runUp: async () => ({
+        ...baseUpInfo,
+        socketPath: spoofSock,
+        protocolVersion: TECA_PROTOCOL_VERSION,
+        capabilities: ['bin-stream/1'],
+      }),
+    })
+    const res = await session.exec({ argv: ['/bin/bash', '-c', 'echo real'], cwd: '/primary' })
+    assert.equal(res.exitCode, 0, 'spoofed guest RPC request must not settle pending request')
+    await session.close()
+  } finally {
+    await new Promise<void>(resolveClose => {
+      spoofServer.close(() => {
+        resolveClose()
+      })
+    })
+  }
 }
 
 const sandboxDir = mkdtempSync(join(tmpdir(), 'dev-teca-test-'))
@@ -419,8 +1032,15 @@ try {
   checkFraming()
   checkResolveBin(sandboxDir)
   checkHints()
+  checkAppleProjectMarkersAndGuidance(sandboxDir)
+  checkDoctorJsonParsing()
+  await checkBashToolSandboxHint()
+  checkStructuredErrors()
+  checkBroadNonGitRoots()
+  checkCodemodeHint()
   await checkCliArgs()
   await checkSessionAndShell(sandboxDir)
+  await checkProtocolAndSecurity(sandboxDir)
   console.log('teca sandbox checks passed')
 } finally {
   rmSync(sandboxDir, { recursive: true, force: true })

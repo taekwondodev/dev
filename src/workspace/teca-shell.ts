@@ -19,15 +19,33 @@ import {
   type WorkspaceShell,
 } from './shell.ts'
 
+export { hasAppleProjectMarkers } from '../core/teca-client.ts'
+
 type Report = (fact: WorkspaceExecutionFact) => Effect.Effect<void, WorkspaceError>
 
+export type TecaSandboxHintKind = 'git-ro' | 'offline' | 'simulator' | 'toolchain'
+
+export interface TecaSandboxHint {
+  readonly kind: TecaSandboxHintKind
+  readonly label: string
+  readonly summary: string
+  readonly suggestedCommand?: string
+  readonly modelText: string
+}
+
 const READ_ONLY_GIT_HINT =
-  '[sandbox hint] .git is read-only inside the VM sandbox. Do not retry git writes or run ! in bash; ask the user to run it on the host with !git ... (for example: !git add ... && git commit -m "...").'
+  '[sandbox hint] .git is read-only inside the VM sandbox. Do not retry git writes or pass a leading ! to bash; ask the user to run git writes on the host via the ! shortcut.'
+const READ_ONLY_GIT_CHILD_HINT =
+  '[sandbox hint] .git is read-only inside the VM sandbox. Stop and report this back to the parent conversation so the user can run it on the host.'
 export const OFFLINE_EGRESS_HINT =
-  '[sandbox hint] Network egress is disabled by default inside the VM sandbox. Do not retry or run ! in bash; ask the user to run it on the host with !<cmd>, allowlist the domain in .teca.toml, or restart dev with --no-sandbox.'
+  '[sandbox hint] Network egress is disabled by default inside the VM sandbox. Use read_url for public web pages, docs, or APIs first; otherwise do not retry or run ! in bash — ask the user to run it on the host with !<cmd>, allowlist the domain in .teca.toml, or restart dev with --no-sandbox.'
+const OFFLINE_EGRESS_CHILD_HINT =
+  '[sandbox hint] Network egress is disabled by default inside the VM sandbox. Use read_url for public web pages, docs, or APIs first; otherwise stop and report this back to the parent conversation so the user can run it on the host.'
 export const SIMULATOR_BUSY_HINT =
   '[sandbox hint] iOS Simulator contention or state error. Wrap UI/app/test runs with `teca-sim run -- <cmd>`, parallel logic tests with `teca-sim run --shared -- <cmd>`, or check `teca-sim status`.'
 
+const TOOLCHAIN_CMD_RE =
+  /(?:^|[:\s])(?:\/bin\/bash: (?:line \d+: )?|sh: |zsh: )?(node|npm|npx|xcodebuild|swift|python3|cargo|rg):\s*command not found/i
 const SIMULATOR_CMD_RE = /\b(?:simctl|xcodebuild)\b/i
 const SIMULATOR_OUTPUT_RE =
   /No devices are booted|Unable to boot device in current state|CoreSimulatorService|Unable to lookup in current state:\s*Shutdown|DTXConnection|Multiple devices matched|timed out waiting for simulator lease/i
@@ -36,12 +54,44 @@ const SIMULATOR_CONTEXT_RE = /\b(?:simctl|xcodebuild|CoreSimulator|iOS Simulator
 const TAIL_CAPTURE_BYTES = 8 * 1024
 const STOP_WAIT = Duration.seconds(5)
 
-export const tecaFailureHint = (output: string, command?: string): string | undefined => {
+const singleLineCommand = (command: string | undefined): string | undefined => {
+  if (command === undefined) return undefined
+  const trimmed = command.trim()
+  if (trimmed === '' || trimmed.includes('\n') || trimmed.includes('\r')) return undefined
+  return trimmed
+}
+
+const hostBangCommand = (command: string | undefined): string | undefined => {
+  const line = singleLineCommand(command)
+  if (line === undefined) return undefined
+  return line.startsWith('!') ? line : `!${line}`
+}
+
+const simulatorWrapCommand = (command: string | undefined): string | undefined => {
+  const line = singleLineCommand(command)
+  if (line === undefined) return undefined
+  return /\bteca-sim\b/.test(line) ? line : `teca-sim run -- ${line}`
+}
+
+export const classifyTecaFailure = (
+  output: string,
+  command?: string,
+  options?: { readonly role?: 'lead' | 'child' }
+): TecaSandboxHint | undefined => {
+  const isChild = options?.role === 'child'
   if (
     (/read-only file system/i.test(output) && output.includes('.git')) ||
     (output.includes("Unable to create '") && output.includes('index.lock'))
-  )
-    return READ_ONLY_GIT_HINT
+  ) {
+    const suggestedCommand = isChild ? undefined : hostBangCommand(command)
+    return {
+      kind: 'git-ro',
+      label: '.git ro',
+      summary: isChild ? 'report to parent for host run' : 'run on host:',
+      ...(suggestedCommand === undefined ? {} : { suggestedCommand }),
+      modelText: isChild ? READ_ONLY_GIT_CHILD_HINT : READ_ONLY_GIT_HINT,
+    }
+  }
   if (
     output.includes('Could not resolve host') ||
     output.includes('503 Service Unavailable') ||
@@ -49,17 +99,53 @@ export const tecaFailureHint = (output: string, command?: string): string | unde
     output.includes('EAI_AGAIN') ||
     /network is unreachable/i.test(output) ||
     output.includes('Failed to connect')
-  )
-    return OFFLINE_EGRESS_HINT
+  ) {
+    const suggestedCommand = isChild ? undefined : hostBangCommand(command)
+    return {
+      kind: 'offline',
+      label: 'offline',
+      summary: isChild ? 'use read_url or report to parent' : 'try read_url, or run on host:',
+      ...(suggestedCommand === undefined ? {} : { suggestedCommand }),
+      modelText: isChild ? OFFLINE_EGRESS_CHILD_HINT : OFFLINE_EGRESS_HINT,
+    }
+  }
   if (
     SIMULATOR_OUTPUT_RE.test(output) ||
     (/Failed to launch/i.test(output) &&
       ((command !== undefined && SIMULATOR_CMD_RE.test(command)) ||
         SIMULATOR_CONTEXT_RE.test(output)))
-  )
-    return SIMULATOR_BUSY_HINT
+  ) {
+    const suggestedCommand = simulatorWrapCommand(command)
+    return {
+      kind: 'simulator',
+      label: 'sim busy',
+      summary: 'run under teca-sim:',
+      ...(suggestedCommand === undefined ? {} : { suggestedCommand }),
+      modelText: SIMULATOR_BUSY_HINT,
+    }
+  }
+  const toolchainMatch = TOOLCHAIN_CMD_RE.exec(output)
+  if (toolchainMatch?.[1] !== undefined) {
+    const tool = toolchainMatch[1]
+    return {
+      kind: 'toolchain',
+      label: `no ${tool}`,
+      summary: isChild
+        ? `${tool} missing in VM; report to parent`
+        : `${tool} missing in VM (.teca.toml or --no-sandbox)`,
+      modelText: isChild
+        ? `[sandbox hint] Tool \`${tool}\` is not installed in the VM sandbox. Stop and report this back to the parent conversation so the user can install it, update .teca.toml, or run on the host.`
+        : `[sandbox hint] Tool \`${tool}\` is not installed in the VM sandbox. Select a profile with it in .teca.toml (or run \`teca init\`), save an image with \`teca save\`, or restart dev with --no-sandbox.`,
+    }
+  }
   return undefined
 }
+
+export const tecaFailureHint = (
+  output: string,
+  command?: string,
+  options?: { readonly role?: 'lead' | 'child' }
+): string | undefined => classifyTecaFailure(output, command, options)?.modelText
 
 const appendTail = (current: string, chunk: Buffer): string => {
   const next = current + chunk.toString('utf8')
@@ -70,19 +156,27 @@ const failure = (message: string) => new ShellCommandError({ message })
 
 export const makeTecaBashOperations = (
   session: TecaSession,
-  options?: { readonly getQuietObserver?: () => BashQuietObserver | undefined }
+  options?: {
+    readonly role?: 'lead' | 'child'
+    readonly getQuietObserver?: () => BashQuietObserver | undefined
+  }
 ): BashOperations => ({
   exec: async (command, cwd, { onData, signal, timeout, env }) => {
     if (signal?.aborted) throw new Error('aborted')
     const timeoutMs = timeout === undefined ? undefined : timeout * 1000
     if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs <= 0))
       throw new Error('Invalid timeout: must be a finite number of seconds')
+    let activeRequestId: number | undefined
     const quiet = options?.getQuietObserver?.()?.track({
       id: randomUUID(),
       command,
       cwd,
       pid: () => undefined,
       sandboxed: true,
+      inspect: () =>
+        activeRequestId === undefined
+          ? Promise.resolve(undefined)
+          : session.inspectExec(activeRequestId),
     })
     let outputTail = ''
     const forward = (chunk: Buffer) => {
@@ -108,6 +202,9 @@ export const makeTecaBashOperations = (
         {
           onStdout: forward,
           onStderr: forward,
+          onRequestId: id => {
+            activeRequestId = id
+          },
           signal,
         }
       )
@@ -121,7 +218,7 @@ export const makeTecaBashOperations = (
       }
       quiet?.finish('completed')
       if (result.exitCode !== 0) {
-        const hint = tecaFailureHint(outputTail, command)
+        const hint = tecaFailureHint(outputTail, command, { role: options?.role })
         if (hint !== undefined) onData(Buffer.from(`\n${hint}\n`, 'utf8'))
       }
       return { exitCode: result.exitCode }
@@ -209,12 +306,17 @@ export const makeTecaWorkspaceShell = (
         settledExecs.add(settled)
         const onOuterAbort = () => controller.abort()
         signal?.addEventListener('abort', onOuterAbort, { once: true })
+        let activeRequestId: number | undefined
         const quiet = quietObserver?.track({
           id: randomUUID(),
           command,
           cwd,
           pid: () => undefined,
           sandboxed: true,
+          inspect: () =>
+            activeRequestId === undefined
+              ? Promise.resolve(undefined)
+              : session.inspectExec(activeRequestId),
         })
         let outputTail = ''
         const forward = (chunk: Buffer) => {
@@ -244,6 +346,9 @@ export const makeTecaWorkspaceShell = (
               {
                 onStdout: forward,
                 onStderr: forward,
+                onRequestId: id => {
+                  activeRequestId = id
+                },
                 signal: controller.signal,
               }
             )

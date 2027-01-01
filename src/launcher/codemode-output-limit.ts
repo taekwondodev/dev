@@ -48,7 +48,11 @@ const lineBreaksBetween = (text: string, start: number, end: number): number => 
 const keptLengthMatches = (keptLength: number, half: number): boolean =>
   keptLength === half || keptLength === half - 1
 
-export const withRecoveryHint = (text: string, path: string): string => {
+export const withRecoveryHint = (
+  text: string,
+  path: string,
+  options?: { readonly sandboxed?: boolean }
+): string => {
   const cut = CUT_HEADER.exec(text)
   if (cut === null) return text
   const [header, tokens, total] = cut
@@ -104,10 +108,14 @@ export const withRecoveryHint = (text: string, path: string): string => {
             'utf8'
           )
         : 0)
-    hint =
-      estimatedLineBytes + headerAndPrefixOverhead > READ_DEFAULT_MAX_BYTES
-        ? `Line ${first} of ${total} exceeds read's ${READ_DEFAULT_BYTES_LABEL} limit. The full output is saved in ${path}; if you have bash, slice or filter that file there, otherwise rerun with filtering or multi-line formatting.`
-        : `The missing text is in line ${first} of ${total}. The full output is saved in ${path}; to see that line without running the script again, read that file with offset ${first} and limit 1.`
+    if (estimatedLineBytes + headerAndPrefixOverhead > READ_DEFAULT_MAX_BYTES) {
+      hint =
+        options?.sandboxed === true
+          ? `Line ${first} of ${total} exceeds read's ${READ_DEFAULT_BYTES_LABEL} limit. The full output is saved in ${path}; rerun with filtering or multi-line formatting.`
+          : `Line ${first} of ${total} exceeds read's ${READ_DEFAULT_BYTES_LABEL} limit. The full output is saved in ${path}; if you have bash, slice or filter that file there, otherwise rerun with filtering or multi-line formatting.`
+    } else {
+      hint = `The missing text is in line ${first} of ${total}. The full output is saved in ${path}; to see that line without running the script again, read that file with offset ${first} and limit 1.`
+    }
   } else {
     hint = `The missing text is in lines ${first}-${last} of ${total}. The full output is saved in ${path}; to see those lines without running the script again, read that file with offset ${first} and limit ${last - first + 1}.`
   }
@@ -201,41 +209,48 @@ const EMPTY_OUTPUT_WARNING = '[No script output: use return or text(...) to retu
 export const withEmptyOutputWarning = (text: string): string =>
   EMPTY_COMPLETED_OUTPUT.test(text) ? `${text.trimEnd()}\n${EMPTY_OUTPUT_WARNING}` : text
 
-export const codemodeOutputLimitExtension: Pi.ExtensionFactory = pi => {
-  pi.on('tool_result', event => {
-    if (event.toolName !== CODEMODE_TOOL) return undefined
-    const path = savedOutputPath(event.details)
-    const hasFailureCalls = event.isError && failureCalls(event.details) !== undefined
-    const isEmptyCompleted =
-      !event.isError &&
-      event.content.length > 0 &&
-      event.content.every(item => item.type === 'text') &&
-      EMPTY_COMPLETED_OUTPUT.test(
-        event.content.flatMap(item => (item.type === 'text' ? [item.text] : [])).join('\n')
-      )
-    if (path === undefined && !hasFailureCalls && !isEmptyCompleted) return undefined
-    const tool = pi.getAllTools().find(candidate => candidate.name === event.toolName)
-    if (!isIntegratedCodemode(tool)) return undefined
-    if (isEmptyCompleted) {
-      const content =
-        event.content.length === 1 && event.content[0]?.type === 'text'
-          ? [{ ...event.content[0], text: withEmptyOutputWarning(event.content[0].text) }]
-          : [...event.content, { type: 'text' as const, text: EMPTY_OUTPUT_WARNING }]
+export const createCodemodeOutputLimitExtension = (options?: {
+  readonly sandboxed?: boolean
+}): Pi.ExtensionFactory => {
+  return pi => {
+    pi.on('tool_result', event => {
+      if (event.toolName !== CODEMODE_TOOL) return undefined
+      const path = savedOutputPath(event.details)
+      const hasFailureCalls = event.isError && failureCalls(event.details) !== undefined
+      const isEmptyCompleted =
+        !event.isError &&
+        event.content.length > 0 &&
+        event.content.every(item => item.type === 'text') &&
+        EMPTY_COMPLETED_OUTPUT.test(
+          event.content.flatMap(item => (item.type === 'text' ? [item.text] : [])).join('\n')
+        )
+      if (path === undefined && !hasFailureCalls && !isEmptyCompleted) return undefined
+      const tool = pi.getAllTools().find(candidate => candidate.name === event.toolName)
+      if (!isIntegratedCodemode(tool)) return undefined
+      if (isEmptyCompleted) {
+        const content =
+          event.content.length === 1 && event.content[0]?.type === 'text'
+            ? [{ ...event.content[0], text: withEmptyOutputWarning(event.content[0].text) }]
+            : [...event.content, { type: 'text' as const, text: EMPTY_OUTPUT_WARNING }]
+        return event.structuredContent === undefined
+          ? { content }
+          : { content, structuredContent: event.structuredContent }
+      }
+      let changed = false
+      const content = event.content.map(item => {
+        if (item.type !== 'text') return item
+        let text = path === undefined ? item.text : withRecoveryHint(item.text, path, options)
+        if (hasFailureCalls) text = withFailureCallSummary(text, event.details)
+        changed ||= text !== item.text
+        return { ...item, text }
+      })
+      if (!changed) return undefined
       return event.structuredContent === undefined
         ? { content }
         : { content, structuredContent: event.structuredContent }
-    }
-    let changed = false
-    const content = event.content.map(item => {
-      if (item.type !== 'text') return item
-      let text = path === undefined ? item.text : withRecoveryHint(item.text, path)
-      if (hasFailureCalls) text = withFailureCallSummary(text, event.details)
-      changed ||= text !== item.text
-      return { ...item, text }
     })
-    if (!changed) return undefined
-    return event.structuredContent === undefined
-      ? { content }
-      : { content, structuredContent: event.structuredContent }
-  })
+  }
 }
+
+export const codemodeOutputLimitExtension: Pi.ExtensionFactory =
+  createCodemodeOutputLimitExtension()

@@ -19,7 +19,7 @@ import { createDevEditToolDefinition } from '../../core/edit-tool.ts'
 import { createDevReadExtension } from '../../core/read-tool.ts'
 import { createDevWriteToolDefinition } from '../../core/write-tool.ts'
 import { loadPi, type PiApi } from '../../core/pi-runtime.ts'
-import type { TecaSession } from '../../core/teca-client.ts'
+import { hasAppleProjectMarkers, type TecaSession } from '../../core/teca-client.ts'
 import { acquireRuntime } from '../../workspace/runtime-coordination.ts'
 import {
   composeResources,
@@ -298,6 +298,11 @@ function assignedSkills(request: ChildRequest, skills: readonly Pi.Skill[]): Pi.
   )
 }
 
+const TECA_CHILD_SANDBOX_GUIDANCE =
+  'Shell commands run inside an air-gapped macOS VM (teca) with .git mounted read-only and network egress disabled by default. Use read_url for public web pages, docs, or APIs; report git write or network needs back to the parent conversation so the user can run them on the host.'
+const TECA_CHILD_IOS_SIMULATOR_GUIDANCE =
+  'Wrap iOS Simulator commands with `teca-sim run -- <cmd>` (exports `TECA_SIM_UDID`).'
+
 export function childBrief(
   request: Pick<ChildRequest, 'access'>,
   includeGitInspect = true
@@ -504,6 +509,8 @@ export const acquireSession = Effect.fn('acquireSession')(function* (
   if (signal?.aborted) return yield* new ChildError({ message: RUN_CANCELLED })
   const providerExtensionsFor = host?.providerExtensions
   const includeGitInspect = request.access === 'read-only' && projectGitRoot !== undefined
+  const sandbox = host?.sandbox
+  const useChildSandbox = request.access === 'write' && sandbox !== undefined
   const services = yield* Effect.tryPromise({
     try: () =>
       loaded.api.createAgentSessionServices({
@@ -516,9 +523,18 @@ export const acquireSession = Effect.fn('acquireSession')(function* (
           noThemes: true,
           noPromptTemplates: true,
           ...(reusedSkills === undefined ? {} : { noSkills: true }),
-          appendSystemPrompt: [resources.guidance, childBrief(request, includeGitInspect)].filter(
-            Boolean
-          ),
+          appendSystemPrompt: [
+            resources.guidance,
+            childBrief(request, includeGitInspect),
+            ...(useChildSandbox
+              ? [
+                  TECA_CHILD_SANDBOX_GUIDANCE,
+                  ...(hasAppleProjectMarkers(request.cwd)
+                    ? [TECA_CHILD_IOS_SIMULATOR_GUIDANCE]
+                    : []),
+                ]
+              : []),
+          ].filter(Boolean),
           skillsOverride: base => {
             if (reusedSkills !== undefined) {
               return {
@@ -609,22 +625,19 @@ export const acquireSession = Effect.fn('acquireSession')(function* (
     )
     .pipe(Effect.mapError(toChildError))
   const tracker = processes ?? makeChildProcessTracker()
-  const sandbox = host?.sandbox
-  if (
-    request.access === 'write' &&
-    sandbox !== undefined &&
-    !isWithin(sandbox.primaryWorkspace, request.cwd)
-  ) {
+  if (useChildSandbox && !isWithin(sandbox.primaryWorkspace, request.cwd)) {
     const attachTarget = request.workspace?.cwd ?? request.cwd
     yield* Effect.tryPromise({
       try: () => sandbox.attachWorktree(attachTarget),
       catch: toChildError,
     })
+    yield* Effect.addFinalizer(() =>
+      Effect.promise(() => sandbox.detachWorktree(attachTarget).catch(() => undefined))
+    )
   }
-  const childBashOperations =
-    request.access === 'write' && sandbox !== undefined
-      ? makeTecaBashOperations(sandbox)
-      : tracker.operations
+  const childBashOperations = useChildSandbox
+    ? makeTecaBashOperations(sandbox, { role: 'child' })
+    : tracker.operations
   let accessTools: ReturnType<typeof loaded.api.defineTool>[]
   if (includeGitInspect) accessTools = [createReviewGitTool(request.cwd, logs, tracker)]
   else if (request.access === 'read-only') accessTools = []

@@ -90,6 +90,7 @@ export interface Job {
   agent?: InProcessAgent
   gate?: Writable
   sandboxAbort?: AbortController
+  sandboxRequestId?: number
   sandboxCloseLogs?: Effect.Effect<void>
   executionReleased: boolean
   readonly workspace: WorkspaceGrant | undefined
@@ -132,6 +133,7 @@ export interface WorkOwnerOptions {
   readonly quietAfterMs?: number
   readonly host?: AgentHost
   readonly sandbox?: TecaSession
+  readonly processRefusal?: string
 }
 
 class LaunchCancelledError extends Error {
@@ -262,6 +264,7 @@ export interface ControllerContext {
   readonly authorityRoot: string
   readonly host: AgentHost | undefined
   readonly sandbox: TecaSession | undefined
+  readonly processRefusal: string | undefined
   readonly quietAfterMs: number
   readonly onChange: () => void
   readonly onLive: () => void
@@ -882,6 +885,7 @@ export const makeControllerState = (deps: {
     authorityRoot,
     host: options.host,
     sandbox: options.sandbox,
+    processRefusal: options.processRefusal,
     quietAfterMs,
     onChange,
     onLive,

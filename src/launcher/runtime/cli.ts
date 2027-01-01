@@ -174,6 +174,48 @@ const canonicalHomePath = (): string => {
   }
 }
 
+const canonicalOrResolved = (path: string): string => {
+  const resolved = resolve(path)
+  try {
+    return realpathSync.native(resolved)
+  } catch {
+    return resolved
+  }
+}
+
+export const isBroadNonGitRoot = (cwd: string): boolean => {
+  const target = canonicalOrResolved(cwd)
+  const rawResolved = resolve(cwd)
+  const home = canonicalHomePath()
+  const exactBlocked = new Set<string>([
+    '/',
+    home,
+    '/Users',
+    '/System',
+    '/Applications',
+    '/Library',
+  ])
+  if (exactBlocked.has(target) || exactBlocked.has(rawResolved)) return true
+  const subtreeBlocked = [
+    join(home, 'Library'),
+    join(home, '.ssh'),
+    join(home, '.aws'),
+    join(home, '.gnupg'),
+    join(home, '.pi'),
+    join(home, '.teca'),
+  ]
+  for (const blocked of subtreeBlocked) {
+    if (
+      target === blocked ||
+      target.startsWith(`${blocked}/`) ||
+      rawResolved === blocked ||
+      rawResolved.startsWith(`${blocked}/`)
+    )
+      return true
+  }
+  return false
+}
+
 export const launchDirectory = Effect.fnUntraced(function* (
   options: LaunchOptions,
   gitCache: GitInspectionCache,
@@ -334,6 +376,58 @@ const diagnosticNodeLine = (): string => {
   return `node: ${process.versions.node} (${executable})${homebrewWarning}`
 }
 
+const diagnosticTecaSection = async (noSandbox: boolean): Promise<string> => {
+  const mode = noSandbox ? 'disabled (--no-sandbox)' : 'enabled'
+  try {
+    const { parseTecaDoctorJson, resolveTecaBin } = await import('../../core/teca-client.ts')
+    const bin = resolveTecaBin()
+    const childProcess = process.getBuiltinModule('node:child_process')
+    const execText = (args: readonly string[]): Promise<{ ok: boolean; stdout: string }> =>
+      new Promise(resolveExec => {
+        childProcess.execFile(
+          bin,
+          [...args],
+          { encoding: 'utf8', timeout: 2000 },
+          (error, stdout) => {
+            resolveExec({ ok: error === null, stdout })
+          }
+        )
+      })
+    const doctor = await execText(['doctor', '--json'])
+    const report = parseTecaDoctorJson(doctor.stdout)
+    if (report !== undefined) {
+      const issues = report.checks.filter(check => check.status !== 'ok')
+      const hasFail = !report.passed || report.checks.some(check => check.status === 'fail')
+      let statusLabel = 'ok'
+      if (hasFail) statusLabel = 'fail'
+      else if (issues.length > 0) statusLabel = 'warn'
+      const imagesSummary =
+        report.checks.find(check => check.name === 'images')?.summary ?? 'no image info'
+      const issueSuffix =
+        issues.length === 0
+          ? ''
+          : ` | issues: ${issues
+              .map(check =>
+                check.name === 'images' && check.hint !== undefined
+                  ? `images: ${check.hint}`
+                  : `${check.name}: ${check.summary}${check.hint ? ` (${check.hint})` : ''}`
+              )
+              .join('; ')}`
+      return `teca: ${mode} | binary: ${bin} | doctor: ${statusLabel} (${imagesSummary})${issueSuffix}`
+    }
+    const profilesResult = await execText(['profiles'])
+    if (!profilesResult.ok) return `teca: ${mode} | binary: ${bin} | profiles: unavailable`
+    const names = profilesResult.stdout
+      .split(/\r?\n/)
+      .map(line => line.trim().split(/\s+/)[0] ?? '')
+      .filter(name => name !== '')
+    const profiles = names.length === 0 ? '(none)' : names.join(', ')
+    return `teca: ${mode} | binary: ${bin} | profiles: ${profiles}`
+  } catch (error) {
+    return `teca: ${mode} | binary: missing (${errorText(error)})`
+  }
+}
+
 export const printDiagnostics = Effect.fnUntraced(function* (input: {
   readonly catalog: ProfileCatalog
   readonly selection: { readonly profile: string; readonly source: string }
@@ -342,12 +436,22 @@ export const printDiagnostics = Effect.fnUntraced(function* (input: {
   readonly packageInfo: { readonly version: string; readonly root: string }
   readonly rootOf: (cwd: string) => Effect.Effect<string | undefined>
   readonly recordedProfile: string | undefined
+  readonly noSandbox?: boolean
 }) {
-  const { catalog, selection, launchCwd, dataHome, packageInfo, rootOf, recordedProfile } = input
+  const {
+    catalog,
+    selection,
+    launchCwd,
+    dataHome,
+    packageInfo,
+    rootOf,
+    recordedProfile,
+    noSandbox = false,
+  } = input
   const diagnosticProfile = yield* catalog
     .load(recordedProfile ?? selection.profile)
     .pipe(Effect.mapError(error => toLauncherError(error, CANNOT_LOAD_SELECTED_PROFILE)))
-  const { diagnosticResources, dispatch } = yield* Effect.all(
+  const { diagnosticResources, dispatch, tecaLine } = yield* Effect.all(
     {
       diagnosticResources: rootOf(launchCwd).pipe(
         Effect.flatMap(root =>
@@ -369,12 +473,13 @@ export const printDiagnostics = Effect.fnUntraced(function* (input: {
           )
         )
       ),
+      tecaLine: Effect.promise(() => diagnosticTecaSection(noSandbox)),
     },
     { concurrency: 'unbounded' }
   )
   yield* Effect.sync(() => {
     process.stdout.write(
-      `cwd: ${launchCwd}\n${diagnosticNodeLine()}\npi: ${packageInfo.version} (${packageInfo.root})\ndata home: ${dataHome}\ndispatch: ${dispatch.path}\nselection: ${recordedProfile ?? selection.profile} (${recordedProfile === undefined ? selection.source : 'conversation metadata'})\n`
+      `cwd: ${launchCwd}\n${diagnosticNodeLine()}\n${tecaLine}\npi: ${packageInfo.version} (${packageInfo.root})\ndata home: ${dataHome}\ndispatch: ${dispatch.path}\nselection: ${recordedProfile ?? selection.profile} (${recordedProfile === undefined ? selection.source : 'conversation metadata'})\n`
     )
     process.stdout.write(
       `SOUL.md: ${diagnosticResources.soulPath}\nresource paths:\n${resourceSummary(diagnosticResources)}\n`

@@ -1,8 +1,9 @@
 import { spawn } from 'node:child_process'
 import { accessSync, constants as fsConstants } from 'node:fs'
 import { createConnection, type Socket } from 'node:net'
-import { delimiter, join, resolve } from 'node:path'
+import { delimiter, join, relative, resolve, sep } from 'node:path'
 import { errorText } from './error-text.ts'
+import type { ObservedFamilyProcess, ObservedOutputFile } from './native.ts'
 
 export const BINARY_FRAME_FLAG = 0x8000_0000
 export const BINARY_HEADER_SIZE = 9
@@ -28,6 +29,26 @@ export interface TecaUpResult {
   readonly outcome: string
   readonly idleTimeoutSeconds: number
   readonly boundWorktrees: number
+  readonly protocolVersion?: string
+  readonly capabilities?: readonly string[]
+}
+
+export type { TecaDoctorCheck, TecaDoctorReport } from './teca-client/helpers.ts'
+export { hasAppleProjectMarkers, parseTecaDoctorJson } from './teca-client/helpers.ts'
+
+export const TECA_PROTOCOL_VERSION = 'teca-rpc/1'
+
+export type TecaErrorCode =
+  | 'unsafe_workspace_root'
+  | 'missing_image'
+  | 'vm_cap_busy'
+  | 'disconnected'
+  | 'unknown'
+
+export interface TecaExecInspectResult {
+  readonly alive: boolean
+  readonly processes: readonly ObservedFamilyProcess[]
+  readonly outputFiles: readonly ObservedOutputFile[]
 }
 
 export interface TecaPingResult {
@@ -79,6 +100,7 @@ export interface TecaDetachWorktreeResult {
 export interface TecaExecHandlers {
   readonly onStdout?: (chunk: Buffer) => void
   readonly onStderr?: (chunk: Buffer) => void
+  readonly onRequestId?: (requestId: number) => void
   readonly signal?: AbortSignal
 }
 
@@ -86,7 +108,11 @@ export interface TecaSession {
   readonly primaryWorkspace: string
   readonly startPrewarm: () => void
   readonly ensureReady: () => Promise<TecaUpResult>
+  readonly capabilities: () => readonly string[]
   readonly exec: (params: TecaExecParams, handlers?: TecaExecHandlers) => Promise<TecaExecResult>
+  readonly inspectExec: (requestId: number) => Promise<TecaExecInspectResult | undefined>
+  readonly recordDirtyPath: (workspaceRoot: string, absolutePath: string) => void
+  readonly invalidateDirtyPaths: (workspaceRoot?: string) => void
   readonly attachWorktree: (workspace: string) => Promise<TecaAttachWorktreeResult>
   readonly detachWorktree: (workspace: string, force?: boolean) => Promise<TecaDetachWorktreeResult>
   readonly status: () => Promise<unknown>
@@ -95,20 +121,88 @@ export interface TecaSession {
 
 export class TecaError extends Error {
   readonly disconnected: boolean
+  readonly code: TecaErrorCode
+  readonly recoverable: boolean
 
   constructor(
     message: string,
-    options?: { readonly cause?: unknown; readonly disconnected?: boolean }
+    options?: {
+      readonly cause?: unknown
+      readonly disconnected?: boolean
+      readonly code?: TecaErrorCode
+      readonly recoverable?: boolean
+    }
   ) {
     super(message, options?.cause === undefined ? undefined : { cause: options.cause })
     this.name = 'TecaError'
-    this.disconnected = options?.disconnected ?? false
+    this.disconnected = options?.disconnected ?? options?.code === 'disconnected'
+    this.code = options?.code ?? (this.disconnected ? 'disconnected' : 'unknown')
+    this.recoverable = options?.recoverable ?? this.disconnected
   }
 }
 
-export const formatTecaFailure = (cause: string, recovery: string): TecaError =>
+const KNOWN_ERROR_CODES = new Set<string>([
+  'unsafe_workspace_root',
+  'missing_image',
+  'vm_cap_busy',
+  'disconnected',
+  'unknown',
+])
+
+const isKnownErrorCode = (value: unknown): value is TecaErrorCode =>
+  typeof value === 'string' && KNOWN_ERROR_CODES.has(value)
+
+export interface ParsedTecaUpError {
+  readonly code: TecaErrorCode
+  readonly message: string
+  readonly recovery?: string
+  readonly recoverable: boolean
+}
+
+export const parseTecaUpErrorJson = (
+  stdout: string,
+  stderr: string
+): ParsedTecaUpError | undefined => {
+  for (const raw of [stderr, stdout]) {
+    const trimmed = raw.trim()
+    if (trimmed === '') continue
+    const start = trimmed.indexOf('{')
+    const end = trimmed.lastIndexOf('}')
+    if (start === -1 || end <= start) continue
+    try {
+      const parsed: unknown = JSON.parse(trimmed.slice(start, end + 1))
+      if (!isRecord(parsed) || !isRecord(parsed.error)) continue
+      const err = parsed.error
+      const message = typeof err.message === 'string' ? err.message.trim() : ''
+      if (message === '') continue
+      const code: TecaErrorCode = isKnownErrorCode(err.code) ? err.code : 'unknown'
+      const recovery =
+        typeof err.recovery === 'string' && err.recovery.trim() !== ''
+          ? err.recovery.trim()
+          : undefined
+      const recoverable =
+        typeof err.recoverable === 'boolean' ? err.recoverable : code === 'disconnected'
+      return {
+        code,
+        message,
+        ...(recovery === undefined ? {} : { recovery }),
+        recoverable,
+      }
+    } catch {
+      continue
+    }
+  }
+  return undefined
+}
+
+export const formatTecaFailure = (
+  cause: string,
+  recovery: string,
+  options?: { readonly code?: TecaErrorCode; readonly recoverable?: boolean }
+): TecaError =>
   new TecaError(
-    `teca sandbox failed: ${cause}. ${recovery} Pass --no-sandbox (or set DEV_NO_SANDBOX=1) to run commands directly on the host.`
+    `teca sandbox failed: ${cause}. ${recovery} Pass --no-sandbox (or set DEV_NO_SANDBOX=1) to run commands directly on the host.`,
+    options
   )
 
 const isExecutable = (candidate: string): boolean => {
@@ -249,6 +343,9 @@ class TecaConnection {
   private closed = false
   private closeError: TecaError | undefined
   supportsBinaryStream = false
+  supportsExecInspect = false
+  supportsDirtyPathsSafe = false
+  capabilitiesList: readonly string[] = []
 
   constructor(socket: Socket, onDisconnect: () => void) {
     this.socket = socket
@@ -301,8 +398,8 @@ class TecaConnection {
     }
     if (!isRecord(frame.value)) return
     const msg = frame.value as RpcResponseShape
-    if (typeof msg.method === 'string' && msg.id === undefined) {
-      if (msg.method === 'exec.output' && isRecord(msg.params)) {
+    if (typeof msg.method === 'string') {
+      if (msg.id === undefined && msg.method === 'exec.output' && isRecord(msg.params)) {
         const { requestId, stream, data } = msg.params
         if (typeof requestId === 'number' && typeof data === 'string') {
           const entry = this.pending.get(requestId)
@@ -339,6 +436,7 @@ class TecaConnection {
     handlers?: {
       readonly onStdout?: (chunk: Buffer) => void
       readonly onStderr?: (chunk: Buffer) => void
+      readonly onRequestId?: (requestId: number) => void
       readonly signal?: AbortSignal
       readonly cancelOnAbort?: boolean
     }
@@ -377,6 +475,7 @@ class TecaConnection {
       }
       try {
         this.socket.write(encodeJsonFrame({ jsonrpc: '2.0', id, method, params }))
+        handlers?.onRequestId?.(id)
       } catch (cause) {
         this.pending.delete(id)
         cleanup()
@@ -402,7 +501,15 @@ export const defaultRunTecaUp = (
   new Promise((resolveUp, rejectUp) => {
     const child = spawn(
       tecaBin,
-      ['up', '--json', '--idle-timeout', String(idleTimeoutSeconds), '--workspace', workspace],
+      [
+        'up',
+        '-q',
+        '--json',
+        '--idle-timeout',
+        String(idleTimeoutSeconds),
+        '--workspace',
+        workspace,
+      ],
       { stdio: ['ignore', 'pipe', 'pipe'] }
     )
     const stdoutChunks: Buffer[] = []
@@ -421,6 +528,17 @@ export const defaultRunTecaUp = (
       const stdout = Buffer.concat(stdoutChunks).toString('utf8').trim()
       const stderr = Buffer.concat(stderrChunks).toString('utf8').trim()
       if (code !== 0) {
+        const structured = parseTecaUpErrorJson(stdout, stderr)
+        if (structured !== undefined) {
+          rejectUp(
+            formatTecaFailure(
+              structured.message,
+              structured.recovery ?? 'Run `teca doctor` or verify the golden VM image is built.',
+              { code: structured.code, recoverable: structured.recoverable }
+            )
+          )
+          return
+        }
         rejectUp(
           formatTecaFailure(
             `teca up exited with code ${code ?? 'unknown'}${stderr === '' ? '' : `: ${stderr}`}`,
@@ -474,6 +592,37 @@ export interface TecaSessionOptions {
     idleTimeoutSeconds: number
   ) => Promise<TecaUpResult>
   readonly resolveBin?: () => string
+  readonly onPrewarmFailure?: (error: TecaError) => void
+}
+
+const MAX_DIRTY_PATHS = 256
+
+interface DirtyWorkspaceState {
+  hasBaseline: boolean
+  overflowed: boolean
+  paths: Set<string>
+}
+
+const parseInspectResult = (value: unknown): TecaExecInspectResult | undefined => {
+  if (!isRecord(value) || typeof value.alive !== 'boolean') return undefined
+  const processes = Array.isArray(value.processes)
+    ? (value.processes as readonly ObservedFamilyProcess[])
+    : []
+  const outputFiles = Array.isArray(value.outputFiles)
+    ? (value.outputFiles as readonly ObservedOutputFile[])
+    : []
+  return { alive: value.alive, processes, outputFiles }
+}
+
+const toWorkspaceRelativePosix = (
+  workspaceRoot: string,
+  absolutePath: string
+): string | undefined => {
+  const root = resolve(workspaceRoot)
+  const target = resolve(absolutePath)
+  const rel = relative(root, target)
+  if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`)) return undefined
+  return sep === '/' ? rel : rel.replaceAll(sep, '/')
 }
 
 export const makeTecaSession = (options: TecaSessionOptions): TecaSession => {
@@ -489,6 +638,7 @@ export const makeTecaSession = (options: TecaSessionOptions): TecaSession => {
   const attachedSiblings = new Set<string>()
   const attachInFlight = new Map<string, Promise<TecaAttachWorktreeResult>>()
   const attachedResults = new Map<string, TecaAttachWorktreeResult>()
+  const dirtyByWorkspace = new Map<string, DirtyWorkspaceState>()
 
   const clearConnection = () => {
     connection = undefined
@@ -497,16 +647,31 @@ export const makeTecaSession = (options: TecaSessionOptions): TecaSession => {
     attachedResults.clear()
   }
 
-  const connectAndPing = async (): Promise<TecaUpResult> => {
+  const connectOnce = async (): Promise<TecaUpResult> => {
     const tecaBin = resolveBin()
     const info = await runUp(tecaBin, primaryWorkspace, idleTimeoutSeconds)
+    if (info.protocolVersion !== undefined && info.protocolVersion !== TECA_PROTOCOL_VERSION) {
+      throw formatTecaFailure(
+        `unsupported teca protocol version "${info.protocolVersion}" (expected "${TECA_PROTOCOL_VERSION}")`,
+        'Update dev and teca to matching protocol versions.'
+      )
+    }
     const socket = await connectSocket(info.socketPath)
     const nextConnection = new TecaConnection(socket, () => {
       if (connection === nextConnection) clearConnection()
     })
-    const { result } = await nextConnection.request('ping', {})
-    const ping = result as TecaPingResult | undefined
-    nextConnection.supportsBinaryStream = ping?.capabilities?.includes('bin-stream/1') === true
+    let caps: readonly string[]
+    if (Array.isArray(info.capabilities)) {
+      caps = info.capabilities
+    } else {
+      const { result } = await nextConnection.request('ping', {})
+      const ping = result as TecaPingResult | undefined
+      caps = Array.isArray(ping?.capabilities) ? ping.capabilities : []
+    }
+    nextConnection.capabilitiesList = caps
+    nextConnection.supportsBinaryStream = caps.includes('bin-stream/1')
+    nextConnection.supportsExecInspect = caps.includes('exec-inspect/1')
+    nextConnection.supportsDirtyPathsSafe = caps.includes('dirty-paths-safe/1')
     if (closed) {
       nextConnection.close()
       throw new TecaError('teca session was closed while connecting')
@@ -514,6 +679,17 @@ export const makeTecaSession = (options: TecaSessionOptions): TecaSession => {
     upResult = info
     connection = nextConnection
     return info
+  }
+
+  const connectAndPing = async (): Promise<TecaUpResult> => {
+    try {
+      return await connectOnce()
+    } catch (cause) {
+      if (!closed && cause instanceof TecaError && cause.disconnected) {
+        return connectOnce()
+      }
+      throw cause
+    }
   }
 
   const ensureReady = (): Promise<TecaUpResult> => {
@@ -569,13 +745,76 @@ export const makeTecaSession = (options: TecaSessionOptions): TecaSession => {
     }
   }
 
+  const resolveTrackedWorkspaceKey = (
+    explicitWorkspace: string | undefined,
+    cwd: string
+  ): string | undefined => {
+    if (explicitWorkspace !== undefined) return resolve(explicitWorkspace)
+    const target = resolve(cwd)
+    let best: string | undefined
+    const check = (candidate: string) => {
+      if (
+        (target === candidate || target.startsWith(`${candidate}${sep}`)) &&
+        (best === undefined || candidate.length > best.length)
+      )
+        best = candidate
+    }
+    check(primaryWorkspace)
+    for (const sibling of attachedSiblings) check(sibling)
+    for (const known of dirtyByWorkspace.keys()) check(known)
+    return best
+  }
+
   return {
     primaryWorkspace,
     startPrewarm() {
       if (closed || readyPromise !== undefined || connection !== undefined) return
-      void ensureReady().catch(() => undefined)
+      void ensureReady().catch((cause: unknown) => {
+        if (closed || options.onPrewarmFailure === undefined) return
+        const error =
+          cause instanceof TecaError ? cause : new TecaError(errorText(cause), { cause })
+        options.onPrewarmFailure(error)
+      })
     },
     ensureReady,
+    capabilities() {
+      return connection?.capabilitiesList ?? upResult?.capabilities ?? []
+    },
+    recordDirtyPath(workspaceRoot, absolutePath) {
+      const root = resolve(workspaceRoot)
+      const rel = toWorkspaceRelativePosix(root, absolutePath)
+      if (rel === undefined) return
+      let state = dirtyByWorkspace.get(root)
+      if (state === undefined) {
+        state = { hasBaseline: false, overflowed: false, paths: new Set() }
+        dirtyByWorkspace.set(root, state)
+      }
+      if (state.overflowed) return
+      if (state.paths.size >= MAX_DIRTY_PATHS) {
+        state.overflowed = true
+        state.hasBaseline = false
+        state.paths.clear()
+        return
+      }
+      state.paths.add(rel)
+    },
+    invalidateDirtyPaths(workspaceRoot) {
+      if (workspaceRoot === undefined) {
+        dirtyByWorkspace.clear()
+      } else {
+        dirtyByWorkspace.delete(resolve(workspaceRoot))
+      }
+    },
+    async inspectExec(requestId) {
+      const active = connection
+      if (active === undefined || !active.isOpen || !active.supportsExecInspect) return undefined
+      try {
+        const { result } = await active.request('exec.inspect', { requestId })
+        return parseInspectResult(result)
+      } catch {
+        return undefined
+      }
+    },
     async exec(params, handlers) {
       let receivedOutput = false
       const wrappedStdout =
@@ -592,20 +831,69 @@ export const makeTecaSession = (options: TecaSessionOptions): TecaSession => {
               receivedOutput = true
               handlers.onStderr?.(chunk)
             }
+      const workspaceKey = resolveTrackedWorkspaceKey(params.workspace, params.cwd)
       const runOnce = async (active: TecaConnection): Promise<TecaExecResult> => {
+        const state = workspaceKey === undefined ? undefined : dirtyByWorkspace.get(workspaceKey)
+        const shouldSendDirty =
+          workspaceKey !== undefined &&
+          active.supportsDirtyPathsSafe &&
+          params.dirtyPaths === undefined &&
+          state !== undefined &&
+          state.hasBaseline &&
+          !state.overflowed
+        const drainedDirtyPaths = shouldSendDirty ? [...state.paths] : undefined
+        if (shouldSendDirty && state !== undefined) state.paths.clear()
         const wireParams: TecaExecParams = {
           ...params,
           ...(active.supportsBinaryStream && params.binaryOutput !== false
             ? { binaryOutput: true }
             : {}),
+          ...(drainedDirtyPaths === undefined ? {} : { dirtyPaths: drainedDirtyPaths }),
         }
-        const { result } = await active.request('exec', wireParams, {
-          onStdout: wrappedStdout,
-          onStderr: wrappedStderr,
-          signal: handlers?.signal,
-          cancelOnAbort: true,
-        })
-        return result as TecaExecResult
+        try {
+          const { result } = await active.request('exec', wireParams, {
+            onStdout: wrappedStdout,
+            onStderr: wrappedStderr,
+            onRequestId: handlers?.onRequestId,
+            signal: handlers?.signal,
+            cancelOnAbort: true,
+          })
+          const execResult = result as TecaExecResult
+          if (workspaceKey !== undefined) {
+            const currentState = dirtyByWorkspace.get(workspaceKey)
+            if (currentState === undefined) {
+              dirtyByWorkspace.set(workspaceKey, {
+                hasBaseline: true,
+                overflowed: false,
+                paths: new Set(),
+              })
+            } else {
+              currentState.hasBaseline = true
+              currentState.overflowed = false
+            }
+          }
+          return execResult
+        } catch (cause) {
+          if (
+            workspaceKey !== undefined &&
+            drainedDirtyPaths !== undefined &&
+            drainedDirtyPaths.length > 0
+          ) {
+            const currentState = dirtyByWorkspace.get(workspaceKey)
+            if (currentState !== undefined && !currentState.overflowed) {
+              for (const p of drainedDirtyPaths) {
+                if (currentState.paths.size >= MAX_DIRTY_PATHS) {
+                  currentState.overflowed = true
+                  currentState.hasBaseline = false
+                  currentState.paths.clear()
+                  break
+                }
+                currentState.paths.add(p)
+              }
+            }
+          }
+          throw cause
+        }
       }
       const info = await ensureReady()
       const active = connection

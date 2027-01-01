@@ -9,6 +9,7 @@ export { makeTerminalModuleSource } from '../core/terminal-module.ts'
 export {
   codemodeOutputLimitExtension,
   createCodemodeExtension,
+  createCodemodeOutputLimitExtension,
   withEmptyOutputWarning,
 } from './codemode-output-limit.ts'
 export { makeSessionEnd } from './session-end.ts'
@@ -21,6 +22,7 @@ export {
 export { createWebExtension, WEB_EXTENSION } from '../web/index.ts'
 export { createWorkExtension, WORK_EXTENSION } from '../work/index.ts'
 export {
+  classifyTecaFailure,
   keptConversationGuidance,
   makeUnboundHost,
   makeWorkspaceHost,

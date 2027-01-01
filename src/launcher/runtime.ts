@@ -18,7 +18,7 @@ import {
   loadPi,
   resolvePiPackage,
 } from '../core/pi-runtime.ts'
-import { RepositoryRoot } from '../workspace/domain.ts'
+import { RepositoryRoot, type WorkspaceAttachment } from '../workspace/domain.ts'
 import type { UnboundHost, WorkspaceHost, WorkspaceLifecycle } from '../workspace/index.ts'
 import { acquireRuntime } from '../workspace/runtime-coordination.ts'
 import {
@@ -26,6 +26,7 @@ import {
   createGitInspectionCache,
   fromPromise,
   fromSync,
+  isBroadNonGitRoot,
   launchDirectory,
   LauncherError,
   parseArgs,
@@ -197,6 +198,7 @@ const run = Effect.fnUntraced(function* (
       packageInfo,
       rootOf: gitCache.rootOf,
       recordedProfile: undefined,
+      noSandbox: options.noSandbox,
     })
     return
   }
@@ -235,6 +237,7 @@ const run = Effect.fnUntraced(function* (
       packageInfo,
       rootOf: gitCache.rootOf,
       recordedProfile: recorded,
+      noSandbox: options.noSandbox,
     })
     return
   }
@@ -263,18 +266,6 @@ const run = Effect.fnUntraced(function* (
   const readerScope = yield* Effect.acquireRelease(Scope.make(), scope =>
     Scope.close(scope, Exit.void)
   )
-  const sandbox: TecaSession | undefined = options.noSandbox
-    ? undefined
-    : yield* fromPromise(
-        'Cannot load teca sandbox client module',
-        () => import('../core/teca-client.ts')
-      ).pipe(
-        Effect.map(({ makeTecaSession }) => {
-          const session = makeTecaSession({ workspace: sessionCwd })
-          session.startPrewarm()
-          return session
-        })
-      )
   const { webReader, webRenderer } = yield* makeLazyWebReader(dataHome, readerScope)
   const workspaceLifecycle = isNonGitSession ? undefined : yield* prepareLifecycle
   const { attachment, prefetchedModelRuntime, sessionModules } = yield* Effect.all(
@@ -310,6 +301,7 @@ const run = Effect.fnUntraced(function* (
     sameConversation,
   } = sessionModules
   let effectiveCwd = sessionCwd
+  let attached: WorkspaceAttachment | undefined
   let workspaceHost: WorkspaceHost | undefined
   let unboundHost: UnboundHost | undefined
   const programStatus = makeLeadProgramStatus()
@@ -321,8 +313,51 @@ const run = Effect.fnUntraced(function* (
         cause,
       })
     }
-    const attached = attachment.value
+    attached = attachment.value
     effectiveCwd = attached.binding.cwd
+  }
+  const refusedBroadRoot = isNonGitSession && !options.noSandbox && isBroadNonGitRoot(effectiveCwd)
+  let pendingPrewarmError: string | undefined
+  let prewarmUi: ExtensionUIContext | undefined
+  let prewarmNotified = false
+  const reportPrewarmFailure = (message: string): void => {
+    if (prewarmNotified) return
+    pendingPrewarmError = message
+    if (prewarmUi !== undefined) {
+      prewarmNotified = true
+      prewarmUi.notify(message, 'warning')
+    }
+  }
+  const sandbox: TecaSession | undefined =
+    options.noSandbox || refusedBroadRoot
+      ? undefined
+      : yield* fromPromise(
+          'Cannot load teca sandbox client module',
+          () => import('../core/teca-client.ts')
+        ).pipe(
+          Effect.map(({ makeTecaSession }) => {
+            const session = makeTecaSession({
+              workspace: effectiveCwd,
+              onPrewarmFailure: error => {
+                reportPrewarmFailure(error.message)
+              },
+            })
+            session.startPrewarm()
+            return session
+          })
+        )
+  const refusedRootMessage = refusedBroadRoot
+    ? `dev does not mount ${effectiveCwd} into the teca VM sandbox. Run !<cmd> on the host, reopen inside a project directory (dev --cwd <project-dir>), or restart with --no-sandbox.`
+    : undefined
+  const refusedRootShell =
+    refusedRootMessage === undefined
+      ? undefined
+      : {
+          exec: async () => {
+            throw new Error(refusedRootMessage)
+          },
+        }
+  if (attached !== undefined && workspaceLifecycle !== undefined && sessionFile !== undefined) {
     if (resolve(sessions.getCwd()) !== resolve(effectiveCwd)) {
       sessions = yield* fromSync('Cannot reopen Pi session at its authorized checkout cwd', () =>
         api.SessionManager.open(sessionFile, sessionsPath, effectiveCwd)
@@ -365,6 +400,7 @@ const run = Effect.fnUntraced(function* (
       ...(authorityRoot === undefined ? {} : { authorityRoot }),
       dataHome,
       ...(sandbox === undefined ? {} : { sandbox }),
+      ...(refusedRootShell === undefined ? {} : { shellOperations: refusedRootShell }),
       canResumeSession: targetSessionFile =>
         checkNonGitResumeTarget(targetSessionFile, gitRoot).pipe(
           Effect.provideService(FileSystem.FileSystem, fs)
@@ -451,7 +487,16 @@ const run = Effect.fnUntraced(function* (
       webRenderer,
       terminalModule,
       programStatus,
+      sandboxMode: options.noSandbox ? 'no-sandbox' : 'teca',
       ...(sandbox === undefined ? {} : { sandbox }),
+      ...(refusedRootMessage === undefined ? {} : { processRefusal: refusedRootMessage }),
+      onPrewarmUi: ui => {
+        prewarmUi = ui
+        if (pendingPrewarmError !== undefined && !prewarmNotified) {
+          prewarmNotified = true
+          ui.notify(pendingPrewarmError, 'warning')
+        }
+      },
       ...(updateCheck.pending === undefined
         ? {}
         : {

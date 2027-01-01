@@ -1,7 +1,11 @@
 import * as Effect from 'effect/Effect'
 import * as Fiber from 'effect/Fiber'
 import { redactSecrets } from './error-text.ts'
-import type { ObservedProcess, ProcessObservation } from './process-family.ts'
+import type {
+  ObservedProcess,
+  ProcessFamilyInspection,
+  ProcessObservation,
+} from './process-family.ts'
 import type {
   BashQuietCommand,
   BashQuietObservation,
@@ -24,6 +28,7 @@ export interface BashQuietHandle {
   readonly known?: () => readonly ProcessObservation[]
   readonly rootExited?: () => boolean
   readonly sandboxed?: boolean
+  readonly inspect?: () => Promise<ProcessFamilyInspection | undefined>
 }
 
 export interface BashQuietExecution {
@@ -137,32 +142,38 @@ export const makeBashQuietMonitor = (options: BashQuietMonitorOptions = {}): Bas
         let known: readonly ProcessObservation[] = handle.known?.() ?? []
         let lastSeenSeq = dataSeq
 
-        const sampleFamily = () =>
-          handle.sandboxed === true
-            ? Effect.undefined
-            : familyMod
-                .inspectFamily(
-                  {
-                    pid: handle.pid(),
-                    root: handle.root?.(),
-                    known: known.length > 0 ? known : (handle.known?.() ?? []),
-                  },
-                  { rootExited: handle.rootExited?.() ?? false }
-                )
-                .pipe(
-                  Effect.tap(inspection =>
-                    Effect.sync(() => {
-                      if (inspection.processes.length > 0)
-                        known = inspection.processes.map(({ pid, parent, group, birth }) => ({
-                          pid,
-                          parent,
-                          group,
-                          birth,
-                        }))
-                    })
-                  ),
-                  Effect.orElseSucceed(() => undefined)
-                )
+        const sampleFamily = () => {
+          if (handle.sandboxed === true) {
+            if (handle.inspect === undefined) return Effect.undefined
+            return Effect.tryPromise({
+              try: handle.inspect,
+              catch: () => undefined,
+            }).pipe(Effect.orElseSucceed(() => undefined))
+          }
+          return familyMod
+            .inspectFamily(
+              {
+                pid: handle.pid(),
+                root: handle.root?.(),
+                known: known.length > 0 ? known : (handle.known?.() ?? []),
+              },
+              { rootExited: handle.rootExited?.() ?? false }
+            )
+            .pipe(
+              Effect.tap(inspection =>
+                Effect.sync(() => {
+                  if (inspection.processes.length > 0)
+                    known = inspection.processes.map(({ pid, parent, group, birth }) => ({
+                      pid,
+                      parent,
+                      group,
+                      birth,
+                    }))
+                })
+              ),
+              Effect.orElseSucceed(() => undefined)
+            )
+        }
 
         let lastMinute: number | undefined
         const updateQuietEntry = (since: number): void => {

@@ -116,6 +116,57 @@ const recordUpdateCheckIfMain = Effect.gen(function* () {
   })
 }).pipe(Effect.ignore)
 
+const checkTecaHealth = Effect.gen(function* () {
+  const tecaModule = yield* Effect.promise(() => import('../src/core/teca-client.ts'))
+  const resolved = yield* Effect.try(() => tecaModule.resolveTecaBin()).pipe(Effect.option)
+  if (Option.isNone(resolved)) {
+    yield* say(
+      'teca binary not found on PATH or default build path. Install teca (or set TECA_BIN) for VM sandboxing, or pass --no-sandbox.\n'
+    )
+    return
+  }
+  const bin = resolved.value
+  const doctor = yield* run(bin, ['doctor', '--json'], { exitCodes: [0, 1, 64] })
+  const report = tecaModule.parseTecaDoctorJson(doctor.stdout)
+  if (report !== undefined) {
+    const nonOk = report.checks.filter(check => check.status !== 'ok')
+    const imagesSummary = report.checks.find(check => check.name === 'images')?.summary
+    if (nonOk.length === 0) {
+      yield* say(
+        `teca ready at ${bin}${imagesSummary === undefined ? '' : ` (${imagesSummary})`}\n`
+      )
+      return
+    }
+    const lines = nonOk.map(
+      check =>
+        `  [${check.status}] ${check.name}: ${check.summary}${check.hint === undefined ? '' : ` (${check.hint})`}`
+    )
+    yield* say(
+      `teca doctor (${report.passed ? 'warnings' : 'issues'}) at ${bin}:\n${lines.join('\n')}\n`
+    )
+    return
+  }
+  const profiles = yield* run(bin, ['profiles'], { exitCodes: [0, 1] })
+  const names = profiles.stdout
+    .split(/\r?\n/)
+    .map(line => line.trim().split(/\s+/)[0] ?? '')
+    .filter(name => name !== '')
+  if (profiles.exitCode !== 0) {
+    yield* say(
+      `teca found at ${bin}, but \`teca profiles\` failed. Run \`teca doctor\` to verify VM prerequisites.\n`
+    )
+    return
+  }
+  const hasBase = names.includes('base') || names.includes('default')
+  if (!hasBase) {
+    yield* say(
+      `teca found at ${bin}, but no base/default profile was listed (found: ${names.join(', ') || 'none'}). Run \`teca doctor\` or build a golden image before running sandboxed commands.\n`
+    )
+    return
+  }
+  yield* say(`teca ready at ${bin} (profiles: ${names.join(', ')})\n`)
+}).pipe(Effect.ignore)
+
 const setup = Effect.fnUntraced(
   function* (requestedDataHome: Option.Option<string>) {
     const fs = yield* FileSystem.FileSystem
@@ -149,6 +200,7 @@ const setup = Effect.fnUntraced(
       { mode: 0o600 }
     )
     yield* say(`setup recorded dependencies in ${dataHome}\n`)
+    yield* checkTecaHealth
   },
   Effect.scoped,
   Effect.mapError(error =>

@@ -23,6 +23,7 @@ import {
 } from '../../core/process-family.ts'
 import { WorkspaceProcessSchema } from '../../workspace/domain.ts'
 import { isWithin } from '../../workspace/paths.ts'
+import { tecaFailureHint } from '../../workspace/index.ts'
 import {
   WorkError,
   type AttemptId,
@@ -236,30 +237,38 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
     const fileTracker = makeOutputFileTracker(prep)
     let known: readonly ProcessObservation[] = job.attempt.known
     let lastStdSize = 0
-    const sampleFamily = (): Effect.Effect<ProcessFamilyInspection | undefined> =>
-      job.sandboxAbort === undefined
-        ? inspectFamily(
-            {
-              pid: job.attempt.record.pid,
-              root: job.attempt.root,
-              known: known.length > 0 ? known : job.attempt.known,
-            },
-            { rootExited: hasProcessExitEvidence(job) }
-          ).pipe(
-            Effect.tap(inspection =>
-              Effect.sync(() => {
-                if (inspection.processes.length > 0)
-                  known = inspection.processes.map(({ pid, parent, group, birth }) => ({
-                    pid,
-                    parent,
-                    group,
-                    birth,
-                  }))
-              })
-            ),
-            Effect.orElseSucceed(() => undefined)
-          )
-        : Effect.undefined
+    const sampleFamily = (): Effect.Effect<ProcessFamilyInspection | undefined> => {
+      if (job.sandboxAbort === undefined) {
+        return inspectFamily(
+          {
+            pid: job.attempt.record.pid,
+            root: job.attempt.root,
+            known: known.length > 0 ? known : job.attempt.known,
+          },
+          { rootExited: hasProcessExitEvidence(job) }
+        ).pipe(
+          Effect.tap(inspection =>
+            Effect.sync(() => {
+              if (inspection.processes.length > 0)
+                known = inspection.processes.map(({ pid, parent, group, birth }) => ({
+                  pid,
+                  parent,
+                  group,
+                  birth,
+                }))
+            })
+          ),
+          Effect.orElseSucceed(() => undefined)
+        )
+      }
+      const { sandboxRequestId } = job
+      const { sandbox } = ctx
+      if (sandboxRequestId === undefined || sandbox === undefined) return Effect.undefined
+      return Effect.tryPromise({
+        try: () => sandbox.inspectExec(sandboxRequestId),
+        catch: () => undefined,
+      }).pipe(Effect.orElseSucceed(() => undefined))
+    }
     job.quietSnapshot = () =>
       Effect.gen(function* () {
         if (!isAttemptActive(job.attempt)) return undefined
@@ -554,6 +563,8 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
       generation: GenerationId
     ): Effect.fn.Return<void, WorkFailure, Scope.Scope> {
       if (request.kind === 'agent') return yield* launchAgent(job, request, cwd, generation)
+      if (ctx.processRefusal !== undefined)
+        return yield* new WorkError({ message: ctx.processRefusal })
       const { record } = job.attempt
       const { owner } = record
       yield* ctx.reportWorkspace(job, {
@@ -609,6 +620,11 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
           record.id,
           Effect.gen(function* () {
             job.executionReleased = true
+            let outputTail = ''
+            const appendTail = (chunk: Buffer): void => {
+              const next = outputTail + chunk.toString('utf8')
+              outputTail = next.length <= 8 * 1024 ? next : next.slice(next.length - 8 * 1024)
+            }
             yield* Effect.forkIn(ctx.scope)(
               Effect.tryPromise({
                 try: () =>
@@ -616,13 +632,19 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
                     {
                       argv: ['/bin/bash', '-c', request.command],
                       cwd,
-                      env: {
-                        DEV_DATA_HOME: ctx.dataHome,
-                      },
                     },
                     {
-                      onStdout: chunk => openedLogs.sink.writeStdout(chunk),
-                      onStderr: chunk => openedLogs.sink.writeStderr(chunk),
+                      onStdout: chunk => {
+                        appendTail(chunk)
+                        openedLogs.sink.writeStdout(chunk)
+                      },
+                      onStderr: chunk => {
+                        appendTail(chunk)
+                        openedLogs.sink.writeStderr(chunk)
+                      },
+                      onRequestId: id => {
+                        job.sandboxRequestId = id
+                      },
                       signal: controller.signal,
                     }
                   ),
@@ -630,6 +652,10 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
               }).pipe(
                 Effect.tap(result =>
                   Effect.sync(() => {
+                    if (result.exitCode !== 0 && !result.cancelled && !result.timedOut) {
+                      const hint = tecaFailureHint(outputTail, request.command)
+                      if (hint !== undefined) openedLogs.sink.writeStderr(`\n${hint}\n`)
+                    }
                     Queue.offerUnsafe(job.events, {
                       type: 'exit',
                       code: result.exitCode,

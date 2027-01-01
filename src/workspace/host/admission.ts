@@ -243,6 +243,7 @@ export interface HostAdmissionDeps {
   readonly shell: WorkspaceShell
   readonly userShell?: WorkspaceShell
   readonly pendingShells: PendingShellQueue
+  readonly onUserBash?: () => void
   readonly requestHandoff: (
     handoff: WorkspaceHandoff,
     origin: PendingTransition['origin'],
@@ -795,6 +796,7 @@ export const makeHostAdmission = Effect.fnUntraced(function* (
   }
 
   const handleUserBash: HostAdmission['handleUserBash'] = (event, context) => {
+    deps.onUserBash?.()
     const execution = leadShellExecution(state.activeAttachment)
     return Effect.flatMap(
       authorization(context, 'write', event.cwd, 'user-bash', {

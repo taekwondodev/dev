@@ -65,22 +65,34 @@ const buildText = (
   theme: Theme,
   version: string,
   tui: TerminalModule,
-  profile: string | undefined
+  profile: string | undefined,
+  sandboxMode: 'teca' | 'no-sandbox' | undefined
 ): HeaderTextCache => {
   const dim = (value: string): string => theme.fg('dim', value)
   const muted = (value: string): string => theme.fg('muted', value)
+  let sandboxSuffix = ''
+  let sandboxWidth = 0
+  if (sandboxMode === 'teca') {
+    sandboxSuffix = dim(' · teca')
+    sandboxWidth = 7
+  } else if (sandboxMode === 'no-sandbox') {
+    sandboxSuffix = dim(' · ') + theme.fg('warning', 'no sandbox')
+    sandboxWidth = 13
+  }
   const identity =
     theme.bold(theme.fg('accent', 'dev')) +
     (profile === undefined ? '' : theme.fg(PROFILE_COLOR, ` ${profile}`)) +
-    dim(` · Pi ${version}`)
+    dim(` · Pi ${version}`) +
+    sandboxSuffix
   let identityWidth: number
-  if (profile === undefined) identityWidth = 9 + version.length
+  if (profile === undefined) identityWidth = 9 + version.length + sandboxWidth
   else if (NON_PRINTABLE_ASCII.test(profile)) identityWidth = Number.POSITIVE_INFINITY
-  else identityWidth = 10 + profile.length + version.length
+  else identityWidth = 10 + profile.length + version.length + sandboxWidth
 
   const keybindings = tui.getKeybindings()
   const interrupt = formatMacKey(keybindings.getKeys('app.interrupt').join('/'))
   const clearExit = `${formatMacKey(keybindings.getKeys('app.clear').join('/'))}/${formatMacKey(keybindings.getKeys('app.exit').join('/'))}`
+  const bangHint = sandboxMode === 'teca' ? muted(' host · ') : muted(' bash · ')
   const hints =
     dim(interrupt) +
     muted(' interrupt · ') +
@@ -89,7 +101,7 @@ const buildText = (
     dim('/') +
     muted(' commands · ') +
     dim('!') +
-    muted(' bash · ') +
+    bangHint +
     dim('/hotkeys') +
     muted(' all keys')
   const hintsWidth =
@@ -118,6 +130,7 @@ const createHeaderComponent = (
   version: string,
   tui: TerminalModule,
   profile: string | undefined,
+  sandboxMode: 'teca' | 'no-sandbox' | undefined,
   loadLogo: () => LogoAsset
 ) => {
   let imageId: number | undefined
@@ -130,7 +143,7 @@ const createHeaderComponent = (
     images: string | null,
     cell: { readonly widthPx: number; readonly heightPx: number }
   ): string[] => {
-    textCache ??= buildText(theme, version, tui, profile)
+    textCache ??= buildText(theme, version, tui, profile, sandboxMode)
 
     if (images !== 'kitty') {
       return [
@@ -223,6 +236,7 @@ export interface HeaderExtensionOptions {
   readonly version: PiApi['VERSION']
   readonly terminalModule: () => TerminalModule | undefined
   readonly logoPath?: string
+  readonly sandboxMode?: 'teca' | 'no-sandbox'
 }
 
 export const createHeaderExtension = (options: HeaderExtensionOptions) => {
@@ -250,7 +264,7 @@ export const createHeaderExtension = (options: HeaderExtensionOptions) => {
       if (tui === undefined) return
       const profile = devProfile(ctx)
       ctx.ui.setHeader((_tui, theme) =>
-        createHeaderComponent(theme, options.version, tui, profile, loadLogo)
+        createHeaderComponent(theme, options.version, tui, profile, options.sandboxMode, loadLogo)
       )
     })
   }
