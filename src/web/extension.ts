@@ -186,7 +186,7 @@ export const toText = (outcome: ReadOutcome, result: ReadUrlResult): string => {
 const decodeInput = Schema.decodeUnknownEffect(InputSchema)
 
 export const READ_URL_DESCRIPTION =
-  'Read a web page and return text with sources. Tries HTTP/Markdown first and escalates to Chrome with a clean profile and no login when needed; pass render: "browser" for JS apps. Pages behind a login are not readable. Pass continuation to read more saved text in this conversation without refetching. Public http(s) only; localhost, private addresses, URLs with credentials and unsafe redirects are blocked.'
+  'Read a web page, JSON API, text/plain, or text/markdown URL (use raw.githubusercontent.com for GitHub files) and return text with sources. Tries HTTP/Markdown first and escalates to Chrome with a clean profile and no login when needed; pass render: "browser" for JS apps. Pages behind a login are not readable. Pass continuation to read more saved text in this conversation without refetching. Public http(s) only; localhost, private addresses, URLs with credentials and unsafe redirects are blocked.'
 
 const makeReadUrlTool = (reader: WebReader): ToolDefinition => ({
   name: READ_URL_TOOL,

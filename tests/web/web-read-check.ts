@@ -18,7 +18,13 @@ import {
   findChrome,
   makeSessionRenderer,
 } from '../../src/web/session-renderer.ts'
-import { BrowserError, makeRenderHost, type CdpClient } from '../../src/web/browser.ts'
+import {
+  BrowserError,
+  chromeEnvironment,
+  makeRenderHost,
+  startLoopbackProxy,
+  type CdpClient,
+} from '../../src/web/browser.ts'
 import { decodeUserAgentOverride } from '../../src/web/browser/cdp.ts'
 import { makeWebReader, type ReadOutcome, type WebReader } from '../../src/web/reader.ts'
 import {
@@ -26,6 +32,7 @@ import {
   isPublicAddress,
   isPublicHostname,
   performPinnedRequest,
+  resolvePublicAddresses,
   validateUrl,
 } from '../../src/web/network.ts'
 import { sliceDocument } from '../../src/web/documents.ts'
@@ -389,6 +396,10 @@ const openReader = (
           chromeArguments: ['--host-resolver-rules=MAP *.fixture.invalid 127.0.0.1'],
           resolveHost: async host =>
             host.endsWith('.fixture.invalid') ? true : isPublicHostname(host),
+          resolveProxyAddress: async host =>
+            host.endsWith('.fixture.invalid')
+              ? [{ address: '127.0.0.1', family: 4 }]
+              : Effect.runPromise(resolvePublicAddresses(host)),
           browserIdle: Duration.seconds(30),
         }),
         renderer =>
@@ -1525,6 +1536,206 @@ try {
       assert.match(refused.content[0]?.text ?? '', /^read_url failed: .*render/s)
       assert.equal(rendered, 0)
       assert.equal(fetched, 0)
+    }
+  )
+
+  await claim('chromeEnvironment scrubs secrets and keeps only the minimal allowlist', () => {
+    const scrubbed = chromeEnvironment({
+      PATH: '/usr/bin:/bin',
+      HOME: '/Users/test',
+      TMPDIR: '/tmp',
+      LANG: 'en_US.UTF-8',
+      ANTHROPIC_API_KEY: 'sk-ant-secret',
+      OPENAI_API_KEY: 'sk-openai-secret',
+      GH_TOKEN: 'ghp_secret',
+      AWS_SECRET_ACCESS_KEY: 'aws-secret',
+      DISPLAY: ':0',
+    })
+    assert.deepEqual(scrubbed, {
+      PATH: '/usr/bin:/bin',
+      HOME: '/Users/test',
+      TMPDIR: '/tmp',
+      LANG: 'en_US.UTF-8',
+    })
+  })
+
+  await claim(
+    'extractText pretty-prints valid JSON responses up to 512 KB and falls back cleanly on parse errors or oversized payloads',
+    () => {
+      const pretty = extractText(
+        '{"a":1,"b":[2,3]}',
+        'https://api.example.com/data',
+        'application/json'
+      )
+      assert.equal(pretty.text, '{\n  "a": 1,\n  "b": [\n    2,\n    3\n  ]\n}')
+      const plusJson = extractText(
+        '{"ok":true}',
+        'https://api.example.com/v1',
+        'application/vnd.api+json'
+      )
+      assert.equal(plusJson.text, '{\n  "ok": true\n}')
+      const invalid = extractText('{not json', 'https://api.example.com/bad', 'application/json')
+      assert.equal(invalid.text, '{not json')
+      const big = `{"pad":"${'x'.repeat(512 * 1024)}"}`
+      const rawBig = extractText(big, 'https://api.example.com/big', 'application/json')
+      assert.equal(rawBig.text, big)
+    }
+  )
+
+  await claim(
+    'render: "browser" pre-checks DNS before launching Chrome and invalid redirects do not escalate to Chrome',
+    async () => {
+      let renders = 0
+      const stubRenderer = {
+        render: () => {
+          renders += 1
+          return Effect.fail(new BrowserError({ reason: 'launch', message: 'should not launch' }))
+        },
+        endSession: Effect.void,
+      }
+      const dnsReader = await Effect.runPromise(
+        Scope.provide(readerScope)(
+          makeWebReader({
+            renderer: stubRenderer,
+            lookup: async () => [{ address: '127.0.0.1', family: 4 }],
+          })
+        )
+      )
+      const refusedBrowser = await read(dnsReader, {
+        url: 'https://private.example.invalid/app',
+        render: 'browser',
+      })
+      assert.match(failureOf(refusedBrowser), /Non-public address refused after DNS/)
+      assert.equal(renders, 0, 'Chrome was never launched for a private-DNS target')
+
+      const badRedirectReader = await Effect.runPromise(
+        Scope.provide(readerScope)(
+          makeWebReader({
+            renderer: stubRenderer,
+            lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+            fetch: async () =>
+              new Response('', {
+                status: 302,
+                headers: { location: 'http://[::bad' },
+              }),
+          })
+        )
+      )
+      const badRedirect = await read(badRedirectReader, {
+        url: 'https://public.example.invalid/go',
+      })
+      assert.match(failureOf(badRedirect), /redirected to an invalid location/)
+      assert.equal(renders, 0, 'invalid redirect did not escalate to Chrome')
+    }
+  )
+
+  await claim(
+    'GitHub blob HTML responses include a non-mutating hint suggesting raw.githubusercontent.com',
+    async () => {
+      const ghReader = await Effect.runPromise(
+        Scope.provide(readerScope)(
+          makeWebReader({
+            renderer: staticOnlyRenderer,
+            lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+            fetch: async () =>
+              new Response(
+                `<!doctype html><html><head><title>README</title></head><body><main><h1>README</h1><p>${'GitHub blob page body text. '.repeat(12)}</p></main></body></html>`,
+                { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } }
+              ),
+          })
+        )
+      )
+      const slice = documentOf(
+        await read(ghReader, { url: 'https://github.com/octocat/hello-world/blob/main/README.md' })
+      )
+      assert.ok(
+        slice.document.limitations.includes(
+          'For raw file contents, read https://raw.githubusercontent.com/octocat/hello-world/main/README.md'
+        )
+      )
+    }
+  )
+
+  await claim(
+    'loopback proxy blocks private literal IPs and private-DNS targets with 403 and tunnels validated targets',
+    async () => {
+      const net = await import('node:net')
+      const http = await import('node:http')
+      const sendConnect = (proxyPort: number, target: string): Promise<string> =>
+        new Promise((resolve, reject) => {
+          const socket = net.connect(proxyPort, '127.0.0.1', () => {
+            socket.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n\r\n`)
+          })
+          let buf = ''
+          socket.on('data', chunk => {
+            buf += chunk.toString('utf8')
+            if (buf.includes('\r\n\r\n')) {
+              socket.destroy()
+              resolve(buf)
+            }
+          })
+          socket.once('error', reject)
+        })
+      const sendHttpProxy = (proxyPort: number, targetUrl: string): Promise<number> =>
+        new Promise((resolve, reject) => {
+          const req = http.request(
+            {
+              host: '127.0.0.1',
+              port: proxyPort,
+              method: 'GET',
+              path: targetUrl,
+              headers: { host: new URL(targetUrl).host },
+            },
+            res => {
+              res.resume()
+              res.once('end', () => resolve(res.statusCode ?? 0))
+            }
+          )
+          req.once('error', reject)
+          req.end()
+        })
+
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const proxy = yield* startLoopbackProxy({
+              lookup: async () => [{ address: '127.0.0.1', family: 4 }],
+            })
+            for (const blocked of [
+              '127.0.0.1:80',
+              '169.254.169.254:80',
+              '10.0.0.1:443',
+              'private-dns.example.invalid:443',
+            ]) {
+              const reply = yield* Effect.promise(() => sendConnect(proxy.port, blocked))
+              assert.match(
+                reply,
+                /^HTTP\/1\.1 403 /,
+                `expected 403 for CONNECT ${blocked}, got ${reply}`
+              )
+            }
+            const httpBlocked = yield* Effect.promise(() =>
+              sendHttpProxy(proxy.port, 'http://169.254.169.254/latest/meta-data/')
+            )
+            assert.equal(httpBlocked, 403)
+          })
+        )
+      )
+
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const proxy = yield* startLoopbackProxy({
+              resolveAddress: async host =>
+                host === 'ok.fixture.invalid' ? [{ address: '127.0.0.1', family: 4 }] : [],
+            })
+            const status = yield* Effect.promise(() =>
+              sendHttpProxy(proxy.port, `http://ok.fixture.invalid:${port}/doc.md`)
+            )
+            assert.equal(status, 200)
+          })
+        )
+      )
     }
   )
 

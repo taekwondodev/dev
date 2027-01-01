@@ -14,6 +14,7 @@ import { WorkspaceError, type WorkspaceAttachment } from '../../src/workspace/do
 import { loadInstalledPi, makeClaims, toolCall } from '../workspace/workspace-check-support.ts'
 import { holdsFor, waitFor } from '../wait.ts'
 import { assertStatus, openWorkFixture, script, settled } from './work-check-support.ts'
+import { resolvePublicAddresses } from '../../src/web/network.ts'
 import { CHROME_EXECUTABLES, findChrome } from '../../src/web/session-renderer.ts'
 import { USAGE_MARKER } from './work-child-model.ts'
 
@@ -166,6 +167,10 @@ try {
             chromeExecutables: CHROME_EXECUTABLES,
             chromeArguments: ['--host-resolver-rules=MAP *.fixture.invalid 127.0.0.1'],
             resolveHost: async host => host.endsWith('.fixture.invalid'),
+            resolveProxyAddress: async host =>
+              host.endsWith('.fixture.invalid')
+                ? [{ address: '127.0.0.1', family: 4 }]
+                : Effect.runPromise(resolvePublicAddresses(host)),
             browserIdle: Duration.seconds(5),
           },
         }

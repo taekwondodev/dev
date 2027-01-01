@@ -15,6 +15,7 @@ import {
   processTable,
   type ObservedProcess,
 } from '../../core/process-family.ts'
+import type { DnsAddress } from '../network.ts'
 import {
   decodeUserAgentOverride,
   fail,
@@ -23,6 +24,7 @@ import {
   type UserAgentOverride,
 } from './cdp.ts'
 import type { BrowserError } from './error.ts'
+import { startLoopbackProxy } from './proxy.ts'
 
 export interface ChromeLaunch {
   readonly executable: string
@@ -30,9 +32,10 @@ export interface ChromeLaunch {
   readonly extraArguments?: readonly string[]
   readonly shutdownGrace?: Duration.Duration
   readonly descendantSettle?: Duration.Duration
+  readonly resolveProxyAddress?: (hostname: string) => Promise<readonly DnsAddress[]>
 }
 
-const chromeArguments = (launch: ChromeLaunch): readonly string[] => [
+const chromeArguments = (launch: ChromeLaunch, proxyUrl: string): readonly string[] => [
   '--headless=new',
   '--remote-debugging-pipe',
   `--user-data-dir=${launch.userDataDir}`,
@@ -54,15 +57,16 @@ const chromeArguments = (launch: ChromeLaunch): readonly string[] => [
   '--metrics-recording-only',
   '--no-pings',
   '--no-service-autorun',
-  '--proxy-server=direct://',
+  `--proxy-server=${proxyUrl}`,
+  '--proxy-bypass-list=<-loopback>',
   '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
   '--disable-gpu',
   '--disable-renderer-backgrounding',
   '--disable-background-timer-throttling',
   '--disable-backgrounding-occluded-windows',
   '--disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints,InterestFeedContentSuggestions,AudioServiceOutOfProcess',
-  '--disk-cache-size=67108864',
-  '--js-flags=--max-old-space-size=512',
+  '--disk-cache-size=16777216',
+  '--js-flags=--max-old-space-size=256',
   '--mute-audio',
   '--hide-scrollbars',
   '--window-size=1280,2000',
@@ -76,7 +80,27 @@ export interface Browser {
   readonly userAgentOverride: UserAgentOverride
 }
 
-const chromeEnvironment = (): NodeJS.ProcessEnv => ({ ...process.env, DISPLAY: undefined })
+const CHROME_ENV_ALLOWLIST = [
+  'PATH',
+  'HOME',
+  'TMPDIR',
+  'LANG',
+  'LC_ALL',
+  'USER',
+  'LOGNAME',
+  'SHELL',
+  'XDG_CONFIG_HOME',
+  'XDG_CACHE_HOME',
+] as const
+
+export const chromeEnvironment = (source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv => {
+  const env: NodeJS.ProcessEnv = {}
+  for (const key of CHROME_ENV_ALLOWLIST) {
+    const value = source[key]
+    if (value !== undefined) env[key] = value
+  }
+  return env
+}
 
 const LAUNCH_TIMEOUT = Duration.seconds(35)
 const EXIT_GRACE = Duration.seconds(5)
@@ -191,9 +215,14 @@ export const launchChrome = (
 ): Effect.Effect<Browser, BrowserError, Scope.Scope> =>
   Effect.acquireRelease(
     Effect.gen(function* () {
+      const proxy = yield* startLoopbackProxy(
+        launch.resolveProxyAddress === undefined
+          ? {}
+          : { resolveAddress: launch.resolveProxyAddress }
+      )
       const child = yield* Effect.try({
         try: () =>
-          spawn(launch.executable, [...chromeArguments(launch)], {
+          spawn(launch.executable, [...chromeArguments(launch, proxy.url)], {
             stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'],
             detached: true,
             env: chromeEnvironment(),

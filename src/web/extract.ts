@@ -192,8 +192,25 @@ export const extractMarkdown = (source: string, base: string): Extracted => {
   return { title: heading, text, links: collector.shownIn(text) }
 }
 
-export const extractText = (source: string, base: string): Extracted => {
-  const text = source.trim()
+const MAX_PRETTY_JSON_BYTES = 512 * 1024
+
+const isJsonContentType = (contentType: string | undefined): boolean =>
+  contentType === 'application/json' ||
+  (contentType !== undefined &&
+    contentType.startsWith('application/') &&
+    contentType.endsWith('+json'))
+
+const formatJson = (source: string): string => {
+  if (Buffer.byteLength(source, 'utf8') > MAX_PRETTY_JSON_BYTES) return source
+  try {
+    return JSON.stringify(JSON.parse(source), null, 2)
+  } catch {
+    return source
+  }
+}
+
+export const extractText = (source: string, base: string, contentType?: string): Extracted => {
+  const text = (isJsonContentType(contentType) ? formatJson(source) : source).trim()
   const collector = new LinkCollector()
   for (const match of text.matchAll(BARE_URL)) collector.add('', match[0], base)
   return { title: undefined, text, links: collector.shownIn(text) }

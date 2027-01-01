@@ -31,7 +31,7 @@ import {
   type RenderHost,
   type RenderedPage,
 } from './browser.ts'
-import { validateUrl } from './network.ts'
+import { validateUrl, type DnsAddress } from './network.ts'
 
 export interface SessionRenderer {
   render(url: string, maxHtmlChars: number): Effect.Effect<RenderedPage, BrowserError>
@@ -43,15 +43,16 @@ export interface SessionRendererOptions {
   readonly chromeExecutables?: readonly string[]
   readonly chromeArguments?: readonly string[]
   readonly resolveHost?: (host: string) => Promise<boolean>
+  readonly resolveProxyAddress?: (host: string) => Promise<readonly DnsAddress[]>
   readonly browserIdle?: Duration.Duration
   readonly renderBudget?: Duration.Duration
   readonly shutdownGrace?: Duration.Duration
   readonly descendantSettle?: Duration.Duration
 }
 
-const ACTIVE_RENDERS = 4
+const ACTIVE_RENDERS = 2
 const RENDER_BUDGET = Duration.seconds(40)
-const BROWSER_IDLE = Duration.minutes(3)
+const BROWSER_IDLE = Duration.seconds(60)
 const CLEAN_PREFIX = 'clean-'
 
 interface ShutdownBox {
@@ -276,6 +277,9 @@ export const makeSessionRenderer = Effect.fnUntraced(function* (
             ? {}
             : { extraArguments: options.chromeArguments }),
           ...(options.shutdownGrace === undefined ? {} : { shutdownGrace: options.shutdownGrace }),
+          ...(options.resolveProxyAddress === undefined
+            ? {}
+            : { resolveProxyAddress: options.resolveProxyAddress }),
           ...(options.descendantSettle === undefined
             ? {}
             : { descendantSettle: options.descendantSettle }),

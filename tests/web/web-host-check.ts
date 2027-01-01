@@ -11,6 +11,7 @@ import * as Exit from 'effect/Exit'
 import * as Schema from 'effect/Schema'
 import * as Scope from 'effect/Scope'
 import { makeWebReader } from '../../src/web/reader.ts'
+import { resolvePublicAddresses } from '../../src/web/network.ts'
 import {
   CHROME_EXECUTABLES,
   findChrome,
@@ -116,6 +117,10 @@ const webReader = await Effect.runPromise(
         chromeExecutables: chrome === undefined ? [join(fixture, 'no-chrome')] : CHROME_EXECUTABLES,
         chromeArguments: ['--host-resolver-rules=MAP *.fixture.invalid 127.0.0.1'],
         resolveHost: async host => host.endsWith('.fixture.invalid'),
+        resolveProxyAddress: async host =>
+          host.endsWith('.fixture.invalid')
+            ? [{ address: '127.0.0.1', family: 4 }]
+            : Effect.runPromise(resolvePublicAddresses(host)),
       }),
       renderer => makeWebReader({ renderer, fetch: fixtureFetch })
     )

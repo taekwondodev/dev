@@ -32,6 +32,7 @@ import {
   defaultFetchLimits,
   fetchPublic,
   refuseNetwork,
+  resolvePublicAddresses,
   validateUrl,
   type DnsLookup,
   type FetchLimits,
@@ -136,6 +137,24 @@ const isHtmlResponse = (contentType: string | undefined, text: string): boolean 
   )
 }
 
+const isInvalidRedirect = (error: WebNetworkError): boolean =>
+  error.reason === 'response' && error.message.includes('redirected to an invalid location')
+
+const githubBlobRawHint = (url: string): string | undefined => {
+  let parsed: URL
+  try {
+    parsed = new URL(url)
+  } catch {
+    return undefined
+  }
+  if (parsed.protocol !== 'https:' || parsed.hostname.toLowerCase() !== 'github.com')
+    return undefined
+  const match = parsed.pathname.match(/^\/([^/]+)\/([^/]+)\/blob\/(.+)$/)
+  if (match === null) return undefined
+  const [, owner, repo, rest] = match
+  return `For raw file contents, read https://raw.githubusercontent.com/${owner}/${repo}/${rest}`
+}
+
 export const makeWebReader = Effect.fnUntraced(function* (
   options: WebReaderOptions
 ): Effect.fn.Return<WebReader, never, Scope.Scope> {
@@ -175,9 +194,11 @@ export const makeWebReader = Effect.fnUntraced(function* (
       method = 'html'
       extracted = yield* extractHtmlAsync(text, base)
       renderable = needsRendering(text, extracted.text, response.status)
+      const hint = githubBlobRawHint(base)
+      if (hint !== undefined) limitations.push(hint)
     } else {
       method = 'text'
-      extracted = extractText(text, base)
+      extracted = extractText(text, base, response.contentType)
     }
     return {
       renderable,
@@ -256,7 +277,7 @@ export const makeWebReader = Effect.fnUntraced(function* (
       .pipe(
         Effect.map(response => ({ kind: 'response' as const, response })),
         Effect.catchTag('WebNetworkError', error =>
-          error.reason === 'response'
+          error.reason === 'response' && !isInvalidRedirect(error)
             ? Effect.succeed({ kind: 'escalate' as const, error })
             : Effect.fail(error)
         )
@@ -269,6 +290,8 @@ export const makeWebReader = Effect.fnUntraced(function* (
   ): Effect.fn.Return<WebDocument, ReadFailure> {
     if (render === 'browser') {
       const validated = yield* validateUrl(url)
+      if (lookupImpl !== undefined || fetchImpl === undefined)
+        yield* resolvePublicAddresses(validated.hostname, lookupImpl)
       return yield* browserDocument(validated.href, [], signal)
     }
     const fetched = yield* fetchStatic(url, signal)
