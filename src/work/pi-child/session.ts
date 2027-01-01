@@ -1,3 +1,5 @@
+import { realpathSync } from 'node:fs'
+import { resolve } from 'node:path'
 import * as Effect from 'effect/Effect'
 import * as FileSystem from 'effect/FileSystem'
 import * as Scope from 'effect/Scope'
@@ -12,7 +14,7 @@ import {
   type TaskId,
   type WorkAccess,
 } from '../domain.ts'
-import { gitRoot } from '../../core/git-discovery.ts'
+import { gitRoot, inspectGitRoot } from '../../core/git-discovery.ts'
 import { globalPiAgentDir, globalPiAuthPath } from '../../launcher/preferences.ts'
 import { createDevBashToolDefinition } from '../../core/bash-tool.ts'
 import { createDevEditToolDefinition } from '../../core/edit-tool.ts'
@@ -298,6 +300,15 @@ function assignedSkills(request: ChildRequest, skills: readonly Pi.Skill[]): Pi.
   )
 }
 
+const canonicalChildPath = (path: string): string => {
+  const resolved = resolve(path)
+  try {
+    return realpathSync.native(resolved)
+  } catch {
+    return resolved
+  }
+}
+
 const TECA_CHILD_SANDBOX_GUIDANCE =
   'Shell commands run inside an air-gapped macOS VM (teca) with .git mounted read-only and network egress disabled by default. Use read_url for public web pages, docs, or APIs; report git write or network needs back to the parent conversation so the user can run them on the host.'
 const TECA_CHILD_IOS_SIMULATOR_GUIDANCE =
@@ -463,11 +474,51 @@ export const acquireSession = Effect.fn('acquireSession')(function* (
       }),
     catch: toChildError,
   })
+  const sandbox = host?.sandbox
+  const useChildSandbox = request.access === 'write' && sandbox !== undefined
+  const attachTarget = request.workspace?.cwd ?? request.cwd
+  let effectiveSandbox: TecaSession | undefined
+  if (useChildSandbox) {
+    const primaryCanon = canonicalChildPath(sandbox.primaryWorkspace)
+    const targetCanon = canonicalChildPath(attachTarget)
+    if (isWithin(primaryCanon, targetCanon)) {
+      effectiveSandbox = sandbox
+    } else {
+      const [targetGit, primaryGit] = yield* Effect.all(
+        [inspectGitRoot(targetCanon), inspectGitRoot(primaryCanon)],
+        { concurrency: 'unbounded' }
+      )
+      if (
+        targetGit.root !== undefined &&
+        canonicalChildPath(targetGit.identity) === canonicalChildPath(primaryGit.identity)
+      ) {
+        effectiveSandbox = sandbox
+        yield* Effect.tryPromise({
+          try: () => sandbox.attachWorktree(attachTarget),
+          catch: toChildError,
+        })
+        yield* Effect.addFinalizer(() =>
+          Effect.promise(() => sandbox.detachWorktree(attachTarget).catch(() => undefined))
+        )
+      } else {
+        const { makeTecaSession } = yield* Effect.tryPromise({
+          try: () => import('../../core/teca-client.ts'),
+          catch: toChildError,
+        })
+        const childSandbox = makeTecaSession({ workspace: attachTarget })
+        childSandbox.startPrewarm()
+        effectiveSandbox = childSandbox
+        yield* Effect.addFinalizer(() =>
+          Effect.promise(() => childSandbox.close().catch(() => undefined))
+        )
+      }
+    }
+  }
   const nativeWrites = makeNativeWrites({
     runPromise: Effect.runPromise,
     onError: message => logs?.writeStderr(`${message}\n`),
     onWriteComplete: path => {
-      host?.sandbox?.recordDirtyPath(request.workspace?.cwd ?? request.cwd, path)
+      effectiveSandbox?.recordDirtyPath(attachTarget, path)
     },
   })
   const resolveModelRuntime = () => {
@@ -512,8 +563,6 @@ export const acquireSession = Effect.fn('acquireSession')(function* (
   if (signal?.aborted) return yield* new ChildError({ message: RUN_CANCELLED })
   const providerExtensionsFor = host?.providerExtensions
   const includeGitInspect = request.access === 'read-only' && projectGitRoot !== undefined
-  const sandbox = host?.sandbox
-  const useChildSandbox = request.access === 'write' && sandbox !== undefined
   const services = yield* Effect.tryPromise({
     try: () =>
       loaded.api.createAgentSessionServices({
@@ -568,7 +617,14 @@ export const acquireSession = Effect.fn('acquireSession')(function* (
               }),
           extensionFactories: [
             { name: BACKGROUND_COMPACTION_EXTENSION, factory: compaction.factory },
-            { name: READ_EXTENSION, factory: createDevReadExtension(loaded.api, request.cwd) },
+            {
+              name: READ_EXTENSION,
+              factory: createDevReadExtension(
+                loaded.api,
+                request.cwd,
+                useChildSandbox ? { sandboxed: true } : undefined
+              ),
+            },
             {
               name: 'dev:child-workspace',
               factory: childWorkspaceExtension(
@@ -628,19 +684,10 @@ export const acquireSession = Effect.fn('acquireSession')(function* (
     )
     .pipe(Effect.mapError(toChildError))
   const tracker = processes ?? makeChildProcessTracker()
-  if (useChildSandbox && !isWithin(sandbox.primaryWorkspace, request.cwd)) {
-    const attachTarget = request.workspace?.cwd ?? request.cwd
-    yield* Effect.tryPromise({
-      try: () => sandbox.attachWorktree(attachTarget),
-      catch: toChildError,
-    })
-    yield* Effect.addFinalizer(() =>
-      Effect.promise(() => sandbox.detachWorktree(attachTarget).catch(() => undefined))
-    )
-  }
-  const childBashOperations = useChildSandbox
-    ? makeTecaBashOperations(sandbox, { role: 'child' })
-    : tracker.operations
+  const childBashOperations =
+    effectiveSandbox === undefined
+      ? tracker.operations
+      : makeTecaBashOperations(effectiveSandbox, { role: 'child' })
   let accessTools: ReturnType<typeof loaded.api.defineTool>[]
   if (includeGitInspect) accessTools = [createReviewGitTool(request.cwd, logs, tracker)]
   else if (request.access === 'read-only') accessTools = []

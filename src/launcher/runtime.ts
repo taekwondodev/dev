@@ -403,9 +403,11 @@ const run = Effect.fnUntraced(function* (
       ...(sandbox === undefined ? {} : { sandbox }),
       ...(refusedRootShell === undefined ? {} : { shellOperations: refusedRootShell }),
       canResumeSession: targetSessionFile =>
-        checkNonGitResumeTarget(targetSessionFile, gitRoot).pipe(
-          Effect.provideService(FileSystem.FileSystem, fs)
-        ),
+        checkNonGitResumeTarget(
+          targetSessionFile,
+          gitRoot,
+          options.noSandbox ? undefined : effectiveCwd
+        ).pipe(Effect.provideService(FileSystem.FileSystem, fs)),
     })
   }
 

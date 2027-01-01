@@ -338,6 +338,15 @@ const buildWorkOwner = (
             })
           const candidate = requestedCwd ?? ctx.ownerCwd
           cwd = yield* assertUnboundCwd(candidate)
+          if (
+            request.kind === 'process' &&
+            ctx.sandbox !== undefined &&
+            !isWithin(ctx.sandbox.primaryWorkspace, cwd)
+          ) {
+            return yield* new WorkError({
+              message: `Sandboxed background commands in a non-Git session must run inside ${ctx.sandbox.primaryWorkspace}. Omit cwd or choose a directory inside it.`,
+            })
+          }
         } else if (
           request.kind === 'agent' &&
           request.access === 'read-only' &&

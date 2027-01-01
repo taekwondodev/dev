@@ -87,6 +87,7 @@ const WorkRunOutputSchema = Schema.Struct({
   completedAt: Schema.optionalKey(Schema.Finite),
   error: Schema.optionalKey(Schema.String),
   recovery: Schema.optionalKey(Schema.String),
+  previewUrls: Schema.optionalKey(Schema.Array(Schema.String)),
 })
 
 const WorkLogOutputSchema = Schema.Struct({

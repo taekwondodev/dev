@@ -8,17 +8,20 @@ import {
   writeFileSync,
   chmodSync,
 } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import { createServer, type Socket } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as Effect from 'effect/Effect'
+import * as NodeFileSystem from '@effect/platform-node/NodeFileSystem'
 import {
   createDevBashToolDefinition,
   TECA_HINT_ENTRY,
   type BashSandboxHint,
 } from '../src/core/bash-tool.ts'
 import { importPiModule, resolvePiPackage } from '../src/core/pi-runtime.ts'
-import { formatNumberedReadOutput } from '../src/core/read-tool.ts'
+import { createDevReadToolDefinition, formatNumberedReadOutput } from '../src/core/read-tool.ts'
+import { inspectGitRoot } from '../src/core/git-discovery.ts'
 import { createTecaHintEntryRenderer } from '../src/ui/footer/teca-hint.ts'
 import {
   BINARY_TAG_STDERR,
@@ -40,6 +43,7 @@ import { withRecoveryHint } from '../src/launcher/codemode-output-limit.ts'
 import { isBroadNonGitRoot, parseArgs } from '../src/launcher/runtime/cli.ts'
 import {
   BROAD_ROOT_NON_GIT_GUIDANCE,
+  checkNonGitResumeTarget,
   TECA_IOS_SIMULATOR_GUIDANCE,
   TECA_SANDBOX_GUIDANCE,
   tecaSandboxGuidanceFor,
@@ -48,7 +52,8 @@ import { createWorkOwner } from '../src/work/controller.ts'
 import { detectListenBannerPort } from '../src/work/controller/launch.ts'
 import { workResultText } from '../src/work/model-text.ts'
 import { summarize } from '../src/work/actions.ts'
-import { LeadWorkInputSchema } from '../src/work/tool-schema.ts'
+import { LeadWorkInputSchema, workResultOutputSchema } from '../src/work/tool-schema.ts'
+import { makeHostRuntime } from '../src/workspace/host/runtime.ts'
 import type {
   WorkspaceAttachment,
   WorkspaceExecutionFact,
@@ -1604,6 +1609,221 @@ const checkOptionD3PreviewDiscovery = async (dir: string): Promise<void> => {
   }
 }
 
+const checkSevenSurgicalFixes = async (dir: string): Promise<void> => {
+  const prevCwd = join(dir, 'wt-prev')
+  const nextCwd = join(dir, 'wt-next')
+  const primaryCwd = join(dir, 'wt-primary')
+  mkdirSync(prevCwd, { recursive: true })
+  mkdirSync(nextCwd, { recursive: true })
+  mkdirSync(primaryCwd, { recursive: true })
+  const invalidated: (string | undefined)[] = []
+  const detached: string[] = []
+  let closedPrev = 0
+  const identity = { sessionId: 's-1', sessionFile: join(dir, 's-1.jsonl') }
+  const prevAttachment = {
+    binding: { cwd: prevCwd, conversation: identity },
+  } as unknown as WorkspaceAttachment
+  const nextAttachment = {
+    binding: { cwd: nextCwd, conversation: identity },
+  } as unknown as WorkspaceAttachment
+  const fakeHostState = {
+    dataHome: dir,
+    activeAttachment: prevAttachment,
+    activeConversation: identity,
+    activeManager: undefined,
+    runtime: undefined,
+    replacement: undefined,
+    hold: 'none',
+    pending: undefined,
+    sandbox: {
+      primaryWorkspace: realpathSync.native(primaryCwd),
+      invalidateDirtyPaths: (root?: string) => {
+        invalidated.push(root)
+      },
+      detachWorktree: async (ws: string) => {
+        detached.push(ws)
+        return { workspace: ws, detached: true }
+      },
+    },
+    closeAttachmentOnce: () =>
+      Effect.sync(() => {
+        closedPrev += 1
+      }),
+  }
+  const hostRuntime = makeHostRuntime(fakeHostState as never, {
+    settleNativeWrites: Effect.void,
+    stopShell: Effect.void,
+    settleAllPendingShells: Effect.void,
+  })
+  await Effect.runPromise(hostRuntime.commitRuntime(nextAttachment))
+  assert.deepEqual(invalidated, [prevCwd])
+  assert.deepEqual(detached, [prevCwd])
+  assert.equal(closedPrev, 0)
+
+  const repoA = join(dir, 'repo-a')
+  const repoASibling = join(dir, 'repo-a-wt')
+  const repoB = join(dir, 'repo-b')
+  mkdirSync(repoA, { recursive: true })
+  mkdirSync(repoB, { recursive: true })
+  execFileSync('git', ['init', '-q', repoA])
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoA })
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoA })
+  writeFileSync(join(repoA, 'README.md'), 'hi\n')
+  execFileSync('git', ['add', '.'], { cwd: repoA })
+  execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repoA })
+  execFileSync('git', ['worktree', 'add', '-q', '-b', 'wt', repoASibling], { cwd: repoA })
+  execFileSync('git', ['init', '-q', repoB])
+  const [gitA, gitASibling, gitB] = await Promise.all([
+    Effect.runPromise(inspectGitRoot(repoA)),
+    Effect.runPromise(inspectGitRoot(repoASibling)),
+    Effect.runPromise(inspectGitRoot(repoB)),
+  ])
+  assert.equal(realpathSync.native(gitA.identity), realpathSync.native(gitASibling.identity))
+  assert.notEqual(realpathSync.native(gitA.identity), realpathSync.native(gitB.identity))
+
+  const schemaProps = workResultOutputSchema as {
+    readonly properties?: { readonly run?: { readonly properties?: Record<string, unknown> } }
+  }
+  assert.ok(schemaProps.properties?.run?.properties?.previewUrls !== undefined)
+
+  const bigFile = join(dir, 'huge.json')
+  writeFileSync(bigFile, 'z'.repeat(80_000))
+  const fakeReadApi = {
+    createReadToolDefinition: () => ({
+      name: 'read',
+      label: 'read',
+      description: 'read',
+      parameters: {} as never,
+      execute: async () => ({
+        content: [{ type: 'text' as const, text: 'z'.repeat(80_000) }],
+        details: {},
+      }),
+    }),
+  }
+  const sandboxReadTool = createDevReadToolDefinition(fakeReadApi as never, dir, {
+    sandboxed: true,
+  })
+  const sandboxReadResult = await sandboxReadTool.execute(
+    'r1',
+    { path: bigFile },
+    undefined,
+    undefined,
+    {} as never
+  )
+  const sandboxReadText = sandboxReadResult.content
+    .flatMap(item => (item.type === 'text' ? [item.text] : []))
+    .join('\n')
+  assert.equal(sandboxReadText.includes('Use bash:'), false)
+  assert.match(sandboxReadText, /host temp files are not visible inside sandboxed bash/)
+
+  const unboundWs = join(dir, 'unbound-ws')
+  const outsideDir = join(dir, 'outside-dir')
+  const unboundData = join(dir, 'unbound-data')
+  mkdirSync(unboundWs, { recursive: true })
+  mkdirSync(outsideDir, { recursive: true })
+  mkdirSync(unboundData, { recursive: true })
+  let attachCalls = 0
+  const unboundSandbox = {
+    primaryWorkspace: realpathSync.native(unboundWs),
+    attachWorktree: async (ws: string) => {
+      attachCalls += 1
+      return { workspace: ws, guestPath: ws, isPrimary: false, durationMs: 0 }
+    },
+    detachWorktree: async (ws: string) => ({ workspace: ws, detached: true }),
+    capabilities: () => [] as readonly string[],
+    recordDirtyPath: () => undefined,
+    invalidateDirtyPaths: () => undefined,
+    inspectExec: async () => undefined,
+    discoverPorts: async () => undefined,
+    exposePort: async () => undefined,
+    listExposedPorts: async () => undefined,
+    unexposePort: async () => false,
+    exec: async () => ({ exitCode: 0, durationMs: 0, timedOut: false, cancelled: false }),
+    ensureReady: async () => ({}) as TecaUpResult,
+    startPrewarm: () => undefined,
+    status: async () => ({}),
+    close: async () => undefined,
+  }
+  const unboundController = await Effect.runPromise(
+    createWorkOwner({
+      dataHome: unboundData,
+      cwd: unboundWs,
+      sessionId: 'unbound-s',
+      profile: 'default',
+      workspace: { kind: 'unbound', authorityRoot: join(dir, 'unbound-auth') },
+      sandbox: unboundSandbox,
+    })
+  )
+  try {
+    await assert.rejects(
+      () =>
+        Effect.runPromise(
+          unboundController.owner.startProcess({
+            taskId: 'outside-proc',
+            command: 'echo hi',
+            cwd: outsideDir,
+          })
+        ),
+      /Sandboxed background commands in a non-Git session must run inside/
+    )
+    assert.equal(attachCalls, 0)
+  } finally {
+    await Effect.runPromise(unboundController.dispose())
+  }
+
+  const sessionA = join(dir, 'non-git-a.jsonl')
+  const nonGitDirA = join(dir, 'ng-a')
+  const nonGitDirB = join(dir, 'ng-b')
+  mkdirSync(nonGitDirA, { recursive: true })
+  mkdirSync(nonGitDirB, { recursive: true })
+  writeFileSync(
+    sessionA,
+    `${[
+      JSON.stringify({
+        type: 'session',
+        version: 3,
+        id: 'ng-1',
+        timestamp: new Date().toISOString(),
+        cwd: nonGitDirA,
+      }),
+      JSON.stringify({
+        type: 'custom',
+        customType: 'dev/profile',
+        data: { profile: 'base', source: 'default' },
+        id: 'e1',
+        parentId: null,
+        timestamp: new Date().toISOString(),
+      }),
+      JSON.stringify({
+        type: 'custom',
+        customType: 'dev/mode',
+        data: { mode: 'non-git' },
+        id: 'e2',
+        parentId: 'e1',
+        timestamp: new Date().toISOString(),
+      }),
+    ].join('\n')}\n`
+  )
+  const crossRefusal = await Effect.runPromise(
+    checkNonGitResumeTarget(sessionA, () => Effect.undefined, nonGitDirB).pipe(
+      Effect.provide(NodeFileSystem.layer)
+    )
+  )
+  assert.equal(
+    crossRefusal,
+    `Quit and reopen dev inside ${nonGitDirA} to resume that conversation.`
+  )
+  const sameAllowed = await Effect.runPromise(
+    checkNonGitResumeTarget(sessionA, () => Effect.undefined, nonGitDirA).pipe(
+      Effect.provide(NodeFileSystem.layer)
+    )
+  )
+  assert.equal(sameAllowed, undefined)
+
+  assert.equal(BROAD_ROOT_NON_GIT_GUIDANCE.includes('run background commands'), false)
+  assert.match(BROAD_ROOT_NON_GIT_GUIDANCE, /bash and work processes are disabled/)
+}
+
 const sandboxDir = mkdtempSync(join(tmpdir(), 'dev-teca-test-'))
 try {
   checkFraming()
@@ -1619,6 +1839,7 @@ try {
   await checkSessionAndShell(sandboxDir)
   await checkProtocolAndSecurity(sandboxDir)
   await checkOptionD3PreviewDiscovery(sandboxDir)
+  await checkSevenSurgicalFixes(sandboxDir)
   console.log('teca sandbox checks passed')
 } finally {
   rmSync(sandboxDir, { recursive: true, force: true })

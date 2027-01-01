@@ -1,3 +1,4 @@
+import { realpathSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import * as Effect from 'effect/Effect'
 import * as FileSystem from 'effect/FileSystem'
@@ -96,7 +97,7 @@ const NON_GIT_SWITCH_REFUSAL =
 export const TECA_SANDBOX_GUIDANCE =
   'Shell commands (bash, work processes) run inside an air-gapped macOS VM (teca) with .git mounted read-only and network egress disabled by default. Use read_url for public web pages, docs, or APIs. Host-only paths (such as task artifacts) use read/edit/write and are not visible inside sandboxed bash. Do not run git writes (commit, push, checkout -b, tag), gh, or network commands in bash; ask the user to run them on the host via the ! shortcut.'
 export const BROAD_ROOT_NON_GIT_GUIDANCE =
-  'In this broad directory, bash and work processes are disabled; use read/edit/write/read_url, or ask the user to run !<cmd> on the host or reopen dev inside a project directory.'
+  'This conversation started outside a Git repository in a broad directory where bash and work processes are disabled. You can read files anywhere, edit non-Git files, read web pages, and start read-only delegated agents. Write and edit calls cannot modify files inside a Git repository; ask the user to open dev inside that repository when they want to change a repository, or to run !<cmd> on the host / reopen dev inside a project directory for shell commands.'
 export const TECA_IOS_SIMULATOR_GUIDANCE =
   'For iOS Simulator runs, wrap commands with `teca-sim run -- <cmd>` (exports `TECA_SIM_UDID`; add `--shared` for concurrent tests) and use `teca-sim build -- <xcodebuild args>` for cached Xcode builds.'
 export const tecaSandboxGuidanceFor = (cwd: string): string =>
@@ -180,9 +181,19 @@ const decodeUtf8Chunks = (chunks: readonly Uint8Array[]): string => {
 const stripTrailingCarriageReturn = (line: string): string =>
   line.endsWith('\r') ? line.slice(0, -1) : line
 
+const canonicalDirPath = (path: string): string => {
+  const resolved = resolve(path)
+  try {
+    return realpathSync.native(resolved)
+  } catch {
+    return resolved
+  }
+}
+
 export const checkNonGitResumeTarget = Effect.fnUntraced(function* (
   targetSessionFile: string,
-  rootOf: (cwd: string) => Effect.Effect<string | undefined>
+  rootOf: (cwd: string) => Effect.Effect<string | undefined>,
+  expectedNonGitCwd?: string
 ): Effect.fn.Return<string | undefined, never, FileSystem.FileSystem> {
   const fs = yield* FileSystem.FileSystem
   const outcome = yield* Effect.scoped(
@@ -217,6 +228,14 @@ export const checkNonGitResumeTarget = Effect.fnUntraced(function* (
       const headerCwd = header.value.cwd
       if ((yield* rootOf(headerCwd)) !== undefined)
         return { kind: 'refuse' as const, reason: NON_GIT_SWITCH_REFUSAL }
+      if (
+        expectedNonGitCwd !== undefined &&
+        canonicalDirPath(headerCwd) !== canonicalDirPath(expectedNonGitCwd)
+      )
+        return {
+          kind: 'refuse' as const,
+          reason: `Quit and reopen dev inside ${headerCwd} to resume that conversation.`,
+        }
       if (!reachedEof) {
         for (;;) {
           const read = yield* file.readAlloc(RESUME_READ_CHUNK_BYTES).pipe(Effect.option)
@@ -639,7 +658,9 @@ const createRuntime = Effect.fnUntraced(function* (
       factory: createDevReadExtension(
         api,
         cwd,
-        parts.sandbox === undefined ? undefined : { sandboxed: true }
+        parts.sandbox !== undefined || parts.processRefusal !== undefined
+          ? { sandboxed: true }
+          : undefined
       ),
     },
     { name: sessionModules.WORK_EXTENSION, factory: work.factory },
@@ -690,11 +711,17 @@ const createRuntime = Effect.fnUntraced(function* (
           },
         ]),
   ]
+  let nonGitGuidance: readonly string[] = []
+  if (bound === undefined) {
+    nonGitGuidance =
+      parts.processRefusal === undefined
+        ? [sessionModules.NON_GIT_SESSION_GUIDANCE]
+        : [BROAD_ROOT_NON_GIT_GUIDANCE]
+  }
   const appendSystemPrompt = [
     profile.guidance,
-    ...(bound === undefined ? [sessionModules.NON_GIT_SESSION_GUIDANCE] : []),
+    ...nonGitGuidance,
     ...(parts.sandbox === undefined ? [] : [tecaSandboxGuidanceFor(cwd)]),
-    ...(parts.processRefusal === undefined ? [] : [BROAD_ROOT_NON_GIT_GUIDANCE]),
   ]
   const services = yield* fromPromise('Cannot create Pi session services', () =>
     api.createAgentSessionServices({

@@ -2,7 +2,7 @@ import * as Cause from 'effect/Cause'
 import * as Deferred from 'effect/Deferred'
 import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
-import { existsSync } from 'node:fs'
+import { existsSync, realpathSync } from 'node:fs'
 import { resolve } from 'node:path'
 import type { AgentSessionRuntime, SessionManager } from '@earendil-works/pi-coding-agent'
 import { errorText } from '../../core/error-text.ts'
@@ -51,6 +51,15 @@ export interface HostRuntime {
   readonly sessionShutdown: (reason: string) => Effect.Effect<void, WorkspaceError>
 }
 
+const canonicalPath = (path: string): string => {
+  const resolved = resolve(path)
+  try {
+    return realpathSync.native(resolved)
+  } catch {
+    return resolved
+  }
+}
+
 export const makeHostRuntime = (state: HostState, deps: HostRuntimeDeps): HostRuntime => {
   let replacementIntent: ReplacementIntent | undefined
   let runtimePreparationSerial = 0
@@ -74,7 +83,10 @@ export const makeHostRuntime = (state: HostState, deps: HostRuntimeDeps): HostRu
     if (attachment !== state.activeAttachment) preparedAttachments.add(attachment)
     const effectiveCwd = attachment.binding.cwd
     const { sandbox } = state
-    if (sandbox !== undefined && resolve(effectiveCwd) !== resolve(sandbox.primaryWorkspace))
+    if (
+      sandbox !== undefined &&
+      canonicalPath(effectiveCwd) !== canonicalPath(sandbox.primaryWorkspace)
+    )
       void sandbox.attachWorktree(effectiveCwd).catch(() => undefined)
     let reopened = manager
     if (
@@ -172,18 +184,18 @@ export const makeHostRuntime = (state: HostState, deps: HostRuntimeDeps): HostRu
     state.activeAttachment = attachment
     state.activeConversation = nextIdentity
     state.activeManager = state.runtime?.session.sessionManager
-    if (previous !== attachment && !continuing) {
+    if (previous !== attachment) {
       const { sandbox } = state
       const previousCwd = previous.binding.cwd
       if (
         sandbox !== undefined &&
-        resolve(previousCwd) !== resolve(attachment.binding.cwd) &&
-        resolve(previousCwd) !== resolve(sandbox.primaryWorkspace)
+        canonicalPath(previousCwd) !== canonicalPath(attachment.binding.cwd) &&
+        canonicalPath(previousCwd) !== canonicalPath(sandbox.primaryWorkspace)
       ) {
         sandbox.invalidateDirtyPaths(previousCwd)
         void sandbox.detachWorktree(previousCwd).catch(() => undefined)
       }
-      yield* state.closeAttachmentOnce(previous)
+      if (!continuing) yield* state.closeAttachmentOnce(previous)
     }
     const owner = state.replacement
     if (owner !== undefined && !continuing) {
