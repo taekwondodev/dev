@@ -80,7 +80,10 @@ export const classifyTecaFailure = (
 ): TecaSandboxHint | undefined => {
   const isChild = options?.role === 'child'
   if (
-    (/read-only file system/i.test(output) && output.includes('.git')) ||
+    (/read-only file system/i.test(output) &&
+      (output.includes('.git') ||
+        output.includes('/Volumes/My Shared Files/git') ||
+        (command !== undefined && /\bgit\b/i.test(command)))) ||
     (output.includes("Unable to create '") && output.includes('index.lock'))
   ) {
     const suggestedCommand = isChild ? undefined : hostBangCommand(command)
@@ -129,6 +132,23 @@ export const classifyTecaFailure = (
       summary: suggestedCommand === undefined ? 'run under teca-sim' : 'run under teca-sim:',
       ...(suggestedCommand === undefined ? {} : { suggestedCommand }),
       modelText: SIMULATOR_BUSY_HINT,
+    }
+  }
+  if (/xcode-select:\s*note:\s*No developer tools were found/i.test(output)) {
+    const suggestedCommand = isChild ? undefined : hostBangCommand(command)
+    let summary =
+      suggestedCommand === undefined
+        ? 'Xcode CLT missing in base VM (profile = "default" or host)'
+        : 'Xcode CLT missing in base VM (profile = "default" or host):'
+    if (isChild) summary = 'Xcode CLT missing in VM; report to parent'
+    return {
+      kind: 'toolchain',
+      label: 'no clt',
+      summary,
+      ...(suggestedCommand === undefined ? {} : { suggestedCommand }),
+      modelText: isChild
+        ? '[sandbox hint] Xcode Command Line Tools are not installed in this VM image (base). Stop and report this back to the parent conversation so the user can switch to profile = "default" in .teca.toml or run it on the host.'
+        : '[sandbox hint] Xcode Command Line Tools are not installed in this VM image (base). Ask the user to run it on the host with !<cmd>, switch to profile = "default" in .teca.toml, or restart dev with --no-sandbox.',
     }
   }
   const toolchainMatch = TOOLCHAIN_CMD_RE.exec(output)

@@ -232,6 +232,52 @@ const checkHints = (): void => {
   assert.match(missingTool?.modelText ?? '', /\.teca\.toml/)
   assert.match(missingTool?.modelText ?? '', /teca init/)
   assert.match(missingTool?.modelText ?? '', /teca save/)
+
+  const sharedGitRo = classifyTecaFailure(
+    "fatal: Unable to open '/Volumes/My Shared Files/git/objects/ab/cd': Read-only file system",
+    'git commit -m "fix"'
+  )
+  assert.equal(sharedGitRo?.kind, 'git-ro')
+  assert.equal(sharedGitRo?.label, '.git ro')
+  assert.equal(sharedGitRo?.suggestedCommand, '!git commit -m "fix"')
+
+  const gitCmdRo = classifyTecaFailure('error: Read-only file system', 'git tag v1.0.0')
+  assert.equal(gitCmdRo?.kind, 'git-ro')
+  assert.equal(gitCmdRo?.suggestedCommand, '!git tag v1.0.0')
+
+  const leadNoClt = classifyTecaFailure(
+    'xcode-select: note: No developer tools were found, requesting install.',
+    'swift --version'
+  )
+  assert.equal(leadNoClt?.kind, 'toolchain')
+  assert.equal(leadNoClt?.label, 'no clt')
+  assert.equal(leadNoClt?.summary, 'Xcode CLT missing in base VM (profile = "default" or host):')
+  assert.equal(leadNoClt?.suggestedCommand, '!swift --version')
+  assert.equal(
+    leadNoClt?.modelText,
+    '[sandbox hint] Xcode Command Line Tools are not installed in this VM image (base). Ask the user to run it on the host with !<cmd>, switch to profile = "default" in .teca.toml, or restart dev with --no-sandbox.'
+  )
+
+  const multiNoClt = classifyTecaFailure(
+    'xcode-select: note: No developer tools were found, requesting install.',
+    'swift build\nswift test'
+  )
+  assert.equal(multiNoClt?.suggestedCommand, undefined)
+  assert.equal(multiNoClt?.summary, 'Xcode CLT missing in base VM (profile = "default" or host)')
+
+  const childNoClt = classifyTecaFailure(
+    'xcode-select: note: No developer tools were found, requesting install.',
+    'swift --version',
+    { role: 'child' }
+  )
+  assert.equal(childNoClt?.kind, 'toolchain')
+  assert.equal(childNoClt?.label, 'no clt')
+  assert.equal(childNoClt?.summary, 'Xcode CLT missing in VM; report to parent')
+  assert.equal(childNoClt?.suggestedCommand, undefined)
+  assert.equal(
+    childNoClt?.modelText,
+    '[sandbox hint] Xcode Command Line Tools are not installed in this VM image (base). Stop and report this back to the parent conversation so the user can switch to profile = "default" in .teca.toml or run it on the host.'
+  )
 }
 
 const checkAppleProjectMarkersAndGuidance = (dir: string): void => {
