@@ -537,8 +537,10 @@
     const meta = [];
     if (p.repo) meta.push(p.repo);
     if (p.branch) meta.push(p.branch);
-    if (p.range) meta.push(p.range);
-    $("brand-meta").textContent = meta.join(" · ");
+    const metaEl = $("brand-meta");
+    metaEl.textContent = meta.join(" · ");
+    if (p.range) metaEl.title = p.range;
+    else metaEl.removeAttribute("title");
 
     const tabs = availableTabs();
     const nav = $("tabs");
