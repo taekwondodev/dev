@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Dev optimizes **human time to an accepted result** and actively maximizes speed on **cold startup, prompt-cache and compaction continuity, tool-turn overhead and friction, concurrent Git/worktree operations, `teca` sandbox parity, and `lavagna` interactive review**. High internal complexity is justified only on the critical path or with observed real-session usage or failures (`docs/performance/usage-baseline.json`). **Do not include a proposed solution or implementation** so the investigating agent evaluates tradeoffs independently.
+        Dev optimizes **human time to an accepted result** and actively maximizes speed on **cold startup, prompt-cache and compaction continuity, tool-turn overhead and friction, concurrent Git/worktree operations, `teca` sandbox parity, and `lavagna`/Hush interactive UI**. High internal complexity is justified only on the critical path or with observed real-session usage or failures (`docs/performance/usage-baseline.json`). **Do not include a proposed solution or implementation** so the investigating agent evaluates tradeoffs independently.
 
   - type: dropdown
     id: ownership-area
@@ -36,7 +36,7 @@ body:
         - Tool-turn overhead or friction
         - Concurrent Git checkout or worktree speed/safety
         - Embedded VM sandbox (`teca`) parity
-        - Interactive review (`lavagna`) responsiveness or context budget
+        - Interactive UI & review (`lavagna` pane/context budget, Hush TUI presentation)
         - Human time to an accepted result (non-critical path; requires cited real-session evidence)
     validations:
       required: true
