@@ -4,7 +4,7 @@
 
 <h1 align="center">dev</h1>
 
-<p align="center">Agent runtime: concurrent Git workspaces, in-process delegation, background work, <a href="https://github.com/taekwondodev/teca">teca</a> sandboxed shells and shared host capabilities.</p>
+<p align="center">Agent runtime: concurrent Git workspaces, in-process delegation, background work, <a href="https://github.com/taekwondodev/lavagna">lavagna</a> visual panes, <a href="https://github.com/taekwondodev/teca">teca</a> sandboxed shells and shared host capabilities.</p>
 
 ## Why I made this
 
@@ -13,6 +13,7 @@ I wanted a terminal-first runtime built on Pi, which already owns inference, ses
 - **`workspace`** coordinates concurrent sessions and delegated writers on one Git repository, allocating and releasing disposable worktrees.
 - **`work`** runs background commands and in-process delegated Pi child sessions with per-skill model dispatch and branch-aware outcome delivery.
 - **`read_url`** retrieves and extracts web pages, escalating to a clean headless Chrome when a plain fetch is not enough.
+- **`lavagna`** opens a native review pane for diffs, specs, visuals, and benchmarks, returning structured feedback directly to the lead session.
 - **`background compaction`** prepares long-session summaries while work continues.
 - **`dev`** launches Pi with selectable guidance/skills profiles and keeps private state out of project Git repos.
 
