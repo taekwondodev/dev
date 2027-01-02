@@ -270,6 +270,23 @@ assert.equal(abortedCalled, false)
 assert.deepEqual(abortRes.details, { lavagna: 'cancel' })
 assert.equal(extAborted.activeStatus(), undefined)
 
+let ctxOverrideReq: LavagnaRequest | undefined
+const extCtxOverride = createLavagnaExtension({
+  cwd: '/tmp/initial-repo',
+  sandboxed: true,
+  runSession: async request => {
+    ctxOverrideReq = request
+    return { lavagna: 'review', verdict: 'approve' }
+  },
+})
+const fakeCtxOverride = createFakeApi()
+extCtxOverride.factory(fakeCtxOverride.api)
+await fakeCtxOverride.tools[0]!.execute('call-ctx-cwd', { mode: 'review' }, undefined, undefined, {
+  cwd: '/tmp/switched-repo',
+} as never)
+assert.equal(ctxOverrideReq?.cwd, '/tmp/switched-repo')
+assert.equal(ctxOverrideReq?.sandboxed, true)
+
 const integratedToolApi = {
   getAllTools: () => [
     {

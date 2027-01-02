@@ -15,6 +15,8 @@ export interface LeadProgramStatus {
   readonly observeActive: (active: () => RestingState | undefined) => void
   readonly changed: () => void
   readonly setTitleLabel: (label: string | undefined) => void
+  readonly isBlocked: () => boolean
+  readonly onBlockedChange: (listener: (blocked: boolean) => void) => () => void
 }
 
 const DONE: RestingState = { state: 'done' }
@@ -56,6 +58,7 @@ export const makeLeadProgramStatus = (): LeadProgramStatus => {
   let titleLabel: string | undefined
   let lastTitle: string | undefined
   let reconsidering = false
+  const blockedListeners = new Set<(blocked: boolean) => void>()
 
   const emitTitle = (force = false): void => {
     if (titleLabel === undefined || writeTitle === undefined) return
@@ -67,9 +70,14 @@ export const makeLeadProgramStatus = (): LeadProgramStatus => {
 
   const show = (status: ProgramStatus): void => {
     const resolved = effectiveStatus(status, shown)
+    const wasBlocked = effectiveState === 'blocked'
     effectiveState = resolved.state
+    const nowBlocked = effectiveState === 'blocked'
     report?.(resolved)
     emitTitle()
+    if (wasBlocked !== nowBlocked && blockedListeners.size > 0) {
+      for (const listener of blockedListeners) listener(nowBlocked)
+    }
   }
 
   const overrideFor = (status: ProgramStatus): RestingState => {
@@ -129,6 +137,13 @@ export const makeLeadProgramStatus = (): LeadProgramStatus => {
       }
       titleLabel = sanitizeTitleLabel(label)
       emitTitle()
+    },
+    isBlocked: () => effectiveState === 'blocked',
+    onBlockedChange: listener => {
+      blockedListeners.add(listener)
+      return () => {
+        blockedListeners.delete(listener)
+      }
     },
   }
 }

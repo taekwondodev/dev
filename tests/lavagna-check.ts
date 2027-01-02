@@ -352,6 +352,109 @@ const run = async (): Promise<void> => {
     assert.equal(blankBase.payload.diff, undefined, 'whitespace-only base must not enable diff')
     assert.equal(blankBase.payload.docs?.length, 1)
 
+    for (const nonReviewMode of ['view', 'spec', 'bench'] as const) {
+      assert.throws(
+        () => loadLavagnaBundle({ mode: nonReviewMode, cwd: repo, targets: ['../missing.png'] }),
+        /ENOENT/i,
+        `${nonReviewMode} mode must report ENOENT for ../missing.png instead of falling back to git diff`
+      )
+    }
+
+    const nonGitDir = join(root, 'not-a-repo')
+    mkdirSync(nonGitDir, { recursive: true })
+    assert.throws(
+      () => loadLavagnaBundle({ mode: 'review', cwd: nonGitDir, targets: ['missing.md'] }),
+      /ENOENT/i,
+      'non-git review mode must report ENOENT for missing.md'
+    )
+
+    assert.throws(
+      () =>
+        loadLavagnaBundle({
+          mode: 'spec',
+          cwd: repo,
+          sandboxed: true,
+          targets: ['/tmp/nonexistent-lavagna-spec.md'],
+        }),
+      /teca VM, \/tmp is VM-local/
+    )
+    assert.throws(
+      () =>
+        loadLavagnaBundle({
+          mode: 'review',
+          cwd: repo,
+          sandboxed: true,
+          targets: ['/tmp/nonexistent-lavagna-shot.png'],
+        }),
+      /teca VM, \/tmp is VM-local/
+    )
+    assert.throws(
+      () =>
+        loadLavagnaBundle({
+          mode: 'review',
+          cwd: repo,
+          sandboxed: true,
+          findingsPath: '/private/tmp/nonexistent-lavagna-findings.json',
+        }),
+      /teca VM, \/tmp is VM-local/
+    )
+
+    runGit(repo, ['config', 'diff.mnemonicPrefix', 'true'])
+    runGit(repo, ['config', 'diff.noprefix', 'true'])
+    const prefixBundle = loadLavagnaBundle({ mode: 'review', cwd: repo })
+    assert.ok(
+      prefixBundle.payload.diff?.files.some(f => f.path === 'main.ts'),
+      'DiffFile.path must stay main.ts even with diff.mnemonicPrefix/noprefix enabled'
+    )
+    runGit(repo, ['config', '--unset', 'diff.mnemonicPrefix'])
+    runGit(repo, ['config', '--unset', 'diff.noprefix'])
+
+    const nonAsciiName = 'café.txt'
+    writeFileSync(join(repo, nonAsciiName), 'hello café\n')
+    const nonAsciiBundle = loadLavagnaBundle({ mode: 'review', cwd: repo })
+    assert.ok(
+      nonAsciiBundle.payload.diff?.files.some(f => f.path === nonAsciiName),
+      `Expected untracked file "${nonAsciiName}" without octal quoting`
+    )
+    rmSync(join(repo, nonAsciiName), { force: true })
+
+    const rulesDir = join(repo, 'docs', 'agents')
+    mkdirSync(rulesDir, { recursive: true })
+    writeFileSync(
+      join(rulesDir, 'review-rules.json'),
+      JSON.stringify({ critical_paths: ['main.ts'] })
+    )
+    const subDir = join(repo, 'packages', 'sub')
+    mkdirSync(subDir, { recursive: true })
+    const subdirBundle = loadLavagnaBundle({ mode: 'review', cwd: subDir })
+    const mainFile = subdirBundle.payload.diff?.files.find(f => f.path === 'main.ts')
+    assert.ok(mainFile !== undefined, 'main.ts should appear in diff from subdir cwd')
+    assert.equal(
+      mainFile.critical,
+      true,
+      'main.ts should be marked critical via root review-rules.json'
+    )
+    assert.ok(
+      mainFile.risks?.some(r => r.tag === 'critical-path' && r.why === 'main.ts'),
+      'Expected critical-path risk from root review-rules.json'
+    )
+
+    const wtBase = join(root, 'worktrees', 'repo-id', 'ws-123')
+    mkdirSync(join(root, 'worktrees', 'repo-id'), { recursive: true })
+    runGit(repo, ['worktree', 'add', '--detach', wtBase, 'main'])
+    writeFileSync(join(wtBase, 'wt-a.ts'), 'export const a = 1\n')
+    runGit(wtBase, ['add', 'wt-a.ts'])
+    runGit(wtBase, ['commit', '-m', 'wt commit 1'])
+    writeFileSync(join(wtBase, 'wt-b.ts'), 'export const b = 2\n')
+    runGit(wtBase, ['add', 'wt-b.ts'])
+    runGit(wtBase, ['commit', '-m', 'wt commit 2'])
+    const wtBundle = loadLavagnaBundle({ mode: 'review', cwd: wtBase })
+    assert.equal(wtBundle.payload.repo, 'repo', 'detached worktree must report real repo name')
+    assert.equal(wtBundle.payload.diff?.range, 'main...HEAD')
+    assert.ok(wtBundle.payload.diff?.files.some(f => f.path === 'wt-a.ts'))
+    assert.ok(wtBundle.payload.diff?.files.some(f => f.path === 'wt-b.ts'))
+    runGit(repo, ['worktree', 'remove', '--force', wtBase])
+
     const cropRoot = join(root, 'nested', 'missing', 'session-crops')
     const srv = await startLavagnaServer(mixed, { cropRootDir: cropRoot })
     try {

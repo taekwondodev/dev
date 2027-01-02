@@ -20,6 +20,7 @@ export interface LavagnaRequest {
   readonly cwd: string
   readonly content?: string
   readonly cropRootDir?: string
+  readonly sandboxed?: boolean
 }
 
 export interface VisualAsset {

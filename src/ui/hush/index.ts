@@ -6,6 +6,7 @@ import type {
 } from '@earendil-works/pi-coding-agent'
 import { errorText } from '../../core/error-text.ts'
 import type { PiApi } from '../../core/pi-runtime.ts'
+import type { LeadProgramStatus } from '../../core/program-status.ts'
 import type { TerminalModule } from '../../core/terminal-module.ts'
 import { installHushBuiltInToolShellLayout } from './built-in-tool-shells.ts'
 import { installHushCollapsedThinkingLayout } from './collapsed-thinking.ts'
@@ -48,17 +49,21 @@ export interface HushExtensionOptions {
     | 'getAgentDir'
   >
   readonly terminalModule: () => TerminalModule | undefined
+  readonly programStatus?: Pick<LeadProgramStatus, 'isBlocked' | 'onBlockedChange'>
 }
 
 export const createHushExtension =
-  ({ api, terminalModule }: HushExtensionOptions) =>
+  ({ api, terminalModule, programStatus }: HushExtensionOptions) =>
   (pi: ExtensionAPI): void => {
     let finalReplyTheme: (() => Theme) | undefined
     let adaptersInstalled = false
     let removeTerminalInputHandler: (() => void) | undefined
+    let removeBlockedListener: (() => void) | undefined
+    let activeUi: ExtensionUIContext | undefined
     let exportResetTimer: ReturnType<typeof setTimeout> | undefined
     let sessionShutDown = false
     let agentRunActive = false
+    let programBlocked = false
     let workingSceneShown = false
     let workingSceneAnimation: HushWorkingSceneAnimation | undefined
 
@@ -80,6 +85,7 @@ export const createHushExtension =
     ): void => {
       const showScene =
         agentRunActive &&
+        !programBlocked &&
         hushPresentationIsActive() &&
         tuiModule !== undefined &&
         hushWorkingSceneSupported(tuiModule)
@@ -113,11 +119,20 @@ export const createHushExtension =
         exportResetTimer = undefined
       }
       finalReplyTheme = () => ctx.ui.theme
+      activeUi = ctx.ui
       setHushPresentation(loadHushPreference(api.getAgentDir()))
       setHushStockExportRendering(false)
       agentRunActive = false
+      programBlocked = programStatus?.isBlocked() ?? false
       workingSceneShown = false
       workingSceneAnimation?.reset()
+      removeBlockedListener?.()
+      removeBlockedListener = programStatus?.onBlockedChange(blocked => {
+        programBlocked = blocked
+        if (!sessionShutDown && activeUi !== undefined) {
+          applyWorkingPresentation(activeUi, terminalModule())
+        }
+      })
       applyWorkingPresentation(ctx.ui, tui, true)
       redrawTranscript(ctx.ui)
       removeTerminalInputHandler?.()
@@ -164,6 +179,10 @@ export const createHushExtension =
       setHushStockExportRendering(false)
       removeTerminalInputHandler?.()
       removeTerminalInputHandler = undefined
+      removeBlockedListener?.()
+      removeBlockedListener = undefined
+      activeUi = undefined
+      programBlocked = false
       agentRunActive = false
       applyWorkingPresentation(ctx.ui, terminalModule())
     })
