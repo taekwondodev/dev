@@ -45,7 +45,13 @@ try {
       readSessions(root, 'sessions', 'lead', session => session.name).pipe(
         Effect.provide(NodeFileSystem.layer)
       )
-    )
+    ),
+    cause =>
+      cause instanceof Error &&
+      typeof cause.cause === 'object' &&
+      cause.cause !== null &&
+      'code' in cause.cause &&
+      cause.cause.code === 'EISDIR'
   )
   console.log(
     'usage session reading: files removed by cleanup are skipped, malformed coverage and other I/O errors preserved'

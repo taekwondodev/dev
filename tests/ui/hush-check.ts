@@ -489,14 +489,6 @@ await claim(
     const dir = mkdtempSync(join(tmpdir(), 'dev-hush-degrade-'))
     const stderrChunks: string[] = []
     const originalWrite = process.stderr.write.bind(process.stderr)
-    const registry = globalThis as typeof globalThis & Record<symbol, unknown>
-    const patchSymbols = [
-      Symbol.for('dev:hush:assistant-layout:provider-alerts-only'),
-      Symbol.for('dev:hush:conversation-tool-shell-layout:agent-failures-red-spaced'),
-      Symbol.for('dev:hush:dev-work-messages:agent-failures-red-spaced'),
-    ]
-    const savedPatches = patchSymbols.map(symbol => [symbol, registry[symbol]] as const)
-    for (const symbol of patchSymbols) delete registry[symbol]
     process.stderr.write = ((chunk: string | Uint8Array) => {
       stderrChunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'))
       return true
@@ -550,10 +542,6 @@ await claim(
       handlers.get('session_shutdown')?.({}, ctx)
     } finally {
       process.stderr.write = originalWrite
-      for (const [symbol, value] of savedPatches) {
-        if (value === undefined) delete registry[symbol]
-        else registry[symbol] = value
-      }
       setHushPresentation(false)
       rmSync(dir, { recursive: true, force: true })
     }
@@ -769,8 +757,168 @@ await claim(
       for (const line of first) {
         assert.equal(tui.visibleWidth(line), 12)
       }
+
+      assert.equal(
+        transformRender(source, { ...state, isStreaming: true } as never),
+        source,
+        'streaming reply must not receive final reply background'
+      )
+      assert.equal(
+        transformRender(source, { ...state, hasToolCalls: true } as never),
+        source,
+        'reply with tool calls must not receive final reply background'
+      )
+      assert.equal(
+        transformRender(source, {
+          ...state,
+          lastMessage: { stopReason: 'toolUse' },
+        } as never),
+        source,
+        'toolUse stopReason must not receive final reply background'
+      )
+      assert.equal(
+        transformRender(source, { ...state, lastMessage: undefined } as never),
+        source,
+        'missing lastMessage must not receive final reply background'
+      )
+
+      const resetCases = [`${ESC}]133;A${ESC}\\hi${ESC}[mthere`, `a${ESC}[49mb`]
+      const styledResets = transformRender(resetCases, { ...state, width: 14 } as never)
+      assert.equal(styledResets.length, 2)
+      const firstStyled = styledResets[0] ?? ''
+      const stPrefix = `${ESC}]133;A${ESC}\\`
+      assert.ok(firstStyled.startsWith(stPrefix), 'ST-terminated OSC 133 marker must stay first')
+      const bgMatch = firstStyled.slice(stPrefix.length).match(new RegExp(`^${ESC}\\[48;[^m]+m`))
+      assert.ok(bgMatch !== null, 'expected background escape immediately after OSC 133 ST marker')
+      const bgEscape = bgMatch[0]
+      assert.ok(
+        firstStyled.includes(`${ESC}[m${bgEscape}`),
+        'bare SGR reset (ESC[m) must reopen final reply background'
+      )
+      assert.ok(
+        (styledResets[1] ?? '').includes(`${ESC}[49m${bgEscape}`),
+        'default bg reset (ESC[49m) must reopen final reply background'
+      )
     } finally {
       setHushPresentation(false)
+    }
+  }
+)
+
+await claim(
+  'hush /hush command toggles preference and onTerminalInput temporarily restores stock rendering for /share and /export',
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dev-hush-export-'))
+    try {
+      const handlers = new Map<string, (...args: unknown[]) => unknown>()
+      const commands = new Map<string, (args: string, ctx: ExtensionContext) => Promise<void>>()
+      let inputHandler: ((data: string) => void) | undefined
+      let editorText = ''
+      let redraws = 0
+
+      const fakePi = {
+        on: (name: string, handler: (...args: unknown[]) => unknown) => {
+          handlers.set(name, handler)
+        },
+        registerCommand: (
+          name: string,
+          options: { handler: (args: string, ctx: ExtensionContext) => Promise<void> }
+        ) => {
+          commands.set(name, options.handler)
+        },
+        registerShortcut: () => undefined,
+      } as unknown as ExtensionAPI
+
+      createHushExtension({
+        api: {
+          AssistantMessageComponent: pi.AssistantMessageComponent,
+          CustomMessageComponent: pi.CustomMessageComponent,
+          ToolExecutionComponent: pi.ToolExecutionComponent,
+          getAgentDir: () => dir,
+        },
+        terminalModule: () => tui,
+      })(fakePi)
+
+      const ctx = {
+        mode: 'tui',
+        ui: {
+          theme,
+          setWidget: () => undefined,
+          setWorkingVisible: () => undefined,
+          setHiddenThinkingLabel: () => {
+            redraws += 1
+          },
+          onTerminalInput: (fn: (data: string) => void) => {
+            inputHandler = fn
+            return () => {
+              if (inputHandler === fn) inputHandler = undefined
+            }
+          },
+          getEditorText: () => editorText,
+        },
+      } as unknown as ExtensionContext
+
+      handlers.get('session_start')?.({}, ctx)
+      assert.equal(hushPresentationIsActive(), false)
+      assert.ok(inputHandler !== undefined)
+
+      await commands.get('hush')?.('', ctx)
+      assert.equal(hushPresentationIsActive(), true)
+      assert.equal(loadHushPreference(dir), true)
+      assert.equal(hushHidesTranscriptChrome(), true)
+
+      editorText = '/share'
+      inputHandler(`${ESC}[<0;1;1M`)
+      assert.equal(hushHidesTranscriptChrome(), true, 'SGR mouse input must be ignored')
+      inputHandler(`${ESC}[M   `)
+      assert.equal(hushHidesTranscriptChrome(), true, 'X10 mouse input must be ignored')
+
+      editorText = '/help'
+      inputHandler('\r')
+      assert.equal(hushHidesTranscriptChrome(), true, 'non-export command must keep chrome hidden')
+
+      const redrawsBeforeShare = redraws
+      editorText = '/share'
+      inputHandler('\r')
+      assert.equal(
+        hushHidesTranscriptChrome(),
+        false,
+        '/share must temporarily restore stock chrome'
+      )
+      await waitUntil(
+        'stock export rendering to reset after /share',
+        () => hushHidesTranscriptChrome(),
+        hidden => hidden === true,
+        { attempts: 50, intervalMs: 5 }
+      )
+      assert.ok(redraws > redrawsBeforeShare, 'reset timer must trigger transcript redraw')
+
+      editorText = '/export transcript.html'
+      inputHandler('\r')
+      assert.equal(
+        hushHidesTranscriptChrome(),
+        false,
+        '/export <path> must temporarily restore stock chrome'
+      )
+      const redrawsBeforeShutdown = redraws
+      handlers.get('session_shutdown')?.({}, ctx)
+      assert.equal(hushPresentationIsActive(), false)
+      await holdsFor(
+        'session_shutdown cancels pending export reset redraw',
+        25,
+        () => redraws === redrawsBeforeShutdown
+      )
+
+      handlers.get('session_start')?.({}, ctx)
+      assert.equal(hushPresentationIsActive(), true)
+      await commands.get('hush')?.('', ctx)
+      assert.equal(hushPresentationIsActive(), false)
+      assert.equal(loadHushPreference(dir), false)
+      handlers.get('session_shutdown')?.({}, ctx)
+    } finally {
+      setHushPresentation(false)
+      setHushStockExportRendering(false)
+      rmSync(dir, { recursive: true, force: true })
     }
   }
 )

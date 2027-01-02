@@ -70,13 +70,14 @@ try {
   writeFileSync(join(directory, 'unknown.tmp'), '{}')
   const release = acquireExclusiveLock(join(directory, '.publication.lock'), 'busy')
   try {
-    await assert.rejects(run())
+    await assert.rejects(run(), /Preference publication is in progress/)
     await assert.rejects(
       Effect.runPromise(
         saveSelection({ cwd: root, dataHome: root, profile: 'published' }).pipe(
           Effect.provide(NodeFileSystem.layer)
         )
-      )
+      ),
+      /Preference publication is in progress/
     )
     assert.ok(existsSync(temporary))
   } finally {
