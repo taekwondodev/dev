@@ -106,8 +106,10 @@ export function loadFindingsFile(filePath: string): LoadedFindings {
     }
   } else if (isRecord(parsed)) {
     const rawACs: unknown[] = []
-    if (Array.isArray(parsed.acs)) rawACs.push(...parsed.acs)
-    if (Array.isArray(parsed.acceptance_criteria)) rawACs.push(...parsed.acceptance_criteria)
+    if (Array.isArray(parsed.acs)) rawACs.push(...(parsed.acs as readonly unknown[]))
+    if (Array.isArray(parsed.acceptance_criteria)) {
+      rawACs.push(...(parsed.acceptance_criteria as readonly unknown[]))
+    }
     for (let i = 0; i < rawACs.length; i += 1) {
       const ac = normalizeAC(rawACs[i], i)
       if (ac !== undefined) acs.push(ac)

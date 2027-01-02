@@ -19,6 +19,7 @@ export {
   refreshUpdateCheck,
   renderUpdateNoticeLines,
 } from './update-check.ts'
+export { createLavagnaExtension, LAVAGNA_EXTENSION } from '../lavagna/index.ts'
 export { createWebExtension, WEB_EXTENSION } from '../web/index.ts'
 export { createWorkExtension, WORK_EXTENSION } from '../work/index.ts'
 export {

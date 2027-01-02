@@ -98,8 +98,9 @@ export function loadLavagnaBundle(request: LavagnaRequest): LavagnaBundle {
   const docTargets: string[] = []
   const visualTargets: string[] = []
   const benchTargets: string[] = []
-  let { base } = request
-  let wantDiff = request.forceDiff === true
+  const trimmedBase = request.base?.trim()
+  let base = trimmedBase === '' ? undefined : trimmedBase
+  let wantDiff = request.forceDiff === true || (mode === 'review' && base !== undefined)
 
   for (const rawTarget of request.targets ?? []) {
     const abs = isAbsolute(rawTarget) ? rawTarget : join(cwd, rawTarget)

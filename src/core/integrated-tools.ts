@@ -3,12 +3,14 @@ export const READ_URL_TOOL = 'read_url'
 export const CODEMODE_TOOL = 'codemode'
 export const WORK_TOOL = 'work'
 export const WORKSPACE_TOOL = 'workspace'
+export const LAVAGNA_TOOL = 'lavagna'
 export const READ_EXTENSION = 'dev:read'
 export const WEB_EXTENSION = 'dev:web'
 export const CODEMODE_EXTENSION = 'dev:codemode'
 export const MCP_EXTENSION = 'dev:mcp'
 export const WORK_EXTENSION = 'dev:work'
 export const WORKSPACE_HOST_EXTENSION = 'dev:workspace-host'
+export const LAVAGNA_EXTENSION = 'dev:lavagna'
 export const BACKGROUND_COMPACTION_EXTENSION = 'dev:background-compaction'
 
 export interface ToolOrigin {
@@ -41,3 +43,6 @@ export const isIntegratedWork = (tool: ToolOrigin | undefined): boolean =>
 
 export const isIntegratedWorkspace = (tool: ToolOrigin | undefined): boolean =>
   inlineFrom(WORKSPACE_HOST_EXTENSION, tool, WORKSPACE_TOOL)
+
+export const isIntegratedLavagna = (tool: ToolOrigin | undefined): boolean =>
+  inlineFrom(LAVAGNA_EXTENSION, tool, LAVAGNA_TOOL)

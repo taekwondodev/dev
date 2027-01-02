@@ -62,7 +62,19 @@ sys.stdout.flush()
 
 raw = bytearray()
 replied = False
-sent_input = False
+step_idx = 0
+steps = [
+    (0, b"\\x1b[<0;200;200M\\x1b[<0;200;200m"),
+    (1, b"discard me"),
+    (2, b"\\x1b[127;9u"),
+    (3, b"also drop"),
+    (4, b"\\x15"),
+    (5, "perch\\u00e9 drop1".encode("utf-8")),
+    (6, b"\\x1b[127;3u"),
+    (7, b"drop2"),
+    (8, b"\\x1b\\x7f"),
+    (9, b"\\x1b[13;5u"),
+]
 deadline = time.monotonic() + 15.0
 exit_code = None
 
@@ -82,7 +94,7 @@ while time.monotonic() < deadline:
     if wpid == pid:
         exit_code = os.waitstatus_to_exitcode(status)
         break
-    rlist, _, _ = select.select([master], [], [], 0.02)
+    rlist, _, _ = select.select([master], [], [], 0.01)
     if rlist:
         try:
             chunk = os.read(master, 65536)
@@ -94,27 +106,12 @@ while time.monotonic() < deadline:
         if not replied and b"\\x1b]10;?\\x1b\\\\" in raw:
             os.write(master, theme_replies)
             replied = True
-    if not sent_input and os.path.exists(trigger_path) and b"t=s" in raw:
-        os.write(master, b"\\x1b[<0;200;200M\\x1b[<0;200;200m")
-        time.sleep(0.05)
-        os.write(master, b"discard me")
-        time.sleep(0.05)
-        os.write(master, b"\\x1b[127;9u")
-        time.sleep(0.05)
-        os.write(master, b"also drop")
-        time.sleep(0.05)
-        os.write(master, b"\\x15")
-        time.sleep(0.05)
-        os.write(master, "perch\\u00e9 drop1".encode("utf-8"))
-        time.sleep(0.05)
-        os.write(master, b"\\x1b[127;3u")
-        time.sleep(0.05)
-        os.write(master, b"drop2")
-        time.sleep(0.05)
-        os.write(master, b"\\x1b\\x7f")
-        time.sleep(0.05)
-        os.write(master, b"\\x1b[13;5u")
-        sent_input = True
+    if step_idx < len(steps) and b"t=s" in raw:
+        need_gate, payload = steps[step_idx]
+        gate_path = trigger_path if need_gate == 0 else f"{trigger_path}.{need_gate}"
+        if os.path.exists(gate_path):
+            os.write(master, payload)
+            step_idx += 1
 
 while True:
     rlist, _, _ = select.select([master], [], [], 0.05)
@@ -230,6 +227,20 @@ window.addEventListener('DOMContentLoaded', () => {
   }
   requestAnimationFrame(tick);
   const note = document.getElementById('note');
+  note.addEventListener('focus', () => {
+    fetch('/step', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ event: 'focus', value: note.value })
+    });
+  });
+  note.addEventListener('input', () => {
+    fetch('/step', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ event: 'input', value: note.value })
+    });
+  });
   note.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
       e.preventDefault();
@@ -245,7 +256,23 @@ window.addEventListener('DOMContentLoaded', () => {
 </body>
 </html>`
 
-    const server = createServer(async (req, res) => {
+    const expectedSteps: readonly { readonly event: string; readonly value: string }[] = [
+      { event: 'focus', value: '' },
+      { event: 'input', value: 'discard me' },
+      { event: 'input', value: '' },
+      { event: 'input', value: 'also drop' },
+      { event: 'input', value: '' },
+      { event: 'input', value: 'perché drop1' },
+      { event: 'input', value: 'perché ' },
+      { event: 'input', value: 'perché drop2' },
+      { event: 'input', value: 'perché ' },
+    ]
+    let nextGate = 1
+
+    const handleTestRequest = async (
+      req: import('node:http').IncomingMessage,
+      res: import('node:http').ServerResponse
+    ): Promise<void> => {
       if (req.method === 'GET' && req.url === '/') {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
         res.end(pageHtml)
@@ -260,6 +287,22 @@ window.addEventListener('DOMContentLoaded', () => {
         resolveTheme(parsed)
         return
       }
+      if (req.method === 'POST' && req.url === '/step') {
+        const body = await readRequestBody(req)
+        const parsed = JSON.parse(body) as { readonly event: string; readonly value: string }
+        const target = expectedSteps[nextGate - 1]
+        if (
+          target !== undefined &&
+          parsed.event === target.event &&
+          parsed.value === target.value
+        ) {
+          writeFileSync(`${triggerPath}.${nextGate}`, 'ok')
+          nextGate += 1
+        }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end('{"ok":true}')
+        return
+      }
       if (req.method === 'POST' && req.url === '/submit') {
         const body = await readRequestBody(req)
         const parsed = JSON.parse(body) as { readonly value: string }
@@ -270,6 +313,10 @@ window.addEventListener('DOMContentLoaded', () => {
       }
       res.writeHead(404)
       res.end()
+    }
+
+    const server = createServer((req, res) => {
+      void handleTestRequest(req, res)
     })
 
     await new Promise<void>(resolve => {

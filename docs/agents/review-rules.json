@@ -27,6 +27,8 @@
     "src/web/network.ts",
     "src/web/session-renderer.ts",
     "src/web/browser/proxy.ts",
+    "src/lavagna/server.ts",
+    "src/lavagna/rex-pane.ts",
     "scripts/build-pi.ts",
     "scripts/code-policy.ts"
   ]

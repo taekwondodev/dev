@@ -32,7 +32,8 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { loadLavagnaBundle, startLavagnaServer } from './src/lavagna/index.ts';
+import { loadLavagnaBundle } from './src/lavagna/load.ts';
+import { startLavagnaServer } from './src/lavagna/server.ts';
 
 const runGit = (cwd, args) => {
   const res = spawnSync('git', args, {

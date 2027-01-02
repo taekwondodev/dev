@@ -12,6 +12,11 @@ import { formatCompactionArchive } from '../src/compaction/index.ts'
 import { loadPi } from '../src/core/pi-runtime.ts'
 import { childBrief, createReviewGitTool } from '../src/work/pi-child.ts'
 import {
+  LAVAGNA_TOOL_DESCRIPTION,
+  lavagnaOutputSchema,
+  lavagnaParameters,
+} from '../src/lavagna/index.ts'
+import {
   READ_URL_DESCRIPTION,
   readUrlOutputSchema,
   readUrlParameters,
@@ -179,6 +184,11 @@ const surfaces: Record<string, readonly string[]> = {
     READ_URL_DESCRIPTION,
     ...descriptions(readUrlParameters),
     ...descriptions(readUrlOutputSchema),
+  ],
+  lavagna: [
+    LAVAGNA_TOOL_DESCRIPTION,
+    ...descriptions(lavagnaParameters),
+    ...descriptions(lavagnaOutputSchema),
   ],
   git_inspect: toolTexts(createReviewGitTool(process.cwd())),
   'rendered results': [

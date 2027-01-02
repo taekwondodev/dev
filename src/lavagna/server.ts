@@ -1,5 +1,13 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto'
-import { chmodSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -47,6 +55,14 @@ const secretHex = (bytes: number): string => randomBytes(bytes).toString('hex')
 const safeEqual = (left: string, right: string): boolean => {
   if (left.length === 0 || left.length !== right.length) return false
   return timingSafeEqual(Buffer.from(left, 'utf8'), Buffer.from(right, 'utf8'))
+}
+
+const safeDecodeURIComponent = (value: string): string | undefined => {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return undefined
+  }
 }
 
 const assetContentType = (name: string): string => {
@@ -411,7 +427,7 @@ export function startLavagnaServer(
     return true
   }
 
-  const server = createServer(async (req, res) => {
+  const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     res.setHeader('Cache-Control', 'no-store')
     res.setHeader('X-Content-Type-Options', 'nosniff')
     res.setHeader('Referrer-Policy', 'no-referrer')
@@ -444,7 +460,12 @@ export function startLavagnaServer(
         return
       }
       const key = rest.slice(0, slash)
-      const rawFile = decodeURIComponent(rest.slice(slash + 1))
+      const rawFile = safeDecodeURIComponent(rest.slice(slash + 1))
+      if (rawFile === undefined) {
+        res.writeHead(400)
+        res.end('bad request')
+        return
+      }
       const fb = findFrame(bundle.frames, key)
       if (fb === undefined) {
         res.writeHead(404)
@@ -506,7 +527,12 @@ export function startLavagnaServer(
     }
 
     if (method === 'GET' && route.startsWith('/assets/')) {
-      const rel = decodeURIComponent(route.slice('/assets/'.length))
+      const rel = safeDecodeURIComponent(route.slice('/assets/'.length))
+      if (rel === undefined) {
+        res.writeHead(400)
+        res.end('bad request')
+        return
+      }
       const normalized = posix.normalize(`/${rel}`).replace(/^\/+/, '')
       const absPath = resolve(ASSETS_DIR, normalized)
       if (!absPath.startsWith(`${ASSETS_DIR}${sep}`)) {
@@ -570,6 +596,7 @@ export function startLavagnaServer(
       }
       if (cropDir === undefined) {
         try {
+          mkdirSync(cropRoot, { recursive: true, mode: 0o700 })
           cropDir = mkdtempSync(join(cropRoot, 'lavagna-crops-'))
           chmodSync(cropDir, 0o700)
         } catch {
@@ -681,6 +708,15 @@ export function startLavagnaServer(
 
     res.writeHead(404)
     res.end('not found')
+  }
+
+  const server = createServer((req, res) => {
+    handleRequest(req, res).catch(() => {
+      if (!res.headersSent) {
+        res.writeHead(500)
+        res.end('internal error')
+      }
+    })
   })
 
   return new Promise((resolveStart, rejectStart) => {

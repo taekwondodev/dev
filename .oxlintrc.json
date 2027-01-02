@@ -134,7 +134,14 @@
     "Atomics": "readonly",
     "SharedArrayBuffer": "readonly"
   },
-  "ignorePatterns": ["node_modules/**", "dist/**", "build/**", "coverage/**", "vendor/**"],
+  "ignorePatterns": [
+    "node_modules/**",
+    "dist/**",
+    "build/**",
+    "coverage/**",
+    "vendor/**",
+    "src/lavagna/assets/**"
+  ],
   "overrides": [
     {
       "files": ["**/*.ts"],

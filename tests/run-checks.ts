@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url'
 import type { CheckOutcome } from '../scripts/upgrade-checks.ts'
 import { linkPiDeclarationsSync } from '../scripts/resolve-pi.ts'
 import { buildNativeAddon } from '../scripts/build-addon.ts'
+import { buildLavagnaPane } from '../scripts/build-lavagna-pane.ts'
 import { buildPiBundle, piDevBundleDir } from '../scripts/build-pi.ts'
 import { buildDistBundle } from '../src/core/dist-bundle.ts'
 
@@ -115,6 +116,12 @@ const suites: Record<string, () => readonly Omit<Job, 'suite'>[]> = {
     'tests/work/work-extension-quiet-check.ts'
   ),
   'web:check': files('tests/web/web-read-check.ts', 'tests/web/web-host-check.ts'),
+  'lavagna:check': files(
+    'tests/lavagna-check.ts',
+    'tests/lavagna-theme-check.ts',
+    'tests/lavagna-pane-check.ts',
+    'tests/lavagna-extension-check.ts'
+  ),
   'ui:check': files(
     'tests/ui/header-title-check.ts',
     'tests/ui/footer-check.ts',
@@ -259,7 +266,7 @@ if (!process.env.DEV_PI_RELEASE && !existsSync(join(piDevBundleDir(checkout), 'i
 linkPiDeclarationsSync()
 const runtimeFreeSuites = new Set(['lint', 'format:check'])
 if (chosen.some(suite => !runtimeFreeSuites.has(suite))) {
-  await Promise.all([buildNativeAddon(), buildDistBundle()])
+  await Promise.all([buildNativeAddon(), buildLavagnaPane(), buildDistBundle()])
 }
 const durations = readDurations()
 const jobs = chosen.flatMap(suite =>
