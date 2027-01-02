@@ -23,12 +23,13 @@ export type LavagnaToolInput = typeof InputSchema.Type
 
 const inputDescriptions: { readonly [Field in keyof LavagnaToolInput]-?: string } = {
   mode: 'review (default, git diff + optional targets) | spec (Markdown) | view (images/SVGs/HTML/dir) | bench (JSON/JSONL/CSV/TSV/go-bench).',
-  targets: 'File or directory paths on the host (or git base ref in review mode).',
+  targets:
+    'File or directory paths on the host (or git base ref in review mode). For view with 2+ independent visual forks, pass 1 directory per fork (-> picks).',
   base: 'Git base ref or range for diff (e.g. "main", "origin/main").',
   forceDiff:
     'Set true to include the git diff alongside doc, visual, or bench targets in review mode.',
   content:
-    'Inline Markdown (mode: "spec") or benchmark JSON/CSV/JSONL (mode: "bench") when no file exists.',
+    'Inline Markdown (spec: interactive choices use heading + `- [id] Label {recommended}`) or benchmark JSON/CSV/JSONL (bench JSON: `{runs,baseline,winner,metrics:[{id,label,unit,better,target,values}],cases:[{id,label,status}]}`).',
   acs: 'Acceptance criteria checklist items shown to the reviewer.',
   findingsPath: 'Host path to a findings JSON file anchored onto diff lines.',
   title: 'Optional review header title.',
