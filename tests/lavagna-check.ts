@@ -1,0 +1,255 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { loadLavagnaBundle, startLavagnaServer } from '../src/lavagna/index.ts'
+
+const PNG_BYTES = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  'base64'
+)
+
+const runGit = (cwd: string, args: readonly string[]): void => {
+  const res = spawnSync('git', [...args], {
+    cwd,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 't@example.com',
+      GIT_COMMITTER_NAME: 'Test',
+      GIT_COMMITTER_EMAIL: 't@example.com',
+    },
+  })
+  assert.equal(res.status, 0, `git ${args.join(' ')} failed: ${res.stderr}`)
+}
+
+const run = async (): Promise<void> => {
+  const root = mkdtempSync(join(tmpdir(), 'dev-lavagna-check-'))
+  try {
+    const repo = join(root, 'repo')
+    mkdirSync(repo, { recursive: true })
+    runGit(repo, ['init', '-b', 'main'])
+    writeFileSync(join(repo, 'main.ts'), 'export const value = 1\n')
+    runGit(repo, ['add', 'main.ts'])
+    runGit(repo, ['commit', '-m', 'init'])
+    writeFileSync(join(repo, 'main.ts'), 'export const value = 2\nexport const added = true\n')
+
+    const fix = join(root, 'fixtures')
+    mkdirSync(fix, { recursive: true })
+    const specPath = join(fix, 'spec.md')
+    writeFileSync(
+      specPath,
+      [
+        '# Architecture RFC',
+        '',
+        'Safe [link](https://example.com) and unsafe [xss](javascript:alert(1)).',
+        '',
+        '```mermaid',
+        'flowchart LR',
+        '  A[Lead] --> B[Lavagna!]',
+        '```',
+        '',
+        '## Renderer {id="renderer"}',
+        '- [b2] Native WKWebView {recommended}',
+        '  126 fps over Kitty shm',
+        '- [b1] Headless Chrome CDP',
+        '  Higher RAM footprint',
+        '',
+      ].join('\n')
+    )
+
+    const benchPath = join(fix, 'eval.json')
+    writeFileSync(
+      benchPath,
+      JSON.stringify({
+        title: 'Eval 495',
+        runs: ['base', 'b2'],
+        baseline: 'base',
+        winner: 'b2',
+        metrics: [
+          { id: 'fps', label: 'Scroll FPS', unit: 'fps', better: 'higher', values: [29, 126.6] },
+          { id: 'rss', label: 'Peak RSS', unit: 'MB', better: 'lower', values: [1098, 436] },
+        ],
+        cases: [{ id: 'c1', label: 'Click proto', status: ['pass', 'pass'] }],
+      })
+    )
+
+    const csvPath = join(fix, 'ablation.csv')
+    writeFileSync(csvPath, 'run,cold_ms,pass_rate\nbase,480,0.8\nb2,287,1.0\n')
+
+    const goBenchPath = join(fix, 'bench.txt')
+    writeFileSync(
+      goBenchPath,
+      'BenchmarkScroll-10   100000   7890 ns/op   128 B/op   2 allocs/op\n'
+    )
+
+    const visualDir = join(fix, 'visuals')
+    const forkA = join(visualDir, 'fork-a')
+    const forkB = join(visualDir, 'fork-b')
+    mkdirSync(forkA, { recursive: true })
+    mkdirSync(forkB, { recursive: true })
+    writeFileSync(join(forkA, 'opt1.png'), PNG_BYTES)
+    writeFileSync(
+      join(forkA, 'opt2.svg'),
+      '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>'
+    )
+    writeFileSync(
+      join(forkB, 'proto.html'),
+      '<!doctype html><html><body><button>Hi</button></body></html>'
+    )
+
+    const findingsPath = join(fix, 'findings.json')
+    writeFileSync(
+      findingsPath,
+      JSON.stringify({
+        acs: ['Cold start < 400ms'],
+        findings: [{ id: 'F-1', severity: 'high', path: 'main.ts', line: 1, title: 'Check value' }],
+      })
+    )
+
+    const mixed = loadLavagnaBundle({
+      mode: 'review',
+      cwd: repo,
+      forceDiff: true,
+      targets: [specPath, benchPath, forkA, forkB],
+      findingsPath,
+      acs: ['Zero resident daemons'],
+    })
+    assert.ok(mixed.payload.diff !== undefined)
+    assert.equal(mixed.payload.diff.files.length, 1)
+    assert.equal(mixed.payload.diff.files[0]?.findingCount, 1)
+    assert.equal(mixed.payload.acs?.length, 2)
+    assert.equal(mixed.payload.findings?.length, 1)
+    assert.equal(mixed.payload.docs?.length, 1)
+    const doc = mixed.payload.docs?.[0]
+    assert.ok(doc !== undefined)
+    assert.ok(doc.html.includes('diagram-svg'), 'Mermaid SVG should render inline')
+    assert.ok(!doc.html.includes('javascript:'), 'javascript: URLs must be stripped')
+    assert.equal(doc.decisions?.length, 1)
+    assert.equal(doc.decisions?.[0]?.id, 'renderer')
+    assert.equal(doc.decisions?.[0]?.options.length, 2)
+    assert.equal(mixed.payload.bench?.metrics.length, 2)
+    assert.equal(mixed.payload.bench?.winner, 'b2')
+    assert.equal(mixed.payload.visuals?.length, 3)
+    assert.equal(mixed.frames.size, 1)
+
+    const csvBundle = loadLavagnaBundle({ mode: 'bench', cwd: repo, targets: [csvPath] })
+    assert.equal(csvBundle.payload.bench?.source, 'csv')
+    assert.equal(csvBundle.payload.bench?.runs.length, 2)
+
+    const goBundle = loadLavagnaBundle({ mode: 'bench', cwd: repo, targets: [goBenchPath] })
+    assert.equal(goBundle.payload.bench?.source, 'go-bench')
+    assert.ok((goBundle.payload.bench?.metrics.length ?? 0) >= 1)
+
+    const symlinkImg = join(repo, 'escape.png')
+    symlinkSync(join(forkA, 'opt1.png'), symlinkImg)
+    assert.throws(
+      () => loadLavagnaBundle({ mode: 'view', cwd: repo, targets: [symlinkImg] }),
+      /symlink/i
+    )
+
+    const cropRoot = join(root, 'session-crops')
+    mkdirSync(cropRoot, { recursive: true })
+    const srv = await startLavagnaServer(mixed, { cropRootDir: cropRoot })
+    try {
+      const { origin } = new URL(srv.url)
+
+      const shellRes = await fetch(srv.url)
+      assert.equal(shellRes.status, 200)
+      const shellCsp = shellRes.headers.get('content-security-policy') ?? ''
+      assert.ok(shellCsp.includes("frame-ancestors 'none'"))
+      assert.equal(shellRes.headers.get('x-content-type-options'), 'nosniff')
+
+      const cssRes = await fetch(`${srv.url}assets/workbench.css`)
+      assert.equal(cssRes.status, 200)
+
+      const travRes = await fetch(`${srv.url}assets/..%2f..%2fpackage.json`)
+      assert.ok(travRes.status === 400 || travRes.status === 403 || travRes.status === 404)
+
+      const htmlVisual = mixed.payload.visuals?.find(v => v.kind === 'html')
+      assert.ok(htmlVisual?.frameUrl !== undefined)
+      const frameRes = await fetch(`${origin}${htmlVisual.frameUrl}`)
+      assert.equal(frameRes.status, 200)
+      const frameCsp = frameRes.headers.get('content-security-policy') ?? ''
+      assert.ok(frameCsp.includes('sandbox allow-scripts'))
+      assert.ok(frameCsp.includes("connect-src 'none'"))
+
+      const dataRes = await fetch(`${srv.url}data`)
+      assert.equal(dataRes.status, 200)
+      const dataJson = (await dataRes.json()) as { readonly token: string }
+      assert.equal(dataJson.token, srv.token)
+
+      const badOrigin = await fetch(`${srv.url}submit`, {
+        method: 'POST',
+        headers: {
+          Origin: 'http://evil.example',
+          'Lavagna-Token': srv.token,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ verdict: 'approve' }),
+      })
+      assert.equal(badOrigin.status, 403)
+
+      const badToken = await fetch(`${srv.url}submit`, {
+        method: 'POST',
+        headers: {
+          Origin: origin,
+          'Lavagna-Token': 'wrong',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ verdict: 'approve' }),
+      })
+      assert.equal(badToken.status, 403)
+
+      const cropRes = await fetch(`${srv.url}crop`, {
+        method: 'POST',
+        headers: {
+          Origin: origin,
+          'Lavagna-Token': srv.token,
+          'Content-Type': 'image/png',
+        },
+        body: PNG_BYTES,
+      })
+      assert.equal(cropRes.status, 201)
+      const cropBody = (await cropRes.json()) as { readonly id: string }
+
+      const waitPromise = srv.waitResult()
+      const submitRes = await fetch(`${srv.url}submit`, {
+        method: 'POST',
+        headers: {
+          Origin: origin,
+          'Lavagna-Token': srv.token,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          verdict: 'changes',
+          diff: [{ path: 'main.ts', side: 'new', lines: '2', tag: 'fix', comment: 'Rename flag' }],
+          visual: [
+            { target: 'opt1.png', x: 10, y: 10, tag: 'fix', comment: 'Align', crop: cropBody.id },
+          ],
+          bench: [{ metric: 'fps', run: 'b2', tag: 'fix', comment: 'Great' }],
+          choices: { renderer: 'b2' },
+        }),
+      })
+      assert.equal(submitRes.status, 200)
+
+      const result = await waitPromise
+      assert.equal(result.lavagna, 'review')
+      assert.equal(result.verdict, 'changes')
+      assert.equal(result.diff?.[0]?.tag, undefined, 'default "fix" tag must be omitted')
+      assert.equal(result.bench?.[0]?.tag, undefined, 'default "fix" tag must be omitted')
+      assert.equal(result.choices?.renderer, 'b2')
+      const cropPath = result.visual?.[0]?.crop
+      assert.ok(cropPath !== undefined && cropPath.startsWith(cropRoot) && existsSync(cropPath))
+    } finally {
+      await srv.close()
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+await run()
+process.stdout.write('lavagna-check passed\n')

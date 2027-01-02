@@ -45,8 +45,8 @@ const isPrivatePiPath = (source: string): boolean =>
   /(?:^|\/)\.dev\/pi-release\//.test(source) ||
   /@earendil-works\/[^/]+\/dist\//.test(source)
 export const EFFECT_BOUNDARY_ALLOWLIST = new Map<string, ReadonlySet<string>>([
-  ['node:http', new Set()],
-  ['http', new Set()],
+  ['node:http', new Set(['src/lavagna/server.ts'])],
+  ['http', new Set(['src/lavagna/server.ts'])],
   ['node:https', new Set()],
   ['https', new Set()],
   ['node:worker_threads', new Set()],
@@ -81,6 +81,8 @@ export const EFFECT_BOUNDARY_ALLOWLIST = new Map<string, ReadonlySet<string>>([
       'src/workspace/shell.ts',
       'src/workspace/tool-execute.ts',
       'src/ui/footer/repo.ts',
+      'src/lavagna/git.ts',
+      'src/lavagna/rex-pane.ts',
     ]),
   ],
   [
@@ -97,6 +99,8 @@ export const EFFECT_BOUNDARY_ALLOWLIST = new Map<string, ReadonlySet<string>>([
       'src/workspace/shell.ts',
       'src/workspace/tool-execute.ts',
       'src/ui/footer/repo.ts',
+      'src/lavagna/git.ts',
+      'src/lavagna/rex-pane.ts',
     ]),
   ],
 ])
@@ -104,14 +108,16 @@ const DOMAIN_DEPENDENCIES = new Map<string, ReadonlySet<string>>([
   ['(root)', new Set(['core', 'launcher'])],
   ['core', new Set(['core'])],
   ['compaction', new Set(['core'])],
+  ['lavagna', new Set(['core'])],
   ['web', new Set(['core'])],
   ['workspace', new Set(['core'])],
   ['work', new Set(['core', 'compaction', 'web', 'workspace', 'launcher'])],
   ['ui', new Set(['core', 'web', 'work', 'workspace'])],
-  ['launcher', new Set(['core', 'compaction', 'ui', 'web', 'work', 'workspace'])],
+  ['launcher', new Set(['core', 'compaction', 'lavagna', 'ui', 'web', 'work', 'workspace'])],
 ])
 const DOMAIN_PUBLIC_SURFACES = new Map<string, ReadonlySet<string>>([
   ['compaction', new Set(['src/compaction/index.ts'])],
+  ['lavagna', new Set(['src/lavagna/index.ts'])],
   ['ui', new Set(['src/ui/index.ts'])],
   ['web', new Set(['src/web/index.ts', 'src/web/reader.ts', 'src/web/session-renderer.ts'])],
   [
