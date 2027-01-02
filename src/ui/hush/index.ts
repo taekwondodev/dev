@@ -95,7 +95,12 @@ export const createHushExtension =
           workingSceneAnimation ??= createHushWorkingSceneAnimation(tuiModule)
           const animation = workingSceneAnimation
           ui.setWidget(HUSH_WORKING_SCENE_WIDGET_KEY, tui =>
-            createHushWorkingSceneWidget(tuiModule, tui, animation)
+            createHushWorkingSceneWidget(
+              tuiModule,
+              tui,
+              animation,
+              () => programBlocked || sessionShutDown
+            )
           )
         } else {
           ui.setWidget(HUSH_WORKING_SCENE_WIDGET_KEY, undefined)

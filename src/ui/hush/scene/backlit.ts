@@ -1,5 +1,5 @@
 import { WALL_E_BOB_LENGTH, drawEve, drawWallE } from './characters.ts'
-import { type Canvas, Painter, type Rgb, hash, lerp, mix } from './paint.ts'
+import { type Canvas, Painter, type Rgb, clamp, hash, lerp, mix } from './paint.ts'
 
 const LOVE: Rgb = [235, 111, 146]
 const GOLD: Rgb = [246, 193, 119]
@@ -32,42 +32,290 @@ interface Towers {
   readonly seed: number
 }
 
-const towers = (p: Painter, { W, base, spacing, minH, maxH, color, seed }: Towers): void => {
+const fillSoftCircleOnBg = (
+  data: Uint8ClampedArray,
+  W: number,
+  maxY: number,
+  cx: number,
+  cy: number,
+  radius: number,
+  soft: number,
+  alpha: number,
+  bg: Rgb,
+  color: Rgb
+): void => {
+  const maxR = radius + soft
+  const maxRSq = maxR * maxR
+  const rSq = radius * radius
+  const invSoft = 1 / soft
+  const [bgR, bgG, bgB] = bg
+  const dR = color[0] - bgR
+  const dG = color[1] - bgG
+  const dB = color[2] - bgB
+  const py0 = clamp(Math.floor(cy - maxR - 1.5), 0, maxY)
+  const py1 = clamp(Math.ceil(cy + maxR + 1.5), 0, maxY)
+  const px0 = clamp(Math.floor(cx - maxR - 1.5), 0, W)
+  const px1 = clamp(Math.ceil(cx + maxR + 1.5), 0, W)
+  for (let py = py0; py < py1; py += 1) {
+    const dy = py + 0.5 - cy
+    const dySq = dy * dy
+    if (dySq >= maxRSq) continue
+    const maxDx = Math.sqrt(maxRSq - dySq)
+    const sx0 = Math.max(px0, Math.floor(cx - maxDx - 0.5))
+    const sx1 = Math.min(px1, Math.ceil(cx + maxDx - 0.5))
+    const inDx = dySq < rSq ? Math.sqrt(rSq - dySq) : -1
+    const in0 = inDx >= 0 ? Math.max(sx0, Math.ceil(cx - inDx - 0.5)) : sx1
+    const in1 = inDx >= 0 ? Math.min(sx1, Math.floor(cx + inDx - 0.5) + 1) : sx0
+    let off = (py * W + sx0) * 3
+    let dx = sx0 + 0.5 - cx
+    const fullR = bgR + dR * alpha
+    const fullG = bgG + dG * alpha
+    const fullB = bgB + dB * alpha
+    for (let px = sx0; px < sx1; px += 1, dx += 1, off += 3) {
+      if (px >= in0 && px < in1) {
+        data[off] = fullR
+        data[off + 1] = fullG
+        data[off + 2] = fullB
+        continue
+      }
+      const dSq = dx * dx + dySq
+      if (dSq >= maxRSq) continue
+      const c = 1 - (Math.sqrt(dSq) - radius) * invSoft
+      if (c <= 0) continue
+      const k = c * c * alpha
+      data[off] = bgR + dR * k
+      data[off + 1] = bgG + dG * k
+      data[off + 2] = bgB + dB * k
+    }
+  }
+}
+
+const fillSolidCircle = (
+  data: Uint8ClampedArray,
+  W: number,
+  maxY: number,
+  cx: number,
+  cy: number,
+  radius: number,
+  color: Rgb
+): void => {
+  const maxR = radius + 0.5
+  const maxRSq = maxR * maxR
+  const minR = Math.max(0, radius - 0.5)
+  const minRSq = minR * minR
+  const [r, g, b] = color
+  const py0 = clamp(Math.floor(cy - maxR - 1), 0, maxY)
+  const py1 = clamp(Math.ceil(cy + maxR + 1), 0, maxY)
+  const px0 = clamp(Math.floor(cx - maxR - 1), 0, W)
+  const px1 = clamp(Math.ceil(cx + maxR + 1), 0, W)
+  for (let py = py0; py < py1; py += 1) {
+    const dy = py + 0.5 - cy
+    const dySq = dy * dy
+    if (dySq >= maxRSq) continue
+    const maxDx = Math.sqrt(maxRSq - dySq)
+    const sx0 = Math.max(px0, Math.floor(cx - maxDx - 0.5))
+    const sx1 = Math.min(px1, Math.ceil(cx + maxDx - 0.5))
+    const inDx = dySq < minRSq ? Math.sqrt(minRSq - dySq) : -1
+    const in0 = inDx >= 0 ? Math.max(sx0, Math.ceil(cx - inDx - 0.5)) : sx1
+    const in1 = inDx >= 0 ? Math.min(sx1, Math.floor(cx + inDx - 0.5) + 1) : sx0
+    let off = (py * W + sx0) * 3
+    let dx = sx0 + 0.5 - cx
+    for (let px = sx0; px < sx1; px += 1, dx += 1, off += 3) {
+      if (px >= in0 && px < in1) {
+        data[off] = r
+        data[off + 1] = g
+        data[off + 2] = b
+        continue
+      }
+      const dSq = dx * dx + dySq
+      if (dSq >= maxRSq) continue
+      const cover = 0.5 - (Math.sqrt(dSq) - radius)
+      if (cover <= 0) continue
+      if (cover >= 1) {
+        data[off] = r
+        data[off + 1] = g
+        data[off + 2] = b
+      } else {
+        const dr = data[off] ?? 0
+        const dg = data[off + 1] ?? 0
+        const db = data[off + 2] ?? 0
+        data[off] = dr + (r - dr) * cover
+        data[off + 1] = dg + (g - dg) * cover
+        data[off + 2] = db + (b - db) * cover
+      }
+    }
+  }
+}
+
+const segDistSq = (
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  ex: number,
+  ey: number,
+  invLenSq: number
+): number => {
+  const wx = px - ax
+  const wy = py - ay
+  let h = (wx * ex + wy * ey) * invLenSq
+  if (h < 0) h = 0
+  else if (h > 1) h = 1
+  const dx = wx - ex * h
+  const dy = wy - ey * h
+  return dx * dx + dy * dy
+}
+
+const fillTowers = (
+  data: Uint8ClampedArray,
+  W: number,
+  horizonY: number,
+  { base, spacing, minH, maxH, color, seed }: Omit<Towers, 'W'>
+): void => {
+  const [r, g, b] = color
   const last = Math.ceil(W / spacing) + 1
-  const p0: [number, number] = [0, base + 2]
-  const p1: [number, number] = [0, base + 2]
-  const p2: [number, number] = [0, 0]
-  const p3: [number, number] = [0, 0]
-  const p4: [number, number] = [0, 0]
-  const pts = [p0, p1, p2, p3, p4] as const
+  const bottom = base + 2
   for (let index = -1; index <= last; index += 1) {
     if (hash(seed + index * 3.1) < 0.12) continue
     const width = spacing * lerp(0.45, 0.95, hash(seed + index * 5.7))
-    const x = index * spacing + spacing * 0.3 * hash(seed + index * 1.3)
+    const xL = index * spacing + spacing * 0.3 * hash(seed + index * 1.3)
+    const xR = xL + width
+    const xM = xL + width * 0.5
     const h = lerp(minH, maxH, hash(seed + index * 7.9))
     const tilt = (hash(seed + index * 2.2) - 0.5) * width * 0.25
-    p0[0] = x
-    p1[0] = x + width
-    p2[0] = x + width
-    p2[1] = base - h + tilt
-    p3[0] = x + width * 0.5
-    p3[1] = base - h - width * 0.06
-    p4[0] = x
-    p4[1] = base - h - tilt
-    p.poly(pts, color)
+    const yR = base - h + tilt
+    const yM = base - h - width * 0.06
+    const yL = base - h - tilt
+
+    const py0 = clamp(Math.floor(Math.min(yL, yM, yR) - 1), 0, horizonY)
+    const py1 = clamp(horizonY, 0, horizonY)
+    const px0 = clamp(Math.floor(xL - 1), 0, W)
+    const px1 = clamp(Math.ceil(xR + 1), 0, W)
+    if (px0 >= px1 || py0 >= py1) continue
+
+    const lex = xM - xL
+    const ley = yM - yL
+    const lInvLenSq = 1 / (lex * lex + ley * ley || 1)
+    const rex = xR - xM
+    const rey = yR - yM
+    const rInvLenSq = 1 / (rex * rex + rey * rey || 1)
+    const leftSlope = ley / lex
+    const rightSlope = rey / rex
+
+    const wallIn0 = Math.max(px0, Math.ceil(xL))
+    const wallIn1 = Math.min(px1, Math.floor(xR))
+    const solidTop = Math.ceil(Math.max(yL, yR) + 1)
+    const roofBandTop = Math.min(py1, solidTop)
+
+    for (let py = py0; py < roofBandTop; py += 1) {
+      const ly = py + 0.5
+      let off = (py * W + px0) * 3
+      for (let px = px0; px < px1; px += 1, off += 3) {
+        const lx = px + 0.5
+        const insideWalls = lx >= xL && lx <= xR && ly <= bottom
+        const yRoof = lx <= xM ? yL + (lx - xL) * leftSlope : yM + (lx - xM) * rightSlope
+        const inside = insideWalls && ly >= yRoof
+        let dSq = segDistSq(lx, ly, xL, yL, lex, ley, lInvLenSq)
+        const dR = segDistSq(lx, ly, xM, yM, rex, rey, rInvLenSq)
+        if (dR < dSq) dSq = dR
+        if (lx - xL < 1 && xL - lx < 1) {
+          const dl = Math.abs(lx - xL)
+          if (dl * dl < dSq && ly >= yL && ly <= bottom) dSq = dl * dl
+        }
+        if (lx - xR < 1 && xR - lx < 1) {
+          const dr = Math.abs(lx - xR)
+          if (dr * dr < dSq && ly >= yR && ly <= bottom) dSq = dr * dr
+        }
+        const dlCorner = (lx - xL) * (lx - xL) + (ly - yL) * (ly - yL)
+        if (dlCorner < dSq) dSq = dlCorner
+        const drCorner = (lx - xR) * (lx - xR) + (ly - yR) * (ly - yR)
+        if (drCorner < dSq) dSq = drCorner
+        const dist = inside ? -Math.sqrt(dSq) : Math.sqrt(dSq)
+        const cover = 0.5 - dist
+        if (cover <= 0) continue
+        if (cover >= 1) {
+          data[off] = r
+          data[off + 1] = g
+          data[off + 2] = b
+        } else {
+          const dr0 = data[off] ?? 0
+          const dg0 = data[off + 1] ?? 0
+          const db0 = data[off + 2] ?? 0
+          data[off] = dr0 + (r - dr0) * cover
+          data[off + 1] = dg0 + (g - dg0) * cover
+          data[off + 2] = db0 + (b - db0) * cover
+        }
+      }
+    }
+
+    const leftWallSpanEnd = Math.min(px1, wallIn0)
+    const rightWallSpanStart = Math.max(wallIn1, leftWallSpanEnd)
+    for (let py = roofBandTop; py < py1; py += 1) {
+      const row = py * W
+      for (let px = px0; px < leftWallSpanEnd; px += 1) {
+        const cover = 0.5 - (xL - (px + 0.5))
+        if (cover <= 0) continue
+        const off = (row + px) * 3
+        if (cover >= 1) {
+          data[off] = r
+          data[off + 1] = g
+          data[off + 2] = b
+        } else {
+          const dr0 = data[off] ?? 0
+          const dg0 = data[off + 1] ?? 0
+          const db0 = data[off + 2] ?? 0
+          data[off] = dr0 + (r - dr0) * cover
+          data[off + 1] = dg0 + (g - dg0) * cover
+          data[off + 2] = db0 + (b - db0) * cover
+        }
+      }
+      let off = (row + wallIn0) * 3
+      for (let px = wallIn0; px < wallIn1; px += 1, off += 3) {
+        data[off] = r
+        data[off + 1] = g
+        data[off + 2] = b
+      }
+      for (let px = rightWallSpanStart; px < px1; px += 1) {
+        const cover = 0.5 - (px + 0.5 - xR)
+        if (cover <= 0) continue
+        const o2 = (row + px) * 3
+        if (cover >= 1) {
+          data[o2] = r
+          data[o2 + 1] = g
+          data[o2 + 2] = b
+        } else {
+          const dr0 = data[o2] ?? 0
+          const dg0 = data[o2 + 1] ?? 0
+          const db0 = data[o2 + 2] ?? 0
+          data[o2] = dr0 + (r - dr0) * cover
+          data[o2 + 1] = dg0 + (g - dg0) * cover
+          data[o2 + 2] = db0 + (b - db0) * cover
+        }
+      }
+    }
   }
 }
 
 export const paintBacklitBackdrop = (canvas: Canvas, bg: Rgb): void => {
-  const p = new Painter(canvas)
   const { width: W, height: H, data } = canvas
   const horizon = HORIZON * H
+  const horizonY = Math.min(H, Math.ceil(horizon))
   const sunX = W * SUN_X
   canvas.fillSolid(0, H, bg)
-  p.circle(sunX, horizon, H * 0.5, mix(bg, LOVE, 0.5), { alpha: 0.35, soft: H * 1.1 })
-  p.circle(sunX, horizon, H * 0.26, mix(GOLD, ROSE, 0.35))
-  towers(p, {
+  fillSoftCircleOnBg(
+    data,
     W,
+    horizonY,
+    sunX,
+    horizon,
+    H * 0.5,
+    H * 1.1,
+    0.35,
+    bg,
+    mix(bg, LOVE, 0.5)
+  )
+  fillSolidCircle(data, W, horizonY, sunX, horizon, H * 0.26, mix(GOLD, ROSE, 0.35))
+  fillTowers(data, W, horizonY, {
     base: horizon,
     spacing: H * 0.75,
     minH: H * 0.08,

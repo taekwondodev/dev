@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { inflateSync } from 'node:zlib'
 import * as Effect from 'effect/Effect'
 import type * as Pi from '@earendil-works/pi-coding-agent'
 import type { ExtensionAPI, ExtensionContext, Theme } from '@earendil-works/pi-coding-agent'
@@ -25,6 +26,7 @@ import {
   persistHushPreference,
 } from '../../src/ui/hush/preference.ts'
 import { isHushProviderAlert } from '../../src/ui/hush/provider-errors.ts'
+import { Canvas } from '../../src/ui/hush/scene/paint.ts'
 import {
   hushHidesTranscriptChrome,
   hushPresentationIsActive,
@@ -38,6 +40,7 @@ import {
   HUSH_WORKING_SCENE_WIDGET_KEY,
   hushWorkingSceneSupported,
 } from '../../src/ui/hush/working-scene.ts'
+import { holdsFor, waitUntil } from '../wait.ts'
 import { makeClaims } from '../workspace/workspace-check-support.ts'
 
 interface ThemeModule {
@@ -554,6 +557,339 @@ await claim(
       setHushPresentation(false)
       rmSync(dir, { recursive: true, force: true })
     }
+  }
+)
+
+await claim('working scene widget skips idle timer wakeups until activated by render', async () => {
+  let activeChecks = 0
+  let tickCalls = 0
+  let active = false
+  const fakeAnimation = {
+    render: () => Array.from({ length: HUSH_WORKING_SCENE_ROWS }, () => ''),
+    hasBackground: () => true,
+    setBackground: () => false,
+    tick: () => {
+      tickCalls += 1
+      return undefined
+    },
+    isActive: () => {
+      activeChecks += 1
+      return active
+    },
+    placements: () => '',
+    forgetPlacements: () => undefined,
+    forgetActors: () => undefined,
+    hide: () => `${ESC}_Ga=d,d=i,i=1,q=2${ESC}\\`,
+    release: () => `${ESC}_Ga=d,d=I,i=1,q=2${ESC}\\`,
+    reset: () => undefined,
+    ticks: () => tickCalls,
+    backdropId: () => 42,
+  }
+  const fakeTui = {
+    fullRedraws: 0,
+    terminal: { write: () => undefined },
+    requestRender: () => undefined,
+    queryTerminalColors: () => Promise.resolve({}),
+    onTerminalColorSchemeChange: () => () => undefined,
+  } as unknown as PiTui.TUI
+  const widget = createHushWorkingSceneWidget(tui, fakeTui, fakeAnimation)
+  try {
+    const checksAfterMount = activeChecks
+    await holdsFor(
+      'no idle timer polls while inactive',
+      80,
+      () => activeChecks === checksAfterMount
+    )
+    assert.equal(tickCalls, 0)
+    active = true
+    widget.render(40)
+    await waitUntil(
+      'timer wakes once active',
+      () => tickCalls,
+      count => count > 0,
+      {
+        attempts: 40,
+        intervalMs: 10,
+      }
+    )
+  } finally {
+    widget.dispose()
+  }
+})
+
+await claim(
+  'working scene interceptedWrite handles large frames and delayed erase after fullRedraws',
+  () => {
+    const writes: string[] = []
+    let forgetActorsCalls = 0
+    let forgetPlacementsCalls = 0
+    const restoreCmd = `${ESC}_Ga=p,i=99,p=1,P=42,H=0,X=0,r=4,z=1,C=1,q=2${ESC}\\`
+    const fakeAnimation = {
+      render: () => [],
+      hasBackground: () => true,
+      setBackground: () => false,
+      tick: () => undefined,
+      isActive: () => false,
+      placements: () => restoreCmd,
+      forgetPlacements: () => {
+        forgetPlacementsCalls += 1
+      },
+      forgetActors: () => {
+        forgetActorsCalls += 1
+      },
+      hide: () => `${ESC}_Ga=d,d=i,i=42,q=2${ESC}\\`,
+      release: () => `${ESC}_Ga=d,d=I,i=42,q=2${ESC}\\`,
+      reset: () => undefined,
+      ticks: () => 0,
+      backdropId: () => 42,
+    }
+    const fakeTui = {
+      fullRedraws: 0,
+      terminal: {
+        write: (data: string) => {
+          writes.push(data)
+        },
+      },
+      requestRender: () => undefined,
+      queryTerminalColors: () => Promise.resolve({}),
+      onTerminalColorSchemeChange: () => () => undefined,
+    } as unknown as PiTui.TUI
+    const widget = createHushWorkingSceneWidget(tui, fakeTui, fakeAnimation)
+    try {
+      const padding = 'x'.repeat(2500)
+      fakeTui.terminal.write(padding)
+      assert.equal(writes.at(-1), padding)
+      assert.equal(forgetActorsCalls, 0)
+      assert.equal(forgetPlacementsCalls, 0)
+
+      const syncRestore = `${ESC}[?2026h${ESC}_Ga=d,d=a,q=2${ESC}\\,i=42,${padding}${ESC}[?2026l`
+      fakeTui.terminal.write(syncRestore)
+      assert.equal(
+        writes.at(-1),
+        `${ESC}[?2026h${ESC}_Ga=d,d=a,q=2${ESC}\\,i=42,${padding}${restoreCmd}${ESC}[?2026l`
+      )
+      assert.equal(forgetPlacementsCalls, 0)
+
+      fakeTui.terminal.write(`${ESC}[?2026h${ESC}[2J${padding}${ESC}[?2026l`)
+      assert.equal(forgetActorsCalls, 1)
+
+      ;(fakeTui as { fullRedraws: number }).fullRedraws = 1
+      fakeTui.terminal.write(`${padding}${ESC}[2J`)
+      assert.equal(forgetActorsCalls, 2)
+    } finally {
+      widget.dispose()
+    }
+  }
+)
+
+await claim(
+  'working scene viewport dispose emits hide normally and release when shouldRelease returns true',
+  () => {
+    const writes: string[] = []
+    const viewportModule = {
+      ...tui,
+      isViewportTUI: () => true,
+    } as unknown as TerminalModule
+    const fakeAnimation = {
+      render: () => [],
+      hasBackground: () => true,
+      setBackground: () => false,
+      tick: () => undefined,
+      isActive: () => false,
+      placements: () => '',
+      forgetPlacements: () => undefined,
+      forgetActors: () => undefined,
+      hide: () => `${ESC}_Ga=d,d=i,i=7,q=2${ESC}\\`,
+      release: () => `${ESC}_Ga=d,d=I,i=7,q=2${ESC}\\`,
+      reset: () => undefined,
+      ticks: () => 0,
+      backdropId: () => 7,
+    }
+    const makeTui = () =>
+      ({
+        fullRedraws: 0,
+        uploadedKittyImages: new Map([[7, true]]),
+        terminal: {
+          write: (data: string) => {
+            writes.push(data)
+          },
+        },
+        requestRender: () => undefined,
+        queryTerminalColors: () => Promise.resolve({}),
+        onTerminalColorSchemeChange: () => () => undefined,
+      }) as unknown as PiTui.TUI
+
+    const hideWidget = createHushWorkingSceneWidget(viewportModule, makeTui(), fakeAnimation)
+    hideWidget.dispose()
+    assert.equal(writes.at(-1), `${ESC}_Ga=d,d=i,i=7,q=2${ESC}\\`)
+
+    const releaseWidget = createHushWorkingSceneWidget(
+      viewportModule,
+      makeTui(),
+      fakeAnimation,
+      () => true
+    )
+    releaseWidget.dispose()
+    assert.equal(writes.at(-1), `${ESC}_Ga=d,d=I,i=7,q=2${ESC}\\`)
+  }
+)
+
+await claim(
+  'final-reply-background matches visible width on SGR, wide unicode, and OSC-8 and reuses cache on identical lines',
+  () => {
+    setHushPresentation(true)
+    setHushStockExportRendering(false)
+    try {
+      class FakeAssistant {
+        static presentationHooks?: {
+          transformRender?: (lines: readonly string[], state: unknown) => readonly string[]
+        }
+        readonly width = 12
+      }
+      installFinalReplyBackground(
+        { AssistantMessageComponent: FakeAssistant as never },
+        tui,
+        () => theme
+      )
+      const transformRender = FakeAssistant.presentationHooks?.transformRender
+      assert.ok(transformRender !== undefined)
+      const component = new FakeAssistant()
+      const oscLink = `${ESC}]8;;https://example.com${BEL}hi${ESC}]8;;${BEL}`
+      const source = [`${ESC}[31mabc${ESC}[0m`, '😀', oscLink]
+      const state = {
+        component,
+        isStreaming: false,
+        hasToolCalls: false,
+        lastMessage: { stopReason: 'stop' as const },
+        width: 12,
+      }
+      const first = transformRender(source, state as never)
+      const second = transformRender([...source], state as never)
+      assert.equal(first, second)
+      for (const line of first) {
+        assert.equal(tui.visibleWidth(line), 12)
+      }
+    } finally {
+      setHushPresentation(false)
+    }
+  }
+)
+
+const FakeStreamingAssistant: {
+  (): void
+  presentationHooks?: {
+    transformMessage?: (message: unknown, isStreaming: boolean) => unknown
+  }
+} = () => undefined
+
+await claim(
+  'collapsed-thinking bypasses cache while streaming and invalidates on in-place content or errorMessage mutation',
+  () => {
+    installHushCollapsedThinkingLayout({
+      AssistantMessageComponent: FakeStreamingAssistant as never,
+    })
+    const transformMessage = FakeStreamingAssistant.presentationHooks?.transformMessage
+    assert.ok(transformMessage !== undefined)
+    setHushPresentation(true)
+    setHushStockExportRendering(false)
+    try {
+      const streamingMsg: {
+        content: { type: string; thinking?: string; text?: string }[]
+        stopReason: string
+        errorMessage?: string
+      } = { content: [], stopReason: 'stop' }
+      const s1 = transformMessage(streamingMsg, true) as typeof streamingMsg
+      assert.deepEqual(s1.content, [])
+      streamingMsg.content.push({ type: 'thinking', thinking: 'secret' })
+      const s2 = transformMessage(streamingMsg, true) as typeof streamingMsg
+      assert.deepEqual(s2.content, [])
+      streamingMsg.content.push({ type: 'text', text: 'hello' })
+      const s3 = transformMessage(streamingMsg, true) as typeof streamingMsg
+      assert.deepEqual(s3.content, [{ type: 'text', text: 'hello' }])
+
+      const settledMsg: {
+        content: { type: string; thinking?: string; text?: string }[]
+        stopReason: string
+        errorMessage?: string
+      } = { content: [{ type: 'text', text: 'first' }], stopReason: 'stop' }
+      const c1 = transformMessage(settledMsg, false) as typeof settledMsg
+      assert.equal(c1, settledMsg)
+      settledMsg.content.push({ type: 'thinking', thinking: 'hidden' })
+      const c2 = transformMessage(settledMsg, false) as typeof settledMsg
+      assert.notEqual(c2, settledMsg)
+      assert.deepEqual(c2.content, [{ type: 'text', text: 'first' }])
+
+      const errorMsg: {
+        content: { type: string; text?: string }[]
+        stopReason: string
+        errorMessage?: string
+      } = {
+        content: [{ type: 'text', text: 'oops' }],
+        stopReason: 'error',
+        errorMessage: 'normal error',
+      }
+      const e1 = transformMessage(errorMsg, false) as typeof errorMsg
+      assert.equal(e1.stopReason, 'stop')
+      errorMsg.errorMessage = 'HTTP 429 rate limit exceeded'
+      const e2 = transformMessage(errorMsg, false) as typeof errorMsg
+      assert.equal(e2.stopReason, 'error')
+    } finally {
+      setHushPresentation(false)
+      FakeStreamingAssistant.presentationHooks = undefined
+    }
+  }
+)
+
+await claim(
+  'Canvas toPNG produces valid PNG chunks and toRGBA encodes transparent, opaque, and semi-transparent pixels',
+  () => {
+    const canvas = new Canvas(4, 3, true)
+    const idxOpaque = 1 * 3
+    canvas.data[idxOpaque] = 10
+    canvas.data[idxOpaque + 1] = 20
+    canvas.data[idxOpaque + 2] = 30
+    canvas.alpha![1] = 255
+    const idxSemi = (1 * 4 + 2) * 3
+    canvas.data[idxSemi] = 64
+    canvas.data[idxSemi + 1] = 96
+    canvas.data[idxSemi + 2] = 128
+    canvas.alpha![1 * 4 + 2] = 128
+    canvas.markDirty(0, 0, 4, 3)
+
+    const rgba = canvas.toRGBA({ x: 0, y: 0, width: 4, height: 3 })
+    assert.deepEqual([...rgba.subarray(0, 4)], [0, 0, 0, 0])
+    assert.deepEqual([...rgba.subarray(4, 8)], [10, 20, 30, 255])
+    const semiOffset = (1 * 4 + 2) * 4
+    assert.deepEqual([...rgba.subarray(semiOffset, semiOffset + 4)], [128, 191, 255, 128])
+
+    const opaque = new Canvas(4, 3, false)
+    opaque.data[0] = 255
+    opaque.data[1] = 128
+    opaque.data[2] = 64
+    const png = opaque.toPNG(1)
+    assert.deepEqual([...png.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10])
+    const chunkTypes: string[] = []
+    const idatChunks: Buffer[] = []
+    let offset = 8
+    while (offset + 8 <= png.length) {
+      const length = png.readUInt32BE(offset)
+      const type = png.toString('ascii', offset + 4, offset + 8)
+      chunkTypes.push(type)
+      if (type === 'IDAT') idatChunks.push(png.subarray(offset + 8, offset + 8 + length))
+      offset += 12 + length
+    }
+    assert.deepEqual(chunkTypes, ['IHDR', 'IDAT', 'IEND'])
+    const decoded = inflateSync(Buffer.concat(idatChunks))
+    const rowStride = 1 + 4 * 3
+    assert.equal(decoded.length, 3 * rowStride)
+    assert.equal(decoded[0], 0)
+    assert.deepEqual([...decoded.subarray(1, 4)], [255, 128, 64])
+    assert.deepEqual(
+      [...decoded.subarray(4, rowStride)],
+      Array.from({ length: 9 }, () => 0)
+    )
+    assert.equal(decoded[rowStride], 0)
+    assert.equal(decoded[2 * rowStride], 0)
   }
 )
 
