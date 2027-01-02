@@ -56,7 +56,7 @@ export const startProcessUse = async (
 ): Promise<void> => {
   await attachment.reportExecution(grant, { kind: 'launch-intent', execution: launched })
   await attachment.reportExecution(grant, { kind: 'spawned', process: liveProcess })
-  await attachment.reportExecution(grant, { kind: 'started' })
+  await attachment.reportExecution(grant, { kind: 'started', tracking: 'process' })
 }
 
 export const endProcessUse = async (

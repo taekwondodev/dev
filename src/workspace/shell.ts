@@ -347,7 +347,7 @@ export const makeWorkspaceShell = Effect.fnUntraced(function* (
     signal?.addEventListener('abort', onAbort, { once: true })
     const detach = () => signal?.removeEventListener('abort', onAbort)
     yield* Effect.gen(function* () {
-      yield* report({ kind: 'started' })
+      yield* report({ kind: 'started', tracking: 'process' })
       const late = refusal()
       if (late !== undefined) return yield* failure(late)
       gate.end('\n')

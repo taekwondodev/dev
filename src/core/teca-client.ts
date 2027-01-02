@@ -373,8 +373,7 @@ class TecaConnection {
 
   close(): void {
     if (this.closed) return
-    this.closed = true
-    this.onDisconnect()
+    this.failAll(new TecaError('teca session closed', { disconnected: true }))
     this.socket.end()
     this.socket.destroy()
   }

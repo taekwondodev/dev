@@ -66,6 +66,7 @@ export type ProcessEvent =
   | { readonly type: 'agent-done' }
   | { readonly type: 'exit'; readonly code: number | null; readonly signal: NodeJS.Signals | null }
   | { readonly type: 'error'; readonly message: string }
+  | { readonly type: 'sandbox-disconnected'; readonly message: string }
   | { readonly type: 'close'; readonly code: number | null; readonly signal: NodeJS.Signals | null }
 
 export interface InProcessAgent {
@@ -92,7 +93,6 @@ export interface Job {
   sandboxAbort?: AbortController
   sandboxRequestId?: number
   sandboxCloseLogs?: Effect.Effect<void>
-  sandboxAttachedWorktree?: string
   daemon?: boolean
   previewUrls?: string[]
   probePreviewPorts?: () => Promise<void>
@@ -821,7 +821,9 @@ export const makeControllerState = (deps: {
       }),
       Effect.catchIf(
         failure =>
-          failure.cause instanceof WorkspaceError && failure.cause.outcome === 'review-required',
+          failure.cause instanceof WorkspaceError &&
+          failure.cause.outcome === 'review-required' &&
+          failure.cause.message.includes('A launch cannot be reported failed after'),
         () =>
           Effect.sync(() => {
             job.workspaceLaunch = 'identity-recorded'

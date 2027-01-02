@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -51,6 +52,7 @@ import {
   TECA_PROTOCOL_VERSION,
   TecaError,
   TecaFrameDecoder,
+  type TecaSession,
   type TecaUpResult,
 } from '../src/core/teca-client.ts'
 import { withRecoveryHint } from '../src/launcher/codemode-output-limit.ts'
@@ -64,21 +66,29 @@ import {
 } from '../src/launcher/runtime/session-factory.ts'
 import { createWorkOwner } from '../src/work/controller.ts'
 import { detectListenBannerPort } from '../src/work/controller/launch.ts'
+import { childWorkspaceExtension } from '../src/work/child-workspace.ts'
+import { makeChildProcessTracker } from '../src/work/pi-child/process-tracker.ts'
 import { workResultText } from '../src/work/model-text.ts'
 import { summarize } from '../src/work/actions.ts'
 import { LeadWorkInputSchema, workResultOutputSchema } from '../src/work/tool-schema.ts'
+import { makePendingShellQueue, makeShellAuthorizer } from '../src/workspace/host/admission.ts'
 import { makeHostRuntime } from '../src/workspace/host/runtime.ts'
-import type {
-  WorkspaceAttachment,
-  WorkspaceExecutionFact,
-  WorkspaceGrant,
+import { makeNativeWrites } from '../src/workspace/native-write.ts'
+import {
+  WorkspaceError,
+  type WorkspaceAttachment,
+  type WorkspaceExecutionFact,
+  type WorkspaceGrant,
 } from '../src/workspace/domain.ts'
+import type { ShellExecutionOf } from '../src/workspace/shell.ts'
+import { openLifecycle } from './workspace/workspace-test-lifecycle.ts'
 import {
   classifyTecaFailure,
   GIT_HOST_ONLY_HINT,
   makeTecaLocalQuietShell,
   makeTecaWorkspaceShell,
   OFFLINE_EGRESS_HINT,
+  prepareTecaExec,
   SIMULATOR_BUSY_HINT,
   tecaFailureHint,
 } from '../src/workspace/teca-shell.ts'
@@ -1146,7 +1156,7 @@ const checkSessionAndShell = async (dir: string): Promise<void> => {
     quietMonitor.close()
 
     const facts: WorkspaceExecutionFact[] = []
-    const fakeGrant = { cwd: '/primary' } as unknown as WorkspaceGrant
+    const fakeGrant = { cwd: '/primary', checkout: '/primary' } as unknown as WorkspaceGrant
     const fakeAttachment = {
       binding: { conversation: { sessionId: 's1' } },
       reportExecution: (_grant: WorkspaceGrant, fact: WorkspaceExecutionFact) => {
@@ -1178,6 +1188,7 @@ const checkSessionAndShell = async (dir: string): Promise<void> => {
       facts.map(f => f.kind),
       ['launch-intent', 'started', 'quiescent']
     )
+    assert.equal(facts[1]?.kind === 'started' ? facts[1].tracking : undefined, 'rpc')
     assert.equal(facts[2]?.kind === 'quiescent' ? facts[2].observedEmpty : false, true)
 
     await session.close()
@@ -2584,6 +2595,1111 @@ const checkSharedMultiRepoLifecycle = async (dir: string): Promise<void> => {
   }
 }
 
+const initAuthorityRepo = (path: string): string => {
+  mkdirSync(path, { recursive: true })
+  execFileSync('git', ['init', '--quiet', '-b', 'main'], { cwd: path })
+  execFileSync('git', ['config', 'user.name', 'Teca Shell Test'], { cwd: path })
+  execFileSync('git', ['config', 'user.email', 'teca-shell@example.invalid'], { cwd: path })
+  writeFileSync(join(path, 'README.md'), 'hello\n')
+  execFileSync('git', ['add', 'README.md'], { cwd: path })
+  execFileSync('git', ['commit', '--quiet', '-m', 'init'], { cwd: path })
+  return realpathSync(path)
+}
+
+const makeDeferred = <T>() => {
+  let resolve!: (value: T | PromiseLike<T>) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+const makeAuthorityAdmit =
+  (
+    attachment: Awaited<ReturnType<Awaited<ReturnType<typeof openLifecycle>>['attach']>>
+  ): ((
+    cwd: string,
+    executionOf: ShellExecutionOf
+  ) => ReturnType<Parameters<typeof makeTecaWorkspaceShell>[0]>) =>
+  (cwd, executionOf) =>
+    Effect.gen(function* () {
+      const execution = executionOf(attachment.effect)
+      const auth = yield* attachment.effect.authorize({
+        kind: 'write',
+        cwd,
+        scoped: { kind: 'opaque', execution, cwd },
+      })
+      return {
+        attachment: attachment.effect,
+        execution,
+        scoped: auth.kind === 'ready' ? auth.scoped : undefined,
+      }
+    })
+
+const makeFakeTecaSession = (
+  primaryWorkspace: string,
+  baseSocketPath: string,
+  overrides: Partial<TecaSession>
+): TecaSession => ({
+  primaryWorkspace,
+  startPrewarm: () => undefined,
+  ensureReady: async () => ({
+    session: 'fake-498',
+    socketPath: baseSocketPath,
+    workspace: primaryWorkspace,
+    guestWorkspace: primaryWorkspace,
+    image: 'test',
+    memoryGB: 2,
+    cpuCount: 2,
+    outcome: 'started',
+    idleTimeoutSeconds: 300,
+    boundWorktrees: 0,
+  }),
+  capabilities: () => [],
+  exec: async () => ({ exitCode: 0, durationMs: 1, timedOut: false, cancelled: false }),
+  inspectExec: async () => undefined,
+  discoverPorts: async () => undefined,
+  exposePort: async () => undefined,
+  listExposedPorts: async () => undefined,
+  unexposePort: async () => false,
+  recordDirtyPath: () => undefined,
+  invalidateDirtyPaths: () => undefined,
+  attachWorktree: async workspace => ({
+    workspace,
+    guestPath: workspace,
+    isPrimary: workspace === primaryWorkspace,
+    durationMs: 1,
+  }),
+  detachWorktree: async workspace => ({ workspace, detached: true }),
+  status: async () => ({}),
+  close: async () => undefined,
+  ...overrides,
+})
+
+const makeTestConversation = (dir: string, id: string) => {
+  const dataHome = join(dir, `${id}-data`)
+  const sessionFile = join(dir, `${id}.jsonl`)
+  mkdirSync(dataHome, { recursive: true })
+  writeFileSync(sessionFile, '')
+  return { sessionId: id, sessionFile, dataHome }
+}
+
+const checkTecaWorkspaceShellAuthority = async (dir: string): Promise<void> => {
+  const baseUp = (workspace: string): TecaUpResult => ({
+    session: 'ws-shell-session',
+    socketPath: join(dir, 'unused.sock'),
+    workspace,
+    guestWorkspace: workspace,
+    image: 'test',
+    memoryGB: 2,
+    cpuCount: 2,
+    outcome: 'started',
+    idleTimeoutSeconds: 300,
+    boundWorktrees: 0,
+  })
+  const makeConv = (id: string) => makeTestConversation(dir, id)
+  const makeFakeSession = (primaryWorkspace: string, overrides: Partial<TecaSession>) =>
+    makeFakeTecaSession(primaryWorkspace, join(dir, 'unused.sock'), overrides)
+
+  const lifecycle = await openLifecycle({ root: join(dir, 'ws-shell-authority') })
+  try {
+    const repo1 = initAuthorityRepo(join(dir, 'ws-shell-repo-1'))
+    const a1 = await lifecycle.attach({ conversation: makeConv('ac1'), cwd: repo1 })
+    const s1 = makeFakeSession(repo1, {
+      exec: async (_params, handlers) => {
+        handlers?.onStdout?.(Buffer.from('hi\n', 'utf8'))
+        return { exitCode: 0, durationMs: 1, timedOut: false, cancelled: false }
+      },
+    })
+    const shell1 = await Effect.runPromise(makeTecaWorkspaceShell(makeAuthorityAdmit(a1), s1))
+    const out1: string[] = []
+    const res1 = await shell1.operations.exec('echo hi', repo1, {
+      onData: chunk => out1.push(chunk.toString('utf8')),
+    })
+    assert.equal(res1.exitCode, 0)
+    assert.equal(out1.join(''), 'hi\n')
+    const execUsesAfterFirst = (await lifecycle.inspect({ cwd: repo1 }))
+      .flatMap(v => v.uses)
+      .filter(u => u.execution !== undefined)
+    assert.ok(
+      execUsesAfterFirst.length >= 1 && execUsesAfterFirst.every(u => u.stage === 'quiescent'),
+      'happy-path execution settles quiescent before the next command'
+    )
+    const out2: string[] = []
+    const res2 = await shell1.operations.exec('echo hi', repo1, {
+      onData: chunk => out2.push(chunk.toString('utf8')),
+    })
+    assert.equal(res2.exitCode, 0)
+    assert.equal(out2.join(''), 'hi\n')
+    await a1.close()
+
+    const repo2 = initAuthorityRepo(join(dir, 'ws-shell-repo-2'))
+    const sibling2 = initAuthorityRepo(join(dir, 'ws-shell-sibling-2'))
+    const a2 = await lifecycle.attach({ conversation: makeConv('ac2'), cwd: repo2 })
+    let failConnect = true
+    let failAttach = true
+    const s2 = makeFakeSession(repo2, {
+      ensureReady: async () => {
+        if (failConnect) {
+          failConnect = false
+          throw new TecaError('socket connect failed', { disconnected: true })
+        }
+        return baseUp(repo2)
+      },
+      attachWorktree: async workspace => {
+        if (failAttach) {
+          failAttach = false
+          throw new TecaError('sibling attach disconnected', { disconnected: true })
+        }
+        return { workspace, guestPath: workspace, isPrimary: false, durationMs: 1 }
+      },
+    })
+    const shell2 = await Effect.runPromise(makeTecaWorkspaceShell(makeAuthorityAdmit(a2), s2))
+    await assert.rejects(
+      shell2.operations.exec('echo fail', repo2, { onData: () => undefined }),
+      cause => !(cause instanceof WorkspaceError && cause.outcome === 'blocked')
+    )
+    const execUsesAfterConnectFail = (await lifecycle.inspect({ cwd: repo2 }))
+      .flatMap(v => v.uses)
+      .filter(u => u.execution !== undefined)
+    assert.equal(execUsesAfterConnectFail.length, 1)
+    assert.equal(execUsesAfterConnectFail[0]?.stage, 'quiescent')
+    assert.ok(execUsesAfterConnectFail[0]?.reason?.startsWith('launch-failed:'))
+    const retry2 = await shell2.operations.exec('echo ok', repo2, { onData: () => undefined })
+    assert.equal(retry2.exitCode, 0)
+
+    const a2Sibling = await lifecycle.attach({ conversation: makeConv('ac2-sib'), cwd: sibling2 })
+    const shell2Sibling = await Effect.runPromise(
+      makeTecaWorkspaceShell(makeAuthorityAdmit(a2Sibling), s2)
+    )
+    await assert.rejects(
+      shell2Sibling.operations.exec('echo sib-fail', sibling2, { onData: () => undefined }),
+      cause => !(cause instanceof WorkspaceError && cause.outcome === 'blocked')
+    )
+    const execUsesAfterAttachFail = (await lifecycle.inspect({ cwd: sibling2 }))
+      .flatMap(v => v.uses)
+      .filter(u => u.execution !== undefined)
+    assert.equal(execUsesAfterAttachFail.length, 1)
+    assert.equal(execUsesAfterAttachFail[0]?.stage, 'quiescent')
+    assert.ok(execUsesAfterAttachFail[0]?.reason?.startsWith('launch-failed:'))
+    const retry2Sib = await shell2Sibling.operations.exec('echo sib-ok', sibling2, {
+      onData: () => undefined,
+    })
+    assert.equal(retry2Sib.exitCode, 0)
+    await a2.close()
+    await a2Sibling.close()
+
+    const repo3a = initAuthorityRepo(join(dir, 'ws-shell-repo-3a'))
+    const repo3aMoved = join(dir, 'ws-shell-repo-3a-moved')
+    const a3a = await lifecycle.attach({ conversation: makeConv('ac3a'), cwd: repo3a })
+    const upEntered3a = makeDeferred<void>()
+    const upGate3a = makeDeferred<TecaUpResult>()
+    let execCalls3a = 0
+    const s3a = makeFakeSession(repo3a, {
+      ensureReady: () => {
+        upEntered3a.resolve()
+        return upGate3a.promise
+      },
+      exec: async () => {
+        execCalls3a += 1
+        return { exitCode: 0, durationMs: 1, timedOut: false, cancelled: false }
+      },
+    })
+    const shell3a = await Effect.runPromise(makeTecaWorkspaceShell(makeAuthorityAdmit(a3a), s3a))
+    const pending3a = shell3a.operations.exec('echo never', repo3a, { onData: () => undefined })
+    await upEntered3a.promise
+    renameSync(repo3a, repo3aMoved)
+    symlinkSync(repo3aMoved, repo3a)
+    upGate3a.resolve(baseUp(repo3a))
+    await assert.rejects(
+      pending3a,
+      cause => cause instanceof WorkspaceError && cause.outcome === 'review-required'
+    )
+    assert.equal(execCalls3a, 0)
+    await a3a.close()
+
+    const repo3b = initAuthorityRepo(join(dir, 'ws-shell-repo-3b'))
+    const a3b = await lifecycle.attach({ conversation: makeConv('ac3b'), cwd: repo3b })
+    const upEntered3b = makeDeferred<void>()
+    const upGate3b = makeDeferred<TecaUpResult>()
+    let firstUp3b = true
+    let execCalls3b = 0
+    const s3b = makeFakeSession(repo3b, {
+      ensureReady: () => {
+        if (firstUp3b) {
+          firstUp3b = false
+          upEntered3b.resolve()
+          return upGate3b.promise
+        }
+        return Promise.resolve(baseUp(repo3b))
+      },
+      exec: async () => {
+        execCalls3b += 1
+        return { exitCode: 0, durationMs: 1, timedOut: false, cancelled: false }
+      },
+    })
+    const shell3b = await Effect.runPromise(makeTecaWorkspaceShell(makeAuthorityAdmit(a3b), s3b))
+    const ac3b = new AbortController()
+    const pending3b = shell3b.operations.exec('echo aborted', repo3b, {
+      onData: () => undefined,
+      signal: ac3b.signal,
+    })
+    await upEntered3b.promise
+    ac3b.abort()
+    upGate3b.reject(new Error('late failure after abort'))
+    await assert.rejects(pending3b, /aborted/)
+    assert.equal(execCalls3b, 0)
+    const execUsesAfterAbort3b = (await lifecycle.inspect({ cwd: repo3b }))
+      .flatMap(v => v.uses)
+      .filter(u => u.execution !== undefined)
+    assert.equal(execUsesAfterAbort3b.length, 1)
+    assert.equal(execUsesAfterAbort3b[0]?.stage, 'quiescent')
+    assert.ok(execUsesAfterAbort3b[0]?.reason?.startsWith('launch-failed:'))
+    const after3b = await shell3b.operations.exec('echo recovered', repo3b, {
+      onData: () => undefined,
+    })
+    assert.equal(after3b.exitCode, 0)
+    assert.equal(execCalls3b, 1)
+    await a3b.close()
+
+    const repo4a = initAuthorityRepo(join(dir, 'ws-shell-repo-4a'))
+    const a4a = await lifecycle.attach({ conversation: makeConv('ac4a'), cwd: repo4a })
+    const s4a = makeFakeSession(repo4a, {
+      exec: async () => {
+        throw new TecaError('mid-exec disconnect', { disconnected: true })
+      },
+    })
+    const shell4a = await Effect.runPromise(makeTecaWorkspaceShell(makeAuthorityAdmit(a4a), s4a))
+    await assert.rejects(
+      shell4a.operations.exec('echo drop', repo4a, { onData: () => undefined }),
+      /mid-exec disconnect/
+    )
+    const taskId4a = a4a.binding.taskId
+    assert.ok(taskId4a !== undefined)
+    const uses4a = (await lifecycle.inspect({ taskId: taskId4a })).flatMap(v => v.uses)
+    assert.ok(uses4a.some(use => use.stage === 'unknown'))
+    await a4a.close()
+
+    const repo4b = initAuthorityRepo(join(dir, 'ws-shell-repo-4b'))
+    const a4b = await lifecycle.attach({ conversation: makeConv('ac4b'), cwd: repo4b })
+    const execEntered4b = makeDeferred<void>()
+    let cancelSeen4b = false
+    let firstExec4b = true
+    const s4b = makeFakeSession(repo4b, {
+      exec: async (_params, handlers) => {
+        if (!firstExec4b) return { exitCode: 0, durationMs: 1, timedOut: false, cancelled: false }
+        firstExec4b = false
+        execEntered4b.resolve()
+        return await new Promise(resolveExec => {
+          handlers?.signal?.addEventListener(
+            'abort',
+            () => {
+              cancelSeen4b = true
+              resolveExec({ exitCode: 130, durationMs: 1, timedOut: false, cancelled: true })
+            },
+            { once: true }
+          )
+        })
+      },
+    })
+    const shell4b = await Effect.runPromise(makeTecaWorkspaceShell(makeAuthorityAdmit(a4b), s4b))
+    const pending4b = shell4b.operations.exec('sleep 60', repo4b, { onData: () => undefined })
+    await execEntered4b.promise
+    assert.equal(shell4b.live(), 1)
+    await Effect.runPromise(shell4b.stop)
+    const usesAtStop4b = (await lifecycle.inspect({ cwd: repo4b }))
+      .flatMap(v => v.uses)
+      .filter(u => u.execution !== undefined)
+    assert.equal(usesAtStop4b.length, 1)
+    assert.equal(usesAtStop4b[0]?.stage, 'quiescent')
+    await assert.rejects(pending4b, /aborted/)
+    assert.equal(cancelSeen4b, true)
+    assert.equal(shell4b.live(), 0)
+    const after4b = await shell4b.operations.exec('echo still-usable', repo4b, {
+      onData: () => undefined,
+    })
+    assert.equal(after4b.exitCode, 0)
+    await a4b.close()
+    const usesAfterClose4b = (await lifecycle.inspect({ cwd: repo4b })).flatMap(v => v.uses)
+    assert.equal(
+      usesAfterClose4b.some(u => u.stage === 'unknown'),
+      false
+    )
+
+    const repoShared = initAuthorityRepo(join(dir, 'ws-shell-repo-shared'))
+    const aShared = await lifecycle.attach({ conversation: makeConv('ac-shared'), cwd: repoShared })
+    const sharedEvents: string[] = []
+    let failSharedAttach = true
+    const sShared = makeFakeSession(repoShared, {
+      ensureReady: async () => ({ ...baseUp(repoShared), shared: true }),
+      attachWorktree: async workspace => {
+        sharedEvents.push(`attach:${workspace}`)
+        if (failSharedAttach) {
+          failSharedAttach = false
+          throw new TecaError('shared primary attach disconnected', { disconnected: true })
+        }
+        return { workspace, guestPath: workspace, isPrimary: true, durationMs: 1 }
+      },
+      exec: async () => {
+        sharedEvents.push('exec')
+        return { exitCode: 0, durationMs: 1, timedOut: false, cancelled: false }
+      },
+    })
+    const shellShared = await Effect.runPromise(
+      makeTecaWorkspaceShell(makeAuthorityAdmit(aShared), sShared)
+    )
+    await assert.rejects(
+      shellShared.operations.exec('echo shared-fail', repoShared, { onData: () => undefined }),
+      cause => !(cause instanceof WorkspaceError && cause.outcome === 'blocked')
+    )
+    const execUsesAfterSharedFail = (await lifecycle.inspect({ cwd: repoShared }))
+      .flatMap(v => v.uses)
+      .filter(u => u.execution !== undefined)
+    assert.equal(execUsesAfterSharedFail.length, 1)
+    assert.equal(execUsesAfterSharedFail[0]?.stage, 'quiescent')
+    assert.ok(execUsesAfterSharedFail[0]?.reason?.startsWith('launch-failed:'))
+    const sharedRetry = await shellShared.operations.exec('echo shared-ok', repoShared, {
+      onData: () => undefined,
+    })
+    assert.equal(sharedRetry.exitCode, 0)
+    assert.deepEqual(sharedEvents, [`attach:${repoShared}`, `attach:${repoShared}`, 'exec'])
+    await aShared.close()
+
+    const repoStopPreflight = initAuthorityRepo(join(dir, 'ws-shell-repo-stop-preflight'))
+    const aStopPreflight = await lifecycle.attach({
+      conversation: makeConv('ac-stop-preflight'),
+      cwd: repoStopPreflight,
+    })
+    const upEnteredStop = makeDeferred<void>()
+    const upGateStop = makeDeferred<TecaUpResult>()
+    let execCallsStop = 0
+    const sStopPreflight = makeFakeSession(repoStopPreflight, {
+      ensureReady: () => {
+        upEnteredStop.resolve()
+        return upGateStop.promise
+      },
+      exec: async () => {
+        execCallsStop += 1
+        return { exitCode: 0, durationMs: 1, timedOut: false, cancelled: false }
+      },
+    })
+    const shellStopPreflight = await Effect.runPromise(
+      makeTecaWorkspaceShell(makeAuthorityAdmit(aStopPreflight), sStopPreflight)
+    )
+    const pendingStopPreflight = shellStopPreflight.operations.exec(
+      'echo never-stop',
+      repoStopPreflight,
+      { onData: () => undefined }
+    )
+    await upEnteredStop.promise
+    const stopStartedAt = Date.now()
+    await Effect.runPromise(shellStopPreflight.stop)
+    const stopElapsedMs = Date.now() - stopStartedAt
+    assert.ok(
+      stopElapsedMs < 1000,
+      `expected immediate stop during pre-flight, got ${stopElapsedMs}ms`
+    )
+    await assert.rejects(pendingStopPreflight, /stopping/)
+    upGateStop.resolve(baseUp(repoStopPreflight))
+    await Promise.resolve()
+    assert.equal(execCallsStop, 0)
+    const execUsesAfterStopPreflight = (await lifecycle.inspect({ cwd: repoStopPreflight }))
+      .flatMap(v => v.uses)
+      .filter(u => u.execution !== undefined)
+    assert.equal(execUsesAfterStopPreflight.length, 1)
+    assert.equal(execUsesAfterStopPreflight[0]?.stage, 'quiescent')
+    assert.ok(execUsesAfterStopPreflight[0]?.reason?.startsWith('launch-failed:'))
+    await aStopPreflight.close()
+  } finally {
+    await lifecycle.close()
+  }
+}
+
+const makeBoundWorkWorkspace = (
+  lifecycle: Awaited<ReturnType<typeof openLifecycle>>,
+  attachment: Awaited<ReturnType<Awaited<ReturnType<typeof openLifecycle>>['attach']>>
+) => ({
+  lifecycle: lifecycle.effect,
+  attachment: attachment.effect,
+  requestHandoff: () => 'requested' as const,
+})
+
+const checkExpandedScope498 = async (dir: string): Promise<void> => {
+  const root = join(dir, 'expanded-498')
+  mkdirSync(root, { recursive: true })
+  const lifecycle = await openLifecycle({ root: join(root, 'authority') })
+
+  try {
+    const udsRepo = initAuthorityRepo(join(root, 'ac9-uds-repo'))
+    const udsSock = join(root, 'ac9.sock')
+    const execReceived = makeDeferred<void>()
+    const udsSockets = new Set<Socket>()
+    const udsServer = createServer(socket => {
+      udsSockets.add(socket)
+      socket.once('close', () => udsSockets.delete(socket))
+      const decoder = new TecaFrameDecoder()
+      socket.on('data', (chunk: Buffer | string) => {
+        const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+        for (const frame of decoder.push(bytes)) {
+          if (frame.kind !== 'json') continue
+          const msg = frame.value as { readonly id?: number; readonly method?: string }
+          if (msg.method === 'exec' && msg.id !== undefined) execReceived.resolve()
+        }
+      })
+    })
+    await new Promise<void>(resolveListen => {
+      udsServer.listen(udsSock, resolveListen)
+    })
+    try {
+      const realSession = makeTecaSession({
+        workspace: udsRepo,
+        resolveBin: () => '/usr/bin/true',
+        runUp: async () => ({
+          session: 'ac9-session',
+          socketPath: udsSock,
+          workspace: udsRepo,
+          guestWorkspace: udsRepo,
+          image: 'test',
+          memoryGB: 2,
+          cpuCount: 2,
+          outcome: 'started',
+          idleTimeoutSeconds: 300,
+          boundWorktrees: 0,
+          protocolVersion: TECA_PROTOCOL_VERSION,
+          capabilities: ['bin-stream/1'],
+        }),
+      })
+      const inFlight = realSession.exec({ argv: ['/bin/bash', '-c', 'sleep 60'], cwd: udsRepo })
+      await execReceived.promise
+      await realSession.close()
+      await assert.rejects(
+        inFlight,
+        (cause: unknown) => cause instanceof TecaError && cause.disconnected
+      )
+
+      const aUds = await lifecycle.attach({
+        conversation: makeTestConversation(root, 'ac9-shell'),
+        cwd: udsRepo,
+      })
+      const okSock = join(root, 'ac9-ok.sock')
+      const okSockets = new Set<Socket>()
+      const okServer = createServer(socket => {
+        okSockets.add(socket)
+        socket.once('close', () => okSockets.delete(socket))
+        const decoder = new TecaFrameDecoder()
+        socket.on('data', (chunk: Buffer | string) => {
+          const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+          for (const frame of decoder.push(bytes)) {
+            if (frame.kind !== 'json') continue
+            const msg = frame.value as { readonly id?: number; readonly method?: string }
+            if (msg.method === 'exec' && msg.id !== undefined) {
+              socket.write(
+                encodeBinaryFrame(BINARY_TAG_STDOUT, msg.id, Buffer.from('uds-ok\n', 'utf8'))
+              )
+              socket.write(
+                encodeJsonFrame({
+                  jsonrpc: '2.0',
+                  id: msg.id,
+                  result: { exitCode: 0, durationMs: 1, timedOut: false, cancelled: false },
+                })
+              )
+            }
+          }
+        })
+      })
+      await new Promise<void>(resolveListen => {
+        okServer.listen(okSock, resolveListen)
+      })
+      try {
+        const okSession = makeTecaSession({
+          workspace: udsRepo,
+          resolveBin: () => '/usr/bin/true',
+          runUp: async () => ({
+            session: 'ac9-ok',
+            socketPath: okSock,
+            workspace: udsRepo,
+            guestWorkspace: udsRepo,
+            image: 'test',
+            memoryGB: 2,
+            cpuCount: 2,
+            outcome: 'started',
+            idleTimeoutSeconds: 300,
+            boundWorktrees: 0,
+            protocolVersion: TECA_PROTOCOL_VERSION,
+            capabilities: ['bin-stream/1'],
+          }),
+        })
+        const wsShell = await Effect.runPromise(
+          makeTecaWorkspaceShell(makeAuthorityAdmit(aUds), okSession)
+        )
+        const chunks: string[] = []
+        const shellRes = await wsShell.operations.exec('echo uds-ok', udsRepo, {
+          onData: chunk => chunks.push(chunk.toString('utf8')),
+        })
+        assert.equal(shellRes.exitCode, 0)
+        assert.equal(chunks.join(''), 'uds-ok\n')
+        await okSession.close()
+      } finally {
+        for (const socket of okSockets) socket.destroy()
+        await new Promise<void>(resolveClose => {
+          okServer.close(() => {
+            resolveClose()
+          })
+        })
+      }
+      await aUds.close()
+    } finally {
+      for (const socket of udsSockets) socket.destroy()
+      await new Promise<void>(resolveClose => {
+        udsServer.close(() => {
+          resolveClose()
+        })
+      })
+    }
+
+    const repoAc7Preflight = initAuthorityRepo(join(root, 'ac7-preflight'))
+    const aAc7Preflight = await lifecycle.attach({
+      conversation: makeTestConversation(root, 'ac7-preflight-conv'),
+      cwd: repoAc7Preflight,
+    })
+    const sAc7Preflight = makeFakeTecaSession(repoAc7Preflight, join(root, 'unused.sock'), {
+      ensureReady: async () => {
+        throw new TecaError('preflight boom', { disconnected: true })
+      },
+    })
+    const wAc7Preflight = await Effect.runPromise(
+      createWorkOwner({
+        dataHome: join(root, 'ac7-preflight-data'),
+        cwd: repoAc7Preflight,
+        sessionId: 'ac7-preflight-conv',
+        profile: 'default',
+        workspace: makeBoundWorkWorkspace(lifecycle, aAc7Preflight),
+        sandbox: sAc7Preflight,
+      })
+    )
+    await assert.rejects(
+      Effect.runPromise(
+        wAc7Preflight.owner.startProcess({ taskId: 'pf-fail', command: 'echo never' })
+      ),
+      /preflight boom/
+    )
+    const pfUses = (await lifecycle.inspect({ cwd: repoAc7Preflight }))
+      .flatMap(v => v.uses)
+      .filter(u => u.execution !== undefined)
+    assert.equal(pfUses.length, 1)
+    assert.equal(pfUses[0]?.stage, 'quiescent')
+    assert.ok(pfUses[0]?.reason?.startsWith('launch-failed:'))
+    await Effect.runPromise(wAc7Preflight.dispose())
+    await aAc7Preflight.close()
+
+    const repoAc7Drop = initAuthorityRepo(join(root, 'ac7-drop'))
+    const aAc7Drop = await lifecycle.attach({
+      conversation: makeTestConversation(root, 'ac7-drop-conv'),
+      cwd: repoAc7Drop,
+    })
+    const dropEntered = makeDeferred<void>()
+    const dropGate = makeDeferred<never>()
+    const sAc7Drop = makeFakeTecaSession(repoAc7Drop, join(root, 'unused.sock'), {
+      exec: () => {
+        dropEntered.resolve()
+        return dropGate.promise
+      },
+    })
+    const wAc7Drop = await Effect.runPromise(
+      createWorkOwner({
+        dataHome: join(root, 'ac7-drop-data'),
+        cwd: repoAc7Drop,
+        sessionId: 'ac7-drop-conv',
+        profile: 'default',
+        workspace: makeBoundWorkWorkspace(lifecycle, aAc7Drop),
+        sandbox: sAc7Drop,
+      })
+    )
+    const dropRun = await Effect.runPromise(
+      wAc7Drop.owner.startProcess({ taskId: 'mid-drop', command: 'sleep 10' })
+    )
+    await dropEntered.promise
+    dropGate.reject(new TecaError('socket vanished', { disconnected: true }))
+    await waitUntil(
+      'sandbox disconnect reaches unknown',
+      async () => (await Effect.runPromise(wAc7Drop.owner.inspect(dropRun.id))).status,
+      status => status === 'unknown',
+      { attempts: 50, intervalMs: 20 }
+    )
+    const dropUses = (await lifecycle.inspect({ cwd: repoAc7Drop }))
+      .flatMap(v => v.uses)
+      .filter(u => u.execution !== undefined)
+    assert.ok(dropUses.some(u => u.stage === 'unknown'))
+    await Effect.runPromise(wAc7Drop.dispose())
+    await aAc7Drop.close()
+
+    const primaryAc7Wt = initAuthorityRepo(join(root, 'ac7-primary'))
+    const nonPrimaryAc7Wt = initAuthorityRepo(join(root, 'ac7-non-primary'))
+    const aAc7Wt = await lifecycle.attach({
+      conversation: makeTestConversation(root, 'ac7-wt-conv'),
+      cwd: nonPrimaryAc7Wt,
+    })
+    const wtEvents: string[] = []
+    const sAc7Wt = makeFakeTecaSession(primaryAc7Wt, join(root, 'unused.sock'), {
+      attachWorktree: async workspace => {
+        wtEvents.push(`attach:${workspace}`)
+        return { workspace, guestPath: workspace, isPrimary: false, durationMs: 1 }
+      },
+      detachWorktree: async workspace => {
+        wtEvents.push(`detach:${workspace}`)
+        return { workspace, detached: true }
+      },
+    })
+    const wAc7Wt = await Effect.runPromise(
+      createWorkOwner({
+        dataHome: join(root, 'ac7-wt-data'),
+        cwd: nonPrimaryAc7Wt,
+        sessionId: 'ac7-wt-conv',
+        profile: 'default',
+        workspace: makeBoundWorkWorkspace(lifecycle, aAc7Wt),
+        sandbox: sAc7Wt,
+      })
+    )
+    const wtRun = await Effect.runPromise(
+      wAc7Wt.owner.startProcess({ taskId: 'wt-run', command: 'echo ok' })
+    )
+    await waitUntil(
+      'non-primary sandbox process completes',
+      async () => (await Effect.runPromise(wAc7Wt.owner.inspect(wtRun.id))).status,
+      status => status === 'completed',
+      { attempts: 50, intervalMs: 20 }
+    )
+    assert.deepEqual(wtEvents, [`attach:${nonPrimaryAc7Wt}`])
+    await Effect.runPromise(wAc7Wt.dispose())
+    await aAc7Wt.close()
+
+    const repoAc7Replace = initAuthorityRepo(join(root, 'ac7-replace'))
+    const backupAc7Replace = `${repoAc7Replace}.bak`
+    const aAc7Replace = await lifecycle.attach({
+      conversation: makeTestConversation(root, 'ac7-replace-conv'),
+      cwd: repoAc7Replace,
+    })
+    const sAc7Replace = makeFakeTecaSession(repoAc7Replace, join(root, 'unused.sock'), {
+      ensureReady: async () => {
+        renameSync(repoAc7Replace, backupAc7Replace)
+        symlinkSync(backupAc7Replace, repoAc7Replace)
+        throw new TecaError('replace-during-preflight', { disconnected: true })
+      },
+    })
+    const wAc7Replace = await Effect.runPromise(
+      createWorkOwner({
+        dataHome: join(root, 'ac7-replace-data'),
+        cwd: repoAc7Replace,
+        sessionId: 'ac7-replace-conv',
+        profile: 'default',
+        workspace: makeBoundWorkWorkspace(lifecycle, aAc7Replace),
+        sandbox: sAc7Replace,
+      })
+    )
+    await assert.rejects(
+      Effect.runPromise(
+        wAc7Replace.owner.startProcess({ taskId: 'replaced-preflight', command: 'echo never' })
+      ),
+      /replace-during-preflight/
+    )
+    const replaceTaskId = aAc7Replace.binding.taskId
+    assert.ok(replaceTaskId !== undefined)
+    const replaceUses = (await lifecycle.inspect({ taskId: replaceTaskId }))
+      .flatMap(v => v.uses)
+      .filter(u => u.execution !== undefined)
+    assert.ok(replaceUses.some(u => u.stage === 'unknown'))
+    await Effect.runPromise(wAc7Replace.dispose())
+    await aAc7Replace.close()
+
+    const ac8Dir = join(root, 'ac8-tracker')
+    mkdirSync(ac8Dir, { recursive: true })
+    const tracker = makeChildProcessTracker()
+    const execEnteredAc8 = makeDeferred<void>()
+    let abortSeenAc8 = false
+    let failDisconnectAc8 = false
+    const sAc8 = makeFakeTecaSession(ac8Dir, join(root, 'unused.sock'), {
+      exec: async (_params, handlers) => {
+        if (failDisconnectAc8) throw new TecaError('child-disconnect', { disconnected: true })
+        execEnteredAc8.resolve()
+        return await new Promise((resolveExec, rejectExec) => {
+          handlers?.signal?.addEventListener(
+            'abort',
+            () => {
+              abortSeenAc8 = true
+              rejectExec(new Error('aborted'))
+            },
+            { once: true }
+          )
+        })
+      },
+    })
+    tracker.bindSandbox(sAc8)
+    const pendingAc8 = tracker.operations.exec('sleep 30', ac8Dir, { onData: () => undefined })
+    await execEnteredAc8.promise
+    const activeSnap = await Effect.runPromise(tracker.snapshot)
+    assert.equal(activeSnap.sandboxActive, 1)
+    assert.equal(activeSnap.sandboxDisconnected, undefined)
+    tracker.stopNew()
+    await assert.rejects(pendingAc8, /aborted/)
+    assert.equal(abortSeenAc8, true)
+    const settledSnap = await Effect.runPromise(tracker.snapshot)
+    assert.equal(settledSnap.sandboxActive, undefined)
+
+    const trackerDisconnect = makeChildProcessTracker()
+    failDisconnectAc8 = true
+    trackerDisconnect.bindSandbox(sAc8)
+    await assert.rejects(
+      trackerDisconnect.operations.exec('echo drop', ac8Dir, { onData: () => undefined }),
+      /child-disconnect/
+    )
+    const discSnap = await Effect.runPromise(trackerDisconnect.snapshot)
+    assert.equal(discSnap.sandboxDisconnected, true)
+
+    const extHandlers = new Map<string, (event: unknown) => unknown>()
+    const nativeWritesAc8 = makeNativeWrites({
+      runPromise: Effect.runPromise,
+      onError: () => undefined,
+    })
+    const ac8Repo = initAuthorityRepo(join(root, 'ac8-child-ws'))
+    const aAc8 = await lifecycle.attach({
+      conversation: makeTestConversation(root, 'ac8-child-ws-conv'),
+      cwd: ac8Repo,
+    })
+    const authAc8 = await Effect.runPromise(aAc8.effect.authorize({ kind: 'write', cwd: ac8Repo }))
+    if (authAc8.kind !== 'ready') throw new Error(`expected ready grant, got ${authAc8.kind}`)
+    const grantAc8: WorkspaceGrant = authAc8.grant
+    const extFactory = childWorkspaceExtension(
+      grantAc8,
+      join(root, 'authority'),
+      nativeWritesAc8,
+      () => Effect.void
+    )
+    void extFactory({
+      on: (event: string, handler: (payload: unknown) => unknown) => {
+        extHandlers.set(event, handler)
+      },
+      getAllTools: () => [{ name: 'write', sourceInfo: { source: 'sdk', path: '<sdk:write>' } }],
+    } as never)
+    const toolCallHandler = extHandlers.get('tool_call')
+    const toolEndHandler = extHandlers.get('tool_execution_end')
+    assert.ok(toolCallHandler !== undefined)
+    assert.ok(toolEndHandler !== undefined)
+    assert.equal(extHandlers.get('tool_result'), undefined)
+    const callRes1 = await toolCallHandler({
+      toolCallId: 'w-abort-1',
+      toolName: 'write',
+      input: { path: 'a.txt' },
+    })
+    assert.equal(callRes1, undefined)
+    assert.equal(nativeWritesAc8.has('w-abort-1'), true)
+    await toolEndHandler({ toolCallId: 'w-abort-1' })
+    assert.equal(nativeWritesAc8.has('w-abort-1'), false)
+    const callRes2 = await toolCallHandler({
+      toolCallId: 'w-abort-2',
+      toolName: 'write',
+      input: { path: 'a.txt' },
+    })
+    assert.equal(callRes2, undefined)
+    assert.equal(nativeWritesAc8.has('w-abort-2'), true)
+    await toolEndHandler({ toolCallId: 'w-abort-2' })
+    assert.equal(nativeWritesAc8.has('w-abort-2'), false)
+    await Effect.runPromise(nativeWritesAc8.settle)
+    await aAc8.close()
+
+    const ac8Primary = join(root, 'ac8-primary')
+    const ac8Checkout = join(root, 'ac8-checkout')
+    const ac8CheckoutSub = join(ac8Checkout, 'packages', 'sub')
+    mkdirSync(ac8Primary, { recursive: true })
+    mkdirSync(ac8CheckoutSub, { recursive: true })
+    const ac8Attached: string[] = []
+    const ac8SubSession = makeFakeTecaSession(ac8Primary, join(root, 'unused.sock'), {
+      attachWorktree: async workspace => {
+        ac8Attached.push(workspace)
+        return { workspace, guestPath: workspace, isPrimary: false, durationMs: 1 }
+      },
+    })
+    const ac8SubTracker = makeChildProcessTracker()
+    ac8SubTracker.bindSandbox(ac8SubSession, ac8Checkout)
+    await ac8SubTracker.operations.exec('echo sub', ac8CheckoutSub, { onData: () => undefined })
+    assert.deepEqual(ac8Attached, [realpathSync.native(ac8Checkout)])
+
+    const ac10Repo = initAuthorityRepo(join(root, 'ac10-repo'))
+    const aAc10 = await lifecycle.attach({
+      conversation: makeTestConversation(root, 'ac10-conv'),
+      cwd: ac10Repo,
+    })
+    const fakeStateAc10 = {
+      activeAttachment: aAc10.effect,
+      currentContext: { hasUI: false } as never,
+      isBlocked: () => false,
+      blockedNow: (action: string) => `blocked: ${action}`,
+    }
+    const pendingShellsAc10 = makePendingShellQueue(fakeStateAc10 as never)
+    const authorizerAc10 = makeShellAuthorizer(fakeStateAc10 as never, pendingShellsAc10)
+    const authAdmitAc10 = (cwd: string, executionOf: ShellExecutionOf) =>
+      authorizerAc10(cwd, executionOf)
+    const shellAc10 = await Effect.runPromise(
+      makeTecaWorkspaceShell(
+        authAdmitAc10,
+        makeFakeTecaSession(ac10Repo, join(root, 'unused.sock'), {
+          exec: async () => ({
+            exitCode: 0,
+            durationMs: 1,
+            timedOut: false,
+            cancelled: false,
+          }),
+        })
+      )
+    )
+    const fakePiApi = {
+      createBashToolDefinition: (
+        _cwd: string,
+        opts?: {
+          readonly operations?: {
+            exec: (
+              cmd: string,
+              cwd: string,
+              options: { onData: (chunk: Buffer) => void; signal?: AbortSignal }
+            ) => Promise<{ exitCode: number }>
+          }
+        }
+      ) => ({
+        name: 'bash',
+        label: 'bash',
+        description: 'bash',
+        parameters: { type: 'object', properties: { command: { type: 'string' } } } as never,
+        execute: async (_id: string, params: { command: string }, signal?: AbortSignal) => {
+          const ops = opts?.operations
+          assert.ok(ops !== undefined)
+          const res = await ops.exec(params.command, ac10Repo, {
+            onData: () => undefined,
+            signal,
+          })
+          return {
+            content: [{ type: 'text' as const, text: `exit:${res.exitCode}` }],
+            details: {},
+          }
+        },
+      }),
+    }
+    const approval1Entered = makeDeferred<void>()
+    const approval1Gate = makeDeferred<{ readonly approved: boolean; readonly reason?: string }>()
+    let approvalCalls = 0
+    const bashToolAc10 = createDevBashToolDefinition(fakePiApi as never, ac10Repo, {
+      operations: shellAc10.operations,
+      host: {
+        operations: shellAc10.operations,
+        approve: async cmd => {
+          approvalCalls += 1
+          if (cmd === 'host-1') {
+            approval1Entered.resolve()
+            return await approval1Gate.promise
+          }
+          return { approved: true }
+        },
+      },
+    })
+    const hostExec = {
+      sessionId: aAc10.effect.binding.conversation.sessionId,
+      taskKey: aAc10.effect.binding.taskId ?? ('t-1' as never),
+      attemptId: 'att-host-1' as never,
+      generation: 'g-1' as never,
+      logs: join(root, 'host1.log'),
+    }
+    const normalExec = {
+      sessionId: aAc10.effect.binding.conversation.sessionId,
+      taskKey: aAc10.effect.binding.taskId ?? ('t-1' as never),
+      attemptId: 'att-normal-2' as never,
+      generation: 'g-1' as never,
+      logs: join(root, 'normal2.log'),
+    }
+    const hostAdmit1 = await Effect.runPromise(
+      aAc10.effect.authorize({
+        kind: 'write',
+        cwd: ac10Repo,
+        scoped: { kind: 'opaque', execution: hostExec, cwd: ac10Repo },
+      })
+    )
+    const normalAdmit2 = await Effect.runPromise(
+      aAc10.effect.authorize({
+        kind: 'write',
+        cwd: ac10Repo,
+        scoped: { kind: 'opaque', execution: normalExec, cwd: ac10Repo },
+      })
+    )
+    assert.equal(hostAdmit1.kind, 'ready')
+    assert.equal(normalAdmit2.kind, 'ready')
+    if (hostAdmit1.kind === 'ready' && normalAdmit2.kind === 'ready') {
+      const hostGrant = hostAdmit1.scoped
+      const normalGrant = normalAdmit2.scoped
+      if (hostGrant !== undefined && hostGrant.kind === 'ready') {
+        pendingShellsAc10.push({
+          toolCallId: 'call-host-1',
+          rawCwd: ac10Repo,
+          cwd: ac10Repo,
+          attachment: aAc10.effect,
+          execution: hostExec,
+          grant: hostGrant.grant,
+        })
+      }
+      if (normalGrant !== undefined && normalGrant.kind === 'ready') {
+        pendingShellsAc10.push({
+          toolCallId: 'call-normal-2',
+          rawCwd: ac10Repo,
+          cwd: ac10Repo,
+          attachment: aAc10.effect,
+          execution: normalExec,
+          grant: normalGrant.grant,
+        })
+      }
+    }
+    const call1 = bashToolAc10.execute(
+      'call-host-1',
+      { command: 'host-1', host: true } as never,
+      undefined,
+      undefined,
+      { cwd: ac10Repo } as never
+    )
+    await approval1Entered.promise
+    const call2Abort = new AbortController()
+    const call2Queued = bashToolAc10.execute(
+      'call-host-2',
+      { command: 'host-2', host: true } as never,
+      call2Abort.signal,
+      undefined,
+      { cwd: ac10Repo } as never
+    )
+    call2Abort.abort()
+    await assert.rejects(call2Queued, /cancelled/)
+    assert.equal(approvalCalls, 1)
+    const callNormal = bashToolAc10.execute(
+      'call-normal-2',
+      { command: 'normal-cmd' } as never,
+      undefined,
+      undefined,
+      { cwd: ac10Repo } as never
+    )
+    await callNormal
+    assert.equal(pendingShellsAc10.hasAny(), true)
+    const midUsesAc10 = (await lifecycle.inspect({ cwd: ac10Repo })).flatMap(v => v.uses)
+    const normalUseAc10 = midUsesAc10.find(u => u.execution?.attemptId === 'att-normal-2')
+    const hostUseAc10 = midUsesAc10.find(u => u.execution?.attemptId === 'att-host-1')
+    assert.equal(normalUseAc10?.stage, 'quiescent')
+    assert.equal(hostUseAc10?.stage, 'authorized')
+    assert.equal(pendingShellsAc10.consume(aAc10.effect, ac10Repo), undefined)
+    assert.equal(pendingShellsAc10.hasAny(), true)
+    approval1Gate.resolve({ approved: true })
+    await call1
+    assert.equal(pendingShellsAc10.hasAny(), false)
+
+    let blockedAc10 = false
+    const blockedStateAc10 = {
+      ...fakeStateAc10,
+      isBlocked: () => blockedAc10,
+    }
+    const blockedAuthorizerAc10 = makeShellAuthorizer(blockedStateAc10 as never, pendingShellsAc10)
+    const blockedShellAc10 = await Effect.runPromise(
+      makeTecaWorkspaceShell(
+        (cwd, executionOf) => blockedAuthorizerAc10(cwd, executionOf),
+        makeFakeTecaSession(ac10Repo, join(root, 'unused.sock'), {
+          exec: async () => {
+            throw new Error('blocked shell must not execute')
+          },
+        })
+      )
+    )
+    const blockedApprovalEntered = makeDeferred<void>()
+    const blockedApprovalGate = makeDeferred<{
+      readonly approved: boolean
+      readonly reason?: string
+    }>()
+    const blockedBashTool = createDevBashToolDefinition(fakePiApi as never, ac10Repo, {
+      operations: blockedShellAc10.operations,
+      host: {
+        operations: blockedShellAc10.operations,
+        approve: async () => {
+          blockedApprovalEntered.resolve()
+          return await blockedApprovalGate.promise
+        },
+      },
+    })
+    const blockedCall = blockedBashTool.execute(
+      'call-host-blocked',
+      { command: 'host-blocked', host: true } as never,
+      undefined,
+      undefined,
+      { cwd: ac10Repo } as never
+    )
+    await blockedApprovalEntered.promise
+    blockedAc10 = true
+    blockedApprovalGate.resolve({ approved: true })
+    await assert.rejects(blockedCall, /blocked: the command did not run/)
+    await aAc10.close()
+
+    const primaryAc11 = join(root, 'ac11-primary')
+    const subAc11 = join(primaryAc11, 'packages', 'app')
+    const otherAc11 = join(root, 'ac11-other')
+    mkdirSync(subAc11, { recursive: true })
+    mkdirSync(otherAc11, { recursive: true })
+    const ac11Calls: string[] = []
+    const ac11Identity = { sessionId: 'ac11', sessionFile: join(root, 'ac11.jsonl') }
+    const ac11SubAttachment = {
+      binding: { cwd: subAc11, conversation: ac11Identity },
+    } as unknown as WorkspaceAttachment
+    const ac11OtherAttachment = {
+      binding: { cwd: otherAc11, conversation: ac11Identity },
+    } as unknown as WorkspaceAttachment
+    const ac11Runtime = makeHostRuntime(
+      {
+        dataHome: root,
+        activeAttachment: ac11SubAttachment,
+        activeConversation: ac11Identity,
+        activeManager: undefined,
+        runtime: undefined,
+        replacement: undefined,
+        hold: 'none',
+        pending: undefined,
+        sandbox: {
+          primaryWorkspace: realpathSync.native(primaryAc11),
+          invalidateDirtyPaths: () => undefined,
+          attachWorktree: async (ws: string) => {
+            ac11Calls.push(`attach:${ws}`)
+            return { workspace: ws, guestPath: ws, isPrimary: false, durationMs: 0 }
+          },
+          detachWorktree: async (ws: string) => {
+            ac11Calls.push(`detach:${ws}`)
+            return { workspace: ws, detached: true }
+          },
+        },
+        closeAttachmentOnce: () => Effect.void,
+      } as never,
+      {
+        settleNativeWrites: Effect.void,
+        stopShell: Effect.void,
+        settleAllPendingShells: Effect.void,
+      }
+    )
+    await Effect.runPromise(ac11Runtime.commitRuntime(ac11OtherAttachment))
+    assert.deepEqual(ac11Calls, [])
+
+    const primaryLinkAc11 = join(root, 'ac11-primary-link')
+    symlinkSync(primaryAc11, primaryLinkAc11)
+    const ac11LinkCalls: string[] = []
+    const ac11LinkSession = makeFakeTecaSession(primaryLinkAc11, join(root, 'unused.sock'), {
+      attachWorktree: async workspace => {
+        ac11LinkCalls.push(workspace)
+        return { workspace, guestPath: workspace, isPrimary: false, durationMs: 1 }
+      },
+    })
+    await prepareTecaExec(ac11LinkSession, subAc11, undefined)
+    assert.deepEqual(ac11LinkCalls, [])
+  } finally {
+    await lifecycle.close()
+  }
+}
+
 const sandboxDir = mkdtempSync(join(tmpdir(), 'dev-teca-test-'))
 try {
   checkFraming()
@@ -2599,6 +3715,8 @@ try {
   checkCodemodeHint()
   await checkCliArgs()
   await checkSessionAndShell(sandboxDir)
+  await checkTecaWorkspaceShellAuthority(sandboxDir)
+  await checkExpandedScope498(sandboxDir)
   await checkProtocolAndSecurity(sandboxDir)
   await checkSharedMultiRepoLifecycle(sandboxDir)
   await checkOptionD3PreviewDiscovery(sandboxDir)

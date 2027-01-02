@@ -54,7 +54,7 @@ export const childWorkspaceExtension =
       return undefined
     }
     const admittedWrites = new Set<string>()
-    pi.on('tool_result', event => {
+    pi.on('tool_execution_end', event => {
       if (!admittedWrites.delete(event.toolCallId)) return undefined
       return Effect.runPromise(nativeWrites.finish(event.toolCallId))
     })

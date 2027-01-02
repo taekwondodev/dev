@@ -33,6 +33,7 @@ import {
   type WorkspaceHostError,
 } from './state.ts'
 import { notDoneWhileBlocked } from '../model-text.ts'
+import { isWithin } from '../paths.ts'
 
 export interface HostRuntimeDeps {
   readonly settleNativeWrites: Effect.Effect<void>
@@ -85,7 +86,7 @@ export const makeHostRuntime = (state: HostState, deps: HostRuntimeDeps): HostRu
     const { sandbox } = state
     if (
       sandbox !== undefined &&
-      canonicalPath(effectiveCwd) !== canonicalPath(sandbox.primaryWorkspace)
+      !isWithin(canonicalPath(sandbox.primaryWorkspace), canonicalPath(effectiveCwd))
     )
       void sandbox.attachWorktree(effectiveCwd).catch(() => undefined)
     let reopened = manager
@@ -190,7 +191,7 @@ export const makeHostRuntime = (state: HostState, deps: HostRuntimeDeps): HostRu
       if (
         sandbox !== undefined &&
         canonicalPath(previousCwd) !== canonicalPath(attachment.binding.cwd) &&
-        canonicalPath(previousCwd) !== canonicalPath(sandbox.primaryWorkspace)
+        !isWithin(canonicalPath(sandbox.primaryWorkspace), canonicalPath(previousCwd))
       ) {
         sandbox.invalidateDirtyPaths(previousCwd)
         void sandbox.detachWorktree(previousCwd).catch(() => undefined)

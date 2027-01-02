@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import type {
   BashOperations,
   BashToolOptions,
@@ -5,6 +6,61 @@ import type {
 } from '@earendil-works/pi-coding-agent'
 import type { PiApi } from './pi-runtime.ts'
 import type { TerminalModule } from './terminal-module.ts'
+
+const shellToolCallIdScope = new AsyncLocalStorage<string>()
+
+export const runWithShellToolCallId = <T>(toolCallId: string, fn: () => T): T =>
+  shellToolCallIdScope.run(toolCallId, fn)
+
+export const currentShellToolCallId = (): string | undefined => shellToolCallIdScope.getStore()
+
+interface ApprovalDecision {
+  readonly approved: boolean
+  readonly reason?: string
+}
+
+const makeApprovalQueue = () => {
+  let tail: Promise<void> = Promise.resolve()
+  return (
+    run: () => Promise<ApprovalDecision>,
+    signal?: AbortSignal
+  ): Promise<ApprovalDecision> => {
+    if (signal?.aborted) {
+      return Promise.resolve({ approved: false, reason: 'Host bash approval was cancelled.' })
+    }
+    return new Promise<ApprovalDecision>(resolve => {
+      let settled = false
+      let started = false
+      const settle = (decision: ApprovalDecision) => {
+        if (settled) return
+        settled = true
+        signal?.removeEventListener('abort', onAbort)
+        resolve(decision)
+      }
+      const onAbort = () => {
+        if (!started) settle({ approved: false, reason: 'Host bash approval was cancelled.' })
+      }
+      signal?.addEventListener('abort', onAbort, { once: true })
+      tail = tail.then(async () => {
+        if (settled) return undefined
+        if (signal?.aborted) {
+          settle({ approved: false, reason: 'Host bash approval was cancelled.' })
+          return undefined
+        }
+        started = true
+        try {
+          settle(await run())
+        } catch (cause) {
+          settle({
+            approved: false,
+            reason: cause instanceof Error ? cause.message : String(cause),
+          })
+        }
+        return undefined
+      })
+    })
+  }
+}
 
 type BashDefinition = ReturnType<PiApi['createBashToolDefinition']>
 type BashExecute = BashDefinition['execute']
@@ -168,6 +224,7 @@ export const createDevBashToolDefinition = (
 ): BashDefinition => {
   const base = api.createBashToolDefinition(cwd, options)
   const { classifyHint, onHint, host, terminalModule, ...bashOptions } = options ?? {}
+  const enqueueApproval = makeApprovalQueue()
   let hostBase: BashDefinition | undefined
 
   const parameters = host === undefined ? base.parameters : extendHostParameters(base.parameters)
@@ -176,21 +233,29 @@ export const createDevBashToolDefinition = (
     const wantsHost = host !== undefined && (params as { readonly host?: unknown }).host === true
     if (wantsHost) {
       const execCwd = ctx?.cwd || cwd
-      const decision = await host.approve(params.command, execCwd, ctx, signal)
+      const decision = await enqueueApproval(
+        () => host.approve(params.command, execCwd, ctx, signal),
+        signal
+      )
       if (!decision.approved) {
         throw new Error(`Host command did not run: ${decision.reason ?? 'user declined approval.'}`)
       }
-      hostBase ??= api.createBashToolDefinition(cwd, {
-        ...bashOptions,
-        operations: host.operations,
-      })
+      const resolvedHostBase =
+        hostBase ??
+        api.createBashToolDefinition(cwd, {
+          ...bashOptions,
+          operations: host.operations,
+        })
+      hostBase = resolvedHostBase
       try {
-        const result = await hostBase.execute(
-          toolCallId,
-          { command: params.command, timeout: params.timeout },
-          signal,
-          onUpdate,
-          ctx
+        const result = await runWithShellToolCallId(toolCallId, () =>
+          resolvedHostBase.execute(
+            toolCallId,
+            { command: params.command, timeout: params.timeout },
+            signal,
+            onUpdate,
+            ctx
+          )
         )
         const formatted = formatToolResult(result)
         const baseDetails = isRecord(formatted.details) ? formatted.details : {}
@@ -206,7 +271,9 @@ export const createDevBashToolDefinition = (
     }
 
     try {
-      const result = await base.execute(toolCallId, params, signal, onUpdate, ctx)
+      const result = await runWithShellToolCallId(toolCallId, () =>
+        base.execute(toolCallId, params, signal, onUpdate, ctx)
+      )
       const isErrorResult =
         'isError' in result && (result as { readonly isError?: unknown }).isError === true
       let sandboxHint: BashSandboxHint | undefined

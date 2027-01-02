@@ -56,7 +56,6 @@ import {
   type WebReader,
 } from '../../web/index.ts'
 import { makeNativeWrites } from '../../workspace/native-write.ts'
-import { makeTecaBashOperations } from '../../workspace/index.ts'
 import { isWithin } from '../../workspace/paths.ts'
 import { RUN_CANCELLED } from '../model-text.ts'
 import { createReviewGitTool } from './git-inspect.ts'
@@ -476,7 +475,7 @@ export const acquireSession = Effect.fn('acquireSession')(function* (
   })
   const sandbox = host?.sandbox
   const useChildSandbox = request.access === 'write' && sandbox !== undefined
-  const attachTarget = request.workspace?.cwd ?? request.cwd
+  const attachTarget = request.workspace?.checkout ?? request.cwd
   let effectiveSandbox: TecaSession | undefined
   if (useChildSandbox) {
     const primaryCanon = canonicalChildPath(sandbox.primaryWorkspace)
@@ -684,10 +683,8 @@ export const acquireSession = Effect.fn('acquireSession')(function* (
     )
     .pipe(Effect.mapError(toChildError))
   const tracker = processes ?? makeChildProcessTracker()
-  const childBashOperations =
-    effectiveSandbox === undefined
-      ? tracker.operations
-      : makeTecaBashOperations(effectiveSandbox, { role: 'child' })
+  if (effectiveSandbox !== undefined) tracker.bindSandbox(effectiveSandbox, attachTarget)
+  const childBashOperations = tracker.operations
   let accessTools: ReturnType<typeof loaded.api.defineTool>[]
   if (includeGitInspect) accessTools = [createReviewGitTool(request.cwd, logs, tracker)]
   else if (request.access === 'read-only') accessTools = []

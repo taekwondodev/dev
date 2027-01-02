@@ -13,6 +13,9 @@ import type * as Pi from '@earendil-works/pi-coding-agent'
 
 import { WorkError } from '../domain.ts'
 import { errorText, redactSecrets } from '../../core/error-text.ts'
+import type { TecaSession } from '../../core/teca-client.ts'
+import { TecaError } from '../../core/teca-client/helpers.ts'
+import { makeTecaBashOperations } from '../../workspace/index.ts'
 import {
   gitEnvironment as isolatedGitEnvironment,
   gitExecutable,
@@ -70,6 +73,8 @@ export interface ChildLogSink {
 export interface ChildProcessSnapshot {
   readonly processes: readonly ProcessObservation[]
   readonly identityReused: boolean
+  readonly sandboxActive?: number
+  readonly sandboxDisconnected?: boolean
 }
 
 export interface GitResult {
@@ -81,6 +86,7 @@ export interface GitResult {
 
 export interface ChildProcessTracker {
   readonly operations: Pi.BashOperations
+  readonly bindSandbox: (sandbox: TecaSession, workspace?: string) => void
   readonly runGit: (
     cwd: string,
     args: readonly string[],
@@ -213,7 +219,41 @@ export const makeChildProcessTracker = (): ChildProcessTracker => {
   resolveIdentityGit()
   const families = new Set<TrackedSubprocess>()
   const launches = new Set<Deferred.Deferred<void>>()
+  const sandboxExecs = new Set<AbortController>()
+  let sandboxSession: TecaSession | undefined
+  let sandboxOps: Pi.BashOperations | undefined
+  let sandboxDisconnected = false
   let stopping = false
+
+  const sandboxSnapshotFields = () => ({
+    ...(sandboxExecs.size > 0 ? { sandboxActive: sandboxExecs.size } : {}),
+    ...(sandboxDisconnected ? { sandboxDisconnected: true } : {}),
+  })
+
+  const abortSandboxExecs = (): void => {
+    for (const controller of sandboxExecs) controller.abort()
+  }
+
+  const executeSandboxBash: Pi.BashOperations['exec'] = async (command, cwd, options) => {
+    const ops = sandboxOps
+    if (ops === undefined) throw new ChildError({ message: 'Sandbox session is not configured' })
+    if (stopping)
+      throw new ChildError({ message: 'The shell is stopping. The command did not run.' })
+    if (options.signal?.aborted) throw new ChildError({ message: 'aborted' })
+    const controller = new AbortController()
+    const onAbort = () => controller.abort()
+    options.signal?.addEventListener('abort', onAbort, { once: true })
+    sandboxExecs.add(controller)
+    try {
+      return await ops.exec(command, cwd, { ...options, signal: controller.signal })
+    } catch (cause) {
+      if (cause instanceof TecaError && cause.disconnected) sandboxDisconnected = true
+      throw cause
+    } finally {
+      options.signal?.removeEventListener('abort', onAbort)
+      sandboxExecs.delete(controller)
+    }
+  }
 
   const finishTerminatedFamily = (
     entry: TrackedSubprocess,
@@ -481,19 +521,20 @@ export const makeChildProcessTracker = (): ChildProcessTracker => {
   })
 
   const snapshot: Effect.Effect<ChildProcessSnapshot, WorkError> = Effect.gen(function* () {
-    if (families.size === 0) return { processes: [], identityReused: false }
+    const sandboxFields = sandboxSnapshotFields()
+    if (families.size === 0) return { processes: [], identityReused: false, ...sandboxFields }
     if (families.size === 1) {
       const [entry] = families
-      if (entry === undefined) return { processes: [], identityReused: false }
+      if (entry === undefined) return { processes: [], identityReused: false, ...sandboxFields }
       const rootExited = entry.child.exitCode !== null || entry.child.signalCode !== null
       const family = yield* readOwnedFamily(
         { pid: entry.root.pid, root: entry.root, known: entry.known },
         { rootExited }
       )
-      if (family.reused) return { processes: [], identityReused: true }
+      if (family.reused) return { processes: [], identityReused: true, ...sandboxFields }
       entry.known = family.processes
       if (family.processes.length === 0 && rootExited) families.delete(entry)
-      return { processes: family.processes, identityReused: false }
+      return { processes: family.processes, identityReused: false, ...sandboxFields }
     }
     const table = yield* processTable
     const byPid = new Map<number, ProcessObservation>()
@@ -512,11 +553,12 @@ export const makeChildProcessTracker = (): ChildProcessTracker => {
       }
       for (const item of known) byPid.set(item.pid, item)
     }
-    return { processes: [...byPid.values()], identityReused }
+    return { processes: [...byPid.values()], identityReused, ...sandboxFields }
   }).pipe(Effect.mapError(cause => new WorkError({ message: errorText(cause), cause })))
 
   const signalAll = (signal: 'SIGTERM' | 'SIGKILL'): Effect.Effect<string | undefined> =>
     Effect.gen(function* () {
+      abortSandboxExecs()
       const snapped = yield* Effect.result(snapshot)
       const failures: string[] = []
       const sendTo = (target: number, label: string): void => {
@@ -544,13 +586,25 @@ export const makeChildProcessTracker = (): ChildProcessTracker => {
 
   return {
     operations: {
-      exec: (command, cwd, options) => Effect.runPromise(executeBash(command, cwd, options)),
+      exec: (command, cwd, options) =>
+        sandboxOps === undefined
+          ? Effect.runPromise(executeBash(command, cwd, options))
+          : executeSandboxBash(command, cwd, options),
+    },
+    bindSandbox: (sandbox, workspace) => {
+      if (sandboxSession === sandbox && workspace === undefined) return
+      sandboxSession = sandbox
+      sandboxOps = makeTecaBashOperations(sandbox, {
+        role: 'child',
+        ...(workspace === undefined ? {} : { workspace }),
+      })
     },
     runGit: executeTrackedGit,
     snapshot,
     signalAll,
     stopNew: () => {
       stopping = true
+      abortSandboxExecs()
     },
     awaitLaunches: Effect.suspend(() =>
       Effect.forEach([...launches], Deferred.await, { discard: true, concurrency: 1 }).pipe(

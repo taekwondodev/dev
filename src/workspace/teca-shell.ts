@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto'
+import { realpathSync } from 'node:fs'
+import { resolve } from 'node:path'
 import type { BashOperations } from '@earendil-works/pi-coding-agent'
 import * as Deferred from 'effect/Deferred'
 import * as Duration from 'effect/Duration'
@@ -7,7 +9,8 @@ import * as Exit from 'effect/Exit'
 import * as Result from 'effect/Result'
 import type { BashQuietObserver } from '../core/bash-quiet.ts'
 import { errorText } from '../core/error-text.ts'
-import { TecaError, type TecaSession } from '../core/teca-client.ts'
+import type { TecaSession } from '../core/teca-client.ts'
+import { TecaError } from '../core/teca-client/helpers.ts'
 import { scopedGrantOf, WorkspaceError, type WorkspaceExecutionFact } from './domain.ts'
 import { isWithin } from './paths.ts'
 import {
@@ -19,7 +22,7 @@ import {
   type WorkspaceShell,
 } from './shell.ts'
 
-export { hasAppleProjectMarkers } from '../core/teca-client.ts'
+export { hasAppleProjectMarkers } from '../core/teca-client/helpers.ts'
 
 type Report = (fact: WorkspaceExecutionFact) => Effect.Effect<void, WorkspaceError>
 
@@ -203,10 +206,58 @@ const appendTail = (current: string, chunk: Buffer): string => {
 
 const failure = (message: string) => new ShellCommandError({ message })
 
+const raceAbort = <T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> => {
+  if (signal === undefined) return promise
+  if (signal.aborted) {
+    promise.catch(() => undefined)
+    return Promise.reject(new Error('aborted'))
+  }
+  return new Promise<T>((resolvePromise, rejectPromise) => {
+    const onAbort = () => {
+      rejectPromise(new Error('aborted'))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      value => {
+        signal.removeEventListener('abort', onAbort)
+        resolvePromise(value)
+      },
+      (cause: unknown) => {
+        signal.removeEventListener('abort', onAbort)
+        rejectPromise(cause)
+      }
+    )
+  })
+}
+
+const canonicalTargetPath = (path: string): string => {
+  const resolved = resolve(path)
+  try {
+    return realpathSync.native(resolved)
+  } catch {
+    return resolved
+  }
+}
+
+export const prepareTecaExec = async (
+  session: TecaSession,
+  workspace: string,
+  signal: AbortSignal | undefined
+): Promise<void> => {
+  const canonicalPrimary = canonicalTargetPath(session.primaryWorkspace)
+  const canonicalTarget = canonicalTargetPath(workspace)
+  const info = await raceAbort(session.ensureReady(), signal)
+  let target: string | undefined
+  if (!isWithin(canonicalPrimary, canonicalTarget)) target = canonicalTarget
+  else if (info.shared === true) target = canonicalPrimary
+  if (target !== undefined) await raceAbort(session.attachWorktree(target), signal)
+}
+
 export const makeTecaBashOperations = (
   session: TecaSession,
   options?: {
     readonly role?: 'lead' | 'child'
+    readonly workspace?: string
     readonly getQuietObserver?: () => BashQuietObserver | undefined
   }
 ): BashOperations => ({
@@ -240,7 +291,7 @@ export const makeTecaBashOperations = (
             Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined)
           )
     try {
-      if (!isWithin(session.primaryWorkspace, cwd)) await session.attachWorktree(cwd)
+      await prepareTecaExec(session, options?.workspace ?? cwd, signal)
       const result = await session.exec(
         {
           argv: ['/bin/bash', '-c', command],
@@ -299,6 +350,7 @@ export const makeTecaWorkspaceShell = (
     let stopping = false
     const active = new Set<AbortController>()
     const launches = new Set<Deferred.Deferred<void>>()
+    const launchAborts = new Set<() => void>()
     const settledExecs = new Set<Deferred.Deferred<void>>()
 
     const execute = Effect.fnUntraced(function* (
@@ -316,98 +368,192 @@ export const makeTecaWorkspaceShell = (
           return yield* failure('Invalid timeout: must be a finite number of seconds')
         if (stopping) return yield* failure('The shell is stopping. The command did not run.')
         const launching = Deferred.makeUnsafe<void>()
+        const controller = new AbortController()
+        const onOuterAbort = () => controller.abort()
+        let stoppedByShell = false
+        let handedOff = false
+        const cancelLaunch = () => {
+          stoppedByShell = true
+          controller.abort()
+        }
+        const isStopped = () => stopping || stoppedByShell
+        signal?.addEventListener('abort', onOuterAbort, { once: true })
         launches.add(launching)
+        launchAborts.add(cancelLaunch)
         const admission = provided?.admission
         unused = undefined
-        const resolvedAdmission = yield* (
-          admission === undefined ? admit(cwd, leadShellExecution) : Effect.succeed(admission)
-        ).pipe(
+        const started = yield* Effect.gen(function* () {
+          const resolvedAdmission =
+            admission === undefined ? yield* admit(cwd, leadShellExecution) : admission
+          const { attachment, execution, scoped } = resolvedAdmission
+          const grant = scopedGrantOf(scoped)
+          if (grant === undefined)
+            return yield* failure('The checkout changed before start. The command did not run.')
+          if (grant instanceof WorkspaceError) return yield* grant
+          const report: Report = fact => attachment.reportExecution(grant, fact)
+          const notLaunched = (reason: string, cause: ShellCommandError | WorkspaceError) =>
+            Effect.ignore(report({ kind: 'launch-failed', reason })).pipe(
+              Effect.andThen(Effect.fail(cause))
+            )
+          if (isStopped())
+            return yield* notLaunched('shell stopping before launch', failure('stopping'))
+          if (signal?.aborted)
+            return yield* notLaunched('aborted before launch', failure('aborted'))
+
+          yield* report({ kind: 'launch-intent', execution }).pipe(
+            Effect.catch(cause => notLaunched('launch intent was not recorded', cause))
+          )
+          yield* Effect.tryPromise({
+            try: () => prepareTecaExec(session, grant.checkout, controller.signal),
+            catch: cause => failure(errorText(cause)),
+          }).pipe(
+            Effect.catch(cause => {
+              if (isStopped())
+                return notLaunched('shell stopping before launch', failure('stopping'))
+              if (signal?.aborted) return notLaunched('aborted before launch', failure('aborted'))
+              return notLaunched(`pre-flight failed: ${cause.message}`, cause)
+            })
+          )
+          if (isStopped())
+            return yield* notLaunched('shell stopping before launch', failure('stopping'))
+          if (signal?.aborted)
+            return yield* notLaunched('aborted before launch', failure('aborted'))
+
+          yield* report({ kind: 'started', tracking: 'rpc' }).pipe(
+            Effect.catch(cause => notLaunched('start was not recorded', cause))
+          )
+          if (isStopped() || signal?.aborted) {
+            const reason = isStopped() ? 'stopping' : 'aborted'
+            yield* Effect.ignore(
+              report({
+                kind: 'quiescent',
+                reason: `The sandboxed command was ${reason} before RPC dispatch`,
+                observedEmpty: true,
+              })
+            )
+            return yield* failure(reason)
+          }
+
+          const settled = Deferred.makeUnsafe<void>()
+          active.add(controller)
+          settledExecs.add(settled)
+          handedOff = true
+          return { report, settled }
+        }).pipe(
           Effect.ensuring(
             Effect.sync(() => {
+              launchAborts.delete(cancelLaunch)
               launches.delete(launching)
               Deferred.doneUnsafe(launching, Exit.void)
+              if (!handedOff) signal?.removeEventListener('abort', onOuterAbort)
             })
           )
         )
-        const { attachment, execution, scoped } = resolvedAdmission
-        const grant = scopedGrantOf(scoped)
-        if (grant === undefined)
-          return yield* failure('The checkout changed before start. The command did not run.')
-        if (grant instanceof WorkspaceError) return yield* grant
-        const report: Report = fact => attachment.reportExecution(grant, fact)
-        const notLaunched = (reason: string, cause: ShellCommandError | WorkspaceError) =>
-          Effect.ignore(report({ kind: 'launch-failed', reason })).pipe(
-            Effect.andThen(Effect.fail(cause))
-          )
-        if (stopping) return yield* notLaunched('shell stopping before launch', failure('stopping'))
-        if (signal?.aborted) return yield* notLaunched('aborted before launch', failure('aborted'))
-
-        yield* report({ kind: 'launch-intent', execution }).pipe(
-          Effect.catch(cause => notLaunched('launch intent was not recorded', cause))
-        )
-        yield* report({ kind: 'started' }).pipe(
-          Effect.catch(cause => notLaunched('start was not recorded', cause))
-        )
-
-        const controller = new AbortController()
-        const settled = Deferred.makeUnsafe<void>()
-        active.add(controller)
-        settledExecs.add(settled)
-        const onOuterAbort = () => controller.abort()
-        signal?.addEventListener('abort', onOuterAbort, { once: true })
-        let activeRequestId: number | undefined
-        const quiet = quietObserver?.track({
-          id: randomUUID(),
-          command,
-          cwd,
-          pid: () => undefined,
-          sandboxed: true,
-          inspect: () =>
-            activeRequestId === undefined
-              ? Promise.resolve(undefined)
-              : session.inspectExec(activeRequestId),
-        })
-        let outputTail = ''
-        const forward = (chunk: Buffer) => {
-          quiet?.onData()
-          outputTail = appendTail(outputTail, chunk)
-          onData(chunk)
-        }
-        const cleanEnv =
-          env === undefined
-            ? undefined
-            : Object.fromEntries(
-                Object.entries(env).filter(
-                  (entry): entry is [string, string] => entry[1] !== undefined
+        const { report, settled } = started
+        return yield* Effect.gen(function* () {
+          let activeRequestId: number | undefined
+          const quiet = quietObserver?.track({
+            id: randomUUID(),
+            command,
+            cwd,
+            pid: () => undefined,
+            sandboxed: true,
+            inspect: () =>
+              activeRequestId === undefined
+                ? Promise.resolve(undefined)
+                : session.inspectExec(activeRequestId),
+          })
+          let outputTail = ''
+          const forward = (chunk: Buffer) => {
+            quiet?.onData()
+            outputTail = appendTail(outputTail, chunk)
+            onData(chunk)
+          }
+          const cleanEnv =
+            env === undefined
+              ? undefined
+              : Object.fromEntries(
+                  Object.entries(env).filter(
+                    (entry): entry is [string, string] => entry[1] !== undefined
+                  )
                 )
-              )
-        let disconnected = false
-        const outcome = yield* Effect.tryPromise({
-          try: async () => {
-            if (!isWithin(session.primaryWorkspace, cwd)) await session.attachWorktree(grant.cwd)
-            return session.exec(
-              {
-                argv: ['/bin/bash', '-c', command],
-                cwd,
-                ...(cleanEnv === undefined ? {} : { env: cleanEnv }),
-                ...(timeoutMs === undefined ? {} : { timeoutMs }),
-              },
-              {
-                onStdout: forward,
-                onStderr: forward,
-                onRequestId: id => {
-                  activeRequestId = id
+          let disconnected = false
+          const outcome = yield* Effect.tryPromise({
+            try: () =>
+              session.exec(
+                {
+                  argv: ['/bin/bash', '-c', command],
+                  cwd,
+                  ...(cleanEnv === undefined ? {} : { env: cleanEnv }),
+                  ...(timeoutMs === undefined ? {} : { timeoutMs }),
                 },
-                signal: controller.signal,
-              }
+                {
+                  onStdout: forward,
+                  onStderr: forward,
+                  onRequestId: id => {
+                    activeRequestId = id
+                  },
+                  signal: controller.signal,
+                }
+              ),
+            catch: cause => {
+              disconnected = cause instanceof TecaError && cause.disconnected
+              return failure(errorText(cause))
+            },
+          }).pipe(Effect.result)
+          if (Result.isFailure(outcome)) {
+            const cause = outcome.failure
+            quiet?.finish(controller.signal.aborted ? 'cancelled' : 'completed')
+            yield* Effect.ignore(
+              report(
+                disconnected
+                  ? { kind: 'unknown', reason: `teca session disconnected: ${cause.message}` }
+                  : {
+                      kind: 'quiescent',
+                      reason: 'The sandboxed command settled with an RPC error',
+                      observedEmpty: true,
+                    }
+              )
             )
-          },
-          catch: cause => {
-            disconnected = cause instanceof TecaError && cause.disconnected
-            return failure(errorText(cause))
-          },
+            return yield* cause
+          }
+          const result = outcome.success
+          if (result.cancelled) {
+            quiet?.finish('cancelled')
+            yield* Effect.ignore(
+              report({
+                kind: 'quiescent',
+                reason: 'The sandboxed command was cancelled over RPC',
+                observedEmpty: true,
+              })
+            )
+            return yield* failure('aborted')
+          }
+          if (result.timedOut) {
+            quiet?.finish('timeout')
+            yield* Effect.ignore(
+              report({
+                kind: 'quiescent',
+                reason: 'The sandboxed command timed out over RPC',
+                observedEmpty: true,
+              })
+            )
+            return yield* failure(`timeout:${timeout}`)
+          }
+          quiet?.finish('completed')
+          yield* Effect.ignore(
+            report({
+              kind: 'quiescent',
+              reason: 'The sandboxed command exited over RPC',
+              observedEmpty: true,
+            })
+          )
+          if (result.exitCode !== 0) {
+            const hint = tecaFailureHint(outputTail, command)
+            if (hint !== undefined) onData(Buffer.from(`\n${hint}\n`, 'utf8'))
+          }
+          return { exitCode: result.exitCode }
         }).pipe(
-          Effect.result,
           Effect.ensuring(
             Effect.sync(() => {
               signal?.removeEventListener('abort', onOuterAbort)
@@ -417,58 +563,6 @@ export const makeTecaWorkspaceShell = (
             })
           )
         )
-        if (Result.isFailure(outcome)) {
-          const cause = outcome.failure
-          quiet?.finish(controller.signal.aborted ? 'cancelled' : 'completed')
-          yield* Effect.ignore(
-            report(
-              disconnected
-                ? { kind: 'unknown', reason: `teca session disconnected: ${cause.message}` }
-                : {
-                    kind: 'quiescent',
-                    reason: 'The sandboxed command settled with an RPC error',
-                    observedEmpty: true,
-                  }
-            )
-          )
-          return yield* cause
-        }
-        const result = outcome.success
-        if (result.cancelled) {
-          quiet?.finish('cancelled')
-          yield* Effect.ignore(
-            report({
-              kind: 'quiescent',
-              reason: 'The sandboxed command was cancelled over RPC',
-              observedEmpty: true,
-            })
-          )
-          return yield* failure('aborted')
-        }
-        if (result.timedOut) {
-          quiet?.finish('timeout')
-          yield* Effect.ignore(
-            report({
-              kind: 'quiescent',
-              reason: 'The sandboxed command timed out over RPC',
-              observedEmpty: true,
-            })
-          )
-          return yield* failure(`timeout:${timeout}`)
-        }
-        quiet?.finish('completed')
-        yield* Effect.ignore(
-          report({
-            kind: 'quiescent',
-            reason: 'The sandboxed command exited over RPC',
-            observedEmpty: true,
-          })
-        )
-        if (result.exitCode !== 0) {
-          const hint = tecaFailureHint(outputTail, command)
-          if (hint !== undefined) onData(Buffer.from(`\n${hint}\n`, 'utf8'))
-        }
-        return { exitCode: result.exitCode }
       }).pipe(Effect.ensuring(Effect.suspend(() => unused ?? Effect.void)))
     })
 
@@ -494,6 +588,7 @@ export const makeTecaWorkspaceShell = (
       live: () => active.size,
       stop: Effect.gen(function* () {
         stopping = true
+        for (const cancel of launchAborts) cancel()
         yield* Effect.forEach([...launches], Deferred.await, {
           discard: true,
           concurrency: 1,

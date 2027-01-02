@@ -309,7 +309,7 @@ export const WorkspaceExecutionFactSchema = Schema.Union([
   Schema.Struct({ kind: Schema.Literal('spawned'), process: WorkspaceProcessSchema }),
   Schema.Struct({
     kind: Schema.Literal('started'),
-    inProcess: Schema.optional(Schema.Literal(true)),
+    tracking: Schema.Literals(['process', 'in-process', 'rpc']),
   }),
   Schema.Struct({
     kind: Schema.Literal('observed'),

@@ -20,6 +20,7 @@ export {
 export {
   classifyTecaFailure,
   makeTecaBashOperations,
+  prepareTecaExec,
   tecaFailureHint,
   type TecaSandboxHint,
   type TecaSandboxHintKind,

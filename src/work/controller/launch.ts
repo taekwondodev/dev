@@ -6,6 +6,7 @@ import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
 import * as FileSystem from 'effect/FileSystem'
 import * as Queue from 'effect/Queue'
+import * as Result from 'effect/Result'
 import * as Schema from 'effect/Schema'
 import * as Scope from 'effect/Scope'
 import { spawn, type ChildProcess } from 'node:child_process'
@@ -13,6 +14,7 @@ import { closeSync, createWriteStream, openSync, type WriteStream } from 'node:f
 import { join } from 'node:path'
 import type { Writable } from 'node:stream'
 import { errorText } from '../../core/error-text.ts'
+import { TecaError } from '../../core/teca-client/helpers.ts'
 import {
   inspectFamily,
   processGate,
@@ -21,9 +23,8 @@ import {
   type ObservedProcess,
   type ProcessFamilyInspection,
 } from '../../core/process-family.ts'
-import { WorkspaceProcessSchema } from '../../workspace/domain.ts'
-import { isWithin } from '../../workspace/paths.ts'
-import { tecaFailureHint } from '../../workspace/index.ts'
+import { WorkspaceError, WorkspaceProcessSchema } from '../../workspace/domain.ts'
+import { prepareTecaExec, tecaFailureHint } from '../../workspace/index.ts'
 import {
   WorkError,
   type AttemptId,
@@ -85,6 +86,10 @@ export const detectListenBannerPort = (text: string): number | undefined => {
     return undefined
   return port
 }
+
+const isSandboxDisconnected = (cause: unknown): boolean =>
+  (cause instanceof TecaError && cause.disconnected) ||
+  (cause instanceof WorkError && cause.cause instanceof TecaError && cause.cause.disconnected)
 
 const attachChildListeners = (job: Job, spawned: ChildProcess): void => {
   spawned.once('exit', (code, signal) => {
@@ -402,6 +407,7 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
     job: Job,
     cause: unknown
   ): Effect.fn.Return<never, WorkFailure> {
+    let unrecordedLaunchReviewRequired = false
     if (!job.executionReleased) {
       const { gate } = job
       job.gate = undefined
@@ -417,24 +423,29 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
       if (job.sandboxCloseLogs !== undefined) {
         yield* job.sandboxCloseLogs.pipe(Effect.timeoutOption(Duration.millis(500)))
       }
-      if (job.sandboxAttachedWorktree !== undefined && ctx.sandbox !== undefined) {
-        const target = job.sandboxAttachedWorktree
-        job.sandboxAttachedWorktree = undefined
-        void ctx.sandbox.detachWorktree(target).catch(() => {})
-      }
-      yield* Effect.ignore(
+      const settleOutcome = yield* Effect.result(
         ctx.settleUnrecordedLaunch(
           job,
           `The launch failed before user code was released: ${errorText(cause)}`
         )
       )
+      if (
+        Result.isFailure(settleOutcome) &&
+        job.workspaceLaunch === 'identity-unrecorded' &&
+        settleOutcome.failure.cause instanceof WorkspaceError &&
+        settleOutcome.failure.cause.outcome === 'review-required'
+      ) {
+        unrecordedLaunchReviewRequired = true
+      }
     }
 
     const stopReason = launchCancelledReason(cause)
     if (stopReason === undefined)
       yield* ctx.commitBestEffort(job, () => applyProcessError(job.attempt, errorText(cause)))
     if (isAttemptActive(job.attempt)) {
-      if (job.kind === 'agent') {
+      if (unrecordedLaunchReviewRequired) {
+        yield* settlement.failObservation(job, cause)
+      } else if (job.kind === 'agent') {
         if (job.executionReleased) {
           yield* settlement
             .cancelJob(job, stopReason ?? 'launch failed')
@@ -528,7 +539,7 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
       record.id,
       Effect.void
     )
-    yield* ctx.reportWorkspace(job, { kind: 'started', inProcess: true })
+    yield* ctx.reportWorkspace(job, { kind: 'started', tracking: 'in-process' })
     job.workspaceLaunch = 'identity-recorded'
     yield* ctx.withPreparedPermit(
       owner.sessionId,
@@ -612,14 +623,12 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
       })
       const { sandbox } = ctx
       if (sandbox !== undefined) {
-        if (!isWithin(sandbox.primaryWorkspace, cwd)) {
-          const attachTarget = job.workspace?.cwd ?? cwd
-          yield* Effect.tryPromise({
-            try: () => sandbox.attachWorktree(attachTarget),
-            catch: cause => new WorkError({ message: errorText(cause), cause }),
-          })
-          job.sandboxAttachedWorktree = attachTarget
-        }
+        const controller = new AbortController()
+        job.sandboxAbort = controller
+        yield* Effect.tryPromise({
+          try: () => prepareTecaExec(sandbox, job.workspace?.checkout ?? cwd, controller.signal),
+          catch: cause => new WorkError({ message: errorText(cause), cause }),
+        }).pipe(Effect.onInterrupt(() => Effect.sync(() => controller.abort())))
         const openedLogs = yield* Effect.try({
           try: () =>
             openAgentLogStreams(
@@ -628,8 +637,6 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
             ),
           catch: cause => new WorkError({ message: errorText(cause), cause }),
         })
-        const controller = new AbortController()
-        job.sandboxAbort = controller
         job.sandboxCloseLogs = openedLogs.close
         yield* ctx.commit(job, () => applyStart(job.attempt))
         yield* ctx.withPreparedPermit(
@@ -640,7 +647,7 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
           record.id,
           Effect.void
         )
-        yield* ctx.reportWorkspace(job, { kind: 'started', inProcess: true })
+        yield* ctx.reportWorkspace(job, { kind: 'started', tracking: 'rpc' })
         job.workspaceLaunch = 'identity-recorded'
         const quietPrep =
           request.daemon === true
@@ -795,9 +802,17 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
                   Effect.sync(() => {
                     previewDisposed = true
                     clearFallbackTimers()
+                    const squashed = Cause.squash(cause)
+                    if (isSandboxDisconnected(squashed)) {
+                      Queue.offerUnsafe(job.events, {
+                        type: 'sandbox-disconnected',
+                        message: errorText(squashed),
+                      })
+                      return
+                    }
                     Queue.offerUnsafe(job.events, {
                       type: 'error',
-                      message: errorText(Cause.squash(cause)),
+                      message: errorText(squashed),
                     })
                     Queue.offerUnsafe(job.events, {
                       type: 'exit',
@@ -886,7 +901,7 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
       const processIdentity = yield* decodeWorkspaceProcess(root).pipe(Effect.mapError(toFailure))
       yield* ctx.reportWorkspace(job, { kind: 'spawned', process: processIdentity })
       job.workspaceLaunch = 'identity-recorded'
-      yield* ctx.reportWorkspace(job, { kind: 'started' })
+      yield* ctx.reportWorkspace(job, { kind: 'started', tracking: 'process' })
       const quietPrep =
         request.daemon === true
           ? undefined

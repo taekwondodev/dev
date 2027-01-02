@@ -113,11 +113,6 @@ export const makeJobSettlement = (
       yield* job.agent.closeLogs.pipe(Effect.timeoutOption(Duration.millis(500)))
     if (job.sandboxCloseLogs !== undefined)
       yield* job.sandboxCloseLogs.pipe(Effect.timeoutOption(Duration.millis(500)))
-    if (job.sandboxAttachedWorktree !== undefined && ctx.sandbox !== undefined) {
-      const target = job.sandboxAttachedWorktree
-      job.sandboxAttachedWorktree = undefined
-      void ctx.sandbox.detachWorktree(target).catch(() => {})
-    }
     yield* ctx.reportWorkspace(job, { kind: 'unknown', reason: errorText(cause) }).pipe(
       Effect.catch(error =>
         Effect.sync(() => {
@@ -160,11 +155,6 @@ export const makeJobSettlement = (
           yield* job.agent.closeLogs.pipe(Effect.timeoutOption(Duration.millis(500)))
         if (job.sandboxCloseLogs !== undefined)
           yield* job.sandboxCloseLogs.pipe(Effect.timeoutOption(Duration.millis(500)))
-        if (job.sandboxAttachedWorktree !== undefined && ctx.sandbox !== undefined) {
-          const target = job.sandboxAttachedWorktree
-          job.sandboxAttachedWorktree = undefined
-          void ctx.sandbox.detachWorktree(target).catch(() => {})
-        }
         let cleanupError: string | undefined
         const observation = yield* Effect.result(
           ctx.reportWorkspace(job, finalWorkspaceFact(job)).pipe(Effect.retry(transientRetry))
@@ -242,9 +232,14 @@ export const makeJobSettlement = (
       const finalSnapshot = yield* Effect.result(agent.tracker.snapshot)
       if (Result.isFailure(finalSnapshot)) {
         observationError = `${observationError ?? 'Cancellation requested'} process table unavailable during final cleanup: ${errorText(finalSnapshot.failure)}`
+      } else if (finalSnapshot.success.sandboxDisconnected === true) {
+        observationError = `${observationError ?? 'Cancellation requested'} sandbox disconnected during delegated agent run; cleanup not confirmed`
       } else if (finalSnapshot.success.identityReused) {
         observationError = pidReuseDuringCleanupText(observationError ?? 'Cancellation')
-      } else if (finalSnapshot.success.processes.length > 0) {
+      } else if (
+        finalSnapshot.success.processes.length > 0 ||
+        (finalSnapshot.success.sandboxActive ?? 0) > 0
+      ) {
         observationError = `${observationError ?? 'Cancellation requested'} but processes from this run remain`
       } else if (job.attempt.exited) {
         const finished = yield* Effect.result(finish(job))
@@ -534,11 +529,15 @@ export const makeJobSettlement = (
           agent.tracker.stopNew()
           yield* agent.tracker.awaitLaunches
           const snapped = yield* agent.tracker.snapshot
+          if (snapped.sandboxDisconnected === true)
+            return yield* new WorkError({
+              message: 'Sandbox disconnected during delegated agent run; cleanup not confirmed',
+            })
           if (snapped.identityReused)
             return yield* new WorkError({ message: 'PID reused; cleanup not confirmed' })
           const known = snapped.processes
           const observedChanged = updateProcesses(job.attempt, known)
-          if (known.length === 0) {
+          if (known.length === 0 && (snapped.sandboxActive ?? 0) === 0) {
             yield* agent.closeLogs.pipe(Effect.timeoutOption(Duration.millis(500)))
             yield* finish(job)
             return
@@ -581,6 +580,11 @@ export const makeJobSettlement = (
         Effect.gen(function* () {
           if (!job.attempt.exited) {
             const event = yield* Queue.take(job.events)
+            if (event.type === 'sandbox-disconnected') {
+              yield* ctx.commitBestEffort(job, () => applyProcessError(job.attempt, event.message))
+              yield* failObservation(job, new WorkError({ message: event.message }))
+              return
+            }
             if (event.type === 'error')
               yield* ctx.commitBestEffort(job, () => applyProcessError(job.attempt, event.message))
             else if (event.type === 'exit')
@@ -595,6 +599,11 @@ export const makeJobSettlement = (
           const pending = yield* Queue.poll(job.events)
           if (Option.isSome(pending)) {
             const event = pending.value
+            if (event.type === 'sandbox-disconnected') {
+              yield* ctx.commitBestEffort(job, () => applyProcessError(job.attempt, event.message))
+              yield* failObservation(job, new WorkError({ message: event.message }))
+              return
+            }
             if (event.type === 'error')
               yield* ctx.commitBestEffort(job, () => applyProcessError(job.attempt, event.message))
             return

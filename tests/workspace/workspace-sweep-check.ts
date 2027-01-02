@@ -86,7 +86,7 @@ try {
               kind: 'spawned',
               process: identity,
             })
-            await owner.owner.reportExecution(grant, { kind: 'started' })
+            await owner.owner.reportExecution(grant, { kind: 'started', tracking: 'process' })
           } finally {
             child.stdin.end('finish\n')
             await exited

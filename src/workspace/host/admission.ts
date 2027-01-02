@@ -10,6 +10,7 @@ import type {
   ToolCallEventResult,
   UserBashEventResult,
 } from '@earendil-works/pi-coding-agent'
+import { currentShellToolCallId } from '../../core/bash-tool.ts'
 import { errorText, hasErrorCode } from '../../core/error-text.ts'
 import {
   isIntegratedCodemode,
@@ -147,9 +148,12 @@ export const makePendingShellQueue = (state: HostState): PendingShellQueue => {
       entries.push(entry)
     },
     consume(attachment, cwd) {
+      const toolCallId = currentShellToolCallId()
+      if (toolCallId === undefined) return undefined
       const resolvedRaw = resolve(cwd)
       const rawIndex = entries.findIndex(
         entry =>
+          entry.toolCallId === toolCallId &&
           entry.attachment === attachment &&
           entry.rawCwd === entry.cwd &&
           entry.rawCwd === resolvedRaw
@@ -165,7 +169,10 @@ export const makePendingShellQueue = (state: HostState): PendingShellQueue => {
         return undefined
       }
       const index = entries.findIndex(
-        entry => entry.attachment === attachment && entry.cwd === resolvedCwd
+        entry =>
+          entry.toolCallId === toolCallId &&
+          entry.attachment === attachment &&
+          entry.cwd === resolvedCwd
       )
       if (index === -1) return undefined
       const [matched] = entries.splice(index, 1)
@@ -213,6 +220,13 @@ export const makeShellAuthorizer =
   (state: HostState, pendingShells: PendingShellQueue): Parameters<typeof makeWorkspaceShell>[0] =>
   (cwd, executionOf) =>
     Effect.suspend(() => {
+      if (state.isBlocked())
+        return Effect.fail(
+          new WorkspaceError({
+            outcome: 'blocked',
+            message: state.blockedNow('the command did not run'),
+          })
+        )
       const attachment = state.activeAttachment
       const preadmitted = pendingShells.consume(attachment, cwd)
       if (preadmitted !== undefined)

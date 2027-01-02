@@ -1297,7 +1297,7 @@ try {
         kind: 'spawned',
         process: { pid: 41002, parent: 40000, group: 41002, birth: 'fixture-birth-2' },
       })
-      await isolatedAttachment.reportExecution(controlled, { kind: 'started' })
+      await isolatedAttachment.reportExecution(controlled, { kind: 'started', tracking: 'process' })
       await expectWorkspaceError(
         isolatedAttachment.reportExecution(controlled, {
           kind: 'quiescent',
@@ -1340,7 +1340,10 @@ try {
         kind: 'spawned',
         process: { pid: 41003, parent: 40000, group: 41003, birth: 'fixture-birth-3' },
       })
-      await isolatedAttachment.reportExecution(uncertainAtClose, { kind: 'started' })
+      await isolatedAttachment.reportExecution(uncertainAtClose, {
+        kind: 'started',
+        tracking: 'process',
+      })
       await isolatedAttachment.close()
       const isolatedObservation = await isolatedRoot.inspect({ taskId: isolatedWrite.taskId })
       assert.equal(
@@ -1459,7 +1462,7 @@ try {
         kind: 'spawned',
         process: { pid: 41001, parent: 40000, group: 41001, birth: 'fixture-birth-1' },
       })
-      await first.reportExecution(executionGrant, { kind: 'started' })
+      await first.reportExecution(executionGrant, { kind: 'started', tracking: 'process' })
       await first.reportExecution(executionGrant, {
         kind: 'unknown',
         reason: 'observation-lost',
@@ -2307,7 +2310,7 @@ try {
         const existingTaskId = a5.binding.taskId
         assert.ok(existingTaskId !== undefined)
         await a5.reportExecution(liveWrite, { kind: 'launch-intent', execution: liveExecution })
-        await a5.reportExecution(liveWrite, { kind: 'started', inProcess: true })
+        await a5.reportExecution(liveWrite, { kind: 'started', tracking: 'in-process' })
         await expectWorkspaceError(a5.isolate(), 'blocked')
         await a5.reportExecution(liveWrite, {
           kind: 'quiescent',
@@ -2416,6 +2419,60 @@ try {
       }
     }
   )
+
+  await claim('started requires explicit tracking matching the prior execution stage', async () => {
+    const trackingRepo = join(sandbox, 'tracking-repo')
+    initRepository(trackingRepo, 'tracked.txt', 'tracked\n')
+    const trackingLifecycle = await openLifecycle({ root: join(sandbox, 'tracking-authority') })
+    try {
+      const attachment = await trackingLifecycle.attach({
+        conversation: conversation('tracking-conv'),
+        cwd: trackingRepo,
+      })
+      const execA = { ...execution, attemptId: 'tracking-a' }
+      const grantA = ready(await attachment.authorize({ kind: 'write', execution: execA }))
+      await attachment.reportExecution(grantA, { kind: 'launch-intent', execution: execA })
+      await assert.rejects(
+        attachment.reportExecution(grantA, { kind: 'started', tracking: 'process' }),
+        error =>
+          error instanceof WorkspaceError &&
+          error.outcome === 'review-required' &&
+          /Dev must verify the process before letting code run/.test(error.message)
+      )
+      await assert.rejects(
+        attachment.reportExecution(grantA, {
+          kind: 'started',
+        } as unknown as WorkspaceExecutionFact),
+        error =>
+          error instanceof WorkspaceError &&
+          error.outcome === 'invalid' &&
+          /tracking/.test(error.message)
+      )
+      await attachment.reportExecution(grantA, { kind: 'started', tracking: 'rpc' })
+      await attachment.reportExecution(grantA, {
+        kind: 'quiescent',
+        reason: 'rpc finished',
+        observedEmpty: true,
+      })
+
+      const execB = { ...execution, attemptId: 'tracking-b' }
+      const grantB = ready(await attachment.authorize({ kind: 'write', execution: execB }))
+      await attachment.reportExecution(grantB, { kind: 'launch-intent', execution: execB })
+      await attachment.reportExecution(grantB, {
+        kind: 'spawned',
+        process: { pid: 41099, parent: 40000, group: 41099, birth: 'tracking-birth' },
+      })
+      await attachment.reportExecution(grantB, { kind: 'started', tracking: 'process' })
+      await attachment.reportExecution(grantB, {
+        kind: 'quiescent',
+        reason: 'process finished',
+        observedEmpty: true,
+      })
+      await attachment.close()
+    } finally {
+      await trackingLifecycle.close()
+    }
+  })
 
   console.log(
     JSON.stringify(
