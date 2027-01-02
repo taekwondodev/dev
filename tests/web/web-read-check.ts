@@ -57,6 +57,8 @@ interface Seen {
 const seen: Seen[] = []
 const wsUpgrades: string[] = []
 const hanging: ServerResponse[] = []
+const heldAbortResponses: ServerResponse[] = []
+let onHoldAbort: (() => void) | undefined
 let inFlight = 0
 let maxInFlight = 0
 const LONG = Array.from(
@@ -316,6 +318,10 @@ window.addEventListener('load', () => {
       )
     case '/hang.js':
       hanging.push(response)
+      return
+    case '/hold-for-abort':
+      heldAbortResponses.push(response)
+      onHoldAbort?.()
       return
     case '/slow-app.html':
       setTimeout(
@@ -1251,17 +1257,37 @@ try {
       )
 
       const abortController = new AbortController()
-      setTimeout(() => abortController.abort(), 30)
-      const aborted = await Effect.runPromiseExit(
+      const holdArrived = Deferred.makeUnsafe<void>()
+      onHoldAbort = () => Deferred.doneUnsafe(holdArrived, Exit.void)
+      const abortedPromise = Effect.runPromiseExit(
         performPinnedRequest(
-          new URL(`http://pinned.unresolvable.invalid:${port}/slow-doc.md`),
+          new URL(`http://pinned.unresolvable.invalid:${port}/hold-for-abort`),
           loopback,
           16 * 1024,
           abortController.signal
         )
       )
+      await Effect.runPromise(Deferred.await(holdArrived))
+      onHoldAbort = undefined
+      abortController.abort()
+      const aborted = await abortedPromise
+      for (const response of heldAbortResponses.splice(0)) response.end('')
       assert.ok(Exit.isFailure(aborted))
       assert.match(String(Cause.squash(aborted.cause)), /cancelled/)
+
+      const timedOut = await Effect.runPromiseExit(
+        fetchPublic(`${origin}/hold-for-abort`, {
+          fetch: fixtureFetch,
+          limits: {
+            maxBytes: 16 * 1024,
+            maxRedirects: 1,
+            timeout: Duration.millis(120),
+          },
+        })
+      )
+      for (const response of heldAbortResponses.splice(0)) response.end('')
+      assert.ok(Exit.isFailure(timedOut))
+      assert.match(String(Cause.squash(timedOut.cause)), /was not read within/)
 
       const redirectSockets: unknown[] = []
       const redirectServer = createServer((request, response) => {
@@ -1676,15 +1702,23 @@ try {
           })
           socket.once('error', reject)
         })
-      const sendHttpProxy = (proxyPort: number, targetUrl: string): Promise<number> =>
+      const sendHttpProxy = (
+        proxyPort: number,
+        targetUrl: string,
+        extraHeaders: Record<string, string> = {}
+      ): Promise<number> =>
         new Promise((resolve, reject) => {
+          let hostHeader = 'invalid.example'
+          try {
+            hostHeader = new URL(targetUrl).host || hostHeader
+          } catch {}
           const req = http.request(
             {
               host: '127.0.0.1',
               port: proxyPort,
               method: 'GET',
               path: targetUrl,
-              headers: { host: new URL(targetUrl).host },
+              headers: { host: hostHeader, ...extraHeaders },
             },
             res => {
               res.resume()
@@ -1693,6 +1727,39 @@ try {
           )
           req.once('error', reject)
           req.end()
+        })
+      const sendConnectTunnel = (
+        proxyPort: number,
+        target: string,
+        innerPath: string
+      ): Promise<{ readonly handshake: string; readonly tunneled: string }> =>
+        new Promise((resolve, reject) => {
+          const socket = net.connect(proxyPort, '127.0.0.1', () => {
+            socket.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n\r\n`)
+          })
+          let handshake = ''
+          let tunneled = ''
+          let established = false
+          socket.on('data', chunk => {
+            const text = chunk.toString('utf8')
+            if (established) {
+              tunneled += text
+            } else {
+              handshake += text
+              const sep = handshake.indexOf('\r\n\r\n')
+              if (sep !== -1) {
+                established = true
+                const trailing = handshake.slice(sep + 4)
+                handshake = handshake.slice(0, sep + 4)
+                if (trailing.length > 0) tunneled += trailing
+                socket.write(
+                  `GET ${innerPath} HTTP/1.1\r\nHost: ${target}\r\nConnection: close\r\n\r\n`
+                )
+              }
+            }
+          })
+          socket.once('end', () => resolve({ handshake, tunneled }))
+          socket.once('error', reject)
         })
 
       await Effect.runPromise(
@@ -1706,6 +1773,9 @@ try {
               '169.254.169.254:80',
               '10.0.0.1:443',
               'private-dns.example.invalid:443',
+              'ok.fixture.invalid:80/path',
+              'user@ok.fixture.invalid:443',
+              'ok.fixture.invalid:99999',
             ]) {
               const reply = yield* Effect.promise(() => sendConnect(proxy.port, blocked))
               assert.match(
@@ -1714,10 +1784,14 @@ try {
                 `expected 403 for CONNECT ${blocked}, got ${reply}`
               )
             }
-            const httpBlocked = yield* Effect.promise(() =>
-              sendHttpProxy(proxy.port, 'http://169.254.169.254/latest/meta-data/')
-            )
-            assert.equal(httpBlocked, 403)
+            for (const blockedUrl of [
+              'http://169.254.169.254/latest/meta-data/',
+              'https://ok.fixture.invalid/doc.md',
+              'file:///etc/passwd',
+            ]) {
+              const httpBlocked = yield* Effect.promise(() => sendHttpProxy(proxy.port, blockedUrl))
+              assert.equal(httpBlocked, 403, `expected 403 for plain proxy ${blockedUrl}`)
+            }
           })
         )
       )
@@ -1729,10 +1803,27 @@ try {
               resolveAddress: async host =>
                 host === 'ok.fixture.invalid' ? [{ address: '127.0.0.1', family: 4 }] : [],
             })
+            const beforeSeen = seen.length
             const status = yield* Effect.promise(() =>
-              sendHttpProxy(proxy.port, `http://ok.fixture.invalid:${port}/doc.md`)
+              sendHttpProxy(proxy.port, `http://ok.fixture.invalid:${port}/doc.md`, {
+                'Proxy-Authorization': 'Basic c2VjcmV0',
+                'Proxy-Connection': 'keep-alive',
+                'X-Custom-Header': 'kept',
+              })
             )
             assert.equal(status, 200)
+            const forwarded = seen.slice(beforeSeen).find(item => item.url === '/doc.md')
+            assert.ok(forwarded !== undefined)
+            assert.equal(forwarded.headers['x-custom-header'], 'kept')
+            assert.equal(forwarded.headers['proxy-authorization'], undefined)
+            assert.equal(forwarded.headers['proxy-connection'], undefined)
+
+            const tunnel = yield* Effect.promise(() =>
+              sendConnectTunnel(proxy.port, `ok.fixture.invalid:${port}`, '/doc.md')
+            )
+            assert.match(tunnel.handshake, /^HTTP\/1\.1 200 Connection Established\r\n\r\n$/)
+            assert.match(tunnel.tunneled, /^HTTP\/1\.1 200 OK\r\n/)
+            assert.match(tunnel.tunneled, /# Fixture Guide/)
           })
         )
       )
@@ -1999,23 +2090,46 @@ try {
         'aborting a browser read during the launch or during the render cancels that render promptly and leaves the shared browser usable',
         async () => {
           const cancelled = await openReader()
-          const abortAfter = async (ms: number) => {
-            const controller = new AbortController()
-            setTimeout(() => controller.abort(), ms)
-            const started = Date.now()
-            const failure = failureOf(
-              await read(cancelled, { url: `${origin}/hanging.html` }, controller.signal)
-            )
-            assert.match(failure, /cancelled/)
-            assert.ok(
-              Date.now() - started < 5000,
-              'the cancelled read returned before the render timeout'
-            )
-            for (const response of hanging.splice(0)) response.end('')
-          }
-          await abortAfter(40)
+          const launchController = new AbortController()
+          const launchStarted = Date.now()
+          const launchPending = read(
+            cancelled,
+            { url: `${origin}/hanging.html` },
+            launchController.signal
+          )
+          queueMicrotask(() => launchController.abort())
+          const launchFailure = failureOf(await launchPending)
+          assert.match(launchFailure, /cancelled/)
+          assert.ok(
+            Date.now() - launchStarted < 5000,
+            'the launch-aborted read returned before the render timeout'
+          )
+          for (const response of hanging.splice(0)) response.end('')
+
           documentOf(await read(cancelled, { url: `${origin}/js.html` }))
-          await abortAfter(500)
+
+          const renderController = new AbortController()
+          const renderStarted = Date.now()
+          const renderPending = read(
+            cancelled,
+            { url: `${origin}/hanging.html` },
+            renderController.signal
+          )
+          await waitUntil(
+            'Chrome to request /hang.js before aborting render',
+            () => hanging.length,
+            count => count > 0,
+            { attempts: 200, intervalMs: 25 }
+          )
+          renderController.abort()
+          const renderFailure = failureOf(await renderPending)
+          assert.match(renderFailure, /cancelled/)
+          assert.ok(
+            Date.now() - renderStarted < 5000,
+            'the render-aborted read returned before the render timeout'
+          )
+          for (const response of hanging.splice(0)) response.end('')
+
           const slice = documentOf(await read(cancelled, { url: `${origin}/js.html` }))
           assert.match(slice.text, /Rendered Heading/)
           await Effect.runPromise(cancelled.endSession('abort test'))
@@ -2099,7 +2213,12 @@ try {
   }
 } finally {
   await Effect.runPromise(Scope.close(readerScope, Exit.void))
-  server.close()
+  for (const response of hanging.splice(0)) response.end('')
+  for (const response of heldAbortResponses.splice(0)) response.end('')
+  server.closeAllConnections?.()
+  await new Promise<void>(resolve => {
+    server.close(() => resolve())
+  })
   rmSync(fixture, { recursive: true, force: true })
 }
 

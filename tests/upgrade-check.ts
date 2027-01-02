@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
 import {
   cpSync,
   existsSync,
@@ -33,6 +34,7 @@ import { WorkspaceAuthority, registerWorkspace } from '../src/workspace/authorit
 import { canonicalGitWorkspace } from '../src/workspace/git.ts'
 import { inspectWorkspaces } from '../src/workspace/inspect.ts'
 import { openLifecycle } from './workspace/workspace-test-lifecycle.ts'
+import { within } from './wait.ts'
 
 const source = fileURLToPath(new URL('../', import.meta.url))
 const sandbox = realpathSync(mkdtempSync(join(tmpdir(), 'dev-upgrade-check-')))
@@ -1212,7 +1214,16 @@ globalThis.fetch = async (input, init) => {
   await revisionWork
   if (persistentMaintain !== undefined) {
     if (persistentMaintain.connected) persistentMaintain.disconnect()
-    persistentMaintain.kill('SIGTERM')
+    if (persistentMaintain.exitCode === null) {
+      const exited = once(persistentMaintain, 'exit')
+      persistentMaintain.kill('SIGTERM')
+      try {
+        await within(exited, 3_000, 'persistentMaintain to exit on SIGTERM')
+      } catch {
+        persistentMaintain.kill('SIGKILL')
+        await within(exited, 2_000, 'persistentMaintain to exit on SIGKILL').catch(() => undefined)
+      }
+    }
   }
   authority.close()
   rmSync(sandbox, { recursive: true, force: true })

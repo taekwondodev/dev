@@ -25,6 +25,9 @@ import {
 } from '../src/workspace/runtime-coordination.ts'
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'dev-cleanup-process-')))
+let maintenance: ReturnType<typeof spawn> | undefined
+let stoppedPid: number | undefined
+let gracefulPid: number | undefined
 try {
   const home = join(root, 'home')
   const installation = join(root, 'installation')
@@ -63,7 +66,7 @@ try {
   }
   const retried = run()
   assert.equal(retried.signal, null, retried.stderr)
-  assert.notEqual(retried.status, null, retried.stderr)
+  assert.equal(retried.status, 0, retried.stderr)
   assert.equal(existsSync(oldest), false)
   const coordinationRoot = join(installation, '.dev', 'coordination')
   const locks = join(coordinationRoot, 'conversations')
@@ -86,7 +89,8 @@ try {
       mkdirSync(interrupted)
       writeFileSync(join(interrupted, 'left.sqlite'), '')
       mkdirSync(unrecognized)
-      run()
+      const heldRun = run()
+      assert.equal(heldRun.status, 0, heldRun.stderr)
       assert.equal(existsSync(interrupted), false, 'an interrupted purge is finished')
       assert.deepEqual(
         readdirSync(locks).toSorted(),
@@ -105,7 +109,7 @@ try {
   )
   await Effect.runPromise(Effect.scoped(claim('held')))
   const waiting = join(root, 'runtime-waiting')
-  const maintenance = spawn(
+  const spawnedMaintenance = spawn(
     process.execPath,
     [
       '--input-type=module',
@@ -131,10 +135,12 @@ try {
     ],
     { stdio: ['ignore', 'pipe', 'inherit'] }
   )
-  await once(maintenance.stdout, 'data')
+  maintenance = spawnedMaintenance
+  await once(spawnedMaintenance.stdout, 'data')
   writeFileSync(waiting, '')
   await Effect.runPromise(Effect.scoped(acquireRuntime(home, coordination)))
-  await once(maintenance, 'exit')
+  await once(spawnedMaintenance, 'exit')
+  maintenance = undefined
   const marker = join(root, 'cleaner-pid.json')
   const parent = spawnSync(
     process.execPath,
@@ -172,6 +178,7 @@ try {
   )
   assert.equal(parent.status, 0, parent.stderr)
   const pid = JSON.parse(readFileSync(marker, 'utf8')) as number
+  stoppedPid = pid
   process.kill(pid, 0)
   process.kill(pid, 'SIGCONT')
   await waitUntil(
@@ -188,6 +195,7 @@ try {
     exited => exited,
     { attempts: 800, intervalMs: 25 }
   )
+  stoppedPid = undefined
   const gracefulMarker = join(root, 'graceful-pid.json')
   const gracefulParent = spawnSync(
     process.execPath,
@@ -216,12 +224,12 @@ try {
     { encoding: 'utf8', timeout: 10000 }
   )
   assert.equal(gracefulParent.status, 0, gracefulParent.stderr)
-  const gracefulPid = JSON.parse(readFileSync(gracefulMarker, 'utf8')) as number
+  gracefulPid = JSON.parse(readFileSync(gracefulMarker, 'utf8')) as number
   await waitUntil(
     'the graceful-exit cleanup process to exit',
     () => {
       try {
-        process.kill(gracefulPid, 0)
+        process.kill(gracefulPid!, 0)
         return false
       } catch (error) {
         assert.match(String(error), /ESRCH/)
@@ -231,10 +239,23 @@ try {
     exited => exited,
     { attempts: 800, intervalMs: 25 }
   )
-  assert.equal(parent.status, 0, parent.stderr)
+  gracefulPid = undefined
   console.log(
     'cleanup process: maintenance/singleton contention, retry, conversation lock purge only without runtimes, a runtime outwaiting a momentary exclusive hold and natural parent exit with cleanup stopped passed'
   )
 } finally {
+  if (maintenance !== undefined && maintenance.exitCode === null) {
+    try {
+      maintenance.kill('SIGKILL')
+    } catch {}
+  }
+  for (const pid of [stoppedPid, gracefulPid]) {
+    if (pid === undefined) continue
+    for (const signal of ['SIGCONT', 'SIGKILL'] as const) {
+      try {
+        process.kill(pid, signal)
+      } catch {}
+    }
+  }
   rmSync(root, { recursive: true, force: true })
 }

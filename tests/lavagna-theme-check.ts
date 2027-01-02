@@ -2,11 +2,12 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import { runInNewContext } from 'node:vm'
 import {
   DEFAULT_REX_THEME,
-  contrastRatio,
   deriveLavagnaTokens,
   type LavagnaTokenName,
+  type LavagnaTokens,
   type RexTheme,
 } from '../src/lavagna/theme.ts'
 
@@ -152,14 +153,86 @@ const CONTRAST_PAIRS: readonly (readonly [LavagnaTokenName, LavagnaTokenName])[]
   ['--toast-action', '--toast-bg'],
 ]
 
+const wcagChannel = (byte: number): number => {
+  const s = byte / 255
+  return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4
+}
+
+const wcagLuminance = (hex: string): number => {
+  const match = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(hex)
+  assert.ok(match !== null, `expected #rrggbb hex color, got ${hex}`)
+  const r = Number.parseInt(match[1]!, 16)
+  const g = Number.parseInt(match[2]!, 16)
+  const b = Number.parseInt(match[3]!, 16)
+  return 0.2126 * wcagChannel(r) + 0.7152 * wcagChannel(g) + 0.0722 * wcagChannel(b)
+}
+
+const wcagContrastRatio = (fg: string, bg: string): number => {
+  const l1 = wcagLuminance(fg)
+  const l2 = wcagLuminance(bg)
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)
+}
+
+assert.ok(Math.abs(wcagContrastRatio('#000000', '#ffffff') - 21) < 1e-6)
+assert.ok(wcagContrastRatio('#767676', '#ffffff') >= 4.5)
+assert.ok(wcagContrastRatio('#777777', '#ffffff') < 4.5)
+
+const htmlPath = fileURLToPath(new URL('../src/lavagna/assets/workbench.html', import.meta.url))
+const jsPath = fileURLToPath(new URL('../src/lavagna/assets/workbench.js', import.meta.url))
+const html = readFileSync(htmlPath, 'utf8')
+const js = readFileSync(jsPath, 'utf8')
+
+const themeStart = js.indexOf('  const DEFAULT_REX_THEME = {')
+const themeEnd = js.indexOf('  function initTheme() {', themeStart)
+assert.ok(
+  themeStart !== -1 && themeEnd > themeStart,
+  'workbench.js must define DEFAULT_REX_THEME through resolveRexTheme'
+)
+const workbenchThemeSnippet = js.slice(themeStart, themeEnd)
+
+const loadWorkbenchTheme = (injected?: unknown, cssVars: Readonly<Record<string, string>> = {}) => {
+  const ctx = runInNewContext(
+    `${workbenchThemeSnippet}\n;({ DEFAULT_REX_THEME, deriveLavagnaTokens, resolveRexTheme })`,
+    {
+      window: { __lavagnaRexTheme: injected },
+      document: { documentElement: {} },
+      getComputedStyle: () => ({
+        getPropertyValue: (name: string) => cssVars[name] ?? '',
+      }),
+    }
+  ) as {
+    readonly DEFAULT_REX_THEME: RexTheme
+    readonly deriveLavagnaTokens: (theme: RexTheme) => LavagnaTokens
+    readonly resolveRexTheme: () => RexTheme
+  }
+  return {
+    DEFAULT_REX_THEME: structuredClone(ctx.DEFAULT_REX_THEME),
+    deriveLavagnaTokens: (theme: RexTheme) => structuredClone(ctx.deriveLavagnaTokens(theme)),
+    resolveRexTheme: () => structuredClone(ctx.resolveRexTheme()),
+  }
+}
+
+const wbTheme = loadWorkbenchTheme()
+assert.deepEqual(
+  wbTheme.DEFAULT_REX_THEME,
+  DEFAULT_REX_THEME,
+  'workbench.js DEFAULT_REX_THEME must match src/lavagna/theme.ts'
+)
+
 const verifyTheme = (name: string, theme: RexTheme): number => {
-  const tokens = deriveLavagnaTokens(theme)
+  const tokens = wbTheme.deriveLavagnaTokens(theme)
+  const tsTokens = deriveLavagnaTokens(theme)
+  assert.deepEqual(
+    tokens,
+    tsTokens,
+    `${name}: workbench.js deriveLavagnaTokens must match src/lavagna/theme.ts`
+  )
   assert.equal(tokens['--bg'], theme.bg.toLowerCase(), `${name}: --bg must match theme.bg 1:1`)
   let worst = Number.POSITIVE_INFINITY
   for (const [fgName, bgName] of CONTRAST_PAIRS) {
     const fg = tokens[fgName]
     const bg = tokens[bgName]
-    const ratio = contrastRatio(fg, bg)
+    const ratio = wcagContrastRatio(fg, bg)
     if (ratio < worst) worst = ratio
     assert.ok(
       ratio >= 4.5,
@@ -176,10 +249,39 @@ for (const [name, theme] of REX_THEMES) {
   summary.push(`${name}: min=${worst.toFixed(2)}:1`)
 }
 
-const htmlPath = fileURLToPath(new URL('../src/lavagna/assets/workbench.html', import.meta.url))
-const jsPath = fileURLToPath(new URL('../src/lavagna/assets/workbench.js', import.meta.url))
-const html = readFileSync(htmlPath, 'utf8')
-const js = readFileSync(jsPath, 'utf8')
+assert.deepEqual(
+  loadWorkbenchTheme({
+    bg: '#FFFFFF',
+    fg: '#111111',
+    ansi: { red: '#cf222e' },
+  }).resolveRexTheme(),
+  {
+    bg: '#ffffff',
+    fg: '#111111',
+    isDark: false,
+    ansi: { ...DEFAULT_REX_THEME.ansi, red: '#cf222e' },
+  },
+  'resolveRexTheme normalizes injected window.__lavagnaRexTheme and infers isDark'
+)
+assert.deepEqual(
+  loadWorkbenchTheme(undefined, {
+    '--rex-bg': '#fdf6e3',
+    '--rex-fg': '#657b83',
+    '--rex-cyan': '#2aa198',
+  }).resolveRexTheme(),
+  {
+    bg: '#fdf6e3',
+    fg: '#657b83',
+    isDark: false,
+    ansi: { ...DEFAULT_REX_THEME.ansi, cyan: '#2aa198' },
+  },
+  'resolveRexTheme falls back to --rex-* CSS variables when __lavagnaRexTheme is absent'
+)
+assert.deepEqual(
+  loadWorkbenchTheme({ bg: 'not-a-color', fg: '#fff' }).resolveRexTheme(),
+  DEFAULT_REX_THEME,
+  'resolveRexTheme falls back to DEFAULT_REX_THEME on invalid injected values'
+)
 
 assert.ok(!html.includes('theme-toggle'), 'workbench.html must not contain #theme-toggle')
 assert.ok(

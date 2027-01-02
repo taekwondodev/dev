@@ -350,5 +350,13 @@ try {
 
   console.log(JSON.stringify({ result: 'passed', checks: passed }, null, 2))
 } finally {
-  for (const child of children) child.kill('SIGKILL')
+  for (const child of children) {
+    if (child.pid !== undefined) {
+      try {
+        process.kill(-child.pid, 'SIGKILL')
+        continue
+      } catch {}
+    }
+    child.kill('SIGKILL')
+  }
 }

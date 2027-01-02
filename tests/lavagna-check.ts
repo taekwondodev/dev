@@ -4,13 +4,15 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
+import { request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { runInNewContext } from 'node:vm'
 import { renderDiagramSvg } from '../src/lavagna/diagram.ts'
 import { highlightBlock } from '../src/lavagna/highlight.ts'
@@ -21,6 +23,25 @@ const PNG_BYTES = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
   'base64'
 )
+
+const httpStatusWithHost = (port: number, path: string, hostHeader: string): Promise<number> =>
+  new Promise((resolveStatus, rejectStatus) => {
+    const req = httpRequest(
+      {
+        host: '127.0.0.1',
+        port,
+        path,
+        method: 'GET',
+        headers: { Host: hostHeader },
+      },
+      res => {
+        res.resume()
+        res.once('end', () => resolveStatus(res.statusCode ?? 0))
+      }
+    )
+    req.once('error', rejectStatus)
+    req.end()
+  })
 
 const runGit = (cwd: string, args: readonly string[]): void => {
   const res = spawnSync('git', [...args], {
@@ -497,10 +518,104 @@ const run = async (): Promise<void> => {
     assert.ok(wtBundle.payload.diff?.files.some(f => f.path === 'wt-b.ts'))
     runGit(repo, ['worktree', 'remove', '--force', wtBase])
 
+    assert.throws(
+      () => loadLavagnaBundle({ mode: 'review', cwd: repo, base: '--exec=evil' }),
+      /invalid git ref/i
+    )
+
+    const diffRepo = join(root, 'diff-repo')
+    mkdirSync(diffRepo, { recursive: true })
+    runGit(diffRepo, ['init', '-b', 'main'])
+    writeFileSync(
+      join(diffRepo, 'old.ts'),
+      'export const alpha = 1\nexport const beta = 2\nexport const gamma = 3\n'
+    )
+    writeFileSync(join(diffRepo, 'gone.ts'), 'export const gone = true\n')
+    writeFileSync(join(diffRepo, 'bin.dat'), Buffer.from([0x00, 0x01, 0x02, 0x03]))
+    runGit(diffRepo, ['add', '-A'])
+    runGit(diffRepo, ['commit', '-m', 'init'])
+    runGit(diffRepo, ['mv', 'old.ts', 'renamed.ts'])
+    runGit(diffRepo, ['rm', 'gone.ts'])
+    writeFileSync(join(diffRepo, 'bin.dat'), Buffer.from([0x00, 0x04, 0x05, 0x06]))
+    runGit(diffRepo, ['add', '-A'])
+    const diffKindsBundle = loadLavagnaBundle({ mode: 'review', cwd: diffRepo })
+    const diffFiles = diffKindsBundle.payload.diff?.files ?? []
+    const renamedFile = diffFiles.find(f => f.path === 'renamed.ts')
+    assert.ok(renamedFile !== undefined, 'expected renamed.ts in diff')
+    assert.equal(renamedFile.status, 'R')
+    assert.equal(renamedFile.oldPath, 'old.ts')
+    const deletedFile = diffFiles.find(f => f.path === 'gone.ts')
+    assert.ok(deletedFile !== undefined, 'expected gone.ts in diff')
+    assert.equal(deletedFile.status, 'D')
+    const binaryFile = diffFiles.find(f => f.path === 'bin.dat')
+    assert.ok(binaryFile !== undefined, 'expected bin.dat in diff')
+    assert.equal(binaryFile.binary, true)
+
+    const htmlBundleDir = join(fix, 'html-bundle')
+    mkdirSync(join(htmlBundleDir, 'assets'), { recursive: true })
+    writeFileSync(
+      join(htmlBundleDir, 'index.html'),
+      '<!doctype html><html><body><script src="assets/app.js"></script></body></html>'
+    )
+    writeFileSync(join(htmlBundleDir, 'assets', 'app.js'), 'window.LAVAGNA_BUNDLE_OK = true;\n')
+    const htmlDirBundle = loadLavagnaBundle({ mode: 'view', cwd: repo, targets: [htmlBundleDir] })
+    const htmlDirVisual = htmlDirBundle.payload.visuals?.[0]
+    assert.ok(htmlDirVisual?.frameUrl !== undefined)
+    const htmlDirFrame = [...htmlDirBundle.frames.values()][0]
+    assert.ok(htmlDirFrame !== undefined)
+    assert.ok(htmlDirFrame.files.has('index.html'))
+    assert.ok(htmlDirFrame.files.has('assets/app.js'))
+
+    const htmlBundleSrv = await startLavagnaServer(htmlDirBundle)
+    try {
+      const { origin: bundleOrigin } = new URL(htmlBundleSrv.url)
+      const bundleIndexRes = await fetch(`${bundleOrigin}${htmlDirVisual.frameUrl}`)
+      assert.equal(bundleIndexRes.status, 200)
+      assert.ok(
+        (bundleIndexRes.headers.get('content-security-policy') ?? '').includes(
+          'sandbox allow-scripts'
+        )
+      )
+      const bundleJsRes = await fetch(`${bundleOrigin}/f/${htmlDirFrame.key}/assets/app.js`)
+      assert.equal(bundleJsRes.status, 200)
+      assert.ok(
+        (bundleJsRes.headers.get('content-security-policy') ?? '').includes("connect-src 'none'")
+      )
+      assert.ok((await bundleJsRes.text()).includes('LAVAGNA_BUNDLE_OK'))
+      const bundleTravRes = await fetch(
+        `${bundleOrigin}/f/${htmlDirFrame.key}/..%2f..%2fpackage.json`
+      )
+      assert.equal(bundleTravRes.status, 404)
+    } finally {
+      await htmlBundleSrv.close()
+    }
+
+    const symlinkBundleDir = join(fix, 'symlink-bundle')
+    mkdirSync(symlinkBundleDir, { recursive: true })
+    writeFileSync(join(symlinkBundleDir, 'index.html'), '<!doctype html><html></html>')
+    symlinkSync(join(htmlBundleDir, 'assets', 'app.js'), join(symlinkBundleDir, 'escape.js'))
+    assert.throws(
+      () => loadLavagnaBundle({ mode: 'view', cwd: repo, targets: [symlinkBundleDir] }),
+      /symlink/i
+    )
+
     const cropRoot = join(root, 'nested', 'missing', 'session-crops')
     const srv = await startLavagnaServer(mixed, { cropRootDir: cropRoot })
     try {
-      const { origin } = new URL(srv.url)
+      const parsedSrvUrl = new URL(srv.url)
+      const { origin } = parsedSrvUrl
+      const srvPort = Number(parsedSrvUrl.port)
+
+      const wrongHostStatus = await httpStatusWithHost(
+        srvPort,
+        parsedSrvUrl.pathname,
+        'evil.example:80'
+      )
+      assert.equal(wrongHostStatus, 403)
+      const wrongCapRes = await fetch(`${origin}/s/${'0'.repeat(64)}/`)
+      assert.equal(wrongCapRes.status, 403)
+      const nonSessionRes = await fetch(`${origin}/other`)
+      assert.equal(nonSessionRes.status, 403)
 
       const shellRes = await fetch(srv.url)
       assert.equal(shellRes.status, 200)
@@ -556,6 +671,72 @@ const run = async (): Promise<void> => {
       })
       assert.equal(badToken.status, 403)
 
+      const badCropType = await fetch(`${srv.url}crop`, {
+        method: 'POST',
+        headers: {
+          Origin: origin,
+          'Lavagna-Token': srv.token,
+          'Content-Type': 'text/plain',
+        },
+        body: PNG_BYTES,
+      })
+      assert.equal(badCropType.status, 415)
+
+      const forgedCropRes = await fetch(`${srv.url}crop`, {
+        method: 'POST',
+        headers: {
+          Origin: origin,
+          'Lavagna-Token': srv.token,
+          'Content-Type': 'image/png',
+        },
+        body: Buffer.from('not-a-png-header'),
+      })
+      assert.equal(forgedCropRes.status, 415)
+
+      const badSubmitType = await fetch(`${srv.url}submit`, {
+        method: 'POST',
+        headers: {
+          Origin: origin,
+          'Lavagna-Token': srv.token,
+          'Content-Type': 'text/plain',
+        },
+        body: JSON.stringify({ verdict: 'approve' }),
+      })
+      assert.equal(badSubmitType.status, 415)
+
+      const malformedSubmit = await fetch(`${srv.url}submit`, {
+        method: 'POST',
+        headers: {
+          Origin: origin,
+          'Lavagna-Token': srv.token,
+          'Content-Type': 'application/json',
+        },
+        body: '{not-json',
+      })
+      assert.equal(malformedSubmit.status, 400)
+
+      const unknownKeySubmit = await fetch(`${srv.url}submit`, {
+        method: 'POST',
+        headers: {
+          Origin: origin,
+          'Lavagna-Token': srv.token,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ verdict: 'approve', unexpected: true }),
+      })
+      assert.equal(unknownKeySubmit.status, 400)
+
+      const badVerdictSubmit = await fetch(`${srv.url}submit`, {
+        method: 'POST',
+        headers: {
+          Origin: origin,
+          'Lavagna-Token': srv.token,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ verdict: 'shipit' }),
+      })
+      assert.equal(badVerdictSubmit.status, 400)
+
       const cropRes = await fetch(`${srv.url}crop`, {
         method: 'POST',
         headers: {
@@ -567,6 +748,18 @@ const run = async (): Promise<void> => {
       })
       assert.equal(cropRes.status, 201)
       const cropBody = (await cropRes.json()) as { readonly id: string }
+
+      const unusedCropRes = await fetch(`${srv.url}crop`, {
+        method: 'POST',
+        headers: {
+          Origin: origin,
+          'Lavagna-Token': srv.token,
+          'Content-Type': 'image/png',
+        },
+        body: PNG_BYTES,
+      })
+      assert.equal(unusedCropRes.status, 201)
+      const unusedCropBody = (await unusedCropRes.json()) as { readonly id: string }
 
       const waitPromise = srv.waitResult()
       const submitRes = await fetch(`${srv.url}submit`, {
@@ -596,6 +789,42 @@ const run = async (): Promise<void> => {
       assert.equal(result.choices?.renderer, 'b2')
       const cropPath = result.visual?.[0]?.crop
       assert.ok(cropPath !== undefined && cropPath.startsWith(cropRoot) && existsSync(cropPath))
+      assert.equal(
+        existsSync(join(dirname(cropPath), `${unusedCropBody.id}.png`)),
+        false,
+        'unreferenced crop file must be deleted on /submit'
+      )
+
+      const dupSubmit = await fetch(`${srv.url}submit`, {
+        method: 'POST',
+        headers: {
+          Origin: origin,
+          'Lavagna-Token': srv.token,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ verdict: 'approve' }),
+      })
+      assert.equal(dupSubmit.status, 409)
+
+      const postDoneCrop = await fetch(`${srv.url}crop`, {
+        method: 'POST',
+        headers: {
+          Origin: origin,
+          'Lavagna-Token': srv.token,
+          'Content-Type': 'image/png',
+        },
+        body: PNG_BYTES,
+      })
+      assert.equal(postDoneCrop.status, 409)
+
+      const postDoneCancel = await fetch(`${srv.url}cancel`, {
+        method: 'POST',
+        headers: {
+          Origin: origin,
+          'Lavagna-Token': srv.token,
+        },
+      })
+      assert.equal(postDoneCancel.status, 409)
 
       const diffLines =
         mixed.payload.diff?.files.flatMap(f => f.hunks?.flatMap(h => h.lines) ?? []) ?? []
@@ -645,10 +874,8 @@ const run = async (): Promise<void> => {
       assert.ok(hlClient.includes('&amp;'))
       assert.ok(hlClient.includes('&quot;'))
       assert.ok(hlClient.includes('&#39;'))
-      const ctorLex = clientCtx.diffLexiconFor('constructor')
-      assert.doesNotThrow(() => {
-        if (ctorLex !== null) clientCtx.highlightRawLine(xssSample, ctorLex)
-      })
+      assert.equal(clientCtx.diffLexiconFor('constructor'), null)
+      assert.equal(clientCtx.diffLexiconFor('__proto__'), null)
 
       const pngVisual = mixed.payload.visuals?.find(v => v.kind === 'image')
       assert.ok(pngVisual !== undefined)
@@ -681,6 +908,108 @@ const run = async (): Promise<void> => {
       )
     } finally {
       await srv.close()
+    }
+
+    const cancelCropRoot = join(root, 'cancel-crops')
+    const srvCancel = await startLavagnaServer(mixed, { cropRootDir: cancelCropRoot })
+    try {
+      const { origin: cancelOrigin } = new URL(srvCancel.url)
+      const up = await fetch(`${srvCancel.url}crop`, {
+        method: 'POST',
+        headers: {
+          Origin: cancelOrigin,
+          'Lavagna-Token': srvCancel.token,
+          'Content-Type': 'image/png',
+        },
+        body: PNG_BYTES,
+      })
+      assert.equal(up.status, 201)
+      const cancelDirs = readdirSync(cancelCropRoot)
+      assert.equal(cancelDirs.length, 1)
+      const cancelCropDir = join(cancelCropRoot, cancelDirs[0]!)
+      assert.equal(existsSync(cancelCropDir), true)
+      const cancelWait = srvCancel.waitResult()
+      const cancelRes = await fetch(`${srvCancel.url}cancel`, {
+        method: 'POST',
+        headers: { Origin: cancelOrigin, 'Lavagna-Token': srvCancel.token },
+      })
+      assert.equal(cancelRes.status, 200)
+      assert.deepEqual(await cancelWait, { lavagna: 'cancel' })
+      assert.equal(existsSync(cancelCropDir), false, '/cancel must remove crop directory')
+    } finally {
+      await srvCancel.close()
+    }
+
+    const abortCropRoot = join(root, 'abort-crops')
+    const srvAbort = await startLavagnaServer(mixed, { cropRootDir: abortCropRoot })
+    try {
+      const { origin: abortOrigin } = new URL(srvAbort.url)
+      const up = await fetch(`${srvAbort.url}crop`, {
+        method: 'POST',
+        headers: {
+          Origin: abortOrigin,
+          'Lavagna-Token': srvAbort.token,
+          'Content-Type': 'image/png',
+        },
+        body: PNG_BYTES,
+      })
+      assert.equal(up.status, 201)
+      const abortDirs = readdirSync(abortCropRoot)
+      assert.equal(abortDirs.length, 1)
+      const abortCropDir = join(abortCropRoot, abortDirs[0]!)
+      const ac = new AbortController()
+      const abortWait = srvAbort.waitResult(ac.signal)
+      ac.abort()
+      assert.deepEqual(await abortWait, { lavagna: 'cancel' })
+      assert.equal(existsSync(abortCropDir), false, 'aborting waitResult must remove crop dir')
+    } finally {
+      await srvAbort.close()
+    }
+
+    const limitCropRoot = join(root, 'limit-crops')
+    const srvLimit = await startLavagnaServer(mixed, { cropRootDir: limitCropRoot })
+    try {
+      const { origin: limitOrigin } = new URL(srvLimit.url)
+      for (let i = 0; i < 16; i += 1) {
+        const up = await fetch(`${srvLimit.url}crop`, {
+          method: 'POST',
+          headers: {
+            Origin: limitOrigin,
+            'Lavagna-Token': srvLimit.token,
+            'Content-Type': 'image/png',
+          },
+          body: PNG_BYTES,
+        })
+        assert.equal(up.status, 201, `expected crop ${i + 1} to succeed`)
+      }
+      const seventeenth = await fetch(`${srvLimit.url}crop`, {
+        method: 'POST',
+        headers: {
+          Origin: limitOrigin,
+          'Lavagna-Token': srvLimit.token,
+          'Content-Type': 'image/png',
+        },
+        body: PNG_BYTES,
+      })
+      assert.equal(seventeenth.status, 413)
+      const limitDirs = readdirSync(limitCropRoot)
+      assert.equal(limitDirs.length, 1)
+      const limitCropDir = join(limitCropRoot, limitDirs[0]!)
+      const limitWait = srvLimit.waitResult()
+      const submitZeroCrops = await fetch(`${srvLimit.url}submit`, {
+        method: 'POST',
+        headers: {
+          Origin: limitOrigin,
+          'Lavagna-Token': srvLimit.token,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ verdict: 'approve' }),
+      })
+      assert.equal(submitZeroCrops.status, 200)
+      assert.deepEqual(await limitWait, { lavagna: 'review', verdict: 'approve' })
+      assert.equal(existsSync(limitCropDir), false, '0-used-crop submit must remove crop dir')
+    } finally {
+      await srvLimit.close()
     }
   } finally {
     rmSync(root, { recursive: true, force: true })

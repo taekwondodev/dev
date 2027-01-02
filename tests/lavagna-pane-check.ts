@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
-import { accessSync, constants, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { spawn, spawnSync } from 'node:child_process'
+import { accessSync, constants, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -37,9 +37,8 @@ import fcntl, os, pty, select, signal, struct, sys, termios, time
 binary = sys.argv[1]
 url = sys.argv[2]
 title = sys.argv[3]
-ready_path = sys.argv[4]
-trigger_path = sys.argv[5]
-out_path = sys.argv[6]
+trigger_path = sys.argv[4]
+out_path = sys.argv[5]
 
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 100, 1600, 1280))
@@ -76,6 +75,7 @@ steps = [
     (9, b"\\x1b[13;5u"),
 ]
 deadline = time.monotonic() + 15.0
+osc_deadline = time.monotonic() + 2.0
 exit_code = None
 
 theme_replies = (
@@ -90,6 +90,20 @@ theme_replies = (
 )
 
 while time.monotonic() < deadline:
+    if not replied and time.monotonic() < osc_deadline:
+        rlist, _, _ = select.select([master], [], [], 0.05)
+        if rlist:
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:
+                chunk = b""
+            if not chunk:
+                break
+            raw.extend(chunk)
+            if b"\\x1b]10;?" in raw:
+                os.write(master, theme_replies)
+                replied = True
+        continue
     wpid, status = os.waitpid(pid, os.WNOHANG)
     if wpid == pid:
         exit_code = os.waitstatus_to_exitcode(status)
@@ -103,7 +117,7 @@ while time.monotonic() < deadline:
         if not chunk:
             break
         raw.extend(chunk)
-        if not replied and b"\\x1b]10;?\\x1b\\\\" in raw:
+        if not replied and b"\\x1b]10;?" in raw:
             os.write(master, theme_replies)
             replied = True
     if step_idx < len(steps) and b"t=s" in raw:
@@ -127,6 +141,16 @@ while True:
 
 os.close(master)
 if exit_code is None:
+    reap_deadline = min(deadline, time.monotonic() + 2.0)
+    while time.monotonic() < reap_deadline:
+        wpid, status = os.waitpid(pid, os.WNOHANG)
+        if wpid == pid:
+            exit_code = os.waitstatus_to_exitcode(status)
+            break
+        time.sleep(0.01)
+
+timed_out = exit_code is None
+if timed_out:
     try:
         os.kill(pid, signal.SIGTERM)
     except ProcessLookupError:
@@ -137,6 +161,8 @@ if exit_code is None:
 with open(out_path, "wb") as f:
     f.write(raw)
 
+if timed_out:
+    sys.stdout.write(f"TIMED_OUT:1 step_idx={step_idx} replied={int(replied)} has_ts={int(b't=s' in raw)} raw_len={len(raw)}\\n")
 sys.stdout.write(f"EXIT:{exit_code}\\n")
 sys.stdout.flush()
 `
@@ -165,22 +191,30 @@ const run = async (): Promise<void> => {
   try {
     const dumpPath = join(tempDir, 'dump.png')
     const htmlPath = join(tempDir, 'dump.html')
-    const { writeFileSync } = await import('node:fs')
     writeFileSync(
       htmlPath,
       '<!doctype html><html><body style="background:var(--rex-bg);color:var(--rex-fg)"><h1>Lavagna</h1></body></html>'
     )
 
-    const dumpExit = await new Promise<number | null>((resolve, reject) => {
-      const child = spawn(
-        lavagnaPanePath,
-        [htmlPath, '--dump-png', dumpPath, '--theme-bg', '#1a1b26', '--theme-fg', '#edf3fa'],
-        { stdio: ['ignore', 'ignore', 'pipe'] }
-      )
-      child.once('error', reject)
-      child.once('close', code => resolve(code))
+    const dumpStderr: string[] = []
+    const dumpChild = spawn(
+      lavagnaPanePath,
+      [htmlPath, '--dump-png', dumpPath, '--theme-bg', '#1a1b26', '--theme-fg', '#edf3fa'],
+      { stdio: ['ignore', 'ignore', 'pipe'] }
+    )
+    dumpChild.stderr.on('data', (chunk: Buffer) => dumpStderr.push(chunk.toString('utf8')))
+    const dumpExit = await within(
+      new Promise<number | null>((resolve, reject) => {
+        dumpChild.once('error', reject)
+        dumpChild.once('close', code => resolve(code))
+      }),
+      20_000,
+      'dev-lavagna-pane --dump-png'
+    ).catch((error: unknown) => {
+      dumpChild.kill('SIGKILL')
+      throw error
     })
-    assert.equal(dumpExit, 0, 'dump-png should exit 0')
+    assert.equal(dumpExit, 0, `dump-png should exit 0 (stderr: ${dumpStderr.join('')})`)
     const pngBytes = readFileSync(dumpPath)
     assert.ok(pngBytes.length > 64, 'dump-png should write a non-empty PNG')
     assert.deepEqual(pngBytes.subarray(0, 8), PNG_MAGIC, 'dump-png should start with PNG magic')
@@ -268,6 +302,7 @@ window.addEventListener('DOMContentLoaded', () => {
       { event: 'input', value: 'perché ' },
     ]
     let nextGate = 1
+    let submitReceived = false
 
     const handleTestRequest = async (
       req: import('node:http').IncomingMessage,
@@ -306,6 +341,7 @@ window.addEventListener('DOMContentLoaded', () => {
       if (req.method === 'POST' && req.url === '/submit') {
         const body = await readRequestBody(req)
         const parsed = JSON.parse(body) as { readonly value: string }
+        submitReceived = true
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end('{"ok":true}')
         resolveSubmit(parsed.value)
@@ -315,8 +351,15 @@ window.addEventListener('DOMContentLoaded', () => {
       res.end()
     }
 
+    const handlerErrors: unknown[] = []
     const server = createServer((req, res) => {
-      void handleTestRequest(req, res)
+      handleTestRequest(req, res).catch((cause: unknown) => {
+        handlerErrors.push(cause)
+        if (!res.headersSent) {
+          res.writeHead(500)
+          res.end()
+        }
+      })
     })
 
     await new Promise<void>(resolve => {
@@ -328,19 +371,38 @@ window.addEventListener('DOMContentLoaded', () => {
       const url = `http://127.0.0.1:${addr.port}/`
 
       const driverStdout: string[] = []
-      const driverExit = await new Promise<number | null>((resolve, reject) => {
-        const driver = spawn(
-          'python3',
-          ['-c', PYTHON_PTY_DRIVER, lavagnaPanePath, url, 'Review Test', '', triggerPath, outPath],
-          { stdio: ['ignore', 'pipe', 'pipe'] }
-        )
-        driver.stdout.on('data', (chunk: Buffer) => driverStdout.push(chunk.toString('utf8')))
-        driver.once('error', reject)
-        driver.once('close', code => resolve(code))
+      const driverStderr: string[] = []
+      const driver = spawn(
+        'python3',
+        ['-c', PYTHON_PTY_DRIVER, lavagnaPanePath, url, 'Review Test', triggerPath, outPath],
+        { stdio: ['ignore', 'pipe', 'pipe'] }
+      )
+      driver.stdout.on('data', (chunk: Buffer) => driverStdout.push(chunk.toString('utf8')))
+      driver.stderr.on('data', (chunk: Buffer) => driverStderr.push(chunk.toString('utf8')))
+      const driverExit = await within(
+        new Promise<number | null>((resolve, reject) => {
+          driver.once('error', reject)
+          driver.once('close', code => resolve(code))
+        }),
+        25_000,
+        'python PTY driver'
+      ).catch((error: unknown) => {
+        driver.kill('SIGKILL')
+        throw error
       })
-      assert.equal(driverExit, 0, 'python PTY driver should exit 0')
+      assert.equal(
+        driverExit,
+        0,
+        `python PTY driver should exit 0 (stderr: ${driverStderr.join('')})`
+      )
+      assert.deepEqual(handlerErrors, [], 'test HTTP server handler must not throw')
 
       const driverText = driverStdout.join('')
+      assert.equal(
+        /^TIMED_OUT:1\b/m.test(driverText),
+        false,
+        `dev-lavagna-pane timed out before /submit (nextGate=${nextGate}, submitReceived=${submitReceived}, output: ${driverText})`
+      )
       const pidMatch = /^PID:(\d+)$/m.exec(driverText)
       const exitMatch = /^EXIT:(\d+)$/m.exec(driverText)
       assert.ok(pidMatch !== null, `expected PID line, got: ${driverText}`)
@@ -378,8 +440,40 @@ window.addEventListener('DOMContentLoaded', () => {
       assert.ok(ptyOutput.includes('t=s'), 'expected Kitty t=s shared memory transmit')
       assert.ok(ptyOutput.includes('\x1b]7501;state=clear\x1b\\'), 'expected OSC 7501 clear')
       assert.ok(ptyOutput.includes('\x1b_Ga=d,d=A,q=2\x1b\\'), 'expected Kitty image cleanup')
+
+      const esc = String.fromCharCode(0x1b)
+      const shmFrameRe = new RegExp(`${esc}_Ga=t,[^;]*t=s[^;]*;([A-Za-z0-9+/=]+)${esc}\\\\`, 'g')
+      const shmNames = [
+        ...new Set(
+          [...ptyOutput.matchAll(shmFrameRe)].map(match =>
+            Buffer.from(match[1] ?? '', 'base64').toString('utf8')
+          )
+        ),
+      ]
+      assert.ok(shmNames.length > 0, 'expected at least one decoded Kitty shm object name')
+      for (const name of shmNames) {
+        assert.ok(name.startsWith(`/dlvp_${childPid}_`), `unexpected shm name: ${name}`)
+      }
+      const shmCheck = spawnSync(
+        'python3',
+        [
+          '-c',
+          'import ctypes, json, os, sys; libc = ctypes.CDLL(None, use_errno=True); libc.shm_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_uint]; libc.shm_open.restype = ctypes.c_int; leaked = [n for n in json.loads(sys.argv[1]) if libc.shm_open(n.encode(), os.O_RDONLY, 0) >= 0]; print(json.dumps(leaked))',
+          JSON.stringify(shmNames),
+        ],
+        { encoding: 'utf8' }
+      )
+      assert.equal(shmCheck.status, 0, shmCheck.stderr)
+      assert.deepEqual(
+        JSON.parse(shmCheck.stdout) as string[],
+        [],
+        'dev-lavagna-pane must unlink all POSIX shared memory segments on exit'
+      )
     } finally {
-      server.close()
+      server.closeAllConnections?.()
+      await new Promise<void>(resolveClose => {
+        server.close(() => resolveClose())
+      })
     }
   } finally {
     rmSync(tempDir, { recursive: true, force: true })

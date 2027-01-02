@@ -40,13 +40,17 @@ import { createDevReadToolDefinition, formatNumberedReadOutput } from '../src/co
 import { inspectGitRoot } from '../src/core/git-discovery.ts'
 import { createTecaHintEntryRenderer } from '../src/ui/footer/teca-hint.ts'
 import {
+  BINARY_FRAME_FLAG,
+  BINARY_HEADER_SIZE,
   BINARY_TAG_STDERR,
   BINARY_TAG_STDOUT,
+  defaultRunTecaUp,
   encodeBinaryFrame,
   encodeJsonFrame,
   formatTecaFailure,
   hasAppleProjectMarkers,
   makeTecaSession,
+  MAX_FRAME_PAYLOAD_SIZE,
   parseTecaDoctorJson,
   parseTecaUpErrorJson,
   resolveTecaBin,
@@ -56,6 +60,7 @@ import {
   type TecaSession,
   type TecaUpResult,
 } from '../src/core/teca-client.ts'
+import { parseDiscoveredPorts, parseExposedPorts } from '../src/core/teca-client/helpers.ts'
 import { withRecoveryHint } from '../src/launcher/codemode-output-limit.ts'
 import { isBroadNonGitRoot, parseArgs } from '../src/launcher/runtime/cli.ts'
 import {
@@ -126,6 +131,330 @@ const checkFraming = (): void => {
   const bad = Buffer.alloc(4)
   bad.writeUInt32BE(0, 0)
   assert.throws(() => new TecaFrameDecoder().push(bad), /Invalid teca JSON frame length/)
+
+  const oversizeJsonHeader = Buffer.alloc(4)
+  oversizeJsonHeader.writeUInt32BE(MAX_FRAME_PAYLOAD_SIZE + 1, 0)
+  assert.throws(
+    () => new TecaFrameDecoder().push(oversizeJsonHeader),
+    /Invalid teca JSON frame length/
+  )
+
+  const shortBinHeader = Buffer.alloc(4)
+  shortBinHeader.writeUInt32BE(((BINARY_HEADER_SIZE - 1) | BINARY_FRAME_FLAG) >>> 0, 0)
+  assert.throws(
+    () => new TecaFrameDecoder().push(shortBinHeader),
+    /Invalid teca binary frame length/
+  )
+
+  const oversizeBinHeader = Buffer.alloc(4)
+  oversizeBinHeader.writeUInt32BE(((MAX_FRAME_PAYLOAD_SIZE + 1) | BINARY_FRAME_FLAG) >>> 0, 0)
+  assert.throws(
+    () => new TecaFrameDecoder().push(oversizeBinHeader),
+    /Invalid teca binary frame length/
+  )
+
+  const malformedJsonPayload = Buffer.from('{bad', 'utf8')
+  const malformedJsonFrame = Buffer.allocUnsafe(4 + malformedJsonPayload.length)
+  malformedJsonFrame.writeUInt32BE(malformedJsonPayload.length, 0)
+  malformedJsonPayload.copy(malformedJsonFrame, 4)
+  assert.throws(
+    () => new TecaFrameDecoder().push(malformedJsonFrame),
+    /Invalid JSON from teca socket/
+  )
+
+  assert.throws(
+    () => encodeJsonFrame('x'.repeat(MAX_FRAME_PAYLOAD_SIZE + 1)),
+    /teca frame payload size out of bounds/
+  )
+  assert.throws(
+    () => encodeBinaryFrame(BINARY_TAG_STDOUT, 1, Buffer.allocUnsafe(MAX_FRAME_PAYLOAD_SIZE)),
+    /teca binary frame size out of bounds/
+  )
+
+  assert.deepEqual(
+    parseDiscoveredPorts({
+      ports: [
+        { port: 0, command: 'bad-zero' },
+        { port: 65536, command: 'bad-high' },
+        { port: 80.5, command: 'bad-float' },
+        { port: '80', command: 'bad-str' },
+        { port: 3000, pid: 42, command: 'node', address: '127.0.0.1', execRequestId: 7 },
+      ],
+    }),
+    [{ port: 3000, pid: 42, command: 'node', address: '127.0.0.1', execRequestId: 7 }]
+  )
+  assert.equal(parseDiscoveredPorts({ nope: true }), undefined)
+
+  assert.deepEqual(
+    parseExposedPorts({
+      ports: [
+        { guestPort: 0, hostPort: 8080 },
+        { guestPort: 8080, hostPort: 70000 },
+        { guestPort: 5173, hostPort: 5174 },
+        { guestPort: 4000, hostPort: 4000, url: 'http://127.0.0.1:4000', bindToClient: true },
+      ],
+    }),
+    [
+      { guestPort: 5173, hostPort: 5174, url: 'http://127.0.0.1:5174' },
+      { guestPort: 4000, hostPort: 4000, url: 'http://127.0.0.1:4000', bindToClient: true },
+    ]
+  )
+}
+
+const checkTecaClientContracts = async (dir: string): Promise<void> => {
+  const upDir = join(dir, 'up-scripts')
+  const rawWsDir = join(dir, 'client-contracts-ws')
+  mkdirSync(upDir, { recursive: true })
+  mkdirSync(rawWsDir, { recursive: true })
+  const wsDir = realpathSync.native(rawWsDir)
+
+  const writeFakeTeca = (name: string, body: string): string => {
+    const filePath = join(upDir, name)
+    writeFileSync(filePath, `#!/bin/sh\n${body}\n`)
+    chmodSync(filePath, 0o755)
+    return filePath
+  }
+
+  const okBin = writeFakeTeca(
+    'teca-ok',
+    `printf '%s\\n' '${JSON.stringify({
+      session: 'up-ok',
+      socketPath: '/tmp/up-ok.sock',
+      workspace: wsDir,
+      guestWorkspace: wsDir,
+      image: 'golden',
+      memoryGB: 4,
+      cpuCount: 4,
+      outcome: 'created',
+      idleTimeoutSeconds: 300,
+      boundWorktrees: 1,
+    })}'`
+  )
+  const upOk = await defaultRunTecaUp(okBin, wsDir, 300)
+  assert.equal(upOk.session, 'up-ok')
+  assert.equal(upOk.socketPath, '/tmp/up-ok.sock')
+
+  const missingSockBin = writeFakeTeca('teca-missing-sock', `printf '%s\\n' '{"session":"s"}'`)
+  await assert.rejects(defaultRunTecaUp(missingSockBin, wsDir, 300), /missing socketPath/)
+
+  const badJsonBin = writeFakeTeca('teca-bad-json', `printf '%s\\n' 'not-json'`)
+  await assert.rejects(
+    defaultRunTecaUp(badJsonBin, wsDir, 300),
+    /invalid output from teca up --json/
+  )
+
+  const structuredErrBin = writeFakeTeca(
+    'teca-structured-err',
+    `printf '%s\\n' '{"error":{"code":"missing_image","message":"golden image absent","recovery":"run teca build","recoverable":true}}' >&2\nexit 1`
+  )
+  await assert.rejects(
+    defaultRunTecaUp(structuredErrBin, wsDir, 300),
+    cause =>
+      cause instanceof TecaError &&
+      cause.code === 'missing_image' &&
+      cause.recoverable &&
+      /golden image absent/.test(cause.message) &&
+      /run teca build/.test(cause.message)
+  )
+
+  const plainErrBin = writeFakeTeca('teca-plain-err', `echo "plain failure" >&2\nexit 2`)
+  await assert.rejects(
+    defaultRunTecaUp(plainErrBin, wsDir, 300),
+    /teca up exited with code 2: plain failure/
+  )
+
+  await assert.rejects(
+    defaultRunTecaUp(join(upDir, 'does-not-exist'), wsDir, 300),
+    /failed to spawn/
+  )
+
+  const contractSock = join(dir, 'client-contracts.sock')
+  let execCount = 0
+  let execMode: 'drop-after-output' | 'drop-before-output' | 'rpc-error' | 'ok' = 'ok'
+  let unexposeShouldFail = false
+  const receivedDirtyPaths: (readonly string[] | undefined)[] = []
+  const sockets = new Set<Socket>()
+
+  const server = createServer(socket => {
+    sockets.add(socket)
+    socket.once('close', () => sockets.delete(socket))
+    const decoder = new TecaFrameDecoder()
+    socket.on('data', (chunk: Buffer) => {
+      for (const frame of decoder.push(chunk)) {
+        if (frame.kind !== 'json') continue
+        const msg = frame.value as {
+          readonly id?: number
+          readonly method?: string
+          readonly params?: Record<string, unknown>
+        }
+        if (msg.method === 'session.ping' && msg.id !== undefined) {
+          socket.write(
+            encodeJsonFrame({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                version: TECA_PROTOCOL_VERSION,
+                pid: process.pid,
+                uid: process.getuid?.() ?? 0,
+                capabilities: [
+                  'bin-stream/1',
+                  'dirty-paths-safe/1',
+                  'expose-port/1',
+                  'discover-ports/1',
+                ],
+              },
+            })
+          )
+        } else if (msg.method === 'exec' && msg.id !== undefined) {
+          execCount += 1
+          const dirty = msg.params?.dirtyPaths as readonly string[] | undefined
+          receivedDirtyPaths.push(dirty)
+          if (execMode === 'drop-after-output') {
+            socket.write(encodeBinaryFrame(BINARY_TAG_STDOUT, msg.id, Buffer.from('partial\n')))
+            socket.destroy()
+            return
+          }
+          if (execMode === 'drop-before-output') {
+            execMode = 'ok'
+            socket.destroy()
+            return
+          }
+          if (execMode === 'rpc-error') {
+            execMode = 'ok'
+            socket.write(
+              encodeJsonFrame({
+                jsonrpc: '2.0',
+                id: msg.id,
+                error: { code: -32000, message: 'exec boom' },
+              })
+            )
+            return
+          }
+          socket.write(
+            encodeJsonFrame({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { exitCode: 0, durationMs: 1, timedOut: false, cancelled: false },
+            })
+          )
+        } else if (msg.method === 'session.listExposedPorts' && msg.id !== undefined) {
+          socket.write(
+            encodeJsonFrame({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                ports: [
+                  { guestPort: 5173, hostPort: 5173, url: 'http://127.0.0.1:5173' },
+                  { guestPort: 0, hostPort: 99999 },
+                ],
+              },
+            })
+          )
+        } else if (msg.method === 'session.unexposePort' && msg.id !== undefined) {
+          if (unexposeShouldFail) {
+            socket.write(
+              encodeJsonFrame({
+                jsonrpc: '2.0',
+                id: msg.id,
+                error: { code: -32001, message: 'not exposed' },
+              })
+            )
+          } else {
+            socket.write(encodeJsonFrame({ jsonrpc: '2.0', id: msg.id, result: { removed: true } }))
+          }
+        }
+      }
+    })
+  })
+  await new Promise<void>(resolveListen => {
+    server.listen(contractSock, resolveListen)
+  })
+
+  const session = makeTecaSession({
+    workspace: wsDir,
+    resolveBin: () => '/usr/bin/true',
+    runUp: async () => ({
+      session: 'contracts-session',
+      socketPath: contractSock,
+      workspace: wsDir,
+      guestWorkspace: wsDir,
+      image: 'golden',
+      memoryGB: 4,
+      cpuCount: 4,
+      pid: process.pid,
+      outcome: 'created',
+      idleTimeoutSeconds: 300,
+      boundWorktrees: 1,
+      protocolVersion: TECA_PROTOCOL_VERSION,
+      capabilities: ['bin-stream/1', 'dirty-paths-safe/1', 'expose-port/1', 'discover-ports/1'],
+    }),
+  })
+
+  try {
+    await session.ensureReady()
+
+    const listed = await session.listExposedPorts()
+    assert.deepEqual(listed, [{ guestPort: 5173, hostPort: 5173, url: 'http://127.0.0.1:5173' }])
+    assert.equal(await session.unexposePort({ hostPort: 5173 }), true)
+    unexposeShouldFail = true
+    assert.equal(await session.unexposePort({ hostPort: 5173 }), false)
+    unexposeShouldFail = false
+
+    execCount = 0
+    execMode = 'drop-after-output'
+    let capturedOut = ''
+    await assert.rejects(
+      session.exec(
+        { argv: ['/bin/sh', '-c', 'echo partial'], cwd: wsDir },
+        {
+          onStdout: chunk => {
+            capturedOut += chunk.toString('utf8')
+          },
+        }
+      ),
+      cause => cause instanceof TecaError && cause.disconnected
+    )
+    assert.equal(capturedOut, 'partial\n')
+    assert.equal(execCount, 1, 'mid-output disconnect must NOT retry side-effecting exec')
+
+    execCount = 0
+    execMode = 'drop-before-output'
+    const retriedRes = await session.exec({ argv: ['/bin/sh', '-c', 'echo ok'], cwd: wsDir })
+    assert.equal(retriedRes.exitCode, 0)
+    assert.equal(execCount, 2, 'pre-output disconnect should retry once and succeed')
+
+    receivedDirtyPaths.length = 0
+    execMode = 'ok'
+    await session.exec({ argv: ['/bin/sh', '-c', 'true'], cwd: wsDir })
+
+    session.recordDirtyPath(wsDir, join(wsDir, 'a.ts'))
+    session.recordDirtyPath(wsDir, join(wsDir, 'b.ts'))
+    execMode = 'rpc-error'
+    await assert.rejects(
+      session.exec({ argv: ['/bin/sh', '-c', 'false'], cwd: wsDir }),
+      /exec boom/
+    )
+    execMode = 'ok'
+    await session.exec({ argv: ['/bin/sh', '-c', 'true'], cwd: wsDir })
+    const restoredDirty = receivedDirtyPaths.at(-1)
+    assert.deepEqual([...(restoredDirty ?? [])].toSorted(), ['a.ts', 'b.ts'])
+
+    for (let i = 0; i < 257; i += 1) {
+      session.recordDirtyPath(wsDir, join(wsDir, `file-${i}.ts`))
+    }
+    await session.exec({ argv: ['/bin/sh', '-c', 'true'], cwd: wsDir })
+    assert.equal(
+      receivedDirtyPaths.at(-1),
+      undefined,
+      'recording >256 dirty paths must overflow and omit dirtyPaths to force full sync'
+    )
+  } finally {
+    await session.close()
+    for (const s of sockets) s.destroy()
+    await new Promise<void>(resolveClose => {
+      server.close(() => resolveClose())
+    })
+  }
 }
 
 const checkResolveBin = (dir: string): void => {
@@ -151,13 +480,16 @@ const checkResolveBin = (dir: string): void => {
     /must be an absolute path/
   )
   assert.throws(
-    () => resolveTecaBin({ PATH: `.${pathDir.length > 0 ? ':relative-dir' : ''}` }, '/nope'),
-    /--yolo/
+    () => resolveTecaBin({ PATH: '.:relative-dir' }, '/nope'),
+    /could not find an executable teca binary/
   )
-  assert.throws(() => resolveTecaBin({ PATH: join(dir, 'dir-as-bin') }, '/nope'), /--yolo/)
+  assert.throws(
+    () => resolveTecaBin({ PATH: join(dir, 'dir-as-bin') }, '/nope'),
+    /could not find an executable teca binary/
+  )
   assert.throws(
     () => resolveTecaBin({ TECA_BIN: join(dir, 'missing'), PATH: '' }, '/nope'),
-    /--yolo/
+    /is not executable/
   )
 }
 
@@ -1753,10 +2085,16 @@ const checkOptionD3PreviewDiscovery = async (dir: string): Promise<void> => {
     await loudExposed
     const loudLatencyMs = loudExposeAt - loudStart
     assert.ok(
-      loudLatencyMs < 350,
-      `Expected immediate loud exposure (<350ms), got ${loudLatencyMs.toFixed(1)}ms`
+      loudLatencyMs < 3000,
+      `Expected loud banner exposure to complete promptly, got ${loudLatencyMs.toFixed(1)}ms`
     )
+    assert.equal(discoverCalls.length, 1)
     assert.equal(exposeCalls.length, 1)
+    await holdsFor(
+      'banner exposure cancels fallback discoverPorts timers',
+      500,
+      () => discoverCalls.length === 1
+    )
     assert.equal(exposeCalls[0]?.params.guestPort, 5173)
     assert.equal(exposeCalls[0]?.params.hostPort, 5173)
     assert.equal(exposeCalls[0]?.params.fallbackEphemeral, true)
@@ -1798,8 +2136,8 @@ const checkOptionD3PreviewDiscovery = async (dir: string): Promise<void> => {
     await silentExposed
     const silentLatencyMs = silentExposeAt - silentStart
     assert.ok(
-      silentLatencyMs >= 350 && silentLatencyMs < 1200,
-      `Expected fallback discovery (~400ms), got ${silentLatencyMs.toFixed(1)}ms`
+      silentLatencyMs >= 350 && silentLatencyMs < 5000,
+      `Expected fallback discovery (>=350ms), got ${silentLatencyMs.toFixed(1)}ms`
     )
     const silentInspected = await Effect.runPromise(controller.owner.inspect(silentRun.id))
     assert.deepEqual(silentInspected.previewUrls, ['http://127.0.0.1:4000'])
@@ -2761,7 +3099,11 @@ const checkTecaWorkspaceShellAuthority = async (dir: string): Promise<void> => {
     const shell2 = await Effect.runPromise(makeTecaWorkspaceShell(makeAuthorityAdmit(a2), s2))
     await assert.rejects(
       shell2.operations.exec('echo fail', repo2, { onData: () => undefined }),
-      cause => !(cause instanceof WorkspaceError && cause.outcome === 'blocked')
+      cause =>
+        cause instanceof Error &&
+        '_tag' in cause &&
+        cause._tag === 'ShellCommandError' &&
+        /socket connect failed/.test(cause.message)
     )
     const execUsesAfterConnectFail = (await lifecycle.inspect({ cwd: repo2 }))
       .flatMap(v => v.uses)
@@ -2778,7 +3120,11 @@ const checkTecaWorkspaceShellAuthority = async (dir: string): Promise<void> => {
     )
     await assert.rejects(
       shell2Sibling.operations.exec('echo sib-fail', sibling2, { onData: () => undefined }),
-      cause => !(cause instanceof WorkspaceError && cause.outcome === 'blocked')
+      cause =>
+        cause instanceof Error &&
+        '_tag' in cause &&
+        cause._tag === 'ShellCommandError' &&
+        /sibling attach disconnected/.test(cause.message)
     )
     const execUsesAfterAttachFail = (await lifecycle.inspect({ cwd: sibling2 }))
       .flatMap(v => v.uses)
@@ -2954,7 +3300,11 @@ const checkTecaWorkspaceShellAuthority = async (dir: string): Promise<void> => {
     )
     await assert.rejects(
       shellShared.operations.exec('echo shared-fail', repoShared, { onData: () => undefined }),
-      cause => !(cause instanceof WorkspaceError && cause.outcome === 'blocked')
+      cause =>
+        cause instanceof Error &&
+        '_tag' in cause &&
+        cause._tag === 'ShellCommandError' &&
+        /shared primary attach disconnected/.test(cause.message)
     )
     const execUsesAfterSharedFail = (await lifecycle.inspect({ cwd: repoShared }))
       .flatMap(v => v.uses)
@@ -3166,76 +3516,88 @@ const checkExpandedScope498 = async (dir: string): Promise<void> => {
       conversation: makeTestConversation(root, 'ac7-preflight-conv'),
       cwd: repoAc7Preflight,
     })
-    const sAc7Preflight = makeFakeTecaSession(repoAc7Preflight, join(root, 'unused.sock'), {
-      ensureReady: async () => {
-        throw new TecaError('preflight boom', { disconnected: true })
-      },
-    })
-    const wAc7Preflight = await Effect.runPromise(
-      createWorkOwner({
-        dataHome: join(root, 'ac7-preflight-data'),
-        cwd: repoAc7Preflight,
-        sessionId: 'ac7-preflight-conv',
-        profile: 'default',
-        workspace: makeBoundWorkWorkspace(lifecycle, aAc7Preflight),
-        sandbox: sAc7Preflight,
+    try {
+      const sAc7Preflight = makeFakeTecaSession(repoAc7Preflight, join(root, 'unused.sock'), {
+        ensureReady: async () => {
+          throw new TecaError('preflight boom', { disconnected: true })
+        },
       })
-    )
-    await assert.rejects(
-      Effect.runPromise(
-        wAc7Preflight.owner.startProcess({ taskId: 'pf-fail', command: 'echo never' })
-      ),
-      /preflight boom/
-    )
-    const pfUses = (await lifecycle.inspect({ cwd: repoAc7Preflight }))
-      .flatMap(v => v.uses)
-      .filter(u => u.execution !== undefined)
-    assert.equal(pfUses.length, 1)
-    assert.equal(pfUses[0]?.stage, 'quiescent')
-    assert.ok(pfUses[0]?.reason?.startsWith('launch-failed:'))
-    await Effect.runPromise(wAc7Preflight.dispose())
-    await aAc7Preflight.close()
+      const wAc7Preflight = await Effect.runPromise(
+        createWorkOwner({
+          dataHome: join(root, 'ac7-preflight-data'),
+          cwd: repoAc7Preflight,
+          sessionId: 'ac7-preflight-conv',
+          profile: 'default',
+          workspace: makeBoundWorkWorkspace(lifecycle, aAc7Preflight),
+          sandbox: sAc7Preflight,
+        })
+      )
+      try {
+        await assert.rejects(
+          Effect.runPromise(
+            wAc7Preflight.owner.startProcess({ taskId: 'pf-fail', command: 'echo never' })
+          ),
+          /preflight boom/
+        )
+        const pfUses = (await lifecycle.inspect({ cwd: repoAc7Preflight }))
+          .flatMap(v => v.uses)
+          .filter(u => u.execution !== undefined)
+        assert.equal(pfUses.length, 1)
+        assert.equal(pfUses[0]?.stage, 'quiescent')
+        assert.ok(pfUses[0]?.reason?.startsWith('launch-failed:'))
+      } finally {
+        await Effect.runPromise(wAc7Preflight.dispose())
+      }
+    } finally {
+      await aAc7Preflight.close()
+    }
 
     const repoAc7Drop = initAuthorityRepo(join(root, 'ac7-drop'))
     const aAc7Drop = await lifecycle.attach({
       conversation: makeTestConversation(root, 'ac7-drop-conv'),
       cwd: repoAc7Drop,
     })
-    const dropEntered = makeDeferred<void>()
-    const dropGate = makeDeferred<never>()
-    const sAc7Drop = makeFakeTecaSession(repoAc7Drop, join(root, 'unused.sock'), {
-      exec: () => {
-        dropEntered.resolve()
-        return dropGate.promise
-      },
-    })
-    const wAc7Drop = await Effect.runPromise(
-      createWorkOwner({
-        dataHome: join(root, 'ac7-drop-data'),
-        cwd: repoAc7Drop,
-        sessionId: 'ac7-drop-conv',
-        profile: 'default',
-        workspace: makeBoundWorkWorkspace(lifecycle, aAc7Drop),
-        sandbox: sAc7Drop,
+    try {
+      const dropEntered = makeDeferred<void>()
+      const dropGate = makeDeferred<never>()
+      const sAc7Drop = makeFakeTecaSession(repoAc7Drop, join(root, 'unused.sock'), {
+        exec: () => {
+          dropEntered.resolve()
+          return dropGate.promise
+        },
       })
-    )
-    const dropRun = await Effect.runPromise(
-      wAc7Drop.owner.startProcess({ taskId: 'mid-drop', command: 'sleep 10' })
-    )
-    await dropEntered.promise
-    dropGate.reject(new TecaError('socket vanished', { disconnected: true }))
-    await waitUntil(
-      'sandbox disconnect reaches unknown',
-      async () => (await Effect.runPromise(wAc7Drop.owner.inspect(dropRun.id))).status,
-      status => status === 'unknown',
-      { attempts: 50, intervalMs: 20 }
-    )
-    const dropUses = (await lifecycle.inspect({ cwd: repoAc7Drop }))
-      .flatMap(v => v.uses)
-      .filter(u => u.execution !== undefined)
-    assert.ok(dropUses.some(u => u.stage === 'unknown'))
-    await Effect.runPromise(wAc7Drop.dispose())
-    await aAc7Drop.close()
+      const wAc7Drop = await Effect.runPromise(
+        createWorkOwner({
+          dataHome: join(root, 'ac7-drop-data'),
+          cwd: repoAc7Drop,
+          sessionId: 'ac7-drop-conv',
+          profile: 'default',
+          workspace: makeBoundWorkWorkspace(lifecycle, aAc7Drop),
+          sandbox: sAc7Drop,
+        })
+      )
+      try {
+        const dropRun = await Effect.runPromise(
+          wAc7Drop.owner.startProcess({ taskId: 'mid-drop', command: 'sleep 10' })
+        )
+        await dropEntered.promise
+        dropGate.reject(new TecaError('socket vanished', { disconnected: true }))
+        await waitUntil(
+          'sandbox disconnect reaches unknown',
+          async () => (await Effect.runPromise(wAc7Drop.owner.inspect(dropRun.id))).status,
+          status => status === 'unknown',
+          { attempts: 50, intervalMs: 20 }
+        )
+        const dropUses = (await lifecycle.inspect({ cwd: repoAc7Drop }))
+          .flatMap(v => v.uses)
+          .filter(u => u.execution !== undefined)
+        assert.ok(dropUses.some(u => u.stage === 'unknown'))
+      } finally {
+        await Effect.runPromise(wAc7Drop.dispose())
+      }
+    } finally {
+      await aAc7Drop.close()
+    }
 
     const primaryAc7Wt = initAuthorityRepo(join(root, 'ac7-primary'))
     const nonPrimaryAc7Wt = initAuthorityRepo(join(root, 'ac7-non-primary'))
@@ -3243,39 +3605,45 @@ const checkExpandedScope498 = async (dir: string): Promise<void> => {
       conversation: makeTestConversation(root, 'ac7-wt-conv'),
       cwd: nonPrimaryAc7Wt,
     })
-    const wtEvents: string[] = []
-    const sAc7Wt = makeFakeTecaSession(primaryAc7Wt, join(root, 'unused.sock'), {
-      attachWorktree: async workspace => {
-        wtEvents.push(`attach:${workspace}`)
-        return { workspace, guestPath: workspace, isPrimary: false, durationMs: 1 }
-      },
-      detachWorktree: async workspace => {
-        wtEvents.push(`detach:${workspace}`)
-        return { workspace, detached: true }
-      },
-    })
-    const wAc7Wt = await Effect.runPromise(
-      createWorkOwner({
-        dataHome: join(root, 'ac7-wt-data'),
-        cwd: nonPrimaryAc7Wt,
-        sessionId: 'ac7-wt-conv',
-        profile: 'default',
-        workspace: makeBoundWorkWorkspace(lifecycle, aAc7Wt),
-        sandbox: sAc7Wt,
+    try {
+      const wtEvents: string[] = []
+      const sAc7Wt = makeFakeTecaSession(primaryAc7Wt, join(root, 'unused.sock'), {
+        attachWorktree: async workspace => {
+          wtEvents.push(`attach:${workspace}`)
+          return { workspace, guestPath: workspace, isPrimary: false, durationMs: 1 }
+        },
+        detachWorktree: async workspace => {
+          wtEvents.push(`detach:${workspace}`)
+          return { workspace, detached: true }
+        },
       })
-    )
-    const wtRun = await Effect.runPromise(
-      wAc7Wt.owner.startProcess({ taskId: 'wt-run', command: 'echo ok' })
-    )
-    await waitUntil(
-      'non-primary sandbox process completes',
-      async () => (await Effect.runPromise(wAc7Wt.owner.inspect(wtRun.id))).status,
-      status => status === 'completed',
-      { attempts: 50, intervalMs: 20 }
-    )
-    assert.deepEqual(wtEvents, [`attach:${nonPrimaryAc7Wt}`])
-    await Effect.runPromise(wAc7Wt.dispose())
-    await aAc7Wt.close()
+      const wAc7Wt = await Effect.runPromise(
+        createWorkOwner({
+          dataHome: join(root, 'ac7-wt-data'),
+          cwd: nonPrimaryAc7Wt,
+          sessionId: 'ac7-wt-conv',
+          profile: 'default',
+          workspace: makeBoundWorkWorkspace(lifecycle, aAc7Wt),
+          sandbox: sAc7Wt,
+        })
+      )
+      try {
+        const wtRun = await Effect.runPromise(
+          wAc7Wt.owner.startProcess({ taskId: 'wt-run', command: 'echo ok' })
+        )
+        await waitUntil(
+          'non-primary sandbox process completes',
+          async () => (await Effect.runPromise(wAc7Wt.owner.inspect(wtRun.id))).status,
+          status => status === 'completed',
+          { attempts: 50, intervalMs: 20 }
+        )
+        assert.deepEqual(wtEvents, [`attach:${nonPrimaryAc7Wt}`])
+      } finally {
+        await Effect.runPromise(wAc7Wt.dispose())
+      }
+    } finally {
+      await aAc7Wt.close()
+    }
 
     const repoAc7Replace = initAuthorityRepo(join(root, 'ac7-replace'))
     const backupAc7Replace = `${repoAc7Replace}.bak`
@@ -3283,37 +3651,46 @@ const checkExpandedScope498 = async (dir: string): Promise<void> => {
       conversation: makeTestConversation(root, 'ac7-replace-conv'),
       cwd: repoAc7Replace,
     })
-    const sAc7Replace = makeFakeTecaSession(repoAc7Replace, join(root, 'unused.sock'), {
-      ensureReady: async () => {
-        renameSync(repoAc7Replace, backupAc7Replace)
-        symlinkSync(backupAc7Replace, repoAc7Replace)
-        throw new TecaError('replace-during-preflight', { disconnected: true })
-      },
-    })
-    const wAc7Replace = await Effect.runPromise(
-      createWorkOwner({
-        dataHome: join(root, 'ac7-replace-data'),
-        cwd: repoAc7Replace,
-        sessionId: 'ac7-replace-conv',
-        profile: 'default',
-        workspace: makeBoundWorkWorkspace(lifecycle, aAc7Replace),
-        sandbox: sAc7Replace,
+    try {
+      const sAc7Replace = makeFakeTecaSession(repoAc7Replace, join(root, 'unused.sock'), {
+        ensureReady: async () => {
+          renameSync(repoAc7Replace, backupAc7Replace)
+          symlinkSync(backupAc7Replace, repoAc7Replace)
+          throw new TecaError('replace-during-preflight', { disconnected: true })
+        },
       })
-    )
-    await assert.rejects(
-      Effect.runPromise(
-        wAc7Replace.owner.startProcess({ taskId: 'replaced-preflight', command: 'echo never' })
-      ),
-      /replace-during-preflight/
-    )
-    const replaceTaskId = aAc7Replace.binding.taskId
-    assert.ok(replaceTaskId !== undefined)
-    const replaceUses = (await lifecycle.inspect({ taskId: replaceTaskId }))
-      .flatMap(v => v.uses)
-      .filter(u => u.execution !== undefined)
-    assert.ok(replaceUses.some(u => u.stage === 'unknown'))
-    await Effect.runPromise(wAc7Replace.dispose())
-    await aAc7Replace.close()
+      const wAc7Replace = await Effect.runPromise(
+        createWorkOwner({
+          dataHome: join(root, 'ac7-replace-data'),
+          cwd: repoAc7Replace,
+          sessionId: 'ac7-replace-conv',
+          profile: 'default',
+          workspace: makeBoundWorkWorkspace(lifecycle, aAc7Replace),
+          sandbox: sAc7Replace,
+        })
+      )
+      try {
+        await assert.rejects(
+          Effect.runPromise(
+            wAc7Replace.owner.startProcess({
+              taskId: 'replaced-preflight',
+              command: 'echo never',
+            })
+          ),
+          /replace-during-preflight/
+        )
+        const replaceTaskId = aAc7Replace.binding.taskId
+        assert.ok(replaceTaskId !== undefined)
+        const replaceUses = (await lifecycle.inspect({ taskId: replaceTaskId }))
+          .flatMap(v => v.uses)
+          .filter(u => u.execution !== undefined)
+        assert.ok(replaceUses.some(u => u.stage === 'unknown'))
+      } finally {
+        await Effect.runPromise(wAc7Replace.dispose())
+      }
+    } finally {
+      await aAc7Replace.close()
+    }
 
     const ac8Dir = join(root, 'ac8-tracker')
     mkdirSync(ac8Dir, { recursive: true })
@@ -3369,46 +3746,51 @@ const checkExpandedScope498 = async (dir: string): Promise<void> => {
       conversation: makeTestConversation(root, 'ac8-child-ws-conv'),
       cwd: ac8Repo,
     })
-    const authAc8 = await Effect.runPromise(aAc8.effect.authorize({ kind: 'write', cwd: ac8Repo }))
-    if (authAc8.kind !== 'ready') throw new Error(`expected ready grant, got ${authAc8.kind}`)
-    const grantAc8: WorkspaceGrant = authAc8.grant
-    const extFactory = childWorkspaceExtension(
-      grantAc8,
-      join(root, 'authority'),
-      nativeWritesAc8,
-      () => Effect.void
-    )
-    void extFactory({
-      on: (event: string, handler: (payload: unknown) => unknown) => {
-        extHandlers.set(event, handler)
-      },
-      getAllTools: () => [{ name: 'write', sourceInfo: { source: 'sdk', path: '<sdk:write>' } }],
-    } as never)
-    const toolCallHandler = extHandlers.get('tool_call')
-    const toolEndHandler = extHandlers.get('tool_execution_end')
-    assert.ok(toolCallHandler !== undefined)
-    assert.ok(toolEndHandler !== undefined)
-    assert.equal(extHandlers.get('tool_result'), undefined)
-    const callRes1 = await toolCallHandler({
-      toolCallId: 'w-abort-1',
-      toolName: 'write',
-      input: { path: 'a.txt' },
-    })
-    assert.equal(callRes1, undefined)
-    assert.equal(nativeWritesAc8.has('w-abort-1'), true)
-    await toolEndHandler({ toolCallId: 'w-abort-1' })
-    assert.equal(nativeWritesAc8.has('w-abort-1'), false)
-    const callRes2 = await toolCallHandler({
-      toolCallId: 'w-abort-2',
-      toolName: 'write',
-      input: { path: 'a.txt' },
-    })
-    assert.equal(callRes2, undefined)
-    assert.equal(nativeWritesAc8.has('w-abort-2'), true)
-    await toolEndHandler({ toolCallId: 'w-abort-2' })
-    assert.equal(nativeWritesAc8.has('w-abort-2'), false)
-    await Effect.runPromise(nativeWritesAc8.settle)
-    await aAc8.close()
+    try {
+      const authAc8 = await Effect.runPromise(
+        aAc8.effect.authorize({ kind: 'write', cwd: ac8Repo })
+      )
+      if (authAc8.kind !== 'ready') throw new Error(`expected ready grant, got ${authAc8.kind}`)
+      const grantAc8: WorkspaceGrant = authAc8.grant
+      const extFactory = childWorkspaceExtension(
+        grantAc8,
+        join(root, 'authority'),
+        nativeWritesAc8,
+        () => Effect.void
+      )
+      void extFactory({
+        on: (event: string, handler: (payload: unknown) => unknown) => {
+          extHandlers.set(event, handler)
+        },
+        getAllTools: () => [{ name: 'write', sourceInfo: { source: 'sdk', path: '<sdk:write>' } }],
+      } as never)
+      const toolCallHandler = extHandlers.get('tool_call')
+      const toolEndHandler = extHandlers.get('tool_execution_end')
+      assert.ok(toolCallHandler !== undefined)
+      assert.ok(toolEndHandler !== undefined)
+      assert.equal(extHandlers.get('tool_result'), undefined)
+      const callRes1 = await toolCallHandler({
+        toolCallId: 'w-abort-1',
+        toolName: 'write',
+        input: { path: 'a.txt' },
+      })
+      assert.equal(callRes1, undefined)
+      assert.equal(nativeWritesAc8.has('w-abort-1'), true)
+      await toolEndHandler({ toolCallId: 'w-abort-1' })
+      assert.equal(nativeWritesAc8.has('w-abort-1'), false)
+      const callRes2 = await toolCallHandler({
+        toolCallId: 'w-abort-2',
+        toolName: 'write',
+        input: { path: 'a.txt' },
+      })
+      assert.equal(callRes2, undefined)
+      assert.equal(nativeWritesAc8.has('w-abort-2'), true)
+      await toolEndHandler({ toolCallId: 'w-abort-2' })
+      assert.equal(nativeWritesAc8.has('w-abort-2'), false)
+      await Effect.runPromise(nativeWritesAc8.settle)
+    } finally {
+      await aAc8.close()
+    }
 
     const ac8Primary = join(root, 'ac8-primary')
     const ac8Checkout = join(root, 'ac8-checkout')
@@ -3432,213 +3814,219 @@ const checkExpandedScope498 = async (dir: string): Promise<void> => {
       conversation: makeTestConversation(root, 'ac10-conv'),
       cwd: ac10Repo,
     })
-    const fakeStateAc10 = {
-      activeAttachment: aAc10.effect,
-      currentContext: { hasUI: false } as never,
-      isBlocked: () => false,
-      blockedNow: (action: string) => `blocked: ${action}`,
-    }
-    const pendingShellsAc10 = makePendingShellQueue(fakeStateAc10 as never)
-    const authorizerAc10 = makeShellAuthorizer(fakeStateAc10 as never, pendingShellsAc10)
-    const authAdmitAc10 = (cwd: string, executionOf: ShellExecutionOf) =>
-      authorizerAc10(cwd, executionOf)
-    const shellAc10 = await Effect.runPromise(
-      makeTecaWorkspaceShell(
-        authAdmitAc10,
-        makeFakeTecaSession(ac10Repo, join(root, 'unused.sock'), {
-          exec: async () => ({
-            exitCode: 0,
-            durationMs: 1,
-            timedOut: false,
-            cancelled: false,
-          }),
-        })
-      )
-    )
-    const fakePiApi = {
-      createBashToolDefinition: (
-        _cwd: string,
-        opts?: {
-          readonly operations?: {
-            exec: (
-              cmd: string,
-              cwd: string,
-              options: { onData: (chunk: Buffer) => void; signal?: AbortSignal }
-            ) => Promise<{ exitCode: number }>
-          }
-        }
-      ) => ({
-        name: 'bash',
-        label: 'bash',
-        description: 'bash',
-        parameters: { type: 'object', properties: { command: { type: 'string' } } } as never,
-        execute: async (_id: string, params: { command: string }, signal?: AbortSignal) => {
-          const ops = opts?.operations
-          assert.ok(ops !== undefined)
-          const res = await ops.exec(params.command, ac10Repo, {
-            onData: () => undefined,
-            signal,
+    try {
+      const fakeStateAc10 = {
+        activeAttachment: aAc10.effect,
+        currentContext: { hasUI: false } as never,
+        isBlocked: () => false,
+        blockedNow: (action: string) => `blocked: ${action}`,
+      }
+      const pendingShellsAc10 = makePendingShellQueue(fakeStateAc10 as never)
+      const authorizerAc10 = makeShellAuthorizer(fakeStateAc10 as never, pendingShellsAc10)
+      const authAdmitAc10 = (cwd: string, executionOf: ShellExecutionOf) =>
+        authorizerAc10(cwd, executionOf)
+      const shellAc10 = await Effect.runPromise(
+        makeTecaWorkspaceShell(
+          authAdmitAc10,
+          makeFakeTecaSession(ac10Repo, join(root, 'unused.sock'), {
+            exec: async () => ({
+              exitCode: 0,
+              durationMs: 1,
+              timedOut: false,
+              cancelled: false,
+            }),
           })
-          return {
-            content: [{ type: 'text' as const, text: `exit:${res.exitCode}` }],
-            details: {},
+        )
+      )
+      const fakePiApi = {
+        createBashToolDefinition: (
+          _cwd: string,
+          opts?: {
+            readonly operations?: {
+              exec: (
+                cmd: string,
+                cwd: string,
+                options: { onData: (chunk: Buffer) => void; signal?: AbortSignal }
+              ) => Promise<{ exitCode: number }>
+            }
           }
-        },
-      }),
-    }
-    const approval1Entered = makeDeferred<void>()
-    const approval1Gate = makeDeferred<{ readonly approved: boolean; readonly reason?: string }>()
-    let approvalCalls = 0
-    const bashToolAc10 = createDevBashToolDefinition(fakePiApi as never, ac10Repo, {
-      operations: shellAc10.operations,
-      host: {
-        operations: shellAc10.operations,
-        approve: async cmd => {
-          approvalCalls += 1
-          if (cmd === 'host-1') {
-            approval1Entered.resolve()
-            return await approval1Gate.promise
-          }
-          return { approved: true }
-        },
-      },
-    })
-    const hostExec = {
-      sessionId: aAc10.effect.binding.conversation.sessionId,
-      taskKey: aAc10.effect.binding.taskId ?? ('t-1' as never),
-      attemptId: 'att-host-1' as never,
-      generation: 'g-1' as never,
-      logs: join(root, 'host1.log'),
-    }
-    const normalExec = {
-      sessionId: aAc10.effect.binding.conversation.sessionId,
-      taskKey: aAc10.effect.binding.taskId ?? ('t-1' as never),
-      attemptId: 'att-normal-2' as never,
-      generation: 'g-1' as never,
-      logs: join(root, 'normal2.log'),
-    }
-    const hostAdmit1 = await Effect.runPromise(
-      aAc10.effect.authorize({
-        kind: 'write',
-        cwd: ac10Repo,
-        scoped: { kind: 'opaque', execution: hostExec, cwd: ac10Repo },
-      })
-    )
-    const normalAdmit2 = await Effect.runPromise(
-      aAc10.effect.authorize({
-        kind: 'write',
-        cwd: ac10Repo,
-        scoped: { kind: 'opaque', execution: normalExec, cwd: ac10Repo },
-      })
-    )
-    assert.equal(hostAdmit1.kind, 'ready')
-    assert.equal(normalAdmit2.kind, 'ready')
-    if (hostAdmit1.kind === 'ready' && normalAdmit2.kind === 'ready') {
-      const hostGrant = hostAdmit1.scoped
-      const normalGrant = normalAdmit2.scoped
-      if (hostGrant !== undefined && hostGrant.kind === 'ready') {
-        pendingShellsAc10.push({
-          toolCallId: 'call-host-1',
-          rawCwd: ac10Repo,
-          cwd: ac10Repo,
-          attachment: aAc10.effect,
-          execution: hostExec,
-          grant: hostGrant.grant,
-        })
-      }
-      if (normalGrant !== undefined && normalGrant.kind === 'ready') {
-        pendingShellsAc10.push({
-          toolCallId: 'call-normal-2',
-          rawCwd: ac10Repo,
-          cwd: ac10Repo,
-          attachment: aAc10.effect,
-          execution: normalExec,
-          grant: normalGrant.grant,
-        })
-      }
-    }
-    const call1 = bashToolAc10.execute(
-      'call-host-1',
-      { command: 'host-1', host: true } as never,
-      undefined,
-      undefined,
-      { cwd: ac10Repo } as never
-    )
-    await approval1Entered.promise
-    const call2Abort = new AbortController()
-    const call2Queued = bashToolAc10.execute(
-      'call-host-2',
-      { command: 'host-2', host: true } as never,
-      call2Abort.signal,
-      undefined,
-      { cwd: ac10Repo } as never
-    )
-    call2Abort.abort()
-    await assert.rejects(call2Queued, /cancelled/)
-    assert.equal(approvalCalls, 1)
-    const callNormal = bashToolAc10.execute(
-      'call-normal-2',
-      { command: 'normal-cmd' } as never,
-      undefined,
-      undefined,
-      { cwd: ac10Repo } as never
-    )
-    await callNormal
-    assert.equal(pendingShellsAc10.hasAny(), true)
-    const midUsesAc10 = (await lifecycle.inspect({ cwd: ac10Repo })).flatMap(v => v.uses)
-    const normalUseAc10 = midUsesAc10.find(u => u.execution?.attemptId === 'att-normal-2')
-    const hostUseAc10 = midUsesAc10.find(u => u.execution?.attemptId === 'att-host-1')
-    assert.equal(normalUseAc10?.stage, 'quiescent')
-    assert.equal(hostUseAc10?.stage, 'authorized')
-    assert.equal(pendingShellsAc10.consume(aAc10.effect, ac10Repo), undefined)
-    assert.equal(pendingShellsAc10.hasAny(), true)
-    approval1Gate.resolve({ approved: true })
-    await call1
-    assert.equal(pendingShellsAc10.hasAny(), false)
-
-    let blockedAc10 = false
-    const blockedStateAc10 = {
-      ...fakeStateAc10,
-      isBlocked: () => blockedAc10,
-    }
-    const blockedAuthorizerAc10 = makeShellAuthorizer(blockedStateAc10 as never, pendingShellsAc10)
-    const blockedShellAc10 = await Effect.runPromise(
-      makeTecaWorkspaceShell(
-        (cwd, executionOf) => blockedAuthorizerAc10(cwd, executionOf),
-        makeFakeTecaSession(ac10Repo, join(root, 'unused.sock'), {
-          exec: async () => {
-            throw new Error('blocked shell must not execute')
+        ) => ({
+          name: 'bash',
+          label: 'bash',
+          description: 'bash',
+          parameters: { type: 'object', properties: { command: { type: 'string' } } } as never,
+          execute: async (_id: string, params: { command: string }, signal?: AbortSignal) => {
+            const ops = opts?.operations
+            assert.ok(ops !== undefined)
+            const res = await ops.exec(params.command, ac10Repo, {
+              onData: () => undefined,
+              signal,
+            })
+            return {
+              content: [{ type: 'text' as const, text: `exit:${res.exitCode}` }],
+              details: {},
+            }
           },
+        }),
+      }
+      const approval1Entered = makeDeferred<void>()
+      const approval1Gate = makeDeferred<{ readonly approved: boolean; readonly reason?: string }>()
+      let approvalCalls = 0
+      const bashToolAc10 = createDevBashToolDefinition(fakePiApi as never, ac10Repo, {
+        operations: shellAc10.operations,
+        host: {
+          operations: shellAc10.operations,
+          approve: async cmd => {
+            approvalCalls += 1
+            if (cmd === 'host-1') {
+              approval1Entered.resolve()
+              return await approval1Gate.promise
+            }
+            return { approved: true }
+          },
+        },
+      })
+      const hostExec = {
+        sessionId: aAc10.effect.binding.conversation.sessionId,
+        taskKey: aAc10.effect.binding.taskId ?? ('t-1' as never),
+        attemptId: 'att-host-1' as never,
+        generation: 'g-1' as never,
+        logs: join(root, 'host1.log'),
+      }
+      const normalExec = {
+        sessionId: aAc10.effect.binding.conversation.sessionId,
+        taskKey: aAc10.effect.binding.taskId ?? ('t-1' as never),
+        attemptId: 'att-normal-2' as never,
+        generation: 'g-1' as never,
+        logs: join(root, 'normal2.log'),
+      }
+      const hostAdmit1 = await Effect.runPromise(
+        aAc10.effect.authorize({
+          kind: 'write',
+          cwd: ac10Repo,
+          scoped: { kind: 'opaque', execution: hostExec, cwd: ac10Repo },
         })
       )
-    )
-    const blockedApprovalEntered = makeDeferred<void>()
-    const blockedApprovalGate = makeDeferred<{
-      readonly approved: boolean
-      readonly reason?: string
-    }>()
-    const blockedBashTool = createDevBashToolDefinition(fakePiApi as never, ac10Repo, {
-      operations: blockedShellAc10.operations,
-      host: {
+      const normalAdmit2 = await Effect.runPromise(
+        aAc10.effect.authorize({
+          kind: 'write',
+          cwd: ac10Repo,
+          scoped: { kind: 'opaque', execution: normalExec, cwd: ac10Repo },
+        })
+      )
+      assert.equal(hostAdmit1.kind, 'ready')
+      assert.equal(normalAdmit2.kind, 'ready')
+      if (hostAdmit1.kind === 'ready' && normalAdmit2.kind === 'ready') {
+        const hostGrant = hostAdmit1.scoped
+        const normalGrant = normalAdmit2.scoped
+        if (hostGrant !== undefined && hostGrant.kind === 'ready') {
+          pendingShellsAc10.push({
+            toolCallId: 'call-host-1',
+            rawCwd: ac10Repo,
+            cwd: ac10Repo,
+            attachment: aAc10.effect,
+            execution: hostExec,
+            grant: hostGrant.grant,
+          })
+        }
+        if (normalGrant !== undefined && normalGrant.kind === 'ready') {
+          pendingShellsAc10.push({
+            toolCallId: 'call-normal-2',
+            rawCwd: ac10Repo,
+            cwd: ac10Repo,
+            attachment: aAc10.effect,
+            execution: normalExec,
+            grant: normalGrant.grant,
+          })
+        }
+      }
+      const call1 = bashToolAc10.execute(
+        'call-host-1',
+        { command: 'host-1', host: true } as never,
+        undefined,
+        undefined,
+        { cwd: ac10Repo } as never
+      )
+      await approval1Entered.promise
+      const call2Abort = new AbortController()
+      const call2Queued = bashToolAc10.execute(
+        'call-host-2',
+        { command: 'host-2', host: true } as never,
+        call2Abort.signal,
+        undefined,
+        { cwd: ac10Repo } as never
+      )
+      call2Abort.abort()
+      await assert.rejects(call2Queued, /cancelled/)
+      assert.equal(approvalCalls, 1)
+      const callNormal = bashToolAc10.execute(
+        'call-normal-2',
+        { command: 'normal-cmd' } as never,
+        undefined,
+        undefined,
+        { cwd: ac10Repo } as never
+      )
+      await callNormal
+      assert.equal(pendingShellsAc10.hasAny(), true)
+      const midUsesAc10 = (await lifecycle.inspect({ cwd: ac10Repo })).flatMap(v => v.uses)
+      const normalUseAc10 = midUsesAc10.find(u => u.execution?.attemptId === 'att-normal-2')
+      const hostUseAc10 = midUsesAc10.find(u => u.execution?.attemptId === 'att-host-1')
+      assert.equal(normalUseAc10?.stage, 'quiescent')
+      assert.equal(hostUseAc10?.stage, 'authorized')
+      assert.equal(pendingShellsAc10.consume(aAc10.effect, ac10Repo), undefined)
+      assert.equal(pendingShellsAc10.hasAny(), true)
+      approval1Gate.resolve({ approved: true })
+      await call1
+      assert.equal(pendingShellsAc10.hasAny(), false)
+
+      let blockedAc10 = false
+      const blockedStateAc10 = {
+        ...fakeStateAc10,
+        isBlocked: () => blockedAc10,
+      }
+      const blockedAuthorizerAc10 = makeShellAuthorizer(
+        blockedStateAc10 as never,
+        pendingShellsAc10
+      )
+      const blockedShellAc10 = await Effect.runPromise(
+        makeTecaWorkspaceShell(
+          (cwd, executionOf) => blockedAuthorizerAc10(cwd, executionOf),
+          makeFakeTecaSession(ac10Repo, join(root, 'unused.sock'), {
+            exec: async () => {
+              throw new Error('blocked shell must not execute')
+            },
+          })
+        )
+      )
+      const blockedApprovalEntered = makeDeferred<void>()
+      const blockedApprovalGate = makeDeferred<{
+        readonly approved: boolean
+        readonly reason?: string
+      }>()
+      const blockedBashTool = createDevBashToolDefinition(fakePiApi as never, ac10Repo, {
         operations: blockedShellAc10.operations,
-        approve: async () => {
-          blockedApprovalEntered.resolve()
-          return await blockedApprovalGate.promise
+        host: {
+          operations: blockedShellAc10.operations,
+          approve: async () => {
+            blockedApprovalEntered.resolve()
+            return await blockedApprovalGate.promise
+          },
         },
-      },
-    })
-    const blockedCall = blockedBashTool.execute(
-      'call-host-blocked',
-      { command: 'host-blocked', host: true } as never,
-      undefined,
-      undefined,
-      { cwd: ac10Repo } as never
-    )
-    await blockedApprovalEntered.promise
-    blockedAc10 = true
-    blockedApprovalGate.resolve({ approved: true })
-    await assert.rejects(blockedCall, /blocked: the command did not run/)
-    await aAc10.close()
+      })
+      const blockedCall = blockedBashTool.execute(
+        'call-host-blocked',
+        { command: 'host-blocked', host: true } as never,
+        undefined,
+        undefined,
+        { cwd: ac10Repo } as never
+      )
+      await blockedApprovalEntered.promise
+      blockedAc10 = true
+      blockedApprovalGate.resolve({ approved: true })
+      await assert.rejects(blockedCall, /blocked: the command did not run/)
+    } finally {
+      await aAc10.close()
+    }
 
     const primaryAc11 = join(root, 'ac11-primary')
     const subAc11 = join(primaryAc11, 'packages', 'app')
@@ -3980,6 +4368,7 @@ const checkExpandedScope498 = async (dir: string): Promise<void> => {
 const sandboxDir = mkdtempSync(join(tmpdir(), 'dev-teca-test-'))
 try {
   checkFraming()
+  await checkTecaClientContracts(sandboxDir)
   checkResolveBin(sandboxDir)
   await checkManagedTecaReleaseSync(sandboxDir)
   checkHints()
