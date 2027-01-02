@@ -1188,7 +1188,10 @@ try {
         { action: 'isolate', newBranch: 'feat/test', from: 'main' },
       ]
       for (const input of accepted) assert.deepEqual(validate(input), input)
-      assert.throws(() => validate({ action: 'resume', taskId: '123456', unknown: true }))
+      assert.throws(
+        () => validate({ action: 'resume', taskId: '123456', unknown: true }),
+        /unknown: unknown field/
+      )
       assert.ok(
         !JSON.stringify(parameters).includes('"null"'),
         'an omitted field is absent, never null: the decoder refuses null, so the schema must not offer it'

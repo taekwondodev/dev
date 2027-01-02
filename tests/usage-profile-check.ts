@@ -2120,7 +2120,7 @@ try {
         assert.equal(refused.status, 1, refused.stdout)
         assert.match(refused.stderr, reason)
       }
-      assert.throws(() => readdirSync(join(root, 'refused')))
+      assert.throws(() => readdirSync(join(root, 'refused')), { code: 'ENOENT' })
 
       const exportDirectory = join(root, 'export')
       const exported = await maintain('--data-home', entryHome, '--export', exportDirectory)
@@ -2425,7 +2425,7 @@ try {
           /--conversations and --timeline take only --data-home and cannot be combined/
         )
       }
-      assert.throws(() => readdirSync(join(root, 'conversations-export')))
+      assert.throws(() => readdirSync(join(root, 'conversations-export')), { code: 'ENOENT' })
       assert.deepEqual(digestTree(conversationsHome), before)
       assert.deepEqual(readdirSync(conversationsHome).toSorted(), ['child-sessions', 'sessions'])
     }
