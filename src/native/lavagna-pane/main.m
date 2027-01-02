@@ -300,6 +300,7 @@ static BOOL theme_is_dark(PaneRGB bg) {
 @property (nonatomic, assign) double lastMouseCssX;
 @property (nonatomic, assign) double lastMouseCssY;
 @property (nonatomic, assign) double lastHoverTime;
+@property (nonatomic, assign) NSTimeInterval lastDragTime;
 @property (nonatomic, assign) double lastClickTime;
 @property (nonatomic, assign) double lastClickX;
 @property (nonatomic, assign) double lastClickY;
@@ -532,8 +533,9 @@ static BOOL theme_is_dark(PaneRGB bg) {
     }
     CGFloat cw = [self cssW];
     CGFloat ch = [self cssH];
-    // Position onscreen at alpha 0.005 behind desktop with mouse passthrough so macOS
-    // keeps document.visibilityState === "visible" and runs rAF / compositing at full 60fps
+    // Position onscreen at near-zero alpha floating above normal/fullscreen windows with mouse
+    // passthrough so macOS WindowServer never marks the window occluded, keeping
+    // document.visibilityState === "visible" and rAF / compositing running at full 60fps
     // while remaining invisible and never stealing focus or pointer events.
     self.window = [[OffscreenKeyWindow alloc] initWithContentRect:NSMakeRect(0, 0, cw, ch)
                                                         styleMask:NSWindowStyleMaskBorderless
@@ -543,11 +545,12 @@ static BOOL theme_is_dark(PaneRGB bg) {
         NSWindowCollectionBehaviorCanJoinAllSpaces |
         NSWindowCollectionBehaviorStationary |
         NSWindowCollectionBehaviorIgnoresCycle |
-        NSWindowCollectionBehaviorTransient;
+        NSWindowCollectionBehaviorTransient |
+        NSWindowCollectionBehaviorFullScreenAuxiliary;
     self.window.opaque = NO;
-    self.window.alphaValue = 0.005;
+    self.window.alphaValue = 0.001;
     self.window.ignoresMouseEvents = YES;
-    self.window.level = kCGDesktopWindowLevel;
+    self.window.level = NSFloatingWindowLevel;
     self.window.hasShadow = NO;
     self.window.releasedWhenClosed = NO;
 
@@ -578,6 +581,7 @@ static BOOL theme_is_dark(PaneRGB bg) {
 
     NSString *inject = @"(function(){"
         "let scheduled = false;"
+        "let suppressScrollPingUntil = 0;"
         "function ping(){"
         "  if (scheduled) return; scheduled = true;"
         "  requestAnimationFrame(function(){ scheduled = false; try { window.webkit.messageHandlers.dlvpDirty.postMessage(1); } catch(e){} });"
@@ -598,14 +602,16 @@ static BOOL theme_is_dark(PaneRGB bg) {
         "        const prevT = cur.scrollTop, prevL = cur.scrollLeft;"
         "        if (canY) cur.scrollTop += dy;"
         "        if (canX) cur.scrollLeft += dx;"
-        "        if (cur.scrollTop !== prevT || cur.scrollLeft !== prevL) return true;"
+        "        if (cur.scrollTop !== prevT || cur.scrollLeft !== prevL) { suppressScrollPingUntil = performance.now() + 90; return true; }"
         "      }"
         "    }"
         "    cur = cur.parentElement;"
         "  }"
         "  const px = window.scrollX, py = window.scrollY;"
         "  window.scrollBy(dx, dy);"
-        "  return (window.scrollX !== px || window.scrollY !== py);"
+        "  const moved = (window.scrollX !== px || window.scrollY !== py);"
+        "  if (moved) suppressScrollPingUntil = performance.now() + 90;"
+        "  return moved;"
         "};"
         "window.__dlvpEdit = function(cmd){"
         "  const el = document.activeElement;"
@@ -683,7 +689,7 @@ static BOOL theme_is_dark(PaneRGB bg) {
         "document.addEventListener('DOMContentLoaded', function(){"
         "  const mo = new MutationObserver(ping);"
         "  mo.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });"
-        "  window.addEventListener('scroll', ping, true);"
+        "  window.addEventListener('scroll', function(){ if (performance.now() < suppressScrollPingUntil) return; ping(); }, true);"
         "  window.addEventListener('input', ping, true);"
         "  window.addEventListener('change', ping, true);"
         "  window.addEventListener('click', ping, true);"
@@ -697,6 +703,7 @@ static BOOL theme_is_dark(PaneRGB bg) {
         "  let lastHoverEl = null;"
         "  const HOVER_SEL = 'button,a,[role=\"button\"],.dline,.md-block,.bench-metric-row,.bench-case-row,.bench-bar,.vis-pin-host,.vis-pin-shield,.file-item,.toc-item,.md-opt-btn';"
         "  document.addEventListener('mouseover', function(e){"
+        "    if (performance.now() < suppressScrollPingUntil) return;"
         "    const hit = e.target && e.target.closest ? e.target.closest(HOVER_SEL) : null;"
         "    if (hit !== lastHoverEl) { lastHoverEl = hit; ping(); }"
         "  }, true);"
@@ -1106,6 +1113,8 @@ static BOOL theme_is_dark(PaneRGB bg) {
 
     if (isMotion) {
         if (self.leftDown) {
+            if (ts - self.lastDragTime < 0.016) return;
+            self.lastDragTime = ts;
             NSEvent *ev = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDragged
                                              location:winPt
                                         modifierFlags:mods

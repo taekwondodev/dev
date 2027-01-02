@@ -117,18 +117,58 @@ export function routeFlowEdges(input: RouteFlowInput): { paths: Pt[][]; labels: 
       }
       const laneY = maxBotSpan + 16 + returnLaneIdx * 16
       returnLaneIdx += 1
-      path = [
-        { x: outX, y: rb.y1 + 2 },
-        { x: outX, y: laneY },
-        { x: tx, y: laneY },
-        { x: tx, y: ty },
-      ]
+      let blockedBelowB = false
+      let maxRightInColB = rb.x1
+      let blockedBelowA = false
+      let minLeftInColA = ra.x0
+      for (let v = 0; v < n; v++) {
+        const lv = layer[v] ?? 0
+        const rv = nRects[v]
+        if (!rv) continue
+        if (lv === lb) {
+          maxRightInColB = Math.max(maxRightInColB, rv.x1)
+          if (v !== b && rv.y0 > rb.y1) blockedBelowB = true
+        }
+        if (lv === la) {
+          minLeftInColA = Math.min(minLeftInColA, rv.x0)
+          if (v !== a && rv.y0 > ra.y1) blockedBelowA = true
+        }
+      }
+      const rightOff = outIdx * 12
+      const leftOff = inIdx * 12
+      const clearRightX = maxRightInColB + 18 + rightOff
+      const clearLeftX = minLeftInColA - 18 - leftOff
+      path = []
+      if (blockedBelowB) {
+        path.push(
+          { x: rb.x1 + 2, y: rcy(rb) },
+          { x: clearRightX, y: rcy(rb) },
+          { x: clearRightX, y: laneY }
+        )
+      } else {
+        path.push({ x: outX, y: rb.y1 + 2 }, { x: outX, y: laneY })
+      }
+      if (blockedBelowA) {
+        path.push(
+          { x: clearLeftX, y: laneY },
+          { x: clearLeftX, y: rcy(ra) },
+          { x: ra.x0 - 3, y: rcy(ra) }
+        )
+      } else {
+        path.push({ x: tx, y: laneY }, { x: tx, y: ty })
+      }
     } else {
       const p: Pt = { x: ra.x1 + 2, y: rcy(ra) + off }
       const qPt: Pt = { x: rb.x0 - 3, y: rcy(rb) + off }
       const sameRow = Math.abs(p.y - qPt.y) < 1
       const midX = (p.x + qPt.x) / 2
-      const direct: Pt[] = sameRow ? [p, qPt] : [p, { x: midX, y: p.y }, { x: midX, y: qPt.y }, qPt]
+      let bendX = midX
+      if (lb === la + 1) {
+        bendX = p.y < qPt.y ? Math.min(p.x + 18, midX) : Math.max(qPt.x - 18, midX)
+      }
+      const direct: Pt[] = sameRow
+        ? [p, qPt]
+        : [p, { x: bendX, y: p.y }, { x: bendX, y: qPt.y }, qPt]
       if (lb - la <= 1 || !pathHitsAnyNode(direct, nRects, a, b)) {
         path = direct
       } else {
@@ -177,10 +217,14 @@ export function routeFlowEdges(input: RouteFlowInput): { paths: Pt[][]; labels: 
     const maxX = Math.max(bestP1.x, bestP2.x)
     const mx = (bestP1.x + bestP2.x) / 2
     const my = (bestP1.y + bestP2.y) / 2
-    const x0 =
-      bestHorizLen >= sz.x + 16
-        ? Math.max(minX + 8, Math.min(mx - sz.x / 2, maxX - 8 - sz.x))
-        : mx - sz.x / 2
+    const loBound = rev[e] ? minX + 8 : Math.max(minX + 6, ra.x1 + 6)
+    const hiBound = rev[e] ? maxX - 8 : Math.min(maxX - 6, rb.x0 - 6)
+    let x0 = mx - sz.x / 2
+    if (hiBound - loBound >= sz.x) {
+      x0 = Math.max(loBound, Math.min(mx - sz.x / 2, hiBound - sz.x))
+    } else if (bestHorizLen >= sz.x + 16) {
+      x0 = Math.max(minX + 8, Math.min(mx - sz.x / 2, maxX - 8 - sz.x))
+    }
     const cand: Rect = { x0, y0: my - labelClr - sz.y, x1: x0 + sz.x, y1: my - labelClr }
     const collides =
       nRects.some(r => hitR(cand, r)) ||
