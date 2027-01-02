@@ -5,7 +5,6 @@ type Tone = 0 | 1 | 2 | 3
 interface Elem {
   label: string
   tone: Tone
-  badge: number
 }
 type Edge = Elem & { from: number; to: number; dashed: boolean }
 type Group = Elem & { members: number[] }
@@ -27,14 +26,13 @@ interface Style {
 }
 
 const TONE_CLASS = ['dg-neutral', 'dg-change', 'dg-risk', 'dg-problem']
-const [MARGIN, BADGE_R, BOX_PX, BOX_PY, BOX_MIN_W, ARROW_H, STEP_GAP] = [12, 8.5, 12, 8, 72, 8, 14]
+const [MARGIN, BOX_PX, BOX_PY, BOX_MIN_W, ARROW_H, STEP_GAP] = [12, 12, 8, 72, 8, 14]
 const [LABEL_INSET, LABEL_CLR, GRP_PX, GRP_PY, GRP_TPAD, PAIR_OFF] = [20, 4, 12, 10, 6, 8]
-const BADGE_SP = 4 + 2 * BADGE_R
 
 const NAME_ST: Style = { size: 13, weight: 700, lead: 16 }
 const TEXT_ST: Style = { size: 12, weight: 400, lead: 15 }
 const NOTE_ST: Style = { size: 12, weight: 650, lead: 15 }
-const EMPTY_E: Elem = { label: '', tone: 0, badge: 0 }
+const EMPTY_E: Elem = { label: '', tone: 0 }
 
 const MARKER_RE = /(?:^|\s+)([!?+])([1-9][0-9]?)?$/
 const GROUP_RE = /^group\s+([^:]+?)\s*:\s*(.*)$/
@@ -73,11 +71,9 @@ function measure(e: Elem, maxW: number, s: Style): Wrapped {
   const lines: string[] = []
   let cur = ''
   let best = 0
-  let last = 0
   const flush = (): void => {
     lines.push(cur)
-    last = wOf(cur)
-    best = Math.max(best, last)
+    best = Math.max(best, wOf(cur))
     cur = ''
   }
   for (const word of e.label.split(/\s+/).filter(Boolean)) {
@@ -98,7 +94,7 @@ function measure(e: Elem, maxW: number, s: Style): Wrapped {
     }
   }
   if (cur || lines.length === 0) flush()
-  return { lines, width: e.badge > 0 ? Math.max(best, last + 2 * BADGE_SP) : best }
+  return { lines, width: best }
 }
 
 function cleanLbl(text: string): string {
@@ -110,12 +106,11 @@ function cleanLbl(text: string): string {
 }
 
 function marker(text: string): { elem: Elem; rest: string } {
-  const elem: Elem = { label: '', tone: 0, badge: 0 }
+  const elem: Elem = { label: '', tone: 0 }
   const m = MARKER_RE.exec(text)
   if (!m) return { elem, rest: text.trim() }
   const tones: Record<string, Tone> = { '!': 3, '?': 2, '+': 1 }
   elem.tone = tones[m[1] ?? ''] ?? 0
-  if (m[2] !== undefined) elem.badge = Number.parseInt(m[2], 10)
   return { elem, rest: text.slice(0, m.index).trim() }
 }
 
@@ -133,7 +128,6 @@ function parseNodeTok(raw: string): { id: string; label: string; elem: Elem } {
     if (idx > 0 && s.endsWith(cl) && !/\s/.test(s.slice(0, idx).trim())) {
       const inner = marker(unquote(s.slice(idx + op.length, s.length - cl.length).trim()))
       out.elem.tone ||= inner.elem.tone
-      out.elem.badge ||= inner.elem.badge
       return { id: s.slice(0, idx).trim(), label: cleanLbl(inner.rest), elem: out.elem }
     }
   }
@@ -201,7 +195,7 @@ function parseFlow(
   const addNode = (canonRaw: string, elem: Elem): number => {
     const canon = cleanLbl(canonRaw)
     if (canon === '') return -1
-    if (elem.tone || elem.badge) tones.set(canon, elem)
+    if (elem.tone) tones.set(canon, elem)
     let idx = nIdx.get(canon)
     if (idx === undefined) {
       if (nodes.length >= 32) {
@@ -210,14 +204,11 @@ function parseFlow(
       }
       const p = tones.get(canon)
       idx = nodes.length
-      nodes.push({ label: canon, tone: p?.tone ?? 0, badge: p?.badge ?? 0 })
+      nodes.push({ label: canon, tone: p?.tone ?? 0 })
       nIdx.set(canon, idx)
-    } else if (elem.tone || elem.badge) {
+    } else if (elem.tone) {
       const target = nodes[idx]
-      if (target) {
-        target.tone = elem.tone
-        if (elem.badge > 0) target.badge = elem.badge
-      }
+      if (target) target.tone = elem.tone
     }
     const og = sgStack[0]
     const g = og === undefined ? undefined : groups[og]
@@ -262,7 +253,6 @@ function parseFlow(
           ? groups.push({
               label: cleanLbl(inn.rest) || 'Group',
               tone: o.elem.tone || inn.elem.tone,
-              badge: o.elem.badge || inn.elem.badge,
               members: [],
             }) - 1
           : -1
@@ -277,7 +267,6 @@ function parseFlow(
       const elem: Elem = {
         label: cleanLbl(nm.rest),
         tone: o.elem.tone || nm.elem.tone,
-        badge: o.elem.badge || nm.elem.badge,
       }
       expGrps.push({
         elem,
@@ -294,9 +283,8 @@ function parseFlow(
       let toRaw = edge.to
       if (!er.rest) {
         const tr = marker(toRaw)
-        if (tr.elem.tone || tr.elem.badge) {
+        if (tr.elem.tone) {
           er.elem.tone = tr.elem.tone
-          er.elem.badge = tr.elem.badge
           toRaw = tr.rest
         }
       }
@@ -307,7 +295,7 @@ function parseFlow(
         fail = true
         break
       }
-      const grp = { label: cleanLbl(er.rest), tone: er.elem.tone, badge: er.elem.badge }
+      const grp = { label: cleanLbl(er.rest), tone: er.elem.tone }
       edges.push({ ...grp, from, to, dashed: edge.dashed })
       continue
     }
@@ -360,7 +348,7 @@ function parseSeq(
     }
     if (parts.length >= 12) return -1
     const idx = parts.length
-    parts.push({ label, tone: elem.tone, badge: elem.badge })
+    parts.push({ label, tone: elem.tone })
     aliases.set(id, idx)
     aliases.set(label, idx)
     return idx
@@ -391,7 +379,6 @@ function parseSeq(
       addP(pm[1] ?? '', d.rest, {
         label: '',
         tone: elem.tone || d.elem.tone,
-        badge: elem.badge || d.elem.badge,
       })
       continue
     }
@@ -404,7 +391,6 @@ function parseSeq(
         steps.push({
           label,
           tone: elem.tone,
-          badge: elem.badge,
           note: true,
           from,
           to: from,
@@ -421,7 +407,6 @@ function parseSeq(
       steps.push({
         label: cleanLbl(ms[4] ?? ''),
         tone: elem.tone,
-        badge: elem.badge,
         note: false,
         from,
         to,
@@ -457,19 +442,8 @@ class Canvas {
       )
     this.buf.push('</text>')
   }
-  badge(x: number, y: number, n: number): void {
-    this.buf.push(
-      `<circle class="dg-badge" cx="${fmt(x)}" cy="${fmt(y)}" r="${fmt(BADGE_R)}"/><text class="dg-badge-text" x="${fmt(x)}" y="${fmt(y + 4.2)}" font-size="12" font-weight="800" text-anchor="middle">${n}</text>`
-    )
-  }
-  lbl(e: Elem, w: Wrapped, x: number, y: number, s: Style): void {
+  lbl(_e: Elem, w: Wrapped, x: number, y: number, s: Style): void {
     this.text(x, y, w.lines, s, 'middle', 'dg-text')
-    if (e.badge > 0 && w.lines.length > 0)
-      this.badge(
-        x + textW(w.lines.at(-1) ?? '', s.size, s.weight) / 2 + BADGE_SP - BADGE_R,
-        y + (w.lines.length - 1) * s.lead - 4,
-        e.badge
-      )
   }
   head(x: number, y: number, dir: number): void {
     this.buf.push(
@@ -615,13 +589,6 @@ function drawSeq(title: string, parts: readonly Elem[], steps: readonly Step[]):
       body.head(fx, ya + 14, -1)
       if (l.lines.length > 0) {
         body.text(fx + 32, y + TEXT_ST.size, l.lines, TEXT_ST, 'start', 'dg-text')
-        const lw = textW(l.lines.at(-1) ?? '', TEXT_ST.size, TEXT_ST.weight)
-        if (s.badge > 0)
-          body.badge(
-            fx + 32 + lw + BADGE_SP - BADGE_R,
-            y + TEXT_ST.size + (l.lines.length - 1) * TEXT_ST.lead - 4,
-            s.badge
-          )
       }
       y = Math.max(ya + 14, y + l.lines.length * TEXT_ST.lead) + STEP_GAP
     } else {
@@ -656,7 +623,6 @@ function drawSeq(title: string, parts: readonly Elem[], steps: readonly Step[]):
       'middle',
       'dg-name'
     )
-    if (e.badge > 0) cv.badge(cx + w / 2 - 2, MARGIN + 2, e.badge)
     cv.push('</g>')
   })
   cv.push(body.buf.join(''))
@@ -730,9 +696,11 @@ function layoutFlow(
     maxH = Math.max(maxH, sz.y)
   })
   const gap = zeros(nL)
-  edgesR.forEach(([a], e) => {
+  edgesR.forEach(([a, b], e) => {
     const r0 = layer[a] ?? 0
-    gap[r0] = Math.max(gap[r0] ?? 0, (elbls[e]?.x ?? 0) + 2 * LABEL_INSET)
+    const lblW = elbls[e]?.x ?? 0
+    const extra = lblW > 0 && (row[a] ?? 0) !== (row[b] ?? 0) ? 22 : 0
+    gap[r0] = Math.max(gap[r0] ?? 0, lblW + 2 * LABEL_INSET + extra)
   })
   if (td && gCnt > 0) {
     const minL = Array.from({ length: gCnt }, () => Number.POSITIVE_INFINITY)
@@ -809,12 +777,9 @@ function drawFlow(
   })
   const texts = edges.map(e => measure(e, 130, TEXT_ST))
   const pairs: [number, number][] = edges.map(e => [e.from, e.to])
-  const elbls: Pt[] = edges.map((e, i) => {
+  const elbls: Pt[] = edges.map((_e, i) => {
     const t = texts[i]
-    const sz: Pt =
-      t && t.lines.length === 0 && e.badge > 0
-        ? { x: 2 * BADGE_R, y: 2 * BADGE_R }
-        : { x: t?.width ?? 0, y: (t?.lines.length ?? 0) * TEXT_ST.lead }
+    const sz: Pt = { x: t?.width ?? 0, y: (t?.lines.length ?? 0) * TEXT_ST.lead }
     return td ? { x: sz.y, y: sz.x } : sz
   })
   const grpOf = Array.from({ length: nodes.length }, () => -1)
@@ -880,15 +845,6 @@ function drawFlow(
     cv.push(`<g class="${tcls(gr.tone)}">`)
     cv.rect('dg-group', r, 10)
     cv.text(r.x0 + GRP_TPAD, gy, t.lines, NOTE_ST, 'start', 'dg-group-name')
-    if (gr.badge > 0 && t.lines.length > 0) {
-      const bx =
-        r.x0 +
-        GRP_TPAD +
-        textW(t.lines.at(-1) ?? '', NOTE_ST.size, NOTE_ST.weight) +
-        BADGE_SP -
-        BADGE_R
-      cv.badge(bx, gy + (t.lines.length - 1) * NOTE_ST.lead - 4, gr.badge)
-    }
     cv.push('</g>')
   }
   edges.forEach((e, i) => {
@@ -902,9 +858,10 @@ function drawFlow(
     if (!emptyR(lr)) {
       const r = at(lr)
       const text = texts[i]
-      if (text && text.lines.length > 0)
+      if (text && text.lines.length > 0) {
+        cv.rect('dg-label-bg', { x0: r.x0 - 3, y0: r.y0 - 1, x1: r.x1 + 3, y1: r.y1 + 2 }, 3)
         cv.lbl(e, text, (r.x0 + r.x1) / 2, r.y0 + TEXT_ST.size, TEXT_ST)
-      else cv.badge((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2, e.badge)
+      }
     }
     cv.push('</g>')
   })
@@ -917,7 +874,6 @@ function drawFlow(
     cv.rect('dg-box', r, 6)
     const cy = r.y0 + (rh(r) - name.lines.length * NAME_ST.lead) / 2 + NAME_ST.size
     cv.text((r.x0 + r.x1) / 2, cy, name.lines, NAME_ST, 'middle', 'dg-name')
-    if (e.badge > 0) cv.badge(r.x1 - 2, r.y0 + 2, e.badge)
     cv.push('</g>')
   })
   return cv.svg(title, width, cv.legend(used, maxY + dy + 6, width) + MARGIN)

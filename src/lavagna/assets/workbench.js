@@ -2626,8 +2626,41 @@
 
     enhanceHScrollIn(body);
 
+    body.querySelectorAll(".diagram-frame").forEach((frame) => {
+      if (frame.querySelector(".diagram-zoom-btn")) return;
+      const svg = frame.querySelector(".diagram-svg");
+      if (!svg) return;
+      frame.prepend(el("div", { class: "diagram-toolbar" }, [
+        el("button", {
+          type: "button",
+          class: "diagram-zoom-btn",
+          title: "Zoom diagram",
+          "aria-label": "Zoom diagram",
+          text: "Zoom",
+          onclick: (ev) => {
+            ev.stopPropagation();
+            openDiagramModal(frame);
+          },
+        }),
+      ]));
+      let downX = 0;
+      let downY = 0;
+      svg.addEventListener("pointerdown", (ev) => {
+        downX = ev.clientX;
+        downY = ev.clientY;
+      });
+      svg.addEventListener("click", (ev) => {
+        if (ev.target && ev.target.closest && ev.target.closest("button, a")) return;
+        if (Math.hypot(ev.clientX - downX, ev.clientY - downY) > 5) return;
+        const sel = window.getSelection ? window.getSelection() : null;
+        if (sel && !sel.isCollapsed && String(sel).trim().length > 0) return;
+        ev.stopPropagation();
+        openDiagramModal(frame);
+      });
+    });
+
     body.addEventListener("mouseup", (ev) => {
-      if (ev.target && ev.target.closest && ev.target.closest(".md-decision, button, .composer-box, .comment-card, .hscroll-bar")) {
+      if (ev.target && ev.target.closest && ev.target.closest(".md-decision, button, .composer-box, .comment-card, .hscroll-bar, .diagram-frame")) {
         if (state.selPopover) hideSelectionPopover();
         return;
       }
@@ -4369,14 +4402,139 @@
     $("help-modal").hidden = true;
   }
 
+  let diagramModalState = { baseW: 0, baseH: 0, zoom: 0 };
+
+  function diagramNaturalSize(svg) {
+    const vb = svg.getAttribute("viewBox");
+    if (vb) {
+      const parts = vb.trim().split(/[\s,]+/).map(Number);
+      if (parts.length === 4 && parts[2] > 0 && parts[3] > 0) {
+        return { w: parts[2], h: parts[3] };
+      }
+    }
+    const w = Number(svg.getAttribute("width")) || svg.clientWidth || 640;
+    const h = Number(svg.getAttribute("height")) || svg.clientHeight || 360;
+    return { w, h };
+  }
+
+  function applyDiagramModalZoom(zoomPct) {
+    const body = $("diagram-modal-body");
+    const stage = $("diagram-modal-stage");
+    const label = $("diagram-zoom-label");
+    const svg = stage ? stage.querySelector("svg") : null;
+    if (!body || !stage || !label || !svg) return;
+    diagramModalState.zoom = zoomPct;
+    const { baseW, baseH } = diagramModalState;
+    if (zoomPct <= 0) {
+      const availW = Math.max(120, body.clientWidth - 36);
+      const availH = Math.max(120, body.clientHeight - 36);
+      const scale = Math.min(availW / baseW, availH / baseH, 3);
+      svg.style.width = Math.round(baseW * scale) + "px";
+      svg.style.height = Math.round(baseH * scale) + "px";
+      body.classList.remove("is-zoomed");
+      label.textContent = "Fit";
+    } else {
+      const scale = zoomPct / 100;
+      svg.style.width = Math.round(baseW * scale) + "px";
+      svg.style.height = Math.round(baseH * scale) + "px";
+      body.classList.add("is-zoomed");
+      label.textContent = zoomPct + "%";
+    }
+  }
+
+  function stepDiagramModalZoom(delta) {
+    if ($("diagram-modal").hidden) return;
+    let cur = diagramModalState.zoom;
+    if (cur <= 0) {
+      const body = $("diagram-modal-body");
+      const availW = Math.max(120, body.clientWidth - 36);
+      const availH = Math.max(120, body.clientHeight - 36);
+      const fitPct = Math.round(Math.min(availW / diagramModalState.baseW, availH / diagramModalState.baseH, 3) * 100);
+      cur = Math.max(50, Math.min(300, Math.round(fitPct / 25) * 25));
+    }
+    const next = Math.max(50, Math.min(300, cur + delta));
+    applyDiagramModalZoom(next);
+  }
+
+  function openDiagramModal(frame) {
+    const srcSvg = frame.querySelector(".diagram-svg");
+    if (!srcSvg) return;
+    if (state.selPopover) hideSelectionPopover();
+    const m = $("diagram-modal");
+    const stage = $("diagram-modal-stage");
+    const body = $("diagram-modal-body");
+    const fig = frame.closest(".diagram");
+    const cap = fig ? fig.querySelector(".diagram-caption") : null;
+    const title = (cap && cap.textContent && cap.textContent.trim()) || srcSvg.getAttribute("aria-label") || "Diagram";
+    $("diagram-modal-title").textContent = title;
+    const clone = srcSvg.cloneNode(true);
+    clone.style.minWidth = "";
+    clone.removeAttribute("width");
+    clone.removeAttribute("height");
+    stage.innerHTML = "";
+    stage.appendChild(clone);
+    const sz = diagramNaturalSize(srcSvg);
+    diagramModalState = { baseW: sz.w, baseH: sz.h, zoom: 0 };
+    m.classList.toggle("instant", lastInput === "key");
+    m.hidden = false;
+    body.scrollLeft = 0;
+    body.scrollTop = 0;
+    applyDiagramModalZoom(0);
+    $("diagram-modal-close").focus();
+  }
+
+  function closeDiagramModal() {
+    $("diagram-modal").hidden = true;
+    $("diagram-modal-stage").innerHTML = "";
+  }
+
   function bindGlobalUI() {
-    window.addEventListener("resize", () => { if (visualsView) visualsView.hintGen++; }, { passive: true });
+    window.addEventListener("resize", () => {
+      if (visualsView) visualsView.hintGen++;
+      if (!$("diagram-modal").hidden && diagramModalState.zoom <= 0) applyDiagramModalZoom(0);
+    }, { passive: true });
     // A click with detail 0 comes from Enter or Space on the focused button.
     $("help-toggle").addEventListener("click", (e) => openHelp(e.detail === 0));
     $("help-close").addEventListener("click", closeHelp);
     $("help-modal").addEventListener("click", (e) => {
       if (e.target === $("help-modal")) closeHelp();
     });
+    $("diagram-modal-close").addEventListener("click", closeDiagramModal);
+    $("diagram-modal").addEventListener("click", (e) => {
+      if (e.target === $("diagram-modal")) closeDiagramModal();
+    });
+    $("diagram-zoom-in").addEventListener("click", () => stepDiagramModalZoom(25));
+    $("diagram-zoom-out").addEventListener("click", () => stepDiagramModalZoom(-25));
+    $("diagram-zoom-fit").addEventListener("click", () => applyDiagramModalZoom(0));
+    const dmBody = $("diagram-modal-body");
+    let dmPan = false;
+    let dmStartX = 0;
+    let dmStartY = 0;
+    let dmScrollL = 0;
+    let dmScrollT = 0;
+    dmBody.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || diagramModalState.zoom <= 0) return;
+      dmPan = true;
+      dmStartX = e.clientX;
+      dmStartY = e.clientY;
+      dmScrollL = dmBody.scrollLeft;
+      dmScrollT = dmBody.scrollTop;
+      dmBody.classList.add("is-panning");
+      try { dmBody.setPointerCapture(e.pointerId); } catch {}
+    });
+    dmBody.addEventListener("pointermove", (e) => {
+      if (!dmPan) return;
+      dmBody.scrollLeft = dmScrollL - (e.clientX - dmStartX);
+      dmBody.scrollTop = dmScrollT - (e.clientY - dmStartY);
+    });
+    const endDmPan = (e) => {
+      if (!dmPan) return;
+      dmPan = false;
+      dmBody.classList.remove("is-panning");
+      try { dmBody.releasePointerCapture(e.pointerId); } catch {}
+    };
+    dmBody.addEventListener("pointerup", endDmPan);
+    dmBody.addEventListener("pointercancel", endDmPan);
     $("cancel-btn").addEventListener("click", onCancelClick);
     $("cancel-btn").addEventListener("blur", disarmCancel);
     $("send-btn").addEventListener("click", submitReview);
@@ -4413,6 +4571,15 @@
         return;
       }
       const typing = e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA" || e.target.tagName === "SELECT" || e.target.isContentEditable);
+      if (!$("diagram-modal").hidden) {
+        if (e.key === "Escape") { e.preventDefault(); closeDiagramModal(); return; }
+        if (!typing && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          if (e.key === "+" || e.key === "=") { e.preventDefault(); stepDiagramModalZoom(25); return; }
+          if (e.key === "-") { e.preventDefault(); stepDiagramModalZoom(-25); return; }
+          if (e.key === "0") { e.preventDefault(); applyDiagramModalZoom(0); return; }
+        }
+        return;
+      }
       if (e.key === "Escape") {
         if (state.cancelArmed) { e.preventDefault(); disarmCancel(); return; }
         if (!$("help-modal").hidden) { e.preventDefault(); closeHelp(); return; }

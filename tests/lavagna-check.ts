@@ -216,6 +216,109 @@ const run = async (): Promise<void> => {
       }
     }
 
+    const flowSvg = renderDiagramSvg(
+      'mermaid',
+      [
+        'flowchart LR',
+        '  A[Host renderer] --> B[Coda frame !1]',
+        '  B --> C[Policy di scarto ?1]',
+        '  C -->|coalesce| D[Coalescer +]',
+        '  C -->|drop oldest| E[Drop vecchi frame ?2]',
+        '  D --> F[Writer TTY]',
+        '  E --> F',
+        '  F --> G[Ack al host +]',
+        '  F --> H[Terminale lento !2]',
+        '  G -.->|credito| A',
+      ].join('\n')
+    )
+    assert.ok(flowSvg !== null, 'Flusso proposto flowchart should render SVG')
+    assert.ok(!flowSvg.includes('dg-badge'), 'numeric dg-badge elements must not be rendered')
+    for (const toneCls of ['dg-problem', 'dg-risk', 'dg-change', 'dg-neutral']) {
+      assert.ok(flowSvg.includes(toneCls), `Flusso proposto SVG must include ${toneCls}`)
+    }
+    assert.ok(flowSvg.includes('dg-label-bg'), 'edge labels must render dg-label-bg background')
+
+    const flowNodes: { label: string; x0: number; y0: number; x1: number; y1: number }[] = []
+    for (const m of flowSvg.matchAll(
+      /<rect class="dg-box" x="([^"]+)" y="([^"]+)" width="([^"]+)" height="([^"]+)" rx="6"\/>.*?<text class="dg-name"[^>]*>([^<]+)<\/text>/g
+    )) {
+      const x0 = Number(m[1])
+      const y0 = Number(m[2])
+      flowNodes.push({
+        label: m[5] ?? '',
+        x0,
+        y0,
+        x1: x0 + Number(m[3]),
+        y1: y0 + Number(m[4]),
+      })
+    }
+    assert.equal(flowNodes.length, 8, 'Flusso proposto diagram should have 8 node boxes')
+
+    const dropLblMatch = flowSvg.match(
+      /<rect class="dg-label-bg" x="([^"]+)" y="([^"]+)" width="([^"]+)" height="([^"]+)"[^>]*\/><text class="dg-text"[^>]*>drop oldest<\/text>/
+    )
+    assert.ok(dropLblMatch !== null, '"drop oldest" label with dg-label-bg should exist')
+    const dropBox = {
+      x0: Number(dropLblMatch[1]),
+      y0: Number(dropLblMatch[2]),
+      x1: Number(dropLblMatch[1]) + Number(dropLblMatch[3]),
+      y1: Number(dropLblMatch[2]) + Number(dropLblMatch[4]),
+    }
+    for (const name of ['Policy di scarto', 'Drop vecchi frame']) {
+      const nBox = flowNodes.find(b => b.label === name)
+      assert.ok(nBox !== undefined, `node "${name}" should be found`)
+      const overlaps =
+        dropBox.x0 < nBox.x1 && dropBox.x1 > nBox.x0 && dropBox.y0 < nBox.y1 && dropBox.y1 > nBox.y0
+      assert.ok(!overlaps, `"drop oldest" label overlaps "${name}"`)
+    }
+
+    const flowRoundedPaths = [...flowSvg.matchAll(/class="dg-line" d="([^"]+)"/g)]
+      .map(m => m[1] ?? '')
+      .filter(d => d.includes('Q'))
+    assert.ok(flowRoundedPaths.length >= 1, 'Flusso proposto must have rounded paths')
+    for (const d of flowRoundedPaths) {
+      const verts: [number, number][] = []
+      const tokens = d.match(/[MLQ]|-?\d+(?:\.\d+)?/g) ?? []
+      let idx = 0
+      while (idx < tokens.length) {
+        const op = tokens[idx]
+        if (op === 'M' || op === 'L') {
+          verts.push([Number(tokens[idx + 1]), Number(tokens[idx + 2])])
+          idx += 3
+        } else if (op === 'Q') {
+          verts.push(
+            [Number(tokens[idx + 1]), Number(tokens[idx + 2])],
+            [Number(tokens[idx + 3]), Number(tokens[idx + 4])]
+          )
+          idx += 5
+        } else {
+          idx += 1
+        }
+      }
+      for (let i = 0; i < verts.length - 1; i++) {
+        const [x1, y1] = verts[i] ?? [0, 0]
+        const [x2, y2] = verts[i + 1] ?? [0, 0]
+        for (const r of flowNodes) {
+          const hits =
+            Math.min(x1, x2) < r.x1 - 1 &&
+            Math.max(x1, x2) > r.x0 + 1 &&
+            Math.min(y1, y2) < r.y1 - 1 &&
+            Math.max(y1, y2) > r.y0 + 1
+          if (Math.abs(y1 - y2) < 0.5) {
+            assert.ok(
+              !hits,
+              `horizontal segment (${x1},${y1})->(${x2},${y2}) crossed box "${r.label}"`
+            )
+          } else if (Math.abs(x1 - x2) < 0.5) {
+            assert.ok(
+              !hits,
+              `vertical segment (${x1},${y1})->(${x2},${y2}) crossed box "${r.label}"`
+            )
+          }
+        }
+      }
+    }
+
     const csvBundle = loadLavagnaBundle({ mode: 'bench', cwd: repo, targets: [csvPath] })
     assert.equal(csvBundle.payload.bench?.source, 'csv')
     assert.equal(csvBundle.payload.bench?.runs.length, 2)
