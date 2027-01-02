@@ -41,7 +41,7 @@ const MAX_MODULE_LINES = 1000
 const PI_SUBPATH_ALLOWLIST = new Set(['src/core/pi-runtime.ts', 'src/core/pi-internals.ts'])
 const isPrivatePiPath = (source: string): boolean =>
   /(?:^|\/)node_modules\/@earendil-works\//.test(source) ||
-  /(?:^|\/)vendor\/pi\//.test(source) ||
+  /(?:^|\/)vendor\/dev-foundation\//.test(source) ||
   /(?:^|\/)\.dev\/pi-release\//.test(source) ||
   /@earendil-works\/[^/]+\/dist\//.test(source)
 export const EFFECT_BOUNDARY_ALLOWLIST = new Map<string, ReadonlySet<string>>([

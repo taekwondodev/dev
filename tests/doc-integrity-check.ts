@@ -282,19 +282,19 @@ await claim(
   () => {
     assert.ok(
       !existsSync(join(checkout, 'src', 'core', 'terminal-module-extension.ts')),
-      'terminal-module-extension.ts is removed in favor of the unified Pi dev-bundle'
+      'terminal-module-extension.ts is removed in favor of the unified runtime bundle'
     )
     const distEntries = [LAUNCHER_ENTRY, ...STANDALONE_ENTRIES]
     assert.ok(distEntries.length > 0)
     for (const entry of distEntries) {
       assert.ok(
-        !entry.includes('vendor/pi') && !entry.includes('dev-bundle'),
-        `dist-bundle entry ${entry} must remain outside vendor/pi and dev-bundle`
+        !entry.includes('vendor/dev-foundation') && !entry.includes('dev-bundle'),
+        `dist-bundle entry ${entry} must remain outside vendor/dev-foundation and dev-bundle`
       )
     }
     const distBundleSource = readFileSync(join(checkout, 'src', 'core', 'dist-bundle.ts'), 'utf8')
     assert.ok(!distBundleSource.includes('terminal-module-extension'))
-    assert.ok(!distBundleSource.includes('vendor/pi'))
+    assert.ok(!distBundleSource.includes('vendor/dev-foundation'))
   }
 )
 

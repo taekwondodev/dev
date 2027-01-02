@@ -350,7 +350,7 @@ const loadModules = (packageRoot: string): Effect.Effect<PickerModules, Reposito
     try: () => loadPiPickerModules(packageRoot),
     catch: cause =>
       new RepositoryPickerError({
-        message: `Cannot load Pi's terminal interface: ${errorText(cause)}`,
+        message: `Cannot load the Pi terminal interface: ${errorText(cause)}`,
         cause,
       }),
   })

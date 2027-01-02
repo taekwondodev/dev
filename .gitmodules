@@ -1,4 +1,4 @@
-[submodule "vendor/pi"]
-	path = vendor/pi
-	url = ../pi.git
+[submodule "vendor/dev-foundation"]
+	path = vendor/dev-foundation
+	url = ../dev-foundation.git
 	branch = dev

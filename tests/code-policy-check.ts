@@ -401,7 +401,7 @@ const files: Record<string, string> = {
     "export { importPiModule } from './pi-runtime.ts'",
     "export type { Theme } from '../../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js'",
     "export * from '@earendil-works/pi-coding-agent/dist/core/project-trust.js'",
-    "import type * as BadVendorPi from '../../vendor/pi/packages/coding-agent/dist/index.js'",
+    "import type * as BadVendorPi from '../../vendor/dev-foundation/packages/coding-agent/dist/index.js'",
     "export const d = () => import('../../.dev/pi-release/packages/coding-agent/dist/dev-bundle/index.js')",
     "export type { ParsedCodemodeSource } from '@earendil-works/pi-codemode/source'",
     'export type T = [typeof OkType, typeof OkTui, typeof OkCodemode, typeof BadNodeModules, typeof BadDist, typeof BadVendorPi]',

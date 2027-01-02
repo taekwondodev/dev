@@ -280,23 +280,23 @@ ensure_teca_image() {
 }
 
 install_dev() {
-  step "Cloning dev and its Pi submodule into $destination"
+  step "Cloning dev and its dev-foundation submodule into $destination"
   mkdir -p "$(dirname "$destination")"
   run "git clone of $git_base/dev" git clone --branch main --recurse-submodules -- "$git_base/dev" "$destination"
-  record "dev cloned with vendor/pi into $destination"
+  record "dev cloned with vendor/dev-foundation into $destination"
   cd "$destination"
 
-  step 'Installing dev and bundled Pi dependencies'
+  step 'Installing dev and dev-foundation dependencies'
   run 'npm ci --ignore-scripts' npm ci --ignore-scripts
-  run 'npm --prefix vendor/pi ci --ignore-scripts' npm --prefix vendor/pi ci --ignore-scripts
-  run 'npm --prefix vendor/pi run hydrate:model-data' npm --prefix vendor/pi run hydrate:model-data
+  run 'npm --prefix vendor/dev-foundation ci --ignore-scripts' npm --prefix vendor/dev-foundation ci --ignore-scripts
+  run 'npm --prefix vendor/dev-foundation run hydrate:model-data' npm --prefix vendor/dev-foundation run hydrate:model-data
 
   install_teca
 
   run 'npm run setup' npm run setup
   run "create $bin_dir" mkdir -p "$bin_dir"
   run "link $bin_link" ln -s "$destination/src/launcher.mjs" "$bin_link"
-  record "dev set up, Pi dev-bundle built, and $bin_link linked"
+  record "dev set up, runtime bundle built, and $bin_link linked"
 }
 
 offer_bridge() {

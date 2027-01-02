@@ -226,7 +226,7 @@ const formatTable = (result: BenchResult): string => {
   const labelWidth = Math.max(...rows.map(([label]) => label.length))
   const lines = [
     `Critical-path benchmark (${result.runs} measured runs after 1 warmup)`,
-    `Bundles: .dev/dist ${formatKiB(result.bundles.distBytes)}, vendor/pi dev-bundle ${formatKiB(result.bundles.piBundleBytes)}`,
+    `Bundles: .dev/dist ${formatKiB(result.bundles.distBytes)}, vendor/dev-foundation runtime bundle ${formatKiB(result.bundles.piBundleBytes)}`,
     '',
     ...rows.map(
       ([label, summary]) =>

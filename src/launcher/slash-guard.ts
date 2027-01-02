@@ -18,7 +18,6 @@ export const BUILTIN_SLASH_COMMAND_ARGS: ReadonlyMap<string, boolean> = new Map<
   ['export', true],
   ['import', true],
   ['share', false],
-  ['bug', true],
   ['copy', false],
   ['name', true],
   ['session', false],

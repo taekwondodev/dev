@@ -90,7 +90,7 @@ const buildPiInProcess = Effect.gen(function* () {
   if (!hasPiSubmoduleManifest() && !hasPiSubmoduleSource()) return undefined
   return yield* Effect.tryPromise({
     try: () => buildPiBundle(checkout),
-    catch: cause => failed('Cannot build the bundled Pi runtime', cause),
+    catch: cause => failed('Cannot build the runtime bundle', cause),
   })
 })
 
@@ -105,7 +105,7 @@ const buildArtifactsInProcess = Effect.gen(function* () {
   )
   yield* say(`native addon ready at ${nativePath}\n`)
   yield* say(`bundled entrypoints ready at ${distEntry}\n`)
-  if (piBuilt !== undefined) yield* say(`Pi dev-bundle ready at ${piBuilt.bundleDir}\n`)
+  if (piBuilt !== undefined) yield* say(`runtime bundle ready at ${piBuilt.bundleDir}\n`)
 })
 
 const recordUpdateCheckIfMain = Effect.gen(function* () {
@@ -185,7 +185,7 @@ const setup = Effect.fnUntraced(
       })
       yield* say(`native addon ready at ${bootstrapNative}\n`)
       yield* say(`bundled entrypoints ready at ${distEntry}\n`)
-      if (piBuilt !== undefined) yield* say(`Pi dev-bundle ready at ${piBuilt.bundleDir}\n`)
+      if (piBuilt !== undefined) yield* say(`runtime bundle ready at ${piBuilt.bundleDir}\n`)
     }
     const pi = yield* resolvePiPackage
     yield* linkPiDeclarations
@@ -300,8 +300,8 @@ const ensurePiSubmoduleReady = Effect.fnUntraced(function* (forceRefresh: boolea
   const piDir = piRepoRoot(checkout)
   const submoduleMissing = !(yield* fs.exists(join(piDir, 'package.json')))
   if (forceRefresh || submoduleMissing) {
-    yield* git(['submodule', 'update', '--init', '--recursive', '--', 'vendor/pi'])
-    yield* say('updated vendor/pi submodule\n')
+    yield* git(['submodule', 'update', '--init', '--recursive', '--', 'vendor/dev-foundation'])
+    yield* say('updated vendor/dev-foundation submodule\n')
   }
   const hasPiLockfile = yield* fs.exists(join(piDir, 'package-lock.json'))
   const hasPiNodeModules = yield* fs.exists(join(piDir, 'node_modules', 'typescript', 'bin', 'tsc'))
@@ -309,18 +309,18 @@ const ensurePiSubmoduleReady = Effect.fnUntraced(function* (forceRefresh: boolea
     const piInstall = yield* streamed('npm', ['ci', ...npmInstallFlags], {}, piDir)
     if (!piInstall.passed)
       return yield* new MaintenanceError({
-        message: `Updated dev, but installing vendor/pi dependencies failed; rerun npm --prefix vendor/pi ci --ignore-scripts && npm --prefix vendor/pi run hydrate:model-data && npm run build-pi:\n${lastLines(piInstall.output, 40)}`,
+        message: `Updated dev, but installing vendor/dev-foundation dependencies failed; rerun npm --prefix vendor/dev-foundation ci --ignore-scripts && npm --prefix vendor/dev-foundation run hydrate:model-data && npm run build-pi:\n${lastLines(piInstall.output, 40)}`,
       })
-    yield* say('reinstalled vendor/pi dependencies\n')
+    yield* say('reinstalled vendor/dev-foundation dependencies\n')
   }
   const hasModels = yield* hasHydratedPiModels(piDir)
   if (hasPiLockfile && (forceRefresh || !hasModels)) {
     const hydrate = yield* streamed('npm', ['run', 'hydrate:model-data'], {}, piDir)
     if (!hydrate.passed)
       return yield* new MaintenanceError({
-        message: `Updated dev, but hydrating Pi model data failed; rerun npm --prefix vendor/pi run hydrate:model-data && npm run build-pi:\n${lastLines(hydrate.output, 40)}`,
+        message: `Updated dev, but hydrating model data failed; rerun npm --prefix vendor/dev-foundation run hydrate:model-data && npm run build-pi:\n${lastLines(hydrate.output, 40)}`,
       })
-    yield* say('hydrated Pi model data\n')
+    yield* say('hydrated model data\n')
   }
 })
 
@@ -329,7 +329,7 @@ const syncPiSubmodule = Effect.fnUntraced(function* (previous: string, current: 
   if (!(yield* fs.exists(join(checkout, '.gitmodules')))) return
   const submoduleDiff = yield* run(
     'git',
-    ['diff', '--quiet', previous, current, '--', 'vendor/pi'],
+    ['diff', '--quiet', previous, current, '--', 'vendor/dev-foundation'],
     { exitCodes: [0, 1] }
   )
   yield* ensurePiSubmoduleReady(submoduleDiff.exitCode !== 0)

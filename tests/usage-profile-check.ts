@@ -1126,7 +1126,7 @@ try {
     }
   )
   await claim(
-    "a codemode result counts as declaring its own limit only when Pi's installed parser accepts its script's options line with a max_output_tokens, for leads and children, and the report lists each declared value; a later or sibling call that reuses the ID and copied fork history do not count",
+    'a codemode result counts as declaring its own limit only when the installed Pi parser accepts its script options line with a max_output_tokens, for leads and children, and the report lists each declared value; a later or sibling call that reuses the ID and copied fork history do not count',
     async () => {
       const { importFromPi } = await loadInstalledPi()
       const { parseCodemodeSource } = await importFromPi<{

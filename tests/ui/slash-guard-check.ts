@@ -405,13 +405,13 @@ await claim(
 )
 
 await claim(
-  'AC-6: built-in table stays synced with vendor/pi slash-commands and interactive-mode',
+  'AC-6: built-in table stays synced with vendor/dev-foundation slash-commands and interactive-mode (excluding disabled /bug)',
   () => {
     const slashCommandsSource = readFileSync(
       join(
         repoRoot,
         'vendor',
-        'pi',
+        'dev-foundation',
         'packages',
         'coding-agent',
         'src',
@@ -423,7 +423,10 @@ await claim(
     const blockMatch = slashCommandsSource.match(
       /export const BUILTIN_SLASH_COMMANDS[\s\S]*?=\s*\[([\s\S]*?)\];/
     )
-    assert.ok(blockMatch?.[1] !== undefined, 'found BUILTIN_SLASH_COMMANDS in vendor/pi')
+    assert.ok(
+      blockMatch?.[1] !== undefined,
+      'found BUILTIN_SLASH_COMMANDS in vendor/dev-foundation'
+    )
     const piBuiltins = [...blockMatch[1].matchAll(/\{\s*name:\s*"([^"]+)"/g)].map(
       match => match[1]!
     )
@@ -433,7 +436,7 @@ await claim(
       join(
         repoRoot,
         'vendor',
-        'pi',
+        'dev-foundation',
         'packages',
         'coding-agent',
         'src',
@@ -443,8 +446,10 @@ await claim(
       ),
       'utf8'
     )
+    const disabledByDev = new Set(['bug'])
     const actualMap = new Map<string, boolean>()
     for (const name of piBuiltins) {
+      if (disabledByDev.has(name)) continue
       const acceptsArgs = interactiveModeSource.includes(`text.startsWith("/${name} ")`)
       const exactMatch = interactiveModeSource.includes(`text === "/${name}"`)
       assert.ok(exactMatch || acceptsArgs, `found handler for /${name} in interactive-mode.ts`)
@@ -455,6 +460,7 @@ await claim(
       [...BUILTIN_SLASH_COMMAND_ARGS.entries()].toSorted(([a], [b]) => a.localeCompare(b)),
       [...actualMap.entries()].toSorted(([a], [b]) => a.localeCompare(b))
     )
+    assert.equal(BUILTIN_SLASH_COMMAND_ARGS.has('bug'), false)
   }
 )
 

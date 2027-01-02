@@ -388,7 +388,7 @@ export const ensureCandidate = Effect.fnUntraced(function* (
   if (!cloned.passed) {
     yield* fs.remove(stagingDir, { recursive: true, force: true }).pipe(Effect.ignore)
     return yield* new PiUpgradeError({
-      message: `Cannot clone vendor/pi into ${stagingDir}:\n${lastLines(cloned.output, failureTailLines)}`,
+      message: `Cannot clone vendor/dev-foundation into ${stagingDir}:\n${lastLines(cloned.output, failureTailLines)}`,
     })
   }
   const checkedOut = yield* streamed(
@@ -400,7 +400,7 @@ export const ensureCandidate = Effect.fnUntraced(function* (
   if (!checkedOut.passed) {
     yield* fs.remove(stagingDir, { recursive: true, force: true }).pipe(Effect.ignore)
     return yield* new PiUpgradeError({
-      message: `Cannot check out vendor/pi HEAD ${sourceHead} in ${stagingDir}:\n${lastLines(checkedOut.output, failureTailLines)}`,
+      message: `Cannot check out vendor/dev-foundation HEAD ${sourceHead} in ${stagingDir}:\n${lastLines(checkedOut.output, failureTailLines)}`,
     })
   }
   const targetTag = `v${version}`
@@ -459,7 +459,7 @@ export const ensureCandidate = Effect.fnUntraced(function* (
   }
   yield* Effect.tryPromise({
     try: () => buildPiBundle(checkout, { piRoot: stagingDir }),
-    catch: failure(`Cannot build Pi dev-bundle for ${version} in ${stagingDir}`),
+    catch: failure(`Cannot build runtime bundle for ${version} in ${stagingDir}`),
   }).pipe(
     Effect.tapError(() =>
       fs.remove(stagingDir, { recursive: true, force: true }).pipe(Effect.ignore)

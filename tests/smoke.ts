@@ -73,7 +73,8 @@ const program = Effect.scoped(
       { ...process.env, DEV_PROFILES: profiles.root }
     )
     if (
-      !/^pi: \S+ \(/m.test(output) ||
+      /^pi:/m.test(output) ||
+      !/^cwd: /m.test(output) ||
       !output.includes(`selection: ${profiles.defaultProfile} (configured default)`) ||
       !output.includes(`SOUL.md: ${profiles.soulPath(profiles.defaultProfile)}`)
     )

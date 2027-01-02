@@ -394,7 +394,7 @@ const packageInstalls = (calls: readonly string[]) =>
     .map(line => line.slice('pi-packages install '.length))
 
 try {
-  publish('pi.git', { 'package.json': '{"name":"pi-monorepo"}\n' }, { branch: 'dev' })
+  publish('dev-foundation.git', { 'package.json': '{"name":"pi-monorepo"}\n' }, { branch: 'dev' })
   publish(
     'dev',
     {
@@ -406,9 +406,9 @@ try {
     },
     {
       submodule: {
-        path: 'vendor/pi',
-        url: pathToFileURL(join(remote, 'pi.git')).href,
-        gitmodulesUrl: '../pi.git',
+        path: 'vendor/dev-foundation',
+        url: pathToFileURL(join(remote, 'dev-foundation.git')).href,
+        gitmodulesUrl: '../dev-foundation.git',
       },
     }
   )
@@ -561,8 +561,8 @@ exit 0
     `${pathToFileURL(remote).href}/dev`
   )
   assert.ok(
-    existsSync(join(fresh.destination, 'vendor', 'pi', 'package.json')),
-    'git clone --recurse-submodules populates vendor/pi'
+    existsSync(join(fresh.destination, 'vendor', 'dev-foundation', 'package.json')),
+    'git clone --recurse-submodules populates vendor/dev-foundation'
   )
   const calls = fresh.calls()
   assert.equal(
@@ -574,8 +574,8 @@ exit 0
     calls.filter(line => line.startsWith('npm ')),
     [
       'ci --ignore-scripts',
-      '--prefix vendor/pi ci --ignore-scripts',
-      '--prefix vendor/pi run hydrate:model-data',
+      '--prefix vendor/dev-foundation ci --ignore-scripts',
+      '--prefix vendor/dev-foundation run hydrate:model-data',
       'run setup',
     ].map(args => `npm ${fresh.destination} ${args}`)
   )

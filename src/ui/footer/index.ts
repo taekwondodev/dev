@@ -104,7 +104,7 @@ export const createFooterExtension =
     })
 
     pi.registerCommand('footer', {
-      description: 'Toggle the HUD footer and Pi’s default footer',
+      description: 'Toggle the HUD footer and the default Pi footer',
       handler: (_args, ctx) => {
         const tui = terminalModule()
         if (tui === undefined) return Promise.resolve()

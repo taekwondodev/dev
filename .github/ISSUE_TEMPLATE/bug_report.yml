@@ -76,5 +76,5 @@ body:
           required: true
         - label: This failure was observed in a real session or test (not a hypothetical bypass without evidence).
           required: true
-        - label: This stays within single macOS user, the `teca` VM sandbox boundary (`SECURITY.md`, ADR 0014), and Pi's seam-only fork boundary (ADR 0013).
+        - label: This stays within single macOS user, the `teca` VM sandbox boundary (`SECURITY.md`, ADR 0014), and the minimal Pi fork boundary (ADR 0013).
           required: true

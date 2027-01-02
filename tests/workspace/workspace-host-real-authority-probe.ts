@@ -440,7 +440,7 @@ await holder.close()
 rmSync(nestedCwd, { recursive: true, force: true })
 const nestedBytes = readFileSync(nestedFile)
 await claim(
-  "switching the TUI runtime to a conversation whose bound working directory was removed from a checkout that remains is cancelled with a notice naming its unchanged file and the next safe action, instead of the missing directory failing Pi's switch fatally",
+  'switching the TUI runtime to a conversation whose bound working directory was removed from a checkout that remains is cancelled with a notice naming its unchanged file and the next safe action, instead of the missing directory failing the Pi switch fatally',
   async () => {
     const sessionBeforeNestedSwitch = runtime.session.sessionManager.getSessionId()
     const noticesBefore = notices.length
@@ -548,7 +548,7 @@ await holdsFor(
   50
 )
 await claim(
-  "a typed /quit parks Pi's own exit at the dispose boundary, recorded as a quit, with the runtime still undisposed",
+  'a typed /quit parks the Pi exit at the dispose boundary, recorded as a quit, with the runtime still undisposed',
   async () => {
     assert.deepEqual(ending.current(), { phase: 'quitting', interrupted: false })
     assert.ok(alive(survivorPid), 'nothing was disposed before the launcher takes over')

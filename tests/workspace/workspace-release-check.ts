@@ -604,11 +604,14 @@ try {
       initRepository(submoduleRepo)
       const submoduleSource = join(sandbox, 'submodule-source')
       initRepository(submoduleSource)
-      mkdirSync(join(submoduleRepo, 'vendor', 'pi'), { recursive: true })
-      git(['update-index', '--add', '--cacheinfo', `160000,${mainCommit},vendor/pi`], submoduleRepo)
+      mkdirSync(join(submoduleRepo, 'vendor', 'dev-foundation'), { recursive: true })
+      git(
+        ['update-index', '--add', '--cacheinfo', `160000,${mainCommit},vendor/dev-foundation`],
+        submoduleRepo
+      )
       writeFileSync(
         join(submoduleRepo, '.gitmodules'),
-        `[submodule "vendor/pi"]\n\tpath = vendor/pi\n\turl = ${submoduleSource}\n`
+        `[submodule "vendor/dev-foundation"]\n\tpath = vendor/dev-foundation\n\turl = ${submoduleSource}\n`
       )
       git(['add', '.gitmodules'], submoduleRepo)
       git(['commit', '--quiet', '-m', 'add submodule'], submoduleRepo)
@@ -616,19 +619,22 @@ try {
       try {
         const clean = await allocateManaged(submodules, userCheckout(submoduleRepo))
         const stray = await allocateManaged(submodules, userCheckout(submoduleRepo))
-        const cleanMount = join(clean.managed.checkout, 'vendor', 'pi')
+        const cleanMount = join(clean.managed.checkout, 'vendor', 'dev-foundation')
         assert.ok(statSync(cleanMount).isDirectory(), 'git worktree add leaves the mountpoint')
-        writeFileSync(join(stray.managed.checkout, 'vendor', 'pi', 'stray.txt'), 'stray\n')
+        writeFileSync(
+          join(stray.managed.checkout, 'vendor', 'dev-foundation', 'stray.txt'),
+          'stray\n'
+        )
         const deinited = await allocateManaged(submodules, userCheckout(submoduleRepo))
         const submoduleGit = (args: readonly string[], cwd = deinited.managed.checkout) =>
           git(['-c', 'protocol.file.allow=always', ...args], cwd)
-        submoduleGit(['submodule', '--quiet', 'update', '--init', 'vendor/pi'])
-        const deinitedMount = join(deinited.managed.checkout, 'vendor', 'pi')
+        submoduleGit(['submodule', '--quiet', 'update', '--init', 'vendor/dev-foundation'])
+        const deinitedMount = join(deinited.managed.checkout, 'vendor', 'dev-foundation')
         submoduleGit(['config', 'user.name', 'Release Check'], deinitedMount)
         submoduleGit(['config', 'user.email', 'release-check@example.invalid'], deinitedMount)
         submoduleGit(['commit', '--quiet', '--allow-empty', '-m', 'local only'], deinitedMount)
-        submoduleGit(['submodule', '--quiet', 'update', 'vendor/pi'])
-        submoduleGit(['submodule', '--quiet', 'deinit', 'vendor/pi'])
+        submoduleGit(['submodule', '--quiet', 'update', 'vendor/dev-foundation'])
+        submoduleGit(['submodule', '--quiet', 'deinit', 'vendor/dev-foundation'])
         assert.deepEqual(readdirSync(deinitedMount), [], 'deinit leaves an empty mountpoint')
         const deinitedAssessment = only(
           await submodules.check(deinited.taskId),
@@ -666,8 +672,8 @@ try {
         const kept = rowOf(stray.managed.workspaceId)
         assert.equal(verdictName(kept.verdict), 'retained:evidence-blocked', kept.reason)
         assert.equal(kept.outcome, 'retained')
-        assert.ok(kept.reason.includes('vendor/pi/'), kept.reason)
-        assert.ok(existsSync(join(stray.managed.checkout, 'vendor', 'pi', 'stray.txt')))
+        assert.ok(kept.reason.includes('vendor/dev-foundation/'), kept.reason)
+        assert.ok(existsSync(join(stray.managed.checkout, 'vendor', 'dev-foundation', 'stray.txt')))
         assert.equal(sweepExitCode(receipt), 0, JSON.stringify(receipt.rows))
         assert.equal(
           verdictName(rowOf(deinited.managed.workspaceId).verdict),

@@ -30,7 +30,7 @@ const piFailure = (what: string) => (cause: unknown) =>
   new PiError({ message: `${what}: ${errorText(cause)}`, cause })
 
 export const piInstaller =
-  'git submodule update --init --recursive && npm --prefix vendor/pi ci --ignore-scripts && npm --prefix vendor/pi run hydrate:model-data && npm run build-pi'
+  'git submodule update --init --recursive && npm --prefix vendor/dev-foundation ci --ignore-scripts && npm --prefix vendor/dev-foundation run hydrate:model-data && npm run build-pi'
 
 const Manifest = Schema.Struct({
   name: Schema.String,
@@ -60,7 +60,7 @@ export const resolvePiPackage = Effect.gen(function* () {
   const requested = yield* Config.option(Config.String('DEV_PI_RELEASE'))
   const release = Option.isSome(requested)
     ? resolve(requested.value)
-    : join(INSTALLATION_ROOT, 'vendor', 'pi')
+    : join(INSTALLATION_ROOT, 'vendor', 'dev-foundation')
   const root = join(release, 'node_modules', '@earendil-works', 'pi-coding-agent')
   const { version } = yield* readPiManifest(root, release)
   return {

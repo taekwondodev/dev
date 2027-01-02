@@ -13,12 +13,12 @@ import { isEntrypoint } from './entrypoint.ts'
 
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url))
 const PI_REPAIR_HINT =
-  'Run: git submodule update --init --recursive && npm --prefix vendor/pi ci --ignore-scripts && npm --prefix vendor/pi run hydrate:model-data && npm run build-pi'
+  'Run: git submodule update --init --recursive && npm --prefix vendor/dev-foundation ci --ignore-scripts && npm --prefix vendor/dev-foundation run hydrate:model-data && npm run build-pi'
 
 const resolveActiveReleaseSync = (): string => {
   const requested = process.env.DEV_PI_RELEASE
   if (requested !== undefined && requested.length > 0) return resolve(requested)
-  return join(REPO_ROOT, 'vendor', 'pi')
+  return join(REPO_ROOT, 'vendor', 'dev-foundation')
 }
 
 const syncReleaseSymlink = (release: string): void => {

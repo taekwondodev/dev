@@ -308,7 +308,7 @@ try {
     const piPackage = join(
       targetCheckout,
       'vendor',
-      'pi',
+      'dev-foundation',
       'node_modules',
       '@earendil-works',
       'pi-coding-agent'

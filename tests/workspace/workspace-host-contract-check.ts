@@ -303,7 +303,7 @@ try {
     }
   )
   await claim(
-    "none of these commands selected a workspace, parked the host or rejected Pi's handler",
+    'none of these commands selected a workspace, parked the host or rejected the Pi handler',
     () => {
       assert.deepEqual(selections, [])
       assert.equal(host.isParked(), false)

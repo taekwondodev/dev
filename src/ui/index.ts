@@ -35,7 +35,6 @@ export const createVisualExtensions = (
   {
     name: UI_HEADER_EXTENSION,
     factory: createHeaderExtension({
-      version: options.api.VERSION,
       terminalModule: options.terminalModule,
       ...(options.logoPath === undefined ? {} : { logoPath: options.logoPath }),
       ...(options.sandboxMode === undefined ? {} : { sandboxMode: options.sandboxMode }),

@@ -116,7 +116,6 @@ await claim(
       } as unknown as ExtensionAPI
 
       createHeaderExtension({
-        version: pi.VERSION,
         terminalModule: () => tui as unknown as TerminalModule,
         logoPath,
       })(fakePi)
@@ -154,7 +153,7 @@ await claim(
       await onStart({}, makeCtx('tui'))
       const textOnly = requireFactory()({}, theme).render(120)
       assert.equal(textOnly.length, 2)
-      assert.equal(stripAnsi(textOnly[0] ?? ''), `dev dev · Pi ${pi.VERSION}`)
+      assert.equal(stripAnsi(textOnly[0] ?? ''), 'dev dev')
       assert.equal(logoReads, 0)
 
       tuiImage.setCapabilities({ images: 'kitty', trueColor: true, hyperlinks: true })
@@ -168,7 +167,7 @@ await claim(
       assert.ok((firstRender[0] ?? '').startsWith(`${ESC}_G`))
       const firstPlacement = tuiImage.getKittyImagePlacement(firstRender[0] ?? '')
       assert.ok(firstPlacement !== undefined)
-      assert.equal(stripAnsi(firstRender[1] ?? ''), `          dev dev · Pi ${pi.VERSION}`)
+      assert.equal(stripAnsi(firstRender[1] ?? ''), '          dev dev')
       assert.equal(
         stripAnsi(firstRender[2] ?? ''),
         '          escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · /hotkeys all keys'
@@ -223,7 +222,7 @@ await claim(
 
       await onStart({}, makeCtx('tui', []))
       const noProfile = requireFactory()({}, theme).render(120)
-      assert.equal(stripAnsi(noProfile[1] ?? ''), `          dev · Pi ${pi.VERSION}`)
+      assert.equal(stripAnsi(noProfile[1] ?? ''), '          dev')
 
       tui.setKeybindings(new KeybindingsManager({ 'app.interrupt': 'alt+x' }))
       const altHeader = requireFactory()({}, theme)
@@ -238,7 +237,6 @@ await claim(
           },
         } as unknown as ExtensionAPI
         createHeaderExtension({
-          version: pi.VERSION,
           terminalModule: () => tui as unknown as TerminalModule,
           logoPath,
           sandboxMode,
@@ -264,7 +262,7 @@ await claim(
       tuiImage.setCapabilities({ images: null, trueColor: true, hyperlinks: true })
       const tecaHeader = await makeModeHeader('teca')
       const tecaLines = tecaHeader.render(120)
-      assert.equal(stripAnsi(tecaLines[0] ?? ''), `dev dev · Pi ${pi.VERSION} · teca`)
+      assert.equal(stripAnsi(tecaLines[0] ?? ''), 'dev dev · teca')
       assert.equal(
         stripAnsi(tecaLines[1] ?? ''),
         'escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! host · /hotkeys all keys'
@@ -276,7 +274,7 @@ await claim(
 
       const noSandboxHeader = await makeModeHeader('no-sandbox')
       const noSandboxLines = noSandboxHeader.render(120)
-      assert.equal(stripAnsi(noSandboxLines[0] ?? ''), `dev dev · Pi ${pi.VERSION} · yolo`)
+      assert.equal(stripAnsi(noSandboxLines[0] ?? ''), 'dev dev · yolo')
       assert.ok((noSandboxLines[0] ?? '').includes(theme.fg('warning', 'yolo')))
       assert.equal(
         stripAnsi(noSandboxLines[1] ?? ''),
@@ -290,7 +288,7 @@ await claim(
 
       const broadRootHeader = await makeModeHeader('broad-root')
       const broadRootLines = broadRootHeader.render(120)
-      assert.equal(stripAnsi(broadRootLines[0] ?? ''), `dev dev · Pi ${pi.VERSION} · no vm`)
+      assert.equal(stripAnsi(broadRootLines[0] ?? ''), 'dev dev · no vm')
       assert.equal(
         stripAnsi(broadRootLines[1] ?? ''),
         'escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! host · /hotkeys all keys'

@@ -16,7 +16,7 @@ import type { BuildOptions, Metafile, Plugin } from 'esbuild'
 import { INSTALLATION_ROOT } from '../src/core/installation-root.ts'
 import { isEntrypoint } from './entrypoint.ts'
 
-export const PI_SUBMODULE_RELATIVE = join('vendor', 'pi')
+export const PI_SUBMODULE_RELATIVE = join('vendor', 'dev-foundation')
 
 export const piRepoRoot = (root: string = INSTALLATION_ROOT): string =>
   join(root, PI_SUBMODULE_RELATIVE)
@@ -109,7 +109,7 @@ const assertHydratedModelData = (piRoot: string): readonly string[] => {
   const providers = availableProviderIds(aiDataSrc)
   if (providers.length === 0) {
     throw new Error(
-      `Pi model data is missing at ${aiDataSrc}. Hydrate it with: npm --prefix vendor/pi run hydrate:model-data`
+      `Model data is missing at ${aiDataSrc}. Hydrate it with: npm --prefix vendor/dev-foundation run hydrate:model-data`
     )
   }
   return providers
@@ -341,7 +341,7 @@ const validateExternalImports = (metafiles: readonly Metafile[]): void => {
   }
   if (unexpected.size > 0) {
     throw new Error(
-      `Pi dev-bundle left unexpected external imports: ${[...unexpected].toSorted().join(', ')}`
+      `Runtime bundle left unexpected external imports: ${[...unexpected].toSorted().join(', ')}`
     )
   }
 }
@@ -403,7 +403,7 @@ export const buildPiBundle = async (
   const tscBin = join(piRoot, 'node_modules', 'typescript', 'bin', 'tsc')
   if (!existsSync(tscBin)) {
     throw new Error(
-      `Pi dependencies are not installed in ${piRoot}. Run: npm --prefix vendor/pi ci --ignore-scripts`
+      `dev-foundation dependencies are not installed in ${piRoot}. Run: npm --prefix vendor/dev-foundation ci --ignore-scripts`
     )
   }
   const knownProviders = assertHydratedModelData(piRoot)
@@ -473,7 +473,7 @@ export const buildPiBundle = async (
     })
 
     if (mainResult.metafile === undefined)
-      throw new Error('esbuild did not return a metafile for Pi dev-bundle')
+      throw new Error('esbuild did not return a metafile for runtime bundle')
 
     const bedrockLoaderOutput = findContainingOutput(
       mainResult.metafile,
@@ -571,7 +571,7 @@ export const buildPiBundle = async (
       codemodeWorkerResult.metafile === undefined ||
       markdownDepsResult.metafile === undefined
     )
-      throw new Error('esbuild did not return lazy metafiles for Pi dev-bundle')
+      throw new Error('esbuild did not return lazy metafiles for runtime bundle')
 
     for (const [outputPath, output] of Object.entries(codemodeWorkerResult.metafile.outputs)) {
       const invalid = output.imports.filter(
@@ -632,6 +632,6 @@ if (isEntrypoint(import.meta.url)) {
   const result = await buildPiBundle()
   const mib = (result.bytes / (1024 * 1024)).toFixed(2)
   process.stdout.write(
-    `Pi dev-bundle ready at ${relative(INSTALLATION_ROOT, result.bundleDir)} (${result.files} files, ${mib} MiB)\n`
+    `runtime bundle ready at ${relative(INSTALLATION_ROOT, result.bundleDir)} (${result.files} files, ${mib} MiB)\n`
   )
 }

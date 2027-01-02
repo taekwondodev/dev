@@ -94,7 +94,7 @@ const numbered = (count: number, width: number) =>
   Array.from({ length: count }, (_, index) => `line ${index + 1} ${'x'.repeat(width)}`).join('\n')
 
 await claim(
-  "a cut result names the lines holding the text Pi's real truncation left out, at most one line past it, and Pi's read tool with the named offset and limit returns them",
+  'a cut result names the lines holding the text real Pi truncation left out, at most one line past it, and the Pi read tool with the named offset and limit returns them',
   async () => {
     const cases: readonly (readonly [string, number, readonly [number, number]])[] = [
       ['abc\nDEFG\nijkl', 2, [2, 3]],
@@ -192,7 +192,7 @@ await claim(
 )
 
 await claim(
-  "a result that is not Pi's cut with that saved file, or whose cut marker runs into the same text printed by the script, is returned unchanged",
+  'a result that is not a Pi cut with that saved file, or whose cut marker runs into the same text printed by the script, is returned unchanged',
   async () => {
     const full = Array.from({ length: 50 }, (_, index) => `row ${index}`).join('\n')
     const path = join(directory, 'unchanged.txt')
@@ -218,7 +218,7 @@ await claim(
 rmSync(directory, { recursive: true, force: true })
 
 await claim(
-  "createCodemodeExtension enables codemode-only mode, replaces Pi's default max_output_tokens example, and forwards the models flag",
+  'createCodemodeExtension enables codemode-only mode, replaces the default Pi max_output_tokens example, and forwards the models flag',
   async () => {
     const received: Parameters<typeof pi.createCodemodeExtension>[0][] = []
     const stubApi = {

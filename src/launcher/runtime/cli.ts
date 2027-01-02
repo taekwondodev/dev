@@ -473,7 +473,6 @@ export const printDiagnostics = Effect.fnUntraced(function* (input: {
   readonly selection: { readonly profile: string; readonly source: string }
   readonly launchCwd: string
   readonly dataHome: string
-  readonly packageInfo: { readonly version: string; readonly root: string }
   readonly rootOf: (cwd: string) => Effect.Effect<string | undefined>
   readonly recordedProfile: string | undefined
   readonly noSandbox?: boolean
@@ -483,7 +482,6 @@ export const printDiagnostics = Effect.fnUntraced(function* (input: {
     selection,
     launchCwd,
     dataHome,
-    packageInfo,
     rootOf,
     recordedProfile,
     noSandbox = false,
@@ -519,7 +517,7 @@ export const printDiagnostics = Effect.fnUntraced(function* (input: {
   )
   yield* Effect.sync(() => {
     process.stdout.write(
-      `cwd: ${launchCwd}\n${diagnosticNodeLine()}\n${tecaLine}\npi: ${packageInfo.version} (${packageInfo.root})\ndata home: ${dataHome}\ndispatch: ${dispatch.path}\nselection: ${recordedProfile ?? selection.profile} (${recordedProfile === undefined ? selection.source : 'conversation metadata'})\n`
+      `cwd: ${launchCwd}\n${diagnosticNodeLine()}\n${tecaLine}\ndata home: ${dataHome}\ndispatch: ${dispatch.path}\nselection: ${recordedProfile ?? selection.profile} (${recordedProfile === undefined ? selection.source : 'conversation metadata'})\n`
     )
     process.stdout.write(
       `SOUL.md: ${diagnosticResources.soulPath}\nresource paths:\n${resourceSummary(diagnosticResources)}\n`

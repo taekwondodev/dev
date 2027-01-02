@@ -2,7 +2,6 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { ExtensionAPI, ExtensionContext, Theme } from '@earendil-works/pi-coding-agent'
 import { INSTALLATION_ROOT } from '../core/installation-root.ts'
-import type { PiApi } from '../core/pi-runtime.ts'
 import type { TerminalModule } from '../core/terminal-module.ts'
 import { isObject } from './shared.ts'
 
@@ -63,7 +62,6 @@ const devProfile = (ctx: ExtensionContext): string | undefined => {
 
 const buildText = (
   theme: Theme,
-  version: string,
   tui: TerminalModule,
   profile: string | undefined,
   sandboxMode: 'teca' | 'no-sandbox' | 'broad-root' | undefined
@@ -85,12 +83,11 @@ const buildText = (
   const identity =
     theme.bold(theme.fg('accent', 'dev')) +
     (profile === undefined ? '' : theme.fg(PROFILE_COLOR, ` ${profile}`)) +
-    dim(` · Pi ${version}`) +
     sandboxSuffix
   let identityWidth: number
-  if (profile === undefined) identityWidth = 9 + version.length + sandboxWidth
+  if (profile === undefined) identityWidth = 3 + sandboxWidth
   else if (NON_PRINTABLE_ASCII.test(profile)) identityWidth = Number.POSITIVE_INFINITY
-  else identityWidth = 10 + profile.length + version.length + sandboxWidth
+  else identityWidth = 4 + profile.length + sandboxWidth
 
   const keybindings = tui.getKeybindings()
   const interrupt = formatMacKey(keybindings.getKeys('app.interrupt').join('/'))
@@ -131,7 +128,6 @@ const fitLine = (
 
 const createHeaderComponent = (
   theme: Theme,
-  version: string,
   tui: TerminalModule,
   profile: string | undefined,
   sandboxMode: 'teca' | 'no-sandbox' | 'broad-root' | undefined,
@@ -147,7 +143,7 @@ const createHeaderComponent = (
     images: string | null,
     cell: { readonly widthPx: number; readonly heightPx: number }
   ): string[] => {
-    textCache ??= buildText(theme, version, tui, profile, sandboxMode)
+    textCache ??= buildText(theme, tui, profile, sandboxMode)
 
     if (images !== 'kitty') {
       return [
@@ -237,7 +233,6 @@ const createHeaderComponent = (
 }
 
 export interface HeaderExtensionOptions {
-  readonly version: PiApi['VERSION']
   readonly terminalModule: () => TerminalModule | undefined
   readonly logoPath?: string
   readonly sandboxMode?: 'teca' | 'no-sandbox' | 'broad-root'
@@ -268,7 +263,7 @@ export const createHeaderExtension = (options: HeaderExtensionOptions) => {
       if (tui === undefined) return
       const profile = devProfile(ctx)
       ctx.ui.setHeader((_tui, theme) =>
-        createHeaderComponent(theme, options.version, tui, profile, options.sandboxMode, loadLogo)
+        createHeaderComponent(theme, tui, profile, options.sandboxMode, loadLogo)
       )
     })
   }

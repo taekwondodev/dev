@@ -14,6 +14,6 @@ if (isEntrypoint(import.meta.url)) {
   process.stdout.write(`native addon ready at ${nativePath}\n`)
   process.stdout.write(`bundled entrypoints ready at ${distEntry}\n`)
   process.stdout.write(
-    `Pi dev-bundle ready at ${piResult.bundleDir} (${piResult.files} files, ${(piResult.bytes / (1024 * 1024)).toFixed(2)} MiB)\n`
+    `runtime bundle ready at ${piResult.bundleDir} (${piResult.files} files, ${(piResult.bytes / (1024 * 1024)).toFixed(2)} MiB)\n`
   )
 }

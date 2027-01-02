@@ -64,7 +64,7 @@ body:
           required: true
         - label: Stays within single macOS user, the `teca` VM sandbox boundary (`SECURITY.md`, ADR 0014), and no cross-platform or multi-machine sync.
           required: true
-        - label: Keeps `vendor/pi` seam-only (inference, TUI core, session persistence, and skill expansion stay in Pi per ADR 0013).
+        - label: Keeps `vendor/dev-foundation` minimal (inference, TUI core, session persistence, and skill expansion stay in the Pi fork per ADR 0013).
           required: true
         - label: Preserves the minimal 3-tool model surface (`workspace`, `work`, `read_url`) and avoids speculative complexity or schema migrations.
           required: true
