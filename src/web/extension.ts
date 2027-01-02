@@ -4,7 +4,10 @@ import type * as JsonSchema from 'effect/JsonSchema'
 import * as Schema from 'effect/Schema'
 import { READ_URL_TOOL } from '../core/integrated-tools.ts'
 import {
+  DEFAULT_SLICE_CHARS,
   DocumentLink,
+  MAX_SLICE_CHARS,
+  MIN_SLICE_CHARS,
   RetrievalMethod,
   showsLink,
   type DocumentSlice,
@@ -25,7 +28,7 @@ type ReadUrlInput = typeof InputSchema.Type
 const inputDescriptions: { readonly [Field in keyof ReadUrlInput]-?: string } = {
   url: 'Absolute http(s) URL. Omit with continuation.',
   continuation: 'Token from a prior result. Read more of the same saved text without refetching.',
-  maxChars: 'Chars per part (default 16000; 1000–120000).',
+  maxChars: `Chars per part (default ${DEFAULT_SLICE_CHARS}; ${MIN_SLICE_CHARS}–${MAX_SLICE_CHARS}).`,
   render:
     'auto (default): try HTTP first and escalate to Chrome if needed. browser: open directly in Chrome for JS apps.',
 }

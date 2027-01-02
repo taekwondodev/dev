@@ -31,7 +31,10 @@ import { loadPiMcpInternals, loadPiProjectTrustResolver } from '../../core/pi-in
 import type { PiApi } from '../../core/pi-runtime.ts'
 import type { LeadProgramStatus } from '../../core/program-status.ts'
 import type { TecaSession } from '../../core/teca-client.ts'
-import { hasAppleProjectMarkers } from '../../core/teca-client/helpers.ts'
+import {
+  hasAppleProjectMarkers,
+  TECA_IOS_SIMULATOR_GUIDANCE,
+} from '../../core/teca-client/helpers.ts'
 import type { TerminalModuleSource } from '../../core/terminal-module.ts'
 import type { SessionRenderer, WebReader } from '../../web/index.ts'
 import { authorityPaths, taskArtifactsPath } from '../../workspace/authority-root.ts'
@@ -52,6 +55,8 @@ import { createProviderExtensionForwarder } from './provider-forwarder.ts'
 import type { createSessionGuard } from '../session-guard.ts'
 import { createSlashGuardExtension, SLASH_GUARD_EXTENSION } from '../slash-guard.ts'
 import type * as LauncherSessionModules from '../session-modules.ts'
+
+export { TECA_IOS_SIMULATOR_GUIDANCE } from '../../core/teca-client/helpers.ts'
 
 export type RuntimeFactory = Parameters<PiApi['createAgentSessionRuntime']>[0]
 type RuntimeFactoryOptions = Parameters<RuntimeFactory>[0]
@@ -104,8 +109,6 @@ export const TECA_SANDBOX_GUIDANCE =
   'Shell commands (bash, work processes) run in an air-gapped macOS VM (teca) with no network egress. Local git (add, commit, checkout, branch, stash, rebase, reset) and configured-remote fetch/pull run directly in bash without host: true. Use read_url for public web pages/APIs and read/edit/write for host-only paths (task artifacts). Pass host: true only for git push/config/hooks/signing/interactive rebase -i, gh, or host-network commands (prompts user approval).'
 export const BROAD_ROOT_NON_GIT_GUIDANCE =
   'This conversation started outside a Git repository in a broad directory where bash and work processes are disabled. You can read files anywhere, edit non-Git files, read web pages, and start read-only delegated agents. Write and edit calls cannot modify files inside a Git repository; ask the user to open dev inside that repository when they want to change a repository, or to run !<cmd> on the host / reopen dev inside a project directory for shell commands.'
-export const TECA_IOS_SIMULATOR_GUIDANCE =
-  'For iOS Simulator runs, wrap commands with `teca-sim run -- <cmd>` (exports `TECA_SIM_UDID`; add `--shared` for concurrent tests) and use `teca-sim build -- <xcodebuild args>` for cached Xcode builds.'
 export const tecaSandboxGuidanceFor = (cwd: string): string =>
   hasAppleProjectMarkers(cwd)
     ? `${TECA_SANDBOX_GUIDANCE} ${TECA_IOS_SIMULATOR_GUIDANCE}`

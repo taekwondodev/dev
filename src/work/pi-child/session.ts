@@ -22,6 +22,7 @@ import { createDevReadExtension } from '../../core/read-tool.ts'
 import { createDevWriteToolDefinition } from '../../core/write-tool.ts'
 import { loadPi, type PiApi } from '../../core/pi-runtime.ts'
 import { hasAppleProjectMarkers, type TecaSession } from '../../core/teca-client.ts'
+import { TECA_IOS_SIMULATOR_GUIDANCE } from '../../core/teca-client/helpers.ts'
 import { acquireRuntime } from '../../workspace/runtime-coordination.ts'
 import {
   composeResources,
@@ -310,8 +311,6 @@ const canonicalChildPath = (path: string): string => {
 
 const TECA_CHILD_SANDBOX_GUIDANCE =
   'Shell commands run inside an air-gapped macOS VM (teca) with no network egress. Local git (add, commit, checkout, branch, stash, rebase, reset) and configured-remote fetch/pull run directly in bash. Use read_url for public web pages/docs/APIs; report git push/config/hooks/signing/rebase -i or host-network needs back to the parent conversation so the user can run them on the host.'
-const TECA_CHILD_IOS_SIMULATOR_GUIDANCE =
-  'For iOS Simulator runs, wrap commands with `teca-sim run -- <cmd>` (exports `TECA_SIM_UDID`; add `--shared` for concurrent tests) and use `teca-sim build -- <xcodebuild args>` for cached Xcode builds.'
 
 export function childBrief(
   request: Pick<ChildRequest, 'access'>,
@@ -580,9 +579,7 @@ export const acquireSession = Effect.fn('acquireSession')(function* (
             ...(useChildSandbox
               ? [
                   TECA_CHILD_SANDBOX_GUIDANCE,
-                  ...(hasAppleProjectMarkers(request.cwd)
-                    ? [TECA_CHILD_IOS_SIMULATOR_GUIDANCE]
-                    : []),
+                  ...(hasAppleProjectMarkers(request.cwd) ? [TECA_IOS_SIMULATOR_GUIDANCE] : []),
                 ]
               : []),
           ].filter(Boolean),

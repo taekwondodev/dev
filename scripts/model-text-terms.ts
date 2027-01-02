@@ -41,6 +41,7 @@ export const TERM_GROUPS: readonly TermGroup[] = [
   ),
   reword(String.raw`sweep\w*|swept`, 'automatic cleanup'),
   reword('gates?', 'lock'),
+  reword('leases?', 'lock'),
   reword(
     String.raw`workspace authorit(?:y|ies)|authorit(?:y|ies)|controllers?|workers?|owners?|owned|producer`,
     'dev'
