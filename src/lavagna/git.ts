@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { lstatSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import {
   type DiffFile,
   type DiffHunk,
@@ -505,7 +505,7 @@ export function loadGitDiff(
     : { range: rangeLabel, files }
 
   const result: { repo?: string; branch?: string; diff: DiffView } = {
-    repo: info.root,
+    repo: basename(info.root),
     diff,
   }
   if (info.branch !== '') result.branch = info.branch
