@@ -10,9 +10,11 @@ import { EFFECT_BOUNDARY_ALLOWLIST } from '../scripts/code-policy.ts'
 import { commandOptions } from '../scripts/maintain.ts'
 import { PI_CONTRACT_PAGES } from '../scripts/pi-upgrade.ts'
 import { LAUNCHER_ENTRY, STANDALONE_ENTRIES } from '../src/core/dist-bundle.ts'
+import * as integratedTools from '../src/core/integrated-tools.ts'
 import { globalPiAuthPath } from '../src/launcher/preferences.ts'
 import { LeadWorkInputSchema } from '../src/work/protocol.ts'
 import { parseWorkspaceCommand } from '../src/workspace/command.ts'
+import { resolveToolEffect } from '../src/workspace/host/admission.ts'
 import { WorkspaceToolInputSchema } from '../src/workspace/tool.ts'
 import { makeClaims } from './workspace/workspace-check-support.ts'
 
@@ -485,5 +487,105 @@ await claim('ADR 0009 matches EFFECT_BOUNDARY_ALLOWLIST for every direct Node bu
     )
   }
 })
+
+const fakeAdmissionApi = (tool: integratedTools.ToolOrigin) =>
+  ({ getAllTools: () => [tool] }) as unknown as Parameters<typeof resolveToolEffect>[0]
+
+await claim(
+  'every isIntegrated* helper in src/core/integrated-tools.ts resolves to a defined ToolEffect',
+  () => {
+    const exportedHelpers = Object.entries(integratedTools)
+      .filter(
+        (entry): entry is [string, (tool: integratedTools.ToolOrigin | undefined) => boolean] =>
+          /^isIntegrated[A-Z]/.test(entry[0]) && typeof entry[1] === 'function'
+      )
+      .toSorted(([a], [b]) => a.localeCompare(b))
+    assert.ok(
+      exportedHelpers.length > 0,
+      'src/core/integrated-tools.ts exports isIntegrated* helpers'
+    )
+
+    const sampleTools = new Map<string, integratedTools.ToolOrigin>([
+      [
+        'isIntegratedRead',
+        {
+          name: integratedTools.READ_TOOL,
+          sourceInfo: { source: 'inline', path: `<inline:${integratedTools.READ_EXTENSION}>` },
+        },
+      ],
+      [
+        'isIntegratedReader',
+        {
+          name: integratedTools.READ_URL_TOOL,
+          sourceInfo: { source: 'inline', path: `<inline:${integratedTools.WEB_EXTENSION}>` },
+        },
+      ],
+      [
+        'isIntegratedCodemode',
+        {
+          name: integratedTools.CODEMODE_TOOL,
+          sourceInfo: {
+            source: 'inline',
+            path: `<inline:${integratedTools.CODEMODE_EXTENSION}>`,
+          },
+        },
+      ],
+      [
+        'isIntegratedMcp',
+        {
+          name: 'mcp_sample_tool',
+          sourceInfo: { source: 'inline', path: `<inline:${integratedTools.MCP_EXTENSION}>` },
+        },
+      ],
+      [
+        'isIntegratedWork',
+        {
+          name: integratedTools.WORK_TOOL,
+          sourceInfo: { source: 'inline', path: `<inline:${integratedTools.WORK_EXTENSION}>` },
+        },
+      ],
+      [
+        'isIntegratedWorkspace',
+        {
+          name: integratedTools.WORKSPACE_TOOL,
+          sourceInfo: {
+            source: 'inline',
+            path: `<inline:${integratedTools.WORKSPACE_HOST_EXTENSION}>`,
+          },
+        },
+      ],
+      [
+        'isIntegratedLavagna',
+        {
+          name: integratedTools.LAVAGNA_TOOL,
+          sourceInfo: {
+            source: 'inline',
+            path: `<inline:${integratedTools.LAVAGNA_EXTENSION}>`,
+          },
+        },
+      ],
+    ])
+
+    for (const [name, helper] of exportedHelpers) {
+      const sample = sampleTools.get(name)
+      assert.ok(sample !== undefined, `parity map is missing sample ToolOrigin for ${name}`)
+      assert.equal(helper(sample), true, `${name} matches its sample ToolOrigin`)
+      assert.notEqual(
+        resolveToolEffect(fakeAdmissionApi(sample), sample.name),
+        undefined,
+        `resolveToolEffect must handle ${name} (${sample.name})`
+      )
+      const untrusted: integratedTools.ToolOrigin = {
+        name: sample.name,
+        sourceInfo: { source: 'extension', path: '/untrusted/tool.ts' },
+      }
+      assert.equal(
+        resolveToolEffect(fakeAdmissionApi(untrusted), untrusted.name),
+        undefined,
+        `resolveToolEffect must reject untrusted copy of ${sample.name}`
+      )
+    }
+  }
+)
 
 console.log(JSON.stringify({ result: 'passed', checks: passed }, null, 2))

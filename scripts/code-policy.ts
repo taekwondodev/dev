@@ -11,6 +11,7 @@ type Import = NodeOf<'ImportDeclaration'>
 
 const WAIT_MODULE = 'tests/wait.ts'
 const TIMER_MODULES = new Set(['node:timers/promises', 'timers/promises'])
+const HTTP_MODULES = new Set(['node:http', 'http', 'node:https', 'https'])
 const EFFECT_MODULES = new Set(['effect', 'effect/Effect'])
 const FS_MODULES = new Set(['node:fs', 'fs', 'node:fs/promises', 'fs/promises'])
 const FS_READ_FUNCTIONS = new Set(['readFile', 'readFileSync'])
@@ -577,6 +578,21 @@ const tryCallsRealpath = (node: unknown): boolean => {
   }
   return false
 }
+
+const isHttpListenerFunction = (
+  node: Call['arguments'][number] | undefined
+): node is NodeOf<'ArrowFunctionExpression'> | NodeOf<'FunctionExpression'> =>
+  node !== undefined &&
+  (node.type === 'ArrowFunctionExpression' || node.type === 'FunctionExpression')
+
+const isCatchCall = (node: AstNode): boolean =>
+  node.type === 'CallExpression' &&
+  isAstNode(node.callee) &&
+  node.callee.type === 'MemberExpression' &&
+  node.callee.computed === false &&
+  isAstNode(node.callee.property) &&
+  node.callee.property.type === 'Identifier' &&
+  node.callee.property.name === 'catch'
 
 const plugin = {
   meta: { name: 'dev' },
@@ -1310,6 +1326,71 @@ const plugin = {
             else if (source.type === 'TemplateLiteral') text = written(source)
             if (text.includes('@earendil-works/') || isPrivatePiPath(text))
               context.report({ node, messageId: 'disallowedPiSubpath' })
+          },
+        }
+      },
+    } satisfies Rule,
+    'no-unhandled-http-handler': {
+      meta: {
+        type: 'problem',
+        schema: [],
+        messages: {
+          asyncListener:
+            'HTTP request listeners must not be async functions because Node ignores the returned promise. Wrap the async handler in a synchronous listener with .catch(...).',
+          unhandledVoidCall:
+            'Floating void call inside an HTTP request listener drops rejections. Chain .catch(...) on the handler promise to send a 500 response or handle the error.',
+        },
+      },
+      createOnce(context) {
+        const createServerNames = new Set<string>()
+        const httpNamespaces = new Set<string>()
+        const isCreateServerCall = (callee: Call['callee']): boolean => {
+          if (callee.type === 'Identifier') return createServerNames.has(callee.name)
+          const member = memberOf(callee)
+          return (
+            member !== undefined &&
+            member.property === 'createServer' &&
+            member.object.length === 1 &&
+            httpNamespaces.has(member.object[0] ?? '')
+          )
+        }
+        return {
+          before() {
+            createServerNames.clear()
+            httpNamespaces.clear()
+          },
+          ImportDeclaration(node) {
+            if (node.importKind === 'type' || !HTTP_MODULES.has(node.source.value)) return
+            for (const specifier of node.specifiers) {
+              if ('importKind' in specifier && specifier.importKind === 'type') continue
+              const name = importedName(specifier)
+              const local = specifier.local.name
+              if (name === undefined) httpNamespaces.add(local)
+              else if (name === 'createServer') createServerNames.add(local)
+            }
+          },
+          CallExpression(node) {
+            if (!isCreateServerCall(node.callee)) return
+            let listener:
+              | NodeOf<'ArrowFunctionExpression'>
+              | NodeOf<'FunctionExpression'>
+              | undefined
+            if (isHttpListenerFunction(node.arguments[0])) listener = node.arguments[0]
+            else if (isHttpListenerFunction(node.arguments[1])) listener = node.arguments[1]
+            if (listener === undefined) return
+            if (listener.async) {
+              context.report({ node: listener, messageId: 'asyncListener' })
+              return
+            }
+            walkScope(listener.body, current => {
+              if (current.type !== 'UnaryExpression' || current.operator !== 'void') return
+              const inner =
+                isAstNode(current.argument) && current.argument.type === 'ChainExpression'
+                  ? current.argument.expression
+                  : current.argument
+              if (isAstNode(inner) && inner.type === 'CallExpression' && !isCatchCall(inner))
+                context.report({ node: current as unknown as Node, messageId: 'unhandledVoidCall' })
+            })
           },
         }
       },

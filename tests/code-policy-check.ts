@@ -471,6 +471,39 @@ const files: Record<string, string> = {
   'src/module-too-long.ts': `${Array.from({ length: 1001 }, (_, index) => `export const v${index} = ${index}`).join('\n')}\n`,
   'src/module-at-limit.ts': `${Array.from({ length: 1000 }, (_, index) => `export const v${index} = ${index}`).join('\n')}\n`,
   'tests/module-too-long.ts': `${Array.from({ length: 1001 }, (_, index) => `export const v${index} = ${index}`).join('\n')}\n`,
+  'src/http-handler-bad.ts': [
+    "import { createServer } from 'node:http'",
+    "import * as https from 'node:https'",
+    'declare const handleRequest: (req: unknown, res: unknown) => Promise<void>',
+    'export const asyncNamed = createServer(async (_req, _res) => {',
+    '  await handleRequest(_req, _res)',
+    '})',
+    'export const asyncWithOptions = https.createServer({}, async (_req, _res) => {',
+    '  await handleRequest(_req, _res)',
+    '})',
+    'export const voidWithoutCatch = createServer((req, res) => {',
+    '  void handleRequest(req, res)',
+    '})',
+    '',
+  ].join('\n'),
+  'src/http-handler-ok.ts': [
+    "import { createServer } from 'node:http'",
+    'declare const handleRequest: (req: unknown, res: unknown) => Promise<void>',
+    'export const syncCaught = createServer((req, res) => {',
+    '  handleRequest(req, res).catch(() => {',
+    '    res.end()',
+    '  })',
+    '})',
+    'export const voidCaught = createServer((req, res) => {',
+    '  void handleRequest(req, res).catch(() => {',
+    '    res.end()',
+    '  })',
+    '})',
+    'export const plainSync = createServer((_req, res) => {',
+    '  res.end()',
+    '})',
+    '',
+  ].join('\n'),
 }
 
 const expected: Record<string, string[]> = {
@@ -550,6 +583,14 @@ const expected: Record<string, string[]> = {
   'src/launcher/unregistered-bad.ts': ['domain-boundaries:1'],
   'tests/bad-profiles.ts': ['no-real-profiles-in-tests:4', 'no-real-profiles-in-tests:5'],
   'src/module-too-long.ts': ['max-module-lines:1'],
+  'src/http-handler-bad.ts': [
+    'effect-boundary:1',
+    'effect-boundary:2',
+    'no-unhandled-http-handler:4',
+    'no-unhandled-http-handler:7',
+    'no-unhandled-http-handler:11',
+  ],
+  'src/http-handler-ok.ts': ['effect-boundary:1'],
   'tests/disabled-line.ts': ['no-source-comments:1'],
   'tests/disabled-file.ts': ['no-source-comments:1'],
   'tests/disabled-later.ts': ['no-source-comments:1'],
@@ -721,7 +762,7 @@ try {
   )
 
   console.log(
-    'code policy: fixed delays in tests, blind filesystem catches in src, internal terms in src text with their wording, line, file and later disable directives, native lint cache keys, unused runtime schemas and nested lint configurations passed'
+    'code policy: fixed delays in tests, blind filesystem catches in src, unhandled http handlers in src, internal terms in src text with their wording, line, file and later disable directives, native lint cache keys, unused runtime schemas and nested lint configurations passed'
   )
 } finally {
   rmSync(fixture, { recursive: true, force: true })
