@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import * as NodeFileSystem from '@effect/platform-node/NodeFileSystem'
 import {
   chmodSync,
@@ -23,6 +24,7 @@ import {
   asGenerationId,
   asSessionId,
   asTaskId,
+  type LogPage,
   type WorkPersistenceError,
 } from '../../src/work/domain.ts'
 import { isRecordUnavailable, WorkStore, workStoreLayer } from '../../src/work/store.ts'
@@ -261,6 +263,54 @@ try {
           assert.deepEqual([tail.text, tail.truncated, tail.nextOffset], ['ghij', true, null])
           const whole = yield* store.readLog(record.id, 'stdout', 0, 64)
           assert.deepEqual([whole.text, whole.truncated, whole.nextOffset], [content, false, null])
+
+          const missing = yield* store.readLog(record.id, 'stderr')
+          assert.deepEqual([missing.available, missing.reason], [false, 'Log file not created yet'])
+
+          const utf8Content = 'é中🙂aé中🙂'
+          yield* store.saveResult(record.id, 'initial')
+          yield* store.saveResult(record.id, utf8Content)
+          let reassembled = ''
+          let cursor: number | null = 0
+          while (cursor !== null) {
+            const chunk: LogPage = yield* store.readLog(record.id, 'result', cursor, 5)
+            assert.equal(chunk.available, true)
+            assert.equal(chunk.text?.includes('\uFFFD'), false)
+            reassembled += chunk.text ?? ''
+            cursor = chunk.nextOffset ?? null
+          }
+          assert.equal(reassembled, utf8Content)
+
+          const tinyPage = yield* store.readLog(record.id, 'result', 2, 1)
+          assert.equal(tinyPage.available, true)
+          assert.equal(tinyPage.nextOffset, 3)
+
+          const linkedRecord = yield* store.create(
+            asAttemptId('00000000-0000-0000-0000-000000000003'),
+            {
+              kind: 'process',
+              cwd: home,
+              controllerPid: process.pid,
+              owner: {
+                sessionId: asSessionId('paging-check'),
+                taskId: asTaskId('unsafe-log'),
+                generation: asGenerationId('paging-check'),
+              },
+            }
+          )
+          const decoy = join(home, 'decoy.txt')
+          writeFileSync(decoy, 'secret')
+          symlinkSync(decoy, store.logPath(linkedRecord.id, 'stdout'))
+          const symlinkRead = yield* store.readLog(linkedRecord.id, 'stdout')
+          assert.deepEqual([symlinkRead.available, symlinkRead.reason], [false, 'Unsafe log path'])
+
+          const fifoLogPath = store.logPath(linkedRecord.id, 'stderr')
+          execFileSync('mkfifo', [fifoLogPath])
+          const fifoRead = yield* store.readLog(linkedRecord.id, 'stderr')
+          assert.deepEqual(
+            [fifoRead.available, fifoRead.reason],
+            [false, 'Log path is not a regular file']
+          )
         }).pipe(
           Effect.scoped,
           Effect.provide(
@@ -286,6 +336,102 @@ try {
         assert.deepEqual(readFileSync(databasePath), garbage)
       }).pipe(Effect.scoped, Effect.provide(NodeFileSystem.layer))
     )
+  )
+  await claim(
+    'revision conflicts, cross-session isolation, orphan directory pruning, wrong-schema DBs, and symlinked DB files are enforced',
+    () =>
+      Effect.runPromise(
+        Effect.gen(function* () {
+          const home = join(root, 'isolation')
+          const sessionA = asSessionId('session-a')
+          const sessionB = asSessionId('session-b')
+          const idA = asAttemptId('00000000-0000-0000-0000-000000000011')
+          const idForeign = asAttemptId('00000000-0000-0000-0000-000000000012')
+          const orphanId = '00000000-0000-0000-0000-000000000099'
+
+          const recordA = yield* Effect.gen(function* () {
+            const storeA = yield* WorkStore
+            const created = yield* storeA.create(idA, {
+              kind: 'process',
+              cwd: home,
+              controllerPid: process.pid,
+              owner: {
+                sessionId: sessionA,
+                taskId: asTaskId('iso-a'),
+                generation: asGenerationId('gen-a'),
+              },
+            })
+            const stale = yield* Effect.result(storeA.save({ ...created, revision: 0 }))
+            assert.equal(stale._tag, 'Failure')
+            assert.equal(stale.failure.code, 'revision-conflict')
+
+            const wrongOwnerCreate = yield* Effect.result(
+              storeA.create(idForeign, {
+                kind: 'process',
+                cwd: home,
+                controllerPid: process.pid,
+                owner: {
+                  sessionId: sessionB,
+                  taskId: asTaskId('wrong-owner'),
+                  generation: asGenerationId('gen-b'),
+                },
+              })
+            )
+            assert.equal(wrongOwnerCreate._tag, 'Failure')
+            assert.equal(wrongOwnerCreate.failure.code, 'ownership-mismatch')
+            return created
+          }).pipe(
+            Effect.scoped,
+            Effect.provide(workStoreLayer(home, sessionA).pipe(Layer.provide(NodeFileSystem.layer)))
+          )
+
+          yield* Effect.gen(function* () {
+            const storeB = yield* WorkStore
+            assert.ok(unavailable(yield* Effect.result(storeB.read(idA))))
+            assert.deepEqual((yield* storeB.list).records, [])
+            const crossSave = yield* Effect.result(
+              storeB.save({ ...recordA, revision: recordA.revision + 1 })
+            )
+            assert.equal(crossSave._tag, 'Failure')
+            assert.equal(crossSave.failure.code, 'ownership-mismatch')
+
+            const orphanDir = join(home, 'work', 'attempts', orphanId)
+            const nonUuidDir = join(home, 'work', 'attempts', 'keep-non-uuid')
+            mkdirSync(orphanDir, { recursive: true })
+            mkdirSync(nonUuidDir, { recursive: true })
+            yield* storeB.maintain
+            assert.equal(existsSync(orphanDir), false)
+            assert.equal(existsSync(nonUuidDir), true)
+          }).pipe(
+            Effect.scoped,
+            Effect.provide(workStoreLayer(home, sessionB).pipe(Layer.provide(NodeFileSystem.layer)))
+          )
+
+          const badSchemaHome = join(root, 'bad-schema')
+          const badSchemaDbPath = join(badSchemaHome, 'work', 'attempts.sqlite')
+          mkdirSync(dirname(badSchemaDbPath), { recursive: true })
+          const rawDb = new DatabaseSync(badSchemaDbPath)
+          try {
+            rawDb.exec('CREATE TABLE attempts(id TEXT PRIMARY KEY, extra TEXT)')
+          } finally {
+            rawDb.close()
+          }
+          const schemaFailure = yield* Effect.flip(
+            Layer.build(workStoreLayer(badSchemaHome, asSessionId('schema-mismatch')))
+          )
+          assert.equal(schemaFailure.code, 'corrupt-database')
+
+          const linkedDbHome = join(root, 'linked-db')
+          const targetDb = join(root, 'target.sqlite')
+          mkdirSync(join(linkedDbHome, 'work'), { recursive: true })
+          writeFileSync(targetDb, '')
+          symlinkSync(targetDb, join(linkedDbHome, 'work', 'attempts.sqlite'))
+          const linkedDbFailure = yield* Effect.flip(
+            Layer.build(workStoreLayer(linkedDbHome, asSessionId('linked-db')))
+          )
+          assert.equal(linkedDbFailure.code, 'unsafe-path')
+        }).pipe(Effect.scoped, Effect.provide(NodeFileSystem.layer))
+      )
   )
   await claim(
     'permission errors on saved runs storage report access failure with their OS code, while symlinked paths still report unsafe-path',

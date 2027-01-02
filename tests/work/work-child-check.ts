@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import * as Duration from 'effect/Duration'
@@ -826,7 +826,7 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
           prompt: `Background descendant\n${script([
             [
               toolCall('sh', 'bash', {
-                command: `sleep 30 >/dev/null 2>&1 & printf '%s\\n' "$!" > ${JSON.stringify(bgPidFile)}`,
+                command: `sleep 120 >/dev/null 2>&1 & printf '%s\\n' "$!" > ${JSON.stringify(bgPidFile)}`,
               }),
             ],
             say('turn done'),
@@ -919,7 +919,7 @@ return JSON.stringify({ title: page.title, method: page.method, outcome: page.ou
         []
       )
     })
-  } finally {
+
     await claim(
       'a global non-provider extension registering read_url is not loaded in subagents, so the integrated reader still handles direct and script calls',
       async () => {
@@ -955,6 +955,7 @@ return JSON.stringify(page)
         assert.deepEqual(served, ['/guide.md', '/guide.md'])
       }
     )
+
     await claim(
       'delegated children do not load MCP servers or expose /mcp even when global mcp.json configures an enabled server',
       async () => {
@@ -1045,6 +1046,39 @@ return JSON.stringify(page)
         }
       }
     )
+
+    await claim(
+      'delegated children fail before calling the model when explicit model or effort is invalid or unsupported',
+      async () => {
+        const badFormat = await owner.run({
+          taskId: 'bad-model-format',
+          model: 'no-slash-model',
+          prompt: 'should fail',
+        })
+        assertStatus(badFormat.view, 'failed')
+        assert.match(badFormat.view.error ?? '', /Invalid model "no-slash-model"/)
+
+        const unknownModel = await owner.run({
+          taskId: 'unsupported-model',
+          model: 'work-child-offline/missing-model',
+          prompt: 'should fail',
+        })
+        assertStatus(unknownModel.view, 'failed')
+        assert.match(
+          unknownModel.view.error ?? '',
+          /Unsupported model "work-child-offline\/missing-model"/
+        )
+
+        const badEffort = await owner.run({
+          taskId: 'unsupported-effort',
+          effort: 'ultra',
+          prompt: 'should fail',
+        })
+        assertStatus(badEffort.view, 'failed')
+        assert.match(badEffort.view.error ?? '', /Unsupported effort "ultra"/)
+      }
+    )
+  } finally {
     await owner.close()
   }
 } finally {
@@ -1283,11 +1317,11 @@ try {
     )
 
     await claim(
-      'continueId reuses a completed agent sessionFile and rejects process or active runs',
+      'continueId reuses a completed agent sessionFile with prior context and rejects process, active, failed, or deleted-history runs',
       async () => {
         const first = await owner.run({
           taskId: 'session-part-1',
-          prompt: `First turn\n${script([[{ type: 'text', text: 'first answer' }]])}`,
+          prompt: 'First turn prompt',
         })
         assertStatus(first.view, 'completed')
         assert.ok(first.view.sessionFile !== undefined)
@@ -1297,7 +1331,7 @@ try {
             action: 'delegate',
             taskId: 'session-part-2',
             continueId: first.view.id.slice(0, 8),
-            prompt: `Second turn\n${script([[{ type: 'text', text: 'second answer' }]])}`,
+            prompt: 'Second turn prompt',
           })
         )
         assert.equal(continuedStart.kind, 'run')
@@ -1306,8 +1340,16 @@ try {
         const continuedDone = await owner.outcome(continuedId)
         assertStatus(continuedDone, 'completed')
         assert.equal(continuedDone.sessionFile, first.view.sessionFile)
+        const continuedText = await owner.result(continuedDone.id)
+        assert.ok(
+          continuedText.includes('First turn prompt') &&
+            continuedText.includes('LATER-MESSAGES\nSecond turn prompt'),
+          `continued model request must load prior history: ${continuedText}`
+        )
         const historyText = readFileSync(first.view.sessionFile, 'utf8')
-        assert.ok(historyText.includes('first answer') && historyText.includes('second answer'))
+        assert.ok(
+          historyText.includes('First turn prompt') && historyText.includes('Second turn prompt')
+        )
 
         const proc = await owner.call(actions =>
           actions.startProcess({ taskId: 'not-an-agent', command: 'echo hi' })
@@ -1325,44 +1367,87 @@ try {
           /Only delegated agent runs can be continued/
         )
 
-        const activeStart = await owner.delegate({
-          taskId: 'slow-agent',
-          prompt: `Slow agent\n${script([slow(5_000)])}`,
+        const failedRun = await owner.run({
+          taskId: 'failed-agent',
+          prompt: `Failed\n${script([{ error: 'upstream error' }])}`,
         })
+        assertStatus(failedRun.view, 'failed')
         await assert.rejects(
           owner.call(actions =>
             executeWork(actions, {
               action: 'delegate',
-              taskId: 'bad-active-continue',
-              continueId: activeStart.id,
+              taskId: 'bad-failed-continue',
+              continueId: failedRun.view.id,
               prompt: 'nope',
             })
           ),
-          /Only completed delegated agent runs can be continued/
+          /Only completed delegated agent runs can be continued \(run is failed\)/
         )
-        await owner.call(actions => actions.cancel(activeStart.id))
+
+        const activeStart = await owner.delegate({
+          taskId: 'slow-agent',
+          prompt: `Slow agent\n${script([slow(60_000)])}`,
+        })
+        try {
+          await assert.rejects(
+            owner.call(actions =>
+              executeWork(actions, {
+                action: 'delegate',
+                taskId: 'bad-active-continue',
+                continueId: activeStart.id,
+                prompt: 'nope',
+              })
+            ),
+            /Only completed delegated agent runs can be continued/
+          )
+        } finally {
+          await owner.call(actions => actions.cancel(activeStart.id))
+        }
 
         const slowCont = await owner.call(actions =>
           executeWork(actions, {
             action: 'delegate',
             taskId: 'session-part-3a',
             continueId: first.view.id,
-            prompt: `Slow continuation\n${script([slow(5_000)])}`,
+            prompt: `Slow continuation\n${script([slow(60_000)])}`,
           })
         )
         assert.ok(slowCont.run?.id !== undefined)
+        const slowContId = slowCont.run.id
+        try {
+          await assert.rejects(
+            owner.call(actions =>
+              executeWork(actions, {
+                action: 'delegate',
+                taskId: 'session-part-3b',
+                continueId: first.view.id,
+                prompt: 'concurrent continuation',
+              })
+            ),
+            /already using its conversation history/
+          )
+        } finally {
+          await owner.call(actions => actions.cancel(slowContId))
+        }
+
+        const disposable = await owner.run({
+          taskId: 'deleted-history',
+          prompt: 'Disposable turn',
+        })
+        assertStatus(disposable.view, 'completed')
+        assert.ok(disposable.view.sessionFile !== undefined)
+        rmSync(disposable.view.sessionFile, { force: true })
         await assert.rejects(
           owner.call(actions =>
             executeWork(actions, {
               action: 'delegate',
-              taskId: 'session-part-3b',
-              continueId: first.view.id,
-              prompt: 'concurrent continuation',
+              taskId: 'missing-history-continue',
+              continueId: disposable.view.id,
+              prompt: 'cannot continue deleted file',
             })
           ),
-          /already using its conversation history/
+          /saved conversation history is no longer available/
         )
-        await owner.call(actions => actions.cancel(slowCont.run!.id))
       }
     )
   } finally {

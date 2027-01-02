@@ -451,7 +451,6 @@ try {
             1,
             'project-scoped provider extension must run only in Lead, never in children'
           )
-          await providerOwner.close()
           await leadSession.extensionRunner?.emit({
             type: 'session_shutdown',
             reason: 'quit',
@@ -467,6 +466,7 @@ try {
           delete globals[cleanedKey]
           delete globals[observedKey]
           leadSession.dispose()
+          rmSync(join(fixture.repository, '.pi'), { recursive: true, force: true })
         }
       }
     )

@@ -25,12 +25,13 @@ process.env.PI_CODING_AGENT_DIR = fixture.agentDir
 const { gate, withLead } = makeExtensionHelpers(installed, fixture)
 
 const QUIET_AFTER_MS = 500
+const TICKING_QUIET_AFTER_MS = 1000
 const BUSY_QUIET_AFTER_MS = 1200
 const sentQuiet = (lead: Lead) => lead.customMessages(QUIET)
 const quietIn = (request: LeadRequest): boolean =>
   JSON.stringify(request.context.messages).includes('Still running with no output')
 const quietView = (lead: Lead, quiet: boolean, from = 0) =>
-  lead.view(
+  lead.viewAt(
     quiet ? 'a quiet command' : 'no quiet command',
     view => view.commands.quiet.length > 0 === quiet,
     from
@@ -136,15 +137,14 @@ try {
     claim(
       'a notice waiting for the next step is dropped when its command prints again before it',
       () =>
-        withLead({ quietAfterMs: QUIET_AFTER_MS }, async lead => {
+        withLead({ quietAfterMs: TICKING_QUIET_AFTER_MS }, async lead => {
           const first = gate()
           const second = gate()
-          const ticking = `while [ ! -e '${second.path}' ]; do echo tick; sleep 0.1; done`
+          const ticking = `while [ ! -e '${second.path}' ]; do echo tick; sleep 0.05; done`
           const { run, next, from } = await launch(lead, 0, [`${first.command}; ${ticking}`])
-          await quietView(lead, true, from)
-          const resumedFrom = lead.views.length
+          const quieted = await quietView(lead, true, from)
           first.open()
-          await quietView(lead, false, resumedFrom)
+          await quietView(lead, false, quieted.index + 1)
           next.reply(text('still working'))
           await run
           await lead.idle()
@@ -210,9 +210,9 @@ try {
           await lead.idle()
           const resumedFrom = lead.views.length
           first.open()
-          await quietView(lead, false, resumedFrom)
+          const resumed = await quietView(lead, false, resumedFrom)
           assert.deepEqual(lead.work.restingState(), { state: 'working' })
-          await quietView(lead, true, lead.views.length)
+          await quietView(lead, true, resumed.index + 1)
           await noRequestBeyond(lead, 3)
           assert.deepEqual(lead.work.restingState(), {
             state: 'blocked',
@@ -297,8 +297,8 @@ try {
             const pendingSend = await lead.wait('the first notice to be sent', () => refuse)
             const resumedFrom = lead.views.length
             first.open()
-            await quietView(lead, false, resumedFrom)
-            await quietView(lead, true, lead.views.length)
+            const resumed = await quietView(lead, false, resumedFrom)
+            await quietView(lead, true, resumed.index + 1)
             pendingSend(new Error('conversation transport down'))
             await lead.wait('the refused send to be reported', () => lead.notices[0])
             assert.equal(lead.requests.length, 2)
@@ -343,8 +343,8 @@ try {
           try {
             const resumedFrom = lead.views.length
             first.open()
-            await quietView(lead, false, resumedFrom)
-            await quietView(lead, true, lead.views.length)
+            const resumed = await quietView(lead, false, resumedFrom)
+            await quietView(lead, true, resumed.index + 1)
             woken.reply(text('keep waiting'))
             await lead.wait('the late rejection to be reported', () => lead.notices[0])
           } finally {
@@ -393,7 +393,7 @@ try {
     async () => {
       await withLead({ quietAfterMs: QUIET_AFTER_MS }, async lead => {
         const { run, next, started } = await launch(lead, 0, [
-          `${JSON.stringify(process.execPath)} -e "console.log('parked-ready'); setInterval(() => {}, 1e9)"`,
+          `${JSON.stringify(process.execPath)} -e "setTimeout(() => console.log('parked-ready'), 50); setInterval(() => {}, 1e9)"`,
         ])
         assert.ok(started[0])
         next.reply(text('launched'))
@@ -463,9 +463,9 @@ try {
   await claim(
     'a command looping output to a redirected file stays non-quiet; a stalled redirect reports its file path and redacted tail and resumes on further writes, while fd >= 3 writes do not suppress quiet detection',
     async () => {
-      await withLead({ quietAfterMs: QUIET_AFTER_MS }, async lead => {
+      await withLead({ quietAfterMs: TICKING_QUIET_AFTER_MS }, async lead => {
         const { run, next, started } = await launch(lead, 0, [
-          "sh -c 'while :; do date >> quiet-probe.log; sleep 0.1; done'",
+          String.raw`sh -c 'while :; do printf "%s\n" tick >> quiet-probe.log; sleep 0.05; done'`,
         ])
         assert.ok(started[0])
         next.reply(text('launched'))

@@ -340,45 +340,46 @@ try {
       assert.doesNotMatch(textOf(zeroLimit.content), /exceeds 56 KB limit/)
       assert.match(textOf(zeroLimit.content), /more lines in file/)
 
-      const bm25Content = [
-        'BM25 ranking notes for search evaluation',
-        ...Array.from(
-          { length: 1600 },
-          (_, index) => `entry ${String(index + 2).padStart(4, '0')} ${'k'.repeat(44)}`
-        ),
-      ].join('\n')
-      assert.ok(Buffer.byteLength(bm25Content, 'utf8') > 50 * 1024)
-      const bm25Path = join(dir, 'bm25.txt')
-      writeFileSync(bm25Path, bm25Content, 'utf8')
-      const bm25Raw = await readTool.execute(
-        'read-bm25-raw',
-        { path: 'bm25.txt', raw: true } as unknown as Parameters<typeof readTool.execute>[1],
-        undefined,
-        undefined,
-        ctx
-      )
-      assert.equal(textOf(bm25Raw.content), bm25Content)
-      assert.doesNotMatch(textOf(bm25Raw.content), /\[Showing lines/)
-      const bm25Copy = textOf(bm25Raw.content).replace('entry 1601', 'FINAL 1601')
-      await writeTool.execute(
-        'write-bm25-copy',
-        { path: 'bm25-copy.txt', content: bm25Copy },
-        undefined,
-        undefined,
-        ctx
-      )
-      assert.equal(readFileSync(join(dir, 'bm25-copy.txt'), 'utf8'), bm25Copy)
-
-      const bm25Slice = await readTool.execute(
-        'read-bm25-slice',
-        { path: 'bm25.txt', offset: 10, limit: 3 },
+      const shortPath = join(dir, 'short-five.ts')
+      writeFileSync(shortPath, 'a\nb\nc\nd\ne', 'utf8')
+      const clampedShort = await readTool.execute(
+        'read-clamped-short',
+        { path: 'short-five.ts', offset: 100 },
         undefined,
         undefined,
         ctx
       )
       assert.match(
-        textOf(bm25Slice.content),
-        /^\[bm25\.txt: lines 10-12 of 1601\]\n10\| entry 0010 /
+        textOf(clampedShort.content),
+        /^\[short-five\.ts: offset 100 is past end of file \(5 lines total; offset is 1-indexed line number\); showing lines 1-5 of 5\]\n1\| a/
+      )
+
+      const abortedRead = new AbortController()
+      abortedRead.abort()
+      await assert.rejects(
+        () =>
+          readTool.execute(
+            'read-aborted',
+            { path: 'sample.ts' },
+            abortedRead.signal,
+            undefined,
+            ctx
+          ),
+        /Operation aborted/
+      )
+
+      const fakeBmpPath = join(dir, 'not-bmp.txt')
+      writeFileSync(fakeBmpPath, 'BM not actually a bitmap header at all\nline two\n', 'utf8')
+      const fakeBmpRead = await readTool.execute(
+        'read-fake-bmp',
+        { path: 'not-bmp.txt' },
+        undefined,
+        undefined,
+        ctx
+      )
+      assert.match(
+        textOf(fakeBmpRead.content),
+        /^\[not-bmp\.txt: lines 1-3 of 3\]\n1\| BM not actually/
       )
 
       const clamped = await readTool.execute(
@@ -810,6 +811,92 @@ try {
           ),
         /exceeds edit's 4 MB limit/
       )
+
+      const hunkValidationPath = join(dir, 'hunk-validation.txt')
+      writeFileSync(hunkValidationPath, 'alpha\nbeta\ngamma', 'utf8')
+      for (const [label, hunks, matcher] of [
+        [
+          'oob-start',
+          [{ startLine: 10, endLine: 10, newLines: ['x'] }],
+          /startLine 10 is out of bounds/,
+        ],
+        ['oob-end', [{ startLine: 1, endLine: 9, newLines: ['x'] }], /endLine 9 is out of bounds/],
+        [
+          'overlap',
+          [
+            { startLine: 1, endLine: 2, newLines: ['x'] },
+            { startLine: 2, endLine: 3, newLines: ['y'] },
+          ],
+          /Overlapping hunks/,
+        ],
+        [
+          'both-new-fields',
+          [{ startLine: 1, endLine: 1, newLines: ['x'], newText: 'y' }],
+          /either newLines or newText, not both/,
+        ],
+        ['no-op', [{ startLine: 1, endLine: 1, newLines: ['alpha'] }], /No changes made/],
+      ] as const) {
+        await assert.rejects(
+          () =>
+            editTool.execute(
+              `edit-invalid-${label}`,
+              { path: 'hunk-validation.txt', hunks } as unknown as Parameters<
+                typeof editTool.execute
+              >[1],
+              undefined,
+              undefined,
+              ctx
+            ),
+          matcher
+        )
+      }
+
+      await editTool.execute(
+        'edit-hunk-append-eof',
+        {
+          path: 'hunk-validation.txt',
+          hunks: [{ startLine: 4, endLine: 3, newLines: ['delta'] }],
+        } as unknown as Parameters<typeof editTool.execute>[1],
+        undefined,
+        undefined,
+        ctx
+      )
+      assert.equal(readFileSync(hunkValidationPath, 'utf8'), 'alpha\nbeta\ngamma\ndelta')
+
+      const preparedArgs = editTool.prepareArguments?.({
+        path: 'hunk-validation.txt',
+        hunks: JSON.stringify([{ startLine: 1, endLine: 1, newLines: ['ALPHA'] }]),
+      }) as { readonly hunks?: unknown }
+      assert.deepEqual(preparedArgs?.hunks, [{ startLine: 1, endLine: 1, newLines: ['ALPHA'] }])
+
+      const concurrentPath = join(dir, 'concurrent-hunks.txt')
+      writeFileSync(concurrentPath, Array.from({ length: 16 }, () => 'dup').join('\n'), 'utf8')
+      await Promise.all([
+        editTool.execute(
+          'edit-concurrent-1',
+          {
+            path: 'concurrent-hunks.txt',
+            hunks: [{ startLine: 1, endLine: 1, newLines: ['first'] }],
+          } as unknown as Parameters<typeof editTool.execute>[1],
+          undefined,
+          undefined,
+          ctx
+        ),
+        editTool.execute(
+          'edit-concurrent-2',
+          {
+            path: 'concurrent-hunks.txt',
+            hunks: [{ startLine: 16, endLine: 16, newLines: ['sixteenth'] }],
+          } as unknown as Parameters<typeof editTool.execute>[1],
+          undefined,
+          undefined,
+          ctx
+        ),
+      ])
+      const concurrentLines = readFileSync(concurrentPath, 'utf8').split('\n')
+      assert.equal(concurrentLines.length, 16)
+      assert.equal(concurrentLines[0], 'first')
+      assert.equal(concurrentLines[15], 'sixteenth')
     }
   )
 

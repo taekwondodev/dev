@@ -8,33 +8,12 @@ import * as NodeFileSystem from '@effect/platform-node/NodeFileSystem'
 import { ALL_TIME, profileUsage } from '../../scripts/usage-profile.ts'
 import { COMPACTION_OBSERVATION, CompactionObservation } from '../../src/compaction/observation.ts'
 import { loadInstalledPi, makeClaims, toolCall } from '../workspace/workspace-check-support.ts'
+import { waitFor } from '../wait.ts'
 import { assertStatus, openWorkFixture, script } from './work-check-support.ts'
 import { USAGE_MARKER } from './work-child-model.ts'
 
 const { pi } = await loadInstalledPi()
 const { claim, passed } = makeClaims()
-const fixture = await openWorkFixture('work-compaction')
-writeFileSync(join(fixture.repository, 'tracked.txt'), 'Reviewable file content. '.repeat(100))
-fixture.git(['add', 'tracked.txt'])
-fixture.git(['commit', '--quiet', '-m', 'long review fixture'])
-const settings = join(fixture.agentDir, 'settings.json')
-writeFileSync(
-  settings,
-  JSON.stringify({
-    compaction: { reserveTokens: 16384, keepRecentTokens: 64 },
-    cacheWarming: 'off',
-  })
-)
-const marker = join(fixture.root, 'ordinary-extension-loaded')
-const extension = `import { appendFileSync } from 'node:fs'\nexport default function () { appendFileSync(${JSON.stringify(marker)}, 'loaded\\n') }\n`
-writeFileSync(join(fixture.agentDir, 'extensions', 'ordinary.ts'), extension)
-const projectExtensions = join(fixture.repository, '.pi', 'extensions')
-mkdirSync(projectExtensions, { recursive: true })
-const projectMarker = join(fixture.root, 'project-extension-loaded')
-writeFileSync(
-  join(projectExtensions, 'ordinary.ts'),
-  extension.replace(JSON.stringify(marker), JSON.stringify(projectMarker))
-)
 const review = (title: string) =>
   [
     title,
@@ -47,55 +26,142 @@ const review = (title: string) =>
     ])}`,
     script([
       [toolCall('read-1', 'read', { path: 'tracked.txt' })],
-      { delayMs: 500, content: [toolCall('read-2', 'read', { path: 'tracked.txt' })] },
+      [toolCall('read-2', 'read', { path: 'tracked.txt' })],
       [{ type: 'text', text: 'REVIEW-COMPLETE' }],
     ]),
   ].join('\n')
-const entries = (file: string | undefined) => {
-  assert.ok(file, 'the real child must retain a session file')
-  return pi.SessionManager.open(file).getEntries()
-}
-const observedRun = (file: string | undefined) => {
-  const stored = entries(file)
-  const observations = stored.flatMap(entry =>
-    entry.type === 'custom' && entry.customType === COMPACTION_OBSERVATION
-      ? [Schema.decodeUnknownSync(CompactionObservation)(entry.data)]
-      : []
-  )
-  const attached = observations.filter(event => event.kind === 'attached')
-  assert.equal(attached.length, 1)
-  assert.equal(observations.filter(event => event.kind === 'detached').length, 1)
-  const applied = observations.filter(
-    event => event.kind === 'background-ended' && event.outcome.kind === 'applied'
-  )
-  assert.ok(applied.length > 0)
-  for (const event of applied) {
-    assert.equal(event.runId, attached[0]?.runId)
-    assert.ok(event.kind === 'background-ended' && event.outcome.kind === 'applied')
-    const { entryId } = event.outcome
-    assert.ok(stored.some(entry => entry.type === 'compaction' && entry.id === entryId))
-    assert.ok(
-      observations.some(start => start.kind === 'background-started' && start.id === event.id)
-    )
-    assert.ok(
-      observations.some(ready => ready.kind === 'background-ready' && ready.id === event.id)
-    )
-  }
-  assert.ok(file)
-  assert.equal(
-    JSON.stringify(pi.SessionManager.open(file).buildSessionProjection().messages).includes(
-      COMPACTION_OBSERVATION
-    ),
-    false
-  )
-  return attached[0]?.runId
-}
-const owner = fixture.openOwner()
+
+const fixture = await openWorkFixture('work-compaction')
+let owner: ReturnType<typeof fixture.openOwner> | undefined
 try {
+  writeFileSync(join(fixture.repository, 'tracked.txt'), 'Reviewable file content. '.repeat(100))
+  fixture.git(['add', 'tracked.txt'])
+  fixture.git(['commit', '--quiet', '-m', 'long review fixture'])
+  const settings = join(fixture.agentDir, 'settings.json')
+  writeFileSync(
+    settings,
+    JSON.stringify({
+      compaction: { reserveTokens: 16384, keepRecentTokens: 64 },
+      cacheWarming: 'off',
+    })
+  )
+  const marker = join(fixture.root, 'ordinary-extension-loaded')
+  const extension = `import { appendFileSync } from 'node:fs'\nexport default function () { appendFileSync(${JSON.stringify(marker)}, 'loaded\\n') }\n`
+  writeFileSync(join(fixture.agentDir, 'extensions', 'ordinary.ts'), extension)
+  const projectExtensions = join(fixture.repository, '.pi', 'extensions')
+  mkdirSync(projectExtensions, { recursive: true })
+  const projectMarker = join(fixture.root, 'project-extension-loaded')
+  writeFileSync(
+    join(projectExtensions, 'ordinary.ts'),
+    extension.replace(JSON.stringify(marker), JSON.stringify(projectMarker))
+  )
+  const awaitBackgroundReadyExt: Pi.Extension = {
+    path: '<fixture:await-background-ready>',
+    resolvedPath: '<fixture:await-background-ready>',
+    sourceInfo: {
+      source: 'local',
+      scope: 'user',
+      origin: 'top-level',
+      path: '<fixture:await-background-ready>',
+    },
+    handlers: new Map([
+      [
+        'tool_call',
+        [
+          async (...args: unknown[]) => {
+            const event = args[0] as { readonly toolCallId?: string } | undefined
+            const ctx = args[1] as
+              | {
+                  readonly sessionManager?: {
+                    readonly getEntries: () => readonly {
+                      readonly type: string
+                      readonly customType?: string
+                      readonly data?: unknown
+                    }[]
+                  }
+                }
+              | undefined
+            if (event?.toolCallId !== 'read-2' || ctx?.sessionManager === undefined)
+              return undefined
+            const { sessionManager } = ctx
+            await waitFor(
+              'background compaction ready before turn 2 finishes',
+              () =>
+                sessionManager
+                  .getEntries()
+                  .some(
+                    entry =>
+                      entry.type === 'custom' &&
+                      entry.customType === COMPACTION_OBSERVATION &&
+                      typeof entry.data === 'object' &&
+                      entry.data !== null &&
+                      'kind' in entry.data &&
+                      entry.data.kind === 'background-ready'
+                  )
+                  ? true
+                  : undefined,
+              { attempts: 600, intervalMs: 10 }
+            )
+            return undefined
+          },
+        ],
+      ],
+    ]),
+    tools: new Map(),
+    messageRenderers: new Map(),
+    entryRenderers: new Map(),
+    toolRenderers: [],
+    commands: new Map(),
+    flags: new Map(),
+    shortcuts: new Map(),
+  }
+  const entries = (file: string | undefined) => {
+    assert.ok(file, 'the real child must retain a session file')
+    return pi.SessionManager.open(file).getEntries()
+  }
+  const observedRun = (file: string | undefined) => {
+    const stored = entries(file)
+    const observations = stored.flatMap(entry =>
+      entry.type === 'custom' && entry.customType === COMPACTION_OBSERVATION
+        ? [Schema.decodeUnknownSync(CompactionObservation)(entry.data)]
+        : []
+    )
+    const attached = observations.filter(event => event.kind === 'attached')
+    assert.equal(attached.length, 1)
+    assert.equal(observations.filter(event => event.kind === 'detached').length, 1)
+    const applied = observations.filter(
+      event => event.kind === 'background-ended' && event.outcome.kind === 'applied'
+    )
+    assert.ok(applied.length > 0)
+    for (const event of applied) {
+      assert.equal(event.runId, attached[0]?.runId)
+      assert.ok(event.kind === 'background-ended' && event.outcome.kind === 'applied')
+      const { entryId } = event.outcome
+      assert.ok(stored.some(entry => entry.type === 'compaction' && entry.id === entryId))
+      assert.ok(
+        observations.some(start => start.kind === 'background-started' && start.id === event.id)
+      )
+      assert.ok(
+        observations.some(ready => ready.kind === 'background-ready' && ready.id === event.id)
+      )
+    }
+    assert.ok(file)
+    assert.equal(
+      JSON.stringify(pi.SessionManager.open(file).buildSessionProjection().messages).includes(
+        COMPACTION_OBSERVATION
+      ),
+      false
+    )
+    return attached[0]?.runId
+  }
+  const activeOwner = fixture.openOwner(undefined, base => base, {
+    providerExtensions: () => [awaitBackgroundReadyExt],
+  })
+  owner = activeOwner
   await claim(
     'read-only and writable children independently compact through actual composition without loading ordinary global or project extensions',
     async () => {
-      const readonly = await owner.run({
+      const readonly = await activeOwner.run({
         taskId: 'readonly-compaction',
         prompt: review('Read-only long review'),
       })
@@ -109,7 +175,7 @@ try {
         []
       )
       assert.ok((readonly.view.usage?.total ?? 0) >= 453000)
-      const writer = await owner.run({
+      const writer = await activeOwner.run({
         taskId: 'writer-compaction',
         access: 'write',
         prompt: review('Writable long review'),
@@ -214,6 +280,8 @@ try {
           access: 'write',
           prompt: `Usage check\n${USAGE_MARKER}{"input":3,"output":1}\n${script([[{ type: 'text', text: 'finished' }]])}`,
         })
+        assertStatus(result.view, 'failed')
+        assert.match(result.view.error ?? '', /No assistant response/)
         assert.equal(result.view.usage?.total, 16)
         assert.equal(result.view.usage?.assistantMessages, 1)
         const file = result.view.sessionFile
@@ -231,6 +299,6 @@ try {
   )
   console.log(JSON.stringify({ checks: passed.length, claims: passed }))
 } finally {
-  await owner.close()
+  await owner?.close()
   await fixture.close()
 }

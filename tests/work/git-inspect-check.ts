@@ -106,6 +106,17 @@ try {
       )
       const status = await inspect({ operation: 'status', ref: 'not a ref' })
       assert.match(status.text, /^## main/, 'status takes no ref and ignores one')
+      const trackedFiles = await inspect({ operation: 'files', path: 'small.txt' })
+      assert.equal(trackedFiles.text, 'small.txt')
+      writeFileSync(join(root, 'staged.txt'), 'staged-content\n')
+      git('add', 'staged.txt')
+      try {
+        const stagedDiff = await inspect({ operation: 'staged-diff', path: 'staged.txt' })
+        assert.match(stagedDiff.text, /^\+staged-content$/m)
+      } finally {
+        git('reset', '--quiet', '--', 'staged.txt')
+        rmSync(join(root, 'staged.txt'), { force: true })
+      }
     }
   )
 
@@ -203,17 +214,46 @@ try {
     }
   )
   await claim(
-    'show without ref says ref is missing, and declares ref:path and ranges',
+    'show without ref says ref is missing, unsafe paths and refs are refused, non-zero git exits reject, and ref:path and ranges work',
     async () => {
       for (const [input, message] of [
         [{ operation: 'show' }, 'git_inspect show needs ref'],
         [{ operation: 'show', ref: 'not a ref' }, 'git_inspect ref is not a safe Git reference'],
+        [{ operation: 'show', ref: '--exec=id' }, 'git_inspect ref is not a safe Git reference'],
+        [{ operation: 'log', ref: '-n' }, 'git_inspect ref is not a safe Git reference'],
+        [{ operation: 'show', ref: 'HEAD;id' }, 'git_inspect ref is not a safe Git reference'],
+        [
+          { operation: 'show', ref: String.raw`HEAD\x` },
+          'git_inspect ref is not a safe Git reference',
+        ],
+        [{ operation: 'diff', path: '' }, 'git_inspect path must be a non-empty relative path'],
+        [
+          { operation: 'diff', path: '/etc/passwd' },
+          'git_inspect path must be a non-empty relative path',
+        ],
+        [{ operation: 'diff', path: 'a\0b' }, 'git_inspect path must be a non-empty relative path'],
+        [
+          { operation: 'diff', path: '../secret' },
+          'git_inspect path may not contain parent traversal',
+        ],
+        [
+          { operation: 'diff', path: 'a/../b' },
+          'git_inspect path may not contain parent traversal',
+        ],
+        [
+          { operation: 'diff', path: String.raw`a\..\b` },
+          'git_inspect path may not contain parent traversal',
+        ],
       ] as const)
         await assert.rejects(
           inspect(input),
           (error: unknown) => error instanceof Error && error.message === message,
           message
         )
+      await assert.rejects(
+        inspect({ operation: 'show', ref: '0000000000000000000000000000000000000000' }),
+        /Git exited with status|bad object|unknown revision/i
+      )
       const { properties } = tool.parameters as {
         readonly properties: Readonly<Record<string, { readonly description: string }>>
       }
@@ -229,25 +269,53 @@ try {
       assert.match(range.text, /^\+two$/m)
     }
   )
-  await claim('an already-aborted signal refuses to spawn git', async () => {
-    const controller = new AbortController()
-    controller.abort()
-    echoed = 0
-    await assert.rejects(
-      tool.execute('check', { operation: 'log' }, controller.signal, undefined, undefined as never),
-      /aborted/i
-    )
-    assert.equal(echoed, 0, 'git ran and wrote its log to the run output')
-  })
+  await claim(
+    'an already-aborted signal refuses to spawn git, and a mid-flight abort terminates git',
+    async () => {
+      const controller = new AbortController()
+      controller.abort()
+      echoed = 0
+      await assert.rejects(
+        tool.execute(
+          'check',
+          { operation: 'log' },
+          controller.signal,
+          undefined,
+          undefined as never
+        ),
+        /aborted/i
+      )
+      assert.equal(echoed, 0, 'git ran and wrote its log to the run output')
+
+      const midFlight = new AbortController()
+      const abortingTool = createReviewGitTool(root, {
+        writeStdout: () => {
+          midFlight.abort()
+        },
+        writeStderr: () => {},
+      })
+      await assert.rejects(
+        abortingTool.execute(
+          'mid-flight-abort',
+          { operation: 'show', ref: 'many' },
+          midFlight.signal,
+          undefined,
+          undefined as never
+        ),
+        /abort|cancel/i
+      )
+    }
+  )
   await claim(
     'git_inspect strips ambient GIT_* env vars and process tracker prunes completed commands',
     async () => {
       const decoyGitDir = join(root, 'not-a-git-dir')
       mkdirSync(decoyGitDir)
       process.env.GIT_DIR = decoyGitDir
+      process.env.GIT_WORK_TREE = decoyGitDir
       process.env.GIT_CONFIG_COUNT = '1'
-      process.env.GIT_CONFIG_KEY_0 = 'core.fsmonitor'
-      process.env.GIT_CONFIG_VALUE_0 = '/nonexistent-dev-fsmonitor-hook'
+      process.env.GIT_CONFIG_KEY_0 = 'status.branch'
+      process.env.GIT_CONFIG_VALUE_0 = 'false'
       try {
         const result = await tool.execute(
           'env-check',
@@ -256,9 +324,11 @@ try {
           undefined,
           undefined as never
         )
-        assert.equal(result.content[0]?.type, 'text')
+        const text = result.content.map(block => (block.type === 'text' ? block.text : '')).join('')
+        assert.match(text, /^## many/)
       } finally {
         delete process.env.GIT_DIR
+        delete process.env.GIT_WORK_TREE
         delete process.env.GIT_CONFIG_COUNT
         delete process.env.GIT_CONFIG_KEY_0
         delete process.env.GIT_CONFIG_VALUE_0

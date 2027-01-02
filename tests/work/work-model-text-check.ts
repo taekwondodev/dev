@@ -118,6 +118,7 @@ await claim('every status, every warning and a worktree reminder survive', () =>
     lockWarning: 'Lock close deferred',
     processObservation: 'PID unavailable',
     recovery: 'Saved record only',
+    previewUrls: ['http://127.0.0.1:5173'],
     worktree: { path: WORKTREE, cleanup: 'review-required' },
   })
   assert.deepEqual(parse(workResultText({ kind: 'run', run: warned })), {
@@ -131,8 +132,13 @@ await claim('every status, every warning and a worktree reminder survive', () =>
     lockWarning: 'Lock close deferred',
     processObservation: 'PID unavailable',
     recovery: 'Saved record only',
+    previewUrls: ['http://127.0.0.1:5173'],
     worktree: { path: WORKTREE, cleanup: 'review-required' },
   })
+  const emptyPreviews = parse(
+    workResultText({ kind: 'run', run: summary({ previewUrls: [] }) })
+  ) as Record<string, unknown>
+  assert.equal('previewUrls' in emptyPreviews, false)
 })
 
 await claim(
@@ -345,6 +351,10 @@ await claim(
     assert.ok(points.every(point => point === '🙂'))
     assert.equal(outputPreview('short', false), 'short')
     assert.equal(outputPreview('short', true), '…short')
+    const threeHundredEmoji = '🙂'.repeat(300)
+    assert.ok(threeHundredEmoji.length > 512)
+    assert.equal(outputPreview(threeHundredEmoji, false), threeHundredEmoji)
+    assert.equal(outputPreview(threeHundredEmoji, true), `…${threeHundredEmoji}`)
     const long = `${'x'.repeat(600)}END`
     const text = outcomeText(
       [
