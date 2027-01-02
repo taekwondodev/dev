@@ -68,8 +68,7 @@ export interface DiffLine {
   readonly kind: 'ctx' | 'add' | 'del'
   readonly oldLine?: number
   readonly newLine?: number
-  readonly html?: string
-  readonly raw?: string
+  readonly raw: string
 }
 
 export interface DiffHunk {

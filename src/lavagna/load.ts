@@ -229,7 +229,7 @@ export function loadLavagnaBundle(request: LavagnaRequest): LavagnaBundle {
     const loadedDiff = loadGitDiff(cwd, base)
     ;({ repo, branch } = loadedDiff)
     ;({ range } = loadedDiff.diff)
-    const classifiedFiles = classifyDiffFiles(loadedDiff.gitRoot ?? cwd, loadedDiff.diff.files)
+    const classifiedFiles = classifyDiffFiles(loadedDiff.gitRoot, loadedDiff.diff.files)
     diff = attachFindingCounts({ ...loadedDiff.diff, files: classifiedFiles }, findings)
   }
 

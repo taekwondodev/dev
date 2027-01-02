@@ -1,10 +1,19 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { runInNewContext } from 'node:vm'
 import { renderDiagramSvg } from '../src/lavagna/diagram.ts'
-import { createLineHighlighter, highlightLine } from '../src/lavagna/highlight.ts'
+import { highlightBlock } from '../src/lavagna/highlight.ts'
 import { loadLavagnaBundle } from '../src/lavagna/load.ts'
 import { startLavagnaServer } from '../src/lavagna/server.ts'
 
@@ -399,6 +408,38 @@ const run = async (): Promise<void> => {
         }),
       /teca VM, \/tmp is VM-local/
     )
+    assert.throws(
+      () =>
+        loadLavagnaBundle({
+          mode: 'spec',
+          cwd: repo,
+          targets: ['/tmp/nonexistent-yolo-spec.md'],
+        }),
+      err => err instanceof Error && /ENOENT/i.test(err.message) && !/teca VM/.test(err.message)
+    )
+
+    const savedGitDir = process.env.GIT_DIR
+    const savedGitWorkTree = process.env.GIT_WORK_TREE
+    const savedGitConfigParams = process.env.GIT_CONFIG_PARAMETERS
+    const savedGitConfigCount = process.env.GIT_CONFIG_COUNT
+    try {
+      process.env.GIT_DIR = join(root, 'bogus-git-dir')
+      process.env.GIT_WORK_TREE = join(root, 'bogus-work-tree')
+      process.env.GIT_CONFIG_PARAMETERS = "'"
+      process.env.GIT_CONFIG_COUNT = 'bogus'
+      const isolatedBundle = loadLavagnaBundle({ mode: 'review', cwd: repo })
+      assert.ok(isolatedBundle.payload.diff !== undefined)
+      assert.ok(isolatedBundle.payload.diff.files.some(f => f.path === 'main.ts'))
+    } finally {
+      if (savedGitDir === undefined) delete process.env.GIT_DIR
+      else process.env.GIT_DIR = savedGitDir
+      if (savedGitWorkTree === undefined) delete process.env.GIT_WORK_TREE
+      else process.env.GIT_WORK_TREE = savedGitWorkTree
+      if (savedGitConfigParams === undefined) delete process.env.GIT_CONFIG_PARAMETERS
+      else process.env.GIT_CONFIG_PARAMETERS = savedGitConfigParams
+      if (savedGitConfigCount === undefined) delete process.env.GIT_CONFIG_COUNT
+      else process.env.GIT_CONFIG_COUNT = savedGitConfigCount
+    }
 
     runGit(repo, ['config', 'diff.mnemonicPrefix', 'true'])
     runGit(repo, ['config', 'diff.noprefix', 'true'])
@@ -560,22 +601,54 @@ const run = async (): Promise<void> => {
         mixed.payload.diff?.files.flatMap(f => f.hunks?.flatMap(h => h.lines) ?? []) ?? []
       assert.ok(diffLines.length > 0, 'expected diff lines in mixed bundle')
       assert.ok(
-        diffLines.every(l => l.raw !== undefined && l.html === undefined),
+        diffLines.every(l => l.raw !== undefined && !('html' in l)),
         'loadLavagnaBundle must emit raw on DiffLine without bloated html'
       )
 
-      const xssSample = 'const s = `<script>alert(1)</script><img onerror="x" src=\'y\'>&`'
-      const hlOne = highlightLine('app.ts', xssSample)
-      const hlMany = createLineHighlighter('app.ts')(xssSample)
-      assert.equal(hlMany, hlOne)
-      assert.ok(hlOne.includes('<span class="hl-k">const</span>'))
-      assert.ok(!hlOne.includes('<script>'))
-      assert.ok(!hlOne.includes('<img'))
-      assert.ok(hlOne.includes('&lt;script&gt;'))
-      assert.ok(hlOne.includes('&lt;img'))
-      assert.ok(hlOne.includes('&amp;'))
-      assert.ok(hlOne.includes('&quot;'))
-      assert.ok(hlOne.includes('&#39;'))
+      const xssSample = 'const s = "<script>alert(1)</script><img src=x onerror=\'y\'>&";'
+      const hlServer = highlightBlock('ts', xssSample)
+      assert.ok(hlServer.includes('<span class="hl-k">const</span>'))
+      assert.ok(!hlServer.includes('<script>'))
+      assert.ok(!hlServer.includes('<img'))
+      assert.ok(hlServer.includes('&lt;script&gt;'))
+      assert.ok(hlServer.includes('&lt;img'))
+      assert.ok(hlServer.includes('&amp;'))
+      assert.ok(hlServer.includes('&quot;'))
+      assert.ok(hlServer.includes('&#39;'))
+
+      const workbenchSrc = readFileSync(
+        new URL('../src/lavagna/assets/workbench.js', import.meta.url),
+        'utf8'
+      )
+      const escStart = workbenchSrc.indexOf('  function escHTML(s) {')
+      const escEnd = workbenchSrc.indexOf('  function el(', escStart)
+      const hlStart = workbenchSrc.indexOf('  const _wset = (s) =>', 0)
+      const hlEnd = workbenchSrc.indexOf('  function renderDiffLineHTML(', hlStart)
+      assert.ok(escStart !== -1 && escEnd > escStart && hlStart !== -1 && hlEnd > hlStart)
+      const clientCtx = runInNewContext(
+        `${workbenchSrc.slice(escStart, escEnd)}\n${workbenchSrc.slice(hlStart, hlEnd)}\n;({ escHTML, _DIFF_LEX, diffLexiconFor, highlightRawLine })`,
+        {}
+      ) as {
+        readonly escHTML: (s: string) => string
+        readonly _DIFF_LEX: Record<string, unknown>
+        readonly diffLexiconFor: (filePath: string) => unknown
+        readonly highlightRawLine: (text: string, lx: unknown) => string
+      }
+      const clientLex = clientCtx.diffLexiconFor('app.ts')
+      assert.ok(clientLex !== null)
+      const hlClient = clientCtx.highlightRawLine(xssSample, clientLex)
+      assert.ok(hlClient.includes('<span class="hl-k">const</span>'))
+      assert.ok(!hlClient.includes('<script>'))
+      assert.ok(!hlClient.includes('<img'))
+      assert.ok(hlClient.includes('&lt;script&gt;'))
+      assert.ok(hlClient.includes('&lt;img'))
+      assert.ok(hlClient.includes('&amp;'))
+      assert.ok(hlClient.includes('&quot;'))
+      assert.ok(hlClient.includes('&#39;'))
+      const ctorLex = clientCtx.diffLexiconFor('constructor')
+      assert.doesNotThrow(() => {
+        if (ctorLex !== null) clientCtx.highlightRawLine(xssSample, ctorLex)
+      })
 
       const pngVisual = mixed.payload.visuals?.find(v => v.kind === 'image')
       assert.ok(pngVisual !== undefined)
@@ -591,11 +664,21 @@ const run = async (): Promise<void> => {
 
       const forgedPng = join(root, 'forged.png')
       writeFileSync(forgedPng, 'not actually a png header at all')
-      assert.throws(() => loadLavagnaBundle({ mode: 'view', cwd: repo, targets: [forgedPng] }))
+      assert.throws(
+        () => loadLavagnaBundle({ mode: 'view', cwd: repo, targets: [forgedPng] }),
+        /not a valid PNG/i
+      )
 
-      const linkPng = join(root, 'link.png')
-      symlinkSync(join(repo, 'opt1.png'), linkPng)
-      assert.throws(() => loadLavagnaBundle({ mode: 'view', cwd: repo, targets: [linkPng] }))
+      const swapTarget = join(root, 'swap-target.png')
+      writeFileSync(swapTarget, PNG_BYTES)
+      rmSync(pngAsset.path)
+      symlinkSync(swapTarget, pngAsset.path)
+      const swappedRes = await fetch(`${srv.url}${pngVisual.url}`)
+      assert.equal(
+        swappedRes.status,
+        404,
+        'request-time symlink swap must be rejected by O_NOFOLLOW'
+      )
     } finally {
       await srv.close()
     }

@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import {
   closeSync,
+  constants as fsConstants,
   type Dirent,
   type Stats,
   lstatSync,
@@ -144,7 +145,7 @@ export function loadVisualTargets(targets: readonly string[], cwd: string): Load
         throw new Error(`visual "${displayName}" is not a valid PNG, JPEG, WebP, GIF, or SVG`)
       }
       const head = Buffer.alloc(16)
-      const fd = openSync(absPath, 'r')
+      const fd = openSync(absPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW)
       let bytesRead = 0
       try {
         bytesRead = readSync(fd, head, 0, 16, 0)

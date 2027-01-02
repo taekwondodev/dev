@@ -529,16 +529,6 @@ function highlightText(langOrPath: string, text: string): string {
   return highlightWithLexicon(lx, text)
 }
 
-export function createLineHighlighter(filePath: string): (line: string) => string {
-  const lx = lexiconFor(filePath)
-  if (lx === undefined) return escapeHtml
-  return (line: string) => highlightWithLexicon(lx, line)
-}
-
-export function highlightLine(langOrPath: string, line: string): string {
-  return highlightText(langOrPath, line)
-}
-
 export function highlightBlock(lang: string, code: string): string {
   return highlightText(lang, code)
 }

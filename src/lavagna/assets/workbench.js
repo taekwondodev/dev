@@ -2311,11 +2311,6 @@
 
   const DOC_CHUNK_BLOCKS = 25;
   const SYNC_SCROLL_MIN_DELTA_PX = 120;
-  function useSyncScroll() {
-    return typeof window.__lavagnaSyncScroll === "boolean"
-      ? window.__lavagnaSyncScroll
-      : Boolean(window.__lavagnaRexPane);
-  }
 
   function renderDocsView(pane) {
     hideSelectionPopover();
@@ -2415,7 +2410,7 @@
     scroll.addEventListener("scroll", () => {
       if (state.selPopover) hideSelectionPopover();
       if (!rec.virtualized) return;
-      if (useSyncScroll()) {
+      if (window.__lavagnaRexPane) {
         const top = scroll.scrollTop;
         if (Math.abs(top - rec.lastVirtScrollTop) < SYNC_SCROLL_MIN_DELTA_PX) return;
         rec.lastVirtScrollTop = top;
@@ -2821,6 +2816,7 @@
 
   function mountDocChunk(rec, chRec) {
     if (!chRec || chRec.mounted) return;
+    chRec.slot.style.minHeight = "";
     chRec.slot.innerHTML = chRec.html;
     chRec.mounted = true;
     enhanceDocBlocksIn(chRec.slot, rec);
@@ -2846,6 +2842,7 @@
       if (kept.length) rec.blocksByStart.set(sLine, kept);
       else rec.blocksByStart.delete(sLine);
     });
+    cleanupHScrollIn(chRec.slot);
     chRec.slot.innerHTML = "";
     chRec.mounted = false;
   }
@@ -2864,6 +2861,7 @@
     // Phase 1: measure all chunks before mutating DOM.
     const toMount = [];
     const toUnmount = [];
+    let hasAbove = false;
     let runningY = 0;
     for (let i = 0; i < rec.chunks.length; i++) {
       const ch = rec.chunks[i];
@@ -2874,7 +2872,9 @@
 
       if (!ch.mounted) {
         if (ch.hasNotes || (bottom >= mountTop && top <= mountBottom)) {
-          toMount.push(ch);
+          const above = connected && viewTop > 0 && bottom <= viewTop;
+          if (above) hasAbove = true;
+          toMount.push({ ch, above, beforeH: connected ? ch.slot.offsetHeight : h });
         }
       } else if (!ch.hasNotes && (bottom < keepTop || top > keepBottom)) {
         toUnmount.push({ ch, h });
@@ -2886,7 +2886,21 @@
       unmountDocChunk(rec, toUnmount[i].ch, toUnmount[i].h);
     }
     for (let i = 0; i < toMount.length; i++) {
-      mountDocChunk(rec, toMount[i]);
+      mountDocChunk(rec, toMount[i].ch);
+    }
+
+    // Compensate scrollTop when chunks mounted above the viewport changed height.
+    if (hasAbove && rec.scroll.isConnected) {
+      let delta = 0;
+      for (let i = 0; i < toMount.length; i++) {
+        if (toMount[i].above) {
+          delta += toMount[i].ch.slot.offsetHeight - toMount[i].beforeH;
+        }
+      }
+      if (delta) {
+        rec.scroll.scrollTop += delta;
+        rec.lastVirtScrollTop = rec.scroll.scrollTop;
+      }
     }
   }
 
@@ -3295,7 +3309,7 @@
       if (!diffView) return;
       diffView.lastScrollAt = performance.now();
       if (!window.__lavagnaRexPane && !diffView.mountQueue.length && !diffView.hasVirtualizedCards) return;
-      if (useSyncScroll()) {
+      if (window.__lavagnaRexPane) {
         const top = scroll.scrollTop;
         if (Math.abs(top - diffView.lastVirtScrollTop) < SYNC_SCROLL_MIN_DELTA_PX) return;
         diffView.lastVirtScrollTop = top;
@@ -3493,6 +3507,7 @@
       if (!diffView) return;
       diffView.scrollRaf = 0;
       mountQueuedNearViewport(true);
+      if (typeof window.__dlvpPing === "function") window.__dlvpPing();
     });
   }
 
@@ -3901,33 +3916,6 @@
     };
   }
 
-  function lineDisplayCols(html) {
-    if (!html) return 0;
-    let cols = 0;
-    const n = html.length;
-    for (let i = 0; i < n; i++) {
-      const ch = html.charCodeAt(i);
-      if (ch === 60) { // '<'
-        const end = html.indexOf(">", i + 1);
-        if (end < 0) break;
-        i = end;
-        continue;
-      }
-      if (ch === 38) { // '&'
-        const semi = html.indexOf(";", i + 1);
-        if (semi > i && semi - i <= 8) i = semi;
-        cols++;
-        continue;
-      }
-      if (ch === 9) { // '\t'
-        cols += 4 - (cols & 3);
-      } else {
-        cols++;
-      }
-    }
-    return cols;
-  }
-
   function ensureFileMetrics(rec) {
     if (rec.metrics) return rec.metrics;
     const file = rec.file;
@@ -3945,7 +3933,7 @@
         if (l.kind === "ctx") {
           if (l.oldLine > maxLine) maxLine = l.oldLine;
           if (l.newLine > maxLine) maxLine = l.newLine;
-          const cols = l.raw !== undefined ? l.raw.length : lineDisplayCols(l.html);
+          const cols = (l.raw ?? "").length;
           if (cols > maxCols) maxCols = cols;
           splitRows++;
           i++;
@@ -3956,7 +3944,7 @@
         while (i < lines.length && lines[i].kind === "del") {
           const d = lines[i];
           if (d.oldLine > maxLine) maxLine = d.oldLine;
-          const c = d.raw !== undefined ? d.raw.length : lineDisplayCols(d.html);
+          const c = (d.raw ?? "").length;
           if (c > maxCols) maxCols = c;
           dels++;
           i++;
@@ -3964,7 +3952,7 @@
         while (i < lines.length && lines[i].kind === "add") {
           const a = lines[i];
           if (a.newLine > maxLine) maxLine = a.newLine;
-          const c = a.raw !== undefined ? a.raw.length : lineDisplayCols(a.html);
+          const c = (a.raw ?? "").length;
           if (c > maxCols) maxCols = c;
           adds++;
           i++;
@@ -4106,9 +4094,11 @@
       if (show) visibleCards.push(rec);
     });
     diffView.visibleCards = visibleCards;
+    diffView.hasVirtualizedCards = visibleCards.some((rec) => rec.rendered && rec.vchunks && rec.vchunks.length > 0);
 
     if (files.length) {
       scheduleDiffMount(Boolean(initialLayout));
+      if (diffView.hasVirtualizedCards) mountQueuedNearViewport(false);
     } else {
       cancelMountQueue();
       const node = (state.payload.diff.files || []).length === 0
@@ -4289,7 +4279,7 @@
   const _LEX_YAML = { cmt: "#", q: "\"'", lit: _wset("true false null yes no on off"), yamlQ: true };
   const _LEX_SH = { cmt: "#", q: "\"'", kw: _wset("if then else elif fi case esac for while until do done in function return local export readonly set unset shift exit break continue source alias and or not end begin switch"), lit: _wset("true false"), noEscSingle: true };
   const _LEX_MD = { q: "`", kw: null, lit: null, md: true };
-  const _DIFF_LEX = {
+  const _DIFF_LEX = Object.assign(Object.create(null), {
     ".js": _LEX_JS, ".mjs": _LEX_JS, ".cjs": _LEX_JS, ".jsx": _LEX_JS,
     ".ts": _LEX_TS, ".mts": _LEX_TS, ".cts": _LEX_TS, ".tsx": _LEX_TS,
     ".go": _LEX_GO, ".py": _LEX_PY, ".rs": _LEX_RS,
@@ -4299,7 +4289,7 @@
     ".yaml": _LEX_YAML, ".yml": _LEX_YAML,
     ".sh": _LEX_SH, ".bash": _LEX_SH, ".zsh": _LEX_SH, ".fish": _LEX_SH, "makefile": _LEX_SH,
     ".md": _LEX_MD, ".markdown": _LEX_MD, ".mdx": _LEX_MD,
-  };
+  });
 
   function diffLexiconFor(filePath) {
     if (!filePath) return null;
@@ -4394,9 +4384,9 @@
   }
 
   function renderDiffLineHTML(line, lex) {
-    if (line.html !== undefined) return line.html;
-    if (line.raw === undefined || line.raw === "") return "";
-    return lex ? highlightRawLine(line.raw, lex) : escHTML(line.raw);
+    const raw = line.raw ?? "";
+    if (raw === "") return "";
+    return lex ? highlightRawLine(raw, lex) : escHTML(raw);
   }
 
   function buildUnifiedRowHTML(line, lex) {
@@ -5951,7 +5941,7 @@
       scroller.addEventListener("scroll", () => {
         if (!benchView || !benchView.casesSection) return;
         const cs = benchView.casesSection;
-        if (useSyncScroll()) {
+        if (window.__lavagnaRexPane) {
           const top = scroller.scrollTop;
           if (Math.abs(top - cs.lastVirtScrollTop) < SYNC_SCROLL_MIN_DELTA_PX) return;
           cs.lastVirtScrollTop = top;
@@ -6076,14 +6066,43 @@
       const viewH = cs.scroller.clientHeight || window.innerHeight || 800;
       const visStartPx = Math.max(0, -relTop);
       const visEndPx = Math.max(0, viewH - relTop);
-      start = Math.max(0, Math.floor(visStartPx / rowH) - overscan);
-      end = Math.min(total, Math.max(Math.ceil(visEndPx / rowH) + overscan, start + 1));
+      start = total <= overscan
+        ? 0
+        : Math.min(Math.max(0, total - 1), Math.max(0, Math.floor(visStartPx / rowH) - overscan));
+      end = Math.min(total, Math.max(start + 1, Math.ceil(visEndPx / rowH) + overscan));
     } else {
       const viewH = window.innerHeight || 800;
       end = Math.min(total, Math.ceil(viewH / rowH) + overscan);
     }
 
     if (!force && !cs.dirty && start === cs.lastStart && end === cs.lastEnd) return;
+
+    const activeEl = document.activeElement;
+    const activeInRows = Boolean(activeEl && cs.rowsWrap.contains(activeEl));
+    let savedFocus = null;
+    if (activeInRows) {
+      const activeGroup = activeEl.closest ? activeEl.closest(".bench-case-group") : null;
+      const activeCaseId = activeGroup ? (activeGroup.dataset.caseId || "") : "";
+      if (!force && !cs.dirty && activeCaseId) {
+        let activeInWindow = false;
+        for (let i = start; i < end; i++) {
+          if (visible[i].id === activeCaseId) {
+            activeInWindow = true;
+            break;
+          }
+        }
+        if (activeInWindow) return;
+      }
+      if (activeCaseId && (activeEl.tagName === "TEXTAREA" || activeEl.tagName === "INPUT") && activeEl.closest(".bench-row-composer")) {
+        savedFocus = {
+          caseId: activeCaseId,
+          selStart: activeEl.selectionStart,
+          selEnd: activeEl.selectionEnd,
+          value: activeEl.value,
+        };
+      }
+    }
+
     cs.lastStart = start;
     cs.lastEnd = end;
     cs.dirty = false;
@@ -6155,6 +6174,44 @@
     }
     cs.rowsWrap.innerHTML = "";
     cs.rowsWrap.appendChild(frag);
+    if (savedFocus) {
+      let targetGroup = null;
+      const groups = cs.rowsWrap.children;
+      for (let i = 0; i < groups.length; i++) {
+        const g = groups[i];
+        if (g.dataset && g.dataset.caseId === savedFocus.caseId) {
+          targetGroup = g;
+          break;
+        }
+      }
+      if (!targetGroup && comp && comp.case === savedFocus.caseId) {
+        const offscreenCase = visible.find((item) => item.id === savedFocus.caseId);
+        if (offscreenCase) {
+          const pinned = el("div", {
+            class: "bench-case-group bench-composer-pinned",
+            dataset: { caseId: offscreenCase.id },
+            style: "position:fixed;left:-9999px;top:0;width:1px;height:1px;overflow:hidden;opacity:0;",
+          });
+          const composerSlot = el("div", { class: "bench-row-composer" });
+          renderBenchComposerInto(composerSlot, offscreenCase.label, comp);
+          pinned.appendChild(composerSlot);
+          cs.rowsWrap.appendChild(pinned);
+          targetGroup = pinned;
+        }
+      }
+      if (targetGroup) {
+        const ta = targetGroup.querySelector(".bench-row-composer textarea, .bench-row-composer input");
+        if (ta) {
+          if (typeof savedFocus.value === "string" && ta.value !== savedFocus.value) {
+            ta.value = savedFocus.value;
+          }
+          ta.focus({ preventScroll: true });
+          if (typeof savedFocus.selStart === "number" && typeof savedFocus.selEnd === "number") {
+            try { ta.setSelectionRange(savedFocus.selStart, savedFocus.selEnd); } catch (_) {}
+          }
+        }
+      }
+    }
   }
 
   function syncBenchCases() {
@@ -6196,6 +6253,13 @@
       }
       return true;
     });
+    if (cs.scroller && cs.list && cs.scroller.isConnected && cs.list.isConnected) {
+      const listBottom = cs.list.offsetTop + cs.filtered.length * cs.rowH;
+      if (cs.scroller.scrollTop > listBottom) {
+        cs.scroller.scrollTop = Math.max(0, cs.list.offsetTop - 16);
+        cs.lastVirtScrollTop = cs.scroller.scrollTop;
+      }
+    }
     cs.dirty = true;
     renderBenchCasesWindow(true);
   }
