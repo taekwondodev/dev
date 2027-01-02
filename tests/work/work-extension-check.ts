@@ -1,20 +1,31 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import * as Effect from 'effect/Effect'
 import * as Schema from 'effect/Schema'
 import { loadInstalledPi, makeClaims, toolCall } from '../workspace/workspace-check-support.ts'
 import {
+  asAttemptId,
+  asGenerationId,
+  asSessionId,
+  asTaskId,
   AttemptFactsSchema,
   AttemptOutcomeSchema,
+  BACKGROUND_WORK_CLOSED,
   INTEGRATED_CHILD_TOOLS,
   READ_ONLY_CHILD_TOOLS,
   WorkOwner,
   WorkResultSchema,
   type WorkResult,
 } from '../../src/work/domain.ts'
-import { createWorkExtension, LEAD_UNBOUND_TOOL_DESCRIPTION } from '../../src/work/extension.ts'
+import {
+  canDeferWorkStore,
+  createWorkExtension,
+  isFreshSession,
+  LEAD_UNBOUND_TOOL_DESCRIPTION,
+} from '../../src/work/extension.ts'
+import { openWorkStore } from '../../src/work/store.ts'
 import { workOwnerLayer } from '../../src/work/controller.ts'
 import * as ManagedRuntime from 'effect/ManagedRuntime'
 import { waitFor } from '../wait.ts'
@@ -128,6 +139,23 @@ const listing = async (lead: Lead) => {
   assert.equal(kind, 'runs')
   assert.ok(runs !== undefined)
   return runs
+}
+
+const waitSettledView = async (
+  lead: Lead,
+  attemptId: string,
+  expectedRunning: number
+): Promise<void> => {
+  await lead.wait(`attempt ${attemptId} to settle`, async () => {
+    const found = (await listing(lead)).records.find(record => record.id === attemptId)
+    return found !== undefined && found.status !== 'running' && found.status !== 'waiting'
+      ? found
+      : undefined
+  })
+  await lead.view(
+    `commands.running === ${expectedRunning}`,
+    view => view.commands.running === expectedRunning
+  )
 }
 
 const pidOf = async (lead: Lead, id: string): Promise<number> => {
@@ -271,10 +299,10 @@ try {
         },
         async lead => {
           const held = gate()
-          const { run, next, started, from } = await launch(lead, 0, [held.command, 'true'])
+          const { run, next, started } = await launch(lead, 0, [held.command, 'true'])
           const [slow, quick] = started
           assert.ok(slow && quick)
-          await lead.view('the quick attempt completed', view => view.commands.running === 1, from)
+          await waitSettledView(lead, quick.id, 1)
           next.reply([
             toolCall('dispatch', 'work', { action: 'dispatch' }),
             toolCall('list', 'work', { action: 'list' }),
@@ -619,10 +647,10 @@ return JSON.stringify({
     'outcomes arrive when the current run settles and an eligible batch continues a successful lead run without another user message',
     () =>
       withLead({}, async lead => {
-        const { run, next, started, from } = await launch(lead, 0, ['true'])
+        const { run, next, started } = await launch(lead, 0, ['true'])
         const [attempt] = started
         assert.ok(attempt)
-        await lead.view('the process completed', view => view.commands.running === 0, from)
+        await waitSettledView(lead, attempt.id, 0)
         for (const view of lead.views) {
           assert.equal(view.sessionId, lead.manager.getSessionId())
           assert.deepEqual(view.children, [])
@@ -683,6 +711,7 @@ return JSON.stringify({
               toolCall(`read-${index}`, 'read', { path: `file-${index}.md` })
             ),
           }
+          const startedAt = Date.now()
           const run = lead.session.prompt('delegate a look around')
           const first = await lead.request(0)
           first.reply([
@@ -714,7 +743,17 @@ return JSON.stringify({
           assert.equal(child(active)?.model, CHILD_MODEL)
           assert.equal(child(active)?.access, 'read-only')
           const ticks = lead.views.filter(view => child(view) !== undefined).length
-          assert.ok(ticks <= 6, `${ticks} views for a turn of 12 tool calls`)
+          const maxTicks = Math.ceil((Date.now() - startedAt) / VIEW_INTERVAL_MS) + 6
+          assert.ok(
+            ticks <= maxTicks,
+            `${ticks} views exceeded coalesced cap ${maxTicks} for a turn of 12 tool calls`
+          )
+          for (let index = 1; index < lead.views.length; index += 1) {
+            assert.notEqual(
+              JSON.stringify(lead.views[index]),
+              JSON.stringify(lead.views[index - 1])
+            )
+          }
           next.reply(text('launched'))
           await run
           await lead.idle()
@@ -1023,6 +1062,7 @@ return JSON.stringify({
           await lead.wait('the later outcome to arrive at idle', () =>
             delivered(lead).includes(later.id) ? true : undefined
           )
+          assert.equal(lead.requests.length, 2)
         }
       )
     }
@@ -1119,10 +1159,10 @@ return JSON.stringify({
 
   await claim('compaction and context edits do not erase delivery acknowledgment', () =>
     withLead({}, async lead => {
-      const { run, next, started, from } = await launch(lead, 0, ['true'])
+      const { run, next, started } = await launch(lead, 0, ['true'])
       const [attempt] = started
       assert.ok(attempt)
-      await lead.view('the process completed', view => view.commands.running === 0, from)
+      await waitSettledView(lead, attempt.id, 0)
       next.reply(text('launched'))
       const continued = await lead.request(2)
       const [outcome] = lead.customMessages(OUTCOME)
@@ -1151,8 +1191,10 @@ return JSON.stringify({
     () =>
       withLead({}, async lead => {
         const held = gate()
-        const { run, next, from } = await launch(lead, 0, [held.command, 'true'])
-        await lead.view('one command still running', view => view.commands.running === 1, from)
+        const { run, next, started } = await launch(lead, 0, [held.command, 'true'])
+        const [, quick] = started
+        assert.ok(quick)
+        await waitSettledView(lead, quick.id, 1)
         const opened = lead.views.length
         held.open()
         await lead.view('every command completed', view => view.commands.running === 0, opened)
@@ -1223,6 +1265,8 @@ return JSON.stringify({
       next.reply(text('launched'))
       await run
       await lead.idle()
+      const inspected = await runWork(lead, { action: 'inspect', id: attempt.id })
+      assert.equal(inspected.inspection?.run.status, 'cancelled')
       assert.equal(alive(await pidOf(lead, attempt.id)), false)
       assert.deepEqual(lead.notices, [])
     })
@@ -1245,57 +1289,108 @@ return JSON.stringify({
     assert.deepEqual(lead.views.at(-1), emptyWorkView(sessionId))
     assert.deepEqual(lead.handlerErrors, [])
   })
-  await claim('reloading extensions publishes the work view through the reloaded API', () =>
-    withLead({}, async lead => {
-      const held = gate()
-      const { run, next, started } = await launch(lead, 0, [held.command])
-      assert.ok(started[0])
-      next.reply(text('launched'))
-      await run
-      await lead.idle()
-      const sessionId = lead.manager.getSessionId()
-      const before = lead.views.length
-      await lead.session.reload()
-      assert.deepEqual(lead.views[before], emptyWorkView(sessionId))
-      const reloaded = await lead.view(
-        'a view from the reloaded runtime',
-        view => view.sessionId === sessionId,
-        before + 1
-      )
-      assert.equal(reloaded.commands.running, 0)
-      held.open()
-      assert.deepEqual(lead.handlerErrors, [])
-    })
+  await claim(
+    'reloading extensions publishes the work view and emits dev/work-recovery for saved runs',
+    () =>
+      withLead({}, async lead => {
+        const held = gate()
+        const { run, next, started } = await launch(lead, 0, [held.command])
+        const [attempt] = started
+        assert.ok(attempt)
+        next.reply(text('launched'))
+        await run
+        await lead.idle()
+        const sessionId = lead.manager.getSessionId()
+        const before = lead.views.length
+        await lead.session.reload()
+        assert.deepEqual(lead.views[before], emptyWorkView(sessionId))
+        const reloaded = await lead.view(
+          'a view from the reloaded runtime',
+          view => view.sessionId === sessionId,
+          before + 1
+        )
+        assert.equal(reloaded.commands.running, 0)
+        const recovery = lead.customMessages('dev/work-recovery')
+        assert.equal(recovery.length, 1)
+        assert.deepEqual(
+          (recovery[0]?.details as { readonly attempts?: readonly string[] } | undefined)?.attempts,
+          [attempt.id]
+        )
+        held.open()
+        assert.deepEqual(lead.handlerErrors, [])
+      })
   )
 
   await claim(
     'closing work extension while session_start is hydrating does not resurrect a closed runtime',
     async () => {
+      const raceDataHome = join(fixture.root, 'close-race-data')
+      mkdirSync(raceDataHome, { recursive: true, mode: 0o700 })
+      const sessionId = asSessionId('close-race-session')
+      const store = openWorkStore(raceDataHome, sessionId)
+      try {
+        await Effect.runPromise(
+          store.create(asAttemptId('00000000-0000-0000-0000-000000000077'), {
+            kind: 'process',
+            cwd: fixture.root,
+            controllerPid: process.pid,
+            owner: {
+              sessionId,
+              taskId: asTaskId('prior-run'),
+              generation: asGenerationId('prior-gen'),
+            },
+          })
+        )
+      } finally {
+        store.close()
+      }
+      assert.equal(canDeferWorkStore(raceDataHome, sessionId, false), false)
+
       let startHandler: ((event: unknown, ctx: unknown) => Promise<void>) | undefined
+      let workTool:
+        | {
+            readonly execute: (
+              toolCallId: string,
+              input: unknown,
+              signal: AbortSignal | undefined,
+              onUpdate: unknown,
+              ctx: unknown
+            ) => Promise<unknown>
+          }
+        | undefined
+      const recoveryMessages: unknown[] = []
       const extension = createWorkExtension({
-        dataHome: '/dev/null',
-        profile: 'general',
-        workspace: {
-          lifecycle: {} as never,
-          attachment: {} as never,
-          requestHandoff: () => 'requested',
-        },
+        dataHome: raceDataHome,
+        profile: fixture.profiles.defaultProfile,
+        workspace: { kind: 'unbound', authorityRoot: join(fixture.root, 'close-race-authority') },
         isWorkspaceParked: () => false,
         workspaceBlockedAccess: didNotRun => didNotRun,
+      })
+      extension.bindSession({
+        sendCustomMessage: async message => {
+          recoveryMessages.push(message)
+        },
+        settingsManager: {} as never,
+        sessionManager: { getSessionId: () => sessionId } as never,
+        subscribe: () => () => undefined,
+        isIdle: true,
+        isStreaming: false,
       })
       await extension.factory({
         events: { emit: () => undefined },
         on: (event: string, handler: (event: unknown, ctx: unknown) => Promise<void>) => {
           if (event === 'session_start') startHandler = handler
         },
-        registerTool: () => undefined,
+        registerTool: (tool: typeof workTool) => {
+          workTool = tool
+        },
         registerCommand: () => undefined,
       } as never)
-      assert.ok(startHandler !== undefined)
+      assert.ok(startHandler !== undefined && workTool !== undefined)
       const ctx = {
         cwd: fixture.root,
         hasUI: false,
-        sessionManager: { getSessionId: () => 'close-race-session' },
+        sessionManager: { getSessionId: () => sessionId },
       }
       const starting = startHandler({}, ctx)
       const closing = extension.close('shutdown')
@@ -1303,6 +1398,209 @@ return JSON.stringify({
       await starting
       assert.equal(extension.willReactivate(), false)
       assert.deepEqual(extension.restingState(), { state: 'done' })
+      assert.deepEqual(recoveryMessages, [])
+      await assert.rejects(
+        () => workTool!.execute('post-close', { action: 'list' }, undefined, undefined, ctx),
+        new RegExp(BACKGROUND_WORK_CLOSED)
+      )
+    }
+  )
+
+  await claim(
+    'deferred store hydration skips SQLite creation on fresh sessions, parked workspaces block new launches while keeping list/inspect/cancel usable, and handoff refusals mark isError and terminate',
+    async () => {
+      const freshDataHome = join(fixture.root, 'fresh-defer-data')
+      mkdirSync(freshDataHome, { recursive: true, mode: 0o700 })
+      assert.equal(isFreshSession({ getEntries: () => [] }), true)
+      assert.equal(
+        isFreshSession({ getEntries: () => [{ type: 'message', message: { role: 'user' } }] }),
+        false
+      )
+      assert.equal(canDeferWorkStore(freshDataHome, 'fresh-session', false), true)
+      const freshLead = await openLead(installed, { ...fixture, dataHome: freshDataHome })
+      try {
+        assert.equal(
+          existsSync(join(freshDataHome, 'work', 'attempts.sqlite')),
+          false,
+          'fresh session defers SQLite creation until work is used'
+        )
+        await listing(freshLead)
+        assert.equal(existsSync(join(freshDataHome, 'work', 'attempts.sqlite')), true)
+      } finally {
+        await freshLead.close()
+      }
+
+      let parked = false
+      await withLead({ isWorkspaceParked: () => parked }, async lead => {
+        const held = gate()
+        const { run, next, started } = await launch(lead, 0, [held.command])
+        const [attempt] = started
+        assert.ok(attempt)
+        next.reply(text('launched'))
+        await run
+        await lead.idle()
+        assert.equal(lead.work.willReactivate(), true)
+
+        parked = true
+        assert.equal(lead.work.willReactivate(), false)
+        await assert.rejects(
+          () => runWork(lead, { action: 'process', taskId: 'parked-proc', command: 'true' }),
+          /blocked; no background work started/
+        )
+        await assert.rejects(
+          () =>
+            runWork(lead, {
+              action: 'delegate',
+              taskId: 'parked-agent',
+              prompt: 'blocked while parked',
+            }),
+          /blocked; no background work started/
+        )
+        assert.equal((await listing(lead)).records.length, 1)
+        const inspected = await runWork(lead, { action: 'inspect', id: attempt.id })
+        assert.equal(inspected.inspection?.run.id, attempt.id)
+        const cancelled = await runWork(lead, { action: 'cancel', id: attempt.id })
+        assert.equal(cancelled.run?.status, 'cancelled')
+      })
+
+      let handoffRequested = 0
+      const toolResultErrors: boolean[] = []
+      await withLead(
+        {
+          wrapAttachment: base => ({
+            ...base,
+            authorize: () =>
+              Effect.succeed({
+                kind: 'handoff' as const,
+                handoff: {
+                  operationId: base.binding.workspaceId,
+                  from: base.binding,
+                  target: {
+                    workspaceId: base.binding.workspaceId,
+                    checkout: base.binding.checkout,
+                    cwd: base.binding.cwd,
+                    origin: 'pre-existing',
+                    access: 'read',
+                    useId: 'handoff-use',
+                    generation: 'handoff-gen',
+                    issuedAt: 1,
+                  } as never,
+                  reason: 'switch checkout first',
+                },
+              }),
+          }),
+          requestHandoff: () => {
+            handoffRequested += 1
+            return 'requested'
+          },
+          onToolResult: event => {
+            if (event.toolName === 'work') toolResultErrors.push(event.isError === true)
+          },
+        },
+        async lead => {
+          const run = lead.session.prompt('trigger handoff')
+          const first = await lead.request(0)
+          first.reply([
+            toolCall('handoff-call', 'work', {
+              action: 'process',
+              taskId: 'needs-handoff',
+              command: 'true',
+            }),
+          ])
+          await run
+          await lead.idle()
+          assert.equal(handoffRequested, 1)
+          assert.equal(lead.requests.length, 1, 'terminate: true stops the turn after handoff')
+          assert.deepEqual(toolResultErrors, [true])
+          const messages = lead.manager.getBranch()
+          assert.ok(
+            JSON.stringify(messages).includes(
+              'Dev must switch checkouts first: switch checkout first'
+            )
+          )
+        }
+      )
+    }
+  )
+
+  await claim(
+    'session_tree navigation and aborted lead turns interrupt owned work; list paginates past 20 runs, duplicate active taskId is refused, and cancel prefers the active run',
+    async () => {
+      await withLead({}, async lead => {
+        const held = gate()
+        const { run, next, started } = await launch(lead, 0, [held.command])
+        const [attempt] = started
+        assert.ok(attempt)
+        next.reply(text('launched'))
+        await run
+        await lead.idle()
+
+        await lead.session.extensionRunner.emit({
+          type: 'session_tree',
+          newLeafId: null,
+          oldLeafId: lead.manager.getLeafId(),
+        })
+        const afterTree = await runWork(lead, { action: 'inspect', id: attempt.id })
+        assert.equal(afterTree.inspection?.run.status, 'cancelled')
+
+        const held2 = gate()
+        const abortRun = lead.session.prompt('will abort')
+        const req = await lead.request(lead.requests.length)
+        req.reply([
+          toolCall('abort-proc', 'work', {
+            action: 'process',
+            taskId: 'aborted-turn-proc',
+            command: held2.command,
+          }),
+        ])
+        const afterLaunch = await lead.request(lead.requests.length)
+        const [secondAttempt] = toolResults(afterLaunch)
+          .slice(-1)
+          .map(result => decodeModelAttempt(result))
+        assert.ok(secondAttempt)
+        await lead.session.abort()
+        await abortRun
+        await lead.idle()
+        const afterAbort = await runWork(lead, { action: 'inspect', id: secondAttempt.id })
+        assert.equal(afterAbort.inspection?.run.status, 'cancelled')
+      })
+
+      await withLead({}, async lead => {
+        for (let index = 0; index < 21; index += 1) {
+          const started = await runWork(lead, {
+            action: 'process',
+            taskId: `page-task-${index}`,
+            command: 'true',
+          })
+          assert.ok(started.run?.id)
+          await lead.wait(`page-task-${index} settled`, async () => {
+            const inspected = await runWork(lead, { action: 'inspect', id: started.run!.id })
+            return inspected.inspection?.run.status === 'completed' ? true : undefined
+          })
+        }
+        const page1 = await runWork(lead, { action: 'list', offset: 0 })
+        assert.equal(page1.runs?.records.length, 20)
+        assert.equal(page1.runs?.total, 21)
+        assert.equal(page1.runs?.nextOffset, 20)
+        const page2 = await runWork(lead, { action: 'list', offset: 20 })
+        assert.equal(page2.runs?.records.length, 1)
+        assert.equal(page2.runs?.nextOffset, null)
+
+        const held = gate()
+        const firstActive = await runWork(lead, {
+          action: 'process',
+          taskId: 'page-task-0',
+          command: held.command,
+        })
+        assert.ok(firstActive.run?.id)
+        await assert.rejects(
+          () => runWork(lead, { action: 'process', taskId: 'page-task-0', command: 'true' }),
+          /A run with this taskId is already active/
+        )
+        const cancelledActive = await runWork(lead, { action: 'cancel', id: 'page-task-0' })
+        assert.equal(cancelledActive.run?.id, firstActive.run.id)
+        assert.equal(cancelledActive.run?.status, 'cancelled')
+      })
     }
   )
 

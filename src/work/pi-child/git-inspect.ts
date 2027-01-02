@@ -165,20 +165,27 @@ export function createReviewGitTool(
     promptSnippet: 'Read Git state',
     parameters: gitInspectParameters,
     async execute(_toolCallId, params, signal) {
+      const isAborted = (): boolean => signal?.aborted === true
       const result = await Effect.runPromise(
         Effect.gen(function* () {
           const request = yield* Effect.try({ try: () => gitRequest(params), catch: toChildError })
           const gitResult = yield* runGit(cwd, request.args, signal, logs, processes).pipe(
             Effect.mapError(toChildError)
           )
+          if (isAborted())
+            return yield* new ChildError({
+              message:
+                gitResult.error === undefined
+                  ? 'git_inspect was cancelled'
+                  : errorMessage(gitResult.error),
+            })
           if (
             gitResult.error === undefined &&
             gitResult.truncated &&
             request.changedFiles !== undefined
           ) {
             const listed = yield* runGit(cwd, request.changedFiles, signal, logs, processes)
-            if (signal?.aborted === true)
-              return yield* new ChildError({ message: 'git_inspect was cancelled' })
+            if (isAborted()) return yield* new ChildError({ message: 'git_inspect was cancelled' })
             const records = listed.stdout.split('\0').map(record => record.trimStart())
             const whole = (listed.truncated ? records.slice(0, -1) : records).filter(
               record => record !== ''

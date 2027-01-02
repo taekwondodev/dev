@@ -34,10 +34,11 @@ interface Facts {
   readonly skill?: string
   readonly assistantMessages?: number
   readonly error?: string
+  readonly previewUrls?: readonly string[]
 }
 
-const record = (facts: Facts): AttemptView =>
-  decodeAttemptRecord({
+const record = (facts: Facts): AttemptView => {
+  const base = decodeAttemptRecord({
     revision: 1,
     id: attemptId(facts.index),
     startedAt: facts.startedAt ?? facts.index,
@@ -84,6 +85,8 @@ const record = (facts: Facts): AttemptView =>
           },
         }),
   })
+  return facts.previewUrls === undefined ? base : { ...base, previewUrls: [...facts.previewUrls] }
+}
 
 const snapshot = (records: readonly AttemptView[], agentsBlocked = false): WorkSnapshot => ({
   records,
@@ -231,6 +234,48 @@ await claim(
 )
 
 await claim(
+  'active commands with previewUrls project into commands.previews in start order; settled and empty ones are omitted',
+  () => {
+    const second = record({
+      index: 1,
+      kind: 'process',
+      taskId: 'web',
+      startedAt: 20,
+      previewUrls: ['http://127.0.0.1:5173'],
+    })
+    const first = record({
+      index: 2,
+      kind: 'process',
+      taskId: 'api',
+      startedAt: 10,
+      previewUrls: ['http://127.0.0.1:4000', 'http://127.0.0.1:4001'],
+    })
+    const done = record({
+      index: 3,
+      kind: 'process',
+      taskId: 'stopped',
+      status: 'completed',
+      completedAt: 30,
+      previewUrls: ['http://127.0.0.1:9999'],
+    })
+    const noPreview = record({
+      index: 4,
+      kind: 'process',
+      taskId: 'worker',
+      startedAt: 5,
+      previewUrls: [],
+    })
+    const built = view([second, first, done, noPreview])
+    assert.deepEqual(decodeWorkView(built), built)
+    assert.deepEqual(built.commands.previews, [
+      { id: first.id, taskId: 'api', urls: ['http://127.0.0.1:4000', 'http://127.0.0.1:4001'] },
+      { id: second.id, taskId: 'web', urls: ['http://127.0.0.1:5173'] },
+    ])
+    assert.equal('previews' in view([done, noPreview]).commands, false)
+  }
+)
+
+await claim(
   'WorkView carries structured facts with no ANSI escapes or Nerd Font private-use glyphs',
   () => {
     const built = view(
@@ -317,13 +362,21 @@ const makeVirtualClock = () => {
 }
 
 await claim(
-  'synchronous view emitter deduplicates unchanged views, throttles bursts, and reports read errors once',
+  'synchronous view emitter deduplicates unchanged views, throttles bursts, handles hasUI/setBatchStart/close, and resets error notification after recovery',
   () => {
     const timer = makeVirtualClock()
     const worker = record({ index: 1, taskId: 'worker-1', startedAt: 10 })
+    const oldDone = record({
+      index: 3,
+      taskId: 'old-done',
+      status: 'completed',
+      startedAt: 5,
+      completedAt: 500,
+    })
     const cmd = record({ index: 2, kind: 'process', taskId: 'build', startedAt: 20 })
     let currentSnapshot = snapshot([worker, cmd])
     let failRead = false
+    let uiAvailable = true
     let state: WorkViewState = {
       live: new Map(),
       quiet: new Map(),
@@ -335,7 +388,7 @@ await claim(
     const errors: unknown[] = []
     const emitter = makeWorkViewEmitter({
       sessionId: () => 'session',
-      hasUI: () => true,
+      hasUI: () => uiAvailable,
       readSnapshot: () => {
         if (failRead) throw new Error('db busy')
         return currentSnapshot
@@ -409,6 +462,48 @@ await claim(
     emitter.schedule()
     timer.advanceTo(1700)
     assert.equal(emitted.length, 4)
+
+    failRead = true
+    emitter.schedule()
+    timer.advanceTo(1800)
+    assert.equal(errors.length, 2, 'recovery resets failureNotified so subsequent errors report')
+
+    failRead = false
+    currentSnapshot = snapshot([oldDone, worker, cmd])
+    emitter.setBatchStart(400)
+    emitter.schedule()
+    timer.advanceTo(1900)
+    assert.equal(emitted.length, 5)
+    assert.deepEqual(
+      emitted[4]?.view.children.map(child => child.taskId),
+      ['old-done', 'worker-1']
+    )
+
+    emitter.setBatchStart(600)
+    emitter.schedule()
+    timer.advanceTo(2000)
+    assert.equal(emitted.length, 6)
+    assert.deepEqual(
+      emitted[5]?.view.children.map(child => child.taskId),
+      ['worker-1']
+    )
+
+    emitter.schedule()
+    assert.equal(timer.pending(), 1)
+    emitter.close('session')
+    assert.equal(timer.pending(), 0, 'close cancels pending timer')
+    assert.equal(emitted.length, 7)
+    assert.deepEqual(emitted[6]?.view, emptyWorkView('session'))
+
+    emitter.schedule()
+    timer.advanceTo(2100)
+    assert.equal(emitted.length, 8, 'close clears dedup cache so identical views re-emit')
+
+    uiAvailable = false
+    emitter.schedule()
+    assert.equal(timer.pending(), 0)
+    emitter.close('session')
+    assert.equal(emitted.length, 8, 'hasUI false suppresses both scheduled and close emissions')
   }
 )
 

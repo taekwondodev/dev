@@ -3,7 +3,8 @@ import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type * as Pi from '@earendil-works/pi-coding-agent'
 import * as Schema from 'effect/Schema'
-import { createWorkExtension } from '../../src/work/extension.ts'
+import { createWorkExtension, type WorkExtensionOptions } from '../../src/work/extension.ts'
+import type { WorkspaceAttachment } from '../../src/workspace/domain.ts'
 import { WORK_VIEW_EVENT, type WorkView } from '../../src/work/view.ts'
 import {
   makeOfflineModel,
@@ -48,8 +49,15 @@ export const openLead = async (
     readonly onReactivationChange?: () => void
     readonly quietAfterMs?: number
     readonly now?: () => number
+    readonly isWorkspaceParked?: () => boolean
+    readonly wrapAttachment?: (base: WorkspaceAttachment) => WorkspaceAttachment
+    readonly requestHandoff?: Extract<
+      WorkExtensionOptions['workspace'],
+      { readonly attachment: WorkspaceAttachment }
+    >['requestHandoff']
     readonly onToolResult?: (event: {
       readonly toolName: string
+      readonly isError?: boolean
       readonly structuredContent?: unknown
     }) => void
   } = {}
@@ -103,12 +111,14 @@ export const openLead = async (
     profile: fixture.profiles.defaultProfile,
     workspace: {
       lifecycle: fixture.lifecycle.effect,
-      attachment: fixture.attachment.effect,
-      requestHandoff: () => {
-        throw new Error('no work extension check expects a workspace handoff')
-      },
+      attachment: options.wrapAttachment?.(fixture.attachment.effect) ?? fixture.attachment.effect,
+      requestHandoff:
+        options.requestHandoff ??
+        (() => {
+          throw new Error('no work extension check expects a workspace handoff')
+        }),
     },
-    isWorkspaceParked: () => false,
+    isWorkspaceParked: options.isWorkspaceParked ?? (() => false),
     workspaceBlockedAccess: didNotRun => `blocked; ${didNotRun}`,
     ...(options.onReactivationChange === undefined
       ? {}
@@ -175,7 +185,8 @@ export const openLead = async (
       onTerminalInput: handler => {
         terminal.push(handler)
         return () => {
-          terminal.splice(terminal.indexOf(handler), 1)
+          const index = terminal.indexOf(handler)
+          if (index !== -1) terminal.splice(index, 1)
         }
       },
     },
@@ -195,6 +206,22 @@ export const openLead = async (
       .flatMap(entry =>
         entry.type === 'custom_message' && entry.customType === customType ? [entry] : []
       )
+  const viewAt = (
+    what: string,
+    done: (current: WorkView) => boolean,
+    from = 0
+  ): Promise<{ readonly view: WorkView; readonly index: number }> =>
+    waitFor(
+      `work view: ${what}`,
+      () => {
+        for (let index = Math.max(0, from); index < views.length; index += 1) {
+          const current = views[index]
+          if (current !== undefined && done(current)) return { view: current, index }
+        }
+        return undefined
+      },
+      POLL
+    )
   const view = (what: string, done: (current: WorkView) => boolean, from = 0): Promise<WorkView> =>
     waitFor(
       `work view: ${what}`,
@@ -218,6 +245,7 @@ export const openLead = async (
     request,
     customMessages,
     view,
+    viewAt,
     idle,
     wait: <A>(what: string, probe: () => A | undefined | Promise<A | undefined>): Promise<A> =>
       waitFor(what, probe, POLL),
@@ -269,6 +297,7 @@ export const delivered = (lead: Lead): string[] =>
   lead.customMessages(OUTCOME).flatMap(entry => decodeDelivered(entry.details).attempts)
 
 export const launch = async (lead: Lead, index: number, commands: readonly string[]) => {
+  const from = lead.views.length
   const run = lead.session.prompt('start background work')
   const first = await lead.request(index)
   first.reply(
@@ -284,7 +313,7 @@ export const launch = async (lead: Lead, index: number, commands: readonly strin
   const started = toolResults(next)
     .slice(-commands.length)
     .map(result => decodeModelAttempt(result))
-  return { run, next, started, from: lead.views.length }
+  return { run, next, started, from }
 }
 
 export const readOutcomes = async (lead: Lead, from: number, expected: number): Promise<void> => {
@@ -326,12 +355,15 @@ export const makeExtensionHelpers = (installed: InstalledPi, fixture: WorkFixtur
     body: (lead: Lead) => Promise<A>
   ): Promise<A> => {
     const lead = await openLead(installed, fixture, options)
+    let succeeded = false
     try {
       const result = await body(lead)
       assert.deepEqual(lead.handlerErrors, [])
+      succeeded = true
       return result
     } finally {
       await lead.close()
+      if (succeeded) assert.deepEqual(lead.handlerErrors, [])
     }
   }
   return { gate, withLead }

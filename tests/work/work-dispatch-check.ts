@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as NodeFileSystem from '@effect/platform-node/NodeFileSystem'
 import * as Effect from 'effect/Effect'
 import * as FileSystem from 'effect/FileSystem'
-import { readDispatch, resolveDispatch } from '../../src/work/dispatch.ts'
+import { quotaExhausted, readDispatch, resolveDispatch } from '../../src/work/dispatch.ts'
 import type { DispatchInput, DispatchProfile } from '../../src/work/domain.ts'
 import { makeClaims } from '../workspace/workspace-check-support.ts'
 
@@ -44,6 +44,7 @@ await claim('a skill with a configured rule selects that rule', async () => {
 })
 await claim('a skill without a rule and a missing skill both select the default', async () => {
   assert.deepEqual(await resolve(configured, { skill: 'code-review' }), cheap)
+  assert.deepEqual(await resolve(configured, { skill: 'toString' }), cheap)
   assert.deepEqual(await resolve(configured, {}), cheap)
 })
 await claim('explicit model and effort override the selected profile', async () => {
@@ -147,6 +148,47 @@ await claim('invalid personal settings fail naming that file instead of using th
     const message = await readRefusal()
     assert.ok(message.startsWith(`Cannot read model settings at ${personalSettings}:`), message)
   })
+)
+await claim('a broken symlink at personal settings fails locating the file', async () => {
+  const missingTarget = join(profilesRoot, 'missing-dispatch.json')
+  symlinkSync(missingTarget, personalSettings)
+  try {
+    const message = await readRefusal()
+    assert.match(message, /Cannot locate model settings:[\s\S]*symbolic link/)
+  } finally {
+    rmSync(personalSettings, { force: true })
+  }
+})
+await claim(
+  'quotaExhausted matches billing and subscription limits while excluding local disk, memory, inode and heap errors',
+  () => {
+    for (const positive of [
+      'insufficient_quota',
+      'Claude quota exceeded: rate limit (five_hour)',
+      'Your quota is exhausted for this billing cycle',
+      'Reached usage limit for current plan',
+      'usage_limit_reached',
+      'Insufficient credit balance to run request',
+      'billing_hard_limit reached',
+      'Subscription limit reached for this account',
+      'Subscription exhausted; upgrade or wait',
+    ]) {
+      assert.equal(quotaExhausted(positive), true, positive)
+    }
+    for (const negative of [
+      undefined,
+      '',
+      'upstream connection reset',
+      'EDQUOT: disk quota exceeded',
+      'ENOSPC: disk quota exceeded on /tmp',
+      'filesystem quota exhausted',
+      'inode usage limit reached',
+      'memory quota exhausted in worker',
+      'JavaScript heap usage limit exceeded',
+    ]) {
+      assert.equal(quotaExhausted(negative), false, String(negative))
+    }
+  }
 )
 
 console.log(JSON.stringify({ result: 'passed', checks: passed }, null, 2))

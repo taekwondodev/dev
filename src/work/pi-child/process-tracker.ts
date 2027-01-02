@@ -384,26 +384,35 @@ export const makeChildProcessTracker = (): ChildProcessTracker => {
             Deferred.doneUnsafe(interrupted, Exit.succeed('timeout'))
           }, timeoutMs)
     const waitExit = Deferred.await(exited).pipe(
-      Effect.tap(() => pruneCompletedFamily(entry)),
-      Effect.map(outcome => ({
-        exitCode:
-          outcome.code ??
-          (outcome.signal === null ? 1 : 128 + (osConstants.signals[outcome.signal] ?? 0)),
-      }))
+      Effect.map(outcome => ({ kind: 'exit' as const, outcome }))
     )
     const waitInterrupt = Deferred.await(interrupted).pipe(
-      Effect.flatMap(reason =>
-        terminateTrackedFamily(entry).pipe(
-          Effect.flatMap(state => finishTerminatedFamily(entry, state)),
-          Effect.andThen(
-            Effect.fail(
-              new ChildError({ message: reason === 'abort' ? 'aborted' : `timeout:${timeout}` })
+      Effect.map(reason => ({ kind: 'interrupt' as const, reason }))
+    )
+    const outcome = yield* Effect.race(waitExit, waitInterrupt).pipe(
+      Effect.flatMap(result => {
+        if (result.kind === 'interrupt') {
+          return terminateTrackedFamily(entry).pipe(
+            Effect.flatMap(state => finishTerminatedFamily(entry, state)),
+            Effect.andThen(
+              Effect.fail(
+                new ChildError({
+                  message: result.reason === 'abort' ? 'aborted' : `timeout:${timeout}`,
+                })
+              )
             )
           )
+        }
+        return pruneCompletedFamily(entry).pipe(
+          Effect.as({
+            exitCode:
+              result.outcome.code ??
+              (result.outcome.signal === null
+                ? 1
+                : 128 + (osConstants.signals[result.outcome.signal] ?? 0)),
+          })
         )
-      )
-    )
-    return yield* Effect.race(waitExit, waitInterrupt).pipe(
+      }),
       Effect.onInterrupt(() =>
         terminateTrackedFamily(entry).pipe(
           Effect.flatMap(state => finishTerminatedFamily(entry, state))
@@ -416,6 +425,7 @@ export const makeChildProcessTracker = (): ChildProcessTracker => {
         })
       )
     )
+    return outcome
   })
 
   const executeTrackedGit = Effect.fnUntraced(function* (
@@ -478,39 +488,47 @@ export const makeChildProcessTracker = (): ChildProcessTracker => {
     signal?.addEventListener('abort', onAbort, { once: true })
     if (signal?.aborted || stopping) onAbort()
     const waitExit = Deferred.await(exited).pipe(
-      Effect.map(outcome => ({
-        error:
-          outcome.code === 0
-            ? undefined
-            : new Error(
-                outcome.signal
-                  ? `Git terminated by ${outcome.signal}`
-                  : `Git exited with status ${outcome.code}`
-              ),
-        stdout: capturedGitText(stdoutCapture),
-        stderr: capturedGitText(stderrCapture),
-        truncated: stdoutCapture.truncated || stderrCapture.truncated,
-      })),
-      Effect.catch(error =>
-        Effect.succeed({
-          error,
+      Effect.map(outcome => ({ kind: 'exit' as const, outcome })),
+      Effect.catch(error => Effect.succeed({ kind: 'error' as const, error }))
+    )
+    const waitAbort = Deferred.await(interrupted).pipe(Effect.as({ kind: 'abort' as const }))
+    return yield* Effect.race(waitExit, waitAbort).pipe(
+      Effect.flatMap(result => {
+        if (result.kind === 'abort') {
+          return Effect.sync(cleanupChild).pipe(
+            Effect.andThen(
+              Deferred.await(exited).pipe(Effect.ignore, Effect.timeoutOption(STOP_WAIT))
+            ),
+            Effect.map(() => ({
+              error: new Error('Git terminated by abort'),
+              stdout: capturedGitText(stdoutCapture),
+              stderr: capturedGitText(stderrCapture),
+              truncated: stdoutCapture.truncated || stderrCapture.truncated,
+            }))
+          )
+        }
+        if (result.kind === 'error') {
+          return Effect.succeed({
+            error: result.error,
+            stdout: capturedGitText(stdoutCapture),
+            stderr: capturedGitText(stderrCapture),
+            truncated: stdoutCapture.truncated || stderrCapture.truncated,
+          })
+        }
+        return Effect.succeed({
+          error:
+            result.outcome.code === 0
+              ? undefined
+              : new Error(
+                  result.outcome.signal
+                    ? `Git terminated by ${result.outcome.signal}`
+                    : `Git exited with status ${result.outcome.code}`
+                ),
           stdout: capturedGitText(stdoutCapture),
           stderr: capturedGitText(stderrCapture),
           truncated: stdoutCapture.truncated || stderrCapture.truncated,
         })
-      )
-    )
-    const waitAbort = Deferred.await(interrupted).pipe(
-      Effect.andThen(Effect.sync(cleanupChild)),
-      Effect.andThen(Deferred.await(exited).pipe(Effect.ignore, Effect.timeoutOption(STOP_WAIT))),
-      Effect.map(() => ({
-        error: new Error('Git terminated by abort'),
-        stdout: capturedGitText(stdoutCapture),
-        stderr: capturedGitText(stderrCapture),
-        truncated: stdoutCapture.truncated || stderrCapture.truncated,
-      }))
-    )
-    return yield* Effect.race(waitExit, waitAbort).pipe(
+      }),
       Effect.onInterrupt(() => Effect.sync(cleanupChild)),
       Effect.ensuring(
         Effect.sync(() => {

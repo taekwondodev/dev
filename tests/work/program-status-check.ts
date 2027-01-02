@@ -195,4 +195,63 @@ await claim(
   }
 )
 
+await claim(
+  'onBlockedChange notifies only on false/true transitions and honors unsubscribe',
+  async () => {
+    let resting: RestingState = { state: 'working' }
+    const { terminal, rule } = openResting(() => resting)
+    const transitions: boolean[] = []
+    const unsubscribe = rule.onBlockedChange(blocked => transitions.push(blocked))
+
+    assert.equal(rule.isBlocked(), false)
+    terminal.setProgramStatus(DONE)
+    assert.deepEqual(transitions, [])
+
+    resting = { state: 'blocked', message: 'Quiet command: tests' }
+    rule.changed()
+    await nextMacrotask()
+    assert.equal(rule.isBlocked(), true)
+    assert.deepEqual(transitions, [true])
+
+    resting = { state: 'blocked', message: 'Quiet commands: tests, build' }
+    rule.changed()
+    await nextMacrotask()
+    assert.deepEqual(transitions, [true], 'blocked message updates must not re-fire listener')
+
+    resting = { state: 'done' }
+    rule.changed()
+    await nextMacrotask()
+    assert.equal(rule.isBlocked(), false)
+    assert.deepEqual(transitions, [true, false])
+
+    unsubscribe()
+    resting = { state: 'blocked', message: 'Quiet command: lint' }
+    rule.changed()
+    await nextMacrotask()
+    assert.equal(rule.isBlocked(), true)
+    assert.deepEqual(transitions, [true, false])
+  }
+)
+
+await claim(
+  'setTitleLabel sanitizes control characters, defaults blanks to dev, truncates past 40 chars, and restores passthrough when cleared',
+  () => {
+    const { titles, terminal, rule } = openResting(() => ({ state: 'done' }))
+
+    rule.setTitleLabel('my\u001b\tproject\nname')
+    assert.equal(titles.at(-1), '○ | my  project name')
+
+    rule.setTitleLabel('   \u0007\n  ')
+    assert.equal(titles.at(-1), '○ | dev')
+
+    const longLabel = 'a'.repeat(50)
+    rule.setTitleLabel(longLabel)
+    assert.equal(titles.at(-1), `○ | ${'a'.repeat(37)}...`)
+
+    rule.setTitleLabel(undefined)
+    terminal.setTitle('π - passthrough')
+    assert.equal(titles.at(-1), 'π - passthrough')
+  }
+)
+
 console.log(JSON.stringify({ result: 'passed', checks: passed }, null, 2))

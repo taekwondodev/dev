@@ -2,10 +2,20 @@ import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
 import * as Deferred from 'effect/Deferred'
 import * as Effect from 'effect/Effect'
+import { makeChildProcessTracker } from '../../src/work/pi-child.ts'
 import { makeClaims } from '../workspace/workspace-check-support.ts'
 import { waitFor } from '../wait.ts'
 import { assertStatus, openWorkFixture, script, settled } from './work-check-support.ts'
 import { cancelLog } from './work-child-model.ts'
+
+const isAlive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
 
 const { claim, passed } = makeClaims()
 const fixture = await openWorkFixture('work-cancel')
@@ -70,11 +80,105 @@ try {
         assert.equal(signals, 1)
       }
     )
+    await claim(
+      'cancelling a process that ignores SIGTERM escalates to SIGKILL and settles as cancelled',
+      async () => {
+        const started = await owner.call(actions =>
+          actions.startProcess({
+            taskId: 'ignore-sigterm',
+            command: String.raw`trap '' TERM; printf 'armed\n'; while :; do sleep 0.2; done`,
+          })
+        )
+        await waitFor('the SIGTERM-ignoring process to arm its trap', async () => {
+          const log = await owner.call(actions =>
+            actions.readLog({ id: started.id, stream: 'stdout', offset: 0 })
+          )
+          return log.text?.includes('armed') ? true : undefined
+        })
+        const { pid } = await owner.call(actions => actions.inspect(started.id))
+        assert.ok(pid !== undefined && isAlive(pid))
+        const cancelled = await owner.call(actions => actions.cancel(started.id))
+        assertStatus(cancelled, 'cancelled')
+        assert.equal(isAlive(pid), false)
+      }
+    )
+    await claim(
+      'makeChildProcessTracker rejects invalid timeouts, enforces timeout and mid-flight abort, tracks multiple concurrent families, signals all, and refuses commands after stopNew',
+      async () => {
+        const tracker = makeChildProcessTracker()
+        for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+          await assert.rejects(
+            () =>
+              tracker.operations.exec('true', fixture.repository, {
+                onData: () => {},
+                timeout: bad,
+              }),
+            /Invalid timeout/
+          )
+        }
+
+        await assert.rejects(
+          () =>
+            tracker.operations.exec('sleep 10', fixture.repository, {
+              onData: () => {},
+              timeout: 0.2,
+            }),
+          /timeout:0\.2/
+        )
+        assert.deepEqual(await Effect.runPromise(tracker.snapshot), {
+          processes: [],
+          identityReused: false,
+        })
+
+        const abortController = new AbortController()
+        const aborting = tracker.operations.exec('sleep 10', fixture.repository, {
+          onData: () => {},
+          signal: abortController.signal,
+        })
+        await waitFor('abort target tracked in snapshot', async () => {
+          const snap = await Effect.runPromise(tracker.snapshot)
+          return snap.processes.length > 0 ? snap : undefined
+        })
+        abortController.abort()
+        await assert.rejects(aborting, /aborted/)
+        assert.deepEqual(await Effect.runPromise(tracker.snapshot), {
+          processes: [],
+          identityReused: false,
+        })
+
+        const first = tracker.operations.exec('sleep 10', fixture.repository, { onData: () => {} })
+        const second = tracker.operations.exec('sleep 10', fixture.repository, { onData: () => {} })
+        const multiSnap = await waitFor('two concurrent families tracked in snapshot', async () => {
+          const snap = await Effect.runPromise(tracker.snapshot)
+          return snap.processes.length >= 2 ? snap : undefined
+        })
+        assert.equal(multiSnap.identityReused, false)
+        const signalFailure = await Effect.runPromise(tracker.signalAll('SIGKILL'))
+        assert.equal(signalFailure, undefined)
+        const [firstExit, secondExit] = await Promise.all([first, second])
+        assert.notEqual(firstExit.exitCode, 0)
+        assert.notEqual(secondExit.exitCode, 0)
+        assert.deepEqual(await Effect.runPromise(tracker.snapshot), {
+          processes: [],
+          identityReused: false,
+        })
+
+        tracker.stopNew()
+        await assert.rejects(
+          () => tracker.operations.exec('true', fixture.repository, { onData: () => {} }),
+          /The shell is stopping/
+        )
+        const refusedGit = await Effect.runPromise(
+          tracker.runGit(fixture.repository, ['status'], undefined)
+        )
+        assert.match(String(refusedGit.error), /The shell is stopping/)
+      }
+    )
   } finally {
     await owner.close()
   }
   await claim(
-    'an explicit stop between process spawn and the start message settles the attempt as cancelled with the stop reason',
+    'an explicit stop between agent start reporting and execution release settles the attempt as cancelled with the stop reason',
     async () => {
       const startedReached = await Effect.runPromise(Deferred.make<void>())
       const allowStarted = await Effect.runPromise(Deferred.make<void>())

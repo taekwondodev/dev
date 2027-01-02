@@ -114,10 +114,17 @@ export const openWorkFixture = async (name: string) => {
   const sessionId = randomUUID()
   const sessionFile = join(dataHome, 'conversation.jsonl')
   writeFileSync(sessionFile, '', { mode: 0o600 })
-  const attachment = await lifecycle.attach({
-    cwd: repository,
-    conversation: { sessionId, sessionFile, dataHome },
-  })
+  let attachment: Awaited<ReturnType<typeof lifecycle.attach>>
+  try {
+    attachment = await lifecycle.attach({
+      cwd: repository,
+      conversation: { sessionId, sessionFile, dataHome },
+    })
+  } catch (cause) {
+    await lifecycle.close()
+    rmSync(root, { recursive: true, force: true })
+    throw cause
+  }
 
   const openOwner = (
     profile = profiles.defaultProfile,

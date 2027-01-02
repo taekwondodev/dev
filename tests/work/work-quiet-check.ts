@@ -13,6 +13,7 @@ import { makeLocalQuietShell } from '../../src/workspace/shell.ts'
 import { asAttemptId } from '../../src/work/domain.ts'
 import {
   cacheWarm,
+  cacheWarmFromSession,
   classifyQuietActivity,
   extractRedirectTargets,
   formatQuietActivityLabel,
@@ -60,6 +61,35 @@ await claim(
     const warmed = [assistant(0), usage(240_000)]
     assert.equal(cacheWarm(warmed, T0 + 400_000), true, 'a cache warming usage entry is a request')
     assert.equal(cacheWarm(warmed, T0 + 540_000), false)
+
+    assert.equal(
+      cacheWarmFromSession({ getBranch: () => warmed }, T0 + 400_000),
+      true,
+      'falls back to getBranch when leaf/entry accessors are absent'
+    )
+    const nodes = new Map<
+      string,
+      {
+        readonly id: string
+        readonly parentId: string | null
+        readonly type: string
+        readonly timestamp: string
+        readonly message?: { readonly role: string }
+      }
+    >([
+      ['n1', { id: 'n1', parentId: null, ...assistant(0) }],
+      ['n2', { id: 'n2', parentId: 'n1', type: 'usage', timestamp: 'not-a-timestamp' }],
+      ['n3', { id: 'n3', parentId: 'n2', ...user(100_000) }],
+    ])
+    const leafSession = {
+      getBranch: () => {
+        throw new Error('leaf walk must not call getBranch')
+      },
+      getLeafEntry: () => nodes.get('n3'),
+      getEntry: (id: string) => nodes.get(id),
+    }
+    assert.equal(cacheWarmFromSession(leafSession, T0 + 299_000), true)
+    assert.equal(cacheWarmFromSession(leafSession, T0 + 300_000), false)
   }
 )
 
@@ -324,6 +354,42 @@ await claim(
       false,
       'newer stattedTracked stamp is not overwritten by older liveFiles from the same tick'
     )
+
+    assert.equal(
+      tracker.update({
+        liveFiles: [],
+        stattedCandidates: [],
+        stattedTracked: [
+          { path: '/tmp/f5.log', stamp: { dev: '1', ino: '999', size: 5, mtimeNs: '4000' } },
+        ],
+        now: 410,
+        baseline: false,
+      }),
+      true,
+      'inode replacement at an existing tracked path counts as output'
+    )
+
+    const evictTracker = makeOutputFileTracker({ excludedKeys: new Set(), candidates: [] })
+    for (let index = 0; index < 70; index += 1) {
+      evictTracker.update({
+        liveFiles: [
+          {
+            path: `/tmp/evict-${index}.log`,
+            dev: '2',
+            ino: String(1000 + index),
+            size: 10,
+            mtimeNs: String(1000 + index),
+          },
+        ],
+        stattedCandidates: [],
+        stattedTracked: [],
+        now: 1000 + index,
+        baseline: false,
+      })
+    }
+    assert.equal(evictTracker.pathsToStat().tracked.length, 64)
+    assert.equal(evictTracker.pathsToStat().tracked.includes('/tmp/evict-0.log'), false)
+    assert.equal(evictTracker.pathsToStat().tracked.includes('/tmp/evict-69.log'), true)
   }
 )
 
@@ -510,6 +576,27 @@ await claim(
 )
 
 await claim(
+  'acknowledge restores on failed delivery and downgrades a newer held notice to user-only when delivery reached the model',
+  () => {
+    const ledger = makeQuietLedger()
+    const first = ledger.quiet(A, 'tests', 1)
+    ledger.reserve(A, first)
+    ledger.begin(A)
+    ledger.acknowledge(A, first, false)
+    assert.deepEqual(ledger.held(), [[A, first]])
+    assert.equal(ledger.forModel(A), first)
+
+    ledger.reserve(A, first)
+    ledger.begin(A)
+    const newer = ledger.quiet(A, 'tests', 5)
+    assert.equal(newer.reach, 'model')
+    ledger.acknowledge(A, first, true)
+    assert.deepEqual(ledger.held(), [[A, { taskId: 'tests', since: 5, reach: 'user' }]])
+    assert.equal(ledger.forModel(A), undefined)
+  }
+)
+
+await claim(
   'classifyQuietActivity and formatQuietActivityLabel distinguish parked, network-parked, busy, and unknown',
   () => {
     assert.equal(classifyQuietActivity(undefined), 'unknown')
@@ -628,8 +715,8 @@ await claim(
   async () => {
     const observations: BashQuietObservation[] = []
     const monitor = makeBashQuietMonitor({
-      armAfterMs: 30,
-      quietAfterMs: 90,
+      armAfterMs: 60,
+      quietAfterMs: 180,
       onObservation: obs => observations.push(obs),
     })
     const localShell = makeLocalQuietShell()
@@ -642,7 +729,7 @@ await claim(
       assert.equal(observations.length, 0)
 
       const controller = new AbortController()
-      const running = localShell.operations.exec('sleep 10', process.cwd(), {
+      const running = localShell.operations.exec('echo ready; exec sleep 10', process.cwd(), {
         onData: () => undefined,
         signal: controller.signal,
       })
@@ -658,6 +745,20 @@ await claim(
       assert.deepEqual(monitor.quietCommands(), [])
       assert.equal(observations.at(-1)?.outcome, 'cancelled')
       assert.equal(observations.at(-1)?.classification, 'parked')
+
+      const timedOut = localShell.operations.exec('echo ready; exec sleep 10', process.cwd(), {
+        onData: () => undefined,
+        timeout: 0.4,
+      })
+      await waitUntil(
+        'localShell timed-out command enters quiet before timeout',
+        () => monitor.quietCommands().length,
+        count => count === 1,
+        IN_MEMORY_POLL
+      )
+      await assert.rejects(timedOut, /timeout/i)
+      assert.deepEqual(monitor.quietCommands(), [])
+      assert.equal(observations.at(-1)?.outcome, 'timeout')
     } finally {
       localShell.setQuietObserver(undefined)
       monitor.close()
