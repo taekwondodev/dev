@@ -3,6 +3,7 @@ import childProcess from 'node:child_process'
 import { renameSync, writeFileSync } from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import { dirname, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import * as NodeRuntime from '@effect/platform-node/NodeRuntime'
 import * as Effect from 'effect/Effect'
 import { launch } from '../../src/launcher/runtime.ts'
@@ -68,6 +69,15 @@ const slowSweep = Effect.gen(function* () {
   return lifecycle
 })
 
+const fastEmptySweep = Effect.gen(function* () {
+  const real = yield* openDriverLifecycle()
+  const lifecycle: WorkspaceLifecycle = {
+    ...real,
+    sweep: input => Effect.succeed({ moment: input.moment, rows: [] }),
+  }
+  return lifecycle
+})
+
 const lifecycleFor = (fault: string | undefined) => {
   switch (fault) {
     case 'sigint-after-quit':
@@ -76,6 +86,8 @@ const lifecycleFor = (fault: string | undefined) => {
       return interruptedDuringSweep
     case 'slow-sweep':
       return slowSweep
+    case 'fast-empty-sweep':
+      return fastEmptySweep
     default:
       return openDriverLifecycle()
   }
@@ -88,6 +100,20 @@ const bundledCleanupPath =
     : undefined
 const cleanupMarkers = process.env.LAUNCHER_TUI_CLEANUP_MARKERS
 if (cleanupMarkers !== undefined) {
+  let cleanupGateUrl: string | undefined
+  if (process.env.LAUNCHER_TUI_CLEANUP === '1') {
+    const releasePath = join(cleanupMarkers, 'release-cleanup')
+    const gatePath = join(cleanupMarkers, 'cleanup-gate.mjs')
+    writeFileSync(
+      gatePath,
+      [
+        "import { existsSync } from 'node:fs'",
+        `const releasePath = ${JSON.stringify(releasePath)}`,
+        'while (!existsSync(releasePath)) await new Promise(resolve => setTimeout(resolve, 10))',
+      ].join('\n')
+    )
+    cleanupGateUrl = pathToFileURL(gatePath).href
+  }
   const { spawn } = childProcess
   childProcess.spawn = new Proxy(spawn, {
     apply(target, _receiver, args: Parameters<typeof spawn>) {
@@ -95,8 +121,13 @@ if (cleanupMarkers !== undefined) {
       const commandArgs = isStringList(second) ? second : undefined
       const isCleanup = commandArgs?.[0]?.endsWith('/cleanup-runtime.ts') === true
       let child: ReturnType<typeof spawn>
-      if (isCleanup && bundledCleanupPath !== undefined && commandArgs !== undefined) {
-        const rewritten = [bundledCleanupPath, ...commandArgs.slice(1)]
+      if (isCleanup && commandArgs !== undefined) {
+        const entry = bundledCleanupPath ?? commandArgs[0]
+        const rewritten = [
+          ...(cleanupGateUrl === undefined ? [] : ['--import', cleanupGateUrl]),
+          entry,
+          ...commandArgs.slice(1),
+        ]
         child = third === undefined ? target(command, rewritten) : target(command, rewritten, third)
       } else {
         child = target(...args)
@@ -107,7 +138,6 @@ if (cleanupMarkers !== undefined) {
         const marker = join(cleanupMarkers, `${request.trigger}.json`)
         writeFileSync(`${marker}.partial`, JSON.stringify(child.pid))
         renameSync(`${marker}.partial`, marker)
-        if (process.env.LAUNCHER_TUI_CLEANUP === '1') assert.ok(child.kill('SIGSTOP'))
       }
       return child
     },
@@ -129,23 +159,34 @@ if (process.env.LAUNCHER_TUI_FAULT === 'interactive-failure') {
   const {
     pi: { InteractiveMode },
   } = await loadInstalledPi()
-  const { run } = InteractiveMode.prototype
   InteractiveMode.prototype.run = async function (this: InstanceType<typeof InteractiveMode>) {
-    run.call(this).catch(() => undefined)
+    await this.init()
     this.stop()
     throw new Error('injected interactive mode failure')
   }
 }
 
-const idleSignal = /^signal-idle:(SIG[A-Z]+)$/.exec(process.env.LAUNCHER_TUI_FAULT ?? '')?.[1]
-if (idleSignal !== undefined) {
+const sessionDumpPath = process.env.LAUNCHER_TUI_SESSION_DUMP
+if (sessionDumpPath !== undefined && sessionDumpPath.length > 0) {
   const {
-    pi: { InteractiveMode },
+    pi: { AgentSessionRuntime },
   } = await loadInstalledPi()
-  const { run } = InteractiveMode.prototype
-  InteractiveMode.prototype.run = async function (this: InstanceType<typeof InteractiveMode>) {
-    setTimeout(() => process.kill(process.pid, idleSignal as NodeJS.Signals), 400)
-    await run.call(this)
+  const { dispose } = AgentSessionRuntime.prototype
+  AgentSessionRuntime.prototype.dispose = async function (
+    this: InstanceType<typeof AgentSessionRuntime>
+  ) {
+    try {
+      const manager = this.session.sessionManager
+      writeFileSync(
+        sessionDumpPath,
+        JSON.stringify({
+          cwd: this.cwd,
+          header: manager.getHeader(),
+          entries: manager.getEntries(),
+        })
+      )
+    } catch {}
+    await dispose.call(this)
   }
 }
 

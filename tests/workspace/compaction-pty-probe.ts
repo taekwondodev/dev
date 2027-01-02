@@ -1,141 +1,30 @@
 import assert from 'node:assert/strict'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import * as NodeServices from '@effect/platform-node/NodeServices'
+import * as ConfigProvider from 'effect/ConfigProvider'
 import * as Effect from 'effect/Effect'
+import * as Exit from 'effect/Exit'
+import * as Layer from 'effect/Layer'
 import * as Schema from 'effect/Schema'
+import * as Scope from 'effect/Scope'
+import { fenceRuntimeDisposal } from '../../src/compaction/background.ts'
 import { COMPACTION_OBSERVATION, CompactionObservation } from '../../src/compaction/observation.ts'
+import { makeLeadProgramStatus } from '../../src/core/program-status.ts'
+import { makeTerminalModuleSource, type TerminalModule } from '../../src/core/terminal-module.ts'
+import { loadCatalog } from '../../src/launcher/profiles.ts'
+import { makeRuntimeFactory } from '../../src/launcher/runtime.ts'
+import { createSessionGuard } from '../../src/launcher/session-guard.ts'
+import { makeWebReader } from '../../src/web/reader.ts'
+import { RepositoryRoot } from '../../src/workspace/domain.ts'
+import { makeWorkspaceHost } from '../../src/workspace/host.ts'
+import { acquireRuntime } from '../../src/workspace/runtime-coordination.ts'
 import type * as Pi from '@earendil-works/pi-coding-agent'
+import { staticOnlyRenderer } from '../web/chrome-fixture.ts'
 import { openWorkFixture } from '../work/work-check-support.ts'
-import { loadInstalledPi, makeOfflineModel, openHostRuntime } from './workspace-check-support.ts'
+import { loadInstalledPi, makeOfflineModel } from './workspace-check-support.ts'
 import { holdsFor, waitFor } from '../wait.ts'
 
-const { pi, packageInfo, importFromPi } = await loadInstalledPi()
-const fixture = await openWorkFixture('compaction-pty')
-const sessionDir = join(fixture.root, 'sessions')
-mkdirSync(sessionDir)
-process.env.PI_CODING_AGENT_DIR = fixture.agentDir
-writeFileSync(
-  join(fixture.agentDir, 'settings.json'),
-  JSON.stringify({
-    compaction: { reserveTokens: 16384, keepRecentTokens: 64 },
-    cacheWarming: 'off',
-    quietStartup: true,
-    doubleEscapeAction: 'none',
-  })
-)
-const held: { readonly signal?: AbortSignal; finish(): void }[] = []
-let ordinaryRequests = 0
-let holdOrdinary = false
-let escapes = 0
-const offline = await makeOfflineModel({
-  pi,
-  importFromPi,
-  fixture: fixture.root,
-  id: 'compaction-pty',
-  contextWindow: 131072,
-  stream: parts => (_model, context, options) => {
-    const stream = parts.eventStreams.createAssistantMessageEventStream()
-    if (JSON.stringify(context).includes('You are a context summarization assistant.')) {
-      held.push({
-        signal: options?.signal,
-        finish() {
-          const message = parts.assistantMessage([{ type: 'text', text: 'LATE-SUMMARY' }], 'stop')
-          stream.push({
-            type: 'done',
-            reason: 'stop',
-            message: {
-              ...message,
-              usage: { ...message.usage, input: 3, output: 1, totalTokens: 4 },
-            },
-          })
-          stream.end()
-        },
-      })
-    } else {
-      ordinaryRequests += 1
-      if (holdOrdinary)
-        options?.signal?.addEventListener(
-          'abort',
-          () => {
-            stream.push({
-              type: 'error',
-              reason: 'aborted',
-              error: parts.assistantMessage([], 'aborted'),
-            })
-            stream.end()
-          },
-          { once: true }
-        )
-      else {
-        const message = parts.assistantMessage(
-          [{ type: 'text', text: 'Ordinary review response' }],
-          'stop'
-        )
-        stream.push({
-          type: 'done',
-          reason: 'stop',
-          message: { ...message, usage: { ...message.usage, input: 98305, totalTokens: 98305 } },
-        })
-        stream.end()
-      }
-    }
-    return stream
-  },
-})
-const seed = (manager: Pi.SessionManager) => {
-  manager.appendMessage({
-    role: 'user',
-    content: 'Older review findings. '.repeat(100),
-    timestamp: 1,
-  })
-  const message = offline.assistantMessage([{ type: 'text', text: 'old response' }], 'stop')
-  manager.appendMessage({ ...message, usage: { ...message.usage, input: 1, totalTokens: 1 } })
-}
-const manager = pi.SessionManager.create(fixture.repository, sessionDir)
-seed(manager)
-const sessionFile = manager.getSessionFile()
-assert.ok(sessionFile)
-const attachment = await fixture.lifecycle.attach({
-  cwd: fixture.repository,
-  conversation: { sessionId: manager.getSessionId(), sessionFile, dataHome: fixture.dataHome },
-})
-const opened = await openHostRuntime({
-  mode: 'tui',
-  coordination: { installationPath: fixture.root, namespacePath: join(fixture.root, 'authority') },
-  pi,
-  packageRoot: packageInfo.root,
-  lifecycle: fixture.lifecycle.effect,
-  attachment: attachment.effect,
-  dataHome: fixture.dataHome,
-  sessionDir,
-  agentDir: fixture.agentDir,
-  manager,
-  cwd: fixture.repository,
-  repositoryRoot: () => Effect.succeed(fixture.repository),
-  offline,
-  extensions: dev => [
-    ...dev,
-    {
-      name: 'probe:escape-observer',
-      factory: api => {
-        api.on('session_start', (_event, context) => {
-          context.ui.onTerminalInput(data => {
-            if (data === '\u001b') escapes += 1
-          })
-        })
-      },
-    },
-  ],
-})
-const { runtime } = opened
-const recent = 'RECENT review findings remain verbatim. '.repeat(20)
-const mode = new pi.InteractiveMode(runtime, { initialMessage: recent, startupDiagnostics: [] })
-let runFailure: unknown
-void mode.run().catch((cause: unknown) => {
-  runFailure = cause
-})
-const summary = (index: number) =>
-  waitFor('held preparation', () => held[index], { intervalMs: 10 })
 const compacted = (sessions: Pi.SessionManager) =>
   sessions.getEntries().some(entry => entry.type === 'compaction')
 const noCompaction = (sessions: Pi.SessionManager) => assert.equal(compacted(sessions), false)
@@ -150,8 +39,190 @@ const readyResults = (sessions: Pi.SessionManager) =>
         entry.customType === COMPACTION_OBSERVATION &&
         Schema.decodeUnknownSync(CompactionObservation)(entry.data).kind === 'background-ready'
     ).length
+
+const { pi, packageInfo, importFromPi } = await loadInstalledPi()
+const tuiModule = await importFromPi<TerminalModule>('../pi-tui/dist/index.js')
+const fixture = await openWorkFixture('compaction-pty')
+let closeOpened: (() => Promise<void>) | undefined
+let mode: InstanceType<typeof pi.InteractiveMode> | undefined
 let closed = false
 try {
+  const sessionDir = join(fixture.root, 'sessions')
+  mkdirSync(sessionDir)
+  process.env.PI_CODING_AGENT_DIR = fixture.agentDir
+  writeFileSync(
+    join(fixture.agentDir, 'settings.json'),
+    JSON.stringify({
+      compaction: { reserveTokens: 16384, keepRecentTokens: 64 },
+      cacheWarming: 'off',
+      quietStartup: true,
+      doubleEscapeAction: 'none',
+    })
+  )
+  const held: { readonly signal?: AbortSignal; finish(): void }[] = []
+  let ordinaryRequests = 0
+  let holdOrdinary = false
+  let escapes = 0
+  const offline = await makeOfflineModel({
+    pi,
+    importFromPi,
+    fixture: fixture.root,
+    id: 'compaction-pty',
+    contextWindow: 131072,
+    stream: parts => (_model, context, options) => {
+      const stream = parts.eventStreams.createAssistantMessageEventStream()
+      if (JSON.stringify(context).includes('You are a context summarization assistant.')) {
+        held.push({
+          signal: options?.signal,
+          finish() {
+            const message = parts.assistantMessage([{ type: 'text', text: 'LATE-SUMMARY' }], 'stop')
+            stream.push({
+              type: 'done',
+              reason: 'stop',
+              message: {
+                ...message,
+                usage: { ...message.usage, input: 3, output: 1, totalTokens: 4 },
+              },
+            })
+            stream.end()
+          },
+        })
+      } else {
+        ordinaryRequests += 1
+        if (holdOrdinary)
+          options?.signal?.addEventListener(
+            'abort',
+            () => {
+              stream.push({
+                type: 'error',
+                reason: 'aborted',
+                error: parts.assistantMessage([], 'aborted'),
+              })
+              stream.end()
+            },
+            { once: true }
+          )
+        else {
+          const message = parts.assistantMessage(
+            [{ type: 'text', text: 'Ordinary review response' }],
+            'stop'
+          )
+          stream.push({
+            type: 'done',
+            reason: 'stop',
+            message: { ...message, usage: { ...message.usage, input: 98305, totalTokens: 98305 } },
+          })
+          stream.end()
+        }
+      }
+      return stream
+    },
+  })
+  const seed = (manager: Pi.SessionManager) => {
+    manager.appendMessage({
+      role: 'user',
+      content: 'Older review findings. '.repeat(100),
+      timestamp: 1,
+    })
+    const message = offline.assistantMessage([{ type: 'text', text: 'old response' }], 'stop')
+    manager.appendMessage({ ...message, usage: { ...message.usage, input: 1, totalTokens: 1 } })
+  }
+  const manager = pi.SessionManager.create(fixture.repository, sessionDir)
+  seed(manager)
+  const sessionFile = manager.getSessionFile()
+  assert.ok(sessionFile)
+  const attachment = await fixture.lifecycle.attach({
+    cwd: fixture.repository,
+    conversation: { sessionId: manager.getSessionId(), sessionFile, dataHome: fixture.dataHome },
+  })
+  const scope = Scope.makeUnsafe()
+  const nodeServices = Layer.mergeAll(
+    NodeServices.layer,
+    ConfigProvider.layer(ConfigProvider.fromEnv())
+  )
+  const host = await Effect.runPromise(
+    Scope.provide(scope)(
+      makeWorkspaceHost({
+        lifecycle: fixture.lifecycle.effect,
+        attachment: attachment.effect,
+        dataHome: fixture.dataHome,
+        openSessionManager: (file, cwd) => pi.SessionManager.open(file, sessionDir, cwd),
+      }).pipe(
+        Effect.provide(
+          Layer.succeed(RepositoryRoot, {
+            resolve: () => Effect.succeed(fixture.repository),
+          }).pipe(Layer.provideMerge(nodeServices))
+        )
+      )
+    )
+  )
+  const guard = createSessionGuard(
+    await Effect.runPromise(
+      Scope.provide(scope)(
+        acquireRuntime(fixture.dataHome, {
+          installationPath: fixture.root,
+          namespacePath: join(fixture.root, 'authority'),
+        })
+      )
+    )
+  )
+  const webReader = await Effect.runPromise(
+    Scope.provide(scope)(makeWebReader({ renderer: staticOnlyRenderer }))
+  )
+  const runtimeFactory = await Effect.runPromise(
+    Effect.gen(function* () {
+      return yield* makeRuntimeFactory({
+        api: pi,
+        packageRoot: packageInfo.root,
+        dataHome: fixture.dataHome,
+        profile: yield* Effect.flatMap(loadCatalog, catalog =>
+          catalog.load(catalog.defaultProfile)
+        ),
+        guard,
+        workspaceHost: host,
+        lifecycle: fixture.lifecycle.effect,
+        webReader,
+        terminalModule: makeTerminalModuleSource(tuiModule),
+        programStatus: makeLeadProgramStatus(),
+        modelRuntime: Effect.succeed(offline.modelRuntime),
+        model: offline.model,
+        extensions: dev => [
+          ...dev,
+          {
+            name: 'probe:escape-observer',
+            factory: api => {
+              api.on('session_start', (_event, context) => {
+                context.ui.onTerminalInput(data => {
+                  if (data === '\u001b' || data === '\u001b[27u') escapes += 1
+                })
+              })
+            },
+          },
+        ],
+      })
+    }).pipe(Effect.provide(nodeServices))
+  )
+  const runtime = await pi.createAgentSessionRuntime(runtimeFactory, {
+    cwd: fixture.repository,
+    agentDir: fixture.agentDir,
+    sessionManager: manager,
+  })
+  fenceRuntimeDisposal(runtime)
+  host.bindRuntime(runtime)
+  guard.bind(runtime)
+  closeOpened = async () => {
+    await runtime.dispose()
+    await Effect.runPromise(host.close)
+    await Effect.runPromise(Scope.close(scope, Exit.void))
+  }
+  const recent = 'RECENT review findings remain verbatim. '.repeat(20)
+  mode = new pi.InteractiveMode(runtime, { initialMessage: recent, startupDiagnostics: [] })
+  let runFailure: unknown
+  void mode.run().catch((cause: unknown) => {
+    runFailure = cause
+  })
+  const summary = (index: number) =>
+    waitFor('held preparation', () => held[index], { intervalMs: 10 })
   const cancelRequests = (startIndex: number) => {
     const batch = held.slice(startIndex)
     assert.ok(batch.length >= 1 && batch.length <= 2)
@@ -238,7 +309,7 @@ try {
   await summary(shutdownIndex)
   const finalManager = runtime.session.sessionManager
   mode.stop('transcript')
-  await opened.close()
+  await closeOpened()
   closed = true
   const shutdownRequests = cancelRequests(shutdownIndex)
   await noLateCompaction('the summary cancelled by shutdown', finalManager)
@@ -279,8 +350,8 @@ try {
   )
 } finally {
   if (!closed) {
-    mode.stop('transcript')
-    await opened.close()
+    mode?.stop('transcript')
+    await closeOpened?.()
   }
   await fixture.close()
 }

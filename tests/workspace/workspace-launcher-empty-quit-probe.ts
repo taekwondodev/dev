@@ -13,6 +13,7 @@ mkdirSync(cleanupMarkers)
 const git = (args: readonly string[], cwd: string) =>
   execFileSync('git', [...args], { cwd, encoding: 'utf8' })
 const { claim, passed } = makeClaims()
+let child: ReturnType<typeof spawn> | undefined
 
 try {
   const repo = join(sandbox, 'repo')
@@ -40,7 +41,7 @@ try {
     repo
   )
 
-  const child = spawn(
+  child = spawn(
     process.execPath,
     [
       fileURLToPath(new URL('./workspace-launcher-tui-driver.ts', import.meta.url)),
@@ -64,9 +65,10 @@ try {
       },
     }
   )
+  const spawned = child
   const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
     resolveExit => {
-      child.once('exit', (code, exitSignal) => resolveExit({ code, signal: exitSignal }))
+      spawned.once('exit', (code, exitSignal) => resolveExit({ code, signal: exitSignal }))
     }
   )
   await claim('quitting with nothing reserved sweeps nothing and exits 0', () => {
@@ -75,6 +77,19 @@ try {
   })
   process.stdout.write(`\nDEV_EMPTY_QUIT_PROBE_PASSED ${JSON.stringify({ checks: passed })}\n`)
 } finally {
-  await awaitCleanupExits(cleanupMarkers)
-  rmSync(sandbox, { recursive: true, force: true })
+  try {
+    if (child?.exitCode === null && child.signalCode === null) {
+      const running = child
+      const exited = new Promise<void>(resolveExit => {
+        running.once('exit', () => resolveExit())
+      })
+      try {
+        running.kill('SIGKILL')
+      } catch {}
+      await exited
+    }
+    await awaitCleanupExits(cleanupMarkers)
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true })
+  }
 }
