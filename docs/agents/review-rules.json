@@ -4,7 +4,10 @@
     "npm run format:check",
     "node tests/code-policy-check.ts",
     "node tests/doc-integrity-check.ts",
-    "node tests/teca-sandbox-check.ts"
+    "node tests/teca-sandbox-check.ts",
+    "node tests/lavagna-check.ts",
+    "node tests/lavagna-theme-check.ts",
+    "node tests/lavagna-extension-check.ts"
   ],
   "critical_paths": [
     "src/launcher.mjs",
@@ -17,6 +20,7 @@
     "src/workspace/authority/**",
     "src/workspace/admission.ts",
     "src/workspace/admission/**",
+    "src/workspace/host/admission.ts",
     "src/workspace/release.ts",
     "src/workspace/release/**",
     "src/workspace/runtime-coordination.ts",
@@ -27,6 +31,7 @@
     "src/web/network.ts",
     "src/web/session-renderer.ts",
     "src/web/browser/proxy.ts",
+    "src/lavagna/extension.ts",
     "src/lavagna/server.ts",
     "src/lavagna/rex-pane.ts",
     "scripts/build-pi.ts",

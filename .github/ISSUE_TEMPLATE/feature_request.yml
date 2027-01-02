@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Dev optimizes **human time to an accepted result** and actively maximizes speed on **cold startup, prompt-cache and compaction continuity, tool-turn overhead and friction, concurrent Git/worktree operations, and `teca` sandbox parity**. High internal complexity is justified only on the critical path or with observed real-session usage or failures (`docs/performance/usage-baseline.json`). **Do not include a proposed solution or implementation** so the investigating agent evaluates tradeoffs independently.
+        Dev optimizes **human time to an accepted result** and actively maximizes speed on **cold startup, prompt-cache and compaction continuity, tool-turn overhead and friction, concurrent Git/worktree operations, `teca` sandbox parity, and `lavagna` interactive review**. High internal complexity is justified only on the critical path or with observed real-session usage or failures (`docs/performance/usage-baseline.json`). **Do not include a proposed solution or implementation** so the investigating agent evaluates tradeoffs independently.
 
   - type: dropdown
     id: ownership-area
@@ -19,6 +19,7 @@ body:
         - Work controller (background commands, delegated agents, usage, delivery)
         - Workspace authority (concurrent Git checkouts, worktree isolation, release)
         - URL reader (retrieval, extraction, snapshots, in-process Chrome rendering)
+        - Interactive review (lavagna pane, Rex theme, review/spec/view/bench modes)
         - Visual UI (header, footer HUD, live work widget, transcript renderers)
         - Background compaction or usage profiling
         - Policy, lints, or repository governance
@@ -35,6 +36,7 @@ body:
         - Tool-turn overhead or friction
         - Concurrent Git checkout or worktree speed/safety
         - Embedded VM sandbox (`teca`) parity
+        - Interactive review (`lavagna`) responsiveness or context budget
         - Human time to an accepted result (non-critical path; requires cited real-session evidence)
     validations:
       required: true
@@ -66,5 +68,5 @@ body:
           required: true
         - label: Keeps `vendor/dev-foundation` minimal (inference, TUI core, session persistence, and skill expansion stay in the Pi fork per ADR 0013).
           required: true
-        - label: Preserves the minimal 3-tool model surface (`workspace`, `work`, `read_url`) and avoids speculative complexity or schema migrations.
+        - label: Preserves the minimal 4-tool model surface (`workspace`, `work`, `read_url`, `lavagna`) and avoids speculative complexity or schema migrations.
           required: true
