@@ -157,15 +157,13 @@ const checkManagedTecaReleaseSync = async (dir: string): Promise<void> => {
     sha
   )
   assert.equal(parseSha256Sum(`${sha}  other.tar.gz\n`, TECA_RELEASE_ASSET), undefined)
-  assert.equal(validateArchiveEntries('teca\nsandboxd\n'), true)
-  assert.equal(validateArchiveEntries('sandboxd\nteca\n'), true)
+  assert.equal(validateArchiveEntries('teca\nsandboxd\n'), false)
+  assert.equal(validateArchiveEntries('sandboxd\nteca\n'), false)
   assert.equal(validateArchiveEntries('sandboxd\nteca\nteca-git-shim\n'), true)
   assert.equal(validateArchiveEntries('teca-git-shim\nteca\nsandboxd\n'), true)
   assert.equal(validateArchiveEntries('teca\n'), false)
   assert.equal(validateArchiveEntries('teca\nteca-git-shim\n'), false)
-  assert.equal(validateArchiveEntries('../teca\nsandboxd\n'), false)
   assert.equal(validateArchiveEntries('../teca\nsandboxd\nteca-git-shim\n'), false)
-  assert.equal(validateArchiveEntries('teca\nsandboxd\nextra\n'), false)
   assert.equal(validateArchiveEntries('teca\nsandboxd\nteca-git-shim\nextra\n'), false)
 
   const syncRoot = join(dir, 'managed-sync')
@@ -180,7 +178,7 @@ const checkManagedTecaReleaseSync = async (dir: string): Promise<void> => {
   const packRelease = (
     tag: string,
     bodyVersion: string,
-    options?: { readonly tamperSum?: boolean; readonly includeGitShim?: boolean }
+    options?: { readonly tamperSum?: boolean }
   ): void => {
     const stage = join(releaseStore, `stage-${tag}`)
     const out = join(releaseStore, tag)
@@ -188,19 +186,12 @@ const checkManagedTecaReleaseSync = async (dir: string): Promise<void> => {
     mkdirSync(out, { recursive: true })
     writeFileSync(join(stage, 'teca'), `#!/bin/sh\necho "teca ${bodyVersion} (teca-rpc/1)"\n`)
     writeFileSync(join(stage, 'sandboxd'), '#!/bin/sh\nexit 0\n')
+    writeFileSync(join(stage, 'teca-git-shim'), `#!/bin/sh\necho "teca-git-shim ${bodyVersion}"\n`)
     chmodSync(join(stage, 'teca'), 0o755)
     chmodSync(join(stage, 'sandboxd'), 0o755)
-    const files = ['teca', 'sandboxd']
-    if (options?.includeGitShim === true) {
-      writeFileSync(
-        join(stage, 'teca-git-shim'),
-        `#!/bin/sh\necho "teca-git-shim ${bodyVersion}"\n`
-      )
-      chmodSync(join(stage, 'teca-git-shim'), 0o755)
-      files.push('teca-git-shim')
-    }
+    chmodSync(join(stage, 'teca-git-shim'), 0o755)
     const tarball = join(out, TECA_RELEASE_ASSET)
-    execFileSync('tar', ['-czf', tarball, '-C', stage, ...files], {
+    execFileSync('tar', ['-czf', tarball, '-C', stage, 'teca', 'sandboxd', 'teca-git-shim'], {
       env: { ...process.env, COPYFILE_DISABLE: '1' },
     })
     const sum =
@@ -211,8 +202,8 @@ const checkManagedTecaReleaseSync = async (dir: string): Promise<void> => {
   }
 
   packRelease('v0.1.1', '0.1.1')
-  packRelease('v0.1.2', '0.1.2', { includeGitShim: true })
-  packRelease('v0.1.3', '0.1.3', { tamperSum: true, includeGitShim: true })
+  packRelease('v0.1.2', '0.1.2')
+  packRelease('v0.1.3', '0.1.3', { tamperSum: true })
 
   const currentTagFile = join(releaseStore, 'latest')
   writeFileSync(currentTagFile, 'v0.1.1\n')
