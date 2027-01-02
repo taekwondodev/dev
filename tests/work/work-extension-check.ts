@@ -297,12 +297,17 @@ try {
           assert.deepEqual(texts.toSorted(), results.map(workResultText).toSorted())
           const [dispatch, inspection, page, cancelled, snapshot] = results
           assert.equal(dispatch?.dispatch?.configured, true)
-          assert.throws(() => decodeStructured({ kind: 'dispatch', dispatch: {} }))
-          assert.throws(() =>
-            decodeStructured({
-              kind: 'dispatch',
-              dispatch: { ...dispatch?.dispatch, default: { harness: 'pi', model: 42 } },
-            })
+          assert.throws(
+            () => decodeStructured({ kind: 'dispatch', dispatch: {} }),
+            /Missing key\s+at \["dispatch"\]\["path"\]/
+          )
+          assert.throws(
+            () =>
+              decodeStructured({
+                kind: 'dispatch',
+                dispatch: { ...dispatch?.dispatch, default: { harness: 'pi', model: 42 } },
+              }),
+            /Expected string \| undefined\s+at \["dispatch"\]\["default"\]\["model"\]/
           )
           assert.deepEqual(
             snapshot?.runs?.records.map(record => record.id).toSorted(),

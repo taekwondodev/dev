@@ -12,6 +12,9 @@ type Import = NodeOf<'ImportDeclaration'>
 const WAIT_MODULE = 'tests/wait.ts'
 const TIMER_MODULES = new Set(['node:timers/promises', 'timers/promises'])
 const HTTP_MODULES = new Set(['node:http', 'http', 'node:https', 'https'])
+const CHILD_PROCESS_MODULES = new Set(['node:child_process', 'child_process'])
+const CHILD_PROCESS_SPAWN_FUNCTIONS = new Set(['spawnSync', 'execFileSync', 'spawn', 'execFile'])
+const ASSERT_MODULES = new Set(['node:assert', 'node:assert/strict', 'assert', 'assert/strict'])
 const EFFECT_MODULES = new Set(['effect', 'effect/Effect'])
 const FS_MODULES = new Set(['node:fs', 'fs', 'node:fs/promises', 'fs/promises'])
 const FS_READ_FUNCTIONS = new Set(['readFile', 'readFileSync'])
@@ -593,6 +596,23 @@ const isCatchCall = (node: AstNode): boolean =>
   isAstNode(node.callee.property) &&
   node.callee.property.type === 'Identifier' &&
   node.callee.property.name === 'catch'
+
+const isRawGitCommand = (node: Call['arguments'][number] | undefined): boolean => {
+  if (node === undefined) return false
+  let command: string | undefined
+  if (node.type === 'Literal' && typeof node.value === 'string') command = node.value
+  else if (node.type === 'TemplateLiteral' && node.expressions.length === 0) command = written(node)
+  if (command === undefined) return false
+  return command === 'git' || command.endsWith('/git')
+}
+
+const isInvalidThrowsMatcher = (node: Call['arguments'][number] | undefined): boolean => {
+  if (node === undefined) return true
+  if (node.type === 'Literal') return typeof node.value === 'string' || node.value === null
+  if (node.type === 'TemplateLiteral') return true
+  if (node.type === 'Identifier' && node.name === 'undefined') return true
+  return false
+}
 
 const plugin = {
   meta: { name: 'dev' },
@@ -1391,6 +1411,99 @@ const plugin = {
               if (isAstNode(inner) && inner.type === 'CallExpression' && !isCatchCall(inner))
                 context.report({ node: current as unknown as Node, messageId: 'unhandledVoidCall' })
             })
+          },
+        }
+      },
+    } satisfies Rule,
+    'no-raw-git-spawn': {
+      meta: {
+        type: 'problem',
+        schema: [],
+        messages: {
+          noRawGitSpawn:
+            'Never invoke raw git via child_process in src/. Route git spawns through gitExecutable(), gitArguments(...), and gitEnvironment() from src/core/git-env.ts so host GIT_* overrides and macOS xcrun shims do not break or slow git calls.',
+        },
+      },
+      createOnce(context) {
+        const spawnNames = new Set<string>()
+        const cpNamespaces = new Set<string>()
+        const isSpawnCall = (callee: Call['callee']): boolean => {
+          if (callee.type === 'Identifier') return spawnNames.has(callee.name)
+          const member = memberOf(callee)
+          return (
+            member !== undefined &&
+            CHILD_PROCESS_SPAWN_FUNCTIONS.has(member.property) &&
+            member.object.length === 1 &&
+            cpNamespaces.has(member.object[0] ?? '')
+          )
+        }
+        return {
+          before() {
+            spawnNames.clear()
+            cpNamespaces.clear()
+            return (
+              relative(context.cwd, context.filename).replaceAll('\\', '/') !==
+              'src/core/git-env.ts'
+            )
+          },
+          ImportDeclaration(node) {
+            if (node.importKind === 'type' || !CHILD_PROCESS_MODULES.has(node.source.value)) return
+            for (const specifier of node.specifiers) {
+              if ('importKind' in specifier && specifier.importKind === 'type') continue
+              const name = importedName(specifier)
+              const local = specifier.local.name
+              if (name === undefined) cpNamespaces.add(local)
+              else if (CHILD_PROCESS_SPAWN_FUNCTIONS.has(name)) spawnNames.add(local)
+            }
+          },
+          CallExpression(node) {
+            if (isSpawnCall(node.callee) && isRawGitCommand(node.arguments[0]))
+              context.report({ node, messageId: 'noRawGitSpawn' })
+          },
+        }
+      },
+    } satisfies Rule,
+    'require-assert-throws-matcher': {
+      meta: {
+        type: 'problem',
+        schema: [],
+        messages: {
+          missingMatcher:
+            'assert.throws() requires an explicit error matcher (RegExp, predicate, Error constructor, or error-property object) as its second argument so setup errors like ENOENT cannot silently satisfy a negative-control assertion.',
+        },
+      },
+      createOnce(context) {
+        const throwsNames = new Set<string>()
+        const assertNamespaces = new Set<string>()
+        const isAssertThrows = (callee: Call['callee']): boolean => {
+          if (callee.type === 'Identifier') return throwsNames.has(callee.name)
+          const member = memberOf(callee)
+          return (
+            member !== undefined &&
+            member.property === 'throws' &&
+            member.object.length === 1 &&
+            assertNamespaces.has(member.object[0] ?? '')
+          )
+        }
+        return {
+          before() {
+            throwsNames.clear()
+            assertNamespaces.clear()
+          },
+          ImportDeclaration(node) {
+            if (node.importKind === 'type' || !ASSERT_MODULES.has(node.source.value)) return
+            for (const specifier of node.specifiers) {
+              if ('importKind' in specifier && specifier.importKind === 'type') continue
+              const name = importedName(specifier)
+              const local = specifier.local.name
+              if (name === undefined) assertNamespaces.add(local)
+              else if (name === 'throws') throwsNames.add(local)
+            }
+          },
+          CallExpression(node) {
+            if (!isAssertThrows(node.callee)) return
+            if (node.arguments.length < 2 || isInvalidThrowsMatcher(node.arguments[1]))
+              context.report({ node, messageId: 'missingMatcher' })
           },
         }
       },

@@ -264,7 +264,10 @@ await claim(
     )
     assert.deepEqual(decodeWorkView(built), built)
     assert.deepEqual(decodeWorkView(emptyWorkView('session')), emptyWorkView('session'))
-    assert.throws(() => decodeWorkView({ sessionId: 's', children: 'bad' }))
+    assert.throws(
+      () => decodeWorkView({ sessionId: 's', children: 'bad' }),
+      /Expected array\s+at \["children"\]/
+    )
     const serialized = JSON.stringify(built)
     assert.doesNotMatch(serialized, /\\u001b/)
     assert.doesNotMatch(serialized, /\p{Co}/u)
