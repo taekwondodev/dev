@@ -43,11 +43,31 @@ import {
   sweepExitCode,
 } from '../../src/workspace/command.ts'
 import { tasksToRelease } from '../../src/launcher/quit-display.ts'
-import { newId } from '../../src/workspace/platform.ts'
+import { hash, newId } from '../../src/workspace/platform.ts'
+import { native, type DevNative } from '../../src/core/native.ts'
+import { WorkspaceAuthority, inDb } from '../../src/workspace/authority.ts'
+import { conversationRecord } from '../../src/workspace/attachment.ts'
 import {
+  confirmedReleases,
+  putOperation,
+  type AllocationOperationRecord,
+} from '../../src/workspace/records.ts'
+import { releaseTask } from '../../src/workspace/release.ts'
+import {
+  conversationInUse,
+  retentionFacts,
+  withBatchedDisposableConversations,
+  withDisposableConversation,
+} from '../../src/workspace/retention.ts'
+import {
+  CoordinationError,
+  acquireConversationFileGate,
+  acquireConversationGate,
   acquireMaintenance,
   acquirePathGates,
   acquireRuntime,
+  acquireStructureGate,
+  conversationFileHeld,
   releaseGates,
 } from '../../src/workspace/runtime-coordination.ts'
 import { authorityPaths } from '../../src/workspace/authority-root.ts'
@@ -59,7 +79,7 @@ import { switchNotRequested, type SwitchRequest } from '../../src/workspace/mode
 import { classifyError } from '../../scripts/usage-facts.ts'
 import { loadInstalledPi, makeClaims } from './workspace-check-support.ts'
 import { verdictName } from './workspace-completion-fixtures.ts'
-import type { ReleaseFault } from './workspace-release-fault-preload.ts'
+import { FAULT_EXIT_CODE, type ReleaseFault } from './workspace-release-fault-preload.ts'
 import {
   openLifecycle,
   type TestAttachment,
@@ -144,7 +164,6 @@ const resultOf = (results: readonly WorkspaceReleaseResult[], workspaceId: strin
 }
 const reply = (details: unknown) =>
   details as {
-    readonly recorded?: string
     readonly artifacts?: string
     readonly resumed?: string
     readonly taskId?: string
@@ -166,18 +185,24 @@ const registered = (repo: string) =>
     .map(line => line.slice('worktree '.length))
 const allocateManaged = async (lifecycle: TestLifecycle, cwd: string) => {
   const owner = await lifecycle.attach({ conversation: conversation(), cwd })
-  const write = ready(await owner.authorize({ kind: 'write' }))
-  const taskId = requireTask(write.taskId)
-  const managed = ready(await owner.authorize({ kind: 'delegated-write' }))
-  assert.equal(managed.taskId, taskId)
-  await owner.close()
-  return { taskId, repoWorkspaceId: write.workspaceId, managed }
+  try {
+    const write = ready(await owner.authorize({ kind: 'write' }))
+    const taskId = requireTask(write.taskId)
+    const managed = ready(await owner.authorize({ kind: 'delegated-write' }))
+    assert.equal(managed.taskId, taskId)
+    return { taskId, repoWorkspaceId: write.workspaceId, managed }
+  } finally {
+    await owner.close()
+  }
 }
+
+let topLifecycle: TestLifecycle | undefined
 
 try {
   const repo = join(sandbox, 'repo')
   const mainCommit = initRepository(repo)
   const lifecycle = await openLifecycle({ root })
+  topLifecycle = lifecycle
   let checkouts = 0
   const userCheckout = (repository: string = repo): string => {
     checkouts += 1
@@ -196,27 +221,34 @@ try {
   }
 
   const holder = await lifecycle.attach({ conversation: conversation(), cwd: repo })
-  const held = ready(await holder.authorize({ kind: 'write' }))
-  const taskA = requireTask(held.taskId)
-  writeFileSync(join(repo, 'tracked.txt'), 'edited while reserved\n')
-  writeFileSync(join(repo, 'notes.log'), 'ignored residual\n')
-  await claim(
-    'check of a task whose pre-existing checkout is in live use retains it as a live use naming that use, without attaching or acquiring anything',
-    async () => {
-      const usesBefore = (await lifecycle.inspect({ cwd: repo })).flatMap(view => view.uses).length
-      const [assessment] = await lifecycle.check(taskA)
-      assert.ok(assessment !== undefined)
-      assert.equal(assessment.origin, 'pre-existing')
-      assert.equal(verdictName(assessment.completion), 'retained:use-live')
-      assert.ok(
-        assessment.reasons.some(reason => reason.includes(held.useId)),
-        assessment.reasons.join(' | ')
-      )
-      const usesAfter = (await lifecycle.inspect({ cwd: repo })).flatMap(view => view.uses).length
-      assert.equal(usesAfter, usesBefore, 'a check records no use')
-    }
-  )
-  await holder.close()
+  let held: ReturnType<typeof ready>
+  let taskA: WorkspaceId
+  try {
+    held = ready(await holder.authorize({ kind: 'write' }))
+    taskA = requireTask(held.taskId)
+    writeFileSync(join(repo, 'tracked.txt'), 'edited while reserved\n')
+    writeFileSync(join(repo, 'notes.log'), 'ignored residual\n')
+    await claim(
+      'check of a task whose pre-existing checkout is in live use retains it as a live use naming that use, without attaching or acquiring anything',
+      async () => {
+        const usesBefore = (await lifecycle.inspect({ cwd: repo })).flatMap(
+          view => view.uses
+        ).length
+        const [assessment] = await lifecycle.check(taskA)
+        assert.ok(assessment !== undefined)
+        assert.equal(assessment.origin, 'pre-existing')
+        assert.equal(verdictName(assessment.completion), 'retained:use-live')
+        assert.ok(
+          assessment.reasons.some(reason => reason.includes(held.useId)),
+          assessment.reasons.join(' | ')
+        )
+        const usesAfter = (await lifecycle.inspect({ cwd: repo })).flatMap(view => view.uses).length
+        assert.equal(usesAfter, usesBefore, 'a check records no use')
+      }
+    )
+  } finally {
+    await holder.close()
+  }
   await claim(
     'dev workspace release of a pre-existing checkout ends only its reservation and use records whatever its residue: files, commits and the ignored residual stay, the receipt stays inspectable by task, and a repeated release finds nothing',
     async () => {
@@ -343,6 +375,19 @@ try {
           `Do not retry this call. Once nothing still works in any of the task's checkouts, the user may run dev workspace release ${taskB}, which deletes all of that task's managed worktrees and artifacts. That retries the release; check its result.`,
         ]
       )
+      const swept = await lifecycle.sweep({
+        moment: 'quit',
+        anchorWorkspaceId: first.repoWorkspaceId,
+        delegatedCwds: [],
+        occupiedPaths: [],
+      })
+      const sweptRow = swept.rows.find(
+        row => row.kind === 'workspace' && row.workspaceId === m1.workspaceId
+      )
+      assert.ok(sweptRow?.kind === 'workspace', JSON.stringify(swept.rows))
+      assert.equal(sweptRow.outcome, 'review-required', sweptRow.reason)
+      assert.equal(verdictName(sweptRow.verdict), 'retained:release-review')
+      assert.ok(existsSync(m1.checkout), 'sweep does not delete a release-review worktree')
     }
   )
   await claim(
@@ -391,21 +436,66 @@ try {
   )
 
   await claim(
-    'an unreadable Git worktree list never authorizes deletion or confirms removal: a locked worktree, its files and registration stay until Git can be read and the lock is removed',
+    'an unreadable Git worktree list never authorizes deletion or confirms removal: unlocked and locked worktrees keep their files and registration until Git can be read and any lock is removed',
     async () => {
-      const allocated = await allocateManaged(lifecycle, userCheckout())
-      const { checkout, workspaceId } = allocated.managed
       const configPath = join(repo, '.git', 'config')
       const config = readFileSync(configPath)
-      git(['worktree', 'lock', '--reason', 'keep while Git is unreadable', checkout], repo)
-      let results: readonly WorkspaceReleaseResult[]
-      try {
-        writeFileSync(configPath, '[invalid\n')
-        results = await lifecycle.release(allocated.taskId)
-      } finally {
-        writeFileSync(configPath, config)
+      const worktreesDir = join(repo, '.git', 'worktrees')
+      const runWithUnreadableWorktrees = async (taskId: WorkspaceId) => {
+        const worktreesMode = statSync(worktreesDir).mode
+        try {
+          writeFileSync(configPath, '[invalid\n')
+          chmodSync(worktreesDir, 0o000)
+          return await lifecycle.release(taskId)
+        } finally {
+          chmodSync(worktreesDir, worktreesMode)
+          writeFileSync(configPath, config)
+        }
       }
-      assert.equal(resultOf(results, workspaceId).outcome, 'failed')
+
+      const unlocked = await allocateManaged(lifecycle, userCheckout())
+      const unlockedResults = await runWithUnreadableWorktrees(unlocked.taskId)
+      const unlockedFailed = resultOf(unlockedResults, unlocked.managed.workspaceId)
+      assert.equal(unlockedFailed.outcome, 'failed', unlockedFailed.reason)
+      assert.ok(
+        unlockedFailed.reason.includes(
+          'Git worktree registration is unreadable; nothing was deleted'
+        ),
+        unlockedFailed.reason
+      )
+      assert.ok(
+        unlockedFailed.reason.includes('worktree registration unreadable'),
+        unlockedFailed.reason
+      )
+      assert.equal(
+        readFileSync(join(unlocked.managed.checkout, 'tracked.txt'), 'utf8'),
+        'tracked\n'
+      )
+      assert.ok(
+        registered(repo).includes(unlocked.managed.checkout),
+        'an unlocked worktree stays registered when registration is unreadable'
+      )
+      assert.equal(
+        (await lifecycle.inspect({ taskId: unlocked.taskId })).find(
+          view => view.workspaceId === unlocked.managed.workspaceId
+        )?.outcome,
+        'review-required'
+      )
+      const unlockedReleased = await lifecycle.release(unlocked.taskId)
+      assert.equal(resultOf(unlockedReleased, unlocked.managed.workspaceId).outcome, 'removed')
+      assert.ok(!existsSync(unlocked.managed.checkout))
+
+      const allocated = await allocateManaged(lifecycle, userCheckout())
+      const { checkout, workspaceId } = allocated.managed
+      git(['worktree', 'lock', '--reason', 'keep while Git is unreadable', checkout], repo)
+      const results = await runWithUnreadableWorktrees(allocated.taskId)
+      const failed = resultOf(results, workspaceId)
+      assert.equal(failed.outcome, 'failed', failed.reason)
+      assert.ok(
+        failed.reason.includes('Git worktree registration is unreadable; nothing was deleted'),
+        failed.reason
+      )
+      assert.ok(failed.reason.includes('worktree registration unreadable'), failed.reason)
       assert.equal(readFileSync(join(checkout, 'tracked.txt'), 'utf8'), 'tracked\n')
       assert.ok(registered(repo).includes(checkout), 'the worktree is still registered')
       assert.ok(
@@ -674,11 +764,10 @@ try {
         assert.equal(kept.outcome, 'retained')
         assert.ok(kept.reason.includes('vendor/dev-foundation/'), kept.reason)
         assert.ok(existsSync(join(stray.managed.checkout, 'vendor', 'dev-foundation', 'stray.txt')))
-        assert.equal(sweepExitCode(receipt), 0, JSON.stringify(receipt.rows))
-        assert.equal(
-          verdictName(rowOf(deinited.managed.workspaceId).verdict),
-          'retained:evidence-blocked'
-        )
+        const deinitedRow = rowOf(deinited.managed.workspaceId)
+        assert.equal(deinitedRow.outcome, 'retained', deinitedRow.reason)
+        assert.equal(verdictName(deinitedRow.verdict), 'retained:evidence-blocked')
+        assert.ok(deinitedRow.reason.includes('modules/'), deinitedRow.reason)
         assert.ok(existsSync(deinited.managed.checkout))
         assert.equal(sweepExitCode(receipt), 0, JSON.stringify(receipt.rows))
         assert.deepEqual(
@@ -723,12 +812,15 @@ try {
         cwd: repo,
         selection: { taskId: taskC, workspaceId: m3.workspaceId },
       })
-      ready(await reader.authorize({ kind: 'read' }))
-      assert.equal(
-        verdictName((await assessmentOf(m3.workspaceId, taskC)).completion),
-        'retained:use-live'
-      )
-      await reader.close()
+      try {
+        ready(await reader.authorize({ kind: 'read' }))
+        assert.equal(
+          verdictName((await assessmentOf(m3.workspaceId, taskC)).completion),
+          'retained:use-live'
+        )
+      } finally {
+        await reader.close()
+      }
       assert.equal(
         verdictName((await assessmentOf(m3.workspaceId, taskC)).completion),
         'branch-in-target'
@@ -758,6 +850,7 @@ try {
   const TEST_LIFECYCLE_URL = new URL('./workspace-test-lifecycle.ts', import.meta.url).href
   const crashed = async (fault: ReleaseFault) => {
     const allocated = await allocateManaged(lifecycle, userCheckout())
+    const expectedHead = git(['rev-parse', 'HEAD'], allocated.managed.checkout)
     writeFileSync(join(allocated.managed.checkout, 'tracked.txt'), 'undelivered edit\n')
     const result = spawnSync(
       process.execPath,
@@ -779,8 +872,8 @@ try {
         },
       }
     )
-    assert.notEqual(result.status, 0, `expected fault ${fault} to crash release`)
-    return allocated
+    assert.equal(result.status, FAULT_EXIT_CODE, result.stderr)
+    return { ...allocated, expectedHead }
   }
   const viewOf = async (taskId: WorkspaceId, workspaceId: WorkspaceId) =>
     (await lifecycle.inspect({ taskId })).find(item => item.workspaceId === workspaceId)
@@ -826,9 +919,9 @@ try {
     }
   )
   await claim(
-    'a crash after Git removed the worktree but before the outcome was recorded leaves the release unfinished, and the next dev workspace release records the removal',
+    'a crash after Git removed the worktree but before the outcome was recorded leaves the release unfinished, and the next dev workspace release records the removal preserving the pre-removal head',
     async () => {
-      const { taskId, managed } = await crashed('after-git-remove')
+      const { taskId, managed, expectedHead } = await crashed('after-git-remove')
       assert.ok(!existsSync(managed.checkout), 'Git removed the directory')
       assert.ok(!registered(repo).includes(managed.checkout))
       const view = await viewOf(taskId, managed.workspaceId)
@@ -841,6 +934,63 @@ try {
       assert.equal(resultOf(results, managed.workspaceId).outcome, 'removed')
       assert.deepEqual(await lifecycle.check(taskId), [])
       assert.equal((await viewOf(taskId, managed.workspaceId))?.outcome, 'removed')
+      const authority = new WorkspaceAuthority(root)
+      try {
+        const confirmed = inDb(authority, managed.repositoryId, db =>
+          confirmedReleases(db, taskId, managed.repositoryId)
+        )
+        const removalOp = confirmed.find(
+          op => op.workspaceId === managed.workspaceId && op.effect === 'remove-worktree'
+        )
+        assert.equal(
+          removalOp?.head,
+          expectedHead,
+          'confirmed recovery release preserves head from the interrupted remove-worktree operation'
+        )
+      } finally {
+        authority.close()
+      }
+    }
+  )
+
+  await claim(
+    'manual release returns empty on an uninitialized authority root and reports structure-gate contention as failed on managed worktrees while still releasing pre-existing checkouts',
+    async () => {
+      const uninitializedRoot = join(sandbox, 'uninitialized-release-authority')
+      const uninitialized = new WorkspaceAuthority(uninitializedRoot)
+      try {
+        const empty = await releaseTask(uninitialized, newId())
+        assert.deepEqual(empty, [])
+        assert.equal(releaseExitCode(empty), 1)
+        assert.equal(uninitialized.existingNamespaceId(), undefined)
+      } finally {
+        uninitialized.close()
+      }
+
+      const allocated = await allocateManaged(lifecycle, userCheckout())
+      const authority = new WorkspaceAuthority(root)
+      let releaseStructure: (() => void) | undefined
+      try {
+        releaseStructure = acquireStructureGate(
+          authority.paths,
+          { commonPath: join(repo, '.git') },
+          allocated.managed.repositoryId
+        )
+        const contended = await lifecycle.release(allocated.taskId)
+        assert.equal(resultOf(contended, allocated.repoWorkspaceId).outcome, 'released')
+        const blockedManaged = resultOf(contended, allocated.managed.workspaceId)
+        assert.equal(blockedManaged.outcome, 'failed', blockedManaged.reason)
+        assert.match(blockedManaged.reason, /lock is busy/i)
+        assert.equal(releaseExitCode(contended), 1)
+        assert.ok(existsSync(allocated.managed.checkout), 'managed worktree stays under contention')
+      } finally {
+        releaseStructure?.()
+        authority.close()
+      }
+      const retried = await lifecycle.release(allocated.taskId)
+      assert.equal(resultOf(retried, allocated.managed.workspaceId).outcome, 'removed')
+      assert.equal(releaseExitCode(retried), 0)
+      assert.equal(existsSync(allocated.managed.checkout), false)
     }
   )
 
@@ -1083,8 +1233,16 @@ try {
       const removal = acquirePathGates(authorityPaths(root), source.managed.checkout, 'removal')
       try {
         const before = statSync(database).ino
-        await assert.rejects(Effect.runPromise(Effect.scoped(acquireRuntime(dataHome, options))))
-        await assert.rejects(Effect.runPromise(Effect.scoped(acquireMaintenance(options))))
+        await assert.rejects(
+          Effect.runPromise(Effect.scoped(acquireRuntime(dataHome, options))),
+          (cause: unknown) =>
+            cause instanceof CoordinationError && /lock is busy/i.test(cause.message)
+        )
+        await assert.rejects(
+          Effect.runPromise(Effect.scoped(acquireMaintenance(options))),
+          (cause: unknown) =>
+            cause instanceof CoordinationError && /lock is busy/i.test(cause.message)
+        )
         assert.equal(statSync(database).ino, before)
       } finally {
         releaseGates(removal)
@@ -1129,8 +1287,16 @@ try {
       }
       const results = await lifecycle.release(source.taskId)
       assert.equal(resultOf(results, source.managed.workspaceId).outcome, 'removed')
-      await assert.rejects(Effect.runPromise(Effect.scoped(acquireRuntime(dataHome, options))))
-      await assert.rejects(Effect.runPromise(Effect.scoped(acquireMaintenance(options))))
+      await assert.rejects(
+        Effect.runPromise(Effect.scoped(acquireRuntime(dataHome, options))),
+        (cause: unknown) =>
+          cause instanceof CoordinationError && /ENOENT|no such file/i.test(cause.message)
+      )
+      await assert.rejects(
+        Effect.runPromise(Effect.scoped(acquireMaintenance(options))),
+        (cause: unknown) =>
+          cause instanceof CoordinationError && /ENOENT|no such file/i.test(cause.message)
+      )
       assert.equal(existsSync(source.managed.checkout), false)
       mkdirSync(source.managed.checkout, { recursive: true })
       await assert.rejects(
@@ -1205,97 +1371,110 @@ try {
       const checkout = userCheckout()
       const owner = await lifecycle.attach({ conversation: conversation(), cwd: checkout })
       let active = owner
-      const requested: WorkspaceHandoff[] = []
-      const tool = makeWorkspaceTool({
-        lifecycle: lifecycle.effect,
-        declinedSwitch: () => undefined,
-        attachment: () => active.effect,
-        runPromise: Effect.runPromise,
-        requestSwitch: (handoff, _origin, source) => {
-          requested.push(handoff)
-          sources.push(source)
-          return accept
-        },
-      })
-      const sources: unknown[] = []
-      let accept: SwitchRequest = 'requested'
-      const call = () =>
-        tool.execute('artifacts', { action: 'artifacts' }, undefined, undefined, {
-          cwd: active.binding.cwd,
-          hasUI: true,
-        } as unknown as Parameters<ToolDefinition['execute']>[4])
-      const value = (result: Awaited<ReturnType<typeof call>>) => reply(result.details)
-      assert.equal(owner.binding.taskId, undefined, 'the action must perform the first admission')
-      const announced = await call()
-      const taskId = requireTask(owner.binding.taskId)
-      const directory = join(root, 'artifacts', taskId)
-      assert.deepEqual(
-        [value(announced).artifacts, value(announced).taskId, value(announced).path],
-        ['ready', taskId, directory]
-      )
-      assert.deepEqual(
-        announced.content,
-        [{ type: 'text', text: JSON.stringify({ artifacts: 'ready', path: directory }) }],
-        'the model reads only the directory; the tool description already explains it'
-      )
-      assert.ok(statSync(directory).isDirectory(), 'the action creates the directory')
-      assert.equal(value(await call()).path, directory, 'repeat calls reuse the task directory')
-      assert.equal(requested.length, 0)
+      let secondAttachment: TestAttachment | undefined
+      try {
+        const requested: WorkspaceHandoff[] = []
+        const tool = makeWorkspaceTool({
+          lifecycle: lifecycle.effect,
+          declinedSwitch: () => undefined,
+          attachment: () => active.effect,
+          runPromise: Effect.runPromise,
+          requestSwitch: (handoff, _origin, source) => {
+            requested.push(handoff)
+            sources.push(source)
+            return accept
+          },
+        })
+        const sources: unknown[] = []
+        let accept: SwitchRequest = 'requested'
+        const call = () =>
+          tool.execute('artifacts', { action: 'artifacts' }, undefined, undefined, {
+            cwd: active.binding.cwd,
+            hasUI: true,
+          } as unknown as Parameters<ToolDefinition['execute']>[4])
+        const value = (result: Awaited<ReturnType<typeof call>>) => reply(result.details)
+        assert.equal(owner.binding.taskId, undefined, 'the action must perform the first admission')
+        const announced = await call()
+        const taskId = requireTask(owner.binding.taskId)
+        const directory = join(root, 'artifacts', taskId)
+        assert.deepEqual(
+          [value(announced).artifacts, value(announced).taskId, value(announced).path],
+          ['ready', taskId, directory]
+        )
+        assert.deepEqual(
+          announced.content,
+          [{ type: 'text', text: JSON.stringify({ artifacts: 'ready', path: directory }) }],
+          'the model reads only the directory; the tool description already explains it'
+        )
+        assert.ok(statSync(directory).isDirectory(), 'the action creates the directory')
+        assert.equal(value(await call()).path, directory, 'repeat calls reuse the task directory')
+        assert.equal(requested.length, 0)
 
-      active = await lifecycle.attach({ conversation: conversation(), cwd: checkout })
-      accept = 'busy'
-      const declined = await call().then(
-        () => undefined,
-        (cause: unknown) => (cause instanceof Error ? cause.message : String(cause))
-      )
-      assert.ok(
-        declined?.startsWith('No directory was created: ') &&
-          declined.endsWith(switchNotRequested('busy')),
-        `a switch the host declines is reported as not requested, with its cause: ${declined}`
-      )
-      assert.equal(classifyError('workspace', String(declined)), 'blocked', String(declined))
-      assert.equal(requested.length, 1)
-      assert.equal(sources[0], active.effect, 'the host gets the checkout the call started from')
-      await active.handoff(requested[0]!, async () => 'cancelled').catch(() => undefined)
-      requested.length = 0
-      accept = 'requested'
-      const contended = await call()
-      assert.equal(contended.terminate, true, 'the refused call ends the turn for a handoff')
-      assert.equal(value(contended).artifacts, 'switch-requested')
-      assert.ok(
-        JSON.stringify(contended.content).includes(
-          'Dev creates the task folder once the switch completes'
-        ),
-        'the model reads that the switch is requested and the folder is created once it completes'
-      )
-      assert.equal(value(contended).path, undefined, 'no directory is announced before the handoff')
-      assert.equal(requested.length, 1)
-      const handoff = requested[0]!
-      const targetTask = requireTask(handoff.target.taskId)
-      const targetDirectory = join(root, 'artifacts', targetTask)
-      assert.notEqual(targetTask, taskId)
-      assert.equal(existsSync(targetDirectory), false, 'a refused call creates no task directory')
-      await active.handoff(handoff, async () => 'confirmed')
-      const retried = value(await call())
-      assert.deepEqual(
-        [retried.artifacts, retried.taskId, retried.path],
-        ['ready', targetTask, targetDirectory]
-      )
-      assert.ok(statSync(targetDirectory).isDirectory())
-      await active.close()
-      await owner.close()
+        secondAttachment = await lifecycle.attach({ conversation: conversation(), cwd: checkout })
+        active = secondAttachment
+        accept = 'busy'
+        const declined = await call().then(
+          () => undefined,
+          (cause: unknown) => (cause instanceof Error ? cause.message : String(cause))
+        )
+        assert.ok(
+          declined?.startsWith('No directory was created: ') &&
+            declined.endsWith(switchNotRequested('busy')),
+          `a switch the host declines is reported as not requested, with its cause: ${declined}`
+        )
+        assert.equal(classifyError('workspace', String(declined)), 'blocked', String(declined))
+        assert.equal(requested.length, 1)
+        assert.equal(sources[0], active.effect, 'the host gets the checkout the call started from')
+        await active.handoff(requested[0]!, async () => 'cancelled').catch(() => undefined)
+        requested.length = 0
+        accept = 'requested'
+        const contended = await call()
+        assert.equal(contended.terminate, true, 'the refused call ends the turn for a handoff')
+        assert.equal(value(contended).artifacts, 'switch-requested')
+        assert.ok(
+          JSON.stringify(contended.content).includes(
+            'Dev creates the task folder once the switch completes'
+          ),
+          'the model reads that the switch is requested and the folder is created once it completes'
+        )
+        assert.equal(
+          value(contended).path,
+          undefined,
+          'no directory is announced before the handoff'
+        )
+        assert.equal(requested.length, 1)
+        const handoff = requested[0]!
+        const targetTask = requireTask(handoff.target.taskId)
+        const targetDirectory = join(root, 'artifacts', targetTask)
+        assert.notEqual(targetTask, taskId)
+        assert.equal(existsSync(targetDirectory), false, 'a refused call creates no task directory')
+        await active.handoff(handoff, async () => 'confirmed')
+        const retried = value(await call())
+        assert.deepEqual(
+          [retried.artifacts, retried.taskId, retried.path],
+          ['ready', targetTask, targetDirectory]
+        )
+        assert.ok(statSync(targetDirectory).isDirectory())
+      } finally {
+        if (secondAttachment !== undefined) await secondAttachment.close()
+        await owner.close()
+      }
     }
   )
 
   await claim(
-    'the workspace tool records a target override without full inspection, refuses to resume a workspace in use with its reason and next action, and resumes onto a retained workspace through the authority selection',
+    'the workspace tool validates action inputs, inspects status once, refuses to resume a workspace in use with its reason and next action, and resumes onto a retained workspace through the authority selection',
     async () => {
       const allocator = await lifecycle.attach({
         conversation: conversation(),
         cwd: userCheckout(),
       })
-      const child = ready(await allocator.authorize({ kind: 'delegated-write' }))
-      await allocator.close()
+      let child: ReturnType<typeof ready>
+      try {
+        child = ready(await allocator.authorize({ kind: 'delegated-write' }))
+      } finally {
+        await allocator.close()
+      }
       const allocated = { taskId: requireTask(child.taskId), managed: child }
       const { checkout } = allocated.managed
       deliverBranch(checkout)
@@ -1305,229 +1484,246 @@ try {
         cwd: repo,
         selection: { taskId: allocated.taskId, workspaceId: allocated.managed.workspaceId },
       })
-      const context = () =>
-        ({ cwd: checkout, hasUI: true }) as unknown as Parameters<ToolDefinition['execute']>[4]
-      let inspectCalls = 0
-      const tool = makeWorkspaceTool({
-        lifecycle: {
-          ...lifecycle.effect,
-          inspect: input => {
-            inspectCalls += 1
-            return lifecycle.effect.inspect(input)
+      let elsewhere: TestAttachment | undefined
+      try {
+        const context = () =>
+          ({ cwd: checkout, hasUI: true }) as unknown as Parameters<ToolDefinition['execute']>[4]
+        let inspectCalls = 0
+        const tool = makeWorkspaceTool({
+          lifecycle: {
+            ...lifecycle.effect,
+            inspect: input => {
+              inspectCalls += 1
+              return lifecycle.effect.inspect(input)
+            },
           },
-        },
-        declinedSwitch: () => undefined,
-        attachment: () => bound.effect,
-        runPromise: Effect.runPromise,
-        requestSwitch: () => {
-          throw new Error('this claim resumes nothing')
-        },
-      })
-      const call = async (input: unknown) => {
-        try {
-          const result = await tool.execute('call', input as never, undefined, undefined, context())
-          const text = result.content.map(part => (part.type === 'text' ? part.text : '')).join('')
-          return { ok: true, text, details: result.details as unknown }
-        } catch (cause) {
-          return {
-            ok: false,
-            text: cause instanceof Error ? cause.message : String(cause),
-            details: undefined,
+          declinedSwitch: () => undefined,
+          attachment: () => bound.effect,
+          runPromise: Effect.runPromise,
+          requestSwitch: () => {
+            throw new Error('this claim resumes nothing')
+          },
+        })
+        const call = async (input: unknown) => {
+          try {
+            const result = await tool.execute(
+              'call',
+              input as never,
+              undefined,
+              undefined,
+              context()
+            )
+            const text = result.content
+              .map(part => (part.type === 'text' ? part.text : ''))
+              .join('')
+            return { ok: true, text, details: result.details as unknown }
+          } catch (cause) {
+            return {
+              ok: false,
+              text: cause instanceof Error ? cause.message : String(cause),
+              details: undefined,
+            }
           }
         }
-      }
-      for (const input of [
-        { action: 'resume' },
-        { action: 'resume', taskId: allocated.taskId, path: 'report.txt' },
-        { action: 'status', taskId: allocated.taskId },
-      ]) {
-        const refused = await call(input)
-        assert.ok(!refused.ok, `the action's own input shape refuses ${JSON.stringify(input)}`)
-      }
-      const statusResult = await call({ action: 'status' })
-      assert.ok(statusResult.ok, statusResult.text)
-      assert.equal(inspectCalls, 1, 'status inspects current repository checkouts once')
-      const statusPayload = reply(statusResult.details)
-      assert.equal(statusPayload.workspaceId, allocated.managed.workspaceId)
-      assert.equal(statusPayload.taskId, allocated.taskId)
-      assert.equal(statusPayload.origin, 'managed')
-      assert.ok(Array.isArray(statusPayload.paused))
-
-      const elsewhere = await lifecycle.attach({ conversation: conversation(), cwd: repo })
-      const requested: WorkspaceHandoff[] = []
-      let declined: Exclude<SwitchRequest, 'requested'> | undefined
-      const resumeTool = makeWorkspaceTool({
-        lifecycle: lifecycle.effect,
-        declinedSwitch: () => declined,
-        attachment: () => elsewhere.effect,
-        runPromise: Effect.runPromise,
-        requestSwitch: handoff => {
-          requested.push(handoff)
-          return 'requested'
-        },
-      })
-      const resumeRefusal = async (input: JsonObject) => {
-        try {
-          await resumeTool.execute('resume', input as never, undefined, undefined, context())
-          return undefined
-        } catch (cause) {
-          return cause instanceof Error ? cause.message : String(cause)
+        for (const input of [
+          { action: 'resume' },
+          { action: 'resume', taskId: allocated.taskId, path: 'report.txt' },
+          { action: 'status', taskId: allocated.taskId },
+        ]) {
+          const refused = await call(input)
+          assert.ok(!refused.ok, `the action's own input shape refuses ${JSON.stringify(input)}`)
         }
-      }
-      const writing = ready(await bound.authorize({ kind: 'write' }))
-      assert.equal(writing.workspaceId, allocated.managed.workspaceId)
-      const occupiedInputs: JsonObject[] = [
-        { action: 'resume', taskId: allocated.taskId, workspaceId: allocated.managed.workspaceId },
-        { action: 'resume', taskId: allocated.taskId },
-      ]
-      for (const input of occupiedInputs) {
-        const occupied = await resumeRefusal(input)
-        assert.ok(
-          occupied !== undefined,
-          'a workspace in use by another conversation is not resumable'
-        )
-        assert.ok(
-          occupied.includes(`Task ${allocated.taskId} has no checkout you can resume:`) &&
-            occupied.includes(allocated.managed.workspaceId) &&
-            occupied.includes('is active: ') &&
-            occupied.includes(
-              'A session or process is using this checkout. Wait until it is no longer in use.'
-            ),
-          `the refusal carries the outcome, reason and next action the authority already knows: ${occupied}`
-        )
-      }
-      assert.equal(requested.length, 0, 'a refused resume hands nothing to the host')
+        const statusResult = await call({ action: 'status' })
+        assert.ok(statusResult.ok, statusResult.text)
+        assert.equal(inspectCalls, 1, 'status inspects current repository checkouts once')
+        const statusPayload = reply(statusResult.details)
+        assert.equal(statusPayload.workspaceId, allocated.managed.workspaceId)
+        assert.equal(statusPayload.taskId, allocated.taskId)
+        assert.equal(statusPayload.origin, 'managed')
+        assert.ok(Array.isArray(statusPayload.paused))
 
-      await bound.close()
-      const managed = only(await lifecycle.check(allocated.taskId), allocated.managed.workspaceId)
-      assert.equal(
-        verdictName(managed.completion),
-        'retained:not-integrated',
-        'an untracked file retains the delivered branch'
-      )
-      assert.equal(managed.evidence?.verdict, 'valid', managed.reasons.join(' '))
-
-      declined = 'mismatch'
-      const blocked = await resumeRefusal({ action: 'resume', taskId: allocated.taskId })
-      declined = undefined
-      assert.equal(
-        blocked,
-        switchNotRequested('mismatch'),
-        'a block the host reports after the lookup is returned before any checkout-dependent reply'
-      )
-      assert.equal(classifyError('workspace', blocked), 'blocked', 'the usage profiler reads it')
-      assert.equal(requested.length, 0, 'a blocked resume hands nothing to the host')
-      const hereTool = makeWorkspaceTool({
-        lifecycle: lifecycle.effect,
-        declinedSwitch: () => declined,
-        attachment: () => ({
-          ...elsewhere.effect,
-          binding: {
-            ...elsewhere.effect.binding,
-            workspaceId: allocated.managed.workspaceId,
-            taskId: allocated.taskId,
+        elsewhere = await lifecycle.attach({ conversation: conversation(), cwd: repo })
+        const requested: WorkspaceHandoff[] = []
+        let declined: Exclude<SwitchRequest, 'requested'> | undefined
+        const resumeTool = makeWorkspaceTool({
+          lifecycle: lifecycle.effect,
+          declinedSwitch: () => declined,
+          attachment: () => elsewhere!.effect,
+          runPromise: Effect.runPromise,
+          requestSwitch: handoff => {
+            requested.push(handoff)
+            return 'requested'
           },
-        }),
-        runPromise: Effect.runPromise,
-        requestSwitch: () => {
-          throw new Error('a conversation already in the checkout requests no switch')
-        },
-      })
-      const resumeHere = () =>
-        hereTool.execute(
+        })
+        const resumeRefusal = async (input: JsonObject) => {
+          try {
+            await resumeTool.execute('resume', input as never, undefined, undefined, context())
+            return undefined
+          } catch (cause) {
+            return cause instanceof Error ? cause.message : String(cause)
+          }
+        }
+        const writing = ready(await bound.authorize({ kind: 'write' }))
+        assert.equal(writing.workspaceId, allocated.managed.workspaceId)
+        const occupiedInputs: JsonObject[] = [
+          {
+            action: 'resume',
+            taskId: allocated.taskId,
+            workspaceId: allocated.managed.workspaceId,
+          },
+          { action: 'resume', taskId: allocated.taskId },
+        ]
+        for (const input of occupiedInputs) {
+          const occupied = await resumeRefusal(input)
+          assert.ok(
+            occupied !== undefined,
+            'a workspace in use by another conversation is not resumable'
+          )
+          assert.ok(
+            occupied.includes(`Task ${allocated.taskId} has no checkout you can resume:`) &&
+              occupied.includes(allocated.managed.workspaceId) &&
+              occupied.includes('is active: ') &&
+              occupied.includes(
+                'A session or process is using this checkout. Wait until it is no longer in use.'
+              ),
+            `the refusal carries the outcome, reason and next action the authority already knows: ${occupied}`
+          )
+        }
+        assert.equal(requested.length, 0, 'a refused resume hands nothing to the host')
+
+        await bound.close()
+        const managed = only(await lifecycle.check(allocated.taskId), allocated.managed.workspaceId)
+        assert.equal(
+          verdictName(managed.completion),
+          'retained:not-integrated',
+          'an untracked file retains the delivered branch'
+        )
+        assert.equal(managed.evidence?.verdict, 'valid', managed.reasons.join(' '))
+
+        declined = 'mismatch'
+        const blocked = await resumeRefusal({ action: 'resume', taskId: allocated.taskId })
+        declined = undefined
+        assert.equal(
+          blocked,
+          switchNotRequested('mismatch'),
+          'a block the host reports after the lookup is returned before any checkout-dependent reply'
+        )
+        assert.equal(classifyError('workspace', blocked), 'blocked', 'the usage profiler reads it')
+        assert.equal(requested.length, 0, 'a blocked resume hands nothing to the host')
+        const hereTool = makeWorkspaceTool({
+          lifecycle: lifecycle.effect,
+          declinedSwitch: () => declined,
+          attachment: () => ({
+            ...elsewhere!.effect,
+            binding: {
+              ...elsewhere!.effect.binding,
+              workspaceId: allocated.managed.workspaceId,
+              taskId: allocated.taskId,
+            },
+          }),
+          runPromise: Effect.runPromise,
+          requestSwitch: () => {
+            throw new Error('a conversation already in the checkout requests no switch')
+          },
+        })
+        const resumeHere = () =>
+          hereTool.execute(
+            'resume',
+            { action: 'resume', taskId: allocated.taskId } as never,
+            undefined,
+            undefined,
+            context()
+          )
+        assert.equal(reply((await resumeHere()).details).resumed, 'already-here')
+        declined = 'mismatch'
+        const blockedHere = await resumeHere().then(
+          () => undefined,
+          (cause: unknown) => (cause instanceof Error ? cause.message : String(cause))
+        )
+        declined = undefined
+        assert.equal(
+          blockedHere,
+          switchNotRequested('mismatch'),
+          'a block the host reports after the lookup wins over already-here'
+        )
+        const resumed = await resumeTool.execute(
           'resume',
           { action: 'resume', taskId: allocated.taskId } as never,
           undefined,
           undefined,
           context()
         )
-      assert.equal(reply((await resumeHere()).details).resumed, 'already-here')
-      declined = 'mismatch'
-      const blockedHere = await resumeHere().then(
-        () => undefined,
-        (cause: unknown) => (cause instanceof Error ? cause.message : String(cause))
-      )
-      declined = undefined
-      assert.equal(
-        blockedHere,
-        switchNotRequested('mismatch'),
-        'a block the host reports after the lookup wins over already-here'
-      )
-      const resumed = await resumeTool.execute(
-        'resume',
-        { action: 'resume', taskId: allocated.taskId } as never,
-        undefined,
-        undefined,
-        context()
-      )
-      assert.equal(resumed.terminate, true, 'a requested resume ends the tool batch')
-      assert.deepEqual(
-        requested.map(handoff => [handoff.target.workspaceId, handoff.target.taskId]),
-        [[allocated.managed.workspaceId, allocated.taskId]],
-        'the authority selected the retained workspace and handed the switch to the host'
-      )
-      await elsewhere.handoff(requested[0]!, async () => 'cancelled')
+        assert.equal(resumed.terminate, true, 'a requested resume ends the tool batch')
+        assert.deepEqual(
+          requested.map(handoff => [handoff.target.workspaceId, handoff.target.taskId]),
+          [[allocated.managed.workspaceId, allocated.taskId]],
+          'the authority selected the retained workspace and handed the switch to the host'
+        )
+        await elsewhere.handoff(requested[0]!, async () => 'cancelled')
 
-      const prefixRequested: WorkspaceHandoff[] = []
-      const prefixTool = makeWorkspaceTool({
-        lifecycle: lifecycle.effect,
-        declinedSwitch: () => undefined,
-        attachment: () => elsewhere.effect,
-        runPromise: Effect.runPromise,
-        requestSwitch: handoff => {
-          prefixRequested.push(handoff)
-          return 'requested'
-        },
-      })
-      const prefixResumed = await prefixTool.execute(
-        'resume-prefix',
-        { action: 'resume', taskId: allocated.taskId.slice(0, 8) } as never,
-        undefined,
-        undefined,
-        context()
-      )
-      assert.equal(reply(prefixResumed.details).resumed, 'requested')
-      assert.equal(prefixRequested.length, 1)
-      await elsewhere.handoff(prefixRequested[0]!, async () => 'cancelled')
-
-      writeFileSync(join(repo, 'dirty-before-isolate.txt'), 'stays behind\n')
-      try {
-        const isolateRequested: WorkspaceHandoff[] = []
-        const isolateTool = makeWorkspaceTool({
+        const prefixRequested: WorkspaceHandoff[] = []
+        const prefixTool = makeWorkspaceTool({
           lifecycle: lifecycle.effect,
           declinedSwitch: () => undefined,
-          attachment: () => elsewhere.effect,
+          attachment: () => elsewhere!.effect,
           runPromise: Effect.runPromise,
           requestSwitch: handoff => {
-            isolateRequested.push(handoff)
+            prefixRequested.push(handoff)
             return 'requested'
           },
         })
-        const isolated = await isolateTool.execute(
-          'isolate-dirty',
-          { action: 'isolate' } as never,
+        const prefixResumed = await prefixTool.execute(
+          'resume-prefix',
+          { action: 'resume', taskId: allocated.taskId.slice(0, 8) } as never,
           undefined,
           undefined,
-          { cwd: repo, hasUI: true } as unknown as Parameters<ToolDefinition['execute']>[4]
+          context()
         )
-        const isoText = isolated.content
-          .map(part => (part.type === 'text' ? part.text : ''))
-          .join('')
-        assert.ok(
-          isoText.includes('Uncommitted changes') && isoText.includes('not copied'),
-          isoText
-        )
-        assert.deepEqual(reply(isolated.details).sourceDirty, {
-          tracked: 0,
-          untracked: 1,
-          path: repo,
-        })
-        assert.equal(isolateRequested.length, 1)
-        await elsewhere.handoff(isolateRequested[0]!, async () => 'cancelled')
+        assert.equal(reply(prefixResumed.details).resumed, 'requested')
+        assert.equal(prefixRequested.length, 1)
+        await elsewhere.handoff(prefixRequested[0]!, async () => 'cancelled')
+
+        writeFileSync(join(repo, 'dirty-before-isolate.txt'), 'stays behind\n')
+        try {
+          const isolateRequested: WorkspaceHandoff[] = []
+          const isolateTool = makeWorkspaceTool({
+            lifecycle: lifecycle.effect,
+            declinedSwitch: () => undefined,
+            attachment: () => elsewhere!.effect,
+            runPromise: Effect.runPromise,
+            requestSwitch: handoff => {
+              isolateRequested.push(handoff)
+              return 'requested'
+            },
+          })
+          const isolated = await isolateTool.execute(
+            'isolate-dirty',
+            { action: 'isolate' } as never,
+            undefined,
+            undefined,
+            { cwd: repo, hasUI: true } as unknown as Parameters<ToolDefinition['execute']>[4]
+          )
+          const isoText = isolated.content
+            .map(part => (part.type === 'text' ? part.text : ''))
+            .join('')
+          assert.ok(
+            isoText.includes('Uncommitted changes') && isoText.includes('not copied'),
+            isoText
+          )
+          assert.deepEqual(reply(isolated.details).sourceDirty, {
+            tracked: 0,
+            untracked: 1,
+            path: repo,
+          })
+          assert.equal(isolateRequested.length, 1)
+          await elsewhere.handoff(isolateRequested[0]!, async () => 'cancelled')
+        } finally {
+          rmSync(join(repo, 'dirty-before-isolate.txt'), { force: true })
+        }
       } finally {
-        rmSync(join(repo, 'dirty-before-isolate.txt'), { force: true })
+        if (elsewhere !== undefined) await elsewhere.close()
+        await bound.close()
       }
-      await elsewhere.close()
     }
   )
 
@@ -1537,18 +1733,24 @@ try {
       const artifactsRepo = join(sandbox, 'artifacts-repo')
       initRepository(artifactsRepo)
       const owner = await lifecycle.attach({ conversation: conversation(), cwd: artifactsRepo })
-      const write = ready(await owner.authorize({ kind: 'write' }))
-      const taskId = requireTask(write.taskId)
-      const directory = join(root, 'artifacts', taskId)
-      assert.equal(
-        existingTaskArtifacts(root, taskId),
-        undefined,
-        'absent directories are not advertised'
-      )
-      mkdirSync(directory, { recursive: true })
-      writeFileSync(join(directory, 'handoff.md'), 'handoff\n')
-      assert.equal(existingTaskArtifacts(root, taskId), directory)
-      await owner.close()
+      let write: ReturnType<typeof ready>
+      let taskId: WorkspaceId
+      let directory: string
+      try {
+        write = ready(await owner.authorize({ kind: 'write' }))
+        taskId = requireTask(write.taskId)
+        directory = join(root, 'artifacts', taskId)
+        assert.equal(
+          existingTaskArtifacts(root, taskId),
+          undefined,
+          'absent directories are not advertised'
+        )
+        mkdirSync(directory, { recursive: true })
+        writeFileSync(join(directory, 'handoff.md'), 'handoff\n')
+        assert.equal(existingTaskArtifacts(root, taskId), directory)
+      } finally {
+        await owner.close()
+      }
       const views = reservedViews(await lifecycle.inspect({ taskId }))
       const plan = releasePlan(taskId, views, existingTaskArtifacts(root, taskId))
       assert.ok(
@@ -1578,48 +1780,65 @@ try {
       const roundTripRepo = join(sandbox, 'round-trip-repo')
       initRepository(roundTripRepo)
       const traveller = await lifecycle.attach({ conversation: conversation(), cwd: roundTripRepo })
-      const origin = ready(await traveller.authorize({ kind: 'write' }))
-      const originTask = requireTask(origin.taskId)
-      const allocator = await lifecycle.attach({ conversation: conversation(), cwd: roundTripRepo })
-      const managed = ready(await allocator.authorize({ kind: 'delegated-write' }))
-      await allocator.close()
-      const managedSelection = {
-        taskId: requireTask(managed.taskId),
-        workspaceId: managed.workspaceId,
+      try {
+        const origin = ready(await traveller.authorize({ kind: 'write' }))
+        const originTask = requireTask(origin.taskId)
+        const allocator = await lifecycle.attach({
+          conversation: conversation(),
+          cwd: roundTripRepo,
+        })
+        let managed: ReturnType<typeof ready>
+        try {
+          managed = ready(await allocator.authorize({ kind: 'delegated-write' }))
+        } finally {
+          await allocator.close()
+        }
+        const managedSelection = {
+          taskId: requireTask(managed.taskId),
+          workspaceId: managed.workspaceId,
+        }
+        await traveller.handoff(await traveller.select(managedSelection), async () => 'confirmed')
+        assert.equal(traveller.binding.workspaceId, managed.workspaceId)
+
+        assert.equal(
+          only(await lifecycle.check(originTask), origin.workspaceId).origin,
+          'pre-existing'
+        )
+        const released = await lifecycle.release(originTask)
+        assert.deepEqual(outcomes(released), [[origin.workspaceId, 'released']])
+        assert.ok(
+          (await lifecycle.inspect({ cwd: roundTripRepo }))
+            .flatMap(view => view.uses)
+            .every(use => use.id !== origin.useId),
+          'the release pruned the settled use the conversation still remembers'
+        )
+
+        const reserver = await lifecycle.attach({
+          conversation: conversation(),
+          cwd: roundTripRepo,
+        })
+        let reserved: ReturnType<typeof ready>
+        try {
+          reserved = ready(await reserver.authorize({ kind: 'write' }))
+          assert.equal(reserved.workspaceId, origin.workspaceId)
+        } finally {
+          await reserver.close()
+        }
+        await traveller.handoff(
+          await traveller.select({
+            taskId: requireTask(reserved.taskId),
+            workspaceId: reserved.workspaceId,
+          }),
+          async () => 'confirmed'
+        )
+        assert.equal(traveller.binding.workspaceId, origin.workspaceId)
+
+        await traveller.handoff(await traveller.select(managedSelection), async () => 'confirmed')
+        assert.equal(traveller.binding.workspaceId, managed.workspaceId)
+        ready(await traveller.authorize({ kind: 'write' }))
+      } finally {
+        await traveller.close()
       }
-      await traveller.handoff(await traveller.select(managedSelection), async () => 'confirmed')
-      assert.equal(traveller.binding.workspaceId, managed.workspaceId)
-
-      assert.equal(
-        only(await lifecycle.check(originTask), origin.workspaceId).origin,
-        'pre-existing'
-      )
-      const released = await lifecycle.release(originTask)
-      assert.deepEqual(outcomes(released), [[origin.workspaceId, 'released']])
-      assert.ok(
-        (await lifecycle.inspect({ cwd: roundTripRepo }))
-          .flatMap(view => view.uses)
-          .every(use => use.id !== origin.useId),
-        'the release pruned the settled use the conversation still remembers'
-      )
-
-      const reserver = await lifecycle.attach({ conversation: conversation(), cwd: roundTripRepo })
-      const reserved = ready(await reserver.authorize({ kind: 'write' }))
-      assert.equal(reserved.workspaceId, origin.workspaceId)
-      await reserver.close()
-      await traveller.handoff(
-        await traveller.select({
-          taskId: requireTask(reserved.taskId),
-          workspaceId: reserved.workspaceId,
-        }),
-        async () => 'confirmed'
-      )
-      assert.equal(traveller.binding.workspaceId, origin.workspaceId)
-
-      await traveller.handoff(await traveller.select(managedSelection), async () => 'confirmed')
-      assert.equal(traveller.binding.workspaceId, managed.workspaceId)
-      ready(await traveller.authorize({ kind: 'write' }))
-      await traveller.close()
     }
   )
 
@@ -1648,56 +1867,75 @@ try {
       )
       assert.equal(killed.signal, 'SIGKILL', killed.stderr)
       const readLifecycle = await openLifecycle({ root: readRoot })
-      const settledReader = await readLifecycle.attach({
-        conversation: conversation(),
-        cwd: readRepo,
-      })
-      const read = ready(await settledReader.authorize({ kind: 'read' }))
-      await settledReader.close()
-      const writer = await readLifecycle.attach({ conversation: conversation(), cwd: readRepo })
-      const written = ready(await writer.authorize({ kind: 'write' }))
-      await writer.close()
-      const before = await readLifecycle.inspect({ cwd: readRepo })
-      assert.equal(before[0]?.outcome, 'blocked', 'the abandoned read blocks the checkout')
-      assert.ok(
-        before[0]?.uses.some(use => use.id === read.useId),
-        'the settled read is recorded'
-      )
-      const released = await readLifecycle.release(requireTask(written.taskId))
-      assert.deepEqual(outcomes(released), [[written.workspaceId, 'released']])
-      const after = await readLifecycle.inspect({ cwd: readRepo })
-      assert.deepEqual(after[0]?.uses, [], 'no use of the released checkout remains')
-      assert.notEqual(after[0]?.outcome, 'blocked')
+      try {
+        const settledReader = await readLifecycle.attach({
+          conversation: conversation(),
+          cwd: readRepo,
+        })
+        let read: ReturnType<typeof ready>
+        try {
+          read = ready(await settledReader.authorize({ kind: 'read' }))
+        } finally {
+          await settledReader.close()
+        }
+        const writer = await readLifecycle.attach({ conversation: conversation(), cwd: readRepo })
+        let written: ReturnType<typeof ready>
+        try {
+          written = ready(await writer.authorize({ kind: 'write' }))
+        } finally {
+          await writer.close()
+        }
+        const before = await readLifecycle.inspect({ cwd: readRepo })
+        assert.equal(before[0]?.outcome, 'blocked', 'the abandoned read blocks the checkout')
+        assert.ok(
+          before[0]?.uses.some(use => use.id === read.useId),
+          'the settled read is recorded'
+        )
+        const released = await readLifecycle.release(requireTask(written.taskId))
+        assert.deepEqual(outcomes(released), [[written.workspaceId, 'released']])
+        const after = await readLifecycle.inspect({ cwd: readRepo })
+        assert.deepEqual(after[0]?.uses, [], 'no use of the released checkout remains')
+        assert.notEqual(after[0]?.outcome, 'blocked')
 
-      const sweptReader = await readLifecycle.attach({
-        conversation: conversation(),
-        cwd: readRepo,
-      })
-      const sweptRead = ready(await sweptReader.authorize({ kind: 'read' }))
-      await sweptReader.close()
-      const sweptWriter = await readLifecycle.attach({
-        conversation: conversation(),
-        cwd: readRepo,
-      })
-      const sweptWrite = ready(await sweptWriter.authorize({ kind: 'write' }))
-      await sweptWriter.close()
-      const receipt = await readLifecycle.sweep({
-        moment: 'quit',
-        anchorWorkspaceId: sweptWrite.workspaceId,
-        delegatedCwds: [],
-        occupiedPaths: [],
-      })
-      assert.ok(
-        receipt.rows.some(row => row.kind === 'workspace' && row.outcome === 'released'),
-        JSON.stringify(receipt.rows)
-      )
-      assert.ok(
-        (await readLifecycle.inspect({ cwd: readRepo }))
-          .flatMap(view => view.uses)
-          .every(use => use.id !== sweptRead.useId),
-        'the sweep release prunes the settled read recorded before the reservation'
-      )
-      await readLifecycle.close()
+        const sweptReader = await readLifecycle.attach({
+          conversation: conversation(),
+          cwd: readRepo,
+        })
+        let sweptRead: ReturnType<typeof ready>
+        try {
+          sweptRead = ready(await sweptReader.authorize({ kind: 'read' }))
+        } finally {
+          await sweptReader.close()
+        }
+        const sweptWriter = await readLifecycle.attach({
+          conversation: conversation(),
+          cwd: readRepo,
+        })
+        let sweptWrite: ReturnType<typeof ready>
+        try {
+          sweptWrite = ready(await sweptWriter.authorize({ kind: 'write' }))
+        } finally {
+          await sweptWriter.close()
+        }
+        const receipt = await readLifecycle.sweep({
+          moment: 'quit',
+          anchorWorkspaceId: sweptWrite.workspaceId,
+          delegatedCwds: [],
+          occupiedPaths: [],
+        })
+        assert.ok(
+          receipt.rows.some(row => row.kind === 'workspace' && row.outcome === 'released'),
+          JSON.stringify(receipt.rows)
+        )
+        assert.ok(
+          (await readLifecycle.inspect({ cwd: readRepo }))
+            .flatMap(view => view.uses)
+            .every(use => use.id !== sweptRead.useId),
+          'the sweep release prunes the settled read recorded before the reservation'
+        )
+      } finally {
+        await readLifecycle.close()
+      }
     }
   )
 
@@ -1710,23 +1948,29 @@ try {
       initRepository(emptiedRepo)
       git(['worktree', 'add', '--quiet', '-b', 'emptied-parent', linked, 'main'], emptiedRepo)
       const emptied = await openLifecycle({ root: emptiedRoot })
-      const managedFrom = async (cwd: string) => {
-        const owner = await emptied.attach({ conversation: conversation(), cwd })
-        const taskId = requireTask(ready(await owner.authorize({ kind: 'write' })).taskId)
-        const managed = ready(await owner.authorize({ kind: 'delegated-write' }))
-        await owner.close()
-        return { taskId, worktree: managed }
+      try {
+        const managedFrom = async (cwd: string) => {
+          const owner = await emptied.attach({ conversation: conversation(), cwd })
+          try {
+            const taskId = requireTask(ready(await owner.authorize({ kind: 'write' })).taskId)
+            const managed = ready(await owner.authorize({ kind: 'delegated-write' }))
+            return { taskId, worktree: managed }
+          } finally {
+            await owner.close()
+          }
+        }
+        const deleted = await managedFrom(emptiedRepo)
+        writeFileSync(join(deleted.worktree.checkout, 'pending.txt'), 'keeps it from the sweep\n')
+        const other = await managedFrom(linked)
+        rmSync(deleted.worktree.checkout, { recursive: true, force: true })
+        const otherReleased = await emptied.release(other.taskId)
+        assert.equal(resultOf(otherReleased, other.worktree.workspaceId).outcome, 'removed')
+        assert.ok(!existsSync(dirname(deleted.worktree.checkout)), 'the emptied directory is gone')
+        const released = await emptied.release(deleted.taskId)
+        assert.equal(resultOf(released, deleted.worktree.workspaceId).outcome, 'removed')
+      } finally {
+        await emptied.close()
       }
-      const deleted = await managedFrom(emptiedRepo)
-      writeFileSync(join(deleted.worktree.checkout, 'pending.txt'), 'keeps it from the sweep\n')
-      const other = await managedFrom(linked)
-      rmSync(deleted.worktree.checkout, { recursive: true, force: true })
-      const otherReleased = await emptied.release(other.taskId)
-      assert.equal(resultOf(otherReleased, other.worktree.workspaceId).outcome, 'removed')
-      assert.ok(!existsSync(dirname(deleted.worktree.checkout)), 'the emptied directory is gone')
-      const released = await emptied.release(deleted.taskId)
-      assert.equal(resultOf(released, deleted.worktree.workspaceId).outcome, 'removed')
-      await emptied.close()
     }
   )
 
@@ -1755,64 +1999,80 @@ try {
       )
       assert.equal(killed.signal, 'SIGKILL', killed.stderr)
       const unreserved = await openLifecycle({ root: unreservedRoot })
-      const settledReader = await unreserved.attach({
-        conversation: conversation(),
-        cwd: unreservedRepo,
-      })
-      ready(await settledReader.authorize({ kind: 'read' }))
-      await settledReader.close()
-      const liveReader = await unreserved.attach({
-        conversation: conversation(),
-        cwd: unreservedRepo,
-      })
-      const live = ready(await liveReader.authorize({ kind: 'read' }))
-      const [before] = await unreserved.inspect({ cwd: unreservedRepo })
-      assert.equal(before?.outcome, 'blocked', 'the abandoned read blocks the checkout')
-      assert.equal(before.taskId, undefined, 'no task reserves the checkout')
-      assert.equal(before.uses.length, 4, 'the killed read and its launched run stay recorded')
+      try {
+        const settledReader = await unreserved.attach({
+          conversation: conversation(),
+          cwd: unreservedRepo,
+        })
+        try {
+          ready(await settledReader.authorize({ kind: 'read' }))
+        } finally {
+          await settledReader.close()
+        }
+        const liveReader = await unreserved.attach({
+          conversation: conversation(),
+          cwd: unreservedRepo,
+        })
+        let live: ReturnType<typeof ready>
+        try {
+          live = ready(await liveReader.authorize({ kind: 'read' }))
+          const [before] = await unreserved.inspect({ cwd: unreservedRepo })
+          assert.equal(before?.outcome, 'blocked', 'the abandoned read blocks the checkout')
+          assert.equal(before.taskId, undefined, 'no task reserves the checkout')
+          assert.equal(before.uses.length, 4, 'the killed read and its launched run stay recorded')
 
-      const receipt = await unreserved.sweep({
-        moment: 'quit',
-        anchorWorkspaceId: live.workspaceId,
-        delegatedCwds: [],
-        occupiedPaths: [],
-      })
-      assert.deepEqual(receipt.rows, [], 'ended-use GC adds no noise to the quit receipt')
-      const [after] = await unreserved.inspect({ cwd: unreservedRepo })
-      assert.deepEqual(
-        after?.uses.map(use => use.id),
-        [live.useId],
-        'only the running session keeps its use'
-      )
-      assert.equal(after.outcome, 'active')
-
-      await liveReader.close()
-      const writer = await unreserved.attach({ conversation: conversation(), cwd: unreservedRepo })
-      const written = ready(await writer.authorize({ kind: 'write' }))
-      writeFileSync(join(unreservedRepo, 'uncommitted.txt'), 'keep me\n')
-      await writer.close()
-      await unreserved.sweep({
-        moment: 'quit',
-        anchorWorkspaceId: live.workspaceId,
-        delegatedCwds: [],
-        occupiedPaths: [],
-      })
-      const [reservedView] = await unreserved.inspect({ taskId: requireTask(written.taskId) })
-      assert.equal(
-        reservedView?.reservationId,
-        written.reservationId,
-        'the dirty reservation stays'
-      )
-      assert.ok(
-        reservedView.uses.some(use => use.id === written.useId),
-        'reserved checkout uses stay untouched'
-      )
-      assert.equal(
-        readFileSync(join(unreservedRepo, 'uncommitted.txt'), 'utf8'),
-        'keep me\n',
-        'uncommitted files stay untouched'
-      )
-      await unreserved.close()
+          const receipt = await unreserved.sweep({
+            moment: 'quit',
+            anchorWorkspaceId: live.workspaceId,
+            delegatedCwds: [],
+            occupiedPaths: [],
+          })
+          assert.deepEqual(receipt.rows, [], 'ended-use GC adds no noise to the quit receipt')
+          const [after] = await unreserved.inspect({ cwd: unreservedRepo })
+          assert.deepEqual(
+            after?.uses.map(use => use.id),
+            [live.useId],
+            'only the running session keeps its use'
+          )
+          assert.equal(after.outcome, 'active')
+        } finally {
+          await liveReader.close()
+        }
+        const writer = await unreserved.attach({
+          conversation: conversation(),
+          cwd: unreservedRepo,
+        })
+        let written: ReturnType<typeof ready>
+        try {
+          written = ready(await writer.authorize({ kind: 'write' }))
+          writeFileSync(join(unreservedRepo, 'uncommitted.txt'), 'keep me\n')
+        } finally {
+          await writer.close()
+        }
+        await unreserved.sweep({
+          moment: 'quit',
+          anchorWorkspaceId: live.workspaceId,
+          delegatedCwds: [],
+          occupiedPaths: [],
+        })
+        const [reservedView] = await unreserved.inspect({ taskId: requireTask(written.taskId) })
+        assert.equal(
+          reservedView?.reservationId,
+          written.reservationId,
+          'the dirty reservation stays'
+        )
+        assert.ok(
+          reservedView.uses.some(use => use.id === written.useId),
+          'reserved checkout uses stay untouched'
+        )
+        assert.equal(
+          readFileSync(join(unreservedRepo, 'uncommitted.txt'), 'utf8'),
+          'keep me\n',
+          'uncommitted files stay untouched'
+        )
+      } finally {
+        await unreserved.close()
+      }
     }
   )
 
@@ -1825,64 +2085,587 @@ try {
       initRepository(missingRepo)
       git(['worktree', 'add', '--quiet', '--detach', linked, 'HEAD'], missingRepo)
       const missing = await openLifecycle({ root: missingRoot })
-      const anchor = await missing.attach({ conversation: conversation(), cwd: missingRepo })
-      const anchorId = anchor.binding.workspaceId
-      const visitor = await missing.attach({ conversation: conversation(), cwd: linked })
-      const read = ready(await visitor.authorize({ kind: 'read' }))
-      rmSync(linked, { recursive: true, force: true })
-      git(['worktree', 'prune'], missingRepo)
-      assert.throws(() => gitResult(linked, ['status']), /Directory does not exist/)
+      try {
+        const anchor = await missing.attach({ conversation: conversation(), cwd: missingRepo })
+        let anchorId: WorkspaceId
+        let read: ReturnType<typeof ready>
+        try {
+          anchorId = anchor.binding.workspaceId
+          const visitor = await missing.attach({ conversation: conversation(), cwd: linked })
+          try {
+            read = ready(await visitor.authorize({ kind: 'read' }))
+            rmSync(linked, { recursive: true, force: true })
+            git(['worktree', 'prune'], missingRepo)
+            assert.throws(() => gitResult(linked, ['status']), /Directory does not exist/)
 
-      const guarded = await missing.sweep({
-        moment: 'quit',
-        anchorWorkspaceId: anchorId,
-        delegatedCwds: [],
-        occupiedPaths: [],
-      })
-      assert.deepEqual(guarded.rows, [])
-      assert.ok(
-        (await missing.inspect({ cwd: missingRepo })).some(
-          entry => entry.workspaceId === read.workspaceId
-        ),
-        'a missing checkout with a live conversation binding is not forgotten during sweep'
-      )
+            const guarded = await missing.sweep({
+              moment: 'quit',
+              anchorWorkspaceId: anchorId,
+              delegatedCwds: [],
+              occupiedPaths: [],
+            })
+            assert.deepEqual(guarded.rows, [])
+            assert.ok(
+              (await missing.inspect({ cwd: missingRepo })).some(
+                entry => entry.workspaceId === read.workspaceId
+              ),
+              'a missing checkout with a live conversation binding is not forgotten during sweep'
+            )
+          } finally {
+            await visitor.close()
+          }
+          const listed = await missing.inspect({ cwd: missingRepo })
+          const view = listed.find(entry => entry.workspaceId === read.workspaceId)
+          assert.equal(view?.outcome, 'review-required')
+          assert.equal(view.directoryMissing, true)
+          assert.equal(view.reason, 'The checkout directory no longer exists.')
+          assert.equal(
+            terminalNextText(view.nextAction),
+            'Quit dev in this repository to forget the missing checkout.'
+          )
+        } finally {
+          await anchor.close()
+        }
+        const receipt = await missing.sweep({
+          moment: 'quit',
+          anchorWorkspaceId: anchorId,
+          delegatedCwds: [],
+          occupiedPaths: [],
+        })
+        assert.deepEqual(receipt.rows, [])
+        assert.ok(
+          (await missing.inspect({ cwd: missingRepo })).every(
+            entry => entry.workspaceId !== read.workspaceId
+          ),
+          'the forgotten checkout is no longer listed'
+        )
 
-      await visitor.close()
-      const listed = await missing.inspect({ cwd: missingRepo })
-      const view = listed.find(entry => entry.workspaceId === read.workspaceId)
-      assert.equal(view?.outcome, 'review-required')
-      assert.equal(view.directoryMissing, true)
-      assert.equal(view.reason, 'The checkout directory no longer exists.')
-      assert.equal(
-        terminalNextText(view.nextAction),
-        'Quit dev in this repository to forget the missing checkout.'
-      )
-
-      await anchor.close()
-      const receipt = await missing.sweep({
-        moment: 'quit',
-        anchorWorkspaceId: anchorId,
-        delegatedCwds: [],
-        occupiedPaths: [],
-      })
-      assert.deepEqual(receipt.rows, [])
-      assert.ok(
-        (await missing.inspect({ cwd: missingRepo })).every(
-          entry => entry.workspaceId !== read.workspaceId
-        ),
-        'the forgotten checkout is no longer listed'
-      )
-
-      git(['worktree', 'add', '--quiet', '--detach', linked, 'HEAD'], missingRepo)
-      const returning = await missing.attach({ conversation: conversation(), cwd: linked })
-      const again = ready(await returning.authorize({ kind: 'read' }))
-      await returning.close()
-      assert.notEqual(again.workspaceId, read.workspaceId, 'the recreated path registers afresh')
-      await missing.close()
+        git(['worktree', 'add', '--quiet', '--detach', linked, 'HEAD'], missingRepo)
+        const returning = await missing.attach({ conversation: conversation(), cwd: linked })
+        let again: ReturnType<typeof ready>
+        try {
+          again = ready(await returning.authorize({ kind: 'read' }))
+        } finally {
+          await returning.close()
+        }
+        assert.notEqual(again.workspaceId, read.workspaceId, 'the recreated path registers afresh')
+      } finally {
+        await missing.close()
+      }
     }
   )
 
-  await lifecycle.close()
+  await claim(
+    'check and quit sweep retain identity-unverifiable worktrees, unknown uses, merge conflicts as evidence-blocked, and unreadable pre-existing checkouts without deleting anything',
+    async () => {
+      const assessRoot = join(sandbox, 'assessment-blockers-authority')
+      const assessRepo = join(sandbox, 'assessment-blockers-repo')
+      initRepository(assessRepo)
+      const assessLc = await openLifecycle({ root: assessRoot })
+      try {
+        const identityTask = await allocateManaged(assessLc, userCheckout(assessRepo))
+        rmSync(identityTask.managed.checkout, { recursive: true, force: true })
+        mkdirSync(identityTask.managed.checkout, { recursive: true })
+        writeFileSync(join(identityTask.managed.checkout, 'foreign.txt'), 'not a git worktree\n')
+        const identityCheck = only(
+          await assessLc.check(identityTask.taskId),
+          identityTask.managed.workspaceId
+        )
+        assert.equal(verdictName(identityCheck.completion), 'retained:identity-unverifiable')
+        const identitySweep = await assessLc.sweep({
+          moment: 'quit',
+          anchorWorkspaceId: identityTask.repoWorkspaceId,
+          delegatedCwds: [],
+          occupiedPaths: [],
+        })
+        const identityRow = identitySweep.rows.find(
+          row => row.kind === 'workspace' && row.workspaceId === identityTask.managed.workspaceId
+        )
+        assert.ok(identityRow?.kind === 'workspace')
+        assert.deepEqual(
+          [identityRow.outcome, verdictName(identityRow.verdict)],
+          ['retained', 'retained:identity-unverifiable']
+        )
+        assert.equal(
+          readFileSync(join(identityTask.managed.checkout, 'foreign.txt'), 'utf8'),
+          'not a git worktree\n'
+        )
+        await assessLc.release(identityTask.taskId)
+
+        const unknownOwner = await assessLc.attach({
+          conversation: conversation(),
+          cwd: userCheckout(assessRepo),
+        })
+        let unknownAnchor: ReturnType<typeof ready>
+        let unknownManaged: ReturnType<typeof ready>
+        try {
+          unknownAnchor = ready(await unknownOwner.authorize({ kind: 'write' }))
+          const execution = {
+            sessionId: 'unknown-use',
+            taskKey: newId(),
+            attemptId: newId(),
+            generation: '1',
+          }
+          unknownManaged = ready(
+            await unknownOwner.authorize({ kind: 'delegated-write', execution })
+          )
+          await unknownOwner.reportExecution(unknownManaged, {
+            kind: 'launch-intent',
+            execution,
+          })
+          await unknownOwner.reportExecution(unknownManaged, {
+            kind: 'unknown',
+            reason: 'process tracking lost',
+          })
+        } finally {
+          await unknownOwner.close()
+        }
+        const unknownTaskId = requireTask(unknownManaged.taskId)
+        const unknownCheck = only(await assessLc.check(unknownTaskId), unknownManaged.workspaceId)
+        assert.equal(verdictName(unknownCheck.completion), 'retained:use-unknown')
+        const unknownSweep = await assessLc.sweep({
+          moment: 'quit',
+          anchorWorkspaceId: unknownAnchor.workspaceId,
+          delegatedCwds: [],
+          occupiedPaths: [],
+        })
+        const unknownRow = unknownSweep.rows.find(
+          row => row.kind === 'workspace' && row.workspaceId === unknownManaged.workspaceId
+        )
+        assert.ok(unknownRow?.kind === 'workspace')
+        assert.deepEqual(
+          [unknownRow.outcome, verdictName(unknownRow.verdict)],
+          ['retained', 'retained:use-unknown']
+        )
+        assert.ok(existsSync(unknownManaged.checkout))
+        await assessLc.release(unknownTaskId)
+
+        const conflictTask = await allocateManaged(assessLc, userCheckout(assessRepo))
+        git(['switch', '--quiet', '-c', 'conflict-left'], conflictTask.managed.checkout)
+        writeFileSync(join(conflictTask.managed.checkout, 'tracked.txt'), 'left side\n')
+        git(['add', 'tracked.txt'], conflictTask.managed.checkout)
+        git(['commit', '--quiet', '-m', 'left'], conflictTask.managed.checkout)
+        git(['switch', '--quiet', '-c', 'conflict-right', 'main'], conflictTask.managed.checkout)
+        writeFileSync(join(conflictTask.managed.checkout, 'tracked.txt'), 'right side\n')
+        git(['add', 'tracked.txt'], conflictTask.managed.checkout)
+        git(['commit', '--quiet', '-m', 'right'], conflictTask.managed.checkout)
+        const mergeResult = spawnSync('git', ['merge', 'conflict-left'], {
+          cwd: conflictTask.managed.checkout,
+          encoding: 'utf8',
+        })
+        assert.notEqual(mergeResult.status, 0, 'conflicting merge must stop with unmerged paths')
+        const conflictCheck = only(
+          await assessLc.check(conflictTask.taskId),
+          conflictTask.managed.workspaceId
+        )
+        assert.equal(conflictCheck.evidence?.verdict, 'invalid')
+        assert.equal(verdictName(conflictCheck.completion), 'retained:evidence-blocked')
+        assert.ok(
+          conflictCheck.evidence?.reasons.some(reason =>
+            reason.includes('Unresolved conflict: tracked.txt')
+          ),
+          JSON.stringify(conflictCheck.evidence?.reasons)
+        )
+        const conflictSweep = await assessLc.sweep({
+          moment: 'quit',
+          anchorWorkspaceId: conflictTask.repoWorkspaceId,
+          delegatedCwds: [],
+          occupiedPaths: [],
+        })
+        const conflictRow = conflictSweep.rows.find(
+          row => row.kind === 'workspace' && row.workspaceId === conflictTask.managed.workspaceId
+        )
+        assert.ok(conflictRow?.kind === 'workspace')
+        assert.deepEqual(
+          [conflictRow.outcome, verdictName(conflictRow.verdict)],
+          ['retained', 'retained:evidence-blocked']
+        )
+        assert.ok(existsSync(conflictTask.managed.checkout))
+        await assessLc.release(conflictTask.taskId)
+
+        const unreadableRepo = join(sandbox, 'unreadable-preexisting-repo')
+        initRepository(unreadableRepo)
+        const unreadableOwner = await assessLc.attach({
+          conversation: conversation(),
+          cwd: unreadableRepo,
+        })
+        let unreadableWrite: ReturnType<typeof ready>
+        try {
+          unreadableWrite = ready(await unreadableOwner.authorize({ kind: 'write' }))
+        } finally {
+          await unreadableOwner.close()
+        }
+        const unreadableTaskId = requireTask(unreadableWrite.taskId)
+        const indexPath = join(unreadableRepo, '.git', 'index')
+        const indexMode = statSync(indexPath).mode
+        chmodSync(indexPath, 0o000)
+        try {
+          const [unreadableCheck] = await assessLc.check(unreadableTaskId)
+          assert.ok(unreadableCheck !== undefined)
+          assert.equal(verdictName(unreadableCheck.completion), 'retained:residue-unreadable')
+          const unreadableSweep = await assessLc.sweep({
+            moment: 'quit',
+            anchorWorkspaceId: unreadableWrite.workspaceId,
+            delegatedCwds: [],
+            occupiedPaths: [],
+          })
+          const unreadableRow = unreadableSweep.rows.find(
+            row => row.kind === 'workspace' && row.workspaceId === unreadableWrite.workspaceId
+          )
+          assert.ok(unreadableRow?.kind === 'workspace')
+          assert.deepEqual(
+            [unreadableRow.outcome, verdictName(unreadableRow.verdict)],
+            ['retained', 'retained:residue-unreadable']
+          )
+          assert.equal(readFileSync(join(unreadableRepo, 'tracked.txt'), 'utf8'), 'tracked\n')
+        } finally {
+          chmodSync(indexPath, indexMode)
+        }
+        await assessLc.release(unreadableTaskId)
+      } finally {
+        await assessLc.close()
+      }
+    }
+  )
+
+  await claim(
+    'retentionFacts retains conversations for open allocations, open releases, and active unreserved uses, releases them once settled, and conversationInUse fails closed on unsafe locks',
+    async () => {
+      const retentionRoot = join(sandbox, 'retention-facts-authority')
+      const retentionRepo = join(sandbox, 'retention-facts-repo')
+      initRepository(retentionRepo)
+      const retentionLc = await openLifecycle({ root: retentionRoot })
+      const authority = new WorkspaceAuthority(retentionRoot)
+      try {
+        const reservedConv = conversation()
+        const reservedOwner = await retentionLc.attach({
+          conversation: reservedConv,
+          cwd: retentionRepo,
+        })
+        let reservedWrite: ReturnType<typeof ready>
+        let reservedManaged: ReturnType<typeof ready>
+        try {
+          reservedWrite = ready(await reservedOwner.authorize({ kind: 'write' }))
+          reservedManaged = ready(await reservedOwner.authorize({ kind: 'delegated-write' }))
+        } finally {
+          await reservedOwner.close()
+        }
+        const reservedIdentity = conversationRecord(reservedConv)
+        assert.equal(retentionFacts(authority).retains(reservedIdentity), true)
+        assert.equal(
+          withDisposableConversation(authority, reservedConv, () => 'disposed'),
+          undefined
+        )
+
+        const allocOnlyConv = conversation()
+        const allocOnlyIdentity = conversationRecord(allocOnlyConv)
+        const allocOp: AllocationOperationRecord = {
+          id: newId(),
+          kind: 'allocation',
+          phase: 'started',
+          reason: 'delegated-writer',
+          repositoryId: reservedWrite.repositoryId,
+          workspaceId: newId(),
+          taskId: newId(),
+          reservationId: newId(),
+          sourceRepositoryId: reservedWrite.repositoryId,
+          sourceWorkspaceId: reservedWrite.workspaceId,
+          sourcePath: retentionRepo,
+          targetPath: join(retentionRoot, 'worktrees', reservedWrite.repositoryId, newId()),
+          conversationKey: allocOnlyIdentity.key,
+          expectedBindingRevision: 0,
+          createdAt: Date.now(),
+        }
+        inDb(authority, reservedWrite.repositoryId, db => {
+          putOperation(db, allocOp)
+        })
+        assert.equal(
+          retentionFacts(authority).retains(allocOnlyIdentity),
+          true,
+          'open allocation retains conversation by key even with no binding or reservation'
+        )
+        assert.equal(
+          withDisposableConversation(authority, allocOnlyConv, () => 'disposed'),
+          undefined
+        )
+        inDb(authority, reservedWrite.repositoryId, db => {
+          db.prepare('DELETE FROM operations WHERE id = ?').run(allocOp.id)
+        })
+        assert.equal(retentionFacts(authority).retains(allocOnlyIdentity), false)
+        assert.equal(
+          withDisposableConversation(authority, allocOnlyConv, () => 'disposed'),
+          'disposed'
+        )
+
+        git(
+          ['worktree', 'lock', '--reason', 'hold release open', reservedManaged.checkout],
+          retentionRepo
+        )
+        try {
+          const partial = await retentionLc.release(requireTask(reservedWrite.taskId))
+          assert.equal(resultOf(partial, reservedManaged.workspaceId).outcome, 'failed')
+          assert.equal(resultOf(partial, reservedWrite.workspaceId).outcome, 'released')
+        } finally {
+          git(['worktree', 'unlock', reservedManaged.checkout], retentionRepo)
+        }
+        assert.equal(
+          retentionFacts(authority).retains(reservedIdentity),
+          true,
+          'open release-review operation retains bound conversation'
+        )
+        const savedReservation = inDb(authority, reservedWrite.repositoryId, db => {
+          const row = db
+            .prepare(
+              'SELECT id,repository_id,workspace_id,task_id,acquisition_id,revision,payload FROM reservations WHERE workspace_id = ?'
+            )
+            .get(reservedManaged.workspaceId) as {
+            readonly id: string
+            readonly repository_id: string
+            readonly workspace_id: string
+            readonly task_id: string
+            readonly acquisition_id: string | null
+            readonly revision: number
+            readonly payload: string
+          }
+          db.prepare('DELETE FROM reservations WHERE workspace_id = ?').run(
+            reservedManaged.workspaceId
+          )
+          return row
+        })
+        try {
+          assert.equal(
+            retentionFacts(authority).retains(reservedIdentity),
+            true,
+            'open release-review operation alone retains bound conversation even without a reservation row'
+          )
+          assert.equal(
+            withDisposableConversation(authority, reservedConv, () => 'disposed'),
+            undefined
+          )
+        } finally {
+          inDb(authority, reservedWrite.repositoryId, db => {
+            db.prepare(
+              'INSERT INTO reservations(id,repository_id,workspace_id,task_id,acquisition_id,revision,payload) VALUES(?,?,?,?,?,?,?)'
+            ).run(
+              savedReservation.id,
+              savedReservation.repository_id,
+              savedReservation.workspace_id,
+              savedReservation.task_id,
+              savedReservation.acquisition_id,
+              savedReservation.revision,
+              savedReservation.payload
+            )
+          })
+        }
+        const settled = await retentionLc.release(requireTask(reservedWrite.taskId))
+        assert.equal(resultOf(settled, reservedManaged.workspaceId).outcome, 'removed')
+        assert.equal(
+          retentionFacts(authority).retains(reservedIdentity),
+          false,
+          'confirmed release stops retaining the conversation'
+        )
+        assert.equal(
+          withDisposableConversation(authority, reservedConv, () => 'disposed'),
+          'disposed'
+        )
+
+        const unreservedConv = conversation()
+        const unreservedIdentity = conversationRecord(unreservedConv)
+        const reader = await retentionLc.attach({
+          conversation: unreservedConv,
+          cwd: retentionRepo,
+        })
+        try {
+          const execution = {
+            sessionId: 'retention-unknown',
+            taskKey: newId(),
+            attemptId: newId(),
+            generation: '1',
+          }
+          const readGrant = ready(await reader.authorize({ kind: 'read', execution }))
+          await reader.reportExecution(readGrant, { kind: 'launch-intent', execution })
+          await reader.reportExecution(readGrant, { kind: 'unknown', reason: 'lost track' })
+        } finally {
+          await reader.close()
+        }
+        assert.equal(
+          retentionFacts(authority).retains(unreservedIdentity),
+          true,
+          'active non-quiescent use on an unreserved checkout retains bound conversation'
+        )
+        assert.equal(
+          withDisposableConversation(authority, unreservedConv, () => 'disposed'),
+          undefined
+        )
+
+        const probeConv = conversation()
+        const probeIdentity = conversationRecord(probeConv)
+        assert.equal(conversationInUse(authority, probeIdentity), false)
+        const heldFile = acquireConversationFileGate(
+          authority.paths,
+          probeIdentity.conversation.sessionFile,
+          false,
+          true
+        )
+        try {
+          assert.equal(conversationInUse(authority, probeIdentity), true)
+        } finally {
+          heldFile()
+        }
+        assert.equal(conversationInUse(authority, probeIdentity), false)
+
+        const unsafeConv = conversation()
+        const unsafeIdentity = conversationRecord(unsafeConv)
+        const heldTarget = acquireConversationGate(authority.paths, unsafeIdentity.identity, 0)
+        heldTarget()
+        const convLockFile = join(
+          authority.paths.gates,
+          'conversations',
+          hash(unsafeIdentity.identity),
+          'conversation.lock'
+        )
+        const outsideTarget = join(sandbox, 'unsafe-lock-target')
+        writeFileSync(outsideTarget, 'target\n')
+        rmSync(convLockFile)
+        symlinkSync(outsideTarget, convLockFile)
+        try {
+          assert.equal(
+            conversationInUse(authority, unsafeIdentity),
+            true,
+            'conversationInUse fails closed when a lock file is unsafe'
+          )
+        } finally {
+          rmSync(convLockFile)
+        }
+      } finally {
+        authority.close()
+        await retentionLc.close()
+      }
+    }
+  )
+
+  await claim(
+    'withBatchedDisposableConversations skips busy peers without leaking partial locks and revalidates retention under lock against concurrent updates',
+    async () => {
+      const batchRoot = join(sandbox, 'retention-batch-authority')
+      const batchRepo = join(sandbox, 'retention-batch-repo')
+      initRepository(batchRepo)
+      const batchLc = await openLifecycle({ root: batchRoot })
+      const authority = new WorkspaceAuthority(batchRoot)
+      try {
+        const seedOwner = await batchLc.attach({ conversation: conversation(), cwd: batchRepo })
+        let seedWrite: ReturnType<typeof ready>
+        try {
+          seedWrite = ready(await seedOwner.authorize({ kind: 'write' }))
+        } finally {
+          await seedOwner.close()
+        }
+        await batchLc.release(requireTask(seedWrite.taskId))
+
+        const sharedDataHome = join(sandbox, 'batch-shared-data-home')
+        mkdirSync(sharedDataHome, { recursive: true })
+        const makeCandidate = (name: string) => {
+          const sessionFile = join(sharedDataHome, `${name}.jsonl`)
+          writeFileSync(sessionFile, '{}\n', { mode: 0o600 })
+          const conv = { sessionId: name, sessionFile, dataHome: sharedDataHome }
+          return { name, conv, identity: conversationRecord(conv) }
+        }
+        const busyFile = makeCandidate('busy-file')
+        const busyConv = makeCandidate('busy-conv')
+        const freePeer = makeCandidate('free-peer')
+
+        const releaseFileLock = acquireConversationFileGate(
+          authority.paths,
+          busyFile.identity.conversation.sessionFile,
+          false,
+          true
+        )
+        const releaseConvLock = acquireConversationGate(
+          authority.paths,
+          busyConv.identity.identity,
+          0
+        )
+        const admittedBusy: string[] = []
+        try {
+          withBatchedDisposableConversations(authority, sharedDataHome, disposeIdentities => {
+            disposeIdentities([busyFile, busyConv, freePeer], disposable => {
+              admittedBusy.push(...disposable.map(item => item.name))
+            })
+          })
+        } finally {
+          releaseConvLock()
+          releaseFileLock()
+        }
+        assert.deepEqual(admittedBusy, ['free-peer'])
+        assert.equal(
+          conversationFileHeld(authority.paths, busyConv.identity.conversation.sessionFile),
+          false,
+          'partial file gate for busy-conv was released when conversation gate acquisition failed'
+        )
+
+        const raced = makeCandidate('raced-under-lock')
+        const safe = makeCandidate('safe-peer')
+        const addon = native() as { flockAcquire: DevNative['flockAcquire'] }
+        const origAcquire = addon.flockAcquire
+        let injectedRetention = false
+        const racedOpId = newId()
+        addon.flockAcquire = (path, shared, waitMs, create) => {
+          const result = origAcquire(path, shared, waitMs, create)
+          if (
+            !injectedRetention &&
+            result.ok &&
+            path.endsWith('conversation.lock') &&
+            path.includes(join(authority.paths.gates, 'conversations'))
+          ) {
+            injectedRetention = true
+            inDb(authority, seedWrite.repositoryId, db => {
+              putOperation(db, {
+                id: racedOpId,
+                kind: 'allocation',
+                phase: 'started',
+                reason: 'delegated-writer',
+                repositoryId: seedWrite.repositoryId,
+                workspaceId: newId(),
+                taskId: newId(),
+                reservationId: newId(),
+                sourceRepositoryId: seedWrite.repositoryId,
+                sourceWorkspaceId: seedWrite.workspaceId,
+                sourcePath: batchRepo,
+                targetPath: join(batchRoot, 'worktrees', seedWrite.repositoryId, newId()),
+                conversationKey: raced.identity.key,
+                expectedBindingRevision: 0,
+                createdAt: Date.now(),
+              })
+            })
+          }
+          return result
+        }
+        const admittedRaced: string[] = []
+        try {
+          withBatchedDisposableConversations(authority, sharedDataHome, disposeIdentities => {
+            disposeIdentities([raced, safe], disposable => {
+              admittedRaced.push(...disposable.map(item => item.name))
+            })
+          })
+        } finally {
+          addon.flockAcquire = origAcquire
+          inDb(authority, seedWrite.repositoryId, db => {
+            db.prepare('DELETE FROM operations WHERE id = ?').run(racedOpId)
+          })
+        }
+        assert.equal(injectedRetention, true, 'under-lock TOCTOU retention injection fired')
+        assert.deepEqual(
+          admittedRaced,
+          ['safe-peer'],
+          'under-lock retention revalidation filtered out the concurrently retained candidate'
+        )
+      } finally {
+        authority.close()
+        await batchLc.close()
+      }
+    }
+  )
+
   process.stdout.write(
     `${JSON.stringify(
       {
@@ -1890,7 +2673,7 @@ try {
         checks: passed,
         authorityRoot: root,
         limits: [
-          'GitHub facts come from a fake reader with the shapes the gh-backed reader normalizes; a real read-back of a public merged pull request was observed once by hand, not here.',
+          'Integration is proven locally against local and remote-tracking Git refs without network calls.',
           'Worker crashes are process-local thread exits, not power loss.',
         ],
       },
@@ -1899,5 +2682,6 @@ try {
     )}\n`
   )
 } finally {
+  if (topLifecycle !== undefined) await topLifecycle.close()
   rmSync(sandbox, { recursive: true, force: true })
 }

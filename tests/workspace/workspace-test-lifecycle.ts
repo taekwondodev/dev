@@ -102,7 +102,13 @@ const promisedAttachment = (attachment: WorkspaceAttachment): TestAttachment => 
 
 export const openLifecycle = async (options: { readonly root: string }): Promise<TestLifecycle> => {
   const scope = await Effect.runPromise(Scope.make())
-  const lifecycle = await Effect.runPromise(Scope.provide(scope)(makeWorkspaceLifecycle(options)))
+  let lifecycle: WorkspaceLifecycle
+  try {
+    lifecycle = await Effect.runPromise(Scope.provide(scope)(makeWorkspaceLifecycle(options)))
+  } catch (cause) {
+    await Effect.runPromise(Scope.close(scope, Exit.void))
+    throw cause
+  }
   return {
     effect: lifecycle,
     attach: input => Effect.runPromise(lifecycle.attach(input)).then(promisedAttachment),
@@ -117,8 +123,13 @@ export const openLifecycle = async (options: { readonly root: string }): Promise
 
 export interface TestShell {
   readonly operations: BashOperations
+  readonly withAdmission?: (
+    admission: WorkspaceAdmission,
+    onUnused: Effect.Effect<void>
+  ) => BashOperations
   live(): number
   stop(): Promise<void>
+  close?(): Promise<void>
 }
 
 export interface TestWriter {
@@ -128,43 +139,67 @@ export interface TestWriter {
 
 export const openShell = async (
   admit: (cwd: string) => Promise<TestWriter>
-): Promise<TestShell> => {
+): Promise<
+  TestShell & {
+    readonly withAdmission: (
+      admission: WorkspaceAdmission,
+      onUnused: Effect.Effect<void>
+    ) => BashOperations
+    close(): Promise<void>
+  }
+> => {
   const [NodeServices, { makeWorkspaceShell }] = await Promise.all([
     import('@effect/platform-node/NodeServices'),
     import('../../src/workspace/shell.ts'),
   ])
   const scope = await Effect.runPromise(Scope.make())
-  const shell = await Effect.runPromise(
-    Scope.provide(scope)(
-      makeWorkspaceShell((cwd, executionOf) =>
-        Effect.tryPromise({
-          try: () => admit(cwd),
-          catch: cause =>
-            cause instanceof WorkspaceError
-              ? cause
-              : new WorkspaceError({
-                  outcome: 'unavailable',
-                  message: errorText(cause),
-                }),
-        }).pipe(
-          Effect.flatMap(({ attachment, grant: within }) => {
-            const execution = executionOf(attachment)
-            return attachment.authorize({ kind: 'opaque', within, cwd, execution }).pipe(
-              Effect.map((admitted): WorkspaceAdmission => ({
-                attachment,
-                execution,
-                scoped:
-                  admitted.kind === 'ready' ? { kind: 'ready', grant: admitted.grant } : undefined,
-              }))
-            )
-          })
-        )
-      ).pipe(Effect.provide(NodeServices.layer))
+  let shell
+  try {
+    shell = await Effect.runPromise(
+      Scope.provide(scope)(
+        makeWorkspaceShell((cwd, executionOf) =>
+          Effect.tryPromise({
+            try: () => admit(cwd),
+            catch: cause =>
+              cause instanceof WorkspaceError
+                ? cause
+                : new WorkspaceError({
+                    outcome: 'unavailable',
+                    message: errorText(cause),
+                  }),
+          }).pipe(
+            Effect.flatMap(({ attachment, grant: within }) => {
+              const execution = executionOf(attachment)
+              return attachment.authorize({ kind: 'opaque', within, cwd, execution }).pipe(
+                Effect.map((admitted): WorkspaceAdmission => ({
+                  attachment,
+                  execution,
+                  scoped:
+                    admitted.kind === 'ready'
+                      ? { kind: 'ready', grant: admitted.grant }
+                      : undefined,
+                }))
+              )
+            })
+          )
+        ).pipe(Effect.provide(NodeServices.layer))
+      )
     )
-  )
+  } catch (cause) {
+    await Effect.runPromise(Scope.close(scope, Exit.void))
+    throw cause
+  }
   return {
     operations: shell.operations,
+    withAdmission: (admission, onUnused) => shell.withAdmission(admission, onUnused),
     live: () => shell.live(),
     stop: () => Effect.runPromise(shell.stop),
+    close: async () => {
+      try {
+        await Effect.runPromise(shell.stop)
+      } finally {
+        await Effect.runPromise(Scope.close(scope, Exit.void))
+      }
+    },
   }
 }

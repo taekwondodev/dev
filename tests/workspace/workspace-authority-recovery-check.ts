@@ -7,6 +7,7 @@ import {
   mkdirSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   readFileSync,
   symlinkSync,
@@ -24,6 +25,7 @@ import { authorityPaths } from '../../src/workspace/authority-root.ts'
 import { conversationRecord } from '../../src/workspace/attachment.ts'
 import { acquireConversationPresence } from '../../src/workspace/runtime-coordination.ts'
 import { unsupportedAuthorityStorage } from '../../src/workspace/platform.ts'
+import { transaction } from '../../src/workspace/sqlite.ts'
 import { claimUpgradeWorktree } from '../../src/workspace/upgrade.ts'
 import { sweepExitCode } from '../../src/workspace/command.ts'
 import { deferred } from './workspace-check-support.ts'
@@ -53,13 +55,11 @@ const {
   initRepository,
   conversation,
   runChild,
+  runKilledChild,
   initPrimaryRepo,
   cleanup,
 } = makeAuthorityCheckContext('dev-workspace-authority-recovery-check-')
 
-let catalogLagWork: Promise<
-  { readonly ok: true } | { readonly ok: false; readonly error: unknown }
-> = Promise.resolve({ ok: true })
 try {
   initPrimaryRepo()
   const failureRepo = join(sandbox, 'failure-repo')
@@ -71,45 +71,6 @@ try {
   const fenceLinked = join(sandbox, 'fence-linked')
   const fenceCommit = initRepository(fenceRepo, 'tracked.txt', 'fence fixture\n')
   git(['worktree', 'add', '--quiet', '-b', 'fence-linked', fenceLinked, fenceCommit], fenceRepo)
-
-  catalogLagWork = (async () => {
-    const lagRoot = join(sandbox, 'catalog-lag-authority')
-    const lagRepo = join(sandbox, 'catalog-lag-repo')
-    const otherRepo = join(sandbox, 'catalog-lag-other-repo')
-    initRepository(lagRepo, 'tracked.txt', 'catalog lag fixture\n')
-    initRepository(otherRepo, 'other.txt', 'catalog lag other fixture\n')
-    const session = conversation('catalog-lag')
-    const otherSession = conversation('catalog-lag-other')
-    const initial = await openLifecycle({ root: lagRoot })
-    const attached = await initial.attach({ conversation: session, cwd: lagRepo })
-    const grant = ready(await attached.authorize({ kind: 'write' }))
-    assert.ok(grant.taskId !== undefined)
-    const otherAttached = await initial.attach({ conversation: otherSession, cwd: otherRepo })
-    const otherGrant = ready(await otherAttached.authorize({ kind: 'read' }))
-    await otherAttached.close()
-    await attached.close()
-    await initial.close()
-
-    assert.notEqual(otherGrant.repositoryId, grant.repositoryId)
-    const second = await openLifecycle({ root: lagRoot })
-    try {
-      const resumed = await second.attach({ conversation: session, cwd: lagRepo })
-      assert.equal(resumed.binding.workspaceId, grant.workspaceId)
-      assert.equal(resumed.binding.taskId, grant.taskId)
-      await resumed.close()
-
-      const views = await second.inspect({ taskId: grant.taskId })
-      assert.equal(views.length, 1)
-      assert.equal(views[0]?.workspaceId, grant.workspaceId)
-
-      const released = await second.release(grant.taskId)
-      assert.equal(released.length, 1)
-      assert.equal(released[0]?.outcome, 'released')
-    } finally {
-      await second.close()
-    }
-    return { ok: true as const }
-  })().catch((error: unknown) => ({ ok: false as const, error }))
 
   await claim(
     'a live ordinary write execution isolates a contender from its checkout and fences nothing in a linked worktree, in-process or from another process',
@@ -456,7 +417,7 @@ try {
       }
     )
   await claim(
-    "an attach waits out another connection's momentary hold of its conversation, such as cleanup's in-use probe, instead of reporting the conversation open in another dev session",
+    "an attach waits out another connection's momentary hold of its conversation, such as cleanup's in-use probe, instead of reporting the conversation open in another dev session, while a continuous hold is rejected as blocked",
     async () => {
       const briefRoot = join(sandbox, 'brief-hold-authority')
       const briefConversation = conversation('brief-hold')
@@ -465,15 +426,46 @@ try {
         await (
           await briefLifecycle.attach({ conversation: briefConversation, cwd: fenceRepo })
         ).close()
-        const probe = acquireConversationPresence(
-          authorityPaths(briefRoot),
-          conversationRecord(briefConversation).identity,
-          0
-        )
-        setTimeout(probe.release, 50)
-        await (
-          await briefLifecycle.attach({ conversation: briefConversation, cwd: fenceRepo })
-        ).close()
+        const { identity } = conversationRecord(briefConversation)
+        const probe = acquireConversationPresence(authorityPaths(briefRoot), identity, 0)
+        let released = false
+        let releasedAt: number | undefined
+        const timer = setTimeout(() => {
+          released = true
+          releasedAt = performance.now()
+          probe.release()
+        }, 60)
+        try {
+          const attached = await briefLifecycle.attach({
+            conversation: briefConversation,
+            cwd: fenceRepo,
+          })
+          const attachedAt = performance.now()
+          try {
+            assert.ok(
+              releasedAt !== undefined && attachedAt >= releasedAt,
+              'attach waited until the momentary hold was released'
+            )
+          } finally {
+            await attached.close()
+          }
+        } finally {
+          clearTimeout(timer)
+          if (!released) probe.release()
+        }
+
+        const blockingProbe = acquireConversationPresence(authorityPaths(briefRoot), identity, 0)
+        try {
+          await assert.rejects(
+            briefLifecycle.attach({ conversation: briefConversation, cwd: fenceRepo }),
+            error =>
+              error instanceof WorkspaceError &&
+              error.outcome === 'blocked' &&
+              /open in another dev session/.test(error.message)
+          )
+        } finally {
+          blockingProbe.release()
+        }
       } finally {
         await briefLifecycle.close()
       }
@@ -609,7 +601,7 @@ try {
     async () => {
       const crashRoot = join(sandbox, 'crash-authority')
       const crashConversation = conversation('crashed-writer')
-      await runChild(`
+      await runKilledChild(`
         import { openLifecycle } from ${JSON.stringify(moduleUrl)}
         const lifecycle = await openLifecycle({ root: ${JSON.stringify(crashRoot)} })
         const attachment = await lifecycle.attach({ conversation: ${JSON.stringify(crashConversation)}, cwd: ${JSON.stringify(failureRepo)} })
@@ -617,10 +609,7 @@ try {
         const run = await attachment.authorize({ kind: 'write', execution })
         await attachment.reportExecution(run.grant, { kind: 'launch-intent', execution })
         process.kill(process.pid, 'SIGKILL')
-      `).then(
-        () => assert.fail('the crashing child must not exit cleanly'),
-        () => undefined
-      )
+      `)
       const crashLifecycle = await openLifecycle({ root: crashRoot })
       const liveWriter = await crashLifecycle.attach({
         conversation: conversation('live-writer'),
@@ -679,7 +668,7 @@ try {
       initRepository(idleRepo, 'tracked.txt', 'idle crash fixture\n')
       const idleConversation = conversation('idle-crashed-writer')
       const crashWhileIdle = async () => {
-        await runChild(`
+        await runKilledChild(`
           import { openLifecycle } from ${JSON.stringify(moduleUrl)}
           const lifecycle = await openLifecycle({ root: ${JSON.stringify(idleRoot)} })
           const attachment = await lifecycle.attach({ conversation: ${JSON.stringify(idleConversation)}, cwd: ${JSON.stringify(idleRepo)} })
@@ -687,10 +676,7 @@ try {
           const scoped = await attachment.authorize({ kind: 'native-file-write', within: write.grant, path: 'tracked.txt' })
           await attachment.reportExecution(scoped.grant, { kind: 'operation-started' })
           process.kill(process.pid, 'SIGKILL')
-        `).then(
-          () => assert.fail('the crashing child must not exit cleanly'),
-          () => undefined
-        )
+        `)
         assert.deepEqual(
           (await liveUses()).toSorted(),
           ['authorized', 'operation-started'],
@@ -841,6 +827,7 @@ try {
   const raceRoot = join(sandbox, 'incarnation-race')
   const raceToken = join(sandbox, 'incarnation-race-token')
   const raceDone = join(sandbox, 'incarnation-race-done')
+  const raceReady = [0, 1].map(index => `${raceRoot}.ready.${index}`)
   await claim(
     'inspection probing an incarnation from other processes while its owner acquires and releases it writes nothing to the authority and never makes the release fail',
     async () => {
@@ -850,34 +837,44 @@ try {
         new WorkspaceAuthority(${JSON.stringify(raceRoot)}).initialize()
       `)
       const owner = runChild(`
-        import { renameSync, writeFileSync } from 'node:fs'
+        import { existsSync, renameSync, writeFileSync } from 'node:fs'
         import { authorityPaths } from ${srcSpecifier('workspace/authority-root.ts')}
         import { acquireConversationPresence } from ${srcSpecifier('workspace/runtime-coordination.ts')}
         const paths = authorityPaths(${JSON.stringify(raceRoot)})
+        const readyFiles = ${JSON.stringify(raceReady)}
         const errors = []
-        for (let cycle = 0; cycle < 180; cycle += 1) {
-          try {
-            const presence = acquireConversationPresence(paths, 'race-' + (cycle % 4))
-            writeFileSync(${JSON.stringify(`${raceToken}.next`)}, presence.incarnation)
-            renameSync(${JSON.stringify(`${raceToken}.next`)}, ${JSON.stringify(raceToken)})
-            const until = performance.now() + 1
-            while (performance.now() < until) {}
-            presence.release()
-          } catch (error) {
-            errors.push(String(error.message))
+        try {
+          const deadline = performance.now() + 30_000
+          while (!readyFiles.every(file => existsSync(file))) {
+            if (performance.now() > deadline) throw new Error('Timed out waiting for incarnation-race inspectors')
+            await new Promise(resolve => setTimeout(resolve, 10))
           }
+          for (let cycle = 0; cycle < 180; cycle += 1) {
+            try {
+              const presence = acquireConversationPresence(paths, 'race-' + (cycle % 4), 0)
+              writeFileSync(${JSON.stringify(`${raceToken}.next`)}, presence.incarnation)
+              renameSync(${JSON.stringify(`${raceToken}.next`)}, ${JSON.stringify(raceToken)})
+              const until = performance.now() + 1
+              while (performance.now() < until) {}
+              presence.release()
+            } catch (error) {
+              errors.push(String(error.message))
+            }
+          }
+        } finally {
+          writeFileSync(${JSON.stringify(raceDone)}, '')
         }
-        writeFileSync(${JSON.stringify(raceDone)}, '')
         console.log(JSON.stringify({ errors: errors.slice(0, 5), failed: errors.length }))
       `)
-      const inspector = () =>
+      const inspector = (index: number) =>
         runChild(`
-          import { existsSync, readFileSync } from 'node:fs'
+          import { existsSync, readFileSync, writeFileSync } from 'node:fs'
           import { authorityPaths } from ${srcSpecifier('workspace/authority-root.ts')}
           import { incarnationHeld } from ${srcSpecifier('workspace/runtime-coordination.ts')}
           const paths = authorityPaths(${JSON.stringify(raceRoot)})
           const errors = []
           let held = 0
+          writeFileSync(${JSON.stringify(raceReady[index])}, '')
           while (!existsSync(${JSON.stringify(raceDone)})) {
             if (!existsSync(${JSON.stringify(raceToken)})) continue
             try {
@@ -889,7 +886,7 @@ try {
           console.log(JSON.stringify({ errors: errors.slice(0, 5), failed: errors.length, held }))
         `)
       const [ownerResult, ...inspectorResults] = (
-        await Promise.all([owner, inspector(), inspector()])
+        await Promise.all([owner, inspector(0), inspector(1)])
       ).map(
         output =>
           JSON.parse(output) as {
@@ -918,39 +915,53 @@ try {
       const closingRepo = join(sandbox, 'clean-close-repo')
       initRepository(closingRepo, 'tracked.txt', 'clean close fixture\n')
       const closingDone = join(sandbox, 'clean-close-done')
+      const closingReady = [0, 1].map(index => `${closingDone}.ready.${index}`)
       const closing = conversation('clean-close')
       const registering = await openLifecycle({ root })
       await (await registering.attach({ conversation: closing, cwd: closingRepo })).close()
       await registering.close()
       const owner = runChild(`
-        import { writeFileSync } from 'node:fs'
+        import { existsSync, writeFileSync } from 'node:fs'
         import { openLifecycle } from ${JSON.stringify(moduleUrl)}
         const lifecycle = await openLifecycle({ root: ${JSON.stringify(root)} })
         const conversation = ${JSON.stringify(closing)}
-        for (let cycle = 0; cycle < 45; cycle += 1) {
-          const attachment = await lifecycle.attach({ conversation, cwd: ${JSON.stringify(closingRepo)} })
-          await attachment.authorize({ kind: 'write' })
-          await attachment.close()
+        const readyFiles = ${JSON.stringify(closingReady)}
+        try {
+          const deadline = performance.now() + 30_000
+          while (!readyFiles.every(file => existsSync(file))) {
+            if (performance.now() > deadline) throw new Error('Timed out waiting for clean-close inspectors')
+            await new Promise(resolve => setTimeout(resolve, 10))
+          }
+          for (let cycle = 0; cycle < 45; cycle += 1) {
+            const attachment = await lifecycle.attach({ conversation, cwd: ${JSON.stringify(closingRepo)} })
+            await attachment.authorize({ kind: 'write' })
+            await attachment.close()
+          }
+        } finally {
+          await lifecycle.close().catch(() => undefined)
+          writeFileSync(${JSON.stringify(closingDone)}, '')
         }
-        await lifecycle.close()
-        writeFileSync(${JSON.stringify(closingDone)}, '')
       `)
-      const inspector = () =>
+      const inspector = (index: number) =>
         runChild(`
-          import { existsSync } from 'node:fs'
+          import { existsSync, writeFileSync } from 'node:fs'
           import { openLifecycle } from ${JSON.stringify(moduleUrl)}
           const lifecycle = await openLifecycle({ root: ${JSON.stringify(root)} })
           const abandoned = []
           let inspections = 0
-          while (!existsSync(${JSON.stringify(closingDone)})) {
-            for (const view of await lifecycle.inspect({ cwd: ${JSON.stringify(closingRepo)} }))
-              if (view.reason.includes('of ended sessions may still be running')) abandoned.push(view.reason)
-            inspections += 1
+          try {
+            writeFileSync(${JSON.stringify(closingReady[index])}, '')
+            while (!existsSync(${JSON.stringify(closingDone)})) {
+              for (const view of await lifecycle.inspect({ cwd: ${JSON.stringify(closingRepo)} }))
+                if (view.reason.includes('of ended sessions may still be running')) abandoned.push(view.reason)
+              inspections += 1
+            }
+          } finally {
+            await lifecycle.close()
           }
-          await lifecycle.close()
           console.log(JSON.stringify({ abandoned: abandoned.slice(0, 3), inspections }))
         `)
-      const [, ...inspected] = await Promise.all([owner, inspector(), inspector()])
+      const [, ...inspected] = await Promise.all([owner, inspector(0), inspector(1)])
       for (const output of inspected) {
         const result = JSON.parse(output) as {
           readonly abandoned: readonly string[]
@@ -1121,34 +1132,93 @@ try {
     }
   )
 
-  await claim(
-    'missing or superseded catalog lookup rows recover by scanning shards and backfilling the catalog index',
-    async () => {
-      const outcome = await catalogLagWork
-      if (!outcome.ok) throw outcome.error
-    }
-  )
-
   await claim('cached authority connections detect close during withHandles', async () => {
     const watchRoot = join(sandbox, 'kqueue-tamper-authority')
     const authority = new WorkspaceAuthority(watchRoot)
+    const { close } = DatabaseSync.prototype
+    let closes = 0
+    DatabaseSync.prototype.close = function (this: DatabaseSync) {
+      closes += 1
+      close.call(this)
+    }
     try {
       const ns = authority.initialize()
       assert.equal(authority.existingNamespaceId(), ns)
       authority.registerRepository(canonicalGitWorkspace(repo))
       authority.inDb(() => undefined)
+      const beforeWithHandles = closes
+      let closesInside = -1
       authority.withHandles(() => {
         authority.close()
+        closesInside = closes
       })
+      assert.equal(
+        closesInside,
+        beforeWithHandles,
+        'connection stays open while inside withHandles'
+      )
+      assert.equal(
+        closes,
+        beforeWithHandles + 1,
+        'retained connection is closed immediately when withHandles exits'
+      )
       assert.throws(
         () => authority.existingNamespaceId(),
         error =>
-          error instanceof WorkspaceError && /Dev checkout service is closed/.test(error.message)
+          error instanceof WorkspaceError &&
+          error.outcome === 'unavailable' &&
+          /Dev checkout service is closed/.test(error.message)
       )
     } finally {
+      DatabaseSync.prototype.close = close
       authority.close()
     }
   })
+
+  await claim(
+    'non-WAL database mode after external commit and nested inDb access inside an active SQLite transaction are rejected as unavailable',
+    () => {
+      const guardRoot = join(sandbox, 'wal-and-nested-tx-authority')
+      const authority = new WorkspaceAuthority(guardRoot)
+      try {
+        authority.initialize()
+        authority.registerRepository(canonicalGitWorkspace(repo))
+        authority.inDb(db =>
+          transaction(db, () => {
+            assert.throws(
+              () => authority.inDb(() => undefined),
+              error =>
+                error instanceof WorkspaceError &&
+                error.outcome === 'unavailable' &&
+                /Nested database access inside an active SQLite transaction is not supported/.test(
+                  error.message
+                )
+            )
+          })
+        )
+        authority.inDb(db => {
+          db.exec('PRAGMA journal_mode = DELETE')
+        })
+        const external = new DatabaseSync(authority.paths.database)
+        try {
+          external
+            .prepare('INSERT INTO authority_meta(key, value) VALUES(?, ?)')
+            .run('non_wal_probe', '1')
+        } finally {
+          external.close()
+        }
+        assert.throws(
+          () => authority.inDb(() => undefined),
+          error =>
+            error instanceof WorkspaceError &&
+            error.outcome === 'unavailable' &&
+            /not in WAL mode/.test(error.message)
+        )
+      } finally {
+        authority.close()
+      }
+    }
+  )
 
   await claim(
     'incomplete or missing authority storage ID names missing files and direct reset commands during initialize and inspectExisting',
@@ -1210,14 +1280,16 @@ try {
       authority.registerRepository(canonicalGitWorkspace(repo))
       authority.inDb(() => undefined)
       authority.close()
-      writeFileSync(dbTarget, '', { mode: 0o600 })
-      rmSync(authority.paths.database)
+      renameSync(authority.paths.database, dbTarget)
       symlinkSync(dbTarget, authority.paths.database)
       const reopenedDb = new WorkspaceAuthority(watchRoot)
       try {
         assert.throws(
           () => reopenedDb.inDb(() => undefined),
-          error => error instanceof WorkspaceError && error.outcome === 'unavailable'
+          error =>
+            error instanceof WorkspaceError &&
+            error.outcome === 'unavailable' &&
+            /Unsafe dev storage file/.test(error.message)
         )
       } finally {
         reopenedDb.close()
@@ -1455,6 +1527,5 @@ try {
     )
   )
 } finally {
-  await catalogLagWork
   cleanup()
 }

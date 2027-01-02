@@ -431,8 +431,12 @@ await claim(
 )
 
 const runSweepAtQuit = async (
-  swept: SweepReceipt,
-  options: { readonly tty: boolean; readonly proceed?: () => boolean }
+  swept: SweepReceipt | Error,
+  options: {
+    readonly tty: boolean
+    readonly proceed?: () => boolean
+    readonly detached?: boolean
+  }
 ) => {
   const chunks: string[] = []
   const { write } = process.stdout
@@ -440,7 +444,7 @@ const runSweepAtQuit = async (
   const stdinTty = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY')
   const previousExitCode = process.exitCode
   const lifecycle = {
-    sweep: () => Effect.succeed(swept),
+    sweep: () => (swept instanceof Error ? Effect.fail(swept) : Effect.succeed(swept)),
   } as unknown as WorkspaceLifecycle
   process.exitCode = undefined
   process.stdout.write = ((chunk: string | Uint8Array) => {
@@ -455,7 +459,7 @@ const runSweepAtQuit = async (
         anchorWorkspaceId: id('1'),
         delegatedCwds: [],
         occupiedPaths: [],
-        detached: true,
+        detached: options.detached ?? true,
         proceed: options.proceed ?? (() => true),
       })
     )
@@ -471,7 +475,7 @@ const runSweepAtQuit = async (
 }
 
 await claim(
-  'sweepAtQuit prints nothing for an empty exit-0 sweep, keeps Cleaning up checkouts... without a TTY, and keeps OSC 9;4 and non-zero exit lines',
+  'sweepAtQuit prints nothing for an empty exit-0 sweep, keeps Cleaning up checkouts... without a TTY, warns when detached is false, reports sweep failures with exit 1, and keeps OSC 9;4 and non-zero exit lines',
   async () => {
     const emptyTty = await runSweepAtQuit({ moment: 'quit', rows: [] }, { tty: true })
     assert.equal(emptyTty.exitCode, 0)
@@ -481,6 +485,34 @@ await claim(
     const emptyPlain = await runSweepAtQuit({ moment: 'quit', rows: [] }, { tty: false })
     assert.equal(emptyPlain.exitCode, 0)
     assert.equal(emptyPlain.output, 'Cleaning up checkouts...\n')
+
+    const undetachedPlain = await runSweepAtQuit(
+      { moment: 'quit', rows: [] },
+      { tty: false, detached: false }
+    )
+    assert.equal(undetachedPlain.exitCode, 0)
+    assert.equal(
+      undetachedPlain.output,
+      'Closing checkout access was not confirmed, so automatic cleanup rechecks every use.\nCleaning up checkouts...\n'
+    )
+
+    const sweepErrorPlain = await runSweepAtQuit(new Error('authority unavailable'), { tty: false })
+    assert.equal(sweepErrorPlain.exitCode, 1)
+    assert.equal(
+      sweepErrorPlain.output,
+      'Cleaning up checkouts...\ndev workspace list  Automatic cleanup did not report back; its result is unknown.\nExit 1.\n'
+    )
+
+    const sweepErrorTty = await runSweepAtQuit(new Error('authority unavailable'), { tty: true })
+    assert.equal(sweepErrorTty.exitCode, 1)
+    assert.ok(sweepErrorTty.output.includes('\x1b]9;4;2;100\x07'), sweepErrorTty.output)
+    assert.ok(
+      sweepErrorTty.output.includes(
+        'Automatic cleanup did not report back; its result is unknown.'
+      ),
+      sweepErrorTty.output
+    )
+    assert.ok(sweepErrorTty.output.includes('Exit 1.'), sweepErrorTty.output)
 
     const removedPlain = await runSweepAtQuit({ moment: 'quit', rows: [removed] }, { tty: false })
     assert.equal(removedPlain.exitCode, 0)

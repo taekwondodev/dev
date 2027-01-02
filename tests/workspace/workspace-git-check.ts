@@ -9,6 +9,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -32,7 +33,13 @@ import {
   workspaceHeadsFor,
   worktreeStatus,
 } from '../../src/workspace/git.ts'
-import { hasNonStandardGitConfig } from '../../src/workspace/git-metadata.ts'
+import { WorkspaceError } from '../../src/workspace/domain.ts'
+import {
+  hasNonStandardGitConfig,
+  readDirectRemoteOriginHead,
+  resolveDirectLocalRef,
+  resolveGitDirs,
+} from '../../src/workspace/git-metadata.ts'
 import { makeClaims } from './workspace-check-support.ts'
 import { openLifecycle } from './workspace-test-lifecycle.ts'
 import { holdsFor, waitUntil } from '../wait.ts'
@@ -134,14 +141,21 @@ try {
         assert.equal(runs(log), 0, 'committed checkout spawned no git process')
         assert.throws(
           () => canonicalGitWorkspace(regularFile),
-          error => error instanceof Error,
+          error =>
+            error instanceof WorkspaceError &&
+            error.outcome === 'blocked' &&
+            /Cannot run Git|ENOTDIR/i.test(error.message),
           'file cwd falls back to git rev-parse and is rejected'
         )
         assert.throws(
           () => canonicalGitWorkspace(join(committed, '.git')),
-          error => error instanceof Error,
+          error =>
+            error instanceof WorkspaceError &&
+            error.outcome === 'blocked' &&
+            /Git rev-parse failed/.test(error.message),
           '.git directory cwd falls back to git rev-parse and is rejected'
         )
+        assert.ok(runs(log) > 0, '.git directory cwd fell back to git')
       } finally {
         process.env.PATH = originalPath
         rmSync(regularFile, { force: true })
@@ -165,7 +179,12 @@ try {
         try {
           resolveIdentityGit(launcher)
           const reads = await readsBypassingNothing()
-          assert.ok(runs(log) >= reads, `the ${name} entry ran every read: ${runs(log)}/${reads}`)
+          assert.equal(
+            runs(log),
+            reads * 2,
+            `the ${name} entry ran every read: ${runs(log)}/${reads * 2}`
+          )
+          assert.equal(runs(launcherLog), 0, `the ${name} entry never reached the launcher`)
           assert.equal(runs(directLog), 0, `the ${name} entry was not bypassed`)
         } finally {
           process.env.PATH = originalPath
@@ -606,6 +625,54 @@ try {
       } finally {
         process.env.PATH = savedPath
       }
+
+      const reftableCommon = join(sandbox, 'reftable-common')
+      mkdirSync(reftableCommon, { recursive: true })
+      assert.deepEqual(readDirectRemoteOriginHead(reftableCommon), { kind: 'missing' })
+      mkdirSync(join(reftableCommon, 'reftable'))
+      assert.equal(
+        readDirectRemoteOriginHead(reftableCommon),
+        undefined,
+        'reftable directory forces fallback to git instead of treating origin/HEAD as missing'
+      )
+
+      const packedCommon = join(sandbox, 'packed-remote-common')
+      mkdirSync(packedCommon, { recursive: true })
+      writeFileSync(
+        join(packedCommon, 'packed-refs'),
+        [
+          '# pack-refs with: peeled fully-peeled sorted',
+          `${headSha} refs/remotes/origin/packed-main`,
+          `^${'0'.repeat(40)}`,
+          '',
+        ].join('\n')
+      )
+      assert.equal(
+        resolveDirectLocalRef(packedCommon, 'refs/remotes/origin/packed-main'),
+        headSha,
+        'packed remote ref resolves directly while skipping comments and peeled lines'
+      )
+      for (const unsafeRef of [
+        'refs/heads/../evil',
+        String.raw`refs/remotes/origin/..\evil`,
+        String.raw`refs/heads/bad\name`,
+        'refs/heads/bad\0name',
+        'refs/tags/v1',
+      ])
+        assert.equal(
+          resolveDirectLocalRef(packedCommon, unsafeRef),
+          undefined,
+          `unsafe or unsupported ref is rejected: ${JSON.stringify(unsafeRef)}`
+        )
+
+      const symlinkGitCheckout = join(sandbox, 'symlink-git-checkout')
+      mkdirSync(symlinkGitCheckout, { recursive: true })
+      symlinkSync(common, join(symlinkGitCheckout, '.git'))
+      assert.equal(
+        resolveGitDirs(symlinkGitCheckout),
+        undefined,
+        'symlinked .git entry is rejected by resolveGitDirs'
+      )
     }
   )
 

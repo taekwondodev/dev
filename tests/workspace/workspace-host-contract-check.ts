@@ -20,7 +20,13 @@ import * as FileSystem from 'effect/FileSystem'
 import * as Option from 'effect/Option'
 import * as Scope from 'effect/Scope'
 import { PI_VIRTUAL_MODEL_API } from '../../src/core/pi-internals.ts'
-import { keptConversationGuidance, makeUnboundHost } from '../../src/workspace/host.ts'
+import type { TecaSession } from '../../src/core/teca-client.ts'
+import {
+  keptConversationGuidance,
+  makeUnboundHost,
+  makeWorkspaceHost,
+  USER_BASH_DONE_EVENT,
+} from '../../src/workspace/host.ts'
 import { makeWorkspaceLifecycle } from '../../src/workspace/lifecycle.ts'
 import { executeWorkspaceTool } from '../../src/workspace/tool-execute.ts'
 import { preserveCacheAcrossWorkspaceSwitch } from '../../src/workspace/host/cache-preserving-switch.ts'
@@ -35,8 +41,16 @@ import { gitRoot } from '../../src/core/git-discovery.ts'
 import { makeLeadProgramStatus } from '../../src/core/program-status.ts'
 import { makeTerminalModuleSource } from '../../src/core/terminal-module.ts'
 import * as NodeFileSystem from '@effect/platform-node/NodeFileSystem'
-import type { ExtensionAPI, ToolCallEventResult } from '@earendil-works/pi-coding-agent'
+import type {
+  AgentSessionRuntime,
+  ExtensionAPI,
+  ExtensionContext,
+  ToolCallEventResult,
+  ToolDefinition,
+  UserBashEventResult,
+} from '@earendil-works/pi-coding-agent'
 import {
+  RepositoryRoot,
   WorkspaceError,
   type WorkspaceAttachment,
   type WorkspaceHandoff,
@@ -855,7 +869,7 @@ try {
 
   await claim(
     'workspace-switch cache preservation strips redundant checkout-only system deltas on non-mid-convo-system models and keeps genuine prompt, tool, or pre-turn changes',
-    () => {
+    async () => {
       type Messages = Parameters<typeof preserveCacheAcrossWorkspaceSwitch>[1]
       const leadSystem = {
         role: 'system',
@@ -1209,53 +1223,68 @@ try {
         undefined
       )
 
-      assert.ok(opened !== undefined, 'workspace host runtime was not opened')
-      let contextWithSystem:
-        | ((
-            event: { readonly messages: Messages },
-            ctx: { readonly model?: { readonly api?: string; readonly compat?: unknown } }
-          ) => { readonly messages?: Messages } | undefined)
-        | undefined
-      opened.host.extensionFactory({
-        on(name: string, handler: unknown) {
-          if (name === 'context_with_system')
-            contextWithSystem = handler as typeof contextWithSystem
-        },
-        registerCommand() {},
-        registerTool() {},
-      } as unknown as ExtensionAPI)
-      assert.ok(contextWithSystem !== undefined, 'workspace host registered context_with_system')
-      const hookStripped = contextWithSystem(
-        { messages: baseTranscript },
-        { model: { api: 'google-interactions', compat: {} } }
-      )
-      assert.equal(hookStripped?.messages?.length, 4)
-      const sessionTarget = opened.runtime.session as unknown as {
-        routedModel?: { readonly model?: { readonly api?: string; readonly compat?: unknown } }
-      }
+      const hookScope = Scope.makeUnsafe()
       try {
-        Object.defineProperty(sessionTarget, 'routedModel', {
-          value: { model: { api: 'google-interactions', compat: {} } },
-          configurable: true,
-        })
+        const hookHost = await Effect.runPromise(
+          Scope.provide(hookScope)(
+            makeWorkspaceHost({
+              lifecycle,
+              attachment,
+              dataHome,
+              openSessionManager: (file, cwdOverride) =>
+                pi.SessionManager.open(file, sessionDir, cwdOverride),
+            }).pipe(Effect.provideService(RepositoryRoot, { resolve: cwd => Effect.succeed(cwd) }))
+          )
+        )
+        const fakeSession: {
+          routedModel?: { readonly model?: { readonly api?: string; readonly compat?: unknown } }
+          readonly sessionManager: typeof manager
+        } = { sessionManager: manager }
+        hookHost.bindRuntime({
+          session: fakeSession,
+          switchSession: async () => ({ cancelled: true }),
+          dispose: async () => undefined,
+          newSession: async () => ({ cancelled: true }),
+          fork: async () => ({ cancelled: true }),
+        } as unknown as AgentSessionRuntime)
+        let contextWithSystem:
+          | ((
+              event: { readonly messages: Messages },
+              ctx: { readonly model?: { readonly api?: string; readonly compat?: unknown } }
+            ) => { readonly messages?: Messages } | undefined)
+          | undefined
+        hookHost.extensionFactory({
+          on(name: string, handler: unknown) {
+            if (name === 'context_with_system')
+              contextWithSystem = handler as typeof contextWithSystem
+          },
+          registerCommand() {},
+          registerTool() {},
+        } as unknown as ExtensionAPI)
+        assert.ok(contextWithSystem !== undefined, 'workspace host registered context_with_system')
+        const hookStripped = contextWithSystem(
+          { messages: baseTranscript },
+          { model: { api: 'google-interactions', compat: {} } }
+        )
+        assert.equal(hookStripped?.messages?.length, 4)
+
+        fakeSession.routedModel = { model: { api: 'google-interactions', compat: {} } }
         const virtualStripped = contextWithSystem(
           { messages: baseTranscript },
           { model: { api: PI_VIRTUAL_MODEL_API } }
         )
         assert.equal(virtualStripped?.messages?.length, 4)
 
-        Object.defineProperty(sessionTarget, 'routedModel', {
-          value: {
-            model: { api: 'openai-responses', compat: { supportsMidConvoSystemMessages: true } },
-          },
-          configurable: true,
-        })
+        fakeSession.routedModel = {
+          model: { api: 'openai-responses', compat: { supportsMidConvoSystemMessages: true } },
+        }
         assert.equal(
           contextWithSystem({ messages: baseTranscript }, { model: { api: PI_VIRTUAL_MODEL_API } }),
           undefined
         )
+        await Effect.runPromise(hookHost.close)
       } finally {
-        delete sessionTarget.routedModel
+        await Effect.runPromise(Scope.close(hookScope, Exit.void))
       }
     }
   )
@@ -1986,6 +2015,398 @@ try {
         } finally {
           await Effect.runPromise(contender.close)
           await Effect.runPromise(primary.close)
+        }
+      } finally {
+        await Effect.runPromise(Scope.close(scope, Exit.void))
+      }
+    }
+  )
+
+  await claim(
+    'workspace host invalidates cachedRead when a foreign writer acquires the checkout lock (including for subdirectory readers), and wires sandbox dirty-path recording, host user_bash USER_BASH_DONE_EVENT emission, quiet observers, and sandboxed already-isolated guidance',
+    async () => {
+      const hostRoot = join(fixture, 'sandbox-and-reader-cache')
+      const repoDir = join(hostRoot, 'repo')
+      const subDir = join(repoDir, 'packages', 'sub')
+      const authRoot = join(hostRoot, 'authority')
+      const sessDir = join(hostRoot, 'sessions')
+      mkdirSync(subDir, { recursive: true })
+      mkdirSync(authRoot, { recursive: true, mode: 0o700 })
+      mkdirSync(sessDir, { recursive: true })
+      const gitEnv = {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'Dev Check',
+        GIT_AUTHOR_EMAIL: 'dev-check@example.invalid',
+        GIT_COMMITTER_NAME: 'Dev Check',
+        GIT_COMMITTER_EMAIL: 'dev-check@example.invalid',
+      }
+      execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, env: gitEnv })
+      writeFileSync(join(subDir, 'index.ts'), 'export const x = 1\n')
+      execFileSync('git', ['add', '.'], { cwd: repoDir, env: gitEnv })
+      execFileSync('git', ['commit', '-m', 'seed'], { cwd: repoDir, env: gitEnv })
+
+      const scope = Scope.makeUnsafe()
+      try {
+        const realLifecycle = await Effect.runPromise(
+          Scope.provide(scope)(makeWorkspaceLifecycle({ root: authRoot }))
+        )
+        const readerSession = join(sessDir, 'reader.jsonl')
+        const writerSession = join(sessDir, 'writer.jsonl')
+        const sandboxSession = join(sessDir, 'sandbox.jsonl')
+        writeFileSync(readerSession, '')
+        writeFileSync(writerSession, '')
+        writeFileSync(sandboxSession, '')
+
+        const readerAtt = await Effect.runPromise(
+          realLifecycle.attach({
+            conversation: {
+              sessionId: 'subdir-reader',
+              sessionFile: readerSession,
+              dataHome: hostRoot,
+            },
+            cwd: subDir,
+          })
+        )
+        const writerAtt = await Effect.runPromise(
+          realLifecycle.attach({
+            conversation: {
+              sessionId: 'checkout-writer',
+              sessionFile: writerSession,
+              dataHome: hostRoot,
+            },
+            cwd: repoDir,
+          })
+        )
+        try {
+          const readerHost = await Effect.runPromise(
+            Scope.provide(scope)(
+              makeWorkspaceHost({
+                lifecycle: realLifecycle,
+                attachment: readerAtt,
+                dataHome: hostRoot,
+                openSessionManager: (file, cwdOverride) =>
+                  pi.SessionManager.open(file, sessDir, cwdOverride),
+              }).pipe(
+                Effect.provideService(RepositoryRoot, { resolve: () => Effect.succeed(repoDir) })
+              )
+            )
+          )
+          const handlers = new Map<string, (...args: unknown[]) => unknown>()
+          readerHost.extensionFactory({
+            on(event: string, handler: (...args: unknown[]) => unknown) {
+              handlers.set(event, handler)
+            },
+            getAllTools: () => [{ name: 'read', sourceInfo: { source: 'builtin', path: 'read' } }],
+            events: { emit: () => undefined },
+            registerTool() {},
+          } as unknown as ExtensionAPI)
+          const ctx = {
+            cwd: subDir,
+            hasUI: false,
+            ui: { notify: () => undefined },
+          } as unknown as ExtensionContext
+          const onToolCall = handlers.get('tool_call')!
+          const onToolResult = handlers.get('tool_result')!
+
+          assert.equal(
+            await onToolCall(
+              { toolName: 'read', toolCallId: 'r-clean', input: { path: 'index.ts' } },
+              ctx
+            ),
+            undefined
+          )
+          assert.equal(
+            onToolResult({ toolCallId: 'r-clean', content: [{ type: 'text', text: 'ok' }] }),
+            undefined
+          )
+
+          const writeAdmit = await Effect.runPromise(
+            writerAtt.authorize({ kind: 'write', cwd: repoDir })
+          )
+          assert.equal(writeAdmit.kind, 'ready')
+          assert.equal(
+            readerAtt.hasForeignWriter?.(),
+            true,
+            'subdirectory reader must observe checkout-root writer lock'
+          )
+
+          assert.equal(
+            await onToolCall(
+              { toolName: 'read', toolCallId: 'r-warned', input: { path: 'index.ts' } },
+              ctx
+            ),
+            undefined
+          )
+          const warnedResult = onToolResult({
+            toolCallId: 'r-warned',
+            content: [{ type: 'text', text: 'ok' }],
+          }) as { readonly content: readonly { readonly text?: string }[] } | undefined
+          assert.ok(
+            warnedResult?.content.some(part =>
+              part.text?.includes('[dev workspace] Another session can write here')
+            ),
+            `expected foreign-writer warning on subdirectory read: ${JSON.stringify(warnedResult)}`
+          )
+          await Effect.runPromise(readerHost.close)
+          await Effect.runPromise(writerAtt.close)
+          await Effect.runPromise(readerAtt.close)
+          if (writeAdmit.grant.taskId !== undefined)
+            await Effect.runPromise(realLifecycle.release({ taskId: writeAdmit.grant.taskId }))
+        } finally {
+          await Effect.runPromise(writerAtt.close)
+          await Effect.runPromise(readerAtt.close)
+        }
+
+        const sandboxAtt = await Effect.runPromise(
+          realLifecycle.attach({
+            conversation: {
+              sessionId: 'sandbox-lead',
+              sessionFile: sandboxSession,
+              dataHome: hostRoot,
+            },
+            cwd: subDir,
+          })
+        )
+        const recordedDirty: { readonly root: string; readonly path: string }[] = []
+        let invalidations = 0
+        const sandboxExecs: string[] = []
+        const fakeSandbox: TecaSession = {
+          primaryWorkspace: repoDir,
+          ensureReady: async () => ({
+            session: 'fake',
+            socketPath: join(hostRoot, 'fake.sock'),
+            workspace: repoDir,
+            guestWorkspace: repoDir,
+            image: 'golden',
+            memoryGB: 4,
+            cpuCount: 2,
+            pid: 1,
+            outcome: 'reused',
+            idleTimeoutSeconds: 300,
+            boundWorktrees: 1,
+          }),
+          exec: async (req: { readonly argv: readonly string[] }) => {
+            sandboxExecs.push(req.argv.join(' '))
+            return { exitCode: 0, durationMs: 1, timedOut: false, cancelled: false }
+          },
+          inspectExec: async () => undefined,
+          attachWorktree: async (ws: string) => ({
+            workspace: ws,
+            guestPath: ws,
+            isPrimary: true,
+            durationMs: 0,
+          }),
+          detachWorktree: async (ws: string) => ({ workspace: ws, detached: true }),
+          recordDirtyPath: (rootPath: string, filePath: string) => {
+            recordedDirty.push({ root: rootPath, path: filePath })
+          },
+          invalidateDirtyPaths: () => {
+            invalidations += 1
+          },
+          startPrewarm: () => undefined,
+          close: async () => undefined,
+        } as unknown as TecaSession
+
+        const sandboxHost = await Effect.runPromise(
+          Scope.provide(scope)(
+            makeWorkspaceHost({
+              lifecycle: realLifecycle,
+              attachment: sandboxAtt,
+              dataHome: hostRoot,
+              openSessionManager: (file, cwdOverride) =>
+                pi.SessionManager.open(file, sessDir, cwdOverride),
+              sandbox: fakeSandbox,
+            }).pipe(
+              Effect.provideService(RepositoryRoot, { resolve: () => Effect.succeed(repoDir) })
+            )
+          )
+        )
+        try {
+          const handlers = new Map<string, (...args: unknown[]) => unknown>()
+          const emittedEvents: string[] = []
+          let registeredWorkspaceTool: ToolDefinition | undefined
+          sandboxHost.extensionFactory({
+            on(event: string, handler: (...args: unknown[]) => unknown) {
+              handlers.set(event, handler)
+            },
+            getAllTools: () => [
+              { name: 'write', sourceInfo: { source: 'sdk', path: '<sdk:write>' } },
+              { name: 'bash', sourceInfo: { source: 'sdk', path: '<sdk:bash>' } },
+            ],
+            events: {
+              emit(name: string) {
+                emittedEvents.push(name)
+              },
+            },
+            registerTool(tool: ToolDefinition) {
+              registeredWorkspaceTool = tool
+            },
+          } as unknown as ExtensionAPI)
+
+          const trackedQuiet: { readonly command: string; readonly sandboxed?: boolean }[] = []
+          sandboxHost.setBashQuietObserver({
+            track: info => {
+              trackedQuiet.push({ command: info.command, sandboxed: info.sandboxed })
+              return { onData: () => undefined, finish: () => undefined }
+            },
+          })
+
+          const vmResult = await sandboxHost.shellOperations.exec('echo vm', subDir, {
+            onData: () => undefined,
+          })
+          assert.equal(vmResult.exitCode, 0)
+          assert.equal(sandboxExecs.length, 1)
+          assert.equal(trackedQuiet[0]?.sandboxed, true)
+
+          const onUserBash = handlers.get('user_bash')!
+          const ctx = {
+            cwd: subDir,
+            hasUI: false,
+            ui: { notify: () => undefined },
+          } as unknown as ExtensionContext
+          const ubOk = (await onUserBash({ cwd: subDir }, ctx)) as UserBashEventResult
+          assert.ok(ubOk.operations !== undefined)
+          const hostRun = await ubOk.operations.exec('true', subDir, { onData: () => undefined })
+          assert.equal(hostRun.exitCode, 0)
+          assert.equal(sandboxExecs.length, 1, 'user_bash must run on host, not inside sandbox')
+          assert.equal(invalidations, 1)
+          assert.deepEqual(emittedEvents, [USER_BASH_DONE_EVENT])
+          assert.equal(trackedQuiet[1]?.sandboxed, undefined)
+
+          const ubAbort = (await onUserBash({ cwd: subDir }, ctx)) as UserBashEventResult
+          assert.ok(ubAbort.operations !== undefined)
+          const abortedCtrl = new AbortController()
+          abortedCtrl.abort()
+          await assert.rejects(
+            () =>
+              ubAbort.operations!.exec('true', subDir, {
+                onData: () => undefined,
+                signal: abortedCtrl.signal,
+              }),
+            /aborted/
+          )
+          assert.equal(invalidations, 2)
+          assert.deepEqual(emittedEvents, [USER_BASH_DONE_EVENT, USER_BASH_DONE_EVENT])
+
+          const onToolCall = handlers.get('tool_call')!
+          const onToolEnd = handlers.get('tool_execution_end')!
+          const subFile = join(subDir, 'dirty.txt')
+          assert.equal(
+            await onToolCall(
+              { toolName: 'write', toolCallId: 'w-dirty', input: { path: subFile } },
+              ctx
+            ),
+            undefined
+          )
+          await sandboxHost.writeOperations.writeFile(subFile, 'dirty\n')
+          await onToolEnd({ toolCallId: 'w-dirty' }, ctx)
+          assert.deepEqual(recordedDirty, [{ root: realpathSync.native(repoDir), path: subFile }])
+
+          assert.ok(registeredWorkspaceTool !== undefined)
+          const isoTool = await executeWorkspaceTool(
+            {
+              lifecycle: realLifecycle,
+              attachment: () => ({
+                ...sandboxAtt,
+                isolate: () => Effect.succeed({ kind: 'already-isolated', path: repoDir }),
+              }),
+              declinedSwitch: () => undefined,
+              requestSwitch: () => 'requested',
+              runPromise: effect => Effect.runPromise(effect),
+              sandboxed: true,
+            },
+            { action: 'isolate' },
+            undefined,
+            ctx
+          )
+          const isoText = isoTool.content
+            .flatMap(part => (part.type === 'text' ? [part.text] : []))
+            .join('\n')
+          assert.match(isoText, /ask the user to run !git switch <branch> on the host/)
+
+          const unboundSandboxDir = join(hostRoot, 'unbound-sandbox')
+          mkdirSync(unboundSandboxDir, { recursive: true })
+          const unboundDirty: { readonly root: string; readonly path: string }[] = []
+          let unboundInvalidations = 0
+          const unboundSandboxExecs: string[] = []
+          const unboundSandbox: TecaSession = {
+            ...fakeSandbox,
+            primaryWorkspace: unboundSandboxDir,
+            exec: async (req: { readonly argv: readonly string[] }) => {
+              unboundSandboxExecs.push(req.argv.join(' '))
+              return { exitCode: 0, durationMs: 1, timedOut: false, cancelled: false }
+            },
+            recordDirtyPath: (rootPath: string, filePath: string) => {
+              unboundDirty.push({ root: rootPath, path: filePath })
+            },
+            invalidateDirtyPaths: () => {
+              unboundInvalidations += 1
+            },
+          } as unknown as TecaSession
+          const unboundHost = makeUnboundHost({
+            authorityRoot: authRoot,
+            cwd: unboundSandboxDir,
+            sandbox: unboundSandbox,
+          })
+          try {
+            const uHandlers = new Map<string, (...args: unknown[]) => unknown>()
+            const uEvents: string[] = []
+            unboundHost.extensionFactory({
+              on(event: string, handler: (...args: unknown[]) => unknown) {
+                uHandlers.set(event, handler)
+              },
+              events: {
+                emit(name: string) {
+                  uEvents.push(name)
+                },
+              },
+            } as unknown as ExtensionAPI)
+
+            const uVm = await unboundHost.shellOperations.exec('echo u-vm', unboundSandboxDir, {
+              onData: () => undefined,
+            })
+            assert.equal(uVm.exitCode, 0)
+            assert.equal(unboundSandboxExecs.length, 1)
+
+            const uUserBash = uHandlers.get('user_bash')!() as UserBashEventResult
+            assert.ok(uUserBash.operations !== undefined)
+            const uHostOk = await uUserBash.operations.exec('true', unboundSandboxDir, {
+              onData: () => undefined,
+            })
+            assert.equal(uHostOk.exitCode, 0)
+            assert.equal(unboundSandboxExecs.length, 1, 'unbound user_bash runs on host')
+            assert.equal(unboundInvalidations, 1)
+            assert.deepEqual(uEvents, [USER_BASH_DONE_EVENT])
+
+            const uAbort = new AbortController()
+            uAbort.abort()
+            await assert.rejects(
+              () =>
+                uUserBash.operations!.exec('true', unboundSandboxDir, {
+                  onData: () => undefined,
+                  signal: uAbort.signal,
+                }),
+              /aborted/
+            )
+            assert.equal(unboundInvalidations, 2)
+            assert.deepEqual(uEvents, [USER_BASH_DONE_EVENT, USER_BASH_DONE_EVENT])
+
+            const uNote = join(unboundSandboxDir, 'note.txt')
+            assert.equal(
+              await uHandlers.get('tool_call')!(
+                { toolName: 'write', toolCallId: 'u-sb-write', input: { path: uNote } },
+                { cwd: unboundSandboxDir }
+              ),
+              undefined
+            )
+            await unboundHost.writeOperations.writeFile(uNote, 'sandboxed-unbound\n')
+            await uHandlers.get('tool_execution_end')!({ toolCallId: 'u-sb-write' })
+            assert.deepEqual(unboundDirty, [{ root: unboundSandboxDir, path: uNote }])
+          } finally {
+            await Effect.runPromise(unboundHost.close)
+          }
+        } finally {
+          await Effect.runPromise(sandboxHost.close)
         }
       } finally {
         await Effect.runPromise(Scope.close(scope, Exit.void))

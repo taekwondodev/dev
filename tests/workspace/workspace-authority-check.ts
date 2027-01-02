@@ -24,7 +24,9 @@ import { canonicalGitWorkspace } from '../../src/workspace/git.ts'
 import { authorityPaths } from '../../src/workspace/authority-root.ts'
 import {
   acquirePathGates,
+  acquirePathGatesAsync,
   acquireStructureGate,
+  acquireStructureGateAsync,
   releaseGates,
 } from '../../src/workspace/runtime-coordination.ts'
 import { transaction } from '../../src/workspace/sqlite.ts'
@@ -54,6 +56,7 @@ const {
   initRepository,
   conversation,
   runChild,
+  runKilledChild,
   initPrimaryRepo,
   cleanup,
 } = makeAuthorityCheckContext('dev-workspace-authority-check-')
@@ -270,6 +273,7 @@ try {
     }
   )
 
+  const expectedManagedIds = new Set<string>()
   const activeContender = await claim(
     'an active foreign writer isolates a contender into an exact-HEAD worktree without transferring staged, untracked or ignored data; the host callback can reenter attach',
     async () => {
@@ -281,6 +285,7 @@ try {
       const activeDecision = await contender.authorize({ kind: 'write' })
       if (activeDecision.kind !== 'handoff') throw new Error('Contended writer was not isolated')
       const activeTarget = activeDecision.handoff.target
+      expectedManagedIds.add(activeTarget.workspaceId)
       assert.equal(activeTarget.origin, 'managed')
       assert.equal(git(['rev-parse', 'HEAD'], activeTarget.checkout), commit)
       let callbackSawBinding = false
@@ -362,18 +367,20 @@ try {
   )
 
   await claim(
-    'a repository whose provisioning failed midway blocks no other repository, and its next attachment resumes it',
+    'an unreadable .git directory or an unfinished provisioning workspace row blocks no other repository, and the unreadable repository attaches once readable again',
     async () => {
       const orphanRoot = join(sandbox, 'orphan-provisioning-authority')
       const orphans = await openLifecycle({ root: orphanRoot })
       const settledRepo = join(sandbox, 'orphan-settled-repo')
       const orphanRepo = join(sandbox, 'orphan-repo')
+      const midwayRepo = join(sandbox, 'orphan-midway-repo')
       initRepository(settledRepo, 'file.txt', 'settled\n')
       initRepository(orphanRepo, 'file.txt', 'orphan\n')
+      initRepository(midwayRepo, 'file.txt', 'midway\n')
       const readIn = async (name: string, cwd: string) => {
         const attachment = await orphans.attach({ conversation: conversation(name), cwd })
         try {
-          ready(await attachment.authorize({ kind: 'read' }))
+          return ready(await attachment.authorize({ kind: 'read' }))
         } finally {
           await attachment.close()
         }
@@ -383,12 +390,37 @@ try {
         const orphanGit = join(orphanRepo, '.git')
         chmodSync(orphanGit, 0o000)
         try {
-          await assert.rejects(() => readIn('orphan-failed', orphanRepo))
+          await assert.rejects(
+            () => readIn('orphan-failed', orphanRepo),
+            error => error instanceof WorkspaceError && error.outcome === 'blocked'
+          )
         } finally {
           chmodSync(orphanGit, 0o700)
         }
         await readIn('orphan-settled-after', settledRepo)
         await readIn('orphan-resumed', orphanRepo)
+
+        const midwayGrant = await readIn('orphan-midway-seed', midwayRepo)
+        const db = new DatabaseSync(authorityPaths(orphanRoot).database)
+        try {
+          const row = db
+            .prepare('SELECT payload FROM workspaces WHERE id = ?')
+            .get(midwayGrant.workspaceId) as { readonly payload: string }
+          const parsed = JSON.parse(row.payload) as Record<string, unknown>
+          db.prepare('UPDATE workspaces SET status = ?, payload = ? WHERE id = ?').run(
+            'provisioning',
+            JSON.stringify({ ...parsed, status: 'provisioning' }),
+            midwayGrant.workspaceId
+          )
+        } finally {
+          db.close()
+        }
+        await expectWorkspaceError(
+          readIn('orphan-midway-blocked', midwayRepo),
+          'review-required',
+          /Worktree creation may be unfinished/
+        )
+        await readIn('orphan-settled-during-provisioning', settledRepo)
       } finally {
         await orphans.close()
       }
@@ -410,6 +442,7 @@ try {
       })
       const pausedDecision = await pausedContender.authorize({ kind: 'write' })
       if (pausedDecision.kind !== 'handoff') throw new Error('Paused reservation was not isolated')
+      expectedManagedIds.add(pausedDecision.handoff.target.workspaceId)
       assert.equal(pausedDecision.handoff.target.origin, 'managed')
       assert.equal(git(['rev-parse', 'HEAD'], pausedDecision.handoff.target.checkout), pausedCommit)
       await pausedContender.handoff(pausedDecision.handoff, async () => 'confirmed')
@@ -724,7 +757,7 @@ try {
       assert.equal(retaken.checkout, unbornRepo)
       await returning.close()
 
-      await runChild(`
+      await runKilledChild(`
         import { openLifecycle } from ${JSON.stringify(moduleUrl)}
         const lifecycle = await openLifecycle({ root: ${JSON.stringify(root)} })
         const attachment = await lifecycle.attach({ conversation: ${JSON.stringify(conversation('unborn-crashed'))}, cwd: ${JSON.stringify(unbornRepo)} })
@@ -732,10 +765,7 @@ try {
         const run = await attachment.authorize({ kind: 'write', execution })
         await attachment.reportExecution(run.grant, { kind: 'launch-intent', execution })
         process.kill(process.pid, 'SIGKILL')
-      `).then(
-        () => assert.fail('the crashing child must not exit cleanly'),
-        () => undefined
-      )
+      `)
       const crashedTask = (await lifecycle.inspect({ cwd: unbornRepo }))[0]?.taskId
       assert.ok(crashedTask !== undefined && crashedTask !== left.taskId)
       const afterCrash = await lifecycle.attach({
@@ -894,6 +924,8 @@ try {
           delegating.authorize({ kind: 'delegated-write' }),
         ])
       ).map(ready)
+      expectedManagedIds.add(delegatedResult.workspaceId)
+      expectedManagedIds.add(secondDelegated.workspaceId)
       assert.equal(delegatedResult.origin, 'managed')
       assert.notEqual(delegatedResult.checkout, firstGrant.checkout)
       assert.equal(git(['rev-parse', 'HEAD'], delegatedResult.checkout), commit)
@@ -998,13 +1030,27 @@ try {
             delegated.binding.conversation.sessionId,
         'the contender is bound to a managed worktree of another conversation'
       )
-      for (const cwd of [plain, root, elsewhere.checkout, otherConversationWorktree])
-        await expectWorkspaceError(delegated.authorize({ kind: 'delegated-write', cwd }), 'invalid')
+      await expectWorkspaceError(
+        delegated.authorize({ kind: 'delegated-write', cwd: plain }),
+        'invalid',
+        /not inside another Git checkout/
+      )
+      for (const cwd of [root, elsewhere.checkout, otherConversationWorktree])
+        await expectWorkspaceError(
+          delegated.authorize({ kind: 'delegated-write', cwd }),
+          'invalid',
+          /dev private storage/
+        )
       await expectWorkspaceError(
         delegated.authorize({ kind: 'write', cwd: foreignRepo }),
-        'invalid'
+        'invalid',
+        /outside this conversation's checkout/
       )
-      await expectWorkspaceError(delegated.authorize({ kind: 'read', cwd: foreignRepo }), 'invalid')
+      await expectWorkspaceError(
+        delegated.authorize({ kind: 'read', cwd: foreignRepo }),
+        'invalid',
+        /outside this conversation's checkout/
+      )
       return elsewhere
     }
   )
@@ -1377,8 +1423,15 @@ try {
     const authorityAlias = join(sandbox, 'authority-symlink')
     symlinkSync(isolatedAuthorityPath, authorityAlias, 'dir')
     const aliasInspector = await openLifecycle({ root: authorityAlias })
-    await expectWorkspaceError(aliasInspector.inspect({}), 'unavailable')
-    await aliasInspector.close()
+    try {
+      await expectWorkspaceError(
+        aliasInspector.inspect({}),
+        'unavailable',
+        /Dev storage cannot be a symlink/
+      )
+    } finally {
+      await aliasInspector.close()
+    }
   })
 
   await claim(
@@ -1429,22 +1482,70 @@ try {
   }
   const executionGrant = ready(await first.authorize({ kind: 'write', execution }))
   await claim(
-    "a child's validation accepts the parent's live grant and refuses a malformed grant as invalid and a moved one for review",
+    "a child's validation accepts the parent's live grant and refuses a malformed grant as invalid and a moved, cross-namespace, or symlink-replaced cwd grant for review",
     async () => {
       assert.notEqual(executionGrant.useId, firstGrant.useId)
       assert.equal(executionGrant.acquisitionId, firstGrant.acquisitionId)
       await lifecycle.validate(executionGrant)
       await expectWorkspaceError(
         lifecycle.validate({ ...executionGrant, cwd: sandbox }),
-        'review-required'
+        'review-required',
+        /outside the permitted checkout/
       )
       await expectWorkspaceError(
         lifecycle.validate({
           ...firstGrant,
           workspaceId: 'not-a-uuid',
         } as unknown as WorkspaceGrant),
-        'invalid'
+        'invalid',
+        /checkout permission/
       )
+
+      const otherAuthority = await openLifecycle({
+        root: join(sandbox, 'other-validate-authority'),
+      })
+      try {
+        const otherAttachment = await otherAuthority.attach({
+          conversation: conversation('other-validate'),
+          cwd: repo,
+        })
+        try {
+          const otherGrant = ready(await otherAttachment.authorize({ kind: 'read' }))
+          await expectWorkspaceError(
+            lifecycle.validate(otherGrant),
+            'review-required',
+            /does not match dev storage/
+          )
+        } finally {
+          await otherAttachment.close()
+        }
+      } finally {
+        await otherAuthority.close()
+      }
+
+      const validateSub = join(repo, 'validate-sub')
+      const validateSubBackup = `${validateSub}.backup`
+      mkdirSync(validateSub)
+      const subAttachment = await lifecycle.attach({
+        conversation: conversation('validate-sub'),
+        cwd: validateSub,
+      })
+      try {
+        const subGrant = ready(await subAttachment.authorize({ kind: 'read' }))
+        assert.equal(subGrant.cwd, validateSub)
+        await lifecycle.validate(subGrant)
+        renameSync(validateSub, validateSubBackup)
+        symlinkSync(validateSubBackup, validateSub)
+        await expectWorkspaceError(
+          lifecycle.validate(subGrant),
+          'review-required',
+          /does not match the permitted path|unavailable/
+        )
+      } finally {
+        await subAttachment.close()
+        rmSync(validateSub, { recursive: true, force: true })
+        rmSync(validateSubBackup, { recursive: true, force: true })
+      }
     }
   )
 
@@ -1495,6 +1596,7 @@ try {
       const unresolvedDecision = await unresolvedContender.authorize({ kind: 'write' })
       if (unresolvedDecision.kind !== 'handoff')
         throw new Error('A writer contending with an unknown use was not isolated')
+      expectedManagedIds.add(unresolvedDecision.handoff.target.workspaceId)
       assert.equal(git(['rev-parse', 'HEAD'], unresolvedDecision.handoff.target.checkout), commit)
       await unresolvedContender.handoff(unresolvedDecision.handoff, async () => 'cancelled')
       await unresolvedContender.close()
@@ -1549,6 +1651,18 @@ try {
           workspaceId: delegatedGrant.workspaceId,
         },
       })
+      await expectWorkspaceError(
+        reopened.attach({
+          conversation: conversation('delegated'),
+          cwd: repo,
+          selection: {
+            taskId: firstGrant.taskId!,
+            workspaceId: firstGrant.workspaceId,
+          },
+        }),
+        'review-required',
+        /already works in another checkout/
+      )
       const resumedGrant = ready(await resumed.authorize({ kind: 'write' }))
       assert.equal(resumedGrant.workspaceId, delegatedGrant.workspaceId)
       assert.equal(resumedGrant.checkout, delegatedGrant.checkout)
@@ -1568,6 +1682,26 @@ try {
         'Using the selected checkout and its files. Nothing is copied'
       )
       await handoffSession.close()
+      await expectWorkspaceError(
+        reopened.attach({
+          conversation: conversation('handoff-session'),
+          cwd: repo,
+        }),
+        'review-required',
+        /can only reopen its selected destination/
+      )
+      await expectWorkspaceError(
+        reopened.attach({
+          conversation: conversation('handoff-session'),
+          cwd: transition.target.checkout,
+          selection: {
+            taskId: firstGrant.taskId!,
+            workspaceId: firstGrant.workspaceId,
+          },
+        }),
+        'review-required',
+        /can only reopen its selected destination/
+      )
       const reopenedHandoff = await reopened.attach({
         conversation: conversation('handoff-session'),
         cwd: transition.target.checkout,
@@ -1580,12 +1714,13 @@ try {
       await reopenedHandoff.handoff(transition, async () => 'confirmed')
       assert.equal(reopenedHandoff.binding.workspaceId, delegatedGrant.workspaceId)
       await reopenedHandoff.close()
-      assert.equal(
-        (await reopened.inspect({})).filter(
+      const observedManagedIds = (await reopened.inspect({}))
+        .filter(
           view => view.origin === 'managed' && view.repositoryId !== foreignGrant.repositoryId
-        ).length,
-        5
-      )
+        )
+        .map(view => view.workspaceId)
+        .toSorted()
+      assert.deepEqual(observedManagedIds, [...expectedManagedIds].toSorted())
       await reopened.close()
     }
   )
@@ -1658,7 +1793,7 @@ try {
   )
 
   await claim(
-    'the authority reuses its catalog and shard connections across operations and drops a catalog connection whose file moved',
+    'the authority reuses its SQLite connection across operations and drops a connection whose file moved',
     () => {
       const authority = new WorkspaceAuthority(join(sandbox, 'retained-reuse-authority'))
       const { close } = DatabaseSync.prototype
@@ -2112,7 +2247,7 @@ try {
         '~',
         `file://${join(traversalOutside, 'escape.txt')}`,
       ])
-        await expectWorkspaceError(nativeWriteTo(requested), 'invalid')
+        await expectWorkspaceError(nativeWriteTo(requested), 'invalid', /traverse|literal/)
       for (const literal of ['@types/global.d.ts', '会議\u3000メモ.md']) {
         const admitted = ready(await nativeWriteTo(literal))
         assert.equal(admitted.path, join(traversalRepo, literal))
@@ -2121,7 +2256,17 @@ try {
       assert.ok(!existsSync(join(traversalOutside, 'escape.txt')))
       assert.ok(!existsSync(join(traversalOutside, 'inner', 'escape.txt')))
       mkdirSync(join(traversalRepo, 'vendor', '.git'), { recursive: true })
-      await expectWorkspaceError(nativeWriteTo('vendor/escape.txt'), 'invalid')
+      await expectWorkspaceError(
+        nativeWriteTo('vendor/escape.txt'),
+        'invalid',
+        /unrecognized \.git entry/
+      )
+      initRepository(join(traversalRepo, 'nested-repo'), 'file.txt', 'nested\n')
+      await expectWorkspaceError(
+        nativeWriteTo('nested-repo/escape.txt'),
+        'invalid',
+        /Write permission covers only this checkout/
+      )
       const traversalAdmitted = ready(await nativeWriteTo('tracked.txt'))
       assert.equal(traversalAdmitted.path, join(traversalRepo, 'tracked.txt'))
       await traversalAttachment.reportExecution(traversalAdmitted, { kind: 'operation-started' })
@@ -2210,25 +2355,67 @@ try {
         const a1 = await isoLifecycle.attach({ conversation: conversation('iso-1'), cwd: isoRepo })
         await expectWorkspaceError(
           a1.isolate({ branch: 'feature/existing', newBranch: 'other' }),
-          'invalid'
+          'invalid',
+          /cannot combine branch/i
         )
         await expectWorkspaceError(
           a1.isolate({ branch: 'feature/existing', from: 'main' }),
-          'invalid'
+          'invalid',
+          /cannot combine branch/i
         )
-        await expectWorkspaceError(a1.isolate({ branch: '-bad' }), 'invalid')
-        await expectWorkspaceError(a1.isolate({ newBranch: 'HEAD' }), 'invalid')
-        await expectWorkspaceError(a1.isolate({ newBranch: '@{-1}' }), 'invalid')
-        await expectWorkspaceError(a1.isolate({ branch: '@{-1}' }), 'invalid')
-        await expectWorkspaceError(a1.isolate({ branch: 'does-not-exist' }), 'invalid')
-        await expectWorkspaceError(a1.isolate({ branch: 'main' }), 'blocked')
-        await expectWorkspaceError(a1.isolate({ branch: 'prunable-branch' }), 'blocked')
-        await expectWorkspaceError(a1.isolate({ newBranch: 'feature/existing' }), 'invalid')
-        await expectWorkspaceError(a1.isolate({ newBranch: 'feature' }), 'invalid')
-        await expectWorkspaceError(a1.isolate({ newBranch: 'feature/existing/child' }), 'invalid')
-        await expectWorkspaceError(a1.isolate({ newBranch: 'v1' }), 'invalid')
-        await expectWorkspaceError(a1.isolate({ newBranch: 'v1/sub' }), 'invalid')
-        await expectWorkspaceError(a1.isolate({ from: 'no-such-ref' }), 'invalid')
+        await expectWorkspaceError(a1.isolate({ branch: '-bad' }), 'invalid', /leading dash/)
+        await expectWorkspaceError(
+          a1.isolate({ newBranch: 'HEAD' }),
+          'invalid',
+          /Invalid newBranch name/
+        )
+        await expectWorkspaceError(
+          a1.isolate({ newBranch: '@{-1}' }),
+          'invalid',
+          /Invalid newBranch name/
+        )
+        await expectWorkspaceError(
+          a1.isolate({ branch: '@{-1}' }),
+          'invalid',
+          /Invalid branch name/
+        )
+        await expectWorkspaceError(
+          a1.isolate({ branch: 'does-not-exist' }),
+          'invalid',
+          /Local branch does not exist/
+        )
+        await expectWorkspaceError(a1.isolate({ branch: 'main' }), 'blocked', /already checked out/)
+        await expectWorkspaceError(
+          a1.isolate({ branch: 'prunable-branch' }),
+          'blocked',
+          /already checked out/
+        )
+        await expectWorkspaceError(
+          a1.isolate({ newBranch: 'feature/existing' }),
+          'invalid',
+          /already exists/
+        )
+        await expectWorkspaceError(
+          a1.isolate({ newBranch: 'feature' }),
+          'invalid',
+          /conflicts with existing branch/
+        )
+        await expectWorkspaceError(
+          a1.isolate({ newBranch: 'feature/existing/child' }),
+          'invalid',
+          /conflicts with existing branch/
+        )
+        await expectWorkspaceError(a1.isolate({ newBranch: 'v1' }), 'invalid', /already exists/)
+        await expectWorkspaceError(
+          a1.isolate({ newBranch: 'v1/sub' }),
+          'invalid',
+          /conflicts with existing branch/
+        )
+        await expectWorkspaceError(
+          a1.isolate({ from: 'no-such-ref' }),
+          'invalid',
+          /Cannot resolve start ref/
+        )
 
         const onExisting = await a1.isolate({ branch: 'feature/existing' })
         assert.equal(onExisting.kind, 'handoff')
@@ -2243,7 +2430,11 @@ try {
         assert.equal(existsSync(join(a1.binding.cwd, 'uncommitted.txt')), false)
         assert.equal(readFileSync(join(isoRepo, 'uncommitted.txt'), 'utf8'), 'keep untouched\n')
 
-        await expectWorkspaceError(a1.isolate({ branch: 'a', newBranch: 'b' }), 'invalid')
+        await expectWorkspaceError(
+          a1.isolate({ branch: 'a', newBranch: 'b' }),
+          'invalid',
+          /cannot combine branch/i
+        )
         const already = await a1.isolate({ newBranch: 'ignored' })
         assert.equal(already.kind, 'already-isolated')
         if (already.kind !== 'already-isolated') throw new Error('Expected already-isolated')
@@ -2341,8 +2532,8 @@ try {
   )
 
   await claim(
-    'runtime lock-order assertions forbid waiting on a repository structure gate while holding a path gate and forbid acquiring any gate inside an active SQLite transaction, while allowing non-blocking waitMs=0 structure acquisition',
-    () => {
+    'runtime lock-order assertions forbid waiting on a repository structure gate while holding a path gate (including refcounted and async gates) and forbid acquiring any gate inside an active SQLite transaction, while allowing non-blocking waitMs=0 structure acquisition',
+    async () => {
       const gateRoot = join(sandbox, 'lock-order-root')
       const paths = authorityPaths(gateRoot)
       mkdirSync(paths.gates, { recursive: true, mode: 0o700 })
@@ -2356,6 +2547,10 @@ try {
           () => acquireStructureGate(paths, { commonPath: join(repo, '.git') }, repoId, 250),
           /Lock order violation/
         )
+        await assert.rejects(
+          acquireStructureGateAsync(paths, { commonPath: join(repo, '.git') }, repoId, 250),
+          /Lock order violation/
+        )
         const nonBlocking = acquireStructureGate(
           paths,
           { commonPath: join(repo, '.git') },
@@ -2363,6 +2558,13 @@ try {
           0
         )
         nonBlocking()
+        const nonBlockingAsync = await acquireStructureGateAsync(
+          paths,
+          { commonPath: join(repo, '.git') },
+          repoId,
+          0
+        )
+        nonBlockingAsync()
         const siblingBare = acquireStructureGate(
           paths,
           { commonPath: join(sandbox, 'sibling.git') },
@@ -2373,12 +2575,51 @@ try {
       } finally {
         releaseGates(pathGates)
       }
+
+      const firstReaderGate = acquirePathGates(paths, repo, 'reader')
+      const secondReaderGate = await acquirePathGatesAsync(paths, repo, 'reader')
+      let secondReleased = false
+      try {
+        releaseGates(firstReaderGate)
+        assert.throws(
+          () => acquireStructureGate(paths, { commonPath: join(repo, '.git') }, repoId, 250),
+          /Lock order violation/
+        )
+        await assert.rejects(
+          acquireStructureGateAsync(paths, { commonPath: join(repo, '.git') }, repoId, 250),
+          /Lock order violation/
+        )
+        releaseGates(secondReaderGate)
+        secondReleased = true
+        const afterBothReleased = acquireStructureGate(
+          paths,
+          { commonPath: join(repo, '.git') },
+          repoId,
+          250
+        )
+        afterBothReleased()
+        const afterBothReleasedAsync = await acquireStructureGateAsync(
+          paths,
+          { commonPath: join(repo, '.git') },
+          repoId,
+          250
+        )
+        afterBothReleasedAsync()
+      } finally {
+        releaseGates(firstReaderGate)
+        if (!secondReleased) releaseGates(secondReaderGate)
+      }
+
       const managedPath = join(paths.worktrees, repoId, '00000000-0000-4000-8000-000000000077')
       mkdirSync(managedPath, { recursive: true, mode: 0o700 })
       const managedGates = acquirePathGates(paths, managedPath, 'writer')
       try {
         assert.throws(
           () => acquireStructureGate(paths, { commonPath: join(repo, '.git') }, repoId, 250),
+          /Lock order violation/
+        )
+        await assert.rejects(
+          acquireStructureGateAsync(paths, { commonPath: join(repo, '.git') }, repoId, 250),
           /Lock order violation/
         )
       } finally {
@@ -2407,6 +2648,21 @@ try {
             }),
           /Lock order violation/
         )
+        let asyncStructureRejection: Promise<unknown> | undefined
+        let asyncPathRejection: Promise<unknown> | undefined
+        transaction(db, () => {
+          asyncStructureRejection = acquireStructureGateAsync(
+            paths,
+            { commonPath: join(repo, '.git') },
+            repoId,
+            0
+          )
+          asyncPathRejection = acquirePathGatesAsync(paths, repo, 'reader')
+          asyncStructureRejection.catch(() => undefined)
+          asyncPathRejection.catch(() => undefined)
+        })
+        await assert.rejects(asyncStructureRejection!, /Lock order violation/)
+        await assert.rejects(asyncPathRejection!, /Lock order violation/)
         const afterRollback = acquireStructureGate(
           paths,
           { commonPath: join(repo, '.git') },
@@ -2429,6 +2685,21 @@ try {
         conversation: conversation('tracking-conv'),
         cwd: trackingRepo,
       })
+      const execEarly = { ...execution, attemptId: 'tracking-early' }
+      const grantEarly = ready(await attachment.authorize({ kind: 'write', execution: execEarly }))
+      for (const tracking of ['rpc', 'in-process'] as const)
+        await assert.rejects(
+          attachment.reportExecution(grantEarly, { kind: 'started', tracking }),
+          error =>
+            error instanceof WorkspaceError &&
+            error.outcome === 'review-required' &&
+            /Dev must verify the process before letting code run/.test(error.message)
+        )
+      await attachment.reportExecution(grantEarly, {
+        kind: 'launch-failed',
+        reason: 'early guard verified',
+      })
+
       const execA = { ...execution, attemptId: 'tracking-a' }
       const grantA = ready(await attachment.authorize({ kind: 'write', execution: execA }))
       await attachment.reportExecution(grantA, { kind: 'launch-intent', execution: execA })
@@ -2448,6 +2719,16 @@ try {
           error.outcome === 'invalid' &&
           /tracking/.test(error.message)
       )
+      await assert.rejects(
+        attachment.reportExecution(grantA, {
+          kind: 'started',
+          tracking: 'bogus',
+        } as unknown as WorkspaceExecutionFact),
+        error =>
+          error instanceof WorkspaceError &&
+          error.outcome === 'invalid' &&
+          /tracking|Expected/.test(error.message)
+      )
       await attachment.reportExecution(grantA, { kind: 'started', tracking: 'rpc' })
       await attachment.reportExecution(grantA, {
         kind: 'quiescent',
@@ -2462,6 +2743,14 @@ try {
         kind: 'spawned',
         process: { pid: 41099, parent: 40000, group: 41099, birth: 'tracking-birth' },
       })
+      for (const tracking of ['rpc', 'in-process'] as const)
+        await assert.rejects(
+          attachment.reportExecution(grantB, { kind: 'started', tracking }),
+          error =>
+            error instanceof WorkspaceError &&
+            error.outcome === 'review-required' &&
+            /Dev must verify the process before letting code run/.test(error.message)
+        )
       await attachment.reportExecution(grantB, { kind: 'started', tracking: 'process' })
       await attachment.reportExecution(grantB, {
         kind: 'quiescent',
@@ -2473,6 +2762,193 @@ try {
       await trackingLifecycle.close()
     }
   })
+
+  await claim(
+    'hasForeignWriter detects active foreign writers for both root and subdirectory readers, returns false for the writer itself, and fails closed after close',
+    async () => {
+      const fwRepo = join(sandbox, 'foreign-writer-repo')
+      initRepository(fwRepo, 'tracked.txt', 'foreign writer fixture\n')
+      const fwSub = join(fwRepo, 'nested', 'sub')
+      mkdirSync(fwSub, { recursive: true })
+      const fwLifecycle = await openLifecycle({ root: join(sandbox, 'foreign-writer-authority') })
+      let rootReader: TestAttachment | undefined
+      let subReader: TestAttachment | undefined
+      let writer: TestAttachment | undefined
+      let subWriter: TestAttachment | undefined
+      try {
+        rootReader = await fwLifecycle.attach({
+          conversation: conversation('fw-root-reader'),
+          cwd: fwRepo,
+        })
+        subReader = await fwLifecycle.attach({
+          conversation: conversation('fw-sub-reader'),
+          cwd: fwSub,
+        })
+        assert.equal(rootReader.binding.checkout, fwRepo)
+        assert.equal(subReader.binding.checkout, fwRepo)
+        assert.equal(subReader.binding.cwd, fwSub)
+        assert.equal(rootReader.effect.hasForeignWriter?.(), false)
+        assert.equal(subReader.effect.hasForeignWriter?.(), false)
+
+        writer = await fwLifecycle.attach({
+          conversation: conversation('fw-writer'),
+          cwd: fwRepo,
+        })
+        const writerGrant = ready(await writer.authorize({ kind: 'write' }))
+        assert.ok(writerGrant.taskId !== undefined)
+        assert.equal(
+          rootReader.effect.hasForeignWriter?.(),
+          true,
+          'root reader detects foreign writer on checkout'
+        )
+        assert.equal(
+          subReader.effect.hasForeignWriter?.(),
+          true,
+          'subdirectory reader detects foreign writer on checkout root'
+        )
+        assert.equal(
+          writer.effect.hasForeignWriter?.(),
+          false,
+          'attachment holding its own writer lock reports no foreign writer'
+        )
+        await writer.close()
+        assert.equal(writer.effect.hasForeignWriter?.(), true, 'closed writer fails closed')
+        writer = undefined
+
+        assert.equal(rootReader.effect.hasForeignWriter?.(), false)
+        assert.equal(subReader.effect.hasForeignWriter?.(), false)
+
+        await fwLifecycle.release(writerGrant.taskId)
+        subWriter = await fwLifecycle.attach({
+          conversation: conversation('fw-sub-writer'),
+          cwd: fwSub,
+        })
+        ready(await subWriter.authorize({ kind: 'write' }))
+        assert.equal(subWriter.binding.cwd, fwSub)
+        assert.equal(subWriter.binding.checkout, fwRepo)
+        assert.equal(
+          subWriter.effect.hasForeignWriter?.(),
+          false,
+          'subdirectory writer holding its own lock reports no foreign writer'
+        )
+        assert.equal(
+          rootReader.effect.hasForeignWriter?.(),
+          true,
+          'root reader detects foreign writer attached at subdirectory'
+        )
+        assert.equal(
+          subReader.effect.hasForeignWriter?.(),
+          true,
+          'subdirectory reader detects foreign writer attached at subdirectory'
+        )
+
+        await rootReader.close()
+        assert.equal(
+          rootReader.effect.hasForeignWriter?.(),
+          true,
+          'closed root reader fails closed'
+        )
+        rootReader = undefined
+        await subReader.close()
+        assert.equal(subReader.effect.hasForeignWriter?.(), true, 'closed sub reader fails closed')
+        subReader = undefined
+      } finally {
+        await subWriter?.close()
+        await writer?.close()
+        await subReader?.close()
+        await rootReader?.close()
+        await fwLifecycle.close()
+      }
+    }
+  )
+
+  await claim(
+    'selection.preserveCwd keeps an existing subdirectory inside the selected checkout and falls back to checkout root when omitted, false, missing, or outside',
+    async () => {
+      const pcRepo = join(sandbox, 'preserve-cwd-repo')
+      initRepository(pcRepo, 'tracked.txt', 'preserve cwd fixture\n')
+      const deepSub = join(pcRepo, 'packages', 'app')
+      mkdirSync(deepSub, { recursive: true })
+      const outsideDir = join(sandbox, 'preserve-cwd-outside')
+      mkdirSync(outsideDir, { recursive: true })
+      const pcLifecycle = await openLifecycle({ root: join(sandbox, 'preserve-cwd-authority') })
+      try {
+        const seed = await pcLifecycle.attach({
+          conversation: conversation('pc-seed'),
+          cwd: pcRepo,
+        })
+        const seedGrant = ready(await seed.authorize({ kind: 'write' }))
+        assert.ok(seedGrant.taskId !== undefined)
+        const baseSelection = {
+          taskId: seedGrant.taskId,
+          workspaceId: seedGrant.workspaceId,
+        }
+        await seed.close()
+
+        const preserved = await pcLifecycle.attach({
+          conversation: conversation('pc-preserved'),
+          cwd: deepSub,
+          selection: { ...baseSelection, preserveCwd: true },
+        })
+        try {
+          assert.equal(preserved.binding.cwd, deepSub)
+          assert.equal(preserved.binding.checkout, pcRepo)
+        } finally {
+          await preserved.close()
+        }
+
+        const missingSub = await pcLifecycle.attach({
+          conversation: conversation('pc-missing-sub'),
+          cwd: join(pcRepo, 'does-not-exist'),
+          selection: { ...baseSelection, preserveCwd: true },
+        })
+        try {
+          assert.equal(missingSub.binding.cwd, pcRepo)
+          assert.equal(missingSub.binding.checkout, pcRepo)
+        } finally {
+          await missingSub.close()
+        }
+
+        const outside = await pcLifecycle.attach({
+          conversation: conversation('pc-outside'),
+          cwd: outsideDir,
+          selection: { ...baseSelection, preserveCwd: true },
+        })
+        try {
+          assert.equal(outside.binding.cwd, pcRepo)
+          assert.equal(outside.binding.checkout, pcRepo)
+        } finally {
+          await outside.close()
+        }
+
+        const omitted = await pcLifecycle.attach({
+          conversation: conversation('pc-omitted'),
+          cwd: deepSub,
+          selection: baseSelection,
+        })
+        try {
+          assert.equal(omitted.binding.cwd, pcRepo)
+          assert.equal(omitted.binding.checkout, pcRepo)
+        } finally {
+          await omitted.close()
+        }
+
+        const disabled = await pcLifecycle.attach({
+          conversation: conversation('pc-false'),
+          cwd: deepSub,
+          selection: { ...baseSelection, preserveCwd: false },
+        })
+        try {
+          assert.equal(disabled.binding.cwd, pcRepo)
+          assert.equal(disabled.binding.checkout, pcRepo)
+        } finally {
+          await disabled.close()
+        }
+      } finally {
+        await pcLifecycle.close()
+      }
+    }
+  )
 
   console.log(
     JSON.stringify(

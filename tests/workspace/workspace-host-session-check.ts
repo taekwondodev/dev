@@ -1217,7 +1217,11 @@ try {
         assert.equal(readFileSync(join(paused.checkout, 'back.txt'), 'utf8'), 'back\n')
         assert.equal(dialog.asked.length, 1, 'the resumed task writes its checkout unasked')
       } finally {
-        if (shellPid !== undefined) process.kill(shellPid)
+        if (shellPid !== undefined) {
+          try {
+            process.kill(shellPid)
+          } catch {}
+        }
         await opened.close()
       }
     }
@@ -1716,18 +1720,22 @@ try {
         }
       }
     )
+  else
+    process.stderr.write(
+      'skipped case-insensitive conversation spelling check on case-sensitive filesystem\n'
+    )
 
-  for (const [replacement, order, withdrawalDelayMs] of [
-    ['new', 'before', 0],
-    ['resume', 'before', 0],
-    ['resume', 'after', 0],
-    ['new', 'before', 1500],
+  for (const [replacement, order, outlastsReplacement] of [
+    ['new', 'before', false],
+    ['resume', 'before', false],
+    ['resume', 'after', false],
+    ['new', 'before', true],
   ] as const)
     await claim(
-      `a /${replacement} that starts ${order} a contended work call's admission request withdraws the handoff${withdrawalDelayMs > 0 ? ' even when the withdrawal outlasts the replacement' : ''} and tells the old conversation why no switch was requested: the next session stays usable and the old conversation can be resumed`,
+      `a /${replacement} that starts ${order} a contended work call's admission request withdraws the handoff${outlastsReplacement ? ' even when the withdrawal outlasts the replacement' : ''} and tells the old conversation why no switch was requested: the next session stays usable and the old conversation can be resumed`,
       async () => {
         const { script: steps, offline: racing } = await offlineScript(
-          `host-session-${replacement}-${order}-${withdrawalDelayMs}`,
+          `host-session-${replacement}-${order}-${outlastsReplacement ? 'outlasts' : 'immediate'}`,
           [[workProcess]]
         )
         const other = storedConversation(racing, lead)
@@ -1738,6 +1746,16 @@ try {
         } = await attachLeadConversation()
         let started: Promise<unknown> | undefined
         let runtimeRef: Pi.AgentSessionRuntime | undefined
+        let releaseWithdrawal: (() => void) | undefined
+        const withdrawalGate = new Promise<void>(open => {
+          releaseWithdrawal = open
+        })
+        let withdrawalEntered = false
+        let withdrawalCompleted = false
+        let resolveWithdrawalSettled: (() => void) | undefined
+        const withdrawalSettled = new Promise<void>(done => {
+          resolveWithdrawalSettled = done
+        })
         const replacements = {
           new: () => runtimeRef?.newSession(),
           resume: () => runtimeRef?.switchSession(other.file),
@@ -1746,11 +1764,10 @@ try {
           before: (authorizing: Effect.Effect<WorkspaceAuthorization, WorkspaceError>) =>
             Effect.sync(() => {
               started = replacements[replacement]()
-            }).pipe(Effect.andThen(authorizing.pipe(Effect.delay(150)))),
+            }).pipe(Effect.andThen(authorizing)),
           after: (authorizing: Effect.Effect<WorkspaceAuthorization, WorkspaceError>) =>
             Effect.promise(async () => {
-              const admitted = Effect.runPromise(authorizing)
-              await Promise.resolve()
+              const admitted = await Effect.runPromise(authorizing)
               started = replacements[replacement]()
               return admitted
             }),
@@ -1761,11 +1778,22 @@ try {
             : raced.effect.authorize(operation)
 
         const slowWithdrawal: WorkspaceAttachment['handoff'] = (transition, replace) =>
-          raced.effect.handoff(transition, replace).pipe(Effect.delay(withdrawalDelayMs))
+          Effect.promise(async () => {
+            withdrawalEntered = true
+            await withdrawalGate
+          }).pipe(
+            Effect.andThen(raced.effect.handoff(transition, replace)),
+            Effect.ensuring(
+              Effect.sync(() => {
+                withdrawalCompleted = true
+                resolveWithdrawalSettled?.()
+              })
+            )
+          )
         const race = await openLeadHost({
           attachment: overriding(
             raced.effect,
-            withdrawalDelayMs > 0 ? { authorize, handoff: slowWithdrawal } : { authorize }
+            outlastsReplacement ? { authorize, handoff: slowWithdrawal } : { authorize }
           ),
           manager: raceManager,
           offline: racing,
@@ -1780,7 +1808,18 @@ try {
           )
           const replacing = started
           assert.ok(replacing)
+          if (outlastsReplacement) {
+            await waitFor(
+              'the held withdrawal to begin',
+              () => (withdrawalEntered ? true : undefined),
+              IN_MEMORY_POLL
+            )
+            assert.equal(withdrawalCompleted, false, 'withdrawal is held before release')
+            releaseWithdrawal?.()
+          }
           assert.deepEqual(await within(replacing, 20000, 'the replacement'), { cancelled: false })
+          if (outlastsReplacement)
+            await within(withdrawalSettled, 20000, 'the held withdrawal to settle')
           await unparked(race.host, 'the next session to leave the parked state')
           const refused = resultsIn(
             pi.SessionManager.open(raceConversation.sessionFile, sessionDir)
@@ -1802,6 +1841,7 @@ try {
           assert.equal(resolve(resumed.binding.cwd), resolve(lead))
           await resumed.close()
         } finally {
+          releaseWithdrawal?.()
           await race.close()
         }
       }
