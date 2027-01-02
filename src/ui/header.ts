@@ -6,11 +6,14 @@ import type { TerminalModule } from '../core/terminal-module.ts'
 import { isObject } from './shared.ts'
 
 const DEFAULT_LOGO_PATH = join(INSTALLATION_ROOT, 'src', 'ui', 'assets', 'logo.png')
+const HEADER_PAD_X = 1
+const HEADER_PAD = ' '.repeat(HEADER_PAD_X)
 const LOGO_ROWS = 4
+const LOGO_MAX_WIDTH = 16
 const LOGO_GAP = 2
 const MIN_TEXT_COLUMNS = 20
 const PROFILE_COLOR = 'syntaxNumber'
-const HINTS_FIXED_WIDTH = 66
+const HINTS_WIDTH = 30
 const NON_PRINTABLE_ASCII = /[^\x20-\x7e]/
 
 interface LogoAsset {
@@ -46,8 +49,6 @@ interface RenderCache {
   readonly lines: string[]
 }
 
-const formatMacKey = (key: string): string => key.replace(/(^|[+/])alt(?=[+/]|$)/gi, '$1option')
-
 const devProfile = (ctx: ExtensionContext): string | undefined => {
   const entries = ctx.sessionManager.getEntries()
   for (let index = entries.length - 1; index >= 0; index -= 1) {
@@ -62,7 +63,6 @@ const devProfile = (ctx: ExtensionContext): string | undefined => {
 
 const buildText = (
   theme: Theme,
-  tui: TerminalModule,
   profile: string | undefined,
   sandboxMode: 'teca' | 'no-sandbox' | 'broad-root' | undefined
 ): HeaderTextCache => {
@@ -89,32 +89,15 @@ const buildText = (
   else if (NON_PRINTABLE_ASCII.test(profile)) identityWidth = Number.POSITIVE_INFINITY
   else identityWidth = 4 + profile.length + sandboxWidth
 
-  const keybindings = tui.getKeybindings()
-  const interrupt = formatMacKey(keybindings.getKeys('app.interrupt').join('/'))
-  const clearExit = `${formatMacKey(keybindings.getKeys('app.clear').join('/'))}/${formatMacKey(keybindings.getKeys('app.exit').join('/'))}`
   const bangHint =
     sandboxMode === 'teca' || sandboxMode === 'broad-root' ? muted(' host · ') : muted(' bash · ')
-  const hints =
-    dim(interrupt) +
-    muted(' interrupt · ') +
-    dim(clearExit) +
-    muted(' clear/exit · ') +
-    dim('/') +
-    muted(' commands · ') +
-    dim('!') +
-    bangHint +
-    dim('/hotkeys') +
-    muted(' all keys')
-  const hintsWidth =
-    NON_PRINTABLE_ASCII.test(interrupt) || NON_PRINTABLE_ASCII.test(clearExit)
-      ? Number.POSITIVE_INFINITY
-      : HINTS_FIXED_WIDTH + interrupt.length + clearExit.length
+  const hints = dim('/') + muted(' commands · ') + dim('!') + bangHint + dim('/hotkeys')
 
   return {
     line0: identity,
     line1: hints,
     width0: identityWidth,
-    width1: hintsWidth,
+    width1: HINTS_WIDTH,
   }
 }
 
@@ -125,6 +108,16 @@ const fitLine = (
   avail: number,
   pad: string
 ): string => (avail >= lineWidth ? pad + line : pad + tui.truncateToWidth(line, avail))
+
+const renderTextOnly = (tui: TerminalModule, text: HeaderTextCache, width: number): string[] => {
+  const padX = width > HEADER_PAD_X * 2 ? HEADER_PAD_X : 0
+  const pad = padX > 0 ? HEADER_PAD : ''
+  const avail = Math.max(0, width - padX * 2)
+  return [
+    fitLine(tui, text.line0, text.width0, avail, pad),
+    fitLine(tui, text.line1, text.width1, avail, pad),
+  ]
+}
 
 const createHeaderComponent = (
   theme: Theme,
@@ -143,14 +136,9 @@ const createHeaderComponent = (
     images: string | null,
     cell: { readonly widthPx: number; readonly heightPx: number }
   ): string[] => {
-    textCache ??= buildText(theme, tui, profile, sandboxMode)
+    textCache ??= buildText(theme, profile, sandboxMode)
 
-    if (images !== 'kitty') {
-      return [
-        fitLine(tui, textCache.line0, textCache.width0, width, ''),
-        fitLine(tui, textCache.line1, textCache.width1, width, ''),
-      ]
-    }
+    if (images !== 'kitty') return renderTextOnly(tui, textCache, width)
 
     if (
       imageCache === undefined ||
@@ -161,22 +149,17 @@ const createHeaderComponent = (
       const asset = loadLogo()
       const image = tui.renderImage(asset.base64, asset.size, {
         maxHeightCells: LOGO_ROWS,
-        maxWidthCells: LOGO_ROWS * 2,
+        maxWidthCells: LOGO_MAX_WIDTH,
         moveCursor: false,
         imageId,
       })
-      if (image === null) {
-        return [
-          fitLine(tui, textCache.line0, textCache.width0, width, ''),
-          fitLine(tui, textCache.line1, textCache.width1, width, ''),
-        ]
-      }
-      const indent = image.columns + LOGO_GAP
+      if (image === null) return renderTextOnly(tui, textCache, width)
+      const indent = HEADER_PAD_X + image.columns + LOGO_GAP
       const top = Math.max(1, (image.rows - 2) >> 1)
       imageCache = {
         widthPx: cell.widthPx,
         heightPx: cell.heightPx,
-        sequence: image.sequence,
+        sequence: HEADER_PAD + image.sequence,
         indent,
         pad: ' '.repeat(indent),
         top,
@@ -184,13 +167,8 @@ const createHeaderComponent = (
       }
     }
 
-    const avail = width - imageCache.indent
-    if (avail < MIN_TEXT_COLUMNS) {
-      return [
-        fitLine(tui, textCache.line0, textCache.width0, width, ''),
-        fitLine(tui, textCache.line1, textCache.width1, width, ''),
-      ]
-    }
+    const avail = width - imageCache.indent - HEADER_PAD_X
+    if (avail < MIN_TEXT_COLUMNS) return renderTextOnly(tui, textCache, width)
 
     const rowA = fitLine(tui, textCache.line0, textCache.width0, avail, imageCache.pad)
     const rowB = fitLine(tui, textCache.line1, textCache.width1, avail, imageCache.pad)

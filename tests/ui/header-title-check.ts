@@ -90,10 +90,10 @@ type HeaderComponentFactory = (
   themeArg: Theme
 ) => { render(width: number): string[]; invalidate(): void }
 
-await claim('logo.png is a valid 160x160 8-bit RGBA PNG', () => {
+await claim('logo.png is a valid 150x200 8-bit RGBA PNG', () => {
   const png = readFileSync(logoPath)
-  assert.equal(png.readUInt32BE(16), 160)
-  assert.equal(png.readUInt32BE(20), 160)
+  assert.equal(png.readUInt32BE(16), 150)
+  assert.equal(png.readUInt32BE(20), 200)
   assert.equal(png[25], 6)
 })
 
@@ -153,7 +153,8 @@ await claim(
       await onStart({}, makeCtx('tui'))
       const textOnly = requireFactory()({}, theme).render(120)
       assert.equal(textOnly.length, 2)
-      assert.equal(stripAnsi(textOnly[0] ?? ''), 'dev dev')
+      assert.equal(stripAnsi(textOnly[0] ?? ''), ' dev dev')
+      assert.equal(stripAnsi(textOnly[1] ?? ''), ' / commands · ! bash · /hotkeys')
       assert.equal(logoReads, 0)
 
       tuiImage.setCapabilities({ images: 'kitty', trueColor: true, hyperlinks: true })
@@ -164,14 +165,11 @@ await claim(
       const firstRender = kittyHeader.render(120)
       assert.equal(logoReads, 1)
       assert.equal(firstRender.length, 4)
-      assert.ok((firstRender[0] ?? '').startsWith(`${ESC}_G`))
+      assert.ok((firstRender[0] ?? '').startsWith(` ${ESC}_G`))
       const firstPlacement = tuiImage.getKittyImagePlacement(firstRender[0] ?? '')
       assert.ok(firstPlacement !== undefined)
-      assert.equal(stripAnsi(firstRender[1] ?? ''), '          dev dev')
-      assert.equal(
-        stripAnsi(firstRender[2] ?? ''),
-        '          escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · /hotkeys all keys'
-      )
+      assert.equal(stripAnsi(firstRender[1] ?? ''), '         dev dev')
+      assert.equal(stripAnsi(firstRender[2] ?? ''), '         / commands · ! bash · /hotkeys')
       assert.equal(firstRender[3], '')
       assert.equal(kittyHeader.render(120), firstRender)
 
@@ -205,8 +203,8 @@ await claim(
 
       tuiImage.setCellDimensions({ widthPx: 16, heightPx: 46 })
       const tallRender = themedHeader.render(140)
-      assert.equal(tallRender.length, 3)
-      assert.match(tallRender[0] ?? '', /\bc=8,r=3\b/)
+      assert.equal(tallRender.length, 4)
+      assert.match(tallRender[0] ?? '', /\bc=9,r=4\b/)
       assert.notEqual(
         tuiImage.getKittyImagePlacement(tallRender[0] ?? '')?.transmissionGeneration,
         themedFirstPlacement.transmissionGeneration
@@ -222,12 +220,7 @@ await claim(
 
       await onStart({}, makeCtx('tui', []))
       const noProfile = requireFactory()({}, theme).render(120)
-      assert.equal(stripAnsi(noProfile[1] ?? ''), '          dev')
-
-      tui.setKeybindings(new KeybindingsManager({ 'app.interrupt': 'alt+x' }))
-      const altHeader = requireFactory()({}, theme)
-      assert.match(stripAnsi(altHeader.render(120)[2] ?? ''), /^          option\+x interrupt · /)
-      tui.setKeybindings(KeybindingsManager.create())
+      assert.equal(stripAnsi(noProfile[1] ?? ''), '         dev')
 
       const makeModeHeader = async (sandboxMode: 'teca' | 'no-sandbox' | 'broad-root') => {
         const modeHandlers = new Map<string, (...args: unknown[]) => unknown>()
@@ -262,11 +255,8 @@ await claim(
       tuiImage.setCapabilities({ images: null, trueColor: true, hyperlinks: true })
       const tecaHeader = await makeModeHeader('teca')
       const tecaLines = tecaHeader.render(120)
-      assert.equal(stripAnsi(tecaLines[0] ?? ''), 'dev dev · teca')
-      assert.equal(
-        stripAnsi(tecaLines[1] ?? ''),
-        'escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! host · /hotkeys all keys'
-      )
+      assert.equal(stripAnsi(tecaLines[0] ?? ''), ' dev dev · teca')
+      assert.equal(stripAnsi(tecaLines[1] ?? ''), ' / commands · ! host · /hotkeys')
       const tecaNarrow = tecaHeader.render(22)
       assert.ok(
         tui.visibleWidth(tecaNarrow[0] ?? '') <= 22 && tui.visibleWidth(tecaNarrow[1] ?? '') <= 22
@@ -274,12 +264,9 @@ await claim(
 
       const noSandboxHeader = await makeModeHeader('no-sandbox')
       const noSandboxLines = noSandboxHeader.render(120)
-      assert.equal(stripAnsi(noSandboxLines[0] ?? ''), 'dev dev · yolo')
+      assert.equal(stripAnsi(noSandboxLines[0] ?? ''), ' dev dev · yolo')
       assert.ok((noSandboxLines[0] ?? '').includes(theme.fg('warning', 'yolo')))
-      assert.equal(
-        stripAnsi(noSandboxLines[1] ?? ''),
-        'escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · /hotkeys all keys'
-      )
+      assert.equal(stripAnsi(noSandboxLines[1] ?? ''), ' / commands · ! bash · /hotkeys')
       const noSandboxNarrow = noSandboxHeader.render(22)
       assert.ok(
         tui.visibleWidth(noSandboxNarrow[0] ?? '') <= 22 &&
@@ -288,11 +275,8 @@ await claim(
 
       const broadRootHeader = await makeModeHeader('broad-root')
       const broadRootLines = broadRootHeader.render(120)
-      assert.equal(stripAnsi(broadRootLines[0] ?? ''), 'dev dev · no vm')
-      assert.equal(
-        stripAnsi(broadRootLines[1] ?? ''),
-        'escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! host · /hotkeys all keys'
-      )
+      assert.equal(stripAnsi(broadRootLines[0] ?? ''), ' dev dev · no vm')
+      assert.equal(stripAnsi(broadRootLines[1] ?? ''), ' / commands · ! host · /hotkeys')
     } finally {
       mock.restoreAll()
       syncBuiltinESMExports()

@@ -16,7 +16,13 @@ import { importPiModule, resolvePiPackage } from '../../src/core/pi-runtime.ts'
 import type { TerminalModule } from '../../src/core/terminal-module.ts'
 import { AttemptId } from '../../src/work/domain.ts'
 import { WORK_VIEW_EVENT, type WorkView } from '../../src/work/view.ts'
-import { createHudRenderer, formatClock, hudRows, sanitizePlace } from '../../src/ui/footer/hud.ts'
+import {
+  createHudRenderer,
+  formatClock,
+  hudRows,
+  ICON,
+  sanitizePlace,
+} from '../../src/ui/footer/hud.ts'
 import { createHudController, turnMutated } from '../../src/ui/footer/hud-controller.ts'
 import { createFooterExtension, LIST_WIDGET } from '../../src/ui/footer/index.ts'
 import { createListRenderer, listRows, ordered } from '../../src/ui/footer/list.ts'
@@ -137,10 +143,56 @@ await claim(
     const wide = hudRows(tui, theme, dirtyPlace, telemetry, 120, false, true)
     assert.equal(wide.length, 3)
     assert.equal(wide[0], '')
-    assert.ok(tui.visibleWidth(wide[1] ?? '') <= 120)
-    assert.ok(tui.visibleWidth(wide[2] ?? '') <= 120)
+    assert.ok((wide[1] ?? '').startsWith(' '))
+    assert.ok((wide[2] ?? '').startsWith(' '))
+    assert.ok(tui.visibleWidth(wide[1] ?? '') <= 119)
+    assert.ok(tui.visibleWidth(wide[2] ?? '') <= 119)
+    assert.ok(stripAnsi(wide[1] ?? '').includes(`${ICON.folder} dev`))
     assert.ok(stripAnsi(wide[1] ?? '').includes('#487'))
+    assert.ok(stripAnsi(wide[2] ?? '').includes(`${ICON.context} `))
     assert.ok(stripAnsi(wide[2] ?? '').includes('42%'))
+
+    const idleStartup = hudRows(
+      tui,
+      theme,
+      {
+        folder: 'dev',
+        branch: 'main',
+        worktrees: 0,
+        model: 'claude-opus-5-5',
+        thinking: 'high',
+      },
+      { context: { percent: 0 }, cost: 0, clock: undefined, runs: [] },
+      120,
+      false,
+      true
+    )
+    assert.equal(idleStartup.length, 3)
+    assert.equal(idleStartup[0], '')
+    assert.ok((idleStartup[1] ?? '').startsWith(' '))
+    assert.ok((idleStartup[2] ?? '').startsWith(' '))
+    assert.ok(stripAnsi(idleStartup[2] ?? '').includes(`${ICON.context} `))
+    assert.ok(stripAnsi(idleStartup[2] ?? '').includes(' 0%'))
+
+    const yoloRow = hudRows(
+      tui,
+      theme,
+      {
+        folder: 'dev',
+        branch: 'main',
+        worktrees: 0,
+        model: 'claude-opus-5-5',
+        thinking: 'high',
+        yolo: true,
+      },
+      { context: { percent: 0 }, cost: 0, clock: undefined, runs: [] },
+      120,
+      false,
+      true
+    )
+    assert.equal(yoloRow.length, 3)
+    assert.ok((yoloRow[1] ?? '').includes(theme.bold(theme.fg('warning', 'yolo'))))
+    assert.ok(stripAnsi(yoloRow[1] ?? '').includes(`${ICON.yolo} yolo`))
 
     const narrow = hudRows(tui, theme, dirtyPlace, telemetry, 50, false, true)
     assert.ok(tui.visibleWidth(narrow[1] ?? '') <= 50)
@@ -156,6 +208,7 @@ await claim(
     )
     assert.equal(second[1], first[1])
     assert.notEqual(second[2], first[2])
+    assert.ok((second[2] ?? '').startsWith(' '))
 
     const linkedWide = hudRows(tui, theme, dirtyPlace, telemetry, 120, true, true)
     assert.deepEqual(extractOsc8Urls(linkedWide[1] ?? ''), [
@@ -211,7 +264,10 @@ await claim(
 
     const rendered = listRows(tui, theme, view, 110, now, 0, rows)
     assert.equal(rendered.length, 5)
-    for (const line of rendered) assert.ok(tui.visibleWidth(line) <= 110)
+    for (const line of rendered) {
+      assert.ok(line.startsWith(' '))
+      assert.ok(tui.visibleWidth(line) <= 109)
+    }
     const plainLines = rendered.map(stripAnsi).join('\n')
     assert.ok(plainLines.includes('code-review'))
     assert.ok(plainLines.includes('1 command running · quiet: run tests (<1m)'))
@@ -677,10 +733,10 @@ await claim(
     const wideWorkQuiet = listRows(tui, theme, workQuietView, 160, quietNow, 0).map(stripAnsi)[0]
     assert.equal(
       wideWorkQuiet,
-      '3 commands running · quiet: bake slice1 (30m · idle), bake slice2 (18m · idle), swift build (4m · busy), varco daemon (22m · net)'
+      ' 3 commands running · quiet: bake slice1 (30m · idle), bake slice2 (18m · idle), swift build (4m · busy), varco daemon (22m · net)'
     )
     const narrowWorkQuiet = listRows(tui, theme, workQuietView, 62, quietNow, 0).map(stripAnsi)[0]
-    assert.equal(narrowWorkQuiet, '3 commands running · quiet: bake slice1 (30m · idle) +3')
+    assert.equal(narrowWorkQuiet, ' 3 commands running · quiet: bake slice1 (30m · idle) +3')
 
     const bashUnifiedItems = [
       {
@@ -722,7 +778,7 @@ await claim(
       undefined,
       bashUnifiedItems
     ).map(stripAnsi)[0]
-    assert.equal(bashUnifiedWide, '!  quiet bash: teca bake (18m · idle), varco up (1h12m · net)')
+    assert.equal(bashUnifiedWide, ' !  quiet bash: teca bake (18m · idle), varco up (1h12m · net)')
     const bashUnifiedNarrow = listRows(
       tui,
       theme,
@@ -733,7 +789,7 @@ await claim(
       undefined,
       bashUnifiedItems
     ).map(stripAnsi)[0]
-    assert.equal(bashUnifiedNarrow, '!  quiet bash: teca bake (18m · idle) +1')
+    assert.equal(bashUnifiedNarrow, ' !  quiet bash: teca bake (18m · idle) +1')
 
     const recovery = createRecoveryRenderer(tui)(
       {
@@ -899,6 +955,147 @@ await claim(
     )
     assert.equal(repoReads, 0)
     hud.shutdown()
+  }
+)
+
+await claim(
+  'HUD keeps steady 2-row height from startup and updates context, cost, cache, and sparkline live during streaming without double-counting',
+  () => {
+    const fakePi = {
+      getThinkingLevel: () => 'high',
+    } as unknown as ExtensionAPI
+    const hud = createHudController(fakePi, {
+      readRepoFacts: async () => ({ worktrees: 0 }),
+      readPullRequest: async () => undefined,
+      invalidateRepoMeta: () => undefined,
+    })
+    let leafId: string | null = 'u1'
+    let entries: SessionEntry[] = [
+      {
+        type: 'message',
+        id: 'u1',
+        parentId: null,
+        timestamp: '2026-01-01T00:00:00.000Z',
+        message: { role: 'user', content: 'hi', timestamp: 1 },
+      } as unknown as SessionEntry,
+    ]
+    let contextPercent = 0
+    let redraws = 0
+    let footerFactory:
+      | ((
+          t: PiTui.TUI,
+          th: Theme,
+          data: {
+            getGitBranch(): string | null
+            onBranchChange(cb: () => void): () => void
+          }
+        ) => { render(w: number): readonly string[]; dispose(): void })
+      | undefined
+
+    const ctx = {
+      mode: 'tui',
+      model: { id: 'claude-opus-5-5', provider: 'anthropic', reasoning: true, contextWindow: 1000 },
+      sessionManager: {
+        getCwd: () => '/tmp/dev',
+        getEntries: () => entries,
+        getBranch: () => entries,
+        getSessionId: () => 's-live',
+        getLeafId: () => leafId,
+        getSessionName: () => undefined,
+      },
+      ui: {
+        setFooter: (factory: typeof footerFactory) => {
+          footerFactory = factory
+        },
+        theme,
+      },
+      getContextUsage: () => ({
+        tokens: Math.round((contextPercent / 100) * 1000),
+        contextWindow: 1000,
+        percent: contextPercent,
+      }),
+    } as unknown as ExtensionContext
+
+    hud.start(ctx, tui)
+    assert.ok(footerFactory !== undefined)
+    const footer = footerFactory(
+      {
+        requestRender: () => {
+          redraws += 1
+        },
+      } as unknown as PiTui.TUI,
+      theme,
+      { getGitBranch: () => 'main', onBranchChange: () => () => undefined }
+    )
+    try {
+      const startup = footer.render(120)
+      assert.equal(startup.length, 3)
+      assert.ok(stripAnsi(startup[2] ?? '').includes(' 0%'))
+
+      hud.onProviderResponse()
+      const preUsage = footer.render(120)
+      assert.equal(preUsage.length, 3)
+      assert.equal(stripAnsi(preUsage[2] ?? '').includes('5:00'), false)
+
+      const streamingEvent = {
+        message: {
+          role: 'assistant',
+          usage: {
+            input: 20,
+            output: 30,
+            cacheRead: 150,
+            cacheWrite: 0,
+            totalTokens: 200,
+            cost: { total: 0.12 },
+          },
+        },
+      }
+      hud.onMessageUpdate(streamingEvent, ctx)
+      const afterFirstChunk = redraws
+      assert.ok(afterFirstChunk >= 1)
+      const liveLines = footer.render(120)
+      assert.equal(liveLines.length, 3)
+      const liveRow2 = stripAnsi(liveLines[2] ?? '')
+      assert.ok(liveRow2.includes('20%'))
+      assert.ok(liveRow2.includes('$0.12'))
+      assert.ok(liveRow2.includes('88.2%'))
+      assert.ok(liveRow2.includes('⣿'))
+
+      hud.onMessageUpdate(streamingEvent, ctx)
+      assert.equal(redraws, afterFirstChunk)
+
+      leafId = 'a1'
+      contextPercent = 20
+      entries = [
+        ...entries,
+        {
+          type: 'message',
+          id: 'a1',
+          parentId: 'u1',
+          timestamp: new Date().toISOString(),
+          message: {
+            role: 'assistant',
+            content: [],
+            usage: {
+              input: 20,
+              output: 30,
+              cacheRead: 150,
+              cacheWrite: 0,
+              totalTokens: 200,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.12 },
+            },
+          },
+        } as unknown as SessionEntry,
+      ]
+      hud.onTurnEnd({}, ctx)
+      const settledRow2 = stripAnsi(footer.render(120)[2] ?? '')
+      assert.ok(settledRow2.includes('20%'))
+      assert.ok(settledRow2.includes('$0.12'))
+      assert.equal(settledRow2.includes('$0.24'), false)
+    } finally {
+      footer.dispose()
+      hud.shutdown()
+    }
   }
 )
 

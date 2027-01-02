@@ -13,7 +13,9 @@ import { errorText } from './error-text.ts'
 import { native } from './native.ts'
 import type { TerminalModule } from './terminal-module.ts'
 
-export type PiApi = typeof Pi
+export type PiApi = typeof Pi & {
+  readonly theme?: Pi.Theme
+}
 
 export const importPiModule = <Module>(path: string): Promise<Module> =>
   import(pathToFileURL(path).href) as Promise<Module>
@@ -83,6 +85,7 @@ interface DevPiTuiBundle {
   readonly CustomMessageComponent: PiApi['CustomMessageComponent']
   readonly ToolExecutionComponent: PiApi['ToolExecutionComponent']
   readonly DynamicBorder: PiApi['DynamicBorder']
+  readonly theme?: Pi.Theme
   readonly tui: TerminalModule
 }
 

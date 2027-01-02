@@ -1,4 +1,8 @@
-import type { AgentSessionRuntime, ExtensionUIContext } from '@earendil-works/pi-coding-agent'
+import type {
+  AgentSessionRuntime,
+  ExtensionUIContext,
+  Theme,
+} from '@earendil-works/pi-coding-agent'
 import type { PiApi } from '../core/pi-runtime.ts'
 import type { TerminalModule } from '../core/terminal-module.ts'
 import type { DisposeForDev } from './session-end.ts'
@@ -35,6 +39,35 @@ interface NoticeComponent {
 
 interface InteractiveNoticeHost {
   readonly appendChatNotice?: (components: readonly NoticeComponent[]) => void
+}
+
+interface InteractiveBorderHost {
+  isBashMode?: boolean
+  editor?: { borderColor?: (text: string) => string }
+  activeStatusIndicator?: { invalidate(): void }
+  ui?: { requestRender(): void }
+  updateEditorBorderColor?: () => void
+}
+
+export const installYoloEditorBorder = (
+  mode: object,
+  theme: Pick<Theme, 'fg'> | undefined
+): void => {
+  if (theme === undefined) return
+  const host = mode as InteractiveBorderHost
+  const original = host.updateEditorBorderColor
+  if (typeof original !== 'function') return
+  const yoloBorder = (text: string): string => theme.fg('warning', text)
+  const apply = (): void => {
+    original.call(mode)
+    if (!host.isBashMode && host.editor !== undefined) {
+      host.editor.borderColor = yoloBorder
+      host.activeStatusIndicator?.invalidate()
+      host.ui?.requestRender()
+    }
+  }
+  host.updateEditorBorderColor = apply
+  if (!host.isBashMode && host.editor !== undefined) host.editor.borderColor = yoloBorder
 }
 
 const makeUpdateBorder = (api: PiApi, borderColor: (text: string) => string): NoticeComponent =>

@@ -23,6 +23,8 @@ import {
 } from './header.ts'
 
 export const LIST_ROWS = 5
+const LIST_PAD_X = 1
+const LIST_PAD = ' '.repeat(LIST_PAD_X)
 const NARROW = 100
 const TASK_COLUMNS = { wide: 34, narrow: 18 } as const
 const MIN_TASK = 8
@@ -142,6 +144,7 @@ const compileAgentRow = (
   row: { readonly agent: WorkChildView },
   columns: Columns,
   width: number,
+  pad: string,
   now: number,
   dot: string
 ): RowTemplate => {
@@ -195,11 +198,14 @@ const compileAgentRow = (
 
   if (agent.status === 'running') {
     return fits
-      ? { kind: 'spinner', before: '', after: tail }
-      : { kind: 'truncated-spinner', before: '', after: tail, width }
+      ? { kind: 'spinner', before: pad, after: tail }
+      : { kind: 'truncated-spinner', before: pad, after: tail, width: width + pad.length }
   }
   const line = `${glyph(theme, agent.status, 0)}${tail}`
-  return { kind: 'static', line: fits ? line : tui.truncateToWidth(line, width, '…') }
+  return {
+    kind: 'static',
+    line: pad + (fits ? line : tui.truncateToWidth(line, width, '…')),
+  }
 }
 
 const renderTemplate = (
@@ -369,6 +375,9 @@ const compileTemplates = (
   rows: readonly OrderedRow[],
   bashQuiet: readonly BashQuietCommand[]
 ): RowTemplate[] => {
+  const padX = width > LIST_PAD_X * 2 ? LIST_PAD_X : 0
+  const pad = padX > 0 ? LIST_PAD : ''
+  const innerWidth = Math.max(0, width - padX * 2)
   const shown = rows.slice(0, LIST_ROWS)
   const hidden = rows.slice(LIST_ROWS).map(row => row.agent)
   let maxLead = 0
@@ -381,41 +390,49 @@ const compileTemplates = (
   }
   const columns: Columns = {
     lead: maxLead,
-    task: Math.min(width < NARROW ? TASK_COLUMNS.narrow : TASK_COLUMNS.wide, maxTask),
+    task: Math.min(innerWidth < NARROW ? TASK_COLUMNS.narrow : TASK_COLUMNS.wide, maxTask),
   }
   const dot = theme.fg('dim', ' · ')
   const templates: RowTemplate[] = shown.map(row =>
-    compileAgentRow(tui, theme, row, columns, width, now, dot)
+    compileAgentRow(tui, theme, row, columns, innerWidth, pad, now, dot)
   )
   const commands = view?.commands.running ?? 0
   if (view !== undefined && commands > 0) {
     const firstSettled = shown.findIndex(row => !row.live)
     templates.splice(firstSettled === -1 ? shown.length : firstSettled, 0, {
       kind: 'static',
-      line: clampLine(tui, commandsRow(tui, theme, view.commands, width, now), width),
+      line:
+        pad + clampLine(tui, commandsRow(tui, theme, view.commands, innerWidth, now), innerWidth),
     })
   }
   if (bashQuiet.length > 0) {
     templates.push({
       kind: 'static',
-      line: clampLine(tui, bashQuietRow(tui, theme, bashQuiet, width, now), width),
+      line: pad + clampLine(tui, bashQuietRow(tui, theme, bashQuiet, innerWidth, now), innerWidth),
     })
   }
   if (hidden.length > 0)
-    templates.push({ kind: 'static', line: clampLine(tui, overflowRow(theme, hidden), width) })
+    templates.push({
+      kind: 'static',
+      line: pad + clampLine(tui, overflowRow(theme, hidden), innerWidth),
+    })
   if (view?.blocks.agentsBlocked)
     templates.push({
       kind: 'static',
-      line: clampLine(tui, notice(theme, 'subscription exhausted: new agents blocked'), width),
+      line:
+        pad +
+        clampLine(tui, notice(theme, 'subscription exhausted: new agents blocked'), innerWidth),
     })
   if (view?.blocks.reactivationSuspended)
     templates.push({
       kind: 'static',
-      line: clampLine(
-        tui,
-        notice(theme, 'conversation failed: automatic reactivation suspended'),
-        width
-      ),
+      line:
+        pad +
+        clampLine(
+          tui,
+          notice(theme, 'conversation failed: automatic reactivation suspended'),
+          innerWidth
+        ),
     })
   return templates
 }

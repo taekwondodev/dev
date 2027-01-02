@@ -7,6 +7,7 @@ export interface SessionStats {
   readonly cost: number
   readonly cacheHit?: number
   readonly runs: readonly number[]
+  readonly activeRun?: boolean
   readonly lastRequestAt?: number
 }
 
@@ -68,14 +69,15 @@ const foldBranchEntry = (acc: BranchAccumulator, entry: SessionEntry): void => {
 }
 
 const buildSnapshot = (cost: number, acc: BranchAccumulator): SessionStats => {
-  const runs =
-    acc.inRun && acc.currentRun > 0
-      ? [...acc.completedRuns, acc.currentRun].slice(-SPARK_RUNS)
-      : [...acc.completedRuns]
+  const activeRun = acc.inRun && acc.currentRun > 0
+  const runs = activeRun
+    ? [...acc.completedRuns, acc.currentRun].slice(-SPARK_RUNS)
+    : [...acc.completedRuns]
   return {
     cost,
     ...(acc.cacheHit === undefined ? {} : { cacheHit: acc.cacheHit }),
     runs,
+    ...(activeRun ? { activeRun: true } : {}),
     ...(acc.lastRequestAt === undefined || Number.isNaN(acc.lastRequestAt)
       ? {}
       : { lastRequestAt: acc.lastRequestAt }),

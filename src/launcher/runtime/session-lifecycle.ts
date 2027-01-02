@@ -12,7 +12,12 @@ import type { WorkspaceHost, WorkspaceLifecycle } from '../../workspace/index.ts
 import type { CoordinationOptions } from '../../workspace/runtime-coordination.ts'
 import { requestCleanup } from '../cleanup-launch.ts'
 import { fromPromise, fromSync, type LauncherError } from './cli.ts'
-import { bindPiRuntimeLifecycle, filterToolExpansionStatus, showUpdateNotice } from '../pi-hooks.ts'
+import {
+  bindPiRuntimeLifecycle,
+  filterToolExpansionStatus,
+  installYoloEditorBorder,
+  showUpdateNotice,
+} from '../pi-hooks.ts'
 import { globalPiAgentDir } from '../preferences.ts'
 import type { ComposedResources, Profile } from '../profiles.ts'
 import type { SessionEnd, SignalCode } from '../session-end.ts'
@@ -61,6 +66,7 @@ const runInteractive = Effect.fnUntraced(function* (
   runtime: AgentRuntime,
   ending: SessionEnd,
   terminal: InteractiveTerminal | undefined,
+  yolo: boolean,
   updateNotice?: {
     readonly update: PendingUpdate
     readonly uiContext: () => ExtensionUIContext | undefined
@@ -76,6 +82,7 @@ const runInteractive = Effect.fnUntraced(function* (
     disableBugReport: true,
     ...(terminal === undefined ? {} : { terminal }),
   })
+  if (yolo) installYoloEditorBorder(mode, api.theme)
   yield* Effect.raceFirst(
     fromPromise('Pi interactive mode failed', async () => {
       if (updateNotice !== undefined) {
@@ -125,6 +132,7 @@ export interface PreparedSession<LeaseError = never> {
   readonly updateCheck: { readonly pending: PendingUpdate | undefined; readonly due: boolean }
   readonly getUpdateUi: () => ExtensionUIContext | undefined
   readonly exitSignal: { code: SignalCode | undefined } | undefined
+  readonly sandboxMode?: 'teca' | 'no-sandbox' | 'broad-root'
 }
 
 export const runSessionLifecycle = Effect.fnUntraced(function* <LeaseError>(
@@ -154,6 +162,7 @@ export const runSessionLifecycle = Effect.fnUntraced(function* <LeaseError>(
     updateCheck,
     getUpdateUi,
     exitSignal,
+    sandboxMode,
   } = prepared
   const {
     fenceRuntimeDisposal,
@@ -234,6 +243,7 @@ export const runSessionLifecycle = Effect.fnUntraced(function* <LeaseError>(
         runtime,
         ending,
         tui === undefined ? undefined : programStatus.attach(new tui.ProcessTerminal()),
+        sandboxMode === 'no-sandbox',
         pendingUpdate === undefined
           ? undefined
           : {

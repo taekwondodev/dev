@@ -2,7 +2,7 @@ import { basename } from 'node:path'
 import type { ExtensionAPI, ExtensionContext, Theme } from '@earendil-works/pi-coding-agent'
 import type { TUI } from '@earendil-works/pi-tui'
 import type { TerminalModule } from '../../core/terminal-module.ts'
-import { isObject, shortPath } from '../shared.ts'
+import { isObject, number, shortPath } from '../shared.ts'
 import {
   CACHE_EXPIRING_MS,
   type CacheClock,
@@ -17,7 +17,7 @@ import {
   readRepoFacts,
   type RepoFacts,
 } from './repo.ts'
-import { cacheRemaining, type SessionStats, SessionStatsTracker } from './stats.ts'
+import { cacheRemaining, type SessionStats, SessionStatsTracker, SPARK_RUNS } from './stats.ts'
 
 const PULL_REQUEST_TTL_MS = 60_000
 const REPO_COALESCE_MS = 2_000
@@ -59,11 +59,52 @@ export interface HudController {
   start(ctx: ExtensionContext, tuiModule: TerminalModule): void
   shutdown(): void
   onProviderResponse(): void
+  onMessageUpdate(event: unknown, ctx: ExtensionContext): void
   onTurnEnd(event: unknown, ctx: ExtensionContext): void
   onAgentEnd(ctx: ExtensionContext): void
   onUserBashDone(ctx: ExtensionContext): void
   toggle(ctx: ExtensionContext, tuiModule: TerminalModule): boolean
   requestRedraw(): boolean
+}
+
+interface LiveUsage {
+  readonly contextTokens: number
+  readonly totalTokens: number
+  readonly promptTokens: number
+  readonly cacheRead: number
+  readonly cost: number
+}
+
+const readLiveUsage = (event: unknown): LiveUsage | undefined => {
+  if (!isObject(event) || !isObject(event.message) || event.message.role !== 'assistant')
+    return undefined
+  const { usage } = event.message
+  if (!isObject(usage)) return undefined
+  const input = number(usage.input) ?? 0
+  const output = number(usage.output) ?? 0
+  const cacheRead = number(usage.cacheRead) ?? 0
+  const cacheWrite = number(usage.cacheWrite) ?? 0
+  const contextTokens = input + output + cacheRead + cacheWrite
+  const totalTokens = number(usage.totalTokens) ?? contextTokens
+  if (contextTokens <= 0 && totalTokens <= 0) return undefined
+  const costObj = isObject(usage.cost) ? usage.cost : undefined
+  const cost = number(costObj?.total) ?? 0
+  return {
+    contextTokens,
+    totalTokens,
+    promptTokens: input + cacheRead + cacheWrite,
+    cacheRead,
+    cost,
+  }
+}
+
+const mergeLiveRuns = (stats: SessionStats, live: LiveUsage): readonly number[] => {
+  if (live.totalTokens <= 0) return stats.runs
+  if (stats.activeRun && stats.runs.length > 0) {
+    const last = stats.runs.at(-1) ?? 0
+    return [...stats.runs.slice(0, -1), last + live.totalTokens]
+  }
+  return [...stats.runs, live.totalTokens].slice(-SPARK_RUNS)
 }
 
 const codemodeMutated = (nestedCalls: unknown): boolean => {
@@ -129,8 +170,10 @@ const noBranch = (): string | null => null
 
 export const createHudController = (
   pi: ExtensionAPI,
-  deps: HudDeps = DEFAULT_DEPS
+  deps: HudDeps = DEFAULT_DEPS,
+  sandboxMode?: 'teca' | 'no-sandbox' | 'broad-root'
 ): HudController => {
+  const yolo = sandboxMode === 'no-sandbox'
   let enabled = true
   let nonGit = false
   let active: ExtensionContext | undefined
@@ -154,6 +197,11 @@ export const createHudController = (
   let stats: SessionStats = { cost: 0, runs: [] }
   let statsVersion = 0
   let contextUsage: ReturnType<ExtensionContext['getContextUsage']>
+  let liveUsage: LiveUsage | undefined
+  let liveBaseLeafId: string | null | undefined
+  let liveRuns: readonly number[] | undefined
+  let liveDisplayKey = ''
+  let liveVersion = 0
 
   const refreshPullRequest = (cwd: string): void => {
     const branch = currentBranch()
@@ -306,6 +354,7 @@ export const createHudController = (
       let cHasContext = false
       let cContextPercent: number | null | undefined
       let cStatsVersion = -1
+      let cLiveVersion = -1
       let cClockTag = -2
       let cachedPlace: Place | undefined
 
@@ -349,10 +398,20 @@ export const createHudController = (
           if (currentCtx === undefined) return last
           const { theme } = currentCtx.ui
           syncStats(currentCtx)
-          const lastRequestAt = Math.max(
-            stats.lastRequestAt ?? Number.NEGATIVE_INFINITY,
-            respondedAt ?? Number.NEGATIVE_INFINITY
-          )
+          if (liveUsage !== undefined && currentCtx.sessionManager.getLeafId() !== liveBaseLeafId) {
+            liveUsage = undefined
+            liveBaseLeafId = undefined
+            liveRuns = undefined
+            liveDisplayKey = ''
+            liveVersion += 1
+          }
+          const hasActivity = stats.lastRequestAt !== undefined || liveUsage !== undefined
+          const lastRequestAt = hasActivity
+            ? Math.max(
+                stats.lastRequestAt ?? Number.NEGATIVE_INFINITY,
+                respondedAt ?? Number.NEGATIVE_INFINITY
+              )
+            : Number.NEGATIVE_INFINITY
           const remaining = cacheRemaining(
             Number.isFinite(lastRequestAt) ? lastRequestAt : undefined,
             Date.now()
@@ -377,8 +436,13 @@ export const createHudController = (
           const { model } = currentCtx
           const modelId = model?.id
           const thinking = model?.reasoning ? pi.getThinkingLevel() : undefined
-          const hasContext = contextUsage !== undefined
-          const contextPercent = contextUsage?.percent
+          const contextWindow = contextUsage?.contextWindow ?? model?.contextWindow ?? 0
+          const effectivePercent =
+            liveUsage !== undefined && contextWindow > 0 && liveUsage.contextTokens > 0
+              ? (liveUsage.contextTokens / contextWindow) * 100
+              : contextUsage?.percent
+          const hasContext = contextUsage !== undefined || effectivePercent !== undefined
+          const contextPercent = effectivePercent
 
           const placeUnchanged =
             cachedPlace !== undefined &&
@@ -398,6 +462,7 @@ export const createHudController = (
             hasContext === cHasContext &&
             contextPercent === cContextPercent &&
             statsVersion === cStatsVersion &&
+            liveVersion === cLiveVersion &&
             clockTag === cClockTag
           ) {
             return last
@@ -427,19 +492,27 @@ export const createHudController = (
               ...(session === undefined ? {} : { session }),
               ...(modelId === undefined ? {} : { model: modelId }),
               ...(thinking === undefined ? {} : { thinking }),
+              ...(yolo ? { yolo: true } : {}),
             })
           }
 
           if (cachedPlace === undefined) return last
+          const effectiveCost = stats.cost + (liveUsage?.cost ?? 0)
+          const effectiveCacheHit =
+            liveUsage !== undefined && liveUsage.promptTokens > 0
+              ? (liveUsage.cacheRead / liveUsage.promptTokens) * 100
+              : stats.cacheHit
+          const effectiveRuns =
+            liveUsage === undefined ? stats.runs : (liveRuns ?? mergeLiveRuns(stats, liveUsage))
           last = renderer.render(
             theme,
             cachedPlace,
             {
-              ...(contextUsage === undefined ? {} : { context: { percent: contextUsage.percent } }),
-              cost: stats.cost,
-              ...(stats.cacheHit === undefined ? {} : { cacheHit: stats.cacheHit }),
+              ...(hasContext ? { context: { percent: contextPercent ?? null } } : {}),
+              cost: effectiveCost,
+              ...(effectiveCacheHit === undefined ? {} : { cacheHit: effectiveCacheHit }),
               clock,
-              runs: stats.runs,
+              runs: effectiveRuns,
             },
             width
           )
@@ -449,6 +522,7 @@ export const createHudController = (
           cHasContext = hasContext
           cContextPercent = contextPercent
           cStatsVersion = statsVersion
+          cLiveVersion = liveVersion
           cClockTag = clockTag
           return last
         },
@@ -467,6 +541,11 @@ export const createHudController = (
       statsModelId = undefined
       statsTracker.reset()
       contextUsage = undefined
+      liveUsage = undefined
+      liveBaseLeafId = undefined
+      liveRuns = undefined
+      liveDisplayKey = ''
+      liveVersion += 1
       if (lastSessionCwd !== undefined && lastSessionCwd !== cwd) {
         repo = { worktrees: 0 }
         pullRequest = undefined
@@ -482,15 +561,66 @@ export const createHudController = (
     shutdown(): void {
       active = undefined
       stale = false
+      liveUsage = undefined
+      liveBaseLeafId = undefined
+      liveRuns = undefined
+      liveDisplayKey = ''
     },
     onProviderResponse(): void {
       respondedAt = Date.now()
     },
+    onMessageUpdate(event: unknown, ctx: ExtensionContext): void {
+      if (active === undefined) return
+      const next = readLiveUsage(event)
+      if (next === undefined) return
+      syncStats(ctx)
+      const baseLeafId = ctx.sessionManager.getLeafId()
+      const nextRuns = mergeLiveRuns(stats, next)
+      const contextWindow = contextUsage?.contextWindow ?? ctx.model?.contextWindow ?? 0
+      const roundedPercent =
+        contextWindow > 0 && next.contextTokens > 0
+          ? Math.round((next.contextTokens / contextWindow) * 100)
+          : -1
+      const costCents = Math.round((stats.cost + next.cost) * 100)
+      const cacheTenths =
+        next.promptTokens > 0 ? Math.round((next.cacheRead / next.promptTokens) * 1000) : -1
+      let peak = 0
+      for (const run of nextRuns) if (run > peak) peak = run
+      const tailBucket = peak === 0 ? 0 : Math.round(((nextRuns.at(-1) ?? 0) / peak) * 7)
+      const nextKey = `${baseLeafId ?? ''}|${roundedPercent}|${costCents}|${cacheTenths}|${nextRuns.length}|${tailBucket}`
+      const hadLive = liveUsage !== undefined
+      liveUsage = next
+      liveBaseLeafId = baseLeafId
+      liveRuns = nextRuns
+      if (!hadLive || nextKey !== liveDisplayKey) {
+        liveDisplayKey = nextKey
+        liveVersion += 1
+        requestFooterRender?.()
+      }
+    },
     onTurnEnd(event: unknown, ctx: ExtensionContext): void {
-      if (active !== undefined && turnMutated(event)) refreshRepo(ctx, 'mutation')
+      if (active === undefined) return
+      if (liveUsage !== undefined) {
+        liveUsage = undefined
+        liveBaseLeafId = undefined
+        liveRuns = undefined
+        liveDisplayKey = ''
+        liveVersion += 1
+      }
+      if (turnMutated(event)) refreshRepo(ctx, 'mutation')
+      requestFooterRender?.()
     },
     onAgentEnd(ctx: ExtensionContext): void {
-      if (active !== undefined) refreshRepo(ctx, 'agent_end')
+      if (active === undefined) return
+      if (liveUsage !== undefined) {
+        liveUsage = undefined
+        liveBaseLeafId = undefined
+        liveRuns = undefined
+        liveDisplayKey = ''
+        liveVersion += 1
+      }
+      refreshRepo(ctx, 'agent_end')
+      requestFooterRender?.()
     },
     onUserBashDone(ctx: ExtensionContext): void {
       if (active !== undefined) refreshRepo(ctx, 'mutation')

@@ -545,6 +545,7 @@ const run = Effect.fnUntraced(function* (
     updateCheck,
     getUpdateUi: () => updateUi,
     exitSignal,
+    sandboxMode,
   })
 }, Effect.scoped)
 

@@ -30,6 +30,7 @@ import { LAUNCHER_CLI_ITEMS } from '../../src/launcher/cli.ts'
 import {
   bindPiRuntimeLifecycle,
   filterToolExpansionStatus,
+  installYoloEditorBorder,
   showUpdateNotice,
 } from '../../src/launcher/pi-hooks.ts'
 import { resolveRepositoryTrust } from '../../src/launcher/project-trust.ts'
@@ -2200,6 +2201,46 @@ try {
         () => []
       )
       assert.deepEqual(notifications, [{ message: 'Update available: 2222222', level: 'info' }])
+
+      let statusInvalidations = 0
+      let renderRequests = 0
+      const borderHost: {
+        isBashMode: boolean
+        editor: { borderColor: (value: string) => string }
+        activeStatusIndicator: { invalidate(): void }
+        ui: { requestRender(): void }
+        updateEditorBorderColor(): void
+      } = {
+        isBashMode: false,
+        editor: { borderColor: value => `thinking:${value}` },
+        activeStatusIndicator: {
+          invalidate() {
+            statusInvalidations += 1
+          },
+        },
+        ui: {
+          requestRender() {
+            renderRequests += 1
+          },
+        },
+        updateEditorBorderColor() {
+          this.editor.borderColor = this.isBashMode
+            ? value => `bash:${value}`
+            : value => `thinking:${value}`
+        },
+      }
+      installYoloEditorBorder(borderHost, { fg: (color, text) => `${color}:${text}` })
+      assert.equal(borderHost.editor.borderColor('─'), 'warning:─')
+      borderHost.updateEditorBorderColor()
+      assert.equal(borderHost.editor.borderColor('─'), 'warning:─')
+      assert.equal(statusInvalidations, 1)
+      assert.equal(renderRequests, 1)
+      borderHost.isBashMode = true
+      borderHost.updateEditorBorderColor()
+      assert.equal(borderHost.editor.borderColor('─'), 'bash:─')
+      borderHost.isBashMode = false
+      borderHost.updateEditorBorderColor()
+      assert.equal(borderHost.editor.borderColor('─'), 'warning:─')
     }
   )
   await claim(

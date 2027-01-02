@@ -22,9 +22,12 @@ import {
 export { LIST_WIDGET } from './list-controller.ts'
 
 export const createFooterExtension =
-  (terminalModule: () => TerminalModule | undefined) =>
+  (
+    terminalModule: () => TerminalModule | undefined,
+    sandboxMode?: 'teca' | 'no-sandbox' | 'broad-root'
+  ) =>
   (pi: ExtensionAPI): void => {
-    const hud = createHudController(pi)
+    const hud = createHudController(pi, undefined, sandboxMode)
     const list = createListController(pi)
     let unsubscribeSessionRead: (() => void) | undefined
     let unsubscribeUserBashDone: (() => void) | undefined
@@ -93,6 +96,14 @@ export const createFooterExtension =
 
     pi.on('after_provider_response', () => {
       hud.onProviderResponse()
+    })
+
+    pi.on('message_start', (event, ctx) => {
+      hud.onMessageUpdate(event, ctx)
+    })
+
+    pi.on('message_update', (event, ctx) => {
+      hud.onMessageUpdate(event, ctx)
     })
 
     pi.on('turn_end', (event, ctx) => {

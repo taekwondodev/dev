@@ -12,12 +12,17 @@ export const ICON = {
   context: '\u{ee9c}',
   warm: '\u{f0954}',
   cold: '\u{f0717}',
+  yolo: '\u{f0498}',
 } as const
 
-const ICON_GAP = '  '
-const ICON_WIDTH = 3
+const ICON_GAP = ' '
+const ICON_WIDTH = 2
+const MODEL_GAP = '  '
+const MODEL_GAP_WIDTH = 2
 const GROUP_GAP = '   '
 const GROUP_GAP_WIDTH = 3
+const HUD_PAD_X = 1
+const HUD_PAD = ' '.repeat(HUD_PAD_X)
 const SPARK_LEVELS = '⡀⣀⣄⣤⣦⣶⣷⣿'
 const BAR = { full: '━', empty: '─' } as const
 const NARROW = 100
@@ -39,6 +44,7 @@ export interface Place {
   readonly session?: string
   readonly model?: string
   readonly thinking?: string
+  readonly yolo?: boolean
 }
 
 export type CacheClock = { readonly remainingMs: number } | 'cold' | undefined
@@ -203,18 +209,26 @@ const placeLeft = (
 }
 
 const placeRight = (tui: TerminalModule, theme: Theme, place: Place, detail: Detail): Cell => {
-  const parts: Cell[] = []
+  const modelParts: Cell[] = []
   if (place.model !== undefined)
-    parts.push({ text: theme.fg('text', place.model), width: plainWidth(tui, place.model) })
+    modelParts.push({ text: theme.fg('text', place.model), width: plainWidth(tui, place.model) })
   if (detail.thinking && place.thinking !== undefined) {
-    parts.push({
+    modelParts.push({
       text: theme.getThinkingBorderColor(
         place.thinking as Parameters<Theme['getThinkingBorderColor']>[0]
       )(place.thinking),
       width: plainWidth(tui, place.thinking),
     })
   }
-  return joinCells(parts, ICON_GAP, 2)
+  const modelGroup = joinCells(modelParts, MODEL_GAP, MODEL_GAP_WIDTH)
+  if (!place.yolo) return modelGroup
+  const yoloBadge: Cell = {
+    text: icon(theme, ICON.yolo, 'warning') + theme.bold(theme.fg('warning', 'yolo')),
+    width: ICON_WIDTH + 4,
+  }
+  return modelGroup.width === 0
+    ? yoloBadge
+    : joinCells([yoloBadge, modelGroup], GROUP_GAP, GROUP_GAP_WIDTH)
 }
 
 const secondaryLeft = (tui: TerminalModule, theme: Theme, place: Place, detail: Detail): Cell => {
@@ -270,10 +284,10 @@ const telemetryRightParts = (
       width += detail.gauge + 1
     }
     if (percent === null || percent === undefined) {
-      group += theme.fg('dim', '?')
-      width += 1
+      group += theme.fg('dim', '  ?')
+      width += 3
     } else {
-      const label = `${Math.round(percent)}%`
+      const label = `${Math.round(percent)}%`.padStart(3)
       group += theme.fg(contextTone(percent) ?? 'text', label)
       width += label.length
     }
@@ -318,6 +332,7 @@ export const sanitizePlace = (place: Place): Place => ({
   ...(place.session === undefined ? {} : { session: oneLine(place.session) }),
   ...(place.model === undefined ? {} : { model: oneLine(place.model) }),
   ...(place.thinking === undefined ? {} : { thinking: oneLine(place.thinking) }),
+  ...(place.yolo ? { yolo: true } : {}),
 })
 
 export const hudRows = (
@@ -330,7 +345,10 @@ export const hudRows = (
   sanitized = false
 ): string[] => {
   const place = sanitized ? untrusted : sanitizePlace(untrusted)
-  const startIndex = width < NARROW ? 1 : 0
+  const padX = width > HUD_PAD_X * 2 ? HUD_PAD_X : 0
+  const pad = padX > 0 ? HUD_PAD : ''
+  const innerWidth = Math.max(0, width - padX * 2)
+  const startIndex = innerWidth < NARROW ? 1 : 0
   let lastR1L: Cell = EMPTY_CELL
   let lastR1R: Cell = EMPTY_CELL
   let lastR2L: Cell = EMPTY_CELL
@@ -343,24 +361,26 @@ export const hudRows = (
     const r2L = secondaryLeft(tui, theme, place, detail)
     const r2R = telemetryRightParts(theme, telemetry, detail).combined
     if (
-      spreadWidth(r1L.width, r1R.width, width) <= width &&
-      spreadWidth(r2L.width, r2R.width, width) <= width
+      spreadWidth(r1L.width, r1R.width, innerWidth) <= innerWidth &&
+      spreadWidth(r2L.width, r2R.width, innerWidth) <= innerWidth
     ) {
-      return ['', spread(r1L, r1R, width), spread(r2L, r2R, width)]
+      return ['', pad + spread(r1L, r1R, innerWidth), pad + spread(r2L, r2R, innerWidth)]
     }
     lastR1L = r1L
     lastR1R = r1R
     lastR2L = r2L
     lastR2R = r2R
   }
-  const r1 = spread(lastR1L, lastR1R, width)
-  const r2 = spread(lastR2L, lastR2R, width)
-  return ['', tui.truncateToWidth(r1, width, '…'), tui.truncateToWidth(r2, width, '…')]
+  const r1 = pad + tui.truncateToWidth(spread(lastR1L, lastR1R, innerWidth), innerWidth, '…')
+  const r2 = pad + tui.truncateToWidth(spread(lastR2L, lastR2R, innerWidth), innerWidth, '…')
+  return ['', r1, r2]
 }
 
 interface ClockFastPath {
   readonly theme: Theme
   readonly width: number
+  readonly innerWidth: number
+  readonly pad: string
   readonly place: Place
   readonly contextPercent: number | null | undefined
   readonly hasContext: boolean
@@ -407,11 +427,14 @@ export const createHudRenderer = (
             text: fast.prefix + nextClock.text + fast.suffix,
             width: fast.fixedRightWidth + nextClock.width,
           }
-          return ['', fast.row1, spread(fast.secLeft, right, width)]
+          return ['', fast.row1, fast.pad + spread(fast.secLeft, right, fast.innerWidth)]
         }
       }
 
-      const startIndex = width < NARROW ? 1 : 0
+      const padX = width > HUD_PAD_X * 2 ? HUD_PAD_X : 0
+      const pad = padX > 0 ? HUD_PAD : ''
+      const innerWidth = Math.max(0, width - padX * 2)
+      const startIndex = innerWidth < NARROW ? 1 : 0
       let lastR1L: Cell = EMPTY_CELL
       let lastR1R: Cell = EMPTY_CELL
       let lastR2L: Cell = EMPTY_CELL
@@ -424,11 +447,11 @@ export const createHudRenderer = (
         const r2L = secondaryLeft(tui, theme, place, detail)
         const tele = telemetryRightParts(theme, telemetry, detail)
         if (
-          spreadWidth(r1L.width, r1R.width, width) <= width &&
-          spreadWidth(r2L.width, tele.combined.width, width) <= width
+          spreadWidth(r1L.width, r1R.width, innerWidth) <= innerWidth &&
+          spreadWidth(r2L.width, tele.combined.width, innerWidth) <= innerWidth
         ) {
-          const row1 = spread(r1L, r1R, width)
-          const row2 = spread(r2L, tele.combined, width)
+          const row1 = pad + spread(r1L, r1R, innerWidth)
+          const row2 = pad + spread(r2L, tele.combined, innerWidth)
           if (tele.clock === undefined) {
             fast = undefined
           } else {
@@ -440,6 +463,8 @@ export const createHudRenderer = (
             fast = {
               theme,
               width,
+              innerWidth,
+              pad,
               place,
               contextPercent,
               hasContext,
@@ -464,8 +489,8 @@ export const createHudRenderer = (
       fast = undefined
       return [
         '',
-        tui.truncateToWidth(spread(lastR1L, lastR1R, width), width, '…'),
-        tui.truncateToWidth(spread(lastR2L, lastR2R, width), width, '…'),
+        pad + tui.truncateToWidth(spread(lastR1L, lastR1R, innerWidth), innerWidth, '…'),
+        pad + tui.truncateToWidth(spread(lastR2L, lastR2R, innerWidth), innerWidth, '…'),
       ]
     },
   }

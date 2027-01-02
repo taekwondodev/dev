@@ -40,7 +40,10 @@ export const createVisualExtensions = (
       ...(options.sandboxMode === undefined ? {} : { sandboxMode: options.sandboxMode }),
     }),
   },
-  { name: UI_FOOTER_EXTENSION, factory: createFooterExtension(options.terminalModule) },
+  {
+    name: UI_FOOTER_EXTENSION,
+    factory: createFooterExtension(options.terminalModule, options.sandboxMode),
+  },
   {
     name: UI_HUSH_EXTENSION,
     factory: createHushExtension({
