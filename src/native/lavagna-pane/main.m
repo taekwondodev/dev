@@ -77,7 +77,7 @@ static void cleanup_resources(void) {
         g_tty_entered = NO;
     }
     if (g_termios_saved) {
-        tcsetattr(STDIN_FILENO, TCSAFLUSH, &g_orig_termios);
+        tcsetattr(STDIN_FILENO, TCSANOW, &g_orig_termios);
         g_termios_saved = NO;
     }
     for (int i = 0; i < SHM_RING; i++) {
@@ -253,6 +253,7 @@ static BOOL theme_is_dark(PaneRGB bg) {
 @property (nonatomic, strong) OffscreenKeyWindow *window;
 @property (nonatomic, strong) WKWebView *webView;
 @property (nonatomic, strong) PaneBridge *bridge;
+@property (nonatomic, strong) id<NSObject> activityToken;
 
 @property (nonatomic, assign) int cols;
 @property (nonatomic, assign) int rows;
@@ -264,6 +265,7 @@ static BOOL theme_is_dark(PaneRGB bg) {
 @property (nonatomic, assign) BOOL snapshotting;
 @property (nonatomic, assign) BOOL dirty;
 @property (nonatomic, assign) BOOL frameScheduled;
+@property (nonatomic, assign) uint64_t dirtyGen;
 @property (nonatomic, assign) double lastFrameMs;
 @property (nonatomic, assign) BOOL exiting;
 
@@ -482,7 +484,9 @@ static BOOL theme_is_dark(PaneRGB bg) {
         @"(function(){"
          "const theme={fg:'%@',bg:'%@',isDark:%@,ansi:{red:'%@',green:'%@',yellow:'%@',blue:'%@',magenta:'%@',cyan:'%@'}};"
          "window.__lavagnaRexTheme=theme;"
+         "window.__lavagnaRexPane=true;"
          "function apply(){const r=document.documentElement;if(!r)return;"
+         "r.classList.add('rex-pane');"
          "r.style.setProperty('--rex-fg',theme.fg);"
          "r.style.setProperty('--rex-bg',theme.bg);"
          "r.style.setProperty('--rex-red',theme.ansi.red);"
@@ -498,17 +502,29 @@ static BOOL theme_is_dark(PaneRGB bg) {
 }
 
 - (void)setupWebView {
+    if (!self.activityToken) {
+        self.activityToken = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:(NSActivityUserInitiated | NSActivityLatencyCritical)
+                              reason:@"Active Lavagna Rex pane"];
+    }
     CGFloat cw = [self cssW];
     CGFloat ch = [self cssH];
-    self.window = [[OffscreenKeyWindow alloc] initWithContentRect:NSMakeRect(-20000, -20000, cw, ch)
+    // Position onscreen at alpha 0.005 behind desktop with mouse passthrough so macOS
+    // keeps document.visibilityState === "visible" and runs rAF / compositing at full 60fps
+    // while remaining invisible and never stealing focus or pointer events.
+    self.window = [[OffscreenKeyWindow alloc] initWithContentRect:NSMakeRect(0, 0, cw, ch)
                                                         styleMask:NSWindowStyleMaskBorderless
                                                           backing:NSBackingStoreBuffered
                                                             defer:NO];
     self.window.collectionBehavior =
+        NSWindowCollectionBehaviorCanJoinAllSpaces |
         NSWindowCollectionBehaviorStationary |
         NSWindowCollectionBehaviorIgnoresCycle |
         NSWindowCollectionBehaviorTransient;
-    self.window.opaque = YES;
+    self.window.opaque = NO;
+    self.window.alphaValue = 0.005;
+    self.window.ignoresMouseEvents = YES;
+    self.window.level = kCGDesktopWindowLevel;
     self.window.hasShadow = NO;
     self.window.releasedWhenClosed = NO;
 
@@ -543,6 +559,83 @@ static BOOL theme_is_dark(PaneRGB bg) {
         "  if (scheduled) return; scheduled = true;"
         "  requestAnimationFrame(function(){ scheduled = false; try { window.webkit.messageHandlers.dlvpDirty.postMessage(1); } catch(e){} });"
         "}"
+        "window.__dlvpPing = ping;"
+        "window.__dlvpScroll = function(x,y,dx,dy){"
+        "  let el = document.elementFromPoint(x, y);"
+        "  if (el) el.dispatchEvent(new WheelEvent('wheel', {bubbles:true, cancelable:true, clientX:x, clientY:y, deltaX:dx, deltaY:dy}));"
+        "  let cur = el;"
+        "  while (cur && cur !== document.documentElement) {"
+        "    const st = getComputedStyle(cur);"
+        "    const canY = dy !== 0 && (st.overflowY === 'auto' || st.overflowY === 'scroll') && cur.scrollHeight > cur.clientHeight;"
+        "    const canX = dx !== 0 && (st.overflowX === 'auto' || st.overflowX === 'scroll') && cur.scrollWidth > cur.clientWidth;"
+        "    if (canY || canX) {"
+        "      const prevT = cur.scrollTop, prevL = cur.scrollLeft;"
+        "      if (canY) cur.scrollTop += dy;"
+        "      if (canX) cur.scrollLeft += dx;"
+        "      if (cur.scrollTop !== prevT || cur.scrollLeft !== prevL) { ping(); return; }"
+        "    }"
+        "    cur = cur.parentElement;"
+        "  }"
+        "  window.scrollBy(dx, dy);"
+        "  ping();"
+        "};"
+        "window.__dlvpEdit = function(cmd){"
+        "  const el = document.activeElement;"
+        "  if (!el) return;"
+        "  const isText = el.tagName === 'INPUT' || el.tagName === 'TEXTAREA';"
+        "  if (!isText) { try { document.execCommand(cmd); } catch(e){} ping(); return; }"
+        "  const v = el.value || '';"
+        "  const start = el.selectionStart ?? v.length;"
+        "  const end = el.selectionEnd ?? v.length;"
+        "  function replace(from, to, text){"
+        "    el.value = v.slice(0, from) + text + v.slice(to);"
+        "    const pos = from + text.length;"
+        "    el.setSelectionRange(pos, pos);"
+        "    el.dispatchEvent(new Event('input', {bubbles:true}));"
+        "    ping();"
+        "  }"
+        "  if (cmd === 'deleteLineStart') {"
+        "    if (start !== end) { replace(start, end, ''); return; }"
+        "    const nl = v.lastIndexOf('\\n', start - 1);"
+        "    const from = (nl >= 0 && nl < start) ? nl + 1 : 0;"
+        "    replace(from, start, '');"
+        "  } else if (cmd === 'deleteWordBackward') {"
+        "    if (start !== end) { replace(start, end, ''); return; }"
+        "    let p = start;"
+        "    while (p > 0 && /\\s/.test(v[p - 1])) p--;"
+        "    while (p > 0 && !/\\s/.test(v[p - 1])) p--;"
+        "    replace(p, start, '');"
+        "  } else if (cmd === 'deleteLineEnd') {"
+        "    if (start !== end) { replace(start, end, ''); return; }"
+        "    const nl = v.indexOf('\\n', end);"
+        "    const to = nl >= 0 ? nl : v.length;"
+        "    replace(start, to, '');"
+        "  } else if (cmd === 'deleteWordForward') {"
+        "    if (start !== end) { replace(start, end, ''); return; }"
+        "    let p = end;"
+        "    while (p < v.length && /\\s/.test(v[p])) p++;"
+        "    while (p < v.length && !/\\s/.test(v[p])) p++;"
+        "    replace(start, p, '');"
+        "  } else if (cmd === 'moveLineStart') {"
+        "    const nl = v.lastIndexOf('\\n', start - 1);"
+        "    const pos = nl >= 0 ? nl + 1 : 0;"
+        "    el.setSelectionRange(pos, pos); ping();"
+        "  } else if (cmd === 'moveLineEnd') {"
+        "    const nl = v.indexOf('\\n', end);"
+        "    const pos = nl >= 0 ? nl : v.length;"
+        "    el.setSelectionRange(pos, pos); ping();"
+        "  } else if (cmd === 'moveWordLeft') {"
+        "    let p = start;"
+        "    while (p > 0 && /\\s/.test(v[p - 1])) p--;"
+        "    while (p > 0 && !/\\s/.test(v[p - 1])) p--;"
+        "    el.setSelectionRange(p, p); ping();"
+        "  } else if (cmd === 'moveWordRight') {"
+        "    let p = end;"
+        "    while (p < v.length && !/\\s/.test(v[p])) p++;"
+        "    while (p < v.length && /\\s/.test(v[p])) p++;"
+        "    el.setSelectionRange(p, p); ping();"
+        "  }"
+        "};"
         "const origClose = window.close;"
         "window.close = function(){ try { window.webkit.messageHandlers.dlvpClose.postMessage(1); } catch(e){} try { origClose.call(window); } catch(e){} };"
         "if (window.fetch) {"
@@ -565,9 +658,14 @@ static BOOL theme_is_dark(PaneRGB bg) {
         "  window.addEventListener('scroll', ping, true);"
         "  window.addEventListener('input', ping, true);"
         "  window.addEventListener('change', ping, true);"
+        "  window.addEventListener('click', ping, true);"
+        "  window.addEventListener('keydown', ping, true);"
         "  window.addEventListener('focus', ping, true);"
         "  window.addEventListener('blur', ping, true);"
         "  window.addEventListener('selectionchange', ping, true);"
+        "  window.addEventListener('load', ping, true);"
+        "  window.addEventListener('transitionend', ping, true);"
+        "  window.addEventListener('animationend', ping, true);"
         "  ping();"
         "});"
         "})();";
@@ -645,7 +743,7 @@ static BOOL theme_is_dark(PaneRGB bg) {
     [self queryTerminalSize];
     CGFloat cw = [self cssW];
     CGFloat ch = [self cssH];
-    [self.window setFrame:NSMakeRect(-20000, -20000, cw, ch) display:NO];
+    [self.window setFrame:NSMakeRect(0, 0, cw, ch) display:NO];
     [self.webView setFrame:NSMakeRect(0, 0, cw, ch)];
     [self markDirty];
 }
@@ -749,16 +847,30 @@ static BOOL theme_is_dark(PaneRGB bg) {
     }];
 }
 
-- (void)markDirty {
+- (void)scheduleFallbackDirty {
     if (self.exiting || !self.loaded) return;
+    uint64_t gen = self.dirtyGen;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(24 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(self) s = weakSelf;
+        if (!s || s.exiting) return;
+        if (s.dirtyGen == gen) {
+            [s markDirty];
+        }
+    });
+}
+
+- (void)markDirty {
+    if (self.exiting || !self.loaded || self.dumpPngPath.length > 0) return;
+    self.dirtyGen++;
     self.dirty = YES;
     if (self.snapshotting || self.frameScheduled) return;
     double elapsed = monotonic_ms() - self.lastFrameMs;
-    if (self.lastFrameMs == 0.0 || elapsed >= 16.0) {
+    if (self.lastFrameMs == 0.0 || elapsed >= 15.0) {
         [self takeAndEmitSnapshot];
         return;
     }
-    int64_t delayNs = (int64_t)((16.0 - elapsed) * (double)NSEC_PER_MSEC);
+    int64_t delayNs = (int64_t)((15.0 - elapsed) * (double)NSEC_PER_MSEC);
     self.frameScheduled = YES;
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayNs), dispatch_get_main_queue(), ^{
@@ -836,9 +948,7 @@ static BOOL theme_is_dark(PaneRGB bg) {
         shm_unlink(shmName);
         return;
     }
-    PaneRGB bg = self.theme.bg;
-    CGContextSetRGBFillColor(ctx, (CGFloat)bg.r / 255.0, (CGFloat)bg.g / 255.0, (CGFloat)bg.b / 255.0, 1.0);
-    CGContextFillRect(ctx, CGRectMake(0, 0, w, h));
+    CGContextSetBlendMode(ctx, kCGBlendModeCopy);
     CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), cgImg);
     CGContextRelease(ctx);
     munmap(ptr, byteCount);
@@ -873,6 +983,12 @@ static BOOL theme_is_dark(PaneRGB bg) {
     return f;
 }
 
+- (void)dispatchWheelAtCssX:(double)cssX cssY:(double)cssY dx:(double)dx dy:(double)dy {
+    if (!self.loaded || (dx == 0.0 && dy == 0.0)) return;
+    NSString *js = [NSString stringWithFormat:@"window.__dlvpScroll && window.__dlvpScroll(%.1f,%.1f,%.1f,%.1f);", cssX, cssY, dx, dy];
+    [self.webView evaluateJavaScript:js completionHandler:nil];
+}
+
 - (void)handleSGRMouseBtn:(int)btn px:(int)x py:(int)y pressed:(BOOL)pressed {
     double cssX = MAX(0.0, (double)(x - 1) / self.scale);
     double cssY = MAX(0.0, (double)(y - 1) / self.scale);
@@ -886,36 +1002,13 @@ static BOOL theme_is_dark(PaneRGB bg) {
     int wheelBase = btn & ~(4 | 8 | 16);
     if (wheelBase >= 64 && wheelBase <= 67) {
         if (!pressed) return;
-        double dx = (wheelBase == 66) ? -60.0 : (wheelBase == 67 ? 60.0 : 0.0);
-        double dy = (wheelBase == 64) ? -72.0 : (wheelBase == 65 ? 72.0 : 0.0);
+        double dx = (wheelBase == 66) ? -36.0 : (wheelBase == 67 ? 36.0 : 0.0);
+        double dy = (wheelBase == 64) ? -36.0 : (wheelBase == 65 ? 36.0 : 0.0);
         if ((mods & NSEventModifierFlagShift) && dy != 0.0 && dx == 0.0) {
             dx = dy;
             dy = 0.0;
         }
-        NSString *js = [NSString stringWithFormat:
-            @"(function(x,y,dx,dy){"
-             "  let el = document.elementFromPoint(x, y);"
-             "  if (el) el.dispatchEvent(new WheelEvent('wheel', {bubbles:true, cancelable:true, clientX:x, clientY:y, deltaX:dx, deltaY:dy}));"
-             "  let cur = el;"
-             "  while (cur && cur !== document.documentElement) {"
-             "    const st = getComputedStyle(cur);"
-             "    const canY = dy !== 0 && (st.overflowY === 'auto' || st.overflowY === 'scroll') && cur.scrollHeight > cur.clientHeight;"
-             "    const canX = dx !== 0 && (st.overflowX === 'auto' || st.overflowX === 'scroll') && cur.scrollWidth > cur.clientWidth;"
-             "    if (canY || canX) {"
-             "      const prevT = cur.scrollTop, prevL = cur.scrollLeft;"
-             "      if (canY) cur.scrollTop += dy;"
-             "      if (canX) cur.scrollLeft += dx;"
-             "      if (cur.scrollTop !== prevT || cur.scrollLeft !== prevL) return;"
-             "    }"
-             "    cur = cur.parentElement;"
-             "  }"
-             "  window.scrollBy(dx, dy);"
-             "})(%.1f, %.1f, %.1f, %.1f);", cssX, cssY, dx, dy];
-        __weak typeof(self) weakSelf = self;
-        [self.webView evaluateJavaScript:js completionHandler:^(id _Nullable r, NSError * _Nullable e) {
-            (void)r; (void)e;
-            [weakSelf markDirty];
-        }];
+        [self dispatchWheelAtCssX:cssX cssY:cssY dx:dx dy:dy];
         return;
     }
 
@@ -986,7 +1079,7 @@ static BOOL theme_is_dark(PaneRGB bg) {
                                              pressure:0.0];
             [self.webView mouseUp:ev];
         }
-        [self markDirty];
+        [self scheduleFallbackDirty];
     } else if (b == 2) {
         NSEventType t = pressed ? NSEventTypeRightMouseDown : NSEventTypeRightMouseUp;
         NSEvent *ev = [NSEvent mouseEventWithType:t location:winPt modifierFlags:mods timestamp:ts
@@ -994,7 +1087,7 @@ static BOOL theme_is_dark(PaneRGB bg) {
                                       eventNumber:++self.eventNum clickCount:1 pressure:pressed ? 1.0 : 0.0];
         if (pressed) [self.webView rightMouseDown:ev];
         else [self.webView rightMouseUp:ev];
-        [self markDirty];
+        [self scheduleFallbackDirty];
     }
 }
 
@@ -1051,12 +1144,46 @@ static BOOL theme_is_dark(PaneRGB bg) {
     }];
 }
 
+- (void)runEditHelper:(NSString *)cmd {
+    NSString *js = [NSString stringWithFormat:@"window.__dlvpEdit && window.__dlvpEdit('%@');", cmd];
+    [self.webView evaluateJavaScript:js completionHandler:nil];
+}
+
 - (void)dispatchKeyCodePoint:(uint32_t)cp mods:(NSEventModifierFlags)mods {
     if ((cp == 'q' || cp == 'Q') && (mods & NSEventModifierFlagControl)) {
         [self quitCleanly];
         return;
     }
+    if ((cp == 0x7f || cp == 0x08) && (mods & NSEventModifierFlagCommand)) {
+        [self runEditHelper:@"deleteLineStart"];
+        return;
+    }
+    if ((cp == 0x7f || cp == 0x08) && (mods & NSEventModifierFlagOption)) {
+        [self runEditHelper:@"deleteWordBackward"];
+        return;
+    }
+    if (cp == 57361 && (mods & NSEventModifierFlagCommand)) {
+        [self runEditHelper:@"deleteLineEnd"];
+        return;
+    }
+    if (cp == 57361 && (mods & NSEventModifierFlagOption)) {
+        [self runEditHelper:@"deleteWordForward"];
+        return;
+    }
+    if ((mods & NSEventModifierFlagControl) && !(mods & NSEventModifierFlagCommand)) {
+        if (cp == 'u' || cp == 'U') { [self runEditHelper:@"deleteLineStart"]; return; }
+        if (cp == 'k' || cp == 'K') { [self runEditHelper:@"deleteLineEnd"]; return; }
+        if (cp == 'w' || cp == 'W') { [self runEditHelper:@"deleteWordBackward"]; return; }
+        if (cp == 'a' || cp == 'A') { [self runEditHelper:@"moveLineStart"]; return; }
+        if (cp == 'e' || cp == 'E') { [self runEditHelper:@"moveLineEnd"]; return; }
+    }
+    if (mods & NSEventModifierFlagOption) {
+        if (cp == 57350 || cp == 'b' || cp == 'B') { [self runEditHelper:@"moveWordLeft"]; return; }
+        if (cp == 57351 || cp == 'f' || cp == 'F') { [self runEditHelper:@"moveWordRight"]; return; }
+    }
     if (mods & NSEventModifierFlagCommand) {
+        if (cp == 57350) { [self runEditHelper:@"moveLineStart"]; return; }
+        if (cp == 57351) { [self runEditHelper:@"moveLineEnd"]; return; }
         if (cp == 'c' || cp == 'C') {
             __weak typeof(self) weakSelf = self;
             [self.webView evaluateJavaScript:@"window.getSelection ? window.getSelection().toString() : ''"
@@ -1106,7 +1233,7 @@ static BOOL theme_is_dark(PaneRGB bg) {
                                     keyCode:keyCode];
     [self.webView keyDown:kd];
     [self.webView keyUp:ku];
-    [self markDirty];
+    [self scheduleFallbackDirty];
 }
 
 - (void)insertPastedText:(NSString *)text {
@@ -1158,6 +1285,10 @@ static BOOL theme_is_dark(PaneRGB bg) {
     const uint8_t *bytes = (const uint8_t *)self.stdinBuf.bytes;
     NSUInteger len = self.stdinBuf.length;
     NSUInteger i = 0;
+    double pendingWheelDx = 0.0;
+    double pendingWheelDy = 0.0;
+    double pendingWheelX = self.lastMouseCssX;
+    double pendingWheelY = self.lastMouseCssY;
 
     while (i < len && !self.exiting) {
         if (self.inPaste) {
@@ -1226,7 +1357,26 @@ static BOOL theme_is_dark(PaneRGB bg) {
                 if ([params hasPrefix:@"<"] && (fin == 'M' || fin == 'm')) {
                     NSArray<NSString *> *parts = [[params substringFromIndex:1] componentsSeparatedByString:@";"];
                     if (parts.count == 3) {
-                        [self handleSGRMouseBtn:parts[0].intValue px:parts[1].intValue py:parts[2].intValue pressed:(fin == 'M')];
+                        int mbtn = parts[0].intValue;
+                        int mpx = parts[1].intValue;
+                        int mpy = parts[2].intValue;
+                        int wb = mbtn & ~(4 | 8 | 16);
+                        if (wb >= 64 && wb <= 67 && fin == 'M') {
+                            double wdx = (wb == 66) ? -36.0 : (wb == 67 ? 36.0 : 0.0);
+                            double wdy = (wb == 64) ? -36.0 : (wb == 65 ? 36.0 : 0.0);
+                            if ((mbtn & 4) && wdy != 0.0 && wdx == 0.0) { wdx = wdy; wdy = 0.0; }
+                            pendingWheelDx += wdx;
+                            pendingWheelDy += wdy;
+                            pendingWheelX = MAX(0.0, (double)(mpx - 1) / self.scale);
+                            pendingWheelY = MAX(0.0, (double)(mpy - 1) / self.scale);
+                        } else {
+                            if (pendingWheelDx != 0.0 || pendingWheelDy != 0.0) {
+                                [self dispatchWheelAtCssX:pendingWheelX cssY:pendingWheelY dx:pendingWheelDx dy:pendingWheelDy];
+                                pendingWheelDx = 0.0;
+                                pendingWheelDy = 0.0;
+                            }
+                            [self handleSGRMouseBtn:mbtn px:mpx py:mpy pressed:(fin == 'M')];
+                        }
                     }
                     continue;
                 }
@@ -1294,6 +1444,10 @@ static BOOL theme_is_dark(PaneRGB bg) {
         }
     }
 
+    if (pendingWheelDx != 0.0 || pendingWheelDy != 0.0) {
+        [self dispatchWheelAtCssX:pendingWheelX cssY:pendingWheelY dx:pendingWheelDx dy:pendingWheelDy];
+    }
+
     if (i > 0) {
         [self.stdinBuf replaceBytesInRange:NSMakeRange(0, i) withBytes:NULL length:0];
     }
@@ -1303,6 +1457,10 @@ static BOOL theme_is_dark(PaneRGB bg) {
     if (self.exiting) return;
     self.exiting = YES;
     if (self.stdinSource) { dispatch_source_cancel(self.stdinSource); self.stdinSource = nil; }
+    if (self.activityToken) {
+        [[NSProcessInfo processInfo] endActivity:self.activityToken];
+        self.activityToken = nil;
+    }
     [self.webView stopLoading];
     [self.window close];
     self.webView = nil;

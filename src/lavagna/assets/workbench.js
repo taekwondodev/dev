@@ -823,7 +823,13 @@
     if (loading) loading.remove();
 
     const key = activeTabKey();
-    tabPanes.forEach((pane, k) => { pane.hidden = k !== key; });
+    tabPanes.forEach((pane, k) => {
+      const inactive = k !== key;
+      pane.classList.toggle("tab-inactive", inactive);
+      pane.inert = inactive;
+      if (inactive) pane.setAttribute("aria-hidden", "true");
+      else pane.removeAttribute("aria-hidden");
+    });
 
     let pane = tabPanes.get(key);
     if (!pane) {
@@ -836,7 +842,9 @@
       else if (key === "bench") renderBenchView(pane);
       else pane.appendChild(emptyState("Nothing to show here", "This review has no content in this view. You can still send or cancel it."));
     } else {
-      pane.hidden = false;
+      pane.classList.remove("tab-inactive");
+      pane.inert = false;
+      pane.removeAttribute("aria-hidden");
       if (key === "diff" && diffView) {
         syncSidebarDOM($("diff-sidebar"), diffView.sideToggleBtn, "files");
         syncDiffAnnotations();
@@ -1447,10 +1455,10 @@
     updateHint();
   }
 
-  function flipVisual() {
+  function stepVisual(delta) {
     const n = activeVisuals().length;
     if (n < 2) return;
-    state.activeVisualIdx = (state.activeVisualIdx + 1) % n;
+    state.activeVisualIdx = (state.activeVisualIdx + delta + n) % n;
     const g = activeVisualGroup();
     if (g) state.visualGroupActiveIdx[g.id] = state.activeVisualIdx;
     if (visualsView) {
@@ -1575,7 +1583,7 @@
       }
       visualsView.grid.hidden = false;
       const isSingle = state.visualMode !== "side-by-side" || visuals.length < 2;
-      const showNext = state.visualMode === "toggle" && visuals.length >= 2;
+      const showNav = (state.visualMode === "single" || state.visualMode === "toggle") && visuals.length >= 2;
       const activeIdx = visuals.length ? ((state.activeVisualIdx % visuals.length) + visuals.length) % visuals.length : 0;
       const activePath = visuals[activeIdx]?.path || "";
       visualsView.grid.classList.toggle("single", isSingle);
@@ -1586,7 +1594,12 @@
         rec.card.inert = !active;
         if (active) rec.card.removeAttribute("aria-hidden");
         else rec.card.setAttribute("aria-hidden", "true");
-        if (rec.nextBtn) rec.nextBtn.hidden = !(inGroup && showNext);
+        if (rec.navGroup) {
+          rec.navGroup.hidden = !(inGroup && showNav);
+          if (inGroup && showNav && rec.navPos) {
+            rec.navPos.textContent = (activeIdx + 1) + " / " + visuals.length;
+          }
+        }
       });
     }
     visualsView.hintGen++;
@@ -1840,16 +1853,29 @@
     const card = el("article", { class: "vis-card" + (picked ? " picked" : ""), dataset: { visual: v.path, group: v.group || "" } });
 
     const actions = el("div", { class: "vis-card-actions" });
-    let nextBtn = null;
+    let navGroup = null;
+    let navPos = null;
     if (siblings.length >= 2) {
-      nextBtn = el("button", {
+      const prevBtn = el("button", {
         type: "button",
-        class: "ghost-btn compact vis-next-btn",
-        title: "Show the next variant (Space)",
-        hidden: state.visualMode !== "toggle",
-        onclick: flipVisual,
-      }, ["Next variant", kbd("Space")]);
-      actions.appendChild(nextBtn);
+        class: "ghost-btn compact vis-nav-btn",
+        title: "Previous variant (←)",
+        "aria-label": "Previous variant",
+        onclick: () => stepVisual(-1),
+      }, ["←", "Prev"]);
+      navPos = el("span", { class: "vis-nav-pos", text: "1 / " + siblings.length });
+      const nextBtn = el("button", {
+        type: "button",
+        class: "ghost-btn compact vis-nav-btn",
+        title: "Next variant (→ or Space)",
+        "aria-label": "Next variant",
+        onclick: () => stepVisual(1),
+      }, ["Next", "→"]);
+      navGroup = el("div", {
+        class: "vis-nav-group",
+        hidden: state.visualMode !== "single" && state.visualMode !== "toggle",
+      }, [prevBtn, navPos, nextBtn]);
+      actions.appendChild(navGroup);
     }
     let pickBtn = null;
     if (siblings.length >= 2) {
@@ -1910,7 +1936,7 @@
     composerSlot.hidden = true;
     card.appendChild(composerSlot);
 
-    return { visual: v, card, frameWrap, shield, pinHost, nextBtn, pickBtn, composerSlot };
+    return { visual: v, card, frameWrap, shield, pinHost, navGroup, navPos, pickBtn, composerSlot };
   }
 
   function appendPinDots(container, pins, targetPath) {
@@ -3055,6 +3081,10 @@
   }
 
   function kickMountQueue(delayMs) {
+    // In the Rex pane, keep off-screen diff cards unmounted until scrolled near
+    // or jumped to; this avoids 30+ off-screen MutationObserver snapshots and keeps
+    // tab switches and 80-file scrolling at 60fps.
+    if (window.__lavagnaRexPane) return;
     if (!diffView || !diffView.mountQueue.length || diffView.mountTimer) return;
     if (delayMs > 0 || typeof requestIdleCallback !== "function") {
       diffView.mountTimerKind = "timeout";
@@ -3230,6 +3260,7 @@
     if (!diffView) { renderDiffContent(); return; }
     const rec = diffView.cards.get(path);
     if (rec) applyCardCollapsed(rec, collapsed);
+    if (collapsed) mountQueuedNearViewport();
     updateCollapseAllBtn();
   }
 
@@ -4003,6 +4034,7 @@
       if (dist > (diffView.scroll.clientHeight || 800) * 2) still = true;
     }
     card.scrollIntoView({ behavior: still ? "auto" : "smooth", block: "start" });
+    mountQueuedNearViewport();
   }
 
   function jumpToFile(path) {
@@ -4103,6 +4135,9 @@
       }
       if (state.visualMode === "slider") {
         return "Slider compares the first two images. Switch to Side by side or Single to pin a comment.";
+      }
+      if ((state.visualMode === "single" || state.visualMode === "toggle") && visuals.length >= 2) {
+        return "Use ← / → or Space to switch variants. Click the image to pin a comment, or Choose this to pick.";
       }
       return isGroupedVisuals()
         ? "Pick an option in each fork with Choose this, or click an image to pin a comment."
@@ -4354,6 +4389,11 @@
         hideSelectionPopover();
         return;
       }
+      if ((e.key === "x" || e.key === "X") && !$("help-modal").hidden && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        closeHelp();
+        return;
+      }
       const typing = e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA" || e.target.tagName === "SELECT" || e.target.isContentEditable);
       if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
 
@@ -4366,9 +4406,9 @@
       } else if (e.key === "f") {
         setSidebarOpen(!state.sidebarOpen);
         updateFooter();
-      } else if (e.key === " " && state.activeTab === "visuals" && state.visualMode === "toggle") {
+      } else if (state.activeTab === "visuals" && (state.visualMode === "single" || state.visualMode === "toggle") && (e.key === " " || e.key === "ArrowRight" || e.key === "ArrowLeft")) {
         e.preventDefault();
-        flipVisual();
+        stepVisual(e.key === "ArrowLeft" ? -1 : 1);
       } else if (e.key === "s" && state.activeTab === "diff") {
         setDiffMode(state.diffMode === "unified" ? "split" : "unified");
       } else if (e.key === "/" && state.activeTab === "diff") {

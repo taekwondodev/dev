@@ -25,6 +25,8 @@ interface ThemeReport {
   readonly cssFg: string
   readonly cssRed: string
   readonly cssCyan: string
+  readonly hidden: boolean
+  readonly rafCount: number
 }
 
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
@@ -94,7 +96,23 @@ while time.monotonic() < deadline:
             replied = True
     if not sent_input and os.path.exists(trigger_path) and b"t=s" in raw:
         os.write(master, b"\\x1b[<0;200;200M\\x1b[<0;200;200m")
-        os.write(master, "perch\\u00e9".encode("utf-8"))
+        time.sleep(0.05)
+        os.write(master, b"discard me")
+        time.sleep(0.05)
+        os.write(master, b"\\x1b[127;9u")
+        time.sleep(0.05)
+        os.write(master, b"also drop")
+        time.sleep(0.05)
+        os.write(master, b"\\x15")
+        time.sleep(0.05)
+        os.write(master, "perch\\u00e9 drop1".encode("utf-8"))
+        time.sleep(0.05)
+        os.write(master, b"\\x1b[127;3u")
+        time.sleep(0.05)
+        os.write(master, b"drop2")
+        time.sleep(0.05)
+        os.write(master, b"\\x1b\\x7f")
+        time.sleep(0.05)
         os.write(master, b"\\x1b[13;5u")
         sent_input = True
 
@@ -189,17 +207,28 @@ const run = async (): Promise<void> => {
 <script>
 window.addEventListener('DOMContentLoaded', () => {
   const cs = getComputedStyle(document.documentElement);
-  fetch('/theme', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      theme: window.__lavagnaRexTheme,
-      cssBg: cs.getPropertyValue('--rex-bg').trim(),
-      cssFg: cs.getPropertyValue('--rex-fg').trim(),
-      cssRed: cs.getPropertyValue('--rex-red').trim(),
-      cssCyan: cs.getPropertyValue('--rex-cyan').trim()
-    })
-  });
+  let rafCount = 0;
+  function tick() {
+    rafCount++;
+    if (rafCount >= 3) {
+      fetch('/theme', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          theme: window.__lavagnaRexTheme,
+          cssBg: cs.getPropertyValue('--rex-bg').trim(),
+          cssFg: cs.getPropertyValue('--rex-fg').trim(),
+          cssRed: cs.getPropertyValue('--rex-red').trim(),
+          cssCyan: cs.getPropertyValue('--rex-cyan').trim(),
+          hidden: document.hidden,
+          rafCount
+        })
+      });
+      return;
+    }
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
   const note = document.getElementById('note');
   note.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
@@ -287,9 +316,15 @@ window.addEventListener('DOMContentLoaded', () => {
       assert.equal(theme.cssFg, '#edf3fa')
       assert.equal(theme.cssRed, '#f78e00')
       assert.equal(theme.cssCyan, '#7dcfff')
+      assert.equal(
+        theme.hidden,
+        false,
+        'WKWebView must not be occluded (document.hidden === false)'
+      )
+      assert.ok(theme.rafCount >= 3, 'requestAnimationFrame must tick continuously')
 
       const submitted = await within(submitPromise, 5000, 'submit payload')
-      assert.equal(submitted, 'perché')
+      assert.equal(submitted, 'perché ')
 
       const ptyOutput = readFileSync(outPath, 'latin1')
       assert.ok(ptyOutput.includes('\x1b]7501;state=blocked:'), 'expected OSC 7501 blocked status')
