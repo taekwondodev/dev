@@ -43,6 +43,7 @@ export interface TecaUpResult {
   readonly exposedPorts?: readonly TecaExposedPort[]
   readonly protocolVersion?: string
   readonly capabilities?: readonly string[]
+  readonly shared?: boolean
 }
 
 export {
@@ -593,6 +594,17 @@ export const makeTecaSession = (options: TecaSessionOptions): TecaSession => {
       nextConnection.close()
       throw new TecaError('teca session was closed while connecting')
     }
+    if (info.shared === true) {
+      const { result } = await nextConnection.request('session.attachWorktree', {
+        workspace: primaryWorkspace,
+      })
+      if (closed) {
+        nextConnection.close()
+        throw new TecaError('teca session was closed while connecting')
+      }
+      attachedResults.set(primaryWorkspace, result as TecaAttachWorktreeResult)
+      attachedSiblings.add(primaryWorkspace)
+    }
     upResult = info
     connection = nextConnection
     return info
@@ -624,6 +636,7 @@ export const makeTecaSession = (options: TecaSessionOptions): TecaSession => {
 
   const reattachTrackedSiblings = async (active: TecaConnection): Promise<void> => {
     for (const sibling of attachedSiblings) {
+      if (sibling === primaryWorkspace && upResult?.shared === true) continue
       try {
         await active.request('session.attachWorktree', { workspace: sibling })
       } catch {}
@@ -804,8 +817,13 @@ export const makeTecaSession = (options: TecaSessionOptions): TecaSession => {
           !state.overflowed
         const drainedDirtyPaths = shouldSendDirty ? [...state.paths] : undefined
         if (shouldSendDirty && state !== undefined) state.paths.clear()
+        const effectiveWorkspace =
+          params.workspace ??
+          workspaceKey ??
+          (upResult?.shared === true ? primaryWorkspace : undefined)
         const wireParams: TecaExecParams = {
           ...params,
+          ...(effectiveWorkspace === undefined ? {} : { workspace: effectiveWorkspace }),
           ...(active.supportsBinaryStream && params.binaryOutput !== false
             ? { binaryOutput: true }
             : {}),

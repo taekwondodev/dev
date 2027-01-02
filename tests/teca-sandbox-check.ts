@@ -2444,6 +2444,136 @@ const checkHostBashApproval = async (dir: string): Promise<void> => {
   await Effect.runPromise(unbound.close)
 }
 
+const checkSharedMultiRepoLifecycle = async (dir: string): Promise<void> => {
+  const sock = join(dir, 'teca-shared.sock')
+  const attachCalls: string[] = []
+  const detachCalls: string[] = []
+  const execParams: Record<string, unknown>[] = []
+  let execAttempts = 0
+  const sockets = new Set<Socket>()
+  const server = createServer(socket => {
+    sockets.add(socket)
+    socket.on('close', () => sockets.delete(socket))
+    const decoder = new TecaFrameDecoder()
+    socket.on('data', (chunk: Buffer | string) => {
+      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      for (const frame of decoder.push(bytes)) {
+        if (frame.kind !== 'json') continue
+        const msg = frame.value as {
+          readonly id?: number
+          readonly method: string
+          readonly params?: Record<string, unknown>
+        }
+        if (msg.method === 'session.attachWorktree' && msg.id !== undefined) {
+          const ws = String(msg.params?.workspace ?? '')
+          attachCalls.push(ws)
+          socket.write(
+            encodeJsonFrame({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                workspace: ws,
+                guestPath: ws,
+                isPrimary: ws === '/primary',
+                durationMs: 0.2,
+              },
+            })
+          )
+        } else if (msg.method === 'session.detachWorktree' && msg.id !== undefined) {
+          const ws = String(msg.params?.workspace ?? '')
+          detachCalls.push(ws)
+          socket.write(
+            encodeJsonFrame({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { workspace: ws, detached: true },
+            })
+          )
+        } else if (msg.method === 'exec' && msg.id !== undefined) {
+          execAttempts += 1
+          execParams.push(msg.params ?? {})
+          if (execAttempts === 2) {
+            socket.destroy()
+            return
+          }
+          socket.write(
+            encodeJsonFrame({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { exitCode: 0, durationMs: 1, timedOut: false, cancelled: false },
+            })
+          )
+        }
+      }
+    })
+  })
+  await new Promise<void>(resolveListen => {
+    server.listen(sock, resolveListen)
+  })
+
+  const baseUp: TecaUpResult = {
+    session: 'shared-base',
+    socketPath: sock,
+    workspace: '/primary',
+    guestWorkspace: '/primary',
+    image: 'base',
+    memoryGB: 3,
+    cpuCount: 2,
+    outcome: 'reused',
+    idleTimeoutSeconds: 300,
+    boundWorktrees: 1,
+    protocolVersion: TECA_PROTOCOL_VERSION,
+    capabilities: ['bin-stream/1', 'git-proxy/1'],
+  }
+
+  try {
+    const sharedSession = makeTecaSession({
+      workspace: '/primary',
+      resolveBin: () => '/usr/bin/true',
+      runUp: async () => ({ ...baseUp, shared: true }),
+    })
+    await sharedSession.ensureReady()
+    assert.deepEqual(attachCalls, ['/primary'])
+
+    const cached = await sharedSession.attachWorktree('/primary')
+    assert.equal(cached.workspace, '/primary')
+    assert.deepEqual(attachCalls, ['/primary'])
+
+    await sharedSession.attachWorktree('/sibling')
+    assert.deepEqual(attachCalls, ['/primary', '/sibling'])
+
+    await sharedSession.exec({ argv: ['pwd'], cwd: '/tmp' })
+    assert.equal(execParams[0]?.workspace, '/primary')
+
+    attachCalls.length = 0
+    await sharedSession.exec({ argv: ['pwd'], cwd: '/tmp' })
+    assert.deepEqual(attachCalls, ['/primary', '/sibling'])
+    assert.equal(execParams[2]?.workspace, '/primary')
+
+    await sharedSession.close()
+    assert.deepEqual(detachCalls.toSorted(), ['/primary', '/sibling'])
+
+    attachCalls.length = 0
+    detachCalls.length = 0
+    const isolatedSession = makeTecaSession({
+      workspace: '/primary',
+      resolveBin: () => '/usr/bin/true',
+      runUp: async () => ({ ...baseUp, session: 'isolated-1' }),
+    })
+    await isolatedSession.ensureReady()
+    assert.deepEqual(attachCalls, [])
+    await isolatedSession.close()
+    assert.deepEqual(detachCalls, [])
+  } finally {
+    for (const socket of sockets) socket.destroy()
+    await new Promise<void>(resolveClose => {
+      server.close(() => {
+        resolveClose()
+      })
+    })
+  }
+}
+
 const sandboxDir = mkdtempSync(join(tmpdir(), 'dev-teca-test-'))
 try {
   checkFraming()
@@ -2460,6 +2590,7 @@ try {
   await checkCliArgs()
   await checkSessionAndShell(sandboxDir)
   await checkProtocolAndSecurity(sandboxDir)
+  await checkSharedMultiRepoLifecycle(sandboxDir)
   await checkOptionD3PreviewDiscovery(sandboxDir)
   await checkSevenSurgicalFixes(sandboxDir)
   console.log('teca sandbox checks passed')
