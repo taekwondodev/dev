@@ -71,6 +71,7 @@ export const drawWallE = (
 ): void => {
   const skipDeepInterior =
     p.style.flat === null && p.style.silhouette !== null && p.style.opacity >= 1 && squash > 0.35
+  const skipTreadAndBodyInterior = skipDeepInterior || (p.style.flat !== null && squash > 0.35)
   p.save()
   p.translate(x, y)
   p.scale(s * facing * squash, s)
@@ -83,7 +84,7 @@ export const drawWallE = (
     p.rrect(bottom - 1.2, -2.6, bottom + 1.2, 0.4, 0.6, TREAD_NOTCH)
     p.rrect(top - 1.2, -22.6, top + 1.2, -20, 0.6, TREAD_NOTCH)
   }
-  if (!skipDeepInterior) {
+  if (!skipTreadAndBodyInterior) {
     const spin = travel / 5.5
     const cs1 = Math.cos(spin) * 4
     const sn1 = Math.sin(spin) * 4
@@ -105,7 +106,7 @@ export const drawWallE = (
   p.rrect(-21, -63, 21, -58, 1.5, BODY_SHADE)
   p.rrect(-21, -29, 21, -23, 2, BODY_SHADE)
   p.rrect(14, -58, 21, -29, 1.5, BODY_EDGE)
-  if (!skipDeepInterior) {
+  if (!skipTreadAndBodyInterior) {
     p.rrect(-15, -55, 4, -51, 1, SOLAR)
     p.circle(-12, -38, 2.4, RUST, RUST_A)
     p.circle(-4, -45, 1.4, RUST, RUST_B)
@@ -147,6 +148,8 @@ export const drawEve = (
   p: Painter,
   { x, y, s, facing = 1, squash = 1, lean = 0.12 }: EvePose
 ): void => {
+  const skipInner =
+    p.style.flat === null && p.style.silhouette !== null && p.style.opacity >= 1 && squash > 0.35
   p.save()
   p.translate(x, y)
   p.scale(s * facing * squash, s)
@@ -164,7 +167,7 @@ export const drawEve = (
     p.ellipse(ex, ey, 2.6, 1.6, EVE_EYE, ACCENT_ONLY, rot)
   }
   p.ellipse(-4, -36, 4.6, 16, EVE_SHADE, EMPTY_OPTS, 0.32)
-  p.ellipse(-3.4, -37, 3.6, 14.6, EVE_WHITE, EMPTY_OPTS, 0.32)
+  if (!skipInner) p.ellipse(-3.4, -37, 3.6, 14.6, EVE_WHITE, EMPTY_OPTS, 0.32)
 
   p.restore()
 }

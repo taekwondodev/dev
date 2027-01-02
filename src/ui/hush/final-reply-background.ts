@@ -68,46 +68,82 @@ const leadingZoneMarkersEnd = (line: string): number => {
 }
 
 const reopenBackgroundAfterResets = (padded: string, bg: string): string => {
-  if (!padded.includes(CSI_PREFIX)) return padded
+  const len = padded.length
+  let cursor = padded.indexOf(CSI_PREFIX, 0)
+  if (cursor === -1) return padded
   let out = ''
-  let cursor = 0
-  while (cursor < padded.length) {
-    const hit = padded.indexOf(CSI_PREFIX, cursor)
-    if (hit === -1) {
-      out += padded.slice(cursor)
-      break
-    }
-    const bodyStart = hit + 2
-    if (padded.charAt(bodyStart) === 'm') {
-      out += `${padded.slice(cursor, bodyStart + 1)}${bg}`
-      cursor = bodyStart + 1
-      continue
-    }
-    if (padded.charAt(bodyStart) === '0' && padded.charAt(bodyStart + 1) === 'm') {
-      out += `${padded.slice(cursor, bodyStart + 2)}${bg}`
-      cursor = bodyStart + 2
-      continue
-    }
-    if (
-      padded.charAt(bodyStart) === '4' &&
-      padded.charAt(bodyStart + 1) === '9' &&
-      padded.charAt(bodyStart + 2) === 'm'
+  let lastCopy = 0
+  while (cursor !== -1 && cursor < len) {
+    const bodyStart = cursor + 2
+    const c0 = padded.charCodeAt(bodyStart)
+    let resetEnd = -1
+    if (c0 === 0x6d) {
+      resetEnd = bodyStart + 1
+    } else if (c0 === 0x30 && padded.charCodeAt(bodyStart + 1) === 0x6d) {
+      resetEnd = bodyStart + 2
+    } else if (
+      c0 === 0x34 &&
+      padded.charCodeAt(bodyStart + 1) === 0x39 &&
+      padded.charCodeAt(bodyStart + 2) === 0x6d
     ) {
-      out += `${padded.slice(cursor, bodyStart + 3)}${bg}`
-      cursor = bodyStart + 3
+      resetEnd = bodyStart + 3
+    }
+    if (resetEnd === -1) {
+      cursor = padded.indexOf(CSI_PREFIX, bodyStart)
+    } else {
+      out += padded.slice(lastCopy, resetEnd) + bg
+      lastCopy = resetEnd
+      cursor = padded.indexOf(CSI_PREFIX, resetEnd)
+    }
+  }
+  return lastCopy === 0 ? padded : out + padded.slice(lastCopy)
+}
+
+const fastVisibleWidth = (tui: TerminalModule, text: string): number => {
+  const len = text.length
+  let width = 0
+  let i = 0
+  while (i < len) {
+    const code = text.charCodeAt(i)
+    if (code >= 0x20 && code <= 0x7e) {
+      width += 1
+      i += 1
       continue
     }
-    out += padded.slice(cursor, bodyStart)
-    cursor = bodyStart
+    if (code === 0x1b && i + 1 < len && text.charCodeAt(i + 1) === 0x5b) {
+      let j = i + 2
+      while (j < len) {
+        const p = text.charCodeAt(j)
+        if (p >= 0x30 && p <= 0x3b) {
+          j += 1
+          continue
+        }
+        break
+      }
+      if (j < len && text.charCodeAt(j) === 0x6d) {
+        i = j + 1
+        continue
+      }
+    }
+    return tui.visibleWidth(text)
   }
-  return out
+  return width
+}
+
+const sameLines = (a: readonly string[], b: readonly string[]): boolean => {
+  const len = a.length
+  if (len !== b.length) return false
+  for (let i = 0; i < len; i += 1) {
+    if (a[i] !== b[i]) return false
+  }
+  return true
 }
 
 const withBackground = (tui: TerminalModule, line: string, width: number, bg: string): string => {
   const markersEnd = leadingZoneMarkersEnd(line)
   const markers = markersEnd > 0 ? line.slice(0, markersEnd) : ''
   const body = markersEnd > 0 ? line.slice(markersEnd) : line
-  const padCount = width - tui.visibleWidth(body)
+  const padCount = width - fastVisibleWidth(tui, body)
   const padded = padCount > 0 ? body + ' '.repeat(padCount) : body
   const painted = reopenBackgroundAfterResets(padded, bg)
   return `${markers}${bg}${painted}${BG_RESET_SUFFIX}`
@@ -135,9 +171,9 @@ export const installFinalReplyBackground = (
       const cached = cache.get(state.component)
       if (
         cached !== undefined &&
-        cached.source === lines &&
         cached.width === state.width &&
-        cached.bg === bg
+        cached.bg === bg &&
+        (cached.source === lines || sameLines(cached.source, lines))
       ) {
         return cached.lines
       }

@@ -11,7 +11,7 @@ import {
   paintBacklitActor,
   paintBacklitBackdrop,
 } from './scene/backlit.ts'
-import { Canvas, type Rect, type Rgb } from './scene/paint.ts'
+import { Canvas, type Rgb } from './scene/paint.ts'
 
 export const HUSH_WORKING_SCENE_WIDGET_KEY = 'dev-hush-working-scene'
 export const HUSH_WORKING_SCENE_ROWS = 4
@@ -58,11 +58,6 @@ interface Band {
   readonly lines: string[]
 }
 
-interface CachedDelta {
-  readonly rect: Rect
-  readonly base64: string
-}
-
 interface Sprite {
   readonly actor: BacklitActor
   readonly id: number
@@ -73,11 +68,9 @@ interface Sprite {
   readonly aPrefix: string
   readonly pPrefix: string
   readonly pSuffix: string
-  readonly ticksPerPose: number
-  readonly phaseOffset: number
+  ticksPerPose: number
+  phaseOffset: number
   readonly frames: Map<number, number>
-  readonly cachedFull: Map<number, string>
-  readonly cachedDelta: Map<number, CachedDelta>
   shown: number | undefined
   lastColumn: number | undefined
   lastOffset: number | undefined
@@ -130,6 +123,9 @@ export const createHushWorkingSceneAnimation = (tui: TerminalModule): HushWorkin
   let active = false
   let sprites: Sprite[] = []
   let spriteSizeKey = ''
+  let spriteHeightPx = 0
+  let backdropData: Uint8ClampedArray | undefined
+  let preferActor = 0
 
   const renderBand = (width: number, bg: Rgb): Band => {
     const cell = tui.getCellDimensions()
@@ -143,7 +139,11 @@ export const createHushWorkingSceneAnimation = (tui: TerminalModule): HushWorkin
       band.heightPx === heightPx
     )
       return band
-    const backdrop = new Canvas(widthPx, heightPx)
+    const neededBackdropBytes = widthPx * heightPx * 3
+    if (backdropData === undefined || backdropData.length < neededBackdropBytes) {
+      backdropData = new Uint8ClampedArray(neededBackdropBytes)
+    }
+    const backdrop = new Canvas(widthPx, heightPx, false, backdropData)
     paintBacklitBackdrop(backdrop, bg)
     const rendered = tui.renderImage(
       backdrop.toPNG(1).toString('base64'),
@@ -160,37 +160,54 @@ export const createHushWorkingSceneAnimation = (tui: TerminalModule): HushWorkin
     const nextSizeKey = `${widthPx}x${heightPx}`
     if (nextSizeKey !== spriteSizeKey || sprites.length === 0) {
       spriteSizeKey = nextSizeKey
-      const canvases = BACKLIT_ACTORS.map(
-        actor => new Canvas(backlitSpriteWidth(actor, heightPx), heightPx, true)
-      )
-      const poseTicks = sharedTicksPerPose(widthPx * heightPx * 4, canvases)
-      sprites = BACKLIT_ACTORS.flatMap((actor, index) => {
-        const canvas = canvases[index]
-        const id = actorIds[index]
-        if (canvas === undefined || id === undefined) return []
-        return [
-          {
-            actor,
-            id,
-            canvas,
-            scratchRgba: Buffer.allocUnsafe(canvas.width * canvas.height * 4),
-            tControl: `a=t,i=${id},s=${canvas.width},v=${canvas.height}`,
-            fPrefix: `a=f,i=${id},x=`,
-            aPrefix: `${ESC}_Ga=a,i=${id},c=`,
-            pPrefix: `${ESC}_Ga=p,i=${id},p=1,P=${backdropImageId},H=`,
-            pSuffix: `,r=${HUSH_WORKING_SCENE_ROWS},z=${index + 1},C=1,q=2${ESC}\\`,
-            ticksPerPose: poseTicks,
-            phaseOffset: Math.floor((index * poseTicks) / BACKLIT_ACTORS.length),
-            frames: new Map(),
-            cachedFull: new Map(),
-            cachedDelta: new Map(),
-            shown: undefined,
-            lastColumn: undefined,
-            lastOffset: undefined,
-            lastPlacement: '',
-          },
-        ]
-      })
+      if (heightPx !== spriteHeightPx || sprites.length === 0) {
+        spriteHeightPx = heightPx
+        const canvases = BACKLIT_ACTORS.map(
+          actor => new Canvas(backlitSpriteWidth(actor, heightPx), heightPx, true)
+        )
+        const poseTicks = sharedTicksPerPose(widthPx * heightPx * 4, canvases)
+        sprites = BACKLIT_ACTORS.flatMap((actor, index) => {
+          const canvas = canvases[index]
+          const id = actorIds[index]
+          if (canvas === undefined || id === undefined) return []
+          return [
+            {
+              actor,
+              id,
+              canvas,
+              scratchRgba: Buffer.allocUnsafe(canvas.width * canvas.height * 4),
+              tControl: `a=t,i=${id},s=${canvas.width},v=${canvas.height}`,
+              fPrefix: `a=f,i=${id},x=`,
+              aPrefix: `${ESC}_Ga=a,i=${id},c=`,
+              pPrefix: `${ESC}_Ga=p,i=${id},p=1,P=${backdropImageId},H=`,
+              pSuffix: `,r=${HUSH_WORKING_SCENE_ROWS},z=${index + 1},C=1,q=2${ESC}\\`,
+              ticksPerPose: poseTicks,
+              phaseOffset: Math.floor((index * poseTicks) / BACKLIT_ACTORS.length),
+              frames: new Map(),
+              shown: undefined,
+              lastColumn: undefined,
+              lastOffset: undefined,
+              lastPlacement: '',
+            },
+          ]
+        })
+      } else {
+        const poseTicks = sharedTicksPerPose(
+          widthPx * heightPx * 4,
+          sprites.map(sprite => sprite.canvas)
+        )
+        for (let index = 0; index < sprites.length; index += 1) {
+          const sprite = sprites[index]
+          if (sprite === undefined) continue
+          sprite.ticksPerPose = poseTicks
+          sprite.phaseOffset = Math.floor((index * poseTicks) / BACKLIT_ACTORS.length)
+          sprite.frames.clear()
+          sprite.shown = undefined
+          sprite.lastColumn = undefined
+          sprite.lastOffset = undefined
+          sprite.lastPlacement = ''
+        }
+      }
     } else {
       for (const sprite of sprites) {
         sprite.lastColumn = undefined
@@ -220,64 +237,72 @@ export const createHushWorkingSceneAnimation = (tui: TerminalModule): HushWorkin
       )
       let uploads = ''
       let updates = ''
+      let updateCount = 0
+      let rasterizedThisTick = false
+      const startActor = preferActor
       const { cellPx, pxPerPoint } = on
 
-      for (const sprite of sprites) {
-        const { actor, canvas, frames, cachedFull, cachedDelta } = sprite
+      for (let i = 0; i < sprites.length; i += 1) {
+        const spriteIndex = (startActor + i) % sprites.length
+        const sprite = sprites[spriteIndex]
+        if (sprite === undefined) continue
+        const { actor, canvas, frames } = sprite
         const shifted = (tick + sprite.phaseOffset) % HUSH_WORKING_SCENE_LOOP_TICKS
         const pose = Math.floor(shifted / sprite.ticksPerPose)
         let frame = frames.get(pose)
         if (frame === undefined) {
-          frame = frames.size + 1
-          frames.set(pose, frame)
-          const poseTime = (pose * sprite.ticksPerPose) / TICKS_PER_SECOND
-          if (frame === 1) {
-            let base64 = cachedFull.get(pose)
-            if (base64 === undefined) {
-              canvas.clear()
-              paintBacklitActor(canvas, actor, poseTime, on.widthPx, on.heightPx)
-              const whole = { x: 0, y: 0, width: canvas.width, height: canvas.height }
-              base64 = compressRGBA(canvas.toRGBA(whole, sprite.scratchRgba))
-              cachedFull.set(pose, base64)
-            }
-            uploads += kittyChunks(sprite.tControl, '', base64)
-            sprite.shown = 1
-            sprite.lastColumn = undefined
-            sprite.lastOffset = undefined
+          if (rasterizedThisTick) {
+            frame = sprite.shown
+            preferActor = spriteIndex
           } else {
-            let cached = cachedDelta.get(pose)
-            if (cached === undefined) {
-              canvas.clear()
-              paintBacklitActor(canvas, actor, poseTime, on.widthPx, on.heightPx)
+            rasterizedThisTick = true
+            frame = frames.size + 1
+            frames.set(pose, frame)
+            const poseTime = (pose * sprite.ticksPerPose) / TICKS_PER_SECOND
+            canvas.clear()
+            paintBacklitActor(canvas, actor, poseTime, on.widthPx, on.heightPx)
+            if (frame === 1) {
+              const whole = { x: 0, y: 0, width: canvas.width, height: canvas.height }
+              const base64 = compressRGBA(canvas.toRGBA(whole, sprite.scratchRgba))
+              uploads += kittyChunks(sprite.tControl, '', base64)
+              sprite.shown = 1
+              sprite.lastColumn = undefined
+              sprite.lastOffset = undefined
+            } else {
               const rect = canvas.coveredRect() ?? { x: 0, y: 0, width: 1, height: 1 }
-              cached = { rect, base64: compressRGBA(canvas.toRGBA(rect, sprite.scratchRgba)) }
-              cachedDelta.set(pose, cached)
+              const base64 = compressRGBA(canvas.toRGBA(rect, sprite.scratchRgba))
+              uploads += kittyChunks(
+                `${sprite.fPrefix}${rect.x},y=${rect.y},s=${rect.width},v=${rect.height}`,
+                'a=f,',
+                base64
+              )
             }
-            const { rect, base64 } = cached
-            uploads += kittyChunks(
-              `${sprite.fPrefix}${rect.x},y=${rect.y},s=${rect.width},v=${rect.height}`,
-              'a=f,',
-              base64
-            )
           }
         }
-        if (sprite.shown !== frame) {
+        if (frame !== undefined && sprite.shown !== frame) {
           updates += `${sprite.aPrefix}${frame},q=2${ESC}\\`
+          updateCount += 1
           sprite.shown = frame
         }
-        const left = Math.round(positions[actor] - canvas.width * 0.5)
-        const column = Math.floor(left / cellPx)
-        const offset = Math.floor((left - column * cellPx) / pxPerPoint)
-        if (column !== sprite.lastColumn || offset !== sprite.lastOffset) {
-          const placement = `${sprite.pPrefix}${column},X=${offset}${sprite.pSuffix}`
-          sprite.lastColumn = column
-          sprite.lastOffset = offset
-          sprite.lastPlacement = placement
-          updates += placement
+        if (sprite.shown !== undefined) {
+          const left = Math.round(positions[actor] - canvas.width * 0.5)
+          const column = Math.floor(left / cellPx)
+          const offset = Math.floor((left - column * cellPx) / pxPerPoint)
+          if (column !== sprite.lastColumn || offset !== sprite.lastOffset) {
+            const placement = `${sprite.pPrefix}${column},X=${offset}${sprite.pSuffix}`
+            sprite.lastColumn = column
+            sprite.lastOffset = offset
+            sprite.lastPlacement = placement
+            updates += placement
+            updateCount += 1
+          }
         }
       }
       if (!uploads && !updates) return undefined
-      return updates ? `${uploads}${SYNC_BEGIN}${updates}${SYNC_END}` : uploads
+      if (!updates) return uploads
+      return updateCount > 1
+        ? `${uploads}${SYNC_BEGIN}${updates}${SYNC_END}`
+        : `${uploads}${updates}`
     },
 
     placements(): string {
@@ -380,7 +405,8 @@ const containsBackdropId = (data: string, backdropId: number): boolean => {
 export const createHushWorkingSceneWidget = (
   tuiModule: TerminalModule,
   tui: TUI,
-  animation: HushWorkingSceneAnimation = createHushWorkingSceneAnimation(tuiModule)
+  animation: HushWorkingSceneAnimation = createHushWorkingSceneAnimation(tuiModule),
+  shouldRelease?: () => boolean
 ): Component & { dispose(): void } => {
   let disposed = false
   let { fullRedraws } = tui
@@ -396,19 +422,44 @@ export const createHushWorkingSceneWidget = (
 
   const { terminal } = tui
   const rawWrite = terminal.write
+  let seenFullRedraws = tui.fullRedraws
+  const HEADER_SCAN_LIMIT = 1024
+  const FULL_SCAN_THRESHOLD = 2048
+  const handleDeletePlacements = (data: string): boolean => {
+    if (containsBackdropId(data, backdropId) && data.endsWith(SYNC_END)) {
+      const restore = animation.placements()
+      if (restore) {
+        rawWrite.call(terminal, `${data.slice(0, -SYNC_END.length)}${restore}${SYNC_END}`)
+        return true
+      }
+    }
+    animation.forgetPlacements()
+    return false
+  }
   const interceptedWrite = (data: string): void => {
     if (!disposed) {
-      if (data.includes(DELETE_ALL_IMAGES) || data.includes(ERASE_DISPLAY)) {
-        animation.forgetActors()
-      } else if (data.includes(DELETE_ALL_PLACEMENTS)) {
-        if (containsBackdropId(data, backdropId) && data.endsWith(SYNC_END)) {
-          const restore = animation.placements()
-          if (restore) {
-            rawWrite.call(terminal, `${data.slice(0, -SYNC_END.length)}${restore}${SYNC_END}`)
+      const redrawChanged = tui.fullRedraws !== seenFullRedraws
+      if (redrawChanged) seenFullRedraws = tui.fullRedraws
+      if (redrawChanged || data.length <= FULL_SCAN_THRESHOLD) {
+        if (data.includes(DELETE_ALL_IMAGES) || data.includes(ERASE_DISPLAY)) {
+          animation.forgetActors()
+        } else if (data.includes(DELETE_ALL_PLACEMENTS) && handleDeletePlacements(data)) {
+          return
+        }
+      } else {
+        const offset = data.startsWith(SYNC_BEGIN) ? SYNC_BEGIN.length : 0
+        if (data.startsWith(DELETE_ALL_IMAGES, offset) || data.startsWith(ERASE_DISPLAY, offset)) {
+          animation.forgetActors()
+        } else if (data.startsWith(DELETE_ALL_PLACEMENTS, offset)) {
+          if (handleDeletePlacements(data)) return
+        } else if (data.charCodeAt(offset) === 0x1b) {
+          const head = data.slice(0, HEADER_SCAN_LIMIT)
+          if (head.includes(DELETE_ALL_IMAGES) || head.includes(ERASE_DISPLAY)) {
+            animation.forgetActors()
+          } else if (head.includes(DELETE_ALL_PLACEMENTS) && handleDeletePlacements(data)) {
             return
           }
         }
-        animation.forgetPlacements()
       }
     }
     rawWrite.call(terminal, data)
@@ -441,7 +492,6 @@ export const createHushWorkingSceneWidget = (
       if (!animation.isActive()) {
         clockOrigin = now
         emittedSteps = 0
-        scheduleTick()
         return
       }
       const targetSteps = Math.floor((now - clockOrigin) / FRAME_INTERVAL_MS)
@@ -458,11 +508,23 @@ export const createHushWorkingSceneWidget = (
       }
       const commands = animation.tick(steps)
       if (commands !== undefined) rawWrite.call(terminal, commands)
-      scheduleTick()
+      const afterTick = performance.now()
+      if (steps > 2 || afterTick - now >= FRAME_INTERVAL_MS / 2) {
+        clockOrigin = afterTick
+        emittedSteps = 0
+      }
+      if (animation.isActive()) scheduleTick()
     }, delay)
     timer.unref()
   }
-  scheduleTick()
+
+  const ensureTicking = (): void => {
+    if (disposed || timer !== undefined || !animation.isActive()) return
+    clockOrigin = performance.now()
+    emittedSteps = 0
+    scheduleTick()
+  }
+  ensureTicking()
 
   const applyColors = ({ background }: TerminalColors): void => {
     if (disposed) return
@@ -484,7 +546,12 @@ export const createHushWorkingSceneWidget = (
   })
 
   return {
-    render: width => (disposed ? [] : animation.render(width)),
+    render: width => {
+      if (disposed) return []
+      const lines = animation.render(width)
+      ensureTicking()
+      return lines
+    },
     invalidate: () => {},
     dispose: () => {
       if (disposed) return
@@ -493,7 +560,10 @@ export const createHushWorkingSceneWidget = (
       timer = undefined
       unsubscribeColorScheme?.()
       if (terminal.write === interceptedWrite) terminal.write = rawWrite
-      rawWrite.call(terminal, viewport ? animation.hide() : animation.release())
+      rawWrite.call(
+        terminal,
+        viewport && !shouldRelease?.() ? animation.hide() : animation.release()
+      )
     },
   }
 }

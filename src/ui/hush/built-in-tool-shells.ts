@@ -33,15 +33,33 @@ export const installHushBuiltInToolShellLayout = (
     throw new Error('Hush requires Pi ToolExecutionComponent')
   }
   const cache = new WeakMap<object, CachedToolRow>()
+  const lavagnaErrorCache = new WeakMap<
+    object,
+    { readonly width: number; readonly error: string; readonly lines: readonly string[] }
+  >()
+  let cachedLavagnaOpen: { readonly width: number; readonly lines: readonly string[] } | undefined
   ToolExecutionComponent.renderOverride = ({ component, toolName, result, width }) => {
     if (!hushHidesTranscriptChrome()) return undefined
     if (toolName === 'lavagna') {
       if (result === undefined) {
-        return ['', ...new tui.Text(LAVAGNA_OPEN_NOTICE, 1, 0).render(width)]
+        if (cachedLavagnaOpen !== undefined && cachedLavagnaOpen.width === width) {
+          return cachedLavagnaOpen.lines
+        }
+        const lines = ['', ...new tui.Text(LAVAGNA_OPEN_NOTICE, 1, 0).render(width)]
+        cachedLavagnaOpen = { width, lines }
+        return lines
       }
       const error = lavagnaErrorText(result as { isError?: boolean; details?: unknown })
       if (error !== undefined) {
-        return [
+        const cachedError = lavagnaErrorCache.get(component)
+        if (
+          cachedError !== undefined &&
+          cachedError.width === width &&
+          cachedError.error === error
+        ) {
+          return cachedError.lines
+        }
+        const lines = [
           '',
           ...new tui.Text(
             `${ESC}[31mLavagna failed: ${error}. Use /hush to show details.${ESC}[39m`,
@@ -49,6 +67,8 @@ export const installHushBuiltInToolShellLayout = (
             0
           ).render(width),
         ]
+        lavagnaErrorCache.set(component, { width, error, lines })
+        return lines
       }
       return EMPTY
     }
