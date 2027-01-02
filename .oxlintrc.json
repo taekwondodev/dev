@@ -179,6 +179,7 @@
         "dev/no-js-realpath": "error",
         "dev/no-schema-migrations": "error",
         "dev/no-select-changes": "error",
+        "dev/no-unhandled-http-handler": "error",
         "dev/no-unsafe-workspace-ops": "error",
         "dev/pi-subpath-allowlist": "error",
         "dev/pure-modules": "error",
