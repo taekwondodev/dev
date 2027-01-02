@@ -6,8 +6,11 @@ import type * as Pi from '@earendil-works/pi-coding-agent'
 import { hasErrorCode } from '../core/error-text.ts'
 import type { RestingState } from '../core/program-status.ts'
 import type { TecaSession } from '../core/teca-client.ts'
-import { formatByteLimit } from '../core/tool-limits.ts'
-import { AGENT_INLINE_RESULT_LIMIT, AGENT_PREVIEW_RESULT_LIMIT } from './controller.ts'
+import {
+  AGENT_INLINE_RESULT_LIMIT,
+  AGENT_PREVIEW_RESULT_LIMIT,
+  formatByteLimit,
+} from '../core/tool-limits.ts'
 import type {
   WorkspaceAttachment,
   WorkspaceHandoff,

@@ -13,6 +13,7 @@ import { randomUUID } from 'node:crypto'
 import { dirname, join, resolve } from 'node:path'
 import { errorText, redactSecrets } from '../core/error-text.ts'
 import { resolveIdentityGit } from '../core/git-env.ts'
+import { AGENT_INLINE_RESULT_LIMIT, AGENT_PREVIEW_RESULT_LIMIT } from '../core/tool-limits.ts'
 import {
   scopedGrantOf,
   WorkspaceError,
@@ -72,9 +73,6 @@ import { compactText, openWorkStore, type WorkStoreService } from './store.ts'
 
 export { BACKGROUND_WORK_CLOSED, WorkOwner } from './domain.ts'
 export { isBoundWorkspace, type WorkOwnerOptions, type WorkWorkspace } from './controller/state.ts'
-
-export const AGENT_INLINE_RESULT_LIMIT = 16_384
-export const AGENT_PREVIEW_RESULT_LIMIT = 8_192
 
 const requiredString = (value: string, name: string): string => {
   if (!value.trim()) throw new Error(`${name} is required`)
