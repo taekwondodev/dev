@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process'
 import { lstatSync, readFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
+import { createLineHighlighter, highlightLine } from './highlight.ts'
 import {
   type DiffFile,
   type DiffHunk,
@@ -145,14 +146,15 @@ const listUntracked = (root: string): string[] => {
   return list
 }
 
-const isValidUtf8 = (buf: Buffer): boolean => {
-  try {
-    new TextDecoder('utf-8', { fatal: true }).decode(buf)
-    return true
-  } catch {
-    return false
-  }
-}
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true })
+
+const makeLineHighlighter = (
+  highlight: HighlightLineFn,
+  filePath: string
+): ((line: string) => string) =>
+  highlight === highlightLine
+    ? createLineHighlighter(filePath)
+    : (line: string) => highlight(filePath, line)
 
 const truncateUtf8 = (
   buf: Buffer,
@@ -172,7 +174,7 @@ const loadUntrackedFiles = (
   root: string,
   existing: readonly DiffFile[],
   untracked: readonly string[],
-  highlight: HighlightLineFn
+  highlight?: HighlightLineFn
 ): DiffFile[] => {
   if (untracked.length === 0) return []
   const seen = new Set(existing.map(file => file.path))
@@ -198,21 +200,29 @@ const loadUntrackedFiles = (
     } catch {
       continue
     }
-    if (data.includes(0) || !isValidUtf8(data)) {
+    if (data.includes(0)) {
       added.push({ path: rel, status: 'A', adds: 0, dels: 0, binary: true })
       continue
     }
-    const text = data.toString('utf8').replace(/\n$/, '')
+    let decoded: string
+    try {
+      decoded = utf8Decoder.decode(data)
+    } catch {
+      added.push({ path: rel, status: 'A', adds: 0, dels: 0, binary: true })
+      continue
+    }
+    const text = decoded.replace(/\n$/, '')
     if (text === '') {
       added.push({ path: rel, status: 'A', adds: 0, dels: 0 })
       continue
     }
+    const hlLine = highlight === undefined ? undefined : makeLineHighlighter(highlight, rel)
     const rawLines = text.split('\n')
-    const lines: DiffLine[] = rawLines.map((line, index) => ({
-      kind: 'add',
-      newLine: index + 1,
-      html: highlight(rel, line),
-    }))
+    const lines: DiffLine[] = rawLines.map((line, index) =>
+      hlLine === undefined
+        ? { kind: 'add', newLine: index + 1, raw: line }
+        : { kind: 'add', newLine: index + 1, html: hlLine(line) }
+    )
     const hunk: DiffHunk = {
       header: `@@ -0,0 +1,${rawLines.length} @@ (new file)`,
       oldStart: 0,
@@ -364,14 +374,20 @@ const finalizeFile = (file: MutableDiffFile): DiffFile => {
   return out
 }
 
-const parseUnifiedDiff = (raw: string, highlight: HighlightLineFn): DiffFile[] => {
+const parseUnifiedDiff = (raw: string, highlight?: HighlightLineFn): DiffFile[] => {
   if (raw.trim() === '') return []
   const lines = raw.split('\n')
   const files: DiffFile[] = []
   let cur: MutableDiffFile | undefined
   let curHunk: MutableDiffHunk | undefined
+  let curHighlighter: ((line: string) => string) | undefined
   let oldLine = 0
   let newLine = 0
+
+  const getHighlighter = (filePath: string): ((line: string) => string) => {
+    curHighlighter ??= makeLineHighlighter(highlight as HighlightLineFn, filePath)
+    return curHighlighter
+  }
 
   const flushHunk = (): void => {
     if (cur !== undefined && curHunk !== undefined) {
@@ -389,6 +405,7 @@ const parseUnifiedDiff = (raw: string, highlight: HighlightLineFn): DiffFile[] =
     if (cur !== undefined) {
       files.push(finalizeFile(cur))
       cur = undefined
+      curHighlighter = undefined
     }
   }
 
@@ -410,6 +427,7 @@ const parseUnifiedDiff = (raw: string, highlight: HighlightLineFn): DiffFile[] =
       } else if (line.startsWith('rename to ')) {
         cur.status = 'R'
         cur.path = line.slice('rename to '.length)
+        curHighlighter = undefined
       } else if (line.startsWith('Binary files ') || line === 'GIT binary patch') {
         cur.binary = true
       } else if (line.startsWith('--- ')) {
@@ -417,7 +435,10 @@ const parseUnifiedDiff = (raw: string, highlight: HighlightLineFn): DiffFile[] =
         if (p !== '' && cur.oldPath === undefined && p !== cur.path) cur.oldPath = p
       } else if (line.startsWith('+++ ')) {
         const p = cleanPatchPath(line.slice(4))
-        if (p !== '') cur.path = p
+        if (p !== '' && p !== cur.path) {
+          cur.path = p
+          curHighlighter = undefined
+        }
       } else if (line.startsWith('@@ ')) {
         const [os, ns] = parseHunkHeader(line)
         oldLine = os
@@ -438,28 +459,27 @@ const parseUnifiedDiff = (raw: string, highlight: HighlightLineFn): DiffFile[] =
     const prefix = line[0]
     const content = line.slice(1)
     if (prefix === '+') {
-      curHunk.lines.push({
-        kind: 'add',
-        newLine,
-        html: highlight(cur.path, content),
-      })
+      curHunk.lines.push(
+        highlight === undefined
+          ? { kind: 'add', newLine, raw: content }
+          : { kind: 'add', newLine, html: getHighlighter(cur.path)(content) }
+      )
       newLine += 1
       cur.adds += 1
     } else if (prefix === '-') {
-      curHunk.lines.push({
-        kind: 'del',
-        oldLine,
-        html: highlight(cur.path, content),
-      })
+      curHunk.lines.push(
+        highlight === undefined
+          ? { kind: 'del', oldLine, raw: content }
+          : { kind: 'del', oldLine, html: getHighlighter(cur.path)(content) }
+      )
       oldLine += 1
       cur.dels += 1
     } else if (prefix === ' ') {
-      curHunk.lines.push({
-        kind: 'ctx',
-        oldLine,
-        newLine,
-        html: highlight(cur.path, content),
-      })
+      curHunk.lines.push(
+        highlight === undefined
+          ? { kind: 'ctx', oldLine, newLine, raw: content }
+          : { kind: 'ctx', oldLine, newLine, html: getHighlighter(cur.path)(content) }
+      )
       oldLine += 1
       newLine += 1
     }
@@ -470,8 +490,8 @@ const parseUnifiedDiff = (raw: string, highlight: HighlightLineFn): DiffFile[] =
 
 export function loadGitDiff(
   cwd: string,
-  base: string | undefined,
-  highlight: HighlightLineFn
+  base?: string,
+  highlight?: HighlightLineFn
 ): GitDiffResult {
   const info = discoverGit(cwd)
   if (info === undefined) {

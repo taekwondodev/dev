@@ -4,7 +4,6 @@ import { isBenchPath, loadBench } from './bench.ts'
 import { classifyDiffFiles } from './critical.ts'
 import { loadFindingsFile } from './findings.ts'
 import { discoverGitRoot, loadGitDiff } from './git.ts'
-import { highlightLine } from './highlight.ts'
 import { loadMarkdownDoc, renderMarkdownDoc } from './markdown.ts'
 import type {
   ACItem,
@@ -227,7 +226,7 @@ export function loadLavagnaBundle(request: LavagnaRequest): LavagnaBundle {
   let range: string | undefined
   let diff: DiffView | undefined
   if (wantDiff) {
-    const loadedDiff = loadGitDiff(cwd, base, highlightLine)
+    const loadedDiff = loadGitDiff(cwd, base)
     ;({ repo, branch } = loadedDiff)
     ;({ range } = loadedDiff.diff)
     const classifiedFiles = classifyDiffFiles(loadedDiff.gitRoot ?? cwd, loadedDiff.diff.files)

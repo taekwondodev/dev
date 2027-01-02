@@ -26,6 +26,7 @@ interface CompiledGlob {
   readonly pattern: string
   readonly prefix: string
   readonly suffix: string
+  readonly regex?: RegExp
   readonly namesTests: boolean
   readonly isDir: boolean
   readonly isTree: boolean
@@ -62,11 +63,11 @@ const globToRegExp = (pattern: string): RegExp => {
   return new RegExp(regex)
 }
 
-const pathMatch = (pattern: string, target: string): boolean => {
+const compileGlobRegExp = (pattern: string): RegExp | undefined => {
   try {
-    return globToRegExp(pattern).test(target)
+    return globToRegExp(pattern)
   } catch {
-    return false
+    return undefined
   }
 }
 
@@ -114,23 +115,29 @@ const compileCriticalGlobs = (raw: readonly string[]): CompiledGlob[] => {
     } else if (p.includes('**')) {
       const parts = p.split('**')
       const [rawPrefix, rawSuffix] = parts
+      const isDoubleStar = parts.length === 2
+      const suffix = isDoubleStar ? (rawSuffix ?? '').replace(/^\/+/, '') : ''
+      const regex = isDoubleStar && suffix !== '' ? compileGlobRegExp(suffix) : compileGlobRegExp(p)
       out.push({
         why,
         pattern: p,
-        prefix: parts.length === 2 ? (rawPrefix ?? '') : '',
-        suffix: parts.length === 2 ? (rawSuffix ?? '').replace(/^\/+/, '') : '',
+        prefix: isDoubleStar ? (rawPrefix ?? '') : '',
+        suffix,
+        ...(regex === undefined ? {} : { regex }),
         namesTests,
         isDir: false,
         isTree: false,
-        isDoubleStar: parts.length === 2,
+        isDoubleStar,
         hasSlash,
       })
     } else {
+      const regex = compileGlobRegExp(p)
       out.push({
         why,
         pattern: p,
         prefix: '',
         suffix: '',
+        ...(regex === undefined ? {} : { regex }),
         namesTests,
         isDir: false,
         isTree: false,
@@ -149,11 +156,17 @@ const matchesGlob = (glob: CompiledGlob, target: string): boolean => {
     if (!target.startsWith(glob.prefix)) return false
     const rem = target.slice(glob.prefix.length)
     if (glob.suffix === '') return true
-    if (pathMatch(glob.suffix, rem) || pathMatch(glob.suffix, posix.basename(rem))) return true
+    if (
+      glob.regex !== undefined &&
+      (glob.regex.test(rem) || glob.regex.test(posix.basename(rem)))
+    ) {
+      return true
+    }
     return rem.endsWith(`/${glob.suffix}`) || rem === glob.suffix
   }
-  if (pathMatch(glob.pattern, target)) return true
-  if (!glob.hasSlash) return pathMatch(glob.pattern, posix.basename(target))
+  if (glob.regex === undefined) return false
+  if (glob.regex.test(target)) return true
+  if (!glob.hasSlash) return glob.regex.test(posix.basename(target))
   return false
 }
 

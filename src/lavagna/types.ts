@@ -26,7 +26,7 @@ export interface LavagnaRequest {
 export interface VisualAsset {
   readonly path: string
   readonly contentType: string
-  readonly data: Buffer
+  readonly data?: Buffer
 }
 
 export interface FrameBundle {
@@ -68,7 +68,8 @@ export interface DiffLine {
   readonly kind: 'ctx' | 'add' | 'del'
   readonly oldLine?: number
   readonly newLine?: number
-  readonly html: string
+  readonly html?: string
+  readonly raw?: string
 }
 
 export interface DiffHunk {

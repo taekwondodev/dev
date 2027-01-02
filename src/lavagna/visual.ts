@@ -1,5 +1,14 @@
 import { randomBytes } from 'node:crypto'
-import { type Dirent, type Stats, lstatSync, readdirSync, readFileSync } from 'node:fs'
+import {
+  closeSync,
+  type Dirent,
+  type Stats,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+} from 'node:fs'
 import { basename, extname, isAbsolute, join, posix, relative, resolve } from 'node:path'
 import type { FrameBundle, VisualAsset, VisualItem } from './types.ts'
 
@@ -123,7 +132,6 @@ export function loadVisualTargets(targets: readonly string[], cwd: string): Load
     if (info.size > MAX_VISUAL_BYTES) {
       throw new Error(`visual "${displayName}" exceeds ${MAX_VISUAL_BYTES} bytes`)
     }
-    const data = readFileSync(absPath)
     const ext = extname(absPath).toLowerCase()
     let kind: 'image' | 'svg' = 'image'
     let contentType: string
@@ -131,16 +139,27 @@ export function loadVisualTargets(targets: readonly string[], cwd: string): Load
       kind = 'svg'
       contentType = 'image/svg+xml'
     } else {
-      const detected = detectImageMime(data)
       const want = IMAGE_MIME_BY_EXT.get(ext)
-      if (want === undefined || detected !== want) {
+      if (want === undefined) {
+        throw new Error(`visual "${displayName}" is not a valid PNG, JPEG, WebP, GIF, or SVG`)
+      }
+      const head = Buffer.alloc(16)
+      const fd = openSync(absPath, 'r')
+      let bytesRead = 0
+      try {
+        bytesRead = readSync(fd, head, 0, 16, 0)
+      } finally {
+        closeSync(fd)
+      }
+      const detected = detectImageMime(head.subarray(0, bytesRead))
+      if (detected !== want) {
         throw new Error(`visual "${displayName}" is not a valid PNG, JPEG, WebP, GIF, or SVG`)
       }
       contentType = detected
     }
     const id = `v-${nextId}`
     nextId += 1
-    assets.set(id, { path: absPath, contentType, data })
+    assets.set(id, { path: absPath, contentType })
     const item: {
       id: string
       name: string

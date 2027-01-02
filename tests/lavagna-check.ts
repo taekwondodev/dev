@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { renderDiagramSvg } from '../src/lavagna/diagram.ts'
+import { createLineHighlighter, highlightLine } from '../src/lavagna/highlight.ts'
 import { loadLavagnaBundle } from '../src/lavagna/load.ts'
 import { startLavagnaServer } from '../src/lavagna/server.ts'
 
@@ -554,6 +555,47 @@ const run = async (): Promise<void> => {
       assert.equal(result.choices?.renderer, 'b2')
       const cropPath = result.visual?.[0]?.crop
       assert.ok(cropPath !== undefined && cropPath.startsWith(cropRoot) && existsSync(cropPath))
+
+      const diffLines =
+        mixed.payload.diff?.files.flatMap(f => f.hunks?.flatMap(h => h.lines) ?? []) ?? []
+      assert.ok(diffLines.length > 0, 'expected diff lines in mixed bundle')
+      assert.ok(
+        diffLines.every(l => l.raw !== undefined && l.html === undefined),
+        'loadLavagnaBundle must emit raw on DiffLine without bloated html'
+      )
+
+      const xssSample = 'const s = `<script>alert(1)</script><img onerror="x" src=\'y\'>&`'
+      const hlOne = highlightLine('app.ts', xssSample)
+      const hlMany = createLineHighlighter('app.ts')(xssSample)
+      assert.equal(hlMany, hlOne)
+      assert.ok(hlOne.includes('<span class="hl-k">const</span>'))
+      assert.ok(!hlOne.includes('<script>'))
+      assert.ok(!hlOne.includes('<img'))
+      assert.ok(hlOne.includes('&lt;script&gt;'))
+      assert.ok(hlOne.includes('&lt;img'))
+      assert.ok(hlOne.includes('&amp;'))
+      assert.ok(hlOne.includes('&quot;'))
+      assert.ok(hlOne.includes('&#39;'))
+
+      const pngVisual = mixed.payload.visuals?.find(v => v.kind === 'image')
+      assert.ok(pngVisual !== undefined)
+      const pngAsset = mixed.assets.get(pngVisual.id)
+      assert.ok(pngAsset !== undefined)
+      assert.equal(pngAsset.data, undefined, 'visual asset must be disk-backed')
+      const visualRes = await fetch(`${srv.url}${pngVisual.url}`)
+      assert.equal(visualRes.status, 200)
+      assert.equal(visualRes.headers.get('cache-control'), 'private, max-age=300')
+      const visualCsp = visualRes.headers.get('content-security-policy') ?? ''
+      assert.ok(visualCsp.includes("sandbox; default-src 'none'"))
+      assert.deepEqual(Buffer.from(await visualRes.arrayBuffer()), PNG_BYTES)
+
+      const forgedPng = join(root, 'forged.png')
+      writeFileSync(forgedPng, 'not actually a png header at all')
+      assert.throws(() => loadLavagnaBundle({ mode: 'view', cwd: repo, targets: [forgedPng] }))
+
+      const linkPng = join(root, 'link.png')
+      symlinkSync(join(repo, 'opt1.png'), linkPng)
+      assert.throws(() => loadLavagnaBundle({ mode: 'view', cwd: repo, targets: [linkPng] }))
     } finally {
       await srv.close()
     }

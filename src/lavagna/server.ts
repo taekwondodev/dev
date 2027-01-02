@@ -1,6 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import {
   chmodSync,
+  constants as fsConstants,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -8,6 +9,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
+import { open } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -26,6 +28,7 @@ import type {
 
 const MAX_SUBMIT_BYTES = 256 * 1024
 const MAX_CROP_BYTES = 10 * 1024 * 1024
+const MAX_DISK_ASSET_BYTES = 16 * 1024 * 1024
 const MAX_CROP_FILES = 16
 const SHELL_CSP =
   "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
@@ -35,6 +38,28 @@ const VISUAL_CSP = "sandbox; default-src 'none'; img-src 'self' data:; style-src
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
 
 const ASSETS_DIR = join(INSTALLATION_ROOT, 'src', 'lavagna', 'assets')
+const SHELL_ASSET_CACHE = new Map<string, Buffer>()
+
+const readDiskAssetNoFollow = async (filePath: string): Promise<Buffer> => {
+  const handle = await open(filePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW)
+  try {
+    const info = await handle.stat()
+    if (!info.isFile() || info.size > MAX_DISK_ASSET_BYTES) {
+      throw new Error('invalid visual asset')
+    }
+    return await handle.readFile()
+  } finally {
+    await handle.close()
+  }
+}
+
+const readCachedAsset = (absPath: string): Buffer => {
+  const cached = SHELL_ASSET_CACHE.get(absPath)
+  if (cached !== undefined) return cached
+  const data = readFileSync(absPath)
+  SHELL_ASSET_CACHE.set(absPath, data)
+  return data
+}
 
 const SUBMIT_KEYS = new Set([
   'verdict',
@@ -358,6 +383,7 @@ export function startLavagnaServer(
   let host = ''
   let cropDir: string | undefined
   let cropCount = 0
+  let cachedDataRaw: Buffer | undefined
   let done = false
   let settled = false
   let resolveResult!: (value: LavagnaResult) => void
@@ -480,11 +506,21 @@ export function startLavagnaServer(
         res.end('not found')
         return
       }
+      let { data } = asset
+      if (data === undefined) {
+        try {
+          data = await readDiskAssetNoFollow(asset.path)
+        } catch {
+          res.writeHead(404)
+          res.end('not found')
+          return
+        }
+      }
       res.writeHead(200, {
         'Content-Security-Policy': FRAME_CSP,
         'Content-Type': asset.contentType,
       })
-      res.end(asset.data)
+      res.end(data)
       return
     }
 
@@ -513,7 +549,7 @@ export function startLavagnaServer(
 
     if (method === 'GET' && route === '/') {
       try {
-        const html = readFileSync(join(ASSETS_DIR, 'workbench.html'))
+        const html = readCachedAsset(join(ASSETS_DIR, 'workbench.html'))
         res.writeHead(200, {
           'Content-Security-Policy': SHELL_CSP,
           'Content-Type': 'text/html; charset=utf-8',
@@ -541,8 +577,11 @@ export function startLavagnaServer(
         return
       }
       try {
-        const data = readFileSync(absPath)
-        res.writeHead(200, { 'Content-Type': assetContentType(normalized) })
+        const data = readCachedAsset(absPath)
+        res.writeHead(200, {
+          'Cache-Control': 'private, max-age=300',
+          'Content-Type': assetContentType(normalized),
+        })
         res.end(data)
       } catch {
         res.writeHead(404)
@@ -552,7 +591,9 @@ export function startLavagnaServer(
     }
 
     if (method === 'GET' && route === '/data') {
-      sendJson(res, 200, { token, payload: bundle.payload })
+      cachedDataRaw ??= Buffer.from(JSON.stringify({ token, payload: bundle.payload }), 'utf8')
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(cachedDataRaw)
       return
     }
 
@@ -564,11 +605,22 @@ export function startLavagnaServer(
         res.end('not found')
         return
       }
+      let { data } = asset
+      if (data === undefined) {
+        try {
+          data = await readDiskAssetNoFollow(asset.path)
+        } catch {
+          res.writeHead(404)
+          res.end('not found')
+          return
+        }
+      }
       res.writeHead(200, {
+        'Cache-Control': 'private, max-age=300',
         'Content-Security-Policy': VISUAL_CSP,
         'Content-Type': asset.contentType,
       })
-      res.end(asset.data)
+      res.end(data)
       return
     }
 

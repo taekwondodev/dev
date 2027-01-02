@@ -348,16 +348,16 @@ function lexiconFor(langOrPath: string): Lexicon | undefined {
   return LEXICONS.get(synExt) ?? LEXICONS.get(synBase)
 }
 
-function isWordAt(text: string, index: number): { readonly ok: boolean; readonly width: number } {
+function wordCharWidth(text: string, index: number): number {
   const code = text.charCodeAt(index)
   if (code < 128) {
-    return { ok: ASCII_WORD[code] === 1, width: 1 }
+    return ASCII_WORD[code] === 1 ? 1 : 0
   }
   const cp = text.codePointAt(index)
-  if (cp === undefined) return { ok: false, width: 1 }
+  if (cp === undefined) return 0
   const width = cp > 0xffff ? 2 : 1
   const ch = text.slice(index, index + width)
-  return { ok: UNICODE_WORD_RE.test(ch), width }
+  return UNICODE_WORD_RE.test(ch) ? width : 0
 }
 
 function lineEndOffset(text: string, from: number): number {
@@ -454,18 +454,16 @@ function matchToken(
           continue
         }
       }
-      const w = isWordAt(text, end)
-      if (!w.ok) break
-      end += w.width
+      const w = wordCharWidth(text, end)
+      if (w === 0) break
+      end += w
     }
     return { cls: 'n', end }
   }
   return undefined
 }
 
-function highlightText(langOrPath: string, text: string): string {
-  const lx = lexiconFor(langOrPath)
-  if (lx === undefined) return escapeHtml(text)
+function highlightWithLexicon(lx: Lexicon, text: string): string {
   const parts: string[] = []
   let plain = 0
   const emit = (cls: string, tok: string): void => {
@@ -497,16 +495,16 @@ function highlightText(langOrPath: string, text: string): string {
         continue
       }
     }
-    const w0 = isWordAt(text, i)
-    if (!w0.ok) {
-      i += w0.width
+    const w0 = wordCharWidth(text, i)
+    if (w0 === 0) {
+      i += code >= 0xd800 && code <= 0xdbff && i + 1 < text.length ? 2 : 1
       continue
     }
-    let end = i + w0.width
+    let end = i + w0
     while (end < text.length) {
-      const w = isWordAt(text, end)
-      if (!w.ok) break
-      end += w.width
+      const w = wordCharWidth(text, end)
+      if (w === 0) break
+      end += w
     }
     const word = text.slice(i, end)
     const lookup = lx.caseFold ? word.toLowerCase() : word
@@ -523,6 +521,18 @@ function highlightText(langOrPath: string, text: string): string {
   }
   flush(text.length)
   return parts.join('')
+}
+
+function highlightText(langOrPath: string, text: string): string {
+  const lx = lexiconFor(langOrPath)
+  if (lx === undefined) return escapeHtml(text)
+  return highlightWithLexicon(lx, text)
+}
+
+export function createLineHighlighter(filePath: string): (line: string) => string {
+  const lx = lexiconFor(filePath)
+  if (lx === undefined) return escapeHtml
+  return (line: string) => highlightWithLexicon(lx, line)
 }
 
 export function highlightLine(langOrPath: string, line: string): string {
