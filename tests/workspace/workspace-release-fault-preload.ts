@@ -17,10 +17,12 @@ const parseFault = (value: string): ReleaseFault => {
   return fault
 }
 
+export const FAULT_EXIT_CODE = 86
+
 const boundary = process.env.DEV_RELEASE_FAULT
 const checkout = process.env.DEV_RELEASE_FAULT_CHECKOUT
 
-const crash = (): never => process.exit(1)
+const crash = (): never => process.exit(FAULT_EXIT_CODE)
 
 const removesWorktree = (args: readonly string[] | undefined): boolean =>
   args !== undefined &&
@@ -31,6 +33,27 @@ const removesWorktree = (args: readonly string[] | undefined): boolean =>
 
 const addsWorktree = (args: readonly string[] | undefined): boolean =>
   args !== undefined && args.includes('worktree') && args.includes('add')
+
+const operationUpdateColumnIndices = (
+  sql: string
+): { readonly kindIndex: number; readonly phaseIndex: number } | undefined => {
+  const match = /^\s*UPDATE\s+operations\s+SET\s+([\s\S]+?)\s+WHERE\b/i.exec(sql)
+  if (match === null) return undefined
+  const assignments = match[1]?.split(',') ?? []
+  let paramIndex = 0
+  let kindIndex = -1
+  let phaseIndex = -1
+  for (const assignment of assignments) {
+    const [columnPart, valuePart] = assignment.split('=')
+    if (columnPart === undefined || valuePart === undefined) return undefined
+    const placeholders = (valuePart.match(/\?/g) ?? []).length
+    const column = columnPart.trim().toLowerCase()
+    if (column === 'kind' && placeholders === 1) kindIndex = paramIndex
+    else if (column === 'phase' && placeholders === 1) phaseIndex = paramIndex
+    paramIndex += placeholders
+  }
+  return kindIndex >= 0 && phaseIndex >= 0 ? { kindIndex, phaseIndex } : undefined
+}
 
 const wrapExecFile = (
   onBefore: (args: readonly string[] | undefined) => void,
@@ -71,10 +94,12 @@ const arm = (fault: ReleaseFault): void => {
       sql: string
     ) {
       const stmt = originalPrepare.call(this, sql)
-      if (sql.startsWith('UPDATE operations SET kind=?,phase=?')) {
+      const indices = operationUpdateColumnIndices(sql)
+      if (indices !== undefined) {
         const originalRun = stmt.run.bind(stmt)
         stmt.run = ((...args: readonly unknown[]) => {
-          if (args[0] === 'allocation' && args[1] === 'started') crash()
+          if (args[indices.kindIndex] === 'allocation' && args[indices.phaseIndex] === 'started')
+            crash()
           return originalRun(...(args as Parameters<typeof stmt.run>))
         }) as typeof stmt.run
       }
@@ -82,6 +107,8 @@ const arm = (fault: ReleaseFault): void => {
     }
     return
   }
+  if (checkout === undefined)
+    throw new Error(`Release fault ${fault} requires DEV_RELEASE_FAULT_CHECKOUT`)
   if (fault === 'clock-after-git-remove') {
     const realNow = Date.now
     let offset = 0
@@ -104,7 +131,7 @@ const arm = (fault: ReleaseFault): void => {
   )
 }
 
-if (boundary !== undefined && checkout !== undefined) {
+if (boundary !== undefined) {
   arm(parseFault(boundary))
   syncBuiltinESMExports()
 }

@@ -223,7 +223,6 @@ try {
   `
   const driver = `
     import * as NodeRuntime from '@effect/platform-node/NodeRuntime'
-    import { Worker } from 'node:worker_threads'
     import * as Effect from 'effect/Effect'
     ${driverPrelude}
     const root = process.env.LAUNCHER_CHECK_ROOT
@@ -254,7 +253,6 @@ try {
   `
 
   const persistentDriver = `
-    import { Worker } from 'node:worker_threads'
     import * as ConfigProvider from 'effect/ConfigProvider'
     import * as Effect from 'effect/Effect'
     import * as Exit from 'effect/Exit'
@@ -274,7 +272,6 @@ try {
       const { id, args, env } = message
       let stdout = ''
       let stderr = ''
-      const workerExits = []
       const capture = target => (chunk, encoding, cb) => {
         const text = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString(typeof encoding === 'string' ? encoding : 'utf8')
         if (target === 'stdout') stdout += text
@@ -314,7 +311,6 @@ try {
             coordination: { installationPath: ${JSON.stringify(sandbox)}, namespacePath: root },
           }).pipe(Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromEnv({ env })))
         )
-        await Promise.all(workerExits)
         code = Exit.isFailure(exit) ? 1 : (typeof process.exitCode === 'number' ? process.exitCode : 0)
       } catch (cause) {
         code = 1
@@ -685,6 +681,20 @@ try {
     async () => {
       const linked = join(sandbox, 'repo-link')
       symlinkSync(repo, linked)
+      const attached = await runLauncher(
+        ['--cwd', linked, '--data-home', dataHome, '--profile', profiles.defaultProfile],
+        {
+          STOP_AFTER_ATTACH: '1',
+          HOME: join(sandbox, 'probe-home'),
+          LAUNCHER_CHECK_ROOT: join(sandbox, 'probe-authority'),
+        }
+      )
+      assert.equal(attached.code, 1, attached.stderr)
+      assert.match(attached.stderr, /launcher check stops after attach/)
+      const binding = JSON.parse(attached.stdout.trim().split('\n').at(-1) ?? '{}') as {
+        readonly cwd?: string
+      }
+      assert.equal(binding.cwd, repo, 'attached checkout cwd must resolve symlink to real path')
       const probed = await runLauncher(
         ['--cwd', linked, '--data-home', dataHome, '--profile', profiles.defaultProfile],
         {
@@ -1379,6 +1389,10 @@ try {
         }
       }
     )
+  else
+    process.stderr.write(
+      'skipped case-insensitive conversation lock check on case-sensitive filesystem\n'
+    )
   await claim(
     'a launch during active installation maintenance fails on admission before opening the authority worker or creating the sessions directory, and a released lease refuses later preparation or creation',
     async () => {
@@ -1393,7 +1407,7 @@ try {
         )
         const refused = await runLauncher(
           ['--cwd', repo, '--data-home', blockedData, '--profile', profiles.defaultProfile],
-          { REPORT_OPEN: '1', AUTHORITY_ROOT: blockedRoot }
+          { REPORT_OPEN: '1', LAUNCHER_CHECK_ROOT: blockedRoot }
         )
         assert.equal(refused.code, 1, refused.stderr)
         assert.match(refused.stderr, /Dev maintenance is active/, refused.stderr)
@@ -1470,7 +1484,6 @@ try {
         { readonly status: number; readonly stdout: string; readonly stderr: string }
       > => {
         const batchScript = `
-          import { Worker } from 'node:worker_threads'
           import * as ConfigProvider from 'effect/ConfigProvider'
           import * as Effect from 'effect/Effect'
           import * as Exit from 'effect/Exit'
@@ -1482,7 +1495,6 @@ try {
           for (const item of cases) {
             let stdout = ''
             let stderr = ''
-            const workerExits = []
             const capture = target => (chunk, encoding, cb) => {
               const text = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString(typeof encoding === 'string' ? encoding : 'utf8')
               if (target === 'stdout') stdout += text
@@ -1491,6 +1503,7 @@ try {
               else if (typeof cb === 'function') cb()
               return true
             }
+            const prevProbe = process.env.DEV_PROBE_RUNTIME
             process.env.HOME = item.home
             process.stdout.write = capture('stdout')
             process.stderr.write = capture('stderr')
@@ -1501,7 +1514,6 @@ try {
               const workspaceLifecycle = Effect.suspend(() =>
                 makeWorkspaceLifecycle({ root })
               )
-              const prevProbe = process.env.DEV_PROBE_RUNTIME
               process.env.DEV_PROBE_RUNTIME = '1'
               const exit = await Effect.runPromiseExit(
                 launch(
@@ -1512,8 +1524,6 @@ try {
                   }
                 ).pipe(Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv(process.env))))
               )
-              if (prevProbe === undefined) delete process.env.DEV_PROBE_RUNTIME
-              else process.env.DEV_PROBE_RUNTIME = prevProbe
               if (Exit.isSuccess(exit)) code = Number(process.exitCode ?? 0)
               else {
                 stderr += String(exit.cause) + '\\n'
@@ -1523,7 +1533,8 @@ try {
               stderr += (error instanceof Error ? error.stack ?? error.message : String(error)) + '\\n'
               code = 1
             } finally {
-              await Promise.all(workerExits)
+              if (prevProbe === undefined) delete process.env.DEV_PROBE_RUNTIME
+              else process.env.DEV_PROBE_RUNTIME = prevProbe
               process.stdout.write = origStdout
               process.stderr.write = origStderr
             }

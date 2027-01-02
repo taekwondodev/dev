@@ -23,11 +23,15 @@ export const srcSpecifier = (module: string): string =>
 
 export const expectWorkspaceError = async (
   promise: Promise<unknown>,
-  outcome: WorkspaceError['outcome']
+  outcome: WorkspaceError['outcome'],
+  message?: RegExp
 ): Promise<void> => {
   await assert.rejects(
     promise,
-    error => error instanceof WorkspaceError && error.outcome === outcome
+    error =>
+      error instanceof WorkspaceError &&
+      error.outcome === outcome &&
+      (message === undefined || message.test(error.message))
   )
 }
 
@@ -110,7 +114,8 @@ export const makeAuthorityCheckContext = (prefix: string) => {
 
   const git = (args: readonly string[], cwd = repo): string => {
     const result = spawnSync('git', [...args], { cwd, encoding: 'utf8' })
-    if (result.status !== 0) throw new Error(`${args.join(' ')} failed: ${result.stderr}`)
+    if (result.status !== 0)
+      throw new Error(`${args.join(' ')} failed: ${result.error?.message ?? result.stderr}`)
     return result.stdout.trim()
   }
 
@@ -172,11 +177,44 @@ export const makeAuthorityCheckContext = (prefix: string) => {
         stderr += chunk
       })
       child.once('error', reject)
-      child.once('close', codeValue =>
+      child.once('close', (codeValue, signal) =>
         codeValue === 0
           ? resolveOutput(stdout.trim())
-          : reject(new Error(`Child failed (${codeValue}): ${stderr}`))
+          : reject(
+              new Error(
+                `Child failed (code=${String(codeValue)}, signal=${String(signal)}): ${stderr}`
+              )
+            )
       )
+    })
+
+  const runKilledChild = (
+    code: string,
+    expectedSignal: NodeJS.Signals = 'SIGKILL'
+  ): Promise<void> =>
+    new Promise((resolveKilled, reject) => {
+      const child = spawn(process.execPath, ['--input-type=module', '-e', code], {
+        cwd: process.cwd(),
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      children.add(child)
+      child.once('close', () => children.delete(child))
+      let stderr = ''
+      child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+        stderr += chunk
+      })
+      child.once('error', reject)
+      child.once('close', (codeValue, signal) => {
+        if (codeValue === null && signal === expectedSignal && stderr === '') {
+          resolveKilled()
+          return
+        }
+        reject(
+          new Error(
+            `Expected child to terminate with signal=${expectedSignal} and empty stderr, got code=${String(codeValue)} signal=${String(signal)}: ${stderr}`
+          )
+        )
+      })
     })
 
   const initPrimaryRepo = (): string => {
@@ -204,6 +242,7 @@ export const makeAuthorityCheckContext = (prefix: string) => {
     initRepository,
     conversation,
     runChild,
+    runKilledChild,
     initPrimaryRepo,
     cleanup,
   }

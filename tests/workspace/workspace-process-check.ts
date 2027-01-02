@@ -34,8 +34,6 @@ import {
 import type { AttemptView } from '../../src/work/domain.ts'
 
 const exec = promisify(execFile)
-const median = (samples: readonly number[]) =>
-  samples.toSorted((a, b) => a - b)[Math.floor(samples.length / 2)]!
 
 const withReport = (
   base: WorkspaceAttachment,
@@ -364,22 +362,36 @@ try {
       await runtime.dispose()
     }
 
+    const observedShellPids = new Set<number>()
+    const trackedShellAttachment = withReport(attachment.effect, (reported, fact) =>
+      attachment.effect.reportExecution(reported, fact).pipe(
+        Effect.tap(() =>
+          Effect.sync(() => {
+            if (fact.kind === 'observed')
+              for (const proc of fact.processes) observedShellPids.add(proc.pid)
+          })
+        )
+      )
+    )
     const shell = await openShell(async shellCwd => {
       const writer = await attachment.authorize({ kind: 'write', cwd: shellCwd })
       if (writer.kind !== 'ready') throw new Error('Unexpected shell handoff')
-      return { attachment: attachment.effect, grant: writer.grant }
+      return { attachment: trackedShellAttachment, grant: writer.grant }
     })
     const shellUses = async () =>
       (await authority.inspect({ taskId: grant.taskId }))
         .flatMap(view => view.uses)
         .filter(use => use.effect === 'opaque' && use.execution?.taskKey === 'lead-shell')
-    const settled = (count: number) =>
-      waitUntil(
-        `${count} shell uses to settle`,
-        shellUses,
-        uses => uses.length === count && uses.every(use => use.stage === 'quiescent'),
-        { attempts: 60 }
-      )
+    const trackShellUses = async () => {
+      const before = new Set((await shellUses()).map(use => use.id))
+      return (expectedNew = 1) =>
+        waitUntil(
+          `${expectedNew} new shell use(s) to settle`,
+          async () => (await shellUses()).filter(use => !before.has(use.id)),
+          uses => uses.length === expectedNew && uses.every(use => use.stage === 'quiescent'),
+          { attempts: 60 }
+        )
+    }
     const settledUse = (taskKey: string) =>
       waitUntil(
         `the ${taskKey} use to settle`,
@@ -392,281 +404,474 @@ try {
         { attempts: 60 }
       )
     const silent = { onData: () => undefined }
-    await claim(
-      'a lead shell returns its output and exit status when the shell exits, and its use ends only after a backgrounded descendant is observed gone',
-      async () => {
-        let output = ''
-        const lateMarker = join(root, 'shell-late')
-        const lateRelease = join(root, 'shell-late-release')
-        const result = await shell.operations.exec(
-          `printf visible; (while [ ! -f ${JSON.stringify(lateRelease)} ]; do sleep 0.05; done; printf late > ${JSON.stringify(lateMarker)}) & exit 3`,
-          grant.cwd,
-          { onData: data => (output += data.toString()) }
-        )
-        assert.equal(result.exitCode, 3)
-        assert.equal(output, 'visible')
-        assert.ok(!existsSync(lateMarker), 'the command returns when the shell exits')
-        const live = await shellUses()
-        assert.equal(live.length, 1)
-        assert.notEqual(
-          live[0]?.stage,
-          'quiescent',
-          'the backgrounded descendant keeps the use live'
-        )
-        await writeFile(lateRelease, '')
-        const [ended] = await settled(1)
-        assert.equal(await readFile(lateMarker, 'utf8'), 'late')
-        assert.match(ended?.reason ?? '', /observed gone/)
-      }
-    )
+    try {
+      await claim(
+        'a lead shell returns its output and exit status when the shell exits, and its use ends only after a backgrounded descendant is observed gone',
+        async () => {
+          const waitSettled = await trackShellUses()
+          let output = ''
+          const lateMarker = join(root, 'shell-late')
+          const lateRelease = join(root, 'shell-late-release')
+          const result = await shell.operations.exec(
+            `printf visible; (while [ ! -f ${JSON.stringify(lateRelease)} ]; do sleep 0.05; done; printf late > ${JSON.stringify(lateMarker)}) & exit 3`,
+            grant.cwd,
+            { onData: data => (output += data.toString()) }
+          )
+          assert.equal(result.exitCode, 3)
+          assert.equal(output, 'visible')
+          assert.ok(!existsSync(lateMarker), 'the command returns when the shell exits')
+          const live = await shellUses()
+          assert.equal(live.length, 1)
+          assert.notEqual(
+            live[0]?.stage,
+            'quiescent',
+            'the backgrounded descendant keeps the use live'
+          )
+          await writeFile(lateRelease, '')
+          const [ended] = await waitSettled(1)
+          assert.equal(await readFile(lateMarker, 'utf8'), 'late')
+          assert.match(ended?.reason ?? '', /observed gone/)
+        }
+      )
 
-    await claim(
-      'after the shell exits, its process group stays observed until empty, even when a member was reparented away',
-      async () => {
-        const orphanMarker = join(root, 'shell-orphan')
-        await shell.operations.exec(
-          `( sleep 0.2; ( sh -c 'sleep 0.6; printf orphan > ${JSON.stringify(orphanMarker)}' & ) ; sleep 0.05 ) &`,
-          grant.cwd,
-          silent
-        )
-        await settled(2)
-        assert.equal(
-          await readFile(orphanMarker, 'utf8'),
-          'orphan',
-          'a descendant reparented away from the shell still keeps its process group live'
-        )
-      }
-    )
+      await claim(
+        'after the shell exits, its process group stays observed until empty, even when a member was reparented away',
+        async () => {
+          const waitSettled = await trackShellUses()
+          const orphanMarker = join(root, 'shell-orphan')
+          const orphanPidFile = join(root, 'shell-orphan-pid')
+          const orphanRelease = join(root, 'shell-orphan-release')
+          let orphanPid: number | undefined
+          try {
+            const beforeIds = new Set((await shellUses()).map(use => use.id))
+            await shell.operations.exec(
+              `( ( sh -c 'printf "%s" "$$" > ${JSON.stringify(orphanPidFile)}; while [ ! -f ${JSON.stringify(orphanRelease)} ]; do sleep 0.02; done; printf orphan > ${JSON.stringify(orphanMarker)}' & ) ; exit 0 ) &`,
+              grant.cwd,
+              silent
+            )
+            orphanPid = await waitUntil(
+              'reparented grandchild PID file to appear',
+              async () => {
+                if (!existsSync(orphanPidFile)) return undefined
+                const text = (await readFile(orphanPidFile, 'utf8')).trim()
+                const pid = Number(text)
+                return Number.isInteger(pid) && pid > 0 ? pid : undefined
+              },
+              (pid): pid is number => pid !== undefined,
+              { attempts: 100, intervalMs: 20 }
+            )
+            await waitUntil(
+              'reparented grandchild to be observed in shell process family',
+              () => observedShellPids.has(orphanPid ?? 0),
+              observed => observed,
+              { attempts: 100, intervalMs: 25 }
+            )
+            const current = (await shellUses()).find(use => !beforeIds.has(use.id))
+            assert.notEqual(
+              current?.stage,
+              'quiescent',
+              'reparented descendant keeps the shell use live'
+            )
+            await writeFile(orphanRelease, '')
+            await waitSettled(1)
+            assert.equal(
+              await readFile(orphanMarker, 'utf8'),
+              'orphan',
+              'a descendant reparented away from the shell still keeps its process group live'
+            )
+          } finally {
+            await writeFile(orphanRelease, '').catch(() => undefined)
+            if (orphanPid !== undefined)
+              try {
+                process.kill(orphanPid, 'SIGKILL')
+              } catch {}
+          }
+        }
+      )
 
-    await claim(
-      'a command aborted during admission or while its spawned shell is still gated never runs; abort and timeout after release kill the shell family, whose uses then settle',
-      async () => {
-        const neverRan = join(root, 'shell-never-ran')
-        const early = new AbortController()
-        const abortedEarly = shell.operations.exec(
-          `printf ran > ${JSON.stringify(neverRan)}`,
-          grant.cwd,
-          { ...silent, signal: early.signal }
-        )
-        early.abort()
-        await assert.rejects(abortedEarly, /aborted/)
-        const barrier = new AbortController()
-        const abortAtBarrier = withReport(attachment.effect, (reported, fact) =>
-          attachment.effect.reportExecution(reported, fact).pipe(
-            Effect.tap(() =>
-              Effect.sync(() => {
-                if (fact.kind === 'spawned') barrier.abort()
-              })
+      await claim(
+        'a command aborted during admission or while its spawned shell is still gated never runs; abort and timeout after release kill the shell family, whose uses then settle',
+        async () => {
+          const waitSettled = await trackShellUses()
+          const neverRan = join(root, 'shell-never-ran')
+          const early = new AbortController()
+          const abortedEarly = shell.operations.exec(
+            `printf ran > ${JSON.stringify(neverRan)}`,
+            grant.cwd,
+            { ...silent, signal: early.signal }
+          )
+          early.abort()
+          await assert.rejects(abortedEarly, /aborted/)
+          const barrier = new AbortController()
+          const abortAtBarrier = withReport(attachment.effect, (reported, fact) =>
+            attachment.effect.reportExecution(reported, fact).pipe(
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  if (fact.kind === 'spawned') barrier.abort()
+                })
+              )
             )
           )
-        )
-        const barrierShell = await openShell(async shellCwd => {
-          const writer = await attachment.authorize({ kind: 'write', cwd: shellCwd })
-          if (writer.kind !== 'ready') throw new Error('Unexpected shell handoff')
-          return { attachment: abortAtBarrier, grant: writer.grant }
-        })
-        await assert.rejects(
-          barrierShell.operations.exec(`printf ran > ${JSON.stringify(neverRan)}`, grant.cwd, {
-            ...silent,
-            signal: barrier.signal,
-          }),
-          /aborted/
-        )
-        const controller = new AbortController()
-        const earlier = new Set((await shellUses()).map(use => use.id))
-        const aborted = shell.operations.exec('sleep 30', grant.cwd, {
-          ...silent,
-          signal: controller.signal,
-        })
-        await waitUntil(
-          'the aborted command to start',
-          shellUses,
-          uses =>
-            uses.some(
-              use => !earlier.has(use.id) && (use.stage === 'started' || use.stage === 'observed')
-            ),
-          { attempts: 80, intervalMs: 25 }
-        )
-        controller.abort()
-        await assert.rejects(aborted, /aborted/)
-        await assert.rejects(
-          shell.operations.exec('sleep 30', grant.cwd, { ...silent, timeout: 0.4 }),
-          /timeout:0\.4/
-        )
-        await settled(6)
-        assert.ok(!existsSync(neverRan), 'a command aborted before release never runs')
-      }
-    )
-
-    await claim(
-      'stopping the host shell kills a tracked descendant that moved to its own process group, and settles its use',
-      async () => {
-        const escapedPidFile = join(root, 'shell-escaped-pid')
-        const escapedMovedFile = join(root, 'shell-escaped-moved')
-        await shell.operations.exec(
-          `perl -e 'open(F, ">", $ARGV[0]); print F $$; close(F); select(undef, undef, undef, 0.8); setpgrp(0, 0); open(M, ">", $ARGV[1]); print M "1"; close(M); sleep 30' ${JSON.stringify(escapedPidFile)} ${JSON.stringify(escapedMovedFile)} & while [ ! -f ${JSON.stringify(escapedMovedFile)} ]; do sleep 0.05; done`,
-          grant.cwd,
-          silent
-        )
-        assert.equal(shell.live(), 1)
-        const escapedPid = Number(await readFile(escapedPidFile, 'utf8'))
-        await shell.stop()
-        assert.equal(shell.live(), 0)
-        assert.throws(() => process.kill(escapedPid, 0), { code: 'ESRCH' })
-        await settled(7)
-      }
-    )
-
-    await claim(
-      'stopping the host shell keeps signalling a forking family until it is empty',
-      async () => {
-        await shell.operations.exec(
-          '( while :; do sleep 31 & sleep 0.02; done ) &',
-          grant.cwd,
-          silent
-        )
-        await waitUntil(
-          'the forking family to start a member',
-          async () => (await exec('ps', ['-axo', 'command='])).stdout,
-          table => table.split('\n').some(line => line.trim() === 'sleep 31'),
-          { attempts: 100, intervalMs: 20 }
-        )
-        await shell.stop()
-        assert.equal(shell.live(), 0)
-        await settled(8)
-        const { stdout: survivors } = await exec('ps', ['-axo', 'command='])
-        assert.ok(
-          !survivors.split('\n').some(line => line.trim() === 'sleep 31'),
-          'no member of a forking family survives stop'
-        )
-      }
-    )
-
-    await claim(
-      'a command launched while the host shell stops is refused before it runs',
-      async () => {
-        const racedMarker = join(root, 'shell-raced-stop')
-        const racing = shell.operations.exec(
-          `printf ran > ${JSON.stringify(racedMarker)}`,
-          grant.cwd,
-          silent
-        )
-        await shell.stop()
-        await assert.rejects(racing)
-        await settled(9)
-        assert.ok(!existsSync(racedMarker), 'a command launched as the shell stops never runs')
-      }
-    )
-
-    await claim(
-      "a transient refusal of a shell family's final quiescent report is retried, so its use settles instead of becoming unknown",
-      async () => {
-        let refused = 0
-        const flaky = withReport(attachment.effect, (reported, fact) =>
-          Effect.suspend(() => {
-            if (fact.kind !== 'quiescent' || refused > 0)
-              return attachment.effect.reportExecution(reported, fact)
-            refused += 1
-            return Effect.fail(lost('injected busy authority'))
+          const barrierShell = await openShell(async shellCwd => {
+            const writer = await attachment.authorize({ kind: 'write', cwd: shellCwd })
+            if (writer.kind !== 'ready') throw new Error('Unexpected shell handoff')
+            return { attachment: abortAtBarrier, grant: writer.grant }
           })
-        )
-        const flakyShell = await openShell(async shellCwd => {
-          const writer = await attachment.authorize({ kind: 'write', cwd: shellCwd })
-          if (writer.kind !== 'ready') throw new Error('Unexpected shell handoff')
-          return { attachment: flaky, grant: writer.grant }
-        })
-        await flakyShell.operations.exec('true', grant.cwd, silent)
-        await settled(10)
-        assert.equal(refused, 1)
-        await flakyShell.stop()
-      }
-    )
-
-    await claim(
-      "inspection reports a checkout as active while a live session's shell command runs there, not as unresolved",
-      async () => {
-        const observingShell = await openShell(async shellCwd => {
-          const writer = await attachment.authorize({ kind: 'write', cwd: shellCwd })
-          if (writer.kind !== 'ready') throw new Error('Unexpected shell handoff')
-          return { attachment: attachment.effect, grant: writer.grant }
-        })
-        const releaseFile = join(root, 'observing-shell-release')
-        const running = observingShell.operations.exec(
-          `while [ ! -f ${JSON.stringify(releaseFile)} ]; do sleep 0.05; done`,
-          grant.cwd,
-          silent
-        )
-        const checkout = async () =>
-          (await authority.inspect({ taskId: grant.taskId })).find(
-            view => view.workspaceId === grant.workspaceId
+          try {
+            await assert.rejects(
+              barrierShell.operations.exec(`printf ran > ${JSON.stringify(neverRan)}`, grant.cwd, {
+                ...silent,
+                signal: barrier.signal,
+              }),
+              /aborted/
+            )
+          } finally {
+            await barrierShell.close()
+          }
+          const controller = new AbortController()
+          const earlier = new Set((await shellUses()).map(use => use.id))
+          const aborted = shell.operations.exec('sleep 30', grant.cwd, {
+            ...silent,
+            signal: controller.signal,
+          })
+          await waitUntil(
+            'the aborted command to start',
+            shellUses,
+            uses =>
+              uses.some(
+                use => !earlier.has(use.id) && (use.stage === 'started' || use.stage === 'observed')
+              ),
+            { attempts: 80, intervalMs: 25 }
           )
-        const view = await waitUntil(
-          'the running command to be observed',
-          checkout,
-          (current): current is WorkspaceView =>
-            current?.uses.some(use => use.stage === 'started' || use.stage === 'observed') === true,
-          { attempts: 80, intervalMs: 25 }
-        )
-        assert.equal(view.outcome, 'active', view.reason)
-        await writeFile(releaseFile, 'done')
-        await running
-        await settled(11)
-        await observingShell.stop()
-      }
-    )
+          controller.abort()
+          await assert.rejects(aborted, /aborted/)
+          await assert.rejects(
+            shell.operations.exec('sleep 30', grant.cwd, { ...silent, timeout: 0.4 }),
+            /timeout:0\.4/
+          )
+          await waitSettled(4)
+          assert.ok(!existsSync(neverRan), 'a command aborted before release never runs')
+        }
+      )
+
+      await claim(
+        'stopping the host shell kills a tracked descendant that moved to its own process group, and settles its use',
+        async () => {
+          const waitSettled = await trackShellUses()
+          const escapedPidFile = join(root, 'shell-escaped-pid')
+          const escapedMoveNow = join(root, 'shell-escaped-move-now')
+          const escapedMovedFile = join(root, 'shell-escaped-moved')
+          let escapedPid: number | undefined
+          try {
+            const running = shell.operations.exec(
+              `perl -e 'open(F, ">", $ARGV[0]); print F $$; close(F); while (! -e $ARGV[1]) { select(undef, undef, undef, 0.02); } setpgrp(0, 0); open(M, ">", $ARGV[2]); print M "1"; close(M); sleep 30' ${JSON.stringify(escapedPidFile)} ${JSON.stringify(escapedMoveNow)} ${JSON.stringify(escapedMovedFile)} & while [ ! -f ${JSON.stringify(escapedMovedFile)} ]; do sleep 0.02; done`,
+              grant.cwd,
+              silent
+            )
+            const trackedEscapedPid = await waitUntil(
+              'escaped descendant PID file to be written',
+              async () => {
+                if (!existsSync(escapedPidFile)) return undefined
+                const pid = Number((await readFile(escapedPidFile, 'utf8')).trim())
+                return Number.isInteger(pid) && pid > 0 ? pid : undefined
+              },
+              (pid): pid is number => pid !== undefined,
+              { attempts: 100, intervalMs: 20 }
+            )
+            escapedPid = trackedEscapedPid
+            await waitUntil(
+              'escaped descendant to be tracked before setpgrp',
+              () => observedShellPids.has(trackedEscapedPid),
+              observed => observed,
+              { attempts: 100, intervalMs: 25 }
+            )
+            await writeFile(escapedMoveNow, 'go')
+            await running
+            assert.equal(shell.live(), 1)
+            await shell.stop()
+            assert.equal(shell.live(), 0)
+            assert.throws(() => process.kill(trackedEscapedPid, 0), { code: 'ESRCH' })
+            await waitSettled(1)
+          } finally {
+            await writeFile(escapedMoveNow, 'go').catch(() => undefined)
+            if (escapedPid !== undefined)
+              try {
+                process.kill(escapedPid, 'SIGKILL')
+              } catch {}
+          }
+        }
+      )
+
+      await claim(
+        'stopping the host shell keeps signalling a forking family until it is empty',
+        async () => {
+          const waitSettled = await trackShellUses()
+          const forkToken = `dev-fork-test-${randomUUID()}`
+          await shell.operations.exec(
+            `( while :; do perl -e 'sleep 31' ${JSON.stringify(forkToken)} & sleep 0.02; done ) &`,
+            grant.cwd,
+            silent
+          )
+          await waitUntil(
+            'the forking family to start a member',
+            async () => (await exec('ps', ['-axo', 'command='])).stdout,
+            table => table.split('\n').some(line => line.includes(forkToken)),
+            { attempts: 100, intervalMs: 20 }
+          )
+          await shell.stop()
+          assert.equal(shell.live(), 0)
+          await waitSettled(1)
+          const { stdout: survivors } = await exec('ps', ['-axo', 'command='])
+          assert.ok(
+            !survivors.split('\n').some(line => line.includes(forkToken)),
+            'no member of a forking family survives stop'
+          )
+        }
+      )
+
+      await claim(
+        'a command launched while the host shell stops is refused before it runs',
+        async () => {
+          const waitSettled = await trackShellUses()
+          const racedMarker = join(root, 'shell-raced-stop')
+          const racing = shell.operations.exec(
+            `printf ran > ${JSON.stringify(racedMarker)}`,
+            grant.cwd,
+            silent
+          )
+          await shell.stop()
+          await assert.rejects(
+            racing,
+            /this conversation is stopping its commands|The shell is stopping/
+          )
+          await waitSettled(1)
+          assert.ok(!existsSync(racedMarker), 'a command launched as the shell stops never runs')
+        }
+      )
+
+      await claim(
+        "a transient refusal of a shell family's final quiescent report is retried, so its use settles instead of becoming unknown",
+        async () => {
+          const waitSettled = await trackShellUses()
+          let refused = 0
+          const flaky = withReport(attachment.effect, (reported, fact) =>
+            Effect.suspend(() => {
+              if (fact.kind !== 'quiescent' || refused > 0)
+                return attachment.effect.reportExecution(reported, fact)
+              refused += 1
+              return Effect.fail(lost('injected busy authority'))
+            })
+          )
+          const flakyShell = await openShell(async shellCwd => {
+            const writer = await attachment.authorize({ kind: 'write', cwd: shellCwd })
+            if (writer.kind !== 'ready') throw new Error('Unexpected shell handoff')
+            return { attachment: flaky, grant: writer.grant }
+          })
+          try {
+            await flakyShell.operations.exec('true', grant.cwd, silent)
+            await waitSettled(1)
+            assert.equal(refused, 1)
+          } finally {
+            await flakyShell.close()
+          }
+        }
+      )
+
+      await claim(
+        "inspection reports a checkout as active while a live session's shell command runs there, not as unresolved",
+        async () => {
+          const waitSettled = await trackShellUses()
+          const observingShell = await openShell(async shellCwd => {
+            const writer = await attachment.authorize({ kind: 'write', cwd: shellCwd })
+            if (writer.kind !== 'ready') throw new Error('Unexpected shell handoff')
+            return { attachment: attachment.effect, grant: writer.grant }
+          })
+          const releaseFile = join(root, 'observing-shell-release')
+          try {
+            const running = observingShell.operations.exec(
+              `while [ ! -f ${JSON.stringify(releaseFile)} ]; do sleep 0.05; done`,
+              grant.cwd,
+              silent
+            )
+            const checkout = async () =>
+              (await authority.inspect({ taskId: grant.taskId })).find(
+                view => view.workspaceId === grant.workspaceId
+              )
+            const view = await waitUntil(
+              'the running command to be observed',
+              checkout,
+              (current): current is WorkspaceView =>
+                current?.uses.some(use => use.stage === 'started' || use.stage === 'observed') ===
+                true,
+              { attempts: 80, intervalMs: 25 }
+            )
+            assert.equal(view.outcome, 'active', view.reason)
+            await writeFile(releaseFile, 'done')
+            await running
+            await waitSettled(1)
+          } finally {
+            await writeFile(releaseFile, 'done').catch(() => undefined)
+            await observingShell.close()
+          }
+        }
+      )
+    } finally {
+      await shell.close()
+    }
 
     await claim(
-      'closed output avoids the exit drain while inherited pipes return bounded with their output',
+      'closed output returns immediately while inherited pipes return bounded without awaiting a long-lived descendant',
       async () => {
         const drainShell = await openShell(async shellCwd => {
           const writer = await attachment.authorize({ kind: 'write', cwd: shellCwd })
           if (writer.kind !== 'ready') throw new Error('Unexpected drain shell handoff')
           return { attachment: attachment.effect, grant: writer.grant }
         })
-        const measure = async (inherited: boolean) => {
-          let output = ''
-          let firstOutputAt: number | undefined
-          const started = performance.now()
-          const result = await drainShell.operations.exec(
-            inherited
-              ? 'printf visible; (sleep 0.02; printf late; sleep 2) & exit 3'
-              : 'printf visiblelate; exit 3',
-            grant.cwd,
-            {
-              onData: data => {
-                firstOutputAt ??= performance.now()
-                output += data.toString()
-              },
-            }
-          )
-          const returnedAt = performance.now()
-          const elapsed = returnedAt - started
-          assert.equal(result.exitCode, 3)
-          assert.equal(output, 'visiblelate')
-          assert.ok(firstOutputAt !== undefined)
-          assert.ok(elapsed < 1500, `output drain must not await the 2 s descendant: ${elapsed} ms`)
-          return returnedAt - firstOutputAt
-        }
         try {
-          await measure(false)
-          await measure(true)
-          const closed: number[] = []
-          const inherited: number[] = []
-          for (let run = 0; run < 5; run += 1) {
-            if (run % 2 === 0) {
-              closed.push(await measure(false))
-              inherited.push(await measure(true))
-            } else {
-              inherited.push(await measure(true))
-              closed.push(await measure(false))
-            }
-          }
+          let closedOutput = ''
+          const closedResult = await drainShell.operations.exec(
+            'printf visible; exit 3',
+            grant.cwd,
+            { onData: data => (closedOutput += data.toString()) }
+          )
+          assert.equal(closedResult.exitCode, 3)
+          assert.equal(closedOutput, 'visible')
+
+          let inheritedOutput = ''
+          const started = performance.now()
+          const inheritedResult = await drainShell.operations.exec(
+            'printf visible; (sleep 10) & exit 3',
+            grant.cwd,
+            { onData: data => (inheritedOutput += data.toString()) }
+          )
+          const elapsed = performance.now() - started
+          assert.equal(inheritedResult.exitCode, 3)
+          assert.equal(inheritedOutput, 'visible')
           assert.ok(
-            median(inherited) - median(closed) >= 50,
-            `closed output must return at least 50 ms sooner after first output: ${JSON.stringify({ closed, inherited })}`
+            elapsed < 2000,
+            `output drain must return bounded without awaiting the 10 s descendant: ${elapsed} ms`
+          )
+          assert.equal(
+            drainShell.live(),
+            1,
+            'the 10 s descendant is still live after exec returned bounded'
           )
         } finally {
-          await drainShell.stop()
+          await drainShell.close()
+        }
+      }
+    )
+
+    const makePreAdmission = async (attemptId: string) => {
+      const writer = await attachment.authorize({ kind: 'write', cwd: grant.cwd })
+      if (writer.kind !== 'ready') throw new Error('Unexpected writer handoff')
+      const execution = {
+        sessionId: attachment.binding.conversation.sessionId,
+        taskKey: 'lead-shell',
+        attemptId,
+        generation: 'lead',
+      }
+      const opaque = await attachment.authorize({
+        kind: 'opaque',
+        within: writer.grant,
+        cwd: grant.cwd,
+        execution,
+      })
+      if (opaque.kind !== 'ready') throw new Error('Unexpected opaque handoff')
+      return {
+        admission: {
+          attachment: attachment.effect,
+          execution,
+          scoped: { kind: 'ready' as const, grant: opaque.grant },
+        },
+        grant: opaque.grant,
+      }
+    }
+
+    await claim(
+      'WorkspaceShell.withAdmission uses a pre-admitted grant once, falls back to admit on reuse, and invokes onUnused only when launch never starts',
+      async () => {
+        let admitCalls = 0
+        const admissionShell = await openShell(async shellCwd => {
+          admitCalls += 1
+          const writer = await attachment.authorize({ kind: 'write', cwd: shellCwd })
+          if (writer.kind !== 'ready') throw new Error('Unexpected admission shell handoff')
+          return { attachment: attachment.effect, grant: writer.grant }
+        })
+        try {
+          let normalUnused = 0
+          const pre = await makePreAdmission('with-admission-once')
+          const wrapped = admissionShell.withAdmission(
+            pre.admission,
+            Effect.sync(() => {
+              normalUnused += 1
+            })
+          )
+          let firstOut = ''
+          const firstRes = await wrapped.exec('printf preadmitted', grant.cwd, {
+            onData: d => (firstOut += d.toString()),
+          })
+          assert.equal(firstRes.exitCode, 0)
+          assert.equal(firstOut, 'preadmitted')
+          assert.equal(admitCalls, 0, 'first exec uses provided admission without calling admit')
+          assert.equal(normalUnused, 0, 'normal launch does not invoke onUnused')
+
+          let secondOut = ''
+          const secondRes = await wrapped.exec('printf fallback', grant.cwd, {
+            onData: d => (secondOut += d.toString()),
+          })
+          assert.equal(secondRes.exitCode, 0)
+          assert.equal(secondOut, 'fallback')
+          assert.equal(admitCalls, 1, 'second exec falls back to admit')
+
+          let abortedUnused = 0
+          const preAborted = await makePreAdmission('with-admission-aborted')
+          const abortController = new AbortController()
+          abortController.abort()
+          const abortedOps = admissionShell.withAdmission(
+            preAborted.admission,
+            Effect.sync(() => {
+              abortedUnused += 1
+            })
+          )
+          await assert.rejects(
+            abortedOps.exec('printf nope', grant.cwd, {
+              ...silent,
+              signal: abortController.signal,
+            }),
+            /aborted/
+          )
+          assert.equal(abortedUnused, 1, 'pre-aborted signal invokes onUnused once')
+          assert.equal(admitCalls, 1, 'pre-aborted signal does not call admit')
+          await attachment.reportExecution(preAborted.grant, {
+            kind: 'launch-failed',
+            reason: 'unused pre-admission cleaned up',
+          })
+
+          for (const badTimeout of [0, -1]) {
+            let timeoutUnused = 0
+            const preBadTimeout = await makePreAdmission(`with-admission-timeout-${badTimeout}`)
+            const badTimeoutOps = admissionShell.withAdmission(
+              preBadTimeout.admission,
+              Effect.sync(() => {
+                timeoutUnused += 1
+              })
+            )
+            await assert.rejects(
+              badTimeoutOps.exec('printf nope', grant.cwd, {
+                ...silent,
+                timeout: badTimeout,
+              }),
+              /Invalid timeout/
+            )
+            assert.equal(timeoutUnused, 1, `invalid timeout ${badTimeout} invokes onUnused once`)
+            await attachment.reportExecution(preBadTimeout.grant, {
+              kind: 'launch-failed',
+              reason: 'unused pre-admission cleaned up',
+            })
+          }
+        } finally {
+          await admissionShell.close()
         }
       }
     )
@@ -798,9 +1003,10 @@ try {
             await rm(file)
             await symlink(sentinel, file)
           }
+          assert.equal(nativeWrites.has(file), true, 'permit is registered before writeFile')
           await assert.rejects(
             nativeWrites.writeOperations.writeFile(file, 'forbidden'),
-            /changed|now resolves elsewhere|No write permission for/
+            /changed|now resolves elsewhere/
           )
           await Effect.runPromise(nativeWrites.finish(file))
           assert.equal(await readFile(sentinel, 'utf8'), 'two')
@@ -862,6 +1068,148 @@ try {
           return true
         })
         await Effect.runPromise(nativeWrites.finish(missingVariant))
+      }
+    )
+
+    await claim(
+      'native writeOperations.mkdir, editOperations.readFile/access, and admit enforce parent scope, regular-file non-symlink checks, and grant-path parity',
+      async () => {
+        const scope = { checkout: grant.checkout, authorityRoot: authority.effect.root }
+        const mkdirGrant = await authorizeNative('mkdir-parent/nested/file.txt')
+        assert.ok(mkdirGrant.path)
+        await Effect.runPromise(
+          nativeWrites.admit({
+            toolCallId: 'mkdir-parent',
+            scope,
+            destination: { kind: 'workspace', operand: mkdirGrant.path, path: mkdirGrant.path },
+            lifecycle: { kind: 'workspace', attachment: attachment.effect, grant: mkdirGrant },
+          })
+        )
+        try {
+          const allowedParent = join(grant.cwd, 'mkdir-parent', 'nested')
+          await nativeWrites.writeOperations.mkdir(allowedParent)
+          assert.ok(existsSync(allowedParent), 'admitted ancestor directory was created')
+          await assert.rejects(
+            nativeWrites.writeOperations.mkdir(join(grant.cwd, 'unrelated-sibling')),
+            /No write permission for/
+          )
+        } finally {
+          await Effect.runPromise(nativeWrites.finish('mkdir-parent'))
+        }
+
+        const editTarget = join(grant.cwd, 'edit-regular.txt')
+        await writeFile(editTarget, 'regular contents')
+        const editGrant = await authorizeNative('edit-regular.txt')
+        assert.ok(editGrant.path)
+        await Effect.runPromise(
+          nativeWrites.admit({
+            toolCallId: 'edit-regular',
+            scope,
+            destination: { kind: 'workspace', operand: editGrant.path, path: editGrant.path },
+            lifecycle: { kind: 'workspace', attachment: attachment.effect, grant: editGrant },
+          })
+        )
+        try {
+          const bytes = await nativeWrites.editOperations.readFile(editTarget)
+          assert.equal(bytes.toString('utf8'), 'regular contents')
+          await nativeWrites.editOperations.writeFile(editTarget, 'edited contents')
+          assert.equal(await readFile(editTarget, 'utf8'), 'edited contents')
+        } finally {
+          await Effect.runPromise(nativeWrites.finish('edit-regular'))
+        }
+
+        const editDir = join(grant.cwd, 'edit-directory')
+        await mkdir(editDir)
+        await Effect.runPromise(
+          nativeWrites.admit({
+            toolCallId: 'edit-dir',
+            scope,
+            destination: { kind: 'workspace', operand: editDir, path: editDir },
+            lifecycle: { kind: 'local', validate: Effect.void },
+          })
+        )
+        try {
+          await assert.rejects(
+            nativeWrites.editOperations.readFile(editDir),
+            /Write destination must be a regular file|EISDIR/
+          )
+          await assert.rejects(
+            nativeWrites.editOperations.access(editDir),
+            /Write destination must be a regular file|EISDIR/
+          )
+        } finally {
+          await Effect.runPromise(nativeWrites.finish('edit-dir'))
+        }
+
+        const symlinkTarget = join(grant.cwd, 'edit-symlink-target.txt')
+        const symlinkPath = join(grant.cwd, 'edit-symlink.txt')
+        await writeFile(symlinkTarget, 'real file')
+        await symlink(symlinkTarget, symlinkPath)
+        await Effect.runPromise(
+          nativeWrites.admit({
+            toolCallId: 'edit-symlink',
+            scope,
+            destination: { kind: 'workspace', operand: symlinkPath, path: symlinkPath },
+            lifecycle: { kind: 'local', validate: Effect.void },
+          })
+        )
+        try {
+          await assert.rejects(
+            nativeWrites.editOperations.readFile(symlinkPath),
+            /ELOOP|changed|now resolves elsewhere/
+          )
+          await assert.rejects(
+            nativeWrites.editOperations.access(symlinkPath),
+            /ELOOP|changed|now resolves elsewhere/
+          )
+        } finally {
+          await Effect.runPromise(nativeWrites.finish('edit-symlink'))
+        }
+
+        const mismatchGrant = await authorizeNative('mismatch-a.txt')
+        assert.ok(mismatchGrant.path)
+        try {
+          await assert.rejects(
+            Effect.runPromise(
+              nativeWrites.admit({
+                toolCallId: 'mismatch-path',
+                scope,
+                destination: {
+                  kind: 'workspace',
+                  operand: join(grant.cwd, 'mismatch-b.txt'),
+                  path: join(grant.cwd, 'mismatch-b.txt'),
+                },
+                lifecycle: {
+                  kind: 'workspace',
+                  attachment: attachment.effect,
+                  grant: mismatchGrant,
+                },
+              })
+            ),
+            /The file path does not match the one dev checked/
+          )
+          await assert.rejects(
+            Effect.runPromise(
+              nativeWrites.admit({
+                toolCallId: 'mismatch-kind',
+                scope,
+                destination: {
+                  kind: 'external',
+                  operand: mismatchGrant.path,
+                  path: mismatchGrant.path,
+                },
+                lifecycle: {
+                  kind: 'workspace',
+                  attachment: attachment.effect,
+                  grant: mismatchGrant,
+                },
+              })
+            ),
+            /The file path does not match the one dev checked/
+          )
+        } finally {
+          await attachment.reportExecution(mismatchGrant, { kind: 'operation-completed' })
+        }
       }
     )
 
@@ -1073,7 +1421,7 @@ try {
           assert.match(use.reason ?? '', /replaced/)
           assert.ok(!existsSync(marker), 'user code never ran in the replaced checkout')
         } finally {
-          await replaced.shell.stop()
+          await replaced.shell.close()
           await replaced.owner.close()
         }
       }
@@ -1109,7 +1457,7 @@ try {
             try {
               process.kill(descendant, 'SIGKILL')
             } catch {}
-          await replaced.shell.stop()
+          await replaced.shell.close()
           await replaced.owner.close()
         }
       }

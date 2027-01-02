@@ -219,4 +219,205 @@ for (const row of rows) {
   })
 }
 
+await claim(
+  'all remaining decision-table branches (live conversations, active attempts, unreadable pre-existing residue, clean branch with no own commits, branch unknown ownCommits, agent/detached integration failures, dirty detached) classify deterministically',
+  () => {
+    const extra: readonly Row[] = [
+      {
+        name: 'open conversations retain as use-live',
+        facts: managed({ uses: { unknown: 0, abandoned: 0, live: 0, conversations: 2 } }),
+        expected: 'retained:use-live',
+        role: 'agent',
+        mentions: ['2 open conversations'],
+      },
+      {
+        name: 'non-quiescent attempts retain as use-live',
+        facts: managed({ attemptsQuiescent: false }),
+        expected: 'retained:use-live',
+        role: 'agent',
+        mentions: ['may still be active'],
+      },
+      {
+        name: 'unreadable residue on a pre-existing checkout retains as residue-unreadable',
+        facts: checkout({ residue: undefined }),
+        expected: 'retained:residue-unreadable',
+        role: 'pre-existing',
+      },
+      {
+        name: 'a clean branch worktree with no own commits finishes as nothing-left',
+        facts: managed({
+          allocation: 'explicit-isolation',
+          branch: 'refs/heads/feat/clean-no-commits',
+          residue: { tracked: 0, untracked: 0 },
+          ownCommits: false,
+        }),
+        expected: 'nothing-left',
+        role: 'branch',
+      },
+      {
+        name: 'a branch worktree whose ownCommits cannot be verified retains as integration-unknown',
+        facts: managed({
+          allocation: 'explicit-isolation',
+          branch: 'refs/heads/feat/unknown-commits',
+          residue: { tracked: 0, untracked: 0 },
+          ownCommits: undefined,
+        }),
+        expected: 'retained:integration-unknown',
+        role: 'branch',
+        mentions: ['Could not verify commits'],
+      },
+      {
+        name: 'a clean agent worktree whose own commits have unknown integration retains as integration-unknown',
+        facts: managed({
+          ownCommits: true,
+          integration: integration(unknown('No local destination branch.')),
+        }),
+        expected: 'retained:integration-unknown',
+        role: 'agent',
+        mentions: ['No local destination branch.'],
+      },
+      {
+        name: 'a clean agent worktree whose own commits are not in target retains as not-integrated',
+        facts: managed({
+          ownCommits: true,
+          integration: integration(no('HEAD is not in main.')),
+        }),
+        expected: 'retained:not-integrated',
+        role: 'agent',
+        mentions: ['HEAD is not in main.'],
+      },
+      {
+        name: 'a clean detached worktree whose own commits are not in target retains as not-integrated',
+        facts: managed({
+          allocation: 'checkout-contention',
+          ownCommits: true,
+          integration: integration(no('HEAD is not in main.')),
+        }),
+        expected: 'retained:not-integrated',
+        role: 'detached',
+        mentions: ['HEAD is not in main.'],
+      },
+      {
+        name: 'a dirty detached worktree retains as not-integrated',
+        facts: managed({
+          allocation: 'checkout-contention',
+          residue: { tracked: 0, untracked: 1 },
+          ownCommits: false,
+        }),
+        expected: 'retained:not-integrated',
+        role: 'detached',
+        mentions: ['detached worktree'],
+      },
+    ]
+    for (const row of extra) {
+      const verdict = decideCompletion(row.facts)
+      assert.equal(verdictName(verdict), row.expected, `${row.name}: ${verdict.reason}`)
+      assert.equal(verdict.role, row.role, row.name)
+      for (const expectedText of row.mentions ?? [])
+        assert.ok(verdict.reason.includes(expectedText), `${row.name}: ${verdict.reason}`)
+    }
+  }
+)
+
+await claim(
+  'blocker precedence strictly orders identity-unverifiable > transition-unresolved > release-review > use-unknown > use-abandoned > use-live > directory-missing > residue-unreadable > evidence-blocked',
+  () => {
+    const allBlockers = managed({
+      identity: 'unverifiable',
+      transitionUnresolved: true,
+      releaseReview: true,
+      uses: { unknown: 1, abandoned: 1, live: 1, conversations: 1 },
+      attemptsQuiescent: false,
+      residue: undefined,
+      evidenceBlockers: ['Unresolved conflict: a.txt'],
+    })
+    assert.equal(verdictName(decideCompletion(allBlockers)), 'retained:identity-unverifiable')
+    assert.equal(
+      verdictName(decideCompletion({ ...allBlockers, identity: 'absent' })),
+      'retained:transition-unresolved'
+    )
+    assert.equal(
+      verdictName(
+        decideCompletion({ ...allBlockers, identity: 'absent', transitionUnresolved: false })
+      ),
+      'retained:release-review'
+    )
+    assert.equal(
+      verdictName(
+        decideCompletion({
+          ...allBlockers,
+          identity: 'absent',
+          transitionUnresolved: false,
+          releaseReview: false,
+        })
+      ),
+      'retained:use-unknown'
+    )
+    assert.equal(
+      verdictName(
+        decideCompletion({
+          ...allBlockers,
+          identity: 'absent',
+          transitionUnresolved: false,
+          releaseReview: false,
+          uses: { unknown: 0, abandoned: 1, live: 1, conversations: 1 },
+        })
+      ),
+      'retained:use-abandoned'
+    )
+    assert.equal(
+      verdictName(
+        decideCompletion({
+          ...allBlockers,
+          identity: 'absent',
+          transitionUnresolved: false,
+          releaseReview: false,
+          uses: { unknown: 0, abandoned: 0, live: 1, conversations: 1 },
+        })
+      ),
+      'retained:use-live'
+    )
+    assert.equal(
+      verdictName(
+        decideCompletion({
+          ...allBlockers,
+          identity: 'absent',
+          transitionUnresolved: false,
+          releaseReview: false,
+          uses: { unknown: 0, abandoned: 0, live: 0, conversations: 0 },
+          attemptsQuiescent: true,
+        })
+      ),
+      'retained:directory-missing'
+    )
+    assert.equal(
+      verdictName(
+        decideCompletion({
+          ...allBlockers,
+          identity: 'verified',
+          transitionUnresolved: false,
+          releaseReview: false,
+          uses: { unknown: 0, abandoned: 0, live: 0, conversations: 0 },
+          attemptsQuiescent: true,
+        })
+      ),
+      'retained:residue-unreadable'
+    )
+    assert.equal(
+      verdictName(
+        decideCompletion({
+          ...allBlockers,
+          identity: 'verified',
+          transitionUnresolved: false,
+          releaseReview: false,
+          uses: { unknown: 0, abandoned: 0, live: 0, conversations: 0 },
+          attemptsQuiescent: true,
+          residue: { tracked: 0, untracked: 0 },
+        })
+      ),
+      'retained:evidence-blocked'
+    )
+  }
+)
+
 console.log(JSON.stringify({ result: 'passed', checks: passed }, null, 2))

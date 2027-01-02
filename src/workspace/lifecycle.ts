@@ -238,7 +238,7 @@ export const makeWorkspaceLifecycle = Effect.fnUntraced(function* (options?: {
             lease.grant.access === 'write'
         )
         if (ownWriter) return false
-        const target = inner.binding.cwd
+        const target = inner.binding.checkout
         if (cachedWriterPath !== target || cachedWriterLock === undefined) {
           try {
             cachedWriterLock = pathWriterLockPath(ownerEngine.paths, target)

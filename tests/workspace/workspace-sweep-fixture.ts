@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type {
@@ -51,14 +51,60 @@ export const rowOf = (receipt: SweepReceipt, workspaceId: WorkspaceId): Workspac
 export const sweepWith = (
   using: TestLifecycle,
   anchor: WorkspaceId,
-  delegatedCwds: readonly string[] = []
+  delegatedCwds: readonly string[] = [],
+  occupiedPaths: readonly string[] = []
 ) =>
   using.sweep({
     moment: 'quit',
     anchorWorkspaceId: anchor,
     delegatedCwds,
-    occupiedPaths: [],
+    occupiedPaths,
   })
+
+export interface GitShim {
+  readonly dir: string
+  readonly withPath: <T>(
+    run: () => Promise<T>,
+    env?: Readonly<Record<string, string>>
+  ) => Promise<T>
+}
+
+export const withGitShim = async <T>(
+  sandbox: string,
+  name: string,
+  body: (systemGit: string) => string,
+  run: (shim: GitShim) => Promise<T>
+): Promise<T> => {
+  const systemGit = execFileSync('/usr/bin/which', ['git'], { encoding: 'utf8' }).trim()
+  const dir = join(sandbox, name)
+  mkdirSync(dir, { recursive: true })
+  const shimPath = join(dir, 'git')
+  writeFileSync(shimPath, body(systemGit))
+  chmodSync(shimPath, 0o755)
+  const withPath = async <R>(
+    action: () => Promise<R>,
+    env: Readonly<Record<string, string>> = {}
+  ): Promise<R> => {
+    const savedPath = process.env.PATH
+    const savedEnv = new Map<string, string | undefined>()
+    for (const [key, value] of Object.entries(env)) {
+      savedEnv.set(key, process.env[key])
+      process.env[key] = value
+    }
+    process.env.PATH = savedPath === undefined ? dir : `${dir}:${savedPath}`
+    try {
+      return await action()
+    } finally {
+      if (savedPath === undefined) delete process.env.PATH
+      else process.env.PATH = savedPath
+      for (const [key, previous] of savedEnv) {
+        if (previous === undefined) delete process.env[key]
+        else process.env[key] = previous
+      }
+    }
+  }
+  return run({ dir, withPath })
+}
 
 export const openSweepFixture = async (sandbox: string) => {
   const root = join(sandbox, 'authority')

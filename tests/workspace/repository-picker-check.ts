@@ -48,15 +48,16 @@ const repository = (path: string, head: string) => {
   mkdirSync(join(path, '.git'), { recursive: true })
   writeFileSync(join(path, '.git', 'HEAD'), `${head}\n`)
 }
-const session = (sessions: string, name: string, header: string, ageMs: number) => {
+const BASE_TIME_MS = 1_700_000_000_000
+const session = (sessions: string, name: string, header: string, ageMs: number): number => {
   const path = join(sessions, `${name}.jsonl`)
   writeFileSync(path, `${header}\n{"type":"message"}\n`)
-  const at = (Date.now() - ageMs) / 1000
-  utimesSync(path, at, at)
+  const atMs = BASE_TIME_MS - ageMs
+  const atSec = atMs / 1000
+  utimesSync(path, atSec, atSec)
+  return atMs
 }
 const header = (cwd: string) => JSON.stringify({ type: 'session', version: 3, id: 'x', cwd })
-const near = (value: number | undefined, ageMs: number) =>
-  value !== undefined && Math.abs(Date.now() - ageMs - value) < 5_000
 
 const paused = (index: number, fields: Partial<WorkspaceView> = {}): WorkspaceView => ({
   repositoryId: fixtureId(90),
@@ -95,15 +96,23 @@ try {
   repository(join(area, 'gamma'), 'ref: refs/heads/main')
   repository(join(area, 'detached'), '0123456789abcdef0123456789abcdef01234567')
   repository(join(area, '.hidden'), 'ref: refs/heads/main')
+  const linkedAdmin = join(sandbox, 'linked-admin')
+  mkdirSync(linkedAdmin, { recursive: true })
+  writeFileSync(join(linkedAdmin, 'HEAD'), 'ref: refs/heads/linked-topic\n')
   mkdirSync(join(area, 'linked'))
-  writeFileSync(join(area, 'linked', '.git'), 'gitdir: /elsewhere/.git/worktrees/linked\n')
+  writeFileSync(join(area, 'linked', '.git'), `gitdir: ${linkedAdmin}\n`)
+  mkdirSync(join(area, 'dangling-linked'))
+  writeFileSync(
+    join(area, 'dangling-linked', '.git'),
+    'gitdir: /elsewhere/.git/worktrees/dangling-linked\n'
+  )
   mkdirSync(join(area, 'plain'))
   repository(join(area, 'title\u001b]0;owned\u0007'), 'ref: refs/heads/main')
   repository(join(area, 'osc'), 'ref: refs/heads/main\u001b]52;c;cHduZWQ=\u0007')
   writeFileSync(join(area, 'notes.txt'), 'not a directory\n')
   session(sessions, 'beta-old', header(join(area, 'beta')), 4 * 86_400_000)
-  session(sessions, 'beta-new', header(join(area, 'beta')), 2 * 86_400_000)
-  session(sessions, 'gamma-app', header(join(area, 'gamma', 'app')), 3_600_000)
+  const betaNewAt = session(sessions, 'beta-new', header(join(area, 'beta')), 2 * 86_400_000)
+  const gammaAppAt = session(sessions, 'gamma-app', header(join(area, 'gamma', 'app')), 3_600_000)
   session(sessions, 'gammaish', header(join(area, 'gammaish')), 60_000)
   session(sessions, 'not-session', JSON.stringify({ type: 'custom', cwd: join(area, 'zeta') }), 0)
   session(sessions, 'broken', '{ not json', 0)
@@ -115,7 +124,7 @@ try {
       const found = await find(area, sessions)
       assert.deepEqual(
         found.map(entry => entry.name),
-        ['gamma', 'beta', 'alpha', 'detached', 'linked', 'osc', 'zeta']
+        ['gamma', 'beta', 'alpha', 'dangling-linked', 'detached', 'linked', 'osc', 'zeta']
       )
       assert.deepEqual(
         found.map(entry => entry.path),
@@ -128,22 +137,23 @@ try {
     'a repository is last used by its newest conversation started in it or below it, and never by a sibling sharing its prefix',
     async () => {
       const used = new Map((await find(area, sessions)).map(entry => [entry.name, entry.lastUsed]))
-      assert.ok(near(used.get('beta'), 2 * 86_400_000), String(used.get('beta')))
-      assert.ok(near(used.get('gamma'), 3_600_000), String(used.get('gamma')))
+      assert.equal(used.get('beta'), betaNewAt)
+      assert.equal(used.get('gamma'), gammaAppAt)
       assert.equal(used.get('zeta'), undefined, 'neither a non-session header nor a .txt counts')
       assert.equal(used.get('alpha'), undefined)
     }
   )
 
   await claim(
-    'the branch comes from HEAD, and is absent when .git is not a directory',
+    'the branch comes from HEAD, follows valid gitdir pointers when .git is a file, and is absent when gitdir is unreadable',
     async () => {
       const branches = new Map(
         (await find(area, sessions)).map(entry => [entry.name, entry.branch])
       )
       assert.equal(branches.get('alpha'), 'feature/picker')
       assert.equal(branches.get('detached'), 'detached')
-      assert.equal(branches.get('linked'), undefined)
+      assert.equal(branches.get('linked'), 'linked-topic')
+      assert.equal(branches.get('dangling-linked'), undefined)
     }
   )
 
@@ -159,7 +169,7 @@ try {
   await claim('missing directories yield no repositories instead of failing', async () => {
     assert.deepEqual(
       (await find(area, join(sandbox, 'no-sessions'))).map(entry => entry.lastUsed),
-      [undefined, undefined, undefined, undefined, undefined, undefined, undefined]
+      [undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined]
     )
     assert.deepEqual(await find(join(sandbox, 'missing'), sessions), [])
     assert.deepEqual(await find(join(area, 'plain'), sessions), [])
@@ -329,9 +339,14 @@ try {
       )
       mkdirSync(plainDir, { recursive: true })
 
-      session(recentSessions, 'app-sub', header(join(appRepo, 'packages', 'web')), 10_000)
+      const appSubAt = session(
+        recentSessions,
+        'app-sub',
+        header(join(appRepo, 'packages', 'web')),
+        10_000
+      )
       session(recentSessions, 'app-old', header(appRepo), 500_000)
-      session(recentSessions, 'wt-session', header(managedWt), 60_000)
+      const wtAt = session(recentSessions, 'wt-session', header(managedWt), 60_000)
       session(recentSessions, 'api-session', header(apiRepo), 120_000)
       session(recentSessions, 'direct-session', header(directRepo), 240_000)
       session(recentSessions, 'plain-session', header(plainDir), 5_000)
@@ -347,14 +362,14 @@ try {
           ['direct', directRepo, 'main'],
         ]
       )
-      assert.ok(near(found[0]?.lastUsed, 10_000))
-      assert.ok(near(found[1]?.lastUsed, 60_000))
+      assert.equal(found[0]?.lastUsed, appSubAt)
+      assert.equal(found[1]?.lastUsed, wtAt)
 
       const symlinkSub = join(homeArea, 'app-link')
       symlinkSync(join(appRepo, 'packages', 'web'), symlinkSub)
       const nonGitSibling = join(devFolder, 'notes', 'nested')
       mkdirSync(nonGitSibling, { recursive: true })
-      session(recentSessions, 'symlink-sub', header(symlinkSub), 2_000)
+      const symlinkSubAt = session(recentSessions, 'symlink-sub', header(symlinkSub), 2_000)
       session(recentSessions, 'non-git-sibling', header(nonGitSibling), 1_000)
       const withSymlink = await findRecent(homeArea, recentSessions, recentAuthority)
       assert.deepEqual(
@@ -366,7 +381,7 @@ try {
           ['direct', directRepo],
         ]
       )
-      assert.ok(near(withSymlink[0]?.lastUsed, 2_000))
+      assert.equal(withSymlink[0]?.lastUsed, symlinkSubAt)
     }
   )
 

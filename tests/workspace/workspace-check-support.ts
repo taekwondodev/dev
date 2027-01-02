@@ -373,9 +373,15 @@ export const openHostRuntime = async (input: {
       host,
       runtime,
       close: async () => {
-        await dispose()
-        await Effect.runPromise(host.close)
-        await Effect.runPromise(Scope.close(scope, Exit.void))
+        try {
+          await dispose()
+        } finally {
+          try {
+            await Effect.runPromise(host.close)
+          } finally {
+            await Effect.runPromise(Scope.close(scope, Exit.void))
+          }
+        }
       },
     }
   } catch (cause) {
