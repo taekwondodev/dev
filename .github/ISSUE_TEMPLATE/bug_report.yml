@@ -19,6 +19,7 @@ body:
         - Work controller (background commands, delegated agents, usage, delivery)
         - Workspace authority (concurrent Git checkouts, worktree isolation, release)
         - URL reader (retrieval, extraction, snapshots, in-process Chrome rendering)
+        - Interactive review (lavagna pane, Rex theme, review/spec/view/bench modes)
         - Visual UI (header, footer HUD, live work widget, transcript renderers)
         - Background compaction or usage profiling
         - Policy, lints, or repository governance
@@ -31,7 +32,7 @@ body:
       label: Primary impact
       options:
         - Human time / blocked workflow
-        - Critical-path speed (cold startup, prompt-cache/compaction, tool friction, Git/worktree, teca sandbox parity)
+        - Critical-path speed (cold startup, prompt-cache/compaction, tool friction, Git/worktree, teca parity, lavagna review)
         - Cooperative integrity or data safety
         - Model or user-facing text clarity
         - Other
