@@ -63,8 +63,8 @@ export const makeWorkspaceHost = Effect.fnUntraced(function* (
   const nativeWrites = makeNativeWrites({
     runPromise: state.runPromise,
     onError: message => notify(state.currentContext, message, 'error'),
-    onWriteComplete: path => {
-      options.sandbox?.recordDirtyPath(state.activeAttachment.binding.cwd, path)
+    onWriteComplete: (path, checkout) => {
+      options.sandbox?.recordDirtyPath(checkout ?? state.activeAttachment.binding.checkout, path)
     },
   })
   const pendingShells = makePendingShellQueue(state)
@@ -296,8 +296,9 @@ export const makeUnboundHost = (options: UnboundHostOptions = {}): UnboundHost =
     onError: message => {
       if (currentContext?.hasUI) currentContext.ui.notify(message, 'error')
     },
-    onWriteComplete: path => {
-      if (unboundRoot !== undefined) options.sandbox?.recordDirtyPath(unboundRoot, path)
+    onWriteComplete: (path, checkout) => {
+      const root = checkout ?? unboundRoot
+      if (root !== undefined) options.sandbox?.recordDirtyPath(root, path)
     },
   })
   const validate = Effect.suspend(() =>

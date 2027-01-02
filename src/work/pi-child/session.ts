@@ -516,8 +516,8 @@ export const acquireSession = Effect.fn('acquireSession')(function* (
   const nativeWrites = makeNativeWrites({
     runPromise: Effect.runPromise,
     onError: message => logs?.writeStderr(`${message}\n`),
-    onWriteComplete: path => {
-      effectiveSandbox?.recordDirtyPath(attachTarget, path)
+    onWriteComplete: (path, checkout) => {
+      effectiveSandbox?.recordDirtyPath(checkout ?? attachTarget, path)
     },
   })
   const resolveModelRuntime = () => {

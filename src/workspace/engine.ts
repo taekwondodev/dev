@@ -30,11 +30,9 @@ export class EngineAttachment implements AttachmentHandle {
 
   get binding(): WorkspaceBinding {
     const { pending } = this.state
-    return toBinding(
-      pending !== undefined && this.targetOperationId === pending.handoff.operationId
-        ? pending.targetBinding
-        : this.state.binding
-    )
+    return pending !== undefined && this.targetOperationId === pending.handoff.operationId
+      ? toBinding(pending.targetBinding, pending.handoff.target.checkout)
+      : toBinding(this.state.binding, this.state.checkout)
   }
   assertOpen(): void {
     if (this.closed) throw attachmentClosed()

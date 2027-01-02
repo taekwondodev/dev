@@ -26,7 +26,6 @@ import {
   type ScopedContinuation,
   type WorkspaceAttachment,
   type WorkspaceAuthorization,
-  type WorkspaceBinding,
   type WorkspaceExecution,
   type WorkspaceGrant,
   type WorkspaceHandoff,
@@ -305,7 +304,6 @@ export const makeHostAdmission = Effect.fnUntraced(function* (
   deps: HostAdmissionDeps
 ): Effect.fn.Return<HostAdmission> {
   const pausedQuestion = yield* Semaphore.make(1)
-  const checkoutRoots = new Map<string, string>()
   const readerWarnings = new Map<string, string>()
   let writerWarned = false
   let cachedRead:
@@ -325,15 +323,6 @@ export const makeHostAdmission = Effect.fnUntraced(function* (
         readonly grant: WorkspaceGrant
       }
     | undefined
-
-  const resolveCheckoutRoot = Effect.fnUntraced(function* (binding: WorkspaceBinding) {
-    const key = `${binding.workspaceId}\0${binding.cwd}`
-    const cached = checkoutRoots.get(key)
-    if (cached !== undefined) return cached
-    const resolved = yield* state.repositoryRoot.resolve(binding.cwd)
-    if (resolved !== undefined) checkoutRoots.set(key, resolved)
-    return resolved
-  })
 
   const answerPausedTask = Effect.fnUntraced(function* (
     attachment: WorkspaceAttachment,
@@ -538,8 +527,7 @@ export const makeHostAdmission = Effect.fnUntraced(function* (
     function* (event: HostToolCallEvent, context: ExtensionContext) {
       const attachment = state.activeAttachment
       const { binding } = attachment
-      const checkout = yield* resolveCheckoutRoot(binding)
-      if (checkout === undefined) return yield* hostFailure('Cannot identify the current checkout')
+      const { checkout } = binding
       const scope = {
         checkout,
         authorityRoot: state.authority.root,

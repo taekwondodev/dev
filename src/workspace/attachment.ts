@@ -139,7 +139,7 @@ export const attachConversation = async (
     MOMENTARY_HOLD_WAIT_MS
   )
   try {
-    const { repoId, binding } = authority.withHandles(() => {
+    const { repoId, binding, checkout } = authority.withHandles(() => {
       let previous = findBinding(authority, normalized.key)
       const pendingOperationId = previous?.binding.pendingOperationId
       if (previous !== undefined && pendingOperationId !== undefined) {
@@ -192,7 +192,7 @@ export const attachConversation = async (
             putBinding(db, nextBinding, selected.repo)
           })
         )
-        return { repoId: selected.repo, binding: nextBinding }
+        return { repoId: selected.repo, binding: nextBinding, checkout: selected.workspace.path }
       }
       if (previous === undefined) {
         const git = canonicalGitWorkspace(input.cwd)
@@ -211,7 +211,7 @@ export const attachConversation = async (
         inDb(authority, nextRepoId, db =>
           transaction(db, () => putBinding(db, nextBinding, nextRepoId))
         )
-        return { repoId: nextRepoId, binding: nextBinding }
+        return { repoId: nextRepoId, binding: nextBinding, checkout: workspace.path }
       }
       const nextRepoId = previous.repo
       const nextBinding = previous.binding
@@ -229,12 +229,13 @@ export const attachConversation = async (
       inDb(authority, nextRepoId, db => assertNoUnresolvedRelease(db, workspace.id))
       if (lstatIfExists(nextBinding.cwd)?.isDirectory() !== true)
         requireReview(`The working directory is gone and will not be recreated: ${nextBinding.cwd}`)
-      return { repoId: nextRepoId, binding: nextBinding }
+      return { repoId: nextRepoId, binding: nextBinding, checkout: workspace.path }
     })
     const state: ConversationState = {
       key: normalized.key,
       conversation: normalized.conversation,
       binding,
+      checkout,
       repositoryId: repoId,
       leases: new Map(),
       leaseAttachments: new Map(),

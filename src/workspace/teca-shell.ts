@@ -296,6 +296,7 @@ export const makeTecaBashOperations = (
         {
           argv: ['/bin/bash', '-c', command],
           cwd,
+          ...(options?.workspace === undefined ? {} : { workspace: options.workspace }),
           ...(cleanEnv === undefined ? {} : { env: cleanEnv }),
           ...(timeoutMs === undefined ? {} : { timeoutMs }),
         },
@@ -438,7 +439,7 @@ export const makeTecaWorkspaceShell = (
           active.add(controller)
           settledExecs.add(settled)
           handedOff = true
-          return { report, settled }
+          return { report, settled, checkout: grant.checkout }
         }).pipe(
           Effect.ensuring(
             Effect.sync(() => {
@@ -449,7 +450,7 @@ export const makeTecaWorkspaceShell = (
             })
           )
         )
-        const { report, settled } = started
+        const { report, settled, checkout } = started
         return yield* Effect.gen(function* () {
           let activeRequestId: number | undefined
           const quiet = quietObserver?.track({
@@ -484,6 +485,7 @@ export const makeTecaWorkspaceShell = (
                 {
                   argv: ['/bin/bash', '-c', command],
                   cwd,
+                  workspace: checkout,
                   ...(cleanEnv === undefined ? {} : { env: cleanEnv }),
                   ...(timeoutMs === undefined ? {} : { timeoutMs }),
                 },

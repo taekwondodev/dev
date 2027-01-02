@@ -337,7 +337,7 @@ const run = Effect.fnUntraced(function* (
         ).pipe(
           Effect.map(({ makeTecaSession }) => {
             const session = makeTecaSession({
-              workspace: effectiveCwd,
+              workspace: attached?.binding.checkout ?? effectiveCwd,
               onPrewarmFailure: error => {
                 reportPrewarmFailure(error.message)
               },

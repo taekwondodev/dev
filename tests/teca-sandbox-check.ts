@@ -15,6 +15,7 @@ import { execFileSync } from 'node:child_process'
 import { createServer, type Socket } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import * as Effect from 'effect/Effect'
 import * as Exit from 'effect/Exit'
 import * as NodeFileSystem from '@effect/platform-node/NodeFileSystem'
@@ -74,6 +75,7 @@ import { LeadWorkInputSchema, workResultOutputSchema } from '../src/work/tool-sc
 import { makePendingShellQueue, makeShellAuthorizer } from '../src/workspace/host/admission.ts'
 import { makeHostRuntime } from '../src/workspace/host/runtime.ts'
 import { makeNativeWrites } from '../src/workspace/native-write.ts'
+import { classifyWriteDestination } from '../src/workspace/paths.ts'
 import {
   WorkspaceError,
   type WorkspaceAttachment,
@@ -1878,10 +1880,10 @@ const checkSevenSurgicalFixes = async (dir: string): Promise<void> => {
   let closedPrev = 0
   const identity = { sessionId: 's-1', sessionFile: join(dir, 's-1.jsonl') }
   const prevAttachment = {
-    binding: { cwd: prevCwd, conversation: identity },
+    binding: { cwd: prevCwd, checkout: prevCwd, conversation: identity },
   } as unknown as WorkspaceAttachment
   const nextAttachment = {
-    binding: { cwd: nextCwd, conversation: identity },
+    binding: { cwd: nextCwd, checkout: nextCwd, conversation: identity },
   } as unknown as WorkspaceAttachment
   const fakeHostState = {
     dataHome: dir,
@@ -3646,10 +3648,10 @@ const checkExpandedScope498 = async (dir: string): Promise<void> => {
     const ac11Calls: string[] = []
     const ac11Identity = { sessionId: 'ac11', sessionFile: join(root, 'ac11.jsonl') }
     const ac11SubAttachment = {
-      binding: { cwd: subAc11, conversation: ac11Identity },
+      binding: { cwd: subAc11, checkout: primaryAc11, conversation: ac11Identity },
     } as unknown as WorkspaceAttachment
     const ac11OtherAttachment = {
-      binding: { cwd: otherAc11, conversation: ac11Identity },
+      binding: { cwd: otherAc11, checkout: otherAc11, conversation: ac11Identity },
     } as unknown as WorkspaceAttachment
     const ac11Runtime = makeHostRuntime(
       {
@@ -3695,6 +3697,281 @@ const checkExpandedScope498 = async (dir: string): Promise<void> => {
     })
     await prepareTecaExec(ac11LinkSession, subAc11, undefined)
     assert.deepEqual(ac11LinkCalls, [])
+
+    const ac13AuthRoot = join(root, 'ac13-auth')
+    const ac13Repo = join(root, 'ac13-repo')
+    const ac13Sub = join(ac13Repo, 'packages', 'app')
+    const ac13DataHome = join(root, 'ac13-data')
+    mkdirSync(ac13Sub, { recursive: true })
+    mkdirSync(ac13DataHome, { recursive: true })
+    execFileSync('git', ['init', '-q', ac13Repo])
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: ac13Repo })
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: ac13Repo })
+    writeFileSync(join(ac13Repo, 'README.md'), 'ac13\n')
+    execFileSync('git', ['add', '.'], { cwd: ac13Repo })
+    execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: ac13Repo })
+    const ac13Lifecycle = await openLifecycle({ root: ac13AuthRoot })
+    try {
+      const ac13SessionFile = join(ac13DataHome, 'ac13.jsonl')
+      writeFileSync(ac13SessionFile, '')
+      const ac13Attachment = await ac13Lifecycle.attach({
+        conversation: {
+          sessionId: 'ac13-session',
+          sessionFile: ac13SessionFile,
+          dataHome: ac13DataHome,
+        },
+        cwd: ac13Sub,
+      })
+      const realAc13Repo = realpathSync.native(ac13Repo)
+      const realAc13Sub = realpathSync.native(ac13Sub)
+      assert.equal(ac13Attachment.binding.checkout, realAc13Repo)
+      assert.equal(ac13Attachment.binding.cwd, realAc13Sub)
+      const isolated = await ac13Attachment.isolate()
+      assert.equal(isolated.kind, 'handoff')
+      assert.equal(isolated.handoff.from.checkout, realAc13Repo)
+      await ac13Attachment.handoff(isolated.handoff, async () => 'confirmed')
+      assert.equal(ac13Attachment.binding.checkout, isolated.handoff.target.checkout)
+      assert.notEqual(ac13Attachment.binding.checkout, realAc13Repo)
+      await ac13Attachment.close()
+      const ac13Resumed = await ac13Lifecycle.attach({
+        conversation: {
+          sessionId: 'ac13-session',
+          sessionFile: ac13SessionFile,
+          dataHome: ac13DataHome,
+        },
+        cwd: ac13Sub,
+      })
+      assert.equal(ac13Resumed.binding.checkout, isolated.handoff.target.checkout)
+      await ac13Resumed.close()
+      const ac13Db = new DatabaseSync(join(ac13AuthRoot, 'authority.sqlite'), { readOnly: true })
+      try {
+        const bindingPayloads = ac13Db.prepare('SELECT payload FROM bindings').all() as {
+          readonly payload: string
+        }[]
+        assert.ok(bindingPayloads.length > 0)
+        for (const row of bindingPayloads) {
+          const parsed = JSON.parse(row.payload) as Record<string, unknown>
+          assert.equal('checkout' in parsed, false)
+        }
+      } finally {
+        ac13Db.close()
+      }
+    } finally {
+      await ac13Lifecycle.close()
+    }
+
+    const ac14Primary = join(root, 'ac14-primary')
+    const ac14Sibling = join(root, 'ac14-sibling')
+    const ac14SubA = join(ac14Sibling, 'pkg-a')
+    const ac14SubB = join(ac14Sibling, 'pkg-b')
+    const ac14Other = join(root, 'ac14-other')
+    mkdirSync(ac14Primary, { recursive: true })
+    mkdirSync(ac14SubA, { recursive: true })
+    mkdirSync(ac14SubB, { recursive: true })
+    mkdirSync(ac14Other, { recursive: true })
+    const ac14SessionFile = join(root, 'ac14.jsonl')
+    writeFileSync(ac14SessionFile, '')
+    const ac14Identity = { sessionId: 'ac14', sessionFile: ac14SessionFile }
+    const ac14Events: string[] = []
+    const ac14AttA = {
+      binding: { cwd: ac14SubA, checkout: ac14Sibling, conversation: ac14Identity },
+    } as unknown as WorkspaceAttachment
+    const ac14AttB = {
+      binding: { cwd: ac14SubB, checkout: ac14Sibling, conversation: ac14Identity },
+    } as unknown as WorkspaceAttachment
+    const ac14AttOther = {
+      binding: { cwd: ac14Other, checkout: ac14Other, conversation: ac14Identity },
+    } as unknown as WorkspaceAttachment
+    const ac14State = {
+      dataHome: root,
+      authority: {
+        attach: () => Effect.succeed(ac14AttA),
+      },
+      activeAttachment: ac14AttOther,
+      activeConversation: { sessionId: 'ac14-initial', sessionFile: join(root, 'ac14-init.jsonl') },
+      activeManager: undefined,
+      runtime: undefined,
+      replacement: undefined,
+      hold: undefined,
+      pending: undefined,
+      pendingReopen: undefined,
+      openSessionManager: () =>
+        ({
+          getSessionId: () => ac14Identity.sessionId,
+          getSessionFile: () => ac14SessionFile,
+          getCwd: () => ac14SubA,
+          getEntries: () => [],
+        }) as never,
+      sandbox: {
+        primaryWorkspace: realpathSync.native(ac14Primary),
+        attachWorktree: async (ws: string) => {
+          ac14Events.push(`attach:${ws}`)
+          return { workspace: ws, guestPath: ws, isPrimary: false, durationMs: 0 }
+        },
+        invalidateDirtyPaths: (ws?: string) => {
+          ac14Events.push(`invalidate:${ws ?? ''}`)
+        },
+        detachWorktree: async (ws: string) => {
+          ac14Events.push(`detach:${ws}`)
+          return { workspace: ws, detached: true }
+        },
+      },
+      closeAttachmentOnce: () => Effect.void,
+      blockForReplacement: () => undefined,
+      settleReplacement: () => undefined,
+      runDeferred: () => undefined,
+    }
+    const ac14Runtime = makeHostRuntime(ac14State as never, {
+      settleNativeWrites: Effect.void,
+      stopShell: Effect.void,
+      settleAllPendingShells: Effect.void,
+    })
+    await Effect.runPromise(
+      ac14Runtime.prepareRuntime({
+        sessionManager: {
+          getSessionId: () => ac14Identity.sessionId,
+          getSessionFile: () => ac14SessionFile,
+          getCwd: () => ac14SubA,
+          getEntries: () => [],
+        } as never,
+        cwd: ac14SubA,
+      })
+    )
+    assert.deepEqual(ac14Events, [`attach:${ac14Sibling}`])
+    ac14Events.length = 0
+    ac14State.activeAttachment = ac14AttA
+    await Effect.runPromise(ac14Runtime.commitRuntime(ac14AttB))
+    assert.deepEqual(ac14Events, [])
+    await Effect.runPromise(ac14Runtime.commitRuntime(ac14AttOther))
+    assert.deepEqual(ac14Events, [`invalidate:${ac14Sibling}`, `detach:${ac14Sibling}`])
+
+    const ac15Auth = join(root, 'ac15-auth')
+    const ac15Repo = realpathSync.native(ac13Repo)
+    const ac15Sub = join(ac15Repo, 'packages', 'app')
+    const ac15Foreign = join(root, 'ac15-foreign')
+    mkdirSync(ac15Foreign, { recursive: true })
+    execFileSync('git', ['init', '-q', ac15Foreign])
+    const realAc15Foreign = realpathSync.native(ac15Foreign)
+    const ac15SockPath = join(root, 'ac15-teca.sock')
+    const ac15Server = await startMockTecaServer(ac15SockPath, {
+      binary: true,
+      capabilities: ['dirty-paths-safe/1'],
+    })
+    const ac15Session = makeTecaSession({
+      workspace: ac15Repo,
+      resolveBin: () => '/usr/bin/true',
+      runUp: async () => ({
+        session: 'ac15',
+        socketPath: ac15SockPath,
+        workspace: ac15Repo,
+        guestWorkspace: ac15Repo,
+        image: 'golden',
+        memoryGB: 4,
+        cpuCount: 4,
+        pid: 123,
+        outcome: 'reused',
+        idleTimeoutSeconds: 300,
+        boundWorktrees: 1,
+      }),
+    })
+    try {
+      const ac15Grant: WorkspaceGrant = {
+        namespaceId: ac15Repo as WorkspaceGrant['namespaceId'],
+        repositoryId: ac15Repo as WorkspaceGrant['repositoryId'],
+        workspaceId: ac15Repo as WorkspaceGrant['workspaceId'],
+        useId: ac15Repo as WorkspaceGrant['useId'],
+        revision: 0,
+        cwd: ac15Sub,
+        checkout: ac15Repo,
+        access: 'write',
+        origin: 'pre-existing',
+      }
+      const ac15Shell = await Effect.runPromise(
+        makeTecaWorkspaceShell(
+          () =>
+            Effect.succeed({
+              attachment: {
+                reportExecution: () => Effect.succeed({}),
+              } as unknown as WorkspaceAttachment,
+              execution: {
+                sessionId: 'ac15',
+                taskKey: 'ac15',
+                attemptId: '1',
+                generation: '1',
+              },
+              scoped: { kind: 'ready', grant: ac15Grant },
+            }),
+          ac15Session
+        )
+      )
+      const ac15Completed: { readonly path: string; readonly checkout: string | undefined }[] = []
+      const ac15Writes = makeNativeWrites({
+        runPromise: Effect.runPromise,
+        onError: message => {
+          throw new Error(message)
+        },
+        onWriteComplete: (path, checkout) => {
+          ac15Completed.push({ path, checkout })
+          ac15Session.recordDirtyPath(checkout ?? ac15Repo, path)
+        },
+      })
+      const ac15Scope = { checkout: ac15Repo, authorityRoot: ac15Auth }
+      await ac15Shell.operations.exec('echo baseline', ac15Sub, {
+        onData: () => undefined,
+      })
+      const ac15Readme = join(ac15Repo, 'README.md')
+      const ac15SubFile = join(ac15Sub, 'index.ts')
+      const ac15Dest = classifyWriteDestination(ac15Scope, ac15Sub, ac15Readme)
+      const ac15SubDest = classifyWriteDestination(ac15Scope, ac15Sub, ac15SubFile)
+      await Effect.runPromise(
+        ac15Writes.admit({
+          toolCallId: 'ac15-1',
+          scope: ac15Scope,
+          destination: ac15Dest,
+          lifecycle: { kind: 'local', validate: Effect.void },
+        })
+      )
+      await ac15Writes.writeOperations.writeFile(ac15Readme, 'updated\n')
+      await Effect.runPromise(ac15Writes.finish('ac15-1'))
+      await Effect.runPromise(
+        ac15Writes.admit({
+          toolCallId: 'ac15-2',
+          scope: ac15Scope,
+          destination: ac15SubDest,
+          lifecycle: { kind: 'local', validate: Effect.void },
+        })
+      )
+      await ac15Writes.writeOperations.writeFile(ac15SubFile, 'export const a = 1\n')
+      await Effect.runPromise(ac15Writes.finish('ac15-2'))
+      await ac15Shell.operations.exec('echo after-writes', ac15Sub, {
+        onData: () => undefined,
+      })
+      const secondDirty = ac15Server.execParams[1]?.dirtyPaths as string[] | undefined
+      assert.deepEqual([...(secondDirty ?? [])].toSorted(), ['README.md', 'packages/app/index.ts'])
+      assert.equal(ac15Server.execParams[1]?.workspace, ac15Repo)
+
+      const ac15ForeignFile = join(realAc15Foreign, 'f.txt')
+      const ac15ForeignDest = classifyWriteDestination(ac15Scope, ac15Sub, ac15ForeignFile)
+      assert.equal(ac15ForeignDest.kind, 'foreign')
+      await Effect.runPromise(
+        ac15Writes.admit({
+          toolCallId: 'ac15-3',
+          scope: ac15Scope,
+          destination: ac15ForeignDest,
+          lifecycle: { kind: 'local', validate: Effect.void },
+        })
+      )
+      await ac15Writes.writeOperations.writeFile(ac15ForeignFile, 'foreign\n')
+      await Effect.runPromise(ac15Writes.finish('ac15-3'))
+      assert.deepEqual(ac15Completed, [
+        { path: ac15Readme, checkout: ac15Repo },
+        { path: ac15SubFile, checkout: ac15Repo },
+        { path: ac15ForeignFile, checkout: realAc15Foreign },
+      ])
+      await ac15Session.close()
+    } finally {
+      await ac15Server.close()
+    }
   } finally {
     await lifecycle.close()
   }

@@ -98,6 +98,7 @@ export const makeFixtureBinding = (input: {
     taskId: input.descriptor.taskId,
     workspaceId: input.descriptor.workspaceId,
     cwd: input.descriptor.path,
+    checkout: input.descriptor.path,
     revision: 0,
   } satisfies WorkspaceBinding)
 

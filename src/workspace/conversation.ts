@@ -65,6 +65,7 @@ export interface ConversationState {
   readonly key: string
   readonly conversation: BoundConversation
   binding: BindingRecord
+  checkout: string
   repositoryId: WorkspaceId
   readonly leases: Map<WorkspaceId, GrantLease>
   readonly leaseAttachments: Map<WorkspaceId, Set<WorkspaceId>>

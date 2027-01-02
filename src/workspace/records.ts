@@ -66,7 +66,11 @@ const ReservationSchema = Schema.Struct({
 
 export const BindingSchema = Schema.Struct({
   key: Schema.NonEmptyString,
-  ...WorkspaceBindingSchema.fields,
+  conversation: WorkspaceBindingSchema.fields.conversation,
+  taskId: WorkspaceBindingSchema.fields.taskId,
+  workspaceId: WorkspaceBindingSchema.fields.workspaceId,
+  cwd: WorkspaceBindingSchema.fields.cwd,
+  revision: WorkspaceBindingSchema.fields.revision,
   pendingOperationId: Schema.optional(WorkspaceId),
   superseded: Schema.optional(Schema.Boolean),
 })
@@ -912,11 +916,12 @@ export const validateWorkspacePathIdentity = (
   return actual
 }
 
-export const toBinding = (record: BindingRecord): WorkspaceBinding => ({
+export const toBinding = (record: BindingRecord, checkout: string): WorkspaceBinding => ({
   conversation: record.conversation,
   ...(record.taskId === undefined ? {} : { taskId: record.taskId }),
   workspaceId: record.workspaceId,
   cwd: record.cwd,
+  checkout,
   revision: record.revision,
 })
 

@@ -83,12 +83,13 @@ export const makeHostRuntime = (state: HostState, deps: HostRuntimeDeps): HostRu
       }))
     if (attachment !== state.activeAttachment) preparedAttachments.add(attachment)
     const effectiveCwd = attachment.binding.cwd
+    const { checkout } = attachment.binding
     const { sandbox } = state
     if (
       sandbox !== undefined &&
-      !isWithin(canonicalPath(sandbox.primaryWorkspace), canonicalPath(effectiveCwd))
+      !isWithin(canonicalPath(sandbox.primaryWorkspace), canonicalPath(checkout))
     )
-      void sandbox.attachWorktree(effectiveCwd).catch(() => undefined)
+      void sandbox.attachWorktree(checkout).catch(() => undefined)
     let reopened = manager
     if (
       resolve(effectiveCwd) !== resolve(cwd) ||
@@ -187,14 +188,15 @@ export const makeHostRuntime = (state: HostState, deps: HostRuntimeDeps): HostRu
     state.activeManager = state.runtime?.session.sessionManager
     if (previous !== attachment) {
       const { sandbox } = state
-      const previousCwd = previous.binding.cwd
+      const previousCheckout = previous.binding.checkout
+      const nextCheckout = attachment.binding.checkout
       if (
         sandbox !== undefined &&
-        canonicalPath(previousCwd) !== canonicalPath(attachment.binding.cwd) &&
-        !isWithin(canonicalPath(sandbox.primaryWorkspace), canonicalPath(previousCwd))
+        canonicalPath(previousCheckout) !== canonicalPath(nextCheckout) &&
+        !isWithin(canonicalPath(sandbox.primaryWorkspace), canonicalPath(previousCheckout))
       ) {
-        sandbox.invalidateDirtyPaths(previousCwd)
-        void sandbox.detachWorktree(previousCwd).catch(() => undefined)
+        sandbox.invalidateDirtyPaths(previousCheckout)
+        void sandbox.detachWorktree(previousCheckout).catch(() => undefined)
       }
       if (!continuing) yield* state.closeAttachmentOnce(previous)
     }

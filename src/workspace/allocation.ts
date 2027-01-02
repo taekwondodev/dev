@@ -396,7 +396,7 @@ const handoffToAllocatedWorktree = (
       const grant = toGrant(authority, source.repo, allocation.workspace, use, destination, 'write')
       const handoff: WorkspaceHandoff = {
         operationId: handoffOperation.id,
-        from: toBinding(state.binding),
+        from: toBinding(state.binding, state.checkout),
         target: grant,
         reason: message(allocation.plan),
         head: allocation.head,

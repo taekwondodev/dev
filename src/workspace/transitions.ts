@@ -99,7 +99,7 @@ export const selectWorkspace = (
     if (current !== undefined)
       return {
         operationId: newId(),
-        from: toBinding(state.binding),
+        from: toBinding(state.binding, state.checkout),
         target: current,
         reason: 'This conversation already uses the selected checkout.',
         ...(targetHead === undefined ? {} : { head: targetHead }),
@@ -164,7 +164,7 @@ export const selectWorkspace = (
   )
   const handoff: WorkspaceHandoff = {
     operationId,
-    from: toBinding(state.binding),
+    from: toBinding(state.binding, state.checkout),
     target: grant,
     reason: 'Using the selected checkout and its files. Nothing is copied',
     ...(targetHead === undefined ? {} : { head: targetHead }),
@@ -430,6 +430,7 @@ const finishConfirmed = (
     }
   }
   state.binding = confirmedBinding
+  state.checkout = pending.handoff.target.checkout
   state.repositoryId = pending.targetRepositoryId
   state.pending = undefined
   state.parked = false

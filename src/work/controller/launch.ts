@@ -762,6 +762,7 @@ export const makeJobLauncher = (ctx: ControllerContext, settlement: JobSettlemen
                     {
                       argv: ['/bin/bash', '-c', request.command],
                       cwd,
+                      ...(job.workspace === undefined ? {} : { workspace: job.workspace.checkout }),
                     },
                     {
                       onStdout: chunk => {

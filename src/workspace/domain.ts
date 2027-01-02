@@ -132,6 +132,7 @@ export const WorkspaceBindingSchema = Schema.Struct({
   taskId: Schema.optional(WorkspaceId),
   workspaceId: WorkspaceId,
   cwd: AbsolutePath,
+  checkout: AbsolutePath,
   revision: Revision,
 })
 export type WorkspaceBinding = typeof WorkspaceBindingSchema.Type

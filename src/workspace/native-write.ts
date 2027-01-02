@@ -60,7 +60,7 @@ const NO_FOLLOW_ACCESS = constants.O_RDWR | constants.O_NOFOLLOW | constants.O_N
 export const makeNativeWrites = (options: {
   readonly runPromise: <A, E>(effect: Effect.Effect<A, E>) => Promise<A>
   readonly onError: (message: string) => void
-  readonly onWriteComplete?: (path: string) => void
+  readonly onWriteComplete?: (path: string, checkout: string | undefined) => void
 }): NativeWrites => {
   const { runPromise, onError, onWriteComplete } = options
   const writes = new Map<string, NativeWrite>()
@@ -87,7 +87,7 @@ export const makeNativeWrites = (options: {
   const matchAndStart = Effect.fnUntraced(function* (
     path: string,
     role: 'destination' | 'parent'
-  ): Effect.fn.Return<void, NativeWriteRefused | WorkspaceError> {
+  ): Effect.fn.Return<readonly NativeWrite[], NativeWriteRefused | WorkspaceError> {
     const matched = [...writes.values()].filter(write =>
       role === 'destination'
         ? write.destination.operand === path
@@ -118,12 +118,13 @@ export const makeNativeWrites = (options: {
         yield* write.started
       }
     }
+    return matched
   })
 
   const operate = <A>(
     path: string,
     role: 'destination' | 'parent',
-    operation: () => Promise<A>
+    operation: (matched: readonly NativeWrite[]) => Promise<A>
   ): Promise<A> =>
     runPromise(
       Effect.suspend(() => {
@@ -136,7 +137,7 @@ export const makeNativeWrites = (options: {
         const done = Deferred.makeUnsafe<void>()
         inFlight.add(done)
         return matchAndStart(path, role).pipe(
-          Effect.andThen(Effect.promise(operation)),
+          Effect.flatMap(matched => Effect.promise(() => operation(matched))),
           Effect.ensuring(
             Effect.sync(() => {
               inFlight.delete(done)
@@ -148,7 +149,7 @@ export const makeNativeWrites = (options: {
     )
 
   const writeFileOperation = (path: string, content: string) =>
-    operate(path, 'destination', async () => {
+    operate(path, 'destination', async matched => {
       const handle = await open(path, NO_FOLLOW_WRITE)
       try {
         const info = await handle.stat()
@@ -158,7 +159,11 @@ export const makeNativeWrites = (options: {
           })
         await handle.truncate(0)
         await handle.writeFile(content, { encoding: 'utf-8' })
-        onWriteComplete?.(path)
+        for (const write of matched) {
+          const checkout =
+            write.destination.kind === 'foreign' ? write.destination.checkout : write.scope.checkout
+          onWriteComplete?.(path, checkout)
+        }
       } finally {
         try {
           await handle.close()
