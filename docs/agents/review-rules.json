@@ -7,11 +7,13 @@
     "node tests/teca-sandbox-check.ts",
     "node tests/lavagna-check.ts",
     "node tests/lavagna-theme-check.ts",
-    "node tests/lavagna-extension-check.ts"
+    "node tests/lavagna-extension-check.ts",
+    "node tests/ui/hush-check.ts"
   ],
   "critical_paths": [
     "src/launcher.mjs",
     "src/core/dist-bundle.ts",
+    "src/core/git-env.ts",
     "src/core/lock-file.ts",
     "src/core/teca-client.ts",
     "src/core/teca-client/**",
@@ -32,8 +34,13 @@
     "src/web/session-renderer.ts",
     "src/web/browser/proxy.ts",
     "src/lavagna/extension.ts",
-    "src/lavagna/server.ts",
+    "src/lavagna/git.ts",
+    "src/lavagna/load.ts",
     "src/lavagna/rex-pane.ts",
+    "src/lavagna/server.ts",
+    "src/lavagna/visual.ts",
+    "src/lavagna/assets/workbench.js",
+    "src/ui/hush/**",
     "scripts/build-pi.ts",
     "scripts/code-policy.ts"
   ]

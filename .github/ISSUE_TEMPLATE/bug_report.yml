@@ -32,7 +32,7 @@ body:
       label: Primary impact
       options:
         - Human time / blocked workflow
-        - Critical-path speed (cold startup, prompt-cache/compaction, tool friction, Git/worktree, teca parity, lavagna review)
+        - Critical-path speed (cold startup, prompt-cache/compaction, tool friction, Git/worktree, teca parity, lavagna/Hush UI)
         - Cooperative integrity or data safety
         - Model or user-facing text clarity
         - Other
