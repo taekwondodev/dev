@@ -38,6 +38,7 @@
 
   --danger: var(--rex-red, #f7768e);
   --danger-soft: #2f1d23;
+  --on-danger: #171208;
 
   --add-bg: #1a2820;
   --add-gutter: #203326;
@@ -1782,11 +1783,11 @@ kbd {
   background: var(--warn-soft);
   border-bottom: 1px solid var(--warn-line);
 }
-.diagram-svg { display: block; max-width: none; height: auto; font-family: var(--sans); }
-.dg-neutral { --tone: var(--line-strong); --tone-soft: var(--surface); --tone-text: var(--ink); --tone-width: 1.2; }
-.dg-change { --tone: var(--accent); --tone-soft: var(--accent-soft); --tone-text: var(--ink); --tone-width: 1.4; }
-.dg-risk { --tone: var(--warn-line); --tone-soft: var(--warn-soft); --tone-text: var(--warn); --tone-width: 1.4; }
-.dg-problem { --tone: var(--warn-line); --tone-soft: var(--warn-soft); --tone-text: var(--warn); --tone-width: 2.4; }
+.diagram-svg { display: block; max-width: 100%; height: auto; font-family: var(--sans); }
+.dg-neutral { --tone: var(--line-strong); --tone-soft: var(--surface-2); --tone-text: var(--ink); --tone-width: 1.2; }
+.dg-change { --tone: var(--accent); --tone-soft: var(--accent-soft); --tone-text: var(--ink); --tone-width: 1.5; }
+.dg-risk { --tone: var(--warn); --tone-soft: var(--warn-soft); --tone-text: var(--warn); --tone-width: 1.5; }
+.dg-problem { --tone: var(--danger); --tone-soft: var(--danger-soft); --tone-text: var(--danger); --tone-width: 1.8; }
 .dg-box { fill: var(--tone-soft); stroke: var(--tone); stroke-width: var(--tone-width); }
 .dg-neutral .dg-box { stroke: var(--line-strong); }
 .dg-life { stroke: var(--line-strong); stroke-dasharray: 4 4; }
@@ -1801,9 +1802,11 @@ kbd {
 .dg-badge-text { fill: var(--surface); }
 .dg-change .dg-badge { fill: var(--accent); }
 .dg-change .dg-badge-text { fill: var(--on-accent); }
-.dg-risk .dg-badge, .dg-problem .dg-badge { fill: var(--warn-fill); }
-.dg-risk .dg-badge-text, .dg-problem .dg-badge-text { fill: var(--on-warn); }
-.dg-swatch { stroke: var(--tone); stroke-width: 3; }
+.dg-risk .dg-badge { fill: var(--warn-fill); }
+.dg-risk .dg-badge-text { fill: var(--on-warn); }
+.dg-problem .dg-badge { fill: var(--danger); }
+.dg-problem .dg-badge-text { fill: var(--on-danger); }
+.dg-swatch-box { rx: 3; }
 .dg-legend { fill: var(--muted); }
 
 /* Benchmarks */

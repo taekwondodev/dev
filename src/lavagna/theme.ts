@@ -49,6 +49,7 @@ export type LavagnaTokenName =
   | '--on-warn'
   | '--danger'
   | '--danger-soft'
+  | '--on-danger'
   | '--add-bg'
   | '--add-gutter'
   | '--add-ink'
@@ -255,6 +256,7 @@ export function deriveLavagnaTokens(theme: RexTheme): LavagnaTokens {
 
   const dangerSoft = mixLinear(surface, red, isDark ? 0.14 : 0.1)
   const danger = ensureContrast(red, [bg, surface, surface2, dangerSoft], 4.5, extremeInk)
+  const onDanger = pickOnColor(danger, isDark ? bg : '#171717', '#ffffff')
 
   const addBg = mixLinear(surface, green, isDark ? 0.11 : 0.1)
   const addGutter = mixLinear(surface, green, isDark ? 0.18 : 0.17)
@@ -302,6 +304,7 @@ export function deriveLavagnaTokens(theme: RexTheme): LavagnaTokens {
     '--on-warn': onWarn,
     '--danger': danger,
     '--danger-soft': dangerSoft,
+    '--on-danger': onDanger,
     '--add-bg': addBg,
     '--add-gutter': addGutter,
     '--add-ink': addInk,
