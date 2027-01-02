@@ -16,7 +16,9 @@ export const TECA_RELEASE_SUMS = 'SHA256SUMS.txt'
 
 const SHA256_HEX = /^[0-9a-f]{64}$/i
 const SAFE_TAG = /^[A-Za-z0-9._-]+$/
-const EXPECTED_ENTRIES = ['sandboxd', 'teca'] as const
+const LEGACY_EXPECTED_ENTRIES = ['sandboxd', 'teca'] as const
+const EXPECTED_ENTRIES = ['sandboxd', 'teca', 'teca-git-shim'] as const
+const GIT_SHIM_ENTRY = 'teca-git-shim'
 const VIRTUALIZATION_ENTITLEMENT = 'com.apple.security.virtualization'
 
 export class TecaReleaseError extends Schema.TaggedError<
@@ -56,15 +58,20 @@ export const parseSha256Sum = (sumsContent: string, assetName: string): string |
   return undefined
 }
 
-export const validateArchiveEntries = (tarListOutput: string): boolean => {
-  const entries = tarListOutput
+const matchesEntries = (entries: readonly string[], expected: readonly string[]): boolean =>
+  entries.length === expected.length && entries.every((entry, index) => entry === expected[index])
+
+const parseArchiveEntries = (tarListOutput: string): string[] =>
+  tarListOutput
     .split(/\r?\n/)
     .map(line => line.trim())
     .filter(line => line !== '')
     .toSorted()
+
+export const validateArchiveEntries = (tarListOutput: string): boolean => {
+  const entries = parseArchiveEntries(tarListOutput)
   return (
-    entries.length === EXPECTED_ENTRIES.length &&
-    entries.every((entry, index) => entry === EXPECTED_ENTRIES[index])
+    matchesEntries(entries, EXPECTED_ENTRIES) || matchesEntries(entries, LEGACY_EXPECTED_ENTRIES)
   )
 }
 
@@ -215,6 +222,7 @@ export const syncManagedTeca = Effect.fnUntraced(function* (options?: {
           `Unexpected files in ${TECA_RELEASE_ASSET}: ${listing.stdout.trim()}`
         )
       }
+      const hasGitShim = parseArchiveEntries(listing.stdout).includes(GIT_SHIM_ENTRY)
 
       const extractDir = join(tmpDir, 'extract')
       yield* fs
@@ -227,11 +235,15 @@ export const syncManagedTeca = Effect.fnUntraced(function* (options?: {
 
       const extractedTeca = join(extractDir, 'teca')
       const extractedSandboxd = join(extractDir, 'sandboxd')
+      const extractedGitShim = hasGitShim ? join(extractDir, GIT_SHIM_ENTRY) : undefined
       if (!isRegularNonSymlinkFile(extractedTeca)) {
         return yield* failRelease('Extracted teca binary is not a regular file')
       }
       if (!isRegularNonSymlinkFile(extractedSandboxd)) {
         return yield* failRelease('Extracted sandboxd binary is not a regular file')
+      }
+      if (extractedGitShim !== undefined && !isRegularNonSymlinkFile(extractedGitShim)) {
+        return yield* failRelease('Extracted teca-git-shim binary is not a regular file')
       }
 
       yield* fs
@@ -240,6 +252,13 @@ export const syncManagedTeca = Effect.fnUntraced(function* (options?: {
       yield* fs
         .chmod(extractedSandboxd, 0o755)
         .pipe(Effect.mapError(cause => failRelease('Cannot mark sandboxd executable', cause)))
+      if (extractedGitShim !== undefined) {
+        yield* fs
+          .chmod(extractedGitShim, 0o755)
+          .pipe(
+            Effect.mapError(cause => failRelease('Cannot mark teca-git-shim executable', cause))
+          )
+      }
 
       yield* runCommand('codesign', ['--verify', '--strict', extractedTeca], {
         cwd: tmpDir,
@@ -253,6 +272,16 @@ export const syncManagedTeca = Effect.fnUntraced(function* (options?: {
       }).pipe(
         Effect.mapError(cause => failRelease('sandboxd code signature verification failed', cause))
       )
+      if (extractedGitShim !== undefined) {
+        yield* runCommand('codesign', ['--verify', '--strict', extractedGitShim], {
+          cwd: tmpDir,
+          timeout: Duration.seconds(10),
+        }).pipe(
+          Effect.mapError(cause =>
+            failRelease('teca-git-shim code signature verification failed', cause)
+          )
+        )
+      }
 
       const entitlements = yield* runCommand(
         'codesign',
@@ -274,12 +303,16 @@ export const syncManagedTeca = Effect.fnUntraced(function* (options?: {
 
       const stagedSandboxd = join(binDir, '.sandboxd.new')
       const stagedTeca = join(binDir, '.teca.new')
+      const stagedGitShim = hasGitShim ? join(binDir, '.teca-git-shim.new') : undefined
       const stagedVersion = join(binDir, '.teca.version.new')
       yield* Effect.addFinalizer(() =>
         Effect.all(
           [
             fs.remove(stagedSandboxd, { force: true }).pipe(Effect.ignore),
             fs.remove(stagedTeca, { force: true }).pipe(Effect.ignore),
+            ...(stagedGitShim === undefined
+              ? []
+              : [fs.remove(stagedGitShim, { force: true }).pipe(Effect.ignore)]),
             fs.remove(stagedVersion, { force: true }).pipe(Effect.ignore),
           ],
           { concurrency: 'unbounded' }
@@ -298,6 +331,16 @@ export const syncManagedTeca = Effect.fnUntraced(function* (options?: {
       yield* fs
         .chmod(stagedTeca, 0o755)
         .pipe(Effect.mapError(cause => failRelease('Cannot chmod staged teca binary', cause)))
+      if (extractedGitShim !== undefined && stagedGitShim !== undefined) {
+        yield* fs
+          .copyFile(extractedGitShim, stagedGitShim)
+          .pipe(Effect.mapError(cause => failRelease('Cannot stage teca-git-shim binary', cause)))
+        yield* fs
+          .chmod(stagedGitShim, 0o755)
+          .pipe(
+            Effect.mapError(cause => failRelease('Cannot chmod staged teca-git-shim binary', cause))
+          )
+      }
       yield* fs
         .writeFileString(stagedVersion, `${latestTag}\n`)
         .pipe(Effect.mapError(cause => failRelease('Cannot stage teca.version', cause)))
@@ -308,6 +351,12 @@ export const syncManagedTeca = Effect.fnUntraced(function* (options?: {
       yield* fs
         .rename(stagedTeca, tecaBin)
         .pipe(Effect.mapError(cause => failRelease('Cannot install teca binary', cause)))
+      if (stagedGitShim !== undefined) {
+        const gitShimBin = join(binDir, GIT_SHIM_ENTRY)
+        yield* fs
+          .rename(stagedGitShim, gitShimBin)
+          .pipe(Effect.mapError(cause => failRelease('Cannot install teca-git-shim binary', cause)))
+      }
       yield* fs
         .rename(stagedVersion, versionFile)
         .pipe(Effect.mapError(cause => failRelease('Cannot write teca.version', cause)))

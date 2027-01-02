@@ -100,7 +100,7 @@ const CANNOT_INSPECT_SESSION = 'Cannot inspect that conversation before switchin
 const NON_GIT_SWITCH_REFUSAL =
   'Quit and reopen dev inside that repository to resume a Git-repository conversation.'
 export const TECA_SANDBOX_GUIDANCE =
-  'Shell commands (bash, work processes) run in an air-gapped macOS VM (teca) with read-only .git and no network egress. Use read_url for public web pages, docs, or APIs; use read/edit/write for host-only paths (such as task artifacts). Pass host: true to bash only for git writes, gh, or host-network commands (prompts user approval).'
+  'Shell commands (bash, work processes) run in an air-gapped macOS VM (teca) with no network egress. Local git (add, commit, checkout, branch, stash, rebase, reset) and configured-remote fetch/pull run directly in bash without host: true. Use read_url for public web pages/APIs and read/edit/write for host-only paths (task artifacts). Pass host: true only for git push/config/hooks/signing/interactive rebase -i, gh, or host-network commands (prompts user approval).'
 export const BROAD_ROOT_NON_GIT_GUIDANCE =
   'This conversation started outside a Git repository in a broad directory where bash and work processes are disabled. You can read files anywhere, edit non-Git files, read web pages, and start read-only delegated agents. Write and edit calls cannot modify files inside a Git repository; ask the user to open dev inside that repository when they want to change a repository, or to run !<cmd> on the host / reopen dev inside a project directory for shell commands.'
 export const TECA_IOS_SIMULATOR_GUIDANCE =

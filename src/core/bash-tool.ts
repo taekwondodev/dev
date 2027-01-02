@@ -19,7 +19,7 @@ export const TECA_HINT_ENTRY = 'dev/teca-hint'
 export const USER_BASH_DONE_EVENT = 'dev/user-bash-done'
 
 const HOST_PARAMETER_DESCRIPTION =
-  'Run on the host with user approval (only for git writes, gh, or host-network commands).'
+  'Run on host with user approval (only for git push/config/hooks/signing/rebase -i, gh, or host-network commands; never for local git or fetch/pull on configured remotes).'
 
 export interface BashSandboxHint {
   readonly kind: BashSandboxHintKind

@@ -33,6 +33,10 @@ export interface TecaSandboxHint {
   readonly modelText: string
 }
 
+export const GIT_HOST_ONLY_HINT =
+  '[sandbox hint] This git command requires the host. Re-run only this command with host: true (never pass a leading !).'
+const GIT_HOST_ONLY_CHILD_HINT =
+  '[sandbox hint] This git command requires the host and cannot run inside the VM sandbox. Stop and report this back to the parent conversation.'
 const READ_ONLY_GIT_HINT =
   '[sandbox hint] .git is read-only in the VM. Re-run only the git write with host: true (never pass a leading !).'
 const READ_ONLY_GIT_CHILD_HINT =
@@ -44,6 +48,8 @@ const OFFLINE_EGRESS_CHILD_HINT =
 export const SIMULATOR_BUSY_HINT =
   '[sandbox hint] iOS Simulator contention or state error. Wrap UI/app/test runs with `teca-sim run -- <cmd>`, parallel logic tests with `teca-sim run --shared -- <cmd>`, or check `teca-sim status`.'
 
+const GIT_HOST_ONLY_RE =
+  /teca:\s*(?:git\b.*(?:cannot run inside the VM sandbox|is not allowed in the sandbox|requires host execution|disabled in quarantine|denied by governance)|global git flag(?:\(s\)|s)?.*(?:not allowed|cannot be used)|custom git merge driver is not allowed|inline git URLs? (?:are|is) not allowed in the sandbox|remote\b.*is not configured|.*is not allowed in the sandbox)/i
 const TOOLCHAIN_CMD_RE =
   /(?:^|[:\s])(?:\/bin\/bash: (?:line \d+: )?|sh: |zsh: )?(node|npm|npx|xcodebuild|swift|python3|cargo|rg):\s*command not found/i
 const SIMULATOR_CMD_RE = /\b(?:simctl|xcodebuild)\b/i
@@ -60,6 +66,9 @@ const singleLineCommand = (command: string | undefined): string | undefined => {
   if (trimmed === '' || trimmed.includes('\n') || trimmed.includes('\r')) return undefined
   return trimmed
 }
+
+const isCompoundShellCommand = (command: string | undefined): boolean =>
+  command !== undefined && /(?:&&|\|\||[;|])/.test(command)
 
 const hostBangCommand = (command: string | undefined): string | undefined => {
   const line = singleLineCommand(command)
@@ -79,6 +88,19 @@ export const classifyTecaFailure = (
   options?: { readonly role?: 'lead' | 'child' }
 ): TecaSandboxHint | undefined => {
   const isChild = options?.role === 'child'
+  if (GIT_HOST_ONLY_RE.test(output)) {
+    const suggestedCommand =
+      isChild || isCompoundShellCommand(command) ? undefined : hostBangCommand(command)
+    let summary = suggestedCommand === undefined ? 'run on host' : 'run on host:'
+    if (isChild) summary = 'report to parent for host run'
+    return {
+      kind: 'git-ro',
+      label: 'git host',
+      summary,
+      ...(suggestedCommand === undefined ? {} : { suggestedCommand }),
+      modelText: isChild ? GIT_HOST_ONLY_CHILD_HINT : GIT_HOST_ONLY_HINT,
+    }
+  }
   if (
     (/read-only file system/i.test(output) &&
       (output.includes('.git') ||

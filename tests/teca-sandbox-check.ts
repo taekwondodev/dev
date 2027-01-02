@@ -75,6 +75,7 @@ import type {
 } from '../src/workspace/domain.ts'
 import {
   classifyTecaFailure,
+  GIT_HOST_ONLY_HINT,
   makeTecaLocalQuietShell,
   makeTecaWorkspaceShell,
   OFFLINE_EGRESS_HINT,
@@ -158,19 +159,29 @@ const checkManagedTecaReleaseSync = async (dir: string): Promise<void> => {
   assert.equal(parseSha256Sum(`${sha}  other.tar.gz\n`, TECA_RELEASE_ASSET), undefined)
   assert.equal(validateArchiveEntries('teca\nsandboxd\n'), true)
   assert.equal(validateArchiveEntries('sandboxd\nteca\n'), true)
+  assert.equal(validateArchiveEntries('sandboxd\nteca\nteca-git-shim\n'), true)
+  assert.equal(validateArchiveEntries('teca-git-shim\nteca\nsandboxd\n'), true)
   assert.equal(validateArchiveEntries('teca\n'), false)
+  assert.equal(validateArchiveEntries('teca\nteca-git-shim\n'), false)
   assert.equal(validateArchiveEntries('../teca\nsandboxd\n'), false)
+  assert.equal(validateArchiveEntries('../teca\nsandboxd\nteca-git-shim\n'), false)
   assert.equal(validateArchiveEntries('teca\nsandboxd\nextra\n'), false)
+  assert.equal(validateArchiveEntries('teca\nsandboxd\nteca-git-shim\nextra\n'), false)
 
   const syncRoot = join(dir, 'managed-sync')
   const fakeCheckout = join(syncRoot, 'checkout')
   const fakeBinDir = join(syncRoot, 'tools')
   const releaseStore = join(syncRoot, 'releases')
+  const codesignLog = join(syncRoot, 'codesign.log')
   mkdirSync(fakeCheckout, { recursive: true })
   mkdirSync(fakeBinDir, { recursive: true })
   mkdirSync(releaseStore, { recursive: true })
 
-  const packRelease = (tag: string, bodyVersion: string, tamperSum = false): void => {
+  const packRelease = (
+    tag: string,
+    bodyVersion: string,
+    options?: { readonly tamperSum?: boolean; readonly includeGitShim?: boolean }
+  ): void => {
     const stage = join(releaseStore, `stage-${tag}`)
     const out = join(releaseStore, tag)
     mkdirSync(stage, { recursive: true })
@@ -179,19 +190,29 @@ const checkManagedTecaReleaseSync = async (dir: string): Promise<void> => {
     writeFileSync(join(stage, 'sandboxd'), '#!/bin/sh\nexit 0\n')
     chmodSync(join(stage, 'teca'), 0o755)
     chmodSync(join(stage, 'sandboxd'), 0o755)
+    const files = ['teca', 'sandboxd']
+    if (options?.includeGitShim === true) {
+      writeFileSync(
+        join(stage, 'teca-git-shim'),
+        `#!/bin/sh\necho "teca-git-shim ${bodyVersion}"\n`
+      )
+      chmodSync(join(stage, 'teca-git-shim'), 0o755)
+      files.push('teca-git-shim')
+    }
     const tarball = join(out, TECA_RELEASE_ASSET)
-    execFileSync('tar', ['-czf', tarball, '-C', stage, 'teca', 'sandboxd'], {
+    execFileSync('tar', ['-czf', tarball, '-C', stage, ...files], {
       env: { ...process.env, COPYFILE_DISABLE: '1' },
     })
-    const sum = tamperSum
-      ? '0'.repeat(64)
-      : createHash('sha256').update(readFileSync(tarball)).digest('hex')
+    const sum =
+      options?.tamperSum === true
+        ? '0'.repeat(64)
+        : createHash('sha256').update(readFileSync(tarball)).digest('hex')
     writeFileSync(join(out, TECA_RELEASE_SUMS), `${sum}  ${TECA_RELEASE_ASSET}\n`)
   }
 
   packRelease('v0.1.1', '0.1.1')
-  packRelease('v0.1.2', '0.1.2')
-  packRelease('v0.1.3', '0.1.3', true)
+  packRelease('v0.1.2', '0.1.2', { includeGitShim: true })
+  packRelease('v0.1.3', '0.1.3', { tamperSum: true, includeGitShim: true })
 
   const currentTagFile = join(releaseStore, 'latest')
   writeFileSync(currentTagFile, 'v0.1.1\n')
@@ -222,6 +243,7 @@ exit 1
   writeFileSync(
     join(fakeBinDir, 'codesign'),
     `#!/bin/sh
+echo "$@" >> "${codesignLog}"
 if [ "$1" = -d ]; then
   echo '<key>com.apple.security.virtualization</key><true/>'
 fi
@@ -264,6 +286,11 @@ exit 0
     assert.equal(upgraded.value.previousVersion, 'v0.1.1')
     assert.equal(upgraded.value.version, 'v0.1.2')
     assert.match(readFileSync(join(fakeCheckout, '.dev', 'bin', 'teca'), 'utf8'), /0\.1\.2/)
+    assert.match(
+      readFileSync(join(fakeCheckout, '.dev', 'bin', 'teca-git-shim'), 'utf8'),
+      /teca-git-shim 0\.1\.2/
+    )
+    assert.match(readFileSync(codesignLog, 'utf8'), /--verify --strict .*\/teca-git-shim/)
 
     writeFileSync(currentTagFile, 'v0.1.3\n')
     const tampered = await runSync({})
@@ -411,6 +438,70 @@ const checkHints = (): void => {
   const gitCmdRo = classifyTecaFailure('error: Read-only file system', 'git tag v1.0.0')
   assert.equal(gitCmdRo?.kind, 'git-ro')
   assert.equal(gitCmdRo?.suggestedCommand, '!git tag v1.0.0')
+
+  const gitProxySamples: readonly { readonly stderr: string; readonly command: string }[] = [
+    {
+      stderr: 'teca: git push cannot run inside the VM sandbox (requires host execution).',
+      command: 'git push origin main',
+    },
+    {
+      stderr: "teca: git flag '-i' is not allowed in the sandbox",
+      command: 'git rebase -i HEAD~2',
+    },
+    {
+      stderr: "teca: git remote 'add' is not allowed in the sandbox",
+      command: 'git remote add upstream https://example.com/repo.git',
+    },
+    {
+      stderr: 'teca: global git flag(s) -c cannot be used in the sandbox',
+      command: 'git -c core.pager=cat status',
+    },
+    {
+      stderr: 'teca: custom git merge driver is not allowed in the sandbox; run on host.',
+      command: 'git merge feature',
+    },
+    {
+      stderr: 'teca: git writes are disabled in quarantine (--no-sync) or outside an active exec.',
+      command: 'git commit -m "wip"',
+    },
+    {
+      stderr: 'teca: inline git URLs are not allowed in the sandbox',
+      command: 'git fetch https://github.com/org/repo.git main',
+    },
+    {
+      stderr: "teca: remote 'upstream' is not configured",
+      command: 'git pull upstream main',
+    },
+    {
+      stderr: 'teca: git fetch denied by governance policy',
+      command: 'git fetch origin',
+    },
+  ]
+  for (const sample of gitProxySamples) {
+    const leadHint = classifyTecaFailure(sample.stderr, sample.command)
+    assert.equal(leadHint?.kind, 'git-ro', sample.stderr)
+    assert.equal(leadHint?.label, 'git host', sample.stderr)
+    assert.equal(leadHint?.summary, 'run on host:', sample.stderr)
+    assert.equal(leadHint?.suggestedCommand, `!${sample.command}`, sample.stderr)
+    assert.equal(leadHint?.modelText, GIT_HOST_ONLY_HINT, sample.stderr)
+
+    const childHint = classifyTecaFailure(sample.stderr, sample.command, { role: 'child' })
+    assert.equal(childHint?.kind, 'git-ro', sample.stderr)
+    assert.equal(childHint?.label, 'git host', sample.stderr)
+    assert.equal(childHint?.summary, 'report to parent for host run', sample.stderr)
+    assert.equal(childHint?.suggestedCommand, undefined, sample.stderr)
+    assert.match(childHint?.modelText ?? '', /parent conversation/i, sample.stderr)
+    assert.doesNotMatch(childHint?.modelText ?? '', /host: true/, sample.stderr)
+  }
+  const compoundGitProxyHint = classifyTecaFailure(
+    'teca: git push cannot run inside the VM sandbox (requires host execution).',
+    "git add . && git commit -m 'x' && git push",
+    { role: 'lead' }
+  )
+  assert.equal(compoundGitProxyHint?.kind, 'git-ro')
+  assert.equal(compoundGitProxyHint?.label, 'git host')
+  assert.equal(compoundGitProxyHint?.summary, 'run on host')
+  assert.equal(compoundGitProxyHint?.suggestedCommand, undefined)
 
   const leadNoClt = classifyTecaFailure(
     'xcode-select: note: No developer tools were found, requesting install.',
@@ -1290,7 +1381,7 @@ const checkProtocolAndSecurity = async (dir: string): Promise<void> => {
   const skipPingSock = join(dir, 'teca-skip-ping.sock')
   const skipPingServer = await startMockTecaServer(skipPingSock, { binary: true })
   try {
-    const caps = ['bin-stream/1', 'exec-inspect/1', 'dirty-paths-safe/1'] as const
+    const caps = ['bin-stream/1', 'exec-inspect/1', 'dirty-paths-safe/1', 'git-proxy/1'] as const
     const session = makeTecaSession({
       workspace: '/primary',
       resolveBin: () => '/usr/bin/true',
