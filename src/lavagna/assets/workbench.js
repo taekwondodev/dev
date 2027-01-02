@@ -432,7 +432,8 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   function el(tag, attrs = {}, children = []) {
@@ -1560,6 +1561,27 @@
     }
   }
 
+  function setVisualCardMediaActive(rec, active) {
+    const media = rec.mediaEl;
+    if (!media) return;
+    if (active) {
+      const targetSrc = media.dataset.src || "";
+      if (targetSrc && media.getAttribute("src") !== targetSrc) {
+        media.setAttribute("src", targetSrc);
+      }
+      rec.mediaLoaded = true;
+    } else if (rec.mediaLoaded || media.hasAttribute("src")) {
+      if (rec.mediaKind === "iframe") {
+        if (media.getAttribute("src") !== "about:blank") {
+          media.setAttribute("src", "about:blank");
+        }
+      } else {
+        media.removeAttribute("src");
+      }
+      rec.mediaLoaded = false;
+    }
+  }
+
   function syncVisualsStage() {
     if (!visualsView) return;
     const visuals = activeVisuals();
@@ -1571,6 +1593,7 @@
 
     if (state.visualMode === "slider" && visualsView.hasImagesForSlider && visuals.length >= 2) {
       visualsView.grid.hidden = true;
+      visualsView.cardList.forEach((rec) => setVisualCardMediaActive(rec, false));
       const pairKey = visuals[0].path + "\0" + visuals[1].path;
       if (!visualsView.sliderCard || visualsView.sliderPairKey !== pairKey) {
         if (visualsView.sliderCard && visualsView.sliderCard.isConnected) visualsView.sliderCard.remove();
@@ -1581,8 +1604,11 @@
         stage.appendChild(visualsView.sliderCard);
       }
     } else {
-      if (visualsView.sliderCard && visualsView.sliderCard.isConnected) {
-        visualsView.sliderCard.remove();
+      if (visualsView.sliderCard) {
+        visualsView.sliderCard.querySelectorAll("img").forEach((im) => im.removeAttribute("src"));
+        if (visualsView.sliderCard.isConnected) visualsView.sliderCard.remove();
+        visualsView.sliderCard = null;
+        visualsView.sliderPairKey = "";
       }
       visualsView.grid.hidden = false;
       const isSingle = state.visualMode !== "side-by-side" || visuals.length < 2;
@@ -1597,6 +1623,7 @@
         rec.card.inert = !active;
         if (active) rec.card.removeAttribute("aria-hidden");
         else rec.card.setAttribute("aria-hidden", "true");
+        setVisualCardMediaActive(rec, active);
         if (rec.navGroup) {
           rec.navGroup.hidden = !(inGroup && showNav);
           if (inGroup && showNav && rec.navPos) {
@@ -1902,16 +1929,20 @@
     let frameWrap = null;
     let shield = null;
     let pinHost = null;
+    let mediaEl = null;
+    let mediaKind = "img";
 
     if (v.kind === "html") {
+      mediaKind = "iframe";
       frameWrap = el("div", { class: "vis-frame-wrap" });
       if (state.visualViewport !== "auto") frameWrap.style.width = state.visualViewport + "px";
-      frameWrap.appendChild(el("iframe", {
+      mediaEl = el("iframe", {
         class: "vis-frame",
-        src: v.frameUrl,
+        dataset: { src: v.frameUrl },
         sandbox: "allow-scripts",
         title: v.name,
-      }));
+      });
+      frameWrap.appendChild(mediaEl);
       if (state.htmlPinMode) {
         shield = el("div", { class: "vis-pin-shield" });
         shield.addEventListener("click", (ev) => startPin(v, shield, ev, null));
@@ -1923,11 +1954,13 @@
     } else {
       const host = el("div", { class: "vis-pin-host" });
       const img = el("img", {
-        src: v.url,
+        dataset: { src: v.url },
         alt: v.name,
         draggable: "false",
+        decoding: "async",
         onclick: (ev) => startPin(v, img, ev, img),
       });
+      mediaEl = img;
       host.appendChild(img);
       pinHints(host);
       pinHost = host;
@@ -1939,7 +1972,7 @@
     composerSlot.hidden = true;
     card.appendChild(composerSlot);
 
-    return { visual: v, card, frameWrap, shield, pinHost, navGroup, navPos, pickBtn, composerSlot };
+    return { visual: v, card, frameWrap, shield, pinHost, mediaEl, mediaKind, mediaLoaded: false, navGroup, navPos, pickBtn, composerSlot };
   }
 
   function appendPinDots(container, pins, targetPath) {
@@ -2067,10 +2100,39 @@
       })
     : null;
 
+  const pendingHScrollSyncs = new Set();
+  let pendingHScrollRaf = 0;
+  let delegatedHScrollWheelBound = false;
+
+  function scheduleHScrollSync(sync) {
+    pendingHScrollSyncs.add(sync);
+    if (!pendingHScrollRaf) {
+      pendingHScrollRaf = requestAnimationFrame(() => {
+        pendingHScrollRaf = 0;
+        const list = Array.from(pendingHScrollSyncs);
+        pendingHScrollSyncs.clear();
+        for (let i = 0; i < list.length; i++) list[i]();
+      });
+    }
+  }
+
+  function ensureDelegatedHScrollWheel() {
+    if (delegatedHScrollWheelBound) return;
+    delegatedHScrollWheelBound = true;
+    document.addEventListener("wheel", (e) => {
+      if (!e.shiftKey || e.deltaX !== 0 || e.deltaY === 0) return;
+      const view = e.target && e.target.closest ? e.target.closest(".hscroll-enhanced") : null;
+      if (!view || view.scrollWidth <= view.clientWidth + 1) return;
+      view.scrollLeft += e.deltaY;
+      e.preventDefault();
+    }, { passive: false });
+  }
+
   function enhanceHScroll(frame, view, opts = {}) {
     if (!frame || !view || frame.dataset.hscrollBound === "1") return;
     frame.dataset.hscrollBound = "1";
     view.classList.add("hscroll-enhanced");
+    ensureDelegatedHScrollWheel();
 
     const thumb = el("div", { class: "hscroll-thumb" });
     const track = el("div", { class: "hscroll-track" }, [thumb]);
@@ -2129,13 +2191,6 @@
     view.addEventListener("scroll", () => {
       if (!scrollRaf) scrollRaf = requestAnimationFrame(sync);
     }, { passive: true });
-
-    view.addEventListener("wheel", (e) => {
-      if (!e.shiftKey || e.deltaX !== 0 || e.deltaY === 0) return;
-      if (view.scrollWidth <= view.clientWidth + 1) return;
-      view.scrollLeft += e.deltaY;
-      e.preventDefault();
-    }, { passive: false });
 
     let dragStartX = 0;
     let dragStartScroll = 0;
@@ -2220,7 +2275,8 @@
         hscrollRO.observe(view.firstElementChild);
       }
     }
-    sync();
+    if (opts.deferSync) scheduleHScrollSync(sync);
+    else sync();
   }
 
   function enhanceHScrollIn(root) {
@@ -2254,6 +2310,12 @@
   // ---------- Document ----------
 
   const DOC_CHUNK_BLOCKS = 25;
+  const SYNC_SCROLL_MIN_DELTA_PX = 120;
+  function useSyncScroll() {
+    return typeof window.__lavagnaSyncScroll === "boolean"
+      ? window.__lavagnaSyncScroll
+      : Boolean(window.__lavagnaRexPane);
+  }
 
   function renderDocsView(pane) {
     hideSelectionPopover();
@@ -2329,12 +2391,9 @@
   function createDocRecord(doc, idx) {
     const scroll = el("div", { class: "doc-scroll", id: "doc-scroll" });
     const sheet = el("article", { class: "doc-sheet", dataset: { docPath: doc.path } });
-    const body = el("div", { class: "md-body", id: "md-body", html: doc.html });
+    const body = el("div", { class: "md-body", id: "md-body" });
     sheet.appendChild(body);
     scroll.appendChild(sheet);
-    scroll.addEventListener("scroll", () => {
-      if (state.selPopover) hideSelectionPopover();
-    }, { passive: true });
 
     const rec = {
       doc,
@@ -2345,8 +2404,89 @@
       decisionsById: new Map(),
       annotatedLines: new Set(),
       scrollTop: 0,
+      virtualized: false,
+      chunks: [],
+      lineToChunk: new Map(),
+      idToChunk: new Map(),
+      vRafId: 0,
+      lastVirtScrollTop: 0,
     };
-    enhanceDocBody(rec);
+
+    scroll.addEventListener("scroll", () => {
+      if (state.selPopover) hideSelectionPopover();
+      if (!rec.virtualized) return;
+      if (useSyncScroll()) {
+        const top = scroll.scrollTop;
+        if (Math.abs(top - rec.lastVirtScrollTop) < SYNC_SCROLL_MIN_DELTA_PX) return;
+        rec.lastVirtScrollTop = top;
+        if (rec.vRafId) { cancelAnimationFrame(rec.vRafId); rec.vRafId = 0; }
+        updateDocVirtualChunks(rec);
+        return;
+      }
+      if (!rec.vRafId) {
+        rec.vRafId = requestAnimationFrame(() => {
+          rec.vRafId = 0;
+          updateDocVirtualChunks(rec);
+        });
+      }
+    }, { passive: true });
+
+    const tmp = el("div", { html: doc.html });
+    const children = [...tmp.children];
+    const shouldChunk = children.length > 40;
+    const chunkCount = shouldChunk ? Math.ceil(children.length / DOC_CHUNK_BLOCKS) : 1;
+    const shouldVirtualize = shouldChunk && (chunkCount > 4 || Boolean(window.__lavagnaRexPane && chunkCount > 1));
+
+    if (shouldVirtualize) {
+      rec.virtualized = true;
+      const frag = document.createDocumentFragment();
+      for (let i = 0; i < children.length; i += DOC_CHUNK_BLOCKS) {
+        const slice = children.slice(i, i + DOC_CHUNK_BLOCKS);
+        let estH = 0;
+        const slot = el("div", { class: "md-chunk" });
+        const lines = new Set();
+        const ids = new Set();
+        const chunkHtmlParts = [];
+        for (let k = 0; k < slice.length; k++) {
+          const node = slice[k];
+          estH += estimateDocNodeH(node);
+          if (node.id) ids.add(node.id);
+          node.querySelectorAll?.("[id]").forEach((n) => { if (n.id) ids.add(n.id); });
+          if (node.classList?.contains("md-block")) {
+            const s = Number(node.dataset.lineStart || 0);
+            if (s) lines.add(s);
+          }
+          node.querySelectorAll?.(".md-block").forEach((b) => {
+            const s = Number(b.dataset.lineStart || 0);
+            if (s) lines.add(s);
+          });
+          chunkHtmlParts.push(node.outerHTML);
+        }
+        const safeEstH = Math.max(120, Math.round(estH));
+        slot.style.minHeight = safeEstH + "px";
+        slot.style.containIntrinsicBlockSize = "auto " + safeEstH + "px";
+        const chRec = {
+          slot,
+          html: chunkHtmlParts.join(""),
+          mounted: false,
+          estH: safeEstH,
+          exactH: 0,
+          hasNotes: false,
+          lines,
+          ids,
+        };
+        lines.forEach((s) => rec.lineToChunk.set(s, chRec));
+        ids.forEach((id) => rec.idToChunk.set(id, chRec));
+        rec.chunks.push(chRec);
+        frag.appendChild(slot);
+      }
+      body.appendChild(frag);
+      attachDocBodyDelegation(rec);
+      updateDocVirtualChunks(rec);
+    } else {
+      body.innerHTML = doc.html;
+      enhanceDocBody(rec);
+    }
     return rec;
   }
 
@@ -2360,15 +2500,17 @@
 
     if (docsView.active && docsView.active.idx !== normIdx) {
       docsView.active.scrollTop = docsView.active.scroll.scrollTop;
-      const chunks = docsView.active.body.querySelectorAll(".md-chunk");
-      if (chunks.length) {
-        const padTop = parseFloat(getComputedStyle(chunks[0]).paddingTop) || 0;
-        const heights = Array.from(chunks, (ch) => Math.round(ch.offsetHeight - padTop));
-        for (let i = 0; i < chunks.length; i++) {
-          if (heights[i] > 0) {
-            const val = "auto " + heights[i] + "px";
-            if (chunks[i].style.containIntrinsicBlockSize !== val) {
-              chunks[i].style.containIntrinsicBlockSize = val;
+      if (!docsView.active.virtualized) {
+        const chunks = docsView.active.body.querySelectorAll(".md-chunk");
+        if (chunks.length) {
+          const padTop = parseFloat(getComputedStyle(chunks[0]).paddingTop) || 0;
+          const heights = Array.from(chunks, (ch) => Math.round(ch.offsetHeight - padTop));
+          for (let i = 0; i < chunks.length; i++) {
+            if (heights[i] > 0) {
+              const val = "auto " + heights[i] + "px";
+              if (chunks[i].style.containIntrinsicBlockSize !== val) {
+                chunks[i].style.containIntrinsicBlockSize = val;
+              }
             }
           }
         }
@@ -2385,6 +2527,7 @@
       docsView.main.appendChild(rec.scroll);
     }
     rec.scroll.scrollTop = rec.scrollTop;
+    if (rec.virtualized) updateDocVirtualChunks(rec);
     syncHScrollIn(rec.body);
 
     docsView.active = rec;
@@ -2414,6 +2557,10 @@
         text: entry.text,
         title: entry.text + " (line " + entry.line + ")",
         onclick: () => {
+          if (rec.virtualized) {
+            const ch = rec.idToChunk.get(entry.id);
+            if (ch && !ch.mounted) mountDocChunk(rec, ch);
+          }
           const target = rec.body.querySelector("#" + CSS.escape(entry.id));
           if (target) target.scrollIntoView({ block: "start" });
         },
@@ -2505,6 +2652,10 @@
         type: "button",
         class: "ann-item",
         onclick: () => {
+          if (docsView.active && docsView.active.virtualized) {
+            const ch = docsView.active.lineToChunk.get(a.startLine);
+            if (ch && !ch.mounted) mountDocChunk(docsView.active, ch);
+          }
           const blks = docsView.blocksByStart.get(a.startLine);
           const blk = blks && blks[0];
           if (blk) blk.scrollIntoView({ block: "center" });
@@ -2554,27 +2705,31 @@
     return 14 + Math.max(1, Math.ceil(len / 84)) * 26;
   }
 
-  function enhanceDocBody(rec) {
-    const { body, doc, blocksByStart, decisionsById } = rec;
-    body.querySelectorAll(".md-opt-btn").forEach((btn) => {
-      const decID = btn.dataset.decision;
-      const optID = btn.dataset.option;
-      const on = state.choices[decID] === optID;
-      if (on) btn.classList.add("on");
-      btn.setAttribute("aria-pressed", String(on));
-      let group = decisionsById.get(decID);
-      if (!group) { group = []; decisionsById.set(decID, group); }
-      group.push(btn);
-    });
-
+  function attachDocBodyDelegation(rec) {
+    const { body, doc, decisionsById } = rec;
     body.addEventListener("click", (ev) => {
+      const addBtn = ev.target && ev.target.closest ? ev.target.closest(".block-add-btn") : null;
+      if (addBtn && body.contains(addBtn)) {
+        ev.stopPropagation();
+        const blk = addBtn.closest(".md-block");
+        if (!blk) return;
+        const sLine = Number(blk.dataset.lineStart || 0);
+        const eLine = Number(blk.dataset.lineEnd || sLine);
+        if (!sLine) return;
+        const preview = (blk.textContent || "").replace(/^\+/, "").trim().slice(0, 110);
+        openDocComposer(doc.path, sLine, eLine, preview, "fix");
+        return;
+      }
+
       const btn = ev.target && ev.target.closest ? ev.target.closest(".md-opt-btn") : null;
       if (!btn || !body.contains(btn)) return;
       const decID = btn.dataset.decision;
       const optID = btn.dataset.option;
       if (state.choices[decID] === optID) delete state.choices[decID];
       else state.choices[decID] = optID;
-      const group = decisionsById.get(decID) || [];
+      const group = rec.virtualized
+        ? body.querySelectorAll('.md-opt-btn[data-decision="' + CSS.escape(decID) + '"]')
+        : (decisionsById.get(decID) || []);
       for (let i = 0; i < group.length; i++) {
         const b = group[i];
         const on = state.choices[decID] === b.dataset.option;
@@ -2585,8 +2740,31 @@
       updateFooter();
     });
 
-    const blocks = [...body.querySelectorAll(".md-block")];
-    blocks.forEach((blk) => {
+    body.addEventListener("mouseup", (ev) => {
+      if (ev.target && ev.target.closest && ev.target.closest(".md-decision, button, .composer-box, .comment-card, .hscroll-bar, .diagram-frame")) {
+        if (state.selPopover) hideSelectionPopover();
+        return;
+      }
+      setTimeout(() => inspectDocSelection(body, doc), 10);
+    });
+  }
+
+  function enhanceDocBlocksIn(root, rec) {
+    const { blocksByStart, decisionsById } = rec;
+    root.querySelectorAll(".md-opt-btn").forEach((btn) => {
+      const decID = btn.dataset.decision;
+      const optID = btn.dataset.option;
+      const on = state.choices[decID] === optID;
+      btn.classList.toggle("on", on);
+      btn.setAttribute("aria-pressed", String(on));
+      if (!rec.virtualized) {
+        let group = decisionsById.get(decID);
+        if (!group) { group = []; decisionsById.set(decID, group); }
+        group.push(btn);
+      }
+    });
+
+    root.querySelectorAll(".md-block").forEach((blk) => {
       const sLine = Number(blk.dataset.lineStart || 0);
       const eLine = Number(blk.dataset.lineEnd || sLine);
       if (!sLine) return;
@@ -2594,39 +2772,20 @@
       if (!list) { list = []; blocksByStart.set(sLine, list); }
       list.push(blk);
 
-      blk.prepend(el("button", {
-        type: "button",
-        class: "block-add-btn",
-        title: "Comment on this paragraph (" + formatLines(sLine, eLine) + ")",
-        "aria-label": "Comment on " + formatLines(sLine, eLine),
-        text: "+",
-        onclick: (ev) => {
-          ev.stopPropagation();
-          const preview = (blk.textContent || "").replace(/^\+/, "").trim().slice(0, 110);
-          openDocComposer(doc.path, sLine, eLine, preview, "fix");
-        },
-      }));
-    });
-
-    // Chunk long specs so off-screen sections skip layout and paint during scroll.
-    const children = [...body.children];
-    if (children.length > 40) {
-      const frag = document.createDocumentFragment();
-      for (let i = 0; i < children.length; i += DOC_CHUNK_BLOCKS) {
-        const slice = children.slice(i, i + DOC_CHUNK_BLOCKS);
-        let estH = 0;
-        for (let k = 0; k < slice.length; k++) estH += estimateDocNodeH(slice[k]);
-        const chunk = el("div", { class: "md-chunk" });
-        chunk.style.containIntrinsicBlockSize = "auto " + Math.max(120, Math.round(estH)) + "px";
-        slice.forEach((node) => chunk.appendChild(node));
-        frag.appendChild(chunk);
+      if (!blk.querySelector(":scope > .block-add-btn")) {
+        blk.prepend(el("button", {
+          type: "button",
+          class: "block-add-btn",
+          title: "Comment on this paragraph (" + formatLines(sLine, eLine) + ")",
+          "aria-label": "Comment on " + formatLines(sLine, eLine),
+          text: "+",
+        }));
       }
-      body.appendChild(frag);
-    }
+    });
+  }
 
-    enhanceHScrollIn(body);
-
-    body.querySelectorAll(".diagram-frame").forEach((frame) => {
+  function enhanceDocDiagramsIn(root) {
+    root.querySelectorAll(".diagram-frame").forEach((frame) => {
       if (frame.querySelector(".diagram-zoom-btn")) return;
       const svg = frame.querySelector(".diagram-svg");
       if (!svg) return;
@@ -2658,14 +2817,157 @@
         openDiagramModal(frame);
       });
     });
+  }
 
-    body.addEventListener("mouseup", (ev) => {
-      if (ev.target && ev.target.closest && ev.target.closest(".md-decision, button, .composer-box, .comment-card, .hscroll-bar, .diagram-frame")) {
-        if (state.selPopover) hideSelectionPopover();
-        return;
-      }
-      setTimeout(() => inspectDocSelection(body, doc), 10);
+  function mountDocChunk(rec, chRec) {
+    if (!chRec || chRec.mounted) return;
+    chRec.slot.innerHTML = chRec.html;
+    chRec.mounted = true;
+    enhanceDocBlocksIn(chRec.slot, rec);
+    enhanceHScrollIn(chRec.slot);
+    enhanceDocDiagramsIn(chRec.slot);
+    if (chRec.hasNotes && docsView && docsView.active === rec) {
+      syncDocAnnotationsForChunk(rec, chRec);
+    }
+  }
+
+  function unmountDocChunk(rec, chRec, measuredH) {
+    if (!chRec || !chRec.mounted || chRec.hasNotes) return;
+    const h = measuredH > 0 ? measuredH : chRec.slot.offsetHeight;
+    if (h > 0) {
+      chRec.exactH = h;
+      chRec.slot.style.minHeight = h + "px";
+      chRec.slot.style.containIntrinsicBlockSize = "auto " + h + "px";
+    }
+    chRec.lines.forEach((sLine) => {
+      const list = rec.blocksByStart.get(sLine);
+      if (!list) return;
+      const kept = list.filter((b) => !chRec.slot.contains(b));
+      if (kept.length) rec.blocksByStart.set(sLine, kept);
+      else rec.blocksByStart.delete(sLine);
     });
+    chRec.slot.innerHTML = "";
+    chRec.mounted = false;
+  }
+
+  function updateDocVirtualChunks(rec) {
+    if (!rec || !rec.virtualized || !rec.chunks.length) return;
+    const connected = rec.scroll.isConnected;
+    const viewTop = connected ? rec.scroll.scrollTop : rec.scrollTop;
+    rec.lastVirtScrollTop = viewTop;
+    const viewH = (connected ? rec.scroll.clientHeight : 0) || window.innerHeight || 800;
+    const mountTop = viewTop - 1000;
+    const mountBottom = viewTop + viewH + 1400;
+    const keepTop = viewTop - 2800;
+    const keepBottom = viewTop + viewH + 2800;
+
+    // Phase 1: measure all chunks before mutating DOM.
+    const toMount = [];
+    const toUnmount = [];
+    let runningY = 0;
+    for (let i = 0; i < rec.chunks.length; i++) {
+      const ch = rec.chunks[i];
+      const top = connected ? ch.slot.offsetTop : runningY;
+      const h = (ch.mounted && connected) ? (ch.slot.offsetHeight || ch.exactH || ch.estH) : (ch.exactH || ch.estH);
+      runningY = top + h;
+      const bottom = top + h;
+
+      if (!ch.mounted) {
+        if (ch.hasNotes || (bottom >= mountTop && top <= mountBottom)) {
+          toMount.push(ch);
+        }
+      } else if (!ch.hasNotes && (bottom < keepTop || top > keepBottom)) {
+        toUnmount.push({ ch, h });
+      }
+    }
+
+    // Phase 2: apply unmounts then mounts.
+    for (let i = 0; i < toUnmount.length; i++) {
+      unmountDocChunk(rec, toUnmount[i].ch, toUnmount[i].h);
+    }
+    for (let i = 0; i < toMount.length; i++) {
+      mountDocChunk(rec, toMount[i]);
+    }
+  }
+
+  function syncDocAnnotationsForChunk(rec, chRec) {
+    if (!chRec || !chRec.mounted) return;
+    const doc = rec.doc;
+    const comp = state.docComposer && state.docComposer.file === doc.path ? state.docComposer : null;
+    const commentsByLine = new Map();
+    for (const c of state.docComments) {
+      if (c.file !== doc.path || !chRec.lines.has(c.startLine)) continue;
+      let arr = commentsByLine.get(c.startLine);
+      if (!arr) { arr = []; commentsByLine.set(c.startLine, arr); }
+      arr.push(c);
+    }
+    let hasInline = false;
+    chRec.lines.forEach((sLine) => {
+      const anns = commentsByLine.get(sLine) || [];
+      const hasComp = Boolean(comp && comp.startLine === sLine);
+      if (!anns.length && !hasComp) return;
+      hasInline = true;
+      const blks = rec.blocksByStart.get(sLine) || [];
+      blks.forEach((blk) => {
+        const next = blk.nextElementSibling;
+        if (next && next.classList.contains("doc-inline-slot")) next.remove();
+        blk.classList.toggle("has-comment", anns.length > 0);
+        const slot = el("div", { class: "doc-inline-slot" });
+        anns.forEach((a) => slot.appendChild(noteCard(a, formatLines(a.startLine, a.endLine), () => removeWithUndo("docComments", a))));
+        if (hasComp) {
+          slot.appendChild(composerBox({
+            title: "Note on " + formatLines(comp.startLine, comp.endLine),
+            quote: comp.quote,
+            tag: comp.tag,
+            text: comp.text,
+            placeholder: "What should change in this passage?",
+            onTag: (t) => {
+              comp.tag = t;
+              const box = slot.querySelector(".composer-box");
+              if (box) {
+                box.querySelectorAll(".tag-chip").forEach((b) => {
+                  const on = b.dataset.tag === t;
+                  b.classList.toggle("on", on);
+                  b.setAttribute("aria-pressed", String(on));
+                });
+              }
+              focusComposer(slot);
+            },
+            onInput: (val) => { comp.text = val; },
+            onSave: saveDocComposer,
+            onDiscard: () => discardComposer("docComposer"),
+          }));
+        }
+        blk.insertAdjacentElement("afterend", slot);
+      });
+      rec.annotatedLines.add(sLine);
+    });
+    chRec.slot.classList.toggle("has-inline", hasInline);
+  }
+
+  function enhanceDocBody(rec) {
+    const { body } = rec;
+    attachDocBodyDelegation(rec);
+    enhanceDocBlocksIn(body, rec);
+
+    // Chunk long specs so off-screen sections skip layout and paint during scroll.
+    const children = [...body.children];
+    if (children.length > 40) {
+      const frag = document.createDocumentFragment();
+      for (let i = 0; i < children.length; i += DOC_CHUNK_BLOCKS) {
+        const slice = children.slice(i, i + DOC_CHUNK_BLOCKS);
+        let estH = 0;
+        for (let k = 0; k < slice.length; k++) estH += estimateDocNodeH(slice[k]);
+        const chunk = el("div", { class: "md-chunk" });
+        chunk.style.containIntrinsicBlockSize = "auto " + Math.max(120, Math.round(estH)) + "px";
+        slice.forEach((node) => chunk.appendChild(node));
+        frag.appendChild(chunk);
+      }
+      body.appendChild(frag);
+    }
+
+    enhanceHScrollIn(body);
+    enhanceDocDiagramsIn(body);
   }
 
   function syncDocAnnotations() {
@@ -2685,6 +2987,22 @@
     }
     const comp = state.docComposer && state.docComposer.file === doc.path ? state.docComposer : null;
     if (comp) dirty.add(comp.startLine);
+
+    if (docsView.active && docsView.active.virtualized) {
+      const rec = docsView.active;
+      for (let i = 0; i < rec.chunks.length; i++) {
+        const ch = rec.chunks[i];
+        let hasNotes = false;
+        if (comp && ch.lines.has(comp.startLine)) hasNotes = true;
+        else {
+          for (const sLine of commentsByLine.keys()) {
+            if (ch.lines.has(sLine)) { hasNotes = true; break; }
+          }
+        }
+        ch.hasNotes = hasNotes;
+        if (hasNotes && !ch.mounted) mountDocChunk(rec, ch);
+      }
+    }
 
     const touchedChunks = new Set();
     for (const sLine of dirty) {
@@ -2832,9 +3150,13 @@
   // ---------- Changes (diff) ----------
 
   const DIFF_CHUNK_ROWS = 80;
+  const DIFF_VCHUNK_THRESHOLD = 240;
+  const DIFF_VCHUNK_ROWS = 120;
   const DIFF_ROW_H = 20;
   const DIFF_HUNK_H = 28;
   const DIFF_SYNC_ROW_BUDGET = 2000;
+  const DIFF_FRAME_MOUNT_BUDGET_MS = 6;
+  const DIFF_FRAME_MAX_CARDS = 4;
 
   function filteredFiles() {
     const files = state.payload.diff?.files || [];
@@ -2946,6 +3268,8 @@
       mountTimerKind: "",
       scrollRaf: 0,
       lastScrollAt: 0,
+      lastVirtScrollTop: 0,
+      hasVirtualizedCards: false,
     };
 
     // One delegated click handler for all diff lines instead of per-cell closures.
@@ -2965,21 +3289,25 @@
       if (path && side && lineNum) onLineClick(e, path, side, lineNum);
     });
 
-    // While off-screen cards are still queued, mount any card the reader scrolls near
-    // and pause background off-screen draining until scrolling settles.
+    // While off-screen cards are still queued or recycling/chunk virtualization is active,
+    // coalesce scroll handling to one animation frame and pause background draining.
     scroll.addEventListener("scroll", () => {
       if (!diffView) return;
       diffView.lastScrollAt = performance.now();
-      if (window.__lavagnaRexPane) {
-        mountQueuedNearViewport();
+      if (!window.__lavagnaRexPane && !diffView.mountQueue.length && !diffView.hasVirtualizedCards) return;
+      if (useSyncScroll()) {
+        const top = scroll.scrollTop;
+        if (Math.abs(top - diffView.lastVirtScrollTop) < SYNC_SCROLL_MIN_DELTA_PX) return;
+        diffView.lastVirtScrollTop = top;
+        if (diffView.scrollRaf) { cancelAnimationFrame(diffView.scrollRaf); diffView.scrollRaf = 0; }
+        mountQueuedNearViewport(true);
         return;
       }
-      if (!diffView.mountQueue.length) return;
       if (diffView.scrollRaf) return;
       diffView.scrollRaf = requestAnimationFrame(() => {
         if (!diffView) return;
         diffView.scrollRaf = 0;
-        mountQueuedNearViewport();
+        mountQueuedNearViewport(true);
       });
     }, { passive: true });
 
@@ -3051,6 +3379,7 @@
       rec.rendered = false;
       rec.renderedMode = "";
       rec.rowIndex = null;
+      rec.vchunks = null;
       rec.findingsMounted = false;
       rec.commentVersion = -1;
       rec.commentRows = [];
@@ -3077,68 +3406,233 @@
     mountCardBody(rec);
     if (above) {
       const delta = rec.card.offsetHeight - beforeH;
-      if (delta) sc.scrollTop += delta;
+      if (delta) {
+        sc.scrollTop += delta;
+        diffView.lastVirtScrollTop = sc.scrollTop;
+      }
     }
   }
 
-  function mountQueuedNearViewport() {
-    if (!diffView) return;
-    const sc = diffView.scroll;
-    const scrollTop = sc.scrollTop;
-    const viewH = sc.clientHeight || 900;
-    const top = scrollTop - 900;
-    const bottom = scrollTop + viewH + 1400;
-    // In Rex pane, keep DOM bounded by recycling distant rendered cards with exact height.
-    if (window.__lavagnaRexPane && diffView.visibleCards.length > 10) {
-      const keepTop = scrollTop - 3600;
-      const keepBottom = scrollTop + viewH + 3600;
-      for (let i = 0; i < diffView.visibleCards.length; i++) {
-        const rec = diffView.visibleCards[i];
-        if (!rec.rendered || state.collapsedFiles.has(rec.file.path)) continue;
-        if (diffView.annotatedPaths.has(rec.file.path)) continue;
-        const cTop = rec.card.offsetTop;
-        const cBottom = cTop + rec.card.offsetHeight;
-        if (cBottom < keepTop || cTop > keepBottom) {
-          const exactH = rec.body.offsetHeight;
-          unmountCardBody(rec, false);
-          if (exactH > 0) rec.body.style.minHeight = exactH + "px";
-          diffView.mountQueue.push(rec);
+  function chunkCoversLine(chunk, side, line) {
+    if (!line) return false;
+    if (side === "old") return chunk.oldMax >= chunk.oldMin && line >= chunk.oldMin && line <= chunk.oldMax;
+    return chunk.newMax >= chunk.newMin && line >= chunk.newMin && line <= chunk.newMax;
+  }
+
+  function chunkHasActiveAnnotation(rec, chunk) {
+    if (rec.inlineChunks.get(chunk.el) > 0) return true;
+    const comp = state.composer && state.composer.path === rec.file.path ? state.composer : null;
+    if (comp) {
+      const s = Math.min(comp.startLine, comp.endLine);
+      const e = Math.max(comp.startLine, comp.endLine);
+      if (comp.side === "old") {
+        if (chunk.oldMax >= chunk.oldMin && e >= chunk.oldMin && s <= chunk.oldMax) return true;
+      } else if (chunk.newMax >= chunk.newMin && e >= chunk.newMin && s <= chunk.newMax) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function mountVChunk(rec, chunk, mode) {
+    if (chunk.mounted) return;
+    chunk.el.innerHTML = buildVChunkHTML(chunk, mode);
+    chunk.el.style.minHeight = "";
+    chunk.mounted = true;
+    rec.rowIndex = null;
+  }
+
+  function unmountVChunk(rec, chunk, exactH) {
+    if (!chunk.mounted) return;
+    chunk.el.innerHTML = "";
+    chunk.el.style.minHeight = (exactH > 0 ? exactH : chunk.estH) + "px";
+    chunk.mounted = false;
+    rec.rowIndex = null;
+  }
+
+  function ensureChunksForAnnotations(rec, fileFindings, fileComments, comp) {
+    if (!rec.vchunks || !rec.vchunks.length) return;
+    const mode = rec.renderedMode || state.diffMode;
+    let mountedAny = false;
+    const mountMatching = (side, line) => {
+      for (let i = 0; i < rec.vchunks.length; i++) {
+        const ch = rec.vchunks[i];
+        if (!ch.mounted && chunkCoversLine(ch, side, line)) {
+          mountVChunk(rec, ch, mode);
+          mountedAny = true;
+        }
+      }
+    };
+    if (fileFindings) {
+      for (let i = 0; i < fileFindings.length; i++) mountMatching("new", fileFindings[i].line);
+    }
+    if (fileComments) {
+      for (let i = 0; i < fileComments.length; i++) mountMatching(fileComments[i].side, fileComments[i].endLine);
+    }
+    if (comp) {
+      const s = Math.min(comp.startLine, comp.endLine);
+      const e = Math.max(comp.startLine, comp.endLine);
+      for (let i = 0; i < rec.vchunks.length; i++) {
+        const ch = rec.vchunks[i];
+        if (ch.mounted) continue;
+        const hit = comp.side === "old"
+          ? (ch.oldMax >= ch.oldMin && e >= ch.oldMin && s <= ch.oldMax)
+          : (ch.newMax >= ch.newMin && e >= ch.newMin && s <= ch.newMax);
+        if (hit) {
+          mountVChunk(rec, ch, mode);
+          mountedAny = true;
         }
       }
     }
-    if (!diffView.mountQueue.length) return;
-    // Measure first (reads only) before mutating DOM to avoid layout thrashing.
-    const toMount = [];
-    const remaining = [];
-    let hasAbove = false;
-    for (let i = 0; i < diffView.mountQueue.length; i++) {
-      const rec = diffView.mountQueue[i];
-      if (rec.card.hidden || state.collapsedFiles.has(rec.file.path) || (rec.rendered && rec.renderedMode === state.diffMode)) {
+    if (mountedAny) rec.rowIndex = null;
+  }
+
+  function scheduleFollowupScrollMount() {
+    if (!diffView || diffView.scrollRaf) return;
+    diffView.scrollRaf = requestAnimationFrame(() => {
+      if (!diffView) return;
+      diffView.scrollRaf = 0;
+      mountQueuedNearViewport(true);
+    });
+  }
+
+  function mountQueuedNearViewport(fromScroll) {
+    if (!diffView) return;
+    const sc = diffView.scroll;
+    const scrollTop = sc.scrollTop;
+    diffView.lastVirtScrollTop = scrollTop;
+    const viewH = sc.clientHeight || 900;
+    const mountTop = scrollTop - 900;
+    const mountBottom = scrollTop + viewH + 1400;
+    const keepTop = scrollTop - 3600;
+    const keepBottom = scrollTop + viewH + 3600;
+    const scRect = sc.getBoundingClientRect();
+
+    // PASS 1 (reads only): inspect rendered cards and virtualized chunks with zero DOM writes.
+    const cardsToUnmount = [];
+    const chunksToUnmount = [];
+    const chunksToMount = [];
+    const isRex = Boolean(window.__lavagnaRexPane);
+    const vis = diffView.visibleCards;
+    let hasVirtualized = false;
+
+    for (let i = 0; i < vis.length; i++) {
+      const rec = vis[i];
+      if (!rec.rendered || state.collapsedFiles.has(rec.file.path)) continue;
+      const cardRect = rec.card.getBoundingClientRect();
+      const cTop = cardRect.top - scRect.top + scrollTop;
+      const cBottom = cardRect.bottom - scRect.top + scrollTop;
+
+      if (isRex && !diffView.annotatedPaths.has(rec.file.path) && (cBottom < keepTop || cTop > keepBottom)) {
+        cardsToUnmount.push({ rec, exactH: rec.body.offsetHeight });
         continue;
       }
-      const cTop = rec.card.offsetTop;
-      const cH = rec.card.offsetHeight;
-      const cBottom = cTop + cH;
-      if (cBottom >= top && cTop <= bottom) {
-        const above = scrollTop > 0 && cBottom <= scrollTop;
-        if (above) hasAbove = true;
-        toMount.push({ rec, above, beforeH: cH });
-      } else {
-        remaining.push(rec);
+
+      if (rec.vchunks && rec.vchunks.length) {
+        hasVirtualized = true;
+        const nearCard = cBottom >= mountTop && cTop <= mountBottom;
+        for (let j = 0; j < rec.vchunks.length; j++) {
+          const ch = rec.vchunks[j];
+          if (!ch.mounted && !nearCard) continue;
+          const r = ch.el.getBoundingClientRect();
+          const vTop = r.top - scRect.top;
+          const vBottom = r.bottom - scRect.top;
+          if (ch.mounted) {
+            if ((vBottom < -900 || vTop > viewH + 1400) && !chunkHasActiveAnnotation(rec, ch)) {
+              chunksToUnmount.push({ rec, chunk: ch, exactH: r.height });
+            }
+          } else if (vBottom >= -900 && vTop <= viewH + 1400) {
+            chunksToMount.push({ rec, chunk: ch, above: scrollTop > 0 && vBottom <= 0, beforeH: r.height });
+          }
+        }
       }
     }
-    diffView.mountQueue = remaining;
-    for (let i = 0; i < toMount.length; i++) {
-      mountCardBody(toMount[i].rec);
+    diffView.hasVirtualizedCards = hasVirtualized;
+
+    // Also measure queued cards (reads only) before performing any DOM writes.
+    const cardsToMount = [];
+    const remaining = [];
+    if (diffView.mountQueue.length) {
+      for (let i = 0; i < diffView.mountQueue.length; i++) {
+        const rec = diffView.mountQueue[i];
+        if (rec.card.hidden || state.collapsedFiles.has(rec.file.path) || (rec.rendered && rec.renderedMode === state.diffMode)) {
+          continue;
+        }
+        const cardRect = rec.card.getBoundingClientRect();
+        const cTop = cardRect.top - scRect.top + scrollTop;
+        const cH = cardRect.height;
+        const cBottom = cTop + cH;
+        if (cBottom >= mountTop && cTop <= mountBottom) {
+          cardsToMount.push({ rec, above: scrollTop > 0 && cBottom <= scrollTop, beforeH: cH });
+        } else {
+          remaining.push(rec);
+        }
+      }
     }
+
+    // PASS 2 (writes only): unmount distant cards and distant virtualized chunks.
+    for (let i = 0; i < cardsToUnmount.length; i++) {
+      const item = cardsToUnmount[i];
+      unmountCardBody(item.rec, false);
+      if (item.exactH > 0) item.rec.body.style.minHeight = item.exactH + "px";
+      remaining.push(item.rec);
+    }
+    for (let i = 0; i < chunksToUnmount.length; i++) {
+      const item = chunksToUnmount[i];
+      unmountVChunk(item.rec, item.chunk, item.exactH);
+    }
+
+    // PASS 3 (writes with per-frame budget): mount near chunks and near cards.
+    const t0 = fromScroll ? performance.now() : 0;
+    let budgetExceeded = false;
+    const mountedChunks = [];
+    const mountedCards = [];
+    let hasAbove = false;
+
+    for (let i = 0; i < chunksToMount.length; i++) {
+      if (fromScroll && i > 0 && performance.now() - t0 >= DIFF_FRAME_MOUNT_BUDGET_MS) {
+        budgetExceeded = true;
+        break;
+      }
+      const item = chunksToMount[i];
+      mountVChunk(item.rec, item.chunk, item.rec.renderedMode || state.diffMode);
+      mountedChunks.push(item);
+      if (item.above) hasAbove = true;
+    }
+
+    let cardsMountedCount = 0;
+    for (let i = 0; i < cardsToMount.length; i++) {
+      if (fromScroll && (cardsMountedCount >= DIFF_FRAME_MAX_CARDS || (cardsMountedCount > 0 && performance.now() - t0 >= DIFF_FRAME_MOUNT_BUDGET_MS) || budgetExceeded)) {
+        budgetExceeded = true;
+        remaining.push(cardsToMount[i].rec);
+        continue;
+      }
+      const item = cardsToMount[i];
+      mountCardBody(item.rec);
+      mountedCards.push(item);
+      cardsMountedCount++;
+      if (item.above) hasAbove = true;
+    }
+
+    diffView.mountQueue = remaining;
+
+    // PASS 4 (reads only, if needed): preserve scroll position when elements above the viewport changed height.
     if (hasAbove) {
       let delta = 0;
-      for (let i = 0; i < toMount.length; i++) {
-        if (toMount[i].above) delta += toMount[i].rec.card.offsetHeight - toMount[i].beforeH;
+      for (let i = 0; i < mountedChunks.length; i++) {
+        if (mountedChunks[i].above) delta += mountedChunks[i].chunk.el.getBoundingClientRect().height - mountedChunks[i].beforeH;
       }
-      if (delta) sc.scrollTop += delta;
+      for (let i = 0; i < mountedCards.length; i++) {
+        if (mountedCards[i].above) delta += mountedCards[i].rec.card.getBoundingClientRect().height - mountedCards[i].beforeH;
+      }
+      if (delta) {
+        sc.scrollTop += delta;
+        diffView.lastVirtScrollTop = sc.scrollTop;
+      }
     }
-    if (!remaining.length) cancelMountQueue();
+
+    if (budgetExceeded) scheduleFollowupScrollMount();
+    if (!remaining.length && !budgetExceeded) cancelMountQueue();
   }
 
   function kickMountQueue(delayMs) {
@@ -3395,6 +3889,7 @@
       rendered: false,
       renderedMode: "",
       rowIndex: null,
+      vchunks: null,
       rowEstimate,
       metrics: null,
       findingsMounted: false,
@@ -3450,7 +3945,7 @@
         if (l.kind === "ctx") {
           if (l.oldLine > maxLine) maxLine = l.oldLine;
           if (l.newLine > maxLine) maxLine = l.newLine;
-          const cols = lineDisplayCols(l.html);
+          const cols = l.raw !== undefined ? l.raw.length : lineDisplayCols(l.html);
           if (cols > maxCols) maxCols = cols;
           splitRows++;
           i++;
@@ -3461,7 +3956,7 @@
         while (i < lines.length && lines[i].kind === "del") {
           const d = lines[i];
           if (d.oldLine > maxLine) maxLine = d.oldLine;
-          const c = lineDisplayCols(d.html);
+          const c = d.raw !== undefined ? d.raw.length : lineDisplayCols(d.html);
           if (c > maxCols) maxCols = c;
           dels++;
           i++;
@@ -3469,7 +3964,7 @@
         while (i < lines.length && lines[i].kind === "add") {
           const a = lines[i];
           if (a.newLine > maxLine) maxLine = a.newLine;
-          const c = lineDisplayCols(a.html);
+          const c = a.raw !== undefined ? a.raw.length : lineDisplayCols(a.html);
           if (c > maxCols) maxCols = c;
           adds++;
           i++;
@@ -3546,10 +4041,42 @@
     if (state.diffMode !== "split") {
       wrap.style.setProperty("--max-cols", String(m.maxCols));
     }
-    wrap.innerHTML = state.diffMode === "split" ? buildSplitChunksHTML(file) : buildUnifiedChunksHTML(file);
+
+    const totalRows = state.diffMode === "split" ? m.splitRows : m.unifiedRows;
+    if (totalRows > DIFF_VCHUNK_THRESHOLD) {
+      const container = el("div", { class: "diff-chunks" + (state.diffMode === "split" ? " split-chunks" : "") });
+      const vchunks = buildVChunkSpecs(file, state.diffMode);
+      const sc = diffView.scroll;
+      const scrollTop = sc ? sc.scrollTop : 0;
+      const viewH = (sc && sc.clientHeight) || 900;
+      const cardTop = rec.card.offsetTop || 0;
+      let y = cardTop + 44;
+      const frag = document.createDocumentFragment();
+      for (let i = 0; i < vchunks.length; i++) {
+        const ch = vchunks[i];
+        const div = document.createElement("div");
+        div.className = "diff-chunk diff-vchunk";
+        div.style.minHeight = ch.estH + "px";
+        ch.el = div;
+        ch.mounted = false;
+        frag.appendChild(div);
+        const inView = (y + ch.estH) >= (scrollTop - 900) && y <= (scrollTop + viewH + 1400);
+        if (inView || i === 0) {
+          mountVChunk(rec, ch, state.diffMode);
+        }
+        y += ch.estH;
+      }
+      container.appendChild(frag);
+      wrap.appendChild(container);
+      rec.vchunks = vchunks;
+      diffView.hasVirtualizedCards = true;
+    } else {
+      rec.vchunks = null;
+      wrap.innerHTML = state.diffMode === "split" ? buildSplitChunksHTML(file) : buildUnifiedChunksHTML(file);
+    }
     frame.appendChild(wrap);
     rec.body.appendChild(frame);
-    enhanceHScroll(frame, wrap, { dragPan: false });
+    enhanceHScroll(frame, wrap, { dragPan: false, deferSync: true });
 
     const hasInlineFindings = fileFindings.length > fileTopFindings.length;
     const hasComments = state.diffComments.some((c) => c.path === file.path);
@@ -3745,7 +4272,256 @@
     updateFooter();
   }
 
+  // Lazy client-side diff highlighter (runs only when a file card or vchunk is mounted).
+  const _wset = (s) => new Set(s.split(" "));
+  const _C_LIT = _wset("true false null");
+  const _JS_KW = _wset("async await break case catch class const continue debugger default delete do else export extends finally for from function get if import in instanceof let new of return set static super switch this throw try typeof var void while with yield");
+  const _TS_KW = _wset("async await break case catch class const continue debugger default delete do else export extends finally for from function get if import in instanceof let new of return set static super switch this throw try typeof var void while with yield abstract any as asserts boolean declare enum implements infer interface is keyof namespace never number private protected public readonly satisfies string symbol type unknown");
+  const _LEX_JS = { cmt: "//", blk: "/*", blkEnd: "*/", q: "\"'`", kw: _JS_KW, lit: _wset("true false null undefined NaN Infinity") };
+  const _LEX_TS = { cmt: "//", blk: "/*", blkEnd: "*/", q: "\"'`", kw: _TS_KW, lit: _LEX_JS.lit };
+  const _LEX_GO = { cmt: "//", blk: "/*", blkEnd: "*/", q: "\"'`", kw: _wset("break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var any bool byte error float32 float64 int int8 int16 int32 int64 rune string uint uint8 uint16 uint32 uint64 uintptr"), lit: _wset("true false nil iota"), rawTick: true };
+  const _LEX_PY = { cmt: "#", q: "\"'", kw: _wset("and as assert async await break class continue def del elif else except finally for from global if import in is lambda match case nonlocal not or pass raise return try while with yield self"), lit: _wset("True False None") };
+  const _LEX_RS = { cmt: "//", blk: "/*", blkEnd: "*/", q: "\"", kw: _wset("as async await break const continue crate dyn else enum extern fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait type unsafe use where while bool char str u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize f32 f64 String Vec Option Result Box"), lit: _wset("true false None Some Ok Err") };
+  const _LEX_C = { cmt: "//", blk: "/*", blkEnd: "*/", q: "\"'", kw: _wset("auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while class namespace template typename public private protected virtual override new delete this using try catch throw nullptr constexpr bool @interface @implementation @end @property @synthesize @protocol id BOOL self super nil YES NO"), lit: _wset("true false NULL nullptr nil YES NO") };
+  const _LEX_JSON = { q: "\"", lit: _C_LIT };
+  const _LEX_CSS = { blk: "/*", blkEnd: "*/", q: "\"'", lit: _wset("important inherit initial unset none auto") };
+  const _LEX_HTML = { blk: "<!--", blkEnd: "-->", q: "\"", kw: _wset("doctype html head body div span main section article header footer nav button input form table thead tbody tr th td pre code script style link meta svg path rect circle text g"), fold: true };
+  const _LEX_YAML = { cmt: "#", q: "\"'", lit: _wset("true false null yes no on off"), yamlQ: true };
+  const _LEX_SH = { cmt: "#", q: "\"'", kw: _wset("if then else elif fi case esac for while until do done in function return local export readonly set unset shift exit break continue source alias and or not end begin switch"), lit: _wset("true false"), noEscSingle: true };
+  const _LEX_MD = { q: "`", kw: null, lit: null, md: true };
+  const _DIFF_LEX = {
+    ".js": _LEX_JS, ".mjs": _LEX_JS, ".cjs": _LEX_JS, ".jsx": _LEX_JS,
+    ".ts": _LEX_TS, ".mts": _LEX_TS, ".cts": _LEX_TS, ".tsx": _LEX_TS,
+    ".go": _LEX_GO, ".py": _LEX_PY, ".rs": _LEX_RS,
+    ".c": _LEX_C, ".h": _LEX_C, ".cc": _LEX_C, ".cpp": _LEX_C, ".cxx": _LEX_C, ".hpp": _LEX_C, ".m": _LEX_C, ".mm": _LEX_C,
+    ".json": _LEX_JSON, ".css": _LEX_CSS,
+    ".html": _LEX_HTML, ".htm": _LEX_HTML, ".xml": _LEX_HTML, ".svg": _LEX_HTML,
+    ".yaml": _LEX_YAML, ".yml": _LEX_YAML,
+    ".sh": _LEX_SH, ".bash": _LEX_SH, ".zsh": _LEX_SH, ".fish": _LEX_SH, "makefile": _LEX_SH,
+    ".md": _LEX_MD, ".markdown": _LEX_MD, ".mdx": _LEX_MD,
+  };
+
+  function diffLexiconFor(filePath) {
+    if (!filePath) return null;
+    const s = filePath.lastIndexOf("/");
+    const base = (s >= 0 ? filePath.slice(s + 1) : filePath).toLowerCase();
+    const d = base.lastIndexOf(".");
+    if (d >= 0) {
+      const lx = _DIFF_LEX[base.slice(d)];
+      if (lx) return lx;
+    }
+    return _DIFF_LEX[base] || null;
+  }
+
+  function _isWord(c) {
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 95 || c === 36 || c === 64;
+  }
+
+  function highlightRawLine(text, lx) {
+    const n = text.length;
+    if (n === 0) return "";
+    if (lx.md && text.charCodeAt(0) === 35) return '<span class="hl-k">' + escHTML(text) + "</span>";
+    let out = "";
+    let plain = 0;
+    const cmt = lx.cmt;
+    const blk = lx.blk;
+    const q = lx.q || "";
+    const kw = lx.kw;
+    const lit = lx.lit;
+    for (let i = 0; i < n;) {
+      const c = text.charCodeAt(i);
+      if (cmt && text.startsWith(cmt, i)) {
+        if (plain < i) out += escHTML(text.slice(plain, i));
+        return out + '<span class="hl-c">' + escHTML(text.slice(i)) + "</span>";
+      }
+      if (blk && text.startsWith(blk, i)) {
+        if (plain < i) out += escHTML(text.slice(plain, i));
+        const end = text.indexOf(lx.blkEnd, i + blk.length);
+        const stop = end < 0 ? n : end + lx.blkEnd.length;
+        out += '<span class="hl-c">' + escHTML(text.slice(i, stop)) + "</span>";
+        i = plain = stop;
+        continue;
+      }
+      const ch = text[i];
+      if (q && q.includes(ch)) {
+        if (!lx.yamlQ || i === 0 || " \t:,[{".includes(text[i - 1])) {
+          let end = i + 1;
+          const esc = !((lx.noEscSingle && ch === "'") || (lx.rawTick && ch === "`"));
+          while (end < n && text[end] !== ch) {
+            if (esc && text[end] === "\\" && end + 1 < n) end++;
+            end++;
+          }
+          if (end < n) end++;
+          if (plain < i) out += escHTML(text.slice(plain, i));
+          out += '<span class="hl-s">' + escHTML(text.slice(i, end)) + "</span>";
+          i = plain = end;
+          continue;
+        }
+      }
+      if (c >= 48 && c <= 57) {
+        let end = i + 1;
+        while (end < n) {
+          const nc = text.charCodeAt(end);
+          if (nc === 46 && end + 1 < n && text.charCodeAt(end + 1) >= 48 && text.charCodeAt(end + 1) <= 57) { end++; continue; }
+          if (!_isWord(nc)) break;
+          end++;
+        }
+        if (plain < i) out += escHTML(text.slice(plain, i));
+        out += '<span class="hl-n">' + escHTML(text.slice(i, end)) + "</span>";
+        i = plain = end;
+        continue;
+      }
+      if (_isWord(c)) {
+        let end = i + 1;
+        while (end < n && _isWord(text.charCodeAt(end))) end++;
+        const word = text.slice(i, end);
+        const key = lx.fold ? word.toLowerCase() : word;
+        let cls = "";
+        if (kw && kw.has(key)) cls = "k";
+        else if (lit && lit.has(key)) cls = "l";
+        else if (end < n && text.charCodeAt(end) === 40 && !lx.md) cls = "f";
+        if (cls) {
+          if (plain < i) out += escHTML(text.slice(plain, i));
+          out += '<span class="hl-' + cls + '">' + escHTML(word) + "</span>";
+          plain = end;
+        }
+        i = end;
+        continue;
+      }
+      i++;
+    }
+    return plain === 0 ? escHTML(text) : (plain < n ? out + escHTML(text.slice(plain)) : out);
+  }
+
+  function renderDiffLineHTML(line, lex) {
+    if (line.html !== undefined) return line.html;
+    if (line.raw === undefined || line.raw === "") return "";
+    return lex ? highlightRawLine(line.raw, lex) : escHTML(line.raw);
+  }
+
+  function buildUnifiedRowHTML(line, lex) {
+    const side = line.kind === "del" ? "old" : "new";
+    const anchorLine = side === "old" ? line.oldLine : line.newLine;
+    const sigil = line.kind === "add" ? "+" : line.kind === "del" ? "-" : " ";
+    const oldTd = line.oldLine ? '<td class="ln clickable">' + line.oldLine + "</td>" : '<td class="ln"></td>';
+    const newTd = line.newLine ? '<td class="ln clickable">' + line.newLine + "</td>" : '<td class="ln"></td>';
+    return (
+      '<tr class="dline ' + line.kind + '" data-side="' + side + '" data-line="' + (anchorLine || "") + '">' +
+      oldTd + newTd +
+      '<td class="code-cell clickable"><span class="sigil">' + sigil + "</span><span>" + renderDiffLineHTML(line, lex) + "</span></td></tr>"
+    );
+  }
+
+  function buildSplitRowHTML(left, right, lex) {
+    let lHtml;
+    if (left) {
+      const lSide = left.kind === "del" ? "old" : "new";
+      const lNum = left.kind === "del" ? left.oldLine : left.newLine;
+      const cls = left.kind === "del" ? "del" : "ctx";
+      const attrs = ' data-side="' + lSide + '" data-line="' + (lNum || "") + '"';
+      const lnTd = left.oldLine
+        ? '<td class="ln clickable ' + cls + '"' + attrs + ">" + left.oldLine + "</td>"
+        : '<td class="ln ' + cls + '"></td>';
+      lHtml = lnTd + '<td class="code-cell clickable ' + cls + '"' + attrs + "><span>" + renderDiffLineHTML(left, lex) + "</span></td>";
+    } else {
+      lHtml = '<td class="ln empty-cell"></td><td class="code-cell empty-cell"></td>';
+    }
+
+    let rHtml;
+    if (right) {
+      const cls = right.kind === "add" ? "add" : "ctx";
+      const attrs = ' data-side="new" data-line="' + (right.newLine || "") + '"';
+      const lnTd = right.newLine
+        ? '<td class="ln clickable ' + cls + ' split-sep"' + attrs + ">" + right.newLine + "</td>"
+        : '<td class="ln ' + cls + ' split-sep"></td>';
+      rHtml = lnTd + '<td class="code-cell clickable ' + cls + '"' + attrs + "><span>" + renderDiffLineHTML(right, lex) + "</span></td>";
+    } else {
+      rHtml = '<td class="ln empty-cell split-sep"></td><td class="code-cell empty-cell"></td>';
+    }
+
+    return '<tr class="dline">' + lHtml + rHtml + "</tr>";
+  }
+
+  function buildVChunkSpecs(file, mode) {
+    const lex = diffLexiconFor(file.path);
+    const specs = [];
+    let items = [];
+    let rowCount = 0;
+    let estH = 0;
+    let oldMin = Infinity, oldMax = -1, newMin = Infinity, newMax = -1;
+
+    const trackLine = (oldL, newL) => {
+      if (oldL) {
+        if (oldL < oldMin) oldMin = oldL;
+        if (oldL > oldMax) oldMax = oldL;
+      }
+      if (newL) {
+        if (newL < newMin) newMin = newL;
+        if (newL > newMax) newMax = newL;
+      }
+    };
+
+    const flush = () => {
+      if (!items.length) return;
+      specs.push({ items, estH, oldMin, oldMax, newMin, newMax, lex, el: null, mounted: false });
+      items = [];
+      rowCount = 0;
+      estH = 0;
+      oldMin = Infinity; oldMax = -1; newMin = Infinity; newMax = -1;
+    };
+
+    for (const hunk of file.hunks) {
+      if (rowCount >= DIFF_VCHUNK_ROWS) flush();
+      items.push({ kind: "hunk", header: hunk.header });
+      rowCount++;
+      estH += DIFF_HUNK_H;
+
+      if (mode === "split") {
+        for (const [left, right] of pairHunkLines(hunk.lines)) {
+          if (rowCount >= DIFF_VCHUNK_ROWS) flush();
+          items.push({ kind: "pair", left, right });
+          if (left) trackLine(left.oldLine, left.kind === "del" ? 0 : left.newLine);
+          if (right) trackLine(0, right.newLine);
+          rowCount++;
+          estH += DIFF_ROW_H;
+        }
+      } else {
+        for (const line of hunk.lines) {
+          if (rowCount >= DIFF_VCHUNK_ROWS) flush();
+          items.push({ kind: "line", line });
+          trackLine(line.oldLine, line.newLine);
+          rowCount++;
+          estH += DIFF_ROW_H;
+        }
+      }
+    }
+    flush();
+    return specs;
+  }
+
+  function buildVChunkHTML(chunk, mode) {
+    const isSplit = mode === "split";
+    const lex = chunk.lex;
+    const colspan = isSplit ? 4 : 3;
+    const rows = new Array(chunk.items.length);
+    for (let i = 0; i < chunk.items.length; i++) {
+      const it = chunk.items[i];
+      if (it.kind === "hunk") {
+        rows[i] = '<tr class="hunk-row"><td colspan="' + colspan + '">' + escHTML(it.header) + "</td></tr>";
+      } else if (isSplit) {
+        rows[i] = buildSplitRowHTML(it.left, it.right, lex);
+      } else {
+        rows[i] = buildUnifiedRowHTML(it.line, lex);
+      }
+    }
+    const cols = isSplit
+      ? '<col class="col-ln"><col class="col-code"><col class="col-ln"><col class="col-code">'
+      : '<col class="col-ln"><col class="col-ln"><col>';
+    return '<table class="diff-table ' + (isSplit ? "split" : "unified") + '"><colgroup>' + cols + "</colgroup><tbody>" + rows.join("") + "</tbody></table>";
+  }
+
   function buildUnifiedChunksHTML(file) {
+    const lex = diffLexiconFor(file.path);
     const chunks = [];
     let rows = [];
     let rowCount = 0;
@@ -3770,20 +4546,7 @@
 
       for (const line of hunk.lines) {
         if (rowCount >= DIFF_CHUNK_ROWS) flush();
-        const side = line.kind === "del" ? "old" : "new";
-        const anchorLine = side === "old" ? line.oldLine : line.newLine;
-        const sigil = line.kind === "add" ? "+" : line.kind === "del" ? "-" : " ";
-        const oldTd = line.oldLine
-          ? '<td class="ln clickable"><span class="add-plus" aria-hidden="true">+</span>' + line.oldLine + "</td>"
-          : '<td class="ln"></td>';
-        const newTd = line.newLine
-          ? '<td class="ln clickable"><span class="add-plus" aria-hidden="true">+</span>' + line.newLine + "</td>"
-          : '<td class="ln"></td>';
-        rows.push(
-          '<tr class="dline ' + line.kind + '" data-side="' + side + '" data-line="' + (anchorLine || "") + '">' +
-          oldTd + newTd +
-          '<td class="code-cell clickable"><span class="sigil">' + sigil + "</span><span>" + (line.html || "") + "</span></td></tr>"
-        );
+        rows.push(buildUnifiedRowHTML(line, lex));
         rowCount++;
         estH += DIFF_ROW_H;
       }
@@ -3793,6 +4556,7 @@
   }
 
   function buildSplitChunksHTML(file) {
+    const lex = diffLexiconFor(file.path);
     const chunks = [];
     let rows = [];
     let rowCount = 0;
@@ -3817,33 +4581,7 @@
 
       for (const [left, right] of pairHunkLines(hunk.lines)) {
         if (rowCount >= DIFF_CHUNK_ROWS) flush();
-        let lHtml;
-        if (left) {
-          const lSide = left.kind === "del" ? "old" : "new";
-          const lNum = left.kind === "del" ? left.oldLine : left.newLine;
-          const cls = left.kind === "del" ? "del" : "ctx";
-          const attrs = ' data-side="' + lSide + '" data-line="' + (lNum || "") + '"';
-          const lnTd = left.oldLine
-            ? '<td class="ln clickable ' + cls + '"' + attrs + '><span class="add-plus" aria-hidden="true">+</span>' + left.oldLine + "</td>"
-            : '<td class="ln ' + cls + '"></td>';
-          lHtml = lnTd + '<td class="code-cell clickable ' + cls + '"' + attrs + "><span>" + (left.html || "") + "</span></td>";
-        } else {
-          lHtml = '<td class="ln empty-cell"></td><td class="code-cell empty-cell"></td>';
-        }
-
-        let rHtml;
-        if (right) {
-          const cls = right.kind === "add" ? "add" : "ctx";
-          const attrs = ' data-side="new" data-line="' + (right.newLine || "") + '"';
-          const lnTd = right.newLine
-            ? '<td class="ln clickable ' + cls + ' split-sep"' + attrs + '><span class="add-plus" aria-hidden="true">+</span>' + right.newLine + "</td>"
-            : '<td class="ln ' + cls + ' split-sep"></td>';
-          rHtml = lnTd + '<td class="code-cell clickable ' + cls + '"' + attrs + "><span>" + (right.html || "") + "</span></td>";
-        } else {
-          rHtml = '<td class="ln empty-cell split-sep"></td><td class="code-cell empty-cell"></td>';
-        }
-
-        rows.push('<tr class="dline">' + lHtml + rHtml + "</tr>");
+        rows.push(buildSplitRowHTML(left, right, lex));
         rowCount++;
         estH += DIFF_ROW_H;
       }
@@ -3990,6 +4728,7 @@
       return;
     }
 
+    ensureChunksForAnnotations(rec, needFindings ? fileFindings : null, needComments ? fileComments : null, comp);
     const idx = ensureRowIndex(rec);
 
     if (needFindings) {
@@ -5177,7 +5916,10 @@
           },
         }));
       });
-      const casesList = el("div", { class: "bench-cases-list" });
+      const topSpacer = el("div", { class: "bench-cases-spacer", "aria-hidden": "true" });
+      const rowsWrap = el("div", { class: "bench-cases-rows" });
+      const bottomSpacer = el("div", { class: "bench-cases-spacer", "aria-hidden": "true" });
+      const casesList = el("div", { class: "bench-cases-list", id: "bench-cases-list" }, [topSpacer, rowsWrap, bottomSpacer]);
       const casesCard = el("section", { class: "bench-cases-card", "aria-label": "Cases" }, [
         el("div", { class: "bench-cases-head" }, [
           el("div", { class: "bench-cases-title-group" }, [
@@ -5189,7 +5931,41 @@
         casesList,
       ]);
       container.appendChild(casesCard);
-      casesSection = { stats: casesStats, filterBar, list: casesList };
+      casesSection = {
+        stats: casesStats,
+        filterBar,
+        list: casesList,
+        scroller,
+        topSpacer,
+        rowsWrap,
+        bottomSpacer,
+        filtered: [],
+        rowH: 52,
+        overscan: 25,
+        lastStart: -1,
+        lastEnd: -1,
+        dirty: true,
+        rafId: 0,
+        lastVirtScrollTop: 0,
+      };
+      scroller.addEventListener("scroll", () => {
+        if (!benchView || !benchView.casesSection) return;
+        const cs = benchView.casesSection;
+        if (useSyncScroll()) {
+          const top = scroller.scrollTop;
+          if (Math.abs(top - cs.lastVirtScrollTop) < SYNC_SCROLL_MIN_DELTA_PX) return;
+          cs.lastVirtScrollTop = top;
+          if (cs.rafId) { cancelAnimationFrame(cs.rafId); cs.rafId = 0; }
+          renderBenchCasesWindow(false);
+          return;
+        }
+        if (!cs.rafId) {
+          cs.rafId = requestAnimationFrame(() => {
+            cs.rafId = 0;
+            renderBenchCasesWindow(false);
+          });
+        }
+      }, { passive: true });
     }
 
     benchView = {
@@ -5201,6 +5977,7 @@
       cmpNameEl,
       baseSelect,
       casesSection,
+      sparkKey: "",
       ro: null,
     };
 
@@ -5269,55 +6046,69 @@
     syncBenchCases();
   }
 
-  function syncBenchCases() {
+  function renderBenchCasesWindow(force) {
     if (!benchView || !benchView.casesSection) return;
-    const bench = state.payload.bench;
-    const allCases = bench.cases || [];
-    const { stats, filterBar, list } = benchView.casesSection;
-    const baseId = state.benchBaseline;
-    const cmpId = state.benchCompare;
-
-    let flippedCount = 0;
-    let failedCount = 0;
-    allCases.forEach((c) => {
-      const st = c.status || {};
-      const bs = st[baseId] || "";
-      const cs = st[cmpId] || "";
-      if (bs !== cs) flippedCount++;
-      if (String(cs).toLowerCase() === "fail" || String(cs).toLowerCase() === "failed" || String(cs).toLowerCase() === "error") failedCount++;
-    });
-    stats.textContent = allCases.length + " total · " + flippedCount + " flipped · " + failedCount + " failed";
-
-    const filter = state.benchCaseFilter || "all";
-    filterBar.querySelectorAll("button[data-filter]").forEach((b) => {
-      const on = b.dataset.filter === filter;
-      b.classList.toggle("on", on);
-      b.setAttribute("aria-pressed", String(on));
-    });
-
-    const visible = allCases.filter((c) => {
-      const st = c.status || {};
-      const bs = st[baseId] || "";
-      const cs = st[cmpId] || "";
-      if (filter === "flipped") return bs !== cs;
-      if (filter === "failed") {
-        const s = String(cs).toLowerCase();
-        return s === "fail" || s === "failed" || s === "error";
+    const cs = benchView.casesSection;
+    const visible = cs.filtered;
+    const total = visible.length;
+    if (!total) {
+      if (force || cs.lastStart !== -2) {
+        cs.topSpacer.style.height = "0px";
+        cs.bottomSpacer.style.height = "0px";
+        cs.rowsWrap.innerHTML = "";
+        cs.rowsWrap.appendChild(el("div", { class: "bench-cases-empty", text: "No cases match this filter." }));
+        cs.lastStart = -2;
+        cs.lastEnd = -2;
+        cs.dirty = false;
       }
-      return true;
-    });
-
-    list.innerHTML = "";
-    if (!visible.length) {
-      list.appendChild(el("div", { class: "bench-cases-empty", text: "No cases match this filter." }));
       return;
     }
 
+    const rowH = cs.rowH;
+    const overscan = cs.overscan;
+    let start = 0;
+    let end = total;
+    if (cs.list.isConnected && cs.scroller.isConnected) {
+      cs.lastVirtScrollTop = cs.scroller.scrollTop;
+      const listRect = cs.list.getBoundingClientRect();
+      const scrollerRect = cs.scroller.getBoundingClientRect();
+      const relTop = listRect.top - scrollerRect.top;
+      const viewH = cs.scroller.clientHeight || window.innerHeight || 800;
+      const visStartPx = Math.max(0, -relTop);
+      const visEndPx = Math.max(0, viewH - relTop);
+      start = Math.max(0, Math.floor(visStartPx / rowH) - overscan);
+      end = Math.min(total, Math.max(Math.ceil(visEndPx / rowH) + overscan, start + 1));
+    } else {
+      const viewH = window.innerHeight || 800;
+      end = Math.min(total, Math.ceil(viewH / rowH) + overscan);
+    }
+
+    if (!force && !cs.dirty && start === cs.lastStart && end === cs.lastEnd) return;
+    cs.lastStart = start;
+    cs.lastEnd = end;
+    cs.dirty = false;
+
+    const baseId = state.benchBaseline;
+    const cmpId = state.benchCompare;
     const comp = state.benchComposer;
-    visible.forEach((c) => {
+    const commentsByCase = new Map();
+    for (let i = 0; i < state.benchComments.length; i++) {
+      const n = state.benchComments[i];
+      if (!n.case) continue;
+      let arr = commentsByCase.get(n.case);
+      if (!arr) { arr = []; commentsByCase.set(n.case, arr); }
+      arr.push(n);
+    }
+
+    cs.topSpacer.style.height = (start * rowH) + "px";
+    cs.bottomSpacer.style.height = ((total - end) * rowH) + "px";
+
+    const frag = document.createDocumentFragment();
+    for (let i = start; i < end; i++) {
+      const c = visible[i];
       const st = c.status || {};
       const bs = st[baseId] || "—";
-      const cs = st[cmpId] || "—";
+      const cmpStatus = st[cmpId] || "—";
       const noteText = (c.note && (c.note[cmpId] || c.note[baseId] || c.note[""])) || "";
       const group = el("div", { class: "bench-case-group", dataset: { caseId: c.id } });
       const addBtn = el("button", {
@@ -5341,13 +6132,13 @@
         el("div", { class: "bench-case-right" }, [
           el("span", { class: "bench-status " + caseStatusClass(bs), text: bs }),
           el("span", { class: "bench-case-arrow", "aria-hidden": "true", text: "→" }),
-          el("span", { class: "bench-status " + caseStatusClass(cs), text: cs }),
+          el("span", { class: "bench-status " + caseStatusClass(cmpStatus), text: cmpStatus }),
           addBtn,
         ]),
       ]));
 
-      const notes = state.benchComments.filter((n) => n.case && n.case === c.id);
-      if (notes.length) {
+      const notes = commentsByCase.get(c.id);
+      if (notes && notes.length) {
         const notesSlot = el("div", { class: "bench-row-notes" });
         notes.forEach((n) => {
           notesSlot.appendChild(noteCard(n, n.run ? benchRunLabel(n.run) : "", () => removeWithUndo("benchComments", n)));
@@ -5360,8 +6151,53 @@
         renderBenchComposerInto(composerSlot, c.label, comp);
         group.appendChild(composerSlot);
       }
-      list.appendChild(group);
+      frag.appendChild(group);
+    }
+    cs.rowsWrap.innerHTML = "";
+    cs.rowsWrap.appendChild(frag);
+  }
+
+  function syncBenchCases() {
+    if (!benchView || !benchView.casesSection) return;
+    const bench = state.payload.bench;
+    const allCases = bench.cases || [];
+    const cs = benchView.casesSection;
+    const { stats, filterBar } = cs;
+    const baseId = state.benchBaseline;
+    const cmpId = state.benchCompare;
+
+    let flippedCount = 0;
+    let failedCount = 0;
+    for (let i = 0; i < allCases.length; i++) {
+      const st = allCases[i].status || {};
+      const bs = st[baseId] || "";
+      const cmpStatus = st[cmpId] || "";
+      if (bs !== cmpStatus) flippedCount++;
+      const s = String(cmpStatus).toLowerCase();
+      if (s === "fail" || s === "failed" || s === "error") failedCount++;
+    }
+    stats.textContent = allCases.length + " total · " + flippedCount + " flipped · " + failedCount + " failed";
+
+    const filter = state.benchCaseFilter || "all";
+    filterBar.querySelectorAll("button[data-filter]").forEach((b) => {
+      const on = b.dataset.filter === filter;
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-pressed", String(on));
     });
+
+    cs.filtered = filter === "all" ? allCases : allCases.filter((c) => {
+      const st = c.status || {};
+      const bs = st[baseId] || "";
+      const cmpStatus = st[cmpId] || "";
+      if (filter === "flipped") return bs !== cmpStatus;
+      if (filter === "failed") {
+        const s = String(cmpStatus).toLowerCase();
+        return s === "fail" || s === "failed" || s === "error";
+      }
+      return true;
+    });
+    cs.dirty = true;
+    renderBenchCasesWindow(true);
   }
 
   function syncBenchSelection() {
@@ -5378,14 +6214,19 @@
     if (!benchView) return;
     const bench = state.payload.bench;
     syncBenchHero();
+    const nextSparkKey = state.benchBaseline + "\0" + state.benchCompare;
+    const rebuildSparks = benchView.sparkKey !== nextSparkKey;
+    benchView.sparkKey = nextSparkKey;
     benchView.metricRows.forEach((rec) => {
       const on = rec.idx === state.benchMetricIdx;
       rec.row.classList.toggle("active", on);
       rec.row.setAttribute("aria-selected", String(on));
       const v = rec.metric.values ? rec.metric.values[state.benchCompare] : undefined;
       rec.valNum.textContent = formatBenchVal(v);
-      rec.sparkCell.innerHTML = "";
-      rec.sparkCell.appendChild(buildBenchSparkSVG(bench, rec.metric));
+      if (rebuildSparks) {
+        rec.sparkCell.innerHTML = "";
+        rec.sparkCell.appendChild(buildBenchSparkSVG(bench, rec.metric));
+      }
       const d = computeBenchDelta(rec.metric, state.benchBaseline, state.benchCompare);
       rec.deltaEl.textContent = d.text;
       rec.deltaEl.className = "bench-delta " + d.cls;

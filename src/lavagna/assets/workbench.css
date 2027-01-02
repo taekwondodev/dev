@@ -580,6 +580,7 @@ kbd {
   border: 1px solid var(--line-soft);
   border-radius: var(--radius);
   overflow: clip;
+  contain: layout style;
 }
 .diff-card[hidden] { display: none; }
 .diff-card.is-critical {
@@ -659,6 +660,11 @@ kbd {
   contain-intrinsic-block-size: auto 1600px;
 }
 .diff-chunk.has-inline { content-visibility: visible; }
+.diff-vchunk {
+  width: 100%;
+  content-visibility: visible;
+  contain-intrinsic-block-size: none;
+}
 
 .diff-table {
   width: 100%;
@@ -706,7 +712,8 @@ kbd {
 }
 .ln.clickable { cursor: pointer; }
 .code-cell.clickable { cursor: pointer; }
-.ln .add-plus {
+.ln.clickable::after {
+  content: "+";
   position: absolute;
   left: 3px;
   top: 2px;
@@ -721,11 +728,11 @@ kbd {
   pointer-events: none;
 }
 @media (hover: hover) and (pointer: fine) {
-  .dline:hover .ln.clickable .add-plus { opacity: 1; }
+  .dline:hover .ln.clickable::after { opacity: 1; }
   .dline:hover td.code-cell:not(.add):not(.del):not(.selected) { background: var(--surface-2); }
 }
 @media (hover: none) {
-  .ln .add-plus { opacity: 0.5; }
+  .ln.clickable::after { opacity: 0.5; }
 }
 
 .code-cell {
@@ -1398,7 +1405,6 @@ kbd {
   place-items: center;
   padding: 0;
   opacity: 0;
-  will-change: opacity;
 }
 .block-add-btn:focus-visible { opacity: 1; }
 @media (hover: hover) and (pointer: fine) {
@@ -1746,7 +1752,6 @@ kbd {
   border-radius: 999px;
   background: var(--line-strong);
   cursor: grab;
-  will-change: transform;
 }
 @media (hover: hover) and (pointer: fine) {
   .hscroll-thumb:hover { background: var(--muted); }
@@ -2419,6 +2424,11 @@ kbd {
 }
 :root.rex-pane .diagram-frame {
   contain: layout style paint;
+}
+:root.rex-pane .vis-stage-wrap.bg-checker,
+:root.rex-pane .vis-stage-scroll.bg-checker {
+  background-image: none;
+  background-color: var(--surface-2);
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -142,6 +142,7 @@ export const lavagnaPaneCompileFlags = [
 ] as const
 
 export const lavagnaPaneFrameworks = [
+  'Accelerate',
   'AppKit',
   'CoreGraphics',
   'Foundation',

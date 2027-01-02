@@ -1,3 +1,4 @@
+#import <Accelerate/Accelerate.h>
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
@@ -279,6 +280,7 @@ static BOOL theme_is_dark(PaneRGB bg) {
 @property (nonatomic, assign) BOOL loaded;
 @property (nonatomic, assign) BOOL snapshotting;
 @property (nonatomic, assign) BOOL awaitingAck;
+@property (nonatomic, assign) BOOL ackJustCleared;
 @property (nonatomic, assign) uint64_t ackSeq;
 @property (nonatomic, assign) BOOL dirty;
 @property (nonatomic, assign) BOOL frameScheduled;
@@ -291,6 +293,8 @@ static BOOL theme_is_dark(PaneRGB bg) {
 @property (nonatomic, assign) double pendingScrollDy;
 @property (nonatomic, assign) double pendingScrollX;
 @property (nonatomic, assign) double pendingScrollY;
+@property (nonatomic, assign) BOOL scrollLowResActive;
+@property (nonatomic, assign) uint64_t scrollSettleSeq;
 
 @property (nonatomic, assign) uint32_t shmSeq;
 @property (nonatomic, assign) int imgSlot;
@@ -582,12 +586,25 @@ static BOOL theme_is_dark(PaneRGB bg) {
     NSString *inject = @"(function(){"
         "let scheduled = false;"
         "let suppressScrollPingUntil = 0;"
+        "let lastScrollX = -1, lastScrollY = -1, lastScrollEl = null, lastScrollAt = 0;"
         "function ping(){"
         "  if (scheduled) return; scheduled = true;"
         "  requestAnimationFrame(function(){ scheduled = false; try { window.webkit.messageHandlers.dlvpDirty.postMessage(1); } catch(e){} });"
         "}"
         "window.__dlvpPing = ping;"
         "window.__dlvpScroll = function(x,y,dx,dy){"
+        "  const now = performance.now();"
+        "  if (dx === 0 && lastScrollEl && (lastScrollEl === window || lastScrollEl.isConnected) && (now - lastScrollAt) < 150 && Math.abs(x - lastScrollX) < 4 && Math.abs(y - lastScrollY) < 4) {"
+        "    if (lastScrollEl === window) {"
+        "      const py = window.scrollY;"
+        "      window.scrollBy(0, dy);"
+        "      if (window.scrollY !== py) { lastScrollAt = now; suppressScrollPingUntil = now + 90; return true; }"
+        "    } else {"
+        "      const prevT = lastScrollEl.scrollTop;"
+        "      lastScrollEl.scrollTop += dy;"
+        "      if (lastScrollEl.scrollTop !== prevT) { lastScrollAt = now; suppressScrollPingUntil = now + 90; return true; }"
+        "    }"
+        "  }"
         "  let el = document.elementFromPoint(x, y);"
         "  if (el && dx !== 0) el.dispatchEvent(new WheelEvent('wheel', {bubbles:true, cancelable:true, clientX:x, clientY:y, deltaX:dx, deltaY:dy}));"
         "  let cur = el;"
@@ -602,7 +619,7 @@ static BOOL theme_is_dark(PaneRGB bg) {
         "        const prevT = cur.scrollTop, prevL = cur.scrollLeft;"
         "        if (canY) cur.scrollTop += dy;"
         "        if (canX) cur.scrollLeft += dx;"
-        "        if (cur.scrollTop !== prevT || cur.scrollLeft !== prevL) { suppressScrollPingUntil = performance.now() + 90; return true; }"
+        "        if (cur.scrollTop !== prevT || cur.scrollLeft !== prevL) { lastScrollX = x; lastScrollY = y; lastScrollEl = cur; lastScrollAt = now; suppressScrollPingUntil = now + 90; return true; }"
         "      }"
         "    }"
         "    cur = cur.parentElement;"
@@ -610,7 +627,8 @@ static BOOL theme_is_dark(PaneRGB bg) {
         "  const px = window.scrollX, py = window.scrollY;"
         "  window.scrollBy(dx, dy);"
         "  const moved = (window.scrollX !== px || window.scrollY !== py);"
-        "  if (moved) suppressScrollPingUntil = performance.now() + 90;"
+        "  if (moved) { lastScrollX = x; lastScrollY = y; lastScrollEl = window; lastScrollAt = now; suppressScrollPingUntil = now + 90; }"
+        "  else { lastScrollEl = null; }"
         "  return moved;"
         "};"
         "window.__dlvpEdit = function(cmd){"
@@ -687,7 +705,7 @@ static BOOL theme_is_dark(PaneRGB bg) {
         "  navigator.clipboard.writeText = function(t){ try { window.webkit.messageHandlers.dlvpCopy.postMessage(String(t)); } catch(e){} return origWrite(t).catch(function(){}); };"
         "}"
         "document.addEventListener('DOMContentLoaded', function(){"
-        "  const mo = new MutationObserver(ping);"
+        "  const mo = new MutationObserver(function(){ if (performance.now() < suppressScrollPingUntil) return; ping(); });"
         "  mo.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });"
         "  window.addEventListener('scroll', function(){ if (performance.now() < suppressScrollPingUntil) return; ping(); }, true);"
         "  window.addEventListener('input', ping, true);"
@@ -784,6 +802,8 @@ static BOOL theme_is_dark(PaneRGB bg) {
 
 - (void)handleResize {
     if (self.exiting) return;
+    self.scrollLowResActive = NO;
+    self.scrollSettleSeq++;
     [self queryTerminalSize];
     CGFloat cw = [self cssW];
     CGFloat ch = [self cssH];
@@ -906,13 +926,18 @@ static BOOL theme_is_dark(PaneRGB bg) {
 
 - (void)flushPendingWork {
     if (self.exiting || !self.loaded || self.dumpPngPath.length > 0) return;
-    if (self.snapshotting || self.awaitingAck) return;
     if (!self.scrollingInFlight && (self.pendingScrollDx != 0.0 || self.pendingScrollDy != 0.0)) {
         [self flushPendingScroll];
         return;
     }
+    if (self.snapshotting || self.awaitingAck) return;
     if (self.dirty) {
-        [self markDirty];
+        if (self.ackJustCleared) {
+            self.ackJustCleared = NO;
+            [self takeAndEmitSnapshot];
+        } else {
+            [self markDirty];
+        }
     }
 }
 
@@ -921,6 +946,11 @@ static BOOL theme_is_dark(PaneRGB bg) {
     self.dirtyGen++;
     self.dirty = YES;
     if (self.snapshotting || self.awaitingAck || self.frameScheduled) return;
+    if (self.ackJustCleared) {
+        self.ackJustCleared = NO;
+        [self takeAndEmitSnapshot];
+        return;
+    }
     double elapsed = monotonic_ms() - self.lastFrameMs;
     if (self.lastFrameMs == 0.0 || elapsed >= 15.0) {
         [self takeAndEmitSnapshot];
@@ -943,16 +973,18 @@ static BOOL theme_is_dark(PaneRGB bg) {
     if (self.exiting || !self.loaded || self.snapshotting || self.awaitingAck) return;
     self.snapshotting = YES;
     self.dirty = NO;
+    self.ackJustCleared = NO;
     self.lastFrameMs = monotonic_ms();
 
     CGFloat cw = [self cssW];
     CGFloat ch = [self cssH];
-    int targetW = self.xpix;
-    int targetH = self.ypix;
+    BOOL lowRes = self.scrollLowResActive && self.scale >= 2.0;
+    int targetW = lowRes ? MAX(1, self.xpix / 2) : self.xpix;
+    int targetH = lowRes ? MAX(1, self.ypix / 2) : self.ypix;
 
     WKSnapshotConfiguration *cfg = [[WKSnapshotConfiguration alloc] init];
     cfg.rect = NSMakeRect(0, 0, cw, ch);
-    cfg.snapshotWidth = @(cw);
+    cfg.snapshotWidth = @(lowRes ? (cw / 2.0) : cw);
     cfg.afterScreenUpdates = YES;
 
     __weak typeof(self) weakSelf = self;
@@ -965,7 +997,17 @@ static BOOL theme_is_dark(PaneRGB bg) {
                 NSRect proposed = NSMakeRect(0, 0, cw, ch);
                 CGImageRef cgImg = [image CGImageForProposedRect:&proposed context:nil hints:nil];
                 if (cgImg) {
-                    [s emitKittyShmCGImage:cgImg width:targetW height:targetH];
+                    int emitW = targetW;
+                    int emitH = targetH;
+                    size_t actualW = CGImageGetWidth(cgImg);
+                    size_t actualH = CGImageGetHeight(cgImg);
+                    if (actualW > 0 && actualH > 0 &&
+                        abs((int)actualW - targetW) <= 2 &&
+                        abs((int)actualH - targetH) <= 2) {
+                        emitW = (int)actualW;
+                        emitH = (int)actualH;
+                    }
+                    [s emitKittyShmCGImage:cgImg width:emitW height:emitH];
                 }
             }
             s.snapshotting = NO;
@@ -975,7 +1017,9 @@ static BOOL theme_is_dark(PaneRGB bg) {
 }
 
 - (void)emitKittyShmCGImage:(CGImageRef)cgImg width:(int)w height:(int)h {
-    size_t byteCount = (size_t)w * (size_t)h * 4;
+    if (w <= 0 || h <= 0) return;
+    size_t dstRowBytes = (size_t)w * 3;
+    size_t byteCount = dstRowBytes * (size_t)h;
     char shmName[32];
     snprintf(shmName, sizeof(shmName), "/dlvp_%d_%u", (int)getpid(), self.shmSeq++);
     shm_unlink(shmName);
@@ -993,20 +1037,96 @@ static BOOL theme_is_dark(PaneRGB bg) {
         return;
     }
 
-    CGContextRef ctx = CGBitmapContextCreate(
-        ptr, (size_t)w, (size_t)h, 8, (size_t)w * 4, self.colorSpace,
-        (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
-    );
-    if (!ctx) {
-        munmap(ptr, byteCount);
-        shm_unlink(shmName);
-        return;
+    vImage_Buffer dst = {
+        .data = ptr,
+        .height = (vImagePixelCount)h,
+        .width = (vImagePixelCount)w,
+        .rowBytes = dstRowBytes,
+    };
+
+    BOOL converted = NO;
+    if (CGImageGetWidth(cgImg) == (size_t)w &&
+        CGImageGetHeight(cgImg) == (size_t)h &&
+        CGImageGetBitsPerPixel(cgImg) == 32 &&
+        CGImageGetBitsPerComponent(cgImg) == 8) {
+        CGDataProviderRef provider = CGImageGetDataProvider(cgImg);
+        CFDataRef rawData = provider ? CGDataProviderCopyData(provider) : NULL;
+        if (rawData) {
+            size_t srcRowBytes = CGImageGetBytesPerRow(cgImg);
+            CFIndex rawLen = CFDataGetLength(rawData);
+            if (srcRowBytes >= (size_t)w * 4 &&
+                rawLen > 0 &&
+                (size_t)rawLen >= srcRowBytes * (size_t)h) {
+                CGBitmapInfo bitmapInfo = CGImageGetBitmapInfo(cgImg);
+                CGBitmapInfo byteOrder = bitmapInfo & kCGBitmapByteOrderMask;
+                CGImageAlphaInfo alphaInfo = (CGImageAlphaInfo)(bitmapInfo & kCGBitmapAlphaInfoMask);
+                BOOL isFirst = (alphaInfo == kCGImageAlphaPremultipliedFirst ||
+                                alphaInfo == kCGImageAlphaNoneSkipFirst ||
+                                alphaInfo == kCGImageAlphaFirst);
+                BOOL isLast = (alphaInfo == kCGImageAlphaPremultipliedLast ||
+                               alphaInfo == kCGImageAlphaNoneSkipLast ||
+                               alphaInfo == kCGImageAlphaLast);
+                vImage_Buffer src = {
+                    .data = (void *)CFDataGetBytePtr(rawData),
+                    .height = (vImagePixelCount)h,
+                    .width = (vImagePixelCount)w,
+                    .rowBytes = srcRowBytes,
+                };
+                vImage_Error err = kvImageInternalError;
+                if (byteOrder == kCGBitmapByteOrder32Little && isFirst) {
+                    err = vImageConvert_BGRA8888toRGB888(&src, &dst, kvImageNoFlags);
+                } else if ((byteOrder == kCGBitmapByteOrder32Big || byteOrder == kCGBitmapByteOrderDefault) && isLast) {
+                    err = vImageConvert_RGBA8888toRGB888(&src, &dst, kvImageNoFlags);
+                } else if ((byteOrder == kCGBitmapByteOrder32Big || byteOrder == kCGBitmapByteOrderDefault) && isFirst) {
+                    err = vImageConvert_ARGB8888toRGB888(&src, &dst, kvImageNoFlags);
+                }
+                converted = (err == kvImageNoError);
+            }
+            CFRelease(rawData);
+        }
     }
-    CGContextSetBlendMode(ctx, kCGBlendModeCopy);
-    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), cgImg);
-    CGContextRelease(ctx);
+
+    if (!converted) {
+        size_t rgbaRowBytes = (size_t)w * 4;
+        size_t rgbaBytes = rgbaRowBytes * (size_t)h;
+        void *rgbaBuf = malloc(rgbaBytes);
+        if (!rgbaBuf) {
+            munmap(ptr, byteCount);
+            shm_unlink(shmName);
+            return;
+        }
+        CGContextRef ctx = CGBitmapContextCreate(
+            rgbaBuf, (size_t)w, (size_t)h, 8, rgbaRowBytes, self.colorSpace,
+            (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
+        );
+        if (!ctx) {
+            free(rgbaBuf);
+            munmap(ptr, byteCount);
+            shm_unlink(shmName);
+            return;
+        }
+        CGContextSetBlendMode(ctx, kCGBlendModeCopy);
+        CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), cgImg);
+        CGContextRelease(ctx);
+        vImage_Buffer src = {
+            .data = rgbaBuf,
+            .height = (vImagePixelCount)h,
+            .width = (vImagePixelCount)w,
+            .rowBytes = rgbaRowBytes,
+        };
+        vImage_Error err = vImageConvert_RGBA8888toRGB888(&src, &dst, kvImageNoFlags);
+        free(rgbaBuf);
+        if (err != kvImageNoError) {
+            munmap(ptr, byteCount);
+            shm_unlink(shmName);
+            return;
+        }
+    }
     munmap(ptr, byteCount);
 
+    if (g_shm_ring[g_shm_ring_idx][0] != '\0') {
+        shm_unlink(g_shm_ring[g_shm_ring_idx]);
+    }
     strlcpy(g_shm_ring[g_shm_ring_idx], shmName, sizeof(g_shm_ring[0]));
     g_shm_ring_idx = (g_shm_ring_idx + 1) % SHM_RING;
 
@@ -1017,7 +1137,7 @@ static BOOL theme_is_dark(PaneRGB bg) {
 
     NSMutableString *seq = [NSMutableString stringWithCapacity:256];
     [seq appendString:@"\x1b[?2026h\x1b[H"];
-    [seq appendFormat:@"\x1b_Ga=t,f=32,s=%d,v=%d,S=%zu,t=s,i=%u;%@\x1b\\", w, h, byteCount, imgId, b64Name];
+    [seq appendFormat:@"\x1b_Ga=t,f=24,s=%d,v=%d,S=%zu,t=s,i=%u;%@\x1b\\", w, h, byteCount, imgId, b64Name];
     [seq appendFormat:@"\x1b_Ga=p,i=%u,p=1,c=%d,r=%d,C=1,q=2\x1b\\", imgId, self.cols, self.rows];
     if (self.hasPrevImg) {
         [seq appendFormat:@"\x1b_Ga=d,d=i,i=%u,q=2\x1b\\", prevId];
@@ -1051,6 +1171,19 @@ static BOOL theme_is_dark(PaneRGB bg) {
 
 - (void)queueWheelAtCssX:(double)cssX cssY:(double)cssY dx:(double)dx dy:(double)dy {
     if (!self.loaded || (dx == 0.0 && dy == 0.0)) return;
+    if (self.scale >= 2.0) {
+        self.scrollLowResActive = YES;
+        uint64_t mySeq = ++self.scrollSettleSeq;
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(55 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            __strong typeof(self) s = weakSelf;
+            if (!s || s.exiting) return;
+            if (s.scrollSettleSeq == mySeq && s.scrollLowResActive) {
+                s.scrollLowResActive = NO;
+                [s markDirty];
+            }
+        });
+    }
     self.pendingScrollX = cssX;
     self.pendingScrollY = cssY;
     self.pendingScrollDx += dx;
@@ -1059,7 +1192,7 @@ static BOOL theme_is_dark(PaneRGB bg) {
 }
 
 - (void)flushPendingScroll {
-    if (self.exiting || !self.loaded || self.scrollingInFlight || self.snapshotting || self.awaitingAck) return;
+    if (self.exiting || !self.loaded || self.scrollingInFlight) return;
     if (self.pendingScrollDx == 0.0 && self.pendingScrollDy == 0.0) return;
     double dx = self.pendingScrollDx;
     double dy = self.pendingScrollDy;
@@ -1143,6 +1276,10 @@ static BOOL theme_is_dark(PaneRGB bg) {
         return;
     }
 
+    if (b == 0 || b == 2) {
+        self.scrollLowResActive = NO;
+        self.scrollSettleSeq++;
+    }
     if (b == 0) {
         if (pressed) {
             [self.window makeFirstResponder:self.webView];
@@ -1248,6 +1385,8 @@ static BOOL theme_is_dark(PaneRGB bg) {
 }
 
 - (void)dispatchKeyCodePoint:(uint32_t)cp mods:(NSEventModifierFlags)mods {
+    self.scrollLowResActive = NO;
+    self.scrollSettleSeq++;
     if ((cp == 'q' || cp == 'Q') && (mods & NSEventModifierFlagControl)) {
         [self quitCleanly];
         return;
@@ -1437,6 +1576,7 @@ static BOOL theme_is_dark(PaneRGB bg) {
                         NSUInteger bodyLen = j - (i + 2);
                         if (bodyLen >= 1 && bytes[i + 2] == 'G') {
                             self.awaitingAck = NO;
+                            self.ackJustCleared = YES;
                         }
                         i = j + 2;
                         done = YES;
