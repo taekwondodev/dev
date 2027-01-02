@@ -6,6 +6,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -41,10 +42,44 @@ const gitCommit = (message: string, cwd: string) =>
     cwd
   )
 const { claim, passed } = makeClaims()
-const stoppedCleaners = new Set<number>()
+const trackedCleaners = new Set<number>()
 const cleanupMarkers = join(sandbox, 'cleanup-markers')
 mkdirSync(cleanupMarkers)
 let launcher: ReturnType<typeof spawn> | undefined
+const collectCleanerPids = (): number[] => {
+  const pids = new Set(trackedCleaners)
+  try {
+    for (const file of readdirSync(cleanupMarkers)) {
+      if (!file.endsWith('.json')) continue
+      try {
+        const pid = JSON.parse(readFileSync(join(cleanupMarkers, file), 'utf8')) as unknown
+        if (typeof pid === 'number' && Number.isInteger(pid) && pid > 0) pids.add(pid)
+      } catch {}
+    }
+  } catch {}
+  return [...pids]
+}
+const emergencyCleanup = (): void => {
+  for (const pid of collectCleanerPids())
+    try {
+      process.kill(pid, 'SIGKILL')
+    } catch {}
+  if (launcher?.exitCode === null && launcher.signalCode === null)
+    try {
+      launcher.kill('SIGKILL')
+    } catch {}
+  try {
+    rmSync(sandbox, { recursive: true, force: true })
+  } catch {}
+}
+process.on('SIGTERM', () => {
+  emergencyCleanup()
+  process.exit(143)
+})
+process.on('SIGINT', () => {
+  emergencyCleanup()
+  process.exit(130)
+})
 const waitFor = (ready: () => boolean, message: string) =>
   waitUntil(message, ready, Boolean, { attempts: 800, intervalMs: 25 })
 
@@ -305,9 +340,6 @@ try {
   const driverPath = removeInstallation
     ? join(worktree, 'tests', 'workspace', 'workspace-launcher-tui-driver.ts')
     : fileURLToPath(new URL('./workspace-launcher-tui-driver.ts', import.meta.url))
-  process.stdout.write(
-    `\nDEV_LAUNCHER_TUI_INPUTS ${JSON.stringify({ TASK: taskId, REPO: repo, WORKTREE: worktree, CRASHED_TASK: crashed?.taskId ?? '' })}\n`
-  )
   signal('STARTING_LAUNCHER')
   const child = spawn(
     process.execPath,
@@ -336,6 +368,10 @@ try {
     }
   )
   launcher = child
+  assert.ok(child.pid !== undefined, 'launcher driver spawned without a PID')
+  process.stdout.write(
+    `\nDEV_LAUNCHER_TUI_INPUTS ${JSON.stringify({ TASK: taskId, REPO: repo, WORKTREE: worktree, CRASHED_TASK: crashed?.taskId ?? '', DRIVER_PID: String(child.pid) })}\n`
+  )
   const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
     resolveExit => {
       child.once('exit', (code, exitSignal) => resolveExit({ code, signal: exitSignal }))
@@ -357,10 +393,10 @@ try {
     exitCleaner = JSON.parse(
       readFileSync(join(cleanupMarkers, 'graceful-exit.json'), 'utf8')
     ) as number
-    stoppedCleaners.add(exitCleaner)
+    trackedCleaners.add(exitCleaner)
     await waitFor(
       () => child.exitCode !== null || child.signalCode !== null,
-      'launcher exit waited for the stopped cleanup process'
+      'launcher exit waited for the gated cleanup process'
     )
   }
   const exit = await exited
@@ -368,8 +404,8 @@ try {
     const expiredLogPath = expiredLog
     process.kill(exitCleaner, 0)
     assert.ok(existsSync(exitExpired), 'cleanup was still unfinished when the launcher exited')
-    process.kill(exitCleaner, 'SIGCONT')
-    stoppedCleaners.delete(exitCleaner)
+    writeFileSync(join(cleanupMarkers, 'release-cleanup'), '')
+    trackedCleaners.delete(exitCleaner)
     await waitFor(
       () => !existsSync(startupExpired) && !existsSync(exitExpired) && !existsSync(expiredLogPath),
       'graceful-exit cleanup did not delete expired history and owner-authorized attempt logs after launcher exit'
@@ -452,15 +488,25 @@ try {
     `\nDEV_LAUNCHER_TUI_PROBE_PASSED ${JSON.stringify({ checks: passed, fixture: sandbox, exitCode: exit.code })}\n`
   )
 } finally {
-  for (const pid of stoppedCleaners) process.kill(pid, 'SIGKILL')
-  const running = launcher
-  if (running?.exitCode === null && running.signalCode === null) {
-    const exited = new Promise<void>(resolveExit => {
-      running.once('exit', () => resolveExit())
-    })
-    running.kill('SIGKILL')
-    await exited
+  try {
+    for (const pid of collectCleanerPids())
+      try {
+        process.kill(pid, 'SIGKILL')
+      } catch {}
+    const running = launcher
+    if (running?.exitCode === null && running.signalCode === null) {
+      const exited = new Promise<void>(resolveExit => {
+        running.once('exit', () => resolveExit())
+      })
+      try {
+        running.kill('SIGKILL')
+      } catch {}
+      await exited
+    }
+    try {
+      await awaitCleanupExits(cleanupMarkers)
+    } catch {}
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true })
   }
-  await awaitCleanupExits(cleanupMarkers)
-  rmSync(sandbox, { recursive: true, force: true })
 }

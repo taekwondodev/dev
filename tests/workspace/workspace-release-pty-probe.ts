@@ -55,37 +55,53 @@ try {
   )
 
   const lifecycle = await openLifecycle({ root })
-  const conversationAt = (name: string) => {
-    const sessionFile = join(dataHome, `${name}.jsonl`)
-    writeFileSync(sessionFile, '{}\n', { mode: 0o600 })
-    return { sessionId: `release-pty-${name}`, sessionFile, dataHome }
-  }
-  const unfinishedCheckout = join(sandbox, 'unfinished')
-  git(['worktree', 'add', '--quiet', '-b', 'unfinished', unfinishedCheckout, 'main'], repo)
-  const unfinishedOwner = await lifecycle.attach({
-    conversation: conversationAt('unfinished'),
-    cwd: unfinishedCheckout,
-  })
-  const unfinishedTask = ready(await unfinishedOwner.authorize({ kind: 'write' })).taskId
-  const unfinished = ready(await unfinishedOwner.authorize({ kind: 'delegated-write' }))
-  await unfinishedOwner.close()
-  if (unfinishedTask === undefined) throw new Error('The unfinished fixture carries no task')
-  writeFileSync(join(unfinished.checkout, 'tracked.txt'), 'undelivered edit\n')
+  let unfinishedTask: WorkspaceGrant['taskId']
+  let unfinished: WorkspaceGrant
+  let taskId: WorkspaceGrant['taskId']
+  let unfinishedCheckout: string
+  let artifacts: string
+  let handoff: string
+  try {
+    const conversationAt = (name: string) => {
+      const sessionFile = join(dataHome, `${name}.jsonl`)
+      writeFileSync(sessionFile, '{}\n', { mode: 0o600 })
+      return { sessionId: `release-pty-${name}`, sessionFile, dataHome }
+    }
+    unfinishedCheckout = join(sandbox, 'unfinished')
+    git(['worktree', 'add', '--quiet', '-b', 'unfinished', unfinishedCheckout, 'main'], repo)
+    const unfinishedOwner = await lifecycle.attach({
+      conversation: conversationAt('unfinished'),
+      cwd: unfinishedCheckout,
+    })
+    try {
+      unfinishedTask = ready(await unfinishedOwner.authorize({ kind: 'write' })).taskId
+      unfinished = ready(await unfinishedOwner.authorize({ kind: 'delegated-write' }))
+    } finally {
+      await unfinishedOwner.close()
+    }
+    if (unfinishedTask === undefined) throw new Error('The unfinished fixture carries no task')
+    writeFileSync(join(unfinished.checkout, 'tracked.txt'), 'undelivered edit\n')
 
-  const owner = await lifecycle.attach({ conversation: conversationAt('owner'), cwd: repo })
-  const { taskId } = ready(await owner.authorize({ kind: 'write' }))
-  const worktrees = [
-    ready(await owner.authorize({ kind: 'delegated-write' })).checkout,
-    ready(await owner.authorize({ kind: 'delegated-write' })).checkout,
-  ]
-  await owner.close()
-  if (taskId === undefined) throw new Error('The fixture worktree carries no task')
-  const artifacts = join(root, 'artifacts', taskId)
-  const handoff = join(artifacts, 'handoff.md')
-  mkdirSync(artifacts, { recursive: true })
-  writeFileSync(handoff, 'keep until confirmation\n')
-  for (const worktree of worktrees) rmSync(worktree, { recursive: true, force: true })
-  await lifecycle.close()
+    const owner = await lifecycle.attach({ conversation: conversationAt('owner'), cwd: repo })
+    let worktrees: string[]
+    try {
+      ;({ taskId } = ready(await owner.authorize({ kind: 'write' })))
+      worktrees = [
+        ready(await owner.authorize({ kind: 'delegated-write' })).checkout,
+        ready(await owner.authorize({ kind: 'delegated-write' })).checkout,
+      ]
+    } finally {
+      await owner.close()
+    }
+    if (taskId === undefined) throw new Error('The fixture worktree carries no task')
+    artifacts = join(root, 'artifacts', taskId)
+    handoff = join(artifacts, 'handoff.md')
+    mkdirSync(artifacts, { recursive: true })
+    writeFileSync(handoff, 'keep until confirmation\n')
+    for (const worktree of worktrees) rmSync(worktree, { recursive: true, force: true })
+  } finally {
+    await lifecycle.close()
+  }
 
   const run = async (args: readonly string[]): Promise<number> => {
     process.exitCode = 0

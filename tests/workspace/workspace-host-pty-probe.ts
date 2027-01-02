@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  rmSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -340,6 +341,7 @@ const makeAttachment = (
   attached: FixtureDescriptor
 ): WorkspaceAttachment => {
   let binding: WorkspaceBinding = makeFixtureBinding({ conversation, descriptor: attached })
+  let admitting = true
   const owned = new Set<string>()
   const rules = {
     async authorize(operation: WorkspaceOperation): Promise<WorkspaceAuthorization> {
@@ -438,6 +440,7 @@ const makeAttachment = (
             ...binding,
             taskId: transition.target.taskId,
             workspaceId: transition.target.workspaceId,
+            checkout: transition.target.checkout,
             cwd: transition.target.cwd,
             revision: binding.revision + 1,
           }
@@ -458,9 +461,13 @@ const makeAttachment = (
     get binding() {
       return binding
     },
+    get admitting() {
+      return admitting
+    },
+    hasForeignWriter: () => resolve(binding.checkout) === resolve(targetB),
     delegatedCwds: [],
     authorize: operation => fromAsync(() => rules.authorize(operation)),
-    authorizeWriter: operation => fromAsync(() => rules.authorize(operation)),
+    authorizeWriter: (operation, _paused) => fromAsync(() => rules.authorize(operation)),
     select: selection => fromAsync(() => rules.select(selection)),
     isolate: () =>
       Effect.fail(
@@ -474,6 +481,7 @@ const makeAttachment = (
       ),
     canContinue: Effect.void,
     close: Effect.sync(() => {
+      admitting = false
       timeline.push({ kind: 'attachment-closed', workspaceId: attached.workspaceId })
     }),
   }
@@ -596,7 +604,7 @@ const script: readonly ScriptStep[] = [
       }),
     ],
     stopReason: 'toolUse',
-    delayMs: 450,
+    delayMs: 0,
   },
   {
     id: 'stale-a',
@@ -621,6 +629,10 @@ const script: readonly ScriptStep[] = [
         content: 'fresh decision at writer-b',
       }),
       readAgents('warned-read-b'),
+      toolCall('warned-lavagna-b', 'lavagna', {
+        mode: 'spec',
+        targets: ['does-not-exist-probe.md'],
+      }),
     ],
     stopReason: 'toolUse',
     delayMs: 40,
@@ -669,7 +681,7 @@ const script: readonly ScriptStep[] = [
     stopReason: 'toolUse',
     delayMs: 40,
   },
-  { id: 'escape-stream', content: finalText, stopReason: 'stop', delayMs: 15000 },
+  { id: 'escape-stream', content: finalText, stopReason: 'stop', delayMs: 0 },
   {
     id: 'work-retained',
     content: [workProcess('work-owner-retained', 'retained-process')],
@@ -736,6 +748,9 @@ let scriptIndex = 0
 let lastStep = ''
 let runtime: AgentSessionRuntime | undefined
 
+const queuedInput = 'queued while the stale native/custom batch was pending'
+const queuedInputSeen = deferred<void>()
+
 const scriptedStream =
   (parts: ScriptedStreamParts): StreamSimple =>
   (_model, context, options) => {
@@ -750,7 +765,47 @@ const scriptedStream =
       parked,
       context: JSON.stringify(context),
     })
-    if (step.id === 'escape-stream') process.stdout.write('\nDEV36_CANCEL_PROVIDER_STARTED\n')
+    if (step.id === 'stale-lead') {
+      const stream = parts.eventStreams.createAssistantMessageEventStream()
+      let settled = false
+      const finish = (aborted: boolean) => {
+        if (settled) return
+        settled = true
+        if (aborted)
+          stream.push({
+            type: 'error',
+            reason: 'aborted',
+            error: parts.assistantMessage([], 'aborted'),
+          })
+        else
+          stream.push({
+            type: 'done',
+            reason: 'toolUse',
+            message: parts.assistantMessage(step.content, step.stopReason),
+          })
+        stream.end()
+      }
+      options?.signal?.addEventListener('abort', () => finish(true), { once: true })
+      void queuedInputSeen.promise.then(() => finish(false))
+      return stream
+    }
+    if (step.id === 'escape-stream') {
+      const stream = parts.eventStreams.createAssistantMessageEventStream()
+      process.stdout.write('\nDEV36_CANCEL_PROVIDER_STARTED\n')
+      options?.signal?.addEventListener(
+        'abort',
+        () => {
+          stream.push({
+            type: 'error',
+            reason: 'aborted',
+            error: parts.assistantMessage([], 'aborted'),
+          })
+          stream.end()
+        },
+        { once: true }
+      )
+      return stream
+    }
     return emitReply(parts, step, options?.signal)
   }
 
@@ -817,14 +872,21 @@ const wrapToolCall =
   ): ExtensionHandler<ToolCallEvent, ToolCallEventResult> =>
   async (event, context) => {
     const result = (await handler(event, observeUi(context))) as ToolCallEventResult | undefined
-    if (result?.block === true)
+    if (result?.block === true) {
+      let cwd: string
+      try {
+        ;({ cwd } = context)
+      } catch {
+        cwd = runtime?.cwd ?? ''
+      }
       hostBlocks.push({
         name: event.toolName,
         toolCallId: event.toolCallId,
-        cwd: context.cwd,
+        cwd,
         terminate: result.terminate === true,
         reason: result.reason ?? '',
       })
+    }
     return result
   }
 
@@ -842,31 +904,30 @@ const wrapUserBash =
     return result
   }
 
-const observeUi = <C extends ExtensionContext>(context: C): C => {
-  const ui = new Proxy(context.ui, {
+const observeUi = <C extends ExtensionContext>(context: C): C =>
+  new Proxy(context, {
     get(target, key): unknown {
-      if (key === 'notify')
-        return (...args: Parameters<typeof target.notify>) => {
-          timeline.push({ kind: 'notify', message: args[0], level: args[1] ?? 'info' })
-          target.notify(...args)
-        }
-      if (key === 'confirm')
-        return async (...args: Parameters<typeof target.confirm>) => {
-          timeline.push({ kind: 'confirm', title: args[0], message: args[1] })
-          return target.confirm(...args)
-        }
+      if (key === 'ui')
+        return new Proxy(target.ui, {
+          get(uiTarget, uiKey): unknown {
+            if (uiKey === 'notify')
+              return (...args: Parameters<typeof uiTarget.notify>) => {
+                timeline.push({ kind: 'notify', message: args[0], level: args[1] ?? 'info' })
+                uiTarget.notify(...args)
+              }
+            if (uiKey === 'confirm')
+              return async (...args: Parameters<typeof uiTarget.confirm>) => {
+                timeline.push({ kind: 'confirm', title: args[0], message: args[1] })
+                return uiTarget.confirm(...args)
+              }
+            const uiValue: unknown = Reflect.get(uiTarget, uiKey)
+            return typeof uiValue === 'function' ? uiValue.bind(uiTarget) : uiValue
+          },
+        })
       const value: unknown = Reflect.get(target, key)
       return typeof value === 'function' ? value.bind(target) : value
     },
   })
-  return new Proxy(context, {
-    get(target, key): unknown {
-      if (key === 'ui') return ui
-      const value: unknown = Reflect.get(target, key)
-      return typeof value === 'function' ? value.bind(target) : value
-    },
-  })
-}
 
 const wrapObservedUi =
   (handler: (event: never, context: ExtensionContext) => unknown) =>
@@ -966,6 +1027,15 @@ const observer =
       if (context.cwd === targetA)
         pendingEditorSnapshots.push({ cwd: context.cwd, editor: context.ui.getEditorText() })
     })
+    api.on('input', event => {
+      if (event.text.trim() === queuedInput) {
+        const pollQueue = () => {
+          if ((runtime?.session.pendingMessageCount ?? 0) > 0) queuedInputSeen.resolve()
+          else setTimeout(pollQueue, 5)
+        }
+        setImmediate(pollQueue)
+      }
+    })
     api.on('agent_end', event => {
       const last = event.messages.findLast(message => message.role === 'assistant')
       const stopReason = last?.role === 'assistant' ? last.stopReason : undefined
@@ -1017,12 +1087,7 @@ const observer =
     })
   }
 
-process.on('exit', () => {
-  const calls = providerCalls.map(({ step, cwd, parked }) => ({ step, cwd, parked }))
-  writeFileSync(
-    join(fixture, 'probe-state.json'),
-    `${JSON.stringify({ providerCalls: calls, hostBlocks, timeline }, null, 2)}\n`
-  )
+const killSpawnedGroups = (): void => {
   for (const use of uses.values()) {
     if (use.facts.at(-1)?.kind === 'quiescent') continue
     for (const fact of use.facts)
@@ -1031,608 +1096,51 @@ process.on('exit', () => {
           process.kill(-fact.process.group, 'SIGKILL')
         } catch {}
   }
-})
+  const pidPath = join(targetB, 'lead-bash.pid')
+  if (existsSync(pidPath)) {
+    try {
+      const pid = Number(readFileSync(pidPath, 'utf8').trim())
+      if (Number.isInteger(pid) && pid > 0) process.kill(pid, 'SIGKILL')
+    } catch {}
+  }
+}
 
-const opened = await openHostRuntime({
-  mode: 'tui',
-  coordination: { installationPath: fixture, namespacePath: join(fixture, 'authority') },
-  pi,
-  packageRoot: packageInfo.root,
-  lifecycle,
-  attachment: await Effect.runPromise(
-    lifecycle.attach({
-      conversation: { sessionId: initialSessionId, sessionFile: initialSessionFile, dataHome },
-      cwd: lead,
-    })
-  ),
-  dataHome,
-  sessionDir,
-  agentDir,
-  manager: initialManager,
-  cwd: lead,
-  repositoryRoot: cwd => Effect.succeed(resolve(cwd)),
-  offline: { model: offlineModel, modelRuntime },
-  extensions: (dev, cwd) => [
-    { name: 'dev36:observer', factory: observer(cwd) },
-    ...dev.map(item =>
-      item.name === 'dev:workspace-host' ? { ...item, factory: instrumentHost(item.factory) } : item
-    ),
-  ],
-})
-const workspaceHost = opened.host
-const activeRuntime = opened.runtime
-runtime = activeRuntime
+const keepFixture = process.env.DEV_PTY_KEEP_FIXTURES === '1'
+let fixtureCleaned = false
+const cleanupFixture = (keep: boolean): void => {
+  killSpawnedGroups()
+  if (keep) {
+    try {
+      const calls = providerCalls.map(({ step, cwd, parked }) => ({ step, cwd, parked }))
+      writeFileSync(
+        join(fixture, 'probe-state.json'),
+        `${JSON.stringify({ providerCalls: calls, hostBlocks, timeline }, null, 2)}\n`
+      )
+    } catch {}
+    return
+  }
+  if (fixtureCleaned) return
+  fixtureCleaned = true
+  try {
+    rmSync(fixture, { recursive: true, force: true })
+  } catch {}
+}
 
-const mode = new pi.InteractiveMode(activeRuntime, {
-  initialMessage: 'Run the deterministic dev36 workspace host fixture.',
-  startupDiagnostics: [],
+process.on('SIGTERM', () => {
+  cleanupFixture(keepFixture)
+  process.exit(143)
 })
-let runFailure: unknown
-const runPromise = mode.run().catch((cause: unknown) => {
-  runFailure = cause
+process.on('SIGINT', () => {
+  cleanupFixture(keepFixture)
+  process.exit(130)
+})
+process.on('exit', () => {
+  killSpawnedGroups()
 })
 
 const marker = (name: string): void => {
   process.stdout.write(`\n${name}\n`)
 }
-
-const factKinds = (use: FixtureUse): readonly string[] => use.facts.map(fact => fact.kind)
-const usesWhere = (predicate: (use: FixtureUse) => boolean): FixtureUse[] =>
-  [...uses.values()].filter(predicate)
-const shellUses = (): FixtureUse[] =>
-  usesWhere(use => use.scope === 'opaque' && executionOf(use.operation)?.taskKey === 'lead-shell')
-
-const settledShell = (use: FixtureUse): boolean =>
-  ['quiescent', 'unknown'].includes(use.facts.at(-1)?.kind ?? '')
-const bashHistory = () =>
-  activeRuntime.session.sessionManager.getEntries().flatMap(entry =>
-    entry.type === 'message' && entry.message.role === 'bashExecution'
-      ? [
-          {
-            command: entry.message.command,
-            output: entry.message.output,
-            exitCode: entry.message.exitCode,
-            excludeFromContext: entry.message.excludeFromContext,
-          },
-        ]
-      : []
-  )
-
-await within(runStarted.promise, 15000, 'actual TUI session_start')
-
-await within(mainTurnDone.promise, 90000, 'fresh target decisions and final model response')
-marker('DEV36_READY_FOR_BASH')
-await waitFor(
-  'first user bash history entry',
-  () => (bashHistory().length >= 1 ? true : undefined),
-  IN_MEMORY_POLL
-)
-marker('DEV36_BASH_RESULT_1')
-await waitFor(
-  'second user bash history entry',
-  () => (bashHistory().length >= 2 ? true : undefined),
-  IN_MEMORY_POLL
-)
-const userShellUses = await waitFor(
-  'user shell uses to settle',
-  () => {
-    const settled = shellUses().slice(1)
-    return settled.length === 2 && settled.every(settledShell) ? settled : undefined
-  },
-  IN_MEMORY_POLL
-)
-marker('DEV36_READY_FOR_WORK')
-
-await within(workToolReturned.promise, 90000, 'actual WorkOwner process tool result')
-const firstProcess = processResults.get('work-owner-process')
-assert.ok(firstProcess)
-assert.equal(firstProcess.status, 'running')
-const [workUse] = usesWhere(
-  use => use.scope === 'opaque' && executionOf(use.operation)?.attemptId === firstProcess.id
-)
-assert.ok(workUse, 'the WorkOwner launch was admitted as an opaque scoped use')
-assert.deepEqual(factKinds(workUse).slice(0, 3), ['launch-intent', 'spawned', 'started'])
-const [workLaunch] = workUse.facts
-assert.ok(workLaunch?.kind === 'launch-intent')
-const workLogs = workLaunch.execution.logs
-assert.ok(workLogs)
-await waitFor('real WorkOwner process output', () =>
-  readFileSync(workLogs, 'utf8').includes('dev36-work-owner-started') ? true : undefined
-)
-const cancelledWork = async (attemptId: string) => {
-  const [use] = usesWhere(
-    item => item.scope === 'opaque' && executionOf(item.operation)?.attemptId === attemptId
-  )
-  assert.ok(use, `attempt ${attemptId} was admitted as an opaque scoped use`)
-  const terminal = await waitFor(`settled attempt ${attemptId}`, () => {
-    const last = use.facts.at(-1)
-    return last?.kind === 'quiescent' || last?.kind === 'unknown' ? last : undefined
-  })
-  assert.deepEqual(factKinds(use).slice(0, 3), ['launch-intent', 'spawned', 'started'])
-  assert.deepEqual(terminal, {
-    kind: 'quiescent',
-    reason: 'The process group and tracked descendants stopped',
-  })
-  const spawned = use.facts.find(fact => fact.kind === 'spawned')
-  assert.ok(spawned?.kind === 'spawned')
-  assert.throws(() => process.kill(spawned.process.pid, 0), /ESRCH/)
-}
-await within(backgroundTurnDone.promise, 90000, 'background-work follow-up response')
-marker('DEV36_READY_FOR_AGENT_ABORT')
-await within(abortedWithoutEscape.promise, 90000, 'agent_end(aborted) cancellation')
-await cancelledWork(firstProcess.id)
-marker('DEV36_AGENT_ABORTED_WITHOUT_ESCAPE_CANCELLED_WORK')
-await within(terminalEscape.promise, 90000, 'real PTY Escape input')
-const escapeProcess = processResults.get('work-owner-escape')
-assert.ok(escapeProcess)
-assert.equal(escapeProcess.status, 'running')
-await cancelledWork(escapeProcess.id)
-
-await activeRuntime.session.waitForIdle()
-marker('DEV36_READY_FOR_RETAINED_WORK')
-await within(retainedTurnDone.promise, 90000, 'retained background work response')
-const retainedProcess = processResults.get('work-owner-retained')
-assert.ok(retainedProcess)
-assert.equal(retainedProcess.status, 'running')
-const [retainedUse] = usesWhere(
-  use => use.scope === 'opaque' && executionOf(use.operation)?.attemptId === retainedProcess.id
-)
-assert.ok(retainedUse, 'the retained WorkOwner launch was admitted as an opaque scoped use')
-assert.ok(
-  !settledShell(retainedUse),
-  'the retained process is still running when the resume is first attempted'
-)
-
-const [leadShellUse] = shellUses()
-assert.ok(leadShellUse)
-const leadShellSpawn = leadShellUse.facts.find(fact => fact.kind === 'spawned')
-assert.ok(leadShellSpawn?.kind === 'spawned')
-assert.ok(
-  !settledShell(leadShellUse),
-  'the backgrounded lead-shell descendant keeps its use live until it ends'
-)
-
-const handoffsBeforeResume = handoffs.length
-marker('DEV36_READY_FOR_AMBIGUOUS_RESUME')
-await within(ambiguousTurnDone.promise, 90000, 'ambiguous workspace tool resume')
-assert.equal(handoffs.length, handoffsBeforeResume, 'an ambiguous resume started no handoff')
-assert.equal(resolve(activeRuntime.cwd), resolve(targetB))
-refusedSelections.add(WS_RESUME_A)
-marker('DEV36_READY_FOR_LIVE_RESUME')
-await within(liveTurnDone.promise, 90000, 'workspace tool resume refused while work runs')
-assert.equal(handoffs.length, handoffsBeforeResume, 'a refused resume started no handoff')
-refusedSelections.delete(WS_RESUME_A)
-const workTool = activeRuntime.session.extensionRunner
-  .getAllRegisteredTools()
-  .find(entry => entry.definition.name === 'work')
-assert.ok(workTool !== undefined, 'work tool is registered')
-await workTool.definition.execute(
-  'cancel-retained-work',
-  { action: 'cancel' },
-  undefined,
-  undefined,
-  activeRuntime.session.extensionRunner.createToolContext('cancel-retained-work', undefined)
-)
-await cancelledWork(retainedProcess.id)
-const descendantPid = Number(readFileSync(join(targetB, 'lead-bash.pid'), 'utf8').trim())
-const descendant = leadShellUse.facts
-  .flatMap(fact => (fact.kind === 'observed' ? fact.processes : []))
-  .find(item => item.pid === descendantPid)
-assert.ok(descendant, 'the backgrounded lead-shell descendant was observed')
-process.kill(descendant.pid, 'SIGKILL')
-await waitFor(
-  'the ended lead-shell family to settle',
-  () => (settledShell(leadShellUse) ? true : undefined),
-  IN_MEMORY_POLL
-)
-marker('DEV36_READY_FOR_EXPLICIT_RESUME')
-await within(resumedTurnDone.promise, 90000, 'workspace tool resume onto the retained workspace')
-assert.equal(workspaceHost.isParked(), false)
-assert.equal(resolve(activeRuntime.cwd), resolve(targetA))
-assert.equal(activeRuntime.session.sessionManager.getSessionId(), initialSessionId)
-assert.equal(
-  resolve(activeRuntime.session.sessionManager.getSessionFile() ?? ''),
-  resolve(initialSessionFile)
-)
-assert.equal(runtimeSnapshots.filter(item => item.cwd === targetA).at(-1)?.shutdownEntries, 3)
-
-refusedHandoffTargets.add(WS_RESUME_C)
-const snapshotsBeforeRefusal = runtimeSnapshots.length
-marker('DEV36_READY_FOR_REFUSED_SWITCH')
-const refusalNotice = await within(
-  waitFor('the refused switch notice', () =>
-    timeline.find(
-      entry =>
-        entry.kind === 'notify' && entry.message.startsWith('Checkout switch was not performed')
-    )
-  ),
-  90000,
-  'refused workspace tool resume'
-)
-await waitFor(
-  'the refused switch to unpark',
-  () => (workspaceHost.isParked() ? undefined : true),
-  IN_MEMORY_POLL
-)
-assert.equal(resolve(activeRuntime.cwd), resolve(targetA))
-assert.equal(workspaceHost.attachment.binding.workspaceId, WS_RESUME_A)
-assert.equal(runtimeSnapshots.length, snapshotsBeforeRefusal, 'no replacement runtime started')
-assert.ok(refusalNotice.kind === 'notify', 'the refused switch was reported to the user')
-assert.equal(refusalNotice.level, 'warning')
-assert.match(
-  refusalNotice.message,
-  /the current checkout is kept\. Dev did not switch checkouts: fixture target became unavailable/
-)
-
-attachFailures.add(resolve(targetFail))
-marker('DEV36_READY_FOR_FAILED_HANDOFF')
-await within(
-  waitFor('the failed handoff to settle unknown', () =>
-    timeline.some(entry => entry.kind === 'handoff-settled' && entry.outcome === 'unknown')
-      ? true
-      : undefined
-  ),
-  90000,
-  'failed automatic handoff report'
-)
-assert.ok(
-  attachCalls.some(
-    call => call.path === resolve(targetFail) && call.sessionId === initialSessionId
-  ),
-  'the failed target attachment was actually attempted, not rejected during selection'
-)
-assert.equal(workspaceHost.isParked(), true, 'failed runtime creation stays fenced')
-assert.equal(resolve(activeRuntime.cwd), resolve(targetA), 'no false target runtime was published')
-assert.equal(activeRuntime.session.sessionManager.getSessionId(), initialSessionId)
-assert.equal(
-  resolve(activeRuntime.session.sessionManager.getSessionFile() ?? ''),
-  resolve(initialSessionFile)
-)
-
-const blockOf = (toolCallId: string): HostBlock | undefined =>
-  hostBlocks.find(item => item.toolCallId === toolCallId)
-const expectBlock = (
-  toolCallId: string,
-  cwd: string,
-  terminate: boolean,
-  reason: RegExp
-): HostBlock => {
-  const block = blockOf(toolCallId)
-  assert.ok(block, `${toolCallId} was not blocked by the host`)
-  assert.equal(block.cwd, cwd, `${toolCallId} was blocked in the wrong runtime`)
-  assert.equal(block.terminate, terminate, `${toolCallId} terminate flag`)
-  assert.match(block.reason, reason)
-  return block
-}
-const PARKED =
-  /Checkout access is blocked because this conversation is switching checkouts; the tool did not run\. Retry after dev reports where it works\./
-const HANDOFF_REFUSAL =
-  /The call did not run: fixture.*\. Dev requested a checkout switch and reports/
-const UNVERIFIED = /did not run\. Dev has not verified what this tool can do to project files/
-expectBlock('stale-native-lead', lead, true, HANDOFF_REFUSAL)
-for (const toolCallId of ['stale-custom-lead', 'stale-shadow-read-lead'])
-  assert.equal(
-    blockOf(toolCallId),
-    undefined,
-    `${toolCallId} never reached the host: the run ended at the handoff before it was prepared`
-  )
-expectBlock('stale-shadow-read-a', targetA, false, UNVERIFIED)
-expectBlock('stale-native-a', targetA, true, HANDOFF_REFUSAL)
-expectBlock('rejected-native-b', targetB, false, /write did not run: .*parent/)
-expectBlock('unverified-custom-b', targetB, false, UNVERIFIED)
-for (const toolCallId of [
-  'fresh-native-b',
-  'warned-read-b',
-  'edit-native-b',
-  'lead-bash-b',
-  'warned-read-b-again',
-  'empty-edit-b',
-  'work-owner-process',
-  'work-owner-escape',
-  'work-owner-retained',
-  'resume-ambiguous',
-  'resume-live',
-  'resume-explicit',
-  'resume-refused',
-  'resume-fail',
-])
-  assert.equal(blockOf(toolCallId), undefined, `${toolCallId} was admitted`)
-
-assert.deepEqual(
-  providerCalls.filter(call => !call.parked).map(call => [call.step, resolve(call.cwd ?? '')]),
-  [
-    ['stale-lead', lead],
-    ['stale-a', targetA],
-    ['fresh-write-b', targetB],
-    ['mixed-b', targetB],
-    ['empty-edit-b', targetB],
-    ['main-done', targetB],
-    ['work-process', targetB],
-    ['background-done', targetB],
-    ['agent-abort', targetB],
-    ['work-escape', targetB],
-    ['escape-stream', targetB],
-    ['work-retained', targetB],
-    ['retained-done', targetB],
-    ['resume-ambiguous', targetB],
-    ['ambiguous-done', targetB],
-    ['resume-live', targetB],
-    ['live-done', targetB],
-    ['resume-explicit', targetB],
-    ['resumed-a', targetA],
-    ['resume-refused', targetA],
-    ['resume-fail', targetA],
-  ].map(([step = '', cwd = '']) => [step, resolve(cwd)]),
-  'every unparked provider request ran in the expected runtime'
-)
-const staleCalls = providerCalls.filter(call => call.parked)
-assert.deepEqual(staleCalls, [], 'no provider request ran in a parked context')
-assert.deepEqual(
-  hostBlocks.filter(item => PARKED.test(item.reason)),
-  [],
-  'no tool call was refused as parked: every handoff ended its run first'
-)
-assert.deepEqual(
-  abortedRuns,
-  [
-    { step: 'stale-lead', terminalInputs: 0 },
-    { step: 'stale-a', terminalInputs: 0 },
-    { step: 'escape-stream', terminalInputs: 1 },
-    { step: 'resume-explicit', terminalInputs: 1 },
-    { step: 'resume-refused', terminalInputs: 1 },
-    { step: 'resume-fail', terminalInputs: 1 },
-  ],
-  'each tool-originated handoff ended its run through a session abort, the first two before any terminal Escape; the provider-side abort is not a session abort'
-)
-
-const toolResults = new Map(
-  activeRuntime.session.sessionManager
-    .getEntries()
-    .flatMap(entry =>
-      entry.type === 'message' && entry.message.role === 'toolResult'
-        ? [
-            [
-              entry.message.toolCallId,
-              { isError: entry.message.isError, text: textOf(entry.message.content) },
-            ] as const,
-          ]
-        : []
-    )
-)
-for (const toolCallId of ['stale-custom-lead', 'stale-shadow-read-lead'])
-  assert.deepEqual(
-    toolResults.get(toolCallId),
-    { isError: true, text: 'Operation aborted' },
-    `${toolCallId} never started, so Pi persisted an aborted result for it`
-  )
-for (const [toolCallId, reason] of [
-  ['stale-native-lead', HANDOFF_REFUSAL],
-  ['stale-native-a', HANDOFF_REFUSAL],
-  ['stale-shadow-read-a', UNVERIFIED],
-] as const)
-  assert.match(toolResults.get(toolCallId)?.text ?? '', reason, `${toolCallId} kept its reason`)
-for (const toolCallId of [
-  'stale-native-lead',
-  'stale-shadow-read-a',
-  'stale-native-a',
-  'fresh-native-b',
-  'warned-read-b',
-  'rejected-native-b',
-  'edit-native-b',
-  'unverified-custom-b',
-  'lead-bash-b',
-  'warned-read-b-again',
-  'empty-edit-b',
-  'work-owner-process',
-  'work-owner-escape',
-  'work-owner-retained',
-])
-  assert.ok(toolResults.has(toolCallId), `missing persisted tool result ${toolCallId}`)
-for (const absent of [
-  join(lead, 'stale-native.txt'),
-  join(lead, 'stale-custom.txt'),
-  join(lead, 'shadow-read.txt'),
-  join(targetA, 'shadow-read-a.txt'),
-  join(targetA, 'stale-native-a.txt'),
-  join(targetA, 'parked-continuation.txt'),
-  join(targetA, 'parked-continuation-bash.txt'),
-  join(fixture, 'projects', 'escape-b.txt'),
-  join(targetB, 'custom-b.txt'),
-])
-  assert.equal(existsSync(absent), false, `${absent} must not exist`)
-assert.equal(readFileSync(join(targetB, 'fresh-native.txt'), 'utf8'), 'edited decision at writer-b')
-for (const toolCallId of ['fresh-native-b', 'edit-native-b', 'lead-bash-b'])
-  assert.equal(toolResults.get(toolCallId)?.isError, false, `${toolCallId} succeeded`)
-assert.match(toolResults.get('lead-bash-b')?.text ?? '', /^dev36-lead-bash\s*$/)
-assert.equal(toolResults.get('resume-ambiguous')?.isError, true)
-assert.ok(
-  (toolResults.get('resume-ambiguous')?.text ?? '').includes('several paused checkouts') &&
-    (toolResults.get('resume-ambiguous')?.text ?? '').includes(WS_RESUME_C),
-  'an ambiguous resume names the candidates'
-)
-assert.equal(toolResults.get('resume-live')?.isError, true)
-assert.equal(toolResults.get('resume-explicit')?.isError, false)
-assert.match(toolResults.get('resume-explicit')?.text ?? '', /"resumed":"requested"/)
-assert.equal(toolResults.get('empty-edit-b')?.isError, true)
-assert.match(toolResults.get('empty-edit-b')?.text ?? '', /edits must contain at least one/)
-for (const toolCallId of ['warned-read-b', 'warned-read-b-again']) {
-  const result = toolResults.get(toolCallId)
-  assert.equal(result?.isError, false)
-  assert.match(result?.text ?? '', /dev36-context: writer-b/)
-  assert.ok(
-    result?.text.endsWith(`[dev workspace] ${WRITER_WARNING}`),
-    `${toolCallId} carries the live-checkout reader warning`
-  )
-}
-assert.deepEqual(
-  timeline.flatMap(entry =>
-    entry.kind === 'notify' && entry.message === WRITER_WARNING ? [entry.level] : []
-  ),
-  ['warning'],
-  'the reader warning was notified once for an unchanged writer presence'
-)
-
-for (const [name, source, path] of [
-  ['bash', 'sdk', '<sdk:bash>'],
-  ['write', 'sdk', '<sdk:write>'],
-  ['edit', 'sdk', '<sdk:edit>'],
-  ['work', 'inline', '<inline:dev:work>'],
-] as const) {
-  const info = toolRegistryByPath
-    .get(resolve(targetB))
-    ?.filter(tool => tool.name === name)
-    .at(-1)
-  assert.deepEqual(
-    info === undefined ? undefined : { source: info.sourceInfo.source, path: info.sourceInfo.path },
-    { source, path },
-    `the lead ${name} tool has the provenance the host recognizes`
-  )
-}
-
-const nativeWrites = usesWhere(use => use.scope === 'native-file-write')
-assert.equal(
-  nativeWrites.length,
-  0,
-  'current-checkout native writes share the session-level write lease without per-file authority uses'
-)
-const targetBOrdinaryWrites = usesWhere(
-  use =>
-    use.scope === 'ordinary' &&
-    use.grant.access === 'write' &&
-    resolve(use.grant.checkout) === resolve(targetB)
-)
-assert.ok(
-  targetBOrdinaryWrites.length >= 1,
-  'writer-b acquired a session-level write lease before the native writes'
-)
-
-const assertShellFacts = (use: FixtureUse, label: string): void => {
-  const kinds = factKinds(use)
-  assert.deepEqual(kinds.slice(0, 3), ['launch-intent', 'spawned', 'started'], label)
-  assert.equal(kinds.at(-1), 'quiescent', `${label} ended observed quiescent`)
-  assert.ok(
-    kinds.slice(3, -1).every(kind => kind === 'observed'),
-    `${label} reported only observed process sets between start and quiescence`
-  )
-  const finalFact = use.facts.at(-1)
-  const lastObserved = use.facts.at(-2)
-  assert.ok(
-    (finalFact?.kind === 'quiescent' && finalFact.observedEmpty === true) ||
-      (lastObserved?.kind === 'observed' && lastObserved.processes.length === 0),
-    `${label} observed empty process family before quiescence`
-  )
-  const [launch] = use.facts
-  assert.ok(launch?.kind === 'launch-intent')
-  assert.deepEqual(launch.execution, executionOf(use.operation))
-  assert.equal(launch.execution.sessionId, initialSessionId)
-  assert.equal(launch.execution.generation, 'lead')
-  const parent = uses.get(withinOf(use.operation)?.useId ?? '')
-  assert.equal(parent?.scope, 'ordinary', `${label} is scoped within an ordinary grant`)
-  assert.equal(parent?.grant.access, 'write', `${label} is scoped within a write grant`)
-  assert.equal(use.grant.workspaceId, WS_B)
-}
-const allShellUses = shellUses()
-assert.equal(allShellUses.length, 3, 'lead bash plus ! and !! each admitted one opaque use')
-assertShellFacts(leadShellUse, 'lead bash')
-const [bangUse, bangBangUse] = userShellUses
-assert.ok(bangUse && bangBangUse)
-assertShellFacts(bangUse, '!')
-assertShellFacts(bangBangUse, '!!')
-assert.ok(
-  leadShellUse.facts.some(
-    fact =>
-      fact.kind === 'observed' &&
-      fact.processes.some(item => item.pid !== leadShellSpawn.process.pid)
-  ),
-  'the backgrounded descendant was observed after the shell itself exited'
-)
-const resumeSelect = timeline.findIndex(entry => entry.kind === 'select')
-const resumeHandoff = timeline.findIndex(
-  (entry, index) => index > resumeSelect && entry.kind === 'handoff-started'
-)
-assert.ok(resumeSelect !== -1 && resumeSelect < resumeHandoff)
-assert.deepEqual(retainedUse.facts.at(-1), {
-  kind: 'quiescent',
-  reason: 'The process group and tracked descendants stopped',
-})
-assert.equal(timeline.filter(entry => entry.kind === 'confirm').length, 0)
-assert.throws(() => process.kill(leadShellSpawn.process.pid, 0), /ESRCH/)
-
-assert.deepEqual(
-  bashHistory(),
-  [
-    {
-      command: 'echo dev36-one | tee user-bash-one.txt',
-      output: 'dev36-one\n',
-      exitCode: 0,
-      excludeFromContext: false,
-    },
-    {
-      command: 'echo dev36-two | tee user-bash-two.txt',
-      output: 'dev36-two\n',
-      exitCode: 0,
-      excludeFromContext: true,
-    },
-  ],
-  'Pi recorded the executed !/!! commands and the !! context exclusion'
-)
-assert.equal(readFileSync(join(targetB, 'user-bash-one.txt'), 'utf8'), 'dev36-one\n')
-assert.equal(readFileSync(join(targetB, 'user-bash-two.txt'), 'utf8'), 'dev36-two\n')
-assert.equal(readFileSync(join(targetB, 'lead-bash.txt'), 'utf8'), 'dev36-lead-bash\n')
-assert.deepEqual(
-  userBashDecisions.map(({ event, executed }) => ({
-    command: event.command,
-    excludeFromContext: event.excludeFromContext,
-    cwd: resolve(event.cwd),
-    executed,
-  })),
-  [
-    {
-      command: 'echo dev36-one | tee user-bash-one.txt',
-      excludeFromContext: false,
-      cwd: resolve(targetB),
-      executed: true,
-    },
-    {
-      command: 'echo dev36-two | tee user-bash-two.txt',
-      excludeFromContext: true,
-      cwd: resolve(targetB),
-      executed: true,
-    },
-  ]
-)
-const nextContext = providerCalls.find(call => call.step === 'work-process')?.context ?? ''
-assert.match(nextContext, /dev36-one/, 'the ! output reached the next provider request')
-assert.doesNotMatch(nextContext, /dev36-two/, 'the !! output was excluded from LLM context')
-
-assert.equal(networkAttempts, 0, 'offline provider made no network calls')
-assert.equal(existsSync(extensionMarker), false, 'untrusted project extension was not loaded')
-for (const cwd of [targetA, targetB])
-  assert.ok(
-    projectTrustContexts.some(item => item.cwd === cwd && item.mode === 'tui' && item.hasUI),
-    `handoff preserved the actual TUI trust context for ${cwd}`
-  )
-assert.ok(runtimeSnapshots.every(item => item.sessionId === initialSessionId))
-assert.ok(
-  runtimeSnapshots.every(item => resolve(item.sessionFile ?? '') === resolve(initialSessionFile))
-)
-const queuedInput = 'queued while the stale native/custom batch was pending'
-assert.ok(
-  pendingEditorSnapshots.some(item => item.cwd === targetA && item.editor === queuedInput),
-  'pending input was restored before fresh evaluation in the target context'
-)
-assert.deepEqual(
-  timeline.flatMap(entry => (entry.kind === 'handoff-settled' ? [entry.outcome] : [])),
-  ['confirmed', 'confirmed', 'confirmed', 'refused', 'unknown'],
-  'two automatic handoffs, one resume, one refused switch and one failed handoff'
-)
-assert.ok(
-  handoffs.every(
-    item =>
-      item.from.conversation.sessionId === initialSessionId &&
-      item.from.conversation.sessionFile === canonicalConversationFile(initialSessionFile)
-  )
-)
 
 const switchedTo = (reason: string, workspaceId: string, cwd: string, resumed = false) => ({
   kind: 'switch',
@@ -1641,110 +1149,761 @@ const switchedTo = (reason: string, workspaceId: string, cwd: string, resumed = 
   cwd,
   reason,
 })
-const cancelledSiblings =
-  'Other calls of that batch reporting "Operation aborted" or "No result provided" were cancelled before running and may be issued again if still needed.'
-const reevaluate = (reason: string, _workspaceId: string, cwd: string): string =>
-  `Dev switched checkouts and ended that turn. ${reason}. Current checkout: ${cwd}. The blocked call did not run. Check this checkout before deciding whether to retry. ${cancelledSiblings}`
-assert.deepEqual(
-  handoffMessages.map(message => message.content),
-  [
-    reevaluate('fixture competing writer required an isolated workspace', WS_A, targetA),
-    reevaluate('fixture repeated contention required another isolated workspace', WS_B, targetB),
-    `Dev switched checkouts and ended the requesting turn. fixture explicit retained-workspace selection. Current checkout: ${targetA}.`,
-  ],
-  'the model was told why each switch happened, which call was refused and which calls were cancelled'
-)
-assert.deepEqual(
-  handoffMessages.map(message => message.details),
-  [
-    switchedTo('fixture competing writer required an isolated workspace', WS_A, targetA),
-    switchedTo('fixture repeated contention required another isolated workspace', WS_B, targetB),
-    switchedTo('fixture explicit retained-workspace selection', WS_RESUME_A, targetA, true),
-  ],
-  'each switch reached the TUI once, as the handoff with its facts for renderers'
-)
-assert.deepEqual(
-  timeline.flatMap(entry =>
-    entry.kind === 'notify' && entry.message.startsWith('Ending the turn to switch checkouts')
-      ? [[entry.level, entry.message]]
-      : []
-  ),
-  handoffs.map(item => ['info', `Ending the turn to switch checkouts: ${item.reason}.`]),
-  'each tool-originated handoff explained the ended turn before the switch'
-)
-assert.equal(activeRuntime.session.extensionRunner.getCommand('workspace'), undefined)
-assert.equal(activeRuntime.session.extensionRunner.getCommand('work'), undefined)
-assert.ok(terminalInputs.length > 0)
-assert.equal(processResults.size, 3)
 
-const childRead = async (grant: WorkspaceGrant, extensions: readonly ExtensionFactory[]) => {
-  const operations: string[] = []
-  const services = await pi.createAgentSessionServices({
-    cwd: grant.cwd,
+let opened: Awaited<ReturnType<typeof openHostRuntime>> | undefined
+let mode: InstanceType<typeof pi.InteractiveMode> | undefined
+let workspaceHost!: Awaited<ReturnType<typeof openHostRuntime>>['host']
+let closed = false
+let succeeded = false
+
+try {
+  opened = await openHostRuntime({
+    mode: 'tui',
+    coordination: { installationPath: fixture, namespacePath: join(fixture, 'authority') },
+    pi,
+    packageRoot: packageInfo.root,
+    lifecycle,
+    attachment: await Effect.runPromise(
+      lifecycle.attach({
+        conversation: { sessionId: initialSessionId, sessionFile: initialSessionFile, dataHome },
+        cwd: lead,
+      })
+    ),
+    dataHome,
+    sessionDir,
     agentDir,
-    modelRuntime,
-    resourceLoaderOptions: {
-      noExtensions: true,
-      extensionFactories: [
-        ...extensions.map((factory, index) => ({ name: `dev36:child-fixture-${index}`, factory })),
-        {
-          name: 'dev:child-workspace',
-          factory: childWorkspaceExtension(
-            grant,
-            join(fixture, 'authority'),
-            makeNativeWrites({
-              runPromise: Effect.runPromise,
-              onError: message => {
-                throw new Error(message)
-              },
-            }),
-            operation =>
-              Effect.sync(() => {
-                operations.push(typeof operation === 'string' ? operation : operation.kind)
-              })
-          ),
-        },
-      ],
-    },
+    manager: initialManager,
+    cwd: lead,
+    repositoryRoot: cwd => Effect.succeed(resolve(cwd)),
+    offline: { model: offlineModel, modelRuntime },
+    extensions: (dev, cwd) => [
+      { name: 'dev36:observer', factory: observer(cwd) },
+      ...dev.map(item =>
+        item.name === 'dev:workspace-host'
+          ? { ...item, factory: instrumentHost(item.factory) }
+          : item
+      ),
+    ],
   })
-  const { session } = await pi.createAgentSessionFromServices({
-    services,
-    sessionManager: pi.SessionManager.inMemory(grant.cwd),
-    model: offlineModel,
-  })
-  try {
-    const result = await session.extensionRunner.emitToolCall({
-      type: 'tool_call',
-      toolCallId: 'child-read',
-      toolName: 'read',
-      input: { path: 'AGENTS.md' },
-    })
-    const source = session.getAllTools().find(tool => tool.name === 'read')?.sourceInfo.source
-    return { source, result, operations }
-  } finally {
-    session.dispose()
-  }
-}
-const childBuiltinRead = await childRead(grantFor(leadDescriptor, 'read', lead), [])
-assert.deepEqual(
-  childBuiltinRead,
-  { source: 'builtin', result: undefined, operations: ['read'] },
-  'a read-only child admits the builtin read after its controller checks it as a read'
-)
-const childShadowedRead = await childRead(grantFor(aDescriptor, 'read', targetA), [
-  shadowRead(targetA),
-])
-assert.notEqual(childShadowedRead.source, 'builtin')
-assert.deepEqual(
-  [childShadowedRead.result, childShadowedRead.operations],
-  [{ block: true, reason: 'This agent has read-only access' }, []],
-  'a read-only child refuses a shadowed read tool before asking its controller'
-)
+  workspaceHost = opened.host
+  const activeRuntime = opened.runtime
+  runtime = activeRuntime
 
-mode.stop('transcript')
-await opened.close()
-void runPromise
-assert.equal(runFailure, undefined)
-process.stdout.write(
-  `\nDEV36_TUI_HOST_PROBE_PASSED ${JSON.stringify({ fixture, sessionId: initialSessionId, providerCalls: providerCalls.length, parkedContinuationCalls: staleCalls.length, shellUses: allShellUses.length, networkAttempts })}\n`
-)
+  mode = new pi.InteractiveMode(activeRuntime, {
+    initialMessage: 'Run the deterministic dev36 workspace host fixture.',
+    startupDiagnostics: [],
+  })
+  let runFailure: unknown
+  const runPromise = mode.run().catch((cause: unknown) => {
+    runFailure = cause
+  })
+
+  const factKinds = (use: FixtureUse): readonly string[] => use.facts.map(fact => fact.kind)
+  const usesWhere = (predicate: (use: FixtureUse) => boolean): FixtureUse[] =>
+    [...uses.values()].filter(predicate)
+  const shellUses = (): FixtureUse[] =>
+    usesWhere(use => use.scope === 'opaque' && executionOf(use.operation)?.taskKey === 'lead-shell')
+
+  const settledShell = (use: FixtureUse): boolean =>
+    ['quiescent', 'unknown'].includes(use.facts.at(-1)?.kind ?? '')
+  const bashHistory = () =>
+    activeRuntime.session.sessionManager.getEntries().flatMap(entry =>
+      entry.type === 'message' && entry.message.role === 'bashExecution'
+        ? [
+            {
+              command: entry.message.command,
+              output: entry.message.output,
+              exitCode: entry.message.exitCode,
+              excludeFromContext: entry.message.excludeFromContext,
+            },
+          ]
+        : []
+    )
+
+  await within(runStarted.promise, 15000, 'actual TUI session_start')
+
+  await within(mainTurnDone.promise, 90000, 'fresh target decisions and final model response')
+  marker('DEV36_READY_FOR_BASH')
+  await waitFor(
+    'first user bash history entry',
+    () => (bashHistory().length >= 1 ? true : undefined),
+    IN_MEMORY_POLL
+  )
+  marker('DEV36_BASH_RESULT_1')
+  await waitFor(
+    'second user bash history entry',
+    () => (bashHistory().length >= 2 ? true : undefined),
+    IN_MEMORY_POLL
+  )
+  const userShellUses = await waitFor(
+    'user shell uses to settle',
+    () => {
+      const settled = shellUses().slice(1)
+      return settled.length === 2 && settled.every(settledShell) ? settled : undefined
+    },
+    IN_MEMORY_POLL
+  )
+  marker('DEV36_READY_FOR_WORK')
+
+  await within(workToolReturned.promise, 90000, 'actual WorkOwner process tool result')
+  const firstProcess = processResults.get('work-owner-process')
+  assert.ok(firstProcess)
+  assert.equal(firstProcess.status, 'running')
+  const [workUse] = usesWhere(
+    use => use.scope === 'opaque' && executionOf(use.operation)?.attemptId === firstProcess.id
+  )
+  assert.ok(workUse, 'the WorkOwner launch was admitted as an opaque scoped use')
+  assert.deepEqual(factKinds(workUse).slice(0, 3), ['launch-intent', 'spawned', 'started'])
+  const [workLaunch] = workUse.facts
+  assert.ok(workLaunch?.kind === 'launch-intent')
+  const workLogs = workLaunch.execution.logs
+  assert.ok(workLogs)
+  await waitFor('real WorkOwner process output', () =>
+    readFileSync(workLogs, 'utf8').includes('dev36-work-owner-started') ? true : undefined
+  )
+  const cancelledWork = async (attemptId: string) => {
+    const [use] = usesWhere(
+      item => item.scope === 'opaque' && executionOf(item.operation)?.attemptId === attemptId
+    )
+    assert.ok(use, `attempt ${attemptId} was admitted as an opaque scoped use`)
+    const terminal = await waitFor(`settled attempt ${attemptId}`, () => {
+      const last = use.facts.at(-1)
+      return last?.kind === 'quiescent' || last?.kind === 'unknown' ? last : undefined
+    })
+    assert.deepEqual(factKinds(use).slice(0, 3), ['launch-intent', 'spawned', 'started'])
+    assert.deepEqual(terminal, {
+      kind: 'quiescent',
+      reason: 'The process group and tracked descendants stopped',
+    })
+    const spawned = use.facts.find(fact => fact.kind === 'spawned')
+    assert.ok(spawned?.kind === 'spawned')
+    assert.throws(() => process.kill(spawned.process.pid, 0), /ESRCH/)
+  }
+  await within(backgroundTurnDone.promise, 90000, 'background-work follow-up response')
+  marker('DEV36_READY_FOR_AGENT_ABORT')
+  await within(abortedWithoutEscape.promise, 90000, 'agent_end(aborted) cancellation')
+  await cancelledWork(firstProcess.id)
+  marker('DEV36_AGENT_ABORTED_WITHOUT_ESCAPE_CANCELLED_WORK')
+  await within(terminalEscape.promise, 90000, 'real PTY Escape input')
+  const escapeProcess = processResults.get('work-owner-escape')
+  assert.ok(escapeProcess)
+  assert.equal(escapeProcess.status, 'running')
+  await cancelledWork(escapeProcess.id)
+
+  await activeRuntime.session.waitForIdle()
+  marker('DEV36_READY_FOR_RETAINED_WORK')
+  await within(retainedTurnDone.promise, 90000, 'retained background work response')
+  const retainedProcess = processResults.get('work-owner-retained')
+  assert.ok(retainedProcess)
+  assert.equal(retainedProcess.status, 'running')
+  const [retainedUse] = usesWhere(
+    use => use.scope === 'opaque' && executionOf(use.operation)?.attemptId === retainedProcess.id
+  )
+  assert.ok(retainedUse, 'the retained WorkOwner launch was admitted as an opaque scoped use')
+  assert.ok(
+    !settledShell(retainedUse),
+    'the retained process is still running when the resume is first attempted'
+  )
+
+  const [leadShellUse] = shellUses()
+  assert.ok(leadShellUse)
+  const leadShellSpawn = leadShellUse.facts.find(fact => fact.kind === 'spawned')
+  assert.ok(leadShellSpawn?.kind === 'spawned')
+  assert.ok(
+    !settledShell(leadShellUse),
+    'the backgrounded lead-shell descendant keeps its use live until it ends'
+  )
+
+  const handoffsBeforeResume = handoffs.length
+  marker('DEV36_READY_FOR_AMBIGUOUS_RESUME')
+  await within(ambiguousTurnDone.promise, 90000, 'ambiguous workspace tool resume')
+  assert.equal(handoffs.length, handoffsBeforeResume, 'an ambiguous resume started no handoff')
+  assert.equal(resolve(activeRuntime.cwd), resolve(targetB))
+  refusedSelections.add(WS_RESUME_A)
+  marker('DEV36_READY_FOR_LIVE_RESUME')
+  await within(liveTurnDone.promise, 90000, 'workspace tool resume refused while work runs')
+  assert.equal(handoffs.length, handoffsBeforeResume, 'a refused resume started no handoff')
+  refusedSelections.delete(WS_RESUME_A)
+  const workTool = activeRuntime.session.extensionRunner
+    .getAllRegisteredTools()
+    .find(entry => entry.definition.name === 'work')
+  assert.ok(workTool !== undefined, 'work tool is registered')
+  await workTool.definition.execute(
+    'cancel-retained-work',
+    { action: 'cancel' },
+    undefined,
+    undefined,
+    activeRuntime.session.extensionRunner.createToolContext('cancel-retained-work', undefined)
+  )
+  await cancelledWork(retainedProcess.id)
+  const descendantPid = Number(readFileSync(join(targetB, 'lead-bash.pid'), 'utf8').trim())
+  const descendant = leadShellUse.facts
+    .flatMap(fact => (fact.kind === 'observed' ? fact.processes : []))
+    .find(item => item.pid === descendantPid)
+  assert.ok(descendant, 'the backgrounded lead-shell descendant was observed')
+  process.kill(descendant.pid, 'SIGKILL')
+  await waitFor(
+    'the ended lead-shell family to settle',
+    () => (settledShell(leadShellUse) ? true : undefined),
+    IN_MEMORY_POLL
+  )
+  marker('DEV36_READY_FOR_EXPLICIT_RESUME')
+  await within(resumedTurnDone.promise, 90000, 'workspace tool resume onto the retained workspace')
+  assert.equal(workspaceHost.isParked(), false)
+  assert.equal(resolve(activeRuntime.cwd), resolve(targetA))
+  assert.equal(activeRuntime.session.sessionManager.getSessionId(), initialSessionId)
+  assert.equal(
+    resolve(activeRuntime.session.sessionManager.getSessionFile() ?? ''),
+    resolve(initialSessionFile)
+  )
+  assert.equal(runtimeSnapshots.filter(item => item.cwd === targetA).at(-1)?.shutdownEntries, 3)
+
+  refusedHandoffTargets.add(WS_RESUME_C)
+  const snapshotsBeforeRefusal = runtimeSnapshots.length
+  marker('DEV36_READY_FOR_REFUSED_SWITCH')
+  const refusalNotice = await within(
+    waitFor('the refused switch notice', () =>
+      timeline.find(
+        entry =>
+          entry.kind === 'notify' && entry.message.startsWith('Checkout switch was not performed')
+      )
+    ),
+    90000,
+    'refused workspace tool resume'
+  )
+  await waitFor(
+    'the refused switch to unpark',
+    () => (workspaceHost.isParked() ? undefined : true),
+    IN_MEMORY_POLL
+  )
+  assert.equal(resolve(activeRuntime.cwd), resolve(targetA))
+  assert.equal(workspaceHost.attachment.binding.workspaceId, WS_RESUME_A)
+  assert.equal(runtimeSnapshots.length, snapshotsBeforeRefusal, 'no replacement runtime started')
+  assert.ok(refusalNotice.kind === 'notify', 'the refused switch was reported to the user')
+  assert.equal(refusalNotice.level, 'warning')
+  assert.match(
+    refusalNotice.message,
+    /the current checkout is kept\. Dev did not switch checkouts: fixture target became unavailable/
+  )
+
+  attachFailures.add(resolve(targetFail))
+  marker('DEV36_READY_FOR_FAILED_HANDOFF')
+  await within(
+    waitFor('the failed handoff to settle unknown', () =>
+      timeline.some(entry => entry.kind === 'handoff-settled' && entry.outcome === 'unknown')
+        ? true
+        : undefined
+    ),
+    90000,
+    'failed automatic handoff report'
+  )
+  assert.ok(
+    attachCalls.some(
+      call => call.path === resolve(targetFail) && call.sessionId === initialSessionId
+    ),
+    'the failed target attachment was actually attempted, not rejected during selection'
+  )
+  assert.equal(workspaceHost.isParked(), true, 'failed runtime creation stays fenced')
+  assert.equal(
+    resolve(activeRuntime.cwd),
+    resolve(targetA),
+    'no false target runtime was published'
+  )
+  assert.equal(activeRuntime.session.sessionManager.getSessionId(), initialSessionId)
+  assert.equal(
+    resolve(activeRuntime.session.sessionManager.getSessionFile() ?? ''),
+    resolve(initialSessionFile)
+  )
+
+  const blockOf = (toolCallId: string): HostBlock | undefined =>
+    hostBlocks.find(item => item.toolCallId === toolCallId)
+  const expectBlock = (
+    toolCallId: string,
+    cwd: string,
+    terminate: boolean,
+    reason: RegExp
+  ): HostBlock => {
+    const block = blockOf(toolCallId)
+    assert.ok(block, `${toolCallId} was not blocked by the host`)
+    assert.equal(block.cwd, cwd, `${toolCallId} was blocked in the wrong runtime`)
+    assert.equal(block.terminate, terminate, `${toolCallId} terminate flag`)
+    assert.match(block.reason, reason)
+    return block
+  }
+  const PARKED =
+    /Checkout access is blocked because this conversation is switching checkouts; the tool did not run\. Retry after dev reports where it works\./
+  const HANDOFF_REFUSAL =
+    /The call did not run: fixture.*\. Dev requested a checkout switch and reports/
+  const UNVERIFIED = /did not run\. Dev has not verified what this tool can do to project files/
+  expectBlock('stale-native-lead', lead, true, HANDOFF_REFUSAL)
+  for (const toolCallId of ['stale-custom-lead', 'stale-shadow-read-lead'])
+    assert.equal(
+      blockOf(toolCallId),
+      undefined,
+      `${toolCallId} never reached the host: the run ended at the handoff before it was prepared`
+    )
+  expectBlock('stale-shadow-read-a', targetA, false, UNVERIFIED)
+  expectBlock('stale-native-a', targetA, true, HANDOFF_REFUSAL)
+  expectBlock('rejected-native-b', targetB, false, /write did not run: .*parent/)
+  expectBlock('unverified-custom-b', targetB, false, UNVERIFIED)
+  for (const toolCallId of [
+    'fresh-native-b',
+    'warned-read-b',
+    'warned-lavagna-b',
+    'edit-native-b',
+    'lead-bash-b',
+    'warned-read-b-again',
+    'empty-edit-b',
+    'work-owner-process',
+    'work-owner-escape',
+    'work-owner-retained',
+    'resume-ambiguous',
+    'resume-live',
+    'resume-explicit',
+    'resume-refused',
+    'resume-fail',
+  ])
+    assert.equal(blockOf(toolCallId), undefined, `${toolCallId} was admitted`)
+
+  assert.deepEqual(
+    providerCalls.filter(call => !call.parked).map(call => [call.step, resolve(call.cwd ?? '')]),
+    [
+      ['stale-lead', lead],
+      ['stale-a', targetA],
+      ['fresh-write-b', targetB],
+      ['mixed-b', targetB],
+      ['empty-edit-b', targetB],
+      ['main-done', targetB],
+      ['work-process', targetB],
+      ['background-done', targetB],
+      ['agent-abort', targetB],
+      ['work-escape', targetB],
+      ['escape-stream', targetB],
+      ['work-retained', targetB],
+      ['retained-done', targetB],
+      ['resume-ambiguous', targetB],
+      ['ambiguous-done', targetB],
+      ['resume-live', targetB],
+      ['live-done', targetB],
+      ['resume-explicit', targetB],
+      ['resumed-a', targetA],
+      ['resume-refused', targetA],
+      ['resume-fail', targetA],
+    ].map(([step = '', cwd = '']) => [step, resolve(cwd)]),
+    'every unparked provider request ran in the expected runtime'
+  )
+  const staleCalls = providerCalls.filter(call => call.parked)
+  assert.deepEqual(staleCalls, [], 'no provider request ran in a parked context')
+  assert.deepEqual(
+    hostBlocks.filter(item => PARKED.test(item.reason)),
+    [],
+    'no tool call was refused as parked: every handoff ended its run first'
+  )
+  assert.deepEqual(
+    abortedRuns,
+    [
+      { step: 'stale-lead', terminalInputs: 0 },
+      { step: 'stale-a', terminalInputs: 0 },
+      { step: 'escape-stream', terminalInputs: 1 },
+      { step: 'resume-explicit', terminalInputs: 1 },
+      { step: 'resume-refused', terminalInputs: 1 },
+      { step: 'resume-fail', terminalInputs: 1 },
+    ],
+    'each tool-originated handoff ended its run through a session abort, the first two before any terminal Escape; the provider-side abort is not a session abort'
+  )
+
+  const toolResults = new Map(
+    activeRuntime.session.sessionManager
+      .getEntries()
+      .flatMap(entry =>
+        entry.type === 'message' && entry.message.role === 'toolResult'
+          ? [
+              [
+                entry.message.toolCallId,
+                { isError: entry.message.isError, text: textOf(entry.message.content) },
+              ] as const,
+            ]
+          : []
+      )
+  )
+  for (const toolCallId of ['stale-custom-lead', 'stale-shadow-read-lead'])
+    assert.deepEqual(
+      toolResults.get(toolCallId),
+      { isError: true, text: 'Operation aborted' },
+      `${toolCallId} never started, so Pi persisted an aborted result for it`
+    )
+  for (const [toolCallId, reason] of [
+    ['stale-native-lead', HANDOFF_REFUSAL],
+    ['stale-native-a', HANDOFF_REFUSAL],
+    ['stale-shadow-read-a', UNVERIFIED],
+  ] as const)
+    assert.match(toolResults.get(toolCallId)?.text ?? '', reason, `${toolCallId} kept its reason`)
+  for (const toolCallId of [
+    'stale-native-lead',
+    'stale-shadow-read-a',
+    'stale-native-a',
+    'fresh-native-b',
+    'warned-read-b',
+    'warned-lavagna-b',
+    'rejected-native-b',
+    'edit-native-b',
+    'unverified-custom-b',
+    'lead-bash-b',
+    'warned-read-b-again',
+    'empty-edit-b',
+    'work-owner-process',
+    'work-owner-escape',
+    'work-owner-retained',
+  ])
+    assert.ok(toolResults.has(toolCallId), `missing persisted tool result ${toolCallId}`)
+  for (const absent of [
+    join(lead, 'stale-native.txt'),
+    join(lead, 'stale-custom.txt'),
+    join(lead, 'shadow-read.txt'),
+    join(targetA, 'shadow-read-a.txt'),
+    join(targetA, 'stale-native-a.txt'),
+    join(targetA, 'parked-continuation.txt'),
+    join(targetA, 'parked-continuation-bash.txt'),
+    join(fixture, 'projects', 'escape-b.txt'),
+    join(targetB, 'custom-b.txt'),
+  ])
+    assert.equal(existsSync(absent), false, `${absent} must not exist`)
+  assert.equal(
+    readFileSync(join(targetB, 'fresh-native.txt'), 'utf8'),
+    'edited decision at writer-b'
+  )
+  for (const toolCallId of ['fresh-native-b', 'edit-native-b', 'lead-bash-b'])
+    assert.equal(toolResults.get(toolCallId)?.isError, false, `${toolCallId} succeeded`)
+  assert.match(toolResults.get('lead-bash-b')?.text ?? '', /^dev36-lead-bash\s*$/)
+  assert.equal(toolResults.get('resume-ambiguous')?.isError, true)
+  assert.ok(
+    (toolResults.get('resume-ambiguous')?.text ?? '').includes('several paused checkouts') &&
+      (toolResults.get('resume-ambiguous')?.text ?? '').includes(WS_RESUME_C),
+    'an ambiguous resume names the candidates'
+  )
+  assert.equal(toolResults.get('resume-live')?.isError, true)
+  assert.equal(toolResults.get('resume-explicit')?.isError, false)
+  assert.match(toolResults.get('resume-explicit')?.text ?? '', /"resumed":"requested"/)
+  assert.equal(toolResults.get('empty-edit-b')?.isError, true)
+  assert.match(toolResults.get('empty-edit-b')?.text ?? '', /edits must contain at least one/)
+  for (const toolCallId of ['warned-read-b', 'warned-read-b-again']) {
+    const result = toolResults.get(toolCallId)
+    assert.equal(result?.isError, false)
+    assert.match(result?.text ?? '', /dev36-context: writer-b/)
+    assert.ok(
+      result?.text.endsWith(`[dev workspace] ${WRITER_WARNING}`),
+      `${toolCallId} carries the live-checkout reader warning`
+    )
+  }
+  assert.ok(
+    toolResults.get('warned-lavagna-b')?.text.endsWith(`[dev workspace] ${WRITER_WARNING}`),
+    'warned-lavagna-b was admitted as a read and carries the live-checkout reader warning'
+  )
+  assert.deepEqual(
+    timeline.flatMap(entry =>
+      entry.kind === 'notify' && entry.message === WRITER_WARNING ? [entry.level] : []
+    ),
+    ['warning'],
+    'the reader warning was notified once for an unchanged writer presence'
+  )
+
+  for (const [name, source, path] of [
+    ['bash', 'sdk', '<sdk:bash>'],
+    ['write', 'sdk', '<sdk:write>'],
+    ['edit', 'sdk', '<sdk:edit>'],
+    ['read', 'inline', '<inline:dev:read>'],
+    ['lavagna', 'inline', '<inline:dev:lavagna>'],
+    ['work', 'inline', '<inline:dev:work>'],
+  ] as const) {
+    const info = toolRegistryByPath
+      .get(resolve(targetB))
+      ?.filter(tool => tool.name === name)
+      .at(-1)
+    assert.deepEqual(
+      info === undefined
+        ? undefined
+        : { source: info.sourceInfo.source, path: info.sourceInfo.path },
+      { source, path },
+      `the lead ${name} tool has the provenance the host recognizes`
+    )
+  }
+
+  const parkedLavagna = await activeRuntime.session.extensionRunner.emitToolCall({
+    type: 'tool_call',
+    toolCallId: 'parked-lavagna',
+    toolName: 'lavagna',
+    input: {},
+  })
+  assert.equal(parkedLavagna?.block, true, 'lavagna is blocked while the host is parked')
+  assert.match(
+    parkedLavagna?.reason ?? '',
+    /Checkout access is blocked because dev cannot confirm an earlier checkout switch or session change; the tool did not run\./
+  )
+
+  const nativeWrites = usesWhere(use => use.scope === 'native-file-write')
+  assert.equal(
+    nativeWrites.length,
+    0,
+    'current-checkout native writes share the session-level write lease without per-file authority uses'
+  )
+  const targetBOrdinaryWrites = usesWhere(
+    use =>
+      use.scope === 'ordinary' &&
+      use.grant.access === 'write' &&
+      resolve(use.grant.checkout) === resolve(targetB)
+  )
+  assert.ok(
+    targetBOrdinaryWrites.length >= 1,
+    'writer-b acquired a session-level write lease before the native writes'
+  )
+
+  const assertShellFacts = (use: FixtureUse, label: string): void => {
+    const kinds = factKinds(use)
+    assert.deepEqual(kinds.slice(0, 3), ['launch-intent', 'spawned', 'started'], label)
+    assert.equal(kinds.at(-1), 'quiescent', `${label} ended observed quiescent`)
+    assert.ok(
+      kinds.slice(3, -1).every(kind => kind === 'observed'),
+      `${label} reported only observed process sets between start and quiescence`
+    )
+    const finalFact = use.facts.at(-1)
+    const lastObserved = use.facts.at(-2)
+    assert.ok(
+      (finalFact?.kind === 'quiescent' && finalFact.observedEmpty === true) ||
+        (lastObserved?.kind === 'observed' && lastObserved.processes.length === 0),
+      `${label} observed empty process family before quiescence`
+    )
+    const [launch] = use.facts
+    assert.ok(launch?.kind === 'launch-intent')
+    assert.deepEqual(launch.execution, executionOf(use.operation))
+    assert.equal(launch.execution.sessionId, initialSessionId)
+    assert.equal(launch.execution.generation, 'lead')
+    const parent = uses.get(withinOf(use.operation)?.useId ?? '')
+    assert.equal(parent?.scope, 'ordinary', `${label} is scoped within an ordinary grant`)
+    assert.equal(parent?.grant.access, 'write', `${label} is scoped within a write grant`)
+    assert.equal(use.grant.workspaceId, WS_B)
+  }
+  const allShellUses = shellUses()
+  assert.equal(allShellUses.length, 3, 'lead bash plus ! and !! each admitted one opaque use')
+  assertShellFacts(leadShellUse, 'lead bash')
+  const [bangUse, bangBangUse] = userShellUses
+  assert.ok(bangUse && bangBangUse)
+  assertShellFacts(bangUse, '!')
+  assertShellFacts(bangBangUse, '!!')
+  assert.ok(
+    leadShellUse.facts.some(
+      fact =>
+        fact.kind === 'observed' &&
+        fact.processes.some(item => item.pid !== leadShellSpawn.process.pid)
+    ),
+    'the backgrounded descendant was observed after the shell itself exited'
+  )
+  const resumeSelect = timeline.findIndex(entry => entry.kind === 'select')
+  const resumeHandoff = timeline.findIndex(
+    (entry, index) => index > resumeSelect && entry.kind === 'handoff-started'
+  )
+  assert.ok(resumeSelect !== -1 && resumeSelect < resumeHandoff)
+  assert.deepEqual(retainedUse.facts.at(-1), {
+    kind: 'quiescent',
+    reason: 'The process group and tracked descendants stopped',
+  })
+  assert.equal(timeline.filter(entry => entry.kind === 'confirm').length, 0)
+  assert.throws(() => process.kill(leadShellSpawn.process.pid, 0), /ESRCH/)
+
+  assert.deepEqual(
+    bashHistory(),
+    [
+      {
+        command: 'echo dev36-one | tee user-bash-one.txt',
+        output: 'dev36-one\n',
+        exitCode: 0,
+        excludeFromContext: false,
+      },
+      {
+        command: 'echo dev36-two | tee user-bash-two.txt',
+        output: 'dev36-two\n',
+        exitCode: 0,
+        excludeFromContext: true,
+      },
+    ],
+    'Pi recorded the executed !/!! commands and the !! context exclusion'
+  )
+  assert.equal(readFileSync(join(targetB, 'user-bash-one.txt'), 'utf8'), 'dev36-one\n')
+  assert.equal(readFileSync(join(targetB, 'user-bash-two.txt'), 'utf8'), 'dev36-two\n')
+  assert.equal(readFileSync(join(targetB, 'lead-bash.txt'), 'utf8'), 'dev36-lead-bash\n')
+  assert.deepEqual(
+    userBashDecisions.map(({ event, executed }) => ({
+      command: event.command,
+      excludeFromContext: event.excludeFromContext,
+      cwd: resolve(event.cwd),
+      executed,
+    })),
+    [
+      {
+        command: 'echo dev36-one | tee user-bash-one.txt',
+        excludeFromContext: false,
+        cwd: resolve(targetB),
+        executed: true,
+      },
+      {
+        command: 'echo dev36-two | tee user-bash-two.txt',
+        excludeFromContext: true,
+        cwd: resolve(targetB),
+        executed: true,
+      },
+    ]
+  )
+  const nextContext = providerCalls.find(call => call.step === 'work-process')?.context ?? ''
+  assert.match(nextContext, /dev36-one/, 'the ! output reached the next provider request')
+  assert.doesNotMatch(nextContext, /dev36-two/, 'the !! output was excluded from LLM context')
+
+  assert.equal(networkAttempts, 0, 'offline provider made no network calls')
+  assert.equal(existsSync(extensionMarker), false, 'untrusted project extension was not loaded')
+  for (const cwd of [targetA, targetB])
+    assert.ok(
+      projectTrustContexts.some(item => item.cwd === cwd && item.mode === 'tui' && item.hasUI),
+      `handoff preserved the actual TUI trust context for ${cwd}`
+    )
+  assert.ok(runtimeSnapshots.every(item => item.sessionId === initialSessionId))
+  assert.ok(
+    runtimeSnapshots.every(item => resolve(item.sessionFile ?? '') === resolve(initialSessionFile))
+  )
+  assert.ok(
+    pendingEditorSnapshots.some(item => item.cwd === targetA && item.editor === queuedInput),
+    'pending input was restored before fresh evaluation in the target context'
+  )
+  assert.deepEqual(
+    timeline.flatMap(entry => (entry.kind === 'handoff-settled' ? [entry.outcome] : [])),
+    ['confirmed', 'confirmed', 'confirmed', 'refused', 'unknown'],
+    'two automatic handoffs, one resume, one refused switch and one failed handoff'
+  )
+  assert.ok(
+    handoffs.every(
+      item =>
+        item.from.conversation.sessionId === initialSessionId &&
+        item.from.conversation.sessionFile === canonicalConversationFile(initialSessionFile)
+    )
+  )
+
+  const cancelledSiblings =
+    'Other calls of that batch reporting "Operation aborted" or "No result provided" were cancelled before running and may be issued again if still needed.'
+  const reevaluate = (reason: string, _workspaceId: string, cwd: string): string =>
+    `Dev switched checkouts and ended that turn. ${reason}. Current checkout: ${cwd}. The blocked call did not run. Check this checkout before deciding whether to retry. ${cancelledSiblings}`
+  assert.deepEqual(
+    handoffMessages.map(message => message.content),
+    [
+      reevaluate('fixture competing writer required an isolated workspace', WS_A, targetA),
+      reevaluate('fixture repeated contention required another isolated workspace', WS_B, targetB),
+      `Dev switched checkouts and ended the requesting turn. fixture explicit retained-workspace selection. Current checkout: ${targetA}.`,
+    ],
+    'the model was told why each switch happened, which call was refused and which calls were cancelled'
+  )
+  assert.deepEqual(
+    handoffMessages.map(message => message.details),
+    [
+      switchedTo('fixture competing writer required an isolated workspace', WS_A, targetA),
+      switchedTo('fixture repeated contention required another isolated workspace', WS_B, targetB),
+      switchedTo('fixture explicit retained-workspace selection', WS_RESUME_A, targetA, true),
+    ],
+    'each switch reached the TUI once, as the handoff with its facts for renderers'
+  )
+  assert.deepEqual(
+    timeline.flatMap(entry =>
+      entry.kind === 'notify' && entry.message.startsWith('Ending the turn to switch checkouts')
+        ? [[entry.level, entry.message]]
+        : []
+    ),
+    handoffs.map(item => ['info', `Ending the turn to switch checkouts: ${item.reason}.`]),
+    'each tool-originated handoff explained the ended turn before the switch'
+  )
+  assert.equal(activeRuntime.session.extensionRunner.getCommand('workspace'), undefined)
+  assert.equal(activeRuntime.session.extensionRunner.getCommand('work'), undefined)
+  assert.ok(terminalInputs.length > 0)
+  assert.equal(processResults.size, 3)
+
+  const childRead = async (grant: WorkspaceGrant, extensions: readonly ExtensionFactory[]) => {
+    const operations: string[] = []
+    const services = await pi.createAgentSessionServices({
+      cwd: grant.cwd,
+      agentDir,
+      modelRuntime,
+      resourceLoaderOptions: {
+        noExtensions: true,
+        extensionFactories: [
+          ...extensions.map((factory, index) => ({
+            name: `dev36:child-fixture-${index}`,
+            factory,
+          })),
+          {
+            name: 'dev:child-workspace',
+            factory: childWorkspaceExtension(
+              grant,
+              join(fixture, 'authority'),
+              makeNativeWrites({
+                runPromise: Effect.runPromise,
+                onError: message => {
+                  throw new Error(message)
+                },
+              }),
+              operation =>
+                Effect.sync(() => {
+                  operations.push(typeof operation === 'string' ? operation : operation.kind)
+                })
+            ),
+          },
+        ],
+      },
+    })
+    const { session } = await pi.createAgentSessionFromServices({
+      services,
+      sessionManager: pi.SessionManager.inMemory(grant.cwd),
+      model: offlineModel,
+    })
+    try {
+      const result = await session.extensionRunner.emitToolCall({
+        type: 'tool_call',
+        toolCallId: 'child-read',
+        toolName: 'read',
+        input: { path: 'AGENTS.md' },
+      })
+      const source = session.getAllTools().find(tool => tool.name === 'read')?.sourceInfo.source
+      return { source, result, operations }
+    } finally {
+      session.dispose()
+    }
+  }
+  const childBuiltinRead = await childRead(grantFor(leadDescriptor, 'read', lead), [])
+  assert.deepEqual(
+    childBuiltinRead,
+    { source: 'builtin', result: undefined, operations: ['read'] },
+    'a read-only child admits the builtin read after its controller checks it as a read'
+  )
+  const childShadowedRead = await childRead(grantFor(aDescriptor, 'read', targetA), [
+    shadowRead(targetA),
+  ])
+  assert.notEqual(childShadowedRead.source, 'builtin')
+  assert.deepEqual(
+    [childShadowedRead.result, childShadowedRead.operations],
+    [{ block: true, reason: 'This agent has read-only access' }, []],
+    'a read-only child refuses a shadowed read tool before asking its controller'
+  )
+
+  mode.stop('transcript')
+  await opened.close()
+  closed = true
+  void runPromise
+  assert.equal(runFailure, undefined)
+  succeeded = true
+  process.stdout.write(
+    `\nDEV36_TUI_HOST_PROBE_PASSED ${JSON.stringify({ fixture, sessionId: initialSessionId, providerCalls: providerCalls.length, parkedContinuationCalls: staleCalls.length, shellUses: allShellUses.length, networkAttempts })}\n`
+  )
+} finally {
+  if (!closed) {
+    try {
+      mode?.stop('transcript')
+    } catch {}
+    try {
+      await opened?.close()
+    } catch {}
+  }
+  cleanupFixture(!succeeded || keepFixture)
+}
