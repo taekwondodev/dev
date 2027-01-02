@@ -393,10 +393,10 @@ await claim('active overview docs stay free of retired concepts', () => {
   }
 })
 
-await claim('AGENTS.md stays compact (<= 1600 bytes) and links only domain docs', () => {
+await claim('AGENTS.md stays compact (<= 750 bytes) and links only domain docs', () => {
   const agents = readFileSync(join(checkout, 'AGENTS.md'), 'utf8')
   const bytes = Buffer.byteLength(agents, 'utf8')
-  assert.ok(bytes <= 1600, `AGENTS.md is ${bytes} bytes (ceiling: 1600)`)
+  assert.ok(bytes <= 750, `AGENTS.md is ${bytes} bytes (ceiling: 750)`)
   const allowedLinks = new Set([
     'SECURITY.md',
     'GLOSSARY.md',
@@ -585,6 +585,55 @@ await claim(
         `resolveToolEffect must reject untrusted copy of ${sample.name}`
       )
     }
+  }
+)
+
+await claim(
+  'model-visible tool descriptions stay single-sourced and avoid hardcoded numeric limits',
+  () => {
+    const lavagnaExt = readFileSync(join(checkout, 'src/lavagna/extension.ts'), 'utf8')
+    const lavagnaBench = readFileSync(join(checkout, 'src/lavagna/bench.ts'), 'utf8')
+    const lavagnaTypes = readFileSync(join(checkout, 'src/lavagna/types.ts'), 'utf8')
+    const benchSurface = `${lavagnaBench}\n${lavagnaTypes}`
+    for (const key of ['runs', 'baseline', 'winner', 'metrics', 'cases']) {
+      assert.ok(
+        lavagnaExt.includes(key) && benchSurface.includes(key),
+        `lavagna bench key "${key}" must stay in sync between extension.ts and bench/types`
+      )
+    }
+
+    const workExt = readFileSync(join(checkout, 'src/work/extension.ts'), 'utf8')
+    assert.ok(
+      !workExt.includes('16 KB') && !workExt.includes('8 KB'),
+      'src/work/extension.ts must interpolate AGENT_INLINE_RESULT_LIMIT and AGENT_PREVIEW_RESULT_LIMIT instead of hardcoding 16 KB / 8 KB'
+    )
+
+    const webExt = readFileSync(join(checkout, 'src/web/extension.ts'), 'utf8')
+    assert.ok(
+      !webExt.includes('16000') && !webExt.includes('120000'),
+      'src/web/extension.ts must interpolate DEFAULT_SLICE_CHARS and MAX_SLICE_CHARS instead of hardcoding 16000 / 120000'
+    )
+
+    const tecaHelpers = readFileSync(join(checkout, 'src/core/teca-client/helpers.ts'), 'utf8')
+    assert.ok(
+      tecaHelpers.includes('export const TECA_IOS_SIMULATOR_GUIDANCE'),
+      'TECA_IOS_SIMULATOR_GUIDANCE must be exported from src/core/teca-client/helpers.ts'
+    )
+    const sessionFactory = readFileSync(
+      join(checkout, 'src/launcher/runtime/session-factory.ts'),
+      'utf8'
+    )
+    const childSession = readFileSync(join(checkout, 'src/work/pi-child/session.ts'), 'utf8')
+    assert.equal(
+      /const\s+TECA_(?:CHILD_)?IOS_SIMULATOR_GUIDANCE\s*=/.exec(sessionFactory),
+      null,
+      'src/launcher/runtime/session-factory.ts must not duplicate TECA_IOS_SIMULATOR_GUIDANCE'
+    )
+    assert.equal(
+      /const\s+TECA_(?:CHILD_)?IOS_SIMULATOR_GUIDANCE\s*=/.exec(childSession),
+      null,
+      'src/work/pi-child/session.ts must not duplicate TECA_IOS_SIMULATOR_GUIDANCE'
+    )
   }
 )
 

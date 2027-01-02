@@ -885,7 +885,7 @@ const makeRuntimeLease = Effect.fnUntraced(function* (
       runStep(releaseInstallation)
       runStep(releaseSource)
       if (failures.length === 1) throw failures[0]
-      if (failures.length > 1) throw new AggregateError(failures, 'Cannot release runtime lease')
+      if (failures.length > 1) throw new AggregateError(failures, 'Cannot release runtime lock')
     }),
   }
 })

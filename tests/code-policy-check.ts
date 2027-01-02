@@ -50,6 +50,7 @@ const sampleTerms = [
   'workspace handoff',
   'sweep',
   'gate',
+  'lease',
   'workspace authority',
   'dispatch rule',
   'integration target',

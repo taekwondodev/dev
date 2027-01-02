@@ -60,6 +60,8 @@ export const parseTecaDoctorJson = (raw: string): TecaDoctorReport | undefined =
 }
 
 export const TECA_PROTOCOL_VERSION = 'teca-rpc/1'
+export const TECA_IOS_SIMULATOR_GUIDANCE =
+  'For iOS Simulator runs, wrap commands with `teca-sim run -- <cmd>` (exports `TECA_SIM_UDID`; add `--shared` for concurrent tests) and use `teca-sim build -- <xcodebuild args>` for cached Xcode builds.'
 
 export type TecaErrorCode =
   | 'unsafe_workspace_root'
