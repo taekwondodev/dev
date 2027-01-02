@@ -47,7 +47,21 @@ const readDiskAssetNoFollow = async (filePath: string): Promise<Buffer> => {
     if (!info.isFile() || info.size > MAX_DISK_ASSET_BYTES) {
       throw new Error('invalid visual asset')
     }
-    return await handle.readFile()
+    const chunks: Buffer[] = []
+    let total = 0
+    const chunkSize = 64 * 1024
+    while (total <= MAX_DISK_ASSET_BYTES) {
+      const toRead = Math.min(chunkSize, MAX_DISK_ASSET_BYTES + 1 - total)
+      const buf = Buffer.allocUnsafe(toRead)
+      const { bytesRead } = await handle.read(buf, 0, toRead, null)
+      if (bytesRead === 0) break
+      total += bytesRead
+      if (total > MAX_DISK_ASSET_BYTES) {
+        throw new Error('invalid visual asset')
+      }
+      chunks.push(bytesRead === toRead ? buf : buf.subarray(0, bytesRead))
+    }
+    return chunks.length === 1 && chunks[0] !== undefined ? chunks[0] : Buffer.concat(chunks, total)
   } finally {
     await handle.close()
   }

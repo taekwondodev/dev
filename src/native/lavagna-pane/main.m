@@ -1183,6 +1183,16 @@ static BOOL theme_is_dark(PaneRGB bg) {
                 [s markDirty];
             }
         });
+    } else {
+        uint64_t mySeq = ++self.scrollSettleSeq;
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(95 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            __strong typeof(self) s = weakSelf;
+            if (!s || s.exiting) return;
+            if (s.scrollSettleSeq == mySeq) {
+                [s markDirty];
+            }
+        });
     }
     self.pendingScrollX = cssX;
     self.pendingScrollY = cssY;
@@ -1276,9 +1286,10 @@ static BOOL theme_is_dark(PaneRGB bg) {
         return;
     }
 
-    if (b == 0 || b == 2) {
+    if ((b == 0 || b == 2) && self.scrollLowResActive) {
         self.scrollLowResActive = NO;
         self.scrollSettleSeq++;
+        [self markDirty];
     }
     if (b == 0) {
         if (pressed) {
@@ -1385,8 +1396,11 @@ static BOOL theme_is_dark(PaneRGB bg) {
 }
 
 - (void)dispatchKeyCodePoint:(uint32_t)cp mods:(NSEventModifierFlags)mods {
-    self.scrollLowResActive = NO;
-    self.scrollSettleSeq++;
+    if (self.scrollLowResActive) {
+        self.scrollLowResActive = NO;
+        self.scrollSettleSeq++;
+        [self markDirty];
+    }
     if ((cp == 'q' || cp == 'Q') && (mods & NSEventModifierFlagControl)) {
         [self quitCleanly];
         return;
