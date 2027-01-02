@@ -278,6 +278,7 @@
 
     const dangerSoft = mixLinear(surface, red, isDark ? 0.14 : 0.1);
     const danger = ensureContrast(red, [bg, surface, surface2, dangerSoft], 4.5, extremeInk);
+    const onDanger = pickOnColor(danger, isDark ? bg : "#171717", "#ffffff");
 
     const addBg = mixLinear(surface, green, isDark ? 0.11 : 0.1);
     const addGutter = mixLinear(surface, green, isDark ? 0.18 : 0.17);
@@ -325,6 +326,7 @@
       "--on-warn": onWarn,
       "--danger": danger,
       "--danger-soft": dangerSoft,
+      "--on-danger": onDanger,
       "--add-bg": addBg,
       "--add-gutter": addGutter,
       "--add-ink": addInk,
@@ -4410,15 +4412,16 @@
         submitReview();
         return;
       }
+      const typing = e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA" || e.target.tagName === "SELECT" || e.target.isContentEditable);
       if (e.key === "Escape") {
-        if (state.cancelArmed) { disarmCancel(); return; }
-        if (!$("help-modal").hidden) { closeHelp(); return; }
+        if (state.cancelArmed) { e.preventDefault(); disarmCancel(); return; }
+        if (!$("help-modal").hidden) { e.preventDefault(); closeHelp(); return; }
         const open = activeComposerKind();
-        if (open) { discardComposer(open); return; }
+        if (open) { e.preventDefault(); discardComposer(open); return; }
+        if (state.selPopover || !typing) e.preventDefault();
         hideSelectionPopover();
         return;
       }
-      const typing = e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA" || e.target.tagName === "SELECT" || e.target.isContentEditable);
       if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
 
       if (e.key === "?") {
@@ -4432,14 +4435,17 @@
         e.preventDefault();
         onCancelClick();
       } else if (e.key === "c") {
+        e.preventDefault();
         toggleDrawer(true);
       } else if (e.key === "f") {
+        e.preventDefault();
         setSidebarOpen(!state.sidebarOpen);
         updateFooter();
       } else if (state.activeTab === "visuals" && state.visualMode === "single" && (e.key === " " || e.key === "ArrowRight" || e.key === "ArrowLeft")) {
         e.preventDefault();
         stepVisual(e.key === "ArrowLeft" ? -1 : 1);
       } else if (e.key === "s" && state.activeTab === "diff") {
+        e.preventDefault();
         setDiffMode(state.diffMode === "unified" ? "split" : "unified");
       } else if (e.key === "/" && state.activeTab === "diff") {
         e.preventDefault();
@@ -4447,8 +4453,10 @@
         const inp = $("file-filter-input");
         if (inp) inp.focus();
       } else if (e.key === "n" && state.activeTab === "diff") {
+        e.preventDefault();
         jumpNext((f) => f.critical, true);
       } else if ((e.key === "j" || e.key === "k") && state.activeTab === "diff") {
+        e.preventDefault();
         const files = filteredFiles();
         if (!files.length) return;
         const delta = e.key === "j" ? 1 : -1;
@@ -4459,14 +4467,14 @@
         }
         scrollToFile(files[state.activeFileIdx].path, true);
       } else if ((e.key === "ArrowUp" || e.key === "k") && state.activeTab === "bench") {
-        if (e.key === "ArrowUp") e.preventDefault();
+        e.preventDefault();
         stepBenchMetric(-1);
       } else if ((e.key === "ArrowDown" || e.key === "j") && state.activeTab === "bench") {
-        if (e.key === "ArrowDown") e.preventDefault();
+        e.preventDefault();
         stepBenchMetric(1);
       } else if (e.key === "1" || e.key === "2" || e.key === "3" || e.key === "4") {
         const t = availableTabs()[Number(e.key) - 1];
-        if (t) switchTab(t.id);
+        if (t) { e.preventDefault(); switchTab(t.id); }
       }
     });
   }

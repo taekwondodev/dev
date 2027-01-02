@@ -1,3 +1,4 @@
+import { ZERO_P, ZERO_R, emptyR, routeFlowEdges, type Pt, type Rect } from './diagram/routing.ts'
 import { escapeHtml } from './highlight.ts'
 
 type Tone = 0 | 1 | 2 | 3
@@ -9,16 +10,6 @@ interface Elem {
 type Edge = Elem & { from: number; to: number; dashed: boolean }
 type Group = Elem & { members: number[] }
 type Step = Elem & { note: boolean; from: number; to: number; dashed: boolean }
-interface Pt {
-  readonly x: number
-  readonly y: number
-}
-interface Rect {
-  readonly x0: number
-  readonly y0: number
-  readonly x1: number
-  readonly y1: number
-}
 interface Wrapped {
   readonly lines: readonly string[]
   readonly width: number
@@ -36,15 +27,13 @@ interface Style {
 }
 
 const TONE_CLASS = ['dg-neutral', 'dg-change', 'dg-risk', 'dg-problem']
-const [MARGIN, BADGE_R, BOX_PX, BOX_PY, BOX_MIN_W, ARROW_H, STEP_GAP] = [12, 8.5, 12, 8, 80, 8, 14]
+const [MARGIN, BADGE_R, BOX_PX, BOX_PY, BOX_MIN_W, ARROW_H, STEP_GAP] = [12, 8.5, 12, 8, 72, 8, 14]
 const [LABEL_INSET, LABEL_CLR, GRP_PX, GRP_PY, GRP_TPAD, PAIR_OFF] = [20, 4, 12, 10, 6, 8]
 const BADGE_SP = 4 + 2 * BADGE_R
 
 const NAME_ST: Style = { size: 13, weight: 700, lead: 16 }
 const TEXT_ST: Style = { size: 12, weight: 400, lead: 15 }
 const NOTE_ST: Style = { size: 12, weight: 650, lead: 15 }
-const ZERO_R: Rect = { x0: 0, y0: 0, x1: 0, y1: 0 }
-const ZERO_P: Pt = { x: 0, y: 0 }
 const EMPTY_E: Elem = { label: '', tone: 0, badge: 0 }
 
 const MARKER_RE = /(?:^|\s+)([!?+])([1-9][0-9]?)?$/
@@ -61,31 +50,11 @@ const SEQ_NOTE_RE = /^note\s+(?:(?:over|right\s+of|left\s+of)\s+)?([^:]+?)\s*:\s
 
 const zeros = (n: number): number[] => Array.from({ length: n }, () => 0)
 const fmt = (v: number): string => String(Math.round(v * 100) / 100 || 0)
-const emptyR = (r: Rect): boolean => r.x0 === 0 && r.y0 === 0 && r.x1 === 0 && r.y1 === 0
 const [rw, rh] = [(r: Rect): number => r.x1 - r.x0, (r: Rect): number => r.y1 - r.y0]
-const hitR = (a: Rect, b: Rect): boolean => a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1
 const swapR = (r: Rect): Rect => (emptyR(r) ? r : { x0: r.y0, y0: r.x0, x1: r.y1, y1: r.x1 })
 const dash = (d: boolean): string => (d ? ' stroke-dasharray="5 4"' : '')
 const tcls = (t: Tone): string => TONE_CLASS[t] ?? 'dg-neutral'
 const unquote = (s: string): string => s.replace(/^(["'])(.*)\1$/, '$2')
-
-function segHits(a: Pt, b: Pt, r: Rect): boolean {
-  let [t0, t1] = [0, 1]
-  const [dx, dy] = [b.x - a.x, b.y - a.y]
-  const clip = (p: number, q: number): boolean => {
-    if (p === 0) return q >= 0
-    if (p < 0) t0 = Math.max(t0, q / p)
-    else t1 = Math.min(t1, q / p)
-    return true
-  }
-  return (
-    clip(-dx, a.x - r.x0) &&
-    clip(dx, r.x1 - a.x) &&
-    clip(-dy, a.y - r.y0) &&
-    clip(dy, r.y1 - a.y) &&
-    t0 < t1
-  )
-}
 
 const chEm = (ch: string): number => {
   if (ch === ' ') return 0.27
@@ -526,10 +495,27 @@ class Canvas {
     const ux = (tip.x - from.x) / len
     const uy = (tip.y - from.y) / len
     const b: Pt = { x: tip.x - ux * ARROW_H, y: tip.y - uy * ARROW_H }
-    const d = [
-      ...pts.slice(0, -1).map((q, i) => `${i === 0 ? 'M' : 'L'}${fmt(q.x)} ${fmt(q.y)}`),
-      `L${fmt(b.x)} ${fmt(b.y)}`,
-    ].join('')
+    const pathPts: Pt[] = [...pts.slice(0, -1), b]
+    const cmds: string[] = [`M${fmt(pathPts[0]?.x ?? 0)} ${fmt(pathPts[0]?.y ?? 0)}`]
+    for (let i = 1; i < pathPts.length - 1; i++) {
+      const prev = pathPts[i - 1] ?? ZERO_P
+      const curr = pathPts[i] ?? ZERO_P
+      const next = pathPts[i + 1] ?? ZERO_P
+      const len1 = Math.hypot(curr.x - prev.x, curr.y - prev.y)
+      const len2 = Math.hypot(next.x - curr.x, next.y - curr.y)
+      const r = Math.min(8, len1 / 2, len2 / 2)
+      if (r > 0.5 && len1 > 0 && len2 > 0) {
+        const ix = curr.x - ((curr.x - prev.x) / len1) * r
+        const iy = curr.y - ((curr.y - prev.y) / len1) * r
+        const ox = curr.x + ((next.x - curr.x) / len2) * r
+        const oy = curr.y + ((next.y - curr.y) / len2) * r
+        cmds.push(`L${fmt(ix)} ${fmt(iy)}Q${fmt(curr.x)} ${fmt(curr.y)} ${fmt(ox)} ${fmt(oy)}`)
+      } else {
+        cmds.push(`L${fmt(curr.x)} ${fmt(curr.y)}`)
+      }
+    }
+    cmds.push(`L${fmt(b.x)} ${fmt(b.y)}`)
+    const d = cmds.join('')
     this.buf.push(
       `<path class="dg-line" d="${d}" fill="none"${dash(dashed)}/>`,
       `<path class="dg-head" d="M${fmt(tip.x)} ${fmt(tip.y)}L${fmt(b.x - uy * 4)} ${fmt(b.y + ux * 4)}L${fmt(b.x + uy * 4)} ${fmt(b.y - ux * 4)}Z"/>`
@@ -539,19 +525,19 @@ class Canvas {
     if (!used[1] && !used[2] && !used[3]) return startY
     const labels = ['standard', 'new', 'risk', 'critical']
     let x = MARGIN
-    let y = startY + TEXT_ST.lead
+    let y = startY + 14
     for (const t of [3, 2, 1, 0] as readonly Tone[]) {
       if (!used[t]) continue
       const label = labels[t] ?? ''
-      const w = 24 + textW(label, TEXT_ST.size, TEXT_ST.weight)
+      const w = 20 + textW(label, TEXT_ST.size, TEXT_ST.weight)
       if (x > MARGIN && x + w > width - MARGIN) {
         x = MARGIN
         y += TEXT_ST.lead + 4
       }
       this.buf.push(
-        `<g class="${tcls(t)}"><line class="dg-swatch" x1="${fmt(x)}" y1="${fmt(y - 4)}" x2="${fmt(x + 18)}" y2="${fmt(y - 4)}"/></g>`
+        `<g class="${tcls(t)}"><rect class="dg-box dg-swatch-box" x="${fmt(x)}" y="${fmt(y - 9)}" width="14" height="10" rx="3"/></g>`
       )
-      this.text(x + 24, y, [label], TEXT_ST, 'start', 'dg-legend')
+      this.text(x + 20, y, [label], TEXT_ST, 'start', 'dg-legend')
       x += w + 16
     }
     return y + 4
@@ -564,7 +550,8 @@ class Canvas {
   svg(title: string, width: number, height: number): string {
     const w = fmt(Math.ceil(width))
     const h = fmt(Math.ceil(height))
-    return `<svg xmlns="http://www.w3.org/2000/svg" class="diagram-svg" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" role="img" aria-label="${escapeHtml(title)}">${this.buf.join('')}</svg>`
+    const minStyle = width > 1350 ? ` style="min-width:${Math.round(width * 0.65)}px"` : ''
+    return `<svg xmlns="http://www.w3.org/2000/svg" class="diagram-svg" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}"${minStyle} role="img" aria-label="${escapeHtml(title)}">${this.buf.join('')}</svg>`
   }
 }
 
@@ -764,7 +751,7 @@ function layoutFlow(
     const cw = colW[c] || 24
     colW[c] = cw
     colX[c] = cxAcc + cw / 2
-    cxAcc += cw + Math.max(56, gap[c] ?? 0)
+    cxAcc += cw + Math.max(38, gap[c] ?? 0)
   }
   const rowY = (r: number): number => r * (maxH + rowGap) + maxH / 2
   const nRects: Rect[] = sizes.map((sz, v) => {
@@ -795,33 +782,14 @@ function layoutFlow(
       ? { x0: r.x0 - Math.max(GRP_PY, t), y0: r.y0 - GRP_PX, x1: r.x1 + GRP_PY, y1: r.y1 + GRP_PX }
       : { x0: r.x0 - GRP_PX, y0: r.y0 - t, x1: r.x1 + GRP_PX, y1: r.y1 + GRP_PY }
   })
-  const paths: Pt[][] = []
-  const lRects: Rect[] = []
-  const seenPair = new Map<string, number>()
-  edgesR.forEach(([a, b], e) => {
-    const key = `${a}:${b}`
-    const j = seenPair.get(key) ?? 0
-    seenPair.set(key, j + 1)
-    const off = j * PAIR_OFF
-    const p: Pt = { x: (nRects[a]?.x1 ?? 0) + (rev[e] ? 3 : 2), y: rowY(row[a] ?? 0) + off }
-    const qPt: Pt = { x: (nRects[b]?.x0 ?? 0) - (rev[e] ? 2 : 3), y: rowY(row[b] ?? 0) + off }
-    paths.push(rev[e] ? [qPt, p] : [p, qPt])
-    const sz = elbls[e] ?? ZERO_P
-    if (sz.x === 0) {
-      lRects.push(ZERO_R)
-      return
-    }
-    const mx = (p.x + qPt.x) / 2
-    const my = (p.y + qPt.y) / 2
-    const x0 = Math.max(p.x + 8, Math.min(mx - sz.x / 2, qPt.x - 8 - sz.x))
-    const cand: Rect = { x0, y0: my - LABEL_CLR - sz.y, x1: x0 + sz.x, y1: my - LABEL_CLR }
-    const collides =
-      nRects.some(r => hitR(cand, r)) ||
-      lRects.some(r => !emptyR(r) && hitR(cand, r)) ||
-      paths.some((pt, o) => o !== e && pt[0] && pt[1] && segHits(pt[0], pt[1], cand))
-    lRects.push(
-      collides ? { x0, y0: my + LABEL_CLR, x1: x0 + sz.x, y1: my + LABEL_CLR + sz.y } : cand
-    )
+  const { paths, labels: lRects } = routeFlowEdges({
+    edgesR,
+    rev,
+    layer,
+    nRects,
+    elbls,
+    pairOff: PAIR_OFF,
+    labelClr: LABEL_CLR,
   })
   return { nodes: nRects, paths, labels: lRects, groups: gRects }
 }
@@ -833,7 +801,7 @@ function drawFlow(
   groups: readonly Group[],
   td: boolean
 ): string {
-  const names = nodes.map(e => measure(e, 150, NAME_ST))
+  const names = nodes.map(e => measure(e, 136, NAME_ST))
   const sizes: Pt[] = names.map(n => {
     const w = Math.max(BOX_MIN_W, n.width + 2 * BOX_PX)
     const h = Math.max(36, n.lines.length * NAME_ST.lead + 2 * BOX_PY)
@@ -853,7 +821,7 @@ function drawFlow(
   groups.forEach((g, gi) => {
     for (const m of g.members) grpOf[m] = gi
   })
-  let geo = layoutFlow(sizes, pairs, elbls, grpOf, groups.length, 26, [], td)
+  let geo = layoutFlow(sizes, pairs, elbls, grpOf, groups.length, 24, [], td)
   const gTitles: Wrapped[] = []
   if (groups.length > 0) {
     const ths = groups.map((g, i) => {
@@ -868,7 +836,7 @@ function drawFlow(
       elbls,
       grpOf,
       groups.length,
-      td ? 26 : Math.max(26, Math.max(...ths) + GRP_PY + 8),
+      td ? 24 : Math.max(24, Math.max(...ths) + GRP_PY + 8),
       ths,
       td
     )

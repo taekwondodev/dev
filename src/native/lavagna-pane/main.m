@@ -220,6 +220,21 @@ static BOOL theme_is_dark(PaneRGB bg) {
 @implementation OffscreenKeyWindow
 - (BOOL)canBecomeKeyWindow { return YES; }
 - (BOOL)isKeyWindow { return YES; }
+- (void)keyDown:(NSEvent *)event { (void)event; }
+- (void)noResponderFor:(SEL)eventSelector { (void)eventSelector; }
+- (void)doCommandBySelector:(SEL)selector { (void)selector; }
+@end
+
+// Swallows WKWebView's unhandled-key noop: / noResponderFor: so stray keys never trigger NSBeep().
+@interface SilentWKWebView : WKWebView
+@end
+@implementation SilentWKWebView
+- (void)noResponderFor:(SEL)eventSelector { (void)eventSelector; }
+- (void)noop:(id)sender { (void)sender; }
+- (void)doCommandBySelector:(SEL)selector {
+    if (selector == @selector(noop:)) return;
+    [super doCommandBySelector:selector];
+}
 @end
 
 // Weak script message handler to avoid retain cycle with WKUserContentController.
@@ -697,7 +712,7 @@ static BOOL theme_is_dark(PaneRGB bg) {
     [ucc addUserScript:script];
     cfg.userContentController = ucc;
 
-    self.webView = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, cw, ch) configuration:cfg];
+    self.webView = [[SilentWKWebView alloc] initWithFrame:NSMakeRect(0, 0, cw, ch) configuration:cfg];
     if (@available(macOS 12.0, *)) {
         self.webView.underPageBackgroundColor = self.window.backgroundColor;
     }

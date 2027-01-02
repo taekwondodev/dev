@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { renderDiagramSvg } from '../src/lavagna/diagram.ts'
 import { loadLavagnaBundle } from '../src/lavagna/load.ts'
 import { startLavagnaServer } from '../src/lavagna/server.ts'
 
@@ -135,6 +136,85 @@ const run = async (): Promise<void> => {
     assert.equal(mixed.payload.bench?.winner, 'b2')
     assert.equal(mixed.payload.visuals?.length, 3)
     assert.equal(mixed.frames.size, 1)
+
+    const cycleSvg = renderDiagramSvg(
+      'mermaid',
+      [
+        'flowchart LR',
+        '  A[Host lavagna] --> B[Encoder frame]',
+        '  B --> C[Coda illimitata !1]',
+        '  C --> D[Policy di drop ?2]',
+        '  D --> E[Coalescing per revisione +]',
+        '  E --> F[Renderer pane]',
+        '  F --> G[Terminale]',
+        '  F --> H[Ack al producer +]',
+        '  H --> B',
+      ].join('\n')
+    )
+    assert.ok(cycleSvg !== null, 'cycle flowchart should render SVG')
+    for (const toneCls of ['dg-problem', 'dg-risk', 'dg-change', 'dg-neutral']) {
+      assert.ok(cycleSvg.includes(toneCls), `cycle SVG must include ${toneCls}`)
+    }
+    assert.ok(
+      cycleSvg.includes('dg-swatch-box'),
+      'legend must render box swatches matching node rectangles'
+    )
+    assert.ok(
+      /class="dg-line" d="[^"]*Q/.test(cycleSvg),
+      'back-edge must use rounded quadratic Bezier corners (Q)'
+    )
+
+    const nodeRects: { x0: number; y0: number; x1: number; y1: number }[] = []
+    for (const m of cycleSvg.matchAll(
+      /<rect class="dg-box" x="([^"]+)" y="([^"]+)" width="([^"]+)" height="([^"]+)"/g
+    )) {
+      const x0 = Number(m[1])
+      const y0 = Number(m[2])
+      nodeRects.push({ x0, y0, x1: x0 + Number(m[3]), y1: y0 + Number(m[4]) })
+    }
+    assert.equal(nodeRects.length, 8, 'cycle diagram should have 8 node boxes')
+    const backEdgePaths = [...cycleSvg.matchAll(/class="dg-line" d="([^"]+)"/g)]
+      .map(m => m[1] ?? '')
+      .filter(d => d.includes('Q'))
+    assert.ok(backEdgePaths.length >= 1, 'should find at least one rounded multi-segment edge')
+    for (const d of backEdgePaths) {
+      const nums = d.match(/-?\d+(?:\.\d+)?/g)?.map(Number) ?? []
+      const verts: [number, number][] = []
+      const tokens = d.match(/[MLQ]|-?\d+(?:\.\d+)?/g) ?? []
+      let idx = 0
+      while (idx < tokens.length) {
+        const op = tokens[idx]
+        if (op === 'M' || op === 'L') {
+          verts.push([Number(tokens[idx + 1]), Number(tokens[idx + 2])])
+          idx += 3
+        } else if (op === 'Q') {
+          verts.push(
+            [Number(tokens[idx + 1]), Number(tokens[idx + 2])],
+            [Number(tokens[idx + 3]), Number(tokens[idx + 4])]
+          )
+          idx += 5
+        } else {
+          idx += 1
+        }
+      }
+      assert.ok(nums.length >= 4 && verts.length >= 3)
+      for (let i = 0; i < verts.length - 1; i++) {
+        const [x1, y1] = verts[i] ?? [0, 0]
+        const [x2, y2] = verts[i + 1] ?? [0, 0]
+        for (const r of nodeRects) {
+          const hits =
+            Math.min(x1, x2) < r.x1 - 1 &&
+            Math.max(x1, x2) > r.x0 + 1 &&
+            Math.min(y1, y2) < r.y1 - 1 &&
+            Math.max(y1, y2) > r.y0 + 1
+          if (Math.abs(y1 - y2) < 0.5) {
+            assert.ok(!hits, `horizontal edge segment (${x1},${y1})->(${x2},${y2}) crossed box`)
+          } else if (Math.abs(x1 - x2) < 0.5) {
+            assert.ok(!hits, `vertical edge segment (${x1},${y1})->(${x2},${y2}) crossed box`)
+          }
+        }
+      }
+    }
 
     const csvBundle = loadLavagnaBundle({ mode: 'bench', cwd: repo, targets: [csvPath] })
     assert.equal(csvBundle.payload.bench?.source, 'csv')

@@ -128,6 +128,7 @@ const CONTRAST_PAIRS: readonly (readonly [LavagnaTokenName, LavagnaTokenName])[]
   ['--danger', '--bg'],
   ['--danger', '--surface'],
   ['--danger', '--danger-soft'],
+  ['--on-danger', '--danger'],
   ['--add-ink', '--bg'],
   ['--add-ink', '--surface'],
   ['--add-ink', '--add-bg'],
