@@ -26,6 +26,7 @@
     "work:check": "node tests/run-checks.ts work:check",
     "build": "node scripts/build.ts",
     "build-addon": "node scripts/build-addon.ts",
+    "build-lavagna-pane": "node scripts/build-lavagna-pane.ts",
     "build-dist": "node scripts/build-dist.ts",
     "build-pi": "node scripts/build-pi.ts",
     "setup": "node scripts/maintain.ts setup",

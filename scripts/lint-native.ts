@@ -15,6 +15,8 @@ import { availableParallelism } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
+  lavagnaPaneCompileFlags,
+  lavagnaPaneSourcePath,
   nativeHeaderFileNames,
   nativeLintFlags,
   nativeSourceDir,
@@ -197,9 +199,12 @@ const checkout = fileURLToPath(new URL('..', import.meta.url))
 const defaultStampPath = join(checkout, 'node_modules', '.cache', 'dev-lint-native', 'stamp.json')
 
 const readAllNativeSources = (): string =>
-  [...nativeHeaderFileNames, ...nativeSourceFileNames]
-    .map(name => `${name}\0${readFileSync(join(nativeSourceDir, name), 'utf8')}`)
-    .join('\0')
+  [
+    ...[...nativeHeaderFileNames, ...nativeSourceFileNames].map(
+      name => `${name}\0${readFileSync(join(nativeSourceDir, name), 'utf8')}`
+    ),
+    `lavagna-pane/main.m\0${readFileSync(lavagnaPaneSourcePath, 'utf8')}`,
+  ].join('\0')
 
 if (isEntrypoint(import.meta.url)) {
   const rawSource = readAllNativeSources()
@@ -213,7 +218,7 @@ if (isEntrypoint(import.meta.url)) {
   const key = nativeLintCacheKey({
     source: rawSource,
     script: readFileSync(fileURLToPath(import.meta.url), 'utf8'),
-    flags: nativeLintFlags,
+    flags: [...nativeLintFlags, ...lavagnaPaneCompileFlags],
     clangVersion: clangVersion ?? 'unavailable',
     headers: readNodeHeaders(include),
   })
@@ -233,47 +238,53 @@ if (isEntrypoint(import.meta.url)) {
       const onSigterm = () => terminate('SIGTERM')
       process.on('SIGINT', onSigint)
       process.on('SIGTERM', onSigterm)
-      const tasks = nativeSourceFileNames.flatMap(fileName => {
-        const filePath = join(nativeSourceDir, fileName)
-        return [
-          {
-            label: `clang syntax check (${fileName})`,
-            args: [
-              '-fsyntax-only',
-              ...nativeLintFlags,
-              `-I${nativeSourceDir}`,
-              `-I${include}`,
-              filePath,
-            ],
-          },
-          {
-            label: `clang static analyzer (${fileName})`,
-            args: [
-              '--analyze',
-              ...nativeLintFlags,
-              `-I${nativeSourceDir}`,
-              `-I${include}`,
-              '-Xanalyzer',
-              '-analyzer-checker=security.insecureAPI.strcpy',
-              '-Xanalyzer',
-              '-analyzer-checker=optin.portability.UnixAPI',
-              '-Xanalyzer',
-              '-analyzer-checker=optin.performance.GCDAntipattern',
-              '-Xanalyzer',
-              '-analyzer-checker=optin.taint.TaintedAlloc',
-              '-Xanalyzer',
-              '-analyzer-config',
-              '-Xanalyzer',
-              'unix.StdCLibraryFunctions:ModelPOSIX=true',
-              '-Xanalyzer',
-              '-analyzer-output=text',
-              '-o',
-              '/dev/null',
-              filePath,
-            ],
-          },
-        ]
-      })
+      const tasks = [
+        ...nativeSourceFileNames.flatMap(fileName => {
+          const filePath = join(nativeSourceDir, fileName)
+          return [
+            {
+              label: `clang syntax check (${fileName})`,
+              args: [
+                '-fsyntax-only',
+                ...nativeLintFlags,
+                `-I${nativeSourceDir}`,
+                `-I${include}`,
+                filePath,
+              ],
+            },
+            {
+              label: `clang static analyzer (${fileName})`,
+              args: [
+                '--analyze',
+                ...nativeLintFlags,
+                `-I${nativeSourceDir}`,
+                `-I${include}`,
+                '-Xanalyzer',
+                '-analyzer-checker=security.insecureAPI.strcpy',
+                '-Xanalyzer',
+                '-analyzer-checker=optin.portability.UnixAPI',
+                '-Xanalyzer',
+                '-analyzer-checker=optin.performance.GCDAntipattern',
+                '-Xanalyzer',
+                '-analyzer-checker=optin.taint.TaintedAlloc',
+                '-Xanalyzer',
+                '-analyzer-config',
+                '-Xanalyzer',
+                'unix.StdCLibraryFunctions:ModelPOSIX=true',
+                '-Xanalyzer',
+                '-analyzer-output=text',
+                '-o',
+                '/dev/null',
+                filePath,
+              ],
+            },
+          ]
+        }),
+        {
+          label: 'clang syntax check (lavagna-pane/main.m)',
+          args: ['-fsyntax-only', ...lavagnaPaneCompileFlags, lavagnaPaneSourcePath],
+        },
+      ]
       const concurrency = Math.max(1, availableParallelism())
       const results = await runBounded(tasks, concurrency, task =>
         receivedSignal === undefined

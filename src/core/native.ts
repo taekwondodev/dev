@@ -129,6 +129,26 @@ export const nativeHeaderFileNames = ['common.h'] as const
 export const nativeSourceDir = join(INSTALLATION_ROOT, 'src', 'native')
 export const nativeSourceFiles = nativeSourceFileNames.map(name => join(nativeSourceDir, name))
 export const nativeAddonPath = join(INSTALLATION_ROOT, '.dev', 'native', 'dev-native.node')
+export const lavagnaPaneSourcePath = join(nativeSourceDir, 'lavagna-pane', 'main.m')
+export const lavagnaPanePath = join(INSTALLATION_ROOT, '.dev', 'native', 'dev-lavagna-pane')
+
+export const lavagnaPaneCompileFlags = [
+  '-O2',
+  '-fobjc-arc',
+  '-Wall',
+  '-Wextra',
+  '-Werror',
+  '-Wno-unused-parameter',
+] as const
+
+export const lavagnaPaneFrameworks = [
+  'AppKit',
+  'CoreGraphics',
+  'Foundation',
+  'ImageIO',
+  'UniformTypeIdentifiers',
+  'WebKit',
+] as const
 
 export const nativeCompileFlags = [
   '-std=c17',
