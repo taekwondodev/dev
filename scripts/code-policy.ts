@@ -1469,7 +1469,7 @@ const plugin = {
         schema: [],
         messages: {
           missingMatcher:
-            'assert.throws() requires an explicit error matcher (RegExp, predicate, Error constructor, or error-property object) as its second argument so setup errors like ENOENT cannot silently satisfy a negative-control assertion.',
+            'assert.throws() and assert.rejects() require an explicit error matcher (RegExp, predicate, Error constructor, or error-property object) as their second argument so setup errors like ENOENT cannot silently satisfy a negative-control assertion.',
         },
       },
       createOnce(context) {
@@ -1480,7 +1480,7 @@ const plugin = {
           const member = memberOf(callee)
           return (
             member !== undefined &&
-            member.property === 'throws' &&
+            (member.property === 'throws' || member.property === 'rejects') &&
             member.object.length === 1 &&
             assertNamespaces.has(member.object[0] ?? '')
           )
@@ -1497,7 +1497,7 @@ const plugin = {
               const name = importedName(specifier)
               const local = specifier.local.name
               if (name === undefined) assertNamespaces.add(local)
-              else if (name === 'throws') throwsNames.add(local)
+              else if (name === 'throws' || name === 'rejects') throwsNames.add(local)
             }
           },
           CallExpression(node) {
