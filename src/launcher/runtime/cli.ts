@@ -105,7 +105,7 @@ export const parseArgs = (argv: readonly string[]): Effect.Effect<LaunchOptions,
         continueSession: false,
         diagnostics: false,
         probeRuntime: process.env.DEV_PROBE_RUNTIME === '1',
-        noSandbox: process.env.DEV_NO_SANDBOX === '1',
+        noSandbox: process.env.DEV_YOLO === '1',
         help: false,
       }
       for (let index = 0; index < argv.length; index += 1) {
@@ -118,7 +118,7 @@ export const parseArgs = (argv: readonly string[]): Effect.Effect<LaunchOptions,
         else if (arg === '--resume') values.resume = resolve(nextArgument(argv, ++index, arg))
         else if (arg === '--continue') values.continueSession = true
         else if (arg === '--diagnostics') values.diagnostics = true
-        else if (arg === '--no-sandbox') values.noSandbox = true
+        else if (arg === '--yolo') values.noSandbox = true
         else if (arg === '--help') values.help = true
         else if (arg === 'workspace') {
           values.workspaceArgs = argv.slice(index + 1)
@@ -417,7 +417,7 @@ const diagnosticNodeLine = (): string => {
 }
 
 const diagnosticTecaSection = async (noSandbox: boolean): Promise<string> => {
-  const mode = noSandbox ? 'disabled (--no-sandbox)' : 'enabled'
+  const mode = noSandbox ? 'disabled (--yolo)' : 'enabled'
   try {
     const { parseTecaDoctorJson, resolveTecaBin } = await import('../../core/teca-client.ts')
     const bin = resolveTecaBin()

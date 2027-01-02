@@ -148,7 +148,7 @@ export const classifyTecaFailure = (
       ...(suggestedCommand === undefined ? {} : { suggestedCommand }),
       modelText: isChild
         ? '[sandbox hint] Xcode Command Line Tools are not installed in this VM image (base). Stop and report this back to the parent conversation so the user can switch to profile = "default" in .teca.toml or run it on the host.'
-        : '[sandbox hint] Xcode Command Line Tools are not installed in this VM image (base). Ask the user to run it on the host with !<cmd>, switch to profile = "default" in .teca.toml, or restart dev with --no-sandbox.',
+        : '[sandbox hint] Xcode Command Line Tools are not installed in this VM image (base). Ask the user to run it on the host with !<cmd>, switch to profile = "default" in .teca.toml, or restart dev with --yolo.',
     }
   }
   const toolchainMatch = TOOLCHAIN_CMD_RE.exec(output)
@@ -159,10 +159,10 @@ export const classifyTecaFailure = (
       label: `no ${tool}`,
       summary: isChild
         ? `${tool} missing in VM; report to parent`
-        : `${tool} missing in VM (.teca.toml or --no-sandbox)`,
+        : `${tool} missing in VM (.teca.toml or --yolo)`,
       modelText: isChild
         ? `[sandbox hint] Tool \`${tool}\` is not installed in the VM sandbox. Stop and report this back to the parent conversation so the user can install it, update .teca.toml, or run on the host.`
-        : `[sandbox hint] Tool \`${tool}\` is not installed in the VM sandbox. Select a profile with it in .teca.toml (or run \`teca init\`), save an image with \`teca save\`, or restart dev with --no-sandbox.`,
+        : `[sandbox hint] Tool \`${tool}\` is not installed in the VM sandbox. Select a profile with it in .teca.toml (or run \`teca init\`), save an image with \`teca save\`, or restart dev with --yolo.`,
     }
   }
   return undefined

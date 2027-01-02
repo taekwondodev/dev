@@ -2,7 +2,7 @@
 
 ## Trust model
 
-`dev` is a single-maintainer macOS runtime for Pi. Agent shell commands run in a [teca](https://github.com/taekwondodev/teca) VM by default, while file tools, `read_url`, and interactive `!` commands run on the host (`--no-sandbox` disables the VM).
+`dev` is a single-maintainer macOS runtime for Pi. Agent shell commands run in a [teca](https://github.com/taekwondodev/teca) VM by default, while file tools, `read_url`, and interactive `!` commands run on the host (`--yolo` disables the VM).
 
 `dev` trusts and runs under your local user account:
 

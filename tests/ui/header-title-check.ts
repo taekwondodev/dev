@@ -276,8 +276,8 @@ await claim(
 
       const noSandboxHeader = await makeModeHeader('no-sandbox')
       const noSandboxLines = noSandboxHeader.render(120)
-      assert.equal(stripAnsi(noSandboxLines[0] ?? ''), `dev dev · Pi ${pi.VERSION} · no sandbox`)
-      assert.ok((noSandboxLines[0] ?? '').includes(theme.fg('warning', 'no sandbox')))
+      assert.equal(stripAnsi(noSandboxLines[0] ?? ''), `dev dev · Pi ${pi.VERSION} · yolo`)
+      assert.ok((noSandboxLines[0] ?? '').includes(theme.fg('warning', 'yolo')))
       assert.equal(
         stripAnsi(noSandboxLines[1] ?? ''),
         'escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · /hotkeys all keys'

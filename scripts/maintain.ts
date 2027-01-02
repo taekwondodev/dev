@@ -122,7 +122,7 @@ const checkTecaHealth = Effect.gen(function* () {
   const resolved = yield* Effect.try(() => tecaModule.resolveTecaBin()).pipe(Effect.option)
   if (Option.isNone(resolved)) {
     yield* say(
-      'teca binary not found in .dev/bin or on PATH. Run dev update (with gh authenticated), install teca on PATH (or set TECA_BIN), or pass --no-sandbox.\n'
+      'teca binary not found in .dev/bin or on PATH. Run dev update (with gh authenticated), install teca on PATH (or set TECA_BIN), or pass --yolo.\n'
     )
     return
   }

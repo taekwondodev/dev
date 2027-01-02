@@ -79,8 +79,8 @@ const buildText = (
     sandboxSuffix = dim(' · no vm')
     sandboxWidth = 8
   } else if (sandboxMode === 'no-sandbox') {
-    sandboxSuffix = dim(' · ') + theme.fg('warning', 'no sandbox')
-    sandboxWidth = 13
+    sandboxSuffix = dim(' · ') + theme.fg('warning', 'yolo')
+    sandboxWidth = 7
   }
   const identity =
     theme.bold(theme.fg('accent', 'dev')) +

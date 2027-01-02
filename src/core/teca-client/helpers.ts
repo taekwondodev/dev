@@ -221,7 +221,7 @@ export const formatTecaFailure = (
   const noSandboxPart =
     options?.code === 'build_running'
       ? ''
-      : ' Pass --no-sandbox (or set DEV_NO_SANDBOX=1) to run commands directly on the host.'
+      : ' Pass --yolo (or set DEV_YOLO=1) to run commands directly on the host.'
   return new TecaError(
     `teca sandbox failed: ${cleanCause}.${recoveryPart}${noSandboxPart}`,
     options

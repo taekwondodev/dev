@@ -347,7 +347,7 @@ const run = Effect.fnUntraced(function* (
           })
         )
   const refusedRootMessage = refusedBroadRoot
-    ? `dev does not mount ${effectiveCwd} into the teca VM sandbox. Run !<cmd> on the host, reopen inside a project directory (dev --cwd <project-dir>), or restart with --no-sandbox.`
+    ? `dev does not mount ${effectiveCwd} into the teca VM sandbox. Run !<cmd> on the host, reopen inside a project directory (dev --cwd <project-dir>), or restart with --yolo.`
     : undefined
   const refusedRootShell =
     refusedRootMessage === undefined

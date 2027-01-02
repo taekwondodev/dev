@@ -139,12 +139,12 @@ const checkResolveBin = (dir: string): void => {
   )
   assert.throws(
     () => resolveTecaBin({ PATH: `.${pathDir.length > 0 ? ':relative-dir' : ''}` }, '/nope'),
-    /--no-sandbox/
+    /--yolo/
   )
-  assert.throws(() => resolveTecaBin({ PATH: join(dir, 'dir-as-bin') }, '/nope'), /--no-sandbox/)
+  assert.throws(() => resolveTecaBin({ PATH: join(dir, 'dir-as-bin') }, '/nope'), /--yolo/)
   assert.throws(
     () => resolveTecaBin({ TECA_BIN: join(dir, 'missing'), PATH: '' }, '/nope'),
-    /--no-sandbox/
+    /--yolo/
   )
 }
 
@@ -422,7 +422,7 @@ const checkHints = (): void => {
   assert.equal(leadNoClt?.suggestedCommand, '!swift --version')
   assert.equal(
     leadNoClt?.modelText,
-    '[sandbox hint] Xcode Command Line Tools are not installed in this VM image (base). Ask the user to run it on the host with !<cmd>, switch to profile = "default" in .teca.toml, or restart dev with --no-sandbox.'
+    '[sandbox hint] Xcode Command Line Tools are not installed in this VM image (base). Ask the user to run it on the host with !<cmd>, switch to profile = "default" in .teca.toml, or restart dev with --yolo.'
   )
 
   const multiNoClt = classifyTecaFailure(
@@ -735,7 +735,7 @@ const checkStructuredErrors = (): void => {
     code: 'build_running',
   })
   assert.equal(buildErr.message.includes('..'), false)
-  assert.equal(buildErr.message.includes('--no-sandbox'), false)
+  assert.equal(buildErr.message.includes('--yolo'), false)
   const dedupErr = formatTecaFailure('Image missing. Run teca setup.', 'Run teca setup.', {
     code: 'missing_image',
   })
@@ -809,19 +809,19 @@ const checkCodemodeHint = (): void => {
 }
 
 const checkCliArgs = async (): Promise<void> => {
-  const prev = process.env.DEV_NO_SANDBOX
+  const prev = process.env.DEV_YOLO
   try {
-    delete process.env.DEV_NO_SANDBOX
+    delete process.env.DEV_YOLO
     const def = await Effect.runPromise(parseArgs([]))
     assert.equal(def.noSandbox, false)
-    const flag = await Effect.runPromise(parseArgs(['--no-sandbox']))
+    const flag = await Effect.runPromise(parseArgs(['--yolo']))
     assert.equal(flag.noSandbox, true)
-    process.env.DEV_NO_SANDBOX = '1'
+    process.env.DEV_YOLO = '1'
     const env = await Effect.runPromise(parseArgs([]))
     assert.equal(env.noSandbox, true)
   } finally {
-    if (prev === undefined) delete process.env.DEV_NO_SANDBOX
-    else process.env.DEV_NO_SANDBOX = prev
+    if (prev === undefined) delete process.env.DEV_YOLO
+    else process.env.DEV_YOLO = prev
   }
 }
 

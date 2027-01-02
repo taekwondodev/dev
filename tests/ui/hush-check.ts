@@ -268,7 +268,7 @@ await claim(
           sandboxHint: {
             kind: 'toolchain',
             label: 'no xcodebuild',
-            summary: 'xcodebuild missing in VM (.teca.toml or --no-sandbox)',
+            summary: 'xcodebuild missing in VM (.teca.toml or --yolo)',
             modelText: '[sandbox hint] Tool `xcodebuild` is not installed in the VM sandbox.',
           },
         },
