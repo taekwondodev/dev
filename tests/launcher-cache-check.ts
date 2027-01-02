@@ -554,6 +554,11 @@ try {
             'effect/Duration',
             'web/session-renderer.ts',
             'ui/index.ts',
+            'lavagna/session.ts',
+            'lavagna/server.ts',
+            'lavagna/load.ts',
+            'lavagna/git.ts',
+            'lavagna/rex-pane.ts',
           ],
         ],
         [
@@ -570,6 +575,11 @@ try {
             'compaction/engine.ts',
             'NodeChildProcessSpawner',
             'ui/index.ts',
+            'lavagna/session.ts',
+            'lavagna/server.ts',
+            'lavagna/load.ts',
+            'lavagna/git.ts',
+            'lavagna/rex-pane.ts',
           ],
         ],
       ] as const

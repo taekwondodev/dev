@@ -14,6 +14,7 @@ import { currentShellToolCallId } from '../../core/bash-tool.ts'
 import { errorText, hasErrorCode } from '../../core/error-text.ts'
 import {
   isIntegratedCodemode,
+  isIntegratedLavagna,
   isIntegratedMcp,
   isIntegratedRead,
   isIntegratedReader,
@@ -94,6 +95,7 @@ function toolEffect(tool: HostToolInfo | undefined): ToolEffect | undefined {
   const { source, path } = tool.sourceInfo
   if (source === 'builtin' && READ_BUILTIN_TOOLS.has(tool.name)) return 'read'
   if (isIntegratedRead(tool)) return 'read'
+  if (isIntegratedLavagna(tool)) return 'read'
   if (source === 'sdk' && path === '<sdk:bash>') return 'workspace-shell'
   if (source === 'sdk' && (path === '<sdk:write>' || path === '<sdk:edit>')) return 'native-write'
   if (isIntegratedWork(tool)) return 'work-owner'

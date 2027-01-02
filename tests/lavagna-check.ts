@@ -3,7 +3,8 @@ import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { loadLavagnaBundle, startLavagnaServer } from '../src/lavagna/index.ts'
+import { loadLavagnaBundle } from '../src/lavagna/load.ts'
+import { startLavagnaServer } from '../src/lavagna/server.ts'
 
 const PNG_BYTES = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
@@ -150,8 +151,25 @@ const run = async (): Promise<void> => {
       /symlink/i
     )
 
-    const cropRoot = join(root, 'session-crops')
-    mkdirSync(cropRoot, { recursive: true })
+    const autoDiff = loadLavagnaBundle({
+      mode: 'review',
+      cwd: repo,
+      base: 'HEAD',
+      targets: [specPath],
+    })
+    assert.ok(autoDiff.payload.diff !== undefined, 'non-empty base should enable diff')
+    assert.equal(autoDiff.payload.docs?.length, 1)
+
+    const blankBase = loadLavagnaBundle({
+      mode: 'review',
+      cwd: repo,
+      base: '   ',
+      targets: [specPath],
+    })
+    assert.equal(blankBase.payload.diff, undefined, 'whitespace-only base must not enable diff')
+    assert.equal(blankBase.payload.docs?.length, 1)
+
+    const cropRoot = join(root, 'nested', 'missing', 'session-crops')
     const srv = await startLavagnaServer(mixed, { cropRootDir: cropRoot })
     try {
       const { origin } = new URL(srv.url)
@@ -167,6 +185,13 @@ const run = async (): Promise<void> => {
 
       const travRes = await fetch(`${srv.url}assets/..%2f..%2fpackage.json`)
       assert.ok(travRes.status === 400 || travRes.status === 403 || travRes.status === 404)
+
+      const badFramePct = await fetch(`${origin}/f/x/%ZZ`)
+      assert.equal(badFramePct.status, 400)
+      const badAssetPct = await fetch(`${srv.url}assets/%ZZ`)
+      assert.equal(badAssetPct.status, 400)
+      const stillAlive = await fetch(srv.url)
+      assert.equal(stillAlive.status, 200)
 
       const htmlVisual = mixed.payload.visuals?.find(v => v.kind === 'html')
       assert.ok(htmlVisual?.frameUrl !== undefined)

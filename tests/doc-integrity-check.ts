@@ -299,7 +299,7 @@ await claim(
 )
 
 await claim(
-  'external surface stays limited to 3 tools with no release/publication/nested-delegation drift',
+  'external surface stays limited to 4 tools with no release/publication/nested-delegation drift',
   () => {
     const toolRegistrations = trackedFiles(name => name.endsWith('.ts'))
       .filter(file => relative(checkout, file).startsWith('src/'))
@@ -308,6 +308,7 @@ await claim(
       .toSorted()
     assert.deepEqual(toolRegistrations, [
       'src/core/read-tool.ts',
+      'src/lavagna/extension.ts',
       'src/web/extension.ts',
       'src/work/extension.ts',
       'src/workspace/host.ts',

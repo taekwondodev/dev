@@ -2,7 +2,7 @@
 
 ## Trust model
 
-`dev` is a single-maintainer macOS agent runtime built on a fork of Pi ([taekwondodev/dev-foundation](https://github.com/taekwondodev/dev-foundation)). Agent shell commands run in a [teca](https://github.com/taekwondodev/teca) VM by default, while file tools, `read_url`, and interactive `!` commands run on the host (`--yolo` disables the VM). By default, concurrent repositories of the same profile share `teca`'s per-profile VM pool (`shared-<profile>`) and therefore the same guest OS and memory space, while host credentials, `.git/config`, hooks, and per-slot `TECA_GIT_TOKEN` grants stay isolated on the host (`GovernancePolicy.disableSharedVM: true` in `teca` forces per-repo isolated VMs).
+`dev` is a single-maintainer macOS agent runtime built on a fork of Pi ([taekwondodev/dev-foundation](https://github.com/taekwondodev/dev-foundation)). Agent shell commands run in a [teca](https://github.com/taekwondodev/teca) VM by default, while file tools, `read_url`, lead-only `lavagna`, and interactive `!` commands run on the host (`--yolo` disables the VM). By default, concurrent repositories of the same profile share `teca`'s per-profile VM pool (`shared-<profile>`) and therefore the same guest OS and memory space, while host credentials, `.git/config`, hooks, and per-slot `TECA_GIT_TOKEN` grants stay isolated on the host (`GovernancePolicy.disableSharedVM: true` in `teca` forces per-repo isolated VMs).
 
 `dev` trusts and runs under your local user account:
 

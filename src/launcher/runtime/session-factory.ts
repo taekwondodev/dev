@@ -34,6 +34,7 @@ import type { TecaSession } from '../../core/teca-client.ts'
 import { hasAppleProjectMarkers } from '../../core/teca-client/helpers.ts'
 import type { TerminalModuleSource } from '../../core/terminal-module.ts'
 import type { SessionRenderer, WebReader } from '../../web/index.ts'
+import { authorityPaths, taskArtifactsPath } from '../../workspace/authority-root.ts'
 import type { WorkspaceAttachment } from '../../workspace/domain.ts'
 import type { UnboundHost, WorkspaceHost, WorkspaceLifecycle } from '../../workspace/index.ts'
 import { fromPromise, fromSync, LauncherError, toLauncherError } from './cli.ts'
@@ -648,6 +649,14 @@ const createRuntime = Effect.fnUntraced(function* (
             logPath: join(runtimeOptions.agentDir, 'mcp.log'),
           }))
         )
+  const lavagna = sessionModules.createLavagnaExtension({
+    cwd,
+    getCropRootDir: () =>
+      bound === undefined || attachment === undefined || attachment.binding.taskId === undefined
+        ? undefined
+        : taskArtifactsPath(authorityPaths(bound.lifecycle.root), attachment.binding.taskId),
+    onActiveChange: parts.programStatus.changed,
+  })
   const extensions: readonly NamedExtension[] = [
     {
       name: SLASH_GUARD_EXTENSION,
@@ -674,6 +683,10 @@ const createRuntime = Effect.fnUntraced(function* (
     {
       name: sessionModules.WEB_EXTENSION,
       factory: sessionModules.createWebExtension(webReader).factory,
+    },
+    {
+      name: sessionModules.LAVAGNA_EXTENSION,
+      factory: lavagna.factory,
     },
     {
       name: sessionModules.CODEMODE_EXTENSION,
@@ -863,6 +876,8 @@ const createRuntime = Effect.fnUntraced(function* (
     work.bindSession(result.session)
     parts.programStatus.observe(work.restingState)
     parts.programStatus.observeActive(() => {
+      const lavagnaActive = lavagna.activeStatus()
+      if (lavagnaActive !== undefined) return lavagnaActive
       const quiet = bashQuietMonitor.quietCommands()
       if (quiet.length === 0) return undefined
       const label = quiet.map(item => item.command || 'bash').join(', ')

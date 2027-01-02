@@ -4,7 +4,7 @@
 
 - **Primary measure & critical path:** Minimize human time to an accepted result: cold startup, prompt-cache/compaction, tool-turn friction, Git/worktree ops, and `teca` parity.
 - **Complexity budget:** Spend complexity only on the critical path or `docs/performance/usage-baseline.json` evidence; delete unused cold-path state. Reject speculative code, silent fallbacks, permanent daemons, and divergent Pi forks.
-- **Scope:** Single macOS user, Split-Brain `teca` VM sandbox (agent shells in `teca`; `!`/files/`git_inspect` on host; `--yolo`; [Security](SECURITY.md)), 3 dev tools (`workspace`, `work`, `read_url`) + overrides (`read`, `edit`, `write`, `bash`).
+- **Scope:** Single macOS user, Split-Brain `teca` VM sandbox (shells in `teca`; `!`/files/`git_inspect`/`lavagna` on host; `--yolo`; [Security](SECURITY.md)), 4 tools (`workspace`, `work`, `read_url`, `lavagna`) + overrides (`read`, `edit`, `write`, `bash`).
 
 ## Boundaries
 

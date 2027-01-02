@@ -1,6 +1,6 @@
 {
   "options": { "typeAware": true },
-  "ignorePatterns": ["src/launcher.mjs", "vendor/**"],
+  "ignorePatterns": ["src/launcher.mjs", "vendor/**", "src/lavagna/assets/**"],
   "plugins": ["typescript"],
   "categories": { "correctness": "off" },
   "rules": {
