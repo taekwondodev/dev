@@ -2932,8 +2932,13 @@
     // While off-screen cards are still queued, mount any card the reader scrolls near
     // and pause background off-screen draining until scrolling settles.
     scroll.addEventListener("scroll", () => {
-      if (!diffView || !diffView.mountQueue.length) return;
+      if (!diffView) return;
       diffView.lastScrollAt = performance.now();
+      if (window.__lavagnaRexPane) {
+        mountQueuedNearViewport();
+        return;
+      }
+      if (!diffView.mountQueue.length) return;
       if (diffView.scrollRaf) return;
       diffView.scrollRaf = requestAnimationFrame(() => {
         if (!diffView) return;
@@ -3041,11 +3046,31 @@
   }
 
   function mountQueuedNearViewport() {
-    if (!diffView || !diffView.mountQueue.length) return;
+    if (!diffView) return;
     const sc = diffView.scroll;
     const scrollTop = sc.scrollTop;
-    const top = scrollTop - 800;
-    const bottom = scrollTop + (sc.clientHeight || 900) + 1200;
+    const viewH = sc.clientHeight || 900;
+    const top = scrollTop - 900;
+    const bottom = scrollTop + viewH + 1400;
+    // In Rex pane, keep DOM bounded by recycling distant rendered cards with exact height.
+    if (window.__lavagnaRexPane && diffView.visibleCards.length > 10) {
+      const keepTop = scrollTop - 3600;
+      const keepBottom = scrollTop + viewH + 3600;
+      for (let i = 0; i < diffView.visibleCards.length; i++) {
+        const rec = diffView.visibleCards[i];
+        if (!rec.rendered || state.collapsedFiles.has(rec.file.path)) continue;
+        if (diffView.annotatedPaths.has(rec.file.path)) continue;
+        const cTop = rec.card.offsetTop;
+        const cBottom = cTop + rec.card.offsetHeight;
+        if (cBottom < keepTop || cTop > keepBottom) {
+          const exactH = rec.body.offsetHeight;
+          unmountCardBody(rec, false);
+          if (exactH > 0) rec.body.style.minHeight = exactH + "px";
+          diffView.mountQueue.push(rec);
+        }
+      }
+    }
+    if (!diffView.mountQueue.length) return;
     // Measure first (reads only) before mutating DOM to avoid layout thrashing.
     const toMount = [];
     const remaining = [];
@@ -3212,12 +3237,15 @@
     });
     if (anchor) {
       ensureCardMounted(anchor.rec);
-      diffView.scroll.scrollTop = Math.max(0, anchor.rec.card.offsetTop + anchor.offset);
+      const clampedOffset = Math.min(anchor.offset, Math.max(0, anchor.rec.card.offsetHeight - 120));
+      diffView.scroll.scrollTop = Math.max(0, anchor.rec.card.offsetTop + clampedOffset);
     }
     scheduleDiffMount(false);
     if (anchor) {
-      diffView.scroll.scrollTop = Math.max(0, anchor.rec.card.offsetTop + anchor.offset);
+      const clampedOffset = Math.min(anchor.offset, Math.max(0, anchor.rec.card.offsetHeight - 120));
+      diffView.scroll.scrollTop = Math.max(0, anchor.rec.card.offsetTop + clampedOffset);
     }
+    mountQueuedNearViewport();
     if (state.composer) {
       const rec = diffView.cards.get(state.composer.path);
       if (rec) {
@@ -4183,8 +4211,8 @@
       if (c.total === 0) disarmCancel();
       else {
         const cancelText = "Discard " + stagedNoun(c) + "?";
-        const cancelBtn = $("cancel-btn");
-        if (cancelBtn.textContent !== cancelText) cancelBtn.textContent = cancelText;
+        const cancelLbl = $("cancel-btn-label") || $("cancel-btn");
+        if (cancelLbl.textContent !== cancelText) cancelLbl.textContent = cancelText;
       }
     }
     updateChecklistLabel();
@@ -4270,8 +4298,8 @@
     state.cancelArmed = true;
     const btn = $("cancel-btn");
     btn.classList.add("danger");
-    btn.textContent = "Discard " + stagedNoun(c) + "?";
-    btn.title = "Click again to discard everything and close. Esc keeps your work.";
+    ($("cancel-btn-label") || btn).textContent = "Discard " + stagedNoun(c) + "?";
+    btn.title = "Press q or click again to discard everything and close. Esc keeps your work.";
   }
 
   function disarmCancel() {
@@ -4279,8 +4307,8 @@
     state.cancelArmed = false;
     const btn = $("cancel-btn");
     btn.classList.remove("danger");
-    btn.textContent = "Cancel review";
-    btn.title = "Close without sending anything to the agent";
+    ($("cancel-btn-label") || btn).textContent = "Cancel review";
+    btn.title = "Close without sending anything to the agent (q)";
   }
 
   async function cancelReview() {
@@ -4389,11 +4417,6 @@
         hideSelectionPopover();
         return;
       }
-      if ((e.key === "x" || e.key === "X") && !$("help-modal").hidden && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        e.preventDefault();
-        closeHelp();
-        return;
-      }
       const typing = e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA" || e.target.tagName === "SELECT" || e.target.isContentEditable);
       if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
 
@@ -4401,6 +4424,12 @@
         e.preventDefault();
         if ($("help-modal").hidden) openHelp(true);
         else closeHelp();
+        return;
+      }
+      if (!$("help-modal").hidden) return;
+      if (e.key === "q") {
+        e.preventDefault();
+        onCancelClick();
       } else if (e.key === "c") {
         toggleDrawer(true);
       } else if (e.key === "f") {

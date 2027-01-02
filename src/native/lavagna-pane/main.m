@@ -263,11 +263,19 @@ static BOOL theme_is_dark(PaneRGB bg) {
 
 @property (nonatomic, assign) BOOL loaded;
 @property (nonatomic, assign) BOOL snapshotting;
+@property (nonatomic, assign) BOOL awaitingAck;
+@property (nonatomic, assign) uint64_t ackSeq;
 @property (nonatomic, assign) BOOL dirty;
 @property (nonatomic, assign) BOOL frameScheduled;
 @property (nonatomic, assign) uint64_t dirtyGen;
 @property (nonatomic, assign) double lastFrameMs;
 @property (nonatomic, assign) BOOL exiting;
+
+@property (nonatomic, assign) BOOL scrollingInFlight;
+@property (nonatomic, assign) double pendingScrollDx;
+@property (nonatomic, assign) double pendingScrollDy;
+@property (nonatomic, assign) double pendingScrollX;
+@property (nonatomic, assign) double pendingScrollY;
 
 @property (nonatomic, assign) uint32_t shmSeq;
 @property (nonatomic, assign) int imgSlot;
@@ -562,22 +570,27 @@ static BOOL theme_is_dark(PaneRGB bg) {
         "window.__dlvpPing = ping;"
         "window.__dlvpScroll = function(x,y,dx,dy){"
         "  let el = document.elementFromPoint(x, y);"
-        "  if (el) el.dispatchEvent(new WheelEvent('wheel', {bubbles:true, cancelable:true, clientX:x, clientY:y, deltaX:dx, deltaY:dy}));"
+        "  if (el && dx !== 0) el.dispatchEvent(new WheelEvent('wheel', {bubbles:true, cancelable:true, clientX:x, clientY:y, deltaX:dx, deltaY:dy}));"
         "  let cur = el;"
         "  while (cur && cur !== document.documentElement) {"
-        "    const st = getComputedStyle(cur);"
-        "    const canY = dy !== 0 && (st.overflowY === 'auto' || st.overflowY === 'scroll') && cur.scrollHeight > cur.clientHeight;"
-        "    const canX = dx !== 0 && (st.overflowX === 'auto' || st.overflowX === 'scroll') && cur.scrollWidth > cur.clientWidth;"
-        "    if (canY || canX) {"
-        "      const prevT = cur.scrollTop, prevL = cur.scrollLeft;"
-        "      if (canY) cur.scrollTop += dy;"
-        "      if (canX) cur.scrollLeft += dx;"
-        "      if (cur.scrollTop !== prevT || cur.scrollLeft !== prevL) { ping(); return; }"
+        "    const maybeY = dy !== 0 && cur.scrollHeight > cur.clientHeight + 1;"
+        "    const maybeX = dx !== 0 && cur.scrollWidth > cur.clientWidth + 1;"
+        "    if (maybeY || maybeX) {"
+        "      const st = getComputedStyle(cur);"
+        "      const canY = maybeY && (st.overflowY === 'auto' || st.overflowY === 'scroll');"
+        "      const canX = maybeX && (st.overflowX === 'auto' || st.overflowX === 'scroll');"
+        "      if (canY || canX) {"
+        "        const prevT = cur.scrollTop, prevL = cur.scrollLeft;"
+        "        if (canY) cur.scrollTop += dy;"
+        "        if (canX) cur.scrollLeft += dx;"
+        "        if (cur.scrollTop !== prevT || cur.scrollLeft !== prevL) return true;"
+        "      }"
         "    }"
         "    cur = cur.parentElement;"
         "  }"
+        "  const px = window.scrollX, py = window.scrollY;"
         "  window.scrollBy(dx, dy);"
-        "  ping();"
+        "  return (window.scrollX !== px || window.scrollY !== py);"
         "};"
         "window.__dlvpEdit = function(cmd){"
         "  const el = document.activeElement;"
@@ -666,6 +679,15 @@ static BOOL theme_is_dark(PaneRGB bg) {
         "  window.addEventListener('load', ping, true);"
         "  window.addEventListener('transitionend', ping, true);"
         "  window.addEventListener('animationend', ping, true);"
+        "  let lastHoverEl = null;"
+        "  const HOVER_SEL = 'button,a,[role=\"button\"],.dline,.md-block,.bench-metric-row,.bench-case-row,.bench-bar,.vis-pin-host,.vis-pin-shield,.file-item,.toc-item,.md-opt-btn';"
+        "  document.addEventListener('mouseover', function(e){"
+        "    const hit = e.target && e.target.closest ? e.target.closest(HOVER_SEL) : null;"
+        "    if (hit !== lastHoverEl) { lastHoverEl = hit; ping(); }"
+        "  }, true);"
+        "  document.addEventListener('mouseleave', function(){"
+        "    if (lastHoverEl !== null) { lastHoverEl = null; ping(); }"
+        "  });"
         "  ping();"
         "});"
         "})();";
@@ -860,11 +882,23 @@ static BOOL theme_is_dark(PaneRGB bg) {
     });
 }
 
+- (void)flushPendingWork {
+    if (self.exiting || !self.loaded || self.dumpPngPath.length > 0) return;
+    if (self.snapshotting || self.awaitingAck) return;
+    if (!self.scrollingInFlight && (self.pendingScrollDx != 0.0 || self.pendingScrollDy != 0.0)) {
+        [self flushPendingScroll];
+        return;
+    }
+    if (self.dirty) {
+        [self markDirty];
+    }
+}
+
 - (void)markDirty {
     if (self.exiting || !self.loaded || self.dumpPngPath.length > 0) return;
     self.dirtyGen++;
     self.dirty = YES;
-    if (self.snapshotting || self.frameScheduled) return;
+    if (self.snapshotting || self.awaitingAck || self.frameScheduled) return;
     double elapsed = monotonic_ms() - self.lastFrameMs;
     if (self.lastFrameMs == 0.0 || elapsed >= 15.0) {
         [self takeAndEmitSnapshot];
@@ -877,14 +911,14 @@ static BOOL theme_is_dark(PaneRGB bg) {
         __strong typeof(self) s = weakSelf;
         if (!s || s.exiting) return;
         s.frameScheduled = NO;
-        if (s.dirty && !s.snapshotting) {
+        if (s.dirty && !s.snapshotting && !s.awaitingAck) {
             [s takeAndEmitSnapshot];
         }
     });
 }
 
 - (void)takeAndEmitSnapshot {
-    if (self.exiting || !self.loaded || self.snapshotting) return;
+    if (self.exiting || !self.loaded || self.snapshotting || self.awaitingAck) return;
     self.snapshotting = YES;
     self.dirty = NO;
     self.lastFrameMs = monotonic_ms();
@@ -913,9 +947,7 @@ static BOOL theme_is_dark(PaneRGB bg) {
                 }
             }
             s.snapshotting = NO;
-            if (s.dirty) {
-                [s markDirty];
-            }
+            [s flushPendingWork];
         }
     }];
 }
@@ -963,14 +995,26 @@ static BOOL theme_is_dark(PaneRGB bg) {
 
     NSMutableString *seq = [NSMutableString stringWithCapacity:256];
     [seq appendString:@"\x1b[?2026h\x1b[H"];
-    [seq appendFormat:@"\x1b_Ga=t,f=32,s=%d,v=%d,S=%zu,t=s,i=%u,q=2;%@\x1b\\", w, h, byteCount, imgId, b64Name];
+    [seq appendFormat:@"\x1b_Ga=t,f=32,s=%d,v=%d,S=%zu,t=s,i=%u;%@\x1b\\", w, h, byteCount, imgId, b64Name];
     [seq appendFormat:@"\x1b_Ga=p,i=%u,p=1,c=%d,r=%d,C=1,q=2\x1b\\", imgId, self.cols, self.rows];
     if (self.hasPrevImg) {
         [seq appendFormat:@"\x1b_Ga=d,d=i,i=%u,q=2\x1b\\", prevId];
     }
     self.hasPrevImg = YES;
     [seq appendString:@"\x1b[?2026l"];
+    self.awaitingAck = YES;
+    uint64_t myAckSeq = ++self.ackSeq;
     write_cstr(seq.UTF8String);
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(self) s = weakSelf;
+        if (!s || s.exiting) return;
+        if (s.awaitingAck && s.ackSeq == myAckSeq) {
+            s.awaitingAck = NO;
+            [s flushPendingWork];
+        }
+    });
 }
 
 #pragma mark - Native NSEvent Mouse & Scroll Delivery
@@ -983,10 +1027,40 @@ static BOOL theme_is_dark(PaneRGB bg) {
     return f;
 }
 
-- (void)dispatchWheelAtCssX:(double)cssX cssY:(double)cssY dx:(double)dx dy:(double)dy {
+- (void)queueWheelAtCssX:(double)cssX cssY:(double)cssY dx:(double)dx dy:(double)dy {
     if (!self.loaded || (dx == 0.0 && dy == 0.0)) return;
-    NSString *js = [NSString stringWithFormat:@"window.__dlvpScroll && window.__dlvpScroll(%.1f,%.1f,%.1f,%.1f);", cssX, cssY, dx, dy];
-    [self.webView evaluateJavaScript:js completionHandler:nil];
+    self.pendingScrollX = cssX;
+    self.pendingScrollY = cssY;
+    self.pendingScrollDx += dx;
+    self.pendingScrollDy += dy;
+    [self flushPendingScroll];
+}
+
+- (void)flushPendingScroll {
+    if (self.exiting || !self.loaded || self.scrollingInFlight || self.snapshotting || self.awaitingAck) return;
+    if (self.pendingScrollDx == 0.0 && self.pendingScrollDy == 0.0) return;
+    double dx = self.pendingScrollDx;
+    double dy = self.pendingScrollDy;
+    double x = self.pendingScrollX;
+    double y = self.pendingScrollY;
+    self.pendingScrollDx = 0.0;
+    self.pendingScrollDy = 0.0;
+    self.scrollingInFlight = YES;
+
+    NSString *js = [NSString stringWithFormat:@"window.__dlvpScroll ? window.__dlvpScroll(%.1f,%.1f,%.1f,%.1f) : false;", x, y, dx, dy];
+    __weak typeof(self) weakSelf = self;
+    [self.webView evaluateJavaScript:js completionHandler:^(id _Nullable res, NSError * _Nullable err) {
+        (void)err;
+        __strong typeof(self) s = weakSelf;
+        if (!s || s.exiting) return;
+        s.scrollingInFlight = NO;
+        BOOL moved = [res isKindOfClass:[NSNumber class]] && [(NSNumber *)res boolValue];
+        if (moved) {
+            [s markDirty];
+        } else {
+            [s flushPendingWork];
+        }
+    }];
 }
 
 - (void)handleSGRMouseBtn:(int)btn px:(int)x py:(int)y pressed:(BOOL)pressed {
@@ -1002,13 +1076,13 @@ static BOOL theme_is_dark(PaneRGB bg) {
     int wheelBase = btn & ~(4 | 8 | 16);
     if (wheelBase >= 64 && wheelBase <= 67) {
         if (!pressed) return;
-        double dx = (wheelBase == 66) ? -36.0 : (wheelBase == 67 ? 36.0 : 0.0);
-        double dy = (wheelBase == 64) ? -36.0 : (wheelBase == 65 ? 36.0 : 0.0);
+        double dx = (wheelBase == 66) ? -40.0 : (wheelBase == 67 ? 40.0 : 0.0);
+        double dy = (wheelBase == 64) ? -40.0 : (wheelBase == 65 ? 40.0 : 0.0);
         if ((mods & NSEventModifierFlagShift) && dy != 0.0 && dx == 0.0) {
             dx = dy;
             dy = 0.0;
         }
-        [self dispatchWheelAtCssX:cssX cssY:cssY dx:dx dy:dy];
+        [self queueWheelAtCssX:cssX cssY:cssY dx:dx dy:dy];
         return;
     }
 
@@ -1335,7 +1409,15 @@ static BOOL theme_is_dark(PaneRGB bg) {
                 NSUInteger j = i + 2;
                 BOOL done = NO;
                 while (j < len) {
-                    if (bytes[j] == 0x1b && j + 1 < len && bytes[j + 1] == '\\') { i = j + 2; done = YES; break; }
+                    if (bytes[j] == 0x1b && j + 1 < len && bytes[j + 1] == '\\') {
+                        NSUInteger bodyLen = j - (i + 2);
+                        if (bodyLen >= 1 && bytes[i + 2] == 'G') {
+                            self.awaitingAck = NO;
+                        }
+                        i = j + 2;
+                        done = YES;
+                        break;
+                    }
                     j++;
                 }
                 if (!done) break;
@@ -1362,8 +1444,8 @@ static BOOL theme_is_dark(PaneRGB bg) {
                         int mpy = parts[2].intValue;
                         int wb = mbtn & ~(4 | 8 | 16);
                         if (wb >= 64 && wb <= 67 && fin == 'M') {
-                            double wdx = (wb == 66) ? -36.0 : (wb == 67 ? 36.0 : 0.0);
-                            double wdy = (wb == 64) ? -36.0 : (wb == 65 ? 36.0 : 0.0);
+                            double wdx = (wb == 66) ? -40.0 : (wb == 67 ? 40.0 : 0.0);
+                            double wdy = (wb == 64) ? -40.0 : (wb == 65 ? 40.0 : 0.0);
                             if ((mbtn & 4) && wdy != 0.0 && wdx == 0.0) { wdx = wdy; wdy = 0.0; }
                             pendingWheelDx += wdx;
                             pendingWheelDy += wdy;
@@ -1371,7 +1453,7 @@ static BOOL theme_is_dark(PaneRGB bg) {
                             pendingWheelY = MAX(0.0, (double)(mpy - 1) / self.scale);
                         } else {
                             if (pendingWheelDx != 0.0 || pendingWheelDy != 0.0) {
-                                [self dispatchWheelAtCssX:pendingWheelX cssY:pendingWheelY dx:pendingWheelDx dy:pendingWheelDy];
+                                [self queueWheelAtCssX:pendingWheelX cssY:pendingWheelY dx:pendingWheelDx dy:pendingWheelDy];
                                 pendingWheelDx = 0.0;
                                 pendingWheelDy = 0.0;
                             }
@@ -1445,12 +1527,13 @@ static BOOL theme_is_dark(PaneRGB bg) {
     }
 
     if (pendingWheelDx != 0.0 || pendingWheelDy != 0.0) {
-        [self dispatchWheelAtCssX:pendingWheelX cssY:pendingWheelY dx:pendingWheelDx dy:pendingWheelDy];
+        [self queueWheelAtCssX:pendingWheelX cssY:pendingWheelY dx:pendingWheelDx dy:pendingWheelDy];
     }
 
     if (i > 0) {
         [self.stdinBuf replaceBytesInRange:NSMakeRange(0, i) withBytes:NULL length:0];
     }
+    [self flushPendingWork];
 }
 
 - (void)quitCleanly {
