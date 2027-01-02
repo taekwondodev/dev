@@ -34,7 +34,8 @@ Authoritative session baselines live in `docs/performance/usage-baseline.json` (
 - **No same-account adversarial hardening beyond `teca` Split-Brain sandboxing:** Agent `bash` commands, delegated `write` child `bash`, and `work` `action: 'process'` background commands run inside `teca` by default (with `--yolo` / `DEV_YOLO=1` escape hatch). Human `!` (`user_bash`), `read`/`edit`/`write`, and read-only `git_inspect` stay native on the host ([SECURITY](../SECURITY.md)).
 - **No divergent Pi fork:** Never alter Pi's inference loop, session persistence format, TUI core, or skill expansion ([ADR 0013](adr/0013-pi-fork-and-unified-bundle.md)).
 - **No 4th top-level dev tool:** Surface stays fixed at `workspace`, `work`, and `read_url`; built-in overrides (`read`, `edit`, `write`, `bash`) preserve Pi's tool names and contracts.
-- **No resident daemons, standby pools, schema-migration layers, or unattended destructive release:** No `--yes`, no agent-callable `release`, no double-force worktree wipes, and no GitHub publication scraping ([ADR 0012](adr/0012-workspace-release.md)).
+- **No resident daemons, standby pools, or unattended destructive release:** No `--yes`, no agent-callable `release`, no double-force worktree wipes, and no GitHub publication scraping ([ADR 0012](adr/0012-workspace-release.md)).
+- **No backward-compatibility shims, legacy fallbacks, or schema-migration layers:** Mutate formats and contracts in place for the latest version only; never add legacy detection checks or dual-format fallbacks.
 
 ## Ownership
 

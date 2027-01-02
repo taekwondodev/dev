@@ -9,7 +9,7 @@
 ## Boundaries
 
 - Leave credentials, `~/.pi/agent/` state, other agent environments, and untracked `profiles/` unchanged unless authorized; keep `vendor/pi` seam-only on `taekwondodev/pi` `dev` (ADR 0013).
-- Mutate dev-owned formats in place and delete obsolete local state without migration layers, preserving schema validation, ownership checks, revision/generation fences, and release semantics.
+- Mutate dev-owned formats in place and delete obsolete state: no backward-compatibility shims, legacy fallbacks, or migration layers; preserve schema validation, ownership, fences, and release semantics.
 
 ## Text the model and user read
 
