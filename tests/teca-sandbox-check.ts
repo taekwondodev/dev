@@ -2449,7 +2449,7 @@ const checkSharedMultiRepoLifecycle = async (dir: string): Promise<void> => {
   const attachCalls: string[] = []
   const detachCalls: string[] = []
   const execParams: Record<string, unknown>[] = []
-  let execAttempts = 0
+  let dropNextExec = false
   const sockets = new Set<Socket>()
   const server = createServer(socket => {
     sockets.add(socket)
@@ -2490,9 +2490,9 @@ const checkSharedMultiRepoLifecycle = async (dir: string): Promise<void> => {
             })
           )
         } else if (msg.method === 'exec' && msg.id !== undefined) {
-          execAttempts += 1
           execParams.push(msg.params ?? {})
-          if (execAttempts === 2) {
+          if (dropNextExec) {
+            dropNextExec = false
             socket.destroy()
             return
           }
@@ -2527,28 +2527,47 @@ const checkSharedMultiRepoLifecycle = async (dir: string): Promise<void> => {
   }
 
   try {
+    const idleShared = makeTecaSession({
+      workspace: '/primary',
+      resolveBin: () => '/usr/bin/true',
+      runUp: async () => ({ ...baseUp, shared: true }),
+    })
+    await idleShared.ensureReady()
+    assert.deepEqual(attachCalls, [])
+    await idleShared.close()
+    assert.deepEqual(detachCalls, [])
+
     const sharedSession = makeTecaSession({
       workspace: '/primary',
       resolveBin: () => '/usr/bin/true',
       runUp: async () => ({ ...baseUp, shared: true }),
     })
     await sharedSession.ensureReady()
+    assert.deepEqual(attachCalls, [])
+
+    await Promise.all([
+      sharedSession.exec({ argv: ['pwd'], cwd: '/tmp' }),
+      sharedSession.exec({ argv: ['pwd'], cwd: '/tmp' }),
+    ])
     assert.deepEqual(attachCalls, ['/primary'])
-
-    const cached = await sharedSession.attachWorktree('/primary')
-    assert.equal(cached.workspace, '/primary')
-    assert.deepEqual(attachCalls, ['/primary'])
-
-    await sharedSession.attachWorktree('/sibling')
-    assert.deepEqual(attachCalls, ['/primary', '/sibling'])
-
-    await sharedSession.exec({ argv: ['pwd'], cwd: '/tmp' })
     assert.equal(execParams[0]?.workspace, '/primary')
+    assert.equal(execParams[1]?.workspace, '/primary')
 
     attachCalls.length = 0
     await sharedSession.exec({ argv: ['pwd'], cwd: '/tmp' })
-    assert.deepEqual(attachCalls, ['/primary', '/sibling'])
-    assert.equal(execParams[2]?.workspace, '/primary')
+    assert.deepEqual(attachCalls, [])
+
+    await sharedSession.attachWorktree('/sibling')
+    assert.deepEqual(attachCalls, ['/sibling'])
+
+    const cached = await sharedSession.attachWorktree('/primary')
+    assert.equal(cached.workspace, '/primary')
+    assert.deepEqual(attachCalls, ['/sibling'])
+
+    dropNextExec = true
+    attachCalls.length = 0
+    await sharedSession.exec({ argv: ['pwd'], cwd: '/tmp' })
+    assert.deepEqual(attachCalls.toSorted(), ['/primary', '/sibling'])
 
     await sharedSession.close()
     assert.deepEqual(detachCalls.toSorted(), ['/primary', '/sibling'])

@@ -118,6 +118,7 @@ export interface TecaAttachWorktreeResult {
   readonly gitDir?: string
   readonly gitCommonDir?: string
   readonly isPrimary: boolean
+  readonly slotPort?: number
   readonly durationMs: number
 }
 
@@ -391,6 +392,7 @@ export const defaultRunTecaUp = (
         'up',
         '-q',
         '--json',
+        '--no-attach',
         '--idle-timeout',
         String(idleTimeoutSeconds),
         '--workspace',
@@ -594,17 +596,6 @@ export const makeTecaSession = (options: TecaSessionOptions): TecaSession => {
       nextConnection.close()
       throw new TecaError('teca session was closed while connecting')
     }
-    if (info.shared === true) {
-      const { result } = await nextConnection.request('session.attachWorktree', {
-        workspace: primaryWorkspace,
-      })
-      if (closed) {
-        nextConnection.close()
-        throw new TecaError('teca session was closed while connecting')
-      }
-      attachedResults.set(primaryWorkspace, result as TecaAttachWorktreeResult)
-      attachedSiblings.add(primaryWorkspace)
-    }
     upResult = info
     connection = nextConnection
     return info
@@ -636,9 +627,9 @@ export const makeTecaSession = (options: TecaSessionOptions): TecaSession => {
 
   const reattachTrackedSiblings = async (active: TecaConnection): Promise<void> => {
     for (const sibling of attachedSiblings) {
-      if (sibling === primaryWorkspace && upResult?.shared === true) continue
       try {
-        await active.request('session.attachWorktree', { workspace: sibling })
+        const { result } = await active.request('session.attachWorktree', { workspace: sibling })
+        attachedResults.set(sibling, result as TecaAttachWorktreeResult)
       } catch {}
     }
   }
@@ -693,6 +684,29 @@ export const makeTecaSession = (options: TecaSessionOptions): TecaSession => {
     for (const sibling of attachedSiblings) check(sibling)
     for (const known of dirtyByWorkspace.keys()) check(known)
     return best
+  }
+
+  const attachWorktree = (workspace: string): Promise<TecaAttachWorktreeResult> => {
+    const target = canonicalWorkspace(workspace)
+    const cached = attachedResults.get(target)
+    if (cached !== undefined && connection !== undefined && connection.isOpen)
+      return Promise.resolve(cached)
+    const existing = attachInFlight.get(target)
+    if (existing !== undefined) return existing
+    const promise = withReconnect(async active => {
+      const response = await active.request('session.attachWorktree', { workspace: target })
+      return response.result as TecaAttachWorktreeResult
+    }, true)
+      .then(result => {
+        attachedResults.set(target, result)
+        if (!result.isPrimary || upResult?.shared === true) attachedSiblings.add(target)
+        return result
+      })
+      .finally(() => {
+        if (attachInFlight.get(target) === promise) attachInFlight.delete(target)
+      })
+    attachInFlight.set(target, promise)
+    return promise
   }
 
   return {
@@ -881,6 +895,26 @@ export const makeTecaSession = (options: TecaSessionOptions): TecaSession => {
       if (info === undefined) {
         return { exitCode: -1, durationMs: 0, timedOut: false, cancelled: true }
       }
+      const targetWorkspace =
+        params.workspace ?? workspaceKey ?? (info.shared === true ? primaryWorkspace : undefined)
+      const canonicalTarget =
+        targetWorkspace === undefined ? undefined : canonicalWorkspace(targetWorkspace)
+      if (
+        info.shared === true &&
+        targetWorkspace !== undefined &&
+        canonicalTarget !== undefined &&
+        !attachedResults.has(canonicalTarget)
+      ) {
+        const attached = await raceAbort(attachWorktree(targetWorkspace), handlers?.signal).catch(
+          (cause: unknown) => {
+            if (isAborted()) return undefined
+            throw cause
+          }
+        )
+        if (attached === undefined) {
+          return { exitCode: -1, durationMs: 0, timedOut: false, cancelled: true }
+        }
+      }
       const active = connection
       if (active === undefined)
         throw formatTecaFailure(
@@ -898,37 +932,26 @@ export const makeTecaSession = (options: TecaSessionOptions): TecaSession => {
           !isAborted()
         ) {
           clearConnection()
-          await ensureReady()
-          const nextActive = connection
+          const nextInfo = await ensureReady()
+          let nextActive = connection
           if (nextActive === undefined) throw cause
           await reattachTrackedSiblings(nextActive)
+          if (
+            nextInfo.shared === true &&
+            targetWorkspace !== undefined &&
+            canonicalTarget !== undefined &&
+            !attachedResults.has(canonicalTarget)
+          ) {
+            await raceAbort(attachWorktree(targetWorkspace), handlers?.signal)
+            nextActive = connection
+            if (nextActive === undefined) throw cause
+          }
           return runOnce(nextActive)
         }
         throw cause
       }
     },
-    attachWorktree(workspace) {
-      const target = canonicalWorkspace(workspace)
-      const cached = attachedResults.get(target)
-      if (cached !== undefined && connection !== undefined && connection.isOpen)
-        return Promise.resolve(cached)
-      const existing = attachInFlight.get(target)
-      if (existing !== undefined) return existing
-      const promise = withReconnect(async active => {
-        const response = await active.request('session.attachWorktree', { workspace: target })
-        return response.result as TecaAttachWorktreeResult
-      }, true)
-        .then(result => {
-          attachedResults.set(target, result)
-          if (!result.isPrimary) attachedSiblings.add(target)
-          return result
-        })
-        .finally(() => {
-          if (attachInFlight.get(target) === promise) attachInFlight.delete(target)
-        })
-      attachInFlight.set(target, promise)
-      return promise
-    },
+    attachWorktree,
     async detachWorktree(workspace, force) {
       const target = canonicalWorkspace(workspace)
       const result = await withReconnect(async active => {
