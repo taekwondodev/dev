@@ -46,6 +46,7 @@ export const createVisualExtensions = (
     factory: createHushExtension({
       api: options.api,
       terminalModule: options.terminalModule,
+      programStatus: options.programStatus,
     }),
   },
 ]

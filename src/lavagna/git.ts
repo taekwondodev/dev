@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { lstatSync, readFileSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import {
   type DiffFile,
   type DiffHunk,
@@ -16,6 +16,7 @@ export type HighlightLineFn = (filePath: string, line: string) => string
 export interface GitDiffResult {
   readonly repo?: string
   readonly branch?: string
+  readonly gitRoot: string
   readonly diff: DiffView
 }
 
@@ -42,12 +43,34 @@ interface MutableDiffFile {
   hunks: DiffHunk[]
 }
 
+const STRIPPED_GIT_ENV_VARS = [
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_INDEX_FILE',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_COMMON_DIR',
+  'GIT_NAMESPACE',
+  'GIT_SUPER_PREFIX',
+] as const
+
+const GIT_ISOLATION_ARGS = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.quotepath=false'] as const
+
+const gitEnvironment = (): NodeJS.ProcessEnv => {
+  const env: NodeJS.ProcessEnv = { ...process.env }
+  for (const key of STRIPPED_GIT_ENV_VARS) delete env[key]
+  env.GIT_OPTIONAL_LOCKS = '0'
+  env.GIT_TERMINAL_PROMPT = '0'
+  return env
+}
+
 const gitRun = (
   dir: string,
   args: readonly string[]
 ): { readonly ok: boolean; readonly stdout: Buffer; readonly stderr: string } => {
-  const result = spawnSync('git', [...args], {
+  const result = spawnSync('git', [...GIT_ISOLATION_ARGS, ...args], {
     cwd: dir,
+    env: gitEnvironment(),
     encoding: 'buffer',
     maxBuffer: MAX_DIFF_BYTES * 2,
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -75,21 +98,37 @@ const gitBytes = (dir: string, args: readonly string[]): Buffer => {
   return res.stdout
 }
 
+export const discoverGitRoot = (cwd: string): string | undefined =>
+  gitOut(cwd, ['rev-parse', '--show-toplevel'])
+
 const discoverGit = (cwd: string): GitInfo | undefined => {
-  const root = gitOut(cwd, ['rev-parse', '--show-toplevel'])
+  const root = discoverGitRoot(cwd)
   if (root === undefined) return undefined
   const branch = gitOut(root, ['rev-parse', '--abbrev-ref', 'HEAD']) ?? ''
   return { root, branch }
 }
 
+const resolveRepoName = (root: string): string => {
+  const commonDir = gitOut(root, ['rev-parse', '--git-common-dir'])
+  if (commonDir !== undefined) {
+    const resolved = resolve(root, commonDir)
+    if (basename(resolved) === '.git') {
+      return basename(dirname(resolved))
+    }
+  }
+  return basename(root)
+}
+
 const detectBranchDiffRange = (root: string, branch: string): string | undefined => {
-  if (branch === '' || branch === 'HEAD' || branch === 'main' || branch === 'master') {
+  if (branch === '' || branch === 'main' || branch === 'master') {
     return undefined
   }
+  const headCommit = gitOut(root, ['rev-parse', 'HEAD'])
+  if (headCommit === undefined) return undefined
   for (const candidate of ['origin/main', 'main', 'origin/master', 'master']) {
     if (gitOut(root, ['rev-parse', '--verify', candidate]) !== undefined) {
       const mb = gitOut(root, ['merge-base', candidate, 'HEAD'])
-      if (mb !== undefined) return `${candidate}...HEAD`
+      if (mb !== undefined && mb !== headCommit) return `${candidate}...HEAD`
     }
   }
   return undefined
@@ -439,7 +478,15 @@ export function loadGitDiff(
     throw new Error('not inside a git repository; pass a file path or run inside a git repo')
   }
 
-  const diffFlags = ['diff', '--unified=3', '--find-renames', '--no-color', '--no-ext-diff']
+  const diffFlags = [
+    'diff',
+    '--unified=3',
+    '--find-renames',
+    '--no-color',
+    '--no-ext-diff',
+    '--src-prefix=a/',
+    '--dst-prefix=b/',
+  ]
   let raw: Buffer
   let rangeLabel: string
   let includeNew: boolean
@@ -504,8 +551,9 @@ export function loadGitDiff(
     ? { range: rangeLabel, files, truncated: true }
     : { range: rangeLabel, files }
 
-  const result: { repo?: string; branch?: string; diff: DiffView } = {
-    repo: basename(info.root),
+  const result: { repo?: string; branch?: string; gitRoot: string; diff: DiffView } = {
+    repo: resolveRepoName(info.root),
+    gitRoot: info.root,
     diff,
   }
   if (info.branch !== '') result.branch = info.branch

@@ -7,6 +7,7 @@ import type * as Pi from '@earendil-works/pi-coding-agent'
 import type { ExtensionAPI, ExtensionContext, Theme } from '@earendil-works/pi-coding-agent'
 import type * as PiTui from '@earendil-works/pi-tui'
 import { importPiModule, resolvePiPackage } from '../../src/core/pi-runtime.ts'
+import { makeLeadProgramStatus } from '../../src/core/program-status.ts'
 import type { TerminalModule } from '../../src/core/terminal-module.ts'
 import { installHushBuiltInToolShellLayout } from '../../src/ui/hush/built-in-tool-shells.ts'
 import { installHushCollapsedThinkingLayout } from '../../src/ui/hush/collapsed-thinking.ts'
@@ -281,6 +282,33 @@ await claim(
       })
       assert.ok(workRow.render().join('\n').includes(idA))
 
+      const lavagnaRunning = new FakeTool('lavagna')
+      const lavagnaRunningText = lavagnaRunning.render(80).join('\n')
+      assert.ok(lavagnaRunningText.includes('Lavagna review open…'))
+
+      const lavagnaErrorDetails = new FakeTool('lavagna', {
+        details: { error: 'browser launch failed' },
+      })
+      const lavagnaErrorDetailsText = lavagnaErrorDetails.render(80).join('\n')
+      assert.ok(
+        lavagnaErrorDetailsText.includes(
+          'Lavagna failed: browser launch failed. Use /hush to show details.'
+        )
+      )
+
+      const lavagnaIsError = new FakeTool('lavagna', {
+        isError: true,
+      } as { details?: unknown })
+      assert.ok(
+        lavagnaIsError
+          .render(80)
+          .join('\n')
+          .includes('Lavagna failed: unknown error. Use /hush to show details.')
+      )
+
+      const lavagnaOk = new FakeTool('lavagna', { details: { verdict: 'approve' } })
+      assert.deepEqual(lavagnaOk.render(80), [])
+
       const customOk = new FakeCustomMessage({
         role: 'custom',
         display: true,
@@ -319,6 +347,11 @@ await claim(
     const lines = anim.render(40)
     assert.equal(lines.length, HUSH_WORKING_SCENE_ROWS)
     assert.ok((lines[0] ?? '').startsWith(`${ESC}_G`))
+    assert.equal(anim.isActive(), true)
+
+    assert.deepEqual(anim.render(1), [])
+    assert.equal(anim.isActive(), false)
+    assert.equal(anim.render(40).length, HUSH_WORKING_SCENE_ROWS)
     assert.equal(anim.isActive(), true)
 
     const firstTick = anim.tick(1)
@@ -377,6 +410,12 @@ await claim(
         },
       } as unknown as ExtensionAPI
 
+      const programStatus = makeLeadProgramStatus()
+      const fakeTerminal = {
+        setProgramStatus: (_status: PiTui.ProgramStatus) => undefined,
+      }
+      const attachedTerminal = programStatus.attach(fakeTerminal)
+
       createHushExtension({
         api: {
           AssistantMessageComponent: pi.AssistantMessageComponent,
@@ -385,6 +424,7 @@ await claim(
           getAgentDir: () => dir,
         },
         terminalModule: () => tui,
+        programStatus,
       })(fakePi)
 
       assert.ok(commands.has('hush'))
@@ -414,6 +454,16 @@ await claim(
       assert.equal(hushPresentationIsActive(), true)
 
       handlers.get('agent_start')?.({}, ctx)
+      assert.ok(widgets.get(HUSH_WORKING_SCENE_WIDGET_KEY) !== undefined)
+      assert.equal(workingVisible, false)
+
+      attachedTerminal.setProgramStatus({ state: 'blocked', app: 'pi', message: 'Lavagna review' })
+      assert.equal(programStatus.isBlocked(), true)
+      assert.equal(widgets.get(HUSH_WORKING_SCENE_WIDGET_KEY), undefined)
+      assert.equal(workingVisible, true)
+
+      attachedTerminal.setProgramStatus({ state: 'working', app: 'pi' })
+      assert.equal(programStatus.isBlocked(), false)
       assert.ok(widgets.get(HUSH_WORKING_SCENE_WIDGET_KEY) !== undefined)
       assert.equal(workingVisible, false)
 

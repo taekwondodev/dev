@@ -651,6 +651,7 @@ const createRuntime = Effect.fnUntraced(function* (
         )
   const lavagna = sessionModules.createLavagnaExtension({
     cwd,
+    sandboxed: parts.sandbox !== undefined,
     getCropRootDir: () =>
       bound === undefined || attachment === undefined || attachment.binding.taskId === undefined
         ? undefined

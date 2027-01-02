@@ -3,7 +3,7 @@ import { basename, extname, isAbsolute, join, relative } from 'node:path'
 import { isBenchPath, loadBench } from './bench.ts'
 import { classifyDiffFiles } from './critical.ts'
 import { loadFindingsFile } from './findings.ts'
-import { loadGitDiff } from './git.ts'
+import { discoverGitRoot, loadGitDiff } from './git.ts'
 import { highlightLine } from './highlight.ts'
 import { loadMarkdownDoc, renderMarkdownDoc } from './markdown.ts'
 import type {
@@ -93,6 +93,17 @@ const displayPathFor = (cwd: string, absPath: string): string => {
   return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel) ? rel : basename(absPath)
 }
 
+const TECA_TMP_HINT =
+  'Note: inside teca VM, /tmp is VM-local and not visible to host lavagna; write files inside the checkout or with the host write tool.'
+
+const isTempPath = (filePath: string): boolean =>
+  filePath.startsWith('/tmp/') ||
+  filePath.startsWith('/private/tmp/') ||
+  filePath.startsWith('/var/folders/')
+
+const sandboxTempHint = (request: LavagnaRequest, filePath: string): string =>
+  request.sandboxed === true && isTempPath(filePath) ? ` ${TECA_TMP_HINT}` : ''
+
 export function loadLavagnaBundle(request: LavagnaRequest): LavagnaBundle {
   const { cwd, mode } = request
   const docTargets: string[] = []
@@ -101,6 +112,11 @@ export function loadLavagnaBundle(request: LavagnaRequest): LavagnaBundle {
   const trimmedBase = request.base?.trim()
   let base = trimmedBase === '' ? undefined : trimmedBase
   let wantDiff = request.forceDiff === true || (mode === 'review' && base !== undefined)
+  let gitRootCached: string | undefined | null = null
+  const getGitRoot = (): string | undefined => {
+    if (gitRootCached === null) gitRootCached = discoverGitRoot(cwd)
+    return gitRootCached
+  }
 
   for (const rawTarget of request.targets ?? []) {
     const abs = isAbsolute(rawTarget) ? rawTarget : join(cwd, rawTarget)
@@ -111,16 +127,19 @@ export function loadLavagnaBundle(request: LavagnaRequest): LavagnaBundle {
       const { code } = error as NodeJS.ErrnoException
       if (
         code === 'ENOENT' &&
+        mode === 'review' &&
         base === undefined &&
+        !isAbsolute(rawTarget) &&
         !rawTarget.startsWith('-') &&
-        (rawTarget.includes('..') || mode === 'review')
+        getGitRoot() !== undefined
       ) {
         base = rawTarget
         wantDiff = true
         continue
       }
+      const hint = code === 'ENOENT' ? sandboxTempHint(request, abs) : ''
       throw new Error(
-        `Target "${rawTarget}" cannot be read: ${error instanceof Error ? error.message : String(error)}`,
+        `Target "${rawTarget}" cannot be read: ${error instanceof Error ? error.message : String(error)}${hint}`,
         { cause: error }
       )
     }
@@ -176,7 +195,22 @@ export function loadLavagnaBundle(request: LavagnaRequest): LavagnaBundle {
     const absFindings = isAbsolute(request.findingsPath)
       ? request.findingsPath
       : join(cwd, request.findingsPath)
-    const loaded = loadFindingsFile(absFindings)
+    let loaded: ReturnType<typeof loadFindingsFile>
+    try {
+      loaded = loadFindingsFile(absFindings)
+    } catch (error) {
+      const { code } = error as NodeJS.ErrnoException
+      if (code === 'ENOENT') {
+        const hint = sandboxTempHint(request, absFindings)
+        if (hint !== '') {
+          throw new Error(
+            `Findings file "${request.findingsPath}" cannot be read: ${error instanceof Error ? error.message : String(error)}${hint}`,
+            { cause: error }
+          )
+        }
+      }
+      throw error
+    }
     acs.push(...loaded.acs)
     findings = [...loaded.findings]
   }
@@ -196,7 +230,7 @@ export function loadLavagnaBundle(request: LavagnaRequest): LavagnaBundle {
     const loadedDiff = loadGitDiff(cwd, base, highlightLine)
     ;({ repo, branch } = loadedDiff)
     ;({ range } = loadedDiff.diff)
-    const classifiedFiles = classifyDiffFiles(cwd, loadedDiff.diff.files)
+    const classifiedFiles = classifyDiffFiles(loadedDiff.gitRoot ?? cwd, loadedDiff.diff.files)
     diff = attachFindingCounts({ ...loadedDiff.diff, files: classifiedFiles }, findings)
   }
 

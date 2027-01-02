@@ -143,6 +143,7 @@ const jsonErrorResult = (message: string) => {
 
 export interface LavagnaExtensionOptions {
   readonly cwd: string
+  readonly sandboxed?: boolean
   readonly getCropRootDir?: () => string | undefined
   readonly onActiveChange?: () => void
   readonly runSession?: (
@@ -188,7 +189,7 @@ export const createLavagnaExtension = (
     parameters: lavagnaParameters,
     outputSchema: lavagnaOutputSchema,
     annotations: { readOnlyHint: true, openWorldHint: false },
-    async execute(_toolCallId, input, signal) {
+    async execute(_toolCallId, input, signal, _onUpdate, ctx) {
       let decoded: LavagnaToolInput
       try {
         decoded = decodeInput(input, { onExcessProperty: 'error' })
@@ -222,10 +223,11 @@ export const createLavagnaExtension = (
       options.onActiveChange?.()
 
       try {
+        const effectiveCwd = ctx?.cwd || options.cwd
         const cropRootDir = options.getCropRootDir?.()
         const request: LavagnaRequest = {
           mode: decoded.mode ?? 'review',
-          cwd: options.cwd,
+          cwd: effectiveCwd,
           ...(decoded.targets === undefined ? {} : { targets: decoded.targets }),
           ...(decoded.base === undefined ? {} : { base: decoded.base }),
           ...(decoded.forceDiff === undefined ? {} : { forceDiff: decoded.forceDiff }),
@@ -234,6 +236,7 @@ export const createLavagnaExtension = (
           ...(decoded.findingsPath === undefined ? {} : { findingsPath: decoded.findingsPath }),
           ...(decoded.title === undefined ? {} : { title: decoded.title }),
           ...(cropRootDir === undefined ? {} : { cropRootDir }),
+          ...(options.sandboxed === true ? { sandboxed: true } : {}),
         }
         const result = await runSession(request, {
           noOsc7501: true,

@@ -347,7 +347,10 @@ export const createHushWorkingSceneAnimation = (tui: TerminalModule): HushWorkin
     },
 
     render(width: number): string[] {
-      if (width < 2 || !hushWorkingSceneSupported(tui)) return []
+      if (width < 2 || !hushWorkingSceneSupported(tui)) {
+        active = false
+        return []
+      }
       if (background === undefined) return Array.from({ length: HUSH_WORKING_SCENE_ROWS }, () => '')
       active = true
       band = renderBand(width, background)
