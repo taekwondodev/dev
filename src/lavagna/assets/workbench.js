@@ -60,7 +60,7 @@
     activeVisualIdx: 0,
     activeVisualGroupIdx: 0,
     visualGroupActiveIdx: {}, // groupId -> active index within that group
-    visualMode: "single", // single | side-by-side | slider | toggle
+    visualMode: "single", // single | side-by-side | slider
     visualBg: "checker", // checker | light | dark
     visualViewport: "auto", // auto | 390 | 768 | 1280
     htmlPinMode: false,
@@ -1226,9 +1226,8 @@
 
     const modeSeg = segButtons(state.visualMode, [
       ["side-by-side", "Side by side", "Show all variants next to each other"],
-      ["single", "Single", "Show one variant at a time"],
+      ["single", "Single", "Show one variant at a time (← / → or Space)"],
       ["slider", "Slider", "Wipe between the first two images"],
-      ["toggle", "Flip", "Flip between variants with Space"],
     ], (id) => setVisualMode(id), "vis-modes");
 
     const viewportSeg = segButtons(state.visualViewport, [
@@ -1543,7 +1542,7 @@
 
   function syncVisualsStageIfNeeded() {
     if (!visualsView) return;
-    const needIdx = state.visualMode === "single" || state.visualMode === "toggle";
+    const needIdx = state.visualMode === "single";
     if (
       visualsView.stageGroupIdx !== state.activeVisualGroupIdx ||
       visualsView.stageMode !== state.visualMode ||
@@ -1583,7 +1582,7 @@
       }
       visualsView.grid.hidden = false;
       const isSingle = state.visualMode !== "side-by-side" || visuals.length < 2;
-      const showNav = (state.visualMode === "single" || state.visualMode === "toggle") && visuals.length >= 2;
+      const showNav = state.visualMode === "single" && visuals.length >= 2;
       const activeIdx = visuals.length ? ((state.activeVisualIdx % visuals.length) + visuals.length) % visuals.length : 0;
       const activePath = visuals[activeIdx]?.path || "";
       visualsView.grid.classList.toggle("single", isSingle);
@@ -1873,7 +1872,7 @@
       }, ["Next", "→"]);
       navGroup = el("div", {
         class: "vis-nav-group",
-        hidden: state.visualMode !== "single" && state.visualMode !== "toggle",
+        hidden: state.visualMode !== "single",
       }, [prevBtn, navPos, nextBtn]);
       actions.appendChild(navGroup);
     }
@@ -4164,7 +4163,7 @@
       if (state.visualMode === "slider") {
         return "Slider compares the first two images. Switch to Side by side or Single to pin a comment.";
       }
-      if ((state.visualMode === "single" || state.visualMode === "toggle") && visuals.length >= 2) {
+      if (state.visualMode === "single" && visuals.length >= 2) {
         return "Use ← / → or Space to switch variants. Click the image to pin a comment, or Choose this to pick.";
       }
       return isGroupedVisuals()
@@ -4435,7 +4434,7 @@
       } else if (e.key === "f") {
         setSidebarOpen(!state.sidebarOpen);
         updateFooter();
-      } else if (state.activeTab === "visuals" && (state.visualMode === "single" || state.visualMode === "toggle") && (e.key === " " || e.key === "ArrowRight" || e.key === "ArrowLeft")) {
+      } else if (state.activeTab === "visuals" && state.visualMode === "single" && (e.key === " " || e.key === "ArrowRight" || e.key === "ArrowLeft")) {
         e.preventDefault();
         stepVisual(e.key === "ArrowLeft" ? -1 : 1);
       } else if (e.key === "s" && state.activeTab === "diff") {
