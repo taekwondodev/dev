@@ -103,23 +103,293 @@
     return n + " " + (n === 1 ? one : many);
   }
 
-  // Theme follows the system on every run; the toggle applies to this run only.
-  function initTheme() {
-    const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-    applyTheme(prefersDark ? "dark" : "light");
-  }
+  // Default dark Rex palette used when opened outside Rex without window.__lavagnaRexTheme.
+  const DEFAULT_REX_THEME = {
+    fg: "#e6edf3",
+    bg: "#14161c",
+    isDark: true,
+    ansi: {
+      red: "#f7768e",
+      green: "#9ece6a",
+      yellow: "#e0af68",
+      blue: "#7aa2f7",
+      magenta: "#bb9af7",
+      cyan: "#7dcfff",
+    },
+  };
 
-  function applyTheme(theme) {
-    document.documentElement.dataset.theme = theme;
-    const btn = $("theme-toggle");
-    if (btn) {
-      btn.textContent = theme === "dark" ? "☀" : "☾";
-      btn.title = theme === "dark" ? "Switch to light theme (t)" : "Switch to dark theme (t)";
+  function parseHexColor(raw) {
+    if (typeof raw !== "string") return null;
+    const s = raw.trim();
+    const short = /^#([0-9a-f]{3})$/i.exec(s);
+    if (short) {
+      const h = short[1];
+      return [
+        parseInt(h[0] + h[0], 16),
+        parseInt(h[1] + h[1], 16),
+        parseInt(h[2] + h[2], 16),
+      ];
     }
+    const full = /^#([0-9a-f]{6})([0-9a-f]{2})?$/i.exec(s);
+    if (full) {
+      const h = full[1];
+      return [
+        parseInt(h.slice(0, 2), 16),
+        parseInt(h.slice(2, 4), 16),
+        parseInt(h.slice(4, 6), 16),
+      ];
+    }
+    return null;
   }
 
-  function toggleTheme() {
-    applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
+  function clampByte(n) {
+    return Math.max(0, Math.min(255, Math.round(n)));
+  }
+
+  function rgbToHex(rgb) {
+    return (
+      "#" +
+      clampByte(rgb[0]).toString(16).padStart(2, "0") +
+      clampByte(rgb[1]).toString(16).padStart(2, "0") +
+      clampByte(rgb[2]).toString(16).padStart(2, "0")
+    );
+  }
+
+  function normalizeHex(raw, fallback) {
+    const parsed = parseHexColor(raw);
+    if (parsed) return rgbToHex(parsed);
+    const fb = parseHexColor(fallback);
+    return fb ? rgbToHex(fb) : "#000000";
+  }
+
+  function srgbToLinear(channel) {
+    const c = Math.max(0, Math.min(1, channel / 255));
+    return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  }
+
+  function linearToSrgb(channel) {
+    const c = Math.max(0, Math.min(1, channel));
+    const s = c <= 0.0031308 ? c * 12.92 : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
+    return clampByte(s * 255);
+  }
+
+  function relativeLuminance(hex) {
+    const rgb = parseHexColor(hex) || [0, 0, 0];
+    return 0.2126 * srgbToLinear(rgb[0]) + 0.7152 * srgbToLinear(rgb[1]) + 0.0722 * srgbToLinear(rgb[2]);
+  }
+
+  function contrastRatio(fgHex, bgHex) {
+    const l1 = relativeLuminance(fgHex);
+    const l2 = relativeLuminance(bgHex);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  }
+
+  function mixLinear(hexA, hexB, t) {
+    const a = parseHexColor(hexA) || [0, 0, 0];
+    const b = parseHexColor(hexB) || [0, 0, 0];
+    const k = Math.max(0, Math.min(1, t));
+    return rgbToHex([
+      linearToSrgb(srgbToLinear(a[0]) * (1 - k) + srgbToLinear(b[0]) * k),
+      linearToSrgb(srgbToLinear(a[1]) * (1 - k) + srgbToLinear(b[1]) * k),
+      linearToSrgb(srgbToLinear(a[2]) * (1 - k) + srgbToLinear(b[2]) * k),
+    ]);
+  }
+
+  function minContrast(fgHex, backgrounds) {
+    let best = Infinity;
+    for (let i = 0; i < backgrounds.length; i++) {
+      const r = contrastRatio(fgHex, backgrounds[i]);
+      if (r < best) best = r;
+    }
+    return best;
+  }
+
+  function ensureContrast(colorHex, backgrounds, minRatio, towardHex) {
+    if (minContrast(colorHex, backgrounds) >= minRatio) return colorHex;
+    const prefMin = minContrast(towardHex, backgrounds);
+    const blackMin = minContrast("#000000", backgrounds);
+    const whiteMin = minContrast("#ffffff", backgrounds);
+    const target = prefMin >= 4.5 ? towardHex : (whiteMin >= blackMin ? "#ffffff" : "#000000");
+    if (minContrast(target, backgrounds) < minRatio) {
+      return whiteMin >= blackMin ? "#ffffff" : "#000000";
+    }
+    let lo = 0;
+    let hi = 1;
+    for (let i = 0; i < 16; i++) {
+      const mid = (lo + hi) / 2;
+      if (minContrast(mixLinear(colorHex, target, mid), backgrounds) >= minRatio) hi = mid;
+      else lo = mid;
+    }
+    return mixLinear(colorHex, target, hi);
+  }
+
+  function pickOnColor(bgHex, darkCandidate, lightCandidate) {
+    const darkRatio = contrastRatio(darkCandidate, bgHex);
+    const lightRatio = contrastRatio(lightCandidate, bgHex);
+    const chosen = lightRatio >= darkRatio ? lightCandidate : darkCandidate;
+    if (contrastRatio(chosen, bgHex) >= 4.5) return chosen;
+    const extreme = contrastRatio("#ffffff", bgHex) >= contrastRatio("#000000", bgHex) ? "#ffffff" : "#000000";
+    return ensureContrast(chosen, [bgHex], 4.5, extreme);
+  }
+
+  function deriveLavagnaTokens(theme) {
+    const bg = normalizeHex(theme.bg, DEFAULT_REX_THEME.bg);
+    const rawFg = normalizeHex(theme.fg, DEFAULT_REX_THEME.fg);
+    const isDark = Boolean(theme.isDark);
+    const ansi = theme.ansi || {};
+    const red = normalizeHex(ansi.red, DEFAULT_REX_THEME.ansi.red);
+    const green = normalizeHex(ansi.green, DEFAULT_REX_THEME.ansi.green);
+    const yellow = normalizeHex(ansi.yellow, DEFAULT_REX_THEME.ansi.yellow);
+    const blue = normalizeHex(ansi.blue, DEFAULT_REX_THEME.ansi.blue);
+    const magenta = normalizeHex(ansi.magenta, DEFAULT_REX_THEME.ansi.magenta);
+    const cyan = normalizeHex(ansi.cyan, DEFAULT_REX_THEME.ansi.cyan);
+
+    const extremeInk = isDark ? "#ffffff" : "#000000";
+    const bgLum = relativeLuminance(bg);
+
+    const surface = isDark
+      ? mixLinear(bg, rawFg, 0.035)
+      : (bgLum > 0.9 ? mixLinear(bg, rawFg, 0.02) : mixLinear(bg, "#ffffff", 0.45));
+    const surface2 = isDark
+      ? mixLinear(bg, rawFg, 0.06)
+      : (bgLum > 0.9 ? mixLinear(bg, rawFg, 0.04) : mixLinear(bg, rawFg, 0.035));
+    const surfaceHover = isDark
+      ? mixLinear(bg, rawFg, 0.095)
+      : (bgLum > 0.9 ? mixLinear(bg, rawFg, 0.075) : mixLinear(bg, rawFg, 0.07));
+
+    const line = mixLinear(bg, rawFg, isDark ? 0.14 : 0.12);
+    const lineSoft = mixLinear(bg, rawFg, isDark ? 0.085 : 0.075);
+    const lineStrong = mixLinear(bg, rawFg, isDark ? 0.3 : 0.28);
+
+    const baseBgs = [bg, surface, surface2];
+    const ink = ensureContrast(rawFg, baseBgs, 4.5, extremeInk);
+    const muted = ensureContrast(mixLinear(bg, rawFg, isDark ? 0.62 : 0.58), baseBgs, 4.5, extremeInk);
+
+    const accentSoft = mixLinear(surface, blue, isDark ? 0.14 : 0.1);
+    const accent = ensureContrast(blue, [bg, surface, surface2, accentSoft], 4.5, extremeInk);
+    const accentHover = mixLinear(accent, isDark ? "#ffffff" : "#000000", 0.16);
+    const onAccent = pickOnColor(accent, bg, rawFg);
+
+    const warnSoft = mixLinear(surface, yellow, isDark ? 0.12 : 0.1);
+    const warn = ensureContrast(yellow, [bg, surface, surface2, warnSoft], 4.5, extremeInk);
+    const warnLine = mixLinear(surface, yellow, isDark ? 0.58 : 0.52);
+    const warnFill = isDark ? yellow : ensureContrast(yellow, [surface, "#ffffff"], 2.4, "#000000");
+    const onWarn = pickOnColor(warnFill, isDark ? bg : "#171717", "#ffffff");
+
+    const dangerSoft = mixLinear(surface, red, isDark ? 0.14 : 0.1);
+    const danger = ensureContrast(red, [bg, surface, surface2, dangerSoft], 4.5, extremeInk);
+
+    const addBg = mixLinear(surface, green, isDark ? 0.11 : 0.1);
+    const addGutter = mixLinear(surface, green, isDark ? 0.18 : 0.17);
+    const addInk = ensureContrast(green, [bg, surface, addBg, addGutter], 4.5, extremeInk);
+
+    const delBg = mixLinear(surface, red, isDark ? 0.11 : 0.1);
+    const delGutter = mixLinear(surface, red, isDark ? 0.18 : 0.17);
+    const delInk = ensureContrast(red, [bg, surface, delBg, delGutter], 4.5, extremeInk);
+
+    const hunkBg = mixLinear(surface, rawFg, isDark ? 0.045 : 0.04);
+    const hunkInk = ensureContrast(muted, [hunkBg], 4.5, extremeInk);
+
+    const selectBg = mixLinear(surface, blue, isDark ? 0.18 : 0.13);
+
+    const codeBgs = [bg, surface, surface2, addBg, delBg];
+    const hlK = ensureContrast(magenta, codeBgs, 4.5, extremeInk);
+    const hlS = ensureContrast(cyan, codeBgs, 4.5, extremeInk);
+    const hlC = ensureContrast(muted, codeBgs, 4.5, extremeInk);
+    const hlN = ensureContrast(yellow, codeBgs, 4.5, extremeInk);
+    const hlL = ensureContrast(mixLinear(magenta, blue, 0.4), codeBgs, 4.5, extremeInk);
+    const hlF = ensureContrast(blue, codeBgs, 4.5, extremeInk);
+
+    const toastBg = isDark ? mixLinear(bg, rawFg, 0.9) : mixLinear(bg, rawFg, 0.88);
+    const toastInk = pickOnColor(toastBg, bg, rawFg);
+    const toastAction = ensureContrast(accent, [toastBg], 4.5, isDark ? "#000000" : "#ffffff");
+
+    return {
+      "--bg": bg,
+      "--surface": surface,
+      "--surface-2": surface2,
+      "--surface-hover": surfaceHover,
+      "--ink": ink,
+      "--muted": muted,
+      "--line": line,
+      "--line-soft": lineSoft,
+      "--line-strong": lineStrong,
+      "--accent": accent,
+      "--accent-hover": accentHover,
+      "--accent-soft": accentSoft,
+      "--on-accent": onAccent,
+      "--warn": warn,
+      "--warn-soft": warnSoft,
+      "--warn-line": warnLine,
+      "--warn-fill": warnFill,
+      "--on-warn": onWarn,
+      "--danger": danger,
+      "--danger-soft": dangerSoft,
+      "--add-bg": addBg,
+      "--add-gutter": addGutter,
+      "--add-ink": addInk,
+      "--del-bg": delBg,
+      "--del-gutter": delGutter,
+      "--del-ink": delInk,
+      "--hunk-bg": hunkBg,
+      "--hunk-ink": hunkInk,
+      "--select-bg": selectBg,
+      "--hl-k": hlK,
+      "--hl-s": hlS,
+      "--hl-c": hlC,
+      "--hl-n": hlN,
+      "--hl-l": hlL,
+      "--hl-f": hlF,
+      "--toast-bg": toastBg,
+      "--toast-ink": toastInk,
+      "--toast-action": toastAction,
+    };
+  }
+
+  function resolveRexTheme() {
+    const injected = window.__lavagnaRexTheme;
+    if (injected && typeof injected === "object" && parseHexColor(injected.bg) && parseHexColor(injected.fg)) {
+      const bg = normalizeHex(injected.bg, DEFAULT_REX_THEME.bg);
+      const isDark = typeof injected.isDark === "boolean" ? injected.isDark : relativeLuminance(bg) < 0.5;
+      return {
+        fg: normalizeHex(injected.fg, DEFAULT_REX_THEME.fg),
+        bg,
+        isDark,
+        ansi: { ...DEFAULT_REX_THEME.ansi, ...(injected.ansi || {}) },
+      };
+    }
+    const cs = getComputedStyle(document.documentElement);
+    const readVar = (name, fb) => {
+      const val = cs.getPropertyValue(name).trim();
+      return parseHexColor(val) ? normalizeHex(val, fb) : fb;
+    };
+    const bg = readVar("--rex-bg", DEFAULT_REX_THEME.bg);
+    const fg = readVar("--rex-fg", DEFAULT_REX_THEME.fg);
+    return {
+      fg,
+      bg,
+      isDark: relativeLuminance(bg) < 0.5,
+      ansi: {
+        red: readVar("--rex-red", DEFAULT_REX_THEME.ansi.red),
+        green: readVar("--rex-green", DEFAULT_REX_THEME.ansi.green),
+        yellow: readVar("--rex-yellow", DEFAULT_REX_THEME.ansi.yellow),
+        blue: readVar("--rex-blue", DEFAULT_REX_THEME.ansi.blue),
+        magenta: readVar("--rex-magenta", DEFAULT_REX_THEME.ansi.magenta),
+        cyan: readVar("--rex-cyan", DEFAULT_REX_THEME.ansi.cyan),
+      },
+    };
+  }
+
+  // Theme tracks the live Rex terminal palette injected at document_start.
+  function initTheme() {
+    const theme = resolveRexTheme();
+    const tokens = deriveLavagnaTokens(theme);
+    const root = document.documentElement;
+    root.dataset.theme = theme.isDark ? "dark" : "light";
+    root.style.colorScheme = theme.isDark ? "dark" : "light";
+    for (const [key, value] of Object.entries(tokens)) {
+      root.style.setProperty(key, value);
+    }
   }
 
   let toastTimer = null;
@@ -4035,7 +4305,6 @@
 
   function bindGlobalUI() {
     window.addEventListener("resize", () => { if (visualsView) visualsView.hintGen++; }, { passive: true });
-    $("theme-toggle").addEventListener("click", toggleTheme);
     // A click with detail 0 comes from Enter or Space on the focused button.
     $("help-toggle").addEventListener("click", (e) => openHelp(e.detail === 0));
     $("help-close").addEventListener("click", closeHelp);
@@ -4092,8 +4361,6 @@
         e.preventDefault();
         if ($("help-modal").hidden) openHelp(true);
         else closeHelp();
-      } else if (e.key === "t") {
-        toggleTheme();
       } else if (e.key === "c") {
         toggleDrawer(true);
       } else if (e.key === "f") {
