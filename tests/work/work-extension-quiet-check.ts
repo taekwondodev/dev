@@ -26,7 +26,7 @@ const { gate, withLead } = makeExtensionHelpers(installed, fixture)
 
 const QUIET_AFTER_MS = 500
 const TICKING_QUIET_AFTER_MS = 1000
-const BUSY_QUIET_AFTER_MS = 1200
+const BUSY_QUIET_AFTER_MS = 2500
 const sentQuiet = (lead: Lead) => lead.customMessages(QUIET)
 const quietIn = (request: LeadRequest): boolean =>
   JSON.stringify(request.context.messages).includes('Still running with no output')

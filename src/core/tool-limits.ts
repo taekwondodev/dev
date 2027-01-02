@@ -7,6 +7,8 @@ export const READ_RAW_MAX_BYTES = 1024 * 1024
 export const CODEMODE_OUTPUT_TOKENS = 16_000
 export const WRITE_MAX_BYTES = 2 * 1024 * 1024
 export const EDIT_MAX_BYTES = 4 * 1024 * 1024
+export const AGENT_INLINE_RESULT_LIMIT = 16_384
+export const AGENT_PREVIEW_RESULT_LIMIT = 8_192
 
 export const formatByteLimit = (bytes: number): string => {
   if (bytes < 1024) return `${bytes} B`
